@@ -117,6 +117,21 @@ LLAMA_API int llama_mtp_handoff_decode(struct llama_context * draft, struct llam
 // These calls keep helper hidden rows on device; get_embeddings_nextn does not return their output.
 LLAMA_API bool llama_mtp_device_feedback_init(struct llama_context * draft);
 LLAMA_API int llama_mtp_device_feedback_decode(struct llama_context * draft, struct llama_batch batch, bool use_previous);
+// Supply step 0 hidden row directly from ctx_state_src->h_nextn_dev[src_row] on GPU (cleared after next decode; -1 disables).
+LLAMA_API void llama_mtp_device_feedback_set_src_row(struct llama_context * draft, int32_t src_row);
+// Fused catch-up + step 0 decode: batch has 1..16 tokens with embd_state_row set and only the last token marked output;
+// captures the single output hidden row into the device feedback buffer for subsequent steps (use_previous=true).
+LLAMA_API int llama_mtp_device_feedback_decode_ext(struct llama_context * draft, const struct llama_batch_ext * batch);
+
+// fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: run the Qwen4exp MTP K/V prompt pass inside the target ubatch graph
+// and crop skipped chunks before prompt_len - W down to the single carry row.
+LLAMA_API bool llama_mtp_ingraph_can_use(struct llama_context * target, struct llama_context * draft);
+LLAMA_API bool llama_mtp_ingraph_begin(struct llama_context * target, struct llama_context * draft,
+        llama_seq_id seq_id, llama_pos pos0, int64_t keep_from, const float * carry_host,
+        const llama_pos * ckpt_spots, int32_t n_ckpt_spots);
+LLAMA_API void llama_mtp_ingraph_end(struct llama_context * target, bool ok, float * carry_out,
+        int32_t * n_skipped_out, int32_t * n_kept_out);
+LLAMA_API bool llama_mtp_ingraph_ckpt_carry(struct llama_context * target, int32_t idx, float * carry_out);
 // [RTPORT] LLAMA_MTP_PIPELINE=1 (needs feedback): queue a 1-row helper step whose token is published later, so the
 // next guess step is already on the card while the host samples the current one.
 // pipe_decode with defer=false publishes batch.token[0] itself; with defer=true the step waits on the card for
@@ -131,6 +146,7 @@ LLAMA_API bool llama_mtp_pipe_step_ok(struct llama_context * draft);
 // target context will hold window[n_window - 1], preceded by window[0 .. n_window - 2] (newest last). Starts the page
 // reads of that token's n-gram rows on a worker thread and returns at once.
 LLAMA_API void llama_ple_hint(struct llama_context * target, const llama_token * window, int32_t n_window);
+LLAMA_API bool llama_ple_hint_needed(const struct llama_context * target);
 // steps run, steps queued ahead of their token, queued steps released unused; false if off or stopped by a timeout
 LLAMA_API bool llama_mtp_pipe_stats(struct llama_context * draft, uint64_t * n_steps, uint64_t * n_deferred, uint64_t * n_cancel);
 // [SPLITOVL] LLAMA_SPLIT_OVERLAP=1 (default off): overlapped verify windows under -sm layer on 2+ cards.

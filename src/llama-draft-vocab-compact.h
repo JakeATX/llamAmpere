@@ -55,6 +55,19 @@ inline bool llama_is_ai_slab_type(ggml_type t) {
            t == GGML_TYPE_AIF25_V3 || t == GGML_TYPE_AIF25_V3_128;
 }
 
+// Self-contained 16-row slab formats: slab g lives entirely at byte offset g * llama_ai_slab_nbytes(t, K)
+// with no tensor-global side tables (excludes AIT*, which stores column scales across leading chunks).
+inline bool llama_is_ai_local_slab_type(ggml_type t) {
+    return llama_is_ai_slab_type(t) && ggml_ait_rate(t) == 0;
+}
+
+// Opt-in LLAMA_DRAFT_HOT_AI=1 (default off): keep trailing adaptive hot slots live on local-slab AI+ heads
+// (e.g. AI6.5NL / AI8H) when using a compact Q4_0 draft head, refreshing only the replaced 16-row slabs.
+inline bool llama_draft_hot_ai_enabled() {
+    const char * env = std::getenv("LLAMA_DRAFT_HOT_AI");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+}
+
 inline size_t llama_ai_slab_nbytes(ggml_type t, int64_t K) {
     return t == GGML_TYPE_AI8H ? ggml_ai8h_slab_nbytes(K) : ggml_ai4_slab_nbytes(t, K);
 }
@@ -95,11 +108,23 @@ inline bool llama_draft_compact_type_ok(ggml_type t, int64_t K) {
     switch (t) {
         case GGML_TYPE_F32: case GGML_TYPE_F16:
         case GGML_TYPE_Q8_0: case GGML_TYPE_Q6_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q4_K:
-        case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q4_0: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ4_NL:
             return K % ggml_blck_size(t) == 0;
         default:
             return false;
     }
+}
+
+// fork (Q4ARCH-G4): opt-in 4-bit compact draft LM head (default off; flag off stays byte-identical)
+inline bool llama_draft_head_q4_enabled() {
+    const char * env = std::getenv("LLAMA_DRAFT_HEAD_Q4");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+}
+
+// fork (Q4ARCH-G4): Q4_0 compact head applies only when K is block-aligned and rows strictly shrink
+inline bool llama_draft_head_q4_can_convert(ggml_type src_type, int64_t K) {
+    return K > 0 && K % ggml_blck_size(GGML_TYPE_Q4_0) == 0 &&
+           ggml_row_size(GGML_TYPE_Q4_0, K) < ggml_row_size(src_type, K);
 }
 
 // Writes the n_sel compact rows (row i = effective row of token ids[i]) into dst, ggml_row_size(qtype, K) bytes
@@ -281,5 +306,43 @@ inline bool llama_draft_compact_build(
     for (int t = 1; t < n_threads; ++t) th.emplace_back(worker);
     worker();
     for (auto & t : th) t.join();
+    return true;
+}
+
+// Dequantize one self-contained 16-row AI+ slab (loaded from byte offset slab_idx * llama_ai_slab_nbytes)
+// and quantize the selected in-slab rows (rows_in_slab[i] in [0, 15]) into dst_rows[i] of type qtype.
+// Produces bit-identical bytes to llama_draft_compact_build() for the same slab and rows.
+inline bool llama_draft_compact_ai_slab_emit(
+        ggml_type       src_type,
+        const uint8_t * slab_bytes,
+        int64_t         K,
+        ggml_type       qtype,
+        const int     * rows_in_slab,
+        int             n_rows,
+        uint8_t * const * dst_rows,
+        float         * f32_slab_scratch) {
+    if (!llama_is_ai_local_slab_type(src_type) || slab_bytes == nullptr || K <= 0 ||
+        !llama_draft_compact_type_ok(qtype, K) || rows_in_slab == nullptr || dst_rows == nullptr ||
+        n_rows <= 0 || f32_slab_scratch == nullptr) {
+        return false;
+    }
+    const bool deq_ok = src_type == GGML_TYPE_AI8H
+        ? ggml_ai8h_dequantize_slab(slab_bytes, K, 0, f32_slab_scratch)
+        : ggml_ai4_dequantize_slab(src_type, slab_bytes, K, 0, f32_slab_scratch);
+    if (!deq_ok) {
+        return false;
+    }
+    for (int i = 0; i < n_rows; ++i) {
+        const int r = rows_in_slab[i];
+        if (r < 0 || r >= 16 || dst_rows[i] == nullptr) {
+            return false;
+        }
+        const float * row = f32_slab_scratch + (size_t) r * (size_t) K;
+        if (qtype == GGML_TYPE_F32) {
+            memcpy(dst_rows[i], row, (size_t) K * sizeof(float));
+        } else {
+            ggml_quantize_chunk(qtype, row, dst_rows[i], 0, 1, K, nullptr);
+        }
+    }
     return true;
 }

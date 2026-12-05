@@ -2869,6 +2869,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mtp_tok_row      (params.mtp_tok_row),
     gdn_state_dst    (params.gdn_state_dst),
     weight_remap     (params.weight_remap),
+    mtp_ingraph      (params.mtp_ingraph),
     cb_func          (params.cb),
     res              (params.res),
     model_ref        (params.model),
@@ -6006,6 +6007,55 @@ llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
 
     auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur, is_reserve);
 
+    return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
+}
+
+// fork (Q4ARCH-G4): store-only KV input targeting a draft KV cache context inside the target prompt graph
+class llm_graph_input_mtp_store_kv : public llm_graph_input_attn_kv {
+public:
+    llm_graph_input_mtp_store_kv(
+            const llama_hparams & hparams,
+            const llama_cparams & cparams,
+            const llama_kv_cache_context * mctx_dft) :
+        llm_graph_input_attn_kv(hparams, cparams, mctx_dft) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        if (self_k_idxs && self_k_idxs->buffer) {
+            mctx->set_input_k_idxs(self_k_idxs, ubatch);
+        }
+        if (self_v_idxs && self_v_idxs->buffer) {
+            mctx->set_input_v_idxs(self_v_idxs, ubatch);
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        if (params.mtp_ingraph.mode != llm_mtp_ingraph_params::MODE_KEEP ||
+                params.mtp_ingraph.mctx_dft == nullptr) {
+            return false;
+        }
+        const auto * hyb = static_cast<const llama_memory_hybrid_context *>(params.mtp_ingraph.mctx_dft);
+        const auto * mctx_new = hyb ? hyb->get_attn() : nullptr;
+        if (!mctx_new || mctx_new->is_sj_kvarn() != (self_sj_kvarn_desc != nullptr)) {
+            return false;
+        }
+        if (!self_k_idxs || self_k_idxs->ne[0] != params.ubatch.n_tokens) {
+            return false;
+        }
+        mctx = mctx_new;
+        return true;
+    }
+};
+
+llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv_store(const llama_kv_cache_context * mctx_dft) const {
+    auto inp = std::make_unique<llm_graph_input_mtp_store_kv>(hparams, cparams, mctx_dft);
+    inp->self_k_idxs = mctx_dft->build_input_k_idxs(ctx0, ubatch);
+    inp->self_v_idxs = mctx_dft->build_input_v_idxs(ctx0, ubatch);
+    inp->self_k_rot  = mctx_dft->get_k_rot();
+    inp->self_v_rot  = mctx_dft->get_v_rot();
+    if (mctx_dft->is_sj_kvarn()) {
+        // non-null sentinel for build_attn_store rotation check; never expanded or allocated
+        inp->self_sj_kvarn_desc = mctx_dft->build_input_sj_kvarn_desc(ctx0, ubatch);
+    }
     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
 }
 
@@ -12923,8 +12973,20 @@ void llm_graph_context::build_sampling() const {
     }
 
     // [HEADTOPK] stays true only while every output row is covered by a top-k truncation chain and nothing else reads
-    // the logit rows (no shortlist id map, no MTP chain, no shared argmax, no inactive single-row sampler)
-    bool all_topk = llm_graph_head_topk_enabled() && !cparams.mtp_chain && res->t_logits_ids == nullptr && res->t_logits->ne[1] > 0;
+    // the logit rows (no shortlist id map, no MTP chain, no shared argmax, no inactive single-row sampler).
+    // [MTP-DRAFT-FAST] When opt-in GGML_CUDA_MTP_DRAFT_FAST=1 is active on a single-row sequential MTP context
+    // with a local backend top-k sampler, keep t_logits internal even with a shortlist id map so CUDA can fuse
+    // MUL_MAT(Q4_0) + TOP_K + GET_ROWS into one launch without exporting unused full-shortlist logits.
+    const char * mdf_env = getenv("GGML_CUDA_MTP_DRAFT_FAST");
+    const bool mdf_on = mdf_env != nullptr && mdf_env[0] != '\0' &&
+            strcmp(mdf_env, "0") != 0 &&
+            strcmp(mdf_env, "off") != 0 && strcmp(mdf_env, "OFF") != 0 &&
+            strcmp(mdf_env, "false") != 0 && strcmp(mdf_env, "FALSE") != 0 &&
+            strcmp(mdf_env, "no") != 0 && strcmp(mdf_env, "NO") != 0;
+    const bool mdf_mtp_topk = mdf_on && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain &&
+            res->t_logits->ne[1] == 1 && !backend_sampler;
+    bool all_topk = (llm_graph_head_topk_enabled() && !cparams.mtp_chain && res->t_logits_ids == nullptr && res->t_logits->ne[1] > 0) ||
+            mdf_mtp_topk;
     bool any_topk = false;
     // [TSPLITBS] tensor split: the head's logits are split by vocab rows across the cards, while the sampler ops (argmax,
     // top-k, softmax) need whole rows. Gather the logits rows into one contiguous tensor on backend_sampler (a single

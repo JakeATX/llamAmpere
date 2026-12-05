@@ -11301,14 +11301,15 @@ static void ggml_compute_forward_ssm_conv_tree_f32(
     const int nth = params->nth;
 
     const int nc     = (int) src1->ne[0]; // d_conv
-    const int n_keep = nc - 1;
-    const int ncs    = (int) src0->ne[0]; // d_conv - 1 + n_t
+    const int dil    = (int) ggml_ssm_conv_get_tree_dilation(dst);
+    const int n_keep = (nc - 1) * dil;
+    const int ncs    = (int) src0->ne[0]; // (d_conv - 1) * dil + n_t
     const int nr     = (int) src0->ne[1]; // d_inner
     const int n_t    = (int) dst->ne[1];  // tokens per sequence
     const int n_s    = (int) dst->ne[2];  // sequences
     const int n_cols = (int) src_parent->ne[0];
 
-    GGML_ASSERT(nc >= 1 && n_cols >= 1 && n_cols <= GGML_TREE1SEQ_MAX_COLS && n_cols <= n_t);
+    GGML_ASSERT(nc >= 1 && dil >= 1 && dil <= GGML_TREE1SEQ_MAX_DIL && n_cols >= 1 && n_cols <= GGML_TREE1SEQ_MAX_COLS && n_cols <= n_t);
     GGML_ASSERT(ncs == n_keep + n_t);
     GGML_ASSERT( dst->ne[0] == nr);
     GGML_ASSERT(src0->nb[0] == sizeof(float));
@@ -11329,19 +11330,19 @@ static void ggml_compute_forward_ssm_conv_tree_f32(
     const bool use_table = nc <= 16;
     if (use_table) {
         for (int c = 0; c < n_cols; ++c) {
-            taps_small[c][n_keep] = base + c;
+            taps_small[c][nc - 1] = base + c;
             int32_t cur   = c;
             int32_t above = 0;
             for (int k = 1; k < nc; ++k) {
-                if (cur >= 0) {
-                    cur = parent[cur];
+                for (int s = 0; s < dil; ++s) {
+                    if (cur >= 0) {
+                        cur = parent[cur];
+                    }
+                    if (cur < 0) {
+                        above++;
+                    }
                 }
-                if (cur >= 0) {
-                    taps_small[c][n_keep - k] = base + cur;
-                } else {
-                    above++;
-                    taps_small[c][n_keep - k] = base - above;
-                }
+                taps_small[c][nc - 1 - k] = cur >= 0 ? (base + cur) : (base - above);
             }
         }
     }
@@ -11369,7 +11370,7 @@ static void ggml_compute_forward_ssm_conv_tree_f32(
                 const float * s_row = s + (size_t) i1 * ncs;
                 const float * c_row = c_base + (size_t) i1 * w_stride;
                 for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += s_row[i0] * c_row[i0];
+                    sumf += s_row[i0 * dil] * c_row[i0];
                 }
                 x[i1] = sumf;
             }
@@ -11396,7 +11397,7 @@ static void ggml_compute_forward_ssm_conv_tree_f32(
                     const float * s_row = s_base + (size_t) i1 * ncs;
                     const float * c_row = c_base + (size_t) i1 * w_stride;
                     for (int i0 = 0; i0 < nc; ++i0) {
-                        const int hops = n_keep - i0;
+                        const int hops = (nc - 1 - i0) * dil;
                         int32_t cur   = col;
                         int32_t above = 0;
                         for (int h = 0; h < hops; ++h) {
@@ -13521,6 +13522,18 @@ void ggml_compute_forward_dsv4_hc_down(
                     for (int64_t i = 0; i < n_embd; ++i) {
                         acc += GGML_BF16_TO_FP32(wr[s*n_embd + i]) * (xr[i] * gr[i]);
                     }
+                } else if (w->type == GGML_TYPE_Q5_K) {
+                    const block_q5_K * wb = (const block_q5_K *) wr_bytes;
+                    int64_t col = s*n_embd;
+                    float tmp[QK_K];
+                    for (int64_t i = 0; i < n_embd; ) {
+                        dequantize_row_q5_K(&wb[col / QK_K], tmp, QK_K);
+                        int64_t q = col % QK_K;
+                        const int64_t q_end = MIN((int64_t) QK_K, q + (n_embd - i));
+                        for (; q < q_end; ++q, ++i, ++col) {
+                            acc += tmp[q] * (xr[i] * gr[i]);
+                        }
+                    }
                 } else {
                     GGML_ASSERT(w->type == GGML_TYPE_Q8_0);
                     const block_q8_0 * wb = (const block_q8_0 *) wr_bytes;
@@ -13584,8 +13597,7 @@ void ggml_compute_forward_dsv4_hc_up(
                     for (int64_t k = 0; k < R; ++k) {
                         g += GGML_BF16_TO_FP32(wr[k]) * at[k];
                     }
-                } else {
-                    GGML_ASSERT(w_up->type == GGML_TYPE_Q8_0);
+                } else if (w_up->type == GGML_TYPE_Q8_0) {
                     GGML_ASSERT(R % QK8_0 == 0);
                     const block_q8_0 * wb = (const block_q8_0 *) wr_bytes;
                     const int64_t nb = R / QK8_0;
@@ -13595,6 +13607,47 @@ void ggml_compute_forward_dsv4_hc_up(
                         const int64_t k0 = b * QK8_0;
                         for (int64_t q = 0; q < QK8_0; ++q) {
                             g += (d * (float) qs[q]) * at[k0 + q];
+                        }
+                    }
+                } else if (w_up->type == GGML_TYPE_Q5_K) {
+                    GGML_ASSERT(R % QK_K == 0);
+                    const block_q5_K * wb = (const block_q5_K *) wr_bytes;
+                    const int64_t nb = R / QK_K;
+                    float tmp[QK_K];
+                    for (int64_t b = 0; b < nb; ++b) {
+                        dequantize_row_q5_K(&wb[b], tmp, QK_K);
+                        const float * ay = at + b * QK_K;
+                        for (int64_t q = 0; q < QK_K; ++q) {
+                            g += tmp[q] * ay[q];
+                        }
+                    }
+                } else {
+                    GGML_ASSERT(w_up->type == GGML_TYPE_Q6_K);
+                    GGML_ASSERT(R % QK_K == 0);
+                    const block_q6_K * wb = (const block_q6_K *) wr_bytes;
+                    const int64_t nb = R / QK_K;
+                    for (int64_t b = 0; b < nb; ++b) {
+                        const float d = GGML_CPU_FP16_TO_FP32(wb[b].d);
+                        const uint8_t * ql = wb[b].ql;
+                        const uint8_t * qh = wb[b].qh;
+                        const int8_t  * sc = wb[b].scales;
+                        const float * ay = at + b * QK_K;
+                        for (int n = 0; n < QK_K; n += 128) {
+                            for (int l = 0; l < 32; ++l) {
+                                const int is = l / 16;
+                                const int8_t q1 = (int8_t)((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                                const int8_t q2 = (int8_t)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                                const int8_t q3 = (int8_t)((ql[l +  0]  >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                                const int8_t q4 = (int8_t)((ql[l + 32]  >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                                g += (d * (float) sc[is + 0] * (float) q1) * ay[l +  0];
+                                g += (d * (float) sc[is + 2] * (float) q2) * ay[l + 32];
+                                g += (d * (float) sc[is + 4] * (float) q3) * ay[l + 64];
+                                g += (d * (float) sc[is + 6] * (float) q4) * ay[l + 96];
+                            }
+                            ay += 128;
+                            ql += 64;
+                            qh += 32;
+                            sc += 8;
                         }
                     }
                 }

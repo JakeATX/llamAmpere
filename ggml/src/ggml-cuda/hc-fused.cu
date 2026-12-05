@@ -20,6 +20,10 @@
 // up_gate and the later readers, and the expression is dsv4_hc_post_f32<false>'s, so h is the same float bit for bit.
 
 #include "hc-fused.cuh"
+#include "hc-q4p.cuh"
+#include "hc-mega-q4f.cuh"
+#include "rq4.cuh"
+#include "q8p.cuh"
 
 #include <atomic>
 #include <cstdlib>
@@ -972,7 +976,8 @@ hcf_up_gate(
         const float * __restrict__ act, const float * __restrict__ r,
         const char * __restrict__ wu, const int64_t su,
         const int n_embd, const int R, const float out_scale,
-        float * __restrict__ dst, block_q8_1 * __restrict__ q8 = nullptr, const int cnt_off = 0) {
+        float * __restrict__ dst, void * __restrict__ q_out = nullptr,
+        float * __restrict__ ai_s = nullptr, const int cnt_off = 0) {
     extern __shared__ float act_s[];  // [T][R]
 
     const int warp = threadIdx.x / WARP_SIZE;
@@ -1056,7 +1061,7 @@ hcf_up_gate(
         }
     }
 
-    if constexpr (Q != 0) {
+    if constexpr (Q == 1 || Q == 2) {
         // every warp is live here (the host requires n_embd % 32 == 0)
         static_assert(32 % W == 0, "two or more CTAs per q8 block");
         constexpr unsigned int n_cta = 32 / W;
@@ -1075,9 +1080,38 @@ hcf_up_gate(
         __syncthreads();
         if (last_s) {
             __threadfence();
+            block_q8_1 * q8 = (block_q8_1 *) q_out;
             for (int t = warp; t < T; t += W) {
                 const float xi = __ldcg(dst + (int64_t) t*n_embd + blk*32 + lane);
                 hcf_up_q8_block<Q == 2>(xi, q8 + (int64_t) t*(n_embd/QK8_1) + blk, lane);
+            }
+        }
+    } else if constexpr (Q == 3 || Q == 4) {
+        // [Q4_HC_AIPREP] H256 rotate + int8 quantize directly into ai_prep_cache (n_embd % 512 == 0 => % RQ4_HB == 0)
+        static_assert(RQ4_HB % W == 0, "CTAs per H256 block");
+        constexpr unsigned int n_cta = RQ4_HB / W;
+        __shared__ unsigned int last_s;
+        const int hb = (blockIdx.x*W) / RQ4_HB;
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            unsigned int * cnt = hcf_up_arrive + cnt_off;
+            const unsigned int old = atomicAdd(&cnt[hb], 1u);
+            last_s = old == n_cta - 1;
+            if (old == n_cta - 1) {
+                cnt[hb] = 0;
+            }
+        }
+        __syncthreads();
+        if (last_s) {
+            __threadfence();
+            int8_t * ai_q = (int8_t *) q_out;
+            for (int t = warp; t < T; t += W) {
+                const float * row = dst + (int64_t) t*n_embd + hb*RQ4_HB;
+                const float4 a0 = __ldcg((const float4 *) (row + lane*8 + 0));
+                const float4 a1 = __ldcg((const float4 *) (row + lane*8 + 4));
+                float v[8] = { a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w };
+                rq4::quantize_act_regs<false, false, Q == 4>(v, hb, ai_q, ai_s, n_embd, t);
             }
         }
     }
@@ -1093,7 +1127,8 @@ hcf_up_gate_q8(
         const float * __restrict__ act, const float * __restrict__ r,
         const char * __restrict__ wu, const int64_t su,
         const int n_embd, const int R, const float out_scale,
-        float * __restrict__ dst, block_q8_1 * __restrict__ q8 = nullptr, const int cnt_off = 0) {
+        float * __restrict__ dst, void * __restrict__ q_out = nullptr,
+        float * __restrict__ ai_s = nullptr, const int cnt_off = 0) {
     extern __shared__ float act_s[];  // [T][R]
 
     const int warp = threadIdx.x / WARP_SIZE;
@@ -1169,7 +1204,7 @@ hcf_up_gate_q8(
         }
     }
 
-    if constexpr (Q != 0) {
+    if constexpr (Q == 1 || Q == 2) {
         static_assert(32 % HCF_UP_WARPS == 0, "two or more CTAs per q8 block");
         constexpr unsigned int n_cta = 32 / HCF_UP_WARPS;
         __shared__ unsigned int last_s;
@@ -1187,9 +1222,38 @@ hcf_up_gate_q8(
         __syncthreads();
         if (last_s) {
             __threadfence();
+            block_q8_1 * q8 = (block_q8_1 *) q_out;
             for (int t = warp; t < T; t += HCF_UP_WARPS) {
                 const float xi = __ldcg(dst + (int64_t) t*n_embd + blk*32 + lane);
                 hcf_up_q8_block<Q == 2>(xi, q8 + (int64_t) t*(n_embd/QK8_1) + blk, lane);
+            }
+        }
+    } else if constexpr (Q == 3 || Q == 4) {
+        // [Q4_HC_AIPREP] H256 rotate + int8 quantize directly into ai_prep_cache (n_embd % 512 == 0 => % RQ4_HB == 0)
+        static_assert(RQ4_HB % HCF_UP_WARPS == 0, "CTAs per H256 block");
+        constexpr unsigned int n_cta = RQ4_HB / HCF_UP_WARPS;
+        __shared__ unsigned int last_s;
+        const int hb = (blockIdx.x*HCF_UP_WARPS) / RQ4_HB;
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            unsigned int * cnt = hcf_up_arrive + cnt_off;
+            const unsigned int old = atomicAdd(&cnt[hb], 1u);
+            last_s = old == n_cta - 1;
+            if (old == n_cta - 1) {
+                cnt[hb] = 0;
+            }
+        }
+        __syncthreads();
+        if (last_s) {
+            __threadfence();
+            int8_t * ai_q = (int8_t *) q_out;
+            for (int t = warp; t < T; t += HCF_UP_WARPS) {
+                const float * row = dst + (int64_t) t*n_embd + hb*RQ4_HB;
+                const float4 a0 = __ldcg((const float4 *) (row + lane*8 + 0));
+                const float4 a1 = __ldcg((const float4 *) (row + lane*8 + 4));
+                float v[8] = { a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w };
+                rq4::quantize_act_regs<false, false, Q == 4>(v, hb, ai_q, ai_s, n_embd, t);
             }
         }
     }
@@ -1221,6 +1285,9 @@ bool ggml_cuda_dsv4_hc_down_supported(const ggml_tensor * op) {
     const ggml_tensor * x  = op->src[0];
     const ggml_tensor * wd = op->src[2];
     const ggml_tensor * wi = op->src[3];
+    if (wd != nullptr && wd->type == GGML_TYPE_Q5_K) {
+        return ggml_cuda_q4f_hc_down_q5k_supported(op);
+    }
     // data pointers may still be null at the supports check; the alignment test then passes trivially
     const bool bf16_ok = hcf_weight_bf16_ok(wd) && (wi == nullptr || hcf_weight_bf16_ok(wi));
     const bool q8_ok   = hcf_weight_q8_ok(wd)   && (wi == nullptr || hcf_weight_q8_ok(wi));
@@ -1230,6 +1297,12 @@ bool ggml_cuda_dsv4_hc_down_supported(const ggml_tensor * op) {
 bool ggml_cuda_dsv4_hc_up_supported(const ggml_tensor * op) {
     const ggml_tensor * x  = op->src[0];
     const ggml_tensor * wu = op->src[3];
+    if (wu != nullptr && wu->type == GGML_TYPE_Q6_K) {
+        return ggml_cuda_q4p_hc_up_q6k_supported(op);
+    }
+    if (wu != nullptr && wu->type == GGML_TYPE_Q5_K) {
+        return ggml_cuda_q4f_hc_up_q5k_supported(op);
+    }
     return hcf_common_supported(x, op->src[1]) &&
         (hcf_weight_bf16_ok(wu) || hcf_weight_q8_ok(wu)) &&
         wu->ne[0] % 64 == 0 && wu->ne[0] <= 64*HCF_UP_MAX_IT;
@@ -1326,6 +1399,10 @@ static void hcf_down_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         GGML_ASSERT(pf.h == x->data);
     }
     if (wd->type == GGML_TYPE_Q8_0) {
+        if (ggml_cuda_q8p_touches(wd) || (wi && ggml_cuda_q8p_touches(wi))) {
+            GGML_ABORT("q8p: hc_down reads planar Q8_0 weight ('%s' / '%s'); excluded only when LLAMA_HC_FUSED=1",
+                wd->name, wi ? wi->name : "");
+        }
         // Q8_0 uses the default split-K fused-finish path; opt-in owner paths below stay BF16-only.
         GGML_ASSERT(((uintptr_t) wd->data) % 2 == 0 && wd->nb[1] % 2 == 0);
         GGML_ASSERT(wi == nullptr || (wi->type == GGML_TYPE_Q8_0 && ((uintptr_t) wi->data) % 2 == 0 && wi->nb[1] % 2 == 0));
@@ -1626,7 +1703,7 @@ static void hcf_up_launch_impl(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         auto kernel = up_w == 4 ? hcf_up_gate<T, 0, 4, PRE> : up_w == 8 ? hcf_up_gate<T, 0, 8, PRE> : hcf_up_gate<T, 0, HCF_UP_WARPS, PRE>;
         kernel<<<grid, block, smem, ctx.stream()>>>(
             (const float *) x->data, (const float *) wn->data, act, r,
-            (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, nullptr, 0);
+            (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, nullptr, nullptr, 0);
     } else {
         const int slot = hcf_up_cnt_slot(ctx);
         GGML_ASSERT(slot >= 0 && n_embd % QK8_1 == 0 && n_embd/QK8_1 <= HCF_UP_CNT);
@@ -1635,8 +1712,48 @@ static void hcf_up_launch_impl(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             (up_w == 4 ? hcf_up_gate<T, 1, 4, PRE> : up_w == 8 ? hcf_up_gate<T, 1, 8, PRE> : hcf_up_gate<T, 1, HCF_UP_WARPS, PRE>);
         kernel<<<grid, block, smem, ctx.stream()>>>(
             (const float *) x->data, (const float *) wn->data, act, r,
-            (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, (block_q8_1 *) q8, slot*HCF_UP_CNT);
+            (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, q8, nullptr, slot*HCF_UP_CNT);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <int T, int PRE>
+static void hcf_up_launch_aiprep_bf16(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        int8_t * ai_q, float * ai_s, bool linear) {
+    const ggml_tensor * x    = dst->src[0];
+    const ggml_tensor * wn   = dst->src[1];
+    const ggml_tensor * down = dst->src[2];
+    const ggml_tensor * wu   = dst->src[3];
+
+    const float   out_scale = ggml_get_op_params_f32(dst, 0);
+    const int32_t hc_inj    = ggml_get_op_params_i32(dst, 1);
+
+    const int n_embd = (int) x->ne[0];
+    const int R      = (int) wu->ne[0];
+
+    const float * act = (const float *) down->data;
+    const float * r   = act + (int64_t) (R + hc_inj)*T;
+
+    GGML_ASSERT(((uintptr_t) act) % 16 == 0);
+    GGML_ASSERT(((uintptr_t) dst->data) % 16 == 0);
+    const size_t smem = (size_t) R*T*sizeof(float);
+    GGML_ASSERT(smem <= 48*1024);
+
+    static const int up_w = [] {
+        const char * e = getenv("LLAMA_HC_UP_WARPS");
+        const int v = e ? atoi(e) : HCF_UP_WARPS;
+        return v == 4 || v == 8 ? v : HCF_UP_WARPS;
+    }();
+    const int slot = hcf_up_cnt_slot(ctx);
+    GGML_ASSERT(slot >= 0 && n_embd % RQ4_HB == 0 && n_embd/RQ4_HB <= HCF_UP_CNT);
+    const dim3 grid((n_embd + up_w - 1)/up_w);
+    const dim3 block(up_w*WARP_SIZE);
+    auto kernel = linear ?
+        (up_w == 4 ? hcf_up_gate<T, 4, 4, PRE> : up_w == 8 ? hcf_up_gate<T, 4, 8, PRE> : hcf_up_gate<T, 4, HCF_UP_WARPS, PRE>) :
+        (up_w == 4 ? hcf_up_gate<T, 3, 4, PRE> : up_w == 8 ? hcf_up_gate<T, 3, 8, PRE> : hcf_up_gate<T, 3, HCF_UP_WARPS, PRE>);
+    kernel<<<grid, block, smem, ctx.stream()>>>(
+        (const float *) x->data, (const float *) wn->data, act, r,
+        (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, ai_q, ai_s, slot*HCF_UP_CNT);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1646,6 +1763,9 @@ static void hcf_up_launch_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const ggml_tensor * wn   = dst->src[1];
     const ggml_tensor * down = dst->src[2];
     const ggml_tensor * wu   = dst->src[3];
+    if (ggml_cuda_q8p_touches(wu)) {
+        GGML_ABORT("q8p: hc_up_q8 reads planar Q8_0 weight '%s'", wu->name);
+    }
 
     const float   out_scale = ggml_get_op_params_f32(dst, 0);
     const int32_t hc_inj    = ggml_get_op_params_i32(dst, 1);
@@ -1667,16 +1787,62 @@ static void hcf_up_launch_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     if (q8 == nullptr) {
         hcf_up_gate_q8<T, 0><<<grid, block, smem, ctx.stream()>>>(
             (const float *) x->data, (const float *) wn->data, act, r,
-            (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, nullptr, 0);
+            (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, nullptr, nullptr, 0);
     } else {
         const int slot = hcf_up_cnt_slot(ctx);
         GGML_ASSERT(slot >= 0 && n_embd % QK8_1 == 0 && n_embd/QK8_1 <= HCF_UP_CNT);
         auto kernel = swizzle ? hcf_up_gate_q8<T, 2> : hcf_up_gate_q8<T, 1>;
         kernel<<<grid, block, smem, ctx.stream()>>>(
             (const float *) x->data, (const float *) wn->data, act, r,
-            (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, (block_q8_1 *) q8, slot*HCF_UP_CNT);
+            (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, q8, nullptr, slot*HCF_UP_CNT);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <int T>
+static void hcf_up_launch_aiprep(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        int8_t * ai_q, float * ai_s, bool linear) {
+    if (dst->src[3]->type == GGML_TYPE_Q8_0) {
+        const ggml_tensor * x    = dst->src[0];
+        const ggml_tensor * wn   = dst->src[1];
+        const ggml_tensor * down = dst->src[2];
+        const ggml_tensor * wu   = dst->src[3];
+
+        const float   out_scale = ggml_get_op_params_f32(dst, 0);
+        const int32_t hc_inj    = ggml_get_op_params_i32(dst, 1);
+
+        const int n_embd = (int) x->ne[0];
+        const int R      = (int) wu->ne[0];
+
+        const float * act = (const float *) down->data;
+        const float * r   = act + (int64_t) (R + hc_inj)*T;
+
+        GGML_ASSERT(((uintptr_t) act) % 16 == 0);
+        GGML_ASSERT(((uintptr_t) dst->data) % 16 == 0);
+        GGML_ASSERT(((uintptr_t) wu->data) % 2 == 0 && wu->nb[1] % 2 == 0);
+        const size_t smem = (size_t) R*T*sizeof(float);
+        GGML_ASSERT(smem <= 48*1024);
+
+        const int slot = hcf_up_cnt_slot(ctx);
+        GGML_ASSERT(slot >= 0 && n_embd % RQ4_HB == 0 && n_embd/RQ4_HB <= HCF_UP_CNT);
+        const dim3 grid((n_embd + HCF_UP_WARPS - 1)/HCF_UP_WARPS);
+        const dim3 block(HCF_UP_WARPS*WARP_SIZE);
+        auto kernel = linear ? hcf_up_gate_q8<T, 4> : hcf_up_gate_q8<T, 3>;
+        kernel<<<grid, block, smem, ctx.stream()>>>(
+            (const float *) x->data, (const float *) wn->data, act, r,
+            (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, ai_q, ai_s, slot*HCF_UP_CNT);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    static const bool preload_two = [] {
+        const char * e = getenv("LLAMA_HC_UP_PRELOAD");
+        return e != nullptr && atoi(e) == 2;
+    }();
+    if (preload_two) {
+        hcf_up_launch_aiprep_bf16<T, 2>(ctx, dst, ai_q, ai_s, linear);
+    } else {
+        hcf_up_launch_aiprep_bf16<T, HCF_UP_PRE>(ctx, dst, ai_q, ai_s, linear);
+    }
 }
 
 template <int T>
@@ -1711,6 +1877,14 @@ static void hcf_up_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, vo
     }
 
 void ggml_cuda_op_dsv4_hc_down(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->src[2]->type == GGML_TYPE_Q5_K) {
+        ggml_cuda_q4f_hc_down_q5k(ctx, dst, nullptr);
+        return;
+    }
+    if (dst->src[2]->type == GGML_TYPE_Q8_0 && ggml_cuda_q4p_hc_enabled()) {
+        ggml_cuda_q4p_hc_down_q8(ctx, dst, nullptr);
+        return;
+    }
     HCF_DISPATCH(hcf_down_launch, (int) dst->src[0]->ne[2], ctx, dst, nullptr);
 }
 
@@ -1733,21 +1907,82 @@ bool ggml_cuda_dsv4_hc_post_down_supported(const ggml_tensor * hpost, const ggml
 }
 
 void ggml_cuda_op_dsv4_hc_post_down(ggml_backend_cuda_context & ctx, const ggml_tensor * hpost, ggml_tensor * down) {
+    if (down->src[2]->type == GGML_TYPE_Q5_K) {
+        ggml_cuda_q4f_hc_down_q5k(ctx, down, hpost);
+        return;
+    }
+    if (down->src[2]->type == GGML_TYPE_Q8_0 && ggml_cuda_q4p_hc_enabled()) {
+        ggml_cuda_q4p_hc_down_q8(ctx, down, hpost);
+        return;
+    }
     HCF_DISPATCH(hcf_down_launch, (int) down->src[0]->ne[2], ctx, down, hpost);
 }
 
 void ggml_cuda_op_dsv4_hc_up(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->src[3]->type == GGML_TYPE_Q6_K) {
+        ggml_cuda_q4p_hc_up_q6k(ctx, dst, nullptr, false);
+        return;
+    }
+    if (dst->src[3]->type == GGML_TYPE_Q5_K) {
+        ggml_cuda_q4f_hc_up_q5k(ctx, dst, nullptr, false);
+        return;
+    }
     HCF_DISPATCH(hcf_up_launch, (int) dst->src[0]->ne[2], ctx, dst, nullptr, false);
 }
 
 bool ggml_cuda_dsv4_hc_up_q8_supported(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    if (dst->src[3]->type == GGML_TYPE_Q6_K) {
+        return ggml_cuda_q4p_hc_up_q8_supported(ctx, dst);
+    }
+    if (dst->src[3]->type == GGML_TYPE_Q5_K) {
+        return ggml_cuda_q4f_hc_up_q5k_q8_supported(ctx, dst);
+    }
     const int64_t n_embd = dst->src[0]->ne[0];
     return n_embd % QK8_1 == 0 && n_embd/QK8_1 <= HCF_UP_CNT && hcf_up_cnt_slot(ctx) >= 0 &&
         dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) && ggml_nelements(dst) == n_embd*dst->src[0]->ne[2];
 }
 
 void ggml_cuda_op_dsv4_hc_up_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8, bool swizzle) {
+    if (dst->src[3]->type == GGML_TYPE_Q6_K) {
+        ggml_cuda_q4p_hc_up_q6k(ctx, dst, q8, swizzle);
+        return;
+    }
+    if (dst->src[3]->type == GGML_TYPE_Q5_K) {
+        ggml_cuda_q4f_hc_up_q5k(ctx, dst, q8, swizzle);
+        return;
+    }
     HCF_DISPATCH(hcf_up_launch, (int) dst->src[0]->ne[2], ctx, dst, q8, swizzle);
+}
+
+bool ggml_cuda_dsv4_hc_up_aiprep_supported(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    if (dst == nullptr || dst->op != GGML_OP_DSV4_HC_UP ||
+            dst->src[0] == nullptr || dst->src[1] == nullptr || dst->src[2] == nullptr || dst->src[3] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * wu = dst->src[3];
+    if (wu->type != GGML_TYPE_BF16 && wu->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (!ggml_cuda_dsv4_hc_up_supported(dst)) {
+        return false;
+    }
+    const int64_t n_embd = dst->src[0]->ne[0];
+    const int64_t T      = dst->src[0]->ne[2];
+    const int64_t R      = wu->ne[0];
+    if (n_embd % RQ4_HB != 0 || n_embd / RQ4_HB > HCF_UP_CNT || hcf_up_cnt_slot(ctx) < 0) {
+        return false;
+    }
+    if ((size_t) R * T * sizeof(float) > 48 * 1024) {
+        return false;
+    }
+    return dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+        dst->ne[0] == n_embd && dst->ne[1] == T && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+        ((uintptr_t) dst->data & 15) == 0 && ((uintptr_t) dst->src[2]->data & 15) == 0;
+}
+
+void ggml_cuda_op_dsv4_hc_up_aiprep(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        int8_t * ai_q, float * ai_s, bool linear) {
+    HCF_DISPATCH(hcf_up_launch_aiprep, (int) dst->src[0]->ne[2], ctx, dst, ai_q, ai_s, linear);
 }
 
 // [GDNGATES] Flash-Next / Qwen3-Next gated-delta-net gates in one kernel (opt-in, GGML_CUDA_GDN_GATES=1; the graph

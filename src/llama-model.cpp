@@ -2234,6 +2234,7 @@ ggml_tensor * llama_model::create_derived_tensor(ggml_backend_buffer_type_t buft
 }
 
 static bool llama_head2_prepare(ggml_tensor * output, const ggml_tensor * tok_embd, float softcap, int64_t n_vocab);
+static void llama_q8p_prepare(const std::vector<ggml_context *> & ctxs);
 void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     // the reference computes the router in F32: https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/inference/model.py#L565
     if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS || hparams.expert_router_f32) {
@@ -2938,17 +2939,49 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         const size_t bytes = ggml_nbytes(per_layer_tok_embd);
         const size_t avail = llama_moe_arena::available_memory();
         const size_t floor = llama_moe_arena::ram_headroom();
-        const bool fits = avail > 1 && avail > floor && bytes <= avail - floor;
+        size_t host_bytes = 0;
+#ifdef __linux__
+        if (!off && !force) {
+            // Anonymous host allocations are already accounted for in available RAM.
+            for (const auto & [name, t] : tensors_by_name) {
+                if (t == per_layer_tok_embd || !t->data || !t->buffer || t->view_src || !ggml_backend_buffer_is_host(t->buffer)) {
+                    continue;
+                }
+                const uintptr_t data = (uintptr_t) t->data;
+                for (const auto & mapping : ml.mappings) {
+                    const uintptr_t base = (uintptr_t) mapping->addr();
+                    if (data >= base && data - base < mapping->size()) {
+                        host_bytes += std::min(ggml_nbytes(t), SIZE_MAX - host_bytes);
+                        break;
+                    }
+                }
+            }
+        }
+#endif
+        const bool fits = avail > 1 && avail > floor && bytes <= avail - floor && host_bytes <= avail - floor - bytes;
         if (off) {
             LLAMA_LOG_INFO("%s: [PLERAM] n-gram table read on demand (LLAMA_PLE_RESIDENT=0)\n", __func__);
         } else if (!fits && !force) {
             LLAMA_LOG_WARN("%s: [PLERAM] n-gram table %zu MiB read on demand from the file: %zu MiB RAM available, "
-                    "%zu MiB kept free (LLAMA_PLE_RESIDENT=1 forces it into RAM)\n",
-                    __func__, bytes >> 20, avail >> 20, floor >> 20);
-        } else if (llama_ple_make_resident(per_layer_tok_embd)) {
-            can_prefetch.erase(per_layer_tok_embd); // resident: page read-ahead has nothing to do
-            LLAMA_LOG_INFO("%s: [PLERAM] n-gram table '%s' %zu MiB resident in host RAM (not VRAM, no disk reads; "
-                    "LLAMA_PLE_RESIDENT=0 = on-demand reads)\n", __func__, per_layer_tok_embd->name, bytes >> 20);
+                    "%zu MiB of other host weights, %zu MiB kept free (LLAMA_PLE_RESIDENT=1 forces it into RAM)\n",
+                    __func__, bytes >> 20, avail >> 20, host_bytes >> 20, floor >> 20);
+        } else {
+            int fd = -1;
+            size_t file_offset = 0;
+#ifdef __linux__
+            if (const auto * weight = ml.get_weight(per_layer_tok_embd->name);
+                    weight && weight->idx < ml.mappings.size() && ml.mappings[weight->idx] &&
+                    per_layer_tok_embd->data == (const char *) ml.mappings[weight->idx]->addr() + weight->offs &&
+                    bytes == ggml_nbytes(weight->tensor)) {
+                fd = ml.files[weight->idx]->file_id();
+                file_offset = weight->offs;
+            }
+#endif
+            if (llama_ple_make_resident(per_layer_tok_embd, fd, file_offset)) {
+                can_prefetch.erase(per_layer_tok_embd); // resident: page read-ahead has nothing to do
+                LLAMA_LOG_INFO("%s: [PLERAM] n-gram table '%s' %zu MiB resident in host RAM (not VRAM, no disk reads; "
+                        "LLAMA_PLE_RESIDENT=0 = on-demand reads)\n", __func__, per_layer_tok_embd->name, bytes >> 20);
+            }
         }
     }
 
@@ -3001,6 +3034,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     const bool head2_on = llama_head2_prepare(output, tok_embd, hparams.f_final_logit_softcapping, (int64_t) vocab.n_tokens());
     load_head_hotword(head2_on ? 1 : 0); // HOTWORD-ROWS (no-op when LLAMA_HEAD_HOTWORD is unset)
+
+    if (const char * q8p_env = getenv("GGML_CUDA_Q8P"); q8p_env != nullptr && atoi(q8p_env) != 0) {
+        std::vector<ggml_context *> q8p_ctxs;
+        q8p_ctxs.reserve(pimpl->ctxs_bufs.size());
+        for (const auto & [ctx, _] : pimpl->ctxs_bufs) {
+            if (ctx != nullptr) {
+                q8p_ctxs.push_back(ctx.get());
+            }
+        }
+        llama_q8p_prepare(q8p_ctxs);
+    }
 
     return true;
 }
@@ -3055,6 +3099,27 @@ static bool llama_head2_prepare(ggml_tensor * output, const ggml_tensor * tok_em
         return false;
     }
     return true;
+}
+
+// [Q8P] GGML_CUDA_Q8P=1 (default off): lossless in-place load-time repack of eligible Q8_0 matrices into row-local planes.
+static void llama_q8p_prepare(const std::vector<ggml_context *> & ctxs) {
+    using prepare_fn = void (*)(ggml_tensor * const *, size_t);
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    prepare_fn fn = reg ? (prepare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8p_prepare_tensors") : nullptr;
+    if (fn == nullptr) {
+        return;
+    }
+    std::vector<ggml_tensor *> q8_tensors;
+    for (ggml_context * ctx : ctxs) {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_Q8_0) {
+                q8_tensors.push_back(t);
+            }
+        }
+    }
+    if (!q8_tensors.empty()) {
+        fn(q8_tensors.data(), q8_tensors.size());
+    }
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
@@ -3713,7 +3778,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         auto * donor = tn.tensor == LLM_TENSOR_OUTPUT ? params.tensor_borrow_from->output : params.tensor_borrow_from->tok_embd;
         if (donor && ml.try_borrow_tensor(tn, ne, donor)) {
             // fork: Keep shared CPU weights resident without locking the PLE table.
-            if (const char * pin = std::getenv("LLAMA_MTP_PIN_BORROWED_HOST"); pin && std::atoi(pin) != 0) {
+            const char * pin = std::getenv("LLAMA_MTP_PIN_BORROWED_HOST");
+            const char * q4p_round = std::getenv("GGML_CUDA_Q4P_ROUND");
+            if ((pin && std::atoi(pin) != 0) || (q4p_round && std::atoi(q4p_round) != 0 && (!pin || std::atoi(pin) != 0))) {
                 params.tensor_borrow_from->pin_borrowed_host_tensor(donor);
             }
             if (tn.tensor == LLM_TENSOR_OUTPUT) {
@@ -4817,16 +4884,50 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* sj_kvarn (INKKV)  */ (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) ?
                                                     params.sj_kvarn : llama_sj_kvarn_config());
                     } else if (needs_mem_idx) {
+                        // fork (Q4ARCH-G4): wire --spec-draft-window into llama_memory_hybrid_idx so qwen4exp MTP
+                        // gets a fixed-size sliding-window + sink ring for both attention and QSA indexer caches.
+                        // When draft_attn_window >= n_ctx_seq (e.g. default 256K window at -c 131072), no token is
+                        // ever evicted; keeping n_swa=0 preserves full attention while allowing compact indexer pools
+                        // and KV-tail loans (LLAMA_Q4_MTP_UB=0 restores prior tagging).
+                        const char * q4_mtp_ub_env = std::getenv("LLAMA_Q4_MTP_UB");
+                        const bool q4_mtp_ub_on = !(q4_mtp_ub_env && std::strcmp(q4_mtp_ub_env, "0") == 0);
+                        const bool draft_window =
+                            arch == LLM_ARCH_QWEN4EXP &&
+                            params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                            cparams.draft_attn_window > 0 &&
+                            (!q4_mtp_ub_on || cparams.draft_attn_window < cparams.n_ctx_seq);
+
+                        uint32_t       kv_size_cur  = cparams.n_ctx_seq;
+                        uint32_t       n_swa_cur    = hparams.n_swa;
+                        llama_swa_type swa_type_cur = hparams.swa_type;
+
+                        if (draft_window) {
+                            // a SJ-KVaRN cache addresses its rows by position, which a recycled ring breaks
+                            GGML_ASSERT(!params.sj_kvarn.enabled() && "the MTP draft attention window needs a plain KV cache");
+
+                            const uint64_t n_seq_ring = cparams.kv_unified ? cparams.n_seq_max : 1;
+                            const uint64_t ring = GGML_PAD(
+                                    (std::min<uint64_t>(cparams.draft_attn_window, cparams.n_ctx_seq) + cparams.draft_attn_sink)*n_seq_ring +
+                                    cparams.n_ubatch, 256);
+
+                            kv_size_cur  = (uint32_t) std::min<uint64_t>(cparams.n_ctx_seq, ring);
+                            n_swa_cur    = cparams.draft_attn_window;
+                            swa_type_cur = LLAMA_SWA_TYPE_STANDARD;
+
+                            LLAMA_LOG_INFO("%s: MTP draft attention window (hybrid-idx): n_swa = %u, sink = %u, kv_size = %u (ctx %u)\n",
+                                    __func__, n_swa_cur, cparams.draft_attn_sink, kv_size_cur, cparams.n_ctx_seq);
+                        }
+
                         // sparse attention over a per-token indexer cache, in its own memory type
-                        res = new llama_memory_hybrid_idx(
+                        auto * mem = new llama_memory_hybrid_idx(
                             /* model             */ *this,
                             /* no_alloc          */ params.no_alloc,
                             /* attn_type_k       */ params.type_k,
                             /* attn_type_v       */ params.type_v,
                             /* attn_v_trans      */ !cparams.flash_attn,
-                            /* attn_kv_size      */ cparams.n_ctx_seq,
-                            /* attn_n_swa        */ hparams.n_swa,
-                            /* attn_swa_type     */ hparams.swa_type,
+                            /* attn_kv_size      */ kv_size_cur,
+                            /* attn_n_swa        */ n_swa_cur,
+                            /* attn_swa_type     */ swa_type_cur,
                             /* recurrent_type_k  */ GGML_TYPE_F32,
                             /* recurrent_type_v  */ recr_type_s,
                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
@@ -4839,6 +4940,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_recr       */ std::move(filter_recr),
                             /* filter_idx        */ std::move(filter_idx),
                             /* sj_kvarn          */ params.sj_kvarn);
+
+                        if (draft_window) {
+                            mem->set_swa_sink(cparams.draft_attn_sink);
+                        }
+
+                        res = mem;
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

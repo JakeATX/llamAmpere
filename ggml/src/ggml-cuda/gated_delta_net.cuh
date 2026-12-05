@@ -43,8 +43,15 @@ struct ggml_cuda_gated_delta_net_state_src {
     int             guard_in_place = 0;
 };
 
+struct ggml_cuda_q4p_gdn_norm_epilogue;
+
 bool ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 // same op, but writes the snapshot(s) into the cache instead of dst (see ggml_cuda_try_gdn_cache_fusion)
 void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                               ggml_cuda_gated_delta_net_fused_cache cache);
+
+// [Q4P-GDNR] same op with optional cache fusion and optional fused output gated-RMS-norm epilogue
+void ggml_cuda_op_gated_delta_net_with_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                                            const ggml_cuda_gated_delta_net_fused_cache * cache,
+                                            const ggml_cuda_q4p_gdn_norm_epilogue * norm_epi);

@@ -1585,6 +1585,10 @@ extern "C" {
     // row n_batch + s is free for the caller, e.g. for seq s (see llama_set_embeddings_nextn_rows()).
     // Returns false if the buffer cannot be used, the rows are then extracted to host memory.
     LLAMA_API bool llama_set_embeddings_nextn_dev(struct llama_context * ctx, bool value);
+    // Enable h_nextn_dev with a capped batch-row region (<= n_batch, e.g. 64 for decode-only zero-copy while prefill uses handoff).
+    LLAMA_API bool llama_set_embeddings_nextn_dev_cap(struct llama_context * ctx, int64_t max_batch_rows);
+    LLAMA_API int64_t llama_h_nextn_dev_batch_cap(const struct llama_context * ctx);
+    LLAMA_API bool llama_h_nextn_dev_last_valid(const struct llama_context * ctx);
 
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);

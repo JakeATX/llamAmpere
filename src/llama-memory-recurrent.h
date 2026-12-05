@@ -62,6 +62,7 @@ public:
     bool find_slot(const llama_ubatch & ubatch, bool dry_run = false);
 
     // TREE1SEQ (N1/N2): parent-indexed GDN tree verify and accepted-path commit replay
+    bool         q4s_tree_enabled() const { return q4s_tree_on; }
     const char * tree1seq_unsupported() const;
     bool         tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols);
     void         tree1seq_disarm(llama_seq_id seq) { tree1.erase(seq); }
@@ -77,6 +78,7 @@ public:
     ggml_tensor * get_ingr_tree_l(int32_t il) const;
     ggml_tensor * get_s_tree_base_l(int32_t il) const;
     ggml_tensor * get_r_tree_l(int32_t il) const;
+    ggml_tensor * get_p_tree_l(int32_t il) const;
 
     bool get_can_shift() const override;
 
@@ -363,6 +365,7 @@ private:
     // ggml contexts for the RS cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
 
+    bool q4s_tree_on      = false;
     bool tree1seq_arch_ok = false;
 
     struct tree1seq_state {
@@ -394,9 +397,11 @@ private:
     tree_staging_bufs          tree_ingr_bufs;
     tree_staging_bufs          tree_s_base_bufs;
     tree_staging_bufs          tree_r_bufs;
+    tree_staging_bufs          tree_p_bufs;
     std::vector<ggml_tensor *> ingr_tree_l;
     std::vector<ggml_tensor *> s_tree_base_l;
     std::vector<ggml_tensor *> r_tree_l;
+    std::vector<ggml_tensor *> p_tree_l;
     uint32_t                   tree_cap_cols = 0;
     uint32_t                   tree_cap_nt   = 0;
 
@@ -566,6 +571,7 @@ public:
     ggml_tensor *   get_ingr_tree_l(int32_t il) const;
     ggml_tensor *   get_s_tree_base_l(int32_t il) const;
     ggml_tensor *   get_r_tree_l(int32_t il) const;
+    ggml_tensor *   get_p_tree_l(int32_t il) const;
 
 private:
     const llama_memory_status status;

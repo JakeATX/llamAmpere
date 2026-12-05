@@ -233,45 +233,107 @@ inline void common_speculative_copy_append(
 // (history hist[0, n) followed by id_last), read from the virtual stream hist ++ id_last ++ span so that a match
 // overlapping its own suffix keeps repeating. The occurrence must end before hist[n_src] (n_src < 0: anywhere).
 // Empty when there is no such occurrence.
-// Token -> positions index of a fixed source hist[0, n_src) (the request prompt): the lookup visits only the positions
-// holding id_last, newest first, instead of scanning the whole prompt every round. Same result as the scan.
+// Flat 2-token bigram hash index for copy-first (both prompt-only and src=all).
+// Replaces O(n_hist) linear scans (e.g. 100K tokens/round on src=all) with O(1) incremental updates
+// and sub-microsecond newest-first chain lookups. 100% bit-identical to common_speculative_copy_find.
 struct common_speculative_copy_first_index {
-    std::unordered_map<llama_token, int32_t> head; // newest position of each token
-    std::vector<int32_t> prev;                       // previous position with the same token (-1 = none)
-    int32_t n = 0;                                   // indexed prefix length
-    int32_t n_hist_last = 0;                         // history length at the last lookup (a drop = context shift)
+    static constexpr uint32_t K_BUCKETS = 1u << 18; // 262,144 buckets (1 MiB flat array, zero per-token mallocs)
+    static constexpr uint32_t K_MASK    = K_BUCKETS - 1u;
 
-    void clear() { head.clear(); prev.clear(); n = 0; n_hist_last = 0; }
+    std::vector<int32_t> head;       // newest position p >= 1 in each bigram bucket (-1 = none)
+    std::vector<int32_t> prev;       // previous position < p in the same bucket (-1 = none)
+    int32_t n = 0;                   // indexed prefix length (positions [1, n) are indexed)
+    int32_t n_hist_last = 0;         // history length at the last lookup (a drop = context shift)
+    int32_t idx_mid = 0;             // O(1) integrity sentinel index
+    llama_token tok_first = 0;
+    llama_token tok_mid   = 0;
+    llama_token tok_last  = 0;
 
-    // extend to hist[0, n_src); a shorter source than indexed (context shift) rebuilds
-    void update(const llama_token * hist, int32_t n_src) {
-        if (n_src < n) {
-            clear();
-        }
-        prev.resize(n_src);
-        for (int32_t p = n; p < n_src; ++p) {
-            auto it = head.find(hist[p]);
-            prev[p] = it == head.end() ? -1 : it->second;
-            head[hist[p]] = p;
-        }
-        n = n_src;
+    static inline uint32_t bigram_bucket(llama_token a, llama_token b) {
+        uint64_t x = (uint64_t(uint32_t(a)) << 32) | uint64_t(uint32_t(b));
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        return uint32_t(x) & K_MASK;
     }
 
-    // most recent p < n with hist[p] == id_last and hist[p - i] == hist[n_hist - i] for i < len_min; next = p + 1
-    // (positions below stop are not searched, as the scan's scan_max)
-    common_speculative_copy_match find(const llama_token * hist, int32_t n_hist, llama_token id_last, int32_t len_min,
-            int32_t stop = 0) const {
-        common_speculative_copy_match m;
-        auto it = head.find(id_last);
-        for (int32_t p = it == head.end() ? -1 : it->second; p >= 0; p = prev[p]) {
-            if (p < stop) {
-                break; // the chain is newest first
+    static bool enabled() {
+        static const bool on = [] {
+            const char * e = std::getenv("LLAMA_SPEC_COPY_FIRST_INDEX");
+            return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+        }();
+        return on;
+    }
+
+    void clear() {
+        if (!head.empty()) {
+            std::fill(head.begin(), head.end(), -1);
+        }
+        prev.clear();
+        n = 0;
+        n_hist_last = 0;
+        idx_mid = 0;
+        tok_first = 0;
+        tok_mid   = 0;
+        tok_last  = 0;
+    }
+
+    // extend to hist[0, p_hi); a shorter source or mutated prefix sentinel rebuilds cleanly
+    void update(const llama_token * hist, int32_t p_hi) {
+        if (p_hi < 0) {
+            return;
+        }
+        if (p_hi < n || (n > 0 && (hist[0] != tok_first || hist[idx_mid] != tok_mid || hist[n - 1] != tok_last))) {
+            clear();
+        }
+        if (p_hi < 2) {
+            n = p_hi;
+            if (n == 1) {
+                tok_first = tok_mid = tok_last = hist[0];
+                idx_mid = 0;
             }
-            if (p >= n_hist || hist[p] != id_last) {
+            return;
+        }
+        if (head.empty()) {
+            head.assign(K_BUCKETS, -1);
+        }
+        if ((int32_t) prev.size() < p_hi) {
+            prev.resize(p_hi, -1);
+        }
+        const int32_t start = std::max<int32_t>(1, n);
+        for (int32_t p = start; p < p_hi; ++p) {
+            const uint32_t b = bigram_bucket(hist[p - 1], hist[p]);
+            prev[p] = head[b];
+            head[b] = p;
+        }
+        n = p_hi;
+        tok_first = hist[0];
+        idx_mid   = n / 2;
+        tok_mid   = hist[idx_mid];
+        tok_last  = hist[n - 1];
+    }
+
+    // most recent p in [max(stop, len_min - 1), p_hi) with hist[p] == id_last and
+    // hist[p - i] == hist[n_hist - i] for 1 <= i < len_min; returns next = p + 1
+    common_speculative_copy_match find(const llama_token * hist, int32_t n_hist, llama_token id_last, int32_t len_min,
+            int32_t stop = 0, int32_t p_hi = -1) const {
+        common_speculative_copy_match m;
+        const int32_t hi = p_hi >= 0 ? std::min(p_hi, n) : n;
+        if (len_min < 2 || n_hist < len_min - 1 || hi < len_min || head.empty()) {
+            return m;
+        }
+        const llama_token prev_tok = hist[n_hist - 1];
+        const int32_t p_lo = std::max<int32_t>(stop, len_min - 1);
+        const uint32_t b = bigram_bucket(prev_tok, id_last);
+        for (int32_t p = head[b]; p >= p_lo; p = prev[p]) {
+            if (p >= hi) {
                 continue;
             }
-            int32_t len = 1;
-            while (len < len_min && p - len >= 0 && hist[p - len] == hist[n_hist - len]) {
+            if (hist[p] != id_last || hist[p - 1] != prev_tok) {
+                continue;
+            }
+            int32_t len = 2;
+            while (len < len_min && hist[p - len] == hist[n_hist - len]) {
                 len++;
             }
             if (len >= len_min) {
@@ -292,13 +354,14 @@ inline std::vector<llama_token> common_speculative_copy_first_propose(
         return span;
     }
     common_speculative_copy_match m;
-    if (index != nullptr && !cp.first_src_all && n_src >= 0) {
+    const int32_t p_hi = (cp.first_src_all || n_src < 0) ? n : std::min(n, n_src);
+    if (index != nullptr && cp.first_min >= 2 && common_speculative_copy_first_index::enabled()) {
         if (n < index->n_hist_last) {
             index->clear(); // the history shrank (context shift): the indexed prefix may have moved
         }
+        index->update(hist, p_hi);
         index->n_hist_last = n;
-        index->update(hist, std::min(n, n_src));
-        m = index->find(hist, n, id_last, cp.first_min, cp.scan_max > 0 ? std::max(0, n - cp.scan_max) : 0);
+        m = index->find(hist, n, id_last, cp.first_min, cp.scan_max > 0 ? std::max(0, n - cp.scan_max) : 0, p_hi);
     } else {
         common_speculative_copy_params fp = cp;
         fp.long_min  = cp.first_min;

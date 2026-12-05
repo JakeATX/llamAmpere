@@ -5,12 +5,21 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <vector>
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
+
+#ifdef __linux__
+#include <climits>
+#include <fcntl.h>
+#include <new>
+#include <system_error>
+#include <thread>
+#endif
 
 #ifndef _WIN32
 #include <sys/mman.h>
@@ -159,7 +168,7 @@ bool llama_ple_cache::remap(int32_t * indices, size_t count) const {
     return true;
 }
 
-bool llama_ple_make_resident(const ggml_tensor * tensor) {
+bool llama_ple_make_resident(const ggml_tensor * tensor, [[maybe_unused]] int fd, [[maybe_unused]] size_t file_offset) {
     if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer)) {
         LLAMA_LOG_WARN("%s: [PLERAM] table is not a host tensor; left as is\n", __func__);
         return false;
@@ -181,15 +190,107 @@ bool llama_ple_make_resident(const ggml_tensor * tensor) {
         LLAMA_LOG_WARN("%s: [PLERAM] cannot allocate %zu MiB of RAM (%s); table read on demand\n", __func__, len >> 20, strerror(errno));
         return false;
     }
-    madvise(buf, len, MADV_HUGEPAGE);
-    constexpr size_t chunk = 64ull << 20;
-    for (size_t off = 0; off < len; off += chunk) {
-        const size_t n = std::min(chunk, len - off);
-        if (off + n < len) {   // queue the next chunk's file read while this one is copied
-            posix_madvise((void *) (first + off + n), std::min(chunk, len - off - n), POSIX_MADV_WILLNEED);
+    // Avoid synchronous THP 2 MiB compaction stalls (150+ s) when free RAM is fragmented or swap is full.
+    bool use_hugepage = false;
+    if (const char * hp = getenv("LLAMA_PLE_HUGEPAGE"); hp && *hp) {
+        use_hugepage = atoi(hp) != 0;
+    } else if (FILE * fp = fopen("/proc/meminfo", "r")) {
+        size_t mem_free_kb = 0, swap_total_kb = 0, swap_free_kb = 0;
+        char line[128];
+        while (fgets(line, sizeof(line), fp)) {
+            unsigned long long kb = 0;
+            if (sscanf(line, "MemFree: %llu kB", &kb) == 1) {
+                mem_free_kb = (size_t) kb;
+            } else if (sscanf(line, "SwapTotal: %llu kB", &kb) == 1) {
+                swap_total_kb = (size_t) kb;
+            } else if (sscanf(line, "SwapFree: %llu kB", &kb) == 1) {
+                swap_free_kb = (size_t) kb;
+            }
         }
-        memcpy((char *) buf + off, (const void *) (first + off), n);
+        fclose(fp);
+        const size_t need_kb = (len >> 10) + (2ull << 20); // len + 2 GiB headroom
+        use_hugepage = mem_free_kb >= need_kb && (swap_total_kb == 0 || swap_free_kb >= (1ull << 20));
     }
+    if (use_hugepage) {
+        madvise(buf, len, MADV_HUGEPAGE);
+    }
+    constexpr size_t chunk = 64ull << 20;
+    const int64_t t_start_us = ggml_time_us();
+    int n_threads = 1;
+    if (fd >= 0) {
+        n_threads = (int) std::max(1u, std::min(8u, std::thread::hardware_concurrency() / 2));
+        if (const char * env = getenv("LLAMA_PLE_READ_THREADS")) {
+            char * end = nullptr;
+            const long value = strtol(env, &end, 10);
+            if (*end == '\0' && value > 0) {
+                n_threads = (int) std::min<long>(value, INT_MAX);
+            }
+        }
+        const size_t n_chunks = 1 + (len - 1) / chunk;
+        n_threads = (int) std::min<size_t>(n_threads, n_chunks);
+        const size_t file_first = file_offset + (first - start);
+
+        // The read file pages stay in the page cache by default (reclaimable), so the next start copies from RAM instead of
+        // the disk; LLAMA_PLE_DROP_CACHE=1 drops them as they are read (no double page-cache footprint, every start reads disk).
+        static const bool drop_cache = [] { const char * e = getenv("LLAMA_PLE_DROP_CACHE"); return e && atoi(e) == 1; }();
+        // Drop any PTEs left by tensor validation (lets the optional fadvise above reclaim the file pages).
+        madvise((void *) first, len, MADV_DONTNEED);
+        std::atomic<int> error{0};
+        auto read_range = [&](size_t off, size_t end) {
+            while (off < end && !error.load(std::memory_order_relaxed)) {
+                const size_t n = std::min(chunk, end - off);
+                const off_t offset = (off_t) (file_first + off);
+                for (size_t done = 0; done < n;) {
+                    const ssize_t got = pread(fd, (char *) buf + off + done, n - done, offset + (off_t) done);
+                    if (got < 0 && errno == EINTR) { continue; }
+                    if (got <= 0) {
+                        error.store(got < 0 ? errno : EIO, std::memory_order_relaxed);
+                        return;
+                    }
+                    done += (size_t) got;
+                }
+                if (drop_cache) {
+                    posix_fadvise(fd, offset, (off_t) n, POSIX_FADV_DONTNEED);
+                }
+                off += n;
+            }
+        };
+
+        std::vector<std::thread> readers;
+        try {
+            readers.reserve(n_threads - 1);
+            const size_t chunks_per_thread = n_chunks / n_threads;
+            const size_t extra_chunks = n_chunks % n_threads;
+            size_t off = 0;
+            for (int i = 0; i < n_threads - 1; ++i) {
+                const size_t end = off + (chunks_per_thread + ((size_t) i < extra_chunks)) * chunk;
+                readers.emplace_back(read_range, off, end);
+                off = end;
+            }
+            read_range(off, len);
+        } catch (const std::system_error & e) {
+            error.store(e.code().value(), std::memory_order_relaxed);
+        } catch (const std::bad_alloc &) {
+            error.store(ENOMEM, std::memory_order_relaxed);
+        }
+        for (auto & reader : readers) {
+            reader.join();
+        }
+        if (const int err = error.load(std::memory_order_relaxed)) {
+            munmap(buf, len);
+            LLAMA_LOG_WARN("%s: [PLERAM] read failed (%s); table read on demand\n", __func__, strerror(err));
+            return false;
+        }
+    } else {
+        for (size_t off = 0; off < len; off += chunk) {
+            const size_t n = std::min(chunk, len - off);
+            if (off + n < len) {   // queue the next chunk's file read while this one is copied
+                posix_madvise((void *) (first + off + n), std::min(chunk, len - off - n), POSIX_MADV_WILLNEED);
+            }
+            memcpy((char *) buf + off, (const void *) (first + off), n);
+        }
+    }
+    const double read_s = (ggml_time_us() - t_start_us) / 1e6;
     mprotect(buf, len, PROT_READ);
     void * moved = mremap(buf, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, (void *) first);
     if (moved == MAP_FAILED) {
@@ -206,14 +307,13 @@ bool llama_ple_make_resident(const ggml_tensor * tensor) {
             mprotect(p, len, PROT_READ);
             munmap(buf, len);
             LLAMA_LOG_WARN("%s: [PLERAM] remap failed (%s); table copied into place instead\n", __func__, strerror(err));
-            return true;
+        } else {
+            LLAMA_LOG_WARN("%s: [PLERAM] remap into place failed (%s); table read on demand\n", __func__, strerror(err));
+            munmap(buf, len);
+            return false;
         }
-        LLAMA_LOG_WARN("%s: [PLERAM] remap into place failed (%s); table read on demand\n", __func__, strerror(err));
-        munmap(buf, len);
-        return false;
     }
-    LLAMA_LOG_INFO("%s: [PLERAM] %zu of %zu bytes moved to anonymous RAM (edge pages shared with other tensors stay mapped)\n",
-            __func__, len, bytes);
+    LLAMA_LOG_INFO("%s: [PLERAM] %zu bytes read in %.1f s by %d threads\n", __func__, len, read_s, n_threads);
     return true;
 #else
     // no in-place anonymous copy here: read every page once so the table starts in the OS file cache, and keep the

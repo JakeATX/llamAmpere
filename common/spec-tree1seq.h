@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <random>
 #include <utility>
 #include <vector>
 
@@ -71,3 +72,32 @@ common_tree1seq_walk_result common_tree1seq_walk(const common_tree1seq & t, int3
 // depth d sits at column >= d and columns rise along a path.
 std::vector<std::pair<int32_t, int32_t>> common_tree1seq_compact_moves(const common_tree1seq & t,
         const std::vector<int32_t> & path_cols);
+
+// Q4S-TREE (LLAMA_Q4S_TREE=1, default off; LLAMA_Q4S_TREE_LEAVES, default 2, clamped to 0..3):
+// MTP multi-leaf single-sequence tree drafting from the drafter's own per-depth proposals q.
+bool    common_q4s_tree_on();
+int32_t common_q4s_tree_leaves();
+
+struct common_q4s_tree_leaf_cand {
+    llama_token tok   = LLAMA_TOKEN_NULL; // alternative candidate drawn without replacement from q^(j)
+    int32_t     col   = -1;               // column index in common_tree1seq (> n_chain)
+    int32_t     depth = -1;               // chain depth (0 or 1); parent column in tree equals depth
+};
+
+struct common_q4s_tree_plan {
+    common_tree1seq tree;
+    // per chain depth d (0 <= d < n_chain): leaves in draw order j = 1, 2, ... (chain token is j = 0 at col d + 1)
+    std::vector<std::vector<common_q4s_tree_leaf_cand>> depth_leaves;
+    int32_t n_leaves = 0;
+};
+
+// Build a 1-seq tree of chain + up to max_leaves alternative leaves at depths 0 and/or 1, chosen strictly from
+// draft_q and already-drawn tokens before the target runs. Each leaf at depth d is drawn without replacement
+// from draft_q[d] restricted to untried tokens. Returns n_leaves == 0 when no leaf can be attached.
+common_q4s_tree_plan common_q4s_tree_build(
+        llama_token anchor,
+        const std::vector<llama_token> & chain,
+        const std::vector<std::vector<llama_token_data>> & draft_q,
+        int32_t max_leaves,
+        int32_t max_cols,
+        std::mt19937 & rng);

@@ -52,6 +52,7 @@ bool common_arch_shape(const std::string & arch, int32_t & n_layer, int32_t & n_
 
 // set the env values of the arch row that are not set yet (before the model load); remembers which were the user's
 void common_arch_defaults_apply(const common_params & params);
+void common_arch_defaults_sync_spec(common_params & params);
 
 // the speculative row of the arch (drafter file beside the model): fields for spec-defaults.cpp
 struct common_arch_spec_default {

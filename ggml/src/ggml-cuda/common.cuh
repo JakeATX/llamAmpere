@@ -6,6 +6,7 @@
 #include "ggml-impl.h"
 #include "ggml-cuda.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -1744,6 +1745,37 @@ struct ggml_backend_cuda_context {
     bool scratch_borrowed = false;
     void * borrowed_blas_workspace = nullptr;
 
+    // fork (Q4ARCH-G4): shared cuBLAS/cuBLASLt handle + workspace for a serialized peer context on the same device
+    struct shared_blas_t {
+        int device = -1;
+        cublasHandle_t handle = nullptr;
+        void * workspace = nullptr;
+        size_t workspace_size = 0;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+        cublasLtHandle_t lt_handle = nullptr;
+#endif
+        // host-thread mutex and cross-stream completion event so two contexts can never overlap cuBLAS/workspace use
+        std::mutex mtx;
+        cudaEvent_t last_done = nullptr;
+        uint64_t last_ctx_id = 0;
+        ~shared_blas_t() {
+            if (device < 0) { return; }
+            ggml_cuda_set_device(device);
+            if (last_done != nullptr) { CUDA_CHECK(cudaEventDestroy(last_done)); }
+            if (handle != nullptr) { CUBLAS_CHECK(cublasDestroy(handle)); }
+            if (workspace != nullptr) { CUDA_CHECK(cudaFree(workspace)); }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+            if (lt_handle != nullptr) { CUBLAS_CHECK(cublasLtDestroy(lt_handle)); }
+#endif
+        }
+    };
+    static uint64_t next_ctx_id() {
+        static std::atomic<uint64_t> seq{1};
+        return seq.fetch_add(1, std::memory_order_relaxed);
+    }
+    const uint64_t ctx_id = next_ctx_id();
+    std::shared_ptr<shared_blas_t> shared_blas[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
+
     int curr_stream_no = 0;
 
     // Per-graph-eval shared-quantize cache for the mmvq path. Several matvecs in one decode
@@ -2193,6 +2225,11 @@ struct ggml_backend_cuda_context {
     ggml_cuda_stream_context & stream_context() { return concurrent_stream_context; }
 
     cublasHandle_t cublas_handle() {
+        if (auto & sb = shared_blas[device][curr_stream_no]) {
+            GGML_ASSERT(!scratch_borrowed);
+            CUBLAS_CHECK(cublasSetStream(sb->handle, stream()));
+            return sb->handle;
+        }
         if (cublas_handles[device][curr_stream_no] == nullptr) {
             GGML_ASSERT(!scratch_borrowed);
             ggml_cuda_set_device(device);
@@ -2217,6 +2254,13 @@ struct ggml_backend_cuda_context {
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
     cublasLtHandle_t cublaslt_handle() {
+        if (auto & sb = shared_blas[device][curr_stream_no]) {
+            if (sb->lt_handle == nullptr) {
+                ggml_cuda_set_device(device);
+                CUBLAS_CHECK(cublasLtCreate(&sb->lt_handle));
+            }
+            return sb->lt_handle;
+        }
         if (cublaslt_handles[device] == nullptr) {
             ggml_cuda_set_device(device);
             CUBLAS_CHECK(cublasLtCreate(&cublaslt_handles[device]));

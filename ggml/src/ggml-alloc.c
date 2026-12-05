@@ -91,7 +91,10 @@ enum ggml_status ggml_tallocr_alloc(struct ggml_tallocr * talloc, struct ggml_te
 
 // dynamic tensor allocator
 
-#define GGML_VBUFFER_MAX_CHUNKS 16
+// fork (Q4ARCH-G4): keep the default 16-chunk budget/last-chunk rule for all existing callers; capacity 32 is only
+// activated when ggml_gallocr_set_buffers passes >16 external chunks (Qwen4 MTP mixed KV-tail loan).
+#define GGML_VBUFFER_DEFAULT_CHUNKS 16
+#define GGML_VBUFFER_MAX_CHUNKS 32
 
 // relative memory address within an allocation that can be split into multiple buffers (chunks)
 struct buffer_address {
@@ -121,6 +124,7 @@ struct ggml_dyn_tallocr {
     size_t max_chunk_size;
     size_t chunk_limits[GGML_VBUFFER_MAX_CHUNKS];
     int n_chunk_limits;
+    int max_chunks;
     struct tallocr_chunk * chunks[GGML_VBUFFER_MAX_CHUNKS];
     int n_chunks;
 
@@ -158,7 +162,7 @@ static void ggml_dyn_tallocr_remove_block(struct tallocr_chunk * chunk, int idx)
 }
 
 static int ggml_dyn_tallocr_new_chunk(struct ggml_dyn_tallocr * alloc, size_t min_size) {
-    if (alloc->n_chunks >= GGML_VBUFFER_MAX_CHUNKS) {
+    if (alloc->n_chunks >= alloc->max_chunks) {
         return -1;
     }
     struct tallocr_chunk * chunk = calloc(1, sizeof(struct tallocr_chunk));
@@ -169,7 +173,7 @@ static int ggml_dyn_tallocr_new_chunk(struct ggml_dyn_tallocr * alloc, size_t mi
     // 2. we are running out of chunks
     // backends will either manage to allocate the larger size, or report an error.
     chunk->free_blocks[0].size = alloc->n_chunk_limits ? SIZE_MAX/2 : MAX(min_size, alloc->max_chunk_size);
-    if (alloc->n_chunks == GGML_VBUFFER_MAX_CHUNKS - 1) {
+    if (alloc->n_chunks == alloc->max_chunks - 1) {
         chunk->free_blocks[0].size = SIZE_MAX/2;
     }
     alloc->chunks[alloc->n_chunks] = chunk;
@@ -359,7 +363,7 @@ static void ggml_dyn_tallocr_reset(struct ggml_dyn_tallocr * alloc) {
     for (int i = 0; i < alloc->n_chunk_limits; ++i) {
         struct tallocr_chunk * chunk = calloc(1, sizeof(struct tallocr_chunk));
         chunk->n_free_blocks = 1;
-        chunk->free_blocks[0].size = i == GGML_VBUFFER_MAX_CHUNKS - 1 ? SIZE_MAX/2 : alloc->chunk_limits[i];
+        chunk->free_blocks[0].size = i == alloc->max_chunks - 1 ? SIZE_MAX/2 : alloc->chunk_limits[i];
         alloc->chunks[alloc->n_chunks++] = chunk;
     }
 
@@ -378,6 +382,7 @@ static struct ggml_dyn_tallocr * ggml_dyn_tallocr_new(size_t alignment, size_t m
         /*.max_chunk_size = */ MIN(max_buffer_size, SIZE_MAX/2), // clamp to avoid overflows
         /*.chunk_limits   = */ {0},
         /*.n_chunk_limits = */ 0,
+        /*.max_chunks     = */ GGML_VBUFFER_DEFAULT_CHUNKS,
         /*.chunks         = */ {NULL},
         /*.n_chunks       = */ 0,
 #ifdef GGML_ALLOCATOR_DEBUG
@@ -806,6 +811,8 @@ bool ggml_gallocr_set_buffers(ggml_gallocr_t galloc, int buffer_id, ggml_backend
     struct ggml_dyn_tallocr * talloc = galloc->buf_tallocs[buffer_id];
     talloc->max_chunk_size = max_chunk_size < SIZE_MAX/2 ? max_chunk_size : SIZE_MAX/2;
     talloc->n_chunk_limits = n_buffers;
+    // fork (Q4ARCH-G4): keep the 16-chunk budget/last-chunk rule unless >16 external chunks are passed
+    talloc->max_chunks = n_buffers > GGML_VBUFFER_DEFAULT_CHUNKS ? GGML_VBUFFER_MAX_CHUNKS : GGML_VBUFFER_DEFAULT_CHUNKS;
     for (int i = 0; i < n_buffers; ++i) {
         talloc->chunk_limits[i] = ggml_backend_buffer_get_size(buffers[i]);
     }

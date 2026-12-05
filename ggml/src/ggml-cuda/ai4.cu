@@ -13,6 +13,7 @@
 #include "ai4-turbo.cuh"
 #include "ai4-exp-turbo.cuh"
 #include "ai4-decode-fast.cuh"
+#include "ai4-qwen4-fast.cuh"
 #include "ai4-turbo-ids.cuh"
 #include "ai4-swiglu-epi.cuh"
 #include "ait5a16.cuh"
@@ -1762,6 +1763,10 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
     }
     if (t == GGML_TYPE_AIT5_U && N <= 8 && !swap8 && !xperm &&
             ggml_cuda_ai5_verify_fast_try(ctx, W, xq_p, xs_p, Y, M, N, K, xsh)) {
+        return;
+    }
+    if (N <= 8 && !swap8 && !xperm &&
+            ggml_cuda_ai4_qwen4_fast_try(ctx, t, W, xq_p, xs_p, Y, M, N, K, xsh)) {
         return;
     }
     if (N <= 8 && !swap8 && !xperm &&

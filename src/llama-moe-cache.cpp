@@ -3582,6 +3582,16 @@ void llama_moe_cache::calibrate(int32_t n_threads, int32_t n_threads_batch) {
     pimpl->calibrate(n_threads, n_threads_batch);
 }
 
+size_t llama_moe_cache::allocated_bytes() const {
+    size_t bytes = 0;
+    for (const auto & d : pimpl->devices) {
+        if (d.buf) {
+            bytes += d.elastic ? pimpl->el_mapped(d.buf.get()) : ggml_backend_buffer_get_size(d.buf.get());
+        }
+    }
+    return bytes;
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> res;
     for (const auto & d : pimpl->devices) {

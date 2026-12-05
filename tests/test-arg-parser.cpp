@@ -2110,6 +2110,23 @@ static void test(void) {
     }
 
     {
+        common_params kv_unified_default;
+        argv = {"binary_name", "-m", "model.gguf"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), kv_unified_default, LLAMA_EXAMPLE_SERVER));
+        assert(!kv_unified_default.kv_unified_set && !kv_unified_default.kv_unified);
+
+        common_params kv_unified_on;
+        argv.push_back("-kvu");
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), kv_unified_on, LLAMA_EXAMPLE_SERVER));
+        assert(kv_unified_on.kv_unified_set && kv_unified_on.kv_unified);
+
+        common_params kv_unified_off;
+        argv.back() = "--no-kv-unified";
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), kv_unified_off, LLAMA_EXAMPLE_SERVER));
+        assert(kv_unified_off.kv_unified_set && !kv_unified_off.kv_unified);
+    }
+
+    {
         printf("test-arg-parser: test KVNP --kv-gpu-tokens default with several sequences\n\n");
         auto conv = [&](std::vector<std::string> a, int np, bool unified) {
             common_params p;
@@ -2122,7 +2139,8 @@ static void test(void) {
         assert(conv(sj, 1, false) == 32768);   // one sequence: default unchanged
         assert(conv(sj, 2, false) == 0);       // -np 2
         assert(conv(sj, 2, true)  == 0);       // -np 2 --kv-unified (SJ-KVaRN keeps one stream per sequence)
-        assert(conv(sj, 4, true)  == 0);       // server -np auto = 4 slots + unified
+        assert(conv(sj, 4, false) == 0);       // server -np auto = 4 slots
+        assert(conv(sj, 4, true)  == 0);       // server -np auto with --kv-unified
         assert(conv(sj_x, 2, false) == 32768); // explicit value kept (the kv cache still reports the error)
         assert(conv(sj_x, 1, false) == 32768);
     }

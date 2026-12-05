@@ -19,7 +19,9 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -588,12 +590,33 @@ struct common_params_speculative {
         }
 
         // copy-first: one snapshot per span token, so every partial span accept rolls back in place (the server caps
-        // the span at n_rs_seq); a recurrent snapshot of the targets it serves (Inkling2 short conv) is small
-        if (copy_first > 0 && n > 0 && !copy_snap) {
-            n = std::max(n, (uint32_t) std::min(copy_first, 128)); // common_speculative_copy_params::FIRST_MAX
+        // the span at n_rs_seq); a recurrent snapshot of the targets it serves (Inkling2 short conv) is small.
+        // Opt-in LLAMA_SPEC_COPY_FIRST_DECOUPLE (0/unset=off, 1=cap 4, 2..8=explicit cap): allow copy-first spans
+        // to exceed MTP's draft.n_max (e.g. PIPESTOP_NMAX=3, copy_first=4 on shift-layout targets) without raising
+        // MTP's own draft width.
+        if (copy_first > 0 && n > 0) {
+            if (!copy_snap) {
+                n = std::max(n, (uint32_t) std::min(copy_first, 128)); // common_speculative_copy_params::FIRST_MAX
+            } else if (const int32_t dcap = copy_first_decouple_cap(); dcap > 0) {
+                n = std::max(n, (uint32_t) std::min(copy_first, dcap));
+            }
         }
 
         return n;
+    }
+
+    static int32_t copy_first_decouple_cap() {
+        const char * e = std::getenv("LLAMA_SPEC_COPY_FIRST_DECOUPLE");
+        if (!e || !*e) {
+            return 0;
+        }
+        errno = 0;
+        char * end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        if (errno != 0 || end == e || *end != '\0' || v <= 0) {
+            return 0;
+        }
+        return v == 1 ? 4 : (int32_t) std::min<long>(v, 8);
     }
 };
 
@@ -712,6 +735,7 @@ struct common_params {
     bool    fit_params         = true;  // whether to fit unset model/context parameters to free device memory
     bool    fit_ram_only       = false; // fork: launcher host RAM budget without device auto-fit (LLAMA_LAUNCHER_FIT_RAM=1)
     bool    n_cpu_moe_auto     = false; // --n-cpu-moe auto: fit resident expert layers into free VRAM (#224)
+    bool    n_cpu_moe_set      = false; // numeric --n-cpu-moe, including 0 (which adds no overrides)
     bool    fit_params_print   = false; // print the estimated required memory to run the model
     int32_t fit_params_min_ctx = 4096;  // minimum context size to set when trying to reduce memory use
 
@@ -811,6 +835,7 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
+    bool kv_unified_set    = false; // --kv-unified or --no-kv-unified was set
     int32_t n_seq_tree     = 0;     // UZU-1T (LLAMA_SPEC_TREE): extra target sequences for tree verify paths (server sets it, 0 = none)
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
@@ -852,6 +877,7 @@ struct common_params {
     uint32_t sj_kvarn_flush_chunk = 0; // groups per decode step while an adaptive-tail flush drains (0 = one flush)
     uint32_t kv_gpu_tokens = 32768; // fork: QSA layers keep this many KV cells on the GPU; 0 = keep all of them there
     bool     kv_gpu_tokens_set = false; // --kv-gpu-tokens given explicitly (KVGPU: else the fit keeps a Qwen4 body on the card when it fits)
+    bool     kv_gpu_tokens_explicit = false; // --kv-gpu-tokens / LLAMA_ARG_KV_GPU_TOKENS given explicitly
     ggml_type cache_type_s = GGML_TYPE_F32; // recurrent (gated delta-net) state cache data type
 
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
@@ -1065,6 +1091,12 @@ struct common_params {
     std::string tts_speaker_file = "";
 
     bool is_gen_docs = false; // whether we are running inside llama-gen-docs
+
+    static constexpr int32_t n_parallel_auto_slots = 4;
+
+    bool kv_unified_for_auto_slots() const {
+        return kv_unified_set ? kv_unified : !slot_ctx.empty() || kv_unified_per_slot > 0;
+    }
 };
 
 // call once at the start of a program if it uses libcommon

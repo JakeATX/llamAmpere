@@ -2587,8 +2587,49 @@ static bool ggml_backend_sched_moe_device_supports(ggml_backend_sched_t sched,
     return supported;
 }
 
+// [Q4P_ROUND] small GET_ROWS whose src[0] is a page-locked GPU-mapped host weight (ggml_cuda_host_pin)
+// executes directly on the CUDA backend without a CPU split or a full-table GPU copy.
+using ggml_sched_pinned_get_rows_fn_t = bool (*)(ggml_backend_t, const ggml_tensor *);
+static bool ggml_backend_sched_pinned_host_get_rows_ok(ggml_backend_sched_t sched,
+        const ggml_tensor * node, int backend_id, bool allow_input_leaf = true) {
+    if (!node || node->op != GGML_OP_GET_ROWS || !node->src[0] || !node->src[0]->buffer ||
+        !ggml_backend_buffer_is_host(node->src[0]->buffer)) {
+        return false;
+    }
+    if (!allow_input_leaf && node->src[1] && (node->src[1]->flags & GGML_TENSOR_FLAG_INPUT)) {
+        return false;
+    }
+    ggml_backend_t backend = sched->backends[backend_id];
+    ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg) {
+        return false;
+    }
+    static std::mutex mu;
+    static std::vector<std::pair<ggml_backend_reg_t, ggml_sched_pinned_get_rows_fn_t>> cache;
+    ggml_sched_pinned_get_rows_fn_t fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        bool found = false;
+        for (const auto & c : cache) {
+            if (c.first == reg) {
+                fn = c.second;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            fn = (ggml_sched_pinned_get_rows_fn_t) ggml_backend_reg_get_proc_address(
+                    reg, "ggml_backend_cuda_pinned_host_get_rows_ok");
+            cache.emplace_back(reg, fn);
+        }
+    }
+    return fn != nullptr && fn(backend, node);
+}
+
 // returns the backend that should be used for the node based on the current locations
-static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor) {
+static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor,
+        bool allow_pinned_input_get_rows = true) {
     // assign pre-allocated nodes to their backend
     int cur_backend_id = ggml_backend_sched_backend_from_buffer(sched, tensor, tensor);
     if (cur_backend_id != -1) {
@@ -2622,6 +2663,15 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
         for (int b = 0; b < sched->n_backends; ++b) {
             if (ggml_backend_sched_moe_device_supports(sched, tensor, b)) {
                 SET_CAUSE(tensor, "1.moe-device");
+                return b;
+            }
+        }
+    }
+
+    if (tensor->op == GGML_OP_GET_ROWS) {
+        for (int b = 0; b < sched->n_backends; ++b) {
+            if (ggml_backend_sched_pinned_host_get_rows_ok(sched, tensor, b, allow_pinned_input_get_rows)) {
+                SET_CAUSE(tensor, "1.pinned-get-rows");
                 return b;
             }
         }
@@ -2767,13 +2817,33 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     graph->uid = ggml_graph_next_uid();
 
+    // [Q4P_ROUND] Do not offload a host-input-leaf GET_ROWS (e.g. target verify's tok_embd) to CUDA when
+    // the graph also has an unpinned host-weight GET_ROWS (e.g. per_layer_token_embd) that forces a CPU split:
+    // putting embd0 on CUDA ahead of CPU ple_emb splits verify into CUDA0 -> sync -> CPU -> CUDA0.
+    bool allow_pinned_input_get_rows = true;
+    for (int i = 0; i < graph->n_nodes; i++) {
+        struct ggml_tensor * node = graph->nodes[i];
+        if (node->op == GGML_OP_GET_ROWS && node->src[0] && node->src[0]->buffer &&
+            node->src[0]->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+            ggml_backend_buffer_is_host(node->src[0]->buffer)) {
+            bool pinned_ok = false;
+            for (int b = 0; b < sched->n_backends && !pinned_ok; ++b) {
+                pinned_ok = ggml_backend_sched_pinned_host_get_rows_ok(sched, node, b, true);
+            }
+            if (!pinned_ok) {
+                allow_pinned_input_get_rows = false;
+                break;
+            }
+        }
+    }
+
     // pass 1: assign backends to ops with pre-allocated inputs
     for (int i = 0; i < graph->n_leafs; i++) {
         struct ggml_tensor * leaf = graph->leafs[i];
         int * leaf_backend_id = &tensor_backend_id(leaf);
         // do not overwrite user assignments
         if (*leaf_backend_id == -1) {
-            *leaf_backend_id = ggml_backend_sched_backend_id_from_cur(sched, leaf);
+            *leaf_backend_id = ggml_backend_sched_backend_id_from_cur(sched, leaf, allow_pinned_input_get_rows);
         }
     }
 
@@ -2782,7 +2852,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         int * node_backend_id = &tensor_backend_id(node);
         // do not overwrite user assignments
         if (*node_backend_id == -1) {
-            *node_backend_id = ggml_backend_sched_backend_id_from_cur(sched, node);
+            *node_backend_id = ggml_backend_sched_backend_id_from_cur(sched, node, allow_pinned_input_get_rows);
 
 #if 0
             // src
@@ -3019,7 +3089,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                         int src_backend_id = tensor_backend_id(src);
                         if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id) &&
-                            !(j == 0 && ggml_backend_sched_moe_device_supports(sched, node, cur_backend_id))) {
+                            !(j == 0 && ggml_backend_sched_moe_device_supports(sched, node, cur_backend_id)) &&
+                            !(j == 0 && ggml_backend_sched_pinned_host_get_rows_ok(sched, node, cur_backend_id, allow_pinned_input_get_rows))) {
                             need_new_split = true;
                             break;
                         }
@@ -3060,7 +3131,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 GGML_ASSERT(src_backend_id != -1); // all inputs should be assigned by now
 
                 if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id) &&
-                    !(j == 0 && ggml_backend_sched_moe_device_supports(sched, node, cur_backend_id))) {
+                    !(j == 0 && ggml_backend_sched_moe_device_supports(sched, node, cur_backend_id)) &&
+                    !(j == 0 && ggml_backend_sched_pinned_host_get_rows_ok(sched, node, cur_backend_id, allow_pinned_input_get_rows))) {
                     // create a copy of the input in the split's backend
                     if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];

@@ -232,7 +232,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         ink12.version = "2026-12-03.1"; // ELASTICON: LLAMA_ELASTIC_KV=1 (ink8 table); ARENAFLIP defaults; UBLOAN opt-in (LLAMA_UBLOAN=1)
         // fork (INKSTACK): Inkling 2 Mini on a 24 GB card, one slot, the whole model on the GPU, DSpark drafter on.
         // -b 2048 -ub 1024 (ladder on): at -c 262144 the NQ file runs out of VRAM at a fixed ub 2048 (rc8b boot check, RELREADY),
-        // and --parallel 1 keeps the server from picking 4 slots + a unified KV (500 on the first 262K request).
+        // and --parallel 1 gives the entire context to one slot.
         // fork (INKUB): with one slot and no -ub/-b, 24ink takes the 24 GB auto ub ceiling instead (arch table: inkling2
         // 2048, -b 2048); the boot reserve and fit stay at 512 rows and the ladder steps prompt rows down to 1024/512
         // when 2048 does not fit (NQ at depth). LLAMA_INK_UBAUTO=0 = the fixed -ub 1024 -b 2048 above.

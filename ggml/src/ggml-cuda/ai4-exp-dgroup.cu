@@ -447,6 +447,8 @@ static void dispatch_dgroup_lay(
             else              launch_dgroup<LAY, 1, 3, 2, 10, 2304>(W, Xq, Xs, Y, M, K, n_used, n_tok, idm, stream);
             return;
         }
+        if (use_4x2 && K == 2048) { launch_dgroup<LAY, 1, 4, 2, 8, 2048>(W, Xq, Xs, Y, M, K, n_used, n_tok, idm, stream); return; }
+        if (use_4x2 && K ==  512) { launch_dgroup<LAY, 1, 4, 2, 8,  512>(W, Xq, Xs, Y, M, K, n_used, n_tok, idm, stream); return; }
     }
     if constexpr (LAY == ai4k::LAY_AIT4_U && XSH == 0) {
         if (K == 1152) {
@@ -455,6 +457,8 @@ static void dispatch_dgroup_lay(
             else              launch_dgroup<LAY, 0, 3, 2, 10, 1152>(W, Xq, Xs, Y, M, K, n_used, n_tok, idm, stream);
             return;
         }
+        if (use_4x2 && K == 2048) { launch_dgroup<LAY, 0, 4, 2, 8, 2048>(W, Xq, Xs, Y, M, K, n_used, n_tok, idm, stream); return; }
+        if (use_4x2 && K ==  512) { launch_dgroup<LAY, 0, 4, 2, 8,  512>(W, Xq, Xs, Y, M, K, n_used, n_tok, idm, stream); return; }
     }
     if constexpr (LAY == ai4k::LAY_AIT3_U && XSH == 1) {
         if (K == 2304) {
@@ -462,6 +466,8 @@ static void dispatch_dgroup_lay(
             else         launch_dgroup<LAY, 1, 3, 2, 10, 2304>(W, Xq, Xs, Y, M, K, n_used, n_tok, idm, stream);
             return;
         }
+        if (use_4x2 && K == 2048) { launch_dgroup<LAY, 1, 4, 2, 8, 2048>(W, Xq, Xs, Y, M, K, n_used, n_tok, idm, stream); return; }
+        if (use_4x2 && K ==  512) { launch_dgroup<LAY, 1, 4, 2, 8,  512>(W, Xq, Xs, Y, M, K, n_used, n_tok, idm, stream); return; }
     }
     if constexpr (LAY == ai4k::LAY_AIT3_U && XSH == 0) {
         if (K == 1152) {
@@ -469,6 +475,8 @@ static void dispatch_dgroup_lay(
             else         launch_dgroup<LAY, 0, 3, 2, 10, 1152>(W, Xq, Xs, Y, M, K, n_used, n_tok, idm, stream);
             return;
         }
+        if (use_4x2 && K == 2048) { launch_dgroup<LAY, 0, 4, 2, 8, 2048>(W, Xq, Xs, Y, M, K, n_used, n_tok, idm, stream); return; }
+        if (use_4x2 && K ==  512) { launch_dgroup<LAY, 0, 4, 2, 8,  512>(W, Xq, Xs, Y, M, K, n_used, n_tok, idm, stream); return; }
     }
     if (use_4x2) {
         launch_dgroup<LAY, XSH, 4, 2, 8>(W, Xq, Xs, Y, M, K, n_used, n_tok, idm, stream);

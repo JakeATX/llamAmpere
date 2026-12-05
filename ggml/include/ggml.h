@@ -3206,7 +3206,7 @@ extern "C" {
             float                 lo_scale,
             float                 inj_scale);
 
-    // hc_up: x, w_norm as above, down = the hc_down result, w_up [R, hc*n_embd] bf16 or q8_0 -> [n_embd, T] f32
+    // hc_up: x, w_norm as above, down = the hc_down result, w_up [R, hc*n_embd] bf16, q8_0 or q6_K -> [n_embd, T] f32
     //   result[i, t] = out_scale * sum_s xn[s*n_embd + i, t] * sigmoid(sum_k w_up[k, s*n_embd + i] * act[k, t])
     GGML_API struct ggml_tensor * ggml_dsv4_hc_up(
             struct ggml_context * ctx,

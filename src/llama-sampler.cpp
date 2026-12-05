@@ -3991,6 +3991,27 @@ struct llama_sampler_logit_bias : public llama_sampler_backend {
 
     struct ggml_tensor * inp_logit_bias;
     struct ggml_tensor * inp_logit_idxs;
+
+    // Persistent device-resident copy of static logit_bias entries allocated in backend_init(buft).
+    // Safe across multiple cached graph plan slots (LLAMA_SPEC_VGRAPH / LLAMA_Q4S_WIN) and avoids
+    // per-round H2D copies.
+    struct ggml_context * dev_ctx        = nullptr;
+    ggml_backend_buffer_t dev_buf        = nullptr;
+    struct ggml_tensor  * dev_logit_bias = nullptr;
+    struct ggml_tensor  * dev_logit_idxs = nullptr;
+
+    void free_dev() {
+        if (dev_buf != nullptr) {
+            ggml_backend_buffer_free(dev_buf);
+            dev_buf = nullptr;
+        }
+        if (dev_ctx != nullptr) {
+            ggml_free(dev_ctx);
+            dev_ctx = nullptr;
+        }
+        dev_logit_bias = nullptr;
+        dev_logit_idxs = nullptr;
+    }
 };
 
 static const char * llama_sampler_logit_bias_name(const struct llama_sampler * smpl) {
@@ -4037,7 +4058,9 @@ static struct llama_sampler * llama_sampler_logit_bias_clone(const struct llama_
 }
 
 static void llama_sampler_logit_bias_free(struct llama_sampler * smpl) {
-    delete (llama_sampler_logit_bias *) smpl->ctx;
+    auto * sctx = (llama_sampler_logit_bias *) smpl->ctx;
+    sctx->free_dev();
+    delete sctx;
 }
 
 static void llama_sampler_logit_bias_backend_apply(
@@ -4055,16 +4078,22 @@ static void llama_sampler_logit_bias_backend_apply(
 
     const size_t n = sctx->logit_bias.size();
 
-    if (sctx->inp_logit_bias == nullptr) {
-        GGML_ASSERT(sctx->inp_logit_idxs == nullptr);
+    ggml_tensor * t_bias = sctx->dev_logit_bias;
+    ggml_tensor * t_idxs = sctx->dev_logit_idxs;
+    if (t_bias == nullptr || t_idxs == nullptr) {
+        if (sctx->inp_logit_bias == nullptr) {
+            GGML_ASSERT(sctx->inp_logit_idxs == nullptr);
 
-        sctx->inp_logit_bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n);
-        ggml_set_name(sctx->inp_logit_bias, "logit_bias");
-        ggml_set_input(sctx->inp_logit_bias);
+            sctx->inp_logit_bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n);
+            ggml_set_name(sctx->inp_logit_bias, "logit_bias");
+            ggml_set_input(sctx->inp_logit_bias);
 
-        sctx->inp_logit_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
-        ggml_set_name(sctx->inp_logit_idxs, "logit_idxs");
-        ggml_set_input(sctx->inp_logit_idxs);
+            sctx->inp_logit_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+            ggml_set_name(sctx->inp_logit_idxs, "logit_idxs");
+            ggml_set_input(sctx->inp_logit_idxs);
+        }
+        t_bias = sctx->inp_logit_bias;
+        t_idxs = sctx->inp_logit_idxs;
     }
 
     // one bias row over the vocabulary, broadcast over all output rows of the block
@@ -4072,7 +4101,7 @@ static void llama_sampler_logit_bias_backend_apply(
 
     ggml_tensor * cur = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, logits->ne[0]), 0.0f);
 
-    cur = ggml_set_rows(ctx, cur, sctx->inp_logit_bias, sctx->inp_logit_idxs);
+    cur = ggml_set_rows(ctx, cur, t_bias, t_idxs);
     cur = ggml_reshape_2d(ctx, cur, logits->ne[0], 1);
 
     data->logits = ggml_add(ctx, logits, cur);
@@ -4080,7 +4109,7 @@ static void llama_sampler_logit_bias_backend_apply(
 
 static void llama_sampler_logit_bias_backend_set_input(struct llama_sampler * smpl) {
     auto * sctx = (llama_sampler_logit_bias *) smpl->ctx;
-    if (sctx->logit_bias.empty()) {
+    if (sctx->logit_bias.empty() || (sctx->dev_logit_bias != nullptr && sctx->dev_logit_idxs != nullptr)) {
         return;
     }
 
@@ -4112,7 +4141,6 @@ static bool llama_sampler_logit_bias_backend_init(
         struct llama_sampler       * smpl,
         ggml_backend_buffer_type_t   buft,
         uint32_t                     n_outputs_max_per_seq) {
-    GGML_UNUSED(buft);
     GGML_UNUSED(n_outputs_max_per_seq);
 
     auto * sctx = (llama_sampler_logit_bias *) smpl->ctx;
@@ -4121,6 +4149,44 @@ static bool llama_sampler_logit_bias_backend_init(
 
     if (sctx->logit_bias.empty()) {
         return true;
+    }
+
+    if (buft != nullptr && llama_q4s_win_enabled()) {
+        const size_t n = sctx->logit_bias.size();
+        bool valid = true;
+        std::vector<float>   data_logit_bias(n, 0.0f);
+        std::vector<int32_t> data_logit_idxs(n, 0);
+        for (size_t i = 0; i < n; ++i) {
+            const auto & lb = sctx->logit_bias[i];
+            if (lb.token < 0 || lb.token >= sctx->n_vocab) {
+                valid = false;
+                break;
+            }
+            data_logit_bias[i] = lb.bias;
+            data_logit_idxs[i] = lb.token;
+        }
+        if (valid) {
+            struct ggml_init_params gparams = {
+                /*.mem_size   =*/ 4 * ggml_tensor_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            sctx->dev_ctx = ggml_init(gparams);
+            if (sctx->dev_ctx != nullptr) {
+                sctx->dev_logit_bias = ggml_new_tensor_2d(sctx->dev_ctx, GGML_TYPE_F32, 1, n);
+                ggml_set_name(sctx->dev_logit_bias, "logit_bias_dev");
+                sctx->dev_logit_idxs = ggml_new_tensor_1d(sctx->dev_ctx, GGML_TYPE_I32, n);
+                ggml_set_name(sctx->dev_logit_idxs, "logit_idxs_dev");
+                sctx->dev_buf = ggml_backend_alloc_ctx_tensors_from_buft(sctx->dev_ctx, buft);
+                if (sctx->dev_buf != nullptr) {
+                    ggml_backend_buffer_set_usage(sctx->dev_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    ggml_backend_tensor_set(sctx->dev_logit_bias, data_logit_bias.data(), 0, ggml_nbytes(sctx->dev_logit_bias));
+                    ggml_backend_tensor_set(sctx->dev_logit_idxs, data_logit_idxs.data(), 0, ggml_nbytes(sctx->dev_logit_idxs));
+                } else {
+                    sctx->free_dev();
+                }
+            }
+        }
     }
 
     return true;

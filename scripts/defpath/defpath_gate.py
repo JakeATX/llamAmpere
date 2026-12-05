@@ -25,10 +25,10 @@ HERE = Path(__file__).resolve().parent
 
 def table(src):
     txt = Path(src).read_text()
-    m = re.search(r'R"ARCHJSON\((.*?)\)ARCHJSON"', txt, re.S)
-    if not m:
+    parts = re.findall(r'R"ARCHJSON\((.*?)\)ARCHJSON"', txt, re.S)
+    if not parts:
         sys.exit(f'no ARCHJSON table in {src}')
-    return json.loads(m.group(1))
+    return json.loads(''.join(parts))
 
 
 def gguf_arch(path):
