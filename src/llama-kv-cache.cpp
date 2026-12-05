@@ -1209,7 +1209,8 @@ llama_kv_cache::llama_kv_cache(
                 ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                 if (n_stream != 1 || D != 256 || layer_new.sj_kvarn_bits_k != 4 || layer_new.sj_kvarn_bits_v != 4 ||
                     layer_new.sj_kvarn_body_type != GGML_TYPE_F32) {
-                    throw std::runtime_error("--kv-gpu-tokens requires single-stream scalar SJ-KVaRN 4/4 with 256-channel QSA heads");
+                    throw std::runtime_error("--kv-gpu-tokens > 0 needs one KV stream (-np 1) and scalar SJ-KVaRN 4/4 with 256-channel QSA heads; "
+                            "with -np >= 2 use --kv-gpu-tokens 0");
                 }
                 const uint32_t exact_cells = sj_kvarn.sink + std::max(sj_kvarn.tail, sj_kvarn.tail_max);
                 if (sj_kvarn.resident_cells < exact_cells + sj_kvarn.group) {

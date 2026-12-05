@@ -17,6 +17,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cinttypes>
 #include <climits>
@@ -2695,16 +2696,16 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.sj_kvarn_edge_bits_v = params.sj_kvarn_edge_bits_v;
     cparams.sj_kvarn_flush_chunk = params.sj_kvarn_flush_chunk;
     cparams.kv_gpu_tokens = params.kv_gpu_tokens;
-    // fork (KVNP, COORD 12-05): paged QSA KV (--kv-gpu-tokens > 0) works with one KV stream only; the llama-kv-cache check
-    // throws for several streams. With -np >= 2 (no --kv-unified) the default 32768 used to stop the boot with that error
-    // whenever SJ-KVaRN 4/4 was on (v0.8.0.5, Qwen4). Unless --kv-gpu-tokens was given, fall back to 0 = every QSA cell on
-    // the card (the fit then sizes the context for that); an explicit value keeps the error.
-    if (!params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 && cparams.n_seq_max > 1 && !cparams.kv_unified) {
+    // fork (KVNP, COORD 12-05): paged QSA KV (--kv-gpu-tokens > 0) works with one KV stream only, and llama-kv-cache throws
+    // for several. SJ-KVaRN keeps one stream per sequence even with --kv-unified (llama-kv-cache n_stream rule), so any
+    // n_seq_max > 1 counts: -np >= 2, the server's -np auto (4 slots) and n_seq_tree. v0.8.0.5 Qwen4 with -ctk/-ctv sjkvarn4
+    // stopped at boot there. Unless --kv-gpu-tokens was given, fall back to 0 = every QSA cell on the card (the fit then sizes
+    // the context for that); an explicit value keeps the error. The value only matters on the SJ-KVaRN QSA path.
+    if (!params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 && cparams.n_seq_max > 1) {
         cparams.kv_gpu_tokens = 0;
-        static bool kvnp_logged = false;
-        if (!kvnp_logged) {
-            kvnp_logged = true;
-            LOG_INF("%s: [KVNP] %u KV streams: --kv-gpu-tokens defaults to 0 (all QSA KV on the GPU; paged KV is single-stream only)\n",
+        static std::atomic<bool> kvnp_logged{false};
+        if (params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0 && !kvnp_logged.exchange(true)) {
+            LOG_WRN("%s: [KVNP] %u sequences: --kv-gpu-tokens defaults to 0 (all QSA KV on the GPU; paged KV needs -np 1)\n",
                     __func__, cparams.n_seq_max);
         }
     }
