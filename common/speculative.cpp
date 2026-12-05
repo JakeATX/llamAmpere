@@ -83,14 +83,11 @@ bool common_speculative_verify_prestage_enabled() {
     return on;
 }
 
-// [RTPORT] LLAMA_PLE_HINT=1: hand the target each token the next check will hold (with its predecessors), so the
-// pages of its per-layer n-gram rows are read while the helper keeps drawing (see llama_ple_hint)
+// [RTPORT] LLAMA_PLE_HINT (default ON when PLE falls back to on-demand disk reads; =0 disables):
+// hand the target each token the next check will hold (with its predecessors), so the pages of its
+// per-layer n-gram rows are read while the helper keeps drawing (zero-overhead early return when RAM-resident).
 static void spec_ple_hint(llama_context * ctx_tgt, const common_speculative_draft_params & dp, const llama_tokens * drafted) {
-    static const bool on = [] {
-        const char * v = getenv("LLAMA_PLE_HINT");
-        return v && atoi(v) != 0;
-    }();
-    if (!on || !ctx_tgt) {
+    if (!ctx_tgt || !llama_ple_hint_needed(ctx_tgt)) {
         return;
     }
     constexpr int n_win = 4; // the token and three predecessors (qwen4exp uses ngram_size - 1 = 2)

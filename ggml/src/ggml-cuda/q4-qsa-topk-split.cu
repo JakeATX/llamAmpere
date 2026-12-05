@@ -14,11 +14,32 @@
 #include <cstdlib>
 #include <cstring>
 
+static bool q4_env_is_off(const char * e) {
+    if (!e || !*e) {
+        return false;
+    }
+    char lo[8] = {};
+    size_t i = 0;
+    for (; e[i] && i + 1 < sizeof(lo); ++i) {
+        char c = e[i];
+        lo[i] = (c >= 'A' && c <= 'Z') ? (char) (c + ('a' - 'A')) : c;
+    }
+    if (std::strcmp(lo, "off") == 0 || std::strcmp(lo, "false") == 0 || std::strcmp(lo, "no") == 0) {
+        return true;
+    }
+    // Reject all-zero numeric strings ("0", "00", " 0") cleanly.
+    char * end = nullptr;
+    const long val = std::strtol(e, &end, 10);
+    return end != e && val == 0;
+}
+
 static int q4_qsa_topk_hist_mode() {
     static const int m = [] {
         const char * e = std::getenv("GGML_CUDA_Q4_QSA_TOPK_HIST");
-        if (!e || !*e || std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 ||
-                std::strcmp(e, "false") == 0 || std::strcmp(e, "no") == 0) {
+        if (!e || !*e || std::strcmp(e, "auto") == 0 || std::strcmp(e, "AUTO") == 0) {
+            return -1; // auto: engage above Q4_QSA_TOPK_SPLIT's 65,536-pool ceiling (>262K ctx)
+        }
+        if (q4_env_is_off(e)) {
             return 0;
         }
         return std::strcmp(e, "2") == 0 ? 2 : 1;
@@ -856,7 +877,8 @@ bool ggml_cuda_q4_qsa_topk_split_try(
         int64_t          k,
         cudaStream_t     stream) {
     const int hist_mode = q4_qsa_topk_hist_mode();
-    if (hist_mode > 0 && ncols > 4096 && ncols <= 262144 && k >= 65 && k <= 1024 && k < ncols && nrows >= 1 && nrows <= 8) {
+    const bool hist_auto_deep = (hist_mode == -1) && ggml_cuda_q4_qsa_topk_split_enabled() && ncols > 65536;
+    if ((hist_mode > 0 || hist_auto_deep) && ncols > 4096 && ncols <= 262144 && k >= 65 && k <= 1024 && k < ncols && nrows >= 1 && nrows <= 8) {
         q4_qsa_topk_hist11_run(pool, src, dst, (int) ncols, (int) nrows, (int) k, stream);
         if (hist_mode == 2) {
             ggml_cuda_pool_alloc<int> ref_dst(pool, (size_t) nrows * (size_t) k);

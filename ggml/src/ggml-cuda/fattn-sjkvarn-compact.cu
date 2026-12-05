@@ -736,12 +736,44 @@ static __global__ void __launch_bounds__(128) fattn_sj_compact_gather_fast_check
     }
 }
 
+static constexpr int64_t FATTN_SJ_COMPACT_DIRECT_SEL_AUTO_MIN_POS = 229376; // 224K: bitset wins at 100K, direct-sel wins at 256K-1M
+
+static bool sj_compact_env_is_off(const char * e) {
+    if (!e || !*e) {
+        return false;
+    }
+    char lo[8] = {};
+    for (size_t i = 0; e[i] && i + 1 < sizeof(lo); ++i) {
+        char c = e[i];
+        lo[i] = (c >= 'A' && c <= 'Z') ? (char) (c + ('a' - 'A')) : c;
+    }
+    if (strcmp(lo, "off") == 0 || strcmp(lo, "false") == 0 || strcmp(lo, "no") == 0) {
+        return true;
+    }
+    char * end = nullptr;
+    const long val = strtol(e, &end, 10);
+    return end != e && val == 0;
+}
+
 static int sj_kvarn_compact_direct_sel_mode() {
     static const int m = [] {
         const char * e = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT_DIRECT_SEL");
-        return !e || !*e ? 0 : strcmp(e, "2") == 0 ? 2 : atoi(e) != 0 ? 1 : 0;
+        if (!e || !*e || strcmp(e, "auto") == 0 || strcmp(e, "AUTO") == 0) {
+            return -1; // auto: engage at deep context (>224K positions), where direct union beats bitset scan
+        }
+        if (sj_compact_env_is_off(e)) {
+            return 0;
+        }
+        return strcmp(e, "2") == 0 ? 2 : 1;
     }();
     return m;
+}
+
+static bool sj_kvarn_compact_direct_sel_want(const int dsel_mode, const int64_t positions, const bool fast_only) {
+    if (dsel_mode == -1) {
+        return positions > FATTN_SJ_COMPACT_DIRECT_SEL_AUTO_MIN_POS;
+    }
+    return fast_only ? (dsel_mode == 1) : (dsel_mode > 0);
 }
 
 static int sj_kvarn_compact_fast_gather_mode() {
@@ -1014,7 +1046,9 @@ static bool sj_kvarn_compact_eligible(
             return false;
         }
         size_t dsel_smem = 0;
-        const bool dsel_eligible = direct_sel_mode > 0 && sj_kvarn_compact_direct_sel_rows_meta_ok(dst, dsel_smem);
+        const int64_t pos_check = ggml_get_op_params_i32(dst, 6);
+        const bool dsel_eligible = sj_kvarn_compact_direct_sel_want(direct_sel_mode, pos_check, /*fast_only=*/false) &&
+                sj_kvarn_compact_direct_sel_rows_meta_ok(dst, dsel_smem);
         if (!q4_packed && !dsel_eligible) {
             return false;
         }
@@ -1095,8 +1129,10 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact_direct_sel_skip_rows_mask(ggml_ba
     GGML_UNUSED_VARS(ctx, dst);
     return false;
 #else
-    // Only skip rows_to_mask_bits in fast mode (=1); mode=2 needs the bitmask populated for parity verification.
-    if (sj_kvarn_compact_direct_sel_mode() != 1) {
+    // Only skip rows_to_mask_bits in fast mode (=1, or auto at >224K positions); mode=2 needs the bitmask populated for parity verification.
+    const int dsel_mode = sj_kvarn_compact_direct_sel_mode();
+    const int64_t positions = ggml_get_op_params_i32(dst, 6);
+    if (!sj_kvarn_compact_direct_sel_want(dsel_mode, positions, /*fast_only=*/true)) {
         return false;
     }
     if (ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(dst)) {
@@ -1135,7 +1171,8 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
     const int64_t positions = ggml_get_op_params_i32(dst, 6);
     const int direct_sel_mode  = sj_kvarn_compact_direct_sel_mode();
     const int fast_gather_mode = sj_kvarn_compact_fast_gather_mode();
-    const bool use_direct_sel  = packed_mask && direct_sel_mode > 0 &&
+    const bool use_direct_sel  = packed_mask &&
+            sj_kvarn_compact_direct_sel_want(direct_sel_mode, positions, /*fast_only=*/false) &&
             sj_kvarn_compact_direct_sel_rows_ok(ctx.device, dst, ctx.stream());
     if (use_direct_sel) {
         static std::atomic<bool> logged_dsel{false};

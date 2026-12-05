@@ -3194,12 +3194,33 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const bool rows_mask = [] { const char * e = getenv("LLAMA_QSA_ROWS_MASK"); if (e) return atoi(e) != 0; const char * l = getenv("LLAMA_LEAN_PROMPT"); return l && atoi(l) != 0; }();
     // [Q4_SJKVARN_COMPACT_DIRECT_SEL] Allow T=1 SJ-KVaRN decode (union_ids != nullptr) to pass sel_idx via src[8] + packed mask
     // only when rows_mask is active and context is deep enough for compact eligibility (avoids short-context scatter+expand).
-    static const bool compact_direct_sel = [] {
-        const char * e = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT_DIRECT_SEL");
+    // Mode: -1 (unset/auto) = engage at n_kv > 229376 (224K), 0 = off, 1/2 = force on.
+    static const int compact_direct_sel_mode = [] {
         const char * c = getenv("GGML_SJKVARN_COMPACT");
         const bool compact_mode1 = !c || !*c || strcmp(c, "1") == 0;
-        return compact_mode1 && e && atoi(e) != 0;
+        if (!compact_mode1) {
+            return 0;
+        }
+        const char * e = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT_DIRECT_SEL");
+        if (!e || !*e || strcmp(e, "auto") == 0 || strcmp(e, "AUTO") == 0) {
+            return -1;
+        }
+        char lo[8] = {};
+        for (size_t i = 0; e[i] && i + 1 < sizeof(lo); ++i) {
+            char ch = e[i];
+            lo[i] = (ch >= 'A' && ch <= 'Z') ? (char) (ch + ('a' - 'A')) : ch;
+        }
+        if (strcmp(lo, "off") == 0 || strcmp(lo, "false") == 0 || strcmp(lo, "no") == 0) {
+            return 0;
+        }
+        char * end = nullptr;
+        const long val = strtol(e, &end, 10);
+        if (end != e && val == 0) {
+            return 0;
+        }
+        return 1;
     }();
+    const bool compact_direct_sel = compact_direct_sel_mode > 0 || (compact_direct_sel_mode == -1 && n_kv > 229376);
     const bool use_rows_t1 = compact_direct_sel && rows_mask && n_tokens == 1 && union_ids != nullptr &&
             n_kv % 256 == 0 && GGML_PAD(std::min<int64_t>(n_kv, n_sel), 256) < n_kv / 2;
     const bool use_rows = direct_lists > 0 && eff_sel_direct &&

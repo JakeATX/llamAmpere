@@ -292,6 +292,7 @@ struct llama_context {
     bool mtp_pipe_supply(llama_token token);
     // [RTPORT] early PLE page reads, see llama_ple_hint()
     void ple_hint_add(const llama_token * window, int32_t n_window);
+    bool ple_hint_needed() const;
     void mtp_pipe_cancel();
     bool mtp_pipe_step_ok();
     bool mtp_pipe_stats(uint64_t * n_steps, uint64_t * n_deferred, uint64_t * n_cancel) const;

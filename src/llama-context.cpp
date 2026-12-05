@@ -2683,6 +2683,39 @@ struct llama_ple_hinter {
     }
 };
 
+static bool llama_ple_hint_env_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("LLAMA_PLE_HINT");
+        if (!v || !*v) {
+            return true;
+        }
+        char lo[8] = {};
+        for (size_t i = 0; v[i] && i + 1 < sizeof(lo); ++i) {
+            char c = v[i];
+            lo[i] = (c >= 'A' && c <= 'Z') ? (char) (c + ('a' - 'A')) : c;
+        }
+        if (strcmp(lo, "off") == 0 || strcmp(lo, "false") == 0 || strcmp(lo, "no") == 0) {
+            return false;
+        }
+        char * end = nullptr;
+        const long val = strtol(v, &end, 10);
+        return !(end != v && val == 0);
+    }();
+    return on;
+}
+
+bool llama_context::ple_hint_needed() const {
+    return llama_ple_hint_env_enabled() &&
+           model.arch == LLM_ARCH_QWEN4EXP &&
+           model.per_layer_tok_embd && model.hparams.ple_n_heads > 0 &&
+           !model.ple_cache &&
+           model.can_prefetch.count(model.per_layer_tok_embd) != 0;
+}
+
+bool llama_ple_hint_needed(const llama_context * ctx) {
+    return ctx && ctx->ple_hint_needed();
+}
+
 void llama_ple_hint(llama_context * ctx, const llama_token * window, int32_t n_window) {
     if (ctx) {
         ctx->ple_hint_add(window, n_window);
@@ -2692,11 +2725,9 @@ void llama_ple_hint(llama_context * ctx, const llama_token * window, int32_t n_w
 void llama_context::ple_hint_add(const llama_token * window, int32_t n_window) {
     if (!ple_hint_tried) {
         ple_hint_tried = true;
-        const char * v = getenv("LLAMA_PLE_HINT");
-        if (v && atoi(v) != 0 && model.per_layer_tok_embd && model.hparams.ple_n_heads > 0 && !model.ple_cache &&
-                model.can_prefetch.count(model.per_layer_tok_embd)) {
+        if (ple_hint_needed()) {
             ple_hint = std::make_unique<llama_ple_hinter>(model);
-            LLAMA_LOG_INFO("%s: [RTPORT] early PLE page reads on (LLAMA_PLE_HINT)\n", __func__);
+            LLAMA_LOG_INFO("%s: [RTPORT] early PLE page reads on (LLAMA_PLE_HINT, on-demand disk fallback)\n", __func__);
         }
     }
     if (ple_hint && window) {
