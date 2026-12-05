@@ -1,0 +1,50 @@
+name: CI (amp-quant, windows CPU test)
+
+on:
+  push:
+    branches:
+      - 'ci/rc-native-encoder-20261205-wintest'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-cpu-test:
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@v6
+
+      - name: Install Ninja
+        run: choco install ninja
+
+      - name: Build (MSVC CPU, shared libs)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON ^
+            -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_OPENMP=ON ^
+            -DGGML_CUDA=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=ON || exit /b 1
+          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% ^
+            --target llama-amp-cal llama-amp-quantize test-amp-quant || exit /b 1
+
+      - name: Verify binaries and run test-amp-quant (--cpu-only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = (Resolve-Path "build\bin").Path
+          $env:PATH = "$bin;$env:PATH"
+          foreach ($exe in "llama-amp-cal.exe", "llama-amp-quantize.exe", "test-amp-quant.exe") {
+            if (-not (Test-Path "$bin\$exe")) { throw "Missing $exe" }
+          }
+          $calHelp = & "$bin\llama-amp-cal.exe" --help
+          if ($LASTEXITCODE -ne 0) { throw "llama-amp-cal --help failed: $LASTEXITCODE" }
+          $calHelp | Select-Object -First 8
+          $qHelp = & "$bin\llama-amp-quantize.exe" --help
+          if ($LASTEXITCODE -ne 0) { throw "llama-amp-quantize --help failed: $LASTEXITCODE" }
+          $qHelp | Select-Object -First 8
+          & "$bin\test-amp-quant.exe" --cpu-only
+          if ($LASTEXITCODE -ne 0) { throw "test-amp-quant --cpu-only failed: $LASTEXITCODE" }
