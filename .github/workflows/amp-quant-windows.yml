@@ -1,0 +1,94 @@
+name: CI (amp-quant, windows)
+
+# CI-only verification branch (ci/rc-native-encoder-*):
+#   1. windows-cuda: MSVC + CUDA 12.4 (sm_86) build of llama-amp-cal.exe, llama-amp-quantize.exe, test-amp-quant.exe
+#   2. windows-cpu-test: MSVC CPU build + live Windows execution of test-amp-quant.exe --cpu-only (verifies Win32 FileLock,
+#      atomic MoveFileExW, GlobalMemoryStatusEx, 20,000-node iterative DFS on Windows' 1 MB stack, and E2E quantize/resume).
+on:
+  push:
+    branches:
+      - 'ci/rc-native-encoder-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-cpu-test:
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@v6
+
+      - name: Install Ninja
+        run: choco install ninja
+
+      - name: Build (MSVC CPU, shared libs)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON ^
+            -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_OPENMP=ON ^
+            -DGGML_CUDA=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=ON || exit /b 1
+          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% ^
+            --target llama-amp-cal llama-amp-quantize test-amp-quant || exit /b 1
+
+      - name: Verify binaries and run test-amp-quant (--cpu-only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = (Resolve-Path "build\bin").Path
+          $env:PATH = "$bin;$env:PATH"
+          foreach ($exe in "llama-amp-cal.exe", "llama-amp-quantize.exe", "test-amp-quant.exe") {
+            if (-not (Test-Path "$bin\$exe")) { throw "Missing $exe" }
+          }
+          & "$bin\llama-amp-cal.exe" --help | Select-Object -First 8
+          if ($LASTEXITCODE -ne 0) { throw "llama-amp-cal --help failed: $LASTEXITCODE" }
+          & "$bin\llama-amp-quantize.exe" --help | Select-Object -First 8
+          if ($LASTEXITCODE -ne 0) { throw "llama-amp-quantize --help failed: $LASTEXITCODE" }
+          & "$bin\test-amp-quant.exe" --cpu-only
+          if ($LASTEXITCODE -ne 0) { throw "test-amp-quant --cpu-only failed: $LASTEXITCODE" }
+
+  windows-cuda:
+    runs-on: windows-2022
+    timeout-minutes: 120
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@v6
+
+      - name: Install CUDA Toolkit 12.4
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: '12.4'
+          cuda_arch: x64
+
+      - name: Install Ninja
+        run: choco install ninja
+
+      - name: Build (MSVC + CUDA 12.4 sm_86, shared libs)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON ^
+            -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_OPENMP=ON ^
+            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_CUDA_FA=ON -DGGML_CUDA_GRAPHS=ON ^
+            -DGGML_CUDA_NCCL=OFF -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
+            -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=ON ^
+            -DCMAKE_CUDA_FLAGS=--diag-suppress=177,221 || exit /b 1
+          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% ^
+            --target llama-amp-cal llama-amp-quantize test-amp-quant || exit /b 1
+
+      - name: Verify CUDA binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = (Resolve-Path "build\bin").Path
+          Get-ChildItem $bin -Include *.exe,*.dll -Recurse | Select-Object Name, Length | Format-Table -AutoSize
+          foreach ($f in "llama-amp-cal.exe", "llama-amp-quantize.exe", "test-amp-quant.exe", "ggml-cuda.dll", "llama.dll") {
+            if (-not (Test-Path "$bin\$f")) { throw "Missing $f in build\bin" }
+          }
