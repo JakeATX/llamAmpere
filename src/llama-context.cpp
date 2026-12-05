@@ -8331,6 +8331,19 @@ build_graph:
     bool compute_peer_synced = false;
 
     bookkeep_stage.next(bookkeep_perf ? &bookkeep_perf->set_inputs_host_us : nullptr);
+    // [Q4S-WIN] Drain our own prior async MTP compute (e.g. kv_only catch-up on ctx->stream())
+    // before res->set_inputs(&ubatch) writes GPU-resident inputs (ggml_backend_tensor_set uses
+    // cudaStreamPerThread) once unused per-round get_state() snapshots are skipped. Never drain
+    // while mtp_pipe has a pending/prequeued token-wait kernel on the stream.
+    if (llama_q4s_win_enabled() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+            !b1_cur.active && ubatch.n_tokens <= 16 &&
+            sched_sync_pending && !ev_peer_h_nextn_only &&
+            !mtp_pipe.pending && !(mtp_pipe.active && mtp_feedback.use_previous)) {
+        ggml_backend_sched_synchronize(sched.get());
+        sched_sync_pending = false;
+        ev_peer_compute_recorded = false;
+        ev_peer_h_nextn_only = false;
+    }
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();

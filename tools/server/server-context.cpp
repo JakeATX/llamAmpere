@@ -9145,17 +9145,36 @@ private:
                                 llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
 
-                        // Opt-in skip of unused speculative state snapshot (default off; split from LLAMA_DSPARK_FRNN_DEV).
+                        // Opt-in skip of unused speculative state snapshot (default on under LLAMA_Q4S_WIN=1;
+                        // LLAMA_SPEC_SKIP_UNUSED_STATE=0 disables). Skipping avoids a synchronous GPU->CPU
+                        // h_nextn_dev readback inside common_speculative_get_state() on every round when no
+                        // checkpoint rollback can read slot.spec_ckpt.data_spec.
                         static const bool skip_unused_spec_state = [] {
                             const char * e = getenv("LLAMA_SPEC_SKIP_UNUSED_STATE");
-                            return e && *e && atoi(e) != 0;
+                            if (e && *e) {
+                                return atoi(e) != 0;
+                            }
+                            return server_q4s_win_enabled();
                         }();
+                        const int32_t spec_n_max = common_speculative_n_max(spec.get());
+                        const int32_t eff_draft_max = (server_q4s_win_enabled() && spec_n_max > 0 &&
+                                params_base.speculative.copy_tail <= 0 && params_base.speculative.copy_first <= 0 &&
+                                !params_base.speculative.grammar_forced)
+                            ? std::min(n_draft_max, spec_n_max)
+                            : n_draft_max;
                         const bool need_spec_state = !skip_unused_spec_state || use_ckpt_tgt || use_ckpt_dft ||
-                            (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_max > llama_n_rs_seq(ctx_tgt)) ||
-                            (ctx_dft && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_max > llama_n_rs_seq(ctx_dft));
+                            (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && (uint32_t) std::max(0, eff_draft_max) > llama_n_rs_seq(ctx_tgt)) ||
+                            (ctx_dft && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && (uint32_t) std::max(0, eff_draft_max) > llama_n_rs_seq(ctx_dft));
                         slot.spec_ckpt.data_spec.clear();
                         if (need_spec_state) {
                             common_speculative_get_state(spec.get(), slot.id, slot.spec_ckpt.data_spec);
+                        } else if (server_q4s_win_enabled()) {
+                            static uint64_t skipped_spec_state_rounds = 0;
+                            ++skipped_spec_state_rounds;
+                            if (skipped_spec_state_rounds == 1 || (skipped_spec_state_rounds % 2000) == 0) {
+                                SRV_WRN("[Q4S-WIN] skipped unused per-round speculative state snapshot (count=%" PRIu64 ", eff_draft_max=%d, n_rs_seq=%u; LLAMA_SPEC_SKIP_UNUSED_STATE=0 disables)\n",
+                                        skipped_spec_state_rounds, eff_draft_max, llama_n_rs_seq(ctx_tgt));
+                            }
                         }
                         if (use_ckpt_dft) {
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
