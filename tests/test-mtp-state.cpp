@@ -43,6 +43,7 @@
 #include "test-kv-writer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -50,6 +51,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #ifndef _WIN32
 #include <sys/resource.h>
@@ -834,7 +836,7 @@ static void run_mtp_pipe() {
         pos = pos0 + 1;
         token = 0;
         require(llama_mtp_pipe_decode(pipe.dft, batch, true, true) == 0, "pipe queues a step that will time out");
-        usleep(400 * 1000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
         require(llama_mtp_pipe_supply(pipe.dft, token_at(pos)), "late token");
         require(!llama_mtp_pipe_step_ok(pipe.dft), "timeout is reported");
         require(llama_mtp_pipe_decode(pipe.dft, batch, true, false) == -4, "pipeline stays off after a timeout");
@@ -2582,21 +2584,60 @@ static void decode_image(contexts & ctx, llama_pos p0, int nx, int ny, llama_seq
 // chained round, drafted from the prompt, must equal the first round of a sequential draft (one token per decode through
 // build_attn), and the chained drafts must not all be token 0. Later rounds are not compared: chained and sequential
 // drafting can part after the first round with any draft cache.
+// The two rounds may part only at a near-tie of the generated model (its logits are about 0.01): the sequential step's top
+// two logits within 1% of each other, and the chained draft took the runner-up. Which one wins depends on rounding (MSVC
+// and GCC differ).
+struct draft_steps_top2 {
+    bool on = false;
+    std::vector<std::pair<llama_token, float>> best, second; // per sequential draft step
+};
+
+// records the top two logits of each one-row result_output (a sequential draft step); the first verify batch ends the round
+static bool draft_steps_top2_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    auto * s = (draft_steps_top2 *) user_data;
+    if (ask) {
+        return s->on && t->type == GGML_TYPE_F32 && std::strcmp(t->name, "result_output") == 0;
+    }
+    if (!s->on) {
+        return true;
+    }
+    if (ggml_nrows(t) != 1) {
+        s->on = s->best.empty();
+        return true;
+    }
+    std::vector<float> x(t->ne[0]);
+    ggml_backend_tensor_get(t, x.data(), 0, ggml_nbytes(t));
+    llama_token b1 = 0, b2 = -1;
+    for (llama_token i = 1; i < (llama_token) x.size(); ++i) {
+        b1 = x[i] > x[b1] ? i : b1;
+    }
+    for (llama_token i = 0; i < (llama_token) x.size(); ++i) {
+        b2 = i != b1 && (b2 < 0 || x[i] > x[b2]) ? i : b2;
+    }
+    s->best.push_back({ b1, x[b1] });
+    s->second.push_back({ b2, x[b2] });
+    return true;
+}
+
 static void run_sj_draft_chain(llama_model * model, const cache_config & sj_config, llama_pos prompt_end) {
     cache_config config = sj_config;
     config.sj_draft = true;
     cache_config config_seq = config;
     config_seq.sequential = true;
 
+    draft_steps_top2 steps;
     contexts chained(model, config);
-    contexts sequential(model, config_seq);
+    contexts sequential(model, config_seq, 128, COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 0, 2, 4096, nullptr, nullptr, true,
+            draft_steps_top2_cb, &steps);
     schedule got[2];
     contexts * ctxs[2] = { &chained, &sequential };
     for (int i = 0; i < 2; ++i) {
         prefill(*ctxs[i], 0, prompt_end, 0);
         common_speculative_begin(ctxs[i]->spec, 0, llama_tokens(prompt_end, 0));
         llama_pos pos = prompt_end;
+        steps.on = i == 1;
         got[i] = generate(*ctxs[i], 0, pos, 0, 8);
+        steps.on = false;
     }
     // past sink + tail (128 + 128 here) the draft cache seals records, and the chain must read them
     const int32_t sealed_end = llama_sj_kvarn_seq_sealed_end(chained.dft, 0);
@@ -2613,14 +2654,28 @@ static void run_sj_draft_chain(llama_model * model, const cache_config & sj_conf
         require(any_nonzero, i == 0 ? "chained SJ-KVaRN drafts are not all token 0" : "sequential SJ-KVaRN drafts are not all token 0");
     }
     require(!got[0].tokens.empty() && !got[1].tokens.empty(), "both drafts ran");
-    if (got[0].tokens[0] != got[1].tokens[0]) {
-        fprintf(stderr, "first round: chained");
-        for (llama_token token : got[0].tokens[0]) { fprintf(stderr, " %d", token); }
-        fprintf(stderr, "; sequential");
-        for (llama_token token : got[1].tokens[0]) { fprintf(stderr, " %d", token); }
-        fprintf(stderr, "\n");
+    const llama_tokens & a = got[0].tokens[0];
+    const llama_tokens & b = got[1].tokens[0];
+    size_t k = 0;
+    while (k < a.size() && k < b.size() && a[k] == b[k]) {
+        ++k;
     }
-    require(got[0].tokens[0] == got[1].tokens[0], "the first chained SJ-KVaRN round equals the sequential round");
+    if (k < a.size() || k < b.size()) {
+        fprintf(stderr, "first round: chained");
+        for (llama_token token : a) { fprintf(stderr, " %d", token); }
+        fprintf(stderr, "; sequential");
+        for (llama_token token : b) { fprintf(stderr, " %d", token); }
+        fprintf(stderr, "\n");
+        require(k < a.size() && k < b.size() && k < steps.best.size(), "the first chained SJ-KVaRN round equals the sequential round");
+        const auto & best = steps.best[k];
+        const auto & second = steps.second[k];
+        fprintf(stderr, "step %zu: sequential best %d %.6f, runner-up %d %.6f\n", k, best.first, best.second, second.first, second.second);
+        require(b[k] == best.first && a[k] == second.first && best.second - second.second <= 0.01f * std::fabs(best.second),
+                "the first chained SJ-KVaRN round equals the sequential round up to a near-tie");
+        printf("PASS %s: chained drafting with an SJ-KVaRN draft cache to %d (draft sealed end %d), first round equal to sequential drafting up to a near-tie at step %zu\n",
+                config.name, (int) prompt_end, (int) sealed_end, k);
+        return;
+    }
     printf("PASS %s: chained drafting with an SJ-KVaRN draft cache to %d (draft sealed end %d), first round equal to sequential drafting\n", config.name, (int) prompt_end, (int) sealed_end);
 }
 
