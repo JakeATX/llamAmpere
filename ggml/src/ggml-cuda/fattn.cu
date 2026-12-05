@@ -2771,23 +2771,37 @@ bool ggml_cuda_flash_attn_ext_lists_from_rows(
     GGML_UNUSED_VARS(ctx, rows, mask, indices, counts, n_queries, ncols1, n_kv_max, n_lists);
     return false;
 #else
+    static const bool nc1_enabled = [] {
+        const char * e = std::getenv("GGML_CUDA_Q4_DIRECT_LISTS_NC1");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0 &&
+               std::strcmp(e, "off") != 0 && std::strcmp(e, "false") != 0 && std::strcmp(e, "no") != 0;
+    }();
     const int mode = ggml_cuda_flash_attn_ext_direct_lists_mode();
     const int n_cells = (int) (mask->ne[0]*(mask->type == GGML_TYPE_I32 ? 32 : 1)); // [#175] packed: one bit per cell
     const size_t smem = size_t((n_cells + 31)/32)*sizeof(uint32_t);
     const int64_t q0 = fattn_rows_q0;
     // Reserve 256 B headroom for static __shared__ warp_sums in flash_attn_rows_to_sparse_indices (no extended smem opt-in).
+    const bool ncols1_ok = (ncols1 == 1 && nc1_enabled) || ncols1 == 2 || ncols1 == 4 || ncols1 == 8;
     if (mode <= 0 || rows == nullptr || rows->type != GGML_TYPE_I32 || rows->ne[1] < q0 + n_queries || rows->ne[2] != 1 ||
-            rows->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 || smem > 48*1024 - 256 || rows->nb[0] != sizeof(int32_t) ||
-            (ncols1 != 2 && ncols1 != 4 && ncols1 != 8)) {
+            rows->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 || smem > 48*1024 - 256 ||
+            rows->nb[0] != sizeof(int32_t) || (rows->nb[1] % sizeof(int32_t)) != 0 || !ncols1_ok) {
         return false;
     }
     const int n_groups = (n_queries + ncols1 - 1)/ncols1;
     if (n_lists != n_groups) {
         return false; // query tiles are not ncols1 tokens (compact Q5/G6): keep the mask scan's layout
     }
+    if (ncols1 == 1) {
+        static std::atomic<bool> logged_nc1{false};
+        if (!logged_nc1.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_INFO("[Q4_DIRECT_LISTS_NC1] engaged (n_queries=%d, n_cells=%d, n_sel=%lld, n_kv_max=%d)\n",
+                n_queries, n_cells, (long long) rows->ne[0], n_kv_max);
+        }
+    }
     cudaStream_t stream = ctx.stream();
     const bool oob = n_queries % ncols1 != 0;
-    const auto kernel = ncols1 == 2 ? (oob ? flash_attn_rows_to_sparse_indices<2, true> : flash_attn_rows_to_sparse_indices<2, false>) :
+    const auto kernel = ncols1 == 1 ? flash_attn_rows_to_sparse_indices<1, false> :
+                        ncols1 == 2 ? (oob ? flash_attn_rows_to_sparse_indices<2, true> : flash_attn_rows_to_sparse_indices<2, false>) :
                         ncols1 == 4 ? (oob ? flash_attn_rows_to_sparse_indices<4, true> : flash_attn_rows_to_sparse_indices<4, false>) :
                                       (oob ? flash_attn_rows_to_sparse_indices<8, true> : flash_attn_rows_to_sparse_indices<8, false>);
     const ggml_cuda_kernel_launch_params launch_params(dim3(n_groups, 1, 1), dim3(256, 1, 1), smem, stream);
