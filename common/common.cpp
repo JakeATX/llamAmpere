@@ -1782,6 +1782,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
     // fork DEFPATH: the arch table's env values (LLAMA_LEAN_PROMPT per card class, ...) before anything reads them
     common_arch_defaults_apply(params);
+    common_arch_defaults_sync_spec(params);
     common_sjkvarn_tail_default_apply(params); // SJTAIL: Gemma 4 q8_0 tail default
     // fork UBDEFAULT (Jake 11-22): no -ub/-b given -> the dynamic ub ladder's ceiling follows the card. A 24 GB-class
     // card (smallest used GPU total >= 23,552 MiB) gets -ub 4096 -b >= 4096; smaller cards keep the default (512) and

@@ -43,7 +43,7 @@ struct config {
     int   n_max_default = 6;
 };
 
-static inline bool parse_float_strict(const char * v, float & out) {
+inline bool parse_float_strict(const char * v, float & out) {
     if (!v || !*v) {
         return false;
     }
@@ -59,37 +59,47 @@ static inline bool parse_float_strict(const char * v, float & out) {
     return true;
 }
 
-static inline const config & cfg() {
-    static const config c = [] {
-        config r;
-        const char * v = std::getenv("LLAMA_Q4S_PIPESTOP");
-        if (!v || !*v) {
-            return r;
-        }
-        float t = 0.0f;
-        if (!parse_float_strict(v, t)) {
-            r.invalid = true;
-            return r;
-        }
-        if (t <= 0.0f) {
-            return r;
-        }
-        r.on = true;
-        r.thr_step = (t < 1.0f) ? t : 0.35f;
-
-        float s = 0.0f;
-        if (parse_float_strict(std::getenv("LLAMA_Q4S_PIPESTOP_SURV"), s)) {
-            r.thr_surv = std::clamp(s, 0.0f, 0.999f);
-        }
-        if (const char * e = std::getenv("LLAMA_Q4S_PIPESTOP_NMIN"); e && *e) {
-            r.n_min = std::clamp(std::atoi(e), 1, 8);
-        }
-        if (const char * e = std::getenv("LLAMA_Q4S_PIPESTOP_NMAX"); e && *e) {
-            r.n_max_default = std::clamp(std::atoi(e), 1, 8);
-        }
+inline config parse_from_env() {
+    config r;
+    const char * v = std::getenv("LLAMA_Q4S_PIPESTOP");
+    if (!v || !*v) {
         return r;
-    }();
+    }
+    float t = 0.0f;
+    if (!parse_float_strict(v, t)) {
+        r.invalid = true;
+        return r;
+    }
+    if (t <= 0.0f) {
+        return r;
+    }
+    r.on = true;
+    r.thr_step = (t < 1.0f) ? t : 0.35f;
+
+    float s = 0.0f;
+    if (parse_float_strict(std::getenv("LLAMA_Q4S_PIPESTOP_SURV"), s)) {
+        r.thr_surv = std::clamp(s, 0.0f, 0.999f);
+    }
+    if (const char * e = std::getenv("LLAMA_Q4S_PIPESTOP_NMIN"); e && *e) {
+        r.n_min = std::clamp(std::atoi(e), 1, 8);
+    }
+    if (const char * e = std::getenv("LLAMA_Q4S_PIPESTOP_NMAX"); e && *e) {
+        r.n_max_default = std::clamp(std::atoi(e), 1, 8);
+    }
+    return r;
+}
+
+inline config & state() {
+    static config c = parse_from_env();
     return c;
+}
+
+inline void refresh() {
+    state() = parse_from_env();
+}
+
+inline const config & cfg() {
+    return state();
 }
 
 struct round_state {

@@ -42,6 +42,7 @@
 #include "speculative-lookconf.h"
 #include "speculative-cost-depth.h"
 #include "preset.h"
+#include "arch-defaults.h"
 #include "prompt-cache-admission.h"
 #include "server-prompt-cache-evict.h"
 #include "spec-tree.h"
@@ -3493,6 +3494,19 @@ private:
         load_progress_data load_progress_text  (this, "text_model");
         load_progress_data load_progress_mmproj(this, "mmproj_model");
         load_progress_data load_progress_spec  (this, "spec_model");
+
+        // Apply card preset and per-arch env defaults before copy-first / snapshot resolution
+        // (common_card_preset_apply_env is idempotent; common_arch_defaults_apply runs once).
+        if (!params.card_preset.empty()) {
+            try {
+                common_card_preset_apply_env(params);
+            } catch (const std::exception & e) {
+                SRV_ERR("failed to apply card preset env: %s\n", e.what());
+                return false;
+            }
+        }
+        common_arch_defaults_apply(params);
+        common_arch_defaults_sync_spec(params);
 
         // Auto is off; explicit CLI and environment opt-ins keep copy available.
         const auto & types = params.speculative.types;
