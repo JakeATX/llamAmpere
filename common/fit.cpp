@@ -1491,8 +1491,8 @@ static void common_params_fit_impl(
             };
             auto pp_headroom = [&](uint32_t n_ctx) -> int64_t {
                 const int64_t ub   = std::min<int64_t>(std::max<uint32_t>(cparams->n_ubatch, 512), 2048);
-                const int64_t slot = n_ctx / n_seq_ctx;
-                return ub * slot * 2 * 11 / 8; // f16 mask x 1.375 (padding and alignment, fitted to the 1,023 MiB point)
+                const int64_t slot = cparams->kv_unified ? n_ctx : n_ctx / n_seq_ctx; // a unified cache lets one sequence see all of it
+                return ub * slot * 2 * 11 / 8; // scaled like an f16 ubatch x slot mask, x 1.375 to meet the 1,023 MiB point
             };
             auto stock_fits_at = [&](uint32_t n_ctx, dmds_t & out, int64_t & left_min) {
                 const uint32_t saved = cparams->n_ctx;
@@ -1505,10 +1505,10 @@ static void common_params_fit_impl(
                 for (size_t id = 0; id < devs.size(); id++) {
                     const int64_t left = out[id].free - int64_t(out[id].mb.total());
                     left_min = std::min(left_min, left);
-                    // + pp headroom: the MTP ubatch handoff re-reserves the prompt graph at run time, and that buffer (an f16 mask of
-                    // ubatch x slot ctx, plus padding) is not in this measurement. 24gb_hq -np 2 at 197,632 per slot left 1,039 MiB by
-                    // this count and then failed a 1,023 MiB pp buffer; at ubatch 2048 this term is 1,061 MiB there and grows with the
-                    // slot. The ubatch is taken at most 2048: the small-card cap halves 4096 when less than 14 GiB is free.
+                    // + pp headroom: an empirical bound, not a measured buffer model. 24gb_hq -np 2 at 197,632 per slot left 1,039 MiB
+                    // by this count and then failed a 1,023 MiB prompt buffer in the MTP ubatch handoff; the term below is 1,061 MiB
+                    // there. It is fitted to that one point and unverified at -np >= 3 or above 197K per slot (-np 1 at 1M per slot
+                    // ran on the plain fit with ~1.5 GiB over the margin, so it likely reserves too much at large slots).
                     ok = ok && left >= int64_t(margins_s[id]) + pp_headroom(n_ctx);
                 }
                 cparams->n_ctx = saved;
