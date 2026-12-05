@@ -52,7 +52,7 @@ static void print_usage(const char * prog) {
            "  --allow-unweighted         Permit encoding without a calibration file (--no-cal)\n"
            "  --no-cal                   Skip calibration entirely (requires --allow-unweighted)\n"
            "\nEncoder & safety options:\n"
-           "  --quality <fast|standard>  fast: 1-pass Viterbi; standard: 2-pass + MM polish (default: standard)\n"
+           "  --quality <fast|standard|ultra> fast: 1-pass; standard: 2-pass+MM (default); ultra: blk8 LDLQ\n"
            "  --no-fold                  Disable on-the-fly algebraic norm/SwiGLU folding\n"
            "  --embd-fmt <q8_0|keep>     Token embedding format (default: q8_0; slab16 forbidden)\n"
            "  --work-dir <dir>           Resumable checkpoint directory (default: <out>.work)\n"
@@ -635,8 +635,8 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "ERROR: --no-cal skips Hessian calibration and degrades quality severely; pass --allow-unweighted to confirm\n");
         return 2;
     }
-    if (quality_str != "fast" && quality_str != "standard") {
-        fprintf(stderr, "ERROR: --quality must be 'fast' or 'standard' (got '%s')\n", quality_str.c_str());
+    if (quality_str != "fast" && quality_str != "standard" && quality_str != "ultra") {
+        fprintf(stderr, "ERROR: --quality must be 'fast', 'standard', or 'ultra' (got '%s')\n", quality_str.c_str());
         return 2;
     }
     if (embd_fmt != "q8_0" && embd_fmt != "keep") {
@@ -1003,7 +1003,7 @@ int main(int argc, char ** argv) {
 
     // 6. Streaming Encode + Verify Loop (with per-tensor resumable shards)
     ai4_v3_encode_opts enc_opts;
-    enc_opts.ldlq_mode     = AI4_V3_LDLQ_AUTO_BLK8;
+    enc_opts.ldlq_mode     = (quality_str == "ultra") ? AI4_V3_LDLQ_AUTO_BLK8 : AI4_V3_LDLQ_AUTO;
     enc_opts.mm_iters      = (quality_str == "fast") ? 0 : 2;
     enc_opts.refine_passes = (quality_str == "fast") ? 1 : 2;
     enc_opts.hess_scale    = true;

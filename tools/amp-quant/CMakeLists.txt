@@ -33,7 +33,7 @@ target_include_directories(amp-quant-core PUBLIC
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/common
 )
-target_link_libraries(amp-quant-core PUBLIC llama-common llama ggml-base Threads::Threads)
+target_link_libraries(amp-quant-core PUBLIC llama-common llama ggml ggml-base Threads::Threads)
 target_compile_features(amp-quant-core PUBLIC cxx_std_17)
 
 if (GGML_CUDA)

@@ -971,23 +971,31 @@ static void test_quantize_e2e_cli(const std::string & self_exe, bool cpu_only) {
         return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     };
 
+    auto run_shell = [](const std::string & cmd) -> int {
+#if defined(_WIN32)
+        return std::system(("\"" + cmd + "\"").c_str());
+#else
+        return std::system(cmd.c_str());
+#endif
+    };
+
     // Run 1: full encode + keep checkpoint shards
     const std::string base_cmd = "\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\" -o \"" + out_gguf.string() +
                                  "\" --work-dir \"" + user_work.string() +
                                  "\" --bpw 4.0 --no-cal --allow-unweighted --quality fast --smoke-tokens 0" +
                                  (cpu_only ? " --cpu-only -t 16" : "");
-    const int rc1 = std::system((base_cmd + " --keep-work > \"" + log1.string() + "\" 2>&1").c_str());
+    const int rc1 = run_shell(base_cmd + " --keep-work > \"" + log1.string() + "\" 2>&1");
     AMP_CHECK(rc1 == 0, "llama-amp-quantize Run 1 exited 0");
     AMP_CHECK(fs::exists(sentinel_file), "Blocker #5: sentinel file intact after Run 1");
 
     // Run 2: identical options -> instant checkpoint resume (keeping work for Run 3 mismatch check)
-    const int rc2 = std::system((base_cmd + " --keep-work > \"" + log2.string() + "\" 2>&1").c_str());
+    const int rc2 = run_shell(base_cmd + " --keep-work > \"" + log2.string() + "\" 2>&1");
     const std::string out2 = read_all(log2);
     AMP_CHECK(rc2 == 0 && out2.find("resumed=10") != std::string::npos,
               "Blocker #2: identical-config Run 2 resumes all 10 shards");
 
     // Run 3: changed option (--no-fold) WITHOUT --keep-work -> MUST reject stale shards (resumed=0) AND preserve user_work sentinel!
-    const int rc3 = std::system((base_cmd + " --no-fold > \"" + log3.string() + "\" 2>&1").c_str());
+    const int rc3 = run_shell(base_cmd + " --no-fold > \"" + log3.string() + "\" 2>&1");
     const std::string out3 = read_all(log3);
     AMP_CHECK(rc3 == 0 && out3.find("resumed=0") != std::string::npos,
               "Blocker #2: changed-config Run 3 rejects stale shards and re-encodes");
