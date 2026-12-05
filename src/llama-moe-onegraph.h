@@ -56,16 +56,25 @@ struct llama_moe_og {
 private:
     llama_moe_og() = default;
     void run();
+    void * map_alias(uint64_t src, uint64_t bytes) const;
+
+    struct og_alias {
+        uintptr_t host_begin;
+        uintptr_t host_end;
+        uintptr_t dev_begin;
+    };
 
     ggml_backend_t main_backend = nullptr;
     void (*unpin)(void *) = nullptr;
-    std::vector<void *> pinned;
+    std::vector<void *> pinned; // release tokens; each token releases exactly one registration
+    std::vector<og_alias> aliases; // sorted, immutable after create: the host worker maps copy sources
     ggml_context * ctx_dev = nullptr;
     ggml_backend_buffer_t buf_dev  = nullptr;
     ggml_backend_buffer_t buf_ring = nullptr;
     ggml_tensor * map  = nullptr; // I32 [n_expert, n_rows]
     ggml_tensor * ctrl = nullptr; // ggml-moe-onegraph.h ctrl words
     ggml_moe_og_ring * ring = nullptr;
+    ggml_moe_og_ring * ring_dev = nullptr; // device address of the ring (may differ from ring on WDDM)
     int32_t n_expert = 0, n_rows = 0;
     int32_t timeout_ms = 10000;
     serve_fn    serve;

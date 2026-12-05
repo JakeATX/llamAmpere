@@ -9,7 +9,11 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 bool ggml_cuda_moe_og_supported(const ggml_tensor * op);
 
-// page-lock a host range read-only and mapped for the copies of kernel 2 (exported as ggml_backend_cuda_moe_og_pin);
-// false if the device cannot read it at the same address
-bool ggml_backend_cuda_moe_og_pin(void * ptr, size_t size);
-void ggml_backend_cuda_moe_og_unpin(void * ptr);
+// Page-lock a host range read-only and mapped for the copies of kernel 2.
+// Returns a release token that unpins exactly this registration, or
+// null on failure; *dev receives the device alias of ptr (which may differ from ptr on WDDM).
+void * ggml_backend_cuda_moe_og_pin_alias(ggml_backend_t backend, void * ptr, size_t size, void ** dev);
+void ggml_backend_cuda_moe_og_unpin_token(void * token);
+
+// Device address of an already mapped host allocation of known size (the pinned ring).
+void * ggml_backend_cuda_moe_og_host_alias(ggml_backend_t backend, void * ptr, size_t size);
