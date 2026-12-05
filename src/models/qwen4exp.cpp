@@ -219,6 +219,11 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         ml.get_key(LLM_KV_LOOP_N_COMBO,          loop_n_combo);
         ml.get_key(LLM_KV_LOOP_CODA_LORA_LAYERS, loop_coda_n);
         ml.get_key(LLM_KV_LOOP_CD_OMEGA,         loop_cd_omega,     false);
+        // loop design and adapter: Jason Titus (loopedqwen, MIT)
+        ml.get_key(LLM_KV_LOOP_DELTA_RMS_MATCH,  loop_delta_rms,    false);
+        ml.get_key(LLM_KV_LOOP_LORA,             loop_lora_on,      false);
+        loop_n_mixer = loop_end - loop_start;
+        ml.get_key(LLM_KV_LOOP_MIXERS,           loop_n_mixer,      false);
         if (const char * e = getenv("LLAMA_LOOP_PASSES"); e && *e) {
             loop_T = (uint32_t) atoi(e);
         }
@@ -252,6 +257,9 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         }
         LLAMA_LOG_WARN("%s: [LOOPQ4] each extra pass adds %u attention layers with KV (+%u%% of %u trunk attention layers) and %u recurrent states\n",
                 __func__, n_core_attn, 100*n_core_attn/std::max(1u, n_attn), n_attn, n_core - n_core_attn);
+        // loop design and adapter: Jason Titus (loopedqwen, MIT)
+        LLAMA_LOG_WARN("%s: [LOOPQ4B] loop adapter: delta_rms_match %d, cross-pass mixer on %u of %u core layers, LoRA %s, default %u passes (LLAMA_LOOP_PASSES)\n",
+                __func__, (int) loop_delta_rms, loop_n_mixer, n_core, loop_lora_on ? "on" : "none (all B zero)", loop_T);
         if (loop_T > 1) {
             // move the MTP block's per-layer values to its new slot n_layer(), then fill the pass slots from the core
             if (hparams.n_layer_nextn) {
@@ -581,23 +589,30 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         };
 
         loop_cores.assign(loop_end - loop_start, {});
+        uint32_t n_mixer_found = 0;
         for (uint32_t il = loop_start; il < loop_end; ++il) {
             auto & c = loop_cores[il - loop_start];
             const ggml_tensor * ma = ml.get_tensor_meta(tn(LLM_TENSOR_LOOPQ_MIX_A, "weight", il).str().c_str());
-            if (!ma) {
-                throw std::runtime_error(format("qwen4exp loop: missing mixer of core layer %u", il));
+            if (ma) {
+                n_mixer_found++;
+                const int64_t r_mix = ma->ne[1];
+                c.mix_norm = create_tensor(tn(LLM_TENSOR_LOOPQ_MIX_NORM, "weight", il), {n_embd, hc}, lf);
+                c.mix_a    = create_tensor(tn(LLM_TENSOR_LOOPQ_MIX_A,    "weight", il), {hc_dim, r_mix}, lf);
+                c.mix_b    = create_tensor(tn(LLM_TENSOR_LOOPQ_MIX_B,    "weight", il), {r_mix, hc_dim}, lf);
+                c.mix_g    = create_tensor(tn(LLM_TENSOR_LOOPQ_MIX_G,    "weight", il), {hc_dim, nc}, lf);
+                c.mix_dk   = create_tensor(tn(LLM_TENSOR_LOOPQ_MIX_DK,   "weight", il), {hc_dim, nc}, lf);
             }
-            const int64_t r_mix = ma->ne[1];
-            c.mix_norm = create_tensor(tn(LLM_TENSOR_LOOPQ_MIX_NORM, "weight", il), {n_embd, hc}, lf);
-            c.mix_a    = create_tensor(tn(LLM_TENSOR_LOOPQ_MIX_A,    "weight", il), {hc_dim, r_mix}, lf);
-            c.mix_b    = create_tensor(tn(LLM_TENSOR_LOOPQ_MIX_B,    "weight", il), {r_mix, hc_dim}, lf);
-            c.mix_g    = create_tensor(tn(LLM_TENSOR_LOOPQ_MIX_G,    "weight", il), {hc_dim, nc}, lf);
-            c.mix_dk   = create_tensor(tn(LLM_TENSOR_LOOPQ_MIX_DK,   "weight", il), {hc_dim, nc}, lf);
-            const llm_tensor tg = LLM_TENSOR_LOOPQ_LORA_G;
-            load_set(c.lora, LLM_TENSOR_LOOPQ_LORA_A, LLM_TENSOR_LOOPQ_LORA_B, &tg, il);
+            if (loop_lora_on) {
+                const llm_tensor tg = LLM_TENSOR_LOOPQ_LORA_G;
+                load_set(c.lora, LLM_TENSOR_LOOPQ_LORA_A, LLM_TENSOR_LOOPQ_LORA_B, &tg, il);
+            }
+        }
+        // an adapter names how many core layers carry a mixer (default: all); a count that does not match is a broken file
+        if (n_mixer_found != loop_n_mixer) {
+            throw std::runtime_error(format("qwen4exp loop: the adapter names %u mixer layers, the file holds %u", loop_n_mixer, n_mixer_found));
         }
         loop_codas.assign(loop_coda_n, {});
-        for (uint32_t j = 0; j < loop_coda_n; ++j) {
+        for (uint32_t j = 0; j < loop_coda_n && loop_lora_on; ++j) {
             load_set(loop_codas[j].lora, LLM_TENSOR_LOOPQ_CODA_A, LLM_TENSOR_LOOPQ_CODA_B, nullptr, loop_end + j);
         }
         if (!loop_on()) {
@@ -1171,6 +1186,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     auto flat = [&](ggml_tensor * x) {
         return ggml_reshape_2d(ctx0, x, n_embd*hc, x->ne[2]);
     };
+    // loop design and adapter: Jason Titus (loopedqwen, MIT). delta_rms_match: each stream of the low-rank delta is scaled
+    // to the RMS of the state stream it joins, d * rms(ref) / rms(d)
+    auto match_rms = [&](ggml_tensor * d, ggml_tensor * ref) {
+        return ggml_mul(ctx0, d, ggml_div(ctx0, rms_stream(ref), rms_stream(d)));
+    };
 
     for (size_t oi = 0; oi < order.size(); ++oi) {
         const int il = order[oi];
@@ -1195,6 +1215,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                     ggml_tensor * s_hat = ggml_mul(ctx0, ns, rms_stream(loop_anchor));
                     ggml_tensor * delta = ggml_mul_mat(ctx0, qm.loop_ws_entry_b,
                             ggml_mul_mat(ctx0, qm.loop_ws_entry_a, ggml_concat(ctx0, flat(ns), flat(na), 0)));
+                    if (qm.loop_delta_rms) {
+                        delta = match_rms(ggml_reshape(ctx0, delta, loop_anchor), loop_anchor);
+                    }
                     ggml_tensor * x = ggml_add(ctx0, loop_anchor,
                             ggml_mul(ctx0, ggml_sub(ctx0, s_hat, loop_anchor), col(qm.loop_ws_gs, loop_combo)));
                     res_hc = ggml_add(ctx0, x, ggml_mul(ctx0, ggml_reshape(ctx0, delta, x), col(qm.loop_ws_gm, loop_combo)));
@@ -1202,11 +1225,17 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 }
                 // cross-pass mixer: x + dk x + g B_m A_m (norm_j(m_prev))
                 const auto & c = qm.loop_cores[j];
-                ggml_tensor * u = ggml_mul(ctx0, loop_m_norm, c.mix_norm);
-                ggml_tensor * delta = ggml_mul_mat(ctx0, c.mix_b, ggml_mul_mat(ctx0, c.mix_a, flat(u)));
-                res_hc = ggml_add(ctx0, ggml_add(ctx0, res_hc, ggml_mul(ctx0, res_hc, col(c.mix_dk, loop_combo))),
-                        ggml_mul(ctx0, ggml_reshape(ctx0, delta, res_hc), col(c.mix_g, loop_combo)));
-                cb(res_hc, "loop_mix_out", il);
+                if (c.mix_a) { // a core layer without a mixer slot keeps its input (the Qwen4 adapter has them at the QSA layers)
+                    ggml_tensor * u = ggml_mul(ctx0, loop_m_norm, c.mix_norm);
+                    ggml_tensor * delta = ggml_mul_mat(ctx0, c.mix_b, ggml_mul_mat(ctx0, c.mix_a, flat(u)));
+                    delta = ggml_reshape(ctx0, delta, res_hc);
+                    if (qm.loop_delta_rms) {
+                        delta = match_rms(delta, res_hc);
+                    }
+                    res_hc = ggml_add(ctx0, ggml_add(ctx0, res_hc, ggml_mul(ctx0, res_hc, col(c.mix_dk, loop_combo))),
+                            ggml_mul(ctx0, delta, col(c.mix_g, loop_combo)));
+                    cb(res_hc, "loop_mix_out", il);
+                }
                 loop_cur = c.lora;
             } else {
                 if (il >= ce && il < ce + (int) qm.loop_coda_n) {

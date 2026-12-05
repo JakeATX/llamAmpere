@@ -2970,6 +2970,11 @@ struct llama_model_qwen4exp : public llama_model_base {
     uint32_t loop_start = 0, loop_end = 0, loop_T = 1, loop_max_passes = 0, loop_n_combo = 0, loop_coda_n = 0;
     int      loop_n_phys = 0;
     float    loop_cd_omega = 0.0f;
+    // loop design and adapter: Jason Titus (loopedqwen, MIT). loop_delta_rms: the workspace and mixer low-rank deltas are
+    // rescaled per stream to the RMS of the state they join (the gate tables then hold the tanh-ed gates); loop_lora_on
+    // false: the adapter carries no LoRA (all B zero); loop_n_mixer: core layers with a cross-pass mixer (the rest skip it)
+    bool     loop_delta_rms = false, loop_lora_on = true;
+    uint32_t loop_n_mixer = 0;
     ggml_tensor * loop_ws_norm_s = nullptr, * loop_ws_norm_a = nullptr, * loop_ws_entry_a = nullptr,
                 * loop_ws_entry_b = nullptr, * loop_ws_gs = nullptr, * loop_ws_gm = nullptr;
     std::vector<loop_core> loop_cores;
