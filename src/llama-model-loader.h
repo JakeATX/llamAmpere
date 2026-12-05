@@ -104,6 +104,8 @@ struct llama_model_loader {
     mutable std::unordered_map<std::string, bool> router_bf16_exact;
     bool router_bf16_exact_check(const char * name) const;
     std::set<const ggml_tensor *> arena_tensors;
+    // fork (PINHOST): host expert tensors read into the model's one direct buffer, not into a mapping or a CPU buffer
+    std::set<const ggml_tensor *> ink_host_tensors;
     std::unique_ptr<llama_moe_arena> load_moe_arena(llama_progress_callback callback, void * user_data, bool fit_ram = false);
 
     // handle TENSOR_READ_LAZY
