@@ -139,6 +139,133 @@ static __global__ void fattn_sj_compact_mask(
     }
 }
 
+// [Q4_SJKVARN_COMPACT_PACKED] Direct 1-bit packed mask (GGML_TYPE_I32, n_kv/32 words/row) kernels:
+// skips ggml_cuda_fattn_mask_expand (50 KB -> 800 KB at 100K T=4) and shrinks count/indices mask bandwidth 16x.
+// Bit-for-bit identical indices, live_count, and compact_mask to the F16 expanded path.
+static __global__ void __launch_bounds__(64) fattn_sj_compact_count_packed(
+        const uint32_t * __restrict__ mask, const int pitch_u32, const int queries,
+        const int n_words, int32_t * __restrict__ chunk_counts) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    static_assert(warp_size == 32, "SJ compact packed count requires 32-lane warps");
+    __shared__ int warp_counts[2];
+    const int tid = threadIdx.x;
+    const int warp = tid / warp_size;
+    const int lane = tid % warp_size;
+    const int w_idx = blockIdx.x * 64 + tid;
+    uint32_t live = 0;
+    if (w_idx < n_words) {
+        for (int q = 0; q < queries; ++q) {
+            live |= mask[size_t(q) * pitch_u32 + w_idx];
+        }
+    }
+    int c = __popc(live);
+#pragma unroll
+    for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
+        c += __shfl_down_sync(0xFFFFFFFFu, c, offset);
+    }
+    if (lane == 0) {
+        warp_counts[warp] = c;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        chunk_counts[blockIdx.x] = warp_counts[0] + warp_counts[1];
+    }
+}
+
+static __global__ void __launch_bounds__(256) fattn_sj_compact_indices_packed(
+        const uint32_t * __restrict__ mask, const int pitch_u32, const int queries,
+        const int n_words, const int32_t * __restrict__ chunk_counts, const int n_chunks,
+        int32_t * __restrict__ indices, int32_t * __restrict__ total_out, const int capacity) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    static_assert(warp_size == 32, "SJ compact packed indices requires 32-lane warps");
+    constexpr int nwarps = 256 / warp_size;
+    __shared__ int warp_offsets[nwarps];
+    __shared__ int before, total;
+    const int tid = threadIdx.x;
+    const int warp = tid / warp_size;
+    const int lane = tid % warp_size;
+    if (tid == 0) {
+        int sum_before = 0, sum_all = 0;
+        for (int c = 0; c < n_chunks; ++c) {
+            sum_all += chunk_counts[c];
+            sum_before += c < blockIdx.x ? chunk_counts[c] : 0;
+        }
+        before = sum_before;
+        total = sum_all;
+    }
+    __syncthreads();
+    if (total > capacity) {
+        if (tid == 0 && blockIdx.x == 0) {
+            printf("SJ compact packed: mask union %d exceeds n_kv_max bound %d\n", total, capacity);
+            __trap();
+        }
+        return;
+    }
+    const int p0 = blockIdx.x * FATTN_SJ_COMPACT_CHUNK;
+    const int w0 = blockIdx.x * 64 + warp * 8;
+    uint32_t selected[8];
+    int count = 0;
+#pragma unroll
+    for (int item = 0; item < 8; ++item) {
+        const int w_idx = w0 + item;
+        uint32_t live = 0;
+        if (w_idx < n_words) {
+            for (int q = 0; q < queries; ++q) {
+                live |= mask[size_t(q) * pitch_u32 + w_idx];
+            }
+        }
+        selected[item] = live;
+        count += __popc(live);
+    }
+    if (lane == 0) {
+        warp_offsets[warp] = count;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int prefix = 0;
+        for (int w = 0; w < nwarps; ++w) {
+            const int count_w = warp_offsets[w];
+            warp_offsets[w] = prefix;
+            prefix += count_w;
+        }
+    }
+    __syncthreads();
+    const uint32_t earlier = lane == 0 ? 0u : (1u << lane) - 1u;
+    int item_prefix = 0;
+#pragma unroll
+    for (int item = 0; item < 8; ++item) {
+        const int dst = before + warp_offsets[warp] + item_prefix + __popc(selected[item] & earlier);
+        if (selected[item] & (1u << lane)) {
+            indices[dst] = p0 + (warp * 8 + item) * warp_size + lane;
+        }
+        item_prefix += __popc(selected[item]);
+    }
+    for (int i = total + blockIdx.x * 256 + tid; i < capacity; i += gridDim.x * 256) {
+        indices[i] = -1;
+    }
+    if (blockIdx.x == 0 && tid == 0) {
+        total_out[0] = total;
+        total_out[1] = max(256, int(GGML_PAD(total, 256)));
+    }
+}
+
+static __global__ void __launch_bounds__(256) fattn_sj_compact_mask_packed(
+        const uint32_t * __restrict__ src, const int pitch_u32,
+        const int32_t * __restrict__ indices, half * __restrict__ dst,
+        const int capacity, const int queries) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < capacity * queries) {
+        const int q = i / capacity;
+        const int p = indices[i % capacity];
+        if (p < 0) {
+            dst[i] = __float2half(-INFINITY);
+        } else {
+            const uint32_t w = src[size_t(q) * pitch_u32 + (p >> 5)];
+            dst[i] = ((w >> (p & 31)) & 1u) ? __float2half(0.0f) : __float2half(-INFINITY);
+        }
+    }
+}
+
 static __device__ __forceinline__ half fattn_sj_compact_code(
         const char * payload, const int token, const int d, const bool is_v) {
     const uint32_t bit = ggml_sj_kvarn::code_bit(token, d, is_v, 256, 128, 4);
@@ -284,19 +411,9 @@ static __global__ void fattn_sj_compact_gather_check(
     }
 }
 
-} // namespace
-#endif
-
-bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
-        void (*run_reference)(ggml_backend_cuda_context &, ggml_tensor *)) {
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-    GGML_UNUSED_VARS(ctx, dst, run_reference);
-    return false;
-#else
-    if (ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(dst)) {
-        ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_run(ctx, dst);
-        return true;
-    }
+static bool sj_kvarn_compact_eligible(
+        const int device, const ggml_tensor * dst, const bool packed_mask,
+        int & mode_out, int & capacity_out, bool & q4_heads16_out) {
     static const int mode = [] {
         // Default on (VATTN2 READY 2026-10-22: KL inside same-setup yardsticks, +15% writing); 0 = off, 2 = in-op check.
         const char * value = getenv("GGML_SJKVARN_COMPACT");
@@ -319,7 +436,17 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
         const char * value = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT");
         return value && atoi(value) != 0;
     }();
+    // [Q4_SJKVARN_COMPACT_PACKED] Opt-in direct 1-bit packed mask path (skips mask_expand, 16x less mask scan BW, default OFF).
+    static const bool q4_packed = [] {
+        const char * value = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT_PACKED");
+        return value && atoi(value) != 0;
+    }();
+    mode_out = mode;
+    q4_heads16_out = q4_heads16;
     if (mode == 0) {
+        return false;
+    }
+    if (packed_mask && (!q4_packed || mode != 1)) {
         return false;
     }
     const ggml_tensor * Q = dst->src[0];
@@ -328,7 +455,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
     const ggml_tensor * mask = dst->src[3];
     const int64_t bound = ggml_get_op_params_i32(dst, 4);
     const int64_t positions = ggml_get_op_params_i32(dst, 6);
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const int cc = ggml_cuda_info().devices[device].cc;
     float max_bias;
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(max_bias));
     const bool heads_ok = (Q->ne[2] == 24 && (K->ne[2] == 2 || (heads4 && K->ne[2] == 4))) ||
@@ -336,22 +463,93 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
     if ((cc != 800 && cc != 860) || !ampere_mma_available(cc) || max_bias != 0.0f || dst->src[5] == nullptr || dst->src[6] == nullptr ||
             ggml_flash_attn_ext_get_lse(dst) != nullptr ||
             ggml_flash_attn_ext_get_lsa_block(dst) != 0 || ggml_flash_attn_ext_get_lsa_vk(dst) ||
+            ggml_flash_attn_ext_get_sj_kvarn_streams(dst, nullptr, 0) > 0 ||
             ggml_get_op_params_i32(dst, 5) != ((4 << 8) | 4) || ggml_get_op_params_i32(dst, 7) != GGML_TYPE_F32 ||
             ggml_cuda_fattn_sj_kvarn_rot(dst) || Q->type != GGML_TYPE_F32 || Q->ne[0] != 256 || Q->nb[0] != sizeof(float) ||
             Q->ne[1] < 1 || Q->ne[1] > 5 || !heads_ok || Q->ne[3] != 1 ||
             K->ne[0] != 256 || V->ne[0] != 256 || V->ne[2] != K->ne[2] || K->ne[3] != 1 || V->ne[3] != 1 ||
             (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0 && K->type != GGML_TYPE_TQ6_0) || V->type != K->type ||
-            dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || mask == nullptr || mask->type != GGML_TYPE_F16 ||
-            mask->nb[0] != sizeof(half) || mask->ne[0] < positions || mask->ne[1] < Q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
-            Q->nb[1]%16 != 0 || mask->nb[1]%16 != 0 || mask->nb[1]/sizeof(half) > INT32_MAX ||
+            dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || mask == nullptr ||
+            mask->ne[1] < Q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 || Q->nb[1]%16 != 0 ||
             bound <= 0 || bound > max_bound || positions <= 0 || positions > (1 << 20) || positions%256 != 0) {
         return false;
+    }
+    if (packed_mask) {
+        // Resident and CLOCK body fetchers expect F16 visibility; packed compact applies only to regular VRAM bodies.
+        const ggml_tensor * body_root = dst->src[5];
+        while (body_root && body_root->view_src) {
+            body_root = body_root->view_src;
+        }
+        if (body_root && body_root->buffer) {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(body_root->buffer);
+            if (ggml_cuda_qsa_resident_is_buft(buft) || ggml_cuda_qsa_clock_is_buft(buft)) {
+                return false;
+            }
+        }
+        if (mask->type != GGML_TYPE_I32 || mask->nb[0] != sizeof(uint32_t) ||
+                mask->ne[0] * 32 < positions || (mask->nb[1] % sizeof(uint32_t)) != 0 ||
+                (mask->nb[1] / sizeof(uint32_t)) > INT32_MAX ||
+                ((uintptr_t) mask->data % sizeof(uint32_t)) != 0) {
+            return false;
+        }
+    } else {
+        if (mask->type != GGML_TYPE_F16 || mask->nb[0] != sizeof(half) ||
+                mask->ne[0] < positions || mask->nb[1]%16 != 0 || mask->nb[1]/sizeof(half) > INT32_MAX) {
+            return false;
+        }
     }
     const int capacity = int(GGML_PAD(std::min(positions, bound*Q->ne[1]), 256));
     if (capacity >= positions/2) {
         return false;
     }
-    if (q4_heads16 && Q->ne[2] == 16) {
+    capacity_out = capacity;
+    return true;
+}
+
+} // namespace
+#endif
+
+bool ggml_cuda_flash_attn_ext_sj_kvarn_compact_packed_ok(int device, const ggml_tensor * dst) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(device, dst);
+    return false;
+#else
+    int mode = 0, capacity = 0;
+    bool q4_heads16 = false;
+    return sj_kvarn_compact_eligible(device, dst, /*packed_mask=*/true, mode, capacity, q4_heads16);
+#endif
+}
+
+bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        void (*run_reference)(ggml_backend_cuda_context &, ggml_tensor *)) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(ctx, dst, run_reference);
+    return false;
+#else
+    if (ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(dst)) {
+        ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_run(ctx, dst);
+        return true;
+    }
+    const ggml_tensor * mask = dst->src[3];
+    const bool packed_mask = mask != nullptr && mask->type == GGML_TYPE_I32;
+    int mode = 0, capacity = 0;
+    bool q4_heads16 = false;
+    if (!sj_kvarn_compact_eligible(ctx.device, dst, packed_mask, mode, capacity, q4_heads16)) {
+        return false;
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const int64_t bound = ggml_get_op_params_i32(dst, 4);
+    const int64_t positions = ggml_get_op_params_i32(dst, 6);
+    if (packed_mask) {
+        static std::atomic<bool> logged_packed{false};
+        if (!logged_packed.exchange(true)) {
+            GGML_LOG_INFO("[Q4_SJKVARN_COMPACT_PACKED] engaged (n_q=%lld, hq=%lld, hkv=%lld, pos=%lld, bound=%lld, cap=%d)\n",
+                (long long) Q->ne[1], (long long) Q->ne[2], (long long) K->ne[2],
+                (long long) positions, (long long) bound, capacity);
+        }
+    } else if (q4_heads16 && Q->ne[2] == 16) {
         static std::atomic<bool> logged_q4{false};
         if (!logged_q4.exchange(true)) {
             GGML_LOG_INFO("[Q4_SJKVARN_COMPACT] engaged (n_q=%lld, hq=%lld, hkv=%lld, pos=%lld, bound=%lld, cap=%d)\n",
@@ -374,16 +572,32 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
     const int n_chunks = int((positions + FATTN_SJ_COMPACT_CHUNK - 1)/FATTN_SJ_COMPACT_CHUNK);
     ggml_cuda_pool_alloc<int32_t> chunk_counts(ctx.pool(), n_chunks);
     ggml_cuda_pool_alloc<int32_t> live_count(ctx.pool(), 2);
-    fattn_sj_compact_count<<<n_chunks, 256, 0, ctx.stream()>>>(
-        (const half *) mask->data, int(mask->nb[1]/sizeof(half)), queries, int(positions), chunk_counts.ptr);
-    CUDA_CHECK(cudaGetLastError());
-    fattn_sj_compact_indices<<<n_chunks, 256, 0, ctx.stream()>>>(
-        (const half *) mask->data, int(mask->nb[1]/sizeof(half)), queries, int(positions),
-        chunk_counts.ptr, n_chunks, indices.ptr, live_count.ptr, capacity);
-    CUDA_CHECK(cudaGetLastError());
-    fattn_sj_compact_mask<<<(capacity*queries + 255)/256, 256, 0, ctx.stream()>>>(
-        (const half *) mask->data, int(mask->nb[1]/sizeof(half)), indices.ptr, compact_mask.ptr, capacity, queries);
-    CUDA_CHECK(cudaGetLastError());
+    if (packed_mask) {
+        const uint32_t * m_u32 = (const uint32_t *) mask->data;
+        const int pitch_u32 = int(mask->nb[1] / sizeof(uint32_t));
+        const int n_words = int(positions >> 5);
+        fattn_sj_compact_count_packed<<<n_chunks, 64, 0, ctx.stream()>>>(
+            m_u32, pitch_u32, queries, n_words, chunk_counts.ptr);
+        CUDA_CHECK(cudaGetLastError());
+        fattn_sj_compact_indices_packed<<<n_chunks, 256, 0, ctx.stream()>>>(
+            m_u32, pitch_u32, queries, n_words,
+            chunk_counts.ptr, n_chunks, indices.ptr, live_count.ptr, capacity);
+        CUDA_CHECK(cudaGetLastError());
+        fattn_sj_compact_mask_packed<<<(capacity*queries + 255)/256, 256, 0, ctx.stream()>>>(
+            m_u32, pitch_u32, indices.ptr, compact_mask.ptr, capacity, queries);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        fattn_sj_compact_count<<<n_chunks, 256, 0, ctx.stream()>>>(
+            (const half *) mask->data, int(mask->nb[1]/sizeof(half)), queries, int(positions), chunk_counts.ptr);
+        CUDA_CHECK(cudaGetLastError());
+        fattn_sj_compact_indices<<<n_chunks, 256, 0, ctx.stream()>>>(
+            (const half *) mask->data, int(mask->nb[1]/sizeof(half)), queries, int(positions),
+            chunk_counts.ptr, n_chunks, indices.ptr, live_count.ptr, capacity);
+        CUDA_CHECK(cudaGetLastError());
+        fattn_sj_compact_mask<<<(capacity*queries + 255)/256, 256, 0, ctx.stream()>>>(
+            (const half *) mask->data, int(mask->nb[1]/sizeof(half)), indices.ptr, compact_mask.ptr, capacity, queries);
+        CUDA_CHECK(cudaGetLastError());
+    }
     fattn_sj_compact_gather<<<dim3((capacity + 3)/4, hkv), dim3(32, 4), 0, ctx.stream()>>>(
         (const char *) K->data, (const char *) V->data, ggml_cuda_qsa_resident_body(dst->src[5]), (const int32_t *) dst->src[6]->data,
         K->nb[1], K->nb[2], V->nb[1], V->nb[2], indices.ptr, (half2 *) kv.ptr, (half2 *) (kv.ptr + elements), capacity);
@@ -409,6 +623,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
     }
     k.data = kv.ptr;
     v.data = kv.ptr + elements;
+    m.type = GGML_TYPE_F16;
     m.data = compact_mask.ptr;
     m.ne[0] = capacity;
     m.ne[1] = queries;
@@ -418,6 +633,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
     }
     m.view_src = nullptr;
     m.view_offs = 0;
+    m.buffer = nullptr;
     out.src[1] = &k;
     out.src[2] = &v;
     out.src[3] = &m;

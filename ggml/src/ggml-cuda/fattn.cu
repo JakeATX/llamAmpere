@@ -4869,6 +4869,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 }
 
 void ggml_cuda_flash_attn_sj_kvarn_lowbits(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_flash_attn_ext_sj_kvarn_compact_packed_ok(int device, const ggml_tensor * dst);
 bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         void (*run_reference)(ggml_backend_cuda_context &, ggml_tensor *));
 
@@ -5137,6 +5138,10 @@ static bool ggml_cuda_fattn_mask_packed_native(const ggml_tensor * dst) {
     static const bool enabled = [] { const char * e = getenv("GGML_CUDA_MASK_PACKED_NATIVE"); return e == nullptr || atoi(e) != 0; }();
     const ggml_tensor * mask = dst->src[3];
     // sparse nodes: the list scan and the MMA sparse loader read packed rows; only SJ-KVaRN prompt batches take them here
+    if (enabled && dst->src[6] != nullptr &&
+            ggml_cuda_flash_attn_ext_sj_kvarn_compact_packed_ok(ggml_cuda_get_device(), dst)) {
+        return true;
+    }
     const bool sj_prompt = dst->src[6] != nullptr && dst->src[0]->ne[1] > 8;
     if (!enabled || mask->ne[2] != 1 || (mask->nb[1] & 3) != 0 || (ggml_get_op_params_i32(dst, 4) > 0 && !sj_prompt)) {
         return false;
