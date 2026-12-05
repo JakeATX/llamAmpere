@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct ggml_tensor;
@@ -29,7 +30,18 @@ private:
     std::unique_ptr<llama_moe_arena> storage;
 };
 
-// fork [PLERAM]: replace the pages of a host-mapped (file-backed) tensor in place with anonymous RAM holding the same
-// bytes (same address, same values; the head/tail pages shared with neighbouring tensors stay mapped). Linux only;
-// elsewhere it pre-reads the pages instead. Returns false (table left as it was, on-demand reads) when it cannot.
-bool llama_ple_make_resident(const ggml_tensor * tensor);
+// fork [PLERAM]: warm a host-mapped table and stop the worker before releasing the mapping.
+struct llama_ple_residency {
+    enum class mode { background, sync, copy };
+
+    // Return true when on-demand prefetch can stop (locked or copied into anonymous RAM).
+    bool load(const ggml_tensor * tensor, mode run_mode);
+    void stop();
+
+private:
+#ifdef __linux__
+    bool prefault(void * data, size_t bytes, bool background);
+#endif
+    std::atomic<bool> stopping{false};
+    std::thread worker;
+};

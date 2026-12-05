@@ -17,6 +17,20 @@
 #include <unistd.h>
 #endif
 
+#ifdef __linux__
+#include <exception>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+
+#if defined(SYS_ioprio_set) && __has_include(<linux/ioprio.h>)
+#include <linux/ioprio.h>
+#endif
+
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
+#endif
+
 std::unique_ptr<llama_ple_cache> llama_ple_cache::load(const ggml_tensor * tensor, const char * profile, bool pin) {
     if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer) ||
             !ggml_is_contiguous(tensor) || tensor->ne[1] <= 0 || tensor->ne[1] > INT32_MAX ||
@@ -159,13 +173,193 @@ bool llama_ple_cache::remap(int32_t * indices, size_t count) const {
     return true;
 }
 
-bool llama_ple_make_resident(const ggml_tensor * tensor) {
+#ifdef __linux__
+static void llama_ple_lower_io_priority() {
+#if defined(SYS_ioprio_set) && defined(IOPRIO_PRIO_VALUE)
+    if (syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 7)) != 0) {
+        const int err = errno;
+        static std::atomic<int> warned{-1};
+        if (llama_log_once(warned)) {
+            LLAMA_LOG_WARN("[PLERAM] ioprio_set failed: %s\n", strerror(err));
+        }
+    }
+#endif
+}
+
+static bool llama_ple_prefault(uint8_t * base, size_t len, size_t page, int n_threads, bool try_mlock,
+        const std::atomic<bool> * stopping) {
+    const auto stopped = [stopping]() { return stopping && stopping->load(std::memory_order_relaxed); };
+    if (stopped()) {
+        return false;
+    }
+
+    const size_t pages = len / page;
+    const size_t pages_per_thread = pages / n_threads;
+    const size_t extra_pages = pages % n_threads;
+
+    if (stopping) {
+        // Linux niceness is per thread and inherited by the readers created below.
+        errno = 0;
+        if (nice(10) == -1 && errno != 0) {
+            LLAMA_LOG_WARN("[PLERAM] nice failed: %s\n", strerror(errno));
+        }
+        llama_ple_lower_io_priority();
+    }
+
+    std::atomic<int> populate_error{0};
+    auto populate = [&](size_t i) {
+        constexpr size_t chunk = 64u << 20; // stop checks between chunks bound the wait when the model is freed
+        size_t off = (pages_per_thread * i + std::min(i, extra_pages)) * page;
+        const size_t end = off + (pages_per_thread + (i < extra_pages)) * page;
+        while (off < end && !stopped()) {
+            const size_t n = std::min(chunk, end - off);
+            if (madvise(base + off, n, MADV_POPULATE_READ) != 0) {
+                const int err = errno;
+                if (err == EINVAL) {
+                    const volatile uint8_t * p = base;
+                    for (; off < end && !stopped(); off += page) {
+                        (void) p[off];
+                    }
+                } else {
+                    populate_error.store(err, std::memory_order_relaxed);
+                }
+                return;
+            }
+            off += n;
+        }
+    };
+
+    std::vector<std::thread> workers;
+    const int64_t t0 = ggml_time_us();
+    if (madvise(base, len, MADV_NORMAL) != 0) { // allow read-ahead on the lazy mapping
+        LLAMA_LOG_WARN("[PLERAM] MADV_NORMAL failed: %s\n", strerror(errno));
+    }
+    for (size_t off = 0; off < len && !stopped(); off += size_t(256) << 20) { // chunked so a stop is seen quickly
+        if (madvise(base + off, std::min(size_t(256) << 20, len - off), MADV_WILLNEED) != 0) {
+            LLAMA_LOG_WARN("[PLERAM] MADV_WILLNEED failed: %s\n", strerror(errno));
+            break;
+        }
+    }
+    int i = 0;
+    try {
+        workers.reserve(n_threads - 1);
+        for (; i < n_threads - 1 && !stopped(); ++i) {
+            workers.emplace_back([&, i]() {
+                if (stopping) {
+                    llama_ple_lower_io_priority();
+                }
+                populate(i);
+            });
+        }
+    } catch (const std::exception & err) {
+        LLAMA_LOG_WARN("[PLERAM] cannot start prefault readers (%s); using fewer threads\n", err.what());
+    }
+    for (; i < n_threads && !stopped(); ++i) {
+        populate(i);
+    }
+    for (auto & worker : workers) {
+        worker.join();
+    }
+    if (madvise(base, len, MADV_RANDOM) != 0) {
+        LLAMA_LOG_WARN("[PLERAM] MADV_RANDOM failed: %s\n", strerror(errno));
+    }
+    if (stopped()) {
+        return false;
+    }
+    if (const int err = populate_error.load(std::memory_order_relaxed)) {
+        LLAMA_LOG_WARN("[PLERAM] prefault failed (%s); keeping on-demand prefetch\n", strerror(err));
+        return false;
+    }
+
+    bool locked = false;
+    const char * lock_status = "disabled";
+    if (try_mlock) {
+        struct rlimit limit;
+        lock_status = "skipped (RLIMIT_MEMLOCK)";
+        if (getrlimit(RLIMIT_MEMLOCK, &limit) == 0 && (limit.rlim_cur == RLIM_INFINITY || len <= limit.rlim_cur)) {
+            // chunked with stop checks; a partial lock is undone so a stopped worker leaves nothing pinned
+            constexpr size_t lchunk = size_t(64) << 20;
+            size_t done = 0;
+            int err = 0;
+            while (done < len && !stopped()) {
+                const size_t n = std::min(lchunk, len - done);
+                if (mlock(base + done, n) != 0) {
+                    err = errno;
+                    break;
+                }
+                done += n;
+            }
+            locked = done == len;
+            if (!locked && done > 0) {
+                munlock(base, done);
+            }
+            if (!locked && err == 0) {
+                return false; // stopped
+            }
+            lock_status = locked ? "ok" : "failed";
+            static std::atomic<int> warned{-1};
+            if (!locked && llama_log_once(warned)) {
+                LLAMA_LOG_WARN("[PLERAM] mlock failed (%s); keeping on-demand prefetch\n", strerror(err));
+            }
+        }
+    }
+    LLAMA_LOG_INFO("[PLERAM] %zu MiB prefaulted in %.1f s by %d threads, mlock %s\n",
+            len >> 20, (ggml_time_us() - t0) / 1e6, (int) workers.size() + 1, lock_status);
+    return locked;
+}
+
+bool llama_ple_residency::prefault(void * data, size_t bytes, bool background) {
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0 || bytes == 0) {
+        LLAMA_LOG_WARN("[PLERAM] invalid prefault size\n");
+        return false;
+    }
+    const size_t page = (size_t) page_size;
+    const uintptr_t start = (uintptr_t) data;
+    const uintptr_t mask = page - 1;
+    if (start > UINTPTR_MAX - mask || bytes > UINTPTR_MAX - mask - start) {
+        LLAMA_LOG_WARN("[PLERAM] invalid prefault address range\n");
+        return false;
+    }
+    const uintptr_t first = start & ~mask;
+    const size_t len = ((start + bytes + mask) & ~mask) - first;
+    auto * base = (uint8_t *) first;
+
+    int n_threads = (int) std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
+    if (const char * env = getenv("LLAMA_PLE_READ_THREADS")) {
+        char * end = nullptr;
+        const long value = strtol(env, &end, 10);
+        if (end != env && *end == '\0' && value > 0) {
+            n_threads = (int) std::min<long>(value, GGML_MAX_N_THREADS);
+        }
+    }
+    n_threads = (int) std::min<size_t>(n_threads, len / page);
+    const char * env = getenv("LLAMA_PLE_MLOCK");
+    const bool try_mlock = !env || strcmp(env, "0") != 0;
+    if (!background) {
+        return llama_ple_prefault(base, len, page, n_threads, try_mlock, nullptr);
+    }
+
+    LLAMA_LOG_INFO("[PLERAM] background prefault started (%zu MiB, %d threads)\n", len >> 20, n_threads);
+    try {
+        worker = std::thread(llama_ple_prefault, base, len, page, n_threads, try_mlock, &stopping);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_WARN("[PLERAM] cannot start background prefault (%s); keeping on-demand prefetch\n", err.what());
+    }
+    return false;
+}
+#endif
+
+bool llama_ple_residency::load(const ggml_tensor * tensor, mode run_mode) {
     if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer)) {
         LLAMA_LOG_WARN("%s: [PLERAM] table is not a host tensor; left as is\n", __func__);
         return false;
     }
     const size_t bytes = ggml_nbytes(tensor);
 #ifdef __linux__
+    if (run_mode != mode::copy) {
+        return prefault(tensor->data, bytes, run_mode == mode::background);
+    }
     const size_t page = (size_t) sysconf(_SC_PAGESIZE);
     const uintptr_t start = (uintptr_t) tensor->data;
     const uintptr_t first = (start + page - 1) & ~(uintptr_t) (page - 1);   // whole pages inside the tensor only
@@ -216,6 +410,9 @@ bool llama_ple_make_resident(const ggml_tensor * tensor) {
             __func__, len, bytes);
     return true;
 #else
+    if (run_mode == mode::background) {
+        return false;
+    }
     // no in-place anonymous copy here: read every page once so the table starts in the OS file cache, and keep the
     // on-demand reads (the OS may still evict those pages)
     const volatile uint8_t * p = (const volatile uint8_t *) tensor->data;
@@ -225,4 +422,11 @@ bool llama_ple_make_resident(const ggml_tensor * tensor) {
     LLAMA_LOG_INFO("%s: [PLERAM] %zu bytes pre-read into the OS file cache; on-demand reads kept (RAM copy is Linux only)\n", __func__, bytes);
     return false;
 #endif
+}
+
+void llama_ple_residency::stop() {
+    if (worker.joinable()) {
+        stopping.store(true, std::memory_order_relaxed);
+        worker.join();
+    }
 }

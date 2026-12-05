@@ -1814,6 +1814,7 @@ struct llama_model::impl {
 
     // model memory mapped files
     llama_mmaps mappings;
+    llama_ple_residency ple_residency;
     std::unique_ptr<llama_moe_arena> moe_arena;
     std::mutex moe_resident_mutex;
     ggml_moe_cache_api moe_resident_api = {};
@@ -1922,6 +1923,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    pimpl->ple_residency.stop();
     // Unpin host experts before pimpl destroys the backing buffers and file mappings.
     ink_host.reset();
     llama_moe_nvme_global_release(this); // fork (NVMETIER): no-op unless LLAMA_MOE_NVME_TIER=1
@@ -2754,7 +2756,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)), "CUDA") == 0;
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr, private_dense, params.fit_ram);
     prefetch_remaining.store(ml.prefetch_remaining, std::memory_order_relaxed);
-    pimpl->mappings.reserve(ml.mappings.size());
     pimpl->moe_arena = ml.load_moe_arena(params.progress_callback, params.progress_callback_user_data, params.fit_ram,
             params.fit_ram_full_arena);
     moe_unpinned_bytes = pimpl->moe_arena ? 0 : ml.moe_unpinned_bytes;
@@ -2924,16 +2925,23 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         llama_moe_nvme_setup(*this, ml); // fork (NVMETIER)
     }
 
-    // fork [PLERAM] (Jake 12-04: the n-gram table belongs in host RAM, not VRAM and not read lazily from disk). The
-    // lazily mapped qwen4exp per_layer_token_embd (14-22 GB) stays a CPU tensor at the same address; its pages are
-    // replaced in place by anonymous RAM holding the same bytes, so every gather path is unchanged and no request ever
-    // waits on a disk read or loses the table to page-cache eviction. On by default when the table fits with the RAM
-    // headroom left free; otherwise (or LLAMA_PLE_RESIDENT=0) the old on-demand reads stay. LLAMA_PLE_RESIDENT=1 skips
-    // the RAM check. A LLAMA_PLE_PROFILE row cache takes precedence.
+    if (use_mmap_buffer) {
+        pimpl->mappings = std::move(ml.mappings);
+    }
+
+    // SPEED CASE (fork [PLERAM]). Expected boot near stock (2.9-11.3 s cold, 2.3-2.6 s warm), with at most 3 s of added time as the target.
+    // Background prefaulting removes the full-table read from the load wait. Early PLE gathers can still fault in their rows.
+    // A LLAMA_PLE_PROFILE row cache takes precedence.
     if (per_layer_tok_embd && arch == LLM_ARCH_QWEN4EXP && can_prefetch.count(per_layer_tok_embd) &&
             !(getenv("LLAMA_PLE_PROFILE") && *getenv("LLAMA_PLE_PROFILE"))) {
         const char * env = getenv("LLAMA_PLE_RESIDENT");
-        const bool force = env && atoi(env) == 1;
+        // LLAMA_PLE_RESIDENT: unset = background prefault into the page cache (default), 1 = same but skip the RAM
+        // check, sync = prefault before load returns, copy = old private RAM copy, 0/off = on-demand reads.
+        // LLAMA_PLE_MLOCK=0 skips the mlock after the prefault; LLAMA_PLE_READ_THREADS sets the reader count.
+        using mode = llama_ple_residency::mode;
+        const auto run_mode = env && strcmp(env, "copy") == 0 ? mode::copy :
+                              env && strcmp(env, "sync") == 0 ? mode::sync : mode::background;
+        const bool force = env && (atoi(env) == 1 || run_mode != mode::background);
         const bool off   = env && (strcmp(env, "0") == 0 || strcmp(env, "off") == 0);
         const size_t bytes = ggml_nbytes(per_layer_tok_embd);
         const size_t avail = llama_moe_arena::available_memory();
@@ -2943,12 +2951,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             LLAMA_LOG_INFO("%s: [PLERAM] n-gram table read on demand (LLAMA_PLE_RESIDENT=0)\n", __func__);
         } else if (!fits && !force) {
             LLAMA_LOG_WARN("%s: [PLERAM] n-gram table %zu MiB read on demand from the file: %zu MiB RAM available, "
-                    "%zu MiB kept free (LLAMA_PLE_RESIDENT=1 forces it into RAM)\n",
+                    "%zu MiB kept free (LLAMA_PLE_RESIDENT=1 prefaults it anyway, =copy copies it into RAM)\n",
                     __func__, bytes >> 20, avail >> 20, floor >> 20);
-        } else if (llama_ple_make_resident(per_layer_tok_embd)) {
+        } else if (pimpl->ple_residency.load(per_layer_tok_embd, run_mode)) {
             can_prefetch.erase(per_layer_tok_embd); // resident: page read-ahead has nothing to do
-            LLAMA_LOG_INFO("%s: [PLERAM] n-gram table '%s' %zu MiB resident in host RAM (not VRAM, no disk reads; "
-                    "LLAMA_PLE_RESIDENT=0 = on-demand reads)\n", __func__, per_layer_tok_embd->name, bytes >> 20);
+            if (run_mode == mode::copy) {
+                LLAMA_LOG_INFO("%s: [PLERAM] n-gram table '%s' %zu MiB resident in host RAM (not VRAM, no disk reads; "
+                        "LLAMA_PLE_RESIDENT=0 = on-demand reads)\n", __func__, per_layer_tok_embd->name, bytes >> 20);
+            }
         }
     }
 
@@ -2983,12 +2993,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             b1_src[name] = { it->second, w.offs, ml.files.at(w.idx)->read_alignment() };
         }
 #endif
-    }
-
-    if (use_mmap_buffer) {
-        for (auto & mapping : ml.mappings) {
-            pimpl->mappings.emplace_back(std::move(mapping));
-        }
     }
 
     if (per_layer_tok_embd_s) {
