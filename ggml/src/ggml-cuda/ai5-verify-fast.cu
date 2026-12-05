@@ -1,5 +1,6 @@
 #include "ai5-verify-fast.cuh"
 #include "ai4-kern.cuh"
+#include "ggml-impl.h"
 
 #include <algorithm>
 #include <atomic>
@@ -29,6 +30,11 @@ static int ai5vf_sk_mode() {
 
 static bool ai5vf_group_enabled() {
     static const bool on = ai5vf_env_int("GGML_CUDA_AI5_VERIFY_GROUP", 1) != 0;
+    return on;
+}
+
+static bool q4f_ai5_k2048_enabled() {
+    static const bool on = ai5vf_env_int("GGML_CUDA_Q4F_AI5_K2048", 0) != 0;
     return on;
 }
 
@@ -171,6 +177,24 @@ static __device__ __forceinline__ void cp_async16_ef(void * dst, const void * sr
     asm volatile(
         "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
         :: "r"(smem_addr), "l"(src), "l"(pol) : "memory");
+}
+
+static __device__ __forceinline__ void cp_async16_ef_s(uint32_t smem_addr, const void * src, uint64_t pol) {
+    asm volatile(
+        "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+        :: "r"(smem_addr), "l"(src), "l"(pol) : "memory");
+}
+
+static __device__ __forceinline__ uint32_t lds_u32(uint32_t smem_addr) {
+    uint32_t v;
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(smem_addr));
+    return v;
+}
+
+static __device__ __forceinline__ uint16_t lds_u16(uint32_t smem_addr) {
+    uint16_t v;
+    asm volatile("ld.shared.u16 %0, [%1];" : "=h"(v) : "r"(smem_addr));
+    return v;
 }
 
 static __device__ __forceinline__ float ld_cg_f32(const float * p) {
@@ -608,6 +632,200 @@ k_ai5_verify_imma_group(
 #endif
 }
 
+// =================================================================================================
+// KERNEL 3: [Q4F-AI5-K2048] Opt-in compile-time K=2048 AIT5_U verify kernel (0-ULP bit-exact to
+// k_ai5_verify_imma<XSH, 4, false>; eliminates W_slab/k5_win/stage rematerialization via 32-bit
+// shared offsets, incrementing pointers, hoisted L2::evict_first policy, and 2-stage unroll).
+// =================================================================================================
+template <int XSH>
+static __global__ void __launch_bounds__(128, 8)
+k_ai5_verify_imma_k2048(
+        const uint8_t * __restrict__ W,
+        const int8_t  * __restrict__ Xq,
+        const float   * __restrict__ Xs,
+        float         * __restrict__ Y,
+        int M,
+        int N) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int WARPS = 4;
+    constexpr int K     = 2048;
+    constexpr int NK    = K >> 7;        // 16
+    constexpr int XSN   = K >> (7 + XSH); // 8 (XSH=1) or 16 (XSH=0)
+    constexpr int XSTEP = 4 >> XSH;      // 2 (XSH=1) or 4 (XSH=0)
+
+    extern __shared__ __align__(16) uint8_t smem[];
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+    const int slab = (int) blockIdx.x;
+
+    const uint8_t * w_pf = W + ((int64_t) slab * NK + warp) * UB;
+    const bool has_n     = (g < N);
+    const int8_t * xr_pf = Xq + (has_n ? (int64_t) g : 0) * K + warp * 128 + t * 32;
+    const int c0         = 2 * t;
+    const int c1         = c0 + 1;
+    const bool has_c0    = (c0 < N);
+    const bool has_c1    = (c1 < N);
+    const float * xs0_pf = Xs + (has_c0 ? (int64_t) c0 * XSN + (warp >> XSH) : 0);
+    const float * xs1_pf = Xs + (has_c1 ? (int64_t) c1 * XSN + (warp >> XSH) : 0);
+
+    const uint32_t s_ring0 = static_cast<uint32_t>(__cvta_generic_to_shared(smem + warp * (2 * UB)));
+    const uint32_t s_sdw0  = s_ring0 + (uint32_t) (g * 2);
+    const uint32_t s_tile0 = s_ring0 + 32u + (uint32_t) ((t >> 1) * TW * 4);
+    const ai4k::k5win wa   = ai4k::k5_win(g,     t & 1);
+    const ai4k::k5win wb   = ai4k::k5_win(g + 8, t & 1);
+    // Pack all 4 byte offsets (< 80) into 1 register and both shifts (< 32) into 1 register so ptxas
+    // does not rematerialize k5_win() (~40 insns/chunk) inside the hot loop under REG<=64.
+    uint32_t w_pack  = (uint32_t) (wa.w0 * 4) | ((uint32_t) (wa.w1 * 4) << 8) |
+                       ((uint32_t) (wb.w0 * 4) << 16) | ((uint32_t) (wb.w1 * 4) << 24);
+    uint32_t sh_pack = (uint32_t) wa.sh | ((uint32_t) wb.sh << 8);
+    asm("" : "+r"(w_pack), "+r"(sh_pack));
+    const uint32_t s_ld0   = s_ring0 + (uint32_t) (lane * 16);
+    const uint64_t pol     = l2_evict_first();
+
+    auto load_stage = [&](uint32_t dst_off) {
+        const uint8_t * src = w_pf + lane * 16;
+        cp_async16_ef_s(dst_off,       src,       pol);
+        cp_async16_ef_s(dst_off + 512, src + 512, pol);
+        if (lane < U16 - 64) {
+            cp_async16_ef_s(dst_off + 1024, src + 1024, pol);
+        }
+        rq4::cp_async_commit();
+        w_pf += WARPS * UB;
+    };
+
+    auto ldx_next = [&](uint4 & v0, uint4 & v1) {
+        if (has_n) {
+            const uint4 * src = reinterpret_cast<const uint4 *>(xr_pf);
+            v0 = __ldg(src);
+            v1 = __ldg(src + 1);
+        } else {
+            v0 = make_uint4(0u, 0u, 0u, 0u);
+            v1 = make_uint4(0u, 0u, 0u, 0u);
+        }
+        xr_pf += WARPS * 128;
+    };
+
+    constexpr int   MAGIC_I2F = 0x4B400000;
+    constexpr float MAGIC_SUB = 12582912.0f;
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    // Prologue: prefetch chunk 0 (stage 0) into 2-stage ring
+    load_stage(s_ld0);
+    uint4 nx0, nx1;
+    ldx_next(nx0, nx1);
+
+    auto compute_stage = [&](uint32_t st_b, bool do_ldx, const float * x0p, const float * x1p) {
+        const uint16_t h0 = lds_u16(s_sdw0 + st_b);
+        const uint16_t h1 = lds_u16(s_sdw0 + st_b + 16u);
+        const float d0 = __half2float(__ushort_as_half(h0));
+        const float d1 = __half2float(__ushort_as_half(h1));
+
+        const uint4 x0 = nx0;
+        const uint4 x1 = nx1;
+        if (do_ldx) {
+            ldx_next(nx0, nx1);
+        }
+
+        const uint32_t st_tile = s_tile0 + st_b;
+        const uint32_t sa0 = st_tile + (w_pack & 0xFFu);
+        const uint32_t sa1 = st_tile + ((w_pack >> 8) & 0xFFu);
+        const uint32_t sb0 = st_tile + ((w_pack >> 16) & 0xFFu);
+        const uint32_t sb1 = st_tile + (w_pack >> 24);
+        const uint32_t sha = sh_pack & 0xFFu;
+        const uint32_t shb = sh_pack >> 8;
+
+        int p[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t joff = (uint32_t) (4 * j * TW * 4);
+            const uint32_t boff = joff + (uint32_t) (2 * TW * 4);
+            uint32_t a[4];
+            a[0] = ai4k::levels4_k5<MULT>(__funnelshift_l(lds_u32(sa1 + joff), lds_u32(sa0 + joff), sha));
+            a[1] = ai4k::levels4_k5<MULT>(__funnelshift_l(lds_u32(sb1 + joff), lds_u32(sb0 + joff), shb));
+            a[2] = ai4k::levels4_k5<MULT>(__funnelshift_l(lds_u32(sa1 + boff), lds_u32(sa0 + boff), sha));
+            a[3] = ai4k::levels4_k5<MULT>(__funnelshift_l(lds_u32(sb1 + boff), lds_u32(sb0 + boff), shb));
+            const uint32_t b0 = (j == 0) ? x0.x : ((j == 1) ? x0.z : ((j == 2) ? x1.x : x1.z));
+            const uint32_t b1 = (j == 0) ? x0.y : ((j == 1) ? x0.w : ((j == 2) ? x1.y : x1.w));
+            if (j == 0) {
+                mma_s8_magic(p, a, b0, b1, MAGIC_I2F);
+            } else {
+                mma_s8_acc(p, a, b0, b1);
+            }
+        }
+
+        const float dx0 = has_c0 ? __ldg(x0p) : 0.0f;
+        const float dx1 = has_c1 ? __ldg(x1p) : 0.0f;
+        acc[0] = __fmaf_rn(__int_as_float(p[0]) - MAGIC_SUB, d0 * dx0, acc[0]);
+        acc[1] = __fmaf_rn(__int_as_float(p[1]) - MAGIC_SUB, d0 * dx1, acc[1]);
+        acc[2] = __fmaf_rn(__int_as_float(p[2]) - MAGIC_SUB, d1 * dx0, acc[2]);
+        acc[3] = __fmaf_rn(__int_as_float(p[3]) - MAGIC_SUB, d1 * dx1, acc[3]);
+    };
+
+#pragma unroll 1
+    for (int it = 0; it < 4; it += 2) {
+        // Stage 0 (iter 0 or 2): launch stage 1 (iter 1 or 3), wait for stage 0
+        if (it != 0) {
+            __syncwarp();
+        }
+        load_stage(s_ld0 + (uint32_t) UB);
+        rq4::cp_async_wait<1>();
+        __syncwarp();
+        compute_stage(0u, true, xs0_pf, xs1_pf);
+        xs0_pf += XSTEP;
+        xs1_pf += XSTEP;
+
+        // Stage 1 (iter 1 or 3): if iter 1, launch stage 0 (iter 2) and wait<1>; else wait<0>
+        if (it == 0) {
+            __syncwarp();
+            load_stage(s_ld0);
+            rq4::cp_async_wait<1>();
+        } else {
+            rq4::cp_async_wait<0>();
+        }
+        __syncwarp();
+        compute_stage((uint32_t) UB, it == 0, xs0_pf, xs1_pf);
+        xs0_pf += XSTEP;
+        xs1_pf += XSTEP;
+    }
+
+    __syncthreads();
+
+    float * const red = reinterpret_cast<float *>(smem);
+    if (warp > 0) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            red[((warp - 1) * 4 + k) * 32 + lane] = acc[k];
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+#pragma unroll
+        for (int w = 0; w < WARPS - 1; ++w) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                acc[k] += red[(w * 4 + k) * 32 + lane];
+            }
+        }
+        const int r0 = slab * 16 + g;
+        const int r1 = r0 + 8;
+        if (c0 < N) {
+            Y[(int64_t) c0 * M + r0] = acc[0];
+            Y[(int64_t) c0 * M + r1] = acc[2];
+        }
+        if (c1 < N) {
+            Y[(int64_t) c1 * M + r0] = acc[1];
+            Y[(int64_t) c1 * M + r1] = acc[3];
+        }
+    }
+#else
+    (void) W; (void) Xq; (void) Xs; (void) Y; (void) M; (void) N;
+#endif
+}
+
 } // namespace ai5vf
 
 void ggml_cuda_ai5_sk_free_ctx(const ggml_backend_cuda_context * ctx) {
@@ -701,8 +919,18 @@ bool ggml_cuda_ai5_verify_fast_try(
             else     ai5vf::k_ai5_verify_imma<0, 3, false><<<grid, 96, smem, stream>>>(W, Xq, Xs, Y, nullptr, nullptr, M, N, K);
         } else {
             constexpr int smem = ai5vf::verify_smem_bytes<4>();
-            if (xsh) ai5vf::k_ai5_verify_imma<1, 4, false><<<grid, 128, smem, stream>>>(W, Xq, Xs, Y, nullptr, nullptr, M, N, K);
-            else     ai5vf::k_ai5_verify_imma<0, 4, false><<<grid, 128, smem, stream>>>(W, Xq, Xs, Y, nullptr, nullptr, M, N, K);
+            if (q4f_ai5_k2048_enabled() && K == 2048) {
+                static std::atomic<int> logged{-1};
+                if (ggml_log_once(logged)) {
+                    GGML_LOG_WARN("[Q4F-AI5-K2048] engaged: compile-time K=2048 AIT5_U verify (M=%d N=%d xsh=%d)\n",
+                                  M, N, xsh);
+                }
+                if (xsh) ai5vf::k_ai5_verify_imma_k2048<1><<<grid, 128, smem, stream>>>(W, Xq, Xs, Y, M, N);
+                else     ai5vf::k_ai5_verify_imma_k2048<0><<<grid, 128, smem, stream>>>(W, Xq, Xs, Y, M, N);
+            } else {
+                if (xsh) ai5vf::k_ai5_verify_imma<1, 4, false><<<grid, 128, smem, stream>>>(W, Xq, Xs, Y, nullptr, nullptr, M, N, K);
+                else     ai5vf::k_ai5_verify_imma<0, 4, false><<<grid, 128, smem, stream>>>(W, Xq, Xs, Y, nullptr, nullptr, M, N, K);
+            }
         }
         g_ai5vf_fires[0].fetch_add(1, std::memory_order_relaxed);
     }

@@ -14342,6 +14342,19 @@ struct test_mul_mat_ai4 : public test_mul_mat {
     }
 };
 
+// [Q4F-AI5-K2048] 0-ULP hash check for compile-time K=2048 AIT5_U verify kernel (M=12288 & M=8192, N=1..8)
+struct test_q4f_ai5_k2048 : public test_mul_mat_ai4 {
+    test_q4f_ai5_k2048(int64_t m, int64_t n)
+        : test_mul_mat_ai4(m, n, 2048, GGML_TYPE_AIT5_U) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "Q4F_AI5_K2048";
+    }
+
+    bool dump_hash() override { return true; }
+};
+
 // [PP27] AIF25_U (2.625 bpw computed pair, 672-byte 16 x 128 units: 16 fp16 row scales 0.002..0.02, pad, random tile
 // words) for the prompt speed list. The CPU backend has no AIF25_U matmul, so this case is perf-only; the exactness of
 // the prompt kernel against the 8-token kernel is tests/test-aif25-mmq.cpp.
@@ -32744,6 +32757,23 @@ static void add_moegroup_cases(std::vector<std::unique_ptr<test_case>> & cases) 
         for (int64_t k : {128, 256, 384, 512}) {
             cases.emplace_back(new test_mul_mat_id_moegroup(t, 8, 4, k % 256 == 0, 32, 5, k, 0, true, 1, 0));
         }
+        // [Q4F-DGROUP-M4] Qwen4 down_exps K=512 (M=2048 & M=64, ne11=n_used and ne11=1, contig & strided argsort ids, dup/skip)
+        for (int n : {2, 3, 4, 8}) {
+            cases.emplace_back(new test_mul_mat_id_moegroup(t, 32, 8, false, 2048, n, 512, 0, true,  0, 0));
+        }
+        cases.emplace_back(new test_mul_mat_id_moegroup(t, 32, 8, false, 2048, 4, 512, 0, false, 0, 0));
+        cases.emplace_back(new test_mul_mat_id_moegroup(t, 16, 8, false,   64, 8, 512, 0, false, 1, 1));
+        cases.emplace_back(new test_mul_mat_id_moegroup(t, 16, 8, true,    64, 8, 512, 0, false, 1, 1));
+        cases.emplace_back(new test_mul_mat_id_moegroup(t, 16, 8, false,   64, 8, 512, 0, true,  1, 0));
+        cases.emplace_back(new test_mul_mat_id_moegroup(t, 16, 8, false,   64, 5, 512, 0, true,  0, 1));
+        cases.emplace_back(new test_mul_mat_id_moegroup(t, 16, 8, true,    64, 8, 512, 0, true,  2, 0));
+        cases.emplace_back(new test_mul_mat_id_moegroup(t, 16, 8, true,    64, 5, 512, 0, true,  1, 1));
+    }
+    // [Q4F-AI5-K2048] Qwen4 AIT5_U qkvz (M=12288) and wqkv (M=8192) at K=2048, N=1..8
+    for (int64_t m : {8192, 12288}) {
+        for (int n : {1, 2, 3, 4, 5, 8}) {
+            cases.emplace_back(new test_q4f_ai5_k2048(m, n));
+        }
     }
 }
 
@@ -43471,13 +43501,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         const int64_t   K;
         const int64_t   M;
         const bool      with_down;
+        const bool      strided_ids;
 
-        test_q4_ai4_moeglu(ggml_type ta, int64_t n_expert, int64_t n_used, int64_t n_tokens, int64_t K, int64_t M, bool with_down)
-            : ta(ta), n_expert(n_expert), n_used(n_used), n_tokens(n_tokens), K(K), M(M), with_down(with_down) {}
+        test_q4_ai4_moeglu(ggml_type ta, int64_t n_expert, int64_t n_used, int64_t n_tokens, int64_t K, int64_t M,
+                           bool with_down, bool strided_ids = false)
+            : ta(ta), n_expert(n_expert), n_used(n_used), n_tokens(n_tokens), K(K), M(M),
+              with_down(with_down), strided_ids(strided_ids) {}
 
         std::string op_desc(ggml_tensor *) override { return "Q4_AI4_MOE_GLU"; }
         std::string vars() override {
-            return VARS_TO_STR7(ta, n_expert, n_used, n_tokens, K, M, with_down);
+            return VARS_TO_STR7(ta, n_expert, n_used, n_tokens, K, M, with_down) +
+                   (strided_ids ? ",strided_ids=1" : "");
         }
         bool run_whole_graph() override { return true; }
         bool perf_whole_graph() override { return true; }
@@ -43494,11 +43528,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
         void initialize_tensors(ggml_context * ctx) override {
             for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                if (ggml_is_view_op(t->op)) {
+                    continue;
+                }
                 const std::string name = ggml_get_name(t);
                 if (name == "ids") {
-                    std::vector<int32_t> idx(ggml_nelements(t));
+                    std::vector<int32_t> idx(ggml_nelements(t), 0x7fffffff);
                     for (int64_t tok = 0; tok < t->ne[1]; ++tok) {
-                        for (int64_t k = 0; k < t->ne[0]; ++k) {
+                        for (int64_t k = 0; k < n_used; ++k) {
                             // Deliberate duplicate experts across tokens so dgroup coalescing is exercised
                             idx[tok * t->ne[0] + k] = (int32_t) ((k * 3 + (tok / 2)) % n_expert);
                         }
@@ -43518,11 +43555,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             ggml_tensor * w_gate = ggml_new_tensor_3d(ctx, ta, K, M, n_expert);
             ggml_tensor * w_up   = ggml_new_tensor_3d(ctx, ta, K, M, n_expert);
             ggml_tensor * x      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, n_tokens);
-            ggml_tensor * ids    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+            ggml_tensor * ids    = nullptr;
+            if (strided_ids) {
+                ggml_tensor * ids_base = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_tokens);
+                ggml_set_name(ids_base, "ids");
+                ids = ggml_view_2d(ctx, ids_base, n_used, n_tokens, ids_base->nb[1], 0);
+                ggml_set_name(ids, "ids_view");
+            } else {
+                ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+                ggml_set_name(ids, "ids");
+            }
             ggml_set_name(w_gate, "w_gate");
             ggml_set_name(w_up,   "w_up");
             ggml_set_name(x,      "x");
-            ggml_set_name(ids,    "ids");
             ggml_tensor * gate = ggml_mul_mat_id(ctx, w_gate, x, ids);
             ggml_tensor * up   = ggml_mul_mat_id(ctx, w_up,   x, ids);
             ggml_tensor * glu  = ggml_swiglu_split(ctx, gate, up);
@@ -43538,6 +43583,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t nt : { 1, 2, 4, 8 }) {
             test_cases.emplace_back(new test_q4_ai4_moeglu(ta, 64, 8, nt, 2048, 512, false));
             test_cases.emplace_back(new test_q4_ai4_moeglu(ta, 64, 8, nt, 2048, 512, true));
+        }
+        for (int64_t nt : { 2, 4, 8 }) {
+            test_cases.emplace_back(new test_q4_ai4_moeglu(ta, 64, 8, nt, 2048, 512, false, true));
         }
     }
 

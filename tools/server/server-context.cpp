@@ -6102,7 +6102,9 @@ private:
                     slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
                     enabled = false;
                 }
-                slot.spec_topk_rearm_eligible = enabled && speculative_topk;
+                // [Q4S-WIN] Guard against tearing down [moe-cache]: mid-request llama_set_sampler() sets
+                // sched_need_reserve=true and destroys active MoE cache tables (missjoin final).
+                slot.spec_topk_rearm_eligible = enabled && speculative_topk && (llama_moe_cache_decode_capacity(ctx_tgt) == 0);
                 if (speculative_sampler) {
                     if (!slot.can_speculate()) {
                         SLT_INF(slot, "TOPK-PLAIN: top-K candidate download %s\n", enabled ? "enabled" : "unavailable; using full rows");
@@ -6483,7 +6485,7 @@ private:
 
         SLT_DBG(slot, "n_gen = %d, n_remaining = %d, next token: %5d '%s'\n", (int) slot.stats.n_gen, slot.n_remaining(), result.tok, token_str.c_str());
 
-        if (last_in_group && slot.has_next_token && slot.smpl && server_q4s_win_topk_rearm_enabled()) {
+        if (last_in_group && slot.has_next_token && slot.smpl && slot.spec_topk_rearm_eligible && server_q4s_win_topk_rearm_enabled()) {
             std::vector<llama_token> done_bans;
             if (slot.spec_topk_rearmed_for_rbudget) {
                 if (!common_sampler_reasoning_done_bans(slot.smpl.get(), done_bans)) {

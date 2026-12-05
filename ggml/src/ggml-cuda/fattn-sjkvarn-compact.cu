@@ -588,6 +588,9 @@ static __device__ __forceinline__ half2 fattn_sj_nibbles_to_half2(const uint32_t
 // skips dead padding rows >= live_count[1] (stream-K skips kb0 >= kb0_stop in fattn-mma-f16.cuh),
 // cuts K code loads 4x (2 u32/lane), V code & v_ch loads 2x (4 u32 + 4 half2/lane + 1 warp xor-shfl),
 // and produces bit-for-bit identical K/V rows for all rows < live_count[1].
+// When COALESCED_STORE is true, repacks K and V through a 2 KiB per-CTA shared buffer so global stores
+// issue one coalesced 512-byte uint4 transaction per row instead of strided half2 stores.
+template <bool COALESCED_STORE = false>
 static __global__ void __launch_bounds__(128) fattn_sj_compact_gather_fast(
         const char * __restrict__ K, const char * __restrict__ V,
         const char * __restrict__ body, const int32_t * __restrict__ desc,
@@ -597,6 +600,7 @@ static __global__ void __launch_bounds__(128) fattn_sj_compact_gather_fast(
         half2 * __restrict__ k_out, half2 * __restrict__ v_out, const int capacity) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     static_assert(warp_size == 32, "SJ compact fast gather requires 32-lane warps");
+    __shared__ __align__(16) half2 s_row[COALESCED_STORE ? 4 : 1][COALESCED_STORE ? 128 : 1];
     const int row_out = blockIdx.x * blockDim.y + threadIdx.y;
     const int row_limit = live_padded ? min(capacity, *live_padded) : capacity;
     if (row_out >= row_limit) {
@@ -662,8 +666,19 @@ static __global__ void __launch_bounds__(128) fattn_sj_compact_gather_fast(
                 memcpy(&ks1, &ks2.y, sizeof(ks1));
                 memcpy(&kz0, &kz2.x, sizeof(kz0));
                 memcpy(&kz1, &kz2.y, sizeof(kz1));
-                k_out[out + c * 8 + col]     = __hmul2(__hfma2(kcode0, ks0, kz0), ktok);
-                k_out[out + c * 8 + col + 4] = __hmul2(__hfma2(kcode1, ks1, kz1), ktok);
+                if constexpr (COALESCED_STORE) {
+                    s_row[threadIdx.y][c * 8 + col]     = __hmul2(__hfma2(kcode0, ks0, kz0), ktok);
+                    s_row[threadIdx.y][c * 8 + col + 4] = __hmul2(__hfma2(kcode1, ks1, kz1), ktok);
+                } else {
+                    k_out[out + c * 8 + col]     = __hmul2(__hfma2(kcode0, ks0, kz0), ktok);
+                    k_out[out + c * 8 + col + 4] = __hmul2(__hfma2(kcode1, ks1, kz1), ktok);
+                }
+            }
+            if constexpr (COALESCED_STORE) {
+                __syncwarp();
+                reinterpret_cast<uint4 *>(k_out + out)[lane] =
+                    reinterpret_cast<const uint4 *>(s_row[threadIdx.y])[lane];
+                __syncwarp();
             }
         }
 
@@ -690,7 +705,16 @@ static __global__ void __launch_bounds__(128) fattn_sj_compact_gather_fast(
                     : ((vp_u32 & 0x0000FFFFu) | (nb_u32 << 16));
                 half2 v_store;
                 memcpy(&v_store, &out_u32, sizeof(v_store));
-                v_out[out + c * 8 + store_off] = v_store;
+                if constexpr (COALESCED_STORE) {
+                    s_row[threadIdx.y][c * 8 + store_off] = v_store;
+                } else {
+                    v_out[out + c * 8 + store_off] = v_store;
+                }
+            }
+            if constexpr (COALESCED_STORE) {
+                __syncwarp();
+                reinterpret_cast<uint4 *>(v_out + out)[lane] =
+                    reinterpret_cast<const uint4 *>(s_row[threadIdx.y])[lane];
             }
         }
     } else {
@@ -1288,12 +1312,31 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
             (sj_lay.bytes % 8u) == 0 && (sj_lay.k_scale % 8u) == 0 &&
             (sj_lay.k_zero % 8u) == 0 && (sj_lay.v_ch % 4u) == 0;
     if (fast_gather_mode > 0 && fast_gather_aligned) {
-        fattn_sj_compact_gather_fast<<<dim3((capacity + 3)/4, hkv), dim3(32, 4), 0, ctx.stream()>>>(
-            (const char *) K->data, (const char *) V->data, body_ptr, (const int32_t *) dst->src[6]->data,
-            K->nb[1], K->nb[2], V->nb[1], V->nb[2], indices.ptr, live_count.ptr + 1,
-            (half2 *) kv.ptr, (half2 *) (kv.ptr + elements), capacity);
+        static const int coal_mode = [] {
+            const char * e = getenv("GGML_CUDA_Q4_SJKVARN_GATHER_COAL");
+            if (!e || !*e || strcmp(e, "0") == 0 || strcmp(e, "off") == 0) {
+                return 0;
+            }
+            return strcmp(e, "2") == 0 ? 2 : 1;
+        }();
+        const bool use_coal = coal_mode > 0 && (((uintptr_t) kv.ptr & 15u) == 0u);
+        if (use_coal) {
+            fattn_sj_compact_gather_fast<true><<<dim3((capacity + 3)/4, hkv), dim3(32, 4), 0, ctx.stream()>>>(
+                (const char *) K->data, (const char *) V->data, body_ptr, (const int32_t *) dst->src[6]->data,
+                K->nb[1], K->nb[2], V->nb[1], V->nb[2], indices.ptr, live_count.ptr + 1,
+                (half2 *) kv.ptr, (half2 *) (kv.ptr + elements), capacity);
+            static std::atomic<bool> logged_coal{false};
+            if (!logged_coal.exchange(true)) {
+                GGML_LOG_WARN("[Q4_SJKVARN_GATHER_COAL] engaged (mode=%d, hkv=%d, cap=%d)\n", coal_mode, hkv, capacity);
+            }
+        } else {
+            fattn_sj_compact_gather_fast<false><<<dim3((capacity + 3)/4, hkv), dim3(32, 4), 0, ctx.stream()>>>(
+                (const char *) K->data, (const char *) V->data, body_ptr, (const int32_t *) dst->src[6]->data,
+                K->nb[1], K->nb[2], V->nb[1], V->nb[2], indices.ptr, live_count.ptr + 1,
+                (half2 *) kv.ptr, (half2 *) (kv.ptr + elements), capacity);
+        }
         CUDA_CHECK(cudaGetLastError());
-        if (fast_gather_mode == 2) {
+        if (fast_gather_mode == 2 || coal_mode == 2) {
             ggml_cuda_pool_alloc<half> ref_kv(ctx.pool(), 2 * elements);
             fattn_sj_compact_gather<<<dim3((capacity + 3)/4, hkv), dim3(32, 4), 0, ctx.stream()>>>(
                 (const char *) K->data, (const char *) V->data, body_ptr, (const int32_t *) dst->src[6]->data,

@@ -4,6 +4,7 @@
 #include "ai4-kern.cuh"
 #include "ai4-mm.cuh"
 #include "ait5a16.cuh"
+#include "ggml-impl.h"
 #include "wstable.cuh"
 
 #include <algorithm>
@@ -151,6 +152,51 @@ static __device__ __forceinline__ void levels8_k2(
 static __device__ __forceinline__ float eval_swiglu(const float g, const float u) {
     return u * (g / (1.0f + expf(-g)));
 }
+
+static int q4f_moeglu_fast_env() {
+    static const int mode = []() -> int {
+        const char * e = std::getenv("GGML_CUDA_Q4F_MOEGLU_FAST");
+        if (e == nullptr || e[0] == '\0') {
+            return 0;
+        }
+        const int v = std::atoi(e);
+        return (v == 1 || v == 2) ? v : 0;
+    }();
+    return mode;
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+static __device__ __forceinline__ uint64_t l2_evict_first() {
+    uint64_t pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+}
+
+static __device__ __forceinline__ void cp_async16_ef(void * dst, const void * src, uint64_t pol) {
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+    asm volatile(
+        "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+        :: "r"(smem_addr), "l"(src), "l"(pol) : "memory");
+}
+
+static __device__ __forceinline__ void mma_s8_magic(
+        int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, int magic) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(magic));
+}
+
+static __device__ __forceinline__ void mma_s8_acc(
+        int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#endif
 
 // Fused direct-grouped gate + up + SwiGLU kernel (4 warps/CTA, 2-stage interleaved gate/up cp.async ring).
 // Grid = (M / 16 slabs, n_used * n_tok).
@@ -533,6 +579,340 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
     }
 }
 
+// [Q4F-MOEGLU-FAST] Opt-in fast K=2048 gate+up+SwiGLU routed-expert kernel (GGML_CUDA_Q4F_MOEGLU_FAST=1|2,
+// default off; 0-ULP bit-exact to k_q4_ai4_moeglu<LAY, 1, false, 2048>):
+// - __launch_bounds__(128, 8) -> REG<=64 (8 CTAs/SM = +33% occupancy over stock REG=79/80 6 CTAs/SM)
+// - Host-specialized strided/contiguous-id fast prologue (FAST_MODE 1|2, 0 software divisions)
+// - Pre-shuffles B fragments ONCE per K-chunk for both gate & up (halves SHFL.XOR + eliminates 12 SELs)
+// - Single p[4] accumulator via mma_s8_magic + mma_s8_acc (-4 regs, -24 insns/iter, 0-ULP exact)
+// - Optional L2::evict_first on expert weights (mode=2) to keep shared Xq hot in L2
+template <int LAY, int FAST_MODE, bool L2_EF>
+static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
+        const uint8_t * __restrict__ W_gate,
+        const uint8_t * __restrict__ W_up,
+        const int8_t  * __restrict__ Xq,
+        const float   * __restrict__ Xs,
+        float         * __restrict__ Y_glu,
+        int M,
+        const int64_t nb02,
+        const int32_t * __restrict__ ids,
+        int ids_s1, int n_used, int n_expert) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert(LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT3_U || LAY == ai4k::LAY_AIT2_U, "unit layout");
+    static_assert(FAST_MODE == 1 || FAST_MODE == 2, "fast route mode");
+    constexpr int WARPS = 4;
+    constexpr int K     = 2048;
+    constexpr int NMY   = K / (128 * WARPS); // 4
+    constexpr int XSN   = K >> 8;            // 8 (XSH=1)
+
+    const int lane      = threadIdx.x & 31;
+    const int warp      = threadIdx.x >> 5;
+    const int slab      = (int) blockIdx.x;
+    const int own       = (int) blockIdx.y;
+    const int routes    = (int) gridDim.y; // n_used * n_tok <= 64
+    const int used_sh   = __ffs(n_used) - 1;
+    const int used_mask = n_used - 1;
+    auto read_id = [&](int r) -> int {
+        return ids[(int64_t) (r >> used_sh) * ids_s1 + (r & used_mask)];
+    };
+
+    const int e = read_id(own);
+    if (e < 0 || e >= n_expert) {
+        if (threadIdx.x < 16) {
+            Y_glu[(int64_t) own * M + slab * 16 + threadIdx.x] = 0.0f;
+        }
+        return;
+    }
+
+    int id0 = -1;
+    int id1 = -1;
+    if (lane < routes) {
+        id0 = read_id(lane);
+    }
+    if (routes > 32 && (32 + lane) < routes) {
+        id1 = read_id(32 + lane);
+    }
+
+    const uint32_t m0 = __ballot_sync(0xffffffffu, (lane < routes) && (id0 == e));
+    const uint32_t m1 = (routes > 32) ? __ballot_sync(0xffffffffu, ((32 + lane) < routes) && (id1 == e)) : 0u;
+
+    const uint32_t own_mask = (1u << (own & 31)) - 1u;
+    const uint32_t prior0   = (own < 32) ? (m0 & own_mask) : m0;
+    const uint32_t prior1   = (own < 32) ? 0u : (m1 & own_mask);
+    const int before        = __popc(prior0) + __popc(prior1);
+    if ((before & 7) != 0) {
+        return;
+    }
+
+    const uint32_t f0 = m0 & ~prior0;
+    const uint32_t f1 = m1 & ~prior1;
+    const int n0 = __popc(f0);
+    const int N  = min(8, n0 + __popc(f1));
+
+    constexpr int CHB = ai4k::ch_bytes<LAY>();
+    constexpr int UB  = ai4k::u_bytes<LAY>();
+    constexpr int ST  = stage_bytes<LAY>();
+    constexpr int CHP = CHB / 16;
+    constexpr int TW  = 4 * ai4k::lay_rate<LAY>();
+    constexpr uint32_t MULT = ai4k::lay_mul<LAY>();
+
+    extern __shared__ __align__(16) uint8_t smem[];
+    uint8_t * ring = smem + warp * 2 * ST;
+    int * wcols = (int *) ring;
+    const uint32_t lower = (1u << lane) - 1u;
+    if (f0 & (1u << lane)) {
+        const int idx = __popc(f0 & lower);
+        if (idx < 8) {
+            wcols[idx] = lane;
+        }
+    }
+    if (f1 & (1u << lane)) {
+        const int idx = n0 + __popc(f1 & lower);
+        if (idx < 8) {
+            wcols[idx] = 32 + lane;
+        }
+    }
+    __syncwarp();
+
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+    const int hi_t = t >> 1;
+
+    auto route_to_xrow = [&](int r) -> int {
+        if constexpr (FAST_MODE == 1) {
+            return r;
+        } else {
+            return r >> used_sh;
+        }
+    };
+
+    const bool has_n     = (g < N);
+    const int xrow_g     = has_n ? route_to_xrow(wcols[g]) : 0;
+    const int tl         = (t & 1) * 2 + hi_t;
+    const int8_t * xr_pf = Xq + (int64_t) xrow_g * K + (int64_t) warp * 128 + tl * 32;
+
+    const int sn         = lane - 8;
+    const bool s_live    = (lane >= 8 && lane < 16 && sn < N);
+    const int xrow_s     = s_live ? route_to_xrow(wcols[sn]) : 0;
+    const float * xsr_pf = s_live ? (Xs + (int64_t) xrow_s * XSN + (warp >> 1)) : Xs;
+
+    const int c_out  = 2 * t;
+    const int col0_i = (warp == 0 && c_out < N)     ? wcols[c_out]     : 0;
+    const int col1_i = (warp == 0 && c_out + 1 < N) ? wcols[c_out + 1] : 0;
+    const uint32_t ep = (uint32_t) col0_i | ((uint32_t) col1_i << 8) | ((uint32_t) N << 16);
+    __syncwarp();
+
+    const int64_t slab_off = (int64_t) e * nb02 + (int64_t) slab * ai4k::slab_bytes_l<LAY>(K);
+    const uint8_t * wg_pf = W_gate + slab_off + (int64_t) warp * UB;
+    const uint8_t * wu_pf = W_up   + slab_off + (int64_t) warp * UB;
+
+    const int gp = (g + 15) & 15;
+    uint32_t w_pack = 0u;
+    if constexpr (LAY == ai4k::LAY_AIT3_U) {
+        const ai4k::k5win wa = k3_row_win(g);
+        const int wb0 = (wa.w0 + 6 >= 12) ? (wa.w0 - 6) : (wa.w0 + 6);
+        const int wb1 = (wa.w1 + 6 >= 12) ? (wa.w1 - 6) : (wa.w1 + 6);
+        w_pack = (uint32_t) wa.w0 | ((uint32_t) wa.w1 << 4) |
+                 ((uint32_t) wb0 << 8) | ((uint32_t) wb1 << 12) | ((uint32_t) wa.sh << 16);
+        asm("" : "+r"(w_pack));
+    } else if constexpr (LAY == ai4k::LAY_AIT2_U) {
+        const ai4k::k5win wa = ai4k::kr_win<2>(g, 1);
+        const int wb0 = (wa.w0 + 4) & 7;
+        const int wb1 = (wa.w1 + 4) & 7;
+        w_pack = (uint32_t) wa.w0 | ((uint32_t) wa.w1 << 4) |
+                 ((uint32_t) wb0 << 8) | ((uint32_t) wb1 << 12) | ((uint32_t) wa.sh << 16);
+        asm("" : "+r"(w_pack));
+    }
+    (void) gp;
+
+    const uint64_t pol = L2_EF ? l2_evict_first() : 0ull;
+
+    auto load_chunk = [&](const uint8_t * uptr, int slot, bool load_xsc) {
+        uint8_t * st = ring + slot * ST;
+        const uint8_t * tiles = uptr + ai4k::U_SC;
+#pragma unroll
+        for (int r = 0; r < (CHP + 31) / 32; ++r) {
+            if (CHP % 32 == 0 || lane + 32 * r < CHP) {
+                if constexpr (L2_EF) {
+                    cp_async16_ef(st + r * 512 + lane * 16, tiles + r * 512 + lane * 16, pol);
+                } else {
+                    cp_async16(st + r * 512 + lane * 16, tiles + r * 512 + lane * 16, true);
+                }
+            }
+        }
+        const bool is_wsc = (lane < 8);
+        const bool is_xsc = load_xsc && (lane >= 8 && lane < 16);
+        const void * src  = is_wsc ? (const void *) (uptr + lane * 4) : (const void *) xsr_pf;
+        ai4k::cp_async4_guard(st + CHB + lane * 4, src, is_wsc || (load_xsc && s_live), is_wsc || is_xsc);
+    };
+
+    auto ldx = [&](const int8_t * xp, uint4 & v0, uint4 & v1) {
+        if (has_n) {
+            const uint4 * src = (const uint4 *) xp;
+            v0 = __ldg(src);
+            v1 = __ldg(src + 1);
+        } else {
+            v0 = make_uint4(0, 0, 0, 0);
+            v1 = make_uint4(0, 0, 0, 0);
+        }
+    };
+
+    constexpr int   MAGIC_I2F = 0x4B400000;
+    constexpr float MAGIC_SUB = 12582912.0f;
+
+    auto mma_chunk = [&](const uint8_t * st, const uint4 & bx0, const uint4 & bx1,
+                         const float dx0, const float dx1, float (&acc)[4]) {
+        const uint32_t * tw_base = (const uint32_t *) st + t * TW;
+        const half * sdw = (const half *) (st + CHB);
+        const float d0 = __half2float(sdw[g]);
+        const float d1 = __half2float(sdw[g + 8]);
+
+        const int w_a0 = (int) (w_pack & 0xFu);
+        const int w_a1 = (int) ((w_pack >> 4) & 0xFu);
+        const int w_b0 = (int) ((w_pack >> 8) & 0xFu);
+        const int w_b1 = (int) ((w_pack >> 12) & 0xFu);
+        const int w_sh = (int) (w_pack >> 16);
+
+        int p[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t * tile = tw_base + (4 * j) * TW;
+            uint32_t a[4];
+            if constexpr (LAY == ai4k::LAY_AIT4_U) {
+                levels8_k4<MULT>(tile[g],     tile[gp],    a[0], a[2]);
+                levels8_k4<MULT>(tile[g + 8], tile[g + 7], a[1], a[3]);
+            } else if constexpr (LAY == ai4k::LAY_AIT3_U) {
+                levels8_k3<MULT>(tile, w_a0, w_a1, w_sh, a[0], a[2]);
+                levels8_k3<MULT>(tile, w_b0, w_b1, w_sh, a[1], a[3]);
+            } else {
+                levels8_k2<MULT>(tile, w_a0, w_a1, w_sh, a[0], a[2]);
+                levels8_k2<MULT>(tile, w_b0, w_b1, w_sh, a[1], a[3]);
+            }
+
+            const uint32_t b0 = (j == 0) ? bx0.x : (j == 1) ? bx0.z : (j == 2) ? bx1.x : bx1.z;
+            const uint32_t b1 = (j == 0) ? bx0.y : (j == 1) ? bx0.w : (j == 2) ? bx1.y : bx1.w;
+            if (j == 0) {
+                mma_s8_magic(p, a, b0, b1, MAGIC_I2F);
+            } else {
+                mma_s8_acc(p, a, b0, b1);
+            }
+        }
+        acc[0] += (__int_as_float(p[0]) - MAGIC_SUB) * (d0 * dx0);
+        acc[1] += (__int_as_float(p[1]) - MAGIC_SUB) * (d0 * dx1);
+        acc[2] += (__int_as_float(p[2]) - MAGIC_SUB) * (d1 * dx0);
+        acc[3] += (__int_as_float(p[3]) - MAGIC_SUB) * (d1 * dx1);
+    };
+
+    float acc_g[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float acc_u[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    load_chunk(wg_pf, 0, true);
+    cp_async_commit();
+    wg_pf += (int64_t) WARPS * UB;
+    xsr_pf += 2;
+
+    uint4 nx0, nx1;
+    ldx(xr_pf, nx0, nx1);
+    xr_pf += (int64_t) WARPS * 128;
+
+#pragma unroll 1
+    for (int i = 0; i < NMY; ++i) {
+        load_chunk(wu_pf, 1, false);
+        cp_async_commit();
+        wu_pf += (int64_t) WARPS * UB;
+        cp_async_wait<1>();
+        __syncwarp();
+
+        // Pre-shuffle B fragments ONCE for both gate[i] and up[i]
+        uint4 bx0, bx1;
+        {
+            const uint32_t s0 = __shfl_xor_sync(0xffffffffu, hi_t ? nx0.x : nx0.y, 2);
+            bx0.x = hi_t ? s0 : nx0.x;
+            bx0.y = hi_t ? nx0.y : s0;
+            const uint32_t s1 = __shfl_xor_sync(0xffffffffu, hi_t ? nx0.z : nx0.w, 2);
+            bx0.z = hi_t ? s1 : nx0.z;
+            bx0.w = hi_t ? nx0.w : s1;
+            const uint32_t s2 = __shfl_xor_sync(0xffffffffu, hi_t ? nx1.x : nx1.y, 2);
+            bx1.x = hi_t ? s2 : nx1.x;
+            bx1.y = hi_t ? nx1.y : s2;
+            const uint32_t s3 = __shfl_xor_sync(0xffffffffu, hi_t ? nx1.z : nx1.w, 2);
+            bx1.z = hi_t ? s3 : nx1.z;
+            bx1.w = hi_t ? nx1.w : s3;
+        }
+        const float * sdx = (const float *) (ring + CHB + 32);
+        const float dx0 = sdx[2 * t];
+        const float dx1 = sdx[2 * t + 1];
+
+        mma_chunk(ring, bx0, bx1, dx0, dx1, acc_g);
+        __syncwarp();
+
+        if (i + 1 < NMY) {
+            load_chunk(wg_pf, 0, true);
+            cp_async_commit();
+            wg_pf += (int64_t) WARPS * UB;
+            xsr_pf += 2;
+            cp_async_wait<1>();
+            __syncwarp();
+            ldx(xr_pf, nx0, nx1);
+            xr_pf += (int64_t) WARPS * 128;
+        } else {
+            cp_async_wait<0>();
+            __syncwarp();
+        }
+
+        mma_chunk(ring + ST, bx0, bx1, dx0, dx1, acc_u);
+        __syncwarp();
+    }
+
+    __syncthreads();
+    const int N_ep = (int) ((ep >> 16) & 0xFFu);
+    float * red = (float *) smem;
+    constexpr int RED_STRIDE = (WARPS - 1) * 4 * 32;
+    if (warp > 0 && c_out < N_ep) {
+        red[((warp - 1) * 4 + 0) * 32 + lane] = acc_g[0];
+        red[((warp - 1) * 4 + 2) * 32 + lane] = acc_g[2];
+        red[RED_STRIDE + ((warp - 1) * 4 + 0) * 32 + lane] = acc_u[0];
+        red[RED_STRIDE + ((warp - 1) * 4 + 2) * 32 + lane] = acc_u[2];
+        if (c_out + 1 < N_ep) {
+            red[((warp - 1) * 4 + 1) * 32 + lane] = acc_g[1];
+            red[((warp - 1) * 4 + 3) * 32 + lane] = acc_g[3];
+            red[RED_STRIDE + ((warp - 1) * 4 + 1) * 32 + lane] = acc_u[1];
+            red[RED_STRIDE + ((warp - 1) * 4 + 3) * 32 + lane] = acc_u[3];
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0 && c_out < N_ep) {
+#pragma unroll
+        for (int w = 0; w < WARPS - 1; ++w) {
+            acc_g[0] += red[(w * 4 + 0) * 32 + lane];
+            acc_g[2] += red[(w * 4 + 2) * 32 + lane];
+            acc_u[0] += red[RED_STRIDE + (w * 4 + 0) * 32 + lane];
+            acc_u[2] += red[RED_STRIDE + (w * 4 + 2) * 32 + lane];
+            if (c_out + 1 < N_ep) {
+                acc_g[1] += red[(w * 4 + 1) * 32 + lane];
+                acc_g[3] += red[(w * 4 + 3) * 32 + lane];
+                acc_u[1] += red[RED_STRIDE + (w * 4 + 1) * 32 + lane];
+                acc_u[3] += red[RED_STRIDE + (w * 4 + 3) * 32 + lane];
+            }
+        }
+        const int col0 = (int) (ep & 0xFFu);
+        const int col1 = (int) ((ep >> 8) & 0xFFu);
+        const int r = slab * 16 + g;
+        Y_glu[(int64_t) col0 * M + r]     = eval_swiglu(acc_g[0], acc_u[0]);
+        Y_glu[(int64_t) col0 * M + r + 8] = eval_swiglu(acc_g[2], acc_u[2]);
+        if (c_out + 1 < N_ep) {
+            Y_glu[(int64_t) col1 * M + r]     = eval_swiglu(acc_g[1], acc_u[1]);
+            Y_glu[(int64_t) col1 * M + r + 8] = eval_swiglu(acc_g[3], acc_u[3]);
+        }
+    }
+#else
+    (void) W_gate; (void) W_up; (void) Xq; (void) Xs; (void) Y_glu; (void) M; (void) nb02;
+    (void) ids; (void) ids_s1; (void) n_used; (void) n_expert;
+    __trap();
+#endif
+}
+
 template <int LAY, int XSH, bool FUSE_AIPREP>
 static void launch_moeglu(
         const uint8_t * W_gate, const uint8_t * W_up,
@@ -544,6 +924,34 @@ static void launch_moeglu(
         cudaStream_t stream) {
     constexpr int smem = moeglu_smem_bytes<LAY, 4>();
     const dim3 grid(M / 16, n_used * n_tok);
+    if constexpr (XSH == 1 && !FUSE_AIPREP) {
+        const int fast_m = q4f_moeglu_fast_env();
+        const bool pow2_used = (n_used > 0) && ((n_used & (n_used - 1)) == 0);
+        if (fast_m != 0 && K == 2048 && pow2_used &&
+                ids_nb0 == (int64_t) sizeof(int32_t) &&
+                ids_nb1 >= 0 && (ids_nb1 % (int64_t) sizeof(int32_t)) == 0 &&
+                (ids_nb1 / (int64_t) sizeof(int32_t)) <= INT32_MAX) {
+            const int ids_s1 = (int) (ids_nb1 / (int64_t) sizeof(int32_t));
+            const int fmode = (ne11 == n_used) ? 1 : ((ne11 == 1) ? 2 : 0);
+            if (fmode != 0) {
+                static std::atomic<int> logged{-1};
+                if (ggml_log_once(logged)) {
+                    GGML_LOG_WARN("[Q4F-MOEGLU-FAST] engaged (mode=%d fast=%d M=%d K=%d n_used=%d n_tok=%d ids_s1=%d)\n",
+                                  fast_m, fmode, M, K, n_used, n_tok, ids_s1);
+                }
+                const int32_t * ids32 = (const int32_t *) ids_ptr;
+                if (fast_m == 2) {
+                    if (fmode == 2) k_q4f_ai4_moeglu_fast<LAY, 2, true><<<grid, 128, smem, stream>>>(W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
+                    else            k_q4f_ai4_moeglu_fast<LAY, 1, true><<<grid, 128, smem, stream>>>(W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
+                } else {
+                    if (fmode == 2) k_q4f_ai4_moeglu_fast<LAY, 2, false><<<grid, 128, smem, stream>>>(W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
+                    else            k_q4f_ai4_moeglu_fast<LAY, 1, false><<<grid, 128, smem, stream>>>(W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
+                }
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+        }
+    }
     if (K == 2048) {
         k_q4_ai4_moeglu<LAY, XSH, FUSE_AIPREP, 2048><<<grid, 128, smem, stream>>>(
             W_gate, W_up, Xq, Xs, Y_glu, ai_q, ai_s, cnt_off, M, K, nb02,
