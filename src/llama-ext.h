@@ -115,6 +115,8 @@ LLAMA_API int llama_mtp_handoff_decode(struct llama_context * draft, struct llam
 // These calls keep helper hidden rows on device; get_embeddings_nextn does not return their output.
 LLAMA_API bool llama_mtp_device_feedback_init(struct llama_context * draft);
 LLAMA_API int llama_mtp_device_feedback_decode(struct llama_context * draft, struct llama_batch batch, bool use_previous);
+// Supply step 0 hidden row directly from ctx_state_src->h_nextn_dev[src_row] on GPU (cleared after next decode; -1 disables).
+LLAMA_API void llama_mtp_device_feedback_set_src_row(struct llama_context * draft, int32_t src_row);
 
 // fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: run the Qwen4exp MTP K/V prompt pass inside the target ubatch graph
 // and crop skipped chunks before prompt_len - W down to the single carry row.

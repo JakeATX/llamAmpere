@@ -5374,7 +5374,7 @@ bool llama_context::copy_embeddings_nextn(float * dst, int32_t first, int32_t co
     const llama_bookkeep_context_timer bookkeep_timer(bookkeep_perf ? &bookkeep_perf->copy_calls : nullptr,
                                                       bookkeep_perf ? &bookkeep_perf->copy_host_us : nullptr);
     const size_t width = model.hparams.n_embd_nextn();
-    if (cparams.embeddings_nextn_dev && h_nextn_dev != nullptr && !cparams.embeddings_nextn_masked) {
+    if (cparams.embeddings_nextn_dev && h_nextn_dev != nullptr && h_nextn_dev_last_written && !cparams.embeddings_nextn_masked) {
         if (first < 0 || count < 0 || !width || (count && !dst) ||
                 first > h_nextn_dev->ne[1] || count > h_nextn_dev->ne[1] - first) {
             return false;
@@ -6090,6 +6090,7 @@ bool llama_context::h_nextn_dev_alloc() {
         ctx_h_nextn_dev.reset();
         ev_h_nextn_written_recorded = false;
         ev_h_nextn_read_recorded    = false;
+        h_nextn_dev_last_written    = false;
     };
 
     // __func__ inside the lambda would be "operator()"
@@ -6120,9 +6121,10 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     ctx_h_nextn_dev.reset(ggml_init(params));
 
+    const int64_t batch_rows = get_h_nextn_dev_batch_cap();
     const int64_t defer_ring_rows = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT ? 64 : 0;
     h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(),
-            cparams.n_batch + cparams.n_seq_max + defer_ring_rows);
+            batch_rows + cparams.n_seq_max + defer_ring_rows);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
     buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
@@ -6152,13 +6154,34 @@ bool llama_context::set_embeddings_nextn_dev(bool value) {
         return false;
     }
 
-    if (cparams.embeddings_nextn_dev != value) {
+    if (cparams.embeddings_nextn_dev != value || (!value && h_nextn_dev_batch_cap != 0) || (value && h_nextn_dev_batch_cap != 0)) {
         sched_need_reserve = true;
     }
 
+    h_nextn_dev_batch_cap = 0;
     cparams.embeddings_nextn_dev = value;
 
     return h_nextn_dev_alloc() && cparams.embeddings_nextn_dev == value;
+}
+
+bool llama_context::set_embeddings_nextn_dev_cap(int64_t max_batch_rows) {
+    if (max_batch_rows <= 0) {
+        return set_embeddings_nextn_dev(false);
+    }
+    if (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) {
+        return false;
+    }
+    const int64_t clamped = std::min<int64_t>(cparams.n_batch, max_batch_rows);
+    if (!cparams.embeddings_nextn_dev || h_nextn_dev_batch_cap != clamped) {
+        sched_need_reserve = true;
+    }
+    h_nextn_dev_batch_cap = clamped;
+    cparams.embeddings_nextn_dev = true;
+    if (!h_nextn_dev_alloc() || !cparams.embeddings_nextn_dev) {
+        h_nextn_dev_batch_cap = 0;
+        return false;
+    }
+    return true;
 }
 
 bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) {
@@ -6178,9 +6201,12 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
         return false;
     }
-    // a reader may still read these rows
+    // a reader may still read these rows, and an async copy_h_nextn_dev may still write them
     if (ev_h_nextn_read_recorded) {
         ggml_backend_event_synchronize(ev_h_nextn_read.get());
+    }
+    if (ev_h_nextn_written_recorded) {
+        ggml_backend_event_synchronize(ev_h_nextn_written.get());
     }
     ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
     return true;
@@ -7035,6 +7061,10 @@ void llama_context::mtp_device_feedback_capture(ggml_tensor * hidden, const llam
     stage.valid = true;
 }
 
+void llama_context::mtp_device_feedback_set_src_row(int32_t src_row) {
+    mtp_feedback.next_src_row = src_row;
+}
+
 void llama_context::mtp_device_feedback_input(llm_graph_input_embd_h & input, const llama_ubatch & ubatch) {
     auto & stage = mtp_feedback;
     auto * backend = ggml_backend_sched_get_tensor_backend(sched.get(), input.h);
@@ -7042,6 +7072,15 @@ void llama_context::mtp_device_feedback_input(llm_graph_input_embd_h & input, co
     GGML_ASSERT(input.h->type == GGML_TYPE_F32 && input.h->ne[0] == stage.rows->ne[0] && input.h->ne[1] == 1);
     if (stage.use_previous) {
         auto src = mtp_row_view(stage.rows, 0, 1);
+        ggml_backend_tensor_copy_async(backend, backend, &src, input.h);
+        return;
+    }
+    if (stage.src_row >= 0 && cparams.ctx_state_src != nullptr && cparams.ctx_state_src->get_h_nextn_dev() != nullptr) {
+        ggml_tensor * src_all = cparams.ctx_state_src->get_h_nextn_dev();
+        GGML_ASSERT(!input.h_rows && ubatch.n_tokens == 1 &&
+                src_all->type == GGML_TYPE_F32 && src_all->ne[0] == input.h->ne[0] &&
+                stage.src_row < src_all->ne[1]);
+        auto src = mtp_row_view(src_all, stage.src_row, 1);
         ggml_backend_tensor_copy_async(backend, backend, &src, input.h);
         return;
     }
@@ -7059,15 +7098,25 @@ void llama_context::mtp_device_feedback_input(llm_graph_input_embd_h & input, co
 
 int llama_context::mtp_device_feedback_decode(llama_batch batch, bool use_previous) {
     auto & stage = mtp_feedback;
+    const int32_t req_src_row = (!use_previous) ? stage.next_src_row : -1;
+    stage.next_src_row = -1;
     if (!stage.rows || stage.active || mtp_hidden_source || cparams.mtp_chain || cparams.embeddings ||
             !cparams.embeddings_nextn || !cparams.embeddings_nextn_masked ||
-            batch.n_tokens != 1 || !batch.token || !batch.embd || !batch.pos || !batch.logits || !batch.logits[0] ||
+            batch.n_tokens != 1 || !batch.token || (!batch.embd && req_src_row < 0) || !batch.pos || !batch.logits || !batch.logits[0] ||
             !batch.n_seq_id || batch.n_seq_id[0] != 1 || !batch.seq_id || !batch.seq_id[0] || batch.seq_id[0][0] != 0 ||
             (use_previous && (!stage.valid || batch.pos[0] <= 0 || stage.pos != batch.pos[0] - 1))) {
         return -4;
     }
+    if (req_src_row >= 0) {
+        if (!cparams.ctx_state_src || !cparams.ctx_state_src->get_h_nextn_dev() ||
+                cparams.ctx_state_src->get_h_nextn_dev_dev() != ggml_backend_get_device(stage.backend) ||
+                req_src_row >= cparams.ctx_state_src->get_h_nextn_dev()->ne[1]) {
+            return -4;
+        }
+    }
     stage.active = true;
     stage.use_previous = use_previous;
+    stage.src_row = req_src_row;
     stage.valid = false;
     int result;
     try {
@@ -7075,11 +7124,13 @@ int llama_context::mtp_device_feedback_decode(llama_batch batch, bool use_previo
     } catch (...) {
         stage.active = false;
         stage.use_previous = false;
+        stage.src_row = -1;
         stage.valid = false;
         throw;
     }
     stage.active = false;
     stage.use_previous = false;
+    stage.src_row = -1;
     stage.valid = stage.valid && result == 0;
     stage.pos = batch.pos[0];
     return result;
@@ -7091,6 +7142,12 @@ bool llama_mtp_device_feedback_init(llama_context * draft) {
 
 int llama_mtp_device_feedback_decode(llama_context * draft, llama_batch batch, bool use_previous) {
     return draft ? draft->mtp_device_feedback_decode(batch, use_previous) : -4;
+}
+
+void llama_mtp_device_feedback_set_src_row(llama_context * draft, int32_t src_row) {
+    if (draft) {
+        draft->mtp_device_feedback_set_src_row(src_row);
+    }
 }
 
 // fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: run the Qwen4exp MTP K/V prompt pass inside the target ubatch graph
@@ -10911,6 +10968,7 @@ void llama_context::ub_loan_end() {
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    h_nextn_dev_last_written = false;
     gdn_fold_wait(); // [FOLDAHEAD] the fold writes the checkpoint rows this decode reads
     LLAMA_HOSTPROF_SCOPE(model.arch == LLM_ARCH_DFLASH ? "dft.decode" : "tgt.decode");
     // Wait for any in-flight async DSpine inject before warm join, memory updates, phase switches, or graph prep.
@@ -11444,11 +11502,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
     ggml_backend_t  inject_backend = nullptr;
     bool            async_dev_inject = false;
-    llama_context * state_src     = has_state_row ? cparams.ctx_state_src : nullptr;
+    const bool      has_feedback_src = mtp_feedback.active && !mtp_feedback.use_previous && mtp_feedback.src_row >= 0;
+    llama_context * state_src     = (has_state_row || has_feedback_src) ? cparams.ctx_state_src : nullptr;
     ggml_backend_t  state_backend = nullptr;
     const bool is_dspark_draft = model.arch == LLM_ARCH_DFLASH && model.hparams.dspark_markov_rank > 0 &&
             batch_inp.n_embd == 0 && !has_embd_row;
-    const bool      write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr && !is_dspark_draft && !mtp_ingraph.active;
+    const bool      cap_ok = h_nextn_dev_batch_cap <= 0 ||
+            (!mtp_hidden.enabled && ubatch_rows_cb == nullptr && b1_mode == 0 &&
+             (int64_t) n_tokens_all <= get_h_nextn_dev_batch_cap());
+    const bool      write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr && !is_dspark_draft &&
+            !mtp_ingraph.active && cap_ok;
+    h_nextn_dev_in_decode    = true;
+    h_nextn_dev_write_cur    = write_h_nextn;
+    h_nextn_dev_last_written = false;
+    struct h_nextn_dev_guard {
+        bool & in_decode;
+        bool & write_cur;
+        ~h_nextn_dev_guard() { in_decode = false; write_cur = false; }
+    } h_nextn_dev_guard_ { h_nextn_dev_in_decode, h_nextn_dev_write_cur };
     {
         LLAMA_HOSTPROF_SCOPE("ctx.inject_wait");
         if (inject_src) {
@@ -12066,6 +12137,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (write_h_nextn) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
         ev_h_nextn_written_recorded = true;
+        h_nextn_dev_last_written = true;
     }
     if (state_src && state_src != this) {
         if (state_backend) {
@@ -14099,7 +14171,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
         /*.hdmd        =*/ model.hdmd.rot.empty() ? nullptr : &model.hdmd,
         /*.layer_inp_dev =*/ (llama_dspine_pipe_mode() == 0 || layer_inp_dev_call) ? layer_inp_dev : nullptr,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
-        /*.h_nextn_dev   =*/ (cparams.embeddings_nextn_dev && !mtp_ingraph.active && !(model.arch == LLM_ARCH_DFLASH && model.hparams.dspark_markov_rank > 0 && ubatch.token != nullptr)) ? h_nextn_dev : nullptr,
+        /*.h_nextn_dev   =*/ (cparams.embeddings_nextn_dev && h_nextn_dev != nullptr && !mtp_ingraph.active && (!h_nextn_dev_in_decode || h_nextn_dev_write_cur) && !(model.arch == LLM_ARCH_DFLASH && model.hparams.dspark_markov_rank > 0 && ubatch.token != nullptr)) ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.samplers    =*/ sampling.samplers,
         /*.draft_vocab =*/ draft_vocab.bypass ? nullptr : draft_vocab.ids,
@@ -17289,6 +17361,18 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
 
 bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
     return ctx->set_embeddings_nextn_dev(value);
+}
+
+bool llama_set_embeddings_nextn_dev_cap(llama_context * ctx, int64_t max_batch_rows) {
+    return ctx ? ctx->set_embeddings_nextn_dev_cap(max_batch_rows) : false;
+}
+
+int64_t llama_h_nextn_dev_batch_cap(const llama_context * ctx) {
+    return ctx ? ctx->get_h_nextn_dev_batch_cap() : 0;
+}
+
+bool llama_h_nextn_dev_last_valid(const llama_context * ctx) {
+    return ctx ? ctx->get_h_nextn_dev_last_valid() : false;
 }
 
 bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, float * out) {

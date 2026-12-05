@@ -3323,12 +3323,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // call to pair with, so it's stashed here until that next call fires.
     mutable std::vector<std::vector<float>> pending_h;   // [n_seq][n_embd]
 
-    // Zero-copy device carryover & deferred catch-up ring on ctx_tgt->h_nextn_dev (for Qwen4exp MTP chain).
+    // Zero-copy device carryover & deferred catch-up ring on ctx_tgt->h_nextn_dev (for Qwen4exp MTP).
     bool use_dev_h_nextn = false;
+    bool win_h_dev       = false;
+    int32_t dev_carry_base = 0;
     int32_t dev_ring_base = 0;
     int32_t dev_ring_cap  = 0;
     std::vector<uint8_t> dev_carry_valid;
     mutable std::vector<uint8_t> pending_h_host_valid;
+    std::vector<uint8_t> verify_h_on_dev;
     std::vector<int32_t> defer_state_row;
     bool defer_on_dev = false;
     mutable bool defer_host_valid = true;
@@ -3492,7 +3495,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     int32_t dev_carry_row(llama_seq_id seq_id) const {
-        return (int32_t) llama_n_batch(params.ctx_tgt) + seq_id;
+        return dev_carry_base + seq_id;
     }
 
     void clear_defer() {
@@ -3678,9 +3681,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const bool qwen_chain_on = (qwen_chain && std::strcmp(qwen_chain, "1") == 0) ||
                 (q4p_round && !(qwen_chain && std::strcmp(qwen_chain, "0") == 0));
         char arch_name[32] = {};
-        chain_qwen4exp = qwen_chain_on &&
+        const bool is_qwen4exp =
                 llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch_name, sizeof(arch_name)) >= 0 &&
                 std::strcmp(arch_name, "qwen4exp") == 0;
+        chain_qwen4exp = qwen_chain_on && is_qwen4exp;
         const bool chain_enabled = common_speculative_mtp_chain_enabled(this->params) || chain_qwen4exp;
 
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
@@ -3717,25 +3721,37 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const char * e = std::getenv("LLAMA_MTP_CHAIN_H_DEV");
                 return e == nullptr || std::strcmp(e, "0") != 0;
             }();
-            const int64_t tgt_n_batch   = llama_n_batch(ctx_tgt);
+            const bool win_h_dev_on = [] {
+                const char * e = std::getenv("LLAMA_Q4S_WIN");
+                return e != nullptr && (std::strcmp(e, "1") == 0 || std::strcmp(e, "check") == 0 || std::strcmp(e, "2") == 0);
+            }();
             const int64_t tgt_n_seq_max = llama_n_seq_max(ctx_tgt);
-            if (chain_h_dev_env && chain_qwen4exp && chain_graph && !is_mem_shared && !chain_heads &&
-                    !prefill_device && !handoff &&
-                    llama_set_embeddings_nextn_dev(ctx_tgt, true) &&
-                    llama_set_ctx_state_src(ctx_dft, ctx_tgt)) {
-                const int64_t total_rows = llama_h_nextn_dev_rows(ctx_tgt);
-                const int64_t ring_base  = tgt_n_batch + tgt_n_seq_max;
-                const int64_t ring_avail = total_rows - ring_base;
-                if (ring_avail >= defer_max) {
-                    use_dev_h_nextn = true;
-                    dev_ring_base   = (int32_t) ring_base;
-                    dev_ring_cap    = (int32_t) std::min<int64_t>(ring_avail, 64);
-                    dev_carry_valid.assign(n_seq, 0);
-                    pending_h_host_valid.assign(n_seq, 1);
-                    SPC_INF("Qwen4exp MTP chain keeps target hidden states on device (zero-copy h_nextn_dev, %d ring rows)\n",
-                            dev_ring_cap);
+            const bool want_dev_h = chain_h_dev_env && is_qwen4exp && !is_mem_shared && !chain_heads && !prefill_device &&
+                    ((chain_qwen4exp && chain_graph && !handoff) || win_h_dev_on);
+            const bool use_capped_h = want_dev_h && (handoff || !chain_graph);
+            if (want_dev_h &&
+                    (use_capped_h ? llama_set_embeddings_nextn_dev_cap(ctx_tgt, 64)
+                                  : llama_set_embeddings_nextn_dev(ctx_tgt, true))) {
+                if (llama_set_ctx_state_src(ctx_dft, ctx_tgt)) {
+                    const int64_t batch_cap  = llama_h_nextn_dev_batch_cap(ctx_tgt);
+                    const int64_t total_rows = llama_h_nextn_dev_rows(ctx_tgt);
+                    const int64_t ring_base  = batch_cap + tgt_n_seq_max;
+                    const int64_t ring_avail = total_rows - ring_base;
+                    if (ring_avail >= defer_max) {
+                        use_dev_h_nextn = true;
+                        win_h_dev       = win_h_dev_on;
+                        dev_carry_base  = (int32_t) batch_cap;
+                        dev_ring_base   = (int32_t) ring_base;
+                        dev_ring_cap    = (int32_t) std::min<int64_t>(ring_avail, 64);
+                        dev_carry_valid.assign(n_seq, 0);
+                        pending_h_host_valid.assign(n_seq, 1);
+                        SPC_INF("[Q4S-WIN] Qwen4exp MTP keeps target hidden states on device (zero-copy h_nextn_dev, batch_cap=%d, ring=%d rows, handoff=%d)\n",
+                                dev_carry_base, dev_ring_cap, handoff ? 1 : 0);
+                    } else {
+                        llama_set_ctx_state_src(ctx_dft, nullptr);
+                        llama_set_embeddings_nextn_dev(ctx_tgt, false);
+                    }
                 } else {
-                    llama_set_ctx_state_src(ctx_dft, nullptr);
                     llama_set_embeddings_nextn_dev(ctx_tgt, false);
                 }
             }
@@ -3899,6 +3915,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         verify_h_beg.assign(n_seq, 0);
         verify_h_rows.assign(n_seq, 0);
+        verify_h_on_dev.assign(n_seq, 0);
         verify_h_col_override.assign(n_seq, -1);
     }
 
@@ -4561,6 +4578,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             one_seq = batch_in.seq_id[k][0] == batch_in.seq_id[0][0];
         }
         const bool use_handoff = handoff && one_seq && llama_mtp_handoff_ready(ctx_tgt, output_offset, n_tokens);
+        const bool dev_h_ready = use_dev_h_nextn && !use_handoff && llama_h_nextn_dev_last_valid(ctx_tgt);
 
         // [MTPPROMPT] skip a single-sequence prompt chunk that ends before the kept tail while the draft memory is still empty
         bool skip_call = false;
@@ -4603,7 +4621,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 defer.pos[k0 + k] = batch_in.pos[k];
                 defer.seq[k0 + k] = batch_in.seq_id[k][0];
             }
-            if (use_dev_h_nextn && (k0 == 0 || defer_on_dev)) {
+            if (dev_h_ready && (k0 == 0 || defer_on_dev)) {
                 std::vector<int32_t> ring_rows;
                 bool contiguous = false;
                 if (!alloc_dev_ring_rows(n_tokens, ring_rows, contiguous)) {
@@ -4700,6 +4718,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         }
                         continue;
                     }
+                    if (dev_h_ready && win_h_dev && !chain_heads && !prefill_device) {
+                        batch_chain.clear();
+                        for (int32_t i = 0; i < count; ++i) {
+                            const int32_t k = first + i;
+                            const llama_seq_id s = batch_in.seq_id[k][0];
+                            const int32_t idx = batch_chain.add(batch_in.token[k], batch_in.pos[k], s, false);
+                            int32_t state_row = output_offset + k - 1;
+                            if (k == i_batch_beg[s]) {
+                                ensure_dev_carry(s);
+                                state_row = dev_carry_row(s);
+                            }
+                            batch_chain.set_embd_state_row(idx, state_row);
+                        }
+                        const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_chain.get());
+                        if (rc != 0) {
+                            SPC_ERR("llama_process(ctx_dft) device catch-up failed rc=%d (pos=%d)\n", (int) rc, (int) batch.pos[0]);
+                            ok = false;
+                            break;
+                        }
+                        continue;
+                    }
                     // Each helper batch owns a copy of the preceding target rows.
                     // Release those file-backed pages before decoding this batch,
                     // rather than retaining every refault across the whole prompt.
@@ -4751,14 +4790,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // Target outputs remain valid until the next target decode. Accept reads one row.
             verify_h_rows[seq_id] = n_rows;
             verify_h_beg[seq_id] = output_offset + i_batch_beg[seq_id];
+            verify_h_on_dev[seq_id] = dev_h_ready ? 1 : 0;
             verify_h_col_override[seq_id] = -1;
 
             if (use_handoff) {
                 // the target copied this row to the host and released its pages after the ubatch
                 if (!llama_mtp_handoff_row(ctx_tgt, pending_h[seq_id].data(), output_offset + i_batch_end[seq_id])) { return false; }
+                if (use_dev_h_nextn) {
+                    dev_carry_valid[seq_id] = 0;
+                    pending_h_host_valid[seq_id] = 1;
+                }
                 continue;
             }
-            if (use_dev_h_nextn) {
+            if (dev_h_ready) {
                 if (!llama_copy_embeddings_nextn_dev(ctx_tgt, dev_carry_row(seq_id), output_offset + i_batch_end[seq_id], 1)) {
                     return false;
                 }
@@ -4768,6 +4812,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             if (!llama_copy_embeddings_nextn(ctx_tgt, pending_h[seq_id].data(), output_offset + i_batch_end[seq_id], 1) ||
                     !llama_release_embeddings_nextn(ctx_tgt, output_offset + i_batch_end[seq_id], 1)) { return false; }
+            if (use_dev_h_nextn) {
+                dev_carry_valid[seq_id] = 0;
+                pending_h_host_valid[seq_id] = 1;
+            }
         }
 
         if (use_handoff) {
@@ -5494,6 +5542,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             clear_defer();
         }
 
+        const bool step0_dev_h = use_dev_h_nextn && win_h_dev && device_feedback && !chain_graph && !chain_heads && !defer_enabled && n_seq == 1;
+        int32_t step0_src_row = -1;
+        llama_seq_id step0_seq_id = 0;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
 
@@ -5533,9 +5584,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             wc_prod[seq_id] = 1.0f;
             wc_cut[seq_id]  = 0;
 
-            ensure_host_carry(seq_id);
-            common_batch_add(batch, dp.id_last, dp.pos0, { seq_id }, true);
-            std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, pending_h[seq_id].data(), row_bytes);
+            if (step0_dev_h) {
+                ensure_dev_carry(seq_id);
+                step0_src_row = dev_carry_row(seq_id);
+                step0_seq_id  = seq_id;
+                common_batch_add(batch, dp.id_last, dp.pos0, { seq_id }, true);
+            } else {
+                ensure_host_carry(seq_id);
+                common_batch_add(batch, dp.id_last, dp.pos0, { seq_id }, true);
+                std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, pending_h[seq_id].data(), row_bytes);
+            }
             spec_ple_hint(params.ctx_tgt, dp, nullptr);
 
             i_last[seq_id] = batch.n_tokens - 1;
@@ -5609,9 +5667,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             int ret = 0;
             if (pipe_round) {
                 if (!pipe_queued) {
+                    if (i == 0 && step0_src_row >= 0) {
+                        llama_mtp_device_feedback_set_src_row(ctx_dft, step0_src_row);
+                    }
                     ret = llama_mtp_pipe_decode(ctx_dft, batch, i > 0, false);
                     if (ret == -4) {
+                        if (i == 0 && step0_src_row >= 0) {
+                            llama_mtp_device_feedback_set_src_row(ctx_dft, step0_src_row);
+                        }
                         ret = llama_mtp_device_feedback_decode(ctx_dft, batch, i > 0);
+                    }
+                    if (ret == -4 && i == 0 && step0_src_row >= 0) {
+                        ensure_host_carry(step0_seq_id);
+                        std::memcpy(batch.embd, pending_h[step0_seq_id].data(), row_bytes);
+                        llama_mtp_device_feedback_set_src_row(ctx_dft, -1);
+                        ret = llama_mtp_device_feedback_decode(ctx_dft, batch, false);
+                    }
+                    if (i == 0) {
+                        llama_mtp_device_feedback_set_src_row(ctx_dft, -1);
+                        step0_src_row = -1;
                     }
                 }
                 pipe_queued = false;
@@ -5637,7 +5711,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     break;
                 }
             } else {
+                if (i == 0 && step0_src_row >= 0) {
+                    llama_mtp_device_feedback_set_src_row(ctx_dft, step0_src_row);
+                }
                 ret = device_feedback ? llama_mtp_device_feedback_decode(ctx_dft, batch, i > 0) : llama_decode(ctx_dft, batch);
+                if (ret == -4 && i == 0 && step0_src_row >= 0) {
+                    ensure_host_carry(step0_seq_id);
+                    std::memcpy(batch.embd, pending_h[step0_seq_id].data(), row_bytes);
+                    llama_mtp_device_feedback_set_src_row(ctx_dft, -1);
+                    ret = llama_mtp_device_feedback_decode(ctx_dft, batch, false);
+                }
+                if (i == 0) {
+                    llama_mtp_device_feedback_set_src_row(ctx_dft, -1);
+                    step0_src_row = -1;
+                }
             }
             if (ret != 0) {
                 SPC_ERR("llama_decode[%d] returned %d\n", i, ret);
@@ -5985,7 +6072,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t i_h = col_ovr >= 0 ? col_ovr : std::min<int32_t>(n_accepted, n_rows - 1);
-        if (use_dev_h_nextn) {
+        if (use_dev_h_nextn && verify_h_on_dev[seq_id]) {
             if (col_ovr >= 0 || i_h != n_rows - 1 || !dev_carry_valid[seq_id]) {
                 GGML_ASSERT(llama_copy_embeddings_nextn_dev(params.ctx_tgt, dev_carry_row(seq_id), verify_h_beg[seq_id] + i_h, 1));
             }
@@ -5993,6 +6080,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             pending_h_host_valid[seq_id] = 0;
         } else {
             GGML_ASSERT(llama_copy_embeddings_nextn(params.ctx_tgt, pending_h[seq_id].data(), verify_h_beg[seq_id] + i_h, 1));
+            if (use_dev_h_nextn) {
+                dev_carry_valid[seq_id] = 0;
+                pending_h_host_valid[seq_id] = 1;
+            }
         }
     }
 

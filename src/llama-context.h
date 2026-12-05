@@ -152,7 +152,12 @@ struct llama_context {
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
     int32_t       get_layer_inp_dev_rows() const { return layer_inp_dev ? (int32_t) layer_inp_dev->ne[1] : 0; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
+    ggml_backend_dev_t get_h_nextn_dev_dev() const { return h_nextn_dev_dev; }
     int64_t       get_h_nextn_dev_rows() const { return h_nextn_dev ? h_nextn_dev->ne[1] : 0; }
+    int64_t       get_h_nextn_dev_batch_cap() const {
+        return h_nextn_dev_batch_cap > 0 ? std::min<int64_t>(cparams.n_batch, h_nextn_dev_batch_cap) : (int64_t) cparams.n_batch;
+    }
+    bool          get_h_nextn_dev_last_valid() const { return h_nextn_dev != nullptr && h_nextn_dev_last_written; }
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -198,6 +203,7 @@ struct llama_context {
 
     // h_nextn device buffer, see llama_set_embeddings_nextn_dev()
     bool set_embeddings_nextn_dev(bool value);
+    bool set_embeddings_nextn_dev_cap(int64_t max_batch_rows);
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
     bool copy_h_nextn_dev(int64_t dst_row, int64_t src_row, int64_t n_rows);
@@ -277,6 +283,7 @@ struct llama_context {
     void * ubatch_rows_cb_user = nullptr;
     bool mtp_device_feedback_init();
     int mtp_device_feedback_decode(llama_batch batch, bool use_previous);
+    void mtp_device_feedback_set_src_row(int32_t src_row);
     void mtp_device_feedback_capture(ggml_tensor * hidden, const llama_ubatch & ubatch);
     void mtp_device_feedback_input(llm_graph_input_embd_h & input, const llama_ubatch & ubatch);
     bool mtp_pipe_init();
@@ -761,6 +768,8 @@ private:
         bool valid = false;
         bool active = false;
         bool use_previous = false;
+        int32_t src_row = -1;
+        int32_t next_src_row = -1;
     } mtp_feedback;
     // fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: persistent 1-row device carry + per-call prompt pass state
     struct {
@@ -1274,6 +1283,10 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+    int64_t h_nextn_dev_batch_cap    = 0;
+    bool h_nextn_dev_in_decode       = false;
+    bool h_nextn_dev_write_cur       = false;
+    bool h_nextn_dev_last_written    = false;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
