@@ -3377,7 +3377,14 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
     }
     const bool q4_plain_live = use_compact && draft_head_q4 && !is_exl3 && !is_ai &&
             compact_type == GGML_TYPE_Q4_0 && compact_type != head->type;
-    if (use_compact && n_hot > 0 && !q4_plain_live) {
+    const size_t ai_slab_bytes = is_ai ? llama_ai_slab_nbytes(head->type, head->ne[0]) : 0;
+    const bool q4_ai_live = use_compact && draft_head_q4 && !is_exl3 && is_ai &&
+            llama_is_ai_local_slab_type(head->type) &&
+            head->ne[1] % 16 == 0 && ai_slab_bytes > 0 &&
+            (uint64_t) (head->ne[1] / 16) <= ggml_nbytes(head) / ai_slab_bytes &&
+            compact_type == GGML_TYPE_Q4_0 && compact_type != head->type &&
+            llama_draft_hot_ai_enabled();
+    if (use_compact && n_hot > 0 && !q4_plain_live && !q4_ai_live) {
         // the hot tail repoints ids at request boundaries; the compact rows are built once at load
         LLAMA_LOG_WARN("%s: the %d adaptive hot slots are disabled with the compact draft head (static map)\n", __func__, n_hot);
         n_hot = 0;
@@ -3443,6 +3450,11 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         }
         ggml_backend_tensor_set(draft_vocab.compact, rows.data(), 0, rows.size());
         draft_vocab.compact_src = head;
+        draft_vocab.compact_ai  = q4_ai_live;
+        if (q4_ai_live && n_hot > 0) {
+            LLAMA_LOG_WARN("%s: [DRAFT-HOT-AI] live adaptive hot slots (%d) enabled for %s compact %s head (LLAMA_DRAFT_HOT_AI=1)\n",
+                    __func__, n_hot, ggml_type_name(head->type), ggml_type_name(compact_type));
+        }
         llama_fnv1a64 rh;
         rh.add(rows.data(), rows.size());
         if (draft_head_q4 && compact_type == GGML_TYPE_Q4_0 && q4_before_type != GGML_TYPE_COUNT) {
@@ -3538,6 +3550,152 @@ int32_t llama_context::draft_vocab_apply(const std::vector<llama_mtp_hot_vocab::
 
     const int64_t n_sel = draft_vocab.ids->ne[0];
     const int64_t base  = n_sel - draft_vocab.n_hot;
+
+    // [DRAFT-HOT-AI] refresh replaced hot-slot rows from local-slab AI+ head BEFORE mutating ids/host,
+    // so any corrupt/NaN slab aborts only the refresh cleanly without leaving ids and compact rows out of sync.
+    if (draft_vocab.compact_ai && draft_vocab.compact != nullptr && draft_vocab.compact_src != nullptr) {
+        const int64_t t0 = ggml_time_us();
+        const ggml_tensor * src = draft_vocab.compact_src;
+        ggml_tensor       * dst = draft_vocab.compact;
+        const int64_t K   = src->ne[0];
+        const size_t  sb  = llama_ai_slab_nbytes(src->type, K);
+        const size_t  dr  = dst->nb[1];
+        GGML_ASSERT(llama_is_ai_local_slab_type(src->type) && sb > 0 && src->ne[1] % 16 == 0);
+        GGML_ASSERT(K == dst->ne[0] && llama_draft_compact_type_ok(dst->type, K));
+        GGML_ASSERT((uint64_t) (src->ne[1] / 16) <= ggml_nbytes(src) / sb);
+        if (dst->type != GGML_TYPE_F32) {
+            ggml_quantize_init(dst->type);
+        }
+
+        const size_t n_rep = reps.size();
+        // sort replacement indices by (slab_idx, slot) so each unique 16-row slab is fetched & decoded once
+        std::vector<size_t> by_slab(n_rep);
+        for (size_t i = 0; i < n_rep; ++i) {
+            GGML_ASSERT(reps[i].id >= 0 && reps[i].id < src->ne[1]);
+            GGML_ASSERT(reps[i].slot >= 0 && reps[i].slot < draft_vocab.n_hot);
+            by_slab[i] = i;
+        }
+        std::sort(by_slab.begin(), by_slab.end(), [&](size_t a, size_t b) {
+            const int64_t sa = reps[a].id / 16;
+            const int64_t sb_i = reps[b].id / 16;
+            return sa != sb_i ? sa < sb_i : reps[a].slot < reps[b].slot;
+        });
+
+        struct slab_group {
+            int64_t slab_idx;
+            size_t  start;
+            size_t  count;
+        };
+        std::vector<slab_group> groups;
+        groups.reserve(n_rep);
+        for (size_t i = 0; i < n_rep; ) {
+            const int64_t s = reps[by_slab[i]].id / 16;
+            size_t j = i + 1;
+            while (j < n_rep && reps[by_slab[j]].id / 16 == s) {
+                ++j;
+            }
+            groups.push_back({s, i, j - i});
+            i = j;
+        }
+
+        // keep transient host slab buffer <= 16 MiB
+        const size_t chunk_slabs = std::max<size_t>(1, std::min<size_t>(groups.size(), ((size_t) 16 * 1024 * 1024) / sb));
+        std::vector<uint8_t> slab_buf(chunk_slabs * sb);
+        // output rows ordered by slot ascending so contiguous slot runs coalesce into minimal H2D uploads
+        std::vector<size_t> by_slot(n_rep);
+        for (size_t i = 0; i < n_rep; ++i) {
+            by_slot[i] = i;
+        }
+        std::stable_sort(by_slot.begin(), by_slot.end(), [&](size_t a, size_t b) {
+            return reps[a].slot < reps[b].slot;
+        });
+        std::vector<size_t> rep_to_out(n_rep);
+        for (size_t out_i = 0; out_i < n_rep; ++out_i) {
+            rep_to_out[by_slot[out_i]] = out_i;
+        }
+        std::vector<uint8_t> dst_buf(n_rep * dr);
+
+        const int n_thr = std::max(1, (int) std::min<uint32_t>(cparams.n_threads_batch, 16));
+        std::atomic<bool> ok{true};
+        for (size_t g0 = 0; g0 < groups.size() && ok.load(std::memory_order_relaxed); g0 += chunk_slabs) {
+            const size_t gn = std::min(chunk_slabs, groups.size() - g0);
+            for (size_t u = 0; u < gn; ++u) {
+                ggml_backend_tensor_get(src, slab_buf.data() + u * sb, (size_t) groups[g0 + u].slab_idx * sb, sb);
+            }
+            const int n_use = (int) std::min<size_t>((size_t) n_thr, gn);
+            std::atomic<size_t> next{0};
+            auto worker = [&]() {
+                std::vector<float> f32_slab((size_t) 16 * (size_t) K);
+                int rows_in_slab[16];
+                uint8_t * dst_ptrs[16];
+                for (size_t u; (u = next.fetch_add(1)) < gn; ) {
+                    if (!ok.load(std::memory_order_relaxed)) {
+                        return;
+                    }
+                    const auto & grp = groups[g0 + u];
+                    int m = 0;
+                    for (size_t k = 0; k < grp.count; ++k) {
+                        const size_t ri = by_slab[grp.start + k];
+                        rows_in_slab[m] = reps[ri].id % 16;
+                        dst_ptrs[m]     = dst_buf.data() + rep_to_out[ri] * dr;
+                        ++m;
+                        if (m == 16 || k + 1 == grp.count) {
+                            if (!llama_draft_compact_ai_slab_emit(
+                                    src->type, slab_buf.data() + u * sb, K, dst->type,
+                                    rows_in_slab, m, dst_ptrs, f32_slab.data())) {
+                                ok.store(false, std::memory_order_relaxed);
+                                return;
+                            }
+                            m = 0;
+                        }
+                    }
+                }
+            };
+            std::vector<std::thread> th;
+            if (n_use > 1) {
+                th.reserve((size_t) n_use - 1);
+                for (int t = 1; t < n_use; ++t) {
+                    th.emplace_back(worker);
+                }
+            }
+            worker();
+            for (auto & t : th) {
+                t.join();
+            }
+        }
+
+        if (!ok.load(std::memory_order_relaxed)) {
+            LLAMA_LOG_WARN("%s: [DRAFT-HOT-AI] slab decode failed for %s; skipping hot refresh to preserve previous slots\n",
+                    __func__, ggml_type_name(src->type));
+            return 0;
+        }
+
+        for (const auto & rep : reps) {
+            draft_vocab.host[base + rep.slot] = rep.id;
+        }
+        draft_vocab.listed_stale = true;
+        ggml_backend_tensor_set(draft_vocab.ids, draft_vocab.host.data() + base,
+                (size_t) base * sizeof(int32_t), (size_t) draft_vocab.n_hot * sizeof(int32_t));
+
+        // coalesce contiguous hot-slot runs into single H2D transfers
+        for (size_t i = 0; i < n_rep; ) {
+            size_t j = i + 1;
+            while (j < n_rep && reps[by_slot[j]].slot == reps[by_slot[j - 1]].slot + 1) {
+                ++j;
+            }
+            const int32_t slot0 = reps[by_slot[i]].slot;
+            ggml_backend_tensor_set(dst, dst_buf.data() + i * dr, (size_t) (base + slot0) * dr, (j - i) * dr);
+            i = j;
+        }
+
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            LLAMA_LOG_WARN("%s: [DRAFT-HOT-AI] refreshed %zu hot slots (%zu unique %s slabs) in %.1f ms\n",
+                    __func__, n_rep, groups.size(), ggml_type_name(src->type), (ggml_time_us() - t0) / 1e3);
+        }
+        return (int32_t) n_rep;
+    }
+
     for (const auto & rep : reps) {
         draft_vocab.host[base + rep.slot] = rep.id;
     }

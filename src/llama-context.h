@@ -654,6 +654,7 @@ private:
         ggml_tensor           * compact     = nullptr;
         const ggml_tensor     * compact_src = nullptr;
         bool                    compact_raw = false; // [DSPINE2] compact rows are raw copies of compact_src rows
+        bool                    compact_ai  = false; // [DRAFT-HOT-AI] compact rows refresh from local-slab AI+ compact_src
         // fork (Q4ARCH-G4): no_alloc fit estimate for Q4 compact head outside draft_one_card_dev
         size_t                     compact_est_bytes = 0;
         ggml_backend_buffer_type_t compact_est_buft  = nullptr;

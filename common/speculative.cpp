@@ -8335,6 +8335,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             LOG_INF("%s: copy-first snapshot form: %s (n_rs_seq = %u, one pre-span snapshot, no per-token snapshots)\n", __func__,
                     result->first_impl != nullptr ? "ENGAGED" : "not engaged (no drafter a span can stand in for)",
                     params.need_n_rs_seq());
+            if (result->first_impl != nullptr && common_params_speculative::copy_first_decouple_cap() > 0 &&
+                    params.copy_first > params.draft.n_max) {
+                LOG_INF("%s: [COPY-FIRST-DECOUPLE] ENGAGED (LLAMA_SPEC_COPY_FIRST_DECOUPLE): copy_first = %d, mtp n_max = %d, n_rs_seq = %u\n",
+                        __func__, params.copy_first, params.draft.n_max, params.need_n_rs_seq());
+            }
         }
     }
 

@@ -19,7 +19,9 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -583,12 +585,33 @@ struct common_params_speculative {
         }
 
         // copy-first: one snapshot per span token, so every partial span accept rolls back in place (the server caps
-        // the span at n_rs_seq); a recurrent snapshot of the targets it serves (Inkling2 short conv) is small
-        if (copy_first > 0 && n > 0 && !copy_snap) {
-            n = std::max(n, (uint32_t) std::min(copy_first, 128)); // common_speculative_copy_params::FIRST_MAX
+        // the span at n_rs_seq); a recurrent snapshot of the targets it serves (Inkling2 short conv) is small.
+        // Opt-in LLAMA_SPEC_COPY_FIRST_DECOUPLE (0/unset=off, 1=cap 4, 2..8=explicit cap): allow copy-first spans
+        // to exceed MTP's draft.n_max (e.g. PIPESTOP_NMAX=3, copy_first=4 on shift-layout targets) without raising
+        // MTP's own draft width.
+        if (copy_first > 0 && n > 0) {
+            if (!copy_snap) {
+                n = std::max(n, (uint32_t) std::min(copy_first, 128)); // common_speculative_copy_params::FIRST_MAX
+            } else if (const int32_t dcap = copy_first_decouple_cap(); dcap > 0) {
+                n = std::max(n, (uint32_t) std::min(copy_first, dcap));
+            }
         }
 
         return n;
+    }
+
+    static int32_t copy_first_decouple_cap() {
+        const char * e = std::getenv("LLAMA_SPEC_COPY_FIRST_DECOUPLE");
+        if (!e || !*e) {
+            return 0;
+        }
+        errno = 0;
+        char * end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        if (errno != 0 || end == e || *end != '\0' || v <= 0) {
+            return 0;
+        }
+        return v == 1 ? 4 : (int32_t) std::min<long>(v, 8);
     }
 };
 
