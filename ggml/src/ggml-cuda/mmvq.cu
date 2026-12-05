@@ -16,6 +16,7 @@
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "mmvq-iq4xs-k4.cuh"
 #include "mmvq-iq4xs-wide.cuh"
+#include "vgemv-exp.cuh"
 #endif
 
 // fork AIPNEXTK BANKSKIP: the shared all-zero block that the MoE cache tables point at for the always-resident bank
@@ -4134,6 +4135,14 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t stride_channel_y   = ids ? s11  : s12;
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // [VGEMV] grouped Ampere routed-expert IQ4_XS/Q4_K GEMV reusing src1_q8_1 (GGML_CUDA_VGEMV_EXP=1, default off)
+    if (ids && !convrot && ggml_cuda_vgemv_exp_try(ctx, src0, src1, src1_q8_1, ids, dst, fusion,
+            stride_channel_y, stride_col_y, stride_channel_dst, stride_col_dst, ids_stride)) {
+        return;
+    }
+#endif
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // fork: restrict full-head column reuse to the helper graph's explicit output name.
