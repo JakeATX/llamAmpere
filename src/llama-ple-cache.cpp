@@ -206,7 +206,10 @@ bool llama_ple_make_resident(const ggml_tensor * tensor, [[maybe_unused]] int fd
         n_threads = (int) std::min<size_t>(n_threads, n_chunks);
         const size_t file_first = file_offset + (first - start);
 
-        // Drop any PTEs left by tensor validation so fadvise can reclaim the file pages.
+        // The read file pages stay in the page cache by default (reclaimable), so the next start copies from RAM instead of
+        // the disk; LLAMA_PLE_DROP_CACHE=1 drops them as they are read (no double page-cache footprint, every start reads disk).
+        static const bool drop_cache = [] { const char * e = getenv("LLAMA_PLE_DROP_CACHE"); return e && atoi(e) == 1; }();
+        // Drop any PTEs left by tensor validation (lets the optional fadvise above reclaim the file pages).
         madvise((void *) first, len, MADV_DONTNEED);
         std::atomic<int> error{0};
         auto read_range = [&](size_t off, size_t end) {
@@ -222,7 +225,9 @@ bool llama_ple_make_resident(const ggml_tensor * tensor, [[maybe_unused]] int fd
                     }
                     done += (size_t) got;
                 }
-                posix_fadvise(fd, offset, (off_t) n, POSIX_FADV_DONTNEED);
+                if (drop_cache) {
+                    posix_fadvise(fd, offset, (off_t) n, POSIX_FADV_DONTNEED);
+                }
                 off += n;
             }
         };
