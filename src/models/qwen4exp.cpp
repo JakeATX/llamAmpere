@@ -705,9 +705,16 @@ llama_model_qwen4exp::graph::build_hc_mix(
             const char * e = getenv("GGML_CUDA_Q4P_HC");
             return e != nullptr && atoi(e) != 0;
         }();
-        const auto plain_hc_mm = [](const ggml_tensor * t, const ggml_tensor * w, const ggml_tensor * src, const bool is_up) {
+        // [Q4F-MTP-HC] GGML_CUDA_Q4F_MTP_HC=1 (default off): enable fused Q5_K HC for MTP draft (blk.40) only.
+        static const bool q4f_mtp_hc = [] {
+            const char * e = getenv("GGML_CUDA_Q4F_MTP_HC");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        const bool is_mtp_layer = il >= (int) n_layer;
+        const auto plain_hc_mm = [is_mtp_layer](const ggml_tensor * t, const ggml_tensor * w, const ggml_tensor * src, const bool is_up) {
             const bool w_ok = w->type == GGML_TYPE_BF16 ||
                 (w->type == GGML_TYPE_Q8_0 && (hc_fused_q8 || q4p_hc)) ||
+                (w->type == GGML_TYPE_Q5_K && q4f_mtp_hc && is_mtp_layer) ||
                 (is_up && w->type == GGML_TYPE_Q6_K && q4p_hc);
             if (t->op != GGML_OP_MUL_MAT || t->src[0] != w || t->src[1] != src || !w_ok ||
                     t->src[2] != nullptr || t->src[3] != nullptr) {

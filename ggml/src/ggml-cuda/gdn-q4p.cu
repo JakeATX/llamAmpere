@@ -30,9 +30,9 @@ static __device__ unsigned int q4p_gdnr_arrive[Q4P_GDNR_CNT_SLOTS * Q4P_GDNR_MAX
 static std::atomic<int64_t> g_q4p_gdnr_count{0};
 static std::atomic<int64_t> g_q4p_gdnr_norm_count{0};
 
-int ggml_cuda_q4p_gdnr_mode() {
+static int q4f_gdn_norm_mode_env() {
     static const int mode = []() -> int {
-        const char * e = std::getenv("GGML_CUDA_Q4P_GDNR");
+        const char * e = std::getenv("GGML_CUDA_Q4F_GDN_NORM");
         if (e == nullptr || e[0] == '\0') {
             return 0;
         }
@@ -44,10 +44,30 @@ int ggml_cuda_q4p_gdnr_mode() {
     return mode;
 }
 
+int ggml_cuda_q4p_gdnr_mode() {
+    static const int mode = []() -> int {
+        const char * e = std::getenv("GGML_CUDA_Q4P_GDNR");
+        if (e != nullptr && e[0] != '\0') {
+            if (std::strcmp(e, "check") == 0) {
+                return 2;
+            }
+            return std::atoi(e) != 0 ? 1 : 0;
+        }
+        return q4f_gdn_norm_mode_env();
+    }();
+    return mode;
+}
+
 static int q4p_gdnr_cols_env() {
     static const int cols = []() -> int {
         const char * e = std::getenv("GGML_CUDA_Q4P_GDNR_COLS");
-        return (e != nullptr && std::atoi(e) == 2) ? 2 : 1;
+        if (e != nullptr && e[0] != '\0') {
+            const int v = std::atoi(e);
+            if (v == 1 || v == 2 || v == 4) {
+                return v;
+            }
+        }
+        return q4f_gdn_norm_mode_env() != 0 ? 4 : 1;
     }();
     return cols;
 }
@@ -142,7 +162,7 @@ static __device__ __forceinline__ void q4p_gdnr_store_state_col(
 }
 
 template <int NC, int NW, bool keep_rs_t, bool emit_ingredients_t, typename state_t, bool record_ingr_t, int NORM_MODE>
-__global__ void __launch_bounds__(32 * NW, 4)
+__global__ void __launch_bounds__(32 * NW, NC >= 4 ? 2 : 4)
 q4p_gdnr_kernel(
         const float * __restrict__ q,
         const float * __restrict__ k,
@@ -437,9 +457,9 @@ q4p_gdnr_kernel(
     // via __ldcg and reproduces rms_norm_rows_f32<RMS_ROWS_MUL_GATE[_SILU]> bit-for-bit across NW warps.
     if constexpr (NORM_MODE != 0) {
         __shared__ bool s_is_last;
+        __threadfence();
         __syncthreads();
         if (threadIdx.x == 0 && threadIdx.y == 0) {
-            __threadfence();
             unsigned int * cnt = &q4p_gdnr_arrive[norm_cnt_slot * Q4P_GDNR_MAX_HEADS + (int) sequence * (int) H + (int) h_idx];
             const unsigned int arrived = atomicAdd(cnt, 1u) + 1u;
             const bool last = (arrived == gridDim.z);
@@ -450,6 +470,7 @@ q4p_gdnr_kernel(
         }
         __syncthreads();
         if (s_is_last) {
+            __threadfence();
             for (int t = (int) threadIdx.y; t < (int) n_tokens; t += NW) {
                 const int64_t row_idx = ((int64_t) sequence * n_tokens + t) * H + h_idx;
                 const float * x_row   = dst + row_idx * S_v;
@@ -641,7 +662,10 @@ static void q4p_gdnr_dispatch_typed(
 
     if (state_type == GGML_TYPE_F32) {
         if (emit_ingr) {
-            if (nc == 2) {
+            if (nc == 4) {
+                if (record_ingr) { Q4P_GDNR_CALL(4, true, true, float, true); }
+                else             { Q4P_GDNR_CALL(4, true, true, float, false); }
+            } else if (nc == 2) {
                 if (record_ingr) { Q4P_GDNR_CALL(2, true, true, float, true); }
                 else             { Q4P_GDNR_CALL(2, true, true, float, false); }
             } else {
@@ -649,21 +673,38 @@ static void q4p_gdnr_dispatch_typed(
                 else             { Q4P_GDNR_CALL(1, true, true, float, false); }
             }
         } else if (keep_rs) {
-            if (nc == 2) { Q4P_GDNR_CALL(2, true,  false, float, true); }
-            else         { Q4P_GDNR_CALL(1, true,  false, float, true); }
+            if (nc == 4)      { Q4P_GDNR_CALL(4, true,  false, float, true); }
+            else if (nc == 2) { Q4P_GDNR_CALL(2, true,  false, float, true); }
+            else              { Q4P_GDNR_CALL(1, true,  false, float, true); }
         } else {
-            if (nc == 2) { Q4P_GDNR_CALL(2, false, false, float, true); }
-            else         { Q4P_GDNR_CALL(1, false, false, float, true); }
+            if (nc == 4)      { Q4P_GDNR_CALL(4, false, false, float, true); }
+            else if (nc == 2) { Q4P_GDNR_CALL(2, false, false, float, true); }
+            else              { Q4P_GDNR_CALL(1, false, false, float, true); }
         }
     } else if (state_type == GGML_TYPE_BF16) {
-        if (keep_rs) { Q4P_GDNR_CALL(1, true,  false, nv_bfloat16, true); }
-        else         { Q4P_GDNR_CALL(1, false, false, nv_bfloat16, true); }
+        if (nc == 4) {
+            if (keep_rs) { Q4P_GDNR_CALL(4, true,  false, nv_bfloat16, true); }
+            else         { Q4P_GDNR_CALL(4, false, false, nv_bfloat16, true); }
+        } else {
+            if (keep_rs) { Q4P_GDNR_CALL(1, true,  false, nv_bfloat16, true); }
+            else         { Q4P_GDNR_CALL(1, false, false, nv_bfloat16, true); }
+        }
     } else if (state_type == GGML_TYPE_F16) {
-        if (keep_rs) { Q4P_GDNR_CALL(1, true,  false, half, true); }
-        else         { Q4P_GDNR_CALL(1, false, false, half, true); }
+        if (nc == 4) {
+            if (keep_rs) { Q4P_GDNR_CALL(4, true,  false, half, true); }
+            else         { Q4P_GDNR_CALL(4, false, false, half, true); }
+        } else {
+            if (keep_rs) { Q4P_GDNR_CALL(1, true,  false, half, true); }
+            else         { Q4P_GDNR_CALL(1, false, false, half, true); }
+        }
     } else if (state_type == GGML_TYPE_Q8_0) {
-        if (keep_rs) { Q4P_GDNR_CALL(1, true,  false, block_q8_0, true); }
-        else         { Q4P_GDNR_CALL(1, false, false, block_q8_0, true); }
+        if (nc == 4) {
+            if (keep_rs) { Q4P_GDNR_CALL(4, true,  false, block_q8_0, true); }
+            else         { Q4P_GDNR_CALL(4, false, false, block_q8_0, true); }
+        } else {
+            if (keep_rs) { Q4P_GDNR_CALL(1, true,  false, block_q8_0, true); }
+            else         { Q4P_GDNR_CALL(1, false, false, block_q8_0, true); }
+        }
     } else {
         GGML_ABORT("Q4P-GDNR: unsupported state_type %s", ggml_type_name(state_type));
     }
@@ -711,7 +752,17 @@ bool ggml_cuda_q4p_gdnr_try(
         return false;
     }
 
-    const int nc = (state_type == GGML_TYPE_F32 && n_tokens >= 2) ? q4p_gdnr_cols_env() : 1;
+    const int cols_req = q4p_gdnr_cols_env();
+    const int nc = (cols_req == 4)
+        ? 4
+        : ((state_type == GGML_TYPE_F32 && n_tokens >= 2) ? cols_req : 1);
+
+    static std::atomic<int> logged{-1};
+    if (ggml_log_once(logged)) {
+        GGML_LOG_INFO("[Q4P-GDNR] active (nc=%d, T=%lld, H=%lld, norm=%d, state=%s, mode=%s)\n",
+                      nc, (long long) n_tokens, (long long) H, norm_epi != nullptr ? 1 : 0,
+                      ggml_type_name(state_type), mode == 2 ? "check" : "on");
+    }
 
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (mode == 2 && pool != nullptr && state_type == GGML_TYPE_F32) {
@@ -851,14 +902,16 @@ static bool q4p_gdnr_tensor_span(const ggml_tensor * t, uintptr_t & begin, uintp
         return false;
     }
     size_t span = ggml_type_size(t->type);
+    const int64_t blck = ggml_blck_size(t->type);
     for (int d = 0; d < GGML_MAX_DIMS; ++d) {
         if (t->ne[d] < 1) {
             return false;
         }
-        if (t->nb[d] != 0 && (uint64_t) (t->ne[d] - 1) > (SIZE_MAX - span) / t->nb[d]) {
+        const int64_t nd = (d == 0 && blck > 1) ? ((t->ne[d] + blck - 1) / blck) : t->ne[d];
+        if (t->nb[d] != 0 && (uint64_t) (nd - 1) > (SIZE_MAX - span) / t->nb[d]) {
             return false;
         }
-        span += (size_t) (t->ne[d] - 1) * t->nb[d];
+        span += (size_t) (nd - 1) * t->nb[d];
     }
     if (t->buffer != nullptr && t->view_src == nullptr) {
         span = std::max(span, ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(t->buffer), t));

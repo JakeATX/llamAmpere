@@ -21,6 +21,7 @@
 
 #include "hc-fused.cuh"
 #include "hc-q4p.cuh"
+#include "hc-mega-q4f.cuh"
 #include "rq4.cuh"
 #include "q8p.cuh"
 
@@ -1284,6 +1285,9 @@ bool ggml_cuda_dsv4_hc_down_supported(const ggml_tensor * op) {
     const ggml_tensor * x  = op->src[0];
     const ggml_tensor * wd = op->src[2];
     const ggml_tensor * wi = op->src[3];
+    if (wd != nullptr && wd->type == GGML_TYPE_Q5_K) {
+        return ggml_cuda_q4f_hc_down_q5k_supported(op);
+    }
     // data pointers may still be null at the supports check; the alignment test then passes trivially
     const bool bf16_ok = hcf_weight_bf16_ok(wd) && (wi == nullptr || hcf_weight_bf16_ok(wi));
     const bool q8_ok   = hcf_weight_q8_ok(wd)   && (wi == nullptr || hcf_weight_q8_ok(wi));
@@ -1295,6 +1299,9 @@ bool ggml_cuda_dsv4_hc_up_supported(const ggml_tensor * op) {
     const ggml_tensor * wu = op->src[3];
     if (wu != nullptr && wu->type == GGML_TYPE_Q6_K) {
         return ggml_cuda_q4p_hc_up_q6k_supported(op);
+    }
+    if (wu != nullptr && wu->type == GGML_TYPE_Q5_K) {
+        return ggml_cuda_q4f_hc_up_q5k_supported(op);
     }
     return hcf_common_supported(x, op->src[1]) &&
         (hcf_weight_bf16_ok(wu) || hcf_weight_q8_ok(wu)) &&
@@ -1870,6 +1877,10 @@ static void hcf_up_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, vo
     }
 
 void ggml_cuda_op_dsv4_hc_down(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->src[2]->type == GGML_TYPE_Q5_K) {
+        ggml_cuda_q4f_hc_down_q5k(ctx, dst, nullptr);
+        return;
+    }
     if (dst->src[2]->type == GGML_TYPE_Q8_0 && ggml_cuda_q4p_hc_enabled()) {
         ggml_cuda_q4p_hc_down_q8(ctx, dst, nullptr);
         return;
@@ -1896,6 +1907,10 @@ bool ggml_cuda_dsv4_hc_post_down_supported(const ggml_tensor * hpost, const ggml
 }
 
 void ggml_cuda_op_dsv4_hc_post_down(ggml_backend_cuda_context & ctx, const ggml_tensor * hpost, ggml_tensor * down) {
+    if (down->src[2]->type == GGML_TYPE_Q5_K) {
+        ggml_cuda_q4f_hc_down_q5k(ctx, down, hpost);
+        return;
+    }
     if (down->src[2]->type == GGML_TYPE_Q8_0 && ggml_cuda_q4p_hc_enabled()) {
         ggml_cuda_q4p_hc_down_q8(ctx, down, hpost);
         return;
@@ -1908,12 +1923,19 @@ void ggml_cuda_op_dsv4_hc_up(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
         ggml_cuda_q4p_hc_up_q6k(ctx, dst, nullptr, false);
         return;
     }
+    if (dst->src[3]->type == GGML_TYPE_Q5_K) {
+        ggml_cuda_q4f_hc_up_q5k(ctx, dst, nullptr, false);
+        return;
+    }
     HCF_DISPATCH(hcf_up_launch, (int) dst->src[0]->ne[2], ctx, dst, nullptr, false);
 }
 
 bool ggml_cuda_dsv4_hc_up_q8_supported(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
     if (dst->src[3]->type == GGML_TYPE_Q6_K) {
         return ggml_cuda_q4p_hc_up_q8_supported(ctx, dst);
+    }
+    if (dst->src[3]->type == GGML_TYPE_Q5_K) {
+        return ggml_cuda_q4f_hc_up_q5k_q8_supported(ctx, dst);
     }
     const int64_t n_embd = dst->src[0]->ne[0];
     return n_embd % QK8_1 == 0 && n_embd/QK8_1 <= HCF_UP_CNT && hcf_up_cnt_slot(ctx) >= 0 &&
@@ -1923,6 +1945,10 @@ bool ggml_cuda_dsv4_hc_up_q8_supported(const ggml_backend_cuda_context & ctx, co
 void ggml_cuda_op_dsv4_hc_up_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8, bool swizzle) {
     if (dst->src[3]->type == GGML_TYPE_Q6_K) {
         ggml_cuda_q4p_hc_up_q6k(ctx, dst, q8, swizzle);
+        return;
+    }
+    if (dst->src[3]->type == GGML_TYPE_Q5_K) {
+        ggml_cuda_q4f_hc_up_q5k(ctx, dst, q8, swizzle);
         return;
     }
     HCF_DISPATCH(hcf_up_launch, (int) dst->src[0]->ne[2], ctx, dst, q8, swizzle);

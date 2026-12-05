@@ -143,6 +143,7 @@
 #include "ggml-cuda/qknr-q4p.cuh"
 #include "ggml-cuda/ew-q4p.cuh"
 #include "ggml-cuda/gdn-q4p.cuh"
+#include "ggml-cuda/hc-mega-q4f.cuh"
 #include "ggml-cuda/moeg-q4p.cuh"
 #include "ggml-cuda/mtp-draft-fast.cuh"
 #include "ggml-cuda/set.cuh"
@@ -6578,12 +6579,13 @@ static bool ggml_cuda_borrowed_plan(ggml_backend_cuda_context & ctx, const ggml_
             case GGML_OP_QWEN4_MTP_COMB:
                 break;
             case GGML_OP_DSV4_HC_DOWN: {
-                // hc-fused.cu: split-K partials [n_chunks][n_rows][T] and chunk sums of squares [n_chunks][T]
+                // hc-fused.cu / hc-q4p.cu / hc-mega-q4f.cu: split-K partials [n_chunks][n_rows][T] and ssq [n_rb][n_chunks][T]
                 const int64_t T        = node->src[0]->ne[2];
                 const int64_t n_chunks = node->src[0]->ne[0]*node->src[0]->ne[1]/512;
                 const int64_t n_rows   = node->src[2]->ne[1] + ggml_get_op_params_i32(node, 1);
+                const int64_t n_rb     = (n_rows + 31) / 32;
                 allocs.push_back(size_t(n_chunks*n_rows*T)*sizeof(float));
-                allocs.push_back(size_t(n_chunks*T)*sizeof(float));
+                allocs.push_back(size_t(n_rb*n_chunks*T)*sizeof(float));
                 break;
             }
             case GGML_OP_GET_ROWS:
@@ -12833,6 +12835,18 @@ static bool ggml_cuda_hc_post_down_enabled() {
     return enabled;
 }
 
+static bool ggml_cuda_hc_post_down_allowed(const ggml_tensor * down) {
+    if (ggml_cuda_hc_post_down_enabled()) {
+        return true;
+    }
+    static const bool explicit_off = [] {
+        const char * e = getenv("GGML_CUDA_HC_POST_DOWN");
+        return e != nullptr && atoi(e) == 0;
+    }();
+    return !explicit_off && ggml_cuda_q4f_mtp_hc_enabled() &&
+        down != nullptr && down->src[2] != nullptr && down->src[2]->type == GGML_TYPE_Q5_K;
+}
+
 // the index of the DSV4_HC_DOWN that hc_post node i may fold into, or -1 (graph shape only)
 static int ggml_cuda_hc_post_down_target(const ggml_cgraph * cgraph, int i) {
     const ggml_tensor * hpost = cgraph->nodes[i];
@@ -12855,13 +12869,16 @@ static int ggml_cuda_hc_post_down_target(const ggml_cgraph * cgraph, int i) {
 }
 
 static int ggml_cuda_try_fuse_hc_post_down(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
-    if (!ggml_cuda_hc_post_down_enabled() || cgraph->nodes[i]->op != GGML_OP_DSV4_HC_POST) {
+    if ((!ggml_cuda_hc_post_down_enabled() && !ggml_cuda_q4f_mtp_hc_enabled()) || cgraph->nodes[i]->op != GGML_OP_DSV4_HC_POST) {
         return -1;
     }
     const auto refuse = [](const char *) { return -1; };
     const int c = ggml_cuda_hc_post_down_target(cgraph, i);
     if (c < 0) {
         return refuse("not followed by an hc_down of its output");
+    }
+    if (!ggml_cuda_hc_post_down_allowed(cgraph->nodes[c])) {
+        return refuse("hc_post_down not enabled for this weight type");
     }
     if (!ctx.stream_context().concurrent_events.empty()) {
         return refuse("concurrent streams");
@@ -19394,7 +19411,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (node->op == GGML_OP_GATED_DELTA_NET) {
         ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
         const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
-        if (ggml_cuda_q4p_gdnr_mode() != 0) {
+        if (ggml_cuda_q4p_gdnr_mode() != 0 && !ggml_cuda_gdn_rec_side_marked(node)) {
             const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
                 if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_cuda(t->buffer)) {
                     return false;
@@ -23707,10 +23724,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
     // [HCPD] GGML_CUDA_HC_POST_DOWN: the down kernel reads the hc_post inputs, so they stay allocated until it has run
     // (the down output could otherwise be placed over them; the fold still refuses any overlap at eval)
-    if (!disable_fusion && ggml_cuda_hc_post_down_enabled()) {
+    if (!disable_fusion && (ggml_cuda_hc_post_down_enabled() || ggml_cuda_q4f_mtp_hc_enabled())) {
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             const int c = ggml_cuda_hc_post_down_target(cgraph, i);
-            if (c < 0) {
+            if (c < 0 || !ggml_cuda_hc_post_down_allowed(cgraph->nodes[c])) {
                 continue;
             }
             ggml_tensor * hpost = cgraph->nodes[i];
@@ -25320,6 +25337,12 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "q4p_moeg_shexp") == 0) {
         return ggml_cuda_q4p_moeg_shexp_count();
+    }
+    if (strcmp(name, "q4f_mtp_hc_down") == 0) {
+        return ggml_cuda_q4f_mtp_hc_down_count();
+    }
+    if (strcmp(name, "q4f_mtp_hc_up") == 0) {
+        return ggml_cuda_q4f_mtp_hc_up_count();
     }
     if (strcmp(name, "mmq_prefill") == 0) {
         return ctx->fusion_stats.mmq_prefill;

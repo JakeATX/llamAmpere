@@ -188,6 +188,8 @@ static const char * k_arch_defaults_json = R"ARCHJSON(
         {"env": "GGML_CUDA_Q4P_HC",                   "value": "1",    "why": "fused HC projection kernels (exact with HC_EXACT=1)"},
         {"env": "GGML_CUDA_Q4P_HC_EXACT",             "value": "1",    "why": "bit-exact HC accumulation"},
         {"env": "GGML_CUDA_Q4P_EW",                   "value": "1",    "why": "fused elementwise decode ops"},
+        {"env": "GGML_CUDA_Q4F_GDN_NORM",             "value": "1",    "why": "fused NC=4 GDN gated-RMSNorm epilogue + streaming state I/O"},
+        {"env": "GGML_CUDA_Q4F_MTP_HC",               "value": "1",    "why": "fused Q5_K MTP draft HC projection"},
         {"env": "LLAMA_DRAFT_HEAD_Q4",                "value": "1",    "why": "Q4_0 MTP draft LM head"},
         {"env": "GGML_CUDA_Q8P",                      "value": "1",    "why": "fast Q8_0 decode matvec"},
         {"env": "GGML_CUDA_SMALLGEMV",                "value": "1",    "why": "small-dimension decode GEMV"},

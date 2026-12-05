@@ -11209,12 +11209,20 @@ struct test_q4p_gdnr_norm : public test_case {
     }
     double max_nmse_err() override { return 1e-4; }
 
+    static bool gdnr_or_q4f_active() {
+        const char * e = getenv("GGML_CUDA_Q4P_GDNR");
+        if (e != nullptr && e[0] != '\0') {
+            return strcmp(e, "check") == 0 || atoi(e) != 0;
+        }
+        const char * f = getenv("GGML_CUDA_Q4F_GDN_NORM");
+        return f != nullptr && f[0] != '\0' && (strcmp(f, "check") == 0 || atoi(f) != 0);
+    }
+
     const char * required_fusion() override {
         if (n_tokens > 8) {
             return nullptr;
         }
-        const char * e = getenv("GGML_CUDA_Q4P_GDNR");
-        if (e == nullptr || e[0] == '\0' || (strcmp(e, "check") != 0 && atoi(e) == 0)) {
+        if (!gdnr_or_q4f_active()) {
             return nullptr;
         }
         const char * no_gn = getenv("GGML_CUDA_NO_GATED_NORM_FUSE");
@@ -11228,8 +11236,7 @@ struct test_q4p_gdnr_norm : public test_case {
         if (n_tokens <= 8) {
             return nullptr;
         }
-        const char * e = getenv("GGML_CUDA_Q4P_GDNR");
-        if (e == nullptr || e[0] == '\0' || (strcmp(e, "check") != 0 && atoi(e) == 0)) {
+        if (!gdnr_or_q4f_active()) {
             return nullptr;
         }
         return "q4p_gdnr";
@@ -11497,11 +11504,7 @@ struct test_q4p_gdnr_replay : public test_case {
     double max_nmse_err() override { return 1e-4; }
 
     const char * required_fusion() override {
-        if (n_tokens > 8) {
-            return nullptr;
-        }
-        const char * e = getenv("GGML_CUDA_Q4P_GDNR");
-        if (e == nullptr || e[0] == '\0' || (strcmp(e, "check") != 0 && atoi(e) == 0)) {
+        if (n_tokens > 8 || !test_q4p_gdnr_norm::gdnr_or_q4f_active()) {
             return nullptr;
         }
         const char * no_gn = getenv("GGML_CUDA_NO_GATED_NORM_FUSE");
@@ -11512,11 +11515,7 @@ struct test_q4p_gdnr_replay : public test_case {
     }
 
     const char * forbidden_fusion() override {
-        if (n_tokens <= 8) {
-            return nullptr;
-        }
-        const char * e = getenv("GGML_CUDA_Q4P_GDNR");
-        if (e == nullptr || e[0] == '\0' || (strcmp(e, "check") != 0 && atoi(e) == 0)) {
+        if (n_tokens <= 8 || !test_q4p_gdnr_norm::gdnr_or_q4f_active()) {
             return nullptr;
         }
         return "q4p_gdnr";
@@ -43541,6 +43540,105 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_q4_ai4_moeglu(ta, 64, 8, nt, 2048, 512, true));
         }
     }
+
+    // [Q4F-MTP-HC] Opt-in Ampere Q5_K 4-stream HC down (+ optional folded hc_post) & up for MTP draft (blk.40).
+    struct test_q4f_mtp_hc : public test_case {
+        const int64_t n_embd;
+        const int64_t R;
+        const int64_t n_tokens;
+        const bool    inject;
+        const bool    fold_post;
+
+        test_q4f_mtp_hc(int64_t n_embd, int64_t R, int64_t n_tokens, bool inject, bool fold_post)
+            : n_embd(n_embd), R(R), n_tokens(n_tokens), inject(inject), fold_post(fold_post) {}
+
+        std::string op_desc(ggml_tensor *) override { return "Q4F_MTP_HC"; }
+        std::string vars() override {
+            return VARS_TO_STR5(n_embd, R, n_tokens, inject, fold_post);
+        }
+        bool run_whole_graph() override { return true; }
+        int graph_replays() override { return 2; }
+        double max_nmse_err() override { return 5e-4; }
+
+        const char * required_fusion() override {
+            const char * env = getenv("GGML_CUDA_Q4F_MTP_HC");
+            if (env == nullptr || atoi(env) == 0 || n_tokens > 8) {
+                return nullptr;
+            }
+            return fold_post ? "q4f_mtp_hc_down" : "q4f_mtp_hc_up";
+        }
+
+        void initialize_tensors(ggml_context * ctx) override {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                if (t->op != GGML_OP_NONE) {
+                    continue;
+                }
+                const std::string name = ggml_get_name(t);
+                if (name == "w_norm") {
+                    init_tensor_uniform(t, 0.5f, 1.5f);
+                } else if (name == "post_w") {
+                    init_tensor_uniform(t, 0.1f, 1.9f);
+                } else if (name == "w_down" || name == "w_inject") {
+                    init_tensor_uniform(t, -0.02f, 0.02f);
+                } else if (name == "w_up") {
+                    init_tensor_uniform(t, -0.1f, 0.1f);
+                } else {
+                    init_tensor_uniform(t, -1.0f, 1.0f);
+                }
+            }
+        }
+
+        ggml_tensor * build_graph(ggml_context * ctx) override {
+            const int64_t hc     = 4;
+            const int64_t hc_dim = hc * n_embd;
+            const float   eps    = 1e-6f;
+
+            ggml_tensor * x = nullptr;
+            if (fold_post) {
+                ggml_tensor * blk    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+                ggml_tensor * res    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+                ggml_tensor * post_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+                ggml_set_name(blk, "blk");
+                ggml_set_name(res, "res");
+                ggml_set_name(post_w, "post_w");
+                x = ggml_dsv4_hc_post(ctx, blk, res, post_w, nullptr);
+            } else {
+                x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+                ggml_set_name(x, "x");
+            }
+
+            ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+            ggml_tensor * w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, hc_dim, R);
+            ggml_tensor * w_inj  = inject ? ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, hc_dim, hc) : nullptr;
+            ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, R, hc_dim);
+            ggml_set_name(w_norm, "w_norm");
+            ggml_set_name(w_down, "w_down");
+            if (w_inj != nullptr) {
+                ggml_set_name(w_inj, "w_inject");
+            }
+            ggml_set_name(w_up, "w_up");
+
+            ggml_tensor * dn    = ggml_dsv4_hc_down(ctx, x, w_norm, w_down, w_inj, eps, 1.0f / (float) hc, 1.0f / (float) hc);
+            ggml_tensor * mixed = ggml_dsv4_hc_up(ctx, x, w_norm, dn, w_up, 1.0f / (float) hc);
+            if (inject) {
+                ggml_tensor * inj  = ggml_view_2d(ctx, dn, hc, n_tokens, hc * sizeof(float), (size_t) R * n_tokens * sizeof(float));
+                ggml_tensor * flat = ggml_concat(ctx,
+                    ggml_reshape_1d(ctx, mixed, n_embd * n_tokens),
+                    ggml_reshape_1d(ctx, ggml_cont(ctx, inj), hc * n_tokens), 0);
+                ggml_set_name(flat, "out");
+                return flat;
+            }
+            ggml_set_name(mixed, "out");
+            return mixed;
+        }
+    };
+    for (int64_t nt : { 1, 2, 3, 4, 5, 8 }) {
+        test_cases.emplace_back(new test_q4f_mtp_hc(2048, 256, nt, true,  false));
+    }
+    test_cases.emplace_back(new test_q4f_mtp_hc(2048, 256, 4, false, false));
+    test_cases.emplace_back(new test_q4f_mtp_hc(2048, 256, 4, true,  true));
+    test_cases.emplace_back(new test_q4f_mtp_hc(2048, 256, 1, true,  true));
+    test_cases.emplace_back(new test_q4f_mtp_hc( 512, 512, 4, true,  false));
 
     // [Q4P_ROUND] Single-split CUDA pinned-host GET_ROWS inside multi-step chained MTP graphs (T = 1..8, n_chain = 1..4)
     for (int64_t nt : { 1, 2, 4, 8 }) {

@@ -13522,6 +13522,18 @@ void ggml_compute_forward_dsv4_hc_down(
                     for (int64_t i = 0; i < n_embd; ++i) {
                         acc += GGML_BF16_TO_FP32(wr[s*n_embd + i]) * (xr[i] * gr[i]);
                     }
+                } else if (w->type == GGML_TYPE_Q5_K) {
+                    const block_q5_K * wb = (const block_q5_K *) wr_bytes;
+                    int64_t col = s*n_embd;
+                    float tmp[QK_K];
+                    for (int64_t i = 0; i < n_embd; ) {
+                        dequantize_row_q5_K(&wb[col / QK_K], tmp, QK_K);
+                        int64_t q = col % QK_K;
+                        const int64_t q_end = MIN((int64_t) QK_K, q + (n_embd - i));
+                        for (; q < q_end; ++q, ++i, ++col) {
+                            acc += tmp[q] * (xr[i] * gr[i]);
+                        }
+                    }
                 } else {
                     GGML_ASSERT(w->type == GGML_TYPE_Q8_0);
                     const block_q8_0 * wb = (const block_q8_0 *) wr_bytes;
@@ -13595,6 +13607,18 @@ void ggml_compute_forward_dsv4_hc_up(
                         const int64_t k0 = b * QK8_0;
                         for (int64_t q = 0; q < QK8_0; ++q) {
                             g += (d * (float) qs[q]) * at[k0 + q];
+                        }
+                    }
+                } else if (w_up->type == GGML_TYPE_Q5_K) {
+                    GGML_ASSERT(R % QK_K == 0);
+                    const block_q5_K * wb = (const block_q5_K *) wr_bytes;
+                    const int64_t nb = R / QK_K;
+                    float tmp[QK_K];
+                    for (int64_t b = 0; b < nb; ++b) {
+                        dequantize_row_q5_K(&wb[b], tmp, QK_K);
+                        const float * ay = at + b * QK_K;
+                        for (int64_t q = 0; q < QK_K; ++q) {
+                            g += tmp[q] * ay[q];
                         }
                     }
                 } else {
