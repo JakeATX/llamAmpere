@@ -40,19 +40,27 @@ int llama_fit_params(int argc, char ** argv) {
     }
 
     if (!params.fit_params_print) {
+        common_fit_moe_placement moe_placement;
+        const auto moe_mode = params.n_cpu_moe_auto ? COMMON_FIT_MOE_AUTO :
+            params.n_cpu_moe_set ? COMMON_FIT_MOE_EXPLICIT : COMMON_FIT_MOE_DEFAULT;
         const common_params_fit_status status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
-                params.tensor_split, params.tensor_buft_overrides.data(), params.n_cpu_moe_auto ? nullptr : &params.moe_cache,
+                params.tensor_split, params.tensor_buft_overrides.data(), &params.moe_cache,
                 params.fit_params_target.data(), params.fit_params_min_ctx,
                 nullptr,
-                params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+                params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+                nullptr, 0, false, nullptr, nullptr, moe_mode, &moe_placement);
         if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
             LOG_ERR("%s: failed to fit CLI arguments to free memory, exiting...\n", __func__);
             exit(1);
         }
 
+        moe_placement.log();
         LOG_INF("%s: printing fitted CLI arguments to stdout...\n", __func__);
         common_log_flush(common_log_main());
         printf("-c %" PRIu32 " -ngl %" PRIi32, cparams.n_ctx, mparams.n_gpu_layers);
+        if (moe_placement.n_cpu_moe > 0 || (params.n_cpu_moe_auto && cparams.moe_cache_size == SIZE_MAX)) {
+            printf(" --moe-arena off --moe-cache off --moe-cache-mib 0");
+        }
 
         if (params.moe_cache.fit_selected) {
             if (params.moe_cache.budget_mib > 0) {

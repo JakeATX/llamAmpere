@@ -1588,7 +1588,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.cors_origins = "localhost";
     }
 
-    if (params.n_cpu_moe_auto && !params.tensor_buft_overrides.empty()) {
+    if (params.n_cpu_moe_auto && (params.n_cpu_moe_set || !params.tensor_buft_overrides.empty())) {
         throw std::invalid_argument("--n-cpu-moe auto cannot be combined with -ot/--cpu-moe/--n-cpu-moe N");
     }
 
@@ -3888,6 +3888,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (n < 0) {
                 throw std::invalid_argument("invalid value");
             }
+            params.n_cpu_moe_set = true;
             llm_add_n_cpu_ffn_overrides(n, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));

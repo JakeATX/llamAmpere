@@ -707,6 +707,7 @@ struct common_params {
     bool    fit_params         = true;  // whether to fit unset model/context parameters to free device memory
     bool    fit_ram_only       = false; // fork: launcher host RAM budget without device auto-fit (LLAMA_LAUNCHER_FIT_RAM=1)
     bool    n_cpu_moe_auto     = false; // --n-cpu-moe auto: fit resident expert layers into free VRAM (#224)
+    bool    n_cpu_moe_set      = false; // numeric --n-cpu-moe, including 0 (which adds no overrides)
     bool    fit_params_print   = false; // print the estimated required memory to run the model
     int32_t fit_params_min_ctx = 4096;  // minimum context size to set when trying to reduce memory use
 
