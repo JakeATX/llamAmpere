@@ -81,10 +81,25 @@ static bool load_cal_diag_for_tensor(
         diag_out = g.diag_f64;
         return true;
     }
-    if (g.kind == AMP_HESS_DIAG_ONLY && (int64_t) g.diag_f64.size() >= (std::max<int64_t>(0, expert_idx) + 1) * K) {
-        const int64_t e = (expert_idx >= 0 && expert_idx < g.n_experts) ? expert_idx : 0;
-        diag_out.assign(g.diag_f64.begin() + (size_t) e * (size_t) K,
-                        g.diag_f64.begin() + (size_t) (e + 1) * (size_t) K);
+    if (g.kind == AMP_HESS_DIAG_ONLY && (int64_t) g.diag_f64.size() >= g.n_experts * K) {
+        if (expert_idx >= 0 && expert_idx < g.n_experts) {
+            diag_out.assign(g.diag_f64.begin() + (size_t) expert_idx * (size_t) K,
+                            g.diag_f64.begin() + (size_t) (expert_idx + 1) * (size_t) K);
+            return true;
+        }
+        // Pool across all experts weighted by routing count (instead of using expert 0 only).
+        diag_out.assign((size_t) K, 0.0);
+        double w_sum = 0.0;
+        for (int64_t e = 0; e < g.n_experts; ++e) {
+            const double w = ((size_t) e < g.expert_counts.size() && g.expert_counts[(size_t) e] > 0)
+                ? (double) g.expert_counts[(size_t) e] : 1.0;
+            w_sum += w;
+            const double * de = g.diag_f64.data() + (size_t) e * (size_t) K;
+            for (int64_t c = 0; c < K; ++c) diag_out[(size_t) c] += w * std::max(0.0, de[c]);
+        }
+        if (w_sum > 0.0) {
+            for (double & v : diag_out) v /= w_sum;
+        }
         return true;
     }
     if (g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) {
@@ -273,10 +288,27 @@ bool amp_compute_fold_plan(
                 return false;
             }
             std::vector<float> norm_new((size_t) K);
+            std::vector<float> pis_eff = pis;
             bool finite_ok = true;
             for (int64_t c = 0; c < K; ++c) {
-                norm_new[(size_t) c] = norm_f32[(size_t) c] * pis[(size_t) c];
-                if (!std::isfinite(norm_new[(size_t) c])) finite_ok = false;
+                const float raw_n = norm_f32[(size_t) c] * pis[(size_t) c];
+                if (!std::isfinite(raw_n)) { finite_ok = false; break; }
+                // Quantize stored norm to exact destination dtype (BF16/F16) and compute exact p_eff = round(g*p)/g!
+                float stored_n = raw_n;
+                if (norm_t->type == GGML_TYPE_BF16) {
+                    ggml_bf16_t b = ggml_fp32_to_bf16(raw_n);
+                    stored_n = ggml_bf16_to_fp32(b);
+                } else if (norm_t->type == GGML_TYPE_F16) {
+                    ggml_fp16_t h = ggml_fp32_to_fp16(raw_n);
+                    stored_n = ggml_fp16_to_fp32(h);
+                }
+                norm_new[(size_t) c] = stored_n;
+                if (std::abs(norm_f32[(size_t) c]) > 1e-12f && std::abs(stored_n) > 1e-12f) {
+                    const float pe = stored_n / norm_f32[(size_t) c];
+                    if (std::isfinite(pe) && pe > 0.05f && pe < 20.0f) {
+                        pis_eff[(size_t) c] = pe;
+                    }
+                }
             }
             if (!finite_ok) continue;
 
@@ -296,7 +328,7 @@ bool amp_compute_fold_plan(
                         for (int64_t c = 0; c < K; ++c) {
                             const double xc = x[(size_t) c];
                             y_orig += (double) wr[c] * ((double) norm_f32[(size_t) c] * xc);
-                            y_fold += ((double) wr[c] / (double) pis[(size_t) c]) * ((double) norm_new[(size_t) c] * xc);
+                            y_fold += ((double) wr[c] / (double) pis_eff[(size_t) c]) * ((double) norm_new[(size_t) c] * xc);
                         }
                         const double d = y_orig - y_fold;
                         num += d * d;
@@ -313,7 +345,7 @@ bool amp_compute_fold_plan(
 
             out.norm_overrides_f32[pg.norm_name] = std::move(norm_new);
             for (const auto & cn : pg.consumer_names) {
-                out.col_div_by_tensor[cn] = pis;
+                out.col_div_by_tensor[cn] = pis_eff;
             }
             ++out.n_pis_folded;
         }
@@ -404,7 +436,7 @@ bool amp_compute_fold_plan(
 
             const int64_t hd = hf.head_dim;
             const int64_t K  = ct->ne[0];
-            if (hd <= 0 || K <= hd || (K % hd) != 0 || nt->ne[0] != hd) continue;
+            if (hd <= 0 || K <= hd || (K % hd) != 0 || nt->ne[0] != hd || nt->ne[1] != 1 || nt->ne[2] != 1) continue;
             const int64_t n_heads = K / hd;
 
             std::vector<double> A_pool((size_t) hd, 0.0);

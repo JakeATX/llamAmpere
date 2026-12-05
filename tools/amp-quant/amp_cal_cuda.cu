@@ -159,14 +159,18 @@ void AmpCalCudaCtx::destroy() {
 }
 
 int AmpCalCudaCtx::resolve_ptr_device(const void * ptr, bool is_dev) const {
-    if (!is_dev || !ptr) return default_dev_;
+    if (!is_dev) return default_dev_;
+    if (!ptr) return -1;
     cudaPointerAttributes attr{};
     const cudaError_t e = cudaPointerGetAttributes(&attr, ptr);
-    if (e == cudaSuccess && attr.device >= 0) {
-        return attr.device;
+    if (e != cudaSuccess) {
+        (void) cudaGetLastError();
+        return -1;
     }
-    (void) cudaGetLastError(); // clear any benign error from host pointer probe
-    return default_dev_;
+    if (attr.type == cudaMemoryTypeHost || attr.type == cudaMemoryTypeUnregistered || attr.device < 0) {
+        return -1;
+    }
+    return attr.device;
 }
 
 AmpCalCudaCtx::DevState * AmpCalCudaCtx::get_or_create_dev(int dev_id) {
@@ -246,6 +250,7 @@ bool AmpCalCudaCtx::accumulate_syrk_upper(
     if (!ready_ || !X_ptr || !H_triu_acc_f64 || K <= 0 || N_tok <= 0 || lda < K) return false;
 
     const int dev_id = resolve_ptr_device(X_ptr, is_device_ptr);
+    if (dev_id < 0) return false;
     DevState * ds = get_or_create_dev(dev_id);
     if (!ds) return false;
 
@@ -361,6 +366,7 @@ bool AmpCalCudaCtx::accumulate_moe_diag(
 
     const int src1_dev = resolve_ptr_device(src1_ptr, src1_is_dev);
     const int ids_dev  = resolve_ptr_device(ids_ptr, ids_is_dev);
+    if ((src1_is_dev && src1_dev < 0) || (ids_is_dev && ids_dev < 0)) return false;
     const int dev_id   = src1_is_dev ? src1_dev : (ids_is_dev ? ids_dev : default_dev_);
 
     DevState * ds = get_or_create_dev(dev_id);
@@ -469,6 +475,7 @@ bool AmpCalCudaCtx::accumulate_moe_small_k_full(
 
     const int src1_dev = resolve_ptr_device(src1_ptr, src1_is_dev);
     const int ids_dev  = resolve_ptr_device(ids_ptr, ids_is_dev);
+    if ((src1_is_dev && src1_dev < 0) || (ids_is_dev && ids_dev < 0)) return false;
     const int dev_id   = src1_is_dev ? src1_dev : default_dev_;
 
     std::vector<int32_t> h_ids((size_t) n_tok * (size_t) n_top_k);

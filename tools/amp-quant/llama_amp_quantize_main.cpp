@@ -57,7 +57,8 @@ static void print_usage(const char * prog) {
            "  --embd-fmt <q8_0|keep>     Token embedding format (default: q8_0; slab16 forbidden)\n"
            "  --work-dir <dir>           Resumable checkpoint directory (default: <out>.work)\n"
            "  --no-resume                Ignore existing checkpoint shards in work-dir\n"
-           "  --keep-work                Keep checkpoint directory after successful completion\n"
+           "  --keep-work                Keep checkpoint shard directory after successful completion\n"
+           "  --clean-cal                Also remove cached auto.ampcal on completion (default: preserve)\n"
            "  --verify / --no-verify     100%% slab verification + 64-token live smoke check (default: ON)\n"
            "  --smoke-tokens <N>         Tokens for live post-encode smoke check (0 disables; default: 64)\n"
            "  --dry-run                  Print discovered plan, exact size, and bit breakdown, then exit\n"
@@ -82,17 +83,21 @@ static uint64_t parse_vram_mib(const std::string & s) {
     return 0;
 }
 
-static uint32_t parse_ctx_tokens(const std::string & s) {
+static uint32_t parse_ctx_tokens(const std::string & s, bool & ok_out) {
+    ok_out = true;
     if (s.empty()) return 262144u;
     std::string l = s;
     for (char & c : l) c = (char) std::tolower((unsigned char) c);
     char * end = nullptr;
     const double val = std::strtod(l.c_str(), &end);
-    if (val <= 0.0 || !end) return 262144u;
+    if (!std::isfinite(val) || val <= 0.0 || !end) { ok_out = false; return 0; }
     const std::string unit(end);
-    if (unit == "k") return (uint32_t) std::llround(val * 1024.0);
-    if (unit == "m") return (uint32_t) std::llround(val * 1024.0 * 1024.0);
-    return (uint32_t) std::llround(val);
+    double scaled = val;
+    if (unit == "k") scaled = val * 1024.0;
+    else if (unit == "m") scaled = val * 1024.0 * 1024.0;
+    else if (!unit.empty()) { ok_out = false; return 0; }
+    if (scaled < 1.0 || scaled > (double) (1ULL << 30)) { ok_out = false; return 0; }
+    return (uint32_t) std::llround(scaled);
 }
 
 static int64_t read_gguf_kv_i64(struct gguf_context * gf, const char * key, int64_t def) {
@@ -212,33 +217,103 @@ static bool write_padding_zeros(std::ofstream & fout, size_t nbytes) {
     return true;
 }
 
-// Resumable checkpoint shard header (64 bytes, integrity-checked with SHA-256).
+// Resumable checkpoint shard header (96 bytes, bound to exact input + fold + encoder config SHA-256).
 struct ShardHeader {
-    char     magic[8]; // "AMPSHD01"
+    char     magic[8]; // "AMPSHD02"
     int32_t  dst_type;
     uint32_t reserved;
     int64_t  K;
     int64_t  M;
     int64_t  E;
     uint64_t payload_bytes;
+    uint8_t  config_sha256[32];
     uint8_t  payload_sha256[32];
 };
+
+static std::array<uint8_t, 32> compute_shard_config_sha256(
+        const std::array<uint8_t, 32> & model_sha,
+        bool have_cal,
+        const std::array<uint8_t, 32> & cal_meta_toc_sha,
+        bool enable_fold,
+        const std::vector<float> * col_div,
+        const std::vector<float> * row_mul,
+        const std::string & quality_str,
+        const ai4_v3_encode_opts & enc_opts,
+        bool allow_unwt,
+        ggml_type dst_type) {
+    amp::Sha256 s;
+    s.update_str("amp-quant-shard-v2");
+    s.update(model_sha.data(), 32);
+    const uint8_t flags = (have_cal ? 1u : 0u) | (enable_fold ? 2u : 0u) | (allow_unwt ? 4u : 0u) | (enc_opts.hess_scale ? 8u : 0u) | (enc_opts.verify_cpu ? 16u : 0u);
+    s.update_pod(flags);
+    if (have_cal) s.update(cal_meta_toc_sha.data(), 32);
+    const uint64_t cd_n = col_div ? (uint64_t) col_div->size() : 0u;
+    const uint64_t rm_n = row_mul ? (uint64_t) row_mul->size() : 0u;
+    s.update_pod(cd_n);
+    if (col_div && !col_div->empty()) s.update(col_div->data(), col_div->size() * sizeof(float));
+    s.update_pod(rm_n);
+    if (row_mul && !row_mul->empty()) s.update(row_mul->data(), row_mul->size() * sizeof(float));
+    s.update_str(quality_str);
+    const int32_t ldlq_i = (int32_t) enc_opts.ldlq_mode;
+    const int32_t dst_i  = (int32_t) dst_type;
+    s.update_pod(ldlq_i);
+    s.update_pod(enc_opts.mm_iters);
+    s.update_pod(enc_opts.refine_passes);
+    s.update_pod(dst_i);
+    return s.finish();
+}
+
+static std::string compute_auto_cal_config_hex(
+        const std::array<uint8_t, 32> & model_sha,
+        const std::string & calib_file,
+        int64_t cal_tokens,
+        bool cal_probe,
+        bool compact_cal,
+        double max_acc_ram) {
+    amp::Sha256 s;
+    s.update_str("amp-autocal-v2");
+    s.update(model_sha.data(), 32);
+    if (calib_file.empty()) {
+        s.update_str("builtin");
+    } else {
+        s.update_str("file:");
+        s.update_str(calib_file);
+        std::error_code ec;
+        const uint64_t fsz = fs::file_size(fs::path(calib_file), ec);
+        s.update_pod(fsz);
+        std::ifstream tf(fs::path(calib_file), std::ios::binary);
+        if (tf) {
+            std::vector<char> head((size_t) std::min<uint64_t>(fsz, 65536u));
+            tf.read(head.data(), (std::streamsize) head.size());
+            s.update(head.data(), (size_t) tf.gcount());
+        }
+    }
+    s.update_pod(cal_tokens);
+    const uint8_t bflags = (cal_probe ? 1u : 0u) | (compact_cal ? 2u : 0u);
+    s.update_pod(bflags);
+    s.update_pod(max_acc_ram);
+    return amp::Sha256::to_hex(s.finish());
+}
 
 static bool try_load_shard(
         const fs::path & shard_path,
         ggml_type expected_type,
         int64_t K, int64_t M, int64_t E,
         size_t expected_bytes,
+        const std::array<uint8_t, 32> & expected_cfg_sha,
         std::vector<uint8_t> & out_payload) {
     std::ifstream ifs(shard_path, std::ios::binary);
     if (!ifs) return false;
     ShardHeader hdr{};
     ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
     if (ifs.gcount() != (std::streamsize) sizeof(hdr)) return false;
-    if (std::memcmp(hdr.magic, "AMPSHD01", 8) != 0) return false;
+    if (std::memcmp(hdr.magic, "AMPSHD02", 8) != 0) return false;
     if (hdr.dst_type != (int32_t) expected_type || hdr.K != K || hdr.M != M || hdr.E != E ||
         hdr.payload_bytes != (uint64_t) expected_bytes) {
         return false;
+    }
+    if (std::memcmp(hdr.config_sha256, expected_cfg_sha.data(), 32) != 0) {
+        return false; // Blocker #2: config/cal/fold/options changed -> reject stale shard!
     }
     out_payload.resize(expected_bytes);
     ifs.read(reinterpret_cast<char *>(out_payload.data()), (std::streamsize) expected_bytes);
@@ -254,14 +329,16 @@ static bool save_shard_atomic(
         const fs::path & shard_path,
         ggml_type dst_type,
         int64_t K, int64_t M, int64_t E,
+        const std::array<uint8_t, 32> & cfg_sha,
         const std::vector<uint8_t> & payload) {
     ShardHeader hdr{};
-    std::memcpy(hdr.magic, "AMPSHD01", 8);
+    std::memcpy(hdr.magic, "AMPSHD02", 8);
     hdr.dst_type      = (int32_t) dst_type;
     hdr.K             = K;
     hdr.M             = M;
     hdr.E             = E;
     hdr.payload_bytes = (uint64_t) payload.size();
+    std::memcpy(hdr.config_sha256, cfg_sha.data(), 32);
     amp::Sha256 sha;
     sha.update(payload.data(), payload.size());
     const auto dig = sha.finish();
@@ -283,24 +360,39 @@ static bool save_shard_atomic(
     return amp::atomic_replace_file(tmp, shard_path);
 }
 
+enum class SmokeStatus {
+    PASS = 0,
+    LOAD_FAILED = 1, // OOM / host too small -> WARN and preserve output GGUF!
+    CORRUPT = 2,     // NaN / Inf / degenerate logits -> FAIL and delete broken temp output!
+};
+
 // Live 64-token forward-pass smoke verification loading the newly written GGUF through llama.cpp itself.
-static bool run_live_smoke_check(
+// Major #5: Uses amp_estimate_auto_ngl (never hardcoded 999), never deletes output on VRAM/RAM load failure,
+// and tightens PPL/distribution checks against uniform-random failure & source-model drift.
+static SmokeStatus run_live_smoke_check(
         const std::string & quant_gguf_path,
+        const std::string & src_gguf_path,
+        uint64_t quant_file_size,
+        uint64_t src_file_size,
         int32_t smoke_tokens,
         int32_t ngl,
         int32_t n_threads,
         bool cpu_only,
         std::string & err_out) {
-    if (smoke_tokens <= 0) return true;
+    if (smoke_tokens <= 0) return SmokeStatus::PASS;
     llama_backend_init();
 
+    const int32_t eff_ngl = (ngl >= 0)
+        ? (cpu_only ? 0 : ngl)
+        : amp::amp_estimate_auto_ngl(quant_gguf_path, quant_file_size, cpu_only);
+
     llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = cpu_only ? 0 : (ngl >= 0 ? ngl : 999);
+    mparams.n_gpu_layers = eff_ngl;
 
     llama_model * model = llama_model_load_from_file(quant_gguf_path.c_str(), mparams);
     if (!model) {
-        err_out = "smoke check failed: llama_model_load_from_file rejected quantized GGUF";
-        return false;
+        err_out = "smoke check skipped (load/VRAM failure at ngl=" + std::to_string(eff_ngl) + ")";
+        return SmokeStatus::LOAD_FAILED;
     }
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const std::string text = amp::build_default_calibration_corpus(4096);
@@ -308,8 +400,8 @@ static bool run_live_smoke_check(
     const int32_t n_eval = std::min<int32_t>(smoke_tokens, (int32_t) toks.size());
     if (n_eval < 4) {
         llama_model_free(model);
-        err_out = "smoke check failed: tokenizer returned < 4 tokens";
-        return false;
+        err_out = "smoke check skipped (tokenizer returned < 4 tokens)";
+        return SmokeStatus::LOAD_FAILED;
     }
 
     llama_context_params cparams = llama_context_default_params();
@@ -322,8 +414,8 @@ static bool run_live_smoke_check(
     llama_context * lctx = llama_init_from_model(model, cparams);
     if (!lctx) {
         llama_model_free(model);
-        err_out = "smoke check failed: llama_init_from_model failed";
-        return false;
+        err_out = "smoke check skipped (llama_init_from_model OOM/failure)";
+        return SmokeStatus::LOAD_FAILED;
     }
 
     common_batch batch(lctx);
@@ -337,19 +429,23 @@ static bool run_live_smoke_check(
         llama_free(lctx);
         llama_model_free(model);
         err_out = "smoke check failed: forward pass returned rc=" + std::to_string(rc);
-        return false;
+        return SmokeStatus::CORRUPT;
     }
 
     const int n_vocab = llama_vocab_n_tokens(vocab);
     double nll_sum = 0.0;
     int n_scored = 0;
+    const int32_t n_ref_pos = std::min<int32_t>(16, n_eval - 1);
+    std::vector<std::vector<float>> quant_logp;
+    quant_logp.reserve((size_t) std::max<int32_t>(0, n_ref_pos));
+
     for (int32_t k = 0; k + 1 < n_eval; ++k) {
         const float * logits = llama_get_logits_ith(lctx, k);
         if (!logits) {
             llama_free(lctx);
             llama_model_free(model);
             err_out = "smoke check failed: null logits at pos " + std::to_string(k);
-            return false;
+            return SmokeStatus::CORRUPT;
         }
         float max_l = -1e30f;
         for (int v = 0; v < n_vocab; ++v) {
@@ -357,7 +453,7 @@ static bool run_live_smoke_check(
                 llama_free(lctx);
                 llama_model_free(model);
                 err_out = "smoke check failed: non-finite logit detected at pos " + std::to_string(k);
-                return false;
+                return SmokeStatus::CORRUPT;
             }
             if (logits[v] > max_l) max_l = logits[v];
         }
@@ -369,6 +465,11 @@ static bool run_live_smoke_check(
             nll_sum += lse - (double) logits[next_tok];
             ++n_scored;
         }
+        if (k < n_ref_pos && n_vocab > 0 && n_vocab <= 300000) {
+            std::vector<float> lp((size_t) n_vocab);
+            for (int v = 0; v < n_vocab; ++v) lp[(size_t) v] = (float) ((double) logits[v] - lse);
+            quant_logp.push_back(std::move(lp));
+        }
     }
 
     llama_free(lctx);
@@ -376,12 +477,75 @@ static bool run_live_smoke_check(
 
     const double mean_nll = (n_scored > 0) ? (nll_sum / (double) n_scored) : 100.0;
     const double ppl = std::exp(std::min(mean_nll, 50.0));
-    if (!std::isfinite(ppl) || ppl > 1e6) {
-        err_out = "smoke check failed: degenerate perplexity (" + std::to_string(ppl) + ")";
-        return false;
+    // Tighten absolute ceiling well below uniform-random vocab PPL (e.g. < 5000 and < 0.1 * n_vocab)!
+    const double max_ok_ppl = std::max(50.0, std::min(5000.0, 0.10 * (double) std::max(1, n_vocab)));
+    if (!std::isfinite(ppl) || ppl > max_ok_ppl) {
+        err_out = "smoke check failed: degenerate perplexity (" + std::to_string(ppl) +
+                  " > threshold " + std::to_string(max_ok_ppl) + ")";
+        return SmokeStatus::CORRUPT;
     }
-    printf("[llama-amp-quantize] Live smoke check PASS (%d tokens, 0 NaNs, sanity PPL=%.2f)\n", n_eval, ppl);
-    return true;
+
+    // Optional fast 16-token source-vs-quant KLD check when source model fits comfortably in available RAM.
+    double ref_kld = -1.0;
+    const uint64_t avail_ram = amp::get_available_host_ram_bytes();
+    if (!src_gguf_path.empty() && !quant_logp.empty() &&
+        (avail_ram == 0 || src_file_size <= (avail_ram * 60u) / 100u)) {
+        llama_model_params sp = llama_model_default_params();
+        sp.n_gpu_layers = (ngl >= 0) ? (cpu_only ? 0 : ngl) : amp::amp_estimate_auto_ngl(src_gguf_path, src_file_size, cpu_only);
+        llama_model * smodel = llama_model_load_from_file(src_gguf_path.c_str(), sp);
+        if (smodel) {
+            llama_context_params sc = llama_context_default_params();
+            sc.n_ctx           = (uint32_t) std::max<int32_t>(32, n_ref_pos + 1);
+            sc.n_batch         = sc.n_ctx;
+            sc.n_ubatch        = sc.n_ctx;
+            sc.n_threads       = (n_threads > 0) ? n_threads : 4;
+            sc.n_threads_batch = sc.n_threads;
+            llama_context * sctx = llama_init_from_model(smodel, sc);
+            if (sctx) {
+                common_batch sbatch(sctx);
+                for (int32_t k = 0; k <= n_ref_pos; ++k) {
+                    sbatch.add((k == 0 && use_bos) ? bos : toks[(size_t) k], k, 0, true);
+                }
+                if (llama_process(sctx, LLAMA_PROCESS_TYPE_DECODE, sbatch.get()) == 0) {
+                    double kl_sum = 0.0;
+                    int kl_n = 0;
+                    for (int32_t k = 0; k < (int32_t) quant_logp.size(); ++k) {
+                        const float * slog = llama_get_logits_ith(sctx, k);
+                        if (!slog) break;
+                        float mx = -1e30f;
+                        for (int v = 0; v < n_vocab; ++v) if (slog[v] > mx) mx = slog[v];
+                        double se = 0.0;
+                        for (int v = 0; v < n_vocab; ++v) se += std::exp((double) (slog[v] - mx));
+                        const double lse_s = (double) mx + std::log(std::max(se, 1e-30));
+                        double kl = 0.0;
+                        for (int v = 0; v < n_vocab; ++v) {
+                            const double lp_s = (double) slog[v] - lse_s;
+                            const double p_s  = std::exp(lp_s);
+                            if (p_s > 0.0) kl += p_s * (lp_s - (double) quant_logp[(size_t) k][(size_t) v]);
+                        }
+                        kl_sum += std::max(0.0, kl);
+                        ++kl_n;
+                    }
+                    if (kl_n > 0) ref_kld = kl_sum / (double) kl_n;
+                }
+                llama_free(sctx);
+            }
+            llama_model_free(smodel);
+        }
+    }
+
+    if (ref_kld >= 0.0 && (!std::isfinite(ref_kld) || ref_kld > 5.0)) {
+        err_out = "smoke check failed: severe distribution divergence vs source (KLD=" + std::to_string(ref_kld) + " > 5.0)";
+        return SmokeStatus::CORRUPT;
+    }
+
+    if (ref_kld >= 0.0) {
+        printf("[llama-amp-quantize] Live smoke check PASS (%d tokens, 0 NaNs, sanity PPL=%.2f, 16-tok KLD=%.4f)\n",
+               n_eval, ppl, ref_kld);
+    } else {
+        printf("[llama-amp-quantize] Live smoke check PASS (%d tokens, 0 NaNs, sanity PPL=%.2f)\n", n_eval, ppl);
+    }
+    return SmokeStatus::PASS;
 }
 
 } // namespace
@@ -405,6 +569,7 @@ int main(int argc, char ** argv) {
     bool        enable_fold = true;
     bool        do_resume   = true;
     bool        keep_work   = false;
+    bool        clean_cal   = false;
     bool        verify      = true;
     int32_t     smoke_toks  = 64;
     bool        dry_run     = false;
@@ -420,7 +585,14 @@ int main(int argc, char ** argv) {
         else if ((a == "-o" || a == "--out") && i + 1 < argc)       out_path    = argv[++i];
         else if (a == "--bpw" && i + 1 < argc)                      target_bpw  = std::atof(argv[++i]);
         else if (a == "--target-vram" && i + 1 < argc)              vram_mib    = parse_vram_mib(argv[++i]);
-        else if (a == "--ctx" && i + 1 < argc)                      target_ctx  = parse_ctx_tokens(argv[++i]);
+        else if (a == "--ctx" && i + 1 < argc) {
+            bool ctx_ok = false;
+            target_ctx = parse_ctx_tokens(argv[++i], ctx_ok);
+            if (!ctx_ok) {
+                fprintf(stderr, "ERROR: invalid --ctx value '%s'\n", argv[i]);
+                return 2;
+            }
+        }
         else if (a == "--headed")                                   headed      = true;
         else if (a == "--headless")                                 headed      = false;
         else if (a == "--cal" && i + 1 < argc)                      cal_path    = argv[++i];
@@ -438,6 +610,7 @@ int main(int argc, char ** argv) {
         else if (a == "--work-dir" && i + 1 < argc)                 work_dir    = argv[++i];
         else if (a == "--no-resume")                                do_resume   = false;
         else if (a == "--keep-work")                                keep_work   = true;
+        else if (a == "--clean-cal")                                clean_cal   = true;
         else if (a == "--verify")                                   verify      = true;
         else if (a == "--no-verify")                                verify      = false;
         else if (a == "--smoke-tokens" && i + 1 < argc)             smoke_toks  = std::atoi(argv[++i]);
@@ -464,6 +637,10 @@ int main(int argc, char ** argv) {
     }
     if (quality_str != "fast" && quality_str != "standard") {
         fprintf(stderr, "ERROR: --quality must be 'fast' or 'standard' (got '%s')\n", quality_str.c_str());
+        return 2;
+    }
+    if (embd_fmt != "q8_0" && embd_fmt != "keep") {
+        fprintf(stderr, "ERROR: --embd-fmt must be 'q8_0' or 'keep' (got '%s')\n", embd_fmt.c_str());
         return 2;
     }
 
@@ -507,44 +684,68 @@ int main(int argc, char ** argv) {
             arch = gguf_get_val_str(gf_in, kid);
         }
     }
-    const uint32_t n_layers = (uint32_t) std::max<int64_t>(0, read_gguf_kv_i64(gf_in, (arch + ".block_count").c_str(), 0));
-    const uint32_t n_head_kv = (uint32_t) std::max<int64_t>(0, read_gguf_kv_i64(gf_in, (arch + ".attention.head_count_kv").c_str(), 4));
-    const uint32_t head_dim = (uint32_t) std::max<int64_t>(64, read_gguf_kv_i64(gf_in, (arch + ".attention.key_length").c_str(), 128));
+    // Blocker #3: Derive exact hybrid/GDN, per-layer head_count_kv, SWA, and MLA KV profile from GGUF metadata!
+    const amp::AmpKvCacheProfile kv_prof = amp::amp_inspect_gguf_kv_profile(gf_in, target_ctx);
+    const uint32_t n_layers  = kv_prof.n_layers_total;
+    const uint32_t n_head_kv = kv_prof.n_head_kv_rep;
+    const uint32_t head_dim  = kv_prof.key_dim;
 
-    // Setup checkpoint work directory + exclusive file lock (unless --dry-run).
+    // Blocker #5: NEVER delete a user-supplied --work-dir! Isolate our managed subdir (<work>/<fp_hex>/shards)
+    // and keep cached auto.ampcal unless --clean-cal is explicitly passed.
+    const bool user_supplied_work_dir = !work_dir.empty();
     if (work_dir.empty() && !out_path.empty()) {
         work_dir = out_path + ".work";
     }
     amp::FileLock work_lock;
+    fs::path model_work_dir;
     fs::path shard_dir;
+    fs::path lock_path;
     if (!dry_run) {
-        shard_dir = fs::path(work_dir) / fp_hex;
+        model_work_dir = fs::path(work_dir) / fp_hex;
+        shard_dir      = model_work_dir / "shards";
+        lock_path      = model_work_dir / "amp_quant.lock";
         std::error_code ec;
         fs::create_directories(shard_dir, ec);
-        if (!work_lock.try_lock(fs::path(work_dir) / "amp_quant.lock")) {
-            fprintf(stderr, "ERROR: another llama-amp-quantize process holds lock on '%s'\n", work_dir.c_str());
+        if (!work_lock.try_lock(lock_path)) {
+            fprintf(stderr, "ERROR: another llama-amp-quantize process holds lock on '%s'\n", model_work_dir.string().c_str());
             cleanup_in();
             return 2;
         }
     }
 
-    // 2. Load or Auto-Run Calibration (.ampcal)
+    // 2. Load or Auto-Run Calibration (.ampcal) — Blocker #2: bind auto.ampcal reuse to exact cal options!
     amp::AmpCalReader cal_reader;
     bool have_cal = false;
+    fs::path auto_cal_path;
+    fs::path auto_cal_cfg_path;
     if (!no_cal) {
         std::string eff_cal_path = cal_path;
         if (eff_cal_path.empty() && !dry_run) {
-            eff_cal_path = (shard_dir / "auto.ampcal").string();
-            // Check if a valid matching auto.ampcal already exists for resume!
+            auto_cal_path     = model_work_dir / "auto.ampcal";
+            auto_cal_cfg_path = model_work_dir / "auto.ampcal.cfg";
+            eff_cal_path      = auto_cal_path.string();
+            const std::string want_cfg_hex = compute_auto_cal_config_hex(
+                model_sha, calib_file, cal_tokens, cal_probe, compact_cal, max_acc_ram);
+
+            bool cfg_matches = false;
+            if (do_resume && fs::exists(auto_cal_cfg_path)) {
+                std::ifstream cifs(auto_cal_cfg_path, std::ios::binary);
+                std::string got_hex;
+                if (cifs && std::getline(cifs, got_hex)) {
+                    while (!got_hex.empty() && (got_hex.back() == '\r' || got_hex.back() == '\n')) got_hex.pop_back();
+                    cfg_matches = (got_hex == want_cfg_hex);
+                }
+            }
+
             std::string rerr;
-            if (do_resume && fs::exists(eff_cal_path) && cal_reader.open(eff_cal_path, &rerr) &&
+            if (do_resume && cfg_matches && fs::exists(auto_cal_path) && cal_reader.open(eff_cal_path, &rerr) &&
                 cal_reader.meta().model_sha256 == model_sha && cal_reader.meta().model_file_size == model_file_size) {
                 printf("[llama-amp-quantize] Reusing existing calibration '%s' (%llu tokens, %zu probes)\n",
                        eff_cal_path.c_str(), (unsigned long long) cal_reader.meta().n_tokens_cal,
                        cal_reader.meta().probes.size());
                 have_cal = true;
             } else {
-                printf("[llama-amp-quantize] No --cal supplied; running automatic calibration into '%s'...\n", eff_cal_path.c_str());
+                printf("[llama-amp-quantize] No matching --cal supplied; running automatic calibration into '%s'...\n", eff_cal_path.c_str());
                 amp::AmpCalOptions copts;
                 copts.model_path      = model_path;
                 copts.out_path        = eff_cal_path;
@@ -563,6 +764,11 @@ int main(int argc, char ** argv) {
                     fprintf(stderr, "ERROR: auto-calibration failed: %s\n", csum.error_msg.c_str());
                     cleanup_in();
                     return 2;
+                }
+                std::ofstream cofs(auto_cal_cfg_path, std::ios::binary | std::ios::trunc);
+                if (cofs) {
+                    cofs << want_cfg_hex << "\n";
+                    cofs.flush();
                 }
             }
         }
@@ -607,26 +813,42 @@ int main(int argc, char ** argv) {
         info.is_moe_3d = (t->ne[2] > 1 && info.name.find("_exps") != std::string::npos);
 
         auto cit = cal_topo_map.find(info.name);
-        if (cit != cal_topo_map.end()) {
+        if (cit != cal_topo_map.end() && t->ne[3] == 1) {
             info.role_flags = cit->second.role_flags;
             info.is_linear  = true;
         } else {
             info.role_flags = amp::amp_classify_tensor_role(info.name, t->ne[0], t->ne[1], t->ne[2]);
-            // Fallback eligibility when --dry-run / --no-cal (any 2D/3D .weight that isn't 1D/conv)
-            info.is_linear = (t->ne[1] > 1 && t->ne[3] == 1 && info.name.find(".weight") != std::string::npos);
+            if (t->ne[3] != 1) {
+                info.is_linear = false; // 4D tensors always KEEP verbatim
+            } else if (have_cal) {
+                // When .ampcal topology is present, non-observed tensors stay KEEP except token_embd (GET_ROWS -> Q8_0).
+                info.is_linear = ((info.role_flags & amp::AMP_ROLE_EMBED) != 0u);
+            } else {
+                // Fallback eligibility when --dry-run / --no-cal (any 2D/3D .weight that isn't 1D/conv)
+                info.is_linear = (t->ne[1] > 1 && info.name.find(".weight") != std::string::npos);
+            }
         }
         alloc_inputs.push_back(std::move(info));
     }
 
     amp::AmpAllocOptions aopts;
-    aopts.target_bpw      = target_bpw;
-    aopts.vram_target_mib = vram_mib;
-    aopts.target_ctx      = target_ctx;
-    aopts.headed          = headed;
-    aopts.embd_q8         = (embd_fmt != "keep");
-    aopts.n_layers_total  = n_layers;
-    aopts.n_head_kv       = n_head_kv;
-    aopts.head_dim        = head_dim;
+    aopts.target_bpw           = target_bpw;
+    aopts.vram_target_mib      = vram_mib;
+    aopts.target_ctx           = target_ctx;
+    aopts.headed               = headed;
+    aopts.embd_q8              = (embd_fmt != "keep");
+    aopts.n_layers_total       = n_layers;
+    aopts.n_layers_kv          = kv_prof.n_layers_kv;
+    aopts.n_head_kv            = n_head_kv;
+    aopts.head_dim             = head_dim;
+    aopts.kv_cache_bytes_exact = kv_prof.kv_cache_bytes;
+
+    if (vram_mib > 0) {
+        printf("[llama-amp-quantize] KV profile (%u ctx): %u/%u attn layers (%u full, %u SWA, %u recurrent) -> %.2f GiB SJ-KVaRN 4/4\n",
+               target_ctx, kv_prof.n_layers_kv, kv_prof.n_layers_total,
+               kv_prof.n_layers_full_kv, kv_prof.n_layers_swa_kv, kv_prof.n_layers_recr,
+               (double) kv_prof.kv_cache_bytes / (1024.0 * 1024.0 * 1024.0));
+    }
 
     const amp::AmpAllocResult alloc = amp::amp_allocate_mixed_precision(
         alloc_inputs,
@@ -838,8 +1060,14 @@ int main(int argc, char ** argv) {
 
         const size_t expected_out_bytes = amp::amp_exact_tensor_nbytes(dst_type, K, M, E);
         const fs::path shard_p = shard_dir / (amp::sanitize_tensor_filename(info.name) + ".shard");
+        const std::vector<float> * col_div_ptr = has_col_div ? &fold_plan.col_div_by_tensor.at(info.name) : nullptr;
+        const std::vector<float> * row_mul_ptr = has_row_mul ? &fold_plan.row_mul_by_tensor.at(info.name) : nullptr;
+        const std::array<uint8_t, 32> zero_sha{};
+        const std::array<uint8_t, 32> shard_cfg_sha = compute_shard_config_sha256(
+            model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha,
+            enable_fold, col_div_ptr, row_mul_ptr, quality_str, enc_opts, allow_unwt, dst_type);
 
-        if (do_resume && try_load_shard(shard_p, dst_type, K, M, E, expected_out_bytes, encoded_all)) {
+        if (do_resume && try_load_shard(shard_p, dst_type, K, M, E, expected_out_bytes, shard_cfg_sha, encoded_all)) {
             const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
             if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) {
                 return fail_write("offset mismatch on resumed tensor " + info.name);
@@ -894,7 +1122,31 @@ int main(int argc, char ** argv) {
 
             std::vector<double> H_full, h_diag;
             if (has_group_h) {
-                amp::AmpCalReader::reconstruct_slice_hess(cached_hess, (E > 1 ? e : -1), H_full, h_diag);
+                // Major #7: Always check reconstruct_slice_hess return value; never use partially zeroed H!
+                const bool h_ok = amp::AmpCalReader::reconstruct_slice_hess(cached_hess, (E > 1 ? e : -1), H_full, h_diag);
+                if (!h_ok) {
+                    H_full.clear();
+                    h_diag.clear();
+                    // Try finite diagonal-only recovery if available; else fail loudly unless --allow-unweighted.
+                    const int64_t diag_e = (E > 1 && e < cached_hess.n_experts) ? e : 0;
+                    if ((size_t) (diag_e + 1) * (size_t) K <= cached_hess.diag_f64.size()) {
+                        bool all_fin = true;
+                        h_diag.resize((size_t) K);
+                        for (int64_t c = 0; c < K; ++c) {
+                            const double v = cached_hess.diag_f64[(size_t) diag_e * (size_t) K + (size_t) c];
+                            if (!std::isfinite(v) || v < 0.0) { all_fin = false; break; }
+                            h_diag[(size_t) c] = v;
+                        }
+                        if (!all_fin) h_diag.clear();
+                    }
+                    if (!h_diag.empty()) {
+                        fprintf(stderr, "WARNING: non-finite full Hessian on '%s' slice %lld; falling back to diagonal-only\n",
+                                info.name.c_str(), (long long) e);
+                    } else if (is_v3 && !allow_unwt) {
+                        return fail_write("non-finite/corrupt Hessian on '" + info.name + "' slice " + std::to_string(e) +
+                                          " (refusing silent unweighted fallback; pass --allow-unweighted to override)");
+                    }
+                }
             }
 
             // Apply on-the-fly in-memory algebraic folds (updates W_slice AND H_full/h_diag consistently!)
@@ -1014,8 +1266,8 @@ int main(int argc, char ** argv) {
             }
         }
 
-        // Persist integrity-checked checkpoint shard for Ctrl-C resumability!
-        if (!save_shard_atomic(shard_p, dst_type, K, M, E, encoded_all)) {
+        // Persist config-bound integrity-checked checkpoint shard for Ctrl-C resumability!
+        if (!save_shard_atomic(shard_p, dst_type, K, M, E, shard_cfg_sha, encoded_all)) {
             fprintf(stderr, "WARNING: failed saving resume shard for '%s'\n", info.name.c_str());
         }
 
@@ -1064,17 +1316,26 @@ int main(int argc, char ** argv) {
     }
 
     // 8. Live 64-Token Forward-Pass Smoke Verification BEFORE Atomic Rename!
+    // Major #5: Delete temporary output ONLY on verified corruption (NaN/Inf/degenerate PPL/KLD);
+    // preserve output and warn if host VRAM/RAM cannot load the model for smoke testing.
     if (verify && smoke_toks > 0) {
         std::string serr;
-        if (!run_live_smoke_check(tmp_out_path, smoke_toks, ngl, n_threads, cpu_only, serr)) {
+        const uint64_t quant_bytes = (uint64_t) (meta_size + out_cursor);
+        const SmokeStatus st = run_live_smoke_check(
+            tmp_out_path, model_path, quant_bytes, model_file_size, smoke_toks, ngl, n_threads, cpu_only, serr);
+        if (st == SmokeStatus::CORRUPT) {
             std::error_code ec;
             fs::remove(tmp_out_path, ec);
             fprintf(stderr, "ERROR: %s (deleted broken temporary output)\n", serr.c_str());
             return 4;
         }
+        if (st == SmokeStatus::LOAD_FAILED) {
+            fprintf(stderr, "WARNING: %s (preserving quantized output '%s' — verify on target GPU)\n",
+                    serr.c_str(), out_path.c_str());
+        }
     }
 
-    // 9. Atomic Final Rename & Optional Cleanup
+    // 9. Atomic Final Rename & Safe Cleanup (Blocker #5: NEVER delete user's --work-dir or auto.ampcal unless --clean-cal!)
     std::string rerr;
     if (!amp::atomic_replace_file(tmp_out_path, out_path, &rerr)) {
         fprintf(stderr, "ERROR: failed renaming '%s' -> '%s': %s\n", tmp_out_path.c_str(), out_path.c_str(), rerr.c_str());
@@ -1082,9 +1343,21 @@ int main(int argc, char ** argv) {
     }
 
     work_lock.unlock();
-    if (!keep_work && !work_dir.empty()) {
+    if (!keep_work && !shard_dir.empty()) {
         std::error_code ec;
-        fs::remove_all(work_dir, ec);
+        fs::remove_all(shard_dir, ec);
+        fs::remove(lock_path, ec);
+        if (clean_cal && !auto_cal_path.empty()) {
+            fs::remove(auto_cal_path, ec);
+            fs::remove(auto_cal_cfg_path, ec);
+        }
+        if (fs::exists(model_work_dir, ec) && fs::is_empty(model_work_dir, ec)) {
+            fs::remove(model_work_dir, ec);
+        }
+        // Only remove top-level work_dir if WE created the default <out>.work AND it is completely empty!
+        if (!user_supplied_work_dir && fs::exists(work_dir, ec) && fs::is_empty(work_dir, ec)) {
+            fs::remove(work_dir, ec);
+        }
     }
 
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();

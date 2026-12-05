@@ -770,7 +770,52 @@ struct DevDataRestoreGuard {
     DevDataRestoreGuard & operator=(const DevDataRestoreGuard &) = delete;
 };
 
-static int32_t estimate_auto_ngl(const std::string & model_path, uint64_t model_file_size, bool cpu_only) {
+struct ProbeResolveCtx {
+    bool                                                  active = false;
+    const std::unordered_set<std::string> *               allowed_names = nullptr;
+    std::unordered_map<std::string, const ggml_tensor *>  live_weights;
+};
+
+static bool probe_resolve_callback(struct ggml_tensor * t, bool ask, void * user_data) {
+    auto * ctx = reinterpret_cast<ProbeResolveCtx *>(user_data);
+    if (!ctx || !ctx->active || !ask || !t) return false;
+    if (t->op != GGML_OP_MUL_MAT && t->op != GGML_OP_MUL_MAT_ID) return false;
+
+    const ggml_tensor * w = t->src[0];
+    while (w && (w->view_src != nullptr || w->op == GGML_OP_VIEW || w->op == GGML_OP_RESHAPE || w->op == GGML_OP_CONT)) {
+        w = w->view_src ? w->view_src : w->src[0];
+    }
+    if (!w || !w->buffer || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return false;
+    }
+    const std::string wname = GraphInspector::canonical_tensor_name(w->name);
+    if (wname.empty()) return false;
+    if (ctx->allowed_names && !ctx->allowed_names->empty() && !ctx->allowed_names->count(wname)) {
+        return false;
+    }
+    ctx->live_weights[wname] = w;
+    return false; // Zero mid-graph syncs!
+}
+
+static size_t group_acc_bytes(const HessAccumState & g) {
+    const size_t n_tri = (size_t) g.K * (size_t) (g.K + 1) / 2u;
+    switch (g.kind) {
+        case AMP_HESS_DIAG_ONLY:
+            return (size_t) g.n_experts * (size_t) g.K * sizeof(double) + (size_t) g.n_experts * sizeof(uint64_t);
+        case AMP_HESS_FULL_TRIU:
+            return (n_tri + (size_t) g.K) * sizeof(double);
+        case AMP_HESS_MOE_PER_EXPERT_FULL:
+            return (size_t) (g.n_experts + 1) * n_tri * sizeof(double) + (size_t) g.n_experts * sizeof(uint64_t);
+        case AMP_HESS_MOE_SHARED_PLUS_DIAG:
+            return (n_tri + (size_t) g.n_experts * (size_t) g.K) * sizeof(double) + (size_t) g.n_experts * sizeof(uint64_t);
+        default:
+            return 0u;
+    }
+}
+
+} // namespace
+
+int32_t amp_estimate_auto_ngl(const std::string & model_path, uint64_t model_file_size, bool cpu_only) {
     if (cpu_only) return 0;
     // Sum usable free VRAM across ALL visible GPU devices (leaving >= 2.5 GiB headroom per GPU).
     const uint64_t headroom_per_gpu = 2560ULL * 1024ULL * 1024ULL;
@@ -814,24 +859,6 @@ static int32_t estimate_auto_ngl(const std::string & model_path, uint64_t model_
     return std::max<int32_t>(0, std::min<int32_t>(ngl, (int32_t) n_layers));
 }
 
-static size_t group_acc_bytes(const HessAccumState & g) {
-    const size_t n_tri = (size_t) g.K * (size_t) (g.K + 1) / 2u;
-    switch (g.kind) {
-        case AMP_HESS_DIAG_ONLY:
-            return (size_t) g.n_experts * (size_t) g.K * sizeof(double) + (size_t) g.n_experts * sizeof(uint64_t);
-        case AMP_HESS_FULL_TRIU:
-            return (n_tri + (size_t) g.K) * sizeof(double);
-        case AMP_HESS_MOE_PER_EXPERT_FULL:
-            return (size_t) (g.n_experts + 1) * n_tri * sizeof(double) + (size_t) g.n_experts * sizeof(uint64_t);
-        case AMP_HESS_MOE_SHARED_PLUS_DIAG:
-            return (n_tri + (size_t) g.n_experts * (size_t) g.K) * sizeof(double) + (size_t) g.n_experts * sizeof(uint64_t);
-        default:
-            return 0u;
-    }
-}
-
-} // namespace
-
 AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     AmpCalSummary sum;
     const auto t0 = std::chrono::steady_clock::now();
@@ -870,7 +897,26 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
 
     const int32_t eff_ngl = (opts.n_gpu_layers >= 0)
         ? (opts.cpu_only ? 0 : opts.n_gpu_layers)
-        : estimate_auto_ngl(opts.model_path, meta.model_file_size, opts.cpu_only);
+        : amp_estimate_auto_ngl(opts.model_path, meta.model_file_size, opts.cpu_only);
+
+    // Blocker #1: Collect exact input GGUF tensor allowlist so runtime-synthesized buffers (e.g. moe_cache.*)
+    // can NEVER be mistaken for real model weights!
+    std::unordered_set<std::string> gguf_tensor_names;
+    {
+        struct gguf_init_params gp = { /*no_alloc=*/true, /*ctx=*/nullptr };
+        struct gguf_context * gf_inv = gguf_init_from_file(opts.model_path.c_str(), gp);
+        if (!gf_inv) {
+            sum.error_msg = "failed reading GGUF tensor inventory from '" + opts.model_path + "'";
+            return sum;
+        }
+        const int64_t nt = gguf_get_n_tensors(gf_inv);
+        gguf_tensor_names.reserve((size_t) nt);
+        for (int64_t i = 0; i < nt; ++i) {
+            const char * nm = gguf_get_tensor_name(gf_inv, i);
+            if (nm && nm[0]) gguf_tensor_names.insert(nm);
+        }
+        gguf_free(gf_inv);
+    }
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = eff_ngl;
@@ -934,7 +980,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     const bool use_bos     = (bos >= 0 && llama_vocab_get_add_bos(vocab));
 
     // ---------------------------------------------------------------------------------------------
-    // Pass 0: Fast 32-token Graph Topology Discovery (B1: op_offload=false + WEIGHTS buffer check!)
+    // Pass 0: Fast 32-token Graph Topology Discovery
+    // Blocker #1: op_offload=false + moe_cache_size=SIZE_MAX + WEIGHTS buffer + GGUF tensor allowlist!
     // ---------------------------------------------------------------------------------------------
     {
         llama_context_params dparams = llama_context_default_params();
@@ -943,7 +990,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         dparams.n_ubatch          = 64;
         dparams.n_threads         = cb_ctx.n_threads;
         dparams.n_threads_batch   = cb_ctx.n_threads;
-        dparams.op_offload        = false; // B1: prevent scheduler from replacing CPU weights with temporary copy tensors!
+        dparams.op_offload        = false;    // Blocker #1: no scheduler temporary weight copies
+        dparams.moe_cache_size    = SIZE_MAX; // Blocker #1: disable auto MoE expert cache banks!
         dparams.cb_eval           = cal_eval_callback;
         dparams.cb_eval_user_data = &cb_ctx;
 
@@ -957,6 +1005,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         common_batch disc_batch(lctx_disc);
         cb_ctx.phase = CalCallbackContext::PHASE_DISCOVER;
         cb_ctx.inspector.reset(/*require_weights_buffer=*/true);
+        cb_ctx.inspector.set_allowed_weight_names(gguf_tensor_names);
         llama_memory_clear(llama_get_memory(lctx_disc), true);
         disc_batch.clear();
         const int32_t disc_n = std::min<int32_t>(32, (int32_t) tokens.size());
@@ -1074,6 +1123,15 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                (double) total_acc_bytes / (1024.0 * 1024.0 * 1024.0));
     }
 
+    if (opts.max_acc_ram_gib > 0.0 && (uint64_t) total_acc_bytes > ram_budget) {
+        llama_model_free(model);
+        sum.error_msg = "Pass 1 accumulators require " +
+                        std::to_string((double) total_acc_bytes / (1024.0 * 1024.0 * 1024.0)) +
+                        " GiB even after diagonal downgrade, exceeding explicit --max-acc-ram (" +
+                        std::to_string(opts.max_acc_ram_gib) + " GiB)";
+        return sum;
+    }
+
     if (avail_ram > 0 && (uint64_t) total_acc_bytes > (avail_ram * 85u) / 100u) {
         llama_model_free(model);
         sum.error_msg = "Pass 1 accumulators require " +
@@ -1117,7 +1175,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
            (double) ram_budget / (1024.0 * 1024.0 * 1024.0));
 
     // ---------------------------------------------------------------------------------------------
-    // Pass 1: Hessian & MoE Routing Calibration Chunks (normal fast execution)
+    // Pass 1: Hessian & MoE Routing Calibration Chunks
+    // Blocker #1: op_offload=false + moe_cache_size=SIZE_MAX so every real _exps weight receives its Hessian!
     // ---------------------------------------------------------------------------------------------
     uint64_t total_toks = 0;
     uint32_t chunks_done = 0;
@@ -1128,6 +1187,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         cparams.n_ubatch          = (uint32_t) chunk_sz;
         cparams.n_threads         = cb_ctx.n_threads;
         cparams.n_threads_batch   = cb_ctx.n_threads;
+        cparams.op_offload        = false;    // Blocker #1: prevent temporary weight copies during partial offload
+        cparams.moe_cache_size    = SIZE_MAX; // Blocker #1: disable auto MoE expert cache so real expert ids are observed!
         cparams.cb_eval           = cal_eval_callback;
         cparams.cb_eval_user_data = &cb_ctx;
 
@@ -1235,13 +1296,19 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             ? (size_t) opts.n_tokens
             : ((tokens.size() > probe_need_toks) ? (tokens.size() - probe_need_toks) : 0u);
 
+        ProbeResolveCtx probe_res;
+        probe_res.allowed_names = &gguf_tensor_names;
+
         llama_context_params pparams = llama_context_default_params();
         pparams.n_ctx             = (uint32_t) p_chunk;
         pparams.n_batch           = (uint32_t) p_chunk;
         pparams.n_ubatch          = (uint32_t) p_chunk;
         pparams.n_threads         = cb_ctx.n_threads;
         pparams.n_threads_batch   = cb_ctx.n_threads;
-        pparams.op_offload        = false; // B1: guarantee perturbed WEIGHTS buffers are always read directly!
+        pparams.op_offload        = false;    // Blocker #1: read WEIGHTS buffers directly
+        pparams.moe_cache_size    = SIZE_MAX; // Blocker #1: disable auto MoE expert cache banks!
+        pparams.cb_eval           = probe_resolve_callback;
+        pparams.cb_eval_user_data = &probe_res;
 
         llama_context * lctx_probe = llama_init_from_model(model, pparams);
         if (!lctx_probe) {
@@ -1286,7 +1353,11 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
 
             std::vector<ProbePosExact> base_refs;
             double unpert_kld = 0.0;
-            if (!run_probe_pass(&base_refs, nullptr, nullptr) || base_refs.empty()) {
+            // Blocker #1: Re-resolve live weight pointers from Pass 2's own lctx_probe during baseline pass!
+            probe_res.active = true;
+            const bool base_ok = run_probe_pass(&base_refs, nullptr, nullptr) && !base_refs.empty();
+            probe_res.active = false;
+            if (!base_ok) {
                 printf("[llama-amp-cal] WARNING: baseline probe pass failed; continuing without probe table\n");
             } else {
                 // Measure unperturbed repeatability noise floor (rejects noisy probes indistinguishable from floor).
@@ -1295,15 +1366,17 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 }
                 const double noise_floor = (unpert_kld > 1e-9) ? (3.0 * unpert_kld) : 0.0;
 
-                // Select candidate non-embedding, non-structural tensors backed by true WEIGHTS buffers.
-                const auto & live_map = cb_ctx.inspector.live_weights();
+                // Select candidate non-embedding, non-structural float tensors backed by Pass-2 WEIGHTS buffers.
+                const auto & live_map = probe_res.live_weights;
                 std::vector<size_t> cand_indices;
                 for (size_t ti = 0; ti < meta.topology.tensors.size(); ++ti) {
                     const auto & tr = meta.topology.tensors[ti];
                     if (tr.role_flags & (AMP_ROLE_EMBED | AMP_ROLE_STRUCTURAL)) continue;
                     auto lit = live_map.find(tr.name);
                     if (lit == live_map.end() || !lit->second || !lit->second->buffer) continue;
-                    if (ggml_backend_buffer_get_usage(lit->second->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) continue;
+                    const ggml_tensor * wt = lit->second;
+                    if (ggml_backend_buffer_get_usage(wt->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) continue;
+                    if (wt->type != GGML_TYPE_F32 && wt->type != GGML_TYPE_F16 && wt->type != GGML_TYPE_BF16) continue;
                     cand_indices.push_back(ti);
                 }
                 const size_t total_cands = cand_indices.size();
@@ -1319,6 +1392,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 std::vector<uint8_t> clean_bytes, noisy_bytes;
                 size_t done_probes = 0;
                 size_t skipped_floor = 0;
+                size_t skipped_ram = 0;
 
                 for (size_t idx = 0; idx < cand_indices.size(); idx += step) {
                     const auto & tr = meta.topology.tensors[cand_indices[idx]];
@@ -1328,6 +1402,19 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                     const size_t nb = ggml_nbytes(w);
                     if (nb == 0 || !w->buffer ||
                         ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                        continue;
+                    }
+
+                    // Major #9: Budget transient probe copies (clean + noisy = 2 * nb) against available host RAM!
+                    const uint64_t avail_now = get_available_host_ram_bytes();
+                    if (avail_now > 0 && (uint64_t) nb > avail_now / 4u) {
+                        ++skipped_ram;
+                        if (opts.verbose) {
+                            printf("[llama-amp-cal]   skip probe '%s' (2 x %.2f GiB exceeds 50%% available RAM %.2f GiB)\n",
+                                   tr.name.c_str(),
+                                   (double) nb / (1024.0 * 1024.0 * 1024.0),
+                                   (double) avail_now / (1024.0 * 1024.0 * 1024.0));
+                        }
                         continue;
                     }
 
@@ -1382,6 +1469,10 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 if (skipped_floor > 0) {
                     printf("[llama-amp-cal] Rejected %zu probe(s) below repeatability noise floor (%.2e)\n",
                            skipped_floor, noise_floor);
+                }
+                if (skipped_ram > 0) {
+                    printf("[llama-amp-cal] Skipped %zu oversized tensor probe(s) to preserve host RAM headroom\n",
+                           skipped_ram);
                 }
             }
             llama_free(lctx_probe);

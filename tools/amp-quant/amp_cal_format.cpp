@@ -598,10 +598,11 @@ bool AmpCalReader::open(const std::string & path, std::string * err) {
         if (err) *err = "AMPCAL metadata/TOC SHA-256 checksum mismatch (file corrupted)";
         return false;
     }
+    meta_toc_sha256_ = got_mt;
 
     std::istringstream meta_is(meta_bytes, std::ios::binary);
-    if (!read_metadata_blob(meta_is, meta_)) {
-        if (err) *err = "failed parsing AMPCAL metadata blob";
+    if (!read_metadata_blob(meta_is, meta_) || meta_is.peek() != std::char_traits<char>::eof()) {
+        if (err) *err = "failed parsing AMPCAL metadata blob (or trailing bytes)";
         return false;
     }
 
@@ -631,7 +632,15 @@ bool AmpCalReader::open(const std::string & path, std::string * err) {
             if (err) *err = "invalid bounds in AMPCAL TOC entry " + std::to_string(i);
             return false;
         }
+        if (group_to_toc_idx_.count(te.group_id)) {
+            if (err) *err = "duplicate group_id " + std::to_string(te.group_id) + " in AMPCAL TOC";
+            return false;
+        }
         group_to_toc_idx_[te.group_id] = (size_t) i;
+    }
+    if (toc_is.peek() != std::char_traits<char>::eof()) {
+        if (err) *err = "unexpected trailing bytes in AMPCAL TOC";
+        return false;
     }
 
     for (const auto & tr : meta_.topology.tensors) {
@@ -721,10 +730,13 @@ bool AmpCalReader::load_hess_group(uint32_t group_id, AmpHessGroupData & out, st
         return false;
     }
 
+    const uint64_t rem_bytes = (te.byte_size >= bytes_read) ? (te.byte_size - bytes_read) : 0u;
+
     if (out.kind == AMP_HESS_FULL_TRIU) {
         size_t tri_b = 0, d_b = 0;
-        if (!safe_mul_size(n_tri, sizeof(float), tri_b) || !safe_mul_size((size_t) out.K, sizeof(double), d_b)) {
-            if (err) *err = "overflow sizing FULL_TRIU group";
+        if (!safe_mul_size(n_tri, sizeof(float), tri_b) || !safe_mul_size((size_t) out.K, sizeof(double), d_b) ||
+            (uint64_t) tri_b > rem_bytes || (uint64_t) d_b != rem_bytes - (uint64_t) tri_b) {
+            if (err) *err = "size mismatch/overflow sizing FULL_TRIU group vs TOC";
             return false;
         }
         out.shared_triu_f32.resize(n_tri);
@@ -738,8 +750,11 @@ bool AmpCalReader::load_hess_group(uint32_t group_id, AmpHessGroupData & out, st
         if (!safe_mul_size((size_t) out.n_experts, (size_t) out.K, n_ed) ||
             !safe_mul_size(n_tri, sizeof(float), tri_b) ||
             !safe_mul_size(n_ed, sizeof(double), d_b) ||
-            !safe_mul_size((size_t) out.n_experts, sizeof(uint64_t), c_b)) {
-            if (err) *err = "overflow sizing MOE_SHARED_PLUS_DIAG group";
+            !safe_mul_size((size_t) out.n_experts, sizeof(uint64_t), c_b) ||
+            (uint64_t) tri_b > rem_bytes ||
+            (uint64_t) d_b > rem_bytes - (uint64_t) tri_b ||
+            (uint64_t) c_b != rem_bytes - (uint64_t) tri_b - (uint64_t) d_b) {
+            if (err) *err = "size mismatch/overflow sizing MOE_SHARED_PLUS_DIAG group vs TOC";
             return false;
         }
         out.shared_triu_f32.resize(n_tri);
@@ -756,8 +771,11 @@ bool AmpCalReader::load_hess_group(uint32_t group_id, AmpHessGroupData & out, st
         if (!safe_mul_size((size_t) out.n_experts, n_tri, n_et) ||
             !safe_mul_size(n_tri, sizeof(float), tri_b) ||
             !safe_mul_size(n_et, sizeof(float), et_b) ||
-            !safe_mul_size((size_t) out.n_experts, sizeof(uint64_t), c_b)) {
-            if (err) *err = "overflow sizing MOE_PER_EXPERT_FULL group";
+            !safe_mul_size((size_t) out.n_experts, sizeof(uint64_t), c_b) ||
+            (uint64_t) tri_b > rem_bytes ||
+            (uint64_t) et_b > rem_bytes - (uint64_t) tri_b ||
+            (uint64_t) c_b != rem_bytes - (uint64_t) tri_b - (uint64_t) et_b) {
+            if (err) *err = "size mismatch/overflow sizing MOE_PER_EXPERT_FULL group vs TOC";
             return false;
         }
         out.shared_triu_f32.resize(n_tri);
@@ -773,8 +791,10 @@ bool AmpCalReader::load_hess_group(uint32_t group_id, AmpHessGroupData & out, st
         size_t n_ed = 0, d_b = 0, c_b = 0;
         if (!safe_mul_size((size_t) out.n_experts, (size_t) out.K, n_ed) ||
             !safe_mul_size(n_ed, sizeof(double), d_b) ||
-            !safe_mul_size((size_t) out.n_experts, sizeof(uint64_t), c_b)) {
-            if (err) *err = "overflow sizing DIAG_ONLY group";
+            !safe_mul_size((size_t) out.n_experts, sizeof(uint64_t), c_b) ||
+            (uint64_t) d_b > rem_bytes ||
+            (uint64_t) c_b != rem_bytes - (uint64_t) d_b) {
+            if (err) *err = "size mismatch/overflow sizing DIAG_ONLY group vs TOC";
             return false;
         }
         out.diag_f64.resize(n_ed);
@@ -810,7 +830,10 @@ bool AmpCalReader::unpack_triu_to_f64(const float * triu, int64_t K, std::vector
         const size_t len = (size_t) (K - r);
         for (size_t d = 0; d < len; ++d) {
             const double v = (double) triu[pos + d];
-            if (!std::isfinite(v)) return false;
+            if (!std::isfinite(v)) {
+                H_full_out.clear();
+                return false;
+            }
             H_full_out[(size_t) r * (size_t) K + (size_t) (r + (int64_t) d)] = v;
             H_full_out[(size_t) (r + (int64_t) d) * (size_t) K + (size_t) r] = v;
         }

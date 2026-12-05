@@ -5,6 +5,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace amp {
@@ -46,6 +47,12 @@ public:
     //                         false only for synthetic no-alloc ggml_cgraph unit tests.
     void reset(bool require_weights_buffer = true);
 
+    // Optional allowlist of exact tensor names present in the input GGUF file.
+    // When non-empty, rejects any runtime-synthesized or cache-bank tensors (e.g. moe_cache.*).
+    void set_allowed_weight_names(const std::unordered_set<std::string> & names) {
+        allowed_weight_names_ = names;
+    }
+
     void observe_node(const ggml_tensor * t);
     void inspect_cgraph(const ggml_cgraph * gf);
     AmpTopology finalize();
@@ -63,6 +70,7 @@ private:
     bool is_admitted_weight_leaf(const ggml_tensor * t) const;
 
     bool                                                 require_weights_buffer_ = true;
+    std::unordered_set<std::string>                      allowed_weight_names_;
     std::vector<NodeSnap>                                nodes_;
     std::unordered_map<const ggml_tensor *, size_t>      node_idx_;
     std::unordered_map<std::string, const ggml_tensor *> live_weights_;

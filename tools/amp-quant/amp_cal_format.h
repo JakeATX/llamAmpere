@@ -156,6 +156,7 @@ public:
     void close();
 
     const AmpCalMetadata & meta() const { return meta_; }
+    const std::array<uint8_t, 32> & meta_toc_sha256() const { return meta_toc_sha256_; }
 
     uint32_t find_group_for_tensor(const std::string & tensor_name) const;
     bool load_hess_group(uint32_t group_id, AmpHessGroupData & out, std::string * err = nullptr) const;
@@ -172,6 +173,7 @@ private:
     std::string                               path_;
     uint64_t                                  file_size_ = 0;
     AmpCalMetadata                            meta_;
+    std::array<uint8_t, 32>                   meta_toc_sha256_{};
     std::unordered_map<std::string, uint32_t> tensor_to_group_;
     std::unordered_map<uint32_t, size_t>      group_to_toc_idx_;
 };

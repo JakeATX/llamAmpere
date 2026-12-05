@@ -48,6 +48,9 @@ struct AmpCalSummary {
 // writing an atomic indexed `.ampcal` file to `opts.out_path`.
 AmpCalSummary amp_run_calibration(const AmpCalOptions & opts);
 
+// Estimate safe GPU layer offload count across all visible GPUs (leaving >= 2.5 GiB headroom per GPU).
+int32_t amp_estimate_auto_ngl(const std::string & model_path, uint64_t model_file_size, bool cpu_only);
+
 // Gather an arbitrarily strided/permuted F32 tensor [K=ne0, ne1, ne2, ne3] with byte strides nb[0..3]
 // into a contiguous row-major [ne1 * ne2 * ne3, K] float buffer for exact SYRK accumulation.
 bool amp_cal_gather_strided_f32(

@@ -294,7 +294,25 @@ static void test_graph_inspector_dag() {
     ggml_tensor * oai_mid = ggml_swiglu_oai(ctx, ggml_mul_mat(ctx, wgo, sh_o2), ggml_mul_mat(ctx, wuo, sh_o2), 1.702f, 7.0f);
     ggml_tensor * oai_out = ggml_mul_mat(ctx, wdo, oai_mid);
 
-    ggml_tensor * sink = ggml_add(ctx, ggml_add(ctx, ggml_add(ctx, q, k), ggml_add(ctx, v, ssm_out)), ggml_add(ctx, sw1_out, oai_out));
+    // 10. Blocker #4: Looped SwiGLU (pass 1 clean, pass 2 adds LoRA delta to `up` output) -> MUST NOT fold (up_has_bias == 1)!
+    ggml_tensor * wgl = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, F); ggml_set_name(wgl, "blk.10.ffn_gate.weight");
+    ggml_tensor * wul = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, F); ggml_set_name(wul, "blk.10.ffn_up.weight");
+    ggml_tensor * wdl = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, F, K); ggml_set_name(wdl, "blk.10.ffn_down.weight");
+    ggml_tensor * lora_d = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, F, N);
+    // Loop pass 1: clean
+    ggml_tensor * lp1 = ggml_mul_mat(ctx, wdl, ggml_mul(ctx, ggml_silu(ctx, ggml_mul_mat(ctx, wgl, oai_out)), ggml_mul_mat(ctx, wul, oai_out)));
+    // Loop pass 2: adds LoRA delta to up output before multiplying -> breaks algebraic scale invariance!
+    ggml_tensor * lp2_up = ggml_add(ctx, ggml_mul_mat(ctx, wul, lp1), lora_d);
+    ggml_tensor * lp2 = ggml_mul_mat(ctx, wdl, ggml_mul(ctx, ggml_silu(ctx, ggml_mul_mat(ctx, wgl, lp1)), lp2_up));
+
+    // 11. Blocker #4: Looped PIS consumer weight used BOTH after norm AND directly on raw x -> MUST NOT fold PIS!
+    ggml_tensor * lp_norm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K); ggml_set_name(lp_norm, "blk.11.attn_norm.weight");
+    ggml_tensor * lp_wq   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, K); ggml_set_name(lp_wq, "blk.11.attn_q.weight");
+    ggml_tensor * lp_q1   = ggml_mul_mat(ctx, lp_wq, ggml_mul(ctx, ggml_rms_norm(ctx, lp2, 1e-6f), lp_norm));
+    ggml_tensor * lp_q2   = ggml_mul_mat(ctx, lp_wq, lp2); // direct use without lp_norm!
+
+    ggml_tensor * sink = ggml_add(ctx, ggml_add(ctx, ggml_add(ctx, q, k), ggml_add(ctx, v, ssm_out)),
+                                  ggml_add(ctx, sw1_out, ggml_add(ctx, lp_q1, lp_q2)));
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, sink);
     ggml_build_forward_expand(gf, moe_out);
@@ -309,51 +327,76 @@ static void test_graph_inspector_dag() {
     AMP_CHECK(w2g.at("blk.0.attn_q.weight") == w2g.at("blk.0.attn_k.weight") &&
               w2g.at("blk.0.attn_q.weight") == w2g.at("blk.0.attn_v.weight"), "q/k/v deduplicated to 1 Hessian group");
 
-    bool found_attn_pis = false, found_ffn_pis = false, found_bad_pis = false, found_tied_out_pis = false, found_shared_pis = false;
+    bool found_attn_pis = false, found_ffn_pis = false, found_bad_pis = false, found_tied_out_pis = false;
+    bool found_shared_pis = false, found_looped_pis = false;
     for (const auto & pg : topo.pis_groups) {
         if (pg.norm_name == "blk.0.attn_norm.weight") found_attn_pis = (pg.consumer_names.size() == 3);
         if (pg.norm_name == "blk.0.ffn_norm.weight")  found_ffn_pis  = (pg.consumer_names.size() == 2);
         if (pg.norm_name == "blk.0.bad_norm.weight")  found_bad_pis  = true;
         if (pg.norm_name == "output_norm.weight")     found_tied_out_pis = true;
         if (pg.norm_name == "blk.9.shared_norm.weight") found_shared_pis = true;
+        if (pg.norm_name == "blk.11.attn_norm.weight")  found_looped_pis = true;
     }
-    AMP_CHECK(found_attn_pis && found_ffn_pis && !found_bad_pis && !found_tied_out_pis && !found_shared_pis,
-              "fail-closed PIS discovery (incl. tied-embedding + B5 shared-norm blacklist)");
+    AMP_CHECK(found_attn_pis && found_ffn_pis && !found_bad_pis && !found_tied_out_pis && !found_shared_pis && !found_looped_pis,
+              "fail-closed PIS discovery (incl. tied-embedding, shared-norm, and Blocker #4 looped consumer)");
 
-    bool sw0_ok = false, sw1_ok = false, sw3_oai_ok = false;
+    bool sw0_ok = false, sw1_ok = false, sw3_oai_ok = false, sw10_loop_ok = false;
     for (const auto & sw : topo.swiglu_triplets) {
-        if (sw.down_name == "blk.0.ffn_down.weight") sw0_ok = (sw.up_has_bias == 0);
-        if (sw.down_name == "blk.1.ffn_down.weight") sw1_ok = (sw.up_has_bias == 1);
-        if (sw.down_name == "blk.3.ffn_down.weight") sw3_oai_ok = (sw.up_has_bias == 1);
+        if (sw.down_name == "blk.0.ffn_down.weight")  sw0_ok = (sw.up_has_bias == 0);
+        if (sw.down_name == "blk.1.ffn_down.weight")  sw1_ok = (sw.up_has_bias == 1);
+        if (sw.down_name == "blk.3.ffn_down.weight")  sw3_oai_ok = (sw.up_has_bias == 1);
+        if (sw.down_name == "blk.10.ffn_down.weight") sw10_loop_ok = (sw.up_has_bias == 1);
     }
-    AMP_CHECK(sw0_ok && sw1_ok && sw3_oai_ok, "SwiGLU clean vs biased vs SWIGLU_OAI discovery");
+    AMP_CHECK(sw0_ok && sw1_ok && sw3_oai_ok && sw10_loop_ok,
+              "SwiGLU clean vs biased vs SWIGLU_OAI vs Blocker #4 looped LoRA aggregation");
     AMP_CHECK(topo.head_norm_folds.size() == 1 && topo.head_norm_folds[0].head_dim == 32, "head-norm fold discovered");
 
-    // 10. B1/B5 non-weight buffer leaf (e.g. KV cache / compute buffer) rejected when require_weights_buffer == true!
+    // 12. Blocker #1: Non-WEIGHTS buffer leaf (KV/compute) AND WEIGHTS-tagged moe_cache.* bank MUST BOTH be rejected!
     {
         struct ggml_init_params p2 = { 16u * 1024u * 1024u, nullptr, /*no_alloc=*/true };
         struct ggml_context * c2 = ggml_init(p2);
-        ggml_tensor * kv_leaf = ggml_new_tensor_2d(c2, GGML_TYPE_F32, 32, 32); ggml_set_name(kv_leaf, "cache_k_l0");
-        ggml_tensor * w_real  = ggml_new_tensor_2d(c2, GGML_TYPE_F32, 32, 32); ggml_set_name(w_real, "blk.0.attn_q.weight");
-        ggml_tensor * act_in  = ggml_new_tensor_2d(c2, GGML_TYPE_F32, 32, 8);
+        ggml_tensor * kv_leaf   = ggml_new_tensor_2d(c2, GGML_TYPE_F32, 32, 32); ggml_set_name(kv_leaf, "cache_k_l0");
+        ggml_tensor * w_real    = ggml_new_tensor_2d(c2, GGML_TYPE_F32, 32, 32); ggml_set_name(w_real, "blk.0.attn_q.weight");
+        ggml_tensor * w_exps    = ggml_new_tensor_3d(c2, GGML_TYPE_F32, 32, 32, 4); ggml_set_name(w_exps, "blk.0.ffn_gate_exps.weight");
+        ggml_tensor * moe_cache = ggml_new_tensor_3d(c2, GGML_TYPE_F32, 32, 32, 4); ggml_set_name(moe_cache, "moe_cache.0.blk.0.ffn_gate_exps.weight");
+        ggml_tensor * act_in    = ggml_new_tensor_2d(c2, GGML_TYPE_F32, 32, 8);
+        ggml_tensor * act_moe   = ggml_new_tensor_3d(c2, GGML_TYPE_F32, 32, 1, 8);
+        ggml_tensor * ids_t     = ggml_new_tensor_2d(c2, GGML_TYPE_I32, 2, 8);
         ggml_backend_buffer_t b_comp = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 65536);
         ggml_backend_buffer_t b_wght = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 65536);
         ggml_backend_buffer_set_usage(b_comp, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
         ggml_backend_buffer_set_usage(b_wght, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        kv_leaf->buffer = b_comp;
-        w_real->buffer  = b_wght;
-        act_in->buffer  = b_comp;
-        ggml_tensor * mm_kv = ggml_mul_mat(c2, kv_leaf, act_in);
-        ggml_tensor * mm_w  = ggml_mul_mat(c2, w_real, act_in);
+        kv_leaf->buffer   = b_comp;
+        w_real->buffer    = b_wght;
+        w_exps->buffer    = b_wght;
+        moe_cache->buffer = b_wght; // moe_cache banks sit in WEIGHTS-tagged buffers in llama.cpp!
+        act_in->buffer    = b_comp;
+        act_moe->buffer   = b_comp;
+        ids_t->buffer     = b_comp;
+
+        ggml_tensor * mm_kv  = ggml_mul_mat(c2, kv_leaf, act_in);
+        ggml_tensor * mm_w   = ggml_mul_mat(c2, w_real, act_in);
+        ggml_tensor * mm_exp = ggml_mul_mat_id(c2, w_exps, act_moe, ids_t);
+        ggml_tensor * mm_mc  = ggml_mul_mat_id(c2, moe_cache, act_moe, ids_t);
         ggml_cgraph * g2 = ggml_new_graph(c2);
         ggml_build_forward_expand(g2, ggml_add(c2, mm_kv, mm_w));
+        ggml_build_forward_expand(g2, mm_exp);
+        ggml_build_forward_expand(g2, mm_mc);
 
         amp::GraphInspector gi2;
         gi2.reset(/*require_weights_buffer=*/true);
+        gi2.set_allowed_weight_names({ "blk.0.attn_q.weight", "blk.0.ffn_gate_exps.weight" });
         gi2.inspect_cgraph(g2);
         const amp::AmpTopology topo2 = gi2.finalize();
-        AMP_CHECK(topo2.tensors.size() == 1 && topo2.tensors[0].name == "blk.0.attn_q.weight",
-                  "B1/B5 non-WEIGHTS buffer leaf (KV/compute) rejected");
+        bool saw_q = false, saw_exp = false, saw_cache = false, saw_kv = false;
+        for (const auto & tr : topo2.tensors) {
+            if (tr.name == "blk.0.attn_q.weight") saw_q = true;
+            if (tr.name == "blk.0.ffn_gate_exps.weight") saw_exp = true;
+            if (tr.name.find("moe_cache") != std::string::npos) saw_cache = true;
+            if (tr.name.find("cache_k") != std::string::npos) saw_kv = true;
+        }
+        AMP_CHECK(saw_q && saw_exp && !saw_cache && !saw_kv && topo2.tensors.size() == 2,
+                  "Blocker #1: admits real _exps & rejects KV/compute + WEIGHTS-tagged moe_cache.* banks");
         ggml_backend_buffer_free(b_comp);
         ggml_backend_buffer_free(b_wght);
         ggml_free(c2);
@@ -435,6 +478,63 @@ static void test_mckp_allocator_guardrails() {
                   "3D MoE experts never assigned U2 format");
     }
 
+    // Major #8: Verify blk.0..7 (ALL 8 early layers, not n_layers/8) stay >= 4-bit even on a 16-layer model at 3.3 bpw!
+    {
+        amp::AmpAllocOptions eopts;
+        eopts.target_bpw     = 3.3;
+        eopts.n_layers_total = 16;
+        const auto eres = amp::amp_allocate_mixed_precision(tensors, nullptr, &probes, eopts);
+        AMP_CHECK(eres.ok, "3.3 bpw allocation succeeded");
+        for (int L = 0; L < 8; ++L) {
+            const std::string nm = "blk." + std::to_string(L) + ".ffn_down.weight";
+            AMP_CHECK(amp::amp_format_eff_bpw(eres.target_types.at(nm)) >= 4.0, "Major #8: blk.0..7 >= 4-bit at 3.3 bpw");
+        }
+    }
+
+    // Blocker #3: Hybrid GDN/SWA/MLA GGUF KV profile test (64 layers, 1:4 full_attention_interval -> 16 KV layers, NOT 64!)
+    {
+        struct gguf_context * gf_hyb = gguf_init_empty();
+        gguf_set_val_str(gf_hyb, "general.architecture", "qwen35");
+        gguf_set_val_u32(gf_hyb, "qwen35.block_count", 64u);
+        gguf_set_val_u32(gf_hyb, "qwen35.full_attention_interval", 4u);
+        gguf_set_val_u32(gf_hyb, "qwen35.attention.head_count_kv", 4u);
+        gguf_set_val_u32(gf_hyb, "qwen35.attention.key_length", 256u);
+        gguf_set_val_u32(gf_hyb, "qwen35.attention.value_length", 256u);
+        const auto kp = amp::amp_inspect_gguf_kv_profile(gf_hyb, 262144u);
+        gguf_free(gf_hyb);
+        AMP_CHECK(kp.n_layers_kv == 16u && kp.n_layers_recr == 48u, "Blocker #3: 1:4 hybrid yields 16 KV + 48 recurrent layers");
+        const double kv_gib = (double) kp.kv_cache_bytes / (1024.0 * 1024.0 * 1024.0);
+        AMP_CHECK(kv_gib > 4.2 && kv_gib < 5.2, "Blocker #3: 64L 1:4 hybrid 256K KV is ~4.7 GiB (not 18 GiB!)");
+
+        // Per-layer head_count_kv array + SWA test
+        struct gguf_context * gf_arr = gguf_init_empty();
+        gguf_set_val_str(gf_arr, "general.architecture", "gemma3");
+        gguf_set_val_u32(gf_arr, "gemma3.block_count", 4u);
+        const uint32_t hkv_a[4] = { 0u, 4u, 4u, 4u };
+        gguf_set_arr_data(gf_arr, "gemma3.attention.head_count_kv", GGUF_TYPE_UINT32, hkv_a, 4);
+        gguf_set_val_u32(gf_arr, "gemma3.attention.key_length", 128u);
+        gguf_set_val_u32(gf_arr, "gemma3.attention.sliding_window", 4096u);
+        gguf_set_val_u32(gf_arr, "gemma3.attention.sliding_window_pattern", 4u);
+        const auto kp_arr = amp::amp_inspect_gguf_kv_profile(gf_arr, 262144u);
+        gguf_free(gf_arr);
+        AMP_CHECK(kp_arr.n_layers_kv == 3u && kp_arr.n_layers_recr == 1u && kp_arr.n_layers_swa_kv == 2u && kp_arr.n_layers_full_kv == 1u,
+                  "Blocker #3: per-layer head_count_kv array + SWA pattern exact");
+    }
+
+    // Major #6: Infeasible --target-vram MUST fail loudly with shortfall message (never silently fall back)!
+    {
+        amp::AmpAllocOptions bad_v;
+        bad_v.vram_target_mib = 2048u; // 2 GB VRAM cannot fit 256K KV + model
+        bad_v.target_ctx      = 262144u;
+        bad_v.n_layers_total  = 16u;
+        bad_v.n_layers_kv     = 16u;
+        bad_v.n_head_kv       = 4u;
+        bad_v.head_dim        = 128u;
+        const auto bad_res = amp::amp_allocate_mixed_precision(tensors, nullptr, &probes, bad_v);
+        AMP_CHECK(!bad_res.ok && bad_res.error_msg.find("shortfall") != std::string::npos,
+                  "Major #6: infeasible --target-vram returns error with exact MiB shortfall");
+    }
+
     // Also verify VRAM target budgeting math (12 GB headed at 250K ctx)
     amp::AmpAllocOptions vopts;
     vopts.vram_target_mib = 12288u;
@@ -446,8 +546,7 @@ static void test_mckp_allocator_guardrails() {
     const uint64_t wb = amp::amp_compute_vram_weight_budget(vopts);
     AMP_CHECK(wb > 6ULL * 1024ULL * 1024ULL * 1024ULL && wb < 11ULL * 1024ULL * 1024ULL * 1024ULL,
               "12GB headed 250K VRAM weight budget reasonable");
-    printf("  [PASS] test_mckp_allocator_guardrails (eff=%.3f bpw, 12GB-250K budget=%.2f GiB)\n",
-           res.effective_bpw, (double) wb / (1024.0 * 1024.0 * 1024.0));
+    printf("  [PASS] test_mckp_allocator_guardrails (+ Blocker #3 hybrid KV, Major #6 infeasible, Major #8 blk.0..7)\n");
 }
 
 static void test_fold_invariance_on_gguf() {
@@ -782,16 +881,44 @@ static void test_quantize_e2e_cli(const std::string & self_exe, bool cpu_only) {
     gguf_free(gf);
     ggml_free(mctx);
 
+    // Blocker #5: User-supplied --work-dir containing a user sentinel file MUST NEVER be deleted!
+    const fs::path user_work = tmp_dir / "user_existing_dir";
+    fs::create_directories(user_work, ec);
+    const fs::path sentinel_file = user_work / "user_important.txt";
+    {
+        std::ofstream sf(sentinel_file);
+        sf << "do not delete me\n";
+    }
+    const fs::path log1 = tmp_dir / "run1.log";
+    const fs::path log2 = tmp_dir / "run2.log";
+    const fs::path log3 = tmp_dir / "run3.log";
+
+    auto read_all = [](const fs::path & p) -> std::string {
+        std::ifstream f(p);
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+
     // Run 1: full encode + keep checkpoint shards
     const std::string base_cmd = "\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\" -o \"" + out_gguf.string() +
+                                 "\" --work-dir \"" + user_work.string() +
                                  "\" --bpw 4.0 --no-cal --allow-unweighted --quality fast --smoke-tokens 0" +
                                  (cpu_only ? " --cpu-only -t 16" : "");
-    const int rc1 = std::system((base_cmd + " --keep-work").c_str());
+    const int rc1 = std::system((base_cmd + " --keep-work > \"" + log1.string() + "\" 2>&1").c_str());
     AMP_CHECK(rc1 == 0, "llama-amp-quantize Run 1 exited 0");
+    AMP_CHECK(fs::exists(sentinel_file), "Blocker #5: sentinel file intact after Run 1");
 
-    // Run 2: instant checkpoint resume + cleanup work dir
-    const int rc2 = std::system(base_cmd.c_str());
-    AMP_CHECK(rc2 == 0, "llama-amp-quantize Run 2 (resume) exited 0");
+    // Run 2: identical options -> instant checkpoint resume (keeping work for Run 3 mismatch check)
+    const int rc2 = std::system((base_cmd + " --keep-work > \"" + log2.string() + "\" 2>&1").c_str());
+    const std::string out2 = read_all(log2);
+    AMP_CHECK(rc2 == 0 && out2.find("resumed=10") != std::string::npos,
+              "Blocker #2: identical-config Run 2 resumes all 10 shards");
+
+    // Run 3: changed option (--no-fold) WITHOUT --keep-work -> MUST reject stale shards (resumed=0) AND preserve user_work sentinel!
+    const int rc3 = std::system((base_cmd + " --no-fold > \"" + log3.string() + "\" 2>&1").c_str());
+    const std::string out3 = read_all(log3);
+    AMP_CHECK(rc3 == 0 && out3.find("resumed=0") != std::string::npos,
+              "Blocker #2: changed-config Run 3 rejects stale shards and re-encodes");
+    AMP_CHECK(fs::exists(sentinel_file), "Blocker #5: user-supplied --work-dir sentinel file preserved after cleanup");
 
     // Inspect output GGUF metadata & tensor types!
     struct ggml_context * ggml_out = nullptr;

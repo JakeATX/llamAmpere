@@ -190,6 +190,10 @@ bool GraphInspector::is_admitted_weight_leaf(const ggml_tensor * t) const {
         // Even in unit tests, if a buffer IS attached and is explicitly non-WEIGHTS, reject it!
         return false;
     }
+    if (!allowed_weight_names_.empty() && !allowed_weight_names_.count(ns.name)) {
+        // Blocker #1: Reject any tensor not present in the input GGUF (e.g. moe_cache.* banks)!
+        return false;
+    }
     return true;
 }
 
@@ -291,13 +295,21 @@ AmpTopology GraphInspector::finalize() {
         matmul_sites_.push_back(std::move(site));
     }
 
+    // Count total MUL_MAT / MUL_MAT_ID sites per weight name across the entire graph (Blocker #4: looped/shared weights!).
+    std::unordered_map<std::string, size_t> weight_site_count;
+    for (const auto & site : matmul_sites_) {
+        weight_site_count[site.weight_name] += 1u;
+    }
+
     // 2. Fail-closed RMSNorm -> linear consumer discovery (PIS groups) & per-head norm discovery.
-    // CRITICAL (B5.2): Aggregate across ALL uses of every norm weight tensor (looped / weight-shared models!).
-    // If ANY consumer site of a norm weight fails the all-linear check, BLACKLIST that norm weight completely!
+    // CRITICAL (B5.2 + Blocker #4): Aggregate across ALL uses of every norm weight AND every consumer weight!
+    // If ANY consumer site of a norm weight fails the all-linear check, or ANY consumer weight is also used
+    // at a site not fed by this norm, fail closed!
     struct NormAgg {
-        int64_t                  norm_K = 0;
-        bool                     blacklisted = false;
-        std::vector<std::string> linear_consumers;
+        int64_t                                             norm_K = 0;
+        bool                                                blacklisted = false;
+        std::vector<std::string>                            linear_consumers;
+        std::unordered_map<std::string, std::unordered_set<const ggml_tensor *>> consumer_mm_nodes;
     };
     std::unordered_map<std::string, NormAgg> norm_aggs;
     std::vector<std::string> norm_order;
@@ -363,7 +375,7 @@ AmpTopology GraphInspector::finalize() {
         // Traverse ALL downstream uses of this MUL node across all GGML_MAX_SRC edges;
         // EVERY leaf consumer MUST be src1 of a MUL_MAT or MUL_MAT_ID (never src0/src2/src3+, never ADD/MUL/etc.).
         bool all_linear = true;
-        std::vector<std::string> site_consumers;
+        std::vector<std::pair<std::string, const ggml_tensor *>> site_consumers;
         std::unordered_set<const ggml_tensor *> visited;
         std::vector<const ggml_tensor *> stack;
         stack.push_back(ns.ptr);
@@ -385,10 +397,12 @@ AmpTopology GraphInspector::finalize() {
 
                 if (is_passthrough_op(cns.op)) {
                     // For PIS/head-norm folding, allow contiguous reshape/view down to linear consumers
-                    // ONLY when no byte slicing/sub-range drops channels (view_offs == 0 && nelements match!).
+                    // ONLY when offset == 0, element count matches, and strides are strictly contiguous (no restride!).
                     const int64_t cur_ne  = cur->ne[0] * cur->ne[1] * cur->ne[2] * cur->ne[3];
                     const int64_t ch_ne   = cns.ne[0] * cns.ne[1] * cns.ne[2] * cns.ne[3];
-                    if (cns.view_offs != 0 || cur_ne != ch_ne) {
+                    const bool view_ok = (cns.op != GGML_OP_VIEW) || is_shape_preserving_passthrough(cns, cur) ||
+                                         (cns.view_offs == 0 && ggml_is_contiguous(child));
+                    if (cns.view_offs != 0 || cur_ne != ch_ne || !view_ok) {
                         all_linear = false;
                         break;
                     }
@@ -402,7 +416,7 @@ AmpTopology GraphInspector::finalize() {
                     if (bad_slot) { all_linear = false; break; }
                     auto wit = mm_node_to_weight.find(child);
                     if (wit == mm_node_to_weight.end()) { all_linear = false; break; }
-                    site_consumers.push_back(wit->second);
+                    site_consumers.emplace_back(wit->second, child);
                 } else {
                     all_linear = false;
                     break;
@@ -415,7 +429,10 @@ AmpTopology GraphInspector::finalize() {
             agg.blacklisted = true;
             continue;
         }
-        agg.linear_consumers.insert(agg.linear_consumers.end(), site_consumers.begin(), site_consumers.end());
+        for (const auto & sc : site_consumers) {
+            agg.linear_consumers.push_back(sc.first);
+            agg.consumer_mm_nodes[sc.first].insert(sc.second);
+        }
     }
 
     std::unordered_set<std::string> claimed_pis_consumers;
@@ -429,14 +446,17 @@ AmpTopology GraphInspector::finalize() {
         agg.linear_consumers.erase(std::unique(agg.linear_consumers.begin(), agg.linear_consumers.end()),
                                    agg.linear_consumers.end());
 
-        // Case A: Full-dim RMSNorm -> consumer linears (all K == norm_K, no tied embedding!).
-        bool exact_k_match = true;
-        bool any_claimed   = false;
-        bool any_embed     = false;
+        // Case A: Full-dim RMSNorm -> consumer linears (all K == norm_K, no tied embedding,
+        // AND every MUL_MAT site of every consumer weight must be fed by THIS norm!).
+        bool exact_k_match       = true;
+        bool any_claimed         = false;
+        bool any_embed           = false;
+        bool all_sites_accounted = true;
         for (const auto & cn : agg.linear_consumers) {
             const auto * wt = live_weights_.at(cn);
             if (wt->ne[0] != agg.norm_K) exact_k_match = false;
             if (claimed_pis_consumers.count(cn)) any_claimed = true;
+            if (agg.consumer_mm_nodes[cn].size() != weight_site_count[cn]) all_sites_accounted = false;
             if (amp_classify_tensor_role(cn, wt->ne[0], wt->ne[1], wt->ne[2]) & AMP_ROLE_EMBED) any_embed = true;
             auto wcons = consumers.find(wt);
             if (wcons != consumers.end()) {
@@ -448,7 +468,7 @@ AmpTopology GraphInspector::finalize() {
                 }
             }
         }
-        if (exact_k_match && !any_claimed && !any_embed) {
+        if (exact_k_match && !any_claimed && !any_embed && all_sites_accounted) {
             AmpPisGroup pg;
             pg.norm_name      = norm_name;
             pg.consumer_names = agg.linear_consumers;
@@ -459,7 +479,7 @@ AmpTopology GraphInspector::finalize() {
         }
 
         // Case B: Per-head norm (e.g. GDN ssm_norm [head_dim] -> single ssm_out [n_heads * head_dim, M])
-        if (agg.linear_consumers.size() == 1 && !any_embed && !seen_head_norms.count(norm_name)) {
+        if (agg.linear_consumers.size() == 1 && !any_embed && all_sites_accounted && !seen_head_norms.count(norm_name)) {
             const auto * wt = live_weights_.at(agg.linear_consumers[0]);
             if (agg.norm_K >= 32 && wt->ne[0] > agg.norm_K && (wt->ne[0] % agg.norm_K) == 0) {
                 AmpHeadNormFold hf;
@@ -525,7 +545,22 @@ AmpTopology GraphInspector::finalize() {
         return trace_linear_producer(cns.src[0], dummy, nullptr);
     };
 
-    std::set<std::string> seen_swiglu_downs;
+    // Blocker #4: Aggregate SwiGLU foldability per weight across ALL graph sites (ANDing foldability!).
+    // A (gate, up, down) triplet is algebraically foldable ONLY IF every MUL_MAT site of `down` AND `up`
+    // in the entire graph participates exclusively in the same clean triplet with zero bias/LoRA/escape branches!
+    struct SwiGluAgg {
+        std::string                             gate_name;
+        std::string                             up_name;
+        std::string                             down_name;
+        bool                                    non_foldable = false;
+        uint8_t                                 is_moe_3d    = 0u;
+        std::unordered_set<const ggml_tensor *> down_nodes;
+        std::unordered_set<const ggml_tensor *> up_nodes;
+    };
+    std::unordered_map<std::string, SwiGluAgg> sw_aggs;
+    std::vector<std::string>                   sw_order;
+    std::unordered_map<std::string, std::string> up_owner_down;
+
     for (const auto & site : matmul_sites_) {
         const ggml_tensor * down_mm = site.node_ptr;
         auto dit = node_idx_.find(down_mm);
@@ -588,15 +623,51 @@ AmpTopology GraphInspector::finalize() {
         if (wg->ne[1] != wu->ne[1] || wu->ne[1] != wd->ne[0]) continue;
         if (wg->ne[2] != wu->ne[2] || wu->ne[2] != wd->ne[2]) continue;
 
-        if (seen_swiglu_downs.insert(site.weight_name).second) {
-            AmpSwiGluTriplet trip;
-            trip.gate_name   = git->second;
-            trip.up_name     = uit->second;
-            trip.down_name   = site.weight_name;
-            trip.up_has_bias = up_non_foldable ? 1u : 0u;
-            trip.is_moe_3d   = (site.is_moe_id && wd->ne[2] > 1) ? 1u : 0u;
-            topo.swiglu_triplets.push_back(std::move(trip));
+        auto sit = sw_aggs.find(site.weight_name);
+        if (sit == sw_aggs.end()) {
+            SwiGluAgg agg;
+            agg.gate_name    = git->second;
+            agg.up_name      = uit->second;
+            agg.down_name    = site.weight_name;
+            agg.non_foldable = up_non_foldable;
+            agg.is_moe_3d    = (site.is_moe_id && wd->ne[2] > 1) ? 1u : 0u;
+            agg.down_nodes.insert(down_mm);
+            agg.up_nodes.insert(up_mm);
+            sw_order.push_back(site.weight_name);
+            sw_aggs.emplace(site.weight_name, std::move(agg));
+        } else {
+            auto & agg = sit->second;
+            if (agg.gate_name != git->second || agg.up_name != uit->second) {
+                agg.non_foldable = true;
+            }
+            agg.non_foldable = agg.non_foldable || up_non_foldable;
+            agg.down_nodes.insert(down_mm);
+            agg.up_nodes.insert(up_mm);
         }
+
+        auto oit = up_owner_down.find(uit->second);
+        if (oit == up_owner_down.end()) {
+            up_owner_down[uit->second] = site.weight_name;
+        } else if (oit->second != site.weight_name) {
+            sw_aggs[oit->second].non_foldable = true;
+            sw_aggs[site.weight_name].non_foldable = true;
+        }
+    }
+
+    for (const std::string & dn : sw_order) {
+        auto & agg = sw_aggs[dn];
+        const bool all_down_sites_match = (agg.down_nodes.size() == weight_site_count[dn]);
+        const bool all_up_sites_match   = (agg.up_nodes.size() == weight_site_count[agg.up_name]);
+        if (!all_down_sites_match || !all_up_sites_match) {
+            agg.non_foldable = true;
+        }
+        AmpSwiGluTriplet trip;
+        trip.gate_name   = agg.gate_name;
+        trip.up_name     = agg.up_name;
+        trip.down_name   = agg.down_name;
+        trip.up_has_bias = agg.non_foldable ? 1u : 0u;
+        trip.is_moe_3d   = agg.is_moe_3d;
+        topo.swiglu_triplets.push_back(std::move(trip));
     }
 
     return topo;

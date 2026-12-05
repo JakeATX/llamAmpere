@@ -2,6 +2,7 @@
 
 #include "amp_cal_format.h"
 #include "ggml.h"
+#include "gguf.h"
 
 #include <cstdint>
 #include <string>
@@ -20,6 +21,19 @@ struct AmpAllocTensorInfo {
     bool        is_linear  = false; // True if executed in MUL_MAT / MUL_MAT_ID (or eligible 2D/3D weight)
 };
 
+struct AmpKvCacheProfile {
+    uint32_t n_layers_total   = 0;
+    uint32_t n_layers_kv      = 0; // Attention layers holding KV cache (full + SWA)
+    uint32_t n_layers_full_kv = 0;
+    uint32_t n_layers_swa_kv  = 0;
+    uint32_t n_layers_recr    = 0; // Recurrent (GDN / SSM / Mamba) layers (fixed tiny state)
+    uint32_t n_head_kv_rep    = 0;
+    uint32_t key_dim          = 128;
+    uint32_t val_dim          = 128;
+    uint32_t kv_lora_rank     = 0;
+    uint64_t kv_cache_bytes   = 0; // Exact SJ-KVaRN 4/4 KV + recurrent state bytes at target_ctx
+};
+
 struct AmpAllocOptions {
     double      target_bpw         = 4.0;  // Used when target_total_bytes == 0
     uint64_t    target_total_bytes = 0;    // Exact GGUF payload budget (set directly or via --target-vram)
@@ -28,7 +42,7 @@ struct AmpAllocOptions {
     bool        headed             = true; // Small cards: headed (-1024 MiB) vs headless (-500 MiB)
     bool        embd_q8            = true; // Default Q8_0 for token_embd.weight (never slab16!)
     bool        pair_swiglu        = true; // Enforce ffn_gate == ffn_up bit-width (guardrail)
-    bool        protect_early      = true; // Enforce >= 4-bit on layers 0..min(7, n_layers/8) when bpw >= 3.5
+    bool        protect_early      = true; // Enforce >= 4-bit on layers 0..min(7, n_layers-1) when bpw >= 3.2
     bool        protect_head       = true; // Enforce >= 5-bit on output.weight & MTP head (guardrail)
     bool        allow_aif25        = true; // Allow 2.56 bpw AIF25_V3 on low-budget (<3.5 bpw) allocations
     double      power_law_alpha    = 1.74; // KLD(b) ~ S * 2^(-alpha * b)
@@ -36,6 +50,7 @@ struct AmpAllocOptions {
     uint32_t    n_layers_kv        = 0;    // Attention layers holding KV cache (for VRAM budgeting)
     uint32_t    n_head_kv          = 0;
     uint32_t    head_dim           = 128;
+    uint64_t    kv_cache_bytes_exact = 0;  // >0: exact per-layer hybrid/SWA/MLA KV cache bytes from GGUF metadata
 };
 
 struct AmpAllocResult {
@@ -60,8 +75,15 @@ double amp_format_eff_bpw(ggml_type type);
 // Resolve requested format to the fastest hardware-compatible sm_86 type for dims (K, M, E).
 ggml_type amp_resolve_compatible_type(ggml_type req, int64_t K, int64_t M, int64_t E, ggml_type src_type);
 
+// Inspect GGUF metadata for exact hybrid/GDN, per-layer head_count_kv, SWA, and MLA KV cache footprint.
+AmpKvCacheProfile amp_inspect_gguf_kv_profile(struct gguf_context * gf, uint32_t target_ctx);
+
 // Compute safe usable model weight byte budget for a consumer GPU VRAM size + SJ-KVaRN 4/4 KV cache at target_ctx.
-uint64_t amp_compute_vram_weight_budget(const AmpAllocOptions & opts);
+// Returns 0 if KV + compute margin already exceed usable VRAM (never silently falls back!).
+uint64_t amp_compute_vram_weight_budget(
+        const AmpAllocOptions & opts,
+        uint64_t * out_usable_bytes = nullptr,
+        uint64_t * out_kv_and_margin_bytes = nullptr);
 
 // Solve mixed-precision bit allocation via Lagrangian lower-convex-hull + discrete repair with all guardrails.
 AmpAllocResult amp_allocate_mixed_precision(
