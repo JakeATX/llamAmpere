@@ -5,6 +5,7 @@
 #include "../ggml-sjkvarn.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -334,6 +335,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
             (q4_heads16 && Q->ne[2] == 16 && K->ne[2] == 2);
     if ((cc != 800 && cc != 860) || !ampere_mma_available(cc) || max_bias != 0.0f || dst->src[5] == nullptr || dst->src[6] == nullptr ||
             ggml_flash_attn_ext_get_lse(dst) != nullptr ||
+            ggml_flash_attn_ext_get_lsa_block(dst) != 0 || ggml_flash_attn_ext_get_lsa_vk(dst) ||
             ggml_get_op_params_i32(dst, 5) != ((4 << 8) | 4) || ggml_get_op_params_i32(dst, 7) != GGML_TYPE_F32 ||
             ggml_cuda_fattn_sj_kvarn_rot(dst) || Q->type != GGML_TYPE_F32 || Q->ne[0] != 256 || Q->nb[0] != sizeof(float) ||
             Q->ne[1] < 1 || Q->ne[1] > 5 || !heads_ok || Q->ne[3] != 1 ||
@@ -350,9 +352,8 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
         return false;
     }
     if (q4_heads16 && Q->ne[2] == 16) {
-        static bool logged_q4 = false;
-        if (!logged_q4) {
-            logged_q4 = true;
+        static std::atomic<bool> logged_q4{false};
+        if (!logged_q4.exchange(true)) {
             GGML_LOG_INFO("[Q4_SJKVARN_COMPACT] engaged (n_q=%lld, hq=%lld, hkv=%lld, pos=%lld, bound=%lld, cap=%d)\n",
                 (long long) Q->ne[1], (long long) Q->ne[2], (long long) K->ne[2],
                 (long long) positions, (long long) bound, capacity);
