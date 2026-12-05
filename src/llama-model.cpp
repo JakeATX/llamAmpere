@@ -2938,49 +2938,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         const size_t bytes = ggml_nbytes(per_layer_tok_embd);
         const size_t avail = llama_moe_arena::available_memory();
         const size_t floor = llama_moe_arena::ram_headroom();
-        size_t host_bytes = 0;
-#ifdef __linux__
-        if (!off && !force) {
-            // Anonymous host allocations are already accounted for in available RAM.
-            for (const auto & [name, t] : tensors_by_name) {
-                if (t == per_layer_tok_embd || !t->data || !t->buffer || t->view_src || !ggml_backend_buffer_is_host(t->buffer)) {
-                    continue;
-                }
-                const uintptr_t data = (uintptr_t) t->data;
-                for (const auto & mapping : ml.mappings) {
-                    const uintptr_t base = (uintptr_t) mapping->addr();
-                    if (data >= base && data - base < mapping->size()) {
-                        host_bytes += std::min(ggml_nbytes(t), SIZE_MAX - host_bytes);
-                        break;
-                    }
-                }
-            }
-        }
-#endif
-        const bool fits = avail > 1 && avail > floor && bytes <= avail - floor && host_bytes <= avail - floor - bytes;
+        const bool fits = avail > 1 && avail > floor && bytes <= avail - floor;
         if (off) {
             LLAMA_LOG_INFO("%s: [PLERAM] n-gram table read on demand (LLAMA_PLE_RESIDENT=0)\n", __func__);
         } else if (!fits && !force) {
             LLAMA_LOG_WARN("%s: [PLERAM] n-gram table %zu MiB read on demand from the file: %zu MiB RAM available, "
-                    "%zu MiB of other host weights, %zu MiB kept free (LLAMA_PLE_RESIDENT=1 forces it into RAM)\n",
-                    __func__, bytes >> 20, avail >> 20, host_bytes >> 20, floor >> 20);
-        } else {
-            int fd = -1;
-            size_t file_offset = 0;
-#ifdef __linux__
-            if (const auto * weight = ml.get_weight(per_layer_tok_embd->name);
-                    weight && weight->idx < ml.mappings.size() && ml.mappings[weight->idx] &&
-                    per_layer_tok_embd->data == (const char *) ml.mappings[weight->idx]->addr() + weight->offs &&
-                    bytes == ggml_nbytes(weight->tensor)) {
-                fd = ml.files[weight->idx]->file_id();
-                file_offset = weight->offs;
-            }
-#endif
-            if (llama_ple_make_resident(per_layer_tok_embd, fd, file_offset)) {
-                can_prefetch.erase(per_layer_tok_embd); // resident: page read-ahead has nothing to do
-                LLAMA_LOG_INFO("%s: [PLERAM] n-gram table '%s' %zu MiB resident in host RAM (not VRAM, no disk reads; "
-                        "LLAMA_PLE_RESIDENT=0 = on-demand reads)\n", __func__, per_layer_tok_embd->name, bytes >> 20);
-            }
+                    "%zu MiB kept free (LLAMA_PLE_RESIDENT=1 forces it into RAM)\n",
+                    __func__, bytes >> 20, avail >> 20, floor >> 20);
+        } else if (llama_ple_make_resident(per_layer_tok_embd)) {
+            can_prefetch.erase(per_layer_tok_embd); // resident: page read-ahead has nothing to do
+            LLAMA_LOG_INFO("%s: [PLERAM] n-gram table '%s' %zu MiB resident in host RAM (not VRAM, no disk reads; "
+                    "LLAMA_PLE_RESIDENT=0 = on-demand reads)\n", __func__, per_layer_tok_embd->name, bytes >> 20);
         }
     }
 
