@@ -1,0 +1,60 @@
+name: CI (amp-quant, windows CUDA 12.4)
+
+on:
+  push:
+    branches:
+      - 'ci/rc-native-encoder-20261205-cuda3'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-cuda-amp-quant:
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@v6
+
+      - name: Install CUDA Toolkit 12.4
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: '12.4'
+          cuda_arch: x64
+
+      - name: Install Ninja
+        run: choco install ninja
+
+      - name: Build amp-quant tools with MSVC + CUDA 12.4 sm_86
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON ^
+            -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_OPENMP=ON ^
+            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_CUDA_FA=ON -DGGML_CUDA_GRAPHS=ON ^
+            -DGGML_CUDA_NCCL=OFF -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
+            -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=ON ^
+            -DCMAKE_CUDA_FLAGS=--diag-suppress=177,221 || exit /b 1
+          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% ^
+            --target ggml-cpu llama-amp-cal llama-amp-quantize test-amp-quant || exit /b 1
+
+      - name: Verify CUDA-built binaries and run test-amp-quant (--cpu-only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = (Resolve-Path "build\bin").Path
+          $env:PATH = "$bin;$env:CUDA_PATH\bin;$env:PATH"
+          Get-ChildItem $bin -Include *.exe,*.dll -Recurse | Select-Object Name, Length | Format-Table -AutoSize
+          foreach ($exe in "llama-amp-cal.exe", "llama-amp-quantize.exe", "test-amp-quant.exe") {
+            if (-not (Test-Path "$bin\$exe")) { throw "Missing $exe" }
+          }
+          $calHelp = & "$bin\llama-amp-cal.exe" --help
+          if ($LASTEXITCODE -ne 0) { throw "llama-amp-cal --help failed: $LASTEXITCODE" }
+          $calHelp | Select-Object -First 8
+          $qHelp = & "$bin\llama-amp-quantize.exe" --help
+          if ($LASTEXITCODE -ne 0) { throw "llama-amp-quantize --help failed: $LASTEXITCODE" }
+          $qHelp | Select-Object -First 8
+          & "$bin\test-amp-quant.exe" --cpu-only
+          if ($LASTEXITCODE -ne 0) { throw "test-amp-quant --cpu-only failed: $LASTEXITCODE" }
