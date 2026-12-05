@@ -1821,12 +1821,20 @@ struct ggml_backend_cuda_context {
         int64_t             ne10_padded = 0;     // layout keys
         bool                swizzle_iq4 = false;
         uint64_t            last_use = 0;        // LRU order
+        bool                side_readable = false;  // [Q8PROD] written before side-stream fork event; safe for read-only lookup on stream 1
+        bool                side_pinned = false;    // [Q8PROD] pinned against eviction until side-stream join completes
+        bool                from_q8prod = false;    // [Q8PROD] populated by a producer kernel
+        bool                q8prod_counted = false; // [Q8PROD] already counted in q8prod_eval_hits this eval
     };
 
     struct {
         q8_cache_entry entries[2];
         uint64_t       tick = 0;
         std::vector<retired_buf> retired;        // outgrown buffers, freed at teardown (captured graphs may still use them)
+        int            q8prod_eval_wired = 0;    // [Q8PROD] producers wired in this graph eval
+        int            q8prod_eval_hits  = 0;    // [Q8PROD] producer q8_1 entries consumed in this graph eval
+        int64_t        q8prod_eval_T     = 0;    // [Q8PROD] batch width observed in this graph eval
+        bool           q8prod_logged     = false; // [Q8PROD] engage line logged once per context
     } q8_cache;
 
     // fork: one-shot MMQ activation handoff from a producer to its next graph node.

@@ -20,6 +20,9 @@ char * ggml_cuda_q8_cache_lookup(ggml_backend_cuda_context & ctx, const ggml_ten
                                  size_t q8_bytes, int64_t ne10_padded);
 // [Q4P_SIDE] release the per-context Stream-1 q8_1 cache on context teardown
 void   ggml_cuda_q8_cache_side_free(const ggml_backend_cuda_context * ctx);
+// [Q8PROD] producer claim: populates q8_cache with producer metadata and optional side-stream read/pin flags
+char * ggml_cuda_q8_cache_claim_prod(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type_src0,
+                                     size_t q8_bytes, int64_t ne10_padded, bool side_readable, bool side_pinned);
 
 // [PARW] IQ4_XS x f32 at 9..32 columns (multi-slot speculative verify) on the int8 tensor-core path; returns false
 // (caller keeps MMQ) when the shape, layout, device or GGML_CUDA_IQ4XS_WIDE=0 rules it out.
