@@ -351,6 +351,52 @@ static void test_copy_default_off(void) {
     assert(common_speculative_copy_params::resolve_tail(-1, true, "8bad") == 0);
 }
 
+static void test_copy_first_bigram_index(void) {
+    std::mt19937 rng(4242);
+    for (const bool src_all : {false, true}) {
+        for (const int32_t first_min : {2, 3, 5, 8}) {
+            for (const int32_t scan_max : {0, 25}) {
+                common_speculative_copy_params cp;
+                cp.first         = 6;
+                cp.first_min     = first_min;
+                cp.first_src_all = src_all;
+                cp.scan_max      = scan_max;
+
+                common_speculative_copy_first_index idx;
+                toks h;
+                const int32_t n_src = 40;
+                for (int step = 0; step < 300; ++step) {
+                    if (step == 0) {
+                        h.resize(n_src);
+                        for (auto & t : h) { t = (llama_token) (rng() % 5); }
+                    } else if (step == 150) {
+                        // simulate context shift (history shrinks)
+                        h.erase(h.begin(), h.begin() + 30);
+                    } else if (step == 200 && h.size() > 10) {
+                        // simulate in-place prefix mutation without shrinking
+                        h[0] ^= 7;
+                    } else {
+                        h.push_back((llama_token) (rng() % 5));
+                        if (step % 17 == 0 && h.size() > 20) {
+                            // plant a repeat from either prompt or reply
+                            const size_t pos = rng() % (h.size() - 10);
+                            for (int k = 0; k < first_min; ++k) {
+                                h.push_back(h[pos + k]);
+                            }
+                        }
+                    }
+                    const llama_token id_last = (llama_token) (rng() % 5);
+                    const auto got = common_speculative_copy_first_propose(
+                            cp, h.data(), (int32_t) h.size(), id_last, 4, n_src, &idx);
+                    const auto ref = common_speculative_copy_first_propose(
+                            cp, h.data(), (int32_t) h.size(), id_last, 4, n_src, nullptr);
+                    assert(got == ref);
+                }
+            }
+        }
+    }
+}
+
 int main(void) {
     test_copy_default_off();
     test_keep_base_rule();
@@ -361,6 +407,7 @@ int main(void) {
     test_trigger();
     test_cooldown();
     test_rollback_depth();
+    test_copy_first_bigram_index();
     printf("test-speculative-copy: all tests OK\n");
     return 0;
 }

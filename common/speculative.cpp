@@ -5434,7 +5434,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     if (!repair_hidden.empty()) {
                         repair_qwen_chain(seq_one, dp, qwen_cpu_sampler, std::move(repair_hidden), conf_kept, s_k);
                     }
-                    if (pipestop_round && (int) result.size() < n_chain) {
+                    if ((int) result.size() < n_chain) {
                         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_one, dp.pos0 + (llama_pos) result.size(), -1);
                     }
                     if ((chain_st.rounds & 1023) == 0) {
@@ -7653,7 +7653,13 @@ common_params common_base_params_to_speculative(const common_params & params) {
         // fork: resolve the ordered shortlist against the loaded tokenizer, keeping explicit map and hot values.
         if (!(params.speculative.user_set & (COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP | COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_HOT)) &&
                 params_spec.vocab_map == "auto" && params_spec.vocab_hot == 0) {
-            result.speculative.draft.vocab_map = "auto:rm24h";
+            const char * q4_v32k = std::getenv("LLAMA_Q4_V32K_HOT");
+            if (spec_mtp && q4_v32k != nullptr && std::atoi(q4_v32k) != 0) {
+                result.speculative.draft.vocab_map = "auto:32768";
+                result.speculative.draft.vocab_hot = 2048;
+            } else {
+                result.speculative.draft.vocab_map = "auto:rm24h";
+            }
         }
         // the drafter keeps the trunk's SJ-KVaRN regions instead of the tq5_0/turbo4 default above
         result.cache_type_k = params.sj_kvarn_staging_type;
