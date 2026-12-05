@@ -402,8 +402,30 @@ static void test_graph_inspector_dag() {
         ggml_free(c2);
     }
 
+    // 13. Deep looped-graph stress test (20,000-node chain -> verifies iterative observe_node never overflows stack!).
+    {
+        constexpr int kDepth = 20000;
+        struct ggml_init_params p3 = { 64u * 1024u * 1024u, nullptr, /*no_alloc=*/true };
+        struct ggml_context * c3 = ggml_init(p3);
+        ggml_tensor * w_deep = ggml_new_tensor_2d(c3, GGML_TYPE_F32, 16, 16);
+        ggml_set_name(w_deep, "blk.0.deep_w.weight");
+        ggml_tensor * cur = ggml_new_tensor_2d(c3, GGML_TYPE_F32, 16, 4);
+        cur = ggml_mul_mat(c3, w_deep, cur);
+        for (int i = 0; i < kDepth; ++i) {
+            cur = ggml_scale(c3, cur, 1.0f);
+        }
+        amp::GraphInspector gi_deep;
+        gi_deep.reset(/*require_weights_buffer=*/false);
+        // Observe the tail node directly so DFS must traverse all 20,000+ edges without recursion.
+        gi_deep.observe_node(cur);
+        const amp::AmpTopology topo_deep = gi_deep.finalize();
+        AMP_CHECK(topo_deep.tensors.size() == 1 && topo_deep.tensors[0].name == "blk.0.deep_w.weight",
+                  "20,000-node deep graph observed iteratively without stack overflow");
+        ggml_free(c3);
+    }
+
     ggml_free(ctx);
-    printf("  [PASS] test_graph_inspector_dag (+ B1/B5 guards)\n");
+    printf("  [PASS] test_graph_inspector_dag (+ B1/B5 guards + 20k deep chain)\n");
 }
 
 static void test_mckp_allocator_guardrails() {

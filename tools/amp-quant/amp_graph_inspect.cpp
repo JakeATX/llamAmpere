@@ -69,45 +69,74 @@ void GraphInspector::reset(bool require_weights_buffer) {
     matmul_sites_.clear();
 }
 
-void GraphInspector::observe_node(const ggml_tensor * t) {
-    if (!t) return;
-    if (node_idx_.count(t)) return;
+void GraphInspector::observe_node(const ggml_tensor * root) {
+    if (!root || node_idx_.count(root)) return;
 
-    NodeSnap ns;
-    ns.ptr       = t;
-    ns.op        = t->op;
-    ns.type      = t->type;
-    ns.view_src  = t->view_src;
-    ns.view_offs = t->view_offs;
-    ns.name      = canonical_tensor_name(t->name);
-    ns.has_buffer     = (t->buffer != nullptr);
-    ns.is_weights_buf = (t->buffer != nullptr &&
-                         ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-    for (int d = 0; d < 4; ++d) {
-        ns.ne[d] = t->ne[d];
-        ns.nb[d] = t->nb[d];
-    }
-    for (int k = 0; k < GGML_MAX_SRC; ++k) {
-        ns.src[k] = t->src[k];
-    }
-    if (t->op == GGML_OP_UNARY) {
-        ns.op_sub = (int32_t) ggml_get_unary_op(t);
-    } else if (t->op == GGML_OP_GLU) {
-        ns.op_sub = (int32_t) ggml_get_glu_op(t);
-    }
+    // Iterative post-order DFS on a heap stack so deep/looped graphs (9,000+ nodes,
+    // or Windows' 1 MB default thread stack) can never overflow the OS call stack.
+    struct Frame {
+        const ggml_tensor * t;
+        bool                expanded;
+    };
+    std::vector<Frame> stack;
+    stack.reserve(256);
+    std::unordered_set<const ggml_tensor *> in_path;
+    stack.push_back({ root, false });
 
-    // Snapshot ALL GGML_MAX_SRC (12) inputs and view_src so no edge is ever missed!
-    for (int k = 0; k < GGML_MAX_SRC; ++k) {
-        if (t->src[k] && !node_idx_.count(t->src[k])) {
-            observe_node(t->src[k]);
+    while (!stack.empty()) {
+        Frame & top = stack.back();
+        const ggml_tensor * cur = top.t;
+
+        if (!top.expanded) {
+            if (node_idx_.count(cur) || in_path.count(cur)) {
+                stack.pop_back();
+                continue;
+            }
+            top.expanded = true;
+            in_path.insert(cur);
+            // Push children in reverse order so src[0]..src[GGML_MAX_SRC-1], then view_src are visited first.
+            if (cur->view_src && !node_idx_.count(cur->view_src) && !in_path.count(cur->view_src)) {
+                stack.push_back({ cur->view_src, false });
+            }
+            for (int k = GGML_MAX_SRC - 1; k >= 0; --k) {
+                const ggml_tensor * child = cur->src[k];
+                if (child && !node_idx_.count(child) && !in_path.count(child)) {
+                    stack.push_back({ child, false });
+                }
+            }
+            continue;
         }
-    }
-    if (t->view_src && !node_idx_.count(t->view_src)) {
-        observe_node(t->view_src);
-    }
 
-    node_idx_[t] = nodes_.size();
-    nodes_.push_back(std::move(ns));
+        stack.pop_back();
+        in_path.erase(cur);
+        if (node_idx_.count(cur)) continue;
+
+        NodeSnap ns;
+        ns.ptr       = cur;
+        ns.op        = cur->op;
+        ns.type      = cur->type;
+        ns.view_src  = cur->view_src;
+        ns.view_offs = cur->view_offs;
+        ns.name      = canonical_tensor_name(cur->name);
+        ns.has_buffer     = (cur->buffer != nullptr);
+        ns.is_weights_buf = (cur->buffer != nullptr &&
+                             ggml_backend_buffer_get_usage(cur->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (int d = 0; d < 4; ++d) {
+            ns.ne[d] = cur->ne[d];
+            ns.nb[d] = cur->nb[d];
+        }
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            ns.src[k] = cur->src[k];
+        }
+        if (cur->op == GGML_OP_UNARY) {
+            ns.op_sub = (int32_t) ggml_get_unary_op(cur);
+        } else if (cur->op == GGML_OP_GLU) {
+            ns.op_sub = (int32_t) ggml_get_glu_op(cur);
+        }
+
+        node_idx_[cur] = nodes_.size();
+        nodes_.push_back(std::move(ns));
+    }
 }
 
 void GraphInspector::inspect_cgraph(const ggml_cgraph * gf) {
@@ -254,21 +283,21 @@ AmpTopology GraphInspector::finalize() {
         const int64_t n_exp = is_moe ? std::max<int64_t>(1, w->ne[2]) : 1;
         const ggml_tensor * act = unwrap_passthrough(ns.src[1]);
 
-        GroupKey gk{ act, is_moe, w->ne[0], n_exp };
-        uint32_t gid = UINT32_MAX;
-        auto git = group_map.find(gk);
-        if (git == group_map.end()) {
-            gid = next_group_id++;
-            group_map[gk] = gid;
-        } else {
-            gid = git->second;
-        }
-
         mm_node_to_weight[ns.ptr] = wname;
         live_weights_[wname]      = w;
 
         auto tit = tensor_rec_idx.find(wname);
+        uint32_t gid = UINT32_MAX;
         if (tit == tensor_rec_idx.end()) {
+            GroupKey gk{ act, is_moe, w->ne[0], n_exp };
+            auto git = group_map.find(gk);
+            if (git == group_map.end()) {
+                gid = next_group_id++;
+                group_map[gk] = gid;
+            } else {
+                gid = git->second;
+            }
+
             AmpTensorRecord rec;
             rec.name          = wname;
             rec.ne[0]         = w->ne[0];
@@ -283,6 +312,8 @@ AmpTopology GraphInspector::finalize() {
             tensor_rec_idx[wname]   = topo.tensors.size();
             weight_to_group_[wname] = gid;
             topo.tensors.push_back(std::move(rec));
+        } else {
+            gid = weight_to_group_[wname];
         }
 
         MatMulSite site;
@@ -291,7 +322,7 @@ AmpTopology GraphInspector::finalize() {
         site.act_canonical = act;
         site.weight_name   = wname;
         site.is_moe_id     = is_moe;
-        site.hess_group_id = weight_to_group_[wname];
+        site.hess_group_id = gid;
         matmul_sites_.push_back(std::move(site));
     }
 
