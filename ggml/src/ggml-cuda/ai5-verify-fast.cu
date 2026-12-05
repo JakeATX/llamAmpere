@@ -32,6 +32,11 @@ static bool ai5vf_group_enabled() {
     return on;
 }
 
+static bool ai5vf_w2_enabled() {
+    static const bool on = ai5vf_env_int("GGML_CUDA_AI5_VERIFY_W2", 0) != 0;
+    return on;
+}
+
 } // namespace
 
 bool ggml_cuda_ai5_verify_fast_enabled() {
@@ -214,7 +219,7 @@ constexpr __host__ __device__ int verify_smem_bytes() {
 // KERNEL 1: AIT5_U Dense IMMA.16832.S8 Verify Kernel (T = 1..8, L2::evict_first, optional SPLIT_K=2)
 // =================================================================================================
 template <int XSH, int WARPS, bool SPLIT_K>
-static __global__ void __launch_bounds__(WARPS * 32, (WARPS == 3) ? 8 : 6)
+static __global__ void __launch_bounds__(WARPS * 32, (WARPS == 2) ? 12 : ((WARPS == 3) ? 8 : 6))
 k_ai5_verify_imma(
         const uint8_t * __restrict__ W,
         const int8_t  * __restrict__ Xq,
@@ -695,7 +700,12 @@ bool ggml_cuda_ai5_verify_fast_try(
         g_ai5vf_fires[1].fetch_add(1, std::memory_order_relaxed);
     } else {
         const dim3 grid((unsigned) nslabs);
-        if (use_w3) {
+        const bool use_w2 = ai5vf_w2_enabled() && (nk % 2 == 0) && (nslabs > nsm * 4);
+        if (use_w2) {
+            constexpr int smem = ai5vf::verify_smem_bytes<2>();
+            if (xsh) ai5vf::k_ai5_verify_imma<1, 2, false><<<grid, 64, smem, stream>>>(W, Xq, Xs, Y, nullptr, nullptr, M, N, K);
+            else     ai5vf::k_ai5_verify_imma<0, 2, false><<<grid, 64, smem, stream>>>(W, Xq, Xs, Y, nullptr, nullptr, M, N, K);
+        } else if (use_w3) {
             constexpr int smem = ai5vf::verify_smem_bytes<3>();
             if (xsh) ai5vf::k_ai5_verify_imma<1, 3, false><<<grid, 96, smem, stream>>>(W, Xq, Xs, Y, nullptr, nullptr, M, N, K);
             else     ai5vf::k_ai5_verify_imma<0, 3, false><<<grid, 96, smem, stream>>>(W, Xq, Xs, Y, nullptr, nullptr, M, N, K);
