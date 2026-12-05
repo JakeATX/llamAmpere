@@ -216,8 +216,8 @@ void    common_speculative_observe(common_speculative_init_result * spec, const 
 
 // stop (or resume) mirroring seq_id's target rows into the draft in common_speculative_process()
 void common_speculative_set_seq_muted(common_speculative * spec, llama_seq_id seq_id, bool muted);
-// VISSPEC-DRAFT (common/visspec.h): true when the slot has a block drafter (DFlash family) and no drafter that needs
-// every target row (simple, Eagle3, MTP); n-gram drafters hold no cache and do not matter
+// VISSPEC-DRAFT (common/visspec.h): true when the slot has a block drafter (DFlash family) or an MTP head and no drafter that
+// needs every target row (simple, Eagle3); n-gram drafters hold no cache and do not matter
 bool common_speculative_media_jump_ok(const common_speculative * spec);
 int32_t common_speculative_refresh(common_speculative_init_result * spec);
 int32_t common_speculative_vocab_reset(common_speculative_init_result * spec);
