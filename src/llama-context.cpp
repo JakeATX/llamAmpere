@@ -133,6 +133,7 @@ static bool llama_copy_dense_log_mark(uint64_t before, uint64_t now) {
     return false;
 }
 static std::atomic<uint64_t> g_pp_cache_copies{0};
+static std::atomic<uint64_t> g_pp_cache_bytes{0}; // arena experts served from the context cache banks
 
 
 //
@@ -4433,6 +4434,10 @@ const llama_cparams & llama_context::get_cparams() const {
 
 ggml_backend_sched_t llama_context::get_sched() const {
     return sched.get();
+}
+
+size_t llama_context::moe_cache_allocated_bytes() const {
+    return moe_cache && !model.no_alloc() ? moe_cache->allocated_bytes() : 0;
 }
 
 uint32_t llama_context::n_ctx() const {
@@ -10602,7 +10607,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     struct pp_normal_log {
         bool on = false;
         uint32_t tokens = 0, chunks = 0, max_chunk = 0;
-        uint64_t up0 = 0, cc0 = 0;
+        uint64_t up0 = 0, cc0 = 0, cb0 = 0;
         int64_t t0 = 0;
         ~pp_normal_log() {
             if (!on) {
@@ -10614,6 +10619,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     "experts via the copy callback (%.2f GiB/chunk), %llu copies served by the MoE cache, %.1f s (%.0f tok/s)\n",
                     "decode", tokens, chunks, max_chunk, up / 1073741824.0, chunks ? up / 1073741824.0 / chunks : 0.0,
                     (unsigned long long) (g_pp_cache_copies.load(std::memory_order_relaxed) - cc0), s, s > 0 ? tokens / s : 0.0);
+            const uint64_t cb = g_pp_cache_bytes.load(std::memory_order_relaxed) - cb0;
+            if (cb > 0) {
+                LLAMA_LOG_WARN("%s: [B1] normal prefill: %.2f GiB of arena experts copied from MoE cache banks (%.2f GiB/chunk)\n",
+                        "decode", cb / 1073741824.0, chunks ? cb / 1073741824.0 / chunks : 0.0);
+            }
         }
     } pp_nlog;
     if (b1_mode == 0 && b1 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && n_tokens_all >= 1024) {
@@ -10621,6 +10631,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         pp_nlog.tokens = n_tokens_all;
         pp_nlog.up0 = g_pp_upload_bytes.load(std::memory_order_relaxed);
         pp_nlog.cc0 = g_pp_cache_copies.load(std::memory_order_relaxed);
+        pp_nlog.cb0 = g_pp_cache_bytes.load(std::memory_order_relaxed);
         pp_nlog.t0 = ggml_time_us();
     }
     // expert cache only: a dense model has no host experts, so it neither prepares nor warns
@@ -12422,12 +12433,13 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     };
 
     // per call: the conditions another component may have changed since construction
-    if (moe_cache || std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(),
+    const bool cache_allocated = moe_cache_allocated_bytes() > 0;
+    if (cache_allocated || std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(),
                 [](bool b) { return b; })) {
         if (!b1_off_logged) {
             b1_off_logged = true;
             LLAMA_LOG_WARN("%s: [B1] prompts take the normal path: %s\n", __func__,
-                moe_cache ? "the MoE cache is on (--moe-cache off enables B1)" :
+                cache_allocated ? "the context MoE cache has GPU banks (--moe-cache-mib 0 frees them)" :
                 "layer inputs are being extracted");
         }
         return normal();
@@ -13638,10 +13650,22 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 }
             }
         }
+        // fork (REL0806 item 7): with several slots, experts resident in the context cache banks are copied on the
+        // GPU instead of uploaded from host RAM. -np 1 keeps the old upload path unless LLAMA_ARENA_CACHE_COPY=1
+        // (=0 turns it off everywhere).
+        static const int arena_cache_env = [] {
+            const char * v = getenv("LLAMA_ARENA_CACHE_COPY");
+            return v && *v ? atoi(v) : -1;
+        }();
+        const bool from_cache = lctx->moe_cache && (arena_cache_env < 0 ? lctx->cparams.n_seq_max > 1 : arena_cache_env > 0);
         for (int64_t e = 0; e < src->ne[2]; ++e) {
             if (used[e]) {
-                upload((const char *)src->data + e * src->nb[2], e * dst->nb[2], expert_bytes);
-                g_pp_upload_bytes.fetch_add(expert_bytes, std::memory_order_relaxed);
+                if (from_cache && lctx->moe_cache->copy_experts(backend, src, dst, e, e) > 0) {
+                    g_pp_cache_bytes.fetch_add(expert_bytes, std::memory_order_relaxed);
+                } else {
+                    upload((const char *)src->data + e * src->nb[2], e * dst->nb[2], expert_bytes);
+                    g_pp_upload_bytes.fetch_add(expert_bytes, std::memory_order_relaxed);
+                }
                 if (e + 1 < src->ne[2]) {
                     static const uint8_t padding[512] = {};
                     upload(padding, (e + 1) * dst->nb[2], std::min(expert_bytes, sizeof(padding)));

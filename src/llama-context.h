@@ -91,10 +91,11 @@ struct llama_context {
     LLAMA_API const llama_cparams & get_cparams() const;
 
     LLAMA_API ggml_backend_sched_t get_sched() const;
+    LLAMA_API size_t moe_cache_allocated_bytes() const;
     ggml_backend_sched_t get_tree_commit_sched(size_t min_nodes);
     int b1_status() const {
         if (!b1_tried) { return -1; }
-        if (!b1 || moe_cache) { return 0; }
+        if (!b1 || moe_cache_allocated_bytes() > 0) { return 0; }
         for (bool extract : cparams.embeddings_layer_inp) {
             if (extract) { return 0; }
         }

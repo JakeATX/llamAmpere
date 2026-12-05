@@ -18,14 +18,16 @@
 
 static size_t server_setup_host_experts(const llama_model & model) {
     size_t bytes = 0;
+    std::set<const void *> seen;
     for (const auto & entry : model.tensors_by_name) {
         const auto * t = entry.second;
         if (entry.first.find("_exps") == std::string::npos && entry.first.find("_chexps") == std::string::npos) {
             continue;
         }
         const auto * base = t->view_src ? t->view_src : t;
-        if (base->buffer && ggml_backend_buffer_is_host(base->buffer)) {
-            bytes += ggml_nbytes(t);
+        if (base->data && base->buffer && ggml_backend_buffer_is_host(base->buffer) && seen.insert(base->data).second) {
+            // fork: the expert arena interleaves projections, so a tensor's stride spans other experts' weights.
+            bytes += ggml_row_size(base->type, base->ne[0]) * ggml_nrows(base);
         }
     }
     return bytes;
@@ -72,8 +74,13 @@ static void server_setup_report(const common_params & params, llama_context * ct
         }
     };
     size_t cache_bytes = 0;
-    const int cache_status = ggml_backend_sched_moe_cache_status(ctx->get_sched(), &cache_bytes);
-    const bool cache_on = cache_status == 1 && cache_bytes > 0;
+    int cache_status = ggml_backend_sched_moe_cache_status(ctx->get_sched(), &cache_bytes);
+    // fork (REL0806 item 7): the context cache allocates its GPU banks at setup, independent of the scheduler's cache.
+    cache_bytes += ctx->moe_cache_allocated_bytes();
+    const bool cache_on = cache_bytes > 0;
+    if (cache_on) {
+        cache_status = 1;
+    }
     if (cache_status < 0) {
         warn("expert cache status is unavailable from this backend");
     } else if (!cache_on) {

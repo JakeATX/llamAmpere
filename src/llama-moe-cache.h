@@ -42,6 +42,7 @@ public:
     // fork (GS12 cached-gap row): the count copy_experts would return, read only (no copy, no stats)
     int64_t peek_experts(ggml_backend_t backend, const ggml_tensor * w, int64_t e, int64_t last);
 
+    size_t allocated_bytes() const;
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     // fork (INKSTREAM): free the device banks for a prompt that streams its experts (returns the bytes freed); the slot
