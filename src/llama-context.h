@@ -283,6 +283,7 @@ struct llama_context {
     void * ubatch_rows_cb_user = nullptr;
     bool mtp_device_feedback_init();
     int mtp_device_feedback_decode(llama_batch batch, bool use_previous);
+    int mtp_device_feedback_decode_ext(const llama_batch_ext & batch);
     void mtp_device_feedback_set_src_row(int32_t src_row);
     void mtp_device_feedback_capture(ggml_tensor * hidden, const llama_ubatch & ubatch);
     void mtp_device_feedback_input(llm_graph_input_embd_h & input, const llama_ubatch & ubatch);
@@ -768,6 +769,7 @@ private:
         bool valid = false;
         bool active = false;
         bool use_previous = false;
+        bool capture_only = false;
         int32_t src_row = -1;
         int32_t next_src_row = -1;
     } mtp_feedback;

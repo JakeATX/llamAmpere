@@ -3326,6 +3326,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // Zero-copy device carryover & deferred catch-up ring on ctx_tgt->h_nextn_dev (for Qwen4exp MTP).
     bool use_dev_h_nextn = false;
     bool win_h_dev       = false;
+    bool win_defer       = false;
     int32_t dev_carry_base = 0;
     int32_t dev_ring_base = 0;
     int32_t dev_ring_cap  = 0;
@@ -3825,11 +3826,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (env_d != nullptr && atoi(env_d) != 0) {
                 defer_enabled = true;
                 SPC_INF("%s", "sequential MTP: catch-up rows ride along with the first draft decode (LLAMA_SPEC_DEFER_CATCHUP)\n");
+            } else if (win_h_dev && use_dev_h_nextn && n_seq == 1) {
+                const char * env_wd = getenv("LLAMA_Q4S_WIN_DEFER");
+                if (env_wd == nullptr || std::strcmp(env_wd, "0") != 0) {
+                    win_defer     = true;
+                    defer_enabled = true;
+                    SPC_INF("%s", "[Q4S-WIN] fused catch-up + step-0 GPU draft active (LLAMA_Q4S_WIN_DEFER=1)\n");
+                }
             }
         }
 
-        device_feedback = n_seq == 1 && !chain_heads && !chain_graph && !defer_enabled &&
+        device_feedback = n_seq == 1 && !chain_heads && !chain_graph && (!defer_enabled || win_defer) &&
             !same_position_draft && llama_mtp_device_feedback_init(ctx_dft);
+        if (win_defer && !device_feedback) {
+            win_defer     = false;
+            defer_enabled = false;
+        }
         if (device_feedback) {
             SPC_INF("%s", "sequential MTP: helper hidden feedback stays on device (LLAMA_MTP_DEVICE_FEEDBACK)\n");
         }
@@ -5527,22 +5539,35 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
         }
-        if (any_drafting && defer.tok.size() > (size_t) defer_capacity()) {
-            if (!flush_deferred()) {
-                return;
+        const bool use_win_defer_step0 = any_drafting && win_defer && device_feedback && use_dev_h_nextn &&
+                !chain_graph && !chain_heads && n_seq == 1;
+        if (use_win_defer_step0) {
+            const size_t fused_max = (size_t) std::min<int32_t>(16, std::min(batch_capacity, ubatch_capacity));
+            if (!defer.tok.empty() && (!defer_on_dev || defer.tok.size() + 1 > fused_max)) {
+                if (!flush_deferred()) {
+                    return;
+                }
+                common_batch_clear(batch);
             }
-            common_batch_clear(batch);
-        }
-        if (any_drafting && !defer.tok.empty()) {
-            ensure_host_defer();
-            for (size_t k = 0; k < defer.tok.size(); ++k) {
-                common_batch_add(batch, defer.tok[k], defer.pos[k], { defer.seq[k] }, false);
-                std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, defer.embd.data() + k * (size_t) n_embd, row_bytes);
+        } else {
+            if (any_drafting && defer.tok.size() > (size_t) defer_capacity()) {
+                if (!flush_deferred()) {
+                    return;
+                }
+                common_batch_clear(batch);
             }
-            clear_defer();
+            if (any_drafting && !defer.tok.empty()) {
+                ensure_host_defer();
+                for (size_t k = 0; k < defer.tok.size(); ++k) {
+                    common_batch_add(batch, defer.tok[k], defer.pos[k], { defer.seq[k] }, false);
+                    std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, defer.embd.data() + k * (size_t) n_embd, row_bytes);
+                }
+                clear_defer();
+            }
         }
 
-        const bool step0_dev_h = use_dev_h_nextn && win_h_dev && device_feedback && !chain_graph && !chain_heads && !defer_enabled && n_seq == 1;
+        const bool step0_dev_h = !use_win_defer_step0 && use_dev_h_nextn && win_h_dev && device_feedback && !chain_graph && !chain_heads && !defer_enabled && n_seq == 1;
+        bool step0_fused_ext = false;
         int32_t step0_src_row = -1;
         llama_seq_id step0_seq_id = 0;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -5584,19 +5609,46 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             wc_prod[seq_id] = 1.0f;
             wc_cut[seq_id]  = 0;
 
-            if (step0_dev_h) {
+            if (use_win_defer_step0) {
+                batch_chain.clear();
+                for (size_t k = 0; k < defer.tok.size(); ++k) {
+                    const int32_t idx = batch_chain.add(defer.tok[k], defer.pos[k], defer.seq[k], false);
+                    batch_chain.set_embd_state_row(idx, defer_state_row[k]);
+                }
+                clear_defer();
+                ensure_dev_carry(seq_id);
+                const int32_t idx = batch_chain.add(dp.id_last, dp.pos0, seq_id, true);
+                batch_chain.set_embd_state_row(idx, dev_carry_row(seq_id));
+                llama_pos pos_min = batch_chain.tokens[0].pos[0];
+                for (size_t k = 1; k < batch_chain.tokens.size(); ++k) {
+                    pos_min = std::min(pos_min, batch_chain.tokens[k].pos[0]);
+                }
+                auto * mem_dft = llama_get_memory(ctx_dft);
+                const llama_pos pos_max_pre = llama_memory_seq_pos_max(mem_dft, seq_id);
+                if (pos_max_pre >= pos_min) {
+                    if (!llama_memory_seq_rm(mem_dft, seq_id, pos_min, -1)) {
+                        SPC_ERR("failed to trim draft memory before fused step 0 for seq %d at pos %d\n", (int) seq_id, (int) pos_min);
+                        return;
+                    }
+                }
+                step0_fused_ext = true;
+                step0_seq_id    = seq_id;
+                spec_ple_hint(params.ctx_tgt, dp, nullptr);
+                i_last[seq_id] = batch_chain.size() - 1;
+            } else if (step0_dev_h) {
                 ensure_dev_carry(seq_id);
                 step0_src_row = dev_carry_row(seq_id);
                 step0_seq_id  = seq_id;
                 common_batch_add(batch, dp.id_last, dp.pos0, { seq_id }, true);
+                spec_ple_hint(params.ctx_tgt, dp, nullptr);
+                i_last[seq_id] = batch.n_tokens - 1;
             } else {
                 ensure_host_carry(seq_id);
                 common_batch_add(batch, dp.id_last, dp.pos0, { seq_id }, true);
                 std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, pending_h[seq_id].data(), row_bytes);
+                spec_ple_hint(params.ctx_tgt, dp, nullptr);
+                i_last[seq_id] = batch.n_tokens - 1;
             }
-            spec_ple_hint(params.ctx_tgt, dp, nullptr);
-
-            i_last[seq_id] = batch.n_tokens - 1;
 
             if (chain_heads) {
                 chain_h[seq_id].assign(pending_h[seq_id].begin(), pending_h[seq_id].end());
@@ -5667,25 +5719,34 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             int ret = 0;
             if (pipe_round) {
                 if (!pipe_queued) {
-                    if (i == 0 && step0_src_row >= 0) {
-                        llama_mtp_device_feedback_set_src_row(ctx_dft, step0_src_row);
-                    }
-                    ret = llama_mtp_pipe_decode(ctx_dft, batch, i > 0, false);
-                    if (ret == -4) {
+                    if (i == 0 && step0_fused_ext) {
+                        ret = llama_mtp_device_feedback_decode_ext(ctx_dft, batch_chain.get());
+                        if (ret == -4) {
+                            // Preserve catch-up KV rows via plain decode fallback (device feedback stays invalid for this round).
+                            ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_chain.get());
+                        }
+                        step0_fused_ext = false;
+                    } else {
                         if (i == 0 && step0_src_row >= 0) {
                             llama_mtp_device_feedback_set_src_row(ctx_dft, step0_src_row);
                         }
-                        ret = llama_mtp_device_feedback_decode(ctx_dft, batch, i > 0);
-                    }
-                    if (ret == -4 && i == 0 && step0_src_row >= 0) {
-                        ensure_host_carry(step0_seq_id);
-                        std::memcpy(batch.embd, pending_h[step0_seq_id].data(), row_bytes);
-                        llama_mtp_device_feedback_set_src_row(ctx_dft, -1);
-                        ret = llama_mtp_device_feedback_decode(ctx_dft, batch, false);
-                    }
-                    if (i == 0) {
-                        llama_mtp_device_feedback_set_src_row(ctx_dft, -1);
-                        step0_src_row = -1;
+                        ret = llama_mtp_pipe_decode(ctx_dft, batch, i > 0, false);
+                        if (ret == -4) {
+                            if (i == 0 && step0_src_row >= 0) {
+                                llama_mtp_device_feedback_set_src_row(ctx_dft, step0_src_row);
+                            }
+                            ret = llama_mtp_device_feedback_decode(ctx_dft, batch, i > 0);
+                        }
+                        if (ret == -4 && i == 0 && step0_src_row >= 0) {
+                            ensure_host_carry(step0_seq_id);
+                            std::memcpy(batch.embd, pending_h[step0_seq_id].data(), row_bytes);
+                            llama_mtp_device_feedback_set_src_row(ctx_dft, -1);
+                            ret = llama_mtp_device_feedback_decode(ctx_dft, batch, false);
+                        }
+                        if (i == 0) {
+                            llama_mtp_device_feedback_set_src_row(ctx_dft, -1);
+                            step0_src_row = -1;
+                        }
                     }
                 }
                 pipe_queued = false;
@@ -5711,19 +5772,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     break;
                 }
             } else {
-                if (i == 0 && step0_src_row >= 0) {
-                    llama_mtp_device_feedback_set_src_row(ctx_dft, step0_src_row);
-                }
-                ret = device_feedback ? llama_mtp_device_feedback_decode(ctx_dft, batch, i > 0) : llama_decode(ctx_dft, batch);
-                if (ret == -4 && i == 0 && step0_src_row >= 0) {
-                    ensure_host_carry(step0_seq_id);
-                    std::memcpy(batch.embd, pending_h[step0_seq_id].data(), row_bytes);
-                    llama_mtp_device_feedback_set_src_row(ctx_dft, -1);
-                    ret = llama_mtp_device_feedback_decode(ctx_dft, batch, false);
-                }
-                if (i == 0) {
-                    llama_mtp_device_feedback_set_src_row(ctx_dft, -1);
-                    step0_src_row = -1;
+                if (i == 0 && step0_fused_ext) {
+                    ret = llama_mtp_device_feedback_decode_ext(ctx_dft, batch_chain.get());
+                    if (ret == -4) {
+                        ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_chain.get());
+                    }
+                    step0_fused_ext = false;
+                } else {
+                    if (i == 0 && step0_src_row >= 0) {
+                        llama_mtp_device_feedback_set_src_row(ctx_dft, step0_src_row);
+                    }
+                    ret = device_feedback ? llama_mtp_device_feedback_decode(ctx_dft, batch, i > 0) : llama_decode(ctx_dft, batch);
+                    if (ret == -4 && i == 0 && step0_src_row >= 0) {
+                        ensure_host_carry(step0_seq_id);
+                        std::memcpy(batch.embd, pending_h[step0_seq_id].data(), row_bytes);
+                        llama_mtp_device_feedback_set_src_row(ctx_dft, -1);
+                        ret = llama_mtp_device_feedback_decode(ctx_dft, batch, false);
+                    }
+                    if (i == 0) {
+                        llama_mtp_device_feedback_set_src_row(ctx_dft, -1);
+                        step0_src_row = -1;
+                    }
                 }
             }
             if (ret != 0) {
@@ -5758,10 +5827,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 auto * smpl = pq ? pq_sampler(seq_id, *dp.sampling) : smpls[seq_id].get();
 
-                llama_token id = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
-                const float * h_row = device_feedback ? nullptr : llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+                // When step i + 1 was pre-queued on the pipeline, ctx_dft->output_ids was refreshed for that
+                // 1-token batch (output_ids[0] == 0), while output slot 0 still holds step i's single output row.
+                const int32_t sample_idx = pipe_queued ? 0 : i_last[seq_id];
+                llama_token id = common_sampler_sample(smpl, ctx_dft, sample_idx, true);
+                const float * h_row = device_feedback ? nullptr : llama_get_embeddings_nextn_ith(ctx_dft, sample_idx);
 
-                if (pq && llama_get_sampled_token_ith(ctx_dft, i_last[seq_id]) != LLAMA_TOKEN_NULL) {
+                if (pq && llama_get_sampled_token_ith(ctx_dft, sample_idx) != LLAMA_TOKEN_NULL) {
                     // the backend chain selected the token itself, so the recorded distribution would not be
                     // the one it was drawn from: this position (and the rest of the draft) is verified by id-match
                     if (!pq_backend_warned) {

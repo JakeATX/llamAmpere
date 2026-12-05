@@ -2483,14 +2483,27 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
+    // [Q4S-WIN] When only a strict subset of tokens are outputs (e.g. fused catch-up + draft step 0),
+    // blk.40 is the sole MTP layer and the FFN is token-independent: slice to inp_out_ids before the
+    // MoE FFN so non-output catch-up tokens skip routed expert reads.
+    const bool slice_before_ffn = llama_q4s_win_enabled() && hparams.n_layer_nextn == 1 &&
+            cparams.embeddings_nextn_masked && inp_out_ids != nullptr &&
+            n_outputs > 0 && n_outputs < n_tokens &&
+            !cparams.embeddings && !cparams.mtp_chain && !cparams.training;
+    if (slice_before_ffn) {
+        ggml_tensor * pre_flat = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
+        ggml_tensor * pre_out  = ggml_get_rows(ctx0, pre_flat, inp_out_ids);
+        res_hc = ggml_reshape_3d(ctx0, pre_out, n_embd, hc, n_outputs);
+    }
+
     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
     cur    = ffn_mix.cur;
     cur    = build_layer_ffn(cur, il);
     res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
 
     // the next draft step reads this residual as its h
-    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
-    ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
+    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, slice_before_ffn ? n_outputs : n_tokens);
+    ggml_tensor * flat_out = (!slice_before_ffn && inp_out_ids) ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
     res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
     cb(res->t_h_nextn, "h_nextn", il);
     ggml_build_forward_expand(gf, res->t_h_nextn);

@@ -6251,7 +6251,7 @@ bool llama_context::copy_h_nextn_dev(int64_t dst_row, int64_t src_row, int64_t n
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
         ev_h_nextn_written_recorded = true;
     }
-    const bool was_sched_idle = !sched_sync_pending;
+    const bool h_nextn_only = !sched_sync_pending || ev_peer_h_nextn_only;
     sched_sync_pending = true;
     if ((llama_q4p_round_enabled() || llama_q4s_win_enabled()) && compute_peer != nullptr &&
             std::strncmp(ggml_backend_name(h_nextn_backend), "CUDA", 4) == 0) {
@@ -6262,7 +6262,7 @@ bool llama_context::copy_h_nextn_dev(int64_t dst_row, int64_t src_row, int64_t n
             ggml_backend_event_record(ev_peer_compute.get(), h_nextn_backend);
             ev_peer_backend = h_nextn_backend;
             ev_peer_compute_recorded = true;
-            ev_peer_h_nextn_only = was_sched_idle;
+            ev_peer_h_nextn_only = h_nextn_only;
         }
     }
     return true;
@@ -7053,7 +7053,7 @@ void llama_context::mtp_device_feedback_capture(ggml_tensor * hidden, const llam
     auto & stage = mtp_feedback;
     auto * backend = hidden ? ggml_backend_sched_get_tensor_backend(sched.get(), hidden) : nullptr;
     GGML_ASSERT(stage.active && stage.rows && hidden && backend == stage.backend);
-    GGML_ASSERT(ubatch.n_tokens == 1 && hidden->type == GGML_TYPE_F32 && ggml_is_contiguous(hidden));
+    GGML_ASSERT((ubatch.n_tokens == 1 || stage.capture_only) && hidden->type == GGML_TYPE_F32 && ggml_is_contiguous(hidden));
     GGML_ASSERT(hidden->ne[0] == stage.rows->ne[0] && hidden->ne[1] == 1);
     auto dst = mtp_row_view(stage.rows, 0, 1);
     // The persistent row survives the next scheduler reset; both copies use the helper stream.
@@ -7116,6 +7116,7 @@ int llama_context::mtp_device_feedback_decode(llama_batch batch, bool use_previo
     }
     stage.active = true;
     stage.use_previous = use_previous;
+    stage.capture_only = false;
     stage.src_row = req_src_row;
     stage.valid = false;
     int result;
@@ -7124,15 +7125,77 @@ int llama_context::mtp_device_feedback_decode(llama_batch batch, bool use_previo
     } catch (...) {
         stage.active = false;
         stage.use_previous = false;
+        stage.capture_only = false;
         stage.src_row = -1;
         stage.valid = false;
         throw;
     }
     stage.active = false;
     stage.use_previous = false;
+    stage.capture_only = false;
     stage.src_row = -1;
     stage.valid = stage.valid && result == 0;
     stage.pos = batch.pos[0];
+    return result;
+}
+
+int llama_context::mtp_device_feedback_decode_ext(const llama_batch_ext & batch) {
+    auto & stage = mtp_feedback;
+    stage.next_src_row = -1;
+    const size_t n_tok = batch.tokens.size();
+    const size_t max_tok = std::min<size_t>(16, (size_t) cparams.n_ubatch);
+    if (!stage.rows || stage.active || mtp_hidden_source || cparams.mtp_chain || cparams.embeddings ||
+            !cparams.embeddings_nextn || !cparams.embeddings_nextn_masked ||
+            n_tok < 1 || n_tok > max_tok ||
+            !cparams.ctx_state_src || !cparams.ctx_state_src->get_h_nextn_dev() ||
+            cparams.ctx_state_src->get_h_nextn_dev_dev() != ggml_backend_get_device(stage.backend) ||
+            (mtp_pipe.enabled && mtp_pipe.pending)) {
+        return -4;
+    }
+    const int64_t src_rows = cparams.ctx_state_src->get_h_nextn_dev()->ne[1];
+    for (size_t i = 0; i < n_tok; ++i) {
+        const auto & t = batch.tokens[i];
+        const bool want_out = (i + 1 == n_tok);
+        if (t.id == LLAMA_TOKEN_NULL || t.has_embd || t.has_state || t.embd_row >= 0 ||
+                t.state_row < 0 || t.state_row >= src_rows ||
+                t.output != want_out || t.seq_ids.size() != 1 || t.seq_ids.count(0) == 0) {
+            return -4;
+        }
+    }
+    if (mtp_pipe.enabled && !mtp_pipe.failed) {
+        const uint32_t s = ++mtp_pipe.seq;
+        if (mtp_pipe.need_slot_sync[s & 1]) {
+            ggml_backend_event_synchronize(mtp_pipe.ev[s & 1].get());
+            mtp_pipe.need_slot_sync[s & 1] = false;
+        }
+        mtp_pipe.status[s & 1] = 0;
+    }
+    stage.active = true;
+    stage.use_previous = false;
+    stage.capture_only = true;
+    stage.src_row = -1;
+    stage.valid = false;
+    int result;
+    try {
+        result = decode(batch);
+    } catch (...) {
+        stage.active = false;
+        stage.use_previous = false;
+        stage.capture_only = false;
+        stage.valid = false;
+        if (mtp_pipe.enabled && !mtp_pipe.failed) {
+            ggml_backend_event_record(mtp_pipe.ev[mtp_pipe.seq & 1].get(), mtp_pipe.backend);
+        }
+        throw;
+    }
+    stage.active = false;
+    stage.use_previous = false;
+    stage.capture_only = false;
+    stage.valid = stage.valid && result == 0;
+    stage.pos = batch.tokens[n_tok - 1].pos[0];
+    if (mtp_pipe.enabled && !mtp_pipe.failed) {
+        ggml_backend_event_record(mtp_pipe.ev[mtp_pipe.seq & 1].get(), mtp_pipe.backend);
+    }
     return result;
 }
 
@@ -7142,6 +7205,10 @@ bool llama_mtp_device_feedback_init(llama_context * draft) {
 
 int llama_mtp_device_feedback_decode(llama_context * draft, llama_batch batch, bool use_previous) {
     return draft ? draft->mtp_device_feedback_decode(batch, use_previous) : -4;
+}
+
+int llama_mtp_device_feedback_decode_ext(llama_context * draft, const llama_batch_ext * batch) {
+    return (draft && batch) ? draft->mtp_device_feedback_decode_ext(*batch) : -4;
 }
 
 void llama_mtp_device_feedback_set_src_row(llama_context * draft, int32_t src_row) {
@@ -8016,6 +8083,15 @@ build_graph:
                     want = slot;
                 }
             }
+        } else if (llama_q4s_win_enabled() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                !cparams.mtp_chain && model.arch == LLM_ARCH_QWEN4EXP &&
+                ubatch.n_tokens >= 1 && ubatch.n_tokens <= 16 &&
+                ((n_outputs == 1 && ubatch.data && !ubatch.data->embd_state_row.empty()) || n_outputs == 0)) {
+            // [Q4S-WIN] Per-width CUDA graph plan slots on ctx_dft:
+            //   slots 2..17  = fused catch-up + step 0 (n_outputs=1, embd_state_row, width 1..16)
+            //   slots 18..33 = standalone catch-up (n_outputs=0, width 1..16)
+            //   slot 1       = sequential draft steps 1..N (n_outputs=1, h_device)
+            want = (n_outputs == 1 ? 1 : 17) + (int) ubatch.n_tokens;
         } else if (llama_q4s_pipestop_enabled() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                 !cparams.mtp_chain && n_outputs == 0 && ubatch.n_tokens >= 2 && ubatch.n_tokens <= 16) {
             // Q4S-PIPESTOP: keep one allocated catch-up graph per verify width (slots 2..16; slot 0 = prompt/other, slot 1 = draft)
@@ -8033,6 +8109,11 @@ build_graph:
                 static std::atomic<int> dgraph_logged{-1};
                 if (llama_log_once(dgraph_logged)) {
                     LLAMA_LOG_INFO("%s: DSpark DGRAPH ENGAGED (LLAMA_DSPARK_DGRAPH=1): one kept drafter graph per inject row count / walk depth\n", __func__);
+                }
+            } else if (llama_q4s_win_enabled() && dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
+                static std::atomic<int> win_dft_slots_logged{-1};
+                if (llama_log_once(win_dft_slots_logged)) {
+                    LLAMA_LOG_INFO("%s: [Q4S-WIN] MTP per-width CUDA graph plan slots enabled (slots 2..33)\n", __func__);
                 }
             } else if (llama_q4s_pipestop_enabled() && dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
                 static std::atomic<int> catchup_slots_logged{-1};
@@ -8257,7 +8338,7 @@ build_graph:
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         for (auto & input : res->inputs) {
             if (auto * h = dynamic_cast<llm_graph_input_embd_h *>(input.get())) {
-                h->h_device = mtp_hidden_source != nullptr || mtp_feedback.active;
+                h->h_device = mtp_hidden_source != nullptr || (mtp_feedback.active && !mtp_feedback.capture_only);
             }
         }
         const int64_t pp_inputs_t0 = b1_cur.active ? ggml_time_us() : 0;
@@ -8284,7 +8365,7 @@ build_graph:
                 }
             }
         }
-        if (mtp_feedback.active) {
+        if (mtp_feedback.active && !mtp_feedback.capture_only) {
             for (auto & input : res->inputs) {
                 if (auto * h = dynamic_cast<llm_graph_input_embd_h *>(input.get())) {
                     mtp_device_feedback_input(*h, ubatch);
