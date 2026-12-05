@@ -167,7 +167,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     }
 
     if (selfcommit_mode != 0 && mem_idx && get_kpool() > 0 && kpool_incremental() && !is_kpool_windowed() &&
-            (!filter_idx || !filter_idx(model.hparams.n_layer()))) {
+            (llama_q4s_win_enabled() || !filter_idx || !filter_idx(model.hparams.n_layer()))) {
         ggml_backend_dev_t dev = nullptr;
         bool single_cuda = !mem_idx->get_layer_ids().empty();
         for (uint32_t il : mem_idx->get_layer_ids()) {
@@ -808,6 +808,30 @@ llama_memory_hybrid_idx::dev_kpool_sync_state & llama_memory_hybrid_idx::get_dev
         dev_kpool_sync = std::make_unique<dev_kpool_sync_state>();
     }
     return *dev_kpool_sync;
+}
+
+const int32_t * llama_memory_hybrid_idx_context::get_dev_kpool_host_cells() const {
+    if (!mem) {
+        return nullptr;
+    }
+    const auto & sync = mem->get_dev_kpool_sync();
+    return sync.valid ? sync.host_cells.data() : nullptr;
+}
+
+const int32_t * llama_memory_hybrid_idx_context::get_dev_kpool_host_idxs() const {
+    if (!mem) {
+        return nullptr;
+    }
+    const auto & sync = mem->get_dev_kpool_sync();
+    return sync.valid ? sync.host_idxs.data() : nullptr;
+}
+
+uint32_t llama_memory_hybrid_idx_context::get_dev_kpool_n_pool_real() const {
+    if (!mem) {
+        return 0;
+    }
+    const auto & sync = mem->get_dev_kpool_sync();
+    return sync.valid ? sync.n_pool_real : 0;
 }
 
 llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;

@@ -992,7 +992,9 @@ public:
     bool can_reuse(const llm_graph_params & params) override {
         return (int64_t) params.ubatch.n_tokens == n_tok &&
                 params.ubatch.token != nullptr &&
-                !params.ubatch.is_mixed();
+                !params.ubatch.is_mixed() &&
+                !params.mtp_tok_row &&
+                !params.cparams.mtp_chain;
     }
 
     const ggml_tensor * table   = nullptr;
@@ -1713,6 +1715,9 @@ public:
             }
             return;
         }
+        const int32_t * cells = nullptr;
+        const int32_t * idxs  = nullptr;
+        int64_t n_pool_scan   = 0;
         if (dev_kpool_backend != nullptr) {
             if (!pool_mask || !pool_mask->buffer || !tail_idxs || !tail_idxs->buffer ||
                     !new_pool_idxs || !new_pool_idxs->buffer || !new_pool_rep || !new_pool_rep->buffer) {
@@ -1720,39 +1725,32 @@ public:
             }
             mctx->set_input_kpool_dev(dev_kpool_backend, pool_mask, tail_idxs, new_pool_idxs, new_pool_rep,
                                       ubatch, (new_pool_pos && new_pool_pos->buffer) ? new_pool_pos : nullptr, pad_neg1);
-            return;
+            if (storage_cells <= 0) {
+                return;
+            }
+            cells = mctx->get_dev_kpool_host_cells();
+            idxs  = mctx->get_dev_kpool_host_idxs();
+            n_pool_scan = (int64_t) mctx->get_dev_kpool_n_pool_real();
+            GGML_ASSERT(cells != nullptr && idxs != nullptr && n_pool_scan <= pool_cells->ne[0]);
+        } else {
+            if (!pool_cells || !pool_cells->buffer || !pool_idxs || !pool_idxs->buffer ||
+                    !pool_mask || !pool_mask->buffer || !tail_idxs || !tail_idxs->buffer ||
+                    !new_pool_idxs || !new_pool_idxs->buffer || !new_pool_rep || !new_pool_rep->buffer) {
+                return;
+            }
+            mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
+                                  ubatch, (new_pool_pos && new_pool_pos->buffer) ? new_pool_pos : nullptr, pad_neg1);
+            if (storage_cells <= 0) {
+                return;
+            }
+            cells = (const int32_t *) pool_cells->data;
+            idxs  = (const int32_t *) pool_idxs->data;
+            n_pool_scan = pool_cells->ne[0];
         }
-        if (!pool_cells || !pool_cells->buffer || !pool_idxs || !pool_idxs->buffer ||
-                !pool_mask || !pool_mask->buffer || !tail_idxs || !tail_idxs->buffer ||
-                !new_pool_idxs || !new_pool_idxs->buffer || !new_pool_rep || !new_pool_rep->buffer) {
-            return;
-        }
-        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, (new_pool_pos && new_pool_pos->buffer) ? new_pool_pos : nullptr, pad_neg1);
         if (storage_cells > 0) {
             // A future chain row has no raw key yet. Pool it only after its last member is written.
-            const auto * cells = (const int32_t *) pool_cells->data;
             const auto * reps = (const int64_t *) new_pool_rep->data;
-            rep_pool.assign(storage_cells, -1);
-            for (int64_t ip = 0; ip < pool_cells->ne[0]; ++ip) {
-                GGML_ASSERT(cells[ip] >= 0 && cells[ip] < storage_cells);
-                const auto * members = (const int32_t *) pool_idxs->data + ip*kpool;
-                if (members[0] != (int32_t) n_kv) {
-                    rep_pool[cells[ip]] = (int32_t) ip;
-                } else if (rep_pool[cells[ip]] == -1) {
-                    rep_pool[cells[ip]] = -2;
-                }
-            }
-            new_ready.assign(n_new, ubatch->n_tokens);
-            new_dummy.resize(n_new);
-            int64_t dummy = 0;
-            for (uint32_t i = 0; i < n_new; ++i) {
-                if (pad_neg1 && reps[i] < 0) {
-                    new_dummy[i] = -1;
-                    continue;
-                }
-                GGML_ASSERT(reps[i] >= 0 && reps[i] < storage_cells);
-                const int32_t ip = rep_pool[reps[i]];
+            auto pool_visible_row = [&](int32_t ip) -> uint32_t {
                 for (uint32_t row = 0; ip >= 0 && row < ubatch->n_tokens; ++row) {
                     bool visible;
                     if (pool_mask->type == GGML_TYPE_I32) {
@@ -1764,20 +1762,53 @@ public:
                         visible = std::isfinite(ggml_fp16_to_fp32(mask[ip]));
                     }
                     if (visible) {
-                        new_ready[i] = row;
-                        break;
+                        return row;
                     }
                 }
-                if (pad_neg1) {
-                    new_dummy[i] = -1;
-                    continue;
+                return ubatch->n_tokens;
+            };
+            if (pad_neg1) {
+                // Backward lookup from the end for newly appended pools (avoids 524 KiB rep_pool memset + full scan).
+                new_ready.assign(n_new, ubatch->n_tokens);
+                new_dummy.assign(n_new, -1);
+                for (uint32_t i = 0; i < n_new; ++i) {
+                    if (reps[i] < 0) {
+                        continue;
+                    }
+                    GGML_ASSERT(reps[i] < storage_cells);
+                    int32_t found_ip = -1;
+                    for (int64_t ip = n_pool_scan - 1; ip >= 0; --ip) {
+                        if (cells[ip] == reps[i] && idxs[ip * kpool] != (int32_t) n_kv) {
+                            found_ip = (int32_t) ip;
+                            break;
+                        }
+                    }
+                    new_ready[i] = pool_visible_row(found_ip);
                 }
-                // Dummy destinations are distinct and never hold a real pooled key.
-                while (dummy < storage_cells && rep_pool[dummy] != -1) {
-                    ++dummy;
+            } else {
+                rep_pool.assign(storage_cells, -1);
+                for (int64_t ip = 0; ip < pool_cells->ne[0]; ++ip) {
+                    GGML_ASSERT(cells[ip] >= 0 && cells[ip] < storage_cells);
+                    const auto * members = idxs + ip*kpool;
+                    if (members[0] != (int32_t) n_kv) {
+                        rep_pool[cells[ip]] = (int32_t) ip;
+                    } else if (rep_pool[cells[ip]] == -1) {
+                        rep_pool[cells[ip]] = -2;
+                    }
                 }
-                GGML_ASSERT(dummy < storage_cells);
-                new_dummy[i] = dummy++;
+                new_ready.assign(n_new, ubatch->n_tokens);
+                new_dummy.resize(n_new);
+                int64_t dummy = 0;
+                for (uint32_t i = 0; i < n_new; ++i) {
+                    GGML_ASSERT(reps[i] >= 0 && reps[i] < storage_cells);
+                    new_ready[i] = pool_visible_row(rep_pool[reps[i]]);
+                    // Dummy destinations are distinct and never hold a real pooled key.
+                    while (dummy < storage_cells && rep_pool[dummy] != -1) {
+                        ++dummy;
+                    }
+                    GGML_ASSERT(dummy < storage_cells);
+                    new_dummy[i] = dummy++;
+                }
             }
         }
     }
@@ -2000,6 +2031,23 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         tok_embd = ggml_get_rows(ctx0, tok_raw->raw, tok_raw->raw_ids);
         cb(tok_embd, "mtp_tok_embd", il);
         res->add_input(std::move(tok_raw));
+        // Keep inp->tokens allocated on host so llm_graph_input_embd_h::set_input can write to it.
+        ggml_build_forward_expand(gf, inp_tokens);
+    } else if (llama_q4s_win_enabled() && !cparams.mtp_chain && !mtp_tok_row &&
+            ubatch.token != nullptr && !ubatch.is_mixed() &&
+            n_tokens >= 1 && n_tokens <= 16 &&
+            q4s_win_raw_get_rows_ok(tok_embd_w, tok_embd_w->ne[0])) {
+        // [Q4S-WIN] Stage the small draft/catch-up token rows as a host input so CUDA get_rows runs in split 0 (0 CPU splits).
+        auto win_tok = std::make_unique<llm_graph_input_win_tok_raw>(tok_embd_w, n_tokens);
+        win_tok->raw = ggml_new_tensor_2d(ctx0, tok_embd_w->type, tok_embd_w->ne[0], n_tokens);
+        ggml_set_input(win_tok->raw);
+        ggml_set_name(win_tok->raw, "win_mtp_tok_raw");
+        win_tok->raw_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(win_tok->raw_ids);
+        ggml_set_name(win_tok->raw_ids, "win_mtp_tok_raw_ids");
+        tok_embd = ggml_get_rows(ctx0, win_tok->raw, win_tok->raw_ids);
+        cb(tok_embd, "mtp_tok_embd", il);
+        res->add_input(std::move(win_tok));
         // Keep inp->tokens allocated on host so llm_graph_input_embd_h::set_input can write to it.
         ggml_build_forward_expand(gf, inp_tokens);
     } else if (ubatch.token) {
@@ -2563,7 +2611,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     if (!inp->store_only) {
         ggml_backend_t dev_kpool_be = nullptr;
         const bool b1_full_graph = b1_carry == nullptr && b1_il0 == 0 && (b1_il1 < 0 || b1_il1 == (int) n_layer);
-        if (!store_only && !is_mtp_ctx && !cparams.mtp_chain && !tree_live && b1_full_graph &&
+        const bool dev_kpool_ctx_ok = llama_q4s_win_enabled() ? (!for_mtp_ingraph && (!store_only || cparams.mtp_chain))
+                                                              : (!store_only && !is_mtp_ctx && !cparams.mtp_chain);
+        if (dev_kpool_ctx_ok && !tree_live && b1_full_graph &&
                 mctx_hyb->has_dev_kpool() && n_pool <= mctx_hyb->get_dev_kpool_cap() && sched != nullptr) {
             ggml_backend_dev_t want_dev = mctx_hyb->get_dev_kpool_dev();
             int n_gpu = 0;
@@ -2631,8 +2681,13 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
             }
             ggml_build_forward_expand(gf, tensor);
         };
-        expand_input(inp->pool_cells);
-        expand_input(inp->pool_idxs);
+        if (dev_kpool_be == nullptr) {
+            expand_input(inp->pool_cells);
+            expand_input(inp->pool_idxs);
+        } else {
+            ggml_build_forward_expand(gf, inp->pool_cells);
+            ggml_build_forward_expand(gf, inp->pool_idxs);
+        }
         expand_input(inp->pool_mask);
         expand_input(inp->tail_idxs);
 

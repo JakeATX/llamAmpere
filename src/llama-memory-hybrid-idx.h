@@ -277,6 +277,9 @@ public:
     uint32_t get_dev_kpool_cap() const { return mem ? mem->get_dev_kpool_cap() : 0; }
     ggml_tensor * get_dev_pool_cells() const { return mem ? mem->get_dev_pool_cells() : nullptr; }
     ggml_tensor * get_dev_pool_idxs() const { return mem ? mem->get_dev_pool_idxs() : nullptr; }
+    const int32_t * get_dev_kpool_host_cells() const;
+    const int32_t * get_dev_kpool_host_idxs() const;
+    uint32_t        get_dev_kpool_n_pool_real() const;
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;

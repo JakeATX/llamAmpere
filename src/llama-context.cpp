@@ -8137,11 +8137,19 @@ build_graph:
             vg_logged_alloc |= 1ULL << vg_slot;
             vgraph_log_vram("first alloc", vg_slot);
         }
-        if (llama_q4s_win_enabled() && ubatch.n_tokens <= 16 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
-            static std::atomic<bool> logged_win_splits{false};
-            if (!logged_win_splits.exchange(true)) {
-                LLAMA_LOG_WARN("[Q4S-WIN] target window graph allocated: n_tokens=%u n_splits=%d\n",
-                        ubatch.n_tokens, ggml_backend_sched_get_n_splits(sched.get()));
+        if (llama_q4s_win_enabled() && ubatch.n_tokens <= 16) {
+            if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+                static std::atomic<bool> logged_win_splits{false};
+                if (!logged_win_splits.exchange(true)) {
+                    LLAMA_LOG_WARN("[Q4S-WIN] target window graph allocated: n_tokens=%u n_splits=%d\n",
+                            ubatch.n_tokens, ggml_backend_sched_get_n_splits(sched.get()));
+                }
+            } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                static std::atomic<bool> logged_win_dft_splits{false};
+                if (!logged_win_dft_splits.exchange(true)) {
+                    LLAMA_LOG_WARN("[Q4S-WIN] draft window graph allocated: n_tokens=%u n_splits=%d\n",
+                            ubatch.n_tokens, ggml_backend_sched_get_n_splits(sched.get()));
+                }
             }
         }
     }
@@ -11878,7 +11886,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
                 bool staged_chain_h_dev = false;
-                if (llama_q4p_round_enabled() && cparams.mtp_chain && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                if ((llama_q4p_round_enabled() || llama_q4s_win_enabled()) && cparams.mtp_chain && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                         model.arch == LLM_ARCH_QWEN4EXP && masked && !output_file && offset == 0 &&
                         n_rows <= LLAMA_MTP_QWEN4EXP_CHAIN_MAX && t_h_nextn->type == GGML_TYPE_F32 &&
                         ggml_is_contiguous(t_h_nextn) &&

@@ -30681,6 +30681,7 @@ struct test_q4p_round_verify_splits : public test_case {
         ggml_tensor * embd0 = ggml_get_rows(ctx_op, tok_w, inp_tok);
         ggml_tensor * ple0  = ggml_get_rows(ctx_op, ple_w, inp_ple);
         ggml_tensor * out   = ggml_mul_mat(ctx_op, gpu_w, ggml_add(ctx_op, embd0, ple0));
+        ggml_prec_set_acc(out, GGML_PREC_F32);
         ggml_set_output(out);
 
         ggml_cgraph * gf = ggml_new_graph_custom(ctx_op, 64, false);
