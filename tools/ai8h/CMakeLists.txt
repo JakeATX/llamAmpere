@@ -1,3 +1,4 @@
+if (NOT GGML_BACKEND_DL)
 set(TARGET_CPU test-ai8h-cpu)
 add_executable(${TARGET_CPU}
     verify_ai8h_cpu.cpp
@@ -8,6 +9,7 @@ target_include_directories(${TARGET_CPU} PRIVATE
     ${CMAKE_SOURCE_DIR}/ggml/src
 )
 target_compile_features(${TARGET_CPU} PRIVATE cxx_std_17)
+endif()
 
 if (GGML_CUDA AND NOT GGML_BACKEND_DL)
     enable_language(CUDA)

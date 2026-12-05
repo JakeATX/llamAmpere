@@ -1,5 +1,6 @@
 # Standalone CPU verification and RTX 3090 L2-flushed benchmark suite for GGML_TYPE_AIF25_V3 / AIF25_V3_128
 
+if (NOT GGML_BACKEND_DL)
 set(TARGET_CPU test-aif25v3-cpu)
 add_executable(${TARGET_CPU}
     test_aif25v3_cpu.cpp
@@ -11,6 +12,7 @@ target_include_directories(${TARGET_CPU} PRIVATE
     ${CMAKE_SOURCE_DIR}/ggml/src/ggml-cpu
 )
 target_compile_features(${TARGET_CPU} PRIVATE cxx_std_17)
+endif()
 
 if (GGML_CUDA AND NOT GGML_BACKEND_DL)
     enable_language(CUDA)
