@@ -5142,6 +5142,9 @@ static bool ggml_cuda_fattn_sj_kvarn_compact16(const ggml_tensor * dst) {
 static bool ggml_cuda_fattn_mask_packed_native(const ggml_tensor * dst) {
     static const bool enabled = [] { const char * e = getenv("GGML_CUDA_MASK_PACKED_NATIVE"); return e == nullptr || atoi(e) != 0; }();
     const ggml_tensor * mask = dst->src[3];
+    if (mask == nullptr) {
+        return false; // no mask (vision encoders, non-causal attention): nothing packed to read
+    }
     // sparse nodes: the list scan and the MMA sparse loader read packed rows; only SJ-KVaRN prompt batches take them here
     if (enabled && dst->src[6] != nullptr &&
             ggml_cuda_flash_attn_ext_sj_kvarn_compact_packed_ok(ggml_cuda_get_device(), dst)) {
