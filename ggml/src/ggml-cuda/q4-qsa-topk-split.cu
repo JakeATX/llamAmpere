@@ -1,6 +1,6 @@
 // [Q4_QSA_TOPK_SPLIT] Multi-CTA bit-exact 2-stage radix Top-K for wide QSA indexer rows
 // (ncols in [8193, 65536], k in [65, 1024], nrows in [1, 8]).
-// Replaces 1-CTA/row topk_ampere_reg_kernel (45 us/call x 13 calls/rd) with 8..16 CTAs/row
+// Replaces 1-CTA/row topk_ampere_reg_kernel (45 us/call x 13 calls/rd) with 2..64 CTAs/row
 // Stage 1 + L2-resident Stage 2 merge, emitting strictly ascending indices bit-for-bit
 // identical to topk_ampere_reg_kernel on every float bit pattern (ties, -0/+0, -Inf, NaN).
 // Switch: GGML_CUDA_Q4_QSA_TOPK_SPLIT=1 (default OFF).
@@ -8,9 +8,7 @@
 #include "q4-qsa-topk-split.cuh"
 #include "top-k-ampere.cuh"
 
-#include <algorithm>
 #include <atomic>
-#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -470,7 +468,7 @@ bool ggml_cuda_q4_qsa_topk_split_try(
 
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[Q4_QSA_TOPK_SPLIT] engaged (ncols=%lld, nrows=%lld, k=%lld, n_tiles=%lld, tile_cols=%lld, n_cand=%lld)\n",
+        GGML_LOG_INFO("[Q4_QSA_TOPK_SPLIT] engaged (ncols=%lld, nrows=%lld, k=%lld, n_tiles=%lld, tile_cols=%lld, n_cand=%lld)\n",
             (long long) ncols, (long long) nrows, (long long) k, (long long) n_tiles, (long long) tile_cols, (long long) n_cand);
     }
 

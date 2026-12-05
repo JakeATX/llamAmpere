@@ -42625,9 +42625,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                         }
                     } else if (mode == 2) {
                         std::fill(row, row + ncols, 0.0f);
-                    } else {
+                    } else if (mode == 3) {
                         for (int64_t c = 0; c < ncols; ++c) {
                             row[c] = ((r + rep) & 1) ? (float) c * 0.001f : (float) (ncols - c) * 0.001f;
+                        }
+                    } else {
+                        // Mode 4: < k positive values landing the cutoff on +/-0, subnormals, -Inf, +Inf, qNaN, -qNaN, sNaN.
+                        auto bits_to_f = [](uint32_t u) -> float { float f; std::memcpy(&f, &u, sizeof(f)); return f; };
+                        const float edge_vals[10] = {
+                            0.0f, -0.0f,
+                            bits_to_f(0x00000001u), bits_to_f(0x80000001u), // +/- min subnormal
+                            -INFINITY, INFINITY,
+                            bits_to_f(0x7fc00001u), bits_to_f(0xffc00001u), // +qNaN, -qNaN
+                            bits_to_f(0x7f800001u), bits_to_f(0xff800001u)  // +sNaN, -sNaN
+                        };
+                        const int64_t n_pos = std::max<int64_t>(1, k / 3);
+                        for (int64_t c = 0; c < ncols; ++c) {
+                            row[c] = edge_vals[(rng() + (uint32_t) c) % 10u];
+                        }
+                        for (int64_t p = 0; p < n_pos; ++p) {
+                            const int64_t idx = (int64_t) (rng() % (uint32_t) ncols);
+                            row[idx] = 1.0f + dist(rng);
                         }
                     }
                 }
@@ -42713,7 +42731,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             return true;
         }
     };
-    for (int mode = 0; mode < 4; ++mode) {
+    for (int mode = 0; mode < 5; ++mode) {
         test_cases.emplace_back(new test_q4_qsa_topk_split(12000, 1,  512, mode));
         test_cases.emplace_back(new test_q4_qsa_topk_split(24670, 1,  512, mode));
         test_cases.emplace_back(new test_q4_qsa_topk_split(24670, 4,  512, mode));
@@ -42721,6 +42739,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_q4_qsa_topk_split(49152, 4,  512, mode));
         test_cases.emplace_back(new test_q4_qsa_topk_split(24670, 2, 1024, mode));
     }
+    // Boundary coverage: min/max ncols, min k=65, max nrows=8, (32768, 1024), odd tail tile
+    test_cases.emplace_back(new test_q4_qsa_topk_split( 8193, 1,   65, 1));
+    test_cases.emplace_back(new test_q4_qsa_topk_split( 8193, 8,  512, 4));
+    test_cases.emplace_back(new test_q4_qsa_topk_split(32768, 4, 1024, 4));
+    test_cases.emplace_back(new test_q4_qsa_topk_split(32769, 2,  512, 1));
+    test_cases.emplace_back(new test_q4_qsa_topk_split(65536, 8,  512, 4));
 
     return test_cases;
 }
