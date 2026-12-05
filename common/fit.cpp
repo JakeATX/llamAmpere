@@ -1464,6 +1464,79 @@ static void common_params_fit_impl(
             free_min = std::min(free_min, left);
             fits = fits && left >= int64_t(margins_s[id]);
         }
+        // fork (MOEPLACE-CTX): routed experts in a type without a fast CPU kernel (the fork's AIT/AI+ formats) make even one
+        // spilled layer slow (24gb_hq 3 users: one AIT4_U layer on the CPU, 270 ms per verify vs 50 ms), and several slots
+        // pay that for every user. When the fit owns the context, shrink it (not below 64K tokens per slot) to keep every
+        // expert on the GPU before partial placement. An explicit -c is kept; the log says which -c would keep them.
+        bool slow_cpu_experts = false;
+        for (const auto & t : moe_tensors) {
+            const ggml_type ty = t.type;
+            const bool fast = ty == GGML_TYPE_F32 || ty == GGML_TYPE_F16 || ty == GGML_TYPE_BF16 || (ty >= GGML_TYPE_Q4_0 && ty <= GGML_TYPE_MXFP4);
+            slow_cpu_experts = slow_cpu_experts || !fast;
+        }
+        const uint32_t n_seq_ctx = std::max<uint32_t>(1, cparams->n_seq_max);
+        auto stock_fits_at = [&](uint32_t n_ctx, dmds_t & out, int64_t & left_min) {
+            const uint32_t saved = cparams->n_ctx;
+            cparams->n_ctx = n_ctx;
+            extra_complete = true;
+            out = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            add_extra_memory(out);
+            bool ok = extra_complete;
+            left_min = INT64_MAX;
+            for (size_t id = 0; id < devs.size(); id++) {
+                const int64_t left = out[id].free - int64_t(out[id].mb.total());
+                left_min = std::min(left_min, left);
+                ok = ok && left >= int64_t(margins_s[id]);
+            }
+            cparams->n_ctx = saved;
+            return ok;
+        };
+        // put dmds_extra / extra_complete back to the measurement at the current ctx (dmds_stock itself is untouched)
+        const auto     dmds_extra_ctx0     = dmds_extra;
+        const bool     extra_complete_ctx0 = extra_complete;
+        const uint32_t n_ctx_extra_ctx0    = n_ctx_extra;
+        auto restore_extra = [&] {
+            dmds_extra     = dmds_extra_ctx0;
+            extra_complete = extra_complete_ctx0;
+            n_ctx_extra    = n_ctx_extra_ctx0;
+        };
+        if (!fits && !explicit_auto && slow_cpu_experts && devs.size() == 1) {
+            const uint32_t step  = 1024u * n_seq_ctx;
+            const uint32_t floor = std::min<uint32_t>(cparams->n_ctx, 65536u * n_seq_ctx);
+            if (n_ctx_auto && cparams->n_ctx > floor) {
+                uint32_t lo = floor / step, hi = (cparams->n_ctx - 1) / step, best = 0;
+                dmds_t dm; int64_t lm = 0;
+                if (stock_fits_at(lo * step, dm, lm)) {
+                    best = lo;
+                    while (lo < hi) {
+                        const uint32_t mid = lo + (hi - lo + 1) / 2;
+                        if (stock_fits_at(mid * step, dm, lm)) { lo = mid; best = mid; } else { hi = mid - 1; }
+                    }
+                }
+                if (best > 0) {
+                    const uint32_t from = cparams->n_ctx;
+                    cparams->n_ctx = best * step;
+                    stock_fits_at(cparams->n_ctx, dmds_stock, free_min);
+                    fits = true;
+                    LOG_INF("%s: MoE placement: ctx %" PRIu32 " -> %" PRIu32 " (%" PRIu32 " per slot) keeps every expert on the GPU%s\n",
+                        __func__, from, cparams->n_ctx, cparams->n_ctx / n_seq_ctx,
+                        slow_cpu_experts ? " (the expert type has no fast CPU kernel)" : "");
+                } else {
+                    restore_extra();
+                }
+            } else if (!n_ctx_auto) {
+                dmds_t dm; int64_t lm = 0;
+                uint32_t keep = 0;
+                for (uint32_t c = (cparams->n_ctx - 1) / step; c >= 1 && c * step >= 8192u * n_seq_ctx; c = c * 7 / 8) {
+                    if (stock_fits_at(c * step, dm, lm)) { keep = c * step; break; }
+                    if (c * 7 / 8 == c) { break; }
+                }
+                restore_extra();
+                LOG_WRN("%s: MoE placement: -c %" PRIu32 " does not leave room for every expert on the GPU, and this model's expert "
+                    "type has no fast CPU kernel, so each expert layer left in system RAM is slow%s\n", __func__, cparams->n_ctx,
+                    keep ? string_format(" (-c %u or less keeps every expert on the GPU)", keep).c_str() : "");
+            }
+        }
         if (fits) {
             disable_moe_cache();
             LOG_INF("%s: MoE placement: all experts, weights and KV at ctx %" PRIu32 " fit on the GPU (%" PRId64
