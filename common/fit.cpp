@@ -1500,7 +1500,10 @@ static void common_params_fit_impl(
                 for (size_t id = 0; id < devs.size(); id++) {
                     const int64_t left = out[id].free - int64_t(out[id].mb.total());
                     left_min = std::min(left_min, left);
-                    ok = ok && left >= int64_t(margins_s[id]);
+                    // + 1 GiB: the MTP ubatch handoff re-reserves the prompt graph at run time, and that buffer grows with the slot
+                    // context beyond what this measurement holds (24gb_hq -np 2 at 197,632 per slot left 1,039 MiB by this count and
+                    // then failed a 1,023 MiB pp buffer; -np 3 at 111,616 per slot ran at a 23,254 MiB peak).
+                    ok = ok && left >= int64_t(margins_s[id]) + int64_t(1024) * 1024 * 1024;
                 }
                 cparams->n_ctx = saved;
                 return ok;
