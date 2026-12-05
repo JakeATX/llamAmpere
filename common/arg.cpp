@@ -1437,8 +1437,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const bool off = is_off(cap_env) || is_off(lower(std::getenv("LLAMA_PRESET_MU_WIN0")));
         const int  cap = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes" ? 262144 :
                          std::max(0, std::atoi(cap_env.c_str()));
-        const int  n_slot = params.n_ctx <= 0 ? 0 : (params.kv_unified || params.n_parallel <= 1 ? params.n_ctx :
-                         params.n_ctx / std::max(1, params.n_parallel));
+        const bool auto_slots = ctx_arg.ex == LLAMA_EXAMPLE_SERVER && params.n_parallel < 0;
+        const int  n_parallel = auto_slots ? common_params::n_parallel_auto_slots : params.n_parallel;
+        const bool kv_unified = auto_slots ? params.kv_unified_for_auto_slots() : params.kv_unified;
+        const int  n_slot = params.n_ctx <= 0 ? 0 : params.n_ctx / (kv_unified ? 1 : std::max(1, n_parallel));
         const int  prev = params.speculative.draft.attn_window;
         const bool mtp_head = !params.speculative.has_dft() && std::any_of(params.speculative.types.begin(),
                 params.speculative.types.end(), [](common_speculative_type t) {
@@ -2630,9 +2632,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
-        "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
+        "use a single KV buffer shared across all sequences (default: disabled).\n"
+        "with auto slots, --slot-ctx or --kv-unified-per-slot enables it unless explicitly disabled",
         [](common_params & params, bool value) {
             params.kv_unified = value;
+            params.kv_unified_set = true;
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(

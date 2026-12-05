@@ -806,6 +806,7 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
+    bool kv_unified_set    = false; // --kv-unified or --no-kv-unified was set
     int32_t n_seq_tree     = 0;     // UZU-1T (LLAMA_SPEC_TREE): extra target sequences for tree verify paths (server sets it, 0 = none)
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
@@ -1060,6 +1061,12 @@ struct common_params {
     std::string tts_speaker_file = "";
 
     bool is_gen_docs = false; // whether we are running inside llama-gen-docs
+
+    static constexpr int32_t n_parallel_auto_slots = 4;
+
+    bool kv_unified_for_auto_slots() const {
+        return kv_unified_set ? kv_unified : !slot_ctx.empty() || kv_unified_per_slot > 0;
+    }
 };
 
 // call once at the start of a program if it uses libcommon
