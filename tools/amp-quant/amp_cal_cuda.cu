@@ -15,8 +15,6 @@ namespace amp {
 
 namespace {
 
-static constexpr int64_t AMP_CAL_DEFAULT_TILE = 4096; // 4096*4096*4 B = 64 MiB VRAM cap!
-
 static bool cu_ok(cudaError_t e, const char * where) {
     if (e == cudaSuccess) return true;
     fprintf(stderr, "[amp-cal-cuda] CUDA error at %s: %s\n", where, cudaGetErrorString(e));
@@ -29,8 +27,29 @@ static bool cb_ok(cublasStatus_t s, const char * where) {
     return false;
 }
 
-// GPU kernel: accumulate per-expert routed squared activations (FP32 chunk delta) + exact token counts.
-// Grid: (n_tok * n_top_k), Block: 256 threads striding across K.
+// RAII device switcher so multi-GPU ggml-cuda contexts never have their active device clobbered!
+struct CudaDeviceGuard {
+    int  prev_dev = -1;
+    bool active   = false;
+
+    explicit CudaDeviceGuard(int target_dev) {
+        if (cudaGetDevice(&prev_dev) == cudaSuccess) {
+            if (prev_dev != target_dev) {
+                if (cudaSetDevice(target_dev) == cudaSuccess) {
+                    active = true;
+                }
+            } else {
+                active = true;
+            }
+        }
+    }
+    ~CudaDeviceGuard() {
+        if (prev_dev >= 0) {
+            (void) cudaSetDevice(prev_dev);
+        }
+    }
+};
+
 static __global__ void k_amp_moe_diag_acc(
         const float * __restrict__ src1,
         const int32_t * __restrict__ ids,
@@ -66,7 +85,6 @@ static __global__ void k_amp_moe_diag_acc(
     }
 }
 
-// GPU kernel: gather routed token rows for a set of (tok, i11) pairs into contiguous [N_sel, K].
 static __global__ void k_amp_gather_rows(
         const float * __restrict__ src1,
         const int32_t * __restrict__ pair_tok,
@@ -93,90 +111,125 @@ AmpCalCudaCtx::~AmpCalCudaCtx() {
     destroy();
 }
 
-bool AmpCalCudaCtx::init(int device_id, std::string * err) {
+bool AmpCalCudaCtx::init(int default_device_id, std::string * err) {
     destroy();
-    int cur_dev = 0;
-    if (device_id >= 0) {
-        if (cudaSetDevice(device_id) != cudaSuccess) {
-            if (err) *err = "cudaSetDevice failed for device " + std::to_string(device_id);
-            return false;
-        }
-        cur_dev = device_id;
-    } else {
-        if (cudaGetDevice(&cur_dev) != cudaSuccess) {
-            if (err) *err = "no CUDA device available";
-            return false;
-        }
-    }
-    device_id_ = cur_dev;
-
-    cublasHandle_t h = nullptr;
-    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
-        if (err) *err = "cublasCreate failed";
+    int n_devs = 0;
+    if (cudaGetDeviceCount(&n_devs) != cudaSuccess || n_devs <= 0) {
+        if (err) *err = "no CUDA device available";
         return false;
     }
-    // Exact IEEE FP32 accumulation (no TF32 truncation) for high-dynamic-range outlier Hessians.
-    cublasSetMathMode(h, CUBLAS_PEDANTIC_MATH);
-    cublas_handle_ = reinterpret_cast<void *>(h);
+    int cur_dev = 0;
+    if (default_device_id >= 0 && default_device_id < n_devs) {
+        cur_dev = default_device_id;
+    } else if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev < 0 || cur_dev >= n_devs) {
+        cur_dev = 0;
+    }
+    default_dev_ = cur_dev;
+
+    // Eagerly initialize the default device to validate cuBLAS + PEDANTIC_MATH upfront.
+    if (!get_or_create_dev(default_dev_)) {
+        if (err) *err = "failed initializing cuBLAS on device " + std::to_string(default_dev_);
+        return false;
+    }
     ready_ = true;
     return true;
 }
 
 void AmpCalCudaCtx::destroy() {
-    if (d_x_scratch_)   { cudaFree(d_x_scratch_);       d_x_scratch_ = nullptr;   d_x_cap_ = 0; }
-    if (d_tile_)        { cudaFree(d_tile_);            d_tile_ = nullptr;        d_tile_cap_ = 0; }
-    if (h_tile_pinned_) { cudaFreeHost(h_tile_pinned_); h_tile_pinned_ = nullptr; h_tile_cap_ = 0; }
-    if (d_ids_scratch_) { cudaFree(d_ids_scratch_);     d_ids_scratch_ = nullptr; d_ids_cap_ = 0; }
-    if (d_moe_diag_)    { cudaFree(d_moe_diag_);        d_moe_diag_ = nullptr;    d_moe_diag_cap_ = 0; }
-    if (d_moe_cnt_)     { cudaFree(d_moe_cnt_);         d_moe_cnt_ = nullptr;     d_moe_cnt_cap_ = 0; }
-    if (cublas_handle_) {
-        cublasDestroy(reinterpret_cast<cublasHandle_t>(cublas_handle_));
-        cublas_handle_ = nullptr;
+    for (auto & kv : devs_) {
+        DevState & ds = kv.second;
+        CudaDeviceGuard guard(ds.dev_id);
+        if (ds.d_x_scratch)   { cudaFree(ds.d_x_scratch);   ds.d_x_scratch = nullptr;   ds.d_x_cap = 0; }
+        if (ds.d_tile)        { cudaFree(ds.d_tile);        ds.d_tile = nullptr;        ds.d_tile_cap = 0; }
+        if (ds.d_ids_scratch) { cudaFree(ds.d_ids_scratch); ds.d_ids_scratch = nullptr; ds.d_ids_cap = 0; }
+        if (ds.d_moe_diag)    { cudaFree(ds.d_moe_diag);    ds.d_moe_diag = nullptr;    ds.d_moe_diag_cap = 0; }
+        if (ds.d_moe_cnt)     { cudaFree(ds.d_moe_cnt);     ds.d_moe_cnt = nullptr;     ds.d_moe_cnt_cap = 0; }
+        if (ds.cublas_handle) {
+            cublasDestroy(reinterpret_cast<cublasHandle_t>(ds.cublas_handle));
+            ds.cublas_handle = nullptr;
+        }
+    }
+    devs_.clear();
+    if (h_tile_pinned_) {
+        cudaFreeHost(h_tile_pinned_);
+        h_tile_pinned_ = nullptr;
+        h_tile_cap_ = 0;
     }
     ready_ = false;
 }
 
-bool AmpCalCudaCtx::ensure_x_scratch(size_t n_floats) {
-    if (n_floats <= d_x_cap_) return true;
-    if (d_x_scratch_) { cudaFree(d_x_scratch_); d_x_scratch_ = nullptr; d_x_cap_ = 0; }
-    if (!cu_ok(cudaMalloc(&d_x_scratch_, n_floats * sizeof(float)), "malloc d_x_scratch")) return false;
-    d_x_cap_ = n_floats;
-    return true;
-}
-
-bool AmpCalCudaCtx::ensure_tile_scratch(size_t n_floats) {
-    if (n_floats <= d_tile_cap_ && n_floats <= h_tile_cap_) return true;
-    if (d_tile_)        { cudaFree(d_tile_);            d_tile_ = nullptr;        d_tile_cap_ = 0; }
-    if (h_tile_pinned_) { cudaFreeHost(h_tile_pinned_); h_tile_pinned_ = nullptr; h_tile_cap_ = 0; }
-    if (!cu_ok(cudaMalloc(&d_tile_, n_floats * sizeof(float)), "malloc d_tile")) return false;
-    if (!cu_ok(cudaMallocHost(&h_tile_pinned_, n_floats * sizeof(float)), "mallocHost h_tile_pinned")) {
-        cudaFree(d_tile_); d_tile_ = nullptr;
-        return false;
+int AmpCalCudaCtx::resolve_ptr_device(const void * ptr, bool is_dev) const {
+    if (!is_dev || !ptr) return default_dev_;
+    cudaPointerAttributes attr{};
+    const cudaError_t e = cudaPointerGetAttributes(&attr, ptr);
+    if (e == cudaSuccess && attr.device >= 0) {
+        return attr.device;
     }
-    d_tile_cap_ = n_floats;
-    h_tile_cap_ = n_floats;
+    (void) cudaGetLastError(); // clear any benign error from host pointer probe
+    return default_dev_;
+}
+
+AmpCalCudaCtx::DevState * AmpCalCudaCtx::get_or_create_dev(int dev_id) {
+    auto it = devs_.find(dev_id);
+    if (it != devs_.end()) return &it->second;
+
+    CudaDeviceGuard guard(dev_id);
+    if (!guard.active) return nullptr;
+
+    cublasHandle_t h = nullptr;
+    if (!cb_ok(cublasCreate(&h), "cublasCreate")) return nullptr;
+    if (!cb_ok(cublasSetMathMode(h, CUBLAS_PEDANTIC_MATH), "cublasSetMathMode(PEDANTIC)")) {
+        cublasDestroy(h);
+        return nullptr;
+    }
+    DevState ds;
+    ds.dev_id        = dev_id;
+    ds.cublas_handle = reinterpret_cast<void *>(h);
+    auto [ins, _] = devs_.emplace(dev_id, ds);
+    return &ins->second;
+}
+
+bool AmpCalCudaCtx::ensure_x_scratch(DevState & ds, size_t n_floats) {
+    if (n_floats <= ds.d_x_cap) return true;
+    if (ds.d_x_scratch) { cudaFree(ds.d_x_scratch); ds.d_x_scratch = nullptr; ds.d_x_cap = 0; }
+    if (!cu_ok(cudaMalloc(&ds.d_x_scratch, n_floats * sizeof(float)), "malloc d_x_scratch")) return false;
+    ds.d_x_cap = n_floats;
     return true;
 }
 
-bool AmpCalCudaCtx::ensure_ids_scratch(size_t n_ints) {
-    if (n_ints <= d_ids_cap_) return true;
-    if (d_ids_scratch_) { cudaFree(d_ids_scratch_); d_ids_scratch_ = nullptr; d_ids_cap_ = 0; }
-    if (!cu_ok(cudaMalloc(&d_ids_scratch_, n_ints * sizeof(int32_t)), "malloc d_ids_scratch")) return false;
-    d_ids_cap_ = n_ints;
+bool AmpCalCudaCtx::ensure_tile_scratch(DevState & ds, size_t n_floats) {
+    if (n_floats > ds.d_tile_cap) {
+        if (ds.d_tile) { cudaFree(ds.d_tile); ds.d_tile = nullptr; ds.d_tile_cap = 0; }
+        if (!cu_ok(cudaMalloc(&ds.d_tile, n_floats * sizeof(float)), "malloc d_tile")) return false;
+        ds.d_tile_cap = n_floats;
+    }
+    if (n_floats > h_tile_cap_) {
+        if (h_tile_pinned_) { cudaFreeHost(h_tile_pinned_); h_tile_pinned_ = nullptr; h_tile_cap_ = 0; }
+        if (!cu_ok(cudaMallocHost(&h_tile_pinned_, n_floats * sizeof(float)), "mallocHost h_tile_pinned")) return false;
+        h_tile_cap_ = n_floats;
+    }
     return true;
 }
 
-bool AmpCalCudaCtx::ensure_moe_diag_scratch(size_t n_experts, size_t K) {
+bool AmpCalCudaCtx::ensure_ids_scratch(DevState & ds, size_t n_ints) {
+    if (n_ints <= ds.d_ids_cap) return true;
+    if (ds.d_ids_scratch) { cudaFree(ds.d_ids_scratch); ds.d_ids_scratch = nullptr; ds.d_ids_cap = 0; }
+    if (!cu_ok(cudaMalloc(&ds.d_ids_scratch, n_ints * sizeof(int32_t)), "malloc d_ids_scratch")) return false;
+    ds.d_ids_cap = n_ints;
+    return true;
+}
+
+bool AmpCalCudaCtx::ensure_moe_diag_scratch(DevState & ds, size_t n_experts, size_t K) {
     const size_t need_d = n_experts * K;
-    if (need_d > d_moe_diag_cap_) {
-        if (d_moe_diag_) { cudaFree(d_moe_diag_); d_moe_diag_ = nullptr; d_moe_diag_cap_ = 0; }
-        if (!cu_ok(cudaMalloc(&d_moe_diag_, need_d * sizeof(float)), "malloc d_moe_diag")) return false;
-        d_moe_diag_cap_ = need_d;
+    if (need_d > ds.d_moe_diag_cap) {
+        if (ds.d_moe_diag) { cudaFree(ds.d_moe_diag); ds.d_moe_diag = nullptr; ds.d_moe_diag_cap = 0; }
+        if (!cu_ok(cudaMalloc(&ds.d_moe_diag, need_d * sizeof(float)), "malloc d_moe_diag")) return false;
+        ds.d_moe_diag_cap = need_d;
     }
-    if (n_experts > d_moe_cnt_cap_) {
-        if (d_moe_cnt_) { cudaFree(d_moe_cnt_); d_moe_cnt_ = nullptr; d_moe_cnt_cap_ = 0; }
-        if (!cu_ok(cudaMalloc(&d_moe_cnt_, n_experts * sizeof(uint32_t)), "malloc d_moe_cnt")) return false;
-        d_moe_cnt_cap_ = n_experts;
+    if (n_experts > ds.d_moe_cnt_cap) {
+        if (ds.d_moe_cnt) { cudaFree(ds.d_moe_cnt); ds.d_moe_cnt = nullptr; ds.d_moe_cnt_cap = 0; }
+        if (!cu_ok(cudaMalloc(&ds.d_moe_cnt, n_experts * sizeof(uint32_t)), "malloc d_moe_cnt")) return false;
+        ds.d_moe_cnt_cap = n_experts;
     }
     return true;
 }
@@ -191,70 +244,64 @@ bool AmpCalCudaCtx::accumulate_syrk_upper(
         double * diag_acc_f64,
         int64_t tile_size_override) {
     if (!ready_ || !X_ptr || !H_triu_acc_f64 || K <= 0 || N_tok <= 0 || lda < K) return false;
-    auto handle = reinterpret_cast<cublasHandle_t>(cublas_handle_);
 
-    // Ensure X is on GPU (zero copy when src1->data is already on GPU!).
+    const int dev_id = resolve_ptr_device(X_ptr, is_device_ptr);
+    DevState * ds = get_or_create_dev(dev_id);
+    if (!ds) return false;
+
+    CudaDeviceGuard guard(dev_id);
+    if (!guard.active) return false;
+    auto handle = reinterpret_cast<cublasHandle_t>(ds->cublas_handle);
+
     const float * d_X = X_ptr;
     int64_t eff_lda = lda;
     if (!is_device_ptr) {
         const size_t n_f = (size_t) N_tok * (size_t) K;
-        if (!ensure_x_scratch(n_f)) return false;
+        if (!ensure_x_scratch(*ds, n_f)) return false;
         if (lda == K) {
-            if (!cu_ok(cudaMemcpy(d_x_scratch_, X_ptr, n_f * sizeof(float), cudaMemcpyHostToDevice), "H2D X")) return false;
+            if (!cu_ok(cudaMemcpy(ds->d_x_scratch, X_ptr, n_f * sizeof(float), cudaMemcpyHostToDevice), "H2D X")) return false;
         } else {
             if (!cu_ok(cudaMemcpy2D(
-                    d_x_scratch_, (size_t) K * sizeof(float),
+                    ds->d_x_scratch, (size_t) K * sizeof(float),
                     X_ptr, (size_t) lda * sizeof(float),
                     (size_t) K * sizeof(float), (size_t) N_tok,
                     cudaMemcpyHostToDevice), "H2D2D X")) {
                 return false;
             }
         }
-        d_X = d_x_scratch_;
+        d_X = ds->d_x_scratch;
         eff_lda = K;
     }
 
-    const int64_t T = (tile_size_override > 0) ? tile_size_override : std::min<int64_t>(K, AMP_CAL_DEFAULT_TILE);
-    if (!ensure_tile_scratch((size_t) T * (size_t) T)) return false;
+    const int64_t T = (tile_size_override > 0)
+        ? std::min<int64_t>(tile_size_override, AMP_CAL_MAX_CUDA_TILE)
+        : std::min<int64_t>(K, AMP_CAL_MAX_CUDA_TILE);
+    if (!ensure_tile_scratch(*ds, (size_t) T * (size_t) T)) return false;
 
     const float alpha = 1.0f;
     const float beta  = 0.0f;
 
-    // Precompute row offsets into row-major upper triangle: row r starts at r*K - r*(r-1)/2.
     auto triu_row_off = [&](int64_t r) -> size_t {
         return (size_t) r * (size_t) K - (size_t) r * (size_t) (r - 1) / 2u;
     };
 
-    // Remember column-major cuBLAS layout:
-    //   X (row-major [N_tok, K], row stride eff_lda) == column-major matrix A of shape [K, N_tok] with lda = eff_lda.
-    //   Therefore A * A^T = sum_t x_t x_t^T (symmetric [K, K]).
-    //   For diagonal tile [r0..r0+mr):
-    //     cublasSsyrk(CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, mr, N_tok, 1, d_X + r0, eff_lda, 0, d_tile, mr)
-    //     writes column-major lower triangle (i >= j), i.e., d_tile[j * mr + i] = H[r0 + i, r0 + j] for i >= j.
-    //     By symmetry H[r0 + j, r0 + i] == H[r0 + i, r0 + j], so scanning row j (j <= i) reads contiguous memory!
-    //   For off-diagonal upper tile r0 < c0 (rows [r0..r0+mr), cols [c0..c0+mc)):
-    //     We want block B_rowmajor[dr, dc] = H[r0 + dr, c0 + dc] = (A_c * A_r^T)^T in col-major:
-    //     C_colmajor[mc, mr] = A_c[mc, N_tok] * A_r[mr, N_tok]^T -> C_colmajor[dc + dr * mc] = H[r0 + dr, c0 + dc]!
-    //     That means C_colmajor is ALREADY row-major [mr, mc] with contiguous dc!!
     for (int64_t r0 = 0; r0 < K; r0 += T) {
         const int64_t mr = std::min<int64_t>(T, K - r0);
 
-        // 1. Diagonal tile (r0, r0)
         if (!cb_ok(cublasSsyrk(
                 handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
                 (int) mr, (int) N_tok,
                 &alpha, d_X + r0, (int) eff_lda,
-                &beta, d_tile_, (int) mr), "cublasSsyrk diag")) {
+                &beta, ds->d_tile, (int) mr), "cublasSsyrk diag")) {
             return false;
         }
         const size_t diag_bytes = (size_t) mr * (size_t) mr * sizeof(float);
-        if (!cu_ok(cudaMemcpy(h_tile_pinned_, d_tile_, diag_bytes, cudaMemcpyDeviceToHost), "D2H diag tile")) {
+        if (!cu_ok(cudaMemcpy(h_tile_pinned_, ds->d_tile, diag_bytes, cudaMemcpyDeviceToHost), "D2H diag tile")) {
             return false;
         }
         for (int64_t dr = 0; dr < mr; ++dr) {
             const int64_t r = r0 + dr;
             double * dst_row = H_triu_acc_f64 + triu_row_off(r);
-            // Column dr of column-major lower triangle holds entries [dr .. mr-1] contiguously!
             const float * src_col = h_tile_pinned_ + (size_t) dr * (size_t) mr + (size_t) dr;
             const int64_t len = mr - dr;
             if (diag_acc_f64) {
@@ -265,10 +312,8 @@ bool AmpCalCudaCtx::accumulate_syrk_upper(
             }
         }
 
-        // 2. Off-diagonal upper tiles (r0, c0) for c0 > r0
         for (int64_t c0 = r0 + mr; c0 < K; c0 += T) {
             const int64_t mc = std::min<int64_t>(T, K - c0);
-            // C_col[mc, mr] = A_c[mc, N_tok] * A_r[mr, N_tok]^T -> C_col[dr * mc + dc] = H[r0 + dr, c0 + dc]
             if (!cb_ok(cublasSgemm(
                     handle, CUBLAS_OP_N, CUBLAS_OP_T,
                     (int) mc, (int) mr, (int) N_tok,
@@ -276,11 +321,11 @@ bool AmpCalCudaCtx::accumulate_syrk_upper(
                     d_X + c0, (int) eff_lda,
                     d_X + r0, (int) eff_lda,
                     &beta,
-                    d_tile_, (int) mc), "cublasSgemm offdiag")) {
+                    ds->d_tile, (int) mc), "cublasSgemm offdiag")) {
                 return false;
             }
             const size_t off_bytes = (size_t) mr * (size_t) mc * sizeof(float);
-            if (!cu_ok(cudaMemcpy(h_tile_pinned_, d_tile_, off_bytes, cudaMemcpyDeviceToHost), "D2H offdiag tile")) {
+            if (!cu_ok(cudaMemcpy(h_tile_pinned_, ds->d_tile, off_bytes, cudaMemcpyDeviceToHost), "D2H offdiag tile")) {
                 return false;
             }
             for (int64_t dr = 0; dr < mr; ++dr) {
@@ -293,7 +338,6 @@ bool AmpCalCudaCtx::accumulate_syrk_upper(
             }
         }
     }
-
     return true;
 }
 
@@ -315,15 +359,23 @@ bool AmpCalCudaCtx::accumulate_moe_diag(
     if (!ready_ || !src1_ptr || !ids_ptr || !diag_acc_f64 || !counts_acc) return false;
     if (K <= 0 || src1_ne1 <= 0 || n_top_k <= 0 || n_tok <= 0 || n_experts <= 0) return false;
 
-    if (!ensure_moe_diag_scratch((size_t) n_experts, (size_t) K)) return false;
+    const int src1_dev = resolve_ptr_device(src1_ptr, src1_is_dev);
+    const int ids_dev  = resolve_ptr_device(ids_ptr, ids_is_dev);
+    const int dev_id   = src1_is_dev ? src1_dev : (ids_is_dev ? ids_dev : default_dev_);
+
+    DevState * ds = get_or_create_dev(dev_id);
+    if (!ds) return false;
+    CudaDeviceGuard guard(dev_id);
+    if (!guard.active) return false;
+
+    if (!ensure_moe_diag_scratch(*ds, (size_t) n_experts, (size_t) K)) return false;
 
     const float * d_src1 = src1_ptr;
     int64_t eff_nb1_f = src1_nb1_f;
     int64_t eff_nb2_f = src1_nb2_f;
     if (!src1_is_dev) {
         const size_t total_f = (size_t) n_tok * (size_t) src1_ne1 * (size_t) K;
-        if (!ensure_x_scratch(total_f)) return false;
-        // Pack host src1 contiguously [n_tok, src1_ne1, K] before single H2D copy.
+        if (!ensure_x_scratch(*ds, total_f)) return false;
         std::vector<float> tmp(total_f);
         for (int64_t t = 0; t < n_tok; ++t) {
             for (int64_t i11 = 0; i11 < src1_ne1; ++i11) {
@@ -333,28 +385,40 @@ bool AmpCalCudaCtx::accumulate_moe_diag(
                     (size_t) K * sizeof(float));
             }
         }
-        if (!cu_ok(cudaMemcpy(d_x_scratch_, tmp.data(), total_f * sizeof(float), cudaMemcpyHostToDevice), "H2D moe src1")) return false;
-        d_src1 = d_x_scratch_;
+        if (!cu_ok(cudaMemcpy(ds->d_x_scratch, tmp.data(), total_f * sizeof(float), cudaMemcpyHostToDevice), "H2D moe src1")) return false;
+        d_src1 = ds->d_x_scratch;
         eff_nb1_f = K;
         eff_nb2_f = src1_ne1 * K;
     }
 
     const int32_t * d_ids = ids_ptr;
     int64_t eff_ids_nb1 = ids_nb1_i;
-    if (!ids_is_dev) {
+    // If ids lives on host OR on a different GPU than src1, copy ids cleanly to dev_id!
+    if (!ids_is_dev || ids_dev != dev_id) {
         const size_t n_i = (size_t) n_tok * (size_t) n_top_k;
-        if (!ensure_ids_scratch(n_i)) return false;
         std::vector<int32_t> tmp_i(n_i);
-        for (int64_t t = 0; t < n_tok; ++t) {
-            std::memcpy(tmp_i.data() + (size_t) t * (size_t) n_top_k, ids_ptr + t * ids_nb1_i, (size_t) n_top_k * sizeof(int32_t));
+        if (!ids_is_dev) {
+            for (int64_t t = 0; t < n_tok; ++t) {
+                std::memcpy(tmp_i.data() + (size_t) t * (size_t) n_top_k, ids_ptr + t * ids_nb1_i, (size_t) n_top_k * sizeof(int32_t));
+            }
+        } else {
+            CudaDeviceGuard g_ids(ids_dev);
+            if (ids_nb1_i == n_top_k) {
+                if (!cu_ok(cudaMemcpy(tmp_i.data(), ids_ptr, n_i * sizeof(int32_t), cudaMemcpyDeviceToHost), "D2H cross-dev ids")) return false;
+            } else {
+                if (!cu_ok(cudaMemcpy2D(tmp_i.data(), (size_t) n_top_k * sizeof(int32_t),
+                                        ids_ptr, (size_t) ids_nb1_i * sizeof(int32_t),
+                                        (size_t) n_top_k * sizeof(int32_t), (size_t) n_tok, cudaMemcpyDeviceToHost), "D2H2D cross-dev ids")) return false;
+            }
         }
-        if (!cu_ok(cudaMemcpy(d_ids_scratch_, tmp_i.data(), n_i * sizeof(int32_t), cudaMemcpyHostToDevice), "H2D moe ids")) return false;
-        d_ids = d_ids_scratch_;
+        if (!ensure_ids_scratch(*ds, n_i)) return false;
+        if (!cu_ok(cudaMemcpy(ds->d_ids_scratch, tmp_i.data(), n_i * sizeof(int32_t), cudaMemcpyHostToDevice), "H2D moe ids")) return false;
+        d_ids = ds->d_ids_scratch;
         eff_ids_nb1 = n_top_k;
     }
 
-    if (!cu_ok(cudaMemset(d_moe_diag_, 0, (size_t) n_experts * (size_t) K * sizeof(float)), "memset d_moe_diag") ||
-        !cu_ok(cudaMemset(d_moe_cnt_, 0, (size_t) n_experts * sizeof(uint32_t)), "memset d_moe_cnt")) {
+    if (!cu_ok(cudaMemset(ds->d_moe_diag, 0, (size_t) n_experts * (size_t) K * sizeof(float)), "memset d_moe_diag") ||
+        !cu_ok(cudaMemset(ds->d_moe_cnt, 0, (size_t) n_experts * sizeof(uint32_t)), "memset d_moe_cnt")) {
         return false;
     }
 
@@ -362,13 +426,13 @@ bool AmpCalCudaCtx::accumulate_moe_diag(
     k_amp_moe_diag_acc<<<(unsigned) n_items, 256>>>(
         d_src1, d_ids, K, src1_ne1, eff_nb1_f, eff_nb2_f,
         n_top_k, n_tok, eff_ids_nb1, n_experts,
-        d_moe_diag_, d_moe_cnt_);
+        ds->d_moe_diag, ds->d_moe_cnt);
     if (!cu_ok(cudaGetLastError(), "k_amp_moe_diag_acc launch")) return false;
 
     std::vector<float> h_diag((size_t) n_experts * (size_t) K);
     std::vector<uint32_t> h_cnt((size_t) n_experts);
-    if (!cu_ok(cudaMemcpy(h_diag.data(), d_moe_diag_, h_diag.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H moe diag") ||
-        !cu_ok(cudaMemcpy(h_cnt.data(), d_moe_cnt_, h_cnt.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost), "D2H moe cnt")) {
+    if (!cu_ok(cudaMemcpy(h_diag.data(), ds->d_moe_diag, h_diag.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H moe diag") ||
+        !cu_ok(cudaMemcpy(h_cnt.data(), ds->d_moe_cnt, h_cnt.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost), "D2H moe cnt")) {
         return false;
     }
 
@@ -401,11 +465,15 @@ bool AmpCalCudaCtx::accumulate_moe_small_k_full(
         double * expert_triu_acc_f64,
         uint64_t * counts_acc) {
     if (!ready_ || !src1_ptr || !ids_ptr || !pooled_triu_acc_f64 || !expert_triu_acc_f64 || !counts_acc) return false;
-    if (K <= 0 || K > AMP_CAL_DEFAULT_TILE || n_tok <= 0 || n_top_k <= 0 || n_experts <= 0) return false;
+    if (K <= 0 || K > AMP_CAL_MAX_CUDA_TILE || src1_ne1 <= 0 || n_tok <= 0 || n_top_k <= 0 || n_experts <= 0) return false;
 
-    // Copy tiny ids tensor to host so we can bucket routed tokens cleanly per expert.
+    const int src1_dev = resolve_ptr_device(src1_ptr, src1_is_dev);
+    const int ids_dev  = resolve_ptr_device(ids_ptr, ids_is_dev);
+    const int dev_id   = src1_is_dev ? src1_dev : default_dev_;
+
     std::vector<int32_t> h_ids((size_t) n_tok * (size_t) n_top_k);
     if (ids_is_dev) {
+        CudaDeviceGuard g_ids(ids_dev);
         if (ids_nb1_i == n_top_k) {
             if (!cu_ok(cudaMemcpy(h_ids.data(), ids_ptr, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "D2H ids")) return false;
         } else {
@@ -423,7 +491,6 @@ bool AmpCalCudaCtx::accumulate_moe_small_k_full(
         }
     }
 
-    // Bucket (tok, i11) pairs per expert.
     std::vector<std::vector<int32_t>> b_tok((size_t) n_experts);
     std::vector<std::vector<int32_t>> b_i11((size_t) n_experts);
     int64_t total_pairs = 0;
@@ -438,7 +505,6 @@ bool AmpCalCudaCtx::accumulate_moe_small_k_full(
     }
     if (total_pairs == 0) return true;
 
-    // Flatten pairs ordered by expert so a single gather populates contiguous per-expert slices in d_x_scratch_!
     std::vector<int32_t> flat_tok;
     std::vector<int32_t> flat_i11;
     flat_tok.reserve((size_t) total_pairs);
@@ -451,18 +517,23 @@ bool AmpCalCudaCtx::accumulate_moe_small_k_full(
     }
     exp_off[(size_t) n_experts] = (int64_t) flat_tok.size();
 
-    if (!ensure_x_scratch((size_t) total_pairs * (size_t) K)) return false;
+    DevState * ds = get_or_create_dev(dev_id);
+    if (!ds) return false;
+    CudaDeviceGuard guard(dev_id);
+    if (!guard.active) return false;
+
+    if (!ensure_x_scratch(*ds, (size_t) total_pairs * (size_t) K)) return false;
 
     if (src1_is_dev) {
-        if (!ensure_ids_scratch((size_t) total_pairs * 2u)) return false;
-        int32_t * d_ptok = d_ids_scratch_;
-        int32_t * d_pi11 = d_ids_scratch_ + total_pairs;
+        if (!ensure_ids_scratch(*ds, (size_t) total_pairs * 2u)) return false;
+        int32_t * d_ptok = ds->d_ids_scratch;
+        int32_t * d_pi11 = ds->d_ids_scratch + total_pairs;
         if (!cu_ok(cudaMemcpy(d_ptok, flat_tok.data(), (size_t) total_pairs * sizeof(int32_t), cudaMemcpyHostToDevice), "H2D ptok") ||
             !cu_ok(cudaMemcpy(d_pi11, flat_i11.data(), (size_t) total_pairs * sizeof(int32_t), cudaMemcpyHostToDevice), "H2D pi11")) {
             return false;
         }
         k_amp_gather_rows<<<(unsigned) total_pairs, 256>>>(
-            src1_ptr, d_ptok, d_pi11, K, src1_nb1_f, src1_nb2_f, total_pairs, d_x_scratch_);
+            src1_ptr, d_ptok, d_pi11, K, src1_nb1_f, src1_nb2_f, total_pairs, ds->d_x_scratch);
         if (!cu_ok(cudaGetLastError(), "k_amp_gather_rows launch")) return false;
     } else {
         std::vector<float> h_gathered((size_t) total_pairs * (size_t) K);
@@ -474,15 +545,14 @@ bool AmpCalCudaCtx::accumulate_moe_small_k_full(
                 src1_ptr + i11 * src1_nb1_f + tok * src1_nb2_f,
                 (size_t) K * sizeof(float));
         }
-        if (!cu_ok(cudaMemcpy(d_x_scratch_, h_gathered.data(), h_gathered.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D gathered moe")) {
+        if (!cu_ok(cudaMemcpy(ds->d_x_scratch, h_gathered.data(), h_gathered.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D gathered moe")) {
             return false;
         }
     }
 
-    // Now compute exact SYRK for each active expert and accumulate into both expert_triu and pooled_triu!
     const size_t n_tri = (size_t) K * (size_t) (K + 1) / 2u;
-    if (!ensure_tile_scratch((size_t) K * (size_t) K)) return false;
-    auto handle = reinterpret_cast<cublasHandle_t>(cublas_handle_);
+    if (!ensure_tile_scratch(*ds, (size_t) K * (size_t) K)) return false;
+    auto handle = reinterpret_cast<cublasHandle_t>(ds->cublas_handle);
     const float alpha = 1.0f;
     const float beta  = 0.0f;
 
@@ -491,15 +561,15 @@ bool AmpCalCudaCtx::accumulate_moe_small_k_full(
         if (n_e <= 0) continue;
         counts_acc[e] += (uint64_t) n_e;
 
-        const float * d_Xe = d_x_scratch_ + (size_t) exp_off[(size_t) e] * (size_t) K;
+        const float * d_Xe = ds->d_x_scratch + (size_t) exp_off[(size_t) e] * (size_t) K;
         if (!cb_ok(cublasSsyrk(
                 handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
                 (int) K, (int) n_e,
                 &alpha, d_Xe, (int) K,
-                &beta, d_tile_, (int) K), "cublasSsyrk moe expert")) {
+                &beta, ds->d_tile, (int) K), "cublasSsyrk moe expert")) {
             return false;
         }
-        if (!cu_ok(cudaMemcpy(h_tile_pinned_, d_tile_, (size_t) K * (size_t) K * sizeof(float), cudaMemcpyDeviceToHost), "D2H moe expert")) {
+        if (!cu_ok(cudaMemcpy(h_tile_pinned_, ds->d_tile, (size_t) K * (size_t) K * sizeof(float), cudaMemcpyDeviceToHost), "D2H moe expert")) {
             return false;
         }
 

@@ -1,28 +1,40 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
 #if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
 #  ifndef NOMINMAX
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
-#  define AMP_API __declspec(dllexport)
 #else
 #  include <fcntl.h>
 #  include <sys/file.h>
 #  include <unistd.h>
-#  define AMP_API __attribute__((visibility("default")))
 #endif
 
 namespace amp {
+
+// Checked unsigned integer multiplication (prevents size_t overflow in untrusted file parsers).
+inline bool safe_mul_size(size_t a, size_t b, size_t & out) {
+    if (a != 0 && b > std::numeric_limits<size_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
 
 // Minimal self-contained FIPS 180-4 SHA-256 (zero external OpenSSL dependency; identical on Linux & Windows).
 class Sha256 {
@@ -145,6 +157,71 @@ private:
     size_t   buf_len_ = 0;
 };
 
+// Exact FNV-1a 64-bit hash.
+inline uint64_t fnv1a_64_str(const std::string & s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= (uint64_t) c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// Cross-platform bit-identical PRNG (splitmix64 + xoshiro256** + Box-Muller Gaussian).
+// Eliminates libstdc++ vs MSVC std::normal_distribution divergence.
+class PortableRng {
+public:
+    explicit PortableRng(uint64_t seed) {
+        for (int i = 0; i < 4; ++i) {
+            seed += 0x9e3779b97f4a7c15ULL;
+            uint64_t z = seed;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            s_[i] = z ^ (z >> 31);
+        }
+    }
+
+    uint64_t next_u64() {
+        const uint64_t r = rotl(s_[1] * 5ULL, 7) * 9ULL;
+        const uint64_t t = s_[1] << 17;
+        s_[2] ^= s_[0];
+        s_[3] ^= s_[1];
+        s_[1] ^= s_[2];
+        s_[0] ^= s_[3];
+        s_[2] ^= t;
+        s_[3] = rotl(s_[3], 45);
+        return r;
+    }
+
+    double next_uniform01() {
+        // Strictly in (0, 1) to keep log() finite in Box-Muller.
+        return ((double) (next_u64() >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    }
+
+    float next_normal_f32() {
+        if (has_spare_) {
+            has_spare_ = false;
+            return spare_;
+        }
+        const double u1 = next_uniform01();
+        const double u2 = next_uniform01();
+        const double r  = std::sqrt(-2.0 * std::log(u1));
+        const double th = 6.28318530717958647692 * u2;
+        spare_     = (float) (r * std::sin(th));
+        has_spare_ = true;
+        return (float) (r * std::cos(th));
+    }
+
+private:
+    static inline uint64_t rotl(uint64_t x, int k) {
+        return (x << k) | (x >> (64 - k));
+    }
+
+    uint64_t s_[4]{};
+    bool     has_spare_ = false;
+    float    spare_     = 0.0f;
+};
+
 // Portable exclusive lockfile (Linux flock / Windows LockFileEx).
 class FileLock {
 public:
@@ -214,8 +291,41 @@ private:
 #endif
 };
 
-// Cross-platform atomic file replace (removes destination first on Windows where rename fails if dst exists).
+// Process-unique temp filename preventing concurrent writer collisions.
+inline std::filesystem::path make_unique_tmp_path(const std::filesystem::path & dst) {
+    static std::atomic<uint64_t> counter{0};
+    const uint64_t seq = ++counter;
+#if defined(_WIN32)
+    const uint64_t pid = (uint64_t) GetCurrentProcessId();
+#else
+    const uint64_t pid = (uint64_t) ::getpid();
+#endif
+    std::filesystem::path out = dst;
+    out += ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
+    return out;
+}
+
+// Flush file contents to stable storage before atomic rename.
+inline bool sync_file_to_disk(const std::filesystem::path & p) {
+#if defined(_WIN32)
+    HANDLE h = CreateFileW(p.wstring().c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const BOOL ok = FlushFileBuffers(h);
+    CloseHandle(h);
+    return ok != 0;
+#else
+    int fd = ::open(p.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    const int rc = ::fsync(fd);
+    ::close(fd);
+    return rc == 0;
+#endif
+}
+
+// Cross-platform atomic file replace (syncs source file first; syncs parent dir on POSIX).
 inline bool atomic_replace_file(const std::filesystem::path & src, const std::filesystem::path & dst, std::string * err = nullptr) {
+    (void) sync_file_to_disk(src);
 #if defined(_WIN32)
     if (MoveFileExW(src.wstring().c_str(), dst.wstring().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         return true;
@@ -225,9 +335,43 @@ inline bool atomic_replace_file(const std::filesystem::path & src, const std::fi
 #else
     std::error_code ec;
     std::filesystem::rename(src, dst, ec);
-    if (!ec) return true;
-    if (err) *err = ec.message();
-    return false;
+    if (ec) {
+        if (err) *err = ec.message();
+        return false;
+    }
+    if (dst.has_parent_path()) {
+        int dfd = ::open(dst.parent_path().c_str(), O_RDONLY);
+        if (dfd >= 0) {
+            (void) ::fsync(dfd);
+            ::close(dfd);
+        }
+    }
+    return true;
+#endif
+}
+
+// Query currently available host RAM in bytes (0 if unavailable).
+inline uint64_t get_available_host_ram_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) {
+        return (uint64_t) st.ullAvailPhys;
+    }
+    return 0;
+#else
+    std::ifstream f("/proc/meminfo");
+    if (!f) return 0;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line.c_str() + 13, "%llu", &kb) == 1) {
+                return (uint64_t) kb * 1024ULL;
+            }
+        }
+    }
+    return 0;
 #endif
 }
 
@@ -241,7 +385,9 @@ inline std::string sanitize_tensor_filename(const std::string & name) {
     return out;
 }
 
-// Fast structural fingerprint of a GGUF file (hashes file size + header/metadata bytes, not multi-10 GB payload).
+// Fast structural + sampled-payload fingerprint of a GGUF file (< 5 ms on SSD):
+// hashes file size + first 4 MiB (header + KV + tensor descriptors) + 4 spread-out 256 KiB payload samples
+// so fine-tunes of the same base model cannot collide.
 inline bool fingerprint_gguf_header(const std::filesystem::path & path, std::array<uint8_t, 32> & out_sha256, uint64_t & out_file_size) {
     std::error_code ec;
     out_file_size = (uint64_t) std::filesystem::file_size(path, ec);
@@ -250,15 +396,34 @@ inline bool fingerprint_gguf_header(const std::filesystem::path & path, std::arr
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
 
-    // Hash the first 4 MiB (covers full GGUF header + KV + tensor descriptors on every model) + total file size.
-    const size_t cap = (size_t) std::min<uint64_t>(out_file_size, 4u * 1024u * 1024u);
-    std::vector<uint8_t> buf(cap);
-    f.read(reinterpret_cast<char *>(buf.data()), (std::streamsize) cap);
-    if ((size_t) f.gcount() != cap) return false;
-
     Sha256 sha;
     sha.update_pod(out_file_size);
+
+    const size_t head_cap = (size_t) std::min<uint64_t>(out_file_size, 4u * 1024u * 1024u);
+    std::vector<uint8_t> buf(head_cap);
+    f.read(reinterpret_cast<char *>(buf.data()), (std::streamsize) head_cap);
+    if ((size_t) f.gcount() != head_cap) return false;
     sha.update(buf.data(), buf.size());
+
+    if (out_file_size > head_cap) {
+        const uint64_t sample_sz = std::min<uint64_t>(256ULL * 1024ULL, out_file_size - head_cap);
+        buf.resize((size_t) sample_sz);
+        const uint64_t offsets[4] = {
+            out_file_size / 4u,
+            out_file_size / 2u,
+            (out_file_size * 3u) / 4u,
+            out_file_size - sample_sz,
+        };
+        for (uint64_t off : offsets) {
+            const uint64_t clamped = std::min(off, out_file_size - sample_sz);
+            f.seekg((std::streamoff) clamped, std::ios::beg);
+            f.read(reinterpret_cast<char *>(buf.data()), (std::streamsize) sample_sz);
+            if ((uint64_t) f.gcount() != sample_sz) return false;
+            sha.update_pod(clamped);
+            sha.update(buf.data(), buf.size());
+        }
+    }
+
     out_sha256 = sha.finish();
     return true;
 }

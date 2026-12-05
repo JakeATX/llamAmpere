@@ -165,19 +165,19 @@ ORDER BY c.cohort_day DESC, day_offset ASC;
 
 static const char * kAgenticSeeds[] = {
     R"(User: Inspect the repository build failure in the CUDA matrix multiplication test, identify the root cause, and propose a minimal patch.
-Assistant: I will inspect the failing test output and the kernel launch configuration first.
+Agent: I will inspect the failing test output and the kernel launch configuration first.
 <tool_call>{"name": "run_command", "arguments": {"cmd": "ctest --output-on-failure -R test_gemm_tiled"}}</tool_call>
 <tool_result>{"exit_code": 1, "stdout": "FAIL: mismatch at row=129 col=412 expected=0.148291 got=0.000000 (M=257, N=512, K=1024)\n"}</tool_result>
-Assistant: Notice the failure occurs at row 129 when M=257 is not divisible by the tile height 128. Let me inspect the grid calculation in `src/gemm_tiled.cu`.
+Agent: Notice the failure occurs at row 129 when M=257 is not divisible by the tile height 128. Let me inspect the grid calculation in `src/gemm_tiled.cu`.
 <tool_call>{"name": "read_file", "arguments": {"path": "src/gemm_tiled.cu", "start_line": 40, "end_line": 75}}</tool_call>
 <tool_result>{"content": "dim3 grid(M / 128, (N + 127) / 128);\ndim3 block(256);\ngemm_kernel<<<grid, block, 0, stream>>>(A, B, C, M, N, K);\n"}</tool_result>
-Assistant: Found the bug: `grid.x` uses truncating integer division `M / 128` instead of `(M + 127) / 128`, dropping the final partial tile when `M % 128 != 0`. The fix is to change `grid.x` to `(M + 127) / 128` and keep the existing bounds guard `if (row < M && col < N)` inside the epilogue store.
+Agent: Found the bug: `grid.x` uses truncating integer division `M / 128` instead of `(M + 127) / 128`, dropping the final partial tile when `M % 128 != 0`. The fix is to change `grid.x` to `(M + 127) / 128` and keep the existing bounds guard `if (row < M && col < N)` inside the epilogue store.
 )",
     R"(User: Compare the three storage nodes in the cluster inventory and draft a JSON migration plan moving shards off any node above 85% utilization.
-Assistant: Fetching current disk metrics across storage nodes.
+Agent: Fetching current disk metrics across storage nodes.
 <tool_call>{"name": "query_metrics", "arguments": {"service": "shard-store", "metrics": ["disk_used_pct", "iops_p99", "free_gib"]}}</tool_call>
 <tool_result>{"nodes": [{"id": "nvme-01", "disk_used_pct": 91.4, "free_gib": 312, "shards": ["s00", "s04", "s09", "s12"]}, {"id": "nvme-02", "disk_used_pct": 54.2, "free_gib": 1680, "shards": ["s01", "s05"]}, {"id": "nvme-03", "disk_used_pct": 48.7, "free_gib": 1890, "shards": ["s02", "s06"]}]}</tool_result>
-Assistant: Here is the balanced migration plan keeping every node below 75% utilization:
+Agent: Here is the balanced migration plan keeping every node below 75% utilization:
 ```json
 {
   "plan_version": 2,
@@ -190,7 +190,7 @@ Assistant: Here is the balanced migration plan keeping every node below 75% util
 ```
 )",
     R"(User: Summarize the incident timeline from the attached deployment logs and list concrete preventive controls.
-Assistant: Reviewing the service logs from 14:00 to 15:30 UTC:
+Agent: Reviewing the service logs from 14:00 to 15:30 UTC:
 1. 14:12 UTC — Canary rollout of worker image v4.18.2 increased connection pool timeout from 2s to 30s without raising upstream max_connections.
 2. 14:19 UTC — Queue depth grew from 18 to 4,200 pending requests as stalled workers held idle database sockets open.
 3. 14:24 UTC — Health check probe timed out on 6 of 12 pods; load balancer began shedding traffic with HTTP 503.

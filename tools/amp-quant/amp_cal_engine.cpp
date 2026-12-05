@@ -15,10 +15,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <numeric>
-#include <random>
 #include <set>
 #include <thread>
 #include <unordered_map>
@@ -159,6 +159,60 @@ bool amp_cal_cpu_moe_small_k_full(
     return true;
 }
 
+bool amp_cal_gather_strided_f32(
+        const char * src_bytes,
+        size_t src_nbytes,
+        int64_t K,
+        int64_t ne1,
+        int64_t ne2,
+        int64_t ne3,
+        size_t nb0,
+        size_t nb1,
+        size_t nb2,
+        size_t nb3,
+        std::vector<float> & out_contig) {
+    if (!src_bytes || K <= 0 || ne1 <= 0 || ne2 <= 0 || ne3 <= 0) return false;
+    size_t n_rows = 0;
+    if (!safe_mul_size((size_t) ne1, (size_t) ne2, n_rows)) return false;
+    if (!safe_mul_size(n_rows, (size_t) ne3, n_rows)) return false;
+    size_t total_f = 0;
+    if (!safe_mul_size(n_rows, (size_t) K, total_f)) return false;
+
+    const size_t max_off =
+        (size_t) (ne3 - 1) * nb3 +
+        (size_t) (ne2 - 1) * nb2 +
+        (size_t) (ne1 - 1) * nb1 +
+        (size_t) (K   - 1) * nb0 +
+        sizeof(float);
+    if (max_off > src_nbytes) return false;
+
+    out_contig.resize(total_f);
+    float * dst = out_contig.data();
+    const bool row_contig = (nb0 == sizeof(float));
+    size_t row_idx = 0;
+    for (int64_t i3 = 0; i3 < ne3; ++i3) {
+        const size_t off3 = (size_t) i3 * nb3;
+        for (int64_t i2 = 0; i2 < ne2; ++i2) {
+            const size_t off2 = off3 + (size_t) i2 * nb2;
+            for (int64_t i1 = 0; i1 < ne1; ++i1) {
+                const char * row_ptr = src_bytes + off2 + (size_t) i1 * nb1;
+                float * dst_row = dst + row_idx * (size_t) K;
+                if (row_contig) {
+                    std::memcpy(dst_row, row_ptr, (size_t) K * sizeof(float));
+                } else {
+                    for (int64_t i0 = 0; i0 < K; ++i0) {
+                        float v = 0.0f;
+                        std::memcpy(&v, row_ptr + (size_t) i0 * nb0, sizeof(float));
+                        dst_row[i0] = v;
+                    }
+                }
+                ++row_idx;
+            }
+        }
+    }
+    return true;
+}
+
 // =================================================================================================
 // 2. Calibration Collector + Native Forward-Only Sensitivity Probe Implementation
 // =================================================================================================
@@ -191,6 +245,7 @@ struct CalCallbackContext {
     std::vector<HessAccumState>                    groups;
     std::vector<char>                              host_src1_buf;
     std::vector<char>                              host_ids_buf;
+    std::vector<float>                             host_contig_f32;
     int                                            n_threads = 0;
     bool                                           use_cuda  = false;
 #ifdef GGML_USE_CUDA
@@ -230,7 +285,7 @@ static bool cal_eval_callback(struct ggml_tensor * t, bool ask, void * user_data
     }
 
     const ggml_tensor * src1 = t->src[1];
-    if (!src1 || src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float)) {
+    if (!src1 || src1->type != GGML_TYPE_F32 || !src1->buffer) {
         return false;
     }
 
@@ -253,24 +308,52 @@ static bool cal_eval_callback(struct ggml_tensor * t, bool ask, void * user_data
     if (t->op == GGML_OP_MUL_MAT) {
         const int64_t n_tok = src1->ne[1] * src1->ne[2] * src1->ne[3];
         if (n_tok <= 0) return true;
-        // For standard 2D activations [K, n_tok], lda = nb[1] / 4; for 3D+ flattened, copy contiguous if strided.
-        const bool is_2d = (src1->ne[2] == 1 && src1->ne[3] == 1);
-        const int64_t lda = (int64_t) (src1->nb[1] / sizeof(float));
+
+        // B3: Direct strided pointer is ONLY valid when rows are contiguous floats, nb[1] is float-aligned >= K*4,
+        // and higher dims (ne[2], ne[3]) are strictly packed with no inter-plane stride gaps.
+        const bool row_stride_ok = (src1->nb[0] == sizeof(float)) &&
+                                   (src1->nb[1] >= (size_t) K * sizeof(float)) &&
+                                   ((src1->nb[1] % sizeof(float)) == 0);
+        const bool dim2_ok = (src1->ne[2] == 1) || (src1->nb[2] == (size_t) src1->ne[1] * src1->nb[1]);
+        const bool dim3_ok = (src1->ne[3] == 1) || (src1->nb[3] == (size_t) src1->ne[2] * src1->nb[2]);
+        const bool flat_strided_ok = row_stride_ok && dim2_ok && dim3_ok;
 
         const float * x_ptr = nullptr;
         bool x_is_dev = false;
-        int64_t eff_lda = lda;
+        int64_t eff_lda = K;
 
-        if (is_2d && (src1_is_host || (src1_is_dev && ctx->use_cuda))) {
+        if (flat_strided_ok && (src1_is_host || (src1_is_dev && ctx->use_cuda))) {
             x_ptr    = reinterpret_cast<const float *>(src1->data);
             x_is_dev = src1_is_dev;
+            eff_lda  = (int64_t) (src1->nb[1] / sizeof(float));
         } else {
             const size_t nb = ggml_nbytes(src1);
-            ctx->host_src1_buf.resize(nb);
-            ggml_backend_tensor_get(src1, ctx->host_src1_buf.data(), 0, nb);
-            x_ptr    = reinterpret_cast<const float *>(ctx->host_src1_buf.data());
-            x_is_dev = false;
-            eff_lda  = is_2d ? lda : K;
+            const char * raw_host = nullptr;
+            if (src1_is_host) {
+                raw_host = reinterpret_cast<const char *>(src1->data);
+            } else {
+                ctx->host_src1_buf.resize(nb);
+                ggml_backend_tensor_get(src1, ctx->host_src1_buf.data(), 0, nb);
+                raw_host = ctx->host_src1_buf.data();
+            }
+            if (flat_strided_ok) {
+                x_ptr    = reinterpret_cast<const float *>(raw_host);
+                x_is_dev = false;
+                eff_lda  = (int64_t) (src1->nb[1] / sizeof(float));
+            } else {
+                // Arbitrarily strided / permuted / transposed view (e.g. DeepSeek MLA): gather exact rows!
+                if (!amp_cal_gather_strided_f32(
+                        raw_host, nb, K, src1->ne[1], src1->ne[2], src1->ne[3],
+                        src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
+                        ctx->host_contig_f32)) {
+                    ctx->had_error = true;
+                    ctx->error_msg = "non-contiguous src1 gather failed on '" + g.rep_name + "'";
+                    return false;
+                }
+                x_ptr    = ctx->host_contig_f32.data();
+                x_is_dev = false;
+                eff_lda  = K;
+            }
         }
 
         if (g.kind == AMP_HESS_FULL_TRIU) {
@@ -318,50 +401,86 @@ static bool cal_eval_callback(struct ggml_tensor * t, bool ask, void * user_data
         }
     } else if (t->op == GGML_OP_MUL_MAT_ID) {
         const ggml_tensor * ids = t->src[2];
-        if (!ids || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t)) return true;
+        if (!ids || !ids->buffer || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) ||
+            (ids->nb[1] % sizeof(int32_t)) != 0) {
+            return true;
+        }
 
         const int64_t n_top_k   = ids->ne[0];
         const int64_t n_tok     = ids->ne[1];
         const int64_t src1_ne1  = src1->ne[1];
-        const int64_t nb1_f     = (int64_t) (src1->nb[1] / sizeof(float));
-        const int64_t nb2_f     = (int64_t) (src1->nb[2] / sizeof(float));
         const int64_t ids_nb1_i = (int64_t) (ids->nb[1] / sizeof(int32_t));
-        if (n_tok <= 0 || n_top_k <= 0 || src1->ne[2] != n_tok) return true;
+        if (n_tok <= 0 || n_top_k <= 0 || src1_ne1 <= 0 || src1->ne[2] != n_tok) return true;
 
         const bool ids_is_host = ggml_backend_buffer_is_host(ids->buffer);
         const bool ids_is_dev  = !ids_is_host;
 
+        const bool moe_strided_ok = (src1->nb[0] == sizeof(float)) &&
+                                    ((src1->nb[1] % sizeof(float)) == 0) &&
+                                    ((src1->nb[2] % sizeof(float)) == 0);
         const float * s1_ptr = reinterpret_cast<const float *>(src1->data);
+        bool eff_s1_dev = src1_is_dev;
+        int64_t nb1_f = moe_strided_ok ? (int64_t) (src1->nb[1] / sizeof(float)) : K;
+        int64_t nb2_f = moe_strided_ok ? (int64_t) (src1->nb[2] / sizeof(float)) : (src1_ne1 * K);
+
+        if (!moe_strided_ok) {
+            const size_t nb = ggml_nbytes(src1);
+            const char * raw_host = nullptr;
+            if (src1_is_host) {
+                raw_host = reinterpret_cast<const char *>(src1->data);
+            } else {
+                ctx->host_src1_buf.resize(nb);
+                ggml_backend_tensor_get(src1, ctx->host_src1_buf.data(), 0, nb);
+                raw_host = ctx->host_src1_buf.data();
+            }
+            if (!amp_cal_gather_strided_f32(
+                    raw_host, nb, K, src1_ne1, n_tok, 1,
+                    src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
+                    ctx->host_contig_f32)) {
+                ctx->had_error = true;
+                ctx->error_msg = "non-contiguous MoE src1 gather failed on '" + g.rep_name + "'";
+                return false;
+            }
+            s1_ptr     = ctx->host_contig_f32.data();
+            eff_s1_dev = false;
+            nb1_f      = K;
+            nb2_f      = src1_ne1 * K;
+        }
+
         const int32_t * id_ptr = reinterpret_cast<const int32_t *>(ids->data);
 
         bool ok = true;
-        if (g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) {
+        if (g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG || g.kind == AMP_HESS_FULL_TRIU) {
             // 1) Shared full Hessian across tokens (when src1_ne1 == 1, each token appears once; else flatten n_tok * src1_ne1).
             const int64_t n_rows_shared = (src1_ne1 == 1) ? n_tok : (n_tok * src1_ne1);
             const int64_t lda_shared    = (src1_ne1 == 1) ? nb2_f : nb1_f;
+            double * diag_out_shared    = (g.kind == AMP_HESS_FULL_TRIU && !g.diag_f64.empty()) ? g.diag_f64.data() : nullptr;
 #ifdef GGML_USE_CUDA
             if (ctx->use_cuda && ctx->cuda_ctx && ctx->cuda_ctx->is_ready()) {
                 if (src1_ne1 == 1 || nb2_f == src1_ne1 * nb1_f) {
                     ok = ctx->cuda_ctx->accumulate_syrk_upper(
-                        s1_ptr, src1_is_dev, K, n_rows_shared, lda_shared,
-                        g.shared_triu_f64.data(), nullptr);
+                        s1_ptr, eff_s1_dev, K, n_rows_shared, lda_shared,
+                        g.shared_triu_f64.data(), diag_out_shared);
                 } else {
                     const size_t nb = ggml_nbytes(src1);
-                    ctx->host_src1_buf.resize(nb);
-                    ggml_backend_tensor_get(src1, ctx->host_src1_buf.data(), 0, nb);
+                    const float * hs = s1_ptr;
+                    if (eff_s1_dev) {
+                        ctx->host_src1_buf.resize(nb);
+                        ggml_backend_tensor_get(src1, ctx->host_src1_buf.data(), 0, nb);
+                        hs = reinterpret_cast<const float *>(ctx->host_src1_buf.data());
+                    }
                     std::vector<float> flat((size_t) n_rows_shared * (size_t) K);
-                    const float * hs = reinterpret_cast<const float *>(ctx->host_src1_buf.data());
                     for (int64_t tk = 0; tk < n_tok; ++tk)
                         for (int64_t i11 = 0; i11 < src1_ne1; ++i11)
                             std::memcpy(flat.data() + ((size_t) tk * (size_t) src1_ne1 + (size_t) i11) * (size_t) K,
                                         hs + i11 * nb1_f + tk * nb2_f, (size_t) K * sizeof(float));
                     ok = ctx->cuda_ctx->accumulate_syrk_upper(
                         flat.data(), false, K, n_rows_shared, K,
-                        g.shared_triu_f64.data(), nullptr);
+                        g.shared_triu_f64.data(), diag_out_shared);
                 }
-                if (ok) {
+                if (ok && g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) {
                     ok = ctx->cuda_ctx->accumulate_moe_diag(
-                        s1_ptr, src1_is_dev, id_ptr, ids_is_dev,
+                        s1_ptr, eff_s1_dev, id_ptr, ids_is_dev,
                         K, src1_ne1, nb1_f, nb2_f, n_top_k, n_tok, ids_nb1_i, g.n_experts,
                         g.diag_f64.data(), g.expert_counts.data());
                 }
@@ -369,30 +488,30 @@ static bool cal_eval_callback(struct ggml_tensor * t, bool ask, void * user_data
 #endif
             {
                 const float * hs = s1_ptr;
-                if (src1_is_dev) {
+                if (eff_s1_dev) {
                     const size_t nb = ggml_nbytes(src1);
                     ctx->host_src1_buf.resize(nb);
                     ggml_backend_tensor_get(src1, ctx->host_src1_buf.data(), 0, nb);
                     hs = reinterpret_cast<const float *>(ctx->host_src1_buf.data());
                 }
                 const int32_t * hi = id_ptr;
-                if (ids_is_dev) {
+                if (ids_is_dev && g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) {
                     const size_t nbi = ggml_nbytes(ids);
                     ctx->host_ids_buf.resize(nbi);
                     ggml_backend_tensor_get(ids, ctx->host_ids_buf.data(), 0, nbi);
                     hi = reinterpret_cast<const int32_t *>(ctx->host_ids_buf.data());
                 }
                 if (src1_ne1 == 1 || nb2_f == src1_ne1 * nb1_f) {
-                    ok = amp_cal_cpu_syrk_upper(hs, K, n_rows_shared, lda_shared, g.shared_triu_f64.data(), nullptr, ctx->n_threads);
+                    ok = amp_cal_cpu_syrk_upper(hs, K, n_rows_shared, lda_shared, g.shared_triu_f64.data(), diag_out_shared, ctx->n_threads);
                 } else {
                     std::vector<float> flat((size_t) n_rows_shared * (size_t) K);
                     for (int64_t tk = 0; tk < n_tok; ++tk)
                         for (int64_t i11 = 0; i11 < src1_ne1; ++i11)
                             std::memcpy(flat.data() + ((size_t) tk * (size_t) src1_ne1 + (size_t) i11) * (size_t) K,
                                         hs + i11 * nb1_f + tk * nb2_f, (size_t) K * sizeof(float));
-                    ok = amp_cal_cpu_syrk_upper(flat.data(), K, n_rows_shared, K, g.shared_triu_f64.data(), nullptr, ctx->n_threads);
+                    ok = amp_cal_cpu_syrk_upper(flat.data(), K, n_rows_shared, K, g.shared_triu_f64.data(), diag_out_shared, ctx->n_threads);
                 }
-                if (ok) {
+                if (ok && g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) {
                     ok = amp_cal_cpu_moe_diag(
                         hs, hi, K, src1_ne1, nb1_f, nb2_f, n_top_k, n_tok, ids_nb1_i, g.n_experts,
                         g.diag_f64.data(), g.expert_counts.data());
@@ -403,14 +522,14 @@ static bool cal_eval_callback(struct ggml_tensor * t, bool ask, void * user_data
 #ifdef GGML_USE_CUDA
             if (ctx->use_cuda && ctx->cuda_ctx && ctx->cuda_ctx->is_ready()) {
                 ok = ctx->cuda_ctx->accumulate_moe_small_k_full(
-                    s1_ptr, src1_is_dev, id_ptr, ids_is_dev,
+                    s1_ptr, eff_s1_dev, id_ptr, ids_is_dev,
                     K, src1_ne1, nb1_f, nb2_f, n_top_k, n_tok, ids_nb1_i, g.n_experts,
                     g.shared_triu_f64.data(), g.expert_triu_f64.data(), g.expert_counts.data());
             } else
 #endif
             {
                 const float * hs = s1_ptr;
-                if (src1_is_dev) {
+                if (eff_s1_dev) {
                     const size_t nb = ggml_nbytes(src1);
                     ctx->host_src1_buf.resize(nb);
                     ggml_backend_tensor_get(src1, ctx->host_src1_buf.data(), 0, nb);
@@ -432,14 +551,14 @@ static bool cal_eval_callback(struct ggml_tensor * t, bool ask, void * user_data
 #ifdef GGML_USE_CUDA
             if (ctx->use_cuda && ctx->cuda_ctx && ctx->cuda_ctx->is_ready()) {
                 ok = ctx->cuda_ctx->accumulate_moe_diag(
-                    s1_ptr, src1_is_dev, id_ptr, ids_is_dev,
+                    s1_ptr, eff_s1_dev, id_ptr, ids_is_dev,
                     K, src1_ne1, nb1_f, nb2_f, n_top_k, n_tok, ids_nb1_i, g.n_experts,
                     g.diag_f64.data(), g.expert_counts.data());
             } else
 #endif
             {
                 const float * hs = s1_ptr;
-                if (src1_is_dev) {
+                if (eff_s1_dev) {
                     const size_t nb = ggml_nbytes(src1);
                     ctx->host_src1_buf.resize(nb);
                     ggml_backend_tensor_get(src1, ctx->host_src1_buf.data(), 0, nb);
@@ -469,16 +588,12 @@ static bool cal_eval_callback(struct ggml_tensor * t, bool ask, void * user_data
     return true;
 }
 
-// Sparse top-K log-prob record for fast forward-only KLD sensitivity probing.
-struct ProbePosRef {
-    static constexpr int TOPK = 64;
-    int32_t ids[TOPK];
-    float   probs[TOPK];
-    float   logp[TOPK];
-    int     n = 0;
+// Exact full-vocabulary FP32 log-probability reference (zero top-K or FP16 floor bias; <= 125 MiB at 128 positions x 250K vocab).
+struct ProbePosExact {
+    std::vector<float> logp_f32;
 };
 
-static void build_sparse_ref(const float * logits, int n_vocab, ProbePosRef & out) {
+static void build_exact_ref(const float * logits, int n_vocab, ProbePosExact & out) {
     float max_l = -1e30f;
     for (int i = 0; i < n_vocab; ++i) {
         if (logits[i] > max_l) max_l = logits[i];
@@ -489,32 +604,14 @@ static void build_sparse_ref(const float * logits, int n_vocab, ProbePosRef & ou
     }
     const double lse = (double) max_l + std::log(std::max(sum_exp, 1e-30));
 
-    // Partial top-K selection (top 64 covers >99.5% probability mass on well-calibrated LMs).
-    const int K = std::min(ProbePosRef::TOPK, n_vocab);
-    std::vector<int32_t> idx((size_t) n_vocab);
-    std::iota(idx.begin(), idx.end(), 0);
-    std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int32_t a, int32_t b) {
-        return logits[a] > logits[b];
-    });
-
-    out.n = K;
-    double p_sum = 0.0;
-    for (int k = 0; k < K; ++k) {
-        const int32_t id = idx[(size_t) k];
-        const double lp = (double) logits[id] - lse;
-        const double p  = std::exp(lp);
-        out.ids[k]   = id;
-        out.logp[k]  = (float) lp;
-        out.probs[k] = (float) p;
-        p_sum += p;
-    }
-    if (p_sum > 1e-12) {
-        const float inv = (float) (1.0 / p_sum);
-        for (int k = 0; k < K; ++k) out.probs[k] *= inv;
+    out.logp_f32.resize((size_t) n_vocab);
+    for (int i = 0; i < n_vocab; ++i) {
+        out.logp_f32[(size_t) i] = (float) ((double) logits[i] - lse);
     }
 }
 
-static double eval_sparse_kld(const float * logits, int n_vocab, const ProbePosRef & ref) {
+static double eval_exact_kld(const float * logits, int n_vocab, const ProbePosExact & ref) {
+    if ((int) ref.logp_f32.size() != n_vocab) return 0.0;
     float max_l = -1e30f;
     for (int i = 0; i < n_vocab; ++i) {
         if (!std::isfinite(logits[i])) return 1e6;
@@ -527,33 +624,49 @@ static double eval_sparse_kld(const float * logits, int n_vocab, const ProbePosR
     const double lse = (double) max_l + std::log(std::max(sum_exp, 1e-30));
 
     double kl = 0.0;
-    for (int k = 0; k < ref.n; ++k) {
-        const double p = (double) ref.probs[k];
+    for (int i = 0; i < n_vocab; ++i) {
+        const double lp_p = (double) ref.logp_f32[(size_t) i];
+        const double p    = std::exp(lp_p);
         if (p <= 0.0) continue;
-        const double lp_q = (double) logits[ref.ids[k]] - lse;
-        kl += p * ((double) ref.logp[k] - lp_q);
+        const double lp_q = (double) logits[i] - lse;
+        kl += p * (lp_p - lp_q);
     }
     return std::max(0.0, kl);
 }
 
-static uint64_t fnv1a_str(const std::string & s) {
-    uint64_t h = 14695981039346656037ULL;
-    for (unsigned char c : s) {
-        h ^= (uint64_t) c;
-        h *= 1099598103934665603ULL;
+static void build_col_tilt_slice(const double * h_diag_slice, int64_t K, std::vector<float> & col_tilt) {
+    col_tilt.assign((size_t) K, 1.0f);
+    if (!h_diag_slice || K <= 0) return;
+    double mean_h = 0.0;
+    for (int64_t c = 0; c < K; ++c) mean_h += std::max(0.0, h_diag_slice[c]);
+    mean_h /= (double) K;
+    if (mean_h <= 1e-20) return;
+
+    const double eps = 1e-6 * mean_h;
+    double sum_c2 = 0.0;
+    for (int64_t c = 0; c < K; ++c) {
+        const double h = std::max(0.0, h_diag_slice[c]);
+        const double v = std::pow((h + eps) / (mean_h + eps), -0.25);
+        col_tilt[(size_t) c] = (float) std::clamp(v, 0.25, 4.0);
+        sum_c2 += (double) col_tilt[(size_t) c] * (double) col_tilt[(size_t) c];
     }
-    return h;
+    const float inv_rms = (float) std::sqrt((double) K / std::max(sum_c2, 1e-12));
+    for (float & v : col_tilt) v *= inv_rms;
 }
 
-// Inject deterministic block-RMS Gaussian quantization noise matching `rel_mse` (optionally H-tilted).
+// Inject deterministic cross-platform block-RMS Gaussian quantization noise matching `rel_mse`
+// (with per-expert H-diagonal tilt for 3D MoE tensors).
 static bool perturb_tensor_bytes(
         const ggml_tensor * w,
         const std::vector<uint8_t> & clean_bytes,
         const std::vector<double> * h_diag_opt,
         double rel_mse,
         std::vector<uint8_t> & noisy_out) {
-    const int64_t K = w->ne[0];
-    const int64_t M_tot = w->ne[1] * w->ne[2] * w->ne[3];
+    const int64_t K  = w->ne[0];
+    const int64_t M  = std::max<int64_t>(1, w->ne[1]);
+    const int64_t E  = std::max<int64_t>(1, w->ne[2]);
+    const int64_t D3 = std::max<int64_t>(1, w->ne[3]);
+    const int64_t M_tot = M * E * D3;
     if (K <= 0 || M_tot <= 0) return false;
 
     const auto * traits = ggml_get_type_traits(w->type);
@@ -568,75 +681,100 @@ static bool perturb_tensor_bytes(
     if (clean_bytes.size() != (size_t) M_tot * row_bytes) return false;
     noisy_out.resize(clean_bytes.size());
 
-    // Optional column tilt c[k] ~ (h_k / mean_h)^(-0.25), normalized to mean(c^2) == 1.
+    const bool has_per_expert_diag = (h_diag_opt && E > 1 && (int64_t) h_diag_opt->size() == E * K);
+    const bool has_shared_diag     = (h_diag_opt && (int64_t) h_diag_opt->size() >= K);
+
     std::vector<float> col_tilt((size_t) K, 1.0f);
-    if (h_diag_opt && (int64_t) h_diag_opt->size() >= K) {
-        double mean_h = 0.0;
-        for (int64_t c = 0; c < K; ++c) mean_h += std::max(0.0, (*h_diag_opt)[(size_t) c]);
-        mean_h /= (double) K;
-        if (mean_h > 1e-20) {
-            const double eps = 1e-6 * mean_h;
-            double sum_c2 = 0.0;
-            for (int64_t c = 0; c < K; ++c) {
-                const double h = std::max(0.0, (*h_diag_opt)[(size_t) c]);
-                const double v = std::pow((h + eps) / (mean_h + eps), -0.25);
-                col_tilt[(size_t) c] = (float) std::clamp(v, 0.25, 4.0);
-                sum_c2 += (double) col_tilt[(size_t) c] * (double) col_tilt[(size_t) c];
-            }
-            const float inv_rms = (float) std::sqrt((double) K / std::max(sum_c2, 1e-12));
-            for (float & v : col_tilt) v *= inv_rms;
-        }
+    if (!has_per_expert_diag && has_shared_diag) {
+        build_col_tilt_slice(h_diag_opt->data(), K, col_tilt);
     }
 
     const float sigma_scale = (float) std::sqrt(std::max(rel_mse, 1e-9));
     const int64_t blk = 256;
-    std::mt19937_64 rng(fnv1a_str(GraphInspector::canonical_tensor_name(w->name)) ^ 0xA5A55A5A12345678ULL);
-    std::normal_distribution<float> nd(0.0f, 1.0f);
+    PortableRng rng(fnv1a_64_str(GraphInspector::canonical_tensor_name(w->name)) ^ 0xA5A55A5A12345678ULL);
 
     std::vector<float> row_f32((size_t) K);
-    for (int64_t r = 0; r < M_tot; ++r) {
-        const uint8_t * src_r = clean_bytes.data() + (size_t) r * row_bytes;
-        uint8_t * dst_r       = noisy_out.data() + (size_t) r * row_bytes;
+    for (int64_t d3 = 0; d3 < D3; ++d3) {
+        for (int64_t e = 0; e < E; ++e) {
+            if (has_per_expert_diag) {
+                build_col_tilt_slice(h_diag_opt->data() + (size_t) e * (size_t) K, K, col_tilt);
+            }
+            for (int64_t r0 = 0; r0 < M; ++r0) {
+                const int64_t r = (d3 * E + e) * M + r0;
+                const uint8_t * src_r = clean_bytes.data() + (size_t) r * row_bytes;
+                uint8_t * dst_r       = noisy_out.data() + (size_t) r * row_bytes;
 
-        if (is_f32) {
-            std::memcpy(row_f32.data(), src_r, (size_t) K * sizeof(float));
-        } else if (is_f16) {
-            ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(src_r), row_f32.data(), K);
-        } else if (is_bf16) {
-            ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(src_r), row_f32.data(), K);
-        } else {
-            traits->to_float(src_r, row_f32.data(), K);
-        }
+                if (is_f32) {
+                    std::memcpy(row_f32.data(), src_r, (size_t) K * sizeof(float));
+                } else if (is_f16) {
+                    ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(src_r), row_f32.data(), K);
+                } else if (is_bf16) {
+                    ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(src_r), row_f32.data(), K);
+                } else {
+                    traits->to_float(src_r, row_f32.data(), K);
+                }
 
-        for (int64_t b0 = 0; b0 < K; b0 += blk) {
-            const int64_t b1 = std::min(K, b0 + blk);
-            double sum2 = 0.0;
-            for (int64_t c = b0; c < b1; ++c) sum2 += (double) row_f32[(size_t) c] * (double) row_f32[(size_t) c];
-            const float rms = (float) std::sqrt(sum2 / (double) (b1 - b0));
-            const float amp = sigma_scale * rms;
-            if (amp > 0.0f) {
-                for (int64_t c = b0; c < b1; ++c) {
-                    row_f32[(size_t) c] += amp * col_tilt[(size_t) c] * nd(rng);
+                for (int64_t b0 = 0; b0 < K; b0 += blk) {
+                    const int64_t b1 = std::min(K, b0 + blk);
+                    double sum2 = 0.0;
+                    for (int64_t c = b0; c < b1; ++c) sum2 += (double) row_f32[(size_t) c] * (double) row_f32[(size_t) c];
+                    const float rms = (float) std::sqrt(sum2 / (double) (b1 - b0));
+                    const float amp = sigma_scale * rms;
+                    if (amp > 0.0f) {
+                        for (int64_t c = b0; c < b1; ++c) {
+                            row_f32[(size_t) c] += amp * col_tilt[(size_t) c] * rng.next_normal_f32();
+                        }
+                    }
+                }
+
+                if (is_f32) {
+                    std::memcpy(dst_r, row_f32.data(), (size_t) K * sizeof(float));
+                } else if (is_f16) {
+                    ggml_fp32_to_fp16_row(row_f32.data(), reinterpret_cast<ggml_fp16_t *>(dst_r), K);
+                } else if (is_bf16) {
+                    ggml_fp32_to_bf16_row_ref(row_f32.data(), reinterpret_cast<ggml_bf16_t *>(dst_r), K);
+                } else {
+                    traits->from_float_ref(row_f32.data(), dst_r, K);
                 }
             }
-        }
-
-        if (is_f32) {
-            std::memcpy(dst_r, row_f32.data(), (size_t) K * sizeof(float));
-        } else if (is_f16) {
-            ggml_fp32_to_fp16_row(row_f32.data(), reinterpret_cast<ggml_fp16_t *>(dst_r), K);
-        } else if (is_bf16) {
-            ggml_fp32_to_bf16_row_ref(row_f32.data(), reinterpret_cast<ggml_bf16_t *>(dst_r), K);
-        } else {
-            traits->from_float_ref(row_f32.data(), dst_r, K);
         }
     }
     return true;
 }
 
+struct HostDataSwapGuard {
+    ggml_tensor * t     = nullptr;
+    void *        saved = nullptr;
+    HostDataSwapGuard(ggml_tensor * tensor, void * replacement) : t(tensor), saved(tensor ? tensor->data : nullptr) {
+        if (t) t->data = replacement;
+    }
+    ~HostDataSwapGuard() {
+        if (t) t->data = saved;
+    }
+    HostDataSwapGuard(const HostDataSwapGuard &) = delete;
+    HostDataSwapGuard & operator=(const HostDataSwapGuard &) = delete;
+};
+
+struct DevDataRestoreGuard {
+    ggml_tensor *   t     = nullptr;
+    const uint8_t * clean = nullptr;
+    size_t          nb    = 0;
+    DevDataRestoreGuard(ggml_tensor * tensor, const uint8_t * clean_ptr, size_t nbytes)
+        : t(tensor), clean(clean_ptr), nb(nbytes) {}
+    ~DevDataRestoreGuard() {
+        if (t && clean && nb > 0) {
+            ggml_backend_tensor_set(t, clean, 0, nb);
+        }
+    }
+    DevDataRestoreGuard(const DevDataRestoreGuard &) = delete;
+    DevDataRestoreGuard & operator=(const DevDataRestoreGuard &) = delete;
+};
+
 static int32_t estimate_auto_ngl(const std::string & model_path, uint64_t model_file_size, bool cpu_only) {
     if (cpu_only) return 0;
-    size_t max_free_vram = 0;
+    // Sum usable free VRAM across ALL visible GPU devices (leaving >= 2.5 GiB headroom per GPU).
+    const uint64_t headroom_per_gpu = 2560ULL * 1024ULL * 1024ULL;
+    uint64_t total_usable = 0;
     const size_t n_dev = ggml_backend_dev_count();
     for (size_t i = 0; i < n_dev; ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
@@ -644,16 +782,13 @@ static int32_t estimate_auto_ngl(const std::string & model_path, uint64_t model_
         if (dt == GGML_BACKEND_DEVICE_TYPE_GPU || dt == GGML_BACKEND_DEVICE_TYPE_IGPU) {
             size_t free_b = 0, total_b = 0;
             ggml_backend_dev_memory(dev, &free_b, &total_b);
-            if (free_b > max_free_vram) max_free_vram = free_b;
+            if ((uint64_t) free_b > headroom_per_gpu) {
+                total_usable += (uint64_t) free_b - headroom_per_gpu;
+            }
         }
     }
-    if (max_free_vram == 0) return 0;
-
-    // Leave >= 2.5 GiB headroom for KV cache, compute scratch, and 64 MiB cuBLAS Hessian tile buffer.
-    const uint64_t headroom = 2560ULL * 1024ULL * 1024ULL;
-    if (max_free_vram <= headroom) return 0;
-    const uint64_t usable = max_free_vram - headroom;
-    if (model_file_size <= usable) return 999;
+    if (total_usable == 0) return 0;
+    if (model_file_size <= total_usable) return 999;
 
     // Peek block_count from GGUF metadata for safe partial offload.
     int64_t n_layers = 32;
@@ -674,9 +809,25 @@ static int32_t estimate_auto_ngl(const std::string & model_path, uint64_t model_
             gguf_free(gf);
         }
     }
-    const double frac = (double) usable / (double) std::max<uint64_t>(model_file_size, 1u);
+    const double frac = (double) total_usable / (double) std::max<uint64_t>(model_file_size, 1u);
     const int32_t ngl = (int32_t) std::floor(frac * (double) n_layers * 0.90);
     return std::max<int32_t>(0, std::min<int32_t>(ngl, (int32_t) n_layers));
+}
+
+static size_t group_acc_bytes(const HessAccumState & g) {
+    const size_t n_tri = (size_t) g.K * (size_t) (g.K + 1) / 2u;
+    switch (g.kind) {
+        case AMP_HESS_DIAG_ONLY:
+            return (size_t) g.n_experts * (size_t) g.K * sizeof(double) + (size_t) g.n_experts * sizeof(uint64_t);
+        case AMP_HESS_FULL_TRIU:
+            return (n_tri + (size_t) g.K) * sizeof(double);
+        case AMP_HESS_MOE_PER_EXPERT_FULL:
+            return (size_t) (g.n_experts + 1) * n_tri * sizeof(double) + (size_t) g.n_experts * sizeof(uint64_t);
+        case AMP_HESS_MOE_SHARED_PLUS_DIAG:
+            return (n_tri + (size_t) g.n_experts * (size_t) g.K) * sizeof(double) + (size_t) g.n_experts * sizeof(uint64_t);
+        default:
+            return 0u;
+    }
 }
 
 } // namespace
@@ -699,7 +850,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     // Load calibration text (user file or built-in permissive mixed corpus).
     std::string calib_text;
     if (!opts.calib_text_path.empty()) {
-        std::ifstream tf(opts.calib_text_path, std::ios::binary);
+        std::ifstream tf(std::filesystem::path(opts.calib_text_path), std::ios::binary);
         if (!tf) {
             sum.error_msg = "cannot open calibration text file '" + opts.calib_text_path + "'";
             return sum;
@@ -710,8 +861,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             return sum;
         }
     } else {
-        // ~4.5 bytes/token average -> build ample text for requested n_tokens + probe_tokens.
-        const size_t target_bytes = (size_t) std::max<int64_t>(512LL * 1024LL, (opts.n_tokens + opts.probe_tokens) * 5LL);
+        // ~4.5 bytes/token average -> build ample text for disjoint calibration + probe tokens.
+        const size_t target_bytes = (size_t) std::max<int64_t>(512LL * 1024LL, (opts.n_tokens + opts.probe_tokens) * 6LL);
         calib_text = build_default_calibration_corpus(target_bytes);
     }
 
@@ -751,8 +902,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         sum.error_msg = "calibration text tokenized to too few tokens (" + std::to_string(tokens.size()) + ")";
         return sum;
     }
-    // If a short user text was provided, tile it cleanly up to requested n_tokens.
-    const int64_t min_needed = std::max<int64_t>(opts.n_tokens, opts.run_probe ? opts.probe_tokens : 0);
+    // Ensure enough tokens for disjoint calibration + probe chunks.
+    const int64_t min_needed = opts.n_tokens + (opts.run_probe ? opts.probe_tokens : 0);
     if ((int64_t) tokens.size() < min_needed) {
         const size_t base_n = tokens.size();
         tokens.reserve((size_t) min_needed);
@@ -779,50 +930,55 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
 #endif
 
     const int32_t chunk_sz = std::max<int32_t>(32, opts.chunk_size);
-    const int32_t ctx_sz   = std::max<int32_t>(chunk_sz, opts.run_probe ? opts.probe_chunk : chunk_sz);
-
-    llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx             = (uint32_t) ctx_sz;
-    cparams.n_batch           = (uint32_t) ctx_sz;
-    cparams.n_ubatch          = (uint32_t) ctx_sz;
-    cparams.n_threads         = cb_ctx.n_threads;
-    cparams.n_threads_batch   = cb_ctx.n_threads;
-    cparams.cb_eval           = cal_eval_callback;
-    cparams.cb_eval_user_data = &cb_ctx;
-
-    llama_context * lctx = llama_init_from_model(model, cparams);
-    if (!lctx) {
-        llama_model_free(model);
-        sum.error_msg = "llama_init_from_model failed";
-        return sum;
-    }
-
-    common_batch batch(lctx);
-    const llama_token bos = llama_vocab_bos(vocab);
+    const llama_token bos  = llama_vocab_bos(vocab);
+    const bool use_bos     = (bos >= 0 && llama_vocab_get_add_bos(vocab));
 
     // ---------------------------------------------------------------------------------------------
-    // Pass 0: Fast 32-token Graph Topology Discovery (zero mid-graph syncs!)
+    // Pass 0: Fast 32-token Graph Topology Discovery (B1: op_offload=false + WEIGHTS buffer check!)
     // ---------------------------------------------------------------------------------------------
-    cb_ctx.phase = CalCallbackContext::PHASE_DISCOVER;
-    cb_ctx.inspector.reset();
-    llama_memory_clear(llama_get_memory(lctx), true);
-    batch.clear();
-    const int32_t disc_n = std::min<int32_t>(32, (int32_t) tokens.size());
-    for (int32_t k = 0; k < disc_n; ++k) {
-        const llama_token tk = (k == 0 && bos >= 0) ? bos : tokens[(size_t) k];
-        batch.add(tk, k, 0, /*output=*/true); // output=true ensures output.weight is included in graph!
-    }
-    if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
-        llama_free(lctx);
-        llama_model_free(model);
-        sum.error_msg = "Pass 0 graph discovery forward pass failed";
-        return sum;
-    }
-    llama_synchronize(lctx);
+    {
+        llama_context_params dparams = llama_context_default_params();
+        dparams.n_ctx             = 64;
+        dparams.n_batch           = 64;
+        dparams.n_ubatch          = 64;
+        dparams.n_threads         = cb_ctx.n_threads;
+        dparams.n_threads_batch   = cb_ctx.n_threads;
+        dparams.op_offload        = false; // B1: prevent scheduler from replacing CPU weights with temporary copy tensors!
+        dparams.cb_eval           = cal_eval_callback;
+        dparams.cb_eval_user_data = &cb_ctx;
 
-    meta.topology = cb_ctx.inspector.finalize();
+        llama_context * lctx_disc = llama_init_from_model(model, dparams);
+        if (!lctx_disc) {
+            llama_model_free(model);
+            sum.error_msg = "llama_init_from_model failed for Pass 0 graph discovery";
+            return sum;
+        }
 
-    // Allocate Hessian accumulators (one per deduplicated group_id, choosing dense vs tiered MoE automatically).
+        common_batch disc_batch(lctx_disc);
+        cb_ctx.phase = CalCallbackContext::PHASE_DISCOVER;
+        cb_ctx.inspector.reset(/*require_weights_buffer=*/true);
+        llama_memory_clear(llama_get_memory(lctx_disc), true);
+        disc_batch.clear();
+        const int32_t disc_n = std::min<int32_t>(32, (int32_t) tokens.size());
+        for (int32_t k = 0; k < disc_n; ++k) {
+            const llama_token tk = (k == 0 && use_bos) ? bos : tokens[(size_t) k];
+            disc_batch.add(tk, k, 0, /*output=*/true); // output=true ensures output.weight is included in graph!
+        }
+        const int rc_disc = llama_process(lctx_disc, LLAMA_PROCESS_TYPE_DECODE, disc_batch.get());
+        if (rc_disc != 0) {
+            llama_free(lctx_disc);
+            llama_model_free(model);
+            sum.error_msg = "Pass 0 graph discovery forward pass failed";
+            return sum;
+        }
+        llama_synchronize(lctx_disc);
+        meta.topology = cb_ctx.inspector.finalize();
+        llama_free(lctx_disc);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // B4: Plan Hessian Accumulator Modes & Enforce Host RAM Budget BEFORE Allocating Pass 1 Buffers
+    // ---------------------------------------------------------------------------------------------
     uint32_t max_gid = 0;
     for (const auto & tr : meta.topology.tensors) {
         if (tr.hess_group_id != UINT32_MAX && tr.hess_group_id >= max_gid) {
@@ -831,8 +987,16 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     }
     cb_ctx.groups.resize(max_gid);
     std::vector<uint8_t> group_inited(max_gid, 0);
+    std::vector<uint8_t> group_is_moe_id(max_gid, 0);
+    for (const auto & site : cb_ctx.inspector.matmul_sites()) {
+        if (site.is_moe_id && site.hess_group_id < max_gid) {
+            group_is_moe_id[site.hess_group_id] = 1u;
+        }
+    }
 
+    const int64_t eff_moe_small_k = std::min<int64_t>(opts.moe_small_k_cap, AMP_CAL_MAX_CUDA_TILE);
     size_t total_acc_bytes = 0;
+
     for (const auto & tr : meta.topology.tensors) {
         const uint32_t gid = tr.hess_group_id;
         if (gid == UINT32_MAX || group_inited[gid]) continue;
@@ -842,81 +1006,172 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         g.group_id  = gid;
         g.rep_name  = tr.name;
         g.K         = tr.ne[0];
-        g.n_experts = tr.is_moe_3d ? tr.ne[2] : 1;
+        const bool is_moe_group = (group_is_moe_id[gid] != 0u) || (tr.is_moe_3d != 0u);
+        g.n_experts = is_moe_group ? std::max<int64_t>(1, tr.ne[2]) : 1;
 
-        const size_t n_tri = (size_t) g.K * (size_t) (g.K + 1) / 2u;
         if (opts.compact_cal || g.K > opts.max_full_k) {
             g.kind = AMP_HESS_DIAG_ONLY;
-            g.diag_f64.assign((size_t) g.n_experts * (size_t) g.K, 0.0);
-            g.expert_counts.assign((size_t) g.n_experts, 0u);
-            total_acc_bytes += g.diag_f64.size() * sizeof(double);
-        } else if (g.n_experts == 1) {
+        } else if (!is_moe_group) {
             g.kind = AMP_HESS_FULL_TRIU;
-            g.shared_triu_f64.assign(n_tri, 0.0);
-            g.diag_f64.assign((size_t) g.K, 0.0);
-            total_acc_bytes += (n_tri + (size_t) g.K) * sizeof(double);
-        } else if (g.K <= opts.moe_small_k_cap) {
-            // MoE small-K (e.g. ffn_down_exps K=512..1024): per-expert full H + pooled H!
+        } else if (g.n_experts > 1 && g.K <= eff_moe_small_k) {
             g.kind = AMP_HESS_MOE_PER_EXPERT_FULL;
-            g.shared_triu_f64.assign(n_tri, 0.0);
-            g.expert_triu_f64.assign((size_t) g.n_experts * n_tri, 0.0);
-            g.expert_counts.assign((size_t) g.n_experts, 0u);
-            total_acc_bytes += (size_t) (g.n_experts + 1) * n_tri * sizeof(double);
         } else {
-            // MoE larger K (e.g. ffn_gate/up_exps K=2048..4096): shared full H + per-expert diag + counts!
+            // Includes MUL_MAT_ID with ne[2]==1 cleanly (never falls through to FULL_TRIU silently).
             g.kind = AMP_HESS_MOE_SHARED_PLUS_DIAG;
-            g.shared_triu_f64.assign(n_tri, 0.0);
-            g.diag_f64.assign((size_t) g.n_experts * (size_t) g.K, 0.0);
-            g.expert_counts.assign((size_t) g.n_experts, 0u);
-            total_acc_bytes += (n_tri + g.diag_f64.size()) * sizeof(double);
         }
+        total_acc_bytes += group_acc_bytes(g);
         cb_ctx.rep_name_to_group[g.rep_name] = gid;
     }
 
+    const uint64_t avail_ram = get_available_host_ram_bytes();
+    uint64_t ram_budget = 8ULL << 30;
+    if (opts.max_acc_ram_gib > 0.0) {
+        ram_budget = (uint64_t) (opts.max_acc_ram_gib * 1024.0 * 1024.0 * 1024.0);
+    } else if (avail_ram > 0) {
+        ram_budget = std::clamp<uint64_t>(avail_ram / 2u, 4ULL << 30, 32ULL << 30);
+        ram_budget = std::min<uint64_t>(ram_budget, (avail_ram * 3u) / 4u);
+    }
+
+    uint32_t n_downgraded = 0;
+    while (total_acc_bytes > (size_t) ram_budget) {
+        // Stage 1: largest MOE_PER_EXPERT_FULL -> MOE_SHARED_PLUS_DIAG
+        // Stage 2: largest FULL_TRIU -> DIAG_ONLY
+        // Stage 3: largest MOE_SHARED_PLUS_DIAG -> DIAG_ONLY
+        int best_idx = -1;
+        size_t best_bytes = 0;
+        AmpHessKind next_kind = AMP_HESS_NONE;
+
+        for (int stage = 0; stage < 3 && best_idx < 0; ++stage) {
+            const AmpHessKind target_kind = (stage == 0) ? AMP_HESS_MOE_PER_EXPERT_FULL
+                                          : (stage == 1) ? AMP_HESS_FULL_TRIU
+                                                         : AMP_HESS_MOE_SHARED_PLUS_DIAG;
+            const AmpHessKind demote_kind = (stage == 0) ? AMP_HESS_MOE_SHARED_PLUS_DIAG
+                                                         : AMP_HESS_DIAG_ONLY;
+            for (size_t i = 0; i < cb_ctx.groups.size(); ++i) {
+                if (cb_ctx.groups[i].kind != target_kind) continue;
+                const size_t b = group_acc_bytes(cb_ctx.groups[i]);
+                if (b > best_bytes) {
+                    best_bytes = b;
+                    best_idx   = (int) i;
+                    next_kind  = demote_kind;
+                }
+            }
+        }
+        if (best_idx < 0) break;
+
+        auto & g = cb_ctx.groups[(size_t) best_idx];
+        const size_t old_b = group_acc_bytes(g);
+        g.kind = next_kind;
+        const size_t new_b = group_acc_bytes(g);
+        total_acc_bytes = (total_acc_bytes >= old_b) ? (total_acc_bytes - old_b + new_b) : new_b;
+        ++n_downgraded;
+    }
+
+    if (n_downgraded > 0) {
+        printf("[llama-amp-cal] RAM budget %.2f GiB: auto-downgraded %u largest-K Hessian group(s) -> %.2f GiB\n",
+               (double) ram_budget / (1024.0 * 1024.0 * 1024.0),
+               n_downgraded,
+               (double) total_acc_bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    if (avail_ram > 0 && (uint64_t) total_acc_bytes > (avail_ram * 85u) / 100u) {
+        llama_model_free(model);
+        sum.error_msg = "Pass 1 accumulators require " +
+                        std::to_string((double) total_acc_bytes / (1024.0 * 1024.0 * 1024.0)) +
+                        " GiB, exceeding 85% of available host RAM (" +
+                        std::to_string((double) avail_ram / (1024.0 * 1024.0 * 1024.0)) +
+                        " GiB); pass --compact-cal or lower --max-acc-ram";
+        return sum;
+    }
+
+    // Allocate Pass 1 accumulators now that RAM budget is verified safe!
+    for (auto & g : cb_ctx.groups) {
+        if (g.kind == AMP_HESS_NONE) continue;
+        const size_t n_tri = (size_t) g.K * (size_t) (g.K + 1) / 2u;
+        if (g.kind == AMP_HESS_DIAG_ONLY) {
+            g.diag_f64.assign((size_t) g.n_experts * (size_t) g.K, 0.0);
+            g.expert_counts.assign((size_t) g.n_experts, 0u);
+        } else if (g.kind == AMP_HESS_FULL_TRIU) {
+            g.shared_triu_f64.assign(n_tri, 0.0);
+            g.diag_f64.assign((size_t) g.K, 0.0);
+        } else if (g.kind == AMP_HESS_MOE_PER_EXPERT_FULL) {
+            g.shared_triu_f64.assign(n_tri, 0.0);
+            g.expert_triu_f64.assign((size_t) g.n_experts * n_tri, 0.0);
+            g.expert_counts.assign((size_t) g.n_experts, 0u);
+        } else if (g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) {
+            g.shared_triu_f64.assign(n_tri, 0.0);
+            g.diag_f64.assign((size_t) g.n_experts * (size_t) g.K, 0.0);
+            g.expert_counts.assign((size_t) g.n_experts, 0u);
+        }
+    }
+
     printf("[llama-amp-cal] Discovered arch='%s': %zu linear tensors -> %u unique Hessian groups "
-           "| %zu PIS norms | %zu SwiGLU triplets | %zu head-norm folds (acc RAM %.2f GiB)\n",
+           "| %zu PIS norms | %zu SwiGLU triplets | %zu head-norm folds (acc RAM %.2f GiB / budget %.2f GiB)\n",
            meta.arch.c_str(),
            meta.topology.tensors.size(),
            max_gid,
            meta.topology.pis_groups.size(),
            meta.topology.swiglu_triplets.size(),
            meta.topology.head_norm_folds.size(),
-           (double) total_acc_bytes / (1024.0 * 1024.0 * 1024.0));
+           (double) total_acc_bytes / (1024.0 * 1024.0 * 1024.0),
+           (double) ram_budget / (1024.0 * 1024.0 * 1024.0));
 
     // ---------------------------------------------------------------------------------------------
-    // Pass 1: Hessian & MoE Routing Calibration Chunks
+    // Pass 1: Hessian & MoE Routing Calibration Chunks (normal fast execution)
     // ---------------------------------------------------------------------------------------------
-    cb_ctx.phase = CalCallbackContext::PHASE_COLLECT;
-    const int64_t n_chunks = std::max<int64_t>(1, opts.n_tokens / chunk_sz);
     uint64_t total_toks = 0;
+    uint32_t chunks_done = 0;
+    {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx             = (uint32_t) chunk_sz;
+        cparams.n_batch           = (uint32_t) chunk_sz;
+        cparams.n_ubatch          = (uint32_t) chunk_sz;
+        cparams.n_threads         = cb_ctx.n_threads;
+        cparams.n_threads_batch   = cb_ctx.n_threads;
+        cparams.cb_eval           = cal_eval_callback;
+        cparams.cb_eval_user_data = &cb_ctx;
 
-    for (int64_t ci = 0; ci < n_chunks; ++ci) {
-        const size_t start = (size_t) (ci * chunk_sz);
-        if (start + (size_t) chunk_sz > tokens.size()) break;
-
-        llama_memory_clear(llama_get_memory(lctx), true);
-        batch.clear();
-        for (int32_t k = 0; k < chunk_sz; ++k) {
-            const llama_token tk = (k == 0 && bos >= 0) ? bos : tokens[start + (size_t) k];
-            batch.add(tk, k, 0, /*output=*/true);
-        }
-        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0 || cb_ctx.had_error) {
-            sum.error_msg = cb_ctx.had_error ? cb_ctx.error_msg : "calibration forward pass failed at chunk " + std::to_string(ci);
-            llama_free(lctx);
+        llama_context * lctx_cal = llama_init_from_model(model, cparams);
+        if (!lctx_cal) {
             llama_model_free(model);
+            sum.error_msg = "llama_init_from_model failed for Pass 1 calibration";
             return sum;
         }
-        total_toks += (uint64_t) chunk_sz;
 
-        if (opts.verbose || ci == 0 || ((ci + 1) % 8 == 0) || (ci + 1 == n_chunks)) {
-            printf("[llama-amp-cal] Chunk %lld/%lld (%llu tokens collected)\n",
-                   (long long) (ci + 1), (long long) n_chunks, (unsigned long long) total_toks);
-            fflush(stdout);
+        common_batch cal_batch(lctx_cal);
+        cb_ctx.phase = CalCallbackContext::PHASE_COLLECT;
+        const int64_t n_chunks = std::max<int64_t>(1, opts.n_tokens / chunk_sz);
+
+        for (int64_t ci = 0; ci < n_chunks; ++ci) {
+            const size_t start = (size_t) (ci * chunk_sz);
+            if (start + (size_t) chunk_sz > tokens.size()) break;
+
+            llama_memory_clear(llama_get_memory(lctx_cal), true);
+            cal_batch.clear();
+            for (int32_t k = 0; k < chunk_sz; ++k) {
+                const llama_token tk = (k == 0 && use_bos) ? bos : tokens[start + (size_t) k];
+                cal_batch.add(tk, k, 0, /*output=*/true);
+            }
+            if (llama_process(lctx_cal, LLAMA_PROCESS_TYPE_DECODE, cal_batch.get()) != 0 || cb_ctx.had_error) {
+                sum.error_msg = cb_ctx.had_error ? cb_ctx.error_msg : "calibration forward pass failed at chunk " + std::to_string(ci);
+                llama_free(lctx_cal);
+                llama_model_free(model);
+                return sum;
+            }
+            total_toks += (uint64_t) chunk_sz;
+            ++chunks_done;
+
+            if (opts.verbose || ci == 0 || ((ci + 1) % 8 == 0) || (ci + 1 == n_chunks)) {
+                printf("[llama-amp-cal] Chunk %lld/%lld (%llu tokens collected)\n",
+                       (long long) (ci + 1), (long long) n_chunks, (unsigned long long) total_toks);
+                fflush(stdout);
+            }
         }
+        llama_free(lctx_cal);
     }
 
     meta.n_tokens_cal = total_toks;
-    meta.n_chunks     = (uint32_t) n_chunks;
+    meta.n_chunks     = chunks_done;
 
     // Normalize FP64 accumulators by token counts into final means.
     for (auto & g : cb_ctx.groups) {
@@ -962,135 +1217,188 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Pass 2: Fast Native Forward-Only Sensitivity Probe (--probe)
+    // Pass 2: Unbiased Exact Full-Vocab Forward-Only Sensitivity Probe (--probe)
+    // B1: Dedicated context with op_offload=false + strict WEIGHTS buffer verification!
     // ---------------------------------------------------------------------------------------------
     cb_ctx.phase = CalCallbackContext::PHASE_OFF;
     if (opts.run_probe && opts.probe_tokens > 0) {
-        const int32_t p_chunk  = std::max<int32_t>(32, std::min<int32_t>(opts.probe_chunk, ctx_sz));
-        const int32_t p_stride = std::max<int32_t>(1, opts.probe_stride);
+        const int32_t p_chunk  = std::max<int32_t>(32, opts.probe_chunk);
         const int64_t p_chunks = std::max<int64_t>(1, opts.probe_tokens / p_chunk);
+        // Cap scored positions to <= 128 so full-vocab FP32 logp cache stays <= 125 MiB even at 250K vocab!
+        const int32_t min_stride = std::max<int32_t>(1, (int32_t) std::ceil((double) (p_chunks * p_chunk) / 128.0));
+        const int32_t p_stride = std::max<int32_t>(std::max<int32_t>(1, opts.probe_stride), min_stride);
         const int n_vocab = llama_vocab_n_tokens(vocab);
 
-        auto run_probe_pass = [&](std::vector<ProbePosRef> * refs_out, const std::vector<ProbePosRef> * refs_in, double * kld_out) -> bool {
-            double kld_sum = 0.0;
-            size_t ref_idx = 0;
-            for (int64_t ci = 0; ci < p_chunks; ++ci) {
-                const size_t start = (size_t) (ci * p_chunk);
-                if (start + (size_t) p_chunk > tokens.size()) break;
-                llama_memory_clear(llama_get_memory(lctx), true);
-                batch.clear();
-                std::vector<int32_t> scored_pos;
-                for (int32_t k = 0; k < p_chunk; ++k) {
-                    const bool score = (k % p_stride == 0);
-                    const llama_token tk = (k == 0 && bos >= 0) ? bos : tokens[start + (size_t) k];
-                    batch.add(tk, k, 0, /*output=*/score);
-                    if (score) scored_pos.push_back(k);
-                }
-                if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) return false;
-                for (int32_t pos_i : scored_pos) {
-                    const float * logits = llama_get_logits_ith(lctx, pos_i);
-                    if (!logits) return false;
-                    if (refs_out) {
-                        ProbePosRef ref;
-                        build_sparse_ref(logits, n_vocab, ref);
-                        refs_out->push_back(ref);
-                    } else if (refs_in && ref_idx < refs_in->size()) {
-                        kld_sum += eval_sparse_kld(logits, n_vocab, (*refs_in)[ref_idx]);
-                    }
-                    ++ref_idx;
-                }
-            }
-            if (kld_out) {
-                *kld_out = (ref_idx > 0) ? (kld_sum / (double) ref_idx) : 0.0;
-            }
-            return true;
-        };
+        // Out-of-sample probe slice (disjoint from Pass 1 Hessian calibration tokens).
+        const size_t probe_need_toks = (size_t) (p_chunks * p_chunk);
+        const size_t probe_base_off  = (tokens.size() >= (size_t) opts.n_tokens + probe_need_toks)
+            ? (size_t) opts.n_tokens
+            : ((tokens.size() > probe_need_toks) ? (tokens.size() - probe_need_toks) : 0u);
 
-        std::vector<ProbePosRef> base_refs;
-        if (!run_probe_pass(&base_refs, nullptr, nullptr) || base_refs.empty()) {
-            printf("[llama-amp-cal] WARNING: baseline probe pass failed; continuing without probe table\n");
+        llama_context_params pparams = llama_context_default_params();
+        pparams.n_ctx             = (uint32_t) p_chunk;
+        pparams.n_batch           = (uint32_t) p_chunk;
+        pparams.n_ubatch          = (uint32_t) p_chunk;
+        pparams.n_threads         = cb_ctx.n_threads;
+        pparams.n_threads_batch   = cb_ctx.n_threads;
+        pparams.op_offload        = false; // B1: guarantee perturbed WEIGHTS buffers are always read directly!
+
+        llama_context * lctx_probe = llama_init_from_model(model, pparams);
+        if (!lctx_probe) {
+            printf("[llama-amp-cal] WARNING: llama_init_from_model failed for probe context; continuing without probe table\n");
         } else {
-            // Select candidate non-embedding, non-structural tensors to probe.
-            std::vector<size_t> cand_indices;
-            for (size_t ti = 0; ti < meta.topology.tensors.size(); ++ti) {
-                const auto & tr = meta.topology.tensors[ti];
-                if (tr.role_flags & (AMP_ROLE_EMBED | AMP_ROLE_STRUCTURAL)) continue;
-                cand_indices.push_back(ti);
-            }
-            const size_t total_cands = cand_indices.size();
-            const size_t step = (opts.probe_max_count > 0 && total_cands > (size_t) opts.probe_max_count)
-                ? std::max<size_t>(1, total_cands / (size_t) opts.probe_max_count)
-                : 1;
+            common_batch pbatch(lctx_probe);
 
-            printf("[llama-amp-cal] Probing sensitivity on %zu/%zu tensors (%zu scored positions, rel_mse=%.4f)...\n",
-                   (total_cands + step - 1) / step, total_cands, base_refs.size(), opts.probe_rel_mse);
-
-            const auto & live_map = cb_ctx.inspector.live_weights();
-            std::vector<uint8_t> clean_bytes, noisy_bytes;
-            size_t done_probes = 0;
-
-            for (size_t idx = 0; idx < cand_indices.size(); idx += step) {
-                const auto & tr = meta.topology.tensors[cand_indices[idx]];
-                auto lit = live_map.find(tr.name);
-                if (lit == live_map.end() || !lit->second) continue;
-                auto * w = const_cast<ggml_tensor *>(lit->second);
-                const size_t nb = ggml_nbytes(w);
-                if (nb == 0 || !w->buffer) continue;
-
-                clean_bytes.resize(nb);
-                ggml_backend_tensor_get(w, clean_bytes.data(), 0, nb);
-
-                const std::vector<double> * h_diag_ptr = nullptr;
-                if (tr.hess_group_id < cb_ctx.groups.size() && !cb_ctx.groups[tr.hess_group_id].diag_f64.empty()) {
-                    h_diag_ptr = &cb_ctx.groups[tr.hess_group_id].diag_f64;
-                }
-
-                if (!perturb_tensor_bytes(w, clean_bytes, h_diag_ptr, opts.probe_rel_mse, noisy_bytes)) {
-                    continue;
-                }
-
-                double delta_kld = 0.0;
-                bool probe_ok = false;
-                const bool is_host = ggml_backend_buffer_is_host(w->buffer);
-                if (!is_host) {
-                    // GPU-resident tensor: writable via ggml_backend_tensor_set directly!
-                    ggml_backend_tensor_set(w, noisy_bytes.data(), 0, nb);
-                    probe_ok = run_probe_pass(nullptr, &base_refs, &delta_kld);
-                    ggml_backend_tensor_set(w, clean_bytes.data(), 0, nb);
-                } else {
-                    // Host tensor (potentially read-only mmap): swap w->data safely via RAII guard!
-                    void * saved_ptr = w->data;
-                    w->data = noisy_bytes.data();
-                    probe_ok = run_probe_pass(nullptr, &base_refs, &delta_kld);
-                    w->data = saved_ptr;
-                }
-
-                if (probe_ok && std::isfinite(delta_kld)) {
-                    AmpProbeRecord pr;
-                    pr.tensor_name   = tr.name;
-                    pr.probe_rel_mse = opts.probe_rel_mse;
-                    pr.delta_kld     = std::max(1e-9, delta_kld);
-                    pr.probe_tokens  = (uint64_t) base_refs.size();
-                    pr.layer_idx     = tr.layer_idx;
-                    pr.is_measured   = 1u;
-                    meta.probes.push_back(std::move(pr));
-                    ++done_probes;
-                    if (opts.verbose || (done_probes % 32 == 0)) {
-                        printf("[llama-amp-cal]   probe %zu: %-38s delta_KLD=%.6f\n",
-                               done_probes, tr.name.c_str(), delta_kld);
-                        fflush(stdout);
+            auto run_probe_pass = [&](std::vector<ProbePosExact> * refs_out, const std::vector<ProbePosExact> * refs_in, double * kld_out) -> bool {
+                double kld_sum = 0.0;
+                size_t ref_idx = 0;
+                for (int64_t ci = 0; ci < p_chunks; ++ci) {
+                    const size_t start = probe_base_off + (size_t) (ci * p_chunk);
+                    if (start + (size_t) p_chunk > tokens.size()) break;
+                    llama_memory_clear(llama_get_memory(lctx_probe), true);
+                    pbatch.clear();
+                    std::vector<int32_t> scored_pos;
+                    for (int32_t k = 0; k < p_chunk; ++k) {
+                        const bool score = (k % p_stride == 0);
+                        const llama_token tk = (k == 0 && use_bos) ? bos : tokens[start + (size_t) k];
+                        pbatch.add(tk, k, 0, /*output=*/score);
+                        if (score) scored_pos.push_back(k);
+                    }
+                    if (llama_process(lctx_probe, LLAMA_PROCESS_TYPE_DECODE, pbatch.get()) != 0) return false;
+                    for (int32_t pos_i : scored_pos) {
+                        const float * logits = llama_get_logits_ith(lctx_probe, pos_i);
+                        if (!logits) return false;
+                        if (refs_out) {
+                            ProbePosExact ref;
+                            build_exact_ref(logits, n_vocab, ref);
+                            refs_out->push_back(std::move(ref));
+                        } else if (refs_in && ref_idx < refs_in->size()) {
+                            kld_sum += eval_exact_kld(logits, n_vocab, (*refs_in)[ref_idx]);
+                        }
+                        ++ref_idx;
                     }
                 }
+                if (kld_out) {
+                    *kld_out = (ref_idx > 0) ? (kld_sum / (double) ref_idx) : 0.0;
+                }
+                return true;
+            };
+
+            std::vector<ProbePosExact> base_refs;
+            double unpert_kld = 0.0;
+            if (!run_probe_pass(&base_refs, nullptr, nullptr) || base_refs.empty()) {
+                printf("[llama-amp-cal] WARNING: baseline probe pass failed; continuing without probe table\n");
+            } else {
+                // Measure unperturbed repeatability noise floor (rejects noisy probes indistinguishable from floor).
+                if (!run_probe_pass(nullptr, &base_refs, &unpert_kld) || !std::isfinite(unpert_kld)) {
+                    unpert_kld = 0.0;
+                }
+                const double noise_floor = (unpert_kld > 1e-9) ? (3.0 * unpert_kld) : 0.0;
+
+                // Select candidate non-embedding, non-structural tensors backed by true WEIGHTS buffers.
+                const auto & live_map = cb_ctx.inspector.live_weights();
+                std::vector<size_t> cand_indices;
+                for (size_t ti = 0; ti < meta.topology.tensors.size(); ++ti) {
+                    const auto & tr = meta.topology.tensors[ti];
+                    if (tr.role_flags & (AMP_ROLE_EMBED | AMP_ROLE_STRUCTURAL)) continue;
+                    auto lit = live_map.find(tr.name);
+                    if (lit == live_map.end() || !lit->second || !lit->second->buffer) continue;
+                    if (ggml_backend_buffer_get_usage(lit->second->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) continue;
+                    cand_indices.push_back(ti);
+                }
+                const size_t total_cands = cand_indices.size();
+                const size_t step = (opts.probe_max_count > 0 && total_cands > (size_t) opts.probe_max_count)
+                    ? std::max<size_t>(1, total_cands / (size_t) opts.probe_max_count)
+                    : 1;
+
+                printf("[llama-amp-cal] Probing sensitivity on %zu/%zu tensors (%zu exact-vocab positions, "
+                       "rel_mse=%.4f, noise_floor=%.2e)...\n",
+                       (total_cands + step - 1) / step, total_cands, base_refs.size(),
+                       opts.probe_rel_mse, noise_floor);
+
+                std::vector<uint8_t> clean_bytes, noisy_bytes;
+                size_t done_probes = 0;
+                size_t skipped_floor = 0;
+
+                for (size_t idx = 0; idx < cand_indices.size(); idx += step) {
+                    const auto & tr = meta.topology.tensors[cand_indices[idx]];
+                    auto lit = live_map.find(tr.name);
+                    if (lit == live_map.end() || !lit->second) continue;
+                    auto * w = const_cast<ggml_tensor *>(lit->second);
+                    const size_t nb = ggml_nbytes(w);
+                    if (nb == 0 || !w->buffer ||
+                        ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                        continue;
+                    }
+
+                    clean_bytes.resize(nb);
+                    ggml_backend_tensor_get(w, clean_bytes.data(), 0, nb);
+
+                    const std::vector<double> * h_diag_ptr = nullptr;
+                    if (tr.hess_group_id < cb_ctx.groups.size() && !cb_ctx.groups[tr.hess_group_id].diag_f64.empty()) {
+                        h_diag_ptr = &cb_ctx.groups[tr.hess_group_id].diag_f64;
+                    }
+
+                    if (!perturb_tensor_bytes(w, clean_bytes, h_diag_ptr, opts.probe_rel_mse, noisy_bytes)) {
+                        continue;
+                    }
+
+                    double delta_kld = 0.0;
+                    bool probe_ok = false;
+                    const bool is_host = ggml_backend_buffer_is_host(w->buffer);
+                    if (!is_host) {
+                        // GPU-resident tensor: RAII guard guarantees exact restoration even on failure!
+                        DevDataRestoreGuard restore_guard(w, clean_bytes.data(), nb);
+                        ggml_backend_tensor_set(w, noisy_bytes.data(), 0, nb);
+                        probe_ok = run_probe_pass(nullptr, &base_refs, &delta_kld);
+                    } else {
+                        // Host tensor (potentially read-only mmap): RAII guard guarantees pointer restoration!
+                        HostDataSwapGuard swap_guard(w, noisy_bytes.data());
+                        probe_ok = run_probe_pass(nullptr, &base_refs, &delta_kld);
+                    }
+
+                    if (probe_ok && std::isfinite(delta_kld)) {
+                        if (noise_floor > 0.0 && delta_kld <= noise_floor) {
+                            ++skipped_floor;
+                            continue;
+                        }
+                        const double eff_kld = std::max(1e-9, delta_kld - unpert_kld);
+                        AmpProbeRecord pr;
+                        pr.tensor_name   = tr.name;
+                        pr.probe_rel_mse = opts.probe_rel_mse;
+                        pr.delta_kld     = eff_kld;
+                        pr.probe_tokens  = (uint64_t) base_refs.size();
+                        pr.layer_idx     = tr.layer_idx;
+                        pr.is_measured   = 1u;
+                        meta.probes.push_back(std::move(pr));
+                        ++done_probes;
+                        if (opts.verbose || (done_probes % 32 == 0)) {
+                            printf("[llama-amp-cal]   probe %zu: %-38s delta_KLD=%.6f\n",
+                                   done_probes, tr.name.c_str(), eff_kld);
+                            fflush(stdout);
+                        }
+                    }
+                }
+                if (skipped_floor > 0) {
+                    printf("[llama-amp-cal] Rejected %zu probe(s) below repeatability noise floor (%.2e)\n",
+                           skipped_floor, noise_floor);
+                }
             }
+            llama_free(lctx_probe);
         }
     }
 
-    llama_free(lctx);
     llama_model_free(model);
 
     // ---------------------------------------------------------------------------------------------
     // Pass 3: Stream All Normalized Hessian Groups + Metadata Atomically to `.ampcal`
     // ---------------------------------------------------------------------------------------------
+    FileLock out_lock;
+    if (!out_lock.try_lock(std::filesystem::path(opts.out_path + ".lock"))) {
+        sum.error_msg = "another process holds lock on '" + opts.out_path + ".lock'";
+        return sum;
+    }
+
     AmpCalWriter writer;
     std::string io_err;
     if (!writer.open(opts.out_path, meta, &io_err)) {

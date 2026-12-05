@@ -22,7 +22,8 @@ static void print_usage(const char * prog) {
            "  --probe-max <N>            Max tensors to directly probe (0 = all, default: 0)\n"
            "  --compact-cal              Diagonal-only compact calibration (small disk footprint)\n"
            "  --max-full-k <K>           Max K for full dense Hessian (default: 32768)\n"
-           "  --moe-small-k <K>          Max K for per-expert full Hessian in MoE (default: 1024)\n"
+           "  --moe-small-k <K>          Max K for per-expert full Hessian in MoE (default: 1024, max: 4096)\n"
+           "  --max-acc-ram <GiB>        Max host RAM budget for Pass 1 accumulators (default: auto 50%% avail)\n"
            "  --cpu-only                 Disable CUDA and run pure CPU\n"
            "  -v, --verbose              Verbose per-chunk and per-probe logging\n"
            "  -h, --help                 Show this help\n",
@@ -65,6 +66,8 @@ int main(int argc, char ** argv) {
             opts.max_full_k = std::atoll(argv[++i]);
         } else if (a == "--moe-small-k" && i + 1 < argc) {
             opts.moe_small_k_cap = std::atoll(argv[++i]);
+        } else if (a == "--max-acc-ram" && i + 1 < argc) {
+            opts.max_acc_ram_gib = std::atof(argv[++i]);
         } else if (a == "--cpu-only") {
             opts.cpu_only = true;
         } else if (a == "-v" || a == "--verbose") {

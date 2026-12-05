@@ -1,25 +1,33 @@
 # llamAmpere Native C++/CUDA Open-Source Quantizer & Calibrator (Zero Python / Zero PyTorch)
 # Targets:
-#   - amp-quant-core  : shared static library (.ampcal format, graph inspector, calib corpus, calibration engine)
-#   - llama-amp-cal   : standalone native C++/CUDA Hessian + graph topology + sensitivity calibrator
-#   - test-amp-quant  : CPU + CUDA unit & parity self-test suite
+#   - amp-quant-core     : shared static lib (.ampcal, graph inspector, folding, MCKP allocator, calibration, ai4-v3 encoder)
+#   - llama-amp-cal      : standalone native C++/CUDA Hessian + graph topology + sensitivity calibrator
+#   - llama-amp-quantize : one-command & two-command native C++/CUDA AmpInt+ quantizer
+#   - test-amp-quant     : CPU + CUDA unit, guardrail, folding & end-to-end parity self-test suite
 
 set(AMP_QUANT_CORE_SRCS
     amp_cal_format.cpp
     amp_graph_inspect.cpp
     amp_default_calib.cpp
     amp_cal_engine.cpp
+    amp_fold.cpp
+    amp_mckp_alloc.cpp
+    ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode_cpu.cpp
 )
 
 if (GGML_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
-    list(APPEND AMP_QUANT_CORE_SRCS amp_cal_cuda.cu)
+    list(APPEND AMP_QUANT_CORE_SRCS
+        amp_cal_cuda.cu
+        ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode.cu
+    )
 endif()
 
 add_library(amp-quant-core STATIC ${AMP_QUANT_CORE_SRCS})
 target_include_directories(amp-quant-core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode
     ${PROJECT_SOURCE_DIR}/ggml/include
     ${PROJECT_SOURCE_DIR}/ggml/src
     ${PROJECT_SOURCE_DIR}/include
@@ -49,6 +57,13 @@ target_link_libraries(llama-amp-cal PRIVATE amp-quant-core)
 target_compile_features(llama-amp-cal PRIVATE cxx_std_17)
 if (LLAMA_TOOLS_INSTALL)
     install(TARGETS llama-amp-cal RUNTIME)
+endif()
+
+add_executable(llama-amp-quantize llama_amp_quantize_main.cpp)
+target_link_libraries(llama-amp-quantize PRIVATE amp-quant-core)
+target_compile_features(llama-amp-quantize PRIVATE cxx_std_17)
+if (LLAMA_TOOLS_INSTALL)
+    install(TARGETS llama-amp-quantize RUNTIME)
 endif()
 
 add_executable(test-amp-quant test_amp_quant.cpp)

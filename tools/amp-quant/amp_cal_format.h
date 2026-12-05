@@ -8,8 +8,12 @@
 
 namespace amp {
 
-static constexpr char     AMPCAL_MAGIC[8] = { 'A', 'M', 'P', 'C', 'A', 'L', '0', '1' };
-static constexpr uint32_t AMPCAL_VERSION  = 1u;
+static constexpr char     AMPCAL_MAGIC[8]   = { 'A', 'M', 'P', 'C', 'A', 'L', '0', '1' };
+static constexpr uint32_t AMPCAL_VERSION    = 2u;          // v2: little-endian marker + per-group & meta/TOC SHA-256
+static constexpr uint32_t AMPCAL_ENDIAN_LE  = 0x01020304u; // little-endian format contract
+static constexpr int64_t  AMPCAL_MAX_K      = (1LL << 20); // 1,048,576 columns hard safety cap
+static constexpr int64_t  AMPCAL_MAX_EXPS   = (1LL << 16); // 65,536 experts hard safety cap
+static constexpr uint64_t AMPCAL_MAX_GROUPS = 1000000ULL;
 
 enum AmpHessKind : uint32_t {
     AMP_HESS_NONE                  = 0,
@@ -37,7 +41,7 @@ struct AmpTensorRecord {
     std::string name;
     int64_t     ne[4]         = { 0, 0, 1, 1 };
     int32_t     ggml_type     = 0;
-    int32_t     layer_idx     = -1; // -1 if non-layer (e.g. output.weight, token_embd.weight)
+    int32_t     layer_idx     = -1;
     uint32_t    hess_group_id = UINT32_MAX;
     uint32_t    role_flags    = AMP_ROLE_NONE;
     uint8_t     is_moe_3d     = 0;
@@ -76,47 +80,48 @@ struct AmpProbeRecord {
     double      delta_kld     = 0.0;
     uint64_t    probe_tokens  = 0;
     int32_t     layer_idx     = -1;
-    uint8_t     is_measured   = 0; // 1 = direct probe, 0 = interpolated/fallback
+    uint8_t     is_measured   = 0;
 };
 
-// In-memory payload for a single Hessian group (either dense or MoE).
 struct AmpHessGroupData {
-    uint32_t             group_id    = 0;
-    std::string          rep_name;
-    int64_t              K           = 0;
-    int64_t              n_experts   = 1;
-    AmpHessKind          kind        = AMP_HESS_NONE;
-    double               shared_ntok = 0.0;
-    std::vector<float>   shared_triu_f32;  // [K*(K+1)/2] upper triangle row-major (for FULL_TRIU, SHARED_PLUS_DIAG, PER_EXPERT_FULL pooled)
-    std::vector<double>  diag_f64;         // [K] (dense) or [E*K] (MoE)
-    std::vector<uint64_t> expert_counts;   // [1] or [E]
-    std::vector<float>   expert_triu_f32;  // [E * K*(K+1)/2] (only when kind == AMP_HESS_MOE_PER_EXPERT_FULL)
+    uint32_t              group_id    = 0;
+    std::string           rep_name;
+    int64_t               K           = 0;
+    int64_t               n_experts   = 1;
+    AmpHessKind           kind        = AMP_HESS_NONE;
+    double                shared_ntok = 0.0;
+    std::vector<float>    shared_triu_f32;
+    std::vector<double>   diag_f64;
+    std::vector<uint64_t> expert_counts;
+    std::vector<float>    expert_triu_f32;
 };
 
-// TOC entry allowing O(1) random-access seek to a single Hessian group without loading the entire .ampcal into RAM.
+// TOC entry allowing O(1) random-access seek + per-group SHA-256 verification.
 struct AmpHessTocEntry {
-    uint32_t    group_id  = 0;
-    std::string rep_name;
-    int64_t     K         = 0;
-    int64_t     n_experts = 1;
-    AmpHessKind kind      = AMP_HESS_NONE;
-    uint64_t    file_off  = 0;
-    uint64_t    byte_size = 0;
+    uint32_t                group_id  = 0;
+    std::string             rep_name;
+    int64_t                 K         = 0;
+    int64_t                 n_experts = 1;
+    AmpHessKind             kind      = AMP_HESS_NONE;
+    uint64_t                file_off  = 0;
+    uint64_t                byte_size = 0;
+    std::array<uint8_t, 32> group_sha256{};
 };
 
 struct AmpCalMetadata {
-    std::array<uint8_t, 32> model_sha256{};
-    uint64_t                model_file_size = 0;
-    std::string             arch;
-    uint64_t                n_tokens_cal    = 0;
-    uint32_t                n_chunks        = 0;
-    uint32_t                n_layers        = 0;
-    AmpTopology             topology;
-    std::vector<AmpProbeRecord> probes;
+    std::array<uint8_t, 32>      model_sha256{}; // Sampled structural+payload GGUF fingerprint
+    uint64_t                     model_file_size = 0;
+    std::string                  arch;
+    uint64_t                     n_tokens_cal    = 0;
+    uint32_t                     n_chunks        = 0;
+    uint32_t                     n_layers        = 0;
+    AmpTopology                  topology;
+    std::vector<AmpProbeRecord>  probes;
     std::vector<AmpHessTocEntry> hess_toc;
 };
 
-// Streaming writer: writes metadata + topology + probes, then streams Hessian groups one-by-one, then backpatches TOC.
+// Streaming little-endian writer: streams Hessian groups first, then writes metadata + TOC,
+// then backpatches header (with meta+TOC SHA-256) and atomically fsyncs + renames into place.
 class AmpCalWriter {
 public:
     AmpCalWriter() = default;
@@ -137,7 +142,8 @@ private:
     bool                         finalized_ = false;
 };
 
-// Random-access reader: loads metadata + topology + probes + TOC into RAM, and reads individual Hessian groups on demand.
+// Hardened random-access reader: validates file bounds, endianness, meta+TOC SHA-256 on open(),
+// and validates TOC/header cross-checks + per-group SHA-256 on every load_hess_group() call.
 class AmpCalReader {
 public:
     AmpCalReader() = default;
@@ -151,16 +157,11 @@ public:
 
     const AmpCalMetadata & meta() const { return meta_; }
 
-    // Find Hessian group ID for a tensor name (returns UINT32_MAX if not found).
     uint32_t find_group_for_tensor(const std::string & tensor_name) const;
-
-    // Load a single Hessian group by group_id from disk on demand.
     bool load_hess_group(uint32_t group_id, AmpHessGroupData & out, std::string * err = nullptr) const;
 
-    // Expand upper-triangle packed f32 [K*(K+1)/2] into full symmetric row-major f64 [K*K].
     static bool unpack_triu_to_f64(const float * triu, int64_t K, std::vector<double> & H_full_out);
 
-    // Reconstruct effective [K*K] f64 Hessian for a dense tensor or specific MoE expert slice (with empirical Bayes shrinkage).
     static bool reconstruct_slice_hess(
             const AmpHessGroupData & g,
             int64_t expert_idx,
@@ -168,16 +169,14 @@ public:
             std::vector<double> & h_diag_out);
 
 private:
-    std::string                             path_;
-    AmpCalMetadata                          meta_;
+    std::string                               path_;
+    uint64_t                                  file_size_ = 0;
+    AmpCalMetadata                            meta_;
     std::unordered_map<std::string, uint32_t> tensor_to_group_;
-    std::unordered_map<uint32_t, size_t>    group_to_toc_idx_;
+    std::unordered_map<uint32_t, size_t>      group_to_toc_idx_;
 };
 
-// Helper: classify role flags from tensor name & dims (architecture-agnostic heuristics).
 uint32_t amp_classify_tensor_role(const std::string & name, int64_t ne0, int64_t ne1, int64_t ne2);
-
-// Helper: parse layer index from "blk.<L>.*" (returns -1 if none).
-int32_t amp_parse_layer_idx(const std::string & name);
+int32_t  amp_parse_layer_idx(const std::string & name);
 
 } // namespace amp

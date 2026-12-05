@@ -3,12 +3,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 
 namespace amp {
 
+static constexpr int64_t AMP_CAL_MAX_CUDA_TILE = 4096; // 4096*4096*4 B = 64 MiB VRAM cap per device
+
 // Pure-CPU exact FP64 upper-triangle SYRK accumulator:
-//   X is row-major [N_tok, K] with row stride `lda` floats (in ggml terms: ne[0]=K, ne[1]=N_tok, nb[1]=lda*4).
-//   Accumulates H_triu[r, c] += sum_t X[t, r] * X[t, c] for 0 <= r <= c < K, plus diag_acc[r].
 bool amp_cal_cpu_syrk_upper(
         const float * X_host,
         int64_t K,
@@ -50,6 +51,8 @@ bool amp_cal_cpu_moe_small_k_full(
         uint64_t * counts_acc);
 
 #ifdef GGML_USE_CUDA
+// Multi-GPU safe CUDA calibration context: maintains per-device cuBLAS handles (CUBLAS_PEDANTIC_MATH)
+// and per-device scratch buffers, resolving pointer ownership via cudaPointerGetAttributes + RAII cudaSetDevice.
 class AmpCalCudaCtx {
 public:
     AmpCalCudaCtx() = default;
@@ -58,13 +61,10 @@ public:
     AmpCalCudaCtx(const AmpCalCudaCtx &) = delete;
     AmpCalCudaCtx & operator=(const AmpCalCudaCtx &) = delete;
 
-    // Initialize cuBLAS handle (PEDANTIC_MATH exact FP32) and tiled GPU scratch (<= 64 MiB VRAM!).
-    bool init(int device_id = -1, std::string * err = nullptr);
+    bool init(int default_device_id = -1, std::string * err = nullptr);
     void destroy();
     bool is_ready() const { return ready_; }
 
-    // GPU-direct exact FP32 tiled SYRK/GEMM upper-triangle accumulator into FP64 host buffer.
-    // Works on BOTH device-resident src1->data (zero PCIe activation copy!) and host-resident src1->data.
     bool accumulate_syrk_upper(
             const float * X_ptr,
             bool is_device_ptr,
@@ -75,7 +75,6 @@ public:
             double * diag_acc_f64,
             int64_t tile_size_override = 0);
 
-    // GPU-direct MoE routed per-expert diagonal + token count accumulation (for MUL_MAT_ID).
     bool accumulate_moe_diag(
             const float * src1_ptr,
             bool src1_is_dev,
@@ -92,7 +91,6 @@ public:
             double * diag_acc_f64,
             uint64_t * counts_acc);
 
-    // GPU-direct MoE small-K (K <= 1024) per-expert full upper-triangle SYRK + pooled SYRK.
     bool accumulate_moe_small_k_full(
             const float * src1_ptr,
             bool src1_is_dev,
@@ -111,26 +109,33 @@ public:
             uint64_t * counts_acc);
 
 private:
-    bool ensure_x_scratch(size_t n_floats);
-    bool ensure_tile_scratch(size_t n_floats);
-    bool ensure_ids_scratch(size_t n_ints);
-    bool ensure_moe_diag_scratch(size_t n_experts, size_t K);
+    struct DevState {
+        int        dev_id         = 0;
+        void *     cublas_handle  = nullptr; // cublasHandle_t
+        float *    d_x_scratch    = nullptr;
+        size_t     d_x_cap        = 0;
+        float *    d_tile         = nullptr;
+        size_t     d_tile_cap     = 0;
+        int32_t *  d_ids_scratch  = nullptr;
+        size_t     d_ids_cap      = 0;
+        float *    d_moe_diag     = nullptr;
+        size_t     d_moe_diag_cap = 0;
+        uint32_t * d_moe_cnt      = nullptr;
+        size_t     d_moe_cnt_cap  = 0;
+    };
 
-    bool     ready_          = false;
-    int      device_id_      = 0;
-    void *   cublas_handle_  = nullptr; // cublasHandle_t
-    float *  d_x_scratch_    = nullptr;
-    size_t   d_x_cap_        = 0;
-    float *  d_tile_         = nullptr; // max 4096*4096 floats = 64 MiB
-    size_t   d_tile_cap_     = 0;
-    float *  h_tile_pinned_  = nullptr; // pinned host staging matching d_tile_
-    size_t   h_tile_cap_     = 0;
-    int32_t * d_ids_scratch_ = nullptr;
-    size_t   d_ids_cap_      = 0;
-    float *  d_moe_diag_     = nullptr;
-    size_t   d_moe_diag_cap_ = 0;
-    uint32_t * d_moe_cnt_    = nullptr;
-    size_t   d_moe_cnt_cap_  = 0;
+    DevState * get_or_create_dev(int dev_id);
+    int        resolve_ptr_device(const void * ptr, bool is_dev) const;
+    bool       ensure_x_scratch(DevState & ds, size_t n_floats);
+    bool       ensure_tile_scratch(DevState & ds, size_t n_floats);
+    bool       ensure_ids_scratch(DevState & ds, size_t n_ints);
+    bool       ensure_moe_diag_scratch(DevState & ds, size_t n_experts, size_t K);
+
+    bool                            ready_         = false;
+    int                             default_dev_   = 0;
+    std::unordered_map<int, DevState> devs_;
+    float *                         h_tile_pinned_ = nullptr;
+    size_t                          h_tile_cap_    = 0;
 };
 #endif
 
