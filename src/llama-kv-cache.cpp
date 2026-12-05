@@ -2686,7 +2686,10 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         const char * e = getenv("LLAMA_INKKV_SWA_DRYRUN_KEEP");
         return !(e && *e && atoi(e) == 0);
     }();
-    const bool dryrun_keep = first_fit && dryrun_keep_env;
+    // fork (Q4ARCH-G4): also save/restore extra SWA-purged cells during prepare() dry-run when
+    // swa_dryrun_keep is set (only on windowed qwen4exp MTP hybrid-idx rings mirrored by mem_idx),
+    // so a head wrap/reset cannot drop cells on mem_attn before real apply() while mem_idx holds them.
+    const bool dryrun_keep = (first_fit || swa_dryrun_keep) && dryrun_keep_env;
 
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;
@@ -3687,7 +3690,8 @@ std::vector<ggml_backend_buffer_ptr> llama_kv_cache::scratch_borrow(
         ggml_backend_buffer_type_t buft, size_t chunk_bytes, size_t max_chunks, size_t min_free_bytes,
         uint32_t guard_tokens, void (*cancel)(void *), void * user) {
     std::vector<ggml_backend_buffer_ptr> result;
-    if (scratch.user || !cancel || !user || chunk_bytes == 0 || max_chunks == 0 || max_chunks > 16 ||
+    // fork (Q4ARCH-G4): match GGML_VBUFFER_MAX_CHUNKS=32 so mixed KV-tail loans span all Qwen4 KV layers
+    if (scratch.user || !cancel || !user || chunk_bytes == 0 || max_chunks == 0 || max_chunks > 32 ||
             other || kv_stream_runtime.runtime || n_swa || get_has_shift() || !sc_info.empty()) {
         return result;
     }
@@ -3899,34 +3903,80 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
 // full-attention decode (swa_type == NONE, n_tps <= 32, used >= 4096) to reduce 256-token graph rebuild and
 // CUDA graph recapture spikes. =1 selects 2048 (8x fewer recaptures; stays <= 1 MiB upload ring even solo at 100K);
 // explicit N >= 256 selects a multiple-of-256 step up to 16384 (e.g. 4096). Unset or =0 = exact base 256.
-static uint32_t llama_nk_kv_pad_step() {
-    static const uint32_t pad = []() -> uint32_t {
+static bool llama_kv_q4p_mu_enabled() {
+    auto is_on = [](const char * v) {
+        if (!v || !*v) {
+            return false;
+        }
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 && std::strcmp(v, "OFF") != 0 &&
+               std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0 &&
+               std::strcmp(v, "no") != 0 && std::strcmp(v, "NO") != 0;
+    };
+    const char * e = getenv("GGML_CUDA_Q4P_MU");
+    if (e && *e) {
+        return is_on(e);
+    }
+    return is_on(getenv("LLAMA_Q4P_MU"));
+}
+
+static std::pair<bool, uint32_t> llama_nk_kv_pad_env_cfg() {
+    static const std::pair<bool, uint32_t> cfg = []() -> std::pair<bool, uint32_t> {
         const char * e = getenv("LLAMA_NK_KV_PAD");
         if (!e || !*e) {
-            return 0u;
+            return { false, 0u };
         }
         const int v = atoi(e);
         if (v <= 0) {
-            return 0u;
+            return { true, 0u };
         }
         if (v < 256) {
-            return 2048u;
+            return { true, 2048u };
         }
         const uint32_t clamped = (uint32_t) std::min(v, 16384);
-        return (clamped / 256u) * 256u;
+        return { true, (clamped / 256u) * 256u };
     }();
-    return pad;
+    return cfg;
+}
+
+static uint32_t llama_nk_kv_pad_step_for(
+        uint32_t n_stream,
+        bool     sj_enabled,
+        uint32_t sj_resident_cells,
+        bool *   from_q4p_mu = nullptr) {
+    const auto env = llama_nk_kv_pad_env_cfg();
+    if (env.first) {
+        if (from_q4p_mu) {
+            *from_q4p_mu = false;
+        }
+        return env.second;
+    }
+    // [Q4P_MU] Restrict the automatic 2048-cell decode n_kv pad to multi-stream GPU-resident SJ-KVaRN
+    // (n_stream > 1, resident_cells == 0), which runs fattn-sjkvarn-stream (non-stream-K). Single-user
+    // (-np 1), F16 KV, and host-paged QSA CLOCK caches (resident_cells > 0 -> fattn-mma-sjkvarn stream_k)
+    // keep the exact base 256-cell pad so stream-K block boundaries (iter_k = n_kv / nbatch_fa) never shift.
+    if (llama_kv_q4p_mu_enabled() && n_stream > 1u && sj_enabled && sj_resident_cells == 0u) {
+        if (from_q4p_mu) {
+            *from_q4p_mu = true;
+        }
+        return 2048u;
+    }
+    if (from_q4p_mu) {
+        *from_q4p_mu = false;
+    }
+    return 0u;
 }
 
 void llama_kv_cache::set_reserve_cap(uint32_t cells) {
     // a decode graph pads n_kv to the LLAMA_NK_KV_PAD step, so the cap is padded the same way
-    const uint32_t step = std::max<uint32_t>(256u, llama_nk_kv_pad_step());
+    const uint32_t step = std::max<uint32_t>(256u, llama_nk_kv_pad_step_for(n_stream, sj_kvarn.enabled(), sj_kvarn.resident_cells));
     reserve_cap = ((cells + step - 1) / step) * step; // the step need not be a power of 2
 }
 
 uint32_t llama_kv_cache::nk_kv_pad_for(uint32_t used_max_p1, uint32_t n_tps) const {
-    const uint32_t step = llama_nk_kv_pad_step();
-    if (step <= 256u || swa_type != LLAMA_SWA_TYPE_NONE || used_max_p1 < 4096u || n_tps == 0u || n_tps > 32u) {
+    bool from_mu = false;
+    const uint32_t step = llama_nk_kv_pad_step_for(n_stream, sj_kvarn.enabled(), sj_kvarn.resident_cells, &from_mu);
+    const uint32_t min_used = from_mu ? 16384u : 4096u;
+    if (step <= 256u || swa_type != LLAMA_SWA_TYPE_NONE || used_max_p1 < min_used || n_tps == 0u || n_tps > 32u) {
         return 256u;
     }
     static std::atomic<int> once_log{-1};
@@ -3947,7 +3997,7 @@ uint32_t llama_kv_cache::reserve_cells(uint32_t n_new) const {
     }
     // as get_n_kv(); with NEONKERN LLAMA_NK_KV_PAD a decode graph may pad n_kv to the coarser step, so the bound uses
     // that step too (it can never be below what get_n_kv() returns for the same cells)
-    const uint32_t n_pad = std::max<uint32_t>(256u, llama_nk_kv_pad_step());
+    const uint32_t n_pad = std::max<uint32_t>(256u, llama_nk_kv_pad_step_for(n_stream, sj_kvarn.enabled(), sj_kvarn.resident_cells));
     uint64_t result = 0;
     for (uint32_t s = 0; s < n_stream; ++s) {
         // new cells go to the first free cells from the head, so none lands past max(used end, head) + n_new
@@ -4734,8 +4784,14 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
     }
     const int64_t started = ggml_time_us();
     const uint32_t original_B = st.B;
-    // fork SEALQ (see below). Opt-in (port, default off): LLAMA_SJ_KVARN_SEAL_QUEUE=1; unset or 0 = the base waits.
-    static const bool seal_queue_env = [] { const char * e = getenv("LLAMA_SJ_KVARN_SEAL_QUEUE"); return e && atoi(e) != 0; }();
+    // fork SEALQ (see below). Opt-in (port, default off): LLAMA_SJ_KVARN_SEAL_QUEUE=1 (or LLAMA_SELFCOMMIT=1 / LLAMA_Q4S_WIN=1 when unset); 0 = base waits.
+    const bool seal_queue_env = []() -> bool {
+        const char * e = getenv("LLAMA_SJ_KVARN_SEAL_QUEUE");
+        if (e && e[0] != '\0') {
+            return atoi(e) != 0;
+        }
+        return llama_selfcommit_enabled() || llama_q4s_win_enabled();
+    }();
     if (!seal_queue_env) {
         // The current batch is already queued for timing, but has not computed yet.
         ggml_backend_sched_synchronize(lctx->get_sched());
@@ -4817,6 +4873,12 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
         if (same) {
             seal_upload = (seal_upload_fn_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(gpu)),
                     "ggml_backend_cuda_upload_host_small");
+            if (seal_upload && llama_selfcommit_enabled()) {
+                static std::atomic<int> logged_selfcommit_seal{-1};
+                if (llama_log_once(logged_selfcommit_seal)) {
+                    LLAMA_LOG_WARN("[SELFCOMMIT] SJ-KVaRN stream-queued seal active\n");
+                }
+            }
         }
         if (seal_queue_env && !seal_upload) {
             // The current batch is already queued for timing, but has not computed yet.
@@ -6925,10 +6987,62 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
         }
     }
 
+    // LLAMA_Q4S_TREE stage 1: on a live 1-sequence tree verify ubatch, resolve each tree column's
+    // predecessors along its own parent chain so sibling columns sharing a depth never contaminate PLE hashes.
+    const tree1seq_state * tree_live = nullptr;
+    llama_seq_id tree_seq = -1;
+    std::vector<int32_t> row_to_col;
+    if (!by_order && !tree1.empty()) {
+        for (const auto & [seq, t] : tree1) {
+            if (!t.live) {
+                continue;
+            }
+            for (size_t c = 0; c < t.col_ubpos.size(); ++c) {
+                if (t.col_ubpos[c] == ubatch.pos) {
+                    tree_live = &t;
+                    tree_seq  = seq;
+                    break;
+                }
+            }
+            if (tree_live != nullptr) {
+                break;
+            }
+        }
+        if (tree_live != nullptr) {
+            row_to_col.assign(n_tokens, -1);
+            for (size_t c = 0; c < tree_live->col_ubpos.size(); ++c) {
+                if (tree_live->col_ubpos[c] == ubatch.pos &&
+                        tree_live->col_ub[c] >= 0 && (uint32_t) tree_live->col_ub[c] < n_tokens) {
+                    row_to_col[(uint32_t) tree_live->col_ub[c]] = (int32_t) c;
+                }
+            }
+        }
+    }
+
     for (uint32_t i = 0; i < n_tokens; ++i) {
         // TODO: a token that belongs to more than one sequence has an ambiguous history.
         //       the n-gram architectures have to reject such batches
         const llama_seq_id seq_id = ubatch.seq_id[i][0];
+
+        if (tree_live != nullptr && seq_id == tree_seq && row_to_col[i] >= 0) {
+            int32_t cur   = row_to_col[i];
+            int32_t above = 0;
+            for (uint32_t d = 1; d <= n; ++d) {
+                if (cur >= 0) {
+                    cur = tree_live->parent[(size_t) cur];
+                }
+                if (cur >= 0 && tree_live->col_ubpos[(size_t) cur] == ubatch.pos) {
+                    res[i*n + (n - d)] = ubatch.token[tree_live->col_ub[(size_t) cur]];
+                } else {
+                    above++;
+                    const llama_pos p = tree_live->pos0 - (llama_pos) above;
+                    if (p >= 0) {
+                        res[i*n + (n - d)] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
+                    }
+                }
+            }
+            continue;
+        }
 
         for (uint32_t j = 0; j < n; ++j) {
             const llama_pos d = (llama_pos) (n - j);
@@ -9244,6 +9358,11 @@ uint32_t llama_kv_cache_context::get_kv_size() const {
     return kv->get_size();
 }
 
+// fork (Q4ARCH-G4): expose SWA window size to graph builders
+uint32_t llama_kv_cache_context::get_n_swa() const {
+    return kv->get_n_swa();
+}
+
 bool llama_kv_cache_context::has_kv_stream_targets() const {
     return kv->has_kv_stream_targets();
 }
@@ -9775,6 +9894,47 @@ bool llama_kv_cache::tree1seq_live(const llama_ubatch * ubatch) const {
     return false;
 }
 
+bool llama_kv_cache::tree1seq_get_live(const llama_ubatch * ubatch, tree1seq_view & out) const {
+    if (ubatch == nullptr) {
+        return false;
+    }
+    for (const auto & [seq, t] : tree1) {
+        if (!t.live || t.parent.empty() || t.col_ubpos.size() != t.parent.size()) {
+            continue;
+        }
+        bool all_here = true;
+        for (const llama_pos * p : t.col_ubpos) {
+            if (p != ubatch->pos) {
+                all_here = false;
+                break;
+            }
+        }
+        if (all_here) {
+            out.seq      = seq;
+            out.pos0     = t.pos0;
+            out.parent   = t.parent.data();
+            out.depth    = t.depth.data();
+            out.col_ub   = t.col_ub.data();
+            out.col_cell = t.col_cell.data();
+            out.n_cols   = (int32_t) t.parent.size();
+            return true;
+        }
+    }
+    return false;
+}
+
+llama_pos llama_kv_cache::tree1seq_pos0(llama_seq_id seq) const {
+    auto it = tree1.find(seq);
+    return it != tree1.end() && it->second.recorded ? it->second.pos0 : -1;
+}
+
+void llama_kv_cache::tree1seq_set_declined(llama_seq_id seq, const char * why) {
+    auto it = tree1.find(seq);
+    if (it != tree1.end() && it->second.declined == nullptr) {
+        it->second.declined = why;
+    }
+}
+
 void llama_kv_cache::tree1seq_end(const std::vector<llama_ubatch> & ubatches) {
     for (auto & [seq, t] : tree1) {
         for (const auto & ub : ubatches) {
@@ -10099,8 +10259,11 @@ bool llama_tree1seq_armed(const llama_memory_i * mem, llama_seq_id seq) {
 
 void llama_tree1seq_check_batch(const llama_memory_i * mem, const llama_batch & batch) {
     // the memory module is the context's (non-const) one; the batch allocator only holds a const view of it
-    auto * kv = const_cast<llama_kv_cache *>(dynamic_cast<const llama_kv_cache *>(mem));
-    if (kv != nullptr) {
+    if (auto * kv = const_cast<llama_kv_cache *>(dynamic_cast<const llama_kv_cache *>(mem))) {
         kv->tree1seq_check_batch(batch);
+        return;
+    }
+    if (auto * hyb = const_cast<llama_memory_hybrid *>(dynamic_cast<const llama_memory_hybrid *>(mem))) {
+        hyb->tree1seq_check_batch(batch);
     }
 }

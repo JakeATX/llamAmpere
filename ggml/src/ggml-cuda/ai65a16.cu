@@ -2854,6 +2854,9 @@ bool ggml_cuda_ai65nl_a16_glu_try(
         return false;
     }
     const int64_t T64 = src1->ne[1] * src1->ne[2] * src1->ne[3];
+    if (T64 >= 2 && T64 <= 8) {
+        return ggml_cuda_ai65nl_verify_fast_glu_try(ctx, up_w, gate_w, src1, dst, glu_op, glu_limit);
+    }
     if (T64 != 1) {
         return false;
     }

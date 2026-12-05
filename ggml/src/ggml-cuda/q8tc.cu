@@ -1,5 +1,6 @@
 // INKNVFP4K Q8TC: host side (see q8tc-kern.cuh)
 #include "q8tc.cuh"
+#include "q8p.cuh"
 #include "q8tc-db.cuh"
 #include "q8tc-sk.cuh"
 #include "q8tc-wide.cuh"
@@ -198,6 +199,9 @@ int ggml_cuda_q8tc_prep(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, 
 }
 
 bool ggml_cuda_q8tc_try(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, int nb, const ggml_tensor * w, bool group) {
+    if (w && ggml_cuda_q8p_is_planar(w)) {
+        return false;
+    }
     // [INK180] opt-in evict-hint kernel (GGML_CUDA_Q8TC_DB=1, default off), on this tensor's Q8TC mode (Q8TC_M1 kept)
     if (ggml_cuda_q8tc_db_try(ctx, a, T, nb, q8tc_tensor_mode(ggml_cuda_q8tc_mode(), w, group))) {
         return true;
@@ -226,7 +230,7 @@ static bool q8tc_mu() {
 }
 
 static bool q8tc_wide_shape_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
-    if (src0->type != GGML_TYPE_Q8_0) {
+    if (src0->type != GGML_TYPE_Q8_0 || ggml_cuda_q8p_is_planar(src0)) {
         return false;
     }
     const int64_t T = src1->ne[1];

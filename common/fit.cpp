@@ -1,5 +1,6 @@
 #include "fit.h"
 
+#include "arch-defaults.h"
 #include "common.h"
 #include "json.h"
 #include "llama-cpp.h"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cinttypes>
 #include <cmath>
@@ -999,13 +1001,26 @@ bool common_fit_verify_compact_safe(bool complete, const std::vector<int64_t> & 
     return true;
 }
 
+static bool common_q4p_kvfit_enabled() {
+    const char * v = std::getenv("LLAMA_Q4P_KVFIT");
+    if (v == nullptr || v[0] == '\0') {
+        return false;
+    }
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0 ||
+        std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0 ||
+        std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0) {
+        return false;
+    }
+    return true;
+}
+
 static void common_params_fit_impl(
         const std::vector<std::string> & paths_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
         common_moe_cache_params * moe_cache, const size_t * margins_s, uint32_t n_ctx_min,
         const common_fit_extra_model * extra, enum ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max,
         bool preset_total_margin, size_t * verified_free_min, size_t * extra_device_bytes,
-        common_fit_moe_mode moe_mode, common_fit_moe_placement & moe_placement) {
+        common_fit_moe_mode moe_mode, common_fit_moe_placement & moe_placement, bool kv_gpu_tokens_explicit) {
     // tensor split: every device holds a slice of every layer, so the only free variable is the context. The model is one
     // meta device whose buffers report their largest per-device slice and whose memory is that of the smallest card
     // (common_get_device_memory_data_impl), so the single-device context fit applies. LLAMA_FIT_SM_TENSOR=0: old refusal.
@@ -1252,6 +1267,23 @@ static void common_params_fit_impl(
         }
     };
 
+    // [Q4P_KVFIT] Opt-in (LLAMA_Q4P_KVFIT=1, default off): when SJ-KVaRN KV for the full context fits on the GPU
+    // alongside all experts, default --kv-gpu-tokens to 0 instead of 32768 (which forces host CLOCK paging).
+    const std::string kvfit_arch = paths_model.empty() ? std::string() : common_arch_of_model(paths_model.front());
+    const bool kvfit_qsa_arch = kvfit_arch == "qwen4exp" || kvfit_arch == "deepseek4" || kvfit_arch == "deepseek41";
+    const bool kvfit_eligible = common_q4p_kvfit_enabled() && !kv_gpu_tokens_explicit && kvfit_qsa_arch &&
+            cparams->kv_gpu_tokens > 0 && cparams->sj_kvarn_bits_k == 4 && cparams->sj_kvarn_bits_v == 4 &&
+            (cparams->sj_kvarn_body_type == GGML_TYPE_F32 || cparams->sj_kvarn_body_type == GGML_TYPE_COUNT);
+    if (kvfit_eligible && cparams->n_seq_max > 1) {
+        const uint32_t prev = cparams->kv_gpu_tokens;
+        cparams->kv_gpu_tokens = 0;
+        static std::atomic<bool> logged_kvfit_ms{false};
+        if (!logged_kvfit_ms.exchange(true, std::memory_order_relaxed)) {
+            LOG_INF("%s: [Q4P_KVFIT] multi-stream SJ-KVaRN (n_seq_max=%" PRIu32 ") does not support paged KV: "
+                "defaulting --kv-gpu-tokens 0 (was %" PRIu32 ")\n", __func__, cparams->n_seq_max, prev);
+        }
+    }
+
     // step 1: get data for default parameters and check whether any changes are necessary in the first place
 
     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
@@ -1327,7 +1359,79 @@ static void common_params_fit_impl(
         cparams->moe_cache_mode = LLAMA_MOE_CACHE_MODE_OFF;
     };
     bool extra_added = false;
-    if (try_stock || explicit_auto) {
+    // [Q4P_KVFIT] (opt-in LLAMA_Q4P_KVFIT=1): probe full GPU-resident QSA SJ-KVaRN KV with all experts first.
+    bool stock_kept = false;
+    const bool all_layers_gpu = !devs.empty() &&
+            (!mparams->tensor_buft_overrides || !mparams->tensor_buft_overrides[0].pattern) &&
+            (mparams->n_gpu_layers < 0 || mparams->n_gpu_layers >= int32_t(hp_ngl));
+    const bool can_moe_stock = try_stock;
+    if (kvfit_eligible && cparams->kv_gpu_tokens > 0 && all_layers_gpu) {
+        const char * arena_env = std::getenv("LLAMA_MOE_ARENA");
+        const bool arena_already_off = arena_env != nullptr && std::strcmp(arena_env, "off") == 0;
+        const bool all_experts_possible = (hp_nex == 0) || can_moe_stock || arena_already_off;
+        static std::atomic<int64_t> last_kvfit_sig{-1};
+        if (all_experts_possible) {
+            const uint32_t kv_gpu_tokens_orig = cparams->kv_gpu_tokens;
+            const bool set_arena_off = can_moe_stock;
+            if (set_arena_off) {
+                common_set_env("LLAMA_MOE_ARENA", "off");
+            }
+            cparams->kv_gpu_tokens = 0;
+            dmds_extra.clear();
+            extra_complete = true;
+            dmds_t dmds_kv0 = common_get_device_memory_data_impl(
+                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            add_extra_memory(dmds_kv0);
+            bool fits = extra_complete;
+            int64_t free_min = INT64_MAX;
+            int64_t margin_ref = 0;
+            for (size_t id = 0; id < devs.size(); id++) {
+                const int64_t left = dmds_kv0[id].free - int64_t(dmds_kv0[id].mb.total());
+                if (left < free_min) {
+                    free_min   = left;
+                    margin_ref = int64_t(margins_s[id]);
+                }
+                fits = fits && left >= int64_t(margins_s[id]);
+            }
+            const int64_t sig = (int64_t(cparams->n_ctx) << 2) | (fits ? 1 : 2);
+            if (fits) {
+                dmds_full = std::move(dmds_kv0);
+                extra_added = true;
+                if (can_moe_stock) {
+                    stock_kept = true;
+                    if (moe_cache) {
+                        moe_cache->mode          = COMMON_MOE_CACHE_MODE_OFF;
+                        moe_cache->mode_explicit = true;
+                    }
+                    cparams->moe_cache_mode = LLAMA_MOE_CACHE_MODE_OFF;
+                }
+                if (last_kvfit_sig.exchange(sig, std::memory_order_relaxed) != sig) {
+                    LOG_INF("%s: [Q4P_KVFIT] full SJ-KVaRN KV at ctx %" PRIu32 " fits on GPU with all experts "
+                        "(%" PRId64 " MiB left >= %" PRId64 " MiB margin): defaulting --kv-gpu-tokens 0 (was %" PRIu32 ")\n",
+                        __func__, cparams->n_ctx, free_min/MiB, margin_ref/MiB, kv_gpu_tokens_orig);
+                }
+            } else {
+                cparams->kv_gpu_tokens = kv_gpu_tokens_orig;
+                if (set_arena_off) {
+                    common_set_env("LLAMA_MOE_ARENA", "");
+                }
+                dmds_extra.clear();
+                extra_complete = true;
+                if (last_kvfit_sig.exchange(sig, std::memory_order_relaxed) != sig) {
+                    LOG_INF("%s: [Q4P_KVFIT] full SJ-KVaRN KV at ctx %" PRIu32 " does not fit on GPU with all experts "
+                        "(%" PRId64 " MiB left < %" PRId64 " MiB margin): keeping --kv-gpu-tokens %" PRIu32 "\n",
+                        __func__, cparams->n_ctx, free_min/MiB, margin_ref/MiB, kv_gpu_tokens_orig);
+                }
+            }
+        } else {
+            const int64_t sig = (int64_t(cparams->n_ctx) << 2) | 3;
+            if (last_kvfit_sig.exchange(sig, std::memory_order_relaxed) != sig) {
+                LOG_INF("%s: [Q4P_KVFIT] experts are forced off GPU at ctx %" PRIu32 ": keeping --kv-gpu-tokens %" PRIu32 "\n",
+                    __func__, cparams->n_ctx, cparams->kv_gpu_tokens);
+            }
+        }
+    }
+    if (!stock_kept && (try_stock || explicit_auto)) {
         common_set_env("LLAMA_MOE_ARENA", "off");
         if (explicit_auto) {
             disable_moe_cache();
@@ -2477,7 +2581,7 @@ enum common_params_fit_status common_fit_params(
         const common_fit_extra_model * extra,
         ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max, bool preset_total_margin,
         size_t * verified_free_min, size_t * extra_device_bytes, common_fit_moe_mode moe_mode,
-        common_fit_moe_placement * moe_placement) {
+        common_fit_moe_placement * moe_placement, bool kv_gpu_tokens_explicit) {
     const int64_t t0_us = llama_time_us();
     if (margins_verified) {
         *margins_verified = false;
@@ -2491,7 +2595,7 @@ enum common_params_fit_status common_fit_params(
     common_fit_moe_placement placement;
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, moe_mode, placement);
+        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, moe_mode, placement, kv_gpu_tokens_explicit);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_no_room & e) {
         LOG_ERR("%s: no placement fits in device memory: %s\n", __func__, e.what());

@@ -2,6 +2,7 @@
 // Standalone translation unit for fast incremental builds and clean SASS auditing.
 #include "ai4-exp-turbo.cuh"
 #include "ai4-exp-dgroup.cuh"
+#include "ai4-qwen4-fast.cuh"
 #include "ai4-kern.cuh"
 #include "mu-groups.cuh"
 
@@ -72,12 +73,16 @@ static int turbo_max_n() {
 //   2: exp_turbo_dgroup_s8 (2D direct-grouped Split-K with whole-row PERM decode, bit-identical to direct_s8)
 static int turbo_group_small() {
     static const int v = [] {
-        const int raw  = env_int("GGML_CUDA_AI4_EXP_TURBO_GROUP_SMALL", 0);
+        const char * explicit_e = std::getenv("GGML_CUDA_AI4_EXP_TURBO_GROUP_SMALL");
+        const int raw  = (explicit_e && *explicit_e)
+            ? std::atoi(explicit_e)
+            : (ggml_cuda_q4_ai4_fast_enabled() ? 2 : 0);
         const int mode = (raw == 2) ? 2 : (raw != 0 ? 1 : 0);
         if (mode == 1) {
             GGML_LOG_INFO("%s: [MOEGROUP] verify widths 2..8 use the grouped expert kernel (one read per touched expert)\n", __func__);
         } else if (mode == 2) {
-            GGML_LOG_INFO("%s: [MOEGROUP] verify widths 2..8 use exp_turbo_dgroup_s8 (direct-grouped, bit-exact)\n", __func__);
+            GGML_LOG_WARN("%s: [MOEGROUP] verify widths 2..8 use exp_turbo_dgroup_s8 (direct-grouped, bit-exact%s)\n",
+                          __func__, (!explicit_e || !*explicit_e) ? ", via Q4_AI4_FAST" : "");
         }
         return mode;
     }();

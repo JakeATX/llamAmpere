@@ -3247,8 +3247,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         }
     }
 
-    // For !has_kv_rows, kb0_start is always < kb0_stop so the last iter runs unconditionally.
-    if (!has_kv_rows || kb0 < kb0_stop) {
+    // For !has_kv_rows without KV_max clamping, kb0_start < kb0_stop holds unconditionally.
+    // When KV_max clamps kb0_stop <= kb0_start (e.g., compact SJ-KVaRN or sparse KV_max), skip dead tiles
+    // and emit an empty partial (KQ_max = -FLT_MAX/2, KQ_rowsum = 0, VKQ_C = 0) instead of reading past KV_max.
+    if (kb0 < kb0_stop) {
         if constexpr (nstages > 1) {
             static_assert(!use_sparse, "sparse gather not implemented for multi-stage loading");
             static_assert(nbatch_K2 == DKQ/2, "batching not implemented for multi-stage pipeline");
@@ -3344,7 +3346,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             cp_async_wait_all();
             __syncthreads();
         }
-    } else if constexpr (has_kv_rows) {
+    } else {
         constexpr int n_vkq = int(sizeof(VKQ_C) / sizeof(VKQ_C[0]));
 #pragma unroll
         for (int i = 0; i < n_vkq; ++i) {

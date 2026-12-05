@@ -84,9 +84,22 @@ std::vector<int32_t> llama_mtp_vocab_builtin_ids(const llama_mtp_vocab_builtin &
     return ids;
 }
 
+static bool llama_q4_rm24h_enabled() {
+    const char * v = std::getenv("LLAMA_Q4_RM24H");
+    if (v == nullptr || v[0] == '\0') {
+        return false;
+    }
+    return std::strcmp(v, "0") != 0 &&
+           std::strcmp(v, "off") != 0 && std::strcmp(v, "OFF") != 0 &&
+           std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0 &&
+           std::strcmp(v, "no") != 0 && std::strcmp(v, "NO") != 0;
+}
+
 const llama_mtp_vocab_builtin * llama_mtp_vocab_builtin_find(uint64_t tok_fp, int64_t n_vocab, const char * arch, int64_t size) {
-    if (size == k_builtin_rm24h.n_sel && tok_fp == k_builtin_rm24h.tok_fp && n_vocab == k_builtin_rm24h.n_vocab &&
-            arch != nullptr && std::strcmp(arch, k_builtin_rm24h.arch) == 0) {
+    const bool arch_rm24h = arch != nullptr && (
+            std::strcmp(arch, k_builtin_rm24h.arch) == 0 ||
+            (llama_q4_rm24h_enabled() && std::strcmp(arch, "qwen4exp") == 0));
+    if (size == k_builtin_rm24h.n_sel && tok_fp == k_builtin_rm24h.tok_fp && n_vocab == k_builtin_rm24h.n_vocab && arch_rm24h) {
         return &k_builtin_rm24h;
     }
     const llama_mtp_vocab_builtin * best = nullptr;

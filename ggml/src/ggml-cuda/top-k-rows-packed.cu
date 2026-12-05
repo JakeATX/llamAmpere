@@ -1,5 +1,6 @@
 #include "top-k-rows-packed.cuh"
 #include "top-k-ampere.cuh"
+#include "qsa-topk-fattn.cuh"
 
 #include <algorithm>
 #include <climits>
@@ -886,6 +887,9 @@ bool ggml_cuda_top_k_rows_packed_supported(const ggml_tensor * dst) {
 
 size_t ggml_cuda_top_k_rows_packed_get_alloc_size(const ggml_tensor * dst) {
     GGML_ASSERT(dst && dst->op == GGML_OP_TOP_K_ROWS_PACKED);
+    if (ggml_cuda_q4p_qsa_topk_rows_packed_no_glob(dst)) {
+        return ggml_nbytes(dst);
+    }
     const size_t base = GGML_PAD(ggml_nbytes(dst), 128);
     const int32_t n_group = ggml_get_op_params_i32(dst, 2);
     const int64_t smem_cap = n_group <= 8 ? TOPK_ROWS_SMEM_SMALL_CAP : TOPK_ROWS_SMEM_WIDE_CAP;

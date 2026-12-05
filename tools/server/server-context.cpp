@@ -42,6 +42,7 @@
 #include "speculative-lookconf.h"
 #include "speculative-cost-depth.h"
 #include "preset.h"
+#include "arch-defaults.h"
 #include "prompt-cache-admission.h"
 #include "server-prompt-cache-evict.h"
 #include "spec-tree.h"
@@ -488,13 +489,74 @@ static bool server_mtp_topk_verify_enabled() {
     return on;
 }
 
-// [TOPK-PLAIN] LLAMA_TOPK_PLAIN=1 (default off): a slot that does not speculate also takes the top-K candidate download,
-// so a plain step copies K logits per slot from the card instead of the whole vocabulary row. Same eligibility as the
-// verify download (chain starts with [bans,] top-k <= 64, temp > 0, no grammar / n_probs / mirostat), else unchanged.
+static bool server_parse_mode_flag(const char * e) {
+    if (!e || e[0] == '\0') {
+        return false;
+    }
+    if (std::strcmp(e, "check") == 0 ||
+            std::strcmp(e, "true") == 0 || std::strcmp(e, "TRUE") == 0 ||
+            std::strcmp(e, "on") == 0 || std::strcmp(e, "ON") == 0 ||
+            std::strcmp(e, "yes") == 0 || std::strcmp(e, "YES") == 0) {
+        return true;
+    }
+    if (std::strcmp(e, "0") == 0 ||
+            std::strcmp(e, "off") == 0 || std::strcmp(e, "OFF") == 0 ||
+            std::strcmp(e, "false") == 0 || std::strcmp(e, "FALSE") == 0 ||
+            std::strcmp(e, "no") == 0 || std::strcmp(e, "NO") == 0) {
+        return false;
+    }
+    return std::atoi(e) != 0;
+}
+
+// [Q4S-WIN] LLAMA_Q4S_WIN / GGML_CUDA_Q4S_WIN (default off): whole-window single-graph capture & zero-sync verify/decode.
+static bool server_q4s_win_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_Q4S_WIN");
+        if (!e || e[0] == '\0') {
+            e = std::getenv("GGML_CUDA_Q4S_WIN");
+        }
+        return server_parse_mode_flag(e);
+    }();
+    return on;
+}
+
+// [TOPK-PLAIN] LLAMA_TOPK_PLAIN=1 (default off, or on when LLAMA_Q4S_WIN=1 and unset): a slot that does not speculate
+// also takes the top-K candidate download, so a plain step copies K logits per slot from the card instead of the whole
+// vocabulary row. Same eligibility as the verify download (chain starts with [bans,] top-k <= 64, temp > 0, no grammar
+// / n_probs / mirostat), else unchanged.
 static bool server_topk_plain_enabled() {
     static const bool on = [] {
         const char * e = std::getenv("LLAMA_TOPK_PLAIN");
-        return e != nullptr && std::atoi(e) == 1;
+        if (e != nullptr && e[0] != '\0') {
+            return std::atoi(e) == 1;
+        }
+        return server_q4s_win_enabled();
+    }();
+    return on;
+}
+
+// [Q4S-WIN] Re-arm GPU top-K candidate download once a closed think block reaches REASONING_BUDGET_DONE
+// with only single-token -INFINITY start-tag bans (LLAMA_Q4S_WIN_TOPK_REARM=0 disables; default follows Q4S_WIN).
+static bool server_q4s_win_topk_rearm_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_Q4S_WIN_TOPK_REARM");
+        if (e != nullptr && e[0] != '\0') {
+            return std::atoi(e) != 0;
+        }
+        return server_q4s_win_enabled();
+    }();
+    return on;
+}
+
+// [SELFCOMMIT] LLAMA_SELFCOMMIT=1 / GGML_CUDA_SELFCOMMIT=1 (default off): hold ctx_tgt synchronization across
+// post_decode() after decode()'s sync on plain generation steps so sampling skips the redundant 2nd stream sync.
+static bool server_selfcommit_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_SELFCOMMIT");
+        if (!e || e[0] == '\0') {
+            e = std::getenv("GGML_CUDA_SELFCOMMIT");
+        }
+        return server_parse_mode_flag(e);
     }();
     return on;
 }
@@ -1410,6 +1472,17 @@ struct server_slot {
     int32_t              spec_tree1_b0 = -1;
     std::vector<int32_t> spec_tree1_cols;
 
+    // Q4S-TREE (LLAMA_Q4S_TREE=1): MTP 1-seq multi-leaf tree plan, independent leaf RNG, and per-request stats
+    bool                 spec_q4s_tree_on         = false;
+    common_q4s_tree_plan spec_q4s_tree;
+    std::mt19937         spec_q4s_tree_rng;
+    bool                 spec_q4s_tree_rng_seeded = false;
+    uint64_t             spec_q4s_rounds          = 0;
+    uint64_t             spec_q4s_tree_rounds     = 0;
+    uint64_t             spec_q4s_tokens          = 0;
+    uint64_t             spec_q4s_leaf_accepts    = 0;
+    uint64_t             spec_q4s_rows            = 0;
+
     // TREELITE-b (LLAMA_SPEC_TREE_LIGHT, common/spec-tree-light.h): this round's leaf, the alternative to
     // spec_draft[spec_leaf.depth], verified as the last row of the chain's own sequence (the spec_tree_* counters
     // above count its rounds too)
@@ -1490,6 +1563,10 @@ struct server_slot {
     // fork NOCUTOFF: think-block tracker (outside the sampler chain) and the answer reserve, sized at the first token
     llama_sampler_ptr think_tracker;
     int32_t answer_reserve = -1;
+    // [Q4S-WIN] Track GPU top-K backend sampler across think-block close -> REASONING_BUDGET_DONE re-arm
+    bool spec_topk_rearm_eligible      = false;
+    bool spec_topk_dropped_for_think   = false;
+    bool spec_topk_rearmed_for_rbudget = false;
 
     size_t last_nl_pos = 0;
 
@@ -1866,9 +1943,12 @@ struct server_slot {
             }
         }
         spec_tree1 = common_tree1seq();
+        spec_q4s_tree = common_q4s_tree_plan();
+        spec_q4s_tree_rng_seeded = false;
+        spec_q4s_rounds = spec_q4s_tree_rounds = spec_q4s_tokens = spec_q4s_leaf_accepts = spec_q4s_rows = 0;
         spec_tree1_b0 = -1;
         spec_tree1_cols.clear();
-        if (ctx_tgt && common_tree1seq_on()) {
+        if (ctx_tgt && (common_tree1seq_on() || common_q4s_tree_on())) {
             llama_tree1seq_set(ctx_tgt, id, nullptr, 0);
         }
         if (common_spec_tree_any()) {
@@ -1929,6 +2009,9 @@ struct server_slot {
         n_predict_max = -1;
         think_tracker.reset();
         answer_reserve = -1;
+        spec_topk_rearm_eligible      = false;
+        spec_topk_dropped_for_think   = false;
+        spec_topk_rearmed_for_rbudget = false;
 
         llama_set_sampler(ctx_tgt, id, nullptr);
 
@@ -2205,6 +2288,7 @@ struct server_slot {
                     SLT_WRN(*this, "%s", "[TREE1SEQ] declined: the context refused the tree, verifying the chain\n");
                 }
                 spec_tree1 = common_tree1seq();
+                spec_q4s_tree = common_q4s_tree_plan();
             }
             if (spec_tree1.size() > spec_draft.size() + 1) {
                 const int32_t b0     = spec_i_batch[0];
@@ -2221,7 +2305,9 @@ struct server_slot {
                     }
                     GGML_ASSERT(llama_tree1seq_set(ctx_tgt, id, spec_tree1.parent.data(), n_cols));
                 } else {
+                    llama_tree1seq_set(ctx_tgt, id, nullptr, 0);
                     spec_tree1 = common_tree1seq();
+                    spec_q4s_tree = common_q4s_tree_plan();
                     spec_tree1_b0 = -1;
                 }
             }
@@ -2442,6 +2528,15 @@ struct server_slot {
         const int32_t n_draft_accepted    = stats.n_draft_accepted;
         const int32_t n_draft_verif_steps = stats.n_draft_verif_steps;
 
+        if (spec_q4s_tree_on) {
+            SLT_INF(*this, "[Q4S-TREE] stats: rounds=%" PRIu64 " tok/round=%.3f leaf_accepts=%" PRIu64 " rows/round=%.2f (tree_rounds=%" PRIu64 ")\n",
+                    spec_q4s_rounds,
+                    spec_q4s_rounds > 0 ? (double) spec_q4s_tokens / (double) spec_q4s_rounds : 0.0,
+                    spec_q4s_leaf_accepts,
+                    spec_q4s_rounds > 0 ? (double) spec_q4s_rows / (double) spec_q4s_rounds : 0.0,
+                    spec_q4s_tree_rounds);
+        }
+
         if (n_draft_total > 0) {
             const float  draft_ratio  = (float) n_draft_accepted / n_draft_total;
             const double mean_acc_len = n_draft_verif_steps > 0 ? 1.0 + (double) n_draft_accepted / (double) n_draft_verif_steps : 1.0;
@@ -2586,6 +2681,10 @@ struct server_slot {
                                 sp ? (double) sp->spec_mb_alpha : 1.0,
                                 sp && sp->spec_mb_pos_weight ? 1 : 0,
                                 sp && sp->spec_mb_no_consec ? 1 : 0);
+                    }
+                    if (pq.n_rbudget_pos > 0) {
+                        SLT_INF(*this, "[Q4S-DQ] rbudget p/q verified positions=%zu of %zu\n",
+                                pq.n_rbudget_pos, pq.n_pos);
                     }
                 }
             }
@@ -3000,6 +3099,7 @@ private:
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     int32_t spec_tree_n = 0; // UZU-1T: extra verify paths per round (LLAMA_SPEC_TREE, after the config checks)
     bool spec_tree1seq = false; // TREE1SEQ (LLAMA_TREE1SEQ=1): those paths verify in the slot's own sequence
+    bool spec_q4s_tree = false; // Q4S-TREE (LLAMA_Q4S_TREE=1): MTP 1-seq multi-leaf tree verify
     bool    spec_leaf_on = false; // TREELITE-b: one leaf per round in the chain's sequence (LLAMA_SPEC_TREE_LIGHT, after the config checks)
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
@@ -3415,6 +3515,19 @@ private:
         load_progress_data load_progress_mmproj(this, "mmproj_model");
         load_progress_data load_progress_spec  (this, "spec_model");
 
+        // Apply card preset and per-arch env defaults before copy-first / snapshot resolution
+        // (common_card_preset_apply_env is idempotent; common_arch_defaults_apply runs once).
+        if (!params.card_preset.empty()) {
+            try {
+                common_card_preset_apply_env(params);
+            } catch (const std::exception & e) {
+                SRV_ERR("failed to apply card preset env: %s\n", e.what());
+                return false;
+            }
+        }
+        common_arch_defaults_apply(params);
+        common_arch_defaults_sync_spec(params);
+
         // Auto is off; explicit CLI and environment opt-ins keep copy available.
         const auto & types = params.speculative.types;
         const bool mtp = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != types.end() ||
@@ -3548,6 +3661,27 @@ private:
                 }
             }
         }
+        // Q4S-TREE (LLAMA_Q4S_TREE=1, default off): MTP 1-seq multi-leaf tree verify (1-3 leaves at depths 0/1)
+        spec_q4s_tree = false;
+        if (common_q4s_tree_on()) {
+            const char * why = nullptr;
+            if (spec_tree_n > 0 || spec_leaf_on) {
+                why = "conflicts with LLAMA_SPEC_TREE / LLAMA_SPEC_TREE_LIGHT";
+            } else if (!mtp) {
+                why = "needs MTP drafter (--spec-type draft-mtp / draft-mtp-adaptive)";
+            } else if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+                why = "not with -sm tensor";
+            } else if (!params.mmproj.path.empty()) {
+                why = "not with a multimodal projector";
+            } else if (params.speculative.has_synth()) {
+                why = "not with synthetic acceptance";
+            }
+            if (why) {
+                SRV_WRN("[Q4S-TREE] refused: %s; drafts stay chains\n", why);
+            } else {
+                spec_q4s_tree = true;
+            }
+        }
 
         {
             // LLAMA_RTB_COPYCTL_WSTABLE (COPYFIX item 3, default off): with copy-first on, verify widths 9..64 (the
@@ -3631,6 +3765,14 @@ private:
                     std::max<int32_t>(output_limits.per_seq, common_spec_tree_light_rows()));
             params_base.n_outputs_max         = std::max<int32_t>(params_base.n_outputs_max, light_out);
             params_base.n_outputs_max_per_seq = std::max<int32_t>(params_base.n_outputs_max_per_seq, light_out);
+        }
+        if (spec_q4s_tree) {
+            // Q4S-TREE: reserve output rows for anchor + chain + leaves (up to 3)
+            const int32_t q4s_out = std::min<int32_t>(common_context_n_batch(params_base),
+                    std::min<int32_t>(64, output_limits.per_seq + common_q4s_tree_leaves()));
+            params_base.n_outputs_max_per_seq = std::max<int32_t>(params_base.n_outputs_max_per_seq, q4s_out);
+            params_base.n_outputs_max = std::min<int32_t>(common_context_n_batch(params_base),
+                    std::max<int32_t>(params_base.n_outputs_max, params_base.n_outputs_max_per_seq * params_base.n_parallel));
         }
 
         const bool has_mmproj = !params_base.mmproj.path.empty();
@@ -4043,6 +4185,16 @@ private:
                         spec_tree_n, common_tree1seq_cols());
             }
         }
+        if (spec_q4s_tree) {
+            const char * why = split_ovl_window > 0 ? "split overlap chain-ahead (LLAMA_SPLIT_OVERLAP)"
+                : (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL)
+                    ? "target context requires full checkpoints for rollback"
+                    : llama_tree1seq_unsupported(ctx_tgt);
+            if (why) {
+                SRV_WRN("[Q4S-TREE] refused: %s; drafts stay chains\n", why);
+                spec_q4s_tree = false;
+            }
+        }
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             SRV_WRN("%s", "speculative decoding not supported by this context\n");
         }
@@ -4163,6 +4315,16 @@ private:
             return false;
         }
 
+        if (spec_q4s_tree) {
+            if (!spec || !common_speculative_supports_process_range(spec.get())) {
+                SRV_WRN("%s", "[Q4S-TREE] refused: initialized drafter is not MTP; drafts stay chains\n");
+                spec_q4s_tree = false;
+            } else {
+                SRV_INF("[Q4S-TREE] engaged: stage=3 (MTP 1-seq tree verify, leaves=%d, exact multi-cand p/q, chain-only mb-mtp)\n",
+                        common_q4s_tree_leaves());
+            }
+        }
+
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
 
@@ -4171,6 +4333,7 @@ private:
             slot.ctx_dft = ctx_dft;
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
+            slot.spec_q4s_tree_on = spec_q4s_tree;
             slot.n_ctx   = params_base.slot_ctx.empty() ? n_ctx_slot() : std::min(params_base.slot_ctx[i], n_ctx_slot());
             if (!params_base.slot_ctx.empty() && params_base.slot_ctx[i] == 0) {
                 slot.ctx_shared = true;
@@ -5919,6 +6082,10 @@ private:
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
+            slot.spec_topk_rearm_eligible      = false;
+            slot.spec_topk_dropped_for_think   = false;
+            slot.spec_topk_rearmed_for_rbudget = false;
+
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
                 bool enabled = llama_set_sampler(ctx_tgt, slot.id,
@@ -5935,6 +6102,7 @@ private:
                     slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
                     enabled = false;
                 }
+                slot.spec_topk_rearm_eligible = enabled && speculative_topk;
                 if (speculative_sampler) {
                     if (!slot.can_speculate()) {
                         SLT_INF(slot, "TOPK-PLAIN: top-K candidate download %s\n", enabled ? "enabled" : "unavailable; using full rows");
@@ -6022,6 +6190,10 @@ private:
             llama_sampler * tracker = slot.think_tracker.release();
             if (tracker && common_reasoning_budget_get_state(tracker) == REASONING_BUDGET_COUNTING) {
                 llama_set_sampler(slot.ctx_tgt, slot.id, nullptr); // the tracker moves into the chain
+                slot.spec_topk_rearmed_for_rbudget = false;
+                if (slot.spec_topk_rearm_eligible) {
+                    slot.spec_topk_dropped_for_think = true;
+                }
             }
             const llama_token tok = common_sampler_reasoning_rescue_eog(slot.smpl.get(), &tracker);
             slot.think_tracker.reset(tracker);
@@ -6105,6 +6277,10 @@ private:
                     if (tracker && common_reasoning_budget_get_state(tracker) == REASONING_BUDGET_COUNTING) {
                         // the tracker moves into the chain: sampling continues on the CPU from here
                         llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                        slot.spec_topk_rearmed_for_rbudget = false;
+                        if (slot.spec_topk_rearm_eligible) {
+                            slot.spec_topk_dropped_for_think = true;
+                        }
                     }
                     if (common_sampler_reasoning_close(slot.smpl.get(), &tracker)) {
                         SLT_INF(slot, "think loop guard: period %d loop (token %d) in the think block, closing it, n_gen = %d\n",
@@ -6208,6 +6384,10 @@ private:
                     if (tracker && common_reasoning_budget_get_state(tracker) == REASONING_BUDGET_COUNTING) {
                         // the tracker moves into the chain: sampling continues on the CPU from here
                         llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                        slot.spec_topk_rearmed_for_rbudget = false;
+                        if (slot.spec_topk_rearm_eligible) {
+                            slot.spec_topk_dropped_for_think = true;
+                        }
                     }
                     if (common_sampler_reasoning_close(slot.smpl.get(), &tracker)) {
                         SLT_INF(slot, "answer reserve: closing the think block, n_gen = %d, left = %d, reserve = %d\n",
@@ -6217,6 +6397,9 @@ private:
                         // the reply with no answer). Ban the start tag from here so the answer gets written
                         if (server_reserve_no_reopen() && common_sampler_reasoning_block_reopen(slot.smpl.get())) {
                             SLT_INF(slot, "%s", "answer reserve: think block stays closed (no re-open)\n");
+                            if (slot.spec_topk_rearm_eligible && !slot.spec_topk_rearmed_for_rbudget) {
+                                slot.spec_topk_dropped_for_think = true;
+                            }
                         }
                     }
                     slot.think_tracker.reset(tracker);
@@ -6299,6 +6482,35 @@ private:
         }
 
         SLT_DBG(slot, "n_gen = %d, n_remaining = %d, next token: %5d '%s'\n", (int) slot.stats.n_gen, slot.n_remaining(), result.tok, token_str.c_str());
+
+        if (last_in_group && slot.has_next_token && slot.smpl && server_q4s_win_topk_rearm_enabled()) {
+            std::vector<llama_token> done_bans;
+            if (slot.spec_topk_rearmed_for_rbudget) {
+                if (!common_sampler_reasoning_done_bans(slot.smpl.get(), done_bans)) {
+                    llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                    slot.spec_topk_rearmed_for_rbudget = false;
+                    slot.spec_topk_dropped_for_think   = slot.spec_topk_rearm_eligible;
+                }
+            } else if (slot.spec_topk_dropped_for_think &&
+                    common_sampler_reasoning_done_bans(slot.smpl.get(), done_bans)) {
+                llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                llama_sampler * topk = common_sampler_rearm_topk_backend(slot.smpl.get(), model_tgt);
+                if (topk != nullptr) {
+                    const bool enabled = llama_set_sampler(slot.ctx_tgt, slot.id, topk);
+                    if (enabled && common_sampler_topk_backend_ready(slot.smpl.get())) {
+                        slot.spec_topk_dropped_for_think   = false;
+                        slot.spec_topk_rearmed_for_rbudget = true;
+                        SLT_INF(slot, "[Q4S-WIN] re-armed GPU top-K backend sampler after think-block close (n_gen = %d, bans = %zu)\n",
+                                (int) slot.stats.n_gen, done_bans.size());
+                    } else {
+                        llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                        slot.spec_topk_dropped_for_think = false;
+                    }
+                } else {
+                    slot.spec_topk_dropped_for_think = false;
+                }
+            }
+        }
 
         return slot.has_next_token; // continue
     }
@@ -6915,13 +7127,23 @@ private:
             return p;
         }
         llama_pos f = p;
+        bool settled = false;
         for (int i = 0; i < 4; ++i) { // the two caches share sink/group, so this settles after one round
             const llama_pos g = ctx_dft ? llama_sj_kvarn_rm_floor(ctx_dft, seq_id, llama_sj_kvarn_rm_floor(ctx_tgt, seq_id, f))
                                         : llama_sj_kvarn_rm_floor(ctx_tgt, seq_id, f);
             if (g == f) {
+                settled = true;
                 break;
             }
             f = g;
+        }
+        if (!settled && ctx_dft && !dft_windowed() && common_speculative_prompt_skip_enabled(spec.get())) {
+            // fork (Q4ARCH-G4): an offset draft SJ-KVaRN grid from prompt skip can fail to converge in 4 rounds;
+            // cutting at or below the draft sequence's non-zero start resets the draft cleanly to empty
+            const llama_pos p0_dft = llama_memory_seq_pos_min(llama_get_memory(ctx_dft), seq_id);
+            if (p0_dft > 0) {
+                f = llama_sj_kvarn_rm_floor(ctx_tgt, seq_id, std::min(f, p0_dft));
+            }
         }
         return f;
     }
@@ -8268,6 +8490,13 @@ private:
     int64_t n_decode      = 0;
     int64_t n_post_decode = 0;
     int64_t n_sampl       = 0;
+    bool selfcommit_sync_held = false;
+    void selfcommit_sync_release() {
+        if (selfcommit_sync_held) {
+            llama_synchronize_hold(ctx_tgt, false);
+            selfcommit_sync_held = false;
+        }
+    }
 // #define DEBUG_TIMINGS
 #ifdef DEBUG_TIMINGS
     struct scoped_timer {
@@ -8634,6 +8863,11 @@ private:
                 }
             }
 
+            struct selfcommit_sync_guard {
+                server_context_impl * self;
+                ~selfcommit_sync_guard() { self->selfcommit_sync_release(); }
+            } selfcommit_guard{this};
+
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
@@ -8980,17 +9214,36 @@ private:
                                 llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
 
-                        // Opt-in skip of unused speculative state snapshot (default off; split from LLAMA_DSPARK_FRNN_DEV).
+                        // Opt-in skip of unused speculative state snapshot (default on under LLAMA_Q4S_WIN=1;
+                        // LLAMA_SPEC_SKIP_UNUSED_STATE=0 disables). Skipping avoids a synchronous GPU->CPU
+                        // h_nextn_dev readback inside common_speculative_get_state() on every round when no
+                        // checkpoint rollback can read slot.spec_ckpt.data_spec.
                         static const bool skip_unused_spec_state = [] {
                             const char * e = getenv("LLAMA_SPEC_SKIP_UNUSED_STATE");
-                            return e && *e && atoi(e) != 0;
+                            if (e && *e) {
+                                return atoi(e) != 0;
+                            }
+                            return server_q4s_win_enabled();
                         }();
+                        const int32_t spec_n_max = common_speculative_n_max(spec.get());
+                        const int32_t eff_draft_max = (server_q4s_win_enabled() && spec_n_max > 0 &&
+                                params_base.speculative.copy_tail <= 0 &&
+                                !params_base.speculative.grammar_forced)
+                            ? std::min(n_draft_max, std::max(spec_n_max, params_base.speculative.copy_first))
+                            : n_draft_max;
                         const bool need_spec_state = !skip_unused_spec_state || use_ckpt_tgt || use_ckpt_dft ||
-                            (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_max > llama_n_rs_seq(ctx_tgt)) ||
-                            (ctx_dft && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft_max > llama_n_rs_seq(ctx_dft));
+                            (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && (uint32_t) std::max(0, eff_draft_max) > llama_n_rs_seq(ctx_tgt)) ||
+                            (ctx_dft && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && (uint32_t) std::max(0, eff_draft_max) > llama_n_rs_seq(ctx_dft));
                         slot.spec_ckpt.data_spec.clear();
                         if (need_spec_state) {
                             common_speculative_get_state(spec.get(), slot.id, slot.spec_ckpt.data_spec);
+                        } else if (server_q4s_win_enabled()) {
+                            static uint64_t skipped_spec_state_rounds = 0;
+                            ++skipped_spec_state_rounds;
+                            if (skipped_spec_state_rounds == 1 || (skipped_spec_state_rounds % 2000) == 0) {
+                                SRV_WRN("[Q4S-WIN] skipped unused per-round speculative state snapshot (count=%" PRIu64 ", eff_draft_max=%d, n_rs_seq=%u; LLAMA_SPEC_SKIP_UNUSED_STATE=0 disables)\n",
+                                        skipped_spec_state_rounds, eff_draft_max, llama_n_rs_seq(ctx_tgt));
+                            }
                         }
                         if (use_ckpt_dft) {
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -9042,7 +9295,7 @@ private:
                         // exactly [sampled, draft...]: the drafter may return placeholders that the verify decode replaces
                         common_speculative_get_draft_params(spec.get(), slot.id).prestage =
                             common_speculative_verify_prestage_enabled() && slots.size() == 1 && draft_budget[slot.id] < 0 &&
-                            spec_tree_n == 0 && slot.spec_replay_prefix.empty() && !slot.prompt.tokens.has_mtmd &&
+                            spec_tree_n == 0 && !spec_q4s_tree && slot.spec_replay_prefix.empty() && !slot.prompt.tokens.has_mtmd &&
                             params_base.speculative.copy_tail <= 0 &&
                             !params_base.speculative.draft.sj_kvarn; // plain drafter KV: its seq_rm during the draft is bookkeeping only
                         if (draft_budget[slot.id] >= 0) {
@@ -9242,6 +9495,12 @@ private:
             if (spec_tree_n > 0 && !(spec_tree1seq && verify_capacity > 0 && generating.size() > 1)) {
                 spec_tree_prepare(slot);
             }
+            if (spec_q4s_tree) {
+                const bool has_prompt_slot = std::any_of(slots.begin(), slots.end(), [](const server_slot & s) {
+                    return s.state == SLOT_STATE_PROCESSING_PROMPT || s.state == SLOT_STATE_STARTED;
+                });
+                spec_q4s_tree_prepare(slot, generating.size() == 1 && !has_prompt_slot);
+            }
             if (spec_leaf_on) {
                 spec_leaf_prepare(slot);
             }
@@ -9341,7 +9600,8 @@ private:
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
 
                         // [MTPPROMPT] the MTP drafter may limit its prompt catch-up to the tail (LLAMA_MTP_PROMPT_KEEP)
-                        common_speculative_set_prompt_len(slot.spec, slot.id, (int32_t) input_tokens.size());
+                        // fork (Q4ARCH-G4): use pos_next() so M-RoPE media chunks count positions, not raw tokens
+                        common_speculative_set_prompt_len(slot.spec, slot.id, (int32_t) input_tokens.pos_next());
 
                         // [VISSPEC] an M-RoPE target's image leaves a gap the draft cache cannot hold (find_slot fails on
                         // the text after it): run a prompt with media without the drafter and drop the slot's draft
@@ -10433,6 +10693,8 @@ private:
 
         metrics_pre_decode();
 
+        selfcommit_sync_release();
+
         if (batch.size() == 0) {
             SRV_WRN("%s", "no tokens to decode\n");
 
@@ -10590,7 +10852,7 @@ private:
         // PP-1: defer only the final device handoff until the refill starts.
         const bool pp_overlap = spec && ctx_dft && llama_prompt_overlap_enabled();
         const bool media_slot = std::any_of(slots.begin(), slots.end(), [](const server_slot & s) { return s.spec_media; });
-        const bool handoff_on = spec && ctx_dft && !media_slot && common_speculative_handoff_enabled(spec.get()) && batch.view.size() > 3072 &&
+        const bool single_seq_prompt = batch.view.size() > 0 &&
                 std::all_of(batch.view.tokens.begin(), batch.view.tokens.end(), [&](const auto & token) {
                     return token.seq_ids_extra.empty() && token.seq_id == batch.view.tokens.front().seq_id;
                 }) && std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
@@ -10598,6 +10860,42 @@ private:
                 }) && std::none_of(slots.begin(), slots.end(), [](const server_slot & slot) {
                     return slot.state == SLOT_STATE_GENERATING;
                 });
+        // fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: run Qwen4exp MTP prompt K/V pass inside target ubatch graph
+        struct ingraph_guard {
+            common_speculative * spec = nullptr;
+            bool active = false;
+            void finish(bool ok) {
+                if (active) {
+                    active = false;
+                    common_speculative_ingraph_end(spec, ok);
+                }
+            }
+            ~ingraph_guard() { finish(false); }
+        } ingraph;
+        bool ingraph_on = false;
+        if (spec && ctx_dft && !media_slot && !batch.has_embd() && single_seq_prompt && !(ckpt_armed && ckpt_needs_dft())) {
+            bool all_prompt = true;
+            const llama_pos pos0 = batch.view.tokens.front().pos[0];
+            for (int32_t j = 0; j < batch.view.size(); ++j) {
+                if (!batch.tokens[off + j].is_prompt || batch.view.tokens[j].pos[0] != pos0 + j) {
+                    all_prompt = false;
+                    break;
+                }
+            }
+            if (all_prompt) {
+                ingraph_on = common_speculative_ingraph_begin(spec.get(),
+                        batch.view.tokens.front().seq_id,
+                        pos0,
+                        ckpt_armed ? batch.ckpt_spots.data() : nullptr,
+                        ckpt_armed ? (int32_t) batch.ckpt_spots.size() : 0);
+                if (ingraph_on) {
+                    ingraph.spec = spec.get();
+                    ingraph.active = true;
+                }
+            }
+        }
+        const bool handoff_on = !ingraph_on && spec && ctx_dft && !media_slot && common_speculative_handoff_enabled(spec.get()) && batch.view.size() > 3072 &&
+                single_seq_prompt;
         if (handoff_on) {
             handoff.spec = spec.get();
             handoff.ctx_dft = ctx_dft;
@@ -10696,7 +10994,7 @@ private:
                     llama_set_next_prompt_rows(ctx_tgt, (int32_t) std::min<int64_t>(INT32_MAX, rows_after + unread));
                 }
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-                if (ret == 0 && spec_tree1seq) {
+                if (ret == 0 && (spec_tree1seq || spec_q4s_tree)) {
                     batch.tree1seq_hide(off, (llama_seq_id) params_base.n_parallel);
                 }
                 if (ovl_win) {
@@ -10722,11 +11020,26 @@ private:
                 }
                 if (ret == 0 && has_output && !ovl_win) {
                     // a windowed verify is waited per window by the row reads (llama_get_logits_ith)
-                    llama_synchronize(ctx_tgt);
+                    if ((server_selfcommit_enabled() || server_q4s_win_enabled()) && !spec && !ckpt_armed && !handoff_on &&
+                            batch_phase == LLAMA_DECODE_PHASE_GENERATION) {
+                        static bool logged_selfcommit_sync = false;
+                        if (!logged_selfcommit_sync) {
+                            logged_selfcommit_sync = true;
+                            SRV_WRN("%s", "[SELFCOMMIT] plain decode redundant sync hold active (1 sync/step)\n");
+                        }
+                        llama_synchronize_hold(ctx_tgt, true);
+                        selfcommit_sync_held = true;
+                    } else {
+                        llama_synchronize(ctx_tgt);
+                    }
                 }
             });
             t_decode_pass += ggml_time_us() - t_decode_start;
             for (auto & s : slots) { s.spec_clock.exclude_end(); }
+        }
+        if (ingraph_on) {
+            // fork (Q4ARCH-G4): finalize in-graph MTP prompt pass and pull final 1-row carry before checkpoints/drafting
+            ingraph.finish(ret == 0);
         }
         if (!prefill_cancel_ids.empty()) {
             llama_set_ubatch_abort_callback(ctx_tgt, nullptr, nullptr);
@@ -10850,20 +11163,14 @@ private:
 
         const int64_t t_deferred_start = handoff.deferred_count ? ggml_time_us() : 0;
         // fork: grow draft scratch only for a large prompt, then return it before generation.
-        if (ctx_dft && batch.view.size() > 3072 &&
-                std::all_of(batch.view.tokens.begin(), batch.view.tokens.end(), [&](const auto & token) {
-                    return token.seq_ids_extra.empty() && token.seq_id == batch.view.tokens.front().seq_id;
-                }) && std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
-                    return slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT;
-                }) && std::none_of(slots.begin(), slots.end(), [](const server_slot & slot) {
-                    return slot.state == SLOT_STATE_GENERATING;
-                })) {
+        if (ctx_dft && !ingraph_on && batch.view.size() > 3072 &&
+                single_seq_prompt) {
             llama_set_decode_phase(ctx_dft, LLAMA_DECODE_PHASE_PROMPT);
         }
 
         // in-call checkpoints: catch the hybrid draft up to each captured target boundary before saving it.
         int32_t spec_processed = 0;
-        const bool spec_ranges = ckpt_armed && !media_slot && common_speculative_supports_process_range(spec.get());
+        const bool spec_ranges = ckpt_armed && !ingraph_on && !media_slot && common_speculative_supports_process_range(spec.get());
         if (ckpt_armed) {
             server_slot * cslot = nullptr;
             for (auto & s : slots) {
@@ -10923,6 +11230,15 @@ private:
                 }
                 if (spot_handed && !cslot->prompt.checkpoints.empty()) {
                     cslot->prompt.checkpoints.back().data_spec = handoff.spot_state[k];
+                } else if (ingraph_on && !cslot->prompt.checkpoints.empty() &&
+                        cslot->prompt.checkpoints.back().n_tokens == batch.ckpt_spots[k]) {
+                    // fork (Q4ARCH-G4): populate in-call checkpoint speculative carry from the captured 1-row device carry
+                    std::vector<uint8_t> ig_state;
+                    if (!common_speculative_ingraph_ckpt_state(spec.get(), cslot->id, (int32_t) k, ig_state)) {
+                        llama_state_seq_capture_select(ctx_tgt, -1, nullptr, nullptr);
+                        throw std::runtime_error("failed to read in-graph MTP checkpoint carry");
+                    }
+                    cslot->prompt.checkpoints.back().data_spec = std::move(ig_state);
                 }
                 if (k < batch.ckpt_branch.size() && batch.ckpt_branch[k] && !cslot->prompt.checkpoints.empty() &&
                         cslot->prompt.checkpoints.back().n_tokens == batch.ckpt_spots[k]) {
@@ -10941,7 +11257,7 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec) {
+        if (spec && !ingraph_on) {
             bool ok = spec_early_ok;
             LLAMA_HOSTPROF_SCOPE("srv.spec_process");
             if (!spec_processed_early) {
@@ -10982,6 +11298,7 @@ private:
                 throw std::runtime_error("expert cache refill failed");
             }
         } else if (prompt_done && !other_work) {
+            selfcommit_sync_release();
             // The deferred range was consumed above, even if the refill stayed synchronous.
             handoff.release();
             queue_tasks.yield_to_queue([&]() {
@@ -11012,6 +11329,7 @@ private:
                     // children with their own prompt are started at the end of the shared prefix
                     GGML_ASSERT(slot.task->n_tokens_shared == 0);
 
+                    selfcommit_sync_release();
                     slot.copy_state_to(*child);
                     child->state = SLOT_STATE_DONE_PROMPT;
                 }
@@ -11068,7 +11386,8 @@ private:
                 // the first loop: one token from row i_batch
                 jobs.push_back({&slot, 1, slot.i_batch - off, {}, false});
             } else if (!synth && slot.state == SLOT_STATE_GENERATING && slot.can_speculate() && !slot.spec_draft.empty() &&
-                    !slot.spec_smpl_after_verify && slot.spec_i_batch.size() == slot.spec_draft.size() + 1 &&
+                    !slot.spec_smpl_after_verify && slot.spec_q4s_tree.n_leaves == 0 &&
+                    slot.spec_i_batch.size() == slot.spec_draft.size() + 1 &&
                     (slot.spec_draft_q.empty() || slot.spec_draft_q.size() == slot.spec_draft.size())) {
                 // the second loop: verify the draft (same sampler-copy rule as there)
                 const size_t n_draft = slot.spec_draft.size();
@@ -11085,6 +11404,7 @@ private:
             SRV_INF("PARSAMPLE: sampling runs on %d threads (LLAMA_SERVER_PAR_SAMPLE)\n", par_pool->n_threads());
         }
         // logits are final after this; the first read also applies the output row order, once, on this thread
+        selfcommit_sync_release();
         llama_synchronize(ctx_tgt);
         {
             const job & j0 = jobs.front();
@@ -11312,6 +11632,7 @@ private:
 
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
+                selfcommit_sync_release();
                 slot.print_timings();
                 send_final_response(slot);
                 slot.release();
@@ -11348,6 +11669,13 @@ private:
             bool    leaf_nf_arm = false;
             int32_t leaf_nf_row = -1;
 
+            // [Q4S-TREE] 1-seq multi-leaf exact p/q tree verify result (inactive unless LLAMA_Q4S_TREE=1 drafted leaves)
+            common_sampler_tree_pq_result q4s_tr;
+            bool          q4s_tree_used   = false;
+            const int32_t q4s_verify_rows = (slot.spec_q4s_tree.n_leaves > 0 && slot.spec_tree1_b0 >= 0)
+                ? (int32_t) slot.spec_tree1.size()
+                : (int32_t) (1 + n_draft);
+
             // verify and try to accept the draft
             {
                 // fork: a sampler snapshot is used only when this round can require checkpoint replay.
@@ -11371,6 +11699,14 @@ private:
                         accepted.push_back(slot.spec_replay_token);
                         common_sampler_copy(slot.spec_smpl_after_verify.get(), slot.smpl.get());
                         slot.spec_smpl_after_verify.reset();
+                        if (slot.spec_topk_rearmed_for_rbudget) {
+                            std::vector<llama_token> check_bans;
+                            if (!common_sampler_reasoning_done_bans(slot.smpl.get(), check_bans)) {
+                                llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                                slot.spec_topk_rearmed_for_rbudget = false;
+                                slot.spec_topk_dropped_for_think   = slot.spec_topk_rearm_eligible;
+                            }
+                        }
                     } else if (par_done) {
                         slot.par_kind = 0;
                         if (slot.par_err) {
@@ -11381,30 +11717,45 @@ private:
                         slot.spec_n_nat = accepted.size();
                         slot.spec_forced = server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, slot.spec_draft, accepted);
                     } else {
-                        // [LOOPCD] opt-in LoopCD-Logits (incl. NON_THINK=1) on every verified row, with a temporary think-state copy
-                        if (llama_loopcd_is_active(slot.ctx_tgt)) {
-                            llama_sampler_ptr tmp_think;
-                            if (slot.think_tracker) {
-                                tmp_think.reset(llama_sampler_clone(slot.think_tracker.get()));
-                            }
-                            for (size_t j = 0; j < spec_i_batch.size(); ++j) {
-                                const bool is_thinking_j = common_sampler_is_thinking(slot.smpl.get(), tmp_think.get());
-                                llama_loopcd_apply_ith(slot.ctx_tgt, spec_i_batch[j], is_thinking_j);
-                                if (tmp_think && j < slot.spec_draft.size()) {
-                                    llama_sampler_accept(tmp_think.get(), slot.spec_draft[j]);
+                        const bool use_q4s_tree = slot.spec_q4s_tree.n_leaves > 0 && slot.spec_tree1_b0 >= 0 &&
+                                llama_tree1seq_declined(slot.ctx_tgt, slot.id) == nullptr &&
+                                !replayed_verify && synth_probs.empty() && !slot.spec_is_replay &&
+                                !llama_loopcd_is_active(slot.ctx_tgt);
+                        if (use_q4s_tree) {
+                            q4s_tr = common_sampler_sample_and_accept_tree_pq(
+                                    slot.smpl.get(), slot.ctx_tgt, slot.spec_tree1_b0 - off,
+                                    slot.spec_draft, slot.spec_draft_q, slot.spec_q4s_tree,
+                                    false, slot.id, slot.stats.n_gen, is_stop);
+                            accepted      = q4s_tr.tokens;
+                            q4s_tree_used = true;
+                            slot.spec_n_nat  = accepted.size();
+                            slot.spec_forced = false;
+                        } else {
+                            // [LOOPCD] opt-in LoopCD-Logits (incl. NON_THINK=1) on every verified row, with a temporary think-state copy
+                            if (llama_loopcd_is_active(slot.ctx_tgt)) {
+                                llama_sampler_ptr tmp_think;
+                                if (slot.think_tracker) {
+                                    tmp_think.reset(llama_sampler_clone(slot.think_tracker.get()));
+                                }
+                                for (size_t j = 0; j < spec_i_batch.size(); ++j) {
+                                    const bool is_thinking_j = common_sampler_is_thinking(slot.smpl.get(), tmp_think.get());
+                                    llama_loopcd_apply_ith(slot.ctx_tgt, spec_i_batch[j], is_thinking_j);
+                                    if (tmp_think && j < slot.spec_draft.size()) {
+                                        llama_sampler_accept(tmp_think.get(), slot.spec_draft[j]);
+                                    }
                                 }
                             }
+                            accepted = !synth_probs.empty()
+                                ? server_sample_and_accept_synth(
+                                        slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
+                                        synth_probs, slot.spec_synth_rng, slot.spec_is_replay)
+                                : ((slot.spec_draft_q.empty() || common_sampler_rtb_hash_enabled())
+                                    ? common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop)
+                                    : common_sampler_sample_and_accept_n_pq(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
+                                            slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, is_stop));
+                            slot.spec_n_nat = accepted.size();
+                            slot.spec_forced = server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, slot.spec_draft, accepted);
                         }
-                        accepted = !synth_probs.empty()
-                            ? server_sample_and_accept_synth(
-                                    slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
-                                    synth_probs, slot.spec_synth_rng, slot.spec_is_replay)
-                            : ((slot.spec_draft_q.empty() || common_sampler_rtb_hash_enabled())
-                                ? common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop)
-                                : common_sampler_sample_and_accept_n_pq(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
-                                        slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, is_stop));
-                        slot.spec_n_nat = accepted.size();
-                        slot.spec_forced = server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, slot.spec_draft, accepted);
                     }
                     slot.spec_round_restored = replayed_verify;
                 }
@@ -11419,7 +11770,7 @@ private:
                 if (common_inkspec_log_on() && !slot.spec_is_replay && !replayed_verify) {
                     inkspec_log_round(slot.ctx_tgt, spec_i_batch, slot.spec_draft, accepted.size());
                 }
-                if (!slot.spec_tree.empty() || slot.spec_tree1_b0 >= 0) {
+                if (!q4s_tree_used && (!slot.spec_tree.empty() || (spec_tree1seq && slot.spec_tree1_b0 >= 0))) {
                     // UZU-1T: the chain missed at depth n0 and the target committed x there: continue on an extra
                     // path that holds x (only with the in-place rollback the paths were built for)
                     const size_t n0 = accepted.size() - 1;
@@ -11571,7 +11922,10 @@ private:
                     pre_sample_probs.resize(accepted.size());
                     for (size_t i = 0; i < accepted.size(); ++i) {
                         pre_sample_probs[i].tok = accepted[i];
-                        populate_token_probs(slot, pre_sample_probs[i], false, params_base.special, spec_i_batch[i]);
+                        const int32_t row_i = q4s_tree_used
+                            ? (slot.spec_tree1_b0 - off + q4s_tr.keep_cols[i])
+                            : spec_i_batch[i];
+                        populate_token_probs(slot, pre_sample_probs[i], false, params_base.special, row_i);
                     }
                 }
 
@@ -11595,7 +11949,7 @@ private:
                 }
 
                 // check for partial draft acceptance
-                if (n_rollback > 0) {
+                if (n_rollback > 0 && !q4s_tree_used) {
                     if (use_ckpt_tgt) {
                         if (trace > 0) {
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
@@ -11652,6 +12006,14 @@ private:
                         slot.prompt.tokens.keep_first(ckpt_n_tokens);
                         GGML_ASSERT(smpl_save);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        if (slot.spec_topk_rearmed_for_rbudget) {
+                            std::vector<llama_token> check_bans;
+                            if (!common_sampler_reasoning_done_bans(slot.smpl.get(), check_bans)) {
+                                llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                                slot.spec_topk_rearmed_for_rbudget = false;
+                                slot.spec_topk_dropped_for_think   = slot.spec_topk_rearm_eligible;
+                            }
+                        }
 
                         slot.spec_restore_rounds += 1;
                         slot.spec_restore_us     += (uint64_t) (ggml_time_us() - t_restore0);
@@ -11674,6 +12036,13 @@ private:
                 }
                 if (slot.spec_forced) {  // the controller sees what the real rule accepted (n_ctrl only caps it)
                     common_speculative_set_accepted_real(spec.get(), slot.id, (int32_t) slot.spec_n_nat - 1);
+                }
+                if (q4s_tree_used && q4s_tr.leaf_committed) {
+                    if (!common_speculative_commit_tree_leaf(spec.get(), slot.id,
+                            slot.spec_tree_pos0 + (llama_pos) (q4s_tr.leaf_depth + 1),
+                            q4s_tr.leaf_tok, q4s_tr.leaf_depth, q4s_tr.leaf_col)) {
+                        SLT_WRN(slot, "%s", "[Q4S-TREE] drafter leaf commit failed\n");
+                    }
                 }
                 {
                     LLAMA_HOSTPROF_SCOPE("srv.spec_accept");
@@ -11762,11 +12131,15 @@ private:
             // and are not re-decoded
             if (slot.spec_tree1_b0 >= 0) {
                 std::vector<int32_t> keep;
-                for (size_t c = 0; c <= n_accepted; ++c) {
-                    keep.push_back((int32_t) c);
-                }
-                if (tree_k >= 0) {
-                    keep.insert(keep.end(), slot.spec_tree1_cols.begin(), slot.spec_tree1_cols.end());
+                if (q4s_tree_used) {
+                    keep = q4s_tr.keep_cols;
+                } else {
+                    for (size_t c = 0; c <= n_accepted; ++c) {
+                        keep.push_back((int32_t) c);
+                    }
+                    if (tree_k >= 0) {
+                        keep.insert(keep.end(), slot.spec_tree1_cols.begin(), slot.spec_tree1_cols.end());
+                    }
                 }
                 if (!llama_tree1seq_commit(ctx_tgt, slot.id, keep.data(), (int32_t) keep.size())) {
                     // not reached (a declined tree is walked as its chain): keep the sampled token only, drop the
@@ -11777,6 +12150,14 @@ private:
                     pre_sample_probs.resize(std::min<size_t>(pre_sample_probs.size(), 1));
                     n_accepted = 0;
                     tree_k     = -1;
+                    if (q4s_tree_used && q4s_tr.leaf_committed) {
+                        if (ctx_dft != nullptr) {
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, slot.spec_tree_pos0 + 1, -1);
+                        }
+                        common_speculative_accept(spec.get(), slot.id, 0);
+                        q4s_tr.leaf_committed = false;
+                        q4s_tr.leaf_won       = false;
+                    }
                 }
                 if (tree_k >= 0) {
                     if (!spec_tree1seq_commit_dft(slot, n_accepted + 1, off)) {
@@ -11797,8 +12178,17 @@ private:
                     tree_k = -1; // done here (the per-path block below is the multi-sequence tree's)
                 }
                 slot.spec_tree1    = common_tree1seq();
+                slot.spec_q4s_tree = common_q4s_tree_plan();
                 slot.spec_tree1_b0 = -1;
                 slot.spec_tree1_cols.clear();
+            }
+            slot.spec_q4s_tree = common_q4s_tree_plan();
+            if (spec_q4s_tree && !slot.spec_round_restored) {
+                slot.spec_q4s_rounds       += 1;
+                slot.spec_q4s_tree_rounds  += q4s_tree_used ? 1 : 0;
+                slot.spec_q4s_tokens       += ids.size();
+                slot.spec_q4s_leaf_accepts += (q4s_tree_used && q4s_tr.leaf_won) ? 1 : 0;
+                slot.spec_q4s_rows         += (uint64_t) q4s_verify_rows;
             }
 
             // add accepted tokens to the prompt
@@ -11976,11 +12366,64 @@ private:
         slot.spec_tree_rounds += 1;
     }
 
+    // Q4S-TREE (LLAMA_Q4S_TREE=1): draft 1-3 alternative leaves at depths 0 and/or 1 from the MTP drafter's
+    // own per-depth candidate distributions q (before target runs). When 0 leaves are drafted, spec_tree1 stays
+    // empty and the round runs the unchanged plain-chain path.
+    void spec_q4s_tree_prepare(server_slot & slot, bool single_generating) {
+        slot.spec_q4s_tree = common_q4s_tree_plan();
+        slot.spec_tree1    = common_tree1seq();
+        slot.spec_tree1_b0 = -1;
+        slot.spec_tree1_cols.clear();
+
+        const int32_t want_leaves = common_q4s_tree_leaves();
+        const auto & draft = slot.spec_draft;
+        if (want_leaves <= 0 || !single_generating || draft.empty() || slot.spec_draft_q.size() != draft.size() ||
+                slot.spec_smpl_after_verify || slot.spec_is_replay || slot.prompt.tokens.has_mtmd ||
+                !slot.spec_replay_prefix.empty() || llama_loopcd_is_active(slot.ctx_tgt)) {
+            return;
+        }
+        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt))) {
+            return;
+        }
+        if (!common_sampler_pq_supported(slot.smpl.get()) || common_sampler_rtb_hash_enabled() ||
+                !common_speculative_get_synth_probs(spec.get()).empty() ||
+                common_sampler_backend_verify_ready(slot.smpl.get()) ||
+                common_sampler_greedy_backend_ready(slot.smpl.get())) {
+            return;
+        }
+
+        const int32_t max_cols = std::min<int32_t>({
+            64,
+            (int32_t) llama_n_ubatch(ctx_tgt),
+            (int32_t) llama_n_batch(ctx_tgt),
+            params_base.n_outputs_max_per_seq,
+            (int32_t) std::max<int64_t>(0, (int64_t) slot.n_ctx - (int64_t) slot.prompt.n_tokens()),
+        });
+        if ((int32_t) draft.size() + 1 >= max_cols) {
+            return;
+        }
+
+        if (!slot.spec_q4s_tree_rng_seeded) {
+            const uint32_t base_seed = slot.task ? slot.task->params.sampling.seed : LLAMA_DEFAULT_SEED;
+            const uint32_t seed = base_seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : (base_seed ^ 0x9e3779b9u);
+            slot.spec_q4s_tree_rng.seed(seed);
+            slot.spec_q4s_tree_rng_seeded = true;
+        }
+
+        auto plan = common_q4s_tree_build(slot.sampled, draft, slot.spec_draft_q, want_leaves, max_cols, slot.spec_q4s_tree_rng);
+        if (plan.n_leaves <= 0 || !common_tree1seq_valid(plan.tree, draft.size())) {
+            return;
+        }
+        slot.spec_tree1    = plan.tree;
+        slot.spec_q4s_tree = std::move(plan);
+    }
+
     // TREE1SEQ: a view never cuts through a slot's tree (the library takes a tree from one llama_decode only): end the
     // view before the tree, or stretch it over the tree that starts it (a tree has at most n_ubatch <= n_batch rows,
     // so the stretch only undoes a retry's halved n_batch)
     int32_t tree1seq_view_len(int32_t off, int32_t n) const {
-        if (!spec_tree1seq) {
+        if (!spec_tree1seq && !spec_q4s_tree) {
             return n;
         }
         for (bool moved = true; moved; ) {

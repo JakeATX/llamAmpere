@@ -290,6 +290,10 @@ public:
     // pool sized for n_seq_max windows stay packed at the front and n_kv follows the cells in use, not the pool
     void set_first_fit(bool on) { first_fit = on; }
 
+    // fork (Q4ARCH-G4): save/restore extra SWA-purged cells during prepare() dry-run (set only on
+    // windowed qwen4exp MTP hybrid-idx rings mirrored by an indexer cache)
+    void set_swa_dryrun_keep(bool on) { swa_dryrun_keep = on; }
+
     // SJ-KVaRN on both iSWA halves: restoring an empty sequence clears it here as well (llama_kv_cache_iswa)
     void set_sj_kvarn_empty_restore_clear(bool on) { sj_kvarn_empty_restore_clear = on; }
     ggml_tensor * get_k_storage(int32_t il) const;
@@ -522,11 +526,23 @@ public:
     // the batch only if its positions fall); plan (init_batch, all ubatches placed) declines a tree split across
     // ubatches or on non-consecutive cells: the mask still hides the non-ancestors (the chain columns are exact) and
     // commit keeps a chain prefix only (llama_tree1seq_declined tells the caller to walk the chain).
+    struct tree1seq_view {
+        llama_seq_id     seq      = -1;
+        llama_pos        pos0     = -1;
+        const int32_t  * parent   = nullptr;
+        const int32_t  * depth    = nullptr;
+        const int32_t  * col_ub   = nullptr;
+        const uint32_t * col_cell = nullptr;
+        int32_t          n_cols   = 0;
+    };
+
     const char * tree1seq_unsupported() const; // nullptr = supported
     bool tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols);
     void tree1seq_disarm(llama_seq_id seq) { tree1.erase(seq); }
     bool tree1seq_armed(llama_seq_id seq) const { auto it = tree1.find(seq); return it != tree1.end() && it->second.armed; }
     const char * tree1seq_declined(llama_seq_id seq) const { auto it = tree1.find(seq); return it == tree1.end() ? nullptr : it->second.declined; }
+    void tree1seq_set_declined(llama_seq_id seq, const char * why);
+    llama_pos tree1seq_pos0(llama_seq_id seq) const;
     void tree1seq_check_batch(const llama_batch & batch);
     void tree1seq_plan(const std::vector<llama_ubatch> & ubatches, const slot_info_vec_t & sinfos);
     void tree1seq_sj_capture_pre(const slot_info & sinfo, const llama_ubatch & ubatch);
@@ -535,6 +551,7 @@ public:
     void tree1seq_end(const std::vector<llama_ubatch> & ubatches); // the decode context of these ubatches is gone
     void tree1seq_b1_decline(); // INKB1 replay applies every ubatch up front: chain fallback
     bool tree1seq_live(const llama_ubatch * ubatch) const;
+    bool tree1seq_get_live(const llama_ubatch * ubatch, tree1seq_view & out) const;
     void tree1seq_patch_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     bool tree1seq_commit(llama_seq_id seq, const int32_t * path_cols, int32_t n, llama_context * lctx = nullptr);
 
@@ -614,7 +631,10 @@ public:
     bool   swa_resize_fits(uint32_t n) const; // the live cells (less the SWA-masked ones) fit in n cells
     bool   swa_resize(uint32_t n, const std::function<bool(size_t)> & make_room = nullptr);
     size_t swa_cell_bytes() const; // K + V bytes of one cell over all layers
-    uint32_t get_swa_sink() const { return n_swa_sink; }
+    // fork (Q4ARCH-G4): SWA window accessors for windowed hybrid-idx and in-graph MTP guards
+    uint32_t       get_n_swa()    const { return n_swa; }
+    llama_swa_type get_swa_type() const { return swa_type; }
+    uint32_t       get_swa_sink() const { return n_swa_sink; }
 
     // fork (UBLOAN, LLAMA_UBLOAN=1, off by default; llama-kv-ubloan.cpp): a full-attention SJ-KVaRN cache created
     // with sj_kvarn.ring_ubatch < n_ubatch sizes its ring (tail + group + 2 x rows) for `rows` = ring_ubatch (the
@@ -913,6 +933,7 @@ private:
     void tree1seq_async_sync() const;
     void tree1seq_compact_rows(llama_context * lctx, const std::vector<uint32_t> & src_rows, const std::vector<uint32_t> & dst_rows, bool move_f16_sink);
     bool first_fit = false;
+    bool swa_dryrun_keep = false;
 
     // [INKB1] b1_undo_mark / b1_undo
     struct {
@@ -1111,6 +1132,8 @@ public:
     uint32_t get_n_stream_cache() const; // streams of the cache (1 = unified: one-stream masks)
     uint32_t get_n_kv_rows() const;
     uint32_t get_kv_size() const; // cells of the cache (LSA index cache rows on SJ-KVaRN)
+    // fork (Q4ARCH-G4): expose SWA window size to graph builders (QSA pool/mask selection)
+    uint32_t get_n_swa() const;
     // fork PPLAN: the n_kv the rest of this batch reaches plus `extra` cells (0 for a reserve / update context), and a
     // temporary n_kv for a graph that only sizes the compute buffers (llama_context::prompt_plan); returns the old one
     uint32_t n_kv_ahead(uint32_t extra) const;

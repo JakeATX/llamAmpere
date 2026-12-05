@@ -121,6 +121,13 @@ bool common_sampler_backend_verify_ready(const struct common_sampler * gsmpl);
 // unchanged CPU chain finishes the sampling. Returns the chain to install with llama_set_sampler, or nullptr
 // when the request is not eligible (no leading top-k, grammar, greedy). The chain is owned by gsmpl.
 struct llama_sampler * common_sampler_get_topk_backend(struct common_sampler * gsmpl, const struct llama_model * model);
+// True when an attached reasoning-budget sampler has reached REASONING_BUDGET_DONE and can only
+// ban single-token start sequences (-INFINITY); populates `bans` with those token IDs.
+bool common_sampler_reasoning_done_bans(const struct common_sampler * gsmpl, std::vector<llama_token> & bans);
+// Re-arm the card-side top-K candidate download once an attached reasoning-budget sampler reaches
+// REASONING_BUDGET_DONE with only single-token -INFINITY start-tag bans (exact match with CPU apply).
+// Caller MUST detach any previously installed topk_backend via llama_set_sampler(..., nullptr) first.
+struct llama_sampler * common_sampler_rearm_topk_backend(struct common_sampler * gsmpl, const struct llama_model * model);
 bool common_sampler_topk_backend_ready(const struct common_sampler * gsmpl);
 
 // extended sampling implementation:
@@ -172,6 +179,7 @@ struct common_sampler_pq_stats {
     size_t n_lossy        = 0; // rejected by the exact test but kept because p(draft) >= p(replacement)
     size_t n_mb_weighted  = 0; // draft positions verified with the weighted mb-MTP rule (--spec-mb-kappa / --spec-mb-alpha)
     size_t n_mb_no_consec = 0; // draft positions forced exact by --spec-mb-no-consec right after a rescue
+    size_t n_rbudget_pos  = 0; // draft positions verified with p/q under rbudget (LLAMA_Q4S_DQ)
     double sum_p_d        = 0; // sum of p(draft[i]): the id-match acceptance probability
     double sum_min        = 0; // sum of sum_x min(p(x), q(x)): the p/q acceptance probability
 };
@@ -207,8 +215,46 @@ common_sampler_pq_result common_sampler_verify_pq(const llama_token_data_array &
 // true when the chain samples on the CPU at temperature > 0 without grammar, reasoning budget or mirostat
 bool common_sampler_pq_supported(const struct common_sampler * gsmpl);
 
+// LLAMA_Q4S_DQ=1 (default off): keep exact p/q verification active under rbudget (without grammar)
+bool common_sampler_q4s_dq_enabled();
+
 // The server re-decodes a verified prefix with a saved post-verification sampler; it does not re-decide tokens.
 std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false, bool replay = false, int32_t seq = -1, int64_t generated = -1,
+        const std::function<bool(llama_token, const llama_tokens &)> & is_stop = {});
+
+// [Q4S-TREE] exact multi-candidate without-replacement p/q verification over chain + sibling leaves
+struct common_q4s_tree_plan;
+
+struct common_sampler_pq_multi_result {
+    llama_token id           = LLAMA_TOKEN_NULL;
+    int32_t     accepted_idx = -1; // -1 = all rejected (residual replacement); 0 = chain c_0; >= 1 = leaf c_j
+    bool        rescued      = false;
+};
+
+common_sampler_pq_multi_result common_sampler_verify_pq_multi(
+        const llama_token_data_array & p,
+        const std::vector<llama_token_data> & q_base,
+        const llama_token * cands, size_t n_cands,
+        llama_token target, std::mt19937 & rng, bool beat, common_sampler_pq_stats & stats,
+        const llama_vocab * vocab = nullptr, const std::function<bool(llama_token)> & is_stop = {},
+        const common_sampler_mb_params & mb = {});
+
+struct common_sampler_tree_pq_result {
+    std::vector<llama_token> tokens;          // committed tokens (size >= 1)
+    std::vector<int32_t>     keep_cols;       // root-to-node verified columns to commit (size == tokens.size())
+    bool                     leaf_won       = false; // true if a leaf candidate was accepted
+    bool                     leaf_committed = false; // true if leaf won and was not EOG/stop (bonus sampled from leaf_col)
+    int32_t                  leaf_col       = -1;    // winning leaf column in tree (> draft.size())
+    int32_t                  leaf_depth     = -1;    // chain depth (0 or 1) where leaf replaced draft[depth]
+    llama_token              leaf_tok       = LLAMA_TOKEN_NULL;
+};
+
+common_sampler_tree_pq_result common_sampler_sample_and_accept_tree_pq(
+        struct common_sampler * gsmpl, struct llama_context * ctx,
+        int32_t b0, const llama_tokens & draft,
+        const std::vector<std::vector<llama_token_data>> & draft_q,
+        const common_q4s_tree_plan & plan,
+        bool grammar_first = false, int32_t seq = -1, int64_t generated = -1,
         const std::function<bool(llama_token, const llama_tokens &)> & is_stop = {});
 
 const common_sampler_pq_stats & common_sampler_get_pq_stats(const struct common_sampler * gsmpl);

@@ -10,6 +10,7 @@
 // --qwen4exp-pool-only checks incremental pool metadata with the differential validator enabled.
 // --qwen4exp-pool-store[-cuda]-only checks specialized KV-only pool inputs and full-graph continuation.
 // --qwen4exp-indexer-layout[-cuda]-only compares compact and full indexer storage with identical target inputs.
+// --qwen4exp-selfcommit[-cuda]-only checks LLAMA_SELFCOMMIT persistent device kpool delta uploads, sync hold, and SJ-KVaRN seal queue.
 // --qwen4exp-full-head[-cuda]-only checks batched full-head proposals and exact sequential suffix repair.
 // --tail-chunks checks ragged prefill and restoration; add --device CUDA0 to run that matrix on CUDA.
 // --empty-seq-restore-only checks empty single-sequence restores on CPU; add --device CUDA0 to run the SJ-KVaRN 4/4 case on CUDA.
@@ -1094,6 +1095,184 @@ static void run_qwen4exp_indexer_layout(bool cuda) {
                 cuda ? "GPU" : "CPU", parallel, checked, pools_checked, full_bytes, compact_bytes, restore_error,
                 host_requested);
     }
+}
+
+// [SELFCOMMIT] Verify LLAMA_SELFCOMMIT=1 / GGML_CUDA_SELFCOMMIT=1 / =check: persistent device kpool delta
+// uploads (0 B / 68 B), SJ-KVaRN stream-queued seal, sync hold, seq_rm rollback, clear + re-prefill, and compact pool.
+static void run_qwen4exp_selfcommit(bool cuda) {
+    prefill_env_restore prefill_env;
+    prefill_env.set(false, false, false);
+    feedback_env_restore feedback_env;
+    auto save_env = [](const char * name) -> std::string {
+        const char * v = std::getenv(name);
+        return v ? std::string(v) : std::string();
+    };
+    const std::string saved_sc   = save_env("LLAMA_SELFCOMMIT");
+    const std::string saved_gsc  = save_env("GGML_CUDA_SELFCOMMIT");
+    const std::string saved_cmp  = save_env("LLAMA_QSA_POOL_COMPACT");
+    const std::string saved_sq   = save_env("LLAMA_SJ_KVARN_SEAL_QUEUE");
+    struct sc_env_guard {
+        std::string sc, gsc, cmp, sq;
+        ~sc_env_guard() {
+            common_set_env("LLAMA_SELFCOMMIT", sc);
+            common_set_env("GGML_CUDA_SELFCOMMIT", gsc);
+            common_set_env("LLAMA_QSA_POOL_COMPACT", cmp);
+            common_set_env("LLAMA_SJ_KVARN_SEAL_QUEUE", sq);
+        }
+    } env_guard{saved_sc, saved_gsc, saved_cmp, saved_sq};
+
+    common_set_env("LLAMA_MTP_QSA_COMPACT", "0");
+    common_set_env("LLAMA_MTP_QWEN4EXP_CHAIN", "0");
+    common_set_env("LLAMA_SJ_KVARN_SEAL_QUEUE", "");
+
+    auto * device = cuda ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) : nullptr;
+    require(!cuda || device, "selfcommit GPU backend is available");
+
+    model_geometry geometry;
+    geometry.indexer_head_dim = 128;
+    geometry.fold_ssm_a = true;
+    geometry.rope_dim = 64;
+    geometry.rope_sections = {11, 11, 10, 0};
+    geometry.kpool = 16;
+    geometry.indexer_top_k = 64;
+    llama_model_ptr model(make_model(false, geometry, LLM_ARCH_QWEN4EXP, device));
+    llama_model_ptr probe_model(make_model(true, geometry, LLM_ARCH_QWEN4EXP, device));
+
+    struct sc_case {
+        const char * name;
+        bool sj_kvarn;
+        bool compact;
+        uint32_t n_rs_seq;
+    };
+    const std::vector<sc_case> cases = {
+        { "f16_plain_nrs0",   false, false, 0 },
+        { "f16_rollback",     false, false, 8 },
+        { "sjkvarn4_seal",    true,  false, 8 },
+        { "f16_compact",      false, true,  8 },
+    };
+
+    auto make_ctx = [&](const sc_case & tc, const char * sc_val, const char * gsc_val, llama_model * mdl = nullptr) {
+        common_set_env("LLAMA_SELFCOMMIT", sc_val);
+        common_set_env("GGML_CUDA_SELFCOMMIT", gsc_val);
+        common_set_env("LLAMA_QSA_POOL_COMPACT", tc.compact ? "1" : "0");
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 4096;
+        cp.n_batch = cp.n_ubatch = 512;
+        cp.n_seq_max = 1;
+        cp.kv_unified = !tc.sj_kvarn;
+        cp.n_rs_seq = tc.n_rs_seq;
+        cp.n_threads = cp.n_threads_batch = 2;
+        cp.offload_kqv = cuda;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.type_k = cp.type_v = GGML_TYPE_F16;
+        if (tc.sj_kvarn) {
+            cp.sj_kvarn_bits_k = cp.sj_kvarn_bits_v = 4;
+            cp.sj_kvarn_staging_type = GGML_TYPE_TQ6_0;
+            cp.sj_kvarn_sink_type = GGML_TYPE_F16;
+            cp.sj_kvarn_sink = 128;
+            cp.sj_kvarn_tail = 128;
+            cp.sj_kvarn_tail_max = 256;
+        }
+        llama_context_ptr ctx(llama_init_from_model(mdl ? mdl : model.get(), cp));
+        require(ctx != nullptr, "create selfcommit target context");
+        return ctx;
+    };
+
+    auto decode_step = [&](llama_context * ctx, llama_pos from, int count, int salt, bool use_sync_hold) {
+        common_batch batch(ctx);
+        for (int i = 0; i < count; ++i) {
+            batch.add(token_at(from + i + salt), from + i, 0, i == count - 1);
+        }
+        require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "selfcommit decode failed");
+        if (use_sync_hold) {
+            llama_synchronize_hold(ctx, true);
+        }
+        const float * logits = llama_get_logits_ith(ctx, -1);
+        require(logits != nullptr, "selfcommit logits missing");
+        std::vector<float> out(logits, logits + n_vocab);
+        if (use_sync_hold) {
+            llama_synchronize_hold(ctx, false);
+        }
+        return out;
+    };
+
+    auto check_exact = [&](const char * tag, llama_pos pos, const std::vector<float> & ref, const std::vector<float> & got) {
+        require(ref.size() == got.size(), "logit size match");
+        for (size_t i = 0; i < ref.size(); ++i) {
+            require(std::isfinite(ref[i]) && std::isfinite(got[i]), "finite selfcommit logits");
+            if (std::memcmp(&ref[i], &got[i], sizeof(float)) != 0) {
+                fprintf(stderr, "SELFCOMMIT_MISMATCH case=%s pos=%d tok=%zu ref=%.9g got=%.9g\n",
+                        tag, (int) pos, i, ref[i], got[i]);
+                require(false, "selfcommit logits must be bit-identical");
+            }
+        }
+    };
+
+    // Verify GGML_CUDA_SELFCOMMIT=1 alias when LLAMA_SELFCOMMIT is unset.
+    {
+        auto alias_ctx = make_ctx(cases[0], "", "1");
+        auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(alias_ctx.get()));
+        require(mem && mem->has_dev_kpool() == cuda, "GGML_CUDA_SELFCOMMIT=1 alias engages dev_kpool on CUDA");
+    }
+
+    for (const auto & tc : cases) {
+        auto ctx_off = make_ctx(tc, "0", "0");
+        auto ctx_on  = make_ctx(tc, "1", "");
+        auto ctx_chk = make_ctx(tc, "check", "");
+
+        auto * mem_off = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx_off.get()));
+        auto * mem_on  = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx_on.get()));
+        auto * mem_chk = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx_chk.get()));
+        require(mem_off && !mem_off->has_dev_kpool(), "selfcommit=0 leaves dev_kpool off");
+        require(mem_on  && mem_on->has_dev_kpool()  == cuda, "selfcommit=1 enables dev_kpool on CUDA");
+        require(mem_chk && mem_chk->has_dev_kpool() == cuda, "selfcommit=check enables dev_kpool on CUDA");
+
+        // No-alloc fit probe matches memory_breakdown() with dev_kpool enabled.
+        {
+            auto probe = make_ctx(tc, "1", "", probe_model.get());
+            require(llama_get_memory(probe.get())->memory_breakdown() == llama_get_memory(ctx_on.get())->memory_breakdown(),
+                    "selfcommit no-alloc fit probe matches memory_breakdown");
+        }
+
+        auto run_and_check = [&](llama_pos from, int count, int salt, bool hold_on_t1) {
+            const auto r_off = decode_step(ctx_off.get(), from, count, salt, false);
+            const auto r_on  = decode_step(ctx_on.get(),  from, count, salt, hold_on_t1);
+            const auto r_chk = decode_step(ctx_chk.get(), from, count, salt, false);
+            check_exact(tc.name, from + count - 1, r_off, r_on);
+            check_exact(tc.name, from + count - 1, r_off, r_chk);
+        };
+
+        // 1. Prefill 295 tokens (18 complete kpool=16 pools + 7 tail tokens; triggers SJ-KVaRN seal).
+        run_and_check(0, 295, 0, false);
+
+        // 2. 39 plain T=1 decode steps (pos 295..333): crosses kpool=16 boundaries at 303 and 319 + SJ-KVaRN seal.
+        for (llama_pos p = 295; p < 334; ++p) {
+            run_and_check(p, 1, 0, true);
+        }
+
+        // 3. Rollback across a completed pool boundary when n_rs_seq >= 8 (erases pool [320..335]).
+        if (tc.n_rs_seq >= 8) {
+            run_and_check(334, 6, 3, false); // pos 334..339, completes pool [320..335]
+            for (auto * ctx : { ctx_off.get(), ctx_on.get(), ctx_chk.get() }) {
+                require(llama_memory_seq_rm(llama_get_memory(ctx), 0, 335, -1), "selfcommit rollback across pool boundary");
+            }
+            for (llama_pos p = 335; p < 355; ++p) {
+                run_and_check(p, 1, 17, true);
+            }
+        }
+
+        // 4. Full memory clear + re-prefill + 20 T=1 steps.
+        for (auto * ctx : { ctx_off.get(), ctx_on.get(), ctx_chk.get() }) {
+            llama_memory_clear(llama_get_memory(ctx), true);
+        }
+        run_and_check(0, 20, 29, false);
+        for (llama_pos p = 20; p < 40; ++p) {
+            run_and_check(p, 1, 29, true);
+        }
+    }
+
+    printf("PASS Qwen4exp selfcommit (%s): F16 + SJ-KVaRN 4/4 + compact, 0-ULP bit-exact logits across prefill, T=1 delta uploads, seq_rm rollback, clear+reprefill, sync_hold, and =check GPU readback\n",
+            cuda ? "CUDA" : "CPU");
 }
 
 static void run_qwen4exp_pool(bool cuda = false, bool store_only = false) {
@@ -4143,13 +4322,14 @@ int main(int argc, char ** argv) {
     const bool pool_store_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-pool-store-cuda-only") == 0;
     if (pin_host) { common_set_env("LLAMA_MTP_PIN_BORROWED_HOST", "1"); }
     const bool indexer_layout_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-indexer-layout-cuda-only") == 0;
+    const bool selfcommit_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-selfcommit-cuda-only") == 0;
     const bool pool_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-pool-cuda-only") == 0;
     const bool compact_pool_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-compact-pool-cuda-only") == 0;
     const bool defer_math_cuda = argc == 3 && std::strcmp(argv[1], "--bookkeep-defer-math-cuda") == 0;
     const bool chain_merge = argc == 2 && (std::strcmp(argv[1], "--chain-merge-only") == 0 || std::strcmp(argv[1], "--chain-merge-cuda-only") == 0);
     const bool chain_merge_cuda = chain_merge && std::strcmp(argv[1], "--chain-merge-cuda-only") == 0;
     if (cuda_sharing || feedback_cuda || pipe_cuda || chain_cuda || compact_cuda || full_head_cuda || pool_store_cuda || pool_cuda ||
-            defer_math_cuda || indexer_layout_cuda || compact_pool_cuda || chain_merge_cuda) { ggml_backend_load_all(); }
+            defer_math_cuda || indexer_layout_cuda || selfcommit_cuda || compact_pool_cuda || chain_merge_cuda) { ggml_backend_load_all(); }
     llama_backend_init();
     int failed = 0;
     llama_model * model = nullptr;
@@ -4258,6 +4438,11 @@ int main(int argc, char ** argv) {
         }
         if (indexer_layout_cuda || (argc == 2 && std::strcmp(argv[1], "--qwen4exp-indexer-layout-only") == 0)) {
             run_qwen4exp_indexer_layout(indexer_layout_cuda);
+            llama_backend_free();
+            return 0;
+        }
+        if (selfcommit_cuda || (argc == 2 && std::strcmp(argv[1], "--qwen4exp-selfcommit-only") == 0)) {
+            run_qwen4exp_selfcommit(selfcommit_cuda);
             llama_backend_free();
             return 0;
         }

@@ -14,6 +14,12 @@ void ggml_cuda_op_dsv4_hc_up(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 bool ggml_cuda_dsv4_hc_up_q8_supported(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 void ggml_cuda_op_dsv4_hc_up_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8, bool swizzle);
 
+// [Q4_HC_AIPREP] hc_up that also writes its output as H256 rotated int8 activations (rq4::quantize_act_regs,
+// plain or linear layout) directly into ctx.ai_prep_cache (ai_q, ai_s).
+bool ggml_cuda_dsv4_hc_up_aiprep_supported(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
+void ggml_cuda_op_dsv4_hc_up_aiprep(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        int8_t * ai_q, float * ai_s, bool linear);
+
 // [HCPD] the identity-comb DSV4_HC_POST that produces the HC_DOWN input, computed inside the down kernel (which also
 // writes the hc_post output); bit-identical to running the two ops.
 bool ggml_cuda_dsv4_hc_post_down_supported(const ggml_tensor * hpost, const ggml_tensor * down);

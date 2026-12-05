@@ -3026,7 +3026,8 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                           bool   skip_store = false);
 
         // dense self-attention over the cells the QSA mask keeps
         ggml_tensor * build_attn_qsa(
@@ -3044,7 +3045,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
-        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool store_only = false);
+        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool store_only = false, bool for_mtp_ingraph = false);
         llm_graph_input_kpool * build_inp_kpool_slice(llm_graph_input_kpool * source, int64_t row0, int64_t width);
 
         // Persist raw indexer keys and fresh pooled keys without computing a query.
@@ -3065,7 +3066,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor ** union_ids,
                     ggml_tensor ** rows_packed,
                         int32_t   sel_group,
-                            int   il);
+                            int   il,
+                           bool   skip_store = false);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,

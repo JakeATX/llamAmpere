@@ -175,3 +175,157 @@ std::vector<std::pair<int32_t, int32_t>> common_tree1seq_compact_moves(const com
     }
     return mv;
 }
+
+bool common_q4s_tree_on() {
+    static const bool v = [] {
+        const char * e = std::getenv("LLAMA_Q4S_TREE");
+        return e && std::atoi(e) != 0;
+    }();
+    return v;
+}
+
+int32_t common_q4s_tree_leaves() {
+    static const int32_t v = [] {
+        const char * e = std::getenv("LLAMA_Q4S_TREE_LEAVES");
+        if (!e || !*e) {
+            return 2;
+        }
+        return std::max<int32_t>(0, std::min<int32_t>(3, std::atoi(e)));
+    }();
+    return v;
+}
+
+common_q4s_tree_plan common_q4s_tree_build(
+        llama_token anchor,
+        const std::vector<llama_token> & chain,
+        const std::vector<std::vector<llama_token_data>> & draft_q,
+        int32_t max_leaves,
+        int32_t max_cols,
+        std::mt19937 & rng) {
+    common_q4s_tree_plan plan;
+    if (chain.empty() || max_leaves <= 0 || draft_q.size() != chain.size()) {
+        return plan;
+    }
+    const int32_t col_cap = std::max<int32_t>(1, std::min<int32_t>(64, max_cols));
+    const int32_t room    = col_cap - ((int32_t) chain.size() + 1);
+    if (room <= 0) {
+        return plan;
+    }
+    const int32_t budget = std::min<int32_t>({ max_leaves, 3, room });
+    const int32_t n_depths = chain.size() >= 2 ? 2 : 1;
+
+    // tried[d] starts with the chain token chain[d]; each leaf drawn at depth d is added without replacement
+    std::vector<llama_token> tried[2];
+    std::vector<llama_token> drawn[2];
+    for (int32_t d = 0; d < n_depths; ++d) {
+        tried[d].push_back(chain[(size_t) d]);
+    }
+
+    auto is_tried = [&](int32_t d, llama_token tok) -> bool {
+        for (const llama_token t : tried[d]) {
+            if (t == tok) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto rem_mass = [&](int32_t d) -> double {
+        if (d >= n_depths || draft_q[(size_t) d].empty()) {
+            return 0.0;
+        }
+        double s = 0.0;
+        for (const auto & c : draft_q[(size_t) d]) {
+            if (c.p > 0.0f && !is_tried(d, c.id)) {
+                s += (double) c.p;
+            }
+        }
+        return s;
+    };
+
+    double q0_c0 = 0.0;
+    double q0_tot = 0.0;
+    if (!draft_q[0].empty()) {
+        for (const auto & c : draft_q[0]) {
+            if (c.p > 0.0f) {
+                q0_tot += (double) c.p;
+                if (c.id == chain[0]) {
+                    q0_c0 += (double) c.p;
+                }
+            }
+        }
+        if (q0_tot > 0.0) {
+            q0_c0 = std::max(0.0, std::min(1.0, q0_c0 / q0_tot));
+        }
+    }
+
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    for (int32_t step = 0; step < budget; ++step) {
+        const double rem0 = rem_mass(0);
+        const double rem1 = n_depths >= 2 ? rem_mass(1) : 0.0;
+        const double sc0  = rem0 > 1e-6 ? rem0 : 0.0;
+        const double sc1  = (n_depths >= 2 && rem1 > 1e-6) ? (q0_c0 * rem1) : 0.0;
+        if (sc0 <= 0.0 && sc1 <= 0.0) {
+            break;
+        }
+        const int32_t d_best = (sc1 > sc0) ? 1 : 0;
+        const double  z      = d_best == 0 ? rem0 : rem1;
+        const double  target = uniform(rng) * z;
+        double run = 0.0;
+        llama_token pick = LLAMA_TOKEN_NULL;
+        for (const auto & c : draft_q[(size_t) d_best]) {
+            if (c.p <= 0.0f || is_tried(d_best, c.id)) {
+                continue;
+            }
+            pick = c.id;
+            run += (double) c.p;
+            if (run >= target) {
+                break;
+            }
+        }
+        if (pick == LLAMA_TOKEN_NULL) {
+            break;
+        }
+        tried[d_best].push_back(pick);
+        drawn[d_best].push_back(pick);
+    }
+
+    const int32_t total_leaves = (int32_t) (drawn[0].size() + drawn[1].size());
+    if (total_leaves == 0) {
+        return plan;
+    }
+
+    // Build via common_tree1seq_build so DFS pre-order (chain 0..w, depth-1 leaves, depth-0 leaves) is guaranteed.
+    std::vector<std::vector<llama_token>> paths;
+    paths.reserve((size_t) total_leaves);
+    for (const llama_token tok : drawn[1]) {
+        paths.push_back({ chain[0], tok });
+    }
+    for (const llama_token tok : drawn[0]) {
+        paths.push_back({ tok });
+    }
+
+    common_tree1seq tree = common_tree1seq_build(anchor, chain, paths, col_cap);
+    if (tree.size() <= chain.size() + 1 || !common_tree1seq_valid(tree, chain.size())) {
+        return plan;
+    }
+
+    plan.depth_leaves.resize(chain.size());
+    int32_t placed = 0;
+    for (int32_t d = 0; d < n_depths; ++d) {
+        for (const llama_token tok : drawn[d]) {
+            const int32_t col = tree.child(d, tok);
+            if (col > (int32_t) chain.size()) {
+                plan.depth_leaves[(size_t) d].push_back({ tok, col, d });
+                placed++;
+            }
+        }
+    }
+    if (placed == 0) {
+        plan.depth_leaves.clear();
+        return plan;
+    }
+    plan.tree     = std::move(tree);
+    plan.n_leaves = placed;
+    return plan;
+}

@@ -1,6 +1,7 @@
 // SURGE3 FUSE-WO: Q8TC attn_output matvec + the Inkling attn-out short-conv ring epilogue in one launch (q8tc.cuh)
 #include "q8tc.cuh"
 #include "q8a16.cuh"
+#include "q8p.cuh"
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "q8tc-kern.cuh"
 #endif
@@ -28,7 +29,7 @@ static void q8tc_fwo_launch(const q8a16_args & a, int T, int nb, const q8tc_epi 
 
 bool ggml_cuda_q8tc_fwo(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const q8tc_epi & e) {
-    if (!ggml_cuda_q8tc_fusewo_on() || !ggml_cuda_q8a16_enabled()) {
+    if (!ggml_cuda_q8tc_fusewo_on() || !ggml_cuda_q8a16_enabled() || ggml_cuda_q8p_is_planar(src0)) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;

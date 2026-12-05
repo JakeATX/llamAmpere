@@ -153,7 +153,12 @@ struct llama_context {
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
     int32_t       get_layer_inp_dev_rows() const { return layer_inp_dev ? (int32_t) layer_inp_dev->ne[1] : 0; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
+    ggml_backend_dev_t get_h_nextn_dev_dev() const { return h_nextn_dev_dev; }
     int64_t       get_h_nextn_dev_rows() const { return h_nextn_dev ? h_nextn_dev->ne[1] : 0; }
+    int64_t       get_h_nextn_dev_batch_cap() const {
+        return h_nextn_dev_batch_cap > 0 ? std::min<int64_t>(cparams.n_batch, h_nextn_dev_batch_cap) : (int64_t) cparams.n_batch;
+    }
+    bool          get_h_nextn_dev_last_valid() const { return h_nextn_dev != nullptr && h_nextn_dev_last_written; }
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -199,6 +204,7 @@ struct llama_context {
 
     // h_nextn device buffer, see llama_set_embeddings_nextn_dev()
     bool set_embeddings_nextn_dev(bool value);
+    bool set_embeddings_nextn_dev_cap(int64_t max_batch_rows);
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
     bool copy_h_nextn_dev(int64_t dst_row, int64_t src_row, int64_t n_rows);
@@ -255,6 +261,15 @@ struct llama_context {
     bool mtp_handoff_row(float * dst, int32_t row) const;
     void mtp_handoff_release();
     void set_ubatch_rows_callback(void (*cb)(void * user, int32_t first, int32_t count), void * user);
+    // fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: in-graph Qwen4exp MTP prompt K/V pass
+    bool mtp_ingraph_can_use(const llama_context & draft) const;
+    bool mtp_ingraph_begin(llama_context & draft, llama_seq_id seq_id, llama_pos pos0, int64_t keep_from,
+            const float * carry_host, const llama_pos * ckpt_spots, int32_t n_ckpt_spots);
+    void mtp_ingraph_end(bool ok, float * carry_out, int32_t * n_skipped_out, int32_t * n_kept_out);
+    bool mtp_ingraph_ckpt_carry(int32_t idx, float * carry_out) const;
+    bool mtp_ingraph_ubatch_prepare(const llama_ubatch & ubatch, int32_t n_out, bool & applied, llama_pos & pos0);
+    void mtp_ingraph_ubatch_commit(const llama_ubatch & ubatch);
+    void mtp_ingraph_ubatch_rollback(bool applied, llama_pos pos0);
     // VERIFY-PRESTAGE (llama-verify-prestage.cpp): one-shot hook of the next verify ubatch, run between set_inputs and submit
     bool set_verify_prestage(bool (*cb)(void * user, llama_seq_id seq_id, llama_pos pos0, int32_t n_tokens, llama_token * tokens), void * user);
     void verify_prestage_run(llm_graph_result * res, const llama_ubatch & ubatch);
@@ -269,13 +284,16 @@ struct llama_context {
     void * ubatch_rows_cb_user = nullptr;
     bool mtp_device_feedback_init();
     int mtp_device_feedback_decode(llama_batch batch, bool use_previous);
+    int mtp_device_feedback_decode_ext(const llama_batch_ext & batch);
+    void mtp_device_feedback_set_src_row(int32_t src_row);
     void mtp_device_feedback_capture(ggml_tensor * hidden, const llama_ubatch & ubatch);
-    void mtp_device_feedback_input(llm_graph_input_embd_h & input);
+    void mtp_device_feedback_input(llm_graph_input_embd_h & input, const llama_ubatch & ubatch);
     bool mtp_pipe_init();
     int  mtp_pipe_decode(llama_batch batch, bool use_previous, bool defer);
     bool mtp_pipe_supply(llama_token token);
     // [RTPORT] early PLE page reads, see llama_ple_hint()
     void ple_hint_add(const llama_token * window, int32_t n_window);
+    bool ple_hint_needed() const;
     void mtp_pipe_cancel();
     bool mtp_pipe_step_ok();
     bool mtp_pipe_stats(uint64_t * n_steps, uint64_t * n_deferred, uint64_t * n_cancel) const;
@@ -637,6 +655,10 @@ private:
         ggml_tensor           * compact     = nullptr;
         const ggml_tensor     * compact_src = nullptr;
         bool                    compact_raw = false; // [DSPINE2] compact rows are raw copies of compact_src rows
+        bool                    compact_ai  = false; // [DRAFT-HOT-AI] compact rows refresh from local-slab AI+ compact_src
+        // fork (Q4ARCH-G4): no_alloc fit estimate for Q4 compact head outside draft_one_card_dev
+        size_t                     compact_est_bytes = 0;
+        ggml_backend_buffer_type_t compact_est_buft  = nullptr;
         std::vector<int32_t>    host;          // same ids, host copy
         int32_t                 n_hot = 0;     // trailing adaptive slots (0 = fully static map)
         llama_mtp_hot_vocab     hot;           // ranking policy for those slots
@@ -691,6 +713,24 @@ private:
     // the two never compute at the same time, each synchronizes the other before computing
     llama_context * compute_peer = nullptr;
 
+    // [Q4P_ROUND] device-side shared-compute peer ordering, clean-sync elision, and lazy chain h_nextn staging
+    ggml_backend_event_ptr ev_peer_compute;
+    ggml_backend_t         ev_peer_backend = nullptr;
+    bool                   ev_peer_compute_recorded = false;
+    bool                   ev_peer_h_nextn_only = false;
+    bool                   sched_sync_pending = true;
+    struct {
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor *           rows    = nullptr;
+        ggml_backend_t          backend = nullptr;
+        int64_t                 n_rows  = 0;
+        int64_t                 offset  = 0;
+        bool                    pending = false;
+    } mtp_chain_h;
+    ggml_backend_t single_cuda_backend() const;
+    void mtp_chain_h_materialize();
+
     // fork: Private MTP storage permits target/draft stream overlap without sharing scratch allocations.
     bool mtp_prefill_async = false;
     bool mtp_reserve_tight = false;
@@ -727,11 +767,36 @@ private:
         ggml_backend_buffer_ptr buf;
         ggml_tensor * rows = nullptr;
         ggml_backend_t backend = nullptr;
+        bool (*upload_small)(ggml_backend_t, const void *, ggml_tensor *, size_t) = nullptr;
         llama_pos pos = -1;
         bool valid = false;
         bool active = false;
         bool use_previous = false;
+        bool capture_only = false;
+        int32_t src_row = -1;
+        int32_t next_src_row = -1;
     } mtp_feedback;
+    // fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: persistent 1-row device carry + per-call prompt pass state
+    struct {
+        ggml_context_ptr ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor * carry = nullptr;
+        ggml_backend_t backend = nullptr;
+        bool active = false;
+        llama_context * ctx_dft = nullptr;
+        llama_seq_id seq_id = -1;
+        int64_t keep_from = 0;
+        llm_mtp_ingraph_params::mode_t cur_mode = llm_mtp_ingraph_params::MODE_OFF;
+        bool cur_crop_carry_only = false;
+        llama_memory_context_ptr cur_mctx_dft;
+        bool wrote_dft = false;
+        bool dft_synced = false;
+        int32_t n_skipped = 0;
+        int32_t n_kept = 0;
+        std::vector<llama_pos> ckpt_spots;
+        std::vector<std::vector<float>> ckpt_carries;
+        std::vector<bool> ckpt_have;
+    } mtp_ingraph;
     // [RTPORT] LLAMA_MTP_PIPELINE: guess steps queued before their token is known (see llama_mtp_pipe_decode)
     struct {
         bool enabled = false;
@@ -744,8 +809,10 @@ private:
         uint32_t * status = nullptr;
         float    * rows   = nullptr;
         int64_t n_embd = 0;
+        const ggml_tensor * tok_embd_w = nullptr;
         ggml_backend_t backend = nullptr;
         ggml_backend_event_ptr ev[2];   // recorded after each step's output copies
+        bool need_slot_sync[2] = { false, false }; // slot was cancelled while async; sync ev before reusing
         bool (*row_wait)(ggml_backend_t, ggml_tensor *, const uint32_t *, uint32_t, const float *, uint32_t *, uint64_t) = nullptr;
         uint64_t n_steps = 0, n_deferred = 0, n_cancel = 0;
     } mtp_pipe;
@@ -864,6 +931,8 @@ private:
     // the context needs it). Active only between a prompt reserve and the next reserve; LLAMA_UB_KV_LOAN=0 off.
     std::vector<ggml_backend_buffer_ptr> ub_loan_views;
     llama_kv_cache * ub_loan_cache = nullptr;
+    // fork (Q4ARCH-G4): optional draft KV cache co-borrowed during Qwen4 MTP mixed KV-tail loans
+    llama_kv_cache * ub_loan_peer_cache = nullptr;
     ggml_backend_t ub_loan_backend = nullptr;
     bool ub_loan_active = false;
     bool ub_path_logged = false;
@@ -883,7 +952,8 @@ private:
     bool ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, size_t bytes, ggml_cgraph * gf,
             size_t owned_budget = 0, const char ** why = nullptr);
     bool ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, ggml_backend_t backend, ggml_backend_buffer_type_t buft,
-            size_t bytes, size_t largest, uint32_t guard, size_t owned_budget, const char ** why);
+            size_t bytes, size_t largest, uint32_t guard, size_t owned_budget, const char ** why,
+            size_t max_chunks = 16, size_t slack = 0, llama_kv_cache * peer_cache = nullptr, bool q4_mix_fill = false);
     void ub_loan_end();
     uint32_t ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens);
     // fork (UBPEER): an MTP helper that shares this context's compute cannot use a lent (KV-tail) buffer, so during the
@@ -1218,6 +1288,10 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+    int64_t h_nextn_dev_batch_cap    = 0;
+    bool h_nextn_dev_in_decode       = false;
+    bool h_nextn_dev_write_cur       = false;
+    bool h_nextn_dev_last_written    = false;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

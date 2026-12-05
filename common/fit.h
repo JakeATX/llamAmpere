@@ -197,7 +197,8 @@ common_params_fit_status common_fit_params(
                              size_t * verified_free_min = nullptr,
                              size_t * extra_device_bytes = nullptr, // out: the extra model's GPU weights + KV + compute at the fitted context (0 if not measured or shared)
                   common_fit_moe_mode   moe_mode = COMMON_FIT_MOE_DEFAULT,
-             common_fit_moe_placement * moe_placement = nullptr);  // out: selected prefix, logged by the caller after any retries
+             common_fit_moe_placement * moe_placement = nullptr,   // out: selected prefix, logged by the caller after any retries
+                               bool   kv_gpu_tokens_explicit = false);
 
 // print estimated memory to stdout
 void common_fit_print(

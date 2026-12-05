@@ -1,4 +1,5 @@
 #include "ssm-conv-tree.cuh"
+#include "ssm-conv-tree-dilated.cuh"
 #include "ggml-tree1seq.h"
 #include "unary.cuh"
 
@@ -186,6 +187,10 @@ void ggml_cuda_op_ssm_conv_tree(
         ggml_tensor * dst,
         ggml_tensor * bias_add_node,
         ggml_tensor * silu_dst) {
+    if (ggml_ssm_conv_get_tree_dilation(dst) > 1) {
+        ggml_cuda_op_ssm_conv_tree_dilated(ctx, dst, bias_add_node, silu_dst);
+        return;
+    }
     const ggml_tensor * src0       = dst->src[0];
     const ggml_tensor * src1       = dst->src[1];
     const ggml_tensor * src_parent = ggml_ssm_conv_get_tree_parent(dst);

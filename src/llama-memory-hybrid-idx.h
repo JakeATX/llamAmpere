@@ -55,6 +55,9 @@ public:
             uint32_t n_ubatch,
             bool embd_all) override;
 
+    // fork (Q4ARCH-G4): prepare one already-split single-seq ubatch on the draft hybrid-idx memory
+    llama_memory_context_ptr init_single_ubatch(const llama_ubatch & ubatch_in);
+
     llama_memory_context_ptr init_full() override;
     llama_memory_context_ptr init_full_single_seq() override;
 
@@ -79,6 +82,12 @@ public:
     // llama_memory_hybrid_idx specific API
     //
 
+    const char * tree1seq_unsupported() const override;
+    bool         tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols) override;
+    bool         tree1seq_armed(llama_seq_id seq) const override;
+    void         tree1seq_check_batch(const llama_batch & batch) override;
+    bool         tree1seq_commit(llama_context * lctx, llama_seq_id seq, const int32_t * path_cols, int32_t n) override;
+
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
     bool has_compact_pool() const { return compact_pool; }
@@ -87,11 +96,37 @@ public:
     uint32_t get_compact_capacity() const { return compact_capacity; }
     ggml_tensor * get_pool_storage(int32_t il) const;
 
+    // Persistent device k-pool map tables (LLAMA_SELFCOMMIT=1 / LLAMA_Q4S_WIN=1, opt-in).
+    int                get_selfcommit_mode() const { return selfcommit_mode; }
+    bool               has_dev_kpool()       const { return dev_kpool_buffer != nullptr && dev_pool_cells != nullptr && dev_pool_idxs != nullptr && ggml_backend_buffer_get_base(dev_kpool_buffer.get()) != nullptr; }
+    ggml_backend_dev_t get_dev_kpool_dev()   const { return dev_kpool_dev; }
+    uint32_t           get_dev_kpool_cap()   const { return dev_kpool_cap; }
+    ggml_tensor      * get_dev_pool_cells()  const { return dev_pool_cells; }
+    ggml_tensor      * get_dev_pool_idxs()   const { return dev_pool_idxs; }
+    uint64_t           get_kpool_reset_gen() const { return kpool_reset_gen; }
+    uint32_t           get_kpool_seq_dirty_from(llama_seq_id s) const { return kpool_seq_dirty_from[s]; }
+    void               kpool_seq_dirty_clear() { kpool_seq_dirty_from.fill(UINT32_MAX); }
+
+    struct dev_kpool_sync_state;
+    dev_kpool_sync_state & get_dev_kpool_sync();
+
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
+    // fork (Q4ARCH-G4): attention sinks for a windowed MTP ring apply to both attention and indexer caches
+    void set_swa_sink(uint32_t n);
+
+    // fork (Q4ARCH-G4): true when the indexer cache is a sliding-window ring (n_swa > 0).
+    // In a ring, SWA evictions remove cells between sinks and the window frontier; order-based grouping
+    // would shift every surviving pool whenever the evicted count is not divisible by kpool, leaving old
+    // pooled rows stale. Windowed mode uses origin-0 position-aligned pools (p0 % kpool == 0) instead,
+    // which matches order mode before wrap and stays invariant under SWA eviction after wrap.
+    bool is_kpool_windowed() const {
+        return mem_idx != nullptr && mem_idx->get_n_swa() > 0 && mem_idx->get_swa_type() != LLAMA_SWA_TYPE_NONE;
+    }
+
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
-    bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
+    bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order && !is_kpool_windowed(); }
 
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
@@ -99,7 +134,7 @@ public:
     // position on, or all of it for an edit at or before the first position, see mem_idx_stale.
     struct kpool_layout;
 
-    const kpool_layout & kpool_layout_update();
+    const kpool_layout & kpool_layout_update(const llama_kv_cache::tree1seq_view * tv = nullptr);
     const kpool_layout & kpool_layout_get() const;
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
@@ -129,6 +164,21 @@ private:
     uint32_t compact_capacity = 0;
     std::vector<ggml_tensor *> pool_storage;
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> pool_buffers;
+
+    int                     selfcommit_mode  = 0;
+    ggml_backend_dev_t      dev_kpool_dev    = nullptr;
+    uint32_t                dev_kpool_cap    = 0;
+    ggml_context_ptr        dev_kpool_ctx;
+    ggml_backend_buffer_ptr dev_kpool_buffer;
+    ggml_tensor *           dev_pool_cells   = nullptr;
+    ggml_tensor *           dev_pool_idxs    = nullptr;
+    uint64_t                kpool_reset_gen  = 1;
+    std::array<uint32_t, LLAMA_MAX_SEQ> kpool_seq_dirty_from = [] {
+        std::array<uint32_t, LLAMA_MAX_SEQ> a;
+        a.fill(UINT32_MAX);
+        return a;
+    }();
+    std::unique_ptr<dev_kpool_sync_state> dev_kpool_sync;
 
     // the indexer cache holds one key head per layer, so it needs its own hparams:
     // llama_kv_cache keeps a reference to what it is given
@@ -222,6 +272,14 @@ public:
     bool has_compact_pool() const { return mem && mem->has_compact_pool(); }
     bool has_host_raw() const { return mem && mem->has_host_raw(); }
     bool has_pool_q8() const { return mem && mem->has_pool_q8(); }
+    bool has_dev_kpool() const { return mem && mem->has_dev_kpool(); }
+    ggml_backend_dev_t get_dev_kpool_dev() const { return mem ? mem->get_dev_kpool_dev() : nullptr; }
+    uint32_t get_dev_kpool_cap() const { return mem ? mem->get_dev_kpool_cap() : 0; }
+    ggml_tensor * get_dev_pool_cells() const { return mem ? mem->get_dev_pool_cells() : nullptr; }
+    ggml_tensor * get_dev_pool_idxs() const { return mem ? mem->get_dev_pool_idxs() : nullptr; }
+    const int32_t * get_dev_kpool_host_cells() const;
+    const int32_t * get_dev_kpool_host_idxs() const;
+    uint32_t        get_dev_kpool_n_pool_real() const;
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
@@ -235,6 +293,11 @@ public:
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, bool pad_neg1 = false) const;
+
+    // Persistent device k-pool delta self-commit (LLAMA_SELFCOMMIT=1 / GGML_CUDA_SELFCOMMIT=1).
+    void set_input_kpool_dev(ggml_backend_t backend, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+                             ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+                             const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, bool pad_neg1 = false) const;
 
     // fork: no-output Qwen4exp MTP graphs need only the fresh pool writes. Requires the incremental layout.
     bool use_kpool_store_only() const;
@@ -267,7 +330,7 @@ private:
     // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
     struct kpool_state;
     kpool_state kpool_build_sizes() const;
-    void kpool_build_state(const llama_ubatch & ubatch);
+    void kpool_build_state(const llama_ubatch & ubatch, const llama_kv_cache::tree1seq_view * tv = nullptr);
     const kpool_state & kpool_cur() const;
 
     // unique_ptr because kpool_state is incomplete here.

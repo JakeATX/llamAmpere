@@ -1,5 +1,7 @@
 #include "fattn-sjkvarn-prefill512.cuh"
 #include "fattn-sjkvarn-rows.cuh"
+#include "fattn-sjkvarn-qsa-fused.cuh"
+#include "qsa-topk-fattn.cuh"
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
@@ -2769,23 +2771,37 @@ bool ggml_cuda_flash_attn_ext_lists_from_rows(
     GGML_UNUSED_VARS(ctx, rows, mask, indices, counts, n_queries, ncols1, n_kv_max, n_lists);
     return false;
 #else
+    static const bool nc1_enabled = [] {
+        const char * e = std::getenv("GGML_CUDA_Q4_DIRECT_LISTS_NC1");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0 &&
+               std::strcmp(e, "off") != 0 && std::strcmp(e, "false") != 0 && std::strcmp(e, "no") != 0;
+    }();
     const int mode = ggml_cuda_flash_attn_ext_direct_lists_mode();
     const int n_cells = (int) (mask->ne[0]*(mask->type == GGML_TYPE_I32 ? 32 : 1)); // [#175] packed: one bit per cell
     const size_t smem = size_t((n_cells + 31)/32)*sizeof(uint32_t);
     const int64_t q0 = fattn_rows_q0;
     // Reserve 256 B headroom for static __shared__ warp_sums in flash_attn_rows_to_sparse_indices (no extended smem opt-in).
+    const bool ncols1_ok = (ncols1 == 1 && nc1_enabled) || ncols1 == 2 || ncols1 == 4 || ncols1 == 8;
     if (mode <= 0 || rows == nullptr || rows->type != GGML_TYPE_I32 || rows->ne[1] < q0 + n_queries || rows->ne[2] != 1 ||
-            rows->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 || smem > 48*1024 - 256 || rows->nb[0] != sizeof(int32_t) ||
-            (ncols1 != 2 && ncols1 != 4 && ncols1 != 8)) {
+            rows->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 || smem > 48*1024 - 256 ||
+            rows->nb[0] != sizeof(int32_t) || (rows->nb[1] % sizeof(int32_t)) != 0 || !ncols1_ok) {
         return false;
     }
     const int n_groups = (n_queries + ncols1 - 1)/ncols1;
     if (n_lists != n_groups) {
         return false; // query tiles are not ncols1 tokens (compact Q5/G6): keep the mask scan's layout
     }
+    if (ncols1 == 1) {
+        static std::atomic<bool> logged_nc1{false};
+        if (!logged_nc1.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_INFO("[Q4_DIRECT_LISTS_NC1] engaged (n_queries=%d, n_cells=%d, n_sel=%lld, n_kv_max=%d)\n",
+                n_queries, n_cells, (long long) rows->ne[0], n_kv_max);
+        }
+    }
     cudaStream_t stream = ctx.stream();
     const bool oob = n_queries % ncols1 != 0;
-    const auto kernel = ncols1 == 2 ? (oob ? flash_attn_rows_to_sparse_indices<2, true> : flash_attn_rows_to_sparse_indices<2, false>) :
+    const auto kernel = ncols1 == 1 ? flash_attn_rows_to_sparse_indices<1, false> :
+                        ncols1 == 2 ? (oob ? flash_attn_rows_to_sparse_indices<2, true> : flash_attn_rows_to_sparse_indices<2, false>) :
                         ncols1 == 4 ? (oob ? flash_attn_rows_to_sparse_indices<4, true> : flash_attn_rows_to_sparse_indices<4, false>) :
                                       (oob ? flash_attn_rows_to_sparse_indices<8, true> : flash_attn_rows_to_sparse_indices<8, false>);
     const ggml_cuda_kernel_launch_params launch_params(dim3(n_groups, 1, 1), dim3(256, 1, 1), smem, stream);
@@ -4806,8 +4822,16 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     if (dst->src[0] && dst->src[1] && dst->src[0]->ne[3] == 1 && dst->src[1]->ne[3] > 1) {
         return ggml_nbytes(dst); // INKATTN-RAG only: scratch from the pool
     }
-    if (ggml_flash_attn_ext_get_kv_rows(dst) != nullptr && dst->src[6] != nullptr) {
-        return ggml_cuda_flash_attn_ext_sj_kvarn_rows_alloc_size(device, dst);
+    if (ggml_flash_attn_ext_get_kv_rows(dst) != nullptr) {
+        if (ggml_cuda_q4_sjqsa_fused_supported(device, dst)) {
+            return ggml_cuda_q4_sjqsa_fused_alloc_size(device, dst);
+        }
+        if (ggml_cuda_q4p_qsa_fattn_supported(device, dst)) {
+            return ggml_cuda_q4p_qsa_fattn_alloc_size(device, dst);
+        }
+        if (dst->src[6] != nullptr) {
+            return ggml_cuda_flash_attn_ext_sj_kvarn_rows_alloc_size(device, dst);
+        }
     }
     if (ggml_cuda_fattn_mask_is_packed(dst)) {
         // [#175] reserve as for the f16 mask: the routes plan the same scratch either way (the expansion is pool memory)
@@ -4845,6 +4869,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 }
 
 void ggml_cuda_flash_attn_sj_kvarn_lowbits(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_flash_attn_ext_sj_kvarn_compact_packed_ok(int device, const ggml_tensor * dst);
+bool ggml_cuda_flash_attn_ext_sj_kvarn_compact_direct_sel_skip_rows_mask(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         void (*run_reference)(ggml_backend_cuda_context &, ggml_tensor *));
 
@@ -5113,6 +5139,10 @@ static bool ggml_cuda_fattn_mask_packed_native(const ggml_tensor * dst) {
     static const bool enabled = [] { const char * e = getenv("GGML_CUDA_MASK_PACKED_NATIVE"); return e == nullptr || atoi(e) != 0; }();
     const ggml_tensor * mask = dst->src[3];
     // sparse nodes: the list scan and the MMA sparse loader read packed rows; only SJ-KVaRN prompt batches take them here
+    if (enabled && dst->src[6] != nullptr &&
+            ggml_cuda_flash_attn_ext_sj_kvarn_compact_packed_ok(ggml_cuda_get_device(), dst)) {
+        return true;
+    }
     const bool sj_prompt = dst->src[6] != nullptr && dst->src[0]->ne[1] > 8;
     if (!enabled || mask->ne[2] != 1 || (mask->nb[1] & 3) != 0 || (ggml_get_op_params_i32(dst, 4) > 0 && !sj_prompt)) {
         return false;
@@ -5175,6 +5205,10 @@ static __global__ void ggml_cuda_fattn_rows_to_mask_bits(
 void ggml_cuda_flash_attn_ext_rows_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (ggml_flash_attn_ext_get_kv_rows(dst) != nullptr) {
         return; // src[8] on kv_rows nodes holds kv_counts, not QSA row lists
+    }
+    if (ggml_cuda_fattn_mask_packed_native(dst) &&
+            ggml_cuda_flash_attn_ext_sj_kvarn_compact_direct_sel_skip_rows_mask(ctx, dst)) {
+        return; // [Q4_SJKVARN_COMPACT_DIRECT_SEL] compact union reads src[8] directly; skip n_kv bitmask scatter
     }
     ggml_tensor * mask = dst->src[3];
     if (mask == nullptr || mask->type != GGML_TYPE_I32 || mask->op != GGML_OP_FILL || dst->src[8] == nullptr) {
@@ -5283,6 +5317,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
     // kv_rows (src[9]; upstream src[5]): SJ-KVaRN 4/4 routes to fattn-sjkvarn-rows; plain/quantized routes via fused/vec/mma_f16.
     if (ggml_flash_attn_ext_get_kv_rows(dst) != nullptr) {
+        if (ggml_cuda_q4_sjqsa_fused_try(ctx, dst)) {
+            return;
+        }
+        if (ggml_cuda_q4p_qsa_fattn_try(ctx, dst)) {
+            return;
+        }
         if (dst->src[6] != nullptr) {
             ggml_cuda_flash_attn_ext_sj_kvarn_rows(ctx, dst);
             return;
@@ -5499,6 +5539,12 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
             (ggml_cuda_inkfa_supported(device, dst) || ggml_cuda_inkattn_supported(device, dst)); // [INKPREFILL] inkfa.cu
     }
     if (ggml_flash_attn_ext_get_kv_rows(dst) != nullptr) {
+        if (ggml_cuda_q4_sjqsa_fused_supported(device, dst)) {
+            return true;
+        }
+        if (ggml_cuda_q4p_qsa_fattn_supported(device, dst)) {
+            return true;
+        }
         if (dst->src[6] != nullptr) {
             return ggml_cuda_flash_attn_ext_sj_kvarn_rows_supported(device, dst);
         }

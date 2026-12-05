@@ -48,7 +48,7 @@ int llama_fit_params(int argc, char ** argv) {
                 params.fit_params_target.data(), params.fit_params_min_ctx,
                 nullptr,
                 params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
-                nullptr, 0, false, nullptr, nullptr, moe_mode, &moe_placement);
+                nullptr, 0, false, nullptr, nullptr, moe_mode, &moe_placement, params.kv_gpu_tokens_explicit);
         if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
             LOG_ERR("%s: failed to fit CLI arguments to free memory, exiting...\n", __func__);
             exit(1);
@@ -60,6 +60,9 @@ int llama_fit_params(int argc, char ** argv) {
         printf("-c %" PRIu32 " -ngl %" PRIi32, cparams.n_ctx, mparams.n_gpu_layers);
         if (moe_placement.n_cpu_moe > 0 || (params.n_cpu_moe_auto && cparams.moe_cache_size == SIZE_MAX)) {
             printf(" --moe-arena off --moe-cache off --moe-cache-mib 0");
+        }
+        if (cparams.kv_gpu_tokens != params.kv_gpu_tokens) {
+            printf(" --kv-gpu-tokens %" PRIu32, cparams.kv_gpu_tokens);
         }
 
         if (params.moe_cache.fit_selected) {
