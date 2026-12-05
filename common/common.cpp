@@ -1472,7 +1472,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         size_t verified_free_min = 0;
         size_t extra_device_bytes = 0;
         // fork (MULTI08-WIN0 default): one fit run = the draft cparams from the current params + common_fit_params
-        auto run_fit = [&]() -> common_params_fit_status {
+        auto run_fit = [&](bool allow_kv_share_stepdown) -> common_params_fit_status {
             fit_margins_verified = false;
             verified_free_min = 0;
             extra_device_bytes = 0;
@@ -1508,6 +1508,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 common_speculative_dspark_cparams(params_dft, cparams_dft);
             }
             cparams_dft.n_rs_seq = 0;
+            // fork (ELASTICMEM): only the target context uses the paged MU elastic pool; keep a separate draft 100% mapped in fit
+            if (!spec_mtp) {
+                cparams_dft.n_parallel = 1;
+            }
 
             // an MTP context borrows the target's compute buffers unless LLAMA_SHARED_COMPUTE=0 (see llama_context)
             const char * shared_compute_env = std::getenv("LLAMA_SHARED_COMPUTE");
@@ -1534,7 +1538,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 has_draft || spec_mtp ? &extra : nullptr,
                 params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
                 &fit_margins_verified, params.card_preset_ctx_default ? cparams.n_ctx : 0, params.card_preset_fit_target,
-                params.card_preset_fit_target ? &verified_free_min : nullptr, has_draft ? &extra_device_bytes : nullptr);
+                params.card_preset_fit_target ? &verified_free_min : nullptr, has_draft ? &extra_device_bytes : nullptr,
+                allow_kv_share_stepdown);
         };
         // fork (KVGPU, COORD 12-04): Qwen4 with SJ-KVaRN 4/4 QSA KV. The default --kv-gpu-tokens 32768 seals older QSA cells
         // into pinned host RAM even when the whole body fits on the card; decode attention then reads host pages in the
@@ -1544,6 +1549,9 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         // layers, expert overrides, stock-vs-arena expert placement and MoE cache choice. Otherwise the 32768 fit is redone.
         // Only with a context size given and without --n-cpu-moe auto. LLAMA_KVGPU_AUTO=0 = old behaviour (32768 always).
         // The DRAFTCAP ladder below keeps the choice made here.
+        // fork (ELASTICMEM): a fit may step the shared KV pool boot share down (LLAMA_ELASTIC_KV_MU_PCT) instead of the context;
+        // the pre-fit value is restored with the rest of the pre-fit state and the share is part of the KVGPU outcome compare
+        const bool has_draft_ladder = !params.draft_window_ladder.empty() && (has_draft || spec_mtp);
         const char * kvgpu_env = std::getenv("LLAMA_KVGPU_AUTO");
         const bool kvgpu_try = !params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 && cparams.n_ctx > 0 && !ncmoe_auto &&
             cparams.sj_kvarn_bits_k == 4 && cparams.sj_kvarn_bits_v == 4 && !(kvgpu_env && kvgpu_env[0] == '0') &&
@@ -1551,6 +1559,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         const uint32_t kvgpu_default = cparams.kv_gpu_tokens;
         uint32_t kvgpu_keep = kvgpu_default;
         const std::string arena_env_before = common_get_env("LLAMA_MOE_ARENA");
+        const std::string mu_pct_before    = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
         auto restore_prefit = [&]() {
             mparams = mparams_before;
             cparams = cparams_before;
@@ -1561,20 +1570,21 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             mparams.tensor_buft_overrides = params.tensor_buft_overrides.empty()
                 ? nullptr : params.tensor_buft_overrides.data();
             common_set_env("LLAMA_MOE_ARENA", arena_env_before); // the fit's stock-placement check sets it
+            common_set_env("LLAMA_ELASTIC_KV_MU_PCT", mu_pct_before); // the fit's KV pool share step-down sets it
         };
-        common_params_fit_status fit_status = run_fit();
+        common_params_fit_status fit_status = run_fit(!has_draft_ladder);
         if (kvgpu_try && fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified) {
             struct fit_outcome {
-                uint32_t n_ctx; int32_t ngl; size_t n_tbo; bool cache_selected; int cache_mode; std::string arena;
+                uint32_t n_ctx; int32_t ngl; size_t n_tbo; bool cache_selected; int cache_mode; std::string arena; std::string mu_pct;
                 std::vector<float> split;
                 bool operator==(const fit_outcome & o) const {
                     return n_ctx == o.n_ctx && ngl == o.ngl && n_tbo == o.n_tbo && cache_selected == o.cache_selected &&
-                        cache_mode == o.cache_mode && arena == o.arena && split == o.split;
+                        cache_mode == o.cache_mode && arena == o.arena && mu_pct == o.mu_pct && split == o.split;
                 }
             };
             auto outcome = [&]() {
                 fit_outcome o = { cparams.n_ctx, mparams.n_gpu_layers, 0, params.moe_cache.fit_selected,
-                    (int) params.moe_cache.mode, common_get_env("LLAMA_MOE_ARENA"),
+                    (int) params.moe_cache.mode, common_get_env("LLAMA_MOE_ARENA"), common_get_env("LLAMA_ELASTIC_KV_MU_PCT"),
                     std::vector<float>(params.tensor_split, params.tensor_split + llama_max_devices()) };
                 for (const auto & t : params.tensor_buft_overrides) { if (t.pattern == nullptr) { break; } o.n_tbo++; }
                 return o;
@@ -1586,7 +1596,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 restore_prefit();
                 cparams.kv_gpu_tokens = 0;
                 params.kv_gpu_tokens  = 0; // the MTP draft context in run_fit is built from params
-                fit_status = run_fit();
+                fit_status = run_fit(!has_draft_ladder);
                 const fit_outcome whole = outcome();
                 if (fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified && whole == spill) {
                     kvgpu_keep = 0;
@@ -1601,7 +1611,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                     restore_prefit();
                     cparams.kv_gpu_tokens = kvgpu_default;
                     params.kv_gpu_tokens  = kvgpu_default;
-                    fit_status = run_fit();
+                    fit_status = run_fit(!has_draft_ladder);
                 }
             } else {
                 COM_INF("KV on the card: experts use the host arena at ctx %u, so Qwen4 QSA KV keeps the default %u cells on the card "
@@ -1611,7 +1621,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         // fork (DRAFTCAP, Jake 12-04): the default draft window cap (arg.cpp) may make the draft KV larger than the old
         // window. Keep it only when the fit with that draft KV still proves the margin at the same context and GPU layers;
         // otherwise step down the ladder (pre-fit state restored, fit rerun each time) and say why. Last step = old window.
-        if (!params.draft_window_ladder.empty() && (has_draft || spec_mtp)) {
+        if (has_draft_ladder) {
             const std::vector<int32_t> ladder = params.draft_window_ladder;
             params.draft_window_ladder.clear();
             auto fits = [&]() {
@@ -1649,7 +1659,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 if (pos != std::string::npos) {
                     params.card_preset_flags.replace(pos, old_flag.size(), " --spec-draft-window " + std::to_string(ladder[i]));
                 }
-                fit_status = run_fit();
+                // fork (ELASTICMEM): allow KV pool boot-share step-down once the draft window reaches its floor
+                fit_status = run_fit(i + 1 == ladder.size());
             }
         }
         if (fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && has_draft && extra_device_bytes > 0 &&
@@ -2626,6 +2637,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
+    cparams.n_parallel        = params.n_parallel > 0 ? (uint32_t) params.n_parallel : 1u;
     cparams.n_outputs_max     = params.n_outputs_max;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
     cparams.gdn_replay        = params.gdn_replay;
@@ -2785,6 +2797,7 @@ void common_speculative_mtp_cparams(const common_params & params, llama_context_
     if (dp.attn_window > 0) {
         cparams.draft_attn_window = dp.attn_window;
         cparams.draft_attn_sink   = dp.attn_sink >= 0 ? dp.attn_sink : 128;
+        cparams.draft_attn_window_max = dp.attn_window_max; // fork (WIN0LOAN): 0 = fixed, < 0 = whole context
     }
 }
 

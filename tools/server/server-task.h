@@ -764,6 +764,9 @@ struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
     uint64_t uid = server_prompt_cache_state_uid();
+    // fork (ELASTICMEM): original conversation KV age (us) and prior prompt length carried across RAM cache save/restore
+    int64_t t_kv_nonempty_us = 0;
+    int32_t n_prompt_prev    = 0;
 
     size_t size() const {
         size_t res = data.size();
@@ -880,7 +883,8 @@ struct server_prompt_cache {
     bool holds(const server_prompt_cache_state * state) const;
 
     // n_ctx_max > 0 (--slot-ctx): entries with more tokens than the slot's cap are never loaded
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr, int32_t n_ctx_max = 0);
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr, int32_t n_ctx_max = 0,
+            int64_t * t_kv_nonempty_us = nullptr, int32_t * n_prompt_prev = nullptr);
 
     void update();
 

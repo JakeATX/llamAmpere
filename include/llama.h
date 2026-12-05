@@ -520,6 +520,16 @@ extern "C" {
         // largest slot cap). The worst-case graph is reserved over this many cells instead of the whole pool.
         // 0 = whole pool (default).
         uint32_t n_ctx_seq_cap;
+
+        // fork (WIN0LOAN) MTP draft contexts with draft_attn_window > 0 and several sequences only: the draft window
+        // may grow at runtime past draft_attn_window (the floor, which the fit and the boot size count) up to this many
+        // positions while the device has free memory, and shrinks back toward the floor when that memory is needed.
+        // 0 = off (the window stays draft_attn_window); < 0 = up to the whole context.
+        int32_t draft_attn_window_max;
+
+        // fork (ELASTICMEM): number of parallel slots (server -np); 0 = infer from n_seq_max.
+        // Keys the paged MU elastic KV default so -np 1 with extra sequences (SPEC_TREE, CFG) keeps the fixed pool.
+        uint32_t n_parallel;
     };
 
     struct llama_model_tensor_override {
@@ -1056,6 +1066,24 @@ extern "C" {
     // the cell count is larger after an image). -1 when the blob carries no SJ-KVaRN exact section. The restore needs the
     // live cache to still hold the sealed records below that end (llama_sj_kvarn_seq_sealed_end() >= the result).
     LLAMA_API int32_t llama_sj_kvarn_ckpt_sealed_end(const uint8_t * data, size_t size, llama_pos * pos_end);
+
+    // fork (ELASTICMEM): when the last decode returned 1 because the paged elastic KV pool had no VRAM for a
+    // sequence's next records (after give-backs), returns that sequence id; -1 otherwise.
+    LLAMA_API llama_seq_id llama_elastic_kv_oom_seq(struct llama_context * ctx);
+
+    // fork (ELASTICMEM): new record groups seq_id needed in the last batch that failed elastic KV mapping (0 if none),
+    // the current mapped record-pool capacity in positions (0 if paged elastic KV is off), the real record-pool
+    // capacity under the keep line (mapped + still-mappable groups, 0 if unavailable), sealed record positions
+    // owned exclusively by seq_id (refcount == 1; excludes shared/copied records), and record-pool positions
+    // occupied by records not owned by any single active sequence (shared refcount > 1, lent scratch up to capacity_pos,
+    // idle/non-active sequences; optionally outputs per-active shared record positions and per-slot fixed sink + tail rows).
+    LLAMA_API int32_t  llama_elastic_kv_oom_seq_delta(struct llama_context * ctx, llama_seq_id seq_id);
+    LLAMA_API uint32_t llama_elastic_kv_mapped_pos(struct llama_context * ctx);
+    LLAMA_API uint32_t llama_elastic_kv_capacity_pos(struct llama_context * ctx);
+    LLAMA_API uint32_t llama_elastic_kv_seq_owned_pos(struct llama_context * ctx, llama_seq_id seq_id);
+    LLAMA_API uint32_t llama_elastic_kv_unowned_pos(
+            struct llama_context * ctx, uint32_t capacity_pos, const llama_seq_id * active_seqs, int32_t n_active,
+            uint32_t * active_shared_pos, uint32_t * fixed_slot_pos);
 
     // The tokens of the next prompt call on one sequence, starting at pos0, before it is decoded: models with a disk-mapped
     // per-layer embedding table start reading the rows it will need now. A following llama_decode of these tokens (or of

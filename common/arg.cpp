@@ -1450,7 +1450,36 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // 600 MiB, FIT8D), so the cap applies to the 24 GB presets and to runs without a preset; small presets keep their
         // windows until the fit counts the draft KV (backlog DRAFTCAP-FIT).
         const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24");
-        if (!win_given("--spec-draft-window") && !off && cap > 0 && n_slot > 0 && mtp_head && card_ok) {
+        // fork (ELASTICMEM): keep the floor draft window for --spec-draft-window-max only when the paged MU elastic
+        // pool is active on a single GPU (auto -np resolves to n_parallel=4 and kv_unified=true in server.cpp).
+        const bool mu_pool_on = (params.n_parallel < 0 || (params.n_parallel > 1 && params.kv_unified)) &&
+                params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0 &&
+                llama_elastic_kv_mu_enabled();
+        auto is_single_gpu = [&]() -> bool {
+            if (params.no_kv_offload || params.split_mode == LLAMA_SPLIT_MODE_TENSOR) { return false; }
+            std::vector<ggml_backend_dev_t> devs;
+            if (!params.devices.empty()) {
+                for (ggml_backend_dev_t d : params.devices) { if (d != nullptr) { devs.push_back(d); } }
+            } else {
+                ggml_backend_load_all();
+                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                    ggml_backend_dev_t d = ggml_backend_dev_get(i);
+                    if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+                    ggml_backend_dev_props p; ggml_backend_dev_get_props(d, &p);
+                    const bool dup = p.device_id != nullptr && std::any_of(devs.begin(), devs.end(), [&](ggml_backend_dev_t e) {
+                        ggml_backend_dev_props ep; ggml_backend_dev_get_props(e, &ep);
+                        return ep.device_id != nullptr && strcmp(p.device_id, ep.device_id) == 0;
+                    });
+                    if (!dup) { devs.push_back(d); }
+                }
+            }
+            if (params.split_mode == LLAMA_SPLIT_MODE_NONE) {
+                return params.main_gpu >= 0 && (size_t) params.main_gpu < devs.size() &&
+                        ggml_backend_dev_type(devs[params.main_gpu]) == GGML_BACKEND_DEVICE_TYPE_GPU;
+            }
+            return devs.size() == 1 && ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU;
+        };
+        if (!win_given("--spec-draft-window") && !(win_given("--spec-draft-window-max") && mu_pool_on && is_single_gpu()) && !off && cap > 0 && n_slot > 0 && mtp_head && card_ok) {
             const int target = n_slot <= cap || sj_draft_ok ? 0 : cap;   // 0 = full attention (= the slot ctx)
             const int eff    = target == 0 ? n_slot : target;     // positions the target window keeps
             const int eff_prev = prev == 0 ? n_slot : std::min(prev, n_slot);
@@ -6009,6 +6038,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.attn_sink = std::max(0, value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-draft-window-max"}, "N",
+        "[EXPERIMENTAL] draft window loan: with --spec-draft-window W > 0, several slots and a unified KV cache, the MTP "
+        "drafter's window may grow at runtime from W up to N positions (-1 = the whole context) while the device has "
+        "free memory, and gives it back when that memory is needed. The fit counts W only (default: 0 = fixed window)",
+        [](common_params & params, int value) {
+            params.speculative.draft.attn_window_max = value < 0 ? -1 : value;
+        }
+    ).set_env("LLAMA_ARG_SPEC_DRAFT_WINDOW_MAX").set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--spec-dspark-window"}, "N",
         "[EXPERIMENTAL] DSpark drafter attention window: its full-attention layers attend only to the last N positions "

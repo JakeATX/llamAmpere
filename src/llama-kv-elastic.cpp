@@ -9,10 +9,12 @@
 
 #include "llama-impl.h"
 #include "llama-smallfit.h"
+#include "llama-vram-ledger.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <vector>
 
@@ -22,6 +24,73 @@ using elastic_mapped_fn = size_t (*)(ggml_backend_buffer_t);
 static void * elastic_proc(ggml_backend_buffer_t buf, const char * name) {
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
     return dev ? ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), name) : nullptr;
+}
+
+// fork (ELASTICMEM): true when the fit (or user) set a runtime keep line (LLAMA_ELASTIC_KV_KEEP_MIB).
+static bool elastic_has_keep_env() { const char * e = getenv("LLAMA_ELASTIC_KV_KEEP_MIB"); return e != nullptr && e[0] != '\0'; }
+
+// fork (ELASTICMEM): read LLAMA_ELASTIC_KV_MU_PCT dynamically (default 80) so fit step-down propagates to boot.
+static long elastic_mu_pct_env() {
+    const char * p = getenv("LLAMA_ELASTIC_KV_MU_PCT");
+    return std::min(100l, std::max(0l, p && p[0] ? strtol(p, nullptr, 10) : 80l));
+}
+
+uint32_t llama_kv_cache::elastic_mu_boot_groups() const {
+    // fork (ELASTICMEM): without a fit-derived keep (e.g. --fit off), map 100% at boot; during no_alloc fit, measure boot share.
+    if (!ctxs_bufs.no_alloc && !elastic_has_keep_env()) { return sj_kvarn_n_groups; }
+    const long pct = elastic_mu_pct_env();
+    return (uint32_t) std::min<uint64_t>(sj_kvarn_n_groups, ((uint64_t) sj_kvarn_n_groups * pct + 99) / 100);
+}
+
+static size_t elastic_plan_boot_ranges(const ggml_context * ctx, ggml_backend_buffer_type_t buft,
+        uint32_t n_groups, uint32_t boot_groups, std::vector<size_t> & off, std::vector<size_t> & len) {
+    off.clear(); len.clear();
+    size_t total = 0;
+    if (!ctx || !buft || n_groups == 0) { return 0; }
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src != nullptr || t->data != nullptr) { continue; }
+        off.push_back(total);
+        len.push_back((ggml_nbytes(t) / n_groups) * boot_groups);
+        total += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), align);
+    }
+    return total;
+}
+
+size_t llama_kv_cache::elastic_boot_mapped_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const {
+    const uint32_t boot_groups = elastic_mu_boot_groups();
+    std::vector<size_t> off, len;
+    const size_t total = elastic_plan_boot_ranges(ctx, buft, sj_kvarn_n_groups, boot_groups, off, len);
+    if (total == 0 || boot_groups == 0) { return 0; }
+    if (boot_groups >= sj_kvarn_n_groups) { return total; }
+    constexpr size_t page = size_t(2) << 20; // CUDA VMM granularity (matches ggml_cuda_elastic_set_ranges)
+    const size_t total_pages = std::max<size_t>(1, (total + page - 1) / page);
+    size_t n_pages = 0, next_page = 0;
+    for (size_t i = 0; i < off.size(); ++i) {
+        if (len[i] == 0) { continue; }
+        const size_t lo = std::max(off[i] / page, next_page);
+        const size_t hi = std::min(total_pages - 1, (off[i] + len[i] - 1) / page);
+        if (hi + 1 > lo) { n_pages += hi + 1 - lo; next_page = hi + 1; }
+    }
+    return n_pages * page;
+}
+
+llama_kv_cache::elastic_first_fn llama_kv_cache::elastic_arm_boot_ranges(const ggml_context * ctx, ggml_backend_buffer_type_t buft) {
+    const char * bname = buft ? ggml_backend_buft_name(buft) : nullptr;
+    if (ctxs_bufs.no_alloc || !sj_kvarn.elastic_mu_owner || !sj_kvarn_paged || !sj_kvarn_shared_pool || sj_kvarn_n_groups == 0 ||
+            bname == nullptr || strstr(bname, "_Elastic") == nullptr) { return nullptr; }
+    const uint32_t boot_groups = elastic_mu_boot_groups();
+    if (boot_groups >= sj_kvarn_n_groups) { return nullptr; }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    auto first_fn = dev ? (elastic_first_fn) ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_elastic_first_ranges") : nullptr;
+    if (first_fn == nullptr) { return nullptr; }
+    std::vector<size_t> off, len;
+    elastic_plan_boot_ranges(ctx, buft, sj_kvarn_n_groups, boot_groups, off, len);
+    first_fn(off.data(), len.data(), (int) off.size());
+    elastic_boot_partial = true;
+    elastic_boot_groups  = boot_groups;
+    return first_fn;
 }
 
 void llama_kv_cache::elastic_init() {
@@ -50,7 +119,24 @@ void llama_kv_cache::elastic_init() {
     const char * e = getenv("LLAMA_ELASTIC_KV_STEP");
     const long step_pos = e && e[0] ? std::max(1l, strtol(e, nullptr, 10)) : 16384;
     elastic_step     = std::max<uint32_t>(1, (uint32_t) ((step_pos + sj_kvarn.group - 1)/sj_kvarn.group));
-    elastic_n_groups = sj_kvarn_n_groups; // all mapped at boot
+    elastic_n_groups = sj_kvarn_n_groups; // all mapped at boot (single-slot or 100% share)
+    if (sj_kvarn_paged) {
+        // fork (ELASTICMEM): the shared pool maps only its boot share at boot and keeps it as the floor.
+        const long pct = elastic_has_keep_env() ? elastic_mu_pct_env() : 100l;
+        elastic_floor_groups = elastic_mu_boot_groups();
+        if (elastic_boot_partial) {
+            elastic_n_groups = elastic_boot_groups;
+        } else if (elastic_floor_groups < sj_kvarn_n_groups) {
+            elastic_fit_groups(elastic_floor_groups, true);
+        }
+        // the free list is a stack: lowest id on top (it starts that way; sj_kvarn_free_put keeps it so)
+        std::sort(sj_kvarn_free.begin(), sj_kvarn_free.end(), std::greater<int32_t>());
+        LLAMA_LOG_WARN("%s: [ELASTICKV-MU] shared record pool of %u slots: %.0f/%.0f MiB mapped at boot in a VMM buffer (%u/%u groups/head, "
+                "%ld%% floor, step %u groups; LLAMA_ELASTIC_KV_MU=0 off)\n", __func__, n_stream,
+                elastic_mapped()/1048576.0, elastic_bytes(sj_kvarn_n_groups)/1048576.0,
+                elastic_n_groups, sj_kvarn_n_groups, pct, elastic_step);
+        return;
+    }
     LLAMA_LOG_WARN("%s: [ELASTICKV] on: %.0f MiB of SJ-KVaRN record pools in a VMM buffer (%u groups/head, step %u groups); "
             "pages past the live context go to the MoE cache\n", __func__, elastic_bytes(sj_kvarn_n_groups)/1048576.0,
             sj_kvarn_n_groups, elastic_step);
@@ -81,13 +167,329 @@ size_t llama_kv_cache::elastic_mapped() const {
     return fn ? fn(elastic_buf) : 0;
 }
 
+ggml_backend_dev_t llama_kv_cache::elastic_device() const {
+    if (elastic_buf == nullptr) {
+        return nullptr;
+    }
+    return ggml_backend_buft_get_device(ggml_backend_buffer_get_type(elastic_buf));
+}
+
+size_t llama_kv_cache::elastic_reserved() const {
+    return elastic_buf != nullptr ? ggml_backend_buffer_get_size(elastic_buf) : 0;
+}
+
+size_t llama_kv_cache::elastic_live_bytes() const {
+    if (elastic_buf == nullptr) {
+        return 0;
+    }
+    if (sj_kvarn_paged) {
+        uint64_t live = elastic_records_hw();
+        for (const auto & st : sj_kvarn_st) {
+            const uint32_t base = std::max(st.B, sj_kvarn.sink);
+            if (st.N > base) {
+                live += (st.N - base + sj_kvarn.group - 1) / sj_kvarn.group;
+            }
+        }
+        return elastic_bytes((uint32_t) std::min<uint64_t>(sj_kvarn_n_groups, live));
+    }
+    const uint32_t n_pos = sj_kvarn_st.empty() ? 0 : sj_kvarn_st[0].N;
+    const uint32_t g = n_pos > sj_kvarn.sink ? (n_pos - sj_kvarn.sink + sj_kvarn.group - 1) / sj_kvarn.group : 0;
+    return elastic_bytes(std::min(sj_kvarn_n_groups, g));
+}
+
+// fork (ELASTICMEM): per-device bytes still to map to grow from elastic_n_groups to target_groups
+std::vector<llama_kv_cache::elastic_dev_need> llama_kv_cache::elastic_need_per_device(uint32_t target_groups) const {
+    std::vector<elastic_dev_need> res;
+    const uint32_t g = std::min(target_groups, sj_kvarn_n_groups);
+    if (elastic_buf == nullptr || g <= elastic_n_groups) { return res; }
+    const uint32_t dg = g - elastic_n_groups;
+    for (const auto & layer : layers) {
+        if (layer.body == nullptr || layer.body->buffer == nullptr) { continue; }
+        const char * name = ggml_backend_buffer_name(layer.body->buffer);
+        if (layer.body->buffer != elastic_buf && (!name || strstr(name, "_Elastic") == nullptr)) { continue; }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer.body->buffer));
+        const size_t bytes = (size_t) dg * hparams.n_head_kv(layer.il) * layer.sj_kvarn_rec_bytes;
+        if (!dev || bytes == 0) { continue; }
+        auto it = std::find_if(res.begin(), res.end(), [dev](const elastic_dev_need & x) { return x.dev == dev; });
+        if (it != res.end()) { it->bytes += bytes; } else { res.push_back({ dev, bytes }); }
+    }
+    return res;
+}
+
+// fork (ELASTICMEM): ask make_room(dev, shortfall) for each short device; if none was short, call fallback(need_i) on each
+template <typename MakeRoomFn, typename FallbackFn>
+static void elastic_cover_devices(const std::vector<llama_kv_cache::elastic_dev_need> & needs,
+        size_t keep, MakeRoomFn && make_room, FallbackFn && fallback) {
+    bool any_short = false;
+    for (const auto & dn : needs) {
+        const size_t room = llama_smallfit_elastic_room(dn.bytes + (size_t(64) << 20), llama_vram_ledger::dev_free(dn.dev), keep);
+        if (room > 0) { any_short = true; make_room(dn.dev, room); }
+    }
+    if (!any_short) {
+        for (const auto & dn : needs) {
+            const size_t ask = fallback(dn.bytes + (size_t(64) << 20));
+            if (ask > 0) { make_room(dn.dev, ask); }
+        }
+    }
+}
+
+// fork (ELASTICMEM): per-device shortfall against keep_fn(dev) (which already includes the 64 MiB VMM rounding).
+template <typename KeepFn, typename MakeRoomFn, typename FallbackFn>
+static void elastic_cover_devices_keep(const std::vector<llama_kv_cache::elastic_dev_need> & needs,
+        KeepFn && keep_fn, MakeRoomFn && make_room, FallbackFn && fallback) {
+    bool any_short = false;
+    for (const auto & dn : needs) {
+        const size_t keep = keep_fn(dn.dev);
+        const size_t free = llama_vram_ledger::dev_free(dn.dev);
+        const size_t need = dn.bytes > SIZE_MAX - keep ? SIZE_MAX : dn.bytes + keep;
+        const size_t room = free < need ? need - free : 0;
+        if (room > 0) { any_short = true; make_room(dn.dev, room); }
+    }
+    if (!any_short) {
+        for (const auto & dn : needs) {
+            const size_t ask = fallback(dn.bytes + (size_t(64) << 20));
+            if (ask > 0) { make_room(dn.dev, ask); }
+        }
+    }
+}
+
+// fork (ELASTICMEM): runtime keep line for paged MU elastic KV growth = fit free target
+// (LLAMA_ELASTIC_KV_KEEP_MIB) + remaining transient growth (max(0, peak - cur)) + 64 MiB rounding; 0 if unset.
+size_t llama_kv_cache::elastic_keep_line(ggml_backend_dev_t dev) const {
+    const char * e = getenv("LLAMA_ELASTIC_KV_KEEP_MIB");
+    if (e == nullptr || e[0] == '\0') { return 0; }
+    const long mib = std::max<long>(0l, strtol(e, nullptr, 10));
+    const size_t reserve   = (size_t) mib << 20;
+    const size_t transient = elastic_transient_growth ? elastic_transient_growth(dev) : 0;
+    const size_t rounding  = size_t(64) << 20;
+    const size_t sum = reserve > SIZE_MAX - transient ? SIZE_MAX : reserve + transient;
+    return sum > SIZE_MAX - rounding ? SIZE_MAX : sum + rounding;
+}
+
+// fork (ELASTICMEM): single keep-line cap check used by every paged MU map site (only active when fit set keep).
+bool llama_kv_cache::elastic_can_map_groups(uint32_t g) const {
+    g = std::min(g, sj_kvarn_n_groups);
+    if (elastic_buf == nullptr || !sj_kvarn_paged || g <= elastic_n_groups || !elastic_has_keep_env()) {
+        return true;
+    }
+    for (const auto & dn : elastic_need_per_device(g)) {
+        const size_t keep = elastic_keep_line(dn.dev);
+        const size_t free = llama_vram_ledger::dev_free(dn.dev);
+        if (free < keep || free - keep < dn.bytes) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int32_t llama_kv_cache::elastic_oom_seq_delta(llama_seq_id seq_id) const {
+    if (seq_id < 0 || (size_t) seq_id >= elastic_oom_seq_deltas.size()) {
+        return 0;
+    }
+    return elastic_oom_seq_deltas[(size_t) seq_id];
+}
+
+uint32_t llama_kv_cache::elastic_mapped_pos() const {
+    if (elastic_buf == nullptr || !sj_kvarn_paged) {
+        return 0;
+    }
+    const uint64_t pos = (uint64_t) elastic_n_groups * sj_kvarn.group +
+            (uint64_t) n_stream * (sj_kvarn.sink + sj_kvarn.tail);
+    return (uint32_t) std::min<uint64_t>(UINT32_MAX, pos);
+}
+
+// fork (ELASTICMEM): real paged record-pool capacity in positions under elastic_keep_line =
+// mapped groups + additional groups mappable under the same keep-line check as elastic_can_map_groups.
+uint32_t llama_kv_cache::elastic_capacity_pos() const {
+    if (elastic_buf == nullptr || !sj_kvarn_paged) {
+        return 0;
+    }
+    uint32_t cap_g = std::min(elastic_n_groups, sj_kvarn_n_groups);
+    if (cap_g < sj_kvarn_n_groups) {
+        const uint32_t rem = sj_kvarn_n_groups - cap_g;
+        uint32_t add_g = rem;
+        const auto per_group = elastic_need_per_device(cap_g + 1);
+        if (per_group.empty()) {
+            return 0;
+        }
+        for (const auto & dn : per_group) {
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(dn.dev, &free, &total);
+            if (total == 0) {
+                return 0;
+            }
+            const size_t keep = elastic_keep_line(dn.dev);
+            const size_t room = free > keep ? free - keep : 0;
+            add_g = std::min<uint32_t>(add_g, (uint32_t) std::min<size_t>(rem, room / dn.bytes));
+        }
+        cap_g += add_g;
+    }
+    const uint64_t pos = (uint64_t) cap_g * sj_kvarn.group;
+    return (uint32_t) std::min<uint64_t>(UINT32_MAX, pos);
+}
+
+// fork (ELASTICMEM): sealed record positions referenced exclusively by seq_id (refcount == 1).
+// Shared records (seq_cp, n>1 siblings, shared prefixes) have refcount > 1 and are not counted.
+uint32_t llama_kv_cache::elastic_seq_owned_pos(llama_seq_id seq_id) const {
+    if (!sj_kvarn_paged || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return 0;
+    }
+    const uint32_t strm = seq_to_stream[(size_t) seq_id];
+    if (strm >= sj_kvarn_st.size()) {
+        return 0;
+    }
+    uint64_t owned = 0;
+    for (const int32_t r : sj_kvarn_st[strm].table) {
+        if (r >= 0 && (size_t) r < sj_kvarn_ref.size() && sj_kvarn_ref[(size_t) r] == 1) {
+            ++owned;
+        }
+    }
+    const uint64_t pos = owned * sj_kvarn.group;
+    return (uint32_t) std::min<uint64_t>(UINT32_MAX, pos);
+}
+
+// fork (ELASTICMEM): records not owned exclusively by any active sequence (shared ref > 1, idle/non-active, lent scratch).
+uint32_t llama_kv_cache::elastic_unowned_pos(
+        uint32_t capacity_pos, const llama_seq_id * active_seqs, int32_t n_active,
+        uint32_t * active_shared_pos, uint32_t * fixed_slot_pos) const {
+    if (fixed_slot_pos) { *fixed_slot_pos = 0; }
+    if (active_shared_pos && n_active > 0) { std::fill(active_shared_pos, active_shared_pos + n_active, 0u); }
+    if (elastic_buf == nullptr || !sj_kvarn_paged) { return 0; }
+    if (fixed_slot_pos) { *fixed_slot_pos = sj_kvarn.sink + sj_kvarn.tail; }
+    std::vector<uint8_t> active_owned(sj_kvarn_ref.size(), 0);
+    for (int32_t i = 0; active_seqs && i < n_active; ++i) {
+        const llama_seq_id seq_id = active_seqs[i];
+        if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) { continue; }
+        const uint32_t strm = seq_to_stream[(size_t) seq_id];
+        if (strm >= sj_kvarn_st.size()) { continue; }
+        uint64_t shared = 0;
+        for (const int32_t r : sj_kvarn_st[strm].table) {
+            if (r < 0 || (size_t) r >= sj_kvarn_ref.size()) { continue; }
+            if (sj_kvarn_ref[(size_t) r] == 1) { active_owned[(size_t) r] = 1; }
+            else if (sj_kvarn_ref[(size_t) r] > 1) { ++shared; }
+        }
+        if (active_shared_pos) {
+            active_shared_pos[i] = (uint32_t) std::min<uint64_t>(UINT32_MAX, shared * sj_kvarn.group);
+        }
+    }
+    uint64_t unowned = 0;
+    for (size_t r = 0; r < sj_kvarn_ref.size(); ++r) {
+        if (sj_kvarn_ref[r] > 1 || (sj_kvarn_ref[r] == 1 && !active_owned[r])) { ++unowned; }
+    }
+    if (!scratch.records.empty()) {
+        const uint32_t cap_g = sj_kvarn.group > 0 ? capacity_pos / sj_kvarn.group : 0;
+        const uint32_t bound = cap_g > 0 ? cap_g : std::min(elastic_n_groups, sj_kvarn_n_groups);
+        for (const int32_t r : scratch.records) {
+            if (r >= 0 && (uint32_t) r < bound && (size_t) r < sj_kvarn_ref.size() && sj_kvarn_ref[(size_t) r] == 0) { ++unowned; }
+        }
+    }
+    return (uint32_t) std::min<uint64_t>(UINT32_MAX, unowned * sj_kvarn.group);
+}
+
 bool llama_kv_cache::elastic_fit(uint32_t n_pos, bool shrink) {
     if (elastic_buf == nullptr) {
         return true;
     }
-    const uint32_t g = elastic_groups_for(n_pos);
+    return elastic_fit_groups(elastic_groups_for(n_pos), shrink);
+}
+
+void llama_kv_cache::sj_kvarn_free_put(int32_t r) {
+    if (elastic_buf == nullptr || !sj_kvarn_paged) {
+        sj_kvarn_free.push_back(r);
+        return;
+    }
+    elastic_map_capped = false;
+    // descending order, so pop_back() keeps handing out the lowest free record
+    sj_kvarn_free.insert(std::lower_bound(sj_kvarn_free.begin(), sj_kvarn_free.end(), r, std::greater<int32_t>()), r);
+}
+
+uint32_t llama_kv_cache::elastic_records_hw() const {
+    uint32_t hw = sj_kvarn_n_groups;
+    while (hw > 0 && sj_kvarn_ref[hw - 1] == 0) {
+        --hw;
+    }
+    return hw;
+}
+
+// fork (ELASTICMEM): lowest mapped bound covering this call's records from sj_kvarn_free (reuses mapped holes below hw).
+uint32_t llama_kv_cache::elastic_paged_min_groups(uint32_t n_tokens) const {
+    const uint32_t hw = elastic_records_hw();
+    const uint64_t k_need = (n_tokens + sj_kvarn.group - 1)/sj_kvarn.group + 2ull*n_stream;
+    if (k_need == 0 || sj_kvarn_free.empty()) {
+        return hw;
+    }
+    const size_t idx = sj_kvarn_free.size() >= k_need ? sj_kvarn_free.size() - (size_t) k_need : 0;
+    return std::max<uint32_t>(hw, (uint32_t) sj_kvarn_free[idx] + 1);
+}
+
+uint32_t llama_kv_cache::elastic_paged_want(uint32_t n_tokens) const {
+    // the records one call can take: its tokens' groups plus a partial group and a flush step per stream; a larger
+    // flush maps more at prepare() / sj_kvarn_alloc_groups (elastic_require_groups)
+    const uint64_t need = elastic_paged_min_groups(n_tokens);
+    const uint64_t step = std::max<uint32_t>(1, elastic_step);
+    uint64_t g = std::max<uint64_t>((need + step - 1)/step*step, elastic_floor_groups);
+    if (scratch.user != nullptr) {
+        // a lent KV tail points into the mapped pages: none of them go while it is out (and the lent records are off
+        // the free list, so mapping more for them would only take memory nobody can use)
+        g = std::max<uint64_t>(g, elastic_n_groups);
+    }
+    return (uint32_t) std::min<uint64_t>(sj_kvarn_n_groups, g);
+}
+
+bool llama_kv_cache::elastic_try_map_groups(uint32_t g, size_t need_total) {
+    g = std::min(g, sj_kvarn_n_groups);
+    if (elastic_buf == nullptr || g <= elastic_n_groups) {
+        return true;
+    }
+    // fork (ELASTICMEM): enforce the keep-line cap before every map; when called from prepare() / require_groups()
+    // use elastic_make_room_prepare (capped below PRIO_COMPUTE_ROWS so compute rows never shrink after batch split)
+    // and recompute target_g if a give-back returned records to sj_kvarn_free.
+    if (elastic_can_map_groups(g) && elastic_fit_groups(g, false)) {
+        return true;
+    }
+    const auto & mr = elastic_make_room_prepare ? elastic_make_room_prepare : elastic_make_room;
+    if (mr) {
+        const auto needs = elastic_need_per_device(g);
+        elastic_cover_devices_keep(needs,
+                [this](ggml_backend_dev_t d) { return elastic_keep_line(d); },
+                mr, [](size_t need_i) { return need_i; });
+        if (need_total > 0 && sj_kvarn_paged && need_total <= sj_kvarn_free.size()) {
+            g = std::min(sj_kvarn_n_groups, (uint32_t) sj_kvarn_free[sj_kvarn_free.size() - need_total] + 1);
+        }
+        if (g <= elastic_n_groups || elastic_fit_groups(g, false)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void llama_kv_cache::elastic_require_groups(uint32_t g) {
+    const uint32_t g_min = std::min(g, sj_kvarn_n_groups);
+    if (elastic_buf == nullptr || g_min <= elastic_n_groups) {
+        return;
+    }
+    const uint64_t step = std::max<uint32_t>(1, elastic_step);
+    const uint32_t g_step = (uint32_t) std::min<uint64_t>(sj_kvarn_n_groups, ((uint64_t) g_min + step - 1)/step*step);
+    if (elastic_try_map_groups(g_step) || (g_min < g_step && elastic_try_map_groups(g_min))) {
+        return;
+    }
+    elastic_set_map_failed(g_min);
+    LLAMA_LOG_ERROR("%s: [ELASTICKV-MU] no VRAM to map %u record groups (%.0f MiB more)\n", __func__, g_min,
+            elastic_bytes(g_min - elastic_n_groups)/1048576.0);
+    throw std::runtime_error("elastic KV: out of VRAM for the records of the context");
+}
+
+bool llama_kv_cache::elastic_fit_groups(uint32_t g, bool shrink) {
+    if (elastic_buf == nullptr) {
+        return true;
+    }
     if (g == elastic_n_groups || (g < elastic_n_groups && !shrink)) {
         return true;
+    }
+    // fork (ELASTICMEM): cap runtime growth of the paged MU pool at the keep line (reserve + transient peak + 64 MiB)
+    if (g > elastic_n_groups && sj_kvarn_paged && !elastic_can_map_groups(g)) {
+        LLAMA_LOG_DEBUG("%s: [ELASTICKV-MU] map %u -> %u groups capped by keep line\n", __func__, elastic_n_groups, g);
+        return false;
     }
     std::vector<size_t> off;
     std::vector<size_t> len;
@@ -98,40 +500,51 @@ bool llama_kv_cache::elastic_fit(uint32_t n_pos, bool shrink) {
             len.push_back((size_t) g*hparams.n_head_kv(layer.il)*layer.sj_kvarn_rec_bytes);
         }
     }
-    auto set = (elastic_set_fn) elastic_proc(elastic_buf, "ggml_backend_cuda_elastic_set_ranges");
-    if (!set(elastic_buf, off.data(), len.data(), (int) off.size())) {
+    // fork (ELASTICMEM): prefer stream-scoped VMM map/unmap (no cudaDeviceSynchronize) when owning backend is bound
+    using elastic_set_stream_fn = bool (*)(ggml_backend_t, ggml_backend_buffer_t, const size_t *, const size_t *, int);
+    auto set_stream = elastic_be ? (elastic_set_stream_fn) elastic_proc(elastic_buf, "ggml_backend_cuda_elastic_set_ranges_stream") : nullptr;
+    auto set        = (elastic_set_fn) elastic_proc(elastic_buf, "ggml_backend_cuda_elastic_set_ranges");
+    if (!(set_stream ? set_stream(elastic_be, elastic_buf, off.data(), len.data(), (int) off.size())
+                     : (set != nullptr && set(elastic_buf, off.data(), len.data(), (int) off.size())))) {
         return false;
     }
     LLAMA_LOG_DEBUG("%s: [ELASTICKV] %u -> %u groups/head mapped (%.0f MiB)\n", __func__, elastic_n_groups, g, elastic_mapped()/1048576.0);
-    elastic_n_groups = g;
+    elastic_n_groups   = g;
+    elastic_map_capped = false;
     return true;
 }
 
 void llama_kv_cache::elastic_require(uint32_t n_pos) {
-    if (elastic_buf == nullptr || elastic_groups_for(n_pos) <= elastic_n_groups) {
+    const uint32_t g = elastic_groups_for(n_pos);
+    if (elastic_buf == nullptr || g <= elastic_n_groups) {
         return;
     }
-    const size_t need = elastic_bytes(elastic_groups_for(n_pos) - elastic_n_groups) + (size_t(64) << 20);
-    // the free VRAM the device reports (a capped test card reports less than the driver would still hand out)
-    size_t free = 0, total = 0;
-    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(elastic_buf))) {
-        ggml_backend_dev_memory(dev, &free, &total);
-    }
+    // fork (ELASTICMEM): check and cover shortfall per device holding elastic record pages
+    const auto   needs = elastic_need_per_device(g);
     // fork (SMALLFIT): with LLAMA_SMALLFIT=1 the map also keeps the fit line's free VRAM (cache first, best effort)
-    const size_t keep = llama_smallfit_elastic_keep(llama_smallfit_get());
-    if (free >= need + keep && elastic_fit(n_pos, false)) {
+    const size_t keep  = llama_smallfit_elastic_keep(llama_smallfit_get());
+    bool   all_ok_keep = true, all_ok_base = true;
+    size_t total_need  = 0;
+    for (const auto & dn : needs) {
+        const size_t need_i = dn.bytes + (size_t(64) << 20);
+        const size_t free_i = llama_vram_ledger::dev_free(dn.dev);
+        total_need += need_i;
+        if (free_i < need_i + keep) { all_ok_keep = false; }
+        if (free_i < need_i)        { all_ok_base = false; }
+    }
+    if (all_ok_keep && elastic_fit(n_pos, false)) {
         return;
     }
     if (elastic_make_room) { // ELASTICON rev2: retry the map whatever make_room returns (it may free enough short of its target)
-        elastic_make_room(need + keep > free ? need + keep - free : (size_t(64) << 20));
+        elastic_cover_devices(needs, keep, elastic_make_room, [](size_t) { return size_t(64) << 20; });
         if (elastic_fit(n_pos, false)) {
             return;
         }
     }
-    if (keep > 0 && free >= need && elastic_fit(n_pos, false)) {
+    if (keep > 0 && all_ok_base && elastic_fit(n_pos, false)) {
         return;
     }
-    LLAMA_LOG_ERROR("%s: [ELASTICKV] no VRAM to map the KV records of %u positions (%.0f MiB more)\n", __func__, n_pos, need/1048576.0);
+    LLAMA_LOG_ERROR("%s: [ELASTICKV] no VRAM to map the KV records of %u positions (%.0f MiB more)\n", __func__, n_pos, total_need/1048576.0);
     throw std::runtime_error("elastic KV: out of VRAM for the records of the context");
 }
 
@@ -141,39 +554,292 @@ void llama_kv_cache::elastic_require(uint32_t n_pos) {
 #include "llama-moe-cache.h"
 #include "llama-batch.h"
 
-static size_t elastic_gpu_free(const std::vector<ggml_backend_t> & backends, ggml_backend_t skip) {
+// fork (ELASTICMEM): device `dev`'s share of a cache-wide metric from moe_cache->memory_breakdown().
+static size_t moe_dev_share(const llama_moe_cache * mc, ggml_backend_dev_t dev, size_t total) {
+    if (!mc || !dev || total == 0) { return 0; }
+    size_t dev_b = 0, all_b = 0;
+    for (const auto & [buft, sz] : mc->memory_breakdown()) {
+        if (sz == 0 || ggml_backend_buft_is_host(buft)) { continue; }
+        ggml_backend_dev_t d = ggml_backend_buft_get_device(buft);
+        if (!d || ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+        all_b += sz;
+        if (d == dev) { dev_b += sz; }
+    }
+    if (dev_b == 0 || all_b == 0) { return 0; }
+    return dev_b == all_b ? total : (size_t) ((double) total * ((double) dev_b / (double) all_b));
+}
+
+static ggml_backend_dev_t elastic_first_gpu_dev(const std::vector<ggml_backend_t> & backends, ggml_backend_t skip) {
     for (ggml_backend_t backend : backends) {
         if (backend == skip) {
             continue; // [TSPLITBS] sampler-only card
         }
         auto dev = ggml_backend_get_device(backend);
         if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-            size_t free = 0, total = 0;
-            ggml_backend_dev_memory(dev, &free, &total);
-            return free;
+            return dev;
         }
     }
-    return 0;
+    return nullptr;
+}
+
+using cuda_mem_usage_fn          = bool   (*)(ggml_backend_t, size_t *, size_t *, size_t *, size_t *);
+using cuda_graph_reset_stream_fn = bool   (*)(ggml_backend_t);
+using cuda_pool_trim_stream_fn   = size_t (*)(ggml_backend_t, ggml_backend_t);
+
+static void vram_add_cuda_transient(
+        llama_vram_ledger & ledger, ggml_backend_t be, ggml_backend_dev_t dev,
+        const char * pool_name, const char * graph_name,
+        std::function<bool()> can_trim = nullptr,
+        std::function<ggml_backend_t()> peer_backend = nullptr,
+        std::vector<uint64_t> * ids = nullptr) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto fn    = (cuda_mem_usage_fn)          ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mem_usage");
+    auto reset = (cuda_graph_reset_stream_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset_stream");
+    auto trim  = (cuda_pool_trim_stream_fn)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim_stream");
+    if (fn == nullptr) {
+        return;
+    }
+    auto add = [&](llama_vram_entry e) {
+        const uint64_t id = ledger.add_entry(std::move(e));
+        if (ids != nullptr && id != 0) { ids->push_back(id); }
+    };
+    // fork (ELASTICMEM, DESIGN 7.11): stream-scoped TRANSIENT trim callbacks (never device-wide sync; skip if the
+    // backend does not expose stream-scoped reset/trim). Priority > PRIO_LOAN_MAX so non-evicting passes skip them;
+    // graph resets (55) run strictly before pool trim (56), which trims the shared pool after both graphs are empty.
+    if (graph_name != nullptr) {
+        using cuda_graph_mem_enable_fn = void (*)(ggml_backend_t);
+        if (auto enable = (cuda_graph_mem_enable_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_mem_enable")) {
+            enable(be);
+        }
+        std::function<size_t(size_t)> gb;
+        if (reset) {
+            gb = [be, dev, reset, can_trim](size_t) -> size_t {
+                if (can_trim && !can_trim()) { return 0; }
+                ggml_backend_synchronize(be);
+                const size_t f0 = llama_vram_ledger::dev_free(dev);
+                if (!reset(be)) { return 0; }
+                const size_t f1 = llama_vram_ledger::dev_free(dev);
+                return f1 > f0 ? f1 - f0 : 0;
+            };
+        }
+        add({ graph_name, dev, LLAMA_VRAM_TRANSIENT, LLAMA_VRAM_PRIO_TRANSIENT_GRAPH,
+            [be, fn]() -> size_t { size_t c = 0; fn(be, nullptr, nullptr, &c, nullptr); return c; },
+            [be, fn]() -> size_t { size_t p = 0; fn(be, nullptr, nullptr, nullptr, &p); return p; }, std::move(gb) });
+    }
+    if (pool_name != nullptr) {
+        std::function<size_t(size_t)> gb;
+        if (trim) {
+            gb = [be, trim, can_trim, peer_backend](size_t) -> size_t {
+                if (can_trim && !can_trim()) { return 0; }
+                ggml_backend_t peer_be = peer_backend ? peer_backend() : nullptr;
+                ggml_backend_synchronize(be);
+                if (peer_be != nullptr) { ggml_backend_synchronize(peer_be); }
+                return trim(be, peer_be);
+            };
+        }
+        add({ pool_name, dev, LLAMA_VRAM_TRANSIENT, LLAMA_VRAM_PRIO_TRANSIENT_POOL,
+            [be, fn]() -> size_t { size_t c = 0; fn(be, &c, nullptr, nullptr, nullptr); return c; },
+            [be, fn]() -> size_t { size_t p = 0; fn(be, nullptr, &p, nullptr, nullptr); return p; }, std::move(gb) });
+    }
+}
+
+// fork (ELASTICMEM): register per-device KV owners, borrowers (in today's give-back order), and CUDA transient trackers.
+void llama_context::vram_ledger_init() {
+    vram_ledger = std::make_unique<llama_vram_ledger>();
+
+    const char * sp_env = getenv("LLAMA_SHARED_POOL");
+    const bool shared_pool = sp_env == nullptr || sp_env[0] != '0';
+    auto can_trim = [this]() -> bool {
+        return !mtp_pipe.pending && (compute_peer == nullptr || !compute_peer->mtp_pipe.pending);
+    };
+
+    std::vector<ggml_backend_dev_t> seen_devs;
+    for (ggml_backend_t be : backend_ptrs) {
+        if (be == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
+        ggml_backend_dev_t dev = ggml_backend_get_device(be);
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+        vram_ledger->add_device(dev);
+        std::function<ggml_backend_t()> peer_be_fn;
+        if (shared_pool) {
+            peer_be_fn = [this, dev]() -> ggml_backend_t {
+                if (compute_peer == nullptr) { return nullptr; }
+                for (ggml_backend_t pb : compute_peer->backend_ptrs) {
+                    if (pb != compute_peer->backend_tsplit_sampler && ggml_backend_get_device(pb) == dev) {
+                        return pb;
+                    }
+                }
+                return nullptr;
+            };
+        }
+        vram_add_cuda_transient(*vram_ledger, be, dev, "cuda_pool", "cuda_graph", can_trim, std::move(peer_be_fn));
+
+        if (std::find(seen_devs.begin(), seen_devs.end(), dev) != seen_devs.end()) { continue; }
+        seen_devs.push_back(dev);
+
+        const size_t boot_compute_bytes = sched ? ggml_backend_sched_get_buffer_size(sched.get(), be) : 0;
+        vram_ledger->add_entry({ "compute_rows", dev, LLAMA_VRAM_BORROWER, LLAMA_VRAM_PRIO_COMPUTE_ROWS,
+            [this, be]() -> size_t { return sched ? ggml_backend_sched_get_buffer_size(sched.get(), be) : 0; },
+            [this, be, boot_compute_bytes]() -> size_t {
+                const size_t cur = sched ? ggml_backend_sched_get_buffer_size(sched.get(), be) : 0;
+                return (!dynamic_ubatch || elastic_boot_rows == 0 || sched_reserve_tokens <= elastic_boot_rows)
+                        ? cur : std::min(cur, boot_compute_bytes);
+            },
+            [this, dev, be](size_t need) -> size_t {
+                if (!dynamic_ubatch || elastic_boot_rows == 0 || sched_reserve_tokens <= elastic_boot_rows) { return 0; }
+                const size_t free0 = llama_vram_ledger::dev_free(dev);
+                const size_t buf0  = sched ? ggml_backend_sched_get_buffer_size(sched.get(), be) : 0;
+                if (!elastic_kv_shrink_compute(need + (size_t(64) << 20), dev)) { return 0; }
+                const size_t free1 = llama_vram_ledger::dev_free(dev);
+                const size_t buf1  = sched ? ggml_backend_sched_get_buffer_size(sched.get(), be) : 0;
+                return std::max(free1 > free0 ? free1 - free0 : size_t(0), buf0 > buf1 ? buf0 - buf1 : size_t(0));
+            },
+        });
+    }
+
+    if (memory) {
+        for (ggml_backend_dev_t dev : seen_devs) {
+            auto fixed_kv = [this, dev]() -> size_t {
+                if (!memory) { return 0; }
+                size_t total = 0;
+                for (const auto & [buft, sz] : memory->memory_breakdown()) {
+                    if (!ggml_backend_buft_is_host(buft) && ggml_backend_buft_get_device(buft) == dev) { total += sz; }
+                }
+                if (elastic_kv && elastic_kv->elastic_device() == dev) {
+                    const size_t res = elastic_kv->elastic_reserved();
+                    total = total > res ? total - res : 0;
+                }
+                return total;
+            };
+            vram_ledger->add_entry({ "kv_fixed", dev, LLAMA_VRAM_KV_OWNER, 0, fixed_kv, fixed_kv, nullptr });
+        }
+    }
+
+    if (elastic_kv && elastic_kv->elastic_on()) {
+        if (ggml_backend_dev_t edev = elastic_kv->elastic_device()) {
+            vram_ledger->add_entry({ "kv_elastic", edev, LLAMA_VRAM_KV_OWNER, 0,
+                [this]() -> size_t { return elastic_kv ? elastic_kv->elastic_mapped()     : 0; },
+                [this]() -> size_t { return elastic_kv ? elastic_kv->elastic_live_bytes() : 0; }, nullptr });
+        }
+    }
+
+    if (moe_cache) {
+        // fork (ELASTICMEM): register MoE cache borrowers on every GPU holding cache memory; each entry reports that
+        // device's bytes from memory_breakdown(), while give_back acts on the whole cache (per-device shrink is a later turn).
+        std::vector<ggml_backend_dev_t> moe_devs;
+        for (const auto & [buft, sz] : moe_cache->memory_breakdown()) {
+            if (sz == 0 || ggml_backend_buft_is_host(buft)) { continue; }
+            ggml_backend_dev_t d = ggml_backend_buft_get_device(buft);
+            if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                    std::find(moe_devs.begin(), moe_devs.end(), d) == moe_devs.end()) {
+                moe_devs.push_back(d);
+            }
+        }
+        if (moe_devs.empty()) {
+            if (ggml_backend_dev_t d = elastic_first_gpu_dev(backend_ptrs, backend_tsplit_sampler)) { moe_devs.push_back(d); }
+        }
+        auto zero = []() -> size_t { return 0; };
+        for (ggml_backend_dev_t moe_dev : moe_devs) {
+            vram_ledger->add_entry({ "ploan", moe_dev, LLAMA_VRAM_BORROWER, LLAMA_VRAM_PRIO_PLOAN,
+                [this, moe_dev]() -> size_t { return moe_cache && moe_cache->partial() ? moe_dev_share(moe_cache.get(), moe_dev, moe_cache->kept_bytes()) : 0; }, zero,
+                [this](size_t) -> size_t {
+                    if (!moe_cache || !moe_cache->partial()) { return 0; }
+                    const size_t kept = moe_cache->kept_bytes();
+                    ink_ploan_give_back("KV records need them");
+                    return kept;
+                } });
+            vram_ledger->add_entry({ "kvtail", moe_dev, LLAMA_VRAM_BORROWER, LLAMA_VRAM_PRIO_KVTAIL,
+                [this, moe_dev]() -> size_t { return moe_cache && !moe_cache->suspended() ? moe_dev_share(moe_cache.get(), moe_dev, moe_cache->kvtail_droppable()) : 0; }, zero,
+                [this](size_t need) -> size_t { return elastic_kv_give_back_kvtail(need); } });
+            vram_ledger->add_entry({ "cache_loan", moe_dev, LLAMA_VRAM_BORROWER, LLAMA_VRAM_PRIO_CACHELOAN,
+                [this, moe_dev]() -> size_t {
+                    if (!moe_cache || !ink_loan || moe_cache->suspended()) { return 0; }
+                    const size_t sz = moe_cache->size(), above = sz > ink_loan_boot ? sz - ink_loan_boot : 0;
+                    const size_t tail = moe_cache->kvtail_droppable();
+                    return moe_dev_share(moe_cache.get(), moe_dev, above > tail ? above - tail : 0);
+                }, zero,
+                [this, moe_dev](size_t need) -> size_t { return elastic_kv_give_back_cache_loan(need, moe_dev); } });
+            vram_ledger->add_entry({ "moe_evict", moe_dev, LLAMA_VRAM_BORROWER, LLAMA_VRAM_PRIO_MOE_EVICT,
+                [this, moe_dev]() -> size_t {
+                    if (!moe_cache || moe_cache->suspended() || !ink_loan || !ink_stream) { return 0; }
+                    return moe_dev_share(moe_cache.get(), moe_dev, std::min(moe_cache->size(), ink_loan_boot));
+                }, zero,
+                [this, moe_dev](size_t need) -> size_t {
+                    if (!moe_cache || moe_cache->suspended() || !ink_loan || !ink_stream) { return 0; }
+                    const size_t free0 = llama_vram_ledger::dev_free(moe_dev), size0 = moe_cache->size();
+                    elastic_kv_evict(need > SIZE_MAX - free0 ? SIZE_MAX : free0 + need, moe_dev);
+                    const size_t free1 = llama_vram_ledger::dev_free(moe_dev);
+                    const size_t size1 = moe_cache->suspended() ? 0 : moe_cache->size();
+                    return std::max(size0 > size1 ? size0 - size1 : size_t(0), free1 > free0 ? free1 - free0 : size_t(0));
+                } });
+        }
+    }
+
+    vram_ledger->log_summary("boot", GGML_LOG_LEVEL_INFO);
+}
+
+void llama_context::vram_ledger_attach_peer(llama_context * target) {
+    if (target == nullptr || !target->vram_ledger) { return; }
+    if (dloan_kv != nullptr) {
+        if (ggml_backend_dev_t ddev = dloan_kv->dwin_device()) {
+            auto floor_fn = [this]() -> size_t {
+                return dloan_kv ? (size_t) dloan_kv->dwin_cells_floor() * dloan_kv->swa_cell_bytes() : 0;
+            };
+            vram_peer_entries.push_back(target->vram_ledger->add_entry({
+                "draft_kv_floor", ddev, LLAMA_VRAM_KV_OWNER, 0, floor_fn, floor_fn, nullptr }));
+            vram_peer_entries.push_back(target->vram_ledger->add_entry({
+                "dloan", ddev, LLAMA_VRAM_BORROWER, LLAMA_VRAM_PRIO_DLOAN,
+                [this]() -> size_t { return dloan_kv ? (size_t) dloan_kv->get_size() * dloan_kv->swa_cell_bytes() : 0; },
+                floor_fn,
+                [this](size_t need) -> size_t {
+                    return dloan_kv ? dloan_give_back(need + (size_t(64) << 20), "KV records need the memory") : 0;
+                } }));
+        }
+    }
+    const char * sp_env = getenv("LLAMA_SHARED_POOL");
+    const bool shared_pool = sp_env == nullptr || sp_env[0] != '0';
+    auto can_trim = [this, target]() -> bool {
+        return !mtp_pipe.pending && !target->mtp_pipe.pending;
+    };
+    for (ggml_backend_t be : backend_ptrs) {
+        if (be == backend_tsplit_sampler) { continue; }
+        ggml_backend_dev_t dev = ggml_backend_get_device(be);
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+        vram_add_cuda_transient(*target->vram_ledger, be, dev,
+                shared_pool ? nullptr : "draft_cuda_pool", "draft_cuda_graph",
+                can_trim, nullptr, &vram_peer_entries);
+    }
+}
+
+void llama_context::vram_ledger_detach_peer() {
+    if (compute_peer != nullptr && compute_peer->vram_ledger) {
+        for (uint64_t id : vram_peer_entries) {
+            compute_peer->vram_ledger->remove_entry(id);
+        }
+    }
+    vram_peer_entries.clear();
 }
 
 // the prompt compute buffer grown past its boot rows on VRAM the KV lent (dynamic ub ladder) gives it back: halve the rows
 // down to the boot reserve until `bytes` additional bytes are free. False if the rows are at the boot reserve already.
-bool llama_context::elastic_kv_shrink_compute(size_t bytes) {
+bool llama_context::elastic_kv_shrink_compute(size_t bytes, ggml_backend_dev_t dev) {
     if (!dynamic_ubatch || elastic_boot_rows == 0 || sched_reserve_tokens <= elastic_boot_rows) {
         return false;
     }
+    if (dev == nullptr) {
+        dev = elastic_kv ? elastic_kv->elastic_device() : elastic_first_gpu_dev(backend_ptrs, backend_tsplit_sampler);
+    }
     const int64_t  t0   = ggml_time_us();
     const uint32_t rows0 = sched_reserve_tokens;
-    const size_t   want_free = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler) + bytes;
+    const size_t   want_free = llama_vram_ledger::dev_free(dev) + bytes;
     synchronize();
     for (ggml_backend_t backend : backend_ptrs) {
-        auto dev = ggml_backend_get_device(backend);
-        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        auto bdev = ggml_backend_get_device(backend);
+        if (!bdev || ggml_backend_dev_type(bdev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
             continue;
         }
         using trim_fn  = size_t (*)(ggml_backend_t);
         using reset_fn = bool (*)(ggml_backend_t);
-        auto reg   = ggml_backend_dev_backend_reg(dev);
+        auto reg   = ggml_backend_dev_backend_reg(bdev);
         auto trim  = (trim_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
         auto reset = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
         if (reset && !reset(backend)) {
@@ -187,7 +853,7 @@ bool llama_context::elastic_kv_shrink_compute(size_t bytes) {
         res.reset();
     }
     gf_res_prev_active = nullptr;
-    while (sched_reserve_tokens > elastic_boot_rows && elastic_gpu_free(backend_ptrs, backend_tsplit_sampler) < want_free) {
+    while (sched_reserve_tokens > elastic_boot_rows && llama_vram_ledger::dev_free(dev) < want_free) {
         const uint32_t rows = std::max(elastic_boot_rows, sched_reserve_tokens/2);
         sched_reserve_tokens = rows;
         dynamic_ubatch_rows  = rows;
@@ -201,39 +867,56 @@ bool llama_context::elastic_kv_shrink_compute(size_t bytes) {
     return true;
 }
 
-// fork (ELASTICON): a page map must not fail a request while expert-cache VRAM could still be freed. Another process (a
-// desktop, a browser) may take VRAM while KV pages are lent, so the loan alone may not cover the KV any more: the cache
-// then shrinks below its boot size, down to no banks at all (decode runs its experts on the host, as after a refill that
-// did not fit; the next refill sizes it again from the free VRAM). Only when that frees too little does the map fail.
-bool llama_context::elastic_kv_make_room(size_t bytes) {
-    const size_t want_free = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler) + bytes;
-    const bool   ok        = elastic_kv_make_room_loan(bytes);
-    if (elastic_gpu_free(backend_ptrs, backend_tsplit_sampler) >= want_free) {
-        return ok;
+// fork (ELASTICON / ELASTICMEM): thin wrapper over the per-device VRAM ledger (give-backs plus MoE eviction;
+// DESIGN 7.11 TRANSIENT trim enabled only for the paged MU elastic pool).
+bool llama_context::elastic_kv_make_room(ggml_backend_dev_t dev, size_t bytes) {
+    if (!vram_ledger) {
+        return false;
     }
-    return elastic_kv_evict(want_free) || ok;
+    if (dev == nullptr) {
+        dev = elastic_kv ? elastic_kv->elastic_device()
+                         : elastic_first_gpu_dev(backend_ptrs, backend_tsplit_sampler);
+    }
+    const bool paged_mu = elastic_kv != nullptr && elastic_kv->elastic_paged();
+    return vram_ledger->make_room(dev, bytes, "elastic_kv", LLAMA_VRAM_PRIO_ALL, paged_mu);
 }
 
-bool llama_context::elastic_kv_evict(size_t want_free) {
+// fork (ELASTICMEM): prepare()-safe give-back chain capped strictly below PRIO_COMPUTE_ROWS so compute rows
+// never shrink after turn_ubatch and sched_reserve() have already split the batch.
+bool llama_context::elastic_kv_make_room_prepare(ggml_backend_dev_t dev, size_t bytes) {
+    if (!vram_ledger) {
+        return false;
+    }
+    if (dev == nullptr) {
+        dev = elastic_kv ? elastic_kv->elastic_device()
+                         : elastic_first_gpu_dev(backend_ptrs, backend_tsplit_sampler);
+    }
+    return vram_ledger->make_room(dev, bytes, "elastic_kv_prepare", LLAMA_VRAM_PRIO_COMPUTE_ROWS - 1, false);
+}
+
+bool llama_context::elastic_kv_evict(size_t want_free, ggml_backend_dev_t dev) {
     // only with the cache loan and the prompt streamer: their refill sizes the cache again (each prompt, and every 64 decode
     // calls while it is suspended); without them an evicted cache would stay small or off for the rest of the process
     if (!moe_cache || moe_cache->suspended() || !ink_loan || !ink_stream) {
         return false;
     }
+    if (dev == nullptr) {
+        dev = elastic_kv ? elastic_kv->elastic_device() : elastic_first_gpu_dev(backend_ptrs, backend_tsplit_sampler);
+    }
     const int64_t t0   = ggml_time_us();
-    const size_t free0 = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler);
+    const size_t free0 = llama_vram_ledger::dev_free(dev);
     if (free0 >= want_free) {
         return true;
     }
     synchronize(); // no graph in flight reads a bank that goes
     for (ggml_backend_t backend : backend_ptrs) {
-        auto dev = ggml_backend_get_device(backend);
-        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        auto bdev = ggml_backend_get_device(backend);
+        if (!bdev || ggml_backend_dev_type(bdev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
             continue;
         }
         using trim_fn  = size_t (*)(ggml_backend_t);
         using reset_fn = bool (*)(ggml_backend_t);
-        auto reg   = ggml_backend_dev_backend_reg(dev);
+        auto reg   = ggml_backend_dev_backend_reg(bdev);
         auto trim  = (trim_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
         auto reset = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
         if (reset && !reset(backend)) {
@@ -249,16 +932,13 @@ bool llama_context::elastic_kv_evict(size_t want_free) {
     gf_res_prev_active = nullptr;
     const size_t size0 = moe_cache->size();
     const size_t slack = size_t(32) << 20; // page rounding of the pools
-    const size_t free1 = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler); // after the pool trim
+    const size_t free1 = llama_vram_ledger::dev_free(dev); // after the pool trim
     if (free1 >= want_free) {
         return true; // the pool trim was enough: the cache stays
     }
     // + the KV margin (LLAMA_ELASTIC_KV_MARGIN_MIB, default 128): the map and the CUDA pool regrowth after the trim need room
     // past the bare shortfall, or a hog that keeps growing ends in a pool OOM abort instead of a smaller cache
-    static const size_t evict_margin = [] {
-        const char * e = getenv("LLAMA_ELASTIC_KV_MARGIN_MIB");
-        return (size_t) std::max(32l, e && e[0] ? strtol(e, nullptr, 10) : 128l) << 20;
-    }();
+    const size_t evict_margin = llama_vram_ledger::keep_margin_bytes();
     const size_t short_b = free1 < want_free ? want_free - free1 + evict_margin : 0;
     moe_cache->suspend();
     // the smallest cut that covers the shortfall; resize() refuses a size under the cache's floor (one expert set per bank):
@@ -282,59 +962,48 @@ bool llama_context::elastic_kv_evict(size_t want_free) {
     // no ink_swa_set(false) here: under LLAMA_INK_SWA_GROW=1 that grows the window cache back to its boot cells, i.e. takes
     // VRAM while the KV is short; the window stays at its decode size until the next refill decides
     sched_need_reserve = true;
-    const size_t free2 = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler);
+    const size_t free2 = llama_vram_ledger::dev_free(dev);
     LLAMA_LOG_WARN("%s: [ELASTICKV] EVICT: MoE cache %.0f -> %.0f MiB%s (boot size %.0f MiB) for %.0f MiB the KV records lack; free %.0f -> %.0f MiB (%.1f ms)\n",
             __func__, size0/1048576.0, ok ? moe_cache->size()/1048576.0 : 0.0, ok ? "" : " (suspended: decode experts on the host until a refill fits)",
             ink_loan_boot/1048576.0, short_b/1048576.0, free0/1048576.0, free2/1048576.0, (ggml_time_us() - t0)/1000.0);
     return free2 >= want_free;
 }
 
-bool llama_context::elastic_kv_make_room_loan(size_t bytes) {
-    // the free VRAM the KV needs, measured before any give-back below (the PLOAN / KVTAIL steps shrink `bytes`)
-    const size_t want_free = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler) + bytes;
-    if (moe_cache && moe_cache->partial()) {
-        // fork (PLOAN): the kept bank pages go first; when they cover it nothing else shrinks (as with the whole cache lent)
-        const size_t kept = moe_cache->kept_bytes();
-        ink_ploan_give_back("KV records need them");
-        if (kept >= bytes) {
-            return true;
-        }
-        bytes -= kept;
-    }
+size_t llama_context::elastic_kv_give_back_kvtail(size_t bytes) {
     // fork (ING-S1, LLAMA_MOE_KVTAIL=1; llama-moe-kvtail.h): the cache's tail slots go first, slot by slot: their experts
     // fall back to the host copies and their pages are unmapped before the KV maps its own. No bank rebuild, no upload
     // of the experts that stay, the graphs stay. Nothing droppable (flag unset, not armed, suspended): the paths below.
-    if (moe_cache && !moe_cache->suspended() && moe_cache->kvtail_droppable() > 0) {
-        const int64_t t0    = ggml_time_us();
-        const size_t  size0 = moe_cache->size();
-        synchronize(); // no graph in flight reads a slot that goes
-        const size_t got = moe_cache->kvtail_drop(bytes + (size_t(8) << 20));
-        ink_loan_grown = moe_cache->size() > ink_loan_boot;
-        if (!ink_loan_grown) {
-            ink_loan_regrown = false; // fork (ING-S1c rev5): a REGROW loan given back to the floor here is not regrown any more
-        }
-        LLAMA_LOG_WARN("%s: [KVTAIL] MoE cache %.0f -> %.0f MiB: %.0f MiB of tail slots for %.0f MiB of KV records (%.1f ms)\n", __func__,
-                size0/1048576.0, moe_cache->size()/1048576.0, got/1048576.0, bytes/1048576.0, (ggml_time_us() - t0)/1000.0);
-        if (got >= bytes) {
-            return true;
-        }
-        bytes -= got;
+    if (!moe_cache || moe_cache->suspended() || moe_cache->kvtail_droppable() == 0) {
+        return 0;
     }
+    const int64_t t0    = ggml_time_us();
+    const size_t  size0 = moe_cache->size();
+    synchronize(); // no graph in flight reads a slot that goes
+    const size_t got = moe_cache->kvtail_drop(bytes + (size_t(8) << 20));
+    ink_loan_grown = moe_cache->size() > ink_loan_boot;
+    if (!ink_loan_grown) {
+        ink_loan_regrown = false; // fork (ING-S1c rev5): a REGROW loan given back to the floor here is not regrown any more
+    }
+    LLAMA_LOG_WARN("%s: [KVTAIL] MoE cache %.0f -> %.0f MiB: %.0f MiB of tail slots for %.0f MiB of KV records (%.1f ms)\n", __func__,
+            size0/1048576.0, moe_cache->size()/1048576.0, got/1048576.0, bytes/1048576.0, (ggml_time_us() - t0)/1000.0);
+    return got;
+}
+
+size_t llama_context::elastic_kv_give_back_cache_loan(size_t bytes, ggml_backend_dev_t dev) {
     if (!moe_cache || !ink_loan || moe_cache->suspended() || moe_cache->size() <= ink_loan_boot) {
-        // the boot sizes were fitted with every KV page mapped: only the cache loan or the compute rows grown on the
-        // lent pages can be given back
-        return elastic_kv_shrink_compute(bytes + (size_t(64) << 20));
+        return 0;
     }
-    const int64_t t0 = ggml_time_us();
+    const int64_t t0    = ggml_time_us();
+    const size_t  free0 = llama_vram_ledger::dev_free(dev);
     synchronize();
     for (ggml_backend_t backend : backend_ptrs) {
-        auto dev = ggml_backend_get_device(backend);
-        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        auto bdev = ggml_backend_get_device(backend);
+        if (!bdev || ggml_backend_dev_type(bdev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
             continue;
         }
         using trim_fn  = size_t (*)(ggml_backend_t);
         using reset_fn = bool (*)(ggml_backend_t);
-        auto reg   = ggml_backend_dev_backend_reg(dev);
+        auto reg   = ggml_backend_dev_backend_reg(bdev);
         auto trim  = (trim_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
         auto reset = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
         if (reset && reset(backend) && trim) {
@@ -361,16 +1030,147 @@ bool llama_context::elastic_kv_make_room_loan(size_t bytes) {
     sched_need_reserve = true;
     LLAMA_LOG_WARN("%s: [ELASTICKV] MoE cache %.0f -> %.0f MiB for %.0f MiB of KV records (%.1f ms)%s\n", __func__,
             size0/1048576.0, moe_cache->size()/1048576.0, bytes/1048576.0, (ggml_time_us() - t0)/1000.0, ok ? "" : ", refill failed");
-    const size_t free1 = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler);
-    if (free1 < want_free) {
-        elastic_kv_shrink_compute(want_free - free1 + (size_t(64) << 20));
+    const size_t size1  = moe_cache->suspended() ? 0 : moe_cache->size();
+    const size_t free1  = llama_vram_ledger::dev_free(dev);
+    const size_t d_size = size0 > size1 ? size0 - size1 : 0;
+    const size_t d_free = free1 > free0 ? free1 - free0 : 0;
+    return std::max(d_size, d_free);
+}
+
+// fork (ELASTICMEM): thin wrapper over the per-device VRAM ledger (give-backs only, no MoE eviction or TRANSIENT trim).
+bool llama_context::elastic_kv_make_room_loan(ggml_backend_dev_t dev, size_t bytes) {
+    if (!vram_ledger) {
+        return false;
     }
-    return ok;
+    if (dev == nullptr) {
+        dev = elastic_kv ? elastic_kv->elastic_device()
+                         : elastic_first_gpu_dev(backend_ptrs, backend_tsplit_sampler);
+    }
+    return vram_ledger->make_room(dev, bytes, "elastic_kv_loan", LLAMA_VRAM_PRIO_LOAN_MAX, false);
 }
 
 bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
     llama_kv_cache * kv = elastic_kv;
     if (kv == nullptr || !kv->elastic_on()) {
+        return true;
+    }
+    ggml_backend_dev_t dev = kv->elastic_device();
+    // fork (ELASTICMEM): test-only hook (default off, read once): LLAMA_VRAM_TEST_ASK=first|second, LLAMA_VRAM_TEST_EVERY=N
+    static const int vram_test_mode = [] {
+        const char * e = getenv("LLAMA_VRAM_TEST_ASK");
+        return (e && strcmp(e, "first") == 0) ? 1 : (e && strcmp(e, "second") == 0) ? 2 : 0;
+    }();
+    static const uint64_t vram_test_every = [] {
+        const char * e = getenv("LLAMA_VRAM_TEST_EVERY");
+        return (uint64_t) std::max(1l, e && e[0] ? strtol(e, nullptr, 10) : 64l);
+    }();
+    if (vram_test_mode != 0 && vram_ledger && dev != nullptr && ++vram_test_calls % vram_test_every == 0) {
+        const auto cands = vram_ledger->reclaimable_borrowers(dev, LLAMA_VRAM_PRIO_LOAN_MAX);
+        size_t ask = 0;
+        std::string plan;
+        if (vram_test_mode == 1 && !cands.empty() && cands[0].reclaimable > (size_t(96) << 20)) {
+            ask = cands[0].reclaimable - (size_t(32) << 20);
+            plan = cands[0].name;
+        } else if (vram_test_mode == 2 && cands.size() >= 2 && cands[1].reclaimable >= (size_t(128) << 20)) {
+            ask = cands[0].reclaimable + (size_t(64) << 20);
+            plan = cands[0].name + "," + cands[1].name;
+        }
+        if (ask > 0) {
+            LLAMA_LOG_WARN("%s: [VRAM] TEST ask=%s %.1f MiB plan=%s\n",
+                    __func__, vram_test_mode == 1 ? "first" : "second", ask / 1048576.0, plan.c_str());
+            vram_ledger->make_room(dev, ask, "test", LLAMA_VRAM_PRIO_LOAN_MAX);
+        }
+    }
+    if (kv->elastic_paged()) {
+        // fork (ELASTICMEM): shared record pool of several slots. Run the full give-back chain here before
+        // turn_ubatch is fixed; when already capped, decide and ask only for min_g (the batch's real need)
+        // and skip the chain when min_g <= have so borrowers are not drained for a rounded look-ahead.
+        kv->elastic_reset_call_failed();
+        const uint32_t n_tok = (uint32_t) batch.tokens.size();
+        uint32_t want = kv->elastic_paged_want(n_tok);
+        const uint32_t have = kv->elastic_groups();
+        if (want > have) {
+            const bool was_capped = kv->elastic_is_map_capped();
+            const uint32_t min_g0 = std::min(want, kv->elastic_paged_min_groups(n_tok));
+            uint32_t target = was_capped ? min_g0 : want;
+            bool run_chain = false;
+            std::vector<llama_kv_cache::elastic_dev_need> needs;
+            if (!was_capped) {
+                needs = kv->elastic_need_per_device(target);
+                run_chain = true;
+            } else if (min_g0 > have) {
+                needs = kv->elastic_need_per_device(target);
+                run_chain = kv->elastic_can_map_groups(target) ||
+                        (dynamic_ubatch && elastic_boot_rows > 0 && sched_reserve_tokens > elastic_boot_rows);
+                if (!run_chain && vram_ledger) {
+                    for (const auto & dn : needs) {
+                        if (!vram_ledger->reclaimable_borrowers(dn.dev, LLAMA_VRAM_PRIO_ALL).empty()) {
+                            run_chain = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            auto keep_fn = [kv](ggml_backend_dev_t d) { return kv->elastic_keep_line(d); };
+            auto refresh_target = [&]() -> uint32_t {
+                want = kv->elastic_paged_want(n_tok);
+                return was_capped ? std::min(want, kv->elastic_paged_min_groups(n_tok)) : want;
+            };
+            bool mapped = false;
+            if (run_chain) {
+                // fork (ELASTICMEM): per-device margin request against keep line (no-evict give-backs, no TRANSIENT trim)
+                elastic_cover_devices_keep(needs, keep_fn,
+                        [this](ggml_backend_dev_t d, size_t b) { elastic_kv_make_room_loan(d, b); },
+                        [](size_t) { return size_t(0); });
+                target = refresh_target();
+                if (target <= kv->elastic_groups()) {
+                    if (want > kv->elastic_groups()) { kv->elastic_set_map_failed(want); }
+                    return true;
+                }
+                mapped = kv->elastic_fit_groups(target, false);
+                if (!mapped) {
+                    // shortfall only (full chain + 7.11 TRANSIENT trim), recompute target, and retry
+                    needs = kv->elastic_need_per_device(target);
+                    elastic_cover_devices_keep(needs, keep_fn,
+                            [this](ggml_backend_dev_t d, size_t b) { elastic_kv_make_room(d, b); },
+                            [](size_t need_i) { return need_i; });
+                    target = refresh_target();
+                    if (target <= kv->elastic_groups()) {
+                        if (want > kv->elastic_groups()) { kv->elastic_set_map_failed(want); }
+                        return true;
+                    }
+                    mapped = kv->elastic_fit_groups(target, false);
+                }
+            }
+            if (!mapped) {
+                const uint32_t min_g = std::min(want, kv->elastic_paged_min_groups(n_tok));
+                const uint32_t cur_g = kv->elastic_groups();
+                if (!was_capped && min_g > cur_g && min_g < want && kv->elastic_fit_groups(min_g, false)) {
+                    // mapped min_g but want failed: stay capped for want so dloan_tick does not grow into the remaining sliver
+                    kv->elastic_set_map_failed(want);
+                    LLAMA_LOG_INFO("%s: [ELASTICKV-MU] KV records mapped: %u -> %u groups/head (%.0f MiB, capped below %u)\n",
+                            __func__, have, kv->elastic_groups(), kv->elastic_mapped()/1048576.0, want);
+                    return true;
+                }
+                kv->elastic_set_map_failed(min_g > cur_g ? min_g : want);
+                return true;
+            }
+            if (target < want) {
+                // fork (ELASTICMEM): mapped min_g while capped; stay capped below want so dloan_tick stays paused
+                kv->elastic_set_map_failed(want);
+                LLAMA_LOG_INFO("%s: [ELASTICKV-MU] KV records mapped: %u -> %u groups/head (%.0f MiB, capped below %u)\n",
+                        __func__, have, kv->elastic_groups(), kv->elastic_mapped()/1048576.0, want);
+                return true;
+            }
+            LLAMA_LOG_INFO("%s: [ELASTICKV-MU] KV records mapped: %u -> %u groups/head (%.0f MiB)\n", __func__, have,
+                    kv->elastic_groups(), kv->elastic_mapped()/1048576.0);
+        } else if (have >= want + kv->elastic_step_groups()) {
+            const size_t before = kv->elastic_mapped();
+            if (kv->elastic_fit_groups(want, true)) {
+                LLAMA_LOG_INFO("%s: [ELASTICKV-MU] KV records: %u -> %u groups/head mapped (%.0f -> %.0f MiB, the rest is lent)\n",
+                        __func__, have, want, before/1048576.0, kv->elastic_mapped()/1048576.0);
+            }
+        }
         return true;
     }
     // positions this call can reach: the end of the longest sequence or any token in the batch
@@ -399,23 +1199,23 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
             LLAMA_LOG_WARN("%s: [KVTAIL] TEST-FLOOR: MoE cache %.0f -> %.0f MiB, tail given back to the floor (emulation, LLAMA_MOE_KVTAIL_TEST_FLOOR=1)\n",
                     __func__, size0/1048576.0, moe_cache->size()/1048576.0);
         }
-        static const size_t margin = [] {
-            const char * e = getenv("LLAMA_ELASTIC_KV_MARGIN_MIB");
-            return (size_t) std::max(32l, e && e[0] ? strtol(e, nullptr, 10) : 128l) << 20;
-        }();
-        const size_t need = kv->elastic_bytes(want - have) + (size_t(64) << 20); // + page rounding
-        const size_t free = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler);
-        // fork (SMALLFIT): LLAMA_SMALLFIT=1 keeps the fit line's margin + guard free here too (0 when off: the same margin)
-        const size_t room = llama_smallfit_elastic_room(need, free, std::max(margin, llama_smallfit_elastic_keep(llama_smallfit_get())));
-        if (room > 0) {
-            elastic_kv_make_room_loan(room); // the margin: give-backs only (ELASTICON: no eviction below the boot size for it)
-        }
+        // fork (SMALLFIT / ELASTICMEM): per-device margin keep (LLAMA_SMALLFIT=1 keeps line margin + guard; 0 when off)
+        const size_t margin = std::max(llama_vram_ledger::keep_margin_bytes(),
+                llama_smallfit_elastic_keep(llama_smallfit_get()));
+        const auto   needs  = kv->elastic_need_per_device(want);
+        // the margin: give-backs only (ELASTICON: no eviction below the boot size for it)
+        elastic_cover_devices(needs, margin,
+                [this](ggml_backend_dev_t d, size_t b) { elastic_kv_make_room_loan(d, b); },
+                [](size_t) { return size_t(0); });
         // ELASTICON rev2: ask for the shortfall only (want_free = free + shortfall), and retry the map whatever make_room says
-        if (!kv->elastic_fit(n_pos, false)) {
-            const size_t free_m = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler);
-            elastic_kv_make_room(need > free_m ? need - free_m : (size_t(64) << 20));
+        bool mapped = kv->elastic_fit(n_pos, false);
+        if (!mapped) {
+            elastic_cover_devices(needs, 0,
+                    [this](ggml_backend_dev_t d, size_t b) { elastic_kv_make_room(d, b); },
+                    [](size_t) { return size_t(64) << 20; });
+            mapped = kv->elastic_fit(n_pos, false);
         }
-        if (!kv->elastic_fit(n_pos, false)) {
+        if (!mapped) {
             LLAMA_LOG_ERROR("%s: [ELASTICKV] no VRAM to map the KV records for %u positions\n", __func__, n_pos);
             return false;
         }
@@ -435,11 +1235,10 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
         // back here instead of waiting for the next refill; a take-again past the boot size marks the loan grown again
         static const bool regrow = [] { const char * e = getenv("LLAMA_MOE_KVTAIL_REGROW"); return e && atoi(e) == 1; }();
         if (moe_cache && (ink_loan_grown || (regrow && ink_loan)) && !moe_cache->suspended() && moe_cache->kvtail_retired() > 0) {
-            const char * e = getenv("LLAMA_ELASTIC_KV_MARGIN_MIB");
-            const size_t keep = ((size_t) std::max(32l, e && e[0] ? strtol(e, nullptr, 10) : 128l) << 20) + (size_t(64) << 20);
-            const size_t free = elastic_gpu_free(backend_ptrs, backend_tsplit_sampler);
+            const size_t keep  = llama_vram_ledger::keep_margin_bytes() + (size_t(64) << 20);
+            const size_t free  = llama_vram_ledger::dev_free(dev);
             const size_t size0 = moe_cache->size();
-            const size_t got = free > keep ? moe_cache->kvtail_grow(free - keep) : 0;
+            const size_t got   = free > keep ? moe_cache->kvtail_grow(free - keep) : 0;
             if (got > 0) {
                 LLAMA_LOG_WARN("%s: [KVTAIL] MoE cache %.0f -> %.0f MiB: tail slots mapped again, empty (%.0f MiB free before)\n", __func__,
                         size0/1048576.0, moe_cache->size()/1048576.0, free/1048576.0);

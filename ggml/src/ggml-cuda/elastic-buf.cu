@@ -15,7 +15,8 @@ struct ggml_cuda_elastic {
     size_t      page     = 0;
     uint8_t     value    = 0; // fill of a newly mapped page
     std::vector<uint8_t> mapped;
-    size_t      n_mapped = 0;
+    size_t      n_mapped    = 0;
+    cudaStream_t fill_stream = nullptr; // fork (ELASTICMEM): non-blocking stream for zero-filling newly mapped pages
 };
 
 // map the n unmapped pages from page i: one physical allocation per page (any page can be given back alone), then one
@@ -52,7 +53,7 @@ static bool elastic_map_run(ggml_cuda_elastic * e, size_t i, size_t n) {
         }
         return false;
     }
-    CUDA_CHECK(cudaMemset((void *) ptr, e->value, n*e->page));
+    CUDA_CHECK(cudaMemsetAsync((void *) ptr, e->value, n*e->page, e->fill_stream));
     for (size_t q = 0; q < n; ++q) {
         e->mapped[i + q] = 1;
     }
@@ -99,6 +100,11 @@ ggml_cuda_elastic * ggml_cuda_elastic_create(int device, int physical_device, si
     }
     e->mapped.assign(e->size/page, 0);
     ggml_cuda_set_device(device);
+    if (cudaStreamCreateWithFlags(&e->fill_stream, cudaStreamNonBlocking) != cudaSuccess) {
+        CU_CHECK(cuMemAddressFree(e->base, e->size));
+        delete e;
+        return nullptr;
+    }
     // fork (ING-S1): a pending first-ranges request maps only those pages (a failed map leaves none mapped)
     const bool ok = first ? ggml_cuda_elastic_set_ranges(e, t_first_off.data(), t_first_len.data(), (int) t_first_off.size()) :
                             elastic_map_run(e, 0, e->mapped.size());
@@ -106,7 +112,7 @@ ggml_cuda_elastic * ggml_cuda_elastic_create(int device, int physical_device, si
         ggml_cuda_elastic_destroy(e);
         return nullptr;
     }
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaStreamSynchronize(e->fill_stream));
     *base = (void *) e->base;
     return e;
 }
@@ -116,11 +122,16 @@ void ggml_cuda_elastic_destroy(ggml_cuda_elastic * e) {
         return;
     }
     ggml_cuda_set_device(e->device);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    if (e->n_mapped > 0) {
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
     for (size_t i = 0; i < e->mapped.size(); ++i) {
         if (e->mapped[i]) {
             elastic_unmap_page(e, i);
         }
+    }
+    if (e->fill_stream != nullptr) {
+        CUDA_CHECK(cudaStreamDestroy(e->fill_stream));
     }
     CU_CHECK(cuMemAddressFree(e->base, e->size));
     delete e;
@@ -145,7 +156,8 @@ void ggml_cuda_elastic_clear(ggml_cuda_elastic * e, uint8_t value) {
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
-bool ggml_cuda_elastic_set_ranges(ggml_cuda_elastic * e, const size_t * off, const size_t * len, int n) {
+bool ggml_cuda_elastic_set_ranges(ggml_cuda_elastic * e, const size_t * off, const size_t * len, int n,
+        void (*sync_fn)(void *), void * sync_user) {
     const size_t n_pages = e->mapped.size();
     std::vector<uint8_t> want(n_pages, 0);
     for (int i = 0; i < n; ++i) {
@@ -159,7 +171,8 @@ bool ggml_cuda_elastic_set_ranges(ggml_cuda_elastic * e, const size_t * off, con
         }
     }
     ggml_cuda_set_device(e->device);
-    // the pages a kernel in flight may still read go only after the device is idle
+    // fork (ELASTICMEM): sync owning streams (via sync_fn) before unmapping existing pages; newly mapped pages are
+    // filled on non-blocking fill_stream and never need a full device sync.
     bool sync = false;
     std::vector<std::pair<size_t, size_t>> added; // runs of newly mapped pages
     for (size_t p = 0; p < n_pages;) {
@@ -172,10 +185,10 @@ bool ggml_cuda_elastic_set_ranges(ggml_cuda_elastic * e, const size_t * off, con
             n++;
         }
         if (!elastic_map_run(e, p, n)) {
-            // undo: back to the old set
+            // undo: only fill_stream touched these newly mapped pages
             for (const auto & r : added) {
                 if (!sync) {
-                    CUDA_CHECK(cudaDeviceSynchronize());
+                    CUDA_CHECK(cudaStreamSynchronize(e->fill_stream));
                     sync = true;
                 }
                 for (size_t q = r.first; q < r.first + r.second; ++q) {
@@ -191,15 +204,16 @@ bool ggml_cuda_elastic_set_ranges(ggml_cuda_elastic * e, const size_t * off, con
     for (size_t p = 0; p < n_pages; ++p) {
         if (!want[p] && e->mapped[p]) {
             if (!sync) {
-                CUDA_CHECK(cudaDeviceSynchronize());
+                if (sync_fn != nullptr) { sync_fn(sync_user); ggml_cuda_set_device(e->device); }
+                else { CUDA_CHECK(cudaDeviceSynchronize()); }
                 sync = true;
             }
             elastic_unmap_page(e, p);
         }
     }
     if (!added.empty()) {
-        // the fills run on the legacy stream, which the backend's non-blocking streams do not wait for
-        CUDA_CHECK(cudaDeviceSynchronize());
+        // wait only for fill_stream so the backend's non-blocking streams see the zeroed pages without a device sync
+        CUDA_CHECK(cudaStreamSynchronize(e->fill_stream));
     }
     return true;
 }
@@ -220,7 +234,7 @@ ggml_cuda_elastic * ggml_cuda_elastic_create(int, int, size_t, void **) { return
 void   ggml_cuda_elastic_first_ranges(const size_t *, const size_t *, int) {}
 void   ggml_cuda_elastic_destroy(ggml_cuda_elastic *) {}
 void   ggml_cuda_elastic_clear(ggml_cuda_elastic *, uint8_t) {}
-bool   ggml_cuda_elastic_set_ranges(ggml_cuda_elastic *, const size_t *, const size_t *, int) { return false; }
+bool   ggml_cuda_elastic_set_ranges(ggml_cuda_elastic *, const size_t *, const size_t *, int, void (*)(void *), void *) { return false; }
 size_t ggml_cuda_elastic_mapped(const ggml_cuda_elastic *) { return 0; }
 size_t ggml_cuda_elastic_page(const ggml_cuda_elastic *) { return 0; }
 
