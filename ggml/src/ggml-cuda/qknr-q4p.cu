@@ -16,6 +16,7 @@
 #include "set-rows.cuh"
 #include "set-rows-sjkvarn-rot.cuh"
 #include "turbo-quant.cuh"
+#include "turbo-wht.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -41,6 +42,7 @@ struct q4p_qknr_nr_desc {
     const ggml_tensor * mul       = nullptr;
     const ggml_tensor * w         = nullptr;
     ggml_tensor *       rope      = nullptr;
+    ggml_tensor *       wht       = nullptr; // optional fused trailing TURBO_WHT(plain256) on Q
     bool                write_dst = true;
 };
 
@@ -77,6 +79,17 @@ int ggml_cuda_q4p_qknr_mode() {
     return mode;
 }
 
+static int q4_qknr_qwht_mode() {
+    static const int m = [] {
+        const char * e = getenv("GGML_CUDA_Q4_QKNR_QWHT");
+        if (e == nullptr || e[0] == '\0' || strcmp(e, "0") == 0 || strcmp(e, "off") == 0) {
+            return 0;
+        }
+        return strcmp(e, "2") == 0 ? 2 : 1;
+    }();
+    return m;
+}
+
 int64_t ggml_cuda_q4p_qknr_count() {
     return g_q4p_qknr_count.load(std::memory_order_relaxed);
 }
@@ -107,6 +120,7 @@ struct q4p_nr_kargs {
     int64_t        sd1;         // dst->nb[1] / 4
     int64_t        sd2;         // dst->nb[2] / 4
     float          eps;
+    bool           do_wht256;   // apply exact k_turbo_wht_f32_plain256 before storing Q row
     q4p_rope_kargs rope;
 };
 
@@ -402,6 +416,49 @@ static __device__ __forceinline__ void q4p_store_sj_kvarn256(
     }
 }
 
+// Exact 0-ULP match to k_turbo_wht_f32_plain256 (turbo-wht.cu): warp 0 loads 8 consecutive floats per lane
+// from x_s[256], runs the 3 register + 5 warp XOR butterflies, scales by 0.0625f, and stores 2 float4s.
+static __device__ __forceinline__ void q4p_store_wht256_row(float * dst_row, float val, float * x_s, int t) {
+    __syncthreads();
+    x_s[t] = val;
+    __syncthreads();
+    if (t < 32) {
+        const int lane = t;
+        float x[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            x[j] = x_s[8 * lane + j];
+        }
+#pragma unroll
+        for (int h = 1; h < 8; h <<= 1) {
+#pragma unroll
+            for (int i = 0; i < 8; i += 2 * h) {
+#pragma unroll
+                for (int j = i; j < i + h; ++j) {
+                    const float a = x[j], b = x[j + h];
+                    x[j]     = a + b;
+                    x[j + h] = a - b;
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 1; m <= 16; m <<= 1) {
+            const bool hi = (lane & m) != 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float p = __shfl_xor_sync(0xffffffffu, x[j], m);
+                x[j] = hi ? p - x[j] : x[j] + p;
+            }
+        }
+        constexpr float inv_sqrt = 0.0625f;
+        float4 a, b;
+        a.x = x[0] * inv_sqrt; a.y = x[1] * inv_sqrt; a.z = x[2] * inv_sqrt; a.w = x[3] * inv_sqrt;
+        b.x = x[4] * inv_sqrt; b.y = x[5] * inv_sqrt; b.z = x[6] * inv_sqrt; b.w = x[7] * inv_sqrt;
+        *((float4 *) dst_row + 2 * lane)     = a;
+        *((float4 *) dst_row + 2 * lane + 1) = b;
+    }
+}
+
 // Unified plain kernel: handles Q norm+rope, K norm+rope (+ optional F16/F32 cpy_k), and F16/F32 cpy_v
 // (as well as standalone norm+rope like indexer_q, K + cpy_k + cpy_v, and standalone cpy_k + cpy_v).
 // Block partition (100% block-uniform):
@@ -426,7 +483,9 @@ static __global__ void __launch_bounds__(Q4P_QKNR_THREADS, 2) k_q4p_qknr_plain(
         const int tok  = blk / q.n_heads;
         const int head = blk - tok * q.n_heads;
         const float val = q4p_norm_rope_row(q, head, tok, s_sum, x_s);
-        if (t < q.ncols) {
+        if (q.do_wht256) {
+            q4p_store_wht256_row(q.dst + (int64_t) tok * q.sd2 + (int64_t) head * q.sd1, val, x_s, t);
+        } else if (t < q.ncols) {
             q.dst[(int64_t) tok * q.sd2 + (int64_t) head * q.sd1 + t] = val;
         }
     } else if (blk < n_q + n_k) {
@@ -491,7 +550,9 @@ static __global__ void __launch_bounds__(Q4P_QKNR_THREADS, 2) k_q4p_qknr_sjkvarn
         const int tok  = blk / q.n_heads;
         const int head = blk - tok * q.n_heads;
         const float val = q4p_norm_rope_row(q, head, tok, s_sum, x_s);
-        if (t < q.ncols) {
+        if (q.do_wht256) {
+            q4p_store_wht256_row(q.dst + (int64_t) tok * q.sd2 + (int64_t) head * q.sd1, val, x_s, t);
+        } else if (t < q.ncols) {
             q.dst[(int64_t) tok * q.sd2 + (int64_t) head * q.sd1 + t] = val;
         }
     } else if (blk < n_q + n_k) {
@@ -692,12 +753,13 @@ static q4p_nr_kargs q4p_make_nr_kargs(const q4p_qknr_nr_desc & d) {
     const ggml_tensor * x    = d.rms->src[0];
     const ggml_tensor * rope = d.rope;
 
-    a.x       = (const float *) x->data;
-    a.mul     = (const float *) d.w->data;
-    a.dst     = d.write_dst ? (float *) rope->data : nullptr;
-    a.ncols   = (int32_t) x->ne[0];
-    a.n_heads = (int32_t) rope->ne[1];
-    a.n_tok   = (int32_t) rope->ne[2];
+    a.x         = (const float *) x->data;
+    a.mul       = (const float *) d.w->data;
+    a.dst       = d.wht != nullptr ? (float *) d.wht->data : (d.write_dst ? (float *) rope->data : nullptr);
+    a.do_wht256 = (d.wht != nullptr);
+    a.ncols     = (int32_t) x->ne[0];
+    a.n_heads   = (int32_t) rope->ne[1];
+    a.n_tok     = (int32_t) rope->ne[2];
 
     const bool flat_2d = (rope->ne[1] == 1 && d.rms->ne[2] == 1 && d.rms->ne[1] == rope->ne[2]);
     if (flat_2d) {
@@ -707,8 +769,13 @@ static q4p_nr_kargs q4p_make_nr_kargs(const q4p_qknr_nr_desc & d) {
         a.sx1 = (int64_t) (x->nb[1] / sizeof(float));
         a.sx2 = (int64_t) (x->nb[2] / sizeof(float));
     }
-    a.sd1 = (int64_t) (rope->nb[1] / sizeof(float));
-    a.sd2 = (int64_t) (rope->nb[2] / sizeof(float));
+    if (d.wht != nullptr) {
+        a.sd1 = 256;
+        a.sd2 = (int64_t) rope->ne[1] * 256;
+    } else {
+        a.sd1 = (int64_t) (rope->nb[1] / sizeof(float));
+        a.sd2 = (int64_t) (rope->nb[2] / sizeof(float));
+    }
 
     memcpy(&a.eps, d.rms->op_params, sizeof(float));
 
@@ -838,6 +905,13 @@ static bool q4p_qknr_launch(
     }
     CUDA_CHECK(cudaGetLastError());
 
+    if (desc.q.wht != nullptr) {
+        static std::atomic<bool> logged_qwht{false};
+        if (!logged_qwht.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[Q4_QKNR_QWHT] engaged (mode=%d, nq=%d, T=%d)\n",
+                    q4_qknr_qwht_mode(), q_a.n_heads, q_a.n_tok);
+        }
+    }
     g_q4p_qknr_count.fetch_add(1, std::memory_order_relaxed);
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
@@ -1264,6 +1338,34 @@ static bool q4p_qknr_match_at(
                 // Standalone RMS_NORM + MUL + ROPE (e.g. indexer_q, standalone Qcur or Kcur)
                 m.desc.q   = nr0;
                 m.last_idx = last0;
+                // [Q4_QKNR_QWHT] Opt-in: fuse trailing TURBO_WHT(plain256) on standalone Q (q_sj_kvarn_rot).
+                if (q4_qknr_qwht_mode() > 0 && nr0.rope->ne[0] == 256 && ggml_is_contiguous(nr0.rope) &&
+                        (nr0.rope->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        ggml_node_get_use_count(full_g, last0) == 1) {
+                    const int j_wht = q4p_qknr_next_real(cgraph, last0 + 1, is_view_or_noop);
+                    if (j_wht < cgraph->n_nodes && j_wht <= last0 + 4 && cgraph->nodes[j_wht]->op == GGML_OP_TURBO_WHT) {
+                        ggml_tensor * wht = cgraph->nodes[j_wht];
+                        int grp = 0;
+                        memcpy(&grp, wht->op_params + sizeof(int), sizeof(int));
+                        bool views_ok = (wht->src[0] != nullptr) && q4p_qknr_views_of_zero(wht->src[0], nr0.rope);
+                        for (int vj = last0 + 1; vj < j_wht && views_ok; ++vj) {
+                            const ggml_tensor * vt = cgraph->nodes[vj];
+                            if ((vt->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                                    ggml_node_get_use_count(full_g, vj) != 1 ||
+                                    !q4p_qknr_views_of_zero(vt, nr0.rope)) {
+                                views_ok = false;
+                            }
+                        }
+                        const bool ptr_ok = any_width || (((uintptr_t) wht->data & 15u) == 0u);
+                        if (views_ok && ptr_ok && (wht->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                                wht->src[1] == nullptr && grp == 256 &&
+                                wht->type == GGML_TYPE_F32 && ggml_is_contiguous(wht) &&
+                                wht->ne[0] == 256 && ggml_nelements(wht) == ggml_nelements(nr0.rope)) {
+                            m.desc.q.wht = wht;
+                            m.last_idx   = j_wht;
+                        }
+                    }
+                }
             }
         }
     } else if (op0 == GGML_OP_SET_ROWS) {
@@ -1293,7 +1395,7 @@ static bool q4p_qknr_match_at(
     // Verify no output aliases any input or another output (when pointers are allocated at eval time)
     if (!any_width) {
         const ggml_tensor * outs[4] = {
-            m.desc.q.rms != nullptr ? m.desc.q.rope : nullptr,
+            m.desc.q.rms != nullptr ? (m.desc.q.wht != nullptr ? m.desc.q.wht : m.desc.q.rope) : nullptr,
             (m.desc.k.rms != nullptr && m.desc.k.write_dst) ? m.desc.k.rope : nullptr,
             m.desc.kv_k.sr,
             m.desc.kv_v.sr,
@@ -1352,7 +1454,8 @@ int ggml_cuda_try_fuse_q4p_qknr(
         return -1;
     }
 
-    if (mode == 2) {
+    const bool run_check = (mode == 2) || (m.desc.q.wht != nullptr && q4_qknr_qwht_mode() == 2);
+    if (run_check) {
         // On-GPU 0-ULP bit-identity check: run fused kernel into real outputs, snapshot them into pool
         // scratch, run the exact unfused CUDA ops (using scratch for intermediate mul/k_rope), and trap on
         // any 1-bit difference across Qcur, Kcur, KV cache rows, and SJ-KVaRN F16 sink rows.
@@ -1361,7 +1464,8 @@ int ggml_cuda_try_fuse_q4p_qknr(
         }
         cudaStream_t stream = ctx.stream();
 
-        const size_t q_bytes = m.desc.q.rms ? ggml_nbytes(m.desc.q.rope) : 0;
+        const ggml_tensor * q_final = m.desc.q.wht != nullptr ? m.desc.q.wht : m.desc.q.rope;
+        const size_t q_bytes = m.desc.q.rms ? ggml_nbytes(q_final) : 0;
         const size_t k_bytes = (m.desc.k.rms && m.desc.k.write_dst) ? ggml_nbytes(m.desc.k.rope) : 0;
         const size_t kk_row_bytes = m.desc.kv_k.sr
             ? ggml_row_size(m.desc.kv_k.sr->type, m.desc.kv_k.sr->ne[0]) * (size_t) m.desc.kv_k.sr->src[0]->ne[1] : 0;
@@ -1380,7 +1484,7 @@ int ggml_cuda_try_fuse_q4p_qknr(
         ggml_cuda_pool_alloc<uint8_t> snap_kv_s(ctx.pool(), kv_sink_bytes);
 
         if (q_bytes > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(snap_q.get(), m.desc.q.rope->data, q_bytes, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(snap_q.get(), q_final->data, q_bytes, cudaMemcpyDeviceToDevice, stream));
         }
         if (k_bytes > 0) {
             CUDA_CHECK(cudaMemcpyAsync(snap_k.get(), m.desc.k.rope->data, k_bytes, cudaMemcpyDeviceToDevice, stream));
@@ -1392,9 +1496,10 @@ int ggml_cuda_try_fuse_q4p_qknr(
             q4p_qknr_gather_kv_rows(m.desc.kv_v.sr, snap_kv.get(), kv_sink_bytes ? snap_kv_s.get() : nullptr, stream);
         }
 
-        // Unfused reference: Q
+        // Unfused reference: Q (+ optional TURBO_WHT)
         if (m.desc.q.rms != nullptr) {
             ggml_cuda_pool_alloc<uint8_t> tmp_mul_b(ctx.pool(), ggml_nbytes(m.desc.q.mul));
+            ggml_cuda_pool_alloc<uint8_t> tmp_qr_b(ctx.pool(), m.desc.q.wht != nullptr ? ggml_nbytes(m.desc.q.rope) : 0);
             ggml_tensor tmp_rms = *m.desc.q.rms;
             ggml_tensor tmp_mul = *m.desc.q.mul;
             if (tmp_mul.src[0] == m.desc.q.rms) { tmp_mul.src[0] = &tmp_rms; }
@@ -1408,7 +1513,19 @@ int ggml_cuda_try_fuse_q4p_qknr(
             tmp_rsrc.view_offs = 0;
             ggml_tensor tmp_rope = *m.desc.q.rope;
             tmp_rope.src[0] = &tmp_rsrc;
+            if (m.desc.q.wht != nullptr) {
+                tmp_rope.data = tmp_qr_b.get();
+            }
             ggml_cuda_op_rope(ctx, &tmp_rope);
+            if (m.desc.q.wht != nullptr) {
+                ggml_tensor tmp_wsrc = *m.desc.q.wht->src[0];
+                tmp_wsrc.data      = tmp_qr_b.get();
+                tmp_wsrc.view_src  = nullptr;
+                tmp_wsrc.view_offs = 0;
+                ggml_tensor tmp_wht = *m.desc.q.wht;
+                tmp_wht.src[0] = &tmp_wsrc;
+                ggml_cuda_turbo_wht(ctx, &tmp_wht);
+            }
         }
 
         // Unfused reference: K (+ cpy_k)
@@ -1453,7 +1570,7 @@ int ggml_cuda_try_fuse_q4p_qknr(
 
         // Bit-compare every output on GPU
         if (q_bytes > 0) {
-            q4p_qknr_bitcheck_u8(snap_q.get(), m.desc.q.rope->data, q_bytes, stream);
+            q4p_qknr_bitcheck_u8(snap_q.get(), q_final->data, q_bytes, stream);
         }
         if (k_bytes > 0) {
             q4p_qknr_bitcheck_u8(snap_k.get(), m.desc.k.rope->data, k_bytes, stream);
@@ -1507,7 +1624,7 @@ void ggml_cuda_q4p_qknr_add_alloc_deps(
             keep(m.desc.q.w);
             keep(m.desc.q.rope->src[1]);
             keep(m.desc.q.rope->src[2]);
-            if (m.desc.q.rope != until) {
+            if (m.desc.q.wht == nullptr && m.desc.q.rope != until) {
                 keep(m.desc.q.rope);
             }
         }
