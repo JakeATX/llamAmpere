@@ -1807,6 +1807,13 @@ llama_model_loader::llama_model_loader(
             llama_moe_arena_apply_flashnext_defaults();
         }
     }
+    if (llm_kv.arch == LLM_ARCH_QWEN4EXP) {
+        std::string pre;
+        get_key("tokenizer.ggml.pre", pre, false);
+        if (pre == "qwen4") {
+            llama_qwen4exp_apply_runtime_defaults();
+        }
+    }
 }
 
 std::string llama_model_loader::get_arch_name() const {
@@ -2096,6 +2103,50 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+bool llama_model_loader::skip_tensor_meta(const struct ggml_tensor * t_meta, const char * reason) {
+    if (!t_meta) {
+        return false;
+    }
+    const char * name = ggml_get_name(t_meta);
+    if (!skipped_tensors.insert(name).second) {
+        return false;
+    }
+    const size_t nbytes = ggml_nbytes(t_meta);
+    LLAMA_LOG_WARN("model has %s tensor %s (size = %zu bytes) -- ignoring\n", reason, name, nbytes);
+    size_data -= nbytes;
+    n_created++;
+    return true;
+}
+
+void llama_model_loader::skip_weight_sidecars(const LLM_TN_IMPL & tn) {
+    for (const char * suffix : { "scale", "input_scale", "su", "sv", "suh", "svh" }) {
+        const LLM_TN_IMPL sidecar_tn(tn.arch, tn.tensor, suffix, tn.bid, tn.xid);
+        if (const ggml_tensor * sidecar = get_tensor_meta(sidecar_tn.str().c_str())) {
+            skip_tensor_meta(sidecar, "unused sidecar");
+        }
+    }
+    if (tn.tensor == LLM_TENSOR_ATTN_K) {
+        const LLM_TN_IMPL k_scale_tn(tn.arch, LLM_TENSOR_ATTN_K, "k_scale", tn.bid, tn.xid);
+        if (const ggml_tensor * k_scale = get_tensor_meta(k_scale_tn.str().c_str())) {
+            skip_tensor_meta(k_scale, "unused sidecar");
+        }
+    } else if (tn.tensor == LLM_TENSOR_ATTN_V) {
+        const LLM_TN_IMPL v_scale_tn(tn.arch, LLM_TENSOR_ATTN_V, "v_scale", tn.bid, tn.xid);
+        if (const ggml_tensor * v_scale = get_tensor_meta(v_scale_tn.str().c_str())) {
+            skip_tensor_meta(v_scale, "unused sidecar");
+        }
+    } else if (tn.tensor == LLM_TENSOR_ATTN_QKV) {
+        const LLM_TN_IMPL k_scale_tn(tn.arch, LLM_TENSOR_ATTN_K, "k_scale", tn.bid, tn.xid);
+        if (const ggml_tensor * k_scale = get_tensor_meta(k_scale_tn.str().c_str())) {
+            skip_tensor_meta(k_scale, "unused sidecar");
+        }
+        const LLM_TN_IMPL v_scale_tn(tn.arch, LLM_TENSOR_ATTN_V, "v_scale", tn.bid, tn.xid);
+        if (const ggml_tensor * v_scale = get_tensor_meta(v_scale_tn.str().c_str())) {
+            skip_tensor_meta(v_scale, "unused sidecar");
+        }
+    }
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -2159,11 +2210,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         // skip unused tensors
         if (info.op == GGML_OP_NONE || (flags & TENSOR_SKIP)) {
-            const size_t nbytes = ggml_nbytes(t_meta);
-            LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
-
-            size_data -= nbytes;
-            n_created++;
+            if (!files.empty() && !(flags & TENSOR_DUPLICATED)) {
+                skip_tensor_meta(t_meta, "unused");
+                if (tn.suffix && strcmp(tn.suffix, "weight") == 0) {
+                    skip_weight_sidecars(tn);
+                }
+            }
 
             return nullptr;
         }

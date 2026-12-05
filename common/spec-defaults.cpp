@@ -26,7 +26,8 @@ static const common_speculative_family_default common_speculative_family_default
     //  (common/arch-defaults.cpp) prints the resolved draft KV.
     // Drafters that ship as a separate file beside the model (Inkling 2 DSpark) are rows of the arch table
     // (common/arch-defaults.cpp, "spec"), applied by common_speculative_apply_file_default below.
-    { "qwen35", true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 4, 3, 0.0f, "auto" },
+    { "qwen35",   true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 4, 3, 0.0f, "auto" },
+    { "qwen4exp", true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 4, 3, 0.0f, "auto" },
 };
 
 const common_speculative_family_default * common_speculative_family_default_find(const std::string & arch, uint32_t n_nextn) {

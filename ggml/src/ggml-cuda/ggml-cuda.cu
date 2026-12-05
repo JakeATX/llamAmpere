@@ -53,6 +53,7 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
+#include "ggml-cuda/fattn-sjkvarn-rows.cuh"
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -91,6 +92,10 @@ static void ggml_cuda_q8p_to_blocks(const ggml_tensor * t) {
 #include "ggml-cuda/sum.cuh"
 #include "ggml-cuda/sumrows.cuh"
 #include "ggml-cuda/top-k.cuh"
+#include "ggml-cuda/top-k-rows-packed.cuh"
+#include "ggml-cuda/qsa-pool-update.cuh"
+#include "ggml-cuda/qwen4-gate-mul.cuh"
+#include "ggml-cuda/qwen4-mtp-comb.cuh"
 #include "ggml-cuda/mean.cuh"
 #include "ggml-cuda/tsembd.cuh"
 #include "ggml-cuda/topk-moe.cuh"
@@ -1998,7 +2003,9 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size_for_device(
         int device, const ggml_tensor * tensor) {
     size_t size = tensor->op == GGML_OP_FLASH_ATTN_EXT
         ? ggml_cuda_flash_attn_ext_get_alloc_size(device, tensor)
-        : ggml_nbytes(tensor);
+        : (tensor->op == GGML_OP_TOP_K_ROWS_PACKED
+            ? ggml_cuda_top_k_rows_packed_get_alloc_size(tensor)
+            : ggml_nbytes(tensor));
     int64_t ne0 = tensor->ne[0];
 
     // [TAG_ALLOC_SIZE_EXPAND]
@@ -5775,6 +5782,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_LOOP_GATE:
             ggml_cuda_loop_gate(ctx, dst);
             break;
+        case GGML_OP_QSA_POOL_UPDATE:
+            ggml_cuda_qsa_pool_update(ctx, dst);
+            break;
+        case GGML_OP_QWEN4_ATTN_GATE_MUL:
+            ggml_cuda_qwen4_attn_gate_mul(ctx, dst);
+            break;
+        case GGML_OP_QWEN4_MTP_COMB:
+            ggml_cuda_qwen4_mtp_comb(ctx, dst);
+            break;
         case GGML_OP_LSA_PREFETCH:
             ggml_cuda_lsa_prefetch(ctx, dst); // no-op unless the body has record-page slots
             break;
@@ -6055,6 +6071,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_TOP_K:
             ggml_cuda_op_top_k(ctx, dst);
+            break;
+        case GGML_OP_TOP_K_ROWS_PACKED:
+            ggml_cuda_op_top_k_rows_packed(ctx, dst);
             break;
         case GGML_OP_ARGSORT:
             ggml_cuda_op_argsort(ctx, dst);
@@ -6500,6 +6519,9 @@ static bool ggml_cuda_borrowed_plan(ggml_backend_cuda_context & ctx, const ggml_
             case GGML_OP_UNARY:
             case GGML_OP_DSV4_HC_PRE:
             case GGML_OP_DSV4_HC_UP:
+            case GGML_OP_QSA_POOL_UPDATE:
+            case GGML_OP_QWEN4_ATTN_GATE_MUL:
+            case GGML_OP_QWEN4_MTP_COMB:
                 break;
             case GGML_OP_DSV4_HC_DOWN: {
                 // hc-fused.cu: split-K partials [n_chunks][n_rows][T] and chunk sums of squares [n_chunks][T]
@@ -6761,7 +6783,7 @@ static void ggml_backend_cuda_upload_flush(ggml_backend_t backend) {
 
 static bool ggml_backend_cuda_upload_host_small(ggml_backend_t backend, const void * src, ggml_tensor * dst, size_t size) {
     if (!backend || !ggml_backend_is_cuda(backend) || !src || !dst || !dst->data || size == 0 ||
-            size > ggml_cuda_upload_ring::RING_BYTES / 8) {
+            size > ggml_cuda_upload_ring::RING_BYTES / 4) {
         return false;
     }
     if (ggml_cuda_nvfp4_planar_any(dst)) {
@@ -7068,7 +7090,9 @@ static bool ggml_cuda_graph_check_compability_fast(ggml_cgraph * cgraph) {
             continue;
         }
         if (node->op == GGML_OP_FLASH_ATTN_EXT && !ggml_cuda_is_view_or_noop(node) &&
-                ggml_cuda_flash_attn_ext_bounded_prefill_applies(device, node)) {
+                (ggml_cuda_flash_attn_ext_bounded_prefill_applies(device, node) ||
+                 (ggml_flash_attn_ext_get_kv_rows(node) != nullptr && node->src[6] != nullptr &&
+                  ggml_cuda_flash_attn_ext_sj_kvarn_rows_is_prefill(node)))) {
             return false;
         }
         if (node->op == GGML_OP_LSA_PREFETCH) {
@@ -7175,7 +7199,10 @@ static bool ggml_cuda_graph_check_compability_plain(ggml_cgraph * cgraph) {
 
         // [#22/#29] bounded f16 prefill runs a group loop with pool/reserved scratch and asserts it is not captured:
         // a graph holding such a node always runs eagerly. With GGML_CUDA_PREFILL_KV_MIB=0/off the check returns at once.
-        if (node->op == GGML_OP_FLASH_ATTN_EXT && ggml_cuda_flash_attn_ext_bounded_prefill_applies(ggml_cuda_get_device(), node)) {
+        if (node->op == GGML_OP_FLASH_ATTN_EXT &&
+                (ggml_cuda_flash_attn_ext_bounded_prefill_applies(ggml_cuda_get_device(), node) ||
+                 (ggml_flash_attn_ext_get_kv_rows(node) != nullptr && node->src[6] != nullptr &&
+                  ggml_cuda_flash_attn_ext_sj_kvarn_rows_is_prefill(node)))) {
             use_cuda_graph = false;
         }
 
@@ -8707,14 +8734,14 @@ static void ggml_cuda_gdn_replay_direct_finish(ggml_backend_cuda_context * cuda_
 
 // [ROUNDFIX] pooled-key gather read in place (GGML_CUDA_LID_GATHER=1).
 //
-// The Qwen4exp lightning indexer scores pooled keys gathered from the F16 key cache:
-//   L = LIGHTNING_INDEXER(q, RESHAPE(GET_ROWS(view of F16 cache rows, I32 cells) -> F32 [128, n]), w, mask)
-// The GET_ROWS writes an F32 copy of every pooled key (n x 512 B) that the indexer reads once. When
+// The Qwen4exp lightning indexer scores pooled keys gathered from the F16 or Q8_0 key cache:
+//   L = LIGHTNING_INDEXER(q, RESHAPE(GET_ROWS(view of F16/Q8_0 cache rows, I32 cells) -> F32 [D, n]), w, mask)
+// The GET_ROWS writes an F32 copy of every pooled key that the indexer reads once. When
 //  - the GET_ROWS result reaches L->src[1] only (one RESHAPE/VIEW hop, zero offset, no outputs on the way),
-//  - L takes the small-batch 4-head vector path (n_embd 128, n_head 4, n_batch < 8, one stream),
+//  - L takes a supported small-batch vector path (n_embd 128/256, n_head 4/16, n_batch < 8, one stream),
 //  - no node between the gather and L writes the cache rows or the cell list,
-// the gather is skipped and L reads row rows[i] of the F16 cache directly. F16 -> F32 widening is exact and the
-// vector kernel's F16 and F32 paths do the same float arithmetic, so L's scores are bit-identical.
+// the gather is skipped and L reads row rows[i] of the F16/Q8_0 cache directly. F16 -> F32 widening is exact
+// and the vector kernel's F16/Q8_0 and F32 paths do the same float arithmetic, so L's scores are preserved.
 static bool ggml_cuda_lid_gather_enabled() {
     static const bool enabled = [] {
         const char * e = getenv("GGML_CUDA_LID_GATHER");
@@ -8730,8 +8757,9 @@ static const ggml_tensor * ggml_cuda_lid_gather_source(const ggml_cgraph * cgrap
     const ggml_tensor * q = lid->src[0];
     const ggml_tensor * k = lid->src[1];
     if (q == nullptr || k == nullptr || q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 ||
-        q->ne[0] != 128 || q->ne[1] != 4 || q->ne[2] >= 8 || q->ne[3] != 1 ||
-        k->ne[0] != 128 || k->ne[1] != 1 || k->ne[3] != 1 || k->nb[0] != sizeof(float)) {
+        (q->ne[0] != 128 && q->ne[0] != 256) || (q->ne[1] != 4 && q->ne[1] != 16) ||
+        q->ne[2] >= 8 || q->ne[3] != 1 ||
+        k->ne[0] != q->ne[0] || k->ne[1] != 1 || k->ne[3] != 1 || k->nb[0] != sizeof(float)) {
         return nullptr;
     }
     const ggml_tensor * t = k;
@@ -8749,14 +8777,16 @@ static const ggml_tensor * ggml_cuda_lid_gather_source(const ggml_cgraph * cgrap
     if (G->op != GGML_OP_GET_ROWS || G->type != GGML_TYPE_F32 || G->view_src != nullptr ||
         (G->flags & GGML_TENSOR_FLAG_OUTPUT) || (G->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
         ggml_cuda_gdn_state_read_uses(cgraph, G) != 1 || !ggml_is_contiguous(G) ||
-        G->ne[0] != 128 || G->ne[1] != k->ne[2] || G->ne[2] != 1 || G->ne[3] != 1) {
+        G->ne[0] != q->ne[0] || G->ne[1] != k->ne[2] || G->ne[2] != 1 || G->ne[3] != 1) {
         return nullptr;
     }
     const ggml_tensor * cache = G->src[0];
     const ggml_tensor * rows  = G->src[1];
-    if (cache == nullptr || rows == nullptr || cache->type != GGML_TYPE_F16 || rows->type != GGML_TYPE_I32 ||
-        cache->ne[0] != 128 || cache->ne[2] != 1 || cache->ne[3] != 1 ||
-        cache->nb[0] != sizeof(half) || cache->nb[1] % 16 != 0 ||
+    if (cache == nullptr || rows == nullptr ||
+        (cache->type != GGML_TYPE_F16 && cache->type != GGML_TYPE_Q8_0) || rows->type != GGML_TYPE_I32 ||
+        cache->ne[0] != q->ne[0] || cache->ne[2] != 1 || cache->ne[3] != 1 ||
+        cache->nb[0] != ggml_type_size(cache->type) ||
+        cache->nb[1] % (cache->type == GGML_TYPE_F16 ? 16 : sizeof(ggml_fp16_t)) != 0 ||
         rows->ne[0] != G->ne[1] || rows->ne[1] != 1 || rows->ne[2] != 1 || rows->ne[3] != 1 ||
         rows->nb[0] != sizeof(int32_t)) {
         return nullptr;
@@ -8795,8 +8825,9 @@ static void ggml_cuda_lid_gather_plan(ggml_backend_cuda_context * cuda_ctx, cons
         }
         const ggml_tensor * cache = G->src[0];
         const ggml_tensor * rows  = G->src[1];
+        const size_t align = cache->type == GGML_TYPE_F16 ? 16 : sizeof(ggml_fp16_t);
         if (cache->data == nullptr || rows->data == nullptr || lid->data == nullptr ||
-            ((uintptr_t) cache->data) % 16 != 0) {
+            ((uintptr_t) cache->data) % align != 0) {
             continue;
         }
         bool ok = true;
@@ -8821,6 +8852,7 @@ static void ggml_cuda_lid_gather_plan(ggml_backend_cuda_context * cuda_ctx, cons
         e.base       = (const char *) cache->data;
         e.rows       = (const int32_t *) rows->data;
         e.row_stride = cache->nb[1];
+        e.cache_type = cache->type;
         cuda_ctx->lid_gathers.push_back(e);
     }
 }
@@ -12442,12 +12474,14 @@ static int ggml_cuda_try_moe_combine(ggml_backend_cuda_context & ctx, ggml_cgrap
     return m.add_idx - i;
 }
 
-// [GATEDNORM] RMS_NORM(x) -> MUL(weight) -> UNARY SIGMOID(gate) -> MUL as one kernel (the GDN output norm of Flash-Next:
+// [GATEDNORM] RMS_NORM(x) -> MUL(weight) -> UNARY SIGMOID|SILU(gate) -> MUL as one kernel (the GDN output norm of Qwen4/Flash-Next:
 // build_norm_gated). Bit-identical to the four ops (see rms_norm_rows_f32). GGML_CUDA_NO_GATED_NORM_FUSE=1 turns it
-// off; GGML_CUDA_GATED_NORM_CHECK=1 also runs the four ops and traps on any bit difference.
+// off; GGML_CUDA_GATED_NORM_SILU=1 opts in to SiLU gate fusion (off by default until Qwen 27B GPU verification);
+// GGML_CUDA_GATED_NORM_CHECK=1 also runs the four ops and traps on any bit difference.
 // returns the number of nodes to skip after node i, or -1
 static int ggml_cuda_try_gated_norm(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     static const bool off = [] { const char * e = getenv("GGML_CUDA_NO_GATED_NORM_FUSE"); return e && atoi(e) != 0; }();
+    static const bool silu_on = [] { const char * e = getenv("GGML_CUDA_GATED_NORM_SILU"); return e && atoi(e) != 0; }();
     if (off || i + 3 >= cgraph->n_nodes || !ctx.stream_context().concurrent_events.empty()) {
         return -1;
     }
@@ -12455,8 +12489,10 @@ static int ggml_cuda_try_gated_norm(ggml_backend_cuda_context & ctx, ggml_cgraph
     ggml_tensor * mul  = cgraph->nodes[i + 1];
     ggml_tensor * sig  = cgraph->nodes[i + 2];
     ggml_tensor * out  = cgraph->nodes[i + 3];
+    const ggml_unary_op gate_op = sig->op == GGML_OP_UNARY ? ggml_get_unary_op(sig) : GGML_UNARY_OP_COUNT;
+    const bool is_silu = gate_op == GGML_UNARY_OP_SILU;
     if (norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || sig->op != GGML_OP_UNARY ||
-            ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || out->op != GGML_OP_MUL) {
+            (gate_op != GGML_UNARY_OP_SIGMOID && !(is_silu && silu_on)) || out->op != GGML_OP_MUL) {
         return -1;
     }
     const ggml_tensor * x    = norm->src[0];
@@ -12500,12 +12536,12 @@ static int ggml_cuda_try_gated_norm(ggml_backend_cuda_context & ctx, ggml_cgraph
         GGML_LOG_INFO("%s: gated RMS norm fusion on (%s)\n", __func__, check ? "bit check" : "no check");
     }
     if (!check) {
-        ggml_cuda_op_rms_norm_mul_gate(ctx, norm, w, gate, (float *) out->data);
+        ggml_cuda_op_rms_norm_mul_gate(ctx, norm, w, gate, (float *) out->data, is_silu);
         return 3;
     }
     // the fused kernel into a copy first (the unfused ops may write over x or gate in place), then the four ops
     ggml_cuda_pool_alloc<float> ref(ctx.pool(), ggml_nelements(out));
-    ggml_cuda_op_rms_norm_mul_gate(ctx, norm, w, gate, ref.get());
+    ggml_cuda_op_rms_norm_mul_gate(ctx, norm, w, gate, ref.get(), is_silu);
     for (int k = 0; k < 4; ++k) {
         GGML_ASSERT(ggml_cuda_compute_forward(ctx, cgraph->nodes[i + k]));
     }
@@ -18277,6 +18313,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+    if (node->op == GGML_OP_TOP_K && cuda_ctx->stream_context().concurrent_events.empty() &&
+            ggml_cuda_try_qsa_topk_rows_packed(*cuda_ctx, cgraph, i)) {
+        return 1;
+    }
     // [INKPREFILL] Inkling rel-bias mask chain (GET_ROWS .. CPY F16) as one kernel (inkmask.cu, GGML_CUDA_INK_MASK=0 off)
     if (node->op == GGML_OP_GET_ROWS && cuda_ctx->stream_context().concurrent_events.empty()) {
         // the match checks the output against every tensor the kernel reads and stages it when they alias
@@ -19824,7 +19864,8 @@ static void ggml_cuda_qkv_side_groups(const ggml_cgraph * g, const std::unordere
                                       const std::unordered_map<const ggml_tensor *, int> & n_use,
                                       std::vector<ggml_cuda_shexp_chain> & groups) {
     groups.clear();
-    static const char * const want[4] = { "Qcur-", "Kcur-", "Vcur-", "gate_reshaped-" };
+    static const char * const want[3]  = { "Qcur-", "Kcur-", "Vcur-" };
+    static const char * const track[6] = { "Qcur-", "Kcur-", "Vcur-", "gate_reshaped-", "Qcur_full-", "attn_gated-" };
     std::unordered_map<std::string, int> last;  // name -> last graph index
     std::vector<std::string> layers;
     for (int i = 0; i < g->n_nodes; ++i) {
@@ -19832,7 +19873,7 @@ static void ggml_cuda_qkv_side_groups(const ggml_cgraph * g, const std::unordere
         if (strncmp(nm, "indexer_score-", 14) == 0) {
             layers.push_back(nm + 14);
         }
-        for (const char * w : want) {
+        for (const char * w : track) {
             if (strncmp(nm, w, strlen(w)) == 0 && g->nodes[i]->op != GGML_OP_NONE) {
                 last[nm] = i;
             }
@@ -19846,9 +19887,26 @@ static void ggml_cuda_qkv_side_groups(const ggml_cgraph * g, const std::unordere
                 seeds.push_back(it->second);
             }
         }
+        int gate_seed = -1;
         const auto gate = last.find("gate_reshaped-" + il);
+        if (gate != last.end()) {
+            gate_seed = gate->second;
+        } else {
+            // Fused QWEN4_ATTN_GATE_MUL consumes Qcur_full directly without gate_reshaped; keep Qcur_full
+            // as the 4th seed so wq stays inside the side-stream group and stream 0 joins before QSA use.
+            const auto qfull = last.find("Qcur_full-" + il);
+            const auto gated = last.find("attn_gated-" + il);
+            if (qfull != last.end() && gated != last.end() &&
+                    g->nodes[gated->second]->op == GGML_OP_QWEN4_ATTN_GATE_MUL &&
+                    g->nodes[gated->second]->src[1] == g->nodes[qfull->second]) {
+                gate_seed = qfull->second;
+            }
+        }
+        if (gate_seed >= 0) {
+            seeds.push_back(gate_seed);
+        }
         ggml_cuda_shexp_chain c;
-        if (seeds.size() != 4 || gate == last.end() || g->nodes[gate->second]->ne[1] > 16 ||
+        if (seeds.size() != 4 || gate_seed < 0 || g->nodes[gate_seed]->ne[1] > 16 ||
                 !ggml_cuda_side_group_find(g, seeds, idx, n_use, c)) {
             continue;
         }
@@ -22761,7 +22819,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             // most, not a streamed tensor. Block KV streaming builds that index in pinned host
             // memory so the copy engine can consume it, so rejecting it here would push every
             // streamed KV write to the CPU. The value and destination sources are not admitted.
-            if (op->op == GGML_OP_SET_ROWS && i == 1) {
+            if ((op->op == GGML_OP_SET_ROWS && i == 1) ||
+                (op->op == GGML_OP_QSA_POOL_UPDATE && (i >= 2 && i <= 4))) {
                 continue;
             }
             // A MoE expert stack is the one weight that is not really streamed: a token routes to
@@ -22783,7 +22842,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         const auto * src = op->src[i];
         if (src && src->buffer && ggml_backend_buft_is_cuda_qsa_raw_host(src->buffer->buft) &&
             (src->buffer->buft->device != dev || !(ggml_op_is_empty(op->op) ||
-             (i == 0 && (op->op == GGML_OP_GET_ROWS || op->op == GGML_OP_SET_ROWS))))) {
+             (i == 0 && (op->op == GGML_OP_GET_ROWS || op->op == GGML_OP_SET_ROWS || op->op == GGML_OP_QSA_POOL_UPDATE))))) {
             return false; // never stream the mapped history: only named rows cross the bus
         }
         if (src && src->buffer && ggml_cuda_qsa_resident_is_buft(src->buffer->buft)) {
@@ -23326,6 +23385,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_is_contiguously_allocated(op->src[0]);
         case GGML_OP_TOP_K:
             return op->src[0]->ne[0] <= INT_MAX;
+        case GGML_OP_TOP_K_ROWS_PACKED:
+            return ggml_cuda_top_k_rows_packed_supported(op);
         case GGML_OP_ARGSORT:
 #ifndef GGML_CUDA_USE_CUB
             {
@@ -23397,6 +23458,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_depth_mix_supported(op);
         case GGML_OP_LOOP_GATE:
             return ggml_cuda_loop_gate_op_supported(op);
+        case GGML_OP_QSA_POOL_UPDATE:
+            return ggml_cuda_qsa_pool_update_supported(op);
+        case GGML_OP_QWEN4_ATTN_GATE_MUL:
+            return ggml_cuda_qwen4_attn_gate_mul_supported(op);
+        case GGML_OP_QWEN4_MTP_COMB:
+            return ggml_cuda_qwen4_mtp_comb_supported(op);
         case GGML_OP_LSA_PREFETCH:
             return true;
         case GGML_OP_MOE_OG_SLOTS:
@@ -23405,14 +23472,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             // kv_rows: src[9] here (upstream uses src[5], taken by SJ-KVaRN). Only the generic MMA f16 route reads it:
             // refuse it with TurboQuant/TQ K/V, SJ-KVaRN (src[6]), QSA selected rows (src[8]) and kv-stream K/V buffers.
             if (ggml_flash_attn_ext_get_kv_rows(op) != nullptr) {
-                auto kv_rows_turbo = [](ggml_type t) {
-                    return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0 ||
-                           t == GGML_TYPE_TQ5_0    || t == GGML_TYPE_TQ6_0;
-                };
-                if (kv_rows_turbo(op->src[1]->type) || kv_rows_turbo(op->src[2]->type) ||
-                        op->src[6] != nullptr || op->src[8] != nullptr || uses_streamed_kv) {
+                if (uses_streamed_kv) {
                     return false;
                 }
+                return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
             }
             if (op->src[3] && op->src[3]->type == GGML_TYPE_I64) {
                 return !uses_streamed_kv && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);

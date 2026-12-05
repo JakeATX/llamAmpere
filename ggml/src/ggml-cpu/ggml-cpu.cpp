@@ -478,6 +478,26 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 op->type != GGML_TYPE_IQ2_S   &&
                 op->type != GGML_TYPE_IQ1_S   &&
                 op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
+        case GGML_OP_QSA_POOL_UPDATE:
+            return op->src[0] != nullptr && op->src[5] != nullptr &&
+                   (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_Q8_0) &&
+                   (op->src[5]->type == GGML_TYPE_F16 || op->src[5]->type == GGML_TYPE_Q8_0);
+        case GGML_OP_TOP_K_ROWS_PACKED:
+            return op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
+                   (op->src[1] == nullptr || op->src[1]->type == GGML_TYPE_F32) &&
+                   (op->src[2] == nullptr || op->src[2]->type == GGML_TYPE_I32) &&
+                   (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_I32);
+        case GGML_OP_QWEN4_ATTN_GATE_MUL:
+            return op->src[0] != nullptr && op->src[1] != nullptr &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op);
+        case GGML_OP_QWEN4_MTP_COMB:
+            return op->src[0] != nullptr && op->src[1] != nullptr &&
+                   op->src[2] != nullptr && op->src[3] != nullptr &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   (op->src[2]->type == GGML_TYPE_F32 || op->src[2]->type == GGML_TYPE_F16 || op->src[2]->type == GGML_TYPE_BF16) &&
+                   (op->src[3]->type == GGML_TYPE_F32 || op->src[3]->type == GGML_TYPE_F16 || op->src[3]->type == GGML_TYPE_BF16) &&
+                   (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_F32);
         case GGML_OP_MUL_MAT:
             if (ggml_is_aif25_v3(src0->type)) {
                 const int span = ggml_aif25_v3_span(src0->type);

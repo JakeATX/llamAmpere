@@ -132,6 +132,9 @@ struct common_speculative_draft_params {
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
 
+// [MTPPROMPT] before a prompt's prefill: its token count (LLAMA_MTP_PROMPT_KEEP limits the MTP catch-up to its tail)
+void common_speculative_set_prompt_len(common_speculative * spec, llama_seq_id seq_id, int32_t n_prompt);
+
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
 

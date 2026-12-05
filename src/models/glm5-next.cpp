@@ -227,8 +227,12 @@ public:
     virtual ~llm_graph_input_kpool() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
-        mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_pool_idxs, new_pool_rep, ubatch);
+        if (k_idxs && k_idxs->buffer) {
+            mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
+        }
+        if (new_pool_idxs && new_pool_idxs->buffer) {
+            mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_pool_idxs, new_pool_rep, ubatch);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {

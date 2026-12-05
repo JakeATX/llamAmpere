@@ -309,6 +309,7 @@ struct llama_hparams {
     float    f_relative_clip   = 0.0f;
 
     bool ssm_dt_b_c_rms = false;
+    bool ssm_output_gate_silu = false;
 
     float f_clamp_kqv      = 0.0f;
     float f_max_alibi_bias = 0.0f;
@@ -342,6 +343,9 @@ struct llama_hparams {
 
     // output embedding dimension (0 = use n_embd)
     uint32_t n_embd_out_impl = 0;
+
+    // nextn hidden state width (0 = use n_embd_out())
+    uint32_t n_embd_nextn_impl = 0;
 
     // output vocabulary size (0 = use the tokenizer vocabulary size)
     uint32_t n_vocab_out_impl = 0;
@@ -559,6 +563,9 @@ struct llama_hparams {
 
     // dimension of output embeddings
     uint32_t n_embd_out() const;
+
+    // dimension of NextN hidden state inputs and outputs
+    uint32_t n_embd_nextn() const;
 
     // dimension of key/value embeddings for each head (per layer)
     uint32_t n_embd_head_k(uint32_t il = 0) const;

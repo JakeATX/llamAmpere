@@ -16,6 +16,12 @@
 # FFN [router|shexp gate|shexp up]; out (out_proj / o_proj) and shexp down keep their own. The dflash bridges are dropped.
 # GDN rows follow the base converter's V-head order (grouped by key head -> tiled).
 #
+# Qwen4-35B-A3B (qwen4_moe, 40 layers) adapter, loop design and adapter: Jason Titus (loopedqwen, MIT): the checkpoint may
+#  - set delta_rms_match: the workspace and mixer low-rank deltas are rescaled per stream to the RMS of the state they join,
+#    and the gm / gamma / delta_kappa gates are tanh-ed after the per-pass sum (the tables hold the tanh-ed values);
+#  - carry a cross-pass mixer on some core layers only (the QSA layers): the others are skipped, the count is written;
+#  - have every LoRA B at exactly zero (Open-Channel phase A): then no LoRA is written at all (--keep-zero-lora keeps it).
+#
 # Usage: convert_loop_adapter_qwen4exp.py BASE.gguf ckpt_final.safetensors OUT.gguf [--passes 2] [--type f16|f32]
 #        BASE.gguf supplies the geometry only (any qwen4exp GGUF of the model, the MTP file will do).
 
@@ -48,6 +54,8 @@ def main():
     ap.add_argument("--meta", help="ckpt json (default: adapter path with .json)")
     ap.add_argument("--passes", type=int, default=2, help="default pass count (runtime: LLAMA_LOOP_PASSES)")
     ap.add_argument("--omega", type=float, default=None, help="LoopCD-hidden omega (default: the checkpoint's)")
+    ap.add_argument("--keep-zero-lora", action="store_true", help="write the LoRA even when every B is zero")
+    ap.add_argument("--credit", default=CREDIT, help="text of the loop.source key")
     ap.add_argument("--type", choices=["f16", "f32"], default="f16", help="type of the adapter matrices")
     args = ap.parse_args()
 
@@ -73,13 +81,19 @@ def main():
     per_pass = bool(lc.get("per_pass_conditioning", True))
     if meta.get("arch", "qwen4_exp") != "qwen4_exp" or lc.get("mode", "gated_workspace") != "gated_workspace":
         sys.exit("only qwen4_exp checkpoints with mode=gated_workspace are supported")
-    raw_tmax = lc.get("t_max", lc.get("T_max"))
+    raw_tmax = meta.get("T_max", lc.get("T_max", lc.get("t_max")))  # the reference loader's order
     max_slot = max(0, int(raw_tmax) - 2) if raw_tmax is not None and int(raw_tmax) >= 2 else None
     if not (0 < cs < ce <= n_layer - coda_n) or not (1 <= args.passes <= max_passes):
         sys.exit("bad loop core or pass count")
     omega = args.omega if args.omega is not None else float(lc.get("loop_cd_omega", 0.0))
 
     st = load_file(args.adapter)
+    delta_rms = bool(lc.get("delta_rms_match", False))
+    tnh = np.tanh if delta_rms else None  # the gm / gamma / delta_kappa gates act through tanh when delta_rms_match
+    lora_b = [k for k in st if k.endswith(".lora_b")]
+    lora_on = not (lora_b and all(not np.any(st[k]) for k in lora_b)) or args.keep_zero_lora
+    if not lora_on:
+        coda_n = 0
     wtype = np.float16 if args.type == "f16" else np.float32
     combos = [(T, p) for T in range(2, max_passes + 1) for p in range(1, T)]
 
@@ -123,7 +137,7 @@ def main():
         (f"blk.{cs}.loop_ws_entry_a.weight", mat(get(w + "entry_a"))),  # [r, 2 hc_dim]
         (f"blk.{cs}.loop_ws_entry_b.weight", mat(get(w + "entry_b"))),  # [hc_dim, r]
         (f"blk.{cs}.loop_ws_gs.weight", table(get(w + "g_state_base"), opt(w + "g_state_pass"), opt(w + "g_state_rem"), np.tanh)),
-        (f"blk.{cs}.loop_ws_gm.weight", table(get(w + "g_mix_base"), opt(w + "g_mix_pass"), opt(w + "g_mix_rem"))),
+        (f"blk.{cs}.loop_ws_gm.weight", table(get(w + "g_mix_base"), opt(w + "g_mix_pass"), opt(w + "g_mix_rem"), tnh)),
     ]
 
     perm_v, perm_h, qk_dim = v_perm(n_k, n_v // n_k, hd), v_perm(n_k, n_v // n_k, 1), 2 * n_k * hd
@@ -140,6 +154,8 @@ def main():
                          ("down", [("sh_down", "mlp.shared_expert.down_proj")])]
 
     def lora_ab(pfx, tgt, is_recr):
+        if pfx + ".lora_a" not in st:
+            sys.exit(f"adapter has no LoRA for {pfx} (use the zero-LoRA strip, or an adapter that carries it)")
         a, b = get(pfx + ".lora_a"), get(pfx + ".lora_b")  # [r, in], [out, r]
         if is_recr and n_k != n_v:
             if tgt == "qkv":
@@ -172,19 +188,25 @@ def main():
             if core:
                 out.append((f"blk.{il}.loop_lora_g.{grp}", np.concatenate(gates, 1).astype(np.float32)))
 
+    n_mixer = 0
     for j, il in enumerate(range(cs, ce)):
         m = f"core_steps.{j}.mixer."
-        out += [
-            (f"blk.{il}.loop_mix_norm.weight", stream(get(m + "norm.weight"))),
-            (f"blk.{il}.loop_mix_a.weight", mat(get(m + "mix_a"))),
-            (f"blk.{il}.loop_mix_b.weight", mat(get(m + "mix_b"))),
-            (f"blk.{il}.loop_mix_g.weight", table(get(m + "gamma"), opt(m + "gamma_pass"), opt(m + "gamma_rem"))),
-            (f"blk.{il}.loop_mix_dk.weight", table(get(m + "delta_kappa"), opt(m + "dkappa_pass"), opt(m + "dkappa_rem"))),
-        ]
-        add_layer(il, f"core_steps.{j}.layer.", True)
+        if m + "gamma" in st:
+            n_mixer += 1
+            out += [
+                (f"blk.{il}.loop_mix_norm.weight", stream(get(m + "norm.weight"))),
+                (f"blk.{il}.loop_mix_a.weight", mat(get(m + "mix_a"))),
+                (f"blk.{il}.loop_mix_b.weight", mat(get(m + "mix_b"))),
+                (f"blk.{il}.loop_mix_g.weight", table(get(m + "gamma"), opt(m + "gamma_pass"), opt(m + "gamma_rem"), tnh)),
+                (f"blk.{il}.loop_mix_dk.weight", table(get(m + "delta_kappa"), opt(m + "dkappa_pass"), opt(m + "dkappa_rem"), tnh)),
+            ]
+        if lora_on:
+            add_layer(il, f"core_steps.{j}.layer.", True)
     for j in range(coda_n):
         add_layer(ce + j, f"coda.{j}.", False)
 
+    if not lora_on:  # zero B: the A matrices and per-pass LoRA gates do nothing and are not written
+        used |= {k for k in st if k.endswith((".lora_a", ".lora_b", ".pass_delta", ".rem_delta"))}
     left = sorted(k for k in st if k not in used and not k.startswith("dflash_bridges."))
     if left:
         sys.exit(f"adapter tensors not converted: {left[:8]} ({len(left)})")
@@ -202,11 +224,14 @@ def main():
     wr.add_uint32(k + "count", args.passes)
     wr.add_uint32(k + "max_passes", max_passes)
     wr.add_uint32(k + "coda_lora_layers", coda_n)
+    wr.add_bool(k + "delta_rms_match", delta_rms)
+    wr.add_bool(k + "lora", lora_on)
+    wr.add_uint32(k + "mixers", n_mixer)
     wr.add_float32(k + "cd_omega", float(omega))
     wr.add_bool(k + "cd_ref_first", lc.get("loop_cd_ref", "prev") == "first")
     wr.add_uint32(k + "n_combo", len(combos))
     wr.add_string(k + "adapter_sha256", sha.hexdigest())
-    wr.add_string(k + "source", CREDIT)
+    wr.add_string(k + "source", args.credit)
     n_bytes = 0
     for name, arr in out:
         wr.add_tensor(name, np.ascontiguousarray(arr))
@@ -216,7 +241,8 @@ def main():
     wr.write_tensors_to_file()
     wr.close()
     print(f"{args.out}: {len(out)} loop tensors ({n_bytes / 2**20:.1f} MiB, {args.type}), core [{cs}, {ce}), coda {coda_n}, "
-          f"T={args.passes} omega={omega} max_slot={max_slot} n_combo={len(combos)}")
+          f"T={args.passes} omega={omega} max_slot={max_slot} n_combo={len(combos)} delta_rms_match={delta_rms} "
+          f"mixers={n_mixer}/{ce - cs} lora={lora_on}")
 
 
 if __name__ == "__main__":

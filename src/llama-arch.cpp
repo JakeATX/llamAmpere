@@ -304,6 +304,9 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_LOOP_CD_OMEGA, "%s.loop.cd_omega" },
     { LLM_KV_LOOP_CD_REF_FIRST, "%s.loop.cd_ref_first" },
     { LLM_KV_LOOP_CD_RMS_MATCH, "%s.loop.cd_rms_match" },
+    { LLM_KV_LOOP_DELTA_RMS_MATCH, "%s.loop.delta_rms_match" },
+    { LLM_KV_LOOP_LORA, "%s.loop.lora" },
+    { LLM_KV_LOOP_MIXERS, "%s.loop.mixers" },
     { LLM_KV_LOOP_N_COMBO, "%s.loop.n_combo" },
     { LLM_KV_METIS_PASS_COUNT,                  "%s.metis.pass_count"                  },
     { LLM_KV_METIS_MEMORY_LENGTH,               "%s.metis.memory_length"               },
@@ -455,6 +458,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_SSM_GROUP_COUNT,    "%s.ssm.group_count"    },
     { LLM_KV_SSM_DT_B_C_RMS,     "%s.ssm.dt_b_c_rms"     },
     { LLM_KV_SSM_NORM_EPS,       "%s.ssm.norm_epsilon"   },
+    { LLM_KV_SSM_OUTPUT_GATE_TYPE, "%s.ssm.output_gate_type" },
 
     { LLM_KV_KDA_HEAD_DIM,         "%s.kda.head_dim"         },
     { LLM_KV_KDA_SAFE_GATE,        "%s.kda.safe_gate"        },

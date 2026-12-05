@@ -1452,7 +1452,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
-        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int n_queries, const int64_t s31, const int64_t s33, const int mask_kind) {
+        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int n_queries, const int64_t s31, const int64_t s33, const int mask_kind,
+        const int n_mask_rows) {
     const half2 * GGML_CUDA_RESTRICT mask   = mask_ptr;
     int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
 
@@ -1481,6 +1482,10 @@ static __global__ void flash_attn_mask_to_KV_max(
                     const int64_t limit = *(const int64_t *) (mask + row*s31);
                     all_inf = all_inf && KV_max_sj + 2*tid >= limit;
                 }
+            } else if (jt*ncols1 + j >= n_mask_rows) {
+                // QWEN4DAY0: rows past the mask's allocation are not read. Masks here are not padded to whole ncols1 tiles
+                // (ne[1] = tokens per stream), so the stock scan read past the end on every scanned ubatch whose length is not
+                // a multiple of ncols1 (garbage could lower or raise KV_max; on Qwen4's wide-row QSA mask it faulted).
             } else if (mask_kind == 1) {
                 const uint32_t * row = (const uint32_t *) (mask + j*s31);
                 const int k = KV_max_sj + 2*tid;
@@ -1868,6 +1873,8 @@ static __global__ void flash_attn_combine_results(
 // fork: device pointer to one KV bound (multiple of FATTN_KQ_STRIDE) for a single-query-tile, single-sequence launch
 // that neither scans its mask nor uses sparse indices; set by the SJ compact path around its f16 attention call.
 inline thread_local const int * ggml_cuda_fattn_kv_max_override = nullptr;
+// fork: when true, ggml_cuda_fattn_kv_max_override points to [Q->ne[3] * ntiles_x] padded KV bounds (multiple of FATTN_KQ_STRIDE).
+inline thread_local bool ggml_cuda_fattn_kv_max_override_multi = false;
 // fork: SJ-KVaRN live-record list ([0] = count, then the live body record ids in order) for the stream decode kernel,
 // passed in its KV_max slot; set around the launch by the opt-in record skip (GGML_SJKVARN_LIVE_RECORDS=1).
 inline thread_local const int * ggml_cuda_fattn_sj_live_records = nullptr;
@@ -2111,9 +2118,12 @@ void launch_fattn(
     int32_t n_kv_max = 0;
     // SJ-KVaRN: K/V are the exact-row ring tensors; the attended range is the padded position count (op_params[6])
     const bool    is_sj_kvarn = KQV->src[6] != nullptr;
-    if (kv_rows && (is_sj_kvarn || KQV->src[8] != nullptr || output_partial || compact_q5g6)) {
+    const ggml_tensor * kv_counts = kv_rows ? ggml_flash_attn_ext_get_kv_rows_counts(KQV) : nullptr;
+    if (kv_rows && (is_sj_kvarn || (KQV->src[8] != nullptr && kv_counts == nullptr) || output_partial || compact_q5g6)) {
         GGML_ABORT("launch_fattn: kv_rows (src[9]) is not supported together with SJ-KVaRN, QSA rows, partial output or compact_q5g6");
     }
+    GGML_ASSERT(!kv_rows || ggml_is_contiguous(kv_rows));
+    GGML_ASSERT(!kv_counts || ggml_nelements(kv_counts) == Q->ne[3]);
     if (use_sparse) {
         GGML_ASSERT(mask != nullptr);
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
@@ -2133,7 +2143,7 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // TREE1SEQ (N5): arbitrary masks disable scan_mask (KV_max truncation reads unpadded rows and assumes causal/prefix work splits).
-    const bool scan_mask = !use_sparse && !is_sj_kvarn && !ggml_flash_attn_ext_is_mask_arbitrary(KQV) && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
+    const bool scan_mask = !use_sparse && !is_sj_kvarn && !kv_counts && !ggml_cuda_fattn_kv_max_override && !ggml_flash_attn_ext_is_mask_arbitrary(KQV) && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
@@ -2146,13 +2156,16 @@ void launch_fattn(
         KV_max.alloc(ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, (int) Q->ne[1], s31, s33, mask->type == GGML_TYPE_I64 ? 2 : mask->type == GGML_TYPE_I32);
+            (const half2 *) mask->data, KV_max.ptr, iter_k, (int) Q->ne[1], s31, s33, mask->type == GGML_TYPE_I64 ? 2 : mask->type == GGML_TYPE_I32,
+            (int) mask->ne[1]);
+        GGML_ASSERT(mask->type == GGML_TYPE_I64 || mask->ne[1] >= Q->ne[1]);
         CUDA_CHECK(cudaGetLastError());
     }
 
     const int * kv_max_ptr = KV_max.ptr;
     if (ggml_cuda_fattn_kv_max_override != nullptr) {
-        GGML_ASSERT(!use_sparse && !scan_mask && !is_sj_kvarn && !kv_rows && ntiles_x == 1 && Q->ne[3] == 1 && mask && mask->ne[3] == 1);
+        GGML_ASSERT(!use_sparse && !scan_mask && !is_sj_kvarn && !kv_rows);
+        GGML_ASSERT(ggml_cuda_fattn_kv_max_override_multi || (ntiles_x == 1 && Q->ne[3] == 1 && mask && mask->ne[3] == 1));
         GGML_ASSERT(K->ne[1] % FATTN_KQ_STRIDE == 0 && FATTN_KQ_STRIDE % nbatch_fa == 0);
         kv_max_ptr = ggml_cuda_fattn_kv_max_override;
     }
@@ -2406,7 +2419,7 @@ void launch_fattn(
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
         mask ? (mask->type == GGML_TYPE_I64 ? INT_MIN : mask->type == GGML_TYPE_I32 ? mask->nb[1] | 1 : mask->nb[1]) : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
         is_sj_kvarn ? ggml_cuda_qsa_resident_body(KQV->src[5]) : nullptr,
-        is_sj_kvarn ? (const int32_t *) KQV->src[6]->data : (const int32_t *) live_bits.ptr
+        is_sj_kvarn ? (const int32_t *) KQV->src[6]->data : (kv_counts ? (const int32_t *) kv_counts->data : (const int32_t *) live_bits.ptr)
     );
     CUDA_CHECK(cudaGetLastError());
 

@@ -15,6 +15,7 @@ llama_add_compile_flags()
 if (EMSCRIPTEN)
 else()
     add_subdirectory(kld-depth)
+    add_subdirectory(loop-anchors)   # LOOPQ4: loop trainer anchors from the shipped runtime
     add_subdirectory(batched-bench)
     add_subdirectory(gguf-split)
     add_subdirectory(hotword-head)

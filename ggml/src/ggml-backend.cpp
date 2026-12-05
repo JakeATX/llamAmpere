@@ -1561,7 +1561,7 @@ static bool ggml_is_view_op(enum ggml_op op) {
 #endif
 
 #ifndef GGML_SCHED_MAX_PLANS
-#define GGML_SCHED_MAX_PLANS 16
+#define GGML_SCHED_MAX_PLANS 64
 #endif
 
 struct ggml_backend_sched_split {
@@ -4644,6 +4644,7 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
         case GGML_OP_CUMSUM:
         case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K:
+        case GGML_OP_TOP_K_ROWS_PACKED:
         case GGML_OP_ARGMAX:
         case GGML_OP_CONV_2D:
             return true;

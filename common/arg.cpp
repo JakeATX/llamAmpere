@@ -3559,12 +3559,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--kv-gpu-tokens"}, "N",
         "QSA layers with SJ-KVaRN: number of KV cells kept in GPU memory; older cells are sealed into pinned RAM and "
-        "fetched on demand; 0 = keep every cell on the GPU (default: 32768)",
+        "fetched on demand; 0 = keep every cell on the GPU (default: 32768; Qwen4 (qwen4exp): every cell on the GPU when the fit "
+        "proves it fits, else 32768)",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("resident KV cell count must be nonnegative");
             }
             params.kv_gpu_tokens = (uint32_t) value;
+            params.kv_gpu_tokens_set = true;
         }
     ).set_env("LLAMA_ARG_KV_GPU_TOKENS"));
     add_opt(common_arg(

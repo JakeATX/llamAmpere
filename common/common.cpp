@@ -1536,7 +1536,78 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 &fit_margins_verified, params.card_preset_ctx_default ? cparams.n_ctx : 0, params.card_preset_fit_target,
                 params.card_preset_fit_target ? &verified_free_min : nullptr, has_draft ? &extra_device_bytes : nullptr);
         };
+        // fork (KVGPU, COORD 12-04): Qwen4 with SJ-KVaRN 4/4 QSA KV. The default --kv-gpu-tokens 32768 seals older QSA cells
+        // into pinned host RAM even when the whole body fits on the card; decode attention then reads host pages in the
+        // generic flash-attn kernel (HOME 3090 Ti, UD-IQ4_XS, 100K: 98.4 tok/s vs 141.8 with every cell on the card). Unless
+        // --kv-gpu-tokens is given: fit as before (32768), then fit again with every cell on the card (main and MTP context)
+        // and keep that only when its outcome equals the 32768 one: success with the margin proved, same context, GPU
+        // layers, expert overrides, stock-vs-arena expert placement and MoE cache choice. Otherwise the 32768 fit is redone.
+        // Only with a context size given and without --n-cpu-moe auto. LLAMA_KVGPU_AUTO=0 = old behaviour (32768 always).
+        // The DRAFTCAP ladder below keeps the choice made here.
+        const char * kvgpu_env = std::getenv("LLAMA_KVGPU_AUTO");
+        const bool kvgpu_try = !params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 && cparams.n_ctx > 0 && !ncmoe_auto &&
+            cparams.sj_kvarn_bits_k == 4 && cparams.sj_kvarn_bits_v == 4 && !(kvgpu_env && kvgpu_env[0] == '0') &&
+            common_arch_of_model(params.model.path) == "qwen4exp";
+        const uint32_t kvgpu_default = cparams.kv_gpu_tokens;
+        uint32_t kvgpu_keep = kvgpu_default;
+        const std::string arena_env_before = common_get_env("LLAMA_MOE_ARENA");
+        auto restore_prefit = [&]() {
+            mparams = mparams_before;
+            cparams = cparams_before;
+            std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
+            params.tensor_buft_overrides = tbo_before;
+            params.moe_cache = moe_cache_before;
+            mparams.tensor_split = params.tensor_split;
+            mparams.tensor_buft_overrides = params.tensor_buft_overrides.empty()
+                ? nullptr : params.tensor_buft_overrides.data();
+            common_set_env("LLAMA_MOE_ARENA", arena_env_before); // the fit's stock-placement check sets it
+        };
         common_params_fit_status fit_status = run_fit();
+        if (kvgpu_try && fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified) {
+            struct fit_outcome {
+                uint32_t n_ctx; int32_t ngl; size_t n_tbo; bool cache_selected; int cache_mode; std::string arena;
+                std::vector<float> split;
+                bool operator==(const fit_outcome & o) const {
+                    return n_ctx == o.n_ctx && ngl == o.ngl && n_tbo == o.n_tbo && cache_selected == o.cache_selected &&
+                        cache_mode == o.cache_mode && arena == o.arena && split == o.split;
+                }
+            };
+            auto outcome = [&]() {
+                fit_outcome o = { cparams.n_ctx, mparams.n_gpu_layers, 0, params.moe_cache.fit_selected,
+                    (int) params.moe_cache.mode, common_get_env("LLAMA_MOE_ARENA"),
+                    std::vector<float>(params.tensor_split, params.tensor_split + llama_max_devices()) };
+                for (const auto & t : params.tensor_buft_overrides) { if (t.pattern == nullptr) { break; } o.n_tbo++; }
+                return o;
+            };
+            const fit_outcome spill = outcome();
+            // only from stock placement (every expert on the card, the measured case): with the expert arena the whole body
+            // would come out of the card expert cache, an untested trade (backlog KVRAM-VS-XCACHE), so the arena keeps 32768
+            if (spill.arena == "off") {
+                restore_prefit();
+                cparams.kv_gpu_tokens = 0;
+                params.kv_gpu_tokens  = 0; // the MTP draft context in run_fit is built from params
+                fit_status = run_fit();
+                const fit_outcome whole = outcome();
+                if (fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified && whole == spill) {
+                    kvgpu_keep = 0;
+                    COM_INF("KV on the card: Qwen4 QSA KV keeps every cell on the GPU at ctx %u (same placement as the host spill; "
+                            "--kv-gpu-tokens N or LLAMA_KVGPU_AUTO=0 seals older cells into host RAM)\n", cparams.n_ctx);
+                } else {
+                    COM_INF("KV on the card: the whole Qwen4 QSA KV changes the placement at ctx %u (fit %s, margin %s, ctx %u -> %u, "
+                            "gpu layers %d -> %d, expert overrides %zu -> %zu, expert arena '%s' -> '%s'); older cells beyond %u go "
+                            "to pinned host RAM\n", spill.n_ctx, fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS ? "ok" : "failed",
+                            fit_margins_verified ? "verified" : "not verified", spill.n_ctx, whole.n_ctx, spill.ngl, whole.ngl,
+                            spill.n_tbo, whole.n_tbo, spill.arena.c_str(), whole.arena.c_str(), kvgpu_default);
+                    restore_prefit();
+                    cparams.kv_gpu_tokens = kvgpu_default;
+                    params.kv_gpu_tokens  = kvgpu_default;
+                    fit_status = run_fit();
+                }
+            } else {
+                COM_INF("KV on the card: experts use the host arena at ctx %u, so Qwen4 QSA KV keeps the default %u cells on the card "
+                        "(the rest in pinned host RAM; the card memory stays with the expert cache)\n", spill.n_ctx, kvgpu_default);
+            }
+        }
         // fork (DRAFTCAP, Jake 12-04): the default draft window cap (arg.cpp) may make the draft KV larger than the old
         // window. Keep it only when the fit with that draft KV still proves the margin at the same context and GPU layers;
         // otherwise step down the ladder (pre-fit state restored, fit rerun each time) and say why. Last step = old window.
@@ -1564,6 +1635,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                         mparams_before.n_gpu_layers, mparams.n_gpu_layers, ladder[i]);
                 mparams = mparams_before;
                 cparams = cparams_before;
+                cparams.kv_gpu_tokens = kvgpu_keep; // KVGPU choice
+                common_set_env("LLAMA_MOE_ARENA", arena_env_before); // the stock-placement check runs again from the same state
                 std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
                 params.tensor_buft_overrides = tbo_before;
                 params.moe_cache = moe_cache_before;
@@ -1617,6 +1690,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             COM_ERR("%s", "fit could not prove a viable placement; restoring the pre-fit parameters\n");
             mparams = mparams_before;
             cparams = cparams_before;
+            params.kv_gpu_tokens = cparams.kv_gpu_tokens; // KVGPU: back to the pre-fit value
             std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
             params.tensor_buft_overrides = tbo_before;
             params.moe_cache = moe_cache_before;
@@ -2169,7 +2243,7 @@ std::vector<llama_adapter_lora_ptr> & common_init_result::lora() {
 
 // only for warmup and probe decodes, fill zeros as dummy input
 static void common_batch_set_zero_state(common_batch & batch, const llama_model * model, std::vector<float> & zeros) {
-    zeros.assign(llama_model_n_embd_out(model), 0.0f);
+    zeros.assign(llama_model_n_embd_nextn(model), 0.0f);
     for (int32_t i = 0; i < batch.size(); ++i) {
         batch.set_embd_state(i, { zeros.data(), 1, zeros.size() });
     }

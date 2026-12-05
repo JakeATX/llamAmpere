@@ -1,8 +1,11 @@
 #include "llama-ple-cache.h"
 #include "llama-impl.h"
+#include "ggml.h"
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <vector>
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
@@ -154,4 +157,72 @@ bool llama_ple_cache::remap(int32_t * indices, size_t count) const {
             __func__, count, (unsigned long long) lookups.load(), (unsigned long long) misses.load());
     std::copy(mapped.begin(), mapped.end(), indices);
     return true;
+}
+
+bool llama_ple_make_resident(const ggml_tensor * tensor) {
+    if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer)) {
+        LLAMA_LOG_WARN("%s: [PLERAM] table is not a host tensor; left as is\n", __func__);
+        return false;
+    }
+    const size_t bytes = ggml_nbytes(tensor);
+#ifdef __linux__
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t start = (uintptr_t) tensor->data;
+    const uintptr_t first = (start + page - 1) & ~(uintptr_t) (page - 1);   // whole pages inside the tensor only
+    const uintptr_t last  = (start + bytes) & ~(uintptr_t) (page - 1);
+    if (last <= first) {
+        return false;
+    }
+    const size_t len = (size_t) (last - first);
+    // fill a fresh anonymous region, then move it over the file pages in one mremap; an allocation failure leaves the
+    // file mapping untouched (on-demand reads), a failed move is handled below
+    void * buf = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) {
+        LLAMA_LOG_WARN("%s: [PLERAM] cannot allocate %zu MiB of RAM (%s); table read on demand\n", __func__, len >> 20, strerror(errno));
+        return false;
+    }
+    madvise(buf, len, MADV_HUGEPAGE);
+    constexpr size_t chunk = 64ull << 20;
+    for (size_t off = 0; off < len; off += chunk) {
+        const size_t n = std::min(chunk, len - off);
+        if (off + n < len) {   // queue the next chunk's file read while this one is copied
+            posix_madvise((void *) (first + off + n), std::min(chunk, len - off - n), POSIX_MADV_WILLNEED);
+        }
+        memcpy((char *) buf + off, (const void *) (first + off), n);
+    }
+    mprotect(buf, len, PROT_READ);
+    void * moved = mremap(buf, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, (void *) first);
+    if (moved == MAP_FAILED) {
+        // the kernel may already have dropped the target pages: if they are no longer readable, put the copy there
+        // with a plain fixed anonymous mapping (the copy in buf is intact because the move failed)
+        const int err = errno;
+        unsigned char vec = 0;
+        if (mincore((void *) first, page, &vec) != 0 && errno == ENOMEM) {
+            void * p = mmap((void *) first, len, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) {
+                GGML_ABORT("[PLERAM] n-gram table pages lost after a failed remap (%s)", strerror(errno));
+            }
+            memcpy(p, buf, len);
+            mprotect(p, len, PROT_READ);
+            munmap(buf, len);
+            LLAMA_LOG_WARN("%s: [PLERAM] remap failed (%s); table copied into place instead\n", __func__, strerror(err));
+            return true;
+        }
+        LLAMA_LOG_WARN("%s: [PLERAM] remap into place failed (%s); table read on demand\n", __func__, strerror(err));
+        munmap(buf, len);
+        return false;
+    }
+    LLAMA_LOG_INFO("%s: [PLERAM] %zu of %zu bytes moved to anonymous RAM (edge pages shared with other tensors stay mapped)\n",
+            __func__, len, bytes);
+    return true;
+#else
+    // no in-place anonymous copy here: read every page once so the table starts in the OS file cache, and keep the
+    // on-demand reads (the OS may still evict those pages)
+    const volatile uint8_t * p = (const volatile uint8_t *) tensor->data;
+    uint64_t sum = 0;
+    for (size_t off = 0; off < bytes; off += 4096) { sum += p[off]; }
+    (void) sum;
+    LLAMA_LOG_INFO("%s: [PLERAM] %zu bytes pre-read into the OS file cache; on-demand reads kept (RAM copy is Linux only)\n", __func__, bytes);
+    return false;
+#endif
 }

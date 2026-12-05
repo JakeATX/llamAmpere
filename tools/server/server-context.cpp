@@ -7983,7 +7983,7 @@ private:
                     std::vector<uint8_t> spec_state;
                     std::vector<uint8_t> spec_current;
                     std::array<uint8_t, SHA256_DIGEST_SIZE> digest, draft_digest = {};
-                    const uint64_t n_embd = std::max(llama_model_n_embd_out(llama_get_model(ctx_tgt)), ctx_dft ? llama_model_n_embd_out(llama_get_model(ctx_dft)) : 0);
+                    const uint64_t n_embd = std::max(llama_model_n_embd_nextn(llama_get_model(ctx_tgt)), ctx_dft ? llama_model_n_embd_nextn(llama_get_model(ctx_dft)) : 0);
                     const uint64_t n_batch = std::max(llama_n_batch(ctx_tgt), ctx_dft ? llama_n_batch(ctx_dft) : 0);
                     const std::array<uint64_t, 3> limits = {
                         checkpoint_state_limit(ctx_tgt), checkpoint_state_limit(ctx_dft),
@@ -9339,6 +9339,9 @@ private:
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+
+                        // [MTPPROMPT] the MTP drafter may limit its prompt catch-up to the tail (LLAMA_MTP_PROMPT_KEEP)
+                        common_speculative_set_prompt_len(slot.spec, slot.id, (int32_t) input_tokens.size());
 
                         // [VISSPEC] an M-RoPE target's image leaves a gap the draft cache cannot hold (find_slot fails on
                         // the text after it): run a prompt with media without the drafter and drop the slot's draft

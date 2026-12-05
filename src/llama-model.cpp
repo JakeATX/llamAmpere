@@ -2079,6 +2079,19 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     ml.get_key_or_arr(LLM_KV_ATTENTION_HEAD_COUNT_KV, hparams.n_head_kv_arr, hparams.n_layer_all, false);
 
+    // If a qwen4exp NextN layer omitted trailing array entries, mirror the final trunk layer's head counts.
+    if (arch == LLM_ARCH_QWEN4EXP && hparams.n_layer_nextn > 0 && hparams.n_layer() > 0) {
+        const uint32_t last_trunk = hparams.n_layer() - 1;
+        for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all; ++il) {
+            if (hparams.n_head_arr[il] == 0 && hparams.n_head_arr[last_trunk] > 0) {
+                hparams.n_head_arr[il] = hparams.n_head_arr[last_trunk];
+            }
+            if (hparams.n_head_kv_arr[il] == 0 && hparams.n_head_kv_arr[last_trunk] > 0) {
+                hparams.n_head_kv_arr[il] = hparams.n_head_kv_arr[last_trunk];
+            }
+        }
+    }
+
     bool rope_finetuned = false;
     ml.get_key(LLM_KV_ROPE_SCALING_FINETUNED, rope_finetuned, false);
     hparams.rope_finetuned = rope_finetuned;
@@ -2476,8 +2489,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             auto & layer = layers[i];
 
             if (hparams.has_kv(i)) {
-                layer.k_cache_s = create_tensor(tn(LLM_TENSOR_ATTN_K, "k_scale", i), {1}, TENSOR_NOT_REQUIRED);
-                layer.v_cache_s = create_tensor(tn(LLM_TENSOR_ATTN_V, "v_scale", i), {1}, TENSOR_NOT_REQUIRED);
+                const bool attn_skipped = !layer.wk && !layer.wqkv && !layer.wq_a && !layer.wkv && !layer.wkv_a_mqa;
+                const int kv_scale_flags = TENSOR_NOT_REQUIRED | (attn_skipped ? llama_model_loader::TENSOR_SKIP : 0);
+                layer.k_cache_s = create_tensor(tn(LLM_TENSOR_ATTN_K, "k_scale", i), {1}, kv_scale_flags);
+                layer.v_cache_s = create_tensor(tn(LLM_TENSOR_ATTN_V, "v_scale", i), {1}, kv_scale_flags);
 
                 if ((layer.k_cache_s && layer.k_cache_s->type != GGML_TYPE_F32) ||
                     (layer.v_cache_s && layer.v_cache_s->type != GGML_TYPE_F32)) {
@@ -2668,15 +2683,31 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         exl3_side_tensors(output, LLM_TENSOR_OUTPUT, -1);
         for (int i = 0; i < n_layer_all; ++i) {
             auto & layer = layers[i];
-            exl3_side_tensors(layer.wq,        LLM_TENSOR_ATTN_Q,    i);
-            exl3_side_tensors(layer.wk,        LLM_TENSOR_ATTN_K,    i);
-            exl3_side_tensors(layer.wv,        LLM_TENSOR_ATTN_V,    i);
-            exl3_side_tensors(layer.wo,        LLM_TENSOR_ATTN_OUT,  i);
-            exl3_side_tensors(layer.wqkv,      LLM_TENSOR_ATTN_QKV,  i);
-            exl3_side_tensors(layer.wqkv_gate, LLM_TENSOR_ATTN_GATE, i);
-            exl3_side_tensors(layer.ffn_gate,  LLM_TENSOR_FFN_GATE,  i);
-            exl3_side_tensors(layer.ffn_up,    LLM_TENSOR_FFN_UP,    i);
-            exl3_side_tensors(layer.ffn_down,  LLM_TENSOR_FFN_DOWN,  i);
+            exl3_side_tensors(layer.wq,                 LLM_TENSOR_ATTN_Q,            i);
+            exl3_side_tensors(layer.wk,                 LLM_TENSOR_ATTN_K,            i);
+            exl3_side_tensors(layer.wv,                 LLM_TENSOR_ATTN_V,            i);
+            exl3_side_tensors(layer.wo,                 LLM_TENSOR_ATTN_OUT,          i);
+            exl3_side_tensors(layer.wqkv,               LLM_TENSOR_ATTN_QKV,          i);
+            exl3_side_tensors(layer.wqkv_gate,          LLM_TENSOR_ATTN_GATE,         i);
+            exl3_side_tensors(layer.wqkv_z,             LLM_TENSOR_ATTN_QKV_GATE,     i);
+            exl3_side_tensors(layer.index_q_proj,       LLM_TENSOR_INDEXER_Q_PROJ,    i);
+            exl3_side_tensors(layer.index_k_proj,       LLM_TENSOR_INDEXER_K_PROJ,    i);
+            exl3_side_tensors(layer.ple_key,            LLM_TENSOR_PLE_KEY,           i);
+            exl3_side_tensors(layer.ple_value,          LLM_TENSOR_PLE_VALUE,         i);
+            exl3_side_tensors(layer.hc_attn_down,       LLM_TENSOR_HC_ATTN_DOWN,      i);
+            exl3_side_tensors(layer.hc_attn_up,         LLM_TENSOR_HC_ATTN_UP,        i);
+            exl3_side_tensors(layer.hc_attn_inject,     LLM_TENSOR_HC_ATTN_INJECT,    i);
+            exl3_side_tensors(layer.hc_attn_down_inject, LLM_TENSOR_HC_ATTN_DOWN_INJECT, i);
+            exl3_side_tensors(layer.hc_ffn_down,        LLM_TENSOR_HC_FFN_DOWN,       i);
+            exl3_side_tensors(layer.hc_ffn_up,          LLM_TENSOR_HC_FFN_UP,         i);
+            exl3_side_tensors(layer.hc_ffn_inject,      LLM_TENSOR_HC_FFN_INJECT,     i);
+            exl3_side_tensors(layer.hc_ffn_down_inject, LLM_TENSOR_HC_FFN_DOWN_INJECT, i);
+            exl3_side_tensors(layer.ffn_gate,           LLM_TENSOR_FFN_GATE,          i);
+            exl3_side_tensors(layer.ffn_up,             LLM_TENSOR_FFN_UP,            i);
+            exl3_side_tensors(layer.ffn_down,           LLM_TENSOR_FFN_DOWN,          i);
+            exl3_side_tensors(layer.ffn_gate_shexp,     LLM_TENSOR_FFN_GATE_SHEXP,    i);
+            exl3_side_tensors(layer.ffn_up_shexp,       LLM_TENSOR_FFN_UP_SHEXP,      i);
+            exl3_side_tensors(layer.ffn_down_shexp,     LLM_TENSOR_FFN_DOWN_SHEXP,    i);
             const char * cpu_exl3 = getenv("GGML_CPU_EXL3");
             if (cpu_exl3 && strcmp(cpu_exl3, "1") == 0) {
                 exl3_side_tensors(layer.ffn_gate_exps,    LLM_TENSOR_FFN_GATE_EXPS,    i);
@@ -2684,12 +2715,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 exl3_side_tensors(layer.ffn_down_exps,    LLM_TENSOR_FFN_DOWN_EXPS,    i);
                 exl3_side_tensors(layer.ffn_gate_up_exps, LLM_TENSOR_FFN_GATE_UP_EXPS, i);
             }
-            exl3_side_tensors(layer.ssm_in,    LLM_TENSOR_SSM_IN,    i);
-            exl3_side_tensors(layer.ssm_out,   LLM_TENSOR_SSM_OUT,   i);
-            exl3_side_tensors(layer.ssm_alpha, LLM_TENSOR_SSM_ALPHA, i);
-            exl3_side_tensors(layer.ssm_beta,  LLM_TENSOR_SSM_BETA,  i);
+            exl3_side_tensors(layer.ssm_in,             LLM_TENSOR_SSM_IN,            i);
+            exl3_side_tensors(layer.ssm_out,            LLM_TENSOR_SSM_OUT,           i);
+            exl3_side_tensors(layer.ssm_alpha,          LLM_TENSOR_SSM_ALPHA,         i);
+            exl3_side_tensors(layer.ssm_beta,           LLM_TENSOR_SSM_BETA,          i);
+            exl3_side_tensors(layer.ssm_beta_alpha_cat, LLM_TENSOR_SSM_BETA_ALPHA_CAT, i);
             exl3_side_tensors(layer.nextn.eh_proj,          LLM_TENSOR_NEXTN_EH_PROJ,          i);
             exl3_side_tensors(layer.nextn.shared_head_head, LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, i);
+            exl3_side_tensors(layer.nextn.hc_head_down,     LLM_TENSOR_NEXTN_HC_HEAD_DOWN,     i);
+            exl3_side_tensors(layer.nextn.hc_head_up,       LLM_TENSOR_NEXTN_HC_HEAD_UP,       i);
         }
         if (ml.get_tensor_meta(tn(LLM_TENSOR_EXL3_HAD128, "weight").str().c_str()) != nullptr) {
             exl3_had128 = create_tensor(tn(LLM_TENSOR_EXL3_HAD128, "weight"), {128, 128}, exl3_sides.empty() ? (TENSOR_NOT_REQUIRED | TENSOR_SKIP) : 0);
@@ -2888,6 +2922,34 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     load_arch_data_post();
     if (llama_moe_nvme_enabled()) {
         llama_moe_nvme_setup(*this, ml); // fork (NVMETIER)
+    }
+
+    // fork [PLERAM] (Jake 12-04: the n-gram table belongs in host RAM, not VRAM and not read lazily from disk). The
+    // lazily mapped qwen4exp per_layer_token_embd (14-22 GB) stays a CPU tensor at the same address; its pages are
+    // replaced in place by anonymous RAM holding the same bytes, so every gather path is unchanged and no request ever
+    // waits on a disk read or loses the table to page-cache eviction. On by default when the table fits with the RAM
+    // headroom left free; otherwise (or LLAMA_PLE_RESIDENT=0) the old on-demand reads stay. LLAMA_PLE_RESIDENT=1 skips
+    // the RAM check. A LLAMA_PLE_PROFILE row cache takes precedence.
+    if (per_layer_tok_embd && arch == LLM_ARCH_QWEN4EXP && can_prefetch.count(per_layer_tok_embd) &&
+            !(getenv("LLAMA_PLE_PROFILE") && *getenv("LLAMA_PLE_PROFILE"))) {
+        const char * env = getenv("LLAMA_PLE_RESIDENT");
+        const bool force = env && atoi(env) == 1;
+        const bool off   = env && (strcmp(env, "0") == 0 || strcmp(env, "off") == 0);
+        const size_t bytes = ggml_nbytes(per_layer_tok_embd);
+        const size_t avail = llama_moe_arena::available_memory();
+        const size_t floor = llama_moe_arena::ram_headroom();
+        const bool fits = avail > 1 && avail > floor && bytes <= avail - floor;
+        if (off) {
+            LLAMA_LOG_INFO("%s: [PLERAM] n-gram table read on demand (LLAMA_PLE_RESIDENT=0)\n", __func__);
+        } else if (!fits && !force) {
+            LLAMA_LOG_WARN("%s: [PLERAM] n-gram table %zu MiB read on demand from the file: %zu MiB RAM available, "
+                    "%zu MiB kept free (LLAMA_PLE_RESIDENT=1 forces it into RAM)\n",
+                    __func__, bytes >> 20, avail >> 20, floor >> 20);
+        } else if (llama_ple_make_resident(per_layer_tok_embd)) {
+            can_prefetch.erase(per_layer_tok_embd); // resident: page read-ahead has nothing to do
+            LLAMA_LOG_INFO("%s: [PLERAM] n-gram table '%s' %zu MiB resident in host RAM (not VRAM, no disk reads; "
+                    "LLAMA_PLE_RESIDENT=0 = on-demand reads)\n", __func__, per_layer_tok_embd->name, bytes >> 20);
+        }
     }
 
     if (const char * profile = getenv("LLAMA_PLE_PROFILE"); profile && *profile && per_layer_tok_embd) {
@@ -3202,6 +3264,9 @@ void llama_model_base::load_tensors_hadamard() {
                 }
             }
             if (weight == nullptr) {
+                if (ml && ml->is_tensor_skipped(weight_name)) {
+                    continue;
+                }
                 throw std::runtime_error(format("prism.hadamard weight not found: %s", weight_name.c_str()));
             }
             if (weight->ne[0] % block_size != 0) {
@@ -4689,18 +4754,38 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         };
 
                         if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
-                            // QSA runs on the dense-attention layers only
-                            filter_idx = [&](uint32_t il) {
-                                return il < hparams.n_layer() && !hparams.is_recr(il);
-                            };
+                            bool trunk_has_qsa = false;
+                            for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                                if (!hparams.is_recr(il) && hparams.dsv4_compress_ratios[il] > 0) {
+                                    trunk_has_qsa = true;
+                                    break;
+                                }
+                            }
+                            if (trunk_has_qsa) {
+                                // QSA runs on the dense-attention layers with nonzero compress ratio
+                                filter_idx = [&](uint32_t il) {
+                                    return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.dsv4_compress_ratios[il] > 0;
+                                };
+                            }
                         }
 
-                        // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
+                        // the MTP draft context holds the MTP block alone: its attention and optional indexer, no recurrent layer
                         if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
                             filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                             filter_recr = [&](uint32_t)    { return false; };
-                            if (filter_idx) {
-                                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                            bool mtp_has_qsa = false;
+                            if (hparams.indexer_head_size > 0) {
+                                for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all; ++il) {
+                                    if (!hparams.is_recr(il) && hparams.dsv4_compress_ratios[il] > 0) {
+                                        mtp_has_qsa = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (mtp_has_qsa) {
+                                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer() && hparams.dsv4_compress_ratios[il] > 0; };
+                            } else {
+                                filter_idx = nullptr;
                             }
                         }
                     }
@@ -5031,6 +5116,10 @@ int32_t llama_model_n_embd_inp(const llama_model * model) {
 
 int32_t llama_model_n_embd_out(const llama_model * model) {
     return model->hparams.n_embd_out();
+}
+
+int32_t llama_model_n_embd_nextn(const llama_model * model) {
+    return model->hparams.n_embd_nextn();
 }
 
 int32_t llama_model_n_layer(const llama_model * model) {
