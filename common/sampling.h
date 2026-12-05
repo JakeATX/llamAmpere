@@ -121,6 +121,13 @@ bool common_sampler_backend_verify_ready(const struct common_sampler * gsmpl);
 // unchanged CPU chain finishes the sampling. Returns the chain to install with llama_set_sampler, or nullptr
 // when the request is not eligible (no leading top-k, grammar, greedy). The chain is owned by gsmpl.
 struct llama_sampler * common_sampler_get_topk_backend(struct common_sampler * gsmpl, const struct llama_model * model);
+// True when an attached reasoning-budget sampler has reached REASONING_BUDGET_DONE and can only
+// ban single-token start sequences (-INFINITY); populates `bans` with those token IDs.
+bool common_sampler_reasoning_done_bans(const struct common_sampler * gsmpl, std::vector<llama_token> & bans);
+// Re-arm the card-side top-K candidate download once an attached reasoning-budget sampler reaches
+// REASONING_BUDGET_DONE with only single-token -INFINITY start-tag bans (exact match with CPU apply).
+// Caller MUST detach any previously installed topk_backend via llama_set_sampler(..., nullptr) first.
+struct llama_sampler * common_sampler_rearm_topk_backend(struct common_sampler * gsmpl, const struct llama_model * model);
 bool common_sampler_topk_backend_ready(const struct common_sampler * gsmpl);
 
 // extended sampling implementation:

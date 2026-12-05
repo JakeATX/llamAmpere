@@ -535,6 +535,19 @@ static bool server_topk_plain_enabled() {
     return on;
 }
 
+// [Q4S-WIN] Re-arm GPU top-K candidate download once a closed think block reaches REASONING_BUDGET_DONE
+// with only single-token -INFINITY start-tag bans (LLAMA_Q4S_WIN_TOPK_REARM=0 disables; default follows Q4S_WIN).
+static bool server_q4s_win_topk_rearm_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_Q4S_WIN_TOPK_REARM");
+        if (e != nullptr && e[0] != '\0') {
+            return std::atoi(e) != 0;
+        }
+        return server_q4s_win_enabled();
+    }();
+    return on;
+}
+
 // [SELFCOMMIT] LLAMA_SELFCOMMIT=1 / GGML_CUDA_SELFCOMMIT=1 (default off): hold ctx_tgt synchronization across
 // post_decode() after decode()'s sync on plain generation steps so sampling skips the redundant 2nd stream sync.
 static bool server_selfcommit_enabled() {
@@ -1550,6 +1563,10 @@ struct server_slot {
     // fork NOCUTOFF: think-block tracker (outside the sampler chain) and the answer reserve, sized at the first token
     llama_sampler_ptr think_tracker;
     int32_t answer_reserve = -1;
+    // [Q4S-WIN] Track GPU top-K backend sampler across think-block close -> REASONING_BUDGET_DONE re-arm
+    bool spec_topk_rearm_eligible      = false;
+    bool spec_topk_dropped_for_think   = false;
+    bool spec_topk_rearmed_for_rbudget = false;
 
     size_t last_nl_pos = 0;
 
@@ -1992,6 +2009,9 @@ struct server_slot {
         n_predict_max = -1;
         think_tracker.reset();
         answer_reserve = -1;
+        spec_topk_rearm_eligible      = false;
+        spec_topk_dropped_for_think   = false;
+        spec_topk_rearmed_for_rbudget = false;
 
         llama_set_sampler(ctx_tgt, id, nullptr);
 
@@ -6062,6 +6082,10 @@ private:
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
+            slot.spec_topk_rearm_eligible      = false;
+            slot.spec_topk_dropped_for_think   = false;
+            slot.spec_topk_rearmed_for_rbudget = false;
+
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
                 bool enabled = llama_set_sampler(ctx_tgt, slot.id,
@@ -6078,6 +6102,7 @@ private:
                     slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
                     enabled = false;
                 }
+                slot.spec_topk_rearm_eligible = enabled && speculative_topk;
                 if (speculative_sampler) {
                     if (!slot.can_speculate()) {
                         SLT_INF(slot, "TOPK-PLAIN: top-K candidate download %s\n", enabled ? "enabled" : "unavailable; using full rows");
@@ -6165,6 +6190,10 @@ private:
             llama_sampler * tracker = slot.think_tracker.release();
             if (tracker && common_reasoning_budget_get_state(tracker) == REASONING_BUDGET_COUNTING) {
                 llama_set_sampler(slot.ctx_tgt, slot.id, nullptr); // the tracker moves into the chain
+                slot.spec_topk_rearmed_for_rbudget = false;
+                if (slot.spec_topk_rearm_eligible) {
+                    slot.spec_topk_dropped_for_think = true;
+                }
             }
             const llama_token tok = common_sampler_reasoning_rescue_eog(slot.smpl.get(), &tracker);
             slot.think_tracker.reset(tracker);
@@ -6248,6 +6277,10 @@ private:
                     if (tracker && common_reasoning_budget_get_state(tracker) == REASONING_BUDGET_COUNTING) {
                         // the tracker moves into the chain: sampling continues on the CPU from here
                         llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                        slot.spec_topk_rearmed_for_rbudget = false;
+                        if (slot.spec_topk_rearm_eligible) {
+                            slot.spec_topk_dropped_for_think = true;
+                        }
                     }
                     if (common_sampler_reasoning_close(slot.smpl.get(), &tracker)) {
                         SLT_INF(slot, "think loop guard: period %d loop (token %d) in the think block, closing it, n_gen = %d\n",
@@ -6351,6 +6384,10 @@ private:
                     if (tracker && common_reasoning_budget_get_state(tracker) == REASONING_BUDGET_COUNTING) {
                         // the tracker moves into the chain: sampling continues on the CPU from here
                         llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                        slot.spec_topk_rearmed_for_rbudget = false;
+                        if (slot.spec_topk_rearm_eligible) {
+                            slot.spec_topk_dropped_for_think = true;
+                        }
                     }
                     if (common_sampler_reasoning_close(slot.smpl.get(), &tracker)) {
                         SLT_INF(slot, "answer reserve: closing the think block, n_gen = %d, left = %d, reserve = %d\n",
@@ -6360,6 +6397,9 @@ private:
                         // the reply with no answer). Ban the start tag from here so the answer gets written
                         if (server_reserve_no_reopen() && common_sampler_reasoning_block_reopen(slot.smpl.get())) {
                             SLT_INF(slot, "%s", "answer reserve: think block stays closed (no re-open)\n");
+                            if (slot.spec_topk_rearm_eligible && !slot.spec_topk_rearmed_for_rbudget) {
+                                slot.spec_topk_dropped_for_think = true;
+                            }
                         }
                     }
                     slot.think_tracker.reset(tracker);
@@ -6442,6 +6482,35 @@ private:
         }
 
         SLT_DBG(slot, "n_gen = %d, n_remaining = %d, next token: %5d '%s'\n", (int) slot.stats.n_gen, slot.n_remaining(), result.tok, token_str.c_str());
+
+        if (last_in_group && slot.has_next_token && slot.smpl && server_q4s_win_topk_rearm_enabled()) {
+            std::vector<llama_token> done_bans;
+            if (slot.spec_topk_rearmed_for_rbudget) {
+                if (!common_sampler_reasoning_done_bans(slot.smpl.get(), done_bans)) {
+                    llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                    slot.spec_topk_rearmed_for_rbudget = false;
+                    slot.spec_topk_dropped_for_think   = slot.spec_topk_rearm_eligible;
+                }
+            } else if (slot.spec_topk_dropped_for_think &&
+                    common_sampler_reasoning_done_bans(slot.smpl.get(), done_bans)) {
+                llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                llama_sampler * topk = common_sampler_rearm_topk_backend(slot.smpl.get(), model_tgt);
+                if (topk != nullptr) {
+                    const bool enabled = llama_set_sampler(slot.ctx_tgt, slot.id, topk);
+                    if (enabled && common_sampler_topk_backend_ready(slot.smpl.get())) {
+                        slot.spec_topk_dropped_for_think   = false;
+                        slot.spec_topk_rearmed_for_rbudget = true;
+                        SLT_INF(slot, "[Q4S-WIN] re-armed GPU top-K backend sampler after think-block close (n_gen = %d, bans = %zu)\n",
+                                (int) slot.stats.n_gen, done_bans.size());
+                    } else {
+                        llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                        slot.spec_topk_dropped_for_think = false;
+                    }
+                } else {
+                    slot.spec_topk_dropped_for_think = false;
+                }
+            }
+        }
 
         return slot.has_next_token; // continue
     }
@@ -11630,6 +11699,14 @@ private:
                         accepted.push_back(slot.spec_replay_token);
                         common_sampler_copy(slot.spec_smpl_after_verify.get(), slot.smpl.get());
                         slot.spec_smpl_after_verify.reset();
+                        if (slot.spec_topk_rearmed_for_rbudget) {
+                            std::vector<llama_token> check_bans;
+                            if (!common_sampler_reasoning_done_bans(slot.smpl.get(), check_bans)) {
+                                llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                                slot.spec_topk_rearmed_for_rbudget = false;
+                                slot.spec_topk_dropped_for_think   = slot.spec_topk_rearm_eligible;
+                            }
+                        }
                     } else if (par_done) {
                         slot.par_kind = 0;
                         if (slot.par_err) {
@@ -11929,6 +12006,14 @@ private:
                         slot.prompt.tokens.keep_first(ckpt_n_tokens);
                         GGML_ASSERT(smpl_save);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        if (slot.spec_topk_rearmed_for_rbudget) {
+                            std::vector<llama_token> check_bans;
+                            if (!common_sampler_reasoning_done_bans(slot.smpl.get(), check_bans)) {
+                                llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                                slot.spec_topk_rearmed_for_rbudget = false;
+                                slot.spec_topk_dropped_for_think   = slot.spec_topk_rearm_eligible;
+                            }
+                        }
 
                         slot.spec_restore_rounds += 1;
                         slot.spec_restore_us     += (uint64_t) (ggml_time_us() - t_restore0);
