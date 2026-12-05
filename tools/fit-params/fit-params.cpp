@@ -48,7 +48,7 @@ int llama_fit_params(int argc, char ** argv) {
                 params.fit_params_target.data(), params.fit_params_min_ctx,
                 nullptr,
                 params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
-                nullptr, 0, false, nullptr, nullptr, moe_mode, &moe_placement, params.kv_gpu_tokens_explicit);
+                nullptr, 0, false, nullptr, nullptr, true, moe_mode, &moe_placement, params.kv_gpu_tokens_explicit);
         if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
             LOG_ERR("%s: failed to fit CLI arguments to free memory, exiting...\n", __func__);
             exit(1);
