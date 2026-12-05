@@ -1465,7 +1465,7 @@ static void common_params_fit_impl(
             fits = fits && left >= int64_t(margins_s[id]);
         }
         // fork (MOEPLACE-CTX): routed experts in a type without a fast CPU kernel (the fork's AIT/AI+ formats) make even one
-        // spilled layer slow (24gb_hq 3 users: one AIT4_U layer on the CPU, 270 ms per verify vs 50 ms), and several slots
+        // spilled layer slow (24gb_hq 3 users: one AIT4_U layer on the CPU, ~250-290 ms per draft round vs ~15-30 ms at 2 users), and several slots
         // pay that for every user. When the fit owns the context, shrink it (not below 64K tokens per slot or --fit-ctx; -c 0 never shrinks) to keep every
         // expert on the GPU before partial placement. An explicit -c is kept; the log says which -c would keep them.
         bool slow_cpu_experts = false;
@@ -1533,12 +1533,17 @@ static void common_params_fit_impl(
                     restore_extra();
                 }
             } else {
-                const uint32_t keep = search(std::max<uint32_t>(1, (8192u * n_seq_ctx + step - 1) / step), hi_units);
-                restore_extra();
-                LOG_WRN("%s: MoE placement: ctx %" PRIu32 " (%s) does not leave room for every expert on the GPU, and this model's expert "
-                    "type has no fast CPU kernel, so each expert layer left in system RAM is slow%s\n", __func__, cparams->n_ctx,
-                    n_ctx_auto ? "full context requested" : "set by -c",
-                    keep ? string_format(" (-c %u or less keeps every expert on the GPU)", keep * step).c_str() : "");
+                // the fit runs several times per boot (KVGPU, DRAFTCAP refits): search and warn once per (ctx, slots)
+                static std::atomic<int64_t> last_hint_sig{-1};
+                const int64_t hint_sig = (int64_t(cparams->n_ctx) << 16) | n_seq_ctx;
+                if (last_hint_sig.exchange(hint_sig, std::memory_order_relaxed) != hint_sig) {
+                    const uint32_t keep = search(std::max<uint32_t>(1, (8192u * n_seq_ctx + step - 1) / step), hi_units);
+                    restore_extra();
+                    LOG_WRN("%s: MoE placement: ctx %" PRIu32 " (%s) does not leave room for every expert on the GPU, and this model's expert "
+                        "type has no fast CPU kernel, so each expert layer left in system RAM is slow%s\n", __func__, cparams->n_ctx,
+                        n_ctx_auto ? "full context requested" : "set by -c",
+                        keep ? string_format(" (-c %u or less keeps every expert on the GPU)", keep * step).c_str() : "");
+                }
             }
         }
         if (fits) {
