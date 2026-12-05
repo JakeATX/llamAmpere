@@ -313,6 +313,11 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
         const char * value = getenv("GGML_SJKVARN_COMPACT_HEADS4");
         return value && strcmp(value, "1") == 0;
     }();
+    // [Q4_SJKVARN_COMPACT] Opt-in unlock for 16-query-head / 2-KV-head (gqa=8 == ncols2) QSA models (default OFF).
+    static const bool q4_heads16 = [] {
+        const char * value = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT");
+        return value && atoi(value) != 0;
+    }();
     if (mode == 0) {
         return false;
     }
@@ -325,11 +330,14 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     float max_bias;
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(max_bias));
+    const bool heads_ok = (Q->ne[2] == 24 && (K->ne[2] == 2 || (heads4 && K->ne[2] == 4))) ||
+            (q4_heads16 && Q->ne[2] == 16 && K->ne[2] == 2);
     if ((cc != 800 && cc != 860) || !ampere_mma_available(cc) || max_bias != 0.0f || dst->src[5] == nullptr || dst->src[6] == nullptr ||
+            ggml_flash_attn_ext_get_lse(dst) != nullptr ||
             ggml_get_op_params_i32(dst, 5) != ((4 << 8) | 4) || ggml_get_op_params_i32(dst, 7) != GGML_TYPE_F32 ||
             ggml_cuda_fattn_sj_kvarn_rot(dst) || Q->type != GGML_TYPE_F32 || Q->ne[0] != 256 || Q->nb[0] != sizeof(float) ||
-            Q->ne[1] < 1 || Q->ne[1] > 5 || Q->ne[2] != 24 || Q->ne[3] != 1 ||
-            K->ne[0] != 256 || V->ne[0] != 256 || (K->ne[2] != 2 && !(heads4 && K->ne[2] == 4)) || V->ne[2] != K->ne[2] || K->ne[3] != 1 || V->ne[3] != 1 ||
+            Q->ne[1] < 1 || Q->ne[1] > 5 || !heads_ok || Q->ne[3] != 1 ||
+            K->ne[0] != 256 || V->ne[0] != 256 || V->ne[2] != K->ne[2] || K->ne[3] != 1 || V->ne[3] != 1 ||
             (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0 && K->type != GGML_TYPE_TQ6_0) || V->type != K->type ||
             dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || mask == nullptr || mask->type != GGML_TYPE_F16 ||
             mask->nb[0] != sizeof(half) || mask->ne[0] < positions || mask->ne[1] < Q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
@@ -340,6 +348,15 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
     const int capacity = int(GGML_PAD(std::min(positions, bound*Q->ne[1]), 256));
     if (capacity >= positions/2) {
         return false;
+    }
+    if (q4_heads16 && Q->ne[2] == 16) {
+        static bool logged_q4 = false;
+        if (!logged_q4) {
+            logged_q4 = true;
+            GGML_LOG_INFO("[Q4_SJKVARN_COMPACT] engaged (n_q=%lld, hq=%lld, hkv=%lld, pos=%lld, bound=%lld, cap=%d)\n",
+                (long long) Q->ne[1], (long long) Q->ne[2], (long long) K->ne[2],
+                (long long) positions, (long long) bound, capacity);
+        }
     }
     const int queries = int(Q->ne[1]);
     const int hkv = int(K->ne[2]); // 2 (main model of the QSA lane) or 4 (Swift / Qwen3.8-27B)
@@ -405,6 +422,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
     out.src[3] = &m;
     out.src[5] = nullptr;
     out.src[6] = nullptr;
+    out.src[8] = nullptr;
     for (int i : {4, 5, 6, 7}) {
         ggml_set_op_params_i32(&out, i, 0);
     }
