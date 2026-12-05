@@ -540,6 +540,8 @@ private:
     llama_memory_ptr memory;
 
     bool inkkv_dual_reserve_busy = false; // graph_reserve: INKKV v2 one- + several-sequence reserve in progress
+    // Declared before moe_cache: ONEGRAPH's destructor synchronizes these backends.
+    std::vector<ggml_backend_ptr> backends;
     llama_moe_cache_ptr moe_cache;
     std::unique_ptr<llama_peer_experts> moe_peer; // [PEERX] GGML_PEER_EXPERTS second-card expert tier, or nullptr
 
@@ -836,7 +838,6 @@ private:
     uint32_t pp_plan_count = 0;
 
     ggml_backend_t backend_cpu = nullptr;
-    std::vector<ggml_backend_ptr> backends;
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;
