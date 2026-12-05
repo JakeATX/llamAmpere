@@ -87,13 +87,8 @@ static bool ai65vf_q4_glu_on() {
     return on;
 }
 
-static bool ai65vf_q4_sk_maxshm_on() {
-    static const bool on = ai65vf_env_int("GGML_CUDA_Q4_AI65_SK_MAXSHM", 0) != 0;
-    return on;
-}
-
-static bool ai65vf_q4_k512_dp4a_on() {
-    static const bool on = ai65vf_env_int("GGML_CUDA_Q4_AI65_K512_DP4A", 0) != 0;
+static bool ai65vf_q4_w8_on() {
+    static const bool on = ai65vf_env_int("GGML_CUDA_Q4_AI65_W8", 0) != 0;
     return on;
 }
 
@@ -737,7 +732,7 @@ k_ai65nl_verify_dp4a(
 //   Reuses ai_prep_cache (either AI65 S128 or cross-format AI4_PREP_PLAIN!), zero-memset SK=2!
 // =================================================================================================
 template <int WARPS, bool S256, bool SPLIT_K, bool MAX_SHM = false>
-static __global__ void __launch_bounds__(WARPS * 32, (WARPS == 3) ? 4 : 3)
+static __global__ void __launch_bounds__(WARPS * 32, (WARPS == 3) ? 4 : ((WARPS == 8) ? 2 : 3))
 k_ai65nl_verify_imma(
         const uint8_t * __restrict__ W,
         const int8_t  * __restrict__ Xq,
@@ -2079,7 +2074,7 @@ bool ggml_cuda_ai65nl_verify_fast_try(
     cudaStream_t stream = ctx.stream();
     const ai65vf::SkWorkspace ws = can_sk ? ai65vf::get_sk_workspace(ctx, stream) : ai65vf::SkWorkspace{};
     const bool use_sk = (ws.part != nullptr && ws.cnt != nullptr);
-    const bool use_sk_max_shm = use_sk && ai65vf_q4_sk_maxshm_on() && (nslabs * 2 > nsm * 3 && nslabs * 2 <= nsm * 5);
+    const bool use_w8 = (!use_sk) && ai65vf_q4_w8_on() && nslabs <= nsm * 3 && nk >= 32 && (nk % 8) == 0;
     const bool use_max_shm = (!use_sk) && (nslabs > nsm * 3 && nslabs <= nsm * 5);
 
     const int device    = ctx.device;
@@ -2113,21 +2108,16 @@ bool ggml_cuda_ai65nl_verify_fast_try(
     auto dispatch_imma = [&](const int8_t * qp, const float * sp, bool s256) {
         const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
         if (use_sk) {
-            if (use_sk_max_shm) {
-                if (s256) {
-                    if (use3) ai65vf::launch_imma_impl<3, true,  true,  true >(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
-                    else      ai65vf::launch_imma_impl<4, true,  true,  true >(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
-                } else {
-                    if (use3) ai65vf::launch_imma_impl<3, false, true,  true >(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
-                    else      ai65vf::launch_imma_impl<4, false, true,  true >(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
-                }
-            } else if (s256) {
+            if (s256) {
                 if (use3) ai65vf::launch_imma_impl<3, true,  true,  false>(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
                 else      ai65vf::launch_imma_impl<4, true,  true,  false>(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
             } else {
                 if (use3) ai65vf::launch_imma_impl<3, false, true,  false>(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
                 else      ai65vf::launch_imma_impl<4, false, true,  false>(W, qp, sp, Y, ws.part, ws.cnt, M, T, K, device, stream);
             }
+        } else if (use_w8) {
+            if (s256) ai65vf::launch_imma_impl<8, true,  false, true >(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+            else      ai65vf::launch_imma_impl<8, false, false, true >(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
         } else if (use_max_shm) {
             if (s256) {
                 if (use3) ai65vf::launch_imma_impl<3, true,  false, true >(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
@@ -2168,11 +2158,6 @@ bool ggml_cuda_ai65nl_verify_fast_try(
     const bool is_256    = (K & 255) == 0;
     const int  n_rot     = is_256 ? (K >> 8) : nk;
     const bool dp4a_sk   = use_sk && (n_rot >= 8);
-    if (aligned16 && is_256 && K == 512 && ai65vf_q4_k512_dp4a_on() && mode != 2) {
-        ai65vf::launch_dp4a_t<2, 256, false>(W, X, Y, nullptr, nullptr, M, T, K, device, stream);
-        CUDA_CHECK(cudaGetLastError());
-        return true;
-    }
     const bool want_dp4a = aligned16 && (mode == 1);
 
     if (want_dp4a) {

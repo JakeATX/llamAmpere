@@ -9227,9 +9227,9 @@ private:
                         }();
                         const int32_t spec_n_max = common_speculative_n_max(spec.get());
                         const int32_t eff_draft_max = (server_q4s_win_enabled() && spec_n_max > 0 &&
-                                params_base.speculative.copy_tail <= 0 && params_base.speculative.copy_first <= 0 &&
+                                params_base.speculative.copy_tail <= 0 &&
                                 !params_base.speculative.grammar_forced)
-                            ? std::min(n_draft_max, spec_n_max)
+                            ? std::min(n_draft_max, std::max(spec_n_max, params_base.speculative.copy_first))
                             : n_draft_max;
                         const bool need_spec_state = !skip_unused_spec_state || use_ckpt_tgt || use_ckpt_dft ||
                             (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && (uint32_t) std::max(0, eff_draft_max) > llama_n_rs_seq(ctx_tgt)) ||

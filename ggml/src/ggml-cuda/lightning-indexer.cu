@@ -5,6 +5,8 @@
 #include "convert.cuh"
 #include "mma.cuh"
 
+#include <cctype>
+
 // (fork) the mask value of key i_kv in a token's mask row: an F16 row, or with mrange an I32 pair [lo, hi) of the keys
 // that get 0 (every other key gets -inf). The F16 masks hold only 0 and -inf, so the sums are the same bit for bit.
 static __device__ __forceinline__ float lightning_indexer_mask(const half * m_row, const int64_t i_kv, const bool mrange) {
@@ -1034,10 +1036,25 @@ static __global__ void __launch_bounds__(256) lightning_indexer_kernel_rows(
 // shrinks q_s from 16 KB (MAXT=8) to 8 KB (MAXT=4), keeps K in compact uint2 (half4) registers via
 // streaming __ldcs (avoids thrashing the 6 MB L2 with 73 MB/rd of cold pooled K), caches mrange [lo,hi)
 // in shared memory, and reproduces lightning_indexer_kernel_rows bit-for-bit (0-ULP).
+// Returns: -1 = auto (engage above 65,536 pools, >262K ctx), 0 = off, 1 = force on, 2 = in-op 0-ULP check.
 static int q4_lid_fast_mode() {
     static const int m = [] {
         const char * e = getenv("GGML_CUDA_Q4_LID_FAST");
-        if (!e || !*e || strcmp(e, "0") == 0) {
+        if (!e || !*e) {
+            return -1;
+        }
+        auto eq_ci = [](const char * a, const char * b) {
+            for (; *a && *b; ++a, ++b) {
+                if (std::tolower((unsigned char) *a) != std::tolower((unsigned char) *b)) {
+                    return false;
+                }
+            }
+            return *a == '\0' && *b == '\0';
+        };
+        if (eq_ci(e, "auto")) {
+            return -1;
+        }
+        if (eq_ci(e, "0") || eq_ci(e, "off") || eq_ci(e, "false") || eq_ci(e, "no")) {
             return 0;
         }
         return strcmp(e, "2") == 0 ? 2 : 1;
@@ -1919,7 +1936,8 @@ static void lightning_indexer_launch_rows(
             q_d, kp, w_d, m_d, out, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3,
             kstride, kstream, nbw1, nbw3, nbm1, nbm3, nem3, mrange, rows_skip_dead, krows);
     } else if (tk == GGML_TYPE_F16) {
-        const int lid_fast = q4_lid_fast_mode();
+        const int lid_cfg  = q4_lid_fast_mode();
+        const int lid_fast = (lid_cfg < 0) ? ((n_kv > 65536) ? 1 : 0) : lid_cfg;
         const bool fast_ok = (NE == 128 && NH == 4 && lid_fast > 0 && n_batch >= 1 && n_batch <= 4 &&
                 (((uintptr_t) kp) & 7u) == 0 && (kstride & 7u) == 0 && (kstream & 7u) == 0);
         if constexpr (NE == 128 && NH == 4) {

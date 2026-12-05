@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <vector>
 #include <cstring>
 #include <cstdlib>
@@ -181,7 +182,30 @@ bool llama_ple_make_resident(const ggml_tensor * tensor) {
         LLAMA_LOG_WARN("%s: [PLERAM] cannot allocate %zu MiB of RAM (%s); table read on demand\n", __func__, len >> 20, strerror(errno));
         return false;
     }
-    madvise(buf, len, MADV_HUGEPAGE);
+    // Avoid synchronous THP 2 MiB compaction stalls (150+ s) when free RAM is fragmented or swap is full.
+    bool use_hugepage = false;
+    if (const char * hp = getenv("LLAMA_PLE_HUGEPAGE"); hp && *hp) {
+        use_hugepage = atoi(hp) != 0;
+    } else if (FILE * fp = fopen("/proc/meminfo", "r")) {
+        size_t mem_free_kb = 0, swap_total_kb = 0, swap_free_kb = 0;
+        char line[128];
+        while (fgets(line, sizeof(line), fp)) {
+            unsigned long long kb = 0;
+            if (sscanf(line, "MemFree: %llu kB", &kb) == 1) {
+                mem_free_kb = (size_t) kb;
+            } else if (sscanf(line, "SwapTotal: %llu kB", &kb) == 1) {
+                swap_total_kb = (size_t) kb;
+            } else if (sscanf(line, "SwapFree: %llu kB", &kb) == 1) {
+                swap_free_kb = (size_t) kb;
+            }
+        }
+        fclose(fp);
+        const size_t need_kb = (len >> 10) + (2ull << 20); // len + 2 GiB headroom
+        use_hugepage = mem_free_kb >= need_kb && (swap_total_kb == 0 || swap_free_kb >= (1ull << 20));
+    }
+    if (use_hugepage) {
+        madvise(buf, len, MADV_HUGEPAGE);
+    }
     constexpr size_t chunk = 64ull << 20;
     for (size_t off = 0; off < len; off += chunk) {
         const size_t n = std::min(chunk, len - off);

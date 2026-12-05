@@ -191,6 +191,7 @@ R"ARCHJSON(
         {"env": "LLAMA_Q4S_WIN_TOPK_REARM",           "off": "0",    "why": "re-arm GPU top-K after think-block close under LLAMA_Q4S_WIN=1 (default ON in code)"},
         {"env": "LLAMA_PLE_HINT",                     "off": "0",    "why": "early async PLE page prefetch when falling back to on-demand disk reads (no-op when RAM-resident)"},
         {"env": "GGML_CUDA_Q4_QSA_TOPK_HIST",         "off": "0",    "why": "auto multi-CTA 11-bit histogram QSA top-K above 65,536 pools (>262K ctx; =1 forces always, =0 off)"},
+        {"env": "GGML_CUDA_Q4_LID_FAST",              "off": "0",    "why": "auto streaming F16 lightning-indexer rows kernel above 65,536 pools (>262K ctx; 0-ULP, =1 forces always, =0 off)"},
         {"env": "GGML_CUDA_Q4_SJKVARN_COMPACT_DIRECT_SEL", "off": "0", "why": "auto direct-sel O(K*T) compact union above 224K ctx (=1 forces always, =0 off)"}
       ],
       "apply_env": [
@@ -234,7 +235,6 @@ R"ARCHJSON(
         {"env": "LLAMA_SPEC_COPY_FIRST_COOL",         "value": "2",    "single_slot": true, "why": "copy-first cooldown rounds after poor span (-np 1 only)"}
       ],
       "watch": [
-        {"env": "GGML_CUDA_Q4_LID_FAST",        "why": "streaming F16 lightning-indexer rows kernel (opt-in; bit-exact, flat at 100K)"},
         {"env": "GGML_CUDA_AI4_ID_TOKEN_FIRST", "why": "BC-251: gate and up expert matmuls share one activation quantize (_VIEW, _WIDE extend it); exact, gate pending"},
         {"env": "LLAMA_MOE_COPY_DENSE",         "why": "GS12: bridge short gaps in routed expert uploads with one dense copy; exact, gate pending"}
       ],
