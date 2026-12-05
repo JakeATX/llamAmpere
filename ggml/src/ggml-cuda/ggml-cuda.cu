@@ -1441,12 +1441,14 @@ struct ggml_cuda_graph_mem_stats {
 };
 static std::mutex g_cuda_graph_mem_mtx;
 static std::unordered_map<const ggml_backend_cuda_context *, ggml_cuda_graph_mem_stats> g_cuda_graph_mem;
+static std::atomic<bool> g_cuda_graph_mem_any{false};
 
+// fork (ELASTICMEM): opt-in per backend context (enabled only when the elastic KV pool is on).
 static bool ggml_cuda_graph_mem_should_measure(const ggml_backend_cuda_context * cuda_ctx, uint64_t graph_key) {
-    if (cuda_ctx == nullptr) { return false; }
+    if (cuda_ctx == nullptr || !g_cuda_graph_mem_any.load(std::memory_order_acquire)) { return false; }
     std::lock_guard<std::mutex> lock(g_cuda_graph_mem_mtx);
     auto it = g_cuda_graph_mem.find(cuda_ctx);
-    return it == g_cuda_graph_mem.end() || (it->second.keys.size() < 256 && it->second.keys.find(graph_key) == it->second.keys.end());
+    return it != g_cuda_graph_mem.end() && it->second.keys.size() < 256 && it->second.keys.find(graph_key) == it->second.keys.end();
 }
 
 static void ggml_cuda_graph_mem_record(const ggml_backend_cuda_context * cuda_ctx, uint64_t graph_key, size_t delta) {
@@ -1479,6 +1481,7 @@ static void ggml_cuda_graph_mem_clear(const ggml_backend_cuda_context * cuda_ctx
     std::lock_guard<std::mutex> lock(g_cuda_graph_mem_mtx);
     if (erase) {
         g_cuda_graph_mem.erase(cuda_ctx);
+        g_cuda_graph_mem_any.store(!g_cuda_graph_mem.empty(), std::memory_order_release);
     } else {
         auto it = g_cuda_graph_mem.find(cuda_ctx);
         if (it != g_cuda_graph_mem.end()) {
@@ -6616,6 +6619,30 @@ static size_t ggml_backend_cuda_pool_trim_stream(ggml_backend_t backend, ggml_ba
     GGML_LOG_INFO("%s: CUDA temporary pool return bytes: released=%zu free_before=%zu free_after=%zu active_pools=%zu shared_pools=%zu\n",
             __func__, released, free_before, free_after, active_pools, shared_pools);
     return released;
+}
+
+// fork (ELASTICMEM): stream-scoped elastic VMM map/unmap (syncs only backend's own streams before unmap).
+static bool ggml_backend_cuda_elastic_set_ranges_stream(
+        ggml_backend_t backend, ggml_backend_buffer_t buf, const size_t * off, const size_t * len, int n) {
+    if (backend == nullptr || !ggml_backend_is_cuda(backend)) { return false; }
+    ggml_cuda_elastic * e = ggml_backend_cuda_buffer_elastic(buf);
+    if (e == nullptr) { return false; }
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    auto sync_own = [](void * u) { ggml_backend_cuda_sync_own_streams(static_cast<ggml_backend_cuda_context *>(u)); };
+    return ggml_cuda_elastic_set_ranges(e, off, len, n, sync_own, cuda_ctx);
+}
+
+// fork (ELASTICMEM): opt this backend context into first-instantiate CUDA graph memory readings.
+static void ggml_backend_cuda_graph_mem_enable(ggml_backend_t backend) {
+#ifdef USE_CUDA_GRAPH
+    if (backend == nullptr || !ggml_backend_is_cuda(backend)) { return; }
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    std::lock_guard<std::mutex> lock(g_cuda_graph_mem_mtx);
+    (void) g_cuda_graph_mem[cuda_ctx];
+    g_cuda_graph_mem_any.store(true, std::memory_order_release);
+#else
+    GGML_UNUSED(backend);
+#endif
 }
 
 // fork (ELASTICMEM): report device pool current/peak bytes and CUDA graph exec memory estimate (host-side reads only).
@@ -24477,6 +24504,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             return e != nullptr && ggml_cuda_elastic_set_ranges(e, off, len, n);
         };
     }
+    if (strcmp(name, "ggml_backend_cuda_elastic_set_ranges_stream") == 0) {
+        return (void *) ggml_backend_cuda_elastic_set_ranges_stream;
+    }
     if (strcmp(name, "ggml_backend_cuda_elastic_mapped") == 0) {
         return (void *) +[](ggml_backend_buffer_t buf) -> size_t {
             ggml_cuda_elastic * e = ggml_backend_cuda_buffer_elastic(buf);
@@ -24545,6 +24575,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_mem_usage") == 0) {
         return (void *) ggml_backend_cuda_mem_usage;
+    }
+    if (strcmp(name, "ggml_backend_cuda_graph_mem_enable") == 0) {
+        return (void *) ggml_backend_cuda_graph_mem_enable;
     }
     if (strcmp(name, "ggml_backend_cuda_set_mmq_id_tiled") == 0) {
         return (void *) ggml_backend_cuda_set_mmq_id_tiled;

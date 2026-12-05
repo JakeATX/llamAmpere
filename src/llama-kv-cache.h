@@ -611,6 +611,7 @@ public:
     // after turn_ubatch is split) and remaining TRANSIENT growth query (max(0, peak - cur)) for the keep line.
     std::function<bool(ggml_backend_dev_t, size_t)> elastic_make_room_prepare;
     std::function<size_t(ggml_backend_dev_t)>       elastic_transient_growth;
+    ggml_backend_t                                  elastic_be = nullptr; // fork (ELASTICMEM): owning CUDA backend for stream-scoped map/unmap
     // fork (WIN0LOAN, LLAMA_ELASTIC_KV_MU=1): the shared record pool of several slots in the VMM buffer. Records go out
     // lowest id first, so the ones in use sit below elastic_records_hw(); the context keeps the pages of the records
     // below the high-water mark plus one call's worth mapped, never fewer than LLAMA_ELASTIC_KV_MU_PCT % (default 80)

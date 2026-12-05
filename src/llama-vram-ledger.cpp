@@ -125,11 +125,11 @@ llama_vram_dev_stats llama_vram_ledger::stats(ggml_backend_dev_t dev) const {
     return st;
 }
 
-void llama_vram_ledger::log_summary(const char * tag) const {
+void llama_vram_ledger::log_summary(const char * tag, ggml_log_level level) const {
     for (const auto & sec : devices) {
         const llama_vram_dev_stats st = stats(sec.dev);
         const char * dev_name = sec.dev ? ggml_backend_dev_name(sec.dev) : "none";
-        LLAMA_LOG_WARN("%s: [VRAM] %s dev=%s free=%.1f/%.1f MiB kv_mapped=%.1f MiB kv_live_need=%.1f MiB "
+        llama_log_internal(level, "%s: [VRAM] %s dev=%s free=%.1f/%.1f MiB kv_mapped=%.1f MiB kv_live_need=%.1f MiB "
                 "reclaimable_own=%.1f MiB transient_peak=%.1f MiB (cur=%.1f) free_for_borrow=%.1f MiB\n",
                 __func__, tag ? tag : "status", dev_name,
                 st.dev_free / 1048576.0, st.dev_total / 1048576.0,

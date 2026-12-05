@@ -69,7 +69,7 @@ public:
     size_t               free_for_borrow(ggml_backend_dev_t dev) const;
     size_t               transient_peak(ggml_backend_dev_t dev, size_t * cur_out = nullptr) const;
     llama_vram_dev_stats stats(ggml_backend_dev_t dev) const;
-    void                 log_summary(const char * tag) const;
+    void                 log_summary(const char * tag, ggml_log_level level = GGML_LOG_LEVEL_DEBUG) const;
 
     static size_t dev_free(ggml_backend_dev_t dev);
     static size_t keep_margin_bytes();

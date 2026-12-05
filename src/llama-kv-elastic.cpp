@@ -26,6 +26,9 @@ static void * elastic_proc(ggml_backend_buffer_t buf, const char * name) {
     return dev ? ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), name) : nullptr;
 }
 
+// fork (ELASTICMEM): true when the fit (or user) set a runtime keep line (LLAMA_ELASTIC_KV_KEEP_MIB).
+static bool elastic_has_keep_env() { const char * e = getenv("LLAMA_ELASTIC_KV_KEEP_MIB"); return e != nullptr && e[0] != '\0'; }
+
 // fork (ELASTICMEM): read LLAMA_ELASTIC_KV_MU_PCT dynamically (default 80) so fit step-down propagates to boot.
 static long elastic_mu_pct_env() {
     const char * p = getenv("LLAMA_ELASTIC_KV_MU_PCT");
@@ -33,6 +36,8 @@ static long elastic_mu_pct_env() {
 }
 
 uint32_t llama_kv_cache::elastic_mu_boot_groups() const {
+    // fork (ELASTICMEM): without a fit-derived keep (e.g. --fit off), map 100% at boot; during no_alloc fit, measure boot share.
+    if (!ctxs_bufs.no_alloc && !elastic_has_keep_env()) { return sj_kvarn_n_groups; }
     const long pct = elastic_mu_pct_env();
     return (uint32_t) std::min<uint64_t>(sj_kvarn_n_groups, ((uint64_t) sj_kvarn_n_groups * pct + 99) / 100);
 }
@@ -117,7 +122,7 @@ void llama_kv_cache::elastic_init() {
     elastic_n_groups = sj_kvarn_n_groups; // all mapped at boot (single-slot or 100% share)
     if (sj_kvarn_paged) {
         // fork (ELASTICMEM): the shared pool maps only its boot share at boot and keeps it as the floor.
-        const long pct = elastic_mu_pct_env();
+        const long pct = elastic_has_keep_env() ? elastic_mu_pct_env() : 100l;
         elastic_floor_groups = elastic_mu_boot_groups();
         if (elastic_boot_partial) {
             elastic_n_groups = elastic_boot_groups;
@@ -249,10 +254,11 @@ static void elastic_cover_devices_keep(const std::vector<llama_kv_cache::elastic
 }
 
 // fork (ELASTICMEM): runtime keep line for paged MU elastic KV growth = fit free target
-// (LLAMA_ELASTIC_KV_KEEP_MIB, default 1024 MiB) + remaining transient growth (max(0, peak - cur)) + 64 MiB rounding.
+// (LLAMA_ELASTIC_KV_KEEP_MIB) + remaining transient growth (max(0, peak - cur)) + 64 MiB rounding; 0 if unset.
 size_t llama_kv_cache::elastic_keep_line(ggml_backend_dev_t dev) const {
     const char * e = getenv("LLAMA_ELASTIC_KV_KEEP_MIB");
-    const long mib = std::max<long>(0l, e && e[0] ? strtol(e, nullptr, 10) : 1024l);
+    if (e == nullptr || e[0] == '\0') { return 0; }
+    const long mib = std::max<long>(0l, strtol(e, nullptr, 10));
     const size_t reserve   = (size_t) mib << 20;
     const size_t transient = elastic_transient_growth ? elastic_transient_growth(dev) : 0;
     const size_t rounding  = size_t(64) << 20;
@@ -260,11 +266,10 @@ size_t llama_kv_cache::elastic_keep_line(ggml_backend_dev_t dev) const {
     return sum > SIZE_MAX - rounding ? SIZE_MAX : sum + rounding;
 }
 
-// fork (ELASTICMEM): single keep-line cap check used by every paged MU map site (elastic_fit_groups growth,
-// elastic_try_map_groups, elastic_require_groups, elastic_kv_prepare).
+// fork (ELASTICMEM): single keep-line cap check used by every paged MU map site (only active when fit set keep).
 bool llama_kv_cache::elastic_can_map_groups(uint32_t g) const {
     g = std::min(g, sj_kvarn_n_groups);
-    if (elastic_buf == nullptr || !sj_kvarn_paged || g <= elastic_n_groups) {
+    if (elastic_buf == nullptr || !sj_kvarn_paged || g <= elastic_n_groups || !elastic_has_keep_env()) {
         return true;
     }
     for (const auto & dn : elastic_need_per_device(g)) {
@@ -495,8 +500,12 @@ bool llama_kv_cache::elastic_fit_groups(uint32_t g, bool shrink) {
             len.push_back((size_t) g*hparams.n_head_kv(layer.il)*layer.sj_kvarn_rec_bytes);
         }
     }
-    auto set = (elastic_set_fn) elastic_proc(elastic_buf, "ggml_backend_cuda_elastic_set_ranges");
-    if (!set(elastic_buf, off.data(), len.data(), (int) off.size())) {
+    // fork (ELASTICMEM): prefer stream-scoped VMM map/unmap (no cudaDeviceSynchronize) when owning backend is bound
+    using elastic_set_stream_fn = bool (*)(ggml_backend_t, ggml_backend_buffer_t, const size_t *, const size_t *, int);
+    auto set_stream = elastic_be ? (elastic_set_stream_fn) elastic_proc(elastic_buf, "ggml_backend_cuda_elastic_set_ranges_stream") : nullptr;
+    auto set        = (elastic_set_fn) elastic_proc(elastic_buf, "ggml_backend_cuda_elastic_set_ranges");
+    if (!(set_stream ? set_stream(elastic_be, elastic_buf, off.data(), len.data(), (int) off.size())
+                     : (set != nullptr && set(elastic_buf, off.data(), len.data(), (int) off.size())))) {
         return false;
     }
     LLAMA_LOG_DEBUG("%s: [ELASTICKV] %u -> %u groups/head mapped (%.0f MiB)\n", __func__, elastic_n_groups, g, elastic_mapped()/1048576.0);
@@ -598,6 +607,10 @@ static void vram_add_cuda_transient(
     // backend does not expose stream-scoped reset/trim). Priority > PRIO_LOAN_MAX so non-evicting passes skip them;
     // graph resets (55) run strictly before pool trim (56), which trims the shared pool after both graphs are empty.
     if (graph_name != nullptr) {
+        using cuda_graph_mem_enable_fn = void (*)(ggml_backend_t);
+        if (auto enable = (cuda_graph_mem_enable_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_mem_enable")) {
+            enable(be);
+        }
         std::function<size_t(size_t)> gb;
         if (reset) {
             gb = [be, dev, reset, can_trim](size_t) -> size_t {
@@ -761,7 +774,7 @@ void llama_context::vram_ledger_init() {
         }
     }
 
-    vram_ledger->log_summary("boot");
+    vram_ledger->log_summary("boot", GGML_LOG_LEVEL_INFO);
 }
 
 void llama_context::vram_ledger_attach_peer(llama_context * target) {

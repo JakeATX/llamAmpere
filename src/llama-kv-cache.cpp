@@ -1413,13 +1413,16 @@ llama_kv_cache::llama_kv_cache(
             // fork (SURGE-cache, elastic KV): LLAMA_ELASTIC_KV=1 puts the pools of a single-sequence cache in a VMM buffer
             ggml_backend_dev_t dev_il_elastic = dev_override ? dev_override : model.dev_layer(il);
             // fork (ELASTICMEM): shared record pool is default ON only for the target context (elastic_mu_owner:
-            // LLAMA_CONTEXT_TYPE_DEFAULT with n_parallel > 1) on one GPU; LLAMA_ELASTIC_KV_MU=0 keeps the fixed pool.
-            const char * elastic_mu_e = getenv("LLAMA_ELASTIC_KV_MU");
-            const bool elastic_mu = elastic_mu_e == nullptr || elastic_mu_e[0] == '\0' ||
-                    (strcmp(elastic_mu_e, "0") != 0 && strcmp(elastic_mu_e, "off") != 0 &&
-                     strcmp(elastic_mu_e, "false") != 0 && strcmp(elastic_mu_e, "no") != 0);
+            // LLAMA_CONTEXT_TYPE_DEFAULT with n_parallel > 1) on one GPU (off by default on Windows); LLAMA_ELASTIC_KV_MU=0 off.
+#if defined(_WIN32)
+            bool elastic_mu_explicit = false;
+            const bool elastic_mu = llama_elastic_kv_mu_enabled(&elastic_mu_explicit);
+#else
+            const bool elastic_mu = llama_elastic_kv_mu_enabled();
+#endif
             const bool elastic_single = n_stream == 1 && n_seq_max == 1 && !sj_kvarn_paged;
-            const bool elastic_shared = elastic_mu && sj_kvarn.elastic_mu_owner && sj_kvarn_paged && sj_kvarn_shared_pool && !sj_kvarn_swa;
+            const bool elastic_mu_eligible = sj_kvarn.elastic_mu_owner && sj_kvarn_paged && sj_kvarn_shared_pool && !sj_kvarn_swa;
+            const bool elastic_shared = elastic_mu && elastic_mu_eligible;
             if (body_ctx == ctx && offload && (elastic_single || elastic_shared) && !other &&
                     model.devices.size() == 1 &&
                     ggml_backend_dev_type(dev_il_elastic) == GGML_BACKEND_DEVICE_TYPE_GPU) {
@@ -1434,6 +1437,16 @@ llama_kv_cache::llama_kv_cache(
                     }
                 }
             }
+#if defined(_WIN32)
+            else if (!ctxs_bufs.no_alloc && !elastic_mu && !elastic_mu_explicit && elastic_mu_eligible &&
+                    body_ctx == ctx && offload && !other && model.devices.size() == 1 &&
+                    ggml_backend_dev_type(dev_il_elastic) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                static std::atomic<int> win_mu_off_logged{-1};
+                if (llama_log_once(win_mu_off_logged)) {
+                    LLAMA_LOG_INFO("%s: [ELASTICKV-MU] shared elastic KV pool is off by default on Windows until VMM probe and Windows smoke exist (LLAMA_ELASTIC_KV_MU=1 to opt in)\n", __func__);
+                }
+            }
+#endif
             if (sjkv_hkv_local) {
                 if (body_ctx != ctx) {
                     throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS=1 does not support a resident, paged or elastic SJ-KVaRN body yet");

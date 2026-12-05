@@ -9,7 +9,7 @@
 // LLAMA_DRAFT_LOAN_STEP (default 16384: positions of look-ahead per sequence when it grows).
 // LLAMA_DRAFT_LOAN_TEST_CYCLE=N (tests only, default 0 = off): every N-th tick gives the whole loan back to the floor,
 // so an identity run exercises the shrink and the regrow on live cells.
-// The kill switch is on the common side: LLAMA_DRAFT_LOAN=0 (no ceiling above the floor = nothing here runs).
+// Gated by --spec-draft-window-max N / LLAMA_ARG_SPEC_DRAFT_WINDOW_MAX (0 = off, default: no ceiling above the floor).
 
 #include "llama-context.h"
 
@@ -54,7 +54,7 @@ void llama_context::dloan_init() {
     dloan_step = (uint32_t) std::max(1024l, s && s[0] ? strtol(s, nullptr, 10) : 16384l);
     dloan_kv   = kv;
     LLAMA_LOG_WARN("%s: [DLOAN] on: draft window %u..%u, cells %u..%u (%.1f..%.1f MiB), keep %.0f MiB free, look-ahead %u "
-            "positions per sequence (LLAMA_DRAFT_LOAN=0 off)\n", __func__, kv->dwin_floor_window(), kv->dwin_max_window(),
+            "positions per sequence (--spec-draft-window-max 0 off)\n", __func__, kv->dwin_floor_window(), kv->dwin_max_window(),
             kv->dwin_cells_floor(), kv->dwin_cells_max(), kv->dwin_cells_floor()*(double) kv->swa_cell_bytes()/1048576.0,
             kv->dwin_cells_max()*(double) kv->swa_cell_bytes()/1048576.0, dloan_keep/1048576.0, dloan_step);
 }

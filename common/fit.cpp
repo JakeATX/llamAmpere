@@ -1259,8 +1259,9 @@ static void common_params_fit_impl(
             margins_s = preset_targets.data();
         }
     }
-    // fork (ELASTICMEM): report the fit's actual free target (preset_targets[0] = margin - occupied, or margins[0])
-    if (elastic_keep_bytes != nullptr && margins_s != nullptr) {
+    // fork (ELASTICMEM): report the fit's actual free target on a single GPU (preset_targets[0] or margins[0])
+    if (elastic_keep_bytes != nullptr && margins_s != nullptr && devs.size() == 1 && !sm_tensor &&
+            ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU) {
         *elastic_keep_bytes = margins_s[0];
     }
 
@@ -1441,8 +1442,7 @@ static void common_params_fit_impl(
             cparams->kv_unified && eff_n_par > 1 &&
             cparams->sj_kvarn_bits_k > 0 && cparams->sj_kvarn_bits_v > 0 &&
             ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-        const std::string mu_env = common_get_env("LLAMA_ELASTIC_KV_MU");
-        if (mu_env.empty() || (mu_env != "0" && mu_env != "off" && mu_env != "false" && mu_env != "no")) {
+        if (llama_elastic_kv_mu_enabled()) {
             const std::string orig_pct = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
             const std::string min_env  = common_get_env("LLAMA_ELASTIC_KV_FIT_MIN_PCT");
             int cur_pct = orig_pct.empty() ? 80 : std::clamp<int>(std::atoi(orig_pct.c_str()), 0, 100);
@@ -2402,7 +2402,7 @@ enum common_params_fit_status common_fit_params(
     g_elastic_mu_pct_written = g_elastic_mu_pct_user;
     common_set_env("LLAMA_ELASTIC_KV_KEEP_MIB", g_elastic_keep_mib_user);
     g_elastic_keep_mib_written = g_elastic_keep_mib_user;
-    size_t fit_keep_bytes = margins != nullptr ? margins[0] : 0;
+    size_t fit_keep_bytes = SIZE_MAX;
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
         common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes);
@@ -2424,10 +2424,9 @@ enum common_params_fit_status common_fit_params(
         g_elastic_keep_mib_written = g_elastic_keep_mib_user;
     } else {
         g_elastic_mu_pct_written = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
-        const std::string mu_env = common_get_env("LLAMA_ELASTIC_KV_MU");
-        const bool mu_on = mu_env.empty() || (mu_env != "0" && mu_env != "off" && mu_env != "false" && mu_env != "no");
+        const bool mu_on = llama_elastic_kv_mu_enabled();
         const uint32_t eff_n_par = cparams != nullptr ? (cparams->n_parallel > 0 ? cparams->n_parallel : cparams->n_seq_max) : 0;
-        if (g_elastic_keep_mib_user.empty() && margins != nullptr && mu_on && cparams != nullptr &&
+        if (g_elastic_keep_mib_user.empty() && fit_keep_bytes != SIZE_MAX && margins != nullptr && mu_on && cparams != nullptr &&
                 cparams->ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams->ctx_other == nullptr &&
                 cparams->kv_unified && eff_n_par > 1 && cparams->sj_kvarn_bits_k > 0 && cparams->sj_kvarn_bits_v > 0) {
             // fork (ELASTICMEM): pass the fit's free target (preset free target when preset_total_margin is on), not the total-relative margin

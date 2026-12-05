@@ -7,7 +7,9 @@
 #include "llama.h"
 #include "llama-arch.h"
 
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <vector>
@@ -408,3 +410,20 @@ LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * m
 LLAMA_API void llama_set_ubatch_abort_callback(struct llama_context * ctx, bool (*cb)(void * user), void * user);
 // true when the context's recurrent or hybrid memory uses GDN ingredient replay (--gdn-replay)
 LLAMA_API bool llama_gdn_replay_enabled(const struct llama_context * ctx);
+
+// fork (ELASTICMEM): shared case-insensitive parser for LLAMA_ELASTIC_KV_MU (0/off/false/no = off,
+// 1/on/true/yes = on, unset = default: off on Windows until VMM probe + Windows smoke exist, on elsewhere).
+static inline bool llama_elastic_kv_mu_enabled(bool * explicit_out = nullptr) {
+    if (const char * e = std::getenv("LLAMA_ELASTIC_KV_MU"); e != nullptr && e[0] != '\0') {
+        std::string v(e);
+        for (char & c : v) { c = (char) std::tolower((unsigned char) c); }
+        if (v == "0" || v == "off" || v == "false" || v == "no") { if (explicit_out) { *explicit_out = true; } return false; }
+        if (v == "1" || v == "on"  || v == "true"  || v == "yes") { if (explicit_out) { *explicit_out = true; } return true; }
+    }
+    if (explicit_out) { *explicit_out = false; }
+#if defined(_WIN32)
+    return false;
+#else
+    return true;
+#endif
+}

@@ -2524,6 +2524,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             if (kv && kv->elastic_on()) {
                 elastic_kv = kv;
                 elastic_boot_rows = sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch;
+                // fork (ELASTICMEM): bind owning CUDA backend for stream-scoped VMM map/unmap (no device-wide sync)
+                if (ggml_backend_dev_t edev = kv->elastic_device()) {
+                    for (ggml_backend_t be : backend_ptrs) {
+                        if (be != backend_tsplit_sampler && ggml_backend_get_device(be) == edev) { kv->elastic_be = be; break; }
+                    }
+                }
                 kv->elastic_make_room         = [this](ggml_backend_dev_t dev, size_t bytes) { return elastic_kv_make_room(dev, bytes); };
                 kv->elastic_make_room_prepare = [this](ggml_backend_dev_t dev, size_t bytes) { return elastic_kv_make_room_prepare(dev, bytes); };
                 // fork (ELASTICMEM): reserve only transient growth still to come (cur is already absent from dev_free)
@@ -2557,8 +2563,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 
         sched_reserve();
 
-        // fork (ELASTICMEM): build per-device VRAM ledger once boot reserves are sized
-        if (!model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+        // fork (ELASTICMEM): build per-device VRAM ledger only when the elastic KV pool is active
+        if (!model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && elastic_kv && elastic_kv->elastic_on()) {
             vram_ledger_init();
         }
 
