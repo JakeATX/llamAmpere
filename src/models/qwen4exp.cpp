@@ -2492,7 +2492,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     // The original [2*n_embd, hc, n_tokens] shape dispatches a separate
     // hc-column projection per token. Flattening the contiguous token/HC
     // columns lets prompt catch-up reuse the same weights in a large GEMM.
-    // Keep sampling and the default path unchanged until this shape is gated.
+    // LLAMA_MTP_EH_BATCH=1 (kv_only catch-up) is still opt-in; a Q8_0 eh_proj always takes the flat 2D form (the planar Q8P kernel aborts on the 3D shape).
     static const bool batch_eh = [] {
         const char * value = std::getenv("LLAMA_MTP_EH_BATCH");
         return value != nullptr && std::strcmp(value, "1") == 0;
@@ -2503,7 +2503,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         eh_input = ggml_reshape_2d(ctx0, eh_input, 2*n_embd, hc*n_tokens);
         static std::atomic_flag noted = ATOMIC_FLAG_INIT;
         if (!noted.test_and_set()) {
-            LLAMA_LOG_INFO("%s: MTP catch-up EH projection batches HC/token columns (LLAMA_MTP_EH_BATCH=1)\n", __func__);
+            LLAMA_LOG_INFO("%s: MTP catch-up EH projection batches HC/token columns (LLAMA_MTP_EH_BATCH=1 or a Q8_0 eh_proj)\n", __func__);
         }
     }
     ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, eh_input, layer.nextn.eh_proj_s);
