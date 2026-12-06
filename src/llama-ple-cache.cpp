@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <vector>
@@ -26,7 +27,19 @@ struct ple_thread_join_guard {
         }
     }
 };
+
+std::atomic<int>     g_ple_warm_active{0};
+std::atomic<int64_t> g_ple_warm_last_end_us{0};
 } // namespace
+
+llama_ple_warm_activity_guard::llama_ple_warm_activity_guard() {
+    g_ple_warm_active.fetch_add(1, std::memory_order_acq_rel);
+}
+
+llama_ple_warm_activity_guard::~llama_ple_warm_activity_guard() {
+    g_ple_warm_last_end_us.store(ggml_time_us(), std::memory_order_release);
+    g_ple_warm_active.fetch_sub(1, std::memory_order_acq_rel);
+}
 
 #if defined(__linux__)
 #include <fcntl.h>
@@ -681,6 +694,7 @@ std::unique_ptr<llama_ple_warm> llama_ple_warm::create(const ggml_tensor * tenso
 
 llama_ple_warm::~llama_ple_warm() {
     stop.store(true, std::memory_order_release);
+    stop_cv.notify_all();
     for (auto & th : workers) {
         if (th.joinable()) {
             th.join();
@@ -745,11 +759,43 @@ void llama_ple_warm::warm_worker(size_t n_chunks, size_t chunk_bytes) {
         const uintptr_t base_addr = (uintptr_t) src_base;
         const uint64_t end_addr   = (uint64_t) base_addr + tensor_bytes;
 
+        const char * yenv = getenv("LLAMA_PLE_WARM_YIELD");
+        const bool warm_yield_on = !yenv || !yenv[0] || std::strcmp(yenv, "0") != 0;
+        const char * qenv = getenv("LLAMA_PLE_WARM_QUIET_MS");
+        const long qms = qenv && qenv[0] ? std::strtol(qenv, nullptr, 10) : 100l;
+        const int64_t warm_quiet_us = (int64_t) std::clamp(qms, 0l, 10000l) * 1000;
+        auto wait_if_busy = [&]() -> bool {
+            if (!warm_yield_on) {
+                return !stop.load(std::memory_order_acquire) && !aborted.load(std::memory_order_acquire);
+            }
+            bool counted = false;
+            for (;;) {
+                if (stop.load(std::memory_order_acquire) || aborted.load(std::memory_order_acquire)) {
+                    return false;
+                }
+                const bool active = g_ple_warm_active.load(std::memory_order_acquire) > 0;
+                const int64_t last_end = g_ple_warm_last_end_us.load(std::memory_order_acquire);
+                const bool recent = last_end > 0 && (ggml_time_us() - last_end) < warm_quiet_us;
+                if (!active && !recent) {
+                    return true;
+                }
+                if (!counted) {
+                    counted = true;
+                    yield_pauses.fetch_add(1, std::memory_order_relaxed);
+                }
+                std::unique_lock<std::mutex> lk(stop_mutex);
+                stop_cv.wait_for(lk, std::chrono::milliseconds(15), [&]() {
+                    return stop.load(std::memory_order_acquire) || aborted.load(std::memory_order_acquire);
+                });
+            }
+        };
+
 #if defined(__linux__)
         std::vector<uint8_t> scratch;
         if (warm_fd >= 0) {
             try {
-                scratch.resize(std::min<size_t>(chunk_bytes, 2ull << 20));
+                // Keep per-pread bursts small (512 KiB) so workers yield quickly when inference becomes active.
+                scratch.resize(std::min<size_t>(chunk_bytes, 512ull << 10));
             } catch (...) {
                 // Degrade cleanly to MADV_POPULATE_READ / page-touch fallback under OOM.
                 std::vector<uint8_t>().swap(scratch);
@@ -757,12 +803,19 @@ void llama_ple_warm::warm_worker(size_t n_chunks, size_t chunk_bytes) {
         }
 #endif
 
-        for (size_t c; !stop.load(std::memory_order_relaxed) && !aborted.load(std::memory_order_relaxed) &&
-                         (c = next_chunk.fetch_add(1, std::memory_order_relaxed)) < n_chunks;) {
+        for (;;) {
+            if (!wait_if_busy()) {
+                break;
+            }
+            const size_t c = next_chunk.fetch_add(1, std::memory_order_relaxed);
+            if (c >= n_chunks) {
+                break;
+            }
             if ((c & 3) == 0) {
                 const size_t avail = llama_moe_arena::available_memory();
                 if (avail != 0 && avail < ram_floor) {
                     aborted.store(true, std::memory_order_relaxed);
+                    stop_cv.notify_all();
                     LLAMA_LOG_WARN("%s: [PLEWARM] stopping background warm-up early: avail=%zu MiB < floor=%zu MiB\n",
                             __func__, avail >> 20, ram_floor >> 20);
                     break;
@@ -786,7 +839,10 @@ void llama_ple_warm::warm_worker(size_t n_chunks, size_t chunk_bytes) {
                     (uint64_t) off1 <= (uint64_t) std::numeric_limits<off_t>::max() - warm_file_off) {
                 const uint64_t foff0 = warm_file_off + off0;
                 size_t got_tot = 0;
-                while (got_tot < clen && !stop.load(std::memory_order_relaxed)) {
+                while (got_tot < clen) {
+                    if (!wait_if_busy()) {
+                        break;
+                    }
                     const size_t want = std::min(scratch.size(), clen - got_tot);
                     const ssize_t got = pread(warm_fd, scratch.data(), want, (off_t) (foff0 + got_tot));
                     if (got < 0 && errno == EINTR) {
@@ -797,12 +853,15 @@ void llama_ple_warm::warm_worker(size_t n_chunks, size_t chunk_bytes) {
                     }
                     got_tot += (size_t) got;
                 }
-                if (stop.load(std::memory_order_relaxed)) {
+                if (stop.load(std::memory_order_relaxed) || aborted.load(std::memory_order_relaxed)) {
                     break;
                 }
             }
 #endif
 
+            if (!wait_if_busy()) {
+                break;
+            }
             bool done = false;
 #if defined(__linux__)
 #if defined(MADV_POPULATE_READ)
@@ -827,12 +886,12 @@ void llama_ple_warm::warm_worker(size_t n_chunks, size_t chunk_bytes) {
             if (!done) {
                 uint64_t sum = 0;
                 const uintptr_t p_lo = lo & ~(uintptr_t) (page - 1);
-                for (uintptr_t addr = p_lo; addr < hi && !stop.load(std::memory_order_relaxed); addr += page) {
+                for (uintptr_t addr = p_lo; addr < hi && wait_if_busy(); addr += page) {
                     sum += *(const volatile uint8_t *) std::max(lo, addr);
                 }
                 GGML_UNUSED(sum);
             }
-            if (stop.load(std::memory_order_relaxed)) {
+            if (stop.load(std::memory_order_relaxed) || aborted.load(std::memory_order_relaxed)) {
                 break;
             }
             const size_t finished = done_chunks.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -844,15 +903,18 @@ void llama_ple_warm::warm_worker(size_t n_chunks, size_t chunk_bytes) {
                 last_residency_check_us.store(now, std::memory_order_release);
 #endif
                 complete.store(true, std::memory_order_release);
-                LLAMA_LOG_WARN("%s: [PLEWARM] table resident in PTEs (%zu MiB in %.1f ms, avail=%zu MiB)\n",
-                        __func__, tensor_bytes >> 20, dt_us / 1e3, llama_moe_arena::available_memory() >> 20);
+                const uint64_t pauses = yield_pauses.load(std::memory_order_relaxed);
+                LLAMA_LOG_WARN("%s: [PLEWARM] table resident in PTEs (%zu MiB in %.1f ms, avail=%zu MiB, pauses=%" PRIu64 ")\n",
+                        __func__, tensor_bytes >> 20, dt_us / 1e3, llama_moe_arena::available_memory() >> 20, pauses);
             }
         }
     } catch (const std::exception & e) {
         aborted.store(true, std::memory_order_release);
+        stop_cv.notify_all();
         LLAMA_LOG_WARN("%s: [PLEWARM] background warm-up stopped due to error: %s\n", __func__, e.what());
     } catch (...) {
         aborted.store(true, std::memory_order_release);
+        stop_cv.notify_all();
         LLAMA_LOG_WARN("%s: [PLEWARM] background warm-up stopped due to unknown error\n", __func__);
     }
 }

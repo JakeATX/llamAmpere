@@ -202,6 +202,10 @@ common_params_fit_status common_fit_params(
              common_fit_moe_placement * moe_placement = nullptr,   // out: selected prefix, logged by the caller after any retries
                                bool   kv_gpu_tokens_explicit = false);
 
+// Update LLAMA_ELASTIC_KV_KEEP_MIB from fitter-adjacent code (e.g. mmproj subtraction or probe/fallback restore)
+// so a later common_fit_params() call does not mistake it for an explicit user override.
+void common_fit_set_elastic_keep_mib(const std::string & value);
+
 // print estimated memory to stdout
 void common_fit_print(
      const std::vector<std::string> & paths_model,

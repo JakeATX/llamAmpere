@@ -2377,10 +2377,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     (double) (cparams.n_ubatch - 512) * 512.0 * model.hparams.n_head() * 4.0 / (1024.0 * 1024.0) : 0.0;
                 const double reserve0 = 900.0 + 256.0 + (double) cparams.n_ctx * 2.0 / 1024.0 +
                     std::max(0.0, (double) (ink_rows_cap ? 512u : cparams.n_ubatch) - 512.0) * 1.9 + swa_extra + extra;
-                // fork (SMALLFIT): LLAMA_SMALLFIT=1 sizes the cache to the fit line (llama-smallfit.h); 0 when off
+                // fork (SMALLFIT): LLAMA_SMALLFIT=1 or --fit-target (fit_margin_free_mib > 0) sizes the cache to the fit line
                 const llama_smallfit_cfg sf = llama_smallfit_get();
                 const double sf_extra = llama_smallfit_boot_extra_mib(sf, 256.0);
-                const double reserve = sf.on ? reserve0 + sf_extra : reserve0;
+                const double fit_keep_mib = cparams.fit_margin_free_mib > 0 ? (double) cparams.fit_margin_free_mib + 128.0 : 0.0;
+                const double fit_extra = fit_keep_mib > 0.0 ? std::max(0.0, fit_keep_mib - 256.0 - 384.0) : 0.0;
+                const double reserve = reserve0 + std::max(sf_extra, fit_extra);
                 const double free_mib = (double) free / (1024.0 * 1024.0);
                 const double want_mib = std::min(free_mib - reserve, (double) host_bytes / (1024.0 * 1024.0) + 64.0);
                 if (sf.on) {
@@ -2625,6 +2627,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             llama_kv_cache * kv = llama_sj_kvarn_cache(memory.get());
             if (kv && kv->elastic_on()) {
                 elastic_kv = kv;
+                kv->set_elastic_fit_keep_mib(cparams.fit_margin_free_mib);
                 elastic_boot_rows = sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch;
                 // fork (ELASTICMEM): bind owning CUDA backend for stream-scoped VMM map/unmap (no device-wide sync)
                 if (ggml_backend_dev_t edev = kv->elastic_device()) {
@@ -9067,6 +9070,7 @@ build_graph:
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    const llama_ple_warm_activity_guard ple_warm_guard;
     gdn_fold_wait(); // [FOLDAHEAD]
     if (!prompt_warm_join()) {
         return -2;
@@ -9652,11 +9656,18 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             const long v = e && e[0] ? strtol(e, nullptr, 10) : 256;
             return (size_t) std::max(64l, v) << 20;
         }();
-        // fork (SMALLFIT): LLAMA_SMALLFIT=1 keeps the fit line's margin + guard free at decode (the base margin when off)
+        // fork (SMALLFIT / --fit-target): keep fit_margin_free_mib + 128 MiB guard free at decode (+ 64 MiB vision scratch)
         const llama_smallfit_cfg sf = llama_smallfit_get();
+        const char * mmproj_loan_env = getenv("LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB");
+        const size_t mmproj_scratch = (mmproj_loan_env && mmproj_loan_env[0] && atof(mmproj_loan_env) > 0.0)
+                ? (size_t(64) << 20)
+                : 0;
+        const size_t fit_keep_bytes = cparams.fit_margin_free_mib > 0
+                ? ((((size_t) cparams.fit_margin_free_mib + 128u) << 20) + mmproj_scratch)
+                : 0;
         // fork (PROMPTOOM): + 512 MiB once a cut was needed (another process grabs VRAM: keep room for the prompt rows
         // and the CUDA pool beside the cache instead of cutting it again on every request)
-        const size_t loan_margin = llama_smallfit_loan_margin(sf, loan_margin_base) + prompt_oom_extra;
+        const size_t loan_margin = std::max(llama_smallfit_loan_margin(sf, loan_margin_base), fit_keep_bytes) + prompt_oom_extra;
         auto gpu_free = [&]() {
             size_t free = 0, total = 0;
             for (ggml_backend_t backend : backend_ptrs) {
@@ -9848,7 +9859,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 fits = false;
             }
             const size_t free = gpu_free();
-            if (!fits || free < loan_margin/2) {
+            const size_t min_free_after = cparams.fit_margin_free_mib > 0 ? loan_margin : loan_margin/2;
+            if (!fits || free < min_free_after) {
                 moe_cache->suspend();
                 moe_cache->resize(ink_loan_boot);
                 grown = false;
@@ -10206,6 +10218,28 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             if (hold && dynamic_ubatch_pp_bytes.size() != backend_ptrs.size()) {
                 dynamic_ubatch_pp_bytes.assign(backend_ptrs.size(), 0);
             }
+            auto gpu_floors = [&](size_t total, size_t & out_margin, size_t & out_shrink_floor, size_t & out_grow_floor) {
+                const size_t card_limit = (size_t) 23552 << 20;
+                const size_t cap_guard  = (total > card_limit && total <= ((size_t) 26u << 30))
+                    ? (total - card_limit + (size_t(64) << 20)) : 0;
+                const size_t fit_guard  = cparams.fit_margin_free_mib > 0 ? ((size_t) cparams.fit_margin_free_mib << 20) : 0;
+                const size_t base_margin = total >= (size_t(16) << 30) ? size_t(2) << 30 : size_t(64) << 20;
+                out_margin       = std::max(base_margin, std::max(cap_guard, fit_guard));
+                out_shrink_floor = std::max(std::min(base_margin, size_t(512) << 20), cap_guard);
+                out_grow_floor   = std::max(out_shrink_floor, fit_guard);
+            };
+            auto cand_need_bytes = [&](size_t bi, uint32_t cand_rows, uint32_t allocated, size_t bytes, bool use_target) -> double {
+                double need = double(bytes) * (cand_rows - std::min(cand_rows, allocated)) / allocated;
+                if (dynamic_ubatch_pp_rows > 0 && dynamic_ubatch_pp_bytes[bi] > 0) {
+                    const double pp = double(dynamic_ubatch_pp_bytes[bi]) *
+                            std::max(1.0, double(cand_rows) / dynamic_ubatch_pp_rows);
+                    need = std::max(0.0, pp - double(bytes));
+                    if (use_target && cand_rows < dynamic_ubatch_pp_rows && allocated < cand_rows && pp > double(bytes)) {
+                        need = (pp - double(bytes)) * (cand_rows - allocated) / (dynamic_ubatch_pp_rows - allocated);
+                    }
+                }
+                return need;
+            };
             for (size_t bi = 0; bi < backend_ptrs.size(); ++bi) {
                 if (backend_ptrs[bi] == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
                 auto backend = backend_ptrs[bi];
@@ -10214,8 +10248,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 gpu = true;
                 size_t free = 0, total = 0;
                 ggml_backend_dev_memory(dev, &free, &total);
-                const size_t margin = total >= (size_t(16) << 30) ? size_t(2) << 30 : size_t(64) << 20;
-                const size_t floor = std::min(margin, size_t(512) << 20);
+                size_t margin = 0, shrink_floor = 0, grow_floor = 0;
+                gpu_floors(total, margin, shrink_floor, grow_floor);
                 // fork: budget from allocated rows, which may be writing-sized after a turn.
                 const size_t bytes = ggml_backend_sched_get_buffer_size(sched.get(), backend);
                 const uint32_t allocated = std::max(1u, sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch);
@@ -10227,20 +10261,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                     cut = cut || (dynamic_ubatch_rows > allocated &&
                             current_extra + margin + (size_t(64) << 20) >= double(free));
                 } else if (prompt) {
-                    double need = double(bytes) * (sized - std::min(sized, allocated)) / allocated;
-                    if (dynamic_ubatch_pp_rows > 0 && dynamic_ubatch_pp_bytes[bi] > 0) {
-                        // a shorter prompt reserve since (e.g. 512 rows) scales up linearly to the sized rows
-                        const double pp = double(dynamic_ubatch_pp_bytes[bi]) *
-                                std::max(1.0, double(sized) / dynamic_ubatch_pp_rows);
-                        need = std::max(0.0, pp - double(bytes));
-                        if (target && sized < dynamic_ubatch_pp_rows && allocated < sized && pp > double(bytes)) {
-                            // TARGET: rows between the current reserve and the prompt reserve: interpolate between the
-                            // two measured buffers (keeps the fixed part; a plain scale-down would drop it)
-                            need = (pp - double(bytes)) * (sized - allocated) / (dynamic_ubatch_pp_rows - allocated);
-                        }
-                    }
-                    const bool low = free < floor;
-                    const bool over = sized > allocated && need + floor >= double(free);
+                    const double need = cand_need_bytes(bi, sized, allocated, bytes, target);
+                    const bool low = free < shrink_floor;
+                    const bool over = sized > allocated && (free < grow_floor || need + grow_floor >= double(free));
                     if ((low || over) && !cut) {
                         cut_free = double(free); cut_need = need; cut_alloc = allocated;
                     }
@@ -10250,6 +10273,38 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 grow = grow && free > margin && extra + (size_t(64) << 20) < double(free - margin);
             }
             const uint32_t previous = dynamic_ubatch_rows;
+            const uint32_t min_rows = std::max(256u, cparams.n_seq_max);
+            auto rows_within_floors = [&](uint32_t cand_rows, bool use_target) -> bool {
+                for (size_t bi = 0; bi < backend_ptrs.size(); ++bi) {
+                    if (backend_ptrs[bi] == backend_tsplit_sampler) { continue; }
+                    auto backend = backend_ptrs[bi];
+                    auto dev = ggml_backend_get_device(backend);
+                    if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+                    size_t free = 0, total = 0;
+                    ggml_backend_dev_memory(dev, &free, &total);
+                    size_t margin = 0, shrink_floor = 0, grow_floor = 0;
+                    gpu_floors(total, margin, shrink_floor, grow_floor);
+                    const size_t bytes = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+                    const uint32_t allocated = std::max(1u, sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch);
+                    if (!hold) {
+                        const double extra_c = double(bytes) * (cand_rows - std::min(cand_rows, allocated)) / allocated;
+                        if (free < margin || (cand_rows > allocated && extra_c + margin + (size_t(64) << 20) >= double(free))) {
+                            return false;
+                        }
+                    } else if (prompt) {
+                        if (free < shrink_floor) {
+                            return false;
+                        }
+                        if (cand_rows > allocated) {
+                            const double need = cand_need_bytes(bi, cand_rows, allocated, bytes, use_target);
+                            if (free < grow_floor || need + grow_floor >= double(free)) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                return true;
+            };
             if (gpu && ink_armed) {
                 // fork (INKSTREAM): pick the largest power-of-two ceiling that fits outright instead of one halving
                 // per check (one halving left a 2048 -> 1024 step that overran an 8 GB card by ~190 MiB). Besides the
@@ -10331,12 +10386,18 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                                    __func__, dynamic_ubatch_rows, allocated, log_need / 1048576.0, log_free / 1048576.0);
                 }
             } else if (gpu && cut && target && !low_any && sized < dynamic_ubatch_rows) {
-                // TARGET: this call's rows under the ceiling do not fit: halve the call, keep the ceiling for later prompts
-                call_cap = std::max(std::max(256u, cparams.n_seq_max), sized / 2);
+                // TARGET: this call's rows under the ceiling do not fit: halve down to floors, keep the ceiling for later prompts
+                call_cap = std::max(min_rows, sized / 2);
+                while (call_cap > min_rows && !rows_within_floors(call_cap, true)) {
+                    call_cap = std::max(min_rows, call_cap / 2);
+                }
                 LLAMA_LOG_WARN("%s: dynamic prompt call %u -> %u rows (ceiling %u kept; reserve %u, free %.0f MiB, need %.0f MiB)\n",
                         __func__, sized, call_cap, dynamic_ubatch_rows, cut_alloc, cut_free / 1048576.0, cut_need / 1048576.0);
             } else if (gpu && cut) {
-                dynamic_ubatch_rows = std::max(std::max(256u, cparams.n_seq_max), dynamic_ubatch_rows / 2);
+                dynamic_ubatch_rows = std::max(min_rows, dynamic_ubatch_rows / 2);
+                while (dynamic_ubatch_rows > min_rows && !rows_within_floors(dynamic_ubatch_rows, false)) {
+                    dynamic_ubatch_rows = std::max(min_rows, dynamic_ubatch_rows / 2);
+                }
             } else if (gpu && grow) {
                 dynamic_ubatch_rows = next;
             }
@@ -11410,7 +11471,9 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             if (total > 0 && total < ((size_t) 20u << 30)) {
                 // On small cards (<20 GB), preserve the fit's verified free margin plus pool/graph cushion
                 // so higher dynamic ub rungs stay within headed/headless card caps.
-                const size_t fit_guard = ((size_t) cparams.fit_margin_free_mib + 320u) << 20;
+                // When INKSTREAM is armed, ink_pool_extra already accounts for routed activation scratch.
+                const uint32_t slack_mib = (ink_stream && ink_stream->armed()) ? 192u : 320u;
+                const size_t fit_guard = ((size_t) cparams.fit_margin_free_mib + slack_mib) << 20;
                 headroom = std::max<size_t>(headroom, std::max<size_t>((size_t) 384u << 20, fit_guard));
             }
             headroom += ink_pool_extra;
@@ -11844,6 +11907,7 @@ void llama_context::ub_loan_end() {
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    const llama_ple_warm_activity_guard ple_warm_guard;
     h_nextn_dev_last_written = false;
     gdn_fold_wait(); // [FOLDAHEAD] the fold writes the checkpoint rows this decode reads
     LLAMA_HOSTPROF_SCOPE(model.arch == LLM_ARCH_DFLASH ? "dft.decode" : "tgt.decode");

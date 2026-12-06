@@ -296,6 +296,7 @@ public:
 
     // SJ-KVaRN on both iSWA halves: restoring an empty sequence clears it here as well (llama_kv_cache_iswa)
     void set_sj_kvarn_empty_restore_clear(bool on) { sj_kvarn_empty_restore_clear = on; }
+    void set_elastic_fit_keep_mib(uint32_t mib)    { elastic_fit_keep_mib = mib; }
     ggml_tensor * get_k_storage(int32_t il) const;
     ggml_tensor * get_v_storage(int32_t il) const;
     bool get_v_transposed() const;
@@ -741,6 +742,7 @@ private:
     void elastic_require(uint32_t n_pos);
     ggml_backend_buffer_t elastic_buf = nullptr;
     uint32_t elastic_n_groups = 0, elastic_step = 0, elastic_boot_groups = 0, elastic_failed_g_call = UINT32_MAX;
+    uint32_t elastic_fit_keep_mib = 0;
     bool     elastic_boot_partial = false, elastic_map_capped = false;
     llama_seq_id elastic_oom_seq_id = -1; // seq whose growth could not be mapped in prepare()
     std::vector<int32_t> elastic_oom_seq_deltas; // indexed by seq_id: new record groups needed in failed prepare()

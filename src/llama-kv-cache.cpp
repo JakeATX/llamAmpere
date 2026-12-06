@@ -1207,10 +1207,12 @@ llama_kv_cache::llama_kv_cache(
             ggml_context * body_ctx = ctx;
             if (sj_kvarn.resident_cells && hparams.dsv4_compress_ratios[il] > 0 && offload &&
                 ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
-                if (n_stream != 1 || D != 256 || layer_new.sj_kvarn_bits_k != 4 || layer_new.sj_kvarn_bits_v != 4 ||
+                const char * clock_env = getenv("GGML_CUDA_QSA_RESIDENT_CLOCK");
+                const bool clock = !clock_env || atoi(clock_env) != 0;
+                if ((n_stream != 1 && !clock) || D != 256 || layer_new.sj_kvarn_bits_k != 4 || layer_new.sj_kvarn_bits_v != 4 ||
                     layer_new.sj_kvarn_body_type != GGML_TYPE_F32) {
-                    throw std::runtime_error("--kv-gpu-tokens > 0 needs one KV stream (-np 1) and scalar SJ-KVaRN 4/4 with 256-channel QSA heads; "
-                            "with -np >= 2 use --kv-gpu-tokens 0");
+                    throw std::runtime_error("--kv-gpu-tokens > 0 needs CLOCK resident KV (or -np 1) and scalar SJ-KVaRN 4/4 with 256-channel QSA heads; "
+                            "otherwise with -np >= 2 use --kv-gpu-tokens 0");
                 }
                 const uint32_t exact_cells = sj_kvarn.sink + std::max(sj_kvarn.tail, sj_kvarn.tail_max);
                 if (sj_kvarn.resident_cells < exact_cells + sj_kvarn.group) {
@@ -1221,8 +1223,6 @@ llama_kv_cache::llama_kv_cache(
                 auto * get_type = reinterpret_cast<resident_type_fn>(ggml_backend_reg_get_proc_address(
                     ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_qsa_resident_buffer_type"));
                 const uint32_t resident_groups = (sj_kvarn.resident_cells - exact_cells)/sj_kvarn.group;
-                const char * clock_env = getenv("GGML_CUDA_QSA_RESIDENT_CLOCK");
-                const bool clock = !clock_env || atoi(clock_env) != 0;
                 if (clock && (sj_kvarn.group != 128 || (hparams.indexer_top_k > 0 &&
                     (hparams.dsv4_compress_ratios[il] != 4 || sj_kvarn.sink % 4 ||
                     uint64_t(resident_groups)*(sj_kvarn.group/4) < 8*((uint64_t(hparams.indexer_top_k) + 3)/4 + 1))))) {

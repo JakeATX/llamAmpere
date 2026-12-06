@@ -3,6 +3,7 @@
 #include "llama-moe-arena.h"
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -92,8 +93,11 @@ private:
     bool monitor_residency = false; // only periodic-check unpinned pages when cold-file warm-up started
     std::atomic<bool> stop{false};
     std::atomic<bool> aborted{false};
+    mutable std::mutex stop_mutex;
+    mutable std::condition_variable stop_cv;
     std::atomic<size_t> next_chunk{0};
     std::atomic<size_t> done_chunks{0};
+    std::atomic<uint64_t> yield_pauses{0};
     int64_t t_warm_start_us = 0;
     std::atomic<int64_t> t_warm_done_us{0};
 #if defined(__linux__)
@@ -126,3 +130,11 @@ private:
 
 // Gather raw quantized PLE rows from `table` (routing through `warm` hot-row cache or cold-fault parallelism).
 void llama_ple_copy_rows(const llama_ple_warm * warm, const ggml_tensor * table, const int32_t * idx, size_t count, uint8_t * dst);
+
+// RAII guard marking active decode/encode work so background [PLEWARM] yields SSD bandwidth to live requests.
+struct llama_ple_warm_activity_guard {
+    llama_ple_warm_activity_guard();
+    ~llama_ple_warm_activity_guard();
+    llama_ple_warm_activity_guard(const llama_ple_warm_activity_guard &) = delete;
+    llama_ple_warm_activity_guard & operator=(const llama_ple_warm_activity_guard &) = delete;
+};
