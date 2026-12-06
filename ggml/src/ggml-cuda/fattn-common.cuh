@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "q4-fa-fixup-fast.cuh"
 #include "l2-hints.cuh"
 #include "qsa-resident.cuh"
 #include "convert.cuh"
@@ -2435,13 +2436,50 @@ void launch_fattn(
 
             const dim3 block_dim_combine(DV, 1, 1);
             const dim3 blocks_num_combine = {(unsigned)ntiles_dst, ncols1, ncols2};
+            float * lse_ptr = stream_k_lse ? (float *) ggml_flash_attn_ext_get_lse(KQV)->data : nullptr;
 
-            flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2, compact_q5g6>
-                <<<blocks_num_combine, block_dim_combine, 0, main_stream>>>
-                ((float *) KQV->data, dst_tmp_meta.ptr,
-                 Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
-                 gqa_ratio, bpt, fd0, fd1, fd2,
-                 stream_k_lse ? (float *) ggml_flash_attn_ext_get_lse(KQV)->data : nullptr);
+            bool fast_done = false;
+            if constexpr (DV == 256 && !compact_q5g6) {
+                const int fmode = ggml_cuda_q4_fa_fixup_fast_mode();
+                if (fmode > 0) {
+                    ggml_cuda_pool_alloc<float> ref_dst(ctx.pool());
+                    ggml_cuda_pool_alloc<float> ref_lse(ctx.pool());
+                    const size_t n_kqv = (size_t) ggml_nelements(KQV);
+                    const size_t n_lse = stream_k_lse ? (size_t) ggml_nelements(ggml_flash_attn_ext_get_lse(KQV)) : 0;
+                    if (fmode == 2) {
+                        ref_dst.alloc(n_kqv);
+                        CUDA_CHECK(cudaMemcpyAsync(ref_dst.ptr, KQV->data, n_kqv * sizeof(float), cudaMemcpyDeviceToDevice, main_stream));
+                        if (stream_k_lse) {
+                            ref_lse.alloc(n_lse);
+                            CUDA_CHECK(cudaMemcpyAsync(ref_lse.ptr, lse_ptr, n_lse * sizeof(float), cudaMemcpyDeviceToDevice, main_stream));
+                        }
+                        flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2, compact_q5g6>
+                            <<<blocks_num_combine, block_dim_combine, 0, main_stream>>>
+                            (ref_dst.ptr, dst_tmp_meta.ptr,
+                             Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
+                             gqa_ratio, bpt, fd0, fd1, fd2,
+                             stream_k_lse ? ref_lse.ptr : nullptr);
+                    }
+                    fast_done = ggml_cuda_q4_fa_fixup_uniform_256_try(
+                        (float *) KQV->data, dst_tmp_meta.ptr,
+                        (int) Q->ne[1], (int) Q->ne[2], (int) K->ne[2], nblocks_sk,
+                        gqa_ratio, bpt, ntiles_dst, ncols1, ncols2,
+                        fd0, fd1, fd2, lse_ptr, main_stream);
+                    if (fast_done && fmode == 2) {
+                        ggml_cuda_q4_fa_fixup_cmp_u32(KQV->data, ref_dst.ptr, n_kqv, 1, main_stream);
+                        if (stream_k_lse) {
+                            ggml_cuda_q4_fa_fixup_cmp_u32(lse_ptr, ref_lse.ptr, n_lse, 2, main_stream);
+                        }
+                    }
+                }
+            }
+            if (!fast_done) {
+                flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2, compact_q5g6>
+                    <<<blocks_num_combine, block_dim_combine, 0, main_stream>>>
+                    ((float *) KQV->data, dst_tmp_meta.ptr,
+                     Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
+                     gqa_ratio, bpt, fd0, fd1, fd2, lse_ptr);
+            }
         } else if (ntiles_dst % blocks_num.x != 0) {
             GGML_ASSERT(!stream_k_lse);
             // General fixup for the cases where nblocks_stream_k < ntiles_dst.

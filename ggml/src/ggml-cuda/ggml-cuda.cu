@@ -141,6 +141,7 @@
 #include "ggml-cuda/hc-fused.cuh"
 #include "ggml-cuda/gdn-gates-q4p.cuh"
 #include "ggml-cuda/q4-gdn-gates-bf16.cuh"
+#include "ggml-cuda/q4-attn-out-prep.cuh"
 #include "ggml-cuda/qknr-q4p.cuh"
 #include "ggml-cuda/ew-q4p.cuh"
 #include "ggml-cuda/gdn-q4p.cuh"
@@ -22953,6 +22954,12 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // [OPT9] GGML_CUDA_AI_FUSE_ACT: an unfused GLU that also writes its AI+ consumer's int8 activation
                 bool ok = node->op == GGML_OP_GLU && !head2_nofuse && !ggml_cuda_fusion_disabled() &&
                           ggml_cuda_try_glu_ai4(*cuda_ctx, &fusion_graph, i);
+                // [Q4_ATTN_OUT_PREP] Fused 1-warp TURBO_WHT(plain256) + QWEN4_ATTN_GATE_MUL(256) + AI65 S128 prep
+                int aop_skip = 0;
+                if (!ok && (node->op == GGML_OP_TURBO_WHT || node->op == GGML_OP_QWEN4_ATTN_GATE_MUL) &&
+                        !head2_nofuse && !ggml_cuda_fusion_disabled() && autofuse == nullptr && !is_concurrent_event_active) {
+                    ok = ggml_cuda_q4_attn_out_prep_try(*cuda_ctx, &fusion_graph, i, aop_skip);
+                }
                 // [ROUTERGATE] router GEMV + shared-expert gate row in one launch (GGML_CUDA_ROUTERGATE=1, default off)
                 if (!ok && node->op == GGML_OP_MUL_MAT && !head2_nofuse && !ggml_cuda_fusion_disabled() &&
                         autofuse == nullptr && !is_concurrent_event_active) {
@@ -22964,6 +22971,15 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 }
                 host_block.end("node", node);
+                if (aop_skip > 0) {
+                    if (pf_on) {
+                        for (int j = i + 1; j <= i + aop_skip && j < cgraph->n_nodes; ++j) {
+                            ggml_cuda_prefill_invalidate_ptr(*cuda_ctx, cgraph->nodes[j]->data, ggml_nbytes(cgraph->nodes[j]), pf_tick);
+                        }
+                    }
+                    i += aop_skip;
+                    node = cgraph->nodes[i];
+                }
                 if (!ok) {
                     if (node->op == GGML_OP_GATED_DELTA_NET && ggml_gated_delta_net_get_tree_parent(node) != nullptr) {
                         GGML_LOG_ERROR("%s: refused %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
@@ -24141,6 +24157,20 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             ggml_tensor * hpost = cgraph->nodes[i];
             for (int s = 0; s < 3; ++s) {
                 params->add_alloc_dep(params->user_data, hpost->src[s], cgraph->nodes[c]);
+            }
+        }
+    }
+
+    // [Q4_ATTN_OUT_PREP] Keep TURBO_WHT src and q_full allocated until ATTN_GATE_MUL so neither aliases dst.
+    if (!disable_fusion && ggml_cuda_q4_attn_out_prep_mode() > 0) {
+        for (int i = 0; i + 2 < cgraph->n_nodes; ++i) {
+            const ggml_tensor * wht = nullptr;
+            const ggml_tensor * rsh = nullptr;
+            ggml_tensor       * gate = nullptr;
+            if (ggml_cuda_q4_attn_out_prep_match_wht_gate(cgraph, i, wht, rsh, gate)) {
+                params->add_alloc_dep(params->user_data, wht->src[0], gate);
+                params->add_alloc_dep(params->user_data, gate->src[1], gate);
+                i += 2;
             }
         }
     }
