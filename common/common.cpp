@@ -31,6 +31,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <mutex>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -1357,10 +1358,20 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     }
 
     // same key and type as the model loader
-    const int64_t ctx_id = gguf_find_key(gguf_ctx.get(), (arch + ".context_length").c_str());
-    if (ctx_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), ctx_id) == GGUF_TYPE_UINT32) {
-        info.n_ctx_train = gguf_get_val_u32(gguf_ctx.get(), ctx_id);
-    }
+    auto get_u32 = [&](const char * suffix, uint32_t def) -> uint32_t {
+        const int64_t idx = gguf_find_key(gguf_ctx.get(), (arch + "." + suffix).c_str());
+        if (idx < 0) {
+            return def;
+        }
+        switch (gguf_get_kv_type(gguf_ctx.get(), idx)) {
+            case GGUF_TYPE_UINT32: return gguf_get_val_u32(gguf_ctx.get(), idx);
+            case GGUF_TYPE_INT32:  return (uint32_t) std::max<int32_t>(0, gguf_get_val_i32(gguf_ctx.get(), idx));
+            default: return def;
+        }
+    };
+    info.n_ctx_train = get_u32("context_length", 0);
+    info.head_k      = get_u32("attention.key_length", 0);
+    info.head_v      = get_u32("attention.value_length", info.head_k);
 
     // same key as llama_model_chat_template(model, nullptr)
     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
@@ -1457,10 +1468,155 @@ uint32_t common_kvgpu_auto_size_search(
     return (best_k - 1) * k_step;
 }
 
-static bool common_fit_probe_auto_dflash2(
+static bool common_fit_apply_mmproj_reserve(
+        const common_params & params,
+        std::vector<size_t> & fit_targets,
+        size_t min_floor) {
+    size_t mmproj_reserve = 0;
+    if (!params.mmproj.path.empty() && params.mmproj_use_gpu) {
+        std::error_code ec;
+        const auto mm_sz = std::filesystem::file_size(params.mmproj.path, ec);
+        if (ec || mm_sz == 0) {
+            return false; // GPU mmproj footprint unknown -> avoid risking post-load OOM
+        }
+        // Account for actual mmproj file weights plus warmup/compute buffer overhead, even with explicit --fit-target.
+        mmproj_reserve = std::max<size_t>(size_t(1024) << 20, (size_t) mm_sz + (size_t(512) << 20));
+    }
+    for (size_t & t : fit_targets) {
+        const size_t t_with_mm = mmproj_reserve <= SIZE_MAX - t ? t + mmproj_reserve : SIZE_MAX;
+        const size_t floor_mm  = mmproj_reserve <= SIZE_MAX - min_floor ? min_floor + mmproj_reserve : SIZE_MAX;
+        t = std::max(t_with_mm, floor_mm);
+    }
+    return true;
+}
+
+static bool common_fit_probe_has_gpu(const common_params & params) {
+    if (!params.devices.empty()) {
+        for (auto * dev : params.devices) {
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                return true;
+            }
+        }
+        return false;
+    }
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        auto * dev = ggml_backend_dev_get(i);
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void common_fit_rethrow_if_missing_ple(common_params_fit_status status, const common_params & params) {
+    if (status == COMMON_PARAMS_FIT_STATUS_ERROR &&
+            !params.model.path.empty() && common_arch_of_model(params.model.path) == "qwen4exp") {
+        const char * load_err = llama_model_last_load_error();
+        if (load_err &&
+                std::strstr(load_err, "per_layer_token_embd.weight") != nullptr &&
+                std::strstr(load_err, "not found") != nullptr) {
+            throw std::runtime_error("missing Qwen4 N-gram table: pass --ple <path-to-qwen4_ple_*.gguf>");
+        }
+    }
+}
+
+struct common_fit_draft_extra_state {
+    bool                            active = false;
+    common_params                   params_dft;
+    llama_model_params              mparams_dft{};
+    std::vector<ggml_backend_dev_t> pin_devs_dft;
+    std::vector<float>              pin_split_dft;
+    llama_context_params            cparams_dft{};
+    common_fit_extra_model          extra{};
+
+    common_fit_draft_extra_state() = default;
+    common_fit_draft_extra_state(const common_fit_draft_extra_state &) = delete;
+    common_fit_draft_extra_state & operator=(const common_fit_draft_extra_state &) = delete;
+    common_fit_draft_extra_state(common_fit_draft_extra_state &&) = delete;
+    common_fit_draft_extra_state & operator=(common_fit_draft_extra_state &&) = delete;
+};
+
+static std::recursive_mutex & common_fit_env_mutex() {
+    static std::recursive_mutex mtx;
+    return mtx;
+}
+
+static const common_fit_extra_model * common_fit_build_draft_extra(
+        const common_params &          params,
+        bool                           force_single_parallel_dft,
+        common_fit_draft_extra_state & s) {
+    s.active = false;
+    const bool has_draft = params.speculative.has_dft();
+    const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() ||
+                           std::find(params.speculative.types.begin(), params.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params.speculative.types.end();
+    if (!has_draft && !spec_mtp) {
+        return nullptr;
+    }
+    s.active     = true;
+    s.params_dft = common_base_params_to_speculative(params);
+
+    const char * shared_experts = std::getenv("GGML_MOE_CACHE_MTP_SHARED");
+    if (has_draft && spec_mtp && shared_experts && strcmp(shared_experts, "1") == 0) {
+        if (!s.params_dft.tensor_buft_overrides.empty() && s.params_dft.tensor_buft_overrides.back().pattern == nullptr) {
+            s.params_dft.tensor_buft_overrides.pop_back();
+        }
+        s.params_dft.tensor_buft_overrides.insert(s.params_dft.tensor_buft_overrides.begin(), llm_ffn_exps_cpu_override());
+        s.params_dft.tensor_buft_overrides.push_back({nullptr, nullptr});
+    }
+    s.mparams_dft = common_model_params_to_llama(s.params_dft);
+    common_speculative_mtp_pin_fit(s.params_dft, s.mparams_dft, s.pin_devs_dft, s.pin_split_dft);
+    s.cparams_dft = common_context_params_to_llama(s.params_dft);
+    if (spec_mtp) {
+        s.cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        if (!has_draft) {
+            common_speculative_mtp_cparams(s.params_dft, s.cparams_dft);
+        } else {
+            common_speculative_mtp_file_cparams(s.params_dft, s.cparams_dft);
+        }
+    } else if (has_draft && std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end()) {
+        common_speculative_dspark_cparams(s.params_dft, s.cparams_dft);
+    }
+    s.cparams_dft.n_rs_seq = 0;
+    if (force_single_parallel_dft || !spec_mtp) {
+        s.cparams_dft.n_parallel = 1;
+    }
+
+    const char * shared_compute_env = std::getenv("LLAMA_SHARED_COMPUTE");
+    const bool   shared_compute     = shared_compute_env == nullptr || shared_compute_env[0] != '0';
+    s.extra = {
+        /*.paths_model    =*/ s.params_dft.model.get_paths(),
+        /*.mparams        =*/ &s.mparams_dft,
+        /*.cparams        =*/ &s.cparams_dft,
+        /*.shares_model   =*/ !has_draft,
+        /*.shares_compute =*/ spec_mtp && shared_compute,
+    };
+    return &s.extra;
+}
+
+// Under --fit off, models whose target (+ configured drafter) and requested context fit wholly in GPU VRAM should
+// not fall back to the host expert arena; returns true without mutating LLAMA_MOE_ARENA permanently.
+static bool common_fit_off_probe_gpu_resident(
         const common_params & params_in,
         const llama_model_params & mparams_in,
         const llama_context_params & cparams_in) {
+    std::lock_guard<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
+    if (mparams_in.no_alloc || mparams_in.vocab_only ||
+            !common_get_env("LLAMA_MOE_ARENA").empty() ||
+            common_get_env("LLAMA_MOEPLACE") == "0" ||
+            mparams_in.n_gpu_layers == 0 ||
+            params_in.n_cpu_moe_set ||
+            (!params_in.tensor_buft_overrides.empty() && params_in.tensor_buft_overrides[0].pattern != nullptr) ||
+            params_in.moe_cache.mode == COMMON_MOE_CACHE_MODE_ON ||
+            params_in.moe_cache.mode == COMMON_MOE_CACHE_MODE_SOFT ||
+            mparams_in.split_mode == LLAMA_SPLIT_MODE_NONE ||
+            params_in.fit_ram_only ||
+            params_in.kv_stream_arena_mib != 0 ||
+            !common_fit_probe_has_gpu(params_in)) {
+        return false;
+    }
     common_params p_probe = params_in;
     p_probe.fit_params = true;
     p_probe.n_cpu_moe_auto = false;
@@ -1471,67 +1627,134 @@ static bool common_fit_probe_auto_dflash2(
     auto c_probe = cparams_in;
     m_probe.tensor_split = p_probe.tensor_split;
     m_probe.tensor_buft_overrides = p_probe.tensor_buft_overrides.empty() ? nullptr : p_probe.tensor_buft_overrides.data();
+    // With --fit off and omitted -c (n_ctx == 0), llama_context requests n_ctx_train total across streams.
+    if (c_probe.n_ctx == 0) {
+        const uint32_t n_ctx_train = common_get_gguf_info(p_probe.model.path).n_ctx_train;
+        if (n_ctx_train == 0) {
+            return false;
+        }
+        p_probe.n_ctx = n_ctx_train;
+        c_probe.n_ctx = n_ctx_train;
+    }
 
     size_t vram_floor = 0;
     auto fit_targets = common_fit_detect_targets(p_probe, c_probe.n_seq_max, &vram_floor);
-    size_t mmproj_reserve = 0;
-    if (!params_in.mmproj.path.empty() && params_in.mmproj_use_gpu) {
-        std::error_code ec;
-        const auto mm_sz = std::filesystem::file_size(params_in.mmproj.path, ec);
-        if (ec || mm_sz == 0) {
-            return false; // GPU mmproj footprint unknown -> skip auto-DFlash 2 rather than risk post-load OOM
-        }
-        // Account for actual mmproj file weights plus warmup/compute buffer overhead, even with explicit --fit-target.
-        mmproj_reserve = std::max<size_t>(size_t(1024) << 20, (size_t) mm_sz + (size_t(512) << 20));
+    if (!common_fit_apply_mmproj_reserve(params_in, fit_targets, vram_floor)) {
+        return false;
     }
-    const size_t min_base = std::max<size_t>(vram_floor, size_t(800) << 20);
-    for (size_t & t : fit_targets) {
-        const size_t t_with_mm = mmproj_reserve <= SIZE_MAX - t ? t + mmproj_reserve : SIZE_MAX;
-        const size_t floor_mm  = mmproj_reserve <= SIZE_MAX - min_base ? min_base + mmproj_reserve : SIZE_MAX;
-        t = std::max(t_with_mm, floor_mm);
-    }
+    common_fit_draft_extra_state draft_state;
+    const auto * draft_extra = common_fit_build_draft_extra(p_probe, /*force_single_parallel_dft=*/false, draft_state);
 
-    common_params params_dft = common_base_params_to_speculative(p_probe);
-    auto mparams_dft = common_model_params_to_llama(params_dft);
-    std::vector<ggml_backend_dev_t> pin_devs_dft;
-    std::vector<float>              pin_split_dft;
-    common_speculative_mtp_pin_fit(params_dft, mparams_dft, pin_devs_dft, pin_split_dft);
-    auto cparams_dft = common_context_params_to_llama(params_dft);
-    cparams_dft.n_rs_seq   = 0;
-    cparams_dft.n_parallel = 1;
-
-    const common_fit_extra_model extra = {
-        /*.paths_model    =*/ params_dft.model.get_paths(),
-        /*.mparams        =*/ &mparams_dft,
-        /*.cparams        =*/ &cparams_dft,
-        /*.shares_model   =*/ false,
-        /*.shares_compute =*/ false,
-    };
-
-    const std::string arena_before    = common_get_env("LLAMA_MOE_ARENA");
-    const std::string moeplace_before = common_get_env("LLAMA_MOEPLACE");
-    const std::string mupct_before    = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
-    const std::string keep_before     = common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB");
-    if (arena_before != "off") {
-        // Under --fit off, keep LLAMA_MOE_ARENA consistent with what the real loader uses (do not secretly probe with LLAMA_MOE_ARENA=off).
-        common_set_env("LLAMA_MOEPLACE", "0");
-    }
-    // With --fit off and omitted -c (n_ctx == 0), the real context requests full n_ctx_train (UINT32_MAX sentinel forbids shrinking).
-    const uint32_t probe_min_ctx = cparams_in.n_ctx == 0 ? UINT32_MAX : cparams_in.n_ctx;
+    const std::string arena_before = common_get_env("LLAMA_MOE_ARENA");
+    const std::string mupct_before = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
+    const std::string keep_before  = common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB");
+    common_set_env("LLAMA_MOE_ARENA", "off");
+    // Testing pure GPU-resident placement (host arena off); disable MoE cache so verify_final_fit does not reject GPU residency.
+    p_probe.moe_cache.mode          = COMMON_MOE_CACHE_MODE_OFF;
+    p_probe.moe_cache.mode_explicit = true;
+    c_probe.moe_cache_mode          = LLAMA_MOE_CACHE_MODE_OFF;
+    c_probe.moe_cache_size          = SIZE_MAX;
+    const uint32_t probe_min_ctx = c_probe.n_ctx;
     bool probe_margins_verified = false;
     common_fit_moe_placement moe_probe;
     const auto status = common_fit_params(
         p_probe.model.get_paths(), &m_probe, &c_probe,
         p_probe.tensor_split, p_probe.tensor_buft_overrides.data(),
         &p_probe.moe_cache, fit_targets.data(), probe_min_ctx,
-        &extra, GGML_LOG_LEVEL_ERROR,
+        draft_extra, GGML_LOG_LEVEL_ERROR,
+        &probe_margins_verified, 0, false, nullptr, nullptr,
+        false, COMMON_FIT_MOE_EXPLICIT, &moe_probe, p_probe.kv_gpu_tokens_explicit);
+    const bool arena_kept_off = common_get_env("LLAMA_MOE_ARENA") == "off";
+    common_set_env("LLAMA_MOE_ARENA", arena_before);
+    common_set_env("LLAMA_ELASTIC_KV_MU_PCT", mupct_before);
+    common_fit_set_elastic_keep_mib(keep_before);
+    common_fit_rethrow_if_missing_ple(status, params_in);
+
+    const bool ctx_unreduced = c_probe.n_ctx >= probe_min_ctx;
+    const bool fit_ok =
+        status == COMMON_PARAMS_FIT_STATUS_SUCCESS &&
+        probe_margins_verified &&
+        arena_kept_off &&
+        m_probe.n_gpu_layers == mparams_in.n_gpu_layers &&
+        moe_probe.n_cpu_moe == 0 &&
+        !p_probe.moe_cache.fit_selected &&
+        common_fit_tbo_count(p_probe.tensor_buft_overrides) == common_fit_tbo_count(params_in.tensor_buft_overrides) &&
+        ctx_unreduced;
+    if (fit_ok) {
+        COM_INF("--fit off: model fits in GPU memory at ctx %u; keeping routed experts on GPU for this load\n",
+                c_probe.n_ctx);
+    }
+    return fit_ok;
+}
+
+static bool common_fit_probe_auto_dflash2(
+        const common_params & params_in,
+        const llama_model_params & mparams_in,
+        const llama_context_params & cparams_in,
+        bool target_gpu_resident) {
+    std::lock_guard<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
+    common_params p_probe = params_in;
+    p_probe.fit_params = true;
+    p_probe.n_cpu_moe_auto = false;
+    if (p_probe.tensor_buft_overrides.size() < llama_max_tensor_buft_overrides()) {
+        p_probe.tensor_buft_overrides.resize(llama_max_tensor_buft_overrides(), {nullptr, nullptr});
+    }
+    auto m_probe = mparams_in;
+    auto c_probe = cparams_in;
+    m_probe.tensor_split = p_probe.tensor_split;
+    m_probe.tensor_buft_overrides = p_probe.tensor_buft_overrides.empty() ? nullptr : p_probe.tensor_buft_overrides.data();
+    // With --fit off and omitted -c (n_ctx == 0), llama_context requests n_ctx_train total across streams.
+    if (c_probe.n_ctx == 0) {
+        const uint32_t n_ctx_train = common_get_gguf_info(p_probe.model.path).n_ctx_train;
+        if (n_ctx_train == 0) {
+            return false;
+        }
+        p_probe.n_ctx = n_ctx_train;
+        c_probe.n_ctx = n_ctx_train;
+    }
+
+    size_t vram_floor = 0;
+    auto fit_targets = common_fit_detect_targets(p_probe, c_probe.n_seq_max, &vram_floor);
+    const size_t min_base = std::max<size_t>(vram_floor, size_t(800) << 20);
+    if (!common_fit_apply_mmproj_reserve(params_in, fit_targets, min_base)) {
+        return false;
+    }
+
+    common_fit_draft_extra_state draft_state;
+    const auto * draft_extra = common_fit_build_draft_extra(p_probe, /*force_single_parallel_dft=*/true, draft_state);
+
+    const std::string arena_before    = common_get_env("LLAMA_MOE_ARENA");
+    const std::string moeplace_before = common_get_env("LLAMA_MOEPLACE");
+    const std::string mupct_before    = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
+    const std::string keep_before     = common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB");
+    const bool expect_arena_off = arena_before == "off" || target_gpu_resident;
+    if (expect_arena_off) {
+        common_set_env("LLAMA_MOE_ARENA", "off");
+        // Probing all-GPU placement; disable MoE cache so verify_final_fit does not reject uncacheable expert shapes.
+        p_probe.moe_cache.mode          = COMMON_MOE_CACHE_MODE_OFF;
+        p_probe.moe_cache.mode_explicit = true;
+        c_probe.moe_cache_mode          = LLAMA_MOE_CACHE_MODE_OFF;
+        c_probe.moe_cache_size          = SIZE_MAX;
+    } else {
+        // Under --fit off, keep LLAMA_MOE_ARENA consistent with what the real loader uses (do not secretly probe with LLAMA_MOE_ARENA=off).
+        common_set_env("LLAMA_MOEPLACE", "0");
+    }
+    const uint32_t probe_min_ctx = c_probe.n_ctx;
+    bool probe_margins_verified = false;
+    common_fit_moe_placement moe_probe;
+    const auto status = common_fit_params(
+        p_probe.model.get_paths(), &m_probe, &c_probe,
+        p_probe.tensor_split, p_probe.tensor_buft_overrides.data(),
+        &p_probe.moe_cache, fit_targets.data(), probe_min_ctx,
+        draft_extra, GGML_LOG_LEVEL_ERROR,
         &probe_margins_verified, 0, false, nullptr, nullptr,
         true, COMMON_FIT_MOE_DEFAULT, &moe_probe, p_probe.kv_gpu_tokens_explicit);
-    const bool arena_kept_off = common_get_env("LLAMA_MOE_ARENA") == "off" && arena_before == "off";
+    const bool arena_kept_off = common_get_env("LLAMA_MOE_ARENA") == "off" && expect_arena_off;
     common_set_env("LLAMA_MOE_ARENA", arena_before);
     common_set_env("LLAMA_MOEPLACE", moeplace_before);
     common_set_env("LLAMA_ELASTIC_KV_MU_PCT", mupct_before);
-    common_set_env("LLAMA_ELASTIC_KV_KEEP_MIB", keep_before);
+    common_fit_set_elastic_keep_mib(keep_before);
+    common_fit_rethrow_if_missing_ple(status, params_in);
 
     const bool no_spill =
         arena_kept_off &&
@@ -1539,7 +1762,7 @@ static bool common_fit_probe_auto_dflash2(
         moe_probe.n_cpu_moe == 0 &&
         !p_probe.moe_cache.fit_selected &&
         common_fit_tbo_count(p_probe.tensor_buft_overrides) == common_fit_tbo_count(params_in.tensor_buft_overrides);
-    const bool ctx_unreduced = cparams_in.n_ctx > 0 ? (c_probe.n_ctx >= cparams_in.n_ctx) : (c_probe.n_ctx > 0);
+    const bool ctx_unreduced = c_probe.n_ctx >= probe_min_ctx;
     return status == COMMON_PARAMS_FIT_STATUS_SUCCESS &&
            probe_margins_verified &&
            no_spill &&
@@ -1547,7 +1770,11 @@ static bool common_fit_probe_auto_dflash2(
 }
 
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams, bool * verify_compact_fit_safe,
-        size_t * verified_free_min_out, bool * auto_dflash2_fit_ok_out) {
+        size_t * verified_free_min_out, bool * auto_dflash2_fit_ok_out, bool * force_moe_arena_off_out) {
+    std::lock_guard<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
+    if (force_moe_arena_off_out != nullptr) {
+        *force_moe_arena_off_out = false;
+    }
     if (verified_free_min_out != nullptr) {
         *verified_free_min_out = 0; // 0 = the fit did not verify a margin (no headroom known)
     }
@@ -1647,59 +1874,14 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         common_fit_moe_placement moe_placement;
         const auto moe_mode = ncmoe_auto ? COMMON_FIT_MOE_AUTO :
             params.n_cpu_moe_set ? COMMON_FIT_MOE_EXPLICIT : COMMON_FIT_MOE_DEFAULT;
+        const bool elastic_keep_env_user_set = !common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB").empty();
         // fork (MULTI08-WIN0 default): one fit run = the draft cparams from the current params + common_fit_params
         auto run_fit = [&](bool allow_kv_share_stepdown, bool skip_partial_moe = false) -> common_params_fit_status {
             fit_margins_verified = false;
             verified_free_min = 0;
             extra_device_bytes = 0;
-            common_params params_dft = common_base_params_to_speculative(params);
-
-            // Match common_speculative_init_result's separate-file MTP expert placement.
-            const char * shared_experts = std::getenv("GGML_MOE_CACHE_MTP_SHARED");
-            if (has_draft && spec_mtp && shared_experts && strcmp(shared_experts, "1") == 0) {
-                if (!params_dft.tensor_buft_overrides.empty() && params_dft.tensor_buft_overrides.back().pattern == nullptr) {
-                    params_dft.tensor_buft_overrides.pop_back();
-                }
-                params_dft.tensor_buft_overrides.insert(params_dft.tensor_buft_overrides.begin(), llm_ffn_exps_cpu_override());
-                params_dft.tensor_buft_overrides.push_back({nullptr, nullptr});
-            }
-            auto mparams_dft = common_model_params_to_llama(params_dft);
-            // [LAYERDRAFT] book the drafter on the card it will load on
-            std::vector<ggml_backend_dev_t> pin_devs_dft;
-            std::vector<float>              pin_split_dft;
-            common_speculative_mtp_pin_fit(params_dft, mparams_dft, pin_devs_dft, pin_split_dft);
-            auto cparams_dft = common_context_params_to_llama(params_dft);
-            if (spec_mtp) {
-                cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
-                // as in common_speculative_init_result: --spec-draft-window applies to the MTP head; a separate MTP draft
-                // file only takes the default cap window (DRAFTCAP, file_mtp_window)
-                if (!has_draft) {
-                    common_speculative_mtp_cparams(params_dft, cparams_dft);
-                } else {
-                    common_speculative_mtp_file_cparams(params_dft, cparams_dft);
-                }
-            } else if (has_draft && std::find(params.speculative.types.begin(), params.speculative.types.end(),
-                    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end()) {
-                // fork (DSPARKWIN): the fit measures the drafter with its ring, as common_speculative_init_result builds it
-                common_speculative_dspark_cparams(params_dft, cparams_dft);
-            }
-            cparams_dft.n_rs_seq = 0;
-            // fork (ELASTICMEM): only the target context uses the paged MU elastic pool; keep a separate draft 100% mapped in fit
-            if (!spec_mtp) {
-                cparams_dft.n_parallel = 1;
-            }
-
-            // an MTP context borrows the target's compute buffers unless LLAMA_SHARED_COMPUTE=0 (see llama_context)
-            const char * shared_compute_env = std::getenv("LLAMA_SHARED_COMPUTE");
-            const bool   shared_compute     = shared_compute_env == nullptr || shared_compute_env[0] != '0';
-
-            const common_fit_extra_model extra = {
-                /*.paths_model    =*/ params_dft.model.get_paths(),
-                /*.mparams        =*/ &mparams_dft,
-                /*.cparams        =*/ &cparams_dft,
-                /*.shares_model   =*/ !has_draft, // an MTP context runs on the weights of the main model
-                /*.shares_compute =*/ spec_mtp && shared_compute,
-            };
+            common_fit_draft_extra_state draft_state;
+            const auto * draft_extra = common_fit_build_draft_extra(params, /*force_single_parallel_dft=*/false, draft_state);
 
             return common_fit_params(
                 params.model.get_paths(), &mparams, &cparams,
@@ -1711,10 +1893,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 string_ends_with(params.card_preset, "ink") && params.card_preset != "24ink" ? nullptr : &params.moe_cache,
                 fit_targets.data(),
                 params.fit_params_min_ctx,
-                has_draft || spec_mtp ? &extra : nullptr,
+                draft_extra,
                 params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
                 &fit_margins_verified, params.card_preset_ctx_default ? cparams.n_ctx : 0, params.card_preset_fit_target,
-                &verified_free_min, (has_draft || spec_mtp) ? &extra_device_bytes : nullptr,
+                &verified_free_min, draft_state.active ? &extra_device_bytes : nullptr,
                 allow_kv_share_stepdown, skip_partial_moe ? COMMON_FIT_MOE_EXPLICIT : moe_mode, &moe_placement, params.kv_gpu_tokens_explicit);
         };
         // fork (KVGPU, COORD 12-04): Qwen4 with SJ-KVaRN 4/4 QSA KV. The default --kv-gpu-tokens 32768 seals older QSA cells
@@ -1784,7 +1966,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 } else {
                     const size_t max_target = fit_targets.empty() ? 0 : *std::max_element(fit_targets.begin(), fit_targets.end());
                     const size_t min_free = common_kvgpu_auto_size_margin_bytes(max_target);
-                    const bool try_auto_size = cparams.n_seq_max == 1 && common_kvgpu_auto_size_enabled() && spill.n_ctx > kvgpu_default;
+                    const bool try_auto_size = common_kvgpu_auto_size_enabled() && spill.n_ctx > kvgpu_default;
                     const uint32_t picked = try_auto_size
                         ? common_kvgpu_auto_size_search(kvgpu_default, spill.n_ctx, min_free, true,
                                 [&](uint32_t cand, size_t & out_free) {
@@ -1911,6 +2093,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             restore_prefit();
             params.kv_gpu_tokens = cparams.kv_gpu_tokens; // KVGPU: back to the pre-fit value
         }
+        common_fit_rethrow_if_missing_ple(fit_status, params);
         if (fit_status == COMMON_PARAMS_FIT_STATUS_ERROR) {
             throw std::runtime_error(
                 "failed to fit parameters to device memory (hard error); retry with -fit off");
@@ -1933,6 +2116,18 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             }
         } else {
             params.kv_gpu_tokens = cparams.kv_gpu_tokens;
+            // Subtract pre-load mmproj weight reserve from runtime fit_margin_free_mib once mmproj loads into VRAM,
+            // so MoE cache / [CACHELOAN] / ub_fit_rows do not double-deduct mmproj alongside LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB.
+            if (!params.fit_params_mmproj.empty()) {
+                const size_t mm_bytes = *std::max_element(params.fit_params_mmproj.begin(), params.fit_params_mmproj.end());
+                const uint32_t mm_mib = (uint32_t) std::min<size_t>(UINT32_MAX, (mm_bytes + (size_t(1) << 20) - 1) >> 20);
+                if (mm_mib > 0 && cparams.fit_margin_free_mib > 0) {
+                    cparams.fit_margin_free_mib = cparams.fit_margin_free_mib > mm_mib ? cparams.fit_margin_free_mib - mm_mib : 0;
+                    if (!elastic_keep_env_user_set && !common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB").empty()) {
+                        common_fit_set_elastic_keep_mib(std::to_string(cparams.fit_margin_free_mib));
+                    }
+                }
+            }
             if (auto_dflash2_fit_ok_out != nullptr) {
                 const uint32_t min_auto_ctx = cparams_before.n_ctx > 0
                     ? cparams_before.n_ctx
@@ -1965,8 +2160,14 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                     mparams.n_gpu_layers, n_cpu_layers);
             }
         }
-    } else if (auto_dflash2_fit_ok_out != nullptr) {
-        *auto_dflash2_fit_ok_out = common_fit_probe_auto_dflash2(params, mparams, cparams);
+    } else {
+        const bool target_gpu_resident = common_fit_off_probe_gpu_resident(params, mparams, cparams);
+        if (force_moe_arena_off_out != nullptr) {
+            *force_moe_arena_off_out = target_gpu_resident;
+        }
+        if (auto_dflash2_fit_ok_out != nullptr) {
+            *auto_dflash2_fit_ok_out = common_fit_probe_auto_dflash2(params, mparams, cparams, target_gpu_resident);
+        }
     }
     // fork (DRAFTCAP): the fit did not check the larger default draft KV (fit off or skipped): keep the old window
     if (!params.draft_window_ladder.empty()) {
@@ -2187,6 +2388,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         LOG_INF("%s: dynamic ub ceiling %d (-b %d) for the smallest GPU total %zu MiB (auto: no -ub/-b given; "
                 "24 GB-class >= 23552 MiB -> per-arch table (common/arch-defaults.cpp), LLAMA_UB_CEILING, LLAMA_UBDEFAULT=0 off)\n", __func__, params.n_ubatch, params.n_batch, min_total >> 20);
     }
+    // Protect fit env mutations (LLAMA_MOE_ARENA, LLAMA_MOEPLACE, LLAMA_ELASTIC_KV_*) across the fit probe +
+    // model load window so concurrent common_init_from_params() calls in the same process cannot race.
+    std::unique_lock<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
     const common_params params_pre_df2 = params.speculative.auto_qwen4_dflash2 ? params : common_params{};
     const std::string pre_df2_arena   = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_MOE_ARENA") : std::string{};
     const std::string pre_df2_mupct   = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_ELASTIC_KV_MU_PCT") : std::string{};
@@ -2230,13 +2434,17 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     // fork (INKUB): 24ink with the auto ceiling asks the fit for its verified headroom too (read-only out value)
     const bool ink_ub_check = params.card_preset == "24ink" && params.n_ubatch_auto && cparams.n_ubatch > 1024;
     bool dflash2_fit_ok = true;
+    bool force_moe_arena_off = false;
     try {
         common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                 (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
-                params.speculative.auto_qwen4_dflash2 ? &dflash2_fit_ok : nullptr);
+                params.speculative.auto_qwen4_dflash2 ? &dflash2_fit_ok : nullptr,
+                &force_moe_arena_off);
     } catch (const std::exception & e) {
-        if (!params.speculative.auto_qwen4_dflash2) {
-            // a fit that cannot load the model (e.g. -sm tensor on an architecture without it) is a load failure: the
+        const bool is_hard_asset_err =
+                std::strstr(e.what(), "missing Qwen4 N-gram table") != nullptr;
+        if (!params.speculative.auto_qwen4_dflash2 || is_hard_asset_err) {
+            // a fit that cannot load the model (e.g. -sm tensor on an architecture without it, or missing --ple) is a load failure: the
             // caller sees no model and exits with its error, instead of an uncaught exception aborting the tool (rc 134)
             LOG_ERR("%s: %s\n", __func__, e.what());
             return;
@@ -2248,7 +2456,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         params = params_pre_df2;
         common_set_env("LLAMA_MOE_ARENA", pre_df2_arena);
         common_set_env("LLAMA_ELASTIC_KV_MU_PCT", pre_df2_mupct);
-        common_set_env("LLAMA_ELASTIC_KV_KEEP_MIB", pre_df2_keep);
+        common_fit_set_elastic_keep_mib(pre_df2_keep);
         common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB", pre_df2_res_env);
         g_moe_cache_auto_reserve_mib = pre_df2_res_g;
 
@@ -2263,9 +2471,11 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         cparams = common_context_params_to_llama(params);
         rs_copy_want = compute_rs_copy_want();
         fit_headroom = 0;
+        force_moe_arena_off = false;
         try {
             common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
-                    (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr);
+                    (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
+                    nullptr, &force_moe_arena_off);
         } catch (const std::exception & e) {
             LOG_ERR("%s: %s\n", __func__, e.what());
             return;
@@ -2329,7 +2539,26 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         }
     }
 
-    llama_model * model = common_model_load(params.model.get_paths(), mparams);
+    llama_model * model = nullptr;
+    {
+        struct moe_arena_scope {
+            bool active = false;
+            std::string prev;
+            explicit moe_arena_scope(bool enable) : active(enable) {
+                if (active) {
+                    prev = common_get_env("LLAMA_MOE_ARENA");
+                    common_set_env("LLAMA_MOE_ARENA", "off");
+                }
+            }
+            ~moe_arena_scope() {
+                if (active) {
+                    common_set_env("LLAMA_MOE_ARENA", prev);
+                }
+            }
+        } arena_scope(force_moe_arena_off && !params.fit_params);
+        model = common_model_load(params.model.get_paths(), mparams);
+    }
+    fit_env_lock.unlock();
     if (model == NULL) {
         return;
     }
@@ -3034,16 +3263,119 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.sj_kvarn_edge_bits_v = params.sj_kvarn_edge_bits_v;
     cparams.sj_kvarn_flush_chunk = params.sj_kvarn_flush_chunk;
     cparams.kv_gpu_tokens = params.kv_gpu_tokens;
-    // fork (KVNP, COORD 12-05): paged QSA KV (--kv-gpu-tokens > 0) works with one KV stream only, and llama-kv-cache throws
-    // for several. SJ-KVaRN keeps one stream per sequence even with --kv-unified (llama-kv-cache n_stream rule), so any
-    // n_seq_max > 1 counts: -np >= 2, the server's -np auto (4 slots) and n_seq_tree. v0.8.0.5 Qwen4 with -ctk/-ctv sjkvarn4
-    // stopped at boot there. Unless --kv-gpu-tokens was given, fall back to 0 = every QSA cell on the card (the fit then sizes
-    // the context for that); an explicit value keeps the error. The value only matters on the SJ-KVaRN QSA path.
-    if (!params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 && cparams.n_seq_max > 1) {
+    // QSA CLOCK resident KV requires CUDA QSA resident buffer support and D=256 QSA heads.
+    const common_gguf_info kv_model_info = params.model.path.empty() ? common_gguf_info{} : common_get_gguf_info(params.model.path);
+    auto has_cuda_qsa_gpu = [&]() {
+        if (params.n_gpu_layers == 0 || (params.split_mode == LLAMA_SPLIT_MODE_NONE && params.main_gpu < 0)) {
+            return false;
+        }
+        auto dev_ok = [](ggml_backend_dev_t dev) {
+            return dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                    ggml_backend_reg_get_proc_address(
+                            ggml_backend_dev_backend_reg(dev),
+                            "ggml_backend_cuda_qsa_resident_buffer_type") != nullptr;
+        };
+        std::vector<ggml_backend_dev_t> devs;
+        if (!params.devices.empty()) {
+            for (auto * dev : params.devices) {
+                if (dev != nullptr) {
+                    devs.push_back(dev);
+                }
+            }
+        } else {
+            if (ggml_backend_dev_count() == 0) {
+                return true; // backends not loaded yet (e.g. parser unit tests)
+            }
+            if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                    auto * dev = ggml_backend_dev_get(i);
+                    if (dev && ggml_backend_dev_buffer_type(dev) != ggml_backend_cpu_buffer_type()) {
+                        devs.push_back(dev);
+                    }
+                }
+            } else {
+                std::vector<ggml_backend_dev_t> rpc_devs, gpu_devs, igpu_devs;
+                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                    auto * dev = ggml_backend_dev_get(i);
+                    if (!dev) {
+                        continue;
+                    }
+                    const auto dtype = ggml_backend_dev_type(dev);
+                    if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        auto * reg = ggml_backend_dev_backend_reg(dev);
+                        if (reg && std::string(ggml_backend_reg_name(reg)) == "RPC") {
+                            rpc_devs.push_back(dev);
+                        } else {
+                            ggml_backend_dev_props props{};
+                            ggml_backend_dev_get_props(dev, &props);
+                            const bool dup = props.device_id != nullptr && std::any_of(gpu_devs.begin(), gpu_devs.end(), [&](ggml_backend_dev_t existing) {
+                                ggml_backend_dev_props ep{};
+                                ggml_backend_dev_get_props(existing, &ep);
+                                return ep.device_id != nullptr && strcmp(props.device_id, ep.device_id) == 0;
+                            });
+                            if (!dup) {
+                                gpu_devs.push_back(dev);
+                            }
+                        }
+                    } else if (dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                        if (igpu_devs.empty() || ggml_backend_dev_backend_reg(dev) == ggml_backend_dev_backend_reg(igpu_devs.back())) {
+                            igpu_devs.push_back(dev);
+                        }
+                    }
+                }
+                devs.insert(devs.end(), rpc_devs.begin(), rpc_devs.end());
+                devs.insert(devs.end(), gpu_devs.begin(), gpu_devs.end());
+                if (gpu_devs.empty()) {
+                    devs.insert(devs.end(), igpu_devs.begin(), igpu_devs.end());
+                }
+            }
+            if (devs.empty()) {
+                return true; // CPU-only (dev_layer stays CPU)
+            }
+        }
+        if (params.split_mode == LLAMA_SPLIT_MODE_NONE && params.main_gpu >= 0) {
+            if ((size_t) params.main_gpu >= devs.size()) {
+                return false;
+            }
+            devs = { devs[params.main_gpu] };
+        }
+        bool has_offload_dev = false;
+        for (auto * dev : devs) {
+            const auto dtype = ggml_backend_dev_type(dev);
+            if (dtype == GGML_BACKEND_DEVICE_TYPE_CPU || dtype == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+                continue;
+            }
+            has_offload_dev = true;
+            if (!dev_ok(dev)) {
+                return false;
+            }
+        }
+        return has_offload_dev;
+    };
+    const bool sj_enabled = params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0;
+    const bool qsa_clock_fmt_ok = !sj_enabled ||
+            (params.sj_kvarn_bits_k == 4 && params.sj_kvarn_bits_v == 4 &&
+             (params.sj_kvarn_body_type == GGML_TYPE_F32 || params.sj_kvarn_body_type == GGML_TYPE_COUNT));
+    const bool qsa_clock_head_ok = kv_model_info.arch != "qwen4exp" || kv_model_info.head_k == 256;
+    if (!params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 &&
+            (!qsa_clock_head_ok || !qsa_clock_fmt_ok || !has_cuda_qsa_gpu())) {
+        cparams.kv_gpu_tokens = 0;
+    }
+    // fork (KVNP / CLOCK-MU): CUDA_QSA_Clock_ (--kv-gpu-tokens > 0) supports multi-stream scalar SJ-KVaRN 4/4
+    // with F32 body and D=256 on Qwen4 (per-stream union_ids + per-stream desc table). Under --fit with explicit ctx,
+    // keep the default so common_fit_apply tries CLOCK (all experts on GPU, full ctx) vs all-VRAM KV. Otherwise zero.
+    const char * clock_env = std::getenv("GGML_CUDA_QSA_RESIDENT_CLOCK");
+    const bool clock_ok = !clock_env || std::atoi(clock_env) != 0;
+    const bool multi_stream_clock_ok = clock_ok &&
+            params.sj_kvarn_bits_k == 4 && params.sj_kvarn_bits_v == 4 &&
+            (params.sj_kvarn_body_type == GGML_TYPE_F32 || params.sj_kvarn_body_type == GGML_TYPE_COUNT) &&
+            kv_model_info.arch == "qwen4exp" && kv_model_info.head_k == 256;
+    if (!params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 && cparams.n_seq_max > 1 &&
+            !(multi_stream_clock_ok && params.fit_params && cparams.n_ctx > 0)) {
         cparams.kv_gpu_tokens = 0;
         static std::atomic<bool> kvnp_logged{false};
         if (params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0 && !kvnp_logged.exchange(true)) {
-            LOG_WRN("%s: [KVNP] %u sequences: --kv-gpu-tokens defaults to 0 (all QSA KV on the GPU; paged KV needs -np 1)\n",
+            LOG_WRN("%s: [KVNP] %u sequences: --kv-gpu-tokens defaults to 0 (all QSA KV on the GPU)\n",
                     __func__, cparams.n_seq_max);
         }
     }

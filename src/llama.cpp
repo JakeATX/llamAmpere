@@ -1,5 +1,6 @@
 #include "llama.h"
 
+#include "llama-ext.h"
 #include "llama-impl.h"
 #include "llama-version.h"
 
@@ -25,6 +26,7 @@
 #include <cstring>
 #include <ctime>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <cstdlib>
@@ -321,9 +323,16 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
     return true;
 }
 
+static thread_local std::string g_llama_model_last_load_error;
+
+const char * llama_model_last_load_error() {
+    return g_llama_model_last_load_error.c_str();
+}
+
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
+    g_llama_model_last_load_error.clear();
     try {
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
@@ -335,6 +344,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
 
         bool ok = llama_prepare_model_devices(params, model_ptr.get());
         if (!ok) {
+            g_llama_model_last_load_error = "failed to prepare model devices";
             return {-1, nullptr};
         }
 
@@ -384,6 +394,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
 
         return {0, model_ptr.release()};
     } catch (const std::exception & err) {
+        g_llama_model_last_load_error = err.what();
         LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());
         return {-1, nullptr};
     }
@@ -413,6 +424,8 @@ static struct llama_model * llama_model_load_from_file_impl(
             return nullptr;
         }
     }
+    g_llama_model_last_load_error.clear();
+
     // TODO: remove
     ggml_time_init();
 

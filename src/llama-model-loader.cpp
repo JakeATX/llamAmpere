@@ -1875,6 +1875,13 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
         if (!required) {
             return NULL;
         }
+        if (name == "per_layer_token_embd.weight") {
+            std::string arch;
+            GGUFMeta::GKV<std::string>::set(metadata, llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch, nullptr);
+            if (arch == "qwen4exp") {
+                throw std::runtime_error(format("%s: tensor '%s' not found (missing Qwen4 N-gram table: pass --ple <path-to-qwen4_ple_*.gguf>)", __func__, name.c_str()));
+            }
+        }
         throw std::runtime_error(format("%s: tensor '%s' not found", __func__, name.c_str()));
     }
 

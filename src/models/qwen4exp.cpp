@@ -3315,7 +3315,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const bool compact_direct_sel = compact_direct_sel_mode > 0 || (compact_direct_sel_mode == -1 && n_kv > 229376);
     const bool use_rows_t1 = compact_direct_sel && rows_mask && n_tokens == 1 && union_ids != nullptr &&
             n_kv % 256 == 0 && GGML_PAD(std::min<int64_t>(n_kv, n_sel), 256) < n_kv / 2;
-    const bool use_rows = direct_lists > 0 && eff_sel_direct &&
+    const bool single_stream_ub = ubatch.n_seqs == 1 || mctx_hyb->get_attn()->get_n_stream_cache() == 1;
+    const bool use_rows = single_stream_ub && direct_lists > 0 && eff_sel_direct &&
             (n_tokens > 1 || use_rows_t1) &&
             kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1;
     if (use_rows) {
@@ -3716,8 +3717,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     ggml_tensor * union_ids = nullptr;
     ggml_tensor * rows_packed = nullptr;
     const char * clock = getenv("GGML_CUDA_QSA_RESIDENT_CLOCK");
-    const bool use_union = (!clock || atoi(clock) != 0) && qsa && !use_rows_packed && inp->self_sj_kvarn_desc != nullptr &&
-            cparams.flash_attn && n_tokens <= 8 && ubatch.n_seqs == 1;
+    const bool clock_ok = !clock || atoi(clock) != 0;
+    const bool sj_clock_active = mctx_hyb != nullptr && mctx_hyb->get_attn() != nullptr &&
+            mctx_hyb->get_attn()->get_sj_kvarn().resident_cells > 0;
+    const bool single_seq_union = (cparams.n_seq_max == 1 || sj_clock_active) && n_tokens <= 8 && ubatch.n_seqs == 1;
+    const bool multi_seq_clock_union = sj_clock_active && n_embd_head == 256 && ubatch.n_seqs > 1 &&
+            n_tokens <= 8 * (int64_t) ubatch.n_seqs;
+    const bool use_union = clock_ok && qsa && !use_rows_packed &&
+            inp->self_sj_kvarn_desc != nullptr && cparams.flash_attn &&
+            (single_seq_union || multi_seq_clock_union);
     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, inp->self_attn_mask.raw,
             use_compact ? &sel_ids : nullptr, use_union ? &union_ids : nullptr,
             use_rows_packed ? &rows_packed : nullptr, sel_group, il, skip_store) : nullptr;

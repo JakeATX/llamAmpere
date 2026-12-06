@@ -2145,6 +2145,110 @@ static void test(void) {
         assert(conv(sj_x, 1, false) == 32768);
     }
 
+    {
+        printf("test-arg-parser: test qwen4exp SJ-KVaRN 4/4 default & server n_parallel_explicit\n\n");
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "llama_test_q4_kv44";
+        std::filesystem::create_directories(tmp_dir);
+        auto write_q4 = [&](const char * fname, uint32_t dk) {
+            const std::string p = (tmp_dir / fname).string();
+            struct gguf_context * g = gguf_init_empty();
+            gguf_set_val_str(g, "general.architecture", "qwen4exp");
+            gguf_set_val_u32(g, "qwen4exp.attention.key_length", dk);
+            gguf_set_val_u32(g, "qwen4exp.attention.value_length", dk);
+            gguf_write_to_file(g, p.c_str(), /*only_meta=*/true);
+            gguf_free(g);
+            return p;
+        };
+        const std::string q4_256 = write_q4("q4_d256.gguf", 256);
+        const std::string q4_512 = write_q4("q4_d512.gguf", 512);
+        const std::string q4_128 = write_q4("q4_d128.gguf", 128);
+
+        common_params p_auto;
+        std::vector<std::string> a256 = {"binary_name", "-m", q4_256};
+        assert(common_params_parse(a256.size(), list_str_to_char(a256).data(), p_auto, LLAMA_EXAMPLE_SERVER));
+        assert(p_auto.sj_kvarn_bits_k == 4 && p_auto.sj_kvarn_bits_v == 4);
+        assert(p_auto.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED);
+        assert(!p_auto.n_parallel_explicit && p_auto.n_parallel == -1);
+        common_params p_auto_np1 = p_auto;
+        p_auto_np1.n_parallel = 1; // as server_prepare_params sets for single-user Qwen4
+        bool has_gpu_backend = false;
+        bool has_cuda_qsa_backend = false;
+        bool has_non_cuda_dgpu = false;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            auto * dev = ggml_backend_dev_get(i);
+            if (!dev) {
+                continue;
+            }
+            const auto dtype = ggml_backend_dev_type(dev);
+            if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                has_gpu_backend = true;
+                const bool dev_qsa = dtype == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                        ggml_backend_reg_get_proc_address(
+                                ggml_backend_dev_backend_reg(dev),
+                                "ggml_backend_cuda_qsa_resident_buffer_type") != nullptr;
+                if (dev_qsa) {
+                    has_cuda_qsa_backend = true;
+                } else if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    has_non_cuda_dgpu = true;
+                }
+            }
+        }
+        const uint32_t expected_kv_gpu = (!has_gpu_backend || (has_cuda_qsa_backend && !has_non_cuda_dgpu)) ? 32768u : 0u;
+        assert(common_context_params_to_llama(p_auto_np1).kv_gpu_tokens == expected_kv_gpu);
+
+        common_params p_cpu_only;
+        std::vector<std::string> a256_ngl0 = {"binary_name", "-m", q4_256, "-ngl", "0"};
+        assert(common_params_parse(a256_ngl0.size(), list_str_to_char(a256_ngl0).data(), p_cpu_only, LLAMA_EXAMPLE_COMMON));
+        assert(common_context_params_to_llama(p_cpu_only).kv_gpu_tokens == 0);
+
+        common_params p_512;
+        std::vector<std::string> a512 = {"binary_name", "-m", q4_512};
+        assert(common_params_parse(a512.size(), list_str_to_char(a512).data(), p_512, LLAMA_EXAMPLE_COMMON));
+        assert(p_512.sj_kvarn_bits_k == 4 && p_512.sj_kvarn_bits_v == 4);
+        assert(p_512.kv_gpu_tokens == 0);
+        assert(common_context_params_to_llama(p_512).kv_gpu_tokens == 0);
+
+        common_params p_expl_np;
+        std::vector<std::string> a256_np = {"binary_name", "-m", q4_256, "-np", "4"};
+        assert(common_params_parse(a256_np.size(), list_str_to_char(a256_np).data(), p_expl_np, LLAMA_EXAMPLE_SERVER));
+        assert(p_expl_np.n_parallel_explicit && p_expl_np.n_parallel == 4);
+
+        common_params p_dummy;
+        std::vector<std::string> a128 = {"binary_name", "-m", q4_128};
+        assert(common_params_parse(a128.size(), list_str_to_char(a128).data(), p_dummy, LLAMA_EXAMPLE_COMMON));
+        assert(p_dummy.sj_kvarn_bits_k == 0 && p_dummy.sj_kvarn_bits_v == 0);
+
+        common_params p_expl_f16;
+        std::vector<std::string> a256_f16 = {"binary_name", "-m", q4_256, "-ctk", "f16", "-ctv", "f16"};
+        assert(common_params_parse(a256_f16.size(), list_str_to_char(a256_f16).data(), p_expl_f16, LLAMA_EXAMPLE_COMMON));
+        assert(p_expl_f16.sj_kvarn_bits_k == 0 && p_expl_f16.sj_kvarn_bits_v == 0);
+
+        // config.ini cache-type and parallel must count as explicit and prevent zero-flag overrides
+        {
+            const auto cfg_root = tmp_dir / "xdg_cfg";
+            std::filesystem::create_directories(cfg_root / "llama.cpp");
+            {
+                std::ofstream ini(cfg_root / "llama.cpp" / "config.ini");
+                ini << "cache-type-k = f16\n";
+                ini << "cache-type-v = f16\n";
+                ini << "parallel = 2\n";
+            }
+            const char * old_xdg = getenv("XDG_CONFIG_HOME");
+            const std::string saved_xdg = old_xdg ? old_xdg : "";
+            common_set_env("XDG_CONFIG_HOME", cfg_root.string());
+            common_params p_ini;
+            std::vector<std::string> a_ini = {"binary_name", "-m", q4_256};
+            assert(common_params_parse(a_ini.size(), list_str_to_char(a_ini).data(), p_ini, LLAMA_EXAMPLE_SERVER));
+            common_set_env("XDG_CONFIG_HOME", saved_xdg);
+            assert(p_ini.kv_cache_type_explicit);
+            assert(p_ini.sj_kvarn_bits_k == 0 && p_ini.sj_kvarn_bits_v == 0);
+            assert(p_ini.cache_type_k == GGML_TYPE_F16 && p_ini.cache_type_v == GGML_TYPE_F16);
+            assert(p_ini.n_parallel_explicit && p_ini.n_parallel == 2);
+        }
+
+        std::filesystem::remove_all(tmp_dir);
+    }
+
     printf("test-arg-parser: test download functions\n\n");
     const char * GOOD_URL = "http://ggml.ai/";
     const char * BAD_URL  = "http://ggml.ai/404";

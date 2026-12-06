@@ -5495,6 +5495,14 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 ggml_prec_set_acc(c, GGML_PREC_F32);
                 ggml_flash_attn_ext_set_sj_kvarn(c, sj_kvarn_pending.body, d_s,
                         sj_kvarn_pending.bits_k, sj_kvarn_pending.bits_v, n_kv_s);
+                const int64_t q_rows_s = ragged ? nr : q->ne[1];
+                if (sj_kvarn_pending.selected != nullptr && !packed_mask && q_rows_s <= 8 &&
+                        m_s->ne[2] == 1 && m_s->ne[3] == 1 && !tree_mask) {
+                    ggml_tensor * sel = sj_kvarn_pending.selected;
+                    const int64_t row_off_s = ragged ? r0 : s * q->ne[1];
+                    GGML_ASSERT(sel->ne[1] >= row_off_s + q_rows_s && sel->ne[2] == 1 && sel->ne[3] == 1);
+                    c->src[7] = ggml_view_2d(ctx0, sel, sel->ne[0], q_rows_s, sel->nb[1], (size_t) row_off_s * sel->nb[1]);
+                }
                 if ((int64_t) lsa_fa_sel_streams.size() == ns && kq_mask == lsa_fa_m3 && lsa_fa_sel_streams[(size_t) s] != nullptr) {
                     ggml_flash_attn_ext_set_lsa_blocks(c, lsa_fa_sel_streams[(size_t) s], lsa_fa_blk);
                 }

@@ -261,7 +261,7 @@ size_t llama_kv_cache::elastic_keep_line(ggml_backend_dev_t dev) const {
     const long mib = std::max<long>(0l, strtol(e, nullptr, 10));
     const size_t reserve   = (size_t) mib << 20;
     const size_t transient = elastic_transient_growth ? elastic_transient_growth(dev) : 0;
-    const size_t rounding  = size_t(64) << 20;
+    const size_t rounding  = mib > 0 ? (size_t(128) << 20) : (size_t(64) << 20);
     const size_t sum = reserve > SIZE_MAX - transient ? SIZE_MAX : reserve + transient;
     return sum > SIZE_MAX - rounding ? SIZE_MAX : sum + rounding;
 }
@@ -514,6 +514,16 @@ bool llama_kv_cache::elastic_fit_groups(uint32_t g, bool shrink) {
     return true;
 }
 
+static bool elastic_devices_fit(const std::vector<llama_kv_cache::elastic_dev_need> & needs, size_t floor_bytes) {
+    for (const auto & dn : needs) {
+        const size_t need_i = dn.bytes + (size_t(64) << 20);
+        if (llama_vram_ledger::dev_free(dn.dev) < need_i + floor_bytes) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void llama_kv_cache::elastic_require(uint32_t n_pos) {
     const uint32_t g = elastic_groups_for(n_pos);
     if (elastic_buf == nullptr || g <= elastic_n_groups) {
@@ -521,27 +531,27 @@ void llama_kv_cache::elastic_require(uint32_t n_pos) {
     }
     // fork (ELASTICMEM): check and cover shortfall per device holding elastic record pages
     const auto   needs = elastic_need_per_device(g);
-    // fork (SMALLFIT): with LLAMA_SMALLFIT=1 the map also keeps the fit line's free VRAM (cache first, best effort)
-    const size_t keep  = llama_smallfit_elastic_keep(llama_smallfit_get());
-    bool   all_ok_keep = true, all_ok_base = true;
-    size_t total_need  = 0;
+    // fork (SMALLFIT): keep the fit line's free VRAM (+ 128 MiB guard) when LLAMA_SMALLFIT=1 or fit_margin_free_mib > 0
+    const llama_smallfit_cfg sf = llama_smallfit_get();
+    const size_t fit_keep = (!sf.on || sf.elastic_keep) && elastic_fit_keep_mib > 0
+            ? (((size_t) elastic_fit_keep_mib + 128u) << 20)
+            : 0;
+    const size_t keep = std::max(llama_smallfit_elastic_keep(sf), fit_keep);
+    const size_t min_keep = elastic_fit_keep_mib > 0 ? ((size_t) elastic_fit_keep_mib << 20) : 0;
+    size_t total_need = 0;
     for (const auto & dn : needs) {
-        const size_t need_i = dn.bytes + (size_t(64) << 20);
-        const size_t free_i = llama_vram_ledger::dev_free(dn.dev);
-        total_need += need_i;
-        if (free_i < need_i + keep) { all_ok_keep = false; }
-        if (free_i < need_i)        { all_ok_base = false; }
+        total_need += dn.bytes + (size_t(64) << 20);
     }
-    if (all_ok_keep && elastic_fit(n_pos, false)) {
+    if (elastic_devices_fit(needs, keep) && elastic_fit(n_pos, false)) {
         return;
     }
-    if (elastic_make_room) { // ELASTICON rev2: retry the map whatever make_room returns (it may free enough short of its target)
+    if (elastic_make_room) {
         elastic_cover_devices(needs, keep, elastic_make_room, [](size_t) { return size_t(64) << 20; });
-        if (elastic_fit(n_pos, false)) {
+        if (elastic_devices_fit(needs, min_keep) && elastic_fit(n_pos, false)) {
             return;
         }
     }
-    if (keep > 0 && all_ok_base && elastic_fit(n_pos, false)) {
+    if (keep > min_keep && elastic_devices_fit(needs, min_keep) && elastic_fit(n_pos, false)) {
         return;
     }
     LLAMA_LOG_ERROR("%s: [ELASTICKV] no VRAM to map the KV records of %u positions (%.0f MiB more)\n", __func__, n_pos, total_need/1048576.0);
@@ -1199,21 +1209,27 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
             LLAMA_LOG_WARN("%s: [KVTAIL] TEST-FLOOR: MoE cache %.0f -> %.0f MiB, tail given back to the floor (emulation, LLAMA_MOE_KVTAIL_TEST_FLOOR=1)\n",
                     __func__, size0/1048576.0, moe_cache->size()/1048576.0);
         }
-        // fork (SMALLFIT / ELASTICMEM): per-device margin keep (LLAMA_SMALLFIT=1 keeps line margin + guard; 0 when off)
-        const size_t margin = std::max(llama_vram_ledger::keep_margin_bytes(),
-                llama_smallfit_elastic_keep(llama_smallfit_get()));
+        // fork (SMALLFIT / ELASTICMEM): per-device margin keep (LLAMA_SMALLFIT=1 or fit_margin_free_mib > 0 keeps line + 128 MiB guard)
+        const llama_smallfit_cfg sf = llama_smallfit_get();
+        const size_t fit_floor = cparams.fit_margin_free_mib > 0 ? ((size_t) cparams.fit_margin_free_mib << 20) : 0;
+        const size_t fit_keep = (!sf.on || sf.elastic_keep) && cparams.fit_margin_free_mib > 0
+                ? (((size_t) cparams.fit_margin_free_mib + 128u) << 20)
+                : 0;
+        const size_t min_keep = std::max(llama_vram_ledger::keep_margin_bytes(), fit_floor);
+        const size_t margin = std::max(min_keep,
+                std::max(llama_smallfit_elastic_keep(sf), fit_keep));
         const auto   needs  = kv->elastic_need_per_device(want);
         // the margin: give-backs only (ELASTICON: no eviction below the boot size for it)
         elastic_cover_devices(needs, margin,
                 [this](ggml_backend_dev_t d, size_t b) { elastic_kv_make_room_loan(d, b); },
                 [](size_t) { return size_t(0); });
-        // ELASTICON rev2: ask for the shortfall only (want_free = free + shortfall), and retry the map whatever make_room says
-        bool mapped = kv->elastic_fit(n_pos, false);
+        // Enforce fit_margin_free_mib before mapping so VMM expansion never overruns headed VRAM caps.
+        bool mapped = elastic_devices_fit(needs, min_keep) && kv->elastic_fit(n_pos, false);
         if (!mapped) {
-            elastic_cover_devices(needs, 0,
+            elastic_cover_devices(needs, min_keep,
                     [this](ggml_backend_dev_t d, size_t b) { elastic_kv_make_room(d, b); },
                     [](size_t) { return size_t(64) << 20; });
-            mapped = kv->elastic_fit(n_pos, false);
+            mapped = elastic_devices_fit(needs, min_keep) && kv->elastic_fit(n_pos, false);
         }
         if (!mapped) {
             LLAMA_LOG_ERROR("%s: [ELASTICKV] no VRAM to map the KV records for %u positions\n", __func__, n_pos);

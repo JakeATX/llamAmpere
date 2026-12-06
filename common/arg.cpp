@@ -563,8 +563,9 @@ static std::vector<common_download_task> build_url_tasks(const common_params_mod
 // anything reads the KV settings, so the default run is the same as -ctk sjkvarn4 -ctv sjkvarn4. Only when K/V are left at
 // the default F16, no SJ-KVaRN bits are set and flash attention is not off. LLAMA_INK_KV44=0 = the plain F16 cache.
 static void common_ink_kv44_default(common_params & params) {
-    if (params.sj_kvarn_bits_k != 0 || params.sj_kvarn_bits_v != 0 || params.model.path.empty() ||
-            params.cache_type_k != GGML_TYPE_F16 || params.cache_type_v != GGML_TYPE_F16 ||
+    if (params.kv_cache_type_explicit || params.sj_kvarn_bits_k != 0 || params.sj_kvarn_bits_v != 0 ||
+            params.model.path.empty() || params.cache_type_k != GGML_TYPE_F16 ||
+            params.cache_type_v != GGML_TYPE_F16 ||
             params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED) {
         return;
     }
@@ -572,17 +573,19 @@ static void common_ink_kv44_default(common_params & params) {
     if (e && atoi(e) == 0) {
         return;
     }
-    gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
-    gguf_context * g = gguf_init_from_file(params.model.path.c_str(), gp);
-    if (!g) {
-        return;
-    }
-    const int64_t k = gguf_find_key(g, "general.architecture");
-    const std::string arch = k >= 0 && gguf_get_kv_type(g, k) == GGUF_TYPE_STRING ? gguf_get_val_str(g, k) : "";
-    gguf_free(g);
-    if (arch == "inkling2" || arch == "inkling2_loop") {
+    const common_gguf_info info = common_get_gguf_info(params.model.path);
+    if (info.arch == "inkling2" || info.arch == "inkling2_loop") {
         params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
         LOG_INF("%s: Inkling 2: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 = F16)\n", __func__);
+    } else if (info.arch == "qwen4exp" && (info.head_k == 256 || info.head_k == 512) && info.head_k == info.head_v) {
+        params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
+        if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
+            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        }
+        if (info.head_k != 256 && !params.kv_gpu_tokens_set) {
+            params.kv_gpu_tokens = 0;
+        }
+        LOG_INF("%s: Qwen4: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 = F16)\n", __func__);
     }
 }
 
@@ -883,7 +886,11 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 // apply config files (if present), a later file overrides an earlier one:
 // 1. system-wide: /etc/llama.cpp/config.ini (%PROGRAMDATA%\llama.cpp\config.ini on windows)
 // 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/config.ini (%APPDATA%\llama.cpp\config.ini on windows)
-static void common_params_apply_system_config(common_params & params, llama_example ex) {
+struct common_sys_config_flags {
+    bool kv_cache_type_explicit = false;
+};
+
+static void common_params_apply_system_config(common_params & params, llama_example ex, common_sys_config_flags * sys_flags) {
     std::vector<std::filesystem::path> paths;
 
 #if defined(_WIN32)
@@ -912,15 +919,33 @@ static void common_params_apply_system_config(common_params & params, llama_exam
         return;
     }
 
+    auto record_explicit = [&](const common_preset & preset) {
+        if (sys_flags == nullptr) {
+            return;
+        }
+        for (const auto & kv : preset.options) {
+            for (const char * arg : kv.first.args) {
+                if (std::strcmp(arg, "--cache-type-k") == 0 ||
+                        std::strcmp(arg, "--cache-type-v") == 0 ||
+                        std::strcmp(arg, "--sjkvarn-bits-k") == 0 ||
+                        std::strcmp(arg, "--sjkvarn-bits-v") == 0) {
+                    sys_flags->kv_cache_type_explicit = true;
+                }
+            }
+        }
+    };
+
     common_preset_context ctx(ex);
     ctx.ignore_unknown_keys = true; // the same config file is shared by all programs
     for (const auto & path : found) {
         LOG_INF("using config file: %s\n", path.string().c_str());
         common_preset global;
         common_presets presets = ctx.load_from_ini(path, global);
+        record_explicit(global);
         global.apply_to_params(params);
         auto it = presets.find(COMMON_PRESET_DEFAULT_NAME);
         if (it != presets.end()) {
+            record_explicit(it->second);
             it->second.apply_to_params(params);
         }
     }
@@ -933,7 +958,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     common_log_set_verbosity_thold(params.verbosity);
 
     // config file applies first, so env variables and CLI arguments override it
-    common_params_apply_system_config(params, ctx_arg.ex);
+    common_sys_config_flags sys_flags;
+    common_params_apply_system_config(params, ctx_arg.ex, &sys_flags);
 
     std::unordered_map<std::string, std::pair<common_arg *, bool>> arg_to_options;
     for (auto & opt : ctx_arg.options) {
@@ -1393,6 +1419,20 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     file_drafter ? params.speculative.draft.n_min : params.speculative.draft.n_min_adaptive,
                     params.speculative.draft.n_max,
                     params.n_ubatch);
+        }
+    }
+
+    {
+        auto kv_explicit = [&](const std::string & key) {
+            auto found = arg_to_options.find(key);
+            return found != arg_to_options.end() &&
+                (explicit_options.count(found->second.first) || found->second.first->has_value_from_env());
+        };
+        params.kv_cache_type_explicit = sys_flags.kv_cache_type_explicit ||
+                kv_explicit("--cache-type-k") || kv_explicit("--cache-type-v") ||
+                kv_explicit("--sjkvarn-bits-k") || kv_explicit("--sjkvarn-bits-v");
+        if (!params.model.path.empty() && !params.kv_cache_type_explicit) {
+            common_ink_kv44_default(params);
         }
     }
 
@@ -3688,6 +3728,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                     throw std::invalid_argument("error: invalid value for n_parallel\n");
                 }
                 params.n_parallel = value;
+                params.n_parallel_explicit = value > 0;
             }
         ).set_env("LLAMA_ARG_N_PARALLEL").set_examples({LLAMA_EXAMPLE_SERVER}));
     } else {

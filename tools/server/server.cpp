@@ -7,6 +7,7 @@
 #include "server-tools.h"
 
 #include "arg.h"
+#include "arch-defaults.h"
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
@@ -129,17 +130,26 @@ static bool server_prepare_params(common_params & params, server_role_type role_
         }
 
         if (params.n_parallel < 0) {
-            params.n_parallel = common_params::n_parallel_auto_slots;
-            params.kv_unified = params.kv_unified_for_auto_slots();
-
-            if (params.kv_unified) {
-                SRV_WRN("n_parallel auto: %d slots share one KV pool\n", params.n_parallel);
-            } else if (params.n_ctx > 0) {
-                SRV_WRN("n_parallel auto: %d slots x %d tokens each (requested equal split). Use -np 1 to give one slot the whole context or --kv-unified to share one pool\n",
-                        params.n_parallel, params.n_ctx / params.n_parallel);
+            const bool qwen4_single_default =
+                    !params.n_parallel_explicit && !params.kv_unified_set &&
+                    params.slot_ctx.empty() && params.kv_unified_per_slot <= 0 &&
+                    !params.model.path.empty() && common_arch_of_model(params.model.path) == "qwen4exp";
+            if (qwen4_single_default) {
+                params.n_parallel = 1;
+                SRV_INF("%s", "Qwen4: n_parallel defaults to 1 slot (pass -np N for multiple concurrent users)\n");
             } else {
-                SRV_WRN("n_parallel auto: context split equally across %d slots. Use -np 1 to give one slot the whole context or --kv-unified to share one pool\n",
-                        params.n_parallel);
+                params.n_parallel = common_params::n_parallel_auto_slots;
+                params.kv_unified = params.kv_unified_for_auto_slots();
+
+                if (params.kv_unified) {
+                    SRV_WRN("n_parallel auto: %d slots share one KV pool\n", params.n_parallel);
+                } else if (params.n_ctx > 0) {
+                    SRV_WRN("n_parallel auto: %d slots x %d tokens each (requested equal split). Use -np 1 to give one slot the whole context or --kv-unified to share one pool\n",
+                            params.n_parallel, params.n_ctx / params.n_parallel);
+                } else {
+                    SRV_WRN("n_parallel auto: context split equally across %d slots. Use -np 1 to give one slot the whole context or --kv-unified to share one pool\n",
+                            params.n_parallel);
+                }
             }
         }
     }
@@ -690,6 +700,12 @@ static int server_run_instance(common_params & params, server_role & role, commo
         } catch (const std::exception & e) {
             SRV_ERR("failed to download model: %s\n", e.what());
             return 1;
+        }
+        if (!params.n_parallel_explicit && params.n_parallel == common_params::n_parallel_auto_slots &&
+                !params.kv_unified_set && params.slot_ctx.empty() && params.kv_unified_per_slot <= 0 &&
+                !params.model.path.empty() && common_arch_of_model(params.model.path) == "qwen4exp") {
+            params.n_parallel = 1;
+            SRV_INF("%s", "Qwen4: n_parallel defaults to 1 slot after model resolution (pass -np N for multiple concurrent users)\n");
         }
     }
 

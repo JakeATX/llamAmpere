@@ -629,7 +629,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     llama_model_ptr model(common_model_load(paths_model, mparams_copy));
     if (model == nullptr) {
-        throw std::runtime_error("failed to load model");
+        const char * detail = llama_model_last_load_error();
+        throw std::runtime_error(detail && detail[0] ? detail : "failed to load model");
     }
 
     llama_context_params cparams_copy = *cparams;
@@ -830,7 +831,8 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
 
     llama_model_ptr model(common_model_load(paths_model, mparams_copy));
     if (!model) {
-        throw std::runtime_error("failed to load model");
+        const char * detail = llama_model_last_load_error();
+        throw std::runtime_error(detail && detail[0] ? detail : "failed to load model");
     }
 
     llama_context_ptr ctx(llama_init_from_model(model.get(), *cparams));
@@ -1306,12 +1308,16 @@ static void common_params_fit_impl(
             cparams->kv_gpu_tokens > 0 && cparams->sj_kvarn_bits_k == 4 && cparams->sj_kvarn_bits_v == 4 &&
             (cparams->sj_kvarn_body_type == GGML_TYPE_F32 || cparams->sj_kvarn_body_type == GGML_TYPE_COUNT);
     if (kvfit_eligible && cparams->n_seq_max > 1) {
-        const uint32_t prev = cparams->kv_gpu_tokens;
-        cparams->kv_gpu_tokens = 0;
-        static std::atomic<bool> logged_kvfit_ms{false};
-        if (!logged_kvfit_ms.exchange(true, std::memory_order_relaxed)) {
-            LOG_INF("%s: [Q4P_KVFIT] multi-stream SJ-KVaRN (n_seq_max=%" PRIu32 ") does not support paged KV: "
-                "defaulting --kv-gpu-tokens 0 (was %" PRIu32 ")\n", __func__, cparams->n_seq_max, prev);
+        const char * clock_env = std::getenv("GGML_CUDA_QSA_RESIDENT_CLOCK");
+        const bool clock_ok = !clock_env || std::atoi(clock_env) != 0;
+        if (!clock_ok) {
+            const uint32_t prev = cparams->kv_gpu_tokens;
+            cparams->kv_gpu_tokens = 0;
+            static std::atomic<bool> logged_kvfit_ms{false};
+            if (!logged_kvfit_ms.exchange(true, std::memory_order_relaxed)) {
+                LOG_INF("%s: [Q4P_KVFIT] multi-stream SJ-KVaRN (n_seq_max=%" PRIu32 ") without CLOCK requires full GPU KV: "
+                    "defaulting --kv-gpu-tokens 0 (was %" PRIu32 ")\n", __func__, cparams->n_seq_max, prev);
+            }
         }
     }
 
@@ -2768,6 +2774,13 @@ static std::string g_elastic_mu_pct_user;
 static std::string g_elastic_mu_pct_written;
 static std::string g_elastic_keep_mib_user;
 static std::string g_elastic_keep_mib_written;
+
+void common_fit_set_elastic_keep_mib(const std::string & value) {
+    common_set_env("LLAMA_ELASTIC_KV_KEEP_MIB", value);
+    if (g_elastic_fit_env_inited) {
+        g_elastic_keep_mib_written = value;
+    }
+}
 
 void common_fit_moe_placement::log() const {
     if (n_cpu_moe > 0) {

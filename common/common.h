@@ -742,6 +742,7 @@ struct common_params {
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode
     bool    n_parallel_explicit   = false; // true if -np/--parallel was passed on the command line
+    bool    kv_cache_type_explicit = false; // true if -ctk/-ctv or --sjkvarn-bits-* was explicitly set
     int32_t n_sequences           =     1; // number of sequences to decode
     int32_t n_outputs_max         =     0; // max outputs in a batch (0 = n_batch)
     bool    gdn_replay            = false; // DRC: ingredient-replay rollback for GDN models instead of full K-snapshots [EXPERIMENTAL]
@@ -772,6 +773,7 @@ struct common_params {
 
     // margin per device in bytes for fitting parameters to free memory:
     std::vector<size_t> fit_params_target = std::vector<size_t>(llama_max_devices(), 1024 * 1024*1024);
+    std::vector<size_t> fit_params_mmproj = std::vector<size_t>(llama_max_devices(), 0);
     bool fit_params_target_explicit = false;
 
     enum llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER; // how to split the model across GPUs
@@ -1355,6 +1357,8 @@ common_decision_type common_get_decision_type(const struct llama_model * model);
 struct common_gguf_info {
     common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
+    uint32_t             head_k        = 0;                            // <arch>.attention.key_length, 0 if unknown
+    uint32_t             head_v        = 0;                            // <arch>.attention.value_length (defaults to head_k)
     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
     std::string          arch;                                         // general.architecture, empty if unknown
 };
@@ -1402,7 +1406,7 @@ bool common_params_should_fit_device_memory(const common_params & params);
 // apply --fit to mparams and cparams, no-op if params.fit_params is false
 void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams,
         bool * verify_compact_fit_safe = nullptr, size_t * verified_free_min_out = nullptr,
-        bool * auto_dflash2_fit_ok_out = nullptr);
+        bool * auto_dflash2_fit_ok_out = nullptr, bool * force_moe_arena_off_out = nullptr);
 
 // Qwen4 (qwen4exp + SJ-KVaRN 4/4) auto-sized GPU KV page cache helpers (LLAMA_KVGPU_AUTO_SIZE=0 disables)
 bool     common_kvgpu_auto_size_enabled();

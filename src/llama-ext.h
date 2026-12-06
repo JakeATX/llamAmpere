@@ -14,6 +14,9 @@
 #include <string>
 #include <vector>
 
+// Last load error recorded in llama_model_load() on the calling thread (empty on success or pre-load failure).
+LLAMA_API const char * llama_model_last_load_error();
+
 // fork: apply the queued memory copies/shifts now and wait for the device, so the source sequence may change
 // afterwards. Invalidates graph outputs (logits, embeddings) of the last decode.
 // Returns true on success, including when nothing was queued; false on failure.

@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #ifndef _WIN32
 #include <fcntl.h>
@@ -129,6 +131,55 @@ int main(int argc, char ** argv) {
     unlink(missed.c_str());
     ggml_free(ctx);
     ggml_backend_free(backend);
+    if (!cuda) {
+        ggml_time_init();
+        std::string wpath = std::string(temporary ? temporary : "/tmp") + "/ple-warm-test-XXXXXX";
+        std::vector<char> wp(wpath.begin(), wpath.end());
+        wp.push_back(0);
+        const int wfd = mkstemp(wp.data());
+        if (wfd < 0) { return 1; }
+        const size_t wbytes = 2ull << 20;
+        std::vector<uint8_t> zeros(wbytes, 0x5a);
+        const bool wrote = write(wfd, zeros.data(), wbytes) == (ssize_t) wbytes;
+        void * wmap = wrote ? mmap(nullptr, wbytes, PROT_READ, MAP_PRIVATE, wfd, 0) : MAP_FAILED;
+        ok &= wrote && wmap != MAP_FAILED;
+        if (wmap != MAP_FAILED) {
+            madvise(wmap, wbytes, MADV_DONTNEED);
+            ggml_context * wctx = ggml_init({ 8 * ggml_tensor_overhead(), nullptr, true });
+            auto * wbuf = ggml_backend_cpu_buffer_from_ptr(wmap, wbytes);
+            auto * wt = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, 32, (int64_t) (wbytes / 34));
+            wt->data = wmap;
+            wt->buffer = wbuf;
+            setenv("LLAMA_PLE_ASYNC_WARM", "full", 1);
+            setenv("LLAMA_PLE_WARM_QUIET_MS", "25", 1);
+            setenv("LLAMA_PLE_WARM_THREADS", "2", 1);
+            std::unique_ptr<llama_ple_warm> warm;
+            {
+                llama_ple_warm_activity_guard guard;
+                warm = llama_ple_warm::create(wt);
+                ok &= warm != nullptr;
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                if (warm) {
+                    ok &= !warm->is_complete();
+                }
+            }
+            if (warm) {
+                for (int i = 0; i < 120 && !warm->is_complete(); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                ok &= warm->is_complete();
+                warm.reset();
+            }
+            unsetenv("LLAMA_PLE_ASYNC_WARM");
+            unsetenv("LLAMA_PLE_WARM_QUIET_MS");
+            unsetenv("LLAMA_PLE_WARM_THREADS");
+            ggml_free(wctx);
+            ggml_backend_buffer_free(wbuf);
+            munmap(wmap, wbytes);
+        }
+        close(wfd);
+        unlink(wp.data());
+    }
     printf("PLE startup bytes, protected source, gather, misses and malformed profiles %s: %s\n", cuda ? "CUDA" : "CPU", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 #else
