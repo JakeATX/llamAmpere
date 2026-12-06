@@ -1,5 +1,6 @@
 #include "fit.h"
 
+#include "arch-defaults.h"
 #include "common.h"
 #include "json.h"
 #include "llama-cpp.h"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cinttypes>
 #include <cmath>
@@ -144,14 +146,26 @@ bool common_fit_verify_compact_margins(bool verified, const std::vector<size_t> 
     return true;
 }
 
-std::vector<size_t> common_fit_vram_targets(const common_params & params, size_t floor) {
+std::vector<size_t> common_fit_vram_targets(const common_params & params, size_t floor, uint32_t n_seq_max) {
     auto targets = params.fit_params_target;
-    if ((!params.fit_params && !params.n_cpu_moe_auto) || params.fit_params_target_explicit) {
+    if ((!params.fit_params && !params.n_cpu_moe_auto) || params.fit_params_target_explicit ||
+            (n_seq_max > 1 && params.card_preset_fit_target)) {
+        return targets;
+    }
+    constexpr size_t stock_margin = size_t(1024) << 20;
+    // The shared elastic SJ-KVaRN pool (--kv-unified with several slots) also keeps the fit margin as its runtime reserve
+    // (LLAMA_ELASTIC_KV_KEEP_MIB); the 1024 MiB floor stays there too, because the fit cannot tell whether the pool starts.
+    if (n_seq_max > 1) {
+        // 4u x64K SJ fit with 465 MiB left and peaked at 23,848 MiB. T88-ASYM-4U100K-24ink/u4.d100k.B.p1 fit with 529 MiB left and peaked at 23,765 MiB.
+        // Leave at least 1024 MiB per device to target a peak at or below 23,552 MiB on a 24 GiB card.
+        for (size_t & target : targets) {
+            target = std::max(target, stock_margin);
+        }
         return targets;
     }
     // fork: retain programmatic overrides that differ from the stock margin.
     for (size_t & target : targets) {
-        if (target == size_t(1024) * 1024 * 1024) {
+        if (target == stock_margin) {
             target = floor;
         }
     }
@@ -484,6 +498,7 @@ static common_moe_cache_fit_result common_moe_cache_evaluate_fit(
 
     std::vector<common_moe_cache_fit_device_input> device_inputs;
     size_t min_expert_bytes = 0;
+    bool   all_cuda         = false;
     for (size_t index = 0; index < devices.size(); index++) {
         ggml_moe_cache_device_caps caps = {};
         if (!api.query_device(devices[index], &config, &caps)) {
@@ -494,6 +509,10 @@ static common_moe_cache_fit_result common_moe_cache_evaluate_fit(
             LOG_INF("%s: MoE cache fit: %s\n", __func__, result.reason.c_str());
             return result;
         }
+        ggml_backend_reg_t reg = devices[index] ? ggml_backend_dev_backend_reg(devices[index]) : nullptr;
+        const char * reg_name = reg ? ggml_backend_reg_name(reg) : nullptr;
+        const bool is_cuda = reg_name != nullptr && std::strcmp(reg_name, "CUDA") == 0;
+        all_cuda = device_inputs.empty() ? is_cuda : (all_cuda && is_cuda);
         device_inputs.push_back({caps.physical_device, caps.compute_capability,
                 memory[index].free, memory[index].mb.total(), (size_t) margins[index]});
         min_expert_bytes = std::max(min_expert_bytes, caps.min_expert_bytes);
@@ -510,7 +529,10 @@ static common_moe_cache_fit_result common_moe_cache_evaluate_fit(
         }
         const size_t tensor_bytes = (size_t)tensor.n_expert * tensor.expert_size;
         ggml_moe_cache_shape_caps caps = {};
-        const bool cacheable = tensor.expert_size >= min_expert_bytes &&
+        const bool min_ok = (!config.min_expert_explicit && all_cuda &&
+                             ggml_moe_cache_wtype_waives_min_expert_bytes((int)tensor.type)) ||
+                            tensor.expert_size >= min_expert_bytes;
+        const bool cacheable = min_ok &&
             api.query_shape(tensor.type, tensor.n_input, tensor.n_output,
                     tensor.n_expert, tensor.expert_size, &caps);
         shape_inputs.push_back({tensor.type, tensor.expert_size, tensor_bytes,
@@ -534,6 +556,7 @@ struct common_fit_logger_guard {
 
     ~common_fit_logger_guard() {
         llama_log_set(original_callback, original_user_data);
+        ggml_log_once_new_epoch(); // one-shot lines used up while muted print again from the real run
     }
 
     static void callback(ggml_log_level level, const char * text, void * user_data) {
@@ -556,6 +579,7 @@ struct common_fit_log_scope {
 
     ~common_fit_log_scope() {
         llama_log_set(original_logger.callback, original_logger.user_data);
+        ggml_log_once_new_epoch(); // one-shot lines used up while muted print again from the real run
     }
 
     common_fit_log_scope(const common_fit_log_scope &) = delete;
@@ -569,6 +593,21 @@ private:
     ggml_log_level min_level;
 };
 
+size_t common_fit_scratch_bytes(const char * value, size_t compute_bytes) {
+    if (value == nullptr || value[0] == '\0') {
+        return 0;
+    }
+    if (std::strcmp(value, "auto") == 0) {
+        return compute_bytes;
+    }
+    char * end = nullptr;
+    const double mib = std::strtod(value, &end);
+    if (end == value || *end != '\0' || !(mib > 0.0) || mib > 4096.0) {
+        return 0;
+    }
+    return (size_t) std::ceil(mib * 1024.0 * 1024.0);
+}
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -580,7 +619,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_n_expert,
         ggml_log_level log_level,
         std::vector<llama_moe_tensor_info> * moe_tensors = nullptr,
-        llama_context * ctx_parent = nullptr) {
+        llama_context * ctx_parent = nullptr,
+        bool count_scratch = true) {
     common_fit_logger_guard logger_guard(log_level);
 
     llama_model_params mparams_copy = *mparams;
@@ -619,12 +659,64 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         if (!dev) {
             continue;
         }
+        bool matched = false;
         for (size_t i = 0; i < nd; i++) {
             if (dev == llama_model_get_device(model.get(), i)) {
                 ret[i].mb.model   += mb.model;
                 ret[i].mb.context += mb.context;
                 ret[i].mb.compute += mb.compute;
+                matched = true;
                 break;
+            }
+        }
+        if (!matched && !common_get_env("GGML_TS_DRAFT_ONE_CARD").empty()) {
+            // single-card drafter buffers (GGML_TS_DRAFT_ONE_CARD) live on a simple GPU behind a Meta device:
+            // fold context-owned mirrored weights (mb.model) into fixed compute so shares_model does not zero
+            // them and n_ctx scaling does not distort them
+            for (size_t i = 0; i < nd; i++) {
+                ggml_backend_dev_t mdev = llama_model_get_device(model.get(), i);
+                if (ggml_backend_dev_type(mdev) != GGML_BACKEND_DEVICE_TYPE_META) {
+                    continue;
+                }
+                const size_t n_sub = ggml_backend_meta_device_n_devs(mdev);
+                for (size_t j = 0; j < n_sub; ++j) {
+                    if (ggml_backend_meta_device_simple_dev(mdev, j) == dev) {
+                        ret[i].mb.context += mb.context;
+                        ret[i].mb.compute += mb.compute + mb.model;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) {
+                    break;
+                }
+            }
+        }
+    }
+
+    // fork (FIT-SCRATCH): LLAMA_FIT_COUNT_SCRATCH=<MiB>|auto (opt-in; unset or 0 = off, the fit is unchanged). The fit
+    // measures weights + KV + the boot compute reserve of a no_alloc context. On the 8 GB dense preset the real peak
+    // sat one writing scratch above that (146.68 MiB at -ub 256: RTX 3070, 7,819 MiB at -c 204800 against the 7,692
+    // line the fit had proven). With the flag every measurement of the target (never of a drafter / MTP context, which
+    // has a parent or passes count_scratch = false) carries that much more on each non-CPU device that holds a compute
+    // buffer, so the fitted context, the preset line proof and the expert-cache floor all see it. It is stored with the
+    // context bytes: the shared-compute rule (common_fit_extra_memory_at) compares compute buffers and must not see it.
+    if (ctx_parent == nullptr && count_scratch) {
+        const char * scratch_env = std::getenv("LLAMA_FIT_COUNT_SCRATCH");
+        if (scratch_env != nullptr && scratch_env[0] != '\0') {
+            for (size_t i = 0; i < nd; i++) {
+                if (ret[i].mb.compute == 0 ||
+                        ggml_backend_dev_type(llama_model_get_device(model.get(), i)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    continue;
+                }
+                const size_t scratch = common_fit_scratch_bytes(scratch_env, ret[i].mb.compute);
+                ret[i].mb.context += scratch;
+                static bool logged = false;
+                if (scratch > 0 && !logged) {
+                    logged = true;
+                    LOG_INF("%s: fit counts %.2f MiB of writing scratch on %s (LLAMA_FIT_COUNT_SCRATCH=%s)\n", __func__,
+                            scratch / 1048576.0, ggml_backend_dev_name(llama_model_get_device(model.get(), i)), scratch_env);
+                }
             }
         }
     }
@@ -757,6 +849,7 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
 }
 
 common_memory_reports common_measure_memory(common_params & params) {
+    common_sjkvarn_tail_default_apply(params); // SJTAIL: router memory probe sees the Gemma q8_0 tail too
     const ggml_log_level log_level = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
     const std::vector<std::string> paths_model = params.model.get_paths();
 
@@ -765,11 +858,23 @@ common_memory_reports common_measure_memory(common_params & params) {
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
+    struct moe_arena_restore {
+        const std::string before = common_get_env("LLAMA_MOE_ARENA");
+
+        ~moe_arena_restore() {
+            if (common_get_env("LLAMA_MOE_ARENA") != before) {
+                common_set_env("LLAMA_MOE_ARENA", before);
+            }
+        }
+    } restore_arena;
+
     // max: what --fit picks now, no-op with -fit off
     {
-        auto mparams_fit = mparams;
+        // Keep fitted overrides alive for the max measurement and out of subsequent fits.
+        auto params_fit = params;
+        auto mparams_fit = common_model_params_to_llama(params_fit);
         auto cparams_fit = cparams;
-        common_fit_apply(params, mparams_fit, cparams_fit);
+        common_fit_apply(params_fit, mparams_fit, cparams_fit);
         res.info_max = common_fit_measure(paths_model, &mparams_fit, &cparams_fit, &res.n_ctx_train, &res.n_ctx_max, log_level);
     }
 
@@ -847,8 +952,18 @@ common_device_memory_data_vec common_get_device_memory_data_with_parent(
         throw std::runtime_error("failed to create parent llama_context");
     }
 
+    // W-MU-1 F2: the draft probe gets the cell count the runtime gives it (common/speculative.cpp, SJ-KVaRN shared pool:
+    // a plain unified draft KV of n_ctx + n_seq x (sink + ring) cells), else --fit under-measures it when nothing clamps
+    // the draft KV to a window (DRAFTCAP default window = the slot ctx). Same condition as the runtime; a no-op for one slot.
+    llama_context_params cparams_draft = *cparams;
+    if (cparams_draft.kv_unified && cparams_draft.n_seq_max > 1 && cparams_draft.sj_kvarn_bits_k == 0 &&
+        llama_sj_kvarn_sealed_end(ctx_parent.get()) >= 0 && llama_n_ctx_seq(ctx_parent.get()) == llama_n_ctx(ctx_parent.get())) {
+        const uint32_t unsealed = (uint32_t) std::max(0, llama_sj_kvarn_seq_unsealed_max(ctx_parent.get()));
+        cparams_draft.n_ctx = GGML_PAD(llama_n_ctx(ctx_parent.get()) + cparams_draft.n_seq_max*unsealed, 256);
+    }
+
     std::vector<llama_device_memory_data> impl = common_get_device_memory_data_impl(
-            paths_model, mparams, cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert,
+            paths_model, mparams, &cparams_draft, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert,
             log_level, nullptr, ctx_parent.get());
 
     common_device_memory_data_vec ret(impl.size());
@@ -896,21 +1011,52 @@ bool common_fit_verify_compact_safe(bool complete, const std::vector<int64_t> & 
     return true;
 }
 
+static bool common_q4p_kvfit_enabled() {
+    const char * v = std::getenv("LLAMA_Q4P_KVFIT");
+    if (v == nullptr || v[0] == '\0') {
+        return false;
+    }
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0 ||
+        std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0 ||
+        std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0) {
+        return false;
+    }
+    return true;
+}
+
 static void common_params_fit_impl(
         const std::vector<std::string> & paths_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
         common_moe_cache_params * moe_cache, const size_t * margins_s, uint32_t n_ctx_min,
         const common_fit_extra_model * extra, enum ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max,
-        bool preset_total_margin, size_t * verified_free_min, size_t * extra_device_bytes) {
+        bool preset_total_margin, size_t * verified_free_min, size_t * extra_device_bytes, bool allow_kv_share_stepdown,
+        size_t * elastic_keep_bytes, common_fit_moe_mode moe_mode, common_fit_moe_placement & moe_placement,
+        bool kv_gpu_tokens_explicit) {
     // tensor split: every device holds a slice of every layer, so the only free variable is the context. The model is one
     // meta device whose buffers report their largest per-device slice and whose memory is that of the smallest card
     // (common_get_device_memory_data_impl), so the single-device context fit applies. LLAMA_FIT_SM_TENSOR=0: old refusal.
     const bool sm_tensor = mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR;
     // under tensor split every model load (the measurement loads, the drafter) makes its own meta device: match those by
-    // type, the physical cards behind them are the same --device list
+    // type, and also match a single-card drafter device (GGML_TS_DRAFT_ONE_CARD / -devd) against its parent meta device
+    // only with GGML_TS_DRAFT_ONE_CARD set: flag-off -sm tensor + -devd keeps the old matching
+    const bool ts_draft_one_card = !common_get_env("GGML_TS_DRAFT_ONE_CARD").empty();
+    auto meta_contains = [](ggml_backend_dev_t meta_dev, ggml_backend_dev_t simple_dev) {
+        if (ggml_backend_dev_type(meta_dev) != GGML_BACKEND_DEVICE_TYPE_META) {
+            return false;
+        }
+        const size_t n_sub = ggml_backend_meta_device_n_devs(meta_dev);
+        for (size_t j = 0; j < n_sub; ++j) {
+            if (ggml_backend_meta_device_simple_dev(meta_dev, j) == simple_dev) {
+                return true;
+            }
+        }
+        return false;
+    };
     auto same_dev = [&](ggml_backend_dev_t a, ggml_backend_dev_t b) {
-        return a == b || (sm_tensor && ggml_backend_dev_type(a) == GGML_BACKEND_DEVICE_TYPE_META &&
-                          ggml_backend_dev_type(b) == GGML_BACKEND_DEVICE_TYPE_META);
+        return a == b || (sm_tensor && (
+                (ggml_backend_dev_type(a) == GGML_BACKEND_DEVICE_TYPE_META &&
+                 ggml_backend_dev_type(b) == GGML_BACKEND_DEVICE_TYPE_META) ||
+                (ts_draft_one_card && (meta_contains(b, a) || meta_contains(a, b)))));
     };
     if (sm_tensor && common_get_env("LLAMA_FIT_SM_TENSOR") == "0") {
         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
@@ -938,17 +1084,26 @@ static void common_params_fit_impl(
     dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
     uint32_t n_ctx_extra = 0;  // context that memory was measured at
     bool extra_complete = true;
+    size_t   extra_added_bytes = 0;
+    uint32_t extra_added_ctx   = 0;
+    bool     extra_added_valid = false;
     std::vector<int64_t> preset_free;
     std::vector<size_t> preset_lines;
     std::vector<size_t> preset_targets;
 
-    // fork (DFIT): report what the extra model (a separate drafter) takes on the GPUs at the fitted context, so the
-    // MoE cache auto-size (sized after the fit, before the drafter loads) can leave exactly that much free
+    // fork (DFIT): report what the extra model (a separate drafter or built-in MTP context) takes on the GPUs at the
+    // fitted context, so the MoE cache auto-size (sized after the fit) can leave at least that much free
     struct extra_report_t {
         std::function<void()> fn;
         ~extra_report_t() { fn(); }
     } extra_report { [&] {
-        if (!extra_device_bytes || !extra || extra->shares_compute || !extra_complete || dmds_extra.empty()) {
+        if (!extra_device_bytes || !extra || !extra_complete || dmds_extra.empty()) {
+            return;
+        }
+        if (extra->shares_compute) {
+            if (extra_added_valid && extra_added_ctx == cparams->n_ctx) {
+                *extra_device_bytes = extra_added_bytes;
+            }
             return;
         }
         size_t sum = 0;
@@ -966,7 +1121,7 @@ static void common_params_fit_impl(
     // depend on the context (flash-attention workspace grows with n_kv), so it is measured at the probed context itself
     // a context that shares the compute buffers of the main context (MTP, single device) adds its KV cache and only the
     // growth of the shared compute buffer beyond the main context's own need (common_fit_extra_memory_at)
-    auto add_extra_memory = [&](dmds_t & dmds) {
+    auto add_extra_memory = [&](dmds_t & dmds, const llama_model_params * placement = nullptr) {
         // fork: a dry-run probe must not raise the preset's initial memory budget.
         for (size_t id = 0; id < preset_free.size(); ++id) {
             dmds[id].free = std::min(dmds[id].free, preset_free[id]);
@@ -987,18 +1142,27 @@ static void common_params_fit_impl(
             uint32_t nct_extra = 0;
             uint32_t nex_extra = 0;
 
-            extra->cparams->n_ctx = n_ctx_measure;
+            llama_context_params cparams_placement;
+            auto * cparams_extra = extra->cparams;
+            const auto * mparams_main = placement ? placement : mparams;
+            const auto * mparams_extra = placement && extra->shares_model ? placement : extra->mparams;
+            if (placement) {
+                cparams_placement = *cparams_extra;
+                cparams_placement.moe_cache_mode = LLAMA_MOE_CACHE_MODE_OFF;
+                cparams_extra = &cparams_placement;
+            }
+            cparams_extra->n_ctx = n_ctx_measure;
 
             LOG_TRC("%s: getting device memory data for the extra model at a context size of %" PRIu32 ":\n",
                 __func__, n_ctx_measure);
 
             dmds_t measured;
             try {
-                if (shares_compute) {
+                if (shares_compute || (placement && cparams_extra->ctx_type == LLAMA_CONTEXT_TYPE_MTP)) {
                     // Use the same serialized target/drafter relationship as real startup. An
                     // isolated MTP probe cannot attach the shared expert cache or compute donor.
                     const auto data = common_get_device_memory_data_with_parent(
-                        extra->paths_model, extra->mparams, extra->cparams, paths_model, mparams, cparams,
+                        extra->paths_model, mparams_extra, cparams_extra, paths_model, mparams_main, cparams,
                         devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
                     measured.resize(data.size());
                     for (size_t i = 0; i < data.size(); ++i) {
@@ -1009,13 +1173,14 @@ static void common_params_fit_impl(
                 } else {
                     try {
                         measured = common_get_device_memory_data_impl(
-                            extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+                            extra->paths_model, mparams_extra, cparams_extra, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level,
+                            nullptr, nullptr, false);
                     } catch (const std::runtime_error &) {
                         // fork: a drafter that borrows the target's embedding/head (DFlash/DSpark without tok_embd)
                         // needs a parent context to be created; measure it next to a no_alloc parent instead
                         devs_extra.clear();
                         const auto data = common_get_device_memory_data_with_parent(
-                            extra->paths_model, extra->mparams, extra->cparams, paths_model, mparams, cparams,
+                            extra->paths_model, mparams_extra, cparams_extra, paths_model, mparams_main, cparams,
                             devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
                         measured.resize(data.size());
                         for (size_t i = 0; i < data.size(); ++i) {
@@ -1060,6 +1225,7 @@ static void common_params_fit_impl(
             n_ctx_extra = n_ctx_measure;
         }
 
+        size_t added_sum = 0;
         for (size_t id = 0; id < dmds.size(); id++) {
             const llama_memory_breakdown_data & mb = dmds_extra[id].mb;
             const common_fit_extra_memory mem = common_fit_extra_memory_at(
@@ -1070,9 +1236,19 @@ static void common_params_fit_impl(
                     cparams->n_ctx, ggml_backend_dev_name(devs[id]), int64_t(mem.context/MiB), int64_t(mb.compute/MiB),
                     int64_t(dmds[id].mb.compute/MiB), int64_t(mem.compute/MiB));
             }
+            if (id < devs.size()) {
+                added_sum += mem.model + mem.context + mem.compute;
+            }
             dmds[id].mb.model   += mem.model;
             dmds[id].mb.context += mem.context;
             dmds[id].mb.compute += mem.compute;
+        }
+        if (extra_complete) {
+            extra_added_bytes = added_sum;
+            extra_added_ctx   = cparams->n_ctx;
+            extra_added_valid = true;
+        } else {
+            extra_added_valid = false;
         }
     };
 
@@ -1122,6 +1298,23 @@ static void common_params_fit_impl(
         }
     };
 
+    // [Q4P_KVFIT] Opt-in (LLAMA_Q4P_KVFIT=1, default off): when SJ-KVaRN KV for the full context fits on the GPU
+    // alongside all experts, default --kv-gpu-tokens to 0 instead of 32768 (which forces host CLOCK paging).
+    const std::string kvfit_arch = paths_model.empty() ? std::string() : common_arch_of_model(paths_model.front());
+    const bool kvfit_qsa_arch = kvfit_arch == "qwen4exp" || kvfit_arch == "deepseek4" || kvfit_arch == "deepseek41";
+    const bool kvfit_eligible = common_q4p_kvfit_enabled() && !kv_gpu_tokens_explicit && kvfit_qsa_arch &&
+            cparams->kv_gpu_tokens > 0 && cparams->sj_kvarn_bits_k == 4 && cparams->sj_kvarn_bits_v == 4 &&
+            (cparams->sj_kvarn_body_type == GGML_TYPE_F32 || cparams->sj_kvarn_body_type == GGML_TYPE_COUNT);
+    if (kvfit_eligible && cparams->n_seq_max > 1) {
+        const uint32_t prev = cparams->kv_gpu_tokens;
+        cparams->kv_gpu_tokens = 0;
+        static std::atomic<bool> logged_kvfit_ms{false};
+        if (!logged_kvfit_ms.exchange(true, std::memory_order_relaxed)) {
+            LOG_INF("%s: [Q4P_KVFIT] multi-stream SJ-KVaRN (n_seq_max=%" PRIu32 ") does not support paged KV: "
+                "defaulting --kv-gpu-tokens 0 (was %" PRIu32 ")\n", __func__, cparams->n_seq_max, prev);
+        }
+    }
+
     // step 1: get data for default parameters and check whether any changes are necessary in the first place
 
     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
@@ -1160,6 +1353,11 @@ static void common_params_fit_impl(
             margins_s = preset_targets.data();
         }
     }
+    // fork (ELASTICMEM): report the fit's actual free target on a single GPU (preset_targets[0] or margins[0])
+    if (elastic_keep_bytes != nullptr && margins_s != nullptr && devs.size() == 1 && !sm_tensor &&
+            ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+        *elastic_keep_bytes = margins_s[0];
+    }
 
     // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
     const uint32_t n_ctx_max       = n_ctx_preset_max ? n_ctx_preset_max : (uint32_t) std::min<uint64_t>(uint64_t(hp_nct) * n_streams, UINT32_MAX);
@@ -1176,36 +1374,324 @@ static void common_params_fit_impl(
         }
     }
 
-    // fork (MOEPLACE): an MoE model whose experts, other weights and KV all fit on the GPUs keeps stock GPU
-    // placement; the expert arena (experts in pinned host RAM) and the MoE cache engage only when they do not.
-    // Only with every layer on the GPU and no expert overrides. LLAMA_MOEPLACE=0 restores the old always-arena default.
-    bool stock_kept = false;
-    if (hp_nex > 0 && !devs.empty() && std::getenv("LLAMA_MOE_ARENA") == nullptr && common_get_env("LLAMA_MOEPLACE") != "0" &&
+    // fork (MOEPLACE): keep stock GPU placement when it fits. On one device, try stock CPU expert overrides before the arena.
+    const bool explicit_auto = moe_mode == COMMON_FIT_MOE_AUTO && hp_nex > 0 && !sm_tensor;
+    if (moe_mode == COMMON_FIT_MOE_AUTO && sm_tensor) {
+        moe_cache = nullptr; // tensor split keeps its existing fit and cache policy
+    }
+    const bool try_stock = hp_nex > 0 && !devs.empty() && std::getenv("LLAMA_MOE_ARENA") == nullptr && common_get_env("LLAMA_MOEPLACE") != "0" &&
             (!mparams->tensor_buft_overrides || !mparams->tensor_buft_overrides[0].pattern) &&
             (mparams->n_gpu_layers < 0 || mparams->n_gpu_layers >= int32_t(hp_ngl)) &&
-            (!moe_cache || !moe_cache->mode_explicit || moe_cache->mode == COMMON_MOE_CACHE_MODE_OFF)) {
+            (!moe_cache || !moe_cache->mode_explicit || moe_cache->mode == COMMON_MOE_CACHE_MODE_OFF);
+    // fork (ELASTICMEM): with the shared elastic SJ-KVaRN pool (--kv-unified, several slots) the fit keeps the RC's order
+    // (stock probe, then the pool's boot-share step-down); partial expert placement is not combined with the pool yet
+    const uint32_t n_par_elastic = cparams->n_parallel > 0 ? cparams->n_parallel : cparams->n_seq_max;
+    const bool elastic_pool = cparams->kv_unified && n_par_elastic > 1 && cparams->sj_kvarn_bits_k > 0 &&
+            cparams->sj_kvarn_bits_v > 0 && llama_elastic_kv_mu_enabled();
+    const bool try_partial = !sm_tensor && devs.size() == 1 && tensor_buft_overrides && !elastic_pool && (explicit_auto ||
+            (try_stock && moe_mode == COMMON_FIT_MOE_DEFAULT && (!moe_cache || !moe_cache->mode_explicit) &&
+             cparams->moe_cache_mode == LLAMA_MOE_CACHE_MODE_UNSPECIFIED && cparams->moe_cache_size == 0 &&
+             (mparams->n_gpu_layers < 0 || uint64_t(mparams->n_gpu_layers) >= uint64_t(hp_ngl) + hp_nsk + 1)));
+    auto disable_moe_cache = [&] {
+        if (moe_cache) {
+            moe_cache->mode = COMMON_MOE_CACHE_MODE_OFF;
+            moe_cache->mode_explicit = true;
+        }
+        cparams->moe_cache_mode = LLAMA_MOE_CACHE_MODE_OFF;
+    };
+    bool extra_added = false;
+    // [Q4P_KVFIT] (opt-in LLAMA_Q4P_KVFIT=1): probe full GPU-resident QSA SJ-KVaRN KV with all experts first.
+    bool stock_kept = false;
+    const bool all_layers_gpu = !devs.empty() &&
+            (!mparams->tensor_buft_overrides || !mparams->tensor_buft_overrides[0].pattern) &&
+            (mparams->n_gpu_layers < 0 || mparams->n_gpu_layers >= int32_t(hp_ngl));
+    const bool can_moe_stock = try_stock;
+    if (kvfit_eligible && cparams->kv_gpu_tokens > 0 && all_layers_gpu) {
+        const char * arena_env = std::getenv("LLAMA_MOE_ARENA");
+        const bool arena_already_off = arena_env != nullptr && std::strcmp(arena_env, "off") == 0;
+        const bool all_experts_possible = (hp_nex == 0) || can_moe_stock || arena_already_off;
+        static std::atomic<int64_t> last_kvfit_sig{-1};
+        if (all_experts_possible) {
+            const uint32_t kv_gpu_tokens_orig = cparams->kv_gpu_tokens;
+            const bool set_arena_off = can_moe_stock;
+            if (set_arena_off) {
+                common_set_env("LLAMA_MOE_ARENA", "off");
+            }
+            cparams->kv_gpu_tokens = 0;
+            dmds_extra.clear();
+            extra_complete = true;
+            dmds_t dmds_kv0 = common_get_device_memory_data_impl(
+                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            add_extra_memory(dmds_kv0);
+            bool fits = extra_complete;
+            int64_t free_min = INT64_MAX;
+            int64_t margin_ref = 0;
+            for (size_t id = 0; id < devs.size(); id++) {
+                const int64_t left = dmds_kv0[id].free - int64_t(dmds_kv0[id].mb.total());
+                if (left < free_min) {
+                    free_min   = left;
+                    margin_ref = int64_t(margins_s[id]);
+                }
+                fits = fits && left >= int64_t(margins_s[id]);
+            }
+            const int64_t sig = (int64_t(cparams->n_ctx) << 2) | (fits ? 1 : 2);
+            if (fits) {
+                dmds_full = std::move(dmds_kv0);
+                extra_added = true;
+                if (can_moe_stock) {
+                    stock_kept = true;
+                    if (moe_cache) {
+                        moe_cache->mode          = COMMON_MOE_CACHE_MODE_OFF;
+                        moe_cache->mode_explicit = true;
+                    }
+                    cparams->moe_cache_mode = LLAMA_MOE_CACHE_MODE_OFF;
+                }
+                if (last_kvfit_sig.exchange(sig, std::memory_order_relaxed) != sig) {
+                    LOG_INF("%s: [Q4P_KVFIT] full SJ-KVaRN KV at ctx %" PRIu32 " fits on GPU with all experts "
+                        "(%" PRId64 " MiB left >= %" PRId64 " MiB margin): defaulting --kv-gpu-tokens 0 (was %" PRIu32 ")\n",
+                        __func__, cparams->n_ctx, free_min/MiB, margin_ref/MiB, kv_gpu_tokens_orig);
+                }
+            } else {
+                cparams->kv_gpu_tokens = kv_gpu_tokens_orig;
+                if (set_arena_off) {
+                    common_set_env("LLAMA_MOE_ARENA", "");
+                }
+                dmds_extra.clear();
+                extra_complete = true;
+                if (last_kvfit_sig.exchange(sig, std::memory_order_relaxed) != sig) {
+                    LOG_INF("%s: [Q4P_KVFIT] full SJ-KVaRN KV at ctx %" PRIu32 " does not fit on GPU with all experts "
+                        "(%" PRId64 " MiB left < %" PRId64 " MiB margin): keeping --kv-gpu-tokens %" PRIu32 "\n",
+                        __func__, cparams->n_ctx, free_min/MiB, margin_ref/MiB, kv_gpu_tokens_orig);
+                }
+            }
+        } else {
+            const int64_t sig = (int64_t(cparams->n_ctx) << 2) | 3;
+            if (last_kvfit_sig.exchange(sig, std::memory_order_relaxed) != sig) {
+                LOG_INF("%s: [Q4P_KVFIT] experts are forced off GPU at ctx %" PRIu32 ": keeping --kv-gpu-tokens %" PRIu32 "\n",
+                    __func__, cparams->n_ctx, cparams->kv_gpu_tokens);
+            }
+        }
+    }
+    if (!stock_kept && (try_stock || explicit_auto)) {
         common_set_env("LLAMA_MOE_ARENA", "off");
+        if (explicit_auto) {
+            disable_moe_cache();
+            cparams->moe_cache_size = SIZE_MAX;
+        }
         dmds_t dmds_stock = common_get_device_memory_data_impl(
             paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
         add_extra_memory(dmds_stock);
-        bool fits = extra_complete;
+        bool fits = extra_complete && (!explicit_auto || !devs.empty());
         int64_t free_min = INT64_MAX;
         for (size_t id = 0; id < devs.size(); id++) {
-            const int64_t left = dmds_stock[id].free - int64_t(dmds_stock[id].mb.total());
+            const auto & memory = dmds_stock[id];
+            if (memory.free < 0 || memory.mb.total() > INT64_MAX || margins_s[id] > INT64_MAX) {
+                throw common_params_fit_exception("device memory accounting exceeds the supported size");
+            }
+            const int64_t left = memory.free - int64_t(memory.mb.total());
             free_min = std::min(free_min, left);
             fits = fits && left >= int64_t(margins_s[id]);
         }
-        if (fits) {
-            stock_kept = true;
-            dmds_full = std::move(dmds_stock);
-            if (moe_cache) {
-                moe_cache->mode          = COMMON_MOE_CACHE_MODE_OFF;
-                moe_cache->mode_explicit = true;
+        // fork (MOEPLACE-CTX): routed experts in a type without a fast CPU kernel (the fork's AIT/AI+ formats) make even one
+        // spilled layer slow (24gb_hq 3 users: one AIT4_U layer on the CPU, ~250-290 ms per draft round vs ~15-30 ms at 2 users), and several slots
+        // pay that for every user. When the fit owns the context, shrink it (not below 64K tokens per slot or --fit-ctx; -c 0 never shrinks) to keep every
+        // expert on the GPU before partial placement. An explicit -c is kept; the log says which -c would keep them.
+        bool slow_cpu_experts = false;
+        for (const auto & t : moe_tensors) {
+            const ggml_type ty = t.type;
+            // stock ggml types with CPU kernels; the fork's AI*/AIT* expert formats sit above them without fast CPU paths
+            const bool fast = ty == GGML_TYPE_F32 || ty == GGML_TYPE_F16 || ty == GGML_TYPE_BF16 || (ty >= GGML_TYPE_Q4_0 && ty <= GGML_TYPE_MXFP4) ||
+                ty == GGML_TYPE_NVFP4 || ty == GGML_TYPE_Q1_0 || ty == GGML_TYPE_Q2_0 || ty == GGML_TYPE_F8_E4M3;
+            slow_cpu_experts = slow_cpu_experts || !fast;
+        }
+        // --moe auto (explicit_auto) has its own all-or-arena policy and is left alone; so are multi-device fits.
+        if (!fits && !explicit_auto && slow_cpu_experts && devs.size() == 1) {
+            const uint32_t n_seq_ctx = std::max<uint32_t>(1, cparams->n_seq_max);
+            const uint32_t step      = 1024u * n_seq_ctx;
+            const auto     dmds_extra_ctx0     = dmds_extra;
+            const bool     extra_complete_ctx0 = extra_complete;
+            const uint32_t n_ctx_extra_ctx0    = n_ctx_extra;
+            // put dmds_extra / extra_complete back to the measurement at the current ctx (dmds_stock itself is untouched)
+            auto restore_extra = [&] {
+                dmds_extra     = dmds_extra_ctx0;
+                extra_complete = extra_complete_ctx0;
+                n_ctx_extra    = n_ctx_extra_ctx0;
+            };
+            auto pp_headroom = [&](uint32_t n_ctx) -> int64_t {
+                const int64_t ub   = std::min<int64_t>(std::max<uint32_t>(cparams->n_ubatch, 512), 2048);
+                const int64_t slot = cparams->kv_unified ? n_ctx : n_ctx / n_seq_ctx; // a unified cache lets one sequence see all of it
+                return ub * slot * 2 * 11 / 8; // scaled like an f16 ubatch x slot mask, x 1.375 to meet the 1,023 MiB point
+            };
+            auto stock_fits_at = [&](uint32_t n_ctx, dmds_t & out, int64_t & left_min) {
+                const uint32_t saved = cparams->n_ctx;
+                cparams->n_ctx = n_ctx;
+                extra_complete = true;
+                out = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                add_extra_memory(out);
+                bool ok = extra_complete;
+                left_min = INT64_MAX;
+                for (size_t id = 0; id < devs.size(); id++) {
+                    const int64_t left = out[id].free - int64_t(out[id].mb.total());
+                    left_min = std::min(left_min, left);
+                    // + pp headroom: an empirical bound, not a measured buffer model. 24gb_hq -np 2 at 197,632 per slot left 1,039 MiB
+                    // by this count and then failed a 1,023 MiB prompt buffer in the MTP ubatch handoff; the term below is 1,061 MiB
+                    // there. It is fitted to that one point and unverified at -np >= 3 or above 197K per slot (-np 1 at 1M per slot
+                    // ran on the plain fit with ~1.5 GiB over the margin, so it likely reserves too much at large slots).
+                    ok = ok && left >= int64_t(margins_s[id]) + pp_headroom(n_ctx);
+                }
+                cparams->n_ctx = saved;
+                return ok;
+            };
+            // largest multiple of step in [lo_units, hi_units] where stock placement fits, 0 if none
+            auto search = [&](uint32_t lo_units, uint32_t hi_units) -> uint32_t {
+                dmds_t dm; int64_t lm = 0;
+                if (lo_units == 0 || lo_units > hi_units || !stock_fits_at(lo_units * step, dm, lm)) {
+                    return 0;
+                }
+                while (lo_units < hi_units) {
+                    const uint32_t mid = lo_units + (hi_units - lo_units + 1) / 2;
+                    if (stock_fits_at(mid * step, dm, lm)) { lo_units = mid; } else { hi_units = mid - 1; }
+                }
+                return lo_units;
+            };
+            const uint32_t hi_units = (cparams->n_ctx - 1) / step;
+            // never below the user's minimum (--fit-ctx); n_ctx_min == UINT32_MAX (-c 0) means "full context, never reduce"
+            const bool may_shrink = n_ctx_auto && n_ctx_min != UINT32_MAX;
+            if (may_shrink) {
+                const uint64_t floor_tok = std::max<uint64_t>(65536ull * n_seq_ctx, n_ctx_min_total);
+                const uint32_t lo_units  = (uint32_t) std::min<uint64_t>((floor_tok + step - 1) / step, UINT32_MAX);
+                const uint32_t best      = search(lo_units, hi_units);
+                if (best > 0 && stock_fits_at(best * step, dmds_stock, free_min)) {
+                    LOG_INF("%s: MoE placement: ctx %" PRIu32 " -> %" PRIu32 " (%" PRIu32 " per slot) keeps every expert on the GPU"
+                        " (the expert type has no fast CPU kernel)\n", __func__, cparams->n_ctx, best * step, best * step / n_seq_ctx);
+                    cparams->n_ctx = best * step;
+                    fits = true;
+                } else {
+                    restore_extra();
+                }
+            } else {
+                // the fit runs several times per boot (KVGPU, DRAFTCAP refits): search and warn once per (ctx, slots)
+                static std::atomic<int64_t> last_hint_sig{-1};
+                const int64_t hint_sig = (int64_t(cparams->n_ctx) << 16) | n_seq_ctx;
+                if (last_hint_sig.exchange(hint_sig, std::memory_order_relaxed) != hint_sig) {
+                    const uint32_t keep = search(std::max<uint32_t>(1, (8192u * n_seq_ctx + step - 1) / step), hi_units);
+                    restore_extra();
+                    LOG_WRN("%s: MoE placement: ctx %" PRIu32 " (%s) does not leave room for every expert on the GPU, and this model's expert "
+                        "type has no fast CPU kernel, so each expert layer left in system RAM is slow%s\n", __func__, cparams->n_ctx,
+                        n_ctx_auto ? "full context requested" : "set by -c",
+                        keep ? string_format(" (-c %u or less keeps every expert on the GPU)", keep * step).c_str() : "");
+                }
             }
-            cparams->moe_cache_mode = LLAMA_MOE_CACHE_MODE_OFF;
+        }
+        if (fits) {
+            disable_moe_cache();
             LOG_INF("%s: MoE placement: all experts, weights and KV at ctx %" PRIu32 " fit on the GPU (%" PRId64
-                " MiB left): stock GPU placement, expert arena and MoE cache off (LLAMA_MOEPLACE=0 restores them)\n",
-                __func__, cparams->n_ctx, free_min/MiB);
+                " MiB left): stock GPU placement, expert arena and MoE cache off%s\n",
+                __func__, cparams->n_ctx, free_min/MiB, explicit_auto ? "" : " (LLAMA_MOEPLACE=0 restores them)");
+        } else if (try_partial && (explicit_auto || !slow_cpu_experts || !moe_cache || moe_cache->mode == COMMON_MOE_CACHE_MODE_OFF)) {
+            const auto cparams_stock = *cparams;
+            const auto dmds_extra_stock = dmds_extra;
+            const bool extra_complete_stock = extra_complete;
+            cparams->moe_cache_mode = LLAMA_MOE_CACHE_MODE_OFF;
+            cparams->moe_cache_size = SIZE_MAX;
+            std::vector<uint32_t> expert_layers;
+            for (const auto & tensor : moe_tensors) {
+                if (tensor.layer >= 0 && tensor.layer < hp_ngl) {
+                    expert_layers.push_back(tensor.layer);
+                }
+            }
+            std::sort(expert_layers.begin(), expert_layers.end());
+            expert_layers.erase(std::unique(expert_layers.begin(), expert_layers.end()), expert_layers.end());
+
+            const uint32_t max_prefix = std::min<size_t>(hp_ngl, llama_max_tensor_buft_overrides() - 1);
+            std::vector<std::string> patterns;
+            patterns.reserve(max_prefix);
+            for (uint32_t layer = 0; layer < max_prefix; ++layer) {
+                patterns.push_back(llm_ffn_block_regex(layer, LLM_FFN_EXPS_REGEX));
+            }
+            std::vector<llama_model_tensor_buft_override> overrides(max_prefix + 1, {nullptr, nullptr});
+            llama_model_params candidate = *mparams;
+            candidate.tensor_buft_overrides = overrides.data();
+            const auto cpu_buft = ggml_backend_cpu_buffer_type();
+            common_fit_moe_placement best;
+            dmds_t dmds_extra_best;
+            size_t lo = 1;
+            size_t hi = std::lower_bound(expert_layers.begin(), expert_layers.end(), max_prefix) - expert_layers.begin();
+
+            // SPEED/VRAM CASE
+            // Qwen4-35B-A3B UD-IQ4_XS on a 3090 Ti at -np 3 -c 344064 with SJ-KVaRN 4/4 had 121 MiB of stock headroom and spilled all 40 MoE layers to the arena.
+            // Expect peak VRAM <= 23,552 MiB and N=2-3 spilled layers with the 1024 MiB margin. At ~416 MiB/layer, three cover the 903 MiB gap before staging. Two need at least 71 MiB of savings elsewhere plus any extra staging.
+            // At T<=16 the spilled experts run on CPU. With 3 users x 4 rows x 8 routes x ~1.6 MiB per expert, a step reads up to ~156 MiB per spilled layer (~3 ms at 50-60 GB/s).
+            // All-GPU references measured 57-70 decode tok/s/user (4u x64K and 2u x100K). At 60 tok/s/user and ~2 emitted tokens/user/step, the baseline step takes 2/60 s = 33 ms.
+            // Adding ~3-10 ms/step for CPU experts and sync gives ~36-43 ms/step, or ~46-55 decode tok/s/user.
+            // All-arena prefill measured 558/1529 tok/s at -ub 512/2048 and copied 10-14 GiB/ubatch. Spilling 2-3 of 40 layers projects ~0.5-1.1 GiB/ubatch.
+            // If PCIe transfers mostly serialize at ~25 GB/s, saving ~11 GiB of a 12 GiB baseline cuts ~0.47 s/ubatch. That leaves ~0.45/0.87 s per 512/2048 tokens, or ~1150/2350 tok/s.
+            // Each prefix probe re-measures the MTP draft model (~0.3 s/probe measured). Expect 5-6 probes for 40 layers (~1.5-1.8 s per fit) and ~5-12 s extra boot with DRAFTCAP's old-window and current-window refits and any KVGPU refits.
+            // In the same cell, peak VRAM above 23,552 MiB, median decode below 45 tok/s/user or median prefill below 1080/2160 tok/s at -ub 512/2048 falsifies the corresponding estimate.
+
+            // VRAM use is monotone across prefixes, and only an added expert layer changes placement.
+            while (lo <= hi) {
+                const size_t mid = lo + (hi - lo) / 2;
+                const uint32_t n = expert_layers[mid - 1] + 1;
+                for (uint32_t layer = 0; layer < n; ++layer) {
+                    overrides[layer] = {patterns[layer].c_str(), cpu_buft};
+                }
+                overrides[n] = {nullptr, nullptr};
+                std::vector<ggml_backend_dev_t> candidate_devs;
+                dmds_t memory;
+                try {
+                    memory = common_get_device_memory_data_impl(paths_model, &candidate, cparams, candidate_devs,
+                            hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                } catch (const std::runtime_error & e) {
+                    LOG_TRC("%s: cannot measure CPU expert prefix %" PRIu32 ": %s\n", __func__, n, e.what());
+                    break;
+                }
+                if (candidate_devs != devs) {
+                    break;
+                }
+                dmds_extra.clear();
+                extra_complete = true;
+                add_extra_memory(memory, &candidate);
+                if (!extra_complete) {
+                    break;
+                }
+                const auto & device = memory[0];
+                if (common_fit_vram_margin_status(device.free, device.mb.total(), margins_s[0]) != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+                    lo = mid + 1;
+                    continue;
+                }
+
+                const size_t free_bytes = device.free - device.mb.total();
+                best = {n, uint32_t(mid), uint32_t(expert_layers.size()), free_bytes, n_ctx_auto};
+                dmds_extra_best = std::move(dmds_extra);
+                hi = mid - 1;
+            }
+
+            // An incomplete probe leaves the minimum unverified.
+            if (lo > hi && best.n_cpu_moe > 0) {
+                overrides.clear();
+                llm_add_n_cpu_ffn_overrides(best.n_cpu_moe, LLM_FFN_EXPS_REGEX, overrides);
+                std::copy(overrides.begin(), overrides.end(), tensor_buft_overrides);
+                tensor_buft_overrides[best.n_cpu_moe] = {nullptr, nullptr};
+                mparams->tensor_buft_overrides = tensor_buft_overrides;
+                disable_moe_cache();
+                moe_placement = best;
+                dmds_extra = std::move(dmds_extra_best);
+                if (margins_verified) {
+                    *margins_verified = true;
+                }
+                if (verified_free_min) {
+                    *verified_free_min = best.free_bytes;
+                }
+                return;
+            }
+            *cparams = cparams_stock;
+            dmds_extra = dmds_extra_stock;
+            extra_complete = extra_complete_stock;
+        }
+        if (fits || explicit_auto) {
+            extra_added = true;
+            dmds_full = std::move(dmds_stock);
         } else {
             common_set_env("LLAMA_MOE_ARENA", "");
             dmds_extra.clear();
@@ -1214,7 +1700,7 @@ static void common_params_fit_impl(
                 " MiB left): expert arena placement kept\n", __func__, cparams->n_ctx, free_min/MiB);
         }
     }
-    if (!stock_kept) {
+    if (!extra_added) {
         add_extra_memory(dmds_full);
     }
 
@@ -1326,6 +1812,46 @@ static void common_params_fit_impl(
                 log_stock_fit();
                 verify_final_fit();
                 return;
+            }
+        }
+    }
+
+    // fork (ELASTICMEM): step single-GPU elastic shared SJ-KVaRN pool boot share (user's LLAMA_ELASTIC_KV_MU_PCT or 80
+    // -> ... -> LLAMA_ELASTIC_KV_FIT_MIN_PCT default 50) down before touching any slot context. Kept share stays as floor.
+    const uint32_t eff_n_par = cparams->n_parallel > 0 ? cparams->n_parallel : cparams->n_seq_max;
+    if (nd == 1 && !sm_tensor && allow_kv_share_stepdown && cparams->offload_kqv &&
+            cparams->ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams->ctx_other == nullptr &&
+            cparams->kv_unified && eff_n_par > 1 &&
+            cparams->sj_kvarn_bits_k > 0 && cparams->sj_kvarn_bits_v > 0 &&
+            ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+        if (llama_elastic_kv_mu_enabled()) {
+            const std::string orig_pct = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
+            const std::string min_env  = common_get_env("LLAMA_ELASTIC_KV_FIT_MIN_PCT");
+            int cur_pct = orig_pct.empty() ? 80 : std::clamp<int>(std::atoi(orig_pct.c_str()), 0, 100);
+            const int min_pct = min_env.empty() ? 50 : std::clamp<int>(std::atoi(min_env.c_str()), 0, 100);
+            bool stepped = false;
+            while (cur_pct > min_pct) {
+                const int next_pct = std::max(min_pct, cur_pct - 10);
+                const size_t prev_ctx_b = dmds_full[0].mb.context;
+                common_set_env("LLAMA_ELASTIC_KV_MU_PCT", std::to_string(next_pct));
+                dmds_t dmds_next = common_get_device_memory_data_impl(
+                        paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &moe_tensors);
+                add_extra_memory(dmds_next);
+                if (dmds_next.size() <= 1 || dmds_next[0].mb.context >= prev_ctx_b) {
+                    common_set_env("LLAMA_ELASTIC_KV_MU_PCT", stepped ? std::to_string(cur_pct) : orig_pct);
+                    break; // pool is not elastic (no VMM or non-elastic body): leave env untouched
+                }
+                LOG_INF("%s: KV pool boot share %d%% -> %d%% (ctx %" PRIu32 " kept)\n",
+                        preset_total_margin ? "card preset fit" : __func__, cur_pct, next_pct, cparams->n_ctx);
+                stepped = true; cur_pct = next_pct; dmds_full = std::move(dmds_next);
+                sum_free = dmds_full[0].free; sum_projected_used = dmds_full[0].mb.total();
+                sum_projected_free = sum_free - sum_projected_used; sum_projected_model = dmds_full[0].mb.model;
+                projected_free_per_device[0] = sum_projected_free;
+                if (projected_free_per_device[0] >= margins[0]) {
+                    log_stock_fit();
+                    verify_final_fit();
+                    if (!margins_verified || *margins_verified || !extra_complete) { return; }
+                }
             }
         }
     }
@@ -1666,6 +2192,10 @@ static void common_params_fit_impl(
                 paths_model, &candidate, cparams, candidate_devs,
                 candidate_ngl, candidate_nsk, candidate_nct, candidate_nex, log_level);
         if (candidate_devs != devs || candidate_memory.size() != nd + 1) {
+            return false;
+        }
+        add_extra_memory(candidate_memory);
+        if (!extra_complete) {
             return false;
         }
         for (size_t id = 0; id < nd; id++) {
@@ -2183,6 +2713,29 @@ static void common_params_fit_impl(
             if (cache_fit.feasible) {
                 set_cache_layer_split(cache_layers, *mparams, tensor_split, tensor_buft_overrides);
                 moe_cache->fit_selected = true;
+                if (!moe_cache->mode_explicit && moe_cache->mode == COMMON_MOE_CACHE_MODE_AUTO) {
+                    moe_cache->mode = COMMON_MOE_CACHE_MODE_ON;
+                }
+                if (cparams) {
+                    cparams->moe_cache_mode = moe_cache->mode == COMMON_MOE_CACHE_MODE_OFF
+                        ? LLAMA_MOE_CACHE_MODE_OFF
+                        : LLAMA_MOE_CACHE_MODE_ON;
+                }
+                bool has_slow_cpu_experts = false;
+                for (const llama_moe_tensor_info & t : moe_tensors) {
+                    const ggml_type ty = t.type;
+                    const bool fast = ty == GGML_TYPE_F32 || ty == GGML_TYPE_F16 || ty == GGML_TYPE_BF16 ||
+                        (ty >= GGML_TYPE_Q4_0 && ty <= GGML_TYPE_MXFP4) ||
+                        ty == GGML_TYPE_NVFP4 || ty == GGML_TYPE_Q1_0 || ty == GGML_TYPE_Q2_0 ||
+                        ty == GGML_TYPE_F8_E4M3;
+                    if (!fast) {
+                        has_slow_cpu_experts = true;
+                        break;
+                    }
+                }
+                if (has_slow_cpu_experts && std::getenv("GGML_MOE_CPU_SPLIT") == nullptr) {
+                    common_set_env("GGML_MOE_CPU_SPLIT", "0");
+                }
 
                 const double coverage = cache_fit.expert_bytes > 0
                     ? 100.0 * (double)std::min(cache_fit.cache_bytes, cache_fit.expert_bytes) /
@@ -2207,6 +2760,23 @@ static void common_params_fit_impl(
     verify_final_fit();
 }
 
+// fork (ELASTICMEM): remember pre-first-fit user values of LLAMA_ELASTIC_KV_MU_PCT and LLAMA_ELASTIC_KV_KEEP_MIB
+// so a later fit in the same process (model reload / draft ladder) starts from the user's setting (or 80% default),
+// never from an earlier fit's stepped value, and propagates the fit's reserve margin to runtime KV mapping.
+static bool        g_elastic_fit_env_inited = false;
+static std::string g_elastic_mu_pct_user;
+static std::string g_elastic_mu_pct_written;
+static std::string g_elastic_keep_mib_user;
+static std::string g_elastic_keep_mib_written;
+
+void common_fit_moe_placement::log() const {
+    if (n_cpu_moe > 0) {
+        LOG_INF("MoE placement: partial: experts of %" PRIu32 " of %" PRIu32 " layers in host RAM, %" PRIu32 " resident (%zu MiB left)%s\n",
+                n_host, n_layers, n_layers - n_host, free_bytes >> 20,
+                kept_default_ctx ? ". Spilled experts first to keep the default context" : "");
+    }
+}
+
 enum common_params_fit_status common_fit_params(
         const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
@@ -2218,7 +2788,8 @@ enum common_params_fit_status common_fit_params(
         uint32_t n_ctx_min,
         const common_fit_extra_model * extra,
         ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max, bool preset_total_margin,
-        size_t * verified_free_min, size_t * extra_device_bytes) {
+        size_t * verified_free_min, size_t * extra_device_bytes, bool allow_kv_share_stepdown, common_fit_moe_mode moe_mode,
+        common_fit_moe_placement * moe_placement, bool kv_gpu_tokens_explicit) {
     const int64_t t0_us = llama_time_us();
     if (margins_verified) {
         *margins_verified = false;
@@ -2229,9 +2800,31 @@ enum common_params_fit_status common_fit_params(
     if (verified_free_min) {
         *verified_free_min = 0;
     }
+    const std::string cur_pct_env  = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
+    const std::string cur_keep_env = common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB");
+    if (!g_elastic_fit_env_inited) {
+        g_elastic_mu_pct_user      = cur_pct_env;
+        g_elastic_mu_pct_written   = cur_pct_env;
+        g_elastic_keep_mib_user    = cur_keep_env;
+        g_elastic_keep_mib_written = cur_keep_env;
+        g_elastic_fit_env_inited   = true;
+    } else {
+        if (cur_pct_env != g_elastic_mu_pct_written) {
+            g_elastic_mu_pct_user = cur_pct_env;
+        }
+        if (cur_keep_env != g_elastic_keep_mib_written) {
+            g_elastic_keep_mib_user = cur_keep_env;
+        }
+    }
+    common_set_env("LLAMA_ELASTIC_KV_MU_PCT", g_elastic_mu_pct_user);
+    g_elastic_mu_pct_written = g_elastic_mu_pct_user;
+    common_set_env("LLAMA_ELASTIC_KV_KEEP_MIB", g_elastic_keep_mib_user);
+    g_elastic_keep_mib_written = g_elastic_keep_mib_user;
+    size_t fit_keep_bytes = SIZE_MAX;
+    common_fit_moe_placement placement;
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes);
+        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_no_room & e) {
         LOG_ERR("%s: no placement fits in device memory: %s\n", __func__, e.what());
@@ -2243,8 +2836,37 @@ enum common_params_fit_status common_fit_params(
         LOG_ERR("%s: encountered an error while trying to fit params to free device memory: %s\n", __func__, e.what());
         status = COMMON_PARAMS_FIT_STATUS_ERROR;
     }
+    if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+        common_set_env("LLAMA_ELASTIC_KV_MU_PCT", g_elastic_mu_pct_user);
+        g_elastic_mu_pct_written = g_elastic_mu_pct_user;
+        common_set_env("LLAMA_ELASTIC_KV_KEEP_MIB", g_elastic_keep_mib_user);
+        g_elastic_keep_mib_written = g_elastic_keep_mib_user;
+    } else {
+        g_elastic_mu_pct_written = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
+        const bool mu_on = llama_elastic_kv_mu_enabled();
+        const uint32_t eff_n_par = cparams != nullptr ? (cparams->n_parallel > 0 ? cparams->n_parallel : cparams->n_seq_max) : 0;
+        if (g_elastic_keep_mib_user.empty() && fit_keep_bytes != SIZE_MAX && margins != nullptr && mu_on && cparams != nullptr &&
+                cparams->ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams->ctx_other == nullptr &&
+                cparams->kv_unified && eff_n_par > 1 && cparams->sj_kvarn_bits_k > 0 && cparams->sj_kvarn_bits_v > 0) {
+            // fork (ELASTICMEM): pass the fit's free target (preset free target when preset_total_margin is on), not the total-relative margin
+            const size_t keep_mib = fit_keep_bytes == 0 ? 0 : (fit_keep_bytes + (size_t(1) << 20) - 1) >> 20;
+            const std::string keep_str = std::to_string(keep_mib);
+            common_set_env("LLAMA_ELASTIC_KV_KEEP_MIB", keep_str);
+            g_elastic_keep_mib_written = keep_str;
+        }
+        if (fit_keep_bytes != SIZE_MAX && margins != nullptr && cparams != nullptr &&
+                cparams->ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams->ctx_other == nullptr) {
+            const size_t keep_mib = fit_keep_bytes == 0 ? 0 : (fit_keep_bytes + (size_t(1) << 20) - 1) >> 20;
+            cparams->fit_margin_free_mib = (uint32_t) std::min<size_t>(UINT32_MAX, keep_mib);
+        }
+    }
     if (extra_device_bytes && status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
         *extra_device_bytes = 0;
+    }
+    if (moe_placement) {
+        *moe_placement = placement;
+    } else {
+        placement.log();
     }
     const int64_t t1_us = llama_time_us();
     LOG_TRC("%s: fitting params to free memory took %.2f seconds\n", __func__, (t1_us - t0_us) * 1e-6);

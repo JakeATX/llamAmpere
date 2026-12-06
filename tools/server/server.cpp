@@ -12,6 +12,7 @@
 #include "fit.h"
 #include "llama.h"
 #include "log.h"
+#include "nv-p0.h"
 #include "spec-defaults.h"
 
 #include <algorithm>
@@ -128,10 +129,18 @@ static bool server_prepare_params(common_params & params, server_role_type role_
         }
 
         if (params.n_parallel < 0) {
-            SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
+            params.n_parallel = common_params::n_parallel_auto_slots;
+            params.kv_unified = params.kv_unified_for_auto_slots();
 
-            params.n_parallel = 4;
-            params.kv_unified = true;
+            if (params.kv_unified) {
+                SRV_WRN("n_parallel auto: %d slots share one KV pool\n", params.n_parallel);
+            } else if (params.n_ctx > 0) {
+                SRV_WRN("n_parallel auto: %d slots x %d tokens each (requested equal split). Use -np 1 to give one slot the whole context or --kv-unified to share one pool\n",
+                        params.n_parallel, params.n_ctx / params.n_parallel);
+            } else {
+                SRV_WRN("n_parallel auto: context split equally across %d slots. Use -np 1 to give one slot the whole context or --kv-unified to share one pool\n",
+                        params.n_parallel);
+            }
         }
     }
 
@@ -211,6 +220,7 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.get ("/health",                   ex_wrapper(routes.get_health)); // public endpoint (no API key check)
     ctx_http.get ("/v1/health",                ex_wrapper(routes.get_health)); // public endpoint (no API key check)
     ctx_http.get ("/metrics",                  ex_wrapper(routes.get_metrics));
+    ctx_http.get ("/experts",                  ex_wrapper(routes.get_experts));
     ctx_http.get ("/props",                    ex_wrapper(routes.get_props));
     ctx_http.post("/props",                    ex_wrapper(routes.post_props));
     ctx_http.get ("/models",                   ex_wrapper(routes.get_models));
@@ -845,6 +855,9 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
 }
 
 int llama_server(int argc, char ** argv) {
+    // fork (ING-7): LLAMA_CUDA_P0_PROFILE (opt-in, Linux): before any CUDA call; may start the process over once
+    common_nv_p0_profile(argv);
+
     server_role role;
 
     std::setlocale(LC_NUMERIC, "C");
@@ -870,6 +883,8 @@ int llama_server(int argc, char ** argv) {
     SRV_INF("%s", "initializing ...\n");
 
     llama_backend_init();
+    // fork (ING-7): remove the per-process driver profile now that backend/CUDA init has run
+    common_nv_p0_after_init();
     llama_numa_init(params.numa);
 
     const int result = server_run(params, argc, argv, role, server_run_opts{});

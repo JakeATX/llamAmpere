@@ -331,6 +331,9 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
 
         // device buft and device ctx
         const auto * model_tensor = model.get_tensor(name.c_str());
+        if (name.rfind("output_tier", 0) == 0) {
+            throw std::runtime_error("LoRA tensor '" + name + "' targets the frequency-tiered output head (LLAMA_HEAD_TIERS), which is not supported");
+        }
         if (!model_tensor) {
             throw std::runtime_error("LoRA tensor '" + name + "' does not exist in base model (hint: maybe wrong base model?)");
         }

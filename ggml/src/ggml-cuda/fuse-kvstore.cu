@@ -1,6 +1,9 @@
 #include "fuse-kvstore.cuh"
 #include "set-rows-sjkvarn-rot.cuh"
 #include "turbo-quant.cuh"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "fattn-sjkvarn-rot.cuh"
+#endif
 
 #define KVS_GROUP 256                   // rotation group of the store, threads per block
 #define KVS_WARPS (KVS_GROUP/WARP_SIZE) // Q rotation groups per block (one per warp)
@@ -217,6 +220,57 @@ static __global__ void k_kvstore(const kvs_store_args k, const kvs_store_args v,
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+struct kvs_wide_q_args {
+    const char * src;
+    float      * dst;
+    int64_t      nrows;
+    int          ne1;
+    int          ne2;
+    size_t       nb1;
+    size_t       nb2;
+    size_t       nb3;
+};
+
+// k_sj_kvarn_rot256_rows (fattn-sjkvarn-rot.cu) for row r, on one warp
+static __device__ __forceinline__ void kvs_wide_q(const kvs_wide_q_args & a, const int64_t r) {
+    if (r >= a.nrows) {
+        return;
+    }
+    const int lane = threadIdx.x & 31;
+    const int64_t i1 = r % a.ne1;
+    const int64_t i2 = (r / a.ne1) % a.ne2;
+    const int64_t i3 = r / ((int64_t) a.ne1 * a.ne2);
+    const float * s = (const float *) (a.src + i1*a.nb1 + i2*a.nb2 + i3*a.nb3) + 8*lane;
+    float x[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        x[j] = s[j];
+    }
+    sj_kvarn_rot256_row8(x, lane);
+    float * d = a.dst + r*256 + 8*lane;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        d[j] = x[j];
+    }
+}
+
+// [WIDEVERIFY W5] blocks [0, nk): K slices, [nk, nk + nv): V slices, then KVS_WARPS strided Q rows per block
+template <typename idx_t>
+__launch_bounds__(KVS_GROUP)
+static __global__ void k_kvstore_wide_q(const kvs_store_args k, const kvs_store_args v, const kvs_wide_q_args q,
+        const int nk, const int nv) {
+    const int blk = blockIdx.x;
+    if (blk < nk) {
+        kvs_store<idx_t>(k, blk);
+    } else if (blk < nk + nv) {
+        kvs_store<idx_t>(v, blk - nk);
+    } else {
+        kvs_wide_q(q, (int64_t) (blk - nk - nv)*KVS_WARPS + threadIdx.x/WARP_SIZE);
+    }
+}
+#endif
+
 bool ggml_cuda_kvstore_wht_ok(const ggml_tensor * wht) {
     const ggml_tensor * src = wht->src[0];
     int group_size;
@@ -299,4 +353,56 @@ bool ggml_cuda_kvstore_launch(ggml_backend_cuda_context & ctx, ggml_tensor * wht
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
+}
+
+bool ggml_cuda_kvstore_wide_q_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * Q, float * q_rot, ggml_tensor * q2,
+        ggml_tensor * sk, ggml_tensor * sv) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(ctx, Q, q_rot, q2, sk, sv);
+    return false;
+#else
+    GGML_ASSERT(Q->type == GGML_TYPE_F32 && Q->ne[0] == KVS_GROUP && Q->nb[0] == sizeof(float));
+    const bool i64 = sk->src[1]->type == GGML_TYPE_I64;
+    GGML_ASSERT(sv->src[1]->type == sk->src[1]->type);
+    const size_t idx_size = i64 ? sizeof(int64_t) : sizeof(int32_t);
+
+    const int64_t nk    = ggml_nelements(sk->src[0])/KVS_GROUP;
+    const int64_t nv    = ggml_nelements(sv->src[0])/KVS_GROUP;
+    const int64_t nrows = Q->ne[1]*Q->ne[2]*Q->ne[3];
+    const int64_t nq    = (nrows + KVS_WARPS - 1)/KVS_WARPS;
+    if (nk <= 0 || nv <= 0 || nrows <= 0 || Q->ne[1] > INT_MAX || Q->ne[2] > INT_MAX || nk + nv + nq > INT_MAX) {
+        return false;
+    }
+
+    const kvs_store_args ka = kvs_args(sk, idx_size);
+    const kvs_store_args va = kvs_args(sv, idx_size);
+    kvs_wide_q_args qa;
+    qa.src   = (const char *) Q->data;
+    qa.dst   = q_rot;
+    qa.nrows = nrows;
+    qa.ne1   = (int) Q->ne[1];
+    qa.ne2   = (int) Q->ne[2];
+    qa.nb1   = Q->nb[1];
+    qa.nb2   = Q->nb[2];
+    qa.nb3   = Q->nb[3];
+
+    const int n_blocks = (int) (nk + nv + nq);
+    cudaStream_t stream = ctx.stream();
+    if (i64) {
+        k_kvstore_wide_q<int64_t><<<n_blocks, KVS_GROUP, 0, stream>>>(ka, va, qa, (int) nk, (int) nv);
+    } else {
+        k_kvstore_wide_q<int32_t><<<n_blocks, KVS_GROUP, 0, stream>>>(ka, va, qa, (int) nk, (int) nv);
+    }
+    CUDA_CHECK(cudaGetLastError());
+
+    *q2 = *Q;
+    q2->data      = q_rot;
+    q2->nb[0]     = sizeof(float);
+    q2->nb[1]     = q2->nb[0]*q2->ne[0];
+    q2->nb[2]     = q2->nb[1]*q2->ne[1];
+    q2->nb[3]     = q2->nb[2]*q2->ne[2];
+    q2->view_src  = nullptr;
+    q2->view_offs = 0;
+    return true;
+#endif
 }

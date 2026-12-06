@@ -28,7 +28,7 @@ static inline int ggml_cuda_fa_prefill_ncols2_env() {
 // The ncols2 to force, or 0 = today's rule.
 static constexpr int ggml_cuda_fa_prefill_ncols2_pick(
         int arm, int cc, int dk, int dv, int64_t queries, int64_t gqa_ratio, bool one_sequence, bool gqa_opt) {
-    return (arm == 1 || arm == 2 || arm == 8) && cc == 860 && dk == 256 && dv == 256 && queries >= 128 &&
+    return (arm == 1 || arm == 2 || arm == 8) && (cc == 800 || cc == 860) && dk == 256 && dv == 256 && queries >= 128 &&
            one_sequence && gqa_ratio >= 1 && (arm == 1 || (gqa_opt && gqa_ratio % arm == 0) ||
                                                (arm == 8 && gqa_opt && gqa_ratio > 4)) ? arm : 0;
 }

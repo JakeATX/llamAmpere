@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "../llama-head-tiers.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -54,8 +55,20 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false)) {
         throw std::runtime_error("DFlash model requires 'target_layers' in GGUF metadata");
     }
+    if (target_layer_ids.empty() || target_layer_ids.size() > LLAMA_MAX_LAYERS + 1) {
+        throw std::runtime_error("invalid DFlash target_layers count");
+    }
+    for (const auto id : target_layer_ids) {
+        if (id < 0) {
+            throw std::runtime_error(format("invalid DFlash target layer id: %d", id));
+        }
+    }
+    const uint64_t n_embd_inp_enc = (uint64_t) target_layer_ids.size() * hparams.n_embd;
+    if (n_embd_inp_enc == 0 || n_embd_inp_enc > (1u << 22)) {
+        throw std::runtime_error("invalid DFlash target feature dimensions");
+    }
 
-    hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * hparams.n_embd;
+    hparams.n_embd_inp_enc_impl = (uint32_t) n_embd_inp_enc;
 
     std::string layers;
     const char * sep = "";
@@ -616,6 +629,19 @@ llama_model_dflash::graph<true>::graph(const llm_graph_params & params) : llm_gr
 }
 
 // target features of an injection batch: host embd rows, or rows of the target's layer input device buffer
+// [HEADTIERS] the borrowed target head: the single head as before, or (frequency-tiered target, LLAMA_HEAD_TIERS=1) the
+// tiered logits zero-padded to the single head's padded width, so every view, trim and the fused DSpark head see the
+// same shape. Every reader takes only the first n_vocab_unpadded columns; the real columns are the same row dot products.
+static ggml_tensor * build_target_head(llm_graph_context & g, const llama_model & target, ggml_tensor * cur) {
+    if (target.output != nullptr) {
+        return g.build_lora_mm(target.output, cur, target.output_s);
+    }
+    GGML_ASSERT(target.output_tier[0] != nullptr && target.output_tier_map != nullptr && "draft model: the target has no output head");
+    const int n_tiers = target.output_tier[2] ? 3 : target.output_tier[1] ? 2 : 1;
+    return llama_head_tiers_logits_padded(g.ctx0, target.output_tier, n_tiers, target.output_tier_map, cur,
+            (int64_t) target.hparams.n_vocab_padded);
+}
+
 static ggml_tensor * build_inp_target_features(llm_graph_context & g, llm_graph_input_embd & inp, int64_t n_embd_inp) {
     if (g.ubatch.embd_row) {
         GGML_ASSERT(g.layer_inp_src != nullptr && g.layer_inp_src->ne[0] == n_embd_inp);
@@ -802,6 +828,15 @@ static ggml_tensor * build_dflash2_conv(
     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
     }
+
+    static const bool fused_conv = [] {
+        const char * e = std::getenv("LLAMA_DFLASH2_FUSED_CONV");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    if (fused_conv && hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32 && ggml_is_contiguous(base)) {
+        return ggml_dflash2_conv(ctx0, hidden, dynamic, base,
+                (int32_t) n_blocks, (int32_t) kernel_size, (int32_t) group_size, (int32_t) side);
+    }
     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
     ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,
@@ -843,7 +878,14 @@ static ggml_tensor * build_dflash2_conv(
 
 // DFlash2 selector: top-k candidates per block position plus the pairwise
 // transition scores, packed into the nextn output slot for the CPU-side walk.
-static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens) {
+// When lattice_only is true, res->t_embd / res->t_logits hold only block rows 1..block-1
+// (row 0 is the anchor, which has zero output in the packed lattice and needs no head/top-k pass).
+static void build_dflash2_selector(
+        llm_graph_context & g,
+        const llama_model & model,
+        ggml_tensor * tokens,
+        ggml_tensor * short_ids = nullptr,
+        bool lattice_only = false) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -855,26 +897,40 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t rank     = hparams.dflash_selector_rank;
     const int64_t n_blocks = g.ubatch.n_seqs_unq;
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
-    GGML_ASSERT(res->t_logits->ne[1] == n_tokens);
     if (!tokens) {
         return;
     }
 
     const int64_t tokens_per_block = n_tokens / n_blocks;
-    const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
-    const int64_t row_used   = top_k + top_k * top_k;
+    const int64_t block_size       = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
+    const int64_t n_score_rows     = lattice_only ? (tokens_per_block - 1) : tokens_per_block;
+    const int64_t score_tokens     = n_score_rows * n_blocks;
+    const int64_t row_off          = lattice_only ? 1 : 0;
+    GGML_ASSERT(!lattice_only || (tokens_per_block >= 2 && tokens_per_block <= hparams.dflash_block_size));
+    GGML_ASSERT(res->t_logits->ne[1] == score_tokens);
+    GGML_ASSERT(res->t_embd->ne[1]   == score_tokens);
+    const int64_t row_used         = top_k + top_k * top_k;
 
     ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], score_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+            ggml_get_rows(ctx0, logits_rows, candidates), top_k, score_tokens);
+    if (short_ids != nullptr) {
+        GGML_ASSERT(short_ids->type == GGML_TYPE_I32 && short_ids->ne[0] == res->t_logits->ne[0]);
+        if (!ggml_is_contiguous(candidates)) {
+            candidates = ggml_cont(ctx0, candidates);
+        }
+        ggml_tensor * flat_cand = ggml_reshape_1d(ctx0, candidates, top_k * score_tokens);
+        ggml_tensor * ids_2d    = ggml_reshape_2d(ctx0, short_ids, 1, short_ids->ne[0]);
+        candidates = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ids_2d, flat_cand), top_k, score_tokens);
+    }
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
-    // Everything below indexes [.., tokens_per_block, n_blocks]: the block
+    // Everything below indexes [.., n_score_rows, n_blocks]: the block
     // position varies fastest, sequences are the outer dimension.
-    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, tokens_per_block, n_blocks);
-    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, tokens_per_block, n_blocks);
-    ggml_tensor * gate_blk  = ggml_reshape_3d(ctx0, gate,       rank,  tokens_per_block, n_blocks);
+    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, n_score_rows, n_blocks);
+    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, n_score_rows, n_blocks);
+    ggml_tensor * gate_blk  = ggml_reshape_3d(ctx0, gate,       rank,  n_score_rows, n_blocks);
 
     // a position's score reads only the candidate sets at pos-1 and pos, so a run
     // of positions has no internal dependency and scores in one batched matmul
@@ -918,14 +974,14 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         // sequence rather than a candidate set.
         ggml_tensor * anchor_ids = ggml_cont_1d(ctx0,
                 ggml_view_2d(ctx0, tokens, 1, n_blocks, tokens_per_block * tokens->nb[0], 0), n_blocks);
-        packed = ggml_concat(ctx0, packed, score_run(1, 1, anchor_ids), 1);
+        packed = ggml_concat(ctx0, packed, score_run(1 - row_off, 1, anchor_ids), 1);
     }
     if (block_size > 2) {
         ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
                 ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
-                        cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])),
+                        cand_blk->nb[1], cand_blk->nb[2], (1 - row_off) * cand_blk->nb[1])),
                 top_k * (block_size - 2) * n_blocks);
-        packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
+        packed = ggml_concat(ctx0, packed, score_run(2 - row_off, block_size - 2, prev_ids), 1);
     }
 
     packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
@@ -1469,6 +1525,47 @@ static void build_dspine_lattice_fast(llm_graph_context & g, const llama_model &
 // DFlash decoder, dual-mode by batch type:
 //   * embd batch  -> fused target features: project + inject K/V into the cache.
 //   * token batch -> noise-block diffusion: attend over [committed, MASK...] to generate draft tokens
+// Verify that ubatch consists of contiguous equal-width sequence blocks, partitioned 1:1 across n_seqs_unq distinct sequences.
+static bool dflash_has_uniform_blocks(const llama_ubatch & ubatch, int64_t n_tokens) {
+    if (ubatch.n_seqs_unq == 0 || n_tokens <= 0 || n_tokens % ubatch.n_seqs_unq != 0) {
+        return false;
+    }
+    const int64_t n_blocks = (int64_t) ubatch.n_seqs_unq;
+    const int64_t block    = n_tokens / n_blocks;
+    if (ubatch.is_ragged()) {
+        if (!ubatch.data || ubatch.data->seq_rows.size() != (size_t) n_blocks) {
+            return false;
+        }
+        for (int64_t b = 0; b < n_blocks; ++b) {
+            if ((int64_t) ubatch.data->seq_rows[b] != block) {
+                return false;
+            }
+        }
+    }
+    if (ubatch.n_seq_id == nullptr || ubatch.seq_id == nullptr) {
+        return false;
+    }
+    for (int64_t b = 0; b < n_blocks; ++b) {
+        const int64_t row0 = b * block;
+        if (ubatch.n_seq_id[row0] != 1 || ubatch.seq_id[row0] == nullptr) {
+            return false;
+        }
+        const llama_seq_id seq0 = ubatch.seq_id[row0][0];
+        for (int64_t prev = 0; prev < b; ++prev) {
+            if (ubatch.seq_id[prev * block][0] == seq0) {
+                return false;
+            }
+        }
+        for (int64_t r = 1; r < block; ++r) {
+            if (ubatch.n_seq_id[row0 + r] != 1 || ubatch.seq_id[row0 + r] == nullptr ||
+                    ubatch.seq_id[row0 + r][0] != seq0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 template <>
 llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_graph_context(params) {
     const int64_t n_embd_inp = hparams.n_embd_inp_enc();
@@ -1766,11 +1863,23 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
         inpL = cur;
     }
 
+    static const bool dflash2_fast = []() {
+        const char * e = std::getenv("LLAMA_DFLASH2_FAST");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+    }();
+    const bool uniform_blocks = dflash_has_uniform_blocks(ubatch, n_tokens);
+    const int64_t block_df    = uniform_blocks ? (n_tokens / ubatch.n_seqs_unq) : 0;
     const bool dspine_lattice_only = dspine_fast &&
             !cparams.embeddings && !model.d2t && n_outputs == 0 &&
             !model.dflash_selector_hidden && !model.dspark_markov_w1 && !model.lilicorr_pass_hidden_proj &&
-            dspine.raw != nullptr && ubatch.n_seqs_unq > 0 && n_tokens % ubatch.n_seqs_unq == 0 &&
-            (n_tokens / ubatch.n_seqs_unq) <= (int64_t) hparams.dflash_block_size;
+            dspine.raw != nullptr && uniform_blocks &&
+            block_df <= (int64_t) hparams.dflash_block_size;
+    const bool dflash2_lattice_only = dflash2_fast &&
+            model.dflash_selector_hidden != nullptr &&
+            !cparams.embeddings && !model.d2t && n_outputs == 0 &&
+            !model.dspine_codebook && !model.dspark_markov_w1 && !model.lilicorr_pass_hidden_proj &&
+            ubatch.token != nullptr && uniform_blocks && block_df >= 2 &&
+            block_df <= (int64_t) hparams.dflash_block_size;
 
     if (dspine_fast && dspine.raw != nullptr) {
         static std::atomic<int> logged_mode{0};
@@ -1784,7 +1893,7 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
     }
 
     ggml_tensor * norm_in = inpL;
-    if (dspine_lattice_only) {
+    if (dspine_lattice_only || dflash2_lattice_only) {
         const int64_t n_blocks = ubatch.n_seqs_unq;
         const int64_t block    = n_tokens / n_blocks;
         const int64_t n_pos    = block - 1;
@@ -1800,22 +1909,36 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
     // lm_head from the target model (shared via ctx_other)
     auto * output   = model.output;
     auto * output_s = model.output_s;
+    const llama_model * head_tiers = nullptr; // [HEADTIERS] tiered target head (full-head scoring only)
     if (output == nullptr) {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         const auto * model_other = llama_get_model(cparams.ctx_other);
-        GGML_ASSERT(model_other->output != nullptr && "DFlash decoder requires the target model's output projection");
-        output   = model_other->output;
+        if (cparams.output_dev == nullptr && model_other->output == nullptr && model_other->output_tier[0] != nullptr && !model.dspine_codebook) {
+            head_tiers = model_other;
+        } else {
+            GGML_ASSERT((cparams.output_dev != nullptr || model_other->output != nullptr) &&
+                    "DFlash decoder requires the target model's output projection");
+        }
+        output   = cparams.output_dev ? cparams.output_dev : model_other->output;
         output_s = model_other->output_s;
     }
 
-    // [DSPINE2] DSpine with a draft vocabulary shortlist: every block row scores only the shortlisted rows (compact
-    // raw-copy head, see llama_context::init_draft_vocab); the lattice maps the top-k back to token ids
-    const bool dspine_short = model.dspine_codebook && draft_vocab_ids && draft_vocab_compact &&
+    // [DSPINE2] DSpine / DFlash2 with a draft vocabulary shortlist: every block row scores only the shortlisted rows
+    // (compact head, see llama_context::init_draft_vocab); DSpine maps top-k back in the lattice builder while DFlash2
+    // maps top-k back inside build_dflash2_selector after gathering the shortlisted unary logits.
+    const bool dspine_short = output != nullptr && model.dspine_codebook && draft_vocab_ids && draft_vocab_compact &&
             draft_vocab_compact_src == output && !model.d2t && n_outputs == 0 &&
             !model.dflash_selector_hidden && !model.dspark_markov_w1 && !model.lilicorr_pass_hidden_proj; // lattice-only decode: no logits read back
-    if (dspine_short) {
+    const bool dflash2_short = output != nullptr && model.dflash_selector_hidden != nullptr && draft_vocab_ids && draft_vocab_compact &&
+            draft_vocab_compact_src == output && !model.d2t && n_outputs == 0 &&
+            !model.dspine_codebook && !model.dspark_markov_w1 && !model.lilicorr_pass_hidden_proj;
+    if (dspine_short || dflash2_short) {
         cur = build_draft_vocab_compact(output, output_s, cur); // [n_sel, n_tokens]
-        res->t_logits_ids = draft_vocab_ids;
+        if (dspine_short) {
+            res->t_logits_ids = draft_vocab_ids;
+        }
+    } else if (head_tiers) {
+        cur = build_target_head(*this, *head_tiers, cur);
     } else {
         cur = build_lora_mm(output, cur, output_s);
     }
@@ -1857,7 +1980,7 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
     }
 
     if (model.dflash_selector_hidden) {
-        build_dflash2_selector(*this, model, inp_tokens);
+        build_dflash2_selector(*this, model, inp_tokens, dflash2_short ? draft_vocab_ids : nullptr, dflash2_lattice_only);
     } else if (model.lilicorr_pass_hidden_proj && ubatch.embd_state && n_tokens == (int64_t) hparams.dflash_block_size * ubatch.n_seqs_unq) {
         build_lilicorr_scores(*this, model, tok_embd, inp_anchor);
     } else if (model.dspine_codebook) {
@@ -2565,7 +2688,7 @@ static ggml_tensor * build_inkling2_head(llm_graph_context & g, const llama_mode
         }
     } else {
         auto * correction = ggml_add(ctx0, g.build_lora_mm(model.dspark_hidden_out, latent), model.dspark_hidden_out_b);
-        bias = g.build_lora_mm(target.output, correction, target.output_s);
+        bias = build_target_head(g, target, correction);
         ggml_prec_set_acc(bias, GGML_PREC_F32);
     }
     if (bias->ne[0] != base->ne[0]) {
@@ -2595,7 +2718,7 @@ public:
     }
 
     bool can_reuse(const llm_graph_params & params) override {
-        const bool state = params.ubatch.embd_state != nullptr;
+        const bool state = params.ubatch.embd_state != nullptr || (params.ubatch.data && !params.ubatch.data->embd_state_row.empty());
         if (state != has_state || !params.ubatch.token || tokens->ne[0] != params.ubatch.n_tokens) {
             return false;
         }
@@ -2688,9 +2811,9 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
 
     GGML_ASSERT(cparams.ctx_other);
     const auto * target = llama_get_model(cparams.ctx_other);
-    GGML_ASSERT(target->tok_embd && target->tok_norm && target->output);
+    GGML_ASSERT(target->tok_embd && target->tok_norm && (target->output || target->output_tier[0]));
 
-    const bool has_state = ubatch.embd_state != nullptr;
+    const bool has_state = ubatch.embd_state != nullptr || (ubatch.data && !ubatch.data->embd_state_row.empty());
     auto inp = std::make_unique<llm_graph_input_inkling2_draft>(n_embd, has_state);
     ggml_tensor * tokens = inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
     ggml_set_input(tokens);
@@ -2775,7 +2898,7 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
 
     if (!has_state || block > (int64_t) hparams.dflash_block_size) {
         // backbone logits only (warmup, graph reserve)
-        auto * base = build_lora_mm(target->output, cur, target->output_s);
+        auto * base = build_target_head(*this, *target, cur);
         ggml_prec_set_acc(base, GGML_PREC_F32);
         res->t_h_nextn = cur;
         res->t_logits = ggml_cont(ctx0, ggml_view_2d(ctx0, base, hparams.n_vocab_unpadded, n_tokens, base->nb[1], 0));
@@ -2817,7 +2940,9 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
         auto * reg = ggml_backend_dev_backend_reg(dev);
         return reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
     };
-    const bool has_compact = draft_vocab_compact != nullptr && draft_vocab_compact_src == target->output &&
+    // [HEADTIERS] a tiered target's compact shortlist head is keyed on its first tier (llama_context::init_draft_vocab)
+    ggml_tensor * target_head = target->output ? target->output : target->output_tier[0];
+    const bool has_compact = draft_vocab_compact != nullptr && draft_vocab_compact_src == target_head &&
             tensor_on_cuda(draft_vocab_compact);
     const bool target_head_direct = !has_compact && tensor_on_cuda(target->output) &&
             ggml_is_quantized(target->output->type) &&
@@ -2835,6 +2960,21 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
             (!target->output_s || ggml_nelements(target->output_s) == 1) &&
             (!loras || loras->empty()) &&
             (has_compact || target_head_direct);
+    // [DRAFTVOCAB] engagement: once per context, on a decode graph with a shortlist loaded, say how the draft scores it
+    if (draft_vocab_ids != nullptr && draft_vocab_warned != nullptr && !is_reserve) {
+        const uint32_t bit = use_shortlist ? (has_compact ? 1u << 31 : 1u << 30) : 1u << 29;
+        if ((draft_vocab_warned->fetch_or(bit) & bit) == 0) {
+            if (use_shortlist) {
+                LLAMA_LOG_WARN("%s: [DRAFTVOCAB] DSpark draft graph scores the shortlist: %s (n_sel %lld)\n", __func__,
+                        has_compact ? "compact head" : "head rows by id", (long long) draft_vocab_ids->ne[0]);
+            } else {
+                LLAMA_LOG_WARN("%s: draft vocabulary shortlist not applied (dspark_graph: %s), the draft scores the full head; "
+                        "logged once per context\n", __func__,
+                        !(has_compact || target_head_direct) ? "no compact head for this target head and no direct head path"
+                                                             : "graph conditions (env, head fold, batch shape, LoRA or head scale)");
+            }
+        }
+    }
 
     ggml_tensor * base = nullptr;
     ggml_tensor * fold_bias_sl = nullptr;
@@ -2843,7 +2983,7 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
         const int64_t n_sel   = draft_vocab_ids->ne[0];
         const int64_t n_out_b = cur_base->ne[1];
         if (has_compact) {
-            base = build_draft_vocab_compact(target->output, target->output_s, cur_base);
+            base = build_draft_vocab_compact(target_head, target->output_s, cur_base);
         } else {
             ggml_tensor * rows = ggml_reshape_3d(ctx0, target->output, target->output->ne[0], 1, target->output->ne[1]);
             if (n_out_b >= 1 && n_out_b <= 8 && ggml_is_contiguous(cur_base)) {
@@ -2872,7 +3012,7 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
                 n_sel);
         ids_2d = ggml_reshape_2d(ctx0, draft_vocab_ids, 1, n_sel);
     } else {
-        base = build_lora_mm(target->output, cur_base, target->output_s);
+        base = build_target_head(*this, *target, cur_base);
         ggml_prec_set_acc(base, GGML_PREC_F32);
     }
 
@@ -2993,6 +3133,9 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
             return std::make_unique<graph<true>>(params);
         case LLM_GRAPH_TYPE_DEFAULT:
         case LLM_GRAPH_TYPE_DECODER:
+            if (hparams.dflash_uses_generic_graph()) {
+                return std::make_unique<graph<false>>(params);
+            }
             if (hparams.dspark_markov_rank > 0) {
                 return std::make_unique<graph_inkling2>(params);
             }
@@ -3002,10 +3145,8 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
             if (hparams.dsv4_hc_mult > 0 && hparams.dsv4_hc_single_pass) {
                 return std::make_unique<graph_dsv41>(params);
             }
-            if (hparams.dsv4_hc_mult > 0) {
-                return std::make_unique<graph_dsv4>(params);
-            }
-            return std::make_unique<graph<false>>(params);
+            GGML_ASSERT(hparams.dsv4_hc_mult > 0);
+            return std::make_unique<graph_dsv4>(params);
         default:
             GGML_ABORT("invalid graph type");
     };

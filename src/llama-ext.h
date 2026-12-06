@@ -7,10 +7,22 @@
 #include "llama.h"
 #include "llama-arch.h"
 
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <vector>
+
+// fork: apply the queued memory copies/shifts now and wait for the device, so the source sequence may change
+// afterwards. Invalidates graph outputs (logits, embeddings) of the last decode.
+// Returns true on success, including when nothing was queued; false on failure.
+LLAMA_API bool llama_memory_update(llama_context * ctx);
+
+// fork (gh-135 RAMTIER F1): the cgroup v2 memory limit of this process (the tightest memory.max / memory.high from its
+// group up to the root) and the room left under it (limit - non-file usage), as the expert arena reads them.
+// false = no limit found (no cgroup v2, no limit, LLAMA_RAM_AVAIL_SOURCE=meminfo, or not Linux): use /proc/meminfo alone.
+LLAMA_API bool llama_host_ram_cgroup(uint64_t * limit, uint64_t * room);
 
 // Borrowed outputs for one row, valid until the next decode, reserve, reorder, or state restore.
 // Missing sampled arrays have zero counts. Candidates keep the full-vocabulary fallback.
@@ -29,6 +41,51 @@ struct llama_sampler_output {
 // Synchronizes this context once. Raw logits are returned only when CPU sampling needs them.
 LLAMA_API llama_sampler_output llama_get_sampler_output_ith(struct llama_context * ctx, int32_t idx);
 
+// fork HOSTCPU-2: optional LLAMA_BOOKKEEP_TIMING diagnostics, aggregated for all contexts of ctx's type
+// (default target or MTP), for the life of this process. Disabled/null ctx returns zeros.
+// Take before/after snapshots and subtract; concurrent reads are not a coherent transaction.
+// Host times are inclusive diagnostics nested in phase/native round times; do not sum them.
+// Copy time excludes its public wrapper's synchronize; release includes its nested synchronize.
+// Copy calls include invalid/empty requests; bytes count completed copies only. Release calls
+// include only validated file-backed reclaim attempts, excluding disabled/invalid early returns.
+struct llama_bookkeep_context_perf {
+    uint64_t sync_calls = 0;
+    uint64_t sync_host_us = 0;
+    uint64_t copy_calls = 0;
+    uint64_t copy_bytes = 0;
+    uint64_t copy_host_us = 0;
+    uint64_t release_calls = 0;
+    uint64_t release_host_us = 0;
+    // The five detail intervals are disjoint within process_ubatch; sync/copy/release above
+    // can overlap them. Memory includes decode's memory_update/init_batch and the ubatch's
+    // apply/layout/maintenance before graph preparation. Graph preparation includes retries;
+    // rebuild/reuse calls count attempts. Submission includes any backend input-copy waits,
+    // not the complete asynchronous GPU execution. These fields do not partition all decode.
+    uint64_t memory_init_layout_host_us = 0;
+    uint64_t graph_prepare_host_us = 0;
+    uint64_t set_inputs_host_us = 0;
+    uint64_t peer_sync_host_us = 0;
+    uint64_t graph_submit_host_us = 0;
+    uint64_t graph_rebuild_calls = 0;
+    uint64_t graph_reuse_calls = 0;
+    // session, transition, input-copy, nested user-input-sync, CPU/GPU/other compute host time (us),
+    // then CPU/GPU/other split counts (scheduler, during graph submission)
+    uint64_t backend_submit[10] = {};
+    // counter bucket these totals came from: 0 = default (target and every non-MTP context, e.g. a
+    // separate draft model), 1 = MTP, -1 = disabled or null ctx. Two contexts with the same bucket share
+    // one set of totals. Totals are process-wide: with several slots each slot's deltas include the others.
+    int32_t bucket = -1;
+};
+LLAMA_API llama_bookkeep_context_perf llama_perf_bookkeep_context(const struct llama_context * ctx);
+
+// fork HOSTCPU-2: optional CPU sampler detail (LLAMA_BOOKKEEP_TIMING=1); empty when off.
+struct llama_sampler_child_perf {
+    const char * name;
+    int64_t time_us;
+    uint64_t calls;
+};
+LLAMA_API std::vector<llama_sampler_child_perf> llama_perf_sampler_children(const struct llama_sampler * sampler);
+
 // fork: Opt-in logical-batch MTP hidden staging. Returns -4 when the ordinary input path is required.
 LLAMA_API bool llama_mtp_prefill_init(struct llama_context * target);
 LLAMA_API void llama_mtp_prefill_reset(struct llama_context * target, llama_seq_id seq);
@@ -42,6 +99,14 @@ LLAMA_API int llama_mtp_prefill_decode(struct llama_context * draft, struct llam
 LLAMA_API bool llama_mtp_handoff_init(struct llama_context * target);
 LLAMA_API void llama_set_ubatch_rows_callback(struct llama_context * target,
         void (*cb)(void * user, int32_t first, int32_t count), void * user);
+// VERIFY-PRESTAGE: one-shot hook of the target's next verify ubatch (2..16 token rows of one sequence, every row an
+// output). It runs after the ubatch's inputs are set and before its graph is submitted: cb(user, seq_id, pos0,
+// n_tokens, tokens) may replace tokens[1..n_tokens-1] with valid ids and return true, and the context then uploads
+// them (row 0 must stay). The caller of the decode must have built the batch with the same rows and positions.
+// The hook is cleared when it fires; cb == NULL clears it. Returns false when the context cannot take the hook
+// (only the Inkling 2 target graphs do), true otherwise.
+typedef bool (*llama_verify_prestage_cb)(void * user, llama_seq_id seq_id, llama_pos pos0, int32_t n_tokens, llama_token * tokens);
+LLAMA_API bool llama_set_verify_prestage(struct llama_context * target, llama_verify_prestage_cb cb, void * user);
 LLAMA_API bool llama_mtp_handoff_ready(struct llama_context * target, int32_t first, int32_t count);
 // copy one host row of the staged ubatch without reordering outputs (safe inside the target's decode call)
 LLAMA_API bool llama_mtp_handoff_row(struct llama_context * target, float * dst, int32_t row);
@@ -52,6 +117,21 @@ LLAMA_API int llama_mtp_handoff_decode(struct llama_context * draft, struct llam
 // These calls keep helper hidden rows on device; get_embeddings_nextn does not return their output.
 LLAMA_API bool llama_mtp_device_feedback_init(struct llama_context * draft);
 LLAMA_API int llama_mtp_device_feedback_decode(struct llama_context * draft, struct llama_batch batch, bool use_previous);
+// Supply step 0 hidden row directly from ctx_state_src->h_nextn_dev[src_row] on GPU (cleared after next decode; -1 disables).
+LLAMA_API void llama_mtp_device_feedback_set_src_row(struct llama_context * draft, int32_t src_row);
+// Fused catch-up + step 0 decode: batch has 1..16 tokens with embd_state_row set and only the last token marked output;
+// captures the single output hidden row into the device feedback buffer for subsequent steps (use_previous=true).
+LLAMA_API int llama_mtp_device_feedback_decode_ext(struct llama_context * draft, const struct llama_batch_ext * batch);
+
+// fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: run the Qwen4exp MTP K/V prompt pass inside the target ubatch graph
+// and crop skipped chunks before prompt_len - W down to the single carry row.
+LLAMA_API bool llama_mtp_ingraph_can_use(struct llama_context * target, struct llama_context * draft);
+LLAMA_API bool llama_mtp_ingraph_begin(struct llama_context * target, struct llama_context * draft,
+        llama_seq_id seq_id, llama_pos pos0, int64_t keep_from, const float * carry_host,
+        const llama_pos * ckpt_spots, int32_t n_ckpt_spots);
+LLAMA_API void llama_mtp_ingraph_end(struct llama_context * target, bool ok, float * carry_out,
+        int32_t * n_skipped_out, int32_t * n_kept_out);
+LLAMA_API bool llama_mtp_ingraph_ckpt_carry(struct llama_context * target, int32_t idx, float * carry_out);
 // [RTPORT] LLAMA_MTP_PIPELINE=1 (needs feedback): queue a 1-row helper step whose token is published later, so the
 // next guess step is already on the card while the host samples the current one.
 // pipe_decode with defer=false publishes batch.token[0] itself; with defer=true the step waits on the card for
@@ -66,6 +146,8 @@ LLAMA_API bool llama_mtp_pipe_step_ok(struct llama_context * draft);
 // target context will hold window[n_window - 1], preceded by window[0 .. n_window - 2] (newest last). Starts the page
 // reads of that token's n-gram rows on a worker thread and returns at once.
 LLAMA_API void llama_ple_hint(struct llama_context * target, const llama_token * window, int32_t n_window);
+LLAMA_API bool llama_ple_hint_needed(const struct llama_context * target);
+LLAMA_API void llama_ple_refresh_prefetch_budget(const struct llama_model * model);
 // steps run, steps queued ahead of their token, queued steps released unused; false if off or stopped by a timeout
 LLAMA_API bool llama_mtp_pipe_stats(struct llama_context * draft, uint64_t * n_steps, uint64_t * n_deferred, uint64_t * n_cancel);
 // [SPLITOVL] LLAMA_SPLIT_OVERLAP=1 (default off): overlapped verify windows under -sm layer on 2+ cards.
@@ -345,3 +427,23 @@ LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * m
 LLAMA_API void llama_set_ubatch_abort_callback(struct llama_context * ctx, bool (*cb)(void * user), void * user);
 // true when the context's recurrent or hybrid memory uses GDN ingredient replay (--gdn-replay)
 LLAMA_API bool llama_gdn_replay_enabled(const struct llama_context * ctx);
+
+// fork (ELASTICMEM): shared case-insensitive parser for LLAMA_ELASTIC_KV_MU (0/off/false/no = off,
+// 1/on/true/yes = on, unset = default: off on Windows until VMM probe + Windows smoke exist, on elsewhere).
+static inline bool llama_elastic_kv_mu_enabled(bool * explicit_out = nullptr) {
+    if (const char * e = std::getenv("LLAMA_ELASTIC_KV_MU"); e != nullptr && e[0] != '\0') {
+        std::string v(e);
+        for (char & c : v) { c = (char) std::tolower((unsigned char) c); }
+        if (v == "0" || v == "off" || v == "false" || v == "no") { if (explicit_out) { *explicit_out = true; } return false; }
+        if (v == "1" || v == "on"  || v == "true"  || v == "yes") { if (explicit_out) { *explicit_out = true; } return true; }
+    }
+    if (explicit_out) { *explicit_out = false; }
+#if defined(_WIN32)
+    return false;
+#else
+    return true;
+#endif
+}
+
+// total bytes of host-resident routed MoE experts (used by common auto-ub sizing for Qwen4 streaming)
+LLAMA_API size_t llama_model_host_expert_bytes(const struct llama_model * model);

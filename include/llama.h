@@ -169,6 +169,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_EXL3          = 47, // exllamav3 trellis weights (GGML_TYPE_EXL3_2..8), except 1d tensors
         LLAMA_FTYPE_MOSTLY_AI4           = 52, // AI+ trellis weights, except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 53, // except 1d tensors (local ID: upstream uses 42 = our Q8_CR)
+        LLAMA_FTYPE_MOSTLY_AI8H          = 55, // Hadamard-rotated 8-bit integer slabs, except 1d/embd tensors
         LLAMA_FTYPE_MOSTLY_AI65NL        = 54, // AI6.5NL Base-45 paired INT8 weights, except 1d tensors
         LLAMA_FTYPE_MOSTLY_AIF25_V3      = 59, // 2.5-bit zero-SMEM Irwin-Hall slabs (SPAN=256/128), except 1d/embd tensors
 
@@ -247,6 +248,15 @@ extern "C" {
         LLAMA_MOE_CACHE_MODE_ON = 2,
     };
 
+    // the head on the block of a DFlash draft model
+    enum llama_dflash_variant {
+        LLAMA_DFLASH_VARIANT_NONE     = -1, // not a DFlash draft model
+        LLAMA_DFLASH_VARIANT_DFLASH   = 0,
+        LLAMA_DFLASH_VARIANT_DFLASH2  = 1,
+        LLAMA_DFLASH_VARIANT_DSPARK   = 2,
+        LLAMA_DFLASH_VARIANT_LILICORR = 3,
+    };
+
     // TODO: simplify (https://github.com/ggml-org/llama.cpp/pull/9294#pullrequestreview-2286561979)
     typedef struct llama_token_data {
         llama_token id; // token id
@@ -281,6 +291,7 @@ extern "C" {
     //               - if not:        only the last token is output
     //            )
     //
+    // [DEPRECATED] use llama_batch_ext instead
     typedef struct llama_batch {
         int32_t n_tokens;
 
@@ -378,6 +389,7 @@ extern "C" {
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
         bool fit_ram;         // cap optional model read-ahead using available host RAM
+        bool fit_ram_full_arena; // fork: launcher RAM-only fit may keep the full expert arena when RAM has headroom
         bool sj_kvarn;        // an SJ-KVaRN KV cache is planned: mirror the attention subgraph under SPLIT_MODE_TENSOR
     };
 
@@ -503,6 +515,28 @@ extern "C" {
         // draft_attn_sink positions (a sliding-window ring). 0 = full attention (default).
         int32_t draft_attn_window;
         int32_t draft_attn_sink;
+
+        // SJ-KVaRN with kv_unified (one shared record pool): the most cells one sequence may hold (--slot-ctx, the
+        // largest slot cap). The worst-case graph is reserved over this many cells instead of the whole pool.
+        // 0 = whole pool (default).
+        uint32_t n_ctx_seq_cap;
+
+        // fork (WIN0LOAN) MTP draft contexts with draft_attn_window > 0 and several sequences only: the draft window
+        // may grow at runtime past draft_attn_window (the floor, which the fit and the boot size count) up to this many
+        // positions while the device has free memory, and shrinks back toward the floor when that memory is needed.
+        // 0 = off (the window stays draft_attn_window); < 0 = up to the whole context.
+        int32_t draft_attn_window_max;
+
+        // fork (ELASTICMEM): number of parallel slots (server -np); 0 = infer from n_seq_max.
+        // Keys the paged MU elastic KV default so -np 1 with extra sequences (SPEC_TREE, CFG) keeps the fixed pool.
+        uint32_t n_parallel;
+
+        // Remaining device free margin (MiB) verified by common_fit_params on single-GPU runs (0 = unset).
+        // Used by dynamic ub sizing on small cards (<20 GB) to avoid growing into headed/headless VRAM caps.
+        uint32_t fit_margin_free_mib;
+
+        // Per-context LLAMA_DSPINE_PIPE override (-1 = read LLAMA_DSPINE_PIPE env, 0..2 = explicit mode).
+        int32_t dspine_pipe_mode;
     };
 
     struct llama_model_tensor_override {
@@ -533,6 +567,15 @@ extern "C" {
         const struct llama_model_tensor_override * tt_overrides;    // pointer to tensor overrides
         const int32_t * prune_layers;                               // pointer to layer indices to prune
         size_t max_buf_size;                                        // max bytes of tensor rows kept in memory at once, 0 = default (8 GiB)
+        const struct llama_model_imatrix_data * activations;        // pointer to activations data
+        const struct llama_model_imatrix_data * statistics;         // pointer to statistics data
+        const char * const * stats_schema;                          // pointer to statistics schema names
+        float target_bpw;                                           // target bits per weight (bpw)
+        int64_t target_size;                                        // target file size in bytes
+        const char * state_file;                                    // pointer to bpw state file
+        const enum ggml_type * target_exclude;                      // pointer to excluded GGML_TYPEs
+        ggml_abort_callback abort_callback;                         // callback to abort quantization
+        void * abort_callback_data;                                 // pointer to user data for abort_callback
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {
@@ -646,6 +689,46 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
+
+    // TREE1SEQ [EXPERIMENTAL]: tree verify in one sequence (common/spec-tree1seq.h has the layout and the walk).
+    // llama_tree1seq_unsupported: NULL when the context's memory can take a tree, else why not (recurrent or hybrid
+    //   memory needs the tree recurrence kernel; SJ-KVaRN, SWA, multi-stream and transposed-V caches are not handled).
+    // llama_tree1seq_set: the next llama_decode carries a tree as the LAST n_cols tokens of seq in the batch, one
+    //   ubatch, columns in depth-first pre-order: parent[0] = -1, parent[c] < c, position of column c = position of
+    //   column 0 + depth(c). Attention inside the tree then sees a node's ancestors and itself only.
+    // llama_tree1seq_commit: after that decode, keep the root path path_cols[0..n) of seq's tree (path_cols[0] = 0, each
+    //   the parent's child): its K/V rows move to positions column-0 + 0..n-1 and every other tree cell is freed.
+    //   One tree per sequence and decode; several sequences may each carry one. n_cols = 0 drops an arm.
+    // llama_tree1seq_declined: after that decode, NULL when the tree was verified as a tree, else why it fell back to
+    //   its chain (columns 0..L, parent[c] = c - 1): split over ubatches or non-consecutive cells. Only the chain rows'
+    //   logits are exact then, and commit takes a chain prefix only. A batch that breaks the layout above (tree split
+    //   over llama_decode calls, a tree row in two sequences, wrong positions) drops the arm at llama_decode instead,
+    //   and the decode refuses the batch (-1) if its positions fall. Each reason logs one "[TREE1SEQ] declined" line.
+    LLAMA_API const char * llama_tree1seq_unsupported(struct llama_context * ctx);
+    LLAMA_API bool llama_tree1seq_set   (struct llama_context * ctx, llama_seq_id seq, const int32_t * parent, int32_t n_cols);
+    LLAMA_API bool llama_tree1seq_commit(struct llama_context * ctx, llama_seq_id seq, const int32_t * path_cols, int32_t n);
+    LLAMA_API const char * llama_tree1seq_declined(struct llama_context * ctx, llama_seq_id seq);
+    // TREELITE-b (light tree verify, src/llama-spec-leaf.h). Arms a tree leaf for the decode calls that follow: the
+    // ubatch whose last row sits at position leaf_pos runs that row as a leaf, a token whose context is the cache plus
+    // the rows before the n_skip rows in front of it (n_skip >= 1: the other branch, which the leaf does not see).
+    // The leaf is stored at leaf_pos like a chain row; the caller removes it again (llama_memory_seq_rm from leaf_pos)
+    // before the sequence continues. Returns false, with nothing armed, when the context cannot run a leaf (only the
+    // Inkling 2 hybrid memory with one sequence per decode, no LSA). Never armed: no code path changes.
+    LLAMA_API bool     llama_spec_leaf_set(struct llama_context * ctx, llama_pos leaf_pos, int32_t n_skip);
+    // disarms; returns how many ubatches ran with the leaf since llama_spec_leaf_set (the caller expects exactly 1,
+    // anything else means the leaf row was decoded as a plain chain row and must not be used)
+    LLAMA_API int32_t  llama_spec_leaf_end(struct llama_context * ctx);
+    // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1 only (a no-op returning 0 otherwise, or without --gdn-replay): fold the
+    // accepted prefix of each listed seq's pending GDN replay into its checkpoint, launched asynchronously on a
+    // separate (lowest-priority) stream of the GPU that holds the recurrent rows, so it overlaps what the caller runs
+    // next (the drafter, on its own context). Returns the number of seqs folded. llama_gdn_fold_wait() blocks until
+    // the fold is done; decode, encode, synchronize and every state call of the context wait for it first.
+    LLAMA_API int32_t  llama_gdn_fold_ahead(struct llama_context * ctx, const llama_seq_id * seqs, int32_t n_seqs);
+    LLAMA_API void     llama_gdn_fold_wait (struct llama_context * ctx);
+    // bytes one more recurrent-state snapshot (n_rs_seq + 1) costs per sequence on this model: conv state + full
+    // recurrent state per recurrent layer at type_s, or with gdn_replay the per-token replay ingredients instead of
+    // the state; 0 for a model without recurrent layers
+    LLAMA_API size_t   llama_model_rs_seq_bytes(const struct llama_model * model, enum ggml_type type_s, bool gdn_replay);
     // widest batch (tokens per sequence) whose whole length can be rolled back in place on a recurrent/hybrid
     // context (LLAMA_RS_KEEP_BASE=1, ring layout); 0 = not available
     LLAMA_API uint32_t llama_n_rs_keep_base(void);
@@ -674,8 +757,11 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
+    LLAMA_API int32_t llama_model_n_embd_nextn (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+    // device that holds the weights of layer il (nullptr if il is out of range)
+    LLAMA_API ggml_backend_dev_t llama_model_dev_layer(const struct llama_model * model, int32_t il);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
@@ -714,6 +800,17 @@ extern "C" {
 
     // Get metadata value as a string by index
     LLAMA_API int32_t llama_model_meta_val_str_by_index(const struct llama_model * model, int32_t i, char * buf, size_t buf_size);
+
+    // GGUF metadata arrays of strings
+    // currently, only these keys are support:
+    // - tokenizer.tts_dicts
+    // - tokenizer.tts_dict.*
+
+    // Get the number of elements, or -1 if there is no such array
+    LLAMA_API int32_t llama_model_meta_arr_n(const struct llama_model * model, const char * key);
+
+    // Get element i, owned by the model; nullptr if not found
+    LLAMA_API const char * llama_model_meta_arr_str(const struct llama_model * model, const char * key, int32_t i);
 
     // Get a string describing the model type
     LLAMA_API int32_t llama_model_desc(const struct llama_model * model, char * buf, size_t buf_size);
@@ -763,6 +860,9 @@ extern "C" {
     //
     // NextN / speculative draft model queries
     //
+
+    // the DFlash variant the model loader picked from the head of the draft
+    LLAMA_API enum llama_dflash_variant llama_model_dflash_variant(const struct llama_model * model);
 
     // DFlash2 selector: number of candidate tokens the draft keeps per block position from its logits
     // (the packed lattice also holds the top_k x top_k pairwise transition scores); 0 if the model has no selector head
@@ -945,6 +1045,11 @@ extern "C" {
     // Returns pos when the context has no SJ-KVaRN cache.
     LLAMA_API llama_pos llama_sj_kvarn_rm_floor(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
 
+    // Same floor for a cut that follows a prompt-checkpoint restore: only the full-attention cache is checked. On an
+    // iSWA model with SJ-KVaRN on both halves the checkpoint brings the sliding-window half back, so the live window
+    // (which llama_sj_kvarn_rm_floor checks and answers 0 for) does not limit the cut.
+    LLAMA_API llama_pos llama_sj_kvarn_ckpt_rm_floor(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
+
     // The SJ-KVaRN group boundary at or below pos (pos itself when pos <= sink or the context has no SJ-KVaRN cache).
     // A checkpoint taken at a boundary stays reachable by seq_rm after the rows behind it are sealed.
     LLAMA_API llama_pos llama_sj_kvarn_group_floor(struct llama_context * ctx, llama_pos pos);
@@ -968,6 +1073,24 @@ extern "C" {
     // the cell count is larger after an image). -1 when the blob carries no SJ-KVaRN exact section. The restore needs the
     // live cache to still hold the sealed records below that end (llama_sj_kvarn_seq_sealed_end() >= the result).
     LLAMA_API int32_t llama_sj_kvarn_ckpt_sealed_end(const uint8_t * data, size_t size, llama_pos * pos_end);
+
+    // fork (ELASTICMEM): when the last decode returned 1 because the paged elastic KV pool had no VRAM for a
+    // sequence's next records (after give-backs), returns that sequence id; -1 otherwise.
+    LLAMA_API llama_seq_id llama_elastic_kv_oom_seq(struct llama_context * ctx);
+
+    // fork (ELASTICMEM): new record groups seq_id needed in the last batch that failed elastic KV mapping (0 if none),
+    // the current mapped record-pool capacity in positions (0 if paged elastic KV is off), the real record-pool
+    // capacity under the keep line (mapped + still-mappable groups, 0 if unavailable), sealed record positions
+    // owned exclusively by seq_id (refcount == 1; excludes shared/copied records), and record-pool positions
+    // occupied by records not owned by any single active sequence (shared refcount > 1, lent scratch up to capacity_pos,
+    // idle/non-active sequences; optionally outputs per-active shared record positions and per-slot fixed sink + tail rows).
+    LLAMA_API int32_t  llama_elastic_kv_oom_seq_delta(struct llama_context * ctx, llama_seq_id seq_id);
+    LLAMA_API uint32_t llama_elastic_kv_mapped_pos(struct llama_context * ctx);
+    LLAMA_API uint32_t llama_elastic_kv_capacity_pos(struct llama_context * ctx);
+    LLAMA_API uint32_t llama_elastic_kv_seq_owned_pos(struct llama_context * ctx, llama_seq_id seq_id);
+    LLAMA_API uint32_t llama_elastic_kv_unowned_pos(
+            struct llama_context * ctx, uint32_t capacity_pos, const llama_seq_id * active_seqs, int32_t n_active,
+            uint32_t * active_shared_pos, uint32_t * fixed_slot_pos);
 
     // The tokens of the next prompt call on one sequence, starting at pos0, before it is decoded: models with a disk-mapped
     // per-layer embedding table start reading the rows it will need now. A following llama_decode of these tokens (or of
@@ -1109,6 +1232,18 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // [RADIX-PFX] llama_state_seq_set_data_ext that places only the attention cells at positions < pos_end (the rows
+    // of the others are read and discarded), so a restore that is cut at pos_end right after needs no room for the
+    // tail. Applies to plain single-sequence KV caches that no other cache mirrors; SJ-KVaRN, recurrent and partial
+    // state is restored whole. pos_end <= 0 = llama_state_seq_set_data_ext.
+    LLAMA_API size_t llama_state_seq_set_data_upto(
+            struct llama_context * ctx,
+                   const uint8_t * src,
+                          size_t   size,
+                    llama_seq_id   dest_seq_id,
+           llama_state_seq_flags   flags,
+                       llama_pos   pos_end);
+
     // llama_state_seq_save_file / llama_state_seq_load_file with state flags
     LLAMA_API size_t llama_state_seq_save_file_ext(
             struct llama_context * ctx,
@@ -1164,9 +1299,10 @@ extern "C" {
     //
     // NOTE: this is a helper function to facilitate transition to the new batch API - avoid using it
     //
-    LLAMA_API struct llama_batch llama_batch_get_one(
+    DEPRECATED(LLAMA_API struct llama_batch llama_batch_get_one(
                   llama_token * tokens,
-                      int32_t   n_tokens);
+                      int32_t   n_tokens),
+            "use llama_batch_ext_init and llama_batch_ext_add_token instead");
 
     // Allocates a batch of tokens on the heap that can hold a maximum of n_tokens
     // Each token can be assigned up to n_seq_max sequence ids
@@ -1175,13 +1311,15 @@ extern "C" {
     // Otherwise, llama_batch.token will be allocated to store n_tokens llama_token
     // The rest of the llama_batch members are allocated with size n_tokens
     // All members are left uninitialized
-    LLAMA_API struct llama_batch llama_batch_init(
+    DEPRECATED(LLAMA_API struct llama_batch llama_batch_init(
             int32_t n_tokens,
             int32_t embd,
-            int32_t n_seq_max);
+            int32_t n_seq_max),
+            "use llama_batch_ext_init instead");
 
     // Frees a batch of tokens allocated with llama_batch_init()
-    LLAMA_API void llama_batch_free(struct llama_batch batch);
+    DEPRECATED(LLAMA_API void llama_batch_free(struct llama_batch batch),
+            "use llama_batch_ext_free instead");
 
     // Process a batch of tokens.
     // In contrast to llama_decode() - this call does not use KV cache.
@@ -1189,9 +1327,10 @@ extern "C" {
     // Can store the encoder output internally for later use by the decoder's cross-attention layers.
     //   0 - success
     // < 0 - error. the memory state is restored to the state before this call
-    LLAMA_API int32_t llama_encode(
+    DEPRECATED(LLAMA_API int32_t llama_encode(
             struct llama_context * ctx,
-              struct llama_batch   batch);
+              struct llama_batch   batch),
+            "use llama_process with LLAMA_PROCESS_TYPE_ENCODE instead");
 
     // Process a batch of tokens.
     // Requires the context to have a memory.
@@ -1205,9 +1344,10 @@ extern "C" {
     //    2 - aborted     (processed ubatches will remain in the context's memory)
     //   -1 - invalid input batch
     // < -1 - fatal error (processed ubatches will remain in the context's memory)
-    LLAMA_API int32_t llama_decode(
+    DEPRECATED(LLAMA_API int32_t llama_decode(
             struct llama_context * ctx,
-              struct llama_batch   batch);
+              struct llama_batch   batch),
+            "use llama_process with LLAMA_PROCESS_TYPE_DECODE instead");
 
     // Describes the role of subsequent llama_decode() batches for
     // phase-specialized memory allocators. It does not change model math.
@@ -1351,6 +1491,11 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
+    // [#250] PARSAMPLE: after llama_synchronize, hold = true makes the output readers below skip their own synchronize
+    // until hold = false, so several threads may read the finished outputs of one decode at once (llama-server
+    // LLAMA_SERVER_PAR_SAMPLE). No decode may be submitted while held. Default: not held.
+    LLAMA_API void llama_synchronize_hold(struct llama_context * ctx, bool hold);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.
@@ -1364,6 +1509,11 @@ extern "C" {
     // Negative indices can be used to access logits in reverse order, -1 is the last logit.
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
+
+    // Apply opt-in LoopCD-Logits contrastive adjustment to the ith output row when enabled.
+    // No-op when LoopCD-Logits is off or already applied to this row.
+    LLAMA_API bool llama_loopcd_is_active(const struct llama_context * ctx);
+    LLAMA_API void llama_loopcd_apply_ith(struct llama_context * ctx, int32_t i, bool is_thinking);
 
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
@@ -1436,16 +1586,24 @@ extern "C" {
     // Resolved LLAMA_DSPINE_PIPE mode: 0 = off, 1 = full pipeline (DFlash2 2-slot reuse + async CUDA
     // event wait + early process() overlap + 64-row layer_inp_dev fallback when tight), 2 = 2-slot reuse + fallback only.
     LLAMA_API int32_t llama_dspine_pipe_mode(void);
+    LLAMA_API int32_t llama_context_dspine_pipe_mode(const struct llama_context * ctx);
 
     // Write the unmasked h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
     // [n_embd_out, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
     // row n_batch + s is free for the caller, e.g. for seq s (see llama_set_embeddings_nextn_rows()).
     // Returns false if the buffer cannot be used, the rows are then extracted to host memory.
     LLAMA_API bool llama_set_embeddings_nextn_dev(struct llama_context * ctx, bool value);
+    // Enable h_nextn_dev with a capped batch-row region (<= n_batch, e.g. 64 for decode-only zero-copy while prefill uses handoff).
+    LLAMA_API bool llama_set_embeddings_nextn_dev_cap(struct llama_context * ctx, int64_t max_batch_rows);
+    LLAMA_API int64_t llama_h_nextn_dev_batch_cap(const struct llama_context * ctx);
+    LLAMA_API bool llama_h_nextn_dev_last_valid(const struct llama_context * ctx);
 
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
+    // Copy non-overlapping rows within this context's h_nextn device buffer on the GPU stream.
+    LLAMA_API bool llama_copy_embeddings_nextn_dev(struct llama_context * ctx, int64_t dst_row, int64_t src_row, int64_t n_rows);
+    LLAMA_API int64_t llama_h_nextn_dev_rows(const struct llama_context * ctx);
 
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.
@@ -1710,6 +1868,10 @@ extern "C" {
     // no-op when the context has no shortlist or draft_vocab_hot == 0
     LLAMA_API void llama_draft_vocab_observe(struct llama_context * ctx, const llama_token * toks, size_t n);
 
+    // promote any unseen OOV tokens immediately into rolling hot slots and upload the changed rows/ids;
+    // returns the number of replaced slots (0 without synchronizing when all tokens are already covered)
+    LLAMA_API int32_t llama_draft_vocab_observe_live(struct llama_context * ctx, const llama_token * toks, size_t n);
+
     // re-rank the hot slots and upload the changed ids; returns the number of replaced slots
     LLAMA_API int32_t llama_draft_vocab_refresh(struct llama_context * ctx);
 
@@ -1721,6 +1883,17 @@ extern "C" {
     // number of hot slots (0 when the tail is disabled) and of tracked candidate ids
     LLAMA_API int32_t llama_draft_vocab_n_hot(const struct llama_context * ctx);
     LLAMA_API size_t  llama_draft_vocab_n_candidates(const struct llama_context * ctx);
+
+    // share (0..1) of `toks` that the shortlist holds right now, hot slots included; -1 when the context has no
+    // shortlist. Same call rules as observe/refresh.
+    LLAMA_API float llama_draft_vocab_coverage(struct llama_context * ctx, const llama_token * toks, size_t n);
+
+    // bypass the shortlist: while set the draft scores the full head, as a context without a map does (text in a
+    // language the map does not cover). The map and its hot slots stay loaded and keep updating. Call it between
+    // decodes from the thread that decodes; it waits for queued work and the next decode rebuilds its graph.
+    // Returns true when the state changed; a no-op (false) on a context without a shortlist.
+    LLAMA_API bool llama_draft_vocab_set_bypass(struct llama_context * ctx, bool bypass);
+    LLAMA_API bool llama_draft_vocab_bypassed(const struct llama_context * ctx);
 
     // mirror of llama_sampler_i:
     LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);

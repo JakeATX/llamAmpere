@@ -13,7 +13,11 @@
 
 #include "inkattn.cuh"
 #include "inkattn-fast.cuh"
+#include "inkattn-hc.cuh"
+#include "inkattn-sr.cuh"
+#include "ggml-fa-mask.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <climits>
 #include <cstdint>
@@ -35,6 +39,7 @@ struct inkattn_params {
     int mask_al4;        // mask rows 4-byte aligned: half2 loads on full tiles
     const float   * tab; int64_t tab_h1, tab_t; // INKREL bias table f32 [H, rows, T]: floats per rel row, per token
     const int32_t * rp;  int64_t rp_t;          // INKREL rel_pos i32 [n_kv, T]: ints per token
+    int64_t tab_s, rp_s; // [INKMU2] INKREL row groups: table floats / rel_pos ints per sequence (0 = one sequence)
     int n_kv, T, g, H, Hkv;
     int W;               // warps (runs) per (sequence, KV head)
     float scale;
@@ -152,8 +157,8 @@ static __device__ __forceinline__ void inkattn_decode_body(const inkattn_params 
         const int h = kvh*p.g + r % p.g;
         mrow[i] = (const half *) (p.M + (int64_t) (seq % p.ne33)*p.nbm3 + (int64_t) (h % p.ne32)*p.nbm2 + (int64_t) (r / p.g)*p.nbm1);
         if constexpr (rel) {
-            trow[i] = p.tab + h + (int64_t) (r / p.g)*p.tab_t;
-            rrow[i] = p.rp + (int64_t) (r / p.g)*p.rp_t;
+            trow[i] = p.tab + (int64_t) seq*p.tab_s + h + (int64_t) (r / p.g)*p.tab_t;
+            rrow[i] = p.rp + (int64_t) seq*p.rp_s + (int64_t) (r / p.g)*p.rp_t;
         } else {
             trow[i] = nullptr;
             rrow[i] = nullptr;
@@ -526,7 +531,8 @@ static __global__ void inkattn_combine(const float * __restrict__ Op, const floa
     float * d = (float *) (dst + seq*nbd3 + j*nbd2 + h*nbd1);
     float res = L > 0.0f ? acc / L : 0.0f;
     if (gate) { // INKREL output gate: out * sigmoid(gate), as GGML_OP_MUL(out, GGML_UNARY_OP_SIGMOID(gate))
-        res = res * (1.0f / (1.0f + expf(-gate[(int64_t) j*gate_t + h*D + tid])));
+        // (seq > 0 only for INKMU2 row groups of an INKREL node: rows seq*T + j of the one gate)
+        res = res * (1.0f / (1.0f + expf(-gate[((int64_t) seq*T + j)*gate_t + h*D + tid])));
     }
     d[tid] = res;
     if (lse && tid == 0) {
@@ -691,7 +697,9 @@ static bool inkattn_check(const int cc, const ggml_tensor * dst, const int mode,
         return false;
     }
     for (int i = 4; i < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); ++i) {
-        if (ggml_get_op_params_i32(dst, i) != 0 && !(inkrel && i == GGML_INKREL_PARAM)) {
+        const int32_t p = ggml_get_op_params_i32(dst, i);
+        if (p != 0 && !(inkrel && i == GGML_INKREL_PARAM) &&
+                !(!inkrel && i == GGML_FA_MASK_ARBITRARY_PARAM && p == GGML_FA_MASK_ARBITRARY_BIT)) {
             return false;
         }
     }
@@ -708,7 +716,10 @@ static bool inkattn_check(const int cc, const ggml_tensor * dst, const int mode,
     const int S   = (int) Q->ne[3];
     const int g   = H / Hkv;
     const int n_kv = (int) K->ne[1];
-    if (g*(rows > 0 ? rows : T) > 16 || mask->ne[0] < n_kv || mask->ne[1] < T || H % mask->ne[2] != 0 || S % mask->ne[3] != 0) {
+    // [INK180] the opt-in hc / fast-hc kernels (no row groups) take up to 32 query rows
+    const bool fast_hc = ggml_cuda_inkattn_fast_enabled() && ggml_cuda_inkattn_fast_hc_enabled();
+    const int max_r = (rows == 0 && ((!q8 && ggml_cuda_inkattn_hc_enabled()) || fast_hc)) ? 32 : 16;
+    if (g*(rows > 0 ? rows : T) > max_r || mask->ne[0] < n_kv || mask->ne[1] < T || H % mask->ne[2] != 0 || S % mask->ne[3] != 0) {
         return false;
     }
     // scope: 1 = per-head masks only (the Inkling rel bias: dense decode, SWA, INKREL near, INKLSA compact);
@@ -725,6 +736,14 @@ static bool inkattn_check(const int cc, const ggml_tensor * dst, const int mode,
     if (lse && (!ggml_is_contiguous(lse) || lse->ne[0] != H || lse->ne[1] != T || lse->ne[2] != S)) {
         return false;
     }
+    if (g*(rows > 0 ? rows : T) > 16 && !fast_hc) {
+        // [INK180] 17..32 rows: only the hc kernel runs these when fast-hc is off, so check its alignment here
+        const ggml_tensor * hc_gate = inkrel ? ggml_flash_attn_ext_inkrel_gate(dst) : nullptr;
+        if (!inkattn_aligned(dst->data, dst->nb[1], dst->nb[2], dst->nb[3], 16) ||
+                (hc_gate && ((reinterpret_cast<uintptr_t>(hc_gate->data) % 16) != 0 || (hc_gate->nb[1] % 16) != 0))) {
+            return false;
+        }
+    }
     if (inkrel) {
         const ggml_tensor * tab  = ggml_flash_attn_ext_inkrel_table(dst);
         const ggml_tensor * rp   = ggml_flash_attn_ext_inkrel_pos(dst);
@@ -740,33 +759,72 @@ static bool inkattn_check(const int cc, const ggml_tensor * dst, const int mode,
     return true;
 }
 
+// [INKMU2] an INKREL node the MU row-group path would take (verify widths): fattn.cu asks before the prefill routes
+bool ggml_cuda_inkattn_mu_inkrel_wants(int device, const ggml_tensor * dst) {
+    if (!inkattn_mu_on() || !ggml_flash_attn_ext_is_inkrel(dst)) {
+        return false;
+    }
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * m = dst->src[3];
+    // one WARN per distinct reason: why a verify-width INKREL node did not take the row groups (smoke 1 saw none engage)
+    static std::atomic<uint32_t> said{0};
+    const auto no = [&](const int bit, const char * why) {
+        if (q->ne[1] > 1 && q->ne[1] <= 64 && !(said.fetch_or(1u << bit) & (1u << bit))) {
+            GGML_LOG_WARN("[INKMU2] INKREL node not taken: %s (Q %lld x %lld x %lld x %lld, K %lld x %lld x %lld, mask %lld x %lld x %lld x %lld)\n", why,
+                (long long) q->ne[0], (long long) q->ne[1], (long long) q->ne[2], (long long) q->ne[3], (long long) k->ne[0], (long long) k->ne[1],
+                (long long) k->ne[2], m ? (long long) m->ne[0] : 0LL, m ? (long long) m->ne[1] : 0LL, m ? (long long) m->ne[2] : 0LL, m ? (long long) m->ne[3] : 0LL);
+        }
+        return false;
+    };
+    if (q->ne[3] != 1 || q->ne[1] > 64 || k->ne[2] < 1 || q->ne[2] % k->ne[2] != 0 || !m || m->ne[3] != 1) {
+        return no(0, "shape (several streams, T > 64 or mask)");
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    const int mu_rows = inkattn_mu_rows((int) q->ne[1], (int) (q->ne[2] / k->ne[2]));
+    if (mu_rows == 0) {
+        return no(1, "no row-group size divides T (or g*T <= 16)");
+    }
+    if (inkattn_check(cc, dst, inkattn_mode())) {
+        return no(2, "single-group kernel already takes it");
+    }
+    if (!inkattn_check(cc, dst, inkattn_mode(), mu_rows)) {
+        return no(3, "row-group check refused (types, table/rel_pos/gate shape, LSE, alignment)");
+    }
+    return true;
+}
+
 bool ggml_cuda_inkattn_supported(int device, const ggml_tensor * dst) {
-    return inkattn_check(ggml_cuda_info().devices[device].cc, dst, inkattn_mode());
+    return inkattn_check(ggml_cuda_info().devices[device].cc, dst, inkattn_mode()) ||
+           ggml_cuda_inkattn_sr_supported(device, dst);
 }
 
 bool ggml_cuda_inkattn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     int mu_rows = 0; // [INKMU2] > 0: run the node as row groups of mu_rows rows
     if (!inkattn_check(cc, dst, inkattn_mode())) {
-        if (!inkattn_mu_on() || ggml_flash_attn_ext_is_inkrel(dst)) {
-            return false;
+        // [INKMU2] INKREL nodes too (mu-inkattn (a)): their table / rel_pos / gate rows step with the groups below
+        if (!inkattn_mu_on()) {
+            return ggml_cuda_inkattn_sr_try(ctx, dst);
         }
         const ggml_tensor * q = dst->src[0];
         const ggml_tensor * k = dst->src[1];
         const ggml_tensor * m = dst->src[3];
         // verify widths only (a few users x a few draft rows): a prefill ubatch keeps the generic kernels
         if (q->ne[3] != 1 || q->ne[1] > 64 || k->ne[2] < 1 || q->ne[2] % k->ne[2] != 0 || !m || m->ne[3] != 1) {
-            return false;
+            return ggml_cuda_inkattn_sr_try(ctx, dst);
         }
         mu_rows = inkattn_mu_rows((int) q->ne[1], (int) (q->ne[2] / k->ne[2]));
         if (mu_rows == 0 || !inkattn_check(cc, dst, inkattn_mode(), mu_rows)) {
-            return false;
+            return ggml_cuda_inkattn_sr_try(ctx, dst);
         }
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
-            GGML_LOG_INFO("%s: GGML_CUDA_INKATTN_MU=1: per-user row groups (%d query rows as %d groups of %d%s)\n", __func__,
-                (int) q->ne[1], (int) q->ne[1] / mu_rows, mu_rows, inkattn_mu_range_on() ? ", key range per group" : "");
+        static bool logged[2] = {false, false};
+        const bool rel = ggml_flash_attn_ext_is_inkrel(dst);
+        if (!logged[rel]) {
+            logged[rel] = true;
+            GGML_LOG_WARN("%s: GGML_CUDA_INKATTN_MU=1: per-user row groups (%s node: %d query rows as %d groups of %d%s)\n", __func__,
+                rel ? "INKREL" : "plain", (int) q->ne[1], (int) q->ne[1] / mu_rows, mu_rows,
+                inkattn_mu_range_on() ? ", key range per group" : "");
         }
     }
     const ggml_tensor * Q    = dst->src[0];
@@ -778,6 +836,16 @@ bool ggml_cuda_inkattn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const bool inkrel = ggml_flash_attn_ext_is_inkrel(dst);
     float scale;
     memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+
+    // [INK180] opt-in hill-climb kernel (GGML_CUDA_INKATTN_HC=1, default off); runs ahead of the default fast kernel
+    if (mu_rows == 0 && ggml_cuda_inkattn_hc_enabled()) {
+        if (ggml_cuda_inkattn_hc_try(ctx, dst)) {
+            return true;
+        }
+        if ((Q->ne[2] / K->ne[2])*Q->ne[1] > 16 && !(ggml_cuda_inkattn_fast_enabled() && ggml_cuda_inkattn_fast_hc_enabled())) {
+            return false; // only the hc / fast-hc kernels hold more than 16 rows
+        }
+    }
 
     if (ggml_cuda_inkattn_fast_enabled() && mu_rows == 0) {
         const ggml_tensor * tab  = inkrel ? ggml_flash_attn_ext_inkrel_table(dst) : nullptr;
@@ -846,7 +914,7 @@ bool ggml_cuda_inkattn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             p.krange = mu_range.get();
         }
     }
-    p.tab = nullptr; p.tab_h1 = 0; p.tab_t = 0; p.rp = nullptr; p.rp_t = 0;
+    p.tab = nullptr; p.tab_h1 = 0; p.tab_t = 0; p.rp = nullptr; p.rp_t = 0; p.tab_s = 0; p.rp_s = 0;
     const ggml_tensor * gate = nullptr;
     if (inkrel) {
         const ggml_tensor * tab = ggml_flash_attn_ext_inkrel_table(dst);
@@ -854,6 +922,10 @@ bool ggml_cuda_inkattn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         gate = ggml_flash_attn_ext_inkrel_gate(dst);
         p.tab = (const float *) tab->data; p.tab_h1 = tab->nb[1]/sizeof(float); p.tab_t = tab->nb[2]/sizeof(float);
         p.rp  = (const int32_t *) rp->data; p.rp_t = rp->nb[1]/sizeof(int32_t);
+        if (mu_rows > 0) {
+            p.tab_s = (int64_t) mu_rows*p.tab_t;
+            p.rp_s  = (int64_t) mu_rows*p.rp_t;
+        }
     }
 
     cudaStream_t stream = ctx.stream();

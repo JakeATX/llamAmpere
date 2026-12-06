@@ -4942,6 +4942,20 @@ static bool run_prefetch_router(ggml_backend_t gpu, ggml_backend_t cpu) {
 static bool run_prefetch_staging(ggml_backend_t gpu, ggml_backend_t cpu,
         ggml_tensor * weights, log_capture & capture, bool device_mode, ggml_tensor * gate_weights = nullptr,
         ggml_tensor * const * whole_banks = nullptr) {
+    struct pf_async_guard {
+        std::string saved;
+        bool had = false;
+        pf_async_guard() {
+            if (const char * prev = getenv("GGML_MOE_PREFETCH_ASYNC")) {
+                had = true;
+                saved = prev;
+            }
+            set_env("GGML_MOE_PREFETCH_ASYNC", "0");
+        }
+        ~pf_async_guard() {
+            set_env("GGML_MOE_PREFETCH_ASYNC", had ? saved.c_str() : nullptr);
+        }
+    } pf_guard;
     configure_cache(nullptr, "8");
     set_env("GGML_MOE_CACHE_DEVICE", device_mode ? "1" : nullptr);
     set_env("GGML_MOE_CACHE_DEVICE_CAPTURE", device_mode ? "1" : nullptr);
@@ -5445,6 +5459,7 @@ static bool run_device_host_budget() {
 
 // Reading this process's pagemap reveals present bits without touching the
 // advised mapping. PFN access is unnecessary. The mapping remains readable.
+#if defined(__linux__)
 static int present_source_pages(const void * base, size_t bytes) {
     const size_t page = (size_t) sysconf(_SC_PAGESIZE);
     const int fd = open("/proc/self/pagemap", O_RDONLY);
@@ -5465,8 +5480,16 @@ static int present_source_pages(const void * base, size_t bytes) {
     close(fd);
     return present;
 }
+#endif
 
 static bool run_device_adaptation(ggml_backend_t gpu, ggml_backend_t cpu, log_capture & capture, bool with_capture = false, bool with_source_reuse = false, bool with_tuning = false) {
+#if !defined(__linux__)
+    // The source reuse variant maps a file and reads /proc/self/pagemap.
+    if (with_source_reuse) {
+        printf("cache-device-source-reuse: SKIP (Linux only)\n");
+        return true;
+    }
+#endif
     configure_cache(nullptr, "8");
     // Include the bounded runtime workspace as well as the 64 expert slots.
     set_env("GGML_CUDA_MOE_CACHE_BUDGET_MB", "8");
@@ -5505,6 +5528,7 @@ static bool run_device_adaptation(ggml_backend_t gpu, ggml_backend_t cpu, log_ca
         ok &= passed;
     };
     ggml_backend_tensor_set(weights, quantized.data(), 0, quantized.size());
+#if defined(__linux__)
     void * readonly_mapping = MAP_FAILED;
     if (with_source_reuse) {
         const char * directory = getenv("GGML_MOE_CACHE_TEST_TMPDIR");
@@ -5534,6 +5558,7 @@ static bool run_device_adaptation(ggml_backend_t gpu, ggml_backend_t cpu, log_ca
             ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         }
     }
+#endif
     values.resize(width);
     ggml_backend_tensor_set(acts, values.data(), 0, width * sizeof(float));
     std::vector<int32_t> initial_ids(route_count, 64);
@@ -5568,6 +5593,7 @@ static bool run_device_adaptation(ggml_backend_t gpu, ggml_backend_t cpu, log_ca
             std::vector<float> actual(expected.size()), first;
             void * source_probe = nullptr;
             size_t source_probe_bytes = 0;
+#if defined(__linux__)
             if (with_source_reuse && expert == 64) {
                 const size_t page = (size_t) sysconf(_SC_PAGESIZE);
                 const uintptr_t begin = (uintptr_t) weights->data + 64 * descriptor.expert_size;
@@ -5582,6 +5608,7 @@ static bool run_device_adaptation(ggml_backend_t gpu, ggml_backend_t cpu, log_ca
                 require((madvise(source_probe, source_probe_bytes, MADV_DONTNEED) == 0), __LINE__);
                 require((present_source_pages(source_probe, source_probe_bytes) == 0), __LINE__);
             }
+#endif
             // Same graph, enough replays to fill a cold expert and subsequently
             // count it as resident. The second phase must evict another slot.
             for (int replay = 0; replay < 128; ++replay) {
@@ -5594,12 +5621,17 @@ static bool run_device_adaptation(ggml_backend_t gpu, ggml_backend_t cpu, log_ca
                     require((actual == first), __LINE__);
                 }
             }
+#if defined(__linux__)
             if (source_probe) {
                 const int touched = present_source_pages(source_probe, source_probe_bytes);
                 require((touched == 0), __LINE__);
                 fprintf(stderr, "cache-device-source-reuse original_full_pages=%zu present_after_promotion=%d; mapping stays readable\n",
                         source_probe_bytes / (size_t) sysconf(_SC_PAGESIZE), touched);
             }
+#else
+            (void) source_probe;
+            (void) source_probe_bytes;
+#endif
         }
     }
     if (prepared && with_source_reuse) {
@@ -5637,7 +5669,7 @@ static bool run_device_adaptation(ggml_backend_t gpu, ggml_backend_t cpu, log_ca
         require((ggml_backend_sched_moe_cache_device_prepare(scheduler, &descriptor, 1) == 1), __LINE__);
         const std::string borrowed = capture.get().substr(checkpoint);
         require((max_field_value(borrowed, "newly_uncovered_bytes=") > 0), __LINE__);
-        require((max_field_value(borrowed, "newly_uncovered_bytes=") <= 2 * descriptor.expert_size + 8192), __LINE__);
+        require(((uint64_t) max_field_value(borrowed, "newly_uncovered_bytes=") <= 2 * descriptor.expert_size + 8192), __LINE__);
         require((replay_exact()), __LINE__);
         ggml_backend_sched_reset(scheduler);
         checkpoint = capture.get().size();
@@ -5706,7 +5738,7 @@ static bool run_device_adaptation(ggml_backend_t gpu, ggml_backend_t cpu, log_ca
     const char * shared_mtp = getenv("GGML_MOE_CACHE_MTP_SHARED");
     if (shared_mtp && strcmp(shared_mtp, "1") == 0 && arena_log != std::string::npos) {
         const std::string arena_line = log.substr(arena_log, log.find('\n', arena_log) - arena_log);
-        require((max_field_value(arena_line, "entries=") >= 4 * (uint64_t) descriptor.n_expert), __LINE__);
+        require(((uint64_t) max_field_value(arena_line, "entries=") >= 4 * (uint64_t) descriptor.n_expert), __LINE__);
     }
     require((log.find("failure=none policy=materialized-before-expert-pools") != std::string::npos), __LINE__);
     require((log.find("policy=actual-allocator-padding") != std::string::npos), __LINE__);
@@ -5748,7 +5780,9 @@ static bool run_device_adaptation(ggml_backend_t gpu, ggml_backend_t cpu, log_ca
     ggml_backend_buffer_free(input_buffer);
     ggml_free(inputs);
     ggml_backend_buffer_free(buffer);
+#if defined(__linux__)
     if (readonly_mapping != MAP_FAILED) { munmap(readonly_mapping, quantized.size()); }
+#endif
     ggml_free(ctx);
     set_env("GGML_MOE_CACHE_DEVICE", nullptr);
     set_env("GGML_MOE_CACHE_DEVICE_STATS", nullptr);
@@ -6337,7 +6371,7 @@ static bool run_device_argsort_view(ggml_backend_t gpu, ggml_backend_t cpu,
             const std::string log = capture.get();
             ok &= max_field_value(log, "dispatches=") == 12;
             ok &= max_field_value(log, "hits=") == 12;
-            ok &= max_field_value(log, "misses=") == (uint64_t)(12 * (10*tokens - 1));
+            ok &= (uint64_t) max_field_value(log, "misses=") == (uint64_t)(12 * (10*tokens - 1));
             ok &= max_field_value(log, "replays=") >= 8;
             if (!ok) fprintf(stderr, "argsort view tokens=%d channels=%d\n%s", tokens, channels, log.c_str());
             ggml_backend_buffer_free(candidate.buffer); ggml_free(candidate.ctx);
@@ -7392,7 +7426,7 @@ static bool run_device_fused_missjoin(ggml_backend_t gpu, ggml_backend_t cpu, lo
                     set_env("GGML_MOE_MISSJOIN_MASK", staged && mask_only ? "1" : nullptr);
                     capture.clear();
                     void * session = create_direct_session(gpu, cpu);
-                    bool prepared = session && api.warm(session, descriptors, counts, banks) == (size_t)banks &&
+                    bool prepared = session && (size_t) api.warm(session, descriptors, counts, banks) == (size_t)banks &&
                             api.device_prepare(session, descriptors, banks) == 1;
                     ok &= prepared;
                     const int64_t before = fusion_count(gpu, "mul_mat_glu");
@@ -8474,6 +8508,37 @@ static bool run_arena_stride(ggml_backend_t gpu, ggml_backend_t cpu,
     auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(gpu));
     auto pin = (bool (*)(void *, size_t))ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin");
     auto unpin = (void (*)(void *))ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_unpin");
+#if defined(__linux__)
+    // r102 GGML_MOE_CACHE_FILL_SPLIT=1 (port of b8f4975cb + fed5bd9d1 + cad128380): an expert source that starts inside
+    // a registered page and crosses into pageable bytes is filled split at the registration boundary: no fill failure,
+    // both requested experts (0 and 1) published by the worker path, and output equal to the reference.
+    if (const long page_size = sysconf(_SC_PAGESIZE); pin && unpin && page_size > 0 && getenv("GGML_MOE_CACHE_FILL_SPLIT") &&
+            strcmp(getenv("GGML_MOE_CACHE_FILL_SPLIT"), "1") == 0) {
+        const size_t page = (size_t)page_size;
+        const uintptr_t prefix = ((uintptr_t)arena + page - 1) / page * page;
+        bool mixed_ok = prefix + page < (uintptr_t)arena + bytes;
+        const bool mixed_pinned = mixed_ok && pin((void *)prefix, page);
+        mixed_ok &= mixed_pinned;
+        if (mixed_pinned) {
+            mixed_ok &= run_prompt_warm(gpu, cpu, weights, graph, reference, capture);
+            const char * batch_env = getenv("GGML_MOE_CACHE_FILL_BATCH");
+            const bool worker_batch = !batch_env || atoi(batch_env) > 1;
+            const char * direct_env = getenv("GGML_MOE_CACHE_FILL_DIRECT");
+            const bool worker_direct = direct_env && atoi(direct_env) != 0;
+            const char * path = worker_batch ? "batch-filled=" : (worker_direct ? "direct-filled=" : nullptr);
+            mixed_ok &= run_scenario("cache-arena-mixed-pin", nullptr, gpu, cpu, graph, reference, capture, "1", path);
+            mixed_ok &= (!path || max_field_value(capture.get(), path) == 2) && max_field_value(capture.get(), "fill-fail=") == 0;
+            // Proof the split path copied the mixed source in place: split-mixed > 0, nothing bounced after a split attempt.
+            mixed_ok &= capture.get().find("fill paths:") != std::string::npos &&
+                    max_field_value(capture.get(), "split-mixed=") > 0 && max_field_value(capture.get(), "split-bounced=") == 0;
+            printf("cache-arena-mixed-pin (FILL_SPLIT) split-mixed=%lld split-bounced=%lld\n",
+                    max_field_value(capture.get(), "split-mixed="), max_field_value(capture.get(), "split-bounced="));
+            unpin((void *)prefix);
+        }
+        ok &= mixed_ok;
+        printf("cache-arena-mixed-pin (FILL_SPLIT): %s\n", mixed_ok ? "OK" : "FAIL");
+    }
+#endif
     const bool registered = pin && unpin && pin(arena, arena_size);
     ok &= registered;
     if (registered) {
@@ -8741,6 +8806,246 @@ static bool test_host_pin_lifetime(ggml_backend_reg_t reg) {
     printf("cache-host-pin-lifetime: %s\n", ok ? "OK" : "FAIL");
     return ok;
 }
+
+static bool test_smallcard_speed(ggml_backend_reg_t reg, ggml_backend_t gpu, ggml_backend_t cpu) {
+    bool ok = true;
+
+    // 1. ggml_backend_cuda_host_pin_contains positive / boundary / negative / overflow checks
+    auto pin = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin");
+    auto unpin = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_unpin");
+    auto pin_contains = (bool (*)(const void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin_contains");
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (!pin || !unpin || !pin_contains || page_size <= 0) {
+        printf("smallcard-speed pin_contains: FAIL (missing proc)\n");
+        return false;
+    }
+    const size_t pin_bytes = 2 * (size_t) page_size;
+    char * pin_data = (char *) mmap(nullptr, pin_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pin_data == MAP_FAILED) {
+        return false;
+    }
+    memset(pin_data, 0x3c, pin_bytes);
+    ok &= !pin_contains(pin_data, pin_bytes);
+    ok &= !pin_contains(nullptr, 16) && !pin_contains(pin_data, 0) && !pin_contains(pin_data, SIZE_MAX);
+    if (!pin(pin_data, pin_bytes)) {
+        munmap(pin_data, pin_bytes);
+        return false;
+    }
+    ok &= pin_contains(pin_data, pin_bytes);
+    ok &= pin_contains(pin_data + 128, pin_bytes - 256);
+    ok &= !pin_contains(pin_data + pin_bytes - 16, 32);
+    unpin(pin_data);
+    ok &= !pin_contains(pin_data, pin_bytes);
+    ok &= munmap(pin_data, pin_bytes) == 0;
+    printf("smallcard-speed pin_contains: %s\n", ok ? "OK" : "FAIL");
+
+    // 2. IDS_MAX_EXPERT > 4096 (ne[2] = 6144) on AIT3_U: GPU mul_mat_id matches ne[2] = 4 reference bit-for-bit (0-ULP)
+    //    Covers T=1 (decode_fast), T=4 (exp_turbo direct), T=16 (exp_turbo ids_helper + idcache), T=36 (ai4 BN=64 ids_helper).
+    {
+        bool large_ok = true;
+        constexpr int64_t k = 256, m = 128, n_big = 6144, n_ref = 4, n_tok = 36, n_u = 4;
+        const int64_t slot_map_big[4] = { 1, 4095, 4096, 6143 };
+        const size_t expert_bytes = (size_t) ggml_row_size(GGML_TYPE_AIT3_U, k) * (size_t) m; // 12,800 B
+
+        ggml_init_params wparams = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * wctx = ggml_init(wparams);
+        ggml_tensor * w_ref = ggml_new_tensor_3d(wctx, GGML_TYPE_AIT3_U, k, m, n_ref);
+        ggml_tensor * w_big = ggml_new_tensor_3d(wctx, GGML_TYPE_AIT3_U, k, m, n_big);
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, gpu);
+        if (!wbuf) {
+            ggml_free(wctx);
+            printf("smallcard-speed ids>4096: FAIL (gpu alloc)\n");
+            return false;
+        }
+        auto fill_ait3_u = [&](uint8_t * dst, uint64_t seed) {
+            uint64_t st = seed;
+            auto next_u64 = [&]() {
+                st += 0x9E3779B97F4A7C15ULL;
+                uint64_t z = st;
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                return z ^ (z >> 31);
+            };
+            const size_t n_units = expert_bytes / 800; // 16x128 AIT3_U unit = 32B f16 scales + 768B payload
+            for (size_t u = 0; u < n_units; ++u) {
+                uint8_t * unit = dst + u * 800;
+                ggml_fp16_t * d = reinterpret_cast<ggml_fp16_t *>(unit);
+                for (int r = 0; r < 16; ++r) {
+                    d[r] = ggml_fp32_to_fp16(0.005f + 0.025f * (float) (next_u64() & 0xFFFFu) / 65535.0f);
+                }
+                uint64_t * p = reinterpret_cast<uint64_t *>(unit + 32);
+                for (size_t i = 0; i < 768 / sizeof(uint64_t); ++i) {
+                    p[i] = next_u64();
+                }
+            }
+        };
+        std::vector<uint8_t> h_big(n_big * expert_bytes, 0);
+        for (int64_t e = 0; e < n_big; ++e) {
+            fill_ait3_u(h_big.data() + (size_t) e * expert_bytes, 0x100000ULL + (uint64_t) e);
+        }
+        std::vector<uint8_t> h_ref(n_ref * expert_bytes);
+        for (int r = 0; r < n_ref; ++r) {
+            fill_ait3_u(h_ref.data() + (size_t) r * expert_bytes, 0x555555ULL + (uint64_t) r * 97ULL);
+            memcpy(h_big.data() + (size_t) slot_map_big[r] * expert_bytes, h_ref.data() + (size_t) r * expert_bytes, expert_bytes);
+        }
+        ggml_backend_tensor_set(w_ref, h_ref.data(), 0, h_ref.size());
+        ggml_backend_tensor_set(w_big, h_big.data(), 0, h_big.size());
+
+        std::vector<float> h_a((size_t) k * n_tok);
+        for (size_t i = 0; i < h_a.size(); ++i) {
+            h_a[i] = 0.25f * std::sin((float) i * 0.037f + 0.1f);
+        }
+        std::vector<int32_t> ids_ref(n_u * n_tok), ids_big(n_u * n_tok);
+        for (int t = 0; t < n_tok; ++t) {
+            for (int u = 0; u < n_u; ++u) {
+                const int r = (t + u) % n_ref;
+                ids_ref[t * n_u + u] = r;
+                ids_big[t * n_u + u] = (int32_t) slot_map_big[r];
+            }
+        }
+        for (int tok_case : { 1, 4, 16, 36 }) {
+            ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context * ictx = ggml_init(ip);
+            ggml_tensor * a      = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, k, 1, tok_case);
+            ggml_tensor * t_ref  = ggml_new_tensor_2d(ictx, GGML_TYPE_I32, n_u, tok_case);
+            ggml_tensor * t_big  = ggml_new_tensor_2d(ictx, GGML_TYPE_I32, n_u, tok_case);
+            ggml_backend_buffer_t ibuf = ggml_backend_alloc_ctx_tensors(ictx, gpu);
+            if (!ibuf) {
+                ggml_free(ictx);
+                large_ok = false;
+                break;
+            }
+            ggml_backend_tensor_set(a,     h_a.data(),     0, (size_t) k * tok_case * sizeof(float));
+            ggml_backend_tensor_set(t_ref, ids_ref.data(), 0, (size_t) n_u * tok_case * sizeof(int32_t));
+            ggml_backend_tensor_set(t_big, ids_big.data(), 0, (size_t) n_u * tok_case * sizeof(int32_t));
+
+            test_graph g_ref = make_graph(gpu, w_ref, a, t_ref);
+            test_graph g_big = make_graph(gpu, w_big, a, t_big);
+            large_ok &= g_ref.graph && g_big.graph;
+            if (large_ok) {
+                large_ok &= ggml_backend_graph_compute(gpu, g_ref.graph) == GGML_STATUS_SUCCESS;
+                large_ok &= ggml_backend_graph_compute(gpu, g_big.graph) == GGML_STATUS_SUCCESS;
+                std::vector<float> out_ref(ggml_nelements(g_ref.out)), out_big(ggml_nelements(g_big.out));
+                ggml_backend_tensor_get(g_ref.out, out_ref.data(), 0, out_ref.size() * sizeof(float));
+                ggml_backend_tensor_get(g_big.out, out_big.data(), 0, out_big.size() * sizeof(float));
+                float max_abs = 0.0f;
+                for (float v : out_ref) {
+                    large_ok &= std::isfinite(v);
+                    max_abs = std::max(max_abs, std::fabs(v));
+                }
+                large_ok &= max_abs > 1e-4f && memcmp(out_ref.data(), out_big.data(), out_ref.size() * sizeof(float)) == 0;
+            }
+            free_graph(g_big);
+            free_graph(g_ref);
+            ggml_backend_buffer_free(ibuf);
+            ggml_free(ictx);
+        }
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(wctx);
+        printf("smallcard-speed ids>4096 (ne[2]=%lld AIT3_U, 0-ULP): %s\n", (long long) n_big, large_ok ? "OK" : "FAIL");
+        ok &= large_ok;
+    }
+
+    // 3. Strided nb[2] (interleaved device view) vs compact nb[2] GPU mul_mat_id 0-ULP check on AIF25_V3
+    {
+        bool stride_ok = true;
+        constexpr int64_t k = 256, m = 128, n_exp = 16, n_tok = 4, n_u = 4;
+        const size_t slice = (size_t) ggml_row_size(GGML_TYPE_AIF25_V3, k) * (size_t) m;
+        const size_t stride = slice * 2;
+        ggml_init_params wparams = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * wctx = ggml_init(wparams);
+        ggml_tensor * w_cmp = ggml_new_tensor_3d(wctx, GGML_TYPE_AIF25_V3, k, m, n_exp);
+        ggml_tensor * w_raw = ggml_new_tensor_3d(wctx, GGML_TYPE_AIF25_V3, k, m * 2, n_exp);
+        ggml_tensor * w_str = ggml_view_3d(wctx, w_raw, k, m, n_exp, w_cmp->nb[1], stride, 0);
+        stride_ok &= w_str->type == GGML_TYPE_AIF25_V3 &&
+                (size_t) w_str->nb[2] == stride &&
+                (size_t) w_str->nb[3] == (size_t) n_exp * stride;
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, gpu);
+        if (!wbuf) {
+            ggml_free(wctx);
+            printf("smallcard-speed strided-nb2: FAIL (gpu alloc)\n");
+            return false;
+        }
+        std::vector<uint8_t> h_cmp(n_exp * slice), h_raw(n_exp * stride, 0xA5);
+        uint64_t st = 0xCAFEBABE12345678ULL;
+        auto next_u64 = [&]() {
+            st += 0x9E3779B97F4A7C15ULL;
+            uint64_t z = st;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        const size_t nblk = slice / AIF25_V3_SPAN256_BYTES;
+        for (int64_t e = 0; e < n_exp; ++e) {
+            uint8_t * dst = h_cmp.data() + (size_t) e * slice;
+            for (size_t b = 0; b < nblk; ++b) {
+                uint8_t * blk = dst + b * AIF25_V3_SPAN256_BYTES;
+                ggml_fp16_t * d = reinterpret_cast<ggml_fp16_t *>(blk);
+                for (int r = 0; r < 16; ++r) {
+                    d[r] = ggml_fp32_to_fp16(0.005f + 0.02f * (float) (next_u64() & 0xFFFFu) / 65535.0f);
+                }
+                uint64_t * p = reinterpret_cast<uint64_t *>(blk + AIF25_V3_SCALE_BYTES);
+                for (size_t i = 0; i < (AIF25_V3_SPAN256_BYTES - AIF25_V3_SCALE_BYTES) / sizeof(uint64_t); ++i) {
+                    p[i] = next_u64();
+                }
+            }
+            memcpy(h_raw.data() + (size_t) e * stride, dst, slice);
+        }
+        ggml_backend_tensor_set(w_cmp, h_cmp.data(), 0, h_cmp.size());
+        ggml_backend_tensor_set(w_raw, h_raw.data(), 0, h_raw.size());
+
+        std::vector<float> h_a((size_t) k * n_tok);
+        for (size_t i = 0; i < h_a.size(); ++i) {
+            h_a[i] = 0.2f * std::cos((float) i * 0.029f);
+        }
+        std::vector<int32_t> h_ids(n_u * n_tok);
+        for (int i = 0; i < (int) h_ids.size(); ++i) {
+            h_ids[i] = (i * 5 + 3) % (int) n_exp;
+        }
+        for (int tok_case : { 1, 4 }) {
+            ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context * ictx = ggml_init(ip);
+            ggml_tensor * a   = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, k, 1, tok_case);
+            ggml_tensor * ids = ggml_new_tensor_2d(ictx, GGML_TYPE_I32, n_u, tok_case);
+            ggml_backend_buffer_t ibuf = ggml_backend_alloc_ctx_tensors(ictx, gpu);
+            if (!ibuf) {
+                ggml_free(ictx);
+                stride_ok = false;
+                break;
+            }
+            ggml_backend_tensor_set(a,   h_a.data(),   0, (size_t) k * tok_case * sizeof(float));
+            ggml_backend_tensor_set(ids, h_ids.data(), 0, (size_t) n_u * tok_case * sizeof(int32_t));
+
+            test_graph g_cmp = make_graph(gpu, w_cmp, a, ids);
+            test_graph g_str = make_graph(gpu, w_str, a, ids);
+            stride_ok &= g_cmp.graph && g_str.graph;
+            if (stride_ok) {
+                stride_ok &= ggml_backend_graph_compute(gpu, g_cmp.graph) == GGML_STATUS_SUCCESS;
+                stride_ok &= ggml_backend_graph_compute(gpu, g_str.graph) == GGML_STATUS_SUCCESS;
+                std::vector<float> out_cmp(ggml_nelements(g_cmp.out)), out_str(ggml_nelements(g_str.out));
+                ggml_backend_tensor_get(g_cmp.out, out_cmp.data(), 0, out_cmp.size() * sizeof(float));
+                ggml_backend_tensor_get(g_str.out, out_str.data(), 0, out_str.size() * sizeof(float));
+                float max_abs = 0.0f;
+                for (float v : out_cmp) {
+                    stride_ok &= std::isfinite(v);
+                    max_abs = std::max(max_abs, std::fabs(v));
+                }
+                stride_ok &= max_abs > 1e-4f && memcmp(out_cmp.data(), out_str.data(), out_cmp.size() * sizeof(float)) == 0;
+            }
+            free_graph(g_str);
+            free_graph(g_cmp);
+            ggml_backend_buffer_free(ibuf);
+            ggml_free(ictx);
+        }
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(wctx);
+        printf("smallcard-speed strided-nb2 (AIF25_V3, 0-ULP): %s\n", stride_ok ? "OK" : "FAIL");
+        ok &= stride_ok;
+    }
+
+    (void) cpu;
+    return ok;
+}
 #endif
 
 int main(int argc, char ** argv) {
@@ -8855,6 +9160,12 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--host-pin-lifetime-only") == 0) {
         const bool ok = provider_is_cuda && test_host_pin_lifetime(provider_reg);
+        ggml_backend_free(gpu);
+        ggml_backend_free(cpu);
+        return !provider_is_cuda ? 77 : ok ? 0 : 1;
+    }
+    if (argc == 2 && strcmp(argv[1], "--smallcard-speed-only") == 0) {
+        const bool ok = provider_is_cuda && test_smallcard_speed(provider_reg, gpu, cpu);
         ggml_backend_free(gpu);
         ggml_backend_free(cpu);
         return !provider_is_cuda ? 77 : ok ? 0 : 1;
@@ -9437,6 +9748,11 @@ int main(int argc, char ** argv) {
     ok &= run_optional(provider_is_cuda, "cache-admission-policy", [&] {
         return run_admission_policy(gpu, cpu, capture);
     });
+#if defined(GGML_CUDA) && defined(__linux__)
+    ok &= run_optional(provider_is_cuda, "smallcard-speed", [&] {
+        return test_smallcard_speed(provider_reg, gpu, cpu);
+    });
+#endif
     ok &= run_optional(provider_is_cuda, "cache-expert-keep", [&] {
         return run_expert_keep(gpu, cpu, weights, graph, reference, fused_graph, fused_reference);
     });

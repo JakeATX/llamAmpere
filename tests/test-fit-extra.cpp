@@ -1,3 +1,7 @@
+#if defined(__GNUC__) && !defined(__clang__)
+// the replaced global operator new below returns malloc memory on purpose
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
 #include "fit.h"
 #include "arg.h"
 #include "common.h"
@@ -304,7 +308,7 @@ static void test_ngram_checkpoint_fit() {
     for (uint32_t explicit_size : {0u, 17u}) {
         params.max_ngrams_dynamic = explicit_size;
         common_fit_ngram_cache_load_limits(16 * GiB, true, params, 4);
-        expect(params.max_ngrams_dynamic == explicit_size && params.load_max_entries_dynamic == UINT64_MAX &&
+        expect(params.max_ngrams_dynamic == (decltype(params.max_ngrams_dynamic)) explicit_size && params.load_max_entries_dynamic == UINT64_MAX &&
                 params.load_max_continuations_dynamic == UINT64_MAX && params.max_entries_context == context_only,
                 "explicit dynamic sizes preserve their override without charging automatic slots for their copies");
     }
@@ -467,7 +471,7 @@ static void test_ngram_checkpoint_load_quotas() {
     expect(common_ngram_cache_sync_file(params.lookup_cache_dynamic, live, delta, 0, vocab, err, &from_disk, 0, 0) &&
             from_disk && live.empty() && delta.empty(), "zero-quota output stays reloadable at the next checkpoint");
     const std::pair<uint64_t, uint64_t> zero_quotas[] = {{0, UINT64_MAX}, {UINT64_MAX, 0}};
-    for (const auto limits : zero_quotas) {
+    for (const auto & limits : zero_quotas) {
         fs::remove(params.lookup_cache_dynamic);
         live = {{hot, {{1, 1}}}};
         delta = live;
@@ -691,7 +695,7 @@ static void test_ngram_live_successor_budget() {
                 "warm-cache credit saturates without unsigned wrap and preserves unlimited mode");
     }
     const std::pair<uint64_t, uint64_t> zero_quotas[] = {{0, UINT64_MAX}, {UINT64_MAX, 0}};
-    for (const auto caps : zero_quotas) {
+    for (const auto & caps : zero_quotas) {
         common_ngram_cache empty;
         common_ngram_cache_limits zero(empty, caps.first, caps.second);
         common_ngram_cache_update(empty, 1, 1, tokens, tokens.size(), false, 0, nullptr, &zero);
@@ -821,7 +825,7 @@ static void test_ngram_load_limits() {
     common_ngram_cache loaded;
     expect(common_ngram_cache_load_file(path, loaded, vocab, err, 2, 3) == COMMON_NGRAM_CACHE_LOAD_OK && loaded == source,
             "exact record and continuation quotas load all counts");
-    for (const auto limits : {std::pair<uint64_t, uint64_t>{0, 3}, {1, 3}, {2, 0}, {2, 2}}) {
+    for (const auto & limits : {std::pair<uint64_t, uint64_t>{0, 3}, {1, 3}, {2, 0}, {2, 2}}) {
         loaded = source;
         expect(common_ngram_cache_load_file(path, loaded, vocab, err, limits.first, limits.second) == COMMON_NGRAM_CACHE_LOAD_LIMIT,
                 "one-under and zero quotas refuse nonempty versioned input");
@@ -1141,6 +1145,26 @@ static void test_ram_fit() {
                 !llama_moe_arena::fits_ram_budget(MiB, available, true, false),
                 "unknown or low RAM disables automatic pinned expert storage");
     }
+    // launcher RAM-only fit (LLAMA_LAUNCHER_FIT_RAM=1): full-arena admission keeps a 5 GiB floor plus the reserve
+    expect(llama_moe_arena::fits_full_ram_budget(43 * GiB, 84 * GiB, 7 * GiB),
+            "launcher keeps a full arena on a RAM-rich host");
+    expect(!llama_moe_arena::fits_full_ram_budget(43 * GiB, 53 * GiB, 7 * GiB),
+            "launcher cannot spend the RAM floor or the future-growth reserve");
+    expect(llama_moe_arena::fits_full_ram_budget(43 * GiB, 55 * GiB, 7 * GiB) &&
+            !llama_moe_arena::fits_full_ram_budget(43 * GiB, 55 * GiB - 1, 7 * GiB),
+            "full-arena admission uses the exact byte boundary");
+    expect(!llama_moe_arena::fits_full_ram_budget(MiB, 0, 7 * GiB) &&
+            !llama_moe_arena::fits_full_ram_budget(MiB, 5 * GiB - 1, 7 * GiB) &&
+            !llama_moe_arena::fits_full_ram_budget(MiB, 12 * GiB, 7 * GiB),
+            "unknown or tight RAM cannot underflow full-arena admission");
+    expect(llama_moe_arena::fits_full_ram_budget(SIZE_MAX, UINT64_MAX, 7 * GiB) == (SIZE_MAX <= UINT64_MAX - 12 * GiB),
+            "extreme arena sizes cannot wrap into the full-arena budget");
+    expect(llama_moe_arena::fits_full_ram_budget(MiB, UINT64_MAX, UINT64_MAX - 5 * GiB - MiB) &&
+            !llama_moe_arena::fits_full_ram_budget(MiB, UINT64_MAX, UINT64_MAX - 5 * GiB - MiB + 1),
+            "extreme headroom honors the exact byte boundary");
+    expect(!llama_moe_arena::fits_full_ram_budget(MiB, UINT64_MAX, UINT64_MAX) &&
+            !llama_moe_arena::fits_full_ram_budget(43 * GiB, 55 * GiB, 8 * GiB),
+            "larger headroom is honored without overflow");
     // RAMSAFE (opt-in): pinning headroom scales with host RAM, 8..16 GiB; unknown RAM keeps the 7 GiB
     expect(llama_moe_arena::ram_headroom_for(0) == 7 * GiB && llama_moe_arena::ram_headroom_for(16 * GiB) == 8 * GiB &&
             llama_moe_arena::ram_headroom_for(48 * GiB) == 8 * GiB && llama_moe_arena::ram_headroom_for(60 * GiB) == 10 * GiB &&
@@ -1533,7 +1557,25 @@ static void test_vram_layer_step() {
     }
 }
 
+// FIT-SCRATCH: LLAMA_FIT_COUNT_SCRATCH value parsing (off values add nothing)
+static void test_fit_scratch_bytes() {
+    const size_t MiB = 1024*1024;
+    expect(common_fit_scratch_bytes(nullptr, 70*MiB) == 0, "scratch: unset is off");
+    expect(common_fit_scratch_bytes("", 70*MiB) == 0, "scratch: empty is off");
+    expect(common_fit_scratch_bytes("0", 70*MiB) == 0, "scratch: 0 is off");
+    expect(common_fit_scratch_bytes("-5", 70*MiB) == 0, "scratch: negative is off");
+    expect(common_fit_scratch_bytes("147x", 70*MiB) == 0, "scratch: trailing text is off");
+    expect(common_fit_scratch_bytes("on", 70*MiB) == 0, "scratch: a word other than auto is off");
+    expect(common_fit_scratch_bytes("5000", 70*MiB) == 0, "scratch: above 4096 MiB is off");
+    expect(common_fit_scratch_bytes("auto", 70*MiB) == 70*MiB, "scratch: auto is one compute buffer");
+    expect(common_fit_scratch_bytes("auto", 0) == 0, "scratch: auto without a compute buffer adds nothing");
+    expect(common_fit_scratch_bytes("147", 70*MiB) == 147*MiB, "scratch: whole MiB");
+    const size_t frac = common_fit_scratch_bytes("146.68", 0);
+    expect(frac > 146*MiB && frac <= 147*MiB, "scratch: fractional MiB rounds up inside the next MiB");
+}
+
 int main() {
+    test_fit_scratch_bytes();
     test_vram_layer_step();
     test_vram_fit_floor();
     test_ngram_ram_load_fit();

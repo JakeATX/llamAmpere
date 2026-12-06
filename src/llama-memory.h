@@ -3,6 +3,7 @@
 #include "llama-graph.h"
 #include "llama.h"
 
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -17,6 +18,13 @@ class llama_io_write_i;
 class llama_io_read_i;
 
 class llama_kv_cache;
+
+// GGML_TS_DRAFT_ONE_CARD=<dev index> (default off): set and non-empty = the single-card drafter paths may engage.
+// Every L3-only path (shared KV mirror, Meta backend skip, fit matching) checks this so flag-off runs are unchanged.
+static inline bool llama_ts_draft_one_card_env() {
+    const char * e = std::getenv("GGML_TS_DRAFT_ONE_CARD");
+    return e != nullptr && e[0] != '\0';
+}
 
 // A sub-cache eligible for the shared CUDA phase-arena streaming runtime
 // (block KV streaming - see llama-context.cpp's kv_stream_switch_phase and
@@ -58,9 +66,18 @@ struct llama_sj_kvarn_config {
     // sink/ring stream), so one sequence can use nearly the whole budget; false: a full-length pool per sequence
     bool shared_pool = false;
     std::string transform;    // EXPERIMENTAL WUSH-KV transform file (empty = Hadamard)
+    // MTP draft cache: the driver skips the image tokens, so its rows can jump ahead of the last cell (find_slot, state)
+    bool draft = false;
+    // (draft stays right after transform: the context fills this struct positionally; ring_ubatch is set by name)
+    uint32_t ring_ubatch = 0; // fork (UBLOAN): 0 = n_ubatch; else the ring/window rows at boot (llama-kv-ubloan.cpp)
+    bool     elastic_mu_owner = false; // fork (ELASTICMEM): target LLAMA_CONTEXT_TYPE_DEFAULT with n_parallel > 1
 
     bool enabled() const { return bits_k > 0 && bits_v > 0; }
 };
+
+// fork (UBLOAN, llama-kv-ubloan.cpp): the base cache and the iswa window shrink to ring_ubatch rows together
+bool llama_ubloan_kv_ok(const llama_sj_kvarn_config & c, uint32_t n_stream);
+
 
 struct llama_memory_params {
     // kv cache
@@ -84,6 +101,9 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    // optional single-device override for KV cache allocation (GGML_TS_DRAFT_ONE_CARD)
+    ggml_backend_dev_t dev_override = nullptr;
 };
 
 // the tensor contexts and backend buffers of a memory instance
@@ -145,6 +165,10 @@ struct llama_memory_context_i {
     // return false on failure
     virtual bool apply() = 0;
 
+    // fork: false when apply() of an update context ran no graph and did not reset the scheduler (stream copies only);
+    // read after apply(). Only used under LLAMA_MEMCP_NORESERVE=1.
+    virtual bool update_needs_reserve() const { return true; }
+
     // get the current ubatch
     virtual const llama_ubatch & get_ubatch() const = 0;
 
@@ -179,6 +203,9 @@ struct llama_memory_context_i {
     virtual bool b1_seek(size_t i) { GGML_UNUSED(i); return false; }
     // the token count of every ubatch of this context, readable before any apply(); empty when unknown
     virtual std::vector<uint32_t> b1_ubatch_sizes() const { return {}; }
+
+    // TREE1SEQ (N5): true when ubatch carries a live single-sequence tree mask
+    virtual bool tree1seq_live(const llama_ubatch * ubatch) const { GGML_UNUSED(ubatch); return false; }
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;
@@ -259,6 +286,13 @@ struct llama_memory_i {
     virtual bool has_kv_stream_targets() const { return false; }
 
     virtual std::vector<llama_kv_stream_target> get_kv_stream_targets() const { return {}; }
+
+    // single-card drafter over a Meta-split target (GGML_TS_DRAFT_ONE_CARD): sync mirrored shared KV rows
+    virtual bool sync_shared_mirrors(llama_context * ctx_other) { GGML_UNUSED(ctx_other); return false; }
+    virtual size_t shared_mirror_bytes() const { return 0; }
+    // true only when every shared KV layer this memory reads from a Meta-split target was mirrored (or aliased)
+    // onto its own device; false (the safe default for other memory types) keeps the target's Meta backend
+    virtual bool shared_meta_all_mirrored() const { return false; }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

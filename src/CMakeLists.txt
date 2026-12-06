@@ -13,15 +13,18 @@ set(LLAMA_CORE_SOURCES
     llama-adapter.cpp
     llama-arch.cpp
     llama-batch.cpp
+    llama-verify-ragged.cpp
     llama-chat.cpp
     llama-context.cpp
     llama-host-pipe.cpp
+    llama-verify-prestage.cpp
     llama-split-overlap.cpp
     llama-peer-experts.cpp
     llama-d1.cpp
     llama-cparams.cpp
     llama-grammar.cpp
     llama-graph.cpp
+    llama-hotword.cpp
     llama-lsa.cpp
     llama-inklsa.cpp
     llama-hparams.cpp
@@ -29,8 +32,13 @@ set(LLAMA_CORE_SOURCES
     llama-io.cpp
     llama-kv-cache.cpp
     llama-kv-elastic.cpp
+    llama-vram-ledger.cpp
     llama-kv-swa-grow.cpp
+    llama-kv-dwin.cpp
+    llama-context-dloan.cpp
+    llama-kv-ubloan.cpp
     llama-kv-cache-iswa.cpp
+    llama-kv-cache-swacheck.cpp
     llama-kv-cache-dsa.cpp
     llama-kv-cache-dsa-iswa.cpp
     llama-kv-cache-msa.cpp
@@ -48,6 +56,7 @@ set(LLAMA_CORE_SOURCES
     llama-ink-host.cpp
     llama-moe-arena.cpp
     llama-moe-nvme.cpp
+    llama-moe-nvme-stripe.cpp
     llama-moe-nvme-setup.cpp
     llama-b1.cpp
     llama-ple-cache.cpp
@@ -61,6 +70,8 @@ set(LLAMA_CORE_SOURCES
     llama-model-saver.cpp
     llama-model.cpp
     llama-mtp-vocab-builtin.cpp
+    llama-spec-leaf.cpp
+    llama-spec-leaf.h
     llama-quant.cpp
     llama-sampler.cpp
     llama-vocab.cpp

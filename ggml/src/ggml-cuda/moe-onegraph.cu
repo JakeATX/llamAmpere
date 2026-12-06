@@ -1,10 +1,12 @@
 // fork (ONEGRAPH, backlog #101): GPU-anchored MoE expert-cache lookup. See ggml/include/ggml-moe-onegraph.h.
 #include "moe-onegraph.cuh"
+#include "ggml-backend-impl.h"
 #include "ggml-moe-onegraph.h"
 
 #include <cstring>
+#include <map>
 #include <mutex>
-#include <set>
+#include <utility>
 
 static __device__ __forceinline__ unsigned long long og_ld_volatile_u64(const unsigned long long * p) {
     unsigned long long v;
@@ -26,7 +28,7 @@ static __device__ __forceinline__ unsigned long long og_now_ns() {
 
 // kernel 1: one block of GGML_MOE_OG_MAX_IDS threads
 static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_ids, int n_used, const int32_t * map_row,
-        int n_expert, int n_slots, unsigned long long * ctrl, ggml_moe_og_ring * ring, int layer,
+        int row, int n_expert, int n_slots, unsigned long long * ctrl, ggml_moe_og_ring * ring, int layer,
         int32_t * __restrict__ out, unsigned long long timeout_ns) {
     __shared__ unsigned long long s_seq;
     const int t = threadIdx.x;
@@ -43,10 +45,12 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
         ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
         *(volatile unsigned long long *) &rec->seq = 0;   // seqlock: a reader that sees 0 or a new value retries
         __threadfence_system();
-        rec->layer  = layer;
-        rec->n_ids  = n_ids;
-        rec->n_used = n_used;
-        rec->need   = miss ? 1 : 0;
+        rec->layer   = layer;
+        rec->n_ids   = n_ids;
+        rec->n_used  = n_used;
+        rec->need    = miss ? 1 : 0;
+        rec->row     = row;
+        rec->n_slots = n_slots;
     }
     __syncthreads();
     const unsigned long long seq = s_seq;
@@ -125,9 +129,27 @@ static __global__ void k_moe_og_apply(const int32_t * __restrict__ ids, int n_id
         char       * dst = (char *) (uintptr_t) s_copy[3*c + 1];
         const size_t bytes = (size_t) s_copy[3*c + 2];
         if ((((uintptr_t) src | (uintptr_t) dst | bytes) & 15) == 0) {
-            const int4 * s4 = (const int4 *) src;
-            int4       * d4 = (int4 *) dst;
-            for (size_t i = i0; i < bytes/16; i += step) {
+            const int4 * __restrict__ s4 = (const int4 *) src;
+            int4       * __restrict__ d4 = (int4 *) dst;
+            const size_t n16 = bytes >> 4;
+            size_t i = i0;
+            for (; n16 > 3 * step && i < n16 - 3 * step; i += 4 * step) {
+                const int4 v0 = s4[i];
+                const int4 v1 = s4[i + step];
+                const int4 v2 = s4[i + 2 * step];
+                const int4 v3 = s4[i + 3 * step];
+                d4[i]            = v0;
+                d4[i + step]     = v1;
+                d4[i + 2 * step] = v2;
+                d4[i + 3 * step] = v3;
+            }
+            for (; n16 > step && i < n16 - step; i += 2 * step) {
+                const int4 v0 = s4[i];
+                const int4 v1 = s4[i + step];
+                d4[i]        = v0;
+                d4[i + step] = v1;
+            }
+            for (; i < n16; i += step) {
                 d4[i] = s4[i];
             }
         } else {
@@ -189,26 +211,52 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const unsigned long long timeout_ns = (unsigned long long) (timeout_ms > 0 ? timeout_ms : 10000) * 1000000ULL;
 
     int32_t * map_base = (int32_t *) map->data;
-    k_moe_og_publish<<<1, GGML_MOE_OG_MAX_IDS, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, n_used, map_row, n_expert,
+    k_moe_og_publish<<<1, GGML_MOE_OG_MAX_IDS, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, n_used, map_row, row, n_expert,
         n_slots, (unsigned long long *) ctrl->data, ring, layer, (int32_t *) dst->data, timeout_ns);
     CUDA_CHECK(cudaGetLastError());
-    k_moe_og_apply<<<64, 256, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, map_base, row, n_expert, n_slots,
+    k_moe_og_apply<<<64, 128, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, map_base, row, n_expert, n_slots,
         (const unsigned long long *) ctrl->data, ring, (int32_t *) dst->data);
     CUDA_CHECK(cudaGetLastError());
 }
 
 static std::mutex og_pin_mutex;
-static std::set<void *> og_pinned; // ranges registered here (others were device-accessible already)
+static std::map<void *, std::pair<size_t, int>> og_pinned; // ranges registered here (others were device-accessible already)
 
-bool ggml_backend_cuda_moe_og_pin(void * ptr, size_t size) {
-    int dev = 0, ro = 0, same = 0;
-    CUDA_CHECK(cudaGetDevice(&dev));
+bool ggml_backend_cuda_moe_og_pin(ggml_backend_t backend, void * ptr, size_t size) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !ptr || size == 0) {
+        return false;
+    }
+    const int dev = static_cast<ggml_backend_cuda_context *>(backend->context)->device;
+    int prev_dev = dev;
+    const bool restore_dev = cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev;
+    if (!restore_dev) {
+        (void) cudaGetLastError();
+    }
+    struct dev_guard {
+        int dev;
+        bool restore;
+        ~dev_guard() { if (restore) { ggml_cuda_set_device(dev); } }
+    } guard { prev_dev, restore_dev };
+    ggml_cuda_set_device(dev);
+    std::lock_guard<std::mutex> lock(og_pin_mutex);
+    auto it = og_pinned.upper_bound(ptr);
+    if (it != og_pinned.begin()) {
+        --it;
+        const size_t off = (uintptr_t) ptr - (uintptr_t) it->first;
+        if (off <= it->second.first && size <= it->second.first - off) {
+            it->second.second++;
+            return true;
+        }
+    }
     // already device-accessible at the same address (pinned host buffers)
-    cudaPointerAttributes attr = {};
-    if (cudaPointerGetAttributes(&attr, ptr) == cudaSuccess && attr.type == cudaMemoryTypeHost && attr.devicePointer == ptr) {
+    cudaPointerAttributes a0 = {}, a1 = {};
+    void * end_ptr = (char *) ptr + size - 1;
+    if (cudaPointerGetAttributes(&a0, ptr) == cudaSuccess && a0.type == cudaMemoryTypeHost && a0.devicePointer == ptr &&
+            cudaPointerGetAttributes(&a1, end_ptr) == cudaSuccess && a1.type == cudaMemoryTypeHost && a1.devicePointer == end_ptr) {
         return true;
     }
     (void) cudaGetLastError();
+    int ro = 0, same = 0;
     if (cudaDeviceGetAttribute(&same, cudaDevAttrCanUseHostPointerForRegisteredMem, dev) != cudaSuccess || !same) {
         (void) cudaGetLastError();
         GGML_LOG_WARN("%s: the device cannot use host pointers of registered memory\n", __func__);
@@ -234,17 +282,24 @@ bool ggml_backend_cuda_moe_og_pin(void * ptr, size_t size) {
         GGML_LOG_WARN("%s: registered memory is not at the same device address\n", __func__);
         return false;
     }
-    std::lock_guard<std::mutex> lock(og_pin_mutex);
-    og_pinned.insert(ptr);
+    og_pinned[ptr] = { size, 1 };
     return true;
 }
 
 void ggml_backend_cuda_moe_og_unpin(void * ptr) {
-    {
-        std::lock_guard<std::mutex> lock(og_pin_mutex);
-        if (og_pinned.erase(ptr) == 0) {
-            return;
-        }
+    std::lock_guard<std::mutex> lock(og_pin_mutex);
+    auto it = og_pinned.upper_bound(ptr);
+    if (it == og_pinned.begin()) {
+        return;
     }
-    ggml_cuda_host_unregister(ptr);
+    --it;
+    if ((uintptr_t) ptr - (uintptr_t) it->first >= it->second.first) {
+        return;
+    }
+    if (--it->second.second > 0) {
+        return;
+    }
+    void * base = it->first;
+    og_pinned.erase(it);
+    ggml_cuda_host_unregister(base);
 }

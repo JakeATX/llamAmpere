@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "l2-hints.cuh"
 #include "convert.cuh"
 #include "vecdotq.cuh"
 #include "turbo-quant.cuh"
@@ -1909,7 +1910,8 @@ static __global__ void flash_attn_combine_results(
         const float2 * __restrict__ VKQ_meta,
         float * __restrict__ dst,
         const int parallel_blocks,
-        float * __restrict__ lse = nullptr) { // [TRW-LSE] [H, T, S] row log-sum-exp, same row order as the fixup
+        float * __restrict__ lse = nullptr,  // [TRW-LSE] [H, T, S] row log-sum-exp, same row order as the fixup
+        const bool l2_discard = false) {
     // Dimension 0: threadIdx.x
     // Dimension 1: blockIdx.x
     // Dimension 2: blockIdx.y
@@ -1939,14 +1941,16 @@ static __global__ void flash_attn_combine_results(
 
     __syncthreads();
 
-    float kqmax = meta[0].x;
-    for (int l = 1; l < parallel_blocks; ++l) {
-        kqmax = max(kqmax, meta[l].x);
-    }
+    float kqmax;
     if constexpr (bounded) { // [FA-BMERGE] the max over the blocks that saw a key (an empty block's max is a sentinel)
         kqmax = -INFINITY;
         for (int l = 0; l < parallel_blocks; ++l) {
             kqmax = meta[l].y == 0.0f ? kqmax : max(kqmax, meta[l].x);
+        }
+    } else {
+        kqmax = meta[0].x;
+        for (int l = 1; l < parallel_blocks; ++l) {
+            kqmax = max(kqmax, meta[l].x);
         }
     }
 
@@ -1964,13 +1968,18 @@ static __global__ void flash_attn_combine_results(
         VKQ_denominator += KQ_max_scale * meta[l].y;
     }
 
+    if (l2_discard) { // [L2HINT] GGML_CUDA_L2_HINTS & 1: every read of this row's parts and meta is done; drop them from L2
+        __syncthreads();
+        ggml_cuda_l2_discard_range(VKQ_parts, (int64_t) parallel_blocks*D*sizeof(float), tid, D);
+        ggml_cuda_l2_discard_range(VKQ_meta, (int64_t) parallel_blocks*sizeof(float2), tid, D);
+    }
     if (lse != nullptr && tid == 0) { // rotation-invariant (orthonormal), as the uniform fixup
         lse[j_dst_unrolled] = VKQ_denominator > 0.0f ? kqmax + logf(VKQ_denominator) : -INFINITY;
     }
 
     if constexpr (bounded) {
-        if (!(VKQ_denominator > 0.0f)) {
-            VKQ_numerator   = 0.0f; // [FA-BMERGE] no visible key: output 0 (after the LSE, which stays -inf)
+        if (VKQ_denominator == 0.0f) {
+            VKQ_numerator   = 0.0f; // [FA-BMERGE] no visible key: output 0 (after the LSE, which stays -inf; preserve NaN)
             VKQ_denominator = 1.0f;
         }
     }
@@ -1992,8 +2001,16 @@ inline thread_local const int * ggml_cuda_fattn_sj_live_tiles = nullptr;
 #ifndef GGML_CUDA_FA_BMERGE_HELPER
 #define GGML_CUDA_FA_BMERGE_HELPER
 // [FA-BMERGE] GGML_CUDA_FA_BOUNDED_MERGE=1 (default off): the parallel-block combine takes its bounded build
-static inline bool ggml_cuda_fa_bounded_merge() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_FA_BOUNDED_MERGE"); return e && atoi(e) != 0; }();
+inline bool ggml_cuda_fa_bounded_merge_init() {
+    const char * e = getenv("GGML_CUDA_FA_BOUNDED_MERGE");
+    const bool v = e && atoi(e) != 0;
+    if (v) {
+        GGML_LOG_INFO("GGML_CUDA_FA_BOUNDED_MERGE=1: bounded parallel-block FA combine engaged\n");
+    }
+    return v;
+}
+inline bool ggml_cuda_fa_bounded_merge() {
+    static const bool on = ggml_cuda_fa_bounded_merge_init();
     return on;
 }
 #endif
@@ -2441,10 +2458,13 @@ void launch_fattn(
                 combine = bmerge ? flash_attn_combine_results<DV, true, true> : flash_attn_combine_results<DV, true>;
             }
         }
+        if (ggml_cuda_l2_discard_on()) {
+            ggml_cuda_l2_count(GGML_CUDA_L2S_FA_COMBINE_SJ, Q->ne[1]);
+        }
         combine
             <<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>
             (dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks,
-             combine_lse ? (float *) ggml_flash_attn_ext_get_lse(KQV)->data : nullptr);
+             combine_lse ? (float *) ggml_flash_attn_ext_get_lse(KQV)->data : nullptr, ggml_cuda_l2_discard_on());
     }
     CUDA_CHECK(cudaGetLastError());
 }

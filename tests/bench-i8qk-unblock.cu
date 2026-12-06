@@ -382,6 +382,16 @@ static bool run_case(
     return ok;
 }
 
+static void set_env_default(const char * name, const char * val) {
+#ifdef _WIN32
+    if (std::getenv(name) == nullptr) {
+        _putenv_s(name, val);
+    }
+#else
+    setenv(name, val, 0);
+#endif
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -406,9 +416,9 @@ int main(int argc, char ** argv) {
     }
 
     // Default ON inside this comparison binary unless caller explicitly set =0
-    setenv("GGML_CUDA_FA_I8QK",     "1", 0);
-    setenv("GGML_CUDA_FA_I8QK_F16", "1", 0);
-    setenv("GGML_CUDA_FA_I8QK_EXT", "1", 0);
+    set_env_default("GGML_CUDA_FA_I8QK",     "1");
+    set_env_default("GGML_CUDA_FA_I8QK_F16", "1");
+    set_env_default("GGML_CUDA_FA_I8QK_EXT", "1");
 
     if (!ggml_cuda_fattn_i8qk_f16_enabled() || !ggml_cuda_fattn_i8qk_ext_enabled()) {
         std::fprintf(stderr, "WARNING: GGML_CUDA_FA_I8QK_F16=%d GGML_CUDA_FA_I8QK_EXT=%d\n",

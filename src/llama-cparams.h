@@ -13,8 +13,12 @@ struct llama_cparams {
     uint32_t n_batch;
     uint32_t n_ubatch;
     uint32_t n_seq_max;
+    uint32_t n_parallel;      // fork (ELASTICMEM): parallel slot count (0 -> n_seq_max)
+    uint32_t fit_margin_free_mib = 0; // remaining single-GPU free margin from common_fit_params (0 = unset)
+    int32_t  dspine_pipe_mode = -1;   // per-context LLAMA_DSPINE_PIPE override (-1 = read env, 0..2 = explicit)
     uint32_t n_rs_seq;        // number of recurrent-state snapshots per seq for rollback
     bool     gdn_replay;      // DRC: ingredient-replay rollback instead of full K-snapshots (opt-in)
+    bool     rs_replay;       // roll back by replaying kept tokens instead of keeping n_rs_seq snapshots
     uint32_t n_outputs_max;   // max outputs supported by the context
     uint32_t n_outputs_max_per_seq;
     int32_t  n_threads;       // number of threads to use for generation
@@ -50,6 +54,7 @@ struct llama_cparams {
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
     bool mtp_chain;               // DECODER_MTP: chain rows in-graph from the first row's inputs
+    bool mtp_chain_merge;         // [V08-M] LLAMA_MTP_CHAIN_MERGE=1: catch-up rows and the first chain row share one block
     int32_t mtp_chain_top_k;      // [#69] 0: the chain drafts by argmax; > 0: it samples over this many candidates
     bool causal_attn;
     bool offload_kqv;
@@ -71,8 +76,10 @@ struct llama_cparams {
     bool no_perf;
     bool op_offload;
     bool kv_unified;
+    bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
+    bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
 
     bool kq_mask_packed = false; // fork: opt-in binary attention masks
     uint32_t kv_stream_arena_mib;
@@ -87,6 +94,8 @@ struct llama_cparams {
     // MTP draft context attention window (0 = full attention) and sink positions
     uint32_t draft_attn_window = 0;
     uint32_t draft_attn_sink   = 0;
+    // fork (WIN0LOAN): the window may grow at runtime up to this (0 = fixed window; UINT32_MAX = whole context)
+    uint32_t draft_attn_window_max = 0;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
@@ -104,6 +113,9 @@ struct llama_cparams {
     // HOSTOVL LLAMA_DSPARK_EMBD_DEV=1: a device copy of ctx_other's token embeddings for a DFlash/DSpark draft graph
     // (its lookup then runs on the card instead of a CPU split); nullptr = use the target's tensor
     struct ggml_tensor * tok_embd_dev = nullptr;
+
+    // Mirrored copy of ctx_other's Meta-split output head for DFlash/DSpine drafters under -sm tensor.
+    struct ggml_tensor * output_dev = nullptr;
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;

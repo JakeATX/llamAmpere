@@ -52,6 +52,14 @@ inline __m256i signs_from_indices(uint32_t w) {
 
 inline uint32_t load32(const void * p) { uint32_t v; memcpy(&v, p, sizeof(v)); return v; }
 
+inline float f16_to_f32(uint16_t h) {
+#ifdef _MSC_VER
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h)));
+#else
+    return _cvtsh_ss(h);
+#endif
+}
+
 // sum of the 8 float lanes in ggml's order (ggml-cpu hsum_float_8)
 inline float lane_sum(__m256 v) {
     __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
@@ -199,7 +207,7 @@ inline void block_step(const typename Fm::blk * const (&wb)[R], const block_q8_K
         }
     }
     for (int k = 0; k < R; ++k) {
-        const float dw = _cvtsh_ss(wb[k]->d);
+        const float dw = f16_to_f32(wb[k]->d);
         for (int t = 0; t < NT; ++t) {
             facc[k][t] = _mm256_fmadd_ps(_mm256_set1_ps(dw * y[t][i].d), _mm256_cvtepi32_ps(isum[k][t]), facc[k][t]);
         }

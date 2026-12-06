@@ -18,13 +18,13 @@ struct metrics { double kl10, ear10, ear; std::vector<int> top; };
 
 // p, q: probabilities over the same vocabulary (need not sum to 1 for q: the scorer works from log-probs).
 static metrics score(const std::vector<double> & p, const std::vector<double> & q) {
-    kld_topk::top_k top;
+    kld_topk::top_k top{};
     double ear = 0.0;
     for (size_t i = 0; i < p.size(); ++i) {
         top.push((int) i, (float) std::log(p[i]));
         ear += kld_topk::accept((float) std::log(p[i]), (float) std::log(q[i]));
     }
-    float lq[kld_topk::K];
+    float lq[kld_topk::K] = {};
     for (int k = 0; k < top.n; ++k) {
         lq[k] = (float) std::log(q[top.id[k]]);
     }
@@ -97,6 +97,21 @@ int main() {
         const metrics m = score(p, q);
         expect("far: EAR (= 10 x 1e-9 + 10 x 1e-4)", m.ear, 10*1e-9 + 10*1e-4, 1e-8);
         expect("far: EAR@10 (q uniform after renorm)", m.ear10, 1.0, 1e-6);
+    }
+    // 7. AGREE@10: same top 10 in another order = 1; q's top 10 shares 6 of p's = 0.6; fewer than K tokens counts over K
+    {
+        kld_topk::top_k a, b, c, d;
+        for (int i = 0; i < 30; ++i) {
+            a.push(i, (float) -i);            // top 10 = 0..9
+            b.push(i, (float) (i < 10 ? i : -100 - i)); // top 10 = 0..9, reversed order
+            c.push(i, (float) (i < 6 || (i >= 20 && i < 24) ? 0 : -i)); // 0..5 and 20..23
+        }
+        for (int i = 0; i < 5; ++i) {
+            d.push(i, (float) -i);
+        }
+        expect("agree: same set, other order", kld_topk::agree(a, b), 1.0);
+        expect("agree: 6 of 10 shared", kld_topk::agree(a, c), 0.6);
+        expect("agree: 5-token list vs top 10", kld_topk::agree(d, a), 0.5);
     }
     std::printf("%s\n", g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;

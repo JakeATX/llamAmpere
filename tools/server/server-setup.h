@@ -18,14 +18,16 @@
 
 static size_t server_setup_host_experts(const llama_model & model) {
     size_t bytes = 0;
+    std::set<const void *> seen;
     for (const auto & entry : model.tensors_by_name) {
         const auto * t = entry.second;
         if (entry.first.find("_exps") == std::string::npos && entry.first.find("_chexps") == std::string::npos) {
             continue;
         }
         const auto * base = t->view_src ? t->view_src : t;
-        if (base->buffer && ggml_backend_buffer_is_host(base->buffer)) {
-            bytes += ggml_nbytes(t);
+        if (base->data && base->buffer && ggml_backend_buffer_is_host(base->buffer) && seen.insert(base->data).second) {
+            // fork: the expert arena interleaves projections, so a tensor's stride spans other experts' weights.
+            bytes += ggml_row_size(base->type, base->ne[0]) * ggml_nrows(base);
         }
     }
     return bytes;
@@ -43,7 +45,7 @@ static const char * server_setup_draft_device(const llama_context * ctx) {
         gpu |= on_gpu;
         cpu |= !on_gpu;
         const auto & layer = model.layers[i];
-        for (const auto * t : {layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps}) {
+        for (const auto * t : {layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps, layer.ffn_gate_up_exps}) {
             cpu |= t && t->buffer && ggml_backend_buffer_is_host(t->buffer);
         }
     }
@@ -72,10 +74,21 @@ static void server_setup_report(const common_params & params, llama_context * ct
         }
     };
     size_t cache_bytes = 0;
-    const int cache_status = ggml_backend_sched_moe_cache_status(ctx->get_sched(), &cache_bytes);
-    const bool cache_on = cache_status == 1 && cache_bytes > 0;
-    if (cache_status < 0) {
+    int cache_status = ggml_backend_sched_moe_cache_status(ctx->get_sched(), &cache_bytes);
+    // fork (REL0806 item 7): the context cache allocates its GPU banks at setup, independent of the scheduler's cache.
+    const size_t ctx_alloc_bytes = ctx->moe_cache_allocated_bytes();
+    const size_t legacy_cache_bytes = ctx->moe_cache_bytes();
+    cache_bytes += ctx_alloc_bytes;
+    const size_t effective_cache_bytes = std::max(cache_bytes, legacy_cache_bytes);
+    const bool cache_on = (cache_status == 1 && cache_bytes > 0) || ctx_alloc_bytes > 0 || legacy_cache_bytes > 0;
+    if (cache_on) {
+        cache_status = 1;
+    }
+    if (cache_status < 0 && legacy_cache_bytes == 0) {
         warn("expert cache status is unavailable from this backend");
+    } else if (!cache_on && params.moe_cache.mode == COMMON_MOE_CACHE_MODE_OFF) {
+        // fork (REL0806 item 7): the fit turned the cache off (e.g. partial expert placement), so no pool is expected
+        SRV_INF("%s", "[FNGUARD] expert cache off (set by the fit or --moe-cache off)\n");
     } else if (!cache_on) {
         warn("expert cache has no allocated GPU pool; use --moe-cache on and enable warmup (auto may allocate nothing)");
     }
@@ -185,7 +198,8 @@ static void server_setup_report(const common_params & params, llama_context * ct
     }
     const int b1 = ctx->b1_status();
     SRV_INF("[FNGUARD] effective setup: guarded=%d cache=%s cache_MiB=%.2f cache_status=%d B1=%s passes_min=%u passes_basis=slot-context B1_groups=runtime threads=%d/%d draft_threads=%d/%d physical_cores=%d batch=%u ubatch=%u context=%u draft=%s KV=%s draft_KV=%s warnings=%d experts=%s\n",
-            guarded, cache_status < 0 ? "unknown" : cache_on ? "on" : "off", cache_bytes / 1048576.0, cache_status,
+            guarded, cache_status < 0 && legacy_cache_bytes == 0 ? "unknown" : cache_on ? "on" : "off",
+            effective_cache_bytes / 1048576.0, legacy_cache_bytes > 0 && cache_status <= 0 ? 1 : cache_status,
             b1 < 0 ? "pending" : b1 ? "on" : "off", passes, llama_n_threads(ctx), llama_n_threads_batch(ctx), draft ? llama_n_threads(draft) : 0, draft ? llama_n_threads_batch(draft) : 0, cores,
             batch, ubatch, context, draft_device, server_setup_kv(ctx).c_str(), server_setup_kv(draft).c_str(), warnings,
             llama_model_moe_arena_size(&model) ? "pinned" : model.moe_unpinned_bytes ? "file-pages" : "n/a");

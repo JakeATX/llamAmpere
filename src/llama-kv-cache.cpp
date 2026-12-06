@@ -1,8 +1,11 @@
 #include "llama-kv-cache.h"
+#include "llama-memory-hybrid.h"
 #include "llama-split-buft.h"
 #include "llama-inklsa.h"
 #include "llama-kq-mask-pack.h"
 #include "llama-kv-stream-plan.h"
+#include "ggml-tree1seq.h"
+#include "llama-kv-dryrun.h"
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -19,6 +22,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <string>
 #include <stdexcept>
 #include <unordered_map>
 #include <memory>
@@ -37,7 +41,10 @@ struct kv_host_us {
         on = en && n >= 256; split = find = cp = apply = restore = ctor = 0; t = std::chrono::steady_clock::now();
     }
     void add(double & acc) {
-        if (!on) return; auto n = std::chrono::steady_clock::now();
+        if (!on) {
+            return;
+        }
+        auto n = std::chrono::steady_clock::now();
         acc += std::chrono::duration<double, std::milli>(n - t).count(); t = n;
     }
 };
@@ -149,6 +156,26 @@ static bool llama_sj_kvarn_fused_rot_switch() {
     return e != nullptr ? atoi(e) != 0 : GGML_SJKVARN_FUSED_ROT != 0;
 }
 
+// INKKV candidate A (opt-in, LLAMA_INKKV_KUNROT=1): K is stored un-rotated (V stays rotated) on a q8_0/f16 staging ring.
+// The 4-bit body then quantizes K in its native per-channel basis (CPU attribution: body attention MSE -29%).
+bool llama_inkkv_kunrot_switch() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_INKKV_KUNROT");
+        return e != nullptr && *e != '\0' && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// LLAMA_INKKV_KUNROT=2: candidate A on the production TQ6 ring. K goes through ggml_set_rows_tq6_rotated with no
+// WHT, so the TQ6 codebook codes raw K (the ring and seal decode it back un-rotated, no kernel change). Fused or unfused.
+bool llama_inkkv_kunrot_tq6_ring() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_INKKV_KUNROT");
+        return e != nullptr && atoi(e) == 2;
+    }();
+    return on;
+}
+
 //
 // llama_kv_cache
 //
@@ -254,13 +281,14 @@ llama_kv_cache::llama_kv_cache(
                      size_t kv_stream_maximum_pool_bytes,
        llama_sj_kvarn_config   sj_kvarn,
                      bool   k_host_mapped,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+       ggml_backend_dev_t   dev_override) :
     model(model), hparams(hparams), v_trans(v_trans),
-    n_seq_max(n_seq_max), n_stream((unified && !sj_kvarn.enabled()) ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
+    sj_kvarn(sj_kvarn), n_seq_max(n_seq_max), n_stream((unified && !sj_kvarn.enabled()) ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
-    v_cells(*v_cells_impl), sj_kvarn(sj_kvarn) {
+    v_cells(*v_cells_impl) {
 
     // shared cells view the source cache's K/V tensors, so the cell count
     // follows the source allocation: a fitted target can be smaller than the
@@ -278,7 +306,11 @@ llama_kv_cache::llama_kv_cache(
         GGML_ASSERT(type_k == type_v && (type_k == GGML_TYPE_F16 || type_k == GGML_TYPE_Q8_0 || type_k == GGML_TYPE_TQ6_0));
         GGML_ASSERT(!v_trans && "SJ-KVaRN cache requires flash attention");
         // one stream per sequence: --kv-unified keeps per-sequence sink/ring streams and shares the record pool
-        GGML_ASSERT(n_swa == 0 && swa_type == LLAMA_SWA_TYPE_NONE);
+        sj_kvarn_swa = n_swa > 0 && swa_type == LLAMA_SWA_TYPE_STANDARD;
+        GGML_ASSERT(sj_kvarn_swa || (n_swa == 0 && swa_type == LLAMA_SWA_TYPE_NONE));
+        if (sj_kvarn_swa && (sj_kvarn.sink_type == GGML_TYPE_F16 || !sj_kvarn.transform.empty())) {
+            throw std::runtime_error("SJ-KVaRN SWA requires staging-format slots and the standard rotation");
+        }
         GGML_ASSERT(sj_kvarn.group == 128 && sj_kvarn.sink % 64 == 0 && sj_kvarn.tail % sj_kvarn.group == 0);
         GGML_ASSERT(kv_size % 256 == 0 && "SJ-KVaRN cache: the attention kernel needs n_kv padded to 256");
         // [#197/PCR1] restore grid (n_ubatch positions). The server puts SJ-KVaRN prompt checkpoints on it, so a cold
@@ -291,13 +323,19 @@ llama_kv_cache::llama_kv_cache(
         {
             const char * e = getenv("LLAMA_SJKVARN_SEAL_GRID");
             const int mode = e ? atoi(e) : 2;
-            sj_kvarn_grid       = mode == 0 ? 0 : sj_kvarn.n_ubatch;
+            // fork (UBLOAN): a cache created at ring_ubatch rows (the decode size) keeps the restore grid there too: a
+            // cut on that grid stays within the reach of the decode-size ring and window (as with -ub ring_ubatch)
+            if (llama_ubloan_kv_ok(sj_kvarn, n_stream)) {
+                ubloan_dec = ubloan_cur = sj_kvarn.ring_ubatch;
+                ubloan_top = sj_kvarn.n_ubatch;
+            }
+            const uint32_t grid_rows = ubloan_dec ? ubloan_dec : sj_kvarn.n_ubatch;
+            sj_kvarn_grid       = mode == 0 ? 0 : grid_rows;
             sj_kvarn_split_grid = mode == 1 ? sj_kvarn.n_ubatch : 0;
         }
         // ring: tail + group + 2*n_ubatch rows (see apply_ubatch); the full grid schedule keeps the sealed end up to one
         // cell behind and a decode/verify ubatch (kept whole) may cross a grid line: one more group of rows
-        sj_kvarn_cap           = GGML_PAD(std::max(sj_kvarn.tail, sj_kvarn.tail_max) + sj_kvarn.group + 2*sj_kvarn.n_ubatch +
-                                          (sj_kvarn_split_grid ? sj_kvarn.group : 0), 128); // see apply_ubatch
+        sj_kvarn_cap           = ubloan_geom_cap(ubloan_dec ? ubloan_dec : sj_kvarn.n_ubatch); // see apply_ubatch
         // [NOSEAL] LLAMA_SJKVARN_NOSEAL: "all", a comma list of model layers / ranges (e.g. "3,7,11-23"), or "none"
         // (no layer: only the whole-context ring, the control for the ring size)
         if (const char * e = getenv("LLAMA_SJKVARN_NOSEAL"); e && *e) {
@@ -339,6 +377,17 @@ llama_kv_cache::llama_kv_cache(
             // every position stays in its own ring row: [sink, kv_size) never wraps
             sj_kvarn_cap = GGML_PAD(std::max(sj_kvarn_cap, kv_size), 128);
         }
+        if (sj_kvarn_swa) {
+            // Slot indices stay below kv_size, so the SJ ring mapping is the identity. Normal SWA
+            // eviction bounds storage; no old window is sealed or retained in the body.
+            if (sj_kvarn_noseal) {
+                throw std::runtime_error("SJ-KVaRN SWA cannot use LLAMA_SJKVARN_NOSEAL");
+            }
+            ubloan_dec = ubloan_cur = ubloan_top = 0; // fork (UBLOAN): SJ ring caches only (a plain window cache: SWA-GROW)
+            // The first sink slots already live before the ring. Only the remaining slots need ring rows.
+            sj_kvarn_cap = GGML_PAD(kv_size > sj_kvarn.sink ? kv_size - sj_kvarn.sink : 1u, 128);
+            sj_kvarn_grid = sj_kvarn_split_grid = 0;
+        }
         // Records the pool can ever hold: every seal target is sink + group*floor((end - tail - sink)/group) with
         // end <= kv_size (apply_ubatch: end = pos0 < kv_size; compress_sj_kvarn_idle: end = accepted_end <= kv_size),
         // so the newest `tail` positions never reach the body. Sizing for kv_size - sink kept `tail` positions'
@@ -350,6 +399,10 @@ llama_kv_cache::llama_kv_cache(
         }
         // multi-stream: page the pool. Per-stream contexts get every stream's full-length share; --kv-unified
         // (kv_size = the whole context per stream) shares one full-length pool between all streams.
+        if (sj_kvarn_swa) {
+            sj_kvarn_n_groups = 1; // unused body tensor keeps the common attention signature
+            sj_kvarn_n_groups_seal = 1;
+        }
         sj_kvarn_n_groups_seq = sj_kvarn_n_groups;
         sj_kvarn_paged        = n_stream > 1;
         sj_kvarn_shared_pool  = sj_kvarn_paged && (unified || sj_kvarn.shared_pool);
@@ -371,6 +424,10 @@ llama_kv_cache::llama_kv_cache(
         }
         LLAMA_LOG_INFO("%s: %s cache: K%u/V%u records, sink %u (%s), tail %u, group %u, ring %u rows (%s), pool %u groups/head\n",
                 __func__, sj_kvarn.body_type == GGML_TYPE_TURBO4_0 ? "Tiered TQ" : sj_kvarn.body_type == GGML_TYPE_I16 ? "SJ-KVaRN (trellis body)" : "SJ-KVaRN", sj_kvarn.bits_k, sj_kvarn.bits_v, sj_kvarn.sink, ggml_type_name(sj_kvarn.sink_type == GGML_TYPE_COUNT ? type_k : sj_kvarn.sink_type), sj_kvarn.tail, sj_kvarn.group, sj_kvarn_cap, ggml_type_name(type_k), sj_kvarn_n_groups);
+        if (sj_kvarn_swa) {
+            LLAMA_LOG_INFO("%s: SJ-KVaRN SWA: %u-token window, %u staging slots; no sealed history\n",
+                    __func__, n_swa, kv_size);
+        }
         if (sj_kvarn_noseal) {
             std::string l;
             for (int32_t il : sj_kvarn_noseal_il) {
@@ -617,6 +674,8 @@ llama_kv_cache::llama_kv_cache(
     }
 
     bool sj_kvarn_gqa_warned = false;
+    std::map<int32_t, kv_layer> shared_mirrored_layers;
+    uint32_t n_sjkv_layers = 0, n_sjkv_split = 0; // LLAMA_TSPLIT_SJKV_HEADS: one descriptor serves every layer: all or none
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -633,6 +692,119 @@ llama_kv_cache::llama_kv_cache(
 
             if (il_share >= 0) {
                 const auto & layer_share = other->layers[other->map_layer_ids[il_share]];
+
+                ggml_backend_dev_t dst_dev = offload ? (dev_override ? dev_override : model.dev_layer(il)) : nullptr;
+                ggml_backend_dev_t src_dev = (layer_share.k && layer_share.k->buffer)
+                        ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer_share.k->buffer))
+                        : nullptr;
+                const bool need_meta_mirror = llama_ts_draft_one_card_env() &&
+                        src_dev != nullptr &&
+                        ggml_backend_dev_type(src_dev) == GGML_BACKEND_DEVICE_TYPE_META &&
+                        dst_dev != nullptr &&
+                        ggml_backend_dev_type(dst_dev) != GGML_BACKEND_DEVICE_TYPE_META &&
+                        layer_share.body == nullptr &&
+                        layer_share.k_scale == nullptr &&
+                        layer_share.v_scale == nullptr &&
+                        // no mirror without flash attention (a transposed V would be copied whole every round)
+                        // or over a streamed target KV (rows move outside apply_ubatch): keep the Meta read
+                        !other->v_trans &&
+                        other->kv_stream_runtime.runtime == nullptr;
+
+                if (need_meta_mirror) {
+                    auto mit = shared_mirrored_layers.find(il_share);
+                    if (mit != shared_mirrored_layers.end()) {
+                        map_layer_ids[il] = layers.size();
+                        layers.push_back(mit->second);
+                        layers.back().il = il;
+                        continue;
+                    }
+
+                    // if the parent layer is already MIRRORED on Meta, alias this card's copy with 0 extra VRAM
+                    ggml_tensor * alias_k = nullptr;
+                    ggml_tensor * alias_v = nullptr;
+                    if (!no_alloc) {
+                        const size_t n_sub = ggml_backend_meta_device_n_devs(src_dev);
+                        for (size_t j = 0; j < n_sub; ++j) {
+                            if (ggml_backend_meta_device_simple_dev(src_dev, j) == dst_dev) {
+                                alias_k = ggml_backend_meta_buffer_get_simple_tensor(layer_share.k, j, /*mirrored_only =*/ true);
+                                alias_v = layer_share.v
+                                        ? ggml_backend_meta_buffer_get_simple_tensor(layer_share.v, j, /*mirrored_only =*/ true)
+                                        : nullptr;
+                                if (layer_share.v && !alias_v) {
+                                    alias_k = nullptr;
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    if (alias_k != nullptr) {
+                        kv_layer layer_alias = layer_share;
+                        layer_alias.il = il;
+                        layer_alias.k = alias_k;
+                        layer_alias.v = alias_v;
+                        layer_alias.k_stream.clear();
+                        layer_alias.v_stream.clear();
+                        layer_alias.k_rot = nullptr;
+                        layer_alias.v_rot = nullptr;
+                        layer_alias.shared = true;
+                        shared_mirrored_layers[il_share] = layer_alias;
+                        map_layer_ids[il] = layers.size();
+                        layers.push_back(layer_alias);
+                        continue;
+                    }
+
+                    // parent shared KV layer is split across Meta devices: allocate one local mirror on dst_dev
+                    // (deduplicated per il_share) and sync only dirty rows before draft compute
+                    ggml_backend_buffer_type_t dst_buft = ggml_backend_dev_buffer_type(dst_dev);
+                    ggml_context * mctx = ctx_for_buft(dst_buft);
+                    if (!mctx) {
+                        throw std::runtime_error("failed to create ggml context for mirrored shared KV cache");
+                    }
+
+                    ggml_tensor * dst_k = ggml_new_tensor_3d(mctx, layer_share.k->type,
+                            layer_share.k->ne[0], layer_share.k->ne[1], layer_share.k->ne[2]);
+                    ggml_format_name(dst_k, "cache_%sk_l%d_mirror", name_tag, il_share);
+
+                    ggml_tensor * dst_v = layer_share.v
+                            ? ggml_new_tensor_3d(mctx, layer_share.v->type,
+                                    layer_share.v->ne[0], layer_share.v->ne[1], layer_share.v->ne[2])
+                            : nullptr;
+                    if (dst_v) {
+                        ggml_format_name(dst_v, "cache_%sv_l%d_mirror", name_tag, il_share);
+                    }
+
+                    std::vector<ggml_tensor *> k_stream;
+                    std::vector<ggml_tensor *> v_stream;
+                    const uint32_t ns = (uint32_t) dst_k->ne[2];
+                    for (uint32_t s = 0; s < ns; ++s) {
+                        k_stream.push_back(ggml_view_2d(mctx, dst_k, dst_k->ne[0], dst_k->ne[1], dst_k->nb[1], s*dst_k->nb[2]));
+                        v_stream.push_back(dst_v ? ggml_view_2d(mctx, dst_v, dst_v->ne[0], dst_v->ne[1], dst_v->nb[1], s*dst_v->nb[2]) : nullptr);
+                    }
+
+                    kv_layer layer_mirror = layer_share;
+                    layer_mirror.il = il;
+                    layer_mirror.k = dst_k;
+                    layer_mirror.v = dst_v;
+                    layer_mirror.k_stream = std::move(k_stream);
+                    layer_mirror.v_stream = std::move(v_stream);
+                    layer_mirror.k_rot = nullptr;
+                    layer_mirror.v_rot = nullptr;
+                    layer_mirror.shared = false;
+
+                    shared_kv_mirrors.push_back({ layer_share.k, layer_share.v, dst_k, dst_v, (uint32_t) il_share });
+                    shared_kv_mirror_bytes += ggml_nbytes(dst_k) + (dst_v ? ggml_nbytes(dst_v) : 0);
+                    shared_mirrored_layers[il_share] = layer_mirror;
+
+                    map_layer_ids[il] = layers.size();
+                    layers.push_back(layer_mirror);
+                    continue;
+                }
+
+                if (src_dev != nullptr && ggml_backend_dev_type(src_dev) == GGML_BACKEND_DEVICE_TYPE_META &&
+                        (dst_dev == nullptr || ggml_backend_dev_type(dst_dev) != GGML_BACKEND_DEVICE_TYPE_META)) {
+                    shared_meta_unmirrored = true; // not mirrored (flag off, body/scales, ...): reads the Meta tensor
+                }
 
                 LLAMA_LOG_WARN("%s: layer %3d: sharing with layer %d. k = %p, v = %p\n", __func__, il, il_share,
                         layer_share.k->data, layer_share.v->data);
@@ -675,7 +847,7 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
         if (offload) {
-            auto * dev = model.dev_layer(il);
+            auto * dev = dev_override ? dev_override : model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
@@ -893,6 +1065,62 @@ llama_kv_cache::llama_kv_cache(
             }
         }
 
+        // LLAMA_TSPLIT_SJKV_HEADS (opt-in, -sm tensor): the model's split rule (llama-model.cpp sjkv_heads) splits this
+        // layer's attention and its cache_k/v by whole KV heads on axis 0; read the per-device head counts off that rule
+        // The flag never falls back silently: a trunk layer under -sm tensor is either head-split here or a named error.
+        uint32_t sjkv_hkv_local = 0;
+        if (sj_kvarn.enabled() && llama_tsplit_sjkv_heads_enabled() && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+                il < hparams.n_layer() && model.get_split_state_ud.n_devices > 1) {
+            const size_t n_dev = model.get_split_state_ud.n_devices;
+            const bool kv_on_meta = ggml_backend_meta_device_n_devs(ggml_backend_buft_get_device(buft)) == n_dev;
+            ggml_init_params pp = { ggml_tensor_overhead(), nullptr, true };
+            ggml_context_ptr pctx { ggml_init(pp) };
+            ggml_tensor * probe = ggml_new_tensor_3d(pctx.get(), layer_type_k, n_embd_k_gqa_eff, 1, n_stream);
+            ggml_format_name(probe, "cache_%sk_l%d", name_tag, il);
+            const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(probe,
+                    const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud));
+            if (ss.axis != GGML_BACKEND_SPLIT_AXIS_0) {
+                throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1: layer %u attention is not head-split (needs a Qwen 3.5 family "
+                        "model, n_head_kv %u divisible by the AI+ head unit times %zu devices, and an even -ts); unset the flag to run it replicated",
+                        il, hparams.n_head_kv(il), n_dev));
+            }
+            if (!kv_on_meta) {
+                throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1: layer %u KV cache is not on the -sm tensor device "
+                        "(--no-kv-offload, a KV buffer override or KV streaming); unset the flag", il));
+            }
+            {
+                const int64_t D = hparams.n_embd_head_k(il);
+                GGML_ASSERT(ss.n_segments == 1 && ss.nr[0] == 1);
+                for (size_t j = 0; j < n_dev; ++j) {
+                    if (ss.ne[j] % D != 0 || ss.ne[j] != ss.ne[0]) {
+                        throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS: layer %u K/V split is not whole, equal KV heads per device", il));
+                    }
+                }
+                sjkv_hkv_local = (uint32_t) (ss.ne[0] / D);
+                // (resident / paged / elastic bodies are refused where the body buffer is chosen: body_ctx != ctx)
+                const char * why = sj_kvarn.edge_layers > 0 ? "--sjkvarn-edge-layers" :
+                    sj_wush_host.count((int32_t) il) ? "--sjkvarn-transform (WUSH)" :
+                    llama_lsa_cfg().mode != llama_lsa_config::OFF ? "LSA (LLAMA_LSA_MODE)" : nullptr;
+                if (why) {
+                    throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1 does not support %s yet; unset it to run this attention replicated", why));
+                }
+                if (sj_kvarn_hkv_local != 0 && sj_kvarn_hkv_local != sjkv_hkv_local) {
+                    throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS: head-split layers need the same KV heads per device");
+                }
+                sj_kvarn_hkv_local = sjkv_hkv_local;
+            }
+        }
+        if (sj_kvarn.enabled()) {
+            // one descriptor serves every layer of this cache: all head-split or none (checked here, before any
+            // per-layer row-count assert could fire on a mixed cache)
+            if ((sjkv_hkv_local != 0) != (n_sjkv_split == n_sjkv_layers) && n_sjkv_layers > 0) {
+                throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS: layer %u is %shead-split but earlier SJ-KVaRN layers of this cache "
+                        "are %s; the shared descriptor needs all or none", il, sjkv_hkv_local ? "" : "not ", sjkv_hkv_local ? "not" : "split"));
+            }
+            n_sjkv_split  += sjkv_hkv_local ? 1 : 0;
+            n_sjkv_layers += 1;
+        }
+
         // SJ-KVaRN: the K/V tensors hold only the unsealed rows (sink + ring); the body is a separate record pool
         uint32_t kv_rows = sj_kvarn.enabled() ? sj_kvarn.sink + sj_kvarn_cap : kv_size;
         if (sj_kvarn.enabled() && sj_kvarn.sink_type == GGML_TYPE_F16) {
@@ -907,7 +1135,9 @@ llama_kv_cache::llama_kv_cache(
             // n_head_kv*196-byte tq6_0 rows gave 8 mod 16 -> misaligned global read, Xid 13).
             // Single-stream caches keep the release layout (state and identity unchanged).
             const size_t row_bytes = ggml_row_size(layer_type_k, n_embd_k_gqa_eff);
-            while (((size_t) kv_rows*row_bytes) % 256 != 0) {
+            // LLAMA_TSPLIT_SJKV_HEADS: each device's stream stride is kv_rows times its own (head-slice) row
+            const size_t row_bytes_dev = sjkv_hkv_local ? ggml_row_size(layer_type_k, (int64_t) sjkv_hkv_local*hparams.n_embd_head_k(il)) : row_bytes;
+            while (((size_t) kv_rows*row_bytes) % 256 != 0 || ((size_t) kv_rows*row_bytes_dev) % 256 != 0) {
                 kv_rows++;
             }
         }
@@ -917,7 +1147,7 @@ llama_kv_cache::llama_kv_cache(
         }
 
         if (offload) {
-            ggml_backend_dev_t dev = model.dev_layer(il);
+            ggml_backend_dev_t dev = dev_override ? dev_override : model.dev_layer(il);
             if (has_k) {
                 check_set_rows_support(dev, layer_type_k, n_embd_k_gqa_eff, kv_rows, "K");
             }
@@ -979,7 +1209,8 @@ llama_kv_cache::llama_kv_cache(
                 ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                 if (n_stream != 1 || D != 256 || layer_new.sj_kvarn_bits_k != 4 || layer_new.sj_kvarn_bits_v != 4 ||
                     layer_new.sj_kvarn_body_type != GGML_TYPE_F32) {
-                    throw std::runtime_error("--kv-gpu-tokens requires single-stream scalar SJ-KVaRN 4/4 with 256-channel QSA heads");
+                    throw std::runtime_error("--kv-gpu-tokens > 0 needs one KV stream (-np 1) and scalar SJ-KVaRN 4/4 with 256-channel QSA heads; "
+                            "with -np >= 2 use --kv-gpu-tokens 0");
                 }
                 const uint32_t exact_cells = sj_kvarn.sink + std::max(sj_kvarn.tail, sj_kvarn.tail_max);
                 if (sj_kvarn.resident_cells < exact_cells + sj_kvarn.group) {
@@ -1036,13 +1267,12 @@ llama_kv_cache::llama_kv_cache(
                     LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT_FIRST: layer %u is mapped LSA layer %d of the first %d: whole body on the card (%.1f MiB)\n",
                         __func__, il, before, lc.resident_first, (double) sj_kvarn_n_groups*rb*hparams.n_head_kv(il)/(1024.0*1024.0));
                 }
-                static bool said_all = false;
+                static std::atomic<int> said_all{-1};
                 int n_mapped = 0;
                 for (uint32_t jl = 0; jl < hparams.n_layer(); ++jl) {
                     n_mapped += !hparams.is_recr(jl) && lc.layer_enabled((int) jl) && llama_lsa_map_has_layer((int) jl);
                 }
-                if (!said_all && lc.resident_first >= n_mapped) {
-                    said_all = true;
+                if (lc.resident_first >= n_mapped && llama_log_once(said_all)) {
                     LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT_FIRST=%d covers all %d mapped LSA layers: every body stays whole on the card "
                         "(dense KV, no host offload)%s\n", __func__, lc.resident_first, n_mapped,
                         lc.j3 && lc.j3_lead ? "; LLAMA_LSA_J3_LEAD issues no prefetch" : "");
@@ -1062,7 +1292,7 @@ llama_kv_cache::llama_kv_cache(
             }
             if (body_ctx == ctx && llama_lsa_cfg().resident > 0.0 && offload && llama_lsa_map_has_layer((int32_t) il) &&
                     !lsa_j3_whole && !lsa_first_whole && ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
-                static bool warned = false;
+                static std::atomic<int> warned{-1};
                 // slots per layer: <pct> of the records, or LLAMA_LSA_RESIDENT_MIB split evenly over the layers that can
                 // be resident (mapped, offloaded, interior tier), capped at the whole body
                 auto lsa_res_groups = [&](double slot_bytes) -> uint32_t {
@@ -1081,9 +1311,8 @@ llama_kv_cache::llama_kv_cache(
                     }
                     const double per = lc.resident_mib*1024.0*1024.0/std::max<uint32_t>(1, n_res);
                     const uint32_t g = (uint32_t) std::min<double>(sj_kvarn_n_groups, std::max(1.0, std::floor(per/slot_bytes)));
-                    static bool logged = false;
-                    if (!logged) {
-                        logged = true;
+                    static std::atomic<int> logged{-1};
+                    if (llama_log_once(logged)) {
                         LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT_MIB=%.0f over %u layers: %.1f MiB, %u of %u records per layer\n",
                             __func__, lc.resident_mib, n_res, per/(1024.0*1024.0), g, sj_kvarn_n_groups);
                     }
@@ -1092,15 +1321,14 @@ llama_kv_cache::llama_kv_cache(
                 // one decode row reads sinks + window + keep cells at full context; a slot pool not clearly above that
                 // makes CLOCK evict strips the same step needs again (rr3: 2,000 slots vs 2,008 picked strips per step)
                 auto lsa_res_check = [&](uint32_t groups, uint32_t unit_cells) {
-                    static bool said = false;
+                    static std::atomic<int> said{-1};
                     const auto & lc = llama_lsa_cfg();
                     const int64_t kv = (int64_t) sj_kvarn_n_groups*sj_kvarn.group;
                     const double fs = lc.keep_frac_sched(kv);
                     const double f  = fs >= 0.0 ? fs : lc.keep_frac_for((int) il);
                     const int64_t need = std::min<int64_t>(kv, (f > 0.0 ? (int64_t) (f*kv) : lc.keep) + lc.window + lc.sinks);
                     const int64_t have = (int64_t) std::min(groups, sj_kvarn_n_groups)*sj_kvarn.group;
-                    if (!said && have < sj_kvarn_n_groups*(int64_t) sj_kvarn.group && 4*have < 5*need) {
-                        said = true;
+                    if (have < sj_kvarn_n_groups*(int64_t) sj_kvarn.group && 4*have < 5*need && llama_log_once(said)) {
                         LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT: %lld cells of slots per layer vs >= %lld cells one decode row reads at full context "
                             "(%u-cell units, more when picks scatter or rows differ): slots will thrash; raise LLAMA_LSA_RESIDENT or LLAMA_LSA_RESIDENT_MIB\n",
                             __func__, (long long) have, (long long) need, unit_cells);
@@ -1114,8 +1342,7 @@ llama_kv_cache::llama_kv_cache(
                 // the per-stream seal refreshes the slots of the records it writes (LLAMA_LSA_MULTI=1, opt-in)
                 const bool streams_ok = n_stream == 1 || llama_lsa_cfg().multi;
                 if (!streams_ok || D != 256 || sj_kvarn.group != 128 || layer_new.sj_kvarn_tier != 0 || (!scalar44 && !lowbit)) {
-                    if (!warned) {
-                        warned = true;
+                    if (llama_log_once(warned)) {
                         LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT needs one stream (or LLAMA_LSA_MULTI=1), SJ-KVaRN scalar 4/4 or a low-bit (3/3t, 3/2t) body, D 256, G 128; the body stays on the card\n", __func__);
                     }
                 } else if (lowbit) {
@@ -1137,8 +1364,7 @@ llama_kv_cache::llama_kv_cache(
                         LLAMA_LOG_WARN("%s: LSA resident layer %u (K%u/V%u record pages): %u of %u records on the card (%.1f%%), %.1f MiB slots vs %.1f MiB body, %.1f MiB pinned\n",
                             __func__, il, layer_new.sj_kvarn_bits_k, layer_new.sj_kvarn_bits_v, std::min(groups, sj_kvarn_n_groups), sj_kvarn_n_groups,
                             llama_lsa_cfg().resident, slot_mib, body_mib, body_mib);
-                    } else if (!warned) {
-                        warned = true;
+                    } else if (llama_log_once(warned)) {
                         LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT: this backend has no record-page buffer type; the body stays on the card\n", __func__);
                     }
                 } else {
@@ -1160,18 +1386,50 @@ llama_kv_cache::llama_kv_cache(
                         const double meta_mib  = (double) sj_kvarn_n_groups*(hparams.n_head_kv(il)*1536 + (sj_kvarn.group/16)*4)/(1024.0*1024.0);
                         LLAMA_LOG_WARN("%s: LSA resident layer %u: %u of %u records' strips on the card (%.1f%%), %.1f MiB slots + %.1f MiB meta vs %.1f MiB body, %.1f MiB pinned\n",
                             __func__, il, std::min(groups, sj_kvarn_n_groups), sj_kvarn_n_groups, llama_lsa_cfg().resident, strip_mib, meta_mib, body_mib, body_mib);
-                    } else if (!warned) {
-                        warned = true;
+                    } else if (llama_log_once(warned)) {
                         LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT: this backend has no strip buffer type; the body stays on the card\n", __func__);
                     }
                 }
             }
-            // fork (SURGE-cache, elastic KV): LLAMA_ELASTIC_KV=1 puts the pools of a single-sequence cache in a VMM buffer
-            if (body_ctx == ctx && offload && n_stream == 1 && n_seq_max == 1 && !sj_kvarn_paged && !other &&
+            // INKLSA-SJ P2 (LLAMA_INKLSA=1 LLAMA_INKLSA_HOST=1, opt-in): Inkling full-attention record body in mapped
+            // pinned host RAM; the sparse far leg reads only the picked records through the host pointer
+            if (body_ctx == ctx && llama_inklsa_cfg().host && offload && n_stream == 1 && n_seq_max == 1 && !sj_kvarn_paged && !other &&
+                    layer_new.sj_kvarn_bits_k == 4 && layer_new.sj_kvarn_bits_v == 4 &&
+                    (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) && !hparams.is_swa(il) &&
+                    (!hparams.is_lsa_any() || hparams.is_lsa_layer(il)) &&
                     ggml_backend_dev_type(model.dev_layer(il)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                auto * dev = model.dev_layer(il);
+                using host_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
+                auto * get_type = reinterpret_cast<host_type_fn>(ggml_backend_reg_get_proc_address(
+                    ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_inklsa_host_buffer_type"));
+                if (auto * hbuft = get_type ? get_type(dev) : nullptr) {
+                    body_ctx = ctx_for_buft(hbuft);
+                    LLAMA_LOG_WARN("%s: INKLSA_HOST layer %u: SJ-KVaRN body %.2f MiB in pinned host RAM (%s), off the card (sparse decode needs an unrotated F16/Q8_0/Q4_0 SWA window copy, else every step reads the whole body over PCIe)\n",
+                        __func__, il, (double) rb*hparams.n_head_kv(il)*sj_kvarn_n_groups/(1024.0*1024.0), ggml_backend_buft_name(hbuft));
+                } else {
+                    LLAMA_LOG_WARN("%s: LLAMA_INKLSA_HOST: this backend has no INKLSA host buffer type; layer %u body stays on the card\n",
+                        __func__, il);
+                }
+            }
+            // fork (SURGE-cache, elastic KV): LLAMA_ELASTIC_KV=1 puts the pools of a single-sequence cache in a VMM buffer
+            ggml_backend_dev_t dev_il_elastic = dev_override ? dev_override : model.dev_layer(il);
+            // fork (ELASTICMEM): shared record pool is default ON only for the target context (elastic_mu_owner:
+            // LLAMA_CONTEXT_TYPE_DEFAULT with n_parallel > 1) on one GPU (off by default on Windows); LLAMA_ELASTIC_KV_MU=0 off.
+#if defined(_WIN32)
+            bool elastic_mu_explicit = false;
+            const bool elastic_mu = llama_elastic_kv_mu_enabled(&elastic_mu_explicit);
+#else
+            const bool elastic_mu = llama_elastic_kv_mu_enabled();
+#endif
+            const bool elastic_single = n_stream == 1 && n_seq_max == 1 && !sj_kvarn_paged;
+            const bool elastic_mu_eligible = sj_kvarn.elastic_mu_owner && sj_kvarn_paged && sj_kvarn_shared_pool && !sj_kvarn_swa;
+            const bool elastic_shared = elastic_mu && elastic_mu_eligible;
+            if (body_ctx == ctx && offload && (elastic_single || elastic_shared) && !other &&
+                    model.devices.size() == 1 &&
+                    ggml_backend_dev_type(dev_il_elastic) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                 static const bool elastic = [] { const char * e = getenv("LLAMA_ELASTIC_KV"); return e && atoi(e) != 0; }();
-                if (elastic) {
-                    auto * dev = model.dev_layer(il);
+                if (elastic_single ? elastic : elastic_shared) {
+                    auto * dev = dev_il_elastic;
                     using elastic_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
                     auto * get_type = reinterpret_cast<elastic_type_fn>(ggml_backend_reg_get_proc_address(
                         ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_elastic_buffer_type"));
@@ -1180,13 +1438,36 @@ llama_kv_cache::llama_kv_cache(
                     }
                 }
             }
-            body = ggml_new_tensor_1d(body_ctx, GGML_TYPE_I8, (int64_t) rb * hparams.n_head_kv(il) * sj_kvarn_n_groups);
+#if defined(_WIN32)
+            else if (!ctxs_bufs.no_alloc && !elastic_mu && !elastic_mu_explicit && elastic_mu_eligible &&
+                    body_ctx == ctx && offload && !other && model.devices.size() == 1 &&
+                    ggml_backend_dev_type(dev_il_elastic) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                static std::atomic<int> win_mu_off_logged{-1};
+                if (llama_log_once(win_mu_off_logged)) {
+                    LLAMA_LOG_INFO("%s: [ELASTICKV-MU] shared elastic KV pool is off by default on Windows until VMM probe and Windows smoke exist (LLAMA_ELASTIC_KV_MU=1 to opt in)\n", __func__);
+                }
+            }
+#endif
+            if (sjkv_hkv_local) {
+                if (body_ctx != ctx) {
+                    throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS=1 does not support a resident, paged or elastic SJ-KVaRN body yet");
+                }
+                // one row per group, (group, head) records along it: an axis-0 head split leaves every device a
+                // contiguous (group, local head) pool and keeps the host offsets (state, record table) in whole rows
+                body = ggml_new_tensor_2d(body_ctx, GGML_TYPE_I8, (int64_t) rb * hparams.n_head_kv(il), sj_kvarn_n_groups);
+            } else {
+                body = ggml_new_tensor_1d(body_ctx, GGML_TYPE_I8, (int64_t) rb * hparams.n_head_kv(il) * sj_kvarn_n_groups);
+            }
             if (!lsa_auto.empty() && lsa_auto.back().il == il && lsa_auto.back().body == nullptr) {
                 lsa_auto.back().body = body;
             }
+            body->op_params[1] = (int32_t) sj_kvarn.group;
             body->op_params[7] = layer_new.sj_kvarn_body_type;
             ggml_format_name(body, "cache_%ssj_kvarn_l%d", name_tag, il);
             layer_new.body = body;
+            LLAMA_LOG_INFO("%s: SJ-KVaRN layer %u: D=%u, KV heads=%u, K%u/V%u, %s, staging=%u rows/stream, record=%zu bytes\n",
+                    __func__, il, D, hparams.n_head_kv(il), layer_new.sj_kvarn_bits_k, layer_new.sj_kvarn_bits_v,
+                    sj_kvarn_swa ? "sliding window" : "sealed body", kv_rows, rb);
 
             auto wit = sj_wush_host.find((int32_t) il);
             if (wit != sj_wush_host.end()) {
@@ -1229,6 +1510,15 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    if (n_sjkv_split > 0) {
+        if (n_sjkv_split != n_sjkv_layers) {
+            throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS: %u of %u SJ-KVaRN layers are head-split; the shared descriptor "
+                    "needs all or none", n_sjkv_split, n_sjkv_layers));
+        }
+        LLAMA_LOG_INFO("%s: LLAMA_TSPLIT_SJKV_HEADS: %u SJ-KVaRN layers split by KV heads, %u of %u KV heads per device\n",
+                __func__, n_sjkv_split, sj_kvarn_hkv_local, hparams.n_head_kv(layers[0].il));
+    }
+
     // SJ-KVaRN fused write rotation (#139, GGML_SJKVARN_FUSED_ROT): the TQ6_0 ring/sink write applies the SJ-KVaRN
     // Hadamard itself, so the graph drops its standalone K/V GGML_OP_TURBO_WHT nodes. Needs a backend kernel
     // for the fused SET_ROWS on every device that holds a layer; otherwise the unfused path stays.
@@ -1242,7 +1532,7 @@ llama_kv_cache::llama_kv_cache(
             const int64_t ne0 = layer.k->ne[0];
             if (ne0 % group != 0) { sj_kvarn_fused_rot_on = false; break; }
             if (!offload) { continue; }
-            ggml_backend_dev_t dev = model.dev_layer(layer.il);
+            ggml_backend_dev_t dev = dev_override ? dev_override : model.dev_layer(layer.il);
             if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) { continue; }
             ggml_init_params params = { 4*ggml_tensor_overhead(), NULL, true };
             ggml_context_ptr tctx { ggml_init(params) };
@@ -1256,6 +1546,15 @@ llama_kv_cache::llama_kv_cache(
             }
         }
         LLAMA_LOG_INFO("%s: SJ-KVaRN K/V rotation %s the cache write (GGML_SJKVARN_FUSED_ROT)\n", __func__, sj_kvarn_fused_rot_on ? "fused into" : "NOT fused into");
+    }
+
+    if (sj_kvarn.enabled() && llama_inkkv_kunrot_switch() && (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP)) {
+        const bool tq6_ok = llama_inkkv_kunrot_tq6_ring();
+        if ((!tq6_ok && (type_k == GGML_TYPE_TQ6_0 || type_v == GGML_TYPE_TQ6_0)) || !sj_wush.empty() || sj_kvarn.body_type == GGML_TYPE_TURBO4_0) {
+            throw std::runtime_error("LLAMA_INKKV_KUNROT needs a q8_0/f16 SJ-KVaRN staging ring (=2: TQ6 ring, K coded raw) and the plain Hadamard body");
+        }
+        sj_kvarn_kunrot_on = true;
+        LLAMA_LOG_INFO("%s: SJ-KVaRN K stored un-rotated, V rotated (LLAMA_INKKV_KUNROT, candidate A, %s ring)\n", __func__, ggml_type_name(type_k));
     }
 
     if (reuse) {
@@ -1434,6 +1733,11 @@ llama_kv_cache::llama_kv_cache(
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : alloc_list) {
+        // fork (ELASTICMEM): map only the boot share of a paged shared elastic record pool at boot (first_ranges)
+        struct elastic_first_guard {
+            elastic_first_fn fn;
+            ~elastic_first_guard() { if (fn) { fn(nullptr, nullptr, -1); } }
+        } first_guard { elastic_arm_boot_ranges(ctx.get(), buft) };
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
@@ -1489,6 +1793,14 @@ llama_kv_cache::llama_kv_cache(
         n_rot_v = other->n_rot_v;
 
         attn_rot_k_full = other->attn_rot_k_full;
+
+        if (!shared_kv_mirrors.empty()) {
+            // one dirty list per mirroring drafter cache: a sync by one drafter never clears another's pending rows
+            shared_mirror_slot = (int) other->shared_mirror_subs.size();
+            other->shared_mirror_subs.emplace_back();
+            other->shared_mirror_subs.back().active = true;
+            other->shared_mirror_refs++;
+        }
     } else {
         // TurboQuant: master's #21038 attention rotation is OFF by default on this
         // fork. Enable per-side via LLAMA_ATTN_ROT_K_OVERRIDE=1 and/or
@@ -1679,6 +1991,7 @@ void llama_kv_cache::init_rotation(const char * name_tag, ggml_backend_buffer_ty
 
 void llama_kv_cache::clear(bool data) {
     scratch_cancel();
+    tree1.clear();
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -1687,6 +2000,8 @@ void llama_kv_cache::clear(bool data) {
     for (uint32_t s = 0; s < (uint32_t) sj_kvarn_st.size(); ++s) {
         sj_kvarn_reset_stream(s);
     }
+    elastic_map_capped = false;
+    elastic_oom_seq_id = -1;
 
     // cache is now empty: any previously invalidated INKLSA index will be populated fresh from pos 0
     {
@@ -1705,7 +2020,15 @@ void llama_kv_cache::clear(bool data) {
         }
     }
 
+    shared_mirror_mark_all();
+    if (other && shared_mirror_slot >= 0) {
+        auto & sub = other->shared_mirror_subs[(size_t) shared_mirror_slot];
+        sub.dirty_all = true;
+        sub.rows.clear();
+    }
+
     if (data) {
+        tree1seq_async_sync();
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
@@ -1769,9 +2092,29 @@ bool llama_kv_cache::sj_kvarn_rm_plan(llama_seq_id seq_id, llama_pos p0, llama_p
     return true;
 }
 
+bool llama_kv_cache::sj_kvarn_swa_can_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    if (!sj_kvarn_swa || p0 <= 0) { return true; }
+    GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+    const uint32_t first = seq_id >= 0 ? seq_to_stream[seq_id] : 0;
+    const uint32_t last = seq_id >= 0 ? first + 1 : n_stream;
+    for (uint32_t strm = first; strm < last; ++strm) {
+        const llama_seq_id id = seq_id >= 0 ? seq_id : (llama_seq_id) strm;
+        const auto & cells = v_cells[strm];
+        const llama_pos end = cells.seq_pos_max(id);
+        if (p0 <= end && (p1 < 0 || p1 > end) &&
+            cells.seq_pos_min(id) > std::max<llama_pos>(0, p0 - (int64_t) n_swa + 1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool llama_kv_cache::sj_kvarn_can_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
     if (other || !sj_kvarn.enabled()) {
         return true;
+    }
+    if (sj_kvarn_swa) {
+        return sj_kvarn_swa_can_rm(seq_id, p0, p1); // bounded SJ sliding window: no sealed body, ring rules do not apply
     }
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
     if (p0 < 0) {
@@ -1808,7 +2151,11 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         p1 = std::numeric_limits<llama_pos>::max();
     }
 
-    if (sj_kvarn.enabled() && p1 > p0) {
+    if (!sj_kvarn_swa_can_rm(seq_id, p0, p1)) {
+        return false;
+    }
+
+    if (sj_kvarn.enabled() && !sj_kvarn_swa && p1 > p0) {
         // Cells sit at their positions (cell index == position), so besides a full clear only a suffix [p0, end) can
         // go: a hole or a prefix would let the next ubatch land in a freed cell below the frontier. A suffix at or
         // above the sealed end B leaves B, B_prev, B_pending and draining valid. A suffix below B goes through
@@ -1837,6 +2184,14 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
+    if (!tree1.empty() && p1 > p0) {
+        if (seq_id < 0) {
+            tree1.clear();
+        } else {
+            tree1.erase(seq_id);
+        }
+    }
+
     if (seq_id >= 0) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
         auto & head  = v_heads[seq_to_stream[seq_id]];
@@ -1859,8 +2214,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             }
         } else {
             // fork: SJ-KVaRN positions never decrease along the cells, so only the cells [cell_of(p0), cell_of(p1)) can match
-            const uint32_t i_beg = sj_kvarn.enabled() ? sj_kvarn_cell_of(seq_to_stream[seq_id], p0) : 0;
-            const uint32_t i_end = sj_kvarn.enabled() ? sj_kvarn_cell_of(seq_to_stream[seq_id], p1) : cells.size();
+            const uint32_t i_beg = sj_kvarn.enabled() && !sj_kvarn_swa ? sj_kvarn_cell_of(seq_to_stream[seq_id], p0) : 0;
+            const uint32_t i_end = sj_kvarn.enabled() && !sj_kvarn_swa ? sj_kvarn_cell_of(seq_to_stream[seq_id], p1) : cells.size();
             for (uint32_t i = i_beg; i < i_end; ++i) {
                 if (!cells.pos_in(i, p0, p1)) {
                     continue;
@@ -1886,8 +2241,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
             uint32_t new_head = cells.size();
 
-            const uint32_t i_beg = sj_kvarn.enabled() ? sj_kvarn_cell_of(s, p0) : 0; // fork: SJ-KVaRN, see above
-            const uint32_t i_end = sj_kvarn.enabled() ? sj_kvarn_cell_of(s, p1) : cells.size();
+            const uint32_t i_beg = sj_kvarn.enabled() && !sj_kvarn_swa ? sj_kvarn_cell_of(s, p0) : 0; // fork: SJ-KVaRN, see above
+            const uint32_t i_end = sj_kvarn.enabled() && !sj_kvarn_swa ? sj_kvarn_cell_of(s, p1) : cells.size();
             for (uint32_t i = i_beg; i < i_end; ++i) {
                 if (!cells.pos_in(i, p0, p1)) {
                     continue;
@@ -1907,27 +2262,28 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
-    // if the entire cache is now empty (e.g. llama-server slot reset via seq_rm(0, 0, -1)), re-validate INKLSA indices
-    bool all_empty = true;
-    for (uint32_t s = 0; s < n_stream; ++s) {
-        if (v_cells[s].get_used() > 0) {
-            all_empty = false;
-            break;
-        }
-    }
-    if (all_empty) {
+    // re-validate INKLSA indices per stream whenever a stream becomes completely empty (e.g. llama-server slot reset via seq_rm(seq, 0, -1))
+    {
         std::vector<const ggml_tensor *> ks;
-        ks.reserve(layers.size());
-        for (const auto & l : layers) {
-            if (l.k) {
-                ks.push_back(l.k);
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            if (v_cells[s].get_used() > 0) {
+                continue;
             }
-            for (const auto * t : l.k_stream) {
-                ks.push_back(t);
+            if (ks.empty()) {
+                ks.reserve(layers.size());
+                for (const auto & l : layers) {
+                    if (l.k) {
+                        ks.push_back(l.k);
+                    }
+                    for (const auto * t : l.k_stream) {
+                        ks.push_back(t);
+                    }
+                }
+                if (ks.empty()) {
+                    break;
+                }
             }
-        }
-        if (!ks.empty()) {
-            llama_inklsa_reset_valid(ks.data(), ks.size());
+            llama_inklsa_reset_valid_stream(ks.data(), ks.size(), (int32_t) s);
         }
     }
 
@@ -1993,7 +2349,18 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
         is_full = false;
     }
 
-    GGML_ASSERT(is_full && "seq_cp() is only supported for full KV buffers");
+    if (!is_full) {
+        // logged first: a caller that does not catch ends in std::terminate, which prints no location
+        LLAMA_LOG_ERROR("%s: refused: seq %d -> %d, range [%d, %d): only whole sequences can be copied across streams\n",
+                __func__, seq_id_src, seq_id_dst, p0, p1);
+        throw std::runtime_error("seq_cp() is only supported for full KV buffers");
+    }
+    // Check before queuing a copy or changing destination metadata. The server
+    // can abandon prefix reuse and read the prompt if a seal did not complete.
+    if (sj_kvarn.enabled() && sj_kvarn_st[s0].B_pending != sj_kvarn_st[s0].B) {
+        LLAMA_LOG_ERROR("%s: refused: seq %d -> %d while a seal of the source stream is pending\n", __func__, seq_id_src, seq_id_dst);
+        throw std::runtime_error("SJ-KVaRN cache: seq_cp while a seal is pending");
+    }
 
     // enqueue the copy operation - the buffer copy will be performed during the next update
     sc_info.ssrc.push_back(s0);
@@ -2029,7 +2396,6 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
         // the ring/sink rows follow with the stream buffer copy in update(); sealed records are immutable, so
         // the destination shares them (reference counts) instead of copying the body
         const auto & src = sj_kvarn_st[s0];
-        GGML_ASSERT(src.B_pending == src.B && "SJ-KVaRN cache: seq_cp while a seal is pending");
         sj_kvarn_reset_stream(s1);
         auto & dst = sj_kvarn_st[s1];
         dst.B        = src.B;
@@ -2047,6 +2413,8 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
                 sj_kvarn_ref[r]++;
             }
         }
+        // cross-stream copy does not copy the INKLSA block-mean index slice for s1: invalidate s1 only
+        lsa_idx_invalidate("seq_cp", (int32_t) s1);
     }
 
     //for (uint32_t s = 0; s < n_stream; ++s) {
@@ -2061,6 +2429,16 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     }
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+
+    if (!tree1.empty()) {
+        for (auto it = tree1.begin(); it != tree1.end(); ) {
+            if (it->first != seq_id) {
+                it = tree1.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 
     auto & cells = v_cells[seq_to_stream[seq_id]];
     auto & head  = v_heads[seq_to_stream[seq_id]];
@@ -2223,7 +2601,13 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
             }
         } else if (ctxs_bufs.no_alloc) {
             GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) == nullptr);
-            ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
+            // fork (ELASTICMEM): in no_alloc mode (fit), count the paged shared elastic record pool at its boot share
+            const char * bname = ggml_backend_buft_name(buft);
+            if (sj_kvarn.elastic_mu_owner && sj_kvarn_paged && sj_kvarn_shared_pool && sj_kvarn_n_groups > 0 && bname != nullptr && strstr(bname, "_Elastic") != nullptr) {
+                ret[buft] += elastic_boot_mapped_estimate(ctx.get(), buft);
+            } else {
+                ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
+            }
         } else {
             // GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) != nullptr); // multi_buffer does not have a defined base
             ret[buft] += ggml_backend_buffer_get_size(buf.get());
@@ -2275,10 +2659,26 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
         }
 
         g_kv_host_us.add(g_kv_host_us.split);
+        // fork (WIN0LOAN): a movable draft window takes the largest value its cells hold with this batch placed
+        if (dwin_on()) {
+            std::vector<uint32_t> n_new(n_seq_max, 0);
+            for (const auto & ub : ubatches) {
+                for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                    for (int32_t j = 0; j < ub.n_seq_id[i]; ++j) {
+                        const llama_seq_id s = ub.seq_id[i][j];
+                        if (s >= 0 && (uint32_t) s < n_seq_max) {
+                            n_new[s]++;
+                        }
+                    }
+                }
+            }
+            dwin_apply(n_new, "batch");
+        }
         auto sinfos = prepare(ubatches);
         if (sinfos.empty()) {
             break;
         }
+        tree1seq_plan(ubatches, sinfos); // TREE1SEQ: no-op unless llama_tree1seq_set armed a tree
 
         const size_t n_ub_diag = ubatches.size();
         auto ctx_ret = std::make_unique<llama_kv_cache_context>(
@@ -2323,7 +2723,23 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         std::vector<uint32_t> v_heads_old; // old positions of the heads, before placing the ubatch
 
         std::vector<llama_kv_cells> v_cells; // copy of the old cells, before placing the ubatch
+
+        // INKKV shared SWA staging: the cells saved per stream when they are more than sinfo.idxs (else empty)
+        std::vector<std::vector<uint32_t>> idxs_saved;
     };
+
+    // INKKV shared SWA staging (first-fit pool, LLAMA_INKKV_SWA_SHARED=1): the dry run also saves and restores the
+    // cells apply_ubatch() purges outside the ubatch's own cells (llama-kv-dryrun.h). Without it an earlier ubatch of
+    // the same batch ran without positions still inside its window. LLAMA_INKKV_SWA_DRYRUN_KEEP=0 = the old dry run
+    // (A/B of the mask-holes fix); nothing here runs for a cache that is not first-fit.
+    static const bool dryrun_keep_env = [] {
+        const char * e = getenv("LLAMA_INKKV_SWA_DRYRUN_KEEP");
+        return !(e && *e && atoi(e) == 0);
+    }();
+    // fork (Q4ARCH-G4): also save/restore extra SWA-purged cells during prepare() dry-run when
+    // swa_dryrun_keep is set (only on windowed qwen4exp MTP hybrid-idx rings mirrored by mem_idx),
+    // so a head wrap/reset cannot drop cells on mem_attn before real apply() while mem_idx holds them.
+    const bool dryrun_keep = (first_fit || swa_dryrun_keep) && dryrun_keep_env;
 
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;
@@ -2336,8 +2752,31 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     }
     // paged pool: records the dry run has handed out (maintenance allocates them for real)
     int64_t sj_kvarn_free_left = (int64_t) sj_kvarn_free.size();
+    // fork (ELASTICMEM): track mapped free records (< elastic_n_groups) and per-stream group deltas so an unmappable
+    // growth stops only the chosen requester slot.
+    elastic_oom_seq_id = -1;
+    elastic_oom_seq_deltas.clear();
+    int64_t elastic_mapped_free = 0;
+    std::vector<int32_t> elastic_strm_delta;
+    if (sj_kvarn_paged && elastic_buf != nullptr) {
+        auto it = std::upper_bound(sj_kvarn_free.begin(), sj_kvarn_free.end(), (int32_t) elastic_n_groups,
+                [](int32_t a, int32_t b) { return a > b; });
+        elastic_mapped_free = (int64_t) (sj_kvarn_free.end() - it);
+        elastic_strm_delta.assign(sj_kvarn_st.size(), 0);
+    }
+    int64_t elastic_mapped_free_left = elastic_mapped_free;
+
+    if (sj_kvarn.enabled() && !tree1.empty()) {
+        const uint32_t c_base = v_cells[0].used_max_p1();
+        for (auto & [seq, t] : tree1) {
+            if (t.armed && t.batch_checked) {
+                t.prep_cell0 = c_base + t.batch_n_pre;
+            }
+        }
+    }
 
     bool success = true;
+    in_prepare = true;
 
     for (const auto & ubatch : ubatches) {
         // only find a suitable slot for the ubatch. don't modify the cells yet
@@ -2354,10 +2793,20 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
         // store the old state of the cells in the recovery stack
         {
-            state_t state = { sinfo_new, v_heads, {} };
+            state_t state = { sinfo_new, v_heads, {}, {} };
 
             for (uint32_t s = 0; s < sinfo_new.n_stream(); ++s) {
                 auto & cells = v_cells[sinfo_new.strm[s]];
+
+                if (dryrun_keep) {
+                    std::vector<uint32_t> extra;
+                    llama_kv_cells_purge_extra(cells, sinfo_new.idxs[s], (llama_pos) n_swa_sink, extra);
+                    std::vector<uint32_t> all = sinfo_new.idxs[s];
+                    all.insert(all.end(), extra.begin(), extra.end());
+                    state.v_cells.push_back(cells.cp(all));
+                    state.idxs_saved.push_back(std::move(all));
+                    continue;
+                }
 
                 state.v_cells.push_back(cells.cp(sinfo_new.idxs[s]));
             }
@@ -2368,9 +2817,15 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
         // now emplace the ubatch
         apply_ubatch(sinfo_new, ubatch);
-        for (auto & st : sj_kvarn_st) {
+        for (size_t si = 0; si < sj_kvarn_st.size(); ++si) {
+            auto & st = sj_kvarn_st[si];
             if (sj_kvarn_paged) {
-                sj_kvarn_free_left -= (int64_t) ((st.B_pending - st.B)/sj_kvarn.group);
+                const int64_t delta = (int64_t) ((st.B_pending - st.B)/sj_kvarn.group);
+                sj_kvarn_free_left -= delta;
+                if (elastic_buf != nullptr && delta > 0) {
+                    elastic_mapped_free_left -= delta;
+                    elastic_strm_delta[si] += (int32_t) delta;
+                }
             }
             st.B = st.B_pending; // dry-run future ubatches after simulated maintenance
         }
@@ -2378,6 +2833,38 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             LLAMA_LOG_WARN("%s: SJ-KVaRN cache: the shared record pool is full (%u groups/head)\n", __func__, sj_kvarn_n_groups);
             success = false;
             break;
+        }
+    }
+    in_prepare = false;
+
+    // fork (ELASTICMEM): verify every record this batch will pop is mapped (outside graph capture); on OOM fail only
+    // the chosen requester seq (server refines victim using --slot-ctx reservations and request age via oom_seq_delta).
+    if (success && sj_kvarn_paged && elastic_buf != nullptr && elastic_mapped_free_left < 0) {
+        const size_t need_total = (size_t) (elastic_mapped_free - elastic_mapped_free_left);
+        const uint32_t target_g = (uint32_t) sj_kvarn_free[sj_kvarn_free.size() - need_total] + 1;
+        const bool ok = target_g <= elastic_n_groups || (target_g < elastic_failed_g_call && elastic_try_map_groups(target_g, need_total));
+        if (!ok) {
+            const uint32_t failed_g = need_total <= sj_kvarn_free.size()
+                    ? (uint32_t) sj_kvarn_free[sj_kvarn_free.size() - need_total] + 1 : target_g;
+            elastic_set_map_failed(failed_g);
+            elastic_oom_seq_deltas.assign(seq_to_stream.size(), 0);
+            const uint32_t share_g = n_stream > 0 ? elastic_n_groups / n_stream : elastic_n_groups;
+            int64_t best_over = -1;
+            llama_seq_id best_seq = -1;
+            for (size_t s = 0; s < seq_to_stream.size(); ++s) {
+                const uint32_t si = seq_to_stream[s];
+                if (si >= elastic_strm_delta.size() || elastic_strm_delta[si] <= 0) { continue; }
+                elastic_oom_seq_deltas[s] = elastic_strm_delta[si];
+                const uint32_t cur_g   = sj_kvarn_old[si].B > sj_kvarn.sink ? (sj_kvarn_old[si].B - sj_kvarn.sink) / sj_kvarn.group : 0;
+                const uint32_t after_g = cur_g + (uint32_t) elastic_strm_delta[si];
+                const int64_t  over    = after_g > share_g ? (int64_t) (after_g - share_g) : 0;
+                if (best_seq < 0 || over > best_over || (over == best_over && (llama_seq_id) s > best_seq)) {
+                    best_over = over;
+                    best_seq  = (llama_seq_id) s;
+                }
+            }
+            elastic_oom_seq_id = best_seq;
+            success = false;
         }
     }
 
@@ -2392,7 +2879,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             auto & cells = v_cells[sinfo.strm[s]];
             auto & head  = v_heads[sinfo.strm[s]];
 
-            cells.set(sinfo.idxs[s], it->v_cells[s]);
+            cells.set(it->idxs_saved.empty() ? sinfo.idxs[s] : it->idxs_saved[s], it->v_cells[s]);
             head = it->v_heads_old[s];
         }
     }
@@ -2418,6 +2905,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     }
 
     if (!sc_info.empty() || do_shift) {
+        shared_mirror_mark_all();
         // K changes outside the graph: LSA index cache rebuilds on the next graph. LLAMA_LSA_MULTI=1 (stream = sequence):
         // only the shifted streams and the copy destinations, so one user's shift leaves the others' LSA on
         if (llama_lsa_cfg().multi && n_stream > 1) {
@@ -2511,6 +2999,9 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     return updated;
 }
 
+// fork: keep M-RoPE embedding rows distinct from text tokens that share their PLE token ID.
+static constexpr llama_token sj_kvarn_ple_embd_marker = LLAMA_TOKEN_NULL - 1;
+
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
 
     if (debug > 0) {
@@ -2579,14 +3070,17 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         }
     }
 
-    uint32_t n_tokens = ubatch.n_tokens;
-    uint32_t n_seqs   = 1;
+    uint32_t n_tps  = ubatch.n_tokens;
+    uint32_t n_seqs = 1;
+
+    // LLAMA_VERIFY_RAGGED: per-stream row counts (a one-stream cache takes the ragged ubatch as one run, as any multi-seq ubatch)
+    const bool ragged = n_stream > 1 && ubatch.is_ragged();
 
     if (n_stream > 1) {
-        GGML_ASSERT(n_tokens % ubatch.n_seqs_unq == 0);
+        GGML_ASSERT(ragged || n_tps % ubatch.n_seqs_unq == 0);
 
-        n_seqs   = ubatch.n_seqs_unq;
-        n_tokens = n_tokens / n_seqs;
+        n_seqs = ubatch.n_seqs_unq;
+        n_tps  = n_tps / n_seqs;
     }
 
     slot_info res = {
@@ -2597,13 +3091,20 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
     };
 
     res.resize(n_seqs);
+    res.ragged = ragged;
 
+    uint32_t i_next = 0; // ragged: first ubatch row of stream s
     for (uint32_t s = 0; s < n_seqs; ++s) {
         const auto seq_id = ubatch.seq_id_unq[s];
 
+        // rows of this stream and its first row in the ubatch (equal: n_tps rows at s*n_tps)
+        const uint32_t n_tokens = ragged ? ubatch.data->seq_rows[s] : n_tps;
+        const uint32_t i0       = ragged ? i_next : s*n_tps;
+        i_next += n_tokens;
+
         if (n_stream > 1) {
-            GGML_ASSERT(ubatch.n_seq_id[s*n_tokens]    == 1);
-            GGML_ASSERT(ubatch.seq_id  [s*n_tokens][0] == seq_id);
+            GGML_ASSERT(ubatch.n_seq_id[i0]    == 1);
+            GGML_ASSERT(ubatch.seq_id  [i0][0] == seq_id);
         }
 
         res.s0 = std::min<uint32_t>(res.s0, seq_to_stream[seq_id]);
@@ -2614,20 +3115,44 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         const auto & cells = v_cells[seq_to_stream[seq_id]];
 
-        if (sj_kvarn.enabled()) {
+        if (sj_kvarn.enabled() && !sj_kvarn_swa) {
             // SJ-KVaRN: ring rows and sealed records are addressed by cell, and a sequence only grows at its end, so the ubatch takes the cells after the last one.
             // The positions must continue the sequence: +1 per text token; M-RoPE image tokens share a position, and the token after an image jumps ahead.
+            // Contributed by Hash512 (PR #50)
+            // A draft cache never holds the image tokens (the MTP driver skips them), so its text rows may jump ahead too: any larger position.
             // A ubatch that does not continue its sequence (for example tokens of a slot the server purged after building the batch) fails the slot search (decode returns 1).
             const uint32_t c_next = cells.used_max_p1();
             llama_pos p_prev    = cells.seq_pos_max(seq_id); // -1 for an empty sequence
-            bool      prev_embd = c_next > 0 && ubatch.is_pos_2d() && cells.ext_get(c_next - 1).tok == LLAMA_TOKEN_NULL;
+            bool prev_embd = false;
+            if (c_next > 0 && ubatch.is_pos_2d()) {
+                const llama_token tok = cells.ext_get(c_next - 1).tok;
+                prev_embd = tok == LLAMA_TOKEN_NULL || tok == sj_kvarn_ple_embd_marker;
+            }
+            const tree1seq_state * tr = nullptr;
+            if (!tree1.empty()) {
+                const auto tit = tree1.find(seq_id);
+                if (tit != tree1.end() && tit->second.armed && tit->second.batch_checked) {
+                    tr = &tit->second;
+                }
+            }
             for (uint32_t ii = 0; ii < n_tokens; ++ii) {
-                const uint32_t  i    = s*n_tokens + ii;
+                const uint32_t  i    = i0 + ii;
                 const llama_pos pos  = ubatch.pos[i];
                 const uint32_t  idx  = c_next + ii;
                 const bool      embd = !ubatch.token || (ubatch.is_mixed() && ubatch.type[i]);
-                const bool ok = pos >= 0 && idx < cells.size() && cells.is_empty(idx) &&
-                    (pos == p_prev + 1 || (prev_embd && (embd ? pos >= p_prev : pos > p_prev)));
+                bool pos_ok = pos == p_prev + 1 || (prev_embd && (embd ? pos >= p_prev : pos > p_prev)) || (sj_kvarn.draft && pos > p_prev);
+                if (tr != nullptr && idx >= tr->prep_cell0 && idx - tr->prep_cell0 < tr->depth.size()) {
+                    const uint32_t c = idx - tr->prep_cell0;
+                    if (c == 0) {
+                        pos_ok = pos == tr->batch_pos0 && pos_ok;
+                    } else {
+                        // M-RoPE: a text column carries [p, p, p, 0] (llama_batch_allocr), so p alone places it
+                        const bool text_pos = !ubatch.is_pos_2d() || (!embd && ubatch.pos[i + ubatch.n_tokens] == pos &&
+                                ubatch.pos[i + 2*ubatch.n_tokens] == pos);
+                        pos_ok = text_pos && pos == tr->batch_pos0 + tr->depth[c];
+                    }
+                }
+                const bool ok = pos >= 0 && idx < cells.size() && cells.is_empty(idx) && pos_ok;
                 if (!ok) {
                     LLAMA_LOG_WARN("%s: SJ-KVaRN cache: sequence %d: ubatch position %d does not continue the sequence (next %d)\n",
                             __func__, seq_id, pos, p_prev + 1);
@@ -2746,7 +3271,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         return;
     }
 
-    if (elastic_buf != nullptr && ubatch.n_tokens > 0) {
+    if (elastic_buf != nullptr && !sj_kvarn_paged && ubatch.n_tokens > 0) {
         // fork (SURGE-cache): the context maps ahead of each decode call; this catches calls it did not see
         llama_pos p_max = 0;
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
@@ -2762,11 +3287,13 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         seq_pos_max_rm[s] = -1;
     }
 
-    assert(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
+    assert(ubatch.n_tokens == sinfo.n_tokens());
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-        for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
-            const uint32_t i = s*sinfo.size() + ii;
+        const uint32_t n_s = sinfo.size_s(s); // LLAMA_VERIFY_RAGGED: rows of this stream, from ubatch row i0
+        const uint32_t i0  = sinfo.off_s(s);
+        for (uint32_t ii = 0; ii < n_s; ++ii) {
+            const uint32_t i = i0 + ii;
 
             auto & cells = v_cells[sinfo.strm[s]];
 
@@ -2800,7 +3327,8 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                 } else if (hparams.ple_n_heads > 0) {
                     // embd batch (multimodal input) has no token ids, need to pad it with the correct ID for PLE layers
                     // TODO @ngxson : check if we can do the same as gemma 3n / gemma 4
-                    ext.tok = hparams.ple_embd_token;
+                    ext.tok = sj_kvarn.enabled() && !sj_kvarn_swa && !sj_kvarn.draft && ubatch.is_pos_2d()
+                        ? sj_kvarn_ple_embd_marker : hparams.ple_embd_token;
                 }
 
                 cells.ext_set(idx, ext);
@@ -2843,10 +3371,24 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         head = sinfo.idxs[s].back() + 1;
     }
 
-    if (sj_kvarn.enabled()) {
+    if (shared_mirror_refs > 0 && !in_prepare) {
+        for (auto & sub : shared_mirror_subs) {
+            if (!sub.active || sub.dirty_all) {
+                continue;
+            }
+            for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+                const uint32_t strm = sinfo.strm[s];
+                for (const uint32_t idx : sinfo.idxs[s]) {
+                    sub.rows.emplace_back(strm, idx);
+                }
+            }
+        }
+    }
+
+    if (sj_kvarn.enabled() && !sj_kvarn_swa) {
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const uint32_t strm = sinfo.strm[s];
-            const uint32_t nt   = sinfo.size(); // tokens of this stream (a multi-stream ubatch is stream-major)
+            const uint32_t nt   = sinfo.size_s(s); // tokens of this stream (a multi-stream ubatch is stream-major)
             auto & st = sj_kvarn_st[strm];
 
             // ring rows and sealed records are addressed by cell: the ubatch fills the cells after the last one (find_slot)
@@ -2862,28 +3404,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             // positions behind it (a boundary set from the ubatch end would leave the first rows of a large prefill
             // ubatch with no exact tail at all). The ring is sized for that: tail + group + 2*n_ubatch rows.
             st.B_prev = st.B;
-            st.B_pending = st.B;
-            // adaptive tail: a flush becomes due when the tail reaches tail_max and runs down to `tail`. With
-            // flush_chunk set, a decode-sized ubatch seals at most flush_chunk groups and leaves the rest draining
-            // for the next ubatches, so the flush is spread over steps instead of stalling one token. Each step
-            // seals at least one group (group positions) while adding fewer than group, so the backlog shrinks
-            // every step and N - B_prev stays within tail_max + n_tokens, inside the ring. Prefill-sized
-            // ubatches take the whole remaining flush at once.
-            // [#197] full grid mode: the cell start G stands in for pos0 (the splitter keeps a ubatch inside one cell)
-            const uint32_t G = sj_kvarn_split_grid ? pos0 - pos0 % sj_kvarn_split_grid : pos0;
-            const bool due = sj_kvarn.tail_max == 0 || st.draining || (G > st.B && G - st.B >= sj_kvarn.tail_max);
-            st.draining = false;
-            if (due && G > sj_kvarn.sink + sj_kvarn.tail) {
-                uint32_t target = std::max(st.B, sj_kvarn.sink + sj_kvarn.group*((G - sj_kvarn.tail - sj_kvarn.sink)/sj_kvarn.group));
-                if (sj_kvarn.tail_max > 0 && sj_kvarn.flush_chunk > 0 && nt < sj_kvarn.group) {
-                    const uint32_t limit = st.B + sj_kvarn.group*sj_kvarn.flush_chunk;
-                    if (target > limit) {
-                        target      = limit;
-                        st.draining = true;
-                    }
-                }
-                st.B_pending = target;
-            }
+            sj_kvarn_step_seal(st.B, st.draining, pos0, nt, st.B_pending, st.draining);
             // ring rows hold [max(B_prev, sink), N); sink positions live in their own exact rows
             GGML_ASSERT(N <= st.B_prev + sj_kvarn_cap && "SJ-KVaRN cache: ring overflow (ubatch larger than n_ubatch?)");
             GGML_ASSERT(st.B_pending <= pos0 || st.B_pending == sj_kvarn.sink);
@@ -3221,6 +3742,11 @@ void llama_kv_cache::scratch_release() {
         GGML_ASSERT(sj_kvarn_ref[record] == 0);
     }
     sj_kvarn_free.insert(sj_kvarn_free.begin(), scratch.records.begin(), scratch.records.end());
+    if (elastic_buf != nullptr && sj_kvarn_paged && !scratch.records.empty()) {
+        // fork (ELASTICMEM): keep sj_kvarn_free descending after returning borrowed scratch records
+        std::sort(sj_kvarn_free.begin(), sj_kvarn_free.end(), [](int32_t a, int32_t b) { return a > b; });
+        elastic_map_capped = false;
+    }
     scratch = {};
 }
 
@@ -3269,7 +3795,8 @@ std::vector<ggml_backend_buffer_ptr> llama_kv_cache::scratch_borrow(
         ggml_backend_buffer_type_t buft, size_t chunk_bytes, size_t max_chunks, size_t min_free_bytes,
         uint32_t guard_tokens, void (*cancel)(void *), void * user) {
     std::vector<ggml_backend_buffer_ptr> result;
-    if (scratch.user || !cancel || !user || chunk_bytes == 0 || max_chunks == 0 || max_chunks > 16 ||
+    // fork (Q4ARCH-G4): match GGML_VBUFFER_MAX_CHUNKS=32 so mixed KV-tail loans span all Qwen4 KV layers
+    if (scratch.user || !cancel || !user || chunk_bytes == 0 || max_chunks == 0 || max_chunks > 32 ||
             other || kv_stream_runtime.runtime || n_swa || get_has_shift() || !sc_info.empty()) {
         return result;
     }
@@ -3308,7 +3835,9 @@ std::vector<ggml_backend_buffer_ptr> llama_kv_cache::scratch_borrow(
             }
             const size_t stride = (size_t) hparams.n_head_kv(layer.il) * layer.sj_kvarn_rec_bytes;
             record_bytes += stride;
-            const size_t size = (sj_kvarn_n_groups - group_first) * stride;
+            // fork (WIN0LOAN): an elastic shared pool lends only its mapped pages
+            const uint32_t g_end = elastic_buf != nullptr && sj_kvarn_paged ? std::min(sj_kvarn_n_groups, elastic_n_groups) : sj_kvarn_n_groups;
+            const size_t size = g_end > group_first ? (g_end - group_first) * stride : 0;
             regions.push_back({tensor, group_first * stride, size, 0, group_first});
             free_bytes += size;
         }
@@ -3398,6 +3927,74 @@ std::vector<ggml_backend_buffer_ptr> llama_kv_cache::scratch_borrow(
     return result;
 }
 
+// fork (UBSTEP): the regions of scratch_borrow above, measured only (no state change)
+std::vector<size_t> llama_kv_cache::scratch_tails(ggml_backend_buffer_type_t buft, uint32_t guard_tokens, const char ** why) const {
+    std::vector<size_t> tails;
+    const char * reason = nullptr;
+    if (scratch.user) {
+        reason = "the KV tail is already lent";
+    } else if (other) {
+        reason = "KV cells shared with another cache";
+    } else if (kv_stream_runtime.runtime) {
+        reason = "block KV streaming";
+    } else if (n_swa) {
+        reason = "sliding-window cache";
+    } else if (get_has_shift() || !sc_info.empty()) {
+        reason = "a KV shift or copy is pending";
+    } else if (guard_tokens > UINT32_MAX - 512) {
+        reason = "guard too large";
+    }
+    if (reason) {
+        if (why) { *why = reason; }
+        return tails;
+    }
+    const size_t alignment = ggml_backend_buft_get_alignment(buft);
+    const uint64_t guard = (uint64_t) guard_tokens + 512;
+    auto add = [&](const ggml_tensor * tensor, size_t offset, size_t size) {
+        const size_t base = (const char *) tensor->data - (const char *) ggml_backend_buffer_get_base(tensor->buffer);
+        const size_t end = base + offset + size;
+        const size_t aligned_end = end - end % alignment;
+        tails.push_back(aligned_end > base + offset ? aligned_end - (base + offset) : 0);
+    };
+    if (sj_kvarn.enabled()) {
+        uint32_t group_first = sj_kvarn_n_groups;
+        if (sj_kvarn_paged) {
+            while (group_first && sj_kvarn_ref[group_first - 1] == 0) {
+                --group_first;
+            }
+        } else {
+            const uint64_t end = v_cells[0].used_max_p1() + guard;
+            const uint64_t groups = (end + sj_kvarn.group - 1) / sj_kvarn.group;
+            group_first = (uint32_t) std::min<uint64_t>(groups, sj_kvarn_n_groups);
+        }
+        for (const auto & layer : layers) {
+            const auto * tensor = layer.body;
+            if (!tensor || !tensor->buffer || ggml_backend_buffer_get_type(tensor->buffer) != buft) {
+                continue;
+            }
+            const size_t stride = (size_t) hparams.n_head_kv(layer.il) * layer.sj_kvarn_rec_bytes;
+            const uint32_t g_end = elastic_buf != nullptr && sj_kvarn_paged ? std::min(sj_kvarn_n_groups, elastic_n_groups) : sj_kvarn_n_groups;
+            add(tensor, group_first * stride, g_end > group_first ? (g_end - group_first) * stride : 0);
+        }
+    } else {
+        for (const auto & layer : layers) {
+            for (const auto * tensor : {layer.k, v_trans ? nullptr : layer.v}) {
+                if (!tensor || !tensor->buffer || ggml_backend_buffer_get_type(tensor->buffer) != buft) {
+                    continue;
+                }
+                for (uint32_t s = 0; s < n_stream; ++s) {
+                    const uint64_t first = std::min<uint64_t>(tensor->ne[1], v_cells[s].used_max_p1() + guard);
+                    add(tensor, s * tensor->nb[2] + first * tensor->nb[1], (tensor->ne[1] - first) * tensor->nb[1]);
+                }
+            }
+        }
+    }
+    if (tails.empty() && why) {
+        *why = "no KV layer in this buffer type";
+    }
+    return tails;
+}
+
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
@@ -3414,34 +4011,92 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
 // full-attention decode (swa_type == NONE, n_tps <= 32, used >= 4096) to reduce 256-token graph rebuild and
 // CUDA graph recapture spikes. =1 selects 2048 (8x fewer recaptures; stays <= 1 MiB upload ring even solo at 100K);
 // explicit N >= 256 selects a multiple-of-256 step up to 16384 (e.g. 4096). Unset or =0 = exact base 256.
-static uint32_t llama_nk_kv_pad_step() {
-    static const uint32_t pad = []() -> uint32_t {
+static bool llama_kv_q4p_mu_enabled() {
+    auto is_on = [](const char * v) {
+        if (!v || !*v) {
+            return false;
+        }
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 && std::strcmp(v, "OFF") != 0 &&
+               std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0 &&
+               std::strcmp(v, "no") != 0 && std::strcmp(v, "NO") != 0;
+    };
+    const char * e = getenv("GGML_CUDA_Q4P_MU");
+    if (e && *e) {
+        return is_on(e);
+    }
+    return is_on(getenv("LLAMA_Q4P_MU"));
+}
+
+static std::pair<bool, uint32_t> llama_nk_kv_pad_env_cfg() {
+    static const std::pair<bool, uint32_t> cfg = []() -> std::pair<bool, uint32_t> {
         const char * e = getenv("LLAMA_NK_KV_PAD");
         if (!e || !*e) {
-            return 0u;
+            return { false, 0u };
         }
         const int v = atoi(e);
         if (v <= 0) {
-            return 0u;
+            return { true, 0u };
         }
         if (v < 256) {
-            return 2048u;
+            return { true, 2048u };
         }
         const uint32_t clamped = (uint32_t) std::min(v, 16384);
-        return (clamped / 256u) * 256u;
+        return { true, (clamped / 256u) * 256u };
     }();
-    return pad;
+    return cfg;
+}
+
+static uint32_t llama_nk_kv_pad_step_for(
+        uint32_t n_stream,
+        bool     sj_enabled,
+        uint32_t sj_resident_cells,
+        bool *   from_q4p_mu = nullptr) {
+    const auto env = llama_nk_kv_pad_env_cfg();
+    if (env.first) {
+        if (from_q4p_mu) {
+            *from_q4p_mu = false;
+        }
+        return env.second;
+    }
+    // [Q4P_MU] Restrict the automatic 2048-cell decode n_kv pad to multi-stream GPU-resident SJ-KVaRN
+    // (n_stream > 1, resident_cells == 0), which runs fattn-sjkvarn-stream (non-stream-K). Single-user
+    // (-np 1), F16 KV, and host-paged QSA CLOCK caches (resident_cells > 0 -> fattn-mma-sjkvarn stream_k)
+    // keep the exact base 256-cell pad so stream-K block boundaries (iter_k = n_kv / nbatch_fa) never shift.
+    if (llama_kv_q4p_mu_enabled() && n_stream > 1u && sj_enabled && sj_resident_cells == 0u) {
+        if (from_q4p_mu) {
+            *from_q4p_mu = true;
+        }
+        return 2048u;
+    }
+    if (from_q4p_mu) {
+        *from_q4p_mu = false;
+    }
+    return 0u;
+}
+
+void llama_kv_cache::set_reserve_cap(uint32_t cells) {
+    // a decode graph pads n_kv to the LLAMA_NK_KV_PAD step, so the cap is padded the same way
+    const uint32_t step = std::max<uint32_t>(256u, nk_kv_pad_step());
+    reserve_cap = ((cells + step - 1) / step) * step; // the step need not be a power of 2
+}
+
+uint32_t llama_kv_cache::nk_kv_pad_step() const {
+    const llama_kv_cache * src = pad_peer ? pad_peer : this;
+    return llama_nk_kv_pad_step_for(src->n_stream, src->sj_kvarn.enabled(), src->sj_kvarn.resident_cells);
 }
 
 uint32_t llama_kv_cache::nk_kv_pad_for(uint32_t used_max_p1, uint32_t n_tps) const {
-    const uint32_t step = llama_nk_kv_pad_step();
-    if (step <= 256u || swa_type != LLAMA_SWA_TYPE_NONE || used_max_p1 < 4096u || n_tps == 0u || n_tps > 32u) {
+    bool from_mu = false;
+    const llama_kv_cache * src = pad_peer ? pad_peer : this;
+    const uint32_t step = llama_nk_kv_pad_step_for(src->n_stream, src->sj_kvarn.enabled(), src->sj_kvarn.resident_cells, &from_mu);
+    const uint32_t min_used = from_mu ? 16384u : 4096u;
+    if (step <= 256u || swa_type != LLAMA_SWA_TYPE_NONE || used_max_p1 < min_used || n_tps == 0u || n_tps > 32u) {
         return 256u;
     }
-    static std::once_flag once_log;
-    std::call_once(once_log, [step] {
+    static std::atomic<int> once_log{-1};
+    if (llama_log_once(once_log)) {
         LLAMA_LOG_WARN("[NK_KV_PAD] active: decode n_kv pad=%u (LLAMA_NK_KV_PAD)\n", step);
-    });
+    }
     return step;
 }
 
@@ -3456,7 +4111,7 @@ uint32_t llama_kv_cache::reserve_cells(uint32_t n_new) const {
     }
     // as get_n_kv(); with NEONKERN LLAMA_NK_KV_PAD a decode graph may pad n_kv to the coarser step, so the bound uses
     // that step too (it can never be below what get_n_kv() returns for the same cells)
-    const uint32_t n_pad = std::max<uint32_t>(256u, llama_nk_kv_pad_step());
+    const uint32_t n_pad = std::max<uint32_t>(256u, nk_kv_pad_step());
     uint64_t result = 0;
     for (uint32_t s = 0; s < n_stream; ++s) {
         // new cells go to the first free cells from the head, so none lands past max(used end, head) + n_new
@@ -3471,7 +4126,7 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_tps = sinfo.empty() ? 0u : (uint32_t) sinfo.size();
+    const uint32_t n_tps = sinfo.empty() ? 0u : (uint32_t) sinfo.size_max();
     uint32_t max_pad = 256u;
     uint32_t max_used = 0u;
 
@@ -3523,7 +4178,7 @@ uint32_t llama_kv_cache::get_n_kv_bound(const slot_info_vec_t & sinfos, size_t i
 }
 
 uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
-    if (ubatch.n_seqs_unq == 1) {
+    if (ubatch.n_seqs_unq == 1 || ubatch.is_ragged()) {
         return 1;
     }
 
@@ -3588,7 +4243,7 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & 
 bool llama_kv_cache::kv_rows_supported() const {
     // the fork's KV paths have no kv_rows support: the SJ-KVaRN sealed body/ring layout, the block-streamed KV buffer
     // and the TurboQuant/TQ K/V types (whose FA paths take n_kv contiguous cells); 0 rows keeps the dense mask
-    if (sj_kvarn.enabled() || kv_stream_runtime.runtime != nullptr) {
+    if (sj_kvarn.enabled() || get_sj_src() != nullptr || kv_stream_runtime.runtime != nullptr) {
         return false;
     }
     auto is_turbo = [](ggml_type t) {
@@ -3647,7 +4302,7 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
 
-    if (sj_kvarn.enabled()) {
+    if (sj_kvarn.enabled() || get_sj_src() != nullptr) { // SJMTP: a drafter reads the shared SJ rows the same way
         // the attention op walks positions itself (op_params n_kv_pad); hand it the whole sink + ring
         // (one stream per sequence: the streams s0..s1 of the ubatch, build_attn_mha runs one FA node per stream)
         const uint32_t head_k = hparams.n_embd_head_k(il);
@@ -3692,7 +4347,7 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_v_gqa = v->ne[0];
 
-    if (sj_kvarn.enabled()) {
+    if (sj_kvarn.enabled() || get_sj_src() != nullptr) { // SJMTP: a drafter reads the shared SJ rows the same way
         const uint32_t head_v = hparams.n_embd_head_v(il);
         const uint64_t n_rows = v->ne[1];
         const uint32_t ns     = sinfo.s1 - sinfo.s0 + 1;
@@ -3802,7 +4457,8 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     }
 
     // store the current K values into the cache
-    ggml_tensor * result = sj_kvarn_fused_rot_on ? ggml_set_rows_sj_kvarn_rot(ctx, k, k_cur, k_idxs, sj_kvarn_rot_group())
+    // INKKV candidate A on the TQ6 ring (LLAMA_INKKV_KUNROT=2): K is written raw (no WHT), V keeps the fused rotation
+    ggml_tensor * result = sj_kvarn_fused_rot_on && !sj_kvarn_kunrot_on ? ggml_set_rows_sj_kvarn_rot(ctx, k, k_cur, k_idxs, sj_kvarn_rot_group())
         : (sj_kvarn.enabled() && k->type == GGML_TYPE_TQ6_0)
         ? ggml_set_rows_tq6_rotated(ctx, k, k_cur, k_idxs) : ggml_set_rows(ctx, k, k_cur, k_idxs);
 
@@ -3946,7 +4602,7 @@ std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
 
 void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
     const uint32_t n_tokens = ubatch->n_tokens;
-    GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
+    GGML_ASSERT(n_tokens == (int64_t) sinfo.n_tokens());
 
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
     int64_t * data = (int64_t *) dst->data;
@@ -3960,8 +4616,9 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
         }
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const int64_t offs = (int64_t) sinfo.strm[s]*sj_kvarn_kv_rows;
-            for (uint32_t i = 0; i < sinfo.size(); ++i) {
-                const uint32_t j = s*sinfo.size() + i;
+            const uint32_t n_s = sinfo.size_s(s), i0 = sinfo.off_s(s); // LLAMA_VERIFY_RAGGED: per-stream rows
+            for (uint32_t i = 0; i < n_s; ++i) {
+                const uint32_t j = i0 + i;
                 data[j] = offs + sj_kvarn_ring_row(sinfo.idxs[s][i]);
             }
         }
@@ -3970,9 +4627,10 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const int64_t offs = sinfo.strm[s]*get_size();
+        const uint32_t n_s = sinfo.size_s(s), i0 = sinfo.off_s(s);
 
-        for (uint32_t i = 0; i < sinfo.size(); ++i) {
-            data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+        for (uint32_t i = 0; i < n_s; ++i) {
+            data[i0 + i] = offs + sinfo.idxs[s][i];
         }
     }
 
@@ -3986,7 +4644,7 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
 
 void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
     const uint32_t n_tokens = ubatch->n_tokens;
-    GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
+    GGML_ASSERT(n_tokens == (int64_t) sinfo.n_tokens());
 
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
     int64_t * data = (int64_t *) dst->data;
@@ -4000,8 +4658,9 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
         }
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const int64_t offs = (int64_t) sinfo.strm[s]*sj_kvarn_kv_rows;
-            for (uint32_t i = 0; i < sinfo.size(); ++i) {
-                const uint32_t j = s*sinfo.size() + i;
+            const uint32_t n_s = sinfo.size_s(s), i0 = sinfo.off_s(s); // LLAMA_VERIFY_RAGGED: per-stream rows
+            for (uint32_t i = 0; i < n_s; ++i) {
+                const uint32_t j = i0 + i;
                 data[j] = offs + sj_kvarn_ring_row(sinfo.idxs[s][i]);
             }
         }
@@ -4011,9 +4670,10 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
     if (!v_trans) {
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const int64_t offs = sinfo.strm[s]*get_size();
+            const uint32_t n_s = sinfo.size_s(s), i0 = sinfo.off_s(s);
 
-            for (uint32_t i = 0; i < sinfo.size(); ++i) {
-                data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+            for (uint32_t i = 0; i < n_s; ++i) {
+                data[i0 + i] = offs + sinfo.idxs[s][i];
             }
         }
     } else {
@@ -4025,9 +4685,10 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const int64_t offs = sinfo.strm[s]*kv_size*n_embd_v_gqa;
 
-            for (uint32_t i = 0; i < sinfo.size(); ++i) {
+            const uint32_t n_s = sinfo.size_s(s), i0 = sinfo.off_s(s);
+            for (uint32_t i = 0; i < n_s; ++i) {
                 for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                    data[s*sinfo.size()*n_embd_v_gqa + i*n_embd_v_gqa + j] = offs + j*kv_size + sinfo.idxs[s][i];
+                    data[i0*n_embd_v_gqa + i*n_embd_v_gqa + j] = offs + j*kv_size + sinfo.idxs[s][i];
                 }
             }
         }
@@ -4045,13 +4706,13 @@ ggml_tensor * llama_kv_cache::build_input_sj_kvarn_desc(ggml_context * ctx, cons
 static bool sj_kvarn_tile_skip_env() {
     static const bool on = [] {
         const char * e = getenv("GGML_SJKVARN_TILE_SKIP");
-        const bool v = e != nullptr && atoi(e) != 0;
-        if (v) {
-            // WARN: llama-server logs drop INFO lines, gates grep for this one
-            LLAMA_LOG_WARN("%s: GGML_SJKVARN_TILE_SKIP=1: the SJ-KVaRN low-bit tile kernel skips body tiles masked -inf for every query column\n", __func__);
-        }
-        return v;
+        return e != nullptr && atoi(e) != 0;
     }();
+    static std::atomic<int> logged{-1}; // outside the static init: the muted --fit pass must not use it up
+    if (on && llama_log_once(logged)) {
+        // WARN: llama-server logs drop INFO lines, gates grep for this one
+        LLAMA_LOG_WARN("%s: GGML_SJKVARN_TILE_SKIP=1: the SJ-KVaRN low-bit tile kernel skips body tiles masked -inf for every query column\n", __func__);
+    }
     return on;
 }
 
@@ -4066,7 +4727,8 @@ void llama_kv_cache::set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubat
     GGML_ASSERT(n_stream == 1 || (dst->ne[1] == (int64_t) sinfo.n_stream() && row == GGML_SJKVARN_DESC_N_ENTRIES + (int64_t) sj_kvarn_n_groups_seq));
 
     for (uint32_t s = 0; s < (n_stream == 1 ? 1u : sinfo.n_stream()); ++s) {
-        const auto & st = sj_kvarn_st[n_stream == 1 ? 0 : sinfo.strm[s]];
+        const uint32_t strm = n_stream == 1 ? 0 : sinfo.strm[s];
+        const auto & st = sj_kvarn_st[strm];
         int32_t * d = (int32_t *) dst->data + s*row;
         for (int i = 0; i < GGML_SJKVARN_DESC_N_ENTRIES; ++i) {
             d[i] = 0;
@@ -4074,12 +4736,12 @@ void llama_kv_cache::set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubat
         d[GGML_SJKVARN_DESC_S]        = (int32_t) sj_kvarn.sink;
         d[GGML_SJKVARN_DESC_CAP]      = (int32_t) sj_kvarn_cap;
         d[GGML_SJKVARN_DESC_B]        = (int32_t) st.B;
-        d[GGML_SJKVARN_DESC_N]        = (int32_t) st.N;
+        d[GGML_SJKVARN_DESC_N]        = (int32_t) (sj_kvarn_swa ? v_cells[strm].used_max_p1() : st.N);
         d[GGML_SJKVARN_DESC_QPOS0]    = (int32_t) sinfo.idxs[s][0]; // cell of the first query row
         d[GGML_SJKVARN_DESC_G]        = (int32_t) sj_kvarn.group;
         d[GGML_SJKVARN_DESC_D]        = (int32_t) hparams.n_embd_head_k(layers[0].il);
         d[GGML_SJKVARN_DESC_RECBYTES] = (int32_t) sj_kvarn_rec_bytes[tier];
-        d[GGML_SJKVARN_DESC_HKV]      = (int32_t) hparams.n_head_kv(layers[0].il);
+        d[GGML_SJKVARN_DESC_HKV]      = (int32_t) sj_kvarn_desc_hkv();
         d[GGML_SJKVARN_DESC_B_OLD]    = (int32_t) st.B_prev;
         d[GGML_SJKVARN_DESC_BODY_TYPE] = tier == 1 ? sj_kvarn.edge_body_type : sj_kvarn.body_type;
         d[GGML_SJKVARN_DESC_TYPE_K]   = (int32_t) layers[0].k->type;
@@ -4139,7 +4801,7 @@ void llama_kv_cache::sj_kvarn_release_groups(uint32_t strm, uint32_t g0) {
         }
         GGML_ASSERT(sj_kvarn_ref[r] > 0);
         if (--sj_kvarn_ref[r] == 0) {
-            sj_kvarn_free.push_back(r);
+            sj_kvarn_free_put(r);
         }
         st.table[g] = -1;
     }
@@ -4163,6 +4825,9 @@ bool llama_kv_cache::sj_kvarn_alloc_groups(uint32_t strm, uint32_t g0, uint32_t 
             continue;
         }
         const int32_t r = sj_kvarn_free.back();
+        if (elastic_buf != nullptr) {
+            elastic_require_groups((uint32_t) r + 1); // fork (WIN0LOAN): the context maps ahead; this is the backstop
+        }
         sj_kvarn_free.pop_back();
         GGML_ASSERT(sj_kvarn_ref[r] == 0);
         sj_kvarn_ref[r] = 1;
@@ -4203,6 +4868,15 @@ int llama_kv_cache::get_sj_kvarn_layer_tier(int32_t il, uint32_t & bits_k, uint3
     return layer.sj_kvarn_tier;
 }
 
+size_t llama_kv_cache::sj_kvarn_sink_io_bytes(uint32_t n_sink, const ggml_tensor * t) const {
+    const size_t bytes = (size_t) n_sink*t->ne[0]*sizeof(ggml_fp16_t);
+    return sj_kvarn_hkv_local ? (bytes + t->nb[1] - 1)/t->nb[1]*t->nb[1] : bytes;
+}
+
+uint32_t llama_kv_cache::sj_kvarn_desc_hkv() const {
+    return sj_kvarn_hkv_local ? sj_kvarn_hkv_local : hparams.n_head_kv(layers[0].il);
+}
+
 ggml_tensor * llama_kv_cache::get_sj_kvarn_body(int32_t il) const {
     return layers.at(map_layer_ids.at(il)).body;
 }
@@ -4227,8 +4901,14 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
     }
     const int64_t started = ggml_time_us();
     const uint32_t original_B = st.B;
-    // fork SEALQ (see below). Opt-in (port, default off): LLAMA_SJ_KVARN_SEAL_QUEUE=1; unset or 0 = the base waits.
-    static const bool seal_queue_env = [] { const char * e = getenv("LLAMA_SJ_KVARN_SEAL_QUEUE"); return e && atoi(e) != 0; }();
+    // fork SEALQ (see below). Opt-in (port, default off): LLAMA_SJ_KVARN_SEAL_QUEUE=1 (or LLAMA_SELFCOMMIT=1 / LLAMA_Q4S_WIN=1 when unset); 0 = base waits.
+    const bool seal_queue_env = []() -> bool {
+        const char * e = getenv("LLAMA_SJ_KVARN_SEAL_QUEUE");
+        if (e && e[0] != '\0') {
+            return atoi(e) != 0;
+        }
+        return llama_selfcommit_enabled() || llama_q4s_win_enabled();
+    }();
     if (!seal_queue_env) {
         // The current batch is already queued for timing, but has not computed yet.
         ggml_backend_sched_synchronize(lctx->get_sched());
@@ -4310,6 +4990,12 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
         if (same) {
             seal_upload = (seal_upload_fn_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(gpu)),
                     "ggml_backend_cuda_upload_host_small");
+            if (seal_upload && llama_selfcommit_enabled()) {
+                static std::atomic<int> logged_selfcommit_seal{-1};
+                if (llama_log_once(logged_selfcommit_seal)) {
+                    LLAMA_LOG_WARN("[SELFCOMMIT] SJ-KVaRN stream-queued seal active\n");
+                }
+            }
         }
         if (seal_queue_env && !seal_upload) {
             // The current batch is already queued for timing, but has not computed yet.
@@ -4340,7 +5026,7 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
         d[GGML_SJKVARN_DESC_N] = st.N;
         d[GGML_SJKVARN_DESC_G] = sj_kvarn.group;
         d[GGML_SJKVARN_DESC_D] = hparams.n_embd_head_k(layers[0].il);
-        d[GGML_SJKVARN_DESC_HKV] = hparams.n_head_kv(layers[0].il);
+        d[GGML_SJKVARN_DESC_HKV] = sj_kvarn_desc_hkv();
         d[GGML_SJKVARN_DESC_TYPE_K] = layers[0].k->type;
         d[GGML_SJKVARN_DESC_TYPE_V] = layers[0].v->type;
         bool success = true;
@@ -4465,7 +5151,7 @@ void llama_kv_cache::b1_sj_rewind() {
         const int32_t r = st.table[*it];
         GGML_ASSERT(r >= 0 && sj_kvarn_ref[r] == 1);
         sj_kvarn_ref[r] = 0;
-        sj_kvarn_free.push_back(r);
+        sj_kvarn_free_put(r);
         st.table[*it] = -1;
     }
     std::vector<int32_t> table = std::move(st.table);
@@ -4565,7 +5251,7 @@ bool llama_kv_cache::b1_sj_seal(llama_context * lctx, int32_t il0, int32_t il1) 
             d[GGML_SJKVARN_DESC_N]         = v.N;
             d[GGML_SJKVARN_DESC_G]         = sj_kvarn.group;
             d[GGML_SJKVARN_DESC_D]         = hparams.n_embd_head_k(layers[0].il);
-            d[GGML_SJKVARN_DESC_HKV]       = hparams.n_head_kv(layers[0].il);
+            d[GGML_SJKVARN_DESC_HKV]       = sj_kvarn_desc_hkv();
             d[GGML_SJKVARN_DESC_TYPE_K]    = layers[0].k->type;
             d[GGML_SJKVARN_DESC_TYPE_V]    = layers[0].v->type;
             d[GGML_SJKVARN_DESC_RECBYTES]  = sj_kvarn_rec_bytes[tier];
@@ -4659,6 +5345,37 @@ uint32_t llama_kv_cache::sj_kvarn_next_B(uint32_t B, uint32_t G) const {
         B = std::max(B, sj_kvarn.sink + sj_kvarn.group*((G - sj_kvarn.tail - sj_kvarn.sink)/sj_kvarn.group));
     }
     return B;
+}
+
+void llama_kv_cache::sj_kvarn_step_seal(
+        uint32_t   B_in,
+        bool       draining_in,
+        uint32_t   pos0,
+        uint32_t   nt,
+        uint32_t & B_out,
+        bool     & draining_out) const {
+    B_out = B_in;
+    // adaptive tail: a flush becomes due when the tail reaches tail_max and runs down to `tail`. With
+    // flush_chunk set, a decode-sized ubatch seals at most flush_chunk groups and leaves the rest draining
+    // for the next ubatches, so the flush is spread over steps instead of stalling one token. Each step
+    // seals at least one group (group positions) while adding fewer than group, so the backlog shrinks
+    // every step and N - B_prev stays within tail_max + n_tokens, inside the ring. Prefill-sized
+    // ubatches take the whole remaining flush at once.
+    // [#197] full grid mode: the cell start G stands in for pos0 (the splitter keeps a ubatch inside one cell)
+    const uint32_t G = sj_kvarn_split_grid ? pos0 - pos0 % sj_kvarn_split_grid : pos0;
+    const bool due = sj_kvarn.tail_max == 0 || draining_in || (G > B_in && G - B_in >= sj_kvarn.tail_max);
+    draining_out = false;
+    if (due && G > sj_kvarn.sink + sj_kvarn.tail) {
+        uint32_t target = std::max(B_in, sj_kvarn.sink + sj_kvarn.group*((G - sj_kvarn.tail - sj_kvarn.sink)/sj_kvarn.group));
+        if (sj_kvarn.tail_max > 0 && sj_kvarn.flush_chunk > 0 && nt < sj_kvarn.group) {
+            const uint32_t limit = B_in + sj_kvarn.group*sj_kvarn.flush_chunk;
+            if (target > limit) {
+                target       = limit;
+                draining_out = true;
+            }
+        }
+        B_out = target;
+    }
 }
 
 uint32_t llama_kv_cache::sj_kvarn_replay_B(uint32_t end) const {
@@ -4837,6 +5554,13 @@ bool llama_kv_cache::sj_kvarn_truncate_body(uint32_t s, uint32_t p0) {
     st.B = st.B_prev = st.B_pending = B_new;
     st.draining = false;
     st.N = std::min<uint32_t>(st.N, p0);
+    // [W-REC-5 ring_lo] LLAMA_SJKVARN_RINGLO_RESET=1 (default off, own SJ-KVaRN identity gate): ring_lo is the lowest cell whose
+    // staging rows the ring holds. After the cut nothing below N is held above a stale ring_lo, and the re-prefill rewrites the
+    // rows from N up, so a ring_lo above the new N is lowered to N (without the reset it stays high: conservative, later cuts reopen less)
+    static const bool ringlo_reset = [] { const char * e = getenv("LLAMA_SJKVARN_RINGLO_RESET"); return e && atoi(e) != 0; }();
+    if (ringlo_reset && st.ring_lo > st.N) {
+        st.ring_lo = st.N;
+    }
     return true;
 }
 
@@ -5178,8 +5902,22 @@ kq_mask_deferred * kq_mask_deferred_find(const ggml_tensor * t) {
 }
 } // namespace
 
+// TREELITE-b: see llama-kv-cache.h
+static thread_local const ggml_tensor * g_kq_defer_blocked[4] = { nullptr, nullptr, nullptr, nullptr };
+
+void llama_kq_mask_defer_block(const ggml_tensor * const * masks, size_t n) {
+    for (size_t i = 0; i < 4; ++i) {
+        g_kq_defer_blocked[i] = i < n ? masks[i] : nullptr;
+    }
+}
+
 bool llama_kq_mask_deferred_set(const ggml_tensor * t, int64_t n_kv, std::vector<int32_t> && n_visible,
                                 const char * tag, bool has_host_ref) {
+    for (const ggml_tensor * b : g_kq_defer_blocked) {
+        if (b != nullptr && b == t) {
+            return false; // the caller fills the mask on the host
+        }
+    }
     if (!t || !t->data || t->type != GGML_TYPE_F16 || n_kv <= 0 || t->ne[0] != n_kv ||
             !ggml_is_contiguous(t) || ggml_nrows(t) != (int64_t) n_visible.size()) {
         return false;
@@ -5215,31 +5953,7 @@ bool llama_kq_mask_deferred_set(const ggml_tensor * t, int64_t n_kv, std::vector
     return true;
 }
 
-bool llama_kq_mask_deferred_get(const ggml_tensor * t, std::vector<int32_t> & n_visible, int64_t * n_kv,
-                                const char ** tag, bool * has_host_ref) {
-    std::lock_guard<std::mutex> lock(g_kq_deferred_mu);
-    auto * d = kq_mask_deferred_find(t);
-    if (!d) {
-        return false;
-    }
-    d->copied = true;
-    n_visible = d->n_visible;  // a copy: another context may replace the record after the lock is released
-    *n_kv     = d->n_kv;
-    if (tag) {
-        *tag = d->tag;
-    }
-    if (has_host_ref) {
-        *has_host_ref = d->has_host_ref;
-    }
-    return true;
-}
-
-void llama_kq_mask_deferred_fill_host(const ggml_tensor * t) {
-    std::lock_guard<std::mutex> lock(g_kq_deferred_mu);
-    auto * d = kq_mask_deferred_find(t);
-    if (!d) {
-        return;
-    }
+static void kq_mask_deferred_fill_host_locked(kq_mask_deferred * d) {
     const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f), drop = ggml_fp32_to_fp16(-INFINITY);
     for (size_t i = 0; i < d->n_visible.size(); ++i) {
         ggml_fp16_t * row = (ggml_fp16_t *) d->data + (uint64_t) d->n_kv*i;
@@ -5252,6 +5966,53 @@ void llama_kq_mask_deferred_fill_host(const ggml_tensor * t) {
         g_kq_deferred[index] = std::move(g_kq_deferred.back());
     }
     g_kq_deferred.pop_back();
+}
+
+bool llama_kq_mask_deferred_get(const ggml_tensor * t, std::vector<int32_t> & n_visible, int64_t * n_kv,
+                                const char ** tag, bool * has_host_ref) {
+    std::lock_guard<std::mutex> lock(g_kq_deferred_mu);
+    auto * d = kq_mask_deferred_find(t);
+    int64_t row0 = 0;
+    int64_t n_rows = d ? (int64_t) d->n_visible.size() : 0;
+    if (!d && t && t->view_src) {
+        d = kq_mask_deferred_find(t->view_src);
+        if (!d) {
+            return false;
+        }
+        const size_t row_bytes = (size_t) d->n_kv * sizeof(ggml_fp16_t);
+        const bool ok = t->type == GGML_TYPE_F16 && ggml_is_contiguous(t) && t->ne[0] == d->n_kv &&
+                t->nb[1] == row_bytes && t->view_offs % row_bytes == 0 &&
+                (const char *) t->data == (const char *) d->data + t->view_offs;
+        row0 = ok ? (int64_t) (t->view_offs / row_bytes) : -1;
+        n_rows = ok ? ggml_nrows(t) : 0;
+        if (!ok || row0 < 0 || n_rows <= 0 || row0 + n_rows > (int64_t) d->n_visible.size()) {
+            kq_mask_deferred_fill_host_locked(d);
+            return false;
+        }
+    }
+    if (!d) {
+        return false;
+    }
+    if (row0 + n_rows == (int64_t) d->n_visible.size()) {
+        d->copied = true;
+    }
+    n_visible.assign(d->n_visible.begin() + row0, d->n_visible.begin() + row0 + n_rows);  // a copy: another context may replace the record after the lock is released
+    *n_kv     = d->n_kv;
+    if (tag) {
+        *tag = d->tag;
+    }
+    if (has_host_ref) {
+        *has_host_ref = d->has_host_ref;
+    }
+    return true;
+}
+
+void llama_kq_mask_deferred_fill_host(const ggml_tensor * t) {
+    std::lock_guard<std::mutex> lock(g_kq_deferred_mu);
+    auto * d = kq_mask_deferred_find(t && t->view_src ? t->view_src : t);
+    if (d) {
+        kq_mask_deferred_fill_host_locked(d);
+    }
 }
 
 // the visible-cell count of each row, if the used cells are contiguous from 0 and ascending in position (no M-RoPE)
@@ -5385,7 +6146,7 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
 
         // fork: pack the common sequence-prefix mask without an intermediate F16 allocation.
         if (dst->ne[3] == 1 && causal_attn && swa_type == LLAMA_SWA_TYPE_NONE && !hparams.use_alibi && !block_uniform &&
-                n_tokens > 0 && !ubatch->is_pos_2d() && kq_mask_fast_enabled()) {
+                n_tokens > 0 && !ubatch->is_pos_2d() && kq_mask_fast_enabled() && !ubatch->is_ragged()) {
             const llama_seq_id seq_id = ubatch->seq_id[0][0];
             const auto & cells = v_cells.at(seq_to_stream[seq_id]);
             bool ok = n_kv <= (int64_t) cells.size();
@@ -5481,6 +6242,11 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
 
     GGML_ASSERT(n_tokens%n_stream == 0);
 
+    // LLAMA_VERIFY_RAGGED: one mask [n_kv, n_tokens, 1, 1], rows stream-major; the fill below masks every row against
+    // its own sequence's stream (v_cells[seq_to_stream[seq]]), so one run over all rows is the per-stream fill
+    const bool ragged = ubatch->is_ragged() && this->n_stream > 1;
+    GGML_ASSERT(!ragged || (n_stream == 1 && rows == nullptr));
+
     // n_tps == n_tokens_per_stream
     const int64_t n_tps = n_tokens/n_stream;
 
@@ -5511,7 +6277,7 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
     };
 
     if (n_stream == 1 && causal_attn && swa_type == LLAMA_SWA_TYPE_NONE && !hparams.use_alibi && n_tokens > 0 &&
-            rows == nullptr && !block_uniform && kq_mask_fast_enabled()) {
+            rows == nullptr && !block_uniform && kq_mask_fast_enabled() && !ragged) {
         const llama_seq_id seq_id = ubatch->seq_id[0][0];
         const auto & cells = v_cells.at(seq_to_stream[seq_id]);
         bool ok = n_kv <= (int64_t) cells.size();
@@ -5607,7 +6373,18 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             GGML_ASSERT(attn_mask.rows->ne[0] == dst->ne[0] && attn_mask.rows->ne[1] == dst->ne[3]);
         }
 
-        set_input_kq_mask(dst, ubatch, causal_attn, rows, attn_mask.block_uniform);
+        // TREE1SEQ: the tree's ubatch fills the mask on the host (no deferred device fill) and gets the ancestor bits
+        const bool tree = tree1seq_live(ubatch);
+        set_input_kq_mask(dst, ubatch, causal_attn, rows, attn_mask.block_uniform, /*allow_defer=*/ !tree);
+        if (tree) {
+            GGML_ASSERT(rows == nullptr && "TREE1SEQ: kv_rows not supported");
+            tree1seq_patch_mask(dst, ubatch);
+        }
+
+        // INKKV debug (LLAMA_INKKV_SWA_CHECK=1, off by default): llama-kv-cache-swacheck.cpp (not on a TREE1SEQ mask)
+        if (n_swa > 0 && rows == nullptr && causal_attn && !attn_mask.block_uniform && !tree) {
+            check_swa_mask(dst, ubatch);
+        }
     }
 }
 
@@ -5656,6 +6433,62 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
+void llama_kv_cache::set_input_past_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
+    GGML_ASSERT(dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    const int64_t n_kv     = dst->ne[0];
+    const int64_t n_tps    = dst->ne[1];
+    const int64_t n_stream = dst->ne[3];
+    const uint32_t n_tok   = ubatch->n_tokens;
+
+    llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+    std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+    for (uint32_t i = 0; i < n_tok; ++i) {
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+        seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+    }
+
+    auto fill_past = [&](auto * data, auto mask_keep, auto mask_drop) {
+        for (int64_t s = 0; s < n_stream; ++s) {
+            for (int64_t ii = 0; ii < n_tps; ++ii) {
+                const uint32_t i = (uint32_t) (s * n_tps + ii);
+                const uint64_t idst = (uint64_t) n_kv * i;
+                if (i >= n_tok) {
+                    std::fill(data + idst, data + idst + n_kv, mask_drop);
+                    continue;
+                }
+                const llama_seq_id seq_id = ubatch->seq_id[i][0];
+                const auto & cells        = v_cells.at(seq_to_stream.at(seq_id));
+                const llama_pos p1        = ubatch->pos[i];
+                const llama_pos p_min     = seq_pos_min[seq_id];
+                for (int64_t j = 0; j < n_kv; ++j) {
+                    if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
+                        data[idst + j] = mask_drop;
+                        continue;
+                    }
+                    const llama_pos p0 = cells.pos_get(j);
+                    if (p0 >= p_min || (causal_attn && p0 > p1)) {
+                        data[idst + j] = mask_drop;
+                        continue;
+                    }
+                    if (swa_type != LLAMA_SWA_TYPE_NONE && p0 >= (llama_pos) n_swa_sink &&
+                            llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                        data[idst + j] = mask_drop;
+                        continue;
+                    }
+                    data[idst + j] = mask_keep;
+                }
+            }
+        }
+    };
+
+    if (dst->type == GGML_TYPE_F16) {
+        fill_past((ggml_fp16_t *) dst->data, ggml_fp32_to_fp16(0.0f), ggml_fp32_to_fp16(-INFINITY));
+    } else {
+        fill_past((float *) dst->data, 0.0f, -INFINITY);
+    }
+}
+
 // INKKV v2: far mask of the SJ-KVaRN base: cells hold one sequence at their positions with no holes, so the cells at
 // distance >= extent from row i are the prefix [0, cell_of(pos_i - extent + 1)) of the occupied cells
 int64_t llama_kv_cache::set_input_sj_far_mask(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
@@ -5681,8 +6514,10 @@ int64_t llama_kv_cache::set_input_sj_far_mask(ggml_tensor * dst, const llama_uba
     int64_t nk_check_far_end = 0;
     // several streams (dst->ne[3] > 1): every stream's far node reads its own view of this mask, and the input copy
     // of a view never matches the deferred record of the whole tensor (the mask would reach the card unfilled:
-    // non-finite logits with 2+ sequences in one decode). Those masks are filled on the host below.
-    if (llama_nk_dev_mask_enabled() && !packed && kq_mask_defer_ok && dst->buffer != nullptr && dst->ne[3] == 1 &&
+    // non-finite logits with 2+ sequences in one decode). Those masks are filled on the host below. So is the one-plane
+    // mask of a ragged ubatch (LLAMA_VERIFY_RAGGED): its stream nodes read row views of it.
+    if (llama_nk_dev_mask_enabled() && !packed && kq_mask_defer_ok && !tree1seq_live(ubatch) && dst->buffer != nullptr && dst->ne[3] == 1 &&
+            !ubatch->is_ragged() &&
             ggml_backend_buffer_is_host(dst->buffer) && ggml_is_contiguous(dst) && T > 0 && n_kv > 0) {
         std::vector<int32_t> counts((size_t) T, 0);
         int64_t far_end = 0;
@@ -6057,65 +6892,96 @@ int64_t llama_kv_cache::set_input_inklsa_sj(
         return -1;
     }
     GGML_ASSERT(in.sj_mode && kv_swa != nullptr && sj_kvarn.enabled());
-    const llama_seq_id seq = ubatch->seq_id[0][0];
-    const uint32_t strm = seq_to_stream.at(seq);
-    const auto & cells = v_cells.at(strm);
-    llama_pos p0 = ubatch->pos[0], p1 = ubatch->pos[0];
-    for (int64_t i = 0; i < T; ++i) {
-        GGML_ASSERT(ubatch->seq_id[i][0] == seq && "INKLSA-SJ: one sequence per ubatch");
-        p0 = std::min(p0, ubatch->pos[i]);
-        p1 = std::max(p1, ubatch->pos[i]);
-        GGML_ASSERT((uint32_t) ubatch->pos[i] < cells.size() && !cells.is_empty(ubatch->pos[i]) &&
-                cells.pos_get(ubatch->pos[i]) == ubatch->pos[i] && "INKLSA-SJ: needs cells == positions");
+    const bool    ragged = ubatch->is_ragged();
+    const int64_t ns     = std::max<int64_t>(1, (int64_t) ubatch->n_seqs_unq);
+    GGML_ASSERT(ns == (int64_t) in.active_streams.size() && ns == (int64_t) in.stream_n_kv.size() &&
+            ns == (int64_t) in.stream_sparse.size());
+    GGML_ASSERT(ragged || T % ns == 0);
+
+    struct sj_stream_span {
+        llama_seq_id seq      = 0;
+        uint32_t     strm     = 0;
+        uint32_t     strm_swa = 0;
+        int64_t      r0       = 0;
+        int64_t      nr       = 0;
+        llama_pos    p0       = 0;
+        llama_pos    p1       = 0;
+    };
+    std::vector<sj_stream_span> spans((size_t) ns);
+    for (int64_t s = 0; s < ns; ++s) {
+        auto & sp = spans[(size_t) s];
+        sp.r0 = ragged ? (int64_t) ubatch->set_first((uint32_t) s) : s * (T / ns);
+        sp.nr = ragged ? (int64_t) ubatch->set_rows((uint32_t) s)  : (T / ns);
+        GGML_ASSERT(sp.nr > 0 && sp.r0 >= 0 && sp.r0 + sp.nr <= T);
+        sp.seq      = ubatch->seq_id[sp.r0][0];
+        sp.strm     = seq_to_stream.at(sp.seq);
+        sp.strm_swa = kv_swa->seq_to_stream.at(sp.seq);
+        GGML_ASSERT(sp.strm == in.active_streams[(size_t) s]);
+        const auto & cells = v_cells.at(sp.strm);
+        sp.p0 = ubatch->pos[sp.r0];
+        sp.p1 = ubatch->pos[sp.r0];
+        for (int64_t i = sp.r0; i < sp.r0 + sp.nr; ++i) {
+            GGML_ASSERT(ubatch->seq_id[i][0] == sp.seq && "INKLSA-SJ: contiguous per-stream rows required");
+            sp.p0 = std::min(sp.p0, ubatch->pos[i]);
+            sp.p1 = std::max(sp.p1, ubatch->pos[i]);
+            GGML_ASSERT((uint32_t) ubatch->pos[i] < cells.size() && !cells.is_empty(ubatch->pos[i]) &&
+                    cells.pos_get(ubatch->pos[i]) == ubatch->pos[i] && "INKLSA-SJ: needs cells == positions");
+        }
     }
 
     if (in.u_blk64 && in.u_blk64->buffer && in.u_cells && in.u_cells->buffer) {
-        const auto & cells_swa = kv_swa->v_cells.at(kv_swa->seq_to_stream.at(seq));
-        const int64_t b0 = (int64_t) p0 / B;
-        const int64_t b1 = (int64_t) p1 / B;
-        const int64_t p_need_lo = b0 * B;
-        const int64_t span = (int64_t) p1 - p_need_lo + 1;
-        std::vector<int32_t> pos_to_swa(span, -1);
-        const uint32_t swa_lim = cells_swa.used_max_p1();
-        for (uint32_t j = 0; j < swa_lim; ++j) {
-            if (!cells_swa.is_empty(j) && cells_swa.seq_has(j, seq)) {
-                const llama_pos ps = cells_swa.pos_get(j);
-                if (ps >= p_need_lo && ps <= p1) {
-                    pos_to_swa[ps - p_need_lo] = (int32_t) j;
-                }
-            }
-        }
+        const int64_t kv_size_swa = (int64_t) kv_swa->get_size();
         std::vector<int64_t> u64;
         std::vector<int32_t> ucells;
         u64.reserve((size_t) in.n_u);
         ucells.reserve((size_t) (in.n_u * B));
-        bool missing_prefix = false;
-        for (int64_t b = b0; b <= b1; ++b) {
-            if (b * B + B - 1 > p1) {
-                continue; // incomplete block: will be indexed when its last token arrives
-            }
-            bool complete = true;
-            for (int64_t k = 0; k < B; ++k) {
-                if (pos_to_swa[b * B + k - p_need_lo] < 0) {
-                    complete = false;
-                    break;
+        for (int64_t s = 0; s < ns; ++s) {
+            const auto & sp        = spans[(size_t) s];
+            const auto & cells_swa = kv_swa->v_cells.at(sp.strm_swa);
+            const int64_t b0       = (int64_t) sp.p0 / B;
+            const int64_t b1       = (int64_t) sp.p1 / B;
+            const int64_t p_need_lo = b0 * B;
+            const int64_t span_len  = (int64_t) sp.p1 - p_need_lo + 1;
+            std::vector<int32_t> pos_to_swa((size_t) span_len, -1);
+            const uint32_t swa_lim = cells_swa.used_max_p1();
+            for (uint32_t j = 0; j < swa_lim; ++j) {
+                if (!cells_swa.is_empty(j) && cells_swa.seq_has(j, sp.seq)) {
+                    const llama_pos ps = cells_swa.pos_get(j);
+                    if (ps >= p_need_lo && ps <= sp.p1) {
+                        pos_to_swa[(size_t) (ps - p_need_lo)] = (int32_t) j;
+                    }
                 }
             }
-            if (complete) {
-                u64.push_back(b);
+            const int64_t idx_base = (int64_t) sp.strm * in.idx_cap;
+            const int64_t swa_base = (int64_t) sp.strm_swa * kv_size_swa;
+            bool missing_prefix = false;
+            for (int64_t b = b0; b <= b1; ++b) {
+                if (b * B + B - 1 > sp.p1) {
+                    continue; // incomplete block: will be indexed when its last token arrives
+                }
+                bool complete = true;
                 for (int64_t k = 0; k < B; ++k) {
-                    ucells.push_back(pos_to_swa[b * B + k - p_need_lo]);
+                    if (pos_to_swa[(size_t) (b * B + k - p_need_lo)] < 0) {
+                        complete = false;
+                        break;
+                    }
                 }
-            } else {
-                missing_prefix = true;
+                if (complete) {
+                    u64.push_back(idx_base + b);
+                    for (int64_t k = 0; k < B; ++k) {
+                        ucells.push_back((int32_t) (swa_base + pos_to_swa[(size_t) (b * B + k - p_need_lo)]));
+                    }
+                } else {
+                    missing_prefix = true;
+                }
             }
-        }
-        if (missing_prefix) {
-            // deep mid-block seq_rm left kv_swa without this block's prefix: invalidate index so sparse falls back to dense
-            lsa_idx_invalidate("inklsa_sj_partial_block", (int32_t) strm);
+            if (missing_prefix) {
+                // deep mid-block seq_rm left kv_swa without this block's prefix: invalidate this stream's index only
+                lsa_idx_invalidate("inklsa_sj_partial_block", (int32_t) sp.strm);
+            }
         }
         GGML_ASSERT((int64_t) u64.size() <= in.n_u && "INKLSA-SJ: completed blocks exceed planned n_u");
-        const int64_t dummy_row = in.idx_cap - 1;
+        const int64_t dummy_row = (int64_t) spans[0].strm * in.idx_cap + (in.idx_cap - 1);
         while ((int64_t) u64.size() < in.n_u) {
             u64.push_back(dummy_row);
             for (int64_t k = 0; k < B; ++k) {
@@ -6128,9 +6994,9 @@ int64_t llama_kv_cache::set_input_inklsa_sj(
 
     if (in.onehot && in.onehot->buffer) {
         const int64_t nkv = in.onehot->ne[1], nh = in.onehot->ne[2];
-        std::vector<float> oh(nkv * nh, 0.0f);
+        std::vector<float> oh((size_t) (nkv * nh), 0.0f);
         for (int64_t h = 0; h < nh; ++h) {
-            oh[h * nkv + h / (nh / nkv)] = 1.0f;
+            oh[(size_t) (h * nkv + h / (nh / nkv))] = 1.0f;
         }
         ggml_backend_tensor_set(in.onehot, oh.data(), 0, ggml_nbytes(in.onehot));
     }
@@ -6140,49 +7006,67 @@ int64_t llama_kv_cache::set_input_inklsa_sj(
     }
 
     const int64_t n_kv = in.sj_m3->ne[0];
-    GGML_ASSERT(in.sj_m3->type == GGML_TYPE_F16 && in.sj_m3->ne[1] == T && in.sj_m3->ne[2] == 1 && in.sj_m3->ne[3] == 1);
-    const int64_t b_lo = in.sinks / B;
-    const int64_t b_hi = std::max<int64_t>(b_lo, ((int64_t) p0 - in.window + 1) / B);
-    std::vector<float> elig(in.n_blk, -INFINITY);
-    int64_t n_elig = 0;
-    for (int64_t b = b_lo; b < std::min(b_hi, in.n_blk); ++b) {
-        bool ok = true;
-        for (uint32_t c = (uint32_t) (b * B); ok && c < (uint32_t) (b * B + B); ++c) {
-            ok = c < cells.size() && !cells.is_empty(c) && cells.pos_get(c) == (llama_pos) c && cells.seq_has(c, seq);
-        }
-        if (ok) {
-            elig[b] = 0.0f;
-            n_elig++;
-        }
-    }
+    GGML_ASSERT(in.sj_m3->type == GGML_TYPE_F16 && in.sj_m3->ne[1] * in.sj_m3->ne[3] == T &&
+            in.sj_m3->ne[2] == 1 && in.sj_m3->ne[3] == (ragged ? 1 : ns));
+    GGML_ASSERT(in.elig->type == GGML_TYPE_F32 && in.elig->ne[0] == in.n_blk && in.elig->ne[1] == ns);
 
     const ggml_fp16_t f16_zero = ggml_fp32_to_fp16(0.0f);
     const ggml_fp16_t f16_ninf = ggml_fp32_to_fp16(-INFINITY);
     const ggml_fp16_t f16_sel  = ggml_fp32_to_fp16(GGML_LSA_MASK_SEL);
-    std::vector<ggml_fp16_t> m3(n_kv * T, f16_ninf);
+    std::vector<float>       elig((size_t) (in.n_blk * ns), -INFINITY);
+    std::vector<ggml_fp16_t> m3((size_t) (n_kv * T), f16_ninf);
     int64_t far_end = 0;
-    for (int64_t t = 0; t < T; ++t) {
-        const llama_pos pf = ubatch->pos[t] - (llama_pos) extent;
-        if (pf < 0) {
-            continue;
-        }
-        const int64_t c1 = std::min<int64_t>(n_kv, std::min<int64_t>(cells.used_max_p1(), sj_kvarn_cell_of(strm, pf + 1)));
-        ggml_fp16_t * row = m3.data() + t * n_kv;
-        for (int64_t j = 0; j < c1; ++j) {
-            if (!cells.is_empty(j) && cells.seq_has(j, seq) && cells.pos_get(j) <= pf) {
-                if (j >= in.sinks && j < b_hi * B && elig[j / B] == 0.0f) {
-                    row[j] = f16_sel;
-                } else {
-                    row[j] = f16_zero;
+
+    const int64_t b_lo = in.sinks / B;
+    for (int64_t s = 0; s < ns; ++s) {
+        const auto & sp        = spans[(size_t) s];
+        const auto & cells     = v_cells.at(sp.strm);
+        const int64_t n_kv_s   = std::min<int64_t>(n_kv, in.stream_n_kv[(size_t) s]);
+        const int64_t n_blk_s  = n_kv_s / B;
+        const bool    s_sparse = in.stream_sparse[(size_t) s];
+        float *       elig_s   = elig.data() + s * in.n_blk;
+        int64_t       b_hi     = b_lo;
+        int64_t       n_elig   = 0;
+
+        if (s_sparse) {
+            b_hi = std::max<int64_t>(b_lo, ((int64_t) sp.p0 - in.window + 1) / B);
+            for (int64_t b = b_lo; b < std::min(b_hi, n_blk_s); ++b) {
+                bool ok = true;
+                for (uint32_t c = (uint32_t) (b * B); ok && c < (uint32_t) (b * B + B); ++c) {
+                    ok = c < cells.size() && !cells.is_empty(c) && cells.pos_get(c) == (llama_pos) c && cells.seq_has(c, sp.seq);
                 }
-                far_end = std::max<int64_t>(far_end, j + 1);
+                if (ok) {
+                    elig_s[b] = 0.0f;
+                    n_elig++;
+                }
             }
         }
+
+        for (int64_t t = sp.r0; t < sp.r0 + sp.nr; ++t) {
+            const llama_pos pf = ubatch->pos[t] - (llama_pos) extent;
+            if (pf < 0) {
+                continue;
+            }
+            const int64_t c1 = std::min<int64_t>(n_kv_s, std::min<int64_t>(cells.used_max_p1(), sj_kvarn_cell_of(sp.strm, pf + 1)));
+            ggml_fp16_t * row = m3.data() + t * n_kv;
+            for (int64_t j = 0; j < c1; ++j) {
+                if (!cells.is_empty(j) && cells.seq_has(j, sp.seq) && cells.pos_get(j) <= pf) {
+                    if (s_sparse && j >= in.sinks && j < b_hi * B && elig_s[j / B] == 0.0f) {
+                        row[j] = f16_sel;
+                    } else {
+                        row[j] = f16_zero;
+                    }
+                    far_end = std::max<int64_t>(far_end, j + 1);
+                }
+            }
+        }
+
+        if (n_elig == 0 && n_blk_s > 0) {
+            // no droppable blocks exist (m3 has zero f16_sel entries): keep softmax finite (avoid 0/0 NaN in votes)
+            elig_s[0] = 0.0f;
+        }
     }
-    if (n_elig == 0 && !elig.empty()) {
-        // no droppable blocks exist (m3 has zero f16_sel entries): keep softmax finite (avoid 0/0 NaN in votes)
-        elig[0] = 0.0f;
-    }
+
     ggml_backend_tensor_set(in.elig,  elig.data(), 0, ggml_nbytes(in.elig));
     ggml_backend_tensor_set(in.sj_m3, m3.data(),   0, ggml_nbytes(in.sj_m3));
     return far_end;
@@ -6220,10 +7104,62 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
         }
     }
 
+    // LLAMA_Q4S_TREE stage 1: on a live 1-sequence tree verify ubatch, resolve each tree column's
+    // predecessors along its own parent chain so sibling columns sharing a depth never contaminate PLE hashes.
+    const tree1seq_state * tree_live = nullptr;
+    llama_seq_id tree_seq = -1;
+    std::vector<int32_t> row_to_col;
+    if (!by_order && !tree1.empty()) {
+        for (const auto & [seq, t] : tree1) {
+            if (!t.live) {
+                continue;
+            }
+            for (size_t c = 0; c < t.col_ubpos.size(); ++c) {
+                if (t.col_ubpos[c] == ubatch.pos) {
+                    tree_live = &t;
+                    tree_seq  = seq;
+                    break;
+                }
+            }
+            if (tree_live != nullptr) {
+                break;
+            }
+        }
+        if (tree_live != nullptr) {
+            row_to_col.assign(n_tokens, -1);
+            for (size_t c = 0; c < tree_live->col_ubpos.size(); ++c) {
+                if (tree_live->col_ubpos[c] == ubatch.pos &&
+                        tree_live->col_ub[c] >= 0 && (uint32_t) tree_live->col_ub[c] < n_tokens) {
+                    row_to_col[(uint32_t) tree_live->col_ub[c]] = (int32_t) c;
+                }
+            }
+        }
+    }
+
     for (uint32_t i = 0; i < n_tokens; ++i) {
         // TODO: a token that belongs to more than one sequence has an ambiguous history.
         //       the n-gram architectures have to reject such batches
         const llama_seq_id seq_id = ubatch.seq_id[i][0];
+
+        if (tree_live != nullptr && seq_id == tree_seq && row_to_col[i] >= 0) {
+            int32_t cur   = row_to_col[i];
+            int32_t above = 0;
+            for (uint32_t d = 1; d <= n; ++d) {
+                if (cur >= 0) {
+                    cur = tree_live->parent[(size_t) cur];
+                }
+                if (cur >= 0 && tree_live->col_ubpos[(size_t) cur] == ubatch.pos) {
+                    res[i*n + (n - d)] = ubatch.token[tree_live->col_ub[(size_t) cur]];
+                } else {
+                    above++;
+                    const llama_pos p = tree_live->pos0 - (llama_pos) above;
+                    if (p >= 0) {
+                        res[i*n + (n - d)] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
+                    }
+                }
+            }
+            continue;
+        }
 
         for (uint32_t j = 0; j < n; ++j) {
             const llama_pos d = (llama_pos) (n - j);
@@ -6242,7 +7178,8 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
                 continue;
             }
 
-            res[i*n + j] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
+            const llama_token tok = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
+            res[i*n + j] = tok == sj_kvarn_ple_embd_marker ? hparams.ple_embd_token : tok;
         }
     }
 }
@@ -6412,7 +7349,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
     // between tasks, after llama_synchronize, so no in-flight GPU write can race
     // the read. So the flat read sees the real, complete KV content.
 
-    if (sj_kvarn.enabled()) {
+    if (sj_kvarn.enabled() && !sj_kvarn_swa) {
         if (flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT) {
             state_write_sj_ckpt(io, seq_id); // [#240] the exact checkpoint section alone
             return;
@@ -6426,10 +7363,18 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
+    if (sj_kvarn_swa) {
+        const auto cfg = sj_kvarn_swa_state_config();
+        const uint32_t magic = 0x57534a53u, n_cfg = cfg.size(); // "SJSW"
+        io.write(&magic, sizeof(magic));
+        io.write(&n_cfg, sizeof(n_cfg));
+        io.write(cfg.data(), cfg.size()*sizeof(int64_t));
+    }
+
     // [EVALFLAG] keep the cell layout of the sequence: masked SWA cells are saved too, and each cell's index and the
     // stream head follow the cell count, so the load puts every cell back where it was and attention sums over the
     // cells in the same order as before the save
-    const bool keep_layout = (flags & LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) && seq_id != -1;
+    const bool keep_layout = sj_kvarn_swa || ((flags & LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) && seq_id != -1);
 
     io.write(&n_stream, sizeof(n_stream));
 
@@ -6509,7 +7454,7 @@ void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama
     // restored K bypasses the graph: LSA index cache rebuilds on the next graph. LLAMA_LSA_MULTI=1: only the restored
     // sequence's stream (its caches are keyed by the sequence id; the other slots keep theirs)
     lsa_idx_invalidate("state_read", llama_lsa_stream_of(seq_id)); // -1 (every stream) unless LLAMA_LSA_MULTI
-    if (sj_kvarn.enabled() && !other) {
+    if (sj_kvarn.enabled() && !sj_kvarn_swa && !other) {
         // see the matching refusal in state_read_sinfo (block KV streaming is refused at construction anyway)
         if (kv_stream_runtime.runtime != nullptr) {
             throw std::runtime_error(
@@ -6555,6 +7500,11 @@ void llama_kv_cache::state_mirror_cell_ext(const llama_kv_cache & source, const 
     }
 }
 
+static bool kv_empty_restore_clear_enabled() {
+    const char * env = getenv("LLAMA_KV_EMPTY_RESTORE_CLEAR");
+    return env != nullptr && atoi(env) != 0;
+}
+
 void llama_kv_cache::state_read_sinfo(
         llama_io_read_i & io,
            llama_seq_id   seq_id,
@@ -6575,7 +7525,7 @@ const slot_info_vec_t *   sinfos_in) {
     // dirty-row bookkeeping, layer maps) plus bumps the generation counter that
     // keys the graph cache, so a restored state is consistent for the runtime.
 
-    if (sj_kvarn.enabled()) {
+    if (sj_kvarn.enabled() && !sj_kvarn_swa) {
         if (sinfos_in) {
             throw std::runtime_error("SJ-KVaRN cache: an SJ-KVaRN cache cannot mirror another cache's restored layout");
         }
@@ -6604,6 +7554,23 @@ const slot_info_vec_t *   sinfos_in) {
     // checkpoints the server takes on plain models too; the hybrid wrappers keep SJ-KVaRN attention out of them)
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
         return;
+    }
+
+    if (sj_kvarn_swa) {
+        const auto cfg = sj_kvarn_swa_state_config();
+        uint32_t magic, n_cfg;
+        io.read(&magic, sizeof(magic));
+        io.read(&n_cfg, sizeof(n_cfg));
+        if (magic != 0x57534a53u || n_cfg != cfg.size()) {
+            throw std::runtime_error("SJ-KVaRN SWA: incompatible saved-state header");
+        }
+        for (int64_t value : cfg) {
+            int64_t saved;
+            io.read(&saved, sizeof(saved));
+            if (saved != value) {
+                throw std::runtime_error("SJ-KVaRN SWA: saved-state configuration differs");
+            }
+        }
     }
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
@@ -6658,16 +7625,34 @@ const slot_info_vec_t *   sinfos_in) {
             continue;
         }
 
+        if (sj_kvarn_swa && cell_count > v_cells[strm].size()) {
+            throw std::runtime_error("SJ-KVaRN SWA: saved cell count exceeds cache capacity");
+        }
+        if (sj_kvarn_swa && single_seq && mirror_used) {
+            throw std::runtime_error("SJ-KVaRN SWA: a saved sequence has multiple populated streams");
+        }
+
         slot_info sinfo;
 
         // [EVALFLAG] the saved cell layout (see state_write)
         std::vector<uint32_t> layout;
         uint32_t layout_head = 0;
-        if ((flags & LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) && seq_id != -1) {
+        if (sj_kvarn_swa || ((flags & LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) && seq_id != -1)) {
             io.read(&layout_head, sizeof(layout_head));
             layout.resize(cell_count);
             for (uint32_t i = 0; i < cell_count; ++i) {
                 io.read(&layout[i], sizeof(layout[i]));
+            }
+        }
+
+        if (sj_kvarn_swa) {
+            if (layout_head > v_cells[strm].size()) {
+                throw std::runtime_error("SJ-KVaRN SWA: saved stream head exceeds cache capacity");
+            }
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                if (layout[i] >= v_cells[strm].size() || (i > 0 && layout[i] <= layout[i - 1])) {
+                    throw std::runtime_error("SJ-KVaRN SWA: invalid saved cell layout");
+                }
             }
         }
 
@@ -6699,6 +7684,17 @@ const slot_info_vec_t *   sinfos_in) {
     // one sequence: the mirrored cache restored cells for it, so this cache must have restored some as well
     if (seq_id != -1 && sinfos_in && !mirror_used && !(*sinfos_in)[seq_to_stream[seq_id]].empty()) {
         throw std::runtime_error("failed to restore kv cache: mirrored cache holds cells this one does not");
+    }
+
+    // LLAMA_KV_EMPTY_RESTORE_CLEAR=1 (default off): a single-sequence state with no cells empties the destination
+    // sequence, like a state with cells replaces it. Off: the destination keeps its old cells (the base behaviour).
+    // Only when no stream of the file held cells: an empty stream must not clear cells restored from an earlier one.
+    // SJ-KVaRN sliding-window half: always (the full-attention SJ half clears its sequence too, see
+    // state_read_sj_kvarn), so both halves of the iSWA pair stay consistent.
+    if (sj_kvarn_swa && seq_id != -1 && !mirror_used) {
+        seq_rm(seq_id, -1, -1);
+    } else if (seq_id != -1 && !mirror_used && kv_empty_restore_clear_enabled()) {
+        seq_rm(seq_id, -1, -1);
     }
 }
 
@@ -6776,6 +7772,18 @@ static const char * sj_kvarn_body_name(int64_t body_type) {
     }
 }
 
+std::vector<int64_t> llama_kv_cache::sj_kvarn_swa_state_config() const {
+    const auto cfg = sj_kvarn_state_cfg(sj_kvarn, type_k(), type_v(), sj_kvarn_fused_rot_on,
+            sj_kvarn_rec_bytes, sj_kvarn_n_layers_edge, {});
+    std::vector<int64_t> values = { 1, n_swa, swa_type, get_size(), (int64_t) layers.size() };
+    for (const auto & field : cfg) { values.push_back(field.value); }
+    for (const auto & layer : layers) {
+        values.insert(values.end(), { layer.il, hparams.n_head_kv(layer.il),
+                (int64_t) layer.k->nb[1], (int64_t) layer.v->nb[1] });
+    }
+    return values;
+}
+
 void llama_kv_cache::state_write_sj_kvarn(llama_io_write_i & io, llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
     if (seq_id == -1 && n_stream > 1) {
@@ -6796,13 +7804,15 @@ void llama_kv_cache::state_write_sj_kvarn(llama_io_write_i & io, llama_seq_id se
     const auto & cells = v_cells[strm];
 
     // the sequence must hold exactly the cells [0, n) with positions from 0 that never decrease (position i at cell i without M-RoPE), and nothing may lie above it
+    // (a draft cache may start later and skip positions: it has no image rows)
     uint32_t n = 0;
     for (uint32_t i = 0; i < cells.size(); ++i) {
         if (cells.is_empty(i) || (seq_id != -1 && !cells.seq_has(i, seq_id))) {
             continue;
         }
         const llama_pos pos = cells.pos_get(i);
-        if (i != n || (i == 0 ? pos != 0 : pos < cells.pos_get(i - 1)) || (!has_cell_ext() && pos != (llama_pos) i)) {
+        if (i != n || (i == 0 ? (sj_kvarn.draft ? pos < 0 : pos != 0) : pos < cells.pos_get(i - 1)) ||
+                (!has_cell_ext() && !sj_kvarn.draft && pos != (llama_pos) i)) {
             throw std::runtime_error("SJ-KVaRN cache: cannot save state: the sequence does not hold a contiguous prefix [0, n)");
         }
         ++n;
@@ -6848,6 +7858,12 @@ void llama_kv_cache::state_write_sj_kvarn(llama_io_write_i & io, llama_seq_id se
         lf.push_back({ "wush_layers", (int64_t) sj_wush.size() });
         lf.push_back({ "wush_hash",   (int64_t) sj_wush_hash });
     }
+    if (sj_kvarn_kunrot_on) { // INKKV candidate A: K rows in the un-rotated basis; absent = rotated (older states)
+        lf.push_back({ "k_domain_unrotated", 1 });
+    }
+    if (sj_kvarn_hkv_local) { // LLAMA_TSPLIT_SJKV_HEADS: F16 sink rows are stored per device (head slice per row)
+        lf.push_back({ "tsplit_sjkv_heads_local", (int64_t) sj_kvarn_hkv_local });
+    }
     const auto cfg = sj_kvarn_state_cfg(sj_kvarn, layers[0].k->type, layers[0].v->type, sj_kvarn_fused_rot_on,
             sj_kvarn_rec_bytes, sj_kvarn_n_layers_edge, lf);
     const uint32_t n_cfg = cfg.size();
@@ -6868,6 +7884,8 @@ void llama_kv_cache::state_write_sj_kvarn(llama_io_write_i & io, llama_seq_id se
     const uint32_t n_sink = std::min(S, n);
     const uint32_t n_rec  = (B - S)/G;
 
+    tree1seq_async_sync();
+
     for (const auto & layer : layers) {
         ggml_tensor * tk = layer.k;
         ggml_tensor * tv = layer.v;
@@ -6877,8 +7895,9 @@ void llama_kv_cache::state_write_sj_kvarn(llama_io_write_i & io, llama_seq_id se
         io.write_tensor(tv, ov, (size_t) n_sink*rv);
         if (sj_kvarn.sink_type == GGML_TYPE_F16) {
             // appended fp16 sink storage: position p at (S + cap)*row + p*n_embd*2 (see the sj_kvarn attention)
-            io.write_tensor(tk, ok + (size_t) (S + sj_kvarn_cap)*rk, (size_t) n_sink*tk->ne[0]*sizeof(ggml_fp16_t));
-            io.write_tensor(tv, ov + (size_t) (S + sj_kvarn_cap)*rv, (size_t) n_sink*tv->ne[0]*sizeof(ggml_fp16_t));
+            // LLAMA_TSPLIT_SJKV_HEADS: every device packs its own heads' sinks, so whole rows move
+            io.write_tensor(tk, ok + (size_t) (S + sj_kvarn_cap)*rk, sj_kvarn_sink_io_bytes(n_sink, tk));
+            io.write_tensor(tv, ov + (size_t) (S + sj_kvarn_cap)*rv, sj_kvarn_sink_io_bytes(n_sink, tv));
         }
         for (int is_v = 0; is_v < 2; ++is_v) {
             ggml_tensor * t = is_v ? tv : tk;
@@ -6938,6 +7957,11 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
     if (n == 0) {
         if (seq_id == -1) {
             clear(true);
+        } else if (sj_kvarn_empty_restore_clear) {
+            seq_rm(seq_id, -1, -1); // full-attention half of an iSWA pair with an SJ-KVaRN sliding-window half
+        } else if (kv_empty_restore_clear_enabled()) {
+            check_free();
+            seq_rm(seq_id, -1, -1);
         }
         return 0;
     }
@@ -6956,7 +7980,7 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
         io.read(&pos,      sizeof(pos));
         io.read(&n_seq_id, sizeof(n_seq_id));
         // as saved: positions from 0 that never decrease (position i at cell i without M-RoPE)
-        if (i == 0 ? pos != 0 : (pos < poss[i - 1] || (!has_cell_ext() && pos != (llama_pos) i))) {
+        if (i == 0 ? (sj_kvarn.draft ? pos < 0 : pos != 0) : (pos < poss[i - 1] || (!has_cell_ext() && !sj_kvarn.draft && pos != (llama_pos) i))) {
             throw std::runtime_error("SJ-KVaRN cache: state cell " + std::to_string(i) + " holds position " + std::to_string(pos));
         }
         poss[i] = pos;
@@ -7007,6 +8031,12 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
         lf.push_back({ "wush_layers", (int64_t) sj_wush.size() });
         lf.push_back({ "wush_hash",   (int64_t) sj_wush_hash });
     }
+    if (sj_kvarn_kunrot_on) { // INKKV candidate A: K rows in the un-rotated basis; absent = rotated (older states)
+        lf.push_back({ "k_domain_unrotated", 1 });
+    }
+    if (sj_kvarn_hkv_local) { // LLAMA_TSPLIT_SJKV_HEADS: F16 sink rows are stored per device (head slice per row)
+        lf.push_back({ "tsplit_sjkv_heads_local", (int64_t) sj_kvarn_hkv_local });
+    }
     const auto cfg = sj_kvarn_state_cfg(sj_kvarn, layers[0].k->type, layers[0].v->type, sj_kvarn_fused_rot_on,
             sj_kvarn_rec_bytes, sj_kvarn_n_layers_edge, lf);
 
@@ -7018,6 +8048,12 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
     std::vector<int64_t> saved(n_cfg);
     for (auto & v : saved) {
         io.read(&v, sizeof(v));
+    }
+    if (n_cfg != cfg.size() && (n_cfg == cfg.size() + 1 || n_cfg + 1 == cfg.size())) {
+        // one field apart: most likely the K basis (LLAMA_INKKV_KUNROT adds k_domain_unrotated)
+        throw std::runtime_error(std::string("SJ-KVaRN cache: state was saved with a different K basis or layer layout "
+                "(LLAMA_INKKV_KUNROT ") + (sj_kvarn_kunrot_on ? "on" : "off") + " here; " + std::to_string(n_cfg) +
+                " config fields in the state, " + std::to_string(cfg.size()) + " in this cache)");
     }
     if (n_cfg != cfg.size()) {
         throw std::runtime_error("SJ-KVaRN cache: state was saved from a cache with a different layer layout (" +
@@ -7073,6 +8109,7 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
     }
 
     check_free();
+    tree1seq_async_sync();
 
     // everything is validated: replace the cache contents
     if (seq_id == -1) {
@@ -7112,8 +8149,8 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
             io.read_tensor(tk, ok, (size_t) n_sink*rk);
             io.read_tensor(tv, ov, (size_t) n_sink*rv);
             if (sj_kvarn.sink_type == GGML_TYPE_F16) {
-                io.read_tensor(tk, ok + (size_t) (S + sj_kvarn_cap)*rk, (size_t) n_sink*tk->ne[0]*sizeof(ggml_fp16_t));
-                io.read_tensor(tv, ov + (size_t) (S + sj_kvarn_cap)*rv, (size_t) n_sink*tv->ne[0]*sizeof(ggml_fp16_t));
+                io.read_tensor(tk, ok + (size_t) (S + sj_kvarn_cap)*rk, sj_kvarn_sink_io_bytes(n_sink, tk));
+                io.read_tensor(tv, ov + (size_t) (S + sj_kvarn_cap)*rv, sj_kvarn_sink_io_bytes(n_sink, tv));
             }
             for (int is_v = 0; is_v < 2; ++is_v) {
                 ggml_tensor * t = is_v ? tv : tk;
@@ -7203,6 +8240,7 @@ void llama_kv_cache::state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq
         const uint64_t rows[2] = { (uint64_t) layer.k->nb[1], (uint64_t) layer.v->nb[1] };
         io.write(rows, sizeof(rows));
     }
+    tree1seq_async_sync();
     for (const auto & layer : layers) {
         for (int is_v = 0; is_v < 2; ++is_v) {
             ggml_tensor * t = is_v ? layer.v : layer.k;
@@ -7254,6 +8292,7 @@ void llama_kv_cache::state_read_sj_ckpt(llama_io_read_i & io, llama_seq_id seq_i
         throw std::runtime_error("SJ-KVaRN exact checkpoint: the live cache no longer holds the sealed records below " +
                 std::to_string(B) + " (sealed end " + std::to_string(st.B) + ", " + std::to_string(v_cells[strm].used_max_p1()) + " cells)");
     }
+    tree1seq_async_sync();
     for (const auto & layer : layers) {
         for (int is_v = 0; is_v < 2; ++is_v) {
             ggml_tensor * t = is_v ? layer.v : layer.k;
@@ -7322,6 +8361,7 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
 }
 
 void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
+    tree1seq_async_sync();
     const auto & cells = v_cells[cr.strm];
 
     const uint32_t v_trans = this->v_trans ? 1 : 0;
@@ -7420,6 +8460,20 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
+static thread_local llama_pos g_kv_state_read_pos_end = 0;
+
+llama_pos llama_kv_state_read_pos_end() {
+    return g_kv_state_read_pos_end;
+}
+
+llama_kv_state_read_pos_end_scope::llama_kv_state_read_pos_end_scope(llama_pos pos_end) : prev(g_kv_state_read_pos_end) {
+    g_kv_state_read_pos_end = pos_end;
+}
+
+llama_kv_state_read_pos_end_scope::~llama_kv_state_read_pos_end_scope() {
+    g_kv_state_read_pos_end = prev;
+}
+
 bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in,
         const std::vector<uint32_t> * layout, uint32_t layout_head, std::vector<bool> * dropped) {
     auto & cells = v_cells[strm];
@@ -7427,7 +8481,12 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
     if (dest_seq_id != -1) {
         // single sequence
-        if (cell_count > cells.size()) {
+        const llama_pos pos_end = llama_kv_state_read_pos_end();
+        const bool may_trim = pos_end > 0 && swa_type == LLAMA_SWA_TYPE_NONE &&
+                sinfo_in == nullptr && layout == nullptr && dropped != nullptr;
+        const size_t meta_min = sizeof(llama_pos) + sizeof(uint32_t) +
+                (has_cell_ext() ? sizeof(llama_kv_cell_ext) : 0) + sizeof(llama_seq_id);
+        if (cell_count > cells.size() && (!may_trim || io.n_left() / meta_min < cell_count)) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
             return false;
         }
@@ -7483,6 +8542,32 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             ubatch.n_seq_id[i] = n_seq_id;
             ubatch.seq_id[i]   = &dest_seq_id;
         }
+
+        // keep the n_keep cells *dropped does not mark, in order (ubatch and exts are rebuilt without the others)
+        const auto compact_dropped = [&](uint32_t n_keep) {
+            const llama_ubatch full = ubatch;
+            const uint32_t n_pos = hparams.n_pos_per_embd();
+            ubatch = balloc.ubatch_reserve(n_keep, 1);
+            ubatch.seq_id_unq[0] = dest_seq_id;
+            for (uint32_t i = 0, k = 0; i < cell_count; ++i) {
+                if ((*dropped)[i]) {
+                    continue;
+                }
+                for (uint32_t d = 0; d < n_pos; ++d) {
+                    ubatch.pos[k + d*n_keep] = full.pos[i + d*cell_count];
+                }
+                ubatch.token[k]    = full.token[i];
+                ubatch.n_seq_id[k] = 1;
+                ubatch.seq_id[k]   = &dest_seq_id;
+                if (!exts.empty()) {
+                    exts[k] = exts[i];
+                }
+                ++k;
+            }
+            if (!exts.empty()) {
+                exts.resize(n_keep);
+            }
+        };
 
         if (sinfo_in) {
             // this cache mirrors another one, so it takes that cache's restored layout rather
@@ -7551,32 +8636,61 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                         if (n_keep == cell_count) {
                             dropped->clear();
                         } else {
-                            const llama_ubatch full = ubatch;
-                            const uint32_t n_pos = hparams.n_pos_per_embd();
-                            ubatch = balloc.ubatch_reserve(n_keep, 1);
-                            ubatch.seq_id_unq[0] = dest_seq_id;
-                            for (uint32_t i = 0, k = 0; i < cell_count; ++i) {
-                                if ((*dropped)[i]) {
-                                    continue;
-                                }
-                                for (uint32_t d = 0; d < n_pos; ++d) {
-                                    ubatch.pos[k + d*n_keep] = full.pos[i + d*cell_count];
-                                }
-                                ubatch.token[k]    = full.token[i];
-                                ubatch.n_seq_id[k] = 1;
-                                ubatch.seq_id[k]   = &dest_seq_id;
-                                if (!exts.empty()) {
-                                    exts[k] = exts[i];
-                                }
-                                ++k;
-                            }
-                            if (!exts.empty()) {
-                                exts.resize(n_keep);
-                            }
+                            compact_dropped(n_keep);
                             LLAMA_LOG_INFO("%s: %u of %u saved cells are outside the attention window and are not restored\n",
                                     __func__, cell_count - n_keep, cell_count);
                         }
                     }
+                }
+                // [RADIX-PFX] llama_state_seq_set_data_upto: cells at or past the read end are not placed (their rows
+                // are read and discarded). Only for a plain non-SWA single-sequence read that no other cache mirrors.
+                if (may_trim && dropped->empty()) {
+                    dropped->assign(cell_count, false);
+                    uint32_t n_keep = 0;
+                    for (uint32_t i = 0; i < cell_count; ++i) {
+                        (*dropped)[i] = ubatch.pos[i] >= pos_end;
+                        n_keep += (*dropped)[i] ? 0 : 1;
+                    }
+                    if (n_keep == cell_count || n_keep == 0) {
+                        dropped->clear(); // nothing past the end, or nothing before it: the whole state as before
+                    } else {
+                        compact_dropped(n_keep);
+                        LLAMA_LOG_DEBUG("%s: %u of %u saved cells are at or past the read end %d and are not restored\n",
+                                __func__, cell_count - n_keep, cell_count, (int) pos_end);
+                    }
+                }
+                // fork (WIN0LOAN): the draft window may have moved since the save. Refit it with this sequence back,
+                // then drop the saved cells it masks (the KVRESTORE rule above): they hold nothing the drafter attends
+                // again, and with a smaller window than at the save they need not fit the cells
+                if (dwin_on() && dropped != nullptr && dropped->empty() && ubatch.n_tokens > 0) {
+                    llama_pos pos_max = -1;
+                    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                        pos_max = std::max(pos_max, ubatch.pos[i]);
+                    }
+                    std::vector<uint32_t> n_new(n_seq_max, 0);
+                    if (dest_seq_id >= 0 && (uint32_t) dest_seq_id < n_seq_max) {
+                        n_new[dest_seq_id] = (uint32_t) (pos_max + 1);
+                    }
+                    dwin_apply(n_new, "state read");
+                    const uint32_t n_cur = ubatch.n_tokens;
+                    dropped->assign(n_cur, false);
+                    uint32_t n_keep = 0;
+                    for (uint32_t i = 0; i < n_cur; ++i) {
+                        (*dropped)[i] = ubatch.pos[i] >= (llama_pos) n_swa_sink &&
+                            llama_hparams::is_masked_swa(n_swa, swa_type, ubatch.pos[i], pos_max);
+                        n_keep += (*dropped)[i] ? 0 : 1;
+                    }
+                    if (n_keep == n_cur) {
+                        dropped->clear();
+                    } else {
+                        compact_dropped(n_keep);
+                        LLAMA_LOG_INFO("%s: [DLOAN] %u of %u saved draft cells are outside the draft window %u and are not restored\n",
+                                __func__, n_cur - n_keep, n_cur, n_swa);
+                    }
+                }
+                if (ubatch.n_tokens > cells.size()) {
+                    LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
+                    return false;
                 }
                 sinfo = find_slot(ubatch, false);
             }
@@ -7629,19 +8743,26 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             return false;
         }
 
+        if (layout) {
+            if (layout->size() != cell_count || layout_head > cells.size()) { return false; }
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                if ((*layout)[i] >= cells.size() || (i > 0 && (*layout)[i] <= (*layout)[i - 1])) { return false; }
+            }
+        }
         for (uint32_t i = 0; i < cell_count; ++i) {
+            const uint32_t idx = layout ? (*layout)[i] : i;
             llama_pos pos;
             uint32_t  n_seq_id;
 
             io.read(&pos,      sizeof(pos));
             io.read(&n_seq_id, sizeof(n_seq_id));
 
-            cells.pos_set(i, pos);
+            cells.pos_set(idx, pos);
 
             if (has_cell_ext()) {
                 llama_kv_cell_ext ext;
                 io.read(&ext, sizeof(ext));
-                cells.ext_set(i, ext);
+                cells.ext_set(idx, ext);
             }
 
             for (uint32_t j = 0; j < n_seq_id; ++j) {
@@ -7653,21 +8774,21 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                     return false;
                 }
 
-                cells.seq_add(i, seq_id);
+                cells.seq_add(idx, seq_id);
             }
         }
 
-        // Create contiguous slot_info for whole cache restore
+        // Preserve saved slot order when present, otherwise use contiguous slots
         sinfo.s0 = strm;
         sinfo.s1 = strm;
         sinfo.resize(1);
         sinfo.strm[0] = strm;
         sinfo.idxs[0].resize(cell_count);
         for (uint32_t i = 0; i < cell_count; ++i) {
-            sinfo.idxs[0][i] = i;
+            sinfo.idxs[0][i] = layout ? (*layout)[i] : i;
         }
 
-        head = 0;
+        head = layout ? layout_head : 0;
     }
 
     return true;
@@ -7708,6 +8829,7 @@ void llama_kv_cache::lsa_idx_forget() const {
 
 bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo,
         const std::vector<bool> & dropped) {
+    tree1seq_async_sync();
     lsa_idx_invalidate("state_read_data");
     auto & cells = v_cells[strm];
 
@@ -7790,8 +8912,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         return false;
     }
 
-    if (cell_count > cells.size()) {
-        LLAMA_LOG_ERROR("%s: not enough cells in kv cache to restore state (%u > %u)\n", __func__, cell_count, cells.size());
+    const uint32_t n_placed = dropped.empty() ? cell_count : (uint32_t) sinfo.idxs[0].size();
+    if (n_placed > cells.size()) {
+        LLAMA_LOG_ERROR("%s: not enough cells in kv cache to restore state (%u > %u)\n", __func__, n_placed, cells.size());
         return false;
     }
 
@@ -7923,6 +9046,8 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
     }
 
+    shared_mirror_mark_all();
+
     return true;
 }
 
@@ -7973,6 +9098,8 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
     if (sinfo.empty() || sinfo.size() == 0) {
         return;
     }
+
+    tree1seq_async_sync();
 
     const auto & cells = v_cells[strm];
 
@@ -8032,6 +9159,102 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
             }
         }
     }
+
+    shared_mirror_mark_all();
+}
+
+void llama_kv_cache::shared_mirror_mark_all() {
+    if (shared_mirror_refs <= 0) {
+        return;
+    }
+    for (auto & sub : shared_mirror_subs) {
+        if (sub.active) {
+            sub.dirty_all = true;
+            sub.rows.clear();
+        }
+    }
+}
+
+bool llama_kv_cache::sync_shared_mirrors(llama_context * ctx_other) {
+    if (shared_kv_mirrors.empty() || other == nullptr || ctxs_bufs.no_alloc || shared_mirror_slot < 0) {
+        return false;
+    }
+    auto & sub = other->shared_mirror_subs[(size_t) shared_mirror_slot];
+    if (!sub.dirty_all && sub.rows.empty()) {
+        return false;
+    }
+    if (ctx_other != nullptr) {
+        ctx_other->synchronize();
+    }
+
+    auto copy_range = [&](ggml_tensor * src, ggml_tensor * dst, size_t off, size_t sz) {
+        if (src == nullptr || dst == nullptr || sz == 0) {
+            return;
+        }
+        if (shared_mirror_tmp.size() < sz) {
+            shared_mirror_tmp.resize(sz);
+        }
+        ggml_backend_tensor_get(src, shared_mirror_tmp.data(), off, sz);
+        ggml_backend_tensor_set(dst, shared_mirror_tmp.data(), off, sz);
+    };
+
+    const bool full_sync = sub.dirty_all || other->v_trans; // v_trans targets are not mirrored (refused at init)
+    if (full_sync) {
+        for (const auto & m : shared_kv_mirrors) {
+            if (m.src_k && m.dst_k) {
+                for (uint32_t strm = 0; strm < other->n_stream && strm < (uint32_t) m.src_k->ne[2]; ++strm) {
+                    const uint32_t used = std::min<uint32_t>(other->v_cells[strm].used_max_p1(), (uint32_t) m.src_k->ne[1]);
+                    if (used > 0) {
+                        copy_range(m.src_k, m.dst_k, (size_t) strm * m.src_k->nb[2], (size_t) used * m.src_k->nb[1]);
+                    }
+                }
+            }
+            if (m.src_v && m.dst_v) {
+                if (other->v_trans) {
+                    copy_range(m.src_v, m.dst_v, 0, ggml_nbytes(m.src_v));
+                } else {
+                    for (uint32_t strm = 0; strm < other->n_stream && strm < (uint32_t) m.src_v->ne[2]; ++strm) {
+                        const uint32_t used = std::min<uint32_t>(other->v_cells[strm].used_max_p1(), (uint32_t) m.src_v->ne[1]);
+                        if (used > 0) {
+                            copy_range(m.src_v, m.dst_v, (size_t) strm * m.src_v->nb[2], (size_t) used * m.src_v->nb[1]);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        auto & dirty = sub.rows;
+        std::sort(dirty.begin(), dirty.end());
+        dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
+
+        size_t i = 0;
+        while (i < dirty.size()) {
+            const uint32_t strm  = dirty[i].first;
+            const uint32_t cell0 = dirty[i].second;
+            size_t j = i + 1;
+            while (j < dirty.size() && dirty[j].first == strm && dirty[j].second == dirty[j - 1].second + 1) {
+                ++j;
+            }
+            const uint32_t count = (uint32_t) (j - i);
+            for (const auto & m : shared_kv_mirrors) {
+                if (m.src_k && m.dst_k && strm < (uint32_t) m.src_k->ne[2] && cell0 + count <= (uint32_t) m.src_k->ne[1]) {
+                    copy_range(m.src_k, m.dst_k,
+                            (size_t) strm * m.src_k->nb[2] + (size_t) cell0 * m.src_k->nb[1],
+                            (size_t) count * m.src_k->nb[1]);
+                }
+                if (m.src_v && m.dst_v && strm < (uint32_t) m.src_v->ne[2] && cell0 + count <= (uint32_t) m.src_v->ne[1]) {
+                    copy_range(m.src_v, m.dst_v,
+                            (size_t) strm * m.src_v->nb[2] + (size_t) cell0 * m.src_v->nb[1],
+                            (size_t) count * m.src_v->nb[1]);
+                }
+            }
+            i = j;
+        }
+    }
+
+    sub.dirty_all = false;
+    sub.rows.clear();
+    return true;
 }
 
 //
@@ -8057,6 +9280,10 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv, bool single_seq) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
     n_kv = kv->get_size();
+    if (kv->get_reserve_cap() > 0) {
+        // --slot-ctx: no sequence holds more cells than the largest slot cap
+        n_kv = std::min<int64_t>(n_kv, kv->get_reserve_cap());
+    }
     if (g_reserve_bound_kv == kv && g_reserve_bound_cells > 0) {
         n_kv = std::min<int64_t>(n_kv, g_reserve_bound_cells);
     }
@@ -8094,7 +9321,11 @@ llama_kv_cache_context::llama_kv_cache_context(
         std::vector<llama_ubatch> ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), sinfos(std::move(sinfos)), ubatches(std::move(ubatches)) {
 }
 
-llama_kv_cache_context::~llama_kv_cache_context() = default;
+llama_kv_cache_context::~llama_kv_cache_context() {
+    if (kv != nullptr && !ubatches.empty()) {
+        kv->tree1seq_end(ubatches); // TREE1SEQ: no later graph (reserve or other decode) is built as a tree graph
+    }
+}
 
 bool llama_kv_cache_context::next() {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
@@ -8116,7 +9347,9 @@ bool llama_kv_cache_context::apply() {
         return true;
     }
 
+    kv->tree1seq_sj_capture_pre(sinfos[i_cur], ubatches[i_cur]); // TREE1SEQ N3: no-op unless SJ-KVaRN tree armed
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    kv->tree1seq_record(sinfos[i_cur], ubatches[i_cur]); // TREE1SEQ: no-op unless llama_tree1seq_set armed a tree
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
 
@@ -8136,7 +9369,7 @@ bool llama_kv_cache_context::apply() {
 bool llama_kv_cache_context::b1_supported() const {
     // block streaming switches phases inside apply(), which is not a pure function of the ubatch. SJ-KVaRN keeps its
     // seal bookkeeping per ubatch (b1_sj_*).
-    return status == LLAMA_MEMORY_STATUS_SUCCESS && !ubatches.empty() && !has_kv_stream_targets();
+    return status == LLAMA_MEMORY_STATUS_SUCCESS && !ubatches.empty() && !has_kv_stream_targets() && !kv->tree1seq_has_any();
 }
 
 void llama_kv_cache_context::b1_save() {
@@ -8145,6 +9378,7 @@ void llama_kv_cache_context::b1_save() {
     }
     b1_n_kv[i_cur] = n_kv;
     kv->b1_sj_save(i_cur);
+    kv->tree1seq_b1_decline(); // TREE1SEQ: masks still patched per ubatch; commit takes the chain only
 }
 
 bool llama_kv_cache_context::b1_seek(size_t i) {
@@ -8206,6 +9440,7 @@ void llama_kv_cache::b1_undo() {
     if (!b1_undo_st.on) {
         return;
     }
+    shared_mirror_mark_all(); // cells change outside apply_ubatch
     if (b1_undo_st.whole) {
         std::swap(v_cells, b1_undo_st.cells);
     } else {
@@ -8227,6 +9462,7 @@ bool llama_kv_cache_context::b1_seek_cells(size_t i) {
         // every other entry holds its ubatch's cells: park the live ones, take ubatch i's (two O(1) swaps)
         kv->b1_cells_swap(b1_cells[b1_cells_live]);
         kv->b1_cells_swap(b1_cells[i]);
+        kv->shared_mirror_mark_all(); // swapped-in cells were written without apply_ubatch
         b1_cells_live = i;
     }
     n_kv_rows = b1_n_kv_rows[i];
@@ -8266,6 +9502,11 @@ uint32_t llama_kv_cache_context::set_n_kv_plan(uint32_t v) {
 
 uint32_t llama_kv_cache_context::get_kv_size() const {
     return kv->get_size();
+}
+
+// fork (Q4ARCH-G4): expose SWA window size to graph builders
+uint32_t llama_kv_cache_context::get_n_swa() const {
+    return kv->get_n_swa();
 }
 
 bool llama_kv_cache_context::has_kv_stream_targets() const {
@@ -8331,6 +9572,10 @@ bool llama_kv_cache_context::sj_kvarn_fused_rot() const {
     return kv->sj_kvarn_fused_rot();
 }
 
+bool llama_kv_cache_context::sj_kvarn_kunrot() const {
+    return kv->sj_kvarn_kunrot();
+}
+
 void llama_kv_cache::sj_wush_upload() {
     if (ctxs_bufs.no_alloc) {
         return;
@@ -8357,18 +9602,49 @@ void llama_kv_cache_context::set_input_sj_kvarn_desc(ggml_tensor * dst, const ll
     kv->set_input_sj_kvarn_desc(dst, ubatch, sinfos[i_cur], tier);
 }
 
+bool llama_kv_cache_context::is_sj_kvarn_swa() const {
+    return kv->is_sj_kvarn_swa();
+}
+
+bool llama_kv_cache_context::sj_swa_plain_first_use(int which) const {
+    return kv->sj_swa_plain_first_use(which);
+}
+
+const llama_kv_cache * llama_kv_cache_context::get_sj_src() const {
+    return kv->get_sj_src();
+}
+
+void llama_kv_cache_context::set_input_sj_src_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier) const {
+    // one stream (the iswa ctor refuses more): the drafter's slot (its query cells) addresses the source's stream 0
+    kv->get_sj_src()->set_input_sj_kvarn_desc(dst, ubatch, sinfos[i_cur], tier);
+}
+
 std::vector<uint32_t> llama_kv_cache_context::get_sj_kvarn_n_kv_streams() const {
     std::vector<uint32_t> res;
     if (!kv->is_sj_kvarn() || kv->get_n_stream() == 1) {
         return res;
     }
     const auto & sinfo = sinfos[i_cur];
-    const uint32_t n_tps = ubatches.empty() || sinfo.empty() ? 0u : (uint32_t) sinfo.size();
+    const uint32_t n_tps = ubatches.empty() || sinfo.empty() ? 0u : (uint32_t) sinfo.size_max();
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         // the graph-reserve context (n_kv = kv size) attends the whole stream
         res.push_back(ubatches.empty() ? n_kv : std::min<uint32_t>(n_kv, kv->get_sj_kvarn_n_kv_stream(sinfo.strm[s], n_tps)));
     }
     return res;
+}
+
+std::vector<uint32_t> llama_kv_cache_context::get_active_streams() const {
+    if (kv->get_n_stream() <= 1 || ubatches.empty() || sinfos[i_cur].empty()) {
+        return {};
+    }
+    const auto & src = sinfos[i_cur].strm;
+    std::vector<uint32_t> out;
+    out.reserve(src.size());
+    for (int s : src) {
+        GGML_ASSERT(s >= 0);
+        out.push_back((uint32_t) s);
+    }
+    return out;
 }
 
 int llama_kv_cache_context::get_sj_kvarn_layer_tier(int32_t il, uint32_t & bits_k, uint32_t & bits_v) const {
@@ -8430,9 +9706,17 @@ void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask
     kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
 }
 
+bool llama_kv_cache_context::tree1seq_live(const llama_ubatch * ubatch) const {
+    return kv != nullptr && kv->tree1seq_live(ubatch);
+}
+
 void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
     // fork compat: the dense mask without kv_rows (callers not yet on set_input_attn_mask)
-    kv->set_input_kq_mask(dst, ubatch, causal_attn);
+    const bool tree = kv->tree1seq_live(ubatch);
+    kv->set_input_kq_mask(dst, ubatch, causal_attn, nullptr, false, /*allow_defer=*/ !tree);
+    if (tree) {
+        kv->tree1seq_patch_mask(dst, ubatch);
+    }
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
@@ -8459,6 +9743,10 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
     kv->set_input_relative_pos(dst, ubatch, extent);
 }
 
+void llama_kv_cache_context::set_input_past_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
+    kv->set_input_past_mask(dst, ubatch, causal_attn);
+}
+
 void llama_kv_cache_context::set_input_inklsa(const llama_inklsa_inputs & in, const llama_ubatch * ubatch, uint32_t extent) const {
     kv->set_input_inklsa(in, ubatch, extent);
 }
@@ -8477,4 +9765,651 @@ void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32
 
 ggml_tensor * llama_kv_cache_context::get_sj_kvarn_body(int32_t il) const {
     return kv->get_sj_kvarn_body(il);
+}
+
+//
+// TREE1SEQ: tree verify in one sequence (see llama_tree1seq_set in llama.h)
+//
+
+const char * llama_kv_cache::tree1seq_unsupported() const {
+    if (other) {
+        return "shared-cell KV cache";
+    }
+    if (kv_stream_runtime.runtime != nullptr) {
+        return "block KV streaming";
+    }
+    if (v_cells.size() != 1) {
+        return "more than one KV stream";
+    }
+    if (swa_type != LLAMA_SWA_TYPE_NONE) {
+        return "sliding-window KV";
+    }
+    if (v_trans) {
+        return "transposed V (flash attention off)";
+    }
+    if (hparams.n_relative > 0) {
+        return "relative-position attention bias (INKREL)";
+    }
+    if (sj_kvarn.enabled()) {
+        if (sj_kvarn_paged || n_stream != 1) {
+            return "SJ-KVaRN multi-stream paged cache";
+        }
+        if (sj_kvarn.bits_k != 4 || sj_kvarn.bits_v != 4 || sj_kvarn.body_type != GGML_TYPE_F32) {
+            return "SJ-KVaRN non-4/4 or non-scalar body";
+        }
+        if (sj_kvarn.edge_layers != 0 || sj_kvarn_n_layers_edge != 0) {
+            return "SJ-KVaRN tiered edge layers";
+        }
+        if (sj_kvarn_noseal) {
+            return "SJ-KVaRN noseal cache";
+        }
+        if (!sj_wush.empty()) {
+            return "SJ-KVaRN WUSH transform";
+        }
+        // M-RoPE: text only (the server refuses a tree with a projector; find_slot refuses image columns)
+        if (llama_lsa_cfg().mode != llama_lsa_config::OFF) {
+            return "SJ-KVaRN with LSA sparse attention";
+        }
+        if (sj_kvarn.sink == 0 || sj_kvarn.group == 0 || sj_kvarn_cap == 0) {
+            return "SJ-KVaRN invalid geometry";
+        }
+        for (const auto & l : layers) {
+            const bool cell_scale = (l.k_scale && ggml_nelements(l.k_scale) != 1) || (l.v_scale && ggml_nelements(l.v_scale) != 1);
+            if (cell_scale || l.shared || !l.k || !l.v || !l.body ||
+                    l.sj_kvarn_tier != 0 || l.sj_kvarn_bits_k != 4 || l.sj_kvarn_bits_v != 4 ||
+                    l.sj_kvarn_body_type != GGML_TYPE_F32) {
+                return "SJ-KVaRN unsupported layer layout";
+            }
+            if (l.body->buffer && llama_buft_is_split_body(ggml_backend_buffer_get_type(l.body->buffer))) {
+                return "SJ-KVaRN split resident body (LSA/QSA)";
+            }
+        }
+        return nullptr;
+    }
+    for (const auto & l : layers) {
+        // the FP8 cache scales are one value per layer ({1}), not per cell: the row moves of commit keep them valid
+        const bool cell_scale = (l.k_scale && ggml_nelements(l.k_scale) != 1) || (l.v_scale && ggml_nelements(l.v_scale) != 1);
+        if (cell_scale || l.body || l.shared) {
+            return "KV layout with per-cell side tensors";
+        }
+    }
+    return nullptr;
+}
+
+bool llama_kv_cache::tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols) {
+    tree1.erase(seq);
+    if (tree1seq_unsupported() || seq < 0 || (size_t) seq >= seq_to_stream.size() || n_cols < 1 || n_cols > GGML_TREE1SEQ_MAX_COLS || parent == nullptr || parent[0] != -1) {
+        return false;
+    }
+    tree1seq_state t;
+    t.parent.assign(parent, parent + n_cols);
+    t.depth.assign(n_cols, 0);
+    t.anc.assign(n_cols, 1);
+    for (int32_t c = 1; c < n_cols; ++c) {
+        const int32_t p = parent[c];
+        if (p < 0 || p >= c) {
+            return false;
+        }
+        t.depth[c] = t.depth[p] + 1;
+        if (t.depth[c] > GGML_TREE1SEQ_MAX_DEPTH) {
+            return false;
+        }
+        t.anc[c]   = t.anc[p] | (uint64_t(1) << c);
+    }
+    while (t.n_chain < n_cols && parent[t.n_chain] == t.n_chain - 1) {
+        t.n_chain++;
+    }
+    t.armed = true;
+    tree1[seq] = std::move(t);
+    return true;
+}
+
+// one log line per reason and process: a declined tree falls back to its chain, which is a normal (slower) round
+static void tree1seq_decline_note(const char * why) {
+    static std::mutex mtx;
+    static std::vector<std::string> seen;
+    std::lock_guard<std::mutex> lock(mtx);
+    if (std::find(seen.begin(), seen.end(), why) == seen.end()) {
+        seen.emplace_back(why);
+        LLAMA_LOG_WARN("[TREE1SEQ] declined: %s\n", why);
+    }
+}
+
+// llama_decode entry (before any split): the tree is the LAST n_cols rows of seq in the batch, each in seq only, at
+// column 0's position + depth. A batch that breaks that drops the arm (the plain decode then takes or refuses it).
+void llama_kv_cache::tree1seq_check_batch(const llama_batch & batch) {
+    for (auto it = tree1.begin(); it != tree1.end(); ) {
+        tree1seq_state & t = it->second;
+        if (!t.armed) {
+            ++it;
+            continue;
+        }
+        t.batch_checked = false;
+        const llama_seq_id seq = it->first;
+        std::vector<int32_t> rows;
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            for (int32_t k = 0; k < batch.n_seq_id[i]; ++k) {
+                if (batch.seq_id[i][k] == seq) {
+                    rows.push_back(i);
+                    break;
+                }
+            }
+        }
+        if (rows.empty()) {
+            ++it;
+            continue; // the tree is in a later decode
+        }
+        const int32_t n = (int32_t) t.parent.size();
+        const char * why = nullptr;
+        int32_t   r0   = 0;
+        llama_pos pos0 = -1;
+        if ((int32_t) rows.size() < n) {
+            why = "split (the tree spans llama_decode calls)";
+        } else {
+            r0   = (int32_t) rows.size() - n;
+            pos0 = batch.pos[rows[r0]];
+            for (int32_t c = 0; c < n && why == nullptr; ++c) {
+                const int32_t i = rows[r0 + c];
+                if (batch.n_seq_id[i] != 1) {
+                    why = "a tree row is in more than one sequence";
+                } else if (batch.pos[i] != pos0 + t.depth[c]) {
+                    why = "a column's position is not column 0's + its depth";
+                }
+            }
+        }
+        if (why) {
+            tree1seq_decline_note(why);
+            it = tree1.erase(it);
+            continue;
+        }
+        t.batch_checked = true;
+        t.batch_pos0    = pos0;
+        t.batch_n_pre   = (uint32_t) r0;
+        ++it;
+    }
+}
+
+// init_batch, after prepare placed every ubatch: map each column to its ubatch row and cell. A tree split across
+// ubatches or on non-consecutive cells is declined: the mask still hides every non-ancestor column from each row
+// (so the chain rows are exact), and commit then takes a chain prefix only (no K/V row moves).
+void llama_kv_cache::tree1seq_plan(const std::vector<llama_ubatch> & ubatches, const slot_info_vec_t & sinfos) {
+    for (auto it = tree1.begin(); it != tree1.end(); ) {
+        tree1seq_state & t = it->second;
+        t.planned = false;
+        t.live    = false;
+        if (!t.armed) {
+            ++it;
+            continue;
+        }
+        const llama_seq_id seq = it->first;
+        std::vector<std::pair<size_t, int32_t>> rows; // (ubatch, row)
+        for (size_t u = 0; u < ubatches.size(); ++u) {
+            for (uint32_t i = 0; i < ubatches[u].n_tokens; ++i) {
+                if (ubatches[u].n_seq_id[i] == 1 && ubatches[u].seq_id[i][0] == seq) {
+                    rows.emplace_back(u, (int32_t) i);
+                }
+            }
+        }
+        if (rows.empty()) {
+            ++it;
+            continue;
+        }
+        const int32_t n = (int32_t) t.parent.size();
+        if ((int32_t) rows.size() < n || sinfos.size() != ubatches.size()) {
+            tree1seq_decline_note("split (the tree is not in this decode)");
+            it = tree1.erase(it); // unreachable after tree1seq_check_batch
+            continue;
+        }
+        t.col_ub.assign(n, 0);
+        t.col_ubpos.assign(n, nullptr);
+        t.col_cell.assign(n, 0);
+        const size_t r0 = rows.size() - n;
+        for (int32_t c = 0; c < n; ++c) {
+            const auto [u, i] = rows[r0 + c];
+            t.col_ub[c]    = i;
+            t.col_ubpos[c] = ubatches[u].pos;
+            t.col_cell[c]  = sinfos[u].idxs[0][i];
+        }
+        t.cell0    = t.col_cell[0];
+        t.pos0     = ubatches[rows[r0].first].pos[rows[r0].second];
+        t.declined = nullptr;
+        for (int32_t c = 1; c < n && t.declined == nullptr; ++c) {
+            if (t.col_ubpos[c] != t.col_ubpos[0]) {
+                t.declined = "split (the tree columns span ubatches: n_ubatch too small or other rows before it)";
+            } else if (t.col_cell[c] != t.cell0 + (uint32_t) c) {
+                t.declined = "non-consecutive KV cells for the tree columns (fragmented cache)";
+            }
+        }
+        if (sj_kvarn.enabled() && t.declined == nullptr) {
+            // an F16 sink mirror holds pre-quantization sink rows only for cells < sink, so a tree straddling
+            // sink cannot move ring columns (>= sink) into sink slots bit-identically
+            if (sj_kvarn_hkv_local && sj_kvarn.sink_type == GGML_TYPE_F16 && t.cell0 < sj_kvarn.sink) {
+                // LLAMA_TSPLIT_SJKV_HEADS: the F16 sink rows are packed per device; the in-sink column move is not ported
+                t.declined = "SJ-KVaRN tree inside the F16 sink with LLAMA_TSPLIT_SJKV_HEADS (per-device sink rows)";
+            } else if (sj_kvarn.sink_type == GGML_TYPE_F16 && t.cell0 < sj_kvarn.sink && t.cell0 + (uint32_t) n > sj_kvarn.sink) {
+                t.declined = "SJ-KVaRN tree straddles the F16 sink boundary";
+            } else if ((uint32_t) n > sj_kvarn_cap) {
+                t.declined = "SJ-KVaRN tree exceeds ring capacity";
+            }
+        }
+        if (t.declined) {
+            tree1seq_decline_note(t.declined);
+        }
+        t.sj_pre_valid = false;
+        t.planned = true;
+        t.live    = true;
+        ++it;
+    }
+}
+
+void llama_kv_cache::tree1seq_sj_capture_pre(const slot_info & sinfo, const llama_ubatch & ubatch) {
+    if (!sj_kvarn.enabled() || tree1.empty() || sinfo.empty() || sinfo.idxs.empty() || sinfo.idxs[0].empty()) {
+        return;
+    }
+    for (auto & [seq, t] : tree1) {
+        if (t.armed && t.planned && !t.sj_pre_valid && !t.col_ubpos.empty() && ubatch.pos == t.col_ubpos[0]) {
+            const auto & st = sj_kvarn_st[0];
+            t.sj_pre_B        = st.B;
+            t.sj_pre_draining = st.draining;
+            t.sj_ub_pos0      = sinfo.idxs[0][0];
+            t.sj_n_pre        = t.cell0 >= t.sj_ub_pos0 ? t.cell0 - t.sj_ub_pos0 : 0u;
+            t.sj_pre_valid    = true;
+        }
+    }
+}
+
+void llama_kv_cache::tree1seq_record(const slot_info & sinfo, const llama_ubatch & ubatch) {
+    GGML_UNUSED(sinfo); // tree1seq_plan mapped the cells of every ubatch
+    for (auto & [seq, t] : tree1) {
+        if (t.armed && t.planned && ubatch.pos == t.col_ubpos.back()) {
+            t.armed         = false; // the last ubatch with tree columns is in: commit may follow
+            t.batch_checked = false;
+            t.recorded      = true;
+        }
+    }
+}
+
+// keyed to the ubatches of the running decode (not to the last applied one): INKB1's all-up-front apply and a
+// reserve graph built after the decode both see the right answer
+bool llama_kv_cache::tree1seq_live(const llama_ubatch * ubatch) const {
+    for (const auto & [seq, t] : tree1) {
+        if (t.live && ubatch && std::find(t.col_ubpos.begin(), t.col_ubpos.end(), ubatch->pos) != t.col_ubpos.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool llama_kv_cache::tree1seq_get_live(const llama_ubatch * ubatch, tree1seq_view & out) const {
+    if (ubatch == nullptr) {
+        return false;
+    }
+    for (const auto & [seq, t] : tree1) {
+        if (!t.live || t.parent.empty() || t.col_ubpos.size() != t.parent.size()) {
+            continue;
+        }
+        bool all_here = true;
+        for (const llama_pos * p : t.col_ubpos) {
+            if (p != ubatch->pos) {
+                all_here = false;
+                break;
+            }
+        }
+        if (all_here) {
+            out.seq      = seq;
+            out.pos0     = t.pos0;
+            out.parent   = t.parent.data();
+            out.depth    = t.depth.data();
+            out.col_ub   = t.col_ub.data();
+            out.col_cell = t.col_cell.data();
+            out.n_cols   = (int32_t) t.parent.size();
+            return true;
+        }
+    }
+    return false;
+}
+
+llama_pos llama_kv_cache::tree1seq_pos0(llama_seq_id seq) const {
+    auto it = tree1.find(seq);
+    return it != tree1.end() && it->second.recorded ? it->second.pos0 : -1;
+}
+
+void llama_kv_cache::tree1seq_set_declined(llama_seq_id seq, const char * why) {
+    auto it = tree1.find(seq);
+    if (it != tree1.end() && it->second.declined == nullptr) {
+        it->second.declined = why;
+    }
+}
+
+void llama_kv_cache::tree1seq_end(const std::vector<llama_ubatch> & ubatches) {
+    for (auto & [seq, t] : tree1) {
+        for (const auto & ub : ubatches) {
+            if (t.live && std::find(t.col_ubpos.begin(), t.col_ubpos.end(), ub.pos) != t.col_ubpos.end()) {
+                t.live = false;
+            }
+        }
+    }
+}
+
+void llama_kv_cache::tree1seq_b1_decline() {
+    for (auto & [seq, t] : tree1) {
+        if (t.live && t.declined == nullptr) {
+            t.declined = "INKB1 replay (every ubatch applied up front)";
+            tree1seq_decline_note(t.declined);
+        }
+    }
+}
+
+void llama_kv_cache::tree1seq_patch_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    GGML_ASSERT(dst->ne[2] == 1 && dst->ne[3] == 1 && "TREE1SEQ: one stream, mask broadcast over heads");
+    if (llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled()) {
+        kq_mask_deferred_drop(dst);
+    }
+    const int64_t n_kv = dst->type == GGML_TYPE_I32 ? (int64_t) dst->op_params[0] : dst->ne[0];
+    const ggml_fp16_t drop16 = ggml_fp32_to_fp16(-INFINITY);
+    for (const auto & [seq, t] : tree1) {
+        if (!t.live || ubatch == nullptr) {
+            continue;
+        }
+        const int32_t n = (int32_t) t.parent.size();
+        for (int32_t ci = 0; ci < n; ++ci) {
+            if (t.col_ubpos[ci] != ubatch->pos) {
+                continue; // a column of another ubatch (declined split)
+            }
+            char * row = (char *) dst->data + (size_t) t.col_ub[ci] * dst->nb[1];
+            for (int32_t cj = 1; cj < n; ++cj) {
+                const int64_t cell = (int64_t) t.col_cell[cj];
+                if ((t.anc[ci] >> cj & 1) || cell >= n_kv) {
+                    continue;
+                }
+                switch (dst->type) {
+                    case GGML_TYPE_I32: ((uint32_t *) row)[cell / 32] &= ~(uint32_t(1) << (cell % 32)); break;
+                    case GGML_TYPE_F16: ((ggml_fp16_t *) row)[cell] = drop16; break;
+                    case GGML_TYPE_F32: ((float *) row)[cell] = -INFINITY; break;
+                    default: GGML_ABORT("TREE1SEQ: mask type %s", ggml_type_name(dst->type));
+                }
+            }
+        }
+    }
+}
+
+void llama_kv_cache::tree1seq_async_sync() const {
+    if (tree1_async_backends.empty()) {
+        return;
+    }
+    for (ggml_backend_t be : tree1_async_backends) {
+        ggml_backend_synchronize(be);
+    }
+    tree1_async_backends.clear();
+}
+
+void llama_kv_cache::tree1seq_compact_rows(
+        llama_context               * lctx,
+        const std::vector<uint32_t> & src_rows,
+        const std::vector<uint32_t> & dst_rows,
+        bool                          move_f16_sink) {
+    GGML_ASSERT(src_rows.size() == dst_rows.size());
+    if (src_rows.empty()) {
+        return;
+    }
+    if (shared_mirror_refs > 0) {
+        // tree commit moves KV rows outside apply_ubatch: the mirrors must re-copy the destinations
+        if (sj_kvarn.enabled()) {
+            shared_mirror_mark_all(); // ring rows are not cell indices
+        } else {
+            for (auto & sub : shared_mirror_subs) {
+                if (sub.active && !sub.dirty_all) {
+                    for (const uint32_t r : dst_rows) {
+                        sub.rows.emplace_back(0u, r);
+                    }
+                }
+            }
+        }
+    }
+
+    struct compact_group {
+        std::vector<ggml_tensor *> tensors;
+        std::vector<size_t>        base_offs;
+        std::vector<size_t>        row_bytes;
+    };
+    std::map<ggml_backend_t, compact_group> groups;
+    for (const auto & l : layers) {
+        for (ggml_tensor * x : { l.k, l.v }) {
+            if (x == nullptr || x->buffer == nullptr) {
+                continue;
+            }
+            ggml_backend_t be = lctx != nullptr ? lctx->sj_kvarn_backend(x->buffer) : nullptr;
+            auto & g = groups[be];
+            g.tensors.push_back(x);
+            g.base_offs.push_back(0);
+            g.row_bytes.push_back(x->nb[1]);
+            if (move_f16_sink) {
+                if (sj_kvarn_hkv_local) {
+                    GGML_ABORT("LLAMA_TSPLIT_SJKV_HEADS=1: tree commit inside the F16 sink reached commit (the plan declines it)");
+                }
+                // when cell0 + n_cols <= sink, sj_kvarn_ring_row(cell) == cell for both staging and F16 sink
+                g.tensors.push_back(x);
+                g.base_offs.push_back((size_t) (sj_kvarn.sink + sj_kvarn_cap) * x->nb[1]);
+                g.row_bytes.push_back((size_t) x->ne[0] * sizeof(ggml_fp16_t));
+            }
+        }
+    }
+
+    using compact_fn_t = bool (*)(
+            ggml_backend_t, ggml_tensor * const *, const size_t *, const size_t *,
+            int, const uint32_t *, const uint32_t *, int);
+
+    const char * host_env = getenv("LLAMA_TREE1SEQ_COMPACT_HOST");
+    const bool force_host = host_env != nullptr && atoi(host_env) != 0;
+
+    std::vector<uint8_t> buf;
+    for (auto & [be, g] : groups) {
+        bool ok = false;
+        if (!force_host && be != nullptr) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(be);
+            auto compact_fn = dev != nullptr
+                ? (compact_fn_t) ggml_backend_reg_get_proc_address(
+                        ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_sj_kvarn_compact_rows")
+                : nullptr;
+            if (compact_fn != nullptr) {
+                ok = compact_fn(be, g.tensors.data(), g.base_offs.data(), g.row_bytes.data(),
+                        (int) g.tensors.size(), src_rows.data(), dst_rows.data(), (int) src_rows.size());
+                if (ok && std::find(tree1_async_backends.begin(), tree1_async_backends.end(), be) == tree1_async_backends.end()) {
+                    tree1_async_backends.push_back(be);
+                }
+            }
+        }
+        if (!ok) {
+            if (be != nullptr) {
+                ggml_backend_synchronize(be);
+                auto it = std::find(tree1_async_backends.begin(), tree1_async_backends.end(), be);
+                if (it != tree1_async_backends.end()) {
+                    tree1_async_backends.erase(it);
+                }
+            }
+            for (size_t i = 0; i < g.tensors.size(); ++i) {
+                ggml_tensor * x = g.tensors[i];
+                const size_t base = g.base_offs[i];
+                const size_t rb   = g.row_bytes[i];
+                buf.resize(rb);
+                for (size_t m = 0; m < src_rows.size(); ++m) {
+                    ggml_backend_tensor_get(x, buf.data(), base + (size_t) src_rows[m] * rb, rb);
+                    ggml_backend_tensor_set(x, buf.data(), base + (size_t) dst_rows[m] * rb, rb);
+                }
+            }
+        }
+    }
+}
+
+bool llama_kv_cache::tree1seq_commit(llama_seq_id seq, const int32_t * path_cols, int32_t n, llama_context * lctx) {
+    auto it = tree1.find(seq);
+    if (it == tree1.end() || !it->second.recorded || n < 1 || path_cols == nullptr || path_cols[0] != 0) {
+        return false;
+    }
+    const tree1seq_state t = std::move(it->second);
+    tree1.erase(it);
+    const int32_t n_cols = (int32_t) t.parent.size();
+    if (n > n_cols) {
+        return false;
+    }
+    for (int32_t d = 1; d < n; ++d) {
+        if (path_cols[d] <= 0 || path_cols[d] >= n_cols || t.parent[path_cols[d]] != path_cols[d - 1]) {
+            return false;
+        }
+    }
+    auto & cells = v_cells[0];
+
+    if (t.declined) {
+        // declined tree: the chain columns already sit at their positions; free every column past the kept prefix.
+        // Only a chain prefix is exact here: a branch path is refused, and the tree cells are freed all the same
+        // (the caller drops those positions and decodes them again).
+        bool chain = n <= t.n_chain;
+        for (int32_t d = 0; d < n && chain; ++d) {
+            chain = path_cols[d] == d;
+        }
+        const int32_t keep = chain ? n : 1;
+        for (int32_t c = keep; c < n_cols; ++c) {
+            const uint32_t i = t.col_cell[c];
+            if (!cells.is_empty(i) && cells.seq_has(i, seq)) {
+                cells.rm(i);
+                v_heads[0] = std::min<uint32_t>(v_heads[0], i);
+            }
+        }
+        if (sj_kvarn.enabled()) {
+            const uint32_t new_end = t.cell0 + (uint32_t) keep;
+            auto & st = sj_kvarn_st[0];
+            v_heads[0] = std::min<uint32_t>(v_heads[0], new_end);
+            if (st.B > sj_kvarn.sink && st.B > new_end) {
+                const bool ok = sj_kvarn_truncate_body(0, new_end);
+                GGML_ASSERT(ok);
+            } else if (t.sj_pre_valid && chain && t.col_ubpos[0] == t.col_ubpos.back() && st.B_pending == st.B) {
+                uint32_t B_chain = 0;
+                bool draining_chain = false;
+                sj_kvarn_step_seal(t.sj_pre_B, t.sj_pre_draining, t.sj_ub_pos0, t.sj_n_pre + (uint32_t) keep, B_chain, draining_chain);
+                if (B_chain <= st.B) {
+                    st.B         = B_chain;
+                    st.B_pending = B_chain;
+                    st.B_prev    = t.sj_pre_B;
+                    st.draining  = draining_chain;
+                }
+            }
+            st.N        = new_end;
+            st.exact_at = -1;
+        }
+        return chain;
+    }
+
+    if (sj_kvarn.enabled()) {
+        auto & st = sj_kvarn_st[0];
+        GGML_ASSERT(st.B_pending == st.B);
+        const bool move_f16_sink = sj_kvarn.sink_type == GGML_TYPE_F16 &&
+                t.cell0 + (uint32_t) n_cols <= sj_kvarn.sink;
+        std::vector<uint32_t> src_rows;
+        std::vector<uint32_t> dst_rows;
+        src_rows.reserve((size_t) n);
+        dst_rows.reserve((size_t) n);
+        for (int32_t d = 1; d < n; ++d) {
+            if (path_cols[d] == d) {
+                continue;
+            }
+            src_rows.push_back(sj_kvarn_ring_row(t.cell0 + (uint32_t) path_cols[d]));
+            dst_rows.push_back(sj_kvarn_ring_row(t.cell0 + (uint32_t) d));
+        }
+        tree1seq_compact_rows(lctx, src_rows, dst_rows, move_f16_sink);
+        if (!src_rows.empty()) {
+            lsa_idx_invalidate("tree1seq_commit"); // rows moved: the LSA index/means of these cells are stale
+        }
+
+        std::vector<llama_kv_cell_ext> ext(n);
+        for (int32_t d = 1; d < n; ++d) {
+            ext[d] = cells.ext_get(t.cell0 + (uint32_t) path_cols[d]);
+        }
+        for (int32_t c = 1; c < n_cols; ++c) {
+            const uint32_t i = t.cell0 + (uint32_t) c;
+            if (!cells.is_empty(i)) {
+                cells.rm(i);
+            }
+        }
+        for (int32_t d = 1; d < n; ++d) {
+            const uint32_t i = t.cell0 + (uint32_t) d;
+            cells.pos_set(i, t.pos0 + d);
+            cells.ext_set(i, ext[d]);
+            cells.seq_add(i, seq);
+        }
+        const uint32_t new_end = t.cell0 + (uint32_t) n;
+        v_heads[0] = new_end;
+        if (t.sj_pre_valid) {
+            uint32_t B_chain = 0;
+            bool draining_chain = false;
+            sj_kvarn_step_seal(t.sj_pre_B, t.sj_pre_draining, t.sj_ub_pos0, t.sj_n_pre + (uint32_t) n, B_chain, draining_chain);
+            GGML_ASSERT(B_chain <= st.B);
+            st.B         = B_chain;
+            st.B_pending = B_chain;
+            st.B_prev    = t.sj_pre_B;
+            st.draining  = draining_chain;
+        }
+        st.N        = new_end;
+        st.exact_at = -1;
+        return true;
+    }
+
+    // K/V rows: depth d takes column path_cols[d] (>= d, rising along the path: in-place safe in increasing d)
+    std::vector<uint32_t> src_rows;
+    std::vector<uint32_t> dst_rows;
+    src_rows.reserve((size_t) n);
+    dst_rows.reserve((size_t) n);
+    for (int32_t d = 1; d < n; ++d) {
+        if (path_cols[d] == d) {
+            continue;
+        }
+        src_rows.push_back(t.col_cell[path_cols[d]]); // per-column cells (multi-slot / ring wrap: not consecutive)
+        dst_rows.push_back(t.col_cell[d]);
+    }
+    tree1seq_compact_rows(lctx, src_rows, dst_rows, /*move_f16_sink=*/ false);
+    if (!src_rows.empty()) {
+        lsa_idx_invalidate("tree1seq_commit"); // rows moved: the LSA index/means of these cells are stale
+    }
+
+    // cell metadata: free every tree cell but column 0, then put the path back at depths 1..n-1
+    std::vector<llama_kv_cell_ext> ext(n);
+    for (int32_t d = 1; d < n; ++d) {
+        ext[d] = cells.ext_get(t.col_cell[path_cols[d]]);
+    }
+    for (int32_t c = 1; c < n_cols; ++c) {
+        const uint32_t i = t.col_cell[c];
+        if (!cells.is_empty(i)) {
+            cells.rm(i);
+        }
+    }
+    for (int32_t d = 1; d < n; ++d) {
+        const uint32_t i = t.col_cell[d];
+        cells.pos_set(i, t.pos0 + d);
+        cells.ext_set(i, ext[d]);
+        cells.seq_add(i, seq);
+    }
+    for (int32_t c = n; c < n_cols; ++c) {
+        v_heads[0] = std::min<uint32_t>(v_heads[0], t.col_cell[c]);
+    }
+    return true;
+}
+
+bool llama_tree1seq_armed(const llama_memory_i * mem, llama_seq_id seq) {
+    if (const auto * kv = dynamic_cast<const llama_kv_cache *>(mem)) {
+        return kv->tree1seq_armed(seq);
+    }
+    if (const auto * hyb = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+        return hyb->tree1seq_armed(seq);
+    }
+    return false;
+}
+
+void llama_tree1seq_check_batch(const llama_memory_i * mem, const llama_batch & batch) {
+    // the memory module is the context's (non-const) one; the batch allocator only holds a const view of it
+    if (auto * kv = const_cast<llama_kv_cache *>(dynamic_cast<const llama_kv_cache *>(mem))) {
+        kv->tree1seq_check_batch(batch);
+        return;
+    }
+    if (auto * hyb = const_cast<llama_memory_hybrid *>(dynamic_cast<const llama_memory_hybrid *>(mem))) {
+        hyb->tree1seq_check_batch(batch);
+    }
 }

@@ -13,6 +13,7 @@ set -u
 SHIP=/mnt/data/inkling2/Inkling-2-Mini-DSpark-Q8_0-fold.gguf; NEW=${NEW:?NEW drafter gguf}
 for f in $SHIP $NEW; do sz=$(stat -c %s $f); [ "$sz" = 453522464 ] || { echo "ABORT $f is $sz B, not the shipped 453,522,464 B Q8_0 fold"; exit 3; }; done
 H=/mnt/data/mtppunct/h; V=/home/jakek/mtppunct/vocab_ink.json; O=/home/jakek/mtppunct/out; T=${TAG:-ww}
+mkdir -p "$O"
 CELLS=100k:coding,100k:agentic,100k:rag; SEEDS=${SEEDS:-1 2}
 for s in $SEEDS; do
   if (( s % 2 )); then ord="ship new"; else ord="new ship"; fi
@@ -42,9 +43,10 @@ for a in ('ship', 'new'):
     R[a] = dict(tok_round=sm['tokens'] / sm['rounds'], acc=(sm['tokens'] / sm['rounds'] - 1) / depth, word_byk=w['byk'], word_acc=w['rate'], word_ci=(w['lo'], w['hi']), word_lift=w['lift'],
                 word_share=w['n'] / n, tps=st.mean(tps))
     r = R[a]
+    byk = {k: round(v[0], 3) for k, v in r['word_byk'].items()}
     print(f"ARM {a:4s} tok/round {r['tok_round']:.3f} accepted/drafted {r['acc']:.3f} WORD acc {r['word_acc']:.3f} "
           f"[{r['word_ci'][0]:.3f},{r['word_ci'][1]:.3f}] lift {r['word_lift']:.3f} share {r['word_share']:.2f} decode {r['tps']:.1f} tok/s"
-          f" | WORD by k {{k: round(v[0], 3) for k, v in r['word_byk'].items()}}")
+          f" | WORD by k {byk}")
 s, n = R['ship'], R['new']
 print(f"DELTA new vs ship: tok/round {100 * (n['tok_round'] / s['tok_round'] - 1):+.2f}%  acc {n['acc'] - s['acc']:+.3f}  "
       f"WORD acc {n['word_acc'] - s['word_acc']:+.3f}  decode {100 * (n['tps'] / s['tps'] - 1):+.2f}% (secondary)")

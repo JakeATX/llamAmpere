@@ -330,3 +330,29 @@ bool common_reasoning_budget_block_reopen(struct llama_sampler * smpl) {
     ((common_reasoning_budget_ctx *) smpl->ctx)->no_reopen = true;
     return true;
 }
+
+bool common_reasoning_budget_done_bans(const struct llama_sampler * smpl, std::vector<llama_token> & bans) {
+    bans.clear();
+    if (!smpl || smpl->iface != &common_reasoning_budget_i) {
+        return false;
+    }
+    const auto * ctx = (const common_reasoning_budget_ctx *) smpl->ctx;
+    if (ctx->state != REASONING_BUDGET_DONE) {
+        return false;
+    }
+    if (ctx->start_matcher.seqs.empty()) {
+        return true;
+    }
+    if (!ctx->no_reopen) {
+        return false;
+    }
+    bans.reserve(ctx->start_matcher.seqs.size());
+    for (const auto & seq : ctx->start_matcher.seqs) {
+        if (seq.size() != 1) {
+            bans.clear();
+            return false;
+        }
+        bans.push_back(seq[0]);
+    }
+    return true;
+}

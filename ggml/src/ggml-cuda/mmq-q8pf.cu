@@ -15,6 +15,7 @@
 #include "mmq-q8pf.cuh"
 #include "mmq.cuh"
 
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
@@ -332,7 +333,7 @@ bool ggml_cuda_should_use_mmq_q8pf(const mmq_args & args) {
             args.nrows_x <= 0 || args.nrows_x % q8pf_bm != 0 || (q8pf_max_rows() > 0 && args.nrows_x > q8pf_max_rows()) || args.nrows_x/q8pf_bm > 65535 ||
             args.ncols_dst > INT_MAX - 128 ||
             args.stride_row_x < args.ncols_x/QK8_0 || args.stride_row_x % 4 != 0 ||
-            args.nrows_dst < args.nrows_x || uintptr_t(args.x) % 8 != 0 || uintptr_t(args.y) % 16 != 0) {
+            args.nrows_dst < args.nrows_x || uintptr_t(args.x) % 8 != 0 || !args.y || uintptr_t(args.y) % 16 != 0) {
         return false;
     }
     const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
@@ -352,7 +353,13 @@ bool ggml_cuda_should_use_mmq_q8pf(const mmq_args & args) {
 void ggml_cuda_mul_mat_q8pf(const mmq_args & args, cudaStream_t stream) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
-    switch (q8pf_pick_bn(args.nrows_x, args.ncols_dst, dev.nsm, dev.smpbo)) {
+    const int bn = q8pf_pick_bn(args.nrows_x, args.ncols_dst, dev.nsm, dev.smpbo);
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+        GGML_LOG_INFO("%s: GGML_CUDA_MMQ_Q8PF ENGAGED (m=%lld n=%lld k=%lld bn=%d)\n",
+                      __func__, (long long) args.nrows_x, (long long) args.ncols_dst, (long long) args.ncols_x, bn);
+    }
+    switch (bn) {
         case 128: q8pf_launch<128>(args, stream); break;
         case 64:  q8pf_launch<64>(args, stream);  break;
         default:  q8pf_launch<32>(args, stream);  break;

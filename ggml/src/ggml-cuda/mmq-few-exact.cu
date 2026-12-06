@@ -297,7 +297,7 @@ static __device__ __forceinline__ void mmq_exact_vec_dot_q6_K(
 template <ggml_type type, int nwarps, bool is_stream_k_split>
 __launch_bounds__(nwarps * ggml_cuda_get_physical_warp_size(), 2)
 static __global__ void mul_mat_q_few_exact(
-        const char * GGML_CUDA_RESTRICT x, const int4 * GGML_CUDA_RESTRICT y, float * GGML_CUDA_RESTRICT dst,
+        const char * x_ptr, const int4 * y_ptr, float * dst_ptr,
         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x,
         const int stride_col_dst, const int nti, const int nblocks_stream_k, const bool x_is_constant) {
 #if defined(CP_ASYNC_AVAILABLE)
@@ -305,7 +305,7 @@ static __global__ void mul_mat_q_few_exact(
     static_assert(warp_size == WARP_SIZE, "unsupported warp size");
     static_assert(type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K, "unsupported type");
     static_assert(128 % (nwarps * MMQ_EXACT_NROWS) == 0, "CTA rows must divide MMQ I=128 tile");
-
+    const char * GGML_CUDA_RESTRICT x = x_ptr; const int4 * GGML_CUDA_RESTRICT y = y_ptr; float * GGML_CUDA_RESTRICT dst = dst_ptr; // #145
     constexpr int  unit_size    = mmq_exact_unit_size<type>();
     constexpr bool unaligned    = mmq_exact_unaligned<type>();
     constexpr int  nchunks      = mmq_exact_nchunks<type>();
@@ -463,7 +463,7 @@ static __global__ void mul_mat_q_few_exact(
         }
     }
 #else
-    GGML_UNUSED_VARS(x, y, dst, nunits, nrows_x, ncols_dst, stride_row_x,
+    GGML_UNUSED_VARS(x_ptr, y_ptr, dst_ptr, nunits, nrows_x, ncols_dst, stride_row_x,
         stride_col_dst, nti, nblocks_stream_k, x_is_constant);
     NO_DEVICE_CODE;
 #endif // defined(CP_ASYNC_AVAILABLE)

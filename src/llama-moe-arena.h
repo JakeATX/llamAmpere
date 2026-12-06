@@ -57,6 +57,9 @@ void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & cop
         bool (*progress)(size_t done, void * user), void * user, size_t ram_floor,
         llama_moe_arena_load_stats & stats);
 
+// fork (QWEN4DAY0): Qwen4 (tokenizer pre "qwen4") runtime switches; Flash-Next unaffected.
+void llama_qwen4exp_apply_runtime_defaults();
+
 // fork (FNDEF): Flash-Next (arch qwen4exp) with the pinned expert arena on starts with the exact, measured-positive
 // expert-cache, prompt-reading, kernel and helper switches already on. A switch the user set (any value, including
 // 0) is never overwritten, so `NAME=0` still turns each one off. Called once, from the model loader, before any
@@ -115,6 +118,11 @@ struct llama_moe_arena {
     }
     static bool fits_ram_budget(size_t bytes, uint64_t available, bool fit, bool explicit_request) {
         return !fit || explicit_request || bytes <= fit_memory_budget(available);
+    }
+    // fork: launcher RAM-only fit: the whole arena fits when it leaves a 5 GiB floor plus the reserve free
+    static bool fits_full_ram_budget(size_t bytes, uint64_t available, uint64_t reserve) {
+        constexpr uint64_t floor = 5ull << 30;
+        return available >= floor && reserve <= available - floor && bytes <= available - floor - reserve;
     }
     static bool pin_supported();
 

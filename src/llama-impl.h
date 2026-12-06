@@ -5,6 +5,7 @@
 #include <string>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -35,6 +36,13 @@ void llama_log_callback_default(ggml_log_level level, const char * text, void * 
 #define LLAMA_LOG_INFO(...)  llama_log_internal(GGML_LOG_LEVEL_INFO , __VA_ARGS__)
 #define LLAMA_LOG_WARN(...)  llama_log_internal(GGML_LOG_LEVEL_WARN , __VA_ARGS__)
 #define LLAMA_LOG_ERROR(...) llama_log_internal(GGML_LOG_LEVEL_ERROR, __VA_ARGS__)
+
+// one-shot log line guard that the muted --fit trial pass does not use up (see ggml_log_once_epoch);
+// declare the guard as: static std::atomic<int> g{-1};  log-only, never gate behaviour on it
+static inline bool llama_log_once(std::atomic<int> & seen) {
+    const int e = ggml_log_once_epoch();
+    return seen.load(std::memory_order_relaxed) != e && seen.exchange(e, std::memory_order_relaxed) != e;
+}
 #define LLAMA_LOG_DEBUG(...) llama_log_internal(GGML_LOG_LEVEL_DEBUG, __VA_ARGS__)
 #define LLAMA_LOG_CONT(...)  llama_log_internal(GGML_LOG_LEVEL_CONT , __VA_ARGS__)
 
@@ -137,6 +145,60 @@ std::string format(const char * fmt, ...);
 
 std::string llama_format_tensor_shape(const std::vector<int64_t> & ne);
 std::string llama_format_tensor_shape(const struct ggml_tensor * t);
+
+// [SELFCOMMIT] LLAMA_SELFCOMMIT / GGML_CUDA_SELFCOMMIT (0/unset = off, 1 = on, check = on + bit-exact verify)
+static inline int llama_parse_mode_flag(const char * e) {
+    if (e == nullptr || e[0] == '\0') {
+        return 0;
+    }
+    if (std::strcmp(e, "check") == 0) {
+        return 2;
+    }
+    if (std::strcmp(e, "0") == 0 ||
+            std::strcmp(e, "off") == 0 || std::strcmp(e, "OFF") == 0 ||
+            std::strcmp(e, "false") == 0 || std::strcmp(e, "FALSE") == 0 ||
+            std::strcmp(e, "no") == 0 || std::strcmp(e, "NO") == 0) {
+        return 0;
+    }
+    if (std::strcmp(e, "true") == 0 || std::strcmp(e, "TRUE") == 0 ||
+            std::strcmp(e, "on") == 0 || std::strcmp(e, "ON") == 0 ||
+            std::strcmp(e, "yes") == 0 || std::strcmp(e, "YES") == 0) {
+        return 1;
+    }
+    return std::atoi(e) != 0 ? 1 : 0;
+}
+
+static inline int llama_selfcommit_mode() {
+    static const int mode = [] {
+        const char * e = std::getenv("LLAMA_SELFCOMMIT");
+        if (e == nullptr || e[0] == '\0') {
+            e = std::getenv("GGML_CUDA_SELFCOMMIT");
+        }
+        return llama_parse_mode_flag(e);
+    }();
+    return mode;
+}
+
+static inline bool llama_selfcommit_enabled() {
+    return llama_selfcommit_mode() != 0;
+}
+
+// [Q4S-WIN] LLAMA_Q4S_WIN / GGML_CUDA_Q4S_WIN (0/unset = off, 1 = on, check = on + bit-exact verify)
+// Whole-window single-graph capture & zero-sync verify/decode path for qwen4exp.
+static inline int llama_q4s_win_mode() {
+    static const int mode = [] {
+        const char * e = std::getenv("LLAMA_Q4S_WIN");
+        if (e == nullptr || e[0] == '\0') {
+            e = std::getenv("GGML_CUDA_Q4S_WIN");
+        }
+        return llama_parse_mode_flag(e);
+    }();
+    return mode;
+}
+
+static inline bool llama_q4s_win_enabled() {
+    return llama_q4s_win_mode() != 0;
+}
 
 // arrays are rendered only until the result is longer than max_len
 std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i, size_t max_len = SIZE_MAX);

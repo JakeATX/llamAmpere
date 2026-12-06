@@ -24,6 +24,7 @@ int64_t ggml_cuda_gffn_p9_count() {
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "gffn-p9-xq.cuh"
 #include "nk-pf-mm.cuh"
 #include "nvfp4pf-kern.cuh"
 
@@ -48,7 +49,7 @@ bool ggml_cuda_gffn_p9_supported(int cc, const ggml_tensor * gu, const ggml_tens
             src1->nb[0] != sizeof(float) || gu->nb[0] != sizeof(float)) {
         return false;
     }
-    const int min_tok = ggml_cuda_nvfp4pf_min_tok();
+    const int min_tok = ggml_cuda_nvfp4pf_min_t(); // GGML_CUDA_NVFP4PF_MIN_T, else ggml_cuda_nvfp4pf_min_tok()
     if (src0->type != GGML_TYPE_NVFP4 || src1->type != GGML_TYPE_F32 || gu->type != GGML_TYPE_F32 ||
             ids->type != GGML_TYPE_I32 || K % 128 != 0 || M % 16 != 0 || K > INT_MAX || M > INT_MAX || n_expert <= 0 ||
             n_expert > NVFP4PF_MAX_EXPERTS || n_tok < min_tok || n_tok > INT_MAX || src0->ne[3] != 1 ||
@@ -185,8 +186,11 @@ bool ggml_cuda_gffn_p9_launch(ggml_backend_cuda_context & ctx, const ggml_tensor
             (int) M, (int) K, nk_map, max_tiles, se, p, ctx.device, stream);
     } else if (use_nk) {
         const nk_pf_map nk_map = { map.hdr, map.exps, map.off, map.rows, map.cols, map.tiles, map.nb02 };
-        ggml_cuda_nk_pf_mm_launch_situ(KF, bn, w, stride_blk, xq_use, xs_use, y, (int) M, (int) K, nk_map, max_tiles,
-            se, p, ctx.device, stream);
+        if (!ggml_cuda_gffn_p9_xq_try_launch(ctx, w, stride_blk, xq_use, xs_use, act, ids, (int) M, (int) K,
+                (int) n_expert, (int) n_used, (int) n_tok, bn, nk_map, max_tiles, se, p, KF)) {
+            ggml_cuda_nk_pf_mm_launch_situ(KF, bn, w, stride_blk, xq_use, xs_use, y, (int) M, (int) K, nk_map,
+                max_tiles, se, p, ctx.device, stream);
+        }
     } else if (KF == 64) {
         if (bn == 64) {
             gffn_p9_launch_mm<64, 64>(w, stride_blk, xq_use, xs_use, y, (int) M, (int) K, map, max_tiles, se, p,

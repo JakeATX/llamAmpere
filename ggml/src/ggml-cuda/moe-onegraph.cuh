@@ -11,5 +11,5 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op);
 
 // page-lock a host range read-only and mapped for the copies of kernel 2 (exported as ggml_backend_cuda_moe_og_pin);
 // false if the device cannot read it at the same address
-bool ggml_backend_cuda_moe_og_pin(void * ptr, size_t size);
+bool ggml_backend_cuda_moe_og_pin(ggml_backend_t backend, void * ptr, size_t size);
 void ggml_backend_cuda_moe_og_unpin(void * ptr);

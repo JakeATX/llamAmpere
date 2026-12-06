@@ -35,6 +35,7 @@ class llama_ple_prefetch {
 public:
     // nullptr when LLAMA_PLE_PREFETCH=0, when the default meets a low-MemAvailable host, or unless the model has a lazily mapped PLE table this can read
     static std::unique_ptr<llama_ple_prefetch> create(const llama_model & model, uint32_t n_ubatch);
+    static void refresh_budget(const llama_model & model);
 
     ~llama_ple_prefetch();
 
@@ -59,6 +60,7 @@ public:
     // gathered rows as an F32 input instead of get_rows on the mapped table. Host threads decode the next ubatch of the
     // call while the card runs this one and keep the rows until that ubatch takes them, so a page evicted after its
     // read costs no wait on the card's critical path. Same to_float as the CPU get_rows, so the same bits.
+    bool     is_running() const { return running; }
     bool     decode_enabled() const { return decode_on; }
     uint32_t decode_min() const { return n_decode_min; }
     // called after consume(): writes the rows idx (n_idx of them) to dst, F32 [row elements, n_idx]
@@ -68,7 +70,8 @@ private:
     llama_ple_prefetch() = default;
 
     void begin(llama_pos pos0); // toks is set: reset the call state and start the coordinator
-    size_t fit_pages(size_t requested) const;
+    size_t fit_pages(size_t requested, std::atomic<size_t> * inflight_bucket = nullptr) const;
+    void release_bucket(std::atomic<size_t> & bucket, size_t max_bytes) const;
     void build();   // runs on the coordinator thread: rows and page runs chunk by chunk, readers follow behind
     int64_t reader();  // one reader thread, returns the time of its last read
     size_t chunks_for(uint64_t n_tok) const;
@@ -109,6 +112,10 @@ private:
     bool     use_pread = true;
     int      populate = 0;      // 1: touch after reads; 2: bulk after reads; 3: try bulk without scratch reads
     bool     use_advise = false; // [PFGAP] file mode: ask the kernel to queue the reads instead of copying them
+#if defined(__linux__)
+    bool     explicit_populate = false;
+    bool     explicit_mode = false;
+#endif
     bool     coalesce = false;
     bool     bounded_window = false;
     bool     verify = false;     // fork: LLAMA_PLE_PF_VERIFY=1 checks each consumed ubatch's pages are still cached
@@ -130,6 +137,9 @@ private:
     // where the table lives
     int      fd       = -1;
     uint64_t file_off = 0;       // file offset of the table's first byte (pread mode)
+#if defined(__linux__)
+    uint64_t file_size = 0;      // cached file size refreshed per call
+#endif
     uint64_t row_size = 0;       // bytes per row
     uint64_t n_rows   = 0;
 
@@ -147,6 +157,7 @@ private:
     size_t   n_pages_all = 0;
     llama_pos pos0_call  = 0;
     bool     hinted      = false;            // the running call was started by hint()
+    std::atomic<bool>        cold_detected{false};
 
     std::thread              coord;
     std::vector<std::thread> readers;
@@ -159,6 +170,9 @@ private:
     std::atomic<int64_t>     n_read{0};
     std::atomic<int64_t>     n_map_runs{0};
     std::atomic<int64_t>     n_direct_runs{0};
+    mutable std::atomic<size_t> build_inflight{0};
+    mutable std::atomic<size_t> verify_inflight{0};
+    mutable std::atomic<size_t> dec_inflight{0};
     bool                     running = false;
     uint64_t                 consumed = 0; // tokens consumed in this call
     bool                     seq_start = false; // the call starts its sequence

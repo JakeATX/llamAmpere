@@ -1,4 +1,5 @@
 #include "nemotron-ssm.cuh"
+#include "ggml-tree1seq.h"
 #include "unary.cuh"
 #include "ggml-backend-impl.h"
 
@@ -60,7 +61,7 @@ static bool match_at(ggml_cgraph * graph, int first, nemotron_ssm_match & m) {
     // A decode block is small; a longer interval contains unrelated graph work.
     for (int j = first + 1; j < graph->n_nodes && j - first < 64; ++j) {
         ggml_tensor * t = graph->nodes[j];
-        if (t->op == GGML_OP_SSM_CONV && t->src[0] == concat) {
+        if (t->op == GGML_OP_SSM_CONV && t->src[0] == concat && ggml_ssm_conv_get_tree_parent(t) == nullptr) {
             m.conv = t;
         }
         if (t->op == GGML_OP_SSM_SCAN) {
@@ -76,7 +77,8 @@ static bool match_at(ggml_cgraph * graph, int first, nemotron_ssm_match & m) {
         }
     }
     if (m.conv == nullptr || m.scan == nullptr || m.glu == nullptr || ggml_get_glu_op(m.glu) != GGML_GLU_OP_SWIGLU ||
-        ggml_get_op_params_i32(m.glu, 1) != 0 || ggml_get_op_params_i32(m.scan, 0) != 1) {
+        ggml_get_op_params_i32(m.glu, 1) != 0 || ggml_get_op_params_i32(m.scan, 0) != 1 ||
+        ggml_get_op_params_i32(m.conv, 0) != 0) {
         return false;
     }
     ggml_tensor * x = m.scan->src[1];

@@ -2,8 +2,12 @@
 
 #include "common.h"
 #include "llama.h"
+#include "prompt-cache-admission.h"
 
+#include <functional>
+#include <atomic>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <list>
 #include <map>
@@ -11,6 +15,7 @@
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
 #include "server-prompt-cache-disk.h"
+#include "server-prefix-radix.h"
 #include "mtmd-helper.h"
 
 
@@ -81,6 +86,7 @@ struct task_params {
     bool include_usage   = false;
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
     bool return_tokens   = false;
+    bool receipt         = false; // [#230] add timings.receipt: hash of the generated token ids + cache state
     bool return_progress = false;
 
     // warm prefill (--warm-prefill): a background prompt-only task that fills the
@@ -748,9 +754,19 @@ struct server_prompt_data {
     }
 };
 
+// [RADIX] a number no other cache entry of this process has: the key of an entry in the token-prefix index
+inline uint64_t server_prompt_cache_state_uid() {
+    static std::atomic<uint64_t> next { 0 };
+    return ++next;
+}
+
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
+    uint64_t uid = server_prompt_cache_state_uid();
+    // fork (ELASTICMEM): original conversation KV age (us) and prior prompt length carried across RAM cache save/restore
+    int64_t t_kv_nonempty_us = 0;
+    int32_t n_prompt_prev    = 0;
 
     size_t size() const {
         size_t res = data.size();
@@ -772,7 +788,36 @@ struct server_prompt_cache {
     static void configure(std::unique_ptr<server_prompt_cache> & cache, int32_t limit_mib, size_t n_ctx, bool fit_ram);
 
     bool fit_ram = false;
+    bool   evict_value   = false; // --cache-evict value, see evict_front()
+    size_t n_evict_value = 0;     // entries evicted by value so far
+    // BC-65 LLAMA_SERVER_CACHE_EVICT_PENDING=1 (default off; only with evict_value): while pending_tokens is set (the save
+    // right before a load), the RAM entry load() would restore for those tokens over pending_base (the slot's prompt) is
+    // protected from value eviction, as the newest entry is
+    bool evict_pending = false;
+    const server_tokens * pending_tokens = nullptr;
+    const server_tokens * pending_base   = nullptr;
+    // W-REC-4 F3: while a save or a load makes room (alloc(), reserve_ram()), protect the newest entry in the list
+    // (the previous save) from value eviction, as commit 63d19dc4e intended (default true).
+    // LLAMA_SERVER_CACHE_EVICT_PROTECT_BACK=0 (only with evict_value): no protection there, so the previous save
+    // competes on value; update() always protects the entry a save just pushed.
+    bool evict_protect_back_room = true;
+    // text for the "removing ..." log lines: unchanged with lru; in value mode "entry picked by value" only when at
+    // least two unprotected entries competed (pick_idx >= 0), else the pick was forced
+    const char * evict_label(int64_t pick_idx) const {
+        if (!evict_value || states.size() <= 1) {
+            return "oldest entry";
+        }
+        return pick_idx >= 0 ? "entry picked by value" : "only unprotected entry";
+    }
     std::function<uint64_t()> available_ram;
+    // 08:#9 entry admission (LLAMA_SERVER_ENTRY_ADMISSION=1; unset = off): load() restores only the RAM / staged / disk
+    // entries this returns ok for, checked before any context is mutated (a disk entry after its read; a refused disk
+    // entry falls back to the best RAM / staged pick and is not read again); prompt_save asks it before alloc().
+    // Arguments: the entry's prompt, its target / draft state bytes, whether it holds a speculative blob.
+    std::function<pc_admit::reason(const server_prompt & prompt, uint64_t bytes_tgt, uint64_t bytes_dft, bool spec_blob,
+            int32_t id_slot, common_speculative * spec)> admit;
+    size_t n_admit_refused = 0;
+    std::unordered_set<std::string> admit_refused_disk; // disk entry files refused once
     bool reserve_ram(size_t extra);
     size_t disk_read_budget() const;
     size_t live_ram_budget() const;
@@ -823,6 +868,10 @@ struct server_prompt_cache {
 
     size_t size() const;
 
+    // [XFER] what size() counts for these checkpoints when they sit in an entry: capacity + list node under fit_ram,
+    // else size(). A slot that copied checkpoints sizes its reservation with this, so both use one rule.
+    size_t checkpoints_ram(const std::list<common_prompt_checkpoint> & list) const;
+
     size_t n_tokens() const;
 
     // [#187] hand_over: the entry takes these checkpoints by move instead of copying them (the caller is about to
@@ -834,9 +883,30 @@ struct server_prompt_cache {
     bool holds(const server_prompt_cache_state * state) const;
 
     // n_ctx_max > 0 (--slot-ctx): entries with more tokens than the slot's cap are never loaded
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr, int32_t n_ctx_max = 0);
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr, int32_t n_ctx_max = 0,
+            int64_t * t_kv_nonempty_us = nullptr, int32_t * n_prompt_prev = nullptr);
 
     void update();
+
+    // [RADIX] LLAMA_CACHE_RADIX=1 (default off): token-prefix index of the text-only RAM entries, keyed by entry uid.
+    // radix_lcp brings the index in line with `states` (new entries in, gone entries out) and returns the common
+    // prefix length of every indexed entry with `tokens` from one walk of the tree. Entries with media are not
+    // indexed: the caller compares those as before.
+    server_prefix_radix radix;
+    uint64_t            n_radix_lookups = 0;
+    std::unordered_map<uint64_t, size_t> radix_lcp(const server_tokens & tokens);
+
+    // [RADIX] LLAMA_CACHE_RADIX_SHARE=1 (default off). share_pick: the text-only RAM entry that lets a slot resume
+    // deepest into `tokens_new`, when that beats `have` (what the slot can already reuse) by `min_gain` tokens.
+    // `depth` is the resume point: the entry's largest prompt checkpoint inside the common prefix (`ckpt`), or the
+    // common prefix itself when `cut_anywhere` (then `ckpt` stays null). nullptr = no such entry.
+    // share_restore: write a copy of that entry's state into the slot's sequence. The entry keeps its bytes and
+    // moves to the young end of the list (evicted last).
+    const server_prompt_cache_state * share_pick(const server_tokens & tokens_new, size_t have, size_t min_gain, bool cut_anywhere,
+            bool need_dft, int32_t n_ctx_max, const common_prompt_checkpoint *& ckpt, size_t & depth);
+    // pos_end > 0 [RADIX-PFX]: only the attention cells at positions < pos_end are placed (see llama_state_seq_set_data_upto)
+    bool share_restore(const server_prompt_cache_state * entry, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
+            common_speculative * spec = nullptr, llama_pos pos_end = 0);
 
     // write every RAM entry (and the staging area) to the disk tier, oldest first; used at shutdown and
     // before sleeping so that a restarted server finds them. The RAM entries are kept.
@@ -844,9 +914,19 @@ struct server_prompt_cache {
 
 private:
     // move a RAM entry's state into the slot's contexts; clears the entry's data on success
-    bool restore(server_prompt_cache_state & state, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr);
+    // keep [RADIX]: the entry keeps its buffers (a shared entry is restored again later)
+    bool restore(server_prompt_cache_state & state, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr,
+            bool keep = false, llama_pos pos_end = 0);
+
+    // pick the entry to evict (states.begin() in lru mode; least value per byte when evict_value && states.size() > 1)
+    std::list<server_prompt_cache_state>::iterator pick_evict(int64_t * pick_idx = nullptr, double * pick_score = nullptr,
+                                                              bool protect_back = true);
+
+    // drop a picked RAM entry, spilling it to disk first when the disk tier is enabled
+    void evict_entry(std::list<server_prompt_cache_state>::iterator it, int64_t pick_idx, double pick_score);
 
     // drop the oldest RAM entry, spilling it to disk first when the disk tier is enabled
+    // with evict_value (--cache-evict value): the entry with the least prompt work saved per resident byte instead
     void evict_front();
 
     bool disk_spill(const server_prompt_cache_state & state);

@@ -1,5 +1,6 @@
 // INKNVFP4K Q8A16: host side of the Q8_0 f32-activation decode matvec (see q8a16-kern.cuh, lanes/INKNVFP4K.md)
 #include "q8a16.cuh"
+#include "q8p.cuh"
 #include "q8tc.cuh"
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "q8a16-kern.cuh"
@@ -88,6 +89,13 @@ bool ggml_cuda_q8a16_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor 
     a.nrows[0] = (int) src0->ne[1];
     a.sx[0] = (int64_t) (src1->nb[1] / sizeof(float));
     a.sd[0] = (int64_t) (dst->nb[1] / sizeof(float));
+    if (ggml_cuda_q8p_is_planar(src0)) {
+        if (!ggml_cuda_q8p_launch_a16(a, (int) T, (int) (src0->ne[0] / QK8_0), ctx.stream())) {
+            GGML_ABORT("q8p: planar Q8_0 tensor '%s' failed q8p_launch_a16 (T=%d, nb=%d)",
+                src0->name, (int) T, (int) (src0->ne[0] / QK8_0));
+        }
+        return true;
+    }
     if (ggml_cuda_q8tc_try(ctx, a, (int) T, (int) (src0->ne[0] / QK8_0), src0, false)) { // INKNVFP4K Q8TC (GGML_CUDA_Q8TC, set by the defaults table), T = MINT..8
         return true;
     }
@@ -121,6 +129,13 @@ bool ggml_cuda_q8a16_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tens
         a.srow[k]  = (int64_t) src0->nb[1];
         a.nrows[k] = (int) src0->ne[1];
     }
+    if (ggml_cuda_q8p_is_planar(src0)) {
+        if (!ggml_cuda_q8p_launch_a16(a, 1, (int) (src0->ne[0] / QK8_0), ctx.stream())) {
+            GGML_ABORT("q8p: planar Q8_0 tensor '%s' failed q8p_launch_a16 mul_mat_id (nb=%d)",
+                src0->name, (int) (src0->ne[0] / QK8_0));
+        }
+        return true;
+    }
     q8a16_dispatch(a, 1, (int) (src0->ne[0] / QK8_0), ctx.stream());
     return true;
 }
@@ -148,21 +163,71 @@ bool ggml_cuda_q8a16_group(ggml_backend_cuda_context & ctx, ggml_tensor * const 
     if (check_only) {
         return true;
     }
-    q8a16_args a{};
-    a.n = n;
+    const int nb = (int) (ne10 / QK8_0);
+    int n_planar = 0;
     for (int k = 0; k < n; ++k) {
-        a.vx[k]    = (const char *) dsts[k]->src[0]->data;
-        a.x[k]     = (const float *) dsts[k]->src[1]->data;
-        a.dst[k]   = (float *) dsts[k]->data;
-        a.srow[k]  = (int64_t) dsts[k]->src[0]->nb[1];
-        a.nrows[k] = (int) dsts[k]->src[0]->ne[1];
-        a.sx[k]    = (int64_t) (dsts[k]->src[1]->nb[1] / sizeof(float));
-        a.sd[k]    = (int64_t) (dsts[k]->nb[1] / sizeof(float));
+        if (ggml_cuda_q8p_is_planar(dsts[k]->src[0])) {
+            ++n_planar;
+        }
     }
-    if (ggml_cuda_q8tc_try(ctx, a, (int) T, (int) (ne10 / QK8_0), dsts[0]->src[0], true)) { // INKNVFP4K Q8TC (GGML_CUDA_Q8TC, set by the defaults table), T = MINT..8
+    if (n_planar == 0) {
+        q8a16_args a{};
+        a.n = n;
+        for (int k = 0; k < n; ++k) {
+            a.vx[k]    = (const char *) dsts[k]->src[0]->data;
+            a.x[k]     = (const float *) dsts[k]->src[1]->data;
+            a.dst[k]   = (float *) dsts[k]->data;
+            a.srow[k]  = (int64_t) dsts[k]->src[0]->nb[1];
+            a.nrows[k] = (int) dsts[k]->src[0]->ne[1];
+            a.sx[k]    = (int64_t) (dsts[k]->src[1]->nb[1] / sizeof(float));
+            a.sd[k]    = (int64_t) (dsts[k]->nb[1] / sizeof(float));
+        }
+        if (ggml_cuda_q8tc_try(ctx, a, (int) T, nb, dsts[0]->src[0], true)) { // INKNVFP4K Q8TC (GGML_CUDA_Q8TC, set by the defaults table), T = MINT..8
+            return true;
+        }
+        q8a16_dispatch(a, (int) T, nb, ctx.stream());
         return true;
     }
-    q8a16_dispatch(a, (int) T, (int) (ne10 / QK8_0), ctx.stream());
+    if (n_planar == n) {
+        q8a16_args a{};
+        a.n = n;
+        for (int k = 0; k < n; ++k) {
+            a.vx[k]    = (const char *) dsts[k]->src[0]->data;
+            a.x[k]     = (const float *) dsts[k]->src[1]->data;
+            a.dst[k]   = (float *) dsts[k]->data;
+            a.srow[k]  = (int64_t) dsts[k]->src[0]->nb[1];
+            a.nrows[k] = (int) dsts[k]->src[0]->ne[1];
+            a.sx[k]    = (int64_t) (dsts[k]->src[1]->nb[1] / sizeof(float));
+            a.sd[k]    = (int64_t) (dsts[k]->nb[1] / sizeof(float));
+        }
+        if (!ggml_cuda_q8p_launch_a16(a, (int) T, nb, ctx.stream())) {
+            GGML_ABORT("q8p: planar Q8_0 group failed q8p_launch_a16 (n=%d, T=%d, nb=%d)", n, (int) T, nb);
+        }
+        return true;
+    }
+    // Mixed group (e.g. a G1-excluded weight alongside planar weights): split into one planar and one native launch.
+    q8a16_args a_p{}, a_n{};
+    const ggml_tensor * first_native = nullptr;
+    for (int k = 0; k < n; ++k) {
+        q8a16_args & dst_a = ggml_cuda_q8p_is_planar(dsts[k]->src[0]) ? a_p : a_n;
+        if (!ggml_cuda_q8p_is_planar(dsts[k]->src[0]) && first_native == nullptr) {
+            first_native = dsts[k]->src[0];
+        }
+        const int j = dst_a.n++;
+        dst_a.vx[j]    = (const char *) dsts[k]->src[0]->data;
+        dst_a.x[j]     = (const float *) dsts[k]->src[1]->data;
+        dst_a.dst[j]   = (float *) dsts[k]->data;
+        dst_a.srow[j]  = (int64_t) dsts[k]->src[0]->nb[1];
+        dst_a.nrows[j] = (int) dsts[k]->src[0]->ne[1];
+        dst_a.sx[j]    = (int64_t) (dsts[k]->src[1]->nb[1] / sizeof(float));
+        dst_a.sd[j]    = (int64_t) (dsts[k]->nb[1] / sizeof(float));
+    }
+    if (!ggml_cuda_q8p_launch_a16(a_p, (int) T, nb, ctx.stream())) {
+        GGML_ABORT("q8p: mixed planar Q8_0 group failed q8p_launch_a16 (n_planar=%d, T=%d, nb=%d)", a_p.n, (int) T, nb);
+    }
+    if (!ggml_cuda_q8tc_try(ctx, a_n, (int) T, nb, first_native, true)) {
+        q8a16_dispatch(a_n, (int) T, nb, ctx.stream());
+    }
     return true;
 }
 

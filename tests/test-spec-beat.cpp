@@ -1,6 +1,8 @@
 #include "sampling.h"
 #include "arg.h"
 #include "spec-defaults.h"
+#include "speculative-copy.h"
+#include "speculative-copy-json.h"
 #include "arch-defaults.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -265,6 +267,7 @@ static void test_verifier_identity() {
                     assert(a.accepted == r.accepted && a.rescued == r.rescued && actual == reference);
                     assert(as.n_pos == rs.n_pos && as.n_match == rs.n_match && as.n_extra == rs.n_extra);
                     assert(as.n_rej == rs.n_rej && as.n_lossy == rs.n_lossy);
+                    assert(as.n_mb_weighted == 0 && as.n_mb_no_consec == 0);
                     assert(as.sum_p_d == rs.sum_p_d && as.sum_min == rs.sum_min);
                     ++checked;
                 }
@@ -668,6 +671,7 @@ static void test_mb_weighted() {
                 for (size_t k = 0; k < p.size(); ++k) {
                     assert(std::abs((double) counts[k] / N - law[k]) < 0.004);
                 }
+                assert(stats.n_mb_weighted == (size_t) N);
             }
         }
     }
@@ -711,6 +715,7 @@ static void test_mb_weighted() {
             assert(std::abs((double) counts[k] / N - law[k]) < 0.004);
             assert(law[k] >= p[k].p / mb.kappa - 1e-7 && law[k] <= p[k].p * mb.kappa + 1e-7);
         }
+        assert(stats.n_mb_weighted == (size_t) N);
     }
 
     // 3. ratio bound, no support wipeout and KL <= classic over 500 random (p, q) pairs
@@ -879,9 +884,323 @@ static void bench() {
     }
 }
 
+static void test_qwen4_dflash2_default() {
+#ifndef _WIN32
+    char dir_t[] = "/tmp/test-qwen4-df2-XXXXXX";
+    assert(mkdtemp(dir_t));
+    const std::string dir   = dir_t;
+    const std::string model = dir + "/Qwen4-35B-A3B-24gb_1m_fs.gguf";
+    const std::string df2_q5 = dir + "/Qwen4-35B-A3B-Dflash2-Q5_K_M.gguf";
+    const std::string df2_glob = dir + "/Qwen4-35B-A3B-Dflash2-IQ4_XS.gguf";
+
+    auto write_qwen4 = [&](const std::string & path) {
+        auto * metadata = gguf_init_empty();
+        gguf_set_val_str(metadata, "general.architecture", "qwen4exp");
+        gguf_set_val_u32(metadata, "qwen4exp.block_count", 41);
+        gguf_set_val_u32(metadata, "qwen4exp.nextn_predict_layers", 1);
+        ggml_init_params gp = {ggml_tensor_overhead(), nullptr, true};
+        auto * ctx = ggml_init(gp);
+        assert(ctx);
+        auto * tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_set_name(tensor, "blk.40.nextn.eh_proj.weight");
+        gguf_add_tensor(metadata, tensor);
+        assert(gguf_write_to_file(metadata, path.c_str(), true));
+        gguf_free(metadata);
+        ggml_free(ctx);
+    };
+    auto write_df2 = [&](const std::string & path, uint32_t topk) {
+        auto * metadata = gguf_init_empty();
+        gguf_set_val_str(metadata, "general.architecture", "dflash");
+        gguf_set_val_u32(metadata, "dflash.block_size", 8);
+        if (topk > 0) {
+            gguf_set_val_u32(metadata, "dflash.selector_top_k", topk);
+        }
+        assert(gguf_write_to_file(metadata, path.c_str(), true));
+        gguf_free(metadata);
+    };
+    auto parse = [&](std::vector<std::string> options, common_params & params) {
+        std::vector<std::string> args = {"test-spec-beat", "-m", model};
+        args.insert(args.end(), options.begin(), options.end());
+        std::vector<char *> argv;
+        for (auto & arg : args) { argv.push_back(&arg[0]); }
+        assert(common_params_parse(argv.size(), argv.data(), params, LLAMA_EXAMPLE_SERVER));
+    };
+
+    write_qwen4(model);
+
+    // 1. Companion absent -> clean MTP fallback
+    assert(common_speculative_find_qwen4_dflash2_companion(model).empty());
+    {
+        common_params p;
+        parse({"-sm", "none"}, p);
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
+        assert(!p.speculative.auto_qwen4_dflash2);
+        assert(common_speculative_apply_model_default(p));
+        assert(p.speculative.types.back() == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE);
+        assert(!p.speculative.has_dft());
+    }
+
+    // 2. Invalid companion (selector_top_k == 0) rejected -> fallback to MTP
+    write_df2(df2_q5, 0);
+    assert(common_speculative_find_qwen4_dflash2_companion(model).empty());
+    assert(unlink(df2_q5.c_str()) == 0);
+
+    // 3. Glob companion discovery (Dflash2-IQ4_XS.gguf when Q5_K_M absent), then Q5_K_M takes priority
+    write_df2(df2_glob, 16);
+    assert(common_speculative_find_qwen4_dflash2_companion(model) == df2_glob);
+    write_df2(df2_q5, 16);
+    assert(common_speculative_find_qwen4_dflash2_companion(model) == df2_q5);
+
+    // 4. 24 GB card (-np 1): auto-enables DFlash2 + q4df49k + copy-json + copy-first 7 + probabilistic
+    {
+        common_params p;
+        parse({"-sm", "none"}, p);
+        assert(common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
+        assert(p.speculative.auto_qwen4_dflash2);
+        assert(p.speculative.draft.mparams.path == df2_q5);
+        assert(p.speculative.types.back() == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+        assert(p.speculative.draft.n_max == 7);
+        assert(p.speculative.draft.probabilistic);
+        assert(p.speculative.draft.vocab_map == "auto:q4df49k");
+        assert(p.speculative.copy_json);
+        assert(p.speculative.copy_first == 7);
+        // Repeated call is a no-op
+        assert(common_speculative_apply_model_default(p));
+        assert(p.speculative.draft.mparams.path == df2_q5);
+
+        // Simulated VRAM fit fallback -> restores built-in MTP predictor cleanly
+        p.n_outputs_max = 8;
+        assert(common_speculative_fallback_qwen4_mtp(p));
+        assert(!p.speculative.auto_qwen4_dflash2);
+        assert(!p.speculative.draft.dflash2_tune);
+        assert(!p.speculative.has_dft());
+        assert(p.speculative.types.back() == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE);
+        assert(!p.speculative.draft.probabilistic);
+        assert(p.speculative.draft.vocab_map == "auto");
+        assert(!p.speculative.copy_json);
+        assert(p.speculative.copy_first == 0);
+    }
+
+    // 4b. Multi-GPU split (>1 GPU) skips auto-DFlash 2 cleanly to avoid device placement mismatch
+    {
+        common_params p;
+        parse({}, p);
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 2));
+        assert(!p.speculative.auto_qwen4_dflash2);
+    }
+
+    // 5. Small cards (8/10/12 GB) + CPU-only (0 MiB) + CPU offload (-ngl 0 / --cpu-moe) -> skip DFlash2
+    for (size_t mib : {size_t(0), size_t(8192), size_t(10240), size_t(12288)}) {
+        common_params p;
+        parse({}, p);
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, mib, 1));
+        assert(!p.speculative.auto_qwen4_dflash2);
+    }
+    for (const auto & opts : {std::vector<std::string>{"-ngl", "0"}, std::vector<std::string>{"--cpu-moe"}}) {
+        common_params p;
+        parse(opts, p);
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
+        assert(!p.speculative.auto_qwen4_dflash2);
+    }
+
+    // 6. Kill switches & explicit overrides preserved
+    {
+        setenv("LLAMA_QWEN4_DFLASH2", "0", 1);
+        common_params p;
+        parse({}, p);
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
+        unsetenv("LLAMA_QWEN4_DFLASH2");
+    }
+    {
+        common_params p;
+        parse({"--spec-type", "none"}, p);
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
+    }
+    {
+        common_params p;
+        parse({"--spec-type", "draft-mtp-adaptive"}, p);
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
+    }
+    {
+        common_params p;
+        parse({"-md", df2_glob}, p);
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
+    }
+    {
+        common_params p;
+        parse({"--spec-draft-n-max", "0"}, p);
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
+    }
+    {
+        common_params p;
+        parse({"--spec-draft-n-max", "5", "--spec-draft-sampling", "greedy", "--spec-draft-vocab-map", "none", "--spec-copy-first", "0"}, p);
+        assert(common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
+        assert(p.speculative.draft.n_max == 5);
+        assert(!p.speculative.draft.probabilistic);
+        assert(p.speculative.draft.vocab_map == "none");
+        assert(p.speculative.copy_first == 0);
+        // Fallback still keeps explicit --spec-draft-n-max 5
+        assert(common_speculative_fallback_qwen4_mtp(p));
+        assert(p.speculative.draft.n_max == 5);
+    }
+    // 6a. Fallback clamps --spec-draft-n-min-adaptive <= --spec-draft-n-max
+    {
+        common_params p;
+        parse({"--spec-draft-n-max", "2", "--spec-draft-n-min-adaptive", "3"}, p);
+        assert(common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
+        assert(p.speculative.draft.n_max == 2);
+        assert(p.speculative.draft.n_min_adaptive == 3);
+        assert(common_speculative_fallback_qwen4_mtp(p));
+        assert(p.speculative.types.back() == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE);
+        assert(p.speculative.draft.n_max == 2);
+        assert(p.speculative.draft.n_min_adaptive >= 1 && p.speculative.draft.n_min_adaptive <= p.speculative.draft.n_max);
+    }
+    // 6b. Qwen4 DFlash 2 runtime tuning defaults: zero process-wide env leakage across subsequent loads / TUNE=0
+    {
+        common_params p;
+        parse({}, p);
+        for (const char * k : {"LLAMA_DSPINE_NUCLEUS", "LLAMA_DSPINE_PIPE", "LLAMA_SPEC_LATTICE_PLAN",
+                               "LLAMA_SPEC_VERIFY_COST", "LLAMA_SPEC_DRAFT_MS", "LLAMA_SPEC_COPY_JSON_MIN",
+                               "LLAMA_SPEC_COPY_FIRST_MIN", "LLAMA_SPEC_COPY_FIRST_START", "GGML_SJKVARN_COMPACT_W78"}) {
+            unsetenv(k);
+        }
+        // Without auto_qwen4_dflash2, runtime defaults helper must NOT set dflash2_tune or env vars
+        common_qwen4_dflash2_runtime_defaults(p);
+        assert(!p.speculative.draft.dflash2_tune);
+        assert(std::getenv("LLAMA_DSPINE_NUCLEUS") == nullptr);
+        assert(std::getenv("LLAMA_SPEC_LATTICE_PLAN") == nullptr);
+
+        assert(common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
+        common_set_env("LLAMA_QWEN4_DFLASH2_TUNE", "0");
+        common_qwen4_dflash2_runtime_defaults(p);
+        assert(!p.speculative.draft.dflash2_tune);
+        assert(std::getenv("LLAMA_DSPINE_NUCLEUS") == nullptr);
+        unsetenv("LLAMA_QWEN4_DFLASH2_TUNE");
+
+        common_set_env("LLAMA_SPEC_COPY_JSON_MIN", "24"); // explicit user override wins
+        common_qwen4_dflash2_runtime_defaults(p);
+        assert(p.speculative.draft.dflash2_tune);
+        auto cp_tuned = common_context_params_to_llama(p);
+        assert(cp_tuned.dspine_pipe_mode == 1);
+        assert(common_speculative_copy_json_params::from_env(true, 16).min_bytes == 24);
+        unsetenv("LLAMA_SPEC_COPY_JSON_MIN");
+        assert(common_speculative_copy_json_params::from_env(true, 16).min_bytes == 16);
+        common_speculative_copy_params cpy;
+        cpy.set_first(7, 16, 4);
+        assert(cpy.first_min == 16 && cpy.first_start == 4);
+        // None of the 8 Qwen4 DFlash 2 tuning knobs may pollute process env for a subsequent load
+        for (const char * k : {"LLAMA_DSPINE_NUCLEUS", "LLAMA_DSPINE_PIPE", "LLAMA_SPEC_LATTICE_PLAN",
+                               "LLAMA_SPEC_VERIFY_COST", "LLAMA_SPEC_DRAFT_MS", "LLAMA_SPEC_COPY_JSON_MIN",
+                               "LLAMA_SPEC_COPY_FIRST_MIN", "LLAMA_SPEC_COPY_FIRST_START"}) {
+            assert(std::getenv(k) == nullptr);
+        }
+        assert(common_get_env("GGML_SJKVARN_COMPACT_W78") == "1");
+
+        // Subsequent load in the same process with LLAMA_QWEN4_DFLASH2_TUNE=0 inherits zero tuning
+        common_params p2;
+        parse({}, p2);
+        assert(common_speculative_apply_qwen4_dflash2_default(p2, 1, 24576, 1));
+        common_set_env("LLAMA_QWEN4_DFLASH2_TUNE", "0");
+        common_qwen4_dflash2_runtime_defaults(p2);
+        assert(!p2.speculative.draft.dflash2_tune);
+        assert(common_context_params_to_llama(p2).dspine_pipe_mode == -1);
+        assert(common_speculative_copy_json_params::from_env(true, common_speculative_copy_json_params::MIN_DEF).min_bytes == common_speculative_copy_json_params::MIN_DEF);
+        unsetenv("LLAMA_QWEN4_DFLASH2_TUNE");
+        unsetenv("GGML_SJKVARN_COMPACT_W78");
+    }
+    // 6c. Embedding/pooling servers skip auto-DFlash 2 and preserve batch n_outputs_max on fallback
+    for (const auto & opts : {std::vector<std::string>{"--embedding"}, std::vector<std::string>{"--rerank"}}) {
+        common_params p;
+        parse(opts, p);
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
+        assert(common_speculative_apply_model_default(p));
+        assert(p.speculative.types == std::vector<enum common_speculative_type>{ COMMON_SPECULATIVE_TYPE_NONE });
+        // Also guard direct fallback path if embedding was toggled after default resolution
+        p.speculative.auto_qwen4_dflash2 = true;
+        p.n_outputs_max = p.n_batch;
+        p.n_outputs_max_per_seq = 1;
+        assert(common_speculative_fallback_qwen4_mtp(p));
+        assert(!p.speculative.has_dft());
+        assert(p.speculative.types == std::vector<enum common_speculative_type>{ COMMON_SPECULATIVE_TYPE_NONE });
+        assert(p.n_outputs_max >= p.n_batch);
+    }
+    // 7. Multi-user (-np 2, -np 4) safely skips auto-DFlash 2 and selects built-in MTP
+    for (const char * np_val : {"2", "4"}) {
+        common_params p;
+        parse({"-np", np_val, "-sm", "none"}, p);
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
+        assert(!p.speculative.auto_qwen4_dflash2);
+        assert(common_speculative_apply_model_default(p));
+        assert(!p.speculative.has_dft());
+        assert(p.speculative.types.back() == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE);
+    }
+
+    assert(unlink(df2_q5.c_str()) == 0 && unlink(df2_glob.c_str()) == 0 && unlink(model.c_str()) == 0 && rmdir(dir_t) == 0);
+    puts("qwen4 DFlash 2 auto-discovery, small-card/kill-switch gates, and MTP fallback: PASS");
+#endif
+}
+
+static void test_qwen4_kvgpu_auto_size() {
+    // Monotonic probe: 2100 MiB free at 32K, ~5.5 MiB / 1024 tokens above 32K
+    auto sim_probe = [](uint32_t kv_tokens, size_t & out_free) -> bool {
+        const size_t base_free = size_t(2100) << 20;
+        const size_t used = (size_t(kv_tokens > 32768 ? kv_tokens - 32768 : 0) * (size_t(5638) << 10)) / 1024;
+        if (used >= base_free) {
+            out_free = 0;
+            return false;
+        }
+        out_free = base_free - used;
+        return out_free >= (size_t(300) << 20);
+    };
+
+    const size_t min_free = common_kvgpu_auto_size_margin_bytes(size_t(300) << 20);
+    assert(min_free == (size_t(896) << 20));
+    const uint32_t picked_1m = common_kvgpu_auto_size_search(32768, 1048576, min_free, common_kvgpu_auto_size_enabled(), sim_probe);
+    assert(picked_1m >= 229376 && picked_1m <= 253952 && (picked_1m % 8192) == 0);
+
+    // Monotonicity + cushion: smaller headroom yields smaller or equal window, still 8192-aligned
+    const uint32_t picked_tight = common_kvgpu_auto_size_search(32768, 1048576, size_t(1500) << 20, true, sim_probe);
+    assert(picked_tight >= 32768 && picked_tight < picked_1m && (picked_tight % 8192) == 0);
+
+    // Impossible headroom margin safely falls back to 32768
+    assert(common_kvgpu_auto_size_search(32768, 1048576, size_t(4096) << 20, true, sim_probe) == 32768);
+
+    // Kill switch LLAMA_KVGPU_AUTO_SIZE=0 preserves legacy 32768 fallback
+    common_set_env("LLAMA_KVGPU_AUTO_SIZE", "0");
+    assert(!common_kvgpu_auto_size_enabled());
+    assert(common_kvgpu_auto_size_search(32768, 1048576, min_free, common_kvgpu_auto_size_enabled(), sim_probe) == 32768);
+    common_set_env("LLAMA_KVGPU_AUTO_SIZE", "");
+    assert(common_kvgpu_auto_size_enabled());
+
+    // Margin env override + explicit --kv-gpu-tokens + multi-stream (-np 2) behavior
+    common_set_env("LLAMA_KVGPU_AUTO_MARGIN_MIB", "1280");
+    assert(common_kvgpu_auto_size_margin_bytes(size_t(300) << 20) == (size_t(1280) << 20));
+    common_set_env("LLAMA_KVGPU_AUTO_MARGIN_MIB", "");
+
+    {
+        common_params p;
+        const char * argv_exp[] = {"test-spec-beat", "--kv-gpu-tokens", "65536"};
+        assert(common_params_parse(3, const_cast<char **>(argv_exp), p, LLAMA_EXAMPLE_SERVER));
+        assert(p.kv_gpu_tokens_set && p.kv_gpu_tokens == 65536);
+        auto cp = common_context_params_to_llama(p);
+        assert(cp.kv_gpu_tokens == 65536);
+    }
+    {
+        common_params p;
+        const char * argv_mu[] = {"test-spec-beat", "-np", "2"};
+        assert(common_params_parse(3, const_cast<char **>(argv_mu), p, LLAMA_EXAMPLE_SERVER));
+        assert(!p.kv_gpu_tokens_set);
+        auto cp = common_context_params_to_llama(p);
+        assert(cp.kv_gpu_tokens == 0); // paged CLOCK stays disabled for n_seq_max > 1
+    }
+    puts("qwen4 auto-sized GPU KV page cache search & safety guards: PASS");
+}
+
 int main(int argc, char ** argv) {
     test_model_mtp_default();
     test_arch_file_drafter();
+    test_qwen4_dflash2_default();
+    test_qwen4_kvgpu_auto_size();
     test_verifier_identity(); test_identity_and_ties(); test_laws(); test_mode_distribution();
     test_mb_weighted();
     if (argc == 2) { test_model_state(argv[1], false); test_model_state(argv[1], true); }

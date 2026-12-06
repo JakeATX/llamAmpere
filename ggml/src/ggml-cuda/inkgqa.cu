@@ -17,7 +17,10 @@
 // B b0 (k 2tq.., n gr), b1 (k 2tq+8.., n gr); C c0,c1 (gr, 2tq..), c2,c3 (gr+8, 2tq..).
 
 #include "inkgqa.cuh"
+#include "wstable-winattn.cuh"
 #include "inkrel-bias.cuh"
+#include "inkrel-i8qk.cuh"
+#include "ggml-fa-mask.h"
 #include "ggml-inkrel.h"
 
 #include <algorithm>
@@ -58,6 +61,7 @@ struct gq_params {
     float2 * part_ml;                       //            [split][T][H] (row max in log2 units, row sum)
     const uint32_t * tiles;                 // [n_rb][NT] live key tiles of each row block (| GQ_WHOLE)
     const int32_t * n_tiles;                // [n_rb]
+    ink_i8_k kq;                            // [I8X] int8 K (I8 kernels only)
     int NT, T, H, Hkv, n_kv, split;
     float scale;
 };
@@ -144,6 +148,31 @@ static __device__ __forceinline__ void gq_load_tile(half * Ks, half * Vs, const 
     }
 }
 
+// [I8X] one tile: f16 K + V, or int8 K (+ scales, ink_i8_load_k) + f16 V
+template <int NT, bool I8>
+static __device__ __forceinline__ void gq_load(half * Ks, half * Vs, const char * Kh, const char * Vh, const int64_t nbk1,
+        const int64_t nbv1, const int k0, const int n_kv, const int tid, const ink_i8_k & kq, const int kvh) {
+    if constexpr (I8) {
+        ink_i8_load_k<NT, GQ_BN>(reinterpret_cast<char *>(Ks), kq, kvh, k0, tid);
+        constexpr int chunks = GQ_BN*(GQ_D/8);
+#pragma unroll
+        for (int c0 = 0; c0 < chunks; c0 += NT) {
+            const int c = c0 + tid;
+            if (chunks % NT == 0 || c < chunks) {
+                const int row = c / (GQ_D/8);
+                const int col = (c % (GQ_D/8))*8;
+                const int key = k0 + row;
+                const bool ok = key < n_kv;
+                const int kr  = ok ? key : 0;
+                gq_cp16(Vs + row*GQ_LD + col, Vh + (int64_t) kr*nbv1 + col*sizeof(half), ok);
+            }
+        }
+    } else {
+        GGML_UNUSED_VARS(kq, kvh);
+        gq_load_tile<NT>(Ks, Vs, Kh, Vh, nbk1, nbv1, k0, n_kv, tid);
+    }
+}
+
 // flags[rb][tile]: 0 = no row of the BM-row block rb sees a key of the tile, 2 = every cell (rows < T, keys < n_kv,
 // the tile inside n_kv) is exactly 0, 1 = otherwise
 template <int BM>
@@ -205,7 +234,7 @@ static __device__ __forceinline__ void gq_row_final(const gq_params & p, const i
     lse_out = Ls > 0.0f ? (Ms + log2f(Ls))/GQ_LOG2E : -INFINITY;
 }
 
-template <int RW, int MODE>
+template <int RW, int MODE, bool I8>
 static __global__ void __launch_bounds__(GQ_G*RW*WARP_SIZE, 1) inkgqa_fa(const gq_params p) {
 #ifdef AMPERE_MMA_AVAILABLE
     constexpr int NW = GQ_G*RW;
@@ -233,9 +262,15 @@ static __global__ void __launch_bounds__(GQ_G*RW*WARP_SIZE, 1) inkgqa_fa(const g
     const int  ta  = va_ ? ia : p.T - 1; // clamped rows: loads stay in bounds, results are never written
     const int  tb  = vb_ ? ib : p.T - 1;
 
-    // Q fragments, pre-scaled, f16
+    // Q fragments, pre-scaled, f16 ([I8X] or int8 with per-row scales)
     uint32_t qf[GQ_D/16][4];
-    {
+    uint32_t qi[INK_I8_D/32][4];
+    float qsa = 0.0f, qsb = 0.0f;
+    if constexpr (I8) {
+        const float * qa = va_ ? (const float *) (p.Q + (int64_t) ta*p.nbq1 + (int64_t) h*p.nbq2) : nullptr;
+        const float * qb = vb_ ? (const float *) (p.Q + (int64_t) tb*p.nbq1 + (int64_t) h*p.nbq2) : nullptr;
+        ink_i8_load_q(qa, qb, tq, p.scale, qi, qsa, qsb);
+    } else {
         const float * qa = (const float *) (p.Q + (int64_t) ta*p.nbq1 + (int64_t) h*p.nbq2);
         const float * qb = (const float *) (p.Q + (int64_t) tb*p.nbq1 + (int64_t) h*p.nbq2);
 #pragma unroll
@@ -282,7 +317,7 @@ static __global__ void __launch_bounds__(GQ_G*RW*WARP_SIZE, 1) inkgqa_fa(const g
     const int it1 = (int) (((int64_t) cnt*(z + 1))/p.split);
 
     if (it0 < it1) {
-        gq_load_tile<NT>(Ks, Vs, Kh, Vh, p.nbk1, p.nbv1, (int) (tl[it0] & ~GQ_WHOLE)*GQ_BN, p.n_kv, tid);
+        gq_load<NT, I8>(Ks, Vs, Kh, Vh, p.nbk1, p.nbv1, (int) (tl[it0] & ~GQ_WHOLE)*GQ_BN, p.n_kv, tid, p.kq, kvh);
     }
     gq_commit();
 
@@ -292,8 +327,8 @@ static __global__ void __launch_bounds__(GQ_G*RW*WARP_SIZE, 1) inkgqa_fa(const g
         const int  k0    = (int) (e & ~GQ_WHOLE)*GQ_BN;
         const bool whole = (e & GQ_WHOLE) != 0;
         if (it + 1 < it1) {
-            gq_load_tile<NT>(Ks + (buf ^ 1)*GQ_BN*GQ_LD, Vs + (buf ^ 1)*GQ_BN*GQ_LD, Kh, Vh, p.nbk1, p.nbv1,
-                (int) (tl[it + 1] & ~GQ_WHOLE)*GQ_BN, p.n_kv, tid);
+            gq_load<NT, I8>(Ks + (buf ^ 1)*GQ_BN*GQ_LD, Vs + (buf ^ 1)*GQ_BN*GQ_LD, Kh, Vh, p.nbk1, p.nbv1,
+                (int) (tl[it + 1] & ~GQ_WHOLE)*GQ_BN, p.n_kv, tid, p.kq, kvh);
         }
         gq_commit();
 
@@ -431,6 +466,10 @@ static __global__ void __launch_bounds__(GQ_G*RW*WARP_SIZE, 1) inkgqa_fa(const g
 #pragma unroll
             for (int j = 0; j < NJ; ++j) {
                 s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
+                if constexpr (I8) {
+                    ink_i8_qk(s[j], reinterpret_cast<const char *>(K), GQ_BN, j, gr, tq, qi, qsa, qsb);
+                    continue;
+                }
                 const half * kr = K + (8*j + (lane & 7))*GQ_LD + (lane >> 3)*8; // two k-steps per ldmatrix
 #pragma unroll
                 for (int kk = 0; kk < GQ_D/16; kk += 2) {
@@ -612,23 +651,23 @@ static bool gq_aligned_t(const ggml_tensor * t, const int64_t n) {
     return off % n == 0 && t->nb[1] % n == 0 && t->nb[2] % n == 0;
 }
 
-template <int RW, int MODE>
+template <int RW, int MODE, bool I8>
 static void gq_launch_rw(ggml_backend_cuda_context & ctx, gq_params & p) {
     constexpr int NW = GQ_G*RW;
     const size_t smem = gq_smem(RW, MODE);
     static bool smem_set[GGML_CUDA_MAX_DEVICES] = {false};
     if (!smem_set[ctx.device]) {
-        CUDA_CHECK(cudaFuncSetAttribute(inkgqa_fa<RW, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
+        CUDA_CHECK(cudaFuncSetAttribute(inkgqa_fa<RW, MODE, I8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
         smem_set[ctx.device] = true;
     }
     const int n_rb = (p.T + 16*RW - 1)/(16*RW);
-    inkgqa_fa<RW, MODE><<<dim3(p.Hkv, n_rb, p.split), NW*WARP_SIZE, smem, ctx.stream()>>>(p);
+    inkgqa_fa<RW, MODE, I8><<<dim3(p.Hkv, n_rb, p.split), NW*WARP_SIZE, smem, ctx.stream()>>>(p);
     CUDA_CHECK(cudaGetLastError());
 }
 
 // tile lists, key split, kernel, combine; p.M / m_t / T / n_kv / H / Hkv set
 template <int MODE>
-static void gq_run(ggml_backend_cuda_context & ctx, gq_params & p) {
+static void gq_run(ggml_backend_cuda_context & ctx, gq_params & p, const char * route) {
     cudaStream_t stream = ctx.stream();
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     static const int rw_env    = gq_env_int("GGML_CUDA_INKGQA_RW");
@@ -666,10 +705,23 @@ static void gq_run(ggml_backend_cuda_context & ctx, gq_params & p) {
         p.part_ml = nullptr;
     }
 
+    // [I8X] GGML_CUDA_FA_I8QK_F16=1: int8 Q.K (inkrel-i8qk.cuh), K quantized once per node
+    const bool i8 = ink_i8qk_on();
+    ggml_cuda_pool_alloc<int8_t> kq(ctx.pool());
+    ggml_cuda_pool_alloc<float>  ks(ctx.pool());
+    p.kq = {nullptr, nullptr, 0};
+    if (i8) {
+        p.kq = ink_i8_prepare(ctx, p.K, p.nbk1, p.nbk2, p.n_kv, p.Hkv, kq, ks);
+        static bool logged[3] = {false, false, false};
+        if (!logged[MODE]) {
+            logged[MODE] = true;
+            GGML_LOG_WARN("[I8X] ENGAGED route=%s (inkgqa.cu): int8 Q.K, T %d, n_kv %d, %d KV heads\n", route, p.T, p.n_kv, p.Hkv);
+        }
+    }
     if (RW == 4) {
-        gq_launch_rw<4, MODE>(ctx, p);
+        if (i8) { gq_launch_rw<4, MODE, true>(ctx, p); } else { gq_launch_rw<4, MODE, false>(ctx, p); }
     } else {
-        gq_launch_rw<2, MODE>(ctx, p);
+        if (i8) { gq_launch_rw<2, MODE, true>(ctx, p); } else { gq_launch_rw<2, MODE, false>(ctx, p); }
     }
     if (split > 1) {
         const int64_t rows = (int64_t) p.T*p.H;
@@ -742,6 +794,9 @@ static void gq_fill_qkv(gq_params & p, const ggml_tensor * dst) {
 }
 
 static bool gq_inkrel_check(const int device, const ggml_tensor * dst) {
+    if (ggml_cuda_wstable_winattn_block_factor(dst)) {
+        return false;
+    }
     if (!ggml_flash_attn_ext_is_inkrel(dst) || !gq_device_ok(device) || !gq_check_qkv(dst) ||
             dst->src[3]->type != GGML_TYPE_F16) {
         return false;
@@ -816,7 +871,8 @@ bool ggml_cuda_inkgqa_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
         }
     }
     for (int i = 4; i < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); ++i) {
-        if (ggml_get_op_params_i32(dst, i) != 0) {
+        const int32_t p = ggml_get_op_params_i32(dst, i);
+        if (p != 0 && !(i == GGML_FA_MASK_ARBITRARY_PARAM && p == GGML_FA_MASK_ARBITRARY_BIT)) {
             return false; // n_kv_max, SJ-KVaRN, rotation, LSA and marker slots
         }
     }
@@ -839,7 +895,7 @@ bool ggml_cuda_inkgqa_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     gq_fill_qkv(p, dst);
     p.sinks = snk ? (const float *) snk->data : nullptr;
     p.lse   = lse ? (float *) lse->data : nullptr;
-    gq_run<GQ_PLAIN>(ctx, p);
+    gq_run<GQ_PLAIN>(ctx, p, "INKGQA-FAR (plain GQA-3 full-attention prefill)");
     static bool noted = false;
     if (!noted) {
         noted = true;
@@ -877,12 +933,12 @@ bool ggml_cuda_inkgqa_inkrel_try(ggml_backend_cuda_context & ctx, ggml_tensor * 
         p.b.H     = p.H;
         p.b.n_kv  = rp->ne[0];
         p.b.T     = rp->ne[1];
-        gq_run<GQ_FACTOR>(ctx, p);
+        gq_run<GQ_FACTOR>(ctx, p, "INKGQA-FACTOR (INKREL factor-form prefill)");
     } else {
         if (!ink_rel_bias_from_inkrel(dst, p.b)) {
             return false;
         }
-        gq_run<GQ_TABLE>(ctx, p);
+        gq_run<GQ_TABLE>(ctx, p, "INKGQA-TABLE (INKREL sliding-window table prefill)");
     }
     static bool noted[2] = {false, false};
     if (!noted[factor]) {

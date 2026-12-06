@@ -5,6 +5,7 @@
 
 #define FATTN_SJKVARN_STREAM_KERNEL_ONLY
 #include "fattn-sjkvarn-w8.cuh"
+#include "ggml-inksj.h" // ggml_flash_attn_ext_is_sj_kunrot (LLAMA_INKKV_KUNROT)
 #include "fattn-sjkvarn-stream.cuh"
 #include "qsa-resident-clock.cuh"
 
@@ -44,6 +45,41 @@ static int w8_nstage_env() { static const int v = w8_parse_env("GGML_SJKVARN_W8_
 static int w8_splits_env() { static const int v = w8_parse_env("GGML_SJKVARN_W8_SPLITS", 0, INT_MAX, true,  0, ">= 0");         return v; }
 // Test-only switch: force the rot occupancy-mismatch fallback (unfused W8) so tests can verify it directly.
 static bool w8_force_unfused_env() { static const bool v = w8_parse_env("GGML_SJKVARN_W8_FORCE_UNFUSED", 0, 1, false, 0, "0 or 1") != 0; return v; }
+
+static bool w8_env_on(const char * name) {
+    const char * e = getenv(name);
+    return e != nullptr && atoi(e) != 0;
+}
+
+static bool w8_env_off(const char * name) {
+    const char * e = getenv(name);
+    if (e == nullptr || *e == '\0') {
+        return false;
+    }
+    char w[8] = {};
+    size_t n = 0;
+    for (; e[n] != '\0' && n + 1 < sizeof(w); ++n) {
+        const char c = e[n];
+        w[n] = (c >= 'A' && c <= 'Z') ? (char) (c + ('a' - 'A')) : c;
+    }
+    if (e[n] != '\0') {
+        return false;
+    }
+    return strcmp(w, "0") == 0 || strcmp(w, "off") == 0 || strcmp(w, "false") == 0 || strcmp(w, "no") == 0;
+}
+
+static bool w8_blocked_by_stream_env() {
+    static const bool blocked = [] {
+        if (w8_env_on("GGML_SJKVARN_TILE_SKIP") || w8_env_on("GGML_SJKVARN_LIVE_STRIPS") ||
+                w8_env_on("GGML_SJKVARN_LIVE_RECORDS") || w8_env_on("GGML_SJKVARN_DIRECT_STABLE")) {
+            return true;
+        }
+        const char * w8_e = getenv("GGML_SJKVARN_W8");
+        const bool w8_default = (w8_e == nullptr || *w8_e == '\0');
+        return w8_default && (w8_env_off("GGML_SJKVARN_COMPACT_ALL") || w8_env_off("GGML_SJKVARN_COMPACT_W78"));
+    }();
+    return blocked;
+}
 
 template <int NSTAGE, bool rot, bool raw_k>
 static fattn_kernel_t w8_kernel() {
@@ -99,7 +135,8 @@ static void w8_launch_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     launch_fattn<D, NCOLS2, NCOLS2>(ctx, dst, kernel, W8_WARPS, shared, UNIT,
         /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/false, /*use_sparse=*/false, WARP_SIZE,
-        nullptr, nullptr, pb, /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/1);
+        nullptr, nullptr, pb, /*async_kv_preload=*/false, /*sj_fill_kv_splits=*/1,
+        /*skip_dead_tiles=*/false, /*sj_fill_route=*/SJ_FILL_ROUTE_W8);
 }
 
 template <bool raw_k>
@@ -143,7 +180,7 @@ static void w8_launch_rot_checked(ggml_backend_cuda_context & ctx, ggml_tensor *
     }
     ggml_cuda_pool_alloc<float> q_rot(ctx.pool(), ggml_nelements(dst->src[0]));
     ggml_tensor q2;
-    ggml_cuda_sj_kvarn_rot256_q_pass(ctx, dst->src[0], q_rot.ptr, &q2);
+    ggml_cuda_sj_kvarn_rot256_q_pass(ctx, dst->src[0], q_rot.ptr, &q2, ggml_flash_attn_ext_is_sj_kunrot(dst)); // KUNROT: Q stays un-rotated
     ggml_tensor d2 = *dst;
     d2.src[0] = &q2;
     w8_launch_impl<NSTAGE, true, raw_k>(ctx, &d2);
@@ -162,7 +199,7 @@ static void w8_select_nstage(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 
 bool ggml_cuda_flash_attn_ext_sj_kvarn_w8_supported(const ggml_tensor * dst) {
     using namespace fattn_sj_kvarn_w8;
-    if (w8_mode() == 0 || dst->src[6] == nullptr) {
+    if (w8_mode() == 0 || w8_blocked_by_stream_env() || dst->src[6] == nullptr) {
         return false;
     }
     if (ggml_get_op_params_i32(dst, 5) != ((4 << 8) | 4) || ggml_get_op_params_i32(dst, 7) != GGML_TYPE_F32) {

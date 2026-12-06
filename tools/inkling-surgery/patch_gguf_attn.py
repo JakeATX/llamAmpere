@@ -60,12 +60,21 @@ def pack_kv_f32_arr(key: str, vals: List[float]) -> bytes:
     return bytes(buf)
 
 
-def build_replacement_map(overlay: Dict[str, Any]) -> Dict[str, Tuple[np.ndarray, GGMLQuantizationType]]:
+def build_replacement_map(overlay: Dict[str, Any], bias_only: bool = False) -> Dict[str, Tuple[np.ndarray, GGMLQuantizationType]]:
     """Map GGUF tensor names -> (float32 numpy array in PyTorch/NumPy row-major shape, target quant type)."""
     repl: Dict[str, Tuple[np.ndarray, GGMLQuantizationType]] = {}
     layers_dict = overlay["layers"]
     for il_key, tensors in layers_dict.items():
         il = int(il_key)
+        # HF rel_bias is [16, E]; GGUF stores transposed [E, 16] (ne0=16, ne1=E)
+        rb = tensors["rel_bias"].detach().float().cpu().numpy().T
+        repl[f"blk.{il}.attn_rel_bias.weight"] = (
+            np.ascontiguousarray(rb, dtype=np.float32),
+            GGMLQuantizationType.F32,
+        )
+        if bias_only:
+            continue
+
         # 2D weights -> Q8_0 (matching Inkling-2-Mini-NVFP4-native-q8d.gguf)
         for src_k, gguf_suffix in (
             ("wq", "attn_q.weight"),
@@ -79,7 +88,7 @@ def build_replacement_map(overlay: Dict[str, Any]) -> Dict[str, Tuple[np.ndarray
             arr = tensors[src_k].detach().float().cpu().numpy()
             repl[f"blk.{il}.{gguf_suffix}"] = (np.ascontiguousarray(arr, dtype=np.float32), GGMLQuantizationType.Q8_0)
 
-        # F32 tensors (norms, clips, convs, rel_bias)
+        # F32 tensors (norms, clips, convs)
         repl[f"blk.{il}.attn_norm.weight"] = (
             np.ascontiguousarray(tensors["attn_norm"].detach().float().cpu().numpy(), dtype=np.float32),
             GGMLQuantizationType.F32,
@@ -90,12 +99,6 @@ def build_replacement_map(overlay: Dict[str, Any]) -> Dict[str, Tuple[np.ndarray
         )
         repl[f"blk.{il}.attn_rel_clip.weight"] = (
             np.ascontiguousarray(tensors["rel_clip"].detach().float().cpu().numpy(), dtype=np.float32),
-            GGMLQuantizationType.F32,
-        )
-        # HF rel_bias is [16, E]; GGUF stores transposed [E, 16] (ne0=16, ne1=E)
-        rb = tensors["rel_bias"].detach().float().cpu().numpy().T
-        repl[f"blk.{il}.attn_rel_bias.weight"] = (
-            np.ascontiguousarray(rb, dtype=np.float32),
             GGMLQuantizationType.F32,
         )
         for src_k, gguf_suffix in (
@@ -119,10 +122,18 @@ def align_up(offset: int, alignment: int) -> int:
     return offset if rem == 0 else offset + (alignment - rem)
 
 
-def splice_gguf(src_path: Path, overlay_path: Path, dst_path: Path, dry_run: bool = False) -> None:
+def splice_gguf(
+    src_path: Path,
+    overlay_path: Path,
+    dst_path: Path,
+    dry_run: bool = False,
+    bias_only: bool = False,
+) -> None:
     t0 = time.time()
     overlay = torch.load(overlay_path, map_location="cpu", weights_only=False)
-    repl_specs = build_replacement_map(overlay)
+    if overlay.get("bias_only") and not bias_only:
+        raise ValueError(f"Overlay {overlay_path} is a compact bias-only checkpoint; re-run with --bias-only")
+    repl_specs = build_replacement_map(overlay, bias_only=bias_only)
 
     reader = GGUFReader(str(src_path))
     arch_field = reader.fields.get("general.architecture")
@@ -263,13 +274,14 @@ def splice_gguf(src_path: Path, overlay_path: Path, dst_path: Path, dry_run: boo
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--src-gguf", type=str, default="/mnt/data/inkling2/Inkling-2-Mini-NVFP4-native-q8d.gguf")
-    ap.add_argument("--overlay", type=str, required=True)
-    ap.add_argument("--dst-gguf", type=str, required=True)
+    ap = argparse.ArgumentParser(description="Stream-splice Inkling 2 Mini attention surgery overlay into a GGUF.")
+    ap.add_argument("--src-gguf", type=str, required=True, help="Source Inkling 2 Mini GGUF path")
+    ap.add_argument("--overlay", type=str, required=True, help="Attention overlay .pt path")
+    ap.add_argument("--dst-gguf", type=str, required=True, help="Destination GGUF path")
+    ap.add_argument("--bias-only", action="store_true", help="Only write attn_rel_bias + metadata KVs (zero weight re-encoding)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
-    splice_gguf(Path(args.src_gguf), Path(args.overlay), Path(args.dst_gguf), dry_run=args.dry_run)
+    splice_gguf(Path(args.src_gguf), Path(args.overlay), Path(args.dst_gguf), dry_run=args.dry_run, bias_only=args.bias_only)
 
 
 if __name__ == "__main__":

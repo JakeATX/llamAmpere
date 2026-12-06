@@ -5,6 +5,7 @@
 #include "llama-model-loader.h"
 
 // note: almost all graphs require at least sqrtf, so include cmath globally
+#include <array>
 #include <cmath>
 #include <map>
 #include <vector>
@@ -2412,9 +2413,13 @@ struct llama_model_inkling2 : public llama_model_base {
     llama_model_inkling2(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void load_arch_data_post() override; // [HEADTIERS] output_tier_map range check + [EXPMIX] bank map check
 
     // the layers stored in the file
     virtual int n_layer_phys() const { return hparams.n_layer(); }
+
+    // fork (EXPMIX): the hot/cold expert banks of a split file, by physical layer (empty: none; llama-expmix.h)
+    std::vector<llama_expmix_bank> expmix;
 
     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
     enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
@@ -2424,7 +2429,17 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * ctrl_down[LOOP_CTRL_COUNT]   = {};
         ggml_tensor * ctrl_gain[LOOP_CTRL_COUNT]   = {};
         ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
+        // fork (LOOPSCALE): optional per-pass expert output row scales [m, n_expert, n_passes] (llama-pass-scale.h)
+        ggml_tensor * ffn_gate_up_pass_scale = nullptr;
+        ggml_tensor * ffn_down_pass_scale    = nullptr;
     };
+
+    // fork (LOOPSCALE): the pass-scale tensors of cache slot il of physical layer ip and the pass of that visit;
+    // false when the slot has none
+    virtual bool pass_scales(int il, int ip, ggml_tensor ** gate_up, ggml_tensor ** down, int * pass) const {
+        GGML_UNUSED(il); GGML_UNUSED(ip); GGML_UNUSED(gate_up); GGML_UNUSED(down); GGML_UNUSED(pass);
+        return false;
+    }
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
@@ -2438,6 +2453,19 @@ struct llama_model_inkling2 : public llama_model_base {
                 ggml_tensor * history,
                 llm_graph_input_rs * inp,
                 int64_t offset);
+        ggml_tensor * convolve_leaf( // TREELITE-b
+                ggml_tensor * cur,
+                ggml_tensor * weight,
+                ggml_tensor * dynamic,
+                ggml_tensor * history,
+                int64_t offset,
+                ggml_tensor * res);
+        ggml_tensor * convolve_readonly(
+                ggml_tensor * cur,
+                ggml_tensor * weight,
+                ggml_tensor * dynamic,
+                ggml_tensor * history,
+                int64_t offset);
         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
 
         // fork (INKFLAGS): rms-normed block stacks [n_embd, n_blocks, n_tokens] keyed by the block list, built once per graph
@@ -2450,16 +2478,28 @@ struct llama_model_inkling2 : public llama_model_base {
         graph(const llm_graph_params & params, no_build) : llm_graph_context(params) {}
 
         // the inputs and the token embeddings (embd = false: no token input, returns null; out_ids = false: no output
-        // rows; both for the one-visit graphs of a layer-major prompt, which read neither)
-        ggml_tensor * build_inputs(bool embd = true, bool out_ids = true);
+        // rows; both for the one-visit graphs of a layer-major prompt, which read neither); want_loopcd_coda = the
+        // opt-in LoopCD read-only Coda inputs ([LOOPCD], off by default)
+        ggml_tensor * build_inputs(bool embd = true, bool out_ids = true, bool want_loopcd_coda = false);
         // cache slot il of physical layer ip; messages [n_embd, LOOP_CTRL_COUNT, n_tokens] are mixed into its inputs
         ggml_tensor * build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
-                ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr);
-        void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks);
+                ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr,
+                ggml_tensor ** history_out = nullptr, ggml_tensor ** sj_idx_out = nullptr, bool * sj_is_cuda_out = nullptr);
+        // pure read-only layer pass for LoopCD Coda (blk.18..23): zero KV/SJ-KVaRN/INKLSA/conv-state writes
+        ggml_tensor * build_layer_readonly(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
+                ggml_tensor * history, ggml_tensor * sj_idx_readonly, bool sj_is_cuda);
+        ggml_tensor * project_lm_head(ggml_tensor * cur);
+        // loopcd_mode: 0 = off, 1 = pre_head hidden contrastive, 2 = logits contrastive (emits res->t_logits_ref)
+        void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks,
+                ggml_tensor * h_ref = nullptr, const std::vector<ggml_tensor *> * blocks_ref = nullptr,
+                int loopcd_mode = 0, float loopcd_w = 0.0f, bool loopcd_head_raw = false);
+        // project post-coda reference hidden state through the exact same output_res_query -> output_norm -> lm_head
+        void build_output_ref(ggml_tensor * cur_ref, const std::vector<ggml_tensor *> & blocks_ref);
 
         llm_graph_input_mem_hybrid_iswa_rel * inp  = nullptr;
         llm_graph_input_attn_kv_iswa        * attn = nullptr;
         llm_graph_input_rs                  * recr = nullptr;
+        llm_graph_input_ragged              * rag  = nullptr; // LLAMA_VERIFY_RAGGED: conv maps (ragged ubatch only)
 
         ggml_tensor * inp_out_ids = nullptr;
         ggml_tensor * tau         = nullptr; // log-scaled positions
@@ -2483,6 +2523,8 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
 
     int n_layer_phys() const override { return n_phys; }
     int layer_phys(int il) const;
+    int32_t layer_weight_slot(int32_t il) const override { return layer_phys(il); }
+    bool pass_scales(int il, int ip, ggml_tensor ** gate_up, ggml_tensor ** down, int * pass) const override;
 
     int      n_phys     = 0;
     uint32_t core_start = 0;
@@ -2717,10 +2759,41 @@ struct llama_model_qwen35 : public llama_model_base {
     llama_model_qwen35(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void load_arch_tensors_post(llama_model_loader & ml) override;
+
+    // fork (LOOPQ): looped core from a loopedqwen adapter (Jason Titus, MIT). A file with qwen35.loop.* keys runs core
+    // layers [loop_start, loop_end) loop_T times (env LLAMA_LOOP_PASSES, default qwen35.loop.count); T = 1 is the stock
+    // graph and loads none of the adapter. Cache slots: [0, n_phys) trunk, then (T-1)*(end-start) pass slots sharing the
+    // core weights, then the MTP block at n_layer().
+    enum loop_target { LOOPQ_Q, LOOPQ_K, LOOPQ_V, LOOPQ_O, LOOPQ_QKV, LOOPQ_BETA, LOOPQ_ALPHA, LOOPQ_SSM_OUT,
+                       LOOPQ_UP, LOOPQ_DOWN, LOOPQ_N_TARGET };
+    struct loop_lora { ggml_tensor * a = nullptr; ggml_tensor * b = nullptr; ggml_tensor * g = nullptr; };
+    struct loop_core {
+        ggml_tensor * mix_norm = nullptr, * mix_a = nullptr, * mix_b = nullptr, * mix_g = nullptr, * mix_dk = nullptr;
+        loop_lora lora[LOOPQ_N_TARGET];
+    };
+    struct loop_coda { loop_lora lora[LOOPQ_N_TARGET]; };
+    uint32_t loop_start = 0, loop_end = 0, loop_T = 1, loop_max_passes = 0, loop_n_combo = 0, loop_coda_n = 0;
+    int      loop_n_phys = 0;
+    float    loop_cd_omega = 0.0f;
+    bool     loop_cd_ref_first = false, loop_cd_rms_match = true;
+    ggml_tensor * loop_ws_norm_s = nullptr, * loop_ws_norm_a = nullptr, * loop_ws_entry_a = nullptr,
+                * loop_ws_entry_b = nullptr, * loop_ws_gs = nullptr, * loop_ws_gm = nullptr;
+    std::vector<loop_core> loop_cores;
+    std::vector<loop_coda> loop_codas;
+    bool loop_on() const { return loop_T > 1; }
+    int  loop_phys(int il) const {
+        return il < loop_n_phys ? il : (int) loop_start + (il - loop_n_phys) % (int) (loop_end - loop_start);
+    }
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
     private:
+        // fork (LOOPQ): the adapter LoRA set of the layer being built (null: stock), its gate-table column
+        const loop_lora * loop_cur = nullptr;
+        int               loop_combo = -1;
+        // y + B (g (A x)), reshaped to y; y unchanged when no LoRA is active for this target
+        ggml_tensor * loop_lora_add(ggml_tensor * y, ggml_tensor * x, int target, int il);
         ggml_tensor * build_layer_attn(
         llm_graph_input_attn_kv * inp_attn,
                     ggml_tensor * cur,
@@ -2879,6 +2952,43 @@ struct llama_model_qwen4exp : public llama_model_base {
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void load_arch_tensors_post(llama_model_loader & ml) override;
+
+    // fork (LOOPQFN): looped core from the looped-qwen4exp adapter (alesha-pro, MIT), given as its own GGUF in
+    // LLAMA_LOOP_ADAPTER (llama-model-loader.cpp). Core layers [loop_start, loop_end) run loop_T times (env
+    // LLAMA_LOOP_PASSES, default qwen4exp.loop.count); T = 1 is the stock graph. Cache slots as LOOPQ (qwen35): [0, n_phys)
+    // trunk, then (T-1)*(end-start) pass slots sharing the core weights, then the MTP block at n_layer().
+    // The LoRA is unfused, its A matrices stacked per input: ATT = GDN [qkv|z|beta|alpha] or QSA [q|k|v], FFN = [router|
+    // shexp gate|shexp up]; OUT (ssm_out / wo) and DOWN (shexp down) read their own inputs.
+    enum loop_group { LQFN_ATT, LQFN_FFN, LQFN_OUT, LQFN_DOWN, LQFN_N_GROUP };
+    struct loop_lora_grp { ggml_tensor * a = nullptr; ggml_tensor * g = nullptr; ggml_tensor * b[4] = {}; int n = 0; };
+    struct loop_core {
+        ggml_tensor * mix_norm = nullptr, * mix_a = nullptr, * mix_b = nullptr, * mix_g = nullptr, * mix_dk = nullptr;
+        loop_lora_grp lora[LQFN_N_GROUP];
+    };
+    struct loop_coda { loop_lora_grp lora[LQFN_N_GROUP]; };
+    uint32_t loop_start = 0, loop_end = 0, loop_T = 1, loop_max_passes = 0, loop_n_combo = 0, loop_coda_n = 0;
+    int      loop_n_phys = 0;
+    float    loop_cd_omega = 0.0f;
+    // loop design and adapter: Jason Titus (loopedqwen, MIT). loop_delta_rms: the workspace and mixer low-rank deltas are
+    // rescaled per stream to the RMS of the state they join (the gate tables then hold the tanh-ed gates); loop_lora_on
+    // false: the adapter carries no LoRA (all B zero); loop_n_mixer: core layers with a cross-pass mixer (the rest skip it)
+    bool     loop_delta_rms = false, loop_lora_on = true;
+    uint32_t loop_n_mixer = 0;
+    ggml_tensor * loop_ws_norm_s = nullptr, * loop_ws_norm_a = nullptr, * loop_ws_entry_a = nullptr,
+                * loop_ws_entry_b = nullptr, * loop_ws_gs = nullptr, * loop_ws_gm = nullptr;
+    std::vector<loop_core> loop_cores;
+    std::vector<loop_coda> loop_codas;
+    bool loop_on() const { return loop_T > 1; }
+    // the physical layer a pass slot runs; every other index (trunk, MTP, loop off) maps to itself
+    int  loop_phys(int il) const {
+        const int nc = (int) (loop_end - loop_start);
+        if (!loop_on() || il < loop_n_phys || il >= loop_n_phys + ((int) loop_T - 1)*nc) {
+            return il;
+        }
+        return (int) loop_start + (il - loop_n_phys) % nc;
+    }
+    void loop_copy_slot(int dst, int src);
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
@@ -2921,7 +3031,8 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                           bool   skip_store = false);
 
         // dense self-attention over the cells the QSA mask keeps
         ggml_tensor * build_attn_qsa(
@@ -2932,12 +3043,14 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * sel,
                     ggml_tensor * sel_ids,
                     ggml_tensor * union_ids,
+                    ggml_tensor * rows_packed,
+                        int32_t   sel_group,
                         int64_t   n_sel,
                           float   kq_scale,
                             int   il);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
-        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool store_only = false);
+        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool store_only = false, bool for_mtp_ingraph = false);
         llm_graph_input_kpool * build_inp_kpool_slice(llm_graph_input_kpool * source, int64_t row0, int64_t width);
 
         // Persist raw indexer keys and fresh pooled keys without computing a query.
@@ -2956,8 +3069,10 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * kq_mask,
                     ggml_tensor ** sel_ids,
                     ggml_tensor ** union_ids,
-
-                            int   il);
+                    ggml_tensor ** rows_packed,
+                        int32_t   sel_group,
+                            int   il,
+                           bool   skip_store = false);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
@@ -2998,6 +3113,16 @@ struct llama_model_qwen4exp : public llama_model_base {
         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(
                     ggml_tensor * input,
                             int   il);
+
+        // fork (LOOPQFN): the LoRA groups of the layer being built (null: stock), the gate-table column of this pass,
+        // and the ATT group's deltas, which build_layer_attn_linear makes and build_qkvz consumes
+        const loop_lora_grp * loop_cur = nullptr;
+        int                   loop_combo = -1;
+        std::array<ggml_tensor *, 4> loop_att{};
+        // the deltas B_k (g (A x)) of one group, one per target, all null when no LoRA runs here
+        std::array<ggml_tensor *, 4> loop_lora(int group, ggml_tensor * x);
+        // y + d reshaped to y; y when d is null
+        ggml_tensor * loop_add(ggml_tensor * y, ggml_tensor * d);
     };
 
     // MTP draft head: one QSA block after the trunk, fed by the trunk's hc-wide residual

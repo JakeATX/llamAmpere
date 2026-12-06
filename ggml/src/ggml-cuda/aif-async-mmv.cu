@@ -7,6 +7,7 @@
 #include "../ggml-aif175.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 
 bool ggml_cuda_aif_async_enabled() {
@@ -186,23 +187,37 @@ static bool launch(int nb, const uint8_t * w, const int8_t * q, const float * sc
 
 bool ggml_cuda_aif_async_mm(ggml_type type, int xsh, int nb, const uint8_t * w, const int8_t * q, const float * scales,
                             float * y, int M, int K, int64_t N, cudaStream_t stream) {
-    if (N < 1 || N > INT32_MAX || M % 16 != 0 || K % 128 != 0) {
+    if (N < 1 || N > INT32_MAX || M < 16 || M % 16 != 0 || K < 128 || K % 128 != 0) {
         return false;
     }
     // the template arguments of each type's mmv call in ai4.cu (aif25_mmv_type)
+    bool ok = false;
     switch (type) {
         case GGML_TYPE_AIF25_U:
-            return xsh ? aif_async::launch<1>(nb, w, q, scales, y, M, K, N, stream)
-                       : aif_async::launch<0>(nb, w, q, scales, y, M, K, N, stream);
+            ok = xsh ? aif_async::launch<1>(nb, w, q, scales, y, M, K, N, stream)
+                     : aif_async::launch<0>(nb, w, q, scales, y, M, K, N, stream);
+            break;
         case GGML_TYPE_AIF25_U2:
             if (K % 640 != 0) return false;
-            return xsh ? aif_async::launch<1, 5, 2, AIF25_MUL, true, 5>(nb, w, q, scales, y, M, K, N, stream)
-                       : aif_async::launch<0, 5, 2, AIF25_MUL, true, 5>(nb, w, q, scales, y, M, K, N, stream);
+            ok = xsh ? aif_async::launch<1, 5, 2, AIF25_MUL, true, 5>(nb, w, q, scales, y, M, K, N, stream)
+                     : aif_async::launch<0, 5, 2, AIF25_MUL, true, 5>(nb, w, q, scales, y, M, K, N, stream);
+            break;
         case GGML_TYPE_AIF25_U2_512:
-            return K % 512 == 0 && xsh && aif_async::launch<1, 5, 2, AIF25_MUL, true, 4>(nb, w, q, scales, y, M, K, N, stream);
+            ok = K % 512 == 0 && xsh && aif_async::launch<1, 5, 2, AIF25_MUL, true, 4>(nb, w, q, scales, y, M, K, N, stream);
+            break;
         case GGML_TYPE_AIF175_U2:
-            return K % 512 == 0 && xsh && aif_async::launch<1, 7, 4, AIF175_MUL, true, 4>(nb, w, q, scales, y, M, K, N, stream);
+            ok = K % 512 == 0 && xsh && aif_async::launch<1, 7, 4, AIF175_MUL, true, 4>(nb, w, q, scales, y, M, K, N, stream);
+            break;
         default:
             return false;
     }
+    if (ok) {
+        static std::atomic<bool> logged{false};
+        if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed)) {
+            // WARN, not INFO: llama-server drops INFO lines, and A/B screens grep this line (engage proof)
+            GGML_LOG_WARN("GGML_CUDA_AIF_ASYNC_ENGAGED: type=%s M=%d K=%d N=%lld nb=%d xsh=%d\n",
+                    ggml_type_name(type), M, K, (long long) N, nb, xsh);
+        }
+    }
+    return ok;
 }

@@ -38,7 +38,7 @@ common_fit_ram_result common_fit_ram_plan(uint64_t available,
 size_t common_fit_vram_floor(bool display_attached);
 size_t common_fit_vram_floor_detect(const std::string & drm_root, bool display_session);
 struct common_params;
-std::vector<size_t> common_fit_vram_targets(const common_params & params, size_t floor);
+std::vector<size_t> common_fit_vram_targets(const common_params & params, size_t floor, uint32_t n_seq_max = 1);
 size_t common_fit_preset_target(size_t total, size_t free, size_t margin);
 bool common_fit_verify_compact_margins(bool verified, const std::vector<size_t> & margins, size_t floor, bool preset_total_margin, size_t verified_free_min);
 
@@ -142,6 +142,12 @@ struct common_fit_extra_memory {
     size_t compute;
 };
 
+// fork (FIT-SCRATCH): bytes the fit adds to one GPU's measured use for LLAMA_FIT_COUNT_SCRATCH=<value> (opt-in).
+//   unset / empty / "0" / not a number / above 4096 -> 0 (off, the fit is unchanged)
+//   "auto"   -> compute_bytes: one more copy of that device's measured compute buffer
+//   "<MiB>"  -> that many MiB, fractions allowed, rounded up to a byte (146.68 = the 8dense measurement)
+size_t common_fit_scratch_bytes(const char * value, size_t compute_bytes);
+
 // memory the extra model adds to one device at context size n_ctx, from a measurement at n_ctx_measured:
 //   - the weights do not depend on the context, the KV cache grows linearly with it (rounded up)
 //   - a context that shares compute buffers grows the main context's buffer (compute_main) to the larger of the two
@@ -152,6 +158,22 @@ common_fit_extra_memory common_fit_extra_memory_at(
                              uint32_t   n_ctx,
                                size_t   compute_main,
                                  bool   shares_compute);
+
+enum common_fit_moe_mode {
+    COMMON_FIT_MOE_DEFAULT,
+    COMMON_FIT_MOE_AUTO,
+    COMMON_FIT_MOE_EXPLICIT,
+};
+
+struct common_fit_moe_placement {
+    uint32_t n_cpu_moe = 0; // length of the block prefix, including any dense blocks
+    uint32_t n_host = 0;
+    uint32_t n_layers = 0;
+    size_t free_bytes = 0;
+    bool kept_default_ctx = false;
+
+    void log() const;
+};
 
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
 //   - returns true if the parameters could be successfully modified to fit device memory
@@ -173,8 +195,12 @@ common_params_fit_status common_fit_params(
                            uint32_t   n_ctx_preset_max = 0,
                                bool   preset_total_margin = false,
                              size_t * verified_free_min = nullptr,
-                             size_t * extra_device_bytes = nullptr); // out: the extra model's GPU weights + KV + compute at
+                             size_t * extra_device_bytes = nullptr, // out: the extra model's GPU weights + KV + compute at
                                                                      // the fitted context (0 if not measured or shared)
+                               bool   allow_kv_share_stepdown = true, // fork (ELASTICMEM): step elastic MU KV boot share down before ctx
+                  common_fit_moe_mode   moe_mode = COMMON_FIT_MOE_DEFAULT,
+             common_fit_moe_placement * moe_placement = nullptr,   // out: selected prefix, logged by the caller after any retries
+                               bool   kv_gpu_tokens_explicit = false);
 
 // print estimated memory to stdout
 void common_fit_print(

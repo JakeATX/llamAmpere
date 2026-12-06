@@ -3,6 +3,7 @@
 // Kill switch: GGML_CUDA_AI4_DECODE_FAST=0 (= exact rc7 behavior); default ON since 0.7.4.
 
 #include "ai4-decode-fast.cuh"
+#include "l2-hints.cuh"
 #include "../ggml-aif25.h"
 #include "../ggml-aif175.h"
 
@@ -637,15 +638,31 @@ static void dispatch_unit_kt(
     const bool div3 = ((K / 128) % 3) == 0;
     if constexpr (LAY == ai4k::LAY_AIT4_U && XSH == 1) {
         if (K == 2304) { launch_unit<LAY, 1, ID, 2304, 3, 8>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
+        if (K == 2048) { launch_unit<LAY, 1, ID, 2048, 4, 6>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
+        if (K ==  512) { launch_unit<LAY, 1, ID,  512, 4, 6>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
     }
     if constexpr (LAY == ai4k::LAY_AIT4_U && XSH == 0) {
         if (K == 1152) { launch_unit<LAY, 0, ID, 1152, 3, 8>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
+        if (K == 2048) { launch_unit<LAY, 0, ID, 2048, 4, 6>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
+        if (K ==  512) { launch_unit<LAY, 0, ID,  512, 4, 6>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
     }
     if constexpr (LAY == ai4k::LAY_AIT5_U && XSH == 1) {
         if (K == 2304) { launch_unit<LAY, 1, ID, 2304, 3, 8>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
+        if (K == 2048) { launch_unit<LAY, 1, ID, 2048, 4, 6>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
+        if (K ==  512) { launch_unit<LAY, 1, ID,  512, 4, 6>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
     }
     if constexpr (LAY == ai4k::LAY_AIT5_U && XSH == 0) {
         if (K == 1152) { launch_unit<LAY, 0, ID, 1152, 3, 8>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
+        if (K == 2048) { launch_unit<LAY, 0, ID, 2048, 4, 6>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
+        if (K ==  512) { launch_unit<LAY, 0, ID,  512, 4, 6>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
+    }
+    if constexpr (LAY == ai4k::LAY_AIT3_U && XSH == 1) {
+        if (K == 2048) { launch_unit<LAY, 1, ID, 2048, 4, 6>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
+        if (K ==  512) { launch_unit<LAY, 1, ID,  512, 4, 6>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
+    }
+    if constexpr (LAY == ai4k::LAY_AIT3_U && XSH == 0) {
+        if (K == 2048) { launch_unit<LAY, 0, ID, 2048, 4, 6>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
+        if (K ==  512) { launch_unit<LAY, 0, ID,  512, 4, 6>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
     }
     if (div3) {
         launch_unit<LAY, XSH, ID, 0, 3, 8>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream);
@@ -736,6 +753,7 @@ bool ggml_cuda_ai4_decode_fast_unit_try(
     }
 #undef AI4_FAST_DISPATCH
     CUDA_CHECK(cudaGetLastError());
+    ggml_cuda_l2_count(GGML_CUDA_L2S_DECODE_FAST, N); // [L2HINT] report only (no-op unless GGML_CUDA_L2_HINTS is set)
     return true;
 }
 

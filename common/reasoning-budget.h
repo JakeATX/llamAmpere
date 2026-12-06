@@ -54,3 +54,9 @@ bool common_reasoning_budget_force(struct llama_sampler * smpl);
 // Once the sampler is DONE, ban one-token start sequences so the think block cannot be re-opened.
 // Returns true if the sampler exists.
 bool common_reasoning_budget_block_reopen(struct llama_sampler * smpl);
+
+// True when the sampler is in REASONING_BUDGET_DONE and can only ban single-token start sequences
+// (-INFINITY) without ever re-entering COUNTING/FORCING under normal sampling (either no start
+// sequences, or no_reopen is set and every start sequence has length 1). Populates `bans` with
+// those single-token start IDs (empty if no start sequences).
+bool common_reasoning_budget_done_bans(const struct llama_sampler * smpl, std::vector<llama_token> & bans);

@@ -59,7 +59,27 @@ public:
     bool prepare(const std::vector<llama_ubatch> & ubatches);
 
     // find a contiguous slot of memory cells and emplace the ubatch there
-    bool find_slot(const llama_ubatch & ubatch);
+    bool find_slot(const llama_ubatch & ubatch, bool dry_run = false);
+
+    // TREE1SEQ (N1/N2): parent-indexed GDN tree verify and accepted-path commit replay
+    bool         q4s_tree_enabled() const { return q4s_tree_on; }
+    const char * tree1seq_unsupported() const;
+    bool         tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols);
+    void         tree1seq_disarm(llama_seq_id seq) { tree1.erase(seq); }
+    bool         tree1seq_armed(llama_seq_id seq) const;
+    uint32_t     tree1seq_armed_cols() const;
+    bool         tree1seq_live(const llama_ubatch * ubatch) const;
+    uint32_t     tree1seq_live_cols(const llama_ubatch * ubatch) const;
+    const int32_t * tree1seq_live_parent(const llama_ubatch * ubatch) const;
+    bool         tree1seq_live_need_s_base(const llama_ubatch * ubatch) const;
+    int32_t      tree1seq_live_s_base_row(const llama_ubatch * ubatch) const;
+    int32_t      tree1seq_live_r_base_row(const llama_ubatch * ubatch) const;
+    bool         tree1seq_commit(llama_context * lctx, llama_seq_id seq, const int32_t * path_cols, int32_t n);
+
+    ggml_tensor * get_ingr_tree_l(int32_t il) const;
+    ggml_tensor * get_s_tree_base_l(int32_t il) const;
+    ggml_tensor * get_r_tree_l(int32_t il) const;
+    ggml_tensor * get_p_tree_l(int32_t il) const;
 
     bool get_can_shift() const override;
 
@@ -122,6 +142,18 @@ public:
     // per data cell (index = cell whose planes hold the data, i.e. cells[i].src0): plane of
     // rollback group 0. Set when a ubatch writes the cell, 0 for rs_z, restored or cleared cells.
     std::vector<uint32_t> rs_base;
+
+    // [CONVSPAN] LLAMA_INKLING2_CONV_SPAN=1 (Inkling 2, default off): single wide span plane per
+    // cell of conv_span_cols = (d_conv - 1) + n_rs_seq columns per channel instead of (1 + n_rs_seq)
+    // overlapping planes. Each ubatch writes one contiguous span of (d_conv - 1) + Kw - 1 columns
+    // per channel, and rollback decrements rs_off[seq] instead of switching planes.
+    bool                  conv_span      = false;
+    uint32_t              conv_span_cols = 0;
+    std::vector<uint32_t> rs_off;
+
+    // [CONVSPAN] column offset in [0, n_rs_seq] pointing to the newest n_cols columns after a
+    // ubatch of n_seq_tokens tokens per seq (Kw - 1 where Kw = min(n_seq_tokens, n_rs_seq + 1)).
+    static uint32_t conv_span_offset_after_ubatch(uint32_t n_seq_tokens, uint32_t n_rs_seq);
 
     // DRC phase 2 (opt-in, env-gated by LLAMA_GDN_REPLAY): when true, `s_l` holds only the
     // authoritative state (no (1+n_rs_seq) widening) and `ingr_l` holds a per-seq ring of
@@ -191,6 +223,30 @@ public:
     // With SHORT off (or JOIN=0) replay_join_width(n) is exactly the old n >= n_rs_seq && replay_static_width(n).
     static bool replay_short_join();
     static bool replay_join_width(uint32_t n_seq_tokens, uint32_t n_rs_seq);
+
+    // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1 (default off): between a verify and the next one the accepted prefix of
+    // every pending replay is folded into the checkpoint row on a separate backend stream while the drafter runs
+    // (llama_context::gdn_fold_ahead). The checkpoint then IS the logical state and ckpt_span == replay_len (no
+    // accepted slots left), so the static verify graph may drop its masked ring prefix (get_replay_no_prefix).
+    // The conv history keeps its pending rollback (replay_len is untouched), only the delta-net state moves.
+    static bool fold_ahead_enabled();
+    // [FOLDAHEAD] adds to gf, per GDN layer, the fold of every listed seq whose accepted prefix is still pending
+    // (need_base && ckpt_span > replay_len): checkpoint row <- checkpoint advanced by ring slots
+    // [0, ckpt_span - replay_len), one K=1 replay call per seq and layer (the same call the graph's separate replay
+    // makes). Returns the seqs it folded; *dev gets the device holding the rows. Seqs on a shared, moved or empty
+    // cell are left alone (their next verify replays in-graph as before). Empty when the layout is not supported.
+    std::vector<llama_seq_id> fold_ahead_build(ggml_context * ctx, ggml_cgraph * gf, const llama_seq_id * seqs, int n_seqs,
+                                               ggml_backend_dev_t * dev) const;
+    // host bookkeeping once the fold graph is launched: ckpt_span = replay_len (no accepted slot left to replay;
+    // the conv history keeps its pending rollback, s_stale stays so the base is still read from the checkpoint)
+    void fold_ahead_commit(const std::vector<llama_seq_id> & seqs);
+    // [FOLDAHEAD] fit: worst-case bytes of one fold graph's intermediates (all n_seqs seqs with a full ring of
+    // accepted slots, one layer's chains live at once, no reuse inside a chain) and the buffer type they live in;
+    // {nullptr, 0} when fold-ahead cannot run on this memory (buffer type nullptr with bytes > 0 before allocation)
+    std::pair<ggml_backend_buffer_type_t, size_t> fold_ahead_bytes(uint32_t n_seqs) const;
+    // [FOLDAHEAD] process-wide count of verify ubatches whose graph took the prefix-free form (logged by the context)
+    static void     fold_ahead_noprefix_bump();
+    static uint64_t fold_ahead_noprefix_count();
 
     // [TAG_GDN_REPLAY_SPLIT] the replay subtree of a ubatch is built from one (replay_len,
     // ckpt_span, s_stale) -- see llama_memory_recurrent_context::get_replay_len() -- so seqs that
@@ -301,6 +357,30 @@ public:
     // whole uncertain trailing window, not follow it.
     std::vector<ggml_tensor *> s_ckpt_l;
 
+    // [Q4-GDN-FAST-COMMIT] Ping-pong zero-snapshot verify + 1-launch batched rollback/commit.
+    // On eligible F32 S_v=128 CUDA GDN caches with n_rs_seq >= 2: s_l ping-pongs head state
+    // between plane 0 and plane 1 (tracked by fast_s_plane[cell]), while plane 2 holds compact
+    // (k, v, g, beta) ingredients for 1-launch all-layer replay on rollback.
+    struct fast_verify_state {
+        bool      active     = false;
+        int32_t   cell       = -1;
+        uint8_t   base_plane = 0;
+        uint8_t   head_plane = 0;
+        uint8_t   ingr_plane = 2;
+        uint32_t  n_tokens   = 0;
+        uint32_t  pending_rb = 0;
+        uint32_t  flushed_rb = 0;
+        llama_pos pos_end    = -1;
+    };
+    bool                           fast_ssm_verify = false;
+    std::vector<uint8_t>           fast_s_plane;
+    std::vector<fast_verify_state> fast_verify;
+    ggml_backend_t                 fast_cuda_be = nullptr;
+
+    void set_cuda_backend(ggml_backend_t be) { fast_cuda_be = be; }
+    bool is_fast_verify_ubatch(const llama_ubatch & ubatch) const;
+    bool flush_fast_verify(bool commit_conv, bool sync = false, llama_seq_id seq_only = -1, bool normalize_plane0 = false);
+
 private:
     //const llama_model & model;
     const llama_hparams & hparams;
@@ -309,6 +389,60 @@ private:
 
     // ggml contexts for the RS cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
+
+    bool q4s_tree_on      = false;
+    bool tree1seq_arch_ok = false;
+
+    struct tree1seq_state {
+        std::vector<int32_t> parent;
+        std::vector<int32_t> depth;
+        const llama_pos *    ub_pos       = nullptr;
+        uint32_t             n_seq_tokens = 0;
+        uint32_t             t_tree0      = 0;
+        llama_pos            pos0         = 0;
+        int32_t              cell_id      = -1;
+        int32_t              s_base_row   = 0;
+        int32_t              r_base_row   = 0;
+        bool                 need_s_base  = false;
+        bool                 armed        = false;
+        bool                 recorded     = false;
+        bool                 live         = false;
+    };
+    std::map<llama_seq_id, tree1seq_state> tree1;
+
+    // TREE1SEQ staging buffers (reserved at ctor when LLAMA_TREE1SEQ=1, else lazily at arm time; 0 bytes when off)
+    struct tree_staging_bufs {
+        std::vector<ggml_context_ptr>        ctxs;
+        std::vector<ggml_backend_buffer_ptr> bufs;
+        void clear() {
+            bufs.clear();
+            ctxs.clear();
+        }
+    };
+    tree_staging_bufs          tree_ingr_bufs;
+    tree_staging_bufs          tree_s_base_bufs;
+    tree_staging_bufs          tree_r_bufs;
+    tree_staging_bufs          tree_p_bufs;
+    std::vector<ggml_tensor *> ingr_tree_l;
+    std::vector<ggml_tensor *> s_tree_base_l;
+    std::vector<ggml_tensor *> r_tree_l;
+    std::vector<ggml_tensor *> p_tree_l;
+    uint32_t                   tree_cap_cols = 0;
+    uint32_t                   tree_cap_nt   = 0;
+
+    bool ensure_tree_staging(uint32_t n_cols, uint32_t n_seq_tokens, bool need_s_base);
+    const tree1seq_state * tree1seq_find_live(const llama_ubatch * ubatch) const;
+    bool try_tree1seq_fast_commit(
+            llama_context              * lctx,
+            const tree1seq_state       & t,
+            const int32_t              * path_cols,
+            int32_t                      n,
+            int64_t                      n_snap,
+            bool                         preserve_ring,
+            uint32_t                     b_new,
+            bool                         has_ple,
+            const std::vector<int32_t> & conv_idxs,
+            const std::vector<int32_t> & p_conv_idxs);
 
     // true if no layers - can happen if the layer filter removes all layers
     bool is_empty() const;
@@ -328,9 +462,13 @@ private:
     // cell. Written after the s rows; a blob without it cannot be restored into a replay context.
     void state_write_replay(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges_s, const std::vector<uint32_t> & cell_spans) const;
 
+    // conv_span only: per-cell column offset (rs_off) and valid rollback depth (rs_valid).
+    void state_write_conv_span(llama_io_write_i & io, const std::vector<uint32_t> & cell_offs, const std::vector<uint32_t> & cell_valid) const;
+
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
     bool state_read_replay(llama_io_read_i & io, uint32_t cell_count);
+    bool state_read_conv_span(llama_io_read_i & io, uint32_t cell_count);
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
 };
@@ -405,6 +543,10 @@ public:
 
     // [TAG_GDN_REPLAY_LANES] mem->gdn_replay_lanes and not a full-state context
     bool get_replay_lanes() const;
+    // [FOLDAHEAD] every seq of the ubatch has an all-zero replay mask (no accepted slot to replay: the replay base
+    // already is the logical state), so the static verify graph may skip the masked ring prefix. false when the
+    // fold-ahead flag is off (the graph keeps the prefix, as before).
+    bool get_replay_no_prefix() const;
     // seq of s_copy row i (the cell head + i, as s_copy() reads it), -1 for an empty cell
     llama_seq_id lane_seq(int i) const;
     // per-seq pending replay; seq < 0 gives 0 / 0 / false (all-zero w, state row)
@@ -440,6 +582,14 @@ public:
     // Side effects (once per ubatch, like s_copy): rs_idx reset, rs_base of the written cells set.
     void fill_rs_ring(int32_t * copy, int32_t * wr, int32_t * const * wr_conv, int32_t * old_src, int32_t * old_dst) const;
 
+    // [CONVSPAN] single-plane wide conv-state span accessors
+    bool     get_conv_span()      const;
+    uint32_t get_conv_span_cols() const;
+    // one-shot input fill for conv_span mode: fills copy[0..n_rs-1] with plane-0 source cells and
+    // col_off[0..n_col_off-1] with each lane's current column offset (rs_off), then updates rs_off of
+    // every sequence written by this ubatch to Kw - 1 (bystanders keep their offset unchanged).
+    void fill_conv_span(int32_t * copy, int32_t * col_off, uint32_t n_col_off = 0) const;
+
     // DRC phase 2: mark the pending replay as consumed and record the span the graph just
     // built leaves behind the checkpoint. Called exactly once per decode, after the graph has
     // been built (every GDN layer reads get_replay_len()/get_ckpt_span() during build). Mirrors
@@ -447,6 +597,24 @@ public:
     // a rollback that is re-applied on every later decode, so the recurrent state permanently
     // trails the token stream.
     void consume_replay(uint32_t new_span) const;
+
+    // [Q4-GDN-FAST-COMMIT] accessors and input fill for ping-pong verify + separated conv/s planes
+    bool get_fast_ssm_verify() const;
+    bool get_fast_verify()     const;
+    void fill_fast_ssm_verify(int32_t * s_copy_s, int32_t * s_copy_conv_p, int32_t * wr) const;
+    void clear_fast_ssm_verify_b1() const;
+
+    // TREE1SEQ (N1/N2)
+    bool            tree1seq_live(const llama_ubatch * ubatch) const override;
+    uint32_t        get_tree_n_cols(const llama_ubatch * ubatch) const;
+    const int32_t * get_tree_parent(const llama_ubatch * ubatch) const;
+    bool            tree1seq_need_s_base(const llama_ubatch * ubatch) const;
+    int32_t         tree1seq_s_base_row(const llama_ubatch * ubatch) const;
+    int32_t         tree1seq_r_base_row(const llama_ubatch * ubatch) const;
+    ggml_tensor *   get_ingr_tree_l(int32_t il) const;
+    ggml_tensor *   get_s_tree_base_l(int32_t il) const;
+    ggml_tensor *   get_r_tree_l(int32_t il) const;
+    ggml_tensor *   get_p_tree_l(int32_t il) const;
 
 private:
     const llama_memory_status status;
@@ -471,9 +639,12 @@ private:
         int32_t  rs_z = -1;
         std::vector<llama_memory_recurrent::mem_cell> cells;
         std::vector<uint32_t> rs_idx; // pending rollback group per sequence, as the normal order's ubatch sees it
+        std::vector<uint32_t> rs_off; // conv_span column offset per sequence, as the normal order's ubatch sees it
         std::vector<uint32_t> replay_len; // gdn_replay bookkeeping per sequence, as the normal order's ubatch sees it
         std::vector<uint32_t> ckpt_span;
         std::vector<uint8_t>  s_stale;
+        std::vector<uint8_t>  fast_s_plane;
+        std::vector<llama_memory_recurrent::fast_verify_state> fast_verify;
     };
     std::vector<b1_view> b1_views;
     b1_view b1_pre;            // [INKB1] b1_undo_mark

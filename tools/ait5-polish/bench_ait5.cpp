@@ -29,16 +29,16 @@
 #include <vector>
 
 extern "C" {
-uint64_t ggml_cuda_ait5a16_fire_count(int which);
-void     ggml_cuda_ait5a16_reset_fire_count(void);
-uint64_t ggml_cuda_ai5_lowreg_id_fire_count(void);
-void     ggml_cuda_ai5_lowreg_id_reset_fire_count(void);
-uint64_t ggml_cuda_ai5_coop128_fire_count(void);
-uint64_t ggml_cuda_ai5_coop128_dense_fire_count(void);
-void     ggml_cuda_ai5_coop128_reset_fire_count(void);
-uint64_t ggml_cuda_ai5_verify_fast_fire_count(int which);
-void     ggml_cuda_ai5_verify_fast_reset_fire_count(void);
-void *   ggml_cuda_ait5_backend_stream(ggml_backend_t backend);
+GGML_BACKEND_API uint64_t ggml_cuda_ait5a16_fire_count(int which);
+GGML_BACKEND_API void     ggml_cuda_ait5a16_reset_fire_count(void);
+GGML_BACKEND_API uint64_t ggml_cuda_ai5_lowreg_id_fire_count(void);
+GGML_BACKEND_API void     ggml_cuda_ai5_lowreg_id_reset_fire_count(void);
+GGML_BACKEND_API uint64_t ggml_cuda_ai5_coop128_fire_count(void);
+GGML_BACKEND_API uint64_t ggml_cuda_ai5_coop128_dense_fire_count(void);
+GGML_BACKEND_API void     ggml_cuda_ai5_coop128_reset_fire_count(void);
+GGML_BACKEND_API uint64_t ggml_cuda_ai5_verify_fast_fire_count(int which);
+GGML_BACKEND_API void     ggml_cuda_ai5_verify_fast_reset_fire_count(void);
+GGML_BACKEND_API void *   ggml_cuda_ait5_backend_stream(ggml_backend_t backend);
 }
 
 namespace {
@@ -480,11 +480,24 @@ static void run_moe_case(
         }
     }
 
+    const bool expect_a16_id = env_on("GGML_CUDA_AIT5_A16_ID", false) &&
+                               n_tok <= env_int("GGML_CUDA_AIT5_A16_MAXT", 8) &&
+                               (n_used * n_tok <= 64);
+    const bool expect_decode_fast = !expect_a16_id &&
+                                    env_on("GGML_CUDA_AI4_DECODE_FAST", true) &&
+                                    n_tok <= 8 &&
+                                    (n_used * n_tok <= 64);
+    const bool expect_lowreg = env_on("GGML_CUDA_AI5_LOWREG_ID", false) &&
+                               n_tok >= env_int("GGML_CUDA_AI5_LOWREG_ID_MIN_N", 64) &&
+                               n_tok <= env_int("GGML_CUDA_AI5_LOWREG_ID_MAX_N", 1024);
+    const bool expect_coop   = env_on("GGML_CUDA_AI5_COOP128", false) &&
+                               !expect_lowreg &&
+                               env_int("GGML_CUDA_AI4_ID_SHAPE", 0) == 0 &&
+                               n_tok >= env_int("GGML_CUDA_AI4_BN128_MIN", 512);
+    const bool guarantees_zero = expect_a16_id || expect_decode_fast || env_on("GGML_CUDA_AI_ID_SKIP_ZERO", false);
+
     // Seed output buffer: non-zero sentinel when path guarantees zeroing (actively proves zero-write), else 0.0f
-    const bool guarantees_zero_pre = env_on("GGML_CUDA_AIT5_A16_ID", false) ||
-                                     env_on("GGML_CUDA_AI4_DECODE_FAST", true) ||
-                                     env_on("GGML_CUDA_AI_ID_SKIP_ZERO", false);
-    std::fill(h_y.begin(), h_y.end(), guarantees_zero_pre ? 12345.0f : 0.0f);
+    std::fill(h_y.begin(), h_y.end(), guarantees_zero ? 12345.0f : 0.0f);
     ggml_backend_tensor_set(y, h_y.data(), 0, h_y.size() * sizeof(float));
 
     ggml_cuda_ait5a16_reset_fire_count();
@@ -502,17 +515,6 @@ static void run_moe_case(
     const uint64_t f_a16_id = ggml_cuda_ait5a16_fire_count(1);
     const uint64_t f_lowreg = ggml_cuda_ai5_lowreg_id_fire_count();
     const uint64_t f_coop   = ggml_cuda_ai5_coop128_fire_count();
-
-    const bool expect_a16_id = env_on("GGML_CUDA_AIT5_A16_ID", false) &&
-                               n_tok <= env_int("GGML_CUDA_AIT5_A16_MAXT", 8) &&
-                               (n_used * n_tok <= 64);
-    const bool expect_lowreg = env_on("GGML_CUDA_AI5_LOWREG_ID", false) &&
-                               n_tok >= env_int("GGML_CUDA_AI5_LOWREG_ID_MIN_N", 64) &&
-                               n_tok <= env_int("GGML_CUDA_AI5_LOWREG_ID_MAX_N", 1024);
-    const bool expect_coop   = env_on("GGML_CUDA_AI5_COOP128", false) &&
-                               !expect_lowreg &&
-                               env_int("GGML_CUDA_AI4_ID_SHAPE", 0) == 0 &&
-                               n_tok >= env_int("GGML_CUDA_AI4_BN128_MIN", 512);
 
     if (expect_a16_id && f_a16_id == 0) {
         fprintf(stderr, "FATAL: GGML_CUDA_AIT5_A16_ID=1 set but AIT5_A16_ID did NOT fire on %s!\n", label);
@@ -546,7 +548,6 @@ static void run_moe_case(
     const double eff_gbps = (active_w_bytes / (med_us * 1e-6)) / 1e9;
 
     // Verify invalid-id zero column when a path guarantees zeroing (AIT5_A16_ID, DECODE_FAST, or AI_ID_SKIP_ZERO=1)
-    const bool guarantees_zero = expect_a16_id || env_on("GGML_CUDA_AI4_DECODE_FAST", true) || env_on("GGML_CUDA_AI_ID_SKIP_ZERO", false);
     if (inject_invalid && guarantees_zero) {
         const int64_t inv_p = n_pairs - 1;
         for (int64_t r = 0; r < M; ++r) {

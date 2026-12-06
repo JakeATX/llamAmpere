@@ -477,6 +477,20 @@ static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tenso
     const int64_t ncols = t->ne[0];
     const int64_t qk_k = ggml_blck_size(target_type);
 
+    if (return_type == GGML_TYPE_AI8H &&
+            (t->ne[3] != 1 || ncols % 128 != 0 || t->ne[1] % 16 != 0)) {
+        LLAMA_LOG_WARN("warning: %-36s - cannot use %s (needs ne[1] %% 16 == 0, ncols %% 128 == 0, ne[3] == 1) ",
+                       t->name, ggml_type_name(return_type));
+        ++qs.n_fallback;
+        return_type = GGML_TYPE_Q8_0;
+        if (ncols % ggml_blck_size(return_type) != 0) {
+            LLAMA_LOG_WARN("(WARNING: must use F16 due to unusual shape) ");
+            return_type = GGML_TYPE_F16;
+        }
+        LLAMA_LOG_WARN("-> falling back to %7s\n", ggml_type_name(return_type));
+        return return_type;
+    }
+
     // AIF25_V3 / AIF25_V3_128: 16-row slabs, H256 (K%256==0) or H128 (K%128==0), ne[3]==1.
     if (return_type == GGML_TYPE_AIF25_V3 || return_type == GGML_TYPE_AIF25_V3_128) {
         if (t->ne[3] == 1 && t->ne[1] % 16 == 0) {
@@ -647,10 +661,14 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             const int64_t nx = tensor->ne[0];
             const int64_t qk_k = ggml_blck_size(new_type);
 
-            if (ftype == LLAMA_FTYPE_MOSTLY_MXFP4_MOE) {
+            if (qs.has_tied_embeddings && (new_type == GGML_TYPE_AI8H || ftype == LLAMA_FTYPE_MOSTLY_AI8H)) {
+                // tied embeddings are also read with get_rows, so they cannot use rotated 16-row slabs
                 new_type = GGML_TYPE_Q8_0;
             }
-            else if (arch == LLM_ARCH_FALCON || nx % qk_k != 0) {
+            else if (ftype == LLAMA_FTYPE_MOSTLY_MXFP4_MOE) {
+                new_type = GGML_TYPE_Q8_0;
+            }
+            else if (arch == LLM_ARCH_FALCON || nx % qk_k != 0 || (new_type == GGML_TYPE_AI8H && tensor->ne[1] % 16 != 0)) {
                 new_type = GGML_TYPE_Q8_0;
             }
             else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS ||
@@ -667,7 +685,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             }
             else if (new_type != GGML_TYPE_Q8_0 && new_type != GGML_TYPE_Q8_CR &&
                      new_type != GGML_TYPE_Q5_CR && new_type != GGML_TYPE_Q6_CR &&
-                     new_type != GGML_TYPE_AI65NL) {
+                     new_type != GGML_TYPE_AI8H && new_type != GGML_TYPE_AI65NL) {
                 new_type = GGML_TYPE_Q6_K;
             }
         }
@@ -696,7 +714,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             else if (ftype == LLAMA_FTYPE_MOSTLY_TQ1_0 || ftype == LLAMA_FTYPE_MOSTLY_TQ2_0 || ftype == LLAMA_FTYPE_MOSTLY_Q2_0 || ftype == LLAMA_FTYPE_MOSTLY_PQ2_0 || ftype == LLAMA_FTYPE_MOSTLY_PTQ1_0) {
                 new_type = GGML_TYPE_Q4_K;
             }
-            else if (ftype == LLAMA_FTYPE_MOSTLY_Q8_CR) {
+            else if (ftype == LLAMA_FTYPE_MOSTLY_Q8_CR || ftype == LLAMA_FTYPE_MOSTLY_AI8H) {
                 // token embeddings are read with get_rows, not mul_mat, so they cannot be rotated
                 new_type = GGML_TYPE_Q8_0;
             }
@@ -1000,7 +1018,8 @@ static size_t llama_tensor_quantize_impl(enum ggml_type new_type, const float * 
         const int64_t raw_per_chunk = std::max<int64_t>(1, chunk_size / n_per_row);
         const bool is_slab16 = (new_type == GGML_TYPE_AIF25_V3 ||
                                 new_type == GGML_TYPE_AIF25_V3_128 ||
-                                new_type == GGML_TYPE_AI65NL);
+                                new_type == GGML_TYPE_AI65NL ||
+                                new_type == GGML_TYPE_AI8H);
         const int64_t nrows_per_chunk = is_slab16
             ? std::max<int64_t>(16, (raw_per_chunk / 16) * 16)
             : raw_per_chunk;
@@ -1081,6 +1100,7 @@ ggml_type llama_ftype_get_default_type(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q5_1: return GGML_TYPE_Q5_1;
         case LLAMA_FTYPE_MOSTLY_Q8_0: return GGML_TYPE_Q8_0;
         case LLAMA_FTYPE_MOSTLY_Q8_CR: return GGML_TYPE_Q8_CR;
+        case LLAMA_FTYPE_MOSTLY_AI8H:  return GGML_TYPE_AI8H;
         case LLAMA_FTYPE_MOSTLY_Q5_CR: return GGML_TYPE_Q5_CR;
         case LLAMA_FTYPE_MOSTLY_Q6_CR: return GGML_TYPE_Q6_CR;
         case LLAMA_FTYPE_MOSTLY_AIF25_V3: return GGML_TYPE_AIF25_V3;
@@ -1321,6 +1341,9 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         if (!ctx_outs[i_split]) {
             ctx_outs[i_split].reset(gguf_init_empty());
         }
+        // [TYPEMAP] stamp every output file before its header space is reserved: retyping a tensor into 43..60 later
+        // would add the key and grow the header past the reserved space (ours writes this build's IDs either way)
+        gguf_set_val_str(ctx_outs[i_split].get(), GGUF_KEY_GENERAL_TYPE_SPACE, GGUF_TYPE_SPACE_LOCAL);
         gguf_add_tensor(ctx_outs[i_split].get(), tensor);
 
         metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor);
@@ -1530,7 +1553,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 const int64_t raw_nrows_slab = std::max<int64_t>(1, std::min<int64_t>(nrows_total, max_buf_size/bytes_per_row));
                 const bool is_slab16 = (new_type == GGML_TYPE_AIF25_V3 ||
                                         new_type == GGML_TYPE_AIF25_V3_128 ||
-                                        new_type == GGML_TYPE_AI65NL);
+                                        new_type == GGML_TYPE_AI65NL ||
+                                        new_type == GGML_TYPE_AI8H);
                 const int64_t nrows_slab = (is_slab16 && nrows_total >= 16)
                     ? std::min<int64_t>(nrows_total, std::max<int64_t>(16, (raw_nrows_slab / 16) * 16))
                     : raw_nrows_slab;

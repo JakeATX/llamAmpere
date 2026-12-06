@@ -98,6 +98,30 @@ int main() {
             return n; };
         CHECK(ef == expect(62.2e3f) && es == expect(94.0e3f), "closed form %d/%d vs %d/%d", expect(62.2e3f), expect(94.0e3f), ef, es);
     }
+    // A fast link keeps the old full-miss policy; a slow link may also serve partial misses on the CPU.
+    {
+        const float bytes[3] = {619520.0f, 619520.0f, 640000.0f};
+        CHECK(!moe_cs_auto_partial(36e3f, 14e3f, 1.0f / 26.8f, bytes), "fast link keeps the old policy");
+        CHECK(moe_cs_auto_partial(36e3f, 14e3f, 1.0f / 12.0f, bytes), "slow link enables partial misses");
+        CHECK(!moe_cs_auto_partial(60e3f, 14e3f, 1.0f / 12.0f, bytes), "slow CPU keeps partial misses on the card");
+        CHECK(!moe_cs_auto_partial(36e3f, 14e3f, 0.0f, bytes) &&
+              !moe_cs_auto_partial(0.0f, 14e3f, 1.0f / 12.0f, bytes), "failed probes keep the old policy");
+        short order[8], cnt[8];
+        unsigned char flag[3][8] = {};
+        for (int i = 0; i < 8; ++i) {
+            order[i] = (short) i;
+            cnt[i] = 6; // one route, only down missing
+            flag[2][i] = 3;
+        }
+        const unsigned char * const fl[3] = {flag[0], flag[1], flag[2]};
+        int take[8], first[9], nr;
+        unsigned long long parts, partial;
+        moe_cs_greedy_cfg c = {36e3f, 14e3f, 1.0f / 12.0f, 0.0f, {bytes[0], bytes[1], bytes[2]}, 8, 24};
+        const int ne = moe_cs_greedy(c, 8 * bytes[2] * c.w, 8, order, cnt, fl, take, first, &nr, &parts, &partial);
+        CHECK(ne == 5 && parts == 5 && partial == 5 && nr == 5, "slow link balances five CPU parts vs three copies");
+        CHECK(fmaxf(14e3f + nr * 36e3f, (8 - ne) * bytes[2] * c.w) < 8 * bytes[2] * c.w,
+              "partial CPU work must lower the predicted layer time");
+    }
     // Forced shares ignore the cost probe but keep the expert and route bounds.
     {
         CHECK(moe_cs_target_parts(0.6f, 10) == 6 && moe_cs_target_parts(0.8f, 10) == 8 &&

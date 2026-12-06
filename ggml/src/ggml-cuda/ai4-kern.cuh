@@ -30,6 +30,7 @@
 #pragma once
 
 #include "rq4.cuh"
+#include "l2-hints.cuh"
 #include "unary.cuh"
 #include "../ggml-ait.h"
 
@@ -100,6 +101,8 @@ struct idmap {
     // fork INKPF3: GEMM-ID token tiles narrower than BN skip the MMA groups of 32 columns that hold no token (those
     // columns are never stored, so the stored outputs are bit-identical). GGML_CUDA_AI4_TAIL_SKIP=0 = off.
     bool tail_skip = false;
+    // [L2HINT] mmv: weight tiles loaded with L2 evict-first (GGML_CUDA_L2_HINTS & 2); set by launch_mmv
+    bool l2_ef = false;
 };
 
 // fork AIPFIX D6: arrivals per (route column, 16-row slice) when both projections of a route are stored by the same
@@ -747,12 +750,26 @@ void launch_gemm(const uint8_t * W, const int8_t * Xq, const float * Xs, float *
 }
 
 // Split-K partials keep float accumulation; only the final sum order changes.
-static __global__ void split_k_reduce(const float * partial, float * Y, int64_t size, int splits) {
+// [L2HINT] discard (GGML_CUDA_L2_HINTS & 1): a full warp of 32 consecutive i reads exactly one 128 B line of each split
+// when partial is 128 B aligned and size % 32 == 0; lane 0 then drops those lines from L2 without write-back (the
+// partials are dead pool scratch). Any other warp, or another alignment, discards nothing.
+static __global__ void split_k_reduce(const float * partial, float * Y, int64_t size, int splits, bool discard = false) {
     const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     if (i < size) {
         float sum = partial[i];
         for (int s = 1; s < splits; ++s) sum += partial[(int64_t) s*size + i];
         Y[i] = sum;
+    }
+    if (discard) {
+        const int64_t i0 = i & ~(int64_t) 31;
+        if (((uintptr_t) partial & 127) == 0 && (size & 31) == 0 && i0 + 32 <= size) {
+            __syncwarp();
+            if ((threadIdx.x & 31) == 0) {
+                for (int s = 0; s < splits; ++s) {
+                    ggml_cuda_l2_discard_range(partial + (int64_t) s*size + i0, 128, 0, 1);
+                }
+            }
+        }
     }
 }
 
@@ -826,6 +843,8 @@ static __device__ __forceinline__ void mmv_body(
     const float * xsr = Xs + ((lane >= 16 && lane < 24 && lane - 16 < N) ? xrow(lane - 16) : 0)*XSN;
 
     const int nmy = (nk - warp + MMV_WARPS - 1)/MMV_WARPS;   // chunks of this warp (unequal when nk % 4 != 0, e.g. K = 640)
+    const bool     l2_ef  = idm.l2_ef;   // [L2HINT] uniform per launch
+    const uint64_t l2_pol = l2_ef ? ggml_cuda_l2_policy_evict_first() : 0;
 
     auto load = [&](int i) {
         const int kc = warp + i*MMV_WARPS;
@@ -836,7 +855,11 @@ static __device__ __forceinline__ void mmv_body(
 #pragma unroll
         for (int r = 0; r < (CHP + 31)/32; ++r) {
             if (CHP % 32 == 0 || lane + 32*r < CHP) {
-                cp_async16(st + r*512 + lane*16, tiles + r*512 + lane*16, true);
+                if (l2_ef) {
+                    ggml_cuda_cp_async16_policy(st + r*512 + lane*16, tiles + r*512 + lane*16, l2_pol);
+                } else {
+                    cp_async16(st + r*512 + lane*16, tiles + r*512 + lane*16, true);
+                }
             }
         }
         if constexpr (!XREG) {
@@ -975,6 +998,7 @@ struct mmv_group {
     int             M[MMV_GRP_MAX];
     int             s0[MMV_GRP_MAX + 1];   // first block of each member; s0[n] = total blocks
     int             n;
+    bool            l2_ef = false;         // [L2HINT] set by launch_mmv_grp
 };
 
 template <int STAGES, int MINB, bool XREG, int LAY, int XSH, int WARPS = MMV_WARPS>
@@ -988,7 +1012,9 @@ static __global__ void __launch_bounds__(WARPS*32, MINB) mmv_grp(
             s = j;
         }
     }
-    mmv_body<STAGES, MINB, XREG, LAY, XSH, false, WARPS>(grp.W[s], Xq, Xs, grp.Y[s], grp.M[s], grp.M[s], N, K, idmap{},
+    idmap idm{};
+    idm.l2_ef = grp.l2_ef;
+    mmv_body<STAGES, MINB, XREG, LAY, XSH, false, WARPS>(grp.W[s], Xq, Xs, grp.Y[s], grp.M[s], grp.M[s], N, K, idm,
                                                          b - grp.s0[s]);
 }
 
@@ -1001,6 +1027,13 @@ static void launch_mmv_grp(const mmv_group & grp, const int8_t * Xq, const float
     if (!attr_set[dev & 63]) {
         CUDA_CHECK_AI4K(cudaFuncSetAttribute(mmv_grp<STAGES, MINB, XREG, LAY, XSH, WARPS>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
         attr_set[dev & 63] = true;
+    }
+    if (ggml_cuda_l2_weight_ef_on()) {
+        ggml_cuda_l2_count(GGML_CUDA_L2S_MMV_GRP, N);
+        mmv_group g2 = grp;
+        g2.l2_ef = true;
+        mmv_grp<STAGES, MINB, XREG, LAY, XSH, WARPS><<<grp.s0[grp.n], WARPS*32, smem, stream>>>(g2, Xq, Xs, N, K);
+        return;
     }
     mmv_grp<STAGES, MINB, XREG, LAY, XSH, WARPS><<<grp.s0[grp.n], WARPS*32, smem, stream>>>(grp, Xq, Xs, N, K);
 }
@@ -1019,6 +1052,13 @@ void launch_mmv(const uint8_t * W, const int8_t * Xq, const float * Xs, float * 
         attr_set[dev & 63] = true;
     }
     const dim3 grid(M/16, ID ? max_experts : 1);
+    if (ggml_cuda_l2_weight_ef_on()) { // [L2HINT]
+        ggml_cuda_l2_count(GGML_CUDA_L2S_MMV, ID ? 1 : N); // ID: the routed decode GEMV (N unused)
+        idmap idm2 = idm;
+        idm2.l2_ef = true;
+        mmv<STAGES, MINB, XREG, LAY, XSH, ID, WARPS><<<grid, WARPS*32, smem, stream>>>(W, Xq, Xs, Y, ldy, M, N, K, idm2);
+        return;
+    }
     mmv<STAGES, MINB, XREG, LAY, XSH, ID, WARPS><<<grid, WARPS*32, smem, stream>>>(W, Xq, Xs, Y, ldy, M, N, K, idm);
 }
 
@@ -1934,7 +1974,7 @@ static void launch_quantize_act128(const float * x, int64_t sx, int8_t * q, floa
 // cols[n_pairs], tiles[2*max_tiles] (BN-wide tiles per active expert; bn = 0 skips them). Pair order inside an expert
 // is not fixed (shared atomics), but every column is computed on its own, so results do not depend on it.
 constexpr int IDS_THREADS = 1024;
-constexpr int IDS_MAX_EXPERT = 4*IDS_THREADS;
+constexpr int IDS_MAX_EXPERT = 32768;
 
 static __host__ __device__ inline int64_t ids_helper_ints(int n_expert, int64_t n_pairs, int max_tiles) {
     return 2 + n_expert + (n_expert + 1) + 2*n_pairs + 2*(int64_t) max_tiles;
@@ -1972,8 +2012,10 @@ static __global__ void __launch_bounds__(THREADS) ids_helper(
         const char * __restrict__ ids, int64_t ids_nb0, int64_t ids_nb1, int n_used, int n_tok, int ne11,
         int n_expert, int bn, int max_tiles, int * __restrict__ out, float * __restrict__ zero_y = nullptr, int zero_m = 0) {
     static_assert(THREADS == 256 || THREADS == IDS_THREADS, "routing block size");
-    __shared__ int cnt[4*THREADS];
+    constexpr int CHUNK = 4 * THREADS;
+    __shared__ int cnt[CHUNK];
     __shared__ int wsum[2][32];
+    __shared__ int wst[32];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int64_t n_pairs = (int64_t) n_used*n_tok;
     int * hdr   = out;
@@ -1983,93 +2025,104 @@ static __global__ void __launch_bounds__(THREADS) ids_helper(
     int * cols  = rows + n_pairs;
     int * tiles = cols + n_pairs;
 
-    for (int e = tid; e < n_expert; e += THREADS) {
-        cnt[e] = 0;
-    }
-    __syncthreads();
-    for (int64_t p = tid; p < n_pairs; p += THREADS) {
-        const int u = (int) (p % n_used), t = (int) (p / n_used);
-        const int e = *(const int *) (ids + u*ids_nb0 + t*ids_nb1);
-        if (e >= 0 && e < n_expert) {
-            ids_reserve<AGG>(cnt, e);
+    int acc_c = 0, acc_a = 0, acc_t = 0;
+    for (int e0 = 0; e0 < n_expert; e0 += CHUNK) {
+        const int chunk_n = min(CHUNK, n_expert - e0);
+        for (int le = tid; le < chunk_n; le += THREADS) {
+            cnt[le] = 0;
         }
-    }
-    __syncthreads();
-    // block scan over the experts (4 consecutive per thread): pair offsets, active index, tile offsets
-    int c[4], a[4], tl[4];
-    int sc = 0, sa = 0, st = 0;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int e = tid*4 + i;
-        c[i]  = e < n_expert ? cnt[e] : 0;
-        a[i]  = c[i] > 0;
-        tl[i] = bn > 0 ? (c[i] + bn - 1)/bn : 0;
-        sc += c[i]; sa += a[i]; st += tl[i];
-    }
-    // pack (active, tiles) into one int: both < 2^15 here (active <= 4096, tiles <= max_tiles < 65536 is not guaranteed,
-    // so scan them separately)
-    int ic = sc, ia = sa, it = st;
-#pragma unroll
-    for (int m = 1; m < 32; m <<= 1) {
-        const int oc = __shfl_up_sync(0xffffffff, ic, m);
-        const int oa = __shfl_up_sync(0xffffffff, ia, m);
-        const int ot = __shfl_up_sync(0xffffffff, it, m);
-        if (lane >= m) { ic += oc; ia += oa; it += ot; }
-    }
-    __shared__ int wst[32];
-    if (lane == 31) { wsum[0][warp] = ic; wsum[1][warp] = ia; wst[warp] = it; }
-    __syncthreads();
-    if (warp == 0) {
-        int vc = lane < THREADS/32 ? wsum[0][lane] : 0;
-        int va = lane < THREADS/32 ? wsum[1][lane] : 0;
-        int vt = lane < THREADS/32 ? wst[lane] : 0;
-#pragma unroll
-        for (int m = 1; m < 32; m <<= 1) {
-            const int oc = __shfl_up_sync(0xffffffff, vc, m);
-            const int oa = __shfl_up_sync(0xffffffff, va, m);
-            const int ot = __shfl_up_sync(0xffffffff, vt, m);
-            if (lane >= m) { vc += oc; va += oa; vt += ot; }
-        }
-        wsum[0][lane] = vc; wsum[1][lane] = va; wst[lane] = vt;
-    }
-    __syncthreads();
-    int bc = ic - sc + (warp > 0 ? wsum[0][warp - 1] : 0);   // exclusive prefix of this thread's first expert
-    int ba = ia - sa + (warp > 0 ? wsum[1][warp - 1] : 0);
-    int bt = it - st + (warp > 0 ? wst[warp - 1] : 0);
-    const int n_active = wsum[1][31];
-    const int n_tiles  = wst[31];
-    __syncthreads();   // everyone has read wsum before cnt is reused as the scatter cursor
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int e = tid*4 + i;
-        if (e < n_expert) {
-            cnt[e] = bc;   // scatter cursor
-        }
-        if (a[i]) {
-            exps[ba] = e;
-            off[ba]  = bc;
-            for (int j = 0; j < tl[i] && bt + j < max_tiles; ++j) {
-                tiles[2*(bt + j)]     = ba;
-                tiles[2*(bt + j) + 1] = j*bn;
+        __syncthreads();
+        for (int64_t p = tid; p < n_pairs; p += THREADS) {
+            const int u = (int) (p % n_used), t = (int) (p / n_used);
+            const int e = *(const int *) (ids + u*ids_nb0 + t*ids_nb1);
+            if (e >= e0 && e < e0 + chunk_n) {
+                ids_reserve<AGG>(cnt, e - e0);
             }
         }
-        bc += c[i]; ba += a[i]; bt += tl[i];
+        __syncthreads();
+        // block scan over this chunk's experts (4 consecutive per thread): pair offsets, active index, tile offsets
+        int c[4], a[4], tl[4];
+        int sc = 0, sa = 0, st = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int le = tid*4 + i;
+            c[i]  = le < chunk_n ? cnt[le] : 0;
+            a[i]  = c[i] > 0;
+            tl[i] = bn > 0 ? (c[i] + bn - 1)/bn : 0;
+            sc += c[i]; sa += a[i]; st += tl[i];
+        }
+        // tiles can reach max_tiles (up to 65535), so scan (pairs, active, tiles) in separate warp lanes
+        int ic = sc, ia = sa, it = st;
+#pragma unroll
+        for (int m = 1; m < 32; m <<= 1) {
+            const int oc = __shfl_up_sync(0xffffffff, ic, m);
+            const int oa = __shfl_up_sync(0xffffffff, ia, m);
+            const int ot = __shfl_up_sync(0xffffffff, it, m);
+            if (lane >= m) { ic += oc; ia += oa; it += ot; }
+        }
+        if (lane == 31) { wsum[0][warp] = ic; wsum[1][warp] = ia; wst[warp] = it; }
+        __syncthreads();
+        if (warp == 0) {
+            int vc = lane < THREADS/32 ? wsum[0][lane] : 0;
+            int va = lane < THREADS/32 ? wsum[1][lane] : 0;
+            int vt = lane < THREADS/32 ? wst[lane] : 0;
+#pragma unroll
+            for (int m = 1; m < 32; m <<= 1) {
+                const int oc = __shfl_up_sync(0xffffffff, vc, m);
+                const int oa = __shfl_up_sync(0xffffffff, va, m);
+                const int ot = __shfl_up_sync(0xffffffff, vt, m);
+                if (lane >= m) { vc += oc; va += oa; vt += ot; }
+            }
+            wsum[0][lane] = vc; wsum[1][lane] = va; wst[lane] = vt;
+        }
+        __syncthreads();
+        int bc = acc_c + ic - sc + (warp > 0 ? wsum[0][warp - 1] : 0); // exclusive global offset of thread's first expert
+        int ba = acc_a + ia - sa + (warp > 0 ? wsum[1][warp - 1] : 0);
+        int bt = acc_t + it - st + (warp > 0 ? wst[warp - 1] : 0);
+        const int chunk_c = wsum[0][31];
+        const int chunk_a = wsum[1][31];
+        const int chunk_t = wst[31];
+        __syncthreads();   // everyone has read wsum before cnt is reused as the scatter cursor
+        if (chunk_c > 0) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int le = tid*4 + i;
+                const int e = e0 + le;
+                if (le < chunk_n) {
+                    cnt[le] = bc;   // scatter cursor
+                }
+                if (a[i]) {
+                    exps[ba] = e;
+                    off[ba]  = bc;
+                    for (int j = 0; j < tl[i] && bt + j < max_tiles; ++j) {
+                        tiles[2*(bt + j)]     = ba;
+                        tiles[2*(bt + j) + 1] = j*bn;
+                    }
+                }
+                bc += c[i]; ba += a[i]; bt += tl[i];
+            }
+            __syncthreads();
+            for (int64_t p = tid; p < n_pairs; p += THREADS) {
+                const int u = (int) (p % n_used), t = (int) (p / n_used);
+                const int e = *(const int *) (ids + u*ids_nb0 + t*ids_nb1);
+                if (e >= e0 && e < e0 + chunk_n) {
+                    const int k = ids_reserve<AGG>(cnt, e - e0);
+                    rows[k] = t*ne11 + u % ne11;
+                    cols[k] = t*n_used + u;
+                }
+            }
+            __syncthreads();
+        }
+        acc_c += chunk_c;
+        acc_a += chunk_a;
+        acc_t += chunk_t;
     }
     if (tid == 0) {
-        hdr[0] = n_active;
-        hdr[1] = n_tiles < max_tiles ? n_tiles : max_tiles;
-        off[n_active] = wsum[0][31];
+        hdr[0] = acc_a;
+        hdr[1] = acc_t < max_tiles ? acc_t : max_tiles;
+        off[acc_a] = acc_c;
     }
     __syncthreads();
-    for (int64_t p = tid; p < n_pairs; p += THREADS) {
-        const int u = (int) (p % n_used), t = (int) (p / n_used);
-        const int e = *(const int *) (ids + u*ids_nb0 + t*ids_nb1);
-        if (e >= 0 && e < n_expert) {
-            const int k = ids_reserve<AGG>(cnt, e);
-            rows[k] = t*ne11 + u % ne11;
-            cols[k] = t*n_used + u;
-        }
-    }
     // fork: prompt pairs use separate warps so the full block need not scan every id.
     if (zero_y != nullptr && n_tok > 8) {
         for (int64_t p = warp; p < n_pairs; p += THREADS/32) {

@@ -104,8 +104,43 @@ static inline bool ggml_impl_is_view(const struct ggml_tensor * t) {
     return t->view_src != NULL;
 }
 
+// scale of src[i] set by ggml_mul_mat_ext / ggml_mul_mat_id_ext
+// [UPSYNC] this fork keeps them in src[10] (weight) / src[11] (activations) for both ops: upstream uses MUL_MAT src[2]/[3]
+// and MUL_MAT_ID src[3]/[4], which here carry the EXL3 Hadamard sides and the MoE route-skip mask
+#define GGML_MM_SRC_SCALE 10
+
+static inline const struct ggml_tensor * ggml_get_src_scale(const struct ggml_tensor * op, int i) {
+    GGML_ASSERT(i == 0 || i == 1);
+    switch (op->op) {
+        case GGML_OP_MUL_MAT:
+        case GGML_OP_MUL_MAT_ID: return op->src[GGML_MM_SRC_SCALE + i];
+        default:                 return NULL;
+    }
+}
+
+// FLASH_ATTN_EXT bias (upstream API) lives in src[10]/src[11] in this fork: src[5..9] carry the SJ-KVaRN body/desc,
+// the LSA VK pair and kv_rows/LSE (upstream uses src[6]/src[7]; [UPSYNC] moved so the two never alias)
+#define GGML_FA_SRC_BIAS      10
+#define GGML_FA_SRC_BIAS_IDXS 11
+
+static inline bool ggml_flash_attn_ext_has_bias(const struct ggml_tensor * a) {
+    if (a->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+
+    return a->src[GGML_FA_SRC_BIAS] != NULL;
+}
+
+static inline bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor * a) {
+    if (!ggml_flash_attn_ext_has_bias(a)) {
+        return false;
+    }
+
+    return a->src[GGML_FA_SRC_BIAS_IDXS] != NULL;
+}
+
 static inline float ggml_compute_softplus_f32(float input) {
-    return (input > 20.0f) ? input : logf(1 + expf(input));
+    return (input > 20.0f) ? input : logf(1 + expf(input)); // [UPSYNC] RC form kept (upstream log1pf changes CPU rounding)
 }
 
 // compute correction dims for YaRN RoPE scaling
@@ -519,19 +554,18 @@ static inline float ggml_e8m0_to_fp32_half(uint8_t x) {
 // UE4M3: unsigned, 4 exp bits (bias=7), 3 mantissa bits
 // Returns value * 0.5 to match kvalues_mxfp4 convention (kvalues = 2 * E2M1_float)
 static inline float ggml_ue4m3_to_fp32(uint8_t x) {
-    // TODO: reject invalid unsigned E4M3 scales instead of decoding NaN as zero or ignoring the sign bit.
-    if (x == 0 || x == 0x7F) {
-        return 0.0f;
-    }
-    int   exp = (x >> 3) & 0xF;
-    int   man = x & 0x7;
-    float raw;
-    if (exp == 0) {
-        raw = ldexpf((float) man, -9);
-    } else {
-        raw = ldexpf(1.0f + (float) man / 8.0f, exp - 7);
-    }
-    return raw * 0.5f;
+    // Branchless, bit-exact IEEE-754 decode across all 256 uint8_t values (zero ldexpf, FTZ-safe):
+    //   x == 0x7F -> 0.0f (NaN mapped to 0)
+    //   u = x & 0x7F:
+    //     subnormal (u < 8): (0x3C000000 + (u << 20)) - 2^-7 = u * 2^-10
+    //     normal    (u >= 8): 0x3B800000 + (u << 20)         = (1 + man/8) * 2^(exp - 8)
+    const uint32_t ux     = (uint32_t) x;
+    const uint32_t u      = (ux == 0x7Fu) ? 0u : (ux & 0x7Fu);
+    const uint32_t is_sub = (u < 8u);
+    const uint32_t bits   = (u << 20) + (is_sub ? 0x3C000000u : 0x3B800000u);
+    float val;
+    memcpy(&val, &bits, sizeof(val));
+    return val - (is_sub ? 0.0078125f : 0.0f);
 }
 
 static inline uint8_t ggml_fp32_to_ue4m3(float x) {
@@ -580,13 +614,15 @@ static inline float ggml_f8_e4m3_to_fp32(uint8_t x) {
         return NAN;
     }
 
-    const int exp = (ax >> 3) & 0xF;
-    const int man = ax & 0x7;
+    const uint32_t exp = (ax >> 3) & 0xF;
+    const uint32_t man = ax & 0x7;
     // OCP FP8 rev. 1.1, section 5.1: subnormal magnitude = M * 2^-9; normal magnitude = (1 + M / 8) * 2^(E - 7).
+    // a normal value maps to fp32 exponent E + 120 and the top 3 mantissa bits
     const float value = exp == 0
-        ? ldexpf((float) man, -9)
-        : ldexpf(1.0f + (float) man / 8.0f, exp - 7);
-    return x & 0x80 ? -value : value;
+        ? (float) man * (1.0f / 512.0f)
+        : fp32_from_bits(((exp + 120) << 23) | (man << 20));
+    // set the sign bit without a branch, the sign of real data is random
+    return fp32_from_bits(fp32_to_bits(value) | ((uint32_t) (x & 0x80) << 24));
 }
 
 static inline int ggml_round_to_nearest_even(float x) {
@@ -824,8 +860,15 @@ static inline bool ggml_can_fuse_subgraph(const struct ggml_cgraph * cgraph,
 
 #ifdef __cplusplus
 #include <array>
+#include <atomic>
 #include <initializer_list>
 #include <vector>
+
+// true the first time per log-once epoch (see ggml_log_once_epoch); guard: static std::atomic<int> g{-1};
+static inline bool ggml_log_once(std::atomic<int> & seen) {
+    const int e = ggml_log_once_epoch();
+    return seen.load(std::memory_order_relaxed) != e && seen.exchange(e, std::memory_order_relaxed) != e;
+}
 
 // nicer C++ syntax for ggml_can_fuse
 inline bool ggml_can_fuse(const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {

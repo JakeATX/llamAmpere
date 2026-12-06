@@ -174,6 +174,23 @@ json server_slot_stats::to_json() const {
         base["draft_n_accepted"] = n_draft_accepted;
     }
 
+    if (receipt) { // request asked for "receipt": true; the default timings JSON is unchanged
+        base["receipt"] = {
+            {"token_hash",  string_format("%016llx", (unsigned long long) receipt_hash)},
+            {"hash",        "fnv1a64-token-ids-int32le"},
+            {"n_tokens",    receipt_n},
+            {"cache_n",     n_prompt_cached},
+            {"cache_state", n_prompt_cached > 0 ? "reused" : "cold"},
+        };
+    }
+
+    if (t_grammar_us > 0) { // --spec-grammar-forced only: the default timings JSON is unchanged
+        base["draft_rounds"]         = n_draft_verif_steps;
+        base["draft_grammar_cut"]    = n_grammar_cut;
+        base["draft_grammar_forced"] = n_grammar_forced;
+        base["draft_grammar_ms"]     = t_grammar_us / 1000.0;
+    }
+
     return base;
 }
 
@@ -1578,12 +1595,18 @@ json oaicompat_chat_params_parse(
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
 
-    // Parse the OAI "reasoning_effort" field; "none" disables reasoning.
+    // Parse the OAI "reasoning_effort" field; "none" (or "off") disables reasoning.
     if (body.contains("reasoning_effort")) {
         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
-        if (reasoning_effort == "none") {
+        const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
+        if (reasoning_effort == "none" || reasoning_effort == "off") {
             inputs.enable_thinking = false;
-            inputs.chat_template_kwargs.erase("reasoning_effort");
+            // Some models use reasoning_effort = none and some throw an exception, so check the model's list of effort levels first
+            if (std::find(levels.begin(), levels.end(), reasoning_effort) != levels.end()) {
+                inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
+            } else {
+                inputs.chat_template_kwargs.erase("reasoning_effort");
+            }
         } else if (!reasoning_effort.empty()) {
             inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
         }

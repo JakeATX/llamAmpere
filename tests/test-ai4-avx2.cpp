@@ -134,6 +134,23 @@ static bool test_type(ggml_type type, bool covered, int n_threads) {
         const auto ref = run(ctx, y, false, n_threads);
         ok &= compare("mul_mat_id dn", type, ref, run(ctx, y, true, n_threads), !covered);
     }
+    if (covered) {
+        // H128 rotation shape (K % 256 != 0, e.g. down projection K = 640)
+        const int64_t Kd = 640, Md = 128;
+        const int n_exp = 4, n_used = 3, n_tok = 4;
+        ggml_tensor * w   = ggml_new_tensor_3d(ctx, type, Kd, Md, n_exp);
+        ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, Kd, n_used, n_tok);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+        fill_weights(w); fill_f32(x);
+        int32_t * sel = (int32_t *) ids->data;
+        for (int t = 0; t < n_tok; ++t) {
+            for (int s = 0; s < n_used; ++s) { sel[t*n_used + s] = (t + s) % n_exp; }
+        }
+        sel[0] = -1;
+        ggml_tensor * y = ggml_mul_mat_id(ctx, w, x, ids);
+        const auto ref = run(ctx, y, false, n_threads);
+        ok &= compare("mm_id K=640", type, ref, run(ctx, y, true, n_threads), false);
+    }
     ggml_free(ctx);
     return ok;
 }
@@ -141,7 +158,8 @@ static bool test_type(ggml_type type, bool covered, int n_threads) {
 int ai4_avx2_pair_levels_check(unsigned seed);   // test-ai4-avx2-levels.cpp (built with AVX2 + FMA where possible)
 
 static bool test_pair_levels() {
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && (defined(__x86_64__) || defined(__i386__))
+    __builtin_cpu_init();
     if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) {
         printf("AIT2P_U AVX2 pair levels: CPU has no AVX2/FMA, skipped\n");
         return true;

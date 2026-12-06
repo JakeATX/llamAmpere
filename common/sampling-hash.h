@@ -25,11 +25,11 @@ inline uint64_t hash_mix(uint64_t z) {
     return z;
 }
 
-// u in (0, 1), 53 bits, keyed by (seed, n, id)
+// u in (0, 1), 52-bit grid shifted by 0.5 (exact 53-bit odd multiples of 2^-53), keyed by (seed, n, id)
 inline double hash_uniform(uint64_t seed, uint64_t n, int32_t id) {
     const uint64_t h = hash_mix(hash_mix(seed * 0x9e3779b97f4a7c15ull + 0x632be59bd9b4e019ull) ^
                                 hash_mix(n + 0x8cb92ba72f3d8dd7ull) ^ ((uint64_t) (uint32_t) id * 0xd1342543de82ef95ull));
-    return ((double) (h >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    return ((double) (h >> 12) + 0.5) * (1.0 / 4503599627370496.0);
 }
 
 inline double hash_gumbel(uint64_t seed, uint64_t n, int32_t id) {

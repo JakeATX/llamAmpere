@@ -165,6 +165,19 @@ struct ggml_moe_cache_api {
     // output rows are zero and its weights are never read. mass independently enables the environment-selected
     // weight-budget policy; rank 0 and mass false keep the window exact. NULL means always exact.
     void (*set_skip_tail)(void * session, int rank, bool mass);
+
+    // Window kind hint, set before each graph: true for a decode / verify window (every token an output, at most 8
+    // tokens per sequence), false for prompt chunks. Host policies that must learn from decode only read it
+    // (GGML_MOE_SWAP_ASYNC_AUTO). Never changes what is computed. NULL means no hint.
+    void (*set_decode_window)(void * session, bool decode);
+    // Layer split: the experts of "blk.<layer>." tensors are cached only on this backend's device. Optional.
+    void (*set_layer_device)(void * session, int layer, void * backend);
+
+    // Copy the experts flagged in used from this backend's device tables into dst (expert e at e * dst_stride).
+    // Returns 1 when every flagged expert was resident on that device and is queued on the backend's stream;
+    // 0 when nothing was copied. Optional.
+    int (*device_copy)(void * session, void * backend, struct ggml_tensor * dst, const void * host_base,
+                       const uint8_t * used, int64_t n_expert, size_t dst_stride);
 };
 
 // plan() slot index for a row the route-rank cutoff left out: the caller writes a zero row and does no work.
@@ -191,6 +204,9 @@ static inline bool ggml_moe_cache_tail_rank_ok(const int32_t * ids, int n_ids, i
 // Sets the rank cutoff and weight-budget enable; synchronizes only when either value or the session changes.
 GGML_API void ggml_backend_sched_moe_cache_set_skip_tail(ggml_backend_sched_t sched, int rank, bool mass);
 
+// Window kind hint (see set_decode_window); a plain store, no synchronization.
+GGML_API void ggml_backend_sched_moe_cache_set_decode_window(ggml_backend_sched_t sched, bool decode);
+
 GGML_API void ggml_backend_sched_moe_cache_prefetch_configure(ggml_backend_sched_t sched, int mode);
 GGML_API int ggml_backend_sched_moe_cache_warm(ggml_backend_sched_t sched,
         const struct ggml_moe_cache_tensor_desc * tensors,
@@ -199,6 +215,15 @@ GGML_API int ggml_backend_sched_moe_cache_warm(ggml_backend_sched_t sched,
 GGML_API void ggml_backend_sched_moe_cache_print_stats(ggml_backend_sched_t sched);
 GGML_API int ggml_backend_sched_moe_cache_decode_capacity(ggml_backend_sched_t sched, int64_t n_expert_used,
         const int32_t * types, int n_types);
+
+// Layer split: backends[il] runs layer il (NULL = no owner). The scheduler keeps the map and gives it to every
+// session it makes. n_layer 0 clears it.
+GGML_API void ggml_backend_sched_set_moe_cache_layer_backends(ggml_backend_sched_t sched,
+        const ggml_backend_t * backends, int n_layer);
+
+// For a copy callback: fill dst from experts that are resident on the backend's device. 1 = done, 0 = not done.
+GGML_API int ggml_backend_sched_moe_cache_device_copy(ggml_backend_sched_t sched, ggml_backend_t backend,
+        struct ggml_tensor * dst, const void * host_base, const uint8_t * used, int64_t n_expert, size_t dst_stride);
 
 GGML_API int ggml_backend_sched_moe_cache_device_prepare(ggml_backend_sched_t sched,
         const struct ggml_moe_cache_tensor_desc * tensors, int n_tensors);
@@ -251,6 +276,9 @@ static const enum ggml_type ggml_moe_cache_types[] = {
     GGML_TYPE_AIT2_U2,
     GGML_TYPE_AIT3_U2,
     GGML_TYPE_AIT4_U2,
+    GGML_TYPE_AIT2_U2_512,
+    GGML_TYPE_AIT3_U2_512,
+    GGML_TYPE_AIT4_U2_512,
     // AIF25_V3 / AIF25_V3_128 (CUDA SM >= 8.0 slot-table IMMA GEMV via ggml_cuda_moe_aif25_v3_table_mmv)
     GGML_TYPE_AIF25_V3,
     GGML_TYPE_AIF25_V3_128,
@@ -269,6 +297,29 @@ static inline int ggml_moe_cache_wtype_supported(int wtype) {
         }
     }
     return 0;
+}
+
+// AI+ and AIF25_V3 experts (~180-400 KiB per expert) have fast CUDA slot-table
+// GEMV kernels and remain cacheable below the generic 512 KiB admission floor
+// unless a minimum expert size was explicitly configured.
+static inline int ggml_moe_cache_wtype_waives_min_expert_bytes(int wtype) {
+    switch (wtype) {
+        case GGML_TYPE_AIT2_U:
+        case GGML_TYPE_AIT2P_U:
+        case GGML_TYPE_AIT3_U:
+        case GGML_TYPE_AIT4_U:
+        case GGML_TYPE_AIT2_U2:
+        case GGML_TYPE_AIT3_U2:
+        case GGML_TYPE_AIT4_U2:
+        case GGML_TYPE_AIT2_U2_512:
+        case GGML_TYPE_AIT3_U2_512:
+        case GGML_TYPE_AIT4_U2_512:
+        case GGML_TYPE_AIF25_V3:
+        case GGML_TYPE_AIF25_V3_128:
+            return 1;
+        default:
+            return 0;
+    }
 }
 
 GGML_API bool ggml_moe_cache_has_residents(void);

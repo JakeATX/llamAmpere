@@ -67,13 +67,16 @@ bool llama_moe_cache_parse_mib_list(const char * text, std::vector<double> & mib
     while (*p) {
         char * end = nullptr;
         const double v = strtod(p, &end);
-        if (end == p || v < 0.0) {
+        if (end == p || !std::isfinite(v) || v < 0.0) {
             return false;
         }
         mib.push_back(v);
         p = end;
         if (*p == ',') {
             ++p;
+            if (!*p) {
+                return false;
+            }
         } else if (*p) {
             return false;
         }
@@ -175,6 +178,8 @@ bool llama_moe_cache_heat::load() {
         for (float & x : r) {
             if (!std::isfinite(x) || x < 0.0f) {
                 x = 0.0f;
+            } else if (x > 1.0f) {
+                x = 1.0f; // a use rate per decode row
             }
         }
     }
@@ -225,8 +230,8 @@ bool llama_moe_cache_heat::save() {
     for (uint64_t r : rows) {
         total += r;
     }
-    if (total == 0 && rate_old.empty()) {
-        return false; // nothing learned
+    if (total == 0 || total == rows_saved) {
+        return false; // nothing new learned
     }
     const std::vector<float> r = rates();
     const std::string tmp = path + ".tmp";
@@ -241,10 +246,13 @@ bool llama_moe_cache_heat::save() {
         fwrite(r.data(), sizeof(float), r.size(), f) == r.size();
     ok = fclose(f) == 0 && ok;
     if (ok) {
+#ifdef _WIN32
         std::remove(path.c_str()); // Windows rename does not replace
+#endif
         ok = std::rename(tmp.c_str(), path.c_str()) == 0;
     }
     if (!ok) {
+        std::remove(tmp.c_str());
         LLAMA_LOG_WARN("%s: [HEAT] failed to save %s\n", __func__, path.c_str());
         return false;
     }
@@ -391,7 +399,7 @@ void llama_moe_split_policy::on_ids(int32_t il, int64_t n_rows) {
     if (il <= prev_il) {
         window_end();
     }
-    if (have_pending && il > prev_il && n_rows == prev_rows) {
+    if (have_pending && il > prev_il && n_rows == prev_rows && n_rows <= 8) {
         const double dt = std::chrono::duration<double, std::milli>(t - t_prev).count();
         const size_t n = pend_n, m = pend_m, kc = n - m;
         if (dt > 0.0 && dt < 1000.0) {

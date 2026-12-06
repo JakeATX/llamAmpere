@@ -11,6 +11,7 @@
 #include "log.h"
 #include "parsers/parsers.h"
 #include "sampling.h"
+#include "tool-args-repair.h"
 
 #include "jinja/value.h"
 #include "jinja/runtime.h"
@@ -1256,7 +1257,24 @@ static void requires_non_null_content(json & messages) {
     }
 }
 
-static void func_args_not_string(json & messages) {
+// parameters schema of the tool named `name` in an OpenAI-style tools array, or null
+static json find_tool_parameters(const json & tools, const std::string & name) {
+    if (tools.is_array()) {
+        for (size_t i = 0; i < tools.size(); i++) {
+            const json & tool = tools.at(i);
+            if (tool.contains("function") && tool.at("function").is_object()) {
+                const json & fn = tool.at("function");
+                if (fn.contains("name") && fn.at("name").is_string() && fn.at("name").get<std::string>() == name &&
+                    fn.contains("parameters")) {
+                    return fn.at("parameters");
+                }
+            }
+        }
+    }
+    return json();
+}
+
+static void func_args_not_string(json & messages, const json & tools) {
     GGML_ASSERT(messages.is_array());
     for (auto & message : messages) {
         if (message.contains("tool_calls")) {
@@ -1267,6 +1285,25 @@ static void func_args_not_string(json & messages) {
                         try {
                             args = json::parse(args.get<std::string>());
                         } catch (const std::exception & e) {
+                            // LLAMA_TOOL_ARGS_REPAIR=1 (default off): close cut-off arguments when the result parses
+                            // and matches the tool's schema; without the tool's schema nothing is repaired
+                            if (common_tool_args_repair_enabled()) {
+                                const std::string name = tool_call["function"].contains("name") && tool_call["function"]["name"].is_string()
+                                    ? tool_call["function"]["name"].get<std::string>() : std::string();
+                                const json schema = find_tool_parameters(tools, name);
+                                if (schema.is_object()) {
+                                    const auto res = common_tool_args_repair(args.get<std::string>(), schema);
+                                    common_tool_args_repair_count(res.status);
+                                    if (res.status == COMMON_TOOL_ARGS_REPAIRED) {
+                                        const auto c = common_tool_args_repair_get_counts();
+                                        LOG_WRN("%s: repaired cut-off arguments of tool call '%s' (rescued %llu, refused %llu so far)\n",
+                                                __func__, name.c_str(), (unsigned long long) c.n_repaired, (unsigned long long) c.n_rejected);
+                                        args = json::parse(res.text);
+                                        continue;
+                                    }
+                                    LOG_WRN("%s: cut-off arguments of tool call '%s' not repaired: %s\n", __func__, name.c_str(), res.reason.c_str());
+                                }
+                            }
                             throw std::runtime_error("Failed to parse tool call arguments as JSON: " + std::string(e.what()));
                         }
                     }
@@ -1592,7 +1629,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     }
 
     if (tmpl.original_caps().supports_object_arguments) {
-        workaround::func_args_not_string(params.messages);
+        workaround::func_args_not_string(params.messages, params.tools);
     }
 
     params.extra_context = common_chat_extra_context();

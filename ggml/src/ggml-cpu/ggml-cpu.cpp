@@ -1,6 +1,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
+#include "ggml-tree1seq.h"
 #include "ggml-aif25v3.h"
 #include "exl3.h"
 #include "repack.h"
@@ -400,6 +401,7 @@ static void ggml_backend_cpu_device_get_props(ggml_backend_dev_t dev, struct ggm
         /* .buffer_from_host_ptr  = */ true,
         /* .events                = */ false,
         /* .mmap_support          = */ true,
+        /* .fast_async_host_input = */ false,
     };
 }
 
@@ -464,6 +466,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     }
 
     switch (op->op) {
+        case GGML_OP_FLASH_ATTN_EXT:
+            return !ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op);
         case GGML_OP_CPY:
         case GGML_OP_SET_ROWS:
             return
@@ -474,6 +478,32 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 op->type != GGML_TYPE_IQ2_S   &&
                 op->type != GGML_TYPE_IQ1_S   &&
                 op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
+        case GGML_OP_QSA_POOL_UPDATE:
+            return op->src[0] != nullptr && op->src[5] != nullptr &&
+                   (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_Q8_0) &&
+                   (op->src[5]->type == GGML_TYPE_F16 || op->src[5]->type == GGML_TYPE_Q8_0);
+        case GGML_OP_TOP_K_ROWS_PACKED:
+            return op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
+                   (op->src[1] == nullptr || op->src[1]->type == GGML_TYPE_F32) &&
+                   (op->src[2] == nullptr || op->src[2]->type == GGML_TYPE_I32) &&
+                   (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_I32);
+        case GGML_OP_QWEN4_ATTN_GATE_MUL:
+            return op->src[0] != nullptr && op->src[1] != nullptr &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op);
+        case GGML_OP_QWEN4_MTP_COMB:
+            return op->src[0] != nullptr && op->src[1] != nullptr &&
+                   op->src[2] != nullptr && op->src[3] != nullptr &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   (op->src[2]->type == GGML_TYPE_F32 || op->src[2]->type == GGML_TYPE_F16 || op->src[2]->type == GGML_TYPE_BF16) &&
+                   (op->src[3]->type == GGML_TYPE_F32 || op->src[3]->type == GGML_TYPE_F16 || op->src[3]->type == GGML_TYPE_BF16) &&
+                   (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_F32);
+        case GGML_OP_DFLASH2_CONV:
+            return op->src[0] != nullptr && op->src[1] != nullptr && op->src[2] != nullptr &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
+                   ggml_is_contiguous(op->src[2]) && ggml_is_contiguous(op);
         case GGML_OP_MUL_MAT:
             if (ggml_is_aif25_v3(src0->type)) {
                 const int span = ggml_aif25_v3_span(src0->type);
@@ -489,21 +519,23 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             if (ggml_ait_rate(src0->type) != 0) {
                 return false;   // AI+ tile layout: CUDA only
             }
-            if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI65NL) {
+            if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI8H || src0->type == GGML_TYPE_AI65NL) {
                 // reference path only (unit slab dequantize + f32 dot): 2-D weights, f32 activations
-                return src1->type == GGML_TYPE_F32 && src0->ne[2] == 1 && src0->ne[3] == 1 &&
+                return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                       src0->ne[2] == 1 && src0->ne[3] == 1 &&
                        src0->ne[0] % 128 == 0 && src0->ne[1] % 16 == 0 &&
                        (ggml_ai4v2_rate(src0->type) == 0 || src0->ne[0] % (128*ggml_ai4v2_chunks(src0->type)) == 0);
             }
             if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
-                src0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) {
-                return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16;
+                src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) {
+                // the hinted matmul is an FWHT of src1 for every src0 type, which reads F32 or F16 only;
+                // with use_ref it takes the general path instead, so src1 has to pass the check below too
+                return false;
             }
-            // F16 or BF16 in src1 is widened into the F32 work buffer
-            return src1->type == GGML_TYPE_F32 ||
+            // F16 in src1 is widened into the F32 work buffer, BF16 is widened or converted to vec_dot_type
+            return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type ||
-                   ((src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16) &&
-                    ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
+                   (src1->type == GGML_TYPE_F16 && ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
         case GGML_OP_MUL_MAT_ID:
             if (ggml_is_aif25_v3(src0->type)) {
                 const int span = ggml_aif25_v3_span(src0->type);
@@ -524,13 +556,15 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 // opt-in EXL3 expert matmul (GGML_CPU_EXL3=1)
                 return ggml_cpu_exl3_enabled() && ggml_cpu_exl3_supported(op);
             }
-            if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI65NL) {
+            if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI8H || src0->type == GGML_TYPE_AI65NL) {
                 // unit slab reference path: 3-D expert stack, f32 activations
-                return src1->type == GGML_TYPE_F32 && src0->ne[3] == 1 &&
+                return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && src0->ne[3] == 1 &&
                        src0->ne[0] % 128 == 0 && src0->ne[1] % 16 == 0 &&
                        (ggml_ai4v2_rate(src0->type) == 0 || src0->ne[0] % (128*ggml_ai4v2_chunks(src0->type)) == 0);
             }
-            return true;
+            // src1 is converted to vec_dot_type from F32 or BF16 only
+            return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
+                   src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
         case GGML_OP_SOFT_MAX_BACK: {
             if (op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32) {
                 return false;
@@ -555,6 +589,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_SSM_SCAN:
             return ggml_get_op_params_i32(op, 0) == 1 || op->src[3]->ne[0] == 1;
+        case GGML_OP_SSM_CONV:
+            return ggml_ssm_conv_tree_parent_valid(op);
+        case GGML_OP_GATED_DELTA_NET:
+            return ggml_gated_delta_net_tree_parent_valid(op);
         default:
             return true;
     }
@@ -760,6 +798,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_threadpool_free") == 0) {
         return (void *)ggml_threadpool_free;
+    }
+    if (strcmp(name, "ggml_threadpool_pause") == 0) {
+        return (void *)ggml_threadpool_pause;
     }
     if (strcmp(name, "ggml_backend_cpu_set_threadpool") == 0) {
         return (void *)ggml_backend_cpu_set_threadpool;

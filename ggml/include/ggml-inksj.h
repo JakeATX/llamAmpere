@@ -13,6 +13,7 @@
 // Header-only so that ggml.h stays untouched.
 
 #include "ggml.h"
+#include "ggml-fa-mask.h" // GGML_FA_MASK_ARBITRARY_BIT (bit 30 of the same slot)
 
 #define GGML_INKSJ_PARAM 15
 #define GGML_INKSJ_MAGIC 0x494b53
@@ -39,3 +40,25 @@ static inline int ggml_inksj_half(int h, int r) {
 #define GGML_INKSJ_FAR_END_SHIFT 8
 
 
+
+// INKKV candidate A (LLAMA_INKKV_KUNROT, opt-in): the cache holds K in the un-rotated basis (V stays rotated). A fused-
+// rotation SJ-KVaRN node (op_params[GGML_SJKVARN_ROT_PARAM] == 256) flagged here takes Q un-rotated and keeps it so (no
+// Q rotation anywhere: Q.K needs both in one basis), and still un-rotates its output (V basis). Its own bit of
+// op_params[13] (no FA slot is free): bit 29. The INKPREFILL D128 marker (ggml-inksjd128.h, magic 0x494b44) owns bits
+// 0..23 and TREE1SEQ (ggml-fa-mask.h) bit 30, so a node may carry KUNROT and D128 together (the D128 path then skips
+// its K un-rotate). Set only on one-stream nodes (the interleaved multi-stream count uses the whole slot: the setter
+// asserts the rest of the slot is clear). Backends that do not read the flag would rotate Q against an un-rotated K:
+// the CUDA SJ paths read it.
+#define GGML_INKSJ_KUNROT_PARAM 13
+#define GGML_INKSJ_KUNROT_BIT   0x20000000
+
+static inline bool ggml_flash_attn_ext_is_sj_kunrot(const struct ggml_tensor * a) {
+    // (interleaved multi-stream nodes hold per-stream counts in the slot: never KUNROT, the setters assert so)
+    return a->op == GGML_OP_FLASH_ATTN_EXT && a->src[6] != NULL && !(a->src[0]->ne[3] > 1 && a->src[8] == NULL) &&
+        (a->op_params[GGML_INKSJ_KUNROT_PARAM] & GGML_INKSJ_KUNROT_BIT) != 0;
+}
+
+static inline void ggml_flash_attn_ext_set_sj_kunrot(struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[6] != NULL && (a->op_params[GGML_INKSJ_KUNROT_PARAM] & ~GGML_FA_MASK_ARBITRARY_BIT) == 0);
+    a->op_params[GGML_INKSJ_KUNROT_PARAM] |= GGML_INKSJ_KUNROT_BIT;
+}

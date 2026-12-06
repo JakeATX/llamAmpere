@@ -18,25 +18,32 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 struct llama_moe_og {
-    // serve(rec, copies): runs on the worker under mu. It plans the lookup and appends the copies of the missing experts.
-    // Returns 1 if it changed the slot maps, else 0.
-    using serve_fn    = std::function<int(const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies)>;
+    // serve(rec, copies, upd): runs on the worker under mu. It plans the lookup and appends the copies of the missing
+    // experts plus incremental (table_index, new_slot) updates. Returns 1 if it changed the slot maps, else 0.
+    using serve_fn    = std::function<int(const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
+                                          std::vector<std::pair<int32_t, int32_t>> & upd)>;
     // snapshot(table): the current slot maps, [n_rows][n_expert], under mu
     using snapshot_fn = std::function<void(int32_t * table)>;
 
-    // LLAMA_MOE_ONEGRAPH=1 (read once); =2 is a diagnostic: the host experts are page-locked as for 1, but the
-    // lookups stay on the regular path (separates the gain of the page-locked uploads from the GPU-side lookups)
-    static bool requested();
-    static int  mode();
+    // LLAMA_MOE_ONEGRAPH=1; =2 is a diagnostic: the host experts are page-locked as for 1, but the lookups stay on
+    // the regular path (separates the gain of the page-locked uploads from the GPU-side lookups). default_on applies
+    // when the env var is unset or empty.
+    static bool requested(bool default_on = false);
+    static int  mode(bool default_on = false);
+    static bool is_explicit();
 
     // nullptr-safe factory: returns nullptr (and logs why) if the device cannot run it
     // pins: the host expert ranges the GPU copies from (page-locked read-only and mapped here)
     static llama_moe_og * create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
-                                 const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot);
+                                 const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot,
+                                 int mode_val = llama_moe_og::mode());
     ~llama_moe_og();
+
+    int active_mode() const { return mode_val; }
 
     // the lookup node of layer visit `layer` (map row `row`) for ids [n_ids]
     ggml_tensor * slots(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
@@ -66,14 +73,35 @@ private:
     ggml_tensor * map  = nullptr; // I32 [n_expert, n_rows]
     ggml_tensor * ctrl = nullptr; // ggml-moe-onegraph.h ctrl words
     ggml_moe_og_ring * ring = nullptr;
-    int32_t n_expert = 0, n_rows = 0;
+    int32_t n_expert = 0, n_rows = 0, mode_val = 0;
     int32_t timeout_ms = 10000;
     serve_fn    serve;
     snapshot_fn snapshot;
+    struct fail_diag {
+        uint64_t seq = 0;
+        int32_t  layer = -1;
+        int32_t  row = -1;
+        int32_t  n_slots = 0;
+        int32_t  n_ids = 0;
+        int32_t  n_used = 0;
+        int32_t  need = 0;
+        int32_t  changed = 0;
+        int32_t  reason = 0;
+        size_t   n_copies = 0;
+        size_t   n_raw_upd = 0;
+        size_t   n_upd = 0;
+        int32_t  bad_k = -1;
+        int32_t  bad_v = 0;
+        size_t   snap_diffs = 0;
+        int32_t  ids[GGML_MOE_OG_MAX_IDS] = {};
+        int32_t  table_slots[GGML_MOE_OG_MAX_IDS] = {};
+        int32_t  snap_slots[GGML_MOE_OG_MAX_IDS] = {};
+    };
     std::vector<int32_t> table;       // the device table as the GPU has it (after the answered changes)
-    std::vector<int32_t> table_new;
+    std::vector<int32_t> check_table;
     std::vector<ggml_moe_og_copy> copies;
-    std::vector<std::pair<int32_t, int32_t>> upd;
+    std::vector<std::pair<int32_t, int32_t>> raw_upd, upd;
+    fail_diag diag;
     std::atomic<bool> dirty{true};
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> processed{0};

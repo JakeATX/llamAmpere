@@ -95,6 +95,11 @@ struct llama_lsa_config {
                                     // FA also writes its row log-sum-exp, block means come from a per-layer cache refreshed
                                     // for the blocks each ubatch writes (full rebuild when the index cache is invalid)
     double      comp_bias = 0.0;    // LLAMA_LSA_COMP_BIAS: added to the stand-in logits
+    bool        comp_drop = false;  // LLAMA_LSA_COMP_DROP=1 (probe, COMP=1 only): stand-in key/value = mean over the block's
+                                    // DROPPED cells only (today: mean over all B cells, kept ones included); the probe builds f32
+                                    // [D*H_kv, T, n_blocks] tensors (T <= comp_max_t rows), not free
+    bool        comp_var  = false;  // LLAMA_LSA_COMP_VAR=1 (probe, COMP=1 only): stand-in logit += 0.5*scale^2*sum_d q_d^2*var_d
+                                    // (diagonal K variance of the same cell set: log E[exp] of a Gaussian); +1 K-sized plane
     int64_t     comp_max_t = 64;    // LLAMA_LSA_COMP_MAX_T: wider ubatches skip the compensation
     bool        comp_lb   = false;  // LLAMA_LSA_COMP_LB=1 (opt-in, A5): fast compensation also on the 3/2 and 3/3 trellis
                                     // SJ-KVaRN bodies (the low-bit tile kernel writes the LSE in its uniform fixup)
@@ -134,6 +139,9 @@ struct llama_lsa_config {
     bool        refine_sh = false;  // LLAMA_LSA_REFINE_SH=1 (REFINE + FUSED_SEL + SHARED, T > 1): both refine stages pick once
                                     // per ubatch (select op shared mode), so the unit pick can go to the SJ-KVaRN block list
     double      refine_mult = 2.0;  // LLAMA_LSA_REFINE_MULT: candidate blocks = mult x keep/B (>= 1)
+    double      r2_mult   = 0.0;    // LLAMA_LSA_R2_MULT=M (>= 1): two-stage shortlist rerank multiplier (M * keep)
+    bool        r2_fused  = false;  // LLAMA_LSA_R2_FUSED=1 (opt-in, 1 user): fuse shortlist exact-K attention mass (GGML_OP_LSA_R2_MASS)
+    bool        r2_sj     = false;  // LLAMA_LSA_R2_SJ=1 (opt-in, needs LLAMA_LSA_R2_FUSED=1): SJ-KVaRN 4/4 K-only scorer for R2 mass
     std::string dump;               // LLAMA_LSA_DUMP=<prefix>: probe only, plain K/V: the first decode graph (T <= 8,
                                     // n_kv >= LLAMA_LSA_DUMP_MIN_KV) of each LSA layer writes q, K, V, index/exact score,
                                     // mask and positions as f32 files <prefix>.L<il>.<name>.f32; attention stays dense
@@ -179,6 +187,17 @@ struct llama_lsa_config {
     // LSA side caches (index, block means, staging ring, pick, owner) per stream and builds the LSA mask per stream, so
     // every slot runs LSA at once. Off: one set, one owner (unchanged). Refused with LLAMA_LSA_PACKED, _J3 and _GATHER.
     bool        multi     = false;
+    // LLAMA_LSA_MULTI_BATCH=1 (opt-in, needs LLAMA_LSA_MULTI=1): the part of the per-stream chain that only reads the
+    // ubatch's own rows runs once for all streams: the index keys rms_norm(Wk^T k) and the index query Wq^T sum_g(q)
+    // are one node each over every row, and each stream takes its columns. Same math per row; the matmul sees more
+    // columns at once, so the last bits may differ from the per-stream nodes. Off: one chain per stream (unchanged).
+    bool        multi_batch = false;
+    // LLAMA_LSA_MULTI_REUSE=1|2 (opt-in, needs LLAMA_LSA_MULTI=1): a graph built under LLAMA_LSA_MULTI may be kept for
+    // the next ubatch (default: rebuilt every ubatch) when each stream chunk is still the same sequence, no chunk starts
+    // at position 0, every stream's attended length is unchanged, its caches are settled (nothing to commit) and no LSA
+    // cache changed since the build (llama_lsa_graph_gen). 1 = under the settings LLAMA_LSA_GRAPH_REUSE accepts (no
+    // resident slots); 2 = also with resident slots (LLAMA_LSA_RESIDENT / _MIB; never J3). See llama_lsa_multi_reuse_on.
+    int         multi_reuse = 0;
     // LLAMA_LSA_RESIDENT_FIRST=N (opt-in, MULTI4LSA W4): with LLAMA_LSA_RESIDENT the first N mapped LSA layers keep their
     // whole body on the card (no slots, no fetch), independent of J3; 0 = off (J3 keeps its own _J3_FIRST rule)
     int         resident_first = 0;
@@ -239,6 +258,9 @@ struct llama_lsa_config {
 // parsed once from the environment
 const llama_lsa_config & llama_lsa_cfg();
 
+// Config-level guard for LLAMA_LSA_R2_FUSED: nullptr if active, else reason string for the one-shot inactive log line.
+const char * llama_lsa_r2_inactive_reason(const llama_lsa_config & c, int n_seq_max, bool one_seq);
+
 // Build the logging probe's coarse gate and fine pick with the same cell-to-unit map.
 ggml_tensor * llama_lsa_build_recall_pick(ggml_context * ctx, ggml_tensor * scores, ggml_tensor * mask,
         ggml_tensor * cell_pos, ggml_tensor * q_pos, int block, int refine, float tau,
@@ -247,6 +269,16 @@ ggml_tensor * llama_lsa_build_recall_pick(ggml_context * ctx, ggml_tensor * scor
 // LLAMA_LSA_GRAPH_REUSE=1 and no setting whose graph depends on more than (n_tokens, n_kv, settled caches): pick reuse,
 // min_pos, dumps/score logs and the resident paths keep rebuilding per ubatch
 bool llama_lsa_graph_reuse_on();
+// LLAMA_LSA_MULTI_REUSE and a configuration it serves (the rules of llama_lsa_graph_reuse_on; level 2 lifts the
+// resident-slot rule); LLAMA_LSA_GRAPH_REUSE itself is not needed
+bool llama_lsa_multi_reuse_on();
+// gate count of LLAMA_LSA_MULTI_REUSE (this thread). 1: an attention input of the graph being checked accepts the kept
+// graph. 2 / 0: llama_context kept / rebuilt that graph; a kept graph with an accepting input is counted and logged at
+// powers of two ("LSA multi-stream graph reuse: N graphs reused"). No-op unless llama_lsa_multi_reuse_on().
+void llama_lsa_multi_reuse_note(int what);
+// rows [o, o + n) of a ubatch are one sequence each, all of the stream strm, and the first is not position 0
+bool llama_lsa_chunk_is_stream(const int32_t * pos, const int32_t * n_seq_id, int32_t * const * seq_id, uint32_t o, uint32_t n,
+        int32_t strm);
 // bumped whenever a built LSA graph may have gone stale: a cache entry was created, invalidated, forgotten or restored
 uint64_t llama_lsa_graph_gen();
 
@@ -266,6 +298,11 @@ int64_t llama_lsa_measured_compute(const void * dev);
 // (or, for mode=oracle, if the layer is not listed in the map), and logs once if the file cannot be read.
 // the layer is LSA-enabled and the map has its index rows (host check, no device copy)
 bool llama_lsa_map_has_layer(int il);
+// fork (LOOPSC): a KV slot that repeats another layer (qwen35 looped core, T > 1) reads that layer's map rows;
+// phys < 0 removes the alias. Set at model load, before any context is built; every qwen35 load clears the table first
+// (one alias table per process: two qwen35 files with different loop settings in one process are not supported).
+void llama_lsa_set_layer_alias(int slot, int phys);
+void llama_lsa_clear_layer_alias();
 bool llama_lsa_get_map(int il, ggml_backend_buffer_type_t buft, ggml_tensor ** wq, ggml_tensor ** wk);
 
 // M1a index-key side cache (LLAMA_LSA_IDX_CACHE=1): one F16 (q8_0 with LLAMA_LSA_IDX_Q8) [d_idx, kv_size, n_head]

@@ -2,10 +2,12 @@
 // asserts must stay live in Release builds: undefine NDEBUG before <cassert>
 #undef NDEBUG
 
+#include "common.h"
 #include "speculative-copy.h"
 
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 
 typedef std::vector<llama_token> toks;
@@ -351,6 +353,106 @@ static void test_copy_default_off(void) {
     assert(common_speculative_copy_params::resolve_tail(-1, true, "8bad") == 0);
 }
 
+static void test_copy_first_bigram_index(void) {
+    std::mt19937 rng(4242);
+    for (const bool src_all : {false, true}) {
+        for (const int32_t first_min : {2, 3, 5, 8}) {
+            for (const int32_t scan_max : {0, 25}) {
+                common_speculative_copy_params cp;
+                cp.first         = 6;
+                cp.first_min     = first_min;
+                cp.first_src_all = src_all;
+                cp.scan_max      = scan_max;
+
+                common_speculative_copy_first_index idx;
+                toks h;
+                const int32_t n_src = 40;
+                for (int step = 0; step < 300; ++step) {
+                    if (step == 0) {
+                        h.resize(n_src);
+                        for (auto & t : h) { t = (llama_token) (rng() % 5); }
+                    } else if (step == 150) {
+                        // simulate context shift (history shrinks)
+                        h.erase(h.begin(), h.begin() + 30);
+                    } else if (step == 200 && h.size() > 10) {
+                        // simulate in-place prefix mutation without shrinking
+                        h[0] ^= 7;
+                    } else {
+                        h.push_back((llama_token) (rng() % 5));
+                        if (step % 17 == 0 && h.size() > 20) {
+                            // plant a repeat from either prompt or reply
+                            const size_t pos = rng() % (h.size() - 10);
+                            for (int k = 0; k < first_min; ++k) {
+                                h.push_back(h[pos + k]);
+                            }
+                        }
+                    }
+                    const llama_token id_last = (llama_token) (rng() % 5);
+                    const auto got = common_speculative_copy_first_propose(
+                            cp, h.data(), (int32_t) h.size(), id_last, 4, n_src, &idx);
+                    const auto ref = common_speculative_copy_first_propose(
+                            cp, h.data(), (int32_t) h.size(), id_last, 4, n_src, nullptr);
+                    assert(got == ref);
+                }
+            }
+        }
+    }
+}
+
+static void set_env_portable(const char * k, const char * v) {
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    if (v) {
+        setenv(k, v, 1);
+    } else {
+        unsetenv(k);
+    }
+#endif
+}
+
+static void test_copy_first_decouple() {
+    common_params_speculative sp;
+    sp.types       = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE };
+    sp.draft.n_max = 3;
+    sp.copy_first  = 4;
+    sp.copy_snap   = true;
+
+    // Default (unset / 0): copy_snap keeps n_rs_seq at MTP draft.n_max (3)
+    set_env_portable("LLAMA_SPEC_COPY_FIRST_DECOUPLE", nullptr);
+    assert(sp.need_n_rs_seq() == 3);
+    set_env_portable("LLAMA_SPEC_COPY_FIRST_DECOUPLE", "0");
+    assert(sp.need_n_rs_seq() == 3);
+
+    // Opt-in (=1): raises n_rs_seq to copy_first (4) while leaving MTP draft.n_max untouched (3)
+    set_env_portable("LLAMA_SPEC_COPY_FIRST_DECOUPLE", "1");
+    assert(sp.need_n_rs_seq() == 4);
+    assert(sp.draft.n_max == 3);
+
+    // Safety cap: large copy_first is capped at 4 under =1 (VRAM-safe default), or explicit N in 2..8
+    sp.copy_first = 32;
+    assert(sp.need_n_rs_seq() == 4);
+    set_env_portable("LLAMA_SPEC_COPY_FIRST_DECOUPLE", "5");
+    assert(sp.need_n_rs_seq() == 5);
+    set_env_portable("LLAMA_SPEC_COPY_FIRST_DECOUPLE", "99");
+    assert(sp.need_n_rs_seq() == 8);
+
+    // Invalid / non-numeric / overflow env values fall back cleanly to off (3)
+    set_env_portable("LLAMA_SPEC_COPY_FIRST_DECOUPLE", "abc");
+    assert(sp.need_n_rs_seq() == 3);
+    set_env_portable("LLAMA_SPEC_COPY_FIRST_DECOUPLE", "-4");
+    assert(sp.need_n_rs_seq() == 3);
+    set_env_portable("LLAMA_SPEC_COPY_FIRST_DECOUPLE", "9999999999999999999999999");
+    assert(sp.need_n_rs_seq() == 3);
+
+    // No-op when copy_first <= draft.n_max
+    sp.copy_first = 2;
+    set_env_portable("LLAMA_SPEC_COPY_FIRST_DECOUPLE", "1");
+    assert(sp.need_n_rs_seq() == 3);
+
+    set_env_portable("LLAMA_SPEC_COPY_FIRST_DECOUPLE", nullptr);
+}
+
 int main(void) {
     test_copy_default_off();
     test_keep_base_rule();
@@ -361,6 +463,8 @@ int main(void) {
     test_trigger();
     test_cooldown();
     test_rollback_depth();
+    test_copy_first_bigram_index();
+    test_copy_first_decouple();
     printf("test-speculative-copy: all tests OK\n");
     return 0;
 }

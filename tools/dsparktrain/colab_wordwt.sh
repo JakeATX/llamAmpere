@@ -66,7 +66,7 @@ stage() {
     pip -q install "nvidia-cuda-runtime-cu12==12.4.*" "nvidia-cublas-cu12==12.4.*" 2>&1 | tail -1
     P=$(python3 -c "import nvidia, os; print(os.path.dirname(nvidia.__path__[0]))")/nvidia
     for x in $P/cuda_runtime/lib/libcudart.so.12 $P/cublas/lib/libcublas.so.12 $P/cublas/lib/libcublasLt.so.12 /usr/lib64-nvidia/libcuda.so* /usr/lib64-nvidia/libnvidia-ptxjitcompiler.so* /usr/lib64-nvidia/libnvidia-ml.so*; do ln -sf $x /root/dst/bin/; done
-    /root/dst/bin/llama-dspark-dump --version 2>&1 | grep -m1 version
+    /root/dst/bin/llama-server --version 2>&1 | grep -m1 version && [ -x /root/dst/bin/llama-dspark-dump ]
     python3 -c "import torch, numpy, yaml; assert torch.cuda.is_available(); print(\"PY_OK\", torch.__version__, torch.cuda.get_device_name(0))"' > $J/setup.log 2>&1
   local src=$?; tail -3 $J/setup.log | tee -a $J/drive.log
   [ $src = 0 ] && grep -q PY_OK $J/setup.log || { log 'BOX_SETUP_FAIL (before the NQ upload)'; return 1; }
@@ -93,12 +93,12 @@ stage() {
 }
 
 run() {   # selrep/lgen/lseq are staged; the rest runs detached on the box
-  BX "cd /root/dst && env $ENVRUN CL=8 nohup bash wt/tools/dsparktrain/run_long.sh check dumpsel dump base train rep export > /root/dst/long.out 2>&1 &" && log "RUN started: $ENVRUN"
+  BX "cd /root/dst || exit 1; nohup env $ENVRUN CL=8 bash wt/tools/dsparktrain/run_long.sh check dumpsel dump base train rep export </dev/null > /root/dst/long.out 2>&1 & echo \$! > /root/dst/run.pid" && log "RUN started: $ENVRUN"
 }
 
 watch() {   # every 5 min: phase + last eval; stop the session at the end or at CAP_H
   while :; do
-    s=$(BX "tail -1 /root/dst/run.log; pgrep -f run_long.sh >/dev/null || echo RUNNER_GONE; grep -c '\"eval\"' /root/dst/run/log.jsonl 2>/dev/null; grep '\"eval\"' /root/dst/run/log.jsonl 2>/dev/null | tail -1 | cut -c1-200" 2>&1)
+    s=$(BX "tail -1 /root/dst/run.log 2>/dev/null; p=\$(cat /root/dst/run.pid 2>/dev/null); [ -n \"\$p\" ] && kill -0 \"\$p\" 2>/dev/null || echo RUNNER_GONE; grep -c '\"eval\"' /root/dst/run/log.jsonl 2>/dev/null; grep '\"eval\"' /root/dst/run/log.jsonl 2>/dev/null | tail -1 | cut -c1-200" 2>&1)
     log "WATCH $(echo "$s" | tr '\n' ' ' | cut -c1-400)"
     echo "$s" | grep -qE 'ALL_DONE|FAILED|NO_GAIN|NO_IMPROVEMENT|RUNNER_GONE' && { log "WATCH end: $(echo "$s" | head -1)"; return 0; }
     (( $(date -u +%s) - $(cat $J/session_start) > CAP_H * 3600 )) && { log "CAP ${CAP_H} h reached"; return 0; }

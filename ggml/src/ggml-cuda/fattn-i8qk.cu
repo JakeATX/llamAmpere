@@ -29,17 +29,11 @@ static bool i8qk_mask_is_read_only(const ggml_cgraph * graph, const ggml_tensor 
     // Internal expanded/view descriptors can live on the stack and reuse pool
     // storage for different masks. Only cache the graph's actual mask tensor.
     bool graph_mask = false;
-    for (int i = 0; i < graph->n_nodes; ++i) {
-        const ggml_tensor * node = graph->nodes[i];
-        graph_mask |= node->op == GGML_OP_FLASH_ATTN_EXT && node->src[3] == mask;
-    }
-    if (!graph_mask) {
-        return false;
-    }
     const uintptr_t begin = (uintptr_t) mask->data;
     const size_t bytes = ggml_nbytes(mask);
     for (int i = 0; i < graph->n_nodes; ++i) {
         const ggml_tensor * node = graph->nodes[i];
+        graph_mask |= node->op == GGML_OP_FLASH_ATTN_EXT && node->src[3] == mask;
         if (node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
                 node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE || node->data == nullptr) {
             continue;
@@ -49,7 +43,7 @@ static bool i8qk_mask_is_read_only(const ggml_cgraph * graph, const ggml_tensor 
             return false;
         }
     }
-    return true;
+    return graph_mask;
 }
 
 bool ggml_cuda_fattn_i8qk_enabled() {
@@ -62,16 +56,43 @@ bool ggml_cuda_fattn_i8qk_enabled() {
 
 bool ggml_cuda_fattn_i8qk_f16_enabled() {
     static const bool v = [] {
+        // [I8SJ] unset = follow GGML_CUDA_FA_I8QK_SJ (opt-in, default off), explicit value wins.
         const char * e = getenv("GGML_CUDA_FA_I8QK_F16");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
+        if (e == nullptr) {
+            return ggml_cuda_fattn_i8qk_sj_enabled();
+        }
+        return e[0] == '1' && e[1] == '\0';
     }();
+    return v;
+}
+
+// [I8SJ] GGML_CUDA_FA_I8QK_SJ=1: the int8 Q.K route inside the SJ-KVaRN prefill only (its expanded f16 K/V scratch: the
+// expand-once and head-grouped call sites, and the Inkling D128 inksj route), with the EXT features (LSE / sinks / per-seq mask) it needs there.
+// Opt-in, DEFAULT OFF: unset or 0 = off (nothing sets it; the preserved tree set it at Inkling model load, this port
+// does not). GGML_CUDA_FA_I8QK=0 turns every i8qk route off. The generic switches GGML_CUDA_FA_I8QK_F16 /
+// GGML_CUDA_FA_I8QK_EXT follow SJ when unset (so SJ=1 gives the F16+EXT set, process-wide, which also covers a file
+// drafter); with SJ unset they stay 0 as before. An explicit 0/1 on either still wins.
+bool ggml_cuda_fattn_i8qk_sj_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_CUDA_FA_I8QK_SJ");
+        return ggml_cuda_fattn_i8qk_enabled() && e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    // [ENGAGEPATH] the first call can come from a fit probe, whose log guard mutes INFO: say it once per log epoch
+    static std::atomic<int> logged{-1};
+    if (v && ggml_log_once(logged)) {
+        GGML_LOG_INFO("%s: [I8SJ] GGML_CUDA_FA_I8QK_SJ=1: int8 Q.K in the SJ-KVaRN prefill (F16/EXT follow it when unset)\n", __func__);
+    }
     return v;
 }
 
 bool ggml_cuda_fattn_i8qk_ext_enabled() {
     static const bool v = [] {
+        // [I8SJ] unset = follow GGML_CUDA_FA_I8QK_SJ (opt-in, default off), explicit value wins.
         const char * e = getenv("GGML_CUDA_FA_I8QK_EXT");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
+        if (e == nullptr) {
+            return ggml_cuda_fattn_i8qk_sj_enabled();
+        }
+        return e[0] == '1' && e[1] == '\0';
     }();
     return v;
 }
@@ -209,7 +230,7 @@ static bool i8qk_applies_impl(int cc, const ggml_tensor * dst, const bool f16_kv
         return false;
     }
     const bool f16_ok = f16_kv || ggml_cuda_fattn_i8qk_f16_enabled();
-    const bool ext    = ggml_cuda_fattn_i8qk_ext_enabled();
+    const bool ext    = ggml_cuda_fattn_i8qk_ext_enabled() || (f16_kv && ggml_cuda_fattn_i8qk_sj_enabled());
 
     const ggml_tensor * Q     = dst->src[0];
     const ggml_tensor * K     = dst->src[1];
@@ -281,10 +302,11 @@ static bool i8qk_applies_impl(int cc, const ggml_tensor * dst, const bool f16_kv
         return false;
     }
     if (mask != nullptr) {
+        const size_t mask_align = (mask->type == GGML_TYPE_I32 || (!ggml_cuda_fattn_i8qk_f16_enabled() && !ext)) ? 4 : sizeof(half);
         if ((mask->type != GGML_TYPE_F16 && mask->type != GGML_TYPE_I32) ||
                 mask->nb[0] != (mask->type == GGML_TYPE_I32 ? sizeof(uint32_t) : sizeof(half)) ||
                 mask->ne[0]*(mask->type == GGML_TYPE_I32 ? 32 : 1) < K->ne[1] || mask->ne[1] < Q->ne[1] ||
-                mask->nb[1] % 4 != 0 || (uintptr_t) mask->data % 4 != 0) {
+                mask->nb[1] % mask_align != 0 || (uintptr_t) mask->data % mask_align != 0) {
             return false;
         }
         if (!ext) {
@@ -293,9 +315,9 @@ static bool i8qk_applies_impl(int cc, const ggml_tensor * dst, const bool f16_kv
             }
         } else {
             if (mask->ne[2] < 1 || mask->ne[2] > 65535 ||
-                    (mask->ne[2] > 1 && mask->nb[2] % 4 != 0) ||
+                    (mask->ne[2] > 1 && mask->nb[2] % mask_align != 0) ||
                     (mask->ne[3] != 1 && mask->ne[3] != Q->ne[3]) ||
-                    (mask->ne[3] > 1 && mask->nb[3] % 4 != 0)) {
+                    (mask->ne[3] > 1 && mask->nb[3] % mask_align != 0)) {
                 return false;
             }
         }
@@ -332,7 +354,7 @@ bool ggml_cuda_fattn_i8qk_sj_kvarn_wanted(int cc, const ggml_tensor * dst) {
     GGML_UNUSED(dst);
     return false;
 #else
-    const bool ext = ggml_cuda_fattn_i8qk_ext_enabled();
+    const bool ext = ggml_cuda_fattn_i8qk_ext_enabled() || ggml_cuda_fattn_i8qk_sj_enabled();
     const ggml_tensor * Q     = dst->src[0];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
@@ -680,26 +702,38 @@ static __global__ void i8qk_k_codebook(const char * __restrict__ K, const int64_
 }
 
 // A negative row stride tags packed words; positive strides retain the f16 reader.
+// Unbounded pair reader for the #210 PP kernel (fattn-i8qk-pp.cuh; its tiles never straddle n_kv). The cand8 form,
+// plus a scalar fallback for a 2-byte-aligned f16 row (the i8x review relaxed the mask alignment to sizeof(half)):
+// same values either way (cand9 build fix after 5d817da9d removed it).
 static __device__ __forceinline__ float2 i8qk_mask_pair(const half * mask, const int64_t stride, const int q, const int k) {
     if (stride < 0) {
         const uint32_t * row = (const uint32_t *) mask + int64_t(q)*(-stride);
         const uint32_t bits = row[k >> 5] >> (k & 31);
         return make_float2((bits & 1u) ? 0.0f : -INFINITY, (bits & 2u) ? 0.0f : -INFINITY);
     }
-    return __half22float2(*(const half2 *) (mask + int64_t(q)*stride + k));
+    const half * p = mask + int64_t(q)*stride + k;
+    if (((uintptr_t) p & 3) == 0) {
+        return __half22float2(*(const half2 *) p);
+    }
+    return make_float2(__half2float(p[0]), __half2float(p[1]));
 }
 
 static __device__ __forceinline__ float2 i8qk_mask_pair_safe(const half * mask, const int64_t stride, const int q, const int k,
                                                              const int n_kv) {
-    if (k + 1 < n_kv) {
-        return i8qk_mask_pair(mask, stride, q, k);
-    }
     if (stride < 0) {
         const uint32_t * row = (const uint32_t *) mask + int64_t(q)*(-stride);
         const uint32_t bits = row[k >> 5] >> (k & 31);
-        return make_float2((bits & 1u) ? 0.0f : -INFINITY, -INFINITY);
+        return make_float2((bits & 1u) ? 0.0f : -INFINITY,
+                           (k + 1 < n_kv && (bits & 2u)) ? 0.0f : -INFINITY);
     }
-    return make_float2(__half2float(mask[int64_t(q)*stride + k]), -INFINITY);
+    const half * p = mask + int64_t(q)*stride + k;
+    if (k + 1 < n_kv) {
+        if (((uintptr_t) p & 3) == 0) {
+            return __half22float2(*(const half2 *) p);
+        }
+        return make_float2(__half2float(p[0]), __half2float(p[1]));
+    }
+    return make_float2(__half2float(p[0]), -INFINITY);
 }
 
 // Per (mask plane, query tile, KV tile) mask class: 0 = every visible element -inf (skip), 1 = all 0 (no mask), 2 = mixed.
@@ -1306,6 +1340,7 @@ static void i8qk_launch_attn(const ggml_tensor * dst, const char * Qp, const int
 }
 
 #include "fattn-i8qk-pp.cuh" // [#210] GGML_CUDA_FA_I8QK_PP (default on, =0 off)
+#include "fattn-i8qk-i8v.cuh" // [I8V] opt-in variants (GGML_CUDA_FA_I8QK_VDEC, GGML_CUDA_FA_I8QK_PV8)
 
 template <int D>
 static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int first,
@@ -1357,11 +1392,8 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
     if (kblk < 0 || !kcb) {
         kmean.alloc((size_t) heads*nblk*D);
     }
-    // flag unset: allocate at the same point as before the cache existed (same pool order and footprint)
-    ggml_cuda_pool_alloc<uint8_t> flags(pool);
-    if (!ggml_cuda_fattn_i8qk_flagcache()) {
-        flags.alloc((size_t) mask_ne2*n_qtiles*n_ktiles);
-    }
+    // always allocated (flag on too): warmup and CUDA graph capture keep the same pool high-water mark
+    ggml_cuda_pool_alloc<uint8_t> flags(pool, (size_t) mask_ne2*n_qtiles*n_ktiles);
 
     if (kcb) {
         // codebook-direct int8 K straight from the cache codes (#152): mean pass + one quant pass, no f16 staging
@@ -1422,10 +1454,15 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
         CUDA_CHECK(cudaGetLastError());
     }
 
-    // 4. f16 V
+    // 4. f16 V ([#208] VDEC: a turbo4 V stays raw, the i8v kernel decodes it per tile)
     const char * Vp;
     int64_t v_nb1, v_nb2;
-    if (v_conv) {
+    const bool vdec = i8qk_vdec_applies<D>(V, first, ns, md.q2l, kbf);
+    if (vdec) {
+        Vp    = (const char *) V->data + (size_t) first*V->nb[2];
+        v_nb1 = V->nb[1];
+        v_nb2 = V->nb[2];
+    } else if (v_conv) {
         const size_t ts = ggml_type_size(V->type);
         const to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(V->type);
         GGML_ASSERT(to_fp16 != nullptr);
@@ -1441,10 +1478,36 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
         v_nb2 = V->nb[2];
     }
 
+    // [#211] 4b. PV8 (opt-in): smoothed int8 V, transposed per KV tile, from the f16 V above (pool VRAM, flag on only)
+    const bool pv8 = i8qk_pv8_applies(ns, md.q2l, kbf);
+    ggml_cuda_pool_alloc<float>  vmean_part(pool);
+    ggml_cuda_pool_alloc<float>  vmean(pool);
+    ggml_cuda_pool_alloc<float>  vsc(pool);
+    ggml_cuda_pool_alloc<int8_t> vq(pool);
+    if (pv8) {
+        static bool pv8_logged = false;
+        if (!pv8_logged) {
+            pv8_logged = true;
+            GGML_LOG_WARN("[PV8] ENGAGED: smoothed int8 V in the i8v flash-attention kernel (GGML_CUDA_FA_I8QK_PV8=1)\n");
+        }
+        vmean_part.alloc((size_t) nchunks*heads*D);
+        vmean.alloc((size_t) heads*D);
+        vsc.alloc((size_t) heads*n_ktiles*2*I8QK_BN);
+        vq.alloc((size_t) heads*n_kv_pad*D);
+        const int64_t s_tok  = v_nb1/(int64_t) sizeof(half);
+        const int64_t s_head = v_nb2/(int64_t) sizeof(half);
+        i8qk_k_mean_partial<D><<<dim3(nchunks, heads), D/2, 0, stream>>>((const half *) Vp, s_tok, s_head, n_kv, chunk,
+                                                                         vmean_part.ptr);
+        i8qk_k_mean_final<D><<<heads, D, 0, stream>>>(vmean_part.ptr, nchunks, n_kv, vmean.ptr);
+        i8qk_v_quant<D><<<dim3(n_ktiles, heads), i8qk_nthreads, 0, stream>>>((const half *) Vp, s_tok, s_head, vmean.ptr,
+                                                                             n_kv, n_ktiles, vq.ptr, vsc.ptr);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
     // 5. mask classes per (mask plane, query tile, KV tile); more than one mask plane (GGML_CUDA_FA_I8QK_EXT=1) or a
     // partial last KV tile bypasses the FLAGCACHE (its key holds neither)
     const size_t n_flags = (size_t) mask_ne2*n_qtiles*n_ktiles;
-    uint8_t * flags_ptr = nullptr;
+    uint8_t * flags_ptr = flags.ptr;
     if (mask != nullptr) {
         const int64_t mask_stride = mask->type == GGML_TYPE_I32 ? -int64_t(mask->nb[1]/sizeof(uint32_t)) : int64_t(mask->nb[1]/sizeof(half));
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
@@ -1454,37 +1517,47 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
             CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
         }
         auto & fc = ctx.i8qk_flags;
-        const bool use_cache = enabled && capture == cudaStreamCaptureStatusNone && n_flags <= 32*1024*1024 &&
-                i8qk_mask_is_read_only(ctx.i8qk_mask_graph, mask);
-        const bool hit = use_cache && fc.ptr && fc.epoch == ctx.graph_epoch && fc.mask == mask && fc.data == mask->data &&
-                fc.type == mask->type && fc.stride == mask_stride && fc.n_q == n_q &&
+        const bool can_cache = enabled && capture == cudaStreamCaptureStatusNone && n_flags <= 32*1024*1024;
+        // fc is filled only after the read-only check passed in this graph epoch, so a hit needs no graph scan
+        const bool hit = can_cache && fc.ptr && fc.dev == ctx.device && fc.epoch == ctx.graph_epoch && fc.mask == mask &&
+                fc.data == mask->data && fc.type == mask->type && fc.stride == mask_stride && fc.n_q == n_q &&
                 fc.n_qtiles == n_qtiles && fc.n_ktiles == n_ktiles;
         if (hit) {
             flags_ptr = (uint8_t *) fc.ptr;
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("%s: GGML_CUDA_FA_I8QK_FLAGCACHE=1 engaged (n_q=%d n_ktiles=%d)\n", __func__, n_q, n_ktiles);
+            }
         } else {
-            if (use_cache) {
-                if (fc.cap < n_flags) {
-                    if (fc.ptr) {
-                        CUDA_CHECK(cudaFree(fc.ptr));
+            if (can_cache && i8qk_mask_is_read_only(ctx.i8qk_mask_graph, mask)) {
+                if (!(fc.ptr && fc.dev == ctx.device && fc.cap >= n_flags)) {
+                    // grow by doubling; the outgrown buffer is retired (freed in release_scratch): no cudaFree mid-graph
+                    const size_t cap = std::min<size_t>(32*1024*1024, std::max<size_t>(GGML_PAD(n_flags, 4096),
+                                                                                    fc.dev == ctx.device ? 2*fc.cap : 0));
+                    char * next = nullptr;
+                    if (ggml_cuda_device_malloc((void **) &next, cap, ctx.device) == cudaSuccess) {
+                        if (fc.ptr) {
+                            ctx.i8qk_flags_retired.push_back({ fc.ptr, fc.cap, fc.dev });
+                        }
+                        fc = {};
+                        fc.ptr = next; fc.cap = cap; fc.dev = ctx.device;
+                    } else {
+                        (void) cudaGetLastError(); // no room: this call uses the pool buffer
                     }
-                    fc = {};
-                    fc.cap = GGML_PAD(n_flags, 4096);
-                    CUDA_CHECK(cudaMalloc(&fc.ptr, fc.cap));
-                    fc.dev = ctx.device;
                 }
-                fc.epoch = ctx.graph_epoch;
-                fc.mask = mask; fc.data = mask->data; fc.type = mask->type; fc.stride = mask_stride;
-                fc.n_q = n_q; fc.n_qtiles = n_qtiles; fc.n_ktiles = n_ktiles;
-                flags_ptr = (uint8_t *) fc.ptr;
-            } else {
-                flags_ptr = flags.ptr ? flags.ptr : flags.alloc(n_flags);
+                if (fc.ptr && fc.dev == ctx.device && fc.cap >= n_flags) {
+                    fc.epoch = ctx.graph_epoch;
+                    fc.mask = mask; fc.data = mask->data; fc.type = mask->type; fc.stride = mask_stride;
+                    fc.n_q = n_q; fc.n_qtiles = n_qtiles; fc.n_ktiles = n_ktiles;
+                    flags_ptr = (uint8_t *) fc.ptr;
+                }
             }
             i8qk_tile_flags<<<dim3(n_ktiles, n_qtiles, mask_ne2), 256, 0, stream>>>(
                 (const half *) mask->data, mask->nb[2], mask_stride, n_q, n_kv, flags_ptr);
             CUDA_CHECK(cudaGetLastError());
         }
     } else {
-        flags_ptr = flags.ptr ? flags.ptr : flags.alloc(n_flags);
         CUDA_CHECK(cudaMemsetAsync(flags_ptr, 1, n_flags, stream));
     }
 
@@ -1511,6 +1584,26 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
     // [#210] ping-pong kernel (default on, GGML_CUDA_FA_I8QK_PP=0 off); false = out of its scope or not built in
 #define I8QK_PP(PV16, NS) i8qk_pp_try_launch<D, PV16, NS>(dst, Qp, Kq, ksc.ptr, Vp, v_nb1, v_nb2, flags_ptr, n_qtiles, \
         n_ktiles, dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, kmean_attn, stream)
+    if (pv8) { // [#211] opt-in, in place of the PP / v2 kernels for this op (f32 O)
+        i8qk_i8v_launch<D, false, false, true>(dst, Qp, Kq, ksc.ptr, (const char *) vq.ptr, v_nb1, v_nb2, flags_ptr,
+            n_qtiles, n_ktiles, dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2,
+            kmean_attn, vsc.ptr, vmean.ptr, stream);
+        return;
+    }
+    if constexpr (D % (2*QK_TURBO4) == 0) {
+        if (vdec) { // [#208] opt-in, in place of the PP / v2 kernels for this op
+            if (md.pv16) {
+                i8qk_i8v_launch<D, true,  true, false>(dst, Qp, Kq, ksc.ptr, Vp, v_nb1, v_nb2, flags_ptr, n_qtiles, n_ktiles,
+                    dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, kmean_attn,
+                    nullptr, nullptr, stream);
+            } else {
+                i8qk_i8v_launch<D, false, true, false>(dst, Qp, Kq, ksc.ptr, Vp, v_nb1, v_nb2, flags_ptr, n_qtiles, n_ktiles,
+                    dstp, sinksp, lsep, lse_s_q, head0, heads, gqa, n_q, n_kv, n_kv_pad, scale_log2, kmean_attn,
+                    nullptr, nullptr, stream);
+            }
+            return;
+        }
+    }
     bool pp = false;
     if (ggml_cuda_fattn_i8qk_pp() && !md.q2l && !kbf) {
         pp = ns == 1 ? (md.pv16 ? I8QK_PP(true, 1)  : I8QK_PP(false, 1))

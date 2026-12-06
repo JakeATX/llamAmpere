@@ -9,6 +9,9 @@
 // The probe runs twice: equal bits -> "bits:<hash>"; unequal bits but the same top-32 order -> "rank:<hash>"
 // (a warning is logged: the model's forward is not bit-repeatable); unequal order -> a per-process key
 // (nothing written by another process is restored). Sequence 0 is cleared before and after.
+// Scope: one short prefill (< 1 ubatch, inside the SJ-KVaRN sink) at startup, before the MoE cache profile
+// loads. It does not see -ub, sealed-body KV codec, decode-only (MMVQ) or profile-dependent math; those must
+// stay in prompt_cache_key()'s explicit list. Skipped on embedding contexts and encoder models.
 
 #include <string>
 

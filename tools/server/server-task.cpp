@@ -9,6 +9,8 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "server-common.h"
+#include "server-prompt-cache-evict.h"
+#include "server-prefix-borrow.h"
 
 #include <sstream>
 #include <algorithm>
@@ -1839,12 +1841,22 @@ size_t server_prompt_cache::size() const {
                 sizeof(server_prompt_cache_state) + 2 * sizeof(void *)}) {
             res = server_prompt_ram_add(res, part);
         }
-        for (const auto & checkpoint : state.prompt.checkpoints) {
-            res = server_prompt_ram_add(res, server_prompt_checkpoint_ram(checkpoint));
-            res = server_prompt_ram_add(res, sizeof(checkpoint) + 2 * sizeof(void *));
-        }
+        res = server_prompt_ram_add(res, checkpoints_ram(state.prompt.checkpoints));
     }
 
+    return res;
+}
+
+size_t server_prompt_cache::checkpoints_ram(const std::list<common_prompt_checkpoint> & list) const {
+    size_t res = 0;
+    for (const auto & checkpoint : list) {
+        if (!fit_ram) {
+            res += checkpoint.size();
+            continue;
+        }
+        res = server_prompt_ram_add(res, server_prompt_checkpoint_ram(checkpoint));
+        res = server_prompt_ram_add(res, sizeof(checkpoint) + 2 * sizeof(void *));
+    }
     return res;
 }
 
@@ -1972,10 +1984,13 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         // make room before allocating the new vectors to avoid breaching the limit
         trim_spare(state_size_new);
         while (!states.empty() && size() + state_size_new > limit_size) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
+            int64_t pick_idx   = -1;
+            double  pick_score = 0.0;
+            auto it = pick_evict(&pick_idx, &pick_score, evict_protect_back_room);
+            SRV_WRN(" - making room for prompt cache entry, removing %s (size = %.3f MiB)\n",
+                    evict_label(pick_idx), it->size() / (1024.0 * 1024.0));
 
-            evict_front();
+            evict_entry(it, pick_idx, pick_score);
         }
     }
 
@@ -2032,7 +2047,15 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec) {
+bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec,
+        bool keep, llama_pos pos_end) {
+    // [RADIX-PFX] pos_end > 0: place only the cells below pos_end (0 = the plain restore)
+    // The drafter gets pos_end only when the target really stopped there: an SJ-KVaRN / recurrent target restores whole,
+    // and a drafter cut alone would leave the two contexts at different lengths (the caller then gives the share up).
+    const auto set_data = [&pos_end](llama_context * ctx, const std::vector<uint8_t> & data, int32_t seq) {
+        return pos_end > 0 ? llama_state_seq_set_data_upto(ctx, data.data(), data.size(), seq, 0, pos_end)
+                           : llama_state_seq_set_data_ext(ctx, data.data(), data.size(), seq, 0);
+    };
     if (!common_speculative_restore_state(spec, id_slot, state.data.spec)) {
         SRV_WRN("%s", "failed to restore speculative prompt state\n");
         return false;
@@ -2041,14 +2064,19 @@ bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_conte
         auto & data = state.data.main;
 
         const size_t size = data.size();
-        const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
+        const size_t n = set_data(ctx_tgt, data, id_slot);
         if (n != size) {
             SRV_ERR("failed to restore state with size %zu\n", size);
 
             return false;
         }
+        if (pos_end > 0 && llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id_slot) >= pos_end) {
+            pos_end = 0; // [RADIX-PFX] the target restored whole: restore the drafter whole too
+        }
 
-        recycle(data);
+        if (!keep) {
+            recycle(data);
+        }
     }
 
     {
@@ -2058,24 +2086,51 @@ bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_conte
             GGML_ASSERT(ctx_dft);
 
             const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
+            const size_t n = set_data(ctx_dft, data, id_slot);
             if (n != size) {
                 SRV_WRN("failed to restore state with size %zu\n", size);
 
                 return false;
             }
 
-            recycle(data);
+            if (!keep) {
+                recycle(data);
+            }
         }
     }
 
-    state.data.spec.clear();
+    if (!keep) {
+        state.data.spec.clear();
+    }
     return true;
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec, int32_t n_ctx_max) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec, int32_t n_ctx_max,
+        int64_t * t_kv_nonempty_us, int32_t * n_prompt_prev) {
     // --slot-ctx: an entry larger than the slot's cap would hold cells the slot does not own
     const auto too_big = [n_ctx_max](size_t n_tokens) { return n_ctx_max > 0 && n_tokens > (size_t) n_ctx_max; };
+
+    // 08:#9 entry admission (LLAMA_SERVER_ENTRY_ADMISSION=1): an entry whose state cannot all be restored is skipped
+    // before any mutation
+    size_t n_refused = 0;
+    const auto admitted = [&](const server_prompt_cache_state & state, const char * where) {
+        if (!admit) {
+            return true;
+        }
+        const pc_admit::reason r = admit(state.prompt, state.data.main.size(), state.data.drft.size(), !state.data.spec.empty(), id_slot, spec);
+        if (r == pc_admit::reason::ok) {
+            return true;
+        }
+        n_refused++;
+        n_admit_refused++;
+        SRV_INF(" - cache admission: refused %s entry with %d tokens: %s\n", where, state.prompt.n_tokens(), pc_admit::reason_str(r));
+        return false;
+    };
+    const auto admission_line = [&](const char * outcome) {
+        if (admit) {
+            SRV_INF(" - cache admission ENGAGED (entries): %zu refused this load (%zu total), %s\n", n_refused, n_admit_refused, outcome);
+        }
+    };
 
     int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
 
@@ -2087,9 +2142,14 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     auto it_best      = states.end();
     auto it_best_disk = disk.entries.end();
 
+    // [RADIX] LLAMA_CACHE_RADIX=1: the common prefix of every text-only RAM entry from one walk of the prefix index
+    const std::unordered_map<uint64_t, size_t> radix_hits = server_prefix_radix_enabled() ? radix_lcp(tokens_new)
+                                                                                           : std::unordered_map<uint64_t, size_t>();
+
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.begin(); it != states.end(); ++it) {
-        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+        const auto radix_hit = radix_hits.find(it->uid);
+        const int lcp_cur = radix_hit != radix_hits.end() ? (int) radix_hit->second : (int) it->prompt.tokens.get_common_prefix(tokens_new);
 
         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
@@ -2101,7 +2161,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             continue;
         }
 
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur && admitted(*it, "RAM")) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp_best    = lcp_cur;
@@ -2118,7 +2178,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         const float f_keep_cur = float(lcp_cur) / staging.prompt.tokens.size();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
 
-        if (f_keep_cur >= 0.25f && !too_big(staging.prompt.tokens.size()) && f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+        if (f_keep_cur >= 0.25f && !too_big(staging.prompt.tokens.size()) && f_keep_best < f_keep_cur && f_sim_best < f_sim_cur &&
+                admitted(staging, "staged")) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
 
@@ -2127,10 +2188,29 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
     }
 
+    // entry admission: a refused disk entry falls back to the best RAM / staged pick made before the disk scan
+    const auto  it_best_pre     = it_best;
+    const bool  use_staging_pre = use_staging;
+    const float f_keep_pre      = f_keep_best;
+    const float f_sim_pre       = f_sim_best;
+
     // the disk tier competes under the same rule; a RAM entry wins ties
     // disk entries are text-only, so with a projector loaded they can still be a prefix of a prompt with media
+    if (disk_enabled() && !admit_refused_disk.empty()) {
+        // forget refused files the disk tier no longer holds (FIFO-evicted or superseded)
+        std::unordered_set<std::string> live;
+        for (const auto & e : disk.entries) {
+            if (admit_refused_disk.count(e.file)) {
+                live.insert(e.file);
+            }
+        }
+        admit_refused_disk.swap(live);
+    }
     if (disk_enabled()) {
         for (auto it = disk.entries.begin(); it != disk.entries.end(); ++it) {
+            if (admit && admit_refused_disk.count(it->file)) {
+                continue; // refused before: not read again
+            }
             if (!it->match) {
                 continue; // another model or KV configuration
             }
@@ -2162,12 +2242,61 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
     }
 
+    // read a disk entry into a cache state (the file stays on disk: it is FIFO-evicted, or superseded once a longer
+    // prompt with this prefix is written)
+    const auto read_disk = [&](std::list<server_prompt_disk_entry>::iterator it, server_prompt_cache_state & state) {
+        server_prompt_disk_record rec;
+        const size_t budget = disk_read_budget();
+        if ((fit_ram && budget == 0) || !disk.read(it, rec, budget)) {
+            SRV_WRN("%s", " - failed to read prompt from the disk tier\n");
+
+            return false;
+        }
+
+        // keep the slot's projector flag (set at slot init when an mmproj is loaded), so media chunks can still follow
+        // the restored text prefix. The request's flag is false for a raw-string /completion or token-array prompt (chat
+        // requests carry true), and an image request after such a restore aborted in push_back_placeholder.
+        state.prompt.tokens      = server_tokens(rec.tokens, prompt.tokens.has_mtmd);
+        state.prompt.checkpoints = std::move(rec.checkpoints);
+        state.prompt.lora_scales = std::move(rec.lora_scales);
+        state.data.main          = std::move(rec.main);
+        state.data.drft          = std::move(rec.drft);
+        state.data.spec          = std::move(rec.spec);
+        return true;
+    };
+
+    // entry admission: a winning disk entry is read and checked first; refused = remembered, the pre-disk pick restores
+    server_prompt_cache_state disk_state;
+    bool disk_ready = false;
+    const int64_t t_disk = ggml_time_us();
+    if (admit && it_best_disk != disk.entries.end()) {
+        if (!read_disk(it_best_disk, disk_state)) {
+            return false;
+        }
+        if (admitted(disk_state, "disk")) {
+            disk_ready = true;
+        } else {
+            admit_refused_disk.insert(it_best_disk->file);
+            disk_state   = server_prompt_cache_state();
+            it_best_disk = disk.entries.end();
+            it_best      = it_best_pre;
+            use_staging  = use_staging_pre;
+            f_keep_best  = f_keep_pre;
+            f_sim_best   = f_sim_pre;
+        }
+    }
+
+    admission_line(use_staging ? "hit (staged)" : it_best_disk != disk.entries.end() ? "hit (disk, admitted after the read)" :
+            it_best != states.end() ? "hit (RAM)" : "miss");
+
     if (use_staging) {
         SRV_INF(" - found better prompt in the disk-tier staging area with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
         const bool ok = restore(staging, ctx_tgt, ctx_dft, id_slot, spec);
 
         server_prompt staged = std::move(staging.prompt);
+        const int64_t staged_t_kv = staging.t_kv_nonempty_us;
+        const int32_t staged_prev = staging.n_prompt_prev;
         staging = server_prompt_cache_state();
         staging_pending = false;
 
@@ -2176,6 +2305,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         prompt = std::move(staged);
+        // fork (ELASTICMEM): restore conversation age from staged RAM entry
+        if (t_kv_nonempty_us) { *t_kv_nonempty_us = staged_t_kv; }
+        if (n_prompt_prev)    { *n_prompt_prev    = staged_prev; }
 
         return true;
     }
@@ -2184,25 +2316,14 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         SRV_INF(" - found better prompt on disk with f_keep = %.3f, f_sim = %.3f (%zu tokens, %.3f MiB), restoring\n",
                 f_keep_best, f_sim_best, it_best_disk->tokens.size(), it_best_disk->size / (1024.0 * 1024.0));
 
-        const int64_t t_start = ggml_time_us();
-
-        // the file stays on disk: it is FIFO-evicted, or superseded once a longer prompt with this prefix is written
-        server_prompt_disk_record rec;
-        const size_t budget = disk_read_budget();
-        if ((fit_ram && budget == 0) || !disk.read(it_best_disk, rec, budget)) {
-            SRV_WRN("%s", " - failed to read prompt from the disk tier\n");
-
-            return false;
-        }
+        const int64_t t_start = disk_ready ? t_disk : ggml_time_us();
 
         server_prompt_cache_state state;
-        // keep the server's projector flag, so media chunks can still follow the restored text prefix
-        state.prompt.tokens      = server_tokens(rec.tokens, tokens_new.has_mtmd);
-        state.prompt.checkpoints = std::move(rec.checkpoints);
-        state.prompt.lora_scales = std::move(rec.lora_scales);
-        state.data.main          = std::move(rec.main);
-        state.data.drft          = std::move(rec.drft);
-        state.data.spec          = std::move(rec.spec);
+        if (disk_ready) {
+            state = std::move(disk_state);
+        } else if (!read_disk(it_best_disk, state)) {
+            return false;
+        }
 
         if (!restore(state, ctx_tgt, ctx_dft, id_slot, spec)) {
             SRV_WRN("%s", " - failed to restore prompt from the disk tier\n");
@@ -2213,6 +2334,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         SRV_INF(" - restored prompt from disk in %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
 
         prompt = std::move(state.prompt);
+        if (t_kv_nonempty_us) { *t_kv_nonempty_us = 0; }
+        if (n_prompt_prev)    { *n_prompt_prev    = 0; }
 
         return true;
     }
@@ -2236,11 +2359,133 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         prompt = std::move(it_best->prompt);
+        if (t_kv_nonempty_us) { *t_kv_nonempty_us = it_best->t_kv_nonempty_us; }
+        if (n_prompt_prev)    { *n_prompt_prev    = it_best->n_prompt_prev; }
 
         states.erase(it_best);
     }
 
     return true;
+}
+
+std::unordered_map<uint64_t, size_t> server_prompt_cache::radix_lcp(const server_tokens & tokens) {
+    // bring the index in line with the RAM entries: by uid, so no code that adds or drops an entry has to tell it
+    std::unordered_set<uint64_t> live;
+    size_t n_new = 0;
+    size_t n_gone = 0;
+    for (const auto & s : states) {
+        if (s.prompt.tokens.has_media()) {
+            continue; // media chunks compare by chunk id, not by token
+        }
+        live.insert(s.uid);
+        if (!radix.contains(s.uid)) {
+            // (operator[] and not get_tokens(): that one refuses a server with a projector loaded)
+            const size_t n = s.prompt.tokens.size();
+            radix.insert(s.uid, n > 0 ? &s.prompt.tokens[0] : nullptr, n);
+            n_new++;
+        }
+    }
+    for (const uint64_t id : radix.ids()) {
+        if (live.count(id) == 0) {
+            radix.erase(id);
+            n_gone++;
+        }
+    }
+
+    std::vector<std::pair<uint64_t, size_t>> hits;
+    // the raw token row of the new prompt: a media position holds LLAMA_TOKEN_NULL, which no indexed (text-only)
+    // entry contains, so the walk stops there exactly as the comparison does
+    const size_t  n_q      = tokens.size();
+    const int64_t t_start  = ggml_time_us();
+    const size_t  longest  = radix.match(n_q > 0 ? &tokens[0] : nullptr, n_q, hits);
+    const int64_t t_walk   = ggml_time_us() - t_start;
+    std::unordered_map<uint64_t, size_t> res(hits.begin(), hits.end());
+    n_radix_lookups++;
+
+    size_t n_bad = 0;
+    if (server_prefix_radix_verify()) {
+        for (const auto & s : states) {
+            const auto it = res.find(s.uid);
+            if (it == res.end()) {
+                continue;
+            }
+            const size_t want = s.prompt.tokens.get_common_prefix(tokens);
+            if (it->second != want) {
+                n_bad++;
+                SRV_ERR("prompt cache radix MISMATCH: entry %llu (%zu tokens) index %zu, comparison %zu\n",
+                        (unsigned long long) s.uid, s.prompt.tokens.size(), it->second, want);
+                it->second = want;
+            }
+        }
+    }
+    // one line per lookup: the engage proof of LLAMA_CACHE_RADIX=1 on this context
+    SRV_INF("prompt cache radix ENGAGED: lookup %llu, %zu of %zu RAM entries indexed (%zu nodes, +%zu -%zu), longest shared prefix %zu of %zu tokens, walk %.3f ms%s\n",
+            (unsigned long long) n_radix_lookups, radix.size(), states.size(), radix.n_nodes(), n_new, n_gone, longest, n_q, t_walk / 1000.0,
+            server_prefix_radix_verify() ? (n_bad == 0 ? ", verify 0 mismatches" : ", verify FAILED") : "");
+    return res;
+}
+
+const server_prompt_cache_state * server_prompt_cache::share_pick(const server_tokens & tokens_new, size_t have, size_t min_gain,
+        bool cut_anywhere, bool need_dft, int32_t n_ctx_max, const common_prompt_checkpoint *& ckpt, size_t & depth) {
+    ckpt  = nullptr;
+    depth = have;
+    const server_prompt_cache_state * res = nullptr;
+    const auto hits = radix_lcp(tokens_new);
+    std::vector<server_prefix_borrow_ckpt>         cand;
+    std::vector<const common_prompt_checkpoint *> cand_ptr;
+    for (const auto & s : states) {
+        const auto hit = hits.find(s.uid);
+        // not indexed (media), no state bytes, or larger than the slot's cap (--slot-ctx)
+        if (hit == hits.end() || s.data.main.empty() || (n_ctx_max > 0 && s.prompt.tokens.size() > (size_t) n_ctx_max)) {
+            continue;
+        }
+        const size_t lcp  = hit->second;
+        const size_t gain = res == nullptr ? std::max<size_t>(1, min_gain) : 1; // a later entry only has to be deeper
+        if (lcp <= depth || lcp - have < gain) {
+            continue;
+        }
+        if (cut_anywhere) {
+            depth = lcp;
+            ckpt  = nullptr;
+            res   = &s;
+            continue;
+        }
+        // the same rule as the borrow between live slots: the largest checkpoint that lies fully inside the common
+        // prefix and leaves one prompt token to evaluate
+        cand.clear();
+        cand_ptr.clear();
+        for (const auto & c : s.prompt.checkpoints) {
+            server_prefix_borrow_ckpt v;
+            v.n_tokens   = c.n_tokens;
+            v.pos_min    = c.pos_min;
+            v.pos_max    = c.pos_max;
+            v.restorable = !c.data_tgt.empty() && (!need_dft || !c.data_dft.empty());
+            cand.push_back(v);
+            cand_ptr.push_back(&c);
+        }
+        const int pick = server_prefix_borrow_pick(cand, s.prompt.tokens.size(), lcp, depth, depth == have ? gain : 1);
+        if (pick >= 0) {
+            depth = (size_t) cand[pick].n_tokens;
+            ckpt  = cand_ptr[pick];
+            res   = &s;
+        }
+    }
+    return res;
+}
+
+bool server_prompt_cache::share_restore(const server_prompt_cache_state * entry, llama_context * ctx_tgt, llama_context * ctx_dft,
+        int32_t id_slot, common_speculative * spec, llama_pos pos_end) {
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (&*it != entry) {
+            continue;
+        }
+        if (!restore(*it, ctx_tgt, ctx_dft, id_slot, spec, true, pos_end)) {
+            return false;
+        }
+        states.splice(states.end(), states, it); // in use again: the oldest entry is evicted first
+        return true;
+    }
+    return false;
 }
 
 size_t server_prompt_cache::spare_size() const {
@@ -2314,9 +2559,12 @@ void server_prompt_cache::update() {
 
     if (limit_size > 0) {
         while (!states.empty() && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
+            int64_t pick_idx   = -1;
+            double  pick_score = 0.0;
+            auto it = pick_evict(&pick_idx, &pick_score);
+            SRV_WRN(" - cache size limit reached, removing %s (size = %.3f MiB)\n", evict_label(pick_idx), it->size() / (1024.0 * 1024.0));
 
-            evict_front();
+            evict_entry(it, pick_idx, pick_score);
         }
     }
 
@@ -2328,10 +2576,13 @@ void server_prompt_cache::update() {
 
     if (limit_tokens > 0) {
         while (!states.empty() && n_tokens() > limit_tokens_cur) {
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
+            int64_t pick_idx   = -1;
+            double  pick_score = 0.0;
+            auto it = pick_evict(&pick_idx, &pick_score);
+            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing %s (size = %.3f MiB)\n",
+                    limit_tokens, limit_tokens_cur, evict_label(pick_idx), it->size() / (1024.0 * 1024.0));
 
-            evict_front();
+            evict_entry(it, pick_idx, pick_score);
         }
     }
 
@@ -2398,16 +2649,101 @@ bool server_prompt_cache::disk_open(const std::string & dir, const std::string &
     return true;
 }
 
+std::list<server_prompt_cache_state>::iterator server_prompt_cache::pick_evict(int64_t * pick_idx, double * pick_score, bool protect_back) {
+    auto it = states.begin();
+    if (pick_idx) {
+        *pick_idx = -1;
+    }
+    if (pick_score) {
+        *pick_score = 0.0;
+    }
+
+    if (evict_value && states.size() > 1) {
+        // --cache-evict value: least prompt tokens saved per resident byte first; the newest entry in the list
+        // goes last (while a save makes room that is the previous save, the new entry is not in the list yet).
+        // protect_back = false (W-REC-4 F3, LLAMA_SERVER_CACHE_EVICT_PROTECT_BACK=0 in alloc() / reserve_ram()):
+        // the newest entry competes on value like the others
+        // the RAM entry the pending load would pick (load()'s RAM rule without the --slot-ctx cap: protecting one more
+        // entry than load() takes is harmless)
+        auto it_pending = states.end();
+        if (evict_pending && pending_tokens && pending_base && pending_tokens->size() > 0) {
+            const int lcp_base = pending_base->get_common_prefix(*pending_tokens);
+            float f_keep_best = pending_base->size() > 0 ? float(lcp_base) / pending_base->size() : -1.0f;
+            float f_sim_best  = float(lcp_base) / pending_tokens->size();
+            for (auto cur = states.begin(); cur != states.end(); ++cur) {
+                const int   lcp    = cur->prompt.tokens.get_common_prefix(*pending_tokens);
+                const float f_keep = cur->prompt.tokens.size() > 0 ? float(lcp) / cur->prompt.tokens.size() : 0.0f;
+                const float f_sim  = float(lcp) / pending_tokens->size();
+                if (f_keep >= 0.25f && f_keep_best < f_keep && f_sim_best < f_sim) {
+                    f_keep_best = f_keep;
+                    f_sim_best  = f_sim;
+                    it_pending  = cur;
+                }
+            }
+        }
+        std::vector<pc_evict::evict_item> items;
+        items.reserve(states.size());
+        uint64_t age = states.size();
+        for (auto cur = states.begin(); cur != states.end(); ++cur) {
+            pc_evict::evict_item item;
+            item.recompute = (double) cur->prompt.n_tokens();
+            item.bytes     = cur->size();
+            item.in_use    = (protect_back && std::next(cur) == states.end()) || cur == it_pending;
+            item.age       = age--;
+            items.push_back(item);
+        }
+        const int64_t pick = pc_evict::evict_pick(items);
+        if (it_pending != states.end()) {
+            // ENGAGED only when the protection changed the pick: without it, value eviction would take the pending entry
+            const int64_t i_pending = (int64_t) std::distance(states.begin(), it_pending);
+            const bool    newest    = protect_back && (size_t) i_pending + 1 == states.size();
+            auto unprotected = items;
+            unprotected[i_pending].in_use = newest;
+            if (pc_evict::evict_pick(unprotected) == i_pending && pick != i_pending) {
+                SRV_INF(" - cache evict pending ENGAGED: kept the entry the pending request loads (%d tokens), evicting entry %lld instead\n",
+                        (int) it_pending->prompt.n_tokens(), (long long) pick);
+            }
+        }
+        if (pick >= 0 && (size_t) pick < items.size()) {
+            std::advance(it, pick);
+            // W-REC-4 F3: a value choice (pick_idx set, ENGAGED logged, counted) only when >= 2 unprotected entries
+            // competed; a forced pick (one unprotected entry, or a protected one as the last resort) is not
+            if (pick_idx && pc_evict::n_unprotected(items) >= 2) {
+                *pick_idx = pick;
+            }
+            if (pick_score) {
+                *pick_score = pc_evict::evict_score(items[pick]);
+            }
+        }
+    }
+
+    return it;
+}
+
+void server_prompt_cache::evict_entry(std::list<server_prompt_cache_state>::iterator it, int64_t pick_idx, double pick_score) {
+    if (pick_idx >= 0) {
+        n_evict_value++;
+        SRV_INF(" - cache evict by value ENGAGED: entry %lld of %zu, %d tokens, %.3f MiB, %.3g tokens saved per MiB (%zu by value so far)\n",
+                (long long) pick_idx, states.size(), (int) it->prompt.n_tokens(), it->size() / (1024.0 * 1024.0),
+                pick_score * 1024.0 * 1024.0, n_evict_value);
+    }
+
+    if (disk_enabled()) {
+        disk_spill(*it);
+    }
+
+    states.erase(it);
+}
+
 void server_prompt_cache::evict_front() {
     if (states.empty()) {
         return;
     }
 
-    if (disk_enabled()) {
-        disk_spill(states.front());
-    }
-
-    states.pop_front();
+    int64_t pick_idx   = -1;
+    double  pick_score = 0.0;
+    auto it = pick_evict(&pick_idx, &pick_score, evict_protect_back_room); // reserve_ram(): making room, as alloc()
+    evict_entry(it, pick_idx, pick_score);
 }
 
 bool server_prompt_cache::disk_spill(const server_prompt_cache_state & state) {

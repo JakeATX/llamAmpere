@@ -10,8 +10,10 @@
 // --qwen4exp-pool-only checks incremental pool metadata with the differential validator enabled.
 // --qwen4exp-pool-store[-cuda]-only checks specialized KV-only pool inputs and full-graph continuation.
 // --qwen4exp-indexer-layout[-cuda]-only compares compact and full indexer storage with identical target inputs.
+// --qwen4exp-selfcommit[-cuda]-only checks LLAMA_SELFCOMMIT persistent device kpool delta uploads, sync hold, and SJ-KVaRN seal queue.
 // --qwen4exp-full-head[-cuda]-only checks batched full-head proposals and exact sequential suffix repair.
 // --tail-chunks checks ragged prefill and restoration; add --device CUDA0 to run that matrix on CUDA.
+// --empty-seq-restore-only checks empty single-sequence restores on CPU; add --device CUDA0 to run the SJ-KVaRN 4/4 case on CUDA.
 
 #include "common.h"
 #include "log.h"
@@ -42,6 +44,7 @@
 #include "test-kv-writer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -49,6 +52,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #ifndef _WIN32
 #include <sys/resource.h>
@@ -63,6 +67,7 @@ static bool bookkeep_sequential = false;
 static size_t half_vocab_maps = 0;
 static size_t half_vocab_compact_heads = 0;
 static size_t pool_store_fills = 0;
+static size_t graph_reservations = 0;
 
 static void require(bool condition, const char * message) {
     if (!condition) {
@@ -73,14 +78,19 @@ static void require(bool condition, const char * message) {
 // Check the rendered owning batch, rather than the source row buffer. This
 // catches borrowed-row reuse that otherwise changes inputs when batch width changes.
 static uint64_t check_teacher_batch(const llama_batch_ext & batch, size_t width, uint64_t digest) {
-    require(batch.n_embd == width, "teacher batch embedding width");
+    const bool use_state = !batch.tokens.empty() && batch.tokens[0].has_state;
+    const size_t batch_width = use_state ? batch.n_embd_state : batch.n_embd;
+    const auto & vec = use_state ? batch.state : batch.embd;
+    require(batch_width == width, "teacher batch embedding width");
     auto observe = [&](const void * data, size_t size) {
         const auto * p = static_cast<const uint8_t *>(data);
         for (size_t i = 0; i < size; ++i) { digest = (digest ^ p[i]) * UINT64_C(1099511628211); }
     };
     for (const auto & token : batch.tokens) {
-        require(token.has_embd && token.embd_off + width <= batch.embd.size(), "teacher row is retained");
-        const auto * row = batch.embd.data() + token.embd_off;
+        const bool has_row = use_state ? token.has_state : token.has_embd;
+        const size_t off   = use_state ? token.state_off : token.embd_off;
+        require(has_row && off + width <= vec.size(), "teacher row is retained");
+        const auto * row = vec.data() + off;
         for (size_t j = 0; j < width; ++j) {
             require(row[j] == float((int) ((j + token.pos[0]) % 19) - 9) / 19.0f,
                     "serialized teacher row matches its logical position");
@@ -110,15 +120,22 @@ static llama_batch_ext * checked_embedding_batch(common_batch & input, const std
     const size_t rows = input.size();
     require(width > 0 && expected.size() >= rows*width, "embedding oracle has every intended logical row");
     auto * result = input.get();
-    require(result && result->tokens.size() == rows && result->n_embd == width && result->embd.size() == rows*width,
+    require(result && result->tokens.size() == rows, "rendered embedding batch owns all token rows");
+    const bool use_state = rows > 0 && result->tokens[0].has_state;
+    const size_t batch_width = use_state ? result->n_embd_state : result->n_embd;
+    const auto & vec = use_state ? result->state : result->embd;
+    require(batch_width == width && vec.size() == rows*width,
             "rendered embedding batch owns the complete row matrix");
     for (size_t row = 0; row < rows; ++row) {
         const auto & want = input.tokens[row];
         const auto & actual = result->tokens[row];
-        require(actual.has_embd && actual.embd_off == row*width && actual.embd_off + width <= result->embd.size(),
+        const bool has_row    = use_state ? actual.has_state : actual.has_embd;
+        const size_t off      = use_state ? actual.state_off : actual.embd_off;
+        const float * src_ptr = use_state ? want.state.data : want.embd.data;
+        require(has_row && off == row*width && off + width <= vec.size(),
                 "rendered embedding row has its own bounded offset");
-        const float * data = result->embd.data() + actual.embd_off;
-        require(data != want.embd.data && std::memcmp(data, expected.data() + row*width, width*sizeof(float)) == 0,
+        const float * data = vec.data() + off;
+        require(data != src_ptr && std::memcmp(data, expected.data() + row*width, width*sizeof(float)) == 0,
                 "actual owning batch preserves every intended embedding bit after get");
         std::vector<llama_seq_id> seq_ids(actual.seq_ids.begin(), actual.seq_ids.end());
         std::sort(seq_ids.begin(), seq_ids.end());
@@ -246,6 +263,8 @@ struct cache_config {
     ggml_type k, v;
     uint32_t sj_k = 0, sj_v = 0;
     ggml_type body = GGML_TYPE_F32;
+    bool sj_draft = false; // the draft cache inherits the trunk's SJ-KVaRN (--spec-draft-sjkvarn)
+    bool sequential = false; // the draft decodes one token at a time (no chained drafting)
 };
 
 struct contexts {
@@ -293,8 +312,10 @@ struct contexts {
         if (tail_chunks) {
             cp.n_outputs_max = 8;
         }
-        cp.sj_kvarn_bits_k = cp.sj_kvarn_bits_v = 0;
-        if (config.sj_k) {
+        if (!config.sj_draft) {
+            cp.sj_kvarn_bits_k = cp.sj_kvarn_bits_v = 0;
+        }
+        if (config.sj_k && !config.sj_draft) {
             cp.type_k = COMMON_SJKVARN_MTP_DRAFT_KV[0];
             cp.type_v = COMMON_SJKVARN_MTP_DRAFT_KV[1];
         }
@@ -307,7 +328,7 @@ struct contexts {
         params.draft.n_max = draft_max;
         params.draft.n_min_adaptive = tail_chunks ? 8 : 3;
         params.draft.p_min = 0.0f;
-        params.draft.chain = tail_chunks || !bookkeep_sequential;
+        params.draft.chain = (tail_chunks || !bookkeep_sequential) && !config.sequential;
         params.draft.backend_sampling = backend_sampling;
         spec = common_speculative_init(params, parallel);
         require(spec != nullptr, "create MTP driver");
@@ -640,7 +661,7 @@ static void run_device_feedback(bool cuda) {
         // common-driver checks below retain real backend top-k sampling.
         require(llama_set_sampler(reference.dft, 0, nullptr) && llama_set_sampler(feedback.dft, 0, nullptr),
                 "detach backend samplers for full-vocabulary feedback comparison");
-        const size_t width = llama_model_n_embd_out(model.get());
+        const size_t width = llama_model_n_embd_nextn(model.get());
         std::vector<float> hidden(width), poison(width, 1000.0f), saved_hidden;
         for (size_t j = 0; j < width; ++j) {
             hidden[j] = float((int) (j % 17) - 8) / 17.0f;
@@ -726,7 +747,7 @@ static void run_mtp_pipe() {
         require(llama_mtp_pipe_init(pipe.dft), "Qwen4exp CUDA helper supports the pipeline");
         require(llama_set_sampler(reference.dft, 0, nullptr) && llama_set_sampler(pipe.dft, 0, nullptr),
                 "detach backend samplers for full-vocabulary pipe comparison");
-        const size_t width = llama_model_n_embd_out(model.get());
+        const size_t width = llama_model_n_embd_nextn(model.get());
         std::vector<float> hidden(width), poison(width, 1000.0f);
         for (size_t j = 0; j < width; ++j) {
             hidden[j] = float((int) (j % 13) - 6) / 13.0f;
@@ -745,7 +766,7 @@ static void run_mtp_pipe() {
             require(expected && actual, what);
             if (std::memcmp(expected, actual, n_vocab * sizeof(float)) != 0) {
                 float worst = 0.0f;
-                for (int v = 0; v < n_vocab; ++v) {
+                for (int v = 0; v < (int) n_vocab; ++v) {
                     worst = std::max(worst, std::fabs(expected[v] - actual[v]));
                 }
                 fprintf(stderr, "pipe mismatch round %d step %d: max |diff| %g (expected[0] %g actual[0] %g)\n",
@@ -816,7 +837,7 @@ static void run_mtp_pipe() {
         pos = pos0 + 1;
         token = 0;
         require(llama_mtp_pipe_decode(pipe.dft, batch, true, true) == 0, "pipe queues a step that will time out");
-        usleep(400 * 1000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
         require(llama_mtp_pipe_supply(pipe.dft, token_at(pos)), "late token");
         require(!llama_mtp_pipe_step_ok(pipe.dft), "timeout is reported");
         require(llama_mtp_pipe_decode(pipe.dft, batch, true, false) == -4, "pipeline stays off after a timeout");
@@ -887,7 +908,7 @@ static void run_qwen4exp_indexer_layout(bool cuda) {
         llama_context_ptr ctx(llama_init_from_model(source ? source : model.get(), cp));
         require(ctx != nullptr, "create indexer layout target");
         auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx.get()));
-        require(mem && mem->has_host_raw() == (host_requested && compact && parallel == 1),
+        require(mem && mem->has_host_raw() == (host_requested && compact),
                 "host history follows compact target eligibility");
         if (mem->has_host_raw()) {
             require(ggml_backend_buffer_is_host(mem->get_mem_idx()->get_k_storage(1)->buffer),
@@ -908,14 +929,12 @@ static void run_qwen4exp_indexer_layout(bool cuda) {
             return ggml_nbytes(mem->get_mem_idx()->get_k_storage(1)) + (pooled ? ggml_nbytes(pooled) : 0);
         };
         const size_t full_bytes = indexer_bytes(full.get()), compact_bytes = indexer_bytes(compact.get());
-        if (parallel == 1) {
-            require(compact_bytes < full_bytes, "compact mode actually reduces the indexer allocation");
+        require(compact_bytes < full_bytes, "compact mode reduces the indexer allocation across single and parallel streams");
+        {
             llama_model_ptr probe_model(make_model(true, geometry, LLM_ARCH_QWEN4EXP, device));
             auto probe = make_context(true, parallel, probe_model.get());
             require(llama_get_memory(probe.get())->memory_breakdown() == llama_get_memory(compact.get())->memory_breakdown(),
                     "no-allocation fit probe accounts for all compact pool buffers");
-        } else {
-            require(compact_bytes == full_bytes, "multiple streams use the full-layout fallback");
         }
         size_t checked = 0;
         auto decode = [&](llama_context * ctx, llama_seq_id seq, llama_pos from, int count, int salt) {
@@ -1023,10 +1042,239 @@ static void run_qwen4exp_indexer_layout(bool cuda) {
         for (size_t i = 0; i < resumed_full.size(); ++i) {
             restore_error = std::max(restore_error, std::abs(expected_full[i] - resumed_full[i]));
         }
+        if (parallel > 1) {
+            // Borrow 0 into 1, then overwrite donor 0 before receiver decode, as queued slot restores can do.
+            // The reference donor stays intact; a deferred copy would read the replacement KV.
+            const auto replacement = save(compact.get(), 1);
+            for (auto * ctx : { full.get(), compact.get() }) {
+                require(llama_memory_seq_rm(llama_get_memory(ctx), 1, -1, -1), "clear borrowed receiver");
+                llama_memory_seq_cp(llama_get_memory(ctx), 0, 1, -1, -1);
+                const size_t reserves_before = graph_reservations;
+                if (ctx == full.get()) {
+                    require(ctx->memory_update(false), "legacy copy update runs");
+                    llama_synchronize(ctx);
+                    require(graph_reservations > reserves_before, "legacy copy update still reserves its graph");
+                } else {
+                    // LLAMA_MEMCP_NORESERVE=1 (default off): a copy-only update keeps the graph reserve
+                    const char * noreserve = std::getenv("LLAMA_MEMCP_NORESERVE");
+                    require(llama_memory_update(ctx), "finish borrowed KV copy before donor restore");
+                    if (noreserve && noreserve[0] == '1') {
+                        require(graph_reservations == reserves_before, "copy completion skips graph reservation");
+                    } else {
+                        require(graph_reservations > reserves_before, "copy completion reserves its graph by default");
+                    }
+                }
+                const auto copied = save(ctx, 1);
+                require(llama_memory_update(ctx), "empty memory update succeeds");
+                require(save(ctx, 1) == copied, "empty memory update preserves borrowed KV bytes");
+            }
+            const auto borrowed_before = save(compact.get(), 1);
+            // Compact layout stores 128-dim raw indexer rows vs 256-dim [raw|pooled] in full layout, so
+            // verify explicit vs legacy copy byte-equality on a matching full context, plus compact copy round-trip.
+            {
+                auto explicit_full = make_context(false, parallel);
+                const auto full_donor = save(full.get(), 0);
+                require(llama_state_seq_set_data_ext(explicit_full.get(), full_donor.data(), full_donor.size(), 0,
+                            LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) == full_donor.size(), "seed explicit full donor");
+                llama_memory_seq_cp(llama_get_memory(explicit_full.get()), 0, 1, -1, -1);
+                require(llama_memory_update(explicit_full.get()), "finish explicit full copy");
+                require(save(explicit_full.get(), 1) == save(full.get(), 1), "explicit and legacy copies preserve the same receiver KV bytes");
+
+                auto restored_compact_copy = make_context(true, parallel);
+                require(llama_state_seq_set_data_ext(restored_compact_copy.get(), borrowed_before.data(), borrowed_before.size(), 1,
+                            LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) == borrowed_before.size(), "restore compact borrowed receiver");
+                require(save(restored_compact_copy.get(), 1) == borrowed_before, "compact borrowed receiver round-trip is byte exact");
+            }
+            require(llama_state_seq_set_data_ext(compact.get(), replacement.data(), replacement.size(), 0,
+                        LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) == replacement.size(), "replace donor before borrowed decode");
+            require(llama_memory_seq_pos_max(llama_get_memory(compact.get()), 0) !=
+                    llama_memory_seq_pos_max(llama_get_memory(full.get()), 0), "donor really changed before receiver decode");
+            require(save(compact.get(), 1) == borrowed_before, "donor restore leaves borrowed KV bytes unchanged");
+            compare(decode(full.get(), 1, pos + 13, 3, 31), decode(compact.get(), 1, pos + 13, 3, 31));
+            printf("PASS borrowed prefix survives donor restore before decode: exact KV bytes and logits\n");
+        }
         printf("PASS indexer layout %s streams=%u checks=%zu pools=%zu full_bytes=%zu compact_bytes=%zu baseline_restore_error=%.9g host_raw=%d: ragged prefill, rollback, restore and exact logits\n",
                 cuda ? "GPU" : "CPU", parallel, checked, pools_checked, full_bytes, compact_bytes, restore_error,
-                host_requested && parallel == 1);
+                host_requested);
     }
+}
+
+// [SELFCOMMIT] Verify LLAMA_SELFCOMMIT=1 / GGML_CUDA_SELFCOMMIT=1 / =check: persistent device kpool delta
+// uploads (0 B / 68 B), SJ-KVaRN stream-queued seal, sync hold, seq_rm rollback, clear + re-prefill, and compact pool.
+static void run_qwen4exp_selfcommit(bool cuda) {
+    prefill_env_restore prefill_env;
+    prefill_env.set(false, false, false);
+    feedback_env_restore feedback_env;
+    auto save_env = [](const char * name) -> std::string {
+        const char * v = std::getenv(name);
+        return v ? std::string(v) : std::string();
+    };
+    const std::string saved_sc   = save_env("LLAMA_SELFCOMMIT");
+    const std::string saved_gsc  = save_env("GGML_CUDA_SELFCOMMIT");
+    const std::string saved_cmp  = save_env("LLAMA_QSA_POOL_COMPACT");
+    const std::string saved_sq   = save_env("LLAMA_SJ_KVARN_SEAL_QUEUE");
+    struct sc_env_guard {
+        std::string sc, gsc, cmp, sq;
+        ~sc_env_guard() {
+            common_set_env("LLAMA_SELFCOMMIT", sc);
+            common_set_env("GGML_CUDA_SELFCOMMIT", gsc);
+            common_set_env("LLAMA_QSA_POOL_COMPACT", cmp);
+            common_set_env("LLAMA_SJ_KVARN_SEAL_QUEUE", sq);
+        }
+    } env_guard{saved_sc, saved_gsc, saved_cmp, saved_sq};
+
+    common_set_env("LLAMA_MTP_QSA_COMPACT", "0");
+    common_set_env("LLAMA_MTP_QWEN4EXP_CHAIN", "0");
+    common_set_env("LLAMA_SJ_KVARN_SEAL_QUEUE", "");
+
+    auto * device = cuda ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) : nullptr;
+    require(!cuda || device, "selfcommit GPU backend is available");
+
+    model_geometry geometry;
+    geometry.indexer_head_dim = 128;
+    geometry.fold_ssm_a = true;
+    geometry.rope_dim = 64;
+    geometry.rope_sections = {11, 11, 10, 0};
+    geometry.kpool = 16;
+    geometry.indexer_top_k = 64;
+    llama_model_ptr model(make_model(false, geometry, LLM_ARCH_QWEN4EXP, device));
+    llama_model_ptr probe_model(make_model(true, geometry, LLM_ARCH_QWEN4EXP, device));
+
+    struct sc_case {
+        const char * name;
+        bool sj_kvarn;
+        bool compact;
+        uint32_t n_rs_seq;
+    };
+    const std::vector<sc_case> cases = {
+        { "f16_plain_nrs0",   false, false, 0 },
+        { "f16_rollback",     false, false, 8 },
+        { "sjkvarn4_seal",    true,  false, 8 },
+        { "f16_compact",      false, true,  8 },
+    };
+
+    auto make_ctx = [&](const sc_case & tc, const char * sc_val, const char * gsc_val, llama_model * mdl = nullptr) {
+        common_set_env("LLAMA_SELFCOMMIT", sc_val);
+        common_set_env("GGML_CUDA_SELFCOMMIT", gsc_val);
+        common_set_env("LLAMA_QSA_POOL_COMPACT", tc.compact ? "1" : "0");
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 4096;
+        cp.n_batch = cp.n_ubatch = 512;
+        cp.n_seq_max = 1;
+        cp.kv_unified = !tc.sj_kvarn;
+        cp.n_rs_seq = tc.n_rs_seq;
+        cp.n_threads = cp.n_threads_batch = 2;
+        cp.offload_kqv = cuda;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.type_k = cp.type_v = GGML_TYPE_F16;
+        if (tc.sj_kvarn) {
+            cp.sj_kvarn_bits_k = cp.sj_kvarn_bits_v = 4;
+            cp.sj_kvarn_staging_type = GGML_TYPE_TQ6_0;
+            cp.sj_kvarn_sink_type = GGML_TYPE_F16;
+            cp.sj_kvarn_sink = 128;
+            cp.sj_kvarn_tail = 128;
+            cp.sj_kvarn_tail_max = 256;
+        }
+        llama_context_ptr ctx(llama_init_from_model(mdl ? mdl : model.get(), cp));
+        require(ctx != nullptr, "create selfcommit target context");
+        return ctx;
+    };
+
+    auto decode_step = [&](llama_context * ctx, llama_pos from, int count, int salt, bool use_sync_hold) {
+        common_batch batch(ctx);
+        for (int i = 0; i < count; ++i) {
+            batch.add(token_at(from + i + salt), from + i, 0, i == count - 1);
+        }
+        require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "selfcommit decode failed");
+        if (use_sync_hold) {
+            llama_synchronize_hold(ctx, true);
+        }
+        const float * logits = llama_get_logits_ith(ctx, -1);
+        require(logits != nullptr, "selfcommit logits missing");
+        std::vector<float> out(logits, logits + n_vocab);
+        if (use_sync_hold) {
+            llama_synchronize_hold(ctx, false);
+        }
+        return out;
+    };
+
+    auto check_exact = [&](const char * tag, llama_pos pos, const std::vector<float> & ref, const std::vector<float> & got) {
+        require(ref.size() == got.size(), "logit size match");
+        for (size_t i = 0; i < ref.size(); ++i) {
+            require(std::isfinite(ref[i]) && std::isfinite(got[i]), "finite selfcommit logits");
+            if (std::memcmp(&ref[i], &got[i], sizeof(float)) != 0) {
+                fprintf(stderr, "SELFCOMMIT_MISMATCH case=%s pos=%d tok=%zu ref=%.9g got=%.9g\n",
+                        tag, (int) pos, i, ref[i], got[i]);
+                require(false, "selfcommit logits must be bit-identical");
+            }
+        }
+    };
+
+    // Verify GGML_CUDA_SELFCOMMIT=1 alias when LLAMA_SELFCOMMIT is unset.
+    {
+        auto alias_ctx = make_ctx(cases[0], "", "1");
+        auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(alias_ctx.get()));
+        require(mem && mem->has_dev_kpool() == cuda, "GGML_CUDA_SELFCOMMIT=1 alias engages dev_kpool on CUDA");
+    }
+
+    for (const auto & tc : cases) {
+        auto ctx_off = make_ctx(tc, "0", "0");
+        auto ctx_on  = make_ctx(tc, "1", "");
+        auto ctx_chk = make_ctx(tc, "check", "");
+
+        auto * mem_off = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx_off.get()));
+        auto * mem_on  = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx_on.get()));
+        auto * mem_chk = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx_chk.get()));
+        require(mem_off && !mem_off->has_dev_kpool(), "selfcommit=0 leaves dev_kpool off");
+        require(mem_on  && mem_on->has_dev_kpool()  == cuda, "selfcommit=1 enables dev_kpool on CUDA");
+        require(mem_chk && mem_chk->has_dev_kpool() == cuda, "selfcommit=check enables dev_kpool on CUDA");
+
+        // No-alloc fit probe matches memory_breakdown() with dev_kpool enabled.
+        {
+            auto probe = make_ctx(tc, "1", "", probe_model.get());
+            require(llama_get_memory(probe.get())->memory_breakdown() == llama_get_memory(ctx_on.get())->memory_breakdown(),
+                    "selfcommit no-alloc fit probe matches memory_breakdown");
+        }
+
+        auto run_and_check = [&](llama_pos from, int count, int salt, bool hold_on_t1) {
+            const auto r_off = decode_step(ctx_off.get(), from, count, salt, false);
+            const auto r_on  = decode_step(ctx_on.get(),  from, count, salt, hold_on_t1);
+            const auto r_chk = decode_step(ctx_chk.get(), from, count, salt, false);
+            check_exact(tc.name, from + count - 1, r_off, r_on);
+            check_exact(tc.name, from + count - 1, r_off, r_chk);
+        };
+
+        // 1. Prefill 295 tokens (18 complete kpool=16 pools + 7 tail tokens; triggers SJ-KVaRN seal).
+        run_and_check(0, 295, 0, false);
+
+        // 2. 39 plain T=1 decode steps (pos 295..333): crosses kpool=16 boundaries at 303 and 319 + SJ-KVaRN seal.
+        for (llama_pos p = 295; p < 334; ++p) {
+            run_and_check(p, 1, 0, true);
+        }
+
+        // 3. Rollback across a completed pool boundary when n_rs_seq >= 8 (erases pool [320..335]).
+        if (tc.n_rs_seq >= 8) {
+            run_and_check(334, 6, 3, false); // pos 334..339, completes pool [320..335]
+            for (auto * ctx : { ctx_off.get(), ctx_on.get(), ctx_chk.get() }) {
+                require(llama_memory_seq_rm(llama_get_memory(ctx), 0, 335, -1), "selfcommit rollback across pool boundary");
+            }
+            for (llama_pos p = 335; p < 355; ++p) {
+                run_and_check(p, 1, 17, true);
+            }
+        }
+
+        // 4. Full memory clear + re-prefill + 20 T=1 steps.
+        for (auto * ctx : { ctx_off.get(), ctx_on.get(), ctx_chk.get() }) {
+            llama_memory_clear(llama_get_memory(ctx), true);
+        }
+        run_and_check(0, 20, 29, false);
+        for (llama_pos p = 20; p < 40; ++p) {
+            run_and_check(p, 1, 29, true);
+        }
+    }
+
+    printf("PASS Qwen4exp selfcommit (%s): F16 + SJ-KVaRN 4/4 + compact, 0-ULP bit-exact logits across prefill, T=1 delta uploads, seq_rm rollback, clear+reprefill, sync_hold, and =check GPU readback\n",
+            cuda ? "CUDA" : "CPU");
 }
 
 static void run_qwen4exp_pool(bool cuda = false, bool store_only = false) {
@@ -1072,7 +1320,7 @@ static void run_qwen4exp_pool(bool cuda = false, bool store_only = false) {
         require(mem->get_mem_idx()->get_n_stream() == 1, "pool helper shares a unified indexer stream");
         return mem;
     };
-    const size_t width = llama_model_n_embd_out(model.get());
+    const size_t width = llama_model_n_embd_nextn(model.get());
     size_t store_decodes = 0;
     uint64_t digest = UINT64_C(14695981039346656037);
     auto observe = [&](const void * data, size_t size) {
@@ -1097,7 +1345,7 @@ static void run_qwen4exp_pool(bool cuda = false, bool store_only = false) {
                 hidden_row[j] = float((int) ((j + pos) % 19) - 9) / 19.0f;
             }
             const int row = batch.add(token_at(pos), pos, seq, output);
-            require(batch.set_embd(row, { hidden_row, 1, width }), "attach deterministic pool helper input");
+            require(batch.set_embd_state(row, { hidden_row, 1, width }), "attach deterministic pool helper input");
         }
         std::vector<uint8_t> merged_input, scalar_input;
         auto * rendered = checked_embedding_batch(batch, hidden, width, &merged_input);
@@ -1108,7 +1356,7 @@ static void run_qwen4exp_pool(bool cuda = false, bool store_only = false) {
             const std::vector<float> row_hidden(first, first + width);
             common_batch scalar(ctx);
             const int row = scalar.add(token_at(pos), pos, seq, output);
-            require(scalar.set_embd(row, { row_hidden.data(), 1, width }), "attach scalar pool input oracle");
+            require(scalar.set_embd_state(row, { row_hidden.data(), 1, width }), "attach scalar pool input oracle");
             checked_embedding_batch(scalar, row_hidden, width, &scalar_input);
         }
         require(scalar_input == merged_input, "scalar and merged pool batches serialize identical logical inputs");
@@ -1345,21 +1593,25 @@ static void run_qwen4exp_compact_pool(bool cuda) {
         llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
         require(ctx != nullptr, "create compact pool context");
         auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx.get()));
-        require(mem && mem->has_compact_pool() == (compact && sequences == 1 && !draft),
-                "compact pool only changes the supported single-sequence target");
+        require(mem && mem->has_compact_pool() == (compact && !draft),
+                "compact pool applies to supported non-draft targets");
         return ctx;
     };
     auto legacy = make_context(false);
     auto compact = make_context(true);
-    auto fallback = make_context(true, 2);
+    auto multi_legacy = make_context(false, 2);
+    auto multi_compact = make_context(true, 2);
     auto draft = make_context(true, 1, true);
     auto memory = [](llama_context * ctx) {
         return dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
     };
-    size_t legacy_bytes = 0, compact_bytes = 0;
+    size_t legacy_bytes = 0, compact_bytes = 0, multi_legacy_bytes = 0, multi_compact_bytes = 0;
     for (const auto & entry : memory(legacy.get())->memory_breakdown()) { legacy_bytes += entry.second; }
     for (const auto & entry : memory(compact.get())->memory_breakdown()) { compact_bytes += entry.second; }
+    for (const auto & entry : memory(multi_legacy.get())->memory_breakdown()) { multi_legacy_bytes += entry.second; }
+    for (const auto & entry : memory(multi_compact.get())->memory_breakdown()) { multi_compact_bytes += entry.second; }
     require(compact_bytes < legacy_bytes, "compact pool reduces allocated cache bytes");
+    require(multi_compact_bytes < multi_legacy_bytes, "multi-sequence compact pool reduces allocated cache bytes");
     size_t rows = 0, exact = 0;
     float max_error = 0;
     auto decode = [&](llama_context * ctx, llama_pos from, llama_pos to) {
@@ -1457,7 +1709,7 @@ static void run_qwen4exp_chain(bool cuda, bool compact = false) {
     const int depth = 3, top_k = 10;
     const float top_p = 0.95f;
     const float uniforms[depth] = { 0.173f, 0.619f, 0.937f };
-    const size_t width = llama_model_n_embd_out(model.get());
+    const size_t width = llama_model_n_embd_nextn(model.get());
     for (int catchup : { 0, 2 }) {
         common_set_env("LLAMA_MTP_QWEN4EXP_CHAIN", "0");
         contexts reference(model.get(), config, 16, COMMON_SPECULATIVE_TYPE_DRAFT_MTP, 16, 1, 512);
@@ -1503,7 +1755,7 @@ static void run_qwen4exp_chain(bool cuda, bool compact = false) {
                 common_batch front(reference.dft);
                 for (int j = 0; j < catchup; ++j) {
                     const int row = front.add(token_at(7 + j), 7 + j, 0, false);
-                    require(front.set_embd(row, { seed.data() + j * width, 1, width }), "attach catch-up residual");
+                    require(front.set_embd_state(row, { seed.data() + j * width, 1, width }), "attach catch-up residual");
                 }
                 require(llama_process(reference.dft, LLAMA_PROCESS_TYPE_DECODE,
                             checked_embedding_batch(front, seed, width, &scalar_input)) == 0, "sequential KV-only catch-up");
@@ -1514,7 +1766,7 @@ static void run_qwen4exp_chain(bool cuda, bool compact = false) {
             for (int j = 0; j < depth; ++j) {
                 common_batch step(reference.dft);
                 const int row = step.add(token, 7 + catchup + j, 0, true);
-                require(step.set_embd(row, { hidden.data(), 1, width }), "attach sequential helper residual");
+                require(step.set_embd_state(row, { hidden.data(), 1, width }), "attach sequential helper residual");
                 require(llama_process(reference.dft, LLAMA_PROCESS_TYPE_DECODE,
                             checked_embedding_batch(step, hidden, width, j == 0 ? &scalar_input : nullptr)) == 0,
                         "sequential reference step");
@@ -1544,7 +1796,7 @@ static void run_qwen4exp_chain(bool cuda, bool compact = false) {
                 const int row = batch.add(j <= catchup ? token_at(7 + j) : 0, 7 + j, 0, j >= catchup);
                 const float * h = j <= catchup ? seed.data() + j * width : poison.data();
                 std::copy(h, h + width, chain_input.begin() + size_t(j)*width);
-                require(batch.set_embd(row, { chain_input.data() + size_t(j)*width, 1, width }), "attach chain seed or poisoned placeholder");
+                require(batch.set_embd_state(row, { chain_input.data() + size_t(j)*width, 1, width }), "attach chain seed or poisoned placeholder");
             }
             llama_set_mtp_chain_sampling(chained.dft, top_k, 1.0f, top_p, 0.0f, uniforms, depth);
             llama_set_mtp_chain(chained.dft, true);
@@ -1748,10 +2000,10 @@ static void prime_full_head_eval_counter(contexts & ctx) {
     auto * memory = llama_get_memory(ctx.dft);
     const llama_pos original_max = llama_memory_seq_pos_max(memory, 0);
     const llama_pos pos = original_max + 1;
-    std::vector<float> zero(llama_model_n_embd_out(llama_get_model(ctx.dft)), 0.0f);
+    std::vector<float> zero(llama_model_n_embd_nextn(llama_get_model(ctx.dft)), 0.0f);
     common_batch batch(ctx.dft);
     const int row = batch.add(token_at(pos), pos, 0, true);
-    require(batch.set_embd(row, { zero.data(), 1, zero.size() }), "attach counter-prime residual");
+    require(batch.set_embd_state(row, { zero.data(), 1, zero.size() }), "attach counter-prime residual");
     require(llama_process(ctx.dft, LLAMA_PROCESS_TYPE_DECODE,
                 checked_embedding_batch(batch, zero, zero.size())) == 0, "prime scalar eval counter");
     llama_synchronize(ctx.dft);
@@ -2020,13 +2272,13 @@ static void run_qwen4exp_full_head(bool cuda) {
         }
     }
 
-    // Unsupported sampler shapes or caps above four must keep full-head sequential fallback despite the loaded map.
+    // Unsupported sampler shapes or caps above LLAMA_MTP_QWEN4EXP_CHAIN_MAX must keep full-head sequential fallback despite the loaded map.
     for (int unsupported : { 0, 1, 2, 3 }) {
         auto fallback_sampling = sampling;
         if (unsupported == 0) { fallback_sampling.min_keep = 2; }
         if (unsupported == 1) { fallback_sampling.top_k = 5; }
         const bool backend_sampling = unsupported != 2;
-        const int case_depth = unsupported == 3 ? 5 : depth;
+        const int case_depth = unsupported == 3 ? LLAMA_MTP_QWEN4EXP_CHAIN_MAX + 1 : depth;
         std::vector<full_head_round> fallback_expected;
         common_set_env("LLAMA_MTP_CHAIN_TEST_IDS", "");
         common_set_env("LLAMA_MTP_QWEN4EXP_CHAIN", "0");
@@ -2037,8 +2289,9 @@ static void run_qwen4exp_full_head(bool cuda) {
             prefill(reference, 0, prompt_size, 0);
             llama_pos pos = prompt_size;
             for (int round = 0; round < rounds; ++round) {
+                const int case_accepted = unsupported == 3 ? std::max(accepted[round], case_depth - 3) : accepted[round];
                 fallback_expected.push_back(draft_full_head_round(reference, pos, fallback_sampling, case_depth));
-                finish_full_head_round(reference, pos, fallback_expected.back(), accepted[round]);
+                finish_full_head_round(reference, pos, fallback_expected.back(), case_accepted);
             }
         }
         common_set_env("LLAMA_MTP_QWEN4EXP_CHAIN", "1");
@@ -2057,12 +2310,12 @@ static void run_qwen4exp_full_head(bool cuda) {
                 const auto graph_before = fallback_stats;
                 const auto actual = draft_full_head_round(fallback, pos, fallback_sampling, case_depth);
                 require_full_head_round(actual, fallback_expected[round], cuda, -3 - unsupported, round);
-                // Widths up to four enter chain mode and defer the seven prompt rows.
+                // Widths up to LLAMA_MTP_QWEN4EXP_CHAIN_MAX enter chain mode and defer the seven prompt rows.
                 // Rejecting the sampler flushes those rows, then queues query zero before
                 // llama_synchronize(): the perf API classifies the combined eight rows as
                 // prompt work. The other three scalar queries count as n_eval. This one-row
                 // reclassification persists in the absolute prompt count on later rounds.
-                // Cap five is rejected by the constructor, so it never defers the prompt.
+                // Caps above LLAMA_MTP_QWEN4EXP_CHAIN_MAX are rejected by the constructor, so they never defer the prompt.
                 const bool deferred_prompt = unsupported != 3;
                 const int expected_scalar = case_depth - int(deferred_prompt && round == 0);
                 const int expected_prompt = fallback_expected[round].n_p_eval + int(deferred_prompt);
@@ -2088,7 +2341,8 @@ static void run_qwen4exp_full_head(bool cuda) {
                 printf("FULL_HEAD_FALLBACK %s unsupported=%d round=%d scalar_projections=%zu n_eval=%d n_p_eval=%d cumulative_work=%d\n",
                         cuda ? "GPU" : "CPU", unsupported, round, scalar_steps, actual.n_eval, actual.n_p_eval,
                         scalar_eval_work + actual.n_p_eval);
-                finish_full_head_round(fallback, pos, actual, accepted[round]);
+                const int case_accepted = unsupported == 3 ? std::max(accepted[round], case_depth - 3) : accepted[round];
+                finish_full_head_round(fallback, pos, actual, case_accepted);
             }
         }
     }
@@ -2327,7 +2581,7 @@ static void run_qwen4exp_defer_math(bool cuda = false, const char * model_path =
     const int vocab_size = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
     printf("BOOKKEEP_DEFER_MATH_MODEL projection=%s head=%s embedding_width=%d model=%s\n",
             ggml_type_name(model->layers[model->hparams.n_layer()].nextn.eh_proj->type),
-            ggml_type_name(model->output->type), llama_model_n_embd_out(model.get()),
+            ggml_type_name(model->output->type), llama_model_n_embd_nextn(model.get()),
             model_path ? model_path : "generated_f32");
     const char * f16_kv_env = std::getenv("LLAMA_BOOKKEEP_DEFER_F16_KV");
     const bool f16_kv = !model_path || (f16_kv_env && std::strcmp(f16_kv_env, "1") == 0);
@@ -2350,7 +2604,7 @@ static void run_qwen4exp_defer_math(bool cuda = false, const char * model_path =
     auto reference = make_context();
     auto merged = make_context();
     uint64_t teacher_digest[2] = { UINT64_C(14695981039346656037), UINT64_C(14695981039346656037) };
-    const size_t width = llama_model_n_embd_out(model.get());
+    const size_t width = llama_model_n_embd_nextn(model.get());
     auto decode = [&](llama_context * ctx, llama_pos from, int count, bool output) {
         common_batch batch(ctx);
         // common_batch borrows each embedding until get()/decode. Retain a
@@ -2363,7 +2617,7 @@ static void run_qwen4exp_defer_math(bool cuda = false, const char * model_path =
                 row_hidden[j] = float((int) ((j + pos) % 19) - 9) / 19.0f;
             }
             const int row = batch.add(token_at(pos), pos, 0, output && i == count - 1);
-            require(batch.set_embd(row, { row_hidden, 1, width }), "attach defer arithmetic teacher row");
+            require(batch.set_embd_state(row, { row_hidden, 1, width }), "attach defer arithmetic teacher row");
         }
         auto * rendered = batch.get();
         const int index = ctx == reference.get() ? 0 : 1;
@@ -2481,6 +2735,164 @@ static void run_case(llama_model * model, const cache_config & config, bool defe
     pos_got = middle_pos;
     require_schedule(generate(continued, 1, pos_got, 8, 8), expected_tail, "generation restore draft tokens and adaptive round widths");
     printf("PASS %s: %s, fresh driver and sequence 0 -> 1, 24 matching draft rounds\n", config.name, deferred ? "deferred carry" : "batch carry");
+}
+
+// An image chunk is decoded by the target only: the MTP driver skips embedding batches. positions as mtmd builds them for M-RoPE
+static void decode_image(contexts & ctx, llama_pos p0, int nx, int ny, llama_seq_id seq) {
+    const int n = nx*ny;
+    std::vector<float> embd((size_t) n*n_embd);
+    std::mt19937 rng(1);
+    std::normal_distribution<float> dist(0.0f, 0.1f);
+    for (auto & value : embd) {
+        value = dist(rng);
+    }
+    common_batch batch(ctx.tgt);
+    for (int i = 0; i < n; ++i) {
+        const llama_pos pos[GGML_MROPE_SECTIONS] = { p0, p0 + i/nx, p0 + i%nx, 0 };
+        batch.add_embd({ embd.data() + (size_t) i*n_embd, 1, (size_t) n_embd }, pos, seq, false);
+    }
+    require(llama_process(ctx.tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "target image decode");
+    require(common_speculative_process(ctx.spec, batch), "MTP process skips the image");
+}
+
+// The draft cache has no rows for the image, so its first text row after the image sits far ahead of its last cell (position
+// 3, then 12 here). An SJ-KVaRN draft cache (--spec-draft-sjkvarn) has to take that row, draft, save and restore. The target keeps
+// refusing a row that does not continue its sequence.
+// Chained drafting builds the attention of the MTP block itself. With an SJ-KVaRN draft cache it must read the cache as
+// build_attn does (rotated Q/K/V, the sealed records), or the draft attention is NaN and every draft is token 0. The first
+// chained round, drafted from the prompt, must equal the first round of a sequential draft (one token per decode through
+// build_attn), and the chained drafts must not all be token 0. Later rounds are not compared: chained and sequential
+// drafting can part after the first round with any draft cache.
+// The two rounds may part only at a near-tie of the generated model (its logits are about 0.01): the sequential step's top
+// two logits within 1% of each other, and the chained draft took the runner-up. Which one wins depends on rounding (MSVC
+// and GCC differ).
+struct draft_steps_top2 {
+    bool on = false;
+    std::vector<std::pair<llama_token, float>> best, second; // per sequential draft step
+};
+
+// records the top two logits of each one-row result_output (a sequential draft step); the first verify batch ends the round
+static bool draft_steps_top2_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    auto * s = (draft_steps_top2 *) user_data;
+    if (ask) {
+        return s->on && t->type == GGML_TYPE_F32 && std::strcmp(t->name, "result_output") == 0;
+    }
+    if (!s->on) {
+        return true;
+    }
+    if (ggml_nrows(t) != 1) {
+        s->on = s->best.empty();
+        return true;
+    }
+    std::vector<float> x(t->ne[0]);
+    ggml_backend_tensor_get(t, x.data(), 0, ggml_nbytes(t));
+    llama_token b1 = 0, b2 = -1;
+    for (llama_token i = 1; i < (llama_token) x.size(); ++i) {
+        b1 = x[i] > x[b1] ? i : b1;
+    }
+    for (llama_token i = 0; i < (llama_token) x.size(); ++i) {
+        b2 = i != b1 && (b2 < 0 || x[i] > x[b2]) ? i : b2;
+    }
+    s->best.push_back({ b1, x[b1] });
+    s->second.push_back({ b2, x[b2] });
+    return true;
+}
+
+static void run_sj_draft_chain(llama_model * model, const cache_config & sj_config, llama_pos prompt_end) {
+    cache_config config = sj_config;
+    config.sj_draft = true;
+    cache_config config_seq = config;
+    config_seq.sequential = true;
+
+    draft_steps_top2 steps;
+    contexts chained(model, config);
+    contexts sequential(model, config_seq, 128, COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 0, 2, 4096, nullptr, nullptr, true,
+            draft_steps_top2_cb, &steps);
+    schedule got[2];
+    contexts * ctxs[2] = { &chained, &sequential };
+    for (int i = 0; i < 2; ++i) {
+        prefill(*ctxs[i], 0, prompt_end, 0);
+        common_speculative_begin(ctxs[i]->spec, 0, llama_tokens(prompt_end, 0));
+        llama_pos pos = prompt_end;
+        steps.on = i == 1;
+        got[i] = generate(*ctxs[i], 0, pos, 0, 8);
+        steps.on = false;
+    }
+    // past sink + tail (128 + 128 here) the draft cache seals records, and the chain must read them
+    const int32_t sealed_end = llama_sj_kvarn_seq_sealed_end(chained.dft, 0);
+    if (prompt_end >= 400) {
+        require(sealed_end > 128, "the chained draft cache holds sealed records past the sink");
+    }
+    for (int i = 0; i < 2; ++i) {
+        bool any_nonzero = false;
+        for (const auto & round : got[i].tokens) {
+            for (llama_token token : round) {
+                any_nonzero = any_nonzero || token != 0;
+            }
+        }
+        require(any_nonzero, i == 0 ? "chained SJ-KVaRN drafts are not all token 0" : "sequential SJ-KVaRN drafts are not all token 0");
+    }
+    require(!got[0].tokens.empty() && !got[1].tokens.empty(), "both drafts ran");
+    const llama_tokens & a = got[0].tokens[0];
+    const llama_tokens & b = got[1].tokens[0];
+    size_t k = 0;
+    while (k < a.size() && k < b.size() && a[k] == b[k]) {
+        ++k;
+    }
+    if (k < a.size() || k < b.size()) {
+        fprintf(stderr, "first round: chained");
+        for (llama_token token : a) { fprintf(stderr, " %d", token); }
+        fprintf(stderr, "; sequential");
+        for (llama_token token : b) { fprintf(stderr, " %d", token); }
+        fprintf(stderr, "\n");
+        require(k < a.size() && k < b.size() && k < steps.best.size(), "the first chained SJ-KVaRN round equals the sequential round");
+        const auto & best = steps.best[k];
+        const auto & second = steps.second[k];
+        fprintf(stderr, "step %zu: sequential best %d %.6f, runner-up %d %.6f\n", k, best.first, best.second, second.first, second.second);
+        require(b[k] == best.first && a[k] == second.first && best.second - second.second <= 0.01f * std::fabs(best.second),
+                "the first chained SJ-KVaRN round equals the sequential round up to a near-tie");
+        printf("PASS %s: chained drafting with an SJ-KVaRN draft cache to %d (draft sealed end %d), first round equal to sequential drafting up to a near-tie at step %zu\n",
+                config.name, (int) prompt_end, (int) sealed_end, k);
+        return;
+    }
+    printf("PASS %s: chained drafting with an SJ-KVaRN draft cache to %d (draft sealed end %d), first round equal to sequential drafting\n", config.name, (int) prompt_end, (int) sealed_end);
+}
+
+static void run_image_gap(llama_model * model, const cache_config & sj_config, llama_pos p_img) {
+    cache_config config = sj_config;
+    config.sj_draft = true;
+    const int nx = 8, ny = 6;
+    const llama_pos p_txt = p_img + std::max(nx, ny); // the next position after an image is its larger side
+    const llama_pos prompt_end = p_txt + 200;
+
+    contexts reference(model, config);
+    prefill(reference, 0, p_img, 0);
+    decode_image(reference, p_img, nx, ny, 0);
+    prefill(reference, p_txt, prompt_end, 0);
+    const snapshot prompt = save(reference, 0);
+    common_speculative_begin(reference.spec, 0, llama_tokens(prompt_end, 0));
+    llama_pos pos_ref = prompt_end;
+    const schedule expected = generate(reference, 0, pos_ref, 0, 8);
+    require(llama_memory_seq_pos_max(llama_get_memory(reference.dft), 0) >= p_txt, "draft cache holds the text after the image");
+
+    contexts restored(model, config);
+    restore(restored, prompt, 1);
+    common_speculative_begin(restored.spec, 1, llama_tokens(prompt_end, 0));
+    llama_pos pos_got = prompt_end;
+    require_schedule(generate(restored, 1, pos_got, 0, 8), expected, "image gap: restored draft cache drafts the same tokens");
+
+    // an ordinary prompt (no image) still drafts with an SJ-KVaRN draft cache
+    contexts plain(model, config);
+    prefill(plain, 0, prompt_end, 0);
+    common_speculative_begin(plain.spec, 0, llama_tokens(prompt_end, 0));
+    llama_pos pos_plain = prompt_end;
+    generate(plain, 0, pos_plain, 0, 4);
+
+    // the target keeps its guard
+    common_batch skip(reference.tgt);
+    skip.add(token_at(pos_ref + 5), pos_ref + 5, 0, true);
+    require(llama_process(reference.tgt, LLAMA_PROCESS_TYPE_DECODE, skip.get()) != 0, "the target refuses a row that does not continue its sequence");
+    printf("PASS %s: image at %d in an SJ-KVaRN draft cache, restore, 8 matching draft rounds, target guard kept\n", config.name, (int) p_img);
 }
 
 static void run_deferred_overflow(llama_model * model, const cache_config & config) {
@@ -3612,6 +4024,125 @@ static void run_tail_chunks(llama_model * model, const cache_config & config, ui
             config.name, ub, boundary / ub, remainder, cold_error, cache_error);
 }
 
+// LLAMA_KV_EMPTY_RESTORE_CLEAR is read on every restore, so the test can switch it
+static void empty_restore_flag(bool on) {
+#ifdef _WIN32
+    _putenv_s("LLAMA_KV_EMPTY_RESTORE_CLEAR", on ? "1" : "");
+#else
+    if (on) {
+        setenv("LLAMA_KV_EMPTY_RESTORE_CLEAR", "1", 1);
+    } else {
+        unsetenv("LLAMA_KV_EMPTY_RESTORE_CLEAR");
+    }
+#endif
+}
+
+// SJ-KVaRN 4/4 hybrid (Qwen35): an empty single-sequence state over a live sequence; device != nullptr runs it on that GPU.
+static void run_empty_seq_restore_sj(ggml_backend_dev_t device) {
+    llama_model_ptr sj_model(make_model(false, {}, LLM_ARCH_QWEN35, device));
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 512 * 3;
+    cp.n_batch = cp.n_ubatch = 8;
+    cp.n_seq_max = 3;
+    cp.n_threads = cp.n_threads_batch = 2;
+    cp.offload_kqv = device != nullptr;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.kv_unified = false;
+    cp.type_k = cp.type_v = GGML_TYPE_F16;
+    cp.sj_kvarn_bits_k = cp.sj_kvarn_bits_v = 4;
+    cp.sj_kvarn_body_type = GGML_TYPE_F32;
+    cp.sj_kvarn_staging_type = GGML_TYPE_TQ6_0;
+    cp.sj_kvarn_sink_type = GGML_TYPE_F16;
+    cp.sj_kvarn_sink = 128;
+    cp.sj_kvarn_tail = 128;
+    cp.sj_kvarn_tail_max = 256;
+    llama_context_ptr ctx(llama_init_from_model(sj_model.get(), cp));
+    require(ctx != nullptr, "create SJ-KVaRN empty restore context");
+    auto * hyb = dynamic_cast<llama_memory_hybrid *>(llama_get_memory(ctx.get()));
+    require(hyb != nullptr && hyb->get_mem_attn()->is_sj_kvarn(), "hybrid SJ-KVaRN memory");
+    auto snapshot = [&](llama_seq_id seq) {
+        std::vector<uint8_t> bytes(llama_state_seq_get_size(ctx.get(), seq));
+        require(!bytes.empty() && llama_state_seq_get_data(ctx.get(), bytes.data(), bytes.size(), seq) == bytes.size(), "save SJ-KVaRN empty restore fixture");
+        return bytes;
+    };
+    const auto empty = snapshot(0);
+    for (llama_seq_id seq : { 0, 2 }) {
+        common_batch batch(ctx.get());
+        for (llama_pos pos = 0; pos < 3; ++pos) { batch.add(token_at(pos + seq), pos, seq, true); }
+        require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "populate SJ-KVaRN restore sequence");
+    }
+    const auto populated = snapshot(0);
+    const auto other = snapshot(2);
+    empty_restore_flag(false);
+    require(llama_state_seq_set_data(ctx.get(), empty.data(), empty.size(), 0) == empty.size(), "SJ-KVaRN load empty sequence, flag off");
+    require(hyb->get_mem_attn()->seq_pos_max(0) == 2 && snapshot(2) == other, "SJ-KVaRN flag off: empty restore leaves attn KV as it was");
+    require(llama_state_seq_set_data(ctx.get(), populated.data(), populated.size(), 0) == populated.size(), "SJ-KVaRN restore populated sequence");
+    empty_restore_flag(true);
+    require(llama_state_seq_set_data(ctx.get(), empty.data(), empty.size(), 0) == empty.size(), "SJ-KVaRN load empty sequence over live destination");
+    require(hyb->get_mem_attn()->seq_pos_min(0) == -1 && hyb->get_mem_attn()->seq_pos_max(0) == -1 &&
+            llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == -1, "SJ-KVaRN empty restore removes destination KV");
+    require(snapshot(0) == empty && snapshot(2) == other, "SJ-KVaRN empty restore preserves other sequence bytes");
+    common_batch fresh(ctx.get());
+    fresh.add(token_at(0), 0, 0, true);
+    require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, fresh.get()) == 0, "SJ-KVaRN decode from pos 0 after empty restore");
+    require(llama_state_seq_set_data(ctx.get(), populated.data(), populated.size(), 0) == populated.size(), "SJ-KVaRN restore populated sequence, flag on");
+    require(snapshot(0) == populated && snapshot(2) == other, "SJ-KVaRN populated restore preserves other sequence");
+    empty_restore_flag(false);
+}
+
+static void run_empty_seq_restore() {
+    llama_model_ptr model(make_model(false, {}, LLM_ARCH_LLAMA));
+    size_t cases = 0;
+    for (auto type : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+        for (bool unified : { false, true }) {
+            auto cp = llama_context_default_params();
+            cp.n_ctx = 768;
+            cp.n_batch = cp.n_ubatch = 8;
+            cp.n_seq_max = 3;
+            cp.n_threads = cp.n_threads_batch = 2;
+            cp.offload_kqv = false;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.kv_unified = unified;
+            cp.type_k = cp.type_v = type;
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+            require(ctx != nullptr, "create empty restore context");
+            auto snapshot = [&](llama_seq_id seq) {
+                std::vector<uint8_t> bytes(llama_state_seq_get_size(ctx.get(), seq));
+                require(!bytes.empty() && llama_state_seq_get_data(ctx.get(), bytes.data(), bytes.size(), seq) == bytes.size(), "save empty restore fixture");
+                return bytes;
+            };
+            const auto empty = snapshot(0);
+            common_batch batch(ctx.get());
+            for (llama_seq_id seq : { 0, 2 }) {
+                for (llama_pos pos = 0; pos < 3; ++pos) { batch.add(token_at(pos + seq), pos, seq, true); }
+            }
+            require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "populate both restore sequences");
+            const auto populated = snapshot(0);
+            const auto other = snapshot(2);
+            for (auto flags : { llama_state_seq_flags(0), llama_state_seq_flags(LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) }) {
+                require(llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == 2, "destination has live rows before empty restore");
+                // flag off: the base behaviour, the destination keeps its cells
+                empty_restore_flag(false);
+                require(llama_state_seq_set_data_ext(ctx.get(), empty.data(), empty.size(), 0, flags) == empty.size(), "load empty sequence, flag off");
+                require(snapshot(0) == populated && snapshot(2) == other, "flag off: empty restore leaves the cache as it was");
+                empty_restore_flag(true);
+                require(llama_state_seq_set_data_ext(ctx.get(), empty.data(), empty.size(), 0, flags) == empty.size(), "load empty sequence over live destination");
+                require(llama_memory_seq_pos_min(llama_get_memory(ctx.get()), 0) == -1 &&
+                        llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == -1, "empty restore removes destination KV");
+                require(snapshot(0) == empty && snapshot(2) == other, "empty restore preserves other sequence bytes");
+                require(llama_state_seq_set_data(ctx.get(), populated.data(), populated.size(), 0) == populated.size(), "restore populated sequence with empty file streams");
+                require(snapshot(0) == populated && snapshot(2) == other, "empty file streams preserve populated restore and other sequence");
+                empty_restore_flag(false);
+                ++cases;
+            }
+        }
+    }
+    run_empty_seq_restore_sj(nullptr);
+    ++cases;
+    require(cases == 9, "all empty restore cases ran");
+    printf("EMPTY_SEQ_RESTORE CPU cases=9/9 f16 q8_0 sjkvarn4 unified split flag_off_keep empty_clear populated_restore other_sequence_bytes PASS\n");
+}
+
 static void run_memoryless_state(llama_model * model, const char * path) {
     auto cp = llama_context_default_params();
     cp.n_ctx = 512;
@@ -3676,10 +4207,144 @@ static void run_memoryless_state(llama_model * model, const char * path) {
     printf("PASS shared Gemma KV and memoryless sequence files: zero/two tokens, count probe, exact restore, malformed payload and capacity refusal\n");
 }
 
+// [V08-M] port of 82e8d4386: LLAMA_MTP_CHAIN_MERGE=1 keeps the chain's draft tokens, rows (within rounding) and the
+// stored K/V of a Qwen3.5 chain decode, engages only on exactly "1" with catch-up rows present, and survives graph reuse.
+static bool chain_merge_eval(ggml_tensor * tensor, bool ask, void * user_data) {
+    const bool merged = std::strncmp(tensor->name, "mtp_chain_merged_first", 22) == 0;
+    if (ask) { return merged; }
+    if (merged) { ++*static_cast<size_t *>(user_data); }
+    return true;
+}
+
+static void run_chain_merge(bool cuda) {
+    struct env_restore {
+        std::string merge = common_get_env("LLAMA_MTP_CHAIN_MERGE");
+        ~env_restore() { common_set_env("LLAMA_MTP_CHAIN_MERGE", merge); }
+    } env;
+    common_set_env("LLAMA_MTP_CHAIN_MERGE", "0");
+    auto * device = cuda ? ggml_backend_dev_by_name("CUDA0") : nullptr;
+    require(!cuda || (device && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU), "merge CUDA0 is required");
+    llama_model_ptr model(make_model(false, {}, LLM_ARCH_QWEN35, device));
+    const cache_config configs[] = {
+        { "f16/f16", GGML_TYPE_F16, GGML_TYPE_F16 },
+        { "q8_0/q8_0", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+    };
+    auto close_rows = [](const std::vector<float> & got, const std::vector<float> & expected) {
+        require(got.size() == expected.size(), "merge row shape");
+        for (size_t i = 0; i < got.size(); ++i) {
+            require(std::isfinite(got[i]) && std::isfinite(expected[i]) &&
+                    std::abs(got[i] - expected[i]) <= 1e-3f * (1.0f + std::abs(expected[i])), "merge preserves row math");
+        }
+    };
+    for (const auto & config : configs) {
+        size_t merged_nodes = 0, cases = 0;
+        contexts reference(model.get(), config, 16, COMMON_SPECULATIVE_TYPE_DRAFT_MTP, 16, 1, 512);
+        contexts candidate(model.get(), config, 16, COMMON_SPECULATIVE_TYPE_DRAFT_MTP, 16, 1, 512,
+                nullptr, nullptr, false, chain_merge_eval, &merged_nodes);
+        require(llama_set_sampler(reference.dft, 0, nullptr) && llama_set_sampler(candidate.dft, 0, nullptr), "detach direct merge samplers");
+        // The common MTP driver can defer prefill; seed the draft KV directly.
+        std::vector<float> prefix_hidden(7*n_embd);
+        for (int row = 0; row < 7; ++row) {
+            for (size_t col = 0; col < n_embd; ++col) { prefix_hidden[size_t(row)*n_embd + col] = float(row + 1) / float(col + 7); }
+        }
+        for (auto * ctx : { reference.dft, candidate.dft }) {
+            llama_set_mtp_chain(ctx, false);
+            common_batch batch(ctx);
+            for (int row = 0; row < 7; ++row) {
+                const int i = batch.add(token_at(row), row, 0, row == 6);
+                require(batch.set_embd(i, { prefix_hidden.data() + size_t(row)*n_embd, 1, n_embd }), "attach merge prefix input");
+            }
+            require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, checked_embedding_batch(batch, prefix_hidden, n_embd)) == 0,
+                    "seed merge draft prefix");
+            require(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) == 6, "merge prefix stores seven real draft rows");
+        }
+        const auto prefix_reference = save(reference.dft, 0), prefix_candidate = save(candidate.dft, 0);
+        const llama_pos begin = llama_memory_seq_pos_max(llama_get_memory(reference.dft), 0) + 1;
+        require(begin == 7 && llama_memory_seq_pos_max(llama_get_memory(candidate.dft), 0) + 1 == begin,
+                "merge draft prefixes agree");
+        auto restore_prefix = [begin](llama_context * ctx, const std::vector<uint8_t> & state) {
+            require(llama_state_seq_set_data_ext(ctx, state.data(), state.size(), 0,
+                    LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) == state.size(), "merge restores draft prefix");
+            require(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) == begin - 1, "merge restore removes later draft rows");
+        };
+        for (int catchup : { 0, 1, 3 }) {
+            for (int depth : { 1, 3 }) {
+                for (int top_k : { 0, 4 }) {
+                    const float uniforms[] = { 0.173f, 0.619f, 0.937f };
+                    const size_t payload = top_k ? LLAMA_MTP_CHAIN_ROW(top_k) : 2;
+                    std::vector<float> hidden(size_t(catchup + depth) * n_embd, 1000.0f);
+                    for (int row = 0; row <= catchup; ++row) {
+                        for (size_t col = 0; col < n_embd; ++col) { hidden[size_t(row)*n_embd + col] = float(row + 1) / float(col + 7); }
+                    }
+                    auto decode = [&](llama_context * ctx) {
+                        common_batch batch(ctx);
+                        for (int row = 0; row < catchup + depth; ++row) {
+                            const int i = batch.add(row <= catchup ? token_at(begin + row) : 0, begin + row, 0, row >= catchup);
+                            require(batch.set_embd(i, { hidden.data() + size_t(row)*n_embd, 1, n_embd }), "attach merge input");
+                        }
+                        llama_set_mtp_chain_sampling(ctx, top_k, 1.0f, 0.95f, 0.0f, uniforms, depth);
+                        llama_set_mtp_chain(ctx, true);
+                        require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, checked_embedding_batch(batch, hidden, n_embd)) == 0, "merge chain decode");
+                        const float * logits = llama_get_logits(ctx), * rows = llama_get_embeddings_nextn(ctx);
+                        require(logits && rows, "merge outputs exist");
+                        return std::make_pair(std::vector<float>(logits, logits + depth*payload),
+                                std::vector<float>(rows, rows + depth*n_embd));
+                    };
+                    restore_prefix(reference.dft, prefix_reference);
+                    common_set_env("LLAMA_MTP_CHAIN_MERGE", "0");
+                    const auto expected = decode(reference.dft);
+                    bool was_enabled = false;
+                    for (const char * mode : { "0", "1", "1", "0", "yes", "1" }) {
+                        restore_prefix(candidate.dft, prefix_candidate);
+                        const size_t before = merged_nodes;
+                        const auto reused = llama_perf_context(candidate.dft).n_reused;
+                        common_set_env("LLAMA_MTP_CHAIN_MERGE", mode);
+                        const auto got = decode(candidate.dft);
+                        const bool enabled = std::strcmp(mode, "1") == 0;
+                        require(candidate.dft->get_cparams().mtp_chain_merge == enabled, "merge requires exact opt-in");
+                        if (merged_nodes - before != size_t(enabled && catchup > 0)) {
+                            fprintf(stderr, "MTP_CHAIN_MERGE %s %s catchup=%d depth=%d top_k=%d mode=%s merged_blocks=%zu expected=%d reused=%lld\n",
+                                    cuda ? "CUDA0" : "CPU", config.name, catchup, depth, top_k, mode,
+                                    merged_nodes - before, int(enabled && catchup > 0),
+                                    (long long) (llama_perf_context(candidate.dft).n_reused - reused));
+                        }
+                        require(merged_nodes - before == size_t(enabled && catchup > 0), "merged block actually executes or falls back");
+                        require(!enabled || !was_enabled || llama_perf_context(candidate.dft).n_reused > reused, "merged graph is reused after restore");
+                        was_enabled = enabled;
+                        close_rows(got.first, expected.first);
+                        close_rows(got.second, expected.second);
+                        for (int row = 0; row < depth; ++row) { require(got.first[row*payload] == expected.first[row*payload], "merge chosen draft token"); }
+                    }
+                    // A scalar continuation reads the K/V written by the catch-up and chain rows.
+                    std::vector<float> continuation(n_embd, 0.25f);
+                    std::vector<float> expected_next;
+                    for (auto * ctx : { reference.dft, candidate.dft }) {
+                        llama_set_mtp_chain(ctx, false);
+                        llama_set_mtp_chain_sampling(ctx, 0, 1.0f, 1.0f, 0.0f, nullptr, 0);
+                        require(!ctx->get_cparams().mtp_chain_merge, "scalar decode clears merge");
+                        common_batch batch(ctx);
+                        const int row = batch.add(token_at(begin + catchup + depth), begin + catchup + depth, 0, true);
+                        require(batch.set_embd(row, { continuation.data(), 1, n_embd }), "attach merge continuation");
+                        require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, checked_embedding_batch(batch, continuation, n_embd)) == 0, "merge scalar continuation");
+                        const float * logits = llama_get_logits(ctx);
+                        require(logits, "merge continuation output");
+                        const std::vector<float> next(logits, logits + n_vocab);
+                        if (expected_next.empty()) { expected_next = next; } else { close_rows(next, expected_next); }
+                    }
+                    ++cases;
+                }
+            }
+        }
+        require(cases == 12 && merged_nodes == 24, "all merge cases and actual combined blocks ran");
+        printf("MTP_CHAIN_MERGE %s %s cases=12/12 merged_blocks=24 greedy_sampled rounding_budget restore reuse optin_fallback continuation PASS\n", cuda ? "CUDA0" : "CPU", config.name);
+    }
+}
+
 int main(int argc, char ** argv) {
     const bool reserve_probe = (argc == 4 || argc == 5) && std::strcmp(argv[1], "--reserve-probe") == 0;
     common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
     llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        if (std::strstr(text, "graph_reserve: reserving a graph for ubatch") != nullptr) { ++graph_reservations; }
         if (std::strstr(text, "draft vocabulary shortlist: 16 of 32 tokens ") != nullptr) { ++half_vocab_maps; }
         if (std::strstr(text, "compact draft head: type f32, n_sel 16,") != nullptr) { ++half_vocab_compact_heads; }
         if (std::strstr(text, "MTP pool store-only inputs validated (") != nullptr) { ++pool_store_fills; }
@@ -3712,15 +4377,37 @@ int main(int argc, char ** argv) {
     const bool pool_store_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-pool-store-cuda-only") == 0;
     if (pin_host) { common_set_env("LLAMA_MTP_PIN_BORROWED_HOST", "1"); }
     const bool indexer_layout_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-indexer-layout-cuda-only") == 0;
+    const bool selfcommit_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-selfcommit-cuda-only") == 0;
     const bool pool_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-pool-cuda-only") == 0;
     const bool compact_pool_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-compact-pool-cuda-only") == 0;
     const bool defer_math_cuda = argc == 3 && std::strcmp(argv[1], "--bookkeep-defer-math-cuda") == 0;
+    const bool chain_merge = argc == 2 && (std::strcmp(argv[1], "--chain-merge-only") == 0 || std::strcmp(argv[1], "--chain-merge-cuda-only") == 0);
+    const bool chain_merge_cuda = chain_merge && std::strcmp(argv[1], "--chain-merge-cuda-only") == 0;
     if (cuda_sharing || feedback_cuda || pipe_cuda || chain_cuda || compact_cuda || full_head_cuda || pool_store_cuda || pool_cuda ||
-            defer_math_cuda || indexer_layout_cuda || compact_pool_cuda) { ggml_backend_load_all(); }
+            defer_math_cuda || indexer_layout_cuda || selfcommit_cuda || compact_pool_cuda || chain_merge_cuda) { ggml_backend_load_all(); }
     llama_backend_init();
     int failed = 0;
     llama_model * model = nullptr;
     try {
+        if (chain_merge) {
+            run_chain_merge(chain_merge_cuda);
+            llama_backend_free();
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--empty-seq-restore-only") == 0) {
+            run_empty_seq_restore();
+            llama_backend_free();
+            return 0;
+        }
+        if (argc == 4 && std::strcmp(argv[1], "--empty-seq-restore-only") == 0 && std::strcmp(argv[2], "--device") == 0) {
+            ggml_backend_load_all();
+            ggml_backend_dev_t device = ggml_backend_dev_by_name(argv[3]);
+            require(device != nullptr && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU, "requested GPU device exists");
+            run_empty_seq_restore_sj(device);
+            printf("EMPTY_SEQ_RESTORE %s sjkvarn4 flag_off_keep empty_clear decode_pos0 other_sequence_bytes PASS\n", argv[3]);
+            llama_backend_free();
+            return 0;
+        }
         if (argc >= 2 && std::strcmp(argv[1], "--tail-chunks") == 0) {
             ggml_backend_dev_t device = nullptr;
             if (argc == 4 && std::strcmp(argv[2], "--device") == 0) {
@@ -3751,6 +4438,44 @@ int main(int argc, char ** argv) {
             llama_backend_free();
             return failed ? 1 : 0;
         }
+        if (argc >= 2 && std::strcmp(argv[1], "--sj-draft") == 0) {
+            // the SJ-KVaRN draft cache cases (chained drafting, image gap with save/restore) on one device
+            ggml_backend_dev_t device = nullptr;
+            if (argc == 4 && std::strcmp(argv[2], "--device") == 0) {
+                ggml_backend_load_all();
+                device = ggml_backend_dev_by_name(argv[3]);
+                require(device != nullptr && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU, "requested GPU device exists");
+            } else {
+                require(argc == 2, "usage: --sj-draft [--device CUDA0]");
+            }
+            model = make_model(false, {}, LLM_ARCH_QWEN35, device);
+            const cache_config configs[] = {
+                { "SJ-KVaRN 4/4", GGML_TYPE_F16, GGML_TYPE_F16, 4, 4 },
+                { "SJ-KVaRN 3/3t", GGML_TYPE_F16, GGML_TYPE_F16, 3, 3, GGML_TYPE_I16 },
+                { "SJ-KVaRN 3/2t", GGML_TYPE_F16, GGML_TYPE_F16, 3, 2, GGML_TYPE_I16 },
+            };
+            for (const auto & config : configs) {
+                for (llama_pos prompt_end : { 520, 212, 100 }) {
+                    try {
+                        run_sj_draft_chain(model, config, prompt_end);
+                    } catch (const std::exception & error) {
+                        fprintf(stderr, "FAIL %s (SJ-KVaRN draft chain to %d): %s\n", config.name, (int) prompt_end, error.what());
+                        ++failed;
+                    }
+                }
+                for (llama_pos p_img : { 4, 0 }) {
+                    try {
+                        run_image_gap(model, config, p_img);
+                    } catch (const std::exception & error) {
+                        fprintf(stderr, "FAIL %s (image gap at %d): %s\n", config.name, (int) p_img, error.what());
+                        ++failed;
+                    }
+                }
+            }
+            llama_model_free(model);
+            llama_backend_free();
+            return failed ? 1 : 0;
+        }
         if (reserve_probe) {
             run_reserve_probe(std::stoul(argv[2]), std::stoul(argv[3]), argc == 5 ? argv[4] : nullptr);
             llama_backend_free();
@@ -3768,6 +4493,11 @@ int main(int argc, char ** argv) {
         }
         if (indexer_layout_cuda || (argc == 2 && std::strcmp(argv[1], "--qwen4exp-indexer-layout-only") == 0)) {
             run_qwen4exp_indexer_layout(indexer_layout_cuda);
+            llama_backend_free();
+            return 0;
+        }
+        if (selfcommit_cuda || (argc == 2 && std::strcmp(argv[1], "--qwen4exp-selfcommit-only") == 0)) {
+            run_qwen4exp_selfcommit(selfcommit_cuda);
             llama_backend_free();
             return 0;
         }
@@ -3872,6 +4602,7 @@ int main(int argc, char ** argv) {
             llama_backend_free();
             return 0;
         }
+        run_empty_seq_restore();
         run_failed_helper(model);
         const cache_config configs[] = {
             { "q8_0/q8_0", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
@@ -3892,6 +4623,23 @@ int main(int argc, char ** argv) {
                     run_case(model, config, deferred);
                 } catch (const std::exception & error) {
                     fprintf(stderr, "FAIL %s (%s): %s\n", config.name, deferred ? "deferred" : "batch", error.what());
+                    ++failed;
+                }
+            }
+            if (config.sj_k) {
+                try {
+                    run_sj_draft_chain(model, config, 520); // past sink + tail: sealed records
+                    run_sj_draft_chain(model, config, 212); // past the sink, inside sink + tail: no sealed records yet
+                    run_sj_draft_chain(model, config, 100); // inside the sink
+                } catch (const std::exception & error) {
+                    fprintf(stderr, "FAIL %s (SJ-KVaRN draft chain): %s\n", config.name, error.what());
+                    ++failed;
+                }
+                try {
+                    run_image_gap(model, config, 4); // text before the image
+                    run_image_gap(model, config, 0); // the image first: the first draft cell is not at position 0
+                } catch (const std::exception & error) {
+                    fprintf(stderr, "FAIL %s (image gap): %s\n", config.name, error.what());
                     ++failed;
                 }
             }

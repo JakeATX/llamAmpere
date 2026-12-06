@@ -72,22 +72,21 @@ requests at once need more slots:
 llama-server --preset 24dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf -np 4
 # one long-context user plus two others (a reserved 262,144 slot and two slots sharing the rest)
 llama-server --preset 24dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf -np 3 -c 352256 --slot-ctx 262144,0,0
-# Inkling 2 Mini, 24 GB card: up to 4 users, 106,496 tokens each, separate KV per user (drafter off)
+# Inkling 2 Mini, 24 GB card: up to 4 users, 106,496 tokens each, separate KV per user (drafter off at this size)
 llama-server --preset 24ink-mu4 -m /path/to/Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf
-# Inkling 2 Mini, same thing from the one-user preset (v0.8.0.4+; earlier releases refuse -np with 24ink)
-llama-server --preset 24ink -m /path/to/Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf -np 4
+# Inkling 2 Mini, 4 users with shorter context: the drafter fits and stays on (v0.8.0.5+)
+llama-server --preset 24ink -m /path/to/Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf -np 4 -c 98304
 ```
 
 - `-np N` on 24dense switches the drafter to its multi-user settings (window 4096, depth 4 to 5), so one user alone
   runs a little slower than with the one-slot preset. Total output with several users at once is higher.
 - From v0.8.0.4, `--preset 24ink -np 2` to `-np 4` uses the 24ink-mu4 settings; earlier releases refuse to start and
   name `--preset 24ink-mu4`.
-- Experimental, off by default: `LLAMA_MU4_DRAFTER=1` makes 24ink-mu4 (and `24ink -np 2` to `4`) keep the DSpark
-  drafter when a memory estimate says it fits at your `-c` and slot count; the start-up log prints the estimate and
-  the largest `-c` that keeps it (5.4 bpw file: 244,154 at 4 slots; the 4.4 bpw file fits at the default
-  4 x 106,496). In our tests with 4 users at 100K-token prompts some replies fell into repeating one word or line
-  until the server's repeat guard stopped them, which never happened without the drafter. It stays off by default
-  until that is fixed; leave it off for now.
+- From v0.8.0.5, `24ink-mu4` (and `--preset 24ink -np 2` to `4`) keeps the DSpark drafter whenever a memory estimate says it fits at your `-c` and slot
+  count, and drops it otherwise; the start-up log prints the estimate and the largest `-c` that keeps it (with the
+  5.4 bpw file: 244,154 at 4 slots, 317,650 at 2 slots; the default 4 x 106,496 is above that). `LLAMA_MU4_DRAFTER=0`
+  turns it off. Measured on an RTX 3090 at 300 W (warm, 5,120-token replies, 2 runs each, total tokens/s, drafter
+  kept vs off): 4 users x 3K 199-208 vs 181-182; 4 users x 16K 177-216 vs 176-177; 2 users x 100K 136-144 vs 115-116.
 - Inkling with several users is still being sped up: each user runs well below one-user speed, and with 2 users
   at 100K the total is still a little below one user alone.
 - The 8, 10, 12 and 16 GB presets serve one request at a time (`-np` above 1 is refused); multi-user on small cards is

@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include <dirent.h>
 #include <pthread.h>
 #include <sched.h>
 #include <immintrin.h>
@@ -120,7 +121,107 @@ static void make_proj(proj & p, ggml_type type, int64_t n_in, int64_t n_out, int
     }
 }
 
+// fork CPUSPLIT88 (port of cec508989 + 6881154e6): --affinity [--ggml-pin] under taskset checks that every CPU split
+// pool worker and the caller stay inside the incoming allowed cpu set. Runs with GGML_MOE_CPU_SPLIT_ALLOWED_ONLY=1
+// (the base default does not promise this); exit 0 PASS, 1 FAIL.
+static bool affinity_mask(pid_t tid, const char * stage, const cpu_set_t * allowed = nullptr) {
+    cpu_set_t mask;
+    if (sched_getaffinity(tid, sizeof(mask), &mask) != 0) { perror("sched_getaffinity"); return false; }
+    bool ok = CPU_COUNT(&mask) > 0;
+    printf("affinity %s tid=%d cpus=", stage, (int) tid);
+    const char * sep = "";
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &mask)) { continue; }
+        printf("%s%d", sep, cpu); sep = ",";
+        if (allowed && !CPU_ISSET(cpu, allowed)) { ok = false; }
+    }
+    printf(" subset=%d\n", ok);
+    return ok;
+}
+
+static std::vector<pid_t> affinity_tasks() {
+    std::vector<pid_t> tids;
+    DIR * dir = opendir("/proc/self/task");
+    if (!dir) { return tids; }
+    while (dirent * entry = readdir(dir)) {
+        char * end = nullptr;
+        const long tid = strtol(entry->d_name, &end, 10);
+        if (tid > 0 && end && !*end) { tids.push_back((pid_t) tid); }
+    }
+    closedir(dir);
+    return tids;
+}
+
+static int affinity_check(bool ggml_pin) {
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) { perror("sched_getaffinity"); return 1; }
+    bool ok = affinity_mask(0, "incoming");
+    if (setenv("GGML_MOE_CPU_SPLIT_ALLOWED_ONLY", "1", 1) != 0 ||
+            setenv("GGML_MOE_CPU_SPLIT_ITEM_BARRIER", "0", 1) != 0 ||
+            setenv("GGML_MOE_CPU_SPLIT_SCHEDULE", "0", 1) != 0 ||
+            setenv("GGML_MOE_CPU_SPLIT_HOST", "0", 1) != 0) { return 1; }
+    ggml_cpu_init();
+    if (ggml_pin) {
+        const char * expert_pin = getenv("GGML_CPU_EXPERT_PIN");
+        const char * fence = getenv("GGML_CPU_CARD_FENCE");
+        if (!expert_pin || strcmp(expert_pin, "1") || !fence || strcmp(fence, "0") ||
+                CPU_COUNT(&allowed) < 2) { return 1; }
+        // Use ggml's real caller placement, including its OpenMP path.
+        ggml_init_params params = {1u << 20, nullptr, false};
+        ggml_context * ctx = ggml_init(params);
+        if (!ctx) { return 1; }
+        ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4096);
+        ggml_set_f32(x, 1.0f);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, ggml_add(ctx, x, x));
+        const auto status = ggml_graph_compute_with_ctx(ctx, graph, 2);
+        ggml_free(ctx);
+        if (status != GGML_STATUS_SUCCESS) { return 1; }
+        cpu_set_t pinned;
+        if (sched_getaffinity(0, sizeof(pinned), &pinned) != 0 || CPU_COUNT(&pinned) != 1) {
+            fprintf(stderr, "ggml graph did not pin the caller to one CPU\n");
+            return 1;
+        }
+    }
+    ok &= affinity_mask(0, "pool-start", &allowed);
+    const auto before = affinity_tasks();
+    if (before.empty()) { return 1; }
+    constexpr size_t width = 256;
+    alignas(128) static moe_cs_job job = {};
+    std::vector<float> x(MOE_CS_MAX_ROUTES * width, 0.25f), out(x.size());
+    if (!moe_cs_start(&job, x.data(), width, out.data(), width, width, width)) { return 1; }
+    static proj projections[3];
+    moe_cs_role roles[3];
+    for (int k = 0; k < 3; ++k) {
+        auto & p = projections[k];
+        make_proj(p, GGML_TYPE_Q4_0, width, width, 1);
+        roles[k].type = p.type; roles[k].n_in = p.n_in; roles[k].n_out = p.n_out; roles[k].n_expert = 1;
+        roles[k].row_bytes = p.row_bytes; roles[k].src = p.src.data();
+    }
+    if (!moe_cs_register_layer(0, roles)) { return 1; }
+    const int expert = 0;
+    double ns = 0, phases[4] = {};
+    // Every worker passes a job barrier after it sets its affinity.
+    if (!moe_cs_bench(0, &expert, 1, 1, 1, &ns, phases)) { return 1; }
+    int workers = 0;
+    for (pid_t tid : affinity_tasks()) {
+        if (std::find(before.begin(), before.end(), tid) != before.end()) { continue; }
+        ++workers;
+        ok &= affinity_mask(tid, "worker", &allowed);
+    }
+    ok &= affinity_mask(0, "caller-after", &allowed);
+    ok &= workers == moe_cs_threads() && workers > 0 && workers <= CPU_COUNT(&allowed);
+    printf("affinity pool_threads=%d observed_workers=%d ggml_pin=%d result=%s\n",
+            moe_cs_threads(), workers, ggml_pin, ok ? "PASS" : "FAIL");
+    fflush(stdout);
+    // Pool threads retain the fixture's buffers until process exit.
+    std::_Exit(ok ? 0 : 1);
+}
+
 int main(int argc, char ** argv) {
+    if (argc >= 2 && strcmp(argv[1], "--affinity") == 0) {
+        return affinity_check(argc == 3 && strcmp(argv[2], "--ggml-pin") == 0);
+    }
     if (argc < 2) {
         fprintf(stderr, "usage: %s <cpu,cpu,...> [ram MiB, default 2048] [experts, default 128] [check|time] [output file]\n", argv[0]);
         return 2;

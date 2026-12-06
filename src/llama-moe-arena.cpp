@@ -1,4 +1,6 @@
 #include "llama-moe-arena.h"
+#include "llama-ext.h"
+#include "llama-moe-nvme-stripe.h"
 #include "llama-impl.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -195,6 +197,20 @@ void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & cop
             items.push_back({ i, a, std::min(last, a + chunk) });
         }
     }
+    // LLAMA_MOE_ARENA_STRIPE=1 (default off; needs LLAMA_MOE_NVME_STRIPE2, and LLAMA_MOE_ARENA_FASTLOAD=1, the only caller of
+    // this parallel load in the model loader): the arena reads alternate stripes from the
+    // second drive's copy of the model file (same reader as the NVMe tier). A copy whose expert range differs is not used.
+    std::vector<std::shared_ptr<llama_moe_nvme_stripe>> stripes(copies.size());
+    if (arena_env_size("LLAMA_MOE_ARENA_STRIPE", 0, 0, 1) != 0) {
+        for (size_t i = 0; i < copies.size(); ++i) {
+            const auto & c = copies[i];
+            stripes[i] = llama_moe_nvme_stripe_for_fd(c.fd);
+            if (stripes[i] && !stripes[i]->verify_range(c.fd, c.src_offset, c.expert_bytes * (size_t) c.n_expert)) {
+                LLAMA_LOG_WARN("%s: the second copy differs in an expert range, that tensor is read from the model file\n", __func__);
+                stripes[i].reset();
+            }
+        }
+    }
     std::atomic<size_t> next{0}, done{0}, read_total{0};
     std::atomic<bool> stop{false};
     std::mutex error_mu;
@@ -222,9 +238,11 @@ void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & cop
             size_t got = 0;
             const size_t len = it.last - it.first;
             while (got < len) {
-                const ssize_t r = pread(fd, buf + got, len - got, (off_t) (it.first + got));
+                const ssize_t r = stripes[it.copy]
+                        ? (ssize_t) stripes[it.copy]->read_at(fd, buf + got, len - got, (int64_t) (it.first + got))
+                        : pread(fd, buf + got, len - got, (off_t) (it.first + got));
                 if (r < 0 && errno == EINTR) { continue; }
-                if (r < 0 && direct && errno == EINVAL && got == 0) {
+                if (r < 0 && direct && fd != c.fd && errno == EINVAL && got == 0) { // once: a second EINVAL on the buffered fd is a failure
                     // the filesystem refused this direct read: use buffered reads for it
                     direct_failed = 1;
                     fd = c.fd;
@@ -232,6 +250,19 @@ void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & cop
                 }
                 if (r <= 0) { break; }
                 got += (size_t) r;
+            }
+            if (stripes[it.copy] && it.first + got < need_end) {
+                // a striped read that came back short (e.g. EINVAL from the model file's direct descriptor after the
+                // copy's stripes were read): read this item again with plain buffered reads, as the plain path would
+                direct_failed = 1;
+                fd = c.fd;
+                got = 0;
+                while (got < len) {
+                    const ssize_t r = pread(fd, buf + got, len - got, (off_t) (it.first + got));
+                    if (r < 0 && errno == EINTR) { continue; }
+                    if (r <= 0) { break; }
+                    got += (size_t) r;
+                }
             }
             if (it.first + got < need_end) {
                 fail("short read while loading the expert arena");
@@ -283,6 +314,9 @@ void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & cop
     stats.threads = threads;
     stats.chunk = chunk;
     stats.direct = any_direct && !direct_failed.load();
+    if (std::any_of(stripes.begin(), stripes.end(), [](const auto & s) { return s != nullptr; })) {
+        llama_moe_nvme_stripe_print_engaged("arena load");
+    }
 #else
     (void) copies; (void) progress; (void) user; (void) ram_floor; (void) stats;
     throw std::runtime_error("parallel expert arena load requires POSIX");
@@ -449,8 +483,8 @@ size_t llama_moe_arena::available_memory() {
     const ram_view view = read_ram_view("/proc/meminfo", "/sys/fs/cgroup", arena_cgroup_rel());
     // Say it once, the first time the group limit is the tighter figure: from then on every RAM gate may decide
     // differently from what MemAvailable alone would give.
-    static std::atomic<bool> said { false };
-    if (!view.group.empty() && !said.exchange(true)) {
+    static std::atomic<int> said{-1};
+    if (!view.group.empty() && llama_log_once(said)) {
         LLAMA_LOG_WARN("%s: [RAM] usable RAM is %.1f GiB, not MemAvailable %.1f GiB: cgroup limit in %s "
                 "(LLAMA_RAM_AVAIL_SOURCE=meminfo ignores the group)\n", __func__,
                 view.available / double(1ull << 30), view.meminfo / double(1ull << 30), view.group.c_str());
@@ -469,6 +503,21 @@ size_t llama_moe_arena::available_memory() {
     return 0;
 #else
     return 0;
+#endif
+}
+
+bool llama_host_ram_cgroup(uint64_t * limit, uint64_t * room) {
+#ifdef __linux__
+    const llama_moe_arena::ram_view view = llama_moe_arena::read_ram_view("/proc/meminfo", "/sys/fs/cgroup", arena_cgroup_rel());
+    if (view.limit == UINT64_MAX) {
+        return false;
+    }
+    if (limit) { *limit = view.limit; }
+    if (room)  { *room  = view.cgroup; }
+    return true;
+#else
+    (void) limit; (void) room;
+    return false;
 #endif
 }
 
@@ -679,6 +728,68 @@ llama_moe_arena::~llama_moe_arena() {
 #ifndef _WIN32
     if (data) { munmap(data, size); }
 #endif
+}
+
+namespace {
+struct qwen4_default { const char * name; const char * value; };
+
+int apply_qwen4_default_table(const qwen4_default * table, size_t n) {
+    int applied = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (getenv(table[i].name) != nullptr) { continue; }
+#ifdef _WIN32
+        if (_putenv_s(table[i].name, table[i].value) == 0) { applied++; }
+#else
+        if (setenv(table[i].name, table[i].value, 0) == 0) { applied++; }
+#endif
+    }
+    return applied;
+}
+} // namespace
+
+// fork (QWEN4DAY0 12-04): the Qwen4 runtime switches the day-0 speed and correctness runs used, applied only to Qwen4 files
+// (tokenizer pre "qwen4"): Flash-Next keeps the cand36 defaults (arena table only). NAME=0 turns one off;
+// LLAMA_FLASHNEXT_DEFAULTS=0 turns all off.
+void llama_qwen4exp_apply_runtime_defaults() {
+    if (const char * master = getenv("LLAMA_FLASHNEXT_DEFAULTS"); master && strcmp(master, "0") == 0) { return; }
+    static bool done = false;
+    if (done) { return; }
+    done = true;
+    static const qwen4_default table[] = {
+        // exact prompt and decode kernels
+        { "GGML_CUDA_CONCAT_TILE",                "1" },
+        { "GGML_CUDA_NORM_CAST",                  "1" },
+        { "GGML_CUDA_LID_EXACT",                  "1" },
+        { "GGML_CUDA_GET_ROWS_NARROW",            "1" },
+        { "GGML_CUDA_GDN_R16",                    "1" },
+        { "GGML_CUDA_TOPK_SELECT",                "1" },
+        { "GGML_CUDA_TOPK_AMPERE",                "1" },   // deterministic radix top-k (off for other arches)
+        { "GGML_CUDA_GATED_NORM_SILU",            "1" },   // gated RMS norm fusion for the SILU gate (Qwen4 GDN output)
+        // routers stored as BF16 when every value is exactly BF16 (the loader checks; F32 sum order kept by FROWS_BF16_F32_ORDER),
+        // as in the Flash-Next table (exact: same values, F32 sum order)
+        { "GGML_CUDA_FROWS",                      "1" },
+        { "GGML_CUDA_FROWS_BF16_F32_ORDER",       "1" },
+        { "LLAMA_QWEN_ROUTER_BF16",               "1" },
+        { "GGML_CUDA_FA_SPARSE_G16",              "4" },
+        { "LLAMA_HC_BF16_ONCE",                   "1" },
+        { "LLAMA_QSA_POOL_RANGE",                 "1" },
+        { "LLAMA_QSA_SEL_DIRECT",                 "1" },
+        { "LLAMA_PREFETCH_THREADS",               "8" },
+        { "GGML_CUDA_KQ_TC",                      "q4_K,q5_K,q6_K" },
+        { "GGML_CUDA_KQ_TC_WARPS",                "4" },
+        { "GGML_CUDA_HC_UP_Q8",                   "1" },
+        { "GGML_CUDA_KQ_ROWS",                    "1" },
+        { "LLAMA_MALLOC_TRIM",                    "1" },
+        { "LLAMA_QSA_POOL_COMPACT",               "1" },
+        { "LLAMA_SJKVARN_EXACT_CKPT",              "1" },
+        { "LLAMA_MTP_PIN_BORROWED_HOST",          "1" },
+        { "LLAMA_MTP_COMPAT_REUSE",               "1" },
+        { "LLAMA_MTP_EH_BATCH",                   "1" },
+        { "LLAMA_MTP_DRAFT_COMPUTE_LEAN",         "1" },
+    };
+    const int applied = apply_qwen4_default_table(table, sizeof(table) / sizeof(table[0]));
+    LLAMA_LOG_INFO("%s: Qwen4Exp runtime defaults: %d switches turned on (NAME=0 turns one off; set LLAMA_FLASHNEXT_DEFAULTS=0 for none)\n",
+            __func__, applied);
 }
 
 void llama_moe_arena_apply_flashnext_defaults() {

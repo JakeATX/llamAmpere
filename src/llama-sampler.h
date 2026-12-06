@@ -35,6 +35,9 @@ struct llama_sampler_chain {
 
     mutable int32_t n_sample;
 
+    // fork HOSTCPU-2: per-child (host us, calls); filled only under LLAMA_BOOKKEEP_TIMING=1
+    std::vector<std::pair<int64_t, uint64_t>> child_perf;
+
 };
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
@@ -54,3 +57,9 @@ bool llama_sampler_is_greedy_chain(const llama_sampler * sampler);
 // A bare greedy chain shares one argmax over all output rows; a biased one needs its own row block,
 // because the bias has to be added to its rows before the argmax.
 bool llama_sampler_is_argmax_chain(const llama_sampler * sampler);
+
+// True when all members of the chain run on the backend and it is safe for exact hot/cold head pruning:
+//   > 0 : exact top-K sufficient (greedy -> 1, or backend chain starting with top-k(K))
+//   -2  : pure backend full-vocab chain without top-k prefix (safe only in mass mode)
+//   -1  : exact full logits required (CPU tail, penalties, logit-bias, or unsupported chain)
+int32_t llama_sampler_hotcold_budget(const llama_sampler * sampler);

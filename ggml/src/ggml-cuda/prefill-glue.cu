@@ -5,6 +5,9 @@
 
 #include "prefill-glue.cuh"
 #include "prefill-glue-dev.cuh"
+#include "ai-prefill-fuse.cuh"
+#include "ai-prefill-fuse-graph.h"
+#include "ai-act-outlier.cuh"
 #include "ggml-backend-impl.h"
 #include "ai4-mm.cuh"
 #include "unary.cuh"
@@ -15,6 +18,7 @@
 #include "nvfp4pf.cuh"
 #include "nvfp4-pf-fast.cuh"
 #include "nvfp4pf-kern.cuh"
+#include "q8tc.cuh"
 
 #include <algorithm>
 #include <cstdlib>
@@ -22,6 +26,13 @@
 #include <vector>
 
 namespace {
+
+static_assert(AI_PREFILL_VARIANT_AI65_S128 == 4 && AI_PREFILL_VARIANT_AI65_S128 > 3,
+    "AI_PREFILL_VARIANT_AI65_S128 must not collide with legacy AI4 variants 0..3");
+
+// Bit stored in prefill_act_entry::param to mark an entry whose producer skipped the dead FP32 store
+// (GGML_CUDA_AI_PREFILL_FUSE=1). Pinned live entries cannot be evicted by LRU while rem_uses > 0.
+static constexpr int PF_PARAM_PINNED_NO_F32 = (1 << 16);
 
 static bool pf_env_on(const char * name) {
     const char * e = std::getenv(name);
@@ -334,9 +345,7 @@ static __global__ void __launch_bounds__(BS) k_prefill_norm_ai4(
             x + row * x_s1,
             HAS_ADD ? (r + row * r_s1) : nullptr,
             HAS_ADD ? (add_dst + row * K) : nullptr,
-            w,
-            mul_dst + row * K,
-            s_norm, K, eps);
+            w, mul_dst + row * K, s_norm, K, eps);
         pf_quantize_row_ai4_from_ptr<XSH, SWAP8, XPERM, LINEAR>(s_norm, q, s, K, (int) row, nwarps);
         __syncthreads();
     }
@@ -355,9 +364,7 @@ static __global__ void __launch_bounds__(BS) k_prefill_norm_nvfp4pf(
             x + row * x_s1,
             HAS_ADD ? (r + row * r_s1) : nullptr,
             HAS_ADD ? (add_dst + row * K) : nullptr,
-            w,
-            mul_dst + row * K,
-            s_norm, K, eps);
+            w, mul_dst + row * K, s_norm, K, eps);
         pf_quantize_row_nvfp4pf_from_ptr<KF>(s_norm, xq, xs, K, (int) row, nwarps);
         __syncthreads();
     }
@@ -376,9 +383,7 @@ static __global__ void __launch_bounds__(BS) k_prefill_norm_mmq(
             x + row * x_s1,
             HAS_ADD ? (r + row * r_s1) : nullptr,
             HAS_ADD ? (add_dst + row * K) : nullptr,
-            w,
-            mul_dst + row * K,
-            s_norm, K, eps);
+            w, mul_dst + row * K, s_norm, K, eps);
         for (int i0 = threadIdx.x * 4; i0 < K_padded; i0 += BS * 4) {
             float xf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             if (i0 < K) {
@@ -444,6 +449,15 @@ static bool pf_producer_ok(const ggml_backend_cuda_context & ctx) {
            const_cast<ggml_backend_cuda_context &>(ctx).stream_context().concurrent_events.empty();
 }
 
+static bool pf_is_pinned_live(
+        const ggml_backend_cuda_context & ctx,
+        const ggml_backend_cuda_context::prefill_act_entry & c) {
+    return c.epoch == ctx.graph_epoch &&
+           c.kind != ggml_backend_cuda_context::PREFILL_ACT_NONE &&
+           (c.param & PF_PARAM_PINNED_NO_F32) != 0 &&
+           c.rem_uses > 0;
+}
+
 static bool pf_alloc_entry_buf(ggml_backend_cuda_context & ctx, ggml_backend_cuda_context::prefill_act_entry * e, size_t bytes) {
     if (e->ptr && e->dev == ctx.device && e->cap >= bytes) {
         return true;
@@ -452,18 +466,15 @@ static bool pf_alloc_entry_buf(ggml_backend_cuda_context & ctx, ggml_backend_cud
     if (cudaStreamIsCapturing(ctx.stream(), &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
         return false; // never allocate raw CUDA memory during CUDA graph capture
     }
-    if (e->ptr) {
-        // a captured graph may still replay kernels that use the old buffer: keep it until teardown
-        e->retired.push_back({ e->ptr, e->cap, e->dev });
-        e->ptr = nullptr;
-        e->cap = 0;
-        e->dev = -1;
-    }
     ggml_cuda_set_device(ctx.device);
     char * new_ptr = nullptr;
     if (cudaMalloc(&new_ptr, bytes) != cudaSuccess) {
         (void) cudaGetLastError();
-        return false;
+        return false; // leave existing entry buffer intact on OOM
+    }
+    if (e->ptr) {
+        // a captured graph may still replay kernels that use the old buffer: keep it until teardown
+        e->retired.push_back({ e->ptr, e->cap, e->dev });
     }
     e->ptr = new_ptr;
     e->cap = bytes;
@@ -475,20 +486,22 @@ static void pf_clear(ggml_backend_cuda_context::prefill_act_entry & c) {
     c.src1     = nullptr;
     c.data     = nullptr;
     c.kind     = ggml_backend_cuda_context::PREFILL_ACT_NONE;
+    c.param    = 0;
     c.rem_uses = 0;
 }
 
-// Claims an entry for src1's activation (reusing its buffer when it is large enough). An entry that is overwritten
-// here simply stops matching, so its consumers quantize the f32 tensor themselves.
+// Claims an entry for src1's activation (reusing its buffer when it is large enough).
+// Pinned entries (PF_PARAM_PINNED_NO_F32 with rem_uses > 0 in the current epoch) are never evicted by LRU.
 static ggml_backend_cuda_context::prefill_act_entry * pf_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * src1,
-        int kind, int param, int64_t n_rows, int K, int64_t k_padded, size_t bytes, size_t aux_off, int rem_uses) {
+        int kind, int param, int64_t n_rows, int K, int64_t k_padded, size_t bytes, size_t aux_off, int rem_uses,
+        bool pin_no_f32 = false) {
     if (!src1 || !src1->data || !pf_producer_ok(ctx)) {
         return nullptr;
     }
     auto & pc = ctx.prefill_act_cache;
     ggml_backend_cuda_context::prefill_act_entry * e = nullptr;
     for (auto & c : pc.entries) {
-        if (c.src1 == src1 && c.dev == ctx.device) {
+        if (c.src1 == src1 && c.dev == ctx.device && !pf_is_pinned_live(ctx, c)) {
             e = &c;
             break;
         }
@@ -499,17 +512,23 @@ static ggml_backend_cuda_context::prefill_act_entry * pf_reserve(ggml_backend_cu
         }
     }
     if (!e) {
-        e = &pc.entries[0];
         for (auto & c : pc.entries) {
-            if (c.last_use < e->last_use) {
+            if (pf_is_pinned_live(ctx, c)) {
+                continue; // never evict a live pinned write_f32=false entry
+            }
+            if (!e || c.last_use < e->last_use) {
                 e = &c;
             }
         }
     }
-    pf_clear(*e);
+    if (!e) {
+        return nullptr;
+    }
+    // Allocate buffer BEFORE clearing existing entry metadata so OOM / capture leaves victim intact.
     if (!pf_alloc_entry_buf(ctx, e, bytes)) {
         return nullptr;
     }
+    pf_clear(*e);
     e->src1     = src1;
     e->data     = src1->data;
     e->epoch    = ctx.graph_epoch;
@@ -517,7 +536,7 @@ static ggml_backend_cuda_context::prefill_act_entry * pf_reserve(ggml_backend_cu
     e->k        = K;
     e->k_padded = k_padded;
     e->kind     = kind;
-    e->param    = param;
+    e->param    = param | (pin_no_f32 ? PF_PARAM_PINNED_NO_F32 : 0);
     e->aux_off  = aux_off;
     e->rem_uses = rem_uses;
     e->born     = ++pc.tick;
@@ -526,14 +545,16 @@ static ggml_backend_cuda_context::prefill_act_entry * pf_reserve(ggml_backend_cu
 }
 
 static ggml_backend_cuda_context::prefill_act_entry * pf_find(ggml_backend_cuda_context & ctx, const ggml_tensor * src1,
-        int kind, int param, int64_t n_rows, int K, int64_t k_padded) {
+        int kind, int param, int64_t n_rows, int K, int64_t k_padded, int consume_uses = 1) {
     if (!ggml_cuda_prefill_any_on() || !src1 || !src1->data || ctx.curr_stream_no != 0 || ctx.scratch_borrowed) {
         return nullptr;
     }
     const ggml_tensor * base = pf_unwrap_views(src1);
+    const int dec = std::max(1, consume_uses);
     for (auto & c : ctx.prefill_act_cache.entries) {
         if (c.kind != kind || c.epoch != ctx.graph_epoch || c.dev != ctx.device || c.data != src1->data ||
-                c.n_rows != n_rows || c.k != K || c.k_padded != k_padded || c.param != param) {
+                c.n_rows != n_rows || c.k != K || c.k_padded != k_padded ||
+                (c.param & ~PF_PARAM_PINNED_NO_F32) != param) {
             continue;
         }
         // the producer's own tensor, or a view of it that reads the very same bytes in the same layout
@@ -545,9 +566,12 @@ static ggml_backend_cuda_context::prefill_act_entry * pf_find(ggml_backend_cuda_
         }
         c.last_use = ++ctx.prefill_act_cache.tick;
         ctx.fusion_stats.prefill_actq_hits++;
-        if (c.rem_uses > 0 && --c.rem_uses == 0) {
-            // the buffer stays valid for the launch the caller is about to enqueue; the entry just stops matching
-            pf_clear(c);
+        if (c.rem_uses > 0) {
+            c.rem_uses -= dec;
+            if (c.rem_uses <= 0) {
+                // the buffer stays valid for the launch the caller is about to enqueue; the entry just stops matching
+                pf_clear(c);
+            }
         }
         return &c;
     }
@@ -581,7 +605,8 @@ struct pf_consumer_route {
     bool valid = false;
 };
 
-static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm) {
+static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
+        bool allow_wide_id = false) {
     pf_consumer_route r;
     const ggml_tensor * src0 = mm->src[0];
     const ggml_tensor * src1 = mm->src[1];
@@ -613,7 +638,8 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
     }
     if (ggml_ai4_rate(src0->type) != 0 && is_id && ggml_cuda_ai4_supported(mm) && !ggml_cuda_ai4_id_needs_sync(cc, src0->type)) {
         const int64_t n_rows = src1->ne[1] * src1->ne[2];
-        if (n_rows <= 65535 && src1->ne[3] == 1) {
+        const int64_t max_id_rows = allow_wide_id ? (int64_t) INT32_MAX : (int64_t) 65535;
+        if (n_rows > 0 && n_rows <= max_id_rows && src1->ne[3] == 1) {
             const int variant = ggml_cuda_ai4_prefill_variant(ctx, src0->type, (int) M, (int) n_rows, (int) K, true);
             r.kind  = ggml_backend_cuda_context::PREFILL_ACT_AI4;
             r.param = xsh | (variant << 1);
@@ -630,11 +656,24 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
             return r;
         }
     }
+    // AI65NL dense prefill (opt-in GGML_CUDA_AI_PREFILL_FUSE=1, disabled when outlier split is active)
+    if (!is_id && src0->type == GGML_TYPE_AI65NL && ggml_cuda_ai_prefill_fuse_on() &&
+            !ggml_cuda_ai_act_outlier_split_on() && M > 0 && M % 16 == 0 && src0->ne[2] == 1 &&
+            ggml_is_contiguous(src0) && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE &&
+            pf_env_on("GGML_CUDA_AI65NL") && pf_env_on("GGML_CUDA_AI65NL_PREFILL")) {
+        const int64_t n_rows = src1->ne[1] * src1->ne[2] * src1->ne[3];
+        if (n_rows > 8 && n_rows <= 65535) {
+            r.kind  = ggml_backend_cuda_context::PREFILL_ACT_AI4;
+            r.param = xsh | (AI_PREFILL_VARIANT_AI65_S128 << 1);
+            r.valid = true;
+            return r;
+        }
+    }
     // NVFP4PF (MoE >= min_tok tokens on SM 8.0 / 8.6; min_tok = 64 when NVFP4_MOE_PF_FAST=1 else 512)
     if (is_id && src0->type == GGML_TYPE_NVFP4) {
         const ggml_tensor * ids = mm->src[2];
         int KF = ggml_cuda_nvfp4pf_mode();
-        const int min_tok = ggml_cuda_nvfp4pf_min_tok();
+        const int min_tok = ggml_cuda_nvfp4pf_min_t(); // GGML_CUDA_NVFP4PF_MIN_T, else ggml_cuda_nvfp4pf_min_tok()
         if (KF > 0 && ids && ids->type == GGML_TYPE_I32 && (cc == GGML_CUDA_CC_AMPERE || cc == 860) &&
                 M % 16 == 0 && src0->ne[2] <= NVFP4PF_MAX_EXPERTS && ids->ne[1] >= min_tok &&
                 src1->ne[1] * src1->ne[2] <= 65535 && src1->ne[3] == 1 &&
@@ -658,6 +697,7 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
             src1->ne[2] == 1 && src1->ne[3] == 1) {
         const int64_t ncols = src1->ne[1];
         if (ncols > 8 && !ggml_cuda_should_use_mmvq(src0->type, cc, ncols) && ggml_cuda_should_use_mmq(src0->type, cc, ncols, 0) &&
+                !ggml_cuda_q8tc_wide_takes(src0, src1, mm, cc) &&
                 ggml_cuda_mmq_has_config(src0->type, M, cc, ggml_cuda_info().devices[dev].smpbo)) {
             mmq_args a{};
             a.x = (const char *) src0->data; a.type_x = src0->type;
@@ -679,10 +719,14 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
 // The first predicted layout among the matmuls that read prod_out as src1 (directly or through a view), and how many
 // of them want that same layout. Other readers need nothing: the f32 output is always written.
 static bool pf_pick_target(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
-        const ggml_tensor * prod_out, pf_consumer_route & tgt, int & uses) {
+        const ggml_tensor * prod_out, pf_consumer_route & tgt, int & uses, bool allow_wide_id = false,
+        int skip_begin = -1, int skip_end = -1) {
     uses = 0;
     tgt  = pf_consumer_route{};
     for (int j = prod_idx + 1; j < cgraph->n_nodes; ++j) {
+        if (j >= skip_begin && j <= skip_end) {
+            continue;
+        }
         const ggml_tensor * node = cgraph->nodes[j];
         if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
             continue;
@@ -695,7 +739,7 @@ static bool pf_pick_target(const ggml_backend_cuda_context & ctx, const ggml_cgr
         if (src1->ne[0] != prod_out->ne[0] || ggml_nrows(src1) != ggml_nrows(prod_out)) {
             continue;
         }
-        const pf_consumer_route r = pf_inspect_consumer(ctx, node);
+        const pf_consumer_route r = pf_inspect_consumer(ctx, node, allow_wide_id);
         if (!r.valid) {
             continue;
         }
@@ -788,14 +832,30 @@ void ggml_cuda_prefill_invalidate_ptr(ggml_backend_cuda_context & ctx, const voi
 // =================================================================================================
 
 bool ggml_cuda_prefill_ai4_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t n_rows, int K,
-        int xsh, int variant, const int8_t * & q, const float * & s) {
-    const auto * c = pf_find(ctx, src1, ggml_backend_cuda_context::PREFILL_ACT_AI4, xsh | (variant << 1), n_rows, K, K);
+        int xsh, int variant, const int8_t * & q, const float * & s, int consume_uses) {
+    const auto * c = pf_find(ctx, src1, ggml_backend_cuda_context::PREFILL_ACT_AI4, xsh | (variant << 1), n_rows, K, K, consume_uses);
     if (!c) {
         return false;
     }
     s = (const float *) c->ptr;
     q = (const int8_t *) (c->ptr + c->aux_off);
     return true;
+}
+
+void ggml_cuda_prefill_assert_not_skipped(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    if (!src1 || !src1->data) {
+        return;
+    }
+    const ggml_tensor * base = pf_unwrap_views(src1);
+    for (const auto & c : ctx.prefill_act_cache.entries) {
+        if (!pf_is_pinned_live(ctx, c) || c.dev != ctx.device) {
+            continue;
+        }
+        if (c.data == src1->data || c.src1 == src1 || (base && c.src1 == base)) {
+            GGML_ABORT("prefill-glue: pinned write_f32=false activation cache miss for tensor '%s' (rem_uses=%d, kind=%d, param=0x%x)",
+                src1->name, c.rem_uses, c.kind, c.param);
+        }
+    }
 }
 
 bool ggml_cuda_prefill_nvfp4_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t n_rows, int K,
@@ -829,12 +889,15 @@ struct pf_buffers {
 };
 
 static bool pf_reserve_for(ggml_backend_cuda_context & ctx, const ggml_tensor * out, const pf_consumer_route & tgt, int uses,
-        int64_t n_rows, int K, pf_buffers & b) {
+        int64_t n_rows, int K, pf_buffers & b, bool pin_no_f32 = false) {
     if (tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_AI4) {
-        const int xsh = tgt.param & 1;
-        const size_t ns    = (size_t) n_rows * (size_t) (K >> (7 + xsh));
+        const int xsh     = tgt.param & 1;
+        const int variant = tgt.param >> 1;
+        const size_t ns   = (variant == AI_PREFILL_VARIANT_AI65_S128)
+            ? ((size_t) n_rows * (size_t) (K >> 7))
+            : ((size_t) n_rows * (size_t) (K >> (7 + xsh)));
         const size_t q_off = GGML_PAD(ns * sizeof(float), 256);
-        auto * e = pf_reserve(ctx, out, tgt.kind, tgt.param, n_rows, K, K, q_off + (size_t) n_rows * K, q_off, uses);
+        auto * e = pf_reserve(ctx, out, tgt.kind, tgt.param, n_rows, K, K, q_off + (size_t) n_rows * K, q_off, uses, pin_no_f32);
         if (!e) {
             return false;
         }
@@ -842,10 +905,13 @@ static bool pf_reserve_for(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         b.q = (int8_t *) (e->ptr + q_off);
         return true;
     }
+    if (pin_no_f32) {
+        return false; // dead FP32 store skip is strictly AI65NL S128 only
+    }
     if (tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_NVFP4PF) {
         const size_t xq_bytes = GGML_PAD((size_t) n_rows * K, 256);
         const size_t xs_bytes = (size_t) n_rows * (size_t) (K / tgt.param) * sizeof(float);
-        auto * e = pf_reserve(ctx, out, tgt.kind, tgt.param, n_rows, K, K, xq_bytes + xs_bytes, xq_bytes, uses);
+        auto * e = pf_reserve(ctx, out, tgt.kind, tgt.param, n_rows, K, K, xq_bytes + xs_bytes, xq_bytes, uses, false);
         if (!e) {
             return false;
         }
@@ -856,7 +922,7 @@ static bool pf_reserve_for(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     if (tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_MMQ) {
         b.k_padded = (int) GGML_PAD(K, MATRIX_ROW_PADDING);
         const size_t bytes = (size_t) (b.k_padded / QK8_1_MMQ) * (size_t) n_rows * sizeof(block_q8_1_mmq) + 32u * 1024u;
-        auto * e = pf_reserve(ctx, out, tgt.kind, tgt.param, n_rows, K, b.k_padded, bytes, 0, uses);
+        auto * e = pf_reserve(ctx, out, tgt.kind, tgt.param, n_rows, K, b.k_padded, bytes, 0, uses, false);
         if (!e) {
             return false;
         }
@@ -867,15 +933,52 @@ static bool pf_reserve_for(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 }
 } // namespace
 
+bool ggml_cuda_prefill_ai4_swiglu_epi_reserve(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
+        const ggml_tensor * glu, int8_t * & q, float * & s) {
+    if (!ggml_cuda_prefill_fuse_glu_actq_on() || !pf_producer_ok(ctx) || !cgraph || !glu || !glu->data ||
+            glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) || glu->ne[3] != 1 ||
+            ((uintptr_t) glu->data & 15) != 0 || !pf_cuda_buf(glu, ctx.device)) {
+        return false;
+    }
+    const int64_t K    = glu->ne[0];
+    const int64_t rows = glu->ne[1] * glu->ne[2];
+    // act128 epilogue produces xsh=0, variant=0 (PLAIN); requires K % 128 == 0 and K % 256 != 0.
+    if (K < 128 || K > INT32_MAX || (K % 128) != 0 || (K % 256) == 0 || rows <= 0 || rows > INT32_MAX) {
+        return false;
+    }
+    pf_consumer_route tgt;
+    int uses = 0;
+    if (!pf_pick_target(ctx, cgraph, prod_idx, glu, tgt, uses, /*allow_wide_id=*/true)) {
+        return false;
+    }
+    if (tgt.kind != ggml_backend_cuda_context::PREFILL_ACT_AI4 || tgt.param != 0 || uses <= 0) {
+        return false;
+    }
+    pf_buffers b;
+    if (!pf_reserve_for(ctx, glu, tgt, uses, rows, (int) K, b)) {
+        return false;
+    }
+    q = b.q;
+    s = b.s;
+    return true;
+}
+
 // =================================================================================================
 // Kernel Launchers (also called by bench-prefill-glue)
 // =================================================================================================
 
-void ggml_cuda_prefill_launch_glu_ai4(
+static void pf_launch_glu_ai4_ex(
         int glu_kind, const void * g, const void * u, float * out,
         int8_t * q, float * s, int K, int64_t rows, int64_t ne1,
         int64_t g_nb1, int64_t g_nb2, int64_t u_nb1, int64_t u_nb2, int xsh, int variant,
-        const ink_situ_params & situ, float glu_limit, float oai_alpha, float oai_limit, cudaStream_t stream) {
+        bool write_f32, const ink_situ_params & situ, float glu_limit, float oai_alpha, float oai_limit, cudaStream_t stream) {
+    if (variant == AI_PREFILL_VARIANT_AI65_S128) {
+        ggml_cuda_ai_prefill_launch_glu_ai65_s128(
+            glu_kind, g, u, out, q, s, K, rows, ne1, g_nb1, g_nb2, u_nb1, u_nb2,
+            write_f32, situ, glu_limit, oai_alpha, oai_limit, stream);
+        return;
+    }
+    GGML_ASSERT(write_f32);
     const dim3 grid(xsh ? (unsigned) ((K / RQ4_HB + 3) / 4) : (unsigned) ((K / 128 + 7) / 8),
                     (unsigned) std::min<int64_t>(rows, 65535));
     pf_dispatch_ai4_variants(variant, xsh, [&](auto xsh_tag, auto sw_tag, auto xp_tag, auto ln_tag) {
@@ -885,6 +988,15 @@ void ggml_cuda_prefill_launch_glu_ai4(
                 g_nb1, g_nb2, u_nb1, u_nb2, situ, glu_limit, oai_alpha, oai_limit);
     });
     CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_prefill_launch_glu_ai4(
+        int glu_kind, const void * g, const void * u, float * out,
+        int8_t * q, float * s, int K, int64_t rows, int64_t ne1,
+        int64_t g_nb1, int64_t g_nb2, int64_t u_nb1, int64_t u_nb2, int xsh, int variant,
+        const ink_situ_params & situ, float glu_limit, float oai_alpha, float oai_limit, cudaStream_t stream) {
+    pf_launch_glu_ai4_ex(glu_kind, g, u, out, q, s, K, rows, ne1, g_nb1, g_nb2, u_nb1, u_nb2,
+        xsh, variant, /*write_f32=*/true, situ, glu_limit, oai_alpha, oai_limit, stream);
 }
 
 void ggml_cuda_prefill_launch_glu_nvfp4pf(
@@ -940,8 +1052,8 @@ typedef void (*pf_norm_mmq_fn)(
         const float * __restrict__, float * __restrict__, void * __restrict__,
         int64_t, int, int, int64_t, int64_t, float);
 
-// BS / HAS_ADD are template parameters of a plain function rather than constexpr locals of an
-// enclosing generic lambda: MSVC cannot resolve the kernel template-id in the nested-lambda form.
+// BS / HAS_ADD are template parameters of plain functions rather than constexpr locals of
+// an enclosing generic lambda: MSVC cannot resolve the kernel template-id in the nested-lambda form.
 template <int BS, bool HAS_ADD>
 static void pf_launch_norm_ai4_bs(
         const float * x, const float * r, float * add_dst, const float * w, float * mul_dst,
@@ -957,9 +1069,14 @@ static void pf_launch_norm_ai4_bs(
     });
 }
 
-void ggml_cuda_prefill_launch_norm_ai4(
+static void pf_launch_norm_ai4_ex(
         const float * x, const float * r, float * add_dst, const float * w, float * mul_dst,
-        int8_t * q, float * s, int64_t n_rows, int K, float eps, int xsh, int variant, cudaStream_t stream) {
+        int8_t * q, float * s, int64_t n_rows, int K, float eps, int xsh, int variant, bool write_f32, cudaStream_t stream) {
+    if (variant == AI_PREFILL_VARIANT_AI65_S128) {
+        ggml_cuda_ai_prefill_launch_norm_ai65_s128(x, r, add_dst, w, mul_dst, q, s, n_rows, K, eps, write_f32, stream);
+        return;
+    }
+    GGML_ASSERT(write_f32);
     const size_t smem = (size_t) K * sizeof(float);
     const dim3 grid((unsigned) std::min<int64_t>(n_rows, 65535));
     if (K < 1024) {
@@ -972,31 +1089,82 @@ void ggml_cuda_prefill_launch_norm_ai4(
     CUDA_CHECK(cudaGetLastError());
 }
 
+void ggml_cuda_prefill_launch_norm_ai4(
+        const float * x, const float * r, float * add_dst, const float * w, float * mul_dst,
+        int8_t * q, float * s, int64_t n_rows, int K, float eps, int xsh, int variant, cudaStream_t stream) {
+    pf_launch_norm_ai4_ex(x, r, add_dst, w, mul_dst, q, s, n_rows, K, eps, xsh, variant, /*write_f32=*/true, stream);
+}
+
+template <int BS, int KF, bool HAS_ADD>
+static void pf_launch_norm_nvfp4pf_one(
+        const float * x, const float * r, float * add_dst, const float * w, float * mul_dst,
+        int8_t * xq, float * xs, int64_t n_rows, int K, float eps,
+        const dim3 grid, const size_t smem, cudaStream_t stream) {
+    const pf_norm_q_fn kfn = k_prefill_norm_nvfp4pf<BS, KF, HAS_ADD>;
+    if (smem > 48u * 1024u) {
+        CUDA_CHECK(cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
+    }
+    kfn<<<grid, BS, smem, stream>>>(x, r, add_dst, w, mul_dst, xq, xs, n_rows, K, K, K, eps);
+}
+
+template <int BS>
+static void pf_launch_norm_nvfp4pf_bs(
+        const float * x, const float * r, float * add_dst, const float * w, float * mul_dst,
+        int8_t * xq, float * xs, int64_t n_rows, int K, float eps, int kf,
+        const dim3 grid, const size_t smem, cudaStream_t stream) {
+    if (kf == 128) {
+        if (r != nullptr) pf_launch_norm_nvfp4pf_one<BS, 128, true >(x, r, add_dst, w, mul_dst, xq, xs, n_rows, K, eps, grid, smem, stream);
+        else              pf_launch_norm_nvfp4pf_one<BS, 128, false>(x, r, add_dst, w, mul_dst, xq, xs, n_rows, K, eps, grid, smem, stream);
+    } else if (kf == 32) {
+        if (r != nullptr) pf_launch_norm_nvfp4pf_one<BS,  32, true >(x, r, add_dst, w, mul_dst, xq, xs, n_rows, K, eps, grid, smem, stream);
+        else              pf_launch_norm_nvfp4pf_one<BS,  32, false>(x, r, add_dst, w, mul_dst, xq, xs, n_rows, K, eps, grid, smem, stream);
+    } else {
+        if (r != nullptr) pf_launch_norm_nvfp4pf_one<BS,  64, true >(x, r, add_dst, w, mul_dst, xq, xs, n_rows, K, eps, grid, smem, stream);
+        else              pf_launch_norm_nvfp4pf_one<BS,  64, false>(x, r, add_dst, w, mul_dst, xq, xs, n_rows, K, eps, grid, smem, stream);
+    }
+}
+
 void ggml_cuda_prefill_launch_norm_nvfp4pf(
         const float * x, const float * r, float * add_dst, const float * w, float * mul_dst,
         int8_t * xq, float * xs, int64_t n_rows, int K, float eps, int kf, cudaStream_t stream) {
     const size_t smem = (size_t) K * sizeof(float);
     const dim3 grid((unsigned) std::min<int64_t>(n_rows, 65535));
-    auto launch = [&](auto bs_tag, auto kf_tag, auto add_tag) {
-        constexpr int BS = decltype(bs_tag)::value;
-        const pf_norm_q_fn kfn = k_prefill_norm_nvfp4pf<BS, decltype(kf_tag)::value, decltype(add_tag)::value>;
-        if (smem > 48u * 1024u) {
-            CUDA_CHECK(cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
-        }
-        kfn<<<grid, BS, smem, stream>>>(x, r, add_dst, w, mul_dst, xq, xs, n_rows, K, K, K, eps);
-    };
-    auto pick_add = [&](auto bs_tag, auto kf_tag) {
-        if (r != nullptr) launch(bs_tag, kf_tag, std::true_type{});
-        else              launch(bs_tag, kf_tag, std::false_type{});
-    };
-    auto pick_kf = [&](auto bs_tag) {
-        if (kf == 128)     pick_add(bs_tag, std::integral_constant<int, 128>{});
-        else if (kf == 32) pick_add(bs_tag, std::integral_constant<int, 32>{});
-        else               pick_add(bs_tag, std::integral_constant<int, 64>{});
-    };
-    if (K < 1024) pick_kf(std::integral_constant<int, 256>{});
-    else          pick_kf(std::integral_constant<int, 1024>{});
+    if (K < 1024) pf_launch_norm_nvfp4pf_bs< 256>(x, r, add_dst, w, mul_dst, xq, xs, n_rows, K, eps, kf, grid, smem, stream);
+    else          pf_launch_norm_nvfp4pf_bs<1024>(x, r, add_dst, w, mul_dst, xq, xs, n_rows, K, eps, kf, grid, smem, stream);
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <int BS, mmq_q8_1_ds_layout DS_LAYOUT, bool SWIZZLE_IQ4, bool HAS_ADD>
+static void pf_launch_norm_mmq_one(
+        const float * x, const float * r, float * add_dst, const float * w, float * mul_dst,
+        void * vy, int64_t n_rows, int K, int K_padded, float eps,
+        const dim3 grid, const size_t smem, cudaStream_t stream) {
+    const pf_norm_mmq_fn kfn = k_prefill_norm_mmq<BS, DS_LAYOUT, SWIZZLE_IQ4, HAS_ADD>;
+    if (smem > 48u * 1024u) {
+        CUDA_CHECK(cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
+    }
+    kfn<<<grid, BS, smem, stream>>>(x, r, add_dst, w, mul_dst, vy, n_rows, K, K_padded, K, K, eps);
+}
+
+template <int BS>
+static void pf_launch_norm_mmq_bs(
+        const float * x, const float * r, float * add_dst, const float * w, float * mul_dst,
+        void * vy, int ds_layout, bool swizzle_iq4, int64_t n_rows, int K, int K_padded, float eps,
+        const dim3 grid, const size_t smem, cudaStream_t stream) {
+    const bool has_add = (r != nullptr);
+    if (swizzle_iq4) {
+        if (has_add) pf_launch_norm_mmq_one<BS, MMQ_Q8_1_DS_LAYOUT_D4,   true , true >(x, r, add_dst, w, mul_dst, vy, n_rows, K, K_padded, eps, grid, smem, stream);
+        else         pf_launch_norm_mmq_one<BS, MMQ_Q8_1_DS_LAYOUT_D4,   true , false>(x, r, add_dst, w, mul_dst, vy, n_rows, K, K_padded, eps, grid, smem, stream);
+    } else if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+        if (has_add) pf_launch_norm_mmq_one<BS, MMQ_Q8_1_DS_LAYOUT_DS4,  false, true >(x, r, add_dst, w, mul_dst, vy, n_rows, K, K_padded, eps, grid, smem, stream);
+        else         pf_launch_norm_mmq_one<BS, MMQ_Q8_1_DS_LAYOUT_DS4,  false, false>(x, r, add_dst, w, mul_dst, vy, n_rows, K, K_padded, eps, grid, smem, stream);
+    } else if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
+        if (has_add) pf_launch_norm_mmq_one<BS, MMQ_Q8_1_DS_LAYOUT_D2S6, false, true >(x, r, add_dst, w, mul_dst, vy, n_rows, K, K_padded, eps, grid, smem, stream);
+        else         pf_launch_norm_mmq_one<BS, MMQ_Q8_1_DS_LAYOUT_D2S6, false, false>(x, r, add_dst, w, mul_dst, vy, n_rows, K, K_padded, eps, grid, smem, stream);
+    } else {
+        if (has_add) pf_launch_norm_mmq_one<BS, MMQ_Q8_1_DS_LAYOUT_D4,   false, true >(x, r, add_dst, w, mul_dst, vy, n_rows, K, K_padded, eps, grid, smem, stream);
+        else         pf_launch_norm_mmq_one<BS, MMQ_Q8_1_DS_LAYOUT_D4,   false, false>(x, r, add_dst, w, mul_dst, vy, n_rows, K, K_padded, eps, grid, smem, stream);
+    }
 }
 
 void ggml_cuda_prefill_launch_norm_mmq(
@@ -1004,32 +1172,48 @@ void ggml_cuda_prefill_launch_norm_mmq(
         void * vy, int ds_layout, bool swizzle_iq4, int64_t n_rows, int K, int K_padded, float eps, cudaStream_t stream) {
     const size_t smem = (size_t) K * sizeof(float);
     const dim3 grid((unsigned) std::min<int64_t>(n_rows, 65535));
-    auto launch = [&](auto bs_tag, auto ds_tag, auto sw_tag, auto add_tag) {
-        constexpr int BS = decltype(bs_tag)::value;
-        const pf_norm_mmq_fn kfn = k_prefill_norm_mmq<BS, decltype(ds_tag)::value, decltype(sw_tag)::value, decltype(add_tag)::value>;
-        if (smem > 48u * 1024u) {
-            CUDA_CHECK(cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
-        }
-        kfn<<<grid, BS, smem, stream>>>(x, r, add_dst, w, mul_dst, vy, n_rows, K, K_padded, K, K, eps);
-    };
-    auto pick_add = [&](auto bs_tag, auto ds_tag, auto sw_tag) {
-        if (r != nullptr) launch(bs_tag, ds_tag, sw_tag, std::true_type{});
-        else              launch(bs_tag, ds_tag, sw_tag, std::false_type{});
-    };
-    auto pick_ds = [&](auto bs_tag) {
-        if (swizzle_iq4) {
-            pick_add(bs_tag, std::integral_constant<mmq_q8_1_ds_layout, MMQ_Q8_1_DS_LAYOUT_D4>{}, std::true_type{});
-        } else if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-            pick_add(bs_tag, std::integral_constant<mmq_q8_1_ds_layout, MMQ_Q8_1_DS_LAYOUT_DS4>{}, std::false_type{});
-        } else if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
-            pick_add(bs_tag, std::integral_constant<mmq_q8_1_ds_layout, MMQ_Q8_1_DS_LAYOUT_D2S6>{}, std::false_type{});
-        } else {
-            pick_add(bs_tag, std::integral_constant<mmq_q8_1_ds_layout, MMQ_Q8_1_DS_LAYOUT_D4>{}, std::false_type{});
-        }
-    };
-    if (K < 1024) pick_ds(std::integral_constant<int, 256>{});
-    else          pick_ds(std::integral_constant<int, 1024>{});
+    if (K < 1024) pf_launch_norm_mmq_bs< 256>(x, r, add_dst, w, mul_dst, vy, ds_layout, swizzle_iq4, n_rows, K, K_padded, eps, grid, smem, stream);
+    else          pf_launch_norm_mmq_bs<1024>(x, r, add_dst, w, mul_dst, vy, ds_layout, swizzle_iq4, n_rows, K, K_padded, eps, grid, smem, stream);
     CUDA_CHECK(cudaGetLastError());
+}
+
+// Conservative graph + consumer-guarantee check for dead FP32 store elimination (GGML_CUDA_AI_PREFILL_FUSE=1).
+// Strictly restricted to AI65NL dense S128 prefill (T > 8 && T <= 65535), which has zero hidden FP32 bypass
+// paths in ggml-cuda.cu (a16_try/a16_group_try/verify_fast_try/a16_glu_try are all T <= 8 only).
+static bool pf_can_skip_f32_for_target(
+        const ggml_backend_cuda_context & ctx,
+        const ggml_cgraph * cgraph,
+        int prod_idx,
+        const ggml_tensor * prod_out,
+        const pf_consumer_route & tgt,
+        int expected_uses) {
+    if (!ggml_cuda_ai_prefill_fuse_on() || ggml_cuda_ai_act_outlier_split_on()) {
+        return false;
+    }
+    if (tgt.kind != ggml_backend_cuda_context::PREFILL_ACT_AI4 ||
+            (tgt.param >> 1) != AI_PREFILL_VARIANT_AI65_S128) {
+        return false;
+    }
+    const bool eval_cb_active = ggml_backend_sched_eval_cb_active();
+    const ai_f32_skip_result sr = ai_analyze_skip_f32_store(
+        cgraph, prod_idx, prod_out, expected_uses, eval_cb_active,
+        [&](const ggml_tensor * mm) -> bool {
+            if (!mm || mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !mm->src[1]) {
+                return false;
+            }
+            const pf_consumer_route r = pf_inspect_consumer(ctx, mm, /*allow_wide_id=*/false);
+            if (!r.valid || r.kind != tgt.kind || r.param != tgt.param) {
+                return false;
+            }
+            const ggml_tensor * src0 = mm->src[0];
+            const ggml_tensor * src1 = mm->src[1];
+            const int64_t n_rows = src1->ne[1] * src1->ne[2] * src1->ne[3];
+            return src0->type == GGML_TYPE_AI65NL && n_rows > 8 && n_rows <= 65535;
+        });
+    if (!sr.can_skip) {
+        ggml_cuda_ai_prefill_f32_reject_note(sr.reject_code);
+    }
+    return sr.can_skip;
 }
 
 // =================================================================================================
@@ -1073,19 +1257,31 @@ static bool pf_exec_glu(
     if (tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_MMQ && out->ne[2] != 1) {
         return false;
     }
+    const bool want_skip = pf_can_skip_f32_for_target(ctx, cgraph, prod_idx, out, tgt, uses);
     pf_buffers b;
-    if (!pf_reserve_for(ctx, out, tgt, uses, rows, K, b)) {
-        return false;
+    bool write_f32 = true;
+    if (want_skip && pf_reserve_for(ctx, out, tgt, uses, rows, K, b, /*pin_no_f32=*/true)) {
+        write_f32 = false;
+        ggml_cuda_ai_prefill_f32_skip_note();
+    } else {
+        if (want_skip) {
+            ggml_cuda_ai_prefill_f32_pin_fb_note();
+        }
+        if (!pf_reserve_for(ctx, out, tgt, uses, rows, K, b, /*pin_no_f32=*/false)) {
+            return false;
+        }
     }
     const cudaStream_t stream = ctx.stream();
     const int64_t gn1 = (int64_t) g->nb[1], gn2 = (int64_t) g->nb[2], un1 = (int64_t) u->nb[1], un2 = (int64_t) u->nb[2];
     if (tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_AI4) {
-        ggml_cuda_prefill_launch_glu_ai4(glu_kind, g->data, u->data, (float *) out->data, b.q, b.s, K, rows, ne1,
-            gn1, gn2, un1, un2, tgt.param & 1, tgt.param >> 1, situ, glu_limit, oai_alpha, oai_limit, stream);
+        pf_launch_glu_ai4_ex(glu_kind, g->data, u->data, (float *) out->data, b.q, b.s, K, rows, ne1,
+            gn1, gn2, un1, un2, tgt.param & 1, tgt.param >> 1, write_f32, situ, glu_limit, oai_alpha, oai_limit, stream);
     } else if (tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_NVFP4PF) {
+        GGML_ASSERT(write_f32);
         ggml_cuda_prefill_launch_glu_nvfp4pf(glu_kind, g->data, u->data, (float *) out->data, b.q, b.s, K, rows, ne1,
             gn1, gn2, un1, un2, tgt.param, situ, glu_limit, oai_alpha, oai_limit, stream);
     } else {
+        GGML_ASSERT(write_f32);
         ggml_cuda_prefill_launch_glu_mmq(glu_kind, g->data, u->data, (float *) out->data, b.q, tgt.param & 0xf,
             (tgt.param & 0x10) != 0, K, b.k_padded, rows, ne1, gn1, gn2, un1, un2, situ, glu_limit, oai_alpha, oai_limit, stream);
     }
@@ -1146,7 +1342,8 @@ bool ggml_cuda_try_fuse_prefill_glu(ggml_backend_cuda_context * ctx, ggml_cgraph
 // Fused RMS_NORM(+ADD) * w -> f32 outputs + quantized activation
 // =================================================================================================
 
-int ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
+int ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i,
+        const ggml_cgraph * look_graph, int look_skip_begin, int look_skip_end) {
     if (!ctx || !ggml_cuda_prefill_fuse_norm_actq_on() || i + 1 >= cgraph->n_nodes || !pf_producer_ok(*ctx)) {
         return 0;
     }
@@ -1200,15 +1397,35 @@ int ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph
 
     pf_consumer_route tgt;
     int uses = 0;
-    if (!pf_pick_target(*ctx, cgraph, mul_idx, mul_node, tgt, uses)) {
+    if (!pf_pick_target(*ctx, look_graph ? look_graph : cgraph, mul_idx, mul_node, tgt, uses, /*allow_wide_id=*/false, look_skip_begin, look_skip_end)) {
         return 0;
     }
     if (tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_MMQ && mul_node->ne[2] != 1) {
         return 0;
     }
+    const bool has_lookahead = (look_graph != nullptr || look_skip_begin >= 0);
+    bool want_skip = false;
+    if (has_lookahead) {
+        if (ggml_cuda_ai_prefill_fuse_on() && !ggml_cuda_ai_act_outlier_split_on() &&
+                tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_AI4 &&
+                (tgt.param >> 1) == AI_PREFILL_VARIANT_AI65_S128) {
+            ggml_cuda_ai_prefill_f32_reject_note(AI_F32_SKIP_REJ_LOOKAHEAD);
+        }
+    } else {
+        want_skip = pf_can_skip_f32_for_target(*ctx, cgraph, mul_idx, mul_node, tgt, uses);
+    }
     pf_buffers b;
-    if (!pf_reserve_for(*ctx, mul_node, tgt, uses, n_rows, K, b)) {
-        return 0;
+    bool write_f32 = true;
+    if (want_skip && pf_reserve_for(*ctx, mul_node, tgt, uses, n_rows, K, b, /*pin_no_f32=*/true)) {
+        write_f32 = false;
+        ggml_cuda_ai_prefill_f32_skip_note();
+    } else {
+        if (want_skip) {
+            ggml_cuda_ai_prefill_f32_pin_fb_note();
+        }
+        if (!pf_reserve_for(*ctx, mul_node, tgt, uses, n_rows, K, b, /*pin_no_f32=*/false)) {
+            return 0;
+        }
     }
 
     float eps = 0.0f;
@@ -1220,10 +1437,12 @@ int ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph
     float * mul_d     = (float *) mul_node->data;
     const cudaStream_t stream = ctx->stream();
     if (tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_AI4) {
-        ggml_cuda_prefill_launch_norm_ai4(xd, rd, add_d, wd, mul_d, b.q, b.s, n_rows, K, eps, tgt.param & 1, tgt.param >> 1, stream);
+        pf_launch_norm_ai4_ex(xd, rd, add_d, wd, mul_d, b.q, b.s, n_rows, K, eps, tgt.param & 1, tgt.param >> 1, write_f32, stream);
     } else if (tgt.kind == ggml_backend_cuda_context::PREFILL_ACT_NVFP4PF) {
+        GGML_ASSERT(write_f32);
         ggml_cuda_prefill_launch_norm_nvfp4pf(xd, rd, add_d, wd, mul_d, b.q, b.s, n_rows, K, eps, tgt.param, stream);
     } else {
+        GGML_ASSERT(write_f32);
         ggml_cuda_prefill_launch_norm_mmq(xd, rd, add_d, wd, mul_d, b.q, tgt.param & 0xf, (tgt.param & 0x10) != 0,
             n_rows, K, b.k_padded, eps, stream);
     }

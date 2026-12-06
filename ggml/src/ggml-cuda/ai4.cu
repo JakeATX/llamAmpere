@@ -1,16 +1,21 @@
 // AI+ unit types (AITk_U) CUDA backend entry: reference and fast-path matmul dispatch.
 #include "ai4-mm.cuh"
+#include "path-log.cuh"
+#include "wstable.cuh"
 #include "inksituq.cuh"
 #include "ai4.cuh"
 #include "inkpreq.cuh"
 #include "prefill-glue.cuh"
 #include "ai4-kern.cuh"
 #include "ai4-ampere.cuh"
+#include "ai4-prefill-v2.cuh"
 #include "ai4-fuse.cuh"
 #include "ai4-turbo.cuh"
 #include "ai4-exp-turbo.cuh"
 #include "ai4-decode-fast.cuh"
+#include "ai4-qwen4-fast.cuh"
 #include "ai4-turbo-ids.cuh"
+#include "ai4-swiglu-epi.cuh"
 #include "ait5a16.cuh"
 #include "ai5-coop128.cuh"
 #include "ai5-verify-fast.cuh"
@@ -49,6 +54,8 @@ void dispatch_coop128_ait4(
 #include <mutex>
 #include <cstring>
 #include <vector>
+#include <cstdio>
+#include <map>
 #include "split-waves.cuh"
 
 // Kernel selection (read once per process), for A/B runs:
@@ -151,9 +158,13 @@ bool ggml_cuda_ai_auto_enabled() {
                 return false;
             }
         }
-        GGML_LOG_INFO("[ai4-auto] GGML_CUDA_AI_AUTO=1: Ampere AI+ auto defaults on (explicit per-flag env vars win)\n");
         return true;
     }();
+    // [ENGAGEPATH] the first call can come from a fit probe, whose log guard mutes INFO: say it once per log epoch
+    static std::atomic<int> logged{-1};
+    if (v && ggml_log_once(logged)) {
+        GGML_LOG_INFO("[ai4-auto] GGML_CUDA_AI_AUTO=1: Ampere AI+ auto defaults on (explicit per-flag env vars win)\n");
+    }
     return v;
 }
 static bool ai4_env_auto_bool(const char * name, bool auto_val, bool legacy_def) {
@@ -192,6 +203,22 @@ static bool ai4_ref() {
 static bool ai4_parw(int n) {
     static const bool v = ai4_env_int("GGML_CUDA_AI_PARW", nullptr, 0) == 1;
     return v && n > 8 && n <= 32;
+}
+// [UNLOCK1] engage lines for opt-in routes that had none: printed where the route is taken (not at the flag read),
+// once per log epoch so a fit probe that muted INFO does not use them up
+static void ai4_parw_engaged(bool moe, int n, int M, int K) {
+    static std::atomic<int> logged[2] = {{-1}, {-1}};   // one guard per site, so the dense line cannot use up the MoE one
+    if (ggml_log_once(logged[moe ? 1 : 0])) {
+        const char * where = moe ? "MoE ID" : "dense";
+        GGML_LOG_INFO("[PARW] engaged: 32-column AI+ GEMM tile (%s), width %d, M=%d K=%d\n", where, n, M, K);
+    }
+}
+static void ai4_id_shape_engaged(int s4, int bn, int M, int K) {
+    static std::atomic<int> logged{-1};
+    if (ggml_log_once(logged)) {
+        GGML_LOG_INFO("[AI4_ID_SHAPE] engaged: AIT4_U expert prefill shape %d (%s), BN=%d M=%d K=%d\n", s4,
+                      s4 == 1 ? "slabs4" : s4 == 2 ? "stages2" : "slabs4+stages2", bn, M, K);
+    }
 }
 static bool ai4_ampere_mmv(int n) {
     static const bool v = ai4_env_auto_bool("GGML_CUDA_AI4_AMPERE_MMV", true, false);
@@ -367,8 +394,9 @@ static void ai4_ampere_width(const uint8_t * W, const int8_t * q, const float * 
     }
 }
 
-// AI+ Turbo v3 gemm_s8_lowreg (ID=true: 128 regs, 2 CTAs/SM, bitwise = rc ai23 ID GEMM) for AIT4_U expert prefill,
-// GGML_CUDA_AI4_LOWREG_ID_MIN_N (64) <= n_tok <= GGML_CUDA_AI4_LOWREG_ID_MAX_N (1024). Kill switch GGML_CUDA_AI4_LOWREG_ID=0. Needs 64-route tiles (forces bn 64).
+// AI+ Turbo v3 gemm_s8_lowreg (ID=true: 128 regs, 2 CTAs/SM, bitwise = rc ai23 ID GEMM) for AIT4_U & AIT3_U expert prefill,
+// GGML_CUDA_AI4_LOWREG_ID_MIN_N (64) <= n_tok <= GGML_CUDA_AI4_LOWREG_ID_MAX_N (1024). Kill switches: GGML_CUDA_AI4_LOWREG_ID=0 (all),
+// GGML_CUDA_AI3_LOWREG_ID=0 (AIT3_U only). Needs 64-route tiles (forces bn 64).
 static bool ai4_lowreg_id(int n_tok) {
     static const bool v = ai4_env_int("GGML_CUDA_AI4_LOWREG_ID", nullptr, 1) != 0;
     static const int mn = ai4_env_int("GGML_CUDA_AI4_LOWREG_ID_MIN_N", nullptr, 64);
@@ -386,11 +414,20 @@ static bool ai5_lowreg_id(int n_tok) {
     static const int mx = ai4_env_int("GGML_CUDA_AI5_LOWREG_ID_MAX_N", nullptr, 1024);
     return v && n_tok >= mn && n_tok <= mx;
 }
-extern "C" GGML_BACKEND_API uint64_t ggml_cuda_ai5_lowreg_id_fire_count(void) {
+extern "C" {
+GGML_BACKEND_API uint64_t ggml_cuda_ai5_lowreg_id_fire_count(void);
+GGML_BACKEND_API void     ggml_cuda_ai5_lowreg_id_reset_fire_count(void);
+}
+uint64_t ggml_cuda_ai5_lowreg_id_fire_count(void) {
     return g_ai5_lowreg_id_fires.load(std::memory_order_relaxed);
 }
-extern "C" GGML_BACKEND_API void ggml_cuda_ai5_lowreg_id_reset_fire_count(void) {
+void ggml_cuda_ai5_lowreg_id_reset_fire_count(void) {
     g_ai5_lowreg_id_fires.store(0, std::memory_order_relaxed);
+}
+// Opt-in AIT3_U expert prefill lowreg, GGML_CUDA_AI3_LOWREG_ID=1 (default 0); follows the AIT4_U lowreg token range
+static bool ai3_lowreg_id(int n_tok) {
+    static const bool v = ai4_env_int("GGML_CUDA_AI3_LOWREG_ID", nullptr, 0) != 0;
+    return v && ai4_lowreg_id(n_tok);
 }
 static int ai4_bn128_min() {
     static const int v = ai4_env_int("GGML_CUDA_AI4_BN128_MIN", nullptr, 512);
@@ -567,11 +604,15 @@ static int ai4_fd_mode() {
 // Counters: launches that took FD / that the limit sent back to the plain kernel.
 static std::atomic<uint64_t> g_ai4_fd_fires{0};
 static std::atomic<uint64_t> g_ai4_fd_wide_skips{0};
+static int ai4_fd_max_n() {
+    static const int v = ai4_env_int("GGML_CUDA_AI4_FD_MAX_N", nullptr, 6);
+    return v;
+}
 static bool ai4_fd_take(const ai4k::idmap & idm, int max_tiles, int N) {
     if (ai4_fd_mode() == 0) {
         return false;
     }
-    static const int max_n = ai4_env_int("GGML_CUDA_AI4_FD_MAX_N", nullptr, 6);
+    const int max_n = ai4_fd_max_n();
     const int n_tok = idm.direct_n_used > 0 ? max_tiles/idm.direct_n_used : N;
     const bool wide = max_n > 0 && n_tok > max_n;
     // one line per routed-token width (1-32) at its first real launch: the proof of where the limit cut
@@ -589,6 +630,23 @@ static bool ai4_fd_take(const ai4k::idmap & idm, int max_tiles, int N) {
     }
     return true;
 }
+// FD first: with GGML_CUDA_AI4_FD on, rate-4 expert launches within GGML_CUDA_AI4_FD_MAX_N skip the default-ON Ampere
+// routes that run ahead of the FD kernel (turbo-ids, exp-turbo, decode-fast, table grouped), so FD=1 is
+// measured against them. Flag off: false, routes unchanged.
+static bool ai4_fd_first(ggml_type type, int n_tok) {
+    // never in the Ampere grouped width range: ai4_mm_id_kernels re-checks ai4_ampere_mmv_id and needs grouped routing
+    if (ai4_fd_mode() == 0 || ggml_ai4_rate(type) != 4 || ai4_ampere_mmv_id(n_tok)) {
+        return false;
+    }
+    const int max_n = ai4_fd_max_n();
+    const bool on = max_n <= 0 || n_tok <= max_n;
+    static std::atomic<bool> said{false};
+    if (on && !said.exchange(true)) {
+        fprintf(stderr, "AI4FD route-first: turbo-ids, exp-turbo, decode-fast and grouped routes yield to FD at n_tok <= %d\n", max_n);
+    }
+    return on;
+}
+
 // GGML_CUDA_AI4_FD=2 bitwise check: test-backend-ops only, refused while the stream is under CUDA graph capture.
 static bool ai4_fd_check(const ai4k::idmap & idm, cudaStream_t stream) {
     if (ai4_fd_mode() != 2 || idm.glu != nullptr || idm.table2 != nullptr) {
@@ -717,9 +775,7 @@ static bool ai4_spw_try(const uint8_t * W, const int8_t * q, const float * s, fl
         if (!ai4_spw_enabled(M, K, idm, max_tiles)) {
             return false;
         }
-        if (ai4_table_grouped_try<LAY, XSH, KT>(W, q, s, Y, M, K, stream, idm, max_tiles)) {
-            return true;
-        }
+        // FD before the grouped table (which has no FD8 variant); ai4_fd_take is false with the flag off
         if constexpr (ai4k::lay_rate<LAY>() == 4 && !ai4k::lay_pair<LAY>()) {
             if (ai4_fd_take(idm, max_tiles, 1)) {
                 const bool check = ai4_fd_check(idm, stream);
@@ -729,6 +785,9 @@ static bool ai4_spw_try(const uint8_t * W, const int8_t * q, const float * s, fl
                     "spw", LAY, M, K, max_tiles);
                 return true;
             }
+        }
+        if (ai4_table_grouped_try<LAY, XSH, KT>(W, q, s, Y, M, K, stream, idm, max_tiles)) {
+            return true;
         }
         ai4k::launch_mmvr<LAY, XSH, ID, KT, 2, 4, 6, true, false, 1, 1, false, true>(W, q, s, Y, M, M, 1, K, stream, idm, max_tiles);
         return true;
@@ -811,7 +870,7 @@ template <int LAY, int XSH, bool ID>
 static bool ai4_mmvr_try(const uint8_t * W, const int8_t * q, const float * s, float * Y, int M, int N, int K,
                          cudaStream_t stream, const ai4k::idmap & idm = ai4k::idmap{}, int max_tiles = 1) {
     constexpr int rate = ai4k::lay_rate<LAY>();
-    constexpr bool r4 = (LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT4_U2) && ID;
+    constexpr bool r4 = (LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT4_U2 || LAY == ai4k::LAY_AIT4_U2_512) && ID;
     if constexpr (rate != 2 && rate != 3 && !r4) {
         return false;
     } else {
@@ -960,6 +1019,7 @@ static void ai4_mm_kernels(const uint8_t * W, const int8_t * q, const float * s,
             }
         }
     } else if (ai4k::lay_v2<LAY>() && ai4_parw(N)) {
+        ai4_parw_engaged(false, N, M, K);
         ai23_launch_gemm<32, 3, 4, LAY, XSH>(W, q, s, Y, M, M, N, K, stream);
     } else if (N >= ai4_bn128_min()) {
         if constexpr (LAY == ai4k::LAY_AIT4_U) {
@@ -1371,6 +1431,137 @@ static void ai4_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * key, c
     s = sa.get();
 }
 
+// [TOKFIRST] per-context token-first bookkeeping (last writer per prep entry + OOM epoch for wide alloc backoff)
+struct ai4_tf_ctx_state {
+    const void *        ctx       = nullptr;
+    const ggml_tensor * writer[3] = {};
+    uint64_t            epoch[3]  = {};
+    uint64_t            oom_epoch = 0;
+    uint64_t            tick      = 0;
+};
+static std::mutex       ai4_tf_state_mu;
+static ai4_tf_ctx_state ai4_tf_states[16];
+static uint64_t         ai4_tf_state_tick = 0;
+
+static ai4_tf_ctx_state & ai4_tf_state_locked(const void * ctx) {
+    ai4_tf_ctx_state * victim = &ai4_tf_states[0];
+    for (auto & s : ai4_tf_states) {
+        if (s.ctx == ctx) {
+            s.tick = ++ai4_tf_state_tick;
+            return s;
+        }
+        if (s.ctx == nullptr || s.tick < victim->tick) {
+            victim = &s;
+        }
+    }
+    *victim = {};
+    victim->ctx  = ctx;
+    victim->tick = ++ai4_tf_state_tick;
+    return *victim;
+}
+
+// [TOKFIRST-WIDE] ai4_prep (PLAIN layout, cacheable key) for preps past AI4_PREP_CACHE_BYTES and up to max_bytes: a hit
+// on this graph eval's entry, else the entry ai4_prep would take, grown to max_bytes when it is smaller than the prep.
+// Never allocates during CUDA stream capture; on OOM or capture, reuses an existing wide entry if one fits, else returns false.
+static bool ai4_prep_tf_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * key, const float * X, int64_t N, int K, int xsh,
+                             size_t max_bytes, int8_t * & q, float * & s) {
+    const size_t ns     = (size_t) N*(K >> (7 + xsh));
+    const size_t q_off  = GGML_PAD(ns*sizeof(float), 256);
+    const size_t bytes  = q_off + (size_t) N*K;
+    const int    layout = xsh | AI4_PREP_PLAIN << 1;
+    auto & pc = ctx.ai_prep_cache;
+    ggml_backend_cuda_context::ai_prep_entry * e = nullptr;
+    for (auto & c : pc.entries) {
+        if (c.epoch == ctx.graph_epoch && c.src1 == key && c.data == key->data && c.n_rows == N && c.k == K &&
+                c.layout == layout && c.dev == ctx.device && c.ptr != nullptr && c.cap >= bytes) {
+            e = &c;
+            break;
+        }
+    }
+    if (e != nullptr) {
+        e->last_use = ++pc.tick;
+        ctx.fusion_stats.ai_prep_hits++;
+    } else {
+        // prefer an older-epoch entry that already fits, then any older-epoch entry, else LRU
+        for (auto & c : pc.entries) {
+            if (c.epoch != ctx.graph_epoch && c.ptr != nullptr && c.dev == ctx.device && c.cap >= bytes) {
+                e = &c;
+                break;
+            }
+        }
+        if (e == nullptr) {
+            e = &pc.entries[0];
+            for (auto & c : pc.entries) {
+                if (c.epoch != ctx.graph_epoch) {
+                    e = &c;
+                    break;
+                }
+                if (c.last_use < e->last_use) {
+                    e = &c;
+                }
+            }
+        }
+        if (e->ptr == nullptr || e->dev != ctx.device || e->cap < bytes) {
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            const cudaError_t cap_err = cudaStreamIsCapturing(ctx.stream(), &cap_st);
+            if (cap_err != cudaSuccess) {
+                (void) cudaGetLastError();
+            }
+            bool can_alloc = cap_err == cudaSuccess && cap_st == cudaStreamCaptureStatusNone;
+            if (can_alloc) {
+                std::lock_guard<std::mutex> lock(ai4_tf_state_mu);
+                can_alloc = ai4_tf_state_locked(&ctx).oom_epoch != ctx.graph_epoch;
+            }
+            const size_t alloc_sz = std::max(std::max(AI4_PREP_CACHE_BYTES, bytes), max_bytes);
+            char * nptr = nullptr;
+            if (can_alloc && ggml_cuda_device_malloc((void **) &nptr, alloc_sz, ctx.device) == cudaSuccess) {
+                if (e->ptr != nullptr) {
+                    pc.retired.push_back({ e->ptr, e->cap, e->dev });
+                }
+                e->ptr = nptr;
+                e->cap = alloc_sz;
+                e->dev = ctx.device;
+            } else {
+                if (can_alloc) {
+                    (void) cudaGetLastError();
+                    {
+                        std::lock_guard<std::mutex> lock(ai4_tf_state_mu);
+                        ai4_tf_state_locked(&ctx).oom_epoch = ctx.graph_epoch;
+                    }
+                    static std::atomic<bool> warned{false};
+                    if (!warned.exchange(true)) {
+                        GGML_LOG_WARN("[TOKFIRST-WIDE] could not allocate %.1f MiB: reusing existing wide entry or quantizing per matmul\n",
+                                      alloc_sz / 1048576.0);
+                    }
+                }
+                ggml_backend_cuda_context::ai_prep_entry * r = nullptr;
+                for (auto & c : pc.entries) {
+                    if (c.ptr != nullptr && c.dev == ctx.device && c.cap >= bytes &&
+                            (r == nullptr || c.last_use < r->last_use)) {
+                        r = &c;
+                    }
+                }
+                if (r == nullptr) {
+                    return false;
+                }
+                e = r;
+            }
+        }
+        e->src1     = key;
+        e->data     = key->data;
+        e->epoch    = ctx.graph_epoch;
+        e->n_rows   = N;
+        e->k        = K;
+        e->layout   = layout;
+        e->last_use = ++pc.tick;
+        ai4_quantize_variant(AI4_PREP_PLAIN, X, N, K, xsh, (int8_t *) (e->ptr + q_off), (float *) e->ptr, ctx.stream());
+        ctx.fusion_stats.ai_prep_runs++;
+    }
+    s = (float *) e->ptr;
+    q = (int8_t *) (e->ptr + q_off);
+    return true;
+}
+
 // [PREFILL-GLUE] the prep variant ai4_mul_mat_fast picks (same policy); a wrong guess only means the cache is not taken
 int ggml_cuda_ai4_prefill_variant(const ggml_backend_cuda_context & ctx, ggml_type w_type, int M, int N, int K, bool is_id) {
     if (is_id || w_type == GGML_TYPE_AIT2P_U) {
@@ -1407,6 +1598,16 @@ static ai4_dense_prep_sel ai4_dense_prep_select(ggml_type t, int M, int N, int K
     const bool xperm = ggml_ai4_rate(t) == 2 && N > 8 && N <= 64 && whole &&
                        ai4_env_int("GGML_CUDA_AI23_XPERM", nullptr, 0);
     return { swap8, xperm };
+}
+
+// [L2HINT] bit 1 for a split_k_reduce launch: on, and counted, only when the kernel's discard condition can hold
+// (partials 128 B aligned, size % 32 == 0); otherwise the kernel would discard nothing
+static bool ai4_l2_discard(const float * partial, int64_t size, int site, int64_t n_tokens) {
+    if (!ggml_cuda_l2_discard_on() || ((uintptr_t) partial & 127) != 0 || (size & 31) != 0) {
+        return false;
+    }
+    ggml_cuda_l2_count(site, n_tokens);
+    return true;
 }
 
 // W4A8 fast path: rotate+quantize the activations, then the AI+ decode-to-IMMA kernels
@@ -1454,7 +1655,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
                 break;
             default: GGML_ABORT("invalid small split layout");
         }
-        ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(partial.get(), Y, (int64_t) M*N, small_splits);
+        ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(partial.get(), Y, (int64_t) M*N, small_splits, ai4_l2_discard(partial.get(), (int64_t) M*N, GGML_CUDA_L2S_SPLITK_SMALL, N));
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -1476,7 +1677,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
 #undef AI23_SPLIT_U
             default: GGML_ABORT("unsupported AI23 split layout");
         }
-        ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(partial.get(), Y, (int64_t) M*N, splits);
+        ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(partial.get(), Y, (int64_t) M*N, splits, ai4_l2_discard(partial.get(), (int64_t) M*N, GGML_CUDA_L2S_SPLITK_AI23, N));
         return;
     }
     if (N >= 512 && ai4_ampere_sms(ctx) && ai4_prefill_v2(M, K) && t == GGML_TYPE_AIT4_U) {
@@ -1487,6 +1688,10 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
         } else {
             ai4k::launch_prefill_v2<ai4k::LAY_AIT4_U, 0>(W, xq_p, xs_p, decoded.get(), Y, M, M, N, K, stream);
         }
+        return;
+    }
+    if (N >= 512 && !swap8 && !xperm && ai4_ampere_sms(ctx) &&
+            ggml_cuda_ai4_prefill_v2_ext_try(ctx, t, W, xq_p, xs_p, Y, M, N, K, xsh, stream)) {
         return;
     }
     // FEWPORT ports 2 and 3 (both default off): dense 9..24 tokens, H256 activations, only where the default dense policy
@@ -1530,7 +1735,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
                 default: GGML_ABORT("port 3 layout");
             }
             if (sp > 1) {
-                ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(out, Y, (int64_t) M*N, sp);
+                ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(out, Y, (int64_t) M*N, sp, ai4_l2_discard(out, (int64_t) M*N, GGML_CUDA_L2S_SPLITK_PORT3, N));
             }
             CUDA_CHECK(cudaGetLastError());
             ai4_fewport_log(3, t, M, N, K, sp);
@@ -1550,7 +1755,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
             if (xsh) { ai5_midt_width<1>(W, xq_p, xs_p, out, M, N, K, midt, stream); }
             else     { ai5_midt_width<0>(W, xq_p, xs_p, out, M, N, K, midt, stream); }
             if (midt > 1) {
-                ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(out, Y, (int64_t) M*N, midt);
+                ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(out, Y, (int64_t) M*N, midt, ai4_l2_discard(out, (int64_t) M*N, GGML_CUDA_L2S_SPLITK_MIDT, N));
                 CUDA_CHECK(cudaGetLastError());
             }
             return;
@@ -1558,6 +1763,10 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
     }
     if (t == GGML_TYPE_AIT5_U && N <= 8 && !swap8 && !xperm &&
             ggml_cuda_ai5_verify_fast_try(ctx, W, xq_p, xs_p, Y, M, N, K, xsh)) {
+        return;
+    }
+    if (N <= 8 && !swap8 && !xperm &&
+            ggml_cuda_ai4_qwen4_fast_try(ctx, t, W, xq_p, xs_p, Y, M, N, K, xsh)) {
         return;
     }
     if (N <= 8 && !swap8 && !xperm &&
@@ -1797,6 +2006,7 @@ void ggml_cuda_mul_mat_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     const int64_t T = src1->ne[1] * src1->ne[2] * src1->ne[3];
 
     if (ai4_ref_only_type(src0->type)) {
+        ggml_cuda_path_log("ai4-ref", src0, T);   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=1)
         // rate-k reference: rotated-basis reconstruct x int8-emulated rotated activations (the W4A8 path's arithmetic up to
         // summation order); GGML_CUDA_AI4_REF=1: original basis x f32 activations. Slabbed so the f32 buffer stays bounded.
         ai4_ref_gemm(ctx, src0, (const float *) src1->data, (float *) dst->data, M, T, K, !ai4_ref(), false);
@@ -1846,6 +2056,9 @@ static int ai4_mmv_group_spec(ggml_backend_cuda_context & ctx, ggml_tensor * con
     const int64_t N = src1->ne[1]*src1->ne[2]*src1->ne[3];
     if (N < 9 || N > 32) {
         return -1;
+    }
+    if (ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_DENSE_AI)) {
+        return 0;   // W-WSTABLE-AI: single products, which wstable-ai.cu slices like a <= 8-token verify
     }
     const ggml_type t = dsts[0]->src[0]->type;
     const int64_t K = dsts[0]->src[0]->ne[0];
@@ -2077,9 +2290,12 @@ bool ggml_cuda_ai_rms_norm_mul_prep(ggml_backend_cuda_context & ctx, const ggml_
     if (norm == nullptr || mul == nullptr || norm->src[0] == nullptr) {
         return false;
     }
+    if (ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_DENSE_AI)) {
+        return false;   // W-WSTABLE-AI: a sliced consumer quantizes its own activations, so no fused prep at any width
+    }
     const ggml_tensor * x     = norm->src[0];
     const ggml_tensor * gamma = mul->src[0] == norm ? mul->src[1] : mul->src[0];
-    if (gamma == nullptr || x->type != GGML_TYPE_F32 || gamma->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+    if (gamma == nullptr || gamma == norm || x->type != GGML_TYPE_F32 || gamma->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
             norm->type != GGML_TYPE_F32) {
         return false;
     }
@@ -2113,6 +2329,9 @@ bool ggml_cuda_ai_glu_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     if (glu == nullptr || glu->op != GGML_OP_GLU || glu->src[0] == nullptr || glu->type != GGML_TYPE_F32) {
         return false;
     }
+    if (ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_DENSE_AI)) {
+        return false;   // W-WSTABLE-AI: as ggml_cuda_ai_rms_norm_mul_prep
+    }
     const int glu_tag = ai4_glu_op_tag(ggml_get_glu_op(glu));
     if (glu_tag < 0) {
         return false;
@@ -2145,6 +2364,9 @@ bool ggml_cuda_ai_glu_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     const float limit = ggml_get_op_params_f32(glu, 3);
     const float * gate_p = (const float *) src0->data;
     const float * up_p   = (const float *) (src1 ? src1->data : src0->data);
+    if ((src0->nb[1] & 15) != 0 || (src1 != nullptr && (src1->nb[1] & 15) != 0)) {
+        return false;
+    }
     const int64_t s_gate = (int64_t) (src0->nb[1] / sizeof(float));
     const int64_t s_up   = (int64_t) ((src1 ? src1->nb[1] : src0->nb[1]) / sizeof(float));
     if (src1 == nullptr) {
@@ -2153,8 +2375,7 @@ bool ggml_cuda_ai_glu_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     } else if (swapped) {
         return false;   // the split form with swapped operands: leave it to the unfused GLU
     }
-    if (((uintptr_t) gate_p & 15) != 0 || ((uintptr_t) up_p & 15) != 0 || (s_gate & 3) != 0 || (s_up & 3) != 0 ||
-            ((uintptr_t) glu->data & 15) != 0) {
+    if (((uintptr_t) gate_p & 15) != 0 || ((uintptr_t) up_p & 15) != 0 || ((uintptr_t) glu->data & 15) != 0) {
         return false;
     }
     int8_t * qp = nullptr;
@@ -2174,6 +2395,9 @@ bool ggml_cuda_mul_mat_ai4_dense_glu(ggml_backend_cuda_context & ctx, const ggml
                                      ggml_tensor * glu, const ggml_tensor * down_next) {
     if (gate == nullptr || up == nullptr || glu == nullptr || !ai4_fast_ok(ctx)) {
         return false;
+    }
+    if (ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_DENSE_AI)) {
+        return false;   // W-WSTABLE-AI: gate / up stay single products at every width (sliced at 9..64 tokens)
     }
     if (gate->op != GGML_OP_MUL_MAT || up->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
         return false;
@@ -2348,6 +2572,9 @@ static void ai23_launch_id_gemm(const uint8_t * W, const int8_t * q, const float
     } else if constexpr (ai4k::lay_rate<LAY>() == 4 && BN >= 64) {
         // INKPF3: opt-in rate-4 (AIT4_U) expert prefill shapes for a perf sweep; unset = the default launch below
         static const int s4 = ai4_env_int("GGML_CUDA_AI4_ID_SHAPE", nullptr, 0);   // 0 default, 1 slabs4, 2 stages2, 3 both
+        if (s4 >= 1 && s4 <= 3) {
+            ai4_id_shape_engaged(s4, BN, M, K);
+        }
         if (s4 == 1) {
             ai23_launch_gemm<BN, 3, 4, LAY, XSH, true, 1, 4>(W, q, s, Y, M, M, 0, K, stream, idm, max_tiles);
         } else if (s4 == 2) {
@@ -2410,8 +2637,16 @@ static void ai4_mm_id_kernels(const uint8_t * W, const int8_t * q, const float *
         }
         ai23_launch_id_gemm<128, LAY, XSH>(W, q, s, Y, M, K, stream, idm, max_tiles);
     } else {
-        if constexpr (LAY == ai4k::LAY_AIT4_U) {
-            if (sms && ai4_lowreg_id(n_tok)) {
+        if constexpr (LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT3_U) {
+            // AIT3_U: an explicit GGML_CUDA_AI23_ID_BN wins here too (same rule as the host tile choice below)
+            const bool use_lowreg = (LAY == ai4k::LAY_AIT4_U) ? ai4_lowreg_id(n_tok) : (ai23_id_bn() == 0 && ai3_lowreg_id(n_tok));
+            if (sms && use_lowreg) {
+                if constexpr (LAY == ai4k::LAY_AIT3_U) {
+                    static std::atomic<bool> said{false};
+                    if (!said.exchange(true)) {
+                        fprintf(stderr, "[ai3-lowreg-id] first launch: tokens=%d M=%d K=%d\n", n_tok, M, K);
+                    }
+                }
                 ai4_turbo::launch_gemm_s8_lowreg<LAY, XSH, true>(W, q, s, Y, M, M, 0, K, stream, idm, max_tiles, sms);
                 return;
             }
@@ -2423,6 +2658,179 @@ static void ai4_mm_id_kernels(const uint8_t * W, const int8_t * q, const float *
             }
         }
         ai23_launch_id_gemm<64, LAY, XSH>(W, q, s, Y, M, K, stream, idm, max_tiles);
+    }
+}
+
+// [MOE DISTINCT] GGML_CUDA_MOE_DISTINCT_STATS=1 (diagnostic, default off; batches run eagerly, no CUDA graph, see ai4-mm.cuh): per MoE
+// layer visit of at most 64 rows, how many distinct experts the routed ids [n_used, n_tok] name. One visit = one ids
+// tensor in one graph eval (gate_up and down share it and count once). Host only: the ids are read back after a stream
+// sync. Cumulative lines per (rows, n_expert, n_used) every GGML_CUDA_MOE_DISTINCT_STATS_EVERY visits (default 4096)
+// and at context free. Rows are not mapped to sequences here (the backend does not see sequence ids).
+namespace {
+struct moe_distinct_row {
+    int64_t calls = 0, slots = 0, distinct = 0;
+    int     max = 0;
+    std::vector<int64_t> hist;   // hist[d] = visits with d distinct experts
+};
+struct moe_distinct_state {
+    std::mutex mu;
+    std::map<std::array<int, 3>, moe_distinct_row> rows;   // key: n_tok, n_expert, n_used
+    int64_t calls = 0, printed_at = 0;
+    const void * last_ctx = nullptr;
+    const void * last_ids = nullptr;
+    uint64_t     last_epoch = 0;
+};
+moe_distinct_state & moe_distinct() {
+    static moe_distinct_state st;
+    return st;
+}
+// caller holds st.mu
+void moe_distinct_print(moe_distinct_state & st) {
+    if (st.calls == st.printed_at) {
+        return;
+    }
+    st.printed_at = st.calls;
+    for (const auto & kv : st.rows) {
+        const moe_distinct_row & r = kv.second;
+        if (r.calls == 0) {
+            continue;
+        }
+        int p50 = 0;
+        int64_t seen = 0;
+        for (size_t d = 0; d < r.hist.size(); ++d) {
+            seen += r.hist[d];
+            if (2*seen >= r.calls) {
+                p50 = (int) d;
+                break;
+            }
+        }
+        fprintf(stderr, "MOE_DISTINCT rows=%d calls=%lld slots_mean=%.2f distinct_mean=%.2f distinct_p50=%d distinct_max=%d "
+                        "dup_frac=%.4f n_expert=%d n_used=%d graphs=off\n",
+                kv.first[0], (long long) r.calls, (double) r.slots / (double) r.calls, (double) r.distinct / (double) r.calls,
+                p50, r.max, r.slots > 0 ? 1.0 - (double) r.distinct / (double) r.slots : 0.0, kv.first[1], kv.first[2]);
+    }
+    fflush(stderr);
+}
+void moe_distinct_record(ggml_backend_cuda_context & ctx, const ggml_tensor * ids, int n_used, int n_tok, int n_expert) {
+    static const int64_t every = [] {
+        const char * e = getenv("GGML_CUDA_MOE_DISTINCT_STATS_EVERY");
+        const int64_t v = e ? atoll(e) : 4096;
+        return v > 0 ? v : (int64_t) 4096;
+    }();
+    if (n_tok < 1 || n_tok > 64 || n_used < 1 || n_expert < 1 || ids->type != GGML_TYPE_I32 || ids->data == nullptr) {
+        return;
+    }
+    moe_distinct_state & st = moe_distinct();
+    std::lock_guard<std::mutex> lock(st.mu);
+    if (st.last_ctx == (const void *) &ctx && st.last_ids == (const void *) ids && st.last_epoch == ctx.graph_epoch) {
+        return;   // the second matmul of the same visit
+    }
+    st.last_ctx   = &ctx;
+    st.last_ids   = ids;
+    st.last_epoch = ctx.graph_epoch;
+
+    cudaStream_t stream = ctx.stream();
+    std::vector<int32_t> h((size_t) n_used*n_tok);
+    CUDA_CHECK(cudaMemcpy2DAsync(h.data(), n_used*sizeof(int32_t), ids->data, ids->nb[1], n_used*sizeof(int32_t), n_tok,
+                                 cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<uint8_t> used((size_t) n_expert, 0);
+    int slots = 0, distinct = 0;
+    for (const int32_t id : h) {
+        if (id < 0 || id >= n_expert) {
+            continue;   // skipped pair
+        }
+        slots++;
+        if (!used[(size_t) id]) {
+            used[(size_t) id] = 1;
+            distinct++;
+        }
+    }
+    moe_distinct_row & r = st.rows[std::array<int, 3>{ n_tok, n_expert, n_used }];
+    if (r.hist.empty()) {
+        r.hist.assign((size_t) n_used*n_tok + 1, 0);
+    }
+    r.calls++;
+    r.slots    += slots;
+    r.distinct += distinct;
+    r.max       = std::max(r.max, distinct);
+    r.hist[(size_t) distinct]++;
+    st.calls++;
+    if (st.calls % every == 0) {
+        moe_distinct_print(st);
+    }
+}
+} // namespace
+
+void ggml_cuda_moe_distinct_stats_flush() {
+    if (!ggml_cuda_moe_distinct_stats_on()) {
+        return;
+    }
+    moe_distinct_state & st = moe_distinct();
+    std::lock_guard<std::mutex> lock(st.mu);
+    moe_distinct_print(st);
+}
+
+// [TOKFIRST] GGML_CUDA_AI4_ID_TOKEN_FIRST=1 (default off; unset or 0 = the code below is never reached). See the use in
+// ggml_cuda_mul_mat_id_ai4. The log line prints only when a second expert matmul took the shared activation (a launch
+// was saved): at the 1st, 64th, 4,096th, ... take of the process, so a muted first take (memory-fit pass) is not the
+// only one. Counts are graph builds / captures, not CUDA graph replays.
+static bool ai4_id_token_first() {
+    static const bool v = ai4_env_int("GGML_CUDA_AI4_ID_TOKEN_FIRST", nullptr, 0) != 0;
+    return v;
+}
+
+// [TOKFIRST-VIEW] GGML_CUDA_AI4_ID_TOKEN_FIRST_VIEW=1 (default off, only with the flag above): the shared activation is
+// keyed on the parent of a zero-offset contiguous RESHAPE / VIEW of the same size (the [K, n_tok] -> [K, 1, n_tok] view a
+// MUL_MAT_ID reads), so expert matmuls reading different views of one tensor, and a plain AI+ matmul of the parent at the
+// same rows and layout, take one quantize. Same floats, same quantize call.
+static const ggml_tensor * ai4_id_token_first_key(const ggml_tensor * src1) {
+    static const bool v = ai4_env_int("GGML_CUDA_AI4_ID_TOKEN_FIRST_VIEW", nullptr, 0) != 0;
+    const ggml_tensor * p = src1->src[0];
+    const bool alias = v && (src1->op == GGML_OP_RESHAPE || src1->op == GGML_OP_VIEW) && p != nullptr && p->data == src1->data &&
+                       p->type == src1->type && ggml_nelements(p) == ggml_nelements(src1) && ggml_is_contiguous(src1) && ggml_is_contiguous(p);
+    return alias ? p : src1;
+}
+
+// [TOKFIRST-WIDE] GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE=1 (default off, only with GGML_CUDA_AI4_ID_TOKEN_FIRST=1): past the
+// 256 KiB prep entry (prefill widths) the shared activation goes into a grown prep-cache entry instead of each matmul
+// quantizing it again. Bound: GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE_MIB (default 16, clamped to 1..256) per entry: a prep is
+// rows x (K + K/32 B of scales), so 16 MiB holds ub 4096 at K 2560 (10.16 MiB) and ub 2048 up to K 7680. An entry that grows
+// is allocated at that bound at once (the old buffer is retired: a captured graph may still read it), so at most 3 grown
+// entries + 3 retired 256 KiB buffers per device. A failed allocation falls back to the old path. Returns 0 when off.
+static size_t ai4_id_token_first_wide_bytes() {
+    static const size_t v = ai4_env_int("GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE", nullptr, 0) != 0 ?
+        (size_t) std::min(256, std::max(1, ai4_env_int("GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE_MIB", nullptr, 16))) << 20 : 0;
+    return v;
+}
+
+// [TOKFIRST-VIEW] / [TOKFIRST-WIDE] engage proof, one counter per extension. A line prints when the extension saved a
+// quantize launch, at the 1st, 2nd, 4th, 8th, ... save (powers of two, so a take muted by the fit pass is never the only
+// line). VIEW saves only: a hit through the parent key on an entry another tensor wrote (the base rule would have missed).
+// WIDE: a hit on a prep past 256 KiB (the base rule quantizes those per matmul); the rows printed are the batch.
+// WIDE SKIP prints once when a prep is past the bound (size the bound to the ubatch).
+static void ai4_id_token_first_ext_note(const char * tag, int64_t n_rows, int K, size_t bytes) {
+    static std::atomic<uint64_t> n_view{0}, n_wide{0};
+    const bool view = tag[0] == 'V';
+    const uint64_t n = ++(view ? n_view : n_wide);
+    if ((n & (n - 1)) == 0) {
+        GGML_LOG_INFO("[TOKFIRST-%s] ENGAGED: %llu quantize launches saved (last: %lld rows, K %d, %.2f MiB)\n", tag,
+                      (unsigned long long) n, (long long) n_rows, K, bytes / 1048576.0);
+    }
+}
+
+static void ai4_id_token_first_note(bool shared, int64_t n_rows, int K) {
+    static std::atomic<uint64_t> n_first{0}, n_shared{0};
+    if (!shared) {
+        n_first++;
+        return;
+    }
+    const uint64_t n = ++n_shared;
+    if (n == 1 || n == 64 || n == 4096 || n == 262144 || n == 16777216) {
+        GGML_LOG_INFO("[TOKFIRST] ENGAGED: expert matmul took a shared token activation: %llu shared, %llu quantized "
+                      "(last: %lld rows, K %d)\n", (unsigned long long) n, (unsigned long long) n_first.load(),
+                      (long long) n_rows, K);
     }
 }
 
@@ -2449,11 +2857,16 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     // fork AIPFIX ONECHAIN: y_into keeps whatever the skipped pairs hold there (the caller's regular-route values)
     float * const y_out = y_into ? y_into : (float *) dst->data;
 
+    if (ggml_cuda_moe_distinct_stats_on()) {
+        moe_distinct_record(ctx, ids, n_used, n_tok, n_expert);
+    }
+
     // skipped pairs (id outside [0, n_expert)) get zero columns; the kernels below never write them. Small batches on the
     // routed fast path zero them inside the routing helper (no extra launch per decode step).
     const bool ref_path = !ai4_fast_ok(ctx) || ai4_id_ref_only_type(src0->type);
 
     if (ref_path) {
+        ggml_cuda_path_log("ai4-id-ref", src0, n_tok);   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=1)
         if (!y_into) {
             ai4_zero_skipped(ids, n_used, n_tok, n_expert, M, y_out, stream);
         }
@@ -2499,7 +2912,11 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int rate = ggml_ai4_rate(src0->type);
     const int sms = ai4_ampere_sms(ctx);
     // The Ampere kernel consumes grouped routing, including when sparse IDs qualify for direct routing.
-    const bool ampere_grouped = sms && src0->type == GGML_TYPE_AIT4_U && ai4_ampere_mmv_id(n_tok);
+    // [MU-GROUPS] a 9..32-row batch that the expert turbo call below will run as 2..8-row groups skips the Ampere kernel
+    // (false unless GGML_CUDA_MU_GROUPS is set; only when that call is sure to accept, so nothing falls through)
+    const bool fd_first = ai4_fd_first(src0->type, n_tok); // GGML_CUDA_AI4_FD only; false = routes below unchanged
+    const bool ampere_grouped = !fd_first && sms && src0->type == GGML_TYPE_AIT4_U && ai4_ampere_mmv_id(n_tok) &&
+                                !ggml_cuda_ai4_exp_turbo_mu_groups(ctx, src0->type, M, K, n_tok, n_used, ne11, n_expert);
     static const int aikern_direct_max = ai4_env_int("GGML_CUDA_AIKERN_DIRECT", nullptr, 64);
     const bool aikern_direct = !ampere_grouped && ai4_aikern() && rate >= 2 && rate <= 4 && (rate == 4 || ai4_mmvr_on_id());
     const bool direct = aikern_direct ?
@@ -2534,6 +2951,66 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool());
     ggml_cuda_pool_alloc<float>  s_buf(ctx.pool());
+    // [TOKFIRST] opt-in GGML_CUDA_AI4_ID_TOKEN_FIRST=1 (default off): the activation is quantized per token before any
+    // routing, so the expert matmuls that read one activation tensor (separate gate and up stacks) can share one quantize.
+    // The first of them writes it into the [KAIFUSE R1] prep cache keyed on src1; the next takes it and launches nothing.
+    // Same ai4_quantize_x call on the same floats, so the kernels read the same bytes. Only where the cache holds it
+    // (main stream, <= 256 KiB: decode and verify widths); anything else quantizes below as before.
+    const size_t tf_bytes = GGML_PAD((size_t) n_rows*(K >> (7 + xsh))*sizeof(float), 256) + (size_t) n_rows*K;
+    if (!pre && !fused && ai4_id_token_first() && ai4_prep_cache_on() && !ctx.scratch_borrowed && ctx.curr_stream_no == 0 &&
+            src1->data != nullptr && (tf_bytes <= AI4_PREP_CACHE_BYTES || tf_bytes <= ai4_id_token_first_wide_bytes())) {
+        int8_t * tq = nullptr;
+        float  * ts = nullptr;
+        const int64_t hits0 = ctx.fusion_stats.ai_prep_hits;
+        const ggml_tensor * tf_key = ai4_id_token_first_key(src1); // src1 unless [TOKFIRST-VIEW]
+        const bool wide = tf_bytes > AI4_PREP_CACHE_BYTES;
+        bool ok = true;
+        if (!wide) {
+            ai4_prep(ctx, tf_key, (const float *) src1->data, n_rows, K, xsh, AI4_PREP_PLAIN, q_buf, s_buf, tq, ts);
+        } else {
+            ok = ai4_prep_tf_wide(ctx, tf_key, (const float *) src1->data, n_rows, K, xsh, ai4_id_token_first_wide_bytes(), tq, ts);
+        }
+        if (ok) {
+            const bool shared = ctx.fusion_stats.ai_prep_hits != hits0;
+            ai4_id_token_first_note(shared, n_rows, K);
+            int ie = -1;   // the entry the prep sits in (always one: both calls above use the cache for these keys)
+            for (int i = 0; i < 3; ++i) {
+                if (ctx.ai_prep_cache.entries[i].ptr == (char *) ts) {
+                    ie = i;
+                }
+            }
+            if (ie >= 0) {
+                bool view_saved = false;
+                {
+                    std::lock_guard<std::mutex> lock(ai4_tf_state_mu);
+                    auto & st = ai4_tf_state_locked(&ctx);
+                    if (!shared) {
+                        st.writer[ie] = src1;
+                        st.epoch[ie]  = ctx.graph_epoch;
+                    } else if (tf_key != src1 && !(st.writer[ie] == src1 && st.epoch[ie] == ctx.graph_epoch)) {
+                        view_saved = true;
+                    }
+                }
+                if (view_saved) {
+                    ai4_id_token_first_ext_note("VIEW", n_rows, K, tf_bytes);
+                }
+            }
+            if (shared && wide) {
+                ai4_id_token_first_ext_note("WIDE", n_rows, K, tf_bytes);
+            }
+            pre   = true;
+            pre_q = tq;
+            pre_s = ts;
+        }
+    } else if (!pre && !fused && ai4_id_token_first() && ai4_prep_cache_on() && !ctx.scratch_borrowed && ctx.curr_stream_no == 0 &&
+            src1->data != nullptr && ai4_id_token_first_wide_bytes() > 0 && tf_bytes > ai4_id_token_first_wide_bytes()) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            GGML_LOG_INFO("[TOKFIRST-WIDE] SKIP: %lld rows at K %d need %.2f MiB > GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE_MIB %zu "
+                          "(this and larger batches quantize per matmul)\n", (long long) n_rows, K, tf_bytes / 1048576.0,
+                          ai4_id_token_first_wide_bytes() >> 20);
+        }
+    }
     if (!pre) {
         q_buf.alloc((size_t) n_rows*K);
         s_buf.alloc((size_t) n_rows*(K >> (7 + xsh)));
@@ -2544,7 +3021,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     // [TURBO-IDS] opt-in GGML_CUDA_AI4_TURBO_IDS=n (default 0 = never taken): AIT4_U / AIT3_U at n_tok 1..n on the turbo
     // split-K matvec with direct routing ids (ai4-turbo-ids.cu), ahead of T1 and decode-fast.
-    if (!ampere_grouped && !fused && sms &&
+    if (!fd_first && !ampere_grouped && !fused && sms &&
             ggml_cuda_ai4_turbo_ids_try(src0->type, (const uint8_t *) src0->data, (int64_t) src0->nb[2], ids, xq, xs, y_out,
                                         M, K, n_tok, n_used, ne11, n_expert, xsh, y_into != nullptr, stream)) {
         CUDA_CHECK(cudaGetLastError());
@@ -2553,7 +3030,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     // [INK200 T1] Ampere SM 8.0+ SpecDecode grouped expert turbo (M = 2..32; M = 1 stays untouched on mmvr).
     // M = 2..8 (n_pairs <= 64): zero-ids_helper direct-grouped Split-K; M = 9..32: zero-static-SMEM grouped Split-K
     // with per-visit ids_helper cache shared across gate_up & down. Kill switch: GGML_CUDA_AI4_EXP_TURBO=0.
-    if (!ampere_grouped && !fused && sms &&
+    if (!fd_first && !ampere_grouped && !fused && sms &&
             ggml_cuda_ai4_exp_turbo_try(ctx, src0, ids, xq, xs, y_out, M, K, n_tok, n_used, ne11,
                                         n_expert, xsh, y_into != nullptr, ai4_id_skip_on())) {
         CUDA_CHECK(cudaGetLastError());
@@ -2561,7 +3038,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     // AI+ decode-fast (6-rate, N <= 8) for what T1 declines: N == 1, AIT5_U/AIT2P_U at N 2..8, everything when EXP_TURBO=0.
     // It rejects n_pairs > 64 and non-Ampere itself. Kill switch GGML_CUDA_AI4_DECODE_FAST=0.
-    if (!fused && n_tok <= 8 && ggml_cuda_ai4_decode_fast_unit_try(
+    if (!fd_first && !fused && n_tok <= 8 && ggml_cuda_ai4_decode_fast_unit_try(
             ctx, src0->type, (const uint8_t *) src0->data, (int64_t) src0->nb[2], ids,
             xq, xs, y_out, M, n_tok, K, n_used, ne11, n_expert, xsh, y_into != nullptr)) {
         return;
@@ -2574,10 +3051,12 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
         bn = ai23_id_bn();
     }
     // fork: routing storage and its consumer must use the same tile width; sparse MMV routes stay unchanged.
+    bool parw_bn32 = false;
     if (ggml_ai4v2_rate(src0->type) != 0 &&
             bn != ai4k::MMV_ID_BN && ai23_id_bn() == 0 && ai4_parw(n_tok) &&
             ai4k::ids_max_tiles(n_expert, n_pairs, 32) <= 65535) {
         bn = 32;
+        parw_bn32 = true;
     }
     // [AIPFAST] pfx3 (Taichi, U2 gate/up K2560, 512 experts top-10, uniform routes): at 2048 tokens (40 routes per
     // expert) the 64-route tile takes 1,218 vs 1,790 us for the 128 tile (down 1,421 vs 1,870); at 4096 (80 routes) 128 wins
@@ -2597,10 +3076,15 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (ampere_grouped) {
         bn = ai4_ampere_bn(n_tok);
-    } else if (sms && src0->type == GGML_TYPE_AIT4_U && bn != ai4k::MMV_ID_BN && !direct && ai4_lowreg_id(n_tok)) {
+    } else if (sms && bn != ai4k::MMV_ID_BN && !direct &&
+            ((src0->type == GGML_TYPE_AIT4_U && ai4_lowreg_id(n_tok)) ||
+             (src0->type == GGML_TYPE_AIT3_U && ai23_id_bn() == 0 && ai3_lowreg_id(n_tok)))) {
         bn = 64;   // gemm_s8_lowreg consumes 64-route tiles
     } else if (sms && src0->type == GGML_TYPE_AIT5_U && bn != ai4k::MMV_ID_BN && !direct && ai5_lowreg_id(n_tok)) {
         bn = 64;   // opt-in GGML_CUDA_AI5_LOWREG_ID=1: gemm_s8_lowreg for AIT5_U, same 64-route tiles
+    }
+    if (parw_bn32 && bn == 32) {
+        ai4_parw_engaged(true, n_tok, (int) src0->ne[1], (int) src0->ne[0]);   // [UNLOCK1] the 32 tile survived the overrides above
     }
     static const bool tight_grid = ai4_env_int("GGML_CUDA_AI23_ID_TIGHT_GRID", nullptr, 0) != 0;
     const bool tight = tight_grid && (rate == 2 || rate == 3) && bn != ai4k::MMV_ID_BN;
@@ -2656,6 +3140,123 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
         default: GGML_ABORT("not an AI+ unit type");
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+// Opt-in fused gate_up MUL_MAT_ID -> SwiGLU -> act128 epilogue (GGML_CUDA_AI4_SWIGLU_EPI=1, default off).
+// Declines cleanly (returns false, leaving all caches untouched) whenever any guard differs from the
+// stock AIT4_U2 ID GEMM + prefill-glue act128 path.
+bool ggml_cuda_mul_mat_id_ai4_swiglu_epi(ggml_backend_cuda_context & ctx, const ggml_tensor * gu,
+        ggml_tensor * glu, const ggml_cgraph * cgraph, int last_idx) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(ctx); GGML_UNUSED(gu); GGML_UNUSED(glu); GGML_UNUSED(cgraph); GGML_UNUSED(last_idx);
+    return false;
+#else
+    if (!ggml_cuda_ai4_swiglu_epi_enabled() || !ggml_cuda_prefill_fuse_glu_actq_on() ||
+            gu == nullptr || glu == nullptr || cgraph == nullptr ||
+            !ai4_fast_ok(ctx) || !ggml_cuda_ai4_supported(gu)) {
+        return false;
+    }
+    const ggml_tensor * src0 = gu->src[0];
+    const ggml_tensor * src1 = gu->src[1];
+    const ggml_tensor * ids  = gu->src[2];
+    if (src0->type != GGML_TYPE_AIT4_U2 || ai4_id_ref_only_type(src0->type)) {
+        return false;
+    }
+    const int64_t K_64     = src0->ne[0];
+    const int64_t M_64     = src0->ne[1];
+    const int64_t n_exp_64 = src0->ne[2];
+    const int64_t ne11_64  = src1->ne[1];
+    const int64_t n_u_64   = ids->ne[0];
+    const int64_t n_t_64   = ids->ne[1];
+    if (K_64 <= 0 || K_64 > INT32_MAX || M_64 < 256 || M_64 > INT32_MAX || (M_64 % 256) != 0 ||
+            n_exp_64 <= 0 || n_exp_64 > ai4k::IDS_MAX_EXPERT || n_t_64 < 64 || n_t_64 > INT32_MAX) {
+        return false;
+    }
+    const int K        = (int) K_64;
+    const int M        = (int) M_64;
+    const int F        = M / 2;
+    const int n_expert = (int) n_exp_64;
+    const int ne11     = (int) ne11_64;
+    const int n_used   = (int) n_u_64;
+    const int n_tok    = (int) n_t_64;
+    if ((F % 128) != 0 || (F % 256) == 0 ||
+            glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
+            glu->ne[0] != F || glu->ne[1] != n_used || glu->ne[2] != n_tok || glu->ne[3] != 1) {
+        return false;
+    }
+    if (ai4_mmvid_route(n_tok, n_used, n_expert, 4) || ai4_env_int("GGML_CUDA_AI4_ID_SHAPE", nullptr, 0) != 0) {
+        return false;
+    }
+    if (((uintptr_t) src0->data & 15) != 0 || ((uintptr_t) src1->data & 15) != 0 || ((uintptr_t) glu->data & 15) != 0) {
+        return false;
+    }
+    const int64_t n_pairs = (int64_t) n_used * n_tok;
+    const int64_t n_rows  = (int64_t) ne11 * n_tok;
+    if (n_pairs <= 0 || n_pairs > INT32_MAX || n_rows <= 0 || n_rows > INT32_MAX) {
+        return false;
+    }
+    const int bn = n_tok >= ai4_bn128_min() ? 128 : 64;
+    const int max_tiles = ai4k::ids_max_tiles(n_expert, n_pairs, bn, false);
+    if (max_tiles <= 0 || max_tiles > 65535) {
+        return false;
+    }
+
+    // Reserve the downstream prefill cache entry BEFORE touching any upstream one-shot activation cache.
+    int8_t * xq_out = nullptr;
+    float  * xs_out = nullptr;
+    if (!ggml_cuda_prefill_ai4_swiglu_epi_reserve(ctx, cgraph, last_idx, glu, xq_out, xs_out)) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const int xsh_in = (K % 256 == 0) ? 1 : 0;
+    const int8_t * pre_q = nullptr;
+    const float  * pre_s = nullptr;
+    bool pre = xsh_in == 0 && ggml_cuda_ink_situq_take(ctx, gu, n_rows, K, &pre_q, &pre_s);
+    if (!pre && ctx.curr_stream_no == 0) {
+        pre = ggml_cuda_ink_ai4_preq_take(gu, src1->data, n_rows, K, xsh_in, &pre_q, &pre_s);
+    }
+    if (!pre && ctx.curr_stream_no == 0) {
+        pre = ggml_cuda_prefill_ai4_take(ctx, src1, n_rows, K, xsh_in, 0, pre_q, pre_s);
+    }
+    if (!pre) {
+        int8_t * fq = nullptr;
+        float  * fs = nullptr;
+        if (ai4_prep_lookup_fused(ctx, src1, src1->data, n_rows, K, xsh_in, AI4_PREP_PLAIN, fq, fs)) {
+            pre   = true;
+            pre_q = fq;
+            pre_s = fs;
+        }
+    }
+    ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool());
+    ggml_cuda_pool_alloc<float>  s_buf(ctx.pool());
+    if (!pre) {
+        q_buf.alloc((size_t) n_rows * K);
+        s_buf.alloc((size_t) n_rows * (K >> (7 + xsh_in)));
+        ai4_quantize_x((const float *) src1->data, n_rows, K, xsh_in, q_buf.get(), s_buf.get(), stream);
+    }
+    const int8_t * const xq = pre ? pre_q : q_buf.get();
+    const float  * const xs = pre ? pre_s : s_buf.get();
+
+    ggml_cuda_pool_alloc<int> routing(ctx.pool());
+    routing.alloc((size_t) ai4k::ids_helper_ints(n_expert, n_pairs, max_tiles));
+    ai4k::idmap idm = ai4k::launch_ids_helper(
+            ids->data, ids->nb[0], ids->nb[1], n_used, n_tok, ne11, n_expert, bn,
+            max_tiles, src0->nb[2], routing.get(), stream, nullptr, M, false, false);
+    static const bool tail_skip = ai4_env_int("GGML_CUDA_AI4_TAIL_SKIP", nullptr, 1) != 0;
+    idm.tail_skip = tail_skip;
+
+    const bool launched = ggml_cuda_ai4_swiglu_epi_launch(
+            ai4k::LAY_AIT4_U2, bn, xsh_in,
+            (const uint8_t *) src0->data, xq, xs,
+            (float *) glu->data, xq_out, xs_out,
+            M, K, idm, max_tiles,
+            ai4_id_skip_on(), ids->data, ids->nb[0], ids->nb[1],
+            n_used, n_tok, n_expert, stream);
+    GGML_ASSERT(launched);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#endif
 }
 
 // fork: each route owns one slab and chooses its weight format before reading either stack.
@@ -3482,10 +4083,17 @@ void ggml_cuda_moe_ai_quantize(const float * x, int64_t rows, int64_t K, char * 
     ai4_quantize_x(x, rows, (int) K, xsh, (int8_t *) out, (float *) (out + ggml_cuda_moe_ai_act_scales(rows, K)), stream);
 }
 
-bool ggml_cuda_moe_ai_table_supported(ggml_type type, int64_t K, int64_t M, int64_t n_tok) {
+bool ggml_cuda_moe_ai_table_supported(ggml_type type, int64_t K, int64_t M, int64_t n_tok, int cc) {
     const int rate = ggml_ai4_rate(type);
+    if (ggml_ai4v2_chunks(type) == 4) {
+        const int dev_cc = cc >= 0 ? cc : ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (!GGML_CUDA_CC_IS_NVIDIA(dev_cc) || dev_cc < GGML_CUDA_CC_AMPERE) {
+            return false;
+        }
+    }
     return ggml_ai4_is_unit(type) && rate >= 2 && rate <= 4 && (rate == 4 ? ai4_aikern() : ai4_mmvr_on_id()) &&
-        K % 128 == 0 && (ggml_ai4v2_rate(type) == 0 || (ggml_ai4v2_chunks(type) == 5 && K % 640 == 0)) && M % 16 == 0 && n_tok >= 1 && n_tok <= 64;
+        K % 128 == 0 && (ggml_ai4v2_rate(type) == 0 || (ggml_ai4v2_chunks(type) == 5 && K % 640 == 0) ||
+                (ggml_ai4v2_chunks(type) == 4 && K % 512 == 0)) && M % 16 == 0 && n_tok >= 1 && n_tok <= 64;
 }
 
 bool ggml_cuda_moe_ai_table_mmv(const void * const * table, ggml_type type, const char * act, const int32_t * ids,
@@ -3537,6 +4145,9 @@ bool ggml_cuda_moe_ai_table_mmv(const void * const * table, ggml_type type, cons
         AI4_TABLE_U(ai4k::LAY_AIT2_U2)
         AI4_TABLE_U(ai4k::LAY_AIT3_U2)
         AI4_TABLE_U(ai4k::LAY_AIT4_U2)
+        AI4_TABLE_U(ai4k::LAY_AIT2_U2_512)
+        AI4_TABLE_U(ai4k::LAY_AIT3_U2_512)
+        AI4_TABLE_U(ai4k::LAY_AIT4_U2_512)
         AI4_TABLE_U(ai4k::LAY_AIT4_U)
 #undef AI4_TABLE_U
         default: break;
@@ -3743,6 +4354,9 @@ void ggml_cuda_mul_mat_id_mixed(ggml_backend_cuda_context & ctx, const ggml_tens
             AI4_P1_PLAIN(ai4k::LAY_AIT2_U2)
             AI4_P1_PLAIN(ai4k::LAY_AIT3_U2)
             AI4_P1_PLAIN(ai4k::LAY_AIT4_U2)
+            AI4_P1_PLAIN(ai4k::LAY_AIT2_U2_512)
+            AI4_P1_PLAIN(ai4k::LAY_AIT3_U2_512)
+            AI4_P1_PLAIN(ai4k::LAY_AIT4_U2_512)
 #undef AI4_P1_PLAIN
             default: break;
         }
@@ -3796,6 +4410,9 @@ void ggml_cuda_mul_mat_id_mixed(ggml_backend_cuda_context & ctx, const ggml_tens
             AI4_P1_PLAIN_GU(ai4k::LAY_AIT2_U2)
             AI4_P1_PLAIN_GU(ai4k::LAY_AIT3_U2)
             AI4_P1_PLAIN_GU(ai4k::LAY_AIT4_U2)
+            AI4_P1_PLAIN_GU(ai4k::LAY_AIT2_U2_512)
+            AI4_P1_PLAIN_GU(ai4k::LAY_AIT3_U2_512)
+            AI4_P1_PLAIN_GU(ai4k::LAY_AIT4_U2_512)
 #undef AI4_P1_PLAIN_GU
             default: break;
         }
@@ -3956,7 +4573,8 @@ bool ggml_cuda_aif25_supported(const ggml_tensor * op) {
 }
 
 // [PP27] Exact prompt path for AIF25_U. GGML_CUDA_AIF25_MMQ = token tile of magic2::mmq (64, the default; 32 or 128;
-// 0 = off, the old mmv loop), used at N >= GGML_CUDA_AIF25_MMQ_MIN tokens (default 64); GGML_CUDA_AIF25_MMQ_STRIPS =
+// 0 = off, the old mmv loop), used at N >= GGML_CUDA_AIF25_MMQ_MIN tokens (default 64; 33 closes the 33..63
+// gap where aif_narrow stops at 32, opt-in until gated); GGML_CUDA_AIF25_MMQ_STRIPS =
 // 16-row strips per block (1, the default, or 2; tile 128 takes 1). The output is bit-identical to magic2::mmv, which
 // decodes the weights once per 8 tokens. GGML_CUDA_AIF25_MMQ_CHECK=1 (debug; synchronizes, so run it with CUDA graphs
 // off) also runs mmv into a scratch buffer and aborts on the first call whose outputs differ in any bit (logs calls 1-4
@@ -4109,6 +4727,12 @@ void ggml_cuda_mul_mat_aif25(ggml_backend_cuda_context & ctx, const ggml_tensor 
     // [KAIMULTI] the narrow kernel obeys the same kill switches (GGML_CUDA_AIF25_MMQ=0, GGML_CUDA_AIF_RS_MMQ=0) plus its own
     const bool mmq_ok = (!row_scale || aif_rs_mmq()) && tile > 0;
     const bool wide = mmq_ok && N >= aif25_mmq_min();
+    if (wide && N < 64) {   // only reachable with GGML_CUDA_AIF25_MMQ_MIN below the default 64: one line as engagement proof
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            fprintf(stderr, "[aif-mmq-min] first wide prompt launch below 64 tokens: N=%d\n", (int) N);
+        }
+    }
     // [OPT10] GGML_CUDA_AIF_ASYNC=1 (default off): the verify-width tile and the mmv tiling of the widths between 8 and
     // the prompt threshold take the cp.async kernel of aif-async-mmv.cu (bit-identical to mmv; also covered by
     // GGML_CUDA_AIF25_MMQ_CHECK). The mmq kill switches (GGML_CUDA_AIF25_MMQ=0, GGML_CUDA_AIF_RS_MMQ=0) still give mmv.

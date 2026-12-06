@@ -24,8 +24,14 @@
 //   GGML_CUDA_AI4_EXP_TURBO_CFG=auto|3x2|3x3|4x2  direct kernel (warps x stages), default auto
 //   GGML_CUDA_AI4_EXP_TURBO_MAX_N=32      max verify token width routed here (default 32, min 2)
 //   GGML_CUDA_AI4_EXP_TURBO_IDCACHE=0|1   cache ids_helper across gate_up & down for M=9..32 (default 1)
+//   GGML_CUDA_AI4_EXP_TURBO_GROUP_SMALL=0|1|2  [MOEGROUP] 0 = direct_s8 (default), 1 = regime-2 grouped_s8, 2 = exp_turbo_dgroup_s8
 // frees the per-context ids_helper cache (call from the CUDA context destructor)
 void ggml_cuda_ai4_exp_turbo_free(const ggml_backend_cuda_context * ctx);
+
+// [MU-GROUPS] whether ggml_cuda_ai4_exp_turbo_try() will run this 9..32-row batch as 2..8-row groups (false unless
+// GGML_CUDA_MU_GROUPS is set)
+bool ggml_cuda_ai4_exp_turbo_mu_groups(
+        ggml_backend_cuda_context & ctx, ggml_type t, int M, int K, int n_tok, int n_used, int ne11, int n_expert);
 
 bool ggml_cuda_ai4_exp_turbo_try(
         ggml_backend_cuda_context & ctx,

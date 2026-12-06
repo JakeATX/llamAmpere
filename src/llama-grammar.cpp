@@ -1407,7 +1407,12 @@ void llama_grammar_free_impl(struct llama_grammar * grammar) {
 static bool llama_grammar_shared_rules() {
     static const bool v = [] {
         const char * e = getenv("LLAMA_GRAMMAR_SHARED_RULES");
-        return e != nullptr && atoi(e) != 0;
+        const bool on = e != nullptr && atoi(e) != 0;
+        if (on) {
+            // WARN, not INFO: llama-server drops INFO lines; the first call is the first clone (engage proof)
+            LLAMA_LOG_WARN("LLAMA_GRAMMAR_SHARED_RULES_ENGAGED: first grammar clone shares the immutable rules\n");
+        }
+        return on;
     }();
     return v;
 }

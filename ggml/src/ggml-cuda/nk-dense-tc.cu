@@ -13,6 +13,7 @@
 
 #include "nk-dense-tc.cuh"
 #include "nk-dense-tc-tail.cuh"
+#include "q8p.cuh"
 #include "ggml-impl.h"
 
 #include <algorithm>
@@ -1125,7 +1126,7 @@ bool ggml_cuda_nk_dense_tc_mul_mat(
     if ((!force_enable && !ggml_cuda_nk_dense_tc_enabled()) || !nk_dense_tc_device_ok(ctx)) {
         return false;
     }
-    if (!src0 || !src1 || !dst) {
+    if (!src0 || !src1 || !dst || ggml_cuda_q8p_is_planar(src0)) {
         return false;
     }
     const int64_t ne10 = src0->ne[0];
@@ -1209,7 +1210,8 @@ bool ggml_cuda_nk_dense_tc_group(
         return false;
     }
     for (int k = 0; k < n; ++k) {
-        if (!dsts[k] || !nk_dense_tc_member_ok(dsts[k]->src[0], dsts[k]->src[1], dsts[k], ne10, T, min_rows, max_rows)) {
+        if (!dsts[k] || ggml_cuda_q8p_is_planar(dsts[k]->src[0]) ||
+                !nk_dense_tc_member_ok(dsts[k]->src[0], dsts[k]->src[1], dsts[k], ne10, T, min_rows, max_rows)) {
             return false;
         }
     }

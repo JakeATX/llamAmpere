@@ -1,6 +1,9 @@
 #pragma once
 
 #include "common.cuh"
+#include "q4-fa-fixup-fast.cuh"
+#include "q4-qsa-gate-fuse.cuh"
+#include "l2-hints.cuh"
 #include "qsa-resident.cuh"
 #include "convert.cuh"
 #include "vecdotq.cuh"
@@ -8,6 +11,7 @@
 #include "fattn-query-layout.cuh"
 #include "fattn-sjkvarn-rot.cuh"
 #include "fattn-sjkvarn-fill.h"
+#include "ggml-fa-mask.h"
 
 #include <cstdint>
 
@@ -1450,7 +1454,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
-        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int n_queries, const int64_t s31, const int64_t s33, const int mask_kind) {
+        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int n_queries, const int64_t s31, const int64_t s33, const int mask_kind,
+        const int n_mask_rows) {
     const half2 * GGML_CUDA_RESTRICT mask   = mask_ptr;
     int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
 
@@ -1479,6 +1484,10 @@ static __global__ void flash_attn_mask_to_KV_max(
                     const int64_t limit = *(const int64_t *) (mask + row*s31);
                     all_inf = all_inf && KV_max_sj + 2*tid >= limit;
                 }
+            } else if (jt*ncols1 + j >= n_mask_rows) {
+                // QWEN4DAY0: rows past the mask's allocation are not read. Masks here are not padded to whole ncols1 tiles
+                // (ne[1] = tokens per stream), so the stock scan read past the end on every scanned ubatch whose length is not
+                // a multiple of ncols1 (garbage could lower or raise KV_max; on Qwen4's wide-row QSA mask it faulted).
             } else if (mask_kind == 1) {
                 const uint32_t * row = (const uint32_t *) (mask + j*s31);
                 const int k = KV_max_sj + 2*tid;
@@ -1781,7 +1790,8 @@ static __global__ void flash_attn_combine_results(
         const float2 * __restrict__ VKQ_meta,
         float * __restrict__ dst,
         const int parallel_blocks,
-        float * __restrict__ lse = nullptr) {
+        float * __restrict__ lse = nullptr,
+        const bool l2_discard = false) {
     // Dimension 0: threadIdx.x
     // Dimension 1: blockIdx.x
     // Dimension 2: blockIdx.y
@@ -1811,14 +1821,16 @@ static __global__ void flash_attn_combine_results(
 
     __syncthreads();
 
-    float kqmax = meta[0].x;
-    for (int l = 1; l < parallel_blocks; ++l) {
-        kqmax = max(kqmax, meta[l].x);
-    }
+    float kqmax;
     if constexpr (bounded) { // [FA-BMERGE] the max over the blocks that saw a key (an empty block's max is a sentinel)
         kqmax = -INFINITY;
         for (int l = 0; l < parallel_blocks; ++l) {
             kqmax = meta[l].y == 0.0f ? kqmax : max(kqmax, meta[l].x);
+        }
+    } else {
+        kqmax = meta[0].x;
+        for (int l = 1; l < parallel_blocks; ++l) {
+            kqmax = max(kqmax, meta[l].x);
         }
     }
 
@@ -1835,13 +1847,18 @@ static __global__ void flash_attn_combine_results(
         VKQ_numerator   += KQ_max_scale * VKQ_parts[l*D + tid];
         VKQ_denominator += KQ_max_scale * meta[l].y;
     }
+    if (l2_discard) { // [L2HINT] GGML_CUDA_L2_HINTS & 1: every read of this row's parts and meta is done; drop them from L2
+        __syncthreads();
+        ggml_cuda_l2_discard_range(VKQ_parts, (int64_t) parallel_blocks*D*sizeof(float), tid, D);
+        ggml_cuda_l2_discard_range(VKQ_meta, (int64_t) parallel_blocks*sizeof(float2), tid, D);
+    }
     if (lse != nullptr && tid == 0) { // fork: [H, T, S] row log-sum-exp, same row order as dst
         lse[j_dst_unrolled] = VKQ_denominator > 0.0f ? kqmax + logf(VKQ_denominator) : -INFINITY;
     }
 
     if constexpr (bounded) {
-        if (!(VKQ_denominator > 0.0f)) {
-            VKQ_numerator   = 0.0f; // [FA-BMERGE] no visible key: output 0 (after the LSE, which stays -inf)
+        if (VKQ_denominator == 0.0f) {
+            VKQ_numerator   = 0.0f; // [FA-BMERGE] no visible key: output 0 (after the LSE, which stays -inf; preserve NaN)
             VKQ_denominator = 1.0f;
         }
     }
@@ -1858,6 +1875,8 @@ static __global__ void flash_attn_combine_results(
 // fork: device pointer to one KV bound (multiple of FATTN_KQ_STRIDE) for a single-query-tile, single-sequence launch
 // that neither scans its mask nor uses sparse indices; set by the SJ compact path around its f16 attention call.
 inline thread_local const int * ggml_cuda_fattn_kv_max_override = nullptr;
+// fork: when true, ggml_cuda_fattn_kv_max_override points to [Q->ne[3] * ntiles_x] padded KV bounds (multiple of FATTN_KQ_STRIDE).
+inline thread_local bool ggml_cuda_fattn_kv_max_override_multi = false;
 // fork: SJ-KVaRN live-record list ([0] = count, then the live body record ids in order) for the stream decode kernel,
 // passed in its KV_max slot; set around the launch by the opt-in record skip (GGML_SJKVARN_LIVE_RECORDS=1).
 inline thread_local const int * ggml_cuda_fattn_sj_live_records = nullptr;
@@ -1867,11 +1886,68 @@ inline thread_local bool ggml_cuda_fattn_sj_live_force = false;
 #ifndef GGML_CUDA_FA_BMERGE_HELPER
 #define GGML_CUDA_FA_BMERGE_HELPER
 // [FA-BMERGE] GGML_CUDA_FA_BOUNDED_MERGE=1 (default off): the parallel-block combine takes its bounded build
-static inline bool ggml_cuda_fa_bounded_merge() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_FA_BOUNDED_MERGE"); return e && atoi(e) != 0; }();
+inline bool ggml_cuda_fa_bounded_merge_init() {
+    const char * e = getenv("GGML_CUDA_FA_BOUNDED_MERGE");
+    const bool v = e && atoi(e) != 0;
+    if (v) {
+        GGML_LOG_INFO("GGML_CUDA_FA_BOUNDED_MERGE=1: bounded parallel-block FA combine engaged\n");
+    }
+    return v;
+}
+inline bool ggml_cuda_fa_bounded_merge() {
+    static const bool on = ggml_cuda_fa_bounded_merge_init();
     return on;
 }
 #endif
+
+// fork (ARG-3): GGML_CUDA_SJ_FILL=1 (default off) split cost policy for the SJ-KVaRN 4/4 scalar body on SM80/86. Callers opt in
+// with sj_fill_kv_splits > 0 and name their route (sj_fill_route): the 4/4 stream decode kernel (route "stream", 1 query row),
+// the 4/4 fast kernel (route "fast", 2..8 rows; KV split = parallel_blocks for both), the W8 kernel (route "w8") and the
+// SJ-KVaRN MMA tile kernel (route "tile", stream-k blocks per output tile: per-head mask + sinks nodes).
+// Inkling 24ink deep decode/verify: the far/near split's far node (broadcast far mask, no sinks, LSE, fused rotation) runs
+// fattn.cu switch_ncols2 -> sj_kvarn_direct -> stream_impl -> fast_try (fattn-sjkvarn-fast.cu) at 2..8 rows, stream at 1.
+enum ggml_cuda_sj_fill_route_id { SJ_FILL_ROUTE_STREAM = 0, SJ_FILL_ROUTE_TILE = 1, SJ_FILL_ROUTE_FAST = 2, SJ_FILL_ROUTE_W8 = 3, SJ_FILL_ROUTE_N = 4 };
+static inline bool ggml_cuda_sj_fill_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_SJ_FILL"); return e && strcmp(e, "1") == 0; }();
+    return on;
+}
+
+static inline bool ggml_cuda_sj_fill_eligible(const int cc, const ggml_tensor * KQV, const ggml_tensor * K, const ggml_tensor * V) {
+    return (cc == 800 || cc == 860) && KQV->src[6] != nullptr && ggml_get_op_params_i32(KQV, 5) == ((4 << 8) | 4) &&
+        ggml_get_op_params_i32(KQV, 7) == GGML_TYPE_F32 && K->type == GGML_TYPE_TQ6_0 && V->type == GGML_TYPE_TQ6_0;
+}
+
+// engage proof for gates (opt-in path only), printed by a real attention launch, per route r: [0] the first call, [1] the first
+// decode-sized call (<= 16 query rows) at 64K+ positions, [2] the first such call where the policy picked another split than
+// the default rule (no [2] line in a run = no effect on deep decode). A short prompt tail (<= 16 rows at 64K+) looks the same
+// as decode at the op level, so a call counts as decode only once the K buffer of the first such call is seen again (the next
+// forward of that layer): a prompt tail visits each layer once, the decode that follows visits it again.
+// WARN level: llama-server's log callback maps GGML INFO to trace verbosity (common/log.cpp common_log_get_verbosity), so an
+// INFO line never reaches a default server log (the W-REC-4b gate saw 0 lines in every f cell for that reason).
+static inline void ggml_cuda_sj_fill_log(const int r, const char * fn, const void * k_data, const int64_t n_kv, const int64_t n_q,
+        const int split, const int split_default, const bool differs) {
+    static const char * names[SJ_FILL_ROUTE_N] = { "stream", "tile", "fast", "w8" };
+    static bool logged[SJ_FILL_ROUTE_N][3] = {};
+    static const void * first_k[SJ_FILL_ROUTE_N] = {};
+    static bool second_pass[SJ_FILL_ROUTE_N] = {};
+    const bool small = n_kv >= 65536 && n_q <= 16;
+    if (small && !second_pass[r]) {
+        if (first_k[r] == nullptr) {
+            first_k[r] = k_data;
+        } else if (first_k[r] == k_data) {
+            second_pass[r] = true;
+        }
+    }
+    const bool deep = small && second_pass[r];
+    const bool diff = deep && differs;
+    if (!logged[r][0] || (deep && !logged[r][1]) || (diff && !logged[r][2])) {
+        logged[r][0] = true;
+        logged[r][1] = logged[r][1] || deep;
+        logged[r][2] = logged[r][2] || diff;
+        GGML_LOG_WARN("%s: SJ fill split ENGAGED: route %s, n_kv %d, n_q %d, split %d (default rule %d)%s\n", fn, names[r],
+                (int) n_kv, (int) n_q, split, split_default, diff ? " [deep decode, split differs]" : deep ? " [deep decode]" : "");
+    }
+}
 
 template <int DV, int ncols1, int ncols2, bool compact_q5g6 = false>
 void launch_fattn(
@@ -1880,7 +1956,8 @@ void launch_fattn(
     const int warp_size = WARP_SIZE,
     float * partial_dst = nullptr, float2 * partial_meta = nullptr,
     const int parallel_blocks_override = 0, const bool async_kv_preload = false, const int sj_fill_kv_splits = 0,
-    const bool skip_dead_tiles = false
+    const bool skip_dead_tiles = false, const int sj_fill_route = SJ_FILL_ROUTE_STREAM,
+    const char * sj_kernel_name = nullptr
 ) {
     if constexpr (compact_q5g6) {
         GGML_ASSERT(stream_k && !use_sparse && dst->src[0]->ne[1] == 5 && dst->src[0]->ne[3] == 1);
@@ -2043,9 +2120,12 @@ void launch_fattn(
     int32_t n_kv_max = 0;
     // SJ-KVaRN: K/V are the exact-row ring tensors; the attended range is the padded position count (op_params[6])
     const bool    is_sj_kvarn = KQV->src[6] != nullptr;
-    if (kv_rows && (is_sj_kvarn || KQV->src[8] != nullptr || output_partial || compact_q5g6)) {
+    const ggml_tensor * kv_counts = kv_rows ? ggml_flash_attn_ext_get_kv_rows_counts(KQV) : nullptr;
+    if (kv_rows && (is_sj_kvarn || (KQV->src[8] != nullptr && kv_counts == nullptr) || output_partial || compact_q5g6)) {
         GGML_ABORT("launch_fattn: kv_rows (src[9]) is not supported together with SJ-KVaRN, QSA rows, partial output or compact_q5g6");
     }
+    GGML_ASSERT(!kv_rows || ggml_is_contiguous(kv_rows));
+    GGML_ASSERT(!kv_counts || ggml_nelements(kv_counts) == Q->ne[3]);
     if (use_sparse) {
         GGML_ASSERT(mask != nullptr);
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
@@ -2064,7 +2144,8 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
-    const bool scan_mask = !use_sparse && !is_sj_kvarn && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
+    // TREE1SEQ (N5): arbitrary masks disable scan_mask (KV_max truncation reads unpadded rows and assumes causal/prefix work splits).
+    const bool scan_mask = !use_sparse && !is_sj_kvarn && !kv_counts && !ggml_cuda_fattn_kv_max_override && !ggml_flash_attn_ext_is_mask_arbitrary(KQV) && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
@@ -2077,13 +2158,16 @@ void launch_fattn(
         KV_max.alloc(ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, (int) Q->ne[1], s31, s33, mask->type == GGML_TYPE_I64 ? 2 : mask->type == GGML_TYPE_I32);
+            (const half2 *) mask->data, KV_max.ptr, iter_k, (int) Q->ne[1], s31, s33, mask->type == GGML_TYPE_I64 ? 2 : mask->type == GGML_TYPE_I32,
+            (int) mask->ne[1]);
+        GGML_ASSERT(mask->type == GGML_TYPE_I64 || mask->ne[1] >= Q->ne[1]);
         CUDA_CHECK(cudaGetLastError());
     }
 
     const int * kv_max_ptr = KV_max.ptr;
     if (ggml_cuda_fattn_kv_max_override != nullptr) {
-        GGML_ASSERT(!use_sparse && !scan_mask && !is_sj_kvarn && !kv_rows && ntiles_x == 1 && Q->ne[3] == 1 && mask && mask->ne[3] == 1);
+        GGML_ASSERT(!use_sparse && !scan_mask && !is_sj_kvarn && !kv_rows);
+        GGML_ASSERT(ggml_cuda_fattn_kv_max_override_multi || (ntiles_x == 1 && Q->ne[3] == 1 && mask && mask->ne[3] == 1));
         GGML_ASSERT(K->ne[1] % FATTN_KQ_STRIDE == 0 && FATTN_KQ_STRIDE % nbatch_fa == 0);
         kv_max_ptr = ggml_cuda_fattn_kv_max_override;
     }
@@ -2113,9 +2197,18 @@ void launch_fattn(
         nb23 = 0;
     }
 
+    const bool sj_wavefill_active = is_sj_kvarn && !stream_k && !output_partial && parallel_blocks_override == 0 &&
+        sj_fill_kv_splits > 0 && !ggml_cuda_sj_fill_enabled() && ggml_cuda_sj_wavefill_enabled();
+
     const dim3 block_dim(warp_size, nwarps, 1);
     int max_blocks_per_sm = 1; // Max. number of active blocks limited by occupancy.
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
+    if (sj_wavefill_active) {
+        max_blocks_per_sm = ggml_cuda_fattn_cached_occupancy(
+            id, reinterpret_cast<const void *>(fattn_kernel),
+            block_dim.x * block_dim.y * block_dim.z, nbytes_shared);
+    } else {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
+    }
     GGML_ASSERT(max_blocks_per_sm > 0);
     int parallel_blocks = max_blocks_per_sm;
 
@@ -2148,7 +2241,11 @@ void launch_fattn(
         };
 
         const int  max_blocks   = max_blocks_per_sm*nsm;
-        const bool use_stream_k = stream_k_lse || should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
+        // [UBKLD2] opt-in GGML_CUDA_FA_DET=1: no stream-k split chosen by tile efficiency. Whether a launch splits the KV
+        // range depends on the number of query tiles (the ubatch size), and a split sums each row in a different order,
+        // so -ub 512 and -ub 2048 then differ in the last bits. Off: the efficiency rule as before.
+        static const bool fa_det = [] { const char * e = getenv("GGML_CUDA_FA_DET"); return e != nullptr && atoi(e) != 0; }();
+        const bool use_stream_k = stream_k_lse || (!fa_det && should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]));
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;
@@ -2168,6 +2265,21 @@ void launch_fattn(
                 : nblocks_stream_k_raw;
 
             blocks_num.x = stream_k_lse ? std::max(2, nblocks_stream_k_raw / ntiles_dst) * ntiles_dst : nblocks_stream_k;
+        }
+
+        // fork (ARG-3, route "tile"): GGML_CUDA_SJ_FILL=1 also on the SJ-KVaRN MMA tile kernel (stream-k). The split cost policy
+        // picks the blocks per output tile; the grid is a whole multiple of the tiles (uniform fixup, LSE-safe: >= 2 with an LSE).
+        if (sj_fill_kv_splits > 0 && ggml_cuda_sj_fill_enabled() && !output_partial && parallel_blocks_override == 0 &&
+            ggml_cuda_sj_fill_eligible(cc, KQV, K, V)) {
+            const int sj_fill_default = (int) blocks_num.x / ntiles_dst;
+            int split = ggml_cuda_sj_fill_split(nsm, max_blocks_per_sm, ntiles_dst, ntiles_KV,
+                                               n_kv, sj_fill_kv_splits, ggml_nrows(KQV));
+            if (stream_k_lse) {
+                split = std::max(split, 2);
+            }
+            const bool differs = (int) blocks_num.x != split*ntiles_dst; // the default grid may not be a whole multiple
+            blocks_num.x = split*ntiles_dst;
+            ggml_cuda_sj_fill_log(SJ_FILL_ROUTE_TILE, __func__, K->data, n_kv, Q->ne[1], split, sj_fill_default, differs);
         }
 
         if (ntiles_dst % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
@@ -2206,19 +2318,46 @@ void launch_fattn(
             parallel_blocks = std::min(parallel_blocks_override, ntiles_KV);
         }
 
-        // fork: only the scalar 4/4 stream launcher supplies its intra-block KV split count.
-        static const bool sj_fill = [] { const char * e = getenv("GGML_CUDA_SJ_FILL"); return e && strcmp(e, "1") == 0; }();
-        if (sj_fill && sj_fill_kv_splits > 0 && !output_partial && parallel_blocks_override == 0 &&
-            (cc == 800 || cc == 860) && is_sj_kvarn && ggml_get_op_params_i32(KQV, 5) == ((4 << 8) | 4) &&
-            ggml_get_op_params_i32(KQV, 7) == GGML_TYPE_F32 && K->type == GGML_TYPE_TQ6_0 && V->type == GGML_TYPE_TQ6_0) {
+        // fork: the scalar 4/4 stream / fast / W8 launchers supply their intra-block KV split count (route sj_fill_route).
+        if (sj_fill_kv_splits > 0 && ggml_cuda_sj_fill_enabled() && !output_partial && parallel_blocks_override == 0 &&
+            ggml_cuda_sj_fill_eligible(cc, KQV, K, V)) {
+            const int sj_fill_default = parallel_blocks;
             parallel_blocks = ggml_cuda_sj_fill_split(nsm, max_blocks_per_sm, ntiles_dst, ntiles_KV,
                                                      n_kv, sj_fill_kv_splits, ggml_nrows(KQV));
+            ggml_cuda_sj_fill_log(sj_fill_route == SJ_FILL_ROUTE_TILE ? SJ_FILL_ROUTE_STREAM : sj_fill_route, __func__, K->data, n_kv,
+                                  Q->ne[1], parallel_blocks, sj_fill_default,
+                                  parallel_blocks != sj_fill_default);
+        }
+
+        // Wave-filling KV split count (GGML_CUDA_SJ_WAVEFILL=1, default off):
+        // Smallest split count whose last wave is >= 97% full within KV-tile and combine-cost caps.
+        int sj_wf_before = 0;
+        if (sj_wavefill_active) {
+            const bool has_lse = ggml_flash_attn_ext_get_lse(KQV) != nullptr;
+            sj_wf_before = has_lse ? std::max(parallel_blocks, 2) : parallel_blocks;
+            parallel_blocks = ggml_cuda_sj_wavefill_split(
+                nsm, max_blocks_per_sm, ntiles_dst, n_kv, nbatch_fa,
+                (int) K->ne[2], DV, ggml_nrows(KQV), ggml_cuda_info().devices[id].smpb,
+                has_lse ? 2 : 1);
         }
 
         // fork (LSA compensation): an LSE output (src[9]) is written by the parallel-block combine, so keep >= 2 blocks
         if (ggml_flash_attn_ext_get_lse(KQV) != nullptr) {
             GGML_ASSERT(!output_partial && ntiles_KV >= 2 && "FA LSE output needs the parallel-block combine");
             parallel_blocks = std::max(parallel_blocks, 2);
+        }
+
+        if (sj_wavefill_active && parallel_blocks != sj_wf_before) {
+            static const char * route_names[SJ_FILL_ROUTE_N] = {
+                "sj_kvarn_stream", "sj_kvarn_tile", "sj_kvarn_fast", "sj_kvarn_w8"
+            };
+            const int r = (sj_fill_route >= 0 && sj_fill_route < SJ_FILL_ROUTE_N) ? sj_fill_route : 0;
+            const char * kname = sj_kernel_name != nullptr ? sj_kernel_name : route_names[r];
+            const double wave_cap = (double) blocks_per_wave;
+            ggml_cuda_sj_wavefill_log_once(
+                kname, ntiles_dst, sj_wf_before, parallel_blocks,
+                (double) (int64_t(ntiles_dst) * sj_wf_before) / wave_cap,
+                (double) (int64_t(ntiles_dst) * parallel_blocks) / wave_cap);
         }
 
         if (output_partial) {
@@ -2282,7 +2421,7 @@ void launch_fattn(
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
         mask ? (mask->type == GGML_TYPE_I64 ? INT_MIN : mask->type == GGML_TYPE_I32 ? mask->nb[1] | 1 : mask->nb[1]) : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
         is_sj_kvarn ? ggml_cuda_qsa_resident_body(KQV->src[5]) : nullptr,
-        is_sj_kvarn ? (const int32_t *) KQV->src[6]->data : (const int32_t *) live_bits.ptr
+        is_sj_kvarn ? (const int32_t *) KQV->src[6]->data : (kv_counts ? (const int32_t *) kv_counts->data : (const int32_t *) live_bits.ptr)
     );
     CUDA_CHECK(cudaGetLastError());
 
@@ -2298,13 +2437,73 @@ void launch_fattn(
 
             const dim3 block_dim_combine(DV, 1, 1);
             const dim3 blocks_num_combine = {(unsigned)ntiles_dst, ncols1, ncols2};
+            float * lse_ptr = stream_k_lse ? (float *) ggml_flash_attn_ext_get_lse(KQV)->data : nullptr;
 
-            flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2, compact_q5g6>
-                <<<blocks_num_combine, block_dim_combine, 0, main_stream>>>
-                ((float *) KQV->data, dst_tmp_meta.ptr,
-                 Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
-                 gqa_ratio, bpt, fd0, fd1, fd2,
-                 stream_k_lse ? (float *) ggml_flash_attn_ext_get_lse(KQV)->data : nullptr);
+            bool fast_done = false;
+            if constexpr (DV == 256 && !compact_q5g6) {
+                const int fmode = ggml_cuda_q4_fa_fixup_fast_mode();
+                ggml_cuda_q4_qsa_gate_fuse_active qgf_info;
+                const bool qgf_try = !ggml_cuda_q4_fa_fixup_fast_explicit_off() &&
+                    fmode != 2 && bpt >= 2 && bpt <= 256 &&
+                    ggml_cuda_q4_qsa_gate_fuse_query_fa(KQV, Q, lse_ptr, qgf_info);
+                if (qgf_try) {
+                    ggml_cuda_pool_alloc<float> ref_fa(ctx.pool());
+                    if (ggml_cuda_q4_qsa_gate_fuse_mode() == 2) {
+                        const size_t n_kqv = (size_t) ggml_nelements(KQV);
+                        ref_fa.alloc(n_kqv);
+                        CUDA_CHECK(cudaMemcpyAsync(ref_fa.ptr, KQV->data, n_kqv * sizeof(float), cudaMemcpyDeviceToDevice, main_stream));
+                        flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2, compact_q5g6>
+                            <<<blocks_num_combine, block_dim_combine, 0, main_stream>>>
+                            (ref_fa.ptr, dst_tmp_meta.ptr,
+                             Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
+                             gqa_ratio, bpt, fd0, fd1, fd2, nullptr);
+                        CUDA_CHECK(cudaGetLastError());
+                    }
+                    fast_done = ggml_cuda_q4_qsa_gate_fuse_fixup_uniform_256_try(
+                        ctx, KQV, Q, dst_tmp_meta.ptr,
+                        (int) Q->ne[1], (int) Q->ne[2], (int) K->ne[2], nblocks_sk,
+                        gqa_ratio, bpt, ntiles_dst, ncols1, ncols2,
+                        fd0, fd1, fd2, lse_ptr, ref_fa.ptr);
+                }
+                if (!fast_done && fmode > 0) {
+                    ggml_cuda_pool_alloc<float> ref_dst(ctx.pool());
+                    ggml_cuda_pool_alloc<float> ref_lse(ctx.pool());
+                    const size_t n_kqv = (size_t) ggml_nelements(KQV);
+                    const size_t n_lse = stream_k_lse ? (size_t) ggml_nelements(ggml_flash_attn_ext_get_lse(KQV)) : 0;
+                    if (fmode == 2) {
+                        ref_dst.alloc(n_kqv);
+                        CUDA_CHECK(cudaMemcpyAsync(ref_dst.ptr, KQV->data, n_kqv * sizeof(float), cudaMemcpyDeviceToDevice, main_stream));
+                        if (stream_k_lse) {
+                            ref_lse.alloc(n_lse);
+                            CUDA_CHECK(cudaMemcpyAsync(ref_lse.ptr, lse_ptr, n_lse * sizeof(float), cudaMemcpyDeviceToDevice, main_stream));
+                        }
+                        flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2, compact_q5g6>
+                            <<<blocks_num_combine, block_dim_combine, 0, main_stream>>>
+                            (ref_dst.ptr, dst_tmp_meta.ptr,
+                             Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
+                             gqa_ratio, bpt, fd0, fd1, fd2,
+                             stream_k_lse ? ref_lse.ptr : nullptr);
+                    }
+                    fast_done = ggml_cuda_q4_fa_fixup_uniform_256_try(
+                        (float *) KQV->data, dst_tmp_meta.ptr,
+                        (int) Q->ne[1], (int) Q->ne[2], (int) K->ne[2], nblocks_sk,
+                        gqa_ratio, bpt, ntiles_dst, ncols1, ncols2,
+                        fd0, fd1, fd2, lse_ptr, main_stream);
+                    if (fast_done && fmode == 2) {
+                        ggml_cuda_q4_fa_fixup_cmp_u32(KQV->data, ref_dst.ptr, n_kqv, 1, main_stream);
+                        if (stream_k_lse) {
+                            ggml_cuda_q4_fa_fixup_cmp_u32(lse_ptr, ref_lse.ptr, n_lse, 2, main_stream);
+                        }
+                    }
+                }
+            }
+            if (!fast_done) {
+                flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2, compact_q5g6>
+                    <<<blocks_num_combine, block_dim_combine, 0, main_stream>>>
+                    ((float *) KQV->data, dst_tmp_meta.ptr,
+                     Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
+                     gqa_ratio, bpt, fd0, fd1, fd2, lse_ptr);
+            }
         } else if (ntiles_dst % blocks_num.x != 0) {
             GGML_ASSERT(!stream_k_lse);
             // General fixup for the cases where nblocks_stream_k < ntiles_dst.
@@ -2330,22 +2529,54 @@ void launch_fattn(
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 
         const bool bmerge = ggml_cuda_fa_bounded_merge();
-        if (ggml_cuda_fattn_sj_kvarn_rot(KQV)) { // [#139] the SJ-KVaRN stream kernel rotated Q; the combine rotates the output
-            if constexpr (DV == 256) {
-                auto combine = bmerge ? flash_attn_combine_results<DV, true, true> : flash_attn_combine_results<DV, true>;
+        if (ggml_cuda_l2_discard_on()) {
+            ggml_cuda_l2_count(GGML_CUDA_L2S_FA_COMBINE, Q->ne[1]);
+        }
+        float * lse_ptr = ggml_flash_attn_ext_get_lse(KQV) ? (float *) ggml_flash_attn_ext_get_lse(KQV)->data : nullptr;
+        bool qgf_done = false;
+        if constexpr (DV == 256) {
+            ggml_cuda_q4_qsa_gate_fuse_active qgf_info;
+            if (ggml_cuda_q4_qsa_gate_fuse_query_fa(KQV, Q, lse_ptr, qgf_info)) {
+                ggml_cuda_pool_alloc<float> ref_fa(ctx.pool());
+                if (ggml_cuda_q4_qsa_gate_fuse_mode() == 2) {
+                    ref_fa.alloc((size_t) ggml_nelements(KQV));
+                    if (ggml_cuda_fattn_sj_kvarn_rot(KQV)) {
+                        auto combine_ref = bmerge ? flash_attn_combine_results<DV, true, true> : flash_attn_combine_results<DV, true>;
+                        combine_ref
+                            <<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>
+                            (dst_tmp.ptr, dst_tmp_meta.ptr, ref_fa.ptr, parallel_blocks, nullptr, /*l2_discard=*/false);
+                    } else {
+                        auto combine_ref = bmerge ? flash_attn_combine_results<DV, false, true> : flash_attn_combine_results<DV>;
+                        combine_ref
+                            <<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>
+                            (dst_tmp.ptr, dst_tmp_meta.ptr, ref_fa.ptr, parallel_blocks, nullptr, /*l2_discard=*/false);
+                    }
+                    CUDA_CHECK(cudaGetLastError());
+                }
+                qgf_done = ggml_cuda_q4_qsa_gate_fuse_combine_256_try(
+                    ctx, KQV, Q, dst_tmp.ptr, dst_tmp_meta.ptr,
+                    (int) Q->ne[1], (int) Q->ne[2], (int) Q->ne[3],
+                    parallel_blocks, bmerge, lse_ptr, ggml_cuda_l2_discard_on(), ref_fa.ptr);
+            }
+        }
+        if (!qgf_done) {
+            if (ggml_cuda_fattn_sj_kvarn_rot(KQV)) { // [#139] the SJ-KVaRN stream kernel rotated Q; the combine rotates the output
+                if constexpr (DV == 256) {
+                    auto combine = bmerge ? flash_attn_combine_results<DV, true, true> : flash_attn_combine_results<DV, true>;
+                    combine
+                        <<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>
+                        (dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks,
+                         lse_ptr, ggml_cuda_l2_discard_on());
+                } else {
+                    GGML_ABORT("SJ-KVaRN fused rotation needs DV == 256");
+                }
+            } else {
+                auto combine = bmerge ? flash_attn_combine_results<DV, false, true> : flash_attn_combine_results<DV>;
                 combine
                     <<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>
                     (dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks,
-                     ggml_flash_attn_ext_get_lse(KQV) ? (float *) ggml_flash_attn_ext_get_lse(KQV)->data : nullptr);
-            } else {
-                GGML_ABORT("SJ-KVaRN fused rotation needs DV == 256");
+                     lse_ptr, ggml_cuda_l2_discard_on());
             }
-        } else {
-        auto combine = bmerge ? flash_attn_combine_results<DV, false, true> : flash_attn_combine_results<DV>;
-        combine
-            <<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>
-            (dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks,
-                     ggml_flash_attn_ext_get_lse(KQV) ? (float *) ggml_flash_attn_ext_get_lse(KQV)->data : nullptr);
         }
     }
     CUDA_CHECK(cudaGetLastError());

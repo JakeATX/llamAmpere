@@ -35,14 +35,14 @@ void ggml_cuda_flash_attn_ext_mma_sj_kvarn_case(ggml_backend_cuda_context & ctx,
 
     GGML_ASSERT(dst->src[5] != nullptr && dst->src[6] != nullptr);
     GGML_ASSERT(ggml_get_op_params_i32(KQV, 5) == ((4 << 8) | 4) && "SJ-KVaRN CUDA path: 4-bit K and V only");
-    GGML_ASSERT(DKQ == 256 && DV == 256);
+    GGML_ASSERT((DKQ == 256 || DKQ == 512) && DV == DKQ);
     GGML_ASSERT(dst->src[1]->type == GGML_TYPE_F16 || dst->src[1]->type == GGML_TYPE_Q8_0 || dst->src[1]->type == GGML_TYPE_TQ6_0);
     GGML_ASSERT(dst->src[2]->type == GGML_TYPE_F16 || dst->src[2]->type == GGML_TYPE_Q8_0 || dst->src[2]->type == GGML_TYPE_TQ6_0);
 
     const int  nthreads       = ggml_cuda_fattn_mma_get_nthreads      (DKQ, DV, ncols, cc);
     const int  nbatch_fa      = ggml_cuda_fattn_mma_get_nbatch_fa     (DKQ, DV, ncols, type_K, cc); // [#39] same per-K-type value as the kernel
-    const int  nbatch_K2      = ggml_cuda_fattn_mma_get_nbatch_K2     (DKQ, DV, ncols, cc);
-    const int  nbatch_V2      = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols, cc);
+    const int  nbatch_K2      = DKQ == 512 ? DKQ/2 : ggml_cuda_fattn_mma_get_nbatch_K2(DKQ, DV, ncols, cc);
+    const int  nbatch_V2      = DV == 512 ? DV/2 : ggml_cuda_fattn_mma_get_nbatch_V2(DKQ, DV, ncols, cc);
     const int  nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols, cc);
     const bool Q_in_reg       = ggml_cuda_fattn_mma_get_Q_in_reg      (DKQ, DV, ncols, cc);
 
@@ -132,9 +132,12 @@ void ggml_cuda_flash_attn_ext_mma_sj_kvarn_case(ggml_backend_cuda_context & ctx,
         ++ctx.fusion_stats.sj_mask_kq;
     }
     // K/V stay in their ring storage format; only shared tiles are decoded. stream_k = true.
+    // sj_fill_kv_splits 1: GGML_CUDA_SJ_FILL=1 (default off) may set the stream-k blocks per output tile (route "tile")
     launch_fattn<DV, ncols1, ncols2>
         (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa,
-         /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/true, /*use_sparse=*/false, warp_size_host);
+         /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/true, /*use_sparse=*/false, warp_size_host,
+         /*partial_dst=*/nullptr, /*partial_meta=*/nullptr, /*parallel_blocks_override=*/0, /*async_kv_preload=*/false,
+         /*sj_fill_kv_splits=*/1, /*skip_dead_tiles=*/false, /*sj_fill_route=*/SJ_FILL_ROUTE_TILE);
     if (mask_skip_mode == 2) {
         const int blocks = std::min<int64_t>((ggml_nelements(dst) + 255)/256, 1024);
         fattn_sj_masked_kq_check<<<blocks, 256, 0, ctx.stream()>>>(reference.get(), (const uint32_t *) dst->data, ggml_nelements(dst));
@@ -156,6 +159,14 @@ extern DECL_FATTN_MMA_SJKVARN_CASE(256, 256, 2, 4);
 extern DECL_FATTN_MMA_SJKVARN_CASE(256, 256, 4, 4);
 extern DECL_FATTN_MMA_SJKVARN_CASE(256, 256, 4, 2);
 extern DECL_FATTN_MMA_SJKVARN_CASE(256, 256, 8, 1);
+
+extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 1, 8);
+extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 2, 8);
+extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 4, 8);
+extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 2, 4);
+extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 4, 4);
+extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 4, 2);
+extern DECL_FATTN_MMA_SJKVARN_CASE(512, 512, 8, 1);
 
 // fattn-sjkvarn-direct.cuh (template-instances/fattn-mma-sjkvarn-direct-instance.cu): register-streaming decode kernel
 // for n_q <= 8 at GQA <= 8; GGML_SJKVARN_NO_DIRECT=1 falls back to the shared-memory tile kernel below.
@@ -279,8 +290,13 @@ static void ggml_cuda_flash_attn_ext_mma_sj_kvarn_switch_ncols2(ggml_backend_cud
     if (gqa_ratio > 4) {
         if (n_q <= 1) { ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 1, 8>(ctx, dst); return; }
         if (n_q <= 2) { ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 2, 8>(ctx, dst); return; }
-        if (n_q <= 4) { ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 4, 8>(ctx, dst); return; }
-        ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 8, 8>(ctx, dst);
+        // Wide heads keep Q in shared memory as well as the full decoded K/V tile.
+        if constexpr (DKQ == 512) {
+            ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 4, 8>(ctx, dst);
+        } else {
+            if (n_q <= 4) { ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 4, 8>(ctx, dst); return; }
+            ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 8, 8>(ctx, dst);
+        }
         return;
     }
     if (gqa_ratio > 2) {
@@ -295,6 +311,9 @@ static void ggml_cuda_flash_attn_ext_mma_sj_kvarn_switch_ncols2(ggml_backend_cud
     ggml_cuda_flash_attn_ext_mma_sj_kvarn_case<DKQ, DV, 8, 1>(ctx, dst);
 }
 
+// Defined in fattn-sjkvarn-lowbits-gqa12.cu (env GGML_SJKVARN_GQA12=1, default OFF).
+bool ggml_cuda_sj_kvarn_gqa12_enabled();
+
 // gate mirrored by ggml_cuda_flash_attn_ext_supported: widths the switch above can serve
 static inline bool ggml_cuda_flash_attn_ext_sj_kvarn_supported(const int cc, const ggml_tensor * dst) {
     const ggml_tensor * Q    = dst->src[0];
@@ -307,10 +326,13 @@ static inline bool ggml_cuda_flash_attn_ext_sj_kvarn_supported(const int cc, con
     if (!turing_mma_available(cc) || mask == nullptr || Q->ne[3] != 1) {
         return false;
     }
-    if (Q->ne[0] != 256 || V->ne[0] != 256 || (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0 && K->type != GGML_TYPE_TQ6_0) || (V->type != GGML_TYPE_F16 && V->type != GGML_TYPE_Q8_0 && V->type != GGML_TYPE_TQ6_0)) {
+    if ((Q->ne[0] != 256 && Q->ne[0] != 512) || V->ne[0] != Q->ne[0] || (Q->ne[0] == 512 && K->ne[0] != 512) || (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0 && K->type != GGML_TYPE_TQ6_0) || (V->type != GGML_TYPE_F16 && V->type != GGML_TYPE_Q8_0 && V->type != GGML_TYPE_TQ6_0)) {
         return false;
     }
     const int bits = ggml_get_op_params_i32(dst,5);
+    if (Q->ne[0] == 512 && (!ampere_mma_available(cc) || bits != ((4 << 8) | 4) || ggml_get_op_params_i32(dst, 7) != GGML_TYPE_F32)) {
+        return false;
+    }
     if (bits != ((4 << 8) | 4)) {
         if (bits != ((4 << 8) | 3) && bits != ((3 << 8) | 3) && bits != ((4 << 8) | 2) && bits != ((2 << 8) | 4) && bits != ((3 << 8) | 2) && bits != ((2 << 8) | 2)) {
             return false;
@@ -320,7 +342,8 @@ static inline bool ggml_cuda_flash_attn_ext_sj_kvarn_supported(const int cc, con
         memcpy(&softcap, (const float *) dst->op_params + 2, sizeof(float));
         const int body_type = ggml_get_op_params_i32(dst,7);
         const bool trellis3 = body_type == GGML_TYPE_I16 && (bits == ((3 << 8) | 3) || bits == ((3 << 8) | 2) || bits == ((2 << 8) | 2)); // 3-bit and 2-bit trellis stream payloads
-        if (gqa <= 4 || gqa > 8 || dst->src[4] != nullptr || softcap != 0 || !cp_async_available(cc) || (body_type != 0 && !trellis3)) {
+        const bool gqa_ok = (gqa > 4 && gqa <= 8) || (gqa == 12 && Q->ne[2] % K->ne[2] == 0 && ggml_cuda_sj_kvarn_gqa12_enabled());
+        if (!gqa_ok || dst->src[4] != nullptr || softcap != 0 || !cp_async_available(cc) || (body_type != 0 && !trellis3)) {
             return false;
         }
     }

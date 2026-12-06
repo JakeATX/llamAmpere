@@ -106,6 +106,10 @@ public:
     bool has_kv_stream_targets() const override;
     std::vector<llama_kv_stream_target> get_kv_stream_targets() const override;
 
+    bool sync_shared_mirrors(llama_context * ctx_other) override;
+    size_t shared_mirror_bytes() const override;
+    bool shared_meta_all_mirrored() const override;
+
     //
     // llama_kv_cache_iswa specific API
     //
@@ -170,6 +174,8 @@ public:
 
     bool next()  override;
     bool apply() override;
+
+    bool update_needs_reserve() const override;
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
