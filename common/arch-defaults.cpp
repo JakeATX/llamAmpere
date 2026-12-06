@@ -92,6 +92,8 @@ R"ARCHJSON(
         {"env": "LLAMA_INKFA_RELF",     "value": "1",    "why": "relative-bias factor form, no [n_head, extent, T] table (0.7.5 default)"}
       ],
       "watch": [
+        {"env": "GGML_CUDA_Q4_QKNR_QWHT",       "why": "Wave 7.2 fused Q plain256 WHT in the QK norm + RoPE kernel: never printed its engaged line in the Wave 7.2 trap or speed arms on the ship config, so it stays opt-in =1 until it engages and passes its =2 check"},
+        {"env": "GGML_CUDA_AI5_VERIFY_W2",       "why": "Wave 7.1 AI5 verify W2: opt-in =1 only; about -10% vs baseline and not output-identical (greedy diverged at char 166 and 225 on the two test prompts)"},
         {"env": "LLAMA_DSPARK_DRAFT_SJKVARN", "why": "measured slower (-3.0% at 100K): keep off"},
         {"env": "LLAMA_HEAD2",                "why": "SURGE-HEAD: not a speedup on Inkling: keep off"},
         {"env": "LLAMA_ELASTIC_KV",           "why": "SURGE-cache: elastic KV, default on in the 8ink/10ink/12ink presets (ELASTICON, kill switch LLAMA_ELASTIC_KV=0); 24ink/24ink-mu4 off (whole model on the card, no expert cache loan)"},
@@ -219,6 +221,9 @@ R"ARCHJSON(
         {"env": "GGML_CUDA_Q4_SJKVARN_COMPACT",             "value": "1",    "why": "compact 4-bit sparse SJ-KVaRN FA for gqa=8"},
         {"env": "GGML_CUDA_Q4_SJKVARN_COMPACT_PACKED",      "value": "1",    "why": "direct 1-bit packed mask scan in compact SJ-KVaRN FA"},
         {"env": "GGML_CUDA_Q4_SJKVARN_COMPACT_FAST_GATHER", "value": "1",    "why": "vectorized fragment K/V gather + live_count[1] early-out in compact SJ-KVaRN FA"},
+        {"env": "GGML_CUDA_Q4_ATTN_OUT_PREP",              "value": "1",    "why": "Wave 7.1: fused 1-warp TURBO_WHT + attn gate mul + S128 prep after attention (=0 kill switch; =2 verify mode)"},
+        {"env": "GGML_CUDA_Q4_FA_FIXUP_FAST",              "value": "1",    "why": "Wave 7.1: shared-metadata empty-split-skipping Stream-K fixup for D=256 (=0 kill switch)"},
+        {"env": "GGML_CUDA_Q4_SJKVARN_GATHER_COAL",        "value": "1",    "why": "Wave 7.2: coalesced SJ-KVaRN compact gather stores (=0 kill switch)"},
         {"env": "LLAMA_Q4S_WIN",                      "value": "1",    "single_slot": true, "why": "single-split MTP draft/verify window + SELFCOMMIT (-np 1 only)"},
         {"env": "LLAMA_TOPK_PLAIN",                   "value": "0",    "why": "keep plain no-draft decode fast under LLAMA_Q4S_WIN=1"},
         {"env": "LLAMA_NK_KV_PAD",                    "value": "4096", "single_slot": true, "why": "coarser deep-context n_kv padding step (-np 1 only; preserves Q4P_MU guard on multi-slot)"},
