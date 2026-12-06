@@ -98,6 +98,17 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
     const bool explicit_thr = user || getenv("LLAMA_PLE_PF_THREADS") != nullptr;
     if (!explicit_thr && model.arch == LLM_ARCH_QWEN4EXP && t) {
         const int64_t avail = ple_pf_mem_avail_mib();
+#if defined(_WIN32)
+        // [PLEPF] on Windows the readers only queue reads over the file view (standby pages), which need no commit;
+        // gate on the commit headroom too: free+standby can read 8+ GiB while the machine's commit charge is nearly
+        // exhausted, and queued pages there would thrash the page file instead of filling standby RAM.
+        const int64_t commit = llama_moe_arena::commit_headroom_mib();
+        if (commit >= 0 && commit < PLE_PF_DEFAULT_MIN_AVAIL_MIB) {
+            LLAMA_LOG_WARN("%s: [PLEPF] default PLE prefetch off: commit headroom %" PRId64 " MiB < %" PRId64 " MiB (LLAMA_PLE_PREFETCH=N forces it)\n",
+                    __func__, commit, PLE_PF_DEFAULT_MIN_AVAIL_MIB);
+            return nullptr;
+        }
+#endif
         if (avail >= 0 && avail < PLE_PF_DEFAULT_MIN_AVAIL_MIB) {
             LLAMA_LOG_WARN("%s: [PLEPF] default PLE prefetch off: usable RAM %" PRId64 " MiB < %" PRId64 " MiB (LLAMA_PLE_PREFETCH=N forces it)\n",
                     __func__, avail, PLE_PF_DEFAULT_MIN_AVAIL_MIB);
@@ -228,14 +239,9 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
     pf->win_prefetch = resolve_win_prefetch();
     if (pf->page_size == 4096) {
         // run pages are 4096-byte keys throughout (resident_fraction, verify), so larger system pages would need a
-        // larger key stride; keep the mapping random-access instead
-        DWORD old_prot = 0;
-        if (!VirtualProtect((void *) (table_base - table_base%pf->page_size), pf->n_rows*pf->row_size, PAGE_READONLY, &old_prot)) {
-            LLAMA_LOG_WARN("%s: [PLEPF] VirtualProtect(PAGE_READONLY) failed (%lu), keeping the mapping read-around\n",
-                    __func__, (unsigned long) GetLastError());
-        } else {
-            LLAMA_LOG_WARN("%s: [PLEPF] mapped reads use random-access mapping\n", __func__);
-        }
+        // larger key stride. No VirtualProtect here: the PLE table is a read-only file view already (llama_mmap maps
+        // with FILE_MAP_READ), and re-protecting 21 GiB of it only walks the page tables at load.
+        LLAMA_LOG_WARN("%s: [PLEPF] readers queue mapped-table reads with PrefetchVirtualMemory\n", __func__);
     }
     pf->use_pread = false;
     pf->use_advise = false;
