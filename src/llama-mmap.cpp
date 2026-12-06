@@ -1,6 +1,7 @@
 #include "llama-mmap.h"
 
 #include "llama-impl.h"
+#include "llama-ple-prefetch.h"
 
 #include "ggml.h"
 
@@ -1143,7 +1144,8 @@ void llama_prefetch(llama_memory_ranges mr, std::atomic<size_t> * remaining, uin
 
 #if defined(_WIN32)
     using prefetch_virtual_memory_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
-    static const auto pPrefetchVirtualMemory = (prefetch_virtual_memory_t) (void *) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
+    // [PLEMT] one resolution shared with the PLE prefetch readers (llama_ple_prefetch::resolve_win_prefetch)
+    static const auto pPrefetchVirtualMemory = (prefetch_virtual_memory_t) llama_ple_prefetch::resolve_win_prefetch();
     if (!pPrefetchVirtualMemory) {
         return;
     }
@@ -1175,6 +1177,17 @@ void llama_prefetch(llama_memory_ranges mr, std::atomic<size_t> * remaining, uin
 
     uintptr_t begin = 0, end = 0;
 #if defined(_WIN32)
+    // [PLEMT] opt-in, same knob as the Linux branch below: LLAMA_PREFETCH_THREADS=N issues the merged ranges from N
+    // threads, each calling PrefetchVirtualMemory with its own batch of entries, so the SSD queue stays full while
+    // one thread's batch is being processed. Reads only; one call below when N is 1 or unset.
+    static const int n_threads = [] {
+        const char * v = getenv("LLAMA_PREFETCH_THREADS");
+        const int n = v ? std::max(1, std::min(64, atoi(v))) : 1;
+        if (n > 1) {
+            LLAMA_LOG_INFO("llama_prefetch: [PLEMT] %d threads (LLAMA_PREFETCH_THREADS)\n", n);
+        }
+        return n;
+    }();
     // collect the mr and prefetch them in one call, so the reads can be issued concurrently
     std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
     auto issue = [&]() {
@@ -1270,9 +1283,40 @@ void llama_prefetch(llama_memory_ranges mr, std::atomic<size_t> * remaining, uin
     }
 #endif
 #if defined(_WIN32)
-    if (!entries.empty() && !pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0)) {
-        LLAMA_LOG_WARN("llama_prefetch: PrefetchVirtualMemory failed: %s\n",
-                llama_format_win_err(GetLastError()).c_str());
+    if (!entries.empty()) {
+        // [PLEMT] split the collected entries across the worker threads (same ~1K entries per thread floor as the
+        // Linux branch); one PrefetchVirtualMemory call per thread keeps the single-thread path unchanged.
+        const size_t n_t = std::min<size_t>((size_t) n_threads, std::min<size_t>(entries.size(), (entries.size() + 1023) / 1024));
+        auto issue_batch = [&](size_t a, size_t b) {
+            if (a < b && !pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) (b - a), entries.data() + a, 0)) {
+                LLAMA_LOG_WARN("llama_prefetch: PrefetchVirtualMemory failed: %s\n",
+                        llama_format_win_err(GetLastError()).c_str());
+            }
+        };
+        if (n_t <= 1) {
+            issue_batch(0, entries.size());
+        } else {
+            std::atomic<bool> failed{false};
+            auto work = [&](size_t t) {
+                const size_t a = entries.size() * t / n_t;
+                const size_t b = entries.size() * (t + 1) / n_t;
+                if (a >= b || failed.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                if (!pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) (b - a), entries.data() + a, 0)) {
+                    failed = true;
+                }
+            };
+            std::vector<std::thread> workers;
+            workers.reserve(n_t - 1);
+            for (size_t t = 1; t < n_t; ++t) {
+                workers.emplace_back(work, t);
+            }
+            work(0);
+            for (auto & w : workers) {
+                w.join();
+            }
+        }
     }
 #endif
 #else

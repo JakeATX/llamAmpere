@@ -16,6 +16,16 @@
 #include <limits>
 #include <stdexcept>
 
+#if defined(_WIN32) && !defined(WIN32_LEAN_AND_MEAN)
+    #define WIN32_LEAN_AND_MEAN
+#endif
+#if defined(_WIN32) && !defined(NOMINMAX)
+    #define NOMINMAX
+#endif
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 namespace {
 struct ple_thread_join_guard {
     std::vector<std::thread> & threads;
@@ -293,12 +303,18 @@ std::unique_ptr<llama_ple_cache> llama_ple_cache::load(const ggml_tensor * tenso
         if (llama_moe_arena::pin_supported()) {
             cache->storage->pin();
         } else {
-#ifndef _WIN32
+#if defined(_WIN32)
+            // [PLEPF] the arena rows are private committed memory, so VirtualLock is the mlock() equivalent. It is
+            // quota-limited per process, so a refusal is not fatal: the rows just stay pageable and can be evicted
+            // under pressure (a speed loss, never wrong data). Throwing here would fail model load outright.
+            if (!VirtualLock(cache->storage->data, bytes)) {
+                LLAMA_LOG_WARN("%s: VirtualLock of the PLE row cache failed (%lu); rows stay in pageable RAM\n",
+                        __func__, (unsigned long) GetLastError());
+            }
+#else
             if (mlock(cache->storage->data, bytes) != 0) {
                 throw std::runtime_error("cannot lock PLE row cache in RAM");
             }
-#else
-            throw std::runtime_error("PLE RAM cache requires host memory locking");
 #endif
         }
     }

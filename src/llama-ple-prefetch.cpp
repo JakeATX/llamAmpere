@@ -27,6 +27,16 @@
 #include <unistd.h>
 #endif
 
+#if defined(_WIN32) && !defined(WIN32_LEAN_AND_MEAN)
+    #define WIN32_LEAN_AND_MEAN
+#endif
+#if defined(_WIN32) && !defined(NOMINMAX)
+    #define NOMINMAX
+#endif
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 // default on (home 5800X3D, 64 GB, cold table: layer-1 prompt wall 4.1 -> 1.2 s, 100K prompt +8.9%);
 // LLAMA_PLE_PREFETCH=0 turns it off. Readers only queue page reads (advise), so they take almost no CPU.
 static constexpr int64_t PLE_PF_DEFAULT_THREADS = 4;
@@ -47,6 +57,19 @@ static int64_t ple_pf_mem_avail_mib() {
     const size_t avail = llama_moe_arena::available_memory();
     return avail > 0 ? (int64_t) (avail >> 20) : -1;
 }
+
+#if defined(_WIN32) && _WIN32_WINNT >= 0x0A00
+// PrefetchVirtualMemory (Win10 1607+), resolved once: kernel32 has it on every supported host, but the guard keeps
+// the library loadable if it is ever absent. llama_prefetch() shares this resolution.
+void * llama_ple_prefetch::resolve_win_prefetch() {
+    using prefetch_virtual_memory_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    static void * fn = [] {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        return (void *) (k32 ? (void *) (prefetch_virtual_memory_t) GetProcAddress(k32, "PrefetchVirtualMemory") : nullptr);
+    }();
+    return fn;
+}
+#endif
 
 void llama_ple_hash_rows(const llama_hparams & hp, llama_token token, const llama_token * prev, int32_t * rows) {
     const uint32_t n_prev = hp.ple_ngram_size - 1;
@@ -197,9 +220,31 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
         }
     }
 #else
+#if defined(_WIN32) && _WIN32_WINNT >= 0x0A00
+    // [PLEPF] Windows: the readers issue PrefetchVirtualMemory over the mapped table (the fault-reader branch of
+    // reader(), batched), so a table with no verified file behind it still gets its pages queued. Without the entry
+    // point the readers stay on plain faults.
+    pf->page_size   = [] { SYSTEM_INFO si; GetSystemInfo(&si); return si.dwPageSize ? (size_t) si.dwPageSize : (size_t) 4096; }();
+    pf->win_prefetch = resolve_win_prefetch();
+    if (pf->page_size == 4096) {
+        // run pages are 4096-byte keys throughout (resident_fraction, verify), so larger system pages would need a
+        // larger key stride; keep the mapping random-access instead
+        DWORD old_prot = 0;
+        if (!VirtualProtect((void *) (table_base - table_base%pf->page_size), pf->n_rows*pf->row_size, PAGE_READONLY, &old_prot)) {
+            LLAMA_LOG_WARN("%s: [PLEPF] VirtualProtect(PAGE_READONLY) failed (%lu), keeping the mapping read-around\n",
+                    __func__, (unsigned long) GetLastError());
+        } else {
+            LLAMA_LOG_WARN("%s: [PLEPF] mapped reads use random-access mapping\n", __func__);
+        }
+    }
     pf->use_pread = false;
     pf->use_advise = false;
     pf->coalesce = false;
+#else
+    pf->use_pread = false;
+    pf->use_advise = false;
+    pf->coalesce = false;
+#endif
 #endif
 
     LLAMA_LOG_WARN("%s: [PLEPF] PLE prefetch on: %d threads, %s, calls of %u+ tokens, %" PRIu64 " tokens ahead\n", __func__,
@@ -735,6 +780,23 @@ int64_t llama_ple_prefetch::reader() {
                 if (stopping.load()) {
                     break;
                 }
+            }
+        } else
+#endif
+#if defined(_WIN32) && _WIN32_WINNT >= 0x0A00
+        if (win_prefetch) {
+            // [PLEPF] Windows: issue this run's pages as one PrefetchVirtualMemory batch over the mapped table.
+            // The run keys are 4096-byte pages of the mapping (build() keys them off ple->data); the system page
+            // size is only a rounding unit, so the address is snapped to it and the length covers the snapped span.
+            const uint64_t rel     = off*4096;
+            const uint64_t end_run = std::min(rel + (uint64_t) run_len[i]*4096, table_bytes);
+            if (rel < end_run) {
+                const uintptr_t va = (uintptr_t) ple->data + rel;
+                const uintptr_t p0 = va - va%page_size;
+                const uintptr_t p1 = (va + (end_run - rel) + page_size - 1) - (va + (end_run - rel))%page_size;
+                WIN32_MEMORY_RANGE_ENTRY entry = { (PVOID) p0, (SIZE_T) (p1 - p0) };
+                using prefetch_virtual_memory_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+                ((prefetch_virtual_memory_t) win_prefetch) (GetCurrentProcess(), 1, &entry, 0);
             }
         } else
 #endif

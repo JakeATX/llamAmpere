@@ -63,6 +63,9 @@ public:
     bool     is_running() const { return running; }
     bool     decode_enabled() const { return decode_on; }
     uint32_t decode_min() const { return n_decode_min; }
+    // [PLEPF] on Windows the readers issue PrefetchVirtualMemory batches over the mapped table (see reader());
+    // llama_prefetch() reuses the same resolved entry point to keep one lookup for the library.
+    static void * resolve_win_prefetch();
     // called after consume(): writes the rows idx (n_idx of them) to dst, F32 [row elements, n_idx]
     void gather(uint32_t n_tokens, const int32_t * idx, size_t n_idx, ggml_tensor * dst);
 
@@ -116,6 +119,9 @@ private:
     bool     explicit_populate = false;
     bool     explicit_mode = false;
 #endif
+#if defined(_WIN32)
+    void *   win_prefetch = nullptr;  // resolved PrefetchVirtualMemory entry point (create(), once)
+#endif
     bool     coalesce = false;
     bool     bounded_window = false;
     bool     verify = false;     // fork: LLAMA_PLE_PF_VERIFY=1 checks each consumed ubatch's pages are still cached
@@ -139,6 +145,10 @@ private:
     uint64_t file_off = 0;       // file offset of the table's first byte (pread mode)
 #if defined(__linux__)
     uint64_t file_size = 0;      // cached file size refreshed per call
+#endif
+#if defined(_WIN32)
+    size_t   page_size = 0;      // system page size (virtual-page keys of the fault/prefetch runs)
+    uint64_t table_bytes = 0;   // n_rows * row_size, clips runs against the mapped table's end
 #endif
     uint64_t row_size = 0;       // bytes per row
     uint64_t n_rows   = 0;
