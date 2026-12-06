@@ -9663,8 +9663,10 @@ private:
                             }
                             // VISSPEC-DRAFT (LLAMA_VISSPEC_DRAFT=1, default off; common/visspec.h): a block drafter
                             // whose cache takes the position jump keeps running; the draft cache gets no image rows
+                            // (an MTP-only slot: its SJ-KVaRN draft cache takes the jump)
+                            const bool block_sjkvarn = params_base.speculative.draft.sj_kvarn && !common_speculative_supports_process_range(slot.spec);
                             if (common_visspec_keep_drafter(common_visspec_draft_enabled(), media,
-                                        common_speculative_media_jump_ok(slot.spec), params_base.speculative.draft.sj_kvarn)) {
+                                        common_speculative_media_jump_ok(slot.spec), block_sjkvarn)) {
                                 SLT_INF(slot, "%s", "VISSPEC-DRAFT engaged: prompt has media, drafter stays on (image rows not in the draft cache)\n");
                                 media = false;
                             }

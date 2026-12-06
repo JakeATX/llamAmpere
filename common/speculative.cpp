@@ -7101,12 +7101,12 @@ bool common_speculative_media_jump_ok(const common_speculative * spec) {
         switch (impl->type) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: // process_range() skips an image batch
+            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE:
                 block = true;
                 break;
             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
-            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
-            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE:
                 return false;
             default:
                 break;
