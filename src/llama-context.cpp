@@ -18356,6 +18356,40 @@ void llama_synchronize_hold(llama_context * ctx, bool hold) {
     ctx->sync_held.store(hold, std::memory_order_release);
 }
 
+void llama_context::sched_release() {
+    if (!sched) {
+        return;
+    }
+
+    // Hand the per-ubatch compute buffers back. The fork keeps raw pointers
+    // into the scheduler (the phase arena, the helper contexts), so the
+    // scheduler object must stay: ggml_backend_sched_reset_compute() replaces
+    // its allocator, which frees the buffers the graphs held.
+    //
+    // Nothing is lost: sched_reserve() runs at the top of both encode() and
+    // decode(), so the next call rebuilds the graphs from the same worst-case
+    // parameters. The caller only pays the reserve, not a reload.
+    detach_compute_borrower();
+
+    for (auto & res : gf_res_prev) {
+        res.reset();
+    }
+    gf_res_reserve.reset();
+    gf_res_prev_active = nullptr;
+
+    if (!ggml_backend_sched_reset_compute(sched.get())) {
+        LLAMA_LOG_WARN("%s: could not release the compute buffers\n", __func__);
+        return;
+    }
+
+    sched_need_reserve = true;
+    LLAMA_LOG_INFO("%s: released the compute buffers\n", __func__);
+}
+
+void llama_sched_release(llama_context * ctx) {
+    ctx->sched_release();
+}
+
 float * llama_get_logits(llama_context * ctx) {
     if (!ctx || !ctx->prompt_warm_join()) {
         LLAMA_LOG_ERROR("%s: expert cache refill failed\n", __func__);
