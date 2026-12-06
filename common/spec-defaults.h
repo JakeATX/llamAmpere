@@ -47,7 +47,7 @@ const common_speculative_family_default * common_speculative_apply_family_defaul
 // returns false if the resulting settings are invalid (explicit flags that contradict each other)
 bool common_speculative_apply_model_default(common_params & params);
 
-// a card preset's file drafter from the arch table (24dense: DSpine) in place of the preset's own drafter; `given`
+// a card preset's file drafter from the arch table (24dense: DSpine, opt-in) in place of the preset's own drafter; `given`
 // tells which flags the user set. Returns true when the drafter was swapped.
 bool common_speculative_apply_preset_file_default(common_params & params, const std::function<bool(const std::string &)> & given);
 
@@ -57,3 +57,16 @@ void common_speculative_apply_mtp_sampling_default(common_params & params);
 // INKSPEC2: with a DSpark drafter, mb on and no depth flags: adaptive depth 3..5 (n_max 5, n_min_adaptive 3), as the
 // MTP mb default; an explicit --spec-draft-n-min-adaptive also turns the adaptive depth on. Idempotent.
 void common_speculative_apply_dspark_default(common_params & params);
+
+// [DSPINE4] Enable GGML_SJKVARN_COMPACT_W78=1 for DFlash drafters when unset in env (idempotent).
+void common_dflash_w78_default(const common_params & params);
+void common_qwen4_dflash2_runtime_defaults(common_params & params);
+
+// Qwen4-35B-A3B (qwen4exp) companion DFlash 2 auto-discovery & fallback helpers.
+bool common_speculative_qwen4_dflash2_killed();
+std::string common_speculative_find_qwen4_dflash2_companion(const std::string & model_path, int32_t * out_block_size = nullptr);
+bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint32_t n_nextn, size_t min_gpu_mib, size_t n_target_gpus = 0);
+bool common_speculative_fallback_qwen4_mtp(common_params & params);
+
+// Shared copy-tail / copy-first / copy-snap resolution used at load time and on DFlash 2 -> MTP fallback.
+void common_speculative_resolve_copy(common_params & params, bool log = true);

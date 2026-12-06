@@ -4,6 +4,7 @@
 #include "fattn-i8qk.cuh"
 #include "fattn-prefill-policy.h"
 #include "fattn-sjkvarn-rot.cuh"
+#include "ggml-fa-mask.h"
 #include "ggml-inksj.h"
 #include "inkgqa.cuh"
 #include "qsa-resident-clock.cuh"
@@ -11,6 +12,8 @@
 #include "sjkvarn-seal.cuh"
 
 #include <cstdlib>
+
+bool ggml_cuda_sj_kvarn_gqa12_enabled();
 
 #ifndef GGML_SJKVARN_TRELLIS_PREFILL_MIB_DEFAULT
 #define GGML_SJKVARN_TRELLIS_PREFILL_MIB_DEFAULT 64
@@ -263,7 +266,8 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int cc
     const size_t output_elements_per_head = size_t(Q->ne[1])*gqa*256;
     const size_t lse_bytes_per_head = lse ? size_t(Q->ne[1])*gqa*sizeof(float) : 0;
     const size_t output_bytes_per_head = output_elements_per_head*sizeof(float) + lse_bytes_per_head;
-    const bool i8qk = (!lse || ggml_cuda_fattn_i8qk_ext_enabled()) && ggml_cuda_fattn_i8qk_sj_kvarn_wanted(cc, dst);
+    const bool i8qk = (!lse || ggml_cuda_fattn_i8qk_ext_enabled() || ggml_cuda_fattn_i8qk_sj_enabled()) &&
+        ggml_cuda_fattn_i8qk_sj_kvarn_wanted(cc, dst);
     const size_t i8qk_bytes_per_head = i8qk ? kv_elements_per_head : 0; // int8 K
     // the trellis chunk decision keeps the f16-only test; the int8 K bytes only regroup the expanded (unchunked) plan
     const bool grouped_f16 = size_t(K->ne[2]) > budget/kv_bytes_per_head;
@@ -280,8 +284,10 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int cc
         const int v = value ? atoi(value) : 0;
         return v >= 256 && v % 256 == 0 ? v : 0;
     }();
+    // partial launch uses ncols2 = 8 (early_v = false); padded GQA heads read sinks past dst->src[4]
     const bool chunk_ok = !lse && kv_chunks && dst->src[3] != nullptr && dst->src[3]->ne[2] == 1 && dst->src[3]->ne[3] == 1 &&
-            Q->ne[2] % K->ne[2] == 0 && gqa <= 8 && ggml_is_contiguous(dst);
+            Q->ne[2] % K->ne[2] == 0 && (gqa <= 8 || (trellis && gqa == 12 && ggml_cuda_sj_kvarn_gqa12_enabled())) &&
+            (dst->src[4] == nullptr || gqa == 8) && ggml_is_contiguous(dst);
     // [TRPF] KV chunks: K/V chunk (all heads) + one launch's partials + metas + the running (max, sum) per row
     auto make_chunked = [&]() {
         const size_t n_head = Q->ne[2];
@@ -398,7 +404,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
     }
     const bool trellis = fattn_sj_kvarn_prefill_trellis(dst);
     ggml_tensor * lse = ggml_flash_attn_ext_get_lse(dst);
-    GGML_ASSERT(!lse || (!plan.chunked && (!plan.i8qk || ggml_cuda_fattn_i8qk_ext_enabled()) && !master));
+    GGML_ASSERT(!lse || (!plan.chunked && (!plan.i8qk || ggml_cuda_fattn_i8qk_ext_enabled() || ggml_cuda_fattn_i8qk_sj_enabled()) && !master));
     GGML_ASSERT(!ggml_cuda_fattn_sj_kvarn_rot(dst)); // [#139] no in-kernel rotation: fattn.cu runs it in separate passes
     const int gqa = Q->ne[2]/K->ne[2];
     const bool grouped = plan.grouped;
@@ -475,8 +481,13 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
             k.data = K_chunk;
             v.data = K_chunk + elements;
 
-            for (int64_t q0 = 0; q0 < Q->ne[1]; q0 += plan.work_q) {
-                const int64_t qn = std::min<int64_t>(plan.work_q, Q->ne[1] - q0);
+            for (int64_t q0 = 0; q0 < Q->ne[1]; ) {
+                int64_t qn = std::min<int64_t>(plan.work_q, Q->ne[1] - q0);
+                // launch_fattn scans whole 8-row mask tiles (flash_attn_mask_to_KV_max) for qn >= 1024;
+                // the graph's mask has exact height Q->ne[1], so split non-multiple-of-8 slices.
+                if (qn >= 1024 && qn % 8 != 0) {
+                    qn -= qn % 8;
+                }
                 ggml_tensor q = *Q;
                 q.data = (char *) Q->data + q0*Q->nb[1];
                 q.ne[1] = qn;
@@ -507,11 +518,16 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
                 out.view_src = nullptr;
                 out.view_offs = 0;
                 ggml_cuda_flash_attn_ext_set_rows_window(q0, c0); // src[8] rows hold node cells for all queries
-                ggml_cuda_sj_kvarn_prefill_partial(ctx, &out, parts, meta);
+                if (trellis && gqa == 12 && ggml_cuda_sj_kvarn_gqa12_enabled()) {
+                    ggml_cuda_flash_attn_ext_mma_f16_partial_case<256, 256, 16, 4>(ctx, &out, parts, meta);
+                } else {
+                    ggml_cuda_sj_kvarn_prefill_partial(ctx, &out, parts, meta);
+                }
                 ggml_cuda_flash_attn_ext_set_rows_window(0, 0);
                 const size_t row0 = size_t(q0)*n_head;
                 ggml_cuda_sj_kvarn_prefill_accumulate(parts, meta, acc + row0*256, acc_meta + row0,
                     int(qn*n_head), c0 == 0, ctx.stream());
+                q0 += qn;
             }
         }
         ggml_cuda_sj_kvarn_prefill_normalize(acc, acc_meta, acc, int(Q->ne[1]*n_head), ctx.stream());
@@ -624,6 +640,8 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
             ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 32, 2>(ctx, &out);
         } else if (hq4 == 1) {
             ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 64, 1>(ctx, &out);
+        } else if (trellis && gqa == 12 && ggml_cuda_sj_kvarn_gqa12_enabled()) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 16, 4>(ctx, &out);
         } else if (gqa > 4) {
             ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 8, 8>(ctx, &out);
         } else if (gqa > 2) {
@@ -724,8 +742,9 @@ static bool fattn_sj_kvarn_inksj_enabled() {
 }
 
 bool ggml_cuda_flash_attn_ext_sj_kvarn_inksj_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if (!ggml_flash_attn_ext_is_inksj(dst) || !fattn_sj_kvarn_inksj_enabled() || !ggml_cuda_fattn_sj_kvarn_rot(dst)) {
-        return false; // an unflagged node holds rotated Q: the halves are mixed
+    if (!ggml_flash_attn_ext_is_inksj(dst) || !fattn_sj_kvarn_inksj_enabled() || !ggml_cuda_fattn_sj_kvarn_rot(dst) ||
+            ggml_flash_attn_ext_is_mask_arbitrary(dst)) {
+        return false; // an unflagged node holds rotated Q: the halves are mixed; arbitrary masks decline INKKV prefill
     }
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
@@ -778,9 +797,12 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_inksj_prefill(ggml_backend_cuda_context &
             mask->ne[2] == 1 ? (const char *) mask->data : nullptr, mask->nb[1], T, false);
         CUDA_CHECK(cudaGetLastError());
         {
-            const int64_t nrows = 2*(int64_t) n_kv*heads; // K rows then V rows, contiguous
+            // K rows then V rows, contiguous; INKKV candidate A (kunrot): K is already un-rotated, only V rows
+            const bool kunrot = ggml_flash_attn_ext_is_sj_kunrot(dst);
+            const int64_t nrows = (kunrot ? 1 : 2)*(int64_t) n_kv*heads;
             constexpr int warps = 4;
-            k_inksj_unrot_rows_f16<<<(nrows + warps - 1)/warps, dim3(WARP_SIZE, warps, 1), 0, stream>>>(scratch_ptr, nrows);
+            k_inksj_unrot_rows_f16<<<(nrows + warps - 1)/warps, dim3(WARP_SIZE, warps, 1), 0, stream>>>(
+                    kunrot ? scratch_ptr + elements : scratch_ptr, nrows);
             CUDA_CHECK(cudaGetLastError());
         }
 
@@ -880,11 +902,13 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_inksj_prefill(ggml_backend_cuda_context &
                 if (ggml_cuda_inkgqa_fa_try(ctx, &oc)) { // [INKGQA] GGML_CUDA_INKGQA_FAR=1: exact GQA-3 tile, no padded head
                     continue;
                 }
-                // [I8X] opt-in (GGML_CUDA_FA_I8QK_F16=1): int8 Q.K on the chunk's f16 K/V; INKGQA keeps priority
-                if (ggml_cuda_fattn_i8qk_f16_enabled() &&
+                // [I8X] opt-in (GGML_CUDA_FA_I8QK_F16=1, or GGML_CUDA_FA_I8QK_SJ=1): int8 Q.K on the chunk's f16 K/V; INKGQA keeps priority
+                if ((ggml_cuda_fattn_i8qk_f16_enabled() || ggml_cuda_fattn_i8qk_sj_enabled()) &&
                         ggml_cuda_fattn_i8qk_applies_f16kv(ggml_cuda_info().devices[ctx.device].cc, &oc)) {
-                    ggml_cuda_pool_alloc<int8_t> kq_ws(ctx.pool(), (size_t) 2*n_kv*128);
-                    ggml_cuda_flash_attn_ext_i8qk(ctx, &oc, 0, 2, kq_ws.ptr, nullptr);
+                    ggml_cuda_pool_alloc<int8_t> kq_ws(ctx.pool());
+                    void * kq_ptr = plan.i8qk ? (void *) ((char *) scratch_ptr + plan.i8qk_offset)
+                                              : (void *) kq_ws.alloc((size_t) 2*n_kv*128);
+                    ggml_cuda_flash_attn_ext_i8qk(ctx, &oc, 0, 2, kq_ptr, nullptr);
                 } else if (mc.ne[2] != 1 || oc.src[4] != nullptr) { // (a padded GQA tile reads sinks past the view)
                     ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 64, 1>(ctx, &oc);
                 } else if (g > 4) {

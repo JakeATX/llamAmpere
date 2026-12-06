@@ -5,6 +5,7 @@
 #include "llama-model.h"
 #include "llama-mmap.h"
 #include "llama-moe-arena.h"
+#include "llama-ple-cache.h"
 
 #include "ggml-backend.h"
 
@@ -33,7 +34,7 @@ static constexpr int64_t PLE_PF_DEFAULT_THREADS = 4;
 // evicted again before the gather reads them); an explicit LLAMA_PLE_PREFETCH=N skips the check
 static constexpr int64_t PLE_PF_DEFAULT_MIN_AVAIL_MIB = 8192;
 static constexpr int64_t PLE_PF_DEFAULT_MIN     = 4096;
-static constexpr int64_t PLE_PF_DEFAULT_COLD    = 0;   // readers when the table is mostly out of the page cache (opt-in: LLAMA_PLE_PF_COLD_THREADS=N, e.g. 32)
+static constexpr int64_t PLE_PF_DEFAULT_COLD    = 32;  // readers when the table is mostly out of the page cache (LLAMA_PLE_PF_COLD_THREADS=0 disables)
 
 static int64_t ple_pf_env(const char * name, int64_t def) {
     const char * v = getenv(name);
@@ -42,12 +43,9 @@ static int64_t ple_pf_env(const char * name, int64_t def) {
 
 // usable RAM in MiB (the shared cgroup-aware reader), -1 when unknown
 static int64_t ple_pf_mem_avail_mib() {
-#if defined(__linux__)
+    // Linux and Windows readers; 0 (unknown, e.g. macOS) gives -1
     const size_t avail = llama_moe_arena::available_memory();
     return avail > 0 ? (int64_t) (avail >> 20) : -1;
-#else
-    return -1; // as before: this gate had a Linux reader only
-#endif
 }
 
 void llama_ple_hash_rows(const llama_hparams & hp, llama_token token, const llama_token * prev, int32_t * rows) {
@@ -65,41 +63,6 @@ void llama_ple_hash_rows(const llama_hparams & hp, llama_token token, const llam
         }
     }
 }
-
-#if defined(__linux__)
-// the file and offset behind a mapped address, from /proc/self/maps
-static bool ple_pf_resolve(const void * addr, std::string & path, uint64_t & off) {
-    FILE * f = fopen("/proc/self/maps", "r");
-    if (!f) {
-        return false;
-    }
-    char line[4096];
-    bool ok = false;
-    while (fgets(line, sizeof(line), f)) {
-        unsigned long long a = 0, b = 0, o = 0, ino = 0;
-        unsigned int dmaj = 0, dmin = 0;
-        char perms[8] = {0};
-        int n = 0;
-        if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu %n", &a, &b, perms, &o, &dmaj, &dmin, &ino, &n) < 7) {
-            continue;
-        }
-        const uintptr_t p = (uintptr_t) addr;
-        if (p < a || p >= b) {
-            continue;
-        }
-        char * name = line + n;
-        name[strcspn(name, "\n")] = 0;
-        if (name[0] == '/') {
-            path = name;
-            off  = o + (p - a);
-            ok   = true;
-        }
-        break;
-    }
-    fclose(f);
-    return ok;
-}
-#endif
 
 std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model & model, uint32_t n_ubatch) {
     // LLAMA_PLE_PREFETCH=N sets the reader threads (0 = off); the default skips hosts with little MemAvailable.
@@ -165,7 +128,8 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
     // read-ahead can lose its pages to the expert stream before late ubatches use them, so unless the user set
     // the prefetch or its read-ahead, the default reads two ubatches ahead.
     const bool user_ahead = user || getenv("LLAMA_PLE_PF_AHEAD") != nullptr;
-    const int64_t window = ple_pf_env("LLAMA_PLE_PF_WINDOW_UBATCHES", user_ahead ? 0 : 2);
+    const int64_t def_window = (ple_pf_mem_avail_mib() >= 16384) ? 4 : 2;
+    const int64_t window = ple_pf_env("LLAMA_PLE_PF_WINDOW_UBATCHES", user_ahead ? 0 : def_window);
     if (window > 0) {
         const uint64_t cap = (uint64_t) std::min<int64_t>(window, 64)*(uint64_t) n_ubatch;
         pf->n_ahead = std::min(pf->n_ahead, cap);
@@ -183,6 +147,9 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
     pf->n_rows    = (uint64_t) t->ne[1];
 
     const char * mode = getenv("LLAMA_PLE_PF_MODE");
+#if defined(__linux__)
+    pf->explicit_mode = mode != nullptr && *mode != '\0';
+#endif
     // LLAMA_PLE_PF_MODE=coalesce (opt-in): pread runs may span holes of up to 16 pages, one chunk per call
     pf->coalesce = mode && strcmp(mode, "coalesce") == 0;
     pf->bounded_window = window > 0;
@@ -192,17 +159,18 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
     pf->use_advise = pf->use_pread && !pf->coalesce && (mode ? strcmp(mode, "advise") == 0 : !user);
     // fork: pread readers also map the pages they read (same-box screens r104/r116 faster, identity r114 PASS);
     // LLAMA_PLE_PF_POPULATE=0 keeps pread-only. The advise mode keeps its old mapping unless asked.
+#if defined(__linux__)
+    const char * pop_env = getenv("LLAMA_PLE_PF_POPULATE");
+    pf->explicit_populate = pop_env != nullptr && *pop_env != '\0';
+#endif
     const int64_t populate = ple_pf_env("LLAMA_PLE_PF_POPULATE", pf->use_pread && !pf->use_advise ? 1 : 0);
     pf->populate = populate == 2 || populate == 3 ? (int) populate : populate > 0;
 #if defined(__linux__)
     if (pf->use_pread) {
-        std::string path;
         uint64_t off = 0;
-        if (ple_pf_resolve(t->data, path, off)) {
-            pf->fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        }
+        pf->fd = llama_ple_open_verified_backing_file(t->data, off);
         if (pf->fd < 0) {
-            LLAMA_LOG_WARN("%s: [PLEPF] cannot open the file behind the PLE table, reading by page faults\n", __func__);
+            LLAMA_LOG_WARN("%s: [PLEPF] cannot open verified file behind the PLE table, reading by page faults\n", __func__);
             pf->use_pread = false;
             pf->use_advise = false;
             pf->coalesce = false;
@@ -254,6 +222,10 @@ llama_ple_prefetch::~llama_ple_prefetch() {
 static constexpr int64_t PLE_PF_PENDING = INT64_MAX/4; // remaining[] of a chunk build() has not reached yet
 
 bool llama_ple_prefetch::start(const llama_batch_ext & batch, llama_pos pos0) {
+    if (model->ple_warm && model->ple_warm->is_complete()) {
+        stop();
+        return false;
+    }
     const size_t n = batch.tokens.size();
     if (n < n_min) {
         stop();
@@ -299,6 +271,10 @@ bool llama_ple_prefetch::start(const llama_batch_ext & batch, llama_pos pos0) {
 }
 
 void llama_ple_prefetch::hint(const llama_token * tokens, size_t n, llama_pos pos0) {
+    if (model->ple_warm && model->ple_warm->is_complete()) {
+        stop();
+        return;
+    }
     if (!tokens || n < n_min) {
         return;
     }
@@ -345,6 +321,16 @@ void llama_ple_prefetch::begin(llama_pos pos0) {
 
     stopping  = false;
     built     = false;
+    cold_detected = false;
+#if defined(__linux__)
+    file_size = 0;
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size >= 0) {
+            file_size = (uint64_t) st.st_size;
+        }
+    }
+#endif
     cursor    = 0;
     n_built   = 0;
     allowed_chunks = chunks_for((uint64_t) n_ubatch + n_ahead);
@@ -380,8 +366,26 @@ bool llama_ple_prefetch::run_ready(size_t i) const {
     return i < n_built.load() ? run_chunk[i] < allowed_chunks.load() : built.load();
 }
 
-size_t llama_ple_prefetch::fit_pages(size_t requested) const {
+void llama_ple_prefetch::refresh_budget(const llama_model & model) {
+    if (!model.ram_fit_enabled()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(model.prefetch_mtx);
+    uint64_t available = 0;
+    try {
+        available = llama_moe_arena::available_memory();
+    } catch (...) {
+        return;
+    }
+    const size_t safe = llama_mmap_prefetch_budget(available);
+    const size_t inflight = model.prefetch_inflight.load(std::memory_order_relaxed);
+    const size_t target = safe > inflight ? safe - inflight : 0;
+    model.prefetch_remaining.store(target, std::memory_order_relaxed);
+}
+
+size_t llama_ple_prefetch::fit_pages(size_t requested, std::atomic<size_t> * inflight_bucket) const {
     if (!model->ram_fit_enabled()) { return requested; }
+    std::lock_guard<std::mutex> lk(model->prefetch_mtx);
     uint64_t available = 0;
     try { available = llama_moe_arena::available_memory(); }
     catch (...) { /* Unknown RAM disables optional reads. */ }
@@ -393,7 +397,31 @@ size_t llama_ple_prefetch::fit_pages(size_t requested) const {
     do {
         pages = std::min(requested, current / 4096);
     } while (!quota.compare_exchange_weak(current, current - pages*4096, std::memory_order_relaxed));
+    if (inflight_bucket && pages > 0) {
+        const size_t bytes = pages * 4096;
+        model->prefetch_inflight.fetch_add(bytes, std::memory_order_relaxed);
+        inflight_bucket->fetch_add(bytes, std::memory_order_release);
+    }
     return pages;
+}
+
+void llama_ple_prefetch::release_bucket(std::atomic<size_t> & bucket, size_t max_bytes) const {
+    size_t cur = bucket.load(std::memory_order_acquire);
+    size_t rel = 0;
+    do {
+        rel = std::min(cur, max_bytes);
+        if (rel == 0) {
+            return;
+        }
+    } while (!bucket.compare_exchange_weak(cur, cur - rel, std::memory_order_acq_rel, std::memory_order_acquire));
+
+    size_t mcur = model->prefetch_inflight.load(std::memory_order_relaxed);
+    while (mcur > 0) {
+        const size_t sub = std::min(mcur, rel);
+        if (model->prefetch_inflight.compare_exchange_weak(mcur, mcur - sub, std::memory_order_relaxed)) {
+            break;
+        }
+    }
 }
 
 void llama_ple_prefetch::build() {
@@ -509,6 +537,7 @@ void llama_ple_prefetch::build() {
         if (sample && n_readers == n_threads && n_cold > n_threads && !cp.empty()) {
             const double res = resident_fraction(cp, base);
             if (res < 0.5) {
+                cold_detected.store(true, std::memory_order_release);
                 for (int i = n_threads; i < n_cold; ++i) {
                     readers.emplace_back([this, i, &last]() { last[i] = reader(); });
                 }
@@ -517,7 +546,7 @@ void llama_ple_prefetch::build() {
             }
         }
         // fork: all readers and contexts spend the mapper's remaining page credit.
-        cp.resize(fit_pages(cp.size()));
+        cp.resize(fit_pages(cp.size(), &build_inflight));
         const size_t r0 = nr;
         for (size_t j = 0; j < cp.size(); ++j) {
             // fork: bounded windows must not pull unused or already-read pages into the cache.
@@ -636,8 +665,12 @@ int64_t llama_ple_prefetch::reader() {
             flush_done();
         }
         const uint64_t off = run_key[i]*4096, len = (uint64_t) run_len[i]*4096;
+        bool queued_async_advise = false;
 #if defined(__linux__)
-        if (use_advise) {
+        const bool use_cold_direct = !explicit_mode && use_pread && cold_detected.load(std::memory_order_acquire);
+        const bool auto_cold_populate = use_cold_direct && !explicit_populate;
+        if (use_advise && !use_cold_direct) {
+            queued_async_advise = true;
             posix_fadvise(fd, (off_t) off, (off_t) len, POSIX_FADV_WILLNEED);
         } else if (use_pread) {
             // fork: finish short reads, but do not require padding past the table's last byte.
@@ -646,10 +679,9 @@ int64_t llama_ple_prefetch::reader() {
             const uint64_t limit = std::min(off + len, file_off + n_rows*row_size) - file_off;
             bool mapped = false;
 #if defined(MADV_POPULATE_READ)
-            if (populate == 3 && first < limit && !stopping.load(std::memory_order_relaxed)) {
+            if ((populate == 3 || auto_cold_populate) && first < limit && !stopping.load(std::memory_order_relaxed)) {
                 // A partial EOF page can populate successfully; retain the complete-read requirement.
-                struct stat st;
-                if (fstat(fd, &st) == 0 && st.st_size >= 0 && (uint64_t) st.st_size >= off + need) {
+                if (file_size >= off + need) {
                     const uintptr_t addr = (uintptr_t) ple->data + first;
                     const uintptr_t page = addr - addr%4096;
                     mapped = madvise((void *) page, (size_t) (addr - page + limit - first), MADV_POPULATE_READ) == 0;
@@ -685,10 +717,10 @@ int64_t llama_ple_prefetch::reader() {
                 cv_done.notify_all();
                 break;
             }
-            if (populate) {
+            if (populate || auto_cold_populate) {
                 // File reads fill the page cache, but the gather also needs mapped page-table entries.
 #if defined(MADV_POPULATE_READ)
-                if (populate == 2 && first < limit && !stopping.load(std::memory_order_relaxed)) {
+                if (populate == 2 && !mapped && first < limit && !stopping.load(std::memory_order_relaxed)) {
                     const uintptr_t addr = (uintptr_t) ple->data + first;
                     const uintptr_t page = addr - addr%4096;
                     mapped = madvise((void *) page, (size_t) (addr - page + limit - first), MADV_POPULATE_READ) == 0;
@@ -718,6 +750,9 @@ int64_t llama_ple_prefetch::reader() {
             if (bounded_window && stopping.load(std::memory_order_relaxed)) {
                 break;
             }
+        }
+        if (!queued_async_advise) {
+            release_bucket(build_inflight, (size_t) len);
         }
         pages_read += run_len[i];
         done_chunk = run_chunk[i];
@@ -811,6 +846,8 @@ void llama_ple_prefetch::test_drop_rows(const int32_t * idx, size_t n_idx) {
 // evicted ones are queued as asynchronous reads (MADV_WILLNEED) or read back (VERIFY=2) before the gather faults on them.
 void llama_ple_prefetch::verify_rows(const int32_t * idx, size_t n_idx) {
 #if defined(__linux__)
+    // Any async WILLNEED pages re-queued for the prior ubatch have already been gathered before this call.
+    release_bucket(verify_inflight, SIZE_MAX);
     const int64_t tv = ggml_time_us();
     const uintptr_t tb = (uintptr_t) ple->data, pb = tb - tb%4096;
     verify_runs.clear();
@@ -856,7 +893,13 @@ void llama_ple_prefetch::verify_rows(const int32_t * idx, size_t n_idx) {
         }
         j = e;
     }
-    verify_pages.resize(fit_pages(verify_pages.size()));
+    std::atomic<size_t> sync_inflight{0};
+    struct verify_sync_guard {
+        const llama_ple_prefetch * pf;
+        std::atomic<size_t> & bucket;
+        ~verify_sync_guard() { pf->release_bucket(bucket, SIZE_MAX); }
+    } sync_guard{ this, sync_inflight };
+    verify_pages.resize(fit_pages(verify_pages.size(), verify_sync ? &sync_inflight : &verify_inflight));
     if (!verify_pages.empty()) {
         verify_runs.clear();
         for (size_t j = 0; j < verify_pages.size();) {
@@ -926,6 +969,8 @@ void llama_ple_prefetch::stop() {
     if (coord.joinable()) {
         coord.join();
     }
+    release_bucket(build_inflight, SIZE_MAX);
+    release_bucket(verify_inflight, SIZE_MAX);
     running = false;
     hinted  = false;
 
@@ -1000,6 +1045,7 @@ void llama_ple_prefetch::decode_join() {
     if (dec_thread.joinable()) {
         dec_thread.join();
     }
+    release_bucket(dec_inflight, SIZE_MAX);
 }
 
 void llama_ple_prefetch::gather(uint32_t n_tokens, const int32_t * idx, size_t n_idx, ggml_tensor * dst) {
@@ -1044,17 +1090,23 @@ void llama_ple_prefetch::gather(uint32_t n_tokens, const int32_t * idx, size_t n
         }
         std::sort(pages.begin(), pages.end());
         pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
-        if (fit_pages(pages.size()) != pages.size()) {
+        if (fit_pages(pages.size(), &dec_inflight) != pages.size()) {
+            release_bucket(dec_inflight, SIZE_MAX);
             dec_rows.clear();
             return;
         }
     }
     // Reserve the pages before growing the optional output or starting its thread.
-    float * out = decode_buf(n*nh*ne0, dst);
-    dec_thread = std::thread([this, a, out]() {
-        decode_into(dec_rows.data(), dec_rows.size(), out);
-        dec_t0 = a;
-    });
+    try {
+        float * out = decode_buf(n*nh*ne0, dst);
+        dec_thread = std::thread([this, a, out]() {
+            decode_into(dec_rows.data(), dec_rows.size(), out);
+            dec_t0 = a;
+        });
+    } catch (...) {
+        release_bucket(dec_inflight, SIZE_MAX);
+        throw;
+    }
 }
 
 float * llama_ple_prefetch::decode_buf(size_t n, const ggml_tensor * dst) {

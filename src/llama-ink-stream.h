@@ -68,6 +68,7 @@ public:
     ggml_tensor * get_map(int il) const;
     // the device view of host expert tensor w in the slot of visit il, nullptr if w is not one of its experts
     ggml_tensor * get_experts(const ggml_tensor * w, int il) const;
+    int           n_visits() const { return (int) visits.size(); }
 
     // ggml_backend_sched copy callback: true if src is one of the maps (then dst holds the map on return)
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst);
@@ -102,6 +103,10 @@ private:
         ggml_tensor * map = nullptr;
         bool   direct      = false;              // fork (GS11): host experts page-locked, queued without staging
         size_t direct_span = 0;                  // fork (GS11): > 0: the whole visit is one copy of this many bytes
+        bool         interleaved      = false;   // shared-stride arena: slot preserves host nb[2] layout
+        const char * interleaved_base = nullptr;
+        size_t       interleaved_span = 0;
+        size_t       interleaved_tail = 0;
     };
 
     struct piece {
@@ -109,6 +114,8 @@ private:
         size_t dst_offs;
         size_t len;
         ggml_tensor * dst = nullptr; // nullptr: the slot of the request (req_slot); else upload_wait()
+        size_t slice_bytes = 0;      // > 0: strided host gather (copy slice_bytes stepping src by src_stride)
+        size_t src_stride  = 0;
     };
 
     bool init_ok  = false;

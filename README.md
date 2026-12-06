@@ -5,8 +5,7 @@ llamAmpere is llama.cpp (the open-source program that runs AI language models on
 faster GPU code, model files sized for each card, and one `--preset` per card that sets everything up. Linux and
 Windows, text and images, OpenAI-compatible server.
 
-Two model families are tuned and measured on every card size: **Inkling 2 Mini** and **Qwen3.8 27B** (Swift 1.5). It
-also runs Qwen3.8 Flash-Next and ordinary GGUF files. Three terms used below:
+Two model families are tuned and measured across card sizes: **Inkling 2 Mini** and **Qwen3.8 27B** (Swift 1.5), with full Ampere optimization now added for **Qwen4-35B-A3B** (plus Qwen3.8 Flash-Next, Gemma 4 31B, and standard GGUF models). Three terms used below:
 
 - **Drafter**: a small helper model that guesses the next few tokens. The main model checks the guesses in one pass and keeps the ones it agrees with, so replies come faster.
 - **MTP** (multi-token prediction): the drafter built into Qwen3.8 27B. Nothing extra to download on 24 GB.
@@ -40,7 +39,7 @@ limit and prompt are in the notes under the table.
    (`Inkling-2-Mini-ATX-12GB-4.2bpw.gguf`, in the 8/10 GB repo) still works with `--preset 12ink`; the new file needs
    v0.8.
 
-Model downloads: [Inkling 24 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-GGUF), [Inkling 8/10 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-SmallCard-GGUF), [Inkling 12 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF), Qwen3.8 27B for [24 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4), [16 and 12 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3), [10 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2) and [8 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2-8GB); looped 27B for [24 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4-Looped-GGUF) and [12 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped-GGUF).
+Model downloads: [Qwen4-35B-A3B Collection](https://huggingface.co/collections/jakeatx/qwen4-35b-a3b-6b159efe967230e2b7ca90fc) ([24 GB HQ](https://huggingface.co/jakeatx/Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF), [24 GB 1M](https://huggingface.co/jakeatx/Qwen4-35B-A3B-ATX-24GB-1M-3.7bpw-GGUF), [12 GB](https://huggingface.co/jakeatx/Qwen4-35B-A3B-ATX-12GB-3.5bpw-GGUF), [10 GB](https://huggingface.co/jakeatx/Qwen4-35B-A3B-ATX-10GB-3.1bpw-GGUF), [8 GB](https://huggingface.co/jakeatx/Qwen4-35B-A3B-ATX-8GB-2.9bpw-GGUF), [Companions](https://huggingface.co/jakeatx/Qwen4-35B-A3B-ATX-Companions-GGUF)); [Inkling 24 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-GGUF), [Inkling 8/10 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-SmallCard-GGUF), [Inkling 12 GB](https://huggingface.co/jakeatx/Inkling-2-Mini-ATX-v0.8-12GB-GGUF), Qwen3.8 27B for [24 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4), [16 and 12 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3), [10 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2) and [8 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2-8GB); looped 27B for [24 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4-Looped-GGUF) and [12 GB](https://huggingface.co/jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-12GB-3.0bpw-Looped-GGUF).
 
 On 8, 10 and 12 GB cards part of the work is done from system RAM, so speed depends on your PCIe slot and RAM. The
 Qwen3.8 27B small-card presets serve one user.
@@ -79,6 +78,12 @@ quality (KLD 0.0032 for both; the 4.4 bpw file scores 0.0060). Method and every 
 # Qwen3.8 27B, 24 GB (MTP is inside the file)
 ./llama-server --preset 24dense -m models/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf
 
+# Qwen4-35B-A3B, 24 GB (built-in MTP; sibling Qwen4-35B-A3B-Dflash2-Q5_K_M.gguf auto-enables DFlash 2)
+./llama-server -m models/qwen4/Qwen4-35B-A3B-ATX-24GB-4.6bpw.gguf --ple models/qwen4/qwen4_ple_q8_0.gguf -c 500224 -np 1 -fa on -ctk sjkvarn4 -ctv sjkvarn4
+
+# Qwen4-35B-A3B, 8 / 10 / 12 GB (experts in system RAM + automatic VRAM expert cache)
+./llama-server -m models/qwen4/Qwen4-35B-A3B-ATX-12GB-3.5bpw.gguf --ple models/qwen4/qwen4_ple_q8_0.gguf -c 262144 -np 1 -fa on -ctk sjkvarn4 -ctv sjkvarn4 --cpu-moe --moe-cache auto
+
 # 8, 10, 12 or 16 GB: the same command with your card's preset and file
 ./llama-server --preset 12ink -m models/Inkling-2-Mini-ATX-12GB-4.1bpw.gguf
 ./llama-server --preset 12dense -m models/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3.gguf   # LSA map in the same folder
@@ -98,9 +103,9 @@ memory and sampling; any flag you add wins. Do not add `-b` or `-ub`.
 - **Several requests at once (agents, several users):** a preset serves one request at a time by default; the next
   request waits for the current one to finish. On a 24 GB card add `-np 2` to `-np 4` for that many at once:
   `--preset 24dense -np 4`, or `--preset 24ink-mu4` for Inkling (4 users, separate memory per user; from v0.8.0.4
-  `--preset 24ink -np 4` picks it for you). Inkling runs without its drafter with several users;
-  `LLAMA_MU4_DRAFTER=1` keeps it when it fits (experimental, see docs/SETUP.md). The context is shared, so each user
-  gets less of it, and each user runs slower than one user alone. The 8, 10, 12 and 16 GB presets serve one request at a time for now.
+  `--preset 24ink -np 4` picks it for you). From v0.8.0.5 Inkling keeps its drafter with several users whenever it fits
+  (the start-up log shows the largest `-c` that keeps it). The context is shared, so each user gets less of it, and
+  each user runs slower than one user alone. The 8, 10, 12 and 16 GB presets serve one request at a time for now.
 - **More:** every preset's defaults, several users on one card, building from source and Docker are in
   [docs/SETUP.md](docs/SETUP.md). A coding agent can do the setup for you: [docs/AI_SETUP.md](docs/AI_SETUP.md).
 
@@ -110,7 +115,23 @@ Every release has a Windows zip (`llama-server.exe` with the CUDA 12.4 runtime i
 newer). Flags, presets and model files are the same as on Linux; run `llama-server.exe` in place of `./llama-server`:
 `llama-server.exe --preset 24ink -m C:\models\Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf -md C:\models\Inkling-2-Mini-ATX-Drafter-Q8_0.gguf`
 
-## What's new in v0.8
+## What's new in v0.8.1
+
+- **Qwen4-35B-A3B Ampere optimizations & DFlash 2 auto-default:** Faster `sm_86` kernels across MoE gating, grouped down-projections, attention output preparation, flash-attention fixup, and 4-bit SJ-KVaRN gather stores. When a `Qwen4-35B-A3B-Dflash2-*.gguf` companion is next to the model on a single 24 GB+ GPU (`-np 1`) and fits without spilling experts to system RAM, DFlash 2 (5-layer drafter + hot-head shortlisting + JSON-aware copy-speculation) auto-enables cleanly; falls back automatically to built-in MTP when tight (`--spec-type none` disables).
+- **Auto-sized Qwen4 GPU KV page cache:** Instead of dropping to a 32K GPU KV cache whenever full context doesn't fit beside GPU experts, llamAmpere binary-searches the largest 8K-aligned GPU-resident SJ-KVaRN KV window that preserves verified headroom while keeping all experts on GPU.
+- **Qwen4 multi-user & vision reliability:** Shrinks per-user context instead of spilling an expert layer to system RAM at `-np 3..4`, fixes `--kv-unified` 16K+ indexer/attention padding, fixes `Q8_0` MTP projection flattening and n-gram table defaults, and resolves flash-attention null-mask and multi-turn `--mmproj` image issues.
+- **Small cards (8/10/12 GB) streaming & stability:** Faster page-locked expert streaming, MoE cache prefetching, and single-graph scheduling on offloaded runs; keeps built-in MTP weights on the GPU and properly reserves MTP/drafter VRAM headroom during `--fit`; admits Ampere expert layouts reliably into the VRAM cache; bounds `8dense`/`12dense` dynamic micro-batch caps to avoid static staging-ring VRAM overages; and fixes prompt-weight scaling under low-VRAM prompt memory mode.
+- **Community PRs:** Multi-GPU split expert device tables (`#150` by `@DesignsByRay`, opt-in), image-prompt MTP option (`#157` by `@Hash512`), and Windows `test-mtp-state` build fix (`#158` by `@Hash512`).
+- Details: [changelog](docs/CHANGELOG.md),
+  [v0.8 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8),
+  [v0.8.0.1 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.1),
+  [v0.8.0.2 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.2),
+  [v0.8.0.3 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.3),
+  [v0.8.0.4 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.4),
+  [v0.8.0.5 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.5),
+  [v0.8.0.6 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.6).
+
+## Earlier in v0.8
 
 - **Inkling 2 Mini, faster on every card:** 189 tokens/s at a 100K-token prompt on a 24 GB card (5.4 bpw file with its
   drafter). ² Against v0.7.5.1 on the same test: 8.9% faster decode on 24 GB and 9.1% on 12 GB, with prompts read 91%
@@ -135,15 +156,10 @@ newer). Flags, presets and model files are the same as on Linux; run `llama-serv
   faster, tensor split 79 tokens/s at a 90K-token prompt.
 - **Everywhere:** Linux and Windows downloads (Docker image from v0.8.0.1), all with image input. Caught up with upstream llama.cpp (12-02).
   RTX 50-series: source builds compile, untuned.
-- Details: [changelog](docs/CHANGELOG.md#whats-new-in-v08),
-  [v0.8 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8),
-  [v0.8.0.1 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.1),
-  [v0.8.0.2 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.2),
-  [v0.8.0.3 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.3),
-  [v0.8.0.4 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.0.4).
 - **v0.8.0.3:** fixes a server crash when context shift (`--context-shift`) or cache reuse (`--cache-reuse`) was on.
 - **v0.8.0.4:** several requests at once: the log says when a request waits for a free slot, `--preset 24ink -np 2`
   to `-np 4` starts instead of refusing (see "Several requests at once" above).
+- **v0.8.0.5 – v0.8.0.6:** initial `Qwen4-35B-A3B` support (`qwen4exp`) with GPU SJ-KVaRN KV cache and built-in MTP, `24ink` multi-user DSpark drafter when it fits, Qwen4 multi-user slot stability (`-np 2+`), post-image SJ-KVaRN `--mmproj` fix, and parallelized n-gram table loading.
 
 ¹ Release-over-release A/B: RTX 3090 Ti at 350 W, 100K-token prompts, chat template, temperature 1, replies of
 5,120+ tokens, builds alternating on the card (ABBA), 6 runs per arm, drafter off, memory capped to the card; the
@@ -156,7 +172,7 @@ on, 6 runs per engine. A different prompt set from ¹, so the two are not compar
 ## Links
 
 - [Releases](https://github.com/JakeATX/llamAmpere/releases) (downloads and notes), [docs/CHANGELOG.md](docs/CHANGELOG.md) (what was new in every earlier version), [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (method and all measured rows), [docs/SETUP.md](docs/SETUP.md) (presets, source builds, Docker)
-- Models: [huggingface.co/jakeatx](https://huggingface.co/jakeatx), [Qwen3.8 Flash-Next collection](https://huggingface.co/collections/jakeatx/qwen38-flash-next-6ae148b9e743c8905b00c70d)
+- **Models:** [huggingface.co/jakeatx](https://huggingface.co/jakeatx), [Qwen4-35B-A3B collection](https://huggingface.co/collections/jakeatx/qwen4-35b-a3b-6b159efe967230e2b7ca90fc), [Qwen3.8 Flash-Next collection](https://huggingface.co/collections/jakeatx/qwen38-flash-next-6ae148b9e743c8905b00c70d)
 - Background: [QWEN_AMPERE.md](QWEN_AMPERE.md), [write-up](docs/llamampere-v0.3/ARTICLE.md), flags in [docs/speculative.md](docs/speculative.md) and [docs/KV-cache-quantization.md](docs/KV-cache-quantization.md)
 - SJ-KVaRN paper: [paper](https://huggingface.co/spaces/jakeatx/sj-kvarn-paper), codec [JakeATX/sj-kvarn-codec](https://github.com/JakeATX/sj-kvarn-codec) (MIT)
 - Upstream llama.cpp README (quick start, backends, docs index): [docs/llama.cpp-upstream-README.md](docs/llama.cpp-upstream-README.md)

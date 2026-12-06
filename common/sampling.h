@@ -4,6 +4,7 @@
 
 #include "common.h"
 
+#include <memory>
 #include <functional>
 #include <random>
 #include <string>
@@ -35,6 +36,16 @@
 //
 
 struct common_sampler;
+
+// fork HOSTCPU-2: diagnostic intervals overlap (fused_topk_us is inside prepare_us). Zero
+// unless LLAMA_BOOKKEEP_TIMING is set; neither counter changes sampler state.
+struct common_sampler_prep_perf {
+    uint64_t prepare_calls = 0;
+    int64_t prepare_us = 0;
+    uint64_t fused_topk_calls = 0;
+    int64_t fused_topk_us = 0;
+};
+common_sampler_prep_perf common_sampler_get_prep_perf(const struct common_sampler * gsmpl);
 
 // llama_sampler API overloads
 
@@ -110,6 +121,13 @@ bool common_sampler_backend_verify_ready(const struct common_sampler * gsmpl);
 // unchanged CPU chain finishes the sampling. Returns the chain to install with llama_set_sampler, or nullptr
 // when the request is not eligible (no leading top-k, grammar, greedy). The chain is owned by gsmpl.
 struct llama_sampler * common_sampler_get_topk_backend(struct common_sampler * gsmpl, const struct llama_model * model);
+// True when an attached reasoning-budget sampler has reached REASONING_BUDGET_DONE and can only
+// ban single-token start sequences (-INFINITY); populates `bans` with those token IDs.
+bool common_sampler_reasoning_done_bans(const struct common_sampler * gsmpl, std::vector<llama_token> & bans);
+// Re-arm the card-side top-K candidate download once an attached reasoning-budget sampler reaches
+// REASONING_BUDGET_DONE with only single-token -INFINITY start-tag bans (exact match with CPU apply).
+// Caller MUST detach any previously installed topk_backend via llama_set_sampler(..., nullptr) first.
+struct llama_sampler * common_sampler_rearm_topk_backend(struct common_sampler * gsmpl, const struct llama_model * model);
 bool common_sampler_topk_backend_ready(const struct common_sampler * gsmpl);
 
 // extended sampling implementation:
@@ -154,13 +172,16 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 // An empty draft_q[i] (or an unsupported chain, see common_sampler_pq_supported) falls back to id-match
 // for that position and the following ones.
 struct common_sampler_pq_stats {
-    size_t n_pos   = 0; // draft positions verified with p/q
-    size_t n_match = 0; // accepted because the target sample equalled the draft token
-    size_t n_extra = 0; // accepted by the residual acceptance test (id-match would have rejected)
-    size_t n_rej   = 0; // rejected: token drawn from the residual distribution norm(max(p - q, 0))
-    size_t n_lossy = 0; // rejected by the exact test but kept because p(draft) >= p(replacement)
-    double sum_p_d = 0; // sum of p(draft[i]): the id-match acceptance probability
-    double sum_min = 0; // sum of sum_x min(p(x), q(x)): the p/q acceptance probability
+    size_t n_pos          = 0; // draft positions verified with p/q
+    size_t n_match        = 0; // accepted because the target sample equalled the draft token
+    size_t n_extra        = 0; // accepted by the residual acceptance test (id-match would have rejected)
+    size_t n_rej          = 0; // rejected: token drawn from the residual distribution norm(max(p - q, 0))
+    size_t n_lossy        = 0; // rejected by the exact test but kept because p(draft) >= p(replacement)
+    size_t n_mb_weighted  = 0; // draft positions verified with the weighted mb-MTP rule (--spec-mb-kappa / --spec-mb-alpha)
+    size_t n_mb_no_consec = 0; // draft positions forced exact by --spec-mb-no-consec right after a rescue
+    size_t n_rbudget_pos  = 0; // draft positions verified with p/q under rbudget (LLAMA_Q4S_DQ)
+    double sum_p_d        = 0; // sum of p(draft[i]): the id-match acceptance probability
+    double sum_min        = 0; // sum of sum_x min(p(x), q(x)): the p/q acceptance probability
 };
 
 struct common_sampler_pq_result {
@@ -194,8 +215,46 @@ common_sampler_pq_result common_sampler_verify_pq(const llama_token_data_array &
 // true when the chain samples on the CPU at temperature > 0 without grammar, reasoning budget or mirostat
 bool common_sampler_pq_supported(const struct common_sampler * gsmpl);
 
+// LLAMA_Q4S_DQ=1 (default off): keep exact p/q verification active under rbudget (without grammar)
+bool common_sampler_q4s_dq_enabled();
+
 // The server re-decodes a verified prefix with a saved post-verification sampler; it does not re-decide tokens.
 std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false, bool replay = false, int32_t seq = -1, int64_t generated = -1,
+        const std::function<bool(llama_token, const llama_tokens &)> & is_stop = {});
+
+// [Q4S-TREE] exact multi-candidate without-replacement p/q verification over chain + sibling leaves
+struct common_q4s_tree_plan;
+
+struct common_sampler_pq_multi_result {
+    llama_token id           = LLAMA_TOKEN_NULL;
+    int32_t     accepted_idx = -1; // -1 = all rejected (residual replacement); 0 = chain c_0; >= 1 = leaf c_j
+    bool        rescued      = false;
+};
+
+common_sampler_pq_multi_result common_sampler_verify_pq_multi(
+        const llama_token_data_array & p,
+        const std::vector<llama_token_data> & q_base,
+        const llama_token * cands, size_t n_cands,
+        llama_token target, std::mt19937 & rng, bool beat, common_sampler_pq_stats & stats,
+        const llama_vocab * vocab = nullptr, const std::function<bool(llama_token)> & is_stop = {},
+        const common_sampler_mb_params & mb = {});
+
+struct common_sampler_tree_pq_result {
+    std::vector<llama_token> tokens;          // committed tokens (size >= 1)
+    std::vector<int32_t>     keep_cols;       // root-to-node verified columns to commit (size == tokens.size())
+    bool                     leaf_won       = false; // true if a leaf candidate was accepted
+    bool                     leaf_committed = false; // true if leaf won and was not EOG/stop (bonus sampled from leaf_col)
+    int32_t                  leaf_col       = -1;    // winning leaf column in tree (> draft.size())
+    int32_t                  leaf_depth     = -1;    // chain depth (0 or 1) where leaf replaced draft[depth]
+    llama_token              leaf_tok       = LLAMA_TOKEN_NULL;
+};
+
+common_sampler_tree_pq_result common_sampler_sample_and_accept_tree_pq(
+        struct common_sampler * gsmpl, struct llama_context * ctx,
+        int32_t b0, const llama_tokens & draft,
+        const std::vector<std::vector<llama_token_data>> & draft_q,
+        const common_q4s_tree_plan & plan,
+        bool grammar_first = false, int32_t seq = -1, int64_t generated = -1,
         const std::function<bool(llama_token, const llama_tokens &)> & is_stop = {});
 
 const common_sampler_pq_stats & common_sampler_get_pq_stats(const struct common_sampler * gsmpl);
@@ -218,6 +277,26 @@ const std::vector<float> & common_sampler_get_pq_trace(const struct common_sampl
 // exact rule had rejected (mode-biased MTP rescue); -1 when it made none. The exact rule would have accepted this many.
 int32_t common_sampler_get_first_rescue(const struct common_sampler * gsmpl);
 
+// Grammar-checked speculative draft (--spec-grammar-forced, default off). With an active grammar, walks the draft
+// on a copy of the grammar state (the sampler itself is not changed):
+//   1. cuts the draft at the first token the grammar rejects (keeping at least one token, so the round still verifies)
+//   2. while the draft is shorter than n_max, appends the longest vocabulary token that is a prefix of the text the
+//      grammar forces next (the text is forced when exactly one character, and no end-of-generation, can follow)
+// draft_q (if not empty) is kept one entry per draft token; an appended token gets a one-hot entry.
+// Verification is unchanged: every draft token is still checked against the target.
+struct common_sampler_grammar_draft_stats {
+    int32_t n_cut    = 0; // draft tokens removed because the grammar rejects them
+    int32_t n_forced = 0; // tokens appended from forced text
+    int64_t t_us     = 0; // time spent
+};
+
+// Vocabulary lookups the fill needs (piece -> token, single-byte pieces). Owned by the caller, whose lifetime must not
+// outlast the model (the server keeps one per loaded model); built on first use and rebuilt if the vocab differs.
+struct common_grammar_draft_vocab;
+using common_grammar_draft_vocab_ptr = std::shared_ptr<common_grammar_draft_vocab>;
+
+common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sampler * gsmpl, const struct llama_vocab * vocab, llama_tokens & draft, std::vector<std::vector<llama_token_data>> & draft_q, int32_t n_max, common_grammar_draft_vocab_ptr & vocab_cache);
+
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
@@ -227,8 +306,8 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 // tokens kept for the answer under a limit of `limit` generated tokens; reserve -1 = auto, 0 = off
 int32_t common_answer_reserve(int32_t limit, int32_t reserve);
 // passthrough tracker of the think block (prefill included); it is not in any chain and never changes logits, so
-// the fast sampling paths stay on. nullptr when the request has no think tags or the reserve is off
-llama_sampler * common_reasoning_tracker_init(const struct llama_model * model, const common_params_sampling & params);
+// the fast sampling paths stay on. nullptr when the request has no think tags or (unless forced) the reserve is off
+llama_sampler * common_reasoning_tracker_init(const struct llama_model * model, const common_params_sampling & params, bool force = false);
 // close the think block now: force the chain's own budget sampler or, if the chain has none, move *tracker into the
 // chain and force it. Before a move the caller must drop any backend sampler of the sequence (llama_set_sampler
 // nullptr): the chain is replaced by a CPU copy. true when forcing started
@@ -243,6 +322,8 @@ bool common_sampler_reasoning_block_reopen(struct common_sampler * gsmpl);
 // block instead (same rules as common_sampler_reasoning_close) and return the token to emit in its place, which the
 // chain has accepted; LLAMA_TOKEN_NULL when the think block is not open
 llama_token common_sampler_reasoning_rescue_eog(struct common_sampler * gsmpl, llama_sampler ** tracker);
+// true while the sampler's reasoning budget (or external think tracker) is inside an open think block
+bool common_sampler_is_thinking(const struct common_sampler * gsmpl, const struct llama_sampler * tracker);
 
 // helpers
 

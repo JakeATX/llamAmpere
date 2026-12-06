@@ -1,4 +1,7 @@
 #include "llama-kv-cache-iswa.h"
+#include "llama-verify-ragged.h"
+
+#include "llama-io.h"
 
 #include "llama-impl.h"
 #include "llama-batch.h"
@@ -133,6 +136,27 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
        llama_sj_kvarn_config sj_kvarn,
                      uint32_t base_window,
                      uint32_t base_sink) : unified(unified) {
+    if (mem_other) {
+        // fork: a cache that reads another context's cells (Gemma 4 assistant drafter). SJMTP: over an SJ-KVaRN main
+        // cache the drafter's halves are plain caches whose shared layers are read through the SJ-KVaRN attention path
+        // (sink + ring rows, sealed records, the main cache's descriptor); LLAMA_SJMTP=0 refuses as before.
+        // An SJ-KVaRN drafter cache over a plain main cache is refused (shared-cell assert in llama_kv_cache).
+        const auto * o = dynamic_cast<const llama_kv_cache_iswa *>(mem_other);
+        const bool other_sj = o && (o->get_base()->is_sj_kvarn() || o->get_swa()->is_sj_kvarn());
+        static const bool sjmtp = [] { const char * e = getenv("LLAMA_SJMTP"); return e == nullptr || atoi(e) != 0; }();
+        if (other_sj && sjmtp) {
+            if (n_seq_max != 1 || o->get_base()->get_n_stream() != 1 || o->get_swa()->get_n_stream() != 1 ||
+                    o->get_swa_mid() != nullptr) {
+                throw std::runtime_error("SJ-KVaRN: a drafter that shares the main model's KV cache (Gemma 4 assistant/MTP) "
+                        "supports one sequence only (-np 1), or use a plain KV cache (e.g. -ctk q8_0 -ctv q8_0)");
+            }
+            LLAMA_LOG_INFO("%s: SJMTP: the drafter reads the main model's SJ-KVaRN cache (LLAMA_SJMTP=0 refuses)\n", __func__);
+            sj_kvarn = llama_sj_kvarn_config{};
+        } else if (other_sj || sj_kvarn.enabled()) {
+            throw std::runtime_error("SJ-KVaRN: a drafter that shares the main model's KV cache (Gemma 4 assistant/MTP) "
+                    "does not support SJ-KVaRN here; run without the drafter, or use a plain KV cache (e.g. -ctk q8_0 -ctv q8_0)");
+        }
+    }
 
     // INKKV v2: with SJ-KVaRN the SWA cache also holds an F16 window copy of the full-attention layers (the near part of
     // the far/near relative-bias split, llm_graph_context::build_attn_rel); set below, read by filter_swa
@@ -205,7 +229,11 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
 
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
-    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+    // fork (UBLOAN): with an SJ-KVaRN base and a plain window cache (Inkling), the window cache is created for the
+    // decode-size rows; the context grows it for a prompt (SWA-GROW resize) and gives the cells back after
+    const uint32_t n_ub_swa = sj_kvarn.enabled() && llama_ubloan_kv_ok(sj_kvarn, unified ? 1 : n_seq_max) && !swa_full &&
+            (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) ? std::min(n_ubatch, sj_kvarn.ring_ubatch) : n_ubatch;
+    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ub_swa), 256);
     uint32_t size_swa_mid = has_swa_mid
         ? GGML_PAD(std::min(size_base, hparams.n_swa_mid*(unified ? n_seq_max : 1) + n_ubatch), 256)
         : 0;
@@ -255,7 +283,14 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     const llama_hparams * hparams_base = &hparams;
     ggml_type type_k_swa = type_k;
     ggml_type type_v_swa = type_v;
-    if (sj_kvarn.enabled()) {
+    // SJ-KVaRN on both halves: models other than Inkling and the Inkling DSpark drafter (INKKV above) seal the
+    // full-attention half and keep bounded, unsealed SJ staging slots on the SWA half (256- or 512-channel heads).
+    const bool sj_both = sj_kvarn.enabled() && model.arch != LLM_ARCH_INKLING2 && model.arch != LLM_ARCH_INKLING2_LOOP &&
+            model.arch != LLM_ARCH_DFLASH;
+    if (sj_both && (has_swa_mid || base_ring)) {
+        throw std::runtime_error("SJ-KVaRN on both iSWA halves: no mid sliding tier or windowed full-attention cache");
+    }
+    if (sj_kvarn.enabled() && !sj_both) {
         bool pack = false;
         for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
             if ((!filter || filter(il)) && !hparams.is_swa(il) && hparams.n_embd_head_k(il) == 128 && hparams.n_embd_head_v(il) == 128 &&
@@ -320,10 +355,11 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
 
     // INKKV shared SWA staging (several sequences, SJ-KVaRN base): one unified SWA cell pool of n_seq x window + one
     // ubatch instead of window + ubatch per stream (the base cache keeps its streams); the SWA masks then have one
-    // stream (build_attn_inp_kq_mask). Default OFF (held: mask holes, gate pending): LLAMA_INKKV_SWA_SHARED=1 turns it
-    // on; unset/0 = per-stream SWA caches.
+    // stream (build_attn_inp_kq_mask). Default OFF (gate pending): LLAMA_INKKV_SWA_SHARED=1 turns it on; unset/0 =
+    // per-stream SWA caches. The mask holes of the first build came from the prepare() dry run, which did not put back
+    // the cells a later ubatch purged (llama-kv-dryrun.h; LLAMA_INKKV_SWA_DRYRUN_KEEP=0 = that old dry run).
     bool swa_unified = unified;
-    if (!unified && !swa_full && sj_kvarn.enabled() && n_seq_max > 1 && hparams.n_swa > 0) {
+    if (!unified && !swa_full && sj_kvarn.enabled() && !sj_both && n_seq_max > 1 && hparams.n_swa > 0) {
         const char * e = getenv("LLAMA_INKKV_SWA_SHARED");
         if (e && *e && atoi(e) != 0) {
             swa_unified = true;
@@ -337,13 +373,24 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
     const bool swa_is_full_length = size_swa == kv_size; // fork (DSPARKWIN): the context, not a windowed base ring
+    // SJ-KVaRN on both halves (not INKKV): SWA has no permanent sink; its slots hold only the visible window and
+    // ubatch headroom. INKKV keeps a plain SWA cache.
+    llama_sj_kvarn_config sj_swa;
+    if (sj_both) {
+        sj_swa = sj_kvarn;
+        sj_swa.sink_type = GGML_TYPE_COUNT;
+        sj_swa.elastic_mu_owner = false; // fork (ELASTICMEM): SWA sub-cache keeps 100% map
+    }
     kv_swa = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams, type_k_swa, type_v_swa,
             v_trans, offload, swa_unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share,
             "", swa_is_full_length ? kv_stream_stage_bytes : 0,
             swa_is_full_length ? kv_stream_phase_arena : nullptr,
-            swa_is_full_length ? kv_stream_maximum_pool_bytes : 0);
+            swa_is_full_length ? kv_stream_maximum_pool_bytes : 0, sj_swa);
+    if (sj_both) {
+        kv_base->set_sj_kvarn_empty_restore_clear(true);
+    }
     if (swa_shared) {
         kv_swa->set_first_fit(true);
     }
@@ -371,6 +418,11 @@ void llama_kv_cache_iswa::clear(bool data) {
 }
 
 bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    // Check the retained window before changing either half of an SJ cache (SJ-KVaRN on both halves).
+    if (kv_base->is_sj_kvarn() && kv_swa->is_sj_kvarn()) {
+        return kv_swa->sj_kvarn_swa_can_rm(seq_id, p0, p1) &&
+               kv_base->seq_rm(seq_id, p0, p1) && kv_swa->seq_rm(seq_id, p0, p1);
+    }
     bool res = true;
 
     if (kv_base->is_sj_kvarn()) {
@@ -475,6 +527,28 @@ std::vector<llama_kv_stream_target> llama_kv_cache_iswa::get_kv_stream_targets()
     return targets;
 }
 
+bool llama_kv_cache_iswa::sync_shared_mirrors(llama_context * ctx_other) {
+    bool synced = kv_base->sync_shared_mirrors(ctx_other);
+    synced |= kv_swa->sync_shared_mirrors(ctx_other);
+    if (kv_swa_mid) {
+        synced |= kv_swa_mid->sync_shared_mirrors(ctx_other);
+    }
+    return synced;
+}
+
+bool llama_kv_cache_iswa::shared_meta_all_mirrored() const {
+    return kv_base->shared_meta_all_mirrored() && kv_swa->shared_meta_all_mirrored() &&
+           (!kv_swa_mid || kv_swa_mid->shared_meta_all_mirrored());
+}
+
+size_t llama_kv_cache_iswa::shared_mirror_bytes() const {
+    size_t bytes = kv_base->shared_mirror_bytes() + kv_swa->shared_mirror_bytes();
+    if (kv_swa_mid) {
+        bytes += kv_swa_mid->shared_mirror_bytes();
+    }
+    return bytes;
+}
+
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // first try simple split
     do {
@@ -535,6 +609,8 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
         balloc.split_reset();
 
         std::vector<llama_ubatch> ubatches;
+        // LLAMA_VERIFY_RAGGED: no iswa-only graph takes a ragged ubatch yet (the Inkling 2 hybrid memory does): rows max 0
+        balloc.set_split_ragged(0, 0);
         while (true) {
             auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0, compat);
 
@@ -544,6 +620,7 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
             ubatches.push_back(std::move(ubatch)); // NOLINT
         }
+        balloc.set_split_ragged(0, 0);
 
         if (balloc.get_n_used() < balloc.get_n_tokens()) {
             // failed to find a suitable split
@@ -601,6 +678,20 @@ bool llama_kv_cache_iswa::get_can_shift() const {
 }
 
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT) && kv_base->is_sj_kvarn() && kv_swa->is_sj_kvarn()) {
+        // fork: exact checkpoints need both caches, with the seal trailer last for the server (SJ-KVaRN on both
+        // halves; INKKV keeps the order below).
+        kv_swa->state_write(io, seq_id, flags);
+        kv_base->state_write(io, seq_id, flags);
+        return;
+    }
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && kv_base->is_sj_kvarn() && kv_swa->is_sj_kvarn()) {
+        // fork: a partial (non-exact) checkpoint holds only the SWA half; state_read restores the full-attention
+        // half only when a suffix follows (as on fn/sj512). INKKV and plain caches keep cand's order below.
+        kv_swa->state_write(io, seq_id, flags);
+        return;
+    }
+
     kv_base->state_write(io, seq_id, flags);
     kv_swa ->state_write(io, seq_id, flags);
     if (kv_swa_mid) {
@@ -609,6 +700,15 @@ void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id
 }
 
 void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if ((flags & (LLAMA_STATE_SEQ_FLAGS_SJ_EXACT | LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) && kv_base->is_sj_kvarn() && kv_swa->is_sj_kvarn()) {
+        kv_swa->state_read(io, seq_id, flags);
+        // fork: server restores omit SJ_EXACT; older partial states have no suffix.
+        if ((flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT) || io.n_left() > 0) {
+            kv_base->state_read(io, seq_id, flags | LLAMA_STATE_SEQ_FLAGS_SJ_EXACT);
+        }
+        return;
+    }
+
     kv_base->state_read(io, seq_id, flags);
     kv_swa ->state_read(io, seq_id, flags);
     if (kv_swa_mid) {
@@ -704,6 +804,12 @@ bool llama_kv_cache_iswa_context::apply() {
     }
 
     return res;
+}
+
+bool llama_kv_cache_iswa_context::update_needs_reserve() const {
+    return (ctx_base    && ctx_base   ->get_status() != LLAMA_MEMORY_STATUS_NO_UPDATE && ctx_base   ->update_needs_reserve()) ||
+           (ctx_swa     && ctx_swa    ->get_status() != LLAMA_MEMORY_STATUS_NO_UPDATE && ctx_swa    ->update_needs_reserve()) ||
+           (ctx_swa_mid && ctx_swa_mid->get_status() != LLAMA_MEMORY_STATUS_NO_UPDATE && ctx_swa_mid->update_needs_reserve());
 }
 
 llama_memory_status llama_kv_cache_iswa_context::get_status() const {

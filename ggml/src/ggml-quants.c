@@ -10,6 +10,8 @@
 #include "ggml-aif25.h"
 #include "ggml-aif175.h"
 #include "ggml-ai4-decode.h"
+#include "ggml-ai8h.h"
+#include "ggml-ai8h-impl.h"
 #include "ggml-ait.h"
 #include "ggml-aif25v3.h"
 
@@ -19,6 +21,9 @@
 #include <float.h>
 #include <stdlib.h> // for qsort
 #include <stdio.h>  // for GGML_ASSERT
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 #include "ggml-aif175-trellis.h"
 
@@ -843,6 +848,38 @@ static inline int nearest_int(float fval) {
     float val = fval + 12582912.f;
     int i; memcpy(&i, &val, sizeof(int));
     return (i & 0x007fffff) - 0x00400000;
+}
+
+// GGML_Q8K_NOFMA=1: Q8_K activation rounding without FMA contraction (same bytes on every compiler/ISA). Default off.
+int ggml_q8k_nofma(void) {
+#if defined(_MSC_VER)
+    static volatile long cached = -1;
+    long v = cached;
+    if (v < 0) {
+        const char * e = getenv("GGML_Q8K_NOFMA");
+        const long want = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        if (_InterlockedCompareExchange(&cached, want, -1) == -1 && want) {
+            // engagement proof for gates: the first Q8_K row quantized with the flag set (one line per process)
+            fprintf(stderr, "ggml_q8k_nofma: Q8K_NOFMA ENGAGED (first Q8_K row rounded without FMA)\n");
+        }
+        v = want;
+    }
+    return (int) v;
+#else
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char * e = getenv("GGML_Q8K_NOFMA");
+        const int want = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        int expected = -1;
+        if (__atomic_compare_exchange_n(&cached, &expected, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want) {
+            // engagement proof for gates: the first Q8_K row quantized with the flag set (one line per process)
+            fprintf(stderr, "ggml_q8k_nofma: Q8K_NOFMA ENGAGED (first Q8_K row rounded without FMA)\n");
+        }
+        v = want;
+    }
+    return v;
+#endif
 }
 
 static float make_qx_quants(int n, int nmax, const float * GGML_RESTRICT x, int8_t * GGML_RESTRICT L, int rmse_type,
@@ -2447,6 +2484,21 @@ size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
     return nrow * row_size;
 }
 
+size_t quantize_ai8h(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void) quant_weights;
+    GGML_ASSERT(nrow >= 0 && (nrow % AI8H_SLAB_ROWS) == 0);
+    GGML_ASSERT(n_per_row > 0 && (n_per_row % AI8H_SPAN) == 0);
+    const size_t slab_bytes = ai8h_slab_nbytes(n_per_row);
+    const int64_t ng = nrow / AI8H_SLAB_ROWS;
+    char * qslab = (char *) dst;
+    for (int64_t g = 0; g < ng; ++g) {
+        const bool ok = ai8h_quantize_slab_f32(src + (size_t) g * AI8H_SLAB_ROWS * (size_t) n_per_row, n_per_row, qslab);
+        GGML_ASSERT(ok);
+        qslab += slab_bytes;
+    }
+    return (size_t) ng * slab_bytes;
+}
+
 size_t quantize_q4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
     if (!quant_weights) {
         quantize_row_q4_0_ref(src, dst, (int64_t)nrow*n_per_row);
@@ -3125,9 +3177,18 @@ void quantize_row_q8_K_ref(const float * GGML_RESTRICT x, block_q8_K * GGML_REST
         //const float iscale = -128.f/max;
         // We need this change for IQ2_XXS, else the AVX implementation becomes very awkward
         const float iscale = -127.f/max;
+        if (ggml_q8k_nofma()) {
+            for (int j = 0; j < QK_K; ++j) {
+                // Keep the float multiply separate from nearest_int's rounding addition (no FMA contraction).
+                const volatile float scaled = iscale*x[j];
+                int v = nearest_int(scaled);
+                y[i].qs[j] = MIN(127, v);
+            }
+        } else {
         for (int j = 0; j < QK_K; ++j) {
             int v = nearest_int(iscale*x[j]);
             y[i].qs[j] = MIN(127, v);
+        }
         }
         for (int j = 0; j < QK_K/16; ++j) {
             int sum = 0;
@@ -3628,6 +3689,85 @@ static int iq2_find_best_neighbour(const uint16_t * GGML_RESTRICT neighbours, co
     return grid_index;
 }
 
+// same result as iq2_find_best_neighbour: score = s*(s*quad_coef - lin_coef) + const, and the coefs do not depend on the scale s, so cache them per pattern
+// take the cached winner only if all other neighbours are worse by more than the float rounding bound of the exact search, else run the exact search
+#define IQ2_NEIGHBOUR_CACHE_MAX 512
+
+typedef struct {
+    int pattern;   // pattern whose coefs are cached, -1 if none
+    int last_best; // last winner for this pattern
+    // sums for the rounding bound: |w|, |w|*|x|, |w|*x^2, and the same with 1 + |w|
+    double sum_w, sum_wx, sum_wxx, sum_w1, sum_w1x, sum_w1xx;
+    double lin_term[8][8], quad_term[8][8]; // 2*w*x*q and w*q*q per element, indexed by the grid level q
+    double lin_coef[IQ2_NEIGHBOUR_CACHE_MAX];
+    double quad_coef[IQ2_NEIGHBOUR_CACHE_MAX];
+} iq2_neighbour_cache;
+
+static void iq2_neighbour_cache_init(iq2_neighbour_cache * cache, const float * GGML_RESTRICT xval, const float * GGML_RESTRICT weight) {
+    cache->pattern = -1;
+    cache->sum_w = cache->sum_wx = cache->sum_wxx = cache->sum_w1 = cache->sum_w1x = cache->sum_w1xx = 0;
+    for (int i = 0; i < 8; ++i) {
+        const double w = (double)weight[i], x = (double)xval[i], abs_w = fabs(w), abs_x = fabs(x);
+        cache->sum_w  += abs_w;     cache->sum_wx  += abs_w*abs_x;       cache->sum_wxx  += abs_w*abs_x*abs_x;
+        cache->sum_w1 += 1 + abs_w; cache->sum_w1x += (1 + abs_w)*abs_x; cache->sum_w1xx += (1 + abs_w)*abs_x*abs_x;
+        for (int q = 0; q < 8; ++q) {
+            cache->lin_term[i][q]  = 2*w*x*q;
+            cache->quad_term[i][q] = w*q*q;
+        }
+    }
+}
+
+static int iq2_count_at_most(const double * GGML_RESTRICT values, int n, double limit) {
+    int count = 0;
+    for (int j = 0; j < n; ++j) count += values[j] <= limit;
+    return count;
+}
+
+static int iq2_find_best_neighbour_cached(iq2_neighbour_cache * cache, int pattern, const uint16_t * GGML_RESTRICT neighbours, const uint64_t * GGML_RESTRICT grid,
+        const float * GGML_RESTRICT xval, const float * GGML_RESTRICT weight, float scale, int8_t * GGML_RESTRICT L) {
+    const int num_neighbors = neighbours[0];
+    const double scale_d = (double)scale;
+    const double max_level = 7*scale_d;
+    // size of the numbers in the exact search, its rounding error is a multiple of 2^-24*size (+ size_subnormal for underflow)
+    const double size           = max_level*max_level*cache->sum_w + 2*max_level*cache->sum_wx + cache->sum_wxx;
+    const double size_subnormal = (1 + max_level)*(1 + max_level)*cache->sum_w1 + 2*(1 + max_level)*cache->sum_w1x + cache->sum_w1xx;
+    // the cached score is (exact score - const)/s, so the 2^-18*size margin on the exact score is divided by s
+    const double tolerance = (0x1p-18*size + 0x1p-100*size_subnormal)/scale_d;
+    if (num_neighbors <= 0 || num_neighbors > IQ2_NEIGHBOUR_CACHE_MAX || !(scale_d > 0 && size < 0x1p100 && size_subnormal < 0x1p100 && tolerance > 0)) {
+        return iq2_find_best_neighbour(neighbours, grid, xval, weight, scale, L);
+    }
+    if (cache->pattern != pattern) {
+        for (int j = 0; j < num_neighbors; ++j) {
+            const int8_t * levels = (const int8_t *)(grid + neighbours[j+1]);
+            double lin = 0, quad = 0;
+            for (int i = 0; i < 8; ++i) {
+                lin  += cache->lin_term[i][levels[i]];
+                quad += cache->quad_term[i][levels[i]];
+            }
+            cache->lin_coef[j] = lin; cache->quad_coef[j] = quad;
+        }
+        cache->pattern = pattern;
+        cache->last_best = 0;
+    }
+    double score[IQ2_NEIGHBOUR_CACHE_MAX];
+    for (int j = 0; j < num_neighbors; ++j) score[j] = scale_d*cache->quad_coef[j] - cache->lin_coef[j];
+    // the winner must be the only neighbour within tolerance, try the previous winner for this pattern first
+    int best = cache->last_best;
+    if (iq2_count_at_most(score, num_neighbors, score[best] + tolerance) != 1) {
+        for (int j = 0; j < num_neighbors; ++j) {
+            if (score[j] < score[best]) best = j;
+        }
+        if (iq2_count_at_most(score, num_neighbors, score[best] + tolerance) != 1) {
+            return iq2_find_best_neighbour(neighbours, grid, xval, weight, scale, L);
+        }
+        cache->last_best = best;
+    }
+    const int grid_index = neighbours[best+1];
+    const int8_t * levels = (const int8_t *)(grid + grid_index);
+    for (int i = 0; i < 8; ++i) L[i] = (levels[i] - 1)/2;
+    return grid_index;
+}
+
 static void quantize_row_iq2_xxs_impl(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t n, const float * GGML_RESTRICT quant_weights) {
 
     const int gindex = iq2_data_index(GGML_TYPE_IQ2_XXS);
@@ -3656,6 +3796,8 @@ static void quantize_row_iq2_xxs_impl(const float * GGML_RESTRICT x, void * GGML
     float  waux[32];
     uint8_t block_signs[4];
     uint32_t q2[2*(QK_K/32)];
+    iq2_neighbour_cache neighbour_cache[4];
+    int8_t Laux_prev[32];
 
     for (int ibl = 0; ibl < nbl; ++ibl) {
 
@@ -3711,6 +3853,7 @@ static void quantize_row_iq2_xxs_impl(const float * GGML_RESTRICT x, void * GGML
                 continue;
             }
             float best = 0;
+            for (int k = 0; k < 4; ++k) iq2_neighbour_cache_init(&neighbour_cache[k], xval + 8*k, waux + 8*k);
             for (int is = -6; is <= 6; ++is) {
                 float id = (2*kMaxQ-1+is*0.1f)/eff_max;
                 float this_scale = 1/id;
@@ -3724,9 +3867,14 @@ static void quantize_row_iq2_xxs_impl(const float * GGML_RESTRICT x, void * GGML
                     int grid_index = kmap_q2xs[u];
                     if (grid_index < 0) {
                         const uint16_t * neighbours = kneighbors_q2xs - kmap_q2xs[u] - 1;
-                        grid_index = iq2_find_best_neighbour(neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, this_scale, Laux + 8*k);
+                        grid_index = iq2_find_best_neighbour_cached(&neighbour_cache[k], u, neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, this_scale, Laux + 8*k);
                     }
                 }
+                // same candidate as for the previous scale: it cannot change the result
+                if (is > -6 && memcmp(Laux, Laux_prev, 32) == 0) {
+                    continue;
+                }
+                memcpy(Laux_prev, Laux, 32);
                 float sumqx = 0, sumq2 = 0;
                 for (int i = 0; i < 32; ++i) {
                     float w = weight[i];
@@ -3751,7 +3899,7 @@ static void quantize_row_iq2_xxs_impl(const float * GGML_RESTRICT x, void * GGML
                     int grid_index = kmap_q2xs[u];
                     if (grid_index < 0) {
                         const uint16_t * neighbours = kneighbors_q2xs - kmap_q2xs[u] - 1;
-                        grid_index = iq2_find_best_neighbour(neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, scale, L + 8*k);
+                        grid_index = iq2_find_best_neighbour_cached(&neighbour_cache[k], u, neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, scale, L + 8*k);
                     }
                     const int8_t * pg = (const int8_t *)(kgrid_q2xs + grid_index);
                     for (int i = 0; i < 8; ++i) L[8*k+i] = (pg[i] - 1)/2;
@@ -3836,6 +3984,9 @@ static void quantize_row_iq2_xs_impl(const float * GGML_RESTRICT x, void * GGML_
     bool   is_on_grid_aux[2];
     uint8_t block_signs[2];
     uint16_t q2[2*(QK_K/16)];
+    iq2_neighbour_cache neighbour_cache[2];
+    int8_t Laux_prev[16];
+    bool   is_on_grid_prev[2];
 
     for (int ibl = 0; ibl < nbl; ++ibl) {
 
@@ -3887,6 +4038,7 @@ static void quantize_row_iq2_xs_impl(const float * GGML_RESTRICT x, void * GGML_
             float best = 0;
             float scale = max/(2*kMaxQ-1);
             is_on_grid[0] = is_on_grid[1] = true;
+            for (int k = 0; k < 2; ++k) iq2_neighbour_cache_init(&neighbour_cache[k], xval + 8*k, waux + 8*k);
             for (int is = -9; is <= 9; ++is) {
                 float id = (2*kMaxQ-1+is*0.1f)/max;
                 float this_scale = 1/id;
@@ -3902,9 +4054,15 @@ static void quantize_row_iq2_xs_impl(const float * GGML_RESTRICT x, void * GGML_
                     if (grid_index < 0) {
                         is_on_grid_aux[k] = false;
                         const uint16_t * neighbours = kneighbors_q2xs - kmap_q2xs[u] - 1;
-                        grid_index = iq2_find_best_neighbour(neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, this_scale, Laux + 8*k);
+                        grid_index = iq2_find_best_neighbour_cached(&neighbour_cache[k], u, neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, this_scale, Laux + 8*k);
                     }
                 }
+                // same candidate as for the previous scale: it cannot change the result
+                if (is > -9 && memcmp(Laux, Laux_prev, 16) == 0 && is_on_grid_aux[0] == is_on_grid_prev[0] && is_on_grid_aux[1] == is_on_grid_prev[1]) {
+                    continue;
+                }
+                memcpy(Laux_prev, Laux, 16);
+                is_on_grid_prev[0] = is_on_grid_aux[0]; is_on_grid_prev[1] = is_on_grid_aux[1];
                 float sumqx = 0, sumq2 = 0;
                 for (int i = 0; i < 16; ++i) {
                     float w = weight[i];
@@ -3934,7 +4092,7 @@ static void quantize_row_iq2_xs_impl(const float * GGML_RESTRICT x, void * GGML_
                     int grid_index = kmap_q2xs[u];
                     if (grid_index < 0) {
                         const uint16_t * neighbours = kneighbors_q2xs - kmap_q2xs[u] - 1;
-                        grid_index = iq2_find_best_neighbour(neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, scale, L + 8*k);
+                        grid_index = iq2_find_best_neighbour_cached(&neighbour_cache[k], u, neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, scale, L + 8*k);
                     }
                 }
                 float sumqx = 0, sumq2 = 0;
@@ -5476,6 +5634,9 @@ static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_R
     bool   is_on_grid[2];
     bool   is_on_grid_aux[2];
     uint8_t block_signs[2];
+    iq2_neighbour_cache neighbour_cache[2];
+    int8_t Laux_prev[16];
+    bool   is_on_grid_prev[2];
 
     for (int ibl = 0; ibl < nbl; ++ibl) {
 
@@ -5518,6 +5679,7 @@ static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_R
             float best = 0;
             float scale = max/(2*kMaxQ-1);
             is_on_grid[0] = is_on_grid[1] = true;
+            for (int k = 0; k < 2; ++k) iq2_neighbour_cache_init(&neighbour_cache[k], xval + 8*k, waux + 8*k);
             for (int is = -9; is <= 9; ++is) {
                 float id = (2*kMaxQ-1+is*0.1f)/max;
                 float this_scale = 1/id;
@@ -5533,9 +5695,15 @@ static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_R
                     if (grid_index < 0) {
                         is_on_grid_aux[k] = false;
                         const uint16_t * neighbours = kneighbors_q2xs - kmap_q2xs[u] - 1;
-                        grid_index = iq2_find_best_neighbour(neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, this_scale, Laux + 8*k);
+                        grid_index = iq2_find_best_neighbour_cached(&neighbour_cache[k], u, neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, this_scale, Laux + 8*k);
                     }
                 }
+                // same candidate as for the previous scale: it cannot change the result
+                if (is > -9 && memcmp(Laux, Laux_prev, 16) == 0 && is_on_grid_aux[0] == is_on_grid_prev[0] && is_on_grid_aux[1] == is_on_grid_prev[1]) {
+                    continue;
+                }
+                memcpy(Laux_prev, Laux, 16);
+                is_on_grid_prev[0] = is_on_grid_aux[0]; is_on_grid_prev[1] = is_on_grid_aux[1];
                 float sumqx = 0, sumq2 = 0;
                 for (int i = 0; i < 16; ++i) {
                     float w = weight[i];
@@ -5565,7 +5733,7 @@ static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_R
                     int grid_index = kmap_q2xs[u];
                     if (grid_index < 0) {
                         const uint16_t * neighbours = kneighbors_q2xs - kmap_q2xs[u] - 1;
-                        grid_index = iq2_find_best_neighbour(neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, scale, L + 8*k);
+                        grid_index = iq2_find_best_neighbour_cached(&neighbour_cache[k], u, neighbours, kgrid_q2xs, xval + 8*k, waux + 8*k, scale, L + 8*k);
                     }
                 }
                 float sumqx = 0, sumq2 = 0;
@@ -6015,6 +6183,13 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                     }
                 }
             } break;
+        case GGML_TYPE_AI8H:
+            {
+                if (!ai8h_validate_data(data, nbytes)) {
+                    fprintf(stderr, "%s: invalid AI8H slab data (nbytes=%zu)\n", __func__, nbytes);
+                    return false;
+                }
+            } break;
         case GGML_TYPE_AIF25_V3:
         case GGML_TYPE_AIF25_V3_128:
             return ggml_aif25_v3_validate_data(type, data, nbytes);
@@ -6068,6 +6243,66 @@ static inline float ggml_exl3_mul1_decode(uint32_t code) {
 }
 
 // ---- AI+ host slab decoder (ggml-ai4-decode.h) ----
+size_t ggml_ai8h_slab_nbytes(int64_t K) {
+    return ai8h_slab_nbytes(K);
+}
+
+bool ggml_ai8h_quantize_slab(const float * x, int64_t K, void * dst_slab, size_t nbytes) {
+    const size_t sb = ai8h_slab_nbytes(K);
+    if (sb == 0 || nbytes != sb) {
+        return false;
+    }
+    return ai8h_quantize_slab_f32(x, K, dst_slab);
+}
+
+bool ggml_ai8h_dequantize_slab(const void * data, int64_t K, int64_t g, float * y) {
+    const size_t sb = ai8h_slab_nbytes(K);
+    if (sb == 0 || data == NULL || y == NULL || g < 0) {
+        return false;
+    }
+    if ((uint64_t) g > (SIZE_MAX - sb) / sb || (uint64_t) K > SIZE_MAX / (16 * sizeof(float))) {
+        return false;
+    }
+    const uint8_t * slab = (const uint8_t *) data + (size_t) g * sb;
+    if (!ai8h_validate_data(slab, sb)) {
+        return false;
+    }
+    return ai8h_dequantize_slab_f32(slab, K, y);
+}
+
+bool ggml_ai8h_dequantize_slab_rotated(const void * data, int64_t K, int64_t g, float * y_rot) {
+    const size_t sb = ai8h_slab_nbytes(K);
+    if (sb == 0 || data == NULL || y_rot == NULL || g < 0) {
+        return false;
+    }
+    if ((uint64_t) g > (SIZE_MAX - sb) / sb || (uint64_t) K > SIZE_MAX / (16 * sizeof(float))) {
+        return false;
+    }
+    const uint8_t * slab = (const uint8_t *) data + (size_t) g * sb;
+    if (!ai8h_validate_data(slab, sb)) {
+        return false;
+    }
+    return ai8h_dequantize_slab_rotated(slab, K, y_rot);
+}
+
+bool ggml_ai8h_vec_dot_slab_rot(const void * data, int64_t K, int64_t g, const float * x_rot, float * y16) {
+    const size_t sb = ai8h_slab_nbytes(K);
+    if (sb == 0 || data == NULL || x_rot == NULL || y16 == NULL || g < 0) {
+        return false;
+    }
+    const uint8_t * slab = (const uint8_t *) data + (size_t) g * sb;
+    return ai8h_vec_dot_slab_rot(K, slab, x_rot, y16);
+}
+
+bool ggml_ai8h_vec_dot_slab_f32(const void * data, int64_t K, int64_t g, const float * x, float * x_rot_scratch, float * y16) {
+    const size_t sb = ai8h_slab_nbytes(K);
+    if (sb == 0 || data == NULL || x == NULL || x_rot_scratch == NULL || y16 == NULL || g < 0) {
+        return false;
+    }
+    const uint8_t * slab = (const uint8_t *) data + (size_t) g * sb;
+    return ai8h_vec_dot_slab_f32(K, slab, x, x_rot_scratch, y16);
+}
+
 bool ggml_aif175_quantize_slab(const float * x, int64_t K, void * data, size_t nbytes) {
     return aif175_quantize_slab_impl(x, K, data, nbytes, malloc, free);
 }

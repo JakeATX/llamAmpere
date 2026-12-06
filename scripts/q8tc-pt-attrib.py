@@ -20,13 +20,20 @@ def arms(b, n=24, split=4):
 def load(d):
     R = collections.defaultdict(dict)   # (arm, ub) -> {(domain, pos): kld}
     for f in glob.glob(os.path.join(d, "*.csv")):
-        arm, ub, dom = os.path.basename(f)[:-4].rsplit(".", 2)
-        for r in csv.DictReader(open(f)):
-            R[(arm, ub)][(dom, int(r["pos"]))] = float(r["kld"])
+        parts = os.path.basename(f)[:-4].rsplit(".", 2)
+        if len(parts) != 3:
+            continue
+        arm, ub, dom = parts
+        with open(f) as fh:
+            rd = csv.DictReader(fh)
+            if not rd.fieldnames or "pos" not in rd.fieldnames or "kld" not in rd.fieldnames:
+                continue
+            for r in rd:
+                R[(arm, ub)][(dom, int(r["pos"]))] = float(r["kld"])
     return R
 
 def score(d, ref="m2"):
-    R = load(d); keep = []
+    R = load(d); keep = collections.defaultdict(list)
     for (arm, ub), v in sorted(R.items()):
         rv = R.get((ref, ub))
         if rv is None or arm == ref:
@@ -37,17 +44,19 @@ def score(d, ref="m2"):
         if n < 2:
             continue
         m = sum(dl)/n; se = math.sqrt(sum((x - m)**2 for x in dl)/(n - 1)/n)
+        changed = any(x != 0.0 for x in dl)
         top = sorted(ks, key=lambda k: -(v[k] - rv[k]))[:3]
-        print(f"ARM {arm} {ub} n={n} kld={sum(v[k] for k in ks)/n:.6f} d={m:+.6f} se={se:.6f} "
-              f"top=" + ",".join(f"{k[0]}@{k[1]}:{v[k]-rv[k]:+.4f}" for k in top))
-        if arm[0] in "go" and arm[1:2].isdigit() and m <= se:
-            keep.append(arm.replace("_", "-"))
-    if keep:
-        print("SUGGEST GGML_CUDA_Q8TC_M1=" + ",".join(keep) + "   (then gate the combined arm: E21 ub5 must stay <= base)")
+        print(f"ARM {arm} {ub} n={n} kld={sum(v[k] for k in ks)/n:.6f} d={m:+.6f} se={se:.6f}"
+              + (" (unchanged)" if not changed else "")
+              + f" top=" + ",".join(f"{k[0]}@{k[1]}:{v[k]-rv[k]:+.4f}" for k in top))
+        if arm[0] in "go" and arm[1:2].isdigit() and changed and m <= se:
+            keep[ub].append(arm.replace("_", "-"))
+    for ub, items in sorted(keep.items()):
+        print(f"SUGGEST ({ub}) GGML_CUDA_Q8TC_M1=" + ",".join(items) + "   (then gate the combined arm: E21 ub5 must stay <= base)")
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    if not a or a[0] not in ("arms", "score"):
+    if len(a) < 2 or a[0] not in ("arms", "score"):
         sys.exit(__doc__ if __doc__ else "usage: q8tc-pt-attrib.py arms BIN [N] [SPLIT] | score DIR [REF]")
     if a[0] == "arms":
         arms(a[1], *(int(x) for x in a[2:4]))

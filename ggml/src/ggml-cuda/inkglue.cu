@@ -6,6 +6,7 @@
 #include "inkcomb_mt.cuh"
 #include "inklg_vec.cuh"
 #include "loop-gate.cuh"
+#include "inklg-tc.cuh"
 
 // ---------------------------------------------------------------------------------------------------------------------
 // SITU: out = (b*tanh(g/b) * sigmoid(g)) * (lb*tanh(u/lb)), 9 nodes (SCALE TANH SCALE SIGMOID MUL SCALE TANH SCALE MUL).
@@ -418,6 +419,9 @@ static void ink_lg_launch(ggml_backend_cuda_context & ctx, const ink_lg_args & a
 bool ggml_cuda_ink_loop_gate_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * gates, int G) {
     if (G < 2 || G > INK_MULTI_MAX) {
         return false;
+    }
+    if (ggml_cuda_ink_lg_tc_try_multi(ctx, gates, G)) {
+        return true;
     }
     if (ggml_cuda_ink_loop_gate_vec(ctx, gates, G)) {
         return true;

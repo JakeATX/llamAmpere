@@ -11,6 +11,10 @@ add_library(${TARGET} STATIC
     server-task.h
     server-prompt-cache-disk.cpp
     server-prompt-cache-disk.h
+    server-prefix-borrow.cpp
+    server-prefix-borrow.h
+    server-prefix-radix.cpp
+    server-prefix-radix.h
     server-numerics-probe.cpp
     server-numerics-probe.h
     server-eval-cache.cpp
@@ -33,6 +37,8 @@ add_library(${TARGET} STATIC
     server-mcp.h
     server-schema.cpp
     server-schema.h
+    server-heat-gate.cpp
+    server-heat-gate.h
 )
 
 if (BUILD_SHARED_LIBS)
@@ -43,6 +49,7 @@ target_include_directories(${TARGET} PRIVATE ../mtmd)
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
 target_link_libraries(${TARGET} PRIVATE vendor::hash)
+target_link_libraries(${TARGET} PRIVATE ${CMAKE_DL_LIBS}) # --heat-gate loads NVML at run time (no NVML link dependency)
 
 # llama-server-impl: server logic, reusable by app
 

@@ -92,6 +92,13 @@ public:
     llama_kv_cache * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
 
+    // TREE1SEQ: hybrid GDN + plain full-attention tree verify and commit (N1/N2)
+    virtual const char * tree1seq_unsupported() const;
+    virtual bool         tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols);
+    virtual bool         tree1seq_armed(llama_seq_id seq) const;
+    virtual void         tree1seq_check_batch(const llama_batch & batch);
+    virtual bool         tree1seq_commit(llama_context * lctx, llama_seq_id seq, const int32_t * path_cols, int32_t n);
+
     // [#240] SJ-KVaRN exact checkpoint suffix of a PARTIAL_ONLY state (LLAMA_STATE_SEQ_FLAGS_SJ_EXACT)
     void state_write_sj_exact(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const;
     void state_read_sj_exact (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
@@ -130,6 +137,8 @@ public:
     bool next()  override;
     bool apply() override;
 
+    bool update_needs_reserve() const override;
+
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 
@@ -146,6 +155,8 @@ public:
     void b1_save() override;
     bool b1_seek(size_t i) override;
     std::vector<uint32_t> b1_ubatch_sizes() const override;
+
+    bool tree1seq_live(const llama_ubatch * ubatch) const override;
 
     //
     // llama_memory_hybrid_context

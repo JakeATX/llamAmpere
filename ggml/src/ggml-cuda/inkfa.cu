@@ -12,6 +12,7 @@
 
 #include "inkfa.cuh"
 #include "inkrel-bias.cuh"
+#include "inkrel-i8qk.cuh"
 
 #include <cstdlib>
 #include <cstring>
@@ -36,6 +37,7 @@ struct inkfa_params {
     char * O; int64_t nbo1, nbo2;           // f32 dst [D, H, T]
     const int32_t * tiles;                  // [n_rb][NT] live key tiles of each row block
     const int32_t * n_tiles;                // [n_rb]
+    ink_i8_k kq;                            // [I8X] int8 K (I8 kernels only)
     int NT, T, H, g, n_kv;
     float scale;
 };
@@ -119,6 +121,35 @@ static __device__ __forceinline__ void fa_load_tile(half * Ks, half * Vs, const 
     }
 }
 
+// [I8X] V rows only (K comes int8 from ink_i8_load_k)
+template <int NT>
+static __device__ __forceinline__ void fa_load_v(half * Vs, const char * Vh, const int64_t nbv1, const int k0, const int n_kv,
+        const int tid) {
+#pragma unroll
+    for (int it = 0; it < FA_BN*(FA_D/8)/NT; ++it) {
+        const int c   = it*NT + tid;
+        const int row = c / (FA_D/8);
+        const int col = (c % (FA_D/8))*8;
+        const int key = k0 + row;
+        const bool ok = key < n_kv;
+        const int kr  = ok ? key : 0;
+        fa_cp16(Vs + row*FA_LD + col, Vh + (int64_t) kr*nbv1 + col*sizeof(half), ok);
+    }
+}
+
+// [I8X] one tile: f16 K + V, or int8 K (+ scales) + f16 V
+template <int NT, bool I8>
+static __device__ __forceinline__ void fa_load(half * Ks, half * Vs, const char * Kh, const char * Vh, const int64_t nbk1,
+        const int64_t nbv1, const int k0, const int n_kv, const int tid, const ink_i8_k & kq, const int kvh) {
+    if constexpr (I8) {
+        ink_i8_load_k<NT, FA_BN>(reinterpret_cast<char *>(Ks), kq, kvh, k0, tid);
+        fa_load_v<NT>(Vs, Vh, nbv1, k0, n_kv, tid);
+    } else {
+        GGML_UNUSED_VARS(kq, kvh);
+        fa_load_tile<NT>(Ks, Vs, Kh, Vh, nbk1, nbv1, k0, n_kv, tid);
+    }
+}
+
 // live[rb][tile] = some row of the BM-row block rb sees some key of the tile (a non -inf base mask cell)
 template <int BM>
 static __global__ void inkfa_tile_flags(const half * __restrict__ M, const int64_t m_t, const int T, const int n_kv, const int NT,
@@ -159,7 +190,7 @@ static __global__ void inkfa_tile_lists(const uint8_t * __restrict__ live, const
     }
 }
 
-template <int NW>
+template <int NW, bool I8>
 static __global__ void __launch_bounds__(NW*WARP_SIZE, 1) inkfa_prefill(const inkfa_params p) {
 #ifdef AMPERE_MMA_AVAILABLE
     constexpr int NT = NW*WARP_SIZE;
@@ -184,9 +215,15 @@ static __global__ void __launch_bounds__(NW*WARP_SIZE, 1) inkfa_prefill(const in
     const int  ta  = va_ ? ia : p.T - 1; // clamped rows: loads stay in bounds, results are never written
     const int  tb  = vb_ ? ib : p.T - 1;
 
-    // Q fragments, pre-scaled, f16
+    // Q fragments, pre-scaled, f16 ([I8X] or int8 with per-row scales)
     uint32_t qf[FA_D/16][4];
-    {
+    uint32_t qi[INK_I8_D/32][4];
+    float qsa = 0.0f, qsb = 0.0f;
+    if constexpr (I8) {
+        const float * qa = va_ ? (const float *) (p.Q + (int64_t) ta*p.nbq1 + (int64_t) h*p.nbq2) : nullptr;
+        const float * qb = vb_ ? (const float *) (p.Q + (int64_t) tb*p.nbq1 + (int64_t) h*p.nbq2) : nullptr;
+        ink_i8_load_q(qa, qb, tq, p.scale, qi, qsa, qsb);
+    } else {
         const float * qa = (const float *) (p.Q + (int64_t) ta*p.nbq1 + (int64_t) h*p.nbq2);
         const float * qb = (const float *) (p.Q + (int64_t) tb*p.nbq1 + (int64_t) h*p.nbq2);
 #pragma unroll
@@ -218,7 +255,7 @@ static __global__ void __launch_bounds__(NW*WARP_SIZE, 1) inkfa_prefill(const in
     const int cnt = p.n_tiles[rb];
 
     if (cnt > 0) {
-        fa_load_tile<NT>(Ks, Vs, Kh, Vh, p.nbk1, p.nbv1, tl[0]*FA_BN, p.n_kv, tid);
+        fa_load<NT, I8>(Ks, Vs, Kh, Vh, p.nbk1, p.nbv1, tl[0]*FA_BN, p.n_kv, tid, p.kq, kvh);
     }
     fa_commit();
 
@@ -226,8 +263,8 @@ static __global__ void __launch_bounds__(NW*WARP_SIZE, 1) inkfa_prefill(const in
         const int buf = it & 1;
         const int k0  = tl[it]*FA_BN;
         if (it + 1 < cnt) {
-            fa_load_tile<NT>(Ks + (buf ^ 1)*FA_BN*FA_LD, Vs + (buf ^ 1)*FA_BN*FA_LD, Kh, Vh, p.nbk1, p.nbv1,
-                tl[it + 1]*FA_BN, p.n_kv, tid);
+            fa_load<NT, I8>(Ks + (buf ^ 1)*FA_BN*FA_LD, Vs + (buf ^ 1)*FA_BN*FA_LD, Kh, Vh, p.nbk1, p.nbv1,
+                tl[it + 1]*FA_BN, p.n_kv, tid, p.kq, kvh);
         }
         fa_commit();
 
@@ -265,6 +302,10 @@ static __global__ void __launch_bounds__(NW*WARP_SIZE, 1) inkfa_prefill(const in
 #pragma unroll
             for (int j = 0; j < FA_BN/8; ++j) {
                 s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
+                if constexpr (I8) {
+                    ink_i8_qk(s[j], reinterpret_cast<const char *>(K), FA_BN, j, gr, tq, qi, qsa, qsb);
+                    continue;
+                }
                 const half * kr = K + (8*j + (lane & 7))*FA_LD + (lane >> 3)*8; // two k-steps per ldmatrix
 #pragma unroll
                 for (int kk = 0; kk < FA_D/16; kk += 2) {
@@ -457,7 +498,7 @@ static bool inkfa_check(const int cc, const size_t smpbo, const ggml_tensor * ds
     return true;
 }
 
-template <int NW>
+template <int NW, bool I8>
 static void inkfa_launch(ggml_backend_cuda_context & ctx, inkfa_params & p, const ggml_tensor * mask) {
     constexpr int BM = 16*NW;
     cudaStream_t stream = ctx.stream();
@@ -473,10 +514,10 @@ static void inkfa_launch(ggml_backend_cuda_context & ctx, inkfa_params & p, cons
 
     static bool smem_set[GGML_CUDA_MAX_DEVICES] = {false};
     if (!smem_set[ctx.device]) {
-        CUDA_CHECK(cudaFuncSetAttribute(inkfa_prefill<NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) FA_SMEM));
+        CUDA_CHECK(cudaFuncSetAttribute(inkfa_prefill<NW, I8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) FA_SMEM));
         smem_set[ctx.device] = true;
     }
-    inkfa_prefill<NW><<<dim3(p.H, n_rb), NW*WARP_SIZE, FA_SMEM, stream>>>(p);
+    inkfa_prefill<NW, I8><<<dim3(p.H, n_rb), NW*WARP_SIZE, FA_SMEM, stream>>>(p);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -527,10 +568,24 @@ bool ggml_cuda_inkfa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     static const int nw_env = [] { const char * e = getenv("GGML_CUDA_INKFA_NW"); return e ? atoi(e) : 0; }();
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     const bool wide = nw_env ? nw_env == 8 : (int64_t) ((p.T + 127)/128)*p.H >= nsm;
+    // [I8X] GGML_CUDA_FA_I8QK_F16=1: int8 Q.K (inkrel-i8qk.cuh), K quantized once per node
+    const bool i8 = ink_i8qk_on();
+    ggml_cuda_pool_alloc<int8_t> kq(ctx.pool());
+    ggml_cuda_pool_alloc<float>  ks(ctx.pool());
+    p.kq = {nullptr, nullptr, 0};
+    if (i8) {
+        p.kq = ink_i8_prepare(ctx, p.K, p.nbk1, p.nbk2, p.n_kv, (int) K->ne[2], kq, ks);
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            GGML_LOG_WARN("[I8X] ENGAGED route=INKFA (INKREL sliding-window prefill, inkfa.cu): int8 Q.K, T %d, n_kv %d, %d KV heads\n",
+                p.T, p.n_kv, (int) K->ne[2]);
+        }
+    }
     if (wide) {
-        inkfa_launch<8>(ctx, p, mask);
+        if (i8) { inkfa_launch<8, true>(ctx, p, mask); } else { inkfa_launch<8, false>(ctx, p, mask); }
     } else {
-        inkfa_launch<4>(ctx, p, mask);
+        if (i8) { inkfa_launch<4, true>(ctx, p, mask); } else { inkfa_launch<4, false>(ctx, p, mask); }
     }
     return true;
 }

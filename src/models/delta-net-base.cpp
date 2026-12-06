@@ -1,7 +1,10 @@
 #include "models.h"
 
+#include "ggml-tree1seq.h"
 #include "llama-impl.h"
 #include "llama-memory-recurrent.h"
+
+#include <atomic>
 
 // utility to get one slice from the third dimension
 // input dim:  [x, y, c, b]
@@ -545,6 +548,19 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     ggml_tensor * conv_input = ggml_concat(ctx0, conv_states, qkv_mixed, 0);
     cb(conv_input, "conv_input", il);
 
+    // TREE1SEQ N2: stage [d_conv - 1 + n_t, conv_channels] for llama_tree1seq_commit()
+    // without touching committed r_l[il].
+    if (inp->tree_parent != nullptr) {
+        GGML_ASSERT(n_seqs == 1);
+        ggml_tensor * r_tree = mctx_cur->get_r_tree_l(il);
+        GGML_ASSERT(r_tree != nullptr);
+        GGML_ASSERT(r_tree->ne[0] >= conv_input->ne[0] && r_tree->ne[1] == conv_channels);
+        ggml_tensor * r_src = ggml_reshape_2d(ctx0, conv_input, conv_input->ne[0], conv_channels);
+        ggml_tensor * r_dst = ggml_view_2d(ctx0, r_tree, conv_input->ne[0], conv_channels, r_tree->nb[1], 0);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, r_src, r_dst));
+        return conv_input;
+    }
+
     const int64_t row_count = (conv_kernel_size - 1) * conv_channels;
 
     const size_t row_size  = ggml_row_size(conv_states_all->type, row_count);
@@ -664,6 +680,100 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const int64_t n_seqs       = s->ne[3];
     const int64_t n_seq_tokens = q->ne[2];
 
+    // TREE1SEQ N1: parent-indexed GDN tree recurrence. Leaves committed s_l/ingr_l/s_ckpt_l untouched
+    // and stages per-column compact ingredients (plus S_base when needed) for llama_tree1seq_commit().
+    if (inp->tree_parent != nullptr) {
+        const int64_t n_cols = inp->tree_parent->ne[0];
+        GGML_ASSERT(n_seqs == 1 && n_seq_tokens >= n_cols);
+
+        ggml_tensor * base_state = s;
+        ggml_tensor * ingr_all   = mctx_cur->get_ingr_l(il);
+        if (ingr_all != nullptr) {
+            const uint32_t r     = mctx_cur->get_replay_len();
+            const uint32_t S     = mctx_cur->get_ckpt_span();
+            const bool     stale = mctx_cur->get_s_stale();
+            if (r > 0 || stale) {
+                GGML_ASSERT(r <= S);
+                const uint32_t m = S - r;
+                ggml_tensor * ckpt_all = mctx_cur->get_s_ckpt_l(il);
+                GGML_ASSERT(ckpt_all != nullptr);
+                ggml_tensor * s_ckpt = build_rs(inp, ckpt_all, hparams.n_embd_s(il), n_seqs);
+                s_ckpt = ggml_reshape_4d(ctx0, s_ckpt, S_v, S_v, H_v, n_seqs);
+                if (m == 0) {
+                    base_state = s_ckpt;
+                } else {
+                    const uint32_t K_ring       = cparams.n_rs_seq;
+                    const size_t   ingr_es      = ggml_element_size(ingr_all);
+                    const size_t   ingr_r_row   = (size_t) hparams.n_embd_s_ingredient(il);
+                    const int32_t  ingr_r_mode  = (int64_t) ingr_r_row == 4 * S_v * H_v ? 1 : llama_gdn_ingr_emit_mode();
+                    const int64_t  ingr_r_w     = ggml_gated_delta_net_ingr_width(S_v, g->ne[0], ingr_r_mode);
+                    const int64_t  ingr_r_off_b = ingr_r_mode == 1 ? 3 * S_v : 2 * S_v + g->ne[0];
+                    const bool     kda          = (g->ne[0] == S_v);
+                    ggml_tensor * ring = build_rs(inp, ingr_all, (int32_t) (ingr_r_row * K_ring), n_seqs);
+                    auto comp = [&](int64_t ne0, int64_t off) {
+                        return ggml_cont(ctx0, ggml_view_4d(ctx0, ring, ne0, H_v, m, n_seqs,
+                            ingr_r_w * ingr_es, ingr_r_row * ingr_es, ring->nb[1], (size_t) off * ingr_es));
+                    };
+                    ggml_tensor * k_b = comp(S_v, 0);
+                    ggml_tensor * v_b = comp(S_v, S_v);
+                    ggml_tensor * g_b = comp(kda ? S_v : 1, 2 * S_v);
+                    ggml_tensor * b_b = comp(1, ingr_r_off_b);
+                    ggml_tensor * out_r = ggml_gated_delta_net(ctx0, k_b, k_b, v_b, g_b, b_b, s_ckpt, /*K=*/1, /*emit_mode=*/0);
+                    const int64_t attn_r = S_v * H_v * m * n_seqs;
+                    base_state = ggml_view_4d(ctx0, out_r, S_v, S_v, H_v, n_seqs,
+                        ggml_row_size(out_r->type, S_v),
+                        ggml_row_size(out_r->type, S_v * S_v),
+                        ggml_row_size(out_r->type, S_v * S_v * H_v),
+                        attn_r * ggml_element_size(out_r));
+                }
+            }
+        }
+
+        ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, base_state, n_cols, /*emit_mode=*/2);
+        ggml_gated_delta_net_set_tree_parent(gdn_out, inp->tree_parent);
+        res->add_fused_node({LLM_FUSED_OP_GDN_CH, gdn_out, il});
+
+        const int64_t attn_score_elems = S_v * H_v * n_seq_tokens * n_seqs;
+        ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
+            S_v, H_v, n_seq_tokens, n_seqs,
+            ggml_row_size(gdn_out->type, S_v),
+            ggml_row_size(gdn_out->type, S_v * H_v),
+            ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
+            0);
+        cb(output, "attn_output", il);
+
+        ggml_tensor * ingr_tree = mctx_cur->get_ingr_tree_l(il);
+        GGML_ASSERT(ingr_tree != nullptr && ingr_tree->ne[1] >= n_cols);
+        const int64_t ingr_w   = ggml_gated_delta_net_ingr_width(S_v, g->ne[0], /*emit_mode=*/2);
+        const int64_t ingr_row = ingr_w * H_v;
+        GGML_ASSERT(ingr_tree->ne[0] == ingr_row);
+
+        ggml_tensor * ingr_src = ggml_view_2d(ctx0, gdn_out,
+            ingr_row, n_cols,
+            ggml_row_size(gdn_out->type, ingr_row),
+            attn_score_elems * ggml_element_size(gdn_out));
+        ggml_tensor * ingr_dst = ggml_view_2d(ctx0, ingr_tree,
+            ingr_row, n_cols,
+            ingr_tree->nb[1], 0);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ingr_src, ingr_dst));
+
+        if (inp->tree1seq_need_s) {
+            ggml_tensor * s_base_dst = mctx_cur->get_s_tree_base_l(il);
+            GGML_ASSERT(s_base_dst != nullptr);
+            ggml_tensor * s_base_src = nullptr;
+            if (n_seq_tokens > n_cols) {
+                const int64_t ingr_region = ggml_gated_delta_net_ingr_region(S_v, g->ne[0], H_v, n_seqs, n_cols, /*emit_mode=*/2);
+                s_base_src = ggml_view_1d(ctx0, gdn_out, hparams.n_embd_s(il),
+                    (attn_score_elems + ingr_region + S_v * S_v * H_v * n_seqs) * ggml_element_size(gdn_out));
+            } else {
+                s_base_src = ggml_reshape_1d(ctx0, base_state, hparams.n_embd_s(il));
+            }
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, s_base_src, ggml_reshape_1d(ctx0, s_base_dst, hparams.n_embd_s(il))));
+        }
+
+        return output;
+    }
+
     const bool keep = cparams.n_rs_seq > 0;
 
     if (!keep) {
@@ -698,6 +808,51 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     if (!gdn_replay) {
         const int64_t D = S_v * S_v * H_v;
         const int64_t K = cparams.n_rs_seq + 1;
+
+        if (inp->fast_verify && inp->fast_s_wr != nullptr && n_seqs == 1 && S_v == 128 &&
+                g->ne[0] == 1 && n_seq_tokens >= 2 &&
+                n_seq_tokens <= std::min<int64_t>((int64_t) cparams.n_rs_seq + 1, 8)) {
+            ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, n_seq_tokens, /*emit_mode=*/2);
+            res->add_fused_node({LLM_FUSED_OP_GDN_CH, gdn_out, il});
+
+            const int64_t attn_score_elems = S_v * H_v * n_seq_tokens * n_seqs;
+            ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
+                S_v, H_v, n_seq_tokens, n_seqs,
+                ggml_row_size(gdn_out->type, S_v),
+                ggml_row_size(gdn_out->type, S_v * H_v),
+                ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
+                0);
+            cb(output, "attn_output", il);
+
+            const int64_t ingr_w      = ggml_gated_delta_net_ingr_width(S_v, 1, /*emit_mode=*/2);
+            const int64_t ingr_row    = ingr_w * H_v;
+            const int64_t ingr_region = ggml_gated_delta_net_ingr_region(S_v, 1, H_v, n_seqs, n_seq_tokens, /*emit_mode=*/2);
+            const size_t  es          = ggml_element_size(gdn_out);
+            const size_t  row_size    = ggml_row_size(ssm_states_all->type, hparams.n_embd_s(il));
+            GGML_ASSERT(ingr_row * n_seq_tokens <= D);
+
+            ggml_tensor * fin_src = ggml_view_2d(ctx0, gdn_out, D, n_seqs,
+                ggml_row_size(gdn_out->type, D),
+                (size_t) (attn_score_elems + ingr_region) * es);
+            // Restrict SET_ROWS target strictly to ping-pong planes [0, 2 * mem_size) so
+            // plane 2+ ingredients (ingr_dst) occupy a physically disjoint byte range.
+            GGML_ASSERT(ssm_states_all->ne[1] >= 3 * (int64_t) mem_size);
+            ggml_tensor * all2d = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(il),
+                2 * (int64_t) mem_size, ssm_states_all->nb[1], 0);
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, all2d, fin_src, inp->fast_s_wr));
+
+            ggml_tensor * ingr_src = ggml_view_2d(ctx0, gdn_out,
+                ingr_row, n_seq_tokens,
+                ggml_row_size(gdn_out->type, ingr_row),
+                (size_t) attn_score_elems * es);
+            ggml_tensor * ingr_dst = ggml_view_2d(ctx0, ssm_states_all,
+                ingr_row, n_seq_tokens,
+                (size_t) ingr_row * sizeof(float),
+                (2 * (size_t) mem_size + kv_head) * row_size);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, ingr_src, ingr_dst));
+
+            return output;
+        }
 
         // state s is 4D [S_v, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
         ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K, /*emit_mode=*/0);
@@ -879,8 +1034,19 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         // round (n < K) re-bases the checkpoint to the start of the ubatch like n == K does: the op
         // emits the state after the prefix as the checkpoint block and the ring keeps only the n new
         // slots (replay_span_new returns n).
+        // [FOLDAHEAD] W-CINF-2B F1: a prefix-free round ([FOLDAHEAD], every lane's mask all zero) keeps the folded
+        // form. The op skips masked slots (w == 0: the state stays bit-exact), so the all-zero prefix costs only the
+        // mask reads (plus the ring gather the baseline form has too), while the node keeps its prefix count K: the default-on [GDNDIRECT] direct stores and the
+        // [#87] single-consumer state read still plan it, and n <= K still takes the checkpoint block from the op.
+        // Dropping the prefix here cost those two paths on every GDN layer. Only the separate-replay form
+        // (LLAMA_GDN_REPLAY_FOLD=0) still skips its masked replay call below.
         replay_fold = fold_env && n <= 2 * K;
-        if (!replay_fold) {
+        if (inp->replay_noprefix && !replay_fold) {
+            // [FOLDAHEAD] every lane's mask is all zero (the accepted prefix was folded into the checkpoint ahead of
+            // this round, or nothing is pending): the masked replay would return `s` bit-exact, so it is skipped and
+            // `s` (state row or checkpoint row, as s_copy_pair picked it) is the base. n == K: it is also the new
+            // checkpoint (ckpt_new = base_state below); n > K: the op emits the checkpoint block as before.
+        } else if (!replay_fold) {
             ggml_tensor * w      = inp->replay_w;
             // [TAG_GDN_REPLAY_LANES] a 2-D w ([K, n_seqs]) gives each lane its own mask through the mul's broadcast
             ggml_tensor * w_slot = ggml_view_4d(ctx0, w, 1, 1, K, w->ne[1], w->nb[0], w->nb[0], w->nb[0] * K, 0);
@@ -990,14 +1156,76 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, ingr_src, ingr_dst));
     }
 
+    // [CPYNODE] LLAMA_GDN_STATE_DST=1 (default off): the op stores the final state (and its own checkpoint block) in the
+    // cache rows itself (ggml_gated_delta_net_set_state_dst, CPU and CUDA), so the graph has no copy nodes for them;
+    // an F32 state cache only (the copy nodes convert otherwise)
+    static const bool state_dst_on = [] {
+        const char * e = getenv("LLAMA_GDN_STATE_DST");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    // writes through src[8]/src[9] are invisible to dependency analysis: turn off under concurrent streams or pipelining
+    static const bool cuda_graph_opt_on = [] {
+        const char * e = getenv("GGML_CUDA_GRAPH_OPT");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    const char * reorder_reason = cuda_graph_opt_on ? "concurrent CUDA streams (GGML_CUDA_GRAPH_OPT)" :
+        cparams.pipeline_parallel ? "pipeline parallelism (pipeline_parallel)" : nullptr;
+    const bool real_build = !model.no_alloc() && !is_reserve && gdn_state_dst != nullptr;
+    if (state_dst_on && reorder_reason != nullptr && real_build && !gdn_state_dst->guard_logged.exchange(true)) {
+        LLAMA_LOG_WARN("%s: [GDNSTATEDST] disabled: %s may reorder invisible src[8]/src[9] state writes, falling back to explicit state copy nodes\n",
+                __func__, reorder_reason);
+    }
+    // the op must run where the cache rows live: a state dst on a host buffer (--no-kv-offload, or a layer left on the
+    // CPU by partial offload) would make the scheduler hand a GPU op a copy of the rows, and the store would be lost
+    // (and not split across cards: -sm tensor hands each card a slice of the rows, the op's srcs 8/9 are not split)
+    const bool cache_on_gpu = cparams.offload_kqv && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+        ssm_states_all->buffer != nullptr && !ggml_backend_buffer_is_host(ssm_states_all->buffer) &&
+        ckpt_all->buffer != nullptr && !ggml_backend_buffer_is_host(ckpt_all->buffer);
+    const bool state_dst = state_dst_on && reorder_reason == nullptr && cache_on_gpu &&
+        ssm_states_all->type == GGML_TYPE_F32 && ckpt_all->type == GGML_TYPE_F32 &&
+        ggml_row_size(ssm_states_all->type, hparams.n_embd_s(il)) == ssm_states_all->nb[1] &&
+        ssm_states_all->nb[1] == ckpt_all->nb[1] && hparams.n_embd_s(il) == S_v * S_v * H_v;
+
     // the trailing final-state block -> s_l (single row, no widening).
-    ggml_tensor * final_state = ggml_view_2d(ctx0, gdn_out, S_v * H_v, S_v * n_seqs,
-        ggml_row_size(gdn_out->type, S_v * H_v),
-        (attn_score_elems + ingr_elems_total) * ggml_element_size(gdn_out));
     ggml_tensor * final_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(il), n_seqs,
         ssm_states_all->nb[1], (size_t) kv_head * state_row_bytes);
-    ggml_build_forward_expand(gf,
-        ggml_cpy(ctx0, ggml_reshape_2d(ctx0, final_state, hparams.n_embd_s(il), n_seqs), final_dst));
+    if (state_dst) {
+        ggml_tensor * ckpt_dst = ckpt_from_op ? ggml_view_2d(ctx0, ckpt_all, hparams.n_embd_s(il), n_seqs,
+            ckpt_all->nb[1], (size_t) kv_head * state_row_bytes) : nullptr;
+        // gdn_out can already be in gf here (the ingredient-ring copy above reads a view of it). Expanding it again after
+        // src[8]/src[9] are set would visit the two new dst views through the compute-flag path and append them after
+        // gdn_out, tripping ggml_build_forward_impl's "last node == tensor" assert (seen in the --fit reserve build).
+        // Expand the dst views first so the later expand of gdn_out adds nothing, or adds gdn_out itself last.
+        ggml_build_forward_expand(gf, final_dst);
+        if (ckpt_dst != nullptr) {
+            ggml_build_forward_expand(gf, ckpt_dst);
+        }
+        ggml_gated_delta_net_set_state_dst(gdn_out, final_dst, ckpt_dst);
+        // log once per real context (never for no_alloc fit or reserve/sizing builds) and count engaged builds
+        if (real_build) {
+            if (!gdn_state_dst->logged.exchange(true)) {
+                LLAMA_LOG_INFO("%s: [GDNSTATEDST] engaged: the gdn op stores the final state%s in the cache rows (LLAMA_GDN_STATE_DST=1), layer %d, n_seqs %d\n",
+                        __func__, ckpt_dst ? " and its checkpoint" : "", il, (int) n_seqs);
+            }
+            if (!gdn_state_dst_counted) {
+                gdn_state_dst_counted = true;
+                gdn_state_dst->builds.fetch_add(1, std::memory_order_relaxed);
+                gdn_state_dst->builds_since_reset.fetch_add(1, std::memory_order_relaxed);
+            }
+            gdn_state_dst->nodes.fetch_add(1, std::memory_order_relaxed);
+        }
+        // the gdn writes the cache rows: keep it in the graph even though no node reads those blocks
+        ggml_build_forward_expand(gf, gdn_out);
+        if (ckpt_from_op) {
+            return output;
+        }
+    } else {
+        ggml_tensor * final_state = ggml_view_2d(ctx0, gdn_out, S_v * H_v, S_v * n_seqs,
+            ggml_row_size(gdn_out->type, S_v * H_v),
+            (attn_score_elems + ingr_elems_total) * ggml_element_size(gdn_out));
+        ggml_build_forward_expand(gf,
+            ggml_cpy(ctx0, ggml_reshape_2d(ctx0, final_state, hparams.n_embd_s(il), n_seqs), final_dst));
+    }
 
     // the checkpoint for the NEXT decode's replay base.
     //

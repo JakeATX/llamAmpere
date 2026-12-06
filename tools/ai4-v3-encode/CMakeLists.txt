@@ -30,6 +30,12 @@ target_link_libraries(ai4-v3-encode PRIVATE ggml-base)
 if (GGML_CUDA)
     target_link_libraries(ai4-v3-encode PRIVATE CUDA::cudart CUDA::cublas)
     target_compile_definitions(ai4-v3-encode PRIVATE GGML_USE_CUDA)
+    # CMAKE_CUDA_ARCHITECTURES is set in ggml-cuda's directory scope only; without an explicit value this target has
+    # an empty CUDA_ARCHITECTURES when the build does not pass one on the command line (Windows CI configure error)
+    get_target_property(AI4_V3_ENC_ARCHS ggml-cuda CUDA_ARCHITECTURES)
+    if (AI4_V3_ENC_ARCHS)
+        set_target_properties(ai4-v3-encode PROPERTIES CUDA_ARCHITECTURES "${AI4_V3_ENC_ARCHS}")
+    endif()
     set_target_properties(ai4-v3-encode PROPERTIES
         CUDA_SEPARABLE_COMPILATION OFF
         CUDA_STANDARD 17

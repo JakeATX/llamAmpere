@@ -48,6 +48,7 @@ private:
     std::vector<double> heat;                         // [n_layer*n_expert]
     std::vector<uint8_t> locked;                      // [n_layer*n_expert]
     std::vector<std::vector<ggml_tensor *>> tensors;  // [n_layer], empty = not tracked
+    std::vector<int32_t> phys;                        // [n_layer], canonical physical layer for shared tensors
     size_t locked_bytes = 0;
     size_t n_lock_calls = 0;
     size_t n_rerank = 0;

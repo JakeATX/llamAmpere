@@ -28,6 +28,8 @@ public:
 
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
+    // true if host tensor w belongs to this cache regardless of suspend state
+    bool owns(const ggml_tensor * w) const;
 
     // the experts of layer il computed on the CPU: I32 [1, n_expert] in host memory, e for these experts, -1 for the others
     // nullptr if no misses of layer il are computed on the CPU for ubatches of n_tokens tokens
@@ -39,7 +41,10 @@ public:
     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
+    // fork (GS12 cached-gap row): the count copy_experts would return, read only (no copy, no stats)
+    int64_t peek_experts(ggml_backend_t backend, const ggml_tensor * w, int64_t e, int64_t last);
 
+    size_t allocated_bytes() const;
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     // fork (INKSTREAM): free the device banks for a prompt that streams its experts (returns the bytes freed); the slot
@@ -71,6 +76,22 @@ public:
     // uploads them). false: not possible here (several devices, CPU share, trace), nothing changed. size(): bank bytes.
     bool   resize(size_t size);
     size_t size() const;
+
+    // fork (ING-S1, LLAMA_MOE_KVTAIL=1, off by default; llama-moe-kvtail.h): expert slots on the unwritten KV tail.
+    // kvtail_arm(): after a grown refill (banks resumed), the slots above what a cache of floor_bytes would have become
+    // tail slots; false with the flag unset or where it cannot work (several devices, plain banks, LLAMA_INK_PLOAN,
+    // ONEGRAPH, trace). kvtail_drop(): retire tail slots and unmap their pages until `bytes` are free (the device is
+    // synchronized first; the experts read as misses afterwards); returns the bytes freed, 0 when not armed or
+    // suspended. kvtail_grow(): map retired slots again within `bytes`, empty; returns the bytes mapped.
+    // The banks, views and graphs stay. resize() ends it. size() counts the live slots only.
+    bool   kvtail_arm(size_t floor_bytes);
+    // fork (ING-S1c item 1, LLAMA_MOE_KVTAIL_HEADROOM=1): on a suspended cache just resized past what fits, keep live only
+    // the slots of live_bytes (the rest retired, mapped later by kvtail_grow); false: not here, nothing changed
+    bool   kvtail_prearm(size_t floor_bytes, size_t live_bytes);
+    size_t kvtail_drop(size_t bytes);
+    size_t kvtail_grow(size_t bytes);
+    size_t kvtail_droppable() const; // bytes kvtail_drop() can still free
+    size_t kvtail_retired() const;   // bytes kvtail_grow() could map
 
     // fork (SURGE-PROMPT): whether the scheduler offloads large ops on host weights (cparams.op_offload). Only read by the
     // few-row CPU tier (LLAMA_MOE_CACHE_FEWROW_CPU): with it off, the CPU part of a prompt chunk stays on the CPU.

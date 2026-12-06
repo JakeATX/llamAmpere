@@ -264,11 +264,15 @@ llama_model_mistral_large4::graph::graph(const llm_graph_params & params) :
                     cb(indexer_k, "indexer_k", il);
                 }
 
-                // perform Hadamard transform on indexer q and k
-                indexer_q = ggml_mul_mat(ctx0, inp_attn_dsa->self_k_rot_lid[il], indexer_q);
-                cb(indexer_q, "indexer_q", il);
-                indexer_k = ggml_mul_mat(ctx0, inp_attn_dsa->self_k_rot_lid[il], indexer_k);
-                cb(indexer_k, "indexer_k", il);
+                // perform Hadamard transform on indexer q and k; absent when the rotation is locked out
+                // (LLAMA_ATTN_ROT_DISABLE=1, llama_model_set_attn_rot(false)): q.k is invariant to the orthogonal
+                // transform, and the cached keys were written unrotated by the same context (as glm-dsa)
+                if (inp_attn_dsa->self_k_rot_lid[il]) {
+                    indexer_q = ggml_mul_mat(ctx0, inp_attn_dsa->self_k_rot_lid[il], indexer_q);
+                    cb(indexer_q, "indexer_q", il);
+                    indexer_k = ggml_mul_mat(ctx0, inp_attn_dsa->self_k_rot_lid[il], indexer_k);
+                    cb(indexer_k, "indexer_k", il);
+                }
 
                 // store indexer keys to KV cache
                 const auto * mctx_lid = inp_attn_dsa->mctx->get_lid();

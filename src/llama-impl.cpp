@@ -252,9 +252,8 @@ void llama_thread_off_caller_cpu(std::thread & t) {
         }
     }
     const int rc = pthread_setaffinity_np(t.native_handle(), sizeof(want), &want);
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
+    static std::atomic<int> logged{-1};
+    if (llama_log_once(logged)) {
         LLAMA_LOG_INFO("%s: [PFGAP] helper threads moved off the caller's pinned CPU (rc=%d)\n", __func__, rc);
     }
 #else

@@ -92,6 +92,90 @@ static int exercise(const std::string & dir, const std::string & mode) {
         assert(!llama_lsa_check_cache(0, 0, GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16).empty());
         return 0;
     }
+    if (mode == "batch_alone") {
+        setenv("LLAMA_LSA_MULTI", "0", 1); // the batched chain is a mode of LLAMA_LSA_MULTI: alone it stays off
+        setenv("LLAMA_LSA_MULTI_BATCH", "1", 1);
+        assert(!llama_lsa_cfg().multi && !llama_lsa_cfg().multi_batch);
+        return 0;
+    }
+    if (mode == "batch") {
+        // LLAMA_LSA_MULTI_BATCH=1: the index keys of every stream's rows as one node, each stream writing its columns
+        // to its own index cache, against one node per stream (the graph shapes llama-graph.cpp builds, CPU backend)
+        setenv("LLAMA_LSA_MULTI_BATCH", "1", 1);
+        assert(llama_lsa_cfg().multi && llama_lsa_cfg().multi_batch);
+        const int64_t d_kv = 8, d_idx = 4, ns = 3, Ts = 5, n_cell = 16;
+        auto * c = ggml_init({ 16u*1024*1024, nullptr, false });
+        assert(c);
+        auto * wk = ggml_new_tensor_2d(c, GGML_TYPE_F32, d_kv, d_idx);
+        auto * ka = ggml_new_tensor_2d(c, GGML_TYPE_F32, d_kv, ns*Ts);
+        for (int64_t i = 0; i < d_kv*d_idx; ++i) { ((float *) wk->data)[i] = 0.25f*(float) ((i*7 + 3) % 11) - 1.0f; }
+        for (int64_t i = 0; i < d_kv*ns*Ts; ++i) { ((float *) ka->data)[i] = 0.5f*(float) ((i*5 + 1) % 13) - 2.5f; }
+        auto * rows = ggml_new_tensor_1d(c, GGML_TYPE_I64, Ts);
+        for (int64_t i = 0; i < Ts; ++i) { ((int64_t *) rows->data)[i] = 3 + 2*i; }
+        auto * gf = ggml_new_graph(c);
+        ggml_tensor * all = ggml_rms_norm(c, ggml_mul_mat(c, wk, ka), 1e-12f); // [d_idx, ns*Ts]
+        std::vector<ggml_tensor *> cb, cs;
+        for (int64_t s = 0; s < ns; ++s) {
+            auto * tb = ggml_new_tensor_2d(c, GGML_TYPE_F32, d_idx, n_cell);
+            auto * ts = ggml_new_tensor_2d(c, GGML_TYPE_F32, d_idx, n_cell);
+            memset(tb->data, 0, ggml_nbytes(tb));
+            memset(ts->data, 0, ggml_nbytes(ts));
+            ggml_tensor * col = ggml_view_2d(c, all, d_idx, Ts, all->nb[1], s*Ts*all->nb[1]);
+            ggml_tensor * one = ggml_rms_norm(c, ggml_mul_mat(c, wk, ggml_view_2d(c, ka, d_kv, Ts, ka->nb[1], s*Ts*ka->nb[1])), 1e-12f);
+            ggml_build_forward_expand(gf, ggml_set_rows(c, tb, col, rows));
+            ggml_build_forward_expand(gf, ggml_set_rows(c, ts, one, rows));
+            cb.push_back(tb);
+            cs.push_back(ts);
+        }
+        assert(ggml_graph_compute_with_ctx(c, gf, 1) == GGML_STATUS_SUCCESS);
+        for (int64_t s = 0; s < ns; ++s) {
+            bool any = false;
+            for (int64_t i = 0; i < d_idx*n_cell; ++i) {
+                const float a = ((float *) cb[s]->data)[i], b = ((float *) cs[s]->data)[i];
+                assert(a - b < 1e-6f && b - a < 1e-6f);
+                any = any || a != 0.0f;
+            }
+            assert(any);
+            // streams differ: stream s's cache holds its own rows, not stream 0's
+            assert(s == 0 || memcmp(cb[s]->data, cb[0]->data, ggml_nbytes(cb[s])) != 0);
+        }
+        ggml_free(c);
+        return 0;
+    }
+    if (mode.compare(0, 5, "reuse") == 0) {
+        // LLAMA_LSA_MULTI_REUSE: off without MULTI; level 1 refuses resident slots, level 2 takes them; never with J3
+        unsetenv("LLAMA_LSA_RESIDENT");
+        unsetenv("LLAMA_LSA_J3");
+        setenv("LLAMA_LSA_MULTI_REUSE", mode == "reuse2_res" ? "2" : "1", 1);
+        if (mode == "reuse_alone") { setenv("LLAMA_LSA_MULTI", "0", 1); }
+        if (mode == "reuse1_res" || mode == "reuse2_res") { setenv("LLAMA_LSA_RESIDENT_MIB", "64", 1); }
+        const bool want = mode == "reuse1" || mode == "reuse2_res";
+        assert(llama_lsa_multi_reuse_on() == want);
+        assert(llama_lsa_cfg().multi_reuse == (mode == "reuse_alone" ? 0 : mode == "reuse2_res" ? 2 : 1));
+        if (mode == "reuse1") {
+            // 2 streams x 3 rows: sequences 4 and 6 (stream = sequence id)
+            int32_t pos[6] = { 10, 11, 12, 0, 1, 2 };
+            int32_t nsi[6] = { 1, 1, 1, 1, 1, 1 };
+            int32_t s4 = 4, s6 = 6;
+            int32_t * sid[6] = { &s4, &s4, &s4, &s6, &s6, &s6 };
+            assert(llama_lsa_chunk_is_stream(pos, nsi, sid, 0, 3, 4));
+            assert(!llama_lsa_chunk_is_stream(pos, nsi, sid, 0, 3, 6));  // another sequence's caches
+            assert(!llama_lsa_chunk_is_stream(pos, nsi, sid, 3, 3, 6));  // the chunk starts a sequence (position 0)
+            pos[3] = 7;
+            assert(llama_lsa_chunk_is_stream(pos, nsi, sid, 3, 3, 6));
+            sid[5] = &s4;
+            assert(!llama_lsa_chunk_is_stream(pos, nsi, sid, 3, 3, 6));  // mixed chunk
+            sid[5] = &s6; nsi[4] = 2;
+            assert(!llama_lsa_chunk_is_stream(pos, nsi, sid, 3, 3, 6));  // a row shared by two sequences
+            assert(!llama_lsa_chunk_is_stream(nullptr, nsi, sid, 0, 3, 4));
+            assert(!llama_lsa_chunk_is_stream(pos, nsi, sid, 0, 0, 4));
+            // gate count calls in any order never fault (kept without an accept, accept then rebuilt, accept then kept)
+            llama_lsa_multi_reuse_note(2);
+            llama_lsa_multi_reuse_note(1); llama_lsa_multi_reuse_note(0);
+            llama_lsa_multi_reuse_note(1); llama_lsa_multi_reuse_note(2);
+        }
+        return 0;
+    }
     if (mode == "spec") {
         setenv("LLAMA_LSA_SPEC_RECALL", "1", 1); // whole-ubatch stale queries: refused under multi
         assert(llama_lsa_cfg().multi && llama_lsa_cfg().spec_recall);
@@ -221,7 +305,7 @@ int main(int argc, char ** argv) {
     char dir[] = "/tmp/test-lsa-multi-XXXXXX";
     assert(mkdtemp(dir));
     make_map(std::string(dir) + "/a.gguf");
-    for (const char * mode : { "multi", "off", "refuse", "accept", "lead", "lead_off", "spec" }) {
+    for (const char * mode : { "multi", "off", "refuse", "accept", "lead", "lead_off", "spec", "batch", "batch_alone", "reuse1", "reuse_alone", "reuse1_res", "reuse2_res" }) {
         const pid_t pid = fork();
         assert(pid >= 0);
         if (pid == 0) { execl(argv[0], argv[0], dir, mode, (char *) nullptr); _exit(127); }

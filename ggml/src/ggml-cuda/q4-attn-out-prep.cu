@@ -1,0 +1,353 @@
+// [Q4_ATTN_OUT_PREP] Fused 1-warp-per-head Attention Output Post-Op + AI65 S128 Activation Prep.
+//
+// Fuses up to 3 sequential Attention-output kernels across Attention layers:
+//   1. k_turbo_wht_f32_plain256      (un-rotate D=256 SJ-KVaRN attention output)
+//   2. k_qwen4_attn_gate_mul_vec4    (dst = cur * sigmoid(q_full_gate))
+//   3. k_act_s128_rot256             (rotate + S128 int8 quantize into ctx.ai_prep_cache for AI65NL wo)
+//
+// All three kernels share the same 1-warp-per-256-head mapping (lane owns 8 consecutive floats
+// 8*lane..8*lane+7), enabling in-register fusion with zero shared memory and matching output bits.
+//
+// Switch: GGML_CUDA_Q4_ATTN_OUT_PREP=0|1|2 (default 0; =2 verifies every bit against unfused kernels).
+
+#include "q4-attn-out-prep.cuh"
+#include "ai65-verify-fast.cuh"
+#include "q4-qsa-gate-fuse.cuh"
+#include "q4-s128-prep.cuh"
+#include "qwen4-gate-mul.cuh"
+#include "turbo-wht.cuh"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+int ggml_cuda_q4_attn_out_prep_mode() {
+    static const int m = [] {
+        const char * e = std::getenv("GGML_CUDA_Q4_ATTN_OUT_PREP");
+        if (!e || !*e || std::strcmp(e, "0") == 0 ||
+                std::strcmp(e, "off") == 0 || std::strcmp(e, "OFF") == 0 ||
+                std::strcmp(e, "false") == 0 || std::strcmp(e, "no") == 0) {
+            return 0;
+        }
+        return std::strcmp(e, "2") == 0 ? 2 : 1;
+    }();
+    return m;
+}
+
+bool ggml_cuda_q4_attn_out_prep_match_wht_gate(
+        const ggml_cgraph * cgraph,
+        int                 i,
+        const ggml_tensor * & wht_out,
+        const ggml_tensor * & reshape_out,
+        ggml_tensor       * & gate_out) {
+    if (cgraph == nullptr || i < 0 || i + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * wht     = cgraph->nodes[i];
+    const ggml_tensor * reshape = cgraph->nodes[i + 1];
+    ggml_tensor       * gate    = cgraph->nodes[i + 2];
+    if (wht == nullptr || reshape == nullptr || gate == nullptr) {
+        return false;
+    }
+    if (wht->op != GGML_OP_TURBO_WHT || reshape->op != GGML_OP_RESHAPE || gate->op != GGML_OP_QWEN4_ATTN_GATE_MUL) {
+        return false;
+    }
+    if (reshape->src[0] != wht || gate->src[0] != reshape) {
+        return false;
+    }
+    if ((wht->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (gate->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return false;
+    }
+    if (((wht->flags | reshape->flags) & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+        return false;
+    }
+    if (wht->view_src != nullptr || reshape->view_src != wht || reshape->view_offs != 0) {
+        return false;
+    }
+    if (ggml_node_get_use_count(cgraph, i) != 1 || ggml_node_get_use_count(cgraph, i + 1) != 1) {
+        return false;
+    }
+    const ggml_tensor * src = wht->src[0];
+    if (src == nullptr || wht->src[1] != nullptr) {
+        return false;
+    }
+    if (src->type != GGML_TYPE_F32 || wht->type != GGML_TYPE_F32 || reshape->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(src) || !ggml_is_contiguous(wht) || !ggml_is_contiguous(reshape)) {
+        return false;
+    }
+    int group_size = 0;
+    std::memcpy(&group_size, wht->op_params + sizeof(int), sizeof(int));
+    if (group_size != 256 || (src->ne[0] % 256) != 0) {
+        return false;
+    }
+    if (!ggml_cuda_qwen4_attn_gate_mul_supported(gate)) {
+        return false;
+    }
+    const int32_t head_dim = ggml_get_op_params_i32(gate, 0);
+    if (head_dim != 256) {
+        return false;
+    }
+    if (ggml_nelements(src) != ggml_nelements(gate)) {
+        return false;
+    }
+    wht_out     = wht;
+    reshape_out = reshape;
+    gate_out    = gate;
+    return true;
+}
+
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+
+bool ggml_cuda_q4_attn_out_prep_try(
+        ggml_backend_cuda_context &,
+        const ggml_cgraph *,
+        int,
+        int & skip_out) {
+    skip_out = 0;
+    return false;
+}
+
+#else
+
+namespace q4_aop {
+
+template <bool DO_IN_WHT, bool EMIT_S128>
+static __global__ void __launch_bounds__(128) k_q4_attn_out_prep(
+        const float * __restrict__ src,
+        const float * __restrict__ q_full,
+        float       * __restrict__ dst,
+        int8_t      * __restrict__ Xq,
+        float       * __restrict__ Xs,
+        const int                  K,
+        const int                  T) {
+    const int nblocks = K >> 8;
+    const int tid     = threadIdx.x;
+    const int lane    = tid & 31;
+    const int g_warp  = blockIdx.x * (blockDim.x >> 5) + (tid >> 5);
+    if (g_warp >= T * nblocks) {
+        return;
+    }
+
+    const int64_t base  = (int64_t) g_warp * 256;
+    const int64_t qbase = (int64_t) g_warp * 512 + 256;
+
+    float x[8];
+    {
+        const float4 a = *((const float4 *) (src + base) + 2 * lane);
+        const float4 b = *((const float4 *) (src + base) + 2 * lane + 1);
+        x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w;
+        x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
+    }
+
+    if constexpr (DO_IN_WHT) {
+        // Exact k_turbo_wht_f32_plain256 instruction order
+#pragma unroll
+        for (int h = 1; h < 8; h <<= 1) {
+#pragma unroll
+            for (int i = 0; i < 8; i += 2 * h) {
+#pragma unroll
+                for (int j = i; j < i + h; ++j) {
+                    const float a = x[j], b = x[j + h];
+                    x[j]     = a + b;
+                    x[j + h] = a - b;
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 1; m <= 16; m <<= 1) {
+            const bool hi = (lane & m) != 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float p = __shfl_xor_sync(0xffffffffu, x[j], m);
+                x[j] = hi ? p - x[j] : x[j] + p;
+            }
+        }
+        constexpr float inv_sqrt = 0.0625f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            x[j] = x[j] * inv_sqrt;
+        }
+    }
+
+    // Exact k_qwen4_attn_gate_mul_vec4 instruction order
+    {
+        const float4 g0 = *((const float4 *) (q_full + qbase) + 2 * lane);
+        const float4 g1 = *((const float4 *) (q_full + qbase) + 2 * lane + 1);
+        x[0] = x[0] * q4_sigmoid_f32(g0.x);
+        x[1] = x[1] * q4_sigmoid_f32(g0.y);
+        x[2] = x[2] * q4_sigmoid_f32(g0.z);
+        x[3] = x[3] * q4_sigmoid_f32(g0.w);
+        x[4] = x[4] * q4_sigmoid_f32(g1.x);
+        x[5] = x[5] * q4_sigmoid_f32(g1.y);
+        x[6] = x[6] * q4_sigmoid_f32(g1.z);
+        x[7] = x[7] * q4_sigmoid_f32(g1.w);
+    }
+
+    *((float4 *) (dst + base) + 2 * lane)     = make_float4(x[0], x[1], x[2], x[3]);
+    *((float4 *) (dst + base) + 2 * lane + 1) = make_float4(x[4], x[5], x[6], x[7]);
+
+    if constexpr (EMIT_S128) {
+        const int tok = g_warp / nblocks;
+        const int blk = g_warp - tok * nblocks;
+        q4_s128_rot256_quant_warp(x, Xq, Xs, K, tok, blk, lane);
+    }
+}
+
+} // namespace q4_aop
+
+bool ggml_cuda_q4_attn_out_prep_try(
+        ggml_backend_cuda_context & ctx,
+        const ggml_cgraph         * cgraph,
+        int                         i,
+        int                       & skip_out) {
+    skip_out = 0;
+    const int mode = ggml_cuda_q4_attn_out_prep_mode();
+    if (mode == 0 || cgraph == nullptr || i < 0 || i >= cgraph->n_nodes) {
+        return false;
+    }
+
+    const ggml_tensor * node = cgraph->nodes[i];
+    if (node == nullptr) {
+        return false;
+    }
+
+    bool do_in_wht = false;
+    const ggml_tensor * wht_node = nullptr;
+    const ggml_tensor * rsh_node = nullptr;
+    ggml_tensor       * gate     = nullptr;
+    const ggml_tensor * src_t    = nullptr;
+    int next_i = i + 1;
+
+    if (node->op == GGML_OP_TURBO_WHT) {
+        if (!ggml_cuda_q4_attn_out_prep_match_wht_gate(cgraph, i, wht_node, rsh_node, gate)) {
+            return false;
+        }
+        do_in_wht = true;
+        src_t     = wht_node->src[0];
+        next_i    = i + 3;
+    } else if (node->op == GGML_OP_QWEN4_ATTN_GATE_MUL) {
+        gate = cgraph->nodes[i];
+        if (!ggml_cuda_qwen4_attn_gate_mul_supported(gate) || ggml_get_op_params_i32(gate, 0) != 256) {
+            return false;
+        }
+        do_in_wht = false;
+        src_t     = gate->src[0];
+        next_i    = i + 1;
+    } else {
+        return false;
+    }
+
+    const ggml_tensor * q_full = gate->src[1];
+    const int64_t K64 = gate->ne[0];
+    const int64_t T64 = gate->ne[1] * gate->ne[2] * gate->ne[3];
+    if (K64 <= 0 || (K64 & 255) != 0 || T64 <= 0 || T64 > 65535) {
+        return false;
+    }
+    const int K = (int) K64;
+    const int T = (int) T64;
+
+    const float * src_p    = (const float *) src_t->data;
+    const float * q_full_p = (const float *) q_full->data;
+    float       * dst_p    = (float *)       gate->data;
+    if ((((uintptr_t) src_p | (uintptr_t) q_full_p | (uintptr_t) dst_p) & 15u) != 0) {
+        return false;
+    }
+
+    const size_t dst_bytes = (size_t) K * (size_t) T * sizeof(float);
+    const size_t q_bytes   = dst_bytes * 2u;
+    if (do_in_wht && ggml_cuda_q4_aop_ranges_overlap(src_p, dst_bytes, dst_p, dst_bytes)) {
+        return false;
+    }
+    if (ggml_cuda_q4_aop_ranges_overlap(q_full_p, q_bytes, dst_p, dst_bytes)) {
+        return false;
+    }
+
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const bool want_s128 = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE &&
+                           T >= 1 && T <= 8 &&
+                           ggml_cuda_q4_aop_has_ai65nl_consumer(cgraph, next_i, gate);
+
+    int8_t * q_out = nullptr;
+    float  * s_out = nullptr;
+    const bool emit_s128 = want_s128 && ggml_cuda_q4_aop_reserve_s128(ctx, gate, T, K, q_out, s_out);
+
+    // If neither WHT fusion nor S128 prep emission applies, let standard gate_mul run.
+    if (!do_in_wht && !emit_s128) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const int tot_warps = T * (K >> 8);
+    const int nthr      = (tot_warps <= 82) ? 32 : 128;
+    const int w_cta     = nthr >> 5;
+    const int blocks    = (tot_warps + w_cta - 1) / w_cta;
+
+    // Mode 2: compute unfused reference BEFORE overwriting gate->data.
+    // Declaration order matches allocation order (ref_dst, ref_wht, ref_xq, ref_xs) so VMM pool frees in LIFO order.
+    ggml_cuda_pool_alloc<float>  ref_dst(ctx.pool());
+    ggml_cuda_pool_alloc<float>  ref_wht(ctx.pool());
+    ggml_cuda_pool_alloc<int8_t> ref_xq(ctx.pool());
+    ggml_cuda_pool_alloc<float>  ref_xs(ctx.pool());
+    if (mode == 2) {
+        const size_t n_el = (size_t) K * (size_t) T;
+        ref_dst.alloc(n_el);
+        ggml_tensor gate_ref = *gate;
+        gate_ref.data = ref_dst.ptr;
+        ggml_tensor wht_ref = {};
+        ggml_tensor rsh_ref = {};
+        if (do_in_wht) {
+            ref_wht.alloc(n_el);
+            wht_ref = *wht_node;
+            wht_ref.data = ref_wht.ptr;
+            ggml_cuda_turbo_wht(ctx, &wht_ref);
+            rsh_ref = *rsh_node;
+            rsh_ref.data = ref_wht.ptr;
+            rsh_ref.src[0] = &wht_ref;
+            gate_ref.src[0] = &rsh_ref;
+        }
+        ggml_cuda_qwen4_attn_gate_mul(ctx, &gate_ref);
+        if (emit_s128) {
+            ref_xq.alloc(n_el);
+            ref_xs.alloc((size_t) T * (size_t) (K >> 7));
+            ggml_cuda_ai65nl_act_s128_rot256(ctx, ref_dst.ptr, ref_xq.ptr, ref_xs.ptr, K, T);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    if (do_in_wht) {
+        if (emit_s128) {
+            q4_aop::k_q4_attn_out_prep<true,  true ><<<blocks, nthr, 0, stream>>>(src_p, q_full_p, dst_p, q_out, s_out, K, T);
+        } else {
+            q4_aop::k_q4_attn_out_prep<true,  false><<<blocks, nthr, 0, stream>>>(src_p, q_full_p, dst_p, nullptr, nullptr, K, T);
+        }
+    } else {
+        q4_aop::k_q4_attn_out_prep<false, true ><<<blocks, nthr, 0, stream>>>(src_p, q_full_p, dst_p, q_out, s_out, K, T);
+    }
+    CUDA_CHECK(cudaGetLastError());
+
+    if (mode == 2) {
+        const size_t n_f32 = (size_t) K * (size_t) T;
+        ggml_cuda_q4_aop_cmp_u32(dst_p, ref_dst.ptr, n_f32, 1, GGML_CUDA_Q4_CMP_ATTN_OUT_PREP, stream);
+        if (emit_s128) {
+            ggml_cuda_q4_aop_cmp_u32(q_out, ref_xq.ptr, n_f32 / 4u, 2, GGML_CUDA_Q4_CMP_ATTN_OUT_PREP, stream);
+            ggml_cuda_q4_aop_cmp_u32(s_out, ref_xs.ptr, (size_t) T * (size_t) (K >> 7), 3, GGML_CUDA_Q4_CMP_ATTN_OUT_PREP, stream);
+        }
+    }
+
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        GGML_LOG_WARN("ggml_cuda_q4_attn_out_prep_try: [Q4_ATTN_OUT_PREP] engaged (mode=%d, do_wht=%d, emit_s128=%d, K=%d, T=%d)\n",
+                mode, (int) do_in_wht, (int) emit_s128, K, T);
+    }
+    if (emit_s128) {
+        ctx.fusion_stats.ai_prep_runs++;
+    }
+    skip_out = do_in_wht ? 2 : 0;
+    return true;
+}
+
+#endif

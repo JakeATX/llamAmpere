@@ -74,8 +74,18 @@ bool llama_dspark_embd_dev_enabled() {
 
 ggml_tensor * llama_dspark_embd_dev_copy(const ggml_tensor * src, ggml_backend_dev_t dev, ggml_context_ptr & ctx_out,
         ggml_backend_buffer_ptr & buf_out) {
-    if (src == nullptr || src->buffer == nullptr || dev == nullptr || !ggml_backend_buffer_is_host(src->buffer) ||
-            ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+    if (src == nullptr || src->buffer == nullptr || src->data == nullptr || !ggml_is_contiguous(src) ||
+            dev == nullptr || !ggml_backend_buffer_is_host(src->buffer)) {
+        return nullptr;
+    }
+    const auto dev_type = ggml_backend_dev_type(dev);
+    if (dev_type != GGML_BACKEND_DEVICE_TYPE_GPU && dev_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        return nullptr;
+    }
+    if (src->data == nullptr) {
+        // memory-fit pass: the target model is loaded without weight data, so there is nothing to copy yet
+        // (the copy used to pass a null host pointer to cudaMemcpy here and abort the boot)
+        LLAMA_LOG_DEBUG("%s: LLAMA_DSPARK_EMBD_DEV: target embeddings have no data (memory-fit pass), skipped\n", __func__);
         return nullptr;
     }
     {
@@ -109,7 +119,8 @@ ggml_tensor * llama_dspark_embd_dev_copy(const ggml_tensor * src, ggml_backend_d
     }
     ggml_backend_buffer_set_usage(buf_out.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(src));
-    LLAMA_LOG_INFO("%s: LLAMA_DSPARK_EMBD_DEV: draft token embeddings on %s (%.1f MiB)\n", __func__,
-            ggml_backend_dev_name(dev), ggml_nbytes(src) / 1048576.0);
+    // WARN, not INFO: llama-server drops INFO lines, and A/B screens grep this line (engage proof)
+    LLAMA_LOG_WARN("LLAMA_DSPARK_EMBD_DEV_ENGAGED: %s: draft token embeddings on %s (%.1f MiB, %s)\n", __func__,
+            ggml_backend_dev_name(dev), ggml_nbytes(src) / 1048576.0, ggml_type_name(src->type));
     return dst;
 }

@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ggml-backend.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -229,6 +231,7 @@ struct ggml_cgraph;
 struct ggml_backend_cuda_context;
 // PP-1: counts warms whose expert pools are fully sized (fills may still be running).
 uint64_t ggml_cuda_moe_cache_fill_epoch(void);
+void ggml_cuda_moe_cache_set_warm_signal(void (*cb)(void *), void * user);
 // A nonzero token requires an active prepared session and opt-in capture.
 uint64_t ggml_cuda_moe_cache_device_capture_generation(int device);
 void ggml_cuda_moe_cache_device_graph_record(int device, bool captured, const ggml_cgraph * graph);
@@ -269,5 +272,5 @@ bool ggml_cuda_moe_skipmass_compute(ggml_backend_cuda_context & ctx, ggml_tensor
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // Host planner fixture; does not initialize CUDA.
-bool ggml_cuda_moe_cache_swap_async_test();
+GGML_BACKEND_API bool ggml_cuda_moe_cache_swap_async_test();
 #endif

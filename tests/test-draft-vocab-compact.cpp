@@ -445,8 +445,86 @@ static void run_head(const head_case & h, const std::vector<ggml_backend_t> & ba
     }
 }
 
+// (f) [DRAFT-HOT-AI] single-slab local AI+ hot-slot refresh matches bulk llama_draft_compact_build bit-for-bit
+static void test_ai_local_slab_hot_refresh() {
+    printf("=== [DRAFT-HOT-AI] local-slab hot refresh equivalence ===\n");
+    check(llama_is_ai_local_slab_type(GGML_TYPE_AI65NL), "AI65NL is local-slab");
+    check(llama_is_ai_local_slab_type(GGML_TYPE_AI8H),   "AI8H is local-slab");
+    check(llama_is_ai_local_slab_type(GGML_TYPE_AIT4_U), "AIT4_U is local-slab");
+    check(!llama_is_ai_local_slab_type(GGML_TYPE_AIT4),  "AIT4 (non-local col scales) excluded");
+
+    const int64_t K = 2048;
+    const int64_t N = 256; // 16 slabs
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<float> wf((size_t) K * N);
+    for (float & v : wf) {
+        v = nd(rng);
+    }
+
+    const size_t sb = llama_ai_slab_nbytes(GGML_TYPE_AI65NL, K);
+    check(sb > 0, "AI65NL slab bytes > 0");
+    std::vector<uint8_t> ai65((size_t) (N / 16) * sb);
+    check(ggml_ai65nl_quantize_tensor(wf.data(), N, K, ai65.data(), ai65.size()), "AI65NL quantize");
+
+    // mix of boundary rows, multi-row slabs, and unsorted token ids
+    const std::vector<int32_t> ids = { 0, 15, 16, 31, 3, 255, 240, 17, 254, 128, 129, 130, 7, 143 };
+    const int64_t n_sel = (int64_t) ids.size();
+    llama_draft_compact_src src;
+    src.data = ai65.data();
+    src.type = GGML_TYPE_AI65NL;
+    src.K    = K;
+    src.N    = N;
+
+    for (ggml_type qtype : { GGML_TYPE_F32, GGML_TYPE_Q4_0 }) {
+        const size_t dr = ggml_row_size(qtype, K);
+        std::vector<uint8_t> bulk((size_t) n_sel * dr);
+        check(llama_draft_compact_build(src, ids.data(), n_sel, qtype, bulk.data(), 4), "AI65NL bulk build");
+
+        if (qtype != GGML_TYPE_F32) {
+            ggml_quantize_init(qtype);
+        }
+        std::vector<uint8_t> single((size_t) n_sel * dr, 0xA5);
+        std::vector<float>   scratch((size_t) 16 * K);
+        for (int64_t b = 0; b < N / 16; ++b) {
+            int rows_in_slab[16];
+            uint8_t * dst_ptrs[16];
+            int m = 0;
+            for (int64_t i = 0; i < n_sel; ++i) {
+                if (ids[i] / 16 == b) {
+                    rows_in_slab[m] = ids[i] % 16;
+                    dst_ptrs[m]     = single.data() + (size_t) i * dr;
+                    ++m;
+                }
+            }
+            if (m == 0) {
+                continue;
+            }
+            // copy ONLY slab b into a standalone slab buffer to verify strict slab-locality
+            std::vector<uint8_t> slab_only(ai65.data() + (size_t) b * sb, ai65.data() + (size_t) (b + 1) * sb);
+            check(llama_draft_compact_ai_slab_emit(
+                    GGML_TYPE_AI65NL, slab_only.data(), K, qtype, rows_in_slab, m, dst_ptrs, scratch.data()),
+                    "AI65NL single-slab emit");
+        }
+        check(memcmp(bulk.data(), single.data(), bulk.size()) == 0,
+                qtype == GGML_TYPE_F32 ? "AI65NL f32 bit-exact match" : "AI65NL Q4_0 bit-exact match");
+    }
+
+    // negative control: AIT4 must be rejected by single-slab emit
+    std::vector<uint8_t> dummy_slab(1024, 0);
+    std::vector<uint8_t> dummy_out((size_t) K * sizeof(float), 0);
+    std::vector<float>   dummy_scratch((size_t) 16 * K);
+    int r0 = 0;
+    uint8_t * p0 = dummy_out.data();
+    check(!llama_draft_compact_ai_slab_emit(
+            GGML_TYPE_AIT4, dummy_slab.data(), K, GGML_TYPE_F32, &r0, 1, &p0, dummy_scratch.data()),
+            "AIT4 rejected by single-slab emit");
+    printf("  AI65NL single-slab F32 + Q4_0 bit-exact vs bulk, AIT4 excluded: ok\n");
+}
+
 int main() {
     ggml_backend_load_all();
+    test_ai_local_slab_hot_refresh();
     std::vector<ggml_backend_t> backends;
     if (ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
         backends.push_back(ggml_backend_dev_init(cpu, nullptr));

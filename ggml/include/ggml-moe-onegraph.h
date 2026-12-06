@@ -20,6 +20,10 @@
 
 #include <stdint.h>
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -42,7 +46,8 @@ struct ggml_moe_og_rec {
     int32_t  n_ids;
     int32_t  n_used;    // experts per token
     int32_t  need;      // 1 = the GPU found a miss and waits for done == seq
-    int32_t  pad[2];
+    int32_t  row;       // slot map row (canonical layer index)
+    int32_t  n_slots;   // cached slots for this layer group
     int32_t  ids[GGML_MOE_OG_MAX_IDS];
     // response (host), valid once done == seq
     uint64_t done;
@@ -98,17 +103,17 @@ static inline void ggml_moe_og_fence_acq(void) {
 #endif
 #else
 static inline void ggml_moe_og_store_rel(volatile uint64_t * p, uint64_t v) {
-    __atomic_store_n((uint64_t *) p, v, __ATOMIC_RELEASE);
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
 }
 static inline uint64_t ggml_moe_og_load_acq(const volatile uint64_t * p) {
-    return __atomic_load_n((const uint64_t *) p, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 }
 static inline void ggml_moe_og_fence_acq(void) {
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
 }
 static inline void ggml_moe_og_set_if_zero(volatile uint64_t * p, uint64_t v) {
     uint64_t zero = 0;
-    __atomic_compare_exchange_n((uint64_t *) p, &zero, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    __atomic_compare_exchange_n(p, &zero, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 #endif
 
@@ -134,10 +139,12 @@ static inline uint64_t ggml_moe_og_poll(const volatile struct ggml_moe_og_ring *
             }
             return 0;
         }
-        out->layer  = rec->layer;
-        out->n_ids  = rec->n_ids;
-        out->n_used = rec->n_used;
-        out->need   = rec->need;
+        out->layer   = rec->layer;
+        out->n_ids   = rec->n_ids;
+        out->n_used  = rec->n_used;
+        out->need    = rec->need;
+        out->row     = rec->row;
+        out->n_slots = rec->n_slots;
         const int n = out->n_ids < 0 ? 0 : out->n_ids > GGML_MOE_OG_MAX_IDS ? GGML_MOE_OG_MAX_IDS : out->n_ids;
         for (int i = 0; i < n; ++i) {
             out->ids[i] = rec->ids[i];

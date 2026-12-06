@@ -26,6 +26,14 @@ MOE_CS_HD int moe_cs_target_parts(float share, int missed) {
     return share < 0.0f ? -1 : (int) ceilf(share * missed - 1e-4f);
 }
 
+// fork CPUSPLIT88 (GGML_MOE_CPU_SPLIT_PARTIAL_AUTO=1): let partial misses use the CPU when even the smallest part
+// costs more to copy than one host job.
+inline bool moe_cs_auto_partial(float route_ns, float fixed_ns, float ns_per_byte, const float * bytes) {
+    const float part = fminf(bytes[0], fminf(bytes[1], bytes[2]));
+    return route_ns > 0.0f && fixed_ns >= 0.0f && ns_per_byte > 0.0f && part > 0.0f &&
+            part * ns_per_byte > route_ns + fixed_ns;
+}
+
 // Candidates in `order` (most routes first); cnt[i] / 4 = routes of candidate i; flag[k][i] & 3 == 3 = projection k
 // of candidate i is a miss. `gpu` = the card's copy time with every miss copied. Moves candidates to the host while
 // the slower side gets faster. take[0..ne) = chosen candidates, first[0..ne] = their route offsets. Returns ne.
@@ -43,7 +51,9 @@ MOE_CS_HD int moe_cs_greedy(const moe_cs_greedy_cfg & c, float gpu, int ncand, c
         if (nr + n > c.max_route) { break; }
         float saved = 0.0f;
         int nm = 0;
+#if defined(__CUDACC__)
 #pragma unroll
+#endif
         for (int k = 0; k < 3; ++k) {
             if ((flag[k][i] & 3) == 3) { saved += c.bytes[k]; ++nm; }
         }

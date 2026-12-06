@@ -4,6 +4,7 @@
 #include "mmq-prefill.cuh"
 #include "mmq-q8pf.cuh"
 #include "mmq-sklast.cuh"
+#include "q8p.cuh"
 #include "quantize.cuh"
 #include "dense-tc.cuh"
 #include "mmid.cuh"
@@ -62,8 +63,10 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             mul_mat_q_case<GGML_TYPE_Q5_1, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_Q8_0:
-            // fork #51 (GGML_CUDA_MMQ_SK_LASTCTA=1, default off): in-kernel stream-K fixup (mmq-sklast.cu)
-            if (!ggml_cuda_mmq_sklast(ctx, args, stream)) {
+            if (args.planar_q8) {
+                ggml_cuda_mul_mat_q_q8p(ctx, args, stream);
+            } else if (!ggml_cuda_mmq_sklast(ctx, args, stream)) {
+                // fork #51 (GGML_CUDA_MMQ_SK_LASTCTA=1, default off): in-kernel stream-K fixup (mmq-sklast.cu)
                 mul_mat_q_case<GGML_TYPE_Q8_0, GGML_PREC_Q8>(ctx, args, stream);
             }
             break;
@@ -389,6 +392,11 @@ static void ggml_cuda_mul_mat_q_impl(
     float       *  dst_d = (float       *)  dst->data;
 
     const ggml_tensor * paired_src0 = paired_dst ? paired_dst->src[0] : nullptr;
+    const bool q8p_planar_x    = ggml_cuda_q8p_is_planar(src0);
+    const bool q8p_planar_gate = gate && ggml_cuda_q8p_is_planar(gate);
+    if (gate && q8p_planar_x != q8p_planar_gate) {
+        GGML_ABORT("q8p: mixed planar/block gate fusion in MMQ ('%s' vs '%s')", src0->name, gate->name);
+    }
 
     // Preserve each original call's weight-padding contract.
     const auto clear_padding = [&](const ggml_tensor * weight) {
@@ -465,6 +473,7 @@ static void ggml_cuda_mul_mat_q_impl(
             paired_args.nrows_dst          = paired_dst->nb[1] / sizeof(float);
             paired_args.stride_channel_dst = paired_dst->nb[2] / sizeof(float);
             paired_args.stride_sample_dst  = paired_dst->nb[3] / sizeof(float);
+            paired_args.planar_q8          = ggml_cuda_q8p_is_planar(paired_src0);
             ggml_cuda_mul_mat_q_switch_type(ctx, paired_args, stream, prec_src1);
         }
     };
@@ -489,6 +498,7 @@ static void ggml_cuda_mul_mat_q_impl(
             ne03, ne13, s03, s13, s3,
             ntj, J_best, fusion_device};
         args.ncols_max = ne1;
+        args.planar_q8 = q8p_planar_x;
         // fork: prefill can consume a swizzled producer buffer without quantizing it again.
         // fork: a paired product (paired_src0) reads the same q8_1 buffer in the default layout, so it keeps the default path.
         const bool use_mmq_prefill = !convrot && !use_native_fp4 && !use_bf16 && !use_nvfp4_k128 && !paired_src0 && !gate && ggml_cuda_should_use_mmq_prefill(args);
@@ -498,14 +508,11 @@ static void ggml_cuda_mul_mat_q_impl(
             ggml_cuda_prefill_mmq_take(ctx, src1, ne11, ne10, ne10_padded, (int) mmq_get_q8_1_ds_layout(src0->type),
                                        use_mmq_prefill, prequantized);
         }
-        // fork PFG-4 (GGML_CUDA_MMQ_Q8PF=1, default off): dense Q8_0 prompt GEMM (mmq-q8pf.cu) on the default q8_1 activation
-        const bool use_q8pf = !use_mmq_prefill && !convrot && !use_native_fp4 && !paired_src0 && !gate &&
-                              ggml_cuda_should_use_mmq_q8pf(args);
         if (prequantized == nullptr) {
             src1_q8_1.alloc(nbytes_src1_q8_1);
         }
         if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
-            src1_scale.alloc(ne13*ne12*ne11);
+            src1_scale.alloc(ne13*ne12*ne11 + J_best-1); // Needs to be padded for unconditional memory access.
         }
         args.y = (const int *) src1_q8_1.ptr;
         args.y_scale = src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr;
@@ -539,6 +546,9 @@ static void ggml_cuda_mul_mat_q_impl(
             CUDA_CHECK(cudaGetLastError());
         }
 
+        // fork PFG-4 (GGML_CUDA_MMQ_Q8PF=1, default off): dense Q8_0 prompt GEMM (mmq-q8pf.cu) on the default q8_1 activation
+        const bool use_q8pf = !q8p_planar_x && !use_mmq_prefill && !convrot && !use_native_fp4 && !paired_src0 && !gate &&
+                              ggml_cuda_should_use_mmq_q8pf(args);
         if (use_mmq_prefill) {
             ggml_cuda_mul_mat_q_prefill(args, stream);
             ctx.fusion_stats.mmq_prefill++;
@@ -614,7 +624,7 @@ static void ggml_cuda_mul_mat_q_impl(
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
     ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
     if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
-        src1_scale.alloc(ne12*n_expert_used);
+        src1_scale.alloc(ne12*n_expert_used + J_best-1); // Needs to be padded for unconditional memory access.
     }
 
     const int64_t ne11_flat = ne12*n_expert_used;
@@ -688,7 +698,8 @@ static void ggml_cuda_mul_mat_q_impl(
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        tiles_v063 ? ne02*ntx_v063 : ntj, J_best, fusion_device, /*ncols_max =*/ ne12, /*tiles_v063 =*/ tiles_v063};
+        tiles_v063 ? ne02*ntx_v063 : ntj, J_best, fusion_device, /*ncols_max =*/ ne12, /*tiles_v063 =*/ tiles_v063,
+        /*planar_q8 =*/ q8p_planar_x};
 
     launch_products(args);
 }

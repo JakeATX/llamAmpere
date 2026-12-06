@@ -14,31 +14,74 @@ static int64_t og_now_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-int llama_moe_og::mode() {
-    static const int m = [] { const char * e = getenv("LLAMA_MOE_ONEGRAPH"); return e ? atoi(e) : 0; }();
+int llama_moe_og::mode(bool default_on) {
+    const char * e = getenv("LLAMA_MOE_ONEGRAPH");
+    if (!e || !e[0]) {
+        return default_on ? 1 : 0;
+    }
+    const int m = atoi(e);
     return m == 1 || m == 2 ? m : 0;
 }
 
-bool llama_moe_og::requested() {
-    return mode() != 0;
+bool llama_moe_og::requested(bool default_on) {
+    return mode(default_on) != 0;
+}
+
+bool llama_moe_og::is_explicit() {
+    const char * e = getenv("LLAMA_MOE_ONEGRAPH");
+    return e != nullptr && e[0] != '\0';
 }
 
 llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
-                                    const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot) {
+                                    const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot,
+                                    int mode_val) {
+    if (!main || (mode_val != 1 && mode_val != 2)) {
+        return nullptr;
+    }
     ggml_backend_dev_t dev = ggml_backend_get_device(main);
-    ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
-    if (!host_buft) {
-        LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the device has no pinned host buffer type\n", __func__);
+    if (!dev) {
         return nullptr;
     }
     std::unique_ptr<llama_moe_og> og(new llama_moe_og());
     og->main_backend = main;
     og->n_expert = n_expert;
     og->n_rows   = n_rows;
+    og->mode_val = mode_val;
     og->serve    = std::move(serve);
     og->snapshot = std::move(snapshot);
     if (const char * t = getenv("LLAMA_MOE_ONEGRAPH_TIMEOUT_MS"); t && atoi(t) > 0) {
         og->timeout_ms = atoi(t);
+    }
+
+    // the GPU copies the missing experts from the host experts: page-lock them read-only and mapped
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto pin = (bool (*)(ggml_backend_t, void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_pin");
+    og->unpin = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_unpin");
+    if (!pin || !og->unpin) {
+        LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the backend cannot register host memory\n", __func__);
+        return nullptr;
+    }
+    size_t pinned_bytes = 0;
+    for (const auto & p : pins) {
+        if (!pin(main, p.first, p.second)) {
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: cannot page-lock the host experts (%.1f MiB at %p; a read-only file "
+                    "mapping needs a driver with read-only registration, else use --load-mode none)\n", __func__,
+                    p.second/1048576.0, p.first);
+            return nullptr; // the destructor unpins the ranges pinned so far
+        }
+        og->pinned.push_back(p.first);
+        pinned_bytes += p.second;
+    }
+    if (mode_val == 2) {
+        LLAMA_LOG_WARN("%s: [ONEGRAPH] pin only (LLAMA_MOE_ONEGRAPH=2, diagnostic): %.0f MiB host experts page-locked, regular lookups\n",
+                __func__, pinned_bytes/1048576.0);
+        return og.release();
+    }
+
+    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+    if (!host_buft) {
+        LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the device has no pinned host buffer type\n", __func__);
+        return nullptr;
     }
 
     // pinned ring: the CUDA host buffer type maps it into the device address space (same pointer under UVA); a
@@ -65,31 +108,8 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     ggml_backend_buffer_clear(og->buf_dev, 0);
     ggml_backend_buffer_set_usage(og->buf_dev, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-    // the GPU copies the missing experts from the host experts: page-lock them read-only and mapped
-    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
-    auto pin = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_pin");
-    og->unpin = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_unpin");
-    if (!pin || !og->unpin) {
-        LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the backend cannot register host memory\n", __func__);
-        return nullptr;
-    }
-    size_t pinned_bytes = 0;
-    for (const auto & p : pins) {
-        if (!pin(p.first, p.second)) {
-            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: cannot page-lock the host experts (%.1f MiB at %p; a read-only file "
-                    "mapping needs a driver with read-only registration, else use --load-mode none)\n", __func__,
-                    p.second/1048576.0, p.first);
-            return nullptr; // the destructor unpins the ranges pinned so far
-        }
-        og->pinned.push_back(p.first);
-        pinned_bytes += p.second;
-    }
     og->table.assign((size_t) n_expert*n_rows, 0);
-    og->table_new.assign((size_t) n_expert*n_rows, 0);
     og->worker = std::thread([p = og.get()] { p->run(); });
-    if (mode() == 2) {
-        LLAMA_LOG_WARN("%s: [ONEGRAPH] pin only (LLAMA_MOE_ONEGRAPH=2, diagnostic): host experts page-locked, regular lookups\n", __func__);
-    }
     LLAMA_LOG_WARN("%s: [ONEGRAPH] on: decode lookups (<= 8 rows) on the GPU, misses copied by the GPU on the host worker's answer "
             "(%d rows x %d experts, timeout %d ms, %.0f MiB host experts page-locked)\n", __func__, n_rows, n_expert, og->timeout_ms,
             pinned_bytes/1048576.0);
@@ -97,13 +117,13 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
 }
 
 llama_moe_og::~llama_moe_og() {
+    if (main_backend) {
+        ggml_backend_synchronize(main_backend);
+    }
     if (worker.joinable()) {
         stop = true;
         cv.notify_all();
         worker.join();
-    }
-    if (main_backend) {
-        ggml_backend_synchronize(main_backend);
     }
     if (n_records.load() > 0) {
         LLAMA_LOG_INFO("llama_moe_og: [ONEGRAPH] %llu lookups served, %llu released a waiting GPU, %llu reader lags\n",
@@ -122,8 +142,76 @@ ggml_tensor * llama_moe_og::slots(ggml_context * ctx, ggml_tensor * ids, int32_t
 }
 
 void llama_moe_og::prepare() {
+    if (!ring) {
+        return;
+    }
     const uint64_t err = ggml_moe_og_load_acq(&ring->error);
     if (err != 0) {
+        ggml_backend_synchronize(main_backend);
+        uint64_t ctrl_w[3] = {};
+        if (ctrl) {
+            ggml_backend_tensor_get(ctrl, ctrl_w, 0, sizeof(ctrl_w));
+        }
+        std::vector<int32_t> gpu_map((size_t) n_expert * n_rows, 0);
+        std::vector<int32_t> lru_snap((size_t) n_expert * n_rows, 0);
+        if (map && ggml_nbytes(map) == gpu_map.size() * sizeof(int32_t)) {
+            ggml_backend_tensor_get(map, gpu_map.data(), 0, ggml_nbytes(map));
+        }
+        std::unique_lock<std::mutex> lock(mu, std::try_to_lock);
+        const bool have_lock = lock.owns_lock();
+        if (have_lock) {
+            snapshot(lru_snap.data());
+        }
+        size_t diff_gpu_tbl = 0, diff_gpu_lru = 0, diff_tbl_lru = 0;
+        int32_t first_idx = -1;
+        for (size_t i = 0; have_lock && i < table.size(); ++i) {
+            const bool a = gpu_map[i] != table[i];
+            const bool b = gpu_map[i] != lru_snap[i];
+            const bool c = table[i]   != lru_snap[i];
+            diff_gpu_tbl += a ? 1 : 0;
+            diff_gpu_lru += b ? 1 : 0;
+            diff_tbl_lru += c ? 1 : 0;
+            if (first_idx < 0 && (a || b || c)) {
+                first_idx = (int32_t) i;
+            }
+        }
+        const volatile ggml_moe_og_rec & rrec = ring->rec[err % GGML_MOE_OG_RING];
+        const bool host_orig = have_lock && diag.seq == err;
+        const int32_t row = host_orig ? diag.row : rrec.row;
+        const int32_t n_ids = host_orig ? diag.n_ids : rrec.n_ids;
+        const int32_t layer = host_orig ? diag.layer : rrec.layer;
+        const int32_t n_slots = host_orig ? diag.n_slots : rrec.n_slots;
+        std::string id_str;
+        for (int32_t i = 0; i < std::min<int32_t>(n_ids, 16); ++i) {
+            const int32_t e = host_orig ? diag.ids[i] : rrec.ids[i];
+            const size_t idx = (row >= 0 && row < n_rows && e >= 0 && e < n_expert) ? (size_t) row * n_expert + e : 0;
+            char buf[96];
+            if (row >= 0 && row < n_rows && e >= 0 && e < n_expert) {
+                snprintf(buf, sizeof(buf), "%s%d(g=%d,t=%d,l=%d,pre=%d)", i ? "," : "", e,
+                        gpu_map[idx], have_lock ? table[idx] : -1, have_lock ? lru_snap[idx] : -1,
+                        host_orig ? diag.table_slots[i] : -1);
+            } else {
+                snprintf(buf, sizeof(buf), "%s%d(oob)", i ? "," : "", e);
+            }
+            id_str += buf;
+        }
+        LLAMA_LOG_ERROR("[ONEGRAPH-FORENSIC] err=%llu origin=%s lock=%d reason=0x%x layer=%d row=%d n_slots=%d n_ids=%d need=%d changed=%d "
+                "copies=%zu raw_upd=%zu upd=%zu bad_kv=(%d,%d) snap_diffs=%zu | last=%llu processed=%llu ctrl=(%llu,%llu,%llu) rec_seq=%llu done=%llu | "
+                "diffs(gpu!=tbl=%zu gpu!=lru=%zu tbl!=lru=%zu first=%d[%d,%d,%d]) | ids=[%s]\n",
+                (unsigned long long) err, host_orig ? "host" : "gpu-timeout-or-other", (int) have_lock,
+                have_lock ? diag.reason : -1,
+                layer, row, n_slots, n_ids, host_orig ? diag.need : rrec.need, have_lock ? diag.changed : -1,
+                have_lock ? diag.n_copies : 0, have_lock ? diag.n_raw_upd : 0, have_lock ? diag.n_upd : 0,
+                have_lock ? diag.bad_k : -1, have_lock ? diag.bad_v : 0, have_lock ? diag.snap_diffs : 0,
+                (unsigned long long) ggml_moe_og_load_acq(&ring->last),
+                (unsigned long long) processed.load(std::memory_order_acquire),
+                (unsigned long long) ctrl_w[0], (unsigned long long) ctrl_w[1], (unsigned long long) ctrl_w[2],
+                (unsigned long long) rrec.seq, (unsigned long long) rrec.done,
+                diff_gpu_tbl, diff_gpu_lru, diff_tbl_lru, first_idx,
+                first_idx >= 0 ? gpu_map[first_idx] : -1,
+                (have_lock && first_idx >= 0) ? table[first_idx] : -1,
+                (have_lock && first_idx >= 0) ? lru_snap[first_idx] : -1,
+                id_str.c_str());
         GGML_ABORT("[ONEGRAPH] lookup %llu was not served in time (or broke the protocol): results of that step are invalid",
                 (unsigned long long) err);
     }
@@ -139,6 +227,9 @@ void llama_moe_og::prepare() {
 }
 
 void llama_moe_og::quiesce() {
+    if (!ring) {
+        return;
+    }
     ggml_backend_synchronize(main_backend);
     const int64_t t0 = og_now_us();
     while (processed.load(std::memory_order_acquire) < ggml_moe_og_load_acq(&ring->last)) {
@@ -152,8 +243,12 @@ void llama_moe_og::quiesce() {
 }
 
 void llama_moe_og::run() {
+    static const bool check_table_env = [] {
+        const char * e = getenv("LLAMA_MOE_ONEGRAPH_CHECK");
+        return e != nullptr && atoi(e) != 0;
+    }();
     uint64_t next = 1;
-    ggml_moe_og_rec rec;
+    ggml_moe_og_rec rec = {};
     while (!stop.load(std::memory_order_relaxed)) {
         const uint64_t s = ggml_moe_og_poll(ring, next, &rec);
         if (s != 0) {
@@ -166,19 +261,107 @@ void llama_moe_og::run() {
             {
                 std::lock_guard<std::mutex> lock(mu);
                 copies.clear();
-                changed = serve(rec, copies);
+                raw_upd.clear();
+                int32_t pre_slots[GGML_MOE_OG_MAX_IDS] = {};
+                const bool have_row = rec.row >= 0 && rec.row < n_rows;
+                const int32_t n_id_save = std::max<int32_t>(0, std::min<int32_t>(rec.n_ids, GGML_MOE_OG_MAX_IDS));
+                for (int32_t i = 0; i < n_id_save; ++i) {
+                    const int32_t e = rec.ids[i];
+                    pre_slots[i] = (have_row && e >= 0 && e < n_expert) ? table[(size_t) rec.row * n_expert + e] : -1;
+                }
+                changed = serve(rec, copies, raw_upd);
                 upd.clear();
+                int32_t reason = 0;
+                int32_t bad_k = -1, bad_v = 0;
                 if (changed) {
-                    snapshot(table_new.data());
-                    for (size_t i = 0; i < table.size(); ++i) {
-                        if (table_new[i] != table[i]) {
-                            upd.emplace_back((int32_t) i, table_new[i]);
+                    for (const auto & u : raw_upd) {
+                        const int32_t k = u.first;
+                        const int32_t v = u.second;
+                        if (k < 0 || (size_t) k >= table.size()) {
+                            bad = true;
+                            reason |= 1;
+                            bad_k = k;
+                            bad_v = v;
+                            break;
+                        }
+                        bool dup = false;
+                        for (auto & prev : upd) {
+                            if (prev.first == k) {
+                                prev.second = v;
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            upd.emplace_back(k, v);
                         }
                     }
-                    table.swap(table_new);
+                    if (!bad) {
+                        size_t out_n = 0;
+                        for (size_t i = 0; i < upd.size(); ++i) {
+                            const int32_t k = upd[i].first;
+                            if (table[k] != upd[i].second) {
+                                table[k] = upd[i].second;
+                                upd[out_n++] = upd[i];
+                            }
+                        }
+                        upd.resize(out_n);
+                    }
                 }
-                bad = changed && !rec.need; // the GPU read the old table and went on: the two copies of the maps disagree
-                bad = bad || copies.size() > GGML_MOE_OG_MAX_COPY || upd.size() > GGML_MOE_OG_MAX_UPD;
+                if (changed && !rec.need) {
+                    bad = true;
+                    reason |= 2;
+                }
+                if (copies.size() > GGML_MOE_OG_MAX_COPY) {
+                    bad = true;
+                    reason |= 4;
+                }
+                if (upd.size() > GGML_MOE_OG_MAX_UPD) {
+                    bad = true;
+                    reason |= 8;
+                }
+                size_t snap_diffs = 0;
+                if (bad || check_table_env) {
+                    check_table.assign(table.size(), 0);
+                    snapshot(check_table.data());
+                    for (size_t i = 0; i < table.size(); ++i) {
+                        if (table[i] != check_table[i]) {
+                            if (bad_k < 0) {
+                                bad_k = (int32_t) i;
+                                bad_v = check_table[i];
+                            }
+                            snap_diffs++;
+                        }
+                    }
+                    if (snap_diffs > 0) {
+                        bad = true;
+                        reason |= 16;
+                    }
+                }
+                if (bad && diag.seq == 0) {
+                    diag.seq        = s;
+                    diag.layer      = rec.layer;
+                    diag.row        = rec.row;
+                    diag.n_slots    = rec.n_slots;
+                    diag.n_ids      = rec.n_ids;
+                    diag.n_used     = rec.n_used;
+                    diag.need       = rec.need;
+                    diag.changed    = changed;
+                    diag.reason     = reason;
+                    diag.n_copies   = copies.size();
+                    diag.n_raw_upd  = raw_upd.size();
+                    diag.n_upd      = upd.size();
+                    diag.bad_k      = bad_k;
+                    diag.bad_v      = bad_v;
+                    diag.snap_diffs = snap_diffs;
+                    for (int32_t i = 0; i < n_id_save; ++i) {
+                        diag.ids[i]         = rec.ids[i];
+                        diag.table_slots[i] = pre_slots[i];
+                        const int32_t e = rec.ids[i];
+                        diag.snap_slots[i] = (!check_table.empty() && have_row && e >= 0 && e < n_expert)
+                            ? check_table[(size_t) rec.row * n_expert + e] : -1;
+                    }
+                }
             }
             if (bad) {
                 ggml_moe_og_set_if_zero(&ring->error, s);

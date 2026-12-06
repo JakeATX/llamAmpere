@@ -30,6 +30,9 @@ from gguf.constants import (
     GGMLQuantizationType,
     GGUFValueType,
     GGUFEndian,
+    GGML_TYPE_SPACE_LOCAL,
+    GGML_UPSTREAM_TYPE_REMAP,
+    KEY_GENERAL_TYPE_SPACE,
 )
 
 # limits mirroring ggml/src/gguf.cpp (not part of gguf.h)
@@ -187,9 +190,11 @@ class GGUFReader:
             # Ensure alignment is a non-zero power of two
             if self.alignment == 0 or (self.alignment & (self.alignment - 1)) != 0:
                 raise ValueError('Invalid alignment: must be a non-zero power of two')
+            if self.alignment > self.data.nbytes:
+                raise ValueError(f'Declared general.alignment ({self.alignment}) exceeds the size of the input file ({self.data.nbytes} bytes)')
         padding = offs % self.alignment
         if padding != 0:
-            offs += self.alignment - padding
+            offs += int(self.alignment - padding)
         self.data_offset = offs
         self._build_tensors(offs, tensors_fields)
 
@@ -296,9 +301,13 @@ class GGUFReader:
         offset_tensor = self._get(offs, np.uint64)
         offs += int(offset_tensor.nbytes)
 
+        name = str(bytes(name_data), encoding = 'utf-8')
+        if '\0' in name:
+            raise ValueError(f'Tensor name {name!r} contains a NUL byte')
+
         return ReaderField(
             orig_offs,
-            str(bytes(name_data), encoding = 'utf-8'),
+            name,
             [name_len, name_data, n_dims, dims, raw_dtype, offset_tensor],
             [1, 3, 4, 5],
         )
@@ -308,6 +317,9 @@ class GGUFReader:
             orig_offs = offs
             kv_klen, kv_kdata = self._get_str(offs)
             offs += int(kv_klen.nbytes + kv_kdata.nbytes)
+            key = str(bytes(kv_kdata), encoding = 'utf-8')
+            if '\0' in key:
+                raise ValueError(f'Key {key!r} contains a NUL byte')
             raw_kv_type = self._get(offs, np.uint32)
             offs += int(raw_kv_type.nbytes)
             parts: list[npt.NDArray[Any]] = [kv_klen, kv_kdata, raw_kv_type]
@@ -316,7 +328,7 @@ class GGUFReader:
             parts += field_parts
             self._push_field(ReaderField(
                 orig_offs,
-                str(bytes(kv_kdata), encoding = 'utf-8'),
+                key,
                 parts,
                 [idx + idxs_offs for idx in field_idxs],
                 field_types,
@@ -335,6 +347,8 @@ class GGUFReader:
     def _build_tensors(self, start_offs: int, fields: list[ReaderField]) -> None:
         tensors = []
         tensor_names = set() # keep track of name to prevent duplicated tensors
+        ts_field = self.fields.get(KEY_GENERAL_TYPE_SPACE)
+        local_type_space = ts_field is not None and str(bytes(ts_field.parts[-1]), encoding='utf-8') == GGML_TYPE_SPACE_LOCAL
         for field in fields:
             _name_len, name_data, _n_dims, dims, raw_dtype, offset_tensor = field.parts
             # check if there's any tensor having same name already in the list
@@ -342,7 +356,10 @@ class GGUFReader:
             if tensor_name in tensor_names:
                 raise ValueError(f'Found duplicated tensor with name {tensor_name}')
             tensor_names.add(tensor_name)
-            ggml_type = GGMLQuantizationType(raw_dtype[0])
+            raw_type_id = int(raw_dtype[0])
+            if not local_type_space and raw_type_id in GGML_UPSTREAM_TYPE_REMAP:
+                raw_type_id = GGML_UPSTREAM_TYPE_REMAP[raw_type_id]  # [TYPEMAP] upstream file
+            ggml_type = GGMLQuantizationType(raw_type_id)
             # use Python ints: np.prod on uint64 wraps silently on overflow
             n_elems = 1
             for dim in dims.tolist():
@@ -350,7 +367,9 @@ class GGUFReader:
             np_dims = tuple(reversed(dims.tolist()))
             block_size, type_size = GGML_QUANT_SIZES[ggml_type]
             n_bytes = n_elems * type_size // block_size
-            data_offs = int(start_offs + offset_tensor[0])
+            data_offs = start_offs + int(offset_tensor[0])
+            if data_offs + n_bytes > self.data.nbytes:
+                raise ValueError(f'Tensor {tensor_name} data exceeds file size {self.data.nbytes}')
             item_type: npt.DTypeLike
             if ggml_type == GGMLQuantizationType.F16:
                 item_count = n_elems

@@ -9,6 +9,7 @@
 #include "llama.h"
 
 #include <array>
+#include <functional>
 #include <list>
 #include <set>
 #include <sstream>
@@ -19,7 +20,10 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -198,6 +202,9 @@ enum common_params_speculative_user_field : uint32_t {
     COMMON_PARAMS_SPECULATIVE_USER_DRAFT_P_MIN          = 1 << 3, // --spec-draft-p-min
     COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP      = 1 << 4, // --spec-draft-vocab-map
     COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_HOT      = 1 << 5, // --spec-draft-vocab-hot
+    COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING       = 1 << 6, // --spec-draft-sampling
+    COMMON_PARAMS_SPECULATIVE_USER_COPY_FIRST           = 1 << 7, // --spec-copy-first
+    COMMON_PARAMS_SPECULATIVE_USER_COPY_JSON            = 1 << 8, // --spec-copy-json
 };
 
 // Grammar type enumeration
@@ -388,6 +395,9 @@ struct common_params_speculative_draft {
 
     std::string vocab_map = "auto"; // draft-only vocabulary shortlist for the MTP draft head: auto, auto:N, none or a map file
     int32_t vocab_hot = 0; // trailing entries of that map kept adaptive: repointed at ids seen in recent requests
+    // [#134 VOCABDEF] server: a slot whose text has more than this share of tokens outside the shortlist drafts over
+    // the full head, and returns to the shortlist when the share falls under half of it (negative = never, the default)
+    float   vocab_bypass = -1.0f;
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
@@ -423,8 +433,14 @@ struct common_params_speculative_draft {
     // MTP drafter attention window (default off)
     int32_t attn_window = 0;     // > 0: the MTP drafter attends only to its last attn_window positions (+ sinks)
     int32_t attn_sink   = -1;    // sink positions kept with attn_window (-1 = default 128)
+    // fork (WIN0LOAN): > attn_window = the window may grow at runtime up to this while device memory is free and gives
+    // it back (several slots, unified KV); -1 = up to the whole context; 0 = fixed window (default)
+    int32_t attn_window_max = 0;
     int32_t dspark_window      = 0;  // fork (DSPARKWIN): > 0: the DSpark drafter's full-attention layers keep a ring of the last N positions (+ sinks)
     int32_t dspark_window_sink = -1; // sink positions kept with dspark_window (-1 = default 128)
+    int32_t file_mtp_window    = 0;  // fork (DRAFTCAP): > 0: attention window for an MTP head shipped as a draft file (set only by the
+                                     // default 262144 cap when the slot ctx is above it; --spec-draft-window still acts on the in-model head)
+    bool    dflash2_tune       = false; // per-instance Qwen4 DFlash 2 tuning defaults (zero process-wide env pollution)
 
 };
 
@@ -448,6 +464,8 @@ struct common_params_speculative_ngram_cache {
     int32_t n_max = 0; // maximum number of tokens to draft (0 = the built-in default of the ngram-cache drafter)
     int32_t n_min = 0; // shorter drafts are discarded, the next implementation then drafts (0 = keep every draft)
 
+    float   hot_frac = 0.0f; // read-only cache fraction kept in RAM; zero loads the whole file
+
     bool    save_dynamic          = false;   // write the dynamic cache back to lookup_cache_dynamic (checkpoints and shutdown)
     int32_t save_dynamic_interval = 300;     // seconds between checkpoints of the dynamic cache (0 = only at shutdown)
     int32_t max_ngrams_dynamic    = 1000000; // live dynamic n-gram key limit; saves also prune by utility (0 = unlimited)
@@ -461,10 +479,17 @@ struct common_params_speculative_ngram_cache {
     uint64_t max_entries_context            = UINT64_MAX;
     uint64_t max_continuations_context      = UINT64_MAX;
 
+    // adaptive draft depth: the per-round draft cap moves in [n_min_adaptive, n_max] with the acceptance history
+    // (the draft-mtp-adaptive controller, common/speculative-adaptive.h)
+    bool    adaptive       = false;
+    int32_t n_min_adaptive = 3;
+
     // identity of the target vocab, stored in saved cache files and checked at load (0 = unknown, no check)
     uint32_t vocab_n_tokens = 0;
     uint64_t vocab_hash     = 0;
 };
+
+bool common_spec_tree_light(); // spec-tree-light.h: LLAMA_SPEC_TREE_LIGHT=1 and LLAMA_SPEC_TREE off
 
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
@@ -483,6 +508,8 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+
+    bool grammar_forced = false; // --spec-grammar-forced: cut drafts at the first grammar-rejected token, append forced tokens
 
     bool has_dft() const {
         return !draft.mparams.empty();
@@ -507,6 +534,35 @@ struct common_params_speculative {
     // the last tokens repeat earlier text (DFlash/DSpark drafters, see speculative-copy.h). -1 = auto (default): off
     // (opt-in: edit/quote work); LLAMA_SPEC_COPY_FIRST=N turns it on for a DSpark drafter with one slot, 0 = off.
     int32_t copy_first = -1;
+
+    // LLAMA_RTB_GDNSNAP (server, default off; speculative-copy-snap.h): copy-first spans roll back with one pre-span
+    // state snapshot instead of one snapshot per span token, so copy_first does not raise need_n_rs_seq(), and a span
+    // may stand in for the built-in MTP head
+    bool    copy_snap  = false;
+
+    // --spec-copy-json / LLAMA_SPEC_COPY_JSON=1 (default off): JSON-escape-aware 8-gram copy-spec for tool calls /
+    // structured code edits when exact token copy-first misses on \n / \" / \\ escaping or BPE boundary shifts.
+    bool    copy_json  = false;
+
+    // Auto-enabled DFlash 2 companion state for qwen4exp: retains pre-auto settings so VRAM fit can cleanly
+    // fall back to built-in MTP if headroom is tight (zero error on small cards or multi-user deep ctx).
+    bool        auto_qwen4_dflash2          = false;
+    uint32_t    auto_qwen4_n_nextn          = 0;
+    bool        auto_qwen4_saved_prob       = false;
+    int32_t     auto_qwen4_saved_n_max      = 3;
+    int32_t     auto_qwen4_saved_copy_first = -1;
+    int32_t     auto_qwen4_saved_copy_tail  = -1;
+    bool                            auto_qwen4_saved_copy_json  = false;
+    std::string                     auto_qwen4_saved_vocab_map  = "auto";
+    std::vector<ggml_backend_dev_t> auto_qwen4_saved_devices;
+
+    bool copy_json_enabled() const {
+        if (const char * e = std::getenv("LLAMA_SPEC_COPY_JSON"); e != nullptr && e[0] != '\0') {
+            return std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0 &&
+                   std::strcmp(e, "false") != 0 && std::strcmp(e, "no") != 0;
+        }
+        return copy_json;
+    }
 
     // per-token recurrent-state snapshots the target context must keep so that a partial draft
     // acceptance can roll the GDN/SSM state back in place (COMMON_CONTEXT_SEQ_RM_TYPE_RS).
@@ -553,17 +609,44 @@ struct common_params_speculative {
             }
         }
 
+        // [ENGAGEPATH] TREELITE-b: the leaf is one more row rolled back in place (the server arms it only while
+        // draft + 1 <= n_rs_seq), so a full-width draft needs one snapshot past n-max
+        if (n > 0 && common_spec_tree_light()) {
+            n += 1;
+        }
+
         if (copy_rs && copy_tail > 0 && n > 0) {
             n += (uint32_t) std::min(copy_tail, 16); // common_speculative_copy_params::TAIL_MAX
         }
 
         // copy-first: one snapshot per span token, so every partial span accept rolls back in place (the server caps
-        // the span at n_rs_seq); a recurrent snapshot of the targets it serves (Inkling2 short conv) is small
+        // the span at n_rs_seq); a recurrent snapshot of the targets it serves (Inkling2 short conv) is small.
+        // Opt-in LLAMA_SPEC_COPY_FIRST_DECOUPLE (0/unset=off, 1=cap 4, 2..8=explicit cap): allow copy-first spans
+        // to exceed MTP's draft.n_max (e.g. PIPESTOP_NMAX=3, copy_first=4 on shift-layout targets) without raising
+        // MTP's own draft width.
         if (copy_first > 0 && n > 0) {
-            n = std::max(n, (uint32_t) std::min(copy_first, 128)); // common_speculative_copy_params::FIRST_MAX
+            if (!copy_snap) {
+                n = std::max(n, (uint32_t) std::min(copy_first, 128)); // common_speculative_copy_params::FIRST_MAX
+            } else if (const int32_t dcap = copy_first_decouple_cap(); dcap > 0) {
+                n = std::max(n, (uint32_t) std::min(copy_first, dcap));
+            }
         }
 
         return n;
+    }
+
+    static int32_t copy_first_decouple_cap() {
+        const char * e = std::getenv("LLAMA_SPEC_COPY_FIRST_DECOUPLE");
+        if (!e || !*e) {
+            return 0;
+        }
+        errno = 0;
+        char * end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        if (errno != 0 || end == e || *end != '\0' || v <= 0) {
+            return 0;
+        }
+        return v == 1 ? 4 : (int32_t) std::min<long>(v, 8);
     }
 };
 
@@ -624,6 +707,7 @@ struct common_moe_cache_params {
     size_t budget_mib          = 0;
     bool mode_explicit         = false;
     bool fit_selected          = false;
+    uint32_t auto_reserve_mib  = 0;
     int32_t skip_tail          = 0; // --moe-skip-tail: 0 off, 1..9 lossy route-rank cutoff for missed experts
     bool    skip_tail_explicit = false;
     int     skip_preset        = -1; // --moe-skip: -1 unset, 0 off, 1 recommended
@@ -641,6 +725,9 @@ struct common_params {
     std::string card_preset_flags;
     bool card_preset_kv_default = true;
     bool card_preset_ctx_default = false;
+    // fork (DRAFTCAP): when the default draft window cap made the draft KV larger, the windows the fit steps down to
+    // (largest first, the old window last); empty = not engaged. common_init consumes it.
+    std::vector<int32_t> draft_window_ladder;
     bool card_preset_headless = false;
     bool card_preset_fit_target = false;
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
@@ -648,6 +735,9 @@ struct common_params {
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
     int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
     bool    n_ubatch_auto         = false; // fork UBDEFAULT: -ub/-b not given: common_init raises the ceiling on 24 GB cards
+    bool    ub_auto               = true;  // fork (UBALL): --no-ub-auto = the v0.8.0.1 ub rule (presets fixed; no preset / 24dense -np 1 = UBDEFAULT)
+    std::string n_ubatch_fixed_why;        // fork (UBALL): why the dynamic ub ceiling is off (log only; empty = auto)
+    std::string n_ubatch_cap_src;          // fork (UBALL): source of a preset peak cap (log/report only; empty = arch table)
     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode
@@ -674,7 +764,9 @@ struct common_params {
     int32_t main_gpu           = 0;     // the GPU that is used for scratch and small tensors
     float   tensor_split[128]  = {0};   // how split tensors should be distributed across GPUs
     bool    fit_params         = true;  // whether to fit unset model/context parameters to free device memory
+    bool    fit_ram_only       = false; // fork: launcher host RAM budget without device auto-fit (LLAMA_LAUNCHER_FIT_RAM=1)
     bool    n_cpu_moe_auto     = false; // --n-cpu-moe auto: fit resident expert layers into free VRAM (#224)
+    bool    n_cpu_moe_set      = false; // numeric --n-cpu-moe, including 0 (which adds no overrides)
     bool    fit_params_print   = false; // print the estimated required memory to run the model
     int32_t fit_params_min_ctx = 4096;  // minimum context size to set when trying to reduce memory use
 
@@ -774,6 +866,7 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
+    bool kv_unified_set    = false; // --kv-unified or --no-kv-unified was set
     int32_t n_seq_tree     = 0;     // UZU-1T (LLAMA_SPEC_TREE): extra target sequences for tree verify paths (server sets it, 0 = none)
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
@@ -800,9 +893,11 @@ struct common_params {
     uint32_t sj_kvarn_bits_v = 0;
     uint32_t sj_kvarn_tail   = 4096;
     uint32_t sj_kvarn_sink   = 128;
-    ggml_type sj_kvarn_staging_type = GGML_TYPE_TQ6_0; // intermediate tail precision; f16 is opt-in only
+    ggml_type sj_kvarn_staging_type = GGML_TYPE_TQ6_0; // intermediate tail precision; f16 is opt-in only; Gemma 4 defaults to q8_0 (common_init_result)
     ggml_type sj_kvarn_sink_type = GGML_TYPE_F16;      // separate F16 sink (TQ6 staging); q8_0 staging inherits
     bool      sj_kvarn_sink_type_set = false;          // --sjkvarn-sink-type given explicitly
+    bool      sj_kvarn_staging_type_set = false;       // --sjkvarn-staging-type (or --tiered-tq) given explicitly
+    bool      sj_kvarn_tail_from_preset = false;       // staging/sink type came from a card preset (not explicit; Gemma default wins)
     ggml_type sj_kvarn_body_type = GGML_TYPE_F32; // F32 sentinel selects scalar SJ-KVaRN records; I16 = trellis body; COUNT = auto (see llama.h)
     uint32_t sj_kvarn_tail_max = 8192;   // adaptive tail by default; 0 = fixed tail
     bool     sj_kvarn_tail_max_set = false; // --sjkvarn-tail-max given explicitly
@@ -812,6 +907,8 @@ struct common_params {
     std::string sj_kvarn_transform;  // EXPERIMENTAL WUSH-KV transform file (--sjkvarn-transform)
     uint32_t sj_kvarn_flush_chunk = 0; // groups per decode step while an adaptive-tail flush drains (0 = one flush)
     uint32_t kv_gpu_tokens = 32768; // fork: QSA layers keep this many KV cells on the GPU; 0 = keep all of them there
+    bool     kv_gpu_tokens_set = false; // --kv-gpu-tokens given explicitly (KVGPU: else the fit keeps a Qwen4 body on the card when it fits)
+    bool     kv_gpu_tokens_explicit = false; // --kv-gpu-tokens / LLAMA_ARG_KV_GPU_TOKENS given explicitly
     ggml_type cache_type_s = GGML_TYPE_F32; // recurrent (gated delta-net) state cache data type
 
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
@@ -877,9 +974,14 @@ struct common_params {
     int32_t cache_disk_mib      = 16384; // disk tier size limit in MiB, -1 = no limit (free-space guard only), 0 = disable
     int32_t cache_disk_min_free_mib = -1; // [#187] free space the disk tier leaves on its filesystem in MiB (-1 = 5% of the filesystem in [8 GiB, 32 GiB])
     float   cache_disk_min_free_pct = -1.0f; // ... or as a percentage of the filesystem (-1 = unset; set by --cache-disk-min-free N%)
+    int32_t heat_gate_high   = 0; // [#236] --heat-gate: pause between prompt chunks while the GPU is at or above this temperature (C), 0 = off
+    int32_t heat_gate_low    = 0; // [#236] ... until it is at or below this temperature (C)
+    int32_t heat_gate_device = 0; // [#236] GPU read by the heat gate: index among the server's GPU devices (CUDA order), matched to NVML by PCI bus id
     int32_t cache_ram_ckpt      = 4;     // RAM tier: newest context checkpoints kept per entry (+ log-spaced older), 0 = all
     std::string eval_cache_path;          // --eval-cache DIR: read-mostly folder of pre-built prompt states (empty = off)
     bool        eval_cache_build = false; // --eval-cache-build: requests may add entries to the eval-cache folder
+    bool    cache_admission     = false; // --cache-admission: restore a context checkpoint only when pc_admit::check() finds all of its state restorable
+    bool    cache_evict_value   = false; // --cache-evict value: evict RAM prompt-cache entries by prompt work saved per resident byte (default lru)
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
 
     // llama-connect params
@@ -927,6 +1029,7 @@ struct common_params {
     bool endpoint_slots   = true;
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;
+    bool endpoint_experts = false; // GET /experts: live MoE routing statistics
 
     // enable built-in tools
     std::vector<std::string> server_tools;
@@ -1019,6 +1122,12 @@ struct common_params {
     std::string tts_speaker_file = "";
 
     bool is_gen_docs = false; // whether we are running inside llama-gen-docs
+
+    static constexpr int32_t n_parallel_auto_slots = 4;
+
+    bool kv_unified_for_auto_slots() const {
+        return kv_unified_set ? kv_unified : !slot_ctx.empty() || kv_unified_per_slot > 0;
+    }
 };
 
 // call once at the start of a program if it uses libcommon
@@ -1278,6 +1387,10 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
+// SJTAIL: Gemma 4 SJ-KVaRN tail default (q8_0, sink inherits); every path that turns common_params into a context calls it
+bool common_sjkvarn_gemma_q8tail(const std::string & model_path); // arch gemma4 and LLAMA_SJKVARN_GEMMA_Q8TAIL not 0/false/off
+void common_sjkvarn_tail_default_apply(common_params & params);
+
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 // n_batch the context will get: raised to n_rs_seq + 2 when a drafter keeps recurrent-state snapshots.
@@ -1288,7 +1401,18 @@ bool common_params_should_fit_device_memory(const common_params & params);
 
 // apply --fit to mparams and cparams, no-op if params.fit_params is false
 void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams,
-        bool * verify_compact_fit_safe = nullptr);
+        bool * verify_compact_fit_safe = nullptr, size_t * verified_free_min_out = nullptr,
+        bool * auto_dflash2_fit_ok_out = nullptr);
+
+// Qwen4 (qwen4exp + SJ-KVaRN 4/4) auto-sized GPU KV page cache helpers (LLAMA_KVGPU_AUTO_SIZE=0 disables)
+bool     common_kvgpu_auto_size_enabled();
+size_t   common_kvgpu_auto_size_margin_bytes(size_t fit_target_bytes);
+uint32_t common_kvgpu_auto_size_search(
+        uint32_t kvgpu_min,
+        uint32_t max_ctx,
+        size_t   min_free_bytes,
+        bool     auto_size_enabled,
+        const std::function<bool(uint32_t kv_tokens, size_t & out_free_bytes)> & probe);
 
 struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams);
 
@@ -1310,7 +1434,14 @@ struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const commo
 // apply the MTP drafter attention-window options (--spec-draft-window, --spec-draft-window-sink)
 // to the llama_context_params of an MTP draft context; no-op when they are off
 void common_speculative_mtp_cparams(const common_params & params, llama_context_params & cparams);
+// [LAYERDRAFT] a separate-file MTP drafter under multi-device -sm layer is loaded on the device of the target's last layer
+// (no --device-draft, LLAMA_MTP_DRAFT_PIN != 0); _fit points the fit's drafter params at that device (devs/split own the arrays)
+bool common_speculative_mtp_pin_wanted(const common_params & params);
+void common_speculative_mtp_pin_fit(const common_params & params, llama_model_params & mparams,
+                                    std::vector<ggml_backend_dev_t> & devs, std::vector<float> & split);
 
+// fork (DRAFTCAP): apply the default cap window of an MTP head shipped as a draft file (params.speculative.draft.file_mtp_window)
+void common_speculative_mtp_file_cparams(const common_params & params, llama_context_params & cparams);
 // fork (DSPARKWIN): apply --spec-dspark-window / --spec-dspark-window-sink to the llama_context_params of a DSpark
 // draft context (the ring replaces the drafter's full-context full-attention KV); no-op when off
 void common_speculative_dspark_cparams(const common_params & params, llama_context_params & cparams);

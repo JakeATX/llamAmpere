@@ -72,6 +72,8 @@ add_library(${TARGET}
     chat-tts-norm.h
     chat.cpp
     chat.h
+    tool-args-repair.cpp
+    tool-args-repair.h
     common.cpp
     common.h
     console.cpp
@@ -103,20 +105,32 @@ add_library(${TARGET}
     ngram-map.h
     ngram-mod.cpp
     ngram-mod.h
+    nv-p0.cpp
+    nv-p0.h
     peg-parser.cpp
     peg-parser.h
+    preset-auto.cpp
+    preset-auto.h
     preset.cpp
     preset.h
+    prompt-cache-admission.h
     reasoning-budget.cpp
     reasoning-budget.h
     sampling.cpp
     sampling.h
     spec-defaults.cpp
     spec-defaults.h
+    spec-pipestop.h
     spec-tree.cpp
     spec-tree.h
+    spec-tree1seq.cpp
+    spec-tree1seq.h
+    spec-tree-light.cpp
+    spec-tree-light.h
     speculative.cpp
     speculative.h
+    speculative-copy-json.h
+    visspec.h
     subproc.cpp
     subproc.h
     trie.cpp

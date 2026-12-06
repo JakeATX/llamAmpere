@@ -23,6 +23,7 @@
 bool ggml_cuda_fattn_i8qk_enabled();
 bool ggml_cuda_fattn_i8qk_f16_enabled();
 bool ggml_cuda_fattn_i8qk_ext_enabled();
+bool ggml_cuda_fattn_i8qk_sj_enabled();   // GGML_CUDA_FA_I8QK_SJ=1 (opt-in, default off): SJ-KVaRN prefill i8qk incl. EXT
 int  ggml_cuda_fattn_i8qk_min_q();
 
 // Shape/type gate of the int8-QK route (the caller also checks that the op would take the f16 MMA route).

@@ -1,4 +1,5 @@
 #include "fattn-sjkvarn-verify.cuh"
+#include "ggml-inksj.h" // ggml_flash_attn_ext_is_sj_kunrot (LLAMA_INKKV_KUNROT)
 #include "fattn-sjkvarn-stream-pv16.cuh"
 #include "fattn-sjkvarn-direct-verify.cuh"
 
@@ -184,7 +185,7 @@ void ggml_cuda_flash_attn_ext_sj_kvarn_stream_pv16_run(ggml_backend_cuda_context
     if (ggml_cuda_fattn_sj_kvarn_rot(dst)) {
         ggml_cuda_pool_alloc<float> q_rot(ctx.pool(), ggml_nelements(dst->src[0]));
         ggml_tensor q2;
-        ggml_cuda_sj_kvarn_rot256_q_pass(ctx, dst->src[0], q_rot.ptr, &q2);
+        ggml_cuda_sj_kvarn_rot256_q_pass(ctx, dst->src[0], q_rot.ptr, &q2, ggml_flash_attn_ext_is_sj_kunrot(dst)); // KUNROT: Q stays un-rotated
         ggml_tensor d2 = *dst;
         d2.src[0] = &q2;
         run_pv16_rot<true>(ctx, &d2);
@@ -221,7 +222,7 @@ void ggml_cuda_flash_attn_ext_sj_kvarn_direct_verify_run(ggml_backend_cuda_conte
     if (ggml_cuda_fattn_sj_kvarn_rot(dst)) {
         ggml_cuda_pool_alloc<float> q_rot(ctx.pool(), ggml_nelements(dst->src[0]));
         ggml_tensor q2;
-        ggml_cuda_sj_kvarn_rot256_q_pass(ctx, dst->src[0], q_rot.ptr, &q2);
+        ggml_cuda_sj_kvarn_rot256_q_pass(ctx, dst->src[0], q_rot.ptr, &q2, ggml_flash_attn_ext_is_sj_kunrot(dst)); // KUNROT: Q stays un-rotated
         ggml_tensor d2 = *dst;
         d2.src[0] = &q2;
         run_direct_verify_rot<true>(ctx, &d2);

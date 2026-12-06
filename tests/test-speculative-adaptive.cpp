@@ -260,7 +260,117 @@ static void test_row_budget(void) {
     printf("test-speculative-adaptive: row budget OK\n");
 }
 
+// n-gram drafter wrapper (--spec-ngram-cache-adaptive)
+
+static void test_ngram_reset(void) {
+    common_speculative_ngram_depth d;
+
+    d.reset(7, 3);
+    assert(d.cap() == 3);
+    assert(d.n_max == 7 && d.n_min == 3);
+
+    // a floor above the ceiling is clamped to the ceiling
+    d.reset(2, 3);
+    assert(d.cap() == 2);
+    assert(d.n_min == 2);
+
+    // degenerate values are lifted to 1
+    d.reset(0, 0);
+    assert(d.cap() == 1);
+}
+
+static void test_ngram_neutral(void) {
+    common_speculative_ngram_depth d;
+    d.reset(7, 3);
+
+    // empty drafts are not fed
+    assert(!d.update(3, 0, 0));
+
+    // a short draft (stopped below the cap) that was fully accepted is neutral:
+    // no climb, and the climb streak is not broken either
+    for (int i = 0; i < 5; ++i) {
+        assert(d.update(3, 3, 3)); // full accept at the cap
+    }
+    assert(d.ctrl.n_climb == 5);
+    for (int i = 0; i < 100; ++i) {
+        assert(!d.update(3, 2, 2)); // short, fully accepted
+        assert(!d.update(3, 1, 1));
+    }
+    assert(d.cap() == 3);
+    assert(d.ctrl.n_climb == 5);
+
+    // the sixth full accept at the cap climbs from 3 to 4 (climb threshold 6 at depth 3)
+    assert(d.update(3, 3, 3));
+    assert(d.cap() == 4);
+    assert(d.ctrl.n_climb == 0);
+}
+
+static void test_ngram_miss_below_cap(void) {
+    common_speculative_ngram_depth d;
+    d.reset(7, 3);
+
+    // climb to 4
+    for (int i = 0; i < 6; ++i) {
+        d.update(3, 3, 3);
+    }
+    assert(d.cap() == 4);
+
+    // a miss in a draft that stopped below the cap is neutral: the cap did not limit it
+    for (int i = 0; i < 100; ++i) {
+        assert(!d.update(4, 2, 0));
+        assert(!d.update(4, 3, 1));
+    }
+    assert(d.cap() == 4);
+
+    // a miss in a draft that reached the cap is drop pressure (budget at depth 4 = 20): 4 per total miss
+    for (int i = 0; i < 4; ++i) {
+        assert(d.update(4, 4, 0));
+        assert(d.cap() == 4);
+    }
+    assert(d.update(4, 4, 0)); // pressure reaches 20
+    assert(d.cap() == 3);
+
+    // a round drafted under a server clamp below the controller's cap (n_draft < n_cap) is neutral too
+    assert(!d.update(3, 2, 2));
+    assert(!d.update(3, 2, 0));
+    assert(d.cap() == 3);
+
+    // never below the floor
+    for (int i = 0; i < 1000; ++i) {
+        d.update(3, 3, 0);
+    }
+    assert(d.cap() == 3);
+
+    // n_accepted above n_draft is clamped (a full accept at the cap)
+    for (int i = 0; i < 6; ++i) {
+        assert(d.update(3, 3, 9));
+    }
+    assert(d.cap() == 4);
+}
+
+static void test_ngram_ceiling(void) {
+    common_speculative_ngram_depth d;
+    d.reset(5, 3);
+
+    // a long streak of full accepts at the cap climbs to the ceiling and stays there
+    for (int i = 0; i < 1000; ++i) {
+        const int cap = d.cap();
+        d.update(cap, cap, cap);
+        assert(d.cap() <= 5);
+    }
+    assert(d.cap() == 5);
+
+    // drafts are never longer than the cap, but a defensive caller value above it does not break the bound
+    d.update(5, 8, 8);
+    assert(d.cap() == 5);
+}
+
 int main(void) {
+    test_ngram_reset();
+    test_ngram_neutral();
+    test_ngram_miss_below_cap();
+    test_ngram_ceiling();
+
     test_row_budget();
     test_reset();
     test_climb();

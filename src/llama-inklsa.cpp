@@ -52,16 +52,20 @@ const llama_inklsa_config & llama_inklsa_cfg() {
                 LLAMA_LOG_ERROR("%s: invalid INKLSA settings (block %lld must divide 256, sinks %lld a multiple of it)"
                         " - INKLSA off\n", __func__, (long long) c.block, (long long) c.sinks);
                 c.on = false;
-            } else {
-                LLAMA_LOG_WARN("%s: INKLSA on: keep %lld (%lld) keep_frac %.3f keep_max %lld pick %d comp %d block %lld window %lld sinks %lld"
-                        " min_kv %lld max_t %lld\n", __func__, (long long) c.keep, (long long) ((c.keep + 255)/256*256),
-                        c.keep_frac, (long long) c.keep_max, c.pick, (int) c.comp,
-                        (long long) c.block, (long long) c.window, (long long) c.sinks, (long long) c.min_kv,
-                        (long long) c.max_t);
             }
         }
+        c.host = c.on && inklsa_env("LLAMA_INKLSA_HOST", 0) != 0; // after validation: no host body with LSA off
         return c;
     }();
+    static std::atomic<int> logged{-1}; // outside the static init: the muted --fit pass must not use it up
+    if (cfg.on && llama_log_once(logged)) {
+        const llama_inklsa_config & c = cfg;
+        LLAMA_LOG_WARN("%s: INKLSA on: keep %lld (%lld) keep_frac %.3f keep_max %lld pick %d comp %d block %lld window %lld sinks %lld"
+                " min_kv %lld max_t %lld\n", __func__, (long long) c.keep, (long long) ((c.keep + 255)/256*256),
+                c.keep_frac, (long long) c.keep_max, c.pick, (int) c.comp,
+                (long long) c.block, (long long) c.window, (long long) c.sinks, (long long) c.min_kv,
+                (long long) c.max_t);
+    }
     return cfg;
 }
 
@@ -128,11 +132,12 @@ int64_t llama_inklsa_n_keep(int64_t n_kv) {
 
 namespace {
 struct inklsa_entry {
-    ggml_tensor *         t     = nullptr;
-    ggml_context *        ctx   = nullptr;
-    ggml_backend_buffer_t buf   = nullptr;
-    uint64_t              gen   = 0;
-    uint64_t              built = 0; // valid at creation
+    ggml_tensor *         t        = nullptr;
+    ggml_context *        ctx      = nullptr;
+    ggml_backend_buffer_t buf      = nullptr;
+    int64_t               n_stream = 1;
+    std::vector<uint64_t> gen;   // per-stream invalidation counter (size n_stream)
+    std::vector<uint64_t> built; // per-stream built epoch (equal to gen at creation = valid)
 };
 struct inklsa_state {
     std::mutex mtx;
@@ -144,18 +149,22 @@ inklsa_state & inklsa_st() {
 }
 } // namespace
 
-bool llama_inklsa_idx_get(const ggml_tensor * kcache, int64_t d, int64_t n_blk_cap, ggml_backend_buffer_type_t buft,
-        llama_inklsa_idx * out) {
+bool llama_inklsa_idx_get_stream(const ggml_tensor * kcache, int64_t d, int64_t idx_cap_per_stream, int64_t n_stream,
+        int32_t strm, ggml_backend_buffer_type_t buft, llama_inklsa_idx * out) {
+    if (n_stream < 1 || idx_cap_per_stream < 1) {
+        return false;
+    }
+    const int64_t total_rows = idx_cap_per_stream * n_stream;
     auto & s = inklsa_st();
     std::lock_guard<std::mutex> lock(s.mtx);
     auto & en = s.e[kcache];
-    if (en.t && (en.t->ne[0] != d || en.t->ne[1] != n_blk_cap)) {
+    if (en.t && (en.t->ne[0] != d || en.t->ne[1] != total_rows || en.n_stream != n_stream)) {
         return false;
     }
     if (!en.t) {
         ggml_init_params ip = { /*.mem_size =*/ 2*ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
         en.ctx = ggml_init(ip);
-        ggml_tensor * t = ggml_new_tensor_2d(en.ctx, GGML_TYPE_F16, d, n_blk_cap);
+        ggml_tensor * t = ggml_new_tensor_2d(en.ctx, GGML_TYPE_F16, d, total_rows);
         ggml_format_name(t, "inklsa_idx_%s", kcache->name);
         en.buf = ggml_backend_alloc_ctx_tensors_from_buft(en.ctx, buft);
         if (!en.buf) {
@@ -165,57 +174,106 @@ bool llama_inklsa_idx_get(const ggml_tensor * kcache, int64_t d, int64_t n_blk_c
             return false;
         }
         ggml_backend_buffer_clear(en.buf, 0);
-        en.t = t;
-        LLAMA_LOG_INFO("%s: INKLSA index for %s: %lld x %lld F16 (%.1f MiB)\n", __func__, kcache->name, (long long) d,
-                (long long) n_blk_cap, ggml_nbytes(t)/1048576.0);
+        en.t        = t;
+        en.n_stream = n_stream;
+        en.gen.assign((size_t) n_stream, 0);
+        en.built.assign((size_t) n_stream, 0);
+        LLAMA_LOG_INFO("%s: INKLSA index for %s: %lld x %lld (%lld streams x %lld) F16 (%.1f MiB)\n", __func__,
+                kcache->name, (long long) d, (long long) total_rows, (long long) n_stream,
+                (long long) idx_cap_per_stream, ggml_nbytes(t)/1048576.0);
     }
-    out->t     = en.t;
-    out->valid = en.built == en.gen;
-    out->epoch = en.gen;
+    out->t = en.t;
+    if (strm >= 0 && (int64_t) strm < en.n_stream) {
+        out->valid = en.built[(size_t) strm] == en.gen[(size_t) strm];
+        out->epoch = en.gen[(size_t) strm];
+    } else if (strm < 0) {
+        bool all_valid = true;
+        for (int64_t i = 0; i < en.n_stream; ++i) {
+            if (en.built[(size_t) i] != en.gen[(size_t) i]) {
+                all_valid = false;
+                break;
+            }
+        }
+        out->valid = all_valid;
+        out->epoch = en.gen.empty() ? 0 : en.gen[0];
+    } else {
+        return false;
+    }
     return true;
+}
+
+bool llama_inklsa_idx_get(const ggml_tensor * kcache, int64_t d, int64_t n_blk_cap, ggml_backend_buffer_type_t buft,
+        llama_inklsa_idx * out) {
+    return llama_inklsa_idx_get_stream(kcache, d, n_blk_cap, 1, 0, buft, out);
 }
 
 void llama_inklsa_idx_commit(const ggml_tensor * kcache, uint64_t epoch) {
     auto & s = inklsa_st();
     std::lock_guard<std::mutex> lock(s.mtx);
     auto it = s.e.find(kcache);
-    if (it != s.e.end() && it->second.gen == epoch) {
-        it->second.built = epoch;
+    if (it != s.e.end() && !it->second.gen.empty() && it->second.gen[0] == epoch) {
+        it->second.built[0] = epoch;
     }
 }
 
-void llama_inklsa_invalidate(const ggml_tensor * const * kcaches, size_t n) {
+void llama_inklsa_invalidate_stream(const ggml_tensor * const * kcaches, size_t n, int32_t strm) {
     auto & s = inklsa_st();
     std::lock_guard<std::mutex> lock(s.mtx);
+    auto bump = [&](inklsa_entry & en) {
+        if (strm < 0) {
+            for (auto & g : en.gen) {
+                g++;
+            }
+        } else if ((int64_t) strm < en.n_stream) {
+            en.gen[(size_t) strm]++;
+        }
+    };
     if (kcaches == nullptr || n == 0) {
         for (auto & it : s.e) {
-            it.second.gen++;
+            bump(it.second);
         }
         return;
     }
     for (size_t i = 0; i < n; ++i) {
         auto it = s.e.find(kcaches[i]);
         if (it != s.e.end()) {
-            it->second.gen++;
+            bump(it->second);
+        }
+    }
+}
+
+void llama_inklsa_invalidate(const ggml_tensor * const * kcaches, size_t n) {
+    llama_inklsa_invalidate_stream(kcaches, n, -1);
+}
+
+void llama_inklsa_reset_valid_stream(const ggml_tensor * const * kcaches, size_t n, int32_t strm) {
+    auto & s = inklsa_st();
+    std::lock_guard<std::mutex> lock(s.mtx);
+    auto reset = [&](inklsa_entry & en) {
+        if (strm < 0) {
+            for (int64_t i = 0; i < en.n_stream; ++i) {
+                en.built[(size_t) i] = en.gen[(size_t) i];
+            }
+        } else if ((int64_t) strm < en.n_stream) {
+            en.built[(size_t) strm] = en.gen[(size_t) strm];
+        }
+    };
+    if (kcaches == nullptr || n == 0) {
+        for (auto & it : s.e) {
+            reset(it.second);
+        }
+        return;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        auto it = s.e.find(kcaches[i]);
+        if (it != s.e.end()) {
+            reset(it->second);
         }
     }
 }
 
 void llama_inklsa_reset_valid(const ggml_tensor * const * kcaches, size_t n) {
-    auto & s = inklsa_st();
-    std::lock_guard<std::mutex> lock(s.mtx);
-    if (kcaches == nullptr || n == 0) {
-        for (auto & it : s.e) {
-            it.second.built = it.second.gen;
-        }
-        return;
-    }
-    for (size_t i = 0; i < n; ++i) {
-        auto it = s.e.find(kcaches[i]);
-        if (it != s.e.end()) {
-            it->second.built = it->second.gen;
-        }
-    }
+    llama_inklsa_reset_valid_stream(kcaches, n, -1);
 }
 
 void llama_inklsa_forget(const ggml_tensor * const * kcaches, size_t n) {

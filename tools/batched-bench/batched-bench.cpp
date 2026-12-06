@@ -47,7 +47,13 @@ int llama_batched_bench(int argc, char ** argv) {
     llama_model_params model_params = common_model_params_to_llama(params);
 
     // fork DEFSYNC: the arch defaults table's env values before the model load (common_init does this elsewhere)
-    common_arch_defaults_apply(params);
+    // Pass the true max sequence count so single_slot levers stay off on multi-sequence runs.
+    {
+        common_params dp = params;
+        dp.n_parallel = n_pl.empty() ? 1 : *std::max_element(n_pl.begin(), n_pl.end());
+        common_arch_defaults_apply(dp);
+    }
+    common_sjkvarn_tail_default_apply(params); // SJTAIL: Gemma 4 q8_0 tail, as common_init_result
 
     llama_model * model = llama_model_load_from_file(params.model.path.c_str(), model_params);
 

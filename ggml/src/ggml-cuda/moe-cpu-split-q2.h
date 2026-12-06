@@ -5,7 +5,7 @@ void dot_q2_0_q8_0(int n, float * s, const void * vx, const void * vy) {
     const block_q2_0 * x = (const block_q2_0 *) vx;
     const block_q8_0 * y = (const block_q8_0 *) vy;
     const int nb = n / QK2_0;
-#if defined(__AVX2__) && defined(__BMI2__)
+#if defined(__AVX2__) && defined(__BMI2__) && (defined(__x86_64__) || defined(_M_X64))
     const __m256i ones8 = _mm256_set1_epi8(1);
     const __m256i ones16 = _mm256_set1_epi16(1);
     __m256 acc = _mm256_setzero_ps();
@@ -54,6 +54,14 @@ void dot_q2_0_q8_0(int n, float * s, const void * vx, const void * vy) {
 // Four weight rows share each hidden block load. Same integer products as dot_q2_0_q8_0; the float sums group
 // differently (valid math).
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+inline float q2_f16_to_f32(uint16_t h) {
+#ifdef _MSC_VER
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h)));
+#else
+    return _cvtsh_ss(h);
+#endif
+}
+
 inline float hsum8(__m256 v) {
     __m128 h = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
     h = _mm_add_ps(h, _mm_movehl_ps(h, h));
@@ -133,7 +141,7 @@ void dot_q2_0_rows(int n, int nrows, const char * w, size_t row_bytes, const blo
                     _mm_prefetch((const char *) (x + ahead), _MM_HINT_T0);
                     _mm_prefetch((const char *) (x + ahead + 1) - 1, _MM_HINT_T0);
                 }
-                const float d = _cvtsh_ss(x->d);
+                const float d = q2_f16_to_f32(x->d);
                 long long c0, c1;
                 memcpy(&c0, x->qs, 8);
                 memcpy(&c1, x->qs + 8, 8);

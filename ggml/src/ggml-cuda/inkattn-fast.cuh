@@ -5,6 +5,7 @@
 // INKATTN-FAST (fork): SM86 occupancy & dead-tile-skipping decode kernel for Inkling 2 SWA/near windows.
 // Default ON; GGML_CUDA_INKATTN_FAST=0 = the baseline inkattn.cu kernel (kill switch).
 bool ggml_cuda_inkattn_fast_enabled();
+bool ggml_cuda_inkattn_fast_hc_enabled();
 
 void ggml_cuda_inkattn_fast_launch(
         ggml_backend_cuda_context & ctx,

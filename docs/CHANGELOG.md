@@ -2,6 +2,15 @@
 
 The "What's new" sections of earlier releases, moved here from the README as they were written. The newest release is in the [README](../README.md); full notes for each version are on the [releases page](https://github.com/JakeATX/llamAmpere/releases).
 
+## What's new in v0.8.0.6
+
+- **Qwen4-35B-A3B multi-user:** Fixed multi-slot boot failures (`-np 2` and up), split context cleanly across slots unless `--kv-unified` is passed, kept as many MoE layers resident on the GPU as fit instead of falling back all-or-nothing, kept 1,024 MiB free margin for multi-slot safety, fixed SJ-KVaRN post-image continuation (`--mmproj` HTTP 500), and parallelized n-gram table loading.
+
+## What's new in v0.8.0.5
+
+- **Qwen4-35B-A3B support:** Initial `qwen4exp` support with built-in MTP drafting, GPU-resident SJ-KVaRN 4/4 KV cache when all experts fit, and faster Ampere decode/prefill.
+- **Inkling 2 Mini multi-user:** `24ink-mu4` / `24ink -np 2..4` now keeps the DSpark drafter on by default whenever it fits within VRAM alongside the slot context.
+
 ## What's new in v0.8.0.4
 
 - Several requests at once: every card preset serves one request at a time unless you add `-np`; the server now says

@@ -2,9 +2,9 @@
 #include "common.cuh"
 
 // AI+ unit weights (AITk_U): row-slab reconstruct to f32 (original basis) + cuBLAS SGEMM on the backend's
-// handle (TF32 math). The matching weight-only control for a quantized type is GGML_CUDA_FORCE_CUBLAS_RT=1 plus
-// GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32 (dequant to f32 + the same cublasSgemm); without the second flag sm_86 runs the
-// quantized cuBLAS path in fp16 compute. No mmvq/mmq/mmf.
+// handle (TF32 math). The matching weight-only control for Q4_K/Q5_K/Q6_K/IQ4_XS is GGML_CUDA_DENSE_TC=1 plus
+// GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32 (dequant to f32 + the same cublasSgemm, at >= GGML_CUDA_DENSE_TC_MIN tokens);
+// without the second flag that path runs in bf16. No mmvq/mmq/mmf.
 void ggml_cuda_mul_mat_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 #define GGML_CUDA_AI4_GRP_MAX 8   // = ai4k::MMV_GRP_MAX
 // [INKDENSE] grouped decode mmv over n MUL_MATs that share src1 (false = not taken, nothing launched)
@@ -35,6 +35,22 @@ int  ggml_cuda_ai4_prefill_variant(const ggml_backend_cuda_context & ctx, ggml_t
 // MUL_MAT_ID over an AI+ unit expert stack (device-side routing, only the selected experts are read)
 // y_into != nullptr: write the routed pairs into y_into (same layout as dst) and leave skipped pairs untouched
 void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, float * y_into = nullptr);
+// Opt-in fused gate_up MUL_MAT_ID -> SwiGLU -> act128 epilogue (GGML_CUDA_AI4_SWIGLU_EPI=1, default off).
+bool ggml_cuda_mul_mat_id_ai4_swiglu_epi(ggml_backend_cuda_context & ctx, const ggml_tensor * gu,
+        ggml_tensor * glu, const ggml_cgraph * cgraph, int last_idx);
+
+// GGML_CUDA_MOE_DISTINCT_STATS=1 (diagnostic, default off): host count of the distinct experts each MoE layer visit
+// routes to (ai4.cu). It reads the routed ids back after a stream sync, so every batch then runs eagerly (no CUDA
+// graph capture or replay, see ggml_cuda_graph_rows_reject).
+static inline bool ggml_cuda_moe_distinct_stats_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_MOE_DISTINCT_STATS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+// print the MOE_DISTINCT lines gathered so far (no-op when off or nothing new)
+void ggml_cuda_moe_distinct_stats_flush();
 
 // true when ggml_cuda_mul_mat_id_ai4 would take the host-routed reference path (GGML_CUDA_AI4_REF=1 or pre-Ampere)
 bool ggml_cuda_ai4_id_needs_sync(int cc, ggml_type t);
@@ -55,7 +71,7 @@ void ggml_cuda_moe_ai_quantize(const float * x, int64_t rows, int64_t K, char * 
 // projections are stored by this launch or (prev / prev2 = the hit pass filters of up / gate, val 1) by that earlier
 // pass; false (nothing launched) when the route tiles exceed the counter table. group = false keeps the routes of
 // one expert in their own blocks (no grouped slab-per-warp launch).
-bool ggml_cuda_moe_ai_table_supported(ggml_type type, int64_t K, int64_t M, int64_t n_tok);
+bool ggml_cuda_moe_ai_table_supported(ggml_type type, int64_t K, int64_t M, int64_t n_tok, int cc = -1);
 bool ggml_cuda_moe_ai_table_mmv(const void * const * table, ggml_type type, const char * act, const int32_t * ids,
         float * dst, int64_t K, int64_t M, int64_t n_used, int64_t n_tok, int64_t ne11, int64_t ids_stride,
         int n_expert, const uint8_t * filter, int filter_val, cudaStream_t stream,

@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -81,6 +82,7 @@ struct llama_model_loader {
     static const int TENSOR_SKIP_IF_VIRTUAL = 1 << 3;
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
+    static const int TENSOR_NO_SCALE        = 1 << 6; // this weight takes no dequantization scale
 
     int n_kv      = 0;
     int n_tensors = 0;
@@ -96,6 +98,7 @@ struct llama_model_loader {
     bool load_mtp;
     bool use_moe_arena = false;
     uint32_t moe_arena_layers = 0;
+    uint32_t n_phys_trunk_layers = UINT32_MAX;
     // fork (FNFALLBACK): set when load_moe_arena refused to pin the experts (0 = pinned or no arena model)
     size_t moe_unpinned_bytes = 0;  // expert bytes left in model file pages
     size_t moe_unpinned_need  = 0;  // usable RAM the pin needed at load
@@ -103,8 +106,11 @@ struct llama_model_loader {
     // fork: per-tensor answer to "is every F32 router value exactly BF16-representable" (low 16 bits zero)
     mutable std::unordered_map<std::string, bool> router_bf16_exact;
     bool router_bf16_exact_check(const char * name) const;
+    // [HCCOMPACT] LLAMA_QWEN_HC_Q8=1 and t is a Flash-Next HC projection weight
+    bool hc_q8_wanted(llm_tensor t) const;
     std::set<const ggml_tensor *> arena_tensors;
-    std::unique_ptr<llama_moe_arena> load_moe_arena(llama_progress_callback callback, void * user_data, bool fit_ram = false);
+    std::unique_ptr<llama_moe_arena> load_moe_arena(llama_progress_callback callback, void * user_data, bool fit_ram = false,
+            bool fit_ram_full_arena = false);
 
     // handle TENSOR_READ_LAZY
     // use case: keep PLE / engrams embd tensors on disk, read them on demand
@@ -190,6 +196,9 @@ struct llama_model_loader {
 
     std::map<ctx_key, ggml_context_ptr, ctx_key_comparator> ctx_map;
 
+    // buffer types of the matmul weights, their scales are placed with them
+    std::unordered_map<std::string, ggml_backend_buffer_type_t> matmul_weight_bufts;
+
     // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;
     size_t n_offload_repack_skipped = 0; // #201: CPU-overridden weights on GPU layers kept in host layout
@@ -260,6 +269,17 @@ struct llama_model_loader {
             const std::vector<int64_t> & ne,
             bool required,
             bool allow_reshape) const;
+
+    // Tracks skipped tensor names so weight and sidecar passes never double-skip.
+    std::unordered_set<std::string> skipped_tensors;
+
+    bool skip_tensor_meta(const struct ggml_tensor * t_meta, const char * reason = "unused");
+
+    void skip_weight_sidecars(const LLM_TN_IMPL & tn);
+
+    bool is_tensor_skipped(const std::string & name) const {
+        return skipped_tensors.count(name) > 0;
+    }
 
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,

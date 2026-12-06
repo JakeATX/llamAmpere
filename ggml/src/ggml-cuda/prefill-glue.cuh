@@ -21,7 +21,8 @@ void ggml_cuda_prefill_invalidate_ptr(ggml_backend_cuda_context & ctx, const voi
 // Cached quantized activations (AI+, NVFP4PF, MMQ q8_1). take: true only when src1 (or a contiguous same-data view of
 // it), its data pointer, the row count, K and the layout all match an entry of this graph eval.
 bool ggml_cuda_prefill_ai4_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t n_rows, int K,
-        int xsh, int variant, const int8_t * & q, const float * & s);
+        int xsh, int variant, const int8_t * & q, const float * & s, int consume_uses = 1);
+void ggml_cuda_prefill_assert_not_skipped(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1);
 bool ggml_cuda_prefill_nvfp4_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t n_rows, int K,
         int kf, const int8_t * & xq, const float * & xs);
 bool ggml_cuda_prefill_mmq_take(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t n_rows, int K,
@@ -31,10 +32,14 @@ bool ggml_cuda_prefill_mmq_take(ggml_backend_cuda_context & ctx, const ggml_tens
 bool ggml_cuda_prefill_situ_launch(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int last,
         const ggml_tensor * g, const ggml_tensor * u, ggml_tensor * out, const ink_situ_params & p);
 bool ggml_cuda_try_fuse_prefill_glu(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i);
-int  ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i);
+int  ggml_cuda_try_fuse_prefill_norm(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i,
+        const ggml_cgraph * look_graph = nullptr, int look_skip_begin = -1, int look_skip_end = -1);
 // depth mix + norm: true = an entry for mul was created; quantize into q / s (kf = 0: AI+ H256, 32 / 64: NVFP4PF)
 bool ggml_cuda_prefill_try_mix_norm_actq(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int last,
         const ggml_tensor * mul, int & kf, int8_t ** q, float ** s);
+// Fused gate_up MUL_MAT_ID -> SwiGLU -> act128 epilogue: reserves an act128 PLAIN (xsh=0, variant=0) entry for glu.
+bool ggml_cuda_prefill_ai4_swiglu_epi_reserve(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
+        const ggml_tensor * glu, int8_t * & q, float * & s);
 
 // Direct kernel launchers (also used by bench-prefill-glue). All write the f32 output and the quantized activation.
 GGML_BACKEND_API void ggml_cuda_prefill_launch_glu_ai4(

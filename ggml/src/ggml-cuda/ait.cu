@@ -33,11 +33,14 @@
 // GGML_CUDA_AIT4_EARLY_X=1 loads each activation vector before decoding its weight group.
 // GGML_CUDA_AIT4_BOUNDS=1 sets the plain decode thread bound to 384 for a larger register budget.
 #include "ait.cuh"
+#include "path-log.cuh"
 #include <atomic>
 #include <cstdio>
+#include "ait-v8.cuh"
 #include <set>
 #include <tuple>
 #include "ait-mm.cuh"
+#include "ait-pf-do.cuh"
 #include "ai4.cuh"
 #include "convert.cuh"
 #include "ggml.h"
@@ -939,6 +942,33 @@ static bool ait_cta_ok(int M, int K, int nsm, int warps) {
     return lmin >= 1 && lmin + 1 <= S && warps * lmin >= S + 1;
 }
 
+struct ait_v8_stock_args {
+    dim3 grid;
+    dim3 block;
+    size_t cta_smem;
+    cudaStream_t stream;
+    const char * w;
+    const int8_t * xq;
+    const float * sa;
+    float * Y;
+    int M;
+    int K;
+    int k;
+    float * partial;
+    unsigned int * tcnt;
+    int det;
+};
+
+template <int NT>
+static void ait_v8_launch_stock(void * p) {
+    const ait_v8_stock_args & s = *static_cast<const ait_v8_stock_args *>(p);
+    if (s.k == 3) {
+        k_ait_mmv<3, NT, true><<<s.grid, s.block, s.cta_smem, s.stream>>>(s.w, s.xq, s.sa, s.Y, s.M, s.K, nullptr, 0, s.partial, s.tcnt, s.det);
+    } else {
+        k_ait_mmv<4, NT, true><<<s.grid, s.block, s.cta_smem, s.stream>>>(s.w, s.xq, s.sa, s.Y, s.M, s.K, nullptr, 0, s.partial, s.tcnt, s.det);
+    }
+}
+
 template <int NT>
 static void ait_fast_nt(ggml_backend_cuda_context & ctx, const uint8_t * W, const float * X, float * Y, int M, int K, int k, int warps,
         int code) {
@@ -1048,6 +1078,28 @@ static void ait_fast_nt(ggml_backend_cuda_context & ctx, const uint8_t * W, cons
         }
     }
     k_ait_actq<NT><<<NT * S, 64, 0, stream>>>(X, W, xq.get(), sa.get(), actq_zero, M, K, k);
+    if constexpr (NT == 7 || NT == 8) {
+        const bool v8_eligible = (k == 3 || k == 4) && code == 0 && full && ordered &&
+            !fuse && !use_v && occ == 0 && !ait_kernel_exp && !neighbor4 && warps == 12;
+        const int v8_det = cta ? cta_mode : 0;
+        if (v8_eligible && ggml_cuda_ait_v8_enabled()) {
+            const int kern_iters = ggml_cuda_ait_v8_kern_abba_iters(stream);
+            if (kern_iters > 0) {
+                ait_v8_stock_args sargs = { grid, block, cta_smem, stream, w, xq.get(), sa.get(), Y, M, K, k, partial, tcnt, v8_det };
+                if (ggml_cuda_ait_v8_kern_abba(ctx, w, xq.get(), sa.get(), Y, M, K, k, NT, partial, v8_det, kern_iters, ait_v8_launch_stock<NT>, &sargs)) {
+                    finish();
+                    return;
+                }
+            }
+            if (ggml_cuda_ait_v8_try(ctx, w, xq.get(), sa.get(), Y, M, K, k, NT, partial, v8_det)) {
+                finish();
+                return;
+            }
+        }
+        if (v8_eligible && ggml_cuda_ait_v8_log_enabled()) {
+            ggml_cuda_ait_v8_log_stock(M, K, k, NT, v8_det);
+        }
+    }
     static const bool bounds4 = ait_env_int("GGML_CUDA_AIT4_BOUNDS", 0) == 1;
     if (bounds4 && k == 4 && code == 0 && full && warps <= 12 && occ == 0) {
         k_ait_mmv<4, NT, true, 0, 0, 4, false, false, false, false, false, false, false, true><<<grid, block, 0, stream>>>(w, xq.get(), sa.get(), Y, M, K, nullptr, 0, partial);
@@ -1556,7 +1608,7 @@ static __global__ void __launch_bounds__(64) k_ait_actq_t(const float * __restri
     }
 }
 
-template <int KB, int NB, int Gi, int PC = 0, int NC = 16>
+template <int KB, int NB, int Gi, int PC = 0, int NC = 16, bool CK = false>  // CK: cand path (GGML_CUDA_LOWBIT_INK=0)
 static __device__ __forceinline__ void ait_group_mq(uint4 (&buf)[4][2], const int G, const bool pf, const char * gp, const int (&off)[2],
         const int r, const char * bs, int (&c)[2][NB][4], const char * tsm = nullptr, const uint32_t lo = 0) {
     using namespace aitk;
@@ -1588,44 +1640,78 @@ static __device__ __forceinline__ void ait_group_mq(uint4 (&buf)[4][2], const in
             mma_s8(c[0][nb], a[0][0], a[0][1], a[0][2], a[0][3], b.x, b.y);
             mma_s8(c[1][nb], a[1][0], a[1][1], a[1][2], a[1][3], b.x, b.y);
         }
-        return;
-    }
-    uint32_t Lv[4][8];
+    } else if constexpr (CK) {
+        // cand: all four Lv rows decoded before the packs
+        uint32_t Lv[4][8];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t R0 = comp(cur0, i), R1 = comp(cur1, i);
-        const uint32_t A = __funnelshift_r(R0, R1, r);
-        uint32_t F1 = A;
-        if constexpr (!ONE) {
-            F1 = __funnelshift_r(A, R1 >> r, 4 * KB);
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t R0 = comp(cur0, i), R1 = comp(cur1, i);
+            const uint32_t A = __funnelshift_r(R0, R1, r);
+            uint32_t F1 = A;
+            if constexpr (!ONE) {
+                F1 = __funnelshift_r(A, R1 >> r, 4 * KB);
+            }
+            Lv[i][0] = st1<KB, 0>(A, F1); Lv[i][1] = st1<KB, 1>(A, F1); Lv[i][2] = st1<KB, 2>(A, F1); Lv[i][3] = st1<KB, 3>(A, F1);
+            Lv[i][4] = st1<KB, 4>(A, F1); Lv[i][5] = st1<KB, 5>(A, F1); Lv[i][6] = st1<KB, 6>(A, F1); Lv[i][7] = st1<KB, 7>(A, F1);
         }
-        Lv[i][0] = st1<KB, 0>(A, F1); Lv[i][1] = st1<KB, 1>(A, F1); Lv[i][2] = st1<KB, 2>(A, F1); Lv[i][3] = st1<KB, 3>(A, F1);
-        Lv[i][4] = st1<KB, 4>(A, F1); Lv[i][5] = st1<KB, 5>(A, F1); Lv[i][6] = st1<KB, 6>(A, F1); Lv[i][7] = st1<KB, 7>(A, F1);
-    }
-    uint32_t a[2][4];
+        uint32_t a[2][4];
 #pragma unroll
-    for (int u = 0; u < 2; ++u) {
+        for (int u = 0; u < 2; ++u) {
 #pragma unroll
-        for (int hs = 0; hs < 2; ++hs) {
+            for (int hs = 0; hs < 2; ++hs) {
 #pragma unroll
-            for (int h8 = 0; h8 < 2; ++h8) {
-                const int j = (2 * u + h8) * 2;
-                a[u][2 * hs + h8] = pack4(Lv[2 * hs][j], Lv[2 * hs][j + 1], Lv[2 * hs + 1][j], Lv[2 * hs + 1][j + 1]);
+                for (int h8 = 0; h8 < 2; ++h8) {
+                    const int j = (2 * u + h8) * 2;
+                    a[u][2 * hs + h8] = pack4(Lv[2 * hs][j], Lv[2 * hs][j + 1], Lv[2 * hs + 1][j], Lv[2 * hs + 1][j + 1]);
+                }
             }
         }
-    }
-    const char * bg = bs + G * (NB * 8 * 32);
+        const char * bg = bs + G * (NB * 8 * 32);
 #pragma unroll
-    for (int nb = 0; nb < NB; ++nb) {
-        const uint2 b = *reinterpret_cast<const uint2 *>(bg + nb * 8 * 32);
-        mma_s8(c[0][nb], a[0][0], a[0][1], a[0][2], a[0][3], b.x, b.y);
-        mma_s8(c[1][nb], a[1][0], a[1][1], a[1][2], a[1][3], b.x, b.y);
+        for (int nb = 0; nb < NB; ++nb) {
+            const uint2 b = *reinterpret_cast<const uint2 *>(bg + nb * 8 * 32);
+            mma_s8(c[0][nb], a[0][0], a[0][1], a[0][2], a[0][3], b.x, b.y);
+            mma_s8(c[1][nb], a[1][0], a[1][1], a[1][2], a[1][3], b.x, b.y);
+        }
+    } else {
+        uint32_t a[2][4];
+#pragma unroll
+        for (int hs = 0; hs < 2; ++hs) {
+            uint32_t Lv[2][8];
+#pragma unroll
+            for (int r2 = 0; r2 < 2; ++r2) {
+                const int i = 2 * hs + r2;
+                const uint32_t R0 = comp(cur0, i), R1 = comp(cur1, i);
+                const uint32_t A = __funnelshift_r(R0, R1, r);
+                uint32_t F1 = A;
+                if constexpr (!ONE) {
+                    F1 = __funnelshift_r(A, R1 >> r, 4 * KB);
+                }
+                Lv[r2][0] = st1<KB, 0>(A, F1); Lv[r2][1] = st1<KB, 1>(A, F1); Lv[r2][2] = st1<KB, 2>(A, F1); Lv[r2][3] = st1<KB, 3>(A, F1);
+                Lv[r2][4] = st1<KB, 4>(A, F1); Lv[r2][5] = st1<KB, 5>(A, F1); Lv[r2][6] = st1<KB, 6>(A, F1); Lv[r2][7] = st1<KB, 7>(A, F1);
+            }
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+#pragma unroll
+                for (int h8 = 0; h8 < 2; ++h8) {
+                    const int j = (2 * u + h8) * 2;
+                    a[u][2 * hs + h8] = pack4(Lv[0][j], Lv[0][j + 1], Lv[1][j], Lv[1][j + 1]);
+                }
+            }
+        }
+        const char * bg = bs + G * (NB * 8 * 32);
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+            const uint2 b = *reinterpret_cast<const uint2 *>(bg + nb * 8 * 32);
+            mma_s8(c[0][nb], a[0][0], a[0][1], a[0][2], a[0][3], b.x, b.y);
+            mma_s8(c[1][nb], a[1][0], a[1][1], a[1][2], a[1][3], b.x, b.y);
+        }
     }
 }
 
 // SPL (GGML_CUDA_AIT_MIDT_SPLIT, 9..32 tokens): split-K. blockIdx.z owns the K slices [S z / nz, S (z + 1) / nz) and writes its
 // fp32 partial to plane z of Y ([nz][T][M]); k_ait_mmq_red adds the planes in z order. nz = 1 writes Y itself.
-template <int KB, int NB, int PC = 0, int NC = 16, bool SPL = false>
+template <int KB, int NB, int PC = 0, int NC = 16, bool SPL = false, bool CK = false>  // CK: cand path (GGML_CUDA_LOWBIT_INK=0)
 static __global__ void __launch_bounds__(256, 1) k_ait_mmq(const char * __restrict__ W, const int8_t * __restrict__ X,
         const float * __restrict__ SA, float * __restrict__ Y, const int M, const int K, const int T) {
     using namespace aitk;
@@ -1652,15 +1738,27 @@ static __global__ void __launch_bounds__(256, 1) k_ait_mmq(const char * __restri
     }
 
     // staging with cp.async (no registers held across the compute): element e = tid + 256 i -> group G = e / (2 TN),
-    // token e % (2 TN) / 2, 16-byte half e % 2; tokens past T are zero-filled (src size 0)
+    // token e % (2 TN) / 2, 16-byte half e % 2; tokens past T are zero-filled (src size 0).
+    // When 256 % (2 * TN) != 0 (e.g. NB = 3, 5, 6, 7), keep the cp.async loop rolled so nvcc does not hoist
+    // NV distinct 64-bit addresses + predicates across the ks loop (which spilled 8-40 B at NB = 6, 7).
     const uint32_t sm0 = (uint32_t) __cvta_generic_to_shared(sm);
     auto issue_slice = [&](int ks, int buf_i) {
+        if constexpr (256 % (2 * TN) == 0 || CK) {  // CK: cand, always unrolled
 #pragma unroll
-        for (int i = 0; i < NV; ++i) {
-            const int e = threadIdx.x + 256 * i, G = e / (2 * TN), w = e - G * 2 * TN, n = n0 + (w >> 1);
-            const int8_t * src = X + ((int64_t) (16 * ks + G) * T + (n < T ? n : 0)) * 32 + 16 * (w & 1);
-            const uint32_t dst = sm0 + buf_i * SLB + 16 * e;
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(dst), "l"(src), "r"(n < T ? 16 : 0));
+            for (int i = 0; i < NV; ++i) {
+                const int e = threadIdx.x + 256 * i, G = e / (2 * TN), w = e - G * 2 * TN, n = n0 + (w >> 1);
+                const int8_t * src = X + ((int64_t) (16 * ks + G) * T + (n < T ? n : 0)) * 32 + 16 * (w & 1);
+                const uint32_t dst = sm0 + buf_i * SLB + 16 * e;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(dst), "l"(src), "r"(n < T ? 16 : 0));
+            }
+        } else {
+#pragma unroll 1
+            for (int i = 0; i < NV; ++i) {
+                const int e = threadIdx.x + 256 * i, G = e / (2 * TN), w = e - G * 2 * TN, n = n0 + (w >> 1);
+                const int8_t * src = X + ((int64_t) (16 * ks + G) * T + (n < T ? n : 0)) * 32 + 16 * (w & 1);
+                const uint32_t dst = sm0 + buf_i * SLB + 16 * e;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(dst), "l"(src), "r"(n < T ? 16 : 0));
+            }
         }
         asm volatile("cp.async.commit_group;");
     };
@@ -1706,10 +1804,10 @@ static __global__ void __launch_bounds__(256, 1) k_ait_mmq(const char * __restri
             }
 #pragma unroll
             for (int G4 = 0; G4 < 16; G4 += 4) {
-                ait_group_mq<KB, NB, 0, PC, NC>(buf, G4 + 0, G4 + 4 < 16 || more, gp, off, r, bs, c, tsm, lo);
-                ait_group_mq<KB, NB, 1, PC, NC>(buf, G4 + 1, G4 + 5 < 16 || more, gp, off, r, bs, c, tsm, lo);
-                ait_group_mq<KB, NB, 2, PC, NC>(buf, G4 + 2, G4 + 6 < 16 || more, gp, off, r, bs, c, tsm, lo);
-                ait_group_mq<KB, NB, 3, PC, NC>(buf, G4 + 3, G4 + 7 < 16 || more, gp, off, r, bs, c, tsm, lo);
+                ait_group_mq<KB, NB, 0, PC, NC, CK>(buf, G4 + 0, G4 + 4 < 16 || more, gp, off, r, bs, c, tsm, lo);
+                ait_group_mq<KB, NB, 1, PC, NC, CK>(buf, G4 + 1, G4 + 5 < 16 || more, gp, off, r, bs, c, tsm, lo);
+                ait_group_mq<KB, NB, 2, PC, NC, CK>(buf, G4 + 2, G4 + 6 < 16 || more, gp, off, r, bs, c, tsm, lo);
+                ait_group_mq<KB, NB, 3, PC, NC, CK>(buf, G4 + 3, G4 + 7 < 16 || more, gp, off, r, bs, c, tsm, lo);
             }
             float rs[2][2];
 #pragma unroll
@@ -1750,12 +1848,24 @@ static __global__ void __launch_bounds__(256, 1) k_ait_mmq(const char * __restri
 }
 
 // AIT2P (PC != 0): the table after the two staged slices; TN 32: 32 + 64 KB, TN 64: 64 KB + the 8-copy u32 table (32 KB)
+// GGML_CUDA_LOWBIT_INK=0: the cand kernel (CK = true), instantiated only where it differs (PC == 0 or a rolled staging loop)
+template <int KB, int NB, int PC>
+static constexpr bool ait_mmq_ck_differs() {
+    return PC == 0 || 256 % (16 * NB) != 0;
+}
 template <int KB, int NB, int PC = 0, int NC = 16>
 static void ait_mmq_launch(const char * W, const int8_t * xq, const float * sa, float * Y, int M, int K, int T, cudaStream_t stream) {
     constexpr int TN = 8 * NB, SMEM = 2 * 16 * TN * 32 + aitk::ptab_bytes<PC, NC>();
     static_assert(SMEM <= 99 * 1024, "smem");
-    CUDA_SET_SHARED_MEMORY_LIMIT((k_ait_mmq<KB, NB, PC, NC>), SMEM);
     const dim3 grid((unsigned) ((T + TN - 1) / TN), (unsigned) ((M / 32 + 7) / 8)), block(256);
+    if constexpr (ait_mmq_ck_differs<KB, NB, PC>()) {
+        if (!ggml_cuda_lowbit_ink()) {
+            CUDA_SET_SHARED_MEMORY_LIMIT((k_ait_mmq<KB, NB, PC, NC, false, true>), SMEM);
+            k_ait_mmq<KB, NB, PC, NC, false, true><<<grid, block, SMEM, stream>>>(W, xq, sa, Y, M, K, T);
+            return;
+        }
+    }
+    CUDA_SET_SHARED_MEMORY_LIMIT((k_ait_mmq<KB, NB, PC, NC>), SMEM);
     k_ait_mmq<KB, NB, PC, NC><<<grid, block, SMEM, stream>>>(W, xq, sa, Y, M, K, T);
 }
 
@@ -1774,22 +1884,32 @@ static __global__ void k_ait_mmq_red(const float * __restrict__ P, float * __res
 
 // mid-T launch (9..32 tokens, or 9..64 with GGML_CUDA_AIT_MIDT_MAX_T=64; AIT2/3/4): token tile 8 NB >= T (one token tile)
 // and sp K splits on blockIdx.z
-template <int KB, int NB>
-static void ait_mmq_launch_midt(ggml_backend_cuda_context & ctx, const char * W, const int8_t * xq, const float * sa, float * Y,
+template <int KB, int NB, bool CK>
+static void ait_mmq_launch_midt_k(ggml_backend_cuda_context & ctx, const char * W, const int8_t * xq, const float * sa, float * Y,
         int M, int K, int T, int sp, cudaStream_t stream) {
     constexpr int TN = 8 * NB, SMEM = 2 * 16 * TN * 32;
     GGML_ASSERT(T <= TN && sp >= 1 && sp <= K / 512);
-    CUDA_SET_SHARED_MEMORY_LIMIT((k_ait_mmq<KB, NB, 0, 16, true>), SMEM);
+    CUDA_SET_SHARED_MEMORY_LIMIT((k_ait_mmq<KB, NB, 0, 16, true, CK>), SMEM);
     const unsigned gy = (unsigned) ((M / 32 + 7) / 8);
     const dim3 block(256);
     if (sp == 1) {
-        k_ait_mmq<KB, NB, 0, 16, true><<<dim3(1, gy, 1), block, SMEM, stream>>>(W, xq, sa, Y, M, K, T);
+        k_ait_mmq<KB, NB, 0, 16, true, CK><<<dim3(1, gy, 1), block, SMEM, stream>>>(W, xq, sa, Y, M, K, T);
         return;
     }
     const int64_t n = (int64_t) T * M;
     ggml_cuda_pool_alloc<float> part(ctx.pool(ggml_cuda_get_device()), (size_t) (sp * n));
-    k_ait_mmq<KB, NB, 0, 16, true><<<dim3(1, gy, (unsigned) sp), block, SMEM, stream>>>(W, xq, sa, part.get(), M, K, T);
+    k_ait_mmq<KB, NB, 0, 16, true, CK><<<dim3(1, gy, (unsigned) sp), block, SMEM, stream>>>(W, xq, sa, part.get(), M, K, T);
     k_ait_mmq_red<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(part.get(), Y, n, sp);
+}
+// GGML_CUDA_LOWBIT_INK=0: the cand kernel (CK = true; PC == 0 here, so it always differs)
+template <int KB, int NB>
+static void ait_mmq_launch_midt(ggml_backend_cuda_context & ctx, const char * W, const int8_t * xq, const float * sa, float * Y,
+        int M, int K, int T, int sp, cudaStream_t stream) {
+    if (!ggml_cuda_lowbit_ink()) {
+        ait_mmq_launch_midt_k<KB, NB, true>(ctx, W, xq, sa, Y, M, K, T, sp, stream);
+        return;
+    }
+    ait_mmq_launch_midt_k<KB, NB, false>(ctx, W, xq, sa, Y, M, K, T, sp, stream);
 }
 
 // GGML_CUDA_AIT_MMQ = token tile of the batch kernel: 64 (default; mmq1 2026-10-23: 512 tokens ait4 729 vs 1052 us at 32, ait2 651 vs 880) or 32; 0 = the reference path (reconstruct + SGEMM)
@@ -1866,6 +1986,9 @@ static bool ait_mmq(ggml_backend_cuda_context & ctx, const uint8_t * W, const fl
             default:         ait_mmq_launch_midt<4, 8>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
         }
         CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    if (code == 0 && ggml_cuda_ait_pf_do_try(ctx, w, xq.get(), sa.get(), Y, T, M, K, k, code)) {
         return true;
     }
     // GGML_CUDA_AIT_MMQ_FIT (default 1 = on, Jake 2026-11-14; 0 = off), AIT2P (code 1) only: 9..16 tokens run a 16-token tile, 17..32 a 32-token tile
@@ -2030,6 +2153,7 @@ void ggml_cuda_mul_mat_ait(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     if (!exact && !ref && ait_mmq(ctx, (const uint8_t *) src0->data, (const float *) src1->data, (float *) dst->data, T, (int) M, (int) K, k, code)) {
         return;
     }
+    ggml_cuda_path_log(exact ? "ait-ref-exact" : "ait-ref", src0, T);   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=1): reconstruct + cuBLAS Sgemm
     static const int  slice = ait_env_int("GGML_CUDA_AIT_ASLICE", 512);
     static const int  mib   = ait_env_int("GGML_CUDA_AIT_SLAB_MIB", 256);
     GGML_ASSERT(slice == 512 || slice == 256);

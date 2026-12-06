@@ -506,10 +506,10 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) ampere_mmv_turbo(
             const uint32_t f1 = __funnelshift_r(ta[g + 8], ta[g + 7], sh);
             const uint32_t f2 = __funnelshift_r(tb[g],     tb[gp],    sh);
             const uint32_t f3 = __funnelshift_r(tb[g + 8], tb[g + 7], sh);
-            a[0] = levels4_swar_tri_s8<AIT_MUL_4>(f0 >> 8, f0 & 0xFFFFu);
-            a[1] = levels4_swar_tri_s8<AIT_MUL_4>(f1 >> 8, f1 & 0xFFFFu);
-            a[2] = levels4_swar_tri_s8<AIT_MUL_4>(f2 >> 8, f2 & 0xFFFFu);
-            a[3] = levels4_swar_tri_s8<AIT_MUL_4>(f3 >> 8, f3 & 0xFFFFu);
+            a[0] = levels4_swar_tri_s8<AIT_MUL_4>((f0 >> 8) & 0xFFFFu, f0 & 0xFFFFu);
+            a[1] = levels4_swar_tri_s8<AIT_MUL_4>((f1 >> 8) & 0xFFFFu, f1 & 0xFFFFu);
+            a[2] = levels4_swar_tri_s8<AIT_MUL_4>((f2 >> 8) & 0xFFFFu, f2 & 0xFFFFu);
+            a[3] = levels4_swar_tri_s8<AIT_MUL_4>((f3 >> 8) & 0xFFFFu, f3 & 0xFFFFu);
         } else if constexpr (MODE == MODE_QUAD_LUT_S8) {
             // Tile (4*j + t) whole-row layout (PERM order): a[0]/a[2] = row g cols 0..3 / 4..7;
             // a[1]/a[3] = row g+8 cols 0..3 / 4..7. Matches USE_PERM_B (!XPERM) and pre-permuted Xq (XPERM).

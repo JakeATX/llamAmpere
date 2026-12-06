@@ -1,4 +1,5 @@
 #include "llama-memory-hybrid-iswa.h"
+#include "llama-verify-ragged.h"
 #include "llama-io.h"
 
 #include "llama-impl.h"
@@ -74,7 +75,8 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recr(il); }
             : filter_recr
-    )) {}
+    )),
+    ragged_arch((model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) && !v_trans) {} // the loop graph = the inkling2 graph per visit; -fa off (v_trans) has no ragged attention
 
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     do {
@@ -97,6 +99,12 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
 
+        // LLAMA_VERIFY_RAGGED: unequal verify widths of several streams in one ubatch (rows max 0 = off)
+        // the graph side exists for Inkling 2 (models/inkling2.cpp) on the shift rollback layout (rs_max = the set's rows - 1)
+        const bool rag_graph = ragged_arch && !mem_recr->rs_ring && !mem_recr->gdn_replay &&
+                               (mem_recr->n_rs_seq == 0 || mem_recr->rs_shift_skip);
+        balloc.set_split_ragged(mem_attn->get_base()->get_n_stream() == 1 || !rag_graph ? 0 : llama_verify_ragged_rows_max(),
+                LLAMA_VERIFY_RAGGED_TOTAL_MAX);
         while (true) {
             llama_ubatch ubatch;
 
@@ -121,9 +129,13 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
             }
 
             rsplit.advance(ubatch, balloc.get_split_cut());
+            if (ubatch.is_ragged()) {
+                llama_verify_ragged_note(ubatch.data->seq_rows);
+            }
 
             ubatches.push_back(std::move(ubatch)); // NOLINT
         }
+        balloc.set_split_ragged(0, 0);
 
         if (balloc.get_n_used() < balloc.get_n_tokens()) {
             // failed to find a suitable split
@@ -364,6 +376,11 @@ bool llama_memory_hybrid_iswa_context::apply() {
     res = res & ctx_recr->apply();
 
     return res;
+}
+
+bool llama_memory_hybrid_iswa_context::update_needs_reserve() const {
+    return (ctx_attn && ctx_attn->get_status() != LLAMA_MEMORY_STATUS_NO_UPDATE && ctx_attn->update_needs_reserve()) ||
+           (ctx_recr && ctx_recr->get_status() != LLAMA_MEMORY_STATUS_NO_UPDATE && ctx_recr->update_needs_reserve());
 }
 
 llama_memory_status llama_memory_hybrid_iswa_context::get_status() const {

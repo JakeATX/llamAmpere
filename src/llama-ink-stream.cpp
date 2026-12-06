@@ -2,6 +2,7 @@
 #include "llama-ink-host.h"
 #include "llama-moe-cache.h"
 
+#include "ggml-aif25v3.h"
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-nvme.h"
@@ -24,12 +25,24 @@ static std::vector<ggml_tensor *> ink_stream_layer_experts(const llama_layer & l
 static bool ink_stream_host_weight(const ggml_tensor * t) {
     if (t->buffer == nullptr || t->data == nullptr || t->view_src != nullptr || t->extra != nullptr ||
             ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
-            !ggml_backend_buffer_is_host(t->buffer) || !ggml_is_contiguous(t)) {
+            !ggml_backend_buffer_is_host(t->buffer) ||
+            !(ggml_is_contiguous(t) ||
+              (ggml_is_contiguous_to_2(t) && t->ne[2] > 0 && t->ne[3] == 1 &&
+               (size_t) t->nb[2] >= (size_t) t->nb[1] * (size_t) t->ne[1]))) {
         return false;
     }
     // repacked CPU layouts differ from the device layout
     const char * bname = ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
     return !strstr(bname, "REPACK") && !strstr(bname, "AMX") && !strstr(bname, "KLEIDI");
+}
+
+static bool ink_stream_supports_interleaved_nb2(const ggml_tensor * t) {
+    return (ggml_ai4_rate(t->type) != 0 && ggml_ai4v2_chunks(t->type) != 4) ||
+            t->type == GGML_TYPE_AI65NL || ggml_is_aif25_v3(t->type);
+}
+
+static size_t ink_stream_packed_bytes(const ggml_tensor * t) {
+    return (size_t) t->nb[1] * (size_t) t->ne[1] * (size_t) t->ne[2];
 }
 
 static int ink_stream_env(const char * name, int def) {
@@ -41,7 +54,7 @@ bool llama_ink_stream::wanted(const llama_model & model) {
     if (ink_stream_env("LLAMA_INK_STREAM", 1) == 0) {
         return false;
     }
-    return model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
+    return model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_QWEN4EXP;
 }
 
 llama_ink_stream::llama_ink_stream(const llama_model & model, ggml_backend_t backend_gpu) : backend_gpu(backend_gpu) {
@@ -60,10 +73,11 @@ llama_ink_stream::llama_ink_stream(const llama_model & model, ggml_backend_t bac
     const size_t align = std::max<size_t>(256, ggml_backend_buft_get_alignment(buft_dev));
 
     const int n_layer = (int) model.layers.size();
+    const int n_trunk = std::min(n_layer, (int) model.hparams.n_layer());
     visits.resize(n_layer);
     view_of.resize(n_layer);
     size_t n_views = 0;
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = 0; il < n_trunk; ++il) {
         auto experts = ink_stream_layer_experts(model.layers[il]);
         if (experts.empty() || !std::all_of(experts.begin(), experts.end(), ink_stream_host_weight)) {
             continue; // resident (or no) experts: the normal path
@@ -78,18 +92,97 @@ llama_ink_stream::llama_ink_stream(const llama_model & model, ggml_backend_t bac
             continue;
         }
         visit & v = visits[il];
-        size_t off = 0;
-        for (const ggml_tensor * t : experts) {
-            off = GGML_PAD(off, align);
-            v.host.push_back(t);
-            v.offs.push_back(off);
-            // the device alloc size (MMQ row padding) plus a zeroed tail, as the cache banks and the op offload copies keep;
-            // other visits of the slot lay out their tensors differently, so this tail is zeroed again on every upload
-            const size_t alloc = ggml_backend_buft_get_alloc_size(buft_dev, t) + 512;
-            v.tails.push_back(alloc - ggml_nbytes(t));
-            off += alloc;
+        const size_t stride0 = (size_t) experts[0]->nb[2];
+        const int64_t ne2_0  = experts[0]->ne[2];
+        const bool any_strided = std::any_of(experts.begin(), experts.end(), [](const ggml_tensor * t) {
+            return (size_t) t->nb[2] > (size_t) t->nb[1] * (size_t) t->ne[1];
+        });
+        bool can_interleave = any_strided && ne2_0 > 0 && stride0 >= 16 && (stride0 % 16) == 0 &&
+                (size_t) ne2_0 <= SIZE_MAX / stride0 &&
+                std::all_of(experts.begin(), experts.end(), [&](const ggml_tensor * t) {
+            return t->buffer == experts[0]->buffer &&
+                    (size_t) t->nb[2] == stride0 && t->ne[2] == ne2_0 && t->ne[3] == 1 &&
+                    (size_t) t->nb[3] == stride0 * (size_t) ne2_0 &&
+                    ink_stream_supports_interleaved_nb2(t);
+        });
+        const char * min_base = (const char *) experts[0]->data;
+        if (can_interleave) {
+            for (const ggml_tensor * t : experts) {
+                if ((uintptr_t) t->data < (uintptr_t) min_base) {
+                    min_base = (const char *) t->data;
+                }
+            }
+            if (((uintptr_t) min_base % 16) != 0) {
+                can_interleave = false;
+            }
+            std::vector<std::pair<size_t, size_t>> ranges;
+            ranges.reserve(experts.size());
+            size_t max_end   = 0;
+            size_t max_extra = 0;
+            for (size_t idx = 0; can_interleave && idx < experts.size(); ++idx) {
+                const ggml_tensor * t = experts[idx];
+                const size_t off   = (size_t) ((const char *) t->data - min_base);
+                const size_t slice = (size_t) t->nb[1] * (size_t) t->ne[1];
+                if ((uintptr_t) t->data < (uintptr_t) min_base || off >= stride0 || slice > stride0 - off || (off % 16) != 0) {
+                    can_interleave = false;
+                    break;
+                }
+                ranges.emplace_back(off, off + slice);
+                max_end = std::max(max_end, off + slice);
+                ggml_tensor tmp = *t;
+                tmp.nb[2] = (size_t) t->nb[1] * (size_t) t->ne[1];
+                tmp.nb[3] = tmp.nb[2] * (size_t) t->ne[2];
+                const size_t packed = ink_stream_packed_bytes(t);
+                const size_t alloc_compact = ggml_backend_buft_get_alloc_size(buft_dev, &tmp);
+                if (alloc_compact > packed) {
+                    max_extra = std::max(max_extra, alloc_compact - packed);
+                }
+            }
+            if (can_interleave) {
+                const size_t base_span = (size_t) (ne2_0 - 1) * stride0;
+                if (max_end > SIZE_MAX - base_span) {
+                    can_interleave = false;
+                }
+            }
+            if (can_interleave) {
+                std::sort(ranges.begin(), ranges.end());
+                for (size_t i = 1; i < ranges.size(); ++i) {
+                    if (ranges[i].first < ranges[i - 1].second) {
+                        can_interleave = false;
+                        break;
+                    }
+                }
+            }
+            if (can_interleave) {
+                v.interleaved      = true;
+                v.interleaved_base = min_base;
+                v.interleaved_span = (size_t) (ne2_0 - 1) * stride0 + max_end;
+                v.interleaved_tail = std::max<size_t>(512, max_extra);
+                for (const ggml_tensor * t : experts) {
+                    v.host.push_back(t);
+                    v.offs.push_back((size_t) ((const char *) t->data - min_base));
+                    v.tails.push_back(0);
+                }
+                slot_size = std::max(slot_size, GGML_PAD(v.interleaved_span + v.interleaved_tail, align));
+            }
         }
-        slot_size = std::max(slot_size, GGML_PAD(off, align));
+        if (!v.interleaved) {
+            size_t off = 0;
+            for (const ggml_tensor * t : experts) {
+                off = GGML_PAD(off, align);
+                v.host.push_back(t);
+                v.offs.push_back(off);
+                // Compact slot allocation even when host nb[2] is strided; pass a compact descriptor to get_alloc_size.
+                ggml_tensor tmp = *t;
+                tmp.nb[2] = (size_t) t->nb[1] * (size_t) t->ne[1];
+                tmp.nb[3] = tmp.nb[2] * (size_t) t->ne[2];
+                const size_t packed = ink_stream_packed_bytes(t);
+                const size_t alloc  = ggml_backend_buft_get_alloc_size(buft_dev, &tmp) + 512;
+                v.tails.push_back(alloc - packed);
+                off += alloc;
+            }
+            slot_size = std::max(slot_size, GGML_PAD(off, align));
+        }
         order.push_back(il);
         n_views += experts.size();
     }
@@ -173,7 +266,11 @@ llama_ink_stream::llama_ink_stream(const llama_model & model, ggml_backend_t bac
                 return;
             }
             ggml_tensor * view = ggml_new_tensor(ctx_meta, t->type, GGML_MAX_DIMS, t->ne);
-            GGML_ASSERT(view->nb[1] == t->nb[1] && view->nb[2] == t->nb[2]);
+            if (v.interleaved) {
+                view->nb[2] = t->nb[2];
+                view->nb[3] = t->nb[3];
+            }
+            GGML_ASSERT(view->nb[1] == t->nb[1] && (v.interleaved ? view->nb[2] == t->nb[2] : (size_t) view->nb[2] == (size_t) t->nb[1] * (size_t) t->ne[1]));
             ggml_format_name(view, "ink_stream.%d.%s", il, t->name);
             v.views.push_back(view);
             view_of[il][t] = view;
@@ -201,7 +298,9 @@ llama_ink_stream::llama_ink_stream(const llama_model & model, ggml_backend_t bac
         }
     }
 
-    direct_on = ink_stream_env("LLAMA_INK_STREAM_DIRECT", 0) != 0;
+    const char * direct_env = getenv("LLAMA_INK_STREAM_DIRECT");
+    const int direct_def = model.arch == LLM_ARCH_QWEN4EXP ? 1 : 0;
+    direct_on = (direct_env && direct_env[0] ? atoi(direct_env) : direct_def) != 0;
     n_workers = std::clamp(ink_stream_env("LLAMA_INK_STREAM_THREADS", 4), 1, 32);
     piece_max = (size_t) std::clamp(ink_stream_env("LLAMA_INK_STREAM_PIECE_MIB", 8), 1, 256) << 20;
     init_ok = true;
@@ -249,10 +348,6 @@ void llama_ink_stream::set_cache(const llama_moe_cache * c) {
 }
 
 void llama_ink_stream::free_pipeline() {
-    if (buf_zeros) {
-        ggml_backend_buffer_free(buf_zeros);
-        buf_zeros = nullptr;
-    }
     if (!threads.empty()) {
         {
             std::lock_guard<std::mutex> lk(mtx);
@@ -266,6 +361,10 @@ void llama_ink_stream::free_pipeline() {
     }
     if (backend_copy) {
         ggml_backend_synchronize(backend_copy);
+    }
+    if (buf_zeros) {
+        ggml_backend_buffer_free(buf_zeros);
+        buf_zeros = nullptr;
     }
     for (auto & w : wst) {
         for (int b = 0; b < 2; ++b) {
@@ -352,20 +451,32 @@ bool llama_ink_stream::prepare() {
         size_t max_tail = 0;
         for (int il : order) {
             visit & v = visits[il];
-            bool pinned = true;
-            for (size_t i = 0; i < v.host.size(); ++i) {
-                pinned = pinned && llama_ink_host_pinned(v.host[i]->data, ggml_nbytes(v.host[i]));
-                max_tail = std::max(max_tail, v.tails[i]);
+            if (v.interleaved) {
+                const bool pinned = llama_ink_host_pinned(v.interleaved_base, v.interleaved_span);
+                v.direct      = pinned;
+                v.direct_span = pinned ? v.interleaved_span : 0;
+                max_tail = std::max(max_tail, v.interleaved_tail);
+            } else {
+                bool pinned = true;
+                bool compact = true;
+                for (size_t i = 0; i < v.host.size(); ++i) {
+                    const ggml_tensor * t = v.host[i];
+                    const size_t slice  = (size_t) t->nb[1] * (size_t) t->ne[1];
+                    const size_t packed = slice * (size_t) t->ne[2];
+                    compact = compact && (size_t) t->nb[2] == slice;
+                    pinned  = pinned && compact && llama_ink_host_pinned(t->data, packed);
+                    max_tail = std::max(max_tail, v.tails[i]);
+                }
+                v.direct = pinned;
+                v.direct_span = 0;
+                const size_t span = pinned ? llama_ink_host_layer_span(v.host[0]->data, buft_dev) : 0;
+                bool same = span > 0 && v.offs[0] == 0 && span == v.offs.back() + ink_stream_packed_bytes(v.host.back()) + v.tails.back() &&
+                        span <= slot_size && llama_ink_host_pinned(v.host[0]->data, span);
+                for (size_t i = 0; i < v.host.size() && same; ++i) {
+                    same = (size_t) ((const char *) v.host[i]->data - (const char *) v.host[0]->data) == v.offs[i];
+                }
+                v.direct_span = same ? span : 0;
             }
-            v.direct = pinned;
-            v.direct_span = 0;
-            const size_t span = pinned ? llama_ink_host_layer_span(v.host[0]->data, buft_dev) : 0;
-            bool same = span > 0 && v.offs[0] == 0 && span == v.offs.back() + ggml_nbytes(v.host.back()) + v.tails.back() &&
-                    span <= slot_size && llama_ink_host_pinned(v.host[0]->data, span);
-            for (size_t i = 0; i < v.host.size() && same; ++i) {
-                same = (size_t) ((const char *) v.host[i]->data - (const char *) v.host[0]->data) == v.offs[i];
-            }
-            v.direct_span = same ? span : 0;
             n_direct      += v.direct ? 1 : 0;
             n_direct_span += v.direct_span ? 1 : 0;
         }
@@ -420,11 +531,11 @@ bool llama_ink_stream::arm() {
     std::fill(issued.begin(), issued.end(), -1);
     assign_slots();
     for (int il : order) {
-        if (res_want > 0) {
+        visit & v = visits[il];
+        if (res_want > 0 || v.interleaved) {
             ok = ok && place_views(il);
         } else {
             // port: without CORERES the views are allocated as in the cand base (ggml_backend_tensor_alloc, init_tensor)
-            visit & v = visits[il];
             for (size_t i = 0; i < v.views.size() && ok; ++i) {
                 ok = ggml_backend_tensor_alloc(buf_slot, v.views[i], base + v.slot*slot_size + v.offs[i]) == GGML_STATUS_SUCCESS;
             }
@@ -466,11 +577,27 @@ bool llama_ink_stream::place_views(int il) {
     if (!buf) {
         return false;
     }
-    char * base = (char *) ggml_backend_buffer_get_base(buf) + (size_t) (v.slot >= 2 ? v.slot - 2 : v.slot)*slot_size;
+    char * base    = (char *) ggml_backend_buffer_get_base(buf) + (size_t) (v.slot >= 2 ? v.slot - 2 : v.slot)*slot_size;
+    char * buf_end = (char *) ggml_backend_buffer_get_base(buf) + ggml_backend_buffer_get_size(buf);
+    if (v.interleaved) {
+        if (base + v.interleaved_span + v.interleaved_tail > buf_end) {
+            return false;
+        }
+        for (size_t i = 0; i < v.views.size(); ++i) {
+            ggml_tensor * t = v.views[i];
+            const size_t extent = t->ne[2] > 0 ? (size_t) (t->ne[2] - 1) * (size_t) t->nb[2] + (size_t) t->nb[1] * (size_t) t->ne[1] : 0;
+            if (v.offs[i] + extent > v.interleaved_span) {
+                return false;
+            }
+            t->buffer = buf;
+            t->data   = base + v.offs[i];
+        }
+        return true;
+    }
     for (size_t i = 0; i < v.views.size(); ++i) {
         ggml_tensor * t = v.views[i];
         char * d = base + v.offs[i];
-        if (d + ggml_nbytes(t) + v.tails[i] > (char *) ggml_backend_buffer_get_base(buf) + ggml_backend_buffer_get_size(buf)) {
+        if (d + ink_stream_packed_bytes(t) + v.tails[i] > buf_end) {
             return false;
         }
         t->buffer = buf;
@@ -621,12 +748,18 @@ void llama_ink_stream::issue(int il, ggml_backend_t backend) {
         {
             std::lock_guard<std::mutex> ls(mtx_stream);
             if (v.direct_span > 0) {
-                ggml_backend_tensor_set_async(backend_copy, raw[s], v.host[0]->data, 0, v.direct_span);
+                const void * src = v.interleaved ? (const void *) v.interleaved_base : v.host[0]->data;
+                ggml_backend_tensor_set_async(backend_copy, raw[s], src, 0, v.direct_span);
                 bytes = v.direct_span;
+                if (v.interleaved && v.interleaved_tail > 0) {
+                    const char * zeros = (const char *) ggml_backend_buffer_get_base(buf_zeros);
+                    ggml_backend_tensor_set_async(backend_copy, raw[s], zeros, v.direct_span, v.interleaved_tail);
+                    bytes += v.interleaved_tail;
+                }
             } else {
                 const char * zeros = (const char *) ggml_backend_buffer_get_base(buf_zeros);
                 for (size_t i = 0; i < v.host.size(); ++i) {
-                    const size_t nb = ggml_nbytes(v.host[i]);
+                    const size_t nb = ink_stream_packed_bytes(v.host[i]);
                     ggml_backend_tensor_set_async(backend_copy, raw[s], v.host[i]->data, v.offs[i], nb);
                     if (v.tails[i] > 0) {
                         ggml_backend_tensor_set_async(backend_copy, raw[s], zeros, v.offs[i] + nb, v.tails[i]);
@@ -647,14 +780,47 @@ void llama_ink_stream::issue(int il, ggml_backend_t backend) {
         return;
     }
     static const std::vector<char> zeros(64u << 10, 0);
-    for (size_t i = 0; i < v.host.size(); ++i) {
-        const ggml_tensor * t = v.host[i];
-        const size_t nb = ggml_nbytes(t);
-        for (size_t o = 0; o < nb; o += piece_max) {
-            pieces.push_back({ (const char *) t->data + o, v.offs[i] + o, std::min(piece_max, nb - o) });
+    if (v.interleaved) {
+        for (size_t o = 0; o < v.interleaved_span; o += piece_max) {
+            pieces.push_back({ v.interleaved_base + o, o, std::min(piece_max, v.interleaved_span - o) });
         }
-        for (size_t o = 0; o < v.tails[i]; o += zeros.size()) {
-            pieces.push_back({ zeros.data(), v.offs[i] + nb + o, std::min(zeros.size(), v.tails[i] - o) });
+        for (size_t o = 0; o < v.interleaved_tail; o += zeros.size()) {
+            pieces.push_back({ zeros.data(), v.interleaved_span + o, std::min(zeros.size(), v.interleaved_tail - o) });
+        }
+    } else {
+        for (size_t i = 0; i < v.host.size(); ++i) {
+            const ggml_tensor * t = v.host[i];
+            const size_t slice  = (size_t) t->nb[1] * (size_t) t->ne[1];
+            const size_t packed = slice * (size_t) t->ne[2];
+            if ((size_t) t->nb[2] == slice) {
+                for (size_t o = 0; o < packed; o += piece_max) {
+                    pieces.push_back({ (const char *) t->data + o, v.offs[i] + o, std::min(piece_max, packed - o) });
+                }
+            } else if (slice <= piece_max) {
+                const size_t k_per_piece = std::max<size_t>(1, piece_max / slice);
+                for (int64_t e = 0; e < t->ne[2]; e += (int64_t) k_per_piece) {
+                    const size_t n_exp = std::min<size_t>(k_per_piece, (size_t) (t->ne[2] - e));
+                    pieces.push_back({
+                        (const char *) t->data + (size_t) e * (size_t) t->nb[2],
+                        v.offs[i] + (size_t) e * slice,
+                        n_exp * slice,
+                        nullptr,
+                        slice,
+                        (size_t) t->nb[2],
+                    });
+                }
+            } else {
+                for (int64_t e = 0; e < t->ne[2]; ++e) {
+                    const char * src_e = (const char *) t->data + (size_t) e * (size_t) t->nb[2];
+                    const size_t dst_e = v.offs[i] + (size_t) e * slice;
+                    for (size_t o = 0; o < slice; o += piece_max) {
+                        pieces.push_back({ src_e + o, dst_e + o, std::min(piece_max, slice - o) });
+                    }
+                }
+            }
+            for (size_t o = 0; o < v.tails[i]; o += zeros.size()) {
+                pieces.push_back({ zeros.data(), v.offs[i] + packed + o, std::min(zeros.size(), v.tails[i] - o) });
+            }
         }
     }
     req_slot = s;
@@ -672,6 +838,14 @@ void llama_ink_stream::issue(int il, ggml_backend_t backend) {
 // Same bytes in the slot as a full upload. Called with mtx held, after the copy stream waits for ev_free.
 bool llama_ink_stream::issue_kept(int il) {
     const visit & v = visits[il];
+    if (v.interleaved) {
+        return false; // MoE cache banks hold compact experts, not an interleaved layer stride
+    }
+    for (const ggml_tensor * w : v.host) {
+        if ((size_t) w->nb[2] != (size_t) w->nb[1] * (size_t) w->ne[1]) {
+            return false; // compact slot layout cannot take strided host nb[2] runs
+        }
+    }
     const int s = v.slot;
     struct run {
         int64_t e0;
@@ -855,7 +1029,12 @@ void llama_ink_stream::worker(int w) {
             if (ws.used[b]) {
                 ggml_backend_event_synchronize(ws.ev[b]); // the previous upload from this staging buffer is done
             }
-            if (nvme == nullptr || !nvme->read(p.src, p.len, ws.data[b])) {
+            if (p.src_stride > 0) {
+                const char * src_ptr = p.src;
+                for (size_t o = 0; o < p.len; o += p.slice_bytes, src_ptr += p.src_stride) {
+                    memcpy(ws.data[b] + o, src_ptr, p.slice_bytes);
+                }
+            } else if (nvme == nullptr || !nvme->read(p.src, p.len, ws.data[b])) {
                 memcpy(ws.data[b], p.src, p.len);
             }
             {
@@ -891,11 +1070,36 @@ bool llama_ink_stream::upload_wait(const std::vector<upload> & list) {
     for (const upload & u : list) {
         // the copy stream's async set takes the device's own buffer type only (like the slots)
         // fork (PLOAN): or the device's VMM buffer type (the banks with LLAMA_INK_PLOAN=1)
-        if (!u.dst || !u.dst->buffer || (ggml_backend_buffer_get_type(u.dst->buffer) != buft_dev &&
+        if (!u.dst || !u.dst->buffer || (!u.src && u.len > 0) ||
+                (ggml_backend_buffer_get_type(u.dst->buffer) != buft_dev &&
                     (!buft_elastic || ggml_backend_buffer_get_type(u.dst->buffer) != buft_elastic)) ||
-                u.dst_offs + u.len > ggml_nbytes(u.dst)) {
+                u.dst_offs > ggml_nbytes(u.dst) || u.len > ggml_nbytes(u.dst) - u.dst_offs) {
             return false;
         }
+    }
+    if (list.empty()) {
+        return true;
+    }
+    bool all_pinned = direct_on;
+    for (size_t idx = 0; idx < list.size() && all_pinned; ++idx) {
+        all_pinned = list[idx].len == 0 || llama_ink_host_pinned(list[idx].src, list[idx].len);
+    }
+    if (all_pinned) {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            GGML_ASSERT(done_gen == req_gen && n_busy == 0);
+        }
+        {
+            std::lock_guard<std::mutex> ls(mtx_stream);
+            for (const upload & u : list) {
+                if (u.len > 0) {
+                    ggml_backend_tensor_set_async(backend_copy, u.dst, u.src, u.dst_offs, u.len);
+                }
+            }
+            ggml_backend_event_record(ev_list, backend_copy);
+        }
+        ggml_backend_event_synchronize(ev_list);
+        return true;
     }
     {
         std::lock_guard<std::mutex> lk(mtx);
@@ -952,29 +1156,60 @@ bool llama_ink_stream::copy(ggml_backend_t backend, const ggml_tensor * src, ggm
             static size_t n_ok = 0;
             ggml_backend_event_synchronize(ev_ready[v.slot]);
             std::vector<uint8_t> tmp;
-            for (size_t i = 0; i < v.host.size(); ++i) {
-                const size_t nb = ggml_nbytes(v.host[i]);
-                tmp.resize(nb + v.tails[i]);
-                ggml_backend_tensor_get(raw[v.slot], tmp.data(), v.offs[i], nb + v.tails[i]);
-                const uint8_t * h = (const uint8_t *) v.host[i]->data;
+            if (v.interleaved) {
+                const size_t nb = v.interleaved_span;
+                tmp.resize(nb + v.interleaved_tail);
+                ggml_backend_tensor_get(raw[v.slot], tmp.data(), 0, nb + v.interleaved_tail);
+                const uint8_t * h = (const uint8_t *) v.interleaved_base;
                 size_t bad = SIZE_MAX;
                 for (size_t o = 0; o < nb && bad == SIZE_MAX; o += 4096) {
                     if (memcmp(tmp.data() + o, h + o, std::min<size_t>(4096, nb - o)) != 0) {
                         bad = o;
                     }
                 }
-                for (size_t o = nb; o < nb + v.tails[i] && bad == SIZE_MAX; ++o) {
+                for (size_t o = nb; o < nb + v.interleaved_tail && bad == SIZE_MAX; ++o) {
                     if (tmp[o] != 0) {
                         bad = o;
                     }
                 }
                 if (bad != SIZE_MAX) {
                     if (n_bad++ < 40) {
-                        LLAMA_LOG_WARN("%s: [INKSTREAM] VERIFY mismatch: visit %d (pos %d, slot %d, issued %d, req %d) tensor %zu (%s) at %zu of %zu+%zu\n",
-                                __func__, il, v.pos, v.slot, issued[v.slot], req_slot, i, v.host[i]->name, bad, nb, v.tails[i]);
+                        LLAMA_LOG_WARN("%s: [INKSTREAM] VERIFY mismatch (interleaved): visit %d (pos %d, slot %d) at %zu of %zu+%zu\n",
+                                __func__, il, v.pos, v.slot, bad, nb, v.interleaved_tail);
                     }
                 } else if (++n_ok % 500 == 0) {
                     LLAMA_LOG_WARN("%s: [INKSTREAM] VERIFY ok %zu checks, %d mismatches\n", __func__, n_ok, n_bad);
+                }
+            } else {
+                for (size_t i = 0; i < v.host.size(); ++i) {
+                    const ggml_tensor * ht = v.host[i];
+                    const size_t slice = (size_t) ht->nb[1] * (size_t) ht->ne[1];
+                    const size_t nb    = slice * (size_t) ht->ne[2];
+                    tmp.resize(nb + v.tails[i]);
+                    ggml_backend_tensor_get(raw[v.slot], tmp.data(), v.offs[i], nb + v.tails[i]);
+                    size_t bad = SIZE_MAX;
+                    for (int64_t e = 0; e < ht->ne[2] && bad == SIZE_MAX; ++e) {
+                        const uint8_t * h = (const uint8_t *) ht->data + (size_t) e * (size_t) ht->nb[2];
+                        const uint8_t * d = tmp.data() + (size_t) e * slice;
+                        for (size_t o = 0; o < slice && bad == SIZE_MAX; o += 4096) {
+                            if (memcmp(d + o, h + o, std::min<size_t>(4096, slice - o)) != 0) {
+                                bad = (size_t) e * slice + o;
+                            }
+                        }
+                    }
+                    for (size_t o = nb; o < nb + v.tails[i] && bad == SIZE_MAX; ++o) {
+                        if (tmp[o] != 0) {
+                            bad = o;
+                        }
+                    }
+                    if (bad != SIZE_MAX) {
+                        if (n_bad++ < 40) {
+                            LLAMA_LOG_WARN("%s: [INKSTREAM] VERIFY mismatch: visit %d (pos %d, slot %d, issued %d, req %d) tensor %zu (%s) at %zu of %zu+%zu\n",
+                                    __func__, il, v.pos, v.slot, issued[v.slot], req_slot, i, v.host[i]->name, bad, nb, v.tails[i]);
+                        }
+                    } else if (++n_ok % 500 == 0) {
+                        LLAMA_LOG_WARN("%s: [INKSTREAM] VERIFY ok %zu checks, %d mismatches\n", __func__, n_ok, n_bad);
+                    }
                 }
             }
         }

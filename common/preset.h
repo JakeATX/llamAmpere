@@ -23,10 +23,17 @@ struct common_card_preset {
     std::vector<std::pair<std::string, std::string>> env;
     size_t fit_margin_mib = 1024;
     size_t fit_margin_headless_mib = 500;
+    // fork (UBALL): peak ub of the dynamic ub ladder (the default path; common_init). 0 = the model's 24 GB ceiling
+    // (arch table, as with no preset). ub_cap_mu applies with -np > 1 (0 = ub_cap). The -ub/-b options above are the fixed values --no-ub-auto keeps.
+    int32_t ub_cap    = 0;
+    int32_t ub_cap_mu = 0;
 };
 
 const common_card_preset & common_card_preset_get(const std::string & name, bool headless = false);
 std::string common_card_preset_apply_env(const common_params & params);
+std::string common_card_preset_lsa_map_missing();
+// fork (CONCFIX): how to get several requests at once with this card preset (one line, for logs)
+std::string common_card_preset_multiuser_hint(const std::string & preset);
 
 struct common_preset_context;
 

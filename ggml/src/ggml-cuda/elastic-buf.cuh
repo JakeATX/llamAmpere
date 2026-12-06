@@ -11,11 +11,17 @@ struct ggml_cuda_elastic;
 
 // reserve `size` bytes of virtual memory on `device` and map all of it; nullptr if VMM is not available or out of memory
 ggml_cuda_elastic * ggml_cuda_elastic_create(int device, int physical_device, size_t size, void ** base);
+// fork (ING-S1): one shot, per thread: the next ggml_cuda_elastic_create() on this thread maps only the pages that
+// intersect these n ranges (the rest of the buffer is reserved but holds no memory until set_ranges maps it).
+// n < 0 clears a pending request.
+void   ggml_cuda_elastic_first_ranges(const size_t * off, const size_t * len, int n);
 void   ggml_cuda_elastic_destroy(ggml_cuda_elastic * e);
 // memset the mapped pages; pages mapped later are filled with `value` too
 void   ggml_cuda_elastic_clear(ggml_cuda_elastic * e, uint8_t value);
 // map exactly the pages that intersect the n ranges [off[i], off[i] + len[i]) (offsets from the base), unmap the rest.
-// The device is synchronized before any page is unmapped. On a failed map nothing changes and false is returned.
-bool   ggml_cuda_elastic_set_ranges(ggml_cuda_elastic * e, const size_t * off, const size_t * len, int n);
+// Newly mapped pages are filled on a non-blocking stream. If sync_fn is set, it syncs the owning backend's streams
+// before any page is unmapped; otherwise the device is synchronized. On a failed map nothing changes and false is returned.
+bool   ggml_cuda_elastic_set_ranges(ggml_cuda_elastic * e, const size_t * off, const size_t * len, int n,
+        void (*sync_fn)(void *) = nullptr, void * sync_user = nullptr);
 size_t ggml_cuda_elastic_mapped(const ggml_cuda_elastic * e);
 size_t ggml_cuda_elastic_page(const ggml_cuda_elastic * e);

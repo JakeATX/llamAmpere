@@ -1,7 +1,13 @@
 #include "spec-defaults.h"
+#include "spec-pipestop.h"
+#include "speculative-copy.h"
+#include "speculative-copy-snap.h"
+#include "speculative-lookconf.h"
 #include "speculative-inkdepth.h"
+#include "speculative-inkdepth-mu.h"
 
 #include "arch-defaults.h"
+#include "preset.h"
 
 #include "common.h"
 #include "ggml-cpp.h"
@@ -10,9 +16,12 @@
 #include "speculative.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 // one row per model family, keyed by general.architecture and whether the model has an MTP head
@@ -25,7 +34,8 @@ static const common_speculative_family_default common_speculative_family_default
     //  (common/arch-defaults.cpp) prints the resolved draft KV.
     // Drafters that ship as a separate file beside the model (Inkling 2 DSpark) are rows of the arch table
     // (common/arch-defaults.cpp, "spec"), applied by common_speculative_apply_file_default below.
-    { "qwen35", true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 4, 3, 0.0f, "auto" },
+    { "qwen35",   true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 4, 3, 0.0f, "auto" },
+    { "qwen4exp", true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 4, 3, 0.0f, "auto" },
 };
 
 const common_speculative_family_default * common_speculative_family_default_find(const std::string & arch, uint32_t n_nextn) {
@@ -75,6 +85,9 @@ const common_speculative_family_default * common_speculative_apply_family_defaul
     const bool user_n_min_adaptive = spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MIN_ADAPTIVE;
 
     int32_t n_max = user_n_max ? spec.draft.n_max : row->n_max;
+    if (!user_n_max && common_q4s_pipestop::cfg().on && arch == "qwen4exp") {
+        n_max = common_q4s_pipestop::cfg().n_max_default;
+    }
     if (!user_n_max && user_n_min_adaptive) {
         n_max = std::max(n_max, spec.draft.n_min_adaptive);
     }
@@ -217,9 +230,21 @@ void common_speculative_apply_dspark_default(common_params & params) {
                 spec.draft.dspark_inkdepth_legacy = depth;
                 spec.draft.n_max                  = common_inkdepth::cfg().max_depth;
             }
+            // INKDEPTH_MU_B (LLAMA_INKDEPTH_MU_B=1, MU4X lever b; ignored while cand's LLAMA_INKDEPTH_MU=1 is on): rounds
+            // with several drafting seqs walk W slots and keep `depth` slots per seq on average, moved between seqs by
+            // expected accept; `depth` stays the one-seq depth
+            if (common_inkdepth_mu::cfg().on && common_inkdepth::env_i("LLAMA_INKDEPTH_MU", 0) == 0 &&
+                common_inkdepth_mu::walk_for(depth) > depth) {
+                spec.draft.dspark_inkdepth_legacy = depth;
+                spec.draft.n_max                  = std::max(spec.draft.n_max, common_inkdepth_mu::walk_for(depth));
+            }
         }
     } else if (spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MIN_ADAPTIVE) {
         spec.draft.dspark_adaptive = true; // an explicit adaptive floor asks for the adaptive depth
+    }
+    if (common_inkdepth::cfg().on && spec.draft.dspark_inkdepth_legacy == 0) {
+        LOG_WRN("speculative: LLAMA_INKDEPTH=1 not engaged (needs mode-biased DSpark, no --spec-draft-n-max/adaptive, "
+                "LLAMA_DSPARK_MB_DEPTH > 0 and LLAMA_INKDEPTH_MAX > it): fixed depth\n");
     }
 }
 
@@ -292,9 +317,9 @@ static void common_speculative_apply_file_default(common_params & params, const 
             spec.draft.cache_type_v == GGML_TYPE_COUNT ? "trunk" : ggml_type_name(spec.draft.cache_type_v), spec.draft.n_max);
 }
 
-// A card preset whose arch row names a file drafter (24dense: DSpine b16 beside the model) swaps the preset's own
-// drafter (the built-in MTP head) for it at one slot. Called by arg.cpp after the preset values are in place; `given`
-// tells which flags the user set (flag or env). Any explicit drafter choice, <kill_env>=0, LLAMA_ARCH_DEFAULTS=0, a
+// A card preset whose arch row names a file drafter (24dense: DSpine b16 beside the model, opt-in with
+// LLAMA_DSPINE_DEFAULT=1) swaps the preset's own drafter (the built-in MTP head) for it at one slot. Called by arg.cpp after the preset values are in place; `given`
+// tells which flags the user set (flag or env). Any explicit drafter choice, <kill_env>=0 (opt-in row: unless =1), LLAMA_ARCH_DEFAULTS=0, a
 // missing file or a card below the row's line keeps the preset's drafter. Explicit --fit, -ctkd/-ctvd and
 // --[no-]spec-mb-mtp are kept.
 bool common_speculative_apply_preset_file_default(common_params & params, const std::function<bool(const std::string &)> & given) {
@@ -326,17 +351,17 @@ bool common_speculative_apply_preset_file_default(common_params & params, const 
         return false;
     }
     const std::string file = common_arch_spec_default_file(row, params.model.path);
-    const char * why_not = nullptr;
+    std::string why_not;
     if (common_arch_spec_default_killed(row)) {
-        why_not = "turned off by env";
+        why_not = row.opt_in ? "opt-in, " + row.kill_env + "=1 turns it on" : "turned off by env";
     } else if (file.empty()) {
         why_not = "the drafter file is not beside the model";
     } else if (common_arch_min_gpu_total_mib(params) < row.min_gpu_mib) {
         why_not = "the card is below the drafter's card line";
     }
-    if (why_not) {
+    if (!why_not.empty()) {
         LOG_INF("card preset %s: drafter %s not applied: %s; the preset's own drafter is used\n",
-                params.card_preset.c_str(), row.model.c_str(), why_not);
+                params.card_preset.c_str(), row.model.c_str(), why_not.c_str());
         return false;
     }
     spec.types                 = { type };
@@ -370,20 +395,372 @@ bool common_speculative_apply_preset_file_default(common_params & params, const 
         params.fit_params = row.fit != "off";
     }
     LOG_INF("card preset %s: %s on by default (arch table): %s, n-max %d, n-min %d, p-min %g, sampling %s, mb %s, "
-            "draft KV %s/%s, fit %s; %s=0 keeps the MTP head\n", params.card_preset.c_str(), file.c_str(), row.type.c_str(),
+            "draft KV %s/%s, fit %s; %s=%s\n", params.card_preset.c_str(), file.c_str(), row.type.c_str(),
             spec.draft.n_max, spec.draft.n_min, (double) spec.draft.p_min, spec.draft.probabilistic ? "probabilistic" : "greedy",
             params.sampling.spec_lossy ? "on" : "off",
             spec.draft.cache_type_k == GGML_TYPE_COUNT ? "trunk" : ggml_type_name(spec.draft.cache_type_k),
             spec.draft.cache_type_v == GGML_TYPE_COUNT ? "trunk" : ggml_type_name(spec.draft.cache_type_v),
-            params.fit_params ? "on" : "off", row.kill_env.c_str());
+            params.fit_params ? "on" : "off", row.kill_env.c_str(), row.opt_in ? "1 (opt-in; unset keeps the MTP head)" : "0 keeps the MTP head");
+    return true;
+}
+
+static bool spec_env_is_off(const char * name) {
+    const char * e = std::getenv(name);
+    if (e == nullptr || e[0] == '\0') {
+        return false;
+    }
+    std::string v(e);
+    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    return v == "0" || v == "off" || v == "false" || v == "no";
+}
+
+static bool spec_is_embedding_mode(const common_params & params) {
+    return params.embedding ||
+           (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE);
+}
+
+void common_dflash_w78_default(const common_params & params) {
+    if ((params.speculative.draft.dflash || std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.speculative.types.end()) &&
+            common_get_env("GGML_SJKVARN_COMPACT_W78").empty()) {
+        common_set_env("GGML_SJKVARN_COMPACT_W78", "1");
+        LOG_INF("draft-dflash: GGML_SJKVARN_COMPACT_W78=1 (verify widths 7/8 on the compact tile)\n");
+    }
+}
+
+void common_qwen4_dflash2_runtime_defaults(common_params & params) {
+    params.speculative.draft.dflash2_tune = false;
+    common_dflash_w78_default(params);
+    if (!params.speculative.auto_qwen4_dflash2) {
+        return;
+    }
+    if (spec_env_is_off("LLAMA_QWEN4_DFLASH2_TUNE")) {
+        LOG_INF("speculative: Qwen4 DFlash 2 tuning defaults disabled (LLAMA_QWEN4_DFLASH2_TUNE=0)\n");
+        return;
+    }
+    params.speculative.draft.dflash2_tune = true;
+    auto eff_str = [](const char * name, const char * def, bool respect_arch_table) -> std::string {
+        const char * e = std::getenv(name);
+        if (e != nullptr && e[0] != '\0' && (!respect_arch_table || common_arch_defaults_env_is_user(name))) {
+            return e;
+        }
+        return def;
+    };
+    LOG_INF("speculative: Qwen4 DFlash 2 tuning defaults active (nucleus=%s, pipe=%s, lattice=%s, copy-first-min=%s, "
+            "copy-first-start=%s, copy-json-min=%s; LLAMA_QWEN4_DFLASH2_TUNE=0 disables)\n",
+            eff_str("LLAMA_DSPINE_NUCLEUS",        "1",  false).c_str(),
+            eff_str("LLAMA_DSPINE_PIPE",           "1",  false).c_str(),
+            eff_str("LLAMA_SPEC_LATTICE_PLAN",     "1",  false).c_str(),
+            eff_str("LLAMA_SPEC_COPY_FIRST_MIN",   "16", true).c_str(),
+            eff_str("LLAMA_SPEC_COPY_FIRST_START", "4",  true).c_str(),
+            eff_str("LLAMA_SPEC_COPY_JSON_MIN",    "16", false).c_str());
+}
+
+bool common_speculative_qwen4_dflash2_killed() {
+    return spec_env_is_off("LLAMA_QWEN4_DFLASH2");
+}
+
+static bool spec_is_valid_dflash2_gguf(const std::string & path, int32_t * out_block_size) {
+    const struct gguf_init_params gp = {
+        /* .no_alloc = */ true,
+        /* .ctx      = */ nullptr,
+    };
+    gguf_context_ptr ctx(gguf_init_from_file(path.c_str(), gp));
+    if (!ctx) {
+        return false;
+    }
+    const int64_t arch_id = gguf_find_key(ctx.get(), "general.architecture");
+    if (arch_id < 0 || gguf_get_kv_type(ctx.get(), arch_id) != GGUF_TYPE_STRING) {
+        return false;
+    }
+    if (std::string(gguf_get_val_str(ctx.get(), arch_id)) != "dflash") {
+        return false;
+    }
+    if (spec_gguf_get_uint(ctx.get(), "dflash.selector_top_k") == 0) {
+        return false;
+    }
+    if (gguf_find_tensor(ctx.get(), "markov_w1.weight") >= 0) {
+        return false;
+    }
+    if (out_block_size != nullptr) {
+        const uint32_t bs = spec_gguf_get_uint(ctx.get(), "dflash.block_size");
+        *out_block_size = bs >= 2 ? (int32_t) bs : 8;
+    }
+    return true;
+}
+
+std::string common_speculative_find_qwen4_dflash2_companion(const std::string & model_path, int32_t * out_block_size) {
+    if (model_path.empty()) {
+        return {};
+    }
+    std::filesystem::path dir = std::filesystem::path(model_path).parent_path();
+    if (dir.empty()) {
+        dir = ".";
+    }
+    std::error_code ec;
+    static const char * const k_preferred[] = {
+        "Qwen4-35B-A3B-Dflash2-Q5_K_M.gguf",
+        "Qwen4-35B-A3B-Dflash2-Q8_0.gguf",
+        "Qwen4-35B-A3B-Dflash2-Q4_K_M.gguf",
+        "Qwen4-35B-A3B-Dflash2.gguf",
+    };
+    for (const char * name : k_preferred) {
+        const std::string cand = (dir / name).string();
+        if (std::filesystem::is_regular_file(cand, ec) && spec_is_valid_dflash2_gguf(cand, out_block_size)) {
+            return cand;
+        }
+    }
+    std::vector<std::string> matches;
+    for (std::filesystem::directory_iterator it(dir, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        const auto & entry = *it;
+        if (!std::filesystem::is_regular_file(entry.path(), ec)) {
+            continue;
+        }
+        const std::string fname = entry.path().filename().string();
+        const std::string prefix = "Qwen4-35B-A3B-Dflash2-";
+        const std::string suffix = ".gguf";
+        if (fname.size() > prefix.size() + suffix.size() &&
+                fname.compare(0, prefix.size(), prefix) == 0 &&
+                fname.compare(fname.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            matches.push_back(entry.path().string());
+        }
+    }
+    std::sort(matches.begin(), matches.end());
+    for (const std::string & cand : matches) {
+        if (spec_is_valid_dflash2_gguf(cand, out_block_size)) {
+            return cand;
+        }
+    }
+    return {};
+}
+
+bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint32_t n_nextn, size_t min_gpu_mib, size_t n_target_gpus) {
+    auto & spec = params.speculative;
+    if (spec_is_embedding_mode(params)) {
+        return false;
+    }
+    if (!common_speculative_family_default_allowed(spec) || spec.has_synth()) {
+        return false;
+    }
+    if ((spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX) && spec.draft.n_max < 1) {
+        return false;
+    }
+    if (common_speculative_qwen4_dflash2_killed()) {
+        LOG_INF("speculative: Qwen4 DFlash 2 auto-default disabled (LLAMA_QWEN4_DFLASH2=0); using built-in MTP\n");
+        return false;
+    }
+    if (!common_arch_defaults_enabled()) {
+        return false;
+    }
+    if (params.n_parallel > 1) {
+        LOG_INF("speculative: Qwen4 DFlash 2 auto-default skipped (-np %d > 1); using built-in MTP\n", params.n_parallel);
+        return false;
+    }
+    if (params.n_gpu_layers == 0 || params.n_cpu_moe_auto || params.n_cpu_moe_set || params.no_kv_offload ||
+            (!params.tensor_buft_overrides.empty() && params.tensor_buft_overrides[0].pattern != nullptr)) {
+        LOG_INF("speculative: Qwen4 DFlash 2 auto-default skipped (model uses CPU offload or -ngl 0); using built-in MTP\n");
+        return false;
+    }
+    const size_t gpu_count = n_target_gpus > 0 ? n_target_gpus : common_arch_target_gpu_count(params);
+    if (gpu_count > 1) {
+        LOG_INF("speculative: Qwen4 DFlash 2 auto-default skipped (multi-GPU split across %zu devices); using built-in MTP\n",
+                gpu_count);
+        return false;
+    }
+    if (min_gpu_mib < 23552) {
+        LOG_INF("speculative: Qwen4 DFlash 2 auto-default skipped (smallest GPU %zu MiB < 23552 MiB); using built-in MTP\n",
+                min_gpu_mib);
+        return false;
+    }
+    int32_t block_size = 8;
+    const std::string companion = common_speculative_find_qwen4_dflash2_companion(params.model.path, &block_size);
+    if (companion.empty()) {
+        LOG_INF("speculative: no Qwen4 DFlash 2 companion beside model; using built-in MTP\n");
+        return false;
+    }
+
+    spec.auto_qwen4_dflash2          = true;
+    spec.auto_qwen4_n_nextn          = n_nextn;
+    spec.auto_qwen4_saved_prob       = spec.draft.probabilistic;
+    spec.auto_qwen4_saved_n_max      = spec.draft.n_max;
+    spec.auto_qwen4_saved_copy_first = spec.copy_first;
+    spec.auto_qwen4_saved_copy_tail  = spec.copy_tail;
+    spec.auto_qwen4_saved_copy_json  = spec.copy_json;
+    spec.auto_qwen4_saved_vocab_map  = spec.draft.vocab_map;
+    spec.auto_qwen4_saved_devices    = spec.draft.devices;
+
+    spec.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+    spec.draft.mparams.path    = companion;
+    spec.draft.mparams.hf_file = companion;
+
+    if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX)) {
+        spec.draft.n_max = std::max<int32_t>(1, std::min<int32_t>(7, block_size - 1));
+    }
+    if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING)) {
+        spec.draft.probabilistic = true;
+    }
+    if (!(spec.user_set & (COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP | COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_HOT)) &&
+            spec.draft.vocab_map == "auto" && spec.draft.vocab_hot == 0) {
+        spec.draft.vocab_map = "auto:q4df49k";
+    }
+    if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_COPY_JSON) && std::getenv("LLAMA_SPEC_COPY_JSON") == nullptr) {
+        spec.copy_json = true;
+    }
+    if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_COPY_FIRST) && spec.copy_first < 0 &&
+            std::getenv("LLAMA_SPEC_COPY_FIRST") == nullptr && params.n_parallel <= 1) {
+        spec.copy_first = 7;
+    }
+
+    LOG_INF("speculative: Qwen4 DFlash 2 companion auto-enabled beside model (%s): draft-dflash, n-max %d, "
+            "sampling %s, vocab map %s, copy-json %s, copy-first %d; LLAMA_QWEN4_DFLASH2=0 or --spec-type none/draft-mtp-adaptive disables\n",
+            companion.c_str(), spec.draft.n_max, spec.draft.probabilistic ? "probabilistic" : "greedy",
+            spec.draft.vocab_map.c_str(), spec.copy_json_enabled() ? "on" : "off", spec.copy_first);
+    return true;
+}
+
+static bool spec_rtb_copyctl(const common_params & params) {
+    if (std::getenv("LLAMA_RTB_COPYCTL") == nullptr && !params.card_preset.empty()) {
+        for (const auto & kv : common_card_preset_get(params.card_preset, params.card_preset_headless).env) {
+            if (kv.first == "LLAMA_RTB_COPYCTL") {
+                common_set_env(kv.first, kv.second);
+            }
+        }
+    }
+    return rtb::env_on("LLAMA_RTB_COPYCTL");
+}
+
+void common_speculative_resolve_copy(common_params & params, bool log) {
+    const auto & types = params.speculative.types;
+    const bool mtp = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != types.end() ||
+                     std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != types.end();
+    params.speculative.copy_tail = common_speculative_copy_params::resolve_tail(
+            params.speculative.copy_tail, mtp && !params.speculative.has_dft() && params.n_parallel == 1,
+            std::getenv("LLAMA_SPEC_COPY"));
+    if (log) {
+        LOG_INF("copy mode: %s (tail = %d)\n", params.speculative.copy_tail > 0 ? "on" : "off", params.speculative.copy_tail);
+    }
+
+    const bool dspark = params.speculative.has_dft() &&
+            std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != types.end();
+    const int32_t first_def = common_spec_lookconf_params::enabled()
+            ? common_spec_lookconf_params::from_env().cap
+            : spec_rtb_copyctl(params) ? rtb::copyctl_cap(common_speculative_copy_params::FIRST_MAX) : 0;
+    const bool dflash = params.speculative.has_dft() &&
+            std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != types.end();
+    const bool snap_dft = rtb::copy_snap::eligible_dft(rtb::copy_snap::requested_dft(), dflash,
+            params.speculative.has_dft(), params.n_parallel);
+    const bool snap = snap_dft || rtb::copy_snap::eligible(rtb::copy_snap::requested(), mtp,
+            params.speculative.has_dft(), params.n_parallel);
+    params.speculative.copy_snap = false;
+    const bool dflash_ctl = first_def > 0 && rtb::env_on("LLAMA_RTB_COPYCTL_DFLASH") && dflash;
+    const bool copy_json  = params.speculative.copy_json_enabled();
+    const int32_t json_def = copy_json && dflash ? std::max<int32_t>(first_def, 16) : first_def;
+    params.speculative.copy_first = common_speculative_copy_params::resolve_first(
+            params.speculative.copy_first, (dspark || snap || dflash_ctl || (copy_json && dflash)) && params.n_parallel == 1, json_def);
+    if (!dspark && !dflash && !snap) {
+        params.speculative.copy_first = 0;
+    }
+    if (params.speculative.has_synth()) {
+        params.speculative.copy_first = 0;
+    }
+    if (snap && params.speculative.copy_first > 0) {
+        params.speculative.copy_snap  = true;
+        params.speculative.copy_first = rtb::copy_snap::clamp_first(params.speculative.copy_first,
+                params.speculative.need_n_rs_seq(), rtb::copy_snap::span_env());
+        params.speculative.copy_snap  = params.speculative.copy_first > 0;
+        if (log) {
+            LOG_INF("copy-first snapshot form (%s): %s, span cap = %d, n_rs_seq = %u\n",
+                    snap_dft ? "LLAMA_RTB_GDNSNAP_DFT, file drafter" : "LLAMA_RTB_GDNSNAP",
+                    params.speculative.copy_snap ? "ENGAGED" : "not engaged", params.speculative.copy_first,
+                    params.speculative.need_n_rs_seq());
+        }
+    } else if (log && rtb::copy_snap::requested_dft() && !rtb::copy_snap::requested()) {
+        LOG_INF("%s", "copy-first snapshot form (LLAMA_RTB_GDNSNAP_DFT): not engaged (needs a DFlash drafter file, "
+                "one slot, and copy-first on: --spec-copy-first N, LLAMA_SPEC_COPY_FIRST=N or LLAMA_RTB_COPYCTL=1)\n");
+    } else if (log && rtb::copy_snap::requested()) {
+        LOG_INF("%s", "copy-first snapshot form (LLAMA_RTB_GDNSNAP): not engaged (needs the built-in MTP head alone, "
+                "one slot, and copy-first on: --spec-copy-first N, LLAMA_SPEC_COPY_FIRST=N or LLAMA_RTB_COPYCTL=1)\n");
+    }
+    if (log) {
+        LOG_INF("copy-first: %s (max span = %d)%s\n", params.speculative.copy_first > 0 ? "on" : "off",
+                params.speculative.copy_first,
+                copy_json && params.speculative.copy_first > 0 ? ", copy-json: on" : "");
+    }
+}
+
+bool common_speculative_fallback_qwen4_mtp(common_params & params) {
+    auto & spec = params.speculative;
+    if (!spec.auto_qwen4_dflash2) {
+        return false;
+    }
+    const uint32_t n_nextn = spec.auto_qwen4_n_nextn;
+    spec.types               = { COMMON_SPECULATIVE_TYPE_NONE };
+    spec.draft.mparams       = {};
+    spec.draft.devices       = spec.auto_qwen4_saved_devices;
+    spec.draft.dflash2_tune  = false;
+    spec.draft.probabilistic = spec.auto_qwen4_saved_prob;
+    spec.draft.n_max         = spec.auto_qwen4_saved_n_max;
+    spec.draft.vocab_map     = spec.auto_qwen4_saved_vocab_map;
+    spec.copy_first          = spec.auto_qwen4_saved_copy_first;
+    spec.copy_tail           = spec.auto_qwen4_saved_copy_tail;
+    spec.copy_json           = spec.auto_qwen4_saved_copy_json;
+    spec.copy_snap           = false;
+    spec.auto_qwen4_dflash2  = false;
+
+    if (spec_is_embedding_mode(params)) {
+        spec.copy_tail  = std::max(0, spec.copy_tail);
+        spec.copy_first = std::max(0, spec.copy_first);
+        if (params.n_outputs_max > 0) {
+            params.n_outputs_max         = std::max(params.n_outputs_max, common_context_n_batch(params));
+            params.n_outputs_max_per_seq = std::max<int32_t>(1, params.n_outputs_max_per_seq);
+        }
+        LOG_INF("%s", "speculative: fell back cleanly with embedding/pooling enabled (drafting off)\n");
+        return true;
+    }
+
+    if (n_nextn > 0) {
+        const auto * row = common_speculative_apply_family_default(spec, "qwen4exp", n_nextn);
+        if (row != nullptr) {
+            common_arch_defaults_sync_spec(params);
+            const bool adaptive = std::find(spec.types.begin(), spec.types.end(),
+                    COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != spec.types.end();
+            if (adaptive) {
+                if (spec.draft.n_max < 1) {
+                    spec.draft.n_max = 1;
+                }
+                if (spec.draft.n_min_adaptive < 1 || spec.draft.n_min_adaptive > spec.draft.n_max) {
+                    const int32_t clamped = std::max<int32_t>(1, std::min(spec.draft.n_min_adaptive, spec.draft.n_max));
+                    LOG_WRN("speculative: clamping --spec-draft-n-min-adaptive (%d) to %d during MTP fallback (n-max=%d)\n",
+                            spec.draft.n_min_adaptive, clamped, spec.draft.n_max);
+                    spec.draft.n_min_adaptive = clamped;
+                }
+            }
+            common_speculative_apply_mtp_sampling_default(params);
+            LOG_INF("speculative: fell back to Qwen4 built-in %s: %s, n-max %d, vocab map %s\n",
+                    row->drafter, common_speculative_type_to_str(row->type).c_str(),
+                    spec.draft.n_max, spec.draft.vocab_map.c_str());
+        }
+    } else {
+        LOG_INF("%s", "speculative: fell back cleanly with no built-in MTP head (drafting off)\n");
+    }
+
+    if (params.n_outputs_max > 0) {
+        common_speculative_resolve_copy(params, /*log=*/true);
+        int32_t n_max = common_speculative_n_max(&spec);
+        n_max += std::max<int32_t>(0, spec.copy_tail);
+        n_max = std::max<int32_t>(n_max, std::max<int32_t>(0, spec.copy_first));
+        const auto limits = common_speculative_get_output_limits(common_context_n_batch(params), params.n_parallel, n_max);
+        params.n_outputs_max         = std::max<int32_t>(1, limits.total);
+        params.n_outputs_max_per_seq = std::max<int32_t>(1, limits.per_seq);
+    }
     return true;
 }
 
 bool common_speculative_apply_model_default(common_params & params) {
     auto & spec = params.speculative;
 
-    // no I/O when the user already chose the drafting
-    if (params.model.path.empty() || !common_speculative_family_default_allowed(spec)) {
+    // no I/O when the user already chose the drafting or embedding mode is active
+    if (params.model.path.empty() || spec_is_embedding_mode(params) || !common_speculative_family_default_allowed(spec)) {
         return true;
     }
 
@@ -391,6 +768,10 @@ bool common_speculative_apply_model_default(common_params & params) {
     uint32_t n_nextn = 0;
     if (!common_speculative_read_arch_nextn(params.model.path, arch, n_nextn)) {
         return true; // the model load reports an unreadable file
+    }
+
+    if (arch == "qwen4exp" && common_speculative_apply_qwen4_dflash2_default(params, n_nextn, common_arch_min_gpu_total_mib(params))) {
+        return true;
     }
 
     const common_speculative_family_default * row = common_speculative_apply_family_default(spec, arch, n_nextn);

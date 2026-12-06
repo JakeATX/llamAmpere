@@ -174,6 +174,7 @@ struct llama_hparams {
     float f_norm_eps;
     float f_norm_rms_eps;
     float f_norm_group_eps;
+    float f_norm_rms_eps_latent = 0.0f; // RMS norm of the MLA q/kv latents (Raon-1 mini)
 
     // post norms use their own epsilon
     float f_post_norm_eps = 0.0f;
@@ -263,6 +264,12 @@ struct llama_hparams {
     uint32_t n_embd_head_kda = 0;
     bool     kda_safe_gate = false;
 
+    // for ZAYA1 CCA layers: q + k channels in the conv state
+    uint32_t n_cca_qk = 0;
+
+    // for ZAYA1: width of the router MLP
+    uint32_t n_router_hidden = 0;
+
     // kimi-k3
     uint32_t n_expert_latent      = 0;      // routed_expert_hidden_size (0 = experts run at n_embd)
     uint32_t attn_res_block_size  = 0;      // 0 = no cross-layer attention residuals
@@ -302,6 +309,7 @@ struct llama_hparams {
     float    f_relative_clip   = 0.0f;
 
     bool ssm_dt_b_c_rms = false;
+    bool ssm_output_gate_silu = false;
 
     float f_clamp_kqv      = 0.0f;
     float f_max_alibi_bias = 0.0f;
@@ -335,6 +343,12 @@ struct llama_hparams {
 
     // output embedding dimension (0 = use n_embd)
     uint32_t n_embd_out_impl = 0;
+
+    // nextn hidden state width (0 = use n_embd_out())
+    uint32_t n_embd_nextn_impl = 0;
+
+    // output vocabulary size (0 = use the tokenizer vocabulary size)
+    uint32_t n_vocab_out_impl = 0;
 
     uint32_t dflash_block_size       = 0;
     uint32_t lilicorr_hidden_size    = 0;
@@ -550,6 +564,9 @@ struct llama_hparams {
     // dimension of output embeddings
     uint32_t n_embd_out() const;
 
+    // dimension of NextN hidden state inputs and outputs
+    uint32_t n_embd_nextn() const;
+
     // dimension of key/value embeddings for each head (per layer)
     uint32_t n_embd_head_k(uint32_t il = 0) const;
     uint32_t n_embd_head_v(uint32_t il = 0) const;
@@ -593,6 +610,12 @@ struct llama_hparams {
     uint32_t n_embd_s_ingredient(uint32_t il = UINT32_MAX) const;
 
     uint32_t n_pos_per_embd() const;
+
+    // true if a DFLASH model routes to llama_model_dflash::graph<false> (DSpine / plain DFlash)
+    // rather than graph_inkling2 (DSpark), graph_mistral_large4, or graph_dsv4/dsv41.
+    bool dflash_uses_generic_graph() const {
+        return dspark_markov_rank == 0 && n_lora_kv == 0 && dsv4_hc_mult == 0;
+    }
 
     // note: currently only support if either all or none of the layers are MLA
     bool is_mla() const;
@@ -667,6 +690,8 @@ struct llama_hparams {
     uint32_t dflash_selector_rank           = 0;
     uint32_t dflash_selector_top_k          = 0;
     uint32_t dspark_markov_rank             = 0; // Inkling2 DSpark rnn context head
+    bool     dflash_softcap_post            = false; // upstream DFlash2: softcap the selector scores instead of the logits
+    bool     dspark_f_rnn                   = false; // upstream: rnn markov head reads f_rnn from embd_state
 
 
 

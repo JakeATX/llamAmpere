@@ -1,7 +1,29 @@
 #include "models.h"
 
+#include "../llama-pass-scale.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
 int llama_model_inkling2_loop::layer_phys(int il) const {
     return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
+}
+
+bool llama_model_inkling2_loop::pass_scales(int il, int ip, ggml_tensor ** gate_up, ggml_tensor ** down, int * pass) const {
+    if (ip < (int) core_start || ip >= (int) core_end || loop_layers.empty()) {
+        return false;
+    }
+    const auto & l = loop_layers[ip - core_start];
+    if (!l.ffn_gate_up_pass_scale && !l.ffn_down_pass_scale) {
+        return false;
+    }
+    *gate_up = l.ffn_gate_up_pass_scale;
+    *down    = l.ffn_down_pass_scale;
+    *pass    = il < n_phys ? 0 : 1 + (il - n_phys)/(int) (core_end - core_start);
+    return true;
 }
 
 void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
@@ -55,12 +77,33 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
     for (uint32_t il = core_start; il < core_end; ++il) {
         auto & l = loop_layers[il - core_start];
         // the q, k, v and ffn message queries
-        l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, 0);
+        l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, TENSOR_NO_SCALE);
         for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
             l.ctrl_down[c]   = create_tensor(tn(down[c],   "weight", il), {2*n_embd, rank}, 0);
             l.ctrl_gain[c]   = create_tensor(tn(gain[c],   "weight", il), {rank, n_embd}, 0);
             l.ctrl_forget[c] = create_tensor(tn(forget[c], "weight", il), {rank, n_embd}, 0);
         }
+        // fork (LOOPSCALE): optional per-pass expert output row scales, F32 or F16; skipped (not loaded) unless
+        // LLAMA_INKLING2_PASS_SCALE=1, so a file with them runs today's graph by default
+        const int pass_flags = TENSOR_NOT_REQUIRED | (llama_pass_scale_enabled() ? 0 : TENSOR_SKIP);
+        l.ffn_gate_up_pass_scale = create_tensor(tn(LLM_TENSOR_LOOP_FFN_GATE_UP_PASS_SCALE, "weight", il),
+                {2*(int64_t) hparams.n_ff_exp(il), (int64_t) hparams.n_expert, (int64_t) n_passes}, pass_flags);
+        l.ffn_down_pass_scale    = create_tensor(tn(LLM_TENSOR_LOOP_FFN_DOWN_PASS_SCALE, "weight", il),
+                {n_embd, (int64_t) hparams.n_expert, (int64_t) n_passes}, pass_flags);
+        for (ggml_tensor * t : { l.ffn_gate_up_pass_scale, l.ffn_down_pass_scale }) {
+            if (t && t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16) {
+                throw std::runtime_error(format("inkling2_loop: pass scale %s must be F32 or F16", t->name));
+            }
+        }
+    }
+
+    if (!ml.no_alloc && llama_pass_scale_enabled()) {
+        int n_with = 0;
+        for (const auto & l : loop_layers) {
+            n_with += l.ffn_gate_up_pass_scale || l.ffn_down_pass_scale;
+        }
+        LLAMA_LOG_WARN("%s: [LOOPSCALE] pass scales on: %d of %zu core layers carry them, %u passes\n", __func__,
+                n_with, loop_layers.size(), n_passes);
     }
 
     // share the physical weights, each cache slot keeps its own KV and conv state
@@ -79,6 +122,7 @@ void llama_model_inkling2_loop::load_arch_tensors_post(llama_model_loader & ml) 
 }
 
 void llama_model_inkling2_loop::load_arch_data_post() {
+    llama_model_inkling2::load_arch_data_post();
     const ggml_tensor * q0 = loop_layers[0].msg_query;
     for (const auto & l : loop_layers) {
         if (l.msg_query->type != GGML_TYPE_F32 || !ggml_is_contiguous(l.msg_query) || !l.msg_query->buffer ||
@@ -281,15 +325,94 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     const int start = m.core_start;
     const int end   = m.core_end;
 
-    auto * cur = build_inputs();
+    // opt-in LoopCD (default OFF: LLAMA_INK_LOOPCD_W=0 is bit-identical)
+    struct loopcd_cfg_t {
+        float w = 0.0f;
+        int   ref_pass = 1;       // 0 = prelude, 1 = Core Pass 1, 2 = Core Pass 2, 3 = Core Pass 3 (clamped to n_passes - 1)
+        int   mode = 0;           // 0 = off, 1 = hidden (pre_coda), 2 = hidden_head (pre_head), 3 = logits (direct head), 4 = coda (read-only blk.18..23)
+        bool  rms_match = false;  // 1 = per-token FP32 RMS norm matching on pre-Coda hidden extrapolation (decode/verify only)
+        bool  head_raw = false;   // 1 = project h_ref directly without output_res_query mix (legacy modes 2/3)
+        bool  force_compute = false; // 1 = execute full read-only coda pass even when w == 0 (Gate 1 zero-side-effect proof)
+    };
+    static const loopcd_cfg_t loopcd = [] {
+        loopcd_cfg_t c;
+        if (const char * ew = getenv("LLAMA_INK_LOOPCD_W"); ew && *ew) {
+            const float v = (float) atof(ew);
+            if (std::isfinite(v)) {
+                c.w = v;
+            }
+        }
+        if (const char * ef = getenv("LLAMA_INK_LOOPCD_FORCE_COMPUTE"); ef && *ef) {
+            c.force_compute = atoi(ef) != 0;
+        }
+        const char * em = getenv("LLAMA_INK_LOOPCD_MODE");
+        const char * ep = getenv("LLAMA_INK_LOOPCD_POS");
+        const bool is_coda       = em && strcmp(em, "coda") == 0;
+        const bool is_hidden_rms = em && strcmp(em, "hidden_rms") == 0;
+        if (c.w != 0.0f || (is_coda && c.force_compute)) {
+            if (is_coda) {
+                c.mode = 4; // real read-only Coda pass through blk.18..23
+            } else if (is_hidden_rms) {
+                c.mode      = 1;
+                c.rms_match = true;
+            } else if (em && strcmp(em, "hidden") == 0) {
+                c.mode = (ep && strcmp(ep, "pre_head") == 0) ? 2 : 1;
+            } else if (em && strcmp(em, "hidden_head") == 0) {
+                c.mode = 2;
+            } else if (!em && ep && strcmp(ep, "pre_coda") == 0) {
+                c.mode = 1;
+            } else if (!em && ep && strcmp(ep, "pre_head") == 0) {
+                c.mode = 2;
+            } else {
+                c.mode = 3; // legacy direct-head LoopCD-Logits
+            }
+            if (const char * erms = getenv("LLAMA_INK_LOOPCD_RMS_MATCH"); erms && *erms) {
+                c.rms_match = atoi(erms) != 0;
+            }
+            if (const char * er = getenv("LLAMA_INK_LOOPCD_REF"); er && *er) {
+                const int r = atoi(er);
+                if (r >= 0) {
+                    c.ref_pass = r;
+                }
+            }
+            if (const char * eh = getenv("LLAMA_INK_LOOPCD_HEAD_RAW"); eh && *eh) {
+                c.head_raw = atoi(eh) != 0;
+            }
+        }
+        return c;
+    }();
+    const int eff_ref_pass = m.n_passes >= 2 ? std::clamp(loopcd.ref_pass, 0, (int) m.n_passes - 1) : 0;
+    if (loopcd.mode != 0 && m.n_passes >= 2 && ubatch.token != nullptr && n_outputs > 0 && n_tokens <= 8) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            const char * mname = loopcd.mode == 4 ? "coda"
+                : (loopcd.mode == 1 ? (loopcd.rms_match ? "hidden_rms" : "hidden:pre_coda")
+                : (loopcd.mode == 2 ? "hidden:pre_head" : "logits"));
+            LLAMA_LOG_WARN("inkling2_loop: LoopCD active (mode=%s, w=%.3f, ref=pass%d (req=%d, n_passes=%u), rms_match=%d, force_compute=%d, head_raw=%d)\n",
+                    mname, loopcd.w, eff_ref_pass, loopcd.ref_pass, m.n_passes, (int) loopcd.rms_match, (int) loopcd.force_compute, (int) loopcd.head_raw);
+        }
+    }
+
+    // Read-only Coda pass runs for causal decode / speculative-verify ubatches (T <= 8, n_outputs > 0, FA on, non-training).
+    // Prefill chunks (T > 8) skip the extra Coda pass so prefill compute/VRAM overhead stays 0.
+    const bool do_coda_ro = loopcd.mode == 4 && m.n_passes >= 2 && n_tokens <= 8 && n_outputs > 0 && cparams.flash_attn && cparams.causal_attn && !cparams.training;
+
+    auto * cur = build_inputs(true, true, do_coda_ro);
     std::vector<ggml_tensor *> blocks;
     for (int il = 0; il < start; ++il) {
         cur = build_layer(il, il, cur, blocks);
     }
 
+    ggml_tensor * h_ref_saved = nullptr;
+    std::vector<ggml_tensor *> blocks_ref_saved;
+
     // every pass starts from the prelude output
     auto * prelude = cur;
     const auto prelude_blocks = blocks;
+    if (loopcd.mode != 0 && m.n_passes >= 2 && eff_ref_pass == 0) {
+        h_ref_saved      = prelude;
+        blocks_ref_saved = prelude_blocks;
+    }
     for (uint32_t pass = 0; pass < m.n_passes; ++pass) {
         // the bank of the previous pass: its blocks after the first core block, and its output
         std::vector<ggml_tensor *> bank;
@@ -313,10 +436,66 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
                     (ip - start)*LOOP_CTRL_COUNT*msgs->nb[1]) : mix(bank, bank_out, loop.msg_query);
             cur = build_layer(il, ip, cur, blocks, messages, &loop);
         }
+        if (loopcd.mode != 0 && m.n_passes >= 2 && (int) (pass + 1) == eff_ref_pass) {
+            h_ref_saved      = cur;
+            blocks_ref_saved = blocks;
+        }
     }
 
-    for (int il = end; il < m.n_phys; ++il) {
-        cur = build_layer(il, il, cur, blocks);
+    ggml_tensor * h_ref = h_ref_saved;
+    const std::vector<ggml_tensor *> * blocks_ref = h_ref_saved != nullptr ? &blocks_ref_saved : nullptr;
+
+    // Pre-Coda hidden extrapolation with per-token RMS norm matching runs only during decode/verify (T <= 8, n_outputs > 0).
+    // Prefill (T > 8) and W == 0 stay strictly identity with zero extra graph nodes.
+    const bool do_hidden_rms = loopcd.mode == 1 && loopcd.rms_match && m.n_passes >= 2 && n_tokens <= 8 && n_outputs > 0 && !cparams.training;
+    if (do_hidden_rms && h_ref != nullptr) {
+        constexpr float rms_eps = 1e-6f;
+        ggml_tensor * m_fin   = cur;
+        ggml_tensor * h_raw   = ggml_add(ctx0, m_fin, ggml_scale(ctx0, ggml_sub(ctx0, m_fin, h_ref), loopcd.w));
+        ggml_tensor * h_norm  = ggml_rms_norm(ctx0, h_raw, rms_eps);
+        ggml_tensor * sq_mean = ggml_mean(ctx0, ggml_sqr(ctx0, m_fin));
+        ggml_tensor * rms_fin = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, sq_mean, 1.0f, rms_eps));
+        cur = ggml_mul(ctx0, h_norm, rms_fin);
+        cb(cur, "loopcd_hidden_rms", end);
+    } else if (loopcd.mode == 1 && !loopcd.rms_match && h_ref != nullptr) {
+        // Legacy LoopCD-Hidden pre_coda (unnormalized): h' = h_final + w * (h_final - h_ref) before entering Postlude blk.18
+        cur = ggml_add(ctx0, cur, ggml_scale(ctx0, ggml_sub(ctx0, cur, h_ref), loopcd.w));
     }
-    build_output(cur, blocks);
+
+    const int n_coda = m.n_phys - end;
+    std::vector<ggml_tensor *> coda_history(do_coda_ro ? (size_t) n_coda : 0, nullptr);
+    std::vector<ggml_tensor *> coda_sj_idx(do_coda_ro ? (size_t) n_coda : 0, nullptr);
+    std::vector<bool>          coda_sj_is_cuda(do_coda_ro ? (size_t) n_coda : 0, false);
+
+    for (int il = end; il < m.n_phys; ++il) {
+        if (do_coda_ro) {
+            bool sj_cuda = false;
+            cur = build_layer(il, il, cur, blocks, nullptr, nullptr, &coda_history[il - end], &coda_sj_idx[il - end], &sj_cuda);
+            coda_sj_is_cuda[il - end] = sj_cuda;
+        } else {
+            cur = build_layer(il, il, cur, blocks);
+        }
+    }
+
+    if (loopcd.mode == 2 && h_ref != nullptr) {
+        build_output(cur, blocks, h_ref, blocks_ref, /*loopcd_mode=*/ 1, loopcd.w, loopcd.head_raw);
+    } else if (loopcd.mode == 3 && h_ref != nullptr) {
+        build_output(cur, blocks, h_ref, blocks_ref, /*loopcd_mode=*/ 2, loopcd.w, loopcd.head_raw);
+    } else {
+        build_output(cur, blocks);
+    }
+
+    if (do_coda_ro && !inp->loopcd_straddle_skip && h_ref != nullptr && blocks_ref != nullptr) {
+        // Expand main t_logits first so main-pass node order is 100% identical to baseline before read-only Coda nodes
+        if (res->t_logits != nullptr) {
+            ggml_build_forward_expand(gf, res->t_logits);
+        }
+        ggml_tensor * cur_ref = h_ref;
+        std::vector<ggml_tensor *> ro_blocks = *blocks_ref;
+        for (int il = end; il < m.n_phys; ++il) {
+            cur_ref = build_layer_readonly(il, il, cur_ref, ro_blocks,
+                    coda_history[il - end], coda_sj_idx[il - end], coda_sj_is_cuda[il - end]);
+        }
+        build_output_ref(cur_ref, ro_blocks);
+    }
 }

@@ -236,17 +236,15 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
 
     auto * inp_attn = build_attn_inp_kv_msa(msa_enabled);
 
-    static bool warned_no_fa = false;
-    if (!fa_on && !warned_no_fa) {
+    static std::atomic<int> warned_no_fa{-1};
+    if (!fa_on && llama_log_once(warned_no_fa)) {
         LLAMA_LOG_WARN("%s: flash attention disabled; MSA requires it -> running DENSE attention "
                        "(output may be degraded). Enable flash attention for MSA.\n", __func__);
-        warned_no_fa = true;
     }
-    static bool warned_unified = false;
-    if (fa_on && !streams_ok && !warned_unified) {
+    static std::atomic<int> warned_unified{-1};
+    if (fa_on && !streams_ok && llama_log_once(warned_unified)) {
         LLAMA_LOG_WARN("%s: unified KV cache with n_seq_max > 1; MSA needs per-sequence streams "
                        "-> running DENSE attention. Output may be degraded. Drop --kv-unified to enable MSA.\n", __func__);
-        warned_unified = true;
     }
     // ==========================================
 

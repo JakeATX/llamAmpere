@@ -65,6 +65,7 @@ struct llama_mtp_hot_vocab {
     int64_t n_vocab     = 0;
     int32_t n_hot       = 0;
     int64_t req_counter = 0;
+    int32_t live_cursor = 0;
 
     std::vector<uint8_t> static_mask;             // [n_vocab] 1 = permanent part of the shortlist
     std::vector<int32_t> slot_of;                 // [n_vocab] hot slot holding the id, -1 if not resident
@@ -80,6 +81,7 @@ struct llama_mtp_hot_vocab {
         n_vocab     = vocab_size;
         n_hot       = hot;
         req_counter = 0;
+        live_cursor = 0;
         static_mask.assign(n_vocab, 0);
         slot_of.assign(n_vocab, -1);
         slots.assign(n_hot, -1);
@@ -120,6 +122,59 @@ struct llama_mtp_hot_vocab {
         }
         cands.clear();
         req_counter = 0;
+        live_cursor = 0;
+        return out;
+    }
+
+    // Live rolling OOV promotion during generation: promotes unseen tokens immediately into a hot tail slot
+    // (evicting the lowest-scoring slot inside a small cursor window) so repeated rare identifiers hit on subsequent steps.
+    std::vector<replacement> promote_live(const int32_t * toks, size_t n) {
+        std::vector<replacement> out;
+        if (n_hot <= 0 || toks == nullptr || n == 0) {
+            return out;
+        }
+        const int32_t window = std::min<int32_t>(16, n_hot);
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t id = toks[i];
+            if (id < 0 || id >= n_vocab || static_mask[id] || slot_of[id] >= 0) {
+                continue;
+            }
+            int32_t victim = live_cursor;
+            float   best_s = slots[victim] < 0 ? -1.0f : score_of(slots[victim]);
+            for (int32_t d = 1; d < window && best_s >= 0.0f; ++d) {
+                const int32_t s  = (live_cursor + d) % n_hot;
+                const float   sc = slots[s] < 0 ? -1.0f : score_of(slots[s]);
+                if (sc < best_s) {
+                    best_s = sc;
+                    victim = s;
+                }
+            }
+            live_cursor = (victim + 1) % n_hot;
+            const int32_t old = slots[victim];
+            if (old >= 0) {
+                slot_of[old] = -1;
+            }
+            slots[victim] = id;
+            slot_of[id]   = victim;
+            entry & e = cands[id];
+            const float cur_s = e.score * decay(req_counter - e.last_seen);
+            e.score     = std::min(count_cap, cur_s + 1.0f);
+            e.last_seen = req_counter;
+            bool updated = false;
+            for (auto & r : out) {
+                if (r.slot == victim) {
+                    r.id = id;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) {
+                out.push_back({ victim, id });
+            }
+        }
+        if (!out.empty()) {
+            prune();
+        }
         return out;
     }
 

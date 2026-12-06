@@ -15,6 +15,7 @@
 #include "speculative.h"
 #include "spec-defaults.h"
 #include "preset.h"
+#include "preset-auto.h"
 #include "../src/llama-ext.h" // llama_parse_moe_keep_map
 
 #include <algorithm>
@@ -585,19 +586,7 @@ static void common_ink_kv44_default(common_params & params) {
     }
 }
 
-// [DSPINE4] DFlash drafters (DSpine: 8 verify rows) run verify widths 7/8 on the mode-2 compact tile (DSPINE2 B0, DSpine
-// -6.4% ms/round at 103K; KLD vs a q8_0-KV reference not worse). MTP keeps the release kernels. An explicit
-// GGML_SJKVARN_COMPACT_W78 wins. Called after parsing and again after the draft type is inferred (idempotent).
-static void common_dflash_w78_default(const common_params & params) {
-    if ((params.speculative.draft.dflash || std::find(params.speculative.types.begin(), params.speculative.types.end(),
-                COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.speculative.types.end()) &&
-            common_get_env("GGML_SJKVARN_COMPACT_W78").empty()) {
-        common_set_env("GGML_SJKVARN_COMPACT_W78", "1");
-        LOG_INF("draft-dflash: GGML_SJKVARN_COMPACT_W78=1 (verify widths 7/8 on the compact tile)\n");
-    }
-    // DSpine W8 (fattn-sjkvarn-w8.cu, the spill-free 6-warp compact kernel for verify widths 7/8) stays opt-in in the
-    // candidate: GGML_SJKVARN_W8=2 turns it on. It is not set by draft-dflash until a never-slower gate passes.
-}
+
 
 
 void common_models_handler_apply(common_models_handler & handler, common_params & params, common_download_callback * callback) {
@@ -962,6 +951,19 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     int card_selectors = 0;
     bool card_headless = false;
     bool card_headed = false;
+    std::string card_auto_model; // --preset auto: the -m file whose architecture picks the preset
+    std::string card_auto_devices; // --preset auto: the --device value, so the cards the run uses size the preset
+    if (const char * env_model = std::getenv("LLAMA_ARG_MODEL")) {
+        card_auto_model = env_model;
+    }
+    if (const char * env_device = std::getenv("LLAMA_ARG_DEVICE")) {
+        card_auto_devices = env_device;
+    }
+    std::string card_remap; // fork (CONCFIX): preset name chosen from -np; the --preset/alias handlers reset it, so re-set after parsing
+    std::string card_np; // fork (CONCFIX): -np / LLAMA_ARG_N_PARALLEL, so --preset 24ink -np 2..4 can take the 24ink-mu4 row
+    if (const char * env_np = std::getenv("LLAMA_ARG_N_PARALLEL")) {
+        card_np = env_np;
+    }
     for (int i = 1; i < argc; ++i) {
         std::string key = argv[i];
         if (key.compare(0, 2, "--") == 0) {
@@ -987,6 +989,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 throw std::invalid_argument("expected second value for argument " + key);
             }
         }
+        if (key == "-m" || key == "--model") {
+            card_auto_model = value;
+        } else if (key == "-dev" || key == "--device") {
+            card_auto_devices = value;
+        } else if (key == "-np" || key == "--parallel") {
+            card_np = value;
+        }
         if (key == "headless") {
             card_headless = true;
         } else if (key == "headed") {
@@ -1002,8 +1011,29 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             card_name = key == "--preset" ? value : key;
         }
     }
+    if (card_name == "auto" || card_name == "auto-headless") {
+        // fork: one launch command for every card size (opt-in value; common/preset-auto.cpp)
+        const bool auto_headless = card_name != "auto";
+        std::string why;
+        card_name = common_card_preset_auto(card_auto_model, card_auto_devices, why);
+        LOG_INF("--preset auto: %s (%s)\n", card_name.c_str(), why.c_str());
+        if (auto_headless) {
+            card_name += "-headless";
+        }
+    }
     if ((card_headless || card_headed) && card_name.empty()) {
         throw std::invalid_argument("headed/headless requires a card preset");
+    }
+    // fork (CONCFIX): --preset 24ink with -np 2..4 runs the multi-user Inkling row (24ink-mu4: separate KV streams,
+    // drafter off) in place of refusing to start; the one-slot 24ink settings only fit one user. -np 1 or no -np = 24ink.
+    if ((card_name == "24ink" || card_name == "24ink-headless") && !card_np.empty()) {
+        const int np = std::atoi(card_np.c_str());
+        if (np >= 2 && np <= 4) {
+            LOG_INF("--preset 24ink with -np %d: using the multi-user preset 24ink-mu4 (separate KV per user; the drafter "
+                    "stays when its memory estimate fits at this -c)\n", np);
+            card_name = card_name == "24ink" ? "24ink-mu4" : "24ink-mu4-headless";
+            card_remap = "24ink-mu4";
+        }
     }
     card_headless = card_headless || string_ends_with(card_name, "-headless");
     if (card_headless && card_headed) {
@@ -1063,6 +1093,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             }
         }
         defaults.apply_to_params(params);
+        // SJTAIL: the preset's --sjkvarn-staging-type/--sjkvarn-sink-type are not the user's choice; the Gemma q8_0 tail
+        // default may replace them (an env or CLI value parsed after this clears the flag again)
+        params.sj_kvarn_tail_from_preset = params.sj_kvarn_staging_type_set || params.sj_kvarn_sink_type_set;
         params.card_preset_fit_target = !is_explicit("--fit-target");
     }
 
@@ -1170,6 +1203,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
 
+    if (!card_remap.empty()) {
+        params.card_preset = card_remap;
+    }
+
     if (!params.card_preset.empty()) {
         auto explicit_or_env = [&](const std::string & key) {
             auto found = arg_to_options.find(key);
@@ -1186,12 +1223,42 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // fork (INKMU2): 24ink-mu4 keeps the model on the GPU but its 4 x 106K context leaves no room for the drafter
         // (common/preset.cpp): drafter off unless --card-drafter on, as on the small cards
         const bool ink_card = string_ends_with(params.card_preset, "ink") || params.card_preset == "24ink-mu4";
-        if (ink_card && (ink24 ? params.card_drafter == "off" : params.card_drafter != "on")) {
+        // fork (INKMU4X, default on since CONCFIX/MUREG 12-03) LLAMA_MU4_DRAFTER=0 turns it off: 24ink-mu4 (and 24ink -np 2..4)
+        // keeps its drafter when the estimate says it fits at this -c and slot count (MUREG: drafter off cost ~11% at
+        // 4 users x 3K). Estimate (MiB) = model file + 631 + 1,449 per 106,496 tokens of -c + drafter (600 + 500 per slot),
+        // against 23,552 - 256. Fitted on RTX 3090 peaks at 4 x 106K with SJ-KVaRN 4/4: 4.4 bpw 2/3/4 slots 17,235 /
+        // 18,545 / 20,133 without and 18,799 / 20,623 / 22,655 with the drafter; 5.4 bpw 4 slots 23,083 without. So at the
+        // preset's 4 x 106K a 5.4 bpw file drops it (log says how small -c must be to keep it). No file size: off.
+        bool mu4_fit = false;
+        bool mu4_est = false; // the estimate ran (it, not a switch, decided the drafter)
+        const char * mu4_env = std::getenv("LLAMA_MU4_DRAFTER");
+        const bool   mu4_off = mu4_env && (std::string(mu4_env) == "0" || std::string(mu4_env) == "off" ||
+                                           std::string(mu4_env) == "false");
+        if (!mu4_off &&
+                params.card_preset == "24ink-mu4" && params.card_drafter == "auto" && !spec_off &&
+                params.speculative.has_dft() && !params.model.path.empty()) {
+            std::error_code ec;
+            const auto bytes = std::filesystem::file_size(params.model.path, ec);
+            if (!ec && params.n_ctx > 0 && params.n_parallel > 0) {
+                const int64_t fixed = (int64_t) (bytes >> 20) + 631 + 600 + 500 * (int64_t) params.n_parallel;
+                const int64_t est   = fixed + (int64_t) params.n_ctx * 1449 / 106496;
+                const int64_t line  = 23552 - 256;
+                mu4_fit = est <= line;
+                mu4_est = true;
+                const int64_t max_ctx = line > fixed ? (line - fixed) * 106496 / 1449 : 0;
+                LOG_INF("card preset 24ink-mu4: drafter estimate %" PRId64 " MiB at %d slots x %d tokens (-c %d) vs %" PRId64
+                        " MiB: %s (-c %" PRId64 " or less keeps it; LLAMA_MU4_DRAFTER=0 = always off)\n", est,
+                        params.n_parallel, params.n_ctx / params.n_parallel, params.n_ctx, line,
+                        mu4_fit ? "fits, drafter kept" : "does not fit, drafter off", max_ctx);
+            }
+        }
+        if (ink_card && !mu4_fit && (ink24 ? params.card_drafter == "off" : params.card_drafter != "on")) {
             if (params.speculative.draft.mparams.path.compare(0, 7, "@model/") == 0) {
                 const bool mu4 = params.card_preset == "24ink-mu4";
                 LOG_INF("card preset %s: drafter off (%s; --card-drafter on forces it)\n", params.card_preset.c_str(),
                         params.card_drafter == "off" ? "--card-drafter off" :
-                        mu4 ? "4 x 106K of KV leaves no VRAM for its draft KV and compute buffer" :
+                        mu4 ? (mu4_est ? "the estimate says its draft KV and compute buffer do not fit at this -c" :
+                               mu4_off ? "LLAMA_MU4_DRAFTER=0" : "no fit estimate (model file size unknown)") :
                         "it measured slower at 100K depth on 8/10/12 GB: its VRAM comes out of the expert cache");
                 params.speculative.draft.mparams.path.clear();
                 params.speculative.draft.mparams.hf_file.clear();
@@ -1203,6 +1270,20 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                         // --card-drafter off on any ink preset)
                         params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_TYPE;
                     }
+                }
+            } else if (params.speculative.has_dft() && (!card_remap.empty() || mu4_est)) {
+                // fork (CONCFIX): --preset 24ink -np 2..4 runs 24ink-mu4; the -md in the 24ink command (README) is the
+                // one-slot drafter and does not fit beside 2-4 KV streams, so it is dropped unless --card-drafter on
+                LOG_INF("card preset 24ink-mu4%s: --model-draft dropped (%s)\n", card_remap.empty() ? "" : " (from 24ink -np N)",
+                        mu4_est ? "it does not fit beside the KV streams at this -c; a smaller -c keeps it, see the estimate line" :
+                        mu4_off ? "LLAMA_MU4_DRAFTER=0" : params.card_drafter == "off" ? "--card-drafter off" :
+                        "no fit estimate (model file size unknown)");
+                params.speculative.draft.mparams.path.clear();
+                params.speculative.draft.mparams.hf_file.clear();
+                params.speculative.draft.mparams.hf_repo.clear();
+                if (!explicit_or_env("--spec-type")) {
+                    params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
+                    params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_TYPE;
                 }
             } else if (params.speculative.has_dft() && !ink24) {
                 LOG_WRN("card preset %s: --model-draft given; %s, kept because you asked for it\n", params.card_preset.c_str(),
@@ -1278,8 +1359,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // (which also makes the SJ-KVaRN draft cache + RM24H list eligible) and rolls back without replay; explicit
         // flags and environment still win. V07/SPEEDREG.
         if (params.card_preset == "24dense" && params.n_parallel == 1) {
-            // DSpine beside the model replaces the MTP head at one slot (arch table "spec" row; LLAMA_DSPINE_DEFAULT=0
-            // keeps the MTP head as in 0.7.5)
+            // the MTP head is the default drafter (as in 0.7.5); LLAMA_DSPINE_DEFAULT=1 opts in to DSpine beside the
+            // model in its place at one slot (arch table "spec" row, opt-in: DSPEVID 11-27, not considerably faster)
             // (server and cli only: the other tools do not draft and keep the preset's fit)
             const bool file_drafter = (ctx_arg.ex == LLAMA_EXAMPLE_SERVER || ctx_arg.ex == LLAMA_EXAMPLE_CLI) &&
                     common_speculative_apply_preset_file_default(params, explicit_or_env);
@@ -1315,6 +1396,132 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
 
+    // fork (DRAFTCAP, Jake 12-04: "cap the drafter window at 256K ctx by default for all models, and iterate from there";
+    // replaces MULTI08-WIN0): when the MTP head drafts (the only drafter --spec-draft-window acts on; a draft file or
+    // DSpark is not touched), the default --spec-draft-window = min(slot ctx, 262144), one slot or several, with
+    // no preset or a 24 GB preset (small-card presets: see the scope note below). A window equal to the slot ctx is full attention, kept as 0 (the full-attention draft paths, e.g. the
+    // SJ-KVaRN draft cache, need 0). A slot ctx above the cap gives a 262144 attention window (with several unified slots
+    // the ring is still sized to n_ctx, so it masks, it does not save memory); one slot on a SJ-KVaRN trunk keeps 0 there,
+    // since the 4-bit SJ-KVaRN draft cache is smaller than a plain 262144 ring and does not take a window. So 24dense with
+    // several slots no longer defaults to 4096; 4096 (Jake 12-04 floor) is the last step of the fit's step-down (65536,
+    // 16384, 4096), taken when the larger draft KV cannot keep the context and margin (common_init logs each step); fit off
+    // or skipped keeps the old window. The small-card presets keep 2048 / 20480 for now (scope note below). An explicit --spec-draft-window
+    // (flag or env) wins. LLAMA_DRAFT_WINDOW_CAP=N sets the cap; =off / 0 / false / no (or the old LLAMA_PRESET_MU_WIN0=off)
+    // = the pre-cap windows. A slot ctx of 0 (auto, chosen by the fit later) keeps the old window. Evidence: 24dense
+    // 2 users x 100K +12.93% (window 4096 -> full, Taichi, 6/6 seeds, MERGESWEEP7) and HOME +10.28%.
+    {
+        auto win_given = [&](const std::string & key) {
+            auto found = arg_to_options.find(key);
+            return found != arg_to_options.end() &&
+                (explicit_options.count(found->second.first) || found->second.first->has_value_from_env());
+        };
+        auto lower = [](const char * e) {
+            std::string v = e ? e : "";
+            std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+            return v;
+        };
+        auto is_off = [](const std::string & v) { return v == "off" || v == "0" || v == "false" || v == "no"; };
+        const std::string cap_env = lower(std::getenv("LLAMA_DRAFT_WINDOW_CAP"));
+        const bool off = is_off(cap_env) || is_off(lower(std::getenv("LLAMA_PRESET_MU_WIN0")));
+        const int  cap = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes" ? 262144 :
+                         std::max(0, std::atoi(cap_env.c_str()));
+        const bool auto_slots = ctx_arg.ex == LLAMA_EXAMPLE_SERVER && params.n_parallel < 0;
+        const int  n_parallel = auto_slots ? common_params::n_parallel_auto_slots : params.n_parallel;
+        const bool kv_unified = auto_slots ? params.kv_unified_for_auto_slots() : params.kv_unified;
+        const int  n_slot = params.n_ctx <= 0 ? 0 : params.n_ctx / (kv_unified ? 1 : std::max(1, n_parallel));
+        const int  prev = params.speculative.draft.attn_window;
+        const bool mtp_head = !params.speculative.has_dft() && std::any_of(params.speculative.types.begin(),
+                params.speculative.types.end(), [](common_speculative_type t) {
+                    return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+                });
+        const bool sj_draft_ok = params.n_parallel == 1 && params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0;
+        // Scope (COORD 12-04): the fit does not count the larger MTP draft KV on the small-card presets (measured
+        // +364..+534 MiB process VRAM on 8/10/12/16dense with "fits" logged; the fit already under-projects 8dense by about
+        // 600 MiB, FIT8D), so the cap applies to the 24 GB presets and to runs without a preset; small presets keep their
+        // windows until the fit counts the draft KV (backlog DRAFTCAP-FIT).
+        const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24");
+        // fork (ELASTICMEM): keep the floor draft window for --spec-draft-window-max only when the paged MU elastic
+        // pool is active on a single GPU. It needs a unified KV: auto -np is unified only with --kv-unified / --slot-ctx /
+        // --kv-unified-per-slot (kv_unified_for_auto_slots), since auto slots split the context per slot by default.
+        const bool mu_pool_on = n_parallel > 1 && kv_unified &&
+                params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0 &&
+                llama_elastic_kv_mu_enabled();
+        auto is_single_gpu = [&]() -> bool {
+            if (params.no_kv_offload || params.split_mode == LLAMA_SPLIT_MODE_TENSOR) { return false; }
+            std::vector<ggml_backend_dev_t> devs;
+            if (!params.devices.empty()) {
+                for (ggml_backend_dev_t d : params.devices) { if (d != nullptr) { devs.push_back(d); } }
+            } else {
+                ggml_backend_load_all();
+                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                    ggml_backend_dev_t d = ggml_backend_dev_get(i);
+                    if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+                    ggml_backend_dev_props p; ggml_backend_dev_get_props(d, &p);
+                    const bool dup = p.device_id != nullptr && std::any_of(devs.begin(), devs.end(), [&](ggml_backend_dev_t e) {
+                        ggml_backend_dev_props ep; ggml_backend_dev_get_props(e, &ep);
+                        return ep.device_id != nullptr && strcmp(p.device_id, ep.device_id) == 0;
+                    });
+                    if (!dup) { devs.push_back(d); }
+                }
+            }
+            if (params.split_mode == LLAMA_SPLIT_MODE_NONE) {
+                return params.main_gpu >= 0 && (size_t) params.main_gpu < devs.size() &&
+                        ggml_backend_dev_type(devs[params.main_gpu]) == GGML_BACKEND_DEVICE_TYPE_GPU;
+            }
+            return devs.size() == 1 && ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU;
+        };
+        if (!win_given("--spec-draft-window") && !(win_given("--spec-draft-window-max") && mu_pool_on && is_single_gpu()) && !off && cap > 0 && n_slot > 0 && mtp_head && card_ok) {
+            const int target = n_slot <= cap || sj_draft_ok ? 0 : cap;   // 0 = full attention (= the slot ctx)
+            const int eff    = target == 0 ? n_slot : target;     // positions the target window keeps
+            const int eff_prev = prev == 0 ? n_slot : std::min(prev, n_slot);
+            if (target != prev && eff != eff_prev) {
+                params.draft_window_ladder.clear();
+                if (eff > eff_prev) {
+                    // larger draft KV than before: the fit may step down to these, smallest last (the old window)
+                    // floor 4096 (Jake 12-04: "a floor of 4,000 token lookback for the parallel prediction configuration")
+                    const int floor_w = std::max(prev, 4096);  // eff > eff_prev implies prev > 0
+                    for (int w : {65536, 16384}) {
+                        if (w < eff && w > floor_w) {
+                            params.draft_window_ladder.push_back(w);
+                        }
+                    }
+                    params.draft_window_ladder.push_back(floor_w);
+                }
+                const std::string old_flag = " --spec-draft-window " + std::to_string(prev);
+                const size_t pos = params.card_preset_flags.find(old_flag);
+                if (pos != std::string::npos) {
+                    params.card_preset_flags.replace(pos, old_flag.size(), " --spec-draft-window " + std::to_string(target));
+                }
+                LOG_INF("draft window %d -> %d (cap min(slot ctx %d, %d)%s; LLAMA_DRAFT_WINDOW_CAP=off keeps %d)\n",
+                        prev, target, n_slot, cap, target == 0 ? " = full attention" : "", prev);
+                params.speculative.draft.attn_window = target;
+            }
+        } else if ((off || !card_ok) && !win_given("--spec-draft-window") && mtp_head) {
+            LOG_INF("draft window %d kept (%s)\n", prev, off ? "draft window cap off" : "small-card preset: the cap waits for the fit to count the draft KV");
+        }
+        // DSpark (24ink etc.) and an MTP head shipped as a draft file: the same cap. Their default is full attention, so the cap
+        // only ever shrinks the draft KV (a 262144 window when the slot ctx is above it): no step-down needed. The presets'
+        // slot ctx is <= 262144 today, so nothing changes for them. An explicit --spec-dspark-window wins.
+        if (!off && cap > 0 && n_slot > cap && params.speculative.has_dft()) {
+            const bool dspark = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end();
+            const bool mtp_file = std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+                    [](common_speculative_type t) {
+                        return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+                    });
+            if (dspark && !win_given("--spec-dspark-window") && params.speculative.draft.dspark_window == 0) {
+                params.speculative.draft.dspark_window = cap;
+                LOG_INF("DSpark draft window 0 -> %d (cap min(slot ctx %d, %d); LLAMA_DRAFT_WINDOW_CAP=off keeps full)\n", cap, n_slot, cap);
+            }
+            if (mtp_file) {
+                params.speculative.draft.file_mtp_window = cap;
+                LOG_INF("MTP draft file window full -> %d (cap min(slot ctx %d, %d); LLAMA_DRAFT_WINDOW_CAP=off keeps full)\n", cap, n_slot, cap);
+            }
+        }
+    }
+
+    // fork (INKUB): 24ink one slot joins the auto ub ceiling (the preset -ub 1024 -b 2048 become the 24 GB rule:
+    // inkling2 ceiling 2048, ladder steps down when the rows do not fit). LLAMA_INK_UBAUTO=0 = fixed -ub 1024.
     // fork UBDEFAULT (Jake 11-22): with no -ub/-b (flag or env), common_init picks the ub ceiling from the card
     // (4096 on a 24 GB-class card); small-card presets keep their measured ceilings, and so does multi-user 24dense.
     {
@@ -1323,9 +1530,19 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             return found != arg_to_options.end() &&
                 (explicit_options.count(found->second.first) || found->second.first->has_value_from_env());
         };
-        params.n_ubatch_auto = !given("--ubatch-size") && !given("--batch-size") && !params.embedding &&
-                ctx_arg.ex != LLAMA_EXAMPLE_PERPLEXITY && ctx_arg.ex != LLAMA_EXAMPLE_IMATRIX &&
-                (params.card_preset.empty() || (params.card_preset == "24dense" && params.n_parallel == 1));
+        // fork (UBALL, Jake 12-03): every card preset takes the auto path too (its peak cap, common_init);
+        // --no-ub-auto (LLAMA_ARG_UB_AUTO=0) = the v0.8.0.1 rule: presets keep their fixed -ub/-b, while no preset and
+        // one-slot 24dense keep the 24 GB UBDEFAULT ceiling (LLAMA_UBDEFAULT=0 turns that off too). LLAMA_INK_UBAUTO=0
+        // (INKUB) still pins 24ink alone.
+        const char * ink_ubauto = std::getenv("LLAMA_INK_UBAUTO");
+        const bool v0801_auto = params.card_preset.empty() || (params.card_preset == "24dense" && params.n_parallel == 1);
+        params.n_ubatch_fixed_why =
+            given("--ubatch-size") || given("--batch-size") ? "-ub/-b given" :
+            !params.ub_auto && !v0801_auto ? "--no-ub-auto" :
+            params.card_preset == "24ink" && ink_ubauto && ink_ubauto[0] == '0' ? "LLAMA_INK_UBAUTO=0" :
+            params.embedding || ctx_arg.ex == LLAMA_EXAMPLE_PERPLEXITY || ctx_arg.ex == LLAMA_EXAMPLE_IMATRIX ?
+                "embedding/perplexity/imatrix" : "";
+        params.n_ubatch_auto = params.n_ubatch_fixed_why.empty();
     }
 
     common_dflash_w78_default(params);
@@ -1335,8 +1552,14 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         throw std::invalid_argument("24ink-mu4 sizes 4 slots (-np 1..4); for more users lower -c and drop the preset");
     }
     if (!params.card_preset.empty() && params.card_preset != "24dense" && params.card_preset != "24ink-mu4" && params.n_parallel != 1) {
-        throw std::invalid_argument(params.card_preset == "24ink" ? "24ink is one slot (--parallel 1); for several users use --preset 24ink-mu4 (4 x 106K, separate KV streams)"
-                                                                   : "small-card presets require --parallel 1; multi-user support is planned");
+        throw std::invalid_argument(params.card_preset == "24ink" ? "24ink is one slot (--parallel 1); for 2 to 4 users use -np 2..4 (24ink-mu4 settings); for more, drop the preset and set -c"
+                                                                   : "small-card presets require --parallel 1 (one request at a time); multi-user support is planned");
+    }
+    // fork (CONCFIX): a card preset runs one slot unless -np is given, so a second request waits for the first. Say so at
+    // start, with the flag that gives several users, so "requests do not run at the same time" is not a silent default.
+    if (ctx_arg.ex == LLAMA_EXAMPLE_SERVER && !params.card_preset.empty() && params.n_parallel == 1) {
+        LOG_INF("card preset %s: 1 slot, requests run one at a time (the next waits for the current one); %s\n",
+                params.card_preset.c_str(), common_card_preset_multiuser_hint(params.card_preset).c_str());
     }
 
     if (params.moe_cache.mode == COMMON_MOE_CACHE_MODE_ON && !params.no_extra_bufts) {
@@ -1404,7 +1627,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.cors_origins = "localhost";
     }
 
-    if (params.n_cpu_moe_auto && !params.tensor_buft_overrides.empty()) {
+    if (params.n_cpu_moe_auto && (params.n_cpu_moe_set || !params.tensor_buft_overrides.empty())) {
         throw std::invalid_argument("--n-cpu-moe auto cannot be combined with -ot/--cpu-moe/--n-cpu-moe N");
     }
 
@@ -1866,6 +2089,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         params.sampling.temp = 0.2; // lower temp by default for better quality
     } else if (ex == LLAMA_EXAMPLE_SERVER) {
         params.n_parallel = -1;     // auto by default
+        // fork: LLAMA_LAUNCHER_FIT_RAM=1 (unset = off; set by the Flash-Next launcher only with FLASH_NEXT_FIT_RAM=1):
+        // budget host RAM without device auto-fit. =0 turns both off. Applied before config, environment and CLI
+        // options, so an explicit --fit / LLAMA_ARG_FIT still wins.
+        const std::string fit_ram = common_get_env("LLAMA_LAUNCHER_FIT_RAM");
+        if (fit_ram == "0" || fit_ram == "1") {
+            params.fit_params   = false;
+            params.fit_ram_only = fit_ram == "1";
+        }
     } else if (ex == LLAMA_EXAMPLE_TOKENIZE) {
         params.parse_special = true; // parse special tokens by default, like the old tokenize tool
     } else if (ex == LLAMA_EXAMPLE_TTS) {
@@ -2205,6 +2436,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_UBATCH"));
     add_opt(common_arg(
+        {"--ub-auto"},
+        {"--no-ub-auto"},
+        string_format("dynamic ub ladder from the card preset's / model's peak cap when -ub/-b are not given\n"
+                      "(--no-ub-auto: the v0.8.0.1 rule: presets run their fixed -ub/-b, except one-slot 24dense\n"
+                      "and no preset, which keep the 24 GB per-arch ceiling; default: %s)",
+                      params.ub_auto ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.ub_auto = value;
+        }
+    ).set_env("LLAMA_ARG_UB_AUTO"));
+    add_opt(common_arg(
         {"--keep"}, "N",
         string_format("number of tokens to keep from the initial prompt (default: %d, -1 = all)", params.n_keep),
         [](common_params & params, int value) {
@@ -2364,6 +2606,50 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_DISK_MIN_FREE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--heat-gate"}, "HIGH[,LOW]",
+        "pause between prompt chunks while the GPU temperature is at or above HIGH (C), resume at or below LOW "
+        "(default LOW = HIGH-5); reads NVML, loaded at run time. 0 = off (default: off)",
+        [](common_params & params, const std::string & value) {
+            // strict: whole decimal integers only ("80x", "80,-3", "80," are refused)
+            auto parse_c = [](const std::string & t, int & out) {
+                if (t.empty() || t.size() > 4 || t.find_first_not_of("0123456789") != std::string::npos) {
+                    return false;
+                }
+                out = std::stoi(t);
+                return true;
+            };
+            const size_t comma = value.find(',');
+            int hi = 0, lo = -1;
+            if (!parse_c(value.substr(0, comma), hi) || (comma != std::string::npos && !parse_c(value.substr(comma + 1), lo))) {
+                throw std::invalid_argument("--heat-gate: expected HIGH[,LOW] as whole degrees C (0 = off)");
+            }
+            if (hi == 0) { // kill switch: --heat-gate 0 / LLAMA_ARG_HEAT_GATE=0
+                params.heat_gate_high = 0;
+                params.heat_gate_low  = 0;
+                return;
+            }
+            if (lo < 0) {
+                lo = std::max(0, hi - 5);
+            }
+            if (hi > 150 || lo >= hi) {
+                throw std::invalid_argument("--heat-gate: need 0 <= LOW < HIGH <= 150 (HIGH 0 = off)");
+            }
+            params.heat_gate_high = hi;
+            params.heat_gate_low  = lo;
+        }
+    ).set_env("LLAMA_ARG_HEAT_GATE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--heat-gate-device"}, "N",
+        "GPU read by --heat-gate: index among the GPUs the server sees, in CUDA order after CUDA_VISIBLE_DEVICES "
+        "(matched to NVML by PCI bus id; default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--heat-gate-device: need N >= 0");
+            }
+            params.heat_gate_device = value;
+        }
+    ).set_env("LLAMA_ARG_HEAT_GATE_DEVICE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-ram-checkpoints"}, "N",
         string_format("RAM prompt cache: context checkpoints (hybrid/recurrent models) kept per cached entry: the N newest "
             "plus one each time the distance from the end doubles; an edit between two kept checkpoints re-processes "
@@ -2385,9 +2671,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
-        "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
+        "use a single KV buffer shared across all sequences (default: disabled).\n"
+        "with auto slots, --slot-ctx or --kv-unified-per-slot enables it unless explicitly disabled",
         [](common_params & params, bool value) {
             params.kv_unified = value;
+            params.kv_unified_set = true;
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(
@@ -3177,15 +3465,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CACHE_TYPE_S"));
     add_opt(common_arg(
         {"--sjkvarn-staging-type"}, "TYPE",
-        "SJ-KVaRN tail (and sink) storage: tq6_0, q8_0 or f16 (default: tq6_0 with a separate f16 sink; q8_0 stores the sink in q8_0 too)",
+        "SJ-KVaRN tail (and sink) storage: tq6_0, q8_0 or f16 (default: tq6_0 with a separate f16 sink, q8_0 on Gemma 4 (LLAMA_SJKVARN_GEMMA_Q8TAIL=0 = tq6_0); q8_0 stores the sink in q8_0 too)",
         [](common_params & params, const std::string & value) {
             if (value != "f16" && value != "q8_0" && value != "tq6_0") {
                 throw std::invalid_argument("SJ-KVaRN staging type must be f16, q8_0 or tq6_0");
             }
             params.sj_kvarn_staging_type = kv_cache_type_from_str(value);
+            params.sj_kvarn_staging_type_set = true;
+            // a card preset's f16 sink is not the user's choice either: re-derive it, so 10dense + q8_0 staging is not
+            // rejected as q8_0 staging + f16 sink (llama-context.cpp)
+            const bool sink_from_preset = params.sj_kvarn_tail_from_preset;
+            params.sj_kvarn_tail_from_preset = false; // a card preset sets it back after its own apply
             // the default F16 sink exists only beside TQ6 staging; other staging types inherit unless --sjkvarn-sink-type was given
-            if (!params.sj_kvarn_sink_type_set) {
+            if (!params.sj_kvarn_sink_type_set || sink_from_preset) {
                 params.sj_kvarn_sink_type = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
+                params.sj_kvarn_sink_type_set = false;
             }
         }
     ).set_env("LLAMA_ARG_SJKVARN_STAGING_TYPE"));
@@ -3198,6 +3492,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.sj_kvarn_sink_type = value == "f16" ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
             params.sj_kvarn_sink_type_set = true;
+            params.sj_kvarn_tail_from_preset = false;
         }
     ).set_env("LLAMA_ARG_SJKVARN_SINK_TYPE"));
     add_opt(common_arg(
@@ -3218,6 +3513,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
             params.sj_kvarn_body_type = GGML_TYPE_TURBO4_0;
             params.sj_kvarn_staging_type = GGML_TYPE_TQ6_0;
+            params.sj_kvarn_staging_type_set = true;
+            params.sj_kvarn_tail_from_preset = false;
             params.sj_kvarn_sink_type = GGML_TYPE_F16;
             params.sj_kvarn_sink = 128;
             params.sj_kvarn_tail = 8192;
@@ -3284,12 +3581,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--kv-gpu-tokens"}, "N",
         "QSA layers with SJ-KVaRN: number of KV cells kept in GPU memory; older cells are sealed into pinned RAM and "
-        "fetched on demand; 0 = keep every cell on the GPU (default: 32768)",
+        "fetched on demand; 0 = keep every cell on the GPU (default: 32768; Qwen4 (qwen4exp): every cell on the GPU when the fit "
+        "proves it fits, else 32768)",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("resident KV cell count must be nonnegative");
             }
             params.kv_gpu_tokens = (uint32_t) value;
+            params.kv_gpu_tokens_set = true;
+            params.kv_gpu_tokens_explicit = true;
         }
     ).set_env("LLAMA_ARG_KV_GPU_TOKENS"));
     add_opt(common_arg(
@@ -3628,6 +3928,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (n < 0) {
                 throw std::invalid_argument("invalid value");
             }
+            params.n_cpu_moe_set = true;
             llm_add_n_cpu_ffn_overrides(n, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
@@ -3815,11 +4116,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             {"--moe-cache-dev-mib"}, "A,B,..",
             "MoE cache MiB per GPU (one value applies to every GPU); replaces the --moe-cache-mib total and its split",
             [](common_params & params, const std::string & value) {
+                if (value.empty()) {
+                    throw std::invalid_argument("invalid MiB list");
+                }
                 double total = 0;
                 for (const char * p = value.c_str(); *p; ) {
                     char * end = nullptr;
                     const double v = strtod(p, &end);
-                    if (end == p || v < 0.0 || (*end != ',' && *end != '\0')) {
+                    if (end == p || !std::isfinite(v) || v < 0.0 || (*end != ',' && *end != '\0') || (*end == ',' && end[1] == '\0')) {
                         throw std::invalid_argument("invalid MiB list");
                     }
                     total += v;
@@ -3834,9 +4138,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         add_opt(common_arg(
             {"--moe-cache-slots"}, "N",
             "MoE cache: a fixed number of expert slots per layer group instead of a byte budget (wins over --moe-cache-dev-mib)",
-            [](common_params &, int value) {
+            [](common_params & params, int value) {
                 if (value <= 0) {
                     throw std::invalid_argument("invalid value");
+                }
+                if (params.moe_cache_size == 0 || params.moe_cache_size == SIZE_MAX) {
+                    params.moe_cache_size = 1024*1024; // build the cache; LLAMA_MOE_CACHE_SLOTS sets the slot count
                 }
                 common_set_env("LLAMA_MOE_CACHE_SLOTS", std::to_string(value));
             }
@@ -3986,6 +4293,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::runtime_error(
                     string_format("error: unknown value for --fit: '%s'\n", value.c_str()));
             }
+            params.fit_ram_only = false; // an explicit fit setting replaces the launcher RAM-only default
         }
     ).set_env("LLAMA_ARG_FIT"));
     add_opt(common_arg(
@@ -4800,12 +5108,43 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_REUSE"));
     add_opt(common_arg(
+        {"--cache-admission"},
+        {"--no-cache-admission"},
+        "restore a context checkpoint only when all of its state can be restored at its resume position "
+        "(positions, target bytes, recurrent snapshot, draft state); every refusal and miss is logged with its "
+        "reason (default: disabled)",
+        [](common_params & params, bool value) {
+            params.cache_admission = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_ADMISSION").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-evict"}, "{lru,value}",
+        "eviction order of the RAM prompt cache when it is over budget: lru = oldest first, "
+        "value = least prompt work saved per resident byte first, the newest entry last (default: lru)",
+        [](common_params & params, const std::string & value) {
+            if (value == "lru") {
+                params.cache_evict_value = false;
+            } else if (value == "value") {
+                params.cache_evict_value = true;
+            } else {
+                throw std::invalid_argument("cache-evict must be lru or value");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_EVICT"));
+    add_opt(common_arg(
         {"--metrics"},
         string_format("enable prometheus compatible metrics endpoint (default: %s)", params.endpoint_metrics ? "enabled" : "disabled"),
         [](common_params & params) {
             params.endpoint_metrics = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_METRICS"));
+    add_opt(common_arg(
+        {"--expert-stats"},
+        string_format("expose live MoE expert routing statistics at GET /experts (default: %s); reads the router output of every MoE layer, which forces a sync per layer and disables CUDA graphs and fusion, so generation gets slower", params.endpoint_experts ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.endpoint_experts = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_EXPERT_STATS"));
     add_opt(common_arg(
         {"--props"},
         string_format("enable changing global properties via POST /props (default: %s)", params.endpoint_props ? "enabled" : "disabled"),
@@ -5534,6 +5873,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                     (int) common_speculative_copy_params::FIRST_MAX));
             }
             params.speculative.copy_first = value;
+            params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_COPY_FIRST;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}));
 
@@ -5545,6 +5885,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.copy_rs = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_COPY_RS"));
+
+    add_opt(common_arg(
+        {"--spec-copy-json"},
+        "copy-first JSON-escape matcher: when exact token copy-first misses inside JSON strings (e.g. \\n, \\\", \\\\), "
+        "match an 8-gram against unescaped prompt code and emit JSON-escaped tokens with lossless point-mass verify "
+        "(LLAMA_SPEC_COPY_JSON=1; default: off)",
+        [](common_params & params) {
+            params.speculative.copy_json = true;
+            params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_COPY_JSON;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_COPY_JSON"));
 
     add_opt(common_arg(
         {"--spec-draft-n-min-adaptive"}, "N",
@@ -5634,11 +5985,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
-        {"--spec-draft-vocab-map"}, "{auto,auto:N,none,FNAME}",
+        {"--spec-grammar-forced"},
+        "with a grammar (JSON schema, tool calls): cut each speculative draft at the first token the grammar rejects, "
+        "and fill the draft up to its maximum length with the tokens the grammar forces (default: off)",
+        [](common_params & params) {
+            params.speculative.grammar_forced = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_GRAMMAR_FORCED"));
+    add_opt(common_arg(
+        {"--spec-draft-vocab-map"}, "{auto,auto:N,auto:TAG,none,FNAME}",
         "draft-only vocabulary shortlist for the MTP draft head; the target is unaffected. 'auto' uses the list compiled in for this "
         "model's tokenizer and architecture (every quant of a supported base model, e.g. Qwen3.8-27B), 'auto:N' the one of size N, "
         "FNAME a llama-mtp-vocab-v1 map, 'none' the full vocabulary (default: auto; a model with no built-in list "
-        "drafts over the full vocabulary). With eligible DSJ and no map/hot overrides, compatible models use ordered RM24H with 2048 hot slots; explicit auto and hot 0 keep the prior shortlist",
+        "drafts over the full vocabulary). With eligible DSJ and no map/hot overrides, compatible models use ordered RM24H with 2048 hot slots; explicit auto and hot 0 keep the prior shortlist. "
+        "'auto:TAG' picks a tagged list with its own hot slots (Gemma 4: auto:enzh, English + Chinese + code, 65,536 ids, 4,096 hot); "
+        "Gemma 4 'auto' uses auto:enzh only with LLAMA_TAGGED_VOCAB_AUTO=1",
         [](common_params & params, const std::string & value) {
             params.speculative.draft.vocab_map = value;
             params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP;
@@ -5655,9 +6016,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB_HOT"));
     add_opt(common_arg(
+        {"--spec-draft-vocab-bypass"}, "F",
+        "server: the drafter scores the full head instead of the shortlist while more than this share (0..1) of a slot's "
+        "recent tokens is outside the shortlist (text in a language the map does not cover); checked on the prompt's tail "
+        "and then every 64 generated tokens, and the shortlist comes back when the share falls under half of F. "
+        "Works for MTP, DSpine and DSpark drafters. Negative = never (default: -1)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.vocab_bypass = std::stof(value);
+            if (params.speculative.draft.vocab_bypass > 1.0f) {
+                throw std::invalid_argument("--spec-draft-vocab-bypass must be <= 1 (negative disables it)");
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB_BYPASS"));
+    add_opt(common_arg(
         {"--spec-draft-window"}, "N",
         "[EXPERIMENTAL] MTP drafter attention window: the drafter attends only to its last N positions plus "
-        "--spec-draft-window-sink sink positions; its KV cache becomes a ring of that size (default: 0 = full attention)",
+        "--spec-draft-window-sink sink positions; its KV cache becomes a ring of that size (default: min(slot ctx, 262144) when "
+        "the MTP head drafts, with no preset or a 24 GB preset (small-card presets keep their window), 0 = full attention; one slot on a SJ-KVaRN trunk and -c 0 keep their window; the fit steps down "
+        "when it does not fit; LLAMA_DRAFT_WINDOW_CAP=off keeps the old preset windows)",
         [](common_params & params, int value) {
             params.speculative.draft.attn_window = std::max(0, value);
         }
@@ -5669,6 +6045,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.attn_sink = std::max(0, value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-draft-window-max"}, "N",
+        "[EXPERIMENTAL] draft window loan: with --spec-draft-window W > 0, several slots and a unified KV cache, the MTP "
+        "drafter's window may grow at runtime from W up to N positions (-1 = the whole context) while the device has "
+        "free memory, and gives it back when that memory is needed. The fit counts W only (default: 0 = fixed window)",
+        [](common_params & params, int value) {
+            params.speculative.draft.attn_window_max = value < 0 ? -1 : value;
+        }
+    ).set_env("LLAMA_ARG_SPEC_DRAFT_WINDOW_MAX").set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--spec-dspark-window"}, "N",
         "[EXPERIMENTAL] DSpark drafter attention window: its full-attention layers attend only to the last N positions "
@@ -5709,6 +6094,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             } else {
                 throw std::invalid_argument("invalid value, must be one of: greedy, probabilistic");
             }
+            params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SAMPLING"));
     add_opt(common_arg(
@@ -5787,6 +6173,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.sampling.spec_mb_no_consec = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_MB_NO_CONSEC"));
+    add_opt(common_arg(
+        {"--no-spec-mb-mtp"},
+        "keep exact sampling for quality measurements",
+        [](common_params & params) {
+            params.sampling.spec_lossy = false;
+            params.sampling.spec_lossy_explicit = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_PERPLEXITY}));
     add_opt(common_arg(
         {"--spec-draft-device", "-devd", "--device-draft"}, "<dev1,dev2,..>",
         "comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)\n"
@@ -5868,6 +6262,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--spec-ngram-cache-adaptive"},
+        "ngram-cache adaptive draft depth: the per-round draft cap moves between --spec-ngram-cache-n-min-adaptive and "
+        "--spec-ngram-cache-n-max with the acceptance history (the draft-mtp-adaptive controller) (default: off)",
+        [](common_params & params) {
+            params.speculative.ngram_cache.adaptive = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-cache-n-min-adaptive"}, "N",
+        string_format("ngram-cache adaptive draft depth: lowest depth and starting depth (default: %d)", params.speculative.ngram_cache.n_min_adaptive),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 1024) {
+                throw std::invalid_argument("ngram-cache n-min-adaptive must be between 1 and 1024 inclusive");
+            }
+            params.speculative.ngram_cache.n_min_adaptive = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"--spec-n-rs-seq"}, "N",
         "recurrent-state snapshots per sequence kept by the target context for in-place rollback of partial draft "
         "acceptances on GDN/SSM (hybrid) models, -1 = derive from the drafters: draft n-max for MTP/EAGLE3/DFlash/DSpark, "
@@ -5878,6 +6290,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("spec-n-rs-seq must be between -1 and 1024 inclusive");
             }
             params.speculative.n_rs_seq_override = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-cache-hot-frac"}, "F",
+        string_format("ngram-cache hot list: fraction of static and read-only dynamic lookup cache files kept resident in RAM, highest-utility n-grams first; "
+            "the rest stays on disk (only a 16-byte index entry each) and is read on first use; reduces steady-state RAM; writable dynamic caches stay fully resident; 0 = load the whole file (default: %.2f)",
+            (double) params.speculative.ngram_cache.hot_frac),
+        [](common_params & params, const std::string & value) {
+            size_t end = 0;
+            const float f = std::stof(value, &end);
+            if (end != value.size() || !(f >= 0.0f && f <= 1.0f)) {
+                throw std::invalid_argument("ngram-cache hot fraction must be between 0 and 1 inclusive");
+            }
+            params.speculative.ngram_cache.hot_frac = f;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -6184,12 +6610,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
     add_opt(common_arg(
-        {"--preset"}, "24dense|16dense|12dense|10dense|8dense|24ink|12ink|10ink|8ink",
-        "card profile: *dense = 27B dense, *ink = Inkling 2 Mini (8/10/12ink: experts in RAM, auto-sized VRAM expert cache, "
+        {"--preset"}, "auto|24dense|16dense|12dense|10dense|8dense|24ink|12ink|10ink|8ink",
+        "card profile: auto = picked from the -m file (it must be a model the presets were made for) and the memory of "
+        "the smallest GPU in use (--device, else all; cards of different sizes need --device); *dense = 27B dense, *ink = Inkling 2 Mini (8/10/12ink: experts in RAM, auto-sized VRAM expert cache, "
         "4/4 KV, drafter off unless --card-drafter on; 24ink: whole model on the GPU, 262K, DSpark drafter "
         "Inkling-2-Mini-ATX-Drafter-Q8_0.gguf from beside the model, or from the -hf repo); append headless or "
         "-headless for a 500 MiB margin (default: 1024; 8dense: always 500); explicit flags override",
         [](common_params & params, const std::string & value) {
+            if (value == "auto" || value == "auto-headless") {
+                // resolved from the command line before the handlers run; nothing else can resolve it
+                if (params.card_preset.empty()) {
+                    throw std::invalid_argument("--preset auto works on the command line only");
+                }
+                return;
+            }
             params.card_preset = common_card_preset_get(value).name;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -6220,10 +6654,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.card_drafter = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_CARD_DRAFTER"));
-    add_opt(common_arg({"24ink", "24ink-headless"}, "alias for --preset 24ink (Inkling 2 Mini, 24 GB card, one slot, DSpark drafter)",
+    add_opt(common_arg({"24ink", "24ink-headless"}, "alias for --preset 24ink (Inkling 2 Mini, 24 GB card, one slot, DSpark drafter; with -np 2..4 it runs 24ink-mu4)",
         [](common_params & params) { params.card_preset = "24ink"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
-    add_opt(common_arg({"24ink-mu4", "24ink-mu4-headless"}, "alias for --preset 24ink-mu4 (Inkling 2 Mini, 24 GB card, 4 users x 106K, separate KV streams, drafter off)",
+    add_opt(common_arg({"24ink-mu4", "24ink-mu4-headless"}, "alias for --preset 24ink-mu4 (Inkling 2 Mini, 24 GB card, 4 users x 106K, separate KV streams, drafter kept when it fits at -c)",
         [](common_params & params) { params.card_preset = "24ink-mu4"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg({"12ink", "12ink-headless"}, "alias for --preset 12ink (Inkling 2 Mini, 12 GB card, one slot)",

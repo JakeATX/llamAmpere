@@ -51,6 +51,8 @@ static void moe_cache_register_stub(const void * owner) {
 #include "moe-cpu-split.h"
 #include "moe-cs-greedy.h"
 #include "moe-hf-copy.cuh"
+#include "moe-swap-async-gate.h"
+#include "moe-swap-residency.h"
 #include "unary.cuh"
 
 #include <algorithm>
@@ -206,6 +208,41 @@ static cudaError_t moe_h2d_async(void * dst, const void * src, size_t bytes, cud
     if (err != cudaErrorInvalidValue || kind != cudaMemcpyHostToDevice || !dst || !src || !bytes) {
         return err;
     }
+    return moe_h2d_bounce_copy(dst, src, bytes, stream, false);
+}
+
+// fork r102 (port of b8f4975cb + fed5bd9d1): GGML_MOE_CACHE_FILL_SPLIT=1 (default off) copies expert cache fills
+// (worker batch, worker direct, prompt warm) split at host registration boundaries (ggml_cuda_memcpy_h2d_async), so a
+// source that mixes page-locked and pageable pages is copied in place instead of through the bounce buffer; a still
+// refused copy drains the stream and bounces as before. Off: moe_h2d_async.
+static bool moe_fill_split() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_MOE_CACHE_FILL_SPLIT");
+        const bool v = e && strcmp(e, "1") == 0;
+        if (v) { GGML_LOG_INFO("[FILL-SPLIT] ENGAGED: expert fills split at host registration boundaries\n"); }
+        return v;
+    }();
+    return on;
+}
+
+// FILL_SPLIT proof counters (process-wide, logged on the 'fill paths:' line): split_mixed = fills split across two or
+// more fragments at host registration boundaries; split_bounced = split fills still refused and bounced (expected 0).
+static std::atomic<uint64_t> g_fill_split_mixed{0};
+static std::atomic<uint64_t> g_fill_split_bounced{0};
+
+static cudaError_t moe_h2d_fill(void * dst, const void * src, size_t bytes, cudaStream_t stream) {
+    if (!moe_fill_split()) {
+        return moe_h2d_async(dst, src, bytes, cudaMemcpyHostToDevice, stream);
+    }
+    bool mixed = false;
+    const cudaError_t err = ggml_cuda_memcpy_h2d_async(dst, src, bytes, stream, &mixed);
+    if (err != cudaErrorInvalidValue || !dst || !src || !bytes) {
+        if (err == cudaSuccess && mixed) { g_fill_split_mixed.fetch_add(1, std::memory_order_relaxed); }
+        return err;
+    }
+    (void) cudaGetLastError();
+    (void) cudaStreamSynchronize(stream);   // earlier fragments finish before the bounce rewrites the destination
+    g_fill_split_bounced.fetch_add(1, std::memory_order_relaxed);
     return moe_h2d_bounce_copy(dst, src, bytes, stream, false);
 }
 
@@ -567,8 +604,9 @@ struct moe_pf_entry {
 };
 struct moe_pf_state {
     std::atomic<bool> active{false};
-    bool alloc_failed = false;
+    std::atomic<bool> alloc_failed{false};
     std::atomic<int> requested{0};   // --moe-prefetch value seen by configure
+    std::atomic<int> active_mode{0}; // resolved GGML_MOE_PREFETCH_ASYNC mode for current owner
     std::atomic<const void *> owner{nullptr}; // one live session owns captured scratch
     int device = -1;
     int n_layers = 0;
@@ -588,10 +626,14 @@ struct moe_pf_state {
     unsigned long long * d_stats = nullptr;
     moe_pf_entry * h_ring = nullptr;
     moe_pf_entry * d_ring = nullptr;
+    std::mutex lifecycle_mu;               // serializes prepare/release/forget/configure with worker parking
     std::mutex mu;                         // guards src/bytes/src_ready for the worker
     std::vector<const void *> src;         // [(layer*3+k)*n_expert + e] pinned host source
     std::vector<size_t> bytes;             // [layer*3+k]
     bool src_ready = false;
+    bool state_dirty = false;
+    std::atomic<bool> park_req{false};
+    std::atomic<bool> parked{false};
     cudaStream_t stream = nullptr;
     // GGML_MOE_PF_YIELD=1: demand reads go first. The resolve kernel raises mark[0] when its
     // dispatch still has host reads, a tiny kernel after the staging sets mark[1]; the worker
@@ -609,17 +651,24 @@ struct moe_pf_state {
 };
 // Never destroyed: the worker is stopped and joined by an exit handler registered after CUDA init.
 static moe_pf_state & g_pf = *new moe_pf_state();
-static int moe_pf_mode() {
-    static const int mode = [] {
-        const char * v = getenv("GGML_MOE_PREFETCH_ASYNC");
-        const int m = v ? atoi(v) : 0;
-        return m == 1 || m == 2 ? m : 0;
-    }();
-    return mode;
+static int moe_pf_env_mode() {
+    const char * v = getenv("GGML_MOE_PREFETCH_ASYNC");
+    const int m = v ? atoi(v) : 1;
+    return m == 1 || m == 2 ? m : 0;
 }
 static void moe_pf_log(const char * when);
-static void moe_pf_release(const void * session);
+static void moe_pf_quiesce_and_zero_locked();
+static void moe_pf_release(const void * session, bool forget_owner = false, bool clear_request = false);
 static void moe_pf_forget(const void * session);
+// Tokens never depend on allocator addresses: even a session/table allocation
+// reused at the same address must invalidate a previously captured executable.
+static std::atomic<uint64_t> g_moe_cache_capture_generation{1};
+static bool moe_pf_requested(const void * session = nullptr) {
+    if (g_pf.active_mode.load(std::memory_order_acquire) == 0 || g_pf.requested.load(std::memory_order_acquire) == 0) {
+        return false;
+    }
+    return session == nullptr || g_pf.owner.load(std::memory_order_acquire) == session;
+}
 static void moe_missjoin_log(const char * when) {
     if (!g_missjoin_counts) {
         return;
@@ -1061,6 +1110,8 @@ struct moe_cache_device {
     long long misses = 0;
     long long inserts = 0;
     long long fills = 0;
+    long long batch_fills = 0;    // worker batch fills published (logged under GGML_MOE_CACHE_FILL_SPLIT=1)
+    long long direct_fills = 0;   // worker GGML_MOE_CACHE_FILL_DIRECT fills published (same)
     long long fill_failures = 0;
     long long evictions = 0;
     // Evictions that sacrificed a hot (frequently-used) expert because every
@@ -1105,6 +1156,7 @@ struct moe_cache_device_table {
     std::string name;
     size_t host_stride = 0;
     const void * borrowed = nullptr; // model-owned registered arena; never unregistered here
+    moe_cache_device * owner = nullptr; // device that holds this table and runs its layer
     bool permanent_sources = false;
     const void ** device = nullptr;
     const void ** staging_device = nullptr;
@@ -1113,8 +1165,12 @@ struct moe_cache_device_table {
     std::vector<const void *> fallback;
     // Host addresses are distinct from the CUDA aliases in fallback.
     std::vector<const void *> copy_source;
+    // -1: retained/shared source, -2: unregistered, >=0: sole owned range.
+    std::vector<int32_t> recycle_range;
     // fork CACHEHIT: 1 where the expert lives in permanent residency (never swapped).
     std::vector<uint8_t> permanent;
+    // 1 where addresses[e] is a copy on the owner device (pool slot or permanent residency), not a host alias.
+    std::vector<uint8_t> resident;
     // 1 where the expert belongs to the always-resident bank: its entry points at a shared zero block
     // (the regular call gives it weight 0) and it is marked permanent, so no miss, swap or CPU split touches it.
     std::vector<uint8_t> bank;
@@ -1177,6 +1233,8 @@ struct moe_cache_session {
     std::vector<std::unique_ptr<moe_cache_device>> devices;
     std::unordered_map<int, int> layer_devices;
     std::unordered_map<const void *, int> tensor_devices;
+    // layer split: layer -> physical device that runs it. An owned layer is never routed to another device.
+    std::unordered_map<int, int> layer_owners;
 
     std::mutex mu;
     std::mutex fill_mu;
@@ -1235,6 +1293,22 @@ struct moe_cache_session {
     bool swap_enabled = false;
     bool swap_broken = false;
     bool swap_whole = false;
+    bool swap_mmap_recycle = false;
+    size_t recycle_baseline = 0;
+    size_t recycle_pinned = 0;
+    size_t recycle_peak = 0;
+    bool recycle_budget_set = false;
+    size_t recycle_range_limit = 0;
+    size_t recycle_base_capacity = 0;
+    size_t recycle_base_registered = 0;
+    size_t recycle_page = 0;
+    unsigned recycle_flags = 0;
+    uint64_t recycle_registered = 0, recycle_released = 0;
+    double recycle_register_ms = 0, recycle_retire_ms = 0;
+    uint64_t recycle_retire_triples = 0, recycle_capture_checks = 0, recycle_decline_capture = 0;
+    uint64_t recycle_decline_alias = 0, recycle_decline_cap = 0, recycle_decline_ram = 0;
+    uint64_t recycle_decline_cgroup = 0, recycle_decline_register = 0, recycle_decline_device = 0, recycle_decline_prefetch = 0;
+    bool recycle_trace = false;
     bool swap_layer = false;
     bool swap_top_only = false;
     bool swap_free_probe = false;
@@ -1261,6 +1335,14 @@ struct moe_cache_session {
     std::unique_ptr<moe_cache_session> swap_snapshot;
     std::future<moe_swap_decision> swap_decision;
     double swap_async_ms_total = 0;
+    // GGML_MOE_SWAP_ASYNC_AUTO=1: measured blocking/async planner choice (moe-swap-async-gate.h)
+    moe_swap_async_gate swap_async_gate;
+    std::chrono::steady_clock::time_point swap_async_gate_last;
+    bool swap_async_gate_started = false;
+    bool swap_async_gate_logged = false;
+    double swap_async_gate_plan_ms = 0.0; // blocking planner time in the scope being measured
+    // window kind of the graph being computed (set_decode_window; true when no hint arrives)
+    std::atomic<bool> swap_window_decode{true};
     moe_swap_write * swap_writes_host[2] = {};
     cudaEvent_t swap_writes_event[2] = {};
     int swap_writes_cap = 0;
@@ -1290,6 +1372,7 @@ struct moe_cache_session {
     std::unordered_map<moe_cache_key, uint64_t, moe_cache_key_hash> profile_counts;
     std::vector<moe_cache_profile_global_tensor> profile_global_tensors;
     bool prefetch_enabled = false;
+    bool prefetch_staging_ready = false;
     std::vector<std::shared_ptr<moe_prefetch_copy>> predictions;
     int64_t layer_start[1024] = {};
     double layer_time_us[1024] = {};
@@ -1415,6 +1498,8 @@ static std::unordered_map<int, moe_cache_physical_budget> g_physical_budgets;
 struct moe_cache_scope_frame {
     moe_cache_session * requested = nullptr;
     moe_cache_session * active = nullptr;
+    uint64_t enter_dispatches = 0;
+    uint64_t enter_replays = 0;
 };
 static thread_local std::vector<moe_cache_scope_frame> g_session_stack;
 static thread_local int g_session_suppressed = 0;
@@ -1424,6 +1509,7 @@ static void moe_prefetch_finish(moe_cache_session & session, moe_prefetch_copy &
 static size_t moe_cache_trim_session(
         moe_cache_session & session, int physical_device);
 static void moe_cache_device_release(moe_cache_session & session, bool retain_sources = false);
+static void moe_pf_prepare(moe_cache_session & session);
 static void moe_cache_swap_step(moe_cache_session & session);
 static void moe_cache_swap_commit(moe_cache_session & session, bool ok, bool publish);
 static void moe_cache_swap_note_stream(moe_cache_session & session, ggml_backend_cuda_context & ctx);
@@ -1852,6 +1938,24 @@ static bool moe_cache_type_supported(ggml_type type) {
         case GGML_TYPE_AIT3_U2:
         case GGML_TYPE_AIT4_U2:
             return getenv("GGML_MOE_CACHE_AI") == nullptr || atoi(getenv("GGML_MOE_CACHE_AI")) != 0;
+        case GGML_TYPE_AIT2_U2_512:
+        case GGML_TYPE_AIT3_U2_512:
+        case GGML_TYPE_AIT4_U2_512: {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+            return false;
+#else
+            if (getenv("GGML_MOE_CACHE_AI") != nullptr && atoi(getenv("GGML_MOE_CACHE_AI")) == 0) {
+                return false;
+            }
+            const auto & info = ggml_cuda_info();
+            for (int d = 0; d < info.device_count; ++d) {
+                if (GGML_CUDA_CC_IS_NVIDIA(info.devices[d].cc) && info.devices[d].cc >= GGML_CUDA_CC_AMPERE) {
+                    return true;
+                }
+            }
+            return false;
+#endif
+        }
         case GGML_TYPE_AIF25_V3:
         case GGML_TYPE_AIF25_V3_128: {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
@@ -2634,7 +2738,7 @@ static void moe_cache_worker_fill_batch(moe_cache_session * session, moe_cache_d
                 errors[i] = first_error = cudaErrorInvalidValue;
                 continue;
             }
-            errors[i] = moe_h2d_async(destinations[i], job.source, job.bytes, cudaMemcpyHostToDevice, stream);
+            errors[i] = moe_h2d_fill(destinations[i], job.source, job.bytes, stream);
             if (errors[i] != cudaSuccess) {
                 first_error = errors[i];
             } else {
@@ -2684,6 +2788,7 @@ static void moe_cache_worker_fill_batch(moe_cache_session * session, moe_cache_d
                     if (errors[i] == cudaSuccess && (!slot.prediction || !slot.prediction->closed)) {
                         moe_cache_fill_publish(*device, *pool, job, moe_cache_det() && !session->device_frozen);
                         device->fills++;
+                        device->batch_fills++;
                     } else {
                         moe_cache_slot_reset(*pool, job.slot, true);
                         if (errors[i] != cudaSuccess) {
@@ -2709,6 +2814,7 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
     char * stage = nullptr;
     size_t stage_capacity = 0;
     std::vector<moe_cache_job> batch;
+    static const bool fill_direct = moe_cache_env_on("GGML_MOE_CACHE_FILL_DIRECT");
 
     for (;;) {
         moe_cache_job job;
@@ -2822,10 +2928,15 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
             // [PREFILLFAST] GGML_MOE_CACHE_FILL_DIRECT=1: copy the host source straight to the slot.
             // Arena sources are page-locked, so this skips one host memcpy per fill; a pageable
             // source still works (the driver stages it). Off by default.
-            static const bool fill_direct = moe_cache_env_on("GGML_MOE_CACHE_FILL_DIRECT");
             if (!expired && error == cudaSuccess && fill_direct) {
-                error = moe_h2d_async(destination, job.source, job.bytes, cudaMemcpyHostToDevice, stream);
-                if (error == cudaSuccess) {
+                error = moe_h2d_fill(destination, job.source, job.bytes, stream);
+                if (moe_fill_split()) {
+                    // Drain even a failed split copy (earlier fragments may be queued) before releasing source and slot.
+                    const cudaError_t sync_error = cudaStreamSynchronize(stream);
+                    if (error == cudaSuccess) {
+                        error = sync_error;
+                    }
+                } else if (error == cudaSuccess) {
                     error = cudaStreamSynchronize(stream);
                 }
             } else if (!expired && error == cudaSuccess && stage && stage_capacity >= job.bytes) {
@@ -2873,6 +2984,7 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
                     if (!expired && error == cudaSuccess && (!slot.prediction || !slot.prediction->closed)) {
                         moe_cache_fill_publish(*device, *pool, job, moe_cache_det() && !session->device_frozen);
                         device->fills++;
+                        device->direct_fills += fill_direct;
                     } else {
                         moe_cache_slot_reset(*pool, job.slot, true);
                         if (!expired && error != cudaSuccess) {
@@ -3032,9 +3144,18 @@ static bool moe_cache_table_bytes_add(size_t & total, size_t bytes) {
     return true;
 }
 
+static bool moe_cache_session_has_logical(const moe_cache_session & session, int logical) {
+    for (const auto & device : session.devices) {
+        if (device->logical == logical) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool moe_cache_reserve_table_arena(moe_cache_session & session, moe_cache_device & device) {
     const char * enabled = getenv("GGML_MOE_CACHE_DEVICE");
-    if (!enabled || strcmp(enabled, "1") != 0 || session.devices.size() != 1) {
+    if (!enabled || strcmp(enabled, "1") != 0) {
         return true;
     }
     size_t required = 0, entries = 0, max_count = 0;
@@ -3117,7 +3238,7 @@ static bool moe_table_prefetch_reserve(moe_cache_session & session, moe_cache_de
     GGML_ABORT("table prefetch requires Linux CUDA >= 11.7");
 #else
     if (session.devices.size() != 1 || !moe_cache_table_stats_enabled() ||
-            session.prefetch_enabled || moe_pf_mode() != 0) {
+            session.prefetch_enabled || moe_pf_requested(&session)) {
         GGML_ABORT("table prefetch requires one device, DEVICE_STATS=1 and legacy prefetch off");
     }
     const char * device_on = getenv("GGML_MOE_CACHE_DEVICE");
@@ -3334,6 +3455,45 @@ static const void * moe_bank_zero_block(int device, size_t bytes) {
     return pointer;
 }
 
+// r102 STAGE_RESERVE: caller holds session.mu. Checks every pool before returning any staging slot to the free list.
+static bool moe_prefetch_release_staging(moe_cache_device & device) {
+    for (const auto & pool : device.pools) {
+        for (const auto & slot : pool->slots) {
+            if (slot.staging && (slot.readers || slot.state != moe_cache_slot_state::free)) {
+                MOE_CACHE_LOG("[moe-cache] CUDA%d prefetch off plan held: staging still in use\n", device.physical);
+                return false;
+            }
+        }
+    }
+    for (size_t p = 0; p < device.pools.size(); ++p) {
+        auto & pool = *device.pools[p];
+        int released = 0;
+        for (int i = 0; i < pool.n_slots; ++i) {
+            if (pool.slots[i].staging) {
+                pool.slots[i].staging = false;
+                moe_cache_slot_reset(pool, i, true);
+                ++released;
+            }
+        }
+        if (released) {
+            MOE_CACHE_LOG("[moe-cache] CUDA%d prefetch staging released: pool=%zu released_slots=%d\n",
+                    device.physical, p, released);
+        }
+    }
+    return true;
+}
+
+// r102 STAGE_RESERVE (default off): see moe_cache_build_global_profile.
+static bool moe_cache_stage_reserve() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_MOE_CACHE_STAGE_RESERVE");
+        const bool v = e && strcmp(e, "1") == 0;
+        if (v) { GGML_LOG_INFO("[STAGE-RESERVE] ENGAGED: prefetch staging slots reserved before whole-only residents\n"); }
+        return v;
+    }();
+    return on;
+}
+
 static bool moe_cache_build_global_profile(moe_cache_session & session, moe_cache_device & device,
         const std::vector<moe_cache_shape *> & pending, size_t budget, bool resize = false) {
     if (session.profile_global_tensors.empty() || (!resize && !device.pools.empty()) || pending.empty()) {
@@ -3436,7 +3596,26 @@ static bool moe_cache_build_global_profile(moe_cache_session & session, moe_cach
     // fork: an unchanged capacity needs new ranks, not a destructive slab rebuild.
     // [ALLOCSIM] opt-in: GGML_MOE_CACHE_PLAN_REFRESH=1 (default off keeps the slab rebuild).
     static const bool plan_refresh = moe_cache_env_on("GGML_MOE_CACHE_PLAN_REFRESH");
-    if (plan_refresh && whole_only && resize) {
+    // fork r102 (port of d81f336b7 + 5f7bd9a95 + efd59fb98): GGML_MOE_CACHE_STAGE_RESERVE=1 (default off) keeps the four
+    // prefetch staging slots of each >= 16-slot pool out of the whole-only resident plan (reserved before complete
+    // residents are chosen, so warm cannot fill them), releases idle staging slots before a prefetch-off plan, and keeps
+    // the plan refresh away from prefetch sessions. Off: base planning.
+    static const bool stage_reserve = moe_cache_stage_reserve();
+    if (stage_reserve && !session.prefetch_enabled && !moe_prefetch_release_staging(device)) {
+        return true;
+    }
+    // advrev bc-cpusplit88 fix: hold the plan while a staging slot is in use (STAGE_RESERVE only, off = cand base)
+    if (stage_reserve && session.prefetch_enabled && resize) {
+        for (const auto & pool : device.pools) {
+            for (const auto & slot : pool->slots) {
+                if (slot.staging && (slot.readers || slot.state != moe_cache_slot_state::free)) {
+                    MOE_CACHE_LOG("[moe-cache] CUDA%d prefetch on plan held: staging still in use\n", device.physical);
+                    return true;
+                }
+            }
+        }
+    }
+    if (plan_refresh && whole_only && resize && !(stage_reserve && session.prefetch_enabled)) {
         bool same_capacity = true;
         for (size_t p = 0; p < pending.size(); ++p) {
             const int pool = pending[p]->pool;
@@ -3450,7 +3629,17 @@ static bool moe_cache_build_global_profile(moe_cache_session & session, moe_cach
             return true;
         }
     }
+    decltype(device.profile_global_ranks) prior_ranks;
+    decltype(device.profile_global_selected) prior_selected;
+    decltype(device.profile_global_slots) prior_slots;
+    size_t prior_bytes = 0;
     if (whole_only) {
+        if (stage_reserve && session.prefetch_enabled) {
+            prior_ranks = std::move(device.profile_global_ranks);
+            prior_selected = std::move(device.profile_global_selected);
+            prior_slots = std::move(device.profile_global_slots);
+            prior_bytes = device.profile_global_bytes;
+        }
         device.profile_global_ranks.clear();
         device.profile_global_selected.clear();
         device.profile_global_slots.clear();
@@ -3549,6 +3738,90 @@ static bool moe_cache_build_global_profile(moe_cache_session & session, moe_cach
                 plan, density, (size_t)ranked_limit)) {
             MOE_CACHE_LOG("[moe-cache] CUDA%d whole-only plan refused: actual pools cannot hold the minimum complete plan\n", device.physical);
             return true;
+        }
+        // fork r102 STAGE_RESERVE: stage space belongs to the slab grant, before complete residents are chosen.
+        if (stage_reserve && session.prefetch_enabled) {
+            static constexpr int stage_slots = 4, stage_pool_min = 16;   // as moe_prefetch_stage_slot
+            auto stage_caps = caps;
+            for (size_t p = 0; p < pending.size(); ++p) {
+                if (pending[p]->pool >= 0 && device.pools[pending[p]->pool]->n_slots >= stage_pool_min) {
+                    const size_t max_residents = (size_t)(device.pools[pending[p]->pool]->n_slots - stage_slots);
+                    stage_caps[p] = std::min(stage_caps[p], max_residents);
+                }
+            }
+            ggml_cuda_moe_profile_plan stage_plan;
+            bool ready = ggml_cuda_moe_cache_profile_plan(items, stage_caps, budget, moe_cache_pool_slots_min,
+                    stage_plan, density, (size_t)ranked_limit);
+            std::unordered_set<moe_cache_key, moe_cache_key_hash> selected;
+            if (ready) {
+                for (size_t i = 0; i < keys.size(); ++i) { if (stage_plan.selected[i]) { selected.insert(keys[i]); } }
+            }
+            bool held_staging = false;
+            for (const auto * shape : pending) {
+                if (shape->pool < 0) { continue; }
+                const auto & pool = *device.pools[shape->pool];
+                if (pool.n_slots < stage_pool_min) { continue; }
+                size_t available = pool.free_slots.size();
+                for (const auto & slot : pool.slots) {
+                    if (slot.staging) {
+                        held_staging = true;
+                        ready = ready && !slot.readers && slot.state == moe_cache_slot_state::free;
+                        ++available;
+                    } else if (slot.state == moe_cache_slot_state::valid && !selected.count(slot.key)) {
+                        ready = ready && !slot.readers;
+                        ++available;
+                    }
+                }
+                ready = ready && available >= (size_t)stage_slots;
+            }
+            if (ready) {
+                for (size_t p = 0; p < pending.size(); ++p) {
+                    if (pending[p]->pool < 0) { continue; }
+                    auto & pool = *device.pools[pending[p]->pool];
+                    if (pool.n_slots < stage_pool_min) {
+                        MOE_CACHE_LOG("[moe-cache] CUDA%d prefetch staging skipped: small pool=%d slots=%d\n",
+                                device.physical, pending[p]->pool, pool.n_slots);
+                        continue;
+                    }
+                    int reserved = 0;
+                    for (int i = 0; i < pool.n_slots; ++i) {
+                        auto & slot = pool.slots[i];
+                        if (slot.staging) { ++reserved; }
+                        else if (!slot.readers && slot.state == moe_cache_slot_state::valid && !selected.count(slot.key)) {
+                            moe_cache_slot_reset(pool, i, true);
+                            ++device.evictions;
+                        }
+                    }
+                    while (reserved < stage_slots && !pool.free_slots.empty()) {
+                        const int index = pool.free_slots.back();
+                        pool.free_slots.pop_back();
+                        pool.slots[index].staging = true;
+                        ++reserved;
+                    }
+                    std::set<std::pair<size_t, int32_t>> lost;
+                    size_t lost_bytes = 0;
+                    for (size_t i = 0; i < items.size(); ++i) {
+                        if (items[i].pool == p && plan.selected[i] && !stage_plan.selected[i]) {
+                            lost.insert({items[i].group, items[i].expert});
+                            lost_bytes += items[i].bytes;
+                        }
+                    }
+                    MOE_CACHE_LOG("[moe-cache] CUDA%d prefetch staging reserve: pool=%d staging_slots=%d resident_experts_lost=%zu resident_lost_MiB=%.6f\n",
+                            device.physical, pending[p]->pool, reserved, lost.size(), lost_bytes / 1048576.0);
+                }
+                plan = std::move(stage_plan);
+            } else {
+                MOE_CACHE_LOG("[moe-cache] CUDA%d prefetch staging declined: minimum complete plan and four idle slots per pool do not fit\n", device.physical);
+                if (held_staging) {
+                    if (!prior_ranks.empty()) {
+                        device.profile_global_ranks = std::move(prior_ranks);
+                        device.profile_global_selected = std::move(prior_selected);
+                        device.profile_global_slots = std::move(prior_slots);
+                        device.profile_global_bytes = prior_bytes;
+                    }
+                    return true;
+                }
+            }
         }
         publish_plan();
         MOE_CACHE_LOG("[moe-cache] CUDA%d whole-only plan reconciled: bundles=%zu slices=%zu actual_pool_bytes=%zu\n",
@@ -3790,6 +4063,13 @@ static void moe_cache_log_stats(moe_cache_device & device) {
             device.pair_gate_only, device.pair_neither,
             device.fused_attempts,
             device.fused_nodes, device.contention_bypasses);
+    if (moe_fill_split()) {
+        MOE_CACHE_LOG("[moe-cache] CUDA%d fill paths: batch-filled=%lld direct-filled=%lld bounced=%llu split-mixed=%llu split-bounced=%llu\n",
+                device.physical, device.batch_fills, device.direct_fills,
+                (unsigned long long) g_h2d_bounced.load(std::memory_order_relaxed),
+                (unsigned long long) g_fill_split_mixed.load(std::memory_order_relaxed),
+                (unsigned long long) g_fill_split_bounced.load(std::memory_order_relaxed));
+    }
 }
 
 static void moe_cache_log_configuration(moe_cache_session & session) {
@@ -3822,7 +4102,7 @@ static void moe_cache_log_configuration(moe_cache_session & session) {
             session.config.queue_max, session.config.queue_mb, moe_cache_det() ? 1 : 0);
     const char * device_table = getenv("GGML_MOE_CACHE_DEVICE");
     if (session.devices.size() > 1 && device_table && strcmp(device_table, "1") == 0) {
-        MOE_CACHE_LOG("[moe-cache] device table unavailable with %zu physical GPUs; using fallback expert path (use --device CUDA0 for the device table)\n",
+        MOE_CACHE_LOG("[moe-cache] %zu physical GPUs: the device table needs a layer split; without one the fallback expert path is used (or use --device CUDA0)\n",
                 session.devices.size());
     }
 }
@@ -4277,7 +4557,10 @@ static void moe_cache_session_enter(void * opaque) {
         return;
     }
     try {
-        g_session_stack.push_back({session, session});
+        g_session_stack.push_back({
+                session, session,
+                session->device_dispatches.load(std::memory_order_relaxed),
+                session->device_replays.load(std::memory_order_relaxed)});
     } catch (...) {
         g_session_suppressed++;
         return;
@@ -4318,6 +4601,9 @@ static void moe_cache_session_leave(void * opaque) {
         return;
     }
     moe_cache_session * active = found->active;
+    const bool scope_dispatched = active && (
+            active->device_dispatches.load(std::memory_order_relaxed) != found->enter_dispatches ||
+            active->device_replays.load(std::memory_order_relaxed) != found->enter_replays);
     g_session_stack.erase(std::next(found).base());
     if (active) {
         std::lock_guard<std::mutex> lock(active->mu);
@@ -4354,7 +4640,7 @@ static void moe_cache_session_leave(void * opaque) {
         // This is outside CUDA graph capture/replay. The opt-in aggregate
         // diagnostic is separate from the default bounded adaptation below;
         // neither performs a host routing round trip at every layer.
-        if (active->device_route_counts && active->device_ready.load()) {
+        if (scope_dispatched && active->device_route_counts && active->device_ready.load()) {
             const uint64_t scopes = ++active->device_stats_scopes;
             // fork (cachehit): GGML_MOE_CACHE_DEVICE_STATS_EVERY=N (default 64) sets the snapshot
             // interval; 0 keeps the counters and resident mask (MISSJOIN) but never syncs here.
@@ -4379,11 +4665,12 @@ static void moe_cache_session_leave(void * opaque) {
         if (active->active_scopes > 0) {
             active->active_scopes--;
         }
-        if (active->active_scopes == 0 && active->active_nodes == 0 && active->device_ready.load() && active->swap_enabled) {
-            moe_cache_swap_step(*active);
-        } else if (active->active_scopes == 0 && active->active_nodes == 0 &&
-                active->device_ready.load() && ++active->device_adapt_scopes % active->device_adapt_interval == 0) {
-            moe_cache_device_adapt(*active);
+        if (scope_dispatched && active->active_scopes == 0 && active->active_nodes == 0 && active->device_ready.load()) {
+            if (active->swap_enabled) {
+                moe_cache_swap_step(*active);
+            } else if (++active->device_adapt_scopes % active->device_adapt_interval == 0) {
+                moe_cache_device_adapt(*active);
+            }
         }
         active->idle_cv.notify_all();
     }
@@ -4403,7 +4690,8 @@ static void * moe_cache_begin(
     moe_cache_log_configuration(*session);
     if (!name || !host_base ||
         !moe_cache_tensor_name_supported(name) || n_tokens < 1 ||
-        expert_size < session->config.min_expert_bytes ||
+        ((session->config.min_expert_explicit || !ggml_moe_cache_wtype_waives_min_expert_bytes(wtype)) &&
+         expert_size < session->config.min_expert_bytes) ||
         n_in <= 0 || n_out <= 0 || n_expert <= 0 ||
         !moe_cache_type_supported((ggml_type)wtype)) {
         return nullptr;
@@ -4545,8 +4833,17 @@ static void * moe_cache_begin(
             return nullptr;
         };
 
+        const auto owner = has_layer ? session->layer_owners.find(layer) : session->layer_owners.end();
+        const bool owned = owner != session->layer_owners.end();
+        if (owned) {
+            selected = find_routed_device(owner->second);
+            if (!selected || selected->dead.load() || route_weight(*selected) == 0) {
+                return nullptr;
+            }
+        }
+
         auto tensor_route = session->tensor_devices.find(host_base);
-        if (tensor_route != session->tensor_devices.end()) {
+        if (!owned && tensor_route != session->tensor_devices.end()) {
             selected = find_routed_device(tensor_route->second);
             if (!selected || selected->dead.load() ||
                 route_weight(*selected) == 0) {
@@ -5461,7 +5758,8 @@ static void * moe_cache_fused_begin(
         return nullptr;
     }
     moe_cache_log_configuration(*session);
-    if (up->expert_size < session->config.min_expert_bytes) {
+    if ((session->config.min_expert_explicit || !ggml_moe_cache_wtype_waives_min_expert_bytes(up->type)) &&
+        up->expert_size < session->config.min_expert_bytes) {
         return nullptr;
     }
     if (n_tokens > session->config.max_batch) {
@@ -6809,10 +7107,18 @@ static size_t moe_cache_return(void * opaque) {
 // slot once in its own rank order, instead of filling all slots from the profile and replacing
 // most of them right away. Off by default.
 static thread_local bool g_warm_rank_only = false;
+static thread_local int g_moe_warm_depth = 0;
+static thread_local void (*g_moe_warm_signal_cb)(void *) = nullptr;
+static thread_local void * g_moe_warm_signal_user = nullptr;
 static std::atomic<uint64_t> g_moe_cache_fill_epoch{0};
 
 uint64_t ggml_cuda_moe_cache_fill_epoch(void) {
-    return g_moe_cache_fill_epoch.load();
+    return g_moe_cache_fill_epoch.load(std::memory_order_acquire);
+}
+
+void ggml_cuda_moe_cache_set_warm_signal(void (*cb)(void *), void * user) {
+    g_moe_warm_signal_cb = cb;
+    g_moe_warm_signal_user = user;
 }
 
 static int moe_cache_warm(void * opaque, const ggml_moe_cache_tensor_desc * tensors,
@@ -6821,6 +7127,11 @@ static int moe_cache_warm(void * opaque, const ggml_moe_cache_tensor_desc * tens
     if (!session || !tensors || n_tensors < 1 || n_tensors > 4096 || session->dormant) {
         return 0;
     }
+    struct moe_warm_depth_guard {
+        int & depth;
+        explicit moe_warm_depth_guard(int & d) : depth(d) { ++depth; }
+        ~moe_warm_depth_guard() { --depth; }
+    } warm_depth(g_moe_warm_depth);
     size_t entries = 0;
     for (int i = 0; i < n_tensors; ++i) {
         ggml_moe_cache_shape_caps shape = {};
@@ -7087,7 +7398,12 @@ static int moe_cache_warm(void * opaque, const ggml_moe_cache_tensor_desc * tens
     // in flight, instead of the worker's stage memcpy + copy + wait per expert.
     // PP-1: every pool of this warm has its final size here; only fills follow. A caller that overlaps the
     // fills with other GPU work waits for this count to move before it allocates anything of its own.
-    g_moe_cache_fill_epoch.fetch_add(1);
+    if (g_moe_warm_depth == 1) {
+        g_moe_cache_fill_epoch.fetch_add(1, std::memory_order_release);
+        if (g_moe_warm_signal_cb) {
+            g_moe_warm_signal_cb(g_moe_warm_signal_user);
+        }
+    }
     struct warm_fill { moe_cache_device * device; moe_cache_job job; char * destination; };
     struct warm_batch { std::vector<warm_fill> fills; size_t bytes = 0; cudaEvent_t done = nullptr; bool issued = false; };
     const char * warm_batch_env = getenv("GGML_MOE_CACHE_WARM_BATCH");
@@ -7101,6 +7417,9 @@ static int moe_cache_warm(void * opaque, const ggml_moe_cache_tensor_desc * tens
     bool warm_capped = false;
     const size_t batch_bytes_max = (size_t) 256 << 20;
     std::vector<std::pair<moe_cache_device *, cudaStream_t>> warm_streams;
+    // r102 (port of the fed5bd9d1 warm-sync part) GGML_MOE_CACHE_WARM_SYNC_SETDEV=1: make each warm stream's device
+    // current before synchronizing it (several cards). Off by default: single-card base path unchanged.
+    static const bool warm_sync_setdev = moe_cache_env_on("GGML_MOE_CACHE_WARM_SYNC_SETDEV");
     warm_batch batches[2];
     int filling = 0;
     size_t batch_copies = 0, batch_count = 0;
@@ -7143,7 +7462,12 @@ static int moe_cache_warm(void * opaque, const ggml_moe_cache_tensor_desc * tens
         if (batch.done) {
             ok = cudaEventSynchronize(batch.done) == cudaSuccess;
         } else {
-            for (const auto & s : warm_streams) { if (s.second) { ok = cudaStreamSynchronize(s.second) == cudaSuccess && ok; } }
+            for (const auto & s : warm_streams) {
+                if (s.second) {
+                    if (warm_sync_setdev) { ggml_cuda_set_device(s.first->logical); }
+                    ok = cudaStreamSynchronize(s.second) == cudaSuccess && ok;
+                }
+            }
         }
         if (!ok) { (void) cudaGetLastError(); }
         warm_finish(batch, ok);
@@ -7159,7 +7483,7 @@ static int moe_cache_warm(void * opaque, const ggml_moe_cache_tensor_desc * tens
             ggml_cuda_set_device(f.device->logical);
             ok = ok && !f.device->dead.load() && !moe_cache_fail(*session, "insert") &&
                     moe_resident_host_restore(f.job.source, f.job.bytes) &&
-                    moe_h2d_async(f.destination, f.job.source, f.job.bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess;
+                    moe_h2d_fill(f.destination, f.job.source, f.job.bytes, stream) == cudaSuccess;
             last = stream;
             ++batch_copies;
         }
@@ -7175,7 +7499,12 @@ static int moe_cache_warm(void * opaque, const ggml_moe_cache_tensor_desc * tens
         batch.issued = true;
         if (!ok) {
             (void) cudaGetLastError();
-            for (const auto & s : warm_streams) { if (s.second) { (void) cudaStreamSynchronize(s.second); } }
+            for (const auto & s : warm_streams) {
+                if (s.second) {
+                    if (warm_sync_setdev) { ggml_cuda_set_device(s.first->logical); }
+                    (void) cudaStreamSynchronize(s.second);
+                }
+            }
             warm_finish(batch, false);
         }
     };
@@ -7244,7 +7573,8 @@ static int moe_cache_warm(void * opaque, const ggml_moe_cache_tensor_desc * tens
                              node->expert_size <= (session->config.queue_mb << 20) -
                                 std::min(session->config.queue_mb << 20, device.queued_bytes));
                 });
-                if (!session->stopping && !device.dead.load() && std::chrono::steady_clock::now() < deadline) {
+                if (!session->stopping && !device.dead.load() && !pool.free_slots.empty() &&
+                        pool.map.find(key) == pool.map.end() && std::chrono::steady_clock::now() < deadline) {
                     device.demand_count[key].count = std::numeric_limits<uint16_t>::max();
                     int inserts_left = 1;
                     moe_cache_lookup_or_queue_locked(*session, device, pool, node->pool_index,
@@ -7296,6 +7626,20 @@ static int moe_cache_warm(void * opaque, const ggml_moe_cache_tensor_desc * tens
             return true;
         });
     }
+    if (moe_cache_stage_reserve() && session->prefetch_enabled) {
+        std::lock_guard<std::mutex> lock(session->mu);
+        for (const auto & device : session->devices) {
+            for (size_t p = 0; p < device->pools.size(); ++p) {
+                int staged = 0, overlap = 0;
+                for (const auto & slot : device->pools[p]->slots) {
+                    staged += slot.staging;
+                    overlap += slot.staging && slot.state != moe_cache_slot_state::free;
+                }
+                MOE_CACHE_LOG("[moe-cache] CUDA%d prefetch staging after warm: pool=%zu staging_slots=%d staging_resident_overlap=%d\n",
+                        device->physical, p, staged, overlap);
+            }
+        }
+    }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     MOE_CACHE_LOG("[moe-cache] %s warm: %d queued of %zu touched entries, %.3f ms; decode lookup counters unchanged\n", loading ? "profile" : "prompt", queued, ranked.size(), ms);
     if (warm_capped) {
@@ -7316,28 +7660,88 @@ static void moe_cache_prefetch_configure(void * opaque, int mode) {
     if (!session) {
         return;
     }
+    const int pf_mode = moe_pf_env_mode();
     std::lock_guard<std::mutex> lock(session->mu);
+    const bool device_ready = session->device_ready.load(std::memory_order_acquire);
+    if (device_ready && (session->active_nodes || session->active_scopes)) {
+        MOE_CACHE_LOG("[moe-cache] prefetch_configure(%d) ignored while compute is active\n", mode);
+        return;
+    }
+    const uint64_t gen_before = session->device_capture_generation;
+    const bool was_enabled = session->prefetch_enabled;
+    const bool was_pref = was_enabled || moe_pf_requested(session) ||
+            (g_pf.owner.load(std::memory_order_acquire) == session && g_pf.active.load(std::memory_order_acquire));
     // fork PREFETCHFIX: the asynchronous path replaces the staging-table prefetch entirely.
-    if (mode != 0 && moe_pf_mode() != 0) {
-        std::lock_guard<std::mutex> pf_lock(g_pf.mu);
-        const void * owner = g_pf.owner.load(std::memory_order_acquire);
-        if (owner == nullptr || owner == session) {
-            g_pf.requested.store(mode, std::memory_order_relaxed);
-            g_pf.owner.store(session, std::memory_order_release);
-        } else {
-            // Graph replay bypasses host hooks; scratch cannot change owners
-            // until the old live session and its captured tables are drained.
-            MOE_CACHE_LOG("[moe-prefetch-async] off: another live cache session owns prediction buffers\n");
+    if (mode != 0 && pf_mode != 0) {
+        if (device_ready && g_pf.owner.load(std::memory_order_acquire) == session &&
+                g_pf.active.load(std::memory_order_acquire) &&
+                g_pf.requested.load(std::memory_order_acquire) == mode &&
+                g_pf.active_mode.load(std::memory_order_acquire) == pf_mode &&
+                !session->prefetch_enabled) {
+            return;
         }
-    } else if (mode == 0) {
-        std::lock_guard<std::mutex> pf_lock(g_pf.mu);
-        if (g_pf.owner.load(std::memory_order_acquire) == session) {
-            g_pf.requested.store(0, std::memory_order_relaxed);
-            g_pf.active.store(false, std::memory_order_release);
-            g_pf.src_ready = false;
+        const bool pf_alloc_failed = g_pf.alloc_failed.load(std::memory_order_acquire);
+        if (pf_alloc_failed || session->devices.size() != 1) {
+            MOE_CACHE_LOG("[moe-prefetch-async] off: %s\n",
+                    pf_alloc_failed ? "previous allocation failed" : "single GPU required");
+            return;
+        }
+        if (device_ready && (session->devices[0]->table_prefetch || session->swap_mmap_recycle ||
+                !session->mj_groups.empty() || session->device_tables.empty())) {
+            MOE_CACHE_LOG("[moe-prefetch-async] off: session prepared with incompatible state; re-prepare via device_release\n");
+            return;
+        }
+        bool owns = false;
+        {
+            std::lock_guard<std::mutex> lf_lock(g_pf.lifecycle_mu);
+            const void * owner = g_pf.owner.load(std::memory_order_acquire);
+            if (owner == nullptr || owner == session) {
+                if (owner == session && (g_pf.state_dirty || g_pf.active.load(std::memory_order_acquire))) {
+                    moe_pf_quiesce_and_zero_locked();
+                }
+                std::lock_guard<std::mutex> pf_lock(g_pf.mu);
+                g_pf.active_mode.store(pf_mode, std::memory_order_release);
+                g_pf.requested.store(mode, std::memory_order_release);
+                g_pf.owner.store(session, std::memory_order_release);
+                owns = true;
+            } else {
+                // Graph replay bypasses host hooks; scratch cannot change owners
+                // until the old live session and its captured tables are drained.
+                MOE_CACHE_LOG("[moe-prefetch-async] off: another live cache session owns prediction buffers\n");
+            }
+        }
+        if (owns) {
+            session->prefetch_enabled = false;
+            if (device_ready) {
+                moe_pf_prepare(*session);
+            }
+        }
+        const bool now_pref = session->prefetch_enabled || moe_pf_requested(session) ||
+                (g_pf.owner.load(std::memory_order_acquire) == session && g_pf.active.load(std::memory_order_acquire));
+        if (device_ready && session->device_capture_generation == gen_before &&
+                (was_enabled != session->prefetch_enabled || was_pref != now_pref)) {
+            session->device_capture_generation = g_moe_cache_capture_generation.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
+    session->prefetch_enabled = false;
+    const bool no_captures = session->device_captures.load(std::memory_order_acquire) == 0;
+    if (g_pf.owner.load(std::memory_order_acquire) == session) {
+        moe_pf_release(session, no_captures || pf_mode == 0, true);
+    }
+    if (mode != 0 && pf_mode == 0) {
+        if (device_ready && !session->prefetch_staging_ready) {
+            MOE_CACHE_LOG("[moe-cache] legacy sync prefetch unavailable: session prepared without staging tables; re-prepare via device_release\n");
+        } else {
+            session->prefetch_enabled = true;
         }
     }
-    session->prefetch_enabled = mode != 0 && moe_pf_mode() == 0;
+    const bool now_pref = session->prefetch_enabled || moe_pf_requested(session) ||
+            (g_pf.owner.load(std::memory_order_acquire) == session && g_pf.active.load(std::memory_order_acquire));
+    if (device_ready && session->device_capture_generation == gen_before &&
+            (was_enabled != session->prefetch_enabled || was_pref != now_pref)) {
+        session->device_capture_generation = g_moe_cache_capture_generation.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 static void moe_prefetch_finish(moe_cache_session & session, moe_prefetch_copy & copy) {
@@ -7459,8 +7863,8 @@ static int moe_prefetch_stage_slot(moe_cache_pool & pool, moe_cache_device & dev
             return i;
         }
     }
-    if (reserved >= 4 || pool.n_slots < 16) {
-        return -1;
+    if (reserved >= 4 || pool.n_slots < 16 || (moe_cache_stage_reserve() && moe_cache_whole_only())) {
+        return -1;   // STAGE_RESERVE: whole-only staging is reserved by the plan, never taken from residents later
     }
     if (!pool.free_slots.empty()) {
         const int index = pool.free_slots.back();
@@ -7489,7 +7893,7 @@ static int moe_prefetch_stage_slot(moe_cache_pool & pool, moe_cache_device & dev
 static void moe_cache_prefetch(void * opaque, const ggml_moe_cache_tensor_desc * tensors, int n_tensors,
         const int32_t * ids, int n_ids, int source_layer, int target_layer, int automatic) {
     auto * session = moe_prefetch_session(opaque);
-    if (!session || !tensors || !ids || n_tensors < 1 || n_tensors > 3 || n_ids < 1 || n_ids > 32 ||
+    if (!session || !tensors || !ids || n_tensors < 1 || n_tensors > 3 || n_ids < 1 || n_ids > 64 ||
             source_layer < 0 || target_layer <= source_layer || target_layer - source_layer > 3 || target_layer >= 1024) {
         return;
     }
@@ -7915,10 +8319,6 @@ static bool moe_cache_cgroup_headroom(size_t extra, size_t registered = 0, uint6
 #endif
 }
 
-// Tokens never depend on allocator addresses: even a session/table allocation
-// reused at the same address must invalidate a previously captured executable.
-static std::atomic<uint64_t> g_moe_cache_capture_generation{1};
-
 uint64_t ggml_cuda_moe_cache_device_capture_generation(int logical) {
     const char * enabled = getenv("GGML_MOE_CACHE_DEVICE_CAPTURE");
     if (!enabled || strcmp(enabled, "1") != 0 || g_session_suppressed || g_session_stack.empty()) {
@@ -7926,7 +8326,7 @@ uint64_t ggml_cuda_moe_cache_device_capture_generation(int logical) {
     }
     const auto * session = g_session_stack.back().active;
     if (!session || !session->device_ready.load(std::memory_order_acquire) ||
-            session->devices.size() != 1 || session->devices[0]->logical != logical) {
+            !moe_cache_session_has_logical(*session, logical)) {
         return 0;
     }
     return session->device_capture_generation;
@@ -8434,6 +8834,12 @@ static bool moe_cache_swap_init(moe_cache_session & session) {
         MOE_CACHE_LOG("[moe-cache] whole swap refused: incomplete projections, names or resident bundles; using slice policy\n");
         session.swap_whole = false;
         session.swap_groups.clear();
+        if (session.swap_mmap_recycle) {
+            // recycle is a whole-swap lever: under the slice policy a retired fallback could never be evicted again.
+            // Nothing is registered yet (registration happens on swap issue, after this init), so turning it off is clean.
+            MOE_CACHE_LOG("[moe-cache] mmap recycle disabled: whole swaps downgraded to the slice policy\n");
+            session.swap_mmap_recycle = false;
+        }
     }
     session.swap_writes_cap = writes_cap;
     if (g_swscore && g_hf_experts > 0) {
@@ -8517,8 +8923,165 @@ static void moe_swap_push_address(std::vector<moe_swap_write> & writes, moe_cach
     }
 }
 
-// Mark landed fills valid. With publish=false (after a device sync, tables
-// about to be rebuilt) only host state changes.
+static bool moe_cache_mmap_span(const moe_cache_device_table & table, int32_t expert, size_t page,
+        moe_cache_mapped_range & range) {
+    const size_t count = (size_t)table.desc.n_expert, stride = table.host_stride, bytes = table.desc.expert_size;
+    const uintptr_t base = (uintptr_t)table.desc.data;
+    if (!page || (page & (page - 1)) || expert < 0 || (size_t)expert >= count || !stride || !bytes ||
+            bytes > stride || count - 1 > (UINTPTR_MAX - base) / stride) { return false; }
+    const uintptr_t last = base + (count - 1) * stride;
+    if (bytes > UINTPTR_MAX - last) { return false; }
+    const uintptr_t host = base + (size_t)expert * stride;
+    if (bytes > UINTPTR_MAX - host || page - 1 > UINTPTR_MAX - host - bytes) { return false; }
+    range.begin = host & ~(uintptr_t)(page - 1);
+    range.end = (host + bytes + page - 1) & ~(uintptr_t)(page - 1);
+    return range.begin >= base && range.end <= last + bytes;
+}
+
+// All three registrations succeed before any fallback or slot is changed.
+static bool moe_cache_mmap_register(moe_cache_session & session, const moe_swap_pair * pairs) {
+    if (!session.swap_mmap_recycle) { return true; }
+#if defined(__linux__) && CUDART_VERSION >= 11010 && !defined(GGML_USE_HIP)
+    struct pending { moe_cache_device_table * table; int32_t expert; size_t range; };
+    std::array<pending, 3> added{};
+    size_t count = 0, bytes = 0;
+    for (size_t k = 0; k < 3; ++k) {
+        const auto & p = pairs[k];
+        if (p.free) { continue; }
+        const auto & slot = p.pool->slots[p.slot];
+        auto & table = session.device_tables.at(slot.key.tensor);
+        if (table.fallback[slot.key.expert]) { continue; }
+        moe_cache_mapped_range span;
+        if (table.recycle_range.empty() || table.recycle_range[slot.key.expert] != -2 ||
+                !moe_cache_mmap_span(table, slot.key.expert, session.recycle_page, span)) { return false; }
+        if (span.end - span.begin > (96u << 20) - bytes) { ++session.recycle_decline_cap; return false; }
+        bytes += span.end - span.begin;
+    }
+    if (!bytes) { return true; }
+    const size_t cap = 96u << 20, floor = 5ull << 30;
+    if (moe_pf_requested(&session) || g_pf.active.load(std::memory_order_acquire) || session.prefetch_enabled) { ++session.recycle_decline_prefetch; return false; }
+    if (session.recycle_pinned > session.recycle_baseline + cap - bytes) { ++session.recycle_decline_cap; return false; }
+    if (moe_cache_mem_available() < floor + bytes) { ++session.recycle_decline_ram; return false; }
+    if (!moe_cache_cgroup_headroom(bytes, session.recycle_pinned)) { ++session.recycle_decline_cgroup; return false; }
+    const auto start = std::chrono::steady_clock::now();
+    int64_t fail_after = -1;
+    (void)moe_cache_env_i64("GGML_MOE_CACHE_MMAP_FAIL_AFTER", 0, 3, fail_after);
+    bool ok = true;
+    for (size_t k = 0; k < 3 && ok; ++k) {
+        const auto & p = pairs[k];
+        if (p.free) { continue; }
+        const auto & slot = p.pool->slots[p.slot];
+        auto & table = session.device_tables.at(slot.key.tensor);
+        const int32_t expert = slot.key.expert;
+        if (table.fallback[expert]) { continue; }
+        if (fail_after >= 0 && count >= (size_t)fail_after) { ok = false; break; }
+        moe_cache_mapped_range next;
+        if (!moe_cache_mmap_span(table, expert, session.recycle_page, next)) { ok = false; break; }
+        size_t index = 0;
+        while (index < session.mapped_ranges.size() && session.mapped_ranges[index].end) { ++index; }
+        if (index == session.mapped_ranges.size()) {
+            if (index >= session.recycle_range_limit) { ok = false; break; }
+            session.mapped_ranges.push_back({}); // capacity reserved before enabling
+        }
+        for (const auto & range : session.mapped_ranges) {
+            if (range.end && range.begin < next.end && next.begin < range.end) { ++session.recycle_decline_alias; ok = false; break; }
+        }
+        if (!ok) { break; }
+        if (ggml_cuda_host_register((void *)next.begin, next.end - next.begin, session.recycle_flags) != cudaSuccess) {
+            ++session.recycle_decline_register; (void)cudaGetLastError(); ok = false; break;
+        }
+        next.registered = true;
+        if (cudaHostGetDevicePointer(&next.device, (void *)next.begin, 0) != cudaSuccess) {
+            ++session.recycle_decline_device; (void)cudaGetLastError();
+            ggml_cuda_host_unregister((void *)next.begin);
+            ok = false; break;
+        }
+        session.mapped_ranges[index] = next;
+        session.recycle_pinned += next.end - next.begin;
+        session.recycle_peak = std::max(session.recycle_peak, session.recycle_pinned);
+        added[count++] = {&table, expert, index};
+    }
+    if (moe_cache_mem_available() < floor) { ++session.recycle_decline_ram; ok = false; }
+    if (fail_after >= 0 && count >= (size_t)fail_after) { ok = false; }
+    const double register_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    session.recycle_register_ms += register_ms;
+    if (session.recycle_trace) { MOE_CACHE_LOG("[moe-cache] mmap recycle register: projections=%zu bytes=%zu ok=%d ms=%.6f\n", count, bytes, ok, register_ms); }
+    for (size_t i = 0; i < count; ++i) {
+        const auto & item = added[i];
+        auto & range = session.mapped_ranges[item.range];
+        if (!ok) {
+            ggml_cuda_host_unregister((void *)range.begin);
+            session.recycle_pinned -= range.end - range.begin;
+            range = {};
+        } else {
+            const uintptr_t host = (uintptr_t)item.table->desc.data + (size_t)item.expert * item.table->host_stride;
+            item.table->fallback[item.expert] = (const char *)range.device + (host - range.begin);
+            // CPU readers keep the mmap address even after this registration retires.
+            __atomic_store_n(&item.table->copy_source[item.expert], (const void *)host, __ATOMIC_RELEASE);
+            item.table->recycle_range[item.expert] = (int32_t)item.range;
+            ++session.recycle_registered;
+        }
+    }
+    return ok;
+#else
+    GGML_UNUSED(session); GGML_UNUSED(pairs);
+    return false;
+#endif
+}
+
+static void moe_cache_mmap_retire(moe_cache_session & session) {
+    if (!session.swap_mmap_recycle) { return; }
+    // Every range retired in this publish is unregistered in one batch: one drain of all devices instead of one per
+    // projection (ggml_cuda_host_unregister drains every card per call). Bookkeeping below runs after the batch.
+    std::vector<void *> batch;
+    for (const auto & fill : session.swap_inflight) {
+        const auto & table = *fill.table;
+        if (table.recycle_range.empty() || table.recycle_range[fill.expert] < 0) { continue; }
+        batch.push_back((void *) session.mapped_ranges[table.recycle_range[fill.expert]].begin);
+    }
+    if (batch.empty()) { return; }
+    const auto start = std::chrono::steady_clock::now();
+    ggml_cuda_host_unregister_batch(batch.data(), batch.size());
+    const double batch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    for (size_t i = 0; i < session.swap_inflight.size(); i += 3) {
+        double retire_ms = 0;
+        size_t retired = 0;
+        for (size_t k = i; k < std::min(i + 3, session.swap_inflight.size()); ++k) {
+            const auto & fill = session.swap_inflight[k];
+            auto & table = *fill.table;
+            if (table.recycle_range.empty() || table.recycle_range[fill.expert] < 0) { continue; }
+            auto & range = session.mapped_ranges[table.recycle_range[fill.expert]];
+            // The registry drained all devices after the resident address was published.
+            // The mmap bytes and CPU source pointer remain valid without page locking.
+            retire_ms += batch_ms / batch.size(); // the batch time, shared out per projection
+            session.recycle_pinned -= range.end - range.begin;
+            range = {};
+            table.fallback[fill.expert] = nullptr;
+            table.recycle_range[fill.expert] = -2;
+            ++session.recycle_released;
+            ++retired;
+        }
+        if (retired) {
+            ++session.recycle_retire_triples;
+            session.recycle_retire_ms += retire_ms;
+            if (session.recycle_trace) { MOE_CACHE_LOG("[moe-cache] mmap recycle retire: projections=%zu ms=%.6f\n", retired, retire_ms); }
+        }
+    }
+}
+
+static bool moe_cache_mmap_admit(const moe_cache_session & session, size_t retained, size_t bytes, size_t ranges) {
+    if (!session.recycle_budget_set) { return true; }
+    const size_t cap = 96u << 20;
+    if (session.recycle_baseline > SIZE_MAX - cap || retained > session.recycle_baseline + cap ||
+            bytes > session.recycle_baseline + cap - retained ||
+            session.mapped_ranges.size() > session.recycle_range_limit ||
+            ranges > session.recycle_range_limit - session.mapped_ranges.size()) { return false; }
+    return true;
+}
+
+static bool moe_cache_mmap_init(moe_cache_session & session, unsigned flags, size_t page);
+
+// Mark landed fills valid. With publish=false only host state changes.
 static void moe_cache_swap_commit(moe_cache_session & session, bool ok, bool publish) {
     if (session.swap_inflight.empty()) {
         return;
@@ -8549,13 +9112,15 @@ static void moe_cache_swap_commit(moe_cache_session & session, bool ok, bool pub
         }
     }
     session.swap_commits += session.swap_inflight.size();
-    session.swap_inflight.clear();
     session.swap_inflight_bytes = 0;
     if (publish && !moe_cache_swap_launch(session, writes)) {
         MOE_CACHE_LOG("[moe-cache] swap publish failed; swaps stop, tables stay exact\n");
         (void) cudaGetLastError();
         session.swap_broken = true;
+    } else if (ok && publish) {
+        moe_cache_mmap_retire(session);
     }
+    session.swap_inflight.clear();
 }
 
 // fork SWAPPOL: swap payback per (layer, expert), host only (GGML_MOE_SWAP_STATS). One projection (kind 0) stands
@@ -8709,7 +9274,8 @@ static std::vector<moe_swap_pair> moe_cache_swap_whole_pairs(moe_cache_session &
                     const auto found = pool->map.find({table.desc.data, e});
                     if (found != pool->map.end()) {
                         const auto & slot = pool->slots[found->second];
-                        if (slot.state != moe_cache_slot_state::valid || slot.readers || slot.staging || !table.fallback[e]) { usable = false; break; }
+                        if (slot.state != moe_cache_slot_state::valid || slot.readers || slot.staging || (!table.fallback[e] &&
+                                (!session.swap_mmap_recycle || table.recycle_range.empty() || table.recycle_range[e] != -2))) { usable = false; break; }
                         item.slots[k] = found->second;
                         ++present;
                     } else if (session.swap_cold_prune && k == 0 && !(item.score >= 2.0f && item.score > session.swap_margin)) {
@@ -8835,6 +9401,15 @@ static std::vector<moe_swap_pair> moe_cache_swap_plan(moe_cache_session & sessio
     using pair = moe_swap_pair;
     std::unordered_map<moe_cache_pool *, std::vector<cand>> cands;
     n_cands = 0;
+    // GGML_MOE_SWAP_RESIDENCY_SCAN=1: snapshot pool membership once into a scratch indexed by the
+    // counter offsets (they index the experts uniquely) instead of one hash lookup per candidate;
+    // =2 also asserts the scan matches the lookup. Unset/0: the per-candidate lookup (base behaviour).
+    static const int residency_mode = [] {
+        const char * v = getenv("GGML_MOE_SWAP_RESIDENCY_SCAN");
+        return v && strcmp(v, "2") == 0 ? 2 : v && strcmp(v, "1") == 0 ? 1 : 0;
+    }();
+    std::vector<uint8_t> resident;
+    size_t residency_checks = 0;
     if (!session.swap_whole) {
         for (auto & entry : session.device_tables) {
             auto & table = entry.second;
@@ -8846,6 +9421,16 @@ static std::vector<moe_swap_pair> moe_cache_swap_plan(moe_cache_session & sessio
                     }
                 }
             }
+        }
+        if (residency_mode) {
+            resident.assign(n, 0);
+            for (const auto & pool : device.pools) {
+                const bool marked = moe_swap_residency_mark(resident, pool.get(), session.device_tables);
+                GGML_ASSERT(marked && "swap residency scan: count offsets out of range");
+            }
+        }
+        for (auto & entry : session.device_tables) {
+            auto & table = entry.second;
             if (!table.swap_pool) {
                 continue;
             }
@@ -8853,13 +9438,28 @@ static std::vector<moe_swap_pair> moe_cache_swap_plan(moe_cache_session & sessio
             auto & list = cands[&pool];
             for (int32_t e = 0; e < (int32_t)table.desc.n_expert; ++e) {
                 const float score = session.swap_score[table.count_offset + e];
-                if (score <= session.swap_margin || table.permanent[e] || pool.map.count({table.desc.data, e})) {
+                if (score <= session.swap_margin || table.permanent[e]) {
+                    continue;
+                }
+                const bool present = residency_mode ? resident[table.count_offset + e] != 0 :
+                    pool.map.count({table.desc.data, e}) != 0;
+                if (residency_mode == 2) { GGML_ASSERT(present == (pool.map.count({table.desc.data, e}) != 0)); }
+                residency_checks += residency_mode != 0;
+                if (present) {
                     continue;
                 }
                 list.push_back({score, &table, e});
                 ++n_cands;
             }
         }
+    }
+    // own counter: the async planner runs on a snapshot whose swap_updates stays 0
+    static std::atomic<uint64_t> residency_plans{0};
+    static std::atomic<bool> residency_whole_warned{false};
+    if (residency_mode && !session.swap_whole && [] { const uint64_t k = residency_plans++; return k < 4 || k % 64 == 0; }()) {
+        GGML_LOG_WARN("[moe-cache] swap residency scan: mode=%d checks=%zu\n", residency_mode, residency_checks);
+    } else if (residency_mode && session.swap_whole && !residency_whole_warned.exchange(true)) {
+        GGML_LOG_WARN("[moe-cache] swap residency scan: inactive (swap_whole=1 uses per-candidate map lookup)\n");
     }
     std::vector<pair> pairs;
     const size_t limit = (size_t)session.swap_max;
@@ -8944,7 +9544,9 @@ static void moe_cache_swap_apply_decision(moe_cache_session & session, const std
                 } else {
                     const auto found = session.device_tables.find(slot.key.tensor);
                     if (slot.state != moe_cache_slot_state::valid || found == session.device_tables.end() ||
-                            found->second.permanent[slot.key.expert] || !found->second.fallback[slot.key.expert]) { valid = false; break; }
+                            found->second.permanent[slot.key.expert] || (!found->second.fallback[slot.key.expert] &&
+                            (!session.swap_mmap_recycle || found->second.recycle_range.empty() ||
+                             found->second.recycle_range[slot.key.expert] != -2))) { valid = false; break; }
                 }
             }
             if (!valid) { continue; }
@@ -8957,7 +9559,7 @@ static void moe_cache_swap_apply_decision(moe_cache_session & session, const std
             } catch (const std::bad_alloc &) {
                 // Roll back reservations before any resident slot or table changes.
             }
-            if (inserted != 3) {
+            if (inserted != 3 || !moe_cache_mmap_register(session, pairs.data() + index)) {
                 for (size_t k = 0; k < inserted; ++k) {
                     const auto & p = pairs[index + k];
                     p.pool->map.erase({p.table->desc.data, p.expert});
@@ -9058,6 +9660,7 @@ static std::unique_ptr<moe_cache_session> moe_cache_swap_snapshot(const moe_cach
         std::unique_ptr<moe_cache_session> copy = {}) {
     if (!copy) { copy.reset(new moe_cache_session); }
     copy->swap_whole = session.swap_whole;
+    copy->swap_mmap_recycle = session.swap_mmap_recycle;
     copy->swap_layer = session.swap_layer;
     copy->swap_decay_after = session.swap_decay_after;
     copy->swap_max = session.swap_max;
@@ -9158,6 +9761,161 @@ static void moe_cache_swap_finish_plan(moe_cache_session & session) {
 bool ggml_cuda_moe_cache_swap_async_test() {
     bool ok = true;
     int keys[3] = {};
+    {
+        // r102 STAGE_RESERVE (port of 3af9ee231): the prefetch-off release without a GPU or model. A busy slot in
+        // either pool holds every pool; once idle, all staging slots return once (no duplicate free-list entries).
+        bool staging_ok = true;
+        for (int busy_pool : {0, 1}) {
+            for (auto busy_state : {moe_cache_slot_state::free, moe_cache_slot_state::copying,
+                    moe_cache_slot_state::valid}) {
+                moe_cache_device device(0, 0);
+                const moe_cache_key resident{&keys[0], 0};
+                device.profile_global_ranks[resident] = 7;
+                device.profile_global_selected.insert(resident);
+                device.profile_global_slots = {5, 5};
+                device.profile_global_bytes = 640;
+                for (int p = 0; p < 2; ++p) {
+                    device.pools.emplace_back(new moe_cache_pool);
+                    auto & pool = *device.pools.back();
+                    pool.n_slots = 5; pool.slots.resize(5); pool.free_slots = {4};
+                    for (int i = 0; i < 4; ++i) {
+                        pool.slots[i].staging = true;
+                        pool.slots[i].generation = 19;
+                    }
+                }
+                auto & busy = device.pools[busy_pool]->slots[3];
+                const int busy_readers = busy_state == moe_cache_slot_state::free ? 1 : 0;
+                busy.state = busy_state;
+                busy.readers = busy_readers;
+                staging_ok &= !moe_prefetch_release_staging(device);
+                staging_ok &= device.profile_global_ranks.size() == 1 &&
+                        device.profile_global_ranks.at(resident) == 7 &&
+                        device.profile_global_selected.size() == 1 && device.profile_global_selected.count(resident) &&
+                        device.profile_global_slots == std::vector<size_t>({5, 5}) && device.profile_global_bytes == 640;
+                for (int p = 0; p < 2; ++p) {
+                    const auto & pool = *device.pools[p];
+                    staging_ok &= pool.free_slots == std::vector<int>({4}) && pool.map.empty() &&
+                            pool.lru_head == -1 && pool.lru_tail == -1;
+                    for (int i = 0; i < 4; ++i) {
+                        const auto & slot = pool.slots[i];
+                        const bool held = p == busy_pool && i == 3;
+                        staging_ok &= slot.staging && slot.generation == 19 &&
+                                slot.state == (held ? busy_state : moe_cache_slot_state::free) &&
+                                slot.readers == (held ? busy_readers : 0);
+                    }
+                }
+                busy.state = moe_cache_slot_state::free; busy.readers = 0;
+                staging_ok &= moe_prefetch_release_staging(device);
+                staging_ok &= moe_prefetch_release_staging(device); // No duplicate free-list entries.
+                for (const auto & pool : device.pools) {
+                    staging_ok &= pool->free_slots == std::vector<int>({4, 0, 1, 2, 3});
+                    for (int i = 0; i < 4; ++i) {
+                        const auto & slot = pool->slots[i];
+                        staging_ok &= !slot.staging && slot.generation == 20 &&
+                                slot.state == moe_cache_slot_state::free && slot.readers == 0;
+                    }
+                }
+            }
+        }
+        printf("cache-prefetch off held/release/idempotent: %s (6 CPU cases)\n", staging_ok ? "OK" : "FAIL");
+        ok &= staging_ok;
+    }
+    {
+        moe_cache_session layout;
+        auto & table = layout.device_tables[&keys[0]];
+        constexpr uintptr_t base = 0x100000;
+        constexpr size_t page = 4096;
+        table.desc.data = (const void *)base;
+        table.desc.n_expert = 8; table.desc.expert_size = page; table.host_stride = page;
+        table.addresses.assign(8, (const void *)0x800000);
+        table.fallback.assign(8, nullptr); table.copy_source.assign(8, nullptr);
+        table.permanent.assign(8, 0); table.permanent[7] = 1;
+        layout.mapped_ranges = {
+            {base + page, base + 2 * page, (void *)(base + page), nullptr, true},
+            {base + 2 * page, base + 4 * page, (void *)(base + 2 * page), nullptr, true},
+            {base + 4 * page, base + 5 * page, (void *)(base + 4 * page), (void *)0x900000, false},
+            {base + 5 * page + page / 2, base + 6 * page + page / 2, (void *)0xa00000, nullptr, true},
+        };
+        for (size_t e = 1; e <= 4; ++e) {
+            table.addresses[e] = table.fallback[e] = (const void *)(base + e * page);
+            table.copy_source[e] = (const void *)(base + e * page);
+        }
+        const bool initialized = moe_cache_mmap_init(layout, 0, page);
+        const bool classified = initialized && table.recycle_range == std::vector<int32_t>{-2, 0, -1, -1, -1, -1, -1, -1};
+        const bool budget = initialized && layout.recycle_baseline == 5 * page &&
+                layout.mapped_ranges.capacity() >= layout.recycle_range_limit;
+        if (!classified || !budget || moe_cache_mmap_init(layout, 0, 3)) {
+            fprintf(stderr, "cache-swap-async: mmap sole-owner/shared/staging/partial-page/permanent classification failed\n");
+            ok = false;
+        }
+        auto rounded = table;
+        rounded.desc.expert_size = rounded.host_stride = 1024;
+        moe_cache_mapped_range span;
+        if (!moe_cache_mmap_span(rounded, 3, page, span) || span.begin != base || span.end != base + page) {
+            fprintf(stderr, "cache-swap-async: mmap expert page rounding failed\n"); ok = false;
+        }
+        rounded.desc.data = (const void *)(base + 1);
+        if (moe_cache_mmap_span(rounded, 0, page, span)) {
+            fprintf(stderr, "cache-swap-async: mmap registration must not include neighboring allocation\n"); ok = false;
+        }
+        const size_t initial_limit = layout.recycle_range_limit;
+        const size_t initial_baseline = layout.recycle_baseline;
+        const size_t extra_cap = 96u << 20;
+        if (!moe_cache_mmap_admit(layout, initial_baseline, extra_cap, 0) ||
+                moe_cache_mmap_admit(layout, initial_baseline, extra_cap + 1, 0) ||
+                moe_cache_mmap_admit(layout, SIZE_MAX, 1, 0) ||
+                moe_cache_mmap_admit(layout, initial_baseline, 0, initial_limit) ||
+                initial_limit * (sizeof(moe_cache_mapped_range) + sizeof(uint32_t) + 2 * sizeof(size_t)) +
+                    (initial_limit - layout.recycle_base_registered) * 256 +
+                    512 + 2 * (sizeof(std::vector<int32_t>) + 8 * sizeof(int32_t)) > (4u << 20)) {
+            fprintf(stderr, "cache-swap-async: mmap retained admission or registry metadata budget failed\n"); ok = false;
+        }
+        table.borrowed = (const void *)base;
+        if (!moe_cache_mmap_init(layout, 0, page) || layout.recycle_range_limit != initial_limit ||
+                layout.recycle_baseline != initial_baseline || table.recycle_range != std::vector<int32_t>(8, -1)) {
+            fprintf(stderr, "cache-swap-async: mmap borrowed source must stay retained\n");
+            ok = false;
+        }
+    }
+    {
+        // Match the production mmap layout size, including its staging ranges.
+        moe_cache_session layout;
+        int tensors[144] = {};
+        constexpr size_t page = 4096, ranges = 15678, registered = 15474;
+        layout.mapped_ranges.reserve(ranges);
+        for (size_t t = 0; t < 144; ++t) {
+            auto & table = layout.device_tables[&tensors[t]];
+            const uintptr_t base = 0x100000 + t * 257 * page;
+            table.desc.data = (const void *)base;
+            table.desc.n_expert = 256; table.desc.expert_size = table.host_stride = page;
+            table.addresses.assign(256, (const void *)0x80000000);
+            table.fallback.assign(256, nullptr); table.copy_source.assign(256, nullptr);
+            table.permanent.assign(256, 0);
+            for (size_t e = 0; e < 108 + (t < 126); ++e) {
+                const uintptr_t host = base + e * page;
+                const bool pinned = layout.mapped_ranges.size() < registered;
+                layout.mapped_ranges.push_back({host, host + page, (void *)host, pinned ? nullptr : (void *)host, pinned});
+                table.addresses[e] = table.fallback[e] = table.copy_source[e] = (const void *)host;
+            }
+        }
+        const bool initialized = moe_cache_mmap_init(layout, 0, page);
+        size_t metadata = 512 + 144 * 2 * (sizeof(std::vector<int32_t>) + 256 * sizeof(int32_t));
+        const size_t limit = layout.recycle_range_limit;
+        const size_t per_range = sizeof(moe_cache_mapped_range) + sizeof(uint32_t) + 2 * sizeof(size_t);
+        const bool budget = initialized && limit >= ranges + 3 && layout.recycle_base_registered == registered &&
+                metadata + limit * per_range + (limit - registered) * 256 <= (4u << 20) &&
+                metadata + (limit + 1) * per_range + (limit + 1 - registered) * 256 > (4u << 20);
+        const size_t baseline = layout.recycle_baseline;
+        auto & first = layout.device_tables.at(&tensors[0]);
+        const bool classified = initialized && first.recycle_range[0] == 0 && first.recycle_range[109] == -2;
+        layout.mapped_ranges[0] = {};
+        first.fallback[0] = nullptr; first.addresses[0] = (const void *)0x80000000;
+        if (!budget || !classified || !moe_cache_mmap_init(layout, 0, page) ||
+                layout.recycle_range_limit != limit || layout.recycle_base_registered != registered ||
+                layout.recycle_baseline != baseline) {
+            fprintf(stderr, "cache-swap-async: production mmap layout metadata or retained baseline failed\n"); ok = false;
+        }
+    }
     for (bool whole : {false, true}) {
         for (bool prior : {false, true}) {
             auto check = [&](bool pass, const char * step, int round = -1) {
@@ -9302,11 +10060,46 @@ static void moe_cache_swap_step(moe_cache_session & session) {
     }
     auto & device = *session.devices[0];
     ggml_cuda_set_device(device.logical);
+    if (session.swap_mmap_recycle) {
+        const int n = session.swap_n_streams.load(std::memory_order_acquire);
+        for (int i = 0; i < n; ++i) {
+            cudaStreamCaptureStatus status;
+            CUDA_CHECK(cudaStreamIsCapturing(session.swap_streams[i], &status));
+            ++session.recycle_capture_checks;
+            if (status != cudaStreamCaptureStatusNone) { ++session.recycle_decline_capture; return; }
+        }
+    }
     if (!moe_cache_swap_init(session)) {
         session.swap_broken = true;
         return;
     }
     const uint64_t scope = ++session.swap_scopes;
+    // GGML_MOE_SWAP_ASYNC_AUTO=1 (default off, ignored when GGML_MOE_SWAP_ASYNC is set non-zero): close the
+    // previous scope's measurement (wall time since its start, blocking planner time inside it).
+    static const bool async_forced = getenv("GGML_MOE_SWAP_ASYNC") && atoi(getenv("GGML_MOE_SWAP_ASYNC")) != 0;
+    static const bool async_auto = !async_forced && getenv("GGML_MOE_SWAP_ASYNC_AUTO") && atoi(getenv("GGML_MOE_SWAP_ASYNC_AUTO")) != 0;
+    if (async_auto) {
+        auto & gate = session.swap_async_gate;
+        const auto now = std::chrono::steady_clock::now();
+        // the scope that just ended ran the graph the last window hint was set for
+        if (session.swap_async_gate_started && gate.on_scope(
+                std::chrono::duration<double, std::milli>(now - session.swap_async_gate_last).count(),
+                session.swap_async_gate_plan_ms, session.swap_window_decode.load(std::memory_order_relaxed))) {
+            GGML_LOG_WARN("[moe-cache] swap async gate: phase=%s plan_share=%.4f blocking_mean_ms=%.3f async_mean_ms=%.3f decisions=%u scope=%llu (decode scopes)\n",
+                    gate.phase == moe_swap_async_gate_phase::trial_async ? "trial-async" :
+                    gate.phase == moe_swap_async_gate_phase::keep_async ? "keep-async" :
+                    gate.phase == moe_swap_async_gate_phase::keep_blocking ? "keep-blocking" : "measure-blocking",
+                    gate.plan_share, gate.blocking_mean_ms, gate.async_mean_ms, gate.n_decisions, (unsigned long long) scope);
+        }
+        if (!session.swap_async_gate_logged) {
+            session.swap_async_gate_logged = true;
+            GGML_LOG_WARN("[moe-cache] swap async gate: engaged windows=%u min_share=%.3f max_slowdown=%.3f recheck=%u (starts blocking, decode scopes only)\n",
+                    gate.windows, gate.min_share, gate.max_slowdown, gate.recheck);
+        }
+        session.swap_async_gate_started = true;
+        session.swap_async_gate_last = now;
+        session.swap_async_gate_plan_ms = 0.0;
+    }
     // 1) Publish fills whose bytes landed (normally during the graph just enqueued).
     if (!session.swap_inflight.empty()) {
         const cudaError_t q = cudaEventQuery(session.swap_copy_event);
@@ -9347,7 +10140,7 @@ static void moe_cache_swap_step(moe_cache_session & session) {
             session.swap_counts_pending = false;
             if (q == cudaSuccess) {
                 moe_swap_fill_policy_counts(session);
-                static const bool async = getenv("GGML_MOE_SWAP_ASYNC") && atoi(getenv("GGML_MOE_SWAP_ASYNC")) != 0;
+                const bool async = async_forced || (async_auto && session.swap_async_gate.use_async());
                 if (async) {
                     try {
                         const auto start = std::chrono::steady_clock::now();
@@ -9363,6 +10156,7 @@ static void moe_cache_swap_step(moe_cache_session & session) {
                     }
                 } else {
                     auto result = moe_cache_swap_run_plan(session);
+                    session.swap_async_gate_plan_ms += result.ms;
                     moe_cache_swap_apply_decision(session, result.pairs, result.candidates, result.ms);
                 }
             } else {
@@ -9402,7 +10196,16 @@ static void moe_cache_swap_release(moe_cache_session & session) {
                 (unsigned long long)session.swap_bytes_total, (unsigned long long)session.swap_commits,
                 session.swap_host_ms_total, session.swap_land_ms_total, (unsigned long long)session.swap_scopes, session.swap_async_ms_total);
     }
+    if (session.swap_mmap_recycle) { MOE_CACHE_LOG("[moe-cache] mmap recycle totals: enabled=%d pinned_bytes=%zu baseline_bytes=%zu peak_bytes=%zu registered=%llu released=%llu registration_ms=%.3f retire_ms=%.3f retire_triples=%llu capture_checks=%llu decline_capture=%llu decline_alias=%llu decline_cap=%llu decline_ram=%llu decline_cgroup=%llu decline_register=%llu decline_device=%llu decline_prefetch=%llu\n",
+            session.swap_mmap_recycle, session.recycle_pinned, session.recycle_baseline, session.recycle_peak,
+            (unsigned long long)session.recycle_registered, (unsigned long long)session.recycle_released, session.recycle_register_ms,
+            session.recycle_retire_ms, (unsigned long long)session.recycle_retire_triples,
+            (unsigned long long)session.recycle_capture_checks, (unsigned long long)session.recycle_decline_capture,
+            (unsigned long long)session.recycle_decline_alias, (unsigned long long)session.recycle_decline_cap,
+            (unsigned long long)session.recycle_decline_ram, (unsigned long long)session.recycle_decline_cgroup,
+            (unsigned long long)session.recycle_decline_register, (unsigned long long)session.recycle_decline_device, (unsigned long long)session.recycle_decline_prefetch); }
     moe_cache_swap_commit(session, true, false);
+    session.swap_mmap_recycle = false;
     moe_cache_swap_free(session);
     session.swap_groups.clear();
     session.swap_prev.clear();
@@ -9415,6 +10218,9 @@ static void moe_cache_swap_release(moe_cache_session & session) {
     session.swap_profile_strength = 0;
     session.swap_scopes = 0;
     session.swap_broken = false;
+    session.swap_async_gate_started = false;
+    session.swap_async_gate_plan_ms = 0.0;
+    session.swap_async_gate.reset_window();
 }
 
 static void moe_table_prefetch_release(moe_cache_session & session) {
@@ -9519,6 +10325,12 @@ void ggml_cuda_moe_cache_table_graph_end(ggml_backend_cuda_context & ctx) {
 #endif
 }
 
+// outcomes of moe_cache_device_copy: done, tables not ready, no table, other device or shape, expert not resident
+static std::atomic<uint64_t> g_moe_device_copy_stats[5];
+static std::atomic<uint64_t> g_moe_device_copy_calls{0};
+static std::atomic<uint64_t> g_moe_device_copy_experts{0};
+static std::atomic<uint64_t> g_moe_device_copy_uploads{0};
+
 static void moe_cache_device_release(moe_cache_session & session, bool retain_sources) {
     if (session.mass_trace) {
         ggml_cuda_set_device(session.devices[0]->logical);
@@ -9536,8 +10348,15 @@ static void moe_cache_device_release(moe_cache_session & session, bool retain_so
         session.mass_trace = nullptr;
         session.mass_trace_counts = nullptr;
     }
-    moe_pf_release(&session); // fork PREFETCHFIX: tables below are about to be freed
+    if (session.devices.size() > 1 && session.device_ready.load()) {
+        MOE_CACHE_LOG("[moe-cache] device copies for prompt graphs (process total): done=%llu not-ready=%llu no-table=%llu other-device=%llu not-resident=%llu experts=%llu copy-calls=%llu host-uploads=%llu\n",
+                (unsigned long long) g_moe_device_copy_stats[0].load(), (unsigned long long) g_moe_device_copy_stats[1].load(),
+                (unsigned long long) g_moe_device_copy_stats[2].load(), (unsigned long long) g_moe_device_copy_stats[3].load(),
+                (unsigned long long) g_moe_device_copy_stats[4].load(), (unsigned long long) g_moe_device_copy_experts.load(),
+                (unsigned long long) g_moe_device_copy_calls.load(), (unsigned long long) g_moe_device_copy_uploads.load());
+    }
     session.device_ready.store(false);
+    session.prefetch_staging_ready = false;
     ggml_moe_bank_onepath_set_live(false);
     if (session.device_adapt_stream) {
         if (!session.devices.empty()) {
@@ -9560,12 +10379,17 @@ static void moe_cache_device_release(moe_cache_session & session, bool retain_so
     }
     moe_table_prefetch_release(session);
     if (session.devices.empty() || (session.device_tables.empty() && session.mapped_ranges.empty())) {
+        moe_pf_release(&session, g_pf.requested.load(std::memory_order_acquire) == 0);
         session.device_frozen = false;
         return;
     }
-    ggml_cuda_set_device(session.devices[0]->logical);
     // Tables can be in flight on a scheduler stream, not the legacy cache stream.
-    CUDA_CHECK(cudaDeviceSynchronize());
+    for (size_t i = session.devices.size(); i-- > 0;) {
+        ggml_cuda_set_device(session.devices[i]->logical);
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    // Sync all compute streams before releasing prediction tags/ring/hot tables.
+    moe_pf_release(&session, g_pf.requested.load(std::memory_order_acquire) == 0);
     if (session.mj_retained_arena) {
         unsigned long long counts[7] = {};
         if (cudaMemcpy(counts, session.mj_retained_counts, sizeof(counts), cudaMemcpyDeviceToHost) == cudaSuccess) {
@@ -9622,6 +10446,12 @@ static void moe_cache_device_release(moe_cache_session & session, bool retain_so
             }
         }
         session.mapped_ranges.clear();
+        if (session.recycle_range_limit) {
+            std::vector<moe_cache_mapped_range>().swap(session.mapped_ranges);
+        }
+        session.recycle_range_limit = session.recycle_base_capacity = session.recycle_base_registered = 0;
+        session.recycle_budget_set = false;
+        session.recycle_baseline = session.recycle_pinned = session.recycle_peak = 0;
     }
     session.device_tables.clear();
     session.device_frozen = false;
@@ -9629,8 +10459,7 @@ static void moe_cache_device_release(moe_cache_session & session, bool retain_so
 }
 
 static bool moe_cache_device_op_fits(const moe_cache_session & session, const ggml_tensor * op, int logical) {
-    if (!session.device_ready.load() || session.devices.size() != 1 ||
-            session.devices[0]->logical != logical || !op || op->op != GGML_OP_MUL_MAT_ID ||
+    if (!session.device_ready.load() || !op || op->op != GGML_OP_MUL_MAT_ID ||
             !op->src[0] || !op->src[1] || !op->src[2]) {
         return false;
     }
@@ -9638,7 +10467,7 @@ static bool moe_cache_device_op_fits(const moe_cache_session & session, const gg
     const ggml_tensor * a = op->src[1];
     const ggml_tensor * ids = op->src[2];
     const auto found = session.device_tables.find(w->data);
-    if (found == session.device_tables.end()) {
+    if (found == session.device_tables.end() || !found->second.owner || found->second.owner->logical != logical) {
         return false;
     }
     const auto & d = found->second.desc;
@@ -9650,7 +10479,7 @@ static bool moe_cache_device_op_fits(const moe_cache_session & session, const gg
         ids->nb[0] == sizeof(int32_t) && ids->nb[1] % sizeof(int32_t) == 0 &&
         ids->nb[1] / sizeof(int32_t) <= INT_MAX / MMVQ_MAX_BATCH_SIZE && ids->nb[1] / sizeof(int32_t) >= (size_t)ids->ne[0] &&
         ids->ne[0] > 0 && ids->ne[0] <= 64 && ids->ne[1] > 0 &&
-        (ggml_ai4_is_unit(w->type) ? ggml_cuda_moe_ai_table_supported(w->type, w->ne[0], w->ne[1], ids->ne[1]) :
+        (ggml_ai4_is_unit(w->type) ? ggml_cuda_moe_ai_table_supported(w->type, w->ne[0], w->ne[1], ids->ne[1], ggml_cuda_info().devices[logical].cc) :
          ggml_is_aif25_v3(w->type) ? ((((uintptr_t) w->data) & 15u) == 0u &&
              ggml_cuda_moe_aif25_v3_table_supported(w->type, w->ne[0], w->ne[1], ids->ne[1], ggml_cuda_info().devices[logical].cc)) :
             ids->ne[1] <= get_mmvq_mmid_max_batch(w->type, ggml_cuda_info().devices[logical].cc)) &&
@@ -9666,25 +10495,167 @@ static int moe_cache_decode_capacity(void * opaque, int64_t n_expert_used, const
     const char * enabled = getenv("GGML_MOE_CACHE_DEVICE");
     // The first concurrent verify may exceed the eight-token prepare gate.
     // Bound it from model types first, leaving allocation at its safe decode boundary.
-    if (!session || !enabled || strcmp(enabled, "1") != 0 || session->devices.size() != 1 ||
+    if (!session || !enabled || strcmp(enabled, "1") != 0 || session->devices.empty() ||
+            (session->devices.size() > 1 && session->layer_owners.empty()) ||
             session->dormant || session->stopping || !types || n_types <= 0 ||
             n_expert_used <= 0 || n_expert_used > moe_cache_node_rows_max ||
             (session->device_attempted && !session->device_ready.load())) {
         return 0;
     }
     int capacity = std::min(session->config.max_batch, (int) (moe_cache_node_rows_max / n_expert_used));
-    const int cc = ggml_cuda_info().devices[session->devices[0]->logical].cc;
+    int cc = INT_MAX;
+    for (const auto & device : session->devices) {
+        cc = std::min(cc, ggml_cuda_info().devices[device->logical].cc);
+    }
     for (int i = 0; i < n_types; ++i) {
         if (!ggml_moe_cache_wtype_supported((ggml_type) types[i])) {
             return 0;
         }
-        if (ggml_is_aif25_v3((ggml_type) types[i]) &&
+        if ((ggml_is_aif25_v3((ggml_type) types[i]) || ggml_ai4v2_chunks((ggml_type) types[i]) == 4) &&
                 (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE)) {
             return 0;
         }
         capacity = std::min(capacity, get_mmvq_mmid_max_batch((ggml_type) types[i], cc));
     }
     return capacity;
+}
+
+// One block column per expert, split into slices along y; copies 8-byte words and then the last bytes.
+// A null table entry is skipped.
+static __global__ void moe_device_gather_kernel(const void * const * table, char * dst, size_t stride, size_t bytes) {
+    const char * src = (const char *) table[blockIdx.x];
+    if (!src) {
+        return;
+    }
+    char * out = dst + (size_t) blockIdx.x * stride;
+    const size_t words = bytes / 8;
+    const size_t per_slice = (words + gridDim.y - 1) / gridDim.y;
+    const size_t begin = (size_t) blockIdx.y * per_slice;
+    const size_t end = begin + per_slice < words ? begin + per_slice : words;
+    const unsigned long long * s = (const unsigned long long *) src;
+    unsigned long long * d = (unsigned long long *) out;
+    for (size_t i = begin + threadIdx.x; i < end; i += blockDim.x) {
+        d[i] = s[i];
+    }
+    if (blockIdx.y == 0 && threadIdx.x == 0) {
+        for (size_t i = words * 8; i < bytes; ++i) {
+            out[i] = src[i];
+        }
+    }
+}
+
+// Layer split only: a prompt graph gets its experts from the owner's resident copies, not from host memory.
+static int moe_cache_device_copy(void * opaque, void * backend, ggml_tensor * dst, const void * host_base,
+        const uint8_t * used, int64_t n_expert, size_t dst_stride) {
+    auto * session = (moe_cache_session *) opaque;
+    auto * b = (ggml_backend_t) backend;
+    if (!session || !b || !ggml_backend_is_cuda(b) || !dst || !dst->data || !host_base || !used ||
+            session->devices.size() < 2) {
+        return 0;
+    }
+    auto * ctx = (ggml_backend_cuda_context *) b->context;
+    std::lock_guard<std::mutex> lock(session->mu);
+    if (!session->device_ready.load()) {
+        g_moe_device_copy_stats[1]++;
+        return 0;
+    }
+    const auto found = session->device_tables.find(host_base);
+    if (found == session->device_tables.end()) {
+        g_moe_device_copy_stats[2]++;
+        return 0;
+    }
+    const auto & table = found->second;
+    const size_t expert_bytes = table.desc.expert_size;
+    if (!table.owner || table.owner->logical != ctx->device || table.desc.n_expert != n_expert ||
+            table.resident.size() != (size_t) n_expert || dst_stride < expert_bytes ||
+            (size_t) (n_expert - 1) * dst_stride + expert_bytes > ggml_nbytes(dst)) {
+        g_moe_device_copy_stats[3]++;
+        return 0;
+    }
+    ggml_cuda_set_device(ctx->device);
+    cudaStream_t stream = ctx->stream();
+    // One kernel copies every resident expert of the tensor through a pointer table on the card. The pool
+    // slots are not in expert order, so separate copies would be one call per expert. Resident experts the
+    // batch does not use are copied too; nothing reads them. Used experts that are not resident are
+    // uploaded from host memory.
+    bool gather = table.device != nullptr && table.host_stride >= expert_bytes && expert_bytes >= 8 &&
+        dst_stride % 8 == 0 && (uintptr_t) dst->data % 8 == 0;
+    bool all_resident = true;
+    for (int64_t e = 0; e < n_expert && gather; ++e) {
+        all_resident = all_resident && table.resident[e];
+        gather = !table.resident[e] || (uintptr_t) table.addresses[e] % 8 == 0;
+    }
+    if (gather) {
+        g_moe_device_copy_stats[0]++;
+        const void * const * sources = (const void * const *) table.device;
+        ggml_cuda_pool_alloc<const void *> partial;
+        if (!all_resident) {
+            std::vector<const void *> resident((size_t) n_expert, nullptr);
+            for (int64_t e = 0; e < n_expert; ++e) {
+                if (table.resident[e]) {
+                    resident[e] = table.addresses[e];
+                }
+            }
+            partial.alloc(ctx->pool(), (size_t) n_expert);
+            // pageable source: the call returns after the pointers are staged
+            CUDA_CHECK(cudaMemcpyAsync(partial.get(), resident.data(), resident.size() * sizeof(void *),
+                        cudaMemcpyHostToDevice, stream));
+            sources = partial.get();
+        }
+        const int slices = (int) std::min<size_t>(64, std::max<size_t>(1, expert_bytes / (8 * 4096)));
+        moe_device_gather_kernel<<<dim3((unsigned) n_expert, (unsigned) slices), 256, 0, stream>>>(
+                sources, (char *) dst->data, dst_stride, expert_bytes);
+        CUDA_CHECK(cudaGetLastError());
+        g_moe_device_copy_calls++;
+        for (int64_t e = 0; e < n_expert; ++e) {
+            if (table.resident[e]) {
+                g_moe_device_copy_experts++;
+                continue;
+            }
+            char * target = (char *) dst->data + (size_t) e * dst_stride;
+            if (used[e]) {
+                CUDA_CHECK(cudaMemcpyAsync(target, (const char *) host_base + (size_t) e * table.host_stride,
+                            expert_bytes, cudaMemcpyHostToDevice, stream));
+                g_moe_device_copy_uploads++;
+            } else {
+                // no stale bytes right after the expert before this one (the host upload writes zeros there)
+                CUDA_CHECK(cudaMemsetAsync(target, 0, std::min(expert_bytes, (size_t) 512), stream));
+            }
+        }
+        return 1;
+    }
+    for (int64_t e = 0; e < n_expert; ++e) {
+        if (used[e] && !table.resident[e]) {
+            g_moe_device_copy_stats[4]++;
+            return 0;
+        }
+    }
+    g_moe_device_copy_stats[0]++;
+    // Experts that follow each other in the pool and in the target go in one copy.
+    const bool packed = dst_stride == expert_bytes;
+    for (int64_t e = 0; e < n_expert;) {
+        if (!used[e]) {
+            ++e;
+            continue;
+        }
+        int64_t last = e;
+        while (packed && last + 1 < n_expert && used[last + 1] &&
+                (const char *) table.addresses[last + 1] == (const char *) table.addresses[last] + expert_bytes) {
+            ++last;
+        }
+        char * target = (char *) dst->data + (size_t) e * dst_stride;
+        CUDA_CHECK(cudaMemcpyAsync(target, table.addresses[e], (size_t) (last - e + 1) * expert_bytes,
+                    cudaMemcpyDeviceToDevice, stream));
+        g_moe_device_copy_calls++;
+        g_moe_device_copy_experts += (uint64_t) (last - e + 1);
+        // same zero bytes after an expert as the host upload writes
+        if (last + 1 < n_expert && !used[last + 1]) {
+            CUDA_CHECK(cudaMemsetAsync((char *) dst->data + (size_t) (last + 1) * dst_stride, 0,
+                        std::min(expert_bytes, (size_t) 512), stream));
+        }
+        e = last + 1;
+    }
+    return 1;
 }
 
 static int moe_cache_device_supports(void * opaque, void * backend, const ggml_tensor * op) {
@@ -10136,27 +11107,21 @@ static void moe_missjoin_stage(const void * const * table, const uint8_t * hot,
 }
 
 static bool moe_missjoin_overlap_enabled() {
-    static const bool on = [] {
-        const char * v = getenv("GGML_MOE_MISSJOIN_OVERLAP");
-        return v && strcmp(v, "1") == 0;
-    }();
-    return on && moe_missjoin_mode() == 1;
+    const char * v = getenv("GGML_MOE_MISSJOIN_OVERLAP");
+    return v && strcmp(v, "1") == 0 && moe_missjoin_mode() == 1;
 }
 
 // fork (missjoin hit-first): lossless scheduling variant of stage mode. Needs the stage mode, and refuses
 // the fused up/gate path and asynchronous prefetch, whose dispatch it does not reorder.
-static bool moe_missjoin_hitfirst_enabled() {
-    static const bool on = [] {
-        const char * v = getenv("GGML_MOE_MISSJOIN_HITFIRST");
-        if (v && strcmp(v, "0") == 0) {  // default on with MISSJOIN=stage (owner 2026-10-22); 0 turns it off
-            return false;
-        }
-        const char * fused = getenv("GGML_MOE_CACHE_DEVICE_FUSED");
-        const char * pf = getenv("GGML_MOE_PREFETCH_ASYNC");
-        const char * ov = getenv("GGML_MOE_MISSJOIN_OVERLAP");
-        return !(fused && strcmp(fused, "1") == 0) && !(pf && atoi(pf) != 0) && !(ov && strcmp(ov, "1") == 0);
-    }();
-    return on && moe_missjoin_mode() == 1;
+static bool moe_missjoin_hitfirst_enabled(const moe_cache_session * session = nullptr) {
+    const char * v = getenv("GGML_MOE_MISSJOIN_HITFIRST");
+    if (v && strcmp(v, "0") == 0) {  // default on with MISSJOIN=stage (owner 2026-10-22); 0 turns it off
+        return false;
+    }
+    const char * fused = getenv("GGML_MOE_CACHE_DEVICE_FUSED");
+    const char * ov = getenv("GGML_MOE_MISSJOIN_OVERLAP");
+    const bool env_ok = !(fused && strcmp(fused, "1") == 0) && !(ov && strcmp(ov, "1") == 0);
+    return env_ok && !moe_pf_requested(session) && moe_missjoin_mode() == 1;
 }
 
 static int moe_hf_slots() {
@@ -10342,6 +11307,11 @@ static void moe_cs_prepare(moe_cache_session & session) {
         void * p = nullptr;
         bool ok = cudaHostAlloc(&p, sizeof(moe_cs_job), cudaHostAllocMapped) == cudaSuccess;
         if (ok) { g_cs_job_h = (moe_cs_job *) p; memset(p, 0, sizeof(moe_cs_job)); ok = cudaHostGetDevicePointer((void **) &g_cs_job_d, p, 0) == cudaSuccess; }
+        if (ok) {
+            const char * ta = getenv("GGML_MOE_CPU_SPLIT_TIMEOUT_ABORT");   // fork CPUSPLIT88, default off
+            g_cs_job_h->timeout_abort = (ta && atoi(ta) != 0) ? 1 : 0;
+            if (g_cs_job_h->timeout_abort) { MOE_CACHE_LOG("[moe-cache] cpu split: TIMEOUT_ABORT ENGAGED\n"); }
+        }
         const size_t xb = MOE_CS_MAX_ROUTES * g_cs_x_stride * sizeof(float);
         const size_t ob = MOE_CS_MAX_ROUTES * g_cs_out_stride * sizeof(float);
         if (ok) { ok = cudaHostAlloc(&p, xb, cudaHostAllocMapped) == cudaSuccess; }
@@ -10459,8 +11429,25 @@ static void moe_cs_prepare(moe_cache_session & session) {
             }
         }
         const bool first = moe_cs_env_float("GGML_MOE_CPU_SPLIT_FIRST", 0.0f) != 0.0f;
+        // fork CPUSPLIT88: GGML_MOE_CPU_SPLIT_PARTIAL_AUTO=1 turns partial misses on when the probed link makes even the
+        // smallest projection copy dearer than one host job (default off). As in the original: any GGML_MOE_CPU_SPLIT_FIRST
+        // value (=0 included) skips the auto choice, and an explicit GGML_MOE_CPU_SPLIT_PARTIAL still wins.
+        const char * first_env = getenv("GGML_MOE_CPU_SPLIT_FIRST");
+        const char * gbps_env = getenv("GGML_MOE_CPU_SPLIT_GBPS");
+        const bool link_ok = link > 0.0 || (gbps_env && *gbps_env);
+        bool partial_auto = false;
+        if (moe_cs_env_float("GGML_MOE_CPU_SPLIT_PARTIAL_AUTO", 0.0f) != 0.0f && cpu_ok && link_ok && !(first_env && *first_env) &&
+                timed_layer >= 0 && timed_layer < (int) session.mj_groups.size()) {
+            const auto & group = session.mj_groups[timed_layer];
+            if (group[0] && group[1] && group[2]) {
+                float bytes[3];
+                for (int k = 0; k < 3; ++k) { bytes[k] = (float) moe_missjoin_copy_bytes(*group[k]); }
+                partial_auto = moe_cs_auto_partial(g_cs_route_ns, g_cs_fixed_ns, g_cs_ns_per_byte, bytes);
+            }
+            MOE_CACHE_LOG("[moe-cache] cpu split: PARTIAL_AUTO ENGAGED -> partial experts %s\n", partial_auto ? "on" : "off");
+        }
         g_cs_adapt = moe_cs_env_float("GGML_MOE_CPU_SPLIT_ADAPT", first ? 1.0f : 0.0f) != 0.0f ? 1 : 0;
-        g_cs_partial = moe_cs_env_float("GGML_MOE_CPU_SPLIT_PARTIAL", first ? 1.0f : 0.0f) != 0.0f ? 1 : 0;
+        g_cs_partial = moe_cs_env_float("GGML_MOE_CPU_SPLIT_PARTIAL", first || partial_auto ? 1.0f : 0.0f) != 0.0f ? 1 : 0;
         if (g_cs_share >= 0.0f) { g_cs_partial = 1; }
         g_cs_floor_ns = std::max(0.0f, moe_cs_env_float("GGML_MOE_CPU_SPLIT_FLOOR_US", first ? 4.0f : 0.0f)) * 1000.0f;
         g_cs_link_w = std::max(0.05f, moe_cs_env_float("GGML_MOE_CPU_SPLIT_LINK_WEIGHT", 1.0f));
@@ -10518,6 +11505,35 @@ static void moe_cs_prepare(moe_cache_session & session) {
     }
 }
 
+// Parses "blk.<layer>.ffn_<kind>_exps" (optional ".weight" suffix):
+// 0 = up / gate_up (first projection), 1 = gate, 2 = down; -1 otherwise.
+static int moe_parse_ffn_exps_kind(const char * name, int * out_layer) {
+    if (!name || !out_layer) {
+        return -1;
+    }
+    int layer = -1;
+    int pos = 0;
+    if (sscanf(name, "blk.%d.ffn_%n", &layer, &pos) != 1 || pos <= 0 || layer < 0 || layer >= 1024) {
+        return -1;
+    }
+    const char * s = name + pos;
+    auto matches = [&](const char * prefix) -> bool {
+        const size_t n = strlen(prefix);
+        return strncmp(s, prefix, n) == 0 && (s[n] == '\0' || s[n] == '.');
+    };
+    *out_layer = layer;
+    if (matches("up_exps") || matches("gate_up_exps")) {
+        return 0;
+    }
+    if (matches("gate_exps")) {
+        return 1;
+    }
+    if (matches("down_exps")) {
+        return 2;
+    }
+    return -1;
+}
+
 // Called at the end of device preparation, outside graph capture.
 static void moe_missjoin_overlap_prepare(moe_cache_session & session) {
     session.mj_groups.clear();
@@ -10527,25 +11543,19 @@ static void moe_missjoin_overlap_prepare(moe_cache_session & session) {
     session.pc_mask = 0;
     session.hf_order.clear();
     session.hf_seq.clear();
-    const bool hitfirst = moe_missjoin_hitfirst_enabled();
+    const bool hitfirst = moe_missjoin_hitfirst_enabled(&session);
     if (!hitfirst) {
         moe_cs_log_inactive(!moe_cs_enabled() ? "disabled" : "hit-first disabled");
     }
     if (!moe_missjoin_overlap_enabled() && !hitfirst) {
         return;
     }
-    size_t stride = 0;
-    int64_t experts = 0;
     for (auto & entry : session.device_tables) {
         auto & t = entry.second;
         t.mj_layer = -1;
         t.mj_kind = -1;
         int layer = -1;
-        char kind[16] = {};
-        if (!t.desc.name || sscanf(t.desc.name, "blk.%d.ffn_%15[a-z]_exps", &layer, kind) != 2 || layer < 0 || layer >= 1024) {
-            continue;
-        }
-        const int k = strcmp(kind, "up") == 0 ? 0 : strcmp(kind, "gate") == 0 ? 1 : strcmp(kind, "down") == 0 ? 2 : -1;
+        const int k = moe_parse_ffn_exps_kind(t.desc.name, &layer);
         const size_t bytes = moe_missjoin_copy_bytes(t);
         if (k < 0 || !t.hot || bytes % 16 != 0 || t.desc.n_expert > INT_MAX) {
             continue;
@@ -10559,12 +11569,32 @@ static void moe_missjoin_overlap_prepare(moe_cache_session & session) {
         session.mj_groups[layer][k] = &t;
         t.mj_layer = layer;
         t.mj_kind = k;
-        stride = std::max(stride, (size_t) GGML_PAD(bytes, 256));
-        experts = std::max(experts, t.desc.n_expert);
+    }
+    size_t complete = 0;
+    size_t stride = 0;
+    int64_t experts = 0;
+    for (const auto & g : session.mj_groups) {
+        if (g[0] && g[1] && g[2]) {
+            ++complete;
+            for (int k = 0; k < 3; ++k) {
+                stride = std::max(stride, (size_t) GGML_PAD(moe_missjoin_copy_bytes(*g[k]), 256));
+                experts = std::max(experts, g[k]->desc.n_expert);
+            }
+        }
+    }
+    if (complete == 0) {
+        session.mj_groups.clear();
+        for (auto & entry : session.device_tables) { entry.second.mj_layer = -1; entry.second.mj_kind = -1; }
+        if (hitfirst) {
+            moe_cs_log_inactive("no complete host layer registered");
+        }
+        MOE_CACHE_LOG("[moe-cache] %s: off (0 complete layers)\n",
+                hitfirst ? "missjoin hit-first" : "missjoin overlap");
+        return;
     }
     if (hitfirst) {
         const int slots = moe_hf_slots();
-        bool ok = !session.mj_groups.empty();
+        bool ok = complete > 0;
         if (ok && !g_hf_side) {
             int least = 0, greatest = 0;
             ok = cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess &&
@@ -10622,7 +11652,7 @@ static void moe_missjoin_overlap_prepare(moe_cache_session & session) {
         return;
     }
     const int slots = moe_missjoin_slots();
-    bool ok = !session.mj_groups.empty();
+    bool ok = complete > 0;
     if (ok && !g_mj_side) {
         ok = cudaStreamCreateWithFlags(&g_mj_side, cudaStreamNonBlocking) == cudaSuccess &&
              cudaEventCreateWithFlags(&g_mj_fork, cudaEventDisableTiming) == cudaSuccess;
@@ -10645,10 +11675,10 @@ static void moe_missjoin_overlap_prepare(moe_cache_session & session) {
         session.mj_groups.clear();
         for (auto & entry : session.device_tables) { entry.second.mj_layer = -1; entry.second.mj_kind = -1; }
     }
-    size_t complete = 0;
-    for (const auto & g : session.mj_groups) { complete += g[0] && g[1] && g[2]; }
+    size_t complete_ov = 0;
+    for (const auto & g : session.mj_groups) { complete_ov += g[0] && g[1] && g[2]; }
     MOE_CACHE_LOG("[moe-cache] missjoin overlap: %s, %zu complete layers, scratch=%zu MiB\n",
-            ok ? "on" : "off (setup failed)", complete, ok ? (3 * (size_t) g_mj_slots * g_mj_stride) >> 20 : 0);
+            ok ? "on" : "off (setup failed)", complete_ov, ok ? (3 * (size_t) g_mj_slots * g_mj_stride) >> 20 : 0);
 }
 
 // Stages all three projections of a layer on the side stream; returns the table copy for this one.
@@ -11247,12 +12277,9 @@ static __global__ void moe_cs_join_kernel(moe_cs_plan_dev * plan, moe_cs_job * j
     }
     if (threadIdx.x == 0) {
         const unsigned long long t0 = moe_cs_now_ns();
-        while (moe_cs_ld_sys(&job->done) < seq) {
+        while (!moe_cs_wait_over(moe_cs_ld_sys(&job->done), seq, moe_cs_now_ns() - t0,
+                blockIdx.x == 0 ? &job->gpu_timeouts : nullptr, &job->timeout_abort)) {
             __nanosleep(256);
-            if (moe_cs_now_ns() - t0 > 2000000000ULL) {
-                if (blockIdx.x == 0) { job->gpu_timeouts = job->gpu_timeouts + 1; }
-                break;
-            }
         }
         if (blockIdx.x == 0) {
             plan->stat_wait_ns += moe_cs_now_ns() - t0;
@@ -11546,7 +12573,7 @@ bool ggml_cuda_moe_skipmass_compute(ggml_backend_cuda_context & ctx, ggml_tensor
     const int layer = atoi(op->name + strlen("moe_skipmass-"));
     GGML_ASSERT(layer < (int) session.mj_groups.size());
     const auto & group = session.mj_groups[layer];
-    GGML_ASSERT(group[0] && group[1] && group[2] && g_tail_mask && moe_missjoin_hitfirst_enabled());
+    GGML_ASSERT(group[0] && group[1] && group[2] && g_tail_mask && moe_missjoin_hitfirst_enabled(&session));
     const bool renorm = session.skip_renorm;
     // fork AIPFIX SKIPBANK: a layer with AI+ bank experts may use its own floor / budget
     const bool bank_layer = group[0]->n_bank > 0 || group[1]->n_bank > 0 || group[2]->n_bank > 0;
@@ -11584,7 +12611,7 @@ static void moe_tail_zero(ggml_backend_cuda_context & ctx, const ggml_tensor * i
 static bool moe_hf_type_ok(const moe_cache_device_table & t, int64_t n_tok, int cc) {
     const ggml_type type = (ggml_type) t.desc.type;
     if (ggml_ai4_is_unit(type)) {
-        return ggml_cuda_moe_ai_table_supported(type, t.desc.n_in, t.desc.n_out, n_tok);
+        return ggml_cuda_moe_ai_table_supported(type, t.desc.n_in, t.desc.n_out, n_tok, cc);
     }
     if (ggml_is_aif25_v3(type)) {
         return ggml_cuda_moe_aif25_v3_table_supported(type, t.desc.n_in, t.desc.n_out, n_tok, cc);
@@ -11595,7 +12622,7 @@ static bool moe_hf_type_ok(const moe_cache_device_table & t, int64_t n_tok, int 
 static bool moe_hf_begin(ggml_backend_cuda_context & ctx, moe_cache_session & session,
         const moe_cache_device_table & table, const ggml_tensor * a, const ggml_tensor * ids) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!moe_missjoin_hitfirst_enabled() || session.mj_groups.empty() || table.staging_device || !table.hot ||
+    if (!moe_missjoin_hitfirst_enabled(&session) || session.mj_groups.empty() || table.staging_device || !table.hot ||
             table.mj_layer < 0 || table.mj_layer >= (int) session.mj_groups.size() || !g_hf_scratch ||
             ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->nb[1] % sizeof(int32_t) != 0 ||
             !moe_hf_type_ok(table, ids->ne[1], cc)) {
@@ -11890,7 +12917,7 @@ void ggml_cuda_moe_cache_hf_graph_end(ggml_backend_cuda_context & ctx) {
         MOE_CACHE_LOG("[moe-cache] cpu split: WARNING a graph ended with a CPU job unjoined (results are wrong)\n");
     }
     if (!session.mj_pending) return;
-    cudaEvent_t * done = moe_missjoin_hitfirst_enabled() ? g_hf_done : g_mj_done;
+    cudaEvent_t * done = moe_missjoin_hitfirst_enabled(&session) ? g_hf_done : g_mj_done;
     for (int j = 0; j < 3; ++j) {
         if ((session.mj_pending >> j & 1u) && done[j]) {
             CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), done[j], 0));
@@ -12050,7 +13077,7 @@ static __global__ void moe_pf_resolve_kernel(const void * const * table, const u
             }
         }
         s_slot_e[j] = e;
-        if (e >= 0 && !hot[e]) {
+        if (e >= 0 && !hot[e] && slots) {
             out_table[e] = slots + (size_t) j * slot_stride + kind_off;
             out_hot[e] = 1;
         }
@@ -12171,6 +13198,16 @@ static void moe_pf_worker_main() {
     unsigned tail = 0;
     auto last = std::chrono::steady_clock::now();
     while (!g_pf.stop.load(std::memory_order_relaxed)) {
+        if (g_pf.park_req.load(std::memory_order_acquire)) {
+            g_pf.parked.store(true, std::memory_order_release);
+            while (g_pf.park_req.load(std::memory_order_acquire) && !g_pf.stop.load(std::memory_order_relaxed)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            tail = 0;
+            last = std::chrono::steady_clock::now();
+            g_pf.parked.store(false, std::memory_order_release);
+            continue;
+        }
         volatile moe_pf_entry * slot = g_pf.h_ring + tail % MOE_PF_RING;
         const unsigned seq = slot->seq;
         if (seq != tail + 1) {
@@ -12205,7 +13242,7 @@ static void moe_pf_worker_main() {
         ++tail;
         last = std::chrono::steady_clock::now();
         g_pf.entries.fetch_add(1, std::memory_order_relaxed);
-        if (moe_pf_mode() != 1) {
+        if (g_pf.active_mode.load(std::memory_order_acquire) != 1 || !g_pf.d_buf) {
             continue;
         }
         std::lock_guard<std::mutex> lock(g_pf.mu);
@@ -12218,6 +13255,9 @@ static void moe_pf_worker_main() {
             g_pf.truncated.fetch_add(entry.n - n, std::memory_order_relaxed);
         }
         for (int j = 0; j < n; ++j) {
+            if (!g_pf.src_ready || g_pf.park_req.load(std::memory_order_acquire) || g_pf.stop.load(std::memory_order_relaxed)) {
+                break;
+            }
             const int e = entry.e[j];
             if (e < 0 || e >= g_pf.n_expert) {
                 continue;
@@ -12225,16 +13265,18 @@ static void moe_pf_worker_main() {
             if (g_pf.yield) {
                 // At most two experts in flight, so a demand read never queues behind many copies.
                 cudaEvent_t ev = g_pf.inflight[j & 1];
-                while (cudaEventQuery(ev) == cudaErrorNotReady) {
+                while (cudaEventQuery(ev) == cudaErrorNotReady &&
+                        !g_pf.park_req.load(std::memory_order_acquire) && !g_pf.stop.load(std::memory_order_relaxed)) {
 #if defined(__x86_64__) || defined(__i386__)
                     __builtin_ia32_pause();
 #endif
                 }
                 const volatile unsigned * mark = g_pf.h_mark;
-                if (mark[0] != mark[1]) {
+                if (mark[0] != mark[1] && !g_pf.park_req.load(std::memory_order_acquire) && !g_pf.stop.load(std::memory_order_relaxed)) {
                     const auto t0 = std::chrono::steady_clock::now();
                     auto t = t0;
-                    while (mark[0] != mark[1] && t - t0 < std::chrono::microseconds(300)) {
+                    while (mark[0] != mark[1] && t - t0 < std::chrono::microseconds(300) &&
+                            !g_pf.park_req.load(std::memory_order_acquire) && !g_pf.stop.load(std::memory_order_relaxed)) {
 #if defined(__x86_64__) || defined(__i386__)
                         __builtin_ia32_pause();
 #endif
@@ -12285,37 +13327,157 @@ static void moe_pf_worker_main() {
     }
 }
 
+// Reset ring, stamp, and tag buffers under lifecycle_mu after compute quiescence.
+static void moe_pf_quiesce_and_zero_locked() {
+    g_pf.active.store(false, std::memory_order_release);
+    if (g_pf.device >= 0) {
+        ggml_cuda_set_device(g_pf.device);
+        (void) cudaDeviceSynchronize();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_pf.mu);
+        g_pf.src_ready = false;
+        std::fill(g_pf.src.begin(), g_pf.src.end(), nullptr);
+        std::fill(g_pf.bytes.begin(), g_pf.bytes.end(), 0);
+    }
+    if (g_pf.worker.joinable() && !g_pf.stop.load(std::memory_order_acquire)) {
+        g_pf.park_req.store(true, std::memory_order_release);
+        while (!g_pf.parked.load(std::memory_order_acquire) && !g_pf.stop.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_pf.mu);
+        if (g_pf.stream) {
+            (void) cudaStreamSynchronize(g_pf.stream);
+        }
+        const size_t n_slots = (size_t) g_pf.sets * g_pf.kpf;
+        if (g_pf.d_hot) {
+            (void) cudaMemset(g_pf.d_hot, 0, (size_t) g_pf.n_layers * 3 * sizeof(uint8_t *));
+        }
+        if (g_pf.d_tags && n_slots > 0) {
+            (void) cudaMemset(g_pf.d_tags, 0, n_slots * sizeof(unsigned long long));
+        }
+        if (g_pf.d_stamp && g_pf.n_layers > 0) {
+            (void) cudaMemset(g_pf.d_stamp, 0, (size_t) g_pf.n_layers * sizeof(unsigned));
+        }
+        if (g_pf.d_pred_stamp && g_pf.n_layers > 0) {
+            (void) cudaMemset(g_pf.d_pred_stamp, 0xff, (size_t) g_pf.n_layers * sizeof(unsigned));
+        }
+        if (g_pf.d_head) {
+            (void) cudaMemset(g_pf.d_head, 0, sizeof(unsigned));
+        }
+        if (g_pf.h_ring) {
+            memset(g_pf.h_ring, 0, MOE_PF_RING * sizeof(moe_pf_entry));
+        }
+        if (g_pf.h_mark) {
+            g_pf.h_mark[0] = g_pf.h_mark[1] = 0;
+        }
+        if (g_pf.d_mark_seq) {
+            (void) cudaMemset(g_pf.d_mark_seq, 0, 2 * sizeof(unsigned));
+        }
+        (void) cudaStreamSynchronize(nullptr);
+        g_pf.state_dirty = false;
+        (void) cudaGetLastError();
+    }
+    g_pf.park_req.store(false, std::memory_order_release);
+    if (g_pf.worker.joinable() && !g_pf.stop.load(std::memory_order_acquire)) {
+        while (g_pf.parked.load(std::memory_order_acquire) && !g_pf.stop.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    }
+}
+
 // Session teardown: the worker stops copying and kernels see no resident masks.
-static void moe_pf_release(const void * session) {
-    if (!g_pf.d_stats || session != g_pf.owner) {
+static void moe_pf_release(const void * session, bool forget_owner, bool clear_request) {
+    std::lock_guard<std::mutex> lf_lock(g_pf.lifecycle_mu);
+    if (session != g_pf.owner.load(std::memory_order_acquire)) {
         return;
     }
-    g_pf.active.store(false, std::memory_order_release);
-    std::lock_guard<std::mutex> lock(g_pf.mu);
-    g_pf.src_ready = false;
-    if (g_pf.stream) {
-        (void) cudaStreamSynchronize(g_pf.stream);
+    if (g_pf.d_stats) {
+        moe_pf_quiesce_and_zero_locked();
+    } else {
+        g_pf.active.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(g_pf.mu);
+        g_pf.src_ready = false;
     }
-    if (g_pf.d_hot) {
-        (void) cudaMemset(g_pf.d_hot, 0, (size_t) g_pf.n_layers * 3 * sizeof(uint8_t *));
+    if (forget_owner || clear_request) {
+        std::lock_guard<std::mutex> lock(g_pf.mu);
+        g_pf.requested.store(0, std::memory_order_release);
+        g_pf.active_mode.store(0, std::memory_order_release);
+        if (forget_owner) {
+            g_pf.owner.store(nullptr, std::memory_order_release);
+        }
     }
-    (void) cudaGetLastError();
 }
 
 // Table refreshes retain ownership; only full session destruction hands it off.
 static void moe_pf_forget(const void * session) {
-    std::lock_guard<std::mutex> lock(g_pf.mu);
-    if (g_pf.owner.load(std::memory_order_relaxed) == session) {
-        g_pf.requested.store(0, std::memory_order_relaxed);
-        g_pf.owner.store(nullptr, std::memory_order_release);
+    moe_pf_release(session, true);
+}
+
+template <typename T>
+static void moe_pf_free_dev(T * & p) {
+    if (p) {
+        (void) cudaFree((void *) p);
+        p = nullptr;
     }
+}
+
+static void moe_pf_free_allocs_locked() {
+    moe_pf_free_dev(g_pf.d_stamp);
+    moe_pf_free_dev(g_pf.d_pred_stamp);
+    moe_pf_free_dev(g_pf.d_pred);
+    moe_pf_free_dev(g_pf.d_tags);
+    moe_pf_free_dev(g_pf.d_buf);
+    moe_pf_free_dev(g_pf.d_hot);
+    moe_pf_free_dev(g_pf.d_head);
+    moe_pf_free_dev(g_pf.d_stats);
+    moe_pf_free_dev(g_pf.d_mark_seq);
+    if (g_pf.h_ring) {
+        (void) cudaFreeHost(g_pf.h_ring);
+        g_pf.h_ring = nullptr;
+    }
+    g_pf.d_ring = nullptr;
+    if (g_pf.h_mark) {
+        (void) cudaFreeHost(g_pf.h_mark);
+        g_pf.h_mark = nullptr;
+    }
+    g_pf.d_mark = nullptr;
+    if (g_pf.stream) {
+        (void) cudaStreamDestroy(g_pf.stream);
+        g_pf.stream = nullptr;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (g_pf.inflight[i]) {
+            (void) cudaEventDestroy(g_pf.inflight[i]);
+            g_pf.inflight[i] = nullptr;
+        }
+    }
+    g_pf.yield = false;
+    g_pf.state_dirty = false;
 }
 
 // Called at the end of device preparation, outside graph capture.
 static void moe_pf_prepare(moe_cache_session & session) {
-    const int requested = g_pf.requested.load(std::memory_order_relaxed);
-    if (moe_pf_mode() == 0 || requested == 0 || g_pf.alloc_failed || &session != g_pf.owner ||
+    std::lock_guard<std::mutex> lf_lock(g_pf.lifecycle_mu);
+    const int requested = g_pf.requested.load(std::memory_order_acquire);
+    const int pf_mode = g_pf.active_mode.load(std::memory_order_acquire);
+    const bool pf_alloc_failed = g_pf.alloc_failed.load(std::memory_order_acquire);
+    if (pf_mode == 0 || requested == 0 || pf_alloc_failed || &session != g_pf.owner.load(std::memory_order_acquire) ||
             session.devices.size() != 1) {
+        if (&session == g_pf.owner.load(std::memory_order_acquire) &&
+                (pf_mode == 0 || requested == 0 || pf_alloc_failed || session.devices.size() != 1)) {
+            const bool prev_active = g_pf.active.exchange(false, std::memory_order_acq_rel);
+            std::lock_guard<std::mutex> lock(g_pf.mu);
+            g_pf.src_ready = false;
+            g_pf.requested.store(0, std::memory_order_release);
+            g_pf.active_mode.store(0, std::memory_order_release);
+            g_pf.owner.store(nullptr, std::memory_order_release);
+            if (prev_active && session.device_ready.load(std::memory_order_acquire)) {
+                session.device_capture_generation = g_moe_cache_capture_generation.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         return;
     }
     const int device = session.devices[0]->logical;
@@ -12328,11 +13490,7 @@ static void moe_pf_prepare(moe_cache_session & session) {
         t.pf_layer = -1;
         t.pf_kind = -1;
         int layer = -1;
-        char kind[16] = {};
-        if (!t.desc.name || sscanf(t.desc.name, "blk.%d.ffn_%15[a-z]_exps", &layer, kind) != 2 || layer < 0 || layer >= 1024) {
-            continue;
-        }
-        const int k = strcmp(kind, "up") == 0 ? 0 : strcmp(kind, "gate") == 0 ? 1 : strcmp(kind, "down") == 0 ? 2 : -1;
+        const int k = moe_parse_ffn_exps_kind(t.desc.name, &layer);
         const size_t bytes = moe_missjoin_copy_bytes(t);
         if (k < 0 || !t.hot || bytes % 16 != 0 || t.desc.n_expert <= 0 || t.desc.n_expert > 0x7ffff) {
             continue;
@@ -12346,13 +13504,65 @@ static void moe_pf_prepare(moe_cache_session & session) {
         n_layers = std::max(n_layers, layer + 1);
         kind_bytes[k] = std::max(kind_bytes[k], bytes);
     }
+    const bool was_active = g_pf.active.load(std::memory_order_acquire);
+    bool reallocated = false;
     const auto disable = [&](const char * why) {
+        ggml_cuda_set_device(device);
         for (auto & entry : session.device_tables) { entry.second.pf_layer = -1; entry.second.pf_kind = -1; }
         g_pf.active.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(g_pf.mu);
+            g_pf.src_ready = false;
+            g_pf.requested.store(0, std::memory_order_release);
+            g_pf.active_mode.store(0, std::memory_order_release);
+            if (g_pf.owner.load(std::memory_order_acquire) == &session) {
+                g_pf.owner.store(nullptr, std::memory_order_release);
+            }
+        }
+        if (session.device_ready.load(std::memory_order_acquire) && (was_active || reallocated)) {
+            session.device_capture_generation = g_moe_cache_capture_generation.fetch_add(1, std::memory_order_relaxed);
+        }
         MOE_CACHE_LOG("[moe-prefetch-async] off: %s\n", why);
     };
     if (!uniform || n_layers == 0) {
+        if (g_pf.state_dirty) {
+            moe_pf_quiesce_and_zero_locked();
+        }
         return disable("expert tables are not uniform");
+    }
+    ggml_cuda_set_device(device);
+    if (g_pf.d_stats && ((requested < 0 ? 1 : requested) + 1 != g_pf.sets ||
+            device != g_pf.device || n_layers > g_pf.n_layers || n_expert != g_pf.n_expert ||
+            kind_bytes[0] > g_pf.kind_bytes[0] || kind_bytes[1] > g_pf.kind_bytes[1] || kind_bytes[2] > g_pf.kind_bytes[2] ||
+            (pf_mode == 1 && !g_pf.d_buf))) {
+        reallocated = true;
+        if (g_pf.state_dirty) {
+            moe_pf_quiesce_and_zero_locked();
+        }
+        g_pf.active.store(false, std::memory_order_release);
+        g_pf.stop.store(true, std::memory_order_release);
+        if (g_pf.worker.joinable()) {
+            g_pf.worker.join();
+        }
+        g_pf.stop.store(false, std::memory_order_release);
+        g_pf.park_req.store(false, std::memory_order_release);
+        g_pf.parked.store(false, std::memory_order_release);
+        if (g_pf.device >= 0) {
+            ggml_cuda_set_device(g_pf.device);
+            (void) cudaDeviceSynchronize();
+        }
+        moe_pf_free_allocs_locked();
+        g_pf.src.clear();
+        g_pf.bytes.clear();
+        g_pf.device = -1;
+        g_pf.n_layers = 0;
+        g_pf.n_expert = 0;
+        g_pf.sets = 0;
+        g_pf.kpf = 0;
+        g_pf.slot_stride = 0;
+        memset(g_pf.kind_bytes, 0, sizeof(g_pf.kind_bytes));
+        memset(g_pf.kind_off, 0, sizeof(g_pf.kind_off));
+        ggml_cuda_set_device(device);
     }
     if (!g_pf.d_stats) {
         const char * v = getenv("GGML_MOE_PF_SLOTS");
@@ -12376,14 +13586,14 @@ static void moe_pf_prepare(moe_cache_session & session) {
             cudaMalloc((void **) &g_pf.d_tags, n_slots * sizeof(unsigned long long)) == cudaSuccess &&
             cudaMalloc((void **) &g_pf.d_hot, (size_t) n_layers * 3 * sizeof(uint8_t *)) == cudaSuccess &&
             cudaMalloc((void **) &g_pf.d_head, sizeof(unsigned)) == cudaSuccess &&
-            (moe_pf_mode() != 1 || cudaMalloc((void **) &g_pf.d_buf, n_slots * g_pf.slot_stride) == cudaSuccess) &&
+            (pf_mode != 1 || cudaMalloc((void **) &g_pf.d_buf, n_slots * g_pf.slot_stride) == cudaSuccess) &&
             cudaHostAlloc((void **) &g_pf.h_ring, MOE_PF_RING * sizeof(moe_pf_entry), cudaHostAllocMapped) == cudaSuccess &&
             cudaHostGetDevicePointer((void **) &g_pf.d_ring, g_pf.h_ring, 0) == cudaSuccess &&
             cudaStreamCreateWithFlags(&g_pf.stream, cudaStreamNonBlocking) == cudaSuccess &&
             cudaMalloc((void **) &g_pf.d_stats, MOE_PF_STATS * sizeof(unsigned long long)) == cudaSuccess;
         {
             const char * v = getenv("GGML_MOE_PF_YIELD");
-            g_pf.yield = v && strcmp(v, "1") == 0 && moe_pf_mode() == 1;
+            g_pf.yield = (!v || strcmp(v, "0") != 0) && pf_mode == 1;
         }
         if (ok && g_pf.yield) {
             ok = cudaHostAlloc((void **) &g_pf.h_mark, 2 * sizeof(unsigned), cudaHostAllocMapped) == cudaSuccess &&
@@ -12401,35 +13611,42 @@ static void moe_pf_prepare(moe_cache_session & session) {
             cudaMemset(g_pf.d_tags, 0, n_slots * sizeof(unsigned long long)) == cudaSuccess &&
             cudaMemset(g_pf.d_hot, 0, (size_t) n_layers * 3 * sizeof(uint8_t *)) == cudaSuccess &&
             cudaMemset(g_pf.d_head, 0, sizeof(unsigned)) == cudaSuccess &&
-            cudaMemset(g_pf.d_stats, 0, MOE_PF_STATS * sizeof(unsigned long long)) == cudaSuccess;
+            cudaMemset(g_pf.d_stats, 0, MOE_PF_STATS * sizeof(unsigned long long)) == cudaSuccess &&
+            cudaStreamSynchronize(nullptr) == cudaSuccess;
         if (ok) {
             memset(g_pf.h_ring, 0, MOE_PF_RING * sizeof(moe_pf_entry));
         }
         if (!ok) {
             (void) cudaGetLastError();
-            g_pf.alloc_failed = true;
-            g_pf.d_stats = nullptr;
+            moe_pf_free_allocs_locked();
+            g_pf.alloc_failed.store(true, std::memory_order_release);
             return disable("allocation failed");
         }
         g_pf.worker = std::thread(moe_pf_worker_main);
         // Registered after the CUDA runtime's own teardown, so it runs first at exit.
-        atexit([] {
-            g_pf.stop.store(true);
-            if (g_pf.worker.joinable()) {
-                g_pf.worker.join();
-            }
+        static std::once_flag pf_atexit_once;
+        std::call_once(pf_atexit_once, [] {
+            atexit([] {
+                g_pf.stop.store(true);
+                if (g_pf.worker.joinable()) {
+                    g_pf.worker.join();
+                }
+            });
         });
         MOE_CACHE_LOG("[moe-prefetch-async] on: mode=%s%s lead=%d sets=%d slots_per_set=%d slot=%.2f MiB buffer=%.1f MiB layers=%d experts=%d\n",
-                moe_pf_mode() == 1 ? "copy" : "predict-only", g_pf.yield ? " (demand first)" : "", lead, g_pf.sets, g_pf.kpf,
+                pf_mode == 1 ? "copy" : "predict-only", g_pf.yield ? " (demand first)" : "", lead, g_pf.sets, g_pf.kpf,
                 (double) g_pf.slot_stride / (1024.0 * 1024.0),
-                moe_pf_mode() == 1 ? (double) (n_slots * g_pf.slot_stride) / (1024.0 * 1024.0) : 0.0, n_layers, n_expert);
-    } else if ((requested < 0 ? 1 : requested) + 1 != g_pf.sets ||
-            device != g_pf.device || n_layers > g_pf.n_layers || n_expert != g_pf.n_expert ||
-            kind_bytes[0] > g_pf.kind_bytes[0] || kind_bytes[1] > g_pf.kind_bytes[1] || kind_bytes[2] > g_pf.kind_bytes[2]) {
-        return disable("tables changed shape after the first preparation");
+                pf_mode == 1 ? (double) (n_slots * g_pf.slot_stride) / (1024.0 * 1024.0) : 0.0, n_layers, n_expert);
+    } else if (g_pf.state_dirty) {
+        moe_pf_quiesce_and_zero_locked();
+        ggml_cuda_set_device(device);
+    }
+    if (g_pf.d_stats) {
+        const char * v = getenv("GGML_MOE_PF_YIELD");
+        g_pf.yield = (!v || strcmp(v, "0") != 0) && pf_mode == 1 && g_pf.h_mark != nullptr;
     }
     std::vector<const uint8_t *> hot((size_t) g_pf.n_layers * 3, nullptr);
-    std::lock_guard<std::mutex> lock(g_pf.mu);
+    std::unique_lock<std::mutex> lock(g_pf.mu);
     g_pf.src.assign((size_t) g_pf.n_layers * 3 * g_pf.n_expert, nullptr);
     g_pf.bytes.assign((size_t) g_pf.n_layers * 3, 0);
     for (auto & entry : session.device_tables) {
@@ -12444,22 +13661,29 @@ static void moe_pf_prepare(moe_cache_session & session) {
             g_pf.src[idx * g_pf.n_expert + e] = t.copy_source[e];
         }
     }
-    if (cudaMemcpy(g_pf.d_hot, hot.data(), hot.size() * sizeof(uint8_t *), cudaMemcpyHostToDevice) != cudaSuccess) {
+    if (cudaMemcpy(g_pf.d_hot, hot.data(), hot.size() * sizeof(uint8_t *), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaStreamSynchronize(nullptr) != cudaSuccess) {
         (void) cudaGetLastError();
         g_pf.src_ready = false;
+        lock.unlock();
         return disable("table upload failed");
     }
     g_pf.src_ready = true;
+    g_pf.state_dirty = true;
     g_pf.active.store(true, std::memory_order_release);
+    lock.unlock();
+    if (session.device_ready.load(std::memory_order_acquire) && (!was_active || reallocated)) {
+        session.device_capture_generation = g_moe_cache_capture_generation.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 bool ggml_cuda_moe_cache_prefetch_async_active(void) {
-    return g_pf.active.load(std::memory_order_relaxed);
+    return g_pf.active.load(std::memory_order_acquire);
 }
 
 void ggml_cuda_moe_cache_device_predict(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
     if (!g_pf.active.load(std::memory_order_acquire) || ctx.device != g_pf.device || node->type != GGML_TYPE_I32 ||
-            moe_prefetch_session(nullptr) != g_pf.owner) {
+            moe_prefetch_session(nullptr) != g_pf.owner.load(std::memory_order_acquire)) {
         return;
     }
     int source = -1, target = -1;
@@ -12499,7 +13723,8 @@ static const void * const * moe_cache_resolve_table(ggml_backend_cuda_context & 
 #endif
     // fork PREFETCHFIX: substitute tagged prefetched copies for host reads (a per-dispatch table copy).
     if (!mj_overlap_on && table.pf_layer >= 1 && table.pf_layer < g_pf.n_layers && table.hot &&
-            mj_routes <= MOE_MISSJOIN_MAX_ROUTES && g_pf.active.load(std::memory_order_relaxed) && &session == g_pf.owner &&
+            mj_routes <= MOE_MISSJOIN_MAX_ROUTES && g_pf.active.load(std::memory_order_acquire) &&
+            &session == g_pf.owner.load(std::memory_order_acquire) &&
             ctx.device == g_pf.device && table.desc.n_expert == g_pf.n_expert) {
         const size_t n_e = (size_t) table.desc.n_expert;
         char * m = mem.pf_mem.alloc(n_e * sizeof(void *) + GGML_PAD(n_e, 16));
@@ -12721,12 +13946,14 @@ static void moe_onepath_check(ggml_backend_cuda_context & ctx, const moe_cache_d
     };
     // the host rows of an expert outside the bank (its regular copy), dequantized to f32
     std::vector<float> hrow((size_t) K);
-    auto host_gemv = [&](const moe_cache_device_table & tb, int32_t e, const float * x, std::vector<double> & y) {
+    auto host_gemv = [&](const moe_cache_device_table & tb, int32_t e, const float * x, std::vector<double> & y) -> bool {
         const ggml_type type = (ggml_type) tb.desc.type;
         const size_t row_bytes = ggml_row_size(type, K);
         const char * base = (const char *) tb.desc.data + (size_t) e*tb.host_stride;
         const auto * traits = ggml_get_type_traits(type);
-        GGML_ASSERT(traits->to_float && "onepath check 2: no host dequant for this type");
+        if (!traits || !traits->to_float) {
+            return false;
+        }
         for (int64_t m = 0; m < M; ++m) {
             traits->to_float(base + (size_t) m*row_bytes, hrow.data(), K);
             double acc = 0.0;
@@ -12735,6 +13962,7 @@ static void moe_onepath_check(ggml_backend_cuda_context & ctx, const moe_cache_d
             }
             y[(size_t) m] = acc;
         }
+        return true;
     };
     // CPU-split experts of this layer (the plan of the layer's first projection)
     std::vector<int32_t> cpu_exp;
@@ -12760,11 +13988,14 @@ static void moe_onepath_check(ggml_backend_cuda_context & ctx, const moe_cache_d
     }
     // one host row-dot over any table and shape
     auto host_rows = [&](const moe_cache_device_table & tb, int32_t e, int64_t rows, int64_t cols, const float * x,
-            std::vector<double> & y) {
+            std::vector<double> & y) -> bool {
         const ggml_type type = (ggml_type) tb.desc.type;
         const size_t row_bytes = ggml_row_size(type, cols);
         const char * base = (const char *) tb.desc.data + (size_t) e*tb.host_stride;
         const auto * traits = ggml_get_type_traits(type);
+        if (!traits || !traits->to_float) {
+            return false;
+        }
         std::vector<float> row((size_t) cols);
         y.assign((size_t) rows, 0.0);
         for (int64_t m = 0; m < rows; ++m) {
@@ -12775,6 +14006,7 @@ static void moe_onepath_check(ggml_backend_cuda_context & ctx, const moe_cache_d
             }
             y[(size_t) m] = acc;
         }
+        return true;
     };
     static std::atomic<long long> s_routes{0}, s_bad{0}, s_cpu_checked{0};
     static double s_worst_bank = 0.0, s_worst_other = 0.0;
@@ -12803,8 +14035,10 @@ static void moe_onepath_check(ggml_backend_cuda_context & ctx, const moe_cache_d
             if (full) {
                 const float * x0 = s_in.x.data() + (t*s_in.ne11 + (s_in.ne11 == 1 ? 0 : u))*s_in.K;
                 std::vector<double> uo, go;
-                host_rows(*s_in.up, e, s_in.M, s_in.K, x0, uo);
-                host_rows(*s_in.gate, e, s_in.M, s_in.K, x0, go);
+                if (!host_rows(*s_in.up, e, s_in.M, s_in.K, x0, uo) ||
+                    !host_rows(*s_in.gate, e, s_in.M, s_in.K, x0, go)) {
+                    continue;
+                }
                 xg.resize((size_t) s_in.M);
                 for (int64_t m = 0; m < s_in.M; ++m) {
                     xg[(size_t) m] = (float) (go[(size_t) m] / (1.0 + exp(-go[(size_t) m])) * uo[(size_t) m]);
@@ -12814,11 +14048,13 @@ static void moe_onepath_check(ggml_backend_cuda_context & ctx, const moe_cache_d
             }
             if (banked) {
                 gemv(table.ai_bank_rows[e], (ggml_type) table.ai_bank_type, x, ref);
-            } else {
-                host_gemv(table, e, x, ref);
+            } else if (!host_gemv(table, e, x, ref)) {
+                continue;
             }
             if (gate && !banked) {
-                host_gemv(*gate, e, x, g);
+                if (!host_gemv(*gate, e, x, g)) {
+                    continue;
+                }
                 for (int64_t m = 0; m < M; ++m) {
                     ref[(size_t) m] *= g[(size_t) m] / (1.0 + exp(-g[(size_t) m]));
                 }
@@ -13514,7 +14750,7 @@ bool ggml_cuda_moe_cache_device_fused_compute(ggml_backend_cuda_context & ctx,
         const bool ok = up_table.mj_kind == 0 && gate_table.mj_kind == 1 &&
                 up_table.mj_layer >= 0 && up_table.mj_layer == gate_table.mj_layer &&
                 a->type == GGML_TYPE_F32 && ids->ne[2] == 1 &&
-                (ai ? ggml_cuda_moe_ai_table_supported((ggml_type) up_table.desc.type, a->ne[0], glu->ne[0], ids->ne[1]) :
+                (ai ? ggml_cuda_moe_ai_table_supported((ggml_type) up_table.desc.type, a->ne[0], glu->ne[0], ids->ne[1], ggml_cuda_info().devices[ctx.device].cc) :
                  aif25 ? ggml_cuda_moe_aif25_v3_table_supported((ggml_type) up_table.desc.type, a->ne[0], glu->ne[0], ids->ne[1], ggml_cuda_info().devices[ctx.device].cc) :
                 ggml_cuda_moe_table_mmv_hitg_supported((ggml_type) up_table.desc.type, a->ne[0], glu->ne[0],
                     ids->ne[0], ids->ne[1], a->ne[1], ids_stride));
@@ -13713,10 +14949,107 @@ public:
         if (found) { *found = index; }
         return (const char *)range.device + (begin - range.begin);
     }
+    bool overlaps(uintptr_t begin, size_t bytes) const {
+        if (!bytes || bytes > UINTPTR_MAX - begin) { return true; }
+        const auto end = std::lower_bound(order.begin(), order.end(), begin + bytes,
+                [&](size_t index, uintptr_t address) { return ranges[index].begin < address; });
+        return end != order.begin() && ranges[prefix[(size_t)(end - order.begin() - 1)]].end > begin;
+    }
 private:
     const std::vector<moe_cache_mapped_range> & ranges;
     std::vector<size_t> order, prefix;
 };
+
+// Keep merged ranges intact. Rounded boundary pages must stay inside the tensor.
+static bool moe_cache_mmap_init(moe_cache_session & session, unsigned flags, size_t page) {
+    if (!page || (page & (page - 1))) { return false; }
+    const size_t metadata_cap = 4u << 20;
+    if (session.device_tables.size() > (metadata_cap - 512) / (2 * sizeof(std::vector<int32_t>))) { return false; }
+    size_t metadata = 512 + session.device_tables.size() * 2 * sizeof(std::vector<int32_t>);
+    for (const auto & entry : session.device_tables) {
+        if (entry.second.addresses.size() > (metadata_cap - std::min(metadata, metadata_cap)) / (2 * sizeof(int32_t))) { return false; }
+        metadata += entry.second.addresses.size() * 2 * sizeof(int32_t); // live and planner snapshot
+    }
+    // Existing registry nodes are part of the cold-source baseline, not added metadata.
+    // Charge the full replacement range vector to cover the reserve allocation peak.
+    const size_t per_range = sizeof(moe_cache_mapped_range) + sizeof(uint32_t) + 2 * sizeof(size_t);
+    const size_t capacity = session.mapped_ranges.capacity();
+    if (!session.recycle_range_limit) {
+        session.recycle_base_capacity = capacity;
+        session.recycle_base_registered = 0;
+        for (const auto & range : session.mapped_ranges) { session.recycle_base_registered += range.registered; }
+    }
+    if (metadata >= metadata_cap || session.recycle_base_capacity >= INT32_MAX ||
+            session.recycle_base_registered > session.recycle_base_capacity ||
+            session.recycle_base_capacity > (metadata_cap - metadata) / per_range) { return false; }
+    metadata += session.recycle_base_capacity * per_range;
+    const size_t new_nodes = session.recycle_base_capacity - session.recycle_base_registered;
+    if (new_nodes > (metadata_cap - metadata) / 256) { return false; }
+    metadata += new_nodes * 256; // Includes allocator overhead and rollback peaks.
+    size_t limit = std::min<size_t>(INT32_MAX,
+            session.recycle_base_capacity + (metadata_cap - metadata) / (256 + per_range));
+    if (session.recycle_range_limit) { limit = std::min(limit, session.recycle_range_limit); }
+    if (capacity > limit) { return false; }
+    metadata += (limit - session.recycle_base_capacity) * (256 + per_range);
+    session.recycle_range_limit = limit;
+    session.mapped_ranges.reserve(limit);
+    std::vector<uint32_t> users(session.mapped_ranges.size(), 0);
+    moe_cache_mapping_index mappings(session.mapped_ranges);
+    for (const auto & entry : session.device_tables) {
+        const auto & table = entry.second;
+        if (table.borrowed || table.permanent_sources) { continue; }
+        for (size_t e = 0; e < table.fallback.size(); ++e) {
+            size_t index = 0;
+            const uintptr_t base = (uintptr_t)table.desc.data;
+            if (!table.host_stride || e > (UINTPTR_MAX - base) / table.host_stride) { continue; }
+            if (mappings.find(base + e * table.host_stride, table.desc.expert_size, &index)) { ++users[index]; }
+        }
+    }
+    size_t owned = 0, resident = 0, eligible = 0;
+    for (auto & entry : session.device_tables) {
+        auto & table = entry.second;
+        table.recycle_range.assign(table.addresses.size(), -1);
+        if (table.borrowed || table.permanent_sources) { continue; }
+        for (size_t e = 0; e < table.addresses.size(); ++e) {
+            if (table.permanent[e]) { continue; }
+            resident += table.addresses[e] != table.fallback[e];
+            const uintptr_t base = (uintptr_t)table.desc.data;
+            if (!table.host_stride || e > (UINTPTR_MAX - base) / table.host_stride) { continue; }
+            const uintptr_t host = base + e * table.host_stride;
+            const size_t bytes = table.desc.expert_size;
+            moe_cache_mapped_range span;
+            if (!moe_cache_mmap_span(table, (int32_t)e, page, span)) { continue; }
+            size_t index = 0;
+            const void * alias = mappings.find(host, bytes, &index);
+            if (alias) {
+                const auto & range = session.mapped_ranges[index];
+                if (alias == table.fallback[e] && table.copy_source[e] == (const void *)host && range.registered && !range.staging && range.begin == span.begin && range.end == span.end && users[index] == 1) {
+                    table.recycle_range[e] = (int32_t)index;
+                    ++owned;
+                }
+            } else if (!table.fallback[e] && !mappings.overlaps(span.begin, span.end - span.begin)) {
+                table.recycle_range[e] = -2;
+                eligible += table.addresses[e] != nullptr;
+            }
+        }
+    }
+    session.recycle_flags = flags;
+    session.recycle_page = page;
+    session.recycle_pinned = 0;
+    for (const auto & range : session.mapped_ranges) {
+        if (range.registered || range.staging) { session.recycle_pinned += range.end - range.begin; }
+    }
+    if (session.recycle_pinned > SIZE_MAX - (96u << 20)) { return false; }
+    if (!session.recycle_budget_set) {
+        session.recycle_baseline = session.recycle_pinned;
+        session.recycle_budget_set = true;
+    }
+    session.recycle_peak = std::max(session.recycle_peak, session.recycle_pinned);
+    if (session.recycle_pinned > session.recycle_baseline + (96u << 20)) { return false; }
+    MOE_CACHE_LOG("[moe-cache] mmap recycle: initial_resident_projections=%zu registerable_resident_projections=%zu sole_owner_ranges=%zu baseline_bytes=%zu extra_cap_bytes=%u metadata_bytes=%zu metadata_cap_bytes=%zu baseline_registry_nodes=%zu; merged ranges retained, synchronous retirement\n",
+            resident, eligible, owned, session.recycle_baseline, 96u << 20, metadata, metadata_cap, session.recycle_base_registered);
+    return true;
+}
 
 #if (defined(__linux__) || defined(_WIN32)) && CUDART_VERSION >= 11010 && !defined(GGML_USE_HIP)
 static void * moe_cache_host_alias(const void * source, size_t bytes) {
@@ -13748,10 +15081,15 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
     auto * session = (moe_cache_session *) opaque;
     const char * enabled = getenv("GGML_MOE_CACHE_DEVICE");
     if (!session || !enabled || strcmp(enabled, "1") != 0 || !tensors || n_tensors < 1 || n_tensors > 4096 ||
-            session->devices.size() != 1 || session->dormant || session->stopping) {
+            session->devices.empty() || session->dormant || session->stopping) {
         return 0;
     }
     std::unique_lock<std::mutex> lock(session->mu);
+    // Layer split: each device gets the tables of the layers it runs. Swap, miss staging and counters need one device.
+    const bool multi = session->devices.size() > 1;
+    if (multi && (session->layer_owners.empty() || session->prefetch_enabled)) {
+        return 0;
+    }
     if (session->device_ready.load()) {
         return 1;
     }
@@ -13773,7 +15111,7 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
     session->device_publish_async = moe_cache_env_i64("GGML_MOE_CACHE_DEVICE_PUBLISH_ASYNC", 0, 1, adaptation_value) && adaptation_value;
     // fork CACHEHIT: decayed-score swap policy with no host stall. Default off.
     // With prefetch on, swaps also rewrite the staging tables and never touch staging slots.
-    session->swap_enabled = moe_cache_env_i64("GGML_MOE_CACHE_SWAP", 0, 1, adaptation_value) && adaptation_value;
+    session->swap_enabled = !multi && moe_cache_env_i64("GGML_MOE_CACHE_SWAP", 0, 1, adaptation_value) && adaptation_value;
     if (session->swap_enabled) {
         if (moe_cache_env_i64("GGML_MOE_CACHE_SWAP_INTERVAL", 1, 1024, adaptation_value)) { session->swap_interval = (int)adaptation_value; }
         if (moe_cache_env_i64("GGML_MOE_CACHE_SWAP_MAX", 1, 4096, adaptation_value)) { session->swap_max = (int)adaptation_value; }
@@ -13797,12 +15135,19 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
     MOE_CACHE_LOG("[moe-cache] device adaptation policy: interval_scopes=%llu cap_bytes=%zu; recent-generation-counts only\n",
             (unsigned long long) session->device_adapt_interval, session->device_adapt_copy_cap);
     auto & device = *session->devices[0];
-    if (device.dead.load()) {
-        return 0;
+    for (const auto & d : session->devices) {
+        if (d->dead.load()) {
+            return 0;
+        }
     }
     // Freeze only after the worker has drained all queued prompt fills.
-    const bool idle = session->idle_cv.wait_for(lock, std::chrono::seconds(30), [&] {
-        return device.queue.empty() && !device.inflight;
+    const bool idle = session->idle_cv.wait_for(lock, std::chrono::seconds(multi ? 180 : 30), [&] {
+        for (const auto & d : session->devices) {
+            if (!d->queue.empty() || d->inflight) {
+                return false;
+            }
+        }
+        return true;
     });
     if (!idle) {
         MOE_CACHE_LOG("[moe-cache] device tables skipped: fill queue did not drain\n");
@@ -13820,6 +15165,33 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
     auto fail = [&]() {
         moe_cache_device_release(*session);
         MOE_CACHE_LOG("[moe-cache] device tables unavailable; continuing legacy exact CPU/cache mode\n");
+        return 0;
+    };
+    auto owner_of = [&](const ggml_moe_cache_tensor_desc & d) -> moe_cache_device * {
+        if (!multi) {
+            return &device;
+        }
+        int layer = -1;
+        if (!d.name || !moe_cache_layer_number(d.name, layer)) {
+            return nullptr;
+        }
+        const auto found = session->layer_owners.find(layer);
+        if (found == session->layer_owners.end()) {
+            return nullptr;
+        }
+        for (const auto & candidate : session->devices) {
+            if (candidate->physical == found->second) {
+                return candidate.get();
+            }
+        }
+        return nullptr;
+    };
+    auto device_index = [&](const moe_cache_device * d) -> size_t {
+        for (size_t i = 0; i < session->devices.size(); ++i) {
+            if (session->devices[i].get() == d) {
+                return i;
+            }
+        }
         return 0;
     };
     try {
@@ -13853,17 +15225,23 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
         moe_cache_mapping_index mappings(session->mapped_ranges);
         std::vector<moe_cache_mapped_range> pending_ranges;
         const char * stats_env = getenv("GGML_MOE_CACHE_DEVICE_STATS");
-        const bool route_stats = stats_env && strcmp(stats_env, "1") == 0;
-        const bool resident_mask = moe_cache_table_mask_enabled();
+        const bool route_stats = !multi && stats_env && strcmp(stats_env, "1") == 0;
+        const bool resident_mask = !multi && moe_cache_table_mask_enabled();
         const bool mask_only = resident_mask && !route_stats;
-        size_t table_bytes = route_stats ? 3 * sizeof(unsigned long long) : 0, hot_bytes = 0;
-        size_t count_entries = 0, arena_bytes = 0;
+        const size_t n_devices = session->devices.size();
+        std::vector<size_t> table_bytes(n_devices, route_stats ? 3 * sizeof(unsigned long long) : 0);
+        std::vector<size_t> arena_bytes(n_devices, 0);
+        size_t hot_bytes = 0, count_entries = 0;
         size_t bank_zero_bytes = 0, bank_entries = 0;
         for (int i = 0; i < n_tensors; ++i) {
             const auto & d = tensors[i];
             if (d.data && ggml_moe_bank_lookup(d.data) && d.n_in > 0 && d.n_out > 0) {
                 bank_zero_bytes = std::max(bank_zero_bytes, ggml_row_size((ggml_type)d.type, d.n_in) * (size_t)d.n_out);
             }
+        }
+        if (multi && bank_zero_bytes) {
+            MOE_CACHE_LOG("[moe-cache] device tables skipped: bank experts need one device\n");
+            return fail();
         }
         ggml_cuda_set_device(device.logical);
         const void * bank_zero = bank_zero_bytes ? moe_bank_zero_block(device.logical, bank_zero_bytes) : nullptr;
@@ -13894,11 +15272,19 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
                     session->device_tables.count(d.data)) {
                 return fail();
             }
+            moe_cache_device * owner = owner_of(d);
+            if (!owner) {
+                MOE_CACHE_LOG("[moe-cache] device tables skipped: no device runs the layer of %s\n", d.name ? d.name : "?");
+                return fail();
+            }
+            const size_t owner_index = device_index(owner);
+            ggml_cuda_set_device(owner->logical);
             moe_cache_device_table table;
+            table.owner = owner;
             table.desc = d;
             table.desc.expert_size = expert_bytes;
             table.host_stride = d.expert_size;
-            table.permanent_sources = moe_resident_tensor(d.data, device.logical);
+            table.permanent_sources = moe_resident_tensor(d.data, owner->logical);
             // A bank tensor can span pinned cold ranges and unregistered holes.
             const bool bank_sources = ggml_moe_bank_lookup(d.data) != nullptr;
             // fork: session-owned registrations must pass through retained_needed before pruning.
@@ -13908,6 +15294,7 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
             (void)cudaGetLastError();
             table.addresses.resize(d.n_expert);
             table.permanent.assign(d.n_expert, 0);
+            table.resident.assign(d.n_expert, 0);
             table.bank.assign(d.n_expert, 0);
             table.fallback.resize(d.n_expert);
             table.copy_source.resize(d.n_expert);
@@ -13915,7 +15302,7 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
             count_entries += d.n_expert;
             for (int32_t e = 0; e < d.n_expert; ++e) {
                 const void * permanent = moe_resident_lookup_device((const char *)d.data + (size_t)e * d.expert_size,
-                        expert_bytes, device.logical);
+                        expert_bytes, owner->logical);
                 const void * address = permanent;
                 if (permanent) { hot_bytes += expert_bytes; table.permanent[e] = 1; }
                 if (!permanent && bank_zero && moe_bank_has(d.data, e)) {
@@ -13925,7 +15312,7 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
                     ++table.n_bank;
                     ++bank_entries;
                 }
-                for (const auto & pool : device.pools) {
+                for (const auto & pool : owner->pools) {
                     if (permanent) { break; }
                     if (pool->expert_size != expert_bytes || pool->wtype != d.type) {
                         continue;
@@ -13965,29 +15352,33 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
                             (begin + expert_bytes + page - 1) & ~(page - 1), nullptr, nullptr, false});
                 }
                 table.addresses[e] = address;
+                table.resident[e] = address != nullptr;
             }
-            table_bytes += (size_t) d.n_expert * (sizeof(void *) * (session->prefetch_enabled ? 2 : 1) + sizeof(unsigned long long) + (resident_mask ? sizeof(uint8_t) : 0));
-            if (!moe_cache_table_bytes_add(arena_bytes, (size_t)d.n_expert * sizeof(void *)) ||
-                    (session->prefetch_enabled && !moe_cache_table_bytes_add(arena_bytes, (size_t)d.n_expert * sizeof(void *))) ||
-                    (resident_mask && !moe_cache_table_bytes_add(arena_bytes, (size_t)d.n_expert)) ||
+            table_bytes[owner_index] += (size_t) d.n_expert * (sizeof(void *) * (session->prefetch_enabled ? 2 : 1) + sizeof(unsigned long long) + (resident_mask ? sizeof(uint8_t) : 0));
+            if (!moe_cache_table_bytes_add(arena_bytes[owner_index], (size_t)d.n_expert * sizeof(void *)) ||
+                    (session->prefetch_enabled && !moe_cache_table_bytes_add(arena_bytes[owner_index], (size_t)d.n_expert * sizeof(void *))) ||
+                    (resident_mask && !moe_cache_table_bytes_add(arena_bytes[owner_index], (size_t)d.n_expert)) ||
                     (moe_onepath() && table.n_bank > 0 &&
-                        (!moe_cache_table_bytes_add(arena_bytes, (size_t)d.n_expert * sizeof(void *)) ||
-                         !moe_cache_table_bytes_add(arena_bytes, (size_t)d.n_expert)))) {
+                        (!moe_cache_table_bytes_add(arena_bytes[owner_index], (size_t)d.n_expert * sizeof(void *)) ||
+                         !moe_cache_table_bytes_add(arena_bytes[owner_index], (size_t)d.n_expert)))) {
                 return fail();
             }
             auto & stored = session->device_tables.emplace(d.data, std::move(table)).first->second;
             stored.name = d.name ? d.name : "";
             stored.desc.name = d.name ? stored.name.c_str() : nullptr;
         }
-        if (!moe_cache_table_bytes_add(arena_bytes, count_entries * sizeof(unsigned long long)) ||
-                (route_stats && !moe_cache_table_bytes_add(arena_bytes, 3 * sizeof(unsigned long long)))) {
+        if (!multi && (!moe_cache_table_bytes_add(arena_bytes[0], count_entries * sizeof(unsigned long long)) ||
+                (route_stats && !moe_cache_table_bytes_add(arena_bytes[0], 3 * sizeof(unsigned long long))))) {
             return fail();
         }
         // Retire ranges no current miss needs before adding new exact copies.
         // Old kernels and tables were drained by the idle rerank; no published
         // address can observe this pruning. Unchanged cold sets copy nothing.
         size_t kept = 0, pruned_bytes = 0;
-        if (retained_ranges) { CUDA_CHECK(cudaDeviceSynchronize()); }
+        for (size_t i = retained_ranges ? n_devices : 0; i-- > 0;) {
+            ggml_cuda_set_device(session->devices[i]->logical);
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
         for (size_t i = 0; i < retained_ranges; ++i) {
             auto & range = session->mapped_ranges[i];
             if (!retained_needed[i]) {
@@ -14006,6 +15397,26 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
         mappings.reset();
         MOE_CACHE_LOG("[moe-cache] source mappings prune: released_bytes=%zu retained_ranges=%zu policy=current-nonresident-experts-only\n",
                 pruned_bytes, retained_ranges);
+        // A new range that shares a page with a retained registered range cannot be registered beside it: the
+        // registry rejects the overlap. Give such a retained range back and register it again as part of the new
+        // one. Nothing reads the old aliases here, the tables are being rebuilt.
+        for (size_t i = 0; i < retained_ranges;) {
+            const moe_cache_mapped_range old = session->mapped_ranges[i];
+            bool overlap = false;
+            for (size_t k = 0; k < pending_ranges.size() && !overlap; ++k) {
+                overlap = pending_ranges[k].begin < old.end && old.begin < pending_ranges[k].end;
+            }
+            if (!old.registered || !overlap) {
+                ++i;
+                continue;
+            }
+            ggml_cuda_host_unregister((void *) old.begin);
+            retained_registered -= old.end - old.begin;
+            pending_ranges.push_back({old.begin, old.end, nullptr, nullptr, false});
+            session->mapped_ranges.erase(session->mapped_ranges.begin() + i);
+            --retained_ranges;
+        }
+        mappings.reset();
         auto & ranges = pending_ranges;
         std::sort(ranges.begin(), ranges.end(), [](const moe_cache_mapped_range & a, const moe_cache_mapped_range & b) {
             return a.begin < b.begin;
@@ -14067,40 +15478,50 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
             }
             return fail();
         }
-        ggml_cuda_set_device(device.logical);
-        size_t free_bytes = 0, total_bytes = 0;
         // Tables are mandatory generation workspace, not optional expert
         // slots. They may spend a bounded part of the configured generation
         // reserve. Keep at least 1 GiB physically free on the home card so
         // its driver allocations also fit below the 23,552 MiB card limit.
         const size_t table_workspace_cap = 64u << 20;
         const size_t physical_free_floor = moe_cache_physical_free_floor();
-        moe_cache_memory_view table_memory;
-        const cudaError_t table_query = ggml_cuda_mem_get_info_capped(&free_bytes, &total_bytes);
-        const bool budget_query = table_query == cudaSuccess && moe_cache_memory_query(device, table_memory);
-        const char * table_failure = table_query != cudaSuccess ? "cuda-memory-query" :
-                !budget_query ? "budget-query" : table_bytes > table_workspace_cap ? "table-cap" :
-                arena_bytes > device.table_arena_cap ? "arena-not-materialized" :
-                free_bytes < physical_free_floor ? "physical-free-floor" : nullptr;
-        MOE_CACHE_LOG("[moe-cache] CUDA%d device table workspace bytes: requested=%zu arena_required=%zu arena_allocated=%zu cap=%zu free=%zu total=%zu reserve=%zu other_outstanding=%zu physical_free_floor=%zu failure=%s policy=materialized-before-expert-pools\n",
-                device.physical, table_bytes, arena_bytes, device.table_arena_cap, table_workspace_cap,
-                free_bytes, total_bytes, table_memory.reserve, table_memory.other_outstanding,
-                physical_free_floor, table_failure ? table_failure : "none");
-        if (table_failure) {
-            return fail();
+        for (size_t i = n_devices; i-- > 0;) {
+            auto & table_device = *session->devices[i];
+            ggml_cuda_set_device(table_device.logical);
+            size_t free_bytes = 0, total_bytes = 0;
+            moe_cache_memory_view table_memory;
+            const cudaError_t table_query = ggml_cuda_mem_get_info_capped(&free_bytes, &total_bytes);
+            const bool budget_query = table_query == cudaSuccess && moe_cache_memory_query(table_device, table_memory);
+            const char * table_failure = table_query != cudaSuccess ? "cuda-memory-query" :
+                    !budget_query ? "budget-query" : table_bytes[i] > table_workspace_cap ? "table-cap" :
+                    arena_bytes[i] > table_device.table_arena_cap ? "arena-not-materialized" :
+                    free_bytes < physical_free_floor ? "physical-free-floor" : nullptr;
+            MOE_CACHE_LOG("[moe-cache] CUDA%d device table workspace bytes: requested=%zu arena_required=%zu arena_allocated=%zu cap=%zu free=%zu total=%zu reserve=%zu other_outstanding=%zu physical_free_floor=%zu failure=%s policy=materialized-before-expert-pools\n",
+                    table_device.physical, table_bytes[i], arena_bytes[i], table_device.table_arena_cap, table_workspace_cap,
+                    free_bytes, total_bytes, table_memory.reserve, table_memory.other_outstanding,
+                    physical_free_floor, table_failure ? table_failure : "none");
+            if (table_failure) {
+                return fail();
+            }
         }
-        size_t arena_used = 0;
-        auto table_take = [&](size_t bytes) -> void * {
+        std::vector<size_t> arena_used(n_devices, 0);
+        auto table_take = [&](size_t index, size_t bytes) -> void * {
+            auto & table_device = *session->devices[index];
             const size_t padded = (bytes + 255) & ~(size_t)255;
-            if (arena_used > device.table_arena_cap || padded > device.table_arena_cap - arena_used) {
+            if (arena_used[index] > table_device.table_arena_cap || padded > table_device.table_arena_cap - arena_used[index]) {
                 return nullptr;
             }
-            void * pointer = device.table_arena + arena_used;
-            arena_used += padded;
+            void * pointer = table_device.table_arena + arena_used[index];
+            arena_used[index] += padded;
             return pointer;
         };
         MOE_CACHE_LOG("[moe-cache] source mappings reuse: retained_ranges=%zu retained_copied_bytes=%zu retained_registered_bytes=%zu new_ranges=%zu newly_uncovered_bytes=%zu\n",
                 retained_ranges, retained_staging, retained_registered, ranges.size(), pin_bytes);
+        if (retained_staging > SIZE_MAX - retained_registered ||
+                !moe_cache_mmap_admit(*session, retained_staging + retained_registered, pin_bytes, ranges.size())) {
+            MOE_CACHE_LOG("[moe-cache] mmap recycle rebuild refused before registration: saved pin or metadata budget\n");
+            ++session->recycle_decline_cap;
+            return fail();
+        }
         session->mapped_ranges.insert(session->mapped_ranges.end(), ranges.begin(), ranges.end());
         int readonly_supported = 0;
         if (cudaDeviceGetAttribute(&readonly_supported, cudaDevAttrHostRegisterReadOnlySupported,
@@ -14132,6 +15553,7 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
                 const uintptr_t bank_begin = (uintptr_t)d.data;
                 const size_t bank_bytes = entry.second.host_stride * (size_t)(d.n_expert - 1) + d.expert_size;
                 if (range.begin >= bank_begin && range.end - bank_begin <= bank_bytes) {
+                    ggml_cuda_set_device(entry.second.owner->logical);
                     contained = true;
                     break;
                 }
@@ -14210,19 +15632,21 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
                 registration_calls, registration_ms, staging_calls, staging_alloc_ms, source_copy_ms);
         mappings.reset();
         session->device_previous_counts.assign(count_entries, 0);
-        session->device_expert_counts = (unsigned long long *)table_take(count_entries * sizeof(unsigned long long));
-        if (!session->device_expert_counts ||
-                cudaMemset(session->device_expert_counts, 0, count_entries * sizeof(unsigned long long)) != cudaSuccess) {
+        ggml_cuda_set_device(device.logical);
+        session->device_expert_counts = multi ? nullptr :
+                (unsigned long long *)table_take(0, count_entries * sizeof(unsigned long long));
+        if (!multi && (!session->device_expert_counts ||
+                cudaMemset(session->device_expert_counts, 0, count_entries * sizeof(unsigned long long)) != cudaSuccess)) {
             return fail();
         }
         if (route_stats) {
-            session->device_route_counts = (unsigned long long *)table_take(3 * sizeof(unsigned long long));
+            session->device_route_counts = (unsigned long long *)table_take(0, 3 * sizeof(unsigned long long));
             if (!session->device_route_counts ||
                     cudaMemset(session->device_route_counts, 0, 3 * sizeof(unsigned long long)) != cudaSuccess) {
                 return fail();
             }
         }
-        if (moe_missjoin_mode() && !g_missjoin_counts) {
+        if (!multi && moe_missjoin_mode() && !g_missjoin_counts) {
             if (!mask_only && (cudaMalloc((void **) &g_missjoin_counts, moe_missjoin_count_entries * sizeof(unsigned long long)) != cudaSuccess ||
                     cudaMemset(g_missjoin_counts, 0, moe_missjoin_count_entries * sizeof(unsigned long long)) != cudaSuccess)) {
                 g_missjoin_counts = nullptr;
@@ -14239,12 +15663,14 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
         }
         for (auto & entry : session->device_tables) {
             auto & table = entry.second;
+            const size_t table_index = device_index(table.owner);
+            ggml_cuda_set_device(table.owner->logical);
             if (resident_mask) {
                 std::vector<uint8_t> hot(table.addresses.size());
                 for (size_t e = 0; e < hot.size(); ++e) {
                     hot[e] = table.addresses[e] != nullptr;
                 }
-                table.hot = (uint8_t *)table_take(hot.size());
+                table.hot = (uint8_t *)table_take(table_index, hot.size());
                 if (!table.hot || cudaMemcpy(table.hot, hot.data(), hot.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
                     return fail();
                 }
@@ -14274,12 +15700,12 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
             }
             const size_t bytes = table.addresses.size() * sizeof(void *);
             if (session->prefetch_enabled) {
-                table.staging_device = (const void **) table_take(bytes);
+                table.staging_device = (const void **) table_take(table_index, bytes);
                 if (!table.staging_device || cudaMemcpy(table.staging_device, table.addresses.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                     return fail();
                 }
             }
-            table.device = (const void **)table_take(bytes);
+            table.device = (const void **)table_take(table_index, bytes);
             if (!table.device || cudaMemcpy(table.device, table.addresses.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                 return fail();
             }
@@ -14299,8 +15725,8 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
                         flag[e] = 1;
                     }
                 }
-                table.ai_bank = (const void **) table_take(bytes);
-                table.ai_bank_flag = (uint8_t *) table_take(flag.size());
+                table.ai_bank = (const void **) table_take(table_index, bytes);
+                table.ai_bank_flag = (uint8_t *) table_take(table_index, flag.size());
                 if (!table.ai_bank || !table.ai_bank_flag ||
                         cudaMemcpy(table.ai_bank, ai.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
                         cudaMemcpy(table.ai_bank_flag, flag.data(), flag.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -14320,10 +15746,12 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
         MOE_CACHE_LOG("[moe-cache] host staging bytes: copied=%zu registered=%zu chunk_cap=%zu peak_service_current=%llu available=%zu\n",
                 staging_bytes, registered_bytes, staging_chunk_cap,
                 (unsigned long long) peak_service_current, moe_cache_mem_available());
-        moe_missjoin_overlap_prepare(*session);
-        moe_missjoin_retained_prepare(*session);
-        moe_pf_prepare(*session);
-        moe_table_prefetch_prepare(*session);
+        if (!multi) {
+            moe_missjoin_overlap_prepare(*session);
+            moe_missjoin_retained_prepare(*session);
+            moe_pf_prepare(*session);
+            moe_table_prefetch_prepare(*session);
+        }
         session->mapped_sources.clear();
         for (int i = 0; i < n_tensors; ++i) { session->mapped_sources.emplace(tensors[i].data, tensors[i]); }
         if (!session->device_profile_path.empty() && session->device_profile_tensors.size() == (size_t) n_tensors) {
@@ -14341,17 +15769,25 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
                 }
             }
         }
-        if (moe_cache_whole_only() && !moe_cache_swap_groups(*session, true)) {
+        if (!multi && moe_cache_whole_only() && !moe_cache_swap_groups(*session, true)) {
             MOE_CACHE_LOG("[moe-cache] whole-only device tables refused: resident bundles are incomplete\n");
             return fail();
         }
         session->device_capture_generation = g_moe_cache_capture_generation.fetch_add(1, std::memory_order_relaxed);
         GGML_ASSERT(session->device_capture_generation != 0);
-        if (getenv("GGML_MOE_SKIP_TRACE")) {
+        if (!multi && getenv("GGML_MOE_SKIP_TRACE")) {
             CUDA_CHECK(cudaMalloc(&session->mass_trace, 16384 * sizeof(moe_mass_record)));
             CUDA_CHECK(cudaMalloc((void **) &session->mass_trace_counts, 2 * sizeof(unsigned)));
             CUDA_CHECK(cudaMemset(session->mass_trace_counts, 0, 2 * sizeof(unsigned)));
         }
+        session->swap_mmap_recycle = false;
+        if (session->swap_enabled && session->swap_whole &&
+                moe_cache_env_i64("GGML_MOE_CACHE_MMAP_RECYCLE", 0, 1, adaptation_value) && adaptation_value) {
+            session->recycle_trace = moe_cache_env_i64("GGML_MOE_CACHE_MMAP_TRACE", 0, 1, adaptation_value) && adaptation_value;
+            if (session->prefetch_enabled || moe_pf_requested(session) || g_pf.active.load(std::memory_order_acquire)) { ++session->recycle_decline_prefetch; }
+            else { session->swap_mmap_recycle = moe_cache_mmap_init(*session, registration_flags, page); }
+        }
+        session->prefetch_staging_ready = session->prefetch_enabled;
         session->device_ready.store(true, std::memory_order_release);
         if (moe_onepath()) {
             // fork AIPFIX ONEPATH: the graph takes the one path only while every banked table has its bank rows
@@ -14364,8 +15800,16 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
             MOE_CACHE_LOG("[moe-cache] one path %s: %zu of %zu banked tensors have bank rows\n",
                     banked > 0 && with_rows == banked ? "live" : "off (bank graph kept)", with_rows, banked);
         }
+        size_t table_bytes_total = 0;
+        for (size_t bytes : table_bytes) {
+            table_bytes_total += bytes;
+        }
         MOE_CACHE_LOG("[moe-cache] device tables active: %zu tensors, %zu MiB mapped existing pages, %zu KiB device tables; stable slots with boundary adaptation; no per-layer host routing or result copies\n",
-                session->device_tables.size(), (pin_bytes + retained_staging + retained_registered) >> 20, table_bytes >> 10);
+                session->device_tables.size(), (pin_bytes + retained_staging + retained_registered) >> 20, table_bytes_total >> 10);
+        if (multi) {
+            MOE_CACHE_LOG("[moe-cache] device tables follow the layer split over %zu devices, %zu MiB resident; swap, miss staging, CPU split and route counters are off\n",
+                    n_devices, hot_bytes >> 20);
+        }
         return 1;
     } catch (const std::exception & e) {
         MOE_CACHE_LOG("[moe-cache] device preparation failed: %s\n", e.what());
@@ -14379,10 +15823,24 @@ static int moe_cache_device_prepare(void * opaque, const ggml_moe_cache_tensor_d
 #endif
 }
 
+static void moe_cache_set_decode_window(void * opaque, bool decode) {
+    if (auto * session = (moe_cache_session *) opaque) {
+        session->swap_window_decode.store(decode, std::memory_order_relaxed);
+    }
+}
+
 static void moe_cache_set_skip_tail(void * opaque, int rank, bool mass) {
     auto * session = (moe_cache_session *) opaque;
     if (!session || rank < 0 || rank > 9) {
         return;
+    }
+    if (session->devices.size() > 1 && (rank > 0 || mass)) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            MOE_CACHE_LOG("[moe-cache] expert skipping is off: it needs one device\n");
+        }
+        rank = 0;
+        mass = false;
     }
     const char * policy = getenv("GGML_MOE_SKIP_POLICY");
     int mode = !policy || strcmp(policy, "rank") == 0 ? 0 : strcmp(policy, "threshold") == 0 ? 1 : strcmp(policy, "cumulative") == 0 ? 2 : -1;
@@ -14447,6 +15905,22 @@ static void moe_cache_set_skip_tail(void * opaque, int rank, bool mass) {
     }
 }
 
+static void moe_cache_set_layer_device(void * opaque, int layer, void * backend) {
+    auto * session = (moe_cache_session *) opaque;
+    if (!session || layer < 0 || !backend || !ggml_backend_is_cuda((ggml_backend_t) backend)) {
+        return;
+    }
+    const int logical = ((ggml_backend_cuda_context *) ((ggml_backend_t) backend)->context)->device;
+    std::lock_guard<std::mutex> lock(session->mu);
+    for (const auto & device : session->devices) {
+        if (device->logical == logical) {
+            session->layer_owners[layer] = device->physical;
+            session->layer_devices[layer] = device->physical;
+            return;
+        }
+    }
+}
+
 static void moe_cache_register(const void * owner) {
     g_moe_cache_owner = owner;
     ggml_moe_cache_api api = {};
@@ -14486,6 +15960,9 @@ static void moe_cache_register(const void * owner) {
     api.prompt_resume = moe_cache_prompt_resume;
     api.resident = moe_cache_resident;
     api.set_skip_tail = moe_cache_set_skip_tail;
+    api.set_decode_window = moe_cache_set_decode_window;
+    api.set_layer_device = moe_cache_set_layer_device;
+    api.device_copy = moe_cache_device_copy;
     ggml_moe_cache_register(&api);
 }
 

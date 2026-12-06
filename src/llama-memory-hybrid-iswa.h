@@ -97,6 +97,8 @@ private:
 
     const std::unique_ptr<llama_kv_cache_iswa> mem_attn;
     const std::unique_ptr<llama_memory_recurrent> mem_recr;
+
+    const bool ragged_arch; // LLAMA_VERIFY_RAGGED: the arch's graph takes ragged ubatches
 };
 
 class llama_memory_hybrid_iswa_context : public llama_memory_context_i {
@@ -127,6 +129,8 @@ public:
 
     bool next()  override;
     bool apply() override;
+
+    bool update_needs_reserve() const override;
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;

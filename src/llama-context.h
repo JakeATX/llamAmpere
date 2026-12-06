@@ -31,6 +31,7 @@ class llama_ple_prefetch;
 struct llama_ple_hinter;
 struct llama_moe_output;
 class llama_kv_cache;
+class llama_vram_ledger;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -73,6 +74,14 @@ struct llama_context {
     void detach_compute_borrower();
 
     void synchronize();
+    // [EXACTHEAD] reader sync (llama_get_logits_ith, llama_get_sampler_output_ith, llama_get_sampled_*_ith): the GPU
+    // and host work as synchronize(), but async d1 rows (LLAMA_D1_FUSED=1) are not drained here: the per-row wait is
+    // d1->on_read_row(). Writers and full-buffer readers keep synchronize(). Same as synchronize() when no rows are async.
+    void synchronize_read();
+    void synchronize_impl(bool drain_d1);
+
+    // [#250] PARSAMPLE: set by llama_synchronize_hold after a full synchronize; synchronize() is a no-op while it is set
+    std::atomic<bool> sync_held{false};
     ggml_backend_t sj_kvarn_backend(ggml_backend_buffer_t buffer) const;
     bool maintain_sj_kvarn();
     bool b1_seal_sj_kvarn(int32_t il0, int32_t il1); // [B1] seal the current ubatch's groups in layers [il0, il1) only
@@ -83,9 +92,11 @@ struct llama_context {
     LLAMA_API const llama_cparams & get_cparams() const;
 
     LLAMA_API ggml_backend_sched_t get_sched() const;
+    LLAMA_API size_t moe_cache_allocated_bytes() const;
+    ggml_backend_sched_t get_tree_commit_sched(size_t min_nodes);
     int b1_status() const {
         if (!b1_tried) { return -1; }
-        if (!b1 || moe_cache) { return 0; }
+        if (!b1 || moe_cache_allocated_bytes() > 0) { return 0; }
         for (bool extract : cparams.embeddings_layer_inp) {
             if (extract) { return 0; }
         }
@@ -99,6 +110,10 @@ struct llama_context {
     uint32_t n_ubatch()  const;
     uint32_t n_seq_max() const;
     bool is_gdn_replay() const;
+    // [FOLDAHEAD] see llama_gdn_fold_ahead / llama_gdn_fold_wait
+    int32_t gdn_fold_ahead(const llama_seq_id * seqs, int32_t n_seqs);
+    void    gdn_fold_wait();
+    void    gdn_fold_log_counts() const;
 
     uint32_t n_threads()       const;
     uint32_t n_threads_batch() const;
@@ -117,12 +132,13 @@ struct llama_context {
     enum ggml_type get_kv_type_v() const;
 
     // return true if the memory was updated
-    bool memory_update(bool optimize);
+    bool memory_update(bool optimize, bool * success = nullptr);
 
     enum llama_pooling_type pooling_type() const;
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    void    apply_loopcd_ith(int32_t i, bool is_thinking);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -138,6 +154,12 @@ struct llama_context {
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
     int32_t       get_layer_inp_dev_rows() const { return layer_inp_dev ? (int32_t) layer_inp_dev->ne[1] : 0; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
+    ggml_backend_dev_t get_h_nextn_dev_dev() const { return h_nextn_dev_dev; }
+    int64_t       get_h_nextn_dev_rows() const { return h_nextn_dev ? h_nextn_dev->ne[1] : 0; }
+    int64_t       get_h_nextn_dev_batch_cap() const {
+        return h_nextn_dev_batch_cap > 0 ? std::min<int64_t>(cparams.n_batch, h_nextn_dev_batch_cap) : (int64_t) cparams.n_batch;
+    }
+    bool          get_h_nextn_dev_last_valid() const { return h_nextn_dev != nullptr && h_nextn_dev_last_written; }
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -167,6 +189,7 @@ struct llama_context {
     void set_decode_phase_async(enum llama_decode_phase phase);
     bool prompt_warm_join();
     bool prompt_warm_running() const { return pp_warm_thread.joinable(); }
+    LLAMA_API size_t moe_cache_bytes() const;
     void set_next_decode_phase(enum llama_decode_phase phase);
     // fork PPLAN: one-shot count of the prompt rows that follow the next decode() in later calls (llama_set_next_prompt_rows)
     void set_next_prompt_rows(int32_t n_rows_after);
@@ -183,8 +206,10 @@ struct llama_context {
 
     // h_nextn device buffer, see llama_set_embeddings_nextn_dev()
     bool set_embeddings_nextn_dev(bool value);
+    bool set_embeddings_nextn_dev_cap(int64_t max_batch_rows);
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
+    bool copy_h_nextn_dev(int64_t dst_row, int64_t src_row, int64_t n_rows);
 
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
@@ -238,6 +263,21 @@ struct llama_context {
     bool mtp_handoff_row(float * dst, int32_t row) const;
     void mtp_handoff_release();
     void set_ubatch_rows_callback(void (*cb)(void * user, int32_t first, int32_t count), void * user);
+    // fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: in-graph Qwen4exp MTP prompt K/V pass
+    bool mtp_ingraph_can_use(const llama_context & draft) const;
+    bool mtp_ingraph_begin(llama_context & draft, llama_seq_id seq_id, llama_pos pos0, int64_t keep_from,
+            const float * carry_host, const llama_pos * ckpt_spots, int32_t n_ckpt_spots);
+    void mtp_ingraph_end(bool ok, float * carry_out, int32_t * n_skipped_out, int32_t * n_kept_out);
+    bool mtp_ingraph_ckpt_carry(int32_t idx, float * carry_out) const;
+    bool mtp_ingraph_ubatch_prepare(const llama_ubatch & ubatch, int32_t n_out, bool & applied, llama_pos & pos0);
+    void mtp_ingraph_ubatch_commit(const llama_ubatch & ubatch);
+    void mtp_ingraph_ubatch_rollback(bool applied, llama_pos pos0);
+    // VERIFY-PRESTAGE (llama-verify-prestage.cpp): one-shot hook of the next verify ubatch, run between set_inputs and submit
+    bool set_verify_prestage(bool (*cb)(void * user, llama_seq_id seq_id, llama_pos pos0, int32_t n_tokens, llama_token * tokens), void * user);
+    void verify_prestage_run(llm_graph_result * res, const llama_ubatch & ubatch);
+    bool (*verify_prestage_cb)(void * user, llama_seq_id seq_id, llama_pos pos0, int32_t n_tokens, llama_token * tokens) = nullptr;
+    void * verify_prestage_cb_user = nullptr;
+    uint64_t n_verify_prestage = 0; // ubatches whose ids the hook replaced
     int mtp_handoff_decode(llama_context & target, llama_batch batch, int32_t first, const float * carry);
     void (*ubatch_rows_cb)(void * user, int32_t first, int32_t count) = nullptr;
     // checked before every ubatch of a decode but the first (ordinary path only); true = stop the decode as aborted
@@ -246,13 +286,16 @@ struct llama_context {
     void * ubatch_rows_cb_user = nullptr;
     bool mtp_device_feedback_init();
     int mtp_device_feedback_decode(llama_batch batch, bool use_previous);
+    int mtp_device_feedback_decode_ext(const llama_batch_ext & batch);
+    void mtp_device_feedback_set_src_row(int32_t src_row);
     void mtp_device_feedback_capture(ggml_tensor * hidden, const llama_ubatch & ubatch);
-    void mtp_device_feedback_input(llm_graph_input_embd_h & input);
+    void mtp_device_feedback_input(llm_graph_input_embd_h & input, const llama_ubatch & ubatch);
     bool mtp_pipe_init();
     int  mtp_pipe_decode(llama_batch batch, bool use_previous, bool defer);
     bool mtp_pipe_supply(llama_token token);
     // [RTPORT] early PLE page reads, see llama_ple_hint()
     void ple_hint_add(const llama_token * window, int32_t n_window);
+    bool ple_hint_needed() const;
     void mtp_pipe_cancel();
     bool mtp_pipe_step_ok();
     bool mtp_pipe_stats(uint64_t * n_steps, uint64_t * n_deferred, uint64_t * n_cancel) const;
@@ -268,6 +311,7 @@ struct llama_context {
     bool    split_overlap_set_window(int32_t n_rows);
     bool    split_overlap_wait_row(int32_t i); // true = row i is ready and synchronize() was not needed
     void    split_overlap_record_window(bool ok, int64_t n_rows_end);
+    int32_t dspine_pipe_mode() const;
 
     //
     // state save/load
@@ -320,6 +364,7 @@ struct llama_context {
 
     llama_perf_context_data perf_get_data() const;
     void perf_reset();
+    void perf_print_gdn_state_dst(const char * fn) const;
 
     llama_memory_breakdown memory_breakdown() const;
 
@@ -408,13 +453,21 @@ public:
 
     // parse a `llama-mtp-vocab-v1` map and upload it to the head's device (throws on error)
     // the last `n_hot` entries become adaptive slots, see llama_draft_vocab_observe/refresh
-    void init_draft_vocab(const char * path, int32_t n_hot);
+    // dry_bytes != nullptr: size the id map + compact head only (no_alloc fit pass of a single-card MTP drafter), no allocation
+    void init_draft_vocab(const char * path, int32_t n_hot, size_t * dry_bytes = nullptr);
 
     // adaptive draft-vocabulary tail (request granularity, must not race with a graph)
     void    draft_vocab_observe(const llama_token * toks, size_t n);
+    int32_t draft_vocab_observe_live(const llama_token * toks, size_t n);
     int32_t draft_vocab_refresh();
     int32_t draft_vocab_reset();
     int32_t draft_vocab_apply(const std::vector<llama_mtp_hot_vocab::replacement> & reps);
+    // [VOCABDEF #134] share of `toks` in the shortlist as it is now (static part + hot slots), -1 without a shortlist
+    float   draft_vocab_coverage(const llama_token * toks, size_t n);
+    // [VOCABDEF #134] bypass: the draft graphs score the full head until it is cleared; the map, its hot tail and
+    // the compact head stay loaded. Returns true when the state changed (the allocated draft graphs are dropped).
+    bool    draft_vocab_set_bypass(bool bypass);
+    bool    draft_vocab_bypassed()     const { return draft_vocab.bypass; }
     int32_t draft_vocab_n_hot()        const { return draft_vocab.n_hot; }
     size_t  draft_vocab_n_candidates() const { return draft_vocab.hot.cands.size(); }
 
@@ -539,12 +592,25 @@ private:
 
     llama_memory_ptr memory;
 
+public:
+    // TREELITE-b (llama_spec_leaf_set / llama_spec_leaf_end, llama-spec-leaf.cpp): while spec_leaf_skip > 0, a
+    // one-sequence ubatch whose last row sits at spec_leaf_pos runs as a leaf ubatch; spec_leaf_hits counts them
+    int32_t   spec_leaf_skip = 0;
+    llama_pos spec_leaf_pos  = -1;
+    int32_t   spec_leaf_hits = 0;
+
+private:
     bool inkkv_dual_reserve_busy = false; // graph_reserve: INKKV v2 one- + several-sequence reserve in progress
     llama_moe_cache_ptr moe_cache;
     std::unique_ptr<llama_peer_experts> moe_peer; // [PEERX] GGML_PEER_EXPERTS second-card expert tier, or nullptr
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+
+    // opt-in LoopCD-Logits reference output buffer (empty when disabled)
+    std::vector<float>   logits_ref;
+    std::vector<uint8_t> logits_ref_applied;
+    void apply_loopcd_row(int64_t j, bool is_thinking);
 
     // [D1] exact rescore of the coarse head (LLAMA_D1_HEAD); nullptr when off for this context
     std::unique_ptr<llama_d1_ctx> d1;
@@ -593,13 +659,29 @@ private:
         ggml_tensor           * compact     = nullptr;
         const ggml_tensor     * compact_src = nullptr;
         bool                    compact_raw = false; // [DSPINE2] compact rows are raw copies of compact_src rows
+        bool                    compact_ai  = false; // [DRAFT-HOT-AI] compact rows refresh from local-slab AI+ compact_src
+        // fork (Q4ARCH-G4): no_alloc fit estimate for Q4 compact head outside draft_one_card_dev
+        size_t                     compact_est_bytes = 0;
+        ggml_backend_buffer_type_t compact_est_buft  = nullptr;
         std::vector<int32_t>    host;          // same ids, host copy
         int32_t                 n_hot = 0;     // trailing adaptive slots (0 = fully static map)
         llama_mtp_hot_vocab     hot;           // ranking policy for those slots
         mutable std::atomic<uint32_t> warned{0}; // full-head fallback reasons already logged (llm_graph_params)
+        // [VOCABDEF #134] membership table of `host` for draft_vocab_coverage, rebuilt after the hot slots change
+        std::vector<uint8_t>    listed;
+        bool                    listed_stale = true;
+        bool                    bypass = false; // graphs are built without the shortlist while set
     };
 
     draft_vocab_info draft_vocab;
+    // [TSPLITVOCAB] LLAMA_TSPLIT_DRAFT_VOCAB=1 under -sm tensor: the map is built after the backends exist (path kept
+    // here), and its head copy lives on this backend's card (the sampler card), or nullptr
+    std::string    draft_vocab_tsplit_path;
+    int32_t        draft_vocab_tsplit_hot     = 0;
+    ggml_backend_t draft_vocab_tsplit_backend = nullptr;
+
+    // [CPYNODE] per-context engagement state and build counts for LLAMA_GDN_STATE_DST
+    mutable llm_gdn_state_dst_stats gdn_state_dst_stats;
 
     // [#69] sampled MTP chain inputs: the packed sampling params, then one uniform per chain step
     std::vector<float> dspark_noise; // INKSPEC: fixed capacity, so the graph input pointer stays valid
@@ -634,6 +716,24 @@ private:
     // another context of the same model whose compute buffers this context shares (target <-> MTP);
     // the two never compute at the same time, each synchronizes the other before computing
     llama_context * compute_peer = nullptr;
+
+    // [Q4P_ROUND] device-side shared-compute peer ordering, clean-sync elision, and lazy chain h_nextn staging
+    ggml_backend_event_ptr ev_peer_compute;
+    ggml_backend_t         ev_peer_backend = nullptr;
+    bool                   ev_peer_compute_recorded = false;
+    bool                   ev_peer_h_nextn_only = false;
+    bool                   sched_sync_pending = true;
+    struct {
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor *           rows    = nullptr;
+        ggml_backend_t          backend = nullptr;
+        int64_t                 n_rows  = 0;
+        int64_t                 offset  = 0;
+        bool                    pending = false;
+    } mtp_chain_h;
+    ggml_backend_t single_cuda_backend() const;
+    void mtp_chain_h_materialize();
 
     // fork: Private MTP storage permits target/draft stream overlap without sharing scratch allocations.
     bool mtp_prefill_async = false;
@@ -671,11 +771,36 @@ private:
         ggml_backend_buffer_ptr buf;
         ggml_tensor * rows = nullptr;
         ggml_backend_t backend = nullptr;
+        bool (*upload_small)(ggml_backend_t, const void *, ggml_tensor *, size_t) = nullptr;
         llama_pos pos = -1;
         bool valid = false;
         bool active = false;
         bool use_previous = false;
+        bool capture_only = false;
+        int32_t src_row = -1;
+        int32_t next_src_row = -1;
     } mtp_feedback;
+    // fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: persistent 1-row device carry + per-call prompt pass state
+    struct {
+        ggml_context_ptr ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor * carry = nullptr;
+        ggml_backend_t backend = nullptr;
+        bool active = false;
+        llama_context * ctx_dft = nullptr;
+        llama_seq_id seq_id = -1;
+        int64_t keep_from = 0;
+        llm_mtp_ingraph_params::mode_t cur_mode = llm_mtp_ingraph_params::MODE_OFF;
+        bool cur_crop_carry_only = false;
+        llama_memory_context_ptr cur_mctx_dft;
+        bool wrote_dft = false;
+        bool dft_synced = false;
+        int32_t n_skipped = 0;
+        int32_t n_kept = 0;
+        std::vector<llama_pos> ckpt_spots;
+        std::vector<std::vector<float>> ckpt_carries;
+        std::vector<bool> ckpt_have;
+    } mtp_ingraph;
     // [RTPORT] LLAMA_MTP_PIPELINE: guess steps queued before their token is known (see llama_mtp_pipe_decode)
     struct {
         bool enabled = false;
@@ -688,8 +813,10 @@ private:
         uint32_t * status = nullptr;
         float    * rows   = nullptr;
         int64_t n_embd = 0;
+        const ggml_tensor * tok_embd_w = nullptr;
         ggml_backend_t backend = nullptr;
         ggml_backend_event_ptr ev[2];   // recorded after each step's output copies
+        bool need_slot_sync[2] = { false, false }; // slot was cancelled while async; sync ev before reusing
         bool (*row_wait)(ggml_backend_t, ggml_tensor *, const uint32_t *, uint32_t, const float *, uint32_t *, uint64_t) = nullptr;
         uint64_t n_steps = 0, n_deferred = 0, n_cancel = 0;
     } mtp_pipe;
@@ -703,6 +830,8 @@ private:
     uint32_t sched_reserve_tokens = 0;
     // true only when the default context entered the dynamic-ub dense boot-reserve ladder (!rotate).
     bool sched_reserve_ubfit = false;
+    // true while prompt_buffers_resize can retry a failed reserve with fewer rows
+    bool sched_reserve_retry = false;
     // The scheduler owns expert residency independently of its compute allocator.
     // Reuse it for graph-shape changes while its fixed capacity/configuration fits.
     size_t sched_node_capacity = 0;
@@ -719,6 +848,17 @@ private:
     std::unique_ptr<llama_ink_headloan> ink_headloan; // [HEADLOAN] (#247) LLAMA_INK_HEAD_LOAN=1
     struct ckpt_async_slot { ggml_backend_buffer_t buf = nullptr; ggml_backend_event_t ev = nullptr; uint8_t * dst = nullptr; size_t size = 0; bool pending = false; };
     std::array<ckpt_async_slot, 2> ckpt_async; // [CKPTASYNC] two in flight (the prompt-end pair)
+    // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1: the fold graph runs on its own backend instance (own lowest-priority
+    // stream, own allocator) on the GPU of the recurrent rows; ctx holds the graph's tensors until the fold is waited
+    struct gdn_fold_slot {
+        ggml_backend_t        backend = nullptr;
+        struct ggml_gallocr * galloc  = nullptr;
+        ggml_context        * ctx     = nullptr;
+        bool                  pending = false;
+        bool                  off     = false; // set once when the fold cannot run here (logged)
+        uint64_t              n_seq   = 0;     // folded seqs
+        uint64_t              n_round = 0;     // launched fold graphs
+    } gdn_fold;
     uint32_t ink_head_retry = 0; // [HEADLOAN] rate limit of the upload retry after a failed restore
     uint32_t ink_rung_changes = 0, ink_rung_hold = 0; // [RUNG] ceiling changes this prompt; checks a lowered ceiling holds
     double   ink_rung_hold_free = 0.0;                // [RUNG] free VRAM when the ceiling was lowered
@@ -738,6 +878,7 @@ private:
     // fork (CACHELOAN): after a streamed prompt, decode keeps a small reserve and the MoE cache takes the rest of the card
     bool     ink_loan       = false;  // LLAMA_INK_CACHE_LOAN=0 = off
     bool     ink_loan_grown = false;  // the cache holds the loan (sized from free VRAM at the small reserve)
+    bool     ink_loan_regrown = false; // fork (ING-S1c, LLAMA_MOE_KVTAIL_REGROW): the loan came back by a take-again from the floor
     uint32_t ink_loan_rows  = 32;     // reserve while grown (LLAMA_INK_DECODE_ROWS); short prompts run in chunks of it
     size_t   ink_loan_boot  = 0;      // cache bytes at boot
     double   ink_loan_chunk_ms  = 0;  // measured: one chunk of a short prompt at the small reserve
@@ -758,14 +899,60 @@ private:
     void     ink_swa_init();
     bool     ink_swa_set(bool small, const char * why);
     void     ink_swa_full(const char * why); // boot size, giving the loan back first if it holds the VRAM
+    // fork (UBLOAN, LLAMA_UBLOAN=1, off by default; llama-kv-ubloan.cpp): the SJ-KVaRN ring and the plain window cache
+    // are created for ubloan_dec ubatch rows (the decode size); a streamed prompt grows them in the lent MoE cache up to
+    // the rows it needs (at most -ub) and the switch back to decode returns them before CACHELOAN sizes the regrow
+    llama_kv_cache * ubloan_sj  = nullptr;
+    llama_kv_cache * ubloan_swa = nullptr; // plain window cache resized with it (SWA-GROW resize), or none
+    uint32_t ubloan_dec = 0, ubloan_cur = 0, ubloan_top = 0; // ubatch rows: boot/decode, now, -ub
+    uint32_t ubloan_ctx_cells = 0; // cells of the full-attention cache (the window cache never exceeds them)
+    bool     ubloan_off = false;   // created for it but the loan is not there: held at -ub
+    uint32_t ubloan_swa_cells(uint32_t rows) const;
+    void     ubloan_init();
+    bool     ubloan_set(uint32_t rows, const char * why);
+    bool     ubloan_fit(uint32_t rows, const char * why); // the KV holds ubatches of `rows` (grows if needed)
+    void     ubloan_release(const char * why);           // back to the decode size
+    bool     ubloan_full(const char * why);              // -ub size (the loan goes back first if it holds the VRAM)
+    size_t   ubloan_grow_bytes(uint32_t rows) const;     // KV bytes to hold `rows` ubatch rows beyond the current size
+    uint32_t ubloan_outputs_max() const;                 // output rows a reserve carries (n_seq_max in a streamed prompt)
+    bool     ubloan_out_full = false;                    // this call has more outputs: full output reserves
+    bool     ubloan_regrow = false;                      // a state read took the loan back: refill on the next call
+    void     ubloan_graphs_reset();                      // sync + CUDA graphs + reused graph results (K/V or cache moved)
     // fork (SURGE-cache, elastic KV, LLAMA_ELASTIC_KV=1; llama-kv-elastic.cpp): before a decode call, map the KV record
     // pages it may reach (shrinking the grown MoE cache if VRAM is short) and unmap the pages past it (lent to the cache
     // at its next refill). make_room frees `bytes` of VRAM by shrinking the cache, never below its boot size.
     llama_kv_cache * elastic_kv = nullptr;
+    // fork (ELASTICMEM): per-device VRAM ledger and unified give-back chain (llama-vram-ledger.{h,cpp})
+    std::unique_ptr<llama_vram_ledger> vram_ledger;
+    std::vector<uint64_t>              vram_peer_entries; // entries this peer registered on compute_peer->vram_ledger
+    uint64_t                           vram_test_calls = 0;
+    void     vram_ledger_init();
+    void     vram_ledger_attach_peer(llama_context * target);
+    void     vram_ledger_detach_peer();
     bool     elastic_kv_prepare(const llama_batch_ext & batch);
-    bool     elastic_kv_make_room(size_t bytes);
-    bool     elastic_kv_shrink_compute(size_t bytes);
+    bool     elastic_kv_make_room(ggml_backend_dev_t dev, size_t bytes);
+    bool     elastic_kv_make_room_prepare(ggml_backend_dev_t dev, size_t bytes); // capped below PRIO_COMPUTE_ROWS
+    bool     elastic_kv_make_room_loan(ggml_backend_dev_t dev, size_t bytes); // the loan / PLOAN / KVTAIL / compute-row give-backs
+    bool     elastic_kv_evict(size_t want_free, ggml_backend_dev_t dev = nullptr);      // ELASTICON: expert-cache pages below the boot size, down to none
+    bool     prompt_oom_cut(const char * where, uint32_t rows, int try_n, bool reset_results); // PROMPTOOM
+    size_t   prompt_oom_extra = 0; // PROMPTOOM: extra refill margin once a cut was needed
+    bool     elastic_kv_shrink_compute(size_t bytes, ggml_backend_dev_t dev = nullptr);
+    size_t   elastic_kv_give_back_kvtail(size_t bytes);
+    size_t   elastic_kv_give_back_cache_loan(size_t bytes, ggml_backend_dev_t dev);
     uint32_t elastic_boot_rows = 0; // compute reserve rows at boot (fitted with every KV page mapped)
+    // fork (WIN0LOAN, llama-context-dloan.cpp): the MTP draft context's window loan. The draft window cache boots at
+    // its floor (what the fit counted); dloan_tick() (run by the target before each of its decodes) grows its cells
+    // into free device memory above the keep line while the cells limit the window, and gives them back when the
+    // device runs short; dloan_give_back() is the call for a cache that needs the memory (elastic KV records).
+    llama_kv_cache * dloan_kv = nullptr;
+    int64_t  dloan_last_us = 0;
+    size_t   dloan_keep    = 0; // free device bytes the loan never takes
+    uint32_t dloan_step    = 0; // positions of look-ahead per sequence when growing
+    uint64_t dloan_grows = 0, dloan_shrinks = 0, dloan_ticks = 0;
+    void     dloan_init();
+    void     dloan_tick(bool allow_grow = true);
+    size_t   dloan_give_back(size_t bytes, const char * why);
+    bool     dloan_resize(uint32_t cells, const char * why);
     // fork (SURGE-cache, MCDET): LLAMA_MOE_CACHE_DET=1, the output of a request does not depend on what earlier
     // requests left in the MoE cache (fixed prompt crossover; see llama-moe-cache.cpp for the cache side)
     bool     moe_cache_det = false;
@@ -777,6 +964,8 @@ private:
     // the context needs it). Active only between a prompt reserve and the next reserve; LLAMA_UB_KV_LOAN=0 off.
     std::vector<ggml_backend_buffer_ptr> ub_loan_views;
     llama_kv_cache * ub_loan_cache = nullptr;
+    // fork (Q4ARCH-G4): optional draft KV cache co-borrowed during Qwen4 MTP mixed KV-tail loans
+    llama_kv_cache * ub_loan_peer_cache = nullptr;
     ggml_backend_t ub_loan_backend = nullptr;
     bool ub_loan_active = false;
     bool ub_path_logged = false;
@@ -787,9 +976,25 @@ private:
     uint32_t ub_bound_cells = 0, ub_bound_next = 0;
     uint32_t ub_memo_want = 0, ub_memo_rows = 0, ub_memo_bound = 0; // last exact fit that stepped down (want -> rows)
     int64_t ub_memo_us = 0;
-    bool ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, size_t bytes, ggml_cgraph * gf);
+    // fork (UBSTEP, LLAMA_UB_STEP_FINE=1): owned chunks topping up a loan the KV tails cannot hold alone (freed at
+    // ub_loan_end); owned_budget = 0 keeps the base loan. *why gets the decline reason (log only).
+    std::vector<ggml_backend_buffer_ptr> ub_loan_owned;
+    uint32_t ub_warn_first = 0, ub_warn_rows = 0; // last "-ub not honored" warning (one line per change)
+    bool ub_cap_logged = false;           // UBSTEP: "prompt ubatch capped" logged once per context
+    size_t ub_loan_log_key[4] = {0, 0, 0, 0}; // UBSTEP: last engaged-loan shape (WARN on change)
+    bool ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, size_t bytes, ggml_cgraph * gf,
+            size_t owned_budget = 0, const char ** why = nullptr);
+    bool ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, ggml_backend_t backend, ggml_backend_buffer_type_t buft,
+            size_t bytes, size_t largest, uint32_t guard, size_t owned_budget, const char ** why,
+            size_t max_chunks = 16, size_t slack = 0, llama_kv_cache * peer_cache = nullptr, bool q4_mix_fill = false);
     void ub_loan_end();
     uint32_t ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens);
+    // fork (UBPEER): an MTP helper that shares this context's compute cannot use a lent (KV-tail) buffer, so during the
+    // loan it allocates its own compute buffer; its reserve size per backend, measured once (0 = not measured yet)
+    std::vector<size_t> ub_peer_need;
+    uint32_t ub_peer_rows = 0;     // the helper's prompt rows while the loan is out (= the rows it was measured at)
+    int      ub_peer_tries = 0;    // failed measurements (3 = give up for this context)
+    bool ub_peer_need_measure(uint32_t rows);
     uint32_t dynamic_ubatch_rows = 0;
     int64_t dynamic_ubatch_pp_check_us = 0;
     // per-backend compute buffer bytes and rows of the last prompt-sized reserve (LLAMA_UB_LADDER_HOLD)
@@ -836,6 +1041,9 @@ private:
     uint32_t pp_plan_count = 0;
 
     ggml_backend_t backend_cpu = nullptr;
+    // [TSPLITBS] tensor split: a single-card backend (the meta device's first card) for the backend sampler chains,
+    // owned by backends; nullptr unless LLAMA_TSPLIT_BACKEND_SAMPLER=1
+    ggml_backend_t backend_tsplit_sampler = nullptr;
     std::vector<ggml_backend_ptr> backends;
 
     // training
@@ -863,14 +1071,14 @@ private:
     // fork ROUNDPREP (LLAMA_MTP_PLAN_SLOTS=1): the helper keeps its catch-up graph (slot 0) and its guess-step graph
     // (slot 1) allocated in two scheduler plans, so the first guess step of a round reuses last round's graph
     // VGRAPH (LLAMA_SPEC_VGRAPH=1) widens this to one slot per speculative verify width (slot = n_tokens - 1)
-    static constexpr int LLAMA_PLAN_SLOTS_MAX = 16; // matches GGML_SCHED_MAX_PLANS
+    static constexpr int LLAMA_PLAN_SLOTS_MAX = 64; // matches GGML_SCHED_MAX_PLANS
     std::array<llm_graph_result *, LLAMA_PLAN_SLOTS_MAX> plan_res    = {};
     std::array<uint64_t, LLAMA_PLAN_SLOTS_MAX>           plan_epoch  = {};
     std::array<uint64_t, LLAMA_PLAN_SLOTS_MAX>           plan_serial = {};
     std::array<llm_graph_result_ptr, LLAMA_PLAN_SLOTS_MAX> gf_res_vg; // VGRAPH graph results, slot >= 1
     int      vg_slot         = -1; // VGRAPH slot of the ubatch being processed (-1 off)
-    uint32_t vg_logged_alloc = 0;
-    uint32_t vg_logged_reuse = 0;
+    uint64_t vg_logged_alloc = 0;
+    uint64_t vg_logged_reuse = 0;
     size_t   vg_free0        = 0;
     uint64_t           backend_buf_exp_epoch = 0; // ggml_backend_sched_get_alloc_epoch when backend_buf_exp_size was taken
 
@@ -977,8 +1185,8 @@ private:
     static bool b1_cache_collect_wanted();
     bool b1_cache_needs_refresh = false;
     bool b1_cache_profile_attempted = false;
-    bool b1_cache_device_pending = false;
-    bool b1_cache_device_active = false; // F1: device expert dispatch is on (last prepare had ready > 0, none pending)
+    std::atomic<bool> b1_cache_device_pending{false};
+    std::atomic<bool> b1_cache_device_active{false}; // F1: device expert dispatch is on (last prepare had ready > 0, none pending)
     void b1_cache_begin();
     ggml_tensor * b1_cache_user_node = nullptr;
     std::vector<std::vector<uint64_t>> b1_cache_counts;
@@ -988,14 +1196,20 @@ private:
     int64_t b1_pp_inputs_us = 0;
     int64_t b1_pp_submit_us = 0;
     static bool b1_cache_eval(ggml_tensor * tensor, bool ask, void * user_data);
+    struct b1_warm_job;
+    bool b1_cache_warm_prepare(b1_warm_job & job);
     void b1_cache_profile_load();
     void b1_cache_warm();
     void b1_cache_device_prepare();
     // PP-1: refill thread state. pp_warm_async is set only while set_decode_phase_async() runs.
     std::thread pp_warm_thread;
+    std::atomic<bool> pp_warm_pools_sized{false};
     std::atomic<bool> pp_warm_done{false};
     std::atomic<bool> pp_warm_failed{false};
+    std::atomic<bool> pp_warm_overlap_held{false};
     bool pp_warm_async = false;
+    bool pp_overlap_pending_loan = false;
+    bool pp_overlap_need_peer_resync = false;
     void pp_warm_start();
 
 public:
@@ -1113,6 +1327,10 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+    int64_t h_nextn_dev_batch_cap    = 0;
+    bool h_nextn_dev_in_decode       = false;
+    bool h_nextn_dev_write_cur       = false;
+    bool h_nextn_dev_last_written    = false;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
@@ -1138,6 +1356,7 @@ private:
     void sync_moe_keep();
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;
+    bool hadamard_verified_stream = false;
 
     // perf
     mutable int64_t t_start_us  = 0;
@@ -1154,7 +1373,27 @@ private:
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
     // HOSTOVL LLAMA_HOST_LITE1: per graph result, whether its CPU part is lite (set when the graph is built)
     std::vector<std::pair<const void *, bool>> host_lite_res;
+    bool host_lite_logged = false;
     // HOSTOVL LLAMA_DSPARK_EMBD_DEV: the device copy of the target's token embeddings (cparams.tok_embd_dev)
     ggml_context_ptr        embd_dev_ctx;
     ggml_backend_buffer_ptr embd_dev_buf;
+    // Mirrored copy of ctx_other's Meta-split output head (cparams.output_dev) for DFlash/DSpine under -sm tensor.
+    ggml_context_ptr        output_dev_ctx;
+    ggml_backend_buffer_ptr output_dev_buf;
+    // Single-card in-model MTP drafter under -sm tensor (GGML_TS_DRAFT_ONE_CARD=<dev index>):
+    // reassembled split MTP weights + zero-copy aliases of MIRRORED Meta weights on one GPU.
+    ggml_backend_dev_t                                     draft_one_card_dev = nullptr;
+    ggml_context_ptr                                       draft_one_card_ctx;
+    ggml_backend_buffer_ptr                                draft_one_card_buf;
+    size_t                                                 draft_one_card_mirrored_bytes = 0;
+    size_t                                                 draft_one_card_vocab_est_bytes = 0; // fit pass: shortlist bytes on that GPU
+    size_t                                                 draft_one_card_aliased_count  = 0;
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> draft_one_card_weights;
+    // target Meta devices a single-card Gemma 4 assistant skipped; re-added if its shared KV was not all mirrored
+    std::vector<ggml_backend_dev_t>                        draft_meta_skipped;
+
+    // TREE1SEQ: dedicated lightweight scheduler for recurrent commit replay (declared after backends
+    // so it is destroyed first; lazily created on first commit so off/chain runs allocate 0 bytes)
+    ggml_backend_sched_ptr  tree_commit_sched;
+    size_t                  tree_commit_sched_max_nodes = 0;
 };

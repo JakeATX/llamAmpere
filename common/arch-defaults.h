@@ -41,9 +41,20 @@ int32_t common_arch_ub_ceiling_24g(const std::string & arch, bool * needs_ctx);
 
 // the table's -b for a 24 GB-class card (0 = UBDEFAULT rule)
 int32_t common_arch_batch_24g(const std::string & arch);
+int32_t common_arch_preset_ub_cap(const std::string & arch, const std::string & preset); // UBALL: 0 = no per-model row
+
+// the table's best card preset of this arch for a 24 GB-class card or a smaller one ("" = no row / no preset)
+std::string common_arch_best_preset(const std::string & arch, bool card_24g);
+
+// the model shape the arch row was measured on (layers without the MTP layers, embedding size) and the row's name;
+// false = no row or no shape in it
+bool common_arch_shape(const std::string & arch, int32_t & n_layer, int32_t & n_embd, std::string & name);
 
 // set the env values of the arch row that are not set yet (before the model load); remembers which were the user's
 void common_arch_defaults_apply(const common_params & params);
+bool common_arch_defaults_env_is_user(const char * name);
+void common_arch_defaults_sync_spec(common_params & params);
+size_t common_arch_target_gpu_count(const common_params & params);
 
 // the speculative row of the arch (drafter file beside the model): fields for spec-defaults.cpp
 struct common_arch_spec_default {
@@ -58,6 +69,7 @@ struct common_arch_spec_default {
     // preset rows (applied by arg.cpp for that card preset at one slot, in place of the preset's own drafter):
     std::string preset;     // "" = arch row for any run; else only under this --preset
     std::string kill_env;   // <env>=0 keeps the preset's own drafter
+    bool        opt_in = false; // true: the row runs only with <kill_env>=1 (unset = the preset's own drafter)
     std::string sampling;   // --spec-draft-sampling ("" = keep)
     int32_t     n_max = -1; // --spec-draft-n-max (-1 = keep)
     int32_t     n_min = -1; // --spec-draft-n-min (-1 = keep)
@@ -67,7 +79,7 @@ struct common_arch_spec_default {
     std::string why;
 };
 bool common_arch_spec_default_get(const std::string & arch, common_arch_spec_default & out);
-// true when the row's kill switch env is set to 0
+// true when the row must not run: kill switch env set to 0, or (opt-in row) not set to 1
 bool common_arch_spec_default_killed(const common_arch_spec_default & row);
 // the row's drafter file beside the model: `model` first, then each of `model_alt`; "" = none of them is there
 std::string common_arch_spec_default_file(const common_arch_spec_default & row, const std::string & model_path);

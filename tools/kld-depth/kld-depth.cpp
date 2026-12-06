@@ -15,10 +15,16 @@
 //   KLD_MODE=write|read   write the base file (default read)
 //   KLD_BASE=<path>       base record file (required)
 //   KLD_STRIDE=<n>        score every n-th position (default 1); must match between write and read
+//   KLD_SCORE_BATCH=<w>   from the first scored position on, decode in batches of w tokens (default 0 = n_batch
+//                         throughout): the prefix prefills at -b/-ub, the scored region runs at a serving-like verify
+//                         width (e.g. 8 = drafter round, 33 = copy round), so width effects show at a deep prefix
 //   KLD_OUT=<csv>         per-position CSV (read mode)
 //   KLD_BINS=a,b,c,...    bin upper edges in tokens (default 10240,25600,51200,76800,102400,128000,153600)
 //   KLD_SJKVARN_IDLE_EVERY=n compress adaptive SJ-KVaRN after every n input tokens (default 0/off)
 //   KLD_FULL_VOCAB=1     dense double log-probabilities, exact token/config validation
+//   KLD_TOP10_AGREE=1     full mode, read: also AGREE@10 (base/q top-10 set overlap) per position (CSV column agree10
+//                         after ear) and a second per-bin table of mean KL@10, EAR@10, AGREE@10, EAR. Unset = the
+//                         output is unchanged.
 //   KLD_CONTRACT=<text>   required in full mode; caller model/config identity (exclude cache type)
 //   KLD_MAX_TOKENS=<n>    use at most n tokens of the file (default: the context size)
 //   KLD_INPUT_IDS=<path>  read the sequence as raw int32 token IDs instead of tokenizing -f (exact replay of a
@@ -79,7 +85,16 @@ struct pos_result {
     double  kl10 = NAN; // full mode only (kld-topk.h)
     double  ear10 = NAN;
     double  ear = NAN;
+    double  agree10 = NAN; // KLD_TOP10_AGREE=1 only
 };
+
+static bool kld_top10_agree() {
+    static const bool on = [] {
+        const char * e = getenv("KLD_TOP10_AGREE");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    return on;
+}
 
 static int integer_env(const char * name, int fallback, int minimum = 1) {
     const char * value = getenv(name);
@@ -164,10 +179,11 @@ static pos_result score_record(const float * logits, int n_vocab, const sparse_r
         const float lp_q    = logits[rec.ids[k]] - shift;
         kld += expf(lp_base) * (double) (lp_base - lp_q);
     }
-    double ear = NAN, kl10 = NAN, ear10 = NAN;
+    double ear = NAN, kl10 = NAN, ear10 = NAN, agree10 = NAN;
     if (full) {
         const double shift_full = (double) max_logit + lse;
-        kld_topk::top_k top;
+        kld_topk::top_k top, qtop;
+        const bool want_agree = kld_top10_agree();
         ear = 0.0;
         for (int i = 0; i < n_vocab; ++i) {
             const double lp = rec.full_logp[i];
@@ -175,6 +191,12 @@ static pos_result score_record(const float * logits, int n_vocab, const sparse_r
             kld += exp(lp) * (lp - lq);
             ear += exp(lp < lq ? lp : lq);
             top.push(i, (float) lp);
+            if (want_agree) {
+                qtop.push(i, (float) lq);
+            }
+        }
+        if (want_agree) {
+            agree10 = kld_topk::agree(top, qtop);
         }
         float tq[kld_topk::K];
         for (int k = 0; k < top.n; ++k) tq[k] = (float) ((double) logits[top.id[k]] - shift_full);
@@ -182,7 +204,7 @@ static pos_result score_record(const float * logits, int n_vocab, const sparse_r
         kl10 = t.kl; ear10 = t.ear;
     }
     pos_result r;
-    r.kl10 = kl10; r.ear10 = ear10; r.ear = ear;
+    r.kl10 = kl10; r.ear10 = ear10; r.ear = ear; r.agree10 = agree10;
     r.pos      = rec.pos;
     r.tok      = rec.tok;
     r.kld      = (float) kld;
@@ -376,7 +398,17 @@ int main(int argc, char ** argv) {
             base_in.read((char *) saved, sizeof(saved));
             // INKE21: KLD_STUDENT_UB_ANY=1 lets the student run a different -ub than the teacher (batch/context/contract still checked)
             static const bool ub_any = getenv("KLD_STUDENT_UB_ANY") && atoi(getenv("KLD_STUDENT_UB_ANY")) != 0;
-            if (ub_any) { saved[1] = config[1]; }
+            if (ub_any && saved[1] != config[1]) {
+                LOG_INF("KLD_STUDENT_UB_ANY: student -ub %d vs teacher -ub %d waived (batch, context, contract, token stream still checked)\n", config[1], saved[1]);
+                saved[1] = config[1];
+            }
+            // UBSTEP: KLD_STUDENT_BATCH_ANY=1 also lets the student run a different -b (prompt ubatches above the teacher's
+            // -b, e.g. -b 4096 -ub 1536 against a -b 512 teacher); the token stream, context and contract stay checked
+            static const bool batch_any = getenv("KLD_STUDENT_BATCH_ANY") && atoi(getenv("KLD_STUDENT_BATCH_ANY")) != 0;
+            if (batch_any && saved[0] != config[0]) {
+                LOG_INF("KLD_STUDENT_BATCH_ANY: student -b %d vs teacher -b %d waived (context, contract, token stream still checked)\n", config[0], saved[0]);
+                saved[0] = config[0];
+            }
             if (!base_in || memcmp(config, saved, sizeof(config))) {
                 LOG_ERR("base batch/ubatch/context/contract length mismatch\n"); return 1;
             }
@@ -399,8 +431,31 @@ int main(int argc, char ** argv) {
     int32_t n_records = 0;
     const auto t_start = ggml_time_us();
 
-    for (int start = 0; start < n_tokens; start += n_batch) {
-        const int end = std::min(n_tokens, start + n_batch);
+    // KLD_SCORE_BATCH: the scored region decodes w tokens per batch (the prefix keeps n_batch)
+    const int score_batch = std::min(n_batch, integer_env("KLD_SCORE_BATCH", 0, 0));
+    int first_scored = n_tokens;
+    for (int i = 0; i < n_tokens; ++i) {
+        if (score_mask[i]) { first_scored = i; break; }
+    }
+    if (score_batch > 0 && score_batch > (int) params.n_ubatch) {
+        LOG_WRN("KLD_SCORE_BATCH=%d is wider than -ub %d: the scored batches split at -ub\n", score_batch, (int) params.n_ubatch);
+    }
+    if (score_batch > 0 && idle_every > 0) {
+        LOG_ERR("KLD_SCORE_BATCH and KLD_SJKVARN_IDLE_EVERY do not combine (batch ends no longer meet the idle grid)\n");
+        return 1;
+    }
+    if (score_batch > 0) {
+        LOG_INF("KLD_SCORE_BATCH=%d: prefix of %d tokens at -b %d, then batches of %d\n", score_batch, first_scored, n_batch, score_batch);
+    }
+
+    for (int start = 0, end = 0; start < n_tokens; start = end) {
+        if (score_batch > 0 && start >= first_scored) {
+            end = std::min(n_tokens, start + score_batch);
+        } else if (score_batch > 0) {
+            end = std::min({n_tokens, start + n_batch, first_scored});
+        } else {
+            end = std::min(n_tokens, start + n_batch);
+        }
         common_batch_clear(batch);
         std::vector<int> scored_idx;   // index within the batch
         for (int i = start; i < end; ++i) {
@@ -506,9 +561,14 @@ int main(int argc, char ** argv) {
         if (env_out && *env_out) {
             std::ofstream csv(env_out);
             csv << std::setprecision(9);
-            csv << "pos,tok,kld,p_diff,nll_q,nll_base,same_top,kl10,ear10,ear\n";
+            const bool agree = kld_top10_agree();
+            csv << "pos,tok,kld,p_diff,nll_q,nll_base,same_top,kl10,ear10,ear" << (agree ? ",agree10" : "") << "\n";
             for (const auto & r : results) {
-                csv << r.pos << "," << r.tok << "," << r.kld << "," << r.p_diff << "," << r.nll << "," << r.nll_base << "," << r.same_top << "," << r.kl10 << "," << r.ear10 << "," << r.ear << "\n";
+                csv << r.pos << "," << r.tok << "," << r.kld << "," << r.p_diff << "," << r.nll << "," << r.nll_base << "," << r.same_top << "," << r.kl10 << "," << r.ear10 << "," << r.ear;
+                if (agree) {
+                    csv << "," << r.agree10;
+                }
+                csv << "\n";
             }
             csv.close();
             if (!csv) { LOG_ERR("CSV write failed\n"); return 1; }
@@ -539,6 +599,27 @@ int main(int argc, char ** argv) {
             printf("%-16s %8zu %12.6f %10.6f %10.6f %10.6f %10.6f %10.6f %10.4f %8.3f %9.4f %9.4f %9.4f\n",
                    name, k.size(), mean, sqrt(var / n), quantile(k, 0.5), quantile(k, 0.9), quantile(k, 0.99), quantile(k, 0.999), (double) k.back(),
                    100.0 * same / n, snb / n, snq / n, exp(snq / n - snb / n));
+        }
+        if (kld_top10_agree()) {
+            if (!full) {
+                LOG_WRN("KLD_TOP10_AGREE=1 needs KLD_FULL_VOCAB=1: no top-10 table\n");
+            } else {
+                printf("\n== top-10 by position bin (KL@10 / EAR@10 renormalized over the base top 10, AGREE@10 set overlap) ==\n");
+                printf("%-16s %8s %12s %10s %10s %10s %10s\n", "bin", "n", "mean_kl10", "sem", "ear10", "agree10", "ear");
+                for (size_t b = 0; b < ranges.size(); ++b) {
+                    double s = 0, s2 = 0, se = 0, sa = 0, sf = 0; size_t n = 0;
+                    for (const auto & r : results) {
+                        if (r.pos < ranges[b].first || r.pos >= ranges[b].second) continue;
+                        s += r.kl10; s2 += r.kl10 * r.kl10; se += r.ear10; sa += r.agree10; sf += r.ear; n++;
+                    }
+                    if (n == 0) continue;
+                    const double m = s / n, var = std::max(0.0, s2 / n - m * m);
+                    char name[32];
+                    if (b + 1 == ranges.size()) snprintf(name, sizeof(name), "ALL");
+                    else                        snprintf(name, sizeof(name), "%d-%d", ranges[b].first, ranges[b].second);
+                    printf("%-16s %8zu %12.6f %10.6f %10.6f %10.6f %10.6f\n", name, n, m, sqrt(var / n), se / n, sa / n, sf / n);
+                }
+            }
         }
     }
 

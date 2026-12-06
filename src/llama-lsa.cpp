@@ -134,6 +134,8 @@ const llama_lsa_config & llama_lsa_cfg() {
         c.j3_first  = (int) std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_J3_FIRST", 3));
         c.j3_lead   = lsa_env_i64("LLAMA_LSA_J3_LEAD",  0) != 0;
         c.multi     = lsa_env_i64("LLAMA_LSA_MULTI",    0) != 0;
+        c.multi_batch = c.multi && lsa_env_i64("LLAMA_LSA_MULTI_BATCH", 0) != 0;
+        c.multi_reuse = c.multi ? (int) std::min<int64_t>(2, std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_MULTI_REUSE", 0))) : 0;
         c.resident_first = (int) std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_RESIDENT_FIRST", 0));
         c.recall    = lsa_env_i64("LLAMA_LSA_RECALL",    0) != 0;
         c.block     = lsa_env_i64("LLAMA_LSA_BLOCK",     0);
@@ -153,6 +155,13 @@ const llama_lsa_config & llama_lsa_cfg() {
             LLAMA_LOG_WARN("%s: LLAMA_LSA_COMP=2 needs LLAMA_LSA_IDX_CACHE=1, using the dense-score compensation probe\n", __func__);
         }
         c.comp_bias  = lsa_env_f64("LLAMA_LSA_COMP_BIAS", c.comp_bias);
+        c.comp_drop  = lsa_env_i64("LLAMA_LSA_COMP_DROP", 0) != 0;
+        c.comp_var   = lsa_env_i64("LLAMA_LSA_COMP_VAR", 0) != 0;
+        if ((c.comp_drop || c.comp_var) && (comp_lvl != 1 || c.comp_fast)) {
+            LLAMA_LOG_WARN("%s: LLAMA_LSA_COMP_DROP/COMP_VAR are probes of the dense compensation: they need LLAMA_LSA_COMP=1, "
+                    "LSA refused them (off)\n", __func__);
+            c.comp_drop = c.comp_var = false;
+        }
         c.comp_max_t = lsa_env_i64("LLAMA_LSA_COMP_MAX_T", c.comp_max_t);
         c.comp_lb    = lsa_env_i64("LLAMA_LSA_COMP_LB", 0) != 0;
         c.blk_mask_legacy = lsa_env_i64("LLAMA_LSA_BLK_MASK_LEGACY", 0) != 0;
@@ -182,6 +191,9 @@ const llama_lsa_config & llama_lsa_cfg() {
         c.refine      = lsa_env_i64("LLAMA_LSA_REFINE", 0);
         c.refine_mult = std::max(1.0, lsa_env_f64("LLAMA_LSA_REFINE_MULT", c.refine_mult));
         c.refine_sh   = lsa_env_i64("LLAMA_LSA_REFINE_SH", 0) != 0;
+        c.r2_mult     = lsa_env_f64("LLAMA_LSA_R2_MULT", 0.0);
+        c.r2_fused    = lsa_env_i64("LLAMA_LSA_R2_FUSED", 0) != 0;
+        c.r2_sj       = lsa_env_i64("LLAMA_LSA_R2_SJ", 0) != 0;
         c.blist_min_unit = lsa_env_i64("LLAMA_LSA_BLKLIST_FINE", 0) != 0 ? 1 : 16;
         if (c.refine > 0 && (c.block <= 1 || c.block % c.refine != 0)) {
             LLAMA_LOG_WARN("%s: LLAMA_LSA_REFINE=%lld needs LLAMA_LSA_BLOCK > 1 and a divisor of it, refine stays off\n",
@@ -251,6 +263,8 @@ const llama_lsa_config & llama_lsa_cfg() {
             c.j3 = false;
             c.j3_lead = false;
             c.multi = false;
+            c.multi_batch = false;
+            c.multi_reuse = 0;
         }
         if (c.mode != llama_lsa_config::OFF && c.map_path.empty() && !c.mapless_probe()) {
             LLAMA_LOG_WARN("%s: LLAMA_LSA_MODE set but LLAMA_LSA_MAP is empty, LSA stays off\n", __func__);
@@ -274,14 +288,35 @@ static std::string llama_lsa_describe_cfg(const llama_lsa_config & c) {
     std::ostringstream os;
     os << "mode=" << names[c.mode] << " keep=" << c.keep << " keep_frac=" << c.keep_frac << " sinks=" << c.sinks
        << " window=" << c.window << " bucket=" << c.bucket << " max_rows=" << c.max_rows << " min_pos=" << c.min_pos
-       << " graph_reuse=" << (c.graph_reuse ? 1 : 0) << " fa_sparse=" << (c.fa_sparse ? 1 : 0) << " shared=" << (c.shared_union ? 3 : c.shared ? (c.shared_max ? 2 : 1) : 0) << " smax_chain=" << (c.smax_chain ? 1 : 0) << " elig=" << (c.elig_drop ? 1 : 0) << " pick_every=" << c.pick_every << " pick_check=" << (c.pick_check ? 1 : 0) << " blist_lean=" << (c.blist_lean ? 1 : 0) << " packed=" << (c.packed ? 1 : 0) << " blk_list=" << (c.blk_list ? 1 : 0) << " vk=" << (c.vk ? 1 : 0) << " fast=" << (c.fast ? 1 : 0) << " idx_cache=" << (c.idx_cache ? 1 : 0) << " idx_q8=" << (c.idx_q8 ? 1 : 0) << " idx_q4=" << (c.idx_q4 ? 1 : 0) << " idx_skip_dense=" << (c.idx_skip_dense ? 1 : 0) << " mean_chunks=" << (c.mean_chunks ? 1 : 0) << " sj_compact=" << (c.sj_compact ? 1 : 0) << " block=" << c.block << " block_tau=" << c.block_tau << " block_sum=" << (c.block_sum ? c.block_sum_mode : 0) << " comp=" << (c.comp ? (c.comp_fast ? 2 : 1) : 0) << " comp_bias=" << c.comp_bias << " comp_max_t=" << c.comp_max_t << " comp_lb=" << (c.comp_lb ? 1 : 0) << " blk_mask_legacy=" << (c.blk_mask_legacy ? 1 : 0) << " comp_cnt_legacy=" << (c.comp_cnt_legacy ? 1 : 0) << " comp_cnt_exp=" << (c.comp_cnt_exp ? 1 : 0) << " rec_blk=" << (c.rec_blk ? 1 : 0) << " fused_sel=" << (c.fused_sel ? 1 : 0) << " unit_op=" << (c.unit_op ? 1 : 0) << " fused_comp=" << (c.fused_comp ? 1 : 0) << " ring=" << (c.ring_legacy ? std::string("legacy") : std::to_string(c.ring_rows)) << " blk_lse=" << (c.blk_lse ? 1 : 0) << " refine=" << c.refine << " refine_mult=" << c.refine_mult << " refine_sh=" << (c.refine_sh ? 1 : 0) << " blist_fine=" << (c.blist_min_unit < 16 ? 1 : 0) << " dump=" << (c.dump.empty() ? 0 : 1) << " sj_skip=" << (c.sj_skip ? 1 : 0) << " per_head=" << (c.per_head ? 1 : 0) << " resident=" << c.resident << " res_auto=" << (c.resident_auto ? 1 : 0) << " layers=" << (c.layers.empty() ? "all" : c.layers)
+       << " graph_reuse=" << (c.graph_reuse ? 1 : 0) << " fa_sparse=" << (c.fa_sparse ? 1 : 0) << " shared=" << (c.shared_union ? 3 : c.shared ? (c.shared_max ? 2 : 1) : 0) << " smax_chain=" << (c.smax_chain ? 1 : 0) << " elig=" << (c.elig_drop ? 1 : 0) << " pick_every=" << c.pick_every << " pick_check=" << (c.pick_check ? 1 : 0) << " blist_lean=" << (c.blist_lean ? 1 : 0) << " packed=" << (c.packed ? 1 : 0) << " blk_list=" << (c.blk_list ? 1 : 0) << " vk=" << (c.vk ? 1 : 0) << " fast=" << (c.fast ? 1 : 0) << " idx_cache=" << (c.idx_cache ? 1 : 0) << " idx_q8=" << (c.idx_q8 ? 1 : 0) << " idx_q4=" << (c.idx_q4 ? 1 : 0) << " idx_skip_dense=" << (c.idx_skip_dense ? 1 : 0) << " mean_chunks=" << (c.mean_chunks ? 1 : 0) << " sj_compact=" << (c.sj_compact ? 1 : 0) << " block=" << c.block << " block_tau=" << c.block_tau << " block_sum=" << (c.block_sum ? c.block_sum_mode : 0) << " comp=" << (c.comp ? (c.comp_fast ? 2 : 1) : 0) << " comp_bias=" << c.comp_bias << (c.comp_drop ? " comp_drop=1" : "") << (c.comp_var ? " comp_var=1" : "") << " comp_max_t=" << c.comp_max_t << " comp_lb=" << (c.comp_lb ? 1 : 0) << " blk_mask_legacy=" << (c.blk_mask_legacy ? 1 : 0) << " comp_cnt_legacy=" << (c.comp_cnt_legacy ? 1 : 0) << " comp_cnt_exp=" << (c.comp_cnt_exp ? 1 : 0) << " rec_blk=" << (c.rec_blk ? 1 : 0) << " fused_sel=" << (c.fused_sel ? 1 : 0) << " unit_op=" << (c.unit_op ? 1 : 0) << " fused_comp=" << (c.fused_comp ? 1 : 0) << " ring=" << (c.ring_legacy ? std::string("legacy") : std::to_string(c.ring_rows)) << " blk_lse=" << (c.blk_lse ? 1 : 0) << " refine=" << c.refine << " refine_mult=" << c.refine_mult << " refine_sh=" << (c.refine_sh ? 1 : 0) << " blist_fine=" << (c.blist_min_unit < 16 ? 1 : 0) << " dump=" << (c.dump.empty() ? 0 : 1) << " sj_skip=" << (c.sj_skip ? 1 : 0) << " per_head=" << (c.per_head ? 1 : 0) << " resident=" << c.resident << " res_auto=" << (c.resident_auto ? 1 : 0) << " layers=" << (c.layers.empty() ? "all" : c.layers)
        << " keep_frac_layers=" << (c.keep_frac_layers.empty() ? "none" : c.keep_frac_layers)
        << " keep_sched=" << (c.keep_sched.empty() ? "none" : c.keep_sched) << " resident_mib=" << c.resident_mib << " sticky=" << c.resident_sticky
        << " topp=" << c.topp << " topp_tau=" << c.topp_tau << " topp_min=" << c.topp_min << " stats=" << (c.stats ? 1 : 0) << " recall=" << (c.recall ? 1 : 0)
        << " spec_recall=" << (c.spec_recall ? 1 : 0)
        << " j3=" << (c.j3 ? 1 : 0) << " j3_a3=" << c.j3_a3 << " j3_a1=" << c.j3_a1 << " j3_prev=" << (c.j3_prev ? 1 : 0)
-       << " j3_first=" << c.j3_first << (c.j3 && c.j3_lead ? " j3_lead=1 j3_ahead=" + std::to_string(c.j3_ahead) : std::string()) << (c.gather ? " gather=1" : "") << (c.multi ? " multi=1" : "") << (c.resident_first > 0 ? " resident_first=" + std::to_string(c.resident_first) : std::string()) << " map=" << c.map_path;
+       << " j3_first=" << c.j3_first << (c.j3 && c.j3_lead ? " j3_lead=1 j3_ahead=" + std::to_string(c.j3_ahead) : std::string()) << (c.gather ? " gather=1" : "") << (c.multi ? " multi=1" : "") << (c.multi_batch ? " multi_batch=1" : "") << (c.multi_reuse ? " multi_reuse=" + std::to_string(c.multi_reuse) : std::string()) << (c.resident_first > 0 ? " resident_first=" + std::to_string(c.resident_first) : std::string()) << (c.r2_fused ? " r2_fused=1" : "") << (c.r2_sj ? " r2_sj=1" : "") << (c.r2_mult > 0.0 ? " r2_mult=" + std::to_string(c.r2_mult) : std::string()) << " map=" << c.map_path;
     return os.str();
+}
+
+const char * llama_lsa_r2_inactive_reason(const llama_lsa_config & c, int n_seq_max, bool one_seq) {
+    if (!c.r2_fused) { return "LLAMA_LSA_R2_FUSED unset"; }
+    if (c.r2_mult < 1.0) { return "LLAMA_LSA_R2_MULT < 1"; }
+    if (n_seq_max > 1) { return "n_seq_max > 1"; }
+    if (!one_seq) { return "ubatch has >1 sequence"; }
+    if (c.mode != llama_lsa_config::KEY) { return "not key mode"; }
+    if (c.refine > 0) { return "REFINE set"; }
+    if (c.fused_sel) { return "FUSED_SEL set"; }
+    if (c.shared || c.shared_max || c.shared_union) { return "SHARED set"; }
+    if (c.per_head) { return "PER_HEAD set"; }
+    if (c.fast) { return "FAST set"; }
+    if (c.topp > 0.0) { return "TOPP set"; }
+    if (c.rec_blk) { return "REC_BLK set"; }
+    if (c.block_sum) { return "BLOCK_SUM set"; }
+    if (c.blk_list) { return "BLKLIST set"; }
+    if (c.resident > 0.0 || c.resident_auto || c.resident_mib > 0.0) { return "RESIDENT set"; }
+    if (c.block > 1) { return "BLOCK set"; }
+    if (c.multi) { return "MULTI set"; }
+    return nullptr;
 }
 
 static std::atomic<uint32_t> g_lsa_log_epoch{1};
@@ -403,6 +438,49 @@ bool llama_lsa_graph_reuse_on() {
     return on;
 }
 
+bool llama_lsa_multi_reuse_on() {
+    static const bool on = [] {
+        const auto & c = llama_lsa_cfg();
+        return c.multi && c.multi_reuse > 0 && c.idx_cache && c.pick_every <= 1 && !c.pick_check && c.min_pos <= 0 &&
+                c.dump.empty() && c.score_log.empty() && !c.j3 &&
+                (c.multi_reuse >= 2 || (c.resident <= 0.0 && !c.resident_auto));
+    }();
+    return on;
+}
+
+void llama_lsa_multi_reuse_note(int what) {
+    static thread_local bool accepted = false;
+    if (what == 1) {
+        accepted = true;
+        return;
+    }
+    if (!accepted) {
+        return;
+    }
+    accepted = false;
+    if (what == 2) {
+        static std::atomic<uint64_t> n_kept{0};
+        const uint64_t n = n_kept.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n & (n - 1)) == 0) {
+            LLAMA_LOG_WARN("%s: LSA multi-stream graph reuse: %llu graphs reused (LLAMA_LSA_MULTI_REUSE=%d)\n", __func__,
+                    (unsigned long long) n, llama_lsa_cfg().multi_reuse);
+        }
+    }
+}
+
+bool llama_lsa_chunk_is_stream(const int32_t * pos, const int32_t * n_seq_id, int32_t * const * seq_id, uint32_t o, uint32_t n,
+        int32_t strm) {
+    if (pos == nullptr || n_seq_id == nullptr || seq_id == nullptr || n == 0 || strm < 0 || pos[o] == 0) {
+        return false;
+    }
+    for (uint32_t i = o; i < o + n; ++i) {
+        if (n_seq_id[i] != 1 || seq_id[i] == nullptr || llama_lsa_stream_of(seq_id[i][0]) != strm) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::string llama_lsa_check_cache(uint32_t bits_k, uint32_t bits_v, ggml_type body, ggml_type type_k, ggml_type type_v) {
     const auto & c = llama_lsa_cfg();
     if (c.mode == llama_lsa_config::OFF) {
@@ -476,6 +554,30 @@ std::string llama_lsa_describe() {
     return llama_lsa_describe_cfg(llama_lsa_cfg());
 }
 
+// fork (LOOPSC): looped-core pass slots read the map of the physical core layer they repeat (llama_lsa_set_layer_alias)
+static std::mutex         g_lsa_alias_mtx;
+static std::map<int, int> g_lsa_alias;
+
+void llama_lsa_clear_layer_alias() {
+    std::lock_guard<std::mutex> lk(g_lsa_alias_mtx);
+    g_lsa_alias.clear();
+}
+
+void llama_lsa_set_layer_alias(int slot, int phys) {
+    std::lock_guard<std::mutex> lk(g_lsa_alias_mtx);
+    if (phys < 0) {
+        g_lsa_alias.erase(slot);
+    } else {
+        g_lsa_alias[slot] = phys;
+    }
+}
+
+static int lsa_map_layer(int il) {
+    std::lock_guard<std::mutex> lk(g_lsa_alias_mtx);
+    const auto it = g_lsa_alias.find(il);
+    return it == g_lsa_alias.end() ? il : it->second;
+}
+
 bool llama_lsa_config::layer_enabled(int il) const {
     if (layers.empty()) {
         return true;
@@ -491,7 +593,7 @@ bool llama_lsa_config::layer_enabled(int il) const {
             }
         }
     });
-    return ids.count(il) != 0;
+    return ids.count(lsa_map_layer(il)) != 0; // fork (LOOPSC): a pass slot follows its core layer
 }
 
 double llama_lsa_config::keep_frac_for(int il) const {
@@ -545,6 +647,7 @@ double llama_lsa_config::keep_frac_for(int il, double base) const {
     if (keep_frac_layers.empty()) {
         return base;
     }
+    il = lsa_map_layer(il); // fork (LOOPSC): a pass slot follows its core layer
     static std::once_flag once;
     static std::map<int, double> fr;
     std::call_once(once, [this] {
@@ -643,7 +746,7 @@ bool llama_lsa_map_has_layer(int il) {
         m.ok = lsa_load_host(m, cfg.map_path);
     }
     char name_k[64];
-    snprintf(name_k, sizeof(name_k), "lsa.%d.wk", il);
+    snprintf(name_k, sizeof(name_k), "lsa.%d.wk", lsa_map_layer(il));
     return m.ok && ggml_get_tensor(m.host_ctx, name_k) != nullptr;
 }
 
@@ -664,7 +767,8 @@ bool llama_lsa_get_map(int il, ggml_backend_buffer_type_t buft, ggml_tensor ** w
         return false;
     }
 
-    const auto key = std::make_pair(il, buft);
+    const int  ml  = lsa_map_layer(il); // fork (LOOPSC): a loop pass slot shares its core layer's map rows
+    const auto key = std::make_pair(ml, buft);
     auto it = m.dev.find(key);
     if (it != m.dev.end()) {
         *wq = it->second.first;
@@ -674,8 +778,8 @@ bool llama_lsa_get_map(int il, ggml_backend_buffer_type_t buft, ggml_tensor ** w
 
     char name_q[64];
     char name_k[64];
-    snprintf(name_q, sizeof(name_q), "lsa.%d.wq", il);
-    snprintf(name_k, sizeof(name_k), "lsa.%d.wk", il);
+    snprintf(name_q, sizeof(name_q), "lsa.%d.wq", ml);
+    snprintf(name_k, sizeof(name_k), "lsa.%d.wk", ml);
     ggml_tensor * hq = ggml_get_tensor(m.host_ctx, name_q);
     ggml_tensor * hk = ggml_get_tensor(m.host_ctx, name_k);
     if (!hq || !hk || !ggml_are_same_shape(hq, hk)) {
@@ -1034,7 +1138,7 @@ void llama_lsa_seq_guard(int32_t seq, bool fresh, bool mixed, bool is_reserve) {
 }
 
 void llama_lsa_idx_invalidate(const ggml_tensor * const * kcaches, size_t n, const char * why, int32_t strm) {
-    llama_inklsa_invalidate(kcaches, n); // INKLSA block-mean index (its own switch, LLAMA_INKLSA)
+    llama_inklsa_invalidate_stream(kcaches, n, strm); // INKLSA block-mean index (stream-isolated for multi-slot SJ-KVaRN)
     static const bool test_skip = lsa_env_i64("LLAMA_LSA_IDX_TEST_SKIP_INVALIDATE", 0) != 0; // negative control only
     // LLAMA_LSA_IDX_TEST_GLOBAL_INVALIDATE=1: old behaviour (any cache's restore/shift invalidates every layer of every
     // context, e.g. the MTP drafter's restore after the main one left SJ-KVaRN dense); negative control only
@@ -1535,17 +1639,21 @@ void llama_lsa_set_mean_inputs(ggml_tensor * u_blk, ggml_tensor * u_rblk, ggml_t
     GGML_ASSERT(!blks.empty());
     if ((int64_t) blks.size() > n_u) {
         // non-consecutive cells (plain cache with holes): refresh what fits, and let the next graph rebuild every block
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
+        static std::atomic<int> warned{-1};
+        if (llama_log_once(warned)) {
             LLAMA_LOG_WARN("%s: ubatch touches %zu blocks (> %lld); LSA block means rebuilt by the next graph\n", __func__,
                     blks.size(), (long long) n_u);
         }
         blks.resize(n_u);
         auto & s = lsa_idx();
         std::lock_guard<std::mutex> lock(s.mtx);
+        bool was_on = false;
         for (auto & en : lsa_means()) {
+            was_on = was_on || en.second.built != UINT64_MAX;
             en.second.built = UINT64_MAX;
+        }
+        if (was_on) {
+            g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
         }
     }
     if (n_ring > 0) {
@@ -1573,6 +1681,7 @@ void llama_lsa_set_mean_inputs(ggml_tensor * u_blk, ggml_tensor * u_rblk, ggml_t
                 en.second.built = UINT64_MAX;
             }
             if (was_on) { // once per loss, not once per process: a later sequence that loses it says so too
+                g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
                 LLAMA_LOG_WARN("%s: ubatch at position %lld is outside the LSA staging ring [%lld, %lld) and not at a "
                         "block start; compensation off until a sequence restarts at position 0\n", __func__, (long long) p0,
                         (long long) std::max<int64_t>(lo, 0), (long long) s.ring_hi);

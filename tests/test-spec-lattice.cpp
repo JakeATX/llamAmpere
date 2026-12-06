@@ -261,6 +261,7 @@ struct exact_cfg {
     bool   discard_short  = false; // negative control: the pre-F1 rule (drop a sampled draft shorter than n_min)
     bool   trunc_on_draw  = false; // negative control: drop a position after seeing the drawn token
     bool   beat           = false; // [DSPINE2] mb accept rule: not exact by design (expected to DIFFER)
+    bool   adapt          = false; // two-tier acceptance-EMA width controller (common_dspine_adapt)
     double * tv123_out    = nullptr; // [DSPINE2] TV of the tokens 1-3 joint law from the target's
 };
 
@@ -309,10 +310,14 @@ static bool run_exactness(const exact_cfg & cfg, int64_t * len_hist_out = nullpt
     std::vector<llama_token_data> pd(V);
     int64_t len_hist[8] = {};
     int64_t n_rounds = 0;
+    common_dspine_adapt_params acfg;
+    acfg.lo = 2; acfg.hi = 4; acfg.alpha = 0.25f; acfg.up = 0.70f; acfg.dn = 0.35f;
     for (int64_t t = 0; t < n_trials; ++t) {
         std::vector<int32_t> outv;
         int32_t prev = -1;
         common_lattice_calib calib = calib0;
+        common_dspine_adapt adapt;
+        adapt.reset(acfg);
         if (cfg.feedback) {
             calib.reset();
         }
@@ -320,6 +325,7 @@ static bool run_exactness(const exact_cfg & cfg, int64_t * len_hist_out = nullpt
             const auto & lat = lat_by_anchor[prev < 0 ? V : prev];
             common_lattice_walk_params wp;
             wp.top_k = top_k; wp.temp = 1.0f; wp.sample = true; wp.p_min = cfg.p_min;
+            const int32_t round_n_pos = cfg.adapt ? adapt.cur : n_pos;
             if (cfg.plan) {
                 wp.cost  = &cost;
                 wp.calib = &calib;
@@ -335,7 +341,7 @@ static bool run_exactness(const exact_cfg & cfg, int64_t * len_hist_out = nullpt
             std::vector<llama_token> d;
             std::vector<std::vector<llama_token_data>> q;
             std::vector<float> conf;
-            common_lattice_walk(lat.data(), stride, n_pos, wp, &g_draft, d, &q, cfg.plan ? &conf : nullptr);
+            common_lattice_walk(lat.data(), stride, round_n_pos, wp, &g_draft, d, &q, cfg.plan ? &conf : nullptr);
             if (cfg.trunc_on_draw) {
                 for (size_t i = 0; i < d.size(); ++i) {
                     if (q[i].empty()) {
@@ -389,6 +395,9 @@ static bool run_exactness(const exact_cfg & cfg, int64_t * len_hist_out = nullpt
                 // as accept(): the verified width is the whole draft
                 conf.resize(d.size());
                 calib.update(conf.data(), (int32_t) d.size(), first_rescue >= 0 ? std::min(first_rescue, n_acc) : n_acc);
+            }
+            if (cfg.adapt) {
+                adapt.update(acfg, (int32_t) d.size(), first_rescue >= 0 ? std::min(first_rescue, n_acc) : n_acc);
             }
         }
         c123[outv[0] * V * V + outv[1] * V + outv[2]]++;
@@ -472,6 +481,16 @@ static void test_exactness() {
     cn.name = "n_min 2 + p_min 0.5 (fixed)";
     cn.n_min = 2;
     CHECK(run_exactness(cn), "not exact (%s)", cn.name);
+
+    // (e) two-tier EMA adaptive width controller (common_dspine_adapt): switches between lo=2 and hi=4 from past acceptance only
+    exact_cfg ca;
+    ca.name = "dspine adapt EMA 2/4";
+    ca.plan = false;
+    ca.adapt = true;
+    int64_t ha[8] = {};
+    CHECK(run_exactness(ca, ha), "not exact (%s)", ca.name);
+    CHECK(ha[2] >= 100 && ha[4] >= 100, "dspine adapt did not exercise both widths: lo=%lld hi=%lld per mille",
+            (long long) ha[2], (long long) ha[4]);
 
     // negative controls: each must be detected, else the check has no power for that failure
     exact_cfg b1;
@@ -572,11 +591,42 @@ static void test_mb() {
     fprintf(stderr, "mb planner rounds: tokens 1-3 joint TV from the target %.4f (mb tolerance, documented; not exact)\n", tv);
 }
 
+static void test_dspine_adapt() {
+    common_dspine_adapt_params cfg;
+    cfg.lo = 7; cfg.hi = 15; cfg.alpha = 0.20f; cfg.up = 4.0f; cfg.dn = 3.2f; cfg.start_hi = false;
+    common_dspine_adapt st;
+    st.reset(cfg);
+    CHECK(st.cur == 7 && std::fabs(st.ema - 3.6f) < 1e-5f && st.n_switches == 0, "initial state");
+
+    // zero-draft rounds do not perturb state
+    CHECK(st.update(cfg, 0, 0) == 7 && std::fabs(st.ema - 3.6f) < 1e-5f, "zero draft ignored");
+
+    // 7/7 accepted moves ema from 3.6 to 4.28 >= 4.0 -> switches up to 15
+    CHECK(st.update(cfg, 7, 7) == 15 && st.n_switches == 1, "promote to hi");
+
+    // hysteresis band [3.2, 4.0): 1/15 accepted drops ema to 3.624 -> stays at 15
+    CHECK(st.update(cfg, 15, 1) == 15 && st.n_switches == 1, "hysteresis holds hi");
+
+    // another 1/15 accepted drops ema to 3.0992 < 3.2 -> switches down to 7
+    CHECK(st.update(cfg, 15, 1) == 7 && st.n_switches == 2, "demote to lo");
+
+    // clamped above n_drafted
+    st.reset(cfg);
+    st.update(cfg, 7, 99);
+    CHECK(std::fabs(st.ema - (3.6f + 0.2f * (7.0f - 3.6f))) < 1e-5f, "acc clamped to n_drafted");
+
+    // start_hi starts at hi with ema = up
+    cfg.start_hi = true;
+    st.reset(cfg);
+    CHECK(st.cur == 15 && std::fabs(st.ema - cfg.up) < 1e-5f, "start_hi state");
+}
+
 int main() {
     test_cost_and_calib();
     test_best_len();
     test_walk_matches_reference();
     test_planner_walk();
+    test_dspine_adapt();
     test_exactness();
     test_mb();
     if (n_fail) {

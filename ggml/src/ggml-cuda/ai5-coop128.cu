@@ -11,7 +11,7 @@ std::atomic<uint64_t> g_ai5_coop128_fires{0};
 std::atomic<uint64_t> g_ai5_coop128_dense_fires{0};
 }
 
-extern "C" GGML_BACKEND_API uint64_t ggml_cuda_ai5_coop128_fire_count(void) {
+uint64_t ggml_cuda_ai5_coop128_fire_count(void) {
     return g_ai5_coop128_fires.load(std::memory_order_relaxed);
 }
 

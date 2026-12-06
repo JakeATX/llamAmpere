@@ -3,7 +3,9 @@
 #include "peg-parser.h"
 #include "log.h"
 #include "download.h"
+#include "speculative.h"
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <filesystem>
@@ -13,7 +15,9 @@
 const common_card_preset & common_card_preset_get(const std::string & name, bool headless) {
     static const std::vector<common_card_preset> headless_profiles = [] {
         // Timed ub QC: V07/ASYMCTX/QC_READY_asymctx_24gb.md; ceiling stays bounded by -ub.
-        // Window 4096 and GDN replay are multi-user values: with one slot arg.cpp turns both off unless set
+        // DRAFTCAP (12-04): the draft window default is min(slot ctx, 262144) (arg.cpp); the 4096 below is only the floor
+        // of the fit step-down and the LLAMA_DRAFT_WINDOW_CAP=off value. GDN replay is a multi-user value; one slot turns
+        // it off (and the window 0) unless set
         // explicitly (V07/SPEEDREG). No vocab map here, so a one-slot DSJ drafter resolves the ordered RM24H list.
         common_card_preset large {
             "24dense", "2026-11-19.1", "checked for v0.7.1", "", {
@@ -71,13 +75,18 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         medium.name = "12dense";
         medium.options.front().second = "262144";
         medium.env.emplace_back("GGML_CUDA_GRAPH_MAX_ROWS", "16");
-        // 16 GB (GitHub #77, RTX 3080 Ti Laptop 16 GB): 12dense with the spare VRAM spent on LSA record slots. 4,500 MiB
-        // holds every record of a 262,144 context on the card (the reporter's 10dense run: 2015/2015 records), so decode
-        // reads no host KV (180K: 31.9 -> 45.0 tok/s on a PCIe 4.0 x8 host). Headed and headless both run 262,144.
+        // 16 GB (GitHub #77, RTX 3080 Ti Laptop 16 GB): 12dense with the sealed SJ-KVaRN body kept natively on the card
+        // instead of in pinned host RAM (omitting LLAMA_LSA_RESIDENT_MIB puts all 2,015 records of a 262,144 context in
+        // VRAM with 0 pinned host master, less VRAM, and no PCIe body reads during prefill or decode). Headed and headless
+        // both start at 262,144.
         auto large16 = medium;
         large16.name = "16dense";
-        for (auto & [k, v] : large16.env) {
-            if (k == "LLAMA_LSA_RESIDENT_MIB") { v = "4500.0"; }
+        for (auto it = large16.env.begin(); it != large16.env.end(); ) {
+            if (it->first == "LLAMA_LSA_RESIDENT_MIB" || it->first == "GGML_CUDA_LSA_RESIDENT_STAGE") {
+                it = large16.env.erase(it);
+            } else {
+                ++it;
+            }
         }
         // 8 GB loop check: V07/PRESETS/SOL_HANDOFF.md, owner order 2026-11-17T04:03Z.
         // 0.7.1: the drafter is the mtp-dm.gguf overlay (127 MB sidecar beside the model, owner option B 2026-11-19)
@@ -122,7 +131,15 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 {"GGML_SJKVARN_TRELLIS_PREFILL_MIB", "16"}, {"GGML_SJKVARN_TRELLIS_WIDTH", "1"},
                 {"GGML_SJKVARN_TRELLIS_WIDTH_LSE", "1"},
                 {"LLAMA_MTP_DRAFT_COMPUTE_LEAN", "0"}, {"LLAMA_DRAFT_VOCAB_FULL_HEAD", "1"},
-                {"LLAMA_MODEL_OVERLAY_PATCH", "@model/mtp-dm.gguf"}, {"GGML_CUDA_GRAPH_MAX_ROWS", "16"}
+                {"LLAMA_MODEL_OVERLAY_PATCH", "@model/mtp-dm.gguf"}, {"GGML_CUDA_GRAPH_MAX_ROWS", "16"},
+                // AHEADON (V08-C2): the look-ahead LSA page copy also runs inside replayed CUDA graphs (graph cut right
+                // after each record-page decode attention), so the next layer's host-to-GPU page copy overlaps compute.
+                // Only 8dense engages it: it needs the record-page stage (GGML_CUDA_LSA_RESIDENT_STAGE > 0 with a pinned
+                // host master), which 10/12dense (stage 0), 16dense (KV on the card) and the ink/24 presets do not run.
+                // Same tokens (LG-T8-LSAAHEAD-IDENT-8dense IDENTICAL). 8dense, q88 docs ~100K, chat, temp 1, 5,120 tok,
+                // ABBA 6 seeds/arm: Taichi RTX 3090 300 W decode 47.46 -> 52.50 tok/s (+10.62%, 6/6), prefill -0.10%;
+                // HOME 3090 Ti 350 W +7.2% (4/4); Vast 3090 +13.88%. Kill switch: GGML_CUDA_LSA_AHEAD_GRAPHS=0.
+                {"GGML_CUDA_LSA_AHEAD_GRAPHS", "2"}
             }
         };
         tiny.fit_margin_mib = 500;
@@ -147,7 +164,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // arg.cpp when on, off with a warning if the file is missing.
         // Evidence: lanes/INKSMALL.md + INKSMALL2.md (S34d, RTX 3090 capped at 7,168/9,216/11,264 MiB).
         common_card_preset ink8 {
-            "8ink", "2026-11-23.4", "best known/recheck before ship", "", {
+            "8ink", "2026-12-03.1", "best known/recheck before ship", "", {
                 {"--ctx-size", "212992"}, {"--parallel", "1"}, {"--batch-size", "4096"},
                 {"--ubatch-size", "1024"}, {"--gpu-layers", "99"}, {"--flash-attn", "on"},
                 {"--cpu-moe", "1"}, {"--op-offload", "0"},
@@ -163,7 +180,23 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 {"LLAMA_FIT_PRESET_MIN_FREE_MIB", "1152"},
                 // fork (INKKV 0.7.4): the 1-sequence INKKV bias-chunk default is 1024 MiB (32K prefill +2.8%); the small
                 // cards keep 512 so their fits (sized with 512) do not move
-                {"LLAMA_INKKV_BIAS_MIB", "512"}
+                {"LLAMA_INKKV_BIAS_MIB", "512"},
+                // fork (ARENAFLIP): page-locked host experts (PINHOST auto: an anonymous arena copy of the mmap'd experts,
+                // page-locked, only when free RAM covers it + max(4 GiB, 10%) headroom; Linux only) and direct DMA uploads
+                // from them for the prompt streamer (no staging memcpy). Same tokens. HOME 3090 Ti 350 W, 8ink S34d, q88v2
+                // ~110-117K, 5,120 tok, chat temp 1, ABBA 6 seeds (LG-T7-ARENA-8ink-F): decode 55.64 -> 69.75 tok/s (+25.4%,
+                // 6/6), prefill 950 -> 1181 tok/s (+24%); 9.73 GiB page-locked. Kill switch: LLAMA_PINHOST=0.
+                {"LLAMA_PINHOST", "auto"},
+                {"LLAMA_INK_STREAM_DIRECT", "1"},
+                // fork (ELASTICON, elastic KV default on 8/10/12ink): the SJ-KVaRN record pages past the live context sit in a
+                // VMM buffer and are unmapped; the cache loan grows the expert cache onto them and gives them back (cache first,
+                // then the grown prompt rows) before the KV maps them (llama-kv-elastic.cpp). Boot and the fit run with every page
+                // mapped, so the worst case is today's footprint; KV contents are untouched. One sequence, one GPU, plain body only
+                // (-np > 1, LSA resident/host bodies, multi-GPU: off by construction). Same tokens (greedy identity 8/10/12ink at
+                // 100K, 10ink at 200K). S34d, chat, temp 1, 5,120 tok: 10ink HOME 3090 Ti 350 W 100K +16.2% / 205K +4.5% (3 seeds,
+                // real peak 10,016 <= 10,240 MiB; Vast 3090 +17.0%); 10ink 6-seed ABBA +15.0% / +17.1%; 8ink 6-seed ABBA +14.2%
+                // (real 7,982 <= 8,192); 12ink 6-seed ABBA +15.8% (real 11,046 <= 11,264). Kill switch: LLAMA_ELASTIC_KV=0.
+                {"LLAMA_ELASTIC_KV", "1"}
             }
         };
         // ink10/ink12 copy ink8, then take their own ctx (Jake's floor: 10/12 GB >= 250K) and prompt ceiling
@@ -176,11 +209,16 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         auto ink10 = ink8;
         ink10.name = "10ink";
         set_ctx(ink10, "262144");
+        // fork (ARENAFLIP, 10ink): PINHOST=auto + INK_STREAM_DIRECT=1 as on 8ink/12ink (copied from ink8). The 12-01 hold is lifted:
+        // TQF4-PINHOST-10ink-F6 (Vast RTX 3090 350 W, 10ink S34d, q88v2 ~100K, 5,120 tok, chat temp 1, ABBA 6 seeds/arm) decode
+        // 72.00 -> 75.36 tok/s (+4.66%, 6/6), prefill -0.02% (noise; the earlier 3-seed -2.31% screen did not repeat). Kill switch: LLAMA_PINHOST=0.
+        // UBLOAN (LLAMA_UBLOAN=1 -ub 2048) stays opt-in here until its KLD rows run with UBLOAN engaged (COORD 12-02)
+        ink10.version = "2026-12-03.1"; // ELASTICON: LLAMA_ELASTIC_KV=1 (ink8 table); 12-02.3 PINHOST=auto (F6 PASS)
         auto ink12 = ink8;
         ink12.name = "12ink";
         set_ctx(ink12, "262144");
         // 12 GB has room for the 2,048-row prompt step (INKSTREAM 11-23, X2 at 11,264, ladder reaches 2,048 rows: 100K
-        // prefill 968 tok/s); 8/10 GB stay at 1024 (the 2,048 step does not fit: 10ink needs 3,028 vs 1,408 MiB free)
+        // prefill 968 tok/s); 8/10 GB stay at 1024 (the 2,048 step does not fit: 10ink needs 3,028 vs 1,408 MiB free; LLAMA_UBLOAN=1 -ub 2048 opt-in)
         set_opt(ink12, "--ubatch-size", "2048");
         // fork (INKB1 on 12 GB): one layer-major call per prompt (LLAMA_INK_B1=1, -b 16384) streams each visit's experts
         // once for all of its ubatches instead of once per ubatch, with in-call checkpoints so a checkpoint spot does
@@ -191,14 +229,17 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // 2,249 tok/s, so resident core layers stay off. Kill switch: LLAMA_INK_B1=0 -b 4096.
         set_opt(ink12, "--batch-size", "16384");
         ink12.env.push_back({"LLAMA_INK_B1", "1"});
-        ink12.version = "2026-11-25.1";
+        ink12.version = "2026-12-03.1"; // ELASTICON: LLAMA_ELASTIC_KV=1 (ink8 table); ARENAFLIP defaults; UBLOAN opt-in (LLAMA_UBLOAN=1)
         // fork (INKSTACK): Inkling 2 Mini on a 24 GB card, one slot, the whole model on the GPU, DSpark drafter on.
-        // -b 2048 -ub 1024 (ladder on): at -c 262144 the NQ file runs out of VRAM at ub 2048 (rc8b boot check, RELREADY),
-        // and --parallel 1 keeps the server from picking 4 slots + a unified KV (500 on the first 262K request).
+        // -b 2048 -ub 1024 (ladder on): at -c 262144 the NQ file runs out of VRAM at a fixed ub 2048 (rc8b boot check, RELREADY),
+        // and --parallel 1 gives the entire context to one slot.
+        // fork (INKUB): with one slot and no -ub/-b, 24ink takes the 24 GB auto ub ceiling instead (arch table: inkling2
+        // 2048, -b 2048); the boot reserve and fit stay at 512 rows and the ladder steps prompt rows down to 1024/512
+        // when 2048 does not fit (NQ at depth). LLAMA_INK_UBAUTO=0 = the fixed -ub 1024 -b 2048 above.
         // LLAMA_RTB_COPYCTL=1 (opt-in, not in the profile until its speed gate passes): copy-first (span cap 32) under
         // the cost-model controller. The server reads this key before the rest of the profile env (resolved at model load).
         common_card_preset ink24 {
-            "24ink", "2026-11-24.1", "best known/recheck before ship", "", {
+            "24ink", "2026-12-03.1", "best known/recheck before ship", "", {
                 {"--ctx-size", "262144"}, {"--parallel", "1"}, {"--batch-size", "2048"},
                 {"--ubatch-size", "1024"}, {"--gpu-layers", "99"}, {"--flash-attn", "on"},
                 {"--cache-type-k", "sjkvarn4"}, {"--cache-type-v", "sjkvarn4"},
@@ -218,10 +259,12 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // it is off unless --card-drafter on (which then needs a smaller -c).
         auto ink24mu4 = ink24;
         ink24mu4.name = "24ink-mu4";
-        ink24mu4.version = "2026-11-25.1";
+        ink24mu4.version = "2026-12-03.1"; // CONCFIX: drafter kept when the estimate fits
         ink24mu4.status = "fit measured; 4-user 100K speed gate pending";
         set_ctx(ink24mu4, "425984");
         set_opt(ink24mu4, "--parallel", "4");
+        // -ub stays 512 (CONCFIX r6 review): at 1024 a memory update (a KV copy between slots, n > 1 requests) re-reserves
+        // at the full -ub over the whole 4 x 106K cache (AUDIT3 d174, fix behind LLAMA_MEMUPD_LADDER_RESERVE=1, off).
         set_opt(ink24mu4, "--ubatch-size", "512");
         // HOSTOVL LLAMA_PRESET_DRAFT_TB1=1 (default off): the drafter's batch threads to 1. A DSpark draft decode is an
         // 8-token batch whose only CPU work is a 1-row token-embedding lookup; an 8-thread team for it stalled 9-14 ms
@@ -230,16 +273,89 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
             ink24.options.push_back({"--spec-draft-threads-batch", "1"});
         }
         std::vector<common_card_preset> cards {large, large16, medium, small, tiny, ink8, ink10, ink12, ink24, ink24mu4};
+        // fork (UBALL, Jake 12-03: "make dynamic ub the default path. turned off by flag. we can have model specific peak
+        // caps"): every preset runs the dynamic ub ladder from a peak cap (common_init; the boot reserve and fit stay at
+        // LLAMA_UB_FIT_ROWS rows, the ladder halves the rows when they do not fit). A row in the arch table
+        // (ub.preset_caps, common/arch-defaults.cpp) overrides the cap for one model; -ub/-b, LLAMA_UB_CEILING win;
+        // --no-ub-auto (LLAMA_ARG_UB_AUTO=0) = the v0.8.0.1 rule (the fixed -ub/-b options above; one-slot 24dense keeps the
+        // arch-table ceiling as it did then); LLAMA_UBDEFAULT=0 = fixed options everywhere. Note: INKUB raised the inkling2
+        // table ceiling to 2048, so Inkling with no preset and -c differs from v0.8.0.1 under either switch (INKUB's change).
+        // Caps = the measured ceilings until a screen shows a higher one wins (handoffs/UBALL.md, per-preset table).
+        // 0 = the model's 24 GB ceiling from the arch table (ceiling_24g/batch_24g on a 24 GB-class card, as with no
+        // preset): 24dense one slot (qwen35 2048 = the arg.cpp one-slot rule; models without a row 4096) and 24ink
+        // (INKUB: inkling2 2048, 1024 when the fit leaves < LLAMA_INK_UB2048_MIB). 24dense several slots 1024;
+        // 16dense 4096, 10dense 2048 (verified 8,934 <= 9,216 MiB); 8dense/12dense stay at 512 until dense UBLOAN lands
+        // (raising ub_cap sizes the static SJ-KVaRN staging ring by 2*ub_cap -> +74/+171.5 MiB even when ub drops to 512);
+        // 8ink/10ink 1024 (UBCEIL2048 LOSS: decode -6.6%/-5.6% at 2048, the expert cache shrinks); 12ink 2048 (INKSTREAM X2);
+        // 24ink-mu4 512 (MU100K-FIT; 1024 waits on AUDIT3 d174).
+        for (auto & card : cards) {
+            const std::string & n = card.name;
+            card.ub_cap    = (n == "24dense" || n == "24ink") ? 0 :
+                             (n == "16dense") ? 4096 :
+                             (n == "10dense" || n == "12ink") ? 2048 :
+                             (n == "8ink" || n == "10ink") ? 1024 : 512;
+            card.ub_cap_mu = n == "24dense" ? 1024 : 0;
+        }
+        // fork (PRESET-CEILINGS): LLAMA_PRESET_UB_CEILING=<rows> (opt-in, 64..4096; unset, 0 or out of range = the table
+        // values) raises the -ub ceiling of every small-card preset and of 24dense to <rows>, and -b with it; a preset
+        // already at or above <rows> keeps its value. With the dynamic ub ladder (on in every preset) the boot reserve
+        // and the memory fit stay at LLAMA_UB_FIT_ROWS rows, so on the dense presets the ceiling takes no context: prompt
+        // rows above the fit rows come from free memory or the unused KV tail and go back before writing. The table
+        // values (24dense 1024 with several slots, 16/12/10/8dense 512) date from the fixed-ub fits. On 8ink/10ink the
+        // SWA KV and attention scratch are sized by n_swa + n_ubatch, so there a higher ceiling takes VRAM from the
+        // expert cache (see the INKSTREAM note above); 24ink-mu4 keeps its measured values (one-slot 24ink takes the auto ceiling, arg.cpp INKUB). An explicit
+        // -ub / -b still wins (arg.cpp), and one-slot 24dense keeps its own 2048 rule there.
+        std::vector<std::string> ceiled; // presets whose values the ceiling changed (their version says so below)
+        int ceil_rows = 0;
+        if (const char * e = std::getenv("LLAMA_PRESET_UB_CEILING"); e && e[0]) {
+            const int rows = std::atoi(e);
+            if (rows >= 64 && rows <= 4096) {
+                ceil_rows = rows;
+                for (auto & card : cards) {
+                    if (card.name == "24ink" || card.name == "24ink-mu4") {
+                        continue;
+                    }
+                    bool changed = false;
+                    for (auto & [opt, val] : card.options) {
+                        if ((opt == "--ubatch-size" || opt == "--batch-size") && std::atoi(val.c_str()) < rows) {
+                            val = std::to_string(rows);
+                            changed = true;
+                        }
+                    }
+                    if (card.ub_cap > 0 && card.ub_cap < rows) { // UBALL: the dynamic path's caps follow the raised -ub
+                        card.ub_cap = rows;
+                        changed = true;
+                    }
+                    if (card.ub_cap_mu > 0 && card.ub_cap_mu < rows) {
+                        card.ub_cap_mu = rows;
+                    }
+                    if (changed) {
+                        ceiled.push_back(card.name);
+                    }
+                }
+            }
+        }
         for (auto & card : cards) {
             if (string_ends_with(card.name, "ink") || card.name == "24ink-mu4") {
+                // [VOCABDEF] the DSpark shortlist reads its 32,768 ids with one get_rows of 1-wide rows: the packed
+                // (exact) kernel takes it from ~112 us to ~2 us a round. Only with the built-in list on.
+                if (common_speculative_dspark_vocab_auto()) {
+                    card.env.push_back({"GGML_CUDA_GET_ROWS_NARROW", "1"});
+                }
                 continue; // fork (INKSMALL2): Inkling profiles keep their own version and the model's sampling defaults
             }
             // 8dense and 12dense: CUDA graphs back on (HOSTGAP08 gates, V07/HOSTGAP08/RESULT.md)
-            card.version = card.name == "16dense" ? "2026-11-24.1" :
-                card.name == "8dense" || card.name == "12dense" ? "2026-11-21.1" : "2026-11-17.6";
+            card.version = card.name == "16dense" ? "2026-11-28.1" : card.name == "8dense" ? "2026-12-03.1" : // AHEADON
+                card.name == "12dense" ? "2026-11-21.1" : "2026-11-17.6";
             card.options.insert(card.options.end(), {
                 {"--temp", "1.0"}, {"--top-k", "20"}, {"--top-p", "0.95"}, {"--min-p", "0"}
             });
+        }
+        // a flagged run reports which table it ran: "<version>+ubceil<rows>" (unset = the table version, unchanged)
+        for (auto & card : cards) {
+            if (ceil_rows > 0 && std::find(ceiled.begin(), ceiled.end(), card.name) != ceiled.end()) {
+                card.version += "+ubceil" + std::to_string(ceil_rows);
+            }
         }
         return cards;
     }();
@@ -264,6 +380,31 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         }
     }
     throw std::invalid_argument("unknown card preset: expected 24dense, 16dense, 12dense, 10dense, 8dense, 24ink, 24ink-mu4, 12ink, 10ink, or 8ink");
+}
+
+std::string common_card_preset_multiuser_hint(const std::string & preset) {
+    const std::string base = string_ends_with(preset, "-headless") ? preset.substr(0, preset.size() - 9) : preset;
+    if (base.empty()) {
+        return "start with -np N for N requests at once";
+    }
+    if (base == "24dense") {
+        return "start with -np 2 to -np 4 for that many requests at once";
+    }
+    if (base == "24ink" || base == "24ink-mu4") {
+        return "start with -np 2 to -np 4 for that many requests at once (24ink-mu4 settings)";
+    }
+    return "this small-card preset serves one request at a time (several users are not supported yet on 8 to 16 GB cards)";
+}
+
+// FIT8: LLAMA_LSA_MAP as the process sees it (a card preset's "@model/" value or the shell's), when set and not a
+// readable file; empty otherwise. Log text only: LSA itself already turns off on a map it cannot open.
+std::string common_card_preset_lsa_map_missing() {
+    const char * map = std::getenv("LLAMA_LSA_MAP");
+    if (map == nullptr || map[0] == '\0') {
+        return {};
+    }
+    std::error_code ec;
+    return std::filesystem::is_regular_file(map, ec) ? std::string() : std::string(map);
 }
 
 std::string common_card_preset_apply_env(const common_params & params) {
@@ -314,6 +455,33 @@ std::string common_card_preset_apply_env(const common_params & params) {
             throw std::runtime_error("cannot set card preset environment: " + kv.first);
         }
         applied += " " + kv.first + "=" + value;
+    }
+    // fork (SMALLFIT, row 45v): LLAMA_SMALLFIT=1 (default off) sizes the 8/10/12ink expert cache to the fit line, not the
+    // card total (src/llama-smallfit.h); the line margin comes from the preset (headed 1024, headless 500 MiB)
+    const char * smallfit = std::getenv("LLAMA_SMALLFIT");
+    if (smallfit && smallfit[0] && std::string(smallfit) != "0" &&
+            (card.name == "8ink" || card.name == "10ink" || card.name == "12ink")) {
+        const bool headless = params.card_preset_headless || string_ends_with(params.card_preset, "-headless");
+        if (!std::getenv("LLAMA_SMALLFIT_MARGIN_MIB")) {
+            common_set_env("LLAMA_SMALLFIT_MARGIN_MIB",
+                    std::to_string(headless ? card.fit_margin_headless_mib : card.fit_margin_mib));
+        }
+        const char * margin = std::getenv("LLAMA_SMALLFIT_MARGIN_MIB");
+        applied += std::string(" LLAMA_SMALLFIT=") + smallfit + " LLAMA_SMALLFIT_MARGIN_MIB=" + (margin ? margin : "?");
+        // fork (SMALLFIT 45v-2): LLAMA_SMALLFIT_KVLEND=1 (default off) also lends the VRAM nothing reads at decode to the
+        // cache: the SJ-KVaRN record pages past the live context (LLAMA_ELASTIC_KV=1) and the window cache's prompt cells
+        // (LLAMA_INK_SWA_GROW=1); an explicit value of either wins. ELASTICON: the preset env above already sets
+        // LLAMA_ELASTIC_KV=1 on 8/10/12ink, so KVLEND only adds LLAMA_INK_SWA_GROW there (the applied line lists ELASTIC_KV twice)
+        const char * kvlend = std::getenv("LLAMA_SMALLFIT_KVLEND");
+        if (kvlend && kvlend[0] && std::string(kvlend) != "0") {
+            for (const char * name : { "LLAMA_ELASTIC_KV", "LLAMA_INK_SWA_GROW" }) {
+                if (!std::getenv(name)) {
+                    common_set_env(name, "1");
+                }
+                const char * v = std::getenv(name);
+                applied += std::string(" ") + name + "=" + (v ? v : "?");
+            }
+        }
     }
     return applied;
 }

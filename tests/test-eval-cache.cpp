@@ -3,6 +3,10 @@
 //   (tokens, checkpoints, speculative state), longest-prefix lookup, the refusal of a folder built for another key
 //   (naming the differing field), the format-version check, and skipping of corrupt / incomplete entries.
 
+#if defined(__GNUC__) && !defined(__clang__)
+// the replaced global operator new below returns malloc memory on purpose
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
 #include "server-common.h"
 #include "server-eval-cache.h"
 #include "server-prompt-cache-disk.h"

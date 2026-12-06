@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <cstring>
 #if defined(_MSC_VER) && defined(_M_X64)
+#include <immintrin.h>
 #include <intrin.h>
 #elif (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__)
 #include <cpuid.h>

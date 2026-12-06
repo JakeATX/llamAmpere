@@ -2,6 +2,7 @@
 #undef NDEBUG
 
 #include "speculative-copy-ctl.h"
+#include "speculative-copy-snap.h"
 #include "speculative-cost-depth.h"
 #include "sampling-hash.h"
 
@@ -263,32 +264,65 @@ static void test_ctl_random_text_stays_off() {
     assert(n_copy < 60);
 }
 
+static void test_set_env(const char * k, const char * v) {
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    if (v) {
+        setenv(k, v, 1);
+    } else {
+        unsetenv(k);
+    }
+#endif
+}
+
+static void test_setenv(const char * k, const char * v) {
+#ifdef _WIN32
+    _putenv_s(k, v);
+#else
+    setenv(k, v, 1);
+#endif
+}
+
+static void test_unsetenv(const char * k) {
+#ifdef _WIN32
+    _putenv_s(k, "");
+#else
+    unsetenv(k);
+#endif
+}
+
 static void test_flags_from_env() {
-    unsetenv("LLAMA_RTB_COPYCTL");
-    unsetenv("LLAMA_RTB_COPYCURSOR");
-    unsetenv("LLAMA_RTB_EDITCOPY");
+    test_unsetenv("LLAMA_RTB_COPYCTL");
+    test_unsetenv("LLAMA_RTB_COPYCURSOR");
+    test_unsetenv("LLAMA_RTB_EDITCOPY");
     assert(!rtb::copy_flags::from_env().any());
-    setenv("LLAMA_RTB_COPYCTL", "1", 1);
+    test_setenv("LLAMA_RTB_COPYCTL", "1");
     assert(rtb::copy_flags::from_env().ctl);
-    setenv("LLAMA_RTB_COPYCTL", "0", 1);
+    test_setenv("LLAMA_RTB_COPYCTL", "0");
     assert(!rtb::copy_flags::from_env().any());
-    unsetenv("LLAMA_RTB_COPYCTL");
+    test_unsetenv("LLAMA_RTB_COPYCTL");
     // span cap: CAP, else the older SPAN name, else 32; clamped to [1, hi]
-    unsetenv("LLAMA_RTB_COPYCTL_CAP");
-    unsetenv("LLAMA_RTB_COPYCTL_SPAN");
+    test_unsetenv("LLAMA_RTB_COPYCTL_CAP");
+    test_unsetenv("LLAMA_RTB_COPYCTL_SPAN");
     assert(rtb::copyctl_cap(128) == 32);
-    setenv("LLAMA_RTB_COPYCTL_SPAN", "48", 1);
+    assert(rtb::copyctl_cap(16) == 16);
+    test_setenv("LLAMA_RTB_COPYCTL_SPAN", "48");
     assert(rtb::copyctl_cap(128) == 48);
-    setenv("LLAMA_RTB_COPYCTL_CAP", "64", 1);
+    test_setenv("LLAMA_RTB_COPYCTL_CAP", "64");
     assert(rtb::copyctl_cap(128) == 64);
-    setenv("LLAMA_RTB_COPYCTL_CAP", "", 1);
+    test_setenv("LLAMA_RTB_COPYCTL_CAP", "");
     assert(rtb::copyctl_cap(128) == 48);
-    setenv("LLAMA_RTB_COPYCTL_CAP", "500", 1);
+    test_setenv("LLAMA_RTB_COPYCTL_CAP", "500");
     assert(rtb::copyctl_cap(128) == 128);
-    setenv("LLAMA_RTB_COPYCTL_CAP", "0", 1);
+    test_setenv("LLAMA_RTB_COPYCTL_CAP", "0");
     assert(rtb::copyctl_cap(128) == 1);
-    unsetenv("LLAMA_RTB_COPYCTL_CAP");
-    unsetenv("LLAMA_RTB_COPYCTL_SPAN");
+    test_setenv("LLAMA_RTB_COPYCTL_CAP", "nan");
+    assert(rtb::copyctl_cap(128) == 32);
+    test_setenv("LLAMA_RTB_COPYCTL_CAP", "inf");
+    assert(rtb::copyctl_cap(128) == 32);
+    test_unsetenv("LLAMA_RTB_COPYCTL_CAP");
+    test_unsetenv("LLAMA_RTB_COPYCTL_SPAN");
 }
 
 
@@ -464,6 +498,171 @@ static void test_hash_gumbel() {
     assert(rtb::hash_gumbel(1, 2, 3) != rtb::hash_gumbel(1, 3, 3));
 }
 
+// LLAMA_RTB_GDNSNAP policy: who may use it, and the span the one pre-span snapshot serves
+static void test_copy_snap() {
+    typedef rtb::copy_snap cs;
+    // the built-in MTP head alone with one slot, and only with the flag
+    assert( cs::eligible(true,  true,  false, 1));
+    assert(!cs::eligible(false, true,  false, 1));
+    assert(!cs::eligible(true,  false, false, 1));
+    assert(!cs::eligible(true,  true,  true,  1));
+    assert(!cs::eligible(true,  true,  false, 2));
+    // keep-base serves batches of n_rs_seq + 2 .. 2 * (n_rs_seq + 1) rows; the span is the batch minus the sampled token
+    assert(cs::keep_base_span(7) == 15);
+    assert(cs::keep_base_span(2) == 5);
+    assert(cs::keep_base_span(1) == 1); // no keep-base below 3 planes
+    assert(cs::keep_base_span(0) == 0);
+    // load-time clamp
+    assert(cs::clamp_first(32, 7, 0) == 15);
+    assert(cs::clamp_first(8,  7, 0) == 8);
+    assert(cs::clamp_first(32, 7, 24) == 24);
+    assert(cs::clamp_first(16, 7, 24) == 16);
+    assert(cs::clamp_first(0,  7, 0) == 0);
+    assert(cs::clamp_first(32, 0, 0) == 0);
+    // per-round cap: the memory's keep-base rows when it has them, else the snapshots
+    assert(cs::round_cap(7, 16, 0) == 15);
+    assert(cs::round_cap(7, 0,  0) == 7);
+    assert(cs::round_cap(7, 16, 24) == 24);
+    assert(cs::round_cap(7, 0,  4) == 4);
+    for (uint32_t n = 2; n <= 64; ++n) {
+        // a capped span's verify batch (span + 1) is inside the keep-base range of the memory (K < n <= 2K)
+        const uint32_t K = n + 1, rows = 2 * K;
+        const int32_t cap = cs::round_cap(n, rows, 0);
+        assert(cap == cs::keep_base_span(n));
+        assert((uint32_t) cap + 1 <= rows && (uint32_t) cap + 1 > K);
+    }
+#if !defined(_WIN32)
+    test_set_env("LLAMA_RTB_GDNSNAP", nullptr);
+    test_set_env("LLAMA_RTB_GDNSNAP_SPAN", nullptr);
+    assert(!cs::requested());
+    assert(cs::span_env() == 0);
+    test_set_env("LLAMA_RTB_GDNSNAP", "1");
+    test_set_env("LLAMA_RTB_GDNSNAP_SPAN", "500");
+    assert(cs::requested());
+    assert(cs::span_env() == cs::SPAN_MAX);
+    test_set_env("LLAMA_RTB_GDNSNAP", "0");
+    assert(!cs::requested());
+    test_set_env("LLAMA_RTB_GDNSNAP", nullptr);
+    test_set_env("LLAMA_RTB_GDNSNAP_SPAN", nullptr);
+#endif
+}
+
+// LLAMA_RTB_GDNSNAP_DFT policy: a DFlash drafter file with one slot, independent of the MTP-head flag
+static void test_copy_snap_dft() {
+    typedef rtb::copy_snap cs;
+    assert( cs::eligible_dft(true,  true,  true,  1));
+    assert(!cs::eligible_dft(false, true,  true,  1));
+    assert(!cs::eligible_dft(true,  false, true,  1)); // DSpark / MTP / n-gram: not this form
+    assert(!cs::eligible_dft(true,  true,  false, 1)); // no file
+    assert(!cs::eligible_dft(true,  true,  true,  2));
+    // the MTP form never takes a file drafter, so the two never engage together
+    for (int f = 0; f < 2; ++f) {
+        for (int m = 0; m < 2; ++m) {
+            for (int d = 0; d < 2; ++d) {
+                assert(!(cs::eligible(f, m, true, 1) && cs::eligible_dft(f, d, true, 1)));
+            }
+        }
+    }
+#if !defined(_WIN32)
+    test_set_env("LLAMA_RTB_GDNSNAP_DFT", nullptr);
+    test_set_env("LLAMA_RTB_GDNSNAP", nullptr);
+    assert(!cs::requested_dft());
+    test_set_env("LLAMA_RTB_GDNSNAP_DFT", "1");
+    assert(cs::requested_dft());
+    assert(!cs::requested()); // separate flags
+    test_set_env("LLAMA_RTB_GDNSNAP_DFT", "0");
+    assert(!cs::requested_dft());
+    test_set_env("LLAMA_RTB_GDNSNAP_DFT", nullptr);
+#endif
+}
+
+// LLAMA_RTB_COPYCTL_PROBE: the HOME 3090 Ti 24ink edit case. Drafter rounds 16.5 ms over 5 rows (3.8 ms/token), high
+// copy rates, and the only timed copy width a cold 16-row pass of 130 ms (warm: ~45 ms). Without the probe the
+// controller never copies again; with it, probes re-time the width within the budget and copying resumes.
+static void test_ctl_cold_probe() {
+    // true warm pass time by rows (what the card does once a width is warm)
+    auto warm = [](int rows) { return 12.0 + 1.85 * rows; };
+    for (int probe : {0, 1}) {
+        rtb::copy_ctl c;
+        c.probe_on = probe != 0;
+        for (int i = 0; i < 6; ++i) {
+            c.time_alt(16.5, 4, 5);
+        }
+        for (int b = 0; b < 4; ++b) {
+            c.r[1].first[b] = 0.95;
+        }
+        c.r[1].next = 0.99;
+        c.time_copy(16, 140.0); // graph record (not counted)
+        c.time_copy(16, 130.0); // cold
+        int copies = 0, probes0 = 0;
+        for (int round = 0; round < 2000; ++round) {
+            int W = c.choose(32, 3, false, false);
+            if (W == 0) {
+                W = c.probe(32, 3, false, false);
+                probes0 += W > 0;
+            }
+            if (W > 0) {
+                ++copies;
+                const int rows = W + 1;
+                c.time_copy(rows, c.t_n[rows] < 2 ? 3.0 * warm(rows) : warm(rows)); // each new width: one cold pass
+            } else {
+                c.time_alt(16.5, 4, 5);
+            }
+        }
+        printf("  cold probe=%d: copies %d of 2000, probes %d, w16 %.1f ms, factor %.0f\n", probe, copies, probes0,
+               c.t_n[16] > 1 ? c.t_ms[16] : -1.0, c.probe_factor);
+        if (probe) {
+            assert(copies > 1000);          // copying resumed
+            assert(probes0 >= 1 && probes0 < 60);
+        } else {
+            assert(copies == 0);            // the bug: never copies again
+        }
+    }
+    // warm timing: a cold first pass is replaced by the warm minimum with the flag, kept in the EWMA without it
+    for (int probe : {0, 1}) {
+        rtb::copy_ctl c;
+        c.probe_on = probe != 0;
+        c.time_copy(16, 140.0);
+        c.time_copy(16, 130.0);
+        c.time_copy(16, 45.0);
+        c.time_copy(16, 46.0);
+        printf("  warm min probe=%d: w16 %.1f ms\n", probe, c.t_ms[16]);
+        assert(probe ? c.t_ms[16] == 45.0 : c.t_ms[16] > 90.0);
+    }
+    // a width that really is slow: probes back off and stay within the budget
+    {
+        rtb::copy_ctl c;
+        c.probe_on = true;
+        for (int i = 0; i < 6; ++i) {
+            c.time_alt(16.5, 4, 5);
+        }
+        for (int b = 0; b < 4; ++b) {
+            c.r[1].first[b] = 0.95;
+        }
+        c.r[1].next = 0.99;
+        double ms_probe = 0.0, ms_alt = 0.0;
+        int n_probe = 0;
+        for (int round = 0; round < 20000; ++round) {
+            int W = c.choose(32, 3, false, false);
+            if (W == 0) {
+                W = c.probe(32, 3, false, false);
+            }
+            if (W > 0) {
+                ++n_probe;
+                const double t = 400.0 + 10.0 * (W + 1);
+                ms_probe += t;
+                c.time_copy(W + 1, t);
+            } else {
+                ms_alt += 16.5;
+                c.time_alt(16.5, 4, 5);
+            }
+        }
+        printf("  slow width: %d probes, probe share %.4f, factor %.0f\n", n_probe, ms_probe / (ms_probe + ms_alt), c.probe_factor);
+        assert(ms_probe / (ms_probe + ms_alt) < 0.04);
+        assert(c.probe_factor >= 2.0);
+    }
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("test-speculative-copy-ctl\n");
@@ -471,11 +670,14 @@ int main() {
     test_index_matches_reference();
     test_cursor_follows_source();
     test_ctl_choice();
+    test_ctl_cold_probe();
     test_edit_rules();
     test_ctl_random_text_stays_off();
     test_cost_depth();
     test_req_depth();
     test_hash_gumbel();
+    test_copy_snap();
+    test_copy_snap_dft();
     printf("OK\n");
     return 0;
 }

@@ -6,6 +6,7 @@
 #include "ggml-impl.h"
 #include "ggml-cuda.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -882,27 +883,62 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
     const __hip_fp8_e4m3_fnuz xf = *reinterpret_cast<const __hip_fp8_e4m3_fnuz *>(&bits);
     return static_cast<float>(xf) / 2;
-#else
-#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= 900
+#elif defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= 900
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
     const __nv_fp8_e4m3 xf = *reinterpret_cast<const __nv_fp8_e4m3 *>(&bits);
     return static_cast<float>(xf) / 2;
+#elif !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Branchless, bit-exact UE4M3 -> FP32 (* 0.5 for kvalues_mxfp4 2x convention) on SM < 9.0 (e.g. SM 8.6):
+    //   x == 0x7F -> 0.0f (NaN mapped to 0, matching CPU ggml_ue4m3_to_fp32 across all 256 uint8_t values).
+    //   bits = (x & 0x7F) << 20 places UE4M3 exp in FP32 exp[3:0] and man in FP32 man[22:20]:
+    //     exp == 0 (subnormal): FP32 subnormal man * 2^-129; * 2^119 = man * 2^-10
+    //     exp >= 1 (normal):    FP32 normal (1 + man/8) * 2^(exp - 127); * 2^119 = (1 + man/8) * 2^(exp - 8)
+    //   Explicit PTX mul.rn.f32 (no .ftz) preserves FP32 subnormals even under -use_fast_math
+    //   and executes on the full-rate FP32 FMA pipe (5 SASS insns total, 0 BRA, 0 MUFU).
+    const uint32_t ux   = x;
+    const uint32_t bits = (ux == 0x7Fu) ? 0u : ((ux << 20) & 0x07F00000u);
+    float out;
+    asm("mul.rn.f32 %0, %1, 0f7B000000;" : "=f"(out) : "f"(__uint_as_float(bits))); // 0x7B000000 == 2^119
+    return out;
 #else
-    if (x == 0 || (x == 0x7F && x != 0xFF)) { // Convert NaN to 0.0f
-        return 0.0f;
-    }
-    const int exp = (x >> 3) & 0xF;
-    const int man = x & 0x7;
-    float raw;
-    if (exp == 0) {
-        raw = ldexpf((float) man, -9);
-    } else {
-        raw = ldexpf(1.0f + (float) man / 8.0f, exp - 7);
-    }
-    return static_cast<float>(raw / 2);
-#endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP)
-#endif // defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE) && HIP_VERSION >= 60200000
+    // Portable branchless FP16-convert fallback for non-CDNA3 HIP / MUSA (cvt.f32.f16 preserves FP16 subnormals):
+    //   FP16((x & 0x7F) << 7) = raw_ue4m3(x) * 2^-8 = (raw_ue4m3(x) / 2) * 2^-7; multiply by 128.0f (2^7).
+    const uint32_t ux = x;
+    const uint32_t u  = (ux == 0x7Fu) ? 0u : (ux & 0x7Fu);
+    return __half2float(__ushort_as_half((uint16_t)(u << 7))) * 128.0f;
+#endif
 }
+
+// Extract and decode byte `sub` (0..3, compile-time template parameter) from a packed uint32_t of UE4M3 scales.
+// Avoids intermediate byte-extraction shifts before shifting into FP32 bit position 20..26.
+template <int sub>
+static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32_packed(uint32_t packed) {
+    static_assert(sub >= 0 && sub <= 3, "sub must be in 0..3");
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (!defined(FP8_AVAILABLE) || __CUDA_ARCH__ < 900)
+    constexpr uint32_t mask_b = 0xFFu << (8 * sub);
+    constexpr uint32_t nan_b  = 0x7Fu << (8 * sub);
+    uint32_t shifted;
+    if constexpr (sub == 0) {
+        shifted = (packed << 20) & 0x07F00000u;
+    } else if constexpr (sub == 1) {
+        shifted = (packed << 12) & 0x07F00000u;
+    } else if constexpr (sub == 2) {
+        shifted = (packed << 4)  & 0x07F00000u;
+    } else {
+        shifted = (packed >> 4)  & 0x07F00000u;
+    }
+    const uint32_t bits = ((packed & mask_b) == nan_b) ? 0u : shifted;
+    float out;
+    asm("mul.rn.f32 %0, %1, 0f7B000000;" : "=f"(out) : "f"(__uint_as_float(bits))); // 2^119
+    return out;
+#else
+    return ggml_cuda_ue4m3_to_fp32((uint8_t) (packed >> (8 * sub)));
+#endif
+}
+
+// GGML_CUDA_LOWBIT_INK=0 (runtime kill switch): the NVFP4 MoE kernels (nvfp4moe / nvfp4mt) and k_ait_mmq launch their
+// int/v0.8-cand variants. Unset or 1 = the in-kernel lowbit swaps (default). Defined in nvfp4moe.cu.
+bool ggml_cuda_lowbit_ink();
 
 static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8_t x) {
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -1016,6 +1052,12 @@ static const uint3 init_fastdiv_values(uint64_t d_64) {
     uint32_t L = 0;
     while (L < 32 && (uint32_t{ 1 } << L) < d) {
         L++;
+        if (L == 32) {
+            // Shifting uint32_t by 32 to the right is undefined behavior.
+            // On NVIDIA it will produce 0.
+            // On AMD the value by which is shifted is masked with & 31 so it is shifting by 0 bits.
+            GGML_ABORT("undefined behavior in fastdiv");
+        }
     }
 
     uint32_t mp = (uint32_t) ((uint64_t{ 1 } << 32) * ((uint64_t{ 1 } << L) - d) / d + 1);
@@ -1343,8 +1385,12 @@ const ggml_cuda_device_info & ggml_cuda_info();
 void ggml_cuda_set_device(int device);
 int ggml_cuda_get_device();
 bool ggml_cuda_host_pin_contains(const void * ptr, size_t size);
+// Host-to-device copy split at host registration boundaries (pinned and pageable parts copied separately).
+cudaError_t ggml_cuda_memcpy_h2d_async(void * dst, const void * src, size_t bytes, cudaStream_t stream, bool * split = nullptr);
 cudaError_t ggml_cuda_host_register(void * ptr, size_t size, unsigned int flags);
 void ggml_cuda_host_unregister(void * ptr);
+// unregister several pointers after a single drain of all devices (same per-pointer rules as ggml_cuda_host_unregister)
+void ggml_cuda_host_unregister_batch(void * const * ptrs, size_t n);
 
 // raw device allocation, honors GGML_CUDA_ENABLE_UNIFIED_MEMORY. free with cudaFree
 cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device);
@@ -1431,10 +1477,24 @@ static inline bool ggml_cuda_graphs_disabled_by_env() {
     return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
 }
 
+#ifdef USE_CUDA_GRAPH
+// [GRAPHSHARE] GGML_CUDA_GRAPH_SHARE=1: one executable held by every cached graph of one topology class (graph-share.h).
+// loaded_id = the graph whose parameters the executable holds now (0 = unknown, the next launch updates it first).
+struct ggml_cuda_graph_shared_exec {
+    cudaGraphExec_t exec = nullptr;
+    uint64_t loaded_id = 0;
+    ~ggml_cuda_graph_shared_exec() {
+        if (exec != nullptr) {
+            CUDA_CHECK(cudaGraphExecDestroy(exec));
+        }
+    }
+};
+#endif
+
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
-        if (instance != nullptr) {
+        if (instance != nullptr && !share) { // [GRAPHSHARE] a shared executable is destroyed with its last holder
             CUDA_CHECK(cudaGraphExecDestroy(instance));
         }
         for (cudaGraphExec_t exec : chunk_tail) {
@@ -1446,6 +1506,10 @@ struct ggml_cuda_graph {
     }
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t instance = nullptr;
+    // [GRAPHSHARE] with share set, instance == share->exec (not owned here); share_id is unique per cached graph
+    std::shared_ptr<ggml_cuda_graph_shared_exec> share;
+    uint64_t share_class = 0;
+    uint64_t share_id = 0;
     // [GLCHUNK] GGML_CUDA_GRAPH_CHUNK: with cuts, graph / instance hold the first chunk and chunk_tail the executables of the
     // chunks after it, launched in order
     std::vector<cudaGraphExec_t> chunk_tail;
@@ -1458,8 +1522,10 @@ struct ggml_cuda_graph {
     uint64_t uid = 0;
     uint64_t moe_cache_generation = 0;
     uint64_t lsa_j3_generation = 0; // GGML_CUDA_LSA_J3_GRAPHS: see ggml_cuda_lsa_j3_generation
+    std::vector<int> chunk_cut_node; // GGML_CUDA_LSA_AHEAD_GRAPHS: first node of each tail chunk (empty unless the flag is on)
     int64_t last_used_time = 0;
     int stable_calls = 0; // warmup: calls in a row with no property change (GGML_CUDA_GRAPH_WARMUP)
+    uint64_t row_sig = 0; // GGML_CUDA_GRAPH_SUPERSEDE: first/last node op + shape at warmup (0 = not set)
     bool recaptured_last = false; // [HOSTGAP08] the last call re-captured a warm graph at once (GGML_CUDA_GRAPH_FAST_RECAPTURE)
     struct node_properties {
         ggml_tensor node;
@@ -1469,6 +1535,7 @@ struct ggml_cuda_graph {
         uint64_t kv_stream_generation;
     };
     std::vector<node_properties> node_props;
+    uint64_t nvfp4p_generation = 0; // GGML_CUDA_NVFP4_PLANAR: layout change invalidation
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = ggml_cuda_graphs_disabled_by_env();
@@ -1634,11 +1701,20 @@ struct ggml_cuda_stream_context {
 #define GGML_CUDA_CONV_RING_MAX_T   8  // widest ubatch (tokens per sequence) the fused kernel takes
 #define GGML_CUDA_CONV_RING_MAX_WIN 8  // snapshot windows per ssm_conv
 
+// [CONVSPAN] LLAMA_INKLING2_CONV_SPAN=1 (default off): single-plane wide conv-state span layout.
+// Read dynamically so in-process tests can toggle the flag; hot flag-off paths guard on shape or has_span first.
+static inline bool ggml_cuda_conv_span_enabled() {
+    const char * e = getenv("LLAMA_INKLING2_CONV_SPAN");
+    return e != nullptr && *e != '\0' && atoi(e) != 0;
+}
+
 struct ggml_cuda_conv_ring_window {
     float *         dst        = nullptr; // static copy: sequence 0's row; ring: row 0 of the cache matrix
     const int32_t * rows       = nullptr; // ring: cache row of each sequence (set_rows indices); nullptr: static
     int64_t         row_stride = 0;       // floats: static, between sequences; ring, between cache rows
     int             s_idx      = 0;       // first conv-input column of the window
+    int             n_cols     = 3;       // floats written per channel (d_conv - 1 for legacy; span_cols for conv_span)
+    int64_t         ch_stride  = 3;       // floats between channels in dst (d_conv - 1 for legacy; span_w for conv_span)
 };
 
 struct ggml_cuda_conv_ring_args {
@@ -1650,6 +1726,7 @@ struct ggml_cuda_conv_ring_args {
     int64_t       x_nb1    = 0;
     int64_t       x_nb2    = 0;
     int           n_win    = 0;
+    bool          has_span = false;       // true only when LLAMA_INKLING2_CONV_SPAN is on and a window uses the 3D span layout
     ggml_cuda_conv_ring_window win[GGML_CUDA_CONV_RING_MAX_WIN]; // in graph order: a later window wins a shared address
 };
 
@@ -1667,6 +1744,37 @@ struct ggml_backend_cuda_context {
 #endif
     bool scratch_borrowed = false;
     void * borrowed_blas_workspace = nullptr;
+
+    // fork (Q4ARCH-G4): shared cuBLAS/cuBLASLt handle + workspace for a serialized peer context on the same device
+    struct shared_blas_t {
+        int device = -1;
+        cublasHandle_t handle = nullptr;
+        void * workspace = nullptr;
+        size_t workspace_size = 0;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+        cublasLtHandle_t lt_handle = nullptr;
+#endif
+        // host-thread mutex and cross-stream completion event so two contexts can never overlap cuBLAS/workspace use
+        std::mutex mtx;
+        cudaEvent_t last_done = nullptr;
+        uint64_t last_ctx_id = 0;
+        ~shared_blas_t() {
+            if (device < 0) { return; }
+            ggml_cuda_set_device(device);
+            if (last_done != nullptr) { CUDA_CHECK(cudaEventDestroy(last_done)); }
+            if (handle != nullptr) { CUBLAS_CHECK(cublasDestroy(handle)); }
+            if (workspace != nullptr) { CUDA_CHECK(cudaFree(workspace)); }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+            if (lt_handle != nullptr) { CUBLAS_CHECK(cublasLtDestroy(lt_handle)); }
+#endif
+        }
+    };
+    static uint64_t next_ctx_id() {
+        static std::atomic<uint64_t> seq{1};
+        return seq.fetch_add(1, std::memory_order_relaxed);
+    }
+    const uint64_t ctx_id = next_ctx_id();
+    std::shared_ptr<shared_blas_t> shared_blas[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
 
     int curr_stream_no = 0;
 
@@ -1697,6 +1805,7 @@ struct ggml_backend_cuda_context {
         int n_qtiles = 0;
         int n_ktiles = 0;
     } i8qk_flags;
+    std::vector<retired_buf> i8qk_flags_retired; // outgrown i8qk_flags buffers, freed in release_scratch
     const ggml_cgraph * i8qk_mask_graph = nullptr;
 
     // Two entries: a layer can quantize one activation in both layouts (IQ4_XS swizzled and plain)
@@ -1945,13 +2054,14 @@ struct ggml_backend_cuda_context {
     std::vector<gdn_replay_direct_entry> gdn_replay_directs;
 
     // [ROUNDFIX] lightning_indexer nodes whose pooled-key GET_ROWS gather is skipped (GGML_CUDA_LID_GATHER=1):
-    // the vec launch reads key i from base + rows[i] * row_stride (F16 rows) instead of src[1].
+    // the vec/rows launch reads key i from base + rows[i] * row_stride (F16 or Q8_0 rows) instead of src[1].
     // Filled by ggml_cuda_lid_gather_plan at the start of each evaluation, cleared at its end.
     struct lid_gather_entry {
         const ggml_tensor * lid        = nullptr;
         const char *        base       = nullptr;
         const int32_t *     rows       = nullptr;
-        size_t              row_stride = 0;       // bytes
+        size_t              row_stride = 0; // bytes
+        ggml_type           cache_type = GGML_TYPE_F16;
         bool                used       = false;
     };
     std::vector<lid_gather_entry> lid_gathers;
@@ -1967,19 +2077,59 @@ struct ggml_backend_cuda_context {
 
 #ifdef USE_CUDA_GRAPH
     std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    // [GRAPHSHARE] topology class -> the executable its graphs share (GGML_CUDA_GRAPH_SHARE=1; empty when off)
+    std::unordered_map<uint64_t, std::weak_ptr<ggml_cuda_graph_shared_exec>> graph_share;
 
-    // GGML_CUDA_GRAPH_MAX=N (default 64): most graphs kept; the least recently used is evicted (and logged) past it
-    static size_t max_cuda_graphs() {
+    // Minimum CUDA graph cache size (raised automatically for multi-subgraph tensor-split runs).
+    size_t graph_cache_min = 64;
+
+    // GGML_CUDA_GRAPH_MAX=N (default 64): explicit env override; 0 means unset
+    static size_t env_max_cuda_graphs() {
         static const size_t v = [] {
             const char * s = getenv("GGML_CUDA_GRAPH_MAX");
-            const int n = s ? atoi(s) : 64;
-            return (size_t) (n > 0 ? n : 64);
+            const int n = s ? atoi(s) : 0;
+            return (size_t) (n > 0 ? n : 0);
         }();
         return v;
     }
 
+    // GGML_CUDA_GRAPH_MAX=N (default 64): most graphs kept; the least recently used is evicted (and logged) past it
+    static size_t max_cuda_graphs() {
+        const size_t env_v = env_max_cuda_graphs();
+        return env_v > 0 ? env_v : 64;
+    }
+
+    // Effective per-context graph cap: explicit GGML_CUDA_GRAPH_MAX wins, else max(64, graph_cache_min).
+    size_t effective_max_cuda_graphs() const {
+        const size_t env_v = env_max_cuda_graphs();
+        return env_v > 0 ? env_v : std::max<size_t>(64, graph_cache_min);
+    }
+
     int64_t last_graph_eviction_sweep = 0;
     uint64_t n_lru_evictions = 0;
+
+    // GGML_CUDA_GRAPH_SUPERSEDE=1 (opt-in, default off; ggml_cuda_graph_supersede_on in ggml-cuda.cu): called when
+    // `keep` finishes warmup and is about to be captured. Every other cached graph that holds an executable, has the
+    // same row signature (first/last node op + shape, node count left out) and has not been looked up for min_idle_us
+    // is erased, which destroys its executable. A decode / verify graph whose node count grows with the fill gets a
+    // new key and a new executable while the old one stays for GGML_CUDA_GRAPH_EVICT_S; on an 8 GB card each such step
+    // is ~20 MiB of driver memory (after a checkpoint restore: +24..56 MiB over the fresh fit). Speed only: an erased
+    // shape that comes back warms up and captures again.
+    size_t supersede_cuda_graphs(const ggml_cuda_graph * keep, uint64_t row_sig, int64_t min_idle_us) {
+        const int64_t time_now = ggml_time_us();
+        size_t n = 0;
+        for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
+            const ggml_cuda_graph * g = it->second.get();
+            if (g != keep && g->instance != nullptr && g->row_sig == row_sig &&
+                    time_now - g->last_used_time >= min_idle_us) {
+                it = cuda_graphs.erase(it);
+                n++;
+            } else {
+                ++it;
+            }
+        }
+        return n;
+    }
 
     ggml_cuda_graph * cuda_graph(uint64_t graph_key) {
         const int64_t time_now = ggml_time_us();
@@ -2005,7 +2155,8 @@ struct ggml_backend_cuda_context {
 
         auto it = cuda_graphs.find(graph_key);
         if (it == cuda_graphs.end()) {
-            while (cuda_graphs.size() >= max_cuda_graphs()) {
+            const size_t cap = effective_max_cuda_graphs();
+            while (cuda_graphs.size() >= cap) {
                 auto lru = cuda_graphs.begin();
                 for (auto c = cuda_graphs.begin(); c != cuda_graphs.end(); ++c) {
                     if (c->second->last_used_time < lru->second->last_used_time) {
@@ -2017,7 +2168,7 @@ struct ggml_backend_cuda_context {
                 ++n_lru_evictions;
                 if (ggml_cuda_graph_log_on() && (n_lru_evictions <= 256 || n_lru_evictions % 1024 == 0)) {
                     GGML_LOG_INFO("cuda_graph: evict lru key %016llx (cap %zu, eviction %llu), unused %lld ms, instance %d\n",
-                        (unsigned long long) lru->first, max_cuda_graphs(), (unsigned long long) n_lru_evictions,
+                        (unsigned long long) lru->first, cap, (unsigned long long) n_lru_evictions,
                         (long long) ((time_now - lru->second->last_used_time) / 1000), (int) (lru->second->instance != nullptr));
                 }
                 cuda_graphs.erase(lru);
@@ -2074,6 +2225,11 @@ struct ggml_backend_cuda_context {
     ggml_cuda_stream_context & stream_context() { return concurrent_stream_context; }
 
     cublasHandle_t cublas_handle() {
+        if (auto & sb = shared_blas[device][curr_stream_no]) {
+            GGML_ASSERT(!scratch_borrowed);
+            CUBLAS_CHECK(cublasSetStream(sb->handle, stream()));
+            return sb->handle;
+        }
         if (cublas_handles[device][curr_stream_no] == nullptr) {
             GGML_ASSERT(!scratch_borrowed);
             ggml_cuda_set_device(device);
@@ -2098,6 +2254,13 @@ struct ggml_backend_cuda_context {
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
     cublasLtHandle_t cublaslt_handle() {
+        if (auto & sb = shared_blas[device][curr_stream_no]) {
+            if (sb->lt_handle == nullptr) {
+                ggml_cuda_set_device(device);
+                CUBLAS_CHECK(cublasLtCreate(&sb->lt_handle));
+            }
+            return sb->lt_handle;
+        }
         if (cublaslt_handles[device] == nullptr) {
             ggml_cuda_set_device(device);
             CUBLAS_CHECK(cublasLtCreate(&cublaslt_handles[device]));
@@ -2250,7 +2413,7 @@ static bool ggml_cuda_kernel_can_use_pdl(const void * kernel) {
 
 #endif //defined(GGML_CUDA_USE_PDL)
 
-// PDL and __restrict__ need to be mutually exclusive, see https://github.com/ggml-org/llama.cpp/pull/24030
+// PDL and __restrict__ need to be mutually exclusive, see https://github.com/ggml-org/llama.cpp/pull/24030. Expands per pass (host pass has no __CUDA_ARCH__): use it on locals in a kernel body, never on a __global__ parameter (host stub and kernel signatures would differ on sm_90+, issue #145).
 # if (defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER)
 # define GGML_CUDA_RESTRICT
 # else

@@ -19,6 +19,7 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
+#include <atomic>
 
 template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool compact_q5g6, bool early_v>
 static void ggml_cuda_flash_attn_ext_mma_turbo_case_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -56,16 +57,11 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_case_impl(ggml_backend_cuda_conte
     const size_t nbytes_shared_mask      = query_layout::mask_rows * (nbatch_fa/2 + 4)                       * sizeof(half2);
     const size_t nbytes_shared_combine   = nwarps*cols_per_warp * (nbatch_combine + 4)                    * sizeof(half2);
 
+    const bool has_kv_rows = ggml_flash_attn_ext_get_kv_rows(dst) != nullptr;
+    const bool turbo_stage = ggml_cuda_fattn_turbo_stage<DKQ, DV, ncols2, type_K, type_V>();
     const size_t nbytes_shared_KV = nbytes_shared_KV_1stage;
-
-    size_t nbytes_shared_total = std::max(nbytes_shared_combine, Q_in_reg ?
-        std::max(nbytes_shared_Q,  nbytes_shared_KV + nbytes_shared_mask) :
-                 nbytes_shared_Q + nbytes_shared_KV + nbytes_shared_mask);
+    size_t raw_bytes = 0;
     if constexpr (ggml_cuda_fattn_turbo_stage<DKQ, DV, ncols2, type_K, type_V>()) {
-        // raw compressed-tile staging buffers after the Q/KV/mask region (offset mirrored in the kernel)
-        const size_t stage_off = ggml_cuda_fattn_align16((int) (Q_in_reg ?
-            std::max(nbytes_shared_Q, nbytes_shared_KV + nbytes_shared_mask) :
-            nbytes_shared_Q + nbytes_shared_KV + nbytes_shared_mask));
         // q8_0 K rows (272 B) and q8_0 V rows are copied with 16-byte cp.async; tq6_0/tq5_0 K rows (196/164 B) and
         // turbo3 V rows (100 B) with 4-byte cp.async, since per-head rows are only 4-byte aligned
         constexpr int k_align = (type_K == GGML_TYPE_TQ6_0 || type_K == GGML_TYPE_TQ5_0) ? 4 : 16;
@@ -74,8 +70,17 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_case_impl(ggml_backend_cuda_conte
         GGML_ASSERT(dst->src[1]->nb[1] % k_align == 0 && dst->src[1]->nb[2] % k_align == 0 && ((uintptr_t) dst->src[1]->data) % k_align == 0);
         GGML_ASSERT(!stage_v || (dst->src[2]->nb[1] % v_align == 0 && dst->src[2]->nb[2] % v_align == 0 && ((uintptr_t) dst->src[2]->data) % v_align == 0));
         const size_t extra_v = early_v ? nbatch_fa * ggml_cuda_fattn_turbo_stage_v_pitch<DV, type_V>() : 0;
-        nbytes_shared_total = std::max(nbytes_shared_total, stage_off + (size_t) ggml_cuda_fattn_turbo_stage_bytes<DKQ, DV, ncols2, type_K, type_V>(nbatch_fa) + extra_v);
+        raw_bytes = (size_t) ggml_cuda_fattn_turbo_stage_bytes<DKQ, DV, ncols2, type_K, type_V>(nbatch_fa) + extra_v;
     }
+
+    const size_t nbytes_shared_total = ggml_cuda_fattn_mma_compute_smem_layout(
+        Q_in_reg, nbytes_shared_Q, nbytes_shared_KV, nbytes_shared_mask, nbytes_shared_combine,
+        turbo_stage, raw_bytes, has_kv_rows, nbatch_fa).nbytes_total;
+    const size_t nbytes_attr_kvrows = ggml_cuda_fattn_mma_compute_smem_layout(
+        Q_in_reg, nbytes_shared_Q, nbytes_shared_KV, nbytes_shared_mask, nbytes_shared_combine,
+        turbo_stage, raw_bytes, true, nbatch_fa).nbytes_total;
+    // raise the limit to the kv_rows size only when a kv_rows launch needs it (stock launches keep their own size)
+    const size_t nbytes_attr = has_kv_rows ? nbytes_attr_kvrows : nbytes_shared_total;
 
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
@@ -85,33 +90,58 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_case_impl(ggml_backend_cuda_conte
 #else
     using fattn_kernel_ptr_t = fattn_kernel_t;
 #endif // defined(GGML_USE_HIP)
+    auto raise_smem = [id, nbytes_attr](fattn_kernel_t fn, std::atomic<size_t> & raised) {
+#if !defined(GGML_USE_MUSA)
+        if (raised.load(std::memory_order_acquire) < nbytes_attr) {
+            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fn), cudaFuncAttributeMaxDynamicSharedMemorySize, (int) nbytes_attr));
+            raised.store(nbytes_attr, std::memory_order_release);
+        }
+#else
+        GGML_UNUSED(fn); GGML_UNUSED(raised); GGML_UNUSED(id); GGML_UNUSED(nbytes_attr);
+#endif // !defined(GGML_USE_MUSA)
+    };
+    constexpr bool kv_rows_eligible = !early_v && !compact_q5g6 && (DKQ == DV) && (DKQ == 128 || DKQ == 256);
     fattn_kernel_t fattn_kernel;
     if (logit_softcap == 0.0f) {
         constexpr bool use_logit_softcap = false;
-        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V, /* output_partial */ false, preserve_cand, compact_q5g6, early_v>;
-
-#if !defined(GGML_USE_MUSA)
-        static std::once_flag shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES];
-        std::call_once(shared_memory_limit_raised[id], [&] {
-            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-        });
-#endif // !defined(GGML_USE_MUSA)
+        if constexpr (kv_rows_eligible) {
+            if (has_kv_rows) {
+                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V, /* output_partial */ false, preserve_cand, compact_q5g6, early_v, false, true>;
+                static std::atomic<size_t> max_smem_raised[GGML_CUDA_MAX_DEVICES];
+                raise_smem(fattn_kernel, max_smem_raised[id]);
+            } else {
+                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V, /* output_partial */ false, preserve_cand, compact_q5g6, early_v>;
+                static std::atomic<size_t> max_smem_raised[GGML_CUDA_MAX_DEVICES];
+                raise_smem(fattn_kernel, max_smem_raised[id]);
+            }
+        } else {
+            fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V, /* output_partial */ false, preserve_cand, compact_q5g6, early_v>;
+            static std::atomic<size_t> max_smem_raised[GGML_CUDA_MAX_DEVICES];
+            raise_smem(fattn_kernel, max_smem_raised[id]);
+        }
     } else {
         constexpr bool use_logit_softcap = true;
-        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V, /* output_partial */ false, preserve_cand, compact_q5g6, early_v>;
-
-#if !defined(GGML_USE_MUSA)
-        static std::once_flag shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES];
-        std::call_once(shared_memory_limit_raised[id], [&] {
-            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-        });
-#endif // !defined(GGML_USE_MUSA)
+        if constexpr (kv_rows_eligible) {
+            if (has_kv_rows) {
+                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V, /* output_partial */ false, preserve_cand, compact_q5g6, early_v, false, true>;
+                static std::atomic<size_t> max_smem_raised[GGML_CUDA_MAX_DEVICES];
+                raise_smem(fattn_kernel, max_smem_raised[id]);
+            } else {
+                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V, /* output_partial */ false, preserve_cand, compact_q5g6, early_v>;
+                static std::atomic<size_t> max_smem_raised[GGML_CUDA_MAX_DEVICES];
+                raise_smem(fattn_kernel, max_smem_raised[id]);
+            }
+        } else {
+            fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V, /* output_partial */ false, preserve_cand, compact_q5g6, early_v>;
+            static std::atomic<size_t> max_smem_raised[GGML_CUDA_MAX_DEVICES];
+            raise_smem(fattn_kernel, max_smem_raised[id]);
+        }
     }
 
     // [ROUNDFIX] dead-tile skip: flash_attn_mask_to_live_tiles scans mask head 0 only, so a per-head mask
     // (mask->ne[2] > 1, e.g. the Inkling rel bias) would drop tiles that are live for other heads; keep every tile then.
     const ggml_tensor * mask = dst->src[3];
-    const bool skip_dead = !early_v && ggml_cuda_fattn_skip_dead_enabled() && (mask == nullptr || mask->ne[2] == 1);
+    const bool skip_dead = !early_v && !has_kv_rows && ggml_cuda_fattn_skip_dead_enabled() && (mask == nullptr || mask->ne[2] == 1);
 
     // need_f16_K = need_f16_V = false: launch_fattn does NOT convert turbo bytes to f16;
     // the kernel receives raw quantized KV + the true byte pitch. stream_k = true.
@@ -133,8 +163,9 @@ void ggml_cuda_flash_attn_ext_mma_turbo_case(ggml_backend_cuda_context & ctx, gg
         }();
         const ggml_tensor * Q = dst->src[0];
         const ggml_tensor * K = dst->src[1];
-        if (early_v && ggml_cuda_info().devices[ctx.device].cc == 860 && Q->ne[1] >= 1 && Q->ne[1] <= 8 &&
-                Q->ne[2] == 6*K->ne[2] && K->ne[1] % FATTN_KQ_STRIDE == 0) {
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (early_v && ggml_flash_attn_ext_get_kv_rows(dst) == nullptr && (cc == 800 || cc == 860) &&
+                Q->ne[1] >= 1 && Q->ne[1] <= 8 && Q->ne[2] == 6*K->ne[2] && K->ne[1] % FATTN_KQ_STRIDE == 0) {
             ggml_cuda_flash_attn_ext_mma_turbo_case_impl<DKQ, DV, ncols1, ncols2, type_K, type_V, compact_q5g6, true>(ctx, dst);
             return;
         }

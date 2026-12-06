@@ -1,3 +1,5 @@
+// the __wrap_ functions below are link-time wrappers (ld --wrap): they have no header
+#pragma GCC diagnostic ignored "-Wmissing-declarations"
 #include "../src/llama-mmap.h"
 #include "../src/llama-ple-prefetch.h"
 #include "../src/llama-moe-arena.h"
@@ -218,15 +220,17 @@ static void test_ple_readers() {
             ahead->hint(tokens.data(), 4, 0);
             expect(ahead->consume(2, nullptr, 0) && model.prefetch_remaining == credit,
                     "production pread leaves an exact positive decode-ahead balance");
-            std::vector<float> values(2*page/sizeof(float), 1.0f);
+            const size_t n_values = 2*page/sizeof(float);
+            std::vector<float> values_storage(n_values + 8, 1.0f);
+            float * values = reinterpret_cast<float *>((reinterpret_cast<uintptr_t>(values_storage.data()) + 31) & ~uintptr_t(31));
             auto * target = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, page/sizeof(float), 2);
-            auto * target_buffer = ggml_backend_cpu_buffer_from_ptr(values.data(), 2*page);
-            target->data = values.data();
+            auto * target_buffer = ggml_backend_cpu_buffer_from_ptr(values, 2*page);
+            target->data = values;
             target->buffer = target_buffer;
             ahead->gather(2, current_rows, 2, target);
             ahead->stop();
             expect(model.prefetch_remaining == 0, "short or exact decode-ahead spends only the available page credit");
-            expect(std::all_of(values.begin(), values.end(), [](float value) { return value == 0.0f; }),
+            expect(std::all_of(values, values + n_values, [](float value) { return value == 0.0f; }),
                     "current demand output stays exact with short or exact next-ubatch credit");
             ggml_backend_buffer_free(target_buffer);
         }
@@ -243,14 +247,16 @@ static void test_ple_readers() {
         pf->hint(tokens.data(), 2, 0);
         const int32_t row = 0;
         expect(pf->consume(1, &row, 1), "verification cannot refill an exhausted production quota");
-        std::vector<float> output(page/sizeof(float), 1.0f);
-        auto * dst = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, output.size(), 1);
-        auto * out_buffer = ggml_backend_cpu_buffer_from_ptr(output.data(), page);
-        dst->data = output.data();
+        const size_t n_output = page/sizeof(float);
+        std::vector<float> output_storage(n_output + 8, 1.0f);
+        float * output = reinterpret_cast<float *>((reinterpret_cast<uintptr_t>(output_storage.data()) + 31) & ~uintptr_t(31));
+        auto * dst = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_output, 1);
+        auto * out_buffer = ggml_backend_cpu_buffer_from_ptr(output, page);
+        dst->data = output;
         dst->buffer = out_buffer;
         pf->gather(1, &row, 1, dst);
         pf->stop();
-        expect(std::all_of(output.begin(), output.end(), [](float value) { return value == 0.0f; }) && model.prefetch_remaining == 0,
+        expect(std::all_of(output, output + n_output, [](float value) { return value == 0.0f; }) && model.prefetch_remaining == 0,
                 "demand decode stays exact while exhausted decode-ahead cannot touch row one");
         ggml_backend_buffer_free(out_buffer);
         pf.reset();
@@ -280,6 +286,58 @@ static void test_ple_readers() {
         legacy_pread->stop();
         expect(file_read_bytes > 0 && model_off.prefetch_remaining == 0,
                 "fit-off performs real file reads without debiting the RAM-fit quota");
+
+        // Regression test (Fix #4): concurrent slot admission must not clobber in-flight queued prefetch reservations.
+        fake_available = 16ull << 30;
+        const size_t full_budget = llama_mmap_prefetch_budget(fake_available.load());
+        model.prefetch_remaining = full_budget;
+        model.prefetch_inflight = 0;
+        setenv("LLAMA_PLE_PREFETCH", "2", 1);
+        setenv("LLAMA_PLE_PF_MODE", "advise", 1);
+        setenv("LLAMA_PLE_PF_WINDOW_UBATCHES", "0", 1);
+        setenv("LLAMA_PLE_PF_MIN", "1", 1);
+        setenv("LLAMA_PLE_PF_AHEAD", "1000000", 1);
+        setenv("LLAMA_PLE_PF_VERIFY", "0", 1);
+        unsetenv("LLAMA_PLE_DECODE");
+        if (mprotect(data, bytes, PROT_READ)) { std::abort(); }
+        auto active_pf = llama_ple_prefetch::create(model, rows);
+        if (!active_pf) { std::abort(); }
+        active_pf->hint(tokens.data(), tokens.size(), 0);
+        expect(active_pf->consume(rows, nullptr, 0), "advise prefetch completes chunks");
+        const size_t reserved = model.prefetch_inflight.load();
+        expect(reserved > 0 && model.prefetch_remaining.load() == full_budget - reserved,
+                "advise prefetch accounts queued pages in prefetch_inflight");
+        llama_ple_prefetch::refresh_budget(model);
+        expect(model.prefetch_remaining.load() == full_budget - reserved,
+                "slot refresh deducts active inflight reservations instead of restoring spent credit");
+        active_pf->stop();
+        expect(model.prefetch_inflight.load() == 0, "stop() releases all active inflight reservations");
+        llama_ple_prefetch::refresh_budget(model);
+        expect(model.prefetch_remaining.load() == full_budget,
+                "idle slot refresh restores full RAM-fit budget after active call stops");
+
+        // Regression test (Fix #6): cold detection with unset mode must respect explicit LLAMA_PLE_PF_POPULATE=0.
+        unsetenv("LLAMA_PLE_PF_MODE");
+        unsetenv("LLAMA_PLE_PREFETCH");
+        unsetenv("LLAMA_PLE_PF_THREADS");
+        setenv("LLAMA_PLE_PF_POPULATE", "0", 1);
+        setenv("LLAMA_PLE_PF_COLD_THREADS", "8", 1);
+        setenv("LLAMA_PLE_PF_MIN", "1", 1);
+        setenv("LLAMA_PLE_PF_AHEAD", "1000000", 1);
+        if (mprotect(data, bytes, PROT_NONE)) { std::abort(); }
+        model.prefetch_remaining = full_budget;
+        auto cold_nopop = llama_ple_prefetch::create(model, rows);
+        if (!cold_nopop) { std::abort(); }
+        force_cold = true;
+        cold_checks = 0;
+        file_read_bytes = 0;
+        mapped_advice_bytes = 0;
+        cold_nopop->hint(tokens.data(), tokens.size(), 0);
+        expect(cold_nopop->consume(rows, nullptr, 0), "cold pread with POPULATE=0 succeeds without faulting PROT_NONE pages");
+        cold_nopop->stop();
+        force_cold = false;
+        expect(cold_checks > 0 && file_read_bytes > 0 && mapped_advice_bytes == 0,
+                "explicit LLAMA_PLE_PF_POPULATE=0 prevents MADV_POPULATE_READ even when cold_detected triggers");
     }
     fake_available = 16ull << 30;
     ggml_free(ctx);

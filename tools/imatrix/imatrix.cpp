@@ -78,13 +78,16 @@ public:
     int32_t get_n_layer_nextn() const { return m_n_layer_nextn; }
     // ENCCALIB (LLAMA_IMATRIX_TOKEN_WEIGHTS): per-token weights of the batch being decoded; empty = unweighted (default)
     void set_token_weights(const float * w, size_t n) { if (w) { m_tok_w.assign(w, w + n); } else { m_tok_w.clear(); } }
+    int64_t tok_w_hits()   const { return m_tok_w_hit; }
+    int64_t tok_w_misses() const { return m_tok_w_miss; }
 private:
     std::vector<float>                      m_tok_w;
+    int64_t                                 m_tok_w_hit  = 0;
     int64_t                                 m_tok_w_miss = 0;
     // weights for an activation with n_tok token rows; nullptr (= unweighted) when the rows are not the batch tokens
     const float * tok_w_for(int64_t n_tok) {
         if (m_tok_w.empty()) { return nullptr; }
-        if ((size_t) n_tok == m_tok_w.size()) { return m_tok_w.data(); }
+        if (n_tok >= 0 && (size_t) n_tok == m_tok_w.size()) { m_tok_w_hit++; return m_tok_w.data(); }
         if (m_tok_w_miss++ == 0) {
             LOG_WRN("%s: LLAMA_IMATRIX_TOKEN_WEIGHTS: activation with %lld rows vs %zu batch tokens, collected unweighted\n",
                     __func__, (long long) n_tok, m_tok_w.size());
@@ -740,8 +743,8 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
 
         const int64_t ne0 = src1->ne[0];
         const bool has_act = !e.activations.empty();
-        // rows of a dense matmul are the batch tokens in order (n_ubatch == n_batch, one sequence)
-        const float * tw = m_tok_w.empty() ? nullptr : tok_w_for(src1->ne[2] * src1->ne[3] == 1 ? src1->ne[1] : -1);
+        // rows of a dense matmul are the batch tokens in order (n_ubatch >= n_batch, one sequence); 3D+ ops collect unweighted
+        const float * tw = (m_tok_w.empty() || src1->ne[2] * src1->ne[3] != 1) ? nullptr : tok_w_for(src1->ne[1]);
         for (int64_t i3 = 0; i3 < src1->ne[3]; ++i3) {
             for (int64_t i2 = 0; i2 < src1->ne[2]; ++i2) {
                 // handle 3D+ tensors, but flatten 3D+ activations when model tensor is 2D
@@ -1409,7 +1412,7 @@ static std::unique_ptr<nextn_collector> nextn_collector_init(llama_model * model
 
     auto res = std::make_unique<nextn_collector>();
     res->ctx.reset(ctx);
-    res->n_embd = llama_model_n_embd_out(model);
+    res->n_embd = llama_model_n_embd_nextn(model);
     res->own_lm_head = own_lm_head;
     res->batch = common_batch(ctx);
 
@@ -1501,8 +1504,9 @@ static bool compute_imatrix(llama_context * ctx, const common_params & params, c
             LOG_ERR("%s: LLAMA_IMATRIX_TOKEN_WEIGHTS has %zu weights for %zu tokens\n", __func__, tok_w.size(), tokens.size());
             return false;
         }
-        if (params.n_ubatch < params.n_batch || params.n_batch > n_ctx || nextn != nullptr) {
-            LOG_ERR("%s: LLAMA_IMATRIX_TOKEN_WEIGHTS needs -ub >= -b, -b <= -c (one sequence per batch) and no --nextn\n", __func__);
+        if ((int32_t) llama_n_ubatch(ctx) < params.n_batch || params.n_batch > n_ctx || nextn != nullptr) {
+            LOG_ERR("%s: LLAMA_IMATRIX_TOKEN_WEIGHTS needs -ub >= -b (effective ubatch=%u, batch=%d), -b <= -c (one sequence per batch) and no --nextn\n",
+                    __func__, llama_n_ubatch(ctx), params.n_batch);
             return false;
         }
         double sw = 0.0;
@@ -1685,6 +1689,17 @@ static bool compute_imatrix(llama_context * ctx, const common_params & params, c
         }
     }
 
+    if (!tok_w.empty()) {
+        g_collector.set_token_weights(nullptr, 0);
+        const int64_t hits   = g_collector.tok_w_hits();
+        const int64_t misses = g_collector.tok_w_misses();
+        LOG_INF("%s: LLAMA_IMATRIX_TOKEN_WEIGHTS: weighted=%lld unweighted_mismatch=%lld\n",
+                __func__, (long long) hits, (long long) misses);
+        if (hits == 0) {
+            LOG_ERR("%s: LLAMA_IMATRIX_TOKEN_WEIGHTS matched 0 activations (dynamic ubatch split? try LLAMA_DEEPCTX_LADDER=0 or smaller -b)\n", __func__);
+            return false;
+        }
+    }
 
     return true;
 }

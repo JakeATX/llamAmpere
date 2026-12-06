@@ -20,6 +20,7 @@ from pathlib import Path
 # (pattern, default when unset), most specific first; X = the getenv value. First match wins.
 PATTERNS = [
     (r'if\s*\(\s*!X\s*\|\|\s*!\*X\s*\)\s*\{?\s*return\s+0', 'OFF'),                                    # if (!e || !*e) return 0
+    (r'if\s*\(\s*!X\s*\|\|\s*!\*X\s*\)\s*\{?\s*return\s+(false|nullptr|\{\}|r)\s*;', 'OFF'),               # if (!e || !*e) return r; (empty selection list, e.g. q8tc.cu Q8TC_M1)
     (r'!\(\s*X\s*(!=\s*nullptr\s*)?&&\s*\*X\s*&&\s*(std::)?atoi\(X\)\s*!=\s*0\s*\)', 'OFF'),             # !(e && *e && atoi(e) != 0)
     (r'!\(\s*X\s*(!=\s*nullptr\s*)?(&&\s*\*?X\s*)?&&\s*((std::)?atoi\(X\)\s*==\s*0|strcmp\(X,\s*"0"\)\s*==\s*0)\s*\)', 'ON'),
     (r'if\s*\(\s*X\s*&&\s*(std::)?atoi\(X\)\s*==\s*0\s*\)\s*\{?\s*return', 'ON'),                      # if (e && atoi(e) == 0) return
@@ -34,7 +35,8 @@ EXTS = {'.c', '.cc', '.cpp', '.h', '.hpp', '.cu', '.cuh'}
 
 def table(root):
     txt = (root / 'common' / 'arch-defaults.cpp').read_text()
-    return json.loads(re.search(r'R"ARCHJSON\((.*?)\)ARCHJSON"', txt, re.S).group(1))
+    parts = re.findall(r'R"ARCHJSON\((.*?)\)ARCHJSON"', txt, re.S)
+    return json.loads(''.join(parts))
 
 
 def files(root):
@@ -54,6 +56,16 @@ def classify(window):
 def reader_defaults(root, name, texts, helpers):
     """code default per reader site of `name`: list of (file:line, ON|OFF|UNKNOWN)"""
     out = []
+    helpers3 = set()
+    for lines in texts.values():
+        src = '\n'.join(lines)
+        for m in re.finditer(r'static\s+int\s+(\w+)\s*\(\s*const char\s*\*\s*(\w+)\s*,[^)]*,\s*int\s+(\w+)\s*\)\s*\{(.*?)\n\}', src, re.S):
+            if re.search(r'getenv\(' + m.group(2) + r'\)', m.group(4)) and re.search(r'\?\s*atoi\(\w+\)\s*:\s*' + m.group(3) + r'\b', m.group(4)):
+                helpers3.add(m.group(1))
+        # env-number helper (name, def): unset returns def (lsa_env_i64)
+        for m in re.finditer(r'static\s+(?:int|int64_t|long)\s+(\w+)\s*\(\s*const char\s*\*\s*(\w+)\s*,\s*(?:int|int64_t|long)\s+(\w+)\s*\)\s*\{(.*?)\n\}', src, re.S):
+            if re.search(r'getenv\(' + m.group(2) + r'\)', m.group(4)) and re.search(r':\s*' + m.group(3) + r'\s*;', m.group(4)):
+                helpers3.add(m.group(1))
     for p, lines in texts.items():
         if p.name == 'arch-defaults.cpp': continue
         for i, l in enumerate(lines):
@@ -66,8 +78,15 @@ def reader_defaults(root, name, texts, helpers):
                 cls = classify(re.sub(r'(std::)?getenv\("' + re.escape(name) + r'"\)', 'X', win))
             else:
                 h = re.search(r'\b(\w+)\("' + re.escape(name) + r'"\)', l)
-                if not h or h.group(1) not in helpers: continue
-                cls = helpers[h.group(1)]
+                h3 = re.search(r'\b(\w+)\("' + re.escape(name) + r'"\s*,\s*[^,()]*,\s*(-?\d+)\s*\)', l) or \
+                     re.search(r'\b(\w+)\("' + re.escape(name) + r'"\s*,\s*(-?\d+)\s*\)', l)
+                if h and h.group(1) in helpers:
+                    cls = helpers[h.group(1)]
+                elif h3 and h3.group(1) in helpers3:
+                    # env-int helper (name, unused, def): unset returns def
+                    cls = 'ON' if int(h3.group(2)) != 0 else 'OFF'
+                else:
+                    continue
             out.append((f'{p.relative_to(root)}:{i + 1}', cls or 'UNKNOWN'))
     return out
 

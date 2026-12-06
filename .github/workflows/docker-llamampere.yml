@@ -85,6 +85,8 @@ jobs:
         if: ${{ !inputs.push }}
         run: |
           # libcuda.so.1 comes from the host driver at run time (NVIDIA Container Toolkit); every other library must resolve
-          missing=$(docker run --rm --entrypoint /bin/sh ${{ steps.meta.outputs.tags }} -c 'ldd /app/llama-server | grep "not found" | grep -v libcuda.so' || true)
+          ldd_out=$(docker run --rm --entrypoint /bin/sh "${{ steps.meta.outputs.tags }}" -c 'ldd /app/llama-server /app/llama-cli /app/llama-mtmd-cli')
+          test -n "$ldd_out"
+          missing=$(printf '%s\n' "$ldd_out" | grep 'not found' | grep -Ev '^[[:space:]]*libcuda\.so\.1[[:space:]]+=>[[:space:]]+not found[[:space:]]*$' || true)
           if [ -n "$missing" ]; then echo "$missing"; exit 1; fi
           echo "libraries ok"

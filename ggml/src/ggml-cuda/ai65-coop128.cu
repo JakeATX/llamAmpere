@@ -3,8 +3,12 @@
 #include "ai65a16.cuh"
 #include "ai65-verify-fast.cuh"
 #include "nk-ai65-moe-tc.cuh"
+#include "prefill-glue.cuh"
+#include "ai-prefill-fuse.cuh"
+#include "ai-act-outlier.cuh"
 #include "ai4.cuh"
 #include "ai4-kern.cuh"
+#include "path-log.cuh"
 #include "../ggml-ai65nl.h"
 #include "../ggml-backend-impl.h"
 
@@ -96,6 +100,17 @@ static bool ai65nl_coop_bm64_on() {
 static bool ai65nl_coop_bm64_sk_on() {
     static const bool on = ai65nl_coop_env_int("GGML_CUDA_AI65NL_BM64_SK", 1) != 0;
     return on;
+}
+
+// [KLM-AI65SK] GGML_CUDA_AI65NL_SK_MAX (default 4 = unchanged): upper bound on the bm64 split-K count. The split planes are summed
+// with float atomicAdd into a zeroed output; with 2 planes that is 0 + a + b in either order (bitwise equal), with 3-4 the result
+// depends on arrival order. =2 makes the bm64 split-K path run-to-run deterministic (opt-in until a speed screen says it costs nothing).
+static int ai65nl_coop_sk_max() {
+    static const int v = [] {
+        const int e = ai65nl_coop_env_int("GGML_CUDA_AI65NL_SK_MAX", 4);
+        return e < 1 ? 1 : (e > 4 ? 4 : e);
+    }();
+    return v;
 }
 
 static bool ai65nl_coop_group_on() {
@@ -301,6 +316,7 @@ static void ai65nl_ref_gemm(
     if (M == 0 || T == 0) {
         return;
     }
+    ggml_cuda_path_log("ai65nl-ref", src0, T);   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=1): reconstruct + cuBLAS Sgemm
     const int id = ggml_cuda_get_device();
     cudaStream_t stream = ctx.stream();
     const int64_t rows = ai65nl_ref_slab_rows(M, K);
@@ -2064,6 +2080,9 @@ static void ai65nl_dense_dispatch_prequant(
                 split_k = 2;
             }
         }
+        if (split_k > ai65nl_coop_sk_max()) {
+            split_k = ai65nl_coop_sk_max();   // KLM-AI65SK: <= 2 = deterministic atomic sum (see ai65nl_coop_sk_max)
+        }
         if (bm64_bn == 64) {
             if (stages == 2) launch_ai65nl_gemm_v2_bm64<64, 2>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), bm64_yb, split_k, lut_mode, device, stream);
             else             launch_ai65nl_gemm_v2_bm64<64, 3>(Wp, q_buf, s_buf, Yp, M, static_cast<int>(M), nt, static_cast<int>(K), bm64_yb, split_k, lut_mode, device, stream);
@@ -2115,13 +2134,18 @@ void ggml_cuda_mul_mat_ai65nl(
         return;
     }
 
-    if (ggml_cuda_ai65nl_verify_fast_try(ctx, src0, src1, dst)) {
-        g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
+    // Outlier split strictly applies to prefill/batch (T > 8) so T = 1..8 decode/verify
+    // fast paths (a16 / verify_fast) stay 100% pure and unconfounded.
+    const bool outlier_split = (T > 8) && ggml_cuda_ai_act_outlier_split_on();
+    if (!outlier_split) {
+        if (ggml_cuda_ai65nl_verify_fast_try(ctx, src0, src1, dst)) {
+            g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
 
-    if (ggml_cuda_ai65nl_a16_try(ctx, src0, src1, dst)) {
-        return;
+        if (ggml_cuda_ai65nl_a16_try(ctx, src0, src1, dst)) {
+            return;
+        }
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -2130,14 +2154,48 @@ void ggml_cuda_mul_mat_ai65nl(
         cudaStream_t stream = ctx.stream();
         const int device = ctx.device;
         const int lut_mode = ai65nl_coop_lut_mode();
+        const int xsh = ((K & 255) == 0) ? 1 : 0;
 
         for (int64_t t0 = 0; t0 < T; t0 += 65535) {
             const int nt = static_cast<int>(std::min<int64_t>(65535, T - t0));
-            ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool(), static_cast<size_t>(nt) * K);
-            ggml_cuda_pool_alloc<float>  s_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
             const float * X_chunk = reinterpret_cast<const float *>(src1->data) + t0 * K;
             float       * Y_chunk = reinterpret_cast<float *>(dst->data) + t0 * M;
 
+            if (outlier_split) {
+                ggml_cuda_pool_alloc<int8_t>               q_buf(ctx.pool(), static_cast<size_t>(nt) * K);
+                ggml_cuda_pool_alloc<float>                s_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
+                const uint32_t max_per_tok = ggml_cuda_ai_act_outlier_max_per_tok(static_cast<int>(K));
+                ggml_cuda_pool_alloc<ai_act_outlier_entry> out_buf(ctx.pool(), static_cast<size_t>(nt) * max_per_tok);
+                ggml_cuda_pool_alloc<uint8_t>              gcnt_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
+                ggml_cuda_pool_alloc<uint32_t>             tany_buf(ctx.pool(), static_cast<size_t>(nt));
+
+                ggml_cuda_ai65nl_launch_act_s128_outlier_split(
+                    X_chunk, q_buf.get(), s_buf.get(), out_buf.get(), gcnt_buf.get(), tany_buf.get(),
+                    static_cast<int>(K), nt, ggml_cuda_ai_act_outlier_sigma(), stream);
+                ai65nl_dense_dispatch_prequant(
+                    reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
+                    M, nt, K, lut_mode, device, stream);
+                ggml_cuda_ai65nl_launch_outlier_epilogue(
+                    reinterpret_cast<const uint8_t *>(src0->data), out_buf.get(), gcnt_buf.get(), tany_buf.get(), Y_chunk,
+                    static_cast<int>(M), nt, static_cast<int>(K), stream);
+                continue;
+            }
+
+            const int8_t * pre_q = nullptr;
+            const float  * pre_s = nullptr;
+            if (t0 == 0 && nt == T && ggml_cuda_ai_prefill_fuse_on() &&
+                    ggml_cuda_prefill_ai4_take(ctx, src1, nt, static_cast<int>(K), xsh, AI_PREFILL_VARIANT_AI65_S128, pre_q, pre_s, 1)) {
+                ai65nl_dense_dispatch_prequant(
+                    reinterpret_cast<const uint8_t *>(src0->data), pre_q, pre_s, Y_chunk,
+                    M, nt, K, lut_mode, device, stream);
+                continue;
+            }
+            if (ggml_cuda_ai_prefill_fuse_on()) {
+                ggml_cuda_prefill_assert_not_skipped(ctx, src1);
+            }
+
+            ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool(), static_cast<size_t>(nt) * K);
+            ggml_cuda_pool_alloc<float>  s_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
             launch_ai65nl_act_s128(X_chunk, q_buf.get(), s_buf.get(), static_cast<int>(K), nt, stream);
             ai65nl_dense_dispatch_prequant(
                 reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
@@ -2171,16 +2229,19 @@ bool ggml_cuda_ai65nl_coop_group_try(
     if (T < 2) {
         return false;
     }
+    const bool outlier_split = (T > 8) && ggml_cuda_ai_act_outlier_split_on();
     // Defer to a16 if user forced GGML_CUDA_AI65NL_A16_MAXT >= T or MMV_FEW=0 at T <= 8
-    const int a16_maxt = ai65nl_coop_env_int("GGML_CUDA_AI65NL_A16_MAXT", ai65nl_mmv_few_on() ? 1 : 8);
-    if (T <= a16_maxt && ai65nl_coop_env_int("GGML_CUDA_AI65NL_DECODE", 1) != 0) {
-        return false;
+    if (!outlier_split) {
+        const int a16_maxt = ai65nl_coop_env_int("GGML_CUDA_AI65NL_A16_MAXT", ai65nl_mmv_few_on() ? 1 : 8);
+        if (T <= a16_maxt && ai65nl_coop_env_int("GGML_CUDA_AI65NL_DECODE", 1) != 0) {
+            return false;
+        }
     }
     const int64_t K = dsts[0]->src[0]->ne[0];
     if (K <= 0 || (K % 128) != 0) {
         return false;
     }
-    if (T <= 8 && n <= 6 && ggml_cuda_ai65nl_verify_fast_group_try(ctx, dsts, n)) {
+    if (!outlier_split && T <= 8 && n <= 6 && ggml_cuda_ai65nl_verify_fast_group_try(ctx, dsts, n)) {
         g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -2197,13 +2258,58 @@ bool ggml_cuda_ai65nl_coop_group_try(
     cudaStream_t stream = ctx.stream();
     const int device    = ctx.device;
     const int lut_mode  = ai65nl_coop_lut_mode();
+    const int xsh       = ((K & 255) == 0) ? 1 : 0;
 
     for (int64_t t0 = 0; t0 < T; t0 += 65535) {
         const int nt = static_cast<int>(std::min<int64_t>(65535, T - t0));
-        ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool(), static_cast<size_t>(nt) * K);
-        ggml_cuda_pool_alloc<float>  s_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
         const float * X_chunk = reinterpret_cast<const float *>(src1->data) + t0 * K;
 
+        if (outlier_split) {
+            ggml_cuda_pool_alloc<int8_t>               q_buf(ctx.pool(), static_cast<size_t>(nt) * K);
+            ggml_cuda_pool_alloc<float>                s_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
+            const uint32_t max_per_tok = ggml_cuda_ai_act_outlier_max_per_tok(static_cast<int>(K));
+            ggml_cuda_pool_alloc<ai_act_outlier_entry> out_buf(ctx.pool(), static_cast<size_t>(nt) * max_per_tok);
+            ggml_cuda_pool_alloc<uint8_t>              gcnt_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
+            ggml_cuda_pool_alloc<uint32_t>             tany_buf(ctx.pool(), static_cast<size_t>(nt));
+
+            // Quantize & extract outliers ONCE for all n projections in the group!
+            ggml_cuda_ai65nl_launch_act_s128_outlier_split(
+                X_chunk, q_buf.get(), s_buf.get(), out_buf.get(), gcnt_buf.get(), tany_buf.get(),
+                static_cast<int>(K), nt, ggml_cuda_ai_act_outlier_sigma(), stream);
+            for (int j = 0; j < n; ++j) {
+                const ggml_tensor * w = dsts[j]->src[0];
+                const int64_t M = w->ne[1];
+                float * Y_chunk = reinterpret_cast<float *>(dsts[j]->data) + t0 * M;
+                ai65nl_dense_dispatch_prequant(
+                    reinterpret_cast<const uint8_t *>(w->data), q_buf.get(), s_buf.get(), Y_chunk,
+                    M, nt, K, lut_mode, device, stream);
+                ggml_cuda_ai65nl_launch_outlier_epilogue(
+                    reinterpret_cast<const uint8_t *>(w->data), out_buf.get(), gcnt_buf.get(), tany_buf.get(), Y_chunk,
+                    static_cast<int>(M), nt, static_cast<int>(K), stream);
+            }
+            continue;
+        }
+
+        const int8_t * pre_q = nullptr;
+        const float  * pre_s = nullptr;
+        if (t0 == 0 && nt == T && ggml_cuda_ai_prefill_fuse_on() &&
+                ggml_cuda_prefill_ai4_take(ctx, src1, nt, static_cast<int>(K), xsh, AI_PREFILL_VARIANT_AI65_S128, pre_q, pre_s, n)) {
+            for (int j = 0; j < n; ++j) {
+                const ggml_tensor * w = dsts[j]->src[0];
+                const int64_t M = w->ne[1];
+                float * Y_chunk = reinterpret_cast<float *>(dsts[j]->data) + t0 * M;
+                ai65nl_dense_dispatch_prequant(
+                    reinterpret_cast<const uint8_t *>(w->data), pre_q, pre_s, Y_chunk,
+                    M, nt, K, lut_mode, device, stream);
+            }
+            continue;
+        }
+        if (ggml_cuda_ai_prefill_fuse_on()) {
+            ggml_cuda_prefill_assert_not_skipped(ctx, src1);
+        }
+
+        ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool(), static_cast<size_t>(nt) * K);
+        ggml_cuda_pool_alloc<float>  s_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
         // Quantize shared activations ONCE for all n projections!
         launch_ai65nl_act_s128(X_chunk, q_buf.get(), s_buf.get(), static_cast<int>(K), nt, stream);
         for (int j = 0; j < n; ++j) {

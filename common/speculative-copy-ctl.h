@@ -16,6 +16,19 @@
 //                           (32, the copy-first span cap the flag turns on when copy-first is on auto; on a recurrent
 //                           target n_rs_seq follows it, so 64 costs rollback-state memory; LLAMA_RTB_COPYCTL_SPAN is the
 //                           older name, read when CAP is unset).
+//   LLAMA_RTB_COPYCTL_PROBE=1 (with COPYCTL) cold-start fix. A verify pass of a new width is slow the first times it
+//                           runs (graph capture, first kernel launches): on the HOME 3090 Ti 24ink edit runs one
+//                           16-row pass was timed 114-130 ms against ~71 ms warm for 32 rows, every wider span then
+//                           looked too slow and, as only copy rounds re-time a width, the controller never copied
+//                           again in that process. With PROBE: (a) the first 3 timed passes of a width keep their
+//                           minimum (a cold pass only overstates), then the EWMA as before; (b) when the measured
+//                           times say "no copy" but the optimistic time (the lower of the measured one and the
+//                           drafter round scaled by rows) says a span would pay, the round still copies (a probe)
+//                           once probe credit covers its expected loss (pass ms - expected tokens x drafter ms per
+//                           token). Each such declined round earns LLAMA_RTB_COPYCTL_PROBE_BUDGET (0.02) x the drafter
+//                           round ms of credit, so probes cost at most ~2% of drafter time; a probe that confirms the
+//                           old time doubles the credit the next one needs (up to 64x), one that finds it faster
+//                           resets it. The verify is unchanged, so a probe changes speed only, never the output law.
 //   LLAMA_RTB_COPYCURSOR=1  copy cursor + re-anchor. While the output keeps following a source, the next proposal
 //                           continues from there with no lookup and no minimum-match gate. After a break, a 4-gram
 //                           index over prompt + reply is asked for the nearest candidate at or after the place where
@@ -36,6 +49,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -53,14 +67,15 @@ inline bool env_on(const char * name) {
 }
 
 inline double env_num(const char * name, double def, double lo, double hi) {
+    const double clamped_def = std::max(lo, std::min(hi, def));
     const char * s = std::getenv(name);
     if (s == nullptr || s[0] == '\0') {
-        return def;
+        return clamped_def;
     }
     char * end = nullptr;
     const double v = std::strtod(s, &end);
-    if (end == s) {
-        return def;
+    if (end == s || !std::isfinite(v)) {
+        return clamped_def;
     }
     return std::max(lo, std::min(hi, v));
 }
@@ -235,13 +250,26 @@ struct copy_ctl {
 
     double t_ms[ROWS_MAX + 1] = {};   // EWMA round ms of copy rounds by verify rows
     int    t_n [ROWS_MAX + 1] = {};   // copy rounds seen by rows (the first records a graph and is not counted)
-    double alt_tok_ms   = -1.0;       // drafter rounds: ms per emitted token
+    double alt_tok_ms   = -1.0;       // drafter rounds: ms per emitted token (alt_round_ms / alt_tok)
     double alt_round_ms = -1.0;       // drafter rounds: ms per round
+    double alt_tok      = -1.0;       // drafter rounds: emitted tokens per round
     double alt_rows     = -1.0;       // drafter rounds: verify rows
     int    alt_n        = 0;
 
     double margin = 1.05;
     double row_k  = 0.04;
+
+    // LLAMA_RTB_COPYCTL_PROBE (cold-start fix, off by default; see the header)
+    static constexpr int32_t WARM_N = 3;     // timed passes per width that keep their minimum
+    bool    probe_on     = false;
+    double  probe_budget = 0.02;             // share of drafter round time probes may spend
+    double  probe_credit = 0.0;              // ms of probe credit earned
+    double  probe_factor = 1.0;              // backoff: credit needed = factor x expected loss
+    int32_t probe_rows   = 0;                // verify rows of the probe in flight (0 = none)
+    double  probe_prev   = -1.0;             // that width's measured ms before the probe (-1 = none)
+    int32_t probe_wait   = 0;                // probe() calls since the probe was taken
+    uint64_t n_probe     = 0;                // probes taken (process lifetime)
+    uint64_t n_probe_hit = 0;                // probes that found the width faster than measured
 
     static constexpr double BETA_FIRST = 0.15;
     static constexpr double BETA_NEXT  = 0.05;
@@ -276,6 +304,16 @@ struct copy_ctl {
         return -1.0;
     }
 
+    // PROBE: the lower of the measured time and the drafter round scaled by rows (< 0 when nothing is known)
+    double pass_ms_opt(int32_t rows) const {
+        const double m = pass_ms(rows);
+        const double p = (alt_round_ms > 0.0 && alt_rows > 0.0) ? alt_round_ms * row_scale(rows) / row_scale(alt_rows) : -1.0;
+        if (m <= 0.0) {
+            return p;
+        }
+        return p > 0.0 ? std::min(m, p) : m;
+    }
+
     // tokens per ms the drafter path gives (< 0: unknown)
     double alt_rate() const { return alt_tok_ms > 0.0 ? 1.0 / alt_tok_ms : -1.0; }
 
@@ -290,7 +328,7 @@ struct copy_ctl {
     }
 
     // best span length <= n_avail (0 = no copy); `rate_out` gets its expected tokens per ms
-    int32_t choose(int32_t n_avail, int32_t bucket, bool cursor, bool greedy, double * rate_out = nullptr) const {
+    int32_t choose(int32_t n_avail, int32_t bucket, bool cursor, bool greedy, double * rate_out = nullptr, bool optimistic = false) const {
         const rates & q = r[greedy ? 0 : 1];
         const double alt = alt_rate();
         if (alt <= 0.0 || n_avail <= 0) {
@@ -303,7 +341,7 @@ struct copy_ctl {
             if (W > n_avail) {
                 break;
             }
-            const double t = pass_ms(W + 1);
+            const double t = optimistic ? pass_ms_opt(W + 1) : pass_ms(W + 1);
             if (t <= 0.0) {
                 continue;
             }
@@ -317,6 +355,42 @@ struct copy_ctl {
             *rate_out = best_w > 0 ? best_rate : 0.0;
         }
         return best_w;
+    }
+
+    // expected tokens a span of W gives (the bonus token included)
+    double span_tokens(int32_t W, int32_t bucket, bool cursor, bool greedy) const {
+        const rates & q = r[greedy ? 0 : 1];
+        const double q1 = cursor ? q.next : q.first[std::max(0, std::min(bucket, 3))];
+        return 1.0 + q1 * geo(q.next, W);
+    }
+
+    // PROBE: the measured times said no copy this round; returns the span to probe with (0 = none). Called once per
+    // such round: a round where the optimistic time says a span would pay earns credit, and the probe is taken when
+    // the credit covers factor x its expected loss.
+    int32_t probe(int32_t n_avail, int32_t bucket, bool cursor, bool greedy) {
+        if (probe_rows > 0 && ++probe_wait > 4) {
+            probe_rows = 0; // the probe's pass was never timed: forget it
+            probe_prev = -1.0;
+        }
+        if (!probe_on || n_avail <= 0 || alt_round_ms <= 0.0 || alt_tok_ms <= 0.0 || probe_rows > 0) {
+            return 0;
+        }
+        const int32_t W = choose(n_avail, bucket, cursor, greedy, nullptr, true);
+        if (W <= 0) {
+            return 0;
+        }
+        probe_credit = std::min(probe_credit + probe_budget * alt_round_ms, 64.0 * 1000.0);
+        const double t    = pass_ms(W + 1);
+        const double loss = std::max(alt_round_ms, (t > 0.0 ? t : alt_round_ms) - span_tokens(W, bucket, cursor, greedy) * alt_tok_ms);
+        if (probe_credit < probe_factor * loss) {
+            return 0;
+        }
+        probe_credit -= probe_factor * loss;
+        probe_rows    = W + 1;
+        probe_wait    = 0;
+        probe_prev    = (W + 1 <= ROWS_MAX && t_n[W + 1] > 1) ? t_ms[W + 1] : -1.0;
+        n_probe++;
+        return W;
     }
 
     // an edit span of n tokens whose first edited token is at index f (tokens before it are a plain copy)
@@ -366,13 +440,33 @@ struct copy_ctl {
             return;
         }
         if (++t_n[rows] == 1) {
+            probe_done(rows);
             return; // the first round of a row count may record a graph
         }
         if (t_n[rows] == 2) {
             t_ms[rows] = ms;
+        } else if (probe_on && t_n[rows] <= 1 + WARM_N) {
+            t_ms[rows] = std::min(t_ms[rows], ms); // PROBE: a cold pass only overstates
+        } else {
+            t_ms[rows] += BETA_T * (std::min(ms, 2.0 * t_ms[rows]) - t_ms[rows]); // a stall counts as twice the usual
+        }
+        probe_done(rows);
+    }
+
+    // PROBE: a probe's pass was timed; one that confirms the old time backs the next probe off
+    void probe_done(int32_t rows) {
+        if (!probe_on || probe_rows <= 0 || rows != probe_rows) {
             return;
         }
-        t_ms[rows] += BETA_T * (std::min(ms, 2.0 * t_ms[rows]) - t_ms[rows]); // a stall counts as twice the usual
+        const bool faster = probe_prev <= 0.0 || (t_n[rows] > 1 && t_ms[rows] < 0.9 * probe_prev);
+        if (faster) {
+            probe_factor = 1.0;
+            n_probe_hit += (probe_prev > 0.0) ? 1 : 0;
+        } else {
+            probe_factor = std::min(64.0, 2.0 * probe_factor);
+        }
+        probe_rows = 0;
+        probe_prev = -1.0;
     }
 
     void time_alt(double ms, int32_t tokens, int32_t rows) {
@@ -382,18 +476,17 @@ struct copy_ctl {
         if (++alt_n == 1) {
             return;
         }
-        const double per = ms / tokens;
         if (alt_tok_ms < 0.0) {
-            alt_tok_ms   = per;
             alt_round_ms = ms;
+            alt_tok      = tokens;
+            alt_tok_ms   = alt_round_ms / alt_tok;
             alt_rows     = rows;
             return;
         }
-        if (ms > 3.0 * alt_round_ms) {
-            return; // a graph being recorded or a stall
-        }
-        alt_tok_ms   += BETA_ALT * (per - alt_tok_ms);
-        alt_round_ms += BETA_ALT * (ms - alt_round_ms);
+        const double capped_ms = std::min(ms, 2.0 * alt_round_ms); // cap stalls like time_copy without locking out context growth
+        alt_round_ms += BETA_ALT * (capped_ms - alt_round_ms);
+        alt_tok      += BETA_ALT * ((double) tokens - alt_tok);
+        alt_tok_ms    = alt_round_ms / alt_tok;
         alt_rows     += BETA_ALT * (rows - alt_rows);
     }
 };
@@ -675,25 +768,30 @@ struct edit_learner {
     }
 
     // the target's verdict on the last proposal: `accepted` tokens of it were kept
-    // returns true when the first edited token was taken
-    bool feedback(int32_t accepted) {
+    // returns 1 if the first edited token was taken, 0 if rejected at it, -1 if never reached
+    int32_t feedback(int32_t accepted) {
         if (prop_rule < 0 || prop_first < 0) {
-            return false;
+            return -1;
         }
+        const int32_t first = prop_first;
+        const int32_t place = prop_place;
         rule & r = rules[prop_rule];
-        const bool hit = accepted > prop_first;
+        prop_rule = prop_place = prop_first = -1;
+        if (accepted < first) {
+            return -1; // rejected in the plain prefix before reaching the edited token
+        }
+        const bool hit = accepted > first;
         if (hit) {
             r.miss = 0;
         } else {
             pause = PAUSE;
-            if (accepted == prop_first && r.miss_place != prop_place) {
+            if (r.miss_place != place) {
                 r.miss++;
-                r.miss_place = prop_place;
-                r.last = prop_place;
+                r.miss_place = place;
+                r.last = place;
             }
         }
-        prop_rule = prop_place = prop_first = -1;
-        return hit;
+        return hit ? 1 : 0;
     }
 
     void tick() {
@@ -744,6 +842,8 @@ struct copy_seq {
         t_last_us = 0;
         acc_seen = false;
         n_shadow = n_copy = n_copy_tok = n_copy_acc = n_edit = n_edit_hit = n_cursor = 0;
+        ctl.probe_rows = 0; // a probe whose pass was never timed (the request ended) is forgotten
+        ctl.probe_prev = -1.0;
     }
 
     // the target's verdict on this round's span (n_accepted span tokens kept)
@@ -752,11 +852,10 @@ struct copy_seq {
             n_copy_acc += std::max(0, n_accepted);
         } else if (kind == ROUND_EDIT) {
             n_copy_acc += std::max(0, n_accepted);
-            const bool had = edits.prop_first >= 0;
-            const bool hit = edits.feedback(n_accepted);
-            if (had) {
-                n_edit_hit += hit ? 1 : 0;
-                ctl.learn_edit(hit, greedy);
+            const int32_t verdict = edits.feedback(n_accepted);
+            if (verdict >= 0) {
+                n_edit_hit += verdict ? 1 : 0;
+                ctl.learn_edit(verdict > 0, greedy);
             }
         }
     }
@@ -805,6 +904,15 @@ struct copy_flags {
         return f;
     }
 };
+
+// engage line (stderr, once per process): an edit-copy span was proposed for verification (LLAMA_RTB_EDITCOPY)
+inline void edit_engaged_once() {
+    static bool done = false;
+    if (!done) {
+        done = true;
+        std::fprintf(stderr, "[EDITCOPY] ENGAGED: edit-copy span proposed\n");
+    }
+}
 
 // One copy-first round decision. s = history + id_last; cap = most span tokens allowed (n_first_max); n_src = prompt
 // length (source bound for edit copy and, without the cursor or with LLAMA_RTB_COPYCURSOR_SRC=prompt, for lookups);
@@ -890,23 +998,27 @@ inline std::vector<llama_token> copy_round(const copy_flags & fl, copy_seq & cs,
             const int32_t k = h.p + 1 + i;
             prop.push_back(k <= F ? s[k] : prop[k - F - 1]); // a match that runs into its own span keeps repeating
         }
-        if (fl.cursor) {
-            cs.cursor.prop_F   = F;
-            cs.cursor.prop_src = h.p + 1;
-        }
-        if (fl.ctl) {
-            copy_seq::pending p;
-            p.F      = F;
-            p.prop   = prop;
-            p.bucket = match_bucket(h.len);
-            p.cursor = by_cursor;
-            p.greedy = greedy;
-            cs.pend.push_back(std::move(p));
-        }
-    } else if (fl.cursor) {
-        cs.cursor.prop_F   = F;
-        cs.cursor.prop_src = -1;
     }
+    const auto record_plain = [&]() {
+        if (h.p >= 0) {
+            if (fl.cursor) {
+                cs.cursor.prop_F   = F;
+                cs.cursor.prop_src = h.p + 1;
+            }
+            if (fl.ctl) {
+                copy_seq::pending p;
+                p.F      = F;
+                p.prop   = prop;
+                p.bucket = match_bucket(h.len);
+                p.cursor = by_cursor;
+                p.greedy = greedy;
+                cs.pend.push_back(std::move(p));
+            }
+        } else if (fl.cursor) {
+            cs.cursor.prop_F   = F;
+            cs.cursor.prop_src = -1;
+        }
+    };
 
     const int32_t bucket = match_bucket(h.len);
     if (fl.ctl) {
@@ -938,19 +1050,30 @@ inline std::vector<llama_token> copy_round(const copy_flags & fl, copy_seq & cs,
             }
             const double alt = cs.ctl.alt_rate();
             if (alt > 0.0 && re > cs.ctl.margin * alt && re >= rate_plain) {
+                if (fl.cursor) {
+                    cs.cursor.prop_F   = F;
+                    cs.cursor.prop_src = -1;
+                }
                 eprop.resize(n_e);
                 cs.kind = copy_seq::ROUND_EDIT;
+                edit_engaged_once();
                 cs.rows = n_e + 1;
                 cs.n_edit++;
+                cs.n_copy_tok += n_e;
                 return eprop;
             }
         }
-        if (W > 0) {
-            prop.resize(W);
+        record_plain();
+        int32_t Wc = W;
+        if (Wc == 0 && n_plain > 0) {
+            Wc = cs.ctl.probe(n_plain, bucket, by_cursor, greedy); // PROBE (0 unless LLAMA_RTB_COPYCTL_PROBE)
+        }
+        if (Wc > 0) {
+            prop.resize(Wc);
             cs.kind = copy_seq::ROUND_COPY;
-            cs.rows = W + 1;
+            cs.rows = Wc + 1;
             cs.n_copy++;
-            cs.n_copy_tok += W;
+            cs.n_copy_tok += Wc;
             cs.edits.prop_rule = cs.edits.prop_first = cs.edits.prop_place = -1;
             return prop;
         }
@@ -961,12 +1084,19 @@ inline std::vector<llama_token> copy_round(const copy_flags & fl, copy_seq & cs,
 
     // no controller: the old span length and match gate (the cursor is exempt from the gate)
     if (efirst >= 0 && legacy_want > 0) {
+        if (fl.cursor) {
+            cs.cursor.prop_F   = F;
+            cs.cursor.prop_src = -1;
+        }
         eprop.resize(std::min<int32_t>((int32_t) eprop.size(), std::max(legacy_want, efirst + 1)));
         cs.kind = copy_seq::ROUND_EDIT;
+        edit_engaged_once();
         cs.rows = (int32_t) eprop.size() + 1;
         cs.n_edit++;
+        cs.n_copy_tok += eprop.size();
         return eprop;
     }
+    record_plain();
     cs.edits.prop_rule = cs.edits.prop_first = cs.edits.prop_place = -1;
     if (legacy_want > 0 && !prop.empty() && (by_cursor || h.len >= legacy_min)) {
         prop.resize(std::min<int32_t>((int32_t) prop.size(), legacy_want));

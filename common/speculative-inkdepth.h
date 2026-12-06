@@ -92,6 +92,7 @@ struct common_inkdepth {
     // walk
     int   walk = 0;
     float hit  = 0.15f;
+    int   probe_d = 0; // second round of a 2-round neighbor probe (0 = none)
     // round in flight
     bool    pend = false;
     int64_t t_round = -1;
@@ -100,6 +101,9 @@ struct common_inkdepth {
     float   r_dms = 0.0f;
     float   r_q[MAXD] = {};
     int     prev_n = 0;
+    // LLAMA_INKDEPTH_MU: this controller's share of a round several sequences ran together (its verify rows / all
+    // verify rows of the round); 1 = a single-sequence round (the old timing, bit for bit)
+    float   share  = 1.0f;
     // stats
     long long rounds = 0, n_pick[MAXD] = {}, n_walk[MAXD] = {};
     FILE * ftrace = nullptr;
@@ -120,7 +124,7 @@ struct common_inkdepth {
     common_inkdepth & operator=(const common_inkdepth &) = delete;
 
     static int bucket(int ctx) { return ctx < 16384 ? 0 : ctx < 65536 ? 1 : 2; }
-    static int qbin(float q)   { return std::max(0, std::min(NQB - 1, (int) (q * NQB))); }
+    static int qbin(float q)   { return !(q >= 0.0f) ? 0 : std::max(0, std::min(NQB - 1, (int) (q * NQB))); }
 
     float rate(int k, float q) const {
         const config & c = cfg();
@@ -164,8 +168,8 @@ struct common_inkdepth {
     // a round starts: close the previous one (its accept already came) and time it
     void begin_round(int64_t now_us) {
         if (pend && r_acc >= 0 && t_round >= 0) {
-            const float ms   = (float) (now_us - t_round) * 1e-3f;
-            const float rst  = ms - r_dms;
+            const float ms   = (float) (now_us - t_round) * 1e-3f * share;
+            const float rst  = ms - r_dms * share;
             const float ref  = rest_ms(r_b, r_n);
             const bool  sane = ms > 0.0f && ms < 1000.0f && rst > 0.0f && (ref <= 0.0f || rst < 4.0f*ref + 4.0f);
             if (sane) {
@@ -223,7 +227,7 @@ struct common_inkdepth {
     int choose(int ctx, int w, const float * q, int floor_n, int64_t now_us) {
         const config & c = cfg();
         w = std::max(1, std::min(MAXD - 1, w));
-        floor_n = std::max(1, std::min(floor_n, w));
+        floor_n = std::min(w, std::max(c.min_depth, std::max(1, floor_n)));
         r_ctx = ctx;
         r_b   = bucket(ctx);
         r_sw  = false;
@@ -237,10 +241,15 @@ struct common_inkdepth {
             r_q[k] = q[k];
         }
         int n = w;
+        const int pd = probe_d;
+        probe_d = 0;
         if (c.sweep) {
             n = w; // the walk is the sweep depth
+        } else if (pd >= floor_n && pd <= w) {
+            n = pd; // second round of a probe: same width again, so its rest time is recorded (the first round switched)
         } else if (c.probe > 0 && rounds % c.probe == c.probe - 1 && probe_n(floor_n, w) > 0) {
             n = probe_n(floor_n, w); // fixed by history only (an unmeasured neighbor of the last pick)
+            probe_d = n;
         } else {
             // a stopping time: slot k is kept or the walk stops using only the slots before it (their kept tokens and
             // slot k's own pre-draw feature qmax_k), never the token drawn at k or any later slot, and a stop is final
@@ -248,7 +257,7 @@ struct common_inkdepth {
             const float p = npen[r_b] > 0 ? pen[r_b] : 0.0f;
             const auto cost = [&](int j) {
                 const float r = rest_ms(r_b, j);
-                return r <= 0.0f ? -1.0f : r_dms + r + (j != prev_n && prev_n > 0 ? p : 0.0f);
+                return r <= 0.0f ? -1.0f : r_dms * share + r + (j != prev_n && prev_n > 0 ? p : 0.0f);
             };
             float e = 1.0f, run = 1.0f, best_v = -1.0f;
             n = 0;
@@ -325,6 +334,7 @@ struct common_inkdepth {
         pend    = false;
         r_acc   = -1;
         t_round = -1;
+        probe_d = 0;
     }
 
     void log_state(const char * why) const {

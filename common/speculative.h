@@ -122,15 +122,30 @@ struct common_speculative_draft_params {
     // copy-first: history tokens a span may be copied from (the request prompt; < 0: the whole history)
     int32_t n_first_src = -1;
 
+    // VERIFY-PRESTAGE (LLAMA_SPEC_VERIFY_PRESTAGE=1): the caller allows placeholder draft tokens for this sequence this
+    // round. It must then verify *result unchanged (it may only shorten it) in the next target decode, as one batch
+    // [id_last, draft...] of this sequence alone with every row an output, and after that decode ask
+    // common_speculative_prestage_patched() and take the tokens from *result again.
+    bool prestage = false;
+
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
+
+// [MTPPROMPT] before a prompt's prefill: its token count (LLAMA_MTP_PROMPT_KEEP limits the MTP catch-up to its tail)
+void common_speculative_set_prompt_len(common_speculative * spec, llama_seq_id seq_id, int32_t n_prompt);
 
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+
+// VERIFY-PRESTAGE: whether LLAMA_SPEC_VERIFY_PRESTAGE=1 is set, and, after the target decode of a round whose draft
+// params had .prestage set, the number of leading draft rows of seq_id whose placeholder tokens (and q) were replaced
+// in *result / *result_q and in the decoded batch (read once; 0 = the draft was returned or left as it is).
+bool common_speculative_verify_prestage_enabled();
+int32_t common_speculative_prestage_patched(common_speculative * spec, llama_seq_id seq_id);
 
 // Whether process() reads target features strictly on device and can run before llama_synchronize(ctx_tgt).
 bool common_speculative_can_pipe_process(const common_speculative * spec, const common_batch & batch);
@@ -141,6 +156,14 @@ bool common_speculative_process_range(common_speculative * spec, const common_ba
 // [PREFILLFAST] LLAMA_MTP_B1_HANDOFF=1: the MTP helper can catch up per ubatch from the target's device rows
 bool common_speculative_handoff_enabled(const common_speculative * spec);
 
+// fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: run Qwen4exp MTP prompt K/V pass inside the target ubatch graph
+bool common_speculative_prompt_skip_enabled(const common_speculative * spec);
+bool common_speculative_ingraph_begin(common_speculative * spec, llama_seq_id seq_id, llama_pos pos0,
+        const llama_pos * ckpt_spots = nullptr, int32_t n_ckpt_spots = 0);
+void common_speculative_ingraph_end(common_speculative * spec, bool ok);
+bool common_speculative_ingraph_ckpt_state(const common_speculative * spec, llama_seq_id seq_id, int32_t idx,
+        std::vector<uint8_t> & data);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
@@ -150,6 +173,12 @@ void common_speculative_draft(common_speculative * spec);
 // n_drafted keeps the attempted width across a checkpoint restore (-1 uses the drafter's current state).
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted, int32_t n_accepted_ctrl = -1, int32_t n_drafted = -1);
 void common_speculative_set_accepted_real(common_speculative * spec, llama_seq_id seq_id, int32_t n_real);
+
+// [Q4S-TREE] commit a winning tree leaf column into the MTP drafter before common_speculative_accept():
+// rewrites the drafter's row at pos_leaf from the rejected chain token to leaf_tok (keeping parent_col's
+// target hidden state) and directs the next accept() call to hand off target hidden row leaf_col.
+bool common_speculative_commit_tree_leaf(common_speculative * spec, llama_seq_id seq_id,
+        llama_pos pos_leaf, llama_token leaf_tok, int32_t parent_col, int32_t leaf_col);
 
 // whether the round last passed to common_speculative_accept for seq_id verified a copy-first span (not the drafter)
 bool common_speculative_last_round_copy(const common_speculative * spec, llama_seq_id seq_id);
@@ -201,8 +230,13 @@ void    common_speculative_observe(common_speculative_init_result * spec, const 
 
 // stop (or resume) mirroring seq_id's target rows into the draft in common_speculative_process()
 void common_speculative_set_seq_muted(common_speculative * spec, llama_seq_id seq_id, bool muted);
+// VISSPEC-DRAFT (common/visspec.h): true when the slot has a block drafter (DFlash family) or an MTP head and no drafter that
+// needs every target row (simple, Eagle3); n-gram drafters hold no cache and do not matter
+bool common_speculative_media_jump_ok(const common_speculative * spec);
 int32_t common_speculative_refresh(common_speculative_init_result * spec);
 int32_t common_speculative_vocab_reset(common_speculative_init_result * spec);
+// [VOCABDEF] true when a DSpark drafter takes the built-in Inkling 2 shortlist for "auto" (LLAMA_DSPARK_VOCAB_AUTO)
+bool    common_speculative_dspark_vocab_auto();
 
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
 

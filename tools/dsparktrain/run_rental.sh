@@ -80,20 +80,20 @@ ph_train() {
   done_or train && return
   $PY $T/train.py $TRAINARGS --out $R/run --train $D/train:$D/seq/train.seq --sel $D/sel:$D/seq/sel.seq --steps $STEPS --lr $LR --loss $LOSS \
       --kl $KL --seqs-per-step $SPS --anchors-per-seq $APS --eval-every $EVAL_EVERY --eval-stride $EVAL_STRIDE > $R/train.log 2>&1 \
-      && touch $R/train.done && log "train ok $(grep saved $R/run/log.jsonl | tail -1)"
+      && touch $R/train.done && log "train ok $(grep '"saved": "best.pt"' $R/run/log.jsonl | tail -1)"
 }
 
 ph_rep() {
   # report numbers: best checkpoint vs shipped on the rep split (never used for selection), every anchor
   done_or rep && return
-  grep -q saved $R/run/log.jsonl || { log 'NO_IMPROVEMENT: no checkpoint beat step 0 on sel'; touch $R/rep.done; return 0; }
+  grep -q '"saved": "best.pt"' $R/run/log.jsonl || { log 'NO_IMPROVEMENT: no checkpoint beat step 0 on sel'; touch $R/rep.done; return 0; }
   $PY $T/train.py $TRAINARGS --out $O/best --eval-only --init $R/run/best.pt --rep $D/rep:$D/seq/rep.seq > $R/rep.log 2>&1 \
       && touch $R/rep.done && log "rep best $(tail -1 $R/rep.log | cut -c1-600)"
 }
 
 ph_export() {
   done_or export && return
-  [ -e $R/run/best.pt ] && grep -q saved $R/run/log.jsonl || { log 'nothing to export'; touch $R/export.done; return 0; }
+  [ -e $R/run/best.pt ] && grep -q '"saved": "best.pt"' $R/run/log.jsonl || { log 'nothing to export'; touch $R/export.done; return 0; }
   $PY $T/export.py $R/run/best.pt $DQ $DB $R/w0 $O/dspark-new --fold-script $R/wt/ink_dspark_fold.py > $R/export.log 2>&1 \
       && touch $R/export.done && log "export $(tail -1 $R/export.log | cut -c1-400)"
 }

@@ -71,6 +71,7 @@ static const std::vector<quant_option> QUANT_OPTIONS = {
     { "Q5_K_M",   LLAMA_FTYPE_MOSTLY_Q5_K_M,   " 5.33G, +0.0569 ppl @ Llama-3-8B",  },
     { "Q6_K",     LLAMA_FTYPE_MOSTLY_Q6_K,     " 6.14G, +0.0217 ppl @ Llama-3-8B",  },
     { "Q8_0",     LLAMA_FTYPE_MOSTLY_Q8_0,     " 7.96G, +0.0026 ppl @ Llama-3-8B",  },
+    { "AI8H",     LLAMA_FTYPE_MOSTLY_AI8H,     " 7.74G, Hadamard-rotated 8-bit s32i4 slabs (8.250 bpw)", },
     { "Q8_CR",    LLAMA_FTYPE_MOSTLY_Q8_CR,    " 7.96G, ConvRot-rotated Q8_0",  },
     { "Q5_CR",    LLAMA_FTYPE_MOSTLY_Q5_CR,    " 5.21G, ConvRot-rotated Q5_0",  },
     { "Q6_CR",    LLAMA_FTYPE_MOSTLY_Q6_CR,    " 6.56G, ConvRot-rotated Q6_K",  },

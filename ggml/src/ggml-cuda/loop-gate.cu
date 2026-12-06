@@ -1,6 +1,8 @@
 #include "loop-gate.cuh"
+#include "wstable-head.cuh"
 #include "inklg_vec.cuh"
 #include "inklg_pp.cuh"
+#include "inklg-tc.cuh"
 #include "convert.cuh"
 
 #define LOOP_GATE_CHUNKS 8   // chunks per input half (x, m); one warp each
@@ -217,7 +219,8 @@ bool ggml_cuda_loop_gate_split(ggml_backend_cuda_context & ctx, ggml_tensor * co
         return false;
     }
     const int64_t T = gates[0]->src[0]->ne[1];
-    if (T <= LOOP_GATE_MAX_T || T > loop_gate_split_max_t()) {
+    const int max_t = std::max(loop_gate_split_max_t(), ggml_cuda_wstable_loop_gate_max_t());
+    if (T <= LOOP_GATE_MAX_T || T > max_t) {
         return false;
     }
     for (int k = 0; k < G; ++k) {
@@ -279,6 +282,9 @@ void ggml_cuda_loop_gate(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
     GGML_ASSERT(ggml_cuda_loop_gate_supported(dst));
     if (dst->src[0]->ne[1] == 0) {
+        return;
+    }
+    if (ggml_cuda_ink_lg_tc_try_single(ctx, dst)) {
         return;
     }
     ggml_tensor * g1[1] = { dst };

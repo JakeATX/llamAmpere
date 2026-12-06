@@ -1,5 +1,6 @@
 #pragma once
 
+#include "llama-expmix.h"
 #include "llama-arch.h"
 #include "llama-batch.h"
 #include "llama-inklsa.h"
@@ -20,6 +21,20 @@
 struct ggml_cgraph;
 struct ggml_context;
 struct ggml_tensor;
+
+// W-WSTABLE-GRAPH: GGML_CUDA_WSTABLE (width-stable verify mask, ggml-cuda/wstable.cuh) as the graph sees it; bit 128
+// keeps the <= 8-token graph form (fused loop gate, SUM_ROWS expert sum) at 9..64 tokens. Default 0 = off.
+#define LLAMA_WSTABLE_MAX_T     64
+#define LLAMA_WSTABLE_HEAD_MISC 32u  // ggml-cuda bit 32: slices LOOP_GATE (and the head / router) at 9..64 tokens
+#define LLAMA_WSTABLE_GRAPH     128u
+uint32_t llama_wstable_mask();
+// True when bit 128 is on and n_tokens is in 9..LLAMA_WSTABLE_MAX_T; logs `what` once.
+bool llama_wstable_graph(int64_t n_tokens, const char * what);
+// WST256: ggml-cuda bit 256 (INKGLUE grouped Q8_0 products sliced at 9..64 columns) also keeps the model's <= 8-token
+// node order there (Inkling: the products sharing an input back to back). True when bit 256 is on and n_tokens is in
+// 9..LLAMA_WSTABLE_MAX_T; logs `what` once.
+#define LLAMA_WSTABLE_GROUP     256u
+bool llama_wstable_group(int64_t n_tokens, const char * what);
 
 // Maps a folded model weight to the activation-side transform applied
 // immediately before the matmul: optional sign flip, then the normalized
@@ -57,6 +72,15 @@ class llama_kv_cache_dsa_iswa_context;
 class llama_kv_cache_msa_context;
 class llama_kv_cache_dsv4_raw_context;
 class llama_kv_cache_dsv4_context;
+
+// [CPYNODE] per-context proof-of-engagement state for LLAMA_GDN_STATE_DST (owned by llama_context)
+struct llm_gdn_state_dst_stats {
+    std::atomic<bool>     logged{false};
+    std::atomic<bool>     guard_logged{false};
+    std::atomic<uint64_t> builds{0};
+    std::atomic<uint64_t> builds_since_reset{0};
+    std::atomic<uint64_t> nodes{0};
+};
 
 class llama_kv_cache_iswa_context;
 class llama_memory_recurrent_context;
@@ -150,6 +174,11 @@ public:
         // returning false here by default will prevent from reusing the graph if the check
         //   for the input type has not been implemented yet
         GGML_UNUSED(params);
+        return false;
+    }
+
+    // return true if set_input writes device buffers out-of-band (e.g. cudaStreamPerThread) relative to compute
+    virtual bool sync_before_set_inputs() const {
         return false;
     }
 protected:
@@ -300,6 +329,24 @@ public:
     const uint32_t n_outputs;
 };
 
+// LLAMA_VERIFY_RAGGED: the short-convolution maps of a ragged ubatch (llama_verify_ragged_conv_maps): pad gathers each
+// stream's [past | rows] right-aligned into [n_past + T_max] columns, out picks the kept rows of the conv output
+class llm_graph_input_ragged : public llm_graph_input_i {
+public:
+    llm_graph_input_ragged(std::vector<uint32_t> rows, uint32_t n_past) : rows(std::move(rows)), n_past(n_past) {}
+    virtual ~llm_graph_input_ragged() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * pad = nullptr; // I32 [S*(n_past + T_max)]
+    ggml_tensor * out = nullptr; // I32 [n_tokens]
+
+    const std::vector<uint32_t> rows;
+    const uint32_t n_past;
+};
+
 class llm_graph_input_mean : public llm_graph_input_i {
 public:
     llm_graph_input_mean(const llama_cparams & cparams) : cparams(cparams) {}
@@ -393,6 +440,14 @@ public:
     ggml_tensor * s_copy_pair      = nullptr; // I32 [n_rs]
     ggml_tensor * s_copy_pair_main = nullptr; // I32 [n_seqs] view
     ggml_tensor * replay_w         = nullptr; // F32 [n_rs_seq], or [n_rs_seq, n_seqs] per lane ([TAG_GDN_REPLAY_LANES])
+    // [FOLDAHEAD] static verify graph only: every lane's mask is all zero (LLAMA_GDN_FOLD_AHEAD=1 folded the accepted
+    // prefix ahead), so the delta-net builder drops the masked ring prefix. Topology -> checked in can_reuse.
+    bool replay_noprefix = false;
+
+    // [Q4-GDN-FAST-COMMIT] zero-snapshot ping-pong verify: target row index for s_l[il]
+    // (0 or 1 plane + cell) and whether current ubatch uses compact emit_mode=2 verify.
+    ggml_tensor * fast_s_wr   = nullptr; // I32 [n_seqs]
+    bool          fast_verify = false;
 
     // [CONVGATHER] one-graph conv history gather (LLAMA_INKLING2_CONV_GATHER=1): s_copy once per layer plane of the
     // memory's r_all, and the gathered rows {n_embd_r, n_rs, n_layer} built by the first layer that asks (build_rs_all).
@@ -400,6 +455,21 @@ public:
     // the per-layer build_rs. nullptr otherwise.
     ggml_tensor * s_copy_all = nullptr; // I32 [n_rs, n_layer]
     ggml_tensor * r_rows_all = nullptr;
+
+    // TREE1SEQ (N1/N2): parent array for a live tree verify ubatch; nullptr / false / 0 on chain paths
+    ggml_tensor * tree_parent     = nullptr; // I32 [tree1seq_n_cols]
+    bool          tree1seq_live   = false;
+    uint32_t      tree1seq_n_cols = 0;
+    bool          tree1seq_need_s = false;
+
+    // [CONVSPAN] single-plane wide conv-state span (LLAMA_INKLING2_CONV_SPAN=1, Inkling 2):
+    // per-lane column offset [n_seqs] in [0, n_rs_seq]. Values are data, not graph topology, so
+    // graphs stay reusable across every rollback count 0..Kw-1. rs_col_off_dev is duplicated once
+    // on the compute backend so every layer's broadcast view stays on device.
+    bool          conv_span       = false;
+    ggml_tensor * rs_col_off      = nullptr; // I32 [n_seqs], host input
+    ggml_tensor * rs_col_off_dev  = nullptr; // I32 [n_seqs], device copy (created once per graph)
+    ggml_tensor * rs_col_off_view = nullptr; // I32 [1, n_channels, n_seqs], cached device view
 
     // fill every rs input (s_copy and the shift or ring tensors) from the memory context; exactly
     // once per ubatch -- both fills consume the pending rollback
@@ -474,6 +544,8 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
+    bool can_reuse_impl(const llm_graph_params & params);
+
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
     ggml_tensor * get_v_idxs() const { return self_v_idxs; }
 
@@ -492,6 +564,7 @@ public:
     // multi-stream SJ-KVaRN: attended (padded) position count per stream of the ubatch; one FA node per stream
     std::vector<uint32_t> sj_kvarn_n_kv_streams;
     bool skip_unused = false; // fork: KV-only device-input graphs do not consume attention geometry
+    bool tree1seq_live = false; // TREE1SEQ (N5): live tree ubatch (keeps chain and tree graphs distinct)
 
     // LSA probe (llama-lsa.h): F32 [n_kv, 1] position of each KV cell (1e9 for empty cells) and F32 [1, n_tokens]
     // position of each query row; nullptr unless LLAMA_LSA_MODE is set
@@ -616,6 +689,7 @@ public:
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
 
     llm_attn_mask self_attn_mask;
+    bool tree1seq_live = false; // TREE1SEQ (N5): live tree ubatch (keeps chain and tree graphs distinct)
 
     const llama_hparams hparams;
     const llama_cparams cparams;
@@ -720,6 +794,12 @@ public:
     void set_input(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override;
+
+    // SJ-KVaRN on both halves: per-half inputs (shared: model graphs copy this input, e.g. Gemma 4)
+    std::shared_ptr<llm_graph_input_attn_kv> sj_base;
+    std::shared_ptr<llm_graph_input_attn_kv> sj_swa;
+    // SJMTP: a shared-cell drafter over an SJ-KVaRN main cache: the main cache's descriptor per half [base, swa] and tier
+    ggml_tensor * sj_src_desc[2][2] = {};
 
     ggml_tensor * get_k_idxs()         const { return self_k_idxs; }
     ggml_tensor * get_v_idxs()         const { return self_v_idxs; }
@@ -997,13 +1077,23 @@ public:
     llm_graph_input_attn_kv_iswa * get_attn() const { return inp_attn.get(); }
     llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
 
+    // TREELITE-b (llama-spec-leaf.cpp): the dense near masks a leaf ubatch patches (their fill must stay on the host),
+    // and the patch itself, run after set_input() was given the leaf's own position. false = an input layout the
+    // patch does not cover (the caller stops: a leaf must never run unpatched)
+    void leaf_masks(std::vector<const ggml_tensor *> & out) const;
+    bool set_input_leaf_fix(const llama_ubatch * ubatch) const;
+
     // INKLSA (llama-inklsa.h, LLAMA_INKLSA=1 or per-layer LSA): sparse full-attention inputs, the visits' index caches
     // (with expected validity at build time) and the epochs a rebuild graph commits when it runs
     bool inklsa_on      = false;
     bool inklsa_rebuild = false;
+    bool inklsa_ragged  = false;
     int64_t inklsa_sj_d = 0;
+    int64_t inklsa_n_tokens = 0;
+    std::vector<uint32_t> inklsa_rag_rows;
     llama_inklsa_inputs inklsa;
     std::vector<std::pair<const ggml_tensor *, bool>> inklsa_kcaches;
+    std::vector<std::pair<const ggml_tensor *, std::vector<bool>>> inklsa_sj_kcaches;
     mutable std::vector<std::pair<const ggml_tensor *, uint64_t>> inklsa_commit;
 
     // INKREL (llama-inklsa.h, default on): split full-attention inputs for wide ubatches
@@ -1045,6 +1135,16 @@ public:
             default: return nullptr;
         }
     }
+
+    // opt-in LoopCD read-only Coda pass (null when off or T > 8)
+    bool          loopcd_coda            = false;
+    bool          loopcd_mswa_covers_all = false;
+    bool          loopcd_straddle_skip   = false; // true only on the 1-round T>1 verify straddling pos==extent under SJ-KVaRN
+    ggml_tensor * self_past_mask         = nullptr; // F16/F32 [n_kv,         T/ns, 1, ns] (plain non-SJ base only)
+    ggml_tensor * self_past_mask_swa     = nullptr; // F16/F32 [n_kv_swa,     T/ns, 1, ns]
+    ggml_tensor * self_past_mask_swa_mid = nullptr; // F16/F32 [n_kv_swa_mid, T/ns, 1, ns]
+    ggml_tensor * self_causal_rel        = nullptr; // I32     [Ts, T] (only when Ts > 1)
+    ggml_tensor * self_causal_mask       = nullptr; // F32     [Ts, Ts, 1, 1] (only when Ts > 1)
 
     const uint32_t extent;
     const uint32_t extent_swa;
@@ -1155,6 +1255,20 @@ static inline uint32_t llm_graph_ubatch_row_groups(const llama_ubatch & ub) {
     return g;
 }
 
+// fork (Q4ARCH-G4): in-graph MTP prompt pass (LLAMA_MTP_PROMPT_INGRAPH=1)
+struct llm_mtp_ingraph_params {
+    enum mode_t {
+        MODE_OFF  = 0,
+        MODE_SKIP = 1, // prompt ubatch wholly before keep_from: crop last layer to carry row only
+        MODE_KEEP = 2, // prompt ubatch in kept tail: run MTP K/V-only block inside target graph
+    };
+    mode_t mode = MODE_OFF;
+    ggml_tensor * carry = nullptr;                     // persistent F32 [n_embd_nextn, 1] device carry row
+    const llama_memory_context_i * mctx_dft = nullptr; // draft memory context for this ubatch (MODE_KEEP only)
+    const void * mem_dft = nullptr;                    // owning draft memory identity for graph reuse
+    bool crop_to_carry_only = false;                   // MODE_SKIP: crop last layer to carry row (or single last output)
+};
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -1235,6 +1349,12 @@ struct llm_graph_params {
     llama_ple_prefetch * ple_pf = nullptr;
     const llama_ink_stream * moe_stream = nullptr; // fork (INKSTREAM): armed prompt expert streamer, or nullptr
     const llama_peer_experts * moe_peer = nullptr; // [PEERX] second-card expert tier (GGML_PEER_EXPERTS), or nullptr
+    // [TSPLITBS] tensor split: the backend sampler chains run on this single-card backend (logits rows gathered
+    // to it), or nullptr (LLAMA_TSPLIT_BACKEND_SAMPLER)
+    ggml_backend_t backend_sampler = nullptr;
+    // [TSPLITVOCAB] tensor split: the draft shortlist head (draft_vocab_compact) and its id map live on this single-card
+    // backend (the sampler card), or nullptr (LLAMA_TSPLIT_DRAFT_VOCAB)
+    ggml_backend_t draft_vocab_backend = nullptr;
 
     // [RTPORT] 1-row MTP step whose token embedding row is a device input (LLAMA_MTP_PIPELINE); set after construction
     bool mtp_tok_row = false;
@@ -1248,6 +1368,10 @@ struct llm_graph_params {
     bool is_reserve = false;
     const llm_b1_ffn * b1_ffn = nullptr;
     int b1_ffn_phase = 0; // 1: attention/router, 2: packed experts, 3: residual combine
+    llm_gdn_state_dst_stats * gdn_state_dst = nullptr;
+    // single-card MTP drafter under -sm tensor (GGML_TS_DRAFT_ONE_CARD): model weight -> single-GPU tensor
+    const std::unordered_map<const ggml_tensor *, ggml_tensor *> * weight_remap = nullptr;
+    llm_mtp_ingraph_params mtp_ingraph;
 
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
@@ -1260,6 +1384,7 @@ struct llm_graph_params {
             ubatch.n_seq_tokens == other.ubatch.n_seq_tokens &&
             ubatch.n_seqs       == other.ubatch.n_seqs &&
             ubatch.n_seqs_unq   == other.ubatch.n_seqs_unq &&
+            ubatch.leaf_skip    == other.ubatch.leaf_skip && // TREELITE-b: the leaf's conv window is baked into the graph
             ubatch.is_mixed()   == other.ubatch.is_mixed() &&
             (
                 (!ubatch.token && !other.ubatch.token) ||
@@ -1281,6 +1406,11 @@ struct llm_graph_params {
                     can_reuse_ubatch &= ubatch.seq_id_unq[s] == other.ubatch.seq_id_unq[s];
                 }
             }
+        }
+
+        // LLAMA_VERIFY_RAGGED: the rows per stream are baked into the graph (row groups, per-stream views, conv maps)
+        if (can_reuse_ubatch && (ubatch.is_ragged() || other.ubatch.is_ragged())) {
+            can_reuse_ubatch = ubatch.is_ragged() && other.ubatch.is_ragged() && ubatch.data->seq_rows == other.ubatch.data->seq_rows;
         }
 
         // [POSTREV4] the FA row-group hint is baked into the graph; a different sequence layout rebuilds it
@@ -1329,6 +1459,11 @@ struct llm_graph_params {
             return false;
         }
 
+        // [VOCABDEF #134] a bypassed shortlist builds the full-head draft graph
+        if (draft_vocab_ids != other.draft_vocab_ids || draft_vocab_compact != other.draft_vocab_compact) {
+            return false;
+        }
+
         if (moe_onepath_live != other.moe_onepath_live) {
             return false;
         }
@@ -1341,17 +1476,28 @@ struct llm_graph_params {
             return false;
         }
 
+        // fork (Q4ARCH-G4): in-graph MTP prompt pass topology check
+        if (mtp_ingraph.mode != other.mtp_ingraph.mode ||
+            mtp_ingraph.carry != other.mtp_ingraph.carry ||
+            mtp_ingraph.mem_dft != other.mtp_ingraph.mem_dft ||
+            mtp_ingraph.crop_to_carry_only != other.mtp_ingraph.crop_to_carry_only ||
+            (mtp_ingraph.mctx_dft != nullptr) != (other.mtp_ingraph.mctx_dft != nullptr)) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.mtp_chain               == other.cparams.mtp_chain               &&
+            cparams.mtp_chain_merge         == other.cparams.mtp_chain_merge         &&
             cparams.mtp_chain_top_k         == other.cparams.mtp_chain_top_k         &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            weight_remap  == other.weight_remap  &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1369,6 +1515,7 @@ public:
 
     ggml_tensor * get_inp_tokens()  const { return t_inp_tokens; }
     ggml_tensor * get_logits()      const { return t_logits; }
+    ggml_tensor * get_logits_ref()  const { return t_logits_ref; }
     ggml_tensor * get_embd()        const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
@@ -1386,6 +1533,8 @@ public:
     void reset();
 
     void set_inputs(const llama_ubatch * ubatch);
+    // TREELITE-b (llama-spec-leaf.cpp): the inputs of a ubatch whose last row is a tree leaf (ubatch->leaf_skip > 0)
+    void set_inputs_leaf(const llama_ubatch * ubatch);
     void set_outputs(const llm_graph_params & params);
 
     // try to update the existing graph result using the new graph parameters in order to reuse it
@@ -1413,6 +1562,7 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_logits_ref  = nullptr; // opt-in LoopCD-Logits reference pass logits
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
@@ -1433,6 +1583,10 @@ public:
     // top-k row export (a row-block chain that only truncates): per sequence the K kept ids and logits of each row
     // ([K, n_rows] I32 and F32), sent to the host instead of the full logit rows
     std::map<llama_seq_id, std::pair<ggml_tensor *, ggml_tensor *>> t_topk_rows;
+    // [HEADTOPK] LLAMA_HEADTOPK=1 (default off): every output row of this graph goes to a top-k truncation chain (K ids +
+    // K logits leave the card, the host finishes top-p / temp / dist), so the host never reads t_logits; it is then not
+    // marked as a graph output and a backend may fuse the LM head with the top-k (ggml-cuda HEADTOPK matcher)
+    bool logits_internal = false;
     std::vector<llm_graph_fused_node> fused_nodes;
     std::map<llama_seq_id, ggml_tensor *> t_sampled_probs;
 
@@ -1497,6 +1651,21 @@ struct llm_graph_context {
     // LLAMA_LSA_MULTI=1: the LSA builders read lsa_ubatch(), the stream's own rows while a per-stream LSA layer is built
     mutable const llama_ubatch * lsa_ub = nullptr;
     const llama_ubatch & lsa_ubatch() const { return lsa_ub ? *lsa_ub : ubatch; }
+    // LLAMA_LSA_MULTI_BATCH=1: while stream lsa_mb_u of lsa_mb_ns is built, the un-rotated K and Q rows of every stream
+    // (lsa_mb_k, lsa_mb_q; rows stream-major) and that stream's own views of them (lsa_mb_k_u, lsa_mb_q_u). The first
+    // stream of a layer that needs a batched node builds it (keys, summed query, index query); the others take columns.
+    mutable ggml_tensor *       lsa_mb_k   = nullptr;
+    mutable ggml_tensor *       lsa_mb_q   = nullptr;
+    mutable const ggml_tensor * lsa_mb_k_u = nullptr;
+    mutable const ggml_tensor * lsa_mb_q_u = nullptr;
+    mutable int64_t             lsa_mb_u   = 0;
+    mutable int64_t             lsa_mb_ns  = 0;
+    mutable ggml_tensor *       lsa_mb_pn  = nullptr; // [d_idx, T] index keys of every row
+    mutable const ggml_tensor * lsa_mb_wk  = nullptr;
+    mutable ggml_tensor *       lsa_mb_qs  = nullptr; // [d_kv, T] GQA-summed query of every row
+    mutable ggml_tensor *       lsa_mb_qi  = nullptr; // [d_idx, T] index query of every row
+    mutable const ggml_tensor * lsa_mb_wq  = nullptr;
+    mutable bool                lsa_mb_counted = false; // this graph is in the batched-chain graph count
 
     const int64_t n_embd;
     const int64_t n_layer;
@@ -1542,6 +1711,8 @@ struct llm_graph_context {
     const llama_ink_stream       * moe_stream = nullptr;
     mutable int                    moe_stream_il = -1; // visit whose experts build_lora_mm_id reads from the streamer
     const llama_peer_experts     * moe_peer = nullptr; // [PEERX] second-card expert tier, or nullptr
+    ggml_backend_t                 backend_sampler = nullptr; // [TSPLITBS] see llm_graph_params
+    ggml_backend_t                 draft_vocab_backend = nullptr; // [TSPLITVOCAB] see llm_graph_params
     mutable bool                   moe_peer_on = false; // build_lora_mm_id reads the peer copies of the experts
 
     const llama_prec_policy * prec_policy;
@@ -1566,6 +1737,17 @@ struct llm_graph_context {
     ggml_tensor * const b1_carry; // see llm_graph_params
     llama_ple_prefetch * const ple_pf; // see llm_graph_params
     const bool mtp_tok_row; // see llm_graph_params
+    llm_gdn_state_dst_stats * const gdn_state_dst; // see llm_graph_params
+    const std::unordered_map<const ggml_tensor *, ggml_tensor *> * const weight_remap; // see llm_graph_params
+    const llm_mtp_ingraph_params mtp_ingraph; // fork (Q4ARCH-G4): see llm_graph_params
+
+    ggml_tensor * remap_weight(ggml_tensor * t) const {
+        if (weight_remap == nullptr || t == nullptr) {
+            return t;
+        }
+        auto it = weight_remap->find(t);
+        return it != weight_remap->end() ? it->second : t;
+    }
 
     // [#81] logits of the compact draft head for `cur` [n_embd, n], [n_sel, n]: plain mul_mat on the activation the
     // head consumes (EXL3: x_rot = H128(suh * cur), the fused kernel's input glue built from generic ops)
@@ -1597,10 +1779,15 @@ struct llm_graph_context {
         const std::vector<uint32_t> * n_kv_streams = nullptr; // multi-stream: per-stream n_kv (see llm_graph_input_attn_kv)
         ggml_tensor * wush_ao = nullptr; // EXPERIMENTAL WUSH-KV: output transform replacing the inverse Hadamard
         bool inksj = false; // INKKV: Inkling pair-packed heads (ggml-inksj.h marker on the node)
+        bool kunrot = false; // INKKV candidate A: K un-rotated in the cache, the node keeps Q un-rotated (ggml-inksj.h)
+        bool swa_plain = false; // SJSWAPLAIN: body == nullptr, a plain FA node in the rotated basis; un-rotate its output
+        int64_t n_kv = 0; // padded KV length for SJ-KVaRN nodes whose mask width < n_kv (e.g. packed kv_rows)
     } sj_kvarn_pending;
     // QSA prompt (LLAMA_QSA_DIRECT_LISTS): final selected-cell rows [n_sel, n_tokens] for the next flash attention node's
     // src[8], so the CUDA sparse path builds its per-tile cell lists from them instead of scanning the n_kv-wide mask
     mutable ggml_tensor * fa_sel_rows = nullptr;
+    // QSA direct row lists (LLAMA_QSA_ROWS_PACKED): per-slice valid row counts [n_slices] attached to FA src[8] alongside kv_rows (src[9])
+    mutable ggml_tensor * fa_kv_rows_counts = nullptr;
     // LSA compensation (LLAMA_LSA_COMP=2): when set, the next plain flash attention node also writes its row
     // log-sum-exp to lsa_lse (F32 [n_head, n_tokens, n_seq]); the caller takes it and clears both
     mutable bool          lsa_lse_req = false;
@@ -1622,6 +1809,7 @@ struct llm_graph_context {
     // LLAMA_LSA_BLKLIST: block pick [nbs] and block size for the layer's SJ-KVaRN flash attention node; set by
     // build_attn_lsa_mask_sb, taken and cleared by build_attn_mha (cleared by build_attn if no node took it)
     mutable ggml_tensor * lsa_fa_sel = nullptr;
+    mutable std::vector<ggml_tensor *> lsa_fa_sel_streams;
     mutable int32_t       lsa_fa_blk = 0;
     mutable const ggml_tensor * lsa_fa_m3 = nullptr; // the mask the pick belongs to (attached only to an FA node on it)
     mutable ggml_tensor * lsa_lse     = nullptr;
@@ -1647,6 +1835,13 @@ struct llm_graph_context {
     };
     mutable moe_hot_bank  moe_hot;
     mutable ggml_tensor * moe_weights_override = nullptr;
+    // fork (LOOPSCALE): per-pass expert output row scales of the next build_moe_ffn call ([m, n_expert] planes, set by
+    // the model, consumed by the call): gate_up rows before the activation, down rows before the router weights
+    mutable ggml_tensor * moe_pass_scale_gate_up = nullptr;
+    mutable ggml_tensor * moe_pass_scale_down    = nullptr;
+    // fork (EXPMIX): the hot/cold expert banks of the next build_moe_ffn call (set by the model, consumed by the call;
+    // llama-expmix.h); the call's own expert tensors are unused (null in a split file)
+    mutable llama_expmix_bank moe_split;
     mutable bool          moe_defer_reduce     = false;
     mutable bool          moe_b1_bypass        = false; // [B1] hot bank call inside the routing phase: compute it now
     mutable ggml_tensor * moe_route_skip       = nullptr; // per-route value >= 0: the cold MUL_MAT_IDs may skip the route
@@ -1657,6 +1852,7 @@ struct llm_graph_context {
     mutable ggml_tensor * moe_onechain_cold = nullptr; // F32 [1, n_expert_used, n_tokens]: 1 = regular route, 0 = bank route
     mutable ggml_tensor * sj_kvarn_mask_src = nullptr;
     mutable std::vector<ggml_tensor *> sj_kvarn_mask_s;
+    mutable bool gdn_state_dst_counted = false; // count at most one engaged build per graph context
 
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;
@@ -1687,11 +1883,25 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
+    // [UPSYNC] the scale an upstream-converted file carries for w ("<name>.scale" / ".input_scale", llama_model::w_scales,
+    // registered by llama_model::create_tensor), for a matmul whose caller passes none. Default: F8_E4M3 weights only
+    // (upstream FP8 files; this build's other scaled types keep their explicit *_s paths). LLAMA_AUTO_WEIGHT_SCALES=1
+    // extends it to every type, =0 turns it off. nullptr when there is none or auto scales are off for w.
+    ggml_tensor * auto_weight_scale(const ggml_tensor * w, bool input) const;
+    // > 0 while build_ffn calls build_lora_mm for a weight whose scale it applies itself
+    mutable int auto_scale_hold = 0;
+
     // do mat_mul, while optionally apply lora and per-tensor scale
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
               ggml_tensor * cur,
               ggml_tensor * w_s = nullptr) const;
+
+    // HOTWORD-ROWS: with LLAMA_HEAD_HOTWORD loaded, overwrite the hot tokens' logits [n_vocab, n_tokens] with the Q8_0
+    // hot rows times embd (the head input before any folded transform); otherwise returns logits unchanged
+    ggml_tensor * build_head_hotword(
+              ggml_tensor * logits,
+              ggml_tensor * embd) const;
 
     // do mat_mul_id, while optionally apply lora and per-expert scale
     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache if cached (see build_moe_cache_slots)
@@ -1754,6 +1964,9 @@ struct llm_graph_context {
          llm_ffn_op_type   type_op,
        llm_ffn_gate_type   type_gate,
                      int   il) const;
+
+    // the router weighting and the route sum of build_moe_ffn (weights null: already applied)
+    ggml_tensor * build_moe_reduce(ggml_tensor * experts, ggml_tensor * weights, int64_t n_expert_used, int il) const;
 
     // build MoE FFN without bias tensors
     ggml_tensor * build_moe_ffn(
@@ -1844,6 +2057,8 @@ struct llm_graph_context {
     ggml_tensor * build_rope_indexer(ggml_tensor * cur, ggml_tensor * pos, int il) const;
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;
+    // LLAMA_VERIFY_RAGGED: conv maps of the current ragged ubatch (nullptr for any other ubatch)
+    llm_graph_input_ragged * build_inp_ragged(uint32_t n_past) const;
     ggml_tensor * build_inp_mean() const;
     ggml_tensor * build_inp_cls() const;
 
@@ -2060,6 +2275,8 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
+    // fork (Q4ARCH-G4): store-only KV inputs targeting a draft KV cache context
+    llm_graph_input_attn_kv * build_attn_inp_kv_store(const llama_kv_cache_context * mctx_dft) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,
@@ -2256,6 +2473,24 @@ struct llm_graph_context {
                  size_t   offs,
                    bool   slot_cpy = false) const; // slot_cpy: one CPY per rollback slot instead of the SET_ROWS
 
+    // [CONVSPAN] gather n_cols columns per channel at per-sequence column offset inp->rs_col_off
+    // from single-plane wide span state s {n_channels * span_w, mem_size}; returns {n_cols, n_channels, n_seqs}
+    ggml_tensor * build_rs_conv_span(
+            llm_graph_input_rs * inp,
+            ggml_tensor * s,
+                int64_t   n_channels,
+                int64_t   n_cols,
+                int32_t   n_seqs) const;
+
+    // [CONVSPAN] store one contiguous span of (n_cols + Kw - 1) columns per channel of conv_x
+    // {n_cols + n_seq_tokens, channels, n_seqs} into the single-plane wide span state s at channel_offset
+    void build_conv_state_span_store(
+            llm_graph_input_rs * inp,
+            ggml_tensor * s,
+            ggml_tensor * conv_x,
+                int64_t   n_cols,
+                int64_t   channel_offset) const;
+
     ggml_tensor * build_rwkv_token_shift_load(
         llm_graph_input_rs * inp,
         const llama_ubatch & ubatch,
@@ -2278,7 +2513,8 @@ struct llm_graph_context {
     llm_graph_input_mem_hybrid_iswa_rel * build_inp_mem_hybrid_iswa_rel(
             uint32_t extent,
             uint32_t extent_swa,
-            uint32_t extent_swa_mid = 0) const;
+            uint32_t extent_swa_mid = 0,
+            bool     want_loopcd_coda = false) const;
 
     // Inkling 2 attention: kq_b is gathered here from the per-query bias table [n_head_q, extent + 1, n_tokens]
     // (row extent = the zero pad row minus the sink, used for every cell at distance >= extent); the full-attention
@@ -2292,7 +2528,24 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
                     int   il,
-            ggml_tensor * gate = nullptr) const; // [n_embd_head_v*n_head_q, n_tokens]: returns out * sigmoid(gate)
+            ggml_tensor * gate = nullptr, // [n_embd_head_v*n_head_q, n_tokens]: returns out * sigmoid(gate)
+            ggml_tensor ** sj_idx_out = nullptr,
+                   bool *  sj_is_cuda_out = nullptr) const;
+
+    // Read-only Inkling 2 attention for LoopCD Coda (blk.18..23): attends to strictly-past KV cache cells
+    // merged with exact self-attention on (q_cur, k_cur, v_cur) with ZERO writes to any KV/SJ-KVaRN/INKLSA cache
+    ggml_tensor * build_attn_rel_readonly(
+            llm_graph_input_mem_hybrid_iswa_rel * inp,
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+            ggml_tensor * table,
+            ggml_tensor * sinks,
+                  float   kq_scale,
+                    int   il,
+            ggml_tensor * gate,
+            ggml_tensor * sj_idx_readonly,
+                   bool   sj_is_cuda) const;
 
     // the body of build_attn_rel; sets gated when the gate was applied inside the attention (INKATTN)
     // INKKV: the dense / near per-head bias path in row chunks of tc rows per stream
@@ -2317,7 +2570,9 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * gate,
-                   bool & gated) const;
+                   bool & gated,
+            ggml_tensor ** sj_idx_out = nullptr,
+                   bool *  sj_is_cuda_out = nullptr) const;
 
     // INKKV: full-attention visit over an SJ-KVaRN base cache. The 128-wide K/V heads are stored in pairs as 256-wide
     // heads and Q is packed into the matching half; kq_mask is the dense per-head mask [n_kv, n_tokens, n_head_q] F16

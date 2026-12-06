@@ -5,6 +5,8 @@
 //   EAR@K  sum over the same K tokens of min(p, q), both renormalized: the acceptance rate a speculative-sampling
 //          verifier (the base model) would give a drafter that samples from q, restricted to those K tokens.
 //          1 = identical predictions.
+//   AGREE@K  |top-K(base) intersect top-K(q)| / K: how many of the base model's K likeliest tokens are also among q's
+//          K likeliest (set overlap, order ignored). llama-kld-depth reports it with KLD_TOP10_AGREE=1.
 //   EAR    sum over the whole vocabulary of min(p, q) = 1 - total variation distance (no renormalization): the
 //          acceptance rate of exact speculative sampling with q as the drafter.
 //
@@ -73,6 +75,17 @@ inline result over(const float * lp_base, const float * lp_q, int n) {
         r.ear += p < q ? p : q;
     }
     return r;
+}
+
+// AGREE@K: set overlap of two top-K id lists (each list has distinct ids), divided by K
+inline double agree(const top_k & a, const top_k & b) {
+    int hit = 0;
+    for (int i = 0; i < a.n; ++i) {
+        for (int j = 0; j < b.n; ++j) {
+            hit += a.id[i] == b.id[j];
+        }
+    }
+    return (double) hit / K;
 }
 
 } // namespace kld_topk

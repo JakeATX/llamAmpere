@@ -158,7 +158,9 @@ static inline bool ggml_cuda_fattn_sj_kvarn_rot_q_aligned(const ggml_tensor * Q)
 // kernel sees the same rotated Q values; its Q loads stay on the read-only path. (An in-kernel prologue that wrote the
 // rotated rows into the block's output slots and re-read them per record cost +13.8% kernel time in the 4/4 stream
 // kernel at 100K: plain LDG instead of LDG.E.CONSTANT.)
-void ggml_cuda_sj_kvarn_rot256_q_pass(ggml_backend_cuda_context & ctx, const ggml_tensor * Q, float * q_rot, ggml_tensor * q2);
+// kunrot (INKKV candidate A, ggml_flash_attn_ext_is_sj_kunrot): K is stored un-rotated, so Q stays un-rotated: q2 = Q
+void ggml_cuda_sj_kvarn_rot256_q_pass(ggml_backend_cuda_context & ctx, const ggml_tensor * Q, float * q_rot, ggml_tensor * q2,
+        bool kunrot = false);
 
 // Separate-pass rotation around any SJ-KVaRN path (fattn-sjkvarn-rot.cu): Q is rotated into a pool buffer, run(ctx, dst')
 // executes on a copy of dst without the flag and with Q replaced, then the output is rotated in place.

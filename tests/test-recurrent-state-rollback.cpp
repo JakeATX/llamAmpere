@@ -7,6 +7,8 @@
 #include "../src/llama-io.h"
 #include "../src/llama-memory.h"
 #include "../src/llama-memory-hybrid-idx.h"
+#include "../src/llama-memory-hybrid-iswa.h"
+#include "../src/llama-memory-recurrent.h"
 
 #include <algorithm>
 #include <clocale>
@@ -86,6 +88,28 @@ static bool decode_tokens_seq(llama_context * ctx, const std::vector<llama_token
 }
 
 // Roll a sequence back by `r` tokens from its current head at `head_pos`.
+// [VSHIFT] the shift layout (archs without the ring and without gdn_replay) defaults to LLAMA_RS_SHIFT_SKIP: no snapshot
+// shift, so a rollback is only accepted inside the last ubatch (<= n - 1) and anything deeper is refused (a re-read of
+// the prompt, never wrong words). Gates D and F expect refusals there.
+static const llama_memory_recurrent * recurrent_of(llama_context * ctx) {
+    llama_memory_t mem = llama_get_memory(ctx);
+    if (auto * r = dynamic_cast<llama_memory_recurrent *>(mem)) {
+        return r;
+    }
+    if (auto * h = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        return h->get_mem_recr();
+    }
+    if (auto * h = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        return h->get_mem_recr();
+    }
+    return nullptr; // e.g. the DSV4 compressed cache: its own rollback rules
+}
+
+static bool rs_shift_skip_on(llama_context * ctx) {
+    const llama_memory_recurrent * r = recurrent_of(ctx);
+    return r != nullptr && r->rs_shift_skip;
+}
+
 static bool rollback_by(llama_context * ctx, llama_seq_id seq, llama_pos head_pos, uint32_t r) {
     return llama_memory_seq_rm(llama_get_memory(ctx), seq, head_pos - (llama_pos) r + 1, -1);
 }
@@ -250,9 +274,18 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
                 for (uint32_t i = 0; i < n_rs_seq && ok; ++i) {
                     ok = decode_one_seq(ctx_b, tokens[i % n_tokens], head + 1 + (llama_pos) i, 0);
                 }
+                const bool shift_skip = rs_shift_skip_on(ctx_b);
                 if (!ok) {
                     fprintf(stderr, "rb1b : gate D FAIL -- refill decode failed\n");
                     failures++;
+                } else if (shift_skip) {
+                    // the refill was 1-token ubatches: under shift-skip nothing behind the head may be served
+                    if (rollback_by(ctx_b, 0, head + (llama_pos) n_rs_seq, 2)) {
+                        fprintf(stderr, "rb1b : gate D FAIL -- shift-skip accepted a rollback of 2 after 1-token decodes\n");
+                        failures++;
+                    } else {
+                        fprintf(stderr, "rb1b : gate D PASS -- refused after restore, still refused after 1-token refill (shift-skip)\n");
+                    }
                 } else if (!rollback_by(ctx_b, 0, head + (llama_pos) n_rs_seq, 2)) {
                     fprintf(stderr, "rb1b : gate D FAIL -- rollback still refused after refilling the ring\n");
                     failures++;
@@ -264,30 +297,36 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
         llama_free(ctx_b);
     }
 
-    // --- Gate C: seq_cp must carry the rollback bookkeeping. A branch created by
-    // seq_cp inherits the source's tail cell and therefore its snapshot ring, so
-    // rolling the DESTINATION back must give the same thing as rolling the SOURCE
-    // back. Before RB1b the destination inherited rs_valid == 0 and could not roll
-    // back at all.
+    // --- Gate C: seq_cp must carry the rollback bookkeeping. A branch created by seq_cp inherits the source's
+    // state, so rolling the DESTINATION back must give the same thing as rolling the SOURCE back (RB1b: the
+    // destination used to inherit rs_valid == 0). In llama_memory_recurrent seq_cp shares the source's tail cell,
+    // and since upstream #29928 (b9acf138a) a partial seq_rm on a cell shared by several sequences is refused
+    // (moving the one cell back would move every sharer): there, both destination and source must be refused.
     {
         std::vector<std::vector<float>> lg_dst, lg_ref;
-        bool ok = true, skip = false;
+        bool ok = true, skip = false, shared_rule = false, dst_refused = false, src_refused = false;
         {
             llama_context * ctx_cp = make_ctx_n(params, model, 2);
             if (ctx_cp == nullptr) {
                 fprintf(stderr, "rb1b : gate C SKIP -- could not init a 2-sequence context\n");
                 skip = true;
             } else {
+                shared_rule = recurrent_of(ctx_cp) != nullptr;
                 ok = decode_tokens_seq(ctx_cp, tokens, n_tokens, 0);
                 if (ok) {
                     llama_memory_seq_cp(llama_get_memory(ctx_cp), 0, 1, -1, -1);
                 }
-                ok = ok && rollback_by(ctx_cp, 1, head, 2) &&
-                     replay_capture(ctx_cp, tokens, head - 1, 2, 1, n_vocab, lg_dst);
+                if (ok && shared_rule) {
+                    dst_refused = !rollback_by(ctx_cp, 1, head, 2);
+                    src_refused = !rollback_by(ctx_cp, 0, head, 2);
+                } else {
+                    ok = ok && rollback_by(ctx_cp, 1, head, 2) &&
+                         replay_capture(ctx_cp, tokens, head - 1, 2, 1, n_vocab, lg_dst);
+                }
                 llama_free(ctx_cp);
             }
         }
-        if (!skip && ok) {
+        if (!skip && ok && !shared_rule) {
             llama_context * ctx_ref = make_ctx(params, model);
             if (ctx_ref == nullptr) { fprintf(stderr, "rb1b : gate C context init failed\n"); return 1; }
             ok = decode_tokens_seq(ctx_ref, tokens, n_tokens, 0) &&
@@ -297,6 +336,17 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
         }
         if (skip) {
             // already reported
+        } else if (shared_rule) {
+            if (!ok) {
+                fprintf(stderr, "rb1b : gate C FAIL -- source decode failed\n");
+                failures++;
+            } else if (!dst_refused || !src_refused) {
+                fprintf(stderr, "rb1b : gate C FAIL -- a rollback on a shared tail cell was accepted (dst %s, src %s)\n",
+                        dst_refused ? "refused" : "accepted", src_refused ? "refused" : "accepted");
+                failures++;
+            } else {
+                fprintf(stderr, "rb1b : gate C PASS -- rollback on the shared seq_cp tail cell refused for dst and src\n");
+            }
         } else if (!ok) {
             fprintf(stderr, "rb1b : gate C FAIL -- rollback on the seq_cp destination (or the "
                             "reference) was refused, or its replay failed\n");
@@ -375,6 +425,13 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
         int n_checked = 0;
         int n_refused = 0;
         const int failures_before = failures;
+        bool shift_skip = false; // [VSHIFT] every snapshot behind the head is from a 1-token ubatch: all refused
+        {
+            llama_context * ctx_q = make_ctx(params, model);
+            if (ctx_q == nullptr) { fprintf(stderr, "rb1b : gate F context init failed\n"); return 1; }
+            shift_skip = rs_shift_skip_on(ctx_q);
+            llama_free(ctx_q);
+        }
         for (uint32_t n_prefill : { 3u, 9u }) {
             const llama_pos end = (llama_pos) (n_prefill + n_single); // head = end - 1
             std::vector<uint32_t> depths;
@@ -388,7 +445,7 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
                 depths.push_back(n_rs_seq + 1); // past the ring, p0 = end - r still > 0
             }
             for (uint32_t r : depths) {
-                const bool expect_ok = r <= n_rs_seq;
+                const bool expect_ok = r <= n_rs_seq && !shift_skip;
 
                 std::vector<std::vector<float>> lg_ref;
                 if (expect_ok) {
@@ -450,7 +507,7 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
         }
         if (failures == failures_before) {
             fprintf(stderr, "rb1b : gate F PASS -- %d rollbacks after 1-token decodes match a fresh context exactly, "
-                            "%d refused beyond the ring\n", n_checked, n_refused);
+                            "%d refused %s\n", n_checked, n_refused, shift_skip ? "(shift-skip)" : "beyond the ring");
         }
     }
 
@@ -528,17 +585,41 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
         // after build(n_single) both heads are at end - 1; A rolls back rb_a, then one joint step:
         // A's head is end - rb_a, B's head is end
         const llama_pos end    = (llama_pos) (n_prefill + n_single);
+
+        // [VSHIFT] under shift-skip the schedule's own rollback of A (rb_a behind 1-token ubatches) is refused
+        // by design, so the gate checks that refusal and stops
+        bool g_shift_skip = false;
+        {
+            llama_context * ctx_q = make_ctx_g();
+            if (ctx_q == nullptr) { fprintf(stderr, "rb1b : gate G context init failed\n"); return 1; }
+            g_shift_skip = rs_shift_skip_on(ctx_q);
+            if (g_shift_skip) {
+                const bool built = build(ctx_q, n_single);
+                if (!built) {
+                    fprintf(stderr, "rb1b : gate G FAIL -- joint schedule decode failed (shift-skip)\n");
+                    failures++;
+                } else if (rollback_by(ctx_q, 0, end - 1, rb_a)) {
+                    fprintf(stderr, "rb1b : gate G FAIL -- shift-skip accepted a rollback of %u after 1-token ubatches\n", rb_a);
+                    failures++;
+                } else {
+                    fprintf(stderr, "rb1b : gate G PASS -- rollback of %u after shared 1-token ubatches refused (shift-skip)\n", rb_a);
+                }
+            }
+            llama_free(ctx_q);
+        }
         const llama_pos head_a = end - (llama_pos) rb_a;
         const llama_pos head_b = end;
 
         struct check { llama_seq_id seq; uint32_t depth; };
         std::vector<check> checks;
-        for (uint32_t d : { 2u, 4u, n_rs_seq }) {
-            checks.push_back({ 1, d });
+        if (!g_shift_skip) {
+            for (uint32_t d : { 2u, 4u, n_rs_seq }) {
+                checks.push_back({ 1, d });
+            }
+            // A: rs_valid = n_rs_seq - rb_a + 1 after the joint step; one deeper is refused
+            checks.push_back({ 0, n_rs_seq - rb_a + 1 });
+            checks.push_back({ 0, n_rs_seq - rb_a + 2 });
         }
-        // A: rs_valid = n_rs_seq - rb_a + 1 after the joint step; one deeper is refused
-        checks.push_back({ 0, n_rs_seq - rb_a + 1 });
-        checks.push_back({ 0, n_rs_seq - rb_a + 2 });
 
         int n_checked = 0;
         int n_refused = 0;
@@ -598,7 +679,7 @@ static int run_rb1b_gates(const common_params & params, llama_model * model,
             }
             llama_free(ctx_rb);
         }
-        if (failures == failures_before) {
+        if (!g_shift_skip && failures == failures_before) {
             fprintf(stderr, "rb1b : gate G PASS -- %d rollbacks after a shared ubatch with different pending rollbacks "
                             "match a fresh context exactly, %d refused past the credit\n", n_checked, n_refused);
         }
@@ -883,6 +964,12 @@ static bool test_multi_seq_split_replay(const common_params & params, llama_mode
         cleanup();
         return true;
     }
+    if (rs_shift_skip_on(ctx_roll)) {
+        // [VSHIFT] the tail is one ubatch of n_rollback tokens; shift-skip only rolls back <= n - 1 of it
+        fprintf(stderr, "%s : skipping under LLAMA_RS_SHIFT_SKIP (rollback of a whole ubatch is refused by design)\n", __func__);
+        cleanup();
+        return true;
+    }
 
     const auto tok = [&](uint32_t seq, llama_pos pos) {
         return (llama_token) ((7*(uint32_t) pos + 31*seq + 1) % (uint32_t) n_vocab);
@@ -1053,6 +1140,297 @@ static bool test_multi_seq_split_replay(const common_params & params, llama_mode
 
     fprintf(stderr, "%s : seq-1-only decode independent of seq 0 (%s; max diff %g, nmse %g)\n", __func__, rule, (double) diff_tail, nmse_tail);
     cleanup();
+    return true;
+}
+
+static bool test_fast_commit_verify_accept_parity(const common_params & params, llama_model * model, const int n_vocab, uint8_t fill) {
+    auto make_ctx_fv = [&]() {
+        auto cparams = common_context_params_to_llama(params);
+        cparams.n_seq_max  = 1;
+        cparams.n_rs_seq   = 4;
+        cparams.n_ctx      = 128;
+        cparams.n_batch    = 64;
+        cparams.n_ubatch   = 64;
+        cparams.kv_unified = false;
+        return init_ctx(model, cparams, fill);
+    };
+
+    bool fv_active = false;
+    {
+        llama_context * probe = make_ctx_fv();
+        if (probe == nullptr) {
+            fprintf(stderr, "%s : failed to init probe context\n", __func__);
+            return false;
+        }
+        if (llama_n_rs_seq(probe) < 4) {
+            fprintf(stderr, "%s : skipping because n_rs_seq (%u) < 4\n", __func__, llama_n_rs_seq(probe));
+            llama_free(probe);
+            return true;
+        }
+        const auto * recr = recurrent_of(probe);
+        fv_active = recr != nullptr && recr->fast_ssm_verify;
+        llama_free(probe);
+    }
+
+    auto tok = [&](llama_pos pos) -> llama_token {
+        return (llama_token) ((13u * (uint32_t) pos + 5u) % (uint32_t) n_vocab);
+    };
+
+    auto decode_span = [&](llama_context * ctx, llama_pos pos0, uint32_t count, bool logits_last) -> bool {
+        llama_batch batch = llama_batch_init(count, 0, 1);
+        for (uint32_t i = 0; i < count; ++i) {
+            const llama_pos p = pos0 + (llama_pos) i;
+            common_batch_add(batch, tok(p), p, { 0 }, logits_last && (i + 1 == count));
+        }
+        const bool ok = llama_decode(ctx, batch) == 0;
+        llama_batch_free(batch);
+        return ok;
+    };
+
+    auto check_logits = [&](const float * got, const float * ref, bool strict_exact, const char * tag) -> bool {
+        if (got == nullptr || ref == nullptr) {
+            fprintf(stderr, "%s : %s missing logits\n", __func__, tag);
+            return false;
+        }
+        float diff_max = 0.0f;
+        for (int t = 0; t < n_vocab; ++t) {
+            diff_max = std::max(diff_max, logit_diff(got[t], ref[t]));
+        }
+        const double err = nmse(got, ref, n_vocab);
+        if (strict_exact) {
+            if (err > 1e-10) {
+                fprintf(stderr, "%s : %s strict parity mismatch (max_diff=%g, nmse=%g)\n",
+                        __func__, tag, (double) diff_max, err);
+                return false;
+            }
+        } else if (!(err <= 1e-7 && diff_max <= 1e-3f)) {
+            fprintf(stderr, "%s : %s verify parity mismatch (max_diff=%g, nmse=%g)\n",
+                    __func__, tag, (double) diff_max, err);
+            return false;
+        }
+        return true;
+    };
+
+    // Part A/B: Verify batch widths T = 5 (accept = 0..4) and T = 4 (accept = 0..3)
+    for (uint32_t verify_w : { 5u, 4u }) {
+        for (uint32_t accept = 0; accept < verify_w; ++accept) {
+            const uint32_t keep     = accept + 1;
+            const uint32_t rb       = verify_w - keep;
+            const llama_pos pos_v2  = 14;
+            const llama_pos keep_end = pos_v2 + (llama_pos) keep - 1;
+
+            llama_context * ctx_rb  = make_ctx_fv();
+            llama_context * ctx_ref = make_ctx_fv();
+            if (ctx_rb == nullptr || ctx_ref == nullptr) {
+                fprintf(stderr, "%s : context alloc failed\n", __func__);
+                if (ctx_rb)  { llama_free(ctx_rb); }
+                if (ctx_ref) { llama_free(ctx_ref); }
+                return false;
+            }
+
+            bool ok = decode_span(ctx_rb, 0, 9, false) &&
+                      decode_span(ctx_rb, 9, 5, false) &&
+                      decode_span(ctx_rb, pos_v2, verify_w, false);
+            ok = ok && decode_span(ctx_ref, 0, 9, false) &&
+                       decode_span(ctx_ref, 9, 5, false) &&
+                       decode_span(ctx_ref, pos_v2, keep, false);
+
+            llama_memory_t mem_rb = llama_get_memory(ctx_rb);
+            if (ok && rb > 0) {
+                const bool      shift_skip   = rs_shift_skip_on(ctx_rb);
+                const llama_pos over_deep_p0 = (verify_w <= 4u && !shift_skip) ? (pos_v2 - 1) : pos_v2;
+                ok = llama_memory_seq_rm(mem_rb, 0, keep_end + 1, -1) &&
+                     llama_memory_seq_pos_max(mem_rb, 0) == keep_end;
+                // Rolling back beyond rs_valid (verify_w tokens under shift-skip, n_rs_seq+1 otherwise) -> must refuse and keep pos_max
+                if (ok && (llama_memory_seq_rm(mem_rb, 0, over_deep_p0, -1) || llama_memory_seq_pos_max(mem_rb, 0) != keep_end)) {
+                    fprintf(stderr, "%s : over-deep rollback after T=%u accept=%u was accepted\n",
+                            __func__, verify_w, accept);
+                    ok = false;
+                }
+            }
+
+            if (ok) {
+                ok = decode_one(ctx_rb, tok(keep_end + 1), keep_end + 1) &&
+                     decode_one(ctx_ref, tok(keep_end + 1), keep_end + 1);
+            }
+            if (ok) {
+                char tag[96];
+                snprintf(tag, sizeof(tag), "T=%u accept=%u step1 (fast_verify=%d)", verify_w, accept, fv_active ? 1 : 0);
+                ok = check_logits(llama_get_logits_ith(ctx_rb, 0), llama_get_logits_ith(ctx_ref, 0),
+                                  rb == 0, tag);
+            }
+
+            // Follow immediately with another T = 5 verify round after rollback
+            if (ok) {
+                const llama_pos pos_v3 = keep_end + 2;
+                ok = decode_span(ctx_rb, pos_v3, 5, true) &&
+                     decode_span(ctx_ref, pos_v3, 5, true);
+                if (ok) {
+                    char tag[96];
+                    snprintf(tag, sizeof(tag), "T=%u accept=%u follow5", verify_w, accept);
+                    ok = check_logits(llama_get_logits_ith(ctx_rb, -1), llama_get_logits_ith(ctx_ref, -1),
+                                      rb == 0, tag);
+                }
+            }
+
+            llama_free(ctx_rb);
+            llama_free(ctx_ref);
+            if (!ok) {
+                return false;
+            }
+        }
+    }
+
+    // Part C1: Composed fast-verify rollbacks (2 + 2 vs 4 for T=5, accept=0) match bitwise / 1e-10
+    {
+        llama_context * ctx_comp = make_ctx_fv();
+        llama_context * ctx_one  = make_ctx_fv();
+        if (ctx_comp == nullptr || ctx_one == nullptr) {
+            fprintf(stderr, "%s : composed context alloc failed\n", __func__);
+            if (ctx_comp) { llama_free(ctx_comp); }
+            if (ctx_one)  { llama_free(ctx_one); }
+            return false;
+        }
+        const bool strict_cpu = ctx_all_cpu(ctx_comp) && ctx_all_cpu(ctx_one);
+        bool ok = decode_span(ctx_comp, 0, 9, false) && decode_span(ctx_comp, 9, 5, false) && decode_span(ctx_comp, 14, 5, false);
+        ok = ok && decode_span(ctx_one,  0, 9, false) && decode_span(ctx_one,  9, 5, false) && decode_span(ctx_one,  14, 5, false);
+
+        llama_memory_t m_comp = llama_get_memory(ctx_comp);
+        llama_memory_t m_one  = llama_get_memory(ctx_one);
+        ok = ok && llama_memory_seq_rm(m_comp, 0, 17, -1) &&
+                   llama_memory_seq_rm(m_comp, 0, 15, -1) &&
+                   llama_memory_seq_rm(m_one,  0, 15, -1) &&
+                   llama_memory_seq_pos_max(m_comp, 0) == 14 &&
+                   llama_memory_seq_pos_max(m_one,  0) == 14;
+        ok = ok && decode_one(ctx_comp, tok(15), 15) &&
+                   decode_one(ctx_one,  tok(15), 15);
+        if (ok) {
+            const float * lc = llama_get_logits_ith(ctx_comp, 0);
+            const float * lo = llama_get_logits_ith(ctx_one,  0);
+            if (!check_logits(lc, lo, true, "composed 2+2 vs 4")) {
+                ok = false;
+            } else if (strict_cpu) {
+                for (int t = 0; t < n_vocab; ++t) {
+                    if (logit_diff(lc[t], lo[t]) > 0.0f) {
+                        fprintf(stderr, "%s : composed 2+2 vs 4 CPU bit diff at token %d\n", __func__, t);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        llama_free(ctx_comp);
+        llama_free(ctx_one);
+        if (!ok) {
+            return false;
+        }
+    }
+
+    // Part C2: state_write + state_read while pending_rb == 3 (T=5, accept=1) + restore into dirty ctx
+    {
+        llama_context * ctx_src   = make_ctx_fv();
+        llama_context * ctx_dirty = make_ctx_fv();
+        if (ctx_src == nullptr || ctx_dirty == nullptr) {
+            fprintf(stderr, "%s : state roundtrip context alloc failed\n", __func__);
+            if (ctx_src)   { llama_free(ctx_src); }
+            if (ctx_dirty) { llama_free(ctx_dirty); }
+            return false;
+        }
+        bool ok = decode_span(ctx_src, 0, 9, false) &&
+                  decode_span(ctx_src, 9, 5, false) &&
+                  decode_span(ctx_src, 14, 5, false) &&
+                  llama_memory_seq_rm(llama_get_memory(ctx_src), 0, 16, -1); // accept=1 (keep 14..15, rb=3)
+
+        std::vector<uint8_t> blob;
+        size_t got = 0;
+        if (ok) {
+            blob.resize(llama_state_seq_get_size(ctx_src, 0));
+            got = llama_state_seq_get_data(ctx_src, blob.data(), blob.size(), 0);
+            ok = got > 0;
+        }
+        // Dirty target with its own ping-pong round and pending rollback before restoring
+        ok = ok && decode_span(ctx_dirty, 0, 9, false) &&
+                   decode_span(ctx_dirty, 9, 5, false) &&
+                   llama_memory_seq_rm(llama_get_memory(ctx_dirty), 0, 11, -1);
+        if (ok) {
+            ok = llama_state_seq_set_data(ctx_dirty, blob.data(), got, 0) > 0;
+        }
+        ok = ok && decode_one(ctx_src, tok(16), 16) &&
+                   decode_one(ctx_dirty, tok(16), 16);
+        if (ok) {
+            ok = check_logits(llama_get_logits_ith(ctx_src, 0), llama_get_logits_ith(ctx_dirty, 0),
+                              true, "fast-verify state_write/read dirty");
+        }
+        llama_free(ctx_src);
+        llama_free(ctx_dirty);
+        if (!ok) {
+            return false;
+        }
+    }
+
+    // Part C3: Finding #1 regression - 2-token rollback from ordinary snapshots leaves r_idx == 2;
+    // the immediately following T = 5 verify batch must decline fast ping-pong (preserving plane 2)
+    // and match a fresh reference across both immediate logits and a follow-up verify round.
+    {
+        llama_context * ctx_rb  = make_ctx_fv();
+        llama_context * ctx_ref = make_ctx_fv();
+        if (ctx_rb == nullptr || ctx_ref == nullptr) {
+            fprintf(stderr, "%s : part C3 context alloc failed\n", __func__);
+            if (ctx_rb)  { llama_free(ctx_rb); }
+            if (ctx_ref) { llama_free(ctx_ref); }
+            return false;
+        }
+        // Prompt 9 + ordinary 6-token batch (> max verify width 5, fills ordinary planes 0..4),
+        // then roll back 2 tokens so rs_idx == 2 before a T = 5 verify batch.
+        bool ok = decode_span(ctx_rb,  0, 9, false) &&
+                  decode_span(ctx_rb,  9, 6, false) &&
+                  decode_span(ctx_ref, 0, 9, false) &&
+                  decode_span(ctx_ref, 9, 4, false);
+        llama_memory_t mem_rb = llama_get_memory(ctx_rb);
+        ok = ok && llama_memory_seq_rm(mem_rb, 0, 13, -1) &&
+                   llama_memory_seq_pos_max(mem_rb, 0) == 12;
+        if (ok) {
+            ok = decode_span(ctx_rb,  13, 5, true) &&
+                 decode_span(ctx_ref, 13, 5, true);
+            if (ok) {
+                ok = check_logits(llama_get_logits_ith(ctx_rb, -1), llama_get_logits_ith(ctx_ref, -1),
+                                  false, "r_idx=2 -> T=5");
+            }
+        }
+        // Roll back 1 token after ordinary-path verify recovery (r_idx == 1 <= 1), decode a fresh
+        // T = 5 verify round (re-entering ping-pong verify), roll back 2, and continue to verify recovery.
+        if (ok) {
+            ok = llama_memory_seq_rm(mem_rb, 0, 17, -1) &&
+                 llama_memory_seq_pos_max(mem_rb, 0) == 16 &&
+                 decode_span(ctx_rb, 17, 5, false) &&
+                 llama_memory_seq_rm(mem_rb, 0, 20, -1) &&
+                 llama_memory_seq_pos_max(mem_rb, 0) == 19 &&
+                 decode_one(ctx_rb, tok(20), 20);
+            llama_context * ctx_ref2 = make_ctx_fv();
+            if (ctx_ref2 == nullptr) {
+                ok = false;
+            } else {
+                ok = ok && decode_span(ctx_ref2, 0, 9, false) &&
+                           decode_span(ctx_ref2, 9, 4, false) &&
+                           decode_span(ctx_ref2, 13, 4, false) &&
+                           decode_span(ctx_ref2, 17, 3, false) &&
+                           decode_one(ctx_ref2, tok(20), 20);
+                if (ok) {
+                    ok = check_logits(llama_get_logits_ith(ctx_rb, -1), llama_get_logits_ith(ctx_ref2, -1),
+                                      false, "r_idx=2 -> T=5 -> rb1 -> T=5 -> rb2");
+                }
+                llama_free(ctx_ref2);
+            }
+        }
+        llama_free(ctx_rb);
+        llama_free(ctx_ref);
+        if (!ok) {
+            return false;
+        }
+    }
+
+    fprintf(stderr, "%s : verify accept=0..4 parity PASS (fast_ssm_verify=%d, fill=0x%02x)\n",
+            __func__, fv_active ? 1 : 0, fill);
     return true;
 }
 
@@ -1275,6 +1653,10 @@ static int test_rollback(const common_params & params, llama_model * model, uint
     }
 
     if (!test_multi_seq_split_replay(params, model, n_vocab, fill)) {
+        return 1;
+    }
+
+    if (!test_fast_commit_verify_accept_parity(params, model, n_vocab, fill)) {
         return 1;
     }
 

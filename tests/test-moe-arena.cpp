@@ -198,7 +198,7 @@ static void ram_write(const std::string & path, const std::string & text) {
 static bool test_ram_view() {
 #ifdef __linux__
     const char * temporary = std::getenv("TMPDIR");
-    std::string name = std::string(temporary ? temporary : "/tmp") + "/test-moe-arena-ram-XXXXXX";
+    std::string name = std::string(temporary && *temporary ? temporary : "/tmp") + "/test-moe-arena-ram-XXXXXX";
     std::vector<char> tmpl(name.begin(), name.end());
     tmpl.push_back(0);
     const char * made = mkdtemp(tmpl.data());
@@ -270,6 +270,13 @@ static int print_ram_now() {
             if (strncmp(line, "0::", 3) == 0) { rel = line + 3; while (!rel.empty() && rel.back() == '\n') { rel.pop_back(); } }
         }
         if (f) { fclose(f); }
+        // same group as available_memory(): " (deleted)" stripped, none under LLAMA_RAM_AVAIL_SOURCE=meminfo
+        const std::string deleted = " (deleted)";
+        if (rel.size() > deleted.size() && rel.compare(rel.size() - deleted.size(), deleted.size(), deleted) == 0) {
+            rel.resize(rel.size() - deleted.size());
+        }
+        const char * source = getenv("LLAMA_RAM_AVAIL_SOURCE");
+        if (source && strcmp(source, "meminfo") == 0) { rel.clear(); }
     }
     const auto view = llama_moe_arena::read_ram_view("/proc/meminfo", "/sys/fs/cgroup", rel);
     printf("RAMNOW available_memory=%zu meminfo=%llu cgroup=%llu group=%s\n", llama_moe_arena::available_memory(),
