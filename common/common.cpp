@@ -1663,7 +1663,7 @@ static bool common_fit_off_probe_gpu_resident(
         &p_probe.moe_cache, fit_targets.data(), probe_min_ctx,
         draft_extra, GGML_LOG_LEVEL_ERROR,
         &probe_margins_verified, 0, false, nullptr, nullptr,
-        false, COMMON_FIT_MOE_EXPLICIT, &moe_probe, p_probe.kv_gpu_tokens_explicit);
+        false, COMMON_FIT_MOE_EXPLICIT, &moe_probe, p_probe.kv_gpu_tokens_explicit, p_probe.op_offload_explicit);
     const bool arena_kept_off = common_get_env("LLAMA_MOE_ARENA") == "off";
     common_set_env("LLAMA_MOE_ARENA", arena_before);
     common_set_env("LLAMA_ELASTIC_KV_MU_PCT", mupct_before);
@@ -1748,7 +1748,7 @@ static bool common_fit_probe_auto_dflash2(
         &p_probe.moe_cache, fit_targets.data(), probe_min_ctx,
         draft_extra, GGML_LOG_LEVEL_ERROR,
         &probe_margins_verified, 0, false, nullptr, nullptr,
-        true, COMMON_FIT_MOE_DEFAULT, &moe_probe, p_probe.kv_gpu_tokens_explicit);
+        true, COMMON_FIT_MOE_DEFAULT, &moe_probe, p_probe.kv_gpu_tokens_explicit, p_probe.op_offload_explicit);
     const bool arena_kept_off = common_get_env("LLAMA_MOE_ARENA") == "off" && expect_arena_off;
     common_set_env("LLAMA_MOE_ARENA", arena_before);
     common_set_env("LLAMA_MOEPLACE", moeplace_before);
@@ -1767,6 +1767,204 @@ static bool common_fit_probe_auto_dflash2(
            probe_margins_verified &&
            no_spill &&
            ctx_unreduced;
+}
+
+static size_t common_fit_active_gpu_count(const common_params & params) {
+    size_t n_gpu = 0;
+    if (!params.devices.empty()) {
+        for (auto * dev : params.devices) {
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                ++n_gpu;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            auto * dev = ggml_backend_dev_get(i);
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                ++n_gpu;
+            }
+        }
+    }
+    return std::max<size_t>(n_gpu, 1);
+}
+
+static uint32_t common_qsa_clock_min_cells(uint32_t sink, uint32_t tail, uint32_t tail_max) {
+    const uint64_t exact     = uint64_t(sink) + std::max(tail, tail_max);
+    const uint64_t min_cells = exact + 129ULL * 128ULL;
+    const uint64_t padded    = ((min_cells + 4095ULL) / 4096ULL) * 4096ULL;
+    return (uint32_t) std::min<uint64_t>(UINT32_MAX, padded);
+}
+
+static bool common_has_cuda_qsa_gpu(const common_params & params, const char ** fail_reason = nullptr) {
+    if (params.no_kv_offload) {
+        if (fail_reason) {
+            *fail_reason = "--kv-gpu-tokens > 0 cannot be used with --no-kv-offload (-nkvo); omit -nkvo for QSA CLOCK host KV paging";
+        }
+        return false;
+    }
+    if (params.n_gpu_layers == 0) {
+        if (fail_reason) {
+            *fail_reason = "--kv-gpu-tokens > 0 requires GPU layers (-ngl != 0)";
+        }
+        return false;
+    }
+    if (params.split_mode == LLAMA_SPLIT_MODE_NONE && params.main_gpu < 0) {
+        if (fail_reason) {
+            *fail_reason = "--kv-gpu-tokens > 0 requires a valid GPU device (-mg)";
+        }
+        return false;
+    }
+    auto dev_ok = [](ggml_backend_dev_t dev) {
+        return dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                ggml_backend_reg_get_proc_address(
+                        ggml_backend_dev_backend_reg(dev),
+                        "ggml_backend_cuda_qsa_resident_buffer_type") != nullptr;
+    };
+    std::vector<ggml_backend_dev_t> devs;
+    if (!params.devices.empty()) {
+        for (auto * dev : params.devices) {
+            if (dev != nullptr) {
+                devs.push_back(dev);
+            }
+        }
+    } else {
+        if (ggml_backend_dev_count() == 0) {
+            return true; // backends not loaded yet (e.g. parser unit tests)
+        }
+        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                auto * dev = ggml_backend_dev_get(i);
+                if (dev && ggml_backend_dev_buffer_type(dev) != ggml_backend_cpu_buffer_type()) {
+                    devs.push_back(dev);
+                }
+            }
+        } else {
+            std::vector<ggml_backend_dev_t> rpc_devs, gpu_devs, igpu_devs;
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                auto * dev = ggml_backend_dev_get(i);
+                if (!dev) {
+                    continue;
+                }
+                const auto dtype = ggml_backend_dev_type(dev);
+                if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    auto * reg = ggml_backend_dev_backend_reg(dev);
+                    if (reg && std::string(ggml_backend_reg_name(reg)) == "RPC") {
+                        rpc_devs.push_back(dev);
+                    } else {
+                        ggml_backend_dev_props props{};
+                        ggml_backend_dev_get_props(dev, &props);
+                        const bool dup = props.device_id != nullptr && std::any_of(gpu_devs.begin(), gpu_devs.end(), [&](ggml_backend_dev_t existing) {
+                            ggml_backend_dev_props ep{};
+                            ggml_backend_dev_get_props(existing, &ep);
+                            return ep.device_id != nullptr && strcmp(props.device_id, ep.device_id) == 0;
+                        });
+                        if (!dup) {
+                            gpu_devs.push_back(dev);
+                        }
+                    }
+                } else if (dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    if (igpu_devs.empty() || ggml_backend_dev_backend_reg(dev) == ggml_backend_dev_backend_reg(igpu_devs.back())) {
+                        igpu_devs.push_back(dev);
+                    }
+                }
+            }
+            devs.insert(devs.end(), rpc_devs.begin(), rpc_devs.end());
+            devs.insert(devs.end(), gpu_devs.begin(), gpu_devs.end());
+            if (gpu_devs.empty()) {
+                devs.insert(devs.end(), igpu_devs.begin(), igpu_devs.end());
+            }
+        }
+        if (devs.empty()) {
+            return true; // CPU-only (dev_layer stays CPU)
+        }
+    }
+    if (params.split_mode == LLAMA_SPLIT_MODE_NONE && params.main_gpu >= 0) {
+        if ((size_t) params.main_gpu >= devs.size()) {
+            if (fail_reason) {
+                *fail_reason = "--kv-gpu-tokens > 0 requires an in-range GPU index (-mg)";
+            }
+            return false;
+        }
+        devs = { devs[params.main_gpu] };
+    }
+    bool has_offload_dev = false;
+    for (auto * dev : devs) {
+        const auto dtype = ggml_backend_dev_type(dev);
+        if (dtype == GGML_BACKEND_DEVICE_TYPE_CPU || dtype == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+            continue;
+        }
+        has_offload_dev = true;
+        if (!dev_ok(dev)) {
+            if (fail_reason) {
+                *fail_reason = "--kv-gpu-tokens > 0 requires a CUDA QSA-resident GPU backend";
+            }
+            return false;
+        }
+    }
+    if (!has_offload_dev && fail_reason) {
+        *fail_reason = "--kv-gpu-tokens > 0 requires a CUDA QSA-resident GPU device";
+    }
+    return has_offload_dev;
+}
+
+static bool common_qsa_clock_multi_stream_ok(const llama_context_params & cparams, const common_gguf_info & info) {
+    const char * clock_env = std::getenv("GGML_CUDA_QSA_RESIDENT_CLOCK");
+    const bool clock_ok = !clock_env || std::atoi(clock_env) != 0;
+    return clock_ok &&
+            cparams.sj_kvarn_bits_k == 4 && cparams.sj_kvarn_bits_v == 4 &&
+            (cparams.sj_kvarn_body_type == GGML_TYPE_F32 || cparams.sj_kvarn_body_type == GGML_TYPE_COUNT) &&
+            info.arch == "qwen4exp" && info.head_k == 256;
+}
+
+static void common_fit_apply_default_margin(
+        const common_params & params,
+        const llama_model_params & mparams,
+        llama_context_params & cparams) {
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams.ctx_other != nullptr ||
+            params.fit_ram_only || !common_fit_probe_has_gpu(params) || mparams.n_gpu_layers == 0) {
+        return;
+    }
+    size_t keep_bytes = 0;
+    if (params.fit_params_target_explicit && !params.fit_params_target.empty()) {
+        const size_t n_fit = std::min(common_fit_active_gpu_count(params), params.fit_params_target.size());
+        keep_bytes = *std::max_element(params.fit_params_target.begin(), params.fit_params_target.begin() + n_fit);
+        if (params.fit_params && !params.fit_params_mmproj.empty()) {
+            const size_t n_mm = std::min(n_fit, params.fit_params_mmproj.size());
+            const size_t mm_bytes = *std::max_element(params.fit_params_mmproj.begin(), params.fit_params_mmproj.begin() + n_mm);
+            keep_bytes = keep_bytes > mm_bytes ? keep_bytes - mm_bytes : 0;
+        }
+    } else {
+        size_t vram_floor = 0;
+        common_fit_detect_targets(params, cparams.n_seq_max, &vram_floor);
+        keep_bytes = cparams.n_parallel > 1
+            ? std::max<size_t>(vram_floor, size_t(1024) << 20)
+            : vram_floor;
+    }
+    const size_t keep_mib = keep_bytes == 0 ? 0 : (keep_bytes + (size_t(1) << 20) - 1) >> 20;
+    cparams.fit_margin_free_mib = (uint32_t) std::min<size_t>(UINT32_MAX, keep_mib);
+}
+
+static void common_inkling_sync_host_moe_op_offload(
+        common_params & params,
+        const llama_model_params & mparams,
+        llama_context_params & cparams) {
+    if (params.op_offload_explicit || params.no_op_offload || params.model.path.empty()) {
+        return;
+    }
+    const std::string arch = common_arch_of_model(params.model.path);
+    if (arch != "inkling2" && arch != "inkling2_loop") {
+        return;
+    }
+    for (const auto * tbo = mparams.tensor_buft_overrides; tbo && (tbo->pattern || tbo->buft); ++tbo) {
+        if (tbo->pattern &&
+                (std::strstr(tbo->pattern, "ffn") != nullptr || std::strstr(tbo->pattern, "exps") != nullptr) &&
+                tbo->buft && ggml_backend_buft_is_host(tbo->buft)) {
+            params.no_op_offload = true;
+            cparams.op_offload = false;
+            COM_INF("%s", "Inkling 2 with host MoE experts: disabling op_offload (experts stream/cache cleanly without multi-GiB staging; pass --op-offload explicitly to override)\n");
+            return;
+        }
+    }
 }
 
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams, bool * verify_compact_fit_safe,
@@ -1840,19 +2038,14 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         // once, so set this before the fit's memory-check context. An explicit LLAMA_LSA_RESIDENT_MARGIN_MIB wins.
         if (params.fit_params_target_explicit && common_get_env("LLAMA_LSA_RESIDENT") == "auto" &&
                 std::getenv("LLAMA_LSA_RESIDENT_MARGIN_MIB") == nullptr && !fit_targets.empty()) {
-            size_t n_gpu = 0;
-            for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
-                n_gpu += ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU ? 1 : 0;
-            }
-            n_gpu = std::min(std::max<size_t>(n_gpu, 1), fit_targets.size());
+            const size_t n_gpu = std::min(common_fit_active_gpu_count(params), fit_targets.size());
             const size_t m = *std::max_element(fit_targets.begin(), fit_targets.begin() + n_gpu);
             common_set_env("LLAMA_LSA_RESIDENT_MARGIN_MIB", std::to_string(m >> 20));
             common_set_env("LLAMA_LSA_RESIDENT_MARGIN_FROM", "--fit-target");
         }
         COM_TRC("%s", "fitting params to device memory ...\n");
         COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
-        // Snapshot the pre-fit state so a failed fit can be rolled back to a
-        // documented fallback instead of continuing with an unproven placement.
+        // Snapshot the pre-fit state before any temporary fit mutations so failed-fit rollback is exact.
         const llama_model_params mparams_before = mparams;
         const llama_context_params cparams_before = cparams;
         const std::vector<float> tensor_split_before(
@@ -1860,6 +2053,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         const std::vector<llama_model_tensor_buft_override> tbo_before =
             params.tensor_buft_overrides;
         const common_moe_cache_params moe_cache_before = params.moe_cache;
+        const uint32_t params_kvgpu_before = params.kv_gpu_tokens;
+        // Multi-slot (-np > 1) with omitted -c (n_ctx == 0) starts with kv_gpu_tokens == 0 before fit resolves n_ctx;
+        // restore CLOCK default before fitting D=256 Qwen4 on CUDA so KVGPU decides full-GPU vs CLOCK once n_ctx is known.
+        if (!params.kv_gpu_tokens_set && cparams.n_seq_max > 1 && cparams.kv_gpu_tokens == 0 && cparams.n_ctx == 0 &&
+                common_has_cuda_qsa_gpu(params)) {
+            const common_gguf_info info = params.model.path.empty() ? common_gguf_info{} : common_get_gguf_info(params.model.path);
+            if (common_qsa_clock_multi_stream_ok(cparams, info)) {
+                const uint32_t min_tok = common_qsa_clock_min_cells(cparams.sj_kvarn_sink, cparams.sj_kvarn_tail, cparams.sj_kvarn_tail_max);
+                const uint32_t def_tok = std::max<uint32_t>(32768u, min_tok);
+                cparams.kv_gpu_tokens = def_tok;
+                params.kv_gpu_tokens  = def_tok;
+            }
+        }
 
         // the draft context is created from the same base params and follows the main context, fit both together
         const bool has_draft = params.speculative.has_dft();
@@ -1897,7 +2103,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
                 &fit_margins_verified, params.card_preset_ctx_default ? cparams.n_ctx : 0, params.card_preset_fit_target,
                 &verified_free_min, draft_state.active ? &extra_device_bytes : nullptr,
-                allow_kv_share_stepdown, skip_partial_moe ? COMMON_FIT_MOE_EXPLICIT : moe_mode, &moe_placement, params.kv_gpu_tokens_explicit);
+                allow_kv_share_stepdown, skip_partial_moe ? COMMON_FIT_MOE_EXPLICIT : moe_mode, &moe_placement, params.kv_gpu_tokens_explicit, params.op_offload_explicit);
         };
         // fork (KVGPU, COORD 12-04): Qwen4 with SJ-KVaRN 4/4 QSA KV. The default --kv-gpu-tokens 32768 seals older QSA cells
         // into pinned host RAM even when the whole body fits on the card; decode attention then reads host pages in the
@@ -1911,7 +2117,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         // the pre-fit value is restored with the rest of the pre-fit state and the share is part of the KVGPU outcome compare
         const bool has_draft_ladder = !params.draft_window_ladder.empty() && (has_draft || spec_mtp);
         const char * kvgpu_env = std::getenv("LLAMA_KVGPU_AUTO");
-        const bool kvgpu_try = !params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 && cparams.n_ctx > 0 && !ncmoe_auto &&
+        const bool kvgpu_eligible_base = !params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 && !ncmoe_auto &&
             cparams.sj_kvarn_bits_k == 4 && cparams.sj_kvarn_bits_v == 4 && !(kvgpu_env && kvgpu_env[0] == '0') &&
             common_arch_of_model(params.model.path) == "qwen4exp";
         const uint32_t kvgpu_default = cparams.kv_gpu_tokens;
@@ -1922,6 +2128,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         auto restore_prefit = [&]() {
             mparams = mparams_before;
             cparams = cparams_before;
+            params.kv_gpu_tokens = params_kvgpu_before;
             std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
             params.tensor_buft_overrides = tbo_before;
             params.moe_cache = moe_cache_before;
@@ -1934,6 +2141,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             common_set_env("LLAMA_ELASTIC_KV_MU_PCT", mu_pct_before); // the fit's KV pool share step-down sets it
         };
         common_params_fit_status fit_status = run_fit(!has_draft_ladder);
+        const bool kvgpu_try = kvgpu_eligible_base && cparams.n_ctx > 0;
         if (kvgpu_try && fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified) {
             struct fit_outcome {
                 uint32_t n_ctx; int32_t ngl; size_t n_tbo; uint32_t n_cpu_moe; bool cache_selected; int cache_mode; std::string arena; std::string mu_pct;
@@ -1966,7 +2174,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 } else {
                     const size_t max_target = fit_targets.empty() ? 0 : *std::max_element(fit_targets.begin(), fit_targets.end());
                     const size_t min_free = common_kvgpu_auto_size_margin_bytes(max_target);
-                    const bool try_auto_size = common_kvgpu_auto_size_enabled() && spill.n_ctx > kvgpu_default;
+                    const bool try_auto_size = common_kvgpu_auto_size_enabled() && spill.n_ctx > kvgpu_default && spill.n_cpu_moe == 0;
                     const uint32_t picked = try_auto_size
                         ? common_kvgpu_auto_size_search(kvgpu_default, spill.n_ctx, min_free, true,
                                 [&](uint32_t cand, size_t & out_free) {
@@ -2029,6 +2237,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             auto fit_window = [&](int32_t w, bool allow_kv_share_stepdown = false) {
                 restore_prefit();
                 cparams.kv_gpu_tokens = kvgpu_keep;
+                params.kv_gpu_tokens  = kvgpu_keep;
                 params.speculative.draft.attn_window = w;
                 fit_status = run_fit(allow_kv_share_stepdown);
             };
@@ -2091,7 +2300,6 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         }
         if (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
             restore_prefit();
-            params.kv_gpu_tokens = cparams.kv_gpu_tokens; // KVGPU: back to the pre-fit value
         }
         common_fit_rethrow_if_missing_ple(fit_status, params);
         if (fit_status == COMMON_PARAMS_FIT_STATUS_ERROR) {
@@ -2110,12 +2318,18 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         }
         if (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
             COM_ERR("%s", "fit could not prove a viable placement; restoring the pre-fit parameters\n");
+            common_fit_apply_default_margin(params, mparams, cparams);
+            common_inkling_sync_host_moe_op_offload(params, mparams, cparams);
             if (ncmoe_auto) {
                 COM_WRN("%s", "--n-cpu-moe auto: no fitted placement, keeping all experts in the CPU (as --cpu-moe)\n");
                 ncmoe_all_cpu();
             }
         } else {
             params.kv_gpu_tokens = cparams.kv_gpu_tokens;
+            common_inkling_sync_host_moe_op_offload(params, mparams, cparams);
+            if (!params.op_offload_explicit && !cparams.op_offload) {
+                params.no_op_offload = true;
+            }
             // Subtract pre-load mmproj weight reserve from runtime fit_margin_free_mib once mmproj loads into VRAM,
             // so MoE cache / [CACHELOAN] / ub_fit_rows do not double-deduct mmproj alongside LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB.
             if (!params.fit_params_mmproj.empty()) {
@@ -2161,6 +2375,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             }
         }
     } else {
+        if (!params.kv_gpu_tokens_set && cparams.n_seq_max > 1 && cparams.kv_gpu_tokens == 0 && cparams.n_ctx == 0 &&
+                common_has_cuda_qsa_gpu(params)) {
+            const common_gguf_info info = params.model.path.empty() ? common_gguf_info{} : common_get_gguf_info(params.model.path);
+            if (common_qsa_clock_multi_stream_ok(cparams, info)) {
+                const uint32_t def_tok = std::max<uint32_t>(32768u,
+                        common_qsa_clock_min_cells(cparams.sj_kvarn_sink, cparams.sj_kvarn_tail, cparams.sj_kvarn_tail_max));
+                if (info.n_ctx_train == 0 || info.n_ctx_train > def_tok) {
+                    cparams.kv_gpu_tokens = def_tok;
+                    params.kv_gpu_tokens  = def_tok;
+                }
+            }
+        }
+        common_inkling_sync_host_moe_op_offload(params, mparams, cparams);
         const bool target_gpu_resident = common_fit_off_probe_gpu_resident(params, mparams, cparams);
         if (force_moe_arena_off_out != nullptr) {
             *force_moe_arena_off_out = target_gpu_resident;
@@ -2168,6 +2395,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         if (auto_dflash2_fit_ok_out != nullptr) {
             *auto_dflash2_fit_ok_out = common_fit_probe_auto_dflash2(params, mparams, cparams, target_gpu_resident);
         }
+        common_fit_apply_default_margin(params, mparams, cparams);
     }
     // fork (DRAFTCAP): the fit did not check the larger default draft KV (fit off or skipped): keep the old window
     if (!params.draft_window_ladder.empty()) {
@@ -3265,118 +3493,75 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.kv_gpu_tokens = params.kv_gpu_tokens;
     // QSA CLOCK resident KV requires CUDA QSA resident buffer support and D=256 QSA heads.
     const common_gguf_info kv_model_info = params.model.path.empty() ? common_gguf_info{} : common_get_gguf_info(params.model.path);
-    auto has_cuda_qsa_gpu = [&]() {
-        if (params.n_gpu_layers == 0 || (params.split_mode == LLAMA_SPLIT_MODE_NONE && params.main_gpu < 0)) {
-            return false;
-        }
-        auto dev_ok = [](ggml_backend_dev_t dev) {
-            return dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
-                    ggml_backend_reg_get_proc_address(
-                            ggml_backend_dev_backend_reg(dev),
-                            "ggml_backend_cuda_qsa_resident_buffer_type") != nullptr;
-        };
-        std::vector<ggml_backend_dev_t> devs;
-        if (!params.devices.empty()) {
-            for (auto * dev : params.devices) {
-                if (dev != nullptr) {
-                    devs.push_back(dev);
-                }
-            }
-        } else {
-            if (ggml_backend_dev_count() == 0) {
-                return true; // backends not loaded yet (e.g. parser unit tests)
-            }
-            if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
-                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-                    auto * dev = ggml_backend_dev_get(i);
-                    if (dev && ggml_backend_dev_buffer_type(dev) != ggml_backend_cpu_buffer_type()) {
-                        devs.push_back(dev);
-                    }
-                }
-            } else {
-                std::vector<ggml_backend_dev_t> rpc_devs, gpu_devs, igpu_devs;
-                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-                    auto * dev = ggml_backend_dev_get(i);
-                    if (!dev) {
-                        continue;
-                    }
-                    const auto dtype = ggml_backend_dev_type(dev);
-                    if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                        auto * reg = ggml_backend_dev_backend_reg(dev);
-                        if (reg && std::string(ggml_backend_reg_name(reg)) == "RPC") {
-                            rpc_devs.push_back(dev);
-                        } else {
-                            ggml_backend_dev_props props{};
-                            ggml_backend_dev_get_props(dev, &props);
-                            const bool dup = props.device_id != nullptr && std::any_of(gpu_devs.begin(), gpu_devs.end(), [&](ggml_backend_dev_t existing) {
-                                ggml_backend_dev_props ep{};
-                                ggml_backend_dev_get_props(existing, &ep);
-                                return ep.device_id != nullptr && strcmp(props.device_id, ep.device_id) == 0;
-                            });
-                            if (!dup) {
-                                gpu_devs.push_back(dev);
-                            }
-                        }
-                    } else if (dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                        if (igpu_devs.empty() || ggml_backend_dev_backend_reg(dev) == ggml_backend_dev_backend_reg(igpu_devs.back())) {
-                            igpu_devs.push_back(dev);
-                        }
-                    }
-                }
-                devs.insert(devs.end(), rpc_devs.begin(), rpc_devs.end());
-                devs.insert(devs.end(), gpu_devs.begin(), gpu_devs.end());
-                if (gpu_devs.empty()) {
-                    devs.insert(devs.end(), igpu_devs.begin(), igpu_devs.end());
-                }
-            }
-            if (devs.empty()) {
-                return true; // CPU-only (dev_layer stays CPU)
-            }
-        }
-        if (params.split_mode == LLAMA_SPLIT_MODE_NONE && params.main_gpu >= 0) {
-            if ((size_t) params.main_gpu >= devs.size()) {
-                return false;
-            }
-            devs = { devs[params.main_gpu] };
-        }
-        bool has_offload_dev = false;
-        for (auto * dev : devs) {
-            const auto dtype = ggml_backend_dev_type(dev);
-            if (dtype == GGML_BACKEND_DEVICE_TYPE_CPU || dtype == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
-                continue;
-            }
-            has_offload_dev = true;
-            if (!dev_ok(dev)) {
-                return false;
-            }
-        }
-        return has_offload_dev;
-    };
     const bool sj_enabled = params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0;
-    const bool qsa_clock_fmt_ok = !sj_enabled ||
-            (params.sj_kvarn_bits_k == 4 && params.sj_kvarn_bits_v == 4 &&
-             (params.sj_kvarn_body_type == GGML_TYPE_F32 || params.sj_kvarn_body_type == GGML_TYPE_COUNT));
+    const bool qsa_clock_fmt_ok = sj_enabled &&
+            params.sj_kvarn_bits_k == 4 && params.sj_kvarn_bits_v == 4 &&
+            (params.sj_kvarn_body_type == GGML_TYPE_F32 || params.sj_kvarn_body_type == GGML_TYPE_COUNT);
     const bool qsa_clock_head_ok = kv_model_info.arch != "qwen4exp" || kv_model_info.head_k == 256;
+    const char * cuda_qsa_fail_reason = nullptr;
+    const bool cuda_qsa_gpu_ok = common_has_cuda_qsa_gpu(params, &cuda_qsa_fail_reason);
+    if (kv_model_info.arch == "qwen4exp" && qsa_clock_head_ok &&
+            params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 && (!qsa_clock_fmt_ok || !cuda_qsa_gpu_ok)) {
+        if (!sj_enabled) {
+            throw std::invalid_argument("--kv-gpu-tokens > 0 requires SJ-KVaRN 4/4 (-ctk sjkvarn4 -ctv sjkvarn4); incompatible with -ctk " +
+                    std::string(ggml_type_name(params.cache_type_k)) + " -ctv " + std::string(ggml_type_name(params.cache_type_v)));
+        }
+        if (!qsa_clock_fmt_ok) {
+            throw std::invalid_argument("--kv-gpu-tokens > 0 requires scalar SJ-KVaRN 4/4 (F32 body); omit --sjkvarn-body-type sjkvarn4t/turbo4 and use -ctk sjkvarn4 -ctv sjkvarn4");
+        }
+        throw std::invalid_argument(cuda_qsa_fail_reason
+                ? cuda_qsa_fail_reason
+                : "--kv-gpu-tokens > 0 requires a CUDA QSA-resident GPU backend");
+    }
     if (!params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 &&
-            (!qsa_clock_head_ok || !qsa_clock_fmt_ok || !has_cuda_qsa_gpu())) {
+            (!qsa_clock_head_ok || !qsa_clock_fmt_ok || !cuda_qsa_gpu_ok)) {
         cparams.kv_gpu_tokens = 0;
+        if (kv_model_info.arch == "qwen4exp" && qsa_clock_head_ok) {
+            std::string warn_msg;
+            if (params.no_kv_offload) {
+                warn_msg = "Qwen4 QSA CLOCK host KV paging disabled by --no-kv-offload (-nkvo): all KV lives in slow host RAM (omit -nkvo for fast GPU CLOCK paging)";
+            } else if (!sj_enabled) {
+                warn_msg = string_format("Qwen4 QSA CLOCK host KV paging disabled because KV cache is %s/%s: entire KV cache and uncompacted indexer stay in VRAM (use -ctk sjkvarn4 -ctv sjkvarn4 for host KV paging)",
+                        ggml_type_name(params.cache_type_k), ggml_type_name(params.cache_type_v));
+            } else if (!qsa_clock_fmt_ok) {
+                warn_msg = string_format("Qwen4 QSA CLOCK host KV paging disabled for SJ-KVaRN %u/%u (body=%s; requires scalar 4/4 with F32 body): full KV stays in VRAM and leaves less room for expert cache",
+                        params.sj_kvarn_bits_k, params.sj_kvarn_bits_v,
+                        params.sj_kvarn_body_type == GGML_TYPE_I16 ? "sjkvarn4t" : ggml_type_name(params.sj_kvarn_body_type));
+            } else if (params.n_gpu_layers == 0) {
+                warn_msg = "Qwen4 QSA CLOCK host KV paging disabled (-ngl 0): running KV on CPU";
+            } else {
+                warn_msg = "Qwen4 QSA CLOCK host KV paging disabled: no CUDA QSA-resident backend available";
+            }
+            static std::mutex clock_warn_mtx;
+            static std::string clock_warn_last;
+            std::lock_guard<std::mutex> lk(clock_warn_mtx);
+            if (clock_warn_last != warn_msg) {
+                clock_warn_last = warn_msg;
+                LOG_WRN("%s: %s\n", __func__, warn_msg.c_str());
+            }
+        }
     }
     // fork (KVNP / CLOCK-MU): CUDA_QSA_Clock_ (--kv-gpu-tokens > 0) supports multi-stream scalar SJ-KVaRN 4/4
-    // with F32 body and D=256 on Qwen4 (per-stream union_ids + per-stream desc table). Under --fit with explicit ctx,
-    // keep the default so common_fit_apply tries CLOCK (all experts on GPU, full ctx) vs all-VRAM KV. Otherwise zero.
-    const char * clock_env = std::getenv("GGML_CUDA_QSA_RESIDENT_CLOCK");
-    const bool clock_ok = !clock_env || std::atoi(clock_env) != 0;
-    const bool multi_stream_clock_ok = clock_ok &&
-            params.sj_kvarn_bits_k == 4 && params.sj_kvarn_bits_v == 4 &&
-            (params.sj_kvarn_body_type == GGML_TYPE_F32 || params.sj_kvarn_body_type == GGML_TYPE_COUNT) &&
-            kv_model_info.arch == "qwen4exp" && kv_model_info.head_k == 256;
+    // with F32 body and D=256 on Qwen4 (per-stream union_ids + per-stream desc table). Keep default when n_ctx > 0
+    // (under both --fit on and --fit off) so multi-slot 12 GB configs stay protected against VRAM KV blowups.
+    const bool multi_stream_clock_ok = common_qsa_clock_multi_stream_ok(cparams, kv_model_info);
     if (!params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 && cparams.n_seq_max > 1 &&
-            !(multi_stream_clock_ok && params.fit_params && cparams.n_ctx > 0)) {
+            !(multi_stream_clock_ok && cparams.n_ctx > 0)) {
         cparams.kv_gpu_tokens = 0;
         static std::atomic<bool> kvnp_logged{false};
         if (params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0 && !kvnp_logged.exchange(true)) {
             LOG_WRN("%s: [KVNP] %u sequences: --kv-gpu-tokens defaults to 0 (all QSA KV on the GPU)\n",
                     __func__, cparams.n_seq_max);
+        }
+    }
+    // Auto-raise default --kv-gpu-tokens when a larger --sjkvarn-tail-max shrinks CLOCK page slots below 8 selections.
+    if (!params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 && multi_stream_clock_ok) {
+        const uint32_t raised = common_qsa_clock_min_cells(cparams.sj_kvarn_sink, cparams.sj_kvarn_tail, cparams.sj_kvarn_tail_max);
+        if (cparams.kv_gpu_tokens < raised) {
+            const uint64_t exact = uint64_t(cparams.sj_kvarn_sink) + std::max(cparams.sj_kvarn_tail, cparams.sj_kvarn_tail_max);
+            LOG_INF("%s: raising default --kv-gpu-tokens %u -> %u to keep minimum CLOCK page slots for sink+tail-max=%" PRIu64 "\n",
+                    __func__, cparams.kv_gpu_tokens, raised, exact);
+            cparams.kv_gpu_tokens = raised;
         }
     }
     cparams.sj_kvarn_transform = params.sj_kvarn_transform.empty() ? nullptr : params.sj_kvarn_transform.c_str();

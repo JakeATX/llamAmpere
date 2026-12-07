@@ -7776,6 +7776,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.sj_kvarn_bits_v  = 0;
         result.sj_kvarn_tail_max = 0;
         result.sj_kvarn_flush_chunk = 0;
+        result.kv_gpu_tokens = 0;
+        result.kv_gpu_tokens_set = false;
+        result.kv_gpu_tokens_explicit = false;
     }
     // The nextn layer has no trunk edge tier, and no WUSH transform (the file covers trunk layers only).
     result.sj_kvarn_edge_layers = 0;

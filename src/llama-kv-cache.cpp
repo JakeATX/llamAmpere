@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cinttypes>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -676,6 +677,13 @@ llama_kv_cache::llama_kv_cache(
     bool sj_kvarn_gqa_warned = false;
     std::map<int32_t, kv_layer> shared_mirrored_layers;
     uint32_t n_sjkv_layers = 0, n_sjkv_split = 0; // LLAMA_TSPLIT_SJKV_HEADS: one descriptor serves every layer: all or none
+    uint32_t clock_summary_layers   = 0;
+    size_t   clock_summary_pages    = 0;
+    uint32_t clock_summary_kv_rows  = 0;
+    bool     clock_summary_spills   = false;
+    double   clock_summary_res_b    = 0.0;
+    double   clock_summary_pinned_b = 0.0;
+    double   clock_summary_freed_b  = 0.0;
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -1214,19 +1222,35 @@ llama_kv_cache::llama_kv_cache(
                     throw std::runtime_error("--kv-gpu-tokens > 0 needs CLOCK resident KV (or -np 1) and scalar SJ-KVaRN 4/4 with 256-channel QSA heads; "
                             "otherwise with -np >= 2 use --kv-gpu-tokens 0");
                 }
-                const uint32_t exact_cells = sj_kvarn.sink + std::max(sj_kvarn.tail, sj_kvarn.tail_max);
-                if (sj_kvarn.resident_cells < exact_cells + sj_kvarn.group) {
-                    throw std::runtime_error(format("--kv-gpu-tokens must be at least %u cells for this sink and tail", exact_cells + sj_kvarn.group));
+                const uint64_t exact_cells64 = uint64_t(sj_kvarn.sink) + std::max(sj_kvarn.tail, sj_kvarn.tail_max);
+                if (sj_kvarn.resident_cells < exact_cells64 + sj_kvarn.group) {
+                    throw std::runtime_error(format("--kv-gpu-tokens must be at least %" PRIu64 " cells for this sink and tail", exact_cells64 + sj_kvarn.group));
                 }
+                const uint32_t exact_cells = (uint32_t) exact_cells64;
                 auto * dev = model.dev_layer(il);
                 using resident_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, size_t, uint32_t);
                 auto * get_type = reinterpret_cast<resident_type_fn>(ggml_backend_reg_get_proc_address(
                     ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_qsa_resident_buffer_type"));
                 const uint32_t resident_groups = (sj_kvarn.resident_cells - exact_cells)/sj_kvarn.group;
-                if (clock && (sj_kvarn.group != 128 || (hparams.indexer_top_k > 0 &&
-                    (hparams.dsv4_compress_ratios[il] != 4 || sj_kvarn.sink % 4 ||
-                    uint64_t(resident_groups)*(sj_kvarn.group/4) < 8*((uint64_t(hparams.indexer_top_k) + 3)/4 + 1))))) {
-                    throw std::runtime_error("CLOCK resident KV requires G128, four-cell QSA pools, and enough pages for eight selections");
+                if (clock) {
+                    const uint64_t group_pages = sj_kvarn.group / 4;
+                    const uint64_t min_pages   = hparams.indexer_top_k > 0
+                            ? 8 * ((uint64_t(hparams.indexer_top_k) + 3) / 4 + 1)
+                            : 0;
+                    const uint64_t have_pages  = uint64_t(resident_groups) * group_pages;
+                    if (sj_kvarn.group != 128 || (hparams.indexer_top_k > 0 &&
+                        (hparams.dsv4_compress_ratios[il] != 4 || sj_kvarn.sink % 4 || have_pages < min_pages))) {
+                        if (sj_kvarn.group == 128 && hparams.dsv4_compress_ratios[il] == 4 && sj_kvarn.sink % 4 == 0 &&
+                            have_pages < min_pages) {
+                            const uint64_t min_groups = (min_pages + group_pages - 1) / group_pages;
+                            const uint64_t min_cells  = uint64_t(exact_cells) + min_groups * sj_kvarn.group;
+                            throw std::runtime_error(format(
+                                "CLOCK resident KV needs at least %" PRIu64 " tokens (--kv-gpu-tokens) for sink+tail=%u and top_k=%u "
+                                "(got %u -> %" PRIu64 " pages vs %" PRIu64 " minimum; raise --kv-gpu-tokens or lower --sjkvarn-tail-max)",
+                                min_cells, exact_cells, hparams.indexer_top_k, sj_kvarn.resident_cells, have_pages, min_pages));
+                        }
+                        throw std::runtime_error("CLOCK resident KV requires G128, four-cell QSA pools, and enough pages for eight selections");
+                    }
                 }
                 auto * resident_buft = get_type ? get_type(dev, rb*hparams.n_head_kv(il), resident_groups) : nullptr;
                 if (!resident_buft) {
@@ -1238,9 +1262,17 @@ llama_kv_cache::llama_kv_cache(
                     const size_t pages_card = groups_card*(sj_kvarn.group/4);
                     const size_t resident_bytes = pages_card*(hparams.n_head_kv(il)*1048 + 5*sizeof(int32_t)) +
                         sj_kvarn_n_groups*(hparams.n_head_kv(il)*1536 + (sj_kvarn.group/4)*sizeof(int32_t)) + 256;
-                    const double bytes_freed = double(sj_kvarn_n_groups*rb*hparams.n_head_kv(il)) - resident_bytes;
+                    const double pinned_bytes = double(sj_kvarn_n_groups*rb*hparams.n_head_kv(il));
+                    const double bytes_freed  = pinned_bytes - resident_bytes;
+                    clock_summary_layers++;
+                    clock_summary_pages     = pages_card;
+                    clock_summary_kv_rows   = kv_rows;
+                    clock_summary_spills    = clock_summary_spills || (groups_card < sj_kvarn_n_groups);
+                    clock_summary_res_b    += double(resident_bytes);
+                    clock_summary_pinned_b += pinned_bytes;
+                    clock_summary_freed_b  += bytes_freed;
                     LLAMA_LOG_INFO("%s: QSA layer %u: %zu four-cell CLOCK pages plus %u staging rows, %.2f MiB pinned body, %.2f MiB VRAM freed for expert cache\n",
-                        __func__, il, pages_card, kv_rows, (double) sj_kvarn_n_groups*rb*hparams.n_head_kv(il)/(1024*1024), bytes_freed/(1024*1024));
+                        __func__, il, pages_card, kv_rows, pinned_bytes/(1024*1024), bytes_freed/(1024*1024));
                 } else {
                     const size_t bytes_freed = (sj_kvarn_n_groups - groups_card)*rb*hparams.n_head_kv(il);
                     LLAMA_LOG_INFO("%s: QSA layer %u: %zu resident body groups plus %u staging rows, %.2f MiB pinned body, %.2f MiB VRAM freed for expert cache\n",
@@ -1507,6 +1539,26 @@ llama_kv_cache::llama_kv_cache(
             // InnerQ: per-channel scale_inv tensor (128 floats, initialized to all 1.0)
             turbo_innerq_scale_inv = ggml_new_tensor_1d(turbo_ctx, GGML_TYPE_F32, INNERQ_MAX_CHANNELS);
             ggml_format_name(turbo_innerq_scale_inv, "turbo_innerq_scale_inv");
+        }
+    }
+
+    if (clock_summary_layers > 0 && !no_alloc) {
+        constexpr double mib_div = 1024.0 * 1024.0;
+        const std::string freed_desc = !clock_summary_spills
+            ? format("all context fits in GPU pages; host spill starts above %u cells", sj_kvarn.resident_cells)
+            : (clock_summary_freed_b > 0.0
+                ? format("%.1f MiB VRAM freed vs all-GPU body", clock_summary_freed_b / mib_div)
+                : format("host spill starts above %u cells", sj_kvarn.resident_cells));
+        if (!sj_kvarn.draft) {
+            LLAMA_LOG_WARN("%s: QSA CLOCK host KV paging active across %u layer(s): %u hot cells in shared GPU pool "
+                "(%zu four-cell pages + %u staging rows, %.1f MiB VRAM), %.1f MiB pinned body in host RAM (%s)\n",
+                __func__, clock_summary_layers, sj_kvarn.resident_cells, clock_summary_pages, clock_summary_kv_rows,
+                clock_summary_res_b / mib_div, clock_summary_pinned_b / mib_div, freed_desc.c_str());
+        } else {
+            LLAMA_LOG_INFO("%s: QSA CLOCK host KV paging active on draft (%u layer(s)): %u hot cells in shared GPU pool, "
+                "%.1f MiB VRAM, %.1f MiB pinned host RAM\n",
+                __func__, clock_summary_layers, sj_kvarn.resident_cells,
+                clock_summary_res_b / mib_div, clock_summary_pinned_b / mib_div);
         }
     }
 

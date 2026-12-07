@@ -2222,6 +2222,71 @@ static void test(void) {
         std::vector<std::string> a256_f16 = {"binary_name", "-m", q4_256, "-ctk", "f16", "-ctv", "f16"};
         assert(common_params_parse(a256_f16.size(), list_str_to_char(a256_f16).data(), p_expl_f16, LLAMA_EXAMPLE_COMMON));
         assert(p_expl_f16.sj_kvarn_bits_k == 0 && p_expl_f16.sj_kvarn_bits_v == 0);
+        assert(common_context_params_to_llama(p_expl_f16).kv_gpu_tokens == 0);
+
+        common_params p_expl_q8;
+        std::vector<std::string> a256_q8 = {"binary_name", "-m", q4_256, "-ctk", "q8_0", "-ctv", "q8_0"};
+        assert(common_params_parse(a256_q8.size(), list_str_to_char(a256_q8).data(), p_expl_q8, LLAMA_EXAMPLE_COMMON));
+        assert(common_context_params_to_llama(p_expl_q8).kv_gpu_tokens == 0);
+
+        common_params p_q8_conflict;
+        std::vector<std::string> a256_q8_kvgpu = {"binary_name", "-m", q4_256, "-ctk", "q8_0", "-ctv", "q8_0", "--kv-gpu-tokens", "32768"};
+        assert(common_params_parse(a256_q8_kvgpu.size(), list_str_to_char(a256_q8_kvgpu).data(), p_q8_conflict, LLAMA_EXAMPLE_COMMON));
+        {
+            bool threw = false;
+            try {
+                common_context_params_to_llama(p_q8_conflict);
+            } catch (const std::invalid_argument &) {
+                threw = true;
+            }
+            assert(threw);
+        }
+
+        common_params p_nkvo;
+        std::vector<std::string> a256_nkvo = {"binary_name", "-m", q4_256, "-nkvo"};
+        assert(common_params_parse(a256_nkvo.size(), list_str_to_char(a256_nkvo).data(), p_nkvo, LLAMA_EXAMPLE_COMMON));
+        assert(common_context_params_to_llama(p_nkvo).kv_gpu_tokens == 0);
+
+        for (const char * bty : {"sjkvarn4t", "turbo4"}) {
+            common_params p_body;
+            std::vector<std::string> ab = {"binary_name", "-m", q4_256, "--sjkvarn-body-type", bty};
+            assert(common_params_parse(ab.size(), list_str_to_char(ab).data(), p_body, LLAMA_EXAMPLE_COMMON));
+            assert(common_context_params_to_llama(p_body).kv_gpu_tokens == 0);
+        }
+
+        for (const std::vector<std::string> & bad_kvgpu : {
+                std::vector<std::string>{"binary_name", "-m", q4_256, "-nkvo", "--kv-gpu-tokens", "32768"},
+                std::vector<std::string>{"binary_name", "-m", q4_256, "--sjkvarn-body-type", "turbo4", "--kv-gpu-tokens", "32768"},
+                std::vector<std::string>{"binary_name", "-m", q4_256, "-ngl", "0", "--kv-gpu-tokens", "32768"},
+        }) {
+            std::vector<std::string> argv = bad_kvgpu;
+            common_params p_bad;
+            assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p_bad, LLAMA_EXAMPLE_COMMON));
+            bool threw = false;
+            try {
+                common_context_params_to_llama(p_bad);
+            } catch (const std::invalid_argument &) {
+                threw = true;
+            }
+            assert(threw);
+        }
+
+        common_params p_np2_fitoff;
+        std::vector<std::string> anp2 = {"binary_name", "-m", q4_256, "-np", "2", "-c", "524288", "--fit", "off"};
+        assert(common_params_parse(anp2.size(), list_str_to_char(anp2).data(), p_np2_fitoff, LLAMA_EXAMPLE_SERVER));
+        assert(common_context_params_to_llama(p_np2_fitoff).kv_gpu_tokens == expected_kv_gpu);
+
+        common_params p_tail16k;
+        std::vector<std::string> atail = {"binary_name", "-m", q4_256, "--sjkvarn-tail-max", "16384"};
+        assert(common_params_parse(atail.size(), list_str_to_char(atail).data(), p_tail16k, LLAMA_EXAMPLE_COMMON));
+        assert(!p_tail16k.op_offload_explicit);
+        const uint32_t expected_tail16k = expected_kv_gpu > 0 ? 36864u : 0u;
+        assert(common_context_params_to_llama(p_tail16k).kv_gpu_tokens == expected_tail16k);
+
+        common_params p_opoff_expl;
+        std::vector<std::string> aopoff = {"binary_name", "-m", q4_256, "--no-op-offload"};
+        assert(common_params_parse(aopoff.size(), list_str_to_char(aopoff).data(), p_opoff_expl, LLAMA_EXAMPLE_COMMON));
+        assert(p_opoff_expl.op_offload_explicit && p_opoff_expl.no_op_offload);
 
         // config.ini cache-type and parallel must count as explicit and prevent zero-flag overrides
         {
@@ -2233,13 +2298,18 @@ static void test(void) {
                 ini << "cache-type-v = f16\n";
                 ini << "parallel = 2\n";
             }
-            const char * old_xdg = getenv("XDG_CONFIG_HOME");
-            const std::string saved_xdg = old_xdg ? old_xdg : "";
-            common_set_env("XDG_CONFIG_HOME", cfg_root.string());
+#ifdef _WIN32
+            const char * cfg_env = "APPDATA";
+#else
+            const char * cfg_env = "XDG_CONFIG_HOME";
+#endif
+            const char * old_cfg = getenv(cfg_env);
+            const std::string saved_cfg = old_cfg ? old_cfg : "";
+            common_set_env(cfg_env, cfg_root.string());
             common_params p_ini;
             std::vector<std::string> a_ini = {"binary_name", "-m", q4_256};
             assert(common_params_parse(a_ini.size(), list_str_to_char(a_ini).data(), p_ini, LLAMA_EXAMPLE_SERVER));
-            common_set_env("XDG_CONFIG_HOME", saved_xdg);
+            common_set_env(cfg_env, saved_cfg);
             assert(p_ini.kv_cache_type_explicit);
             assert(p_ini.sj_kvarn_bits_k == 0 && p_ini.sj_kvarn_bits_v == 0);
             assert(p_ini.cache_type_k == GGML_TYPE_F16 && p_ini.cache_type_v == GGML_TYPE_F16);

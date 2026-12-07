@@ -878,6 +878,7 @@ struct common_params {
     bool warmup            = true;  // warmup run
     bool check_tensors     = false; // validate tensor data
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
+    bool op_offload_explicit = false; // --op-offload / --no-op-offload was explicitly set by user
     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
     common_moe_cache_params moe_cache;
     int moe_prefetch = 0; // 0 off, -1 auto, 1..3 future layers

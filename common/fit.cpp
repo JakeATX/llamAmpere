@@ -1033,7 +1033,7 @@ static void common_params_fit_impl(
         const common_fit_extra_model * extra, enum ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max,
         bool preset_total_margin, size_t * verified_free_min, size_t * extra_device_bytes, bool allow_kv_share_stepdown,
         size_t * elastic_keep_bytes, common_fit_moe_mode moe_mode, common_fit_moe_placement & moe_placement,
-        bool kv_gpu_tokens_explicit) {
+        bool kv_gpu_tokens_explicit, bool op_offload_explicit) {
     // tensor split: every device holds a slice of every layer, so the only free variable is the context. The model is one
     // meta device whose buffers report their largest per-device slice and whose memory is that of the smallest card
     // (common_get_device_memory_data_impl), so the single-device context fit applies. LLAMA_FIT_SM_TENSOR=0: old refusal.
@@ -1173,6 +1173,7 @@ static void common_params_fit_impl(
                         measured[i].mb.compute = data[i].compute;
                     }
                 } else {
+                    common_fit_log_scope quiet_probe(GGML_LOG_LEVEL_NONE);
                     try {
                         measured = common_get_device_memory_data_impl(
                             extra->paths_model, mparams_extra, cparams_extra, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level,
@@ -1302,7 +1303,27 @@ static void common_params_fit_impl(
 
     // [Q4P_KVFIT] Opt-in (LLAMA_Q4P_KVFIT=1, default off): when SJ-KVaRN KV for the full context fits on the GPU
     // alongside all experts, default --kv-gpu-tokens to 0 instead of 32768 (which forces host CLOCK paging).
-    const std::string kvfit_arch = paths_model.empty() ? std::string() : common_arch_of_model(paths_model.front());
+    const common_gguf_info kvfit_info = paths_model.empty() ? common_gguf_info{} : common_get_gguf_info(paths_model.front());
+    const std::string & kvfit_arch = kvfit_info.arch;
+    const bool inkling_arch = kvfit_arch == "inkling2" || kvfit_arch == "inkling2_loop";
+    auto has_cpu_ffn_override = [](const llama_model_tensor_buft_override * tbo) {
+        for (; tbo && (tbo->pattern || tbo->buft); ++tbo) {
+            if (tbo->pattern &&
+                (std::strstr(tbo->pattern, "ffn") != nullptr || std::strstr(tbo->pattern, "exps") != nullptr) &&
+                tbo->buft && ggml_backend_buft_is_host(tbo->buft)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto apply_inkling_op_offload = [&](const llama_model_params & mp, llama_context_params & cp) {
+        if (inkling_arch && !op_offload_explicit && cp.op_offload && has_cpu_ffn_override(mp.tensor_buft_overrides)) {
+            // Inkling with CPU experts streams/caches experts cleanly only with op_offload disabled; keeping op_offload=true
+            // tries to stage every host expert tensor in a multi-GiB CUDA compute buffer and OOMs before boot.
+            cp.op_offload = false;
+        }
+    };
+    apply_inkling_op_offload(*mparams, *cparams);
     const bool kvfit_qsa_arch = kvfit_arch == "qwen4exp" || kvfit_arch == "deepseek4" || kvfit_arch == "deepseek41";
     const bool kvfit_eligible = common_q4p_kvfit_enabled() && !kv_gpu_tokens_explicit && kvfit_qsa_arch &&
             cparams->kv_gpu_tokens > 0 && cparams->sj_kvarn_bits_k == 4 && cparams->sj_kvarn_bits_v == 4 &&
@@ -1643,10 +1664,12 @@ static void common_params_fit_impl(
                     overrides[layer] = {patterns[layer].c_str(), cpu_buft};
                 }
                 overrides[n] = {nullptr, nullptr};
+                llama_context_params cparams_cand = *cparams;
+                apply_inkling_op_offload(candidate, cparams_cand);
                 std::vector<ggml_backend_dev_t> candidate_devs;
                 dmds_t memory;
                 try {
-                    memory = common_get_device_memory_data_impl(paths_model, &candidate, cparams, candidate_devs,
+                    memory = common_get_device_memory_data_impl(paths_model, &candidate, &cparams_cand, candidate_devs,
                             hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
                 } catch (const std::runtime_error & e) {
                     LOG_TRC("%s: cannot measure CPU expert prefix %" PRIu32 ": %s\n", __func__, n, e.what());
@@ -1680,6 +1703,7 @@ static void common_params_fit_impl(
                 std::copy(overrides.begin(), overrides.end(), tensor_buft_overrides);
                 tensor_buft_overrides[best.n_cpu_moe] = {nullptr, nullptr};
                 mparams->tensor_buft_overrides = tensor_buft_overrides;
+                apply_inkling_op_offload(*mparams, *cparams);
                 disable_moe_cache();
                 moe_placement = best;
                 dmds_extra = std::move(dmds_extra_best);
@@ -1990,8 +2014,39 @@ static void common_params_fit_impl(
             "layer placement is not changed with SPLIT_MODE_TENSOR, abort");
     }
 
+    auto locked_fit_detail = [&](const char * locked_why) -> std::pair<bool, std::string> {
+        bool any_no_room = false;
+        std::string msg = std::string(locked_why);
+        for (size_t id = 0; id < nd && id < dmds_full.size(); ++id) {
+            const auto & dmd = dmds_full[id];
+            const int64_t used_mib = int64_t(dmd.mb.total() / MiB);
+            const int64_t free_mib = dmd.free / MiB;
+            const int64_t margin_mib = margins[id] / MiB;
+            if (projected_free_per_device[id] < 0) {
+                any_no_room = true;
+            }
+            if (id == 0) {
+                msg += " (" + dev_names[id] + " needs " + std::to_string(used_mib) + " MiB at ctx " +
+                    std::to_string(cparams->n_ctx) + " [weights " + std::to_string(dmd.mb.model / MiB) +
+                    " + KV " + std::to_string(dmd.mb.context / MiB) + " + compute " + std::to_string(dmd.mb.compute / MiB) +
+                    "] vs " + std::to_string(free_mib) + " MiB free, target margin " + std::to_string(margin_mib) + " MiB)";
+            }
+        }
+        msg += "; lower -c/--ctx-size, remove -ngl/--cpu-moe, or close other GPU programs";
+        if (kvfit_arch == "qwen4exp" && kvfit_info.head_k == 256 &&
+                !(cparams->sj_kvarn_bits_k == 4 && cparams->sj_kvarn_bits_v == 4 &&
+                  (cparams->sj_kvarn_body_type == GGML_TYPE_F32 || cparams->sj_kvarn_body_type == GGML_TYPE_COUNT))) {
+            msg += " (use -ctk sjkvarn4 -ctv sjkvarn4 for Qwen4 host KV paging)";
+        }
+        return {any_no_room, msg};
+    };
+
     if (mparams->n_gpu_layers != default_mparams.n_gpu_layers) {
-        throw common_params_fit_exception("n_gpu_layers already set by user to " + std::to_string(mparams->n_gpu_layers) + ", abort");
+        const auto [over_free, msg] = locked_fit_detail(("n_gpu_layers locked by user/preset to " + std::to_string(mparams->n_gpu_layers)).c_str());
+        if (over_free) {
+            throw common_params_fit_no_room(msg);
+        }
+        throw common_params_fit_exception(msg);
     }
     if (nd > 1) {
         if (!tensor_split) {
@@ -2012,7 +2067,11 @@ static void common_params_fit_impl(
         throw common_params_fit_exception("did not provide buffer to set tensor_buft_overrides, abort");
     }
     if (mparams->tensor_buft_overrides && (mparams->tensor_buft_overrides->pattern || mparams->tensor_buft_overrides->buft)) {
-        throw common_params_fit_exception("model_params::tensor_buft_overrides already set by user, abort");
+        const auto [over_free, msg] = locked_fit_detail("tensor buffer overrides (--cpu-moe / -ot) locked by user");
+        if (over_free) {
+            throw common_params_fit_no_room(msg);
+        }
+        throw common_params_fit_exception(msg);
     }
 
     // step 3: iteratively fill the back to front with "dense" layers
@@ -2136,9 +2195,11 @@ static void common_params_fit_impl(
             const std::vector<ggml_backend_buffer_type_t> & overflow_bufts) -> std::vector<int64_t> {
         llama_model_params mparams_copy = *mparams;
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_copy);
+        llama_context_params cparams_layers = *cparams;
+        apply_inkling_op_offload(mparams_copy, cparams_layers);
 
         dmds_t dmd_nl = common_get_device_memory_data_impl(
-            paths_model, &mparams_copy, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            paths_model, &mparams_copy, &cparams_layers, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
         add_extra_memory(dmd_nl);
 
         LOG_TRC("%s: memory for test allocation by device:\n", func_name);
@@ -2189,13 +2250,15 @@ static void common_params_fit_impl(
         llama_model_params candidate = *mparams;
         set_cache_layer_split(layers, candidate, candidate_split.data(), candidate_overrides.data());
 
+        llama_context_params cparams_cache = *cparams;
+        apply_inkling_op_offload(candidate, cparams_cache);
         std::vector<ggml_backend_dev_t> candidate_devs;
         uint32_t candidate_ngl = 0;
         uint32_t candidate_nsk = 0;
         uint32_t candidate_nct = 0;
         uint32_t candidate_nex = 0;
         candidate_memory = common_get_device_memory_data_impl(
-                paths_model, &candidate, cparams, candidate_devs,
+                paths_model, &candidate, &cparams_cache, candidate_devs,
                 candidate_ngl, candidate_nsk, candidate_nct, candidate_nex, log_level);
         if (candidate_devs != devs || candidate_memory.size() != nd + 1) {
             return false;
@@ -2226,8 +2289,10 @@ static void common_params_fit_impl(
         mparams->tensor_buft_overrides = tensor_buft_overrides;
 
         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
+        llama_context_params cparams_cpu_moe = *cparams;
+        apply_inkling_op_offload(*mparams, cparams_cpu_moe);
         dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
-            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            paths_model, mparams, &cparams_cpu_moe, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
         add_extra_memory(dmds_cpu_moe);
 
         for (size_t id = 0; id < nd; id++) {
@@ -2382,6 +2447,7 @@ static void common_params_fit_impl(
 
     if (hp_nex == 0 || global_surplus_cpu_moe <= 0) {
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+        apply_inkling_op_offload(*mparams, *cparams);
         verify_final_fit();
         return;
     }
@@ -2624,10 +2690,12 @@ static void common_params_fit_impl(
                     candidate.use_extra_bufts = false;
 
                     // Evaluate memory and cache for this candidate
+                    llama_context_params cparams_cand = *cparams;
+                    apply_inkling_op_offload(candidate, cparams_cand);
                     std::vector<ggml_backend_dev_t> candidate_devs;
                     uint32_t c_ngl = 0, c_nsk = 0, c_nct = 0, c_nex = 0;
                     dmds_t candidate_memory = common_get_device_memory_data_impl(
-                            paths_model, &candidate, cparams, candidate_devs,
+                            paths_model, &candidate, &cparams_cand, candidate_devs,
                             c_ngl, c_nsk, c_nct, c_nex, log_level);
 
                     bool candidate_valid = (candidate_devs == devs && candidate_memory.size() == nd + 1);
@@ -2682,6 +2750,7 @@ static void common_params_fit_impl(
                     mparams->tensor_buft_overrides = tensor_buft_overrides;
                     mparams->use_extra_bufts = false;
                     moe_cache->fit_selected = true;
+                    apply_inkling_op_offload(*mparams, *cparams);
 
                     const int n_kept = total_layers - best_n_evict;
                     const double coverage = best_cache_fit.expert_bytes > 0
@@ -2719,6 +2788,7 @@ static void common_params_fit_impl(
             if (cache_fit.feasible) {
                 set_cache_layer_split(cache_layers, *mparams, tensor_split, tensor_buft_overrides);
                 moe_cache->fit_selected = true;
+                apply_inkling_op_offload(*mparams, *cparams);
                 if (!moe_cache->mode_explicit && moe_cache->mode == COMMON_MOE_CACHE_MODE_AUTO) {
                     moe_cache->mode = COMMON_MOE_CACHE_MODE_ON;
                 }
@@ -2763,6 +2833,7 @@ static void common_params_fit_impl(
     }
 
     set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+    apply_inkling_op_offload(*mparams, *cparams);
     verify_final_fit();
 }
 
@@ -2802,7 +2873,7 @@ enum common_params_fit_status common_fit_params(
         const common_fit_extra_model * extra,
         ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max, bool preset_total_margin,
         size_t * verified_free_min, size_t * extra_device_bytes, bool allow_kv_share_stepdown, common_fit_moe_mode moe_mode,
-        common_fit_moe_placement * moe_placement, bool kv_gpu_tokens_explicit) {
+        common_fit_moe_placement * moe_placement, bool kv_gpu_tokens_explicit, bool op_offload_explicit) {
     const int64_t t0_us = llama_time_us();
     if (margins_verified) {
         *margins_verified = false;
@@ -2837,7 +2908,7 @@ enum common_params_fit_status common_fit_params(
     common_fit_moe_placement placement;
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit);
+        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit, op_offload_explicit);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_no_room & e) {
         LOG_ERR("%s: no placement fits in device memory: %s\n", __func__, e.what());
