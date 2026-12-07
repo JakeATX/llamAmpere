@@ -2316,6 +2316,65 @@ static void test(void) {
             assert(p_ini.n_parallel_explicit && p_ini.n_parallel == 2);
         }
 
+        // Generalized QSA CLOCK capability discovery across architectures (deepseek4, deepseek41, custom QSA metadata)
+        {
+            auto write_qsa = [&](const char * fname, const char * arch, uint32_t dk, const std::vector<uint32_t> * ratios, uint32_t top_k) {
+                const std::string p = (tmp_dir / fname).string();
+                struct gguf_context * g = gguf_init_empty();
+                gguf_set_val_str(g, "general.architecture", arch);
+                gguf_set_val_u32(g, (std::string(arch) + ".attention.key_length").c_str(), dk);
+                gguf_set_val_u32(g, (std::string(arch) + ".attention.value_length").c_str(), dk);
+                if (ratios != nullptr) {
+                    gguf_set_arr_data(g, (std::string(arch) + ".attention.compress_ratios").c_str(), GGUF_TYPE_UINT32, ratios->data(), ratios->size());
+                }
+                if (top_k > 0) {
+                    gguf_set_val_u32(g, (std::string(arch) + ".attention.indexer_top_k").c_str(), top_k);
+                }
+                gguf_write_to_file(g, p.c_str(), /*only_meta=*/true);
+                gguf_free(g);
+                return p;
+            };
+            const std::vector<uint32_t> ratios_qsa   = {0, 0, 4, 4};
+            const std::vector<uint32_t> ratios_mixed = {0, 2, 4, 4};
+            const std::vector<uint32_t> ratios_none  = {0, 0, 0, 0};
+            const std::string ds4_256     = write_qsa("ds4_256.gguf", "deepseek4", 256, &ratios_qsa, 2048);
+            const std::string ds41_256    = write_qsa("ds41_256.gguf", "deepseek41", 256, nullptr, 0);
+            const std::string custom_qsa  = write_qsa("custom_qsa.gguf", "futureqsa", 256, &ratios_qsa, 4096);
+            const std::string mixed_qsa   = write_qsa("mixed_qsa.gguf", "futureqsa", 256, &ratios_mixed, 2048);
+            const std::string q4_no_qsa   = write_qsa("q4_noqsa.gguf", "qwen4exp", 256, &ratios_none, 0);
+            const std::string ds4_512     = write_qsa("ds4_512.gguf", "deepseek4", 512, &ratios_qsa, 2048);
+
+            assert(common_gguf_qsa_clock_capable(common_get_gguf_info(ds4_256)));
+            assert(common_gguf_qsa_clock_capable(common_get_gguf_info(ds41_256)));
+            assert(common_gguf_qsa_clock_capable(common_get_gguf_info(custom_qsa)));
+            assert(!common_gguf_qsa_clock_capable(common_get_gguf_info(mixed_qsa)));
+            assert(!common_gguf_qsa_clock_capable(common_get_gguf_info(q4_no_qsa)));
+            assert(!common_gguf_qsa_clock_capable(common_get_gguf_info(ds4_512)));
+            assert(common_get_gguf_info(custom_qsa).indexer_top_k == 4096);
+
+            // Multi-user (-np 4) CLOCK paged KV stays active on generalized QSA arches with SJ-KVaRN 4/4
+            common_params p_ds4_mu;
+            std::vector<std::string> a_ds4_mu = {"binary_name", "-m", ds4_256, "-ctk", "sjkvarn4", "-ctv", "sjkvarn4", "-np", "4", "-c", "524288"};
+            assert(common_params_parse(a_ds4_mu.size(), list_str_to_char(a_ds4_mu).data(), p_ds4_mu, LLAMA_EXAMPLE_SERVER));
+            assert(common_context_params_to_llama(p_ds4_mu).kv_gpu_tokens == expected_kv_gpu);
+
+            // Custom QSA arch with indexer_top_k=4096 automatically raises minimum CLOCK cells above 32768
+            common_params p_custom_mu;
+            std::vector<std::string> a_custom_mu = {"binary_name", "-m", custom_qsa, "-ctk", "sjkvarn4", "-ctv", "sjkvarn4", "-np", "2", "-c", "524288"};
+            assert(common_params_parse(a_custom_mu.size(), list_str_to_char(a_custom_mu).data(), p_custom_mu, LLAMA_EXAMPLE_SERVER));
+            const uint32_t expected_custom_tok = expected_kv_gpu > 0
+                ? common_qsa_clock_min_cells(p_custom_mu.sj_kvarn_sink, p_custom_mu.sj_kvarn_tail, p_custom_mu.sj_kvarn_tail_max, 4096)
+                : 0u;
+            assert(expected_custom_tok == (expected_kv_gpu > 0 ? 45056u : 0u));
+            assert(common_context_params_to_llama(p_custom_mu).kv_gpu_tokens == expected_custom_tok);
+
+            // Non-QSA qwen4exp (compress_ratios all 0) disables CLOCK paging cleanly
+            common_params p_no_qsa;
+            std::vector<std::string> a_no_qsa = {"binary_name", "-m", q4_no_qsa, "-np", "2", "-c", "524288"};
+            assert(common_params_parse(a_no_qsa.size(), list_str_to_char(a_no_qsa).data(), p_no_qsa, LLAMA_EXAMPLE_SERVER));
+            assert(common_context_params_to_llama(p_no_qsa).kv_gpu_tokens == 0);
+        }
+
         std::filesystem::remove_all(tmp_dir);
     }
 

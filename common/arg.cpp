@@ -582,7 +582,7 @@ static void common_ink_kv44_default(common_params & params) {
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         }
-        if (info.head_k != 256 && !params.kv_gpu_tokens_set) {
+        if (!common_gguf_qsa_clock_capable(info) && !params.kv_gpu_tokens_set) {
             params.kv_gpu_tokens = 0;
         }
         LOG_INF("%s: Qwen4: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 = F16)\n", __func__);
@@ -3621,8 +3621,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--kv-gpu-tokens"}, "N",
         "QSA layers with SJ-KVaRN: number of KV cells kept in GPU memory; older cells are sealed into pinned RAM and "
-        "fetched on demand; 0 = keep every cell on the GPU (default: 32768; Qwen4 (qwen4exp): every cell on the GPU when the fit "
-        "proves it fits, else 32768)",
+        "fetched on demand; 0 = keep every cell on the GPU (default: 32768; QSA CLOCK models: every cell on the GPU when the fit "
+        "proves it fits, else auto-sized from leftover VRAM across single- and multi-user slots while preserving GPU expert cache; "
+        "LLAMA_KVGPU_AUTO=0 or LLAMA_KVGPU_AUTO_SIZE=0 disables)",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("resident KV cell count must be nonnegative");

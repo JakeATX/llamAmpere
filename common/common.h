@@ -1356,12 +1356,15 @@ common_decision_type common_get_decision_type(const struct llama_model * model);
 
 // metadata of a GGUF file, read without loading the model
 struct common_gguf_info {
-    common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
-    uint32_t             n_ctx_train   = 0;                            // 0 if unknown
-    uint32_t             head_k        = 0;                            // <arch>.attention.key_length, 0 if unknown
-    uint32_t             head_v        = 0;                            // <arch>.attention.value_length (defaults to head_k)
-    bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
-    std::string          arch;                                         // general.architecture, empty if unknown
+    common_decision_type decision_type       = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
+    uint32_t             n_ctx_train         = 0;                            // 0 if unknown
+    uint32_t             head_k              = 0;                            // <arch>.attention.key_length, 0 if unknown
+    uint32_t             head_v              = 0;                            // <arch>.attention.value_length (defaults to head_k)
+    uint32_t             indexer_top_k       = 0;                            // <arch>.attention.indexer_top_k, 0 if unknown/absent
+    bool                 has_compress_ratios = false;                        // GGUF declares <arch>.attention.compress_ratios
+    bool                 has_qsa_clock_pool  = false;                        // any layer uses a 4-cell QSA CLOCK pool (compress_ratio == 4)
+    bool                 has_chat_tmpl       = false;                        // has the default tokenizer.chat_template
+    std::string          arch;                                               // general.architecture, empty if unknown
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);
@@ -1409,9 +1412,28 @@ void common_fit_apply(common_params & params, struct llama_model_params & mparam
         bool * verify_compact_fit_safe = nullptr, size_t * verified_free_min_out = nullptr,
         bool * auto_dflash2_fit_ok_out = nullptr, bool * force_moe_arena_off_out = nullptr);
 
-// Qwen4 (qwen4exp + SJ-KVaRN 4/4) auto-sized GPU KV page cache helpers (LLAMA_KVGPU_AUTO_SIZE=0 disables)
+// Generalized QSA CLOCK paged KV capability & auto-sized GPU page cache helpers (LLAMA_KVGPU_AUTO_SIZE=0 disables)
+bool     common_gguf_qsa_clock_capable(const common_gguf_info & info);
+uint32_t common_qsa_clock_min_cells(uint32_t sink, uint32_t tail, uint32_t tail_max, uint32_t indexer_top_k = 0);
 bool     common_kvgpu_auto_size_enabled();
-size_t   common_kvgpu_auto_size_margin_bytes(size_t fit_target_bytes);
+size_t   common_kvgpu_auto_size_margin_bytes(size_t fit_target_bytes, uint32_t n_seq_max = 1);
+
+struct common_kvgpu_joint_policy {
+    size_t base_margin_bytes          = 0; // safety cushion for compute, dynamic ub, and multi-slot runtime headroom
+    size_t expert_cache_reserve_bytes = 0; // VRAM reserved for GPU expert cache before growing GPU KV page cache
+    size_t total_min_free_bytes       = 0; // saturating base_margin_bytes + expert_cache_reserve_bytes
+    bool   allow_full_gpu_kv          = true;
+    bool   allow_auto_grow            = true;
+};
+
+common_kvgpu_joint_policy common_kvgpu_compute_joint_policy(
+        size_t   fit_target_bytes,
+        uint32_t n_seq_max,
+        size_t   host_expert_bytes,
+        bool     moe_cache_enabled,
+        size_t   moe_cache_explicit_bytes,
+        bool     moe_arena_active);
+
 uint32_t common_kvgpu_auto_size_search(
         uint32_t kvgpu_min,
         uint32_t max_ctx,

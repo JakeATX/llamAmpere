@@ -620,7 +620,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         ggml_log_level log_level,
         std::vector<llama_moe_tensor_info> * moe_tensors = nullptr,
         llama_context * ctx_parent = nullptr,
-        bool count_scratch = true) {
+        bool count_scratch = true,
+        size_t * host_expert_bytes = nullptr) {
     common_fit_logger_guard logger_guard(log_level);
 
     llama_model_params mparams_copy = *mparams;
@@ -809,6 +810,9 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         moe_tensors->resize(count);
         const size_t written = llama_model_get_moe_tensor_info(model.get(), moe_tensors->data(), moe_tensors->size());
         GGML_ASSERT(written == count);
+    }
+    if (host_expert_bytes) {
+        *host_expert_bytes = llama_model_host_expert_bytes(model.get());
     }
 
     common_memory_breakdown_print(ctx.get());
@@ -1261,9 +1265,11 @@ static void common_params_fit_impl(
         }
         try {
             std::vector<llama_moe_tensor_info> final_tensors;
+            size_t final_host_expert_bytes = 0;
             const auto expected_devs = devs;
             dmds_t final_memory = common_get_device_memory_data_impl(
-                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &final_tensors);
+                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level,
+                &final_tensors, nullptr, true, &final_host_expert_bytes);
             bool devs_same = devs.size() == expected_devs.size();
             for (size_t id = 0; devs_same && id < devs.size(); id++) {
                 devs_same = same_dev(devs[id], expected_devs[id]);
@@ -1295,6 +1301,8 @@ static void common_params_fit_impl(
             if (verified_free_min) {
                 *verified_free_min = size_t(std::max(int64_t(0), *std::min_element(headroom.begin(), headroom.end())));
             }
+            moe_placement.host_expert_bytes = final_host_expert_bytes;
+            moe_placement.has_moe_experts   = hp_nex > 0;
             *margins_verified = true;
         } catch (const std::runtime_error & e) {
             LOG_WRN("%s: cannot verify final memory margins: %s\n", __func__, e.what());
@@ -1324,7 +1332,7 @@ static void common_params_fit_impl(
         }
     };
     apply_inkling_op_offload(*mparams, *cparams);
-    const bool kvfit_qsa_arch = kvfit_arch == "qwen4exp" || kvfit_arch == "deepseek4" || kvfit_arch == "deepseek41";
+    const bool kvfit_qsa_arch = common_gguf_qsa_clock_capable(kvfit_info);
     const bool kvfit_eligible = common_q4p_kvfit_enabled() && !kv_gpu_tokens_explicit && kvfit_qsa_arch &&
             cparams->kv_gpu_tokens > 0 && cparams->sj_kvarn_bits_k == 4 && cparams->sj_kvarn_bits_v == 4 &&
             (cparams->sj_kvarn_body_type == GGML_TYPE_F32 || cparams->sj_kvarn_body_type == GGML_TYPE_COUNT);
@@ -1667,10 +1675,11 @@ static void common_params_fit_impl(
                 llama_context_params cparams_cand = *cparams;
                 apply_inkling_op_offload(candidate, cparams_cand);
                 std::vector<ggml_backend_dev_t> candidate_devs;
+                size_t cand_host_expert_bytes = 0;
                 dmds_t memory;
                 try {
                     memory = common_get_device_memory_data_impl(paths_model, &candidate, &cparams_cand, candidate_devs,
-                            hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                            hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, nullptr, true, &cand_host_expert_bytes);
                 } catch (const std::runtime_error & e) {
                     LOG_TRC("%s: cannot measure CPU expert prefix %" PRIu32 ": %s\n", __func__, n, e.what());
                     break;
@@ -1691,7 +1700,7 @@ static void common_params_fit_impl(
                 }
 
                 const size_t free_bytes = device.free - device.mb.total();
-                best = {n, uint32_t(mid), uint32_t(expert_layers.size()), free_bytes, n_ctx_auto};
+                best = {n, uint32_t(mid), uint32_t(expert_layers.size()), free_bytes, n_ctx_auto, cand_host_expert_bytes, hp_nex > 0};
                 dmds_extra_best = std::move(dmds_extra);
                 hi = mid - 1;
             }
@@ -2033,10 +2042,10 @@ static void common_params_fit_impl(
             }
         }
         msg += "; lower -c/--ctx-size, remove -ngl/--cpu-moe, or close other GPU programs";
-        if (kvfit_arch == "qwen4exp" && kvfit_info.head_k == 256 &&
+        if (common_gguf_qsa_clock_capable(kvfit_info) &&
                 !(cparams->sj_kvarn_bits_k == 4 && cparams->sj_kvarn_bits_v == 4 &&
                   (cparams->sj_kvarn_body_type == GGML_TYPE_F32 || cparams->sj_kvarn_body_type == GGML_TYPE_COUNT))) {
-            msg += " (use -ctk sjkvarn4 -ctv sjkvarn4 for Qwen4 host KV paging)";
+            msg += " (use -ctk sjkvarn4 -ctv sjkvarn4 for QSA host KV paging)";
         }
         return {any_no_room, msg};
     };
