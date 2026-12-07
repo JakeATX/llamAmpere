@@ -1,4 +1,5 @@
 #include "mmvq-kq-tc.cuh"
+#include "kqtc-fast.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
 #include "vecdotq.cuh"
@@ -416,6 +417,9 @@ static void kqtc_launch(const int nwarps, const char * vx, const block_q8_1 * vy
 bool ggml_cuda_mul_mat_kq_tc_try(ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (src0->type == GGML_TYPE_Q4_0) {
+        return ggml_cuda_kqtc_q40_fast_try(ctx, src0, src1, dst);
+    }
     const kqtc_config & cfg = kqtc_get_config();
     if (!cfg.any || src0->type >= GGML_TYPE_COUNT || !cfg.types[src0->type] ||
             src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
@@ -480,7 +484,9 @@ bool ggml_cuda_mul_mat_kq_tc_try(ggml_backend_cuda_context & ctx,
             kqtc_launch<GGML_TYPE_Q4_K>(nwarps, vx, vy, d, nsb, (int) ne01, (int) ne11, src0->nb[1], stride_col_y, stride_col_dst, stream);
             break;
         case GGML_TYPE_Q5_K:
-            kqtc_launch<GGML_TYPE_Q5_K>(nwarps, vx, vy, d, nsb, (int) ne01, (int) ne11, src0->nb[1], stride_col_y, stride_col_dst, stream);
+            if (!ggml_cuda_kqtc_q5k_fast_try(ctx, vx, vy, d, nsb, (int) ne01, (int) ne11, src0->nb[1], stride_col_y, stride_col_dst, stream)) {
+                kqtc_launch<GGML_TYPE_Q5_K>(nwarps, vx, vy, d, nsb, (int) ne01, (int) ne11, src0->nb[1], stride_col_y, stride_col_dst, stream);
+            }
             break;
         case GGML_TYPE_Q6_K:
             kqtc_launch<GGML_TYPE_Q6_K>(nwarps, vx, vy, d, nsb, (int) ne01, (int) ne11, src0->nb[1], stride_col_y, stride_col_dst, stream);
