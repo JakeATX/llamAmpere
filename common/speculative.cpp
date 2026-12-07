@@ -1200,6 +1200,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // INKSPEC2: adaptive draft depth (the MTP streak controller) per seq, in [n_min_adaptive, n_max]; the markov walk
     // runs only to the deepest cap of the round. Drafter-side history only (verified counts), so p/q stays exact.
     bool         ds_adaptive = false;
+    bool         mu2_rowplan = false;
     std::vector<common_speculative_adaptive> ds_ctrl; // [n_seq]
     std::vector<int32_t> ds_cap;   // [n_seq] cap of the last draft call
     std::vector<int32_t> ds_last;  // [n_seq] tokens drafted by the last draft call
@@ -1533,6 +1534,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             LOG_INF("%s: DSpark draft depth %s %d..%d (LLAMA_DSPARK_MB_DEPTH=N, LLAMA_DSPARK_ADAPT=1)\n", __func__, ds_adaptive ? "adaptive" : "fixed",
                     ds_adaptive ? this->params.n_min_adaptive : this->params.n_max, this->params.n_max);
+            // MU-ROWPLAN: when exactly 2 Inkling DSpark streams draft simultaneously at default fixed depth 4,
+            // cap draft depth to 3 so verify runs T = 2 * (3 + 1) = 8 rows in one NVFP4MT launch instead of a
+            // 2-launch MTSPLIT at T = 10 (+11.2% 6-seed gated at 2u x 100K, 1u +0.41% not-slower).
+            // Counts active drafting streams per round (not static -np); LLAMA_MU_ROWPLAN=0 disables.
+            const char * rp_env = getenv("LLAMA_MU_ROWPLAN");
+            const bool rp_on = rp_env == nullptr ||
+                (strcmp(rp_env, "0") != 0 && strcmp(rp_env, "off") != 0 && strcmp(rp_env, "false") != 0);
+            const bool explicit_mb_depth = getenv("LLAMA_DSPARK_MB_DEPTH") != nullptr;
+            if (rp_on && !ds_adaptive && !idp && idp_mu.empty() && !idmu &&
+                    this->params.dspark_n_max_prev > 0 && !explicit_mb_depth &&
+                    this->params.n_max == 4 && n_seq >= 2) {
+                mu2_rowplan = true;
+                LOG_INF("%s: MU-ROWPLAN 2-user verify cap on: depth 4 -> 3 when 2 Inkling DSpark streams draft together "
+                        "(T = 8 verify rows; LLAMA_MU_ROWPLAN=0 disables)\n", __func__);
+            }
         }
 
         batch        = llama_batch_init(llama_n_batch(ctx_dft), 0,          n_seq);
@@ -2329,6 +2345,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        int n_active_drafting = 0;
+        if (mu2_rowplan) {
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                n_active_drafting += dparams[s].drafting ? 1 : 0;
+            }
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -2381,6 +2404,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // (the server's per-call bound dp.n_max is applied by the caller's truncation, as before, so the walk
                 // length, the noise stream and graph reuse do not follow it)
                 int32_t cap = ds_adaptive ? std::min(ds_ctrl[seq_id].n_cur, params.n_max) : params.n_max;
+                if (mu2_rowplan && n_active_drafting == 2) {
+                    cap = std::min<int32_t>(cap, 3);
+                }
                 if (!idp_mu.empty()) {
                     cap = idp_mu_walk[seq_id] > 0 ? idp_mu_walk[seq_id] : idp_legacy;
                 } else if (idp) {
