@@ -2142,14 +2142,23 @@ bool common_fit_probe_single_gpu_replica(const common_params & params_in) {
     m_probe.tensor_split          = p_probe.tensor_split;
     m_probe.tensor_buft_overrides = p_probe.tensor_buft_overrides.empty() ? nullptr : p_probe.tensor_buft_overrides.data();
 
+    const common_gguf_info probe_info = common_get_gguf_info(p_probe.model.path);
     const uint32_t requested_ctx = c_probe.n_ctx;
     if (c_probe.n_ctx == 0) {
-        const uint32_t n_ctx_train = common_get_gguf_info(p_probe.model.path).n_ctx_train;
+        const uint32_t n_ctx_train = probe_info.n_ctx_train;
         if (n_ctx_train == 0) {
             return false;
         }
         p_probe.n_ctx = n_ctx_train;
         c_probe.n_ctx = n_ctx_train;
+        if (!p_probe.kv_gpu_tokens_set && c_probe.n_seq_max > 1 && c_probe.kv_gpu_tokens == 0 &&
+                common_has_cuda_qsa_gpu(p_probe) && common_qsa_clock_multi_stream_ok(c_probe, probe_info)) {
+            const uint32_t min_tok = common_qsa_clock_min_cells(
+                    c_probe.sj_kvarn_sink, c_probe.sj_kvarn_tail, c_probe.sj_kvarn_tail_max, probe_info.indexer_top_k);
+            const uint32_t def_tok = std::max<uint32_t>(32768u, min_tok);
+            c_probe.kv_gpu_tokens = def_tok;
+            p_probe.kv_gpu_tokens = def_tok;
+        }
     }
     const uint32_t probe_min_ctx = requested_ctx > 0
         ? requested_ctx
@@ -2161,43 +2170,74 @@ bool common_fit_probe_single_gpu_replica(const common_params & params_in) {
         return false;
     }
 
-    common_fit_draft_extra_state draft_state;
-    const auto * draft_extra = common_fit_build_draft_extra(p_probe, /*force_single_parallel_dft=*/false, draft_state);
+    auto try_probe = [&](int32_t draft_window) -> bool {
+        env_snap.restore();
+        common_params p_try = p_probe;
+        p_try.speculative.draft.attn_window = draft_window;
+        llama_model_params m_try = m_probe;
+        llama_context_params c_try = c_probe;
+        m_try.tensor_split          = p_try.tensor_split;
+        m_try.tensor_buft_overrides = p_try.tensor_buft_overrides.empty() ? nullptr : p_try.tensor_buft_overrides.data();
 
-    common_set_env("LLAMA_MOE_ARENA", "off");
-    p_probe.moe_cache.mode          = COMMON_MOE_CACHE_MODE_OFF;
-    p_probe.moe_cache.mode_explicit = true;
-    c_probe.moe_cache_mode          = LLAMA_MOE_CACHE_MODE_OFF;
-    c_probe.moe_cache_size          = SIZE_MAX;
+        common_fit_draft_extra_state draft_state;
+        const auto * draft_extra = common_fit_build_draft_extra(p_try, /*force_single_parallel_dft=*/false, draft_state);
 
-    bool probe_margins_verified = false;
-    common_fit_moe_placement moe_probe;
-    common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_FAILURE;
-    try {
-        status = common_fit_params(
-            p_probe.model.get_paths(), &m_probe, &c_probe,
-            p_probe.tensor_split, p_probe.tensor_buft_overrides.data(),
-            &p_probe.moe_cache, fit_targets.data(), probe_min_ctx,
-            draft_extra, GGML_LOG_LEVEL_ERROR,
-            &probe_margins_verified, p_probe.card_preset_ctx_default ? c_probe.n_ctx : 0, p_probe.card_preset_fit_target,
-            nullptr, nullptr,
-            false, COMMON_FIT_MOE_EXPLICIT, &moe_probe, p_probe.kv_gpu_tokens_explicit, p_probe.op_offload_explicit);
-    } catch (const std::exception &) {
-        return false;
+        common_set_env("LLAMA_MOE_ARENA", "off");
+        p_try.moe_cache.mode          = COMMON_MOE_CACHE_MODE_OFF;
+        p_try.moe_cache.mode_explicit = true;
+        c_try.moe_cache_mode          = LLAMA_MOE_CACHE_MODE_OFF;
+        c_try.moe_cache_size          = SIZE_MAX;
+
+        bool probe_margins_verified = false;
+        common_fit_moe_placement moe_probe;
+        common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_FAILURE;
+        try {
+            status = common_fit_params(
+                p_try.model.get_paths(), &m_try, &c_try,
+                p_try.tensor_split, p_try.tensor_buft_overrides.data(),
+                &p_try.moe_cache, fit_targets.data(), probe_min_ctx,
+                draft_extra, GGML_LOG_LEVEL_ERROR,
+                &probe_margins_verified, p_try.card_preset_ctx_default ? c_try.n_ctx : 0, p_try.card_preset_fit_target,
+                nullptr, nullptr,
+                false, COMMON_FIT_MOE_EXPLICIT, &moe_probe, p_try.kv_gpu_tokens_explicit, p_try.op_offload_explicit);
+        } catch (const std::exception &) {
+            return false;
+        }
+
+        const bool arena_kept_off = common_get_env("LLAMA_MOE_ARENA") == "off";
+        const bool no_spill =
+            arena_kept_off &&
+            m_try.n_gpu_layers == params_in.n_gpu_layers &&
+            moe_probe.n_cpu_moe == 0 &&
+            !p_try.moe_cache.fit_selected &&
+            common_fit_tbo_count(p_try.tensor_buft_overrides) == common_fit_tbo_count(params_in.tensor_buft_overrides);
+
+        return status == COMMON_PARAMS_FIT_STATUS_SUCCESS &&
+               probe_margins_verified &&
+               no_spill &&
+               c_try.n_ctx >= probe_min_ctx;
+    };
+
+    if (try_probe(p_probe.speculative.draft.attn_window)) {
+        return true;
     }
 
-    const bool arena_kept_off = common_get_env("LLAMA_MOE_ARENA") == "off";
-    const bool no_spill =
-        arena_kept_off &&
-        m_probe.n_gpu_layers == params_in.n_gpu_layers &&
-        moe_probe.n_cpu_moe == 0 &&
-        !p_probe.moe_cache.fit_selected &&
-        common_fit_tbo_count(p_probe.tensor_buft_overrides) == common_fit_tbo_count(params_in.tensor_buft_overrides);
-
-    return status == COMMON_PARAMS_FIT_STATUS_SUCCESS &&
-           probe_margins_verified &&
-           no_spill &&
-           c_probe.n_ctx >= probe_min_ctx;
+    const bool spec_mtp = std::find(p_probe.speculative.types.begin(), p_probe.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != p_probe.speculative.types.end() ||
+                          std::find(p_probe.speculative.types.begin(), p_probe.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != p_probe.speculative.types.end();
+    if (spec_mtp && !p_probe.speculative.has_dft() &&
+            p_probe.speculative.draft.attn_window == 0 && !p_probe.speculative.draft.attn_window_set) {
+        const char * cap_env = std::getenv("LLAMA_DRAFT_WINDOW_CAP");
+        const bool cap_off = cap_env != nullptr && (
+                std::strcmp(cap_env, "off") == 0 || std::strcmp(cap_env, "0") == 0 ||
+                std::strcmp(cap_env, "false") == 0 || std::strcmp(cap_env, "no") == 0);
+        const int n_slot = c_probe.n_ctx > 0 ? (int) (c_probe.n_ctx / std::max(1, p_probe.n_parallel)) : 0;
+        if (!cap_off && n_slot > 4096) {
+            return try_probe(4096);
+        }
+    }
+    return false;
 }
 
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams, bool * verify_compact_fit_safe,
@@ -2393,7 +2433,71 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             }
             common_set_env("LLAMA_ELASTIC_KV_MU_PCT", mu_pct_before); // the fit's KV pool share step-down sets it
         };
-        common_params_fit_status fit_status = run_fit(!has_draft_ladder);
+        bool allow_kv_share = !has_draft_ladder;
+        common_params_fit_status fit_status = run_fit(allow_kv_share);
+        // fork (DRAFTCAP, Jake 12-04): the default draft window cap (arg.cpp) may make the draft KV larger than the old
+        // window. Keep it only when the fit with that draft KV still proves the margin at the same context and GPU layers;
+        // otherwise step down the ladder (pre-fit state restored, fit rerun each time) and say why. Last step = old window.
+        // It also keeps the larger window only without moving more experts to the CPU.
+        // Run DRAFTCAP before KVGPU auto-sizing so QSA KV sees the settled draft window and host-expert placement.
+        if (has_draft_ladder) {
+            const std::vector<int32_t> ladder = params.draft_window_ladder;
+            params.draft_window_ladder.clear();
+            auto fits = [&]() {
+                return fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified &&
+                    cparams.n_ctx >= cparams_before.n_ctx && mparams.n_gpu_layers == mparams_before.n_gpu_layers;
+            };
+            auto fit_window = [&](int32_t w, bool allow_kv_share_stepdown = false) {
+                restore_prefit();
+                cparams.kv_gpu_tokens = kvgpu_keep;
+                params.kv_gpu_tokens  = kvgpu_keep;
+                params.speculative.draft.attn_window = w;
+                allow_kv_share = allow_kv_share_stepdown;
+                fit_status = run_fit(allow_kv_share);
+            };
+            uint32_t cpu_moe_limit = UINT32_MAX;
+            bool need_arena_off = false;
+            bool checked_old_window = false;
+            for (size_t i = 0; i <= ladder.size(); i++) {
+                const int32_t w = params.speculative.draft.attn_window;
+                if (!checked_old_window && i < ladder.size() && fits() &&
+                        (moe_placement.n_cpu_moe > 0 || params.moe_cache.fit_selected ||
+                         (arena_env_before.empty() && common_get_env("LLAMA_MOE_ARENA") != "off"))) {
+                    checked_old_window = true;
+                    const uint32_t n_ctx = cparams.n_ctx;
+                    fit_window(ladder.back());
+                    if (fits() && cparams.n_ctx == n_ctx && !params.moe_cache.fit_selected &&
+                            common_get_env("LLAMA_MOE_ARENA") == "off") {
+                        cpu_moe_limit  = moe_placement.n_cpu_moe;
+                        need_arena_off = true;
+                    }
+                    fit_window(w);
+                }
+                const bool keeps_experts = (cpu_moe_limit == UINT32_MAX && !need_arena_off) ||
+                    (moe_placement.n_cpu_moe <= cpu_moe_limit && !params.moe_cache.fit_selected &&
+                     common_get_env("LLAMA_MOE_ARENA") == "off");
+                if (fits() && (keeps_experts || i == ladder.size())) {
+                    COM_INF("draft window %d fits (ctx %u kept, margin verified)\n", w, cparams.n_ctx);
+                    break;
+                }
+                if (i == ladder.size()) {
+                    COM_WRN("draft window %d: the fit still does not prove the margin (this is the old window)\n", w);
+                    break;
+                }
+                COM_WRN("draft window %d does not fit (fit %s, margin %s, ctx %u -> %u, gpu layers %d -> %d, CPU expert placement %s); "
+                        "stepping down to draft window %d\n", w,
+                        fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS ? "ok" : "failed",
+                        fit_margins_verified ? "verified" : "not verified", cparams_before.n_ctx, cparams.n_ctx,
+                        mparams_before.n_gpu_layers, mparams.n_gpu_layers, keeps_experts ? "kept" : "requires more host experts", ladder[i]);
+                const std::string old_flag = " --spec-draft-window " + std::to_string(w);
+                const size_t pos = params.card_preset_flags.find(old_flag);
+                if (pos != std::string::npos) {
+                    params.card_preset_flags.replace(pos, old_flag.size(), " --spec-draft-window " + std::to_string(ladder[i]));
+                }
+                // fork (ELASTICMEM): allow KV pool boot-share step-down once the draft window reaches its floor
+                fit_window(ladder[i], i + 1 == ladder.size());
+            }
+        }
         const bool kvgpu_try = kvgpu_eligible_base && cparams.n_ctx > 0;
         if (kvgpu_try && fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified) {
             struct fit_outcome {
@@ -2440,7 +2544,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 restore_prefit();
                 cparams.kv_gpu_tokens = 0;
                 params.kv_gpu_tokens  = 0; // the MTP draft context in run_fit is built from params
-                fit_status = run_fit(!has_draft_ladder);
+                fit_status = run_fit(allow_kv_share);
                 const common_params_fit_status whole_fit_status = fit_status;
                 const bool whole_margins_verified = fit_margins_verified;
                 const fit_outcome whole = outcome();
@@ -2465,7 +2569,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                                     restore_prefit();
                                     cparams.kv_gpu_tokens = cand;
                                     params.kv_gpu_tokens  = cand;
-                                    fit_status = run_fit(!has_draft_ladder, /*skip_partial_moe=*/spill.n_cpu_moe == 0);
+                                    fit_status = run_fit(allow_kv_share, /*skip_partial_moe=*/spill.n_cpu_moe == 0);
                                     out_free   = verified_free_min;
                                     return fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified &&
                                            outcome() == spill &&
@@ -2476,7 +2580,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                     restore_prefit();
                     cparams.kv_gpu_tokens = kvgpu_keep;
                     params.kv_gpu_tokens  = kvgpu_keep;
-                    fit_status = run_fit(!has_draft_ladder);
+                    fit_status = run_fit(allow_kv_share);
                     auto kvgpu_valid = [&]() {
                         return fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS &&
                                fit_margins_verified &&
@@ -2491,7 +2595,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                         restore_prefit();
                         cparams.kv_gpu_tokens = kvgpu_keep;
                         params.kv_gpu_tokens  = kvgpu_keep;
-                        fit_status = run_fit(!has_draft_ladder);
+                        fit_status = run_fit(allow_kv_share);
                     }
                     if (kvgpu_keep > kvgpu_default) {
                         if (joint_policy.expert_cache_reserve_bytes > 0) {
@@ -2521,67 +2625,6 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                         kvgpu_default, arch_label, spill.n_ctx, cparams.n_seq_max, spill_free_min >> 20,
                         spill_host_expert_bytes >> 20, joint_policy.expert_cache_reserve_bytes >> 20,
                         joint_policy.base_margin_bytes >> 20);
-            }
-        }
-        // fork (DRAFTCAP, Jake 12-04): the default draft window cap (arg.cpp) may make the draft KV larger than the old
-        // window. Keep it only when the fit with that draft KV still proves the margin at the same context and GPU layers;
-        // otherwise step down the ladder (pre-fit state restored, fit rerun each time) and say why. Last step = old window.
-        // It also keeps the larger window only without moving more experts to the CPU.
-        if (has_draft_ladder) {
-            const std::vector<int32_t> ladder = params.draft_window_ladder;
-            params.draft_window_ladder.clear();
-            auto fits = [&]() {
-                return fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified &&
-                    cparams.n_ctx >= cparams_before.n_ctx && mparams.n_gpu_layers == mparams_before.n_gpu_layers;
-            };
-            auto fit_window = [&](int32_t w, bool allow_kv_share_stepdown = false) {
-                restore_prefit();
-                cparams.kv_gpu_tokens = kvgpu_keep;
-                params.kv_gpu_tokens  = kvgpu_keep;
-                params.speculative.draft.attn_window = w;
-                fit_status = run_fit(allow_kv_share_stepdown);
-            };
-            uint32_t cpu_moe_limit = UINT32_MAX;
-            bool need_arena_off = false;
-            bool checked_old_window = false;
-            for (size_t i = 0; i <= ladder.size(); i++) {
-                const int32_t w = params.speculative.draft.attn_window;
-                if (!checked_old_window && i < ladder.size() && fits() &&
-                        (moe_placement.n_cpu_moe > 0 || params.moe_cache.fit_selected ||
-                         (arena_env_before.empty() && common_get_env("LLAMA_MOE_ARENA") != "off"))) {
-                    checked_old_window = true;
-                    const uint32_t n_ctx = cparams.n_ctx;
-                    fit_window(ladder.back());
-                    if (fits() && cparams.n_ctx == n_ctx && !params.moe_cache.fit_selected &&
-                            common_get_env("LLAMA_MOE_ARENA") == "off") {
-                        cpu_moe_limit  = moe_placement.n_cpu_moe;
-                        need_arena_off = true;
-                    }
-                    fit_window(w);
-                }
-                const bool keeps_experts = (cpu_moe_limit == UINT32_MAX && !need_arena_off) ||
-                    (moe_placement.n_cpu_moe <= cpu_moe_limit && !params.moe_cache.fit_selected &&
-                     common_get_env("LLAMA_MOE_ARENA") == "off");
-                if (fits() && (keeps_experts || i == ladder.size())) {
-                    COM_INF("draft window %d fits (ctx %u kept, margin verified)\n", w, cparams.n_ctx);
-                    break;
-                }
-                if (i == ladder.size()) {
-                    COM_WRN("draft window %d: the fit still does not prove the margin (this is the old window)\n", w);
-                    break;
-                }
-                COM_WRN("draft window %d does not fit (fit %s, margin %s, ctx %u -> %u, gpu layers %d -> %d, CPU expert placement %s); "
-                        "stepping down to draft window %d\n", w,
-                        fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS ? "ok" : "failed",
-                        fit_margins_verified ? "verified" : "not verified", cparams_before.n_ctx, cparams.n_ctx,
-                        mparams_before.n_gpu_layers, mparams.n_gpu_layers, keeps_experts ? "kept" : "requires more host experts", ladder[i]);
-                const std::string old_flag = " --spec-draft-window " + std::to_string(w);
-                const size_t pos = params.card_preset_flags.find(old_flag);
-                if (pos != std::string::npos) {
-                    params.card_preset_flags.replace(pos, old_flag.size(), " --spec-draft-window " + std::to_string(ladder[i]));
-                }
-                // fork (ELASTICMEM): allow KV pool boot-share step-down once the draft window reaches its floor
-                fit_window(ladder[i], i + 1 == ladder.size());
             }
         }
         if (fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && (has_draft || spec_mtp) && extra_device_bytes > 0 &&

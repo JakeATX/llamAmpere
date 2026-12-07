@@ -11774,10 +11774,10 @@ private:
                             }
                         }
                         SLT_INF(slot, "prompt read stopped between ubatches: the request was cancelled, n_tokens = %d\n", slot.prompt.n_tokens());
-                        slot.release();
                         if (!recovered) {
                             slot.prompt_clear();
                         }
+                        slot.release();
                         slot.i_batch = -1;
                     }
                 }

@@ -1799,10 +1799,17 @@ static void run_qwen4exp_idx_ring(bool cuda) {
         }
     };
 
-    // 0. Non-flash-attention (-fa off, v_trans == true) & multi-user --kv-unified safety
+    // 0. Non-flash-attention (-fa off) rejection on QSA & multi-user --kv-unified safety
     {
-        auto fa_off = make_ctx(true, false, 1, false, false);
-        decode_seq(fa_off.get(), 0, 0, 64);
+        auto cp_fa_off = llama_context_default_params();
+        cp_fa_off.n_ctx = 10240u;
+        cp_fa_off.n_batch = cp_fa_off.n_ubatch = 512;
+        cp_fa_off.n_seq_max = 1;
+        cp_fa_off.offload_kqv = cuda;
+        cp_fa_off.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        cp_fa_off.type_k = cp_fa_off.type_v = GGML_TYPE_F16;
+        llama_context_ptr fa_off(llama_init_from_model(model.get(), cp_fa_off));
+        require(fa_off == nullptr, "Qwen4 QSA rejects -fa off cleanly");
         auto unified_multi = make_ctx(true, false, 2, true, true);
         require(!memory(unified_multi.get())->has_idx_ring(), "multi-user unified disables rolling idx ring safely");
     }
