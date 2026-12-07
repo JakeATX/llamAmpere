@@ -34,7 +34,7 @@ bool llama_moe_og::is_explicit() {
 
 llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
                                     const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot,
-                                    int mode_val) {
+                                    int mode_val, int32_t pf_k, int32_t pf_budget) {
     if (!main || (mode_val != 1 && mode_val != 2)) {
         return nullptr;
     }
@@ -94,12 +94,39 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     og->ring = (ggml_moe_og_ring *) ggml_backend_buffer_get_base(og->buf_ring);
     memset(og->ring, 0, sizeof(ggml_moe_og_ring));
 
-    ggml_init_params params = { 2*ggml_tensor_overhead(), nullptr, true };
+    if (pf_k > 0 && n_rows <= GGML_MOE_OG_PF_MAX_LAYERS) {
+        og->buf_pf_ring = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_pf_ring));
+        if (og->buf_pf_ring && ggml_backend_buffer_get_type(og->buf_pf_ring) == host_buft) {
+            og->pf_ring = (ggml_moe_og_pf_ring *) ggml_backend_buffer_get_base(og->buf_pf_ring);
+            memset(og->pf_ring, 0, sizeof(ggml_moe_og_pf_ring));
+            og->pf_k_val      = std::min<int32_t>(pf_k, GGML_MOE_OG_PF_MAX_K);
+            og->pf_budget_val = pf_budget > 0 ? std::min<int32_t>(pf_budget, og->pf_k_val) : og->pf_k_val;
+            og->pf_ring->k_pf     = og->pf_k_val;
+            og->pf_ring->budget   = og->pf_budget_val;
+            og->pf_ring->n_layers = n_rows;
+            og->ring->pf_ring_ptr = (uint64_t) (uintptr_t) og->pf_ring;
+        } else {
+            if (og->buf_pf_ring) {
+                ggml_backend_buffer_free(og->buf_pf_ring);
+                og->buf_pf_ring = nullptr;
+            }
+            LLAMA_LOG_WARN("%s: [ONEGRAPH-PF] off: no pinned host memory for prefetch ring\n", __func__);
+        }
+    }
+
+    const size_t n_dev_tensors = og->pf_ring ? 4 : 2;
+    ggml_init_params params = { n_dev_tensors * ggml_tensor_overhead(), nullptr, true };
     og->ctx_dev = ggml_init(params);
     og->map  = ggml_new_tensor_2d(og->ctx_dev, GGML_TYPE_I32, n_expert, n_rows);
     og->ctrl = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES / 4);
     ggml_set_name(og->map,  "moe_og.map");
     ggml_set_name(og->ctrl, "moe_og.ctrl");
+    if (og->pf_ring) {
+        og->pf_tags  = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I64, (int64_t) GGML_MOE_OG_PF_SETS * GGML_MOE_OG_PF_MAX_K);
+        og->pf_stamp = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I64, (int64_t) GGML_MOE_OG_PF_MAX_LAYERS);
+        ggml_set_name(og->pf_tags,  "moe_og.pf_tags");
+        ggml_set_name(og->pf_stamp, "moe_og.pf_stamp");
+    }
     og->buf_dev = ggml_backend_alloc_ctx_tensors_from_buft(og->ctx_dev, buft);
     if (!og->buf_dev) {
         LLAMA_LOG_WARN("%s: [ONEGRAPH] off: no device memory for the slot table\n", __func__);
@@ -107,6 +134,10 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     }
     ggml_backend_buffer_clear(og->buf_dev, 0);
     ggml_backend_buffer_set_usage(og->buf_dev, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (og->pf_ring && og->pf_tags && og->pf_stamp) {
+        ggml_moe_og_store_rel(&og->pf_ring->d_tags_ptr,  (uint64_t) (uintptr_t) og->pf_tags->data);
+        ggml_moe_og_store_rel(&og->pf_ring->d_stamp_ptr, (uint64_t) (uintptr_t) og->pf_stamp->data);
+    }
 
     og->table.assign((size_t) n_expert*n_rows, 0);
     og->worker = std::thread([p = og.get()] { p->run(); });
@@ -120,6 +151,32 @@ llama_moe_og::~llama_moe_og() {
     if (main_backend) {
         ggml_backend_synchronize(main_backend);
     }
+    if (pf_ring) {
+        ggml_moe_og_store_rel(&pf_ring->enabled, 0);
+        if (ggml_moe_og_load_acq(&pf_ring->worker_started) != 0) {
+            ggml_moe_og_store_rel(&pf_ring->stop_req, 1);
+            const int64_t t0 = og_now_us();
+            while (!ggml_moe_og_load_acq(&pf_ring->stopped)) {
+                if (og_now_us() - t0 > 15000000) {
+                    GGML_ABORT("[ONEGRAPH-PF] prefetch worker did not stop before teardown");
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+        }
+        if (pf_ring->stat_submitted > 0 || pf_ring->stat_hits > 0 || pf_ring->stat_copied_experts > 0) {
+            const uint64_t total_miss = pf_ring->stat_hits + pf_ring->stat_demand_misses;
+            LLAMA_LOG_WARN("llama_moe_og: [ONEGRAPH-PF] submitted=%llu copied_experts=%llu (%.1f MiB) aborted_late=%llu "
+                    "pf_hits=%llu/%llu (%.1f%% of cold misses) errors=%llu\n",
+                    (unsigned long long) pf_ring->stat_submitted,
+                    (unsigned long long) pf_ring->stat_copied_experts,
+                    (double) pf_ring->stat_copied_bytes / 1048576.0,
+                    (unsigned long long) pf_ring->stat_aborted_late,
+                    (unsigned long long) pf_ring->stat_hits,
+                    (unsigned long long) total_miss,
+                    total_miss ? 100.0 * (double) pf_ring->stat_hits / (double) total_miss : 0.0,
+                    (unsigned long long) pf_ring->stat_errors);
+        }
+    }
     if (worker.joinable()) {
         stop = true;
         cv.notify_all();
@@ -132,13 +189,81 @@ llama_moe_og::~llama_moe_og() {
     for (void * p : pinned) {
         unpin(p);
     }
-    if (buf_dev)  { ggml_backend_buffer_free(buf_dev); }
-    if (buf_ring) { ggml_backend_buffer_free(buf_ring); }
-    if (ctx_dev)  { ggml_free(ctx_dev); }
+    if (buf_dev)     { ggml_backend_buffer_free(buf_dev); }
+    if (buf_pf_ring) { ggml_backend_buffer_free(buf_pf_ring); }
+    if (buf_ring)    { ggml_backend_buffer_free(buf_ring); }
+    if (ctx_dev)     { ggml_free(ctx_dev); }
 }
 
 ggml_tensor * llama_moe_og::slots(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const {
     return ggml_moe_og_slots(ctx, ids, map, ctrl, ring, row, layer, n_slots, n_used, timeout_ms);
+}
+
+ggml_tensor * llama_moe_og::prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const {
+    if (!pf_ring || pf_k_val <= 0 || !pred_ids || !ggml_is_contiguous(pred_ids) ||
+            tgt_row < 0 || tgt_row >= n_rows || tgt_layer < 0 || tgt_layer >= GGML_MOE_OG_PF_MAX_LAYERS || n_slots <= 0) {
+        return nullptr;
+    }
+    const bool is_f32_scores = pred_ids->type == GGML_TYPE_F32 &&
+            pred_ids->ne[0] == map->ne[0] && pred_ids->ne[0] <= 512 && pred_ids->ne[1] >= 1 && pred_ids->ne[1] <= 8 &&
+            pred_ids->ne[2] == 1 && pred_ids->ne[3] == 1;
+    const bool is_i32_ids = pred_ids->type == GGML_TYPE_I32 && ggml_nelements(pred_ids) <= GGML_MOE_OG_MAX_IDS;
+    if (!is_f32_scores && !is_i32_ids) {
+        return nullptr;
+    }
+    ggml_tensor * node = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    int32_t op_p[8] = { tgt_row, tgt_layer, n_slots, pf_k_val, timeout_ms, 1, 0, 0 };
+    const int64_t ring_i = (int64_t) (intptr_t) ring;
+    memcpy(op_p + 6, &ring_i, sizeof(ring_i));
+    memcpy(node->op_params, op_p, sizeof(op_p));
+    node->op     = GGML_OP_MOE_OG_SLOTS;
+    node->src[0] = pred_ids;
+    node->src[1] = map;
+    node->src[2] = ctrl;
+    return node;
+}
+
+void llama_moe_og::pf_pause() {
+    if (!pf_ring) {
+        return;
+    }
+    ggml_moe_og_store_rel(&pf_ring->enabled, 0);
+    if (ggml_moe_og_load_acq(&pf_ring->worker_started) == 0 || ggml_moe_og_load_acq(&pf_ring->stopped) != 0) {
+        return;
+    }
+    ggml_moe_og_store_rel(&pf_ring->pause_req, 1);
+    const int64_t t0 = og_now_us();
+    while (!ggml_moe_og_load_acq(&pf_ring->paused) && !ggml_moe_og_load_acq(&pf_ring->stopped)) {
+        if (og_now_us() - t0 > 15000000) {
+            GGML_ABORT("[ONEGRAPH-PF] prefetch worker did not pause before bank transition");
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+}
+
+void llama_moe_og::pf_set_layers(const std::vector<ggml_moe_og_pf_layer> & layers, bool enable) {
+    if (!pf_ring) {
+        return;
+    }
+    pf_pause();
+    const int32_t n = std::min<int32_t>((int32_t) layers.size(), GGML_MOE_OG_PF_MAX_LAYERS);
+    memset(pf_ring->layers, 0, sizeof(pf_ring->layers));
+    for (int32_t i = 0; i < n; ++i) {
+        pf_ring->layers[i] = layers[i];
+    }
+    pf_ring->n_layers = n;
+    const bool stopped = ggml_moe_og_load_acq(&pf_ring->stopped) != 0;
+    ggml_moe_og_store_rel(&pf_ring->enabled, (enable && !stopped) ? 1 : 0);
+    if (ggml_moe_og_load_acq(&pf_ring->worker_started) != 0 && !stopped) {
+        ggml_moe_og_store_rel(&pf_ring->pause_req, 0);
+        const int64_t t0 = og_now_us();
+        while (ggml_moe_og_load_acq(&pf_ring->paused) && !ggml_moe_og_load_acq(&pf_ring->stopped)) {
+            if (og_now_us() - t0 > 15000000) {
+                GGML_ABORT("[ONEGRAPH-PF] prefetch worker did not resume");
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    }
 }
 
 void llama_moe_og::prepare() {

@@ -272,7 +272,28 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         if (const char * tb1 = std::getenv("LLAMA_PRESET_DRAFT_TB1"); tb1 && std::string(tb1) == "1") {
             ink24.options.push_back({"--spec-draft-threads-batch", "1"});
         }
-        std::vector<common_card_preset> cards {large, large16, medium, small, tiny, ink8, ink10, ink12, ink24, ink24mu4};
+        // fork (QWEN4SMALL): Qwen4-35B-A3B on 8 / 10 / 12 GB cards (one slot, SJ-KVaRN 4/4, built-in MTP on GPU,
+        // experts in host RAM with auto-sized VRAM expert cache + ONEGRAPH + INKSTREAM dynamic ub up to 4096).
+        // Fixed ctx floors (headed 4/4): 8qwen4 = 212,992 (>= 200K), 10qwen4 / 12qwen4 = 262,144 (>= 250K).
+        common_card_preset qwen4_8 {
+            "8qwen4", "2026-12-07.1", "v0.8.2 small-card Qwen4 preset", "", {
+                {"--ctx-size", "212992"}, {"--parallel", "1"}, {"--batch-size", "4096"},
+                {"--ubatch-size", "512"}, {"--gpu-layers", "99"}, {"--flash-attn", "on"},
+                {"--cache-type-k", "sjkvarn4"}, {"--cache-type-v", "sjkvarn4"},
+                {"--fit", "on"}, {"--mmproj-host-weights", "1"}
+            }, {
+                {"LLAMA_DEEPCTX_LADDER", "1"},
+                {"LLAMA_PINHOST", "auto"},
+                {"LLAMA_INK_STREAM_DIRECT", "1"},
+                {"LLAMA_MTP_KEEP_GPU", "1"}
+            }
+        };
+        auto qwen4_10 = qwen4_8;
+        qwen4_10.name = "10qwen4";
+        set_ctx(qwen4_10, "262144");
+        auto qwen4_12 = qwen4_10;
+        qwen4_12.name = "12qwen4";
+        std::vector<common_card_preset> cards {large, large16, medium, small, tiny, ink8, ink10, ink12, ink24, ink24mu4, qwen4_8, qwen4_10, qwen4_12};
         // fork (UBALL, Jake 12-03: "make dynamic ub the default path. turned off by flag. we can have model specific peak
         // caps"): every preset runs the dynamic ub ladder from a peak cap (common_init; the boot reserve and fit stay at
         // LLAMA_UB_FIT_ROWS rows, the ladder halves the rows when they do not fit). A row in the arch table
@@ -291,7 +312,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         for (auto & card : cards) {
             const std::string & n = card.name;
             card.ub_cap    = (n == "24dense" || n == "24ink") ? 0 :
-                             (n == "16dense") ? 4096 :
+                             (n == "16dense" || n == "8qwen4" || n == "10qwen4" || n == "12qwen4") ? 4096 :
                              (n == "10dense" || n == "12ink") ? 2048 :
                              (n == "8ink" || n == "10ink") ? 1024 : 512;
             card.ub_cap_mu = n == "24dense" ? 1024 : 0;
@@ -336,6 +357,9 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
             }
         }
         for (auto & card : cards) {
+            if (string_ends_with(card.name, "qwen4")) {
+                continue; // Qwen4 small-card presets keep their own version and Qwen4 sampling defaults
+            }
             if (string_ends_with(card.name, "ink") || card.name == "24ink-mu4") {
                 // [VOCABDEF] the DSpark shortlist reads its 32,768 ids with one get_rows of 1-wide rows: the packed
                 // (exact) kernel takes it from ~112 us to ~2 us a round. Only with the built-in list on.
@@ -379,7 +403,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
             return profile;
         }
     }
-    throw std::invalid_argument("unknown card preset: expected 24dense, 16dense, 12dense, 10dense, 8dense, 24ink, 24ink-mu4, 12ink, 10ink, or 8ink");
+    throw std::invalid_argument("unknown card preset: expected 24dense, 16dense, 12dense, 10dense, 8dense, 24ink, 24ink-mu4, 12ink, 10ink, 8ink, 12qwen4, 10qwen4, or 8qwen4");
 }
 
 std::string common_card_preset_multiuser_hint(const std::string & preset) {

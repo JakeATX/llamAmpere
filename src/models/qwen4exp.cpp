@@ -1529,7 +1529,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             return !v || strcmp(v, "0") != 0;
         }();
         std::vector<ggml_tensor *> prefetch_pending;
-        if (cparams.moe_prefetch != 0 && b1_full && n_tokens > 0 && n_tokens <= 8 &&
+        const bool og_pf_on = cparams.moe_prefetch != 0 && moe_cache && moe_cache->og_prefetch_active() &&
+                !cparams.cb_eval && n_tokens > 0 && n_tokens <= 8 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
+        if (!og_pf_on && cparams.moe_prefetch != 0 && b1_full && n_tokens > 0 && n_tokens <= 8 &&
                 cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                 strncmp(ggml_backend_dev_name(model.dev_layer(il)), "CUDA", 4) == 0) {
             // The asynchronous path predicts one distance (--moe-prefetch N, -1 = 1) with up to LLAMA_MOE_PREFETCH_K candidates.
@@ -1604,6 +1606,40 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
+
+        // Post-FFN async layer-ahead expert prefetch for ONEGRAPH: run target layer's own HC mix + router
+        // on the updated post-FFN residual stream so cold experts copy over PCIe during target layer's attention.
+        // LLAMA_MOE_PF_LAYERS=all prefetches all layers; default ("full") targets full-attention layers whose
+        // 200-400 us compute window hides PCIe copy latency without adding graph overhead to fast GDN layers.
+        static const bool og_pf_all_layers = [] {
+            const char * e = getenv("LLAMA_MOE_PF_LAYERS");
+            return e && strcmp(e, "all") == 0;
+        }();
+        if (og_pf_on && b1_full && oi + 1 < order.size() &&
+                strncmp(ggml_backend_dev_name(model.dev_layer(il)), "CUDA", 4) == 0) {
+            const int src = il;
+            const int tgt = order[oi + 1];
+            const auto & future = model.layers[tgt];
+            if (tgt - src == 1 && (og_pf_all_layers || !hparams.is_recr(tgt)) &&
+                    future.ffn_gate_inp && future.hc_ffn_norm &&
+                    (future.hc_ffn_down_inject || future.hc_ffn_down) && future.hc_ffn_up &&
+                    moe_cache->get_slot_map(tgt, n_tokens, n_expert_used, false) != nullptr) {
+                hc_mix pred_mix = build_hc_mix(res_hc,
+                        future.hc_ffn_norm,
+                        future.hc_ffn_down,
+                        future.hc_ffn_up,
+                        future.hc_ffn_inject,
+                        future.hc_ffn_down_inject,
+                        tgt);
+                ggml_tensor * scores = build_lora_mm(future.ffn_gate_inp, pred_mix.cur);
+                if (ggml_backend_dev_supports_op(model.dev_layer(il), scores)) {
+                    if (ggml_tensor * pf_node = moe_cache->og_prefetch(ctx0, scores, tgt)) {
+                        ggml_backend_sched_set_tensor_backend(sched, pf_node, moe_cache->backend(tgt));
+                        ggml_build_forward_expand(gf, pf_node);
+                    }
+                }
+            }
+        }
     }
 
     if (!b1_last) {

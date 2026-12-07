@@ -177,6 +177,7 @@ R"ARCHJSON(
     {
       "name": "Qwen4-35B-A3B (qwen4exp files)",
       "arch": ["qwen4exp"],
+      "shape": {"n_layer": 40, "n_embd": 2048},
       "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
              "why": "UBDEFAULT generic 24 GB ceiling"},
       "lean_prompt": {"24g": "auto", "small": "auto", "why": "auto = the engine's free-MiB rule"},
@@ -260,7 +261,8 @@ R"ARCHJSON(
       ],
       "best": {
         "24g": null,
-        "small": null
+        "small": {"preset": "12qwen4", "args": "", "env": "", "file": "24gb_1m_fs",
+                  "evidence": "v0.8.2 small-card Qwen4 presets (8/10/12qwen4 by card)"}
       },
       "best_note": "qwen4exp Super-Stack Wave 7.0 defaults wired (Wave 4 3090 Ti 350 W 6-seed ABBA 100K: 242.97 vs 148.05 tok/s, +64.1%; Wave 6 adds native AmpInt+ Q4_AI4_FAST/HC_AIPREP/MOE_GLU + 0-ULP Q4_AI65_GLU + live LLAMA_DRAFT_HOT_AI + auto LLAMA_PLE_HINT + PLERAM hugepage guard; Wave 7.0 adds 0-ULP GGML_CUDA_Q4_GDNG_BF16 + >24,576 pools / >196K auto deep-ctx QSA/LID threshold)"
     }

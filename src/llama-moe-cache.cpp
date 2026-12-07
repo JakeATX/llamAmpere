@@ -791,12 +791,16 @@ struct llama_moe_cache::impl {
     }
 
     int32_t og_n_expert = 0;
+    int32_t og_pf_k = 0;
+    int32_t og_pf_budget = 0;
+    int32_t n_pf = 0; // ping-pong async prefetch slots appended to each bank when ONEGRAPH prefetch is active
+    bool    og_pf_paused = false;
     std::vector<int32_t> og_ids;
     std::vector<moe_cache_lru::fill> og_fills, og_cpu;
     std::unique_ptr<llama_moe_og> og;
 
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan) :
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan, int32_t moe_prefetch) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         tsplit = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llm_ink_tsplit_on(); // [INKTSPLIT]
         for (size_t i = 0; i < backends.size(); ++i) {
@@ -963,11 +967,23 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: [MCROUND] round admission on: decode misses on the CPU, %d swaps per window (x%d under a backlog), pair margin %.2f\n",
                     __func__, round_swaps, round_boost, pair_margin);
         }
+        const char * trace_env = getenv("LLAMA_MOE_CACHE_TRACE");
+        const bool trace_requested = trace_env != nullptr && trace_env[0] != '\0';
+        if (moe_prefetch != 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
+                n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
+                model.layers.size() <= GGML_MOE_OG_PF_MAX_LAYERS &&
+                llama_moe_og::mode(model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) == 1) {
+            const char * kv = getenv("LLAMA_MOE_PREFETCH_K");
+            const char * bv = getenv("LLAMA_MOE_PREFETCH_BUDGET");
+            og_pf_k = (kv && kv[0]) ? std::clamp(atoi(kv), 1, GGML_MOE_OG_PF_MAX_K) : 8;
+            og_pf_budget = (bv && bv[0]) ? std::clamp(atoi(bv), 1, og_pf_k) : std::min<int32_t>(2, og_pf_k);
+            n_pf = GGML_MOE_OG_PF_SETS * og_pf_budget;
+        }
         auto alloc_size = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             size_t res = 0;
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
-                res += GGML_PAD(g.slot_bytes[ip]*(n_slots + n_zero + n_stage + 1), alignment); // [INKTSPLIT] per card under the split
+                res += GGML_PAD(g.slot_bytes[ip]*(n_slots + n_zero + n_stage + n_pf + 1), alignment); // [INKTSPLIT] per card under the split
             }
             return res;
         };
@@ -1105,7 +1121,7 @@ struct llama_moe_cache::impl {
             }
             ggml_context * ctx = devices[g.id].ctx.get();
             for (const ggml_tensor * t : g.ref) {
-                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + n_stage + 1);
+                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + n_stage + n_pf + 1);
                 GGML_ASSERT(bank->nb[2] == t->nb[1] * t->ne[1]);
                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                 g.banks.push_back(bank);
@@ -1116,7 +1132,7 @@ struct llama_moe_cache::impl {
                 l.experts = llama_moe_cache_layer_experts(model.layers[il]);
                 for (size_t ip = 0; ip < l.experts.size() && canon[il] == il; ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
-                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero + n_stage, bank->nb[1], bank->nb[2], 0);
+                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero + n_stage + n_pf, bank->nb[1], bank->nb[2], 0);
                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
                 }
@@ -1346,7 +1362,54 @@ struct llama_moe_cache::impl {
             [this](const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
                    std::vector<std::pair<int32_t, int32_t>> & upd) { return og_serve(rec, copies, upd); },
             [this](int32_t * table) { og_snapshot(table); },
-            want_og));
+            want_og, og_pf_k, og_pf_budget));
+        if (og && og->prefetch_active()) {
+            og_pf_refresh(true);
+            LLAMA_LOG_WARN("%s: [ONEGRAPH-PF] async layer-ahead expert prefetch on: k=%d budget=%d sets=%d (%d bank tail slots/group)\n",
+                    __func__, og_pf_k, og_pf_budget, GGML_MOE_OG_PF_SETS, n_pf);
+        }
+    }
+
+    void og_pf_refresh(bool enable) {
+        if (!og || !og->prefetch_active()) {
+            return;
+        }
+        std::vector<ggml_moe_og_pf_layer> pf_layers(layers.size());
+        memset(pf_layers.data(), 0, pf_layers.size() * sizeof(ggml_moe_og_pf_layer));
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const layer & l = layers[il];
+            if (l.ig < 0 || is_suspended) {
+                continue;
+            }
+            const group & g = groups[l.ig];
+            if (g.n_slots <= 0 || g.banks.size() != l.experts.size() || l.experts.size() > GGML_MOE_OG_PF_MAX_T) {
+                continue;
+            }
+            ggml_moe_og_pf_layer & pl = pf_layers[il];
+            pl.n_tensors = (int32_t) l.experts.size();
+            pl.pf_base   = g.n_slots + n_zero + n_stage;
+            pl.k_pf      = og_pf_k;
+            pl.n_expert  = og_n_expert;
+            bool ok = true;
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                const ggml_tensor * b = g.banks[ip];
+                if (!w || !w->data || !b || !b->data) {
+                    ok = false;
+                    break;
+                }
+                pl.host_base[ip]   = (uint64_t) (uintptr_t) w->data;
+                pl.host_stride[ip] = (uint64_t) w->nb[2];
+                pl.bank_base[ip]   = (uint64_t) (uintptr_t) b->data;
+                pl.bank_stride[ip] = (uint64_t) b->nb[2];
+                pl.copy_bytes[ip]  = (uint64_t) b->nb[2];
+            }
+            if (!ok) {
+                pl.n_tensors = 0;
+            }
+        }
+        og->pf_set_layers(pf_layers, enable && !is_suspended);
+        og_pf_paused = !(enable && !is_suspended);
     }
 
     // fork (ONEGRAPH): the worker's half of copy(): same plan, the GPU does the copies (no CPU part)
@@ -1363,10 +1426,21 @@ struct llama_moe_cache::impl {
         if (g.n_slots == 0) {
             return 0;
         }
-        og_ids.assign(rec.ids, rec.ids + rec.n_ids);
+        og_ids.clear();
+        og_ids.reserve(rec.n_ids);
+        for (int32_t i = 0; i < rec.n_ids; ++i) {
+            if (rec.ids[i] >= 0 && rec.ids[i] < og_n_expert) {
+                og_ids.push_back(rec.ids[i]);
+            }
+        }
+        if (og_ids.empty()) {
+            return 0;
+        }
         size_t n_hit = 0;
         auto no_cpu = [](size_t) { return (size_t) 0; };
-        if (!g.lru.plan(ci, og_ids.data(), og_ids.size(), rec.n_ids / rec.n_used, rec.n_used, n_zero, no_cpu, og_fills, og_cpu, n_hit, ci == il, 0, &upd)) {
+        const int64_t plan_tok = og_ids.size() == (size_t) rec.n_ids ? (rec.n_ids / rec.n_used) : 1;
+        const int32_t plan_used = og_ids.size() == (size_t) rec.n_ids ? rec.n_used : (int32_t) og_ids.size();
+        if (!g.lru.plan(ci, og_ids.data(), og_ids.size(), plan_tok, plan_used, n_zero, no_cpu, og_fills, og_cpu, n_hit, ci == il, 0, &upd)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         size_t bytes = 0;
@@ -1417,6 +1491,15 @@ struct llama_moe_cache::impl {
         return g.n_slots > 0 ? og->slots(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used) : nullptr;
     }
 
+    ggml_tensor * og_prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_il) const {
+        if (!og || og->active_mode() != 1 || !og->prefetch_active() || is_suspended ||
+                tgt_il < 0 || tgt_il >= (int32_t) layers.size() || layers[tgt_il].ig < 0) {
+            return nullptr;
+        }
+        const group & g = groups[layers[tgt_il].ig];
+        return g.n_slots > 0 ? og->prefetch(ctx, pred_ids, canon[tgt_il], tgt_il, g.n_slots) : nullptr;
+    }
+
     // fork (ONEGRAPH): the regular paths change the maps or the banks only with the worker idle and its uploads done
     std::unique_lock<std::mutex> og_hold(bool changes) {
         if (!og || og->active_mode() != 1) {
@@ -1424,6 +1507,8 @@ struct llama_moe_cache::impl {
         }
         og->quiesce();
         if (changes) {
+            og->pf_pause();
+            og_pf_paused = true;
             og->mark_dirty();
         }
         return std::unique_lock<std::mutex>(og->mu);
@@ -2826,7 +2911,7 @@ struct llama_moe_cache::impl {
         const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
         size_t res = 0;
         for (size_t ip = 0; ip < g.ref.size(); ++ip) {
-            res += GGML_PAD(g.slot_bytes[ip]*(n + n_zero + n_stage + 1), alignment); // [INKTSPLIT] per card under the split
+            res += GGML_PAD(g.slot_bytes[ip]*(n + n_zero + n_stage + n_pf + 1), alignment); // [INKTSPLIT] per card under the split
         }
         return res;
     }
@@ -2973,7 +3058,7 @@ struct llama_moe_cache::impl {
                 }
                 g.banks.clear();
                 for (const ggml_tensor * t : g.ref) {
-                    ggml_tensor * bank = ggml_new_tensor_3d(ctx.get(), t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + n_stage + 1);
+                    ggml_tensor * bank = ggml_new_tensor_3d(ctx.get(), t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + n_stage + n_pf + 1);
                     GGML_ASSERT(bank->nb[2] == t->nb[1] * t->ne[1]);
                     ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                     g.banks.push_back(bank);
@@ -2982,7 +3067,7 @@ struct llama_moe_cache::impl {
                     const layer & l = layers[il];
                     for (size_t ip = 0; ip < l.experts.size() && canon[il] == il; ++ip) {
                         ggml_tensor * bank   = g.banks[ip];
-                        ggml_tensor * cached = ggml_view_3d(ctx.get(), bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero + n_stage, bank->nb[1], bank->nb[2], 0);
+                        ggml_tensor * cached = ggml_view_3d(ctx.get(), bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero + n_stage + n_pf, bank->nb[1], bank->nb[2], 0);
                         ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
                         bindings[l.experts[ip]].cached = cached;
                     }
@@ -3205,6 +3290,9 @@ struct llama_moe_cache::impl {
         }
         is_suspended = false;
         is_partial   = false;
+        if (og && og->prefetch_active()) {
+            og_pf_refresh(true);
+        }
         return true;
     }
 
@@ -3572,8 +3660,8 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, ploan)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan, int32_t moe_prefetch) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, ploan, moe_prefetch)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
@@ -3697,8 +3785,23 @@ ggml_tensor * llama_moe_cache::og_slots(ggml_context * ctx, ggml_tensor * ids, i
     return pimpl->og_slots(ctx, ids, il, n_tokens, n_expert_used);
 }
 
+ggml_tensor * llama_moe_cache::og_prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_il) const {
+    return pimpl->og_prefetch(ctx, pred_ids, tgt_il);
+}
+
+bool llama_moe_cache::og_prefetch_active() const {
+    return pimpl->og && pimpl->og->prefetch_active();
+}
+
+int32_t llama_moe_cache::og_prefetch_k() const {
+    return pimpl->og ? pimpl->og->prefetch_k() : 0;
+}
+
 void llama_moe_cache::og_prepare() {
     if (pimpl->og) {
+        if (!pimpl->is_suspended && pimpl->og->prefetch_active() && pimpl->og_pf_paused) {
+            pimpl->og_pf_refresh(true);
+        }
         pimpl->og->prepare();
     }
 }
