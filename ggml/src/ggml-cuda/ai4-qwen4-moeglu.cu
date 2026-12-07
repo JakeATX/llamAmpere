@@ -38,11 +38,23 @@ using rq4::cp_async_wait;
 using rq4::mma_s8;
 using rq4::magic_i2f;
 
-static constexpr int MAX_ROUTES   = 64;
-static constexpr int MAX_HB       = 8;     // supports M <= 2048 for fused H256 epilogue
-static constexpr int CNT_SLOTS    = 16;
-static constexpr int CNT_STRIDE   = MAX_ROUTES * MAX_HB;
+static constexpr int MAX_ROUTES      = 64;
+static constexpr int MAX_ROUTES_WIDE = 256;
+static constexpr int MAX_HB          = 8;     // supports M <= 2048 for fused H256 epilogue
+static constexpr int CNT_SLOTS       = 16;
+static constexpr int CNT_STRIDE      = MAX_ROUTES * MAX_HB;
 static __device__ unsigned int moeglu_arrive[CNT_SLOTS * CNT_STRIDE];
+
+static bool q4_mu_wide_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("GGML_CUDA_Q4_MU_WIDE");
+        if (e == nullptr || e[0] == '\0') {
+            return true;
+        }
+        return std::atoi(e) != 0;
+    }();
+    return on;
+}
 
 static int moeglu_cnt_slot(const ggml_backend_cuda_context & ctx) {
     static std::mutex mu;
@@ -202,7 +214,7 @@ static __device__ __forceinline__ void mma_s8_acc(
 // Grid = (M / 16 slabs, n_used * n_tok).
 // When FUSE_AIPREP is true, the 16th slab CTA arriving for (own, hb = slab >> 4) rotates & quantizes
 // the 256-col H256 block of Y_glu directly into (ai_q, ai_s) for downstream down_exps.
-template <int LAY, int XSH, bool FUSE_AIPREP, int KT = 0>
+template <int LAY, int XSH, bool FUSE_AIPREP, int KT = 0, int MAX_WORDS = 2>
 static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
         const uint8_t * __restrict__ W_gate,
         const uint8_t * __restrict__ W_up,
@@ -270,30 +282,25 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
         return;
     }
 
-    int id0 = -1;
-    int id1 = -1;
-    if (lane < routes) {
-        id0 = read_id(lane);
-    }
-    if (routes > 32 && (32 + lane) < routes) {
-        id1 = read_id(32 + lane);
+    uint32_t m[MAX_WORDS];
+#pragma unroll
+    for (int w = 0; w < MAX_WORDS; ++w) {
+        const int r = w * 32 + lane;
+        const int id_w = (r < routes) ? read_id(r) : -1;
+        m[w] = __ballot_sync(0xffffffffu, (r < routes) && (id_w == e));
     }
 
-    const uint32_t m0 = __ballot_sync(0xffffffffu, (lane < routes) && (id0 == e));
-    const uint32_t m1 = (routes > 32) ? __ballot_sync(0xffffffffu, ((32 + lane) < routes) && (id1 == e)) : 0u;
-
+    const int own_w         = own >> 5;
     const uint32_t own_mask = (1u << (own & 31)) - 1u;
-    const uint32_t prior0   = (own < 32) ? (m0 & own_mask) : m0;
-    const uint32_t prior1   = (own < 32) ? 0u : (m1 & own_mask);
-    const int before        = __popc(prior0) + __popc(prior1);
+    int before = 0;
+#pragma unroll
+    for (int w = 0; w < MAX_WORDS; ++w) {
+        const uint32_t prior_w = (w < own_w) ? m[w] : ((w == own_w) ? (m[w] & own_mask) : 0u);
+        before += __popc(prior_w);
+    }
     if ((before & 7) != 0) {
         return;
     }
-
-    const uint32_t f0 = m0 & ~prior0;
-    const uint32_t f1 = m1 & ~prior1;
-    const int n0 = __popc(f0);
-    const int N  = min(8, n0 + __popc(f1));
 
     constexpr int CHB = ai4k::ch_bytes<LAY>();
     constexpr int UB  = ai4k::u_bytes<LAY>();
@@ -307,23 +314,26 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
     uint8_t * ring = smem + warp * 2 * ST;
     int * wcols = (int *) ring;
     const uint32_t lower = (1u << lane) - 1u;
-    if (f0 & (1u << lane)) {
-        const int idx = __popc(f0 & lower);
-        if (idx < 8) {
-            wcols[idx] = lane;
-            if (warp == 0) {
-                s_wcols[idx] = lane;
+    int N = 0;
+#pragma unroll
+    for (int w = 0; w < MAX_WORDS; ++w) {
+        const uint32_t fw = (w < own_w) ? 0u : ((w == own_w) ? (m[w] & ~own_mask) : m[w]);
+        if (N < 8 && fw != 0u) {
+            if (fw & (1u << lane)) {
+                const int idx = N + __popc(fw & lower);
+                if (idx < 8) {
+                    const int col = w * 32 + lane;
+                    wcols[idx] = col;
+                    if (warp == 0) {
+                        s_wcols[idx] = col;
+                    }
+                }
             }
+            N += __popc(fw);
         }
     }
-    if (f1 & (1u << lane)) {
-        const int idx = n0 + __popc(f1 & lower);
-        if (idx < 8) {
-            wcols[idx] = 32 + lane;
-            if (warp == 0) {
-                s_wcols[idx] = 32 + lane;
-            }
-        }
+    if (N > 8) {
+        N = 8;
     }
     __syncwarp();
 
@@ -586,7 +596,7 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
 // - Pre-shuffles B fragments ONCE per K-chunk for both gate & up (halves SHFL.XOR + eliminates 12 SELs)
 // - Single p[4] accumulator via mma_s8_magic + mma_s8_acc (-4 regs, -24 insns/iter, 0-ULP exact)
 // - Optional L2::evict_first on expert weights (mode=2) to keep shared Xq hot in L2
-template <int LAY, int FAST_MODE, bool L2_EF>
+template <int LAY, int FAST_MODE, bool L2_EF, int MAX_WORDS = 2>
 static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
         const uint8_t * __restrict__ W_gate,
         const uint8_t * __restrict__ W_up,
@@ -624,30 +634,25 @@ static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
         return;
     }
 
-    int id0 = -1;
-    int id1 = -1;
-    if (lane < routes) {
-        id0 = read_id(lane);
-    }
-    if (routes > 32 && (32 + lane) < routes) {
-        id1 = read_id(32 + lane);
+    uint32_t m[MAX_WORDS];
+#pragma unroll
+    for (int w = 0; w < MAX_WORDS; ++w) {
+        const int r = w * 32 + lane;
+        const int id_w = (r < routes) ? read_id(r) : -1;
+        m[w] = __ballot_sync(0xffffffffu, (r < routes) && (id_w == e));
     }
 
-    const uint32_t m0 = __ballot_sync(0xffffffffu, (lane < routes) && (id0 == e));
-    const uint32_t m1 = (routes > 32) ? __ballot_sync(0xffffffffu, ((32 + lane) < routes) && (id1 == e)) : 0u;
-
+    const int own_w         = own >> 5;
     const uint32_t own_mask = (1u << (own & 31)) - 1u;
-    const uint32_t prior0   = (own < 32) ? (m0 & own_mask) : m0;
-    const uint32_t prior1   = (own < 32) ? 0u : (m1 & own_mask);
-    const int before        = __popc(prior0) + __popc(prior1);
+    int before = 0;
+#pragma unroll
+    for (int w = 0; w < MAX_WORDS; ++w) {
+        const uint32_t prior_w = (w < own_w) ? m[w] : ((w == own_w) ? (m[w] & own_mask) : 0u);
+        before += __popc(prior_w);
+    }
     if ((before & 7) != 0) {
         return;
     }
-
-    const uint32_t f0 = m0 & ~prior0;
-    const uint32_t f1 = m1 & ~prior1;
-    const int n0 = __popc(f0);
-    const int N  = min(8, n0 + __popc(f1));
 
     constexpr int CHB = ai4k::ch_bytes<LAY>();
     constexpr int UB  = ai4k::u_bytes<LAY>();
@@ -660,17 +665,22 @@ static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
     uint8_t * ring = smem + warp * 2 * ST;
     int * wcols = (int *) ring;
     const uint32_t lower = (1u << lane) - 1u;
-    if (f0 & (1u << lane)) {
-        const int idx = __popc(f0 & lower);
-        if (idx < 8) {
-            wcols[idx] = lane;
+    int N = 0;
+#pragma unroll
+    for (int w = 0; w < MAX_WORDS; ++w) {
+        const uint32_t fw = (w < own_w) ? 0u : ((w == own_w) ? (m[w] & ~own_mask) : m[w]);
+        if (N < 8 && fw != 0u) {
+            if (fw & (1u << lane)) {
+                const int idx = N + __popc(fw & lower);
+                if (idx < 8) {
+                    wcols[idx] = w * 32 + lane;
+                }
+            }
+            N += __popc(fw);
         }
     }
-    if (f1 & (1u << lane)) {
-        const int idx = n0 + __popc(f1 & lower);
-        if (idx < 8) {
-            wcols[idx] = 32 + lane;
-        }
+    if (N > 8) {
+        N = 8;
     }
     __syncwarp();
 
@@ -923,45 +933,64 @@ static void launch_moeglu(
         int n_used, int n_tok, int n_expert, int ne11,
         cudaStream_t stream) {
     constexpr int smem = moeglu_smem_bytes<LAY, 4>();
-    const dim3 grid(M / 16, n_used * n_tok);
-    if constexpr (XSH == 1 && !FUSE_AIPREP) {
-        const int fast_m = q4f_moeglu_fast_env();
-        const bool pow2_used = (n_used > 0) && ((n_used & (n_used - 1)) == 0);
-        if (fast_m != 0 && K == 2048 && pow2_used &&
-                ids_nb0 == (int64_t) sizeof(int32_t) &&
-                ids_nb1 >= 0 && (ids_nb1 % (int64_t) sizeof(int32_t)) == 0 &&
-                (ids_nb1 / (int64_t) sizeof(int32_t)) <= INT32_MAX) {
-            const int ids_s1 = (int) (ids_nb1 / (int64_t) sizeof(int32_t));
-            const int fmode = (ne11 == n_used) ? 1 : ((ne11 == 1) ? 2 : 0);
-            if (fmode != 0) {
-                static std::atomic<int> logged{-1};
-                if (ggml_log_once(logged)) {
-                    GGML_LOG_WARN("[Q4F-MOEGLU-FAST] engaged (mode=%d fast=%d M=%d K=%d n_used=%d n_tok=%d ids_s1=%d)\n",
-                                  fast_m, fmode, M, K, n_used, n_tok, ids_s1);
+    const int routes = n_used * n_tok;
+    const dim3 grid(M / 16, routes);
+    auto dispatch_words = [&](auto mw_tag) {
+        constexpr int MW = decltype(mw_tag)::value;
+        if constexpr (XSH == 1 && !FUSE_AIPREP) {
+            const int fast_m = q4f_moeglu_fast_env();
+            const bool pow2_used = (n_used > 0) && ((n_used & (n_used - 1)) == 0);
+            if (fast_m != 0 && K == 2048 && pow2_used &&
+                    ids_nb0 == (int64_t) sizeof(int32_t) &&
+                    ids_nb1 >= 0 && (ids_nb1 % (int64_t) sizeof(int32_t)) == 0 &&
+                    (ids_nb1 / (int64_t) sizeof(int32_t)) <= INT32_MAX) {
+                const int ids_s1 = (int) (ids_nb1 / (int64_t) sizeof(int32_t));
+                const int fmode = (ne11 == n_used) ? 1 : ((ne11 == 1) ? 2 : 0);
+                if (fmode != 0) {
+                    if constexpr (MW > 2) {
+                        static std::atomic<int> logged_wide{-1};
+                        if (ggml_log_once(logged_wide)) {
+                            GGML_LOG_WARN("[Q4_MU_WIDE] MOEGLU_FAST engaged (mw=%d mode=%d fast=%d M=%d K=%d n_used=%d n_tok=%d routes=%d)\n",
+                                          MW, fast_m, fmode, M, K, n_used, n_tok, routes);
+                        }
+                    } else {
+                        static std::atomic<int> logged{-1};
+                        if (ggml_log_once(logged)) {
+                            GGML_LOG_WARN("[Q4F-MOEGLU-FAST] engaged (mode=%d fast=%d M=%d K=%d n_used=%d n_tok=%d ids_s1=%d)\n",
+                                          fast_m, fmode, M, K, n_used, n_tok, ids_s1);
+                        }
+                    }
+                    const int32_t * ids32 = (const int32_t *) ids_ptr;
+                    if (fast_m == 2) {
+                        if (fmode == 2) k_q4f_ai4_moeglu_fast<LAY, 2, true,  MW><<<grid, 128, smem, stream>>>(W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
+                        else            k_q4f_ai4_moeglu_fast<LAY, 1, true,  MW><<<grid, 128, smem, stream>>>(W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
+                    } else {
+                        if (fmode == 2) k_q4f_ai4_moeglu_fast<LAY, 2, false, MW><<<grid, 128, smem, stream>>>(W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
+                        else            k_q4f_ai4_moeglu_fast<LAY, 1, false, MW><<<grid, 128, smem, stream>>>(W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
+                    }
+                    CUDA_CHECK(cudaGetLastError());
+                    return;
                 }
-                const int32_t * ids32 = (const int32_t *) ids_ptr;
-                if (fast_m == 2) {
-                    if (fmode == 2) k_q4f_ai4_moeglu_fast<LAY, 2, true><<<grid, 128, smem, stream>>>(W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
-                    else            k_q4f_ai4_moeglu_fast<LAY, 1, true><<<grid, 128, smem, stream>>>(W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
-                } else {
-                    if (fmode == 2) k_q4f_ai4_moeglu_fast<LAY, 2, false><<<grid, 128, smem, stream>>>(W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
-                    else            k_q4f_ai4_moeglu_fast<LAY, 1, false><<<grid, 128, smem, stream>>>(W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
-                }
-                CUDA_CHECK(cudaGetLastError());
-                return;
             }
         }
-    }
-    if (K == 2048) {
-        k_q4_ai4_moeglu<LAY, XSH, FUSE_AIPREP, 2048><<<grid, 128, smem, stream>>>(
-            W_gate, W_up, Xq, Xs, Y_glu, ai_q, ai_s, cnt_off, M, K, nb02,
-            ids_ptr, ids_nb0, ids_nb1, n_used, n_expert, ne11);
+        if (K == 2048) {
+            k_q4_ai4_moeglu<LAY, XSH, FUSE_AIPREP, 2048, MW><<<grid, 128, smem, stream>>>(
+                W_gate, W_up, Xq, Xs, Y_glu, ai_q, ai_s, cnt_off, M, K, nb02,
+                ids_ptr, ids_nb0, ids_nb1, n_used, n_expert, ne11);
+        } else {
+            k_q4_ai4_moeglu<LAY, XSH, FUSE_AIPREP, 0, MW><<<grid, 128, smem, stream>>>(
+                W_gate, W_up, Xq, Xs, Y_glu, ai_q, ai_s, cnt_off, M, K, nb02,
+                ids_ptr, ids_nb0, ids_nb1, n_used, n_expert, ne11);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    };
+    if (routes <= 64) {
+        dispatch_words(std::integral_constant<int, 2>{});
+    } else if (routes <= 128) {
+        dispatch_words(std::integral_constant<int, 4>{});
     } else {
-        k_q4_ai4_moeglu<LAY, XSH, FUSE_AIPREP, 0><<<grid, 128, smem, stream>>>(
-            W_gate, W_up, Xq, Xs, Y_glu, ai_q, ai_s, cnt_off, M, K, nb02,
-            ids_ptr, ids_nb0, ids_nb1, n_used, n_expert, ne11);
+        dispatch_words(std::integral_constant<int, 8>{});
     }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 static bool ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
@@ -1139,9 +1168,11 @@ int ggml_cuda_try_fuse_q4_ai4_moeglu(
     const int64_t n_used   = ids->ne[0];
     const int64_t n_tok    = ids->ne[1];
     const int64_t ne11     = x->ne[1];
+    const int64_t max_tok    = ai4_q4_moeglu::q4_mu_wide_enabled() ? 32 : 8;
+    const int64_t max_routes = ai4_q4_moeglu::q4_mu_wide_enabled() ? ai4_q4_moeglu::MAX_ROUTES_WIDE : ai4_q4_moeglu::MAX_ROUTES;
     if (K <= 0 || (K & 127) != 0 || M <= 0 || (M & 15) != 0 || n_expert <= 0 ||
-            n_tok < 1 || n_tok > 8 || n_used < 1 || n_used > 32 ||
-            n_used * n_tok > ai4_q4_moeglu::MAX_ROUTES ||
+            n_tok < 1 || n_tok > max_tok || n_used < 1 || n_used > 32 ||
+            n_used * n_tok > max_routes ||
             x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[0] != K || x->ne[2] != n_tok ||
             (ne11 != 1 && ne11 != n_used) || ids->type != GGML_TYPE_I32 ||
             glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
