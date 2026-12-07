@@ -1,0 +1,121 @@
+#pragma once
+
+#include "server-context.h"
+
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+struct server_replica_plan {
+    bool ok          = true;
+    bool use_replica = false;
+    bool explicit_replica = false;
+    std::string error_msg;
+    std::string reason;
+
+    common_params global_params;
+    std::vector<ggml_backend_dev_t> devices;
+    std::vector<common_params> replica_params;
+    std::vector<int> slot_offsets;
+    int total_slots = 0;
+
+    // Inspect params and available GPU devices; decides whether multi-replica mode activates
+    // and prepares per-replica params (including per-replica speculative defaults when active).
+    static server_replica_plan build(const common_params & base_params);
+};
+
+// Pure state snapshot + helper used for replica selection (exposed for clean unit testing as well).
+struct server_replica_slot_snapshot {
+    bool         busy        = false;
+    int64_t      t_last_used = -1;
+    llama_tokens tokens;
+    int32_t      n_ctx       = 0;
+};
+
+struct server_replica_route_view {
+    int cap               = 1;
+    int http_in_flight    = 0;
+    int32_t max_slot_n_ctx = 0;
+    std::vector<server_replica_slot_snapshot> slots;
+    std::deque<llama_tokens>                  ram_prompts;
+};
+
+int server_replica_select_best(
+        const std::vector<server_replica_route_view> & views,
+        const llama_tokens & prompt_tokens,
+        size_t rr_cursor,
+        int required_slots = 1);
+
+struct server_replica_pool : server_replica_router {
+    explicit server_replica_pool(server_replica_plan plan);
+    ~server_replica_pool() override;
+
+    const common_params & global_params() const { return plan_.global_params; }
+    server_context & primary() { return *replicas_.at(0); }
+
+    bool load_all();
+    void start_loops();
+    void terminate();
+    std::vector<int32_t> all_slot_contexts() const;
+
+    // server_replica_router
+    int size() const override { return (int) replicas_.size(); }
+    int total_slots() const override { return plan_.total_slots; }
+
+    std::unique_ptr<server_replica_lease> acquire_for_prompt(
+            const llama_tokens & prompt_tokens,
+            int global_id_slot,
+            int required_slots,
+            const std::string & cmpl_id,
+            int & out_replica_id,
+            int & out_local_id_slot) override;
+
+    std::unique_ptr<server_replica_lease> acquire_least_loaded(int & out_replica_id) override;
+
+    bool resolve_global_slot(int global_id_slot, int & out_replica_id, int & out_local_id_slot) const override;
+
+    int lookup_cmpl_replica(const std::string & cmpl_id) const override;
+    void forget_cmpl(const std::string & cmpl_id) override;
+
+    server_context & replica(int replica_id) override;
+
+    json collect_slots(const std::function<bool()> & should_stop, int & out_n_idle) override;
+    server_task_result_metrics collect_metrics(const std::function<bool()> & should_stop, bool & out_ok) override;
+    json set_lora_all(const std::map<int, float> & lora, const std::function<bool()> & should_stop, json & out_error) override;
+    void post_warm_task(int global_id_slot, server_task && task) override;
+
+private:
+    struct lease_impl;
+    friend struct lease_impl;
+
+    void on_slot_state(
+            int replica_id,
+            int local_id_slot,
+            bool is_processing,
+            const llama_tokens * prompt_tokens,
+            int64_t t_last_used);
+    void on_ram_cache_saved(int replica_id, const llama_tokens & tokens);
+    void release_flight(int replica_id, int slots_held);
+
+    server_replica_plan plan_;
+    std::vector<std::unique_ptr<server_context>> replicas_;
+
+    mutable std::mutex router_mtx_;
+    std::vector<server_replica_route_view> views_;
+    std::unordered_map<std::string, int> cmpl_to_replica_;
+    size_t rr_cursor_ = 0;
+
+    std::mutex lora_mtx_;
+    std::map<int, float> active_lora_;
+
+    std::atomic<bool> terminated_{false};
+};
+
+// Detect unique GPU devices honoring params.devices when specified.
+std::vector<ggml_backend_dev_t> server_replica_detect_gpu_devices(const common_params & params);

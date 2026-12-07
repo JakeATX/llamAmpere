@@ -1,0 +1,1081 @@
+#include "server-replica.h"
+
+#include "arch-defaults.h"
+#include "spec-defaults.h"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <utility>
+
+namespace {
+
+constexpr size_t k_prefix_hit_min_tokens        = 32;
+constexpr float  k_prefix_hit_min_sim           = 0.10f;
+constexpr float  k_prefix_hit_min_keep          = 0.50f;
+constexpr size_t k_prefix_hit_max_evict_tokens  = 64;
+constexpr size_t k_strong_hit_over_idle_tokens  = 256;
+constexpr size_t k_max_ram_prompt_history       = 32;
+
+bool replica_auto_env_enabled() {
+    const std::string v = common_get_env("LLAMA_REPLICA_AUTO");
+    if (v.empty()) {
+        return true;
+    }
+    std::string lower = v;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+        return (char) std::tolower(c);
+    });
+    return !(lower == "0" || lower == "off" || lower == "false" || lower == "no");
+}
+
+bool has_explicit_tensor_split(const common_params & params) {
+    for (size_t i = 0; i < llama_max_devices(); ++i) {
+        if (params.tensor_split[i] != 0.0f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool has_explicit_tbo(const common_params & params) {
+    return !params.tensor_buft_overrides.empty() && params.tensor_buft_overrides[0].pattern != nullptr;
+}
+
+size_t common_prefix_len(const llama_tokens & a, const llama_tokens & b) {
+    const size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    while (i < n && a[i] == b[i]) {
+        ++i;
+    }
+    return i;
+}
+
+std::vector<int32_t> slice_slot_ctx(const std::vector<int32_t> & all, int slot_offset, int n_parallel_r) {
+    if (all.empty() || slot_offset < 0 || n_parallel_r <= 0 ||
+            (size_t) slot_offset + (size_t) n_parallel_r > all.size()) {
+        return {};
+    }
+    return std::vector<int32_t>(
+        all.begin() + slot_offset,
+        all.begin() + slot_offset + n_parallel_r);
+}
+
+common_params make_replica_params(
+        const common_params & base,
+        ggml_backend_dev_t dev,
+        int replica_idx,
+        int slot_offset,
+        int n_replicas,
+        int n_parallel_r,
+        int total_parallel) {
+    common_params rp = base;
+    rp.devices     = { dev, nullptr };
+    rp.split_mode  = LLAMA_SPLIT_MODE_NONE;
+    rp.main_gpu    = 0;
+    rp.replicas    = 1;
+    rp.n_parallel  = n_parallel_r;
+    std::fill(std::begin(rp.tensor_split), std::end(rp.tensor_split), 0.0f);
+
+    if (rp.sleep_idle_seconds >= 0) {
+        rp.sleep_idle_seconds = -1;
+    }
+
+    if (!base.slot_ctx.empty()) {
+        rp.slot_ctx = slice_slot_ctx(base.slot_ctx, slot_offset, n_parallel_r);
+    }
+
+    if (base.n_ctx > 0) {
+        if (!rp.slot_ctx.empty()) {
+            int64_t sum_r = 0;
+            int32_t n_shared_r = 0;
+            for (const int32_t c : rp.slot_ctx) {
+                sum_r += c;
+                n_shared_r += (c == 0);
+            }
+            if (n_shared_r == 0) {
+                rp.n_ctx = (int32_t) std::min<int64_t>(sum_r, std::numeric_limits<int32_t>::max());
+            } else {
+                int64_t total_reserved = 0;
+                int32_t total_shared   = 0;
+                for (const int32_t c : base.slot_ctx) {
+                    total_reserved += c;
+                    total_shared   += (c == 0);
+                }
+                const int64_t shared_pool = std::max<int64_t>(0, (int64_t) base.n_ctx - total_reserved);
+                const int64_t share_r = total_shared > 0
+                    ? (shared_pool * n_shared_r + total_shared - 1) / total_shared
+                    : 0;
+                rp.n_ctx = (int32_t) std::min<int64_t>(sum_r + share_r, std::numeric_limits<int32_t>::max());
+            }
+        } else {
+            const int64_t scaled = ((int64_t) base.n_ctx * n_parallel_r + total_parallel - 1) / total_parallel;
+            rp.n_ctx = (int32_t) std::min<int64_t>(scaled, std::numeric_limits<int32_t>::max());
+        }
+        if ((uint32_t) rp.fit_params_min_ctx != UINT32_MAX && rp.fit_params_min_ctx > rp.n_ctx) {
+            rp.fit_params_min_ctx = rp.n_ctx;
+        }
+    }
+
+    if (base.fit_params_target_explicit && (size_t) replica_idx < base.fit_params_target.size()) {
+        rp.fit_params_target[0] = base.fit_params_target[replica_idx];
+    }
+    if ((size_t) replica_idx < base.fit_params_mmproj.size()) {
+        rp.fit_params_mmproj[0] = base.fit_params_mmproj[replica_idx];
+    }
+
+    if (!rp.mmproj.path.empty() && rp.mmproj_use_gpu &&
+            (rp.mmproj_device == nullptr || (!base.devices.empty() && rp.mmproj_device == base.devices.front()))) {
+        rp.mmproj_device = dev;
+    }
+
+    if (rp.cache_ram_mib > 0) {
+        rp.cache_ram_mib = std::max(1, rp.cache_ram_mib / std::max(1, n_replicas));
+    }
+
+    // Single-slot replicas unlock single-user optimizations (such as Qwen4 DFlash 2 and 24dense 1-slot tuning)
+    // unless the user explicitly forced the multi-slot knobs on the CLI.
+    if (n_parallel_r == 1) {
+        if (rp.card_preset == "24dense") {
+            if (!rp.gdn_replay_explicit) {
+                rp.gdn_replay = false;
+            }
+            if (!rp.spec_draft_window_explicit) {
+                rp.speculative.draft.attn_window = 0;
+                rp.draft_window_ladder.clear();
+            }
+            const bool adaptive_mtp = std::find(rp.speculative.types.begin(), rp.speculative.types.end(),
+                    COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != rp.speculative.types.end();
+            if (adaptive_mtp && !rp.speculative.has_dft() && !rp.spec_draft_depth_explicit) {
+                rp.speculative.draft.n_min_adaptive = 3;
+                rp.speculative.draft.n_max          = 7;
+            }
+            if (!rp.ubatch_size_explicit && !rp.batch_size_explicit) {
+                rp.n_ubatch = std::min(2048, rp.n_batch);
+            }
+        } else if (!rp.spec_draft_window_explicit && !rp.speculative.has_dft() &&
+                rp.sj_kvarn_bits_k > 0 && rp.sj_kvarn_bits_v > 0 &&
+                (rp.card_preset.empty() || string_starts_with(rp.card_preset, "24")) &&
+                rp.n_ctx > 0 && rp.n_ctx <= 262144) {
+            rp.speculative.draft.attn_window = 0;
+            rp.draft_window_ladder.clear();
+        }
+    }
+
+    // Re-apply speculative model defaults in the context of THIS single-GPU replica.
+    if (rp.speculative.has_dft() || !rp.speculative.draft.devices.empty()) {
+        rp.speculative.draft.devices = { dev, nullptr };
+    }
+
+    if (!common_speculative_apply_model_default(rp)) {
+        // Caller checks model compatibility; keep original spec settings if metadata failed.
+        SRV_WRN("replica %d: speculative default check returned false\n", replica_idx);
+    }
+
+    if (rp.speculative.has_dft()) {
+        rp.speculative.draft.devices = { dev, nullptr };
+    }
+
+    return rp;
+}
+
+} // namespace
+
+std::vector<ggml_backend_dev_t> server_replica_detect_gpu_devices(const common_params & params) {
+    ggml_backend_load_all();
+
+    std::vector<ggml_backend_dev_t> gpu_devs;
+    std::vector<ggml_backend_dev_t> rpc_devs;
+
+    auto push_unique = [](std::vector<ggml_backend_dev_t> & list, ggml_backend_dev_t dev) {
+        if (dev == nullptr) {
+            return;
+        }
+        ggml_backend_dev_props props = {};
+        ggml_backend_dev_get_props(dev, &props);
+        const bool dup = std::any_of(list.begin(), list.end(), [&](ggml_backend_dev_t existing) {
+            if (existing == dev) {
+                return true;
+            }
+            ggml_backend_dev_props ex_props = {};
+            ggml_backend_dev_get_props(existing, &ex_props);
+            return props.device_id != nullptr && ex_props.device_id != nullptr &&
+                   std::strcmp(props.device_id, ex_props.device_id) == 0;
+        });
+        if (!dup) {
+            list.push_back(dev);
+        }
+    };
+
+    if (!params.devices.empty()) {
+        for (ggml_backend_dev_t dev : params.devices) {
+            if (dev == nullptr) {
+                break;
+            }
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                push_unique(gpu_devs, dev);
+            }
+        }
+        return gpu_devs;
+    }
+
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        if (reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "RPC") == 0) {
+            push_unique(rpc_devs, dev);
+        } else {
+            push_unique(gpu_devs, dev);
+        }
+    }
+
+    return !gpu_devs.empty() ? gpu_devs : rpc_devs;
+}
+
+server_replica_plan server_replica_plan::build(const common_params & base_params) {
+    server_replica_plan plan;
+    plan.global_params    = base_params;
+    plan.explicit_replica = base_params.split_mode == LLAMA_SPLIT_MODE_REPLICA || base_params.replicas >= 2;
+
+    if (base_params.split_mode == LLAMA_SPLIT_MODE_REPLICA &&
+            (base_params.replicas == 0 || base_params.replicas == 1)) {
+        plan.ok        = false;
+        plan.error_msg = string_format("--split-mode replica cannot be combined with --replicas %d", base_params.replicas);
+        return plan;
+    }
+
+    const bool explicit_off =
+        base_params.replicas == 0 ||
+        base_params.replicas == 1 ||
+        (base_params.split_mode_explicit && base_params.split_mode != LLAMA_SPLIT_MODE_REPLICA);
+
+    if (explicit_off) {
+        plan.reason = "disabled explicitly (--replicas off/1 or explicit --split-mode)";
+        return plan;
+    }
+
+    if (base_params.eval_cache_build) {
+        if (plan.explicit_replica) {
+            plan.ok        = false;
+            plan.error_msg = "--split-mode replica cannot be combined with --eval-cache-build";
+            return plan;
+        }
+        plan.reason = "not applicable with --eval-cache-build";
+        return plan;
+    }
+
+    const std::vector<ggml_backend_dev_t> gpus = server_replica_detect_gpu_devices(base_params);
+    if (gpus.size() < 2) {
+        if (base_params.replicas >= 2) {
+            plan.ok        = false;
+            plan.error_msg = string_format("--replicas %d requested, but only %zu GPU device(s) detected",
+                                           base_params.replicas, gpus.size());
+        } else if (base_params.split_mode == LLAMA_SPLIT_MODE_REPLICA) {
+            SRV_WRN("--split-mode replica requested, but only %zu GPU device(s) available; using single-GPU mode\n",
+                    gpus.size());
+            plan.global_params.split_mode = LLAMA_SPLIT_MODE_LAYER;
+            plan.reason = "fewer than 2 GPUs available";
+        } else {
+            plan.reason = "single GPU";
+        }
+        return plan;
+    }
+
+    int target_replicas = base_params.replicas >= 2
+        ? base_params.replicas
+        : (int) gpus.size();
+
+    if (target_replicas > (int) gpus.size()) {
+        plan.ok        = false;
+        plan.error_msg = string_format("--replicas %d exceeds detected GPU count (%zu)",
+                                       target_replicas, gpus.size());
+        return plan;
+    }
+
+    if (plan.explicit_replica) {
+        if (plan.global_params.n_parallel < target_replicas) {
+            if (!plan.global_params.n_parallel_explicit) {
+                SRV_INF("multi-replica: expanding -np %d -> %d (1 slot per GPU across %d replicas)\n",
+                        plan.global_params.n_parallel, target_replicas, target_replicas);
+                const int prev_np = std::max(1, plan.global_params.n_parallel);
+                if (plan.global_params.kv_unified_per_slot > 0 && !base_params.n_ctx) {
+                    plan.global_params.n_ctx = target_replicas * plan.global_params.kv_unified_per_slot;
+                } else if (plan.global_params.n_ctx > 0 && prev_np == 1 && !base_params.card_preset_ctx_default) {
+                    // Explicit -sm replica without -np keeps user's per-slot ctx per replica
+                    plan.global_params.n_ctx = (int32_t) std::min<int64_t>(
+                        (int64_t) plan.global_params.n_ctx * target_replicas,
+                        std::numeric_limits<int32_t>::max());
+                }
+                plan.global_params.n_parallel = target_replicas;
+            } else {
+                plan.ok        = false;
+                plan.error_msg = string_format("--split-mode replica with %d replicas requires --parallel >= %d (got %d)",
+                                               target_replicas, target_replicas, plan.global_params.n_parallel);
+                return plan;
+            }
+        }
+    } else {
+        // Automatic multi-replica eligibility guards.
+        if (!replica_auto_env_enabled()) {
+            plan.reason = "auto disabled by LLAMA_REPLICA_AUTO=0";
+            return plan;
+        }
+        if (base_params.no_alloc || base_params.fit_params_print || base_params.embedding) {
+            plan.reason = "not applicable to no-alloc / fit-print / embedding mode";
+            return plan;
+        }
+        if (base_params.n_parallel < 2) {
+            plan.reason = "single slot (-np 1)";
+            return plan;
+        }
+        if (has_explicit_tensor_split(base_params) || base_params.main_gpu != 0 ||
+                base_params.n_cpu_moe_set || base_params.n_cpu_moe_auto || has_explicit_tbo(base_params) ||
+                base_params.no_kv_offload || base_params.n_gpu_layers == 0 || !base_params.slot_ctx.empty()) {
+            plan.reason = "custom device/offload/slot-ctx flags explicitly set";
+            return plan;
+        }
+        if (!base_params.mmproj.path.empty() && base_params.mmproj_device != nullptr &&
+                base_params.mmproj_device != gpus.front()) {
+            plan.reason = "explicit -mmdev pins projector to a single device";
+            return plan;
+        }
+        target_replicas = std::min(target_replicas, base_params.n_parallel);
+        if (target_replicas < 2) {
+            plan.reason = "fewer than 2 replicas needed";
+            return plan;
+        }
+    }
+
+    const int total_slots = std::max(target_replicas, plan.global_params.n_parallel);
+    if (!plan.global_params.slot_ctx.empty() && (int) plan.global_params.slot_ctx.size() != total_slots) {
+        plan.ok        = false;
+        plan.error_msg = string_format("--slot-ctx requires %d values (one per total slot), got %zu",
+                                       total_slots, plan.global_params.slot_ctx.size());
+        return plan;
+    }
+    const int base_slots  = total_slots / target_replicas;
+    const int rem_slots   = total_slots % target_replicas;
+
+    std::vector<ggml_backend_dev_t> chosen_devs(gpus.begin(), gpus.begin() + target_replicas);
+    std::vector<common_params> rep_params;
+    std::vector<int> offsets;
+    rep_params.reserve((size_t) target_replicas);
+    offsets.reserve((size_t) target_replicas);
+
+    int offset = 0;
+    for (int r = 0; r < target_replicas; ++r) {
+        const int np_r = base_slots + (r < rem_slots ? 1 : 0);
+        offsets.push_back(offset);
+
+        common_params rp = make_replica_params(
+                plan.global_params, chosen_devs[(size_t) r], r, offset, target_replicas, np_r, total_slots);
+        offset += np_r;
+        if (!plan.explicit_replica) {
+            bool fits = common_fit_probe_single_gpu_replica(rp);
+            if (!fits && rp.speculative.auto_qwen4_dflash2) {
+                common_params rp_mtp = rp;
+                common_speculative_fallback_qwen4_mtp(rp_mtp);
+                if (common_fit_probe_single_gpu_replica(rp_mtp)) {
+                    rp   = std::move(rp_mtp);
+                    fits = true;
+                }
+            }
+            if (!fits) {
+                plan.reason = string_format("replica %d (%s) cannot keep full model+KV in single-GPU VRAM at ctx %d",
+                                            r, ggml_backend_dev_name(chosen_devs[(size_t) r]), rp.n_ctx);
+                if (plan.global_params.split_mode == LLAMA_SPLIT_MODE_REPLICA) {
+                    plan.global_params.split_mode = LLAMA_SPLIT_MODE_LAYER;
+                }
+                SRV_INF("multi-replica auto skipped: %s; using standard multi-GPU split\n", plan.reason.c_str());
+                return plan;
+            }
+        }
+        rep_params.push_back(std::move(rp));
+    }
+
+    plan.use_replica              = true;
+    plan.global_params.split_mode = LLAMA_SPLIT_MODE_REPLICA;
+    plan.global_params.n_parallel = total_slots;
+    if (plan.global_params.sleep_idle_seconds >= 0) {
+        SRV_WRN("%s", "multi-replica: disabling --sleep-idle-seconds in multi-replica mode\n");
+        plan.global_params.sleep_idle_seconds = -1;
+    }
+    plan.devices        = std::move(chosen_devs);
+    plan.replica_params = std::move(rep_params);
+    plan.slot_offsets   = std::move(offsets);
+    plan.total_slots    = total_slots;
+    plan.reason         = plan.explicit_replica ? "explicit" : "auto single-GPU fit verified";
+
+    return plan;
+}
+
+int server_replica_select_best(
+        const std::vector<server_replica_route_view> & views,
+        const llama_tokens & prompt_tokens,
+        size_t rr_cursor,
+        int required_slots) {
+    if (views.empty()) {
+        return 0;
+    }
+
+    const size_t n = views.size();
+    struct rep_score {
+        size_t idx           = 0;
+        bool   fits_cap      = true;
+        bool   fits_ctx      = true;
+        bool   has_free      = false;
+        bool   is_idle_gpu   = false;
+        bool   live_idle     = false;
+        bool   has_empty     = false;
+        int64_t oldest_idle  = std::numeric_limits<int64_t>::max();
+        double load_ratio    = 0.0;
+        size_t best_warm_lcp = 0; // non-evicting continuation / RAM cache hit
+        size_t best_any_lcp  = 0; // fallback tie-breaker when no empty slots remain
+    };
+
+    std::vector<rep_score> scores(n);
+    bool any_fits_cap = false;
+    bool any_fits_ctx = false;
+
+    for (size_t i = 0; i < n; ++i) {
+        const auto & v = views[i];
+        rep_score & s  = scores[i];
+        s.idx         = i;
+        s.fits_cap    = v.cap >= std::max(1, required_slots);
+        s.has_free    = (v.http_in_flight + std::max(1, required_slots)) <= v.cap;
+        s.is_idle_gpu = v.http_in_flight == 0;
+        s.load_ratio  = (double) v.http_in_flight / (double) std::max(1, v.cap);
+
+        int32_t max_slot_ctx = v.max_slot_n_ctx;
+        for (const auto & slot : v.slots) {
+            if (slot.n_ctx > 0) {
+                max_slot_ctx = std::max(max_slot_ctx, slot.n_ctx);
+            }
+        }
+        s.fits_ctx = prompt_tokens.empty() || max_slot_ctx <= 0 || prompt_tokens.size() < (size_t) max_slot_ctx;
+
+        any_fits_cap |= s.fits_cap;
+        any_fits_ctx |= (s.fits_cap && s.fits_ctx);
+
+        for (const auto & slot : v.slots) {
+            const bool slot_fits = prompt_tokens.empty() || slot.n_ctx <= 0 || prompt_tokens.size() < (size_t) slot.n_ctx;
+            if (!slot.busy && slot_fits) {
+                if (slot.tokens.empty()) {
+                    s.has_empty   = true;
+                    s.oldest_idle = std::numeric_limits<int64_t>::min();
+                } else {
+                    s.oldest_idle = std::min(s.oldest_idle, slot.t_last_used);
+                    if (!prompt_tokens.empty()) {
+                        const size_t lcp     = common_prefix_len(prompt_tokens, slot.tokens);
+                        const size_t evicted = slot.tokens.size() > lcp ? slot.tokens.size() - lcp : 0;
+                        const float  f_sim   = (float) lcp / (float) prompt_tokens.size();
+                        const float  f_keep  = (float) lcp / (float) slot.tokens.size();
+                        s.best_any_lcp = std::max(s.best_any_lcp, lcp);
+
+                        const bool is_warm_reuse =
+                            lcp >= k_prefix_hit_min_tokens &&
+                            f_sim >= k_prefix_hit_min_sim &&
+                            (evicted <= k_prefix_hit_max_evict_tokens || f_keep >= k_prefix_hit_min_keep);
+                        if (is_warm_reuse) {
+                            if (lcp > s.best_warm_lcp) {
+                                s.best_warm_lcp = lcp;
+                                s.live_idle     = true;
+                            } else if (lcp == s.best_warm_lcp) {
+                                s.live_idle = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!prompt_tokens.empty() && s.fits_ctx) {
+            for (const auto & ram_toks : v.ram_prompts) {
+                const size_t lcp   = common_prefix_len(prompt_tokens, ram_toks);
+                const float  f_sim = (float) lcp / (float) prompt_tokens.size();
+                s.best_any_lcp = std::max(s.best_any_lcp, lcp);
+                if (lcp >= k_prefix_hit_min_tokens && f_sim >= k_prefix_hit_min_sim && lcp > s.best_warm_lcp) {
+                    s.best_warm_lcp = lcp;
+                    s.live_idle     = false;
+                }
+            }
+        }
+    }
+
+    auto rr_order = [rr_cursor, n](size_t idx) -> size_t {
+        return (idx + n - (rr_cursor % n)) % n;
+    };
+
+    std::vector<size_t> capable;
+    capable.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto & s = scores[i];
+        if (any_fits_cap && !s.fits_cap) {
+            continue;
+        }
+        if (any_fits_ctx && !s.fits_ctx) {
+            continue;
+        }
+        capable.push_back(i);
+    }
+
+    bool any_free     = false;
+    bool any_idle_gpu = false;
+    size_t best_idle_gpu_warm_lcp = 0;
+    for (size_t i : capable) {
+        any_free     |= scores[i].has_free;
+        any_idle_gpu |= scores[i].is_idle_gpu;
+        if (scores[i].is_idle_gpu) {
+            best_idle_gpu_warm_lcp = std::max(best_idle_gpu_warm_lcp, scores[i].best_warm_lcp);
+        }
+    }
+
+    // Filter eligible pool:
+    //  - If any capable replica has free slot capacity, exclude full replicas.
+    //  - If a capable GPU is completely idle, prefer idle GPUs unless a busy multi-slot GPU has a huge
+    //    warm-slot cache hit (> 256 tokens better than every idle GPU) to preserve cold spread.
+    std::vector<size_t> pool;
+    pool.reserve(capable.size());
+    for (size_t i : capable) {
+        const auto & s = scores[i];
+        if (any_free && !s.has_free) {
+            continue;
+        }
+        if (any_free && any_idle_gpu && !s.is_idle_gpu) {
+            const bool strong_hit = s.best_warm_lcp >= k_strong_hit_over_idle_tokens &&
+                                    s.best_warm_lcp > best_idle_gpu_warm_lcp + k_strong_hit_over_idle_tokens;
+            if (!strong_hit) {
+                continue;
+            }
+        }
+        pool.push_back(i);
+    }
+
+    size_t max_warm_lcp = 0;
+    for (size_t i : pool) {
+        max_warm_lcp = std::max(max_warm_lcp, scores[i].best_warm_lcp);
+    }
+
+    if (any_free && max_warm_lcp >= k_prefix_hit_min_tokens) {
+        // Non-evicting warm KV prefix hit path among replicas with free slot capacity:
+        // pick highest warm hit (prefer live idle slot > RAM cache > lower load > LRU > RR).
+        return (int) *std::min_element(pool.begin(), pool.end(), [&](size_t a, size_t b) {
+            const auto & sa = scores[a];
+            const auto & sb = scores[b];
+            if (sa.best_warm_lcp != sb.best_warm_lcp) {
+                return sa.best_warm_lcp > sb.best_warm_lcp;
+            }
+            if (sa.live_idle != sb.live_idle) {
+                return sa.live_idle > sb.live_idle;
+            }
+            if (sa.load_ratio != sb.load_ratio) {
+                return sa.load_ratio < sb.load_ratio;
+            }
+            if (sa.oldest_idle != sb.oldest_idle) {
+                return sa.oldest_idle < sb.oldest_idle;
+            }
+            return rr_order(a) < rr_order(b);
+        });
+    }
+
+    // Load-balance / saturation / cold path: keep queue depths balanced first,
+    // preserve empty slots before evicting live slots, then break ties with longest prefix / LRU / RR.
+    return (int) *std::min_element(pool.begin(), pool.end(), [&](size_t a, size_t b) {
+        const auto & sa = scores[a];
+        const auto & sb = scores[b];
+        if (sa.load_ratio != sb.load_ratio) {
+            return sa.load_ratio < sb.load_ratio;
+        }
+        if (sa.has_empty != sb.has_empty) {
+            return sa.has_empty > sb.has_empty;
+        }
+        const size_t hit_a = sa.best_any_lcp >= k_prefix_hit_min_tokens ? sa.best_any_lcp : 0;
+        const size_t hit_b = sb.best_any_lcp >= k_prefix_hit_min_tokens ? sb.best_any_lcp : 0;
+        if (hit_a != hit_b) {
+            return hit_a > hit_b;
+        }
+        if (sa.oldest_idle != sb.oldest_idle) {
+            return sa.oldest_idle < sb.oldest_idle;
+        }
+        return rr_order(a) < rr_order(b);
+    });
+}
+
+struct server_replica_pool::lease_impl : server_replica_lease {
+    server_replica_pool * pool       = nullptr;
+    int                   slots_held = 1;
+    std::atomic<bool>     released{false};
+
+    lease_impl(server_replica_pool * p, int rep_id, int slots)
+            : pool(p), slots_held(std::max(1, slots)) {
+        replica_id = rep_id;
+    }
+
+    ~lease_impl() override {
+        release();
+    }
+
+    void release() override {
+        if (!released.exchange(true, std::memory_order_acq_rel) && pool != nullptr) {
+            pool->release_flight(replica_id, slots_held);
+        }
+    }
+};
+
+server_replica_pool::server_replica_pool(server_replica_plan plan)
+        : plan_(std::move(plan)) {
+    GGML_ASSERT(plan_.use_replica && !plan_.replica_params.empty());
+    const size_t n = plan_.replica_params.size();
+    replicas_.reserve(n);
+    views_.resize(n);
+
+    for (size_t r = 0; r < n; ++r) {
+        auto ctx = std::make_unique<server_context>();
+        ctx->set_replica_info((int) r, plan_.slot_offsets[r]);
+        ctx->set_slot_state_callback([this](int rep_id, int local_slot, bool busy, const llama_tokens * toks, int64_t t_last) {
+            on_slot_state(rep_id, local_slot, busy, toks, t_last);
+        });
+        ctx->set_ram_cache_callback([this](int rep_id, const llama_tokens & toks) {
+            on_ram_cache_saved(rep_id, toks);
+        });
+        views_[r].cap = std::max(1, plan_.replica_params[r].n_parallel);
+        views_[r].slots.resize((size_t) views_[r].cap);
+        replicas_.push_back(std::move(ctx));
+    }
+}
+
+server_replica_pool::~server_replica_pool() {
+    terminate();
+}
+
+bool server_replica_pool::load_all() {
+    // Call common_arch_defaults_apply once first using the replica with the LARGEST n_parallel
+    // so process-global single-slot flags never engage when any replica holds > 1 slot.
+    size_t max_np_idx = 0;
+    for (size_t r = 1; r < plan_.replica_params.size(); ++r) {
+        if (plan_.replica_params[r].n_parallel > plan_.replica_params[max_np_idx].n_parallel) {
+            max_np_idx = r;
+        }
+    }
+    common_arch_defaults_apply(plan_.replica_params[max_np_idx]);
+
+    common_fit_env_snapshot base_env;
+    base_env.save();
+    bool disable_ai23_verify_compact = common_get_env("GGML_CUDA_AI23_VERIFY_COMPACT") == "0";
+
+    for (size_t r = 0; r < replicas_.size(); ++r) {
+        base_env.restore();
+        const char * dev_name = ggml_backend_dev_name(plan_.devices[r]);
+        const char * dev_desc = ggml_backend_dev_description(plan_.devices[r]);
+        SRV_INF("replica %zu/%zu: loading model on %s (%s), slots %d (global %d..%d), ctx %d, dft=%s\n",
+                r + 1, replicas_.size(),
+                dev_name ? dev_name : "?", dev_desc ? dev_desc : "?",
+                plan_.replica_params[r].n_parallel,
+                plan_.slot_offsets[r],
+                plan_.slot_offsets[r] + plan_.replica_params[r].n_parallel - 1,
+                plan_.replica_params[r].n_ctx,
+                plan_.replica_params[r].speculative.has_dft()
+                    ? plan_.replica_params[r].speculative.draft.mparams.path.c_str()
+                    : "none/built-in");
+        if (!replicas_[r]->load_model(plan_.replica_params[r])) {
+            base_env.restore();
+            SRV_ERR("replica %zu/%zu failed to load on %s\n",
+                    r + 1, replicas_.size(), dev_name ? dev_name : "?");
+            return false;
+        }
+        if (common_get_env("GGML_CUDA_AI23_VERIFY_COMPACT") == "0") {
+            disable_ai23_verify_compact = true;
+        }
+        const std::vector<int32_t> slot_ctxs = replicas_[r]->get_slot_contexts();
+        {
+            std::lock_guard<std::mutex> lock(router_mtx_);
+            auto & v = views_[r];
+            v.max_slot_n_ctx = 0;
+            for (size_t i = 0; i < std::min(slot_ctxs.size(), v.slots.size()); ++i) {
+                v.slots[i].n_ctx = slot_ctxs[i];
+                v.max_slot_n_ctx = std::max(v.max_slot_n_ctx, slot_ctxs[i]);
+            }
+        }
+    }
+    base_env.restore();
+    if (disable_ai23_verify_compact) {
+        common_set_env("GGML_CUDA_AI23_VERIFY_COMPACT", "0");
+    }
+    {
+        const auto & adapters = replicas_[0]->get_params().lora_adapters;
+        std::lock_guard<std::mutex> lora_lock(lora_mtx_);
+        active_lora_.clear();
+        for (size_t i = 0; i < adapters.size(); ++i) {
+            active_lora_[(int) i] = adapters[i].scale;
+        }
+    }
+    return true;
+}
+
+std::vector<int32_t> server_replica_pool::all_slot_contexts() const {
+    std::lock_guard<std::mutex> lock(router_mtx_);
+    std::vector<int32_t> out;
+    out.reserve((size_t) plan_.total_slots);
+    for (const auto & v : views_) {
+        for (const auto & s : v.slots) {
+            out.push_back(s.n_ctx);
+        }
+    }
+    return out;
+}
+
+void server_replica_pool::start_loops() {
+    if (terminated_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve(replicas_.size() > 1 ? replicas_.size() - 1 : 0);
+    for (size_t r = 1; r < replicas_.size(); ++r) {
+        workers.emplace_back([this, r]() {
+            if (!terminated_.load(std::memory_order_acquire)) {
+                replicas_[r]->start_loop();
+            }
+        });
+    }
+    if (!terminated_.load(std::memory_order_acquire)) {
+        replicas_[0]->start_loop();
+    }
+    for (auto & th : workers) {
+        if (th.joinable()) {
+            th.join();
+        }
+    }
+}
+
+void server_replica_pool::terminate() {
+    if (terminated_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    for (auto & rep : replicas_) {
+        if (rep) {
+            rep->terminate();
+        }
+    }
+}
+
+void server_replica_pool::on_slot_state(
+        int replica_id,
+        int local_id_slot,
+        bool is_processing,
+        const llama_tokens * prompt_tokens,
+        int64_t t_last_used) {
+    if (replica_id < 0 || (size_t) replica_id >= views_.size()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(router_mtx_);
+    auto & slots = views_[(size_t) replica_id].slots;
+    if (local_id_slot < 0 || (size_t) local_id_slot >= slots.size()) {
+        return;
+    }
+    auto & s      = slots[(size_t) local_id_slot];
+    s.busy        = is_processing;
+    s.t_last_used = t_last_used;
+    if (prompt_tokens != nullptr) {
+        s.tokens = *prompt_tokens;
+    } else if (!is_processing) {
+        s.tokens.clear();
+    }
+}
+
+void server_replica_pool::on_ram_cache_saved(int replica_id, const llama_tokens & tokens) {
+    if (replica_id < 0 || (size_t) replica_id >= views_.size() || tokens.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(router_mtx_);
+    auto & q = views_[(size_t) replica_id].ram_prompts;
+    q.push_back(tokens);
+    while (q.size() > k_max_ram_prompt_history) {
+        q.pop_front();
+    }
+}
+
+void server_replica_pool::release_flight(int replica_id, int slots_held) {
+    if (replica_id < 0 || (size_t) replica_id >= views_.size()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(router_mtx_);
+    auto & n = views_[(size_t) replica_id].http_in_flight;
+    n = n >= slots_held ? n - slots_held : 0;
+}
+
+bool server_replica_pool::resolve_global_slot(int global_id_slot, int & out_replica_id, int & out_local_id_slot) const {
+    if (global_id_slot < 0 || plan_.total_slots <= 0) {
+        return false;
+    }
+    const int wrapped = global_id_slot % plan_.total_slots;
+    for (size_t r = 0; r < replicas_.size(); ++r) {
+        const int off = plan_.slot_offsets[r];
+        const int cap = plan_.replica_params[r].n_parallel;
+        if (wrapped >= off && wrapped < off + cap) {
+            out_replica_id    = (int) r;
+            out_local_id_slot = wrapped - off;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::unique_ptr<server_replica_lease> server_replica_pool::acquire_for_prompt(
+        const llama_tokens & prompt_tokens,
+        int global_id_slot,
+        int required_slots,
+        const std::string & cmpl_id,
+        int & out_replica_id,
+        int & out_local_id_slot) {
+    const int req_slots = std::max(1, required_slots);
+    std::lock_guard<std::mutex> lock(router_mtx_);
+    if (global_id_slot >= 0) {
+        if (!resolve_global_slot(global_id_slot, out_replica_id, out_local_id_slot)) {
+            throw std::invalid_argument("invalid id_slot");
+        }
+        if (req_slots > views_[(size_t) out_replica_id].cap) {
+            throw std::invalid_argument(string_format(
+                "n_cmpl (%d) exceeds replica %d slot capacity (%d)",
+                req_slots, out_replica_id, views_[(size_t) out_replica_id].cap));
+        }
+    } else {
+        int max_cap = 0;
+        for (const auto & v : views_) {
+            max_cap = std::max(max_cap, v.cap);
+        }
+        if (req_slots > max_cap) {
+            throw std::invalid_argument(string_format(
+                "n_cmpl (%d) exceeds per-replica slot capacity (%d) in multi-replica mode",
+                req_slots, max_cap));
+        }
+        out_local_id_slot = -1;
+        out_replica_id    = server_replica_select_best(views_, prompt_tokens, rr_cursor_, req_slots);
+        rr_cursor_        = (size_t) (out_replica_id + 1) % std::max<size_t>(1, views_.size());
+    }
+    views_[(size_t) out_replica_id].http_in_flight += req_slots;
+    if (!cmpl_id.empty()) {
+        cmpl_to_replica_[cmpl_id] = out_replica_id;
+    }
+    return std::make_unique<lease_impl>(this, out_replica_id, req_slots);
+}
+
+std::unique_ptr<server_replica_lease> server_replica_pool::acquire_least_loaded(int & out_replica_id) {
+    std::lock_guard<std::mutex> lock(router_mtx_);
+    out_replica_id = server_replica_select_best(views_, {}, rr_cursor_);
+    rr_cursor_     = (size_t) (out_replica_id + 1) % std::max<size_t>(1, views_.size());
+    views_[(size_t) out_replica_id].http_in_flight += 1;
+    return std::make_unique<lease_impl>(this, out_replica_id, 1);
+}
+
+int server_replica_pool::lookup_cmpl_replica(const std::string & cmpl_id) const {
+    if (cmpl_id.empty()) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(router_mtx_);
+    const auto it = cmpl_to_replica_.find(cmpl_id);
+    return it == cmpl_to_replica_.end() ? -1 : it->second;
+}
+
+void server_replica_pool::forget_cmpl(const std::string & cmpl_id) {
+    if (cmpl_id.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(router_mtx_);
+    cmpl_to_replica_.erase(cmpl_id);
+}
+
+server_context & server_replica_pool::replica(int replica_id) {
+    GGML_ASSERT(replica_id >= 0 && (size_t) replica_id < replicas_.size());
+    return *replicas_[(size_t) replica_id];
+}
+
+json server_replica_pool::collect_slots(const std::function<bool()> & should_stop, int & out_n_idle) {
+    json merged = json::array();
+    out_n_idle  = 0;
+
+    for (size_t r = 0; r < replicas_.size(); ++r) {
+        auto rd = replicas_[r]->get_response_reader();
+        server_task task(SERVER_TASK_TYPE_SLOT_GET);
+        task.id = rd.get_new_id();
+        rd.post_task(std::move(task), true);
+
+        auto result = rd.next(should_stop);
+        if (!result) {
+            return json();
+        }
+        if (result->is_error()) {
+            return json {{ "error", result->to_json() }};
+        }
+        auto * res_slots = dynamic_cast<server_task_result_slots *>(result.get());
+        GGML_ASSERT(res_slots != nullptr);
+        out_n_idle += res_slots->n_idle_slots;
+        for (auto & item : res_slots->slots_data) {
+            merged.push_back(std::move(item));
+        }
+    }
+
+    return merged;
+}
+
+server_task_result_metrics server_replica_pool::collect_metrics(const std::function<bool()> & should_stop, bool & out_ok) {
+    server_task_result_metrics agg;
+    out_ok = false;
+
+    uint64_t prompt_bucket_max_time  = 0;
+    uint64_t predict_bucket_max_time = 0;
+    int      prompt_bucket_active    = 0;
+    int      predict_bucket_active   = 0;
+    server_metrics::bucket prompt_bucket_single;
+    server_metrics::bucket predict_bucket_single;
+
+    bool first = true;
+    for (size_t r = 0; r < replicas_.size(); ++r) {
+        auto rd = replicas_[r]->get_response_reader();
+        server_task task(SERVER_TASK_TYPE_METRICS);
+        task.id = rd.get_new_id();
+        task.metrics_reset_bucket = true;
+        rd.post_task(std::move(task), true);
+
+        auto result = rd.next(should_stop);
+        if (!result || result->is_error()) {
+            return agg;
+        }
+        auto * rm = dynamic_cast<server_task_result_metrics *>(result.get());
+        GGML_ASSERT(rm != nullptr);
+
+        agg.n_processing_slots += rm->n_processing_slots;
+        agg.n_tasks_deferred   += rm->n_tasks_deferred;
+
+        const auto & m = rm->metrics;
+        if (first) {
+            agg.metrics.t_start = m.t_start;
+            first = false;
+        } else if (m.t_start > 0 && (agg.metrics.t_start == 0 || m.t_start < agg.metrics.t_start)) {
+            agg.metrics.t_start = m.t_start;
+        }
+
+        agg.metrics.prompt.add(m.prompt.count, m.prompt.steps, m.prompt.time);
+        agg.metrics.predict.add(m.predict.count, m.predict.steps, m.predict.time);
+        agg.metrics.n_prompt_cached     += m.n_prompt_cached;
+        agg.metrics.n_tokens_max         = std::max(agg.metrics.n_tokens_max, m.n_tokens_max);
+        agg.metrics.n_decode            += m.n_decode;
+        agg.metrics.n_busy_slots        += m.n_busy_slots;
+        agg.metrics.n_draft_tokens      += m.n_draft_tokens;
+        agg.metrics.n_draft_accepted    += m.n_draft_accepted;
+        agg.metrics.n_draft_verif_steps += m.n_draft_verif_steps;
+
+        if (m.n_accepted_per_pos.size() > agg.metrics.n_accepted_per_pos.size()) {
+            agg.metrics.n_accepted_per_pos.resize(m.n_accepted_per_pos.size(), 0);
+        }
+        for (size_t p = 0; p < m.n_accepted_per_pos.size(); ++p) {
+            agg.metrics.n_accepted_per_pos[p] += m.n_accepted_per_pos[p];
+        }
+
+        if (m.prompt_bucket.steps > 0 && m.prompt_bucket.time > 0) {
+            prompt_bucket_active++;
+            prompt_bucket_single = m.prompt_bucket;
+            agg.metrics.prompt_bucket.count += m.prompt_bucket.count;
+            agg.metrics.prompt_bucket.steps += m.prompt_bucket.steps;
+            prompt_bucket_max_time = std::max(prompt_bucket_max_time, m.prompt_bucket.time);
+        }
+        if (m.predict_bucket.steps > 0 && m.predict_bucket.time > 0) {
+            predict_bucket_active++;
+            predict_bucket_single = m.predict_bucket;
+            agg.metrics.predict_bucket.count += m.predict_bucket.count;
+            agg.metrics.predict_bucket.steps += m.predict_bucket.steps;
+            predict_bucket_max_time = std::max(predict_bucket_max_time, m.predict_bucket.time);
+        }
+
+        if (rm->disk_enabled) {
+            if (!agg.disk_enabled) {
+                agg.disk_enabled     = true;
+                agg.disk_free_bytes  = rm->disk_free_bytes;
+                agg.disk_floor_bytes = rm->disk_floor_bytes;
+            }
+            agg.disk_guard_active     |= rm->disk_guard_active;
+            agg.disk_guard_skips      += rm->disk_guard_skips;
+            agg.disk_guard_skip_bytes += rm->disk_guard_skip_bytes;
+        }
+    }
+
+    if (prompt_bucket_active == 1) {
+        agg.metrics.prompt_bucket = prompt_bucket_single;
+    } else if (prompt_bucket_active > 1) {
+        agg.metrics.prompt_bucket.time = prompt_bucket_max_time;
+    }
+    if (predict_bucket_active == 1) {
+        agg.metrics.predict_bucket = predict_bucket_single;
+    } else if (predict_bucket_active > 1) {
+        agg.metrics.predict_bucket.time = predict_bucket_max_time;
+    }
+
+    out_ok = true;
+    return agg;
+}
+
+json server_replica_pool::set_lora_all(
+        const std::map<int, float> & lora,
+        const std::function<bool()> & should_stop,
+        json & out_error) {
+    out_error = nullptr;
+    std::lock_guard<std::mutex> lock(lora_mtx_);
+    if (should_stop && should_stop()) {
+        return json();
+    }
+
+    const std::map<int, float> prev_lora = active_lora_;
+    auto apply_map = [&](const std::map<int, float> & target, json & err_out, json & ok_out) -> bool {
+        std::vector<server_response_reader> readers;
+        readers.reserve(replicas_.size());
+        for (size_t r = 0; r < replicas_.size(); ++r) {
+            auto rd = replicas_[r]->get_response_reader();
+            server_task task(SERVER_TASK_TYPE_SET_LORA);
+            task.id       = rd.get_new_id();
+            task.set_lora = target;
+            rd.post_task(std::move(task));
+            readers.push_back(std::move(rd));
+        }
+        bool all_ok = true;
+        const auto no_cancel = []() { return false; };
+        for (auto & rd : readers) {
+            auto result = rd.next(no_cancel);
+            if (!result) {
+                all_ok = false;
+                if (err_out.is_null()) {
+                    err_out = format_error_response("replica terminated during LoRA update", ERROR_TYPE_SERVER);
+                }
+                continue;
+            }
+            if (result->is_error()) {
+                all_ok = false;
+                if (err_out.is_null()) {
+                    err_out = result->to_json();
+                }
+                continue;
+            }
+            ok_out = result->to_json();
+        }
+        return all_ok;
+    };
+
+    json last_ok;
+    if (!apply_map(lora, out_error, last_ok)) {
+        json rollback_err, rollback_ok;
+        apply_map(prev_lora, rollback_err, rollback_ok);
+        return json();
+    }
+    active_lora_ = lora;
+    return last_ok;
+}
+
+void server_replica_pool::post_warm_task(int global_id_slot, server_task && task) {
+    int rep_id = 0;
+    int local_slot = 0;
+    if (!resolve_global_slot(global_id_slot, rep_id, local_slot)) {
+        return;
+    }
+    task.id_slot = local_slot;
+    replicas_[(size_t) rep_id]->get_queue_tasks().post(std::move(task));
+}

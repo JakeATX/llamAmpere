@@ -1423,6 +1423,24 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     }
 
     {
+        auto opt_given = [&](const std::string & key) {
+            auto found = arg_to_options.find(key);
+            return found != arg_to_options.end() &&
+                (explicit_options.count(found->second.first) || found->second.first->has_value_from_env());
+        };
+        params.gdn_replay_explicit        = opt_given("--gdn-replay");
+        params.ubatch_size_explicit       = opt_given("--ubatch-size");
+        params.batch_size_explicit        = opt_given("--batch-size");
+        params.spec_draft_depth_explicit  = opt_given("--spec-draft-n-max") ||
+                                            opt_given("--spec-draft-n-min-adaptive") ||
+                                            opt_given("--spec-chain");
+        params.spec_draft_window_explicit = opt_given("--spec-draft-window");
+        if (params.split_mode == LLAMA_SPLIT_MODE_REPLICA && params.replicas == 0) {
+            throw std::invalid_argument("--split-mode replica cannot be combined with --replicas off");
+        }
+    }
+
+    {
         auto kv_explicit = [&](const std::string & key) {
             auto found = arg_to_options.find(key);
             return found != arg_to_options.end() &&
@@ -4262,13 +4280,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_N_GPU_LAYERS"));
     add_opt(common_arg(
-        {"-sm", "--split-mode"}, "{none,layer,row,tensor}",
+        {"-sm", "--split-mode"}, "{none,layer,row,tensor,replica}",
         "how to split the model across multiple GPUs, one of:\n"
         "- none: use one GPU only\n"
         "- layer (default): split layers and KV across GPUs (pipelined)\n"
         "- row: split weight across GPUs by rows (parallelized)\n"
-        "- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)",
+        "- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)\n"
+        "- replica: llama-server only, run one full model+KV replica per GPU for zero-PCIe multi-user throughput",
         [](common_params & params, const std::string & value) {
+            params.split_mode_explicit = true;
             if (value == "none") {
                 params.split_mode = LLAMA_SPLIT_MODE_NONE;
             } else if (value == "layer") {
@@ -4277,6 +4297,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.split_mode = LLAMA_SPLIT_MODE_ROW;
             } else if (value == "tensor") {
                 params.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+            } else if (value == "replica") {
+                params.split_mode = LLAMA_SPLIT_MODE_REPLICA;
             } else {
                 throw std::invalid_argument("invalid value");
             }
@@ -4285,6 +4307,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_env("LLAMA_ARG_SPLIT_MODE"));
+    add_opt(common_arg(
+        {"--replicas"}, "{auto,off,N}",
+        "multi-GPU replica mode in llama-server (default: auto, enable one full replica per GPU when n_parallel >= 2 "
+        "and the model+KV fit on a single GPU; LLAMA_REPLICA_AUTO=0 disables auto-activation)",
+        [](common_params & params, const std::string & value) {
+            if (value == "auto") {
+                params.replicas = -1;
+            } else if (value == "off" || value == "0") {
+                params.replicas = 0;
+            } else {
+                size_t pos = 0;
+                const int n = std::stoi(value, &pos);
+                if (pos != value.size() || n < 1) {
+                    throw std::invalid_argument("expected auto, off, or positive integer >= 1");
+                }
+                params.replicas = n;
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REPLICAS"));
     add_opt(common_arg(
         {"-ts", "--tensor-split"}, "N0,N1,N2,...",
         "fraction of the model to offload to each GPU, comma-separated list of proportions, e.g. 3,1",

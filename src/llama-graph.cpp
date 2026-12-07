@@ -1286,6 +1286,7 @@ void llm_graph_input_attn_kv::set_input_lsa(const llama_kv_cache_context * kv, c
         }
         return;
     }
+    llama_lsa_ctx_scope lsa_ctx(kv ? kv->get_kv() : nullptr);
     llama_lsa_stream_scope lsa_scope(lsa_stream); // no-op unless LLAMA_LSA_MULTI=1
     if (lsa_cell_pos && lsa_cell_pos->buffer && lsa_q_pos->buffer) {
         kv->set_input_lsa_pos(lsa_cell_pos, lsa_q_pos, ubatch);
@@ -2899,6 +2900,7 @@ void llm_graph_result::set_params(const llm_graph_params & params) {
 //
 
 llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+    lsa_ctx_scope    (params.mctx ? params.mctx->get_lsa_ctx_key() : nullptr),
     model            (*params.model),
     hparams          (params.hparams),
     cparams          (params.cparams),

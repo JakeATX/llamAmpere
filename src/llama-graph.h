@@ -4,6 +4,7 @@
 #include "llama-arch.h"
 #include "llama-batch.h"
 #include "llama-inklsa.h"
+#include "llama-lsa.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
 
@@ -1643,6 +1644,8 @@ struct llm_graph_moe_cache_slots {
 };
 
 struct llm_graph_context {
+    const llama_lsa_ctx_scope lsa_ctx_scope;
+
     const llama_model & model;
 
     const llama_hparams & hparams;

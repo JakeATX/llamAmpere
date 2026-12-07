@@ -8846,7 +8846,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     return true;
 }
 
-void llama_kv_cache::lsa_idx_invalidate(const char * why, int32_t strm) const {
+std::vector<const ggml_tensor *> llama_kv_cache::lsa_k_tensors() const {
     std::vector<const ggml_tensor *> ks;
     ks.reserve(layers.size());
     for (const auto & l : layers) {
@@ -8857,6 +8857,12 @@ void llama_kv_cache::lsa_idx_invalidate(const char * why, int32_t strm) const {
             ks.push_back(t);
         }
     }
+    return ks;
+}
+
+void llama_kv_cache::lsa_idx_invalidate(const char * why, int32_t strm) const {
+    llama_lsa_ctx_scope lsa_ctx(this);
+    const std::vector<const ggml_tensor *> ks = lsa_k_tensors();
     if (ks.empty()) {
         return; // no layers here: nothing of this cache is indexed (never the global rule, see llama_lsa_idx_invalidate)
     }
@@ -8864,6 +8870,7 @@ void llama_kv_cache::lsa_idx_invalidate(const char * why, int32_t strm) const {
 }
 
 void llama_kv_cache::lsa_idx_forget() const {
+    llama_lsa_ctx_scope lsa_ctx(this);
     std::vector<const ggml_tensor *> ks;
     for (const auto & l : layers) {
         if (l.shared) {
@@ -8877,6 +8884,7 @@ void llama_kv_cache::lsa_idx_forget() const {
         }
     }
     llama_lsa_idx_forget(ks.data(), ks.size());
+    llama_lsa_ctx_forget(this);
 }
 
 bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo,

@@ -777,6 +777,13 @@ struct common_params {
     bool fit_params_target_explicit = false;
 
     enum llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER; // how to split the model across GPUs
+    int32_t replicas                 = -1;    // llama-server only: -1 = auto, 0 = off, N >= 1 = exact replica count
+    bool split_mode_explicit         = false; // true when --split-mode / LLAMA_ARG_SPLIT_MODE was set
+    bool gdn_replay_explicit         = false;
+    bool ubatch_size_explicit        = false;
+    bool batch_size_explicit         = false;
+    bool spec_draft_depth_explicit   = false;
+    bool spec_draft_window_explicit  = false;
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
@@ -1272,6 +1279,26 @@ std::string wstring_to_utf8(const std::wstring & str);
 // and setting an empty value unsets the variable
 std::string common_get_env(const std::string & name);
 void        common_set_env(const std::string & name, const std::string & value);
+
+// snapshot/restore transient fit and placement environment variables across per-GPU replica loads
+struct common_fit_env_snapshot {
+    struct entry {
+        std::string name;
+        bool        was_set = false;
+        std::string value;
+    };
+
+    std::vector<entry> entries;
+    std::string        moe_cache_auto_reserve_g;
+    bool               slot_reserve_applied = false;
+
+    void save();
+    void restore() const;
+};
+
+// probe whether params_in (typically pinned to one GPU with LLAMA_SPLIT_MODE_NONE) fits wholly in VRAM
+// without evicting layers/experts to host memory or shrinking context below minimum
+bool common_fit_probe_single_gpu_replica(const common_params & params_in);
 
 //
 // Filesystem utils

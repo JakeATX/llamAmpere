@@ -319,6 +319,7 @@ public:
     void lsa_idx_invalidate(const char * why, int32_t strm = -1) const; // LSA index/mean caches of this cache's layers only
                                                                         // (strm >= 0: that LLAMA_LSA_MULTI stream only)
     void lsa_idx_forget() const; // destructor: free the LSA index/mean caches of the layers this cache owns
+    std::vector<const ggml_tensor *> lsa_k_tensors() const;
 
     bool kv_stream_adapt(uint32_t active_tokens, uint32_t query_tokens);
     bool kv_stream_resize_pool(
@@ -1197,6 +1198,8 @@ public:
     void b1_save() override;
     bool b1_seek(size_t i) override;
     bool tree1seq_live(const llama_ubatch * ubatch) const override;
+    const void * get_lsa_ctx_key() const override { return kv; }
+    const llama_kv_cache * get_kv() const { return kv; }
     // [INKB1] the same, plus the cell metadata and n_kv_rows of each ubatch (llama_kv_cache::b1_cells_*): for a cache
     // whose later ubatches reuse the cells of earlier ones (the SWA half of an iSWA memory)
     bool b1_cells_supported() const { return kv->b1_cells_supported(); }

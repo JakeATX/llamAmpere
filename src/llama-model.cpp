@@ -412,10 +412,13 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
 }
 
 llama_model * llama_model_create(llm_arch arch, const llama_model_params & params) {
-    llama_model * model = llama_model_mapping(arch, params);
+    std::unique_ptr<llama_model> model(llama_model_mapping(arch, params));
 
     if (model != nullptr) {
         model->arch = arch;
+        if (params.split_mode == LLAMA_SPLIT_MODE_REPLICA) {
+            throw std::runtime_error("LLAMA_SPLIT_MODE_REPLICA is only supported in llama-server multi-replica mode");
+        }
         if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && !llm_arch_supports_sm_tensor(arch)) {
             const bool ink = arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP;
             throw std::runtime_error(std::string("LLAMA_SPLIT_MODE_TENSOR not implemented for architecture '") + llm_arch_name(arch) + "'" +
@@ -423,7 +426,7 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
         }
     }
 
-    return model;
+    return model.release();
 }
 
 llama_model * llama_model_create(llama_model_loader & ml, const llama_model_params & params) {
