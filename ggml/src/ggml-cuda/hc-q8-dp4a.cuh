@@ -2,11 +2,11 @@
 
 #include "common.cuh"
 
-// [Q4-HC-Q8-TC] Ampere TF32 Tensor Core (mma.sync.m16n8k8.f32.tf32.tf32.f32) Q8_0 hyper-connection
-// kernels for T = 2..8 tokens (full FP32 exponent range, 16-byte aligned cp.async.cg.L2::evict_first).
+// [Q4-HC-Q8-TC] Ampere Tensor Core Q8_0 hyper-connection kernels for T = 2..8 tokens
+// (default: 15-bit 2-slice per-32 IMMA.16832.S8; fallback: TF32 m16n8k8; cp.async.cg.L2::evict_first).
 //
 // Kill switch:
-//   GGML_CUDA_Q4_HC_Q8_DP4A=0|1|3|4 (default 1 = both down+up; 3 = down only; 4 = up only; 0 = off)
+//   GGML_CUDA_Q4_HC_Q8_DP4A=0|1|2|3|4 (default 1 = IMMA2-15b; 2 = TF32 fallback; 3 = down only; 4 = up only; 0 = off)
 
 bool ggml_cuda_q4_hc_q8_dp4a_enabled();
 
