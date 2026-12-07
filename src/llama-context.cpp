@@ -2551,7 +2551,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             const bool ploan = ink_rows_cap && !kv_stream_phase_arena.configured &&
                     llama_ink_stream::wanted(model);
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size,
-                    cparams.moe_cache_cpu_share, ploan);
+                    cparams.moe_cache_cpu_share, ploan, cparams.moe_prefetch);
             if (moe_cache->size() == 0) {
                 moe_cache.reset();
             } else {
@@ -9534,22 +9534,25 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         ub_bound_next = 0;
         return true;
     }
-    bool alone = batch != nullptr;
+    bool single_seq_batch = batch != nullptr;
     llama_seq_id seq = -1;
     const std::vector<llama_batch_ext::token> empty_tokens;
     const auto & tokens = batch ? batch->tokens : empty_tokens;
     for (const auto & token : tokens) {
         if (token.seq_ids.size() != 1) {
-            alone = false;
+            single_seq_batch = false;
+            seq = -1;
             break;
         }
         const llama_seq_id current = *token.seq_ids.begin();
         if (seq >= 0 && current != seq) {
-            alone = false;
+            single_seq_batch = false;
+            seq = -1;
             break;
         }
         seq = current;
     }
+    bool alone = single_seq_batch;
     for (llama_seq_id s = 0; s < (llama_seq_id) n_seq_max() && alone; ++s) {
         alone = s == seq || memory->seq_pos_max(s) < 0;
     }
@@ -9576,9 +9579,16 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             }
             ink_loan_chunk_n = 0;
         }
-        const bool stream_call = alone && n_tokens > stream_min && phase != LLAMA_DECODE_PHASE_GENERATION;
+        // Allow INKSTREAM on multi-slot prompts even when idle/other slots hold KV history (fixes Wave-2 prefill cliff);
+        // LLAMA_INK_STREAM_MU=0 restores strict single-occupied-slot gating.
+        static const bool ink_stream_mu = [] {
+            const char * e = getenv("LLAMA_INK_STREAM_MU");
+            return !e || !e[0] || atoi(e) != 0;
+        }();
+        const bool stream_call = (alone || (ink_stream_mu && batch != nullptr)) &&
+                n_tokens > stream_min && phase != LLAMA_DECODE_PHASE_GENERATION;
         if (stream_call && !ink_stream->armed() && ink_stream->ok() && ink_stream_fails < 2) {
-            ink_stream_take(n_tokens, seq);
+            ink_stream_take(n_tokens, single_seq_batch ? seq : -1);
         } else if (ink_stream->armed() && !stream_call && (n_tokens <= 32 || phase == LLAMA_DECODE_PHASE_GENERATION)) {
             ink_refill = ink_stream_release(n_tokens == 0 ? "scratch return" : "writing call");
         }
@@ -10330,6 +10340,68 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 }
                 grow = grow && free > margin && extra + (size_t(64) << 20) < double(free - margin);
             }
+            // Before cutting the dynamic prompt ceiling on a prompt transition, trim idle CUDA pool memory once
+            // so cached temporaries from a prior turn's decode/prefill never cause a permanent Turn-2+ ub drop.
+            if (gpu && !ink_armed && cut && prompt) {
+                bool synced = false;
+                bool trimmed_any = false;
+                for (auto backend : backend_ptrs) {
+                    if (backend == backend_tsplit_sampler) { continue; }
+                    auto dev = ggml_backend_get_device(backend);
+                    if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+                    auto reg   = ggml_backend_dev_backend_reg(dev);
+                    auto reset = (bool (*)(ggml_backend_t))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
+                    auto trim  = (size_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
+                    if (reset && trim) {
+                        if (!synced) {
+                            synced = true;
+                            synchronize();
+                            detach_compute_borrower();
+                            for (auto & res : gf_res_prev) { if (res) { res->reset(); } }
+                            gf_res_prev_active = nullptr;
+                        }
+                        if (reset(backend) && trim(backend) > 0) {
+                            trimmed_any = true;
+                        }
+                    }
+                }
+                if (trimmed_any) {
+                    cut = false;
+                    low_any = false;
+                    grow = true;
+                    cut_free = 0.0; cut_need = 0.0; cut_alloc = 0;
+                    for (size_t bi = 0; bi < backend_ptrs.size(); ++bi) {
+                        if (backend_ptrs[bi] == backend_tsplit_sampler) { continue; }
+                        auto backend = backend_ptrs[bi];
+                        auto dev = ggml_backend_get_device(backend);
+                        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+                        size_t free = 0, total = 0;
+                        ggml_backend_dev_memory(dev, &free, &total);
+                        size_t margin = 0, shrink_floor = 0, grow_floor = 0;
+                        gpu_floors(total, margin, shrink_floor, grow_floor);
+                        const size_t bytes = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+                        const uint32_t allocated = std::max(1u, sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch);
+                        const double current_extra = double(bytes) *
+                                (dynamic_ubatch_rows - std::min(dynamic_ubatch_rows, allocated)) / allocated;
+                        const double extra = double(bytes) * (next - std::min(next, allocated)) / allocated;
+                        if (!hold) {
+                            cut = cut || free < margin;
+                            cut = cut || (dynamic_ubatch_rows > allocated &&
+                                    current_extra + margin + (size_t(64) << 20) >= double(free));
+                        } else {
+                            const double need = cand_need_bytes(bi, sized, allocated, bytes, target);
+                            const bool low = free < shrink_floor;
+                            const bool over = sized > allocated && (free < grow_floor || need + grow_floor >= double(free));
+                            if ((low || over) && !cut) {
+                                cut_free = double(free); cut_need = need; cut_alloc = allocated;
+                            }
+                            low_any = low_any || low;
+                            cut = cut || low || over;
+                        }
+                        grow = grow && free > margin && extra + (size_t(64) << 20) < double(free - margin);
+                    }
+                }
+            }
             const uint32_t previous = dynamic_ubatch_rows;
             const uint32_t min_rows = std::max(256u, cparams.n_seq_max);
             auto rows_within_floors = [&](uint32_t cand_rows, bool use_target) -> bool {
@@ -10399,7 +10471,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                         size_t free = 0, total = 0;
                         ggml_backend_dev_memory(dev, &free, &total);
                         free += ploan_kept;
-                        const double margin = double(total >= (size_t(16) << 30) ? size_t(2) << 30 : size_t(64) << 20) +
+                        const double fit_margin = cparams.fit_margin_free_mib > 0 ? double((size_t) cparams.fit_margin_free_mib << 20) : 0.0;
+                        const double margin = std::max(double(total >= (size_t(16) << 30) ? size_t(2) << 30 : size_t(64) << 20), fit_margin) +
                                 double(size_t(64) << 20);
                         const double bytes = double(ggml_backend_sched_get_buffer_size(sched.get(), backend));
                         const double sb = rung_hi ? (bytes / allocated + per_row) * step_of(r) : 0.0; // one step's bytes
@@ -10417,7 +10490,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                             // gets back its share of the compute buffer
                             // [AUDIT3 d194] a rung at or below the reserve that does not fit does not fit bare either:
                             // without this, fits_bare stayed true and the hold below took prev_rows unchecked
-                            const bool ok = double(size_t(64) << 20) < double(free) + bytes * (allocated - r) / allocated;
+                            const double floor_keep = std::max(double(size_t(64) << 20), fit_margin);
+                            const bool ok = floor_keep < double(free) + bytes * (allocated - r) / allocated;
                             fits = fits && ok;
                             fits_bare = fits_bare && ok;
                         }
@@ -11591,8 +11665,9 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             }
             return floor;
         }
-        // fork (Q4ARCH-G4): once per fit, detach peer caches and trim unused shared VMM pool before sizing the loan
-        if (q4_mtp_ub && !trimmed_peer && n_gpu == 1 && gpu != SIZE_MAX) {
+        // Once per fit on a single GPU, detach peer caches and trim unused CUDA pool before stepping down ub
+        // so prior-turn temporaries never cause a Turn-2/3 ub cliff (with or without an MTP peer).
+        if (!trimmed_peer && n_gpu == 1 && gpu != SIZE_MAX) {
             trimmed_peer = true;
             synchronize();
             detach_compute_borrower();
@@ -11604,10 +11679,13 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             if (reset && trim && reset(backend_ptrs[gpu])) {
                 const size_t released = trim(backend_ptrs[gpu]);
                 if (released > 0) {
-                    LLAMA_LOG_INFO("%s: [Q4-MTP-UB] trimmed %.2f MiB unused shared CUDA pool before fit\n", __func__, released / 1048576.0);
+                    LLAMA_LOG_INFO("%s: [UB-TRIM] trimmed %.2f MiB unused CUDA pool before ub step-down\n", __func__, released / 1048576.0);
+                    continue;
                 }
             }
-            continue;
+            if (q4_mtp_ub) {
+                continue;
+            }
         }
         if (gf && loan_ok && peer_known && head_ok && n_gpu == 1 && ploan_kept > 0) {
             // fork (PLOAN): the KV-tail loan's pool temporaries need the kept pages free, as with the whole cache lent

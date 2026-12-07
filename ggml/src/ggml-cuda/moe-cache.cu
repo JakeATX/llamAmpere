@@ -10262,6 +10262,8 @@ static void moe_table_prefetch_release(moe_cache_session & session) {
 #endif
 }
 
+static int moe_parse_ffn_exps_kind(const char * name, int * out_layer);
+
 static void moe_table_prefetch_prepare(moe_cache_session & session) {
 #if !defined(GGML_USE_HIP)
     auto & device = *session.devices[0];
@@ -10270,15 +10272,12 @@ static void moe_table_prefetch_prepare(moe_cache_session & session) {
     std::vector<std::array<moe_tp::Input, 3>> inputs(state.model.layers.size());
     for (auto & entry : session.device_tables) {
         auto & table = entry.second;
-        int layer = -1, parsed = 0;
-        char kind[16] = {};
-        if (!table.desc.name || sscanf(table.desc.name, "blk.%d.ffn_%15[a-z]_exps%n", &layer, kind, &parsed) != 2 ||
-                parsed <= 0 || (table.desc.name[parsed] && strcmp(table.desc.name + parsed, ".weight") != 0) ||
-                layer < 0 || size_t(layer) >= inputs.size()) {
+        int layer = -1;
+        const int k = moe_parse_ffn_exps_kind(table.desc.name, &layer);
+        if (k < 0 || layer < 0 || size_t(layer) >= inputs.size()) {
             GGML_ABORT("table prefetch requires complete named expert layers");
         }
-        const int k = strcmp(kind, "up") == 0 ? 0 : strcmp(kind, "gate") == 0 ? 1 : strcmp(kind, "down") == 0 ? 2 : -1;
-        if (k < 0 || table.desc.n_expert != 512 || !table.device || !table.hot || inputs[layer][k].table) {
+        if (table.desc.n_expert != 512 || !table.device || !table.hot || inputs[layer][k].table) {
             GGML_ABORT("table prefetch expert geometry mismatch");
         }
         const size_t bytes = (size_t) table.desc.n_out * ggml_row_size((ggml_type) table.desc.type, table.desc.n_in);

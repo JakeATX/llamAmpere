@@ -321,6 +321,10 @@ static void test(void) {
         assert(common_card_preset_auto_pick("dense", 10240) == "10dense");
         assert(common_card_preset_auto_pick("dense", 8192) == "8dense");
         assert(common_card_preset_auto_pick("dense", 6144).empty());
+        assert(common_card_preset_auto_pick("qwen4", 12288) == "12qwen4");
+        assert(common_card_preset_auto_pick("qwen4", 10240) == "10qwen4");
+        assert(common_card_preset_auto_pick("qwen4", 8192) == "8qwen4");
+        assert(common_card_preset_auto_pick("qwen4", 6144).empty());
         assert(common_card_preset_auto_pick("", 24576).empty());
         assert(common_card_preset_auto_pick("nosuch", 24576).empty());
         {
@@ -341,11 +345,18 @@ static void test(void) {
             dense.model_path = "m.gguf"; dense.arch = "qwen35"; dense.n_layer = 64; dense.n_embd = 5120; dense.gpu_mib = {24576};
             common_card_preset_auto_input ink = dense;
             ink.arch = "inkling2_loop"; ink.n_layer = 24; ink.n_embd = 2304;
+            common_card_preset_auto_input q4 = dense;
+            q4.arch = "qwen4exp"; q4.n_layer = 40; q4.n_embd = 2048; q4.gpu_mib = {12288};
             std::string why;
             assert(common_card_preset_auto_resolve(dense, why) == "24dense" && why.find("smallest 24576 MiB") != std::string::npos);
             assert(common_card_preset_auto_resolve(ink, why) == "24ink");
             ink.arch = "inkling2";
             assert(common_card_preset_auto_resolve(ink, why) == "24ink");
+            assert(common_card_preset_auto_resolve(q4, why) == "12qwen4");
+            q4.gpu_mib = {10240};
+            assert(common_card_preset_auto_resolve(q4, why) == "10qwen4");
+            q4.gpu_mib = {8192};
+            assert(common_card_preset_auto_resolve(q4, why) == "8qwen4");
 
             // another model under the same architecture name (a small dense model loads as qwen35 too)
             auto other = dense; other.n_layer = 32; other.n_embd = 4096;
@@ -433,6 +444,22 @@ static void test(void) {
                     assert(overridden.sampling.top_p == 0.9f && overridden.sampling.min_p == 0.1f);
                     assert(overridden.sampling.spec_lossy);
                     assert(overridden.speculative.draft.vocab_map == "none");
+                }
+            }
+        }
+        for (const std::string & name : std::vector<std::string>{"12qwen4", "10qwen4", "8qwen4"}) {
+            for (const auto & args : std::vector<std::vector<std::string>>{
+                    {"--preset", name}, {name}, {"--preset", name, "headless"},
+                    {name, "headless"}, {name + "-headless"}, {"--preset", name + "-headless"}}) {
+                common_params selected;
+                assert(parse_card(args, selected));
+                const bool headless = args.back() == "headless" || string_ends_with(args.back(), "-headless");
+                assert(selected.card_preset == name && selected.card_preset_ctx_default && selected.fit_params);
+                assert(selected.card_preset_headless == headless);
+                assert(selected.n_ctx == (name == "8qwen4" ? 212992 : 262144));
+                assert(selected.n_parallel == 1 && selected.n_ubatch == 512 && selected.n_batch == 4096);
+                for (size_t target : selected.fit_params_target) {
+                    assert(target == size_t(headless ? 500 : 1024) * 1024 * 1024);
                 }
             }
         }

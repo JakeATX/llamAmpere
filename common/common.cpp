@@ -2959,12 +2959,19 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     if (!params.card_preset.empty() && !string_ends_with(params.card_preset, "ink") && params.card_preset != "24ink-mu4") {
         char arch[64] = {};
         llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
-        // fork (LOOPQ): a looped-core file counts its pass slots in n_layer
-        char loop_start[16] = {};
-        const bool looped = llama_model_meta_val_str(model, "qwen35.loop.start", loop_start, sizeof(loop_start)) > 0;
-        if (std::string(arch) != "qwen35" || (!looped && llama_model_n_layer(model) != 64) || llama_model_n_embd(model) != 5120) {
-            LOG_WRN("card preset %s was made for dense Qwen 27B; this model differs, continuing with the chosen settings\n",
-                    params.card_preset.c_str());
+        if (string_ends_with(params.card_preset, "qwen4")) {
+            if (std::string(arch) != "qwen4exp" || llama_model_n_layer(model) != 40 || llama_model_n_embd(model) != 2048) {
+                LOG_WRN("card preset %s was made for Qwen4-35B-A3B; this model differs, continuing with the chosen settings\n",
+                        params.card_preset.c_str());
+            }
+        } else {
+            // fork (LOOPQ): a looped-core file counts its pass slots in n_layer
+            char loop_start[16] = {};
+            const bool looped = llama_model_meta_val_str(model, "qwen35.loop.start", loop_start, sizeof(loop_start)) > 0;
+            if (std::string(arch) != "qwen35" || (!looped && llama_model_n_layer(model) != 64) || llama_model_n_embd(model) != 5120) {
+                LOG_WRN("card preset %s was made for dense Qwen 27B; this model differs, continuing with the chosen settings\n",
+                        params.card_preset.c_str());
+            }
         }
     }
 

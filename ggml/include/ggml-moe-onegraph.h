@@ -33,6 +33,61 @@ extern "C" {
 #define GGML_MOE_OG_MAX_COPY 192 // copies per record: 64 experts x 3 expert tensors
 #define GGML_MOE_OG_MAX_UPD 256  // slot map changes per record: a fill and an eviction per expert
 
+// Async layer-ahead expert prefetch (non-blocking copy stream, ping-pong bank tail slots)
+#define GGML_MOE_OG_PF_RING       64
+#define GGML_MOE_OG_PF_MAX_K      16
+#define GGML_MOE_OG_PF_SETS       4
+#define GGML_MOE_OG_PF_MAX_T      4
+#define GGML_MOE_OG_PF_MAX_LAYERS 128
+
+struct ggml_moe_og_pf_rec {
+    uint64_t seq;
+    uint64_t stamp;
+    int32_t  layer;
+    int32_t  n_cold;
+    int32_t  experts[GGML_MOE_OG_PF_MAX_K];
+};
+
+struct ggml_moe_og_pf_layer {
+    int32_t  n_tensors;
+    int32_t  pf_base;
+    int32_t  k_pf;
+    int32_t  n_expert;
+    uint64_t host_base[GGML_MOE_OG_PF_MAX_T];
+    uint64_t host_stride[GGML_MOE_OG_PF_MAX_T];
+    uint64_t bank_base[GGML_MOE_OG_PF_MAX_T];
+    uint64_t bank_stride[GGML_MOE_OG_PF_MAX_T];
+    uint64_t copy_bytes[GGML_MOE_OG_PF_MAX_T];
+};
+
+struct ggml_moe_og_pf_ring {
+    uint64_t last;               // last prefetch seq published by GPU
+    uint64_t entered_layer;      // (stamp << 16) | layer set by k_moe_og_publish on entry
+    uint64_t d_tags_ptr;         // device uint64_t[GGML_MOE_OG_PF_SETS * GGML_MOE_OG_PF_MAX_K]
+    uint64_t d_stamp_ptr;        // device uint64_t[GGML_MOE_OG_PF_MAX_LAYERS]
+    uint64_t pause_req;          // host -> pf_worker: pause before bank resize/suspend
+    uint64_t paused;             // pf_worker -> host: 1 when pf_stream drained, tags cleared, and parked
+    uint64_t stop_req;           // host -> pf_worker: stop & free CUDA stream
+    uint64_t stopped;            // pf_worker -> host: 1 when exited
+    uint64_t enabled;            // 1 when async prefetch is active (atomic/volatile u64)
+    uint64_t worker_started;     // 1 once pf_worker thread has been launched
+    int32_t  k_pf;               // max top-K candidates considered (<= GGML_MOE_OG_PF_MAX_K)
+    int32_t  budget;             // max cold experts copied per layer & slots per ping-pong set
+    int32_t  n_layers;
+    int32_t  pad0;
+    // counters (host-visible mapped memory)
+    uint64_t stat_submitted;
+    uint64_t stat_copied_experts;
+    uint64_t stat_copied_bytes;
+    uint64_t stat_aborted_late;
+    uint64_t stat_hits;
+    uint64_t stat_demand_misses;
+    uint64_t stat_errors;
+    uint64_t stat_pad;
+    struct ggml_moe_og_pf_layer layers[GGML_MOE_OG_PF_MAX_LAYERS];
+    struct ggml_moe_og_pf_rec   rec[GGML_MOE_OG_PF_RING];
+};
+
 struct ggml_moe_og_copy {
     uint64_t src;       // device address of registered host memory
     uint64_t dst;       // device address in a bank
@@ -60,12 +115,14 @@ struct ggml_moe_og_rec {
 struct ggml_moe_og_ring {
     uint64_t error;     // first sequence number that timed out (GPU) or broke the protocol (host); 0 = none
     uint64_t last;      // last sequence number the GPU published
-    uint64_t pad[6];
+    uint64_t pf_ring_ptr; // optional ggml_moe_og_pf_ring * for async layer-ahead prefetch (0 = off)
+    uint64_t pad[5];
     struct ggml_moe_og_rec rec[GGML_MOE_OG_RING];
 };
 
 // ctrl tensor (device memory, at least GGML_MOE_OG_CTRL_BYTES), u64 words written by the GPU: [0] sequence counter,
-// [1] sequence number of the current lookup, [2] its state (0 all hits, 1 served miss, 2 timed out)
+// [1] sequence number of the current lookup, [2] its state (0 all hits, 1 served miss, 2 timed out),
+// [3] async prefetch sequence counter, [4] async prefetch stamp counter
 #define GGML_MOE_OG_CTRL_BYTES 64
 
 // Host-side atomics on the ring words: release store, acquire load, acquire fence, and set-if-zero (seq_cst).
@@ -148,6 +205,35 @@ static inline uint64_t ggml_moe_og_poll(const volatile struct ggml_moe_og_ring *
         const int n = out->n_ids < 0 ? 0 : out->n_ids > GGML_MOE_OG_MAX_IDS ? GGML_MOE_OG_MAX_IDS : out->n_ids;
         for (int i = 0; i < n; ++i) {
             out->ids[i] = rec->ids[i];
+        }
+        ggml_moe_og_fence_acq();
+        if (ggml_moe_og_load_acq(&rec->seq) == s) {
+            out->seq = s;
+            return s;
+        }
+    }
+    return 0;
+}
+
+static inline uint64_t ggml_moe_og_pf_poll(const volatile struct ggml_moe_og_pf_ring * pf, uint64_t next, struct ggml_moe_og_pf_rec * out) {
+    const volatile struct ggml_moe_og_pf_rec * rec = &pf->rec[next % GGML_MOE_OG_PF_RING];
+    for (int tries = 0; tries < 4; ++tries) {
+        const uint64_t s = ggml_moe_og_load_acq(&rec->seq);
+        if (s < next) {
+            const uint64_t last = ggml_moe_og_load_acq(&pf->last);
+            if (last >= next + GGML_MOE_OG_PF_RING) {
+                next = last;
+                rec  = &pf->rec[next % GGML_MOE_OG_PF_RING];
+                continue;
+            }
+            return 0;
+        }
+        out->stamp  = rec->stamp;
+        out->layer  = rec->layer;
+        out->n_cold = rec->n_cold;
+        const int n = out->n_cold < 0 ? 0 : out->n_cold > GGML_MOE_OG_PF_MAX_K ? GGML_MOE_OG_PF_MAX_K : out->n_cold;
+        for (int i = 0; i < n; ++i) {
+            out->experts[i] = rec->experts[i];
         }
         ggml_moe_og_fence_acq();
         if (ggml_moe_og_load_acq(&rec->seq) == s) {
