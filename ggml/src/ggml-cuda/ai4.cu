@@ -6,6 +6,7 @@
 #include "ai4.cuh"
 #include "inkpreq.cuh"
 #include "prefill-glue.cuh"
+#include "pf-wave1-cache.cuh"
 #include "ai4-kern.cuh"
 #include "ai4-ampere.cuh"
 #include "ai4-prefill-v2.cuh"
@@ -3109,14 +3110,17 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
         idm.direct_x = fused ? (const float *) src1->data : nullptr;
         idm.direct_zero = direct_zero;
     } else {
-        routing.alloc((size_t) ai4k::ids_helper_ints(n_expert, n_pairs, max_tiles));
         static const bool route_agg = ai4_env_int("GGML_CUDA_AI23_ID_ROUTE_AGG", nullptr, 0) != 0;
         const bool aggregate = route_agg && (rate == 2 || rate == 3) && bn != ai4k::MMV_ID_BN;
         static const int route_threads = ai4_env_int("GGML_CUDA_AI23_ID_THREADS", nullptr, 1024);
         const bool compact = route_threads == 256 && (rate == 2 || rate == 3) && bn != ai4k::MMV_ID_BN;
-        idm = ai4k::launch_ids_helper(ids->data, ids->nb[0], ids->nb[1], n_used, n_tok, ne11, n_expert, bn,
-                                    max_tiles, src0->nb[2], routing.get(), stream,
-                                    zero_in_helper && ai4_id_skip_on() ? y_out : nullptr, M, aggregate, compact);
+        if (zero_in_helper || !ggml_cuda_pf_ai4_ids_cache_get(
+                ctx, ids, n_used, n_tok, ne11, n_expert, bn, max_tiles, src0->nb[2], aggregate, compact, idm)) {
+            routing.alloc((size_t) ai4k::ids_helper_ints(n_expert, n_pairs, max_tiles));
+            idm = ai4k::launch_ids_helper(ids->data, ids->nb[0], ids->nb[1], n_used, n_tok, ne11, n_expert, bn,
+                                        max_tiles, src0->nb[2], routing.get(), stream,
+                                        zero_in_helper && ai4_id_skip_on() ? y_out : nullptr, M, aggregate, compact);
+        }
         static const bool tail_skip = ai4_env_int("GGML_CUDA_AI4_TAIL_SKIP", nullptr, 1) != 0;   // INKPF3, exact
         idm.tail_skip = tail_skip;
     }
