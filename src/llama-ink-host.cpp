@@ -18,9 +18,20 @@
 #include <unordered_map>
 #include <vector>
 
-#ifdef __linux__
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #include <unistd.h>
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 #endif
 
 namespace {
@@ -47,7 +58,7 @@ bool ink_host_is_cuda_host(const ggml_tensor * t) {
 }
 
 // gate_up, gate, up, down: the streamer's order
-std::vector<ggml_tensor *> ink_host_layer_experts(const llama_layer & layer) {
+std::vector<ggml_tensor *> ink_host_layer_experts_impl(const llama_layer & layer) {
     std::vector<ggml_tensor *> res;
     for (ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
         if (t != nullptr) {
@@ -106,6 +117,7 @@ size_t ink_host_free_huge_bytes() {
 struct ink_host_state {
     void * arena = nullptr;
     size_t arena_size = 0;
+    bool owns_arena = false; // the arena copy is ours; the direct buffer belongs to the model
     std::vector<void *> pins; // ggml_backend_cuda_host_pin(_ro), undone with ggml_backend_cuda_host_unpin
     std::vector<std::pair<uintptr_t, uintptr_t>> pinned_ranges;
 
@@ -129,30 +141,13 @@ struct ink_host_state {
                 }
             }
         }
-#ifdef __linux__
-        if (arena) {
+#ifndef _WIN32
+        if (owns_arena && arena) {
             munmap(arena, arena_size);
         }
 #endif
     }
 };
-
-// fork (PINHOST): LLAMA_PINHOST = 0 (off), 1 (on), auto (on when free RAM covers the page-locked copy + headroom).
-// Unset = off (a card preset may set it). LLAMA_INK_HOST_ARENA / LLAMA_INK_HOST_PIN, when set, win over it.
-int pinhost_mode() {
-    const char * v = getenv("LLAMA_PINHOST");
-    if (!v || !*v) {
-        return 0;
-    }
-    if (strcmp(v, "auto") == 0) {
-        return 2;
-    }
-    if (strcmp(v, "0") != 0 && strcmp(v, "1") != 0) {
-        LLAMA_LOG_WARN("%s: [PINHOST] LLAMA_PINHOST=%s: expected 0, 1 or auto; off\n", __func__, v);
-        return 0;
-    }
-    return v[0] == '1' ? 1 : 0;
-}
 
 #ifdef __linux__
 // kB value of a /proc/meminfo field, -1 if absent
@@ -207,6 +202,168 @@ void ink_host_add_pinned(ink_host_state & st, uintptr_t lo, uintptr_t hi) {
     r.pinned.emplace_back(lo, hi);
 }
 
+#ifdef __linux__
+void ink_host_apply_thp(void * ptr, size_t total, const char * tag) {
+    const int thp = ink_host_env("LLAMA_INK_HOST_THP", 1);
+    const size_t free_huge = ink_host_free_huge_bytes();
+    if (thp > 0) {
+        if (thp == 1 && free_huge < total / 2) {
+            LLAMA_LOG_WARN("%s: [%s] no huge pages: %.1f GiB of free 2 MiB blocks for a %.1f GiB buffer "
+                    "(LLAMA_INK_HOST_THP=2 asks anyway)\n", __func__, tag, free_huge / 1073741824.0, total / 1073741824.0);
+#ifdef MADV_NOHUGEPAGE
+            madvise(ptr, total, MADV_NOHUGEPAGE);
+#endif
+        } else if (madvise(ptr, total, MADV_HUGEPAGE) != 0) {
+            LLAMA_LOG_WARN("%s: [%s] madvise(MADV_HUGEPAGE) failed: %s\n", __func__, tag, strerror(errno));
+        }
+    } else {
+#ifdef MADV_NOHUGEPAGE
+        madvise(ptr, total, MADV_NOHUGEPAGE);
+#endif
+    }
+}
+#endif
+
+}
+
+// Explicit low-level switches take precedence, including a value of 0.
+bool llama_ink_host_has_overrides() {
+    const auto set = [](const char * n) { const char * v = getenv(n); return v != nullptr && *v != '\0'; };
+    return set("LLAMA_INK_HOST_ARENA") || set("LLAMA_INK_HOST_PIN");
+}
+
+llama_pinhost_mode llama_ink_host_mode() {
+    const char * v = getenv("LLAMA_PINHOST");
+    if (v == nullptr || *v == '\0' || strcmp(v, "0") == 0) {
+        return llama_pinhost_mode::off;
+    }
+    if (strcmp(v, "1") == 0) {
+        return llama_pinhost_mode::on;
+    }
+    if (strcmp(v, "auto") == 0) {
+        return llama_pinhost_mode::automatic;
+    }
+    LLAMA_LOG_WARN("%s: [PINHOST] LLAMA_PINHOST=%s: expected 0, 1 or auto; off\n", __func__, v);
+    return llama_pinhost_mode::off;
+}
+
+bool llama_ink_host_direct_enabled() {
+    if (const char * v = getenv("LLAMA_PINHOST_DIRECT"); v != nullptr && *v != '\0') {
+        return atoi(v) != 0;
+    }
+#ifdef _WIN32
+    return true;
+#else
+    return false;
+#endif
+}
+
+double llama_ink_host_headroom() {
+    const char * hr = getenv("LLAMA_PINHOST_HEADROOM_MIB");
+    if (hr && *hr) {
+        return std::max(0.0, atof(hr)) * 1048576.0;
+    }
+#ifdef __linux__
+    const double total = std::max(0LL, pinhost_meminfo_kb("MemTotal:")) * 1024.0;
+#else
+    const double total = (double) llama_moe_arena::total_memory();
+#endif
+    return std::max(4.0 * 1073741824.0, total * 0.10);
+}
+
+std::vector<ggml_tensor *> llama_ink_host_layer_experts(const llama_layer & layer) {
+    return ink_host_layer_experts_impl(layer);
+}
+
+void llama_ink_host_layout_layer(const std::vector<ggml_tensor *> & experts, ggml_backend_buffer_type_t buft_dev,
+        size_t align, llama_ink_host_layer_layout & out) {
+    out = {};
+    size_t off = 0;
+    for (ggml_tensor * t : experts) {
+        if (off > SIZE_MAX - align) {
+            out = {};
+            return;
+        }
+        off = GGML_PAD(off, align);
+        out.offs.push_back(off);
+        // Compact slot allocation even when host nb[2] is strided; pass a compact descriptor to get_alloc_size.
+        ggml_tensor tmp = *t;
+        tmp.nb[2] = (size_t) t->nb[1] * (size_t) t->ne[1];
+        tmp.nb[3] = tmp.nb[2] * (size_t) t->ne[2];
+        const size_t packed = (size_t) t->nb[1] * (size_t) t->ne[1] * (size_t) t->ne[2];
+        const size_t device_alloc = buft_dev ? ggml_backend_buft_get_alloc_size(buft_dev, &tmp) : packed;
+        if (device_alloc > SIZE_MAX - 512) {
+            out = {};
+            return;
+        }
+        const size_t alloc = std::max(packed, buft_dev ? device_alloc + 512 : packed);
+        if (off > SIZE_MAX - alloc) {
+            out = {};
+            return;
+        }
+        out.tails.push_back(alloc - packed);
+        off += alloc;
+    }
+    out.span = off;
+}
+
+size_t llama_ink_host_page_size() {
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (size_t) si.dwPageSize;
+#else
+    const long page = sysconf(_SC_PAGESIZE);
+    return page > 0 ? (size_t) page : 4096;
+#endif
+}
+
+void * llama_ink_host_alloc(size_t size) {
+    if (size == 0) {
+        return nullptr;
+    }
+#ifdef _WIN32
+    return VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#elif defined(__linux__)
+    constexpr size_t huge = 2ull << 20;
+    if (size <= SIZE_MAX - huge) {
+        const size_t padded = size + huge;
+        void * raw = mmap(nullptr, padded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw == MAP_FAILED) {
+            return nullptr;
+        }
+        // 2 MiB aligned so Linux THP can back the direct buffer cleanly, matching LLAMA_INK_HOST_ARENA
+        const uintptr_t start = (uintptr_t) raw;
+        const uintptr_t aligned = (start + huge - 1) & ~(uintptr_t) (huge - 1);
+        if (aligned > start) {
+            munmap(raw, aligned - start);
+        }
+        const uintptr_t end = aligned + size;
+        const uintptr_t raw_end = start + padded;
+        if (raw_end > end) {
+            munmap((void *) end, raw_end - end);
+        }
+        ink_host_apply_thp((void *) aligned, size, "PINHOST");
+        return (void *) aligned;
+    }
+    void * ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return ptr == MAP_FAILED ? nullptr : ptr;
+#else
+    void * ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return ptr == MAP_FAILED ? nullptr : ptr;
+#endif
+}
+
+void llama_ink_host_free(void * ptr, size_t size) {
+    if (ptr == nullptr) {
+        return;
+    }
+#ifdef _WIN32
+    (void) size;
+    VirtualFree(ptr, 0, MEM_RELEASE);
+#else
+    munmap(ptr, size);
+#endif
 }
 
 bool llama_ink_host_pinned(const void * ptr, size_t size) {
@@ -241,21 +398,67 @@ size_t llama_ink_host_layer_span(const void * ptr, ggml_backend_buffer_type_t bu
 }
 
 void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_t buft_dev) {
-    bool want_arena = ink_host_env("LLAMA_INK_HOST_ARENA", 0) != 0;
-    bool want_pin   = ink_host_env("LLAMA_INK_HOST_PIN", 0) != 0;
-    const auto set = [](const char * n) { const char * v = getenv(n); return v != nullptr && *v != '\0'; };
-    const bool explicit_flags = set("LLAMA_INK_HOST_ARENA") || set("LLAMA_INK_HOST_PIN");
-    const int pinhost = explicit_flags ? 0 : pinhost_mode();
-    if (model.ink_host || model.hparams.n_expert == 0) {
+    if (model.ink_host_pin() || model.hparams.n_expert == 0) {
         return;
     }
-    if (!want_arena && !want_pin && pinhost == 0) {
+    if (const auto * ink_buf = model.ink_host_buffer()) {
+        if (!ink_buf->mem || ink_buf->pin_mode == llama_pinhost_mode::off) {
+            return;
+        }
+        // The loader read the experts into their final host buffer. The model owns that RAM.
+        auto state = std::make_shared<ink_host_state>();
+        model.ink_host_pin_set(state);
+        state->arena = ink_buf->mem.get();
+        state->arena_size = ink_buf->size;
+        state->owns_arena = false;
+        const auto mode = ink_buf->pin_mode;
+        if (mode == llama_pinhost_mode::automatic) {
+            if (ink_buf->mlocked) {
+                LLAMA_LOG_WARN("%s: [PINHOST] auto off: the model is mlocked; experts stay unpinned (LLAMA_PINHOST=1 forces)\n", __func__);
+                return;
+            }
+            const double avail = (double) llama_moe_arena::available_memory();
+            const double need = llama_ink_host_headroom();
+            if (avail < need) {
+                LLAMA_LOG_WARN("%s: [PINHOST] auto off (post-load free RAM below headroom): %.2f GiB of host experts stay in "
+                        "unpinned anonymous RAM (may swap), free RAM %.1f GiB, need %.1f GiB; LLAMA_PINHOST=0 turns it off\n", __func__,
+                        ink_buf->size / 1073741824.0, avail / 1073741824.0, need / 1073741824.0);
+                return;
+            }
+        }
+        ggml_backend_reg_t reg = ink_host_cuda_reg();
+        auto pin = reg ? (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin") : nullptr;
+        const int64_t t0 = ggml_time_us();
+        if (pin && pin(state->arena, state->arena_size)) {
+            state->pins.push_back(state->arena);
+            ink_host_add_pinned(*state, (uintptr_t) state->arena, (uintptr_t) state->arena + state->arena_size);
+            if (buft_dev) {
+                auto & r = registry();
+                std::lock_guard<std::mutex> lk(r.mtx);
+                for (const auto & span : ink_buf->spans) {
+                    r.spans[(char *) state->arena + span.first] = { span.second, buft_dev };
+                }
+            }
+            LLAMA_LOG_WARN("%s: [PINHOST] %.2f GiB of host experts page-locked in their final direct buffer (%zu layers, pin %d) in %.0f ms\n",
+                    __func__, ink_buf->size / 1073741824.0, ink_buf->spans.size(), static_cast<int>(mode),
+                    (ggml_time_us() - t0) / 1000.0);
+        } else {
+            LLAMA_LOG_WARN("%s: [PINHOST] cannot page-lock the %.2f GiB direct expert buffer; experts stay in pageable anonymous RAM\n",
+                    __func__, ink_buf->size / 1073741824.0);
+        }
+        return;
+    }
+
+    bool want_arena = ink_host_env("LLAMA_INK_HOST_ARENA", 0) != 0;
+    bool want_pin   = ink_host_env("LLAMA_INK_HOST_PIN", 0) != 0;
+    const auto pinhost = llama_ink_host_has_overrides() ? llama_pinhost_mode::off : llama_ink_host_mode();
+    if (!want_arena && !want_pin && pinhost == llama_pinhost_mode::off) {
         if (const char * thp_env = getenv("LLAMA_INK_HOST_THP"); thp_env && *thp_env) {
             LLAMA_LOG_WARN("%s: [INKHOST] LLAMA_INK_HOST_THP=%s ignored: requires LLAMA_INK_HOST_ARENA=1\n", __func__, thp_env);
         }
         return;
     }
-    if (!want_arena && pinhost == 0) { // PINHOST auto may still pick the arena below
+    if (!want_arena && pinhost == llama_pinhost_mode::off) { // PINHOST auto may still pick the arena below
         if (const char * thp_env = getenv("LLAMA_INK_HOST_THP"); thp_env && *thp_env) {
             LLAMA_LOG_WARN("%s: [INKHOST] LLAMA_INK_HOST_THP=%s ignored: requires LLAMA_INK_HOST_ARENA=1\n", __func__, thp_env);
         }
@@ -265,7 +468,7 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
     std::vector<std::vector<ggml_tensor *>> layers;
     std::vector<std::vector<ggml_tensor *>> arena_layers;
     for (const auto & layer : model.layers) {
-        auto experts = ink_host_layer_experts(layer);
+        auto experts = ink_host_layer_experts_impl(layer);
         if (experts.empty() || !std::all_of(experts.begin(), experts.end(), ink_host_weight) ||
                 std::find(layers.begin(), layers.end(), experts) != layers.end()) {
             continue;
@@ -281,7 +484,7 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
         return;
     }
     bool in_place_ro = true;
-    if (pinhost != 0) {
+    if (pinhost != llama_pinhost_mode::off) {
         // fork (PINHOST): page-lock the host experts so MoE cache misses and prompt streaming upload them by DMA instead
         // of the driver's staged pageable copies. An mmap'd model (file pages, which the driver will not register read
         // only) is first copied into an anonymous arena (LLAMA_INK_HOST_ARENA path), so mmap loading stays; anonymous
@@ -325,15 +528,12 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
         if (!why && pinhost_status_kb("VmLck:") > 0) {
             why = "the model is mlocked";
         }
-        const long long total_kb = pinhost_meminfo_kb("MemTotal:");
-        const char * hr = getenv("LLAMA_PINHOST_HEADROOM_MIB");
-        const double headroom = hr && *hr ? std::max(0.0, atof(hr)) * 1048576.0 :
-                std::max(4.0 * 1073741824.0, total_kb > 0 ? total_kb * 1024.0 * 0.10 : 0.0);
+        const double headroom = llama_ink_host_headroom();
         // cgroup-aware free RAM (the MoE arena's probe). An arena is a new copy; anonymous experts pinned in place are
         // already resident, so only the headroom has to be free
         const double avail = (double) llama_moe_arena::available_memory();
         const double need  = (file_backed ? (double) bytes : 0.0) + headroom;
-        if (!why && pinhost == 2 && avail < need) {
+        if (!why && pinhost == llama_pinhost_mode::automatic && avail < need) {
             why = "not enough free RAM";
         }
         LLAMA_LOG_WARN("%s: [PINHOST] %s%s%s: %.2f GiB of host experts (%s), free RAM %.1f GiB, need %.1f GiB "
@@ -344,7 +544,7 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
 #else
         // no RAM probe and no arena off Linux: auto stays off, LLAMA_PINHOST=1 pins writable experts in place
         // (cudaHostRegisterReadOnly is Linux-only, so use writable registration here; mmap stays unpinned on failure)
-        if (!why && pinhost == 2) {
+        if (!why && pinhost == llama_pinhost_mode::automatic) {
             why = "auto needs Linux";
         }
         LLAMA_LOG_WARN("%s: [PINHOST] %s: %.2f GiB of host experts%s; LLAMA_PINHOST=0 turns it off\n", __func__,
@@ -353,16 +553,16 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
 #endif
         if (why != nullptr) {
             // decided once per model: a later context (drafter, second slot set) must not repoint live experts
-            model.ink_host = std::make_shared<ink_host_state>();
+            model.ink_host_pin_set(std::make_shared<ink_host_state>());
             return;
         }
         want_pin   = true;
         want_arena = file_backed;
     }
     auto state = std::make_shared<ink_host_state>();
-    model.ink_host = state;
+    model.ink_host_pin_set(state);
 
-    const size_t page = 4096;
+    const size_t page = llama_ink_host_page_size();
 
     if (want_arena) {
         if (arena_layers.empty()) {
@@ -408,6 +608,7 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
                 }
                 state->arena = (void *) aligned;
                 state->arena_size = total;
+                state->owns_arena = true;
 
                 const int thp = ink_host_env("LLAMA_INK_HOST_THP", 1);
                 const size_t free_huge = ink_host_free_huge_bytes();

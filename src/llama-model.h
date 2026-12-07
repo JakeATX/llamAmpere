@@ -23,6 +23,7 @@ struct llama_ple_cache;
 struct llama_ple_warm;
 struct llama_model_loader;
 struct llama_model;
+struct llama_ink_host_buffer;
 struct ggml_moe_cache_tensor_desc;
 
 // available models
@@ -1168,9 +1169,6 @@ struct llama_model {
     mutable std::atomic<size_t> prefetch_inflight{0};
     mutable std::mutex prefetch_mtx;
 
-    // fork (INKMISS): host expert arena / page-locking state (llama-ink-host.cpp), set only by LLAMA_INK_HOST_ARENA/_PIN
-    mutable std::shared_ptr<void> ink_host;
-
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
 
@@ -1253,6 +1251,11 @@ struct llama_model {
     // 0 = off, -1 = unknown (no_alloc pass: its conditions are checked)
     void load_head_hotword(int head2_state);
     size_t drop_moe_bank_host_copies(); // arena bytes released
+
+    // fork (PINHOST): direct expert buffer and its registration; both live in pimpl for the whole model/borrower lifetime
+    const llama_ink_host_buffer * ink_host_buffer() const;
+    std::shared_ptr<void> ink_host_pin() const;
+    void ink_host_pin_set(std::shared_ptr<void> state) const;
 
     virtual void load_stats  (llama_model_loader & ml) = 0;
     virtual void load_hparams(llama_model_loader & ml) = 0;
