@@ -57,6 +57,7 @@
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/mmvq-kq-tc.cuh"
+#include "ggml-cuda/kqtc-fast.cuh"
 #include "ggml-cuda/mmvq-kqrows.cuh"
 #include "ggml-cuda/mmvf-rows.cuh"
 #include "ggml-cuda/small-gemv.cuh"
@@ -14351,7 +14352,7 @@ static int ggml_cuda_try_ai8h_swiglu(ggml_backend_cuda_context & ctx, ggml_cgrap
 // [Q4F-Q8P-GLU] Opt-in fused planar Q8_0 gate + up + SwiGLU for T = 2..8 (GGML_CUDA_Q4F_Q8P_GLU=1, default off).
 // Stream-independent (zero scratch/SMEM/shared-cache), so it engages on both Stream 0 and [VSHX] Stream 1.
 static int ggml_cuda_try_q4f_q8p_glu(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
-    if (!ggml_cuda_q4f_q8p_glu_enabled() || !ggml_cuda_q8p_active()) {
+    if (!(ggml_cuda_q4f_q8p_glu_enabled() && ggml_cuda_q8p_active()) && !ggml_cuda_kqtc_q5k_fast_enabled()) {
         return 0;
     }
     if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
@@ -14376,7 +14377,8 @@ static int ggml_cuda_try_q4f_q8p_glu(ggml_backend_cuda_context & ctx, ggml_cgrap
     const ggml_tensor * uw   = up->src[0];
     const ggml_tensor * src1 = gate->src[1];
     if (gw == nullptr || uw == nullptr || src1 == nullptr ||
-            gw->type != GGML_TYPE_Q8_0 || uw->type != GGML_TYPE_Q8_0 ||
+            !((gw->type == GGML_TYPE_Q8_0 && uw->type == GGML_TYPE_Q8_0 && ggml_cuda_q4f_q8p_glu_enabled() && ggml_cuda_q8p_active()) ||
+              (gw->type == GGML_TYPE_Q5_K && uw->type == GGML_TYPE_Q5_K && ggml_cuda_kqtc_q5k_fast_enabled())) ||
             src1->ne[1] < 2 || src1->ne[1] > 8 || src1->ne[2] != 1 || src1->ne[3] != 1) {
         return 0;
     }
@@ -14388,6 +14390,9 @@ static int ggml_cuda_try_q4f_q8p_glu(ggml_backend_cuda_context & ctx, ggml_cgrap
     int out_nodes[] = { i + 2 };
     if (ink_overlap(glu, src1) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1)) {
         return 0;
+    }
+    if (gw->type == GGML_TYPE_Q5_K && uw->type == GGML_TYPE_Q5_K) {
+        return ggml_cuda_kqtc_q5k_glu_launch(ctx, gw, uw, src1, glu) ? 2 : 0;
     }
     return ggml_cuda_q4f_q8p_glu_launch(ctx, gw, uw, src1, glu) ? 2 : 0;
 }
@@ -19859,7 +19864,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (n_dglu > 0) {
             return n_dglu;
         }
-        if (node->src[0] && node->src[0]->type == GGML_TYPE_Q8_0) {
+        if (node->src[0] && (node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_Q5_K)) {
             const int n_q8g = ggml_cuda_try_q4f_q8p_glu(*cuda_ctx, cgraph, i);
             if (n_q8g > 0) {
                 cuda_ctx->fusion_stats.mul_mat_glu++;
@@ -24752,10 +24757,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     i += 2;
                     continue;
                 }
-                if (ok && ggml_cuda_q4f_q8p_glu_enabled() &&
+                if (ok &&
                         gate->op == GGML_OP_MUL_MAT && up->op == GGML_OP_MUL_MAT &&
                         gate->src[0] && up->src[0] &&
-                        gate->src[0]->type == GGML_TYPE_Q8_0 && up->src[0]->type == GGML_TYPE_Q8_0 &&
+                        ((ggml_cuda_q4f_q8p_glu_enabled() && gate->src[0]->type == GGML_TYPE_Q8_0 && up->src[0]->type == GGML_TYPE_Q8_0) ||
+                         (ggml_cuda_kqtc_q5k_fast_enabled() && gate->src[0]->type == GGML_TYPE_Q5_K && up->src[0]->type == GGML_TYPE_Q5_K)) &&
                         gate->src[1] == up->src[1] && glu_n >= 2 && glu_n <= 8 &&
                         ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU) {
                     add_alloc_deps(i, i + 2);
