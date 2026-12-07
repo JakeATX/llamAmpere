@@ -1,6 +1,8 @@
 #include "llama-mmap.h"
 
 #include "llama-impl.h"
+#include "llama-ple-prefetch.h"
+#include "llama-moe-arena.h"
 
 #include "ggml.h"
 
@@ -740,6 +742,9 @@ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t li
 #endif
 
 struct llama_mmap::impl {
+    // [WINRELEASE] set when the backing view is gone (Windows: after the last unmap_fragment)
+    bool released_flag = false;
+
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
 
@@ -854,6 +859,28 @@ struct llama_mmap::impl {
 #elif defined(_WIN32)
     HANDLE hMapping = nullptr;
 
+    // [WINRELEASE] the file view is released once every range the mapping covered has been unmapped.
+    // Windows counts a section view's touched pages in the process working set and its commit in
+    // PrivateMemorySize64 even for a read-only FILE_MAP_READ view, so a fully uploaded model file
+    // (all tensors copied to the GPU) would otherwise keep its whole size charged for the life of
+    // the model. released_flag marks the view gone; the object stays alive but addr() is dead.
+    llama_mmap::ranges live_ranges; // what the view still backs, [first, last) within the file
+
+    void release_view() {
+        if (released_flag) {
+            return;
+        }
+        if (addr && !UnmapViewOfFile(addr)) {
+            LLAMA_LOG_WARN("warning: UnmapViewOfFile failed: %s\n", llama_format_win_err(GetLastError()).c_str());
+        }
+        if (hMapping && !CloseHandle(hMapping)) {
+            LLAMA_LOG_WARN("warning: CloseHandle failed: %s\n", llama_format_win_err(GetLastError()).c_str());
+        }
+        addr = nullptr;
+        hMapping = nullptr;
+        released_flag = true;
+    }
+
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges,
             llama_mmap::prefetch_limit limit, void * limit_data) {
         GGML_UNUSED(numa);
@@ -877,10 +904,39 @@ struct llama_mmap::impl {
             throw std::runtime_error(format("MapViewOfFile failed: %s", llama_format_win_err(error).c_str()));
         }
 
+        // [WINRELEASE] the view initially backs the whole file; unmap_fragment() subtracts from this
+        live_ranges.push_back({ 0, size });
+
         if (limit && prefetch) { prefetch = std::min(prefetch, limit(std::min(size, prefetch), limit_data)); }
 
         if (prefetch > 0) {
 #if _WIN32_WINNT >= 0x602
+            // [WINPF] an unbudgeted whole-file prefetch (prefetch == (size_t) -1) pulls every byte of the
+            // model file into the working set at boot; on a host whose RAM cannot hold the model that fills
+            // the standby list and collapses ullAvailPhys before a single token is processed. Cap the boot
+            // read-ahead with the spare-RAM budget the fit path uses (80% of what is free above a 5 GiB
+            // floor; 0 when little is free), so tensors about to be uploaded stream in at read speed while
+            // the standby list stays within what the host can keep. LLAMA_MMAP_BOOT_PREFETCH=1 restores the
+            // unbudgeted whole-file read-ahead; =0 skips the boot prefetch entirely.
+            size_t prefetch_bytes = std::min(size, prefetch);
+            const char * boot_env = getenv("LLAMA_MMAP_BOOT_PREFETCH");
+            const bool boot_forced = boot_env && atoi(boot_env) != 0;
+            if (prefetch == (size_t) -1 && !boot_forced) {
+                if (boot_env && std::strcmp(boot_env, "0") == 0) {
+                    prefetch_bytes = 0;
+                } else {
+                    uint64_t available = 0;
+                    try { available = llama_moe_arena::available_memory(); }
+                    catch (...) { /* Unknown RAM: no boot read-ahead. */ }
+                    prefetch_bytes = std::min(prefetch_bytes, llama_mmap_prefetch_budget(available));
+                }
+                if (prefetch_bytes < std::min(size, prefetch)) {
+                    LLAMA_LOG_INFO("boot PrefetchVirtualMemory capped to %zu of %zu MiB (spare-RAM budget; "
+                            "LLAMA_MMAP_BOOT_PREFETCH=1 restores the old whole-file read-ahead)\n",
+                            prefetch_bytes >> 20, std::min(size, prefetch) >> 20);
+                }
+            }
+
             BOOL (WINAPI *pPrefetchVirtualMemory) (HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
             HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
 
@@ -888,7 +944,7 @@ struct llama_mmap::impl {
 
             if (pPrefetchVirtualMemory) {
                 std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
-                for (const auto & range : ranges_complement(lazy_ranges, std::min(size, prefetch))) {
+                for (const auto & range : ranges_complement(lazy_ranges, prefetch_bytes)) {
                     WIN32_MEMORY_RANGE_ENTRY entry;
                     entry.VirtualAddress = (char *) addr + range.first;
                     entry.NumberOfBytes  = (SIZE_T) (range.second - range.first);
@@ -907,11 +963,33 @@ struct llama_mmap::impl {
     }
 
     void unmap_fragment(size_t first, size_t last) {
-        GGML_UNUSED(first);
-        GGML_UNUSED(last);
+        if (released_flag) {
+            return;
+        }
+        // subtract [first, last) from the live ranges; when nothing is left, release the whole view
+        llama_mmap::ranges res;
+        for (const auto & range : live_ranges) {
+            if (range.second <= first || range.first >= last) {
+                res.push_back(range);
+                continue;
+            }
+            if (range.first < first) {
+                res.push_back({ range.first, first });
+            }
+            if (range.second > last) {
+                res.push_back({ last, range.second });
+            }
+        }
+        live_ranges = std::move(res);
+        if (live_ranges.empty()) {
+            release_view();
+        }
     }
 
     ~impl() {
+        if (released_flag) {
+            return;
+        }
         if (hMapping) {
             if (addr) {
                 if (!UnmapViewOfFile(addr)) {
@@ -959,6 +1037,8 @@ size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+
+bool llama_mmap::released() const { return pimpl->released_flag; }
 
 void llama_mmap::remap_private_writable(llama_file * file, size_t first, size_t last) {
 #ifdef _POSIX_MAPPED_FILES
@@ -1143,7 +1223,8 @@ void llama_prefetch(llama_memory_ranges mr, std::atomic<size_t> * remaining, uin
 
 #if defined(_WIN32)
     using prefetch_virtual_memory_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
-    static const auto pPrefetchVirtualMemory = (prefetch_virtual_memory_t) (void *) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
+    // [PLEMT] one resolution shared with the PLE prefetch readers (llama_ple_prefetch::resolve_win_prefetch)
+    static const auto pPrefetchVirtualMemory = (prefetch_virtual_memory_t) llama_ple_prefetch::resolve_win_prefetch();
     if (!pPrefetchVirtualMemory) {
         return;
     }
@@ -1175,6 +1256,17 @@ void llama_prefetch(llama_memory_ranges mr, std::atomic<size_t> * remaining, uin
 
     uintptr_t begin = 0, end = 0;
 #if defined(_WIN32)
+    // [PLEMT] opt-in, same knob as the Linux branch below: LLAMA_PREFETCH_THREADS=N issues the merged ranges from N
+    // threads, each calling PrefetchVirtualMemory with its own batch of entries, so the SSD queue stays full while
+    // one thread's batch is being processed. Reads only; one call below when N is 1 or unset.
+    static const int n_threads = [] {
+        const char * v = getenv("LLAMA_PREFETCH_THREADS");
+        const int n = v ? std::max(1, std::min(64, atoi(v))) : 1;
+        if (n > 1) {
+            LLAMA_LOG_INFO("llama_prefetch: [PLEMT] %d threads (LLAMA_PREFETCH_THREADS)\n", n);
+        }
+        return n;
+    }();
     // collect the mr and prefetch them in one call, so the reads can be issued concurrently
     std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
     auto issue = [&]() {
@@ -1270,9 +1362,40 @@ void llama_prefetch(llama_memory_ranges mr, std::atomic<size_t> * remaining, uin
     }
 #endif
 #if defined(_WIN32)
-    if (!entries.empty() && !pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0)) {
-        LLAMA_LOG_WARN("llama_prefetch: PrefetchVirtualMemory failed: %s\n",
-                llama_format_win_err(GetLastError()).c_str());
+    if (!entries.empty()) {
+        // [PLEMT] split the collected entries across the worker threads (same ~1K entries per thread floor as the
+        // Linux branch); one PrefetchVirtualMemory call per thread keeps the single-thread path unchanged.
+        const size_t n_t = std::min<size_t>((size_t) n_threads, std::min<size_t>(entries.size(), (entries.size() + 1023) / 1024));
+        auto issue_batch = [&](size_t a, size_t b) {
+            if (a < b && !pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) (b - a), entries.data() + a, 0)) {
+                LLAMA_LOG_WARN("llama_prefetch: PrefetchVirtualMemory failed: %s\n",
+                        llama_format_win_err(GetLastError()).c_str());
+            }
+        };
+        if (n_t <= 1) {
+            issue_batch(0, entries.size());
+        } else {
+            std::atomic<bool> failed{false};
+            auto work = [&](size_t t) {
+                const size_t a = entries.size() * t / n_t;
+                const size_t b = entries.size() * (t + 1) / n_t;
+                if (a >= b || failed.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                if (!pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) (b - a), entries.data() + a, 0)) {
+                    failed = true;
+                }
+            };
+            std::vector<std::thread> workers;
+            workers.reserve(n_t - 1);
+            for (size_t t = 1; t < n_t; ++t) {
+                workers.emplace_back(work, t);
+            }
+            work(0);
+            for (auto & w : workers) {
+                w.join();
+            }
+        }
     }
 #endif
 #else
