@@ -25241,8 +25241,10 @@ struct test_lsa_unit_select : public test_case {
 static ggml_tensor * lsa_comp_chain(ggml_context * ctx, ggml_tensor * ok0, ggml_tensor * lse, ggml_tensor * q,
         ggml_tensor * kmv, ggml_tensor * vmv, ggml_tensor * nd, int64_t H_kv, float scale, float cbias) {
     const int64_t D = q->ne[0], H = q->ne[1], T = q->ne[2], nbs = nd->ne[0], Dv = vmv->ne[0]/H_kv;
-    ggml_tensor * Kb = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, kmv, D, H_kv, nbs), 0, 2, 1, 3));
-    ggml_tensor * Vb = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, vmv, Dv, H_kv, nbs), 1, 2, 0, 3));
+    ggml_tensor * kmv_c = kmv->type == GGML_TYPE_Q8_0 ? ggml_cast(ctx, kmv, GGML_TYPE_F32) : kmv;
+    ggml_tensor * vmv_c = vmv->type == GGML_TYPE_Q8_0 ? ggml_cast(ctx, vmv, GGML_TYPE_F32) : vmv;
+    ggml_tensor * Kb = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, kmv_c, D, H_kv, nbs), 0, 2, 1, 3));
+    ggml_tensor * Vb = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, vmv_c, Dv, H_kv, nbs), 1, 2, 0, 3));
     ggml_tensor * qp = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));
     ggml_tensor * ks = ggml_mul_mat(ctx, Kb, qp);
     ggml_prec_set_acc(ks, GGML_PREC_F32);
@@ -26112,12 +26114,13 @@ struct test_lsa_r2_mass : public test_case {
 
 struct test_lsa_comp_merge : public test_case {
     const int64_t nbs, T, H, H_kv, D, zero_all;
+    const ggml_type mtype;
     static constexpr float scale = 0.0625f, cbias = 0.25f;
 
-    test_lsa_comp_merge(int64_t nbs, int64_t T, int64_t H, int64_t H_kv, int64_t D, int64_t zero_all = 0)
-        : nbs(nbs), T(T), H(H), H_kv(H_kv), D(D), zero_all(zero_all) {}
+    test_lsa_comp_merge(int64_t nbs, int64_t T, int64_t H, int64_t H_kv, int64_t D, int64_t zero_all = 0, ggml_type mtype = GGML_TYPE_F16)
+        : nbs(nbs), T(T), H(H), H_kv(H_kv), D(D), zero_all(zero_all), mtype(mtype) {}
 
-    std::string vars() override { return VARS_TO_STR6(nbs, T, H, H_kv, D, zero_all); }
+    std::string vars() override { return VARS_TO_STR6(nbs, T, H, H_kv, D, zero_all) + ",mtype=" + ggml_type_name(mtype); }
     std::string op_desc(ggml_tensor *) override { return "LSA_COMP_MERGE"; }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 1.0; }
@@ -26138,8 +26141,8 @@ struct test_lsa_comp_merge : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * kmv = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, D*H_kv, nbs + 3); // mean cache wider than nbs
-        ggml_tensor * vmv = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, D*H_kv, nbs + 3);
+        ggml_tensor * kmv = ggml_new_tensor_2d(ctx, mtype, D*H_kv, nbs + 3); // mean cache wider than nbs
+        ggml_tensor * vmv = ggml_new_tensor_2d(ctx, mtype, D*H_kv, nbs + 3);
         ggml_tensor * q   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, H, T);
         ggml_tensor * ok0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D*H, T);
         ggml_tensor * lse = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T);
@@ -42274,14 +42277,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_lsa_r2_mass(GGML_TYPE_F16, 4100, 9, 256, 24, 4, 10)); // T > 8 declined by CUDA supports_op (checked in support mode; skipped in single-backend test)
     // [LSA] fused compensation merge vs CPU and vs the COMP=2 chain (100K / 200K blocks, decode/verify/prefill-tail
     // widths, Swift heads 24/4 x 256; G = 8 x 128; a small odd case; no stand-in at all)
-    for (int64_t nbs : {784, 1568, 37}) {
-        for (int64_t T : {1, 5, 17}) {
-            test_cases.emplace_back(new test_lsa_comp_merge(nbs, T, 24, 4, 256));
+    for (ggml_type mt : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t nbs : {784, 1568, 37}) {
+            for (int64_t T : {1, 5, 17}) {
+                test_cases.emplace_back(new test_lsa_comp_merge(nbs, T, 24, 4, 256, 0, mt));
+            }
         }
+        test_cases.emplace_back(new test_lsa_comp_merge(1568, 5, 32, 4, 128, 0, mt));
+        test_cases.emplace_back(new test_lsa_comp_merge(300, 3, 6, 6, 64, 0, mt));
+        test_cases.emplace_back(new test_lsa_comp_merge(784, 5, 24, 4, 256, 1, mt));
     }
-    test_cases.emplace_back(new test_lsa_comp_merge(1568, 5, 32, 4, 128));
-    test_cases.emplace_back(new test_lsa_comp_merge(300, 3, 6, 6, 64));
-    test_cases.emplace_back(new test_lsa_comp_merge(784, 5, 24, 4, 256, 1));
 
     add_inkattn_cases(test_cases, false);
     add_inkmu_cases(test_cases);

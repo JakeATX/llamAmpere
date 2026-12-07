@@ -118,6 +118,7 @@ const llama_lsa_config & llama_lsa_cfg() {
         c.idx_q4    = lsa_env_i64("LLAMA_LSA_IDX_Q4",    0) != 0 && c.idx_cache;
         c.idx_skip_dense = lsa_env_i64("LLAMA_LSA_IDX_SKIP_DENSE", 0) != 0;
         c.mean_chunks = lsa_env_i64("LLAMA_LSA_MEAN_CHUNKS", 0) != 0;
+        c.mean_q8   = lsa_env_i64("LLAMA_LSA_MEAN_Q8",   0) != 0;
         c.sj_compact = lsa_env_i64("LLAMA_LSA_SJ_COMPACT", 0) != 0;
         if (c.sj_compact) {
             llama_lsa_setenv("GGML_SJKVARN_COMPACT_MAX_BOUND", "262144", 0); // the kept set is 10-20K cells; ggml's default cap is 4096
@@ -290,7 +291,7 @@ static std::string llama_lsa_describe_cfg(const llama_lsa_config & c) {
     std::ostringstream os;
     os << "mode=" << names[c.mode] << " keep=" << c.keep << " keep_frac=" << c.keep_frac << " sinks=" << c.sinks
        << " window=" << c.window << " bucket=" << c.bucket << " max_rows=" << c.max_rows << " min_pos=" << c.min_pos
-       << " graph_reuse=" << (c.graph_reuse ? 1 : 0) << " fa_sparse=" << (c.fa_sparse ? 1 : 0) << " shared=" << (c.shared_union ? 3 : c.shared ? (c.shared_max ? 2 : 1) : 0) << " smax_chain=" << (c.smax_chain ? 1 : 0) << " elig=" << (c.elig_drop ? 1 : 0) << " pick_every=" << c.pick_every << " pick_check=" << (c.pick_check ? 1 : 0) << " blist_lean=" << (c.blist_lean ? 1 : 0) << " packed=" << (c.packed ? 1 : 0) << " blk_list=" << (c.blk_list ? 1 : 0) << " vk=" << (c.vk ? 1 : 0) << " fast=" << (c.fast ? 1 : 0) << " idx_cache=" << (c.idx_cache ? 1 : 0) << " idx_q8=" << (c.idx_q8 ? 1 : 0) << " idx_q4=" << (c.idx_q4 ? 1 : 0) << " idx_skip_dense=" << (c.idx_skip_dense ? 1 : 0) << " mean_chunks=" << (c.mean_chunks ? 1 : 0) << " sj_compact=" << (c.sj_compact ? 1 : 0) << " block=" << c.block << " block_tau=" << c.block_tau << " block_sum=" << (c.block_sum ? c.block_sum_mode : 0) << " comp=" << (c.comp ? (c.comp_fast ? 2 : 1) : 0) << " comp_bias=" << c.comp_bias << (c.comp_drop ? " comp_drop=1" : "") << (c.comp_var ? " comp_var=1" : "") << " comp_max_t=" << c.comp_max_t << " comp_lb=" << (c.comp_lb ? 1 : 0) << " blk_mask_legacy=" << (c.blk_mask_legacy ? 1 : 0) << " comp_cnt_legacy=" << (c.comp_cnt_legacy ? 1 : 0) << " comp_cnt_exp=" << (c.comp_cnt_exp ? 1 : 0) << " rec_blk=" << (c.rec_blk ? 1 : 0) << " fused_sel=" << (c.fused_sel ? 1 : 0) << " unit_op=" << (c.unit_op ? 1 : 0) << " fused_comp=" << (c.fused_comp ? 1 : 0) << " ring=" << (c.ring_legacy ? std::string("legacy") : std::to_string(c.ring_rows)) << " blk_lse=" << (c.blk_lse ? 1 : 0) << " refine=" << c.refine << " refine_mult=" << c.refine_mult << " refine_sh=" << (c.refine_sh ? 1 : 0) << " blist_fine=" << (c.blist_min_unit < 16 ? 1 : 0) << " dump=" << (c.dump.empty() ? 0 : 1) << " sj_skip=" << (c.sj_skip ? 1 : 0) << " per_head=" << (c.per_head ? 1 : 0) << " resident=" << c.resident << " res_auto=" << (c.resident_auto ? 1 : 0) << " layers=" << (c.layers.empty() ? "all" : c.layers)
+       << " graph_reuse=" << (c.graph_reuse ? 1 : 0) << " fa_sparse=" << (c.fa_sparse ? 1 : 0) << " shared=" << (c.shared_union ? 3 : c.shared ? (c.shared_max ? 2 : 1) : 0) << " smax_chain=" << (c.smax_chain ? 1 : 0) << " elig=" << (c.elig_drop ? 1 : 0) << " pick_every=" << c.pick_every << " pick_check=" << (c.pick_check ? 1 : 0) << " blist_lean=" << (c.blist_lean ? 1 : 0) << " packed=" << (c.packed ? 1 : 0) << " blk_list=" << (c.blk_list ? 1 : 0) << " vk=" << (c.vk ? 1 : 0) << " fast=" << (c.fast ? 1 : 0) << " idx_cache=" << (c.idx_cache ? 1 : 0) << " idx_q8=" << (c.idx_q8 ? 1 : 0) << " idx_q4=" << (c.idx_q4 ? 1 : 0) << " idx_skip_dense=" << (c.idx_skip_dense ? 1 : 0) << " mean_chunks=" << (c.mean_chunks ? 1 : 0) << " mean_q8=" << (c.mean_q8 ? 1 : 0) << " sj_compact=" << (c.sj_compact ? 1 : 0) << " block=" << c.block << " block_tau=" << c.block_tau << " block_sum=" << (c.block_sum ? c.block_sum_mode : 0) << " comp=" << (c.comp ? (c.comp_fast ? 2 : 1) : 0) << " comp_bias=" << c.comp_bias << (c.comp_drop ? " comp_drop=1" : "") << (c.comp_var ? " comp_var=1" : "") << " comp_max_t=" << c.comp_max_t << " comp_lb=" << (c.comp_lb ? 1 : 0) << " blk_mask_legacy=" << (c.blk_mask_legacy ? 1 : 0) << " comp_cnt_legacy=" << (c.comp_cnt_legacy ? 1 : 0) << " comp_cnt_exp=" << (c.comp_cnt_exp ? 1 : 0) << " rec_blk=" << (c.rec_blk ? 1 : 0) << " fused_sel=" << (c.fused_sel ? 1 : 0) << " unit_op=" << (c.unit_op ? 1 : 0) << " fused_comp=" << (c.fused_comp ? 1 : 0) << " ring=" << (c.ring_legacy ? std::string("legacy") : std::to_string(c.ring_rows)) << " blk_lse=" << (c.blk_lse ? 1 : 0) << " refine=" << c.refine << " refine_mult=" << c.refine_mult << " refine_sh=" << (c.refine_sh ? 1 : 0) << " blist_fine=" << (c.blist_min_unit < 16 ? 1 : 0) << " dump=" << (c.dump.empty() ? 0 : 1) << " sj_skip=" << (c.sj_skip ? 1 : 0) << " per_head=" << (c.per_head ? 1 : 0) << " resident=" << c.resident << " res_auto=" << (c.resident_auto ? 1 : 0) << " layers=" << (c.layers.empty() ? "all" : c.layers)
        << " keep_frac_layers=" << (c.keep_frac_layers.empty() ? "none" : c.keep_frac_layers)
        << " keep_sched=" << (c.keep_sched.empty() ? "none" : c.keep_sched) << " resident_mib=" << c.resident_mib << " sticky=" << c.resident_sticky
        << " topp=" << c.topp << " topp_tau=" << c.topp_tau << " topp_min=" << c.topp_min << " stats=" << (c.stats ? 1 : 0) << " recall=" << (c.recall ? 1 : 0)
@@ -1067,21 +1068,25 @@ bool llama_lsa_mean_get(const ggml_tensor * kcache, int64_t dk, int64_t dv, int6
         return false;
     }
     if (!en.km) {
+        const ggml_type mtype = (llama_lsa_cfg().mean_q8 && !rot &&
+                dk % ggml_blck_size(GGML_TYPE_Q8_0) == 0 && dv % ggml_blck_size(GGML_TYPE_Q8_0) == 0)
+            ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
         ggml_init_params ip = { /*.mem_size =*/ 4*ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
         ggml_context * ctx = ggml_init(ip);
-        ggml_tensor * k = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, dk, n_blk);
-        ggml_tensor * v = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, dv, n_blk);
+        ggml_tensor * k = ggml_new_tensor_2d(ctx, mtype, dk, n_blk);
+        ggml_tensor * v = ggml_new_tensor_2d(ctx, mtype, dv, n_blk);
         ggml_format_name(k, "lsa_kmean_%s", kcache->name);
         ggml_format_name(v, "lsa_vmean_%s", kcache->name);
         if (n_ring > 0) {
-            en.kr = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, dk, n_ring);
-            en.vr = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, dv, n_ring);
+            en.kr = ggml_new_tensor_2d(ctx, mtype, dk, n_ring);
+            en.vr = ggml_new_tensor_2d(ctx, mtype, dv, n_ring);
             ggml_format_name(en.kr, "lsa_kring_%s", kcache->name);
             ggml_format_name(en.vr, "lsa_vring_%s", kcache->name);
         }
         en.buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
         if (!en.buf) {
             LLAMA_LOG_ERROR("%s: cannot allocate the LSA block-mean cache, compensation off for %s\n", __func__, kcache->name);
+            ggml_free(ctx);
             lsa_means().erase(kcache);
             return false;
         }
@@ -1092,8 +1097,8 @@ bool llama_lsa_mean_get(const ggml_tensor * kcache, int64_t dk, int64_t dv, int6
         en.ctx = ctx;
         en.name = std::string(kcache->name) + (rot ? "#rot" : "");
         en.rot  = rot;
-        LLAMA_LOG_INFO("%s: LSA block-mean cache for %s: %lld blocks, ring %lld rows (%.1f MiB)\n", __func__, kcache->name,
-                (long long) n_blk, (long long) n_ring, ggml_backend_buffer_get_size(en.buf)/1048576.0);
+        LLAMA_LOG_INFO("%s: LSA block-mean cache for %s: %lld blocks, ring %lld rows %s (%.1f MiB)\n", __func__, kcache->name,
+                (long long) n_blk, (long long) n_ring, ggml_type_name(mtype), ggml_backend_buffer_get_size(en.buf)/1048576.0);
     }
     *km    = en.km;
     *vm    = en.vm;
@@ -1386,8 +1391,16 @@ void llama_lsa_idx_state_write(llama_io_write_i & io, int64_t n_rows,
         }
     }
     std::sort(means.begin(), means.end(), [](const lsa_mean_save & a, const lsa_mean_save & b) { return a.name < b.name; });
+    bool means_typed = false;
+    for (const auto & m : means) {
+        if (m.km->type != GGML_TYPE_F16 || m.vm->type != GGML_TYPE_F16 ||
+                m.kr->type != GGML_TYPE_F16 || m.vr->type != GGML_TYPE_F16) {
+            means_typed = true;
+            break;
+        }
+    }
     const uint32_t version = LSA_IDX_STATE_VERSION_MAP;
-    const uint32_t flags = means.empty() ? 0 : 1;
+    const uint32_t flags = (means.empty() ? 0u : 1u) | (means_typed ? 2u : 0u);
     const auto identity = lsa_map_identity();
     const uint32_t n = (uint32_t) valid.size();
     io.write(&LSA_IDX_STATE_MAGIC, sizeof(uint32_t));
@@ -1418,10 +1431,15 @@ void llama_lsa_idx_state_write(llama_io_write_i & io, int64_t n_rows,
         for (const auto & m : means) {
             const int64_t dk = m.km->ne[0], dv = m.vm->ne[0];
             const int64_t nb = std::min<int64_t>((n_rows + B - 1)/B, m.km->ne[1]); // the partial tail block too
+            const int32_t mtype = (int32_t) m.km->type;
+            GGML_ASSERT(m.vm->type == m.km->type && m.kr->type == m.km->type && m.vr->type == m.km->type);
             io.write_string(m.name);
             io.write(&dk, sizeof(dk));
             io.write(&dv, sizeof(dv));
             io.write(&nb, sizeof(nb));
+            if (flags & 2) {
+                io.write(&mtype, sizeof(mtype));
+            }
             io.write_tensor(m.km, 0, (size_t) nb*m.km->nb[1]);
             io.write_tensor(m.vm, 0, (size_t) nb*m.vm->nb[1]);
             io.write_tensor(m.kr, 0, ggml_nbytes(m.kr)); // rows of the tail block that later ubatches re-read
@@ -1484,7 +1502,7 @@ static void lsa_sum_from_host(const ggml_tensor * t, int64_t n_rows) {
 // version 3 tail: block means + staging rings per K cache tensor; a layer that does not match this process (LSA or
 // compensation off, other -ub or block size) is skipped and its compensation stays off until a restart at position 0
 static void lsa_means_state_read(llama_io_read_i & io, int64_t n_rows,
-        const std::unordered_set<const ggml_tensor *> & filter) {
+        const std::unordered_set<const ggml_tensor *> & filter, bool means_typed) {
     uint32_t nm = 0;
     int64_t  ring_n = 0, B = 0;
     io.read(&nm,     sizeof(nm));
@@ -1500,15 +1518,22 @@ static void lsa_means_state_read(llama_io_read_i & io, int64_t n_rows,
     for (uint32_t i = 0; i < nm; ++i) {
         std::string name;
         int64_t dk = 0, dv = 0, nb = 0;
+        int32_t mtype = (int32_t) GGML_TYPE_F16;
         io.read_string(name);
         io.read(&dk, sizeof(dk));
         io.read(&dv, sizeof(dv));
         io.read(&nb, sizeof(nb));
-        if (dk <= 0 || dk > 65536 || dv <= 0 || dv > 65536 || nb <= 0 || nb > (n_rows + B - 1)/B) {
+        if (means_typed) {
+            io.read(&mtype, sizeof(mtype));
+        }
+        if (dk <= 0 || dk > 65536 || dv <= 0 || dv > 65536 || nb <= 0 || nb > (n_rows + B - 1)/B ||
+                (mtype != GGML_TYPE_F16 && mtype != GGML_TYPE_Q8_0) ||
+                dk % ggml_blck_size((ggml_type) mtype) != 0 || dv % ggml_blck_size((ggml_type) mtype) != 0) {
             throw std::runtime_error("corrupt LSA block-mean state layer");
         }
-        const size_t fp16 = sizeof(ggml_fp16_t);
-        const size_t nbytes = (size_t) nb*(dk + dv)*fp16 + (size_t) ring_n*(dk + dv)*fp16;
+        const size_t rk = ggml_row_size((ggml_type) mtype, dk);
+        const size_t rv = ggml_row_size((ggml_type) mtype, dv);
+        const size_t nbytes = (size_t) nb*(rk + rv) + (size_t) ring_n*(rk + rv);
         lsa_mean_entry * en = nullptr;
         if (on) {
             auto & s = lsa_idx();
@@ -1521,6 +1546,8 @@ static void lsa_means_state_read(llama_io_read_i & io, int64_t n_rows,
                 }
                 auto & e = it.second;
                 if (e.km && e.kr && name == e.name && e.km->ne[0] == dk && e.vm->ne[0] == dv &&
+                        e.km->type == (ggml_type) mtype && e.vm->type == (ggml_type) mtype &&
+                        e.kr->type == (ggml_type) mtype && e.vr->type == (ggml_type) mtype &&
                         e.km->ne[1] >= nb && e.kr->ne[1] == ring_n && (!en || e.touch > en->touch)) {
                     en = &e;
                 }
@@ -1594,7 +1621,7 @@ void llama_lsa_idx_state_read(llama_io_read_i & io,
         std::array<uint8_t, SHA256_DIGEST_SIZE> identity;
         io.read(&flags, sizeof(flags));
         io.read(identity.data(), identity.size());
-        if (flags & ~1u) {
+        if ((flags & ~3u) || ((flags & 2u) && !(flags & 1u))) {
             throw std::runtime_error("corrupt LSA index cache state flags");
         }
         if (on && identity != lsa_map_identity()) {
@@ -1673,7 +1700,7 @@ void llama_lsa_idx_state_read(llama_io_read_i & io,
                 (long long) n_rows, version);
     }
     if (flags & 1) {
-        lsa_means_state_read(io, n_rows, filter);
+        lsa_means_state_read(io, n_rows, filter, (flags & 2) != 0);
     }
 }
 

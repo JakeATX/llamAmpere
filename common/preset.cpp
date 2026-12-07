@@ -98,8 +98,9 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         common_card_preset tiny {
             "8dense", "2026-11-17.4", "checked for v0.7.1", "", {
                 {"--ctx-size", "204800"}, {"--parallel", "1"}, {"--batch-size", "4096"},
-                // 0.7.2.1: 512 keeps 204800 and prefills faster; stage 128 pays for it (V07/UB512/RESULT.md).
-                {"--ubatch-size", "512"}, {"--gpu-layers", "99"}, {"--flash-attn", "on"},
+                // 0.8.2 (FIT8D-LSAMEAN): 384 (3 LSA blocks, dynamic ub ladder ON) + Q8 block-mean cache + 256-row carry ring
+                // + fused Q8 compensation merge keeps 204,800 ctx <= 7,692 MiB headless cap with full LSA resident/stage/ahead.
+                {"--ubatch-size", "384"}, {"--gpu-layers", "99"}, {"--flash-attn", "on"},
                 // 0.7.2.1: RAM + disk prompt cache at their defaults, warm-prefill on (V07/CACHE8).
                 // Kill switches: --cache-ram 0, --no-cache-disk, --no-warm-prefill.
                 {"--fit", "on"}, {"--warm-prefill", "1"},
@@ -121,8 +122,9 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 {"LLAMA_LSA_BLOCK", "128"}, {"LLAMA_LSA_BLOCK_TAU", "2"},
                 {"LLAMA_LSA_SJ_SKIP", "1"}, {"LLAMA_LSA_REFINE", "128"},
                 {"LLAMA_LSA_REFINE_SH", "1"},
-                {"LLAMA_LSA_REFINE_MULT", "2"}, {"LLAMA_LSA_RING_ROWS", "512"},
-                {"LLAMA_LSA_MEAN_CHUNKS", "1"}, {"LLAMA_RESERVE_VERIFY_ROWS", "7"},
+                {"LLAMA_LSA_REFINE_MULT", "2"}, {"LLAMA_LSA_RING_ROWS", "256"},
+                {"LLAMA_LSA_MEAN_CHUNKS", "1"}, {"LLAMA_LSA_MEAN_Q8", "1"}, {"LLAMA_LSA_FUSED_COMP", "1"},
+                {"LLAMA_RESERVE_VERIFY_ROWS", "7"},
                 {"GGML_ALLOC_GROW_PCT", "1"},
                 {"LLAMA_LSA_FUSED_SEL", "1"}, {"LLAMA_LSA_COMP", "2"},
                 {"LLAMA_LSA_COMP_LB", "1"}, {"LLAMA_LSA_GRAPH_REUSE", "0"},
@@ -305,7 +307,8 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // 0 = the model's 24 GB ceiling from the arch table (ceiling_24g/batch_24g on a 24 GB-class card, as with no
         // preset): 24dense one slot (qwen35 2048 = the arg.cpp one-slot rule; models without a row 4096) and 24ink
         // (INKUB: inkling2 2048, 1024 when the fit leaves < LLAMA_INK_UB2048_MIB). 24dense several slots 1024;
-        // 16dense 4096, 10dense 2048 (verified 8,934 <= 9,216 MiB); 8dense/12dense stay at 512 until dense UBLOAN lands
+        // 16dense 4096, 10dense 2048 (verified 8,934 <= 9,216 MiB); 12dense stays at 512 and 8dense uses 384 (keeps 8 GB
+        // headless peak <= 7,692 MiB with full resident LSA + Q8 mean cache) until dense UBLOAN lands
         // (raising ub_cap sizes the static SJ-KVaRN staging ring by 2*ub_cap -> +74/+171.5 MiB even when ub drops to 512);
         // 8ink/10ink 1024 (UBCEIL2048 LOSS: decode -6.6%/-5.6% at 2048, the expert cache shrinks); 12ink 2048 (INKSTREAM X2);
         // 24ink-mu4 512 (MU100K-FIT; 1024 waits on AUDIT3 d174).
@@ -314,7 +317,8 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
             card.ub_cap    = (n == "24dense" || n == "24ink") ? 0 :
                              (n == "16dense" || n == "8qwen4" || n == "10qwen4" || n == "12qwen4") ? 4096 :
                              (n == "10dense" || n == "12ink") ? 2048 :
-                             (n == "8ink" || n == "10ink") ? 1024 : 512;
+                             (n == "8ink" || n == "10ink") ? 1024 :
+                             (n == "8dense") ? 384 : 512;
             card.ub_cap_mu = n == "24dense" ? 1024 : 0;
         }
         // fork (PRESET-CEILINGS): LLAMA_PRESET_UB_CEILING=<rows> (opt-in, 64..4096; unset, 0 or out of range = the table
@@ -369,8 +373,8 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 continue; // fork (INKSMALL2): Inkling profiles keep their own version and the model's sampling defaults
             }
             // 8dense and 12dense: CUDA graphs back on (HOSTGAP08 gates, V07/HOSTGAP08/RESULT.md)
-            card.version = card.name == "16dense" ? "2026-11-28.1" : card.name == "8dense" ? "2026-12-03.1" : // AHEADON
-                card.name == "12dense" ? "2026-11-21.1" : "2026-11-17.6";
+            card.version = card.name == "16dense" ? "2026-11-28.1" : card.name == "8dense" ? "2026-12-07.1" : // FIT8D-LSAMEAN
+                card.name == "12dense" ? "2026-12-07.1" : "2026-11-17.6"; // FIT12D-250K
             card.options.insert(card.options.end(), {
                 {"--temp", "1.0"}, {"--top-k", "20"}, {"--top-p", "0.95"}, {"--min-p", "0"}
             });
@@ -390,7 +394,13 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
             if (card.name == "10dense") {
                 card.options.front().second = "180224";
             } else if (card.name == "12dense") {
-                card.options.front().second = "196608";
+                // fork (FIT12D-250K): keep 262,144 ctx (>= 250K rule) headed under 11,264 MiB by sizing LSA resident
+                // strip slots to 180 MiB (bit-exact vs 300 MiB: misses read the pinned host master). Headless keeps 300.
+                for (auto & kv : card.env) {
+                    if (kv.first == "LLAMA_LSA_RESIDENT_MIB") {
+                        kv.second = "180.0";
+                    }
+                }
             }
         }
         return cards;
