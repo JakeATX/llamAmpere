@@ -28,6 +28,7 @@
 #include "ggml-cuda/binbcast.cuh"
 #include "ggml-cuda/clamp.cuh"
 #include "ggml-cuda/hc-gate-pre.cuh"
+#include "ggml-cuda/hc-prefill-fast.cuh"
 #include "ggml-cuda/col2im-1d.cuh"
 #include "ggml-cuda/concat.cuh"
 #include "ggml-cuda/conv-transpose-1d.cuh"
@@ -20098,6 +20099,27 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int n_ew = ggml_cuda_try_fuse_q4p_ew(*cuda_ctx, cgraph, i, ggml_cuda_compute_forward, is_local);
         if (n_ew >= 0) {
             return n_ew;
+        }
+    }
+
+    // [HC-PF-FAST] fused Q8_0/Q6_K hyper-connection prefill pipeline (GGML_CUDA_HC_PREFILL_FAST=0 disables)
+    if (node->op == GGML_OP_DSV4_HC_POST || node->op == GGML_OP_RMS_NORM) {
+        const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
+            if (t == nullptr || t->data == nullptr) {
+                return false;
+            }
+            while (t->view_src != nullptr) {
+                t = t->view_src;
+            }
+            if (t->buffer == nullptr || !ggml_backend_buffer_is_cuda(t->buffer)) {
+                return false;
+            }
+            const auto * bctx = static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context);
+            return bctx != nullptr && bctx->device == c.device;
+        };
+        const int n_hcpf = ggml_cuda_try_fuse_hc_prefill(*cuda_ctx, cgraph, i, is_local);
+        if (n_hcpf >= 0) {
+            return n_hcpf;
         }
     }
 
