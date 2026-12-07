@@ -76,6 +76,9 @@ struct llama_moe_arena {
     // (limit = min(memory.max, memory.high)). With no group limit it is MemAvailable, as before.
     // LLAMA_RAM_AVAIL_SOURCE=meminfo skips the group check.
     static size_t available_memory();
+    // Windows only: physical RAM minus the current commit charge, in MiB (-1 when unavailable). The budget for
+    // private committed memory (VirtualLock, cudaHostAlloc, arenas); read-only file mappings do not consume it.
+    static int64_t commit_headroom_mib();
     struct ram_view {
         uint64_t meminfo   = 0;          // MemAvailable
         uint64_t cgroup    = UINT64_MAX; // tightest group headroom; UINT64_MAX = no limit found

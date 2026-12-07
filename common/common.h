@@ -935,6 +935,11 @@ struct common_params {
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
     bool mmproj_host_weights = false;           // keep projector weights in pinned host memory, compute on GPU
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
+    // Encode images on the GPU even when the projector does not fit alongside
+    // the model: hand the LLM's idle compute buffers back for the duration of
+    // the encode (llama_sched_release()), run the projector there, then give
+    // the memory straight back. Only meaningful with mmproj_use_gpu = false.
+    bool mmproj_vram_swap = false;
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
@@ -1777,8 +1782,11 @@ struct common_prompt_checkpoint {
     // (optional) id of the task that created the checkpoint
     int id_task = -1;
 
-    // [CKPTDYN] made at a message boundary (LLAMA_SERVER_CKPT_BRANCH): eviction and RAM thinning keep these first
+    // [CKPTDYN] made at a message boundary (LLAMA_SERVER_CKPT_BRANCH / LLAMA_CKPT_MSG): eviction and RAM thinning keep these first
     bool branch = false;
+
+    // [CKMSG] pinned checkpoint (end of first system message, LLAMA_CKPT_MSG): kept by eviction and RAM thinning
+    bool pinned = false;
 
     llama_pos pos_min;
     llama_pos pos_max;
