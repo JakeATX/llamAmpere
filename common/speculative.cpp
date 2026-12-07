@@ -2611,8 +2611,31 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // (a request at temperature <= 0 is verified by id-match, so its walk stays greedy)
                 const bool sample = is_dflash2 && params.probabilistic && dp.result_q && dp.temp > 0.0f;
 
-                // greedy keeps temperature 1, sampling uses the target's
-                const float temp = sample ? dp.temp : 1.0f;
+                // greedy keeps temperature 1, sampling uses the target's (optionally scaled by LLAMA_DFLASH2_TSCALE;
+                // exact p/q rejection sampling accepts any positive finite proposal scale with zero output shift)
+                static const float dflash2_tscale = [] {
+                    const char * e = getenv("LLAMA_DFLASH2_TSCALE");
+                    if (e == nullptr || *e == '\0') {
+                        return 1.0f;
+                    }
+                    char * end = nullptr;
+                    const float v = std::strtof(e, &end);
+                    if (end == e || *end != '\0' || !std::isfinite(v) || v <= 0.0f) {
+                        return 1.0f;
+                    }
+                    return v;
+                }();
+                const float raw_temp = dp.temp * dflash2_tscale;
+                const float temp = sample
+                    ? ((std::isfinite(raw_temp) && raw_temp > 0.0f) ? raw_temp : dp.temp)
+                    : 1.0f;
+                if (sample && dflash2_tscale != 1.0f) {
+                    static std::atomic<bool> logged_tscale{false};
+                    if (!logged_tscale.exchange(true, std::memory_order_relaxed)) {
+                        LOG_INF("%s: DFlash2 proposal temperature scale ENGAGED (LLAMA_DFLASH2_TSCALE=%.3f): effective q temp %.3f\n",
+                                __func__, (double) dflash2_tscale, (double) temp);
+                    }
+                }
 
                 if (sample && dflash2_seed[seq_id] != dp.seed) {
                     dflash2_seed[seq_id] = dp.seed;

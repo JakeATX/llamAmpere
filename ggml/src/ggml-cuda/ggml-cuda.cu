@@ -153,6 +153,7 @@
 #include "ggml-cuda/q8p-glu-q4f.cuh"
 #include "ggml-cuda/moeg-q4p.cuh"
 #include "ggml-cuda/mtp-draft-fast.cuh"
+#include "ggml-cuda/dflash2-sel.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows-sjkvarn-rot.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -4771,7 +4772,8 @@ static bool ggml_cuda_tensor_is_draft_tag(const ggml_tensor * t) {
                strcmp(t->name, "inp_target_features") == 0;
     }
     if (c == 'd') {
-        return strcmp(t->name, "dspine_lattice") == 0;
+        return strcmp(t->name, "dspine_lattice") == 0 ||
+               strcmp(t->name, "dflash2_lattice") == 0;
     }
     return false;
 }
@@ -19787,14 +19789,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT) {
+    ggml_tensor * node = cgraph->nodes[i];
+    if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_FILL) {
+        const int n_df2 = ggml_cuda_try_fuse_dflash2_sel(*cuda_ctx, cgraph, i);
+        if (n_df2 > 0) {
+            return n_df2;
+        }
+    }
+    if (node->op == GGML_OP_MUL_MAT) {
         const int n_ru = ggml_cuda_try_fuse_q4_router_union(cuda_ctx, cgraph, i);
         if (n_ru > 0) {
             return n_ru;
         }
     }
 
-    ggml_tensor * node = cgraph->nodes[i];
     // [MTP-DRAFT-FAST] Opt-in fast MTP draft fusions (GGML_CUDA_MTP_DRAFT_FAST=1, default OFF).
     if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_CPY || node->op == GGML_OP_FILL) &&
             cuda_ctx->stream_context().concurrent_events.empty() &&
@@ -22388,6 +22396,7 @@ static void ggml_cuda_shexp_side_events_ensure(const ggml_backend_cuda_context *
 }
 
 static std::atomic<size_t> g_cuda_aux_last_runs{0};
+static std::atomic<uint64_t> g_cuda_graph_replays{0};
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 static thread_local bool g_cuda_test_aux_global_capture = false;
 #endif
@@ -23899,6 +23908,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
         }
         if (!cuda_graph_update_required) {
             cuda_ctx->fusion_stats.cuda_graph_replays++;   // a launch with no host-side op code run this eval
+            g_cuda_graph_replays.fetch_add(1, std::memory_order_relaxed);
         }
         ggml_cuda_moe_cache_device_graph_record(cuda_ctx->device, cuda_graph_update_required, cgraph);
 #else
@@ -24594,6 +24604,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
     if (!disable_fusion && ggml_cuda_mtp_draft_fast_enabled()) {
         ggml_cuda_mtp_draft_fast_optimize(cgraph, params);
+    }
+
+    if (!disable_fusion) {
+        ggml_cuda_dflash2_sel_optimize(cgraph, params);
     }
 
     if (!disable_fusion) {
@@ -27087,6 +27101,17 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_cuda_mtp_draft_fast_fire_count") == 0) {
         return (void *) ggml_cuda_mtp_draft_fast_fire_count;
+    }
+    if (strcmp(name, "ggml_cuda_dflash2_head_fire_count") == 0) {
+        return (void *) ggml_cuda_dflash2_head_fire_count;
+    }
+    if (strcmp(name, "ggml_cuda_dflash2_sel_fire_count") == 0) {
+        return (void *) ggml_cuda_dflash2_sel_fire_count;
+    }
+    if (strcmp(name, "ggml_cuda_graph_replay_count") == 0) {
+        return (void *) +[]() -> uint64_t {
+            return g_cuda_graph_replays.load(std::memory_order_relaxed);
+        };
     }
     if (strcmp(name, "ggml_backend_cuda_aux_stream_get_last_runs") == 0) {
         return (void *) +[]() -> size_t {

@@ -4,6 +4,7 @@
 #include "q8p.cuh"
 #include "q8a16.cuh"
 #include "bf16-det.cuh"
+#include "dflash2-sel.cuh"
 #include "head2.cuh"
 #include "head-topk.cuh"
 #include "hc-q8-exact.cuh"
@@ -200,7 +201,10 @@ static bool q8p_name_is_embedding(const char * name) {
     }
     return strstr(name, "token_embd") != nullptr ||
            strstr(name, "embed_tokens") != nullptr ||
-           strstr(name, "tok_embd") != nullptr;
+           strstr(name, "tok_embd") != nullptr ||
+           strstr(name, "selector_predecessor") != nullptr ||
+           strstr(name, "selector_successor") != nullptr ||
+           strstr(name, "dspine_codebook") != nullptr;
 }
 
 static bool q8p_name_is_output_head(const char * name) {
@@ -459,9 +463,10 @@ ggml_cuda_q8p_excl ggml_cuda_q8p_check_eligible(const ggml_tensor * w, int * out
         return GGML_CUDA_Q8P_EXCL_EMBEDDING;
     }
 
-    // Output heads claimed by HEAD2, HEAD_TOPK, or NK_DENSE_TC stay in GGUF layout.
+    // Output heads claimed by HEAD2, HEAD_TOPK, DFLASH2_HEAD_TOPK, or NK_DENSE_TC stay in GGUF layout.
     if ((ggml_cuda_head2_active() && q8p_name_is_output_head(w->name)) ||
             (ggml_cuda_head_topk_mode() >= 2 && q8p_name_is_output_head(w->name)) ||
+            (ggml_cuda_dflash2_head_topk_enabled() && strcmp(w->name, "draft_vocab_compact") == 0) ||
             (!allow_non_weights && ggml_cuda_nk_dense_tc_takes_rows(M))) {
         return GGML_CUDA_Q8P_EXCL_HEAD_CLAIMED;
     }

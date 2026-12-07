@@ -8635,10 +8635,17 @@ build_graph:
     // LLAMA_DSPINE_PIPE>0 (opt-in): a DSpine/DFlash2 drafter keeps its feature-inject graph (slot 0) apart from the draft graph (slot 1).
     // Matches common/speculative.cpp (is_dflash2 = dflash_selector_top_k > 0, which sets logits=false on draft too).
     const bool is_dflash2_model   = model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_selector_top_k > 0;
-    const bool dflash_split_slots = dspine_pipe_mode() > 0 && is_dflash2_model;
+    // [DFLASH2] LLAMA_DFLASH2_PLAN_SLOTS (default on, =0 off): split inject (slot 0 + slots 2..25) and draft
+    // (slot 1 + slots 26..40) scheduler plans so varying accept widths / block depths reuse CUDA graphs cleanly.
+    static const bool dflash2_plan_slots_env = [] {
+        const char * v = getenv("LLAMA_DFLASH2_PLAN_SLOTS");
+        return v == nullptr || strcmp(v, "0") != 0;
+    }();
+    const bool dflash_split_slots = (dspine_pipe_mode() > 0 || dflash2_plan_slots_env) && is_dflash2_model;
     const int  want_slot          = dflash_split_slots ? ((ubatch.embd || ubatch.embd_row) ? 0 : 1) : (n_outputs > 0 ? 1 : 0);
     const bool use_plan_slots = (plan_slots_env &&
-        (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || (dspark_plan_slots_env && model.arch == LLM_ARCH_DFLASH))) || use_vgraph;
+        (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || (dspark_plan_slots_env && model.arch == LLM_ARCH_DFLASH) ||
+         (dflash2_plan_slots_env && is_dflash2_model))) || use_vgraph;
     if (use_plan_slots && !graph_reuse_disable && !b1_cur.active &&
             !cparams.pipeline_parallel) {
         if (gf_res_prev_active == nullptr) {
@@ -8672,6 +8679,13 @@ build_graph:
                 !cparams.mtp_chain && n_outputs == 0 && ubatch.n_tokens >= 2 && ubatch.n_tokens <= 16) {
             // Q4S-PIPESTOP: keep one allocated catch-up graph per verify width (slots 2..16; slot 0 = prompt/other, slot 1 = draft)
             want = (int) ubatch.n_tokens;
+        } else if (dflash2_plan_slots_env && is_dflash2_model && !cparams.training) {
+            if ((ubatch.embd || ubatch.embd_row) && ubatch.n_tokens >= 1 && ubatch.n_tokens <= 24) {
+                want = 1 + (int) ubatch.n_tokens; // slots 2..25: DFlash2 KV injection widths 1..24
+            } else if (!(ubatch.embd || ubatch.embd_row) && ubatch.token && n_outputs == 0 &&
+                    ubatch.n_tokens >= 2 && ubatch.n_tokens <= 16) {
+                want = 24 + (int) ubatch.n_tokens; // slots 26..40: DFlash2 draft block widths 2..16
+            }
         } else if (dgraph_env && model.arch == LLM_ARCH_DFLASH && !dflash_split_slots) {
             if (want_slot == 0 && (ubatch.embd || ubatch.embd_row) && ubatch.n_tokens >= 1 && ubatch.n_tokens <= 8) {
                 want = 7 + (int) ubatch.n_tokens;
@@ -8681,7 +8695,12 @@ build_graph:
         }
         if (ggml_backend_sched_plan_select(sched.get(), want)) {
             dg_slot = want >= 2 && !use_vgraph ? want : -1;
-            if (dg_slot > 0 && model.arch == LLM_ARCH_DFLASH) {
+            if (dg_slot > 0 && is_dflash2_model) {
+                static std::atomic<int> dflash2_slots_logged{-1};
+                if (llama_log_once(dflash2_slots_logged)) {
+                    LLAMA_LOG_INFO("%s: [DFLASH2] per-width CUDA graph plan slots enabled (inject slots 2..25, draft slots 26..40)\n", __func__);
+                }
+            } else if (dg_slot > 0 && model.arch == LLM_ARCH_DFLASH) {
                 static std::atomic<int> dgraph_logged{-1};
                 if (llama_log_once(dgraph_logged)) {
                     LLAMA_LOG_INFO("%s: DSpark DGRAPH ENGAGED (LLAMA_DSPARK_DGRAPH=1): one kept drafter graph per inject row count / walk depth\n", __func__);
@@ -8710,6 +8729,8 @@ build_graph:
             gf_res_prev_epoch  = valid ? plan_epoch[want] : 0;
         } else {
             plan_res.fill(nullptr);
+            gf_res_prev_active = nullptr;
+            gf_res_prev_epoch  = 0;
         }
     }
     auto * res = vg_slot > 0 ? get_gf_res_vg(vg_slot)
