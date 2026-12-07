@@ -44,7 +44,7 @@ using rq4::magic_i2f;
 
 template <uint32_t MULT>
 static __device__ __forceinline__ uint32_t lv1_u(const uint32_t s) {
-    return __dp4a(s * MULT, 0x40404040u, 128u - 32768u);
+    return ai4k::dp4a_u32(s * MULT, 0x40404040u, 128u - 32768u);
 }
 
 static __device__ __forceinline__ uint32_t pack4_b1(
