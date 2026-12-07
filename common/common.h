@@ -576,7 +576,7 @@ struct common_params_speculative {
             return (uint32_t) n_rs_seq_override;
         }
 
-        constexpr uint32_t n_rs_seq_ngram_max = 8;
+        constexpr uint32_t n_rs_seq_ngram_max = 16;
 
         uint32_t n = 0;
         for (auto t : types) {

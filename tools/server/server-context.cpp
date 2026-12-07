@@ -9329,6 +9329,18 @@ private:
                         if (const int dm = draft_budget[slot.id] < 0 ? spec_depth_mix::get().pick() : 0; dm > 0) {
                             n_draft_req = std::min(n_draft_req, dm);
                         }
+                        // On hybrid/recurrent targets with in-place rollback snapshots (RS), cap ngram-mod drafts
+                        // to n_rs_seq (unless --spec-n-rs-seq overrides) so misses roll back in-place instead of
+                        // triggering 100 ms/round full GDN checkpoint save + restore + replay stalls.
+                        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                                params_base.speculative.n_rs_seq_override < 0 &&
+                                std::find(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                                    COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != params_base.speculative.types.end()) {
+                            const int rs_cap = (int) llama_n_rs_seq(ctx_tgt);
+                            if (rs_cap > 0) {
+                                n_draft_req = std::min(n_draft_req, rs_cap);
+                            }
+                        }
 
                         slot.spec_n_draft_req = n_draft_req;
                         common_speculative_get_draft_params(spec.get(), slot.id) = {

@@ -62,6 +62,7 @@ struct common_speculative_copy_params {
     bool    first_src_all = false; // LLAMA_SPEC_COPY_FIRST_SRC=all: matches may start in the reply (default: prompt only)
     int32_t first_start = 4;  // LLAMA_SPEC_COPY_FIRST_START: first span of a run (doubles per full accept)
     int32_t first_cool  = 4;  // LLAMA_SPEC_COPY_FIRST_COOL:  rounds without a span after a poor one (0 = none)
+    int32_t first_hot_min = 0; // adaptive hot-copy match length once a full copy span hits (0 = off)
     static constexpr int32_t FIRST_MAX = 128;
 
     static constexpr int32_t TAIL_MAX = 16;
@@ -102,7 +103,7 @@ struct common_speculative_copy_params {
     }
 
     // copy-first knobs; `first` is the resolved span cap (0 = off)
-    void set_first(int32_t n, int32_t min_override = 0, int32_t start_override = 0) {
+    void set_first(int32_t n, int32_t min_override = 0, int32_t start_override = 0, int32_t hot_min = 0) {
         first       = std::max(0, std::min(n, FIRST_MAX));
         first_min   = min_override > 0
             ? std::max(2, std::min(64, min_override))
@@ -111,6 +112,9 @@ struct common_speculative_copy_params {
             ? std::max(1, std::min(FIRST_MAX, start_override))
             : env_int("LLAMA_SPEC_COPY_FIRST_START", first_start, 1, FIRST_MAX);
         first_cool  = env_int("LLAMA_SPEC_COPY_FIRST_COOL",  first_cool,  0, COOL_MAX);
+        const char * adapt_env = std::getenv("LLAMA_SPEC_COPY_FIRST_ADAPT");
+        const bool adapt_off = adapt_env && (std::strcmp(adapt_env, "0") == 0 || std::strcmp(adapt_env, "off") == 0 || std::strcmp(adapt_env, "false") == 0);
+        first_hot_min = (!adapt_off && hot_min > 0 && hot_min < first_min) ? std::max(2, hot_min) : 0;
         const char * src = std::getenv("LLAMA_SPEC_COPY_FIRST_SRC");
         first_src_all = src != nullptr && std::strcmp(src, "all") == 0;
     }
@@ -352,27 +356,28 @@ struct common_speculative_copy_first_index {
 
 inline std::vector<llama_token> common_speculative_copy_first_propose(
         const common_speculative_copy_params & cp, const llama_token * hist, int32_t n, llama_token id_last, int32_t n_span,
-        int32_t n_src = -1, common_speculative_copy_first_index * index = nullptr) {
+        int32_t n_src = -1, common_speculative_copy_first_index * index = nullptr, int32_t min_match_override = 0) {
     std::vector<llama_token> span;
     if (n_span <= 0 || n <= 0 || cp.first <= 0) {
         return span;
     }
+    const int32_t req_min = min_match_override > 0 ? min_match_override : cp.first_min;
     common_speculative_copy_match m;
     const int32_t p_hi = (cp.first_src_all || n_src < 0) ? n : std::min(n, n_src);
-    if (index != nullptr && cp.first_min >= 2 && common_speculative_copy_first_index::enabled()) {
+    if (index != nullptr && req_min >= 2 && common_speculative_copy_first_index::enabled()) {
         if (n < index->n_hist_last) {
             index->clear(); // the history shrank (context shift): the indexed prefix may have moved
         }
         index->update(hist, p_hi);
         index->n_hist_last = n;
-        m = index->find(hist, n, id_last, cp.first_min, cp.scan_max > 0 ? std::max(0, n - cp.scan_max) : 0, p_hi);
+        m = index->find(hist, n, id_last, req_min, cp.scan_max > 0 ? std::max(0, n - cp.scan_max) : 0, p_hi);
     } else {
         common_speculative_copy_params fp = cp;
-        fp.long_min  = cp.first_min;
-        fp.short_min = cp.first_min;
+        fp.long_min  = req_min;
+        fp.short_min = req_min;
         m = common_speculative_copy_find(fp, hist, n, id_last, cp.first_src_all ? -1 : n_src);
     }
-    if (m.next < 0 || m.len < cp.first_min) {
+    if (m.next < 0 || m.len < req_min) {
         return span;
     }
     span.reserve(n_span);
@@ -411,6 +416,7 @@ struct common_speculative_copy_state {
     int32_t first_fail  = 0; // poor spans in a row
     int32_t first_n     = 0; // span verified this round (0 = the drafter drafted)
     bool    first_json  = false; // true when this round's span came from copy-json
+    bool    first_hot   = false; // adaptive hot-copy mode: lowers match threshold after a full copy accept
     common_speculative_copy_first_index first_index; // per request (the prompt source is fixed per request)
 
     uint64_t n_first_rounds = 0; // rounds that verified a span
@@ -437,6 +443,7 @@ struct common_speculative_copy_state {
         first_fail = 0;
         first_n    = 0;
         first_json = false;
+        first_hot  = false;
         first_index.clear();
         n_first_rounds = 0;
         n_first_gen    = 0;
@@ -478,8 +485,12 @@ struct common_speculative_copy_state {
         }
         if (acc >= n) {
             n_first_full++;
+            if (n >= 4) {
+                first_hot = true;
+            }
         } else if (acc * 2 < n) {
             n_first_poor++;
+            first_hot = false;
         }
     }
 
@@ -493,12 +504,16 @@ struct common_speculative_copy_state {
         if (acc >= n) {
             n_first_full++;
             first_fail = 0;
+            if (n >= 4) {
+                first_hot = true;
+            }
             first_span = std::min(first_max, std::max(cur, n) * 2);
             return;
         }
         first_span = first_start;
         if (acc * 2 < n) {
             n_first_poor++;
+            first_hot = false;
             if (first_cool_base > 0) {
                 first_fail = std::min(first_fail + 1, 8);
                 first_cool = std::min(common_speculative_copy_params::COOL_MAX, first_cool_base << (first_fail - 1));

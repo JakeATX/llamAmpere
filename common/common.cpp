@@ -2486,7 +2486,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             return;
         }
     }
-    if (params.speculative.auto_qwen4_dflash2) {
+    if (params.speculative.auto_qwen4_dflash2 || params.speculative.draft.dflash2_tune) {
         common_qwen4_dflash2_runtime_defaults(params);
         if (params.speculative.draft.dflash2_tune && std::getenv("LLAMA_DSPINE_PIPE") == nullptr) {
             cparams.dspine_pipe_mode = 1;

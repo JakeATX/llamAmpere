@@ -6423,6 +6423,10 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         // consecutive accept rounds with low acceptance fraction (< 0.5)
         int n_low = 0;
+
+        // exponential cooldown rounds after repeated low acceptance (avoids 100K prompt re-hash storms)
+        int n_cool = 0;
+        int cool_step = 0;
     };
 
     std::vector<seq_info> sinfos;
@@ -6455,15 +6459,16 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         sinfo.i_last = 0;
         sinfo.n_draft_last = 0;
+        sinfo.n_low = 0;
+        sinfo.n_cool = 0;
+        sinfo.cool_step = 0;
 
         const size_t n = mod.get_n();
-        if (prompt.size() < n) {
+        if (prompt.size() <= n) {
             return;
         }
 
-        for (size_t i = 0; i < prompt.size() - n; ++i) {
-            mod.add(prompt.data() + i);
-        }
+        mod.add_range(prompt.data(), prompt.size() - n);
 
         sinfo.i_last = prompt.size() - n;
 
@@ -6489,31 +6494,41 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         sinfo.n_draft_last = 0;
 
         const size_t cur_len = prompt.size();
-        if (cur_len < mod.get_n()) {
+        const size_t n = mod.get_n();
+        if (cur_len < n) {
             return;
         }
 
-        const size_t n = mod.get_n();
-
-        // add new ngrams in chunks
-        if (sinfo.i_last + 32 < cur_len) {
-            for (size_t i = sinfo.i_last; i < cur_len - n; ++i) {
-                mod.add(prompt.data() + i);
+        // add new ngrams in chunks (O(1) per token via rolling polynomial hash)
+        if (sinfo.i_last + 32 < cur_len && cur_len > n) {
+            const size_t end = cur_len - n;
+            if (sinfo.i_last < end) {
+                mod.add_range(prompt.data() + sinfo.i_last, end - sinfo.i_last);
+                sinfo.i_last = end;
             }
-
-            sinfo.i_last = cur_len - n;
         }
 
-        result.resize(n + params.n_max);
+        if (sinfo.n_cool > 0) {
+            sinfo.n_cool--;
+            return;
+        }
+
+        const int eff_n_max = dparams.n_max > 0 ? std::min<int>(params.n_max, dparams.n_max) : params.n_max;
+        if (eff_n_max <= 0) {
+            return;
+        }
+        const int eff_n_min = std::min<int>(params.n_min, eff_n_max);
+
+        result.resize(n + eff_n_max);
         for (size_t i = 0; i < n - 1; ++i) {
             result[i] = prompt.at(cur_len - n + 1 + i);
         }
         result[n - 1] = dparams.id_last;
 
-        for (int i = 0; i < params.n_max; ++i) {
+        for (int i = 0; i < eff_n_max; ++i) {
             const llama_token token = mod.get(result.data() + i);
             if (token == common_ngram_mod::EMPTY) {
-                if (i < params.n_min) {
+                if (i < eff_n_min) {
                     result.clear();
                     return;
                 }
@@ -6569,16 +6584,16 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             if (f_acc < 0.25) {
                 sinfo.n_low++;
                 if (sinfo.n_low >= 5) {
+                    sinfo.cool_step = std::min(sinfo.cool_step + 1, 4);
+                    sinfo.n_cool    = 4 << sinfo.cool_step; // 8, 16, 32, 64 rounds
+                    sinfo.n_low     = 0;
                     if (verbose) {
-                        SPC_TRC("low acceptance streak (%d) - resetting ngram_mod\n", sinfo.n_low);
+                        SPC_TRC("low acceptance streak - cooling down ngram_mod for %d rounds\n", sinfo.n_cool);
                     }
-
-                    mod.reset();
-                    sinfo.n_low = 0;
-                    sinfo.i_last = 0;
                 }
             } else {
                 sinfo.n_low = 0;
+                sinfo.cool_step = 0;
             }
         }
     }
@@ -8425,8 +8440,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             }
             const int32_t first_min_ov = (params.draft.dflash2_tune && !common_arch_defaults_env_is_user("LLAMA_SPEC_COPY_FIRST_MIN")) ? 16 : 0;
             const int32_t first_start_ov = (params.draft.dflash2_tune && !common_arch_defaults_env_is_user("LLAMA_SPEC_COPY_FIRST_START")) ? 4 : 0;
+            const int32_t first_hot_min  = (params.draft.dflash2_tune && !common_arch_defaults_env_is_user("LLAMA_SPEC_COPY_FIRST_MIN")) ? 8 : 0;
             result->copy.set_first(result->first_impl != nullptr && params.copy_first > 0 ? params.copy_first : 0,
-                    first_min_ov, first_start_ov);
+                    first_min_ov, first_start_ov, first_hot_min);
         }
         result->copy_state.assign(n_seq, common_speculative_copy_state());
         result->last_copy.assign(n_seq, 0);
@@ -9086,8 +9102,9 @@ void common_speculative_draft(common_speculative * spec) {
             }
             const int32_t want = dp.n_first_max > 0 && dp.prompt != nullptr ? std::min(cs.first_want(), dp.n_first_max) : 0;
             if (want > 0) {
+                const int32_t min_ov = cs.first_hot ? spec->copy.first_hot_min : 0;
                 llama_tokens span = common_speculative_copy_first_propose(spec->copy, dp.prompt->data(),
-                        (int32_t) dp.prompt->size(), dp.id_last, want, dp.n_first_src, &cs.first_index);
+                        (int32_t) dp.prompt->size(), dp.id_last, want, dp.n_first_src, &cs.first_index, min_ov);
                 if (!span.empty()) {
                     *dp.result = std::move(span);
                     if (dp.result_q) {
