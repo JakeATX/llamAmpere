@@ -1098,6 +1098,7 @@ private:
     bool b1_env   = false; // LLAMA_B1 set
     bool b1_tried = false; // b1 construction attempted
     bool small_prompt_card = false; // card headroom before KV/cache allocation
+    int8_t small_card_vram_cache = -1; // cached GPU total VRAM < 16 GiB check (-1 = uninitialized)
     bool b1_ffn_scratch_active = false;
     bool b1_layer_scratch_active = false;
     bool b1_kv_scratch_enabled = false;

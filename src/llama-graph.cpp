@@ -2851,7 +2851,7 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
             head_pruned = (head_mm->op_params[4] != -1);
         }
     }
-    if (logits_internal || head_pruned) {
+    if ((logits_internal && params.n_outputs > 0) || head_pruned) {
         // allow_reuse checks seq_id[i][0] only; coupled sequences (n_seq_id > 1) can require raw logits on the host
         if (!params.ubatch.output || !params.ubatch.n_seq_id) {
             return false;
