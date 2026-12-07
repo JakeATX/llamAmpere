@@ -1139,8 +1139,9 @@ void llama_ple_warm::copy_rows(const int32_t * idx, size_t count, uint8_t * dst)
         return;
     }
 
-    if (!hot_cache_on) {
-        ple_copy_table_rows(src_base, src_stride, row_bytes, n_rows, is_complete(), idx, count, dst);
+    const bool complete = is_complete();
+    if (!hot_cache_on || (count >= 1024 && complete)) {
+        ple_copy_table_rows(src_base, src_stride, row_bytes, n_rows, complete, idx, count, dst);
         return;
     }
 

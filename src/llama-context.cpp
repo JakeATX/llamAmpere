@@ -2867,6 +2867,7 @@ llama_context::~llama_context() {
     if (gdn_fold.backend) { ggml_backend_free(gdn_fold.backend); gdn_fold.backend = nullptr; }
     if (sched && (ckpt_async[0].pending || ckpt_async[1].pending)) { ggml_backend_sched_synchronize(sched.get()); } // [CKPTASYNC] no copy lands in freed staging
     for (auto & c : ckpt_async) { if (c.buf) { ggml_backend_buffer_free(c.buf); } if (c.ev) { ggml_backend_event_free(c.ev); } }
+    pf_upload.free_all(sched.get()); // [PF-WAVE1] drain & free pinned upload staging before backends go away
     if (ink_stream) {
         ink_stream->disarm(); // its copy stream and events go before the backends
         ink_stream.reset();
@@ -8978,6 +8979,10 @@ build_graph:
             compute_peer->ev_peer_h_nextn_only = false;
             compute_peer_synced = true;
         }
+    } else if (compute_is_shared() && compute_peer->sched && compute_peer->sched_sync_pending) {
+        // Order against any shared-buffer peer before async H2D writes device inputs on our stream.
+        sync_compute_peer();
+        compute_peer_synced = true;
     }
     // set the input data for the input tensors
     {
@@ -15515,6 +15520,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
         /*.res         =*/ res,
     };
     p.ple_pf = ple_pf.get();
+    p.pf_upload = &pf_upload;
     p.moe_stream = ink_stream && ink_stream->armed() ? ink_stream.get() : nullptr;
     p.moe_peer = moe_peer.get();
     p.backend_sampler = backend_tsplit_sampler;
@@ -16774,7 +16780,7 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 }
 
 bool llama_context::ckpt_async_enabled() {
-    static const bool on = [] { const char * e = getenv("LLAMA_CKPT_ASYNC"); return e && atoi(e) != 0; }();
+    static const bool on = [] { const char * e = getenv("LLAMA_CKPT_ASYNC"); return e == nullptr || atoi(e) != 0; }();
     return on;
 }
 
@@ -16795,7 +16801,7 @@ void llama_context::ckpt_async_finish() {
 
 size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
     gdn_fold_wait(); // [FOLDAHEAD]
-    if (!sched || (ckpt_sel >= 0 && seq_id == ckpt_seq) || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+    if (!sched || pipe_inject_pending || (ckpt_sel >= 0 && seq_id == ckpt_seq) || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
             (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         return 0;
     }
