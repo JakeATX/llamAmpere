@@ -16,7 +16,12 @@ static __device__ __constant__ uint32_t ai4_dev_sign_bits[8] = {
 // of the AI+ type (ggml_ai4_trellis_mul).
 static __device__ __forceinline__ int aik_dev_level_c(const uint32_t state, const uint32_t C) {
     const uint32_t x = state * C;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     return (int) ((__dp4a(x, 0x01010101u, 2u)) >> 2) - 128;
+#else
+    const uint32_t s = (x & 0xffu) + ((x >> 8) & 0xffu) + ((x >> 16) & 0xffu) + (x >> 24);
+    return (int) ((s + 2u) >> 2) - 128;
+#endif
 }
 
 // In-warp 256-point FWHT (Sylvester order, unnormalized): lane holds elements lane*8 + q, q = 0..7.
