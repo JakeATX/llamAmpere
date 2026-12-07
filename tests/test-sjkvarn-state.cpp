@@ -1146,6 +1146,122 @@ static int run_multi(llama_model * model, const sj_cfg & c, bool unified) {
     return result;
 }
 
+// Four concurrent streams on CUDA QSA CLOCK resident KV: exercises heavy cross-stream page eviction,
+// concurrent mixed-width batches across all 4 sequences, interleaved exact continuation, reopened sealed
+// groups on one stream while others continue, and seq_cp record sharing.
+static int run_multi_resident_4x(llama_model * model, uint32_t cells, bool unified) {
+    sj_cfg c = { "4/4", 4, 4, GGML_TYPE_F32 };
+    c.resident = cells;
+    const std::string name = std::string("4/4 res") + std::to_string(cells) + (unified ? " x4 unified" : " x4");
+    llama_context * refs[4] = { nullptr, nullptr, nullptr, nullptr };
+    llama_context * mc = nullptr;
+    int result = 0;
+    try {
+        for (int s = 0; s < 4; ++s) {
+            refs[s] = make_ctx(model, c);
+            require(refs[s] != nullptr, "ref4 context");
+        }
+        mc = make_ctx(model, c, 4, unified, unified ? 8192u : 4096u);
+        require(mc != nullptr, "mc4 context");
+        require(cache_of(mc)->is_sj_kvarn() && cache_of(mc)->get_n_stream() == 4, "four SJ-KVaRN CLOCK streams");
+
+        // Negative contract: non-CLOCK resident policy must refuse multi-stream cleanly.
+        {
+#ifdef _WIN32
+            _putenv_s("GGML_CUDA_QSA_RESIDENT_CLOCK", "0");
+#else
+            setenv("GGML_CUDA_QSA_RESIDENT_CLOCK", "0", 1);
+#endif
+            g_last_error.clear();
+            llama_context * bad = make_ctx(model, c, 2, false);
+            const bool refused = bad == nullptr && g_last_error.find("CLOCK") != std::string::npos;
+            if (bad) { llama_free(bad); }
+#ifdef _WIN32
+            _putenv_s("GGML_CUDA_QSA_RESIDENT_CLOCK", "");
+#else
+            unsetenv("GGML_CUDA_QSA_RESIDENT_CLOCK");
+#endif
+            require(refused, "multi-stream non-CLOCK resident KV refused loudly");
+        }
+
+        // Simultaneous mixed prefill + multi-token verify across all 4 streams.
+        {
+            llama_context * mx = make_ctx(model, c, 4, unified, unified ? 8192u : 4096u);
+            llama_context * r3 = make_ctx(model, c);
+            require(mx && r3, "mixed 4-stream contexts");
+            const auto rm = decode_mixed(mx, { { 0, 0, 1280, 1 }, { 1, 0, 1024, 3 }, { 2, 0, 768, 5 }, { 3, 0, 512, 7 } }, 32);
+            const auto ref_p = decode(r3, 0, 512, 32, 7);
+            const float d_pref = max_diff(rm[3], ref_p);
+            const auto rv = decode_mixed(mx, { { 0, 1280, 1284, 1 }, { 1, 1024, 1028, 3 }, { 2, 768, 772, 5 }, { 3, 512, 516, 7 } }, 4);
+            const auto ref_v = decode(r3, 512, 516, 4, 7);
+            const float d_ver = max_diff(rv[3], ref_v);
+            llama_free(mx);
+            llama_free(r3);
+            require(d_pref < 1e-3f && d_ver < 1e-3f,
+                    "4-stream mixed CLOCK prefill/verify within 1e-3 (max|d| " + std::to_string(d_pref) + ", " + std::to_string(d_ver) + ")");
+        }
+
+        // Exact interleaved prefill and concurrent seals across all 4 streams.
+        const int ends[4]   = { 1536, 1280, 1024, 768 };
+        const int salts[4]  = { 1, 3, 5, 7 };
+        const auto init_r = decode_mixed(mc, {
+            { 0, 0, ends[0], salts[0] }, { 1, 0, ends[1], salts[1] },
+            { 2, 0, ends[2], salts[2] }, { 3, 0, ends[3], salts[3] }
+        }, 64, false);
+        for (int s = 0; s < 4; ++s) {
+            require(same_logits(init_r[s], decode(refs[s], 0, ends[s], 64, salts[s])), "4x seq " + std::to_string(s) + " prefill exact");
+        }
+
+        uint32_t flushes[4] = { 0, 0, 0, 0 };
+        uint32_t bs[4];
+        for (int s = 0; s < 4; ++s) { bs[s] = (uint32_t) llama_sj_kvarn_seq_sealed_end(mc, s); }
+        for (llama_pos k = 0; k < 450; ++k) {
+            const auto step_r = decode_mixed(mc, {
+                { 0, ends[0] + k, ends[0] + k + 1, salts[0] },
+                { 1, ends[1] + k, ends[1] + k + 1, salts[1] },
+                { 2, ends[2] + k, ends[2] + k + 1, salts[2] },
+                { 3, ends[3] + k, ends[3] + k + 1, salts[3] }
+            }, 1, false);
+            for (int s = 0; s < 4; ++s) {
+                require(same_logits(step_r[s], decode(refs[s], ends[s] + k, ends[s] + k + 1, 1, salts[s])),
+                        "4x seq " + std::to_string(s) + " step " + std::to_string(k));
+                const uint32_t cur_b = (uint32_t) llama_sj_kvarn_seq_sealed_end(mc, s);
+                require(cur_b == (uint32_t) llama_sj_kvarn_sealed_end(refs[s]), "4x sealed end match");
+                if (cur_b != bs[s]) { ++flushes[s]; bs[s] = cur_b; }
+            }
+        }
+        for (int s = 0; s < 4; ++s) { require(flushes[s] > 0, "4x stream " + std::to_string(s) + " flushed"); }
+
+        // Truncate seq 2 into its sealed body; streams 0/1/3 stay intact.
+        const llama_pos n2_cur = ends[2] + 450;
+        const llama_pos cut2 = llama_sj_kvarn_rm_floor(refs[2], 0, bs[2] - 40);
+        require(llama_sj_kvarn_rm_floor(mc, 2, bs[2] - 40) == cut2, "4x cut2 floor matches");
+        require(llama_memory_seq_rm(llama_get_memory(refs[2]), 0, cut2, -1) &&
+                llama_memory_seq_rm(llama_get_memory(mc), 2, cut2, -1), "4x truncate seq 2 into sealed body");
+        require(same_logits(decode(mc, cut2, n2_cur, 64, 19, 2), decode(refs[2], cut2, n2_cur, 64, 19)),
+                "4x seq 2 re-prefill exact");
+        require(same_logits(decode(mc, ends[0] + 450, ends[0] + 451, 1, salts[0], 0),
+                            decode(refs[0], ends[0] + 450, ends[0] + 451, 1, salts[0])),
+                "4x seq 0 unaffected after seq 2 truncation");
+
+        // seq_cp from stream 1 into stream 0 and continue both independently.
+        const llama_pos cp_pos = ends[1] + 450;
+        llama_memory_seq_rm(llama_get_memory(mc), 0, -1, -1);
+        llama_memory_seq_cp(llama_get_memory(mc), 1, 0, -1, -1);
+        require(same_logits(decode(mc, cp_pos, cp_pos + 2, 1, salts[1], 1),
+                            decode(refs[1], cp_pos, cp_pos + 2, 1, salts[1])),
+                "4x seq_cp source continues exact");
+        printf("%-18s OK: 4-stream simultaneous CLOCK (flushes %u/%u/%u/%u), truncation, seq_cp\n",
+               name.c_str(), flushes[0], flushes[1], flushes[2], flushes[3]);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "%-18s FAIL: %s\n", name.c_str(), e.what());
+        result = 1;
+    }
+    for (int s = 0; s < 4; ++s) { if (refs[s]) llama_free(refs[s]); }
+    if (mc) { llama_free(mc); }
+    return result;
+}
+
 // decode an image of nx x ny embeddings at position p0 as mtmd does for M-RoPE (positions p0, p0 + y, p0 + x, 0), in chunks of `width`
 static void decode_image(llama_context * ctx, llama_pos p0, int nx, int ny, int width, int salt) {
     const int n = nx*ny;
@@ -2217,12 +2333,16 @@ int main(int argc, char ** argv) {
                 c.name = cells == 768 ? "4/4 resident768" : "4/4 resident1024";
                 c.resident = cells;
                 fails += run_case(model, c, {}, tmp_dir);
+                fails += run_multi(model, c, false);
+                fails += run_multi(model, c, true);
             }
+            fails += run_multi_resident_4x(model, 768u, false);
+            fails += run_multi_resident_4x(model, 1024u, true);
         } catch (const std::exception & e) {
             fprintf(stderr, "resident state: FAIL: %s\n", e.what());
             ++fails;
         }
-        printf("%s: resident state round trips, split2/full2, GPU seals and continuation\n", fails ? "FAIL" : "OK");
+        printf("%s: resident state round trips, single & multi-stream (2x/4x), GPU seals and continuation\n", fails ? "FAIL" : "OK");
         llama_model_free(model);
         llama_backend_free();
         return fails ? 1 : 0;

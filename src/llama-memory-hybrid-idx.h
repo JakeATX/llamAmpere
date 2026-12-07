@@ -41,7 +41,8 @@ public:
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
     const layer_filter_cb & filter_idx,
-      llama_sj_kvarn_config   sj_kvarn = llama_sj_kvarn_config());
+      llama_sj_kvarn_config   sj_kvarn = llama_sj_kvarn_config(),
+                   uint32_t   idx_ring_win = 512);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -93,6 +94,8 @@ public:
     bool has_compact_pool() const { return compact_pool; }
     bool has_host_raw() const { return host_raw; }
     bool has_pool_q8() const { return pool_q8; }
+    bool has_idx_ring() const { return idx_ring_rows > 0; }
+    uint32_t get_idx_ring_rows() const { return idx_ring_rows; }
     uint32_t get_compact_capacity() const { return compact_capacity; }
     ggml_tensor * get_pool_storage(int32_t il) const;
 
@@ -161,6 +164,7 @@ private:
     bool compact_pool = false;
     bool host_raw = false;
     bool pool_q8 = false;
+    uint32_t idx_ring_rows = 0;
     uint32_t compact_capacity = 0;
     std::vector<ggml_tensor *> pool_storage;
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> pool_buffers;
@@ -194,6 +198,15 @@ private:
 
     // the position an edit at p0 stales the sequence from
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
+
+    bool idx_ring_can_rm_seq(llama_seq_id s, llama_pos p0, llama_pos p1) const;
+    bool idx_ring_can_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
+    void idx_ring_drop_seq_layout(llama_seq_id seq_id);
+    bool idx_ring_copy_seq_layout(llama_seq_id src, llama_seq_id dst, uint32_t strm_src, uint32_t strm_dst);
+    void state_write_qsa_compact(llama_io_write_i & io, llama_seq_id seq_id,
+            const std::vector<std::vector<uint32_t>> & saved_cells) const;
+    void state_read_qsa_compact(llama_io_read_i & io, llama_seq_id seq_id,
+            const llama_kv_cache::slot_info_vec_t & sinfos_attn);
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
 };
