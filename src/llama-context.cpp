@@ -9950,23 +9950,31 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         const char * e = getenv("LLAMA_UB_KEEP");
         return e && e[0] ? (e[0] == '1' ? 1 : 0) : -1;
     }();
-    bool small_card_vram = false;
-    for (ggml_backend_t backend : backend_ptrs) {
-        if (backend == backend_tsplit_sampler) {
-            continue;
+    bool ub_keep = false;
+    if (ub_keep_env >= 0) {
+        ub_keep = (ub_keep_env == 1);
+    } else if (model.hparams.n_expert == 0) {
+        if (small_card_vram_cache < 0) {
+            bool small_card_vram = false;
+            for (ggml_backend_t backend : backend_ptrs) {
+                if (backend == backend_tsplit_sampler) {
+                    continue;
+                }
+                auto dev = ggml_backend_get_device(backend);
+                if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    continue;
+                }
+                size_t free_b = 0, total_b = 0;
+                ggml_backend_dev_memory(dev, &free_b, &total_b);
+                if (total_b > 0 && total_b < ((size_t) 16u << 30)) {
+                    small_card_vram = true;
+                    break;
+                }
+            }
+            small_card_vram_cache = small_card_vram ? 1 : 0;
         }
-        auto dev = ggml_backend_get_device(backend);
-        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
-            continue;
-        }
-        size_t free_b = 0, total_b = 0;
-        ggml_backend_dev_memory(dev, &free_b, &total_b);
-        if (total_b > 0 && total_b < ((size_t) 16u << 30)) {
-            small_card_vram = true;
-            break;
-        }
+        ub_keep = (small_card_vram_cache == 0);
     }
-    const bool ub_keep = ub_keep_env >= 0 ? ub_keep_env == 1 : (model.hparams.n_expert == 0 && !small_card_vram);
     // fork F1 (V07QW): a short single-sequence prompt on the target (a chat or agent follow-up after a long turn)
     // keeps the writing scratch and runs as ceil(n / decode_rows) writing-sized ubatches through the expert cache,
     // the same path a follow-up of at most decode_rows tokens already takes. Growing to 512 rows for it lent cache

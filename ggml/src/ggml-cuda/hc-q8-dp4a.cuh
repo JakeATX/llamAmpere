@@ -1,0 +1,22 @@
+#pragma once
+
+#include "common.cuh"
+
+// [Q4-HC-Q8-TC] Ampere TF32 Tensor Core (mma.sync.m16n8k8.f32.tf32.tf32.f32) Q8_0 hyper-connection
+// kernels for T = 2..8 tokens (full FP32 exponent range, 16-byte aligned cp.async.cg.L2::evict_first).
+//
+// Kill switch:
+//   GGML_CUDA_Q4_HC_Q8_DP4A=0|1|3|4 (default 1 = both down+up; 3 = down only; 4 = up only; 0 = off)
+
+bool ggml_cuda_q4_hc_q8_dp4a_enabled();
+
+bool ggml_cuda_q4_hc_q8_dp4a_down_supported(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
+void ggml_cuda_q4_hc_q8_dp4a_down(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * hpost);
+
+bool ggml_cuda_q4_hc_q8_dp4a_up_supported(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
+bool ggml_cuda_q4_hc_q8_dp4a_up_q8_supported(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
+bool ggml_cuda_q4_hc_q8_dp4a_up_aiprep_supported(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
+
+void ggml_cuda_q4_hc_q8_dp4a_up(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8, bool swizzle);
+void ggml_cuda_q4_hc_q8_dp4a_up_aiprep(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        int8_t * ai_q, float * ai_s, bool linear);
