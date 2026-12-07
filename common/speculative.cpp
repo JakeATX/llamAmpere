@@ -1200,6 +1200,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // INKSPEC2: adaptive draft depth (the MTP streak controller) per seq, in [n_min_adaptive, n_max]; the markov walk
     // runs only to the deepest cap of the round. Drafter-side history only (verified counts), so p/q stays exact.
     bool         ds_adaptive = false;
+    bool         mu2_rowplan = false;
     std::vector<common_speculative_adaptive> ds_ctrl; // [n_seq]
     std::vector<int32_t> ds_cap;   // [n_seq] cap of the last draft call
     std::vector<int32_t> ds_last;  // [n_seq] tokens drafted by the last draft call
@@ -1276,6 +1277,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         selector_top_k = llama_model_dflash_selector_top_k(model_dft);
         is_dflash2     = selector_top_k > 0;
+        if (is_dspark && is_dflash2) {
+            char arch_buf[32] = {};
+            const bool arch_dflash =
+                llama_model_meta_val_str(model_dft, "general.architecture", arch_buf, sizeof(arch_buf)) >= 0 &&
+                std::strcmp(arch_buf, "dflash") == 0;
+            if (arch_dflash) {
+                LOG_WRN("%s: --spec-type draft-dspark was passed with a DFlash 2 drafter model "
+                        "(general.architecture = \"%s\", selector_top_k = %d); "
+                        "use --spec-type draft-dflash (or omit --spec-type to auto-enable DFlash 2) instead\n",
+                        __func__, arch_buf, selector_top_k);
+            }
+        }
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
         if (const char * env = getenv("LLAMA_DSPINE_NUCLEUS"); is_dflash2 && (env ? atoi(env) != 0 : this->params.dflash2_tune)) {
@@ -1521,6 +1534,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             LOG_INF("%s: DSpark draft depth %s %d..%d (LLAMA_DSPARK_MB_DEPTH=N, LLAMA_DSPARK_ADAPT=1)\n", __func__, ds_adaptive ? "adaptive" : "fixed",
                     ds_adaptive ? this->params.n_min_adaptive : this->params.n_max, this->params.n_max);
+            // MU-ROWPLAN: when exactly 2 Inkling DSpark streams draft simultaneously at default fixed depth 4,
+            // cap draft depth to 3 so verify runs T = 2 * (3 + 1) = 8 rows in one NVFP4MT launch instead of a
+            // 2-launch MTSPLIT at T = 10 (+11.2% 6-seed gated at 2u x 100K, 1u +0.41% not-slower).
+            // Counts active drafting streams per round (not static -np); LLAMA_MU_ROWPLAN=0 disables.
+            const char * rp_env = getenv("LLAMA_MU_ROWPLAN");
+            const bool rp_on = rp_env == nullptr ||
+                (strcmp(rp_env, "0") != 0 && strcmp(rp_env, "off") != 0 && strcmp(rp_env, "false") != 0);
+            const bool explicit_mb_depth = getenv("LLAMA_DSPARK_MB_DEPTH") != nullptr;
+            if (rp_on && !ds_adaptive && !idp && idp_mu.empty() && !idmu &&
+                    this->params.dspark_n_max_prev > 0 && !explicit_mb_depth &&
+                    this->params.n_max == 4 && n_seq >= 2) {
+                mu2_rowplan = true;
+                LOG_INF("%s: MU-ROWPLAN 2-user verify cap on: depth 4 -> 3 when 2 Inkling DSpark streams draft together "
+                        "(T = 8 verify rows; LLAMA_MU_ROWPLAN=0 disables)\n", __func__);
+            }
         }
 
         batch        = llama_batch_init(llama_n_batch(ctx_dft), 0,          n_seq);
@@ -2317,6 +2345,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        int n_active_drafting = 0;
+        if (mu2_rowplan) {
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                n_active_drafting += dparams[s].drafting ? 1 : 0;
+            }
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -2369,6 +2404,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // (the server's per-call bound dp.n_max is applied by the caller's truncation, as before, so the walk
                 // length, the noise stream and graph reuse do not follow it)
                 int32_t cap = ds_adaptive ? std::min(ds_ctrl[seq_id].n_cur, params.n_max) : params.n_max;
+                if (mu2_rowplan && n_active_drafting == 2) {
+                    cap = std::min<int32_t>(cap, 3);
+                }
                 if (!idp_mu.empty()) {
                     cap = idp_mu_walk[seq_id] > 0 ? idp_mu_walk[seq_id] : idp_legacy;
                 } else if (idp) {
@@ -6408,6 +6446,10 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         // consecutive accept rounds with low acceptance fraction (< 0.5)
         int n_low = 0;
+
+        // exponential cooldown rounds after repeated low acceptance (avoids 100K prompt re-hash storms)
+        int n_cool = 0;
+        int cool_step = 0;
     };
 
     std::vector<seq_info> sinfos;
@@ -6440,15 +6482,16 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         sinfo.i_last = 0;
         sinfo.n_draft_last = 0;
+        sinfo.n_low = 0;
+        sinfo.n_cool = 0;
+        sinfo.cool_step = 0;
 
         const size_t n = mod.get_n();
-        if (prompt.size() < n) {
+        if (prompt.size() <= n) {
             return;
         }
 
-        for (size_t i = 0; i < prompt.size() - n; ++i) {
-            mod.add(prompt.data() + i);
-        }
+        mod.add_range(prompt.data(), prompt.size() - n);
 
         sinfo.i_last = prompt.size() - n;
 
@@ -6474,31 +6517,41 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         sinfo.n_draft_last = 0;
 
         const size_t cur_len = prompt.size();
-        if (cur_len < mod.get_n()) {
+        const size_t n = mod.get_n();
+        if (cur_len < n) {
             return;
         }
 
-        const size_t n = mod.get_n();
-
-        // add new ngrams in chunks
-        if (sinfo.i_last + 32 < cur_len) {
-            for (size_t i = sinfo.i_last; i < cur_len - n; ++i) {
-                mod.add(prompt.data() + i);
+        // add new ngrams in chunks (O(1) per token via rolling polynomial hash)
+        if (sinfo.i_last + 32 < cur_len && cur_len > n) {
+            const size_t end = cur_len - n;
+            if (sinfo.i_last < end) {
+                mod.add_range(prompt.data() + sinfo.i_last, end - sinfo.i_last);
+                sinfo.i_last = end;
             }
-
-            sinfo.i_last = cur_len - n;
         }
 
-        result.resize(n + params.n_max);
+        if (sinfo.n_cool > 0) {
+            sinfo.n_cool--;
+            return;
+        }
+
+        const int eff_n_max = dparams.n_max > 0 ? std::min<int>(params.n_max, dparams.n_max) : params.n_max;
+        if (eff_n_max <= 0) {
+            return;
+        }
+        const int eff_n_min = std::min<int>(params.n_min, eff_n_max);
+
+        result.resize(n + eff_n_max);
         for (size_t i = 0; i < n - 1; ++i) {
             result[i] = prompt.at(cur_len - n + 1 + i);
         }
         result[n - 1] = dparams.id_last;
 
-        for (int i = 0; i < params.n_max; ++i) {
+        for (int i = 0; i < eff_n_max; ++i) {
             const llama_token token = mod.get(result.data() + i);
             if (token == common_ngram_mod::EMPTY) {
-                if (i < params.n_min) {
+                if (i < eff_n_min) {
                     result.clear();
                     return;
                 }
@@ -6554,16 +6607,16 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             if (f_acc < 0.25) {
                 sinfo.n_low++;
                 if (sinfo.n_low >= 5) {
+                    sinfo.cool_step = std::min(sinfo.cool_step + 1, 4);
+                    sinfo.n_cool    = 4 << sinfo.cool_step; // 8, 16, 32, 64 rounds
+                    sinfo.n_low     = 0;
                     if (verbose) {
-                        SPC_TRC("low acceptance streak (%d) - resetting ngram_mod\n", sinfo.n_low);
+                        SPC_TRC("low acceptance streak - cooling down ngram_mod for %d rounds\n", sinfo.n_cool);
                     }
-
-                    mod.reset();
-                    sinfo.n_low = 0;
-                    sinfo.i_last = 0;
                 }
             } else {
                 sinfo.n_low = 0;
+                sinfo.cool_step = 0;
             }
         }
     }
@@ -8413,8 +8466,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             }
             const int32_t first_min_ov = (params.draft.dflash2_tune && !common_arch_defaults_env_is_user("LLAMA_SPEC_COPY_FIRST_MIN")) ? 16 : 0;
             const int32_t first_start_ov = (params.draft.dflash2_tune && !common_arch_defaults_env_is_user("LLAMA_SPEC_COPY_FIRST_START")) ? 4 : 0;
+            const int32_t first_hot_min  = (params.draft.dflash2_tune && !common_arch_defaults_env_is_user("LLAMA_SPEC_COPY_FIRST_MIN")) ? 8 : 0;
             result->copy.set_first(result->first_impl != nullptr && params.copy_first > 0 ? params.copy_first : 0,
-                    first_min_ov, first_start_ov);
+                    first_min_ov, first_start_ov, first_hot_min);
         }
         result->copy_state.assign(n_seq, common_speculative_copy_state());
         result->last_copy.assign(n_seq, 0);
@@ -9074,8 +9128,9 @@ void common_speculative_draft(common_speculative * spec) {
             }
             const int32_t want = dp.n_first_max > 0 && dp.prompt != nullptr ? std::min(cs.first_want(), dp.n_first_max) : 0;
             if (want > 0) {
+                const int32_t min_ov = cs.first_hot ? spec->copy.first_hot_min : 0;
                 llama_tokens span = common_speculative_copy_first_propose(spec->copy, dp.prompt->data(),
-                        (int32_t) dp.prompt->size(), dp.id_last, want, dp.n_first_src, &cs.first_index);
+                        (int32_t) dp.prompt->size(), dp.id_last, want, dp.n_first_src, &cs.first_index, min_ov);
                 if (!span.empty()) {
                     *dp.result = std::move(span);
                     if (dp.result_q) {

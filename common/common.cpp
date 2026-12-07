@@ -2240,6 +2240,21 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         // The DRAFTCAP ladder below keeps the choice made here.
         // fork (ELASTICMEM): a fit may step the shared KV pool boot share down (LLAMA_ELASTIC_KV_MU_PCT) instead of the context;
         // the pre-fit value is restored with the rest of the pre-fit state and the share is part of the KVGPU outcome compare
+        if (spec_mtp && !has_draft && params.speculative.draft.attn_window == 0 &&
+                !params.speculative.draft.attn_window_set && params.draft_window_ladder.empty()) {
+            const char * cap_env = std::getenv("LLAMA_DRAFT_WINDOW_CAP");
+            const bool cap_off = cap_env != nullptr && (
+                    std::strcmp(cap_env, "off") == 0 || std::strcmp(cap_env, "0") == 0 ||
+                    std::strcmp(cap_env, "false") == 0 || std::strcmp(cap_env, "no") == 0);
+            const int n_slot = cparams.n_ctx > 0 ? (int) (cparams.n_ctx / std::max(1, params.n_parallel)) : 0;
+            if (!cap_off && n_slot > 4096) {
+                for (int w : {65536, 16384, 4096}) {
+                    if (w < n_slot) {
+                        params.draft_window_ladder.push_back(w);
+                    }
+                }
+            }
+        }
         const bool has_draft_ladder = !params.draft_window_ladder.empty() && (has_draft || spec_mtp);
         const char * kvgpu_env = std::getenv("LLAMA_KVGPU_AUTO");
         const bool kvgpu_eligible_base = !params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 && !ncmoe_auto &&
@@ -2367,20 +2382,26 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 fit_status = run_fit(allow_kv_share_stepdown);
             };
             uint32_t cpu_moe_limit = UINT32_MAX;
+            bool need_arena_off = false;
             bool checked_old_window = false;
             for (size_t i = 0; i <= ladder.size(); i++) {
                 const int32_t w = params.speculative.draft.attn_window;
-                if (!checked_old_window && i < ladder.size() && fits() && moe_placement.n_cpu_moe > 0) {
+                if (!checked_old_window && i < ladder.size() && fits() &&
+                        (moe_placement.n_cpu_moe > 0 || params.moe_cache.fit_selected ||
+                         (arena_env_before.empty() && common_get_env("LLAMA_MOE_ARENA") != "off"))) {
                     checked_old_window = true;
                     const uint32_t n_ctx = cparams.n_ctx;
                     fit_window(ladder.back());
-                    if (fits() && cparams.n_ctx == n_ctx && common_get_env("LLAMA_MOE_ARENA") == "off") {
-                        cpu_moe_limit = moe_placement.n_cpu_moe;
+                    if (fits() && cparams.n_ctx == n_ctx && !params.moe_cache.fit_selected &&
+                            common_get_env("LLAMA_MOE_ARENA") == "off") {
+                        cpu_moe_limit  = moe_placement.n_cpu_moe;
+                        need_arena_off = true;
                     }
                     fit_window(w);
                 }
-                const bool keeps_experts = cpu_moe_limit == UINT32_MAX ||
-                    (moe_placement.n_cpu_moe <= cpu_moe_limit && common_get_env("LLAMA_MOE_ARENA") == "off");
+                const bool keeps_experts = (cpu_moe_limit == UINT32_MAX && !need_arena_off) ||
+                    (moe_placement.n_cpu_moe <= cpu_moe_limit && !params.moe_cache.fit_selected &&
+                     common_get_env("LLAMA_MOE_ARENA") == "off");
                 if (fits() && (keeps_experts || i == ladder.size())) {
                     COM_INF("draft window %d fits (ctx %u kept, margin verified)\n", w, cparams.n_ctx);
                     break;
@@ -2834,7 +2855,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             return;
         }
     }
-    if (params.speculative.auto_qwen4_dflash2) {
+    if (params.speculative.auto_qwen4_dflash2 || params.speculative.draft.dflash2_tune) {
         common_qwen4_dflash2_runtime_defaults(params);
         if (params.speculative.draft.dflash2_tune && std::getenv("LLAMA_DSPINE_PIPE") == nullptr) {
             cparams.dspine_pipe_mode = 1;

@@ -429,9 +429,10 @@ void common_dflash_w78_default(const common_params & params) {
 }
 
 void common_qwen4_dflash2_runtime_defaults(common_params & params) {
+    const bool want_tune = params.speculative.auto_qwen4_dflash2 || params.speculative.draft.dflash2_tune;
     params.speculative.draft.dflash2_tune = false;
     common_dflash_w78_default(params);
-    if (!params.speculative.auto_qwen4_dflash2) {
+    if (!want_tune) {
         return;
     }
     if (spec_env_is_off("LLAMA_QWEN4_DFLASH2_TUNE")) {
@@ -759,8 +760,47 @@ bool common_speculative_fallback_qwen4_mtp(common_params & params) {
 bool common_speculative_apply_model_default(common_params & params) {
     auto & spec = params.speculative;
 
-    // no I/O when the user already chose the drafting or embedding mode is active
-    if (params.model.path.empty() || spec_is_embedding_mode(params) || !common_speculative_family_default_allowed(spec)) {
+    // no I/O when embedding mode is active
+    if (params.model.path.empty() || spec_is_embedding_mode(params)) {
+        return true;
+    }
+
+    // Even when the user explicitly passed --spec-type draft-dflash[,ngram-mod] -md <DFlash2 GGUF>,
+    // keep Qwen4 DFlash 2 tuning defaults (q4df49k shortlist, probabilistic, pipe, nucleus, lattice,
+    // copy-first/copy-json) active unless overridden or LLAMA_QWEN4_DFLASH2_TUNE=0.
+    if (!common_speculative_family_default_allowed(spec)) {
+        const bool has_dflash = spec.has_dft() && (spec.draft.dflash ||
+                std::find(spec.types.begin(), spec.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != spec.types.end());
+        if (has_dflash && !spec_env_is_off("LLAMA_QWEN4_DFLASH2_TUNE") && !spec.draft.mparams.path.empty()) {
+            std::string arch_ex;
+            uint32_t n_nextn_ex = 0;
+            int32_t block_size = 8;
+            if (common_speculative_read_arch_nextn(params.model.path, arch_ex, n_nextn_ex) &&
+                    arch_ex == "qwen4exp" && spec_is_valid_dflash2_gguf(spec.draft.mparams.path, &block_size)) {
+                spec.draft.dflash2_tune = true;
+                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX)) {
+                    spec.draft.n_max = std::max<int32_t>(1, std::min<int32_t>(7, block_size - 1));
+                }
+                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING)) {
+                    spec.draft.probabilistic = true;
+                }
+                if (!(spec.user_set & (COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP | COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_HOT)) &&
+                        spec.draft.vocab_map == "auto" && spec.draft.vocab_hot == 0) {
+                    spec.draft.vocab_map = "auto:q4df49k";
+                }
+                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_COPY_JSON) && std::getenv("LLAMA_SPEC_COPY_JSON") == nullptr) {
+                    spec.copy_json = true;
+                }
+                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_COPY_FIRST) && spec.copy_first < 0 &&
+                        std::getenv("LLAMA_SPEC_COPY_FIRST") == nullptr && params.n_parallel <= 1) {
+                    spec.copy_first = 7;
+                }
+                LOG_INF("speculative: Qwen4 DFlash 2 tuning enabled for explicit draft-dflash (%s): n-max %d, "
+                        "sampling %s, vocab map %s, copy-json %s, copy-first %d (LLAMA_QWEN4_DFLASH2_TUNE=0 disables)\n",
+                        spec.draft.mparams.path.c_str(), spec.draft.n_max, spec.draft.probabilistic ? "probabilistic" : "greedy",
+                        spec.draft.vocab_map.c_str(), spec.copy_json_enabled() ? "on" : "off", spec.copy_first);
+            }
+        }
         return true;
     }
 

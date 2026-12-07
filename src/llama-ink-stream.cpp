@@ -720,6 +720,22 @@ ggml_tensor * llama_ink_stream::get_experts(const ggml_tensor * w, int il) const
     return it != view_of[il].end() ? it->second : nullptr;
 }
 
+bool llama_ink_stream::has_lora(const llama_adapter_loras & loras) const {
+    if (loras.empty()) {
+        return false;
+    }
+    for (int il : order) {
+        for (const ggml_tensor * w : visits[il].host) {
+            for (const auto & lora : loras) {
+                if (lora.first != nullptr && lora.first->has_weight(w)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 llama_ink_stream_stats llama_ink_stream::take_stats() {
     llama_ink_stream_stats res = st;
     st = {};

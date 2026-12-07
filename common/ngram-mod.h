@@ -19,6 +19,7 @@ struct common_ngram_mod {
 
     size_t  idx(const entry_t * tokens) const;
     void    add(const entry_t * tokens);
+    void    add_range(const entry_t * tokens, size_t n_positions);
     entry_t get(const entry_t * tokens) const; // return -1 if not found
 
     void reset();
@@ -33,6 +34,8 @@ private:
     size_t n; // ngram size to hash
 
     size_t used;
+
+    uint64_t pow_n = 1; // M^n mod 2^64 for O(1) rolling hash
 
     std::vector<entry_t> entries;
 };
