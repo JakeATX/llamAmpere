@@ -2802,6 +2802,9 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 }
             }
             mmaps_used.emplace_back(mapping->size(), 0);
+#ifdef _WIN32
+            mmap_live_host.emplace_back(); // filled as tensors are bound to their buffers ([WINRELEASE] below)
+#endif
             if (mlock_mmaps) {
                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
                 mlock_mmap->init(mapping->addr());
@@ -3204,6 +3207,17 @@ bool llama_model_loader::load_all_data(
                 auto & mmap_used = mmaps_used[weight->idx];
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+
+#ifdef _WIN32
+                // [WINRELEASE] a buffer that wraps the mapping keeps these file pages readable for the
+                // life of the model (lazy tensors, host-resident weights): record the range so the
+                // end-of-load release below never frees a view something can still read. On Windows a
+                // CUDA buffer never wraps the mapping, so every recorded range is a tensor that reads
+                // its file pages after load.
+                if (lazy.has(cur) || ggml_backend_buffer_is_host(cur->buffer)) {
+                    mmap_live_host[weight->idx].push_back({ weight->offs, weight->offs + n_size });
+                }
+#endif
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
                 upload_bytes += n_size;
@@ -3379,6 +3393,54 @@ bool llama_model_loader::load_all_data(
                 }
             }
         }
+
+#ifdef _WIN32
+        // [WINRELEASE] on Windows a read-only FILE_MAP_READ view still charges every touched model byte to
+        // the process (working set + commit). Once the last tensor of a file has been copied into its
+        // backend buffer, free the view unless something can still read it. A file's view stays alive when:
+        // it is the overlay (refills lent tensors later), the MoE arena is on (experts read their file pages
+        // per visit), a host-resident or lazy tensor keeps a range in it (mmap_live_host), or another
+        // context still maps a range of it (the PLE table is gathered from its view for the life of the
+        // model, and the warm-up threads read it through the view until ~llama_model joins them).
+        // LLAMA_MMAP_RELEASE=0 keeps every view alive.
+        if (use_mmap && getenv("LLAMA_MMAP_RELEASE") == nullptr) {
+            for (uint32_t idx = 0; idx < mappings.size(); idx++) {
+                auto & mapping = mappings.at(idx);
+                if (mapping->released()) {
+                    continue;
+                }
+                if (overlay_idx >= 0 && (int) idx == overlay_idx) {
+                    continue; // the overlay refills lent tensors from its mapping later
+                }
+                if (use_moe_arena) {
+                    continue; // expert tensors read their file pages per visit (unpinned fallback)
+                }
+                if (idx < mmap_live_host.size() && !mmap_live_host[idx].empty()) {
+                    continue; // lazy / host-resident tensors still read through this view
+                }
+                // any other context that still wraps a range of this file keeps the view alive
+                bool still_mapped = false;
+                for (const auto & it : ctx_map) {
+                    if (!it.second || it.second.get() == ctx) {
+                        continue;
+                    }
+                    if (!get_mapping_ranges(idx, it.second.get()).empty()) {
+                        still_mapped = true;
+                        break;
+                    }
+                }
+                if (still_mapped) {
+                    continue;
+                }
+                // nothing left reads this file's bytes: release the whole view now
+                mapping->unmap_fragment(0, mapping->size());
+                if (mapping->released()) {
+                    LLAMA_LOG_INFO("%s: [WINRELEASE] released the %zu MiB view of %s (fully uploaded; no host tensor reads it)\n",
+                            __func__, mapping->size() >> 20, (idx < d1_paths.size() ? d1_paths[idx].c_str() : "?"));
+                }
+            }
+        }
+#endif
 #ifdef __linux__
         // fork: the overlay (an always-on VRAM expert bank) is not read again except to refill lent tensors; its file
         // pages would only crowd the RAM expert arena. LLAMA_MODEL_OVERLAY_KEEP_CACHE=1 keeps them.

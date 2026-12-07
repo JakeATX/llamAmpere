@@ -239,8 +239,7 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
     pf->win_prefetch = resolve_win_prefetch();
     if (pf->page_size == 4096) {
         // run pages are 4096-byte keys throughout (resident_fraction, verify), so larger system pages would need a
-        // larger key stride. No VirtualProtect here: the PLE table is a read-only file view already (llama_mmap maps
-        // with FILE_MAP_READ), and re-protecting 21 GiB of it only walks the page tables at load.
+        // larger key stride.
         LLAMA_LOG_WARN("%s: [PLEPF] readers queue mapped-table reads with PrefetchVirtualMemory\n", __func__);
     }
     pf->use_pread = false;

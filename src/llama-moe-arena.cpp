@@ -498,8 +498,8 @@ size_t llama_moe_arena::available_memory() {
     // read-ahead is disabled and cold expert pages fault in one by one.
     // MemAvailable's meaning is "free + quickly reclaimable", so ullAvailPhys (free + standby, minus running apps'
     // committed private bytes) is the closest figure. ullAvailPageFile stays out of it: with the system-managed page
-    // file that number rides the commit limit, so it never falls when physical RAM fills (it reads 21 GiB here while
-    // the machine is at 440 MiB usable), which would hide real pressure from every RAM gate.
+    // file it rides the commit limit and does not fall when physical RAM fills, which would hide real pressure
+    // from every RAM gate.
     MEMORYSTATUSEX st;
     st.dwLength = sizeof(st);
     if (GlobalMemoryStatusEx(&st)) {

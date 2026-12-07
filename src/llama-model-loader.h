@@ -170,6 +170,9 @@ struct llama_model_loader {
     size_t size_done = 0;
     size_t size_data = 0;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
+    // [WINRELEASE] per file: the weight ranges that still back a HOST-resident tensor (the view must not be
+    // released while any of them can be read)
+    std::vector<std::vector<std::pair<size_t, size_t>>> mmap_live_host;
     int overlay_idx = -1; // LLAMA_MODEL_OVERLAY file index; its page cache is dropped once loaded
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
