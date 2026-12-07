@@ -10,6 +10,7 @@
 // --qwen4exp-pool-only checks incremental pool metadata with the differential validator enabled.
 // --qwen4exp-pool-store[-cuda]-only checks specialized KV-only pool inputs and full-graph continuation.
 // --qwen4exp-indexer-layout[-cuda]-only compares compact and full indexer storage with identical target inputs.
+// --qwen4exp-idx-ring[-cuda]-only checks rolling raw indexer key ring wrap, seq_cp CoW, QSPC state save/restore, and Q8 compact pools.
 // --qwen4exp-selfcommit[-cuda]-only checks LLAMA_SELFCOMMIT persistent device kpool delta uploads, sync hold, and SJ-KVaRN seal queue.
 // --qwen4exp-full-head[-cuda]-only checks batched full-head proposals and exact sequential suffix repair.
 // --tail-chunks checks ragged prefill and restoration; add --device CUDA0 to run that matrix on CUDA.
@@ -1578,8 +1579,17 @@ static void run_qwen4exp_compact_pool(bool cuda) {
     geometry.attention_interval = 1;
     llama_model_ptr model(make_model(false, geometry, LLM_ARCH_QWEN4EXP, device));
     const std::string old_env = common_get_env("LLAMA_QSA_POOL_COMPACT");
-    auto make_context = [&](bool compact, uint32_t sequences = 1, bool draft = false) {
+    const std::string old_mtp_ub = common_get_env("LLAMA_Q4_MTP_UB");
+    struct env_guard {
+        std::string c, m;
+        ~env_guard() {
+            common_set_env("LLAMA_QSA_POOL_COMPACT", c);
+            common_set_env("LLAMA_Q4_MTP_UB", m);
+        }
+    } guard { old_env, old_mtp_ub };
+    auto make_context = [&](bool compact, uint32_t sequences = 1, bool draft = false, bool mtp_ub = true) {
         common_set_env("LLAMA_QSA_POOL_COMPACT", compact ? "1" : "0");
+        common_set_env("LLAMA_Q4_MTP_UB", mtp_ub ? "1" : "0");
         auto cp = llama_context_default_params();
         cp.ctx_type = draft ? LLAMA_CONTEXT_TYPE_MTP : LLAMA_CONTEXT_TYPE_DEFAULT;
         cp.n_ctx = 128;
@@ -1593,7 +1603,8 @@ static void run_qwen4exp_compact_pool(bool cuda) {
         llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
         require(ctx != nullptr, "create compact pool context");
         auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx.get()));
-        require(mem && mem->has_compact_pool() == (compact && !draft),
+        const bool expect_compact = compact && (!draft || (cuda && mtp_ub));
+        require(mem && mem->has_compact_pool() == expect_compact,
                 "compact pool applies to supported non-draft targets");
         return ctx;
     };
@@ -1601,7 +1612,8 @@ static void run_qwen4exp_compact_pool(bool cuda) {
     auto compact = make_context(true);
     auto multi_legacy = make_context(false, 2);
     auto multi_compact = make_context(true, 2);
-    auto draft = make_context(true, 1, true);
+    auto draft = make_context(true, 1, true, true);
+    auto draft_ub0 = make_context(true, 1, true, false);
     auto memory = [](llama_context * ctx) {
         return dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
     };
@@ -1686,6 +1698,293 @@ static void run_qwen4exp_compact_pool(bool cuda) {
     common_set_env("LLAMA_QSA_POOL_COMPACT", old_env);
     printf("PASS compact pool %s rows=%zu exact_values=%zu max_logit_error=%.9g restore_error=%.9g cache_bytes=%zu->%zu\n",
             cuda ? "GPU" : "CPU", rows, exact, max_error, restore_error, legacy_bytes, compact_bytes);
+}
+
+static void run_qwen4exp_idx_ring(bool cuda) {
+    auto * device = cuda ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) : nullptr;
+    require(!cuda || device, "idx ring GPU backend is available");
+    model_geometry geometry;
+    geometry.kpool = 4;
+    geometry.indexer_top_k = 8;
+    geometry.attention_interval = 1;
+    llama_model_ptr model(make_model(false, geometry, LLM_ARCH_QWEN4EXP, device));
+
+    const std::string old_compact  = common_get_env("LLAMA_QSA_POOL_COMPACT");
+    const std::string old_ring     = common_get_env("LLAMA_QSA_IDX_RING");
+    const std::string old_pool_q8  = common_get_env("LLAMA_QSA_POOL_Q8");
+    const std::string old_validate = common_get_env("LLAMA_MTP_POOL_VALIDATE");
+    struct env_guard {
+        std::string c, r, q, v;
+        ~env_guard() {
+            common_set_env("LLAMA_QSA_POOL_COMPACT", c);
+            common_set_env("LLAMA_QSA_IDX_RING", r);
+            common_set_env("LLAMA_QSA_POOL_Q8", q);
+            common_set_env("LLAMA_MTP_POOL_VALIDATE", v);
+        }
+    } guard { old_compact, old_ring, old_pool_q8, old_validate };
+
+    auto make_ctx = [&](bool idx_ring, bool pool_q8, uint32_t parallel = 1, bool unified = false, bool fa = true) {
+        common_set_env("LLAMA_QSA_POOL_COMPACT", "1");
+        common_set_env("LLAMA_QSA_IDX_RING", idx_ring ? "1" : "0");
+        common_set_env("LLAMA_QSA_POOL_Q8", pool_q8 ? "1" : "0");
+        common_set_env("LLAMA_MTP_POOL_VALIDATE", "1");
+        auto cp = llama_context_default_params();
+        cp.n_ctx = (unified ? 1u : parallel) * 10240u;
+        cp.n_batch = cp.n_ubatch = 512;
+        cp.n_seq_max = parallel;
+        cp.kv_unified = unified;
+        cp.n_threads = cp.n_threads_batch = 2;
+        cp.offload_kqv = cuda;
+        cp.flash_attn_type = fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        cp.type_k = cp.type_v = GGML_TYPE_F16;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        require(ctx != nullptr, "create idx ring context");
+        auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx.get()));
+        require(mem != nullptr && mem->has_compact_pool(), "compact pool enabled for idx ring test");
+        const bool expect_ring = idx_ring && !(unified && parallel > 1);
+        require(mem->has_idx_ring() == expect_ring, "idx ring state matches requested mode");
+        require(mem->has_pool_q8() == pool_q8, "pool q8 state matches requested mode");
+        if (expect_ring) {
+            require(mem->get_idx_ring_rows() == 8192u, "idx ring rows default to 8192 for 512 ubatch");
+            require(mem->get_mem_idx()->get_k_storage(0)->ne[1] == 8192, "raw key tensor height matches idx_ring_rows");
+        }
+        return ctx;
+    };
+
+    auto memory = [](llama_context * ctx) {
+        return dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
+    };
+
+    auto total_mem_bytes = [&](llama_context * ctx) {
+        size_t sum = 0;
+        for (const auto & e : memory(ctx)->memory_breakdown()) {
+            sum += e.second;
+        }
+        return sum;
+    };
+
+    auto decode_seq = [&](llama_context * ctx, llama_seq_id seq, llama_pos from, llama_pos to, llama_token salt = 0) {
+        std::vector<float> logits_out;
+        while (from < to) {
+            const llama_pos end = std::min<llama_pos>(from + (llama_pos) llama_n_batch(ctx), to);
+            common_batch batch(ctx);
+            for (llama_pos pos = from; pos < end; ++pos) {
+                batch.add((token_at(pos) + salt) % n_vocab, pos, seq, pos + 1 >= to - 4);
+            }
+            require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "idx ring decode batch");
+            for (int i = 0; i < (int) (end - from); ++i) {
+                const llama_pos pos = from + i;
+                if (pos + 1 >= to - 4) {
+                    const float * l = llama_get_logits_ith(ctx, i);
+                    require(l != nullptr, "idx ring logits available");
+                    logits_out.insert(logits_out.end(), l, l + n_vocab);
+                }
+            }
+            from = end;
+        }
+        return logits_out;
+    };
+
+    auto require_logits_equal = [&](const std::vector<float> & a, const std::vector<float> & b, const char * msg) {
+        require(a.size() == b.size() && !a.empty(), msg);
+        for (size_t i = 0; i < a.size(); ++i) {
+            require(std::isfinite(a[i]) && std::isfinite(b[i]), msg);
+        }
+        if (cuda) {
+            for (size_t i = 0; i < a.size(); ++i) {
+                require(std::abs(a[i] - b[i]) <= 1e-4f, msg);
+            }
+        } else {
+            require(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0, msg);
+        }
+    };
+
+    // 0. Non-flash-attention (-fa off, v_trans == true) & multi-user --kv-unified safety
+    {
+        auto fa_off = make_ctx(true, false, 1, false, false);
+        decode_seq(fa_off.get(), 0, 0, 64);
+        auto unified_multi = make_ctx(true, false, 2, true, true);
+        require(!memory(unified_multi.get())->has_idx_ring(), "multi-user unified disables rolling idx ring safely");
+    }
+
+    // 1. Dense control vs idx_ring past raw ring wrap (9002 tokens -> 2 tail tokens across 8192 wrap)
+    {
+        auto dense = make_ctx(false, false);
+        auto ring  = make_ctx(true, false);
+        require(total_mem_bytes(ring.get()) < total_mem_bytes(dense.get()), "idx ring reduces memory footprint");
+
+        decode_seq(dense.get(), 0, 0, 9002);
+        decode_seq(ring.get(),  0, 0, 9002);
+        const auto ref = decode_seq(dense.get(), 0, 9002, 9010);
+        const auto got = decode_seq(ring.get(),  0, 9002, 9010);
+        require_logits_equal(ref, got, "idx ring matches dense control across 8192 wrap");
+
+        // Guard checks at 9010 (expired range [0..817]): off-boundary, low-cell interior, & expired seq_add must fail cleanly without mutating
+        require(!llama_memory_seq_rm(memory(ring.get()), 0, 101, -1), "off-boundary expired suffix seq_rm rejected");
+        require(!llama_memory_seq_rm(memory(ring.get()), 0, 4, 100), "low-cell interior seq_rm past half-ring rejected");
+        require(!llama_memory_seq_rm(memory(ring.get()), 0, 100, 200), "interior expired seq_rm rejected");
+        auto require_seq_add_throws = [&](llama_context * c, llama_seq_id seq, llama_pos p0, llama_pos p1, llama_pos sh, const char * msg) {
+            bool threw = false;
+            try {
+                llama_memory_seq_add(memory(c), seq, p0, p1, sh);
+            } catch (const std::exception &) {
+                threw = true;
+            }
+            require(threw, msg);
+        };
+        require_seq_add_throws(ring.get(), 0, 0, 200, -200, "seq_add negative drop past half-ring throws cleanly");
+        require_seq_add_throws(ring.get(), 0, 0, 100, 8500, "seq_add finite-range reorder past half-ring throws cleanly");
+        require(llama_memory_seq_pos_max(memory(ring.get()), 0) == 9009, "rejected edits preserve sequence");
+
+        // Live-ring suffix rollback (within recent 8192 window) + continuation parity
+        require(llama_memory_seq_rm(memory(dense.get()), 0, 9003, -1), "dense live tail rollback");
+        require(llama_memory_seq_rm(memory(ring.get()),  0, 9003, -1), "idx ring live tail rollback");
+        const auto ref2 = decode_seq(dense.get(), 0, 9003, 9012, 11);
+        const auto got2 = decode_seq(ring.get(),  0, 9003, 9012, 11);
+        require_logits_equal(ref2, got2, "idx ring rollback + continuation matches dense control");
+
+        // Exact kpool=4 boundary cut in expired region must succeed cleanly
+        require(llama_memory_seq_rm(memory(dense.get()), 0, 400, -1), "dense exact boundary cut");
+        require(llama_memory_seq_rm(memory(ring.get()),  0, 400, -1), "idx ring exact kpool=4 boundary cut succeeds even below raw ring");
+        const auto ref3 = decode_seq(dense.get(), 0, 400, 408, 5);
+        const auto got3 = decode_seq(ring.get(),  0, 400, 408, 5);
+        require_logits_equal(ref3, got3, "post-exact-boundary continuation matches dense control");
+        require_seq_add_throws(ring.get(), 0, 0, -1, 4, "seq_add over expired cells after boundary trim throws cleanly");
+
+        // Live-ring interior / prefix edit + immediate QSPC save/restore (is_clean=0, stale_pos>0 and stale_pos=0, n_pools=0)
+        {
+            auto dense_small = make_ctx(false, false);
+            auto ring_small  = make_ctx(true, false);
+            decode_seq(dense_small.get(), 0, 0, 408);
+            decode_seq(ring_small.get(),  0, 0, 408);
+            require(llama_memory_seq_rm(memory(dense_small.get()), 0, 2, 6), "dense_small interior hole");
+            require(llama_memory_seq_rm(memory(ring_small.get()),  0, 2, 6), "ring_small interior hole");
+            std::vector<uint8_t> stale_state(llama_state_seq_get_size_ext(ring_small.get(), 0, 0));
+            require(llama_state_seq_get_data_ext(ring_small.get(), stale_state.data(), stale_state.size(), 0, 0) == stale_state.size(), "save stale QSPC state");
+            auto ctx_stale = make_ctx(true, false);
+            require(llama_state_seq_set_data_ext(ctx_stale.get(), stale_state.data(), stale_state.size(), 0, 0) == stale_state.size(), "restore stale QSPC state");
+            const auto ref_hole = decode_seq(dense_small.get(), 0, 408, 420, 9);
+            const auto got_hole = decode_seq(ctx_stale.get(),   0, 408, 420, 9);
+            require_logits_equal(ref_hole, got_hole, "restored post-interior-seq_rm QSPC state matches dense control");
+
+            // Prefix removal shifting pos_min -> mem_idx_stale[0]=0, n_pools=0 at save time
+            auto dense_pfx = make_ctx(false, false);
+            auto ring_pfx  = make_ctx(true, false);
+            decode_seq(dense_pfx.get(), 0, 0, 408);
+            decode_seq(ring_pfx.get(),  0, 0, 408);
+            require(llama_memory_seq_rm(memory(dense_pfx.get()), 0, 0, 4), "dense_pfx prefix trim");
+            require(llama_memory_seq_rm(memory(ring_pfx.get()),  0, 0, 4), "ring_pfx prefix trim");
+            std::vector<uint8_t> pfx_state(llama_state_seq_get_size_ext(ring_pfx.get(), 0, 0));
+            require(llama_state_seq_get_data_ext(ring_pfx.get(), pfx_state.data(), pfx_state.size(), 0, 0) == pfx_state.size(), "save zero-pool stale QSPC state");
+            auto ctx_pfx = make_ctx(true, false);
+            require(llama_state_seq_set_data_ext(ctx_pfx.get(), pfx_state.data(), pfx_state.size(), 0, 0) == pfx_state.size(), "restore zero-pool stale QSPC state");
+            const auto ref_pfx = decode_seq(dense_pfx.get(), 0, 408, 420, 13);
+            const auto got_pfx = decode_seq(ctx_pfx.get(),   0, 408, 420, 13);
+            require_logits_equal(ref_pfx, got_pfx, "restored zero-pool stale QSPC state matches dense control");
+        }
+    }
+
+    // 2. Multi-stream (-np 2) CoW seq_cp past wrap + independent clone truncation + QSPC state round-trip
+    for (bool pool_q8 : { false, true }) {
+        auto ctx = make_ctx(true, pool_q8, 2, false);
+        auto ref_ctx = make_ctx(false, pool_q8, 2, false);
+
+        decode_seq(ctx.get(),     0, 0, 9002);
+        decode_seq(ref_ctx.get(), 0, 0, 9002);
+
+        // Save seq 0 at 9002 (2 unpooled tail tokens in ring!) BEFORE CoW copy
+        std::vector<uint8_t> seq_state(llama_state_seq_get_size_ext(ctx.get(), 0, 0));
+        require(!seq_state.empty(), "seq state size non-zero");
+        require(llama_state_seq_get_data_ext(ctx.get(), seq_state.data(), seq_state.size(), 0, 0) == seq_state.size(), "save QSPC single-seq state");
+
+        // Cross-stream CoW seq_cp past ring wrap (would fail without CoW layout sharing!)
+        llama_memory_seq_cp(memory(ctx.get()),     0, 1, -1, -1);
+        llama_memory_seq_cp(memory(ref_ctx.get()), 0, 1, -1, -1);
+
+        // Advance clone seq 1 across pool boundary so it owns its own recurrent tail cell and clone-only pool slot while keeping CoW shared prefix
+        const auto cow_pre_ref = decode_seq(ref_ctx.get(), 1, 9002, 9004, 17);
+        const auto cow_pre_got = decode_seq(ctx.get(),     1, 9002, 9004, 17);
+        require_logits_equal(cow_pre_ref, cow_pre_got, "cow clone advance across pool boundary matches ref");
+
+        // Diverge clone seq 1 (truncate inside live ring, re-decode different tokens) while seq 0 advances unchanged
+        require(llama_memory_seq_rm(memory(ctx.get()),     1, 8996, -1), "cow clone suffix trim succeeds");
+        require(llama_memory_seq_rm(memory(ref_ctx.get()), 1, 8996, -1), "ref clone suffix trim succeeds");
+
+        const auto ref_s0 = decode_seq(ref_ctx.get(), 0, 9002, 9010);
+        const auto got_s0 = decode_seq(ctx.get(),     0, 9002, 9010);
+        require_logits_equal(ref_s0, got_s0, "cow parent logits unaffected by clone trim/edit");
+
+        const auto ref_s1 = decode_seq(ref_ctx.get(), 1, 8996, 9010, 19);
+        const auto got_s1 = decode_seq(ctx.get(),     1, 8996, 9010, 19);
+        require_logits_equal(ref_s1, got_s1, "cow clone divergent continuation matches ref");
+
+        // Whole-context (seq_id == -1) state save & restore preserving multi-stream CoW sharing
+        std::vector<uint8_t> full_state(llama_state_get_size(ctx.get()));
+        require(llama_state_get_data(ctx.get(), full_state.data(), full_state.size()) == full_state.size(), "save full QSPC CoW context");
+
+        auto ctx_full = make_ctx(true, pool_q8, 2, false);
+        require(llama_state_set_data(ctx_full.get(), full_state.data(), full_state.size()) == full_state.size(), "restore full QSPC CoW context");
+        const auto full_s0 = decode_seq(ctx_full.get(), 0, 9010, 9016, 3);
+        const auto live_s0 = decode_seq(ctx.get(),      0, 9010, 9016, 3);
+        const auto full_s1 = decode_seq(ctx_full.get(), 1, 9010, 9016, 7);
+        const auto live_s1 = decode_seq(ctx.get(),      1, 9010, 9016, 7);
+        require_logits_equal(live_s0, full_s0, "whole-context restored CoW stream 0 matches live");
+        require_logits_equal(live_s1, full_s1, "whole-context restored CoW stream 1 matches live");
+
+        // Restore saved seq 0 (9002 tokens, saved with flags=0) into seq 1 of fresh --parallel 2 context AND into --parallel 1 context
+        auto ctx_p2 = make_ctx(true, pool_q8, 2, false);
+        require(llama_state_seq_set_data_ext(ctx_p2.get(), seq_state.data(), seq_state.size(), 1, 0) == seq_state.size(), "restore QSPC seq0 into seq1");
+        const auto p2_s1 = decode_seq(ctx_p2.get(), 1, 9002, 9010);
+        require_logits_equal(ref_s0, p2_s1, "cross-stream QSPC single-seq restore matches continuation across pool boundary");
+
+        // Overwrite existing full seq 1 with seq_state (verifies old slot release BEFORE capacity check)
+        require(llama_state_seq_set_data_ext(ctx_p2.get(), seq_state.data(), seq_state.size(), 1, 0) == seq_state.size(), "overwrite existing seq QSPC state");
+
+        // Restore into --parallel 1 context
+        auto ctx_p1 = make_ctx(true, pool_q8, 1, false);
+        require(llama_state_seq_set_data_ext(ctx_p1.get(), seq_state.data(), seq_state.size(), 0, 0) == seq_state.size(), "restore 2-stream QSPC seq into 1-stream context");
+        const auto p1_s0 = decode_seq(ctx_p1.get(), 0, 9002, 9010);
+        require_logits_equal(ref_s0, p1_s0, "cross-parallel QSPC restore matches continuation");
+
+        // Corrupt state & mismatched pool_q8 type must be rejected cleanly
+        {
+            auto bad_trunc = seq_state;
+            bad_trunc.pop_back();
+            require(llama_state_seq_set_data_ext(ctx_p1.get(), bad_trunc.data(), bad_trunc.size(), 0, 0) == 0, "truncated QSPC state rejected");
+            auto bad_trailer = seq_state;
+            bad_trailer.back() ^= 0xff;
+            require(llama_state_seq_set_data_ext(ctx_p1.get(), bad_trailer.data(), bad_trailer.size(), 0, 0) == 0, "corrupt QSPC trailer rejected");
+            auto ctx_mismatch = make_ctx(true, !pool_q8, 1, false);
+            require(llama_state_seq_set_data_ext(ctx_mismatch.get(), seq_state.data(), seq_state.size(), 0, 0) == 0, "F16/Q8 pool mismatch rejected");
+            // Spoof QSPC header fields (is_clean, stale_pos=POS_CLEAN, and n_raw=0 tail omission)
+            auto bad_qspc = seq_state;
+            const uint8_t qspc_bytes[4] = { 0x51, 0x53, 0x50, 0x43 }; // "QSPC" LE
+            auto qspc_it = std::search(bad_qspc.begin(), bad_qspc.end(), std::begin(qspc_bytes), std::end(qspc_bytes));
+            require(qspc_it != bad_qspc.end(), "locate QSPC magic in test state");
+            const size_t qoff = (size_t) (qspc_it - bad_qspc.begin());
+            require(qoff + 45 <= bad_qspc.size(), "QSPC seq_record in bounds");
+            bad_qspc[qoff + 44] = 2;
+            require(llama_state_seq_set_data_ext(ctx_p1.get(), bad_qspc.data(), bad_qspc.size(), 0, 0) == 0, "spoofed QSPC is_clean rejected");
+            bad_qspc[qoff + 44] = 0; // is_clean=0 with stale_pos=0x7fffffff -> spoofed POS_CLEAN
+            const int64_t spoof_clean = (int64_t) INT32_MAX;
+            std::memcpy(bad_qspc.data() + qoff + 45, &spoof_clean, sizeof(spoof_clean));
+            require(llama_state_seq_set_data_ext(ctx_p1.get(), bad_qspc.data(), bad_qspc.size(), 0, 0) == 0, "spoofed QSPC POS_CLEAN stale_pos rejected");
+            // Spoof n_raw = 0 for stream 0 on 9002-token state (2 unpooled tail cells)
+            auto bad_noraw = seq_state;
+            const size_t n_raw_off = qoff + 36u + 21u + (9002u / 4u) * 20u + 8u;
+            require(n_raw_off + 4u <= bad_noraw.size(), "QSPC n_raw offset in bounds");
+            uint32_t old_n_raw = 0;
+            std::memcpy(&old_n_raw, bad_noraw.data() + n_raw_off, sizeof(old_n_raw));
+            require(n_raw_off + 4u + (size_t) old_n_raw * 4u <= bad_noraw.size(), "QSPC raw_ords in bounds");
+            const uint32_t zero_u32 = 0;
+            std::memcpy(bad_noraw.data() + n_raw_off, &zero_u32, sizeof(zero_u32));
+            bad_noraw.erase(bad_noraw.begin() + n_raw_off + 4u, bad_noraw.begin() + n_raw_off + 4u + (size_t) old_n_raw * 4u);
+            require(llama_state_seq_set_data_ext(ctx_p1.get(), bad_noraw.data(), bad_noraw.size(), 0, 0) == 0, "spoofed QSPC n_raw=0 rejected");
+        }
+    }
+
+    printf("PASS idx ring %s wrap_9002_parity seq_rm_guards cow_seq_cp_clone_trim qspc_single_and_cow_roundtrip q8_pool corrupt_rejected\n",
+            cuda ? "GPU" : "CPU");
 }
 
 static void run_qwen4exp_chain(bool cuda, bool compact = false) {
@@ -4380,11 +4679,12 @@ int main(int argc, char ** argv) {
     const bool selfcommit_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-selfcommit-cuda-only") == 0;
     const bool pool_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-pool-cuda-only") == 0;
     const bool compact_pool_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-compact-pool-cuda-only") == 0;
+    const bool idx_ring_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-idx-ring-cuda-only") == 0;
     const bool defer_math_cuda = argc == 3 && std::strcmp(argv[1], "--bookkeep-defer-math-cuda") == 0;
     const bool chain_merge = argc == 2 && (std::strcmp(argv[1], "--chain-merge-only") == 0 || std::strcmp(argv[1], "--chain-merge-cuda-only") == 0);
     const bool chain_merge_cuda = chain_merge && std::strcmp(argv[1], "--chain-merge-cuda-only") == 0;
     if (cuda_sharing || feedback_cuda || pipe_cuda || chain_cuda || compact_cuda || full_head_cuda || pool_store_cuda || pool_cuda ||
-            defer_math_cuda || indexer_layout_cuda || selfcommit_cuda || compact_pool_cuda || chain_merge_cuda) { ggml_backend_load_all(); }
+            defer_math_cuda || indexer_layout_cuda || selfcommit_cuda || compact_pool_cuda || idx_ring_cuda || chain_merge_cuda) { ggml_backend_load_all(); }
     llama_backend_init();
     int failed = 0;
     llama_model * model = nullptr;
@@ -4504,6 +4804,11 @@ int main(int argc, char ** argv) {
         if (argc == 2 && (std::strcmp(argv[1], "--qwen4exp-compact-pool-only") == 0 ||
                 std::strcmp(argv[1], "--qwen4exp-compact-pool-cuda-only") == 0)) {
             run_qwen4exp_compact_pool(std::strcmp(argv[1], "--qwen4exp-compact-pool-cuda-only") == 0);
+            llama_backend_free();
+            return 0;
+        }
+        if (idx_ring_cuda || (argc == 2 && std::strcmp(argv[1], "--qwen4exp-idx-ring-only") == 0)) {
+            run_qwen4exp_idx_ring(idx_ring_cuda);
             llama_backend_free();
             return 0;
         }

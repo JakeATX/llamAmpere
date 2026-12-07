@@ -1429,8 +1429,11 @@ bool ggml_cuda_qsa_clock_seal_strip_master(ggml_backend_cuda_context & ctx, ggml
     return true;
 }
 
+bool ggml_cuda_flash_attn_ext_sj_kvarn_compact_direct_sel_skip_rows_mask(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
+
 static __global__ void qsa_clock_resolve(ggml_cuda_qsa_clock_map m, const int32_t * desc,
-        const int32_t * ids, int width, int queries, const char * mask, size_t mask_pitch, int mask_n) {
+        const int32_t * ids, size_t ids_pitch, int width, int queries,
+        const char * mask, size_t mask_pitch, int mask_n, int mask_kind) {
     __shared__ uint32_t epoch, assigned, hand;
     if (threadIdx.x == 0) {
         epoch = m.ctl[0] + 1;
@@ -1447,13 +1450,20 @@ static __global__ void qsa_clock_resolve(ggml_cuda_qsa_clock_map m, const int32_
     }
     const int S = desc[GGML_SJKVARN_DESC_S], B = desc[GGML_SJKVARN_DESC_B];
     for (int i = threadIdx.x; i < width*queries; i += blockDim.x) {
-        const int p = ids[i];
-        if (p < S || p >= B || p >= mask_n ||
-                __half2float(reinterpret_cast<const half *>(mask + (i/width)*mask_pitch)[p]) == -INFINITY) continue;
+        const int q = i / width;
+        const int col = i % width;
+        const int p = reinterpret_cast<const int32_t *>(reinterpret_cast<const char *>(ids) + size_t(q)*ids_pitch)[col];
+        if (p < S || p >= B || p >= mask_n) continue;
+        if (mask_kind == 0) {
+            if (__half2float(reinterpret_cast<const half *>(mask + size_t(q)*mask_pitch)[p]) == -INFINITY) continue;
+        } else if (mask_kind == 1) {
+            const uint32_t w = reinterpret_cast<const uint32_t *>(mask + size_t(q)*mask_pitch)[p >> 5];
+            if (((w >> (p & 31)) & 1u) == 0u) continue;
+        }
         const int g = (p - S)/m.group;
         const int record = desc[GGML_SJKVARN_DESC_TABLE] ? desc[GGML_SJKVARN_DESC_N_ENTRIES + g] : g;
-        const int page = record*(m.group/4) + ((p - S)%m.group)/4;
         if (record < 0 || record >= m.records) { atomicExch(m.ctl + 4, 1u); continue; }
+        const int page = record*(m.group/4) + ((p - S)%m.group)/4;
         const int slot = atomicCAS(m.table + page, -1, -2);
         if (slot >= 0) {
             atomicExch(m.stamp + slot, epoch);
@@ -1514,17 +1524,44 @@ void ggml_cuda_qsa_clock_prepare(ggml_backend_cuda_context & ctx, const ggml_ten
     if (!e || e->map.cells != GGML_QSA_PAGE_CELLS) return; // LSA strips/records resolve elsewhere (ggml_cuda_qsa_strip_prepare, ggml_cuda_lsa_page_prepare)
     const auto * mask = dst->src[3];
     const auto * ids = dst->src[7];
-    if (dst->src[0]->ne[1] > 8 || !ids) {
+    const int queries = int(dst->src[0]->ne[1]);
+    if (queries > 8 || !ids) {
         // Prefill and non-indexed attention use the existing host-backed expansion path.
         CUDA_CHECK(cudaMemsetAsync(e->map.ctl + 3, 0, sizeof(uint32_t), ctx.stream()));
         return;
     }
-    GGML_ASSERT(mask && mask->type == GGML_TYPE_F16 && mask->ne[2] == 1 && mask->ne[3] == 1);
-    GGML_ASSERT(ids && ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids));
-    GGML_ASSERT(ids->ne[1] == dst->src[0]->ne[1] && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(mask && (mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32) &&
+            mask->ne[1] >= queries && mask->ne[2] == 1 && mask->ne[3] == 1);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
+            (ids->nb[1] % sizeof(int32_t)) == 0 && ids->ne[0] > 0 &&
+            ids->ne[1] >= queries && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+            ((uintptr_t) ids->data % sizeof(int32_t)) == 0);
+    int mask_kind = 0;
+    int mask_n = int(mask->ne[0]);
+    const ggml_tensor * resolve_ids = ids;
+    if (mask->type == GGML_TYPE_I32) {
+        mask_n = ggml_get_op_params_i32(dst, 6);
+        GGML_ASSERT(mask_n > 0 && mask->nb[0] == sizeof(uint32_t) &&
+                (mask->nb[1] % sizeof(uint32_t)) == 0 &&
+                ((uintptr_t) mask->data % sizeof(uint32_t)) == 0 &&
+                mask->ne[0]*32 >= mask_n);
+        if (ggml_cuda_flash_attn_ext_sj_kvarn_compact_direct_sel_skip_rows_mask(ctx, dst)) {
+            const auto * rows = dst->src[8];
+            GGML_ASSERT(rows && rows->type == GGML_TYPE_I32 && rows->nb[0] == sizeof(int32_t) &&
+                    (rows->nb[1] % sizeof(int32_t)) == 0 && rows->ne[0] > 0 &&
+                    rows->ne[1] >= queries && rows->ne[2] == 1 && rows->ne[3] == 1 &&
+                    ((uintptr_t) rows->data % sizeof(int32_t)) == 0);
+            resolve_ids = rows;
+            mask_kind = 2;
+        } else {
+            mask_kind = 1;
+        }
+    }
     qsa_clock_resolve<<<1, 1024, 0, ctx.stream()>>>(e->map,
-        static_cast<const int32_t *>(dst->src[6]->data), static_cast<const int32_t *>(ids->data),
-        ids->ne[0], ids->ne[1], static_cast<const char *>(mask->data), mask->nb[1], mask->ne[0]);
+        static_cast<const int32_t *>(dst->src[6]->data),
+        static_cast<const int32_t *>(resolve_ids->data), resolve_ids->nb[1],
+        int(resolve_ids->ne[0]), queries,
+        static_cast<const char *>(mask->data), mask->nb[1], mask_n, mask_kind);
     CUDA_CHECK(cudaGetLastError());
     qsa_clock_copy_misses<<<dim3(128, e->map.heads), 128, 0, ctx.stream()>>>(e->map);
     CUDA_CHECK(cudaGetLastError());

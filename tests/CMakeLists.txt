@@ -341,6 +341,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # [S2-BORROW] explicit KV copy completion, with and without the copy-only reserve skip
     llama_test(test-mtp-state NAME test-memcp-update ARGS --qwen4exp-indexer-layout-only)
     llama_test(test-mtp-state NAME test-memcp-noreserve ARGS --qwen4exp-indexer-layout-only)
+    llama_test(test-mtp-state NAME test-qwen4exp-idx-ring ARGS --qwen4exp-idx-ring-only)
     set_tests_properties(test-memcp-update    PROPERTIES ENVIRONMENT "LLAMA_MEMCP_NORESERVE=0")
     set_tests_properties(test-memcp-noreserve PROPERTIES ENVIRONMENT "LLAMA_MEMCP_NORESERVE=1")
 endif()

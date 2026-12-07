@@ -3318,7 +3318,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const bool single_stream_ub = ubatch.n_seqs == 1 || mctx_hyb->get_attn()->get_n_stream_cache() == 1;
     const bool use_rows = single_stream_ub && direct_lists > 0 && eff_sel_direct &&
             (n_tokens > 1 || use_rows_t1) &&
-            kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1;
+            kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1 && ubatch.n_seqs_unq == 1;
     if (use_rows) {
         static std::atomic<bool> logged{false};  // engagement line for gates (LEANAUTO): first graph of a real context (reserve or prompt)
         if (!model.no_alloc() && !logged.exchange(true)) {  // the muted -fit no_alloc trial pass must not use up the one-shot
@@ -3721,8 +3721,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const bool sj_clock_active = mctx_hyb != nullptr && mctx_hyb->get_attn() != nullptr &&
             mctx_hyb->get_attn()->get_sj_kvarn().resident_cells > 0;
     const bool single_seq_union = (cparams.n_seq_max == 1 || sj_clock_active) && n_tokens <= 8 && ubatch.n_seqs == 1;
-    const bool multi_seq_clock_union = sj_clock_active && n_embd_head == 256 && ubatch.n_seqs > 1 &&
-            n_tokens <= 8 * (int64_t) ubatch.n_seqs;
+    int64_t max_seq_rows = n_tokens;
+    const bool multi_seq_split_ok = ubatch.n_seqs_unq > 1 && ubatch.n_seqs == ubatch.n_seqs_unq &&
+            (ubatch.is_ragged() || (n_tokens % (int64_t) ubatch.n_seqs_unq) == 0);
+    if (multi_seq_split_ok) {
+        max_seq_rows = 0;
+        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+            max_seq_rows = std::max<int64_t>(max_seq_rows, (int64_t) ubatch.set_rows(s));
+        }
+    }
+    const bool multi_seq_clock_union = sj_clock_active && n_embd_head == 256 &&
+            multi_seq_split_ok && max_seq_rows >= 1 && max_seq_rows <= 8;
     const bool use_union = clock_ok && qsa && !use_rows_packed &&
             inp->self_sj_kvarn_desc != nullptr && cparams.flash_attn &&
             (single_seq_union || multi_seq_clock_union);

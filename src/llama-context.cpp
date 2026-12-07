@@ -2282,6 +2282,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             // so the worst-case graph (masks, relative positions) is sized for that cap like a separate stream
             if (auto * kv = llama_sj_kvarn_cache(memory.get())) {
                 kv->set_reserve_cap(params.n_ctx_seq_cap);
+                if (auto * hy = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+                    if (auto * idx = hy->get_mem_idx()) {
+                        idx->set_reserve_cap(params.n_ctx_seq_cap);
+                    }
+                }
                 const uint32_t cap = kv->get_reserve_cap();
                 LLAMA_LOG_INFO("%s: graph reserve sized over %u of %u cells per sequence (largest --slot-ctx cap)\n",
                         __func__, cap, cparams.n_ctx_seq);
@@ -12453,7 +12458,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const bool sj_on = llama_sj_kvarn_cache(memory.get()) && llama_sj_kvarn_cache(memory.get())->is_sj_kvarn();
         const llama_pos rm0 = sj_on ? -1 : b1_pos0;
         LLAMA_LOG_WARN("%s: [B1] removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, b1_seq, std::max<llama_pos>(0, rm0));
-        memory->seq_rm(b1_seq, rm0, -1);
+        if (!memory->seq_rm(b1_seq, rm0, -1)) {
+            memory->seq_rm(b1_seq, -1, -1);
+        }
         if (mtp_ingraph.active && mtp_ingraph.wrote_dft && mtp_ingraph.ctx_dft) {
             // fork (Q4ARCH-G4): keep draft memory consistent with B1 whole-batch rollback
             ggml_backend_sched_synchronize(sched.get());
@@ -12747,7 +12754,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s,
                                pos_min[s]);
 
-                memory->seq_rm(s, pos_min[s], -1);
+                if (!memory->seq_rm(s, pos_min[s], -1)) {
+                    memory->seq_rm(s, -1, -1);
+                }
             }
 
             switch (status) {
@@ -14596,7 +14605,9 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             if (sj) {
                 sj->b1_sj_rewind();
             }
-            memory->seq_rm(seq, balloc->seq_pos_min(seq), -1);
+            if (!memory->seq_rm(seq, balloc->seq_pos_min(seq), -1)) {
+                memory->seq_rm(seq, -1, -1);
+            }
             return -3;
         }
         mctx->b1_save();
@@ -14609,7 +14620,9 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         if (sj) {
             sj->b1_sj_rewind();
         }
-        memory->seq_rm(seq, balloc->seq_pos_min(seq), -1);
+        if (!memory->seq_rm(seq, balloc->seq_pos_min(seq), -1)) {
+            memory->seq_rm(seq, -1, -1);
+        }
         return -3;
     }
 

@@ -215,7 +215,8 @@ public:
         // lightning indexer keys are rotated with the indexer RoPE parameters
         // (fork: last, after the fork's tail - upstream passes it right after name_tag)
                             bool   is_indexer = false,
-              ggml_backend_dev_t   dev_override = nullptr);
+              ggml_backend_dev_t   dev_override = nullptr,
+                        uint32_t   idx_ring_rows = 0);
 
     ~llama_kv_cache() {
         if (other && shared_mirror_slot >= 0 && other->shared_mirror_refs > 0) {
@@ -297,6 +298,22 @@ public:
     // SJ-KVaRN on both iSWA halves: restoring an empty sequence clears it here as well (llama_kv_cache_iswa)
     void set_sj_kvarn_empty_restore_clear(bool on) { sj_kvarn_empty_restore_clear = on; }
     void set_elastic_fit_keep_mib(uint32_t mib)    { elastic_fit_keep_mib = mib; }
+    uint32_t get_idx_ring_rows() const { return idx_ring_rows; }
+    bool     has_idx_ring_cell(uint32_t strm, uint32_t cell) const {
+        return idx_ring_rows > 0 && strm < idx_ring_cell.size() && idx_ring_cell[strm][cell % idx_ring_rows] == cell;
+    }
+    void     mark_idx_ring_cell(uint32_t strm, uint32_t cell) {
+        if (idx_ring_rows > 0 && strm < idx_ring_cell.size()) {
+            idx_ring_cell[strm][cell % idx_ring_rows] = cell;
+        }
+    }
+    void     invalidate_idx_ring_cell(uint32_t strm, uint32_t cell) {
+        if (idx_ring_rows > 0 && strm < idx_ring_cell.size() && idx_ring_cell[strm][cell % idx_ring_rows] == cell) {
+            idx_ring_cell[strm][cell % idx_ring_rows] = UINT32_MAX;
+        }
+    }
+    void     state_write_idx_ring_meta(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags,
+                    std::vector<std::vector<uint32_t>> & saved_cells_out) const;
     ggml_tensor * get_k_storage(int32_t il) const;
     ggml_tensor * get_v_storage(int32_t il) const;
     bool get_v_transposed() const;
@@ -314,6 +331,7 @@ public:
     // fork UBDEFAULT: cells a graph can address after n_new more tokens (padded like get_n_kv); the size for SWA
     // caches (ring placement) and when the cache is full.
     uint32_t reserve_cells(uint32_t n_new) const;
+    const void * get_reserve_bound_alias() const { return pad_peer; }
     void scratch_release();
     void scratch_cancel();
     void lsa_idx_invalidate(const char * why, int32_t strm = -1) const; // LSA index/mean caches of this cache's layers only
@@ -883,6 +901,8 @@ private:
     // used by the optional MTP drafter attention window (--spec-draft-window); 0 = off
     uint32_t n_swa_sink = 0;
     const bool is_indexer = false;
+    const uint32_t idx_ring_rows = 0;
+    std::vector<std::vector<uint32_t>> idx_ring_cell;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;
@@ -1024,6 +1044,7 @@ private:
         std::vector<uint32_t> heads;
         llama_kv_cells_vec    cells;
         std::vector<std::pair<uint32_t, uint32_t>> filled; // (stream, cell)
+        std::vector<std::vector<uint32_t>> idx_ring_cell;
     } b1_undo_st;
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
@@ -1098,6 +1119,19 @@ private:
 
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
+    static void state_write_stream_loop(
+            llama_io_write_i & io,
+            uint32_t n_stream,
+            const llama_kv_cells_vec & v_cells,
+            const std::vector<uint32_t> & v_heads,
+            uint32_t n_swa,
+            llama_swa_type swa_type,
+            uint32_t n_swa_sink,
+            bool keep_layout,
+            llama_seq_id seq_id,
+            const std::function<void(const cell_ranges_t &)> & write_meta_fn,
+            const std::function<void(const cell_ranges_t &)> & write_data_fn,
+            std::vector<std::vector<uint32_t>> * saved_cells_out);
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     // dropped, when set: a KEEP_LAYOUT save whose layout does not fit leaves out its masked SWA cells (marked here)
