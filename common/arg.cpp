@@ -6087,6 +6087,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "when it does not fit; LLAMA_DRAFT_WINDOW_CAP=off keeps the old preset windows)",
         [](common_params & params, int value) {
             params.speculative.draft.attn_window = std::max(0, value);
+            params.speculative.draft.attn_window_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(

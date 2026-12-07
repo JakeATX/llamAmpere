@@ -609,7 +609,7 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
     }
     if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_COPY_FIRST) && spec.copy_first < 0 &&
             std::getenv("LLAMA_SPEC_COPY_FIRST") == nullptr && params.n_parallel <= 1) {
-        spec.copy_first = 15;
+        spec.copy_first = 7;
     }
 
     LOG_INF("speculative: Qwen4 DFlash 2 companion auto-enabled beside model (%s): draft-dflash, n-max %d, "
@@ -793,7 +793,7 @@ bool common_speculative_apply_model_default(common_params & params) {
                 }
                 if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_COPY_FIRST) && spec.copy_first < 0 &&
                         std::getenv("LLAMA_SPEC_COPY_FIRST") == nullptr && params.n_parallel <= 1) {
-                    spec.copy_first = 15;
+                    spec.copy_first = 7;
                 }
                 LOG_INF("speculative: Qwen4 DFlash 2 tuning enabled for explicit draft-dflash (%s): n-max %d, "
                         "sampling %s, vocab map %s, copy-json %s, copy-first %d (LLAMA_QWEN4_DFLASH2_TUNE=0 disables)\n",

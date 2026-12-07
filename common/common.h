@@ -432,6 +432,7 @@ struct common_params_speculative_draft {
 
     // MTP drafter attention window (default off)
     int32_t attn_window = 0;     // > 0: the MTP drafter attends only to its last attn_window positions (+ sinks)
+    bool    attn_window_set = false; // true when --spec-draft-window was explicitly passed by the user
     int32_t attn_sink   = -1;    // sink positions kept with attn_window (-1 = default 128)
     // fork (WIN0LOAN): > attn_window = the window may grow at runtime up to this while device memory is free and gives
     // it back (several slots, unified KV); -1 = up to the whole context; 0 = fixed window (default)
@@ -576,7 +577,7 @@ struct common_params_speculative {
             return (uint32_t) n_rs_seq_override;
         }
 
-        constexpr uint32_t n_rs_seq_ngram_max = 16;
+        constexpr uint32_t n_rs_seq_ngram_max = 8;
 
         uint32_t n = 0;
         for (auto t : types) {

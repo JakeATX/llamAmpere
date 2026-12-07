@@ -1909,6 +1909,21 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         // The DRAFTCAP ladder below keeps the choice made here.
         // fork (ELASTICMEM): a fit may step the shared KV pool boot share down (LLAMA_ELASTIC_KV_MU_PCT) instead of the context;
         // the pre-fit value is restored with the rest of the pre-fit state and the share is part of the KVGPU outcome compare
+        if (spec_mtp && !has_draft && params.speculative.draft.attn_window == 0 &&
+                !params.speculative.draft.attn_window_set && params.draft_window_ladder.empty()) {
+            const char * cap_env = std::getenv("LLAMA_DRAFT_WINDOW_CAP");
+            const bool cap_off = cap_env != nullptr && (
+                    std::strcmp(cap_env, "off") == 0 || std::strcmp(cap_env, "0") == 0 ||
+                    std::strcmp(cap_env, "false") == 0 || std::strcmp(cap_env, "no") == 0);
+            const int n_slot = cparams.n_ctx > 0 ? (int) (cparams.n_ctx / std::max(1, params.n_parallel)) : 0;
+            if (!cap_off && n_slot > 4096) {
+                for (int w : {65536, 16384, 4096}) {
+                    if (w < n_slot) {
+                        params.draft_window_ladder.push_back(w);
+                    }
+                }
+            }
+        }
         const bool has_draft_ladder = !params.draft_window_ladder.empty() && (has_draft || spec_mtp);
         const char * kvgpu_env = std::getenv("LLAMA_KVGPU_AUTO");
         const bool kvgpu_try = !params.kv_gpu_tokens_set && cparams.kv_gpu_tokens > 0 && cparams.n_ctx > 0 && !ncmoe_auto &&
@@ -2038,7 +2053,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             for (size_t i = 0; i <= ladder.size(); i++) {
                 const int32_t w = params.speculative.draft.attn_window;
                 if (!checked_old_window && i < ladder.size() && fits() &&
-                        (moe_placement.n_cpu_moe > 0 || params.moe_cache.fit_selected)) {
+                        (moe_placement.n_cpu_moe > 0 || params.moe_cache.fit_selected ||
+                         (arena_env_before.empty() && common_get_env("LLAMA_MOE_ARENA") != "off"))) {
                     checked_old_window = true;
                     const uint32_t n_ctx = cparams.n_ctx;
                     fit_window(ladder.back());

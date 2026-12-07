@@ -9330,13 +9330,13 @@ private:
                             n_draft_req = std::min(n_draft_req, dm);
                         }
                         // On hybrid/recurrent targets with in-place rollback snapshots (RS), cap ngram-mod drafts
-                        // to n_rs_seq (unless --spec-n-rs-seq overrides) so misses roll back in-place instead of
-                        // triggering 100 ms/round full GDN checkpoint save + restore + replay stalls.
+                        // to min(n_rs_seq, 7) (unless --spec-n-rs-seq overrides) so misses roll back in-place (zero
+                        // 100 ms/round GDN checkpoint stalls) and verify stays within the <=8-row MMVQ fast path.
                         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
                                 params_base.speculative.n_rs_seq_override < 0 &&
                                 std::find(params_base.speculative.types.begin(), params_base.speculative.types.end(),
                                     COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != params_base.speculative.types.end()) {
-                            const int rs_cap = (int) llama_n_rs_seq(ctx_tgt);
+                            const int rs_cap = std::min((int) llama_n_rs_seq(ctx_tgt), 7);
                             if (rs_cap > 0) {
                                 n_draft_req = std::min(n_draft_req, rs_cap);
                             }

@@ -461,6 +461,9 @@ struct common_speculative_copy_state {
             first_cool--;
             return 0;
         }
+        if (first_hot) {
+            return first_max;
+        }
         return std::min(first_max, first_span > 0 ? first_span : first_start);
     }
 
