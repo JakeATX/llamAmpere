@@ -1,8 +1,10 @@
 // fork (SMALLFIT, row 45v): sizing math of LLAMA_SMALLFIT (pure, no model, no GPU)
 #include "../src/llama-smallfit.h"
+#include "common.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
@@ -79,6 +81,83 @@ int main() {
     CHECK(llama_smallfit_elastic_room(194*MiB, 1160*MiB, 128*MiB) == 0);
     CHECK(llama_smallfit_elastic_room(194*MiB, 1160*MiB, std::max(128*MiB, 1152*MiB)) == 186*MiB);
     CHECK(llama_smallfit_elastic_room(194*MiB, 100*MiB, 128*MiB) == 222*MiB);
+
+    // Generalized GPU KV page cache joint sizing policy (multi-user margins + small-card expert-cache protection)
+    set_env("LLAMA_KVGPU_AUTO_MARGIN_MIB", nullptr);
+    set_env("LLAMA_KVGPU_AUTO_SIZE", nullptr);
+    CHECK(common_kvgpu_auto_size_margin_bytes(300*MiB, 1) == 896*MiB);
+    CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 1) == 1024*MiB);
+    CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 2) == 1280*MiB);
+    CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 4) == 1792*MiB);
+    set_env("LLAMA_KVGPU_AUTO_MARGIN_MIB", "1536");
+    CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 4) == 1536*MiB);
+    set_env("LLAMA_KVGPU_AUTO_MARGIN_MIB", nullptr);
+
+    // Case 1: 24 GB full-GPU experts (host_expert_bytes == 0), -np 4 -> zero expert reserve, 1792 MiB multi-slot cushion
+    {
+        const auto pol = common_kvgpu_compute_joint_policy(1024*MiB, 4, 0, true, 0, false);
+        CHECK(pol.allow_full_gpu_kv && pol.allow_auto_grow);
+        CHECK(pol.base_margin_bytes == 1792*MiB);
+        CHECK(pol.expert_cache_reserve_bytes == 0);
+        CHECK(pol.total_min_free_bytes == 1792*MiB);
+    }
+
+    // Case 2: 12 GB small card with 12 GiB host experts and 5,000 MiB free -> expert cache NEVER starved
+    {
+        const size_t host_exp = size_t(12288) * MiB;
+        const auto pol = common_kvgpu_compute_joint_policy(1024*MiB, 1, host_exp, true, 0, false);
+        CHECK(pol.expert_cache_reserve_bytes == host_exp + 192*MiB);
+        CHECK(pol.total_min_free_bytes == 1024*MiB + host_exp + 192*MiB);
+        auto probe_12g = [&](uint32_t kv_tokens, size_t & out_free) -> bool {
+            const size_t base_free = 5000*MiB;
+            const size_t used = (size_t(kv_tokens > 32768 ? kv_tokens - 32768 : 0) * (size_t(5638) << 10)) / 1024;
+            if (used >= base_free) { out_free = 0; return false; }
+            out_free = base_free - used;
+            return true;
+        };
+        CHECK(common_kvgpu_auto_size_search(32768, 262144, pol.total_min_free_bytes, true, probe_12g) == 32768);
+    }
+
+    // Case 3: Genuine spare VRAM above 100% GPU expert residency (e.g. 512 MiB host experts, 4,000 MiB free)
+    // Reserve 512 + 192 = 704 MiB for 100% expert residency + 1024 MiB cushion = 1728 MiB -> ~2,272 MiB surplus grows KV!
+    {
+        const size_t host_exp = 512*MiB;
+        const auto pol = common_kvgpu_compute_joint_policy(1024*MiB, 1, host_exp, true, 0, false);
+        CHECK(pol.expert_cache_reserve_bytes == 704*MiB);
+        CHECK(pol.total_min_free_bytes == 1728*MiB);
+        size_t final_free = 0;
+        auto probe_surplus = [&](uint32_t kv_tokens, size_t & out_free) -> bool {
+            const size_t base_free = 4000*MiB;
+            const size_t used = (size_t(kv_tokens > 32768 ? kv_tokens - 32768 : 0) * (size_t(5638) << 10)) / 1024;
+            if (used >= base_free) { out_free = 0; return false; }
+            out_free = base_free - used;
+            return true;
+        };
+        const uint32_t picked = common_kvgpu_auto_size_search(32768, 524288, pol.total_min_free_bytes, true, probe_surplus);
+        CHECK(picked > 32768 && (picked % 8192) == 0);
+        CHECK(probe_surplus(picked, final_free) && final_free >= pol.total_min_free_bytes);
+    }
+
+    // Case 4: Explicit --moe-cache-mib 1024 is already counted in no_alloc fit memory_breakdown();
+    // reserve only 128 MiB table/staging slack so we neither double-deduct 1024 MiB nor starve overhead
+    {
+        const auto pol = common_kvgpu_compute_joint_policy(1024*MiB, 1, size_t(12288)*MiB, true, 1024*MiB, false);
+        CHECK(pol.expert_cache_reserve_bytes == 128*MiB);
+        CHECK(pol.total_min_free_bytes == 1152*MiB);
+    }
+
+    // Case 5: Explicit --moe-cache off (no arena) leaves zero expert reserve
+    {
+        const auto pol = common_kvgpu_compute_joint_policy(1024*MiB, 1, size_t(12288)*MiB, false, SIZE_MAX, false);
+        CHECK(pol.expert_cache_reserve_bytes == 0);
+        CHECK(pol.total_min_free_bytes == 1024*MiB);
+    }
+
+    // Case 6: Host arena active with unknown host_expert_bytes stays conservative
+    {
+        const auto pol = common_kvgpu_compute_joint_policy(1024*MiB, 1, 0, true, 0, true);
+        CHECK(!pol.allow_full_gpu_kv && !pol.allow_auto_grow);
+    }
 
     if (n_fail == 0) {
         printf("test-smallfit: OK\n");

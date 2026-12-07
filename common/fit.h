@@ -171,6 +171,8 @@ struct common_fit_moe_placement {
     uint32_t n_layers = 0;
     size_t free_bytes = 0;
     bool kept_default_ctx = false;
+    size_t host_expert_bytes = 0; // routed-expert bytes residing on host RAM under the verified placement
+    bool has_moe_experts = false; // true when the model has routed MoE experts (hp_nex > 0)
 
     void log() const;
 };
