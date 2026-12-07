@@ -2963,6 +2963,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     b1_il1           (params.b1_il1),
     b1_carry         (params.b1_carry),
     ple_pf           (params.ple_pf),
+    pf_upload        (params.pf_upload),
     mtp_tok_row      (params.mtp_tok_row),
     gdn_state_dst    (params.gdn_state_dst),
     weight_remap     (params.weight_remap),

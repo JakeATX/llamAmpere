@@ -4,6 +4,7 @@
 // layout match exactly, so any consumer that does not take it reads the f32 tensor as before.
 
 #include "prefill-glue.cuh"
+#include "pf-wave1-cache.cuh"
 #include "prefill-glue-dev.cuh"
 #include "ai-prefill-fuse.cuh"
 #include "ai-prefill-fuse-graph.h"
@@ -770,7 +771,8 @@ bool ggml_cuda_prefill_fuse_norm_actq_on() {
 }
 
 bool ggml_cuda_prefill_any_on() {
-    static const bool on = ggml_cuda_prefill_fuse_glu_actq_on() || ggml_cuda_prefill_fuse_norm_actq_on();
+    static const bool on = ggml_cuda_prefill_fuse_glu_actq_on() || ggml_cuda_prefill_fuse_norm_actq_on() ||
+                           ggml_cuda_pf_ids_cache_on() || ggml_cuda_pf_act_cache_on();
     return on;
 }
 
@@ -782,6 +784,7 @@ void ggml_cuda_prefill_glue_reset(ggml_backend_cuda_context * ctx) {
     if (!ctx) {
         return;
     }
+    ggml_cuda_pf_wave1_reset(ctx);
     for (auto & c : ctx->prefill_act_cache.entries) {
         pf_clear(c);
     }
@@ -791,6 +794,7 @@ void ggml_cuda_prefill_glue_free(ggml_backend_cuda_context * ctx) {
     if (!ctx) {
         return;
     }
+    ggml_cuda_pf_wave1_free(ctx);
     auto free_buf = [](char * ptr, int dev) {
         if (ptr != nullptr) {
             ggml_cuda_set_device(dev);
@@ -811,7 +815,11 @@ void ggml_cuda_prefill_glue_free(ggml_backend_cuda_context * ctx) {
 }
 
 void ggml_cuda_prefill_invalidate_ptr(ggml_backend_cuda_context & ctx, const void * ptr, size_t nbytes, uint64_t keep_after) {
-    if (!ptr || nbytes == 0 || !ggml_cuda_prefill_any_on()) {
+    if (!ptr || nbytes == 0) {
+        return;
+    }
+    ggml_cuda_pf_wave1_invalidate_ptr(ctx, ptr, nbytes);
+    if (!ggml_cuda_prefill_any_on()) {
         return;
     }
     const char * p = (const char *) ptr;

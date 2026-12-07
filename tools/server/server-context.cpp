@@ -5358,6 +5358,8 @@ private:
             const size_t n = server_prefix_borrow_part_len(n_slot, lcp, task.tokens.size(), 0, min_gain);
             return n > 0 && (size_t) sj_kvarn_rm_floor(donor.id, (llama_pos) n) >= min_gain;
         }
+        // Ensure any in-flight async checkpoints (LLAMA_CKPT_ASYNC=1) have landed in c.data_tgt before inspecting them.
+        llama_state_seq_flush(ctx_tgt);
         std::vector<server_prefix_borrow_ckpt> cand;
         for (const auto & c : donor.prompt.checkpoints) {
             server_prefix_borrow_ckpt v;
@@ -7940,7 +7942,13 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(n_tokens_new, pos_min, pos_max);
 
-        llama_synchronize(ctx_tgt); // (update_tgt syncs anyway) keep the previous batch's compute out of the copy time
+        static const bool ckpt_async_on = [] {
+            const char * e = getenv("LLAMA_CKPT_ASYNC");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (!ckpt_async_on) {
+            llama_synchronize(ctx_tgt); // (update_tgt syncs anyway) keep the previous batch's compute out of the copy time
+        }
         const int64_t t_ckpt_us = ggml_time_us();
         size_t  pf_bytes   = 0;
         int64_t pf_wait_us = 0;

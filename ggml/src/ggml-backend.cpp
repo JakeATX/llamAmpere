@@ -3514,7 +3514,8 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         // it drained the GPU for the host work that follows (~10 ms per prompt ubatch whose graph changed).
         // Only with one graph copy and backends unchanged. Opt-in (port, default off): GGML_SCHED_PLAN_FIRST=1; unset or 0
         // always waits and plans once with ggml_gallocr_reserve_n (the base path).
-        static const bool plan_first = [] { const char * e = getenv("GGML_SCHED_PLAN_FIRST"); return e && atoi(e) != 0; }();
+        // Default-ON plan-first (kill switch: GGML_SCHED_PLAN_FIRST=0 restores blocking sync before reserve).
+        static const bool plan_first = [] { const char * e = getenv("GGML_SCHED_PLAN_FIRST"); return e == nullptr || atoi(e) != 0; }();
         int n_gpu = 0, n_other = 0;  // one CUDA device plus CPU: copies between devices are not ordered on one stream
         for (int i = 0; plan_first && i < sched->n_backends; i++) {
             ggml_backend_dev_t dev = ggml_backend_get_device(sched->backends[i]);

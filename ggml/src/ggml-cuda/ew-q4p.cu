@@ -4,6 +4,7 @@
 #include "ew-q4p.cuh"
 #include "convert.cuh"
 #include "ggml-tree1seq.h"
+#include "prefill-glue.cuh"
 #include "unary.cuh"
 
 #include <algorithm>
@@ -1068,6 +1069,23 @@ void ggml_cuda_q4p_ew_conv_execute(
     const q4p_ew_conv_entry & e = plan.entries[entry_idx];
     const q4p_ew_conv_kargs ka = q4p_ew_make_conv_kargs(e);
     q4p_ew_conv_dispatch(ka, e.direct_state, e.apply_silu, e.has_qk_norm, e.n_t, e.n_s, ctx.stream());
+    if (ggml_cuda_prefill_any_on()) {
+        if (e.mixed_ptr) {
+            const size_t mixed_bytes = (size_t) e.channels * (size_t) e.n_t * (size_t) e.n_s * sizeof(float);
+            ggml_cuda_prefill_invalidate_ptr(ctx, e.mixed_ptr, mixed_bytes);
+        }
+        if (e.has_qk_norm) {
+            const size_t qk_bytes = (size_t) 128 * (size_t) e.heads * (size_t) e.n_t * (size_t) e.n_s * sizeof(float);
+            if (e.q_ptr) { ggml_cuda_prefill_invalidate_ptr(ctx, e.q_ptr, qk_bytes); }
+            if (e.k_ptr) { ggml_cuda_prefill_invalidate_ptr(ctx, e.k_ptr, qk_bytes); }
+        }
+        for (int k = 0; k < e.n_win; ++k) {
+            if (ka.win[k].dst) {
+                const size_t win_bytes = (size_t) 3 * (size_t) e.channels * (size_t) e.n_s * sizeof(float);
+                ggml_cuda_prefill_invalidate_ptr(ctx, ka.win[k].dst, win_bytes);
+            }
+        }
+    }
     g_q4p_ew_conv_count.fetch_add(1, std::memory_order_relaxed);
 }
 

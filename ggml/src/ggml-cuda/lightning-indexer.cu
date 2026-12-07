@@ -2250,7 +2250,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }();
         static const int split16_mode = [] {
             const char * value = getenv("GGML_CUDA_LID_SPLIT16");
-            return value != nullptr ? atoi(value) : 0;
+            return value != nullptr ? atoi(value) : 1;
         }();
         if (split16_mode > 0 && n_embd == 128 && n_head == 4 && k->type == GGML_TYPE_F32 && GGML_CUDA_CC_IS_NVIDIA(cc) && ampere_mma_available(cc)) {
             const dim3 grid_x((n_kv + LIX_KEYS - 1) / LIX_KEYS, (n_batch + LIX_TOKENS - 1) / LIX_TOKENS, n_stream);
