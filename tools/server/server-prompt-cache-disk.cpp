@@ -554,7 +554,12 @@ std::vector<const common_prompt_checkpoint *> server_prompt_keep_checkpoints(
     // [CKMSG] LLAMA_CKPT_MSG (default on; =0 disables): keep pinned system-prompt-end checkpoint and recent message starts
     static const bool keep_msg = [] {
         const char * e = getenv("LLAMA_CKPT_MSG");
-        return e == nullptr || *e == '\0' || atoi(e) != 0;
+        if (e != nullptr && *e != '\0') {
+            return atoi(e) != 0;
+        }
+        const char * g = getenv("LLAMA_RTB_CKPTGAP");
+        const bool rtb_gap = g != nullptr && *g != '\0' && strcmp(g, "0") != 0;
+        return !keep_branch && !rtb_gap;
     }();
     size_t extra_branch_kept = 0;
     const size_t extra_branch_cap = std::max<size_t>(ckpt_keep, 8);

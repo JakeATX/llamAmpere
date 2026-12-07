@@ -242,7 +242,7 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
     pf->page_size    = [] { SYSTEM_INFO si; GetSystemInfo(&si); return si.dwPageSize ? (size_t) si.dwPageSize : (size_t) 4096; }();
     pf->table_bytes  = pf->n_rows * pf->row_size;
     pf->win_prefetch = resolve_win_prefetch();
-    if (pf->page_size == 4096) {
+    if (pf->win_prefetch && pf->page_size == 4096) {
         // run pages are 4096-byte keys throughout (resident_fraction, verify), so larger system pages would need a
         // larger key stride.
         LLAMA_LOG_WARN("%s: [PLEPF] readers queue mapped-table reads with PrefetchVirtualMemory\n", __func__);
@@ -796,15 +796,16 @@ int64_t llama_ple_prefetch::reader() {
 #if defined(_WIN32) && _WIN32_WINNT >= 0x0602
         if (win_prefetch && page_size > 0) {
             // [PLEPF] Windows: issue this run's pages as one PrefetchVirtualMemory batch over the mapped table.
-            // The run keys are 4096-byte pages of the mapping (build() keys them off ple->data); the system page
-            // size is only a rounding unit, so the address is snapped to it and the length covers the snapped span.
-            const uint64_t rel     = off*4096;
-            const uint64_t end_run = std::min(rel + (uint64_t) run_len[i]*4096, table_bytes);
-            if (rel < end_run) {
-                const uintptr_t va     = (uintptr_t) ple->data + rel;
-                const uintptr_t end_va = va + (end_run - rel);
-                const uintptr_t p0     = va - va % page_size;
-                const uintptr_t p1     = ((end_va + page_size - 1) / page_size) * page_size;
+            // On Windows use_pread is false, so `off` is already an absolute virtual byte address (run_key[i]*4096)
+            // and `len` is the byte length (run_len[i]*4096). Clamp directly to the mapped table bounds, then snap
+            // to the system page size.
+            const uintptr_t table_lo = (uintptr_t) ple->data;
+            const uintptr_t table_hi = table_lo + (uintptr_t) table_bytes;
+            const uintptr_t va0 = std::max<uintptr_t>((uintptr_t) off, table_lo);
+            const uintptr_t va1 = std::min<uintptr_t>((uintptr_t) (off + len), table_hi);
+            if (va0 < va1) {
+                const uintptr_t p0 = va0 - va0 % page_size;
+                const uintptr_t p1 = ((va1 + page_size - 1) / page_size) * page_size;
                 WIN32_MEMORY_RANGE_ENTRY entry = { (PVOID) p0, (SIZE_T) (p1 - p0) };
                 using prefetch_virtual_memory_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
                 ((prefetch_virtual_memory_t) win_prefetch) (GetCurrentProcess(), 1, &entry, 0);
