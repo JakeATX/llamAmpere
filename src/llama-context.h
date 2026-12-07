@@ -73,6 +73,10 @@ struct llama_context {
     void sched_reserve(bool suspend_prompt_cache = false);
     void detach_compute_borrower();
 
+    // release the backend scheduler and hand its compute buffers back to the
+    // backend allocator; the next encode()/decode() re-reserves them
+    void sched_release();
+
     void synchronize();
     // [EXACTHEAD] reader sync (llama_get_logits_ith, llama_get_sampler_output_ith, llama_get_sampled_*_ith): the GPU
     // and host work as synchronize(), but async d1 rows (LLAMA_D1_FUSED=1) are not drained here: the per-row wait is

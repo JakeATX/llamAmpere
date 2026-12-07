@@ -18460,6 +18460,60 @@ void llama_synchronize_hold(llama_context * ctx, bool hold) {
     ctx->sync_held.store(hold, std::memory_order_release);
 }
 
+void llama_context::sched_release() {
+    if (!sched || kv_stream_phase_arena.configured) {
+        return;
+    }
+
+    // Hand the per-ubatch compute buffers back. Drain any in-flight GPU work,
+    // detach borrowed/helper scratch and active KV loans, and drop captured
+    // CUDA graphs before releasing the compute allocator's buffers.
+    //
+    // Nothing is lost: sched_reserve() runs at the top of both encode() and
+    // decode(), so the next call rebuilds the graphs from the same worst-case
+    // parameters. The caller only pays the reserve, not a reload.
+    synchronize();
+    mtp_scratch_end();
+    detach_compute_borrower();
+    if (ub_loan_active) {
+        ub_loan_end();
+    }
+
+    for (ggml_backend_t backend : backend_ptrs) {
+        auto * dev = ggml_backend_get_device(backend);
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        using reset_fn = bool (*)(ggml_backend_t);
+        auto reset = (reset_fn) ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
+        if (reset && !reset(backend)) {
+            LLAMA_LOG_WARN("%s: could not reset CUDA graphs before releasing compute buffers\n", __func__);
+            return;
+        }
+    }
+
+    for (auto & res : gf_res_prev) {
+        res.reset();
+    }
+    gf_res_reserve.reset();
+    gf_res_prev_active = nullptr;
+
+    if (!ggml_backend_sched_reset_compute(sched.get())) {
+        LLAMA_LOG_WARN("%s: could not release the compute buffers\n", __func__);
+        return;
+    }
+
+    sched_need_reserve = true;
+    LLAMA_LOG_INFO("%s: released the compute buffers\n", __func__);
+}
+
+void llama_sched_release(llama_context * ctx) {
+    if (ctx) {
+        ctx->sched_release();
+    }
+}
+
 float * llama_get_logits(llama_context * ctx) {
     if (!ctx || !ctx->prompt_warm_join()) {
         LLAMA_LOG_ERROR("%s: expert cache refill failed\n", __func__);
