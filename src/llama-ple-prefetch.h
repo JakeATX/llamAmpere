@@ -63,7 +63,8 @@ public:
     bool     is_running() const { return running; }
     bool     decode_enabled() const { return decode_on; }
     uint32_t decode_min() const { return n_decode_min; }
-    // [PLEPF] on Windows the readers issue PrefetchVirtualMemory batches over the mapped table (see reader());
+    // [PLEPF] on Windows the readers make the mapped table's pages actually resident (blocking 1-byte touches per
+    // page, optionally over a batched PrefetchVirtualMemory hint; see create()'s LLAMA_PLE_PF_WIN_MODE table);
     // llama_prefetch() reuses the same resolved entry point to keep one lookup for the library.
     static void * resolve_win_prefetch();
     // called after consume(): writes the rows idx (n_idx of them) to dst, F32 [row elements, n_idx]
@@ -121,6 +122,8 @@ private:
 #endif
 #if defined(_WIN32)
     void *   win_prefetch = nullptr;  // resolved PrefetchVirtualMemory entry point (create(), once)
+    void *   win_pvm   = nullptr;     // PrefetchVirtualMemory entry point used by reader() (LLAMA_PLE_PF_WIN_MODE=batch)
+    bool     win_touch = true;        // reader() blocks on 1-byte touches per page (see create()'s mode table)
 #endif
     bool     coalesce = false;
     bool     bounded_window = false;

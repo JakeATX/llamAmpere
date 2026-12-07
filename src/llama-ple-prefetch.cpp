@@ -100,12 +100,15 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
         const int64_t avail = ple_pf_mem_avail_mib();
 #if defined(_WIN32)
         // [PLEPF] on Windows the readers only queue reads over the file view (standby pages), which need no commit;
-        // gate on the commit headroom too: free+standby can read 8+ GiB while the machine's commit charge is nearly
-        // exhausted, and queued pages there would thrash the page file instead of filling standby RAM.
+        // gate on the remaining commit headroom too: free+standby can read 8+ GiB while the machine's commit charge
+        // is nearly exhausted, and queued pages there would thrash the page file instead of filling standby RAM.
+        // commit_headroom_mib() is ullAvailPageFile (commit limit minus charge); a host with little free RAM has
+        // little commit headroom too, so the effective gate is the smaller of the two figures.
         const int64_t commit = llama_moe_arena::commit_headroom_mib();
-        if (commit >= 0 && commit < PLE_PF_DEFAULT_MIN_AVAIL_MIB) {
-            LLAMA_LOG_WARN("%s: [PLEPF] default PLE prefetch off: commit headroom %" PRId64 " MiB < %" PRId64 " MiB (LLAMA_PLE_PREFETCH=N forces it)\n",
-                    __func__, commit, PLE_PF_DEFAULT_MIN_AVAIL_MIB);
+        const int64_t gate   = commit >= 0 ? std::min(commit, avail) : avail;
+        if (gate < PLE_PF_DEFAULT_MIN_AVAIL_MIB) {
+            LLAMA_LOG_WARN("%s: [PLEPF] default PLE prefetch off: commit headroom %" PRId64 " MiB (usable RAM %" PRId64 " MiB) < %" PRId64 " MiB (LLAMA_PLE_PREFETCH=N forces it)\n",
+                    __func__, commit, avail, PLE_PF_DEFAULT_MIN_AVAIL_MIB);
             return nullptr;
         }
 #endif
@@ -179,6 +182,11 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
     pf->n_ubatch  = n_ubatch;
     pf->row_size  = t->nb[1];
     pf->n_rows    = (uint64_t) t->ne[1];
+#if defined(_WIN32)
+    // reader() clips every run against [ple->data, ple->data + table_bytes); leaving this 0 would make the clip
+    // collapse and the Windows read-ahead branches no-ops.
+    pf->table_bytes = pf->n_rows*pf->row_size;
+#endif
 
     const char * mode = getenv("LLAMA_PLE_PF_MODE");
 #if defined(__linux__)
@@ -232,15 +240,32 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
     }
 #else
 #if defined(_WIN32) && _WIN32_WINNT >= 0x0A00
-    // [PLEPF] Windows: the readers issue PrefetchVirtualMemory over the mapped table (the fault-reader branch of
-    // reader(), batched), so a table with no verified file behind it still gets its pages queued. Without the entry
-    // point the readers stay on plain faults.
+    // [PLEPF] Windows: the readers make the mapped table's pages resident (see reader()'s Windows branch), so a
+    // table with no verified file behind it still gets its pages read ahead. Without the PrefetchVirtualMemory
+    // entry point the readers stay on plain faults.
     pf->page_size   = [] { SYSTEM_INFO si; GetSystemInfo(&si); return si.dwPageSize ? (size_t) si.dwPageSize : (size_t) 4096; }();
     pf->win_prefetch = resolve_win_prefetch();
+    // [PLEPF] Windows read-ahead mode (LLAMA_PLE_PF_WIN_MODE):
+    //   batch (default) - one PrefetchVirtualMemory per run over the mapped table, then a 1-byte touch per page of
+    //                     the run so the reader blocks until its pages are resident; the readers overlap runs, so
+    //                     page faults stay in flight in parallel (real NVMe queue depth) and the gather's own
+    //                     faults all hit.
+    //   fault           - no PrefetchVirtualMemory at all: the same blocking 1-byte touches, without the hint.
+    //   hint            - PrefetchVirtualMemory only: the call queues the reads and returns, so the pages are not
+    //                     necessarily resident when the gather runs and the gather faults them itself.
+    // LLAMA_PLE_PF_WIN_TOUCH=0 drops the touches (batch then behaves like hint).
+    const char * win_mode = getenv("LLAMA_PLE_PF_WIN_MODE");
+    const bool win_hint  = win_mode && strcmp(win_mode, "hint") == 0;
+    const bool win_fault = win_mode && strcmp(win_mode, "fault") == 0;
+    pf->win_pvm   = !win_fault && pf->win_prefetch ? pf->win_prefetch : nullptr;
+    pf->win_touch = !win_hint && ple_pf_env("LLAMA_PLE_PF_WIN_TOUCH", 1) > 0;
     if (pf->page_size == 4096) {
         // run pages are 4096-byte keys throughout (resident_fraction, verify), so larger system pages would need a
         // larger key stride.
-        LLAMA_LOG_WARN("%s: [PLEPF] readers queue mapped-table reads with PrefetchVirtualMemory\n", __func__);
+        LLAMA_LOG_WARN("%s: [PLEPF] Windows readers: %s\n", __func__,
+                !pf->win_pvm && pf->win_touch ? "blocking page touches (PrefetchVirtualMemory off)" :
+                pf->win_pvm && pf->win_touch ? "batched PrefetchVirtualMemory + blocking page touches" :
+                                               "PrefetchVirtualMemory hints only");
     }
     pf->use_pread = false;
     pf->use_advise = false;
@@ -789,19 +814,36 @@ int64_t llama_ple_prefetch::reader() {
         } else
 #endif
 #if defined(_WIN32) && _WIN32_WINNT >= 0x0A00
-        if (win_prefetch) {
-            // [PLEPF] Windows: issue this run's pages as one PrefetchVirtualMemory batch over the mapped table.
-            // The run keys are 4096-byte pages of the mapping (build() keys them off ple->data); the system page
-            // size is only a rounding unit, so the address is snapped to it and the length covers the snapped span.
-            const uint64_t rel     = off*4096;
-            const uint64_t end_run = std::min(rel + (uint64_t) run_len[i]*4096, table_bytes);
-            if (rel < end_run) {
-                const uintptr_t va = (uintptr_t) ple->data + rel;
-                const uintptr_t p0 = va - va%page_size;
-                const uintptr_t p1 = (va + (end_run - rel) + page_size - 1) - (va + (end_run - rel))%page_size;
+        if (win_pvm || win_touch) {
+            // [PLEPF] Windows: off is an absolute virtual address of the run's first byte (build() keys pages off
+            // ple->data when !use_pread, see base above), len its span in bytes. Clip the snapped span to the mapped
+            // table's [base, base + table_bytes) on both sides: the page snap can reach before the mapping's first
+            // byte when ple->data is not page-aligned, and the tail page can reach past the last byte.
+            const uintptr_t base    = (uintptr_t) ple->data;
+            const uintptr_t end_all = base + table_bytes; // table_bytes set in create(); 0 would no-op both branches
+            // For a normal 4 KiB-aligned run: off is a page key * 4096, so off%page_size == 0 and p0 == off >= base
+            // (build() only keys pages inside [base, base + n_rows*row_size)), hence p0 < p1 whenever len > 0.
+            const uintptr_t p0 = std::max(off - off%page_size, base);
+            const uintptr_t p1 = std::min(off + len, end_all) - std::min(off + len, end_all)%page_size;
+            if (win_pvm && p0 < p1) {
+                // One entry per run: the kernel prefetches the snapped span as one range. The touches below block
+                // per run and the readers overlap runs across threads, so the batch call only adds a sequential
+                // readahead hint; per-chunk entry arrays would rework the remaining[] bookkeeping for no gain.
                 WIN32_MEMORY_RANGE_ENTRY entry = { (PVOID) p0, (SIZE_T) (p1 - p0) };
                 using prefetch_virtual_memory_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
-                ((prefetch_virtual_memory_t) win_prefetch) (GetCurrentProcess(), 1, &entry, 0);
+                ((prefetch_virtual_memory_t) win_pvm) (GetCurrentProcess(), 1, &entry, 0);
+            }
+            if (win_touch) {
+                // Blocking 1-byte touch per page of this run over the mapped table. Each fault reads one page and
+                // returns only when it is in memory, so a run is resident when the loop passes it; the n_threads
+                // readers keep n_threads faults in flight (parallel NVMe queue depth), and the gather's own faults
+                // then all hit.
+                for (uintptr_t q = p0; q < p1 && !stopping.load(std::memory_order_relaxed); q += page_size) {
+                    (void) *(const volatile char *) q;
+                }
+                if (bounded_window && stopping.load(std::memory_order_relaxed)) {
+                    break;
+                }
             }
         } else
 #endif
