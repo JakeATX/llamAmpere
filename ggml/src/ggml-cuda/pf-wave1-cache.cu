@@ -1,39 +1,63 @@
 #include "pf-wave1-cache.cuh"
 #include "mmid.cuh"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
-#include <vector>
 
 namespace {
 
-constexpr size_t PF_IDS_CACHE_MAX_BYTES = 8ULL << 20; // 8 MiB safety cap per context
+constexpr size_t PF_IDS_CACHE_MAX_BYTES         = 8ULL   << 20; // 8 MiB safety cap per context
+constexpr size_t PF_IDS_VRAM_HEADROOM           = 128ULL << 20; // require >= 128 MiB free VRAM after alloc
+constexpr int    PF_ACT_DENSE_SLOTS             = 3;            // 3-slot LRU ring for dense/token-first prefill acts
+constexpr size_t PF_ACT_DENSE_MAX_BYTES         = 24ULL  << 20; // 24 MiB cap per dense slot
+constexpr size_t PF_ACT_DENSE_VRAM_HEADROOM     = 256ULL << 20; // require >= 256 MiB free VRAM after alloc
+constexpr size_t PF_ACT_SCATTER_MAX_BYTES       = 96ULL  << 20; // 96 MiB cap for 1-slot MoE scatter cache
+constexpr size_t PF_ACT_SCATTER_VRAM_HEADROOM   = 512ULL << 20; // require >= 512 MiB free VRAM after alloc
 
-struct pf_retired_buf {
-    char * ptr = nullptr;
-    int    dev = -1;
+struct pf_act_entry {
+    char *       ptr         = nullptr;
+    size_t       cap         = 0;
+    int          dev         = -1;
+    bool         valid       = false;
+    uint64_t     epoch       = 0;
+    uint64_t     last_use    = 0;
+    cudaStream_t stream      = nullptr;
+    int          kind        = GGML_CUDA_PF_ACT_NONE;
+    int          param       = 0;
+    const void * src_data    = nullptr;
+    size_t       src_nbytes  = 0;
+    const void * dep_data    = nullptr;
+    size_t       dep_nbytes  = 0;
+    const void * dep_ptr2    = nullptr;
+    int64_t      n_rows      = 0;
+    int          k           = 0;
+    int64_t      k_pad       = 0;
+    size_t       valid_bytes = 0;
+    size_t       aux_off     = 0;
 };
 
 struct pf_ai4_ids_entry {
-    char *              ptr        = nullptr;
-    size_t              cap        = 0;
-    int                 dev        = -1;
-    bool                valid      = false;
-    uint64_t            epoch      = 0;
-    cudaStream_t        stream     = nullptr;
-    const ggml_tensor * ids        = nullptr;
-    const void *        ids_data   = nullptr;
-    size_t              ids_nbytes = 0;
-    size_t              nb0        = 0;
-    size_t              nb1        = 0;
-    int                 n_used     = 0;
-    int                 n_tok      = 0;
+    char *              ptr         = nullptr;
+    size_t              cap         = 0;
+    int                 dev         = -1;
+    bool                valid       = false;
+    uint64_t            epoch       = 0;
+    cudaStream_t        stream      = nullptr;
+    const ggml_tensor * ids         = nullptr;
+    const void *        ids_data    = nullptr;
+    size_t              ids_nbytes  = 0;
+    size_t              nb0         = 0;
+    size_t              nb1         = 0;
+    int                 n_used      = 0;
+    int                 n_tok       = 0;
     int                 cached_ne11 = 0;
-    int                 n_expert   = 0;
-    int                 bn         = 0;
-    int                 max_tiles  = 0;
+    int                 n_expert    = 0;
+    int                 bn          = 0;
+    int                 max_tiles   = 0;
 };
 
 struct pf_mmq_ids_entry {
@@ -59,11 +83,28 @@ struct pf_mmq_ids_entry {
 struct pf_wave1_ctx_state {
     pf_ai4_ids_entry ai4_ids;
     pf_mmq_ids_entry mmq_ids;
-    std::vector<pf_retired_buf> retired;
+    pf_act_entry     act_dense[PF_ACT_DENSE_SLOTS];
+    pf_act_entry     act_scatter;
+    uint64_t         act_tick = 0;
 };
 
 static std::mutex g_pf_wave1_mu;
 static std::unordered_map<const ggml_backend_cuda_context *, pf_wave1_ctx_state> g_pf_wave1_states;
+// Lock-free count of currently valid cache entries across all contexts so decode / eager graphs
+// with zero active prefill cache entries skip locking g_pf_wave1_mu on every graph node.
+static std::atomic<uint32_t> g_pf_wave1_active_entries{0};
+
+static inline void pf_set_valid(bool & field, bool next) {
+    if (field == next) {
+        return;
+    }
+    field = next;
+    if (next) {
+        g_pf_wave1_active_entries.fetch_add(1, std::memory_order_release);
+    } else {
+        g_pf_wave1_active_entries.fetch_sub(1, std::memory_order_release);
+    }
+}
 
 static bool pf_stream_is_capturing(cudaStream_t stream) {
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
@@ -75,10 +116,20 @@ static bool pf_stream_is_capturing(cudaStream_t stream) {
     return cap_st != cudaStreamCaptureStatusNone;
 }
 
+static void pf_free_buf(char * ptr, int dev) {
+    if (ptr != nullptr && dev >= 0) {
+        ggml_cuda_set_device(dev);
+        CUDA_CHECK(cudaFree(ptr));
+    }
+}
+
+// Allocate or geometrically grow a persistent cache buffer.
+// Wave1 caches strictly bypass CUDA graph capture, so on the rare growth/device-switch path
+// we sync the active stream and immediately free the replaced buffer instead of leaking VRAM.
 static bool pf_ensure_buf(
         char * & ptr, size_t & cap, int & dev,
-        std::vector<pf_retired_buf> & retired,
-        int want_dev, size_t need_bytes, size_t max_bytes, cudaStream_t stream) {
+        int want_dev, size_t need_bytes, size_t max_bytes, cudaStream_t stream,
+        size_t min_free_headroom) {
     if (need_bytes == 0 || need_bytes > max_bytes) {
         return false;
     }
@@ -88,26 +139,54 @@ static bool pf_ensure_buf(
     if (pf_stream_is_capturing(stream)) {
         return false;
     }
-    const size_t alloc_bytes = GGML_PAD(need_bytes, 4096);
+
+    size_t alloc_bytes = GGML_PAD(need_bytes, 4096);
+    if (cap > 0 && dev == want_dev) {
+        const size_t grown = std::min(max_bytes, cap * 2);
+        if (grown > alloc_bytes) {
+            alloc_bytes = GGML_PAD(grown, 4096);
+        }
+    }
+    if (alloc_bytes > max_bytes) {
+        alloc_bytes = max_bytes;
+    }
+
+    // Release any smaller / wrong-device buffer after completing in-flight work on it,
+    // avoiding both unbounded retired-buffer leaks and temporary 2x VRAM spikes.
+    if (ptr != nullptr) {
+        ggml_cuda_set_device(dev);
+        if (dev == want_dev) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        } else {
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+        CUDA_CHECK(cudaFree(ptr));
+        ptr = nullptr;
+        cap = 0;
+        dev = -1;
+    }
+
+    if (min_free_headroom > 0) {
+        size_t free_b = 0, total_b = 0;
+        ggml_cuda_set_device(want_dev);
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (free_b <= alloc_bytes || (free_b - alloc_bytes) < min_free_headroom) {
+            return false;
+        }
+    }
+
     char * nptr = nullptr;
     if (ggml_cuda_device_malloc((void **) &nptr, alloc_bytes, want_dev) != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
-    if (ptr != nullptr) {
-        retired.push_back({ ptr, dev });
-    }
     ptr = nptr;
     cap = alloc_bytes;
     dev = want_dev;
     return true;
-}
-
-static void pf_free_buf(char * ptr, int dev) {
-    if (ptr != nullptr && dev >= 0) {
-        ggml_cuda_set_device(dev);
-        CUDA_CHECK(cudaFree(ptr));
-    }
 }
 
 static bool pf_ranges_overlap(const void * a, size_t na, const void * b, size_t nb) {
@@ -132,12 +211,15 @@ bool ggml_cuda_pf_ids_cache_on() {
 }
 
 bool ggml_cuda_pf_act_cache_on() {
-    // Wired in Commit 3; keep false here so Commit 1 stays strictly scoped.
-    return false;
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_PF_ACT_CACHE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
 }
 
 void ggml_cuda_pf_wave1_reset(ggml_backend_cuda_context * ctx) {
-    if (!ctx) {
+    if (!ctx || g_pf_wave1_active_entries.load(std::memory_order_acquire) == 0) {
         return;
     }
     std::lock_guard<std::mutex> lock(g_pf_wave1_mu);
@@ -145,8 +227,12 @@ void ggml_cuda_pf_wave1_reset(ggml_backend_cuda_context * ctx) {
     if (it == g_pf_wave1_states.end()) {
         return;
     }
-    it->second.ai4_ids.valid = false;
-    it->second.mmq_ids.valid = false;
+    pf_set_valid(it->second.ai4_ids.valid, false);
+    pf_set_valid(it->second.mmq_ids.valid, false);
+    for (auto & e : it->second.act_dense) {
+        pf_set_valid(e.valid, false);
+    }
+    pf_set_valid(it->second.act_scatter.valid, false);
 }
 
 void ggml_cuda_pf_wave1_free(ggml_backend_cuda_context * ctx) {
@@ -160,18 +246,25 @@ void ggml_cuda_pf_wave1_free(ggml_backend_cuda_context * ctx) {
         if (it == g_pf_wave1_states.end()) {
             return;
         }
+        pf_set_valid(it->second.ai4_ids.valid, false);
+        pf_set_valid(it->second.mmq_ids.valid, false);
+        for (auto & e : it->second.act_dense) {
+            pf_set_valid(e.valid, false);
+        }
+        pf_set_valid(it->second.act_scatter.valid, false);
         st = std::move(it->second);
         g_pf_wave1_states.erase(it);
     }
     pf_free_buf(st.ai4_ids.ptr, st.ai4_ids.dev);
     pf_free_buf(st.mmq_ids.ptr, st.mmq_ids.dev);
-    for (const auto & r : st.retired) {
-        pf_free_buf(r.ptr, r.dev);
+    for (auto & e : st.act_dense) {
+        pf_free_buf(e.ptr, e.dev);
     }
+    pf_free_buf(st.act_scatter.ptr, st.act_scatter.dev);
 }
 
 void ggml_cuda_pf_wave1_invalidate_ptr(ggml_backend_cuda_context & ctx, const void * ptr, size_t nbytes) {
-    if (!ptr || nbytes == 0) {
+    if (!ptr || nbytes == 0 || g_pf_wave1_active_entries.load(std::memory_order_acquire) == 0) {
         return;
     }
     std::lock_guard<std::mutex> lock(g_pf_wave1_mu);
@@ -181,11 +274,24 @@ void ggml_cuda_pf_wave1_invalidate_ptr(ggml_backend_cuda_context & ctx, const vo
     }
     auto & st = it->second;
     if (st.ai4_ids.valid && pf_ranges_overlap(ptr, nbytes, st.ai4_ids.ids_data, st.ai4_ids.ids_nbytes)) {
-        st.ai4_ids.valid = false;
+        pf_set_valid(st.ai4_ids.valid, false);
     }
     if (st.mmq_ids.valid && pf_ranges_overlap(ptr, nbytes, st.mmq_ids.ids_data, st.mmq_ids.ids_nbytes)) {
-        st.mmq_ids.valid = false;
+        pf_set_valid(st.mmq_ids.valid, false);
     }
+    auto inv_act = [&](pf_act_entry & e) {
+        if (!e.valid) {
+            return;
+        }
+        if (pf_ranges_overlap(ptr, nbytes, e.src_data, e.src_nbytes) ||
+                (e.dep_data != nullptr && pf_ranges_overlap(ptr, nbytes, e.dep_data, e.dep_nbytes))) {
+            pf_set_valid(e.valid, false);
+        }
+    };
+    for (auto & e : st.act_dense) {
+        inv_act(e);
+    }
+    inv_act(st.act_scatter);
 }
 
 bool ggml_cuda_pf_ai4_ids_cache_get(
@@ -206,6 +312,9 @@ bool ggml_cuda_pf_ai4_ids_cache_get(
     }
     const size_t need_bytes = (size_t) n_ints * sizeof(int);
     cudaStream_t stream = ctx.stream();
+    if (pf_stream_is_capturing(stream)) {
+        return false;
+    }
 
     std::lock_guard<std::mutex> lock(g_pf_wave1_mu);
     auto & st = g_pf_wave1_states[&ctx];
@@ -234,11 +343,12 @@ bool ggml_cuda_pf_ai4_ids_cache_get(
         return true;
     }
 
-    if (!pf_ensure_buf(c.ptr, c.cap, c.dev, st.retired, ctx.device, need_bytes, PF_IDS_CACHE_MAX_BYTES, stream)) {
+    pf_set_valid(c.valid, false);
+    if (!pf_ensure_buf(c.ptr, c.cap, c.dev, ctx.device, need_bytes, PF_IDS_CACHE_MAX_BYTES, stream, PF_IDS_VRAM_HEADROOM)) {
         return false;
     }
 
-    c.valid       = true;
+    pf_set_valid(c.valid, true);
     c.epoch       = ctx.graph_epoch;
     c.stream      = stream;
     c.ids         = ids;
@@ -281,6 +391,9 @@ bool ggml_cuda_pf_mmq_ids_cache_get(
     const size_t  sz_tile     = GGML_PAD((size_t) ntj * sizeof(ggml_cuda_mm_id_tile_spec), 256);
     const size_t  need_bytes  = 2 * sz_ids + sz_tile;
     cudaStream_t  stream      = ctx.stream();
+    if (pf_stream_is_capturing(stream)) {
+        return false;
+    }
 
     std::lock_guard<std::mutex> lock(g_pf_wave1_mu);
     auto & st = g_pf_wave1_states[&ctx];
@@ -302,7 +415,10 @@ bool ggml_cuda_pf_mmq_ids_cache_get(
         return true;
     }
 
-    if (!pf_ensure_buf(c.ptr, c.cap, c.dev, st.retired, ctx.device, need_bytes, PF_IDS_CACHE_MAX_BYTES, stream)) {
+    pf_set_valid(c.valid, false);
+    // Overwriting st.mmq_ids.ptr invalidates any scatter activation entry that depended on its contents.
+    pf_set_valid(st.act_scatter.valid, false);
+    if (!pf_ensure_buf(c.ptr, c.cap, c.dev, ctx.device, need_bytes, PF_IDS_CACHE_MAX_BYTES, stream, PF_IDS_VRAM_HEADROOM)) {
         return false;
     }
 
@@ -323,7 +439,7 @@ bool ggml_cuda_pf_mmq_ids_cache_get(
             /*write_inverse =*/ dedup_bcast, stream, &ctx.pool());
     CUDA_CHECK(cudaGetLastError());
 
-    c.valid         = true;
+    pf_set_valid(c.valid, true);
     c.epoch         = ctx.graph_epoch;
     c.stream        = stream;
     c.ids           = ids;
@@ -342,4 +458,129 @@ bool ggml_cuda_pf_mmq_ids_cache_get(
     ids_dst_out   = d_dst;
     tile_spec_out = d_tile;
     return true;
+}
+
+int ggml_cuda_pf_act_acquire(
+        ggml_backend_cuda_context & ctx,
+        int kind, int param,
+        const void * src_data, size_t src_nbytes,
+        int64_t n_rows, int K, int64_t k_pad,
+        size_t need_bytes, size_t aux_off,
+        char * & out_ptr,
+        const void * dep_data, size_t dep_nbytes, const void * dep_ptr2) {
+    out_ptr = nullptr;
+    if (!ggml_cuda_pf_act_cache_on() || ctx.scratch_borrowed || ctx.curr_stream_no != 0 ||
+            src_data == nullptr || src_nbytes == 0 || n_rows < 64 || K <= 0 || need_bytes == 0) {
+        return -1;
+    }
+    const bool is_scatter = (kind == GGML_CUDA_PF_ACT_MMQ_SCATTER);
+    const size_t max_bytes = is_scatter ? PF_ACT_SCATTER_MAX_BYTES : PF_ACT_DENSE_MAX_BYTES;
+    const size_t headroom  = is_scatter ? PF_ACT_SCATTER_VRAM_HEADROOM : PF_ACT_DENSE_VRAM_HEADROOM;
+    if (need_bytes > max_bytes) {
+        return -1;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    if (pf_stream_is_capturing(stream)) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_pf_wave1_mu);
+    auto & st = g_pf_wave1_states[&ctx];
+
+    auto matches = [&](const pf_act_entry & e) {
+        return e.valid && e.ptr != nullptr && e.dev == ctx.device && e.epoch == ctx.graph_epoch &&
+               e.stream == stream && e.kind == kind && e.param == param &&
+               e.src_data == src_data && e.src_nbytes == src_nbytes &&
+               e.dep_data == dep_data && e.dep_nbytes == dep_nbytes && e.dep_ptr2 == dep_ptr2 &&
+               e.n_rows == n_rows && e.k == K && e.k_pad == k_pad &&
+               e.aux_off == aux_off && e.valid_bytes >= need_bytes && e.cap >= need_bytes;
+    };
+
+    if (is_scatter) {
+        auto & e = st.act_scatter;
+        if (matches(e)) {
+            e.last_use = ++st.act_tick;
+            out_ptr = e.ptr;
+            return 1;
+        }
+        pf_set_valid(e.valid, false);
+        if (!pf_ensure_buf(e.ptr, e.cap, e.dev, ctx.device, need_bytes, max_bytes, stream, headroom)) {
+            return -1;
+        }
+        pf_set_valid(e.valid, true);
+        e.epoch       = ctx.graph_epoch;
+        e.last_use    = ++st.act_tick;
+        e.stream      = stream;
+        e.kind        = kind;
+        e.param       = param;
+        e.src_data    = src_data;
+        e.src_nbytes  = src_nbytes;
+        e.dep_data    = dep_data;
+        e.dep_nbytes  = dep_nbytes;
+        e.dep_ptr2    = dep_ptr2;
+        e.n_rows      = n_rows;
+        e.k           = K;
+        e.k_pad       = k_pad;
+        e.valid_bytes = need_bytes;
+        e.aux_off     = aux_off;
+        out_ptr = e.ptr;
+        return 0;
+    }
+
+    for (auto & e : st.act_dense) {
+        if (matches(e)) {
+            e.last_use = ++st.act_tick;
+            out_ptr = e.ptr;
+            return 1;
+        }
+    }
+
+    // Pick an invalid / stale-epoch entry that already fits, else any invalid/stale entry, else LRU.
+    pf_act_entry * victim = nullptr;
+    for (auto & e : st.act_dense) {
+        if ((!e.valid || e.epoch != ctx.graph_epoch) && e.ptr != nullptr && e.dev == ctx.device && e.cap >= need_bytes) {
+            victim = &e;
+            break;
+        }
+    }
+    if (victim == nullptr) {
+        for (auto & e : st.act_dense) {
+            if (!e.valid || e.epoch != ctx.graph_epoch) {
+                victim = &e;
+                break;
+            }
+        }
+    }
+    if (victim == nullptr) {
+        victim = &st.act_dense[0];
+        for (auto & e : st.act_dense) {
+            if (e.last_use < victim->last_use) {
+                victim = &e;
+            }
+        }
+    }
+
+    pf_set_valid(victim->valid, false);
+    if (!pf_ensure_buf(victim->ptr, victim->cap, victim->dev, ctx.device, need_bytes, max_bytes, stream, headroom)) {
+        return -1;
+    }
+
+    pf_set_valid(victim->valid, true);
+    victim->epoch       = ctx.graph_epoch;
+    victim->last_use    = ++st.act_tick;
+    victim->stream      = stream;
+    victim->kind        = kind;
+    victim->param       = param;
+    victim->src_data    = src_data;
+    victim->src_nbytes  = src_nbytes;
+    victim->dep_data    = dep_data;
+    victim->dep_nbytes  = dep_nbytes;
+    victim->dep_ptr2    = dep_ptr2;
+    victim->n_rows      = n_rows;
+    victim->k           = K;
+    victim->k_pad       = k_pad;
+    victim->valid_bytes = need_bytes;
+    victim->aux_off     = aux_off;
+    out_ptr = victim->ptr;
+    return 0;
 }

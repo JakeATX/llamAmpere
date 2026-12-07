@@ -36,3 +36,27 @@ bool ggml_cuda_pf_mmq_ids_cache_get(
     const int32_t * & ids_src1_out,
     const int32_t * & ids_dst_out,
     const ggml_cuda_mm_id_tile_spec * & tile_spec_out);
+
+// Per-tensor prefill activation quant/rotation reuse cache (0.0000 KLD, bit-exact).
+// Kill switch: GGML_CUDA_PF_ACT_CACHE=0.
+enum ggml_cuda_pf_act_kind : int {
+    GGML_CUDA_PF_ACT_NONE        = 0,
+    GGML_CUDA_PF_ACT_MMQ_DENSE   = 1, // quantize_mmq_q8_1_cuda (dense, contiguous F32)
+    GGML_CUDA_PF_ACT_AI4         = 2, // ai4_quantize_variant (dense + MoE ne11==1, contiguous F32)
+    GGML_CUDA_PF_ACT_AI65_S128   = 3, // launch_ai65nl_act_s128 (contiguous F32)
+    GGML_CUDA_PF_ACT_MMQ_SCATTER = 4, // quantize_scatter_mmq_q8_1_cuda (MoE dedup_bcast gate/up)
+};
+
+// Lookup or reserve a persistent activation cache slot for the current graph epoch and stream.
+// Returns:
+//   +1 : HIT  (out_ptr already holds the quantized/rotated bytes; skip quantize kernel)
+//    0 : MISS & RESERVED (caller must run quantize kernel writing into out_ptr)
+//   -1 : BYPASS (disabled, capturing, ineligible, or insufficient VRAM headroom; use ctx.pool())
+int ggml_cuda_pf_act_acquire(
+    ggml_backend_cuda_context & ctx,
+    int kind, int param,
+    const void * src_data, size_t src_nbytes,
+    int64_t n_rows, int K, int64_t k_pad,
+    size_t need_bytes, size_t aux_off,
+    char * & out_ptr,
+    const void * dep_data = nullptr, size_t dep_nbytes = 0, const void * dep_ptr2 = nullptr);

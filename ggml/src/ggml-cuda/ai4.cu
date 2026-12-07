@@ -1424,6 +1424,25 @@ static void ai4_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * key, c
         q = (int8_t *) (e->ptr + q_off);
         return;
     }
+    // [PF-WAVE1] Per-tensor prefill activation rotation/quantization cache (N >= 64, shared across dense & MoE ne11==1).
+    if (key != nullptr && key->data == (const void *) X && key->type == GGML_TYPE_F32 && ggml_is_contiguous(key) && N >= 64) {
+        char * pf_ptr = nullptr;
+        const int pf_rc = ggml_cuda_pf_act_acquire(
+                ctx, GGML_CUDA_PF_ACT_AI4, layout,
+                key->data, (size_t) N * (size_t) K * sizeof(float),
+                N, K, K, bytes, q_off, pf_ptr);
+        if (pf_rc >= 0) {
+            s = (float *) pf_ptr;
+            q = (int8_t *) (pf_ptr + q_off);
+            if (pf_rc == 0) {
+                ai4_quantize_variant(variant, X, N, K, xsh, q, s, stream);
+                ctx.fusion_stats.ai_prep_runs++;
+            } else {
+                ctx.fusion_stats.ai_prep_hits++;
+            }
+            return;
+        }
+    }
     qa.alloc((size_t) N*K);
     sa.alloc(ns);
     ai4_quantize_variant(variant, X, N, K, xsh, qa.get(), sa.get(), stream);
@@ -3010,6 +3029,31 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
             GGML_LOG_INFO("[TOKFIRST-WIDE] SKIP: %lld rows at K %d need %.2f MiB > GGML_CUDA_AI4_ID_TOKEN_FIRST_WIDE_MIB %zu "
                           "(this and larger batches quantize per matmul)\n", (long long) n_rows, K, tf_bytes / 1048576.0,
                           ai4_id_token_first_wide_bytes() >> 20);
+        }
+    }
+    // [PF-WAVE1] Share prefill H256-rotated int8 activations across gate_exps / up_exps / dense projections (ne11 == 1).
+    if (!pre && !fused && ne11 == 1 && n_rows >= 64 &&
+            src1->data != nullptr && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1)) {
+        const size_t ns    = (size_t) n_rows * (K >> (7 + xsh));
+        const size_t q_off = GGML_PAD(ns * sizeof(float), 256);
+        const size_t bytes = q_off + (size_t) n_rows * K;
+        char * pf_ptr = nullptr;
+        const int pf_rc = ggml_cuda_pf_act_acquire(
+                ctx, GGML_CUDA_PF_ACT_AI4, xsh | (AI4_PREP_PLAIN << 1),
+                src1->data, (size_t) n_rows * (size_t) K * sizeof(float),
+                n_rows, K, K, bytes, q_off, pf_ptr);
+        if (pf_rc >= 0) {
+            float  * fs = (float *) pf_ptr;
+            int8_t * fq = (int8_t *) (pf_ptr + q_off);
+            if (pf_rc == 0) {
+                ai4_quantize_x((const float *) src1->data, n_rows, K, xsh, fq, fs, stream);
+                ctx.fusion_stats.ai_prep_runs++;
+            } else {
+                ctx.fusion_stats.ai_prep_hits++;
+            }
+            pre   = true;
+            pre_q = fq;
+            pre_s = fs;
         }
     }
     if (!pre) {

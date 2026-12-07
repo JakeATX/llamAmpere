@@ -4,6 +4,7 @@
 #include "ai65-verify-fast.cuh"
 #include "nk-ai65-moe-tc.cuh"
 #include "prefill-glue.cuh"
+#include "pf-wave1-cache.cuh"
 #include "ai-prefill-fuse.cuh"
 #include "ai-act-outlier.cuh"
 #include "ai4.cuh"
@@ -2194,6 +2195,28 @@ void ggml_cuda_mul_mat_ai65nl(
                 ggml_cuda_prefill_assert_not_skipped(ctx, src1);
             }
 
+            if (t0 == 0 && nt == T && nt >= 64 && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1)) {
+                const size_t ns    = static_cast<size_t>(nt) * (K >> 7);
+                const size_t q_off = GGML_PAD(ns * sizeof(float), 256);
+                const size_t bytes = q_off + static_cast<size_t>(nt) * K;
+                char * pf_ptr = nullptr;
+                const int pf_rc = ggml_cuda_pf_act_acquire(
+                        ctx, GGML_CUDA_PF_ACT_AI65_S128, 0,
+                        src1->data, static_cast<size_t>(nt) * static_cast<size_t>(K) * sizeof(float),
+                        nt, static_cast<int>(K), K, bytes, q_off, pf_ptr);
+                if (pf_rc >= 0) {
+                    float  * pf_s = reinterpret_cast<float *>(pf_ptr);
+                    int8_t * pf_q = reinterpret_cast<int8_t *>(pf_ptr + q_off);
+                    if (pf_rc == 0) {
+                        launch_ai65nl_act_s128(X_chunk, pf_q, pf_s, static_cast<int>(K), nt, stream);
+                    }
+                    ai65nl_dense_dispatch_prequant(
+                        reinterpret_cast<const uint8_t *>(src0->data), pf_q, pf_s, Y_chunk,
+                        M, nt, K, lut_mode, device, stream);
+                    continue;
+                }
+            }
+
             ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool(), static_cast<size_t>(nt) * K);
             ggml_cuda_pool_alloc<float>  s_buf(ctx.pool(), static_cast<size_t>(nt) * (K >> 7));
             launch_ai65nl_act_s128(X_chunk, q_buf.get(), s_buf.get(), static_cast<int>(K), nt, stream);
@@ -2306,6 +2329,33 @@ bool ggml_cuda_ai65nl_coop_group_try(
         }
         if (ggml_cuda_ai_prefill_fuse_on()) {
             ggml_cuda_prefill_assert_not_skipped(ctx, src1);
+        }
+
+        if (t0 == 0 && nt == T && nt >= 64 && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1)) {
+            const size_t ns    = static_cast<size_t>(nt) * (K >> 7);
+            const size_t q_off = GGML_PAD(ns * sizeof(float), 256);
+            const size_t bytes = q_off + static_cast<size_t>(nt) * K;
+            char * pf_ptr = nullptr;
+            const int pf_rc = ggml_cuda_pf_act_acquire(
+                    ctx, GGML_CUDA_PF_ACT_AI65_S128, 0,
+                    src1->data, static_cast<size_t>(nt) * static_cast<size_t>(K) * sizeof(float),
+                    nt, static_cast<int>(K), K, bytes, q_off, pf_ptr);
+            if (pf_rc >= 0) {
+                float  * pf_s = reinterpret_cast<float *>(pf_ptr);
+                int8_t * pf_q = reinterpret_cast<int8_t *>(pf_ptr + q_off);
+                if (pf_rc == 0) {
+                    launch_ai65nl_act_s128(X_chunk, pf_q, pf_s, static_cast<int>(K), nt, stream);
+                }
+                for (int j = 0; j < n; ++j) {
+                    const ggml_tensor * w = dsts[j]->src[0];
+                    const int64_t M = w->ne[1];
+                    float * Y_chunk = reinterpret_cast<float *>(dsts[j]->data) + t0 * M;
+                    ai65nl_dense_dispatch_prequant(
+                        reinterpret_cast<const uint8_t *>(w->data), pf_q, pf_s, Y_chunk,
+                        M, nt, K, lut_mode, device, stream);
+                }
+                continue;
+            }
         }
 
         ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool(), static_cast<size_t>(nt) * K);
