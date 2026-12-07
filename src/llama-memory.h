@@ -206,6 +206,9 @@ struct llama_memory_context_i {
 
     // TREE1SEQ (N5): true when ubatch carries a live single-sequence tree mask
     virtual bool tree1seq_live(const llama_ubatch * ubatch) const { GGML_UNUSED(ubatch); return false; }
+
+    // Per-KV-cache isolation key for LSA side-cache stores across multiple concurrent contexts
+    virtual const void * get_lsa_ctx_key() const { return nullptr; }
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;

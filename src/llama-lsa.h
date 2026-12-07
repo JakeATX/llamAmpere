@@ -390,8 +390,10 @@ int32_t llama_lsa_ubatch_seq(const llama_ubatch * ubatch);
 // are rejected with LSA on; rebuild the prompt cache. A flag says whether block means and staging rings follow.
 class llama_io_write_i;
 class llama_io_read_i;
-void llama_lsa_idx_state_write(llama_io_write_i & io, int64_t n_rows);
-void llama_lsa_idx_state_read(llama_io_read_i & io);
+void llama_lsa_idx_state_write(llama_io_write_i & io, int64_t n_rows,
+        const ggml_tensor * const * kcaches = nullptr, size_t n_kcaches = 0);
+void llama_lsa_idx_state_read(llama_io_read_i & io,
+        const ggml_tensor * const * kcaches = nullptr, size_t n_kcaches = 0);
 
 // one-line summary for the log
 std::string llama_lsa_describe();
@@ -431,4 +433,16 @@ struct llama_lsa_stream_scope {
     ~llama_lsa_stream_scope() { llama_lsa_set_stream(prev); }
     llama_lsa_stream_scope(const llama_lsa_stream_scope &) = delete;
     llama_lsa_stream_scope & operator=(const llama_lsa_stream_scope &) = delete;
+};
+
+// Per-KV-cache scope isolating LSA side caches, owners, and ring tracking across concurrent contexts
+const void * llama_lsa_ctx();
+void         llama_lsa_set_ctx(const void * ctx_key);
+void         llama_lsa_ctx_forget(const void * ctx_key);
+struct llama_lsa_ctx_scope {
+    const void * prev;
+    explicit llama_lsa_ctx_scope(const void * ctx_key) : prev(llama_lsa_ctx()) { llama_lsa_set_ctx(ctx_key); }
+    ~llama_lsa_ctx_scope() { llama_lsa_set_ctx(prev); }
+    llama_lsa_ctx_scope(const llama_lsa_ctx_scope &) = delete;
+    llama_lsa_ctx_scope & operator=(const llama_lsa_ctx_scope &) = delete;
 };

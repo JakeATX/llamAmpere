@@ -157,6 +157,7 @@ public:
     std::vector<uint32_t> b1_ubatch_sizes() const override;
 
     bool tree1seq_live(const llama_ubatch * ubatch) const override;
+    const void * get_lsa_ctx_key() const override { return ctx_attn ? ctx_attn->get_lsa_ctx_key() : nullptr; }
 
     //
     // llama_memory_hybrid_context

@@ -182,6 +182,7 @@ public:
 
     bool has_kv_stream_targets() const override;
     std::vector<llama_kv_stream_active_target> get_kv_stream_active_targets() const override;
+    const void * get_lsa_ctx_key() const override { return ctx_base ? ctx_base->get_lsa_ctx_key() : nullptr; }
 
     //
     // llama_kv_cache_iswa_context specific API

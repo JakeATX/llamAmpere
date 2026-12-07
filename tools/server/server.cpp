@@ -1,5 +1,6 @@
 #include "server-connect.h"
 #include "server-context.h"
+#include "server-replica.h"
 #include "server-http.h"
 #include "server-models.h"
 #include "server-cors-proxy.h"
@@ -26,6 +27,10 @@
 #include <unordered_map>
 
 #if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#   define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -692,6 +697,160 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 // instance
 //
 
+static int server_run_multi_replica(
+        server_role & role,
+        const server_run_opts & opts,
+        server_replica_plan replica_plan) {
+    struct backend_free_guard {
+        ~backend_free_guard() {
+            llama_backend_free();
+        }
+    } backend_guard;
+
+    // Destruction order: backend_guard -> replica_pool -> routes (stops warm_worker) -> tools -> ctx_http.
+    server_mcp mcp_mgr;
+    server_replica_pool replica_pool(std::move(replica_plan));
+    common_params params = replica_pool.global_params();
+
+    SRV_INF("multi-replica mode active: %d GPUs, %d total slots (%s)\n",
+            replica_pool.size(), replica_pool.total_slots(),
+            params.split_mode == LLAMA_SPLIT_MODE_REPLICA ? "replica" : "auto");
+
+    server_routes routes(params, replica_pool.primary(), &replica_pool);
+    server_tools  tools;
+    server_http_context ctx_http;
+    if (!ctx_http.init(params)) {
+        SRV_ERR("%s", "failed to initialize HTTP server\n");
+        return 1;
+    }
+
+    server_register_routes(ctx_http, routes);
+    server_register_stream_routes(ctx_http,
+        server_stream_make_get_handler(),
+        server_stream_make_lookup_handler(),
+        server_stream_make_delete_handler());
+
+    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_INSTANCE)) {
+        return 1;
+    }
+
+    auto clean_up = [&ctx_http, &replica_pool, &mcp_mgr]() {
+        SRV_INF("%s: cleaning up before exit...\n", __func__);
+        server_stream_session_manager_stop();
+        ctx_http.stop();
+        replica_pool.terminate();
+        mcp_mgr.shutdown();
+    };
+
+    if (!ctx_http.start()) {
+        clean_up();
+        ctx_http.join();
+        SRV_ERR("%s", "exiting due to HTTP server error\n");
+        return 1;
+    }
+
+    if (role.is_managed_by_router()) {
+        replica_pool.primary().set_state_callback([&](server_state state, json payload) {
+            role.notify_to_router(server_state_to_str(state), payload);
+        });
+    }
+
+    if (!replica_pool.load_all()) {
+        clean_up();
+        ctx_http.join();
+        SRV_ERR("%s", "exiting due to model loading error\n");
+        return 1;
+    }
+
+    const common_params & post = replica_pool.primary().get_params();
+    params.sampling      = post.sampling;
+    params.speculative   = post.speculative;
+    params.lora_adapters = post.lora_adapters;
+    params.model_alias   = post.model_alias;
+    params.model_tags    = post.model_tags;
+    params.n_ctx         = 0;
+    for (int r = 0; r < replica_pool.size(); ++r) {
+        params.n_ctx += replica_pool.replica(r).get_params().n_ctx;
+    }
+
+    routes.update_meta_multi(replica_pool.primary(), replica_pool.all_slot_contexts());
+    ctx_http.is_ready.store(true);
+
+    SRV_INF("all %d replicas loaded\n", replica_pool.size());
+
+    shutdown_handler = [&](int) {
+        mcp_mgr.shutdown();
+        replica_pool.terminate();
+    };
+
+    if (opts.install_signal_handlers) {
+        server_install_signal_handlers();
+    }
+
+    server_connect connect_proc;
+    if (!server_on_listening(ctx_http, params, connect_proc)) {
+        clean_up();
+        ctx_http.join();
+        return 1;
+    }
+
+    std::thread monitor_thread;
+    if (role.is_managed_by_router()) {
+        monitor_thread = role.setup(shutdown_handler);
+        json info = routes.get_model_info();
+        server_model_memory mem;
+        bool have_mem = false;
+        for (int r = 0; r < replica_pool.size(); ++r) {
+            const auto * ll_ctx = replica_pool.replica(r).get_llama_context();
+            if (!ll_ctx) {
+                continue;
+            }
+            const auto rmem = server_model_memory(llama_n_ctx(ll_ctx), common_memory_breakdown_rows(ll_ctx));
+            if (!have_mem) {
+                mem = rmem;
+                have_mem = true;
+            } else {
+                mem.n_ctx += rmem.n_ctx;
+                for (const auto & rd : rmem.devices) {
+                    auto it = std::find_if(mem.devices.begin(), mem.devices.end(), [&](const server_model_memory::device_t & d) {
+                        return d.kind == rd.kind && d.name == rd.name;
+                    });
+                    if (it != mem.devices.end()) {
+                        it->total   = std::max(it->total, rd.total);
+                        it->free    = rd.is_device() ? std::min(it->free, rd.free) : 0;
+                        it->model   += rd.model;
+                        it->context += rd.context;
+                        it->compute += rd.compute;
+                    } else {
+                        mem.devices.push_back(rd);
+                    }
+                }
+            }
+        }
+        if (have_mem) {
+            info["memory"] = mem.to_json();
+        }
+        role.notify_to_router(server_state_to_str(SERVER_STATE_READY), info);
+    }
+
+    replica_pool.start_loops();
+
+    clean_up();
+    ctx_http.join();
+    if (monitor_thread.joinable()) {
+        monitor_thread.join();
+    }
+
+    for (int r = 0; r < replica_pool.size(); ++r) {
+        if (auto * ll_ctx = replica_pool.replica(r).get_llama_context()) {
+            SRV_INF("memory breakdown for replica %d:\n", r);
+            common_memory_breakdown_print(ll_ctx);
+        }
+    }
+
+    return 0;
+}
+
 static int server_run_instance(common_params & params, server_role & role, common_models_handler & models_handler, const server_run_opts & opts) {
     // -hf / docker: download if needed and resolve the local path. a child resolves what the router downloaded
     if (opts.resolve_model) {
@@ -708,6 +867,17 @@ static int server_run_instance(common_params & params, server_role & role, commo
             SRV_INF("%s", "Qwen4: n_parallel defaults to 1 slot after model resolution (pass -np N for multiple concurrent users)\n");
         }
     }
+
+    server_replica_plan replica_plan = server_replica_plan::build(params);
+    if (!replica_plan.ok) {
+        SRV_ERR("%s\n", replica_plan.error_msg.c_str());
+        return 1;
+    }
+    if (replica_plan.use_replica) {
+        params = replica_plan.global_params;
+        return server_run_multi_replica(role, opts, std::move(replica_plan));
+    }
+    params = replica_plan.global_params;
 
     // per-family speculative default (e.g. the built-in MTP drafter of qwen35 models) when --spec-type is not given:
     // resolved from the GGUF header before the model is loaded, so -fit and the context sizing see the drafter

@@ -1699,6 +1699,9 @@ struct server_slot {
 
     // hand_over_ckpts [#187]: the cache entry takes this slot's checkpoints by move (no multi-GiB copy on the
     // request's critical path); the caller then runs prompt_reclaim_checkpoints once prompt_load has decided
+    // callback when this slot saves its prompt into RAM cache (multi-replica prefix tracking)
+    std::function<void(const llama_tokens &)> callback_on_save;
+
     server_prompt_cache_state * prompt_save(server_prompt_cache & prompt_cache, bool hand_over_ckpts = false) {
         if (prompt.tokens.size() == 0 || state_save_unsupported || spec_media) { // [VISSPEC] no valid draft state
             return nullptr;
@@ -1792,6 +1795,10 @@ struct server_slot {
                 (int) prompt.tokens.size(), cur->size() / (1024.0 * 1024.0), cur_size_tgt / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0),
                 cur->prompt.checkpoints.size(), (cur->size() - cur_size) / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
                 (t_alloc - t_start) / 1000.0, (ggml_time_us() - t_alloc) / 1000.0);
+
+        if (callback_on_save) {
+            callback_on_save(cur->prompt.tokens.get_text_tokens());
+        }
 
         return cur;
     }
@@ -2994,7 +3001,12 @@ public:
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
 
-    server_state_callback_t callback_state = [](server_state, json) -> void {};
+    int replica_id     = -1; // >= 0 in multi-replica mode
+    int slot_id_offset = 0;
+
+    server_state_callback_t      callback_state      = [](server_state, json) -> void {};
+    server_slot_state_callback_t callback_slot_state;
+    server_ram_cache_callback_t  callback_ram_cache;
 
     server_context_impl() {
         mtmd_helper_log_set(common_log_default_callback, nullptr);
@@ -3191,6 +3203,7 @@ private:
     std::set<std::string> model_tags;    // informational tags
 
     bool sleeping = false;
+    uint64_t skipped_spec_state_rounds = 0;
 
     int64_t t_last_load_progress_ms = 0;
 
@@ -4386,7 +4399,19 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                if (callback_slot_state) {
+                    if (server_slot * s = get_slot_by_id(id_slot)) {
+                        const llama_tokens toks = s->prompt.tokens.get_text_tokens();
+                        callback_slot_state(replica_id, s->id, false, &toks, s->t_last_used);
+                    }
+                }
                 queue_tasks.pop_deferred_task(id_slot, !params_base.slot_ctx.empty());
+            };
+
+            slot.callback_on_save = [this](const llama_tokens & toks) {
+                if (callback_ram_cache) {
+                    callback_ram_cache(replica_id, toks);
+                }
             };
 
             slot.callback_on_reset = [this](const server_slot & slot) {
@@ -6227,6 +6252,13 @@ private:
         // reset server kill-switch counter
         n_empty_consecutive = 0;
 
+        if (callback_slot_state && !slot.task->is_child() && !slot.task->is_stateless()) {
+            const llama_tokens prompt_toks = slot.task->tokens.get_text_tokens();
+            callback_slot_state(replica_id, slot.id, true, &prompt_toks, slot.t_last_used);
+        } else if (callback_slot_state) {
+            callback_slot_state(replica_id, slot.id, true, nullptr, slot.t_last_used);
+        }
+
         SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
         return true;
     }
@@ -6710,7 +6742,7 @@ private:
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
         res->id      = slot.task->id;
-        res->id_slot = slot.id;
+        res->id_slot = replica_id >= 0 ? (slot_id_offset + slot.id) : slot.id;
 
         res->index = slot.task->index;
 
@@ -6766,6 +6798,15 @@ private:
         }
 
         res->generation_params = slot.task->params; // copy the parameters
+
+        if (callback_slot_state) {
+            if (!slot.task->is_child() && !slot.task->is_stateless()) {
+                const llama_tokens prompt_toks = slot.prompt.tokens.get_text_tokens();
+                callback_slot_state(replica_id, slot.id, false, &prompt_toks, ggml_time_us());
+            } else {
+                callback_slot_state(replica_id, slot.id, false, nullptr, ggml_time_us());
+            }
+        }
 
         queue_results.send(std::move(res));
     }
@@ -8112,7 +8153,13 @@ private:
 
                         // fork (ELASTICMEM): N7 admission /slots capacity hint must report guar_i - held_i per slot
                         // so a client retrying after a 503 knows what fits (B3).
-                        slots_data.push_back(slot.to_json(slots_debug == 0));
+                        json slot_json = slot.to_json(slots_debug == 0);
+                        if (replica_id >= 0) {
+                            slot_json["id"]       = slot_id_offset + slot.id;
+                            slot_json["local_id"] = slot.id;
+                            slot_json["replica"]  = replica_id;
+                        }
+                        slots_data.push_back(std::move(slot_json));
                     }
                     SRV_DBG("n_idle_slots = %d\n", n_idle_slots);
 
@@ -8185,7 +8232,7 @@ private:
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
                     res->id       = task.id;
-                    res->id_slot  = id_slot;
+                    res->id_slot  = replica_id >= 0 ? (slot_id_offset + id_slot) : id_slot;
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
@@ -8313,12 +8360,16 @@ private:
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
                     res->id       = task.id;
-                    res->id_slot  = id_slot;
+                    res->id_slot  = replica_id >= 0 ? (slot_id_offset + id_slot) : id_slot;
                     res->filename = filename;
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
                     res->n_bytes  = nread;
                     res->t_ms     = t_restore_ms;
+                    if (callback_slot_state) {
+                        const llama_tokens restored_toks = slot->prompt.tokens.get_text_tokens();
+                        callback_slot_state(replica_id, slot->id, false, &restored_toks, slot->t_last_used);
+                    }
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_ERASE:
@@ -8342,9 +8393,14 @@ private:
 
                     slot->prompt_clear();
 
+                    if (callback_slot_state) {
+                        const llama_tokens empty_toks;
+                        callback_slot_state(replica_id, slot->id, false, &empty_toks, slot->t_last_used);
+                    }
+
                     auto res = std::make_unique<server_task_result_slot_erase>();
                     res->id       = task.id;
-                    res->id_slot  = id_slot;
+                    res->id_slot  = replica_id >= 0 ? (slot_id_offset + id_slot) : id_slot;
                     res->n_erased = n_erased;
                     queue_results.send(std::move(res));
                 } break;
@@ -9290,7 +9346,6 @@ private:
                         if (need_spec_state) {
                             common_speculative_get_state(spec.get(), slot.id, slot.spec_ckpt.data_spec);
                         } else if (server_q4s_win_enabled()) {
-                            static uint64_t skipped_spec_state_rounds = 0;
                             ++skipped_spec_state_rounds;
                             if (skipped_spec_state_rounds == 1 || (skipped_spec_state_rounds % 2000) == 0) {
                                 SRV_WRN("[Q4S-WIN] skipped unused per-round speculative state snapshot (count=%" PRIu64 ", eff_draft_max=%d, n_rs_seq=%u; LLAMA_SPEC_SKIP_UNUSED_STATE=0 disables)\n",
@@ -13118,8 +13173,16 @@ server_context_meta server_context::get_meta() const {
 struct server_res_generator : server_res_spipe {
     server_response_reader rd;
     server_queue * queue_awake = nullptr; // set while this response keeps the server awake
-    server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
-            : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
+    std::unique_ptr<server_replica_lease> replica_lease;
+    std::function<void()> on_finish_cleanup;
+    server_res_generator(
+            server_queue & queue_tasks,
+            server_response & queue_results,
+            int sleep_idle_seconds,
+            bool bypass_sleep = false,
+            std::unique_ptr<server_replica_lease> lease = nullptr)
+            : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS),
+              replica_lease(std::move(lease)) {
         // fast path in case sleeping is disabled
         bypass_sleep |= sleep_idle_seconds < 0;
         if (!bypass_sleep) {
@@ -13127,7 +13190,19 @@ struct server_res_generator : server_res_spipe {
             queue_awake = &queue_tasks;
         }
     }
+    void release_replica() {
+        if (replica_lease) {
+            replica_lease->release();
+            replica_lease.reset();
+        }
+        if (on_finish_cleanup) {
+            auto fn = std::move(on_finish_cleanup);
+            on_finish_cleanup = nullptr;
+            fn();
+        }
+    }
     ~server_res_generator() {
+        release_replica();
         if (queue_awake) {
             queue_awake->release_inflight();
         }
@@ -13144,6 +13219,94 @@ struct server_res_generator : server_res_spipe {
 
 void server_context::set_state_callback(server_state_callback_t callback) {
     impl->callback_state = std::move(callback);
+}
+
+void server_context::set_replica_info(int replica_id, int slot_id_offset) {
+    impl->replica_id     = replica_id;
+    impl->slot_id_offset = slot_id_offset;
+}
+
+void server_context::set_slot_state_callback(server_slot_state_callback_t callback) {
+    impl->callback_slot_state = std::move(callback);
+}
+
+void server_context::set_ram_cache_callback(server_ram_cache_callback_t callback) {
+    impl->callback_ram_cache = std::move(callback);
+}
+
+int server_context::get_replica_id() const {
+    return impl->replica_id;
+}
+
+int server_context::get_slot_id_offset() const {
+    return impl->slot_id_offset;
+}
+
+server_queue & server_context::get_queue_tasks() {
+    return impl->queue_tasks;
+}
+
+server_response & server_context::get_queue_results() {
+    return impl->queue_results;
+}
+
+const llama_vocab * server_context::get_vocab() const {
+    return impl->vocab;
+}
+
+mtmd_context * server_context::get_mtmd_context() const {
+    return impl->mctx;
+}
+
+const mtmd_helper_init_opt & server_context::get_init_opt() const {
+    return impl->init_opt;
+}
+
+const common_params & server_context::get_params() const {
+    return impl->params_base;
+}
+
+std::vector<int32_t> server_context::get_slot_contexts() const {
+    std::vector<int32_t> out;
+    out.reserve(impl->slots.size());
+    for (const auto & s : impl->slots) {
+        out.push_back(s.n_ctx);
+    }
+    return out;
+}
+
+void server_routes::update_meta_multi(const server_context & primary, const std::vector<int32_t> & all_slot_ctxs) {
+    server_context_meta m = primary.get_meta();
+    if (!all_slot_ctxs.empty()) {
+        int32_t max_c = all_slot_ctxs.front();
+        int32_t min_c = all_slot_ctxs.front();
+        for (const int32_t c : all_slot_ctxs) {
+            max_c = std::max(max_c, c);
+            min_c = std::min(min_c, c);
+        }
+        m.slot_n_ctx     = max_c;
+        m.slot_n_ctx_min = min_c;
+        if (!m.slot_n_ctx_list.empty()) {
+            m.slot_n_ctx_list.assign(all_slot_ctxs.begin(), all_slot_ctxs.end());
+        }
+    }
+    this->meta = std::make_unique<server_context_meta>(std::move(m));
+}
+
+bool server_context::has_cap_chat() const {
+    return impl->has_cap_chat();
+}
+
+bool server_context::has_cap_tts() const {
+    return impl->has_cap_tts();
+}
+
+server_metrics server_context::get_metrics() const {
+    return impl->get_metrics();
+}
+
+void server_context::reset_metrics_bucket() {
+    impl->reset_metrics_bucket();
 }
 
 //
@@ -13296,8 +13459,19 @@ void server_routes::warm_build_and_post(const json & body, const json & reply, i
     }
     prefix.pop_back();
 
+    int warm_replica_id = -1;
+    int local_id_slot   = id_slot;
+    if (replica_router != nullptr) {
+        if (!replica_router->resolve_global_slot(id_slot, warm_replica_id, local_id_slot)) {
+            return;
+        }
+    }
+    server_queue & target_queue = replica_router != nullptr
+        ? replica_router->replica(warm_replica_id).get_queue_tasks()
+        : queue_tasks;
+
     server_task task(SERVER_TASK_TYPE_COMPLETION);
-    task.id     = queue_tasks.get_new_id();
+    task.id     = target_queue.get_new_id();
     task.index  = 0;
     task.tokens = server_tokens(prefix, false);
     task.params = server_schema::eval_llama_cmpl_schema(ctx_server.vocab, params, meta->logit_bias_eog, parsed_first);
@@ -13309,13 +13483,13 @@ void server_routes::warm_build_and_post(const json & body, const json & reply, i
     task.params.res_type      = TASK_RESPONSE_TYPE_NONE;
     task.params.warm          = true;
     task.params.warm_src_task = id_task;
-    task.id_slot              = id_slot;
+    task.id_slot              = local_id_slot;
 
     SRV_INF("warm prefill: posting %zu-token prefix for slot %d (render %.1f ms)\n",
             prefix.size(), id_slot, (ggml_time_us() - t_start) / 1e3);
 
     // nobody waits on this task id, so its results (if any) are dropped by server_response::send()
-    queue_tasks.post(std::move(task));
+    target_queue.post(std::move(task));
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
@@ -13328,19 +13502,18 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const common_chat_session & chat_session) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
-    auto res = create_response();
     auto completion_id = gen_chatcmplid();
-    auto & rd = res->rd;
     auto & params = this->params;
 
-    res->set_req(&req); // will also set spipe if needed
-
     if (!ctx_server.has_cap_chat()) {
+        auto res = create_response(true);
+        res->set_req(&req);
         res->error(format_error_response("this server does not support chat/completions", ERROR_TYPE_NOT_SUPPORTED));
         return res;
     }
 
     int32_t sse_ping_interval = params.sse_ping_interval;
+    std::unique_ptr<server_res_generator> res;
 
     try {
         std::vector<server_task> tasks;
@@ -13359,18 +13532,53 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             }
         }
 
-        // process prompt
-        std::vector<server_tokens> inputs;
-
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
-            // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
-            inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
-        } else {
-            // Everything else, including multimodal completions.
-            inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+        const int requested_id_slot = json_value(data, "id_slot", -1);
+        if (requested_id_slot < -1) {
+            throw std::invalid_argument("id_slot must be >= -1");
         }
 
-        // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
+        std::vector<server_tokens> inputs;
+        int local_id_slot = requested_id_slot;
+
+        if (replica_router != nullptr) {
+            const task_params pre_params = server_schema::eval_llama_cmpl_schema(
+                    ctx_server.vocab,
+                    params,
+                    meta->logit_bias_eog,
+                    data);
+            int replica_id = 0;
+            std::unique_ptr<server_replica_lease> lease;
+            if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+                lease = replica_router->acquire_for_prompt(
+                        {}, requested_id_slot, pre_params.n_cmpl, completion_id, replica_id, local_id_slot);
+                res = create_response_for(replica_id, std::move(lease));
+                res->on_finish_cleanup = [rr = this->replica_router, completion_id]() {
+                    rr->forget_cmpl(completion_id);
+                };
+                auto & rep_ctx = replica_router->replica(replica_id);
+                inputs.push_back(process_mtmd_prompt(rep_ctx.get_mtmd_context(), prompt.get<std::string>(), files, rep_ctx.get_init_opt()));
+            } else {
+                inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+                const llama_tokens route_tokens = inputs.empty() ? llama_tokens{} : inputs[0].get_text_tokens();
+                lease = replica_router->acquire_for_prompt(
+                        route_tokens, requested_id_slot, pre_params.n_cmpl, completion_id, replica_id, local_id_slot);
+                res = create_response_for(replica_id, std::move(lease));
+                res->on_finish_cleanup = [rr = this->replica_router, completion_id]() {
+                    rr->forget_cmpl(completion_id);
+                };
+            }
+        } else {
+            res = create_response();
+            if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+                // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
+                inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
+            } else {
+                // Everything else, including multimodal completions.
+                inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+            }
+        }
+        res->set_req(&req); // will also set spipe if needed
+        auto & rd = res->rd;
 
         for (size_t i = 0; i < inputs.size(); i++) {
             server_task task = server_task(type);
@@ -13386,7 +13594,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             task.apply_chat_session(chat_session);
 
-            task.id_slot = json_value(data, "id_slot", -1);
+            task.id_slot = local_id_slot;
             sse_ping_interval = task.params.sse_ping_interval;
 
             // OAI-compat
@@ -13424,10 +13632,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
         rd.post_tasks(std::move(tasks), chat_session);
     } catch (const std::exception & e) {
+        if (!res) {
+            res = create_response(true);
+            res->set_req(&req);
+        }
+        res->release_replica();
         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
         return res;
     }
 
+    auto & rd = res->rd;
     bool stream = json_value(data, "stream", false);
 
     if (!stream) {
@@ -13475,6 +13689,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         if (keepalive_s <= 0) {
             // non-stream, wait for the results
             auto all_results = rd.wait_for_all(req.should_stop);
+            res->release_replica();
             if (all_results.is_terminated) {
                 return res; // connection is closed
             } else if (all_results.error) {
@@ -13521,6 +13736,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }, first_err);
 
         if (!first_timeout) {
+            res->release_replica();
             if (first_rc == 0) {
                 return res; // connection is closed
             }
@@ -13539,6 +13755,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         res->next = [res_this = res.get(), collected, collect, build_final, keepalive_s](std::string & output) -> bool {
             try {
                 if (!res_this->conn_alive()) {
+                    res_this->release_replica();
                     return false;
                 }
                 if (!res_this->data.empty()) {
@@ -13564,8 +13781,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         output = " ";
                         return true;
                     }
+                    res_this->release_replica();
                     return false; // connection is closed
                 }
+                res_this->release_replica();
                 if (rc < 0) {
                     output = safe_json_to_str({{ "error", err->to_json() }});
                     return false;
@@ -13573,6 +13792,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 output = safe_json_to_str(build_final(*collected));
                 return false;
             } catch (const std::exception & e) {
+                res_this->release_replica();
                 output = safe_json_to_str({{ "error", format_error_response(e.what(), ERROR_TYPE_SERVER) }});
                 return false;
             }
@@ -13607,13 +13827,19 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             res->data = ":\n\n";
         } else {
             if (first_result == nullptr) {
+                res->release_replica();
                 GGML_ASSERT(req.should_stop());
                 return res; // connection is closed
             }
 
             if (first_result->is_error()) {
+                res->release_replica();
                 res->error(first_result->to_json());
                 return res;
+            }
+
+            if (!rd.has_next()) {
+                res->release_replica();
             }
 
             GGML_ASSERT(
@@ -13654,6 +13880,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             try {
                 if (effective_should_stop()) {
+                    res_this->release_replica();
                     SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
                     return false; // should_stop condition met
                 }
@@ -13669,6 +13896,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
                 // check if there is more data
                 if (!rd.has_next()) {
+                    res_this->release_replica();
                     switch (res_type) {
                         case TASK_RESPONSE_TYPE_NONE:
                         case TASK_RESPONSE_TYPE_OAI_RESP:
@@ -13705,6 +13933,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 }
 
                 if (result == nullptr) {
+                    res_this->release_replica();
                     SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
                     GGML_ASSERT(effective_should_stop());
                     return false; // should_stop condition met
@@ -13712,11 +13941,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
                 // send the results
                 if (result->is_error()) {
+                    res_this->release_replica();
                     json res_json = result->to_json();
                     output = format_error(res_type, res_json);
                     SRV_DBG("%s", "error received during streaming, terminating stream\n");
                     return false; // terminate on error
                 } else {
+                    if (!rd.has_next()) {
+                        res_this->release_replica();
+                    }
                     GGML_ASSERT(
                         dynamic_cast<server_task_result_cmpl_partial*>(result.get()) != nullptr
                         || dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr
@@ -13739,6 +13972,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 return true;
 
             } catch (const std::exception & e) {
+                res_this->release_replica();
                 json error_json = format_error_response(e.what(), ERROR_TYPE_SERVER);
                 output = format_error(res_type, error_json);
 
@@ -13755,9 +13989,37 @@ std::unique_ptr<server_res_generator> server_routes::create_response(bool bypass
     return std::make_unique<server_res_generator>(queue_tasks, queue_results, params.sleep_idle_seconds, bypass_sleep);
 }
 
-server_routes::server_routes(const common_params & params, server_context & ctx_server)
+std::unique_ptr<server_res_generator> server_routes::create_response_for(
+        int replica_id,
+        std::unique_ptr<server_replica_lease> lease,
+        bool bypass_sleep) {
+    if (replica_router == nullptr) {
+        return create_response(bypass_sleep);
+    }
+    auto & rep = replica_router->replica(replica_id);
+    return std::make_unique<server_res_generator>(
+            rep.get_queue_tasks(),
+            rep.get_queue_results(),
+            rep.get_params().sleep_idle_seconds,
+            bypass_sleep,
+            std::move(lease));
+}
+
+std::unique_ptr<server_res_generator> server_routes::create_response_least_loaded(
+        int & out_replica_id,
+        bool bypass_sleep) {
+    if (replica_router == nullptr) {
+        out_replica_id = -1;
+        return create_response(bypass_sleep);
+    }
+    auto lease = replica_router->acquire_least_loaded(out_replica_id);
+    return create_response_for(out_replica_id, std::move(lease), bypass_sleep);
+}
+
+server_routes::server_routes(const common_params & params, server_context & ctx_server, server_replica_router * replica_router)
         : params(params),
           ctx_server(*ctx_server.impl),
+          replica_router(replica_router),
           queue_tasks(ctx_server.impl->queue_tasks),
           queue_results(ctx_server.impl->queue_results) {
     if (params.warm_prefill) {
@@ -13835,7 +14097,7 @@ static json get_res_models(const server_context_meta & meta) {
     };
 }
 
-static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping) {
+static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping, int total_slots_override = -1, int n_replicas = 0) {
     // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
 
     task_params tparams;
@@ -13850,7 +14112,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
 
     json props = {
         { "default_generation_settings", default_generation_settings_for_props },
-        { "total_slots",                 params.n_parallel },
+        { "total_slots",                 total_slots_override > 0 ? total_slots_override : params.n_parallel },
         { "eval_cache",                  {
             { "path",     params.eval_cache_path },
             { "build",    params.eval_cache_build },
@@ -13894,6 +14156,10 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         if (!tmpl_tools.empty()) {
             props["chat_template_tool_use"] = tmpl_tools;
         }
+    }
+
+    if (n_replicas > 0) {
+        props["replicas"] = n_replicas;
     }
 
     return props;
@@ -13967,6 +14233,19 @@ void server_routes::init_routes() {
             should_reset_buckets = true;
         };
 
+        if (replica_router != nullptr) {
+            bool ok = false;
+            server_task_result_metrics agg = replica_router->collect_metrics(req.should_stop, ok);
+            if (!ok) {
+                return res;
+            }
+            res->headers["Process-Start-Time-Unix"] = std::to_string(agg.metrics.t_start);
+            res->content_type = "text/plain; version=0.0.4";
+            res->status = 200;
+            res->data = agg.to_metrics();
+            return res;
+        }
+
         if (queue_tasks.is_sleeping()) {
             use_cached_metrics();
 
@@ -14025,6 +14304,24 @@ void server_routes::init_routes() {
             return res;
         }
 
+        if (replica_router != nullptr) {
+            int n_idle_slots = 0;
+            json slots_data = replica_router->collect_slots(req.should_stop, n_idle_slots);
+            if (req.should_stop()) {
+                return res;
+            }
+            if (slots_data.contains("error") && slots_data.is_object()) {
+                res->error(slots_data.at("error"));
+                return res;
+            }
+            if (!req.get_param("fail_on_no_slot").empty() && n_idle_slots == 0) {
+                res->error(format_error_response("no slot available", ERROR_TYPE_UNAVAILABLE));
+                return res;
+            }
+            res->ok(slots_data);
+            return res;
+        }
+
         // request slots data using task queue
         {
             server_task task(SERVER_TASK_TYPE_SLOT_GET);
@@ -14079,14 +14376,23 @@ void server_routes::init_routes() {
 
         std::string action = req.get_param("action");
 
+        int target_replica_id = -1;
+        int local_id_slot    = id_slot;
+        if (replica_router != nullptr) {
+            if (!replica_router->resolve_global_slot(id_slot, target_replica_id, local_id_slot)) {
+                res->error(format_error_response("Invalid slot ID", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        }
+
         if (action == "save") {
-            return handle_slots_save(req, id_slot);
+            return handle_slots_save(req, local_id_slot, target_replica_id);
         }
         if (action == "restore") {
-            return handle_slots_restore(req, id_slot);
+            return handle_slots_restore(req, local_id_slot, target_replica_id);
         }
         if (action == "erase") {
-            return handle_slots_erase(req, id_slot);
+            return handle_slots_erase(req, local_id_slot, target_replica_id);
         }
 
         res->error(format_error_response("Invalid action", ERROR_TYPE_INVALID_REQUEST));
@@ -14099,6 +14405,8 @@ void server_routes::init_routes() {
         if (queue_tasks.is_sleeping()) {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->ok(cached_props);
+        } else if (replica_router != nullptr) {
+            res->ok(get_res_props(*meta, params, false, replica_router->total_slots(), replica_router->size()));
         } else {
             res->ok(get_res_props(*meta, params, false));
         }
@@ -14246,20 +14554,34 @@ void server_routes::init_routes() {
     };
 
     this->post_control = [this](const server_http_req & req) {
-        auto res = create_response();
         const json body = json::parse(req.body);
 
         const std::string cmpl_id = json_value(body, "id", std::string());
         const std::string action  = json_value(body, "action", std::string());
         if (cmpl_id.empty()) {
+            auto res = create_response();
             res->error(format_error_response("missing completion id", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
         if (action != "reasoning_end") {
+            auto res = create_response();
             res->error(format_error_response("unknown control action", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
 
+        int target_replica = -1;
+        if (replica_router != nullptr) {
+            target_replica = replica_router->lookup_cmpl_replica(cmpl_id);
+            if (target_replica < 0) {
+                auto res = create_response(true);
+                res->ok({
+                    {"success", false},
+                    {"message", "no active completion for this id"},
+                });
+                return res;
+            }
+        }
+        auto res = target_replica >= 0 ? create_response_for(target_replica) : create_response();
         auto & rd = res->rd;
         {
             server_task task(SERVER_TASK_TYPE_CONTROL);
@@ -14367,7 +14689,15 @@ void server_routes::init_routes() {
         // live transcription: Voxtral Realtime (no chat), or an "asr" model in a session opened with ?intent=transcription
         const bool live_asr = !ctx_server.asr_prompt.empty() && req.get_param("intent") == "transcription";
         if (ctx_server.mtmd_cap.audio_stream && ctx_server.mtmd_cap.chat && !live_asr) {
-            server_realtime_conversation({queue_tasks, queue_results, *meta, params, ctx_server.mctx, ctx_server.mtmd_cap, ctx_server.vocab}, conn);
+            if (replica_router != nullptr) {
+                int rep_id = 0;
+                auto lease = replica_router->acquire_least_loaded(rep_id);
+                auto & rep_pub = replica_router->replica(rep_id);
+                auto & rep_ctx = *rep_pub.impl;
+                server_realtime_conversation({rep_ctx.queue_tasks, rep_ctx.queue_results, *meta, rep_pub.get_params(), rep_ctx.mctx, rep_ctx.mtmd_cap, rep_ctx.vocab}, conn);
+            } else {
+                server_realtime_conversation({queue_tasks, queue_results, *meta, params, ctx_server.mctx, ctx_server.mtmd_cap, ctx_server.vocab}, conn);
+            }
             return;
         }
 
@@ -14391,7 +14721,8 @@ void server_routes::init_routes() {
             }}}},
         };
 
-        auto res = create_response();
+        int rt_rep_id = -1;
+        auto res = create_response_least_loaded(rt_rep_id);
         auto & rd = res->rd;
         {
             server_task task(SERVER_TASK_TYPE_TRANSCRIBE_RT);
@@ -14434,7 +14765,7 @@ void server_routes::init_routes() {
         };
 
         auto post_control = [&](server_control_action action, std::vector<float> && audio) {
-            server_response_reader ctl(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+            server_response_reader ctl(rd.queue_tasks, rd.queue_results, HTTP_POLLING_SECONDS);
             server_task task(SERVER_TASK_TYPE_CONTROL);
             task.id                     = ctl.get_new_id();
             task.params.control_action  = action;
@@ -14717,8 +15048,10 @@ void server_routes::init_routes() {
     };
 
     this->post_systemone = [this](const server_http_req & req) {
-        auto res = create_response();
-        const auto & decision = ctx_server.decision;
+        int rep_id = -1;
+        auto res = create_response_least_loaded(rep_id);
+        auto & target_ctx = rep_id >= 0 ? *replica_router->replica(rep_id).impl : ctx_server;
+        const auto & decision = target_ctx.decision;
         if (decision.type == COMMON_DECISION_TYPE_NONE) {
             res->error(format_error_response("This model is not a decision model", ERROR_TYPE_NOT_SUPPORTED));
             return res;
@@ -14741,25 +15074,27 @@ void server_routes::init_routes() {
             if (decision.is_joint()) {
                 server_task task = server_task(SERVER_TASK_TYPE_DECISION);
                 task.id = rd.get_new_id();
-                decision.fill_task_joint(state, questions, files, ctx_server.mctx, ctx_server.init_opt, task);
+                decision.fill_task_joint(state, questions, files, target_ctx.mctx, target_ctx.init_opt, task);
                 tasks.push_back(std::move(task));
             } else {
                 for (const auto & question : questions) {
                     for (size_t variant = 0; variant < decision.n_variants(question); variant++) {
                         server_task task = server_task(SERVER_TASK_TYPE_DECISION);
                         task.id = rd.get_new_id();
-                        decision.fill_task(state, questions, question, variant, files, ctx_server.mctx, ctx_server.init_opt, task);
+                        decision.fill_task(state, questions, question, variant, files, target_ctx.mctx, target_ctx.init_opt, task);
                         tasks.push_back(std::move(task));
                     }
                 }
             }
             if (decision.can_share_prompt()) {
-                tasks = server_decision_group_tasks(std::move(tasks), params.n_parallel);
+                const int np_dec = rep_id >= 0 ? replica_router->replica(rep_id).get_params().n_parallel : params.n_parallel;
+                tasks = server_decision_group_tasks(std::move(tasks), np_dec);
             }
             rd.post_tasks(std::move(tasks));
         }
 
         auto all_results = rd.wait_for_all(req.should_stop);
+        res->release_replica();
 
         if (all_results.is_terminated) {
             return res; // connection is closed
@@ -14838,11 +15173,26 @@ void server_routes::init_routes() {
             return res;
         }
 
+        const auto lora_req = parse_lora_request(body);
+        if (replica_router != nullptr) {
+            json err_json;
+            json ok_json = replica_router->set_lora_all(lora_req, req.should_stop, err_json);
+            if (req.should_stop()) {
+                return res;
+            }
+            if (!err_json.is_null()) {
+                res->error(err_json);
+                return res;
+            }
+            res->ok(ok_json);
+            return res;
+        }
+
         auto & rd = res->rd;
         {
             server_task task(SERVER_TASK_TYPE_SET_LORA);
             task.id = rd.get_new_id();
-            task.set_lora = parse_lora_request(body);
+            task.set_lora = lora_req;
             rd.post_task(std::move(task));
         }
 
@@ -14865,8 +15215,8 @@ void server_routes::init_routes() {
     };
 }
 
-std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const server_http_req & req, int id_slot) {
-    auto res = create_response();
+std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const server_http_req & req, int id_slot, int replica_id) {
+    auto res = replica_id >= 0 ? create_response_for(replica_id) : create_response();
     const json request_data = json::parse(req.body);
     std::string filename = request_data.at("filename");
     if (!fs_validate_filename(filename)) {
@@ -14901,8 +15251,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const ser
     return res;
 }
 
-std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const server_http_req & req, int id_slot) {
-    auto res = create_response();
+std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const server_http_req & req, int id_slot, int replica_id) {
+    auto res = replica_id >= 0 ? create_response_for(replica_id) : create_response();
     const json request_data = json::parse(req.body);
     std::string filename = request_data.at("filename");
     if (!fs_validate_filename(filename)) {
@@ -14938,8 +15288,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const 
     return res;
 }
 
-std::unique_ptr<server_res_generator> server_routes::handle_slots_erase(const server_http_req & req, int id_slot) {
-    auto res = create_response();
+std::unique_ptr<server_res_generator> server_routes::handle_slots_erase(const server_http_req & req, int id_slot, int replica_id) {
+    auto res = replica_id >= 0 ? create_response_for(replica_id) : create_response();
     auto & rd = res->rd;
     {
         server_task task(SERVER_TASK_TYPE_SLOT_ERASE);
@@ -14966,7 +15316,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_erase(const se
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(const server_http_req & req, task_response_type res_type) {
-    auto res = create_response();
+    int rep_id = -1;
+    auto res = create_response_least_loaded(rep_id);
+    auto & target_ctx = rep_id >= 0 ? *replica_router->replica(rep_id).impl : ctx_server;
     if (!params.embedding) {
         res->error(format_error_response("This server does not support embeddings. Start it with `--embeddings`", ERROR_TYPE_NOT_SUPPORTED));
         return res;
@@ -15005,9 +15357,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
     // same shapes as tokenize_input_prompts(), plus OAI content: { "content": [ { "type": "text"|"image_url"|"input_audio"|"input_video", ... } ] }
     auto tokenize_entry = [&](const json & p) {
         if (p.is_object() && p.contains("content")) {
-            return tokenize_oai_content_array(ctx_server.vocab, ctx_server.mctx, meta->chat_params, p.at("content"), true, true, ctx_server.init_opt);
+            return tokenize_oai_content_array(target_ctx.vocab, target_ctx.mctx, meta->chat_params, p.at("content"), true, true, target_ctx.init_opt);
         }
-        return tokenize_input_subprompt(ctx_server.vocab, ctx_server.mctx, p, true, true, ctx_server.init_opt);
+        return tokenize_input_subprompt(target_ctx.vocab, target_ctx.mctx, p, true, true, target_ctx.init_opt);
     };
 
     // dispatch to the appropriate tokenizer based on the shape of the input
@@ -15062,6 +15414,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
 
     // wait for the results
     auto all_results = rd.wait_for_all(req.should_stop);
+    res->release_replica();
 
     // collect results
     if (all_results.is_terminated) {
@@ -15085,7 +15438,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const server_http_req & req) {
-    auto res = create_response();
+    int rep_id = -1;
+    auto res = create_response_least_loaded(rep_id);
+    auto & target_ctx = rep_id >= 0 ? *replica_router->replica(rep_id).impl : ctx_server;
     if (!params.embedding || params.pooling_type != LLAMA_POOLING_TYPE_RANK) {
         res->error(format_error_response("This server does not support reranking. Start it with `--reranking`", ERROR_TYPE_NOT_SUPPORTED));
         return res;
@@ -15194,7 +15549,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const se
         std::vector<server_task> tasks;
         tasks.reserve(documents.size());
         for (size_t i = 0; i < documents.size(); i++) {
-            auto tmp = format_prompt_rerank(ctx_server.model_tgt, ctx_server.vocab, ctx_server.mctx, query_str, documents[i], query_files, document_files[i], ctx_server.init_opt);
+            auto tmp = format_prompt_rerank(target_ctx.model_tgt, target_ctx.vocab, target_ctx.mctx, query_str, documents[i], query_files, document_files[i], target_ctx.init_opt);
             server_task task = server_task(SERVER_TASK_TYPE_RERANK);
             task.id     = rd.get_new_id();
             task.tokens = std::move(tmp);
@@ -15205,6 +15560,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const se
 
     // wait for the results
     auto all_results = rd.wait_for_all(req.should_stop);
+    res->release_replica();
 
     // collect results
     if (all_results.is_terminated) {
@@ -15233,15 +15589,17 @@ std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const se
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const server_http_req & req, json body) {
-    auto res = create_response();
+    int rep_id = -1;
+    auto res = create_response_least_loaded(rep_id);
+    auto & target_ctx = rep_id >= 0 ? *replica_router->replica(rep_id).impl : ctx_server;
     res->set_req(&req); // will also set spipe if needed
 
-    if (!ctx_server.has_cap_tts()) {
+    if (!target_ctx.has_cap_tts()) {
         res->error(format_error_response("this server does not support audio generation", ERROR_TYPE_NOT_SUPPORTED));
         return res;
     }
 
-    const auto info = mtmd_gen_audio_get_info(ctx_server.mctx);
+    const auto info = mtmd_gen_audio_get_info(target_ctx.mctx);
 
     std::string prompt = json_value(body, "input", json_value(body, "prompt", std::string()));
     if (prompt.empty()) {
@@ -15264,7 +15622,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
     // a model with predefined voices only speaks with one of them
     mtmd::bitmap_ptr voice_ref;
     if (!voice.empty() && info.n_voices > 0) {
-        voice_ref.reset(mtmd_gen_audio_get_voice(ctx_server.mctx, voice.c_str()));
+        voice_ref.reset(mtmd_gen_audio_get_voice(target_ctx.mctx, voice.c_str()));
         if (!voice_ref) {
             res->error(format_error_response("unknown voice \"" + voice + "\", see \"voices\" in GET /props", ERROR_TYPE_INVALID_REQUEST));
             return res;
@@ -15317,11 +15675,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
             res->error(format_error_response("\"voice\" and \"speaker_ref\" cannot be used together", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        if (!mtmd_support_audio(ctx_server.mctx)) {
+        if (!mtmd_support_audio(target_ctx.mctx)) {
             res->error(format_error_response("this model has no voice encoder, \"speaker_ref\" cannot be used", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        auto wrapper = mtmd_helper_bitmap_init_from_buf(ctx_server.mctx, speaker_ref_data, speaker_ref_len, false, ctx_server.init_opt);
+        auto wrapper = mtmd_helper_bitmap_init_from_buf(target_ctx.mctx, speaker_ref_data, speaker_ref_len, false, target_ctx.init_opt);
         if (!wrapper.bitmap) {
             res->error(format_error_response("failed to decode \"speaker_ref\"", ERROR_TYPE_INVALID_REQUEST));
             return res;
@@ -15331,9 +15689,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
         task.tts_inp.set_speaker_ref(std::move(voice_ref));
     } else if (info.n_voices > 0) {
         // without a voice prompt the model produces near silence: the first voice is the default
-        const char * first = mtmd_gen_audio_voice_name(ctx_server.mctx, 0);
+        const char * first = mtmd_gen_audio_voice_name(target_ctx.mctx, 0);
         SRV_WRN("no voice given, speaking with \"%s\"\n", first);
-        task.tts_inp.set_speaker_ref(mtmd::bitmap_ptr(mtmd_gen_audio_get_voice(ctx_server.mctx, first)));
+        task.tts_inp.set_speaker_ref(mtmd::bitmap_ptr(mtmd_gen_audio_get_voice(target_ctx.mctx, first)));
     } else {
         SRV_WRN("%s", "no speaker reference provided, the model may behave randomly\n");
     }

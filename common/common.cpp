@@ -1385,6 +1385,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 // fork (DFIT): LLAMA_MOE_CACHE_AUTO_RESERVE_MIB is written by common (1400 default, then the fit's drafter
 // measurement); a value the user set (anything common did not write) is kept
 static std::string g_moe_cache_auto_reserve_mib;
+static bool        g_slot_reserve_applied = false;
 
 static bool common_moe_cache_auto_reserve_is_default() {
     const char * v = getenv("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB");
@@ -1394,6 +1395,45 @@ static bool common_moe_cache_auto_reserve_is_default() {
 static void common_moe_cache_auto_reserve_set(const std::string & mib) {
     g_moe_cache_auto_reserve_mib = mib;
     common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB", mib);
+}
+
+static const char * const g_fit_env_names[] = {
+    "LLAMA_MOE_ARENA",
+    "LLAMA_MOEPLACE",
+    "LLAMA_ELASTIC_KV_MU_PCT",
+    "LLAMA_ELASTIC_KV_KEEP_MIB",
+    "LLAMA_MOE_CACHE_AUTO_RESERVE_MIB",
+    "LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB",
+    "LLAMA_LSA_RESIDENT_MARGIN_MIB",
+    "LLAMA_LSA_RESIDENT_MARGIN_FROM",
+    "GGML_CUDA_MOE_CACHE_RESERVE_MB",
+    "GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB",
+    "GGML_CUDA_AI23_VERIFY_COMPACT",
+    "LLAMA_RS_KEEP_BASE",
+    "GGML_CUDA_WSTABLE",
+    "GGML_MOE_CPU_SPLIT",
+};
+
+static std::recursive_mutex & common_fit_env_mutex();
+
+void common_fit_env_snapshot::save() {
+    std::lock_guard<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
+    entries.clear();
+    for (const char * name : g_fit_env_names) {
+        const char * val = std::getenv(name);
+        entries.push_back({ name, val != nullptr, val != nullptr ? std::string(val) : std::string() });
+    }
+    moe_cache_auto_reserve_g = g_moe_cache_auto_reserve_mib;
+    slot_reserve_applied     = g_slot_reserve_applied;
+}
+
+void common_fit_env_snapshot::restore() const {
+    std::lock_guard<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
+    for (const auto & e : entries) {
+        common_set_env(e.name, e.was_set ? e.value : std::string());
+    }
+    g_moe_cache_auto_reserve_mib = moe_cache_auto_reserve_g;
+    g_slot_reserve_applied       = slot_reserve_applied;
 }
 
 static size_t common_fit_tbo_count(const std::vector<llama_model_tensor_buft_override> & v) {
@@ -1540,6 +1580,8 @@ static std::recursive_mutex & common_fit_env_mutex() {
     static std::recursive_mutex mtx;
     return mtx;
 }
+
+// Forward declarations used by common_fit_env_snapshot above must appear after common_fit_env_mutex? No, keep mutex before or use function declaration.
 
 static const common_fit_extra_model * common_fit_build_draft_extra(
         const common_params &          params,
@@ -1767,6 +1809,89 @@ static bool common_fit_probe_auto_dflash2(
            probe_margins_verified &&
            no_spill &&
            ctx_unreduced;
+}
+
+bool common_fit_probe_single_gpu_replica(const common_params & params_in) {
+    if (params_in.model.path.empty() || !common_fit_probe_has_gpu(params_in) ||
+            params_in.no_kv_offload || params_in.n_gpu_layers == 0) {
+        return false;
+    }
+
+    std::lock_guard<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
+    common_fit_env_snapshot env_snap;
+    env_snap.save();
+    struct env_restore_guard {
+        const common_fit_env_snapshot & snap;
+        ~env_restore_guard() { snap.restore(); }
+    } env_guard { env_snap };
+
+    common_params p_probe = params_in;
+    p_probe.fit_params     = true;
+    p_probe.n_cpu_moe_auto = false;
+    if (p_probe.tensor_buft_overrides.size() < llama_max_tensor_buft_overrides()) {
+        p_probe.tensor_buft_overrides.resize(llama_max_tensor_buft_overrides(), {nullptr, nullptr});
+    }
+    auto m_probe = common_model_params_to_llama(p_probe);
+    auto c_probe = common_context_params_to_llama(p_probe);
+    m_probe.tensor_split          = p_probe.tensor_split;
+    m_probe.tensor_buft_overrides = p_probe.tensor_buft_overrides.empty() ? nullptr : p_probe.tensor_buft_overrides.data();
+
+    const uint32_t requested_ctx = c_probe.n_ctx;
+    if (c_probe.n_ctx == 0) {
+        const uint32_t n_ctx_train = common_get_gguf_info(p_probe.model.path).n_ctx_train;
+        if (n_ctx_train == 0) {
+            return false;
+        }
+        p_probe.n_ctx = n_ctx_train;
+        c_probe.n_ctx = n_ctx_train;
+    }
+    const uint32_t probe_min_ctx = requested_ctx > 0
+        ? requested_ctx
+        : std::min<uint32_t>(c_probe.n_ctx, std::max<uint32_t>((uint32_t) std::max<int32_t>(1, p_probe.fit_params_min_ctx), 32768u));
+
+    size_t vram_floor = 0;
+    auto fit_targets = common_fit_detect_targets(p_probe, c_probe.n_seq_max, &vram_floor);
+    if (!common_fit_apply_mmproj_reserve(p_probe, fit_targets, vram_floor)) {
+        return false;
+    }
+
+    common_fit_draft_extra_state draft_state;
+    const auto * draft_extra = common_fit_build_draft_extra(p_probe, /*force_single_parallel_dft=*/false, draft_state);
+
+    common_set_env("LLAMA_MOE_ARENA", "off");
+    p_probe.moe_cache.mode          = COMMON_MOE_CACHE_MODE_OFF;
+    p_probe.moe_cache.mode_explicit = true;
+    c_probe.moe_cache_mode          = LLAMA_MOE_CACHE_MODE_OFF;
+    c_probe.moe_cache_size          = SIZE_MAX;
+
+    bool probe_margins_verified = false;
+    common_fit_moe_placement moe_probe;
+    common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_FAILURE;
+    try {
+        status = common_fit_params(
+            p_probe.model.get_paths(), &m_probe, &c_probe,
+            p_probe.tensor_split, p_probe.tensor_buft_overrides.data(),
+            &p_probe.moe_cache, fit_targets.data(), probe_min_ctx,
+            draft_extra, GGML_LOG_LEVEL_ERROR,
+            &probe_margins_verified, p_probe.card_preset_ctx_default ? c_probe.n_ctx : 0, p_probe.card_preset_fit_target,
+            nullptr, nullptr,
+            false, COMMON_FIT_MOE_EXPLICIT, &moe_probe, p_probe.kv_gpu_tokens_explicit);
+    } catch (const std::exception &) {
+        return false;
+    }
+
+    const bool arena_kept_off = common_get_env("LLAMA_MOE_ARENA") == "off";
+    const bool no_spill =
+        arena_kept_off &&
+        m_probe.n_gpu_layers == params_in.n_gpu_layers &&
+        moe_probe.n_cpu_moe == 0 &&
+        !p_probe.moe_cache.fit_selected &&
+        common_fit_tbo_count(p_probe.tensor_buft_overrides) == common_fit_tbo_count(params_in.tensor_buft_overrides);
+
+    return status == COMMON_PARAMS_FIT_STATUS_SUCCESS &&
+           probe_margins_verified &&
+           no_spill &&
+           c_probe.n_ctx >= probe_min_ctx;
 }
 
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams, bool * verify_compact_fit_safe,
@@ -2612,9 +2737,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     // peaked at 23,682 MiB whole-card, 130 MiB over the 23,552 cap, while one
     // user peaks at 23,397. So the reserve grows by LLAMA_MOE_CACHE_SLOT_RESERVE_MB
     // (default 256, 0 = off) for each slot past the first. One slot: unchanged.
-    static bool slot_reserve_applied = false;
-    if (moe_arena_model && params.n_parallel > 1 && !slot_reserve_applied) {
-        slot_reserve_applied = true;
+    if (moe_arena_model && params.n_parallel > 1 && !g_slot_reserve_applied) {
+        g_slot_reserve_applied = true;
         long long slot_mb = 256;
         if (const char * text = std::getenv("LLAMA_MOE_CACHE_SLOT_RESERVE_MB")) {
             char * end = nullptr;
