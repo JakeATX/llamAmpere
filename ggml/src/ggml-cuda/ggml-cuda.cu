@@ -81,6 +81,7 @@
 #include "ggml-cuda/softcap.cuh"
 #include "ggml-cuda/softmax.cuh"
 #include "ggml-cuda/ssm-conv.cuh"
+#include "ggml-cuda/ssm-conv-zerocopy.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
 #include "ggml-cuda/sum.cuh"
 #include "ggml-cuda/sumrows.cuh"
@@ -9853,9 +9854,13 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
         !std::equal(ne_x.begin(), ne_x.end(), xnew->ne) || keep->nb[0] != sizeof(float)) {
         return refuse("shape");
     }
-    // Qwen supplies a dense transpose of [channels, tokens, sequences]. Other strided inputs fall back.
-    const bool x_transposed = xnew->nb[1] == sizeof(float) && xnew->nb[0] == ch * sizeof(float) &&
-                              xnew->nb[2] == n_t * ch * sizeof(float);
+    // Qwen supplies a dense transpose of [channels, tokens, sequences], or a channel-strided view of a merged
+    // projection (e.g. Qwen4 wqkv_z where nb[1]==4 and nb[0]>=ch*4). All conv-ring kernels use x_nb0/x_nb1/x_nb2.
+    const bool x_transposed = xnew->nb[1] == sizeof(float) && (
+        (xnew->nb[0] == ch * sizeof(float) && xnew->nb[2] == n_t * ch * sizeof(float)) ||
+        (ggml_cuda_ssm_conv_zerocopy_enabled() &&
+         xnew->nb[0] >= (size_t) ch * sizeof(float) && (xnew->nb[0] % sizeof(float)) == 0 &&
+         (n_s == 1 || (xnew->nb[0] <= xnew->nb[2] / (size_t) n_t && (xnew->nb[2] % sizeof(float)) == 0))));
     // [CONVRING4U] the strided past (see ggml_cuda_conv_ring_mu_enabled)
     const bool keep_strided = ggml_cuda_conv_ring_mu_enabled() && n_s > 1 && keep->nb[0] == sizeof(float) &&
                               keep->nb[1] % sizeof(float) == 0 &&
@@ -10171,8 +10176,9 @@ static bool ggml_cuda_gdn_conv_norm_match(const ggml_cgraph * graph, int i, floa
         return false;
     }
     const int64_t ch = conv->ne[0], nt = conv->ne[1], ns = conv->ne[2];
+    const bool allow_prefill = any_width || ggml_cuda_ssm_conv_zerocopy_enabled();
     if (ggml_get_op_params_i32(conv, 0) != 0 ||
-        ch < 384 || ch % 128 || nt < 1 || (!any_width && nt > GGML_CUDA_CONV_RING_MAX_T) || ns < 1 ||
+        ch < 384 || ch % 128 || nt < 1 || (!allow_prefill && nt > GGML_CUDA_CONV_RING_MAX_T) || ns < 1 ||
         ch > INT_MAX/(4*nt) || ns > INT_MAX/(4*nt*ch) || conv->ne[3] != 1 ||
         conv->src[1]->ne[0] != 4 || conv->src[1]->nb[1] != 4*sizeof(float) ||
         !ggml_is_contiguous(conv->src[1]) || mixed->src[0] != conv ||
@@ -10262,6 +10268,54 @@ static bool ggml_cuda_try_gdn_conv_norm(ggml_backend_cuda_context & ctx, ggml_cg
         !ggml_cuda_conv_ring_match_at(graph, i, m) || m.last_idx != i + 1 ||
         !ggml_cuda_conv_ring_check(graph, i, m) || !ggml_cuda_gdn_conv_norm_ranges(graph, i, m)) {
         return false;
+    }
+    if (graph->nodes[i]->ne[1] > GGML_CUDA_CONV_RING_MAX_T) {
+        if (!ggml_cuda_ssm_conv_zerocopy_enabled()) {
+            return false;
+        }
+        const ggml_tensor * mixed  = graph->nodes[i + 1];
+        const ggml_tensor * q_view = graph->nodes[i + 2];
+        const ggml_tensor * k_view = graph->nodes[i + 5];
+        const int64_t ch    = graph->nodes[i]->ne[0];
+        const int64_t nt    = graph->nodes[i]->ne[1];
+        const int64_t ns    = graph->nodes[i]->ne[2];
+        const int64_t heads = q_view->ne[1];
+        const size_t  qk_bytes = (size_t) (2 * 128 * heads) * sizeof(float);
+        bool write_qk_mixed = true;
+        if ((mixed->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+            const int32_t want = ggml_cuda_gdn_state_read_uses(graph, mixed);
+            int32_t seen = 0;
+            bool ok = want >= 2;
+            for (int j = i + 2; j < graph->n_nodes && ok; ++j) {
+                const ggml_tensor * t = graph->nodes[j];
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (t->src[s] == mixed) {
+                        seen++;
+                        if (t == q_view || t == k_view) {
+                            continue;
+                        }
+                        if (t->op != GGML_OP_VIEW || t->view_src != mixed ||
+                            t->type != GGML_TYPE_F32 || t->view_offs < qk_bytes ||
+                            t->ne[0] != 128 || t->ne[1] < 1 || t->ne[1] > ch / 128 || t->ne[2] != nt || t->ne[3] != ns ||
+                            t->nb[0] != sizeof(float) || t->nb[1] != 128 * sizeof(float) ||
+                            t->nb[2] != (size_t) ch * sizeof(float) ||
+                            t->nb[3] != (size_t) ch * (size_t) nt * sizeof(float) ||
+                            t->view_offs + (size_t) t->ne[1] * 128 * sizeof(float) > (size_t) ch * sizeof(float)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (ok && seen == want) {
+                write_qk_mixed = false;
+            }
+        }
+        if (!ggml_cuda_op_ssm_conv_norm_prefill(ctx, graph->nodes[i], graph->nodes[i + 1],
+                                                graph->nodes[i + 4], graph->nodes[i + 7], eps, write_qk_mixed)) {
+            return false;
+        }
+        return true;
     }
     for (int k = 0; k < m.n_win; ++k) {
         if (m.win[k].is_span) {
