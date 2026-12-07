@@ -205,6 +205,17 @@ static __device__ __forceinline__ int64_t sc_off(int kc) {
     else { return (int64_t) kc*u_bytes<LAY>(); }
 }
 
+static __device__ __forceinline__ uint32_t dp4a_u32(uint32_t a, uint32_t b, uint32_t c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    return c + (a & 0xffu) * (b & 0xffu)
+             + ((a >> 8) & 0xffu) * ((b >> 8) & 0xffu)
+             + ((a >> 16) & 0xffu) * ((b >> 16) & 0xffu)
+             + ((a >> 24) & 0xffu) * ((b >> 24) & 0xffu);
+#endif
+}
+
 // four s8 levels from the states at shifts 12, 8, 4, 0 of f (byte 0 = shift 12)
 template <uint32_t MULT>
 static __device__ __forceinline__ uint32_t levels4(const uint32_t f) {
@@ -216,10 +227,10 @@ static __device__ __forceinline__ uint32_t levels4(const uint32_t f) {
     // all three operands are uint32_t on purpose: the unsigned __dp4a overload (u8 x u8 bytes, mod 2^32 sum) is what
     // makes byte 1 of r = ((bytesum + 2) >> 2) - 128 (byte 0 of C is 0, so nothing borrows into byte 1)
     constexpr uint32_t C = 128u - 32768u;
-    const uint32_t r0 = __dp4a(s0*MULT, 0x40404040u, C);
-    const uint32_t r1 = __dp4a(s1*MULT, 0x40404040u, C);
-    const uint32_t r2 = __dp4a(s2*MULT, 0x40404040u, C);
-    const uint32_t r3 = __dp4a(s3*MULT, 0x40404040u, C);
+    const uint32_t r0 = dp4a_u32(s0*MULT, 0x40404040u, C);
+    const uint32_t r1 = dp4a_u32(s1*MULT, 0x40404040u, C);
+    const uint32_t r2 = dp4a_u32(s2*MULT, 0x40404040u, C);
+    const uint32_t r3 = dp4a_u32(s3*MULT, 0x40404040u, C);
     const uint32_t lo = __byte_perm(r0, r1, 0x0051);
     const uint32_t hi = __byte_perm(r2, r3, 0x0051);
     return __byte_perm(lo, hi, 0x5410);
@@ -246,10 +257,10 @@ static __device__ __forceinline__ uint32_t levels4_k5(const uint32_t f) {
     const uint32_t s2 = (f >>  5) & 0xFFFFu;
     const uint32_t s3 =  f        & 0xFFFFu;
     constexpr uint32_t C = 128u - 32768u;
-    const uint32_t r0 = __dp4a(s0*MULT, 0x40404040u, C);
-    const uint32_t r1 = __dp4a(s1*MULT, 0x40404040u, C);
-    const uint32_t r2 = __dp4a(s2*MULT, 0x40404040u, C);
-    const uint32_t r3 = __dp4a(s3*MULT, 0x40404040u, C);
+    const uint32_t r0 = dp4a_u32(s0*MULT, 0x40404040u, C);
+    const uint32_t r1 = dp4a_u32(s1*MULT, 0x40404040u, C);
+    const uint32_t r2 = dp4a_u32(s2*MULT, 0x40404040u, C);
+    const uint32_t r3 = dp4a_u32(s3*MULT, 0x40404040u, C);
     const uint32_t lo = __byte_perm(r0, r1, 0x0051);
     const uint32_t hi = __byte_perm(r2, r3, 0x0051);
     return __byte_perm(lo, hi, 0x5410);
@@ -295,10 +306,10 @@ static __device__ __forceinline__ uint32_t levels4_kr(const uint32_t f) {
     const uint32_t s2 = (f >>    KR ) & 0xFFFFu;
     const uint32_t s3 =  f            & 0xFFFFu;
     constexpr uint32_t C = 128u - 32768u;
-    const uint32_t r0 = __dp4a(s0*MULT, 0x40404040u, C);
-    const uint32_t r1 = __dp4a(s1*MULT, 0x40404040u, C);
-    const uint32_t r2 = __dp4a(s2*MULT, 0x40404040u, C);
-    const uint32_t r3 = __dp4a(s3*MULT, 0x40404040u, C);
+    const uint32_t r0 = dp4a_u32(s0*MULT, 0x40404040u, C);
+    const uint32_t r1 = dp4a_u32(s1*MULT, 0x40404040u, C);
+    const uint32_t r2 = dp4a_u32(s2*MULT, 0x40404040u, C);
+    const uint32_t r3 = dp4a_u32(s3*MULT, 0x40404040u, C);
     const uint32_t lo = __byte_perm(r0, r1, 0x0051);
     const uint32_t hi = __byte_perm(r2, r3, 0x0051);
     return __byte_perm(lo, hi, 0x5410);
@@ -1282,14 +1293,14 @@ static __device__ __forceinline__ void levels8_k2(const uint32_t f, uint32_t & l
     const uint32_t s2 = __byte_perm(v, 0u, 0x4421), s3 = __byte_perm(f, 0u, 0x4421);
     const uint32_t s4 = x & 0xFFFFu, s5 = w & 0xFFFFu, s6 = v & 0xFFFFu, s7 = f & 0xFFFFu;
     constexpr uint32_t C = 128u - 32768u;
-    const uint32_t r0 = __dp4a(s0*MULT, 0x40404040u, C);
-    const uint32_t r1 = __dp4a(s1*MULT, 0x40404040u, C);
-    const uint32_t r2 = __dp4a(s2*MULT, 0x40404040u, C);
-    const uint32_t r3 = __dp4a(s3*MULT, 0x40404040u, C);
-    const uint32_t r4 = __dp4a(s4*MULT, 0x40404040u, C);
-    const uint32_t r5 = __dp4a(s5*MULT, 0x40404040u, C);
-    const uint32_t r6 = __dp4a(s6*MULT, 0x40404040u, C);
-    const uint32_t r7 = __dp4a(s7*MULT, 0x40404040u, C);
+    const uint32_t r0 = dp4a_u32(s0*MULT, 0x40404040u, C);
+    const uint32_t r1 = dp4a_u32(s1*MULT, 0x40404040u, C);
+    const uint32_t r2 = dp4a_u32(s2*MULT, 0x40404040u, C);
+    const uint32_t r3 = dp4a_u32(s3*MULT, 0x40404040u, C);
+    const uint32_t r4 = dp4a_u32(s4*MULT, 0x40404040u, C);
+    const uint32_t r5 = dp4a_u32(s5*MULT, 0x40404040u, C);
+    const uint32_t r6 = dp4a_u32(s6*MULT, 0x40404040u, C);
+    const uint32_t r7 = dp4a_u32(s7*MULT, 0x40404040u, C);
     lo = __byte_perm(__byte_perm(r0, r1, 0x0051), __byte_perm(r2, r3, 0x0051), 0x5410);
     hi = __byte_perm(__byte_perm(r4, r5, 0x0051), __byte_perm(r6, r7, 0x0051), 0x5410);
 }
@@ -1570,8 +1581,8 @@ static __device__ __forceinline__ void mmvr_body(
                     const uint32_t f0 = __funnelshift_l(ta[wa.w1], ta[wa.w0], wa.sh);
                     const uint32_t f1 = __funnelshift_l(ta[wb.w1], ta[wb.w0], wb.sh);
                     const uint32_t b0 = xv[j], b1 = xv[4 + j];
-                    sa = __dp4a((int) b0, 0x01010101, sa);
-                    sa = __dp4a((int) b1, 0x01010101, sa);
+                    sa = ggml_cuda_dp4a((int) b0, 0x01010101, sa);
+                    sa = ggml_cuda_dp4a((int) b1, 0x01010101, sa);
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         const uint32_t rep = __byte_perm(i < 4 ? b0 : b1, 0u, (i & 3)*0x1111);

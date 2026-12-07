@@ -156,7 +156,14 @@ static __device__ __forceinline__ uint4 ldw16(const char * p) {
 }
 static __device__ __forceinline__ uint32_t comp(const uint4 & v, int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
 // 1MAD level as an s8 in byte 1 of the dp4a result: 64 (bytesum + 2) - 32768
-template <int KB> static __device__ __forceinline__ uint32_t lv1(uint32_t st) { return __dp4a(st * AIT_MUL_FOR_K(KB), 0x40404040u, 128u - 32768u); }
+template <int KB> static __device__ __forceinline__ uint32_t lv1(uint32_t st) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(st * AIT_MUL_FOR_K(KB), 0x40404040u, 128u - 32768u);
+#else
+    const uint32_t v = st * AIT_MUL_FOR_K(KB);
+    return (128u - 32768u) + (((v & 0xffu) + ((v >> 8) & 0xffu) + ((v >> 16) & 0xffu) + ((v >> 24) & 0xffu)) << 6);
+#endif
+}
 static __device__ __forceinline__ uint32_t pack4(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
     return __byte_perm(__byte_perm(r0, r1, 0x0051), __byte_perm(r2, r3, 0x0051), 0x5410);
 }

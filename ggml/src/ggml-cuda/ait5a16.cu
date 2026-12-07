@@ -222,7 +222,12 @@ static void launch_rotate_fp32(const float * x, float * x_rot, int K, int64_t N_
 // -------------------------------------------------------------------------------------------------
 
 static __device__ __forceinline__ float lv1_f32(const uint32_t s, const uint32_t c128, const uint32_t c4b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     const uint32_t r = __dp4a(s * MULT, 0x40404040u, c128);
+#else
+    const uint32_t v = s * MULT;
+    const uint32_t r = c128 + (((v & 0xffu) + ((v >> 8) & 0xffu) + ((v >> 16) & 0xffu) + ((v >> 24) & 0xffu)) << 6);
+#endif
     // Keeping c4b (0x4B000000u) in a loop-invariant register lets SM 8.6 PRMT encode 0x7541 as its immediate
     // selector (`PRMT Rd, Ra, 0x7541, Rc`), eliminating all UMOV/MOV UR5 rematerializations!
     return __fsub_rn(__uint_as_float(__byte_perm(r, c4b, 0x7541u)), 8388736.0f);

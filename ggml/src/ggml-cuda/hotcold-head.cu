@@ -321,7 +321,7 @@ static __device__ __forceinline__ void hc_dp4a_quad_step_1(
     const uint32_t p23    = (uint32_t) s_lut_u16[(bits26 >> 13) & 0x7FFu];
     const uint32_t p0123  = __byte_perm(p01, p23, 0x5410u);
     const uint32_t w0123  = hc_apply_sign_4x_s8(p0123, bits26);
-    acc_i = __dp4a((int) w0123, (int) xq[Q], acc_i);
+    acc_i = ggml_cuda_dp4a((int) w0123, (int) xq[Q], acc_i);
 }
 
 template <size_t... Qs>

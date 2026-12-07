@@ -183,7 +183,12 @@ k_exl3_gemv(const uint32_t * __restrict__ trellis, half2 * __restrict__ x, float
                 } else {
                     code = __funnelshift_l(lo, hi, sh) >> 16;
                 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
                 sum[e] = __dp4a(code * 0x83DCD12Du, 0x01010101u, 0x6400u);
+#else
+                const uint32_t v = code * 0x83DCD12Du;
+                sum[e] = 0x6400u + (v & 0xffu) + ((v >> 8) & 0xffu) + ((v >> 16) & 0xffu) + ((v >> 24) & 0xffu);
+#endif
             }
             wv[jp] = __hfma2(__halves2half2(__ushort_as_half((unsigned short) sum[0]),
                                             __ushort_as_half((unsigned short) sum[1])), cb_mul, cb_add);
@@ -604,7 +609,12 @@ k_exl3_gemv_dec(const uint32_t * __restrict__ trellis, const half2 * __restrict_
                 } else {
                     code = __funnelshift_l(lo, hi, sh) >> 16;
                 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
                 sum[e] = __dp4a(code * 0x83DCD12Du, 0x01010101u, 0x6400u);
+#else
+                const uint32_t v = code * 0x83DCD12Du;
+                sum[e] = 0x6400u + (v & 0xffu) + ((v >> 8) & 0xffu) + ((v >> 16) & 0xffu) + ((v >> 24) & 0xffu);
+#endif
             }
             wv[jp] = __hfma2(__halves2half2(__ushort_as_half((unsigned short) sum[0]),
                                             __ushort_as_half((unsigned short) sum[1])), cb_mul, cb_add);
