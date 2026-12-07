@@ -3210,14 +3210,9 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
 
 #ifdef _WIN32
-                // [WINRELEASE] a buffer that wraps the mapping keeps these file pages readable for the
-                // life of the model (lazy tensors, host-resident weights): record the range so the
-                // end-of-load release below never frees a view something can still read. On Windows a
-                // CUDA buffer never wraps the mapping, so every recorded range is a tensor that reads
-                // its file pages after load.
-                if (lazy.has(cur) || ggml_backend_buffer_is_host(cur->buffer)) {
-                    mmap_live_host[weight->idx].push_back({ weight->offs, weight->offs + n_size });
-                }
+                // [WINRELEASE] any tensor bound directly to buf_mmap reads through this mapping's view for the
+                // life of the model: record its range so the end-of-load release never unmaps a live view.
+                mmap_live_host[weight->idx].push_back({ weight->offs, weight->offs + n_size });
 #endif
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
@@ -3383,7 +3378,8 @@ bool llama_model_loader::load_all_data(
 
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
-        // unmap offloaded tensors and metadata
+#ifndef _WIN32
+        // unmap offloaded tensors and metadata (on Windows, [WINRELEASE] below handles guarded whole-view release)
         if (use_mmap) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
@@ -3394,6 +3390,7 @@ bool llama_model_loader::load_all_data(
                 }
             }
         }
+#endif
 
 #ifdef _WIN32
         // [WINRELEASE] on Windows a read-only FILE_MAP_READ view still charges every touched model byte to

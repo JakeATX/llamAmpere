@@ -18472,6 +18472,10 @@ void llama_context::sched_release() {
     // Nothing is lost: sched_reserve() runs at the top of both encode() and
     // decode(), so the next call rebuilds the graphs from the same worst-case
     // parameters. The caller only pays the reserve, not a reload.
+    if (!prompt_warm_join()) {
+        LLAMA_LOG_WARN("%s: prompt warm thread failed before releasing compute buffers\n", __func__);
+        return;
+    }
     synchronize();
     mtp_scratch_end();
     detach_compute_borrower();
@@ -18496,15 +18500,17 @@ void llama_context::sched_release() {
     for (auto & res : gf_res_prev) {
         res.reset();
     }
-    gf_res_reserve.reset();
+    if (gf_res_reserve) {
+        gf_res_reserve->reset();
+    }
     gf_res_prev_active = nullptr;
+    sched_need_reserve = true;
 
     if (!ggml_backend_sched_reset_compute(sched.get())) {
         LLAMA_LOG_WARN("%s: could not release the compute buffers\n", __func__);
         return;
     }
 
-    sched_need_reserve = true;
     LLAMA_LOG_INFO("%s: released the compute buffers\n", __func__);
 }
 

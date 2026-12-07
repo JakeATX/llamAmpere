@@ -963,7 +963,7 @@ struct llama_mmap::impl {
     }
 
     void unmap_fragment(size_t first, size_t last) {
-        if (released_flag) {
+        if (released_flag || first >= last) {
             return;
         }
         // subtract [first, last) from the live ranges; when nothing is left, release the whole view

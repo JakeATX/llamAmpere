@@ -2803,7 +2803,6 @@ struct server_slot {
 // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
 // returns 0 on success
 static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, mtmd_context * enc_ctx) {
-    const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
 
@@ -7908,6 +7907,13 @@ private:
             // [#240] the exact section rides on a hybrid drafter's recurrent state; a plain-KV drafter checkpoint
             // (LLAMA_CKPT_DFT_KV=1) keeps the whole cache as before
             cur.update_dft(ctx_dft, slot.id, ckpt_dft_flags(flags));
+        } else if (force_sj_exact && ctx_dft && params_base.speculative.draft.sj_kvarn) {
+            // [CKMSG] plain-KV SJ-KVaRN drafter (e.g. 1-layer MTP on 24dense): save only the tiny exact SJ-KVaRN
+            // open-row suffix when past the sink (n >= sealed_end), so off-grid exact message checkpoints restore cleanly.
+            const int32_t dft_sealed = llama_sj_kvarn_seq_sealed_end(ctx_dft, slot.id);
+            if (dft_sealed >= 0 && n_tokens_new >= (int64_t) dft_sealed) {
+                cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_SJ_EXACT);
+            }
         }
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
@@ -10246,12 +10252,17 @@ private:
                                     if (!do_reset) {
                                         try {
                                             // fork: invalid disk checkpoints must fall back without aborting the server.
+                                            const bool dft_sj_exact = ctx_dft && !it->data_dft.empty() &&
+                                                    llama_sj_kvarn_ckpt_sealed_end(it->data_dft.data(), it->data_dft.size(), nullptr) >= 0;
+                                            const llama_state_seq_flags dft_restore_flags =
+                                                    (ckpt_needs_dft() ? ckpt_dft_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) |
+                                                    (dft_sj_exact ? LLAMA_STATE_SEQ_FLAGS_SJ_EXACT : 0);
                                             if (it->n_tokens < 0 || it->n_tokens > slot.prompt.n_tokens() || it->pos_min < 0 || it->pos_max < it->pos_min ||
                                                     it->data_tgt.empty() ||
                                                     (ckpt_needs_dft() && it->data_dft.empty()) ||
                                                     llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_tgt.size() ||
                                                     (ctx_dft && !it->data_dft.empty() && llama_state_seq_set_data_ext(ctx_dft, it->data_dft.data(), it->data_dft.size(), slot.id,
-                                                            ckpt_needs_dft() ? ckpt_dft_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_dft.size()) ||
+                                                            dft_restore_flags) != it->data_dft.size()) ||
                                                     !common_speculative_restore_state(spec.get(), slot.id, it->data_spec)) {
                                                 throw std::runtime_error("Invalid context checkpoint");
                                             }
@@ -10690,13 +10701,13 @@ private:
                         if (!ckmsg_logged.exchange(true)) {
                             SRV_INF("[CKMSG] message-start checkpoints on (min %d, step %d, pin system end, exact SJ=%d)\n",
                                     (int) ckpt_msg_min(), (int) ckpt_msg_step(),
-                                    (int) (sj_align && (!params_base.speculative.draft.sj_kvarn || ckpt_needs_dft())));
+                                    (int) sj_align);
                         }
                     }
 
                     const int64_t ckpt_msg_min_gap  = ckpt_msg ? ckpt_msg_min()  : 0;
                     const int64_t ckpt_msg_step_gap = ckpt_msg ? ckpt_msg_step() : 0;
-                    const bool ckpt_msg_sj_exact    = ckpt_msg && sj_align && (!params_base.speculative.draft.sj_kvarn || ckpt_needs_dft());
+                    const bool ckpt_msg_sj_exact    = ckpt_msg && sj_align;
                     int64_t ckpt_msg_sys_pin        = -1;
                     int64_t ckpt_msg_last_user      = -1;
                     int64_t ckpt_msg_last_asst      = -1;
@@ -10994,6 +11005,15 @@ private:
                         }
                     }
 
+                    // If an earlier in-call spot was queued and a subsequent exact break shortened the batch below
+                    // ckpt_min_tail, drop those trailing spots so capture_select never logs spurious misses.
+                    while (!batch.ckpt_spots.empty() && ckpt_min_tail >= 0 &&
+                            slot.prompt.n_tokens() - batch.ckpt_spots.back() < ckpt_min_tail) {
+                        batch.ckpt_spots.pop_back();
+                        if (!batch.ckpt_branch.empty()) { batch.ckpt_branch.pop_back(); }
+                        if (!batch.ckpt_pinned.empty()) { batch.ckpt_pinned.pop_back(); }
+                        if (!batch.ckpt_reason.empty()) { batch.ckpt_reason.pop_back(); }
+                    }
                     if (!batch.ckpt_spots.empty()) {
                         batch.ckpt_slot = slot.id;
                         SLT_INF(slot, "in-call checkpoints at %zu spot(s), first n_tokens = %d, batch [%" PRId64 ", %d)\n",
@@ -11065,7 +11085,7 @@ private:
                             if (sj_align && !ckpt_force_sj_exact && !sj_exact_spot(n_tokens_start)) {
                                 ckpt_exact = false;
                             }
-                            if (do_checkpoint && !ckpt_force_sj_exact && !(sj_align && sj_exact_spot(n_tokens_start))) {
+                            if (do_checkpoint) {
                                 for (auto & cp : slot.prompt.checkpoints) {
                                     if (cp.n_tokens == n_tokens_start && !cp.empty()) {
                                         if (ckpt_msg_pinned && !cp.pinned) {
@@ -11073,18 +11093,6 @@ private:
                                             cp.pinned = true;
                                             SLT_DBG(slot, "[CKMSG] pinned existing checkpoint at n_tokens = %" PRId64 " (reason = %s)\n",
                                                     cp.n_tokens, ckpt_msg_reason);
-                                        }
-                                        if (ckpt_msg_branch) { cp.branch = true; }
-                                        do_checkpoint = false;
-                                        break;
-                                    }
-                                }
-                            } else if (do_checkpoint && ckpt_msg_has_existing(n_tokens_start)) {
-                                for (auto & cp : slot.prompt.checkpoints) {
-                                    if (cp.n_tokens == n_tokens_start && !cp.empty()) {
-                                        if (ckpt_msg_pinned && !cp.pinned) {
-                                            for (auto & o : slot.prompt.checkpoints) { o.pinned = false; }
-                                            cp.pinned = true;
                                         }
                                         if (ckpt_msg_branch) { cp.branch = true; }
                                         do_checkpoint = false;
@@ -11625,20 +11633,31 @@ private:
                                     continue;
                                 }
                                 try {
-                                    if (llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_tgt.size() ||
-                                            (ctx_dft && !it->data_dft.empty() && llama_state_seq_set_data_ext(ctx_dft, it->data_dft.data(), it->data_dft.size(), slot.id,
-                                                    ckpt_needs_dft() ? ckpt_dft_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_dft.size()) ||
+                                    if (llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_tgt.size()) {
+                                        break; // ctx_tgt may have been partially mutated; fall back to prompt_clear()
+                                    }
+                                    const bool dft_sj_exact = ctx_dft && !it->data_dft.empty() &&
+                                            llama_sj_kvarn_ckpt_sealed_end(it->data_dft.data(), it->data_dft.size(), nullptr) >= 0;
+                                    const llama_state_seq_flags dft_restore_flags =
+                                            (ckpt_needs_dft() ? ckpt_dft_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) |
+                                            (dft_sj_exact ? LLAMA_STATE_SEQ_FLAGS_SJ_EXACT : 0);
+                                    if ((ctx_dft && !it->data_dft.empty() && llama_state_seq_set_data_ext(ctx_dft, it->data_dft.data(), it->data_dft.size(), slot.id,
+                                                    dft_restore_flags) != it->data_dft.size()) ||
                                             !common_speculative_restore_state(spec.get(), slot.id, it->data_spec)) {
-                                        continue;
+                                        break;
                                     }
                                     if (sj_kvarn_rm_floor(slot.id, p_restore) != p_restore) {
-                                        continue;
+                                        break;
                                     }
                                     llama_sj_kvarn_prefill_cut(ctx_tgt, slot.id, p_restore);
                                     if (ctx_dft) {
                                         llama_sj_kvarn_prefill_cut(ctx_dft, slot.id, p_restore);
                                     }
-                                    slot.mem.seq_rm(slot.id, p_restore, -1);
+                                    // Call llama_memory_seq_rm directly instead of slot.mem.seq_rm (which GGML_ABORTs on false)
+                                    if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, p_restore, -1) ||
+                                            (ctx_dft && !llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, p_restore, -1))) {
+                                        break;
+                                    }
                                     slot.prompt.tokens.keep_first(n_restore);
                                     for (auto cit = slot.prompt.checkpoints.begin(); cit != slot.prompt.checkpoints.end(); ) {
                                         if (cit->pos_max > p_restore || cit->n_tokens > (int64_t) n_restore) {
@@ -11648,6 +11667,8 @@ private:
                                             ++cit;
                                         }
                                     }
+                                    slot.sj_kvarn_keep_from = -1;
+                                    slot.sj_kvarn_accepted_end = -1;
                                     recovered = true;
                                     slot.bump_prompt_state();
                                     SLT_INF(slot, "prompt read stopped between ubatches: recovered to checkpoint at n_tokens = %zu (%zu checkpoint(s) kept)\n",
