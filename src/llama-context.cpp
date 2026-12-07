@@ -10934,8 +10934,11 @@ int llama_context::ink_b1_prepare(llama_memory_context_i * mctx, const llama_bat
     if (cparams.embeddings || cparams.embeddings_nextn || cparams.embeddings_nextn_dev || cparams.embeddings_layer_inp_dev ||
             layer_inp || layer_inp_dev || cparams.pipeline_parallel || !cparams.causal_attn || mtp_hidden.enabled ||
             mtp_hidden_source || mtp_feedback.active || mtp_pipe.active || d1 || ple_pf || ubatch_rows_cb ||
-            mctx->has_kv_stream_targets() || (loras && !loras->empty())) {
-        return normal("a feature that reads every layer of a ubatch (embeddings, drafter features, MTP, LoRA)");
+            mctx->has_kv_stream_targets()) {
+        return normal("a feature that reads every layer of a ubatch (embeddings, drafter features, MTP)");
+    }
+    if (loras && ink_stream->has_lora(*loras)) {
+        return normal("a LoRA adapter targets streamed routed experts");
     }
     llama_seq_id seq = -1;
     for (const auto & tok : batch_inp.tokens) {

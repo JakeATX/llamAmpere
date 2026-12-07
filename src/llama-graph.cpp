@@ -4381,15 +4381,27 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache, and part of the misses computed from the host experts
-    // the CPU part does not support weights before the FFN, LoRAs or rotated experts
+    // the CPU part does not support weights before the FFN, LoRAs on this layer's routed experts, or rotated experts
     const std::array<ggml_tensor *, 4> exps = { up_exps, gate_exps, down_exps, gate_up_exps };
-    const bool can_cpu_share = !weight_before_ffn && loras->empty() &&
+    const bool has_exp_lora = loras != nullptr && !loras->empty() &&
+        std::any_of(exps.begin(), exps.end(), [&](const ggml_tensor * w) {
+            if (w == nullptr) {
+                return false;
+            }
+            for (const auto & lora : *loras) {
+                if (lora.first != nullptr && lora.first->has_weight(w)) {
+                    return true;
+                }
+            }
+            return false;
+        });
+    const bool can_cpu_share = !weight_before_ffn && !has_exp_lora &&
         std::none_of(exps.begin(), exps.end(), [&](ggml_tensor * w) { return w != nullptr && hdmd != nullptr && hdmd->rot.count(w) > 0; }) &&
         // fork: the hot/cold bank split, the onechain bank fill and the fork Hadamard table keep the cached path only
         (!hadamard_rotations || hadamard_rotations->empty()) && moe_onechain_bank == nullptr && moe_route_skip == nullptr;
     // fork (INKSTREAM): a streamed prompt reads every expert of this visit from its VRAM slot
-    // (not with LoRAs or the paths that keep the cached graph only: the onechain bank fill and the route skip)
-    bool stream_ok = moe_stream && moe_stream->get_map(il) && loras->empty() && moe_onechain_bank == nullptr && moe_route_skip == nullptr;
+    // (not when a LoRA targets this layer's routed experts, or on the paths that keep the cached graph only: the onechain bank fill and the route skip)
+    bool stream_ok = moe_stream && moe_stream->get_map(il) && !has_exp_lora && moe_onechain_bank == nullptr && moe_route_skip == nullptr;
     for (ggml_tensor * w : exps) {
         stream_ok = stream_ok && (w == nullptr || moe_stream->get_experts(w, il) != nullptr);
     }

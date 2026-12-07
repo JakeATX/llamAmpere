@@ -5,6 +5,7 @@
 #include "llama-model.h"
 
 #include <map>
+#include <unordered_set>
 #include <cassert>
 #include <cerrno>
 #include <cstring>
@@ -148,7 +149,15 @@ llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
     return nullptr;
 }
 
-static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama_adapter_lora & adapter) {
+bool llama_adapter_lora::has_weight(const ggml_tensor * w) const {
+    if (w == nullptr) {
+        return false;
+    }
+
+    return ab_map.find(std::string(w->name)) != ab_map.end();
+}
+
+static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama_adapter_lora & adapter, const char * path_lora) {
     ggml_context * ctx_init;
     gguf_init_params meta_gguf_params = {
         /* .no_alloc = */ true,
@@ -428,6 +437,56 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
     model.loras.insert(&adapter);
 
     LLAMA_LOG_INFO("%s: loaded %zu tensors from lora file\n", __func__, adapter.ab_map.size()*2);
+
+    // warn once at load if this adapter targets host-resident routed experts on a GPU run
+    bool has_gpu = false;
+    for (const auto & d : model.devices) {
+        if (d.dev != nullptr && ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            has_gpu = true;
+            break;
+        }
+    }
+    if (has_gpu) {
+        std::unordered_set<const ggml_tensor *> seen_exps;
+        size_t n_host_exps = 0;
+        for (const auto & layer : model.layers) {
+            for (const ggml_tensor * w : { layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps, layer.ffn_gate_up_exps }) {
+                if (w == nullptr || !seen_exps.insert(w).second) {
+                    continue;
+                }
+                if (w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer) && adapter.has_weight(w)) {
+                    n_host_exps++;
+                }
+            }
+        }
+        if (n_host_exps > 0) {
+            const char * adapter_name = (path_lora && *path_lora) ? path_lora : "<adapter>";
+            LLAMA_LOG_WARN("%s: LoRA adapter '%s' targets %zu host-resident routed expert tensor(s); "
+                    "prompt processing will be slow on this preset because those layers cannot use the GPU expert streamer. "
+                    "Merge the adapter into the model file with llama-export-lora for fast prompt processing.\n",
+                    __func__, adapter_name, n_host_exps);
+        }
+    }
+}
+
+static llama_adapter_lora * llama_adapter_lora_init_from_file_ptr_impl(llama_model * model, FILE * file, const char * path_lora) {
+    if (!file) {
+        LLAMA_LOG_ERROR("%s: file is NULL\n", __func__);
+        return nullptr;
+    }
+
+    llama_adapter_lora * adapter = new llama_adapter_lora(model);
+
+    try {
+        llama_adapter_lora_init_impl(*model, file, *adapter, path_lora);
+        return adapter;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: failed to apply lora adapter: %s\n", __func__, err.what());
+
+        delete adapter;
+    }
+
+    return nullptr;
 }
 
 llama_adapter_lora * llama_adapter_lora_init(llama_model * model, const char * path_lora) {
@@ -439,30 +498,14 @@ llama_adapter_lora * llama_adapter_lora_init(llama_model * model, const char * p
         return nullptr;
     }
 
-    llama_adapter_lora * adapter = llama_adapter_lora_init_from_file_ptr(model, file);
+    llama_adapter_lora * adapter = llama_adapter_lora_init_from_file_ptr_impl(model, file, path_lora);
     fclose(file);
 
     return adapter;
 }
 
 llama_adapter_lora * llama_adapter_lora_init_from_file_ptr(llama_model * model, FILE * file) {
-    if (!file) {
-        LLAMA_LOG_ERROR("%s: file is NULL\n", __func__);
-        return nullptr;
-    }
-
-    llama_adapter_lora * adapter = new llama_adapter_lora(model);
-
-    try {
-        llama_adapter_lora_init_impl(*model, file, *adapter);
-        return adapter;
-    } catch (const std::exception & err) {
-        LLAMA_LOG_ERROR("%s: failed to apply lora adapter: %s\n", __func__, err.what());
-
-        delete adapter;
-    }
-
-    return nullptr;
+    return llama_adapter_lora_init_from_file_ptr_impl(model, file, nullptr);
 }
 
 int32_t llama_adapter_meta_val_str(const llama_adapter_lora * adapter, const char * key, char * buf, size_t buf_size) {

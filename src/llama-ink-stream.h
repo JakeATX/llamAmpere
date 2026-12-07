@@ -16,6 +16,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "llama-adapter.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -68,6 +69,8 @@ public:
     ggml_tensor * get_map(int il) const;
     // the device view of host expert tensor w in the slot of visit il, nullptr if w is not one of its experts
     ggml_tensor * get_experts(const ggml_tensor * w, int il) const;
+    // true if any active LoRA adapter targets one of this streamer's host expert tensors
+    bool has_lora(const llama_adapter_loras & loras) const;
     int           n_visits() const { return (int) visits.size(); }
 
     // ggml_backend_sched copy callback: true if src is one of the maps (then dst holds the map on return)
