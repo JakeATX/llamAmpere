@@ -381,6 +381,63 @@ LLAMA_API bool llama_sampler_chain_is_backend(const struct llama_sampler * sampl
 // supports_rows, and (for a chain) every sampler was offloaded by backend_init: safe for multi-row sampling
 LLAMA_API bool llama_sampler_backend_rows_ready(const struct llama_sampler * sampler);
 
+// [V082-TOOLSAMP] LLAMA_SAMPLER_TOOL_GPU=1 (default ON; =0 kill switch): keeps GPU top-K / greedy sampling
+// active for tool-calling / JSON grammars, reasoning budgets, and multi-row speculative penalties.
+LLAMA_API bool llama_sampler_tool_gpu_enabled(void);
+
+// Grammar inspection & packed 32-bit allowed-token bitmask builder (bit b of word w == 1 iff token 32*w+b is allowed).
+LLAMA_API bool llama_sampler_grammar_is_awaiting_trigger(const struct llama_sampler * smpl);
+LLAMA_API bool llama_sampler_grammar_fill_bitmask(const struct llama_sampler * smpl, uint32_t * bitmask, int32_t n_vocab);
+
+// Multi-row speculative penalties support: pass the upcoming linear verify draft tokens [d_0..d_{n_draft-1}]
+// to any penalties sampler inside a backend sampler chain, and export current penalties state for on-demand GPU fallback.
+LLAMA_API bool llama_sampler_chain_set_verify_draft(struct llama_sampler * chain, const llama_token * draft, size_t n_draft);
+LLAMA_API bool llama_sampler_penalties_export_state(
+        const struct llama_sampler * smpl,
+                           int32_t * n_vocab_out,
+                             float * repeat_out,
+                             float * freq_out,
+                             float * present_out,
+                           int32_t * ids_out,
+                           int32_t * counts_out,
+                           int32_t   cap,
+                           int32_t * n_active_out);
+
+// Mark/query a backend sampler chain as requiring full unpruned logits (e.g. grammar/rbudget fallback).
+LLAMA_API void llama_sampler_chain_set_needs_full_logits(struct llama_sampler * chain, bool needs_full);
+LLAMA_API bool llama_sampler_chain_needs_full_logits(const struct llama_sampler * chain);
+
+// Apply only samplers [start_idx .. chain_n) of a CPU sampler chain (used when GPU topk_backend already applied
+// leading logit-bias and/or penalties on the card).
+LLAMA_API void llama_sampler_chain_apply_from(struct llama_sampler * chain, int32_t start_idx, llama_token_data_array * cur_p);
+
+// On-demand single-row GPU grammar-bitmask + optional finite-bias + optional penalties + top-K (top_k > 0) or
+// greedy argmax (top_k == 0) directly on the last decoded GPU logits row (zero full-vocab D2H).
+LLAMA_API bool llama_context_sample_row_masked_gpu(
+        struct llama_context * ctx,
+                     int32_t   idx,
+              const uint32_t * bitmask,
+                     int32_t   n_words,
+        const llama_logit_bias * biases,
+                      size_t   n_biases,
+               const int32_t * pen_ids,
+               const int32_t * pen_counts,
+                     int32_t   n_pen,
+                       float   pen_repeat,
+                       float   pen_freq,
+                       float   pen_present,
+                     int32_t   top_k,
+                 llama_token * out_ids,
+                       float * out_logits,
+                     int32_t * out_count);
+
+// On-demand single-row raw logits D2H fallback for row idx (used only if GPU masked fallback is unavailable).
+LLAMA_API bool llama_context_get_logits_row_on_demand(
+        struct llama_context * ctx,
+                     int32_t   idx,
+                       float * dst,
+                     int32_t   n_vocab);
+
 // One-shot tag for the next llama_decode() on ctx. The call reads it on entry and
 // resets it to LLAMA_DECODE_PHASE_UNKNOWN when it returns, including on error.
 // UNKNOWN (0, same value as LLAMA_DECODE_PHASE_AUTOMATIC) means no tag. Encoder

@@ -109,6 +109,8 @@ struct llama_model_loader {
     // [HCCOMPACT] LLAMA_QWEN_HC_Q8=1 and t is a Flash-Next HC projection weight
     bool hc_q8_wanted(llm_tensor t) const;
     std::set<const ggml_tensor *> arena_tensors;
+    // fork (PINHOST): host expert tensors read into the model's one direct buffer, not into a mapping or a CPU buffer
+    std::set<const ggml_tensor *> ink_host_tensors;
     std::unique_ptr<llama_moe_arena> load_moe_arena(llama_progress_callback callback, void * user_data, bool fit_ram = false,
             bool fit_ram_full_arena = false);
 

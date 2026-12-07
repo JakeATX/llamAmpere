@@ -60,3 +60,6 @@ bool common_reasoning_budget_block_reopen(struct llama_sampler * smpl);
 // sequences, or no_reopen is set and every start sequence has length 1). Populates `bans` with
 // those single-token start IDs (empty if no start sequences).
 bool common_reasoning_budget_done_bans(const struct llama_sampler * smpl, std::vector<llama_token> & bans);
+
+// Returns the token being forced right now when state == REASONING_BUDGET_FORCING, else LLAMA_TOKEN_NULL.
+llama_token common_reasoning_budget_forced_token(const struct llama_sampler * smpl);

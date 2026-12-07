@@ -8374,6 +8374,57 @@ struct ggml_tensor * ggml_top_k_mask(
     return result;
 }
 
+struct ggml_tensor * ggml_sampler_grammar_bitmask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * logits,
+        struct ggml_tensor  * bitmask) {
+    GGML_ASSERT(logits->type == GGML_TYPE_F32);
+    GGML_ASSERT(logits->nb[0] == sizeof(float));
+    GGML_ASSERT(bitmask->type == GGML_TYPE_I32);
+    GGML_ASSERT(bitmask->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(bitmask->ne[0] >= (logits->ne[0] + 31) / 32);
+    GGML_ASSERT(bitmask->ne[1] % logits->ne[1] == 0 && bitmask->ne[2] % logits->ne[2] == 0 && bitmask->ne[3] % logits->ne[3] == 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, logits->ne[0], bitmask->ne[1], bitmask->ne[2], bitmask->ne[3]);
+
+    result->op     = GGML_OP_TOP_K_MASK;
+    result->src[0] = logits;
+    result->src[1] = bitmask;
+    ggml_set_op_params_i32(result, 0, 1);
+
+    return result;
+}
+
+struct ggml_tensor * ggml_sampler_penalties_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * logits,
+        struct ggml_tensor  * step_meta,
+        struct ggml_tensor  * base_table,
+        float                 penalty_repeat,
+        float                 penalty_freq,
+        float                 penalty_present) {
+    GGML_ASSERT(logits->type == GGML_TYPE_F32);
+    GGML_ASSERT(logits->nb[0] == sizeof(float));
+    GGML_ASSERT(step_meta->type == GGML_TYPE_I32);
+    GGML_ASSERT(step_meta->ne[0] == 4);
+    GGML_ASSERT(step_meta->ne[1] >= logits->ne[1] && step_meta->ne[2] == logits->ne[2] && step_meta->ne[3] == logits->ne[3]);
+    GGML_ASSERT(base_table->type == GGML_TYPE_I32);
+    GGML_ASSERT(base_table->ne[0] == 2 && base_table->ne[1] >= 1 && base_table->ne[2] == 1 && base_table->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, logits->ne[0], logits->ne[1], logits->ne[2], logits->ne[3]);
+
+    result->op     = GGML_OP_TOP_K_MASK;
+    result->src[0] = logits;
+    result->src[1] = step_meta;
+    result->src[3] = base_table;
+    ggml_set_op_params_i32(result, 0, 2);
+    ggml_set_op_params_f32(result, 1, penalty_repeat);
+    ggml_set_op_params_f32(result, 2, penalty_freq);
+    ggml_set_op_params_f32(result, 3, penalty_present);
+
+    return result;
+}
+
 // ggml_top_k_rows_packed
 
 struct ggml_tensor * ggml_top_k_rows_packed(
