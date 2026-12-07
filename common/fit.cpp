@@ -670,7 +670,9 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
                 break;
             }
         }
-        if (!matched && !common_get_env("GGML_TS_DRAFT_ONE_CARD").empty()) {
+        const std::string td1c_s = common_get_env("GGML_TS_DRAFT_ONE_CARD");
+        const bool td1c_off = td1c_s == "off" || td1c_s == "-1";
+        if (!matched && !td1c_off) {
             // single-card drafter buffers (GGML_TS_DRAFT_ONE_CARD) live on a simple GPU behind a Meta device:
             // fold context-owned mirrored weights (mb.model) into fixed compute so shares_model does not zero
             // them and n_ctx scaling does not distort them
@@ -1039,9 +1041,16 @@ static void common_params_fit_impl(
     // (common_get_device_memory_data_impl), so the single-device context fit applies. LLAMA_FIT_SM_TENSOR=0: old refusal.
     const bool sm_tensor = mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR;
     // under tensor split every model load (the measurement loads, the drafter) makes its own meta device: match those by
-    // type, and also match a single-card drafter device (GGML_TS_DRAFT_ONE_CARD / -devd) against its parent meta device
-    // only with GGML_TS_DRAFT_ONE_CARD set: flag-off -sm tensor + -devd keeps the old matching
-    const bool ts_draft_one_card = !common_get_env("GGML_TS_DRAFT_ONE_CARD").empty();
+    // type, and also match a single-card / non-tensor-split drafter device (GGML_TS_DRAFT_ONE_CARD or -devd / DFlash 2)
+    // against its parent meta device so fit accounts for drafter VRAM on sub-devices accurately
+    const std::string td1c_env = common_get_env("GGML_TS_DRAFT_ONE_CARD");
+    const bool td1c_off = td1c_env == "off" || td1c_env == "-1";
+    const bool td1c_on = !td1c_env.empty() && !td1c_off;
+    const bool ts_draft_one_card = td1c_on || (extra != nullptr && extra->cparams != nullptr &&
+            extra->cparams->ctx_type == LLAMA_CONTEXT_TYPE_MTP && !td1c_off);
+    const bool single_gpu_extra  = extra != nullptr && extra->mparams != nullptr &&
+            extra->mparams->split_mode != LLAMA_SPLIT_MODE_TENSOR;
+    const bool allow_meta_subdev = ts_draft_one_card || single_gpu_extra;
     auto meta_contains = [](ggml_backend_dev_t meta_dev, ggml_backend_dev_t simple_dev) {
         if (ggml_backend_dev_type(meta_dev) != GGML_BACKEND_DEVICE_TYPE_META) {
             return false;
@@ -1058,7 +1067,7 @@ static void common_params_fit_impl(
         return a == b || (sm_tensor && (
                 (ggml_backend_dev_type(a) == GGML_BACKEND_DEVICE_TYPE_META &&
                  ggml_backend_dev_type(b) == GGML_BACKEND_DEVICE_TYPE_META) ||
-                (ts_draft_one_card && (meta_contains(b, a) || meta_contains(a, b)))));
+                (allow_meta_subdev && (meta_contains(b, a) || meta_contains(a, b)))));
     };
     if (sm_tensor && common_get_env("LLAMA_FIT_SM_TENSOR") == "0") {
         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");

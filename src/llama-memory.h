@@ -4,6 +4,7 @@
 #include "llama.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -19,11 +20,11 @@ class llama_io_read_i;
 
 class llama_kv_cache;
 
-// GGML_TS_DRAFT_ONE_CARD=<dev index> (default off): set and non-empty = the single-card drafter paths may engage.
-// Every L3-only path (shared KV mirror, Meta backend skip, fit matching) checks this so flag-off runs are unchanged.
+// GGML_TS_DRAFT_ONE_CARD=<dev index|off|-1>: set to an index = force single-card drafter; unset = auto for
+// qwen4exp built-in MTP & DFlash2/DSpark; "off" or "-1" = force split MTP.
 static inline bool llama_ts_draft_one_card_env() {
     const char * e = std::getenv("GGML_TS_DRAFT_ONE_CARD");
-    return e != nullptr && e[0] != '\0';
+    return e != nullptr && e[0] != '\0' && std::strcmp(e, "off") != 0 && std::strcmp(e, "-1") != 0;
 }
 
 // A sub-cache eligible for the shared CUDA phase-arena streaming runtime

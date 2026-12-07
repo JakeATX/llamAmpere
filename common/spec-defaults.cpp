@@ -128,7 +128,18 @@ static uint32_t spec_gguf_get_uint(const gguf_context * ctx, const std::string &
 // general.architecture and the number of MTP (nextn) layers of a GGUF model, header only (no tensor data)
 // n_nextn is 0 when the MTP block is declared but its tensors are not in the model files (e.g. a head shipped as a
 // separate sidecar), so that the family default never asks the loader for tensors that are not there
-static bool common_speculative_read_arch_nextn(const std::string & path, std::string & arch, uint32_t & n_nextn) {
+struct spec_target_meta_info {
+    uint32_t n_embd         = 0;
+    uint32_t n_block        = 0;
+    bool     has_expert_key = false;
+    uint32_t n_expert       = 0;
+};
+
+static bool common_speculative_read_arch_nextn(
+        const std::string & path,
+        std::string & arch,
+        uint32_t & n_nextn,
+        spec_target_meta_info * out_info = nullptr) {
     const struct gguf_init_params gguf_params = {
         /* .no_alloc = */ true,
         /* .ctx      = */ nullptr,
@@ -146,6 +157,16 @@ static bool common_speculative_read_arch_nextn(const std::string & path, std::st
 
     arch    = gguf_get_val_str(ctx.get(), arch_id);
     n_nextn = spec_gguf_get_uint(ctx.get(), arch + ".nextn_predict_layers");
+    if (out_info != nullptr) {
+        *out_info = {};
+        out_info->n_embd  = spec_gguf_get_uint(ctx.get(), arch + ".embedding_length");
+        out_info->n_block = spec_gguf_get_uint(ctx.get(), arch + ".block_count");
+        const int64_t exp_id = gguf_find_key(ctx.get(), (arch + ".expert_count").c_str());
+        if (exp_id >= 0) {
+            out_info->has_expert_key = true;
+            out_info->n_expert       = spec_gguf_get_uint(ctx.get(), arch + ".expert_count");
+        }
+    }
     if (n_nextn == 0) {
         return true;
     }
@@ -460,7 +481,10 @@ bool common_speculative_qwen4_dflash2_killed() {
     return spec_env_is_off("LLAMA_QWEN4_DFLASH2");
 }
 
-static bool spec_is_valid_dflash2_gguf(const std::string & path, int32_t * out_block_size) {
+static bool spec_is_valid_dflash2_gguf(
+        const std::string & path,
+        int32_t * out_block_size,
+        const spec_target_meta_info * target_info = nullptr) {
     const struct gguf_init_params gp = {
         /* .no_alloc = */ true,
         /* .ctx      = */ nullptr,
@@ -482,6 +506,39 @@ static bool spec_is_valid_dflash2_gguf(const std::string & path, int32_t * out_b
     if (gguf_find_tensor(ctx.get(), "markov_w1.weight") >= 0) {
         return false;
     }
+    const int64_t tl_id = gguf_find_key(ctx.get(), "dflash.target_layers");
+    if (tl_id < 0 || gguf_get_kv_type(ctx.get(), tl_id) != GGUF_TYPE_ARRAY) {
+        return false;
+    }
+    const size_t n_tl = gguf_get_arr_n(ctx.get(), tl_id);
+    const gguf_type et = gguf_get_arr_type(ctx.get(), tl_id);
+    if (n_tl == 0 || (et != GGUF_TYPE_UINT32 && et != GGUF_TYPE_INT32)) {
+        return false;
+    }
+    const uint32_t df_trunk_layers = target_info != nullptr ? target_info->n_block : 0;
+    for (size_t k = 0; k < n_tl; ++k) {
+        const int64_t lid = (et == GGUF_TYPE_UINT32)
+            ? (int64_t) static_cast<const uint32_t *>(gguf_get_arr_data(ctx.get(), tl_id))[k]
+            : (int64_t) static_cast<const int32_t *>(gguf_get_arr_data(ctx.get(), tl_id))[k];
+        if (lid < 0 || (df_trunk_layers > 0 && (uint64_t) lid > df_trunk_layers)) {
+            return false;
+        }
+    }
+    if (target_info != nullptr) {
+        const uint32_t df_embd = spec_gguf_get_uint(ctx.get(), "dflash.embedding_length");
+        if (target_info->n_embd > 0 && (df_embd == 0 || df_embd != target_info->n_embd)) {
+            return false;
+        }
+        if (target_info->n_expert == 0) {
+            const std::string fname = std::filesystem::path(path).filename().string();
+            const int64_t bm_id = gguf_find_key(ctx.get(), "general.base_model.0.name");
+            const std::string bm = (bm_id >= 0 && gguf_get_kv_type(ctx.get(), bm_id) == GGUF_TYPE_STRING)
+                ? gguf_get_val_str(ctx.get(), bm_id) : "";
+            if (fname.find("35B-A3B") != std::string::npos || bm.find("A3B") != std::string::npos) {
+                return false;
+            }
+        }
+    }
     if (out_block_size != nullptr) {
         const uint32_t bs = spec_gguf_get_uint(ctx.get(), "dflash.block_size");
         *out_block_size = bs >= 2 ? (int32_t) bs : 8;
@@ -489,7 +546,10 @@ static bool spec_is_valid_dflash2_gguf(const std::string & path, int32_t * out_b
     return true;
 }
 
-std::string common_speculative_find_qwen4_dflash2_companion(const std::string & model_path, int32_t * out_block_size) {
+static std::string common_speculative_find_qwen4_dflash2_companion_impl(
+        const std::string & model_path,
+        int32_t * out_block_size,
+        const spec_target_meta_info * target_info) {
     if (model_path.empty()) {
         return {};
     }
@@ -506,7 +566,7 @@ std::string common_speculative_find_qwen4_dflash2_companion(const std::string & 
     };
     for (const char * name : k_preferred) {
         const std::string cand = (dir / name).string();
-        if (std::filesystem::is_regular_file(cand, ec) && spec_is_valid_dflash2_gguf(cand, out_block_size)) {
+        if (std::filesystem::is_regular_file(cand, ec) && spec_is_valid_dflash2_gguf(cand, out_block_size, target_info)) {
             return cand;
         }
     }
@@ -527,11 +587,20 @@ std::string common_speculative_find_qwen4_dflash2_companion(const std::string & 
     }
     std::sort(matches.begin(), matches.end());
     for (const std::string & cand : matches) {
-        if (spec_is_valid_dflash2_gguf(cand, out_block_size)) {
+        if (spec_is_valid_dflash2_gguf(cand, out_block_size, target_info)) {
             return cand;
         }
     }
     return {};
+}
+
+std::string common_speculative_find_qwen4_dflash2_companion(const std::string & model_path, int32_t * out_block_size) {
+    spec_target_meta_info target_info;
+    std::string arch;
+    uint32_t n_nextn = 0;
+    const spec_target_meta_info * info_ptr = common_speculative_read_arch_nextn(model_path, arch, n_nextn, &target_info)
+        ? &target_info : nullptr;
+    return common_speculative_find_qwen4_dflash2_companion_impl(model_path, out_block_size, info_ptr);
 }
 
 bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint32_t n_nextn, size_t min_gpu_mib, size_t n_target_gpus) {
@@ -562,14 +631,9 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
         return false;
     }
     const size_t gpu_count = n_target_gpus > 0 ? n_target_gpus : common_arch_target_gpu_count(params);
-    if (gpu_count > 1) {
-        LOG_INF("speculative: Qwen4 DFlash 2 auto-default skipped (multi-GPU split across %zu devices); using built-in MTP\n",
-                gpu_count);
-        return false;
-    }
     if (min_gpu_mib < 23552) {
-        LOG_INF("speculative: Qwen4 DFlash 2 auto-default skipped (smallest GPU %zu MiB < 23552 MiB); using built-in MTP\n",
-                min_gpu_mib);
+        LOG_INF("speculative: Qwen4 DFlash 2 auto-default skipped (smallest GPU %zu MiB < 23552 MiB across %zu GPU(s)); using built-in MTP\n",
+                min_gpu_mib, gpu_count);
         return false;
     }
     int32_t block_size = 8;

@@ -101,15 +101,15 @@ NVIDIA Collective Communications Library (NCCL) is unavailable, multi GPU perfor
 ```
 
 When using the "ROCm" backend (which is the ggml CUDA code translated for AMD via HIP), the AMD equivalent RCCL can be used by compiling with `-DGGML_HIP_RCCL=ON`. Note that RCCL is by default *disabled* because (unlike NCCL) it was not universally beneficial during testing.
-### 6. With CUDA peer-to-peer access (`GGML_CUDA_P2P`)
+### 6. With CUDA peer-to-peer access (`GGML_CUDA_AR_P2P` / `GGML_CUDA_P2P`)
 
-CUDA peer-to-peer (P2P) lets GPUs transfer data directly between each other instead of going through system memory, which generally improves multi-GPU performance. It is **opt-in** at runtime - set the environment variable `GGML_CUDA_P2P` to any value to enable it:
+`llamAmpere` includes single-process 2-GPU Peer-to-Peer AllReduce (**`TSPLIT-P2P-1STAGE`**) that automatically activates whenever `cudaDeviceCanAccessPeer` and a bidirectional BAR1 write canary succeed at startup (`GGML_CUDA_AR_P2P=1`/unset = auto, `0` = off, `2` = require fail-fast; `GGML_CUDA_P2P=0` also disables VMM peer mapping and AllReduce P2P):
 
 ```bash
-GGML_CUDA_P2P=1 llama-cli -m model.gguf -sm tensor
+llama-server -m model.gguf -sm tensor --device CUDA0,CUDA1
 ```
 
-P2P requires driver support (usually restricted to workstation/datacenter GPUs) and **may cause crashes or corrupted outputs on some motherboards or BIOS configurations** (e.g. when IOMMU is enabled). If you see instability after enabling it, unset the variable.
+On NVLink pairs, P2P works out of the box. On consumer PCIe GPUs (such as 2× RTX 3090 without an NVLink bridge), stock drivers fall back to host-staged PCIe AllReduce unless open-source BAR1 P2P kernel modules are installed. See [the Linux PCIe P2P Unlock Guide](p2p-unlock.md) and [`scripts/check-p2p.sh`](../scripts/check-p2p.sh) (crediting TinyGrad and Aikitoria's open-gpu-kernel-modules P2P patches). If you experience host/motherboard instability, set `GGML_CUDA_AR_P2P=0 GGML_CUDA_P2P=0`.
 
 ---
 

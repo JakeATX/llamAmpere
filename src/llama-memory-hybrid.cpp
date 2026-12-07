@@ -36,7 +36,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                      size_t kv_stream_stage_bytes,
                      void * kv_stream_phase_arena,
                      size_t kv_stream_maximum_pool_bytes,
-      llama_sj_kvarn_config    sj_kvarn) :
+      llama_sj_kvarn_config    sj_kvarn,
+         ggml_backend_dev_t   dev_override) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -61,7 +62,10 @@ llama_memory_hybrid::llama_memory_hybrid(
         kv_stream_stage_bytes,
         kv_stream_phase_arena,
         kv_stream_maximum_pool_bytes,
-        sj_kvarn
+        sj_kvarn,
+        /*k_host_mapped=*/ false,
+        /*is_indexer=*/ false,
+        dev_override
     )),
     mem_recr(new llama_memory_recurrent(
         model,

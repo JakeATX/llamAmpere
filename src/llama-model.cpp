@@ -1251,13 +1251,23 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
 
         // FFN
-        if (std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_up_bias) ||
-                std::regex_match(tensor_name, pattern_ffn_gate_weight) || std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
-                std::regex_match(tensor_name, pattern_ffn_gate_up_weight) ||
-                std::regex_match(tensor_name, pattern_ffn_down_weight) ||
+        const bool is_shexp =
                 std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
-                std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
+                std::regex_match(tensor_name, pattern_ffn_down_shexp_weight);
+        const bool is_exps =
+                (std::regex_match(tensor_name, pattern_ffn_up_weight) ||
+                 std::regex_match(tensor_name, pattern_ffn_up_bias) ||
+                 std::regex_match(tensor_name, pattern_ffn_gate_weight) ||
+                 std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
+                 std::regex_match(tensor_name, pattern_ffn_gate_up_weight) ||
+                 std::regex_match(tensor_name, pattern_ffn_down_weight)) &&
+                tensor_name.find("_exps.") != std::string::npos;
+        if (is_shexp ||
+                std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_up_bias) ||
+                std::regex_match(tensor_name, pattern_ffn_gate_weight) || std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
+                std::regex_match(tensor_name, pattern_ffn_gate_up_weight) ||
+                std::regex_match(tensor_name, pattern_ffn_down_weight)) {
             // [INKTSPLIT] R9: Inkling 2 Mini has n_ff_exp = 1152 = 2 x 576 (NVFP4 blck_size = 64).
             // The generic 128-col perf floor forces an uneven 512 | 640 cut (making the 512 card wait at every
             // AllReduce and sizing MoE cache slots for 640). Every NVFP4 kernel on the Inkling path (A1 fused
@@ -1268,10 +1278,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const ggml_tensor * ink_gu = is_inkling2 ? ud->model->get_tensor(("blk." + std::to_string(il) + ".ffn_gate_up_exps.weight").c_str()) : nullptr;
             const bool ink_nvfp4_64 = is_inkling2 && ink_dn != nullptr && ink_dn->type == GGML_TYPE_NVFP4 &&
                 (ink_gu == nullptr || ink_gu->type == GGML_TYPE_NVFP4);
-            const int64_t blck_size_perf = std::lcm(std::lcm(blck_size, ink_nvfp4_64 ? int64_t(64) : int64_t(128)), ai_layer_req(il,
-                {{"ffn_gate.weight", 1}, {"ffn_up.weight", 1}, {"ffn_gate_up.weight", 1}, {"ffn_down.weight", 0},
-                 {"ffn_gate_exps.weight", 1}, {"ffn_up_exps.weight", 1}, {"ffn_gate_up_exps.weight", 1}, {"ffn_down_exps.weight", 0},
-                 {"ffn_gate_shexp.weight", 1}, {"ffn_up_shexp.weight", 1}, {"ffn_down_shexp.weight", 0}}));
+            // Isolate AI+ layer granularity per FFN group so a wide-block shared expert (e.g. AIT4_U2_512 on a 512-dim
+            // shexp) cannot inflate the granularity requirement of routed or dense FFN projections.
+            const int64_t ffn_ai_req = is_shexp
+                ? ai_layer_req(il, {{"ffn_gate_shexp.weight", 1}, {"ffn_up_shexp.weight", 1}, {"ffn_down_shexp.weight", 0}})
+                : is_exps
+                ? ai_layer_req(il, {{"ffn_gate_exps.weight", 1}, {"ffn_up_exps.weight", 1}, {"ffn_gate_up_exps.weight", 1}, {"ffn_down_exps.weight", 0}})
+                : ai_layer_req(il, {{"ffn_gate.weight", 1}, {"ffn_up.weight", 1}, {"ffn_gate_up.weight", 1}, {"ffn_down.weight", 0}});
+            const int64_t blck_size_perf = std::lcm(std::lcm(blck_size, ink_nvfp4_64 ? int64_t(64) : int64_t(128)), ffn_ai_req);
             GGML_ASSERT(segments.size() == 1);
             return {blck_size_perf};
         }
@@ -1343,6 +1357,27 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     if (exl3_side != EXL3_SIDE_NONE) {
         const bool follows = exl3_side == EXL3_SIDE_SUH ? tc.axis == GGML_BACKEND_SPLIT_AXIS_0 : tc.axis == GGML_BACKEND_SPLIT_AXIS_1;
         tc.axis = follows ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    }
+
+    // Shared experts whose intermediate dimension cannot split cleanly across ud->n_devices (e.g. narrow shexp or
+    // wide-block AI+ quant) mirror cleanly as a cohesive FFN group rather than aborting layer load.
+    const bool is_shexp_tensor =
+            std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
+            std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
+            std::regex_match(tensor_name, pattern_ffn_down_shexp_weight);
+    if (is_shexp_tensor && tc.axis >= 0 && tc.axis < GGML_MAX_DIMS) {
+        const int64_t blck_s = ggml_blck_size(tc.tensor_axis_0->type);
+        const std::vector<std::pair<int64_t, uint32_t>> segs_s = get_split_segments(tc.axis, tc.il);
+        const std::vector<int64_t> gran_s = get_split_granularity(blck_s, tc.il, segs_s);
+        const int64_t self_ai_s = ai_split_req(self_ref, tc.axis);
+        for (size_t is = 0; is < segs_s.size(); ++is) {
+            const int64_t g_s = std::lcm(gran_s[is], self_ai_s);
+            const int64_t ne_s = segs_s[is].first;
+            if ((self_ai_s > 1 && ne_s % g_s != 0) || (ne_s + g_s - 1) / g_s < (int64_t) ud->n_devices) {
+                tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+                break;
+            }
+        }
     }
 
     split_state.axis = tc.axis;
@@ -5039,7 +5074,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
                             /* filter_idx        */ std::move(filter_idx),
-                            /* sj_kvarn          */ params.sj_kvarn);
+                            /* sj_kvarn          */ params.sj_kvarn,
+                            /* dev_override      */ params.dev_override);
 
                         if (draft_window) {
                             mem->set_swa_sink(cparams.draft_attn_sink);
@@ -5069,7 +5105,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* kv stream stage   */ params.kv_stream_stage_bytes,
                             /* kv stream arena   */ params.kv_stream_phase_arena,
                             /* kv stream maximum */ params.kv_stream_maximum_pool_bytes,
-                            /* sj_kvarn             */ params.sj_kvarn);
+                            /* sj_kvarn          */ params.sj_kvarn,
+                            /* dev_override      */ params.dev_override);
                     }
                 } else {
                     llama_kv_cache::layer_filter_cb filter = nullptr;

@@ -7622,36 +7622,106 @@ common_params common_base_params_to_speculative(const common_params & params) {
         if (!params_spec.devices.empty()) {
             result.devices           = params_spec.devices;
         } else if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
-            // GGML_TS_DRAFT_ONE_CARD=<dev index> (default off): pin a separate draft model to one GPU
-            // under -sm tensor so the drafter avoids cross-card all-reduces while the target stays split
+            // GGML_TS_DRAFT_ONE_CARD=<dev index|off> (default auto for shared DFlash/DSpark): pin a separate draft
+            // model to one GPU under -sm tensor so the drafter avoids cross-card all-reduces while the target stays split.
+            std::vector<ggml_backend_dev_t> cand;
+            if (!params.devices.empty()) {
+                for (ggml_backend_dev_t d : params.devices) {
+                    if (d == nullptr) {
+                        break;
+                    }
+                    cand.push_back(d);
+                }
+            } else {
+                std::vector<ggml_backend_dev_t> rpc_devs;
+                std::vector<ggml_backend_dev_t> gpu_devs;
+                ggml_backend_dev_t igpu_dev = nullptr;
+                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                    ggml_backend_dev_t d = ggml_backend_dev_get(i);
+                    const enum ggml_backend_dev_type dtype = ggml_backend_dev_type(d);
+                    if (dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                        if (igpu_dev == nullptr) {
+                            igpu_dev = d;
+                        }
+                        continue;
+                    }
+                    if (dtype != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        continue;
+                    }
+                    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(d);
+                    if (reg != nullptr && std::string(ggml_backend_reg_name(reg)) == "RPC") {
+                        rpc_devs.push_back(d);
+                        continue;
+                    }
+                    ggml_backend_dev_props props{};
+                    ggml_backend_dev_get_props(d, &props);
+                    const bool duplicate = std::any_of(gpu_devs.begin(), gpu_devs.end(), [&](ggml_backend_dev_t existing) {
+                        ggml_backend_dev_props existing_props{};
+                        ggml_backend_dev_get_props(existing, &existing_props);
+                        return props.device_id != nullptr && existing_props.device_id != nullptr &&
+                               std::string(props.device_id) == existing_props.device_id;
+                    });
+                    if (!duplicate) {
+                        gpu_devs.push_back(d);
+                    }
+                }
+                cand.insert(cand.end(), rpc_devs.begin(), rpc_devs.end());
+                cand.insert(cand.end(), gpu_devs.begin(), gpu_devs.end());
+                if (gpu_devs.empty() && igpu_dev != nullptr) {
+                    cand.push_back(igpu_dev);
+                }
+            }
+
             const char * env_dev = std::getenv("GGML_TS_DRAFT_ONE_CARD");
             if (env_dev != nullptr && env_dev[0] != '\0') {
-                char * end = nullptr;
-                const long idx = std::strtol(env_dev, &end, 10);
-                std::vector<ggml_backend_dev_t> cand;
-                if (!params.devices.empty()) {
-                    for (ggml_backend_dev_t d : params.devices) {
-                        if (d != nullptr) {
-                            cand.push_back(d);
-                        }
-                    }
+                if (std::strcmp(env_dev, "off") == 0 || std::strcmp(env_dev, "-1") == 0) {
+                    LOG_INF("%s: GGML_TS_DRAFT_ONE_CARD=%s; keeping -sm tensor on separate draft model\n", __func__, env_dev);
                 } else {
-                    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-                        ggml_backend_dev_t d = ggml_backend_dev_get(i);
-                        if (ggml_backend_dev_buffer_type(d) != ggml_backend_cpu_buffer_type()) {
-                            cand.push_back(d);
+                    char * end = nullptr;
+                    const long idx = std::strtol(env_dev, &end, 10);
+                    if (end != env_dev && *end == '\0' && idx >= 0 && (size_t) idx < cand.size()) {
+                        result.devices    = { cand[(size_t) idx], nullptr };
+                        result.split_mode = LLAMA_SPLIT_MODE_LAYER;
+                    } else {
+                        static bool warned = false;
+                        if (!warned) {
+                            warned = true;
+                            LOG_WRN("%s: GGML_TS_DRAFT_ONE_CARD=%s is out of range for %zu tensor-split devices; ignoring\n",
+                                    __func__, env_dev, cand.size());
                         }
                     }
                 }
-                if (end != env_dev && *end == '\0' && idx >= 0 && (size_t) idx < cand.size()) {
-                    result.devices    = { cand[(size_t) idx], nullptr };
-                    result.split_mode = LLAMA_SPLIT_MODE_LAYER;
-                } else {
-                    static bool warned = false;
-                    if (!warned) {
-                        warned = true;
-                        LOG_WRN("%s: GGML_TS_DRAFT_ONE_CARD=%s is out of range for %zu tensor-split devices; ignoring\n",
-                                __func__, env_dev, cand.size());
+            } else {
+                const bool is_shared_draft =
+                    std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.speculative.types.end() ||
+                    std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end();
+                if (cand.size() > 1 && (params.speculative.auto_qwen4_dflash2 || is_shared_draft)) {
+                    ggml_backend_dev_t target_primary = (params.main_gpu >= 0 && (size_t) params.main_gpu < cand.size())
+                        ? cand[(size_t) params.main_gpu] : nullptr;
+                    ggml_backend_dev_t draft_primary = nullptr;
+                    size_t draft_free = 0;
+                    const size_t tie_margin = 256ull * 1024 * 1024;
+                    for (ggml_backend_dev_t d : cand) {
+                        size_t free = 0, total = 0;
+                        ggml_backend_dev_memory(d, &free, &total);
+                        if (draft_primary == nullptr) {
+                            draft_primary = d;
+                            draft_free = free;
+                            continue;
+                        }
+                        if (free > draft_free + tie_margin) {
+                            draft_primary = d;
+                            draft_free = free;
+                        } else if (draft_primary == target_primary && d != target_primary && free + tie_margin >= draft_free) {
+                            draft_primary = d;
+                            draft_free = free;
+                        }
+                    }
+                    if (draft_primary != nullptr) {
+                        result.devices    = { draft_primary, nullptr };
+                        result.split_mode = LLAMA_SPLIT_MODE_LAYER;
+                        LOG_INF("%s: auto-selected %s as single-GPU draft device under -sm tensor\n",
+                                __func__, ggml_backend_dev_name(draft_primary));
                     }
                 }
             }
@@ -7662,7 +7732,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
         // a draft pinned to a single device doesn't need the meta wrapper an inherited -sm tensor would give it
         // (the device list is null-terminated, so a single device means size 2)
-        const size_t n_devs = std::count_if(params_spec.devices.begin(), params_spec.devices.end(),
+        const size_t n_devs = std::count_if(result.devices.begin(), result.devices.end(),
                 [](ggml_backend_dev_t d) { return d != nullptr; });
         if (n_devs == 1) {
             result.split_mode = LLAMA_SPLIT_MODE_LAYER;

@@ -871,41 +871,63 @@ static server_shared_draft_device_config server_prepare_shared_draft_devices(con
             return result;
         }
 
-        ggml_backend_dev_t target_primary = nullptr;
-        if (params.main_gpu >= 0) {
-            if (!params.devices.empty() && (size_t) params.main_gpu < params.devices.size()) {
-                target_primary = params.devices[params.main_gpu];
-            } else if (params.devices.empty() && (size_t) params.main_gpu < target_devices.size()) {
-                target_primary = target_devices[params.main_gpu];
+        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+            const char * env_dev = std::getenv("GGML_TS_DRAFT_ONE_CARD");
+            if (env_dev != nullptr && env_dev[0] != '\0') {
+                if (std::strcmp(env_dev, "off") == 0 || std::strcmp(env_dev, "-1") == 0) {
+                    return result;
+                }
+                char * end = nullptr;
+                const long idx = std::strtol(env_dev, &end, 10);
+                if (end == env_dev || *end != '\0' || idx < 0 || (size_t) idx >= target_devices.size()) {
+                    return result;
+                }
+                weight_devices.push_back(target_devices[(size_t) idx]);
             }
         }
 
-        ggml_backend_dev_t draft_primary = nullptr;
-        size_t draft_free = 0;
-        for (ggml_backend_dev_t device : target_devices) {
-            if (target_devices.size() > 1 && device == target_primary) {
-                continue;
+        if (weight_devices.empty()) {
+            ggml_backend_dev_t target_primary = nullptr;
+            if (params.main_gpu >= 0) {
+                if (!params.devices.empty() && (size_t) params.main_gpu < params.devices.size()) {
+                    target_primary = params.devices[params.main_gpu];
+                } else if (params.devices.empty() && (size_t) params.main_gpu < target_devices.size()) {
+                    target_primary = target_devices[params.main_gpu];
+                }
             }
-            size_t free = 0;
-            size_t total = 0;
-            ggml_backend_dev_memory(device, &free, &total);
-            if (draft_primary == nullptr || free > draft_free) {
-                draft_primary = device;
-                draft_free = free;
-            }
-        }
 
-        GGML_ASSERT(draft_primary != nullptr);
-        weight_devices.push_back(draft_primary);
-        SRV_INF("[spec] auto-selected %s as the primary draft device\n", ggml_backend_dev_name(draft_primary));
+            ggml_backend_dev_t draft_primary = nullptr;
+            size_t draft_free = 0;
+            for (ggml_backend_dev_t device : target_devices) {
+                if (target_devices.size() > 1 && device == target_primary) {
+                    continue;
+                }
+                size_t free = 0;
+                size_t total = 0;
+                ggml_backend_dev_memory(device, &free, &total);
+                if (draft_primary == nullptr || free > draft_free) {
+                    draft_primary = device;
+                    draft_free = free;
+                }
+            }
+
+            GGML_ASSERT(draft_primary != nullptr);
+            weight_devices.push_back(draft_primary);
+            SRV_INF("[spec] auto-selected %s as the primary draft device\n", ggml_backend_dev_name(draft_primary));
+        }
     }
 
     result.devices = weight_devices;
     size_t n_added = 0;
-    for (ggml_backend_dev_t device : target_devices) {
-        if (std::find(result.devices.begin(), result.devices.end(), device) == result.devices.end()) {
-            result.devices.push_back(device);
-            n_added++;
+    const bool skip_extra_target_devs = params.split_mode == LLAMA_SPLIT_MODE_TENSOR &&
+            weight_devices.size() == 1 &&
+            std::find(target_devices.begin(), target_devices.end(), weight_devices[0]) != target_devices.end();
+    if (!skip_extra_target_devs) {
+        for (ggml_backend_dev_t device : target_devices) {
+            if (std::find(result.devices.begin(), result.devices.end(), device) == result.devices.end()) {
+                result.devices.push_back(device);
+                n_added++;
+            }
         }
     }
     result.devices.push_back(nullptr);

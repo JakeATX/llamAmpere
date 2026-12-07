@@ -41,7 +41,8 @@ static const char * server_setup_draft_device(const llama_context * ctx) {
     const bool mtp = ctx->get_cparams().ctx_type == LLAMA_CONTEXT_TYPE_MTP;
     for (uint32_t i = mtp ? model.hparams.n_layer() : 0; i < model.layers.size(); ++i) {
         const auto dev = model.dev_layer(i);
-        const bool on_gpu = dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
+        const auto dtype = dev ? ggml_backend_dev_type(dev) : GGML_BACKEND_DEVICE_TYPE_CPU;
+        const bool on_gpu = dev && (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_META);
         gpu |= on_gpu;
         cpu |= !on_gpu;
         const auto & layer = model.layers[i];

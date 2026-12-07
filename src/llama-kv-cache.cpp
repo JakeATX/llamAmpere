@@ -697,7 +697,7 @@ llama_kv_cache::llama_kv_cache(
                 ggml_backend_dev_t src_dev = (layer_share.k && layer_share.k->buffer)
                         ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer_share.k->buffer))
                         : nullptr;
-                const bool need_meta_mirror = llama_ts_draft_one_card_env() &&
+                const bool need_meta_mirror = (llama_ts_draft_one_card_env() || dev_override != nullptr) &&
                         src_dev != nullptr &&
                         ggml_backend_dev_type(src_dev) == GGML_BACKEND_DEVICE_TYPE_META &&
                         dst_dev != nullptr &&
@@ -1230,6 +1230,9 @@ llama_kv_cache::llama_kv_cache(
                 }
                 auto * resident_buft = get_type ? get_type(dev, rb*hparams.n_head_kv(il), resident_groups) : nullptr;
                 if (!resident_buft) {
+                    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+                        throw std::runtime_error("--kv-gpu-tokens > 0 is incompatible with -sm tensor; use --kv-gpu-tokens 0");
+                    }
                     throw std::runtime_error("--kv-gpu-tokens requires the CUDA QSA resident backend");
                 }
                 body_ctx = ctx_for_buft(resident_buft);

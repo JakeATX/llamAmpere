@@ -645,16 +645,32 @@ static bool test_comm_api_and_guards(int n_dev, std::mt19937 & rng) {
     set_env_var("GGML_CUDA_ALLREDUCE", "internal");
     set_env_var("GGML_CUDA_AR_FUSE_ADD", "1");
     set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "1");
+    set_env_var("GGML_CUDA_AR_Q8", "0");
+    set_env_var("GGML_CUDA_AR_P2P", "0");
     {
         void * cc = comm_init(be, 2);
         if (!cc) { std::fprintf(stderr, "FAIL: comm_init (bf16) returned null\n"); ok = false; }
         else { check_2gpu_size(cc, 2304, 0, false, "2gpu-bf16-wire-decline"); comm_free(cc); }
     }
 
-    // (d) Live 2-GPU internal + GGML_CUDA_AR_FUSE_ADD=1 (FP32 wire).
+    // (c2) Default Q8 wire on large (>= 1 MiB) tensors must decline fuse_add cleanly.
     set_env_var("GGML_CUDA_ALLREDUCE", "internal");
     set_env_var("GGML_CUDA_AR_FUSE_ADD", "1");
     set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
+    set_env_var("GGML_CUDA_AR_Q8", "1");
+    set_env_var("GGML_CUDA_AR_P2P", "0");
+    {
+        void * cc = comm_init(be, 2);
+        if (!cc) { std::fprintf(stderr, "FAIL: comm_init (q8-decline) returned null\n"); ok = false; }
+        else { check_2gpu_size(cc, 10485760, 1, false, "2gpu-q8-wire-decline"); comm_free(cc); }
+    }
+
+    // (d) Live 2-GPU internal + GGML_CUDA_AR_FUSE_ADD=1 (FP32 wire, Q8/P2P disabled).
+    set_env_var("GGML_CUDA_ALLREDUCE", "internal");
+    set_env_var("GGML_CUDA_AR_FUSE_ADD", "1");
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
+    set_env_var("GGML_CUDA_AR_Q8", "0");
+    set_env_var("GGML_CUDA_AR_P2P", "0");
     {
         void * cc = comm_init(be, 2);
         if (!cc) {
@@ -724,6 +740,8 @@ static bool test_comm_api_and_guards(int n_dev, std::mt19937 & rng) {
     set_env_var("GGML_CUDA_ALLREDUCE", nullptr);
     set_env_var("GGML_CUDA_AR_FUSE_ADD", nullptr);
     set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_Q8", nullptr);
+    set_env_var("GGML_CUDA_AR_P2P", nullptr);
     ggml_backend_free(be[0]);
     ggml_backend_free(be[1]);
 

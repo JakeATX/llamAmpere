@@ -3163,10 +3163,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
-                if (node->view_src != nullptr && node->view_src->op == GGML_OP_NONE && ggml_backend_buffer_is_host(node->view_src->buffer)) {
-                    continue;
-                }
-                if (n_backends > 1 && ggml_backend_meta_is_gather_mul_mat(node)) {
+                const bool is_host_view = node->view_src != nullptr && node->view_src->op == GGML_OP_NONE && ggml_backend_buffer_is_host(node->view_src->buffer);
+                if (!is_host_view && n_backends > 1 && ggml_backend_meta_is_gather_mul_mat(node)) {
                     GGML_ASSERT(ggml_is_contiguous(node->src[1]));
                     max_gather_size = std::max(max_gather_size, ggml_nbytes(node->src[1]));
                     if (i > i_start) {
@@ -3181,7 +3179,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     const uint32_t nr = ggml_backend_meta_resolve_split_repeat(node->src[1], repeat_memo);
                     backend_ctx->subgraphs[n_subgraphs].pre_gather = { true, i, node->src[1], nr };
                 }
-                const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(node, /*assume_sync =*/ false);
+                const ggml_backend_meta_split_state split_state = is_host_view
+                    ? ggml_backend_meta_split_state{ GGML_BACKEND_SPLIT_AXIS_NONE, {0}, {1}, 1 }
+                    : ggml_backend_meta_get_split_state(node, /*assume_sync =*/ false);
                 if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
                     max_tmp_size = std::max(max_tmp_size, ggml_nbytes(node));
                 }

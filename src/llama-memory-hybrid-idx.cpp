@@ -63,7 +63,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
     const layer_filter_cb & filter_idx,
-      llama_sj_kvarn_config   sj_kvarn) :
+      llama_sj_kvarn_config   sj_kvarn,
+         ggml_backend_dev_t   dev_override) :
     llama_memory_hybrid(
         model,
         no_alloc,
@@ -71,7 +72,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, gdn_replay_req, offload, unified,
         filter_attn, filter_recr,
-        0, nullptr, 0, sj_kvarn),
+        0, nullptr, 0, sj_kvarn, dev_override),
     compact_pool([&] {
         const char * value = std::getenv("LLAMA_QSA_POOL_COMPACT");
         const char * inc   = std::getenv("LLAMA_MTP_POOL_INCREMENTAL");
@@ -128,7 +129,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k_idx, type_v_idx, v_trans, offload, unified_idx,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_", 0, nullptr, 0, llama_sj_kvarn_config(), host_raw);
+            nullptr, filter_idx, nullptr, nullptr, "idx_", 0, nullptr, 0, llama_sj_kvarn_config(), host_raw,
+            /*is_indexer=*/ false, dev_override);
     }()) {
     if (mem_idx) {
         mem_idx->set_pad_peer(get_mem_attn()); // cell j is the same token in both caches, so n_kv must match
@@ -154,7 +156,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             auto * pooled = ggml_new_tensor_2d(ctx.get(), pooled_type, raw->ne[0], (int64_t) cap);
             ggml_format_name(pooled, "idx_pool_compact_%u", il);
             // Raw F16 history may live on the host, but scored pools retain their original device.
-            const auto buft = host_raw && offload ? ggml_backend_dev_buffer_type(model.dev_layer(il)) :
+            ggml_backend_dev_t pool_dev = dev_override ? dev_override : model.dev_layer(il);
+            const auto buft = host_raw && offload ? ggml_backend_dev_buffer_type(pool_dev) :
                     ggml_backend_buffer_get_type(raw->buffer);
             // no_alloc: a zero-size dummy buffer is attached to the tensor (throws on failure)
             ggml_backend_buffer_ptr buffer = llama_memory_bufs::alloc_buf(ctx.get(), buft, no_alloc, "compact indexer pool");
@@ -181,7 +184,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             } else if (raw && raw->buffer) {
                 ldev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(raw->buffer));
             } else if (offload) {
-                ldev = model.dev_layer(il);
+                ldev = dev_override ? dev_override : model.dev_layer(il);
             }
             const char * reg = ldev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(ldev)) : "";
             if (!ldev || std::strcmp(reg, "CUDA") != 0) {
