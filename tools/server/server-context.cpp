@@ -10351,16 +10351,39 @@ private:
                     const bool sj_exact = sj_exact_ckpt_for_prompt(n_task, n_ubatch);
                     const int64_t ckpt_call0 = slot.prompt.n_tokens();
                     const bool ckpt_mtp_ranges = common_speculative_supports_process_range(spec.get());
+                    // in-call checkpoints: a spot may stay inside the batch when the batch is this slot's alone and the
+                    // spot ends one of its ubatches, i.e. it is a whole number of ubatches from the batch start and at
+                    // least min_tail tokens before the batch end (the ubatch split keeps that many trailing tokens
+                    // together). The drafter must not need a checkpoint of its own, nor keep speculative state in one.
+                    int32_t ckpt_min_tail = -1;
+                    if (do_checkpoint && sj_align && ckpt_in_call_enabled() && n_tokens_prev == 0 && !has_mtmd && !input_tokens.has_mtmd &&
+                            alora_scale <= 0.0f && slot.task->decision.order.empty() && n_decision_first < 0 &&
+                            !wait_shared && (!ckpt_needs_dft() || (ckpt_mtp_ranges && !dft_windowed())) && mix_prompt_cap < 0) {
+                        std::vector<uint8_t> spec_state;
+                        if (ckpt_mtp_ranges || (!common_speculative_get_state(spec.get(), slot.id, spec_state) && spec_state.empty())) {
+                            ckpt_min_tail = llama_state_seq_capture_min_tail(ctx_tgt);
+                        }
+                    }
+                    if (do_checkpoint && ckpt_in_call_enabled()) {
+                        SLT_INF(slot, "B1 checkpoint plan: start %" PRId64 ", batch %d, ubatch %d, tail %d, draft state %d\n",
+                                ckpt_call0, n_batch, n_ubatch, ckpt_min_tail, (int) ckpt_needs_dft());
+                    }
                     auto ckpt_target_floor = [&](int64_t q) {
-                        llama_pos f = sj_kvarn_ckpt_floor((llama_pos) q);
-                        if (ckpt_in_call_enabled() && ckpt_call0 < f) {
-                            // fork: keep the checkpoint on both the seal grid and an actual ubatch end.
+                        const llama_pos base = sj_kvarn_ckpt_floor((llama_pos) q);
+                        llama_pos f = base;
+                        // Only snap to a ubatch end when in-call capture is active on this solo aligned batch;
+                        // on co-batched unaligned prefills (ckpt_call0 % n_ubatch != 0), snapping monotonically
+                        // collapses f <= ckpt_call0 and suppresses all target checkpoints (BUG-5).
+                        if (ckpt_min_tail >= 0 && ckpt_call0 < f && (ckpt_call0 % n_ubatch) == 0) {
                             while (f > ckpt_call0) {
                                 const llama_pos next = sj_kvarn_ckpt_floor((llama_pos) (ckpt_call0 + ((f - ckpt_call0) / n_ubatch) * n_ubatch));
                                 if (next == f) {
                                     break;
                                 }
                                 f = next;
+                            }
+                            if (f <= ckpt_call0) {
+                                f = base;
                             }
                         }
                         return f;
@@ -10399,23 +10422,6 @@ private:
                         return false;
                     };
 
-                    // in-call checkpoints: a spot may stay inside the batch when the batch is this slot's alone and the
-                    // spot ends one of its ubatches, i.e. it is a whole number of ubatches from the batch start and at
-                    // least min_tail tokens before the batch end (the ubatch split keeps that many trailing tokens
-                    // together). The drafter must not need a checkpoint of its own, nor keep speculative state in one.
-                    int32_t ckpt_min_tail = -1;
-                    if (do_checkpoint && sj_align && ckpt_in_call_enabled() && n_tokens_prev == 0 && !has_mtmd && !input_tokens.has_mtmd &&
-                            alora_scale <= 0.0f && slot.task->decision.order.empty() && n_decision_first < 0 &&
-                            !wait_shared && (!ckpt_needs_dft() || (ckpt_mtp_ranges && !dft_windowed())) && mix_prompt_cap < 0) {
-                        std::vector<uint8_t> spec_state;
-                        if (ckpt_mtp_ranges || (!common_speculative_get_state(spec.get(), slot.id, spec_state) && spec_state.empty())) {
-                            ckpt_min_tail = llama_state_seq_capture_min_tail(ctx_tgt);
-                        }
-                    }
-                    if (do_checkpoint && ckpt_in_call_enabled()) {
-                        SLT_INF(slot, "B1 checkpoint plan: start %" PRId64 ", batch %d, ubatch %d, tail %d, draft state %d\n",
-                                ckpt_call0, n_batch, n_ubatch, ckpt_min_tail, (int) ckpt_needs_dft());
-                    }
                     auto ckpt_in_call = [&](int64_t n) {
                         const int64_t n_end = std::min<int64_t>(slot.task->n_tokens(), ckpt_call0 + n_batch);
                         return ckpt_min_tail >= 0 && (n - ckpt_call0) % n_ubatch == 0 && n_end - n >= ckpt_min_tail;
@@ -10503,12 +10509,17 @@ private:
                         }
 
                         if (do_checkpoint && sj_align) {
-                            if (sj_ckpt_target(slot.prompt.n_tokens())) {
-                                if (!ckpt_in_call(slot.prompt.n_tokens())) {
+                            const int64_t pos = slot.prompt.n_tokens();
+                            const bool periodic_unaligned = (ckpt_call0 % n_ubatch) != 0 &&
+                                    pos > 0 && pos < n_task &&
+                                    sj_kvarn_ckpt_floor((llama_pos) pos) == pos &&
+                                    (slot.prompt.checkpoints.empty() || pos > slot.prompt.checkpoints.back().n_tokens + ckpt_step);
+                            if (sj_ckpt_target(pos) || periodic_unaligned) {
+                                if (!ckpt_in_call(pos)) {
                                     break;
                                 }
-                                batch.ckpt_spots.push_back((llama_pos) slot.prompt.n_tokens());
-                                batch.ckpt_branch.push_back(!branch_spots.empty() && sj_branch_target(slot.prompt.n_tokens()));
+                                batch.ckpt_spots.push_back((llama_pos) pos);
+                                batch.ckpt_branch.push_back(!branch_spots.empty() && sj_branch_target(pos));
                             }
                         } else
                         // break at the last user message, or at user messages at least min step past the last checkpoint
@@ -11106,12 +11117,75 @@ private:
             llama_set_ubatch_abort_callback(ctx_tgt, nullptr, nullptr);
             cancel_guard.ctx = nullptr;
             if (ret == 2) {
-                // stopped between ubatches: the memory holds part of the view, so the slots drop their prompt
+                // stopped between ubatches: the memory holds part of the view. Roll back each cancelled slot to its
+                // newest completed checkpoint before this batch so already-prefilled prompt work survives in the
+                // slot and RAM prompt cache; fall back to prompt_clear() if no clean checkpoint is available.
                 for (auto & slot : slots) {
                     if (slot.task && std::find(prefill_cancel_ids.begin(), prefill_cancel_ids.end(), slot.task->id) != prefill_cancel_ids.end()) {
+                        llama_pos batch_pos0 = INT32_MAX;
+                        for (int32_t i = off; i < batch.size(); ++i) {
+                            if (batch.tokens[i].id_slot == slot.id) {
+                                batch_pos0 = std::min(batch_pos0, batch.tokens[i].pos[0]);
+                            }
+                        }
+                        bool recovered = false;
+                        if (!slot.prompt.tokens.has_mtmd && batch_pos0 < INT32_MAX && !slot.prompt.checkpoints.empty()) {
+                            llama_state_seq_flush(ctx_tgt);
+                            for (auto it = slot.prompt.checkpoints.rbegin(); it != slot.prompt.checkpoints.rend(); ++it) {
+                                if (it->empty() || it->n_tokens <= 0 || it->n_tokens > slot.prompt.n_tokens() ||
+                                        it->pos_min < 0 || it->pos_max < it->pos_min || it->pos_max >= batch_pos0) {
+                                    continue;
+                                }
+                                if (ckpt_needs_dft() && it->data_dft.empty()) {
+                                    continue;
+                                }
+                                if (!sj_kvarn_ckpt_reachable(slot.id, *it)) {
+                                    continue;
+                                }
+                                const llama_pos p_restore = std::max(it->pos_min + 1, it->pos_max);
+                                const size_t    n_restore = std::min(slot.prompt.tokens.size_up_to_pos(p_restore), (size_t) it->n_tokens);
+                                if (p_restore > batch_pos0 || n_restore == 0) {
+                                    continue;
+                                }
+                                try {
+                                    if (llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_tgt.size() ||
+                                            (ctx_dft && !it->data_dft.empty() && llama_state_seq_set_data_ext(ctx_dft, it->data_dft.data(), it->data_dft.size(), slot.id,
+                                                    ckpt_needs_dft() ? ckpt_dft_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_dft.size()) ||
+                                            !common_speculative_restore_state(spec.get(), slot.id, it->data_spec)) {
+                                        continue;
+                                    }
+                                    if (sj_kvarn_rm_floor(slot.id, p_restore) != p_restore) {
+                                        continue;
+                                    }
+                                    llama_sj_kvarn_prefill_cut(ctx_tgt, slot.id, p_restore);
+                                    if (ctx_dft) {
+                                        llama_sj_kvarn_prefill_cut(ctx_dft, slot.id, p_restore);
+                                    }
+                                    slot.mem.seq_rm(slot.id, p_restore, -1);
+                                    slot.prompt.tokens.keep_first(n_restore);
+                                    for (auto cit = slot.prompt.checkpoints.begin(); cit != slot.prompt.checkpoints.end(); ) {
+                                        if (cit->pos_max > p_restore || cit->n_tokens > (int64_t) n_restore) {
+                                            slot.ckpt_recycle(*cit);
+                                            cit = slot.prompt.checkpoints.erase(cit);
+                                        } else {
+                                            ++cit;
+                                        }
+                                    }
+                                    recovered = true;
+                                    slot.bump_prompt_state();
+                                    SLT_INF(slot, "prompt read stopped between ubatches: recovered to checkpoint at n_tokens = %zu (%zu checkpoint(s) kept)\n",
+                                            n_restore, slot.prompt.checkpoints.size());
+                                    break;
+                                } catch (const std::exception &) {
+                                    break;
+                                }
+                            }
+                        }
                         SLT_INF(slot, "prompt read stopped between ubatches: the request was cancelled, n_tokens = %d\n", slot.prompt.n_tokens());
                         slot.release();
-                        slot.prompt_clear();
+                        if (!recovered) {
+                            slot.prompt_clear();
+                        }
                         slot.i_batch = -1;
                     }
                 }
