@@ -1276,6 +1276,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         selector_top_k = llama_model_dflash_selector_top_k(model_dft);
         is_dflash2     = selector_top_k > 0;
+        if (is_dspark && is_dflash2) {
+            char arch_buf[32] = {};
+            const bool arch_dflash =
+                llama_model_meta_val_str(model_dft, "general.architecture", arch_buf, sizeof(arch_buf)) >= 0 &&
+                std::strcmp(arch_buf, "dflash") == 0;
+            if (arch_dflash) {
+                LOG_WRN("%s: --spec-type draft-dspark was passed with a DFlash 2 drafter model "
+                        "(general.architecture = \"%s\", selector_top_k = %d); "
+                        "use --spec-type draft-dflash (or omit --spec-type to auto-enable DFlash 2) instead\n",
+                        __func__, arch_buf, selector_top_k);
+            }
+        }
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
         if (const char * env = getenv("LLAMA_DSPINE_NUCLEUS"); is_dflash2 && (env ? atoi(env) != 0 : this->params.dflash2_tune)) {
