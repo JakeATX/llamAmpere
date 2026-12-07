@@ -1436,6 +1436,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                                             opt_given("--spec-draft-n-min-adaptive") ||
                                             opt_given("--spec-chain");
         params.spec_draft_window_explicit = opt_given("--spec-draft-window");
+        params.speculative.draft.attn_window_set = params.spec_draft_window_explicit;
         if (params.split_mode == LLAMA_SPLIT_MODE_REPLICA && params.replicas == 0) {
             throw std::invalid_argument("--split-mode replica cannot be combined with --replicas off");
         }
@@ -1554,16 +1555,6 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 LOG_INF("draft window %d -> %d (cap min(slot ctx %d, %d)%s; LLAMA_DRAFT_WINDOW_CAP=off keeps %d)\n",
                         prev, target, n_slot, cap, target == 0 ? " = full attention" : "", prev);
                 params.speculative.draft.attn_window = target;
-            } else if (target == 0 && prev == 0 && n_slot > 4096) {
-                // Allow fit to step down from full MTP draft attention to a sliding window + 128 sinks
-                // (65536 -> 16384 -> 4096) when full draft KV would force MoE host offload / expert arena
-                // (e.g. Qwen4 1M ctx on 24 GB saves ~367 MiB and keeps all experts on GPU).
-                params.draft_window_ladder.clear();
-                for (int w : {65536, 16384, 4096}) {
-                    if (w < n_slot) {
-                        params.draft_window_ladder.push_back(w);
-                    }
-                }
             }
         } else if ((off || !card_ok) && !win_given("--spec-draft-window") && mtp_head) {
             LOG_INF("draft window %d kept (%s)\n", prev, off ? "draft window cap off" : "small-card preset: the cap waits for the fit to count the draft KV");
