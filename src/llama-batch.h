@@ -235,7 +235,8 @@ public:
     using seq_compat_fn = std::function<bool(llama_seq_id a, llama_seq_id b)>;
     using seq_set_fn    = std::function<bool(const std::vector<llama_seq_id> & seqs)>;
     llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail = 0, const seq_compat_fn & compat = nullptr,
-            const seq_compat_fn & strict = nullptr, uint32_t n_mixed_min = 0, const seq_set_fn & set_ok = nullptr);
+            const seq_compat_fn & strict = nullptr, uint32_t n_mixed_min = 0, const seq_set_fn & set_ok = nullptr,
+            bool allow_seq_gap = false);
 
     // why the last split_equal call left seqs out of its ubatch (SPLIT_CUT_* bits, 0 = nothing left out)
     enum : uint32_t {

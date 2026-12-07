@@ -563,6 +563,8 @@ public:
     ggml_tensor * self_sj_kvarn_desc_edge = nullptr; // tiered body: descriptor of the edge tier (nullptr unless edge layers exist)
     // multi-stream SJ-KVaRN: attended (padded) position count per stream of the ubatch; one FA node per stream
     std::vector<uint32_t> sj_kvarn_n_kv_streams;
+    // [MU24D-NONSEQ] physical stream IDs for the active ubatch (allows non-contiguous multi-slot SJ-KVaRN batches)
+    std::vector<uint32_t> sj_kvarn_streams;
     bool skip_unused = false; // fork: KV-only device-input graphs do not consume attention geometry
     bool tree1seq_live = false; // TREE1SEQ (N5): live tree ubatch (keeps chain and tree graphs distinct)
 
@@ -1777,6 +1779,7 @@ struct llm_graph_context {
         int32_t bits_v = 0;
         bool fused_rot = false; // Q/output rotation inside the FA node (ggml_sj_kvarn_fused_rot_enabled)
         const std::vector<uint32_t> * n_kv_streams = nullptr; // multi-stream: per-stream n_kv (see llm_graph_input_attn_kv)
+        const std::vector<uint32_t> * stream_ids   = nullptr; // [MU24D-NONSEQ] physical stream IDs for non-contiguous ubatches
         ggml_tensor * wush_ao = nullptr; // EXPERIMENTAL WUSH-KV: output transform replacing the inverse Hadamard
         bool inksj = false; // INKKV: Inkling pair-packed heads (ggml-inksj.h marker on the node)
         bool kunrot = false; // INKKV candidate A: K un-rotated in the cache, the node keeps Q un-rotated (ggml-inksj.h)

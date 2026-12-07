@@ -392,6 +392,8 @@ public:
     // SJ-KVaRN region-aware cache (sink + ring rows exact fp16, body sealed into low-bit records)
     //
     bool is_sj_kvarn() const { return sj_kvarn.enabled(); }
+    // [MU24D-NONSEQ] allow non-contiguous multi-slot batches over SJ-KVaRN per-sequence streams (LLAMA_SJ_NONSEQ=0 disables)
+    bool is_sj_kvarn_nonseq_ok() const;
     // SJMTP: a shared-cell cache (Gemma 4 assistant drafter) over an SJ-KVaRN cache: the source cache, else null
     const llama_kv_cache * get_sj_src() const { return other && other->is_sj_kvarn() ? other : nullptr; }
     const llama_sj_kvarn_config & get_sj_kvarn() const { return sj_kvarn; }

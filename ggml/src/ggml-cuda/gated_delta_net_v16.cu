@@ -452,10 +452,12 @@ gated_delta_net_cuda_v16(const float * q,
     }
 }
 
+// Default -1 (unset): enable bit-exact V16 automatically for gdn_replay (emit_ingr) on Ampere+,
+// keeping 1-user non-replay paths untouched. Explicit GGML_CUDA_GDN_V16=0 disables all V16; 1/2/3 force full mode.
 static int v16_mode() {
     static const int mode = [] {
         const char * s = getenv("GGML_CUDA_GDN_V16");
-        return s ? atoi(s) : 0;
+        return (s != nullptr && s[0] != '\0') ? atoi(s) : -1;
     }();
     return mode;
 }
@@ -769,7 +771,11 @@ bool ggml_cuda_gated_delta_net_v16_try(
         const ggml_cuda_gated_delta_net_state_src & state_src, ggml_cuda_pool * pool, cudaStream_t stream,
         bool record_ingr) {
     using namespace gdn_v16;
-    const int mode = v16_mode();
+    const int raw_mode = v16_mode();
+    if (raw_mode == 0) {
+        return false;
+    }
+    const int mode = (raw_mode < 0) ? (emit_ingr ? 1 : 0) : raw_mode;
     if (mode <= 0 || S_v != 128 || n_tokens < 1 || (emit_ingr && !keep_rs)) {
         return false;
     }
