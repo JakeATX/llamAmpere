@@ -2033,20 +2033,25 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 fit_status = run_fit(allow_kv_share_stepdown);
             };
             uint32_t cpu_moe_limit = UINT32_MAX;
+            bool need_arena_off = false;
             bool checked_old_window = false;
             for (size_t i = 0; i <= ladder.size(); i++) {
                 const int32_t w = params.speculative.draft.attn_window;
-                if (!checked_old_window && i < ladder.size() && fits() && moe_placement.n_cpu_moe > 0) {
+                if (!checked_old_window && i < ladder.size() && fits() &&
+                        (moe_placement.n_cpu_moe > 0 || params.moe_cache.fit_selected)) {
                     checked_old_window = true;
                     const uint32_t n_ctx = cparams.n_ctx;
                     fit_window(ladder.back());
-                    if (fits() && cparams.n_ctx == n_ctx && common_get_env("LLAMA_MOE_ARENA") == "off") {
-                        cpu_moe_limit = moe_placement.n_cpu_moe;
+                    if (fits() && cparams.n_ctx == n_ctx && !params.moe_cache.fit_selected &&
+                            common_get_env("LLAMA_MOE_ARENA") == "off") {
+                        cpu_moe_limit  = moe_placement.n_cpu_moe;
+                        need_arena_off = true;
                     }
                     fit_window(w);
                 }
-                const bool keeps_experts = cpu_moe_limit == UINT32_MAX ||
-                    (moe_placement.n_cpu_moe <= cpu_moe_limit && common_get_env("LLAMA_MOE_ARENA") == "off");
+                const bool keeps_experts = (cpu_moe_limit == UINT32_MAX && !need_arena_off) ||
+                    (moe_placement.n_cpu_moe <= cpu_moe_limit && !params.moe_cache.fit_selected &&
+                     common_get_env("LLAMA_MOE_ARENA") == "off");
                 if (fits() && (keeps_experts || i == ladder.size())) {
                     COM_INF("draft window %d fits (ctx %u kept, margin verified)\n", w, cparams.n_ctx);
                     break;
