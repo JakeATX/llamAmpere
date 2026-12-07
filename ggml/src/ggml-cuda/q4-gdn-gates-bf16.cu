@@ -15,9 +15,23 @@
 
 namespace {
 
-static constexpr int Q4_GDNG_BF16_MAX_T = 8;
-static constexpr int Q4_GDNG_BF16_NT    = 128;
-static constexpr int Q4_GDNG_BF16_NW    = Q4_GDNG_BF16_NT / WARP_SIZE;
+static constexpr int Q4_GDNG_BF16_MAX_T      = 8;
+static constexpr int Q4_GDNG_BF16_MAX_T_WIDE = 32;
+static constexpr int Q4_GDNG_BF16_NT         = 128;
+static constexpr int Q4_GDNG_BF16_NW         = Q4_GDNG_BF16_NT / WARP_SIZE;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool q4_gdng_mu_wide_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("GGML_CUDA_Q4_MU_WIDE");
+        if (e == nullptr || e[0] == '\0') {
+            return true;
+        }
+        return std::atoi(e) != 0;
+    }();
+    return on;
+}
+#endif
 
 static __device__ __forceinline__ float q4_gdng_bf16_opaque(float v) {
 #if defined(__CUDA_ARCH__)
@@ -130,6 +144,110 @@ static __global__ void __launch_bounds__(Q4_GDNG_BF16_NT, 4) q4_gdn_gates_bf16_k
 #endif
 }
 
+static __global__ void __launch_bounds__(Q4_GDNG_BF16_NT, 4) q4_gdn_gates_bf16_wide_kernel(
+        const nv_bfloat16 * __restrict__ w_alpha,
+        const nv_bfloat16 * __restrict__ w_beta,
+        const float       * __restrict__ y,
+        const float       * __restrict__ dt,
+        const float       * __restrict__ a,
+        float             * __restrict__ gate,
+        float             * __restrict__ beta,
+        const int                        nchunks,
+        const int                        nrows,
+        const int                        T_total,
+        const int64_t                    stride_row_alpha,
+        const int64_t                    stride_row_beta,
+        const int64_t                    stride_col_y4) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    NO_DEVICE_CODE;
+#else
+    ggml_cuda_pdl_sync();
+
+    const int  bidx    = (int) blockIdx.x;
+    const int  t0      = (int) blockIdx.y * 8;
+    const int  t_cnt   = (T_total - t0 < 8) ? (T_total - t0) : 8;
+    const bool is_beta = bidx >= nrows;
+    const int  row     = is_beta ? (bidx - nrows) : bidx;
+    const int  tid     = (int) threadIdx.x;
+    const int  warp    = tid / WARP_SIZE;
+    const int  lane    = tid % WARP_SIZE;
+
+    const uint4 * xr = (const uint4 *) (is_beta
+        ? (w_beta  + (int64_t) row * stride_row_beta)
+        : (w_alpha + (int64_t) row * stride_row_alpha));
+    const float4 * y4 = (const float4 *) y + (int64_t) t0 * stride_col_y4;
+
+    float acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        acc[j] = 0.0f;
+    }
+
+#pragma unroll 2
+    for (int c = tid; c < nchunks; c += Q4_GDNG_BF16_NT) {
+        const uint4 w = __ldg(xr + c);
+        const uint32_t wu[4] = { w.x, w.y, w.z, w.w };
+        float wf[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            wf[2 * i + 0] = __uint_as_float(wu[i] << 16);
+            wf[2 * i + 1] = __uint_as_float(wu[i] & 0xFFFF0000u);
+        }
+
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (j < t_cnt) {
+                const int64_t base = (int64_t) j * stride_col_y4 + (int64_t) c * 2;
+                const float4 y0 = __ldg(y4 + base + 0);
+                const float4 y1 = __ldg(y4 + base + 1);
+                acc[j] = fmaf(wf[0], y0.x, acc[j]);
+                acc[j] = fmaf(wf[1], y0.y, acc[j]);
+                acc[j] = fmaf(wf[2], y0.z, acc[j]);
+                acc[j] = fmaf(wf[3], y0.w, acc[j]);
+                acc[j] = fmaf(wf[4], y1.x, acc[j]);
+                acc[j] = fmaf(wf[5], y1.y, acc[j]);
+                acc[j] = fmaf(wf[6], y1.z, acc[j]);
+                acc[j] = fmaf(wf[7], y1.w, acc[j]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+#pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
+            acc[j] += __shfl_xor_sync(0xFFFFFFFFu, acc[j], off, WARP_SIZE);
+        }
+    }
+
+    __shared__ float part[Q4_GDNG_BF16_NW][8];
+    if (lane == 0) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            part[warp][j] = acc[j];
+        }
+    }
+    __syncthreads();
+
+    if (tid < t_cnt) {
+        float val = part[0][tid];
+#pragma unroll
+        for (int k = 1; k < Q4_GDNG_BF16_NW; ++k) {
+            val += part[k][tid];
+        }
+        val = q4_gdng_bf16_opaque(val);
+        const int64_t out_idx = (int64_t) (t0 + tid) * nrows + row;
+        if (is_beta) {
+            beta[out_idx] = 1.0f / (1.0f + expf(-val));
+        } else {
+            const float x  = q4_gdng_bf16_opaque(val + dt[row]);
+            const float sp = q4_gdng_bf16_opaque((x > 20.0f) ? x : logf(1.0f + expf(x)));
+            gate[out_idx] = sp * a[row];
+        }
+    }
+#endif
+}
+
 template <int T>
 static void q4_gdn_gates_bf16_launch(
         const nv_bfloat16 * w_alpha,
@@ -205,8 +323,9 @@ bool ggml_cuda_q4_gdn_gates_bf16_supported(
     }
     const int64_t K = w_alpha->ne[0];
     const int64_t T = y->ne[1];
+    const int64_t max_t = q4_gdng_mu_wide_enabled() ? Q4_GDNG_BF16_MAX_T_WIDE : Q4_GDNG_BF16_MAX_T;
     if (nrows < 1 || nrows > 1024 || K < 8 || (K % 8) != 0 || y->ne[0] != K ||
-            T < 1 || (!any_width && T > Q4_GDNG_BF16_MAX_T) ||
+            T < 1 || (!any_width && T > max_t) ||
             w_beta->ne[0] != K ||
             row_off_alpha < 0 || row_off_alpha + nrows > w_alpha->ne[1] ||
             row_off_beta  < 0 || row_off_beta  + nrows > w_beta->ne[1] ||
@@ -279,7 +398,21 @@ void ggml_cuda_q4_gdn_gates_bf16(
     float             * b_ptr  = (float *) beta->data;
     cudaStream_t        stream = ctx.stream();
 
-    switch ((int) y->ne[1]) {
+    const int T = (int) y->ne[1];
+    if (T >= 9 && T <= Q4_GDNG_BF16_MAX_T_WIDE) {
+        static std::atomic<bool> logged_wide{false};
+        if (!logged_wide.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[Q4_MU_WIDE] GDNG_BF16 engaged (K=%lld, nrows=%lld, T=%d)\n",
+                (long long) w_alpha->ne[0], (long long) nrows, T);
+        }
+        const dim3 grid((unsigned) (2 * nrows), (unsigned) ((T + 7) / 8), 1);
+        q4_gdn_gates_bf16_wide_kernel<<<grid, Q4_GDNG_BF16_NT, 0, stream>>>(
+            wa_ptr, wb_ptr, y_ptr, dt_ptr, a_ptr, g_ptr, b_ptr,
+            nchunks, (int) nrows, T, stride_row_alpha, stride_row_beta, stride_col_y4);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    switch (T) {
         case 1: q4_gdn_gates_bf16_launch<1>(wa_ptr, wb_ptr, y_ptr, dt_ptr, a_ptr, g_ptr, b_ptr, nchunks, (int) nrows, stride_row_alpha, stride_row_beta, stride_col_y4, stream); break;
         case 2: q4_gdn_gates_bf16_launch<2>(wa_ptr, wb_ptr, y_ptr, dt_ptr, a_ptr, g_ptr, b_ptr, nchunks, (int) nrows, stride_row_alpha, stride_row_beta, stride_col_y4, stream); break;
         case 3: q4_gdn_gates_bf16_launch<3>(wa_ptr, wb_ptr, y_ptr, dt_ptr, a_ptr, g_ptr, b_ptr, nchunks, (int) nrows, stride_row_alpha, stride_row_beta, stride_col_y4, stream); break;

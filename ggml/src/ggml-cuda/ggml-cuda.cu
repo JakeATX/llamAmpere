@@ -176,6 +176,7 @@
 #include "ggml-cuda/ait5a16.cuh"
 #include "ggml-cuda/ai4-swiglu-epi.cuh"
 #include "ggml-cuda/ai4-qwen4-moeglu.cuh"
+#include "ggml-cuda/vgemv-exp.cuh"
 #include "ggml-cuda/ait-mm.cuh"
 #include "ggml-cuda/ait-pf-do.cuh"
 #include "ggml-cuda/exl3.cuh"
@@ -5507,6 +5508,10 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         }
     }
 
+    if (ggml_cuda_vgemv_exp_wide_supported(cc, warp_size, src0, src1, dst->src[2], dst, nullptr)) {
+        return false;
+    }
+
     if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
         return false;
     }
@@ -5603,6 +5608,10 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     return;
                 }
             }
+        }
+
+        if (ggml_cuda_vgemv_exp_wide_try(ctx, src0, src1, ids, dst, nullptr)) {
+            return;
         }
 
         if (ggml_cuda_wstable_nvfp4_mmid_try(ctx, dst)) {
@@ -13060,7 +13069,7 @@ static bool ggml_cuda_match_q4p_gdn_gates(const ggml_cgraph * cgraph, int i, int
         return false;
     }
     ggml_tensor * y = node->src[1];
-    if (y->type != GGML_TYPE_F32 || y->ne[1] < 1 || (!any_width && y->ne[1] > 8) ||
+    if (y->type != GGML_TYPE_F32 || y->ne[1] < 1 || (!any_width && y->ne[1] > (is_bf16 ? 32 : 8)) ||
             ggml_get_op_params_i32(node, 1) != GGML_HINT_NONE ||
             ggml_cuda_bf16_det_takes(node->src[0]) || ggml_cuda_q8p_is(node->src[0])) {
         return false;
@@ -13222,19 +13231,23 @@ static int ggml_cuda_try_fuse_q4p_gdn_gates(ggml_backend_cuda_context & ctx, ggm
             return -1;
         }
     } else {
-        // For BF16, require FROWS route (T >= 2) and native nv_bfloat16 NT=128 order for exact 0-ULP replay.
+        // For BF16, require FROWS route (T=2..8) for 0-ULP replay, or allow MMF/OTHER route at T=9..32
+        // (mode == 1) where q4_gdn_gates_bf16_wide_kernel runs exact F32 FMA matching FROWS.
         if (m.y->ne[1] < 2) {
             return -1;
         }
+        const bool allow_wide_mmf = (mode == 1) && (m.y->ne[1] > 8);
         const auto r0 = ggml_cuda_mul_mat_route(m.mm0->src[0], m.mm0->src[1], m.mm0, cc, warp_size);
-        if (r0 != GGML_CUDA_MM_ROUTE_FROWS ||
-                !ggml_cuda_frows_bf16_native_128(ggml_get_op_params_i32(m.mm0, 0))) {
+        const bool r0_ok = (r0 == GGML_CUDA_MM_ROUTE_FROWS && ggml_cuda_frows_bf16_native_128(ggml_get_op_params_i32(m.mm0, 0))) ||
+                           (allow_wide_mmf && (r0 == GGML_CUDA_MM_ROUTE_MMF || r0 == GGML_CUDA_MM_ROUTE_OTHER));
+        if (!r0_ok) {
             return -1;
         }
         if (m.mm1 != nullptr) {
             const auto r1 = ggml_cuda_mul_mat_route(m.mm1->src[0], m.mm1->src[1], m.mm1, cc, warp_size);
-            if (r1 != GGML_CUDA_MM_ROUTE_FROWS ||
-                    !ggml_cuda_frows_bf16_native_128(ggml_get_op_params_i32(m.mm1, 0))) {
+            const bool r1_ok = (r1 == GGML_CUDA_MM_ROUTE_FROWS && ggml_cuda_frows_bf16_native_128(ggml_get_op_params_i32(m.mm1, 0))) ||
+                               (allow_wide_mmf && (r1 == GGML_CUDA_MM_ROUTE_MMF || r1 == GGML_CUDA_MM_ROUTE_OTHER));
+            if (!r1_ok) {
                 return -1;
             }
         }
@@ -20831,6 +20844,24 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
+            }
+
+            if (op == GGML_OP_MUL_MAT_ID && ids != nullptr) {
+                const ggml_glu_op gop = ggml_get_glu_op(glu);
+                const bool oai_ok = (gop != GGML_GLU_OP_SWIGLU_OAI) ||
+                    (ggml_get_op_params_f32(glu, 2) == 1.702f && ggml_get_op_params_f32(glu, 3) == 7.0f);
+                if (oai_ok && ggml_cuda_should_fuse_mul_mat(up, gate, glu)) {
+                    ggml_cuda_mm_fusion_args_host fusion_data{};
+                    fusion_data.gate      = gate->src[0];
+                    fusion_data.glu_op    = gop;
+                    fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
+                    if (ggml_cuda_vgemv_exp_wide_try(*cuda_ctx, src0, src1, ids, glu, &fusion_data)) {
+                        cuda_ctx->fusion_stats.mul_mat_glu++;
+                        fused_mul_mat_vec = true;
+                        fused_node_count  = 3;
+                        break;
+                    }
+                }
             }
 
             if (src0->type == GGML_TYPE_AI65NL && op == GGML_OP_MUL_MAT) {

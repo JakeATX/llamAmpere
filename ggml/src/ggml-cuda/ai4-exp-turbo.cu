@@ -48,6 +48,17 @@ static bool turbo_enabled() {
 // [MU-GROUPS-EXP] GGML_CUDA_MU_GROUPS_EXPERTS (default 1 = expert ops follow GGML_CUDA_MU_GROUPS like the other ops):
 // 0 = the expert MUL_MAT_ID of a 9..32-row batch is never split into row groups, so it keeps the whole-batch path (one
 // read per expert touched by any row, across all sequences) while dense, router and head ops are still grouped
+static bool q4_mu_wide_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("GGML_CUDA_Q4_MU_WIDE");
+        if (e == nullptr || e[0] == '\0') {
+            return true;
+        }
+        return std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 static bool mu_groups_experts() {
     static const bool v = env_int("GGML_CUDA_MU_GROUPS_EXPERTS", 1) != 0;
     return v;
@@ -869,6 +880,18 @@ bool ggml_cuda_ai4_exp_turbo_try(
         }
     };
     if (n_tok <= 8 && n_pairs <= 64 && group_small != 1) {
+        launch_direct_rows(0, n_tok);
+        return true;
+    }
+    // [Q4_MU_WIDE] 9..32-row multi-user verify (n_pairs <= 256): run zero-idmap direct-grouped dgroup
+    // (including Q4F-DGROUP-M4 no-split-K K=512) instead of Regime 2 idmap + Split-K.
+    if (group_small == 2 && ai4_exp_turbo::q4_mu_wide_enabled() &&
+            n_tok > 8 && n_tok <= 32 && n_pairs <= 256 && ggml_cuda_mu_group_count(n_tok) == 0) {
+        static std::atomic<bool> logged_wide{false};
+        if (!logged_wide.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[Q4_MU_WIDE] EXP_DGROUP engaged (type=%s M=%d K=%d n_used=%d n_tok=%d n_pairs=%lld)\n",
+                          ggml_type_name(t), M, K, n_used, n_tok, (long long) n_pairs);
+        }
         launch_direct_rows(0, n_tok);
         return true;
     }

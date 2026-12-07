@@ -5454,11 +5454,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         if (sj_kvarn_pending.body != nullptr && k->ne[3] > 1) {
             // SJ-KVaRN with several streams (one per sequence) in the ubatch: one FA node per stream, each with its
-            // own descriptor row (sealed end, ring state, group table) and its own attended length, exactly the
-            // node a single-sequence cache builds for that stream; the outputs are concatenated stream-major
+            // own descriptor row (sealed end, ring state, group table), per-stream QSA selection slice (src[7]), and its
+            // own attended length, matching the single-sequence node; the outputs are concatenated stream-major
             const int64_t ns = k->ne[3];
             const bool packed_mask = kq_mask->type == GGML_TYPE_I32;
             const int64_t mask_width = kq_mask->ne[0]*(packed_mask ? 32 : 1);
+            GGML_ASSERT(fa_sel_rows == nullptr && "multi-stream SJ-KVaRN does not support QSA selected rows (FA src[8])");
+            GGML_ASSERT(fa_kv_rows_counts == nullptr && "multi-stream SJ-KVaRN does not support kv_rows counts");
             GGML_ASSERT(sj_kvarn_pending.n_kv_streams && (int64_t) sj_kvarn_pending.n_kv_streams->size() == ns);
             ggml_tensor * desc = sj_kvarn_pending.desc;
             GGML_ASSERT(desc->ne[1] == ns && v->ne[3] == ns &&
@@ -5481,21 +5483,24 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 // ragged: stream s owns rows [r0, r0 + nr) of the one plane (q and mask)
                 const int64_t r0 = ragged ? (int64_t) ubatch.set_first((uint32_t) s) : 0;
                 const int64_t nr = ragged ? (int64_t) ubatch.set_rows((uint32_t) s) : q->ne[1];
+                const int64_t tok0 = ragged ? r0 : s * nr;
                 ggml_tensor * q_s = ggml_view_4d(ctx0, q, q->ne[0], nr, q->ne[2], 1, q->nb[1], q->nb[2], q->nb[3],
                         ragged ? r0*q->nb[1] : s*q->nb[3]);
                 ggml_tensor * k_s = ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], 1, k->nb[1], k->nb[2], k->nb[3], s*k->nb[3]);
                 ggml_tensor * v_s = ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], 1, v->nb[1], v->nb[2], v->nb[3], s*v->nb[3]);
-                if (sj_kvarn_mask_src != kq_mask) {
+                if (sj_kvarn_mask_src != kq_mask || (int64_t) sj_kvarn_mask_s.size() != ns) {
                     sj_kvarn_mask_src = kq_mask;
                     sj_kvarn_mask_s.assign(ns, nullptr);
                 }
                 GGML_ASSERT((int64_t) sj_kvarn_mask_s.size() == ns);
                 ggml_tensor * m_s = sj_kvarn_mask_s[s];
                 const int64_t mask_cols = packed_mask ? (n_kv_s + 31)/32 : n_kv_s;
-                if (m_s == nullptr || m_s->ne[0] != mask_cols) {
+                const size_t mask_align = packed_mask ? sizeof(uint32_t) : 16;
+                if (m_s == nullptr || m_s->ne[0] != mask_cols || m_s->ne[1] != (ragged ? nr : kq_mask->ne[1])) {
                     m_s = ggml_view_4d(ctx0, kq_mask, mask_cols, ragged ? nr : kq_mask->ne[1], kq_mask->ne[2], 1,
                             kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], ragged ? r0*kq_mask->nb[1] : s*kq_mask->nb[3]);
-                    if (!ggml_is_contiguous(m_s)) {
+                    // ggml_is_contiguous returns true for single-row views even when nb[1] or view_offs is misaligned.
+                    if (!ggml_is_contiguous(m_s) || (m_s->nb[1] % mask_align) != 0 || (m_s->view_offs % mask_align) != 0) {
                         m_s = ggml_cont(ctx0, m_s);
                     }
                     sj_kvarn_mask_s[s] = m_s;
@@ -5507,6 +5512,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
                 ggml_flash_attn_ext_set_n_kv_max(c, static_cast<int32_t>(n_kv_max));
                 ggml_prec_set_acc(c, GGML_PREC_F32);
+                if (ggml_tensor * sel = sj_kvarn_pending.selected) {
+                    GGML_ASSERT(sel->type == GGML_TYPE_I32 && sel->ne[2] == 1 && sel->ne[3] == 1);
+                    GGML_ASSERT(sel->nb[0] == sizeof(int32_t) && tok0 >= 0 && tok0 + nr <= sel->ne[1]);
+                    c->src[7] = ggml_view_2d(ctx0, sel, sel->ne[0], nr, sel->nb[1], (size_t) tok0 * sel->nb[1]);
+                }
                 ggml_flash_attn_ext_set_sj_kvarn(c, sj_kvarn_pending.body, d_s,
                         sj_kvarn_pending.bits_k, sj_kvarn_pending.bits_v, n_kv_s);
                 const int64_t q_rows_s = ragged ? nr : q->ne[1];

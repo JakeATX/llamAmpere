@@ -5042,7 +5042,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
                             /* filter_idx        */ std::move(filter_idx),
-                            /* sj_kvarn          */ params.sj_kvarn);
+                            /* sj_kvarn          */ params.sj_kvarn,
+                            /* idx_ring_win      */ std::max(cparams.n_ubatch, cparams.n_batch));
 
                         if (draft_window) {
                             mem->set_swa_sink(cparams.draft_attn_sink);
