@@ -1285,16 +1285,46 @@ static bool ggml_gallocr_reserve_buffers_impl(ggml_gallocr_t galloc) {
                     // its next alloc_graph re-initializes them against the new base, and the epoch bump tells callers
                     // that reuse an allocated graph without alloc_graph (llama graph reuse) to allocate again.
                     // The old buffer is freed only when no other allocator still references it.
-                    struct vbuffer * nb = ggml_vbuffer_alloc_max(galloc->bufts[i], galloc->buf_tallocs[i], db, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
-                    // GGML_ALLOC_DONOR_REGROW=1 (opt-in): when growing fails and only the donor holds the old buffer,
-                    // release it and allocate the grown one in its place (default: allocate privately, as before)
+                    // GGML_ALLOC_DONOR_REGROW=0 (kill switch, default on): when only the donor holds the old buffer and
+                    // there is no room for both the old and grown buffers simultaneously, release the old buffer first
+                    // and allocate the grown one in its place (matching --fit's incremental compute-growth accounting).
                     const char * regrow_env = getenv("GGML_ALLOC_DONOR_REGROW");
-                    const bool regrow_in_place = regrow_env != NULL && atoi(regrow_env) != 0;
-                    if (nb == NULL && db->refs == 1 && regrow_in_place) {
+                    const bool regrow_in_place = !(regrow_env != NULL && regrow_env[0] != '\0' && atoi(regrow_env) == 0);
+                    const size_t old_size = ggml_vbuffer_size(db);
+                    size_t grown_size = 0;
+                    for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
+                        const size_t need = c < galloc->buf_tallocs[i]->n_chunks ? ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c) : 0;
+                        const size_t cap  = ggml_vbuffer_chunk_size(db, c);
+                        if (c >= galloc->buf_tallocs[i]->n_chunks && db->chunks[c] == NULL) {
+                            break;
+                        }
+                        const size_t chunk_sz = need > cap ? need : cap;
+                        grown_size = chunk_sz > SIZE_MAX - grown_size ? SIZE_MAX : grown_size + chunk_sz;
+                    }
+                    bool have_dev_mem = false;
+                    bool fits_with_release = true;
+                    bool skip_simultaneous = false;
+                    if (regrow_in_place && db->refs == 1 && old_size > 0 && !ggml_backend_buft_is_host(galloc->bufts[i])) {
+                        ggml_backend_dev_t dev = ggml_backend_buft_get_device(galloc->bufts[i]);
+                        if (dev != NULL) {
+                            size_t dev_free = 0, dev_total = 0;
+                            ggml_backend_dev_memory(dev, &dev_free, &dev_total);
+                            if (dev_total > 0) {
+                                have_dev_mem = true;
+                                const size_t margin = (size_t) 64 << 20;
+                                const bool tight = dev_free < margin || dev_free - margin < grown_size;
+                                fits_with_release = old_size >= grown_size || dev_free >= grown_size - old_size;
+                                if (tight && fits_with_release) {
+                                    skip_simultaneous = true;
+                                }
+                            }
+                        }
+                    }
+                    struct vbuffer * nb = skip_simultaneous ? NULL : ggml_vbuffer_alloc_max(galloc->bufts[i], galloc->buf_tallocs[i], db, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                    if (nb == NULL && db->refs == 1 && regrow_in_place && old_size > 0 && (!have_dev_mem || fits_with_release)) {
                         // no room for the old and the grown buffer at once (a nearly full card): when only the donor
                         // holds the old buffer, release it first and allocate the grown one in its place. The
                         // donor's graphs are stale either way (epoch bump below); its contents are scratch.
-                        const size_t old_size = ggml_vbuffer_size(db);
                         size_t caps[GGML_VBUFFER_MAX_CHUNKS] = {0};
                         int n_caps = 0;
                         for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS && db->chunks[c] != NULL; c++) {
@@ -1330,25 +1360,64 @@ static bool ggml_gallocr_reserve_buffers_impl(ggml_gallocr_t galloc) {
                             }
                         }
                         if (nb != NULL) {
+                            bool linked_donor = false;
                             for (int j = 0; j < galloc->donor->n_buffers; j++) {
                                 if (donor_slot[j]) {
                                     galloc->donor->buffers[j] = nb;
-                                    nb->refs++;
+                                    linked_donor = true;
                                 }
+                            }
+                            if (linked_donor) {
+                                nb->refs++;
                             }
                             galloc->buffers[i] = nb;
                             GGML_LOG_INFO("%s: donor %s compute buffer too small (%.02f MiB < %.02f MiB needed): released and regrown to %.02f MiB, shared\n",
                                 __func__, ggml_backend_buft_name(galloc->bufts[i]), old_size / 1024.0 / 1024.0, new_size / 1024.0 / 1024.0,
                                 ggml_vbuffer_size(nb) / 1024.0 / 1024.0);
-                            continue;
+                        } else {
+                            GGML_LOG_WARN("%s: donor %s compute buffer released but the grown buffer (%.02f MiB) could not be allocated\n",
+                                __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size / 1024.0 / 1024.0);
+                            // best-effort restore of the donor's original buffer so caller fallbacks keep donor sharing intact
+                            struct vbuffer * restored = (struct vbuffer *) calloc(1, sizeof(struct vbuffer));
+                            if (restored != NULL) {
+                                restored->refs = 1;
+                                for (int c = 0; c < n_caps; c++) {
+                                    restored->chunks[c] = ggml_backend_buft_alloc_buffer(galloc->bufts[i], caps[c]);
+                                    if (restored->chunks[c] == NULL) {
+                                        ggml_vbuffer_free(restored);
+                                        restored = NULL;
+                                        break;
+                                    }
+                                    ggml_backend_buffer_set_usage(restored->chunks[c], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                                }
+                            }
+                            if (restored != NULL) {
+                                bool linked_restore = false;
+                                for (int j = 0; j < galloc->donor->n_buffers; j++) {
+                                    if (donor_slot[j]) {
+                                        galloc->donor->buffers[j] = restored;
+                                        linked_restore = true;
+                                    }
+                                }
+                                if (linked_restore) {
+                                    db = restored;
+                                } else {
+                                    ggml_vbuffer_free(restored);
+                                }
+                            } else {
+                                // donor buffer slot is NULL: invalidate donor's cached graph plan so next alloc_graph re-reserves,
+                                // and fail cleanly rather than stealing VRAM for a private recipient buffer
+                                galloc->donor->n_nodes = 0;
+                                galloc->donor->n_leafs = 0;
+                                GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu after releasing donor buffer\n",
+                                    __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
+                                return false;
+                            }
                         }
-                        GGML_LOG_WARN("%s: donor %s compute buffer released but the grown buffer (%.02f MiB) could not be allocated\n",
-                            __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size / 1024.0 / 1024.0);
                     }
                     if (db == NULL) {
-                        // released above and not regrown: the private allocation below reports the failure
+                        // released and regrown above (galloc->buffers[i] == nb)
                     } else if (nb != NULL) {
-                        const size_t old_size = ggml_vbuffer_size(db);
                         for (int j = 0; j < galloc->donor->n_buffers; j++) {
                             if (galloc->donor->buffers[j] == db) {
                                 galloc->donor->buffers[j] = nb;
@@ -1485,8 +1554,8 @@ static void ggml_gallocr_init_tensor(ggml_gallocr_t galloc, struct ggml_tensor *
 static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_tensor * node, struct tensor_alloc * talloc) {
     size_t node_size = 0;
     if (!node->data && !node->view_src) {
-        // If we previously had data but don't now then reallocate
-        if (talloc->buffer_id < 0) {
+        // If we previously had data (or a backing buffer) but don't now then reallocate
+        if (talloc->buffer_id < 0 || galloc->buffers[talloc->buffer_id] == NULL) {
             return false;
         }
         node_size = ggml_backend_buft_get_alloc_size(galloc->bufts[talloc->buffer_id], node);

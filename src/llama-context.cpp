@@ -4001,6 +4001,9 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         resolve(llm_fused_op_flash_attn_probe, cparams.flash_attn);
         cparams.auto_fa = false;
     }
+    if (!cparams.flash_attn && model.arch == LLM_ARCH_QWEN4EXP && model.hparams.indexer_top_k > 0) {
+        throw std::runtime_error("Qwen4 QSA sparse attention requires Flash Attention (-fa on or -fa auto)");
+    }
 
     // the fallback attends to the whole unified cache with a dense mask
     if (cparams.auto_fkvr) {
@@ -9656,18 +9659,23 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             const long v = e && e[0] ? strtol(e, nullptr, 10) : 256;
             return (size_t) std::max(64l, v) << 20;
         }();
-        // fork (SMALLFIT / --fit-target): keep fit_margin_free_mib + 128 MiB guard free at decode (+ 64 MiB vision scratch)
+        // fork (SMALLFIT / --fit-target): keep fit_margin_free_mib + 128 MiB guard free at decode (+ 64 MiB vision scratch).
+        // Multi-slot (-np > 1) decode reserves scale roughly linearly with slots, so reserve extra per slot above boot.
         const llama_smallfit_cfg sf = llama_smallfit_get();
         const char * mmproj_loan_env = getenv("LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB");
         const size_t mmproj_scratch = (mmproj_loan_env && mmproj_loan_env[0] && atof(mmproj_loan_env) > 0.0)
                 ? (size_t(64) << 20)
+                : 0;
+        const size_t slot_loan_extra = cparams.n_parallel > 1
+                ? (size_t) (cparams.n_parallel - 1) * (size_t(640) << 20)
                 : 0;
         const size_t fit_keep_bytes = cparams.fit_margin_free_mib > 0
                 ? ((((size_t) cparams.fit_margin_free_mib + 128u) << 20) + mmproj_scratch)
                 : 0;
         // fork (PROMPTOOM): + 512 MiB once a cut was needed (another process grabs VRAM: keep room for the prompt rows
         // and the CUDA pool beside the cache instead of cutting it again on every request)
-        const size_t loan_margin = std::max(llama_smallfit_loan_margin(sf, loan_margin_base), fit_keep_bytes) + prompt_oom_extra;
+        const size_t loan_margin = std::max(llama_smallfit_loan_margin(sf, loan_margin_base), fit_keep_bytes) +
+                slot_loan_extra + prompt_oom_extra;
         auto gpu_free = [&]() {
             size_t free = 0, total = 0;
             for (ggml_backend_t backend : backend_ptrs) {
@@ -9682,6 +9690,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         };
         const size_t size0 = moe_cache->size();
         bool grown = false;
+        bool skip_refill = false;
         size_t headroom_want = 0; // fork (ING-S1c item 1): the refill's own size when the banks were prearmed at the cap
         // fork (PLOAN): the kept bank pages count as free, as with the whole cache lent (the same resize as PLOAN off)
         const bool ploan_part = llama_ink_ploan_on() && moe_cache->partial();
@@ -9732,14 +9741,34 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             sized = sized || ploan_keep || (want > ink_loan_boot && moe_cache->resize(want));
             if (sized) {
                 grown = moe_cache->size() > ink_loan_boot;
-            } else {
-                moe_cache->resize(ink_loan_boot);
+            } else if (want < (size_t(256) << 20)) {
+                skip_refill = true;
+                if (ploan_part) {
+                    moe_cache->suspend();
+                }
+            } else if (want < ink_loan_boot) {
+                if (!moe_cache->resize(want)) {
+                    skip_refill = true;
+                    if (ploan_part) {
+                        moe_cache->suspend();
+                    }
+                }
+            } else if (!moe_cache->resize(ink_loan_boot) && moe_cache->size() > want) {
+                skip_refill = true;
+                if (ploan_part) {
+                    moe_cache->suspend();
+                }
             }
             if (!grown) {
                 ink_swa_set(false, "loan not grown");
             }
-            LLAMA_LOG_WARN("%s: [CACHELOAN] resize %.0f -> %.0f MiB (free %.0f MiB at the %u-row reserve, margin %.0f MiB)\n", __func__,
-                    size0/1048576.0, moe_cache->size()/1048576.0, free/1048576.0, ink_loan_rows, loan_margin/1048576.0);
+            if (skip_refill) {
+                LLAMA_LOG_WARN("%s: [CACHELOAN] resize %.0f -> 0 MiB (suspended; free %.0f MiB at the %u-row reserve, margin %.0f MiB)\n", __func__,
+                        size0/1048576.0, free/1048576.0, ink_loan_rows, loan_margin/1048576.0);
+            } else {
+                LLAMA_LOG_WARN("%s: [CACHELOAN] resize %.0f -> %.0f MiB (free %.0f MiB at the %u-row reserve, margin %.0f MiB)\n", __func__,
+                        size0/1048576.0, moe_cache->size()/1048576.0, free/1048576.0, ink_loan_rows, loan_margin/1048576.0);
+            }
         } else if (ink_loan && defer_peer_loan) {
             if (moe_cache->size() != ink_loan_boot) {
                 moe_cache->resize(ink_loan_boot);
@@ -9786,7 +9815,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             }
             return r;
         };
-        bool ok = resume();
+        bool ok = !skip_refill && resume();
         if (!ok && headroom_want > 0) {
             // fork (ING-S1c item 1 rev3): the cap-sized VMM banks did not allocate. The cache disarmed and allocated nothing
             // (no cap-sized plain banks): the plain refill size, as with the flag unset, then the fallback below.
@@ -9804,7 +9833,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             LLAMA_LOG_WARN("%s: [CACHELOAN] resize back to %.0f MiB: the grown banks did not allocate\n", __func__, moe_cache->size()/1048576.0);
             ok = resume();
         }
-        if (!ok && ink_loan) {
+        if (!ok && ink_loan && !skip_refill) {
             // fork (ELASTICON): the boot size did not allocate either (another process took VRAM): a smaller cache from the
             // free VRAM less the margin, halved up to 3 times, before decode falls back to host experts for the whole cache
             // PROMPTOOM (flag on): the boot size not allocating means another process holds VRAM: keep 512 MiB more free
@@ -9817,7 +9846,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             const size_t margin_b = loan_margin + (oom_flag && loan_margin < prompt_oom_extra + loan_margin_base ? prompt_oom_extra : 0);
             target = target > margin_b ? target - margin_b : 0;
             const size_t size_b = moe_cache->size();
-            for (int i = 0; i < 4 && !ok && target > 0 && target < size_b; ++i, target /= 2) {
+            for (int i = 0; i < 4 && !ok && target >= (size_t(256) << 20) && target < size_b; ++i, target /= 2) {
                 ok = moe_cache->resize(target) && resume(); // the refill's own upload path (pinned staging, timed)
             }
             if (ok) {
@@ -17806,6 +17835,17 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
         }
         if (model->get_split_state_ud.n_devices == 1) {
             LLAMA_LOG_WARN("%s: SPLIT_MODE_TENSOR being used for a single device is not recommended\n", __func__);
+        }
+    }
+
+    if (model->arch == LLM_ARCH_QWEN4EXP && model->hparams.indexer_top_k > 0) {
+        if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
+            LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for Qwen4 QSA attention\n", __func__);
+            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        }
+        if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
+            LLAMA_LOG_ERROR("%s: Qwen4 QSA sparse attention requires flash_attn to be enabled (-fa on / auto; cannot run with -fa off)\n", __func__);
+            return nullptr;
         }
     }
 

@@ -1819,6 +1819,17 @@ llama_model_loader::llama_model_loader(
         get_key("tokenizer.ggml.pre", pre, false);
         if (pre == "qwen4") {
             llama_qwen4exp_apply_runtime_defaults();
+        } else {
+            // Non-qwen4 Qwen4Exp models with --moe-arena off skip llama_moe_arena_apply_flashnext_defaults();
+            // keep LLAMA_QSA_POOL_COMPACT enabled so long-context indexer pools stay compact unless disabled.
+            const char * master = getenv("LLAMA_FLASHNEXT_DEFAULTS");
+            if (!(master && strcmp(master, "0") == 0) && getenv("LLAMA_QSA_POOL_COMPACT") == nullptr) {
+#ifdef _WIN32
+                _putenv_s("LLAMA_QSA_POOL_COMPACT", "1");
+#else
+                setenv("LLAMA_QSA_POOL_COMPACT", "1", 0);
+#endif
+            }
         }
     }
 }

@@ -200,7 +200,8 @@ common_params_fit_status common_fit_params(
                                bool   allow_kv_share_stepdown = true, // fork (ELASTICMEM): step elastic MU KV boot share down before ctx
                   common_fit_moe_mode   moe_mode = COMMON_FIT_MOE_DEFAULT,
              common_fit_moe_placement * moe_placement = nullptr,   // out: selected prefix, logged by the caller after any retries
-                               bool   kv_gpu_tokens_explicit = false);
+                               bool   kv_gpu_tokens_explicit = false,
+                               bool   op_offload_explicit = false);
 
 // Update LLAMA_ELASTIC_KV_KEEP_MIB from fitter-adjacent code (e.g. mmproj subtraction or probe/fallback restore)
 // so a later common_fit_params() call does not mistake it for an explicit user override.

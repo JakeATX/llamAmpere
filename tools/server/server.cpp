@@ -130,13 +130,15 @@ static bool server_prepare_params(common_params & params, server_role_type role_
         }
 
         if (params.n_parallel < 0) {
-            const bool qwen4_single_default =
+            const std::string arch = !params.model.path.empty() ? common_arch_of_model(params.model.path) : std::string();
+            const bool single_slot_arch_default =
                     !params.n_parallel_explicit && !params.kv_unified_set &&
                     params.slot_ctx.empty() && params.kv_unified_per_slot <= 0 &&
-                    !params.model.path.empty() && common_arch_of_model(params.model.path) == "qwen4exp";
-            if (qwen4_single_default) {
+                    (arch == "qwen4exp" || arch == "inkling2" || arch == "inkling2_loop");
+            if (single_slot_arch_default) {
                 params.n_parallel = 1;
-                SRV_INF("%s", "Qwen4: n_parallel defaults to 1 slot (pass -np N for multiple concurrent users)\n");
+                SRV_INF("%s: n_parallel defaults to 1 slot (pass -np N for multiple concurrent users)\n",
+                        arch == "qwen4exp" ? "Qwen4" : "Inkling 2");
             } else {
                 params.n_parallel = common_params::n_parallel_auto_slots;
                 params.kv_unified = params.kv_unified_for_auto_slots();
@@ -701,11 +703,13 @@ static int server_run_instance(common_params & params, server_role & role, commo
             SRV_ERR("failed to download model: %s\n", e.what());
             return 1;
         }
+        const std::string arch = !params.model.path.empty() ? common_arch_of_model(params.model.path) : std::string();
         if (!params.n_parallel_explicit && params.n_parallel == common_params::n_parallel_auto_slots &&
                 !params.kv_unified_set && params.slot_ctx.empty() && params.kv_unified_per_slot <= 0 &&
-                !params.model.path.empty() && common_arch_of_model(params.model.path) == "qwen4exp") {
+                (arch == "qwen4exp" || arch == "inkling2" || arch == "inkling2_loop")) {
             params.n_parallel = 1;
-            SRV_INF("%s", "Qwen4: n_parallel defaults to 1 slot after model resolution (pass -np N for multiple concurrent users)\n");
+            SRV_INF("%s: n_parallel defaults to 1 slot after model resolution (pass -np N for multiple concurrent users)\n",
+                    arch == "qwen4exp" ? "Qwen4" : "Inkling 2");
         }
     }
 
