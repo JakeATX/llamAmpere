@@ -38,12 +38,35 @@ static const char * server_setup_draft_device(const llama_context * ctx) {
     const auto & model = ctx->get_model();
     bool gpu = false;
     bool cpu = false;
+    auto classify_dev = [&](ggml_backend_dev_t dev) {
+        if (!dev) {
+            cpu = true;
+            return;
+        }
+        const auto dtype = ggml_backend_dev_type(dev);
+        if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            gpu = true;
+        } else if (dtype == GGML_BACKEND_DEVICE_TYPE_META) {
+            const size_t n_sub = ggml_backend_meta_device_n_devs(dev);
+            if (n_sub == 0) {
+                cpu = true;
+            }
+            for (size_t j = 0; j < n_sub; ++j) {
+                const auto sub = ggml_backend_meta_device_simple_dev(dev, j);
+                const auto st  = sub ? ggml_backend_dev_type(sub) : GGML_BACKEND_DEVICE_TYPE_CPU;
+                if (st == GGML_BACKEND_DEVICE_TYPE_GPU || st == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    gpu = true;
+                } else {
+                    cpu = true;
+                }
+            }
+        } else {
+            cpu = true;
+        }
+    };
     const bool mtp = ctx->get_cparams().ctx_type == LLAMA_CONTEXT_TYPE_MTP;
     for (uint32_t i = mtp ? model.hparams.n_layer() : 0; i < model.layers.size(); ++i) {
-        const auto dev = model.dev_layer(i);
-        const bool on_gpu = dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
-        gpu |= on_gpu;
-        cpu |= !on_gpu;
+        classify_dev(model.dev_layer(i));
         const auto & layer = model.layers[i];
         for (const auto * t : {layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps, layer.ffn_gate_up_exps}) {
             cpu |= t && t->buffer && ggml_backend_buffer_is_host(t->buffer);

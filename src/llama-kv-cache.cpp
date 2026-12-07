@@ -6115,6 +6115,27 @@ void llama_kq_mask_deferred_fill_host(const ggml_tensor * t) {
 }
 
 // the visible-cell count of each row, if the used cells are contiguous from 0 and ascending in position (no M-RoPE)
+static bool kq_mask_mu_fast_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_KQ_MASK_MU_FAST");
+        return e == nullptr || strcmp(e, "0") != 0;
+    }();
+    return v;
+}
+
+static bool sj_nonseq_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_SJ_NONSEQ");
+        return e == nullptr || strcmp(e, "0") != 0;
+    }();
+    return v;
+}
+
+bool llama_kv_cache::is_sj_kvarn_nonseq_ok() const {
+    return sj_kvarn.enabled() && !sj_kvarn_swa && n_stream > 1 &&
+           llama_lsa_cfg().mode == llama_lsa_config::OFF && sj_nonseq_enabled();
+}
+
 static bool kq_mask_seq_prefix_counts(const llama_kv_cells & cells, const llama_ubatch * ubatch, int64_t n_kv,
                                       std::vector<int32_t> & out) {
     if (ubatch->is_pos_2d() || cells.used_min() != 0 || cells.used_max_p1() != cells.get_used()) {
@@ -6403,6 +6424,74 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
                 set_input_kq_mask_seq_prefix<float>(cells, ubatch, n_kv, (float *) dst->data);
             }
 
+            return;
+        }
+    }
+
+    if (n_stream > 1 && causal_attn && swa_type == LLAMA_SWA_TYPE_NONE && !hparams.use_alibi && n_tokens > 0 &&
+            rows == nullptr && !block_uniform && kq_mask_fast_enabled() && !ragged &&
+            (dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32) &&
+            ggml_is_contiguous(dst) && ggml_nrows(dst) == (int64_t) n_tokens && !ubatch->is_pos_2d() &&
+            kq_mask_mu_fast_enabled()) {
+        std::vector<int32_t> counts(n_tokens);
+        bool ok = true;
+        for (int64_t s = 0; ok && s < n_stream; ++s) {
+            const uint32_t i0 = (uint32_t) (s * n_tps);
+            if (ubatch->n_seq_id[i0] != 1) {
+                ok = false;
+                break;
+            }
+            const llama_seq_id seq_id = ubatch->seq_id[i0][0];
+            if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+                ok = false;
+                break;
+            }
+            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+            if (n_kv > (int64_t) cells.size() || !cells.seq_covers_used(seq_id) ||
+                    cells.used_min() != 0 || cells.used_max_p1() != cells.get_used()) {
+                ok = false;
+                break;
+            }
+            const llama_pos * pos = cells.pos_data();
+            const int64_t n_prefix = std::min<int64_t>(n_kv, cells.used_max_p1());
+            for (int64_t j = 1; j < n_prefix; ++j) {
+                if (pos[j - 1] > pos[j]) {
+                    ok = false;
+                    break;
+                }
+            }
+            for (int64_t ii = 0; ok && ii < n_tps; ++ii) {
+                const uint32_t i = i0 + (uint32_t) ii;
+                if (ubatch->n_seq_id[i] != 1) {
+                    ok = false;
+                    break;
+                }
+                const llama_seq_id seq = ubatch->seq_id[i][0];
+                if (ubatch->pos[i] < 0 || seq != seq_id) {
+                    ok = false;
+                    break;
+                }
+                counts[i] = (int32_t) (std::upper_bound(pos, pos + n_prefix, ubatch->pos[i]) - pos);
+            }
+        }
+        if (ok) {
+            if (dst->type == GGML_TYPE_F16) {
+                const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f);
+                const ggml_fp16_t drop = ggml_fp32_to_fp16(-INFINITY);
+                ggml_fp16_t * data = (ggml_fp16_t *) dst->data;
+                for (uint32_t i = 0; i < n_tokens; ++i) {
+                    ggml_fp16_t * row = data + (uint64_t) n_kv * i;
+                    std::fill(row, row + counts[i], keep);
+                    std::fill(row + counts[i], row + n_kv, drop);
+                }
+            } else {
+                float * data = (float *) dst->data;
+                for (uint32_t i = 0; i < n_tokens; ++i) {
+                    float * row = data + (uint64_t) n_kv * i;
+                    std::fill(row, row + counts[i], 0.0f);
+                    std::fill(row + counts[i], row + n_kv, -INFINITY);
+                }
+            }
             return;
         }
     }

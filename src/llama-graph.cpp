@@ -1415,6 +1415,7 @@ bool llm_graph_input_attn_kv::can_reuse_impl(const llm_graph_params & params) {
 
     if (self_sj_kvarn_desc && (!skip_unused || self_sj_kvarn_desc->buffer)) {
         res &= sj_kvarn_n_kv_streams == mctx->get_sj_kvarn_n_kv_streams();
+        res &= sj_kvarn_streams == mctx->get_active_streams();
     }
 
     res &= lsa_graph_reusable(*this, params.ubatch, mctx);
@@ -2056,6 +2057,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     if (inp_attn->self_sj_kvarn_desc) {
         res &= inp_attn->sj_kvarn_n_kv_streams == mctx->get_attn()->get_sj_kvarn_n_kv_streams();
+        res &= inp_attn->sj_kvarn_streams == mctx->get_attn()->get_active_streams();
     }
 
     res &= lsa_graph_reusable(*inp_attn, params.ubatch, mctx->get_attn());
@@ -5392,7 +5394,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
-    const auto n_stream = kv_rows ? kv_rows->ne[1] : k->ne[3];
+    const bool sj_multi = sj_kvarn_pending.body != nullptr && sj_kvarn_pending.n_kv_streams != nullptr &&
+                          sj_kvarn_pending.n_kv_streams->size() > 1;
+    const auto n_stream = kv_rows ? kv_rows->ne[1] : (sj_multi ? (int64_t) sj_kvarn_pending.n_kv_streams->size() : k->ne[3]);
 
     // the stream dim steps over one stream's worth of dim-2 (tokens): (ne[2]/n_stream) rows of stride nb[2].
     // q->nb[3]/n_stream only equals that for a contiguous q; nope-only MLA (glm5-next) passes a permuted
@@ -5452,18 +5456,18 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         const bool tree_mask = mctx != nullptr && mctx->tree1seq_live(&ubatch);
 
-        if (sj_kvarn_pending.body != nullptr && k->ne[3] > 1) {
+        if (sj_kvarn_pending.body != nullptr && (k->ne[3] > 1 || sj_multi)) {
             // SJ-KVaRN with several streams (one per sequence) in the ubatch: one FA node per stream, each with its
             // own descriptor row (sealed end, ring state, group table), per-stream QSA selection slice (src[7]), and its
             // own attended length, matching the single-sequence node; the outputs are concatenated stream-major
-            const int64_t ns = k->ne[3];
+            const int64_t ns = sj_multi ? (int64_t) sj_kvarn_pending.n_kv_streams->size() : k->ne[3];
             const bool packed_mask = kq_mask->type == GGML_TYPE_I32;
             const int64_t mask_width = kq_mask->ne[0]*(packed_mask ? 32 : 1);
             GGML_ASSERT(fa_sel_rows == nullptr && "multi-stream SJ-KVaRN does not support QSA selected rows (FA src[8])");
             GGML_ASSERT(fa_kv_rows_counts == nullptr && "multi-stream SJ-KVaRN does not support kv_rows counts");
             GGML_ASSERT(sj_kvarn_pending.n_kv_streams && (int64_t) sj_kvarn_pending.n_kv_streams->size() == ns);
             ggml_tensor * desc = sj_kvarn_pending.desc;
-            GGML_ASSERT(desc->ne[1] == ns && v->ne[3] == ns &&
+            GGML_ASSERT(desc->ne[1] == ns && k->ne[3] == v->ne[3] && k->ne[3] >= ns &&
                     (ragged ? q->ne[3] == 1 && kq_mask->ne[3] == 1 : q->ne[3] == ns && kq_mask->ne[3] == ns));
             const int group = sj_kvarn_pending.body->op_params[7] == GGML_TYPE_TURBO4_0 ? 128 : 256;
             const bool fused_rot = sj_kvarn_pending.fused_rot;
@@ -5476,6 +5480,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             ggml_tensor * lse_all = nullptr;
             const bool kunrot = sj_kvarn_pending.kunrot; // INKKV candidate A
             GGML_ASSERT(!kunrot || !wush_ao);
+            const auto * strms = sj_kvarn_pending.stream_ids;
+            const bool use_strm_map = strms != nullptr && (int64_t) strms->size() == ns;
+            GGML_ASSERT(use_strm_map || k->ne[3] == ns);
+            uint32_t strm_min = 0;
+            if (use_strm_map) {
+                strm_min = *std::min_element(strms->begin(), strms->end());
+            }
             ggml_tensor * out = nullptr;
             for (int64_t s = 0; s < ns; ++s) {
                 const int32_t n_kv_s = (int32_t) (*sj_kvarn_pending.n_kv_streams)[s];
@@ -5484,10 +5495,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 const int64_t r0 = ragged ? (int64_t) ubatch.set_first((uint32_t) s) : 0;
                 const int64_t nr = ragged ? (int64_t) ubatch.set_rows((uint32_t) s) : q->ne[1];
                 const int64_t tok0 = ragged ? r0 : s * nr;
+                const int64_t kv_s = use_strm_map ? (int64_t) ((*strms)[s] - strm_min) : s;
+                GGML_ASSERT(kv_s >= 0 && kv_s < k->ne[3]);
                 ggml_tensor * q_s = ggml_view_4d(ctx0, q, q->ne[0], nr, q->ne[2], 1, q->nb[1], q->nb[2], q->nb[3],
                         ragged ? r0*q->nb[1] : s*q->nb[3]);
-                ggml_tensor * k_s = ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], 1, k->nb[1], k->nb[2], k->nb[3], s*k->nb[3]);
-                ggml_tensor * v_s = ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], 1, v->nb[1], v->nb[2], v->nb[3], s*v->nb[3]);
+                ggml_tensor * k_s = ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], 1, k->nb[1], k->nb[2], k->nb[3], kv_s*k->nb[3]);
+                ggml_tensor * v_s = ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], 1, v->nb[1], v->nb[2], v->nb[3], kv_s*v->nb[3]);
                 if (sj_kvarn_mask_src != kq_mask || (int64_t) sj_kvarn_mask_s.size() != ns) {
                     sj_kvarn_mask_src = kq_mask;
                     sj_kvarn_mask_s.assign(ns, nullptr);
@@ -5992,6 +6005,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
             inp->self_sj_kvarn_desc_edge = mctx_cur->build_input_sj_kvarn_desc(ctx0, ubatch);
         }
         inp->sj_kvarn_n_kv_streams = mctx_cur->get_sj_kvarn_n_kv_streams();
+        inp->sj_kvarn_streams      = mctx_cur->get_active_streams();
     }
 
     // LSA probe (llama-lsa.h): one stream only; rotated-K caches stay dense. SJ-KVaRN: key/pos mode with the index
@@ -6325,6 +6339,7 @@ void llm_graph_context::build_attn_sj_kvarn_pend(
     sj_kvarn_pending.bits_v = (int32_t) bits_v;
     sj_kvarn_pending.fused_rot = fused_rot;
     sj_kvarn_pending.n_kv_streams = &inp->sj_kvarn_n_kv_streams;
+    sj_kvarn_pending.stream_ids = &inp->sj_kvarn_streams;
     sj_kvarn_pending.wush_ao = sj_wush ? sj_wush->ao : nullptr;
     sj_kvarn_pending.n_kv = mctx_cur->get_n_kv();
 }
@@ -9396,6 +9411,7 @@ ggml_tensor * llm_graph_context::build_attn(
                 sj_kvarn_pending.bits_v = (int32_t) bits_v;
                 sj_kvarn_pending.fused_rot = sj_kvarn_fused_rot;
                 sj_kvarn_pending.n_kv_streams = &inp->sj_kvarn_n_kv_streams;
+                sj_kvarn_pending.stream_ids   = &inp->sj_kvarn_streams;
                 sj_kvarn_pending.wush_ao = sj_wush ? sj_wush->ao : nullptr;
                 sj_kvarn_pending.n_kv = mctx_cur->get_n_kv();
             }
