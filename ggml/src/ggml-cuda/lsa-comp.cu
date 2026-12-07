@@ -7,6 +7,7 @@
 #define LSA_COMP_NSPLITMAX 256  // chunks per (row, kv head)
 
 // partial p = (t*H + h)*nsplit + s: [Dv] weighted V sum, then the chunk max and the sum of exp(s_b - max)
+template <bool IS_Q8>
 static __global__ void __launch_bounds__(LSA_COMP_THREADS) k_lsa_comp_part(
         const char * __restrict__ q, const size_t q_nb1, const size_t q_nb2,
         const char * __restrict__ kmv, const size_t k_nb1, const char * __restrict__ vmv, const size_t v_nb1,
@@ -51,19 +52,34 @@ static __global__ void __launch_bounds__(LSA_COMP_THREADS) k_lsa_comp_part(
             }
             continue;
         }
-        const half2 * kr = (const half2 *) (kmv + (size_t) (b0 + bl)*k_nb1) + g*D2;
         float a[LSA_COMP_GMAX];
 #pragma unroll
         for (int j = 0; j < LSA_COMP_GMAX; ++j) {
             a[j] = 0.0f;
         }
-        for (int d2 = lane; d2 < D2; d2 += 32) {
-            const float2 k = __half22float2(kr[d2]);
+        if constexpr (IS_Q8) {
+            const block_q8_0 * kb = (const block_q8_0 *) (kmv + (size_t) (b0 + bl)*k_nb1) + g*(D/QK8_0);
+            for (int ib = 0; ib < D/QK8_0; ++ib) {
+                const float kv = __half2float(kb[ib].d) * (float) kb[ib].qs[lane];
+                const int   d  = ib*QK8_0 + lane;
 #pragma unroll
-            for (int j = 0; j < LSA_COMP_GMAX; ++j) {
-                if (j < G) {
-                    const float2 qq = qs[j*(LSA_COMP_DMAX/2) + d2];
-                    a[j] += k.x*qq.x + k.y*qq.y;
+                for (int j = 0; j < LSA_COMP_GMAX; ++j) {
+                    if (j < G) {
+                        const float * qf = (const float *) (qs + j*(LSA_COMP_DMAX/2));
+                        a[j] += kv * qf[d];
+                    }
+                }
+            }
+        } else {
+            const half2 * kr = (const half2 *) (kmv + (size_t) (b0 + bl)*k_nb1) + g*D2;
+            for (int d2 = lane; d2 < D2; d2 += 32) {
+                const float2 k = __half22float2(kr[d2]);
+#pragma unroll
+                for (int j = 0; j < LSA_COMP_GMAX; ++j) {
+                    if (j < G) {
+                        const float2 qq = qs[j*(LSA_COMP_DMAX/2) + d2];
+                        a[j] += k.x*qq.x + k.y*qq.y;
+                    }
                 }
             }
         }
@@ -127,36 +143,72 @@ static __global__ void __launch_bounds__(LSA_COMP_THREADS) k_lsa_comp_part(
         for (int j = 0; j < LSA_COMP_GMAX; ++j) {
             a[j] = 0.0f;
         }
-        const half * vcol = (const half *) (vmv + (size_t) b0*v_nb1) + g*Dv + d;
-        const size_t vstr = v_nb1/sizeof(half);
-        const int    nk   = nkept;
+        const int nk = nkept;
         int i = 0;
-        // same summation order as one block at a time; only the loads are issued 4 ahead
-        for (; i + 4 <= nk; i += 4) {
-            int   bi[4];
-            float v[4];
+        if constexpr (IS_Q8) {
+            const int ib = d / QK8_0;
+            const int iq = d % QK8_0;
+            const char * vbase = vmv + (size_t) b0*v_nb1 + (size_t) (g*(Dv/QK8_0) + ib)*sizeof(block_q8_0);
+            for (; i + 4 <= nk; i += 4) {
+                int   bi[4];
+                float v[4];
 #pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                bi[u] = kidx[i + u];
-                v[u]  = __half2float(vcol[(size_t) bi[u]*vstr]);
-            }
+                for (int u = 0; u < 4; ++u) {
+                    bi[u] = kidx[i + u];
+                    const block_q8_0 * vb = (const block_q8_0 *) (vbase + (size_t) bi[u]*v_nb1);
+                    v[u]  = __half2float(vb->d) * (float) vb->qs[iq];
+                }
 #pragma unroll
-            for (int u = 0; u < 4; ++u) {
+                for (int u = 0; u < 4; ++u) {
 #pragma unroll
-                for (int j = 0; j < LSA_COMP_GMAX; ++j) {
-                    if (j < G) {
-                        a[j] += sc[j*LSA_COMP_CMAX + bi[u]]*v[u];
+                    for (int j = 0; j < LSA_COMP_GMAX; ++j) {
+                        if (j < G) {
+                            a[j] += sc[j*LSA_COMP_CMAX + bi[u]]*v[u];
+                        }
                     }
                 }
             }
-        }
-        for (; i < nk; ++i) {
-            const int   bl = kidx[i];
-            const float v  = __half2float(vcol[(size_t) bl*vstr]);
+            for (; i < nk; ++i) {
+                const int bl = kidx[i];
+                const block_q8_0 * vb = (const block_q8_0 *) (vbase + (size_t) bl*v_nb1);
+                const float v = __half2float(vb->d) * (float) vb->qs[iq];
 #pragma unroll
-            for (int j = 0; j < LSA_COMP_GMAX; ++j) {
-                if (j < G) {
-                    a[j] += sc[j*LSA_COMP_CMAX + bl]*v;
+                for (int j = 0; j < LSA_COMP_GMAX; ++j) {
+                    if (j < G) {
+                        a[j] += sc[j*LSA_COMP_CMAX + bl]*v;
+                    }
+                }
+            }
+        } else {
+            const half * vcol = (const half *) (vmv + (size_t) b0*v_nb1) + g*Dv + d;
+            const size_t vstr = v_nb1/sizeof(half);
+            // same summation order as one block at a time; only the loads are issued 4 ahead
+            for (; i + 4 <= nk; i += 4) {
+                int   bi[4];
+                float v[4];
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    bi[u] = kidx[i + u];
+                    v[u]  = __half2float(vcol[(size_t) bi[u]*vstr]);
+                }
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+#pragma unroll
+                    for (int j = 0; j < LSA_COMP_GMAX; ++j) {
+                        if (j < G) {
+                            a[j] += sc[j*LSA_COMP_CMAX + bi[u]]*v[u];
+                        }
+                    }
+                }
+            }
+            for (; i < nk; ++i) {
+                const int   bl = kidx[i];
+                const float v  = __half2float(vcol[(size_t) bl*vstr]);
+#pragma unroll
+                for (int j = 0; j < LSA_COMP_GMAX; ++j) {
+                    if (j < G) {
+                        a[j] += sc[j*LSA_COMP_CMAX + bl]*v;
+                    }
                 }
             }
         }
@@ -233,13 +285,18 @@ bool ggml_cuda_lsa_comp_merge_supported(const ggml_tensor * op) {
     }
     const int32_t H_kv = ggml_get_op_params_i32(op, 0);
     const int64_t D = q->ne[0], H = q->ne[1], T = q->ne[2], nbs = nd->ne[0];
-    if (H_kv < 1 || H % H_kv != 0) {
+    if (H_kv < 1 || H % H_kv != 0 || vmv->ne[0] % H_kv != 0) {
         return false;
     }
+    const int64_t Dv = vmv->ne[0]/H_kv;
+    const bool ok_f16 = kmv->type == GGML_TYPE_F16 && vmv->type == GGML_TYPE_F16 &&
+            kmv->nb[1] % 4 == 0 && kmv->view_offs % 4 == 0 && vmv->nb[1] % 2 == 0;
+    const bool ok_q8  = kmv->type == GGML_TYPE_Q8_0 && vmv->type == GGML_TYPE_Q8_0 &&
+            D % QK8_0 == 0 && Dv % QK8_0 == 0 &&
+            kmv->nb[1] % 2 == 0 && kmv->view_offs % 2 == 0 && vmv->nb[1] % 2 == 0 && vmv->view_offs % 2 == 0;
     return D % 2 == 0 && D <= LSA_COMP_DMAX && H/H_kv <= LSA_COMP_GMAX && T <= 65535 && H <= 65535 &&
            nbs <= (int64_t) LSA_COMP_CMAX*LSA_COMP_NSPLITMAX && q->nb[1] % 8 == 0 && q->nb[2] % 8 == 0 &&
-           q->view_offs % 8 == 0 && kmv->nb[1] % 4 == 0 && kmv->view_offs % 4 == 0 && vmv->type == GGML_TYPE_F16 &&
-           vmv->nb[1] % 2 == 0;
+           q->view_offs % 8 == 0 && (ok_f16 || ok_q8);
 }
 
 void ggml_cuda_lsa_comp_merge(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -280,10 +337,17 @@ void ggml_cuda_lsa_comp_merge(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     ggml_cuda_pool_alloc<float> part(ctx.pool(), std::max<size_t>(1, (size_t) H*T*nsplit*(Dv + 2)));
     if (nsplit > 0) {
         const dim3 grid(nsplit, T, H_kv);
-        k_lsa_comp_part<<<grid, LSA_COMP_THREADS, 0, stream>>>(
-            (const char *) q->data, q->nb[1], q->nb[2], (const char *) kmv->data, kmv->nb[1],
-            (const char *) vmv->data, vmv->nb[1], (const char *) nd->data, nd->nb[1], part.get(),
-            D, Dv, H, G, nbs, C, nsplit, scale, bias);
+        if (kmv->type == GGML_TYPE_Q8_0) {
+            k_lsa_comp_part<true><<<grid, LSA_COMP_THREADS, 0, stream>>>(
+                (const char *) q->data, q->nb[1], q->nb[2], (const char *) kmv->data, kmv->nb[1],
+                (const char *) vmv->data, vmv->nb[1], (const char *) nd->data, nd->nb[1], part.get(),
+                D, Dv, H, G, nbs, C, nsplit, scale, bias);
+        } else {
+            k_lsa_comp_part<false><<<grid, LSA_COMP_THREADS, 0, stream>>>(
+                (const char *) q->data, q->nb[1], q->nb[2], (const char *) kmv->data, kmv->nb[1],
+                (const char *) vmv->data, vmv->nb[1], (const char *) nd->data, nd->nb[1], part.get(),
+                D, Dv, H, G, nbs, C, nsplit, scale, bias);
+        }
         CUDA_CHECK(cudaGetLastError());
     }
     const int nt = std::min(256, (Dv + 31)/32*32);

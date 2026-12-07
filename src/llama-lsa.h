@@ -80,6 +80,8 @@ struct llama_lsa_config {
                                     // LLAMA_LSA_KEEP_FRAC_LAYERS makes dense (L:1): it was written every token, never read
     bool        mean_chunks = false; // LLAMA_LSA_MEAN_CHUNKS=1 (8 GB profile, opt-in): a full block-means rebuild runs in at
                                     // most 8 chunks (bounds its F32 scratch; same means, bitwise)
+    bool        mean_q8   = false;  // LLAMA_LSA_MEAN_Q8=1 (FIT8D-LSAMEAN): store LSA block-mean cache and carry ring as
+                                    // q8_0 (34 B per 32 values instead of 64 B), halving mean-cache VRAM (~62 MiB on 8dense)
     double      topp      = 0.0;    // LLAMA_LSA_TOPP: if > 0, inside the keep cap keep only the smallest set of middle cells
                                     // whose index-softmax mass reaches this share (adaptive keep per row and layer)
     double      topp_tau  = 2.0;    // LLAMA_LSA_TOPP_TAU: softmax scale on row z-scores of the index score

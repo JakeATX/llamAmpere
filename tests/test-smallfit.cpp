@@ -1,6 +1,7 @@
-// fork (SMALLFIT, row 45v): sizing math of LLAMA_SMALLFIT (pure, no model, no GPU)
+// fork (SMALLFIT, row 45v; FIT-STEP-MIN): sizing math of LLAMA_SMALLFIT + binary-halving context fit (pure, no model, no GPU)
 #include "../src/llama-smallfit.h"
 #include "common.h"
+#include "fit.h"
 
 #include <algorithm>
 #include <cmath>
@@ -157,6 +158,61 @@ int main() {
     {
         const auto pol = common_kvgpu_compute_joint_policy(1024*MiB, 1, 0, true, 0, true);
         CHECK(!pol.allow_full_gpu_kv && !pol.allow_auto_grow);
+    }
+
+    // FIT-STEP-MIN: binary-halving context search (non-linear cliffs, exact boundaries, probe budget)
+    {
+        // Non-linear step cliff at 196,608: everything <= 196,608 fits, > 196,608 overflows (old linear step dropped to 4096)
+        int probes = 0;
+        const uint32_t res = common_fit_ctx_binary_search(4096, 262144, 256, [&](uint32_t ctx) {
+            probes++;
+            return ctx <= 196608;
+        });
+        CHECK(res == 196608);
+        CHECK(probes <= 12);
+
+        // Step cliff near the top: 261,888 fits while 262,144 fails
+        probes = 0;
+        CHECK(common_fit_ctx_binary_search(4096, 262144, 256, [&](uint32_t ctx) {
+            probes++;
+            return ctx <= 261888;
+        }) == 261888);
+        CHECK(probes <= 12);
+
+        // Exact lower boundary: only 4,096 fits
+        CHECK(common_fit_ctx_binary_search(4096, 262144, 256, [](uint32_t ctx) { return ctx <= 4096; }) == 4096);
+
+        // Even minimum fails: returns lo_ctx immediately (1 probe)
+        probes = 0;
+        CHECK(common_fit_ctx_binary_search(4096, 262144, 256, [&](uint32_t) {
+            probes++;
+            return false;
+        }) == 4096);
+        CHECK(probes == 1);
+
+        // Degenerate range lo >= hi
+        CHECK(common_fit_ctx_binary_search(8192, 8192, 256, [](uint32_t) { return true; }) == 8192);
+        CHECK(common_fit_ctx_binary_search(16384, 8192, 256, [](uint32_t) { return true; }) == 16384);
+
+        // Multi-stream alignment (4 streams -> align 1024)
+        CHECK(common_fit_ctx_binary_search(16384, 425984, 1024, [](uint32_t ctx) { return ctx <= 300000; }) == 299008);
+
+        // Unaligned threshold with hi_known_fail=false (hi itself fits)
+        CHECK(common_fit_ctx_binary_search(4096, 262144, 256, [](uint32_t) { return true; }, false) == 262144);
+
+        // Unaligned lo_ctx where first aligned step fails -> stays at lo_ctx
+        CHECK(common_fit_ctx_binary_search(4100, 262144, 256, [](uint32_t ctx) { return ctx <= 4200; }) == 4100);
+
+        // Unaligned lo_ctx where higher aligned value fits
+        CHECK(common_fit_ctx_binary_search(4100, 262144, 256, [](uint32_t ctx) { return ctx <= 131500; }) == 131328);
+
+        // Large 1M context search completes within log2(4096) + 2 probes without overflow
+        probes = 0;
+        CHECK(common_fit_ctx_binary_search(4096, 1048576, 256, [&](uint32_t ctx) {
+            probes++;
+            return ctx <= 700000;
+        }) == 699904);
+        CHECK(probes <= 14);
     }
 
     if (n_fail == 0) {
