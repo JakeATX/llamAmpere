@@ -10,17 +10,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
-
-// gate_up, gate, up, down (whichever the layer has)
-static std::vector<ggml_tensor *> ink_stream_layer_experts(const llama_layer & layer) {
-    std::vector<ggml_tensor *> res;
-    for (ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
-        if (t != nullptr) {
-            res.push_back(t);
-        }
-    }
-    return res;
-}
+#include <utility>
 
 static bool ink_stream_host_weight(const ggml_tensor * t) {
     if (t->buffer == nullptr || t->data == nullptr || t->view_src != nullptr || t->extra != nullptr ||
@@ -78,7 +68,7 @@ llama_ink_stream::llama_ink_stream(const llama_model & model, ggml_backend_t bac
     view_of.resize(n_layer);
     size_t n_views = 0;
     for (int il = 0; il < n_trunk; ++il) {
-        auto experts = ink_stream_layer_experts(model.layers[il]);
+        auto experts = llama_ink_host_layer_experts(model.layers[il]);
         if (experts.empty() || !std::all_of(experts.begin(), experts.end(), ink_stream_host_weight)) {
             continue; // resident (or no) experts: the normal path
         }
@@ -167,21 +157,17 @@ llama_ink_stream::llama_ink_stream(const llama_model & model, ggml_backend_t bac
             }
         }
         if (!v.interleaved) {
-            size_t off = 0;
-            for (const ggml_tensor * t : experts) {
-                off = GGML_PAD(off, align);
-                v.host.push_back(t);
-                v.offs.push_back(off);
-                // Compact slot allocation even when host nb[2] is strided; pass a compact descriptor to get_alloc_size.
-                ggml_tensor tmp = *t;
-                tmp.nb[2] = (size_t) t->nb[1] * (size_t) t->ne[1];
-                tmp.nb[3] = tmp.nb[2] * (size_t) t->ne[2];
-                const size_t packed = ink_stream_packed_bytes(t);
-                const size_t alloc  = ggml_backend_buft_get_alloc_size(buft_dev, &tmp) + 512;
-                v.tails.push_back(alloc - packed);
-                off += alloc;
+            llama_ink_host_layer_layout layout;
+            llama_ink_host_layout_layer(experts, buft_dev, align, layout);
+            if (layout.span == 0 || layout.offs.size() != experts.size() || layout.tails.size() != experts.size()) {
+                continue;
             }
-            slot_size = std::max(slot_size, GGML_PAD(off, align));
+            for (const ggml_tensor * t : experts) {
+                v.host.push_back(t);
+            }
+            v.offs  = std::move(layout.offs);
+            v.tails = std::move(layout.tails);
+            slot_size = std::max(slot_size, GGML_PAD(layout.span, align));
         }
         order.push_back(il);
         n_views += experts.size();
