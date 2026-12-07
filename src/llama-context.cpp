@@ -2916,6 +2916,17 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     sched_sync_pending = true;
     synchronize();
+    // [V082-TOOLSAMP] Release GPU snapshot and fallback allocator after synchronize() and before backends tear down
+    {
+        std::lock_guard<std::mutex> lk(last_logits.fb_mtx);
+        last_logits.fb_gf = nullptr;
+        last_logits.fb_allocr.reset();
+        last_logits.fb_ctx.reset();
+        last_logits.snap_buf.reset();
+        last_logits.snap_ctx.reset();
+        last_logits.snap_tensor  = nullptr;
+        last_logits.snap_backend = nullptr;
+    }
     if (ev_h_nextn_written_recorded && ev_h_nextn_written) {
         ggml_backend_event_synchronize(ev_h_nextn_written.get());
         ev_h_nextn_written_recorded = false;
@@ -12486,6 +12497,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         llama_sampler_backend_begin(entry.second);
     }
 
+    // [V082-TOOLSAMP] Reset per-batch last GPU logits row map (snap_buf stays allocated across steps)
+    last_logits.gpu_row.assign((size_t) std::max<int64_t>(n_outputs_all, 0), -1);
+    last_logits.host_copied.assign((size_t) std::max<int64_t>(n_outputs_all, 0), 0u);
+
 
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
@@ -12829,6 +12844,96 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 const size_t extract_bytes =
                     cparams.mtp_chain ? ggml_nbytes(t_logits) : (size_t) n_outputs * n_vocab * sizeof(float);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, extract_bytes);
+                if (!cparams.mtp_chain && (size_t) (n_outputs_prev + n_outputs) <= last_logits.host_copied.size()) {
+                    for (int32_t k = 0; k < n_outputs; ++k) {
+                        last_logits.host_copied[(size_t) (n_outputs_prev + k)] = 1u;
+                    }
+                }
+            }
+        }
+
+        // [V082-TOOLSAMP] Snapshot GPU logits on-card (async D2D, 0 PCIe D2H) ONLY when an attached backend sampler
+        // may require full logits for grammar/rbudget fallback. Context-owned buffer stays valid across B1/VGRAPH/DFlash.
+        bool any_needs_full_logits = false;
+        if (!raw_logits_copied && !sampling.samplers.empty()) {
+            for (const auto & entry : sampling.samplers) {
+                if (llama_sampler_chain_needs_full_logits(entry.second)) {
+                    any_needs_full_logits = true;
+                    break;
+                }
+            }
+        }
+        if (any_needs_full_logits && t_logits && n_outputs > 0 && !res->logits_internal && !cparams.mtp_chain &&
+                res->t_logits_ids == nullptr && t_logits->type == GGML_TYPE_F32 &&
+                t_logits->ne[0] == (int64_t) n_vocab && t_logits->ne[1] >= n_outputs && ggml_is_contiguous(t_logits)) {
+            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+            ggml_backend_buffer_t src_buf = t_logits->view_src ? t_logits->view_src->buffer : t_logits->buffer;
+            constexpr int32_t k_max_snap_rows = 32;
+            bool snap_copied = false;
+            if (backend_res != nullptr && src_buf != nullptr && t_logits->data != nullptr &&
+                    n_outputs_all <= k_max_snap_rows && (n_outputs_prev + n_outputs) <= n_outputs_all) {
+                const int32_t want_cap = std::max<int32_t>((int32_t) n_outputs_all, last_logits.snap_cap_rows);
+                if (last_logits.snap_tensor == nullptr || last_logits.snap_backend != backend_res ||
+                        last_logits.snap_cap_rows < (int32_t) n_outputs_all ||
+                        last_logits.snap_tensor->ne[0] != (int64_t) n_vocab) {
+                    if (last_logits.snap_backend != nullptr) {
+                        ggml_backend_synchronize(last_logits.snap_backend);
+                    }
+                    last_logits.snap_buf.reset();
+                    last_logits.snap_ctx.reset();
+                    last_logits.snap_tensor   = nullptr;
+                    last_logits.snap_backend  = nullptr;
+                    last_logits.snap_cap_rows = 0;
+                    last_logits.fb_gf         = nullptr;
+
+                    last_logits.snap_ctx.reset(ggml_init({ ggml_tensor_overhead() * 2, nullptr, true }));
+                    if (last_logits.snap_ctx) {
+                        ggml_tensor * st = ggml_new_tensor_2d(last_logits.snap_ctx.get(), GGML_TYPE_F32, n_vocab, want_cap);
+                        ggml_set_name(st, "toolsamp_logits_snap");
+                        last_logits.snap_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(
+                                last_logits.snap_ctx.get(), ggml_backend_get_default_buffer_type(backend_res)));
+                        if (last_logits.snap_buf) {
+                            last_logits.snap_tensor   = st;
+                            last_logits.snap_backend  = backend_res;
+                            last_logits.snap_cap_rows = want_cap;
+                        } else {
+                            last_logits.snap_ctx.reset();
+                        }
+                    }
+                }
+                if (last_logits.snap_tensor != nullptr && last_logits.snap_backend == backend_res) {
+                    ggml_tensor src_v = *t_logits;
+                    src_v.buffer   = src_buf;
+                    src_v.view_src = nullptr;
+                    src_v.ne[1]    = n_outputs;
+                    src_v.ne[2]    = 1;
+                    src_v.ne[3]    = 1;
+                    src_v.nb[2]    = src_v.nb[1] * (size_t) n_outputs;
+                    src_v.nb[3]    = src_v.nb[2];
+
+                    ggml_tensor dst_v = *last_logits.snap_tensor;
+                    dst_v.view_src = nullptr;
+                    dst_v.data     = (char *) last_logits.snap_tensor->data + (size_t) n_outputs_prev * last_logits.snap_tensor->nb[1];
+                    dst_v.ne[1]    = n_outputs;
+                    dst_v.ne[2]    = 1;
+                    dst_v.ne[3]    = 1;
+                    dst_v.nb[2]    = dst_v.nb[1] * (size_t) n_outputs;
+                    dst_v.nb[3]    = dst_v.nb[2];
+
+                    ggml_backend_tensor_copy_async(backend_res, backend_res, &src_v, &dst_v);
+                    for (int32_t k = 0; k < n_outputs && (size_t) (n_outputs_prev + k) < last_logits.gpu_row.size(); ++k) {
+                        last_logits.gpu_row[(size_t) (n_outputs_prev + k)] = (int32_t) (n_outputs_prev + k);
+                    }
+                    snap_copied = true;
+                }
+            }
+            if (!snap_copied && backend_res != nullptr && logits.data != nullptr) {
+                float * logits_out = logits.data + n_outputs_prev * n_vocab;
+                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0,
+                        (size_t) n_outputs * n_vocab * sizeof(float));
+                for (int32_t k = 0; k < n_outputs && (size_t) (n_outputs_prev + k) < last_logits.host_copied.size(); ++k) {
+                    last_logits.host_copied[(size_t) (n_outputs_prev + k)] = 1u;
+                }
             }
         }
 
@@ -13576,6 +13681,13 @@ void llama_context::output_reorder() {
             std::swap(sampling.logits_count[i0], sampling.logits_count[i1]);
             std::swap(sampling.probs_count[i0], sampling.probs_count[i1]);
             std::swap(sampling.candidates_count[i0], sampling.candidates_count[i1]);
+        }
+
+        if (last_logits.gpu_row.size() > std::max(i0, i1)) {
+            std::swap(last_logits.gpu_row[i0], last_logits.gpu_row[i1]);
+        }
+        if (last_logits.host_copied.size() > std::max(i0, i1)) {
+            std::swap(last_logits.host_copied[i0], last_logits.host_copied[i1]);
         }
     }
 
@@ -18801,6 +18913,309 @@ llama_sampler_output llama_get_sampler_output_ith(llama_context * ctx, int32_t i
     ctx->synchronize_read(); // [EXACTHEAD] reader
 
     return ctx->get_sampler_output_ith(idx);
+}
+
+bool llama_context::get_logits_row_on_demand(int32_t idx, float * dst, int32_t n_vocab_req) {
+    synchronize_read();
+    output_reorder();
+
+    const int32_t n_vocab = (int32_t) model.vocab.n_tokens();
+    if (!dst || n_vocab_req != n_vocab) {
+        return false;
+    }
+
+    int64_t j = -1;
+    try {
+        j = output_resolve_row(idx);
+    } catch (const std::exception &) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(last_logits.fb_mtx);
+
+    if ((size_t) j < last_logits.host_copied.size() && last_logits.host_copied[(size_t) j] && logits.data != nullptr) {
+        std::memcpy(dst, logits.data + j * n_vocab, (size_t) n_vocab * sizeof(float));
+        return true;
+    }
+
+    if (last_logits.snap_tensor != nullptr && last_logits.snap_backend != nullptr &&
+            last_logits.snap_tensor->buffer != nullptr && last_logits.snap_tensor->data != nullptr &&
+            (size_t) j < last_logits.gpu_row.size() && last_logits.gpu_row[(size_t) j] >= 0) {
+        const int32_t gpu_row = last_logits.gpu_row[(size_t) j];
+        const size_t  offset  = (size_t) gpu_row * last_logits.snap_tensor->nb[1];
+        ggml_backend_tensor_get(last_logits.snap_tensor, dst, offset, (size_t) n_vocab * sizeof(float));
+        return true;
+    }
+
+    if (logits.data != nullptr && sampling.samplers.empty()) {
+        std::memcpy(dst, logits.data + j * n_vocab, (size_t) n_vocab * sizeof(float));
+        return true;
+    }
+
+    return false;
+}
+
+bool llama_context::sample_row_masked_gpu(
+                 int32_t   idx,
+          const uint32_t * bitmask,
+                 int32_t   n_words,
+    const llama_logit_bias * biases,
+                  size_t   n_biases,
+           const int32_t * pen_ids,
+           const int32_t * pen_counts,
+                 int32_t   n_pen,
+                   float   pen_repeat,
+                   float   pen_freq,
+                   float   pen_present,
+                 int32_t   top_k,
+             llama_token * out_ids,
+                   float * out_logits,
+                 int32_t * out_count) {
+    synchronize_read();
+    output_reorder();
+
+    const int32_t n_vocab = (int32_t) model.vocab.n_tokens();
+    if (!bitmask || n_words < (n_vocab + 31) / 32 || !out_ids || !out_count || top_k < 0 || top_k > 64) {
+        return false;
+    }
+    if (top_k > 0 && !out_logits) {
+        return false;
+    }
+
+    int64_t j = -1;
+    try {
+        j = output_resolve_row(idx);
+    } catch (const std::exception &) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(last_logits.fb_mtx);
+
+    if (last_logits.snap_tensor == nullptr || last_logits.snap_backend == nullptr ||
+            last_logits.snap_tensor->buffer == nullptr || last_logits.snap_tensor->data == nullptr ||
+            (size_t) j >= last_logits.gpu_row.size() || last_logits.gpu_row[(size_t) j] < 0) {
+        return false;
+    }
+    ggml_backend_buffer_t src_buf = last_logits.snap_tensor->buffer;
+
+    const int32_t gpu_row = last_logits.gpu_row[(size_t) j];
+    const int32_t want_k  = std::min<int32_t>(top_k, n_vocab);
+    const int32_t want_nb = (int32_t) n_biases;
+    const int32_t want_cp = n_pen > 0 ? std::max<int32_t>(64, std::max<int32_t>(n_pen, last_logits.fb_cap_pen)) : 0;
+
+    const bool need_rebuild =
+        last_logits.fb_gf       == nullptr ||
+        last_logits.fb_backend  != last_logits.snap_backend ||
+        last_logits.fb_n_vocab  != n_vocab ||
+        last_logits.fb_n_biases != want_nb ||
+        (n_pen > 0)             != (last_logits.fb_cap_pen > 0) ||
+        (n_pen > last_logits.fb_cap_pen) ||
+        last_logits.fb_top_k    != want_k;
+
+    if (need_rebuild) {
+        last_logits.fb_gf = nullptr;
+        constexpr size_t max_nodes = 64;
+        struct ggml_init_params gparams = {
+            /*.mem_size   =*/ max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx_new { ggml_init(gparams) };
+        if (!ctx_new) {
+            return false;
+        }
+        auto * gctx = ctx_new.get();
+        auto * gf   = ggml_new_graph_custom(gctx, max_nodes, false);
+
+        ggml_tensor * row_alias = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, n_vocab, 1);
+        ggml_set_name(row_alias, "toolsamp_fb_row");
+        row_alias->buffer = src_buf;
+        row_alias->data   = (char *) last_logits.snap_tensor->data + (size_t) gpu_row * last_logits.snap_tensor->nb[1];
+
+        ggml_tensor * t_bm = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, (n_vocab + 31) / 32, 1);
+        ggml_set_name(t_bm, "toolsamp_fb_bitmask");
+        ggml_set_input(t_bm);
+
+        ggml_tensor * cur = ggml_sampler_grammar_bitmask(gctx, row_alias, t_bm);
+        ggml_set_name(cur, "toolsamp_fb_masked");
+
+        ggml_tensor * t_bvals = nullptr;
+        ggml_tensor * t_bidxs = nullptr;
+        if (want_nb > 0) {
+            t_bvals = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, 1, want_nb);
+            ggml_set_name(t_bvals, "toolsamp_fb_bias_vals");
+            ggml_set_input(t_bvals);
+
+            t_bidxs = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, want_nb);
+            ggml_set_name(t_bidxs, "toolsamp_fb_bias_idxs");
+            ggml_set_input(t_bidxs);
+
+            ggml_tensor * brow = ggml_fill(gctx, ggml_new_tensor_2d(gctx, GGML_TYPE_F32, 1, n_vocab), 0.0f);
+            brow = ggml_set_rows(gctx, brow, t_bvals, t_bidxs);
+            cur  = ggml_add(gctx, cur, ggml_reshape_2d(gctx, brow, n_vocab, 1));
+        }
+
+        ggml_tensor * t_pmeta = nullptr;
+        ggml_tensor * t_pbase = nullptr;
+        ggml_tensor * t_pnode = nullptr;
+        if (want_cp > 0) {
+            t_pmeta = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, 4, 1);
+            ggml_set_name(t_pmeta, "toolsamp_fb_pen_meta");
+            ggml_set_input(t_pmeta);
+
+            t_pbase = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, 2, want_cp);
+            ggml_set_name(t_pbase, "toolsamp_fb_pen_base");
+            ggml_set_input(t_pbase);
+
+            t_pnode = ggml_sampler_penalties_rows(gctx, cur, t_pmeta, t_pbase, pen_repeat, pen_freq, pen_present);
+            ggml_set_name(t_pnode, "toolsamp_fb_pen_out");
+            cur = t_pnode;
+        }
+
+        ggml_tensor * t_oids  = nullptr;
+        ggml_tensor * t_ovals = nullptr;
+        if (want_k == 0) {
+            t_oids = ggml_argmax(gctx, cur);
+            ggml_set_name(t_oids, "toolsamp_fb_argmax");
+            ggml_set_output(t_oids);
+            ggml_build_forward_expand(gf, t_oids);
+        } else {
+            t_oids = ggml_top_k(gctx, cur, want_k);
+            ggml_set_name(t_oids, "toolsamp_fb_topk_ids");
+            ggml_set_output(t_oids);
+
+            ggml_tensor * cur_rows = ggml_reshape_2d(gctx, cur, 1, n_vocab);
+            ggml_tensor * idx_1d   = ggml_reshape_1d(gctx, t_oids, want_k);
+            t_ovals = ggml_get_rows(gctx, cur_rows, idx_1d);
+            ggml_set_name(t_ovals, "toolsamp_fb_topk_vals");
+            ggml_set_output(t_ovals);
+
+            ggml_build_forward_expand(gf, t_oids);
+            ggml_build_forward_expand(gf, t_ovals);
+        }
+
+        auto * dev = ggml_backend_get_device(last_logits.snap_backend);
+        if (dev != nullptr) {
+            for (int ni = 0; ni < ggml_graph_n_nodes(gf); ++ni) {
+                if (!ggml_backend_dev_supports_op(dev, ggml_graph_node(gf, ni))) {
+                    return false;
+                }
+            }
+        }
+
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(last_logits.snap_backend);
+        if (!last_logits.fb_allocr || last_logits.fb_backend != last_logits.snap_backend) {
+            last_logits.fb_allocr.reset(ggml_gallocr_new(buft));
+        }
+        if (!last_logits.fb_allocr || !ggml_gallocr_alloc_graph(last_logits.fb_allocr.get(), gf)) {
+            return false;
+        }
+
+        last_logits.fb_ctx       = std::move(ctx_new);
+        last_logits.fb_backend   = last_logits.snap_backend;
+        last_logits.fb_n_vocab   = n_vocab;
+        last_logits.fb_n_biases  = want_nb;
+        last_logits.fb_cap_pen   = want_cp;
+        last_logits.fb_top_k     = want_k;
+        last_logits.fb_row_alias = row_alias;
+        last_logits.fb_bitmask   = t_bm;
+        last_logits.fb_bias_vals = t_bvals;
+        last_logits.fb_bias_idxs = t_bidxs;
+        last_logits.fb_pen_meta  = t_pmeta;
+        last_logits.fb_pen_base  = t_pbase;
+        last_logits.fb_pen_node  = t_pnode;
+        last_logits.fb_out_ids   = t_oids;
+        last_logits.fb_out_vals  = t_ovals;
+        last_logits.fb_gf        = gf;
+    }
+
+    // Point row alias directly at the owned GPU logits snapshot row (zero D2H copy!)
+    last_logits.fb_row_alias->buffer = src_buf;
+    last_logits.fb_row_alias->data   = (char *) last_logits.snap_tensor->data + (size_t) gpu_row * last_logits.snap_tensor->nb[1];
+
+    const int32_t req_words = (n_vocab + 31) / 32;
+    ggml_backend_tensor_set(last_logits.fb_bitmask, bitmask, 0, (size_t) req_words * sizeof(uint32_t));
+
+    if (want_nb > 0) {
+        std::vector<float>   bvals((size_t) want_nb);
+        std::vector<int32_t> bidxs((size_t) want_nb);
+        for (int32_t i = 0; i < want_nb; ++i) {
+            bvals[(size_t) i] = biases[i].bias;
+            bidxs[(size_t) i] = biases[i].token;
+        }
+        ggml_backend_tensor_set(last_logits.fb_bias_vals, bvals.data(), 0, (size_t) want_nb * sizeof(float));
+        ggml_backend_tensor_set(last_logits.fb_bias_idxs, bidxs.data(), 0, (size_t) want_nb * sizeof(int32_t));
+    }
+
+    if (last_logits.fb_pen_node != nullptr) {
+        std::memcpy(&last_logits.fb_pen_node->op_params[1], &pen_repeat,  sizeof(float));
+        std::memcpy(&last_logits.fb_pen_node->op_params[2], &pen_freq,    sizeof(float));
+        std::memcpy(&last_logits.fb_pen_node->op_params[3], &pen_present, sizeof(float));
+
+        const int32_t meta[4] = { -1, -1, -1, n_pen };
+        ggml_backend_tensor_set(last_logits.fb_pen_meta, meta, 0, sizeof(meta));
+        if (n_pen > 0) {
+            std::vector<int32_t> base((size_t) n_pen * 2);
+            for (int32_t i = 0; i < n_pen; ++i) {
+                base[(size_t) i * 2 + 0] = pen_ids[i];
+                base[(size_t) i * 2 + 1] = pen_counts[i];
+            }
+            ggml_backend_tensor_set(last_logits.fb_pen_base, base.data(), 0, (size_t) n_pen * 2 * sizeof(int32_t));
+        }
+    }
+
+    if (ggml_backend_graph_compute(last_logits.snap_backend, last_logits.fb_gf) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+
+    if (want_k == 0) {
+        int32_t best_id = 0;
+        ggml_backend_tensor_get(last_logits.fb_out_ids, &best_id, 0, sizeof(int32_t));
+        out_ids[0] = best_id;
+        *out_count = 1;
+    } else {
+        ggml_backend_tensor_get(last_logits.fb_out_ids,  out_ids,    0, (size_t) want_k * sizeof(int32_t));
+        ggml_backend_tensor_get(last_logits.fb_out_vals, out_logits, 0, (size_t) want_k * sizeof(float));
+        *out_count = want_k;
+    }
+    return true;
+}
+
+bool llama_context_sample_row_masked_gpu(
+        struct llama_context * ctx,
+                     int32_t   idx,
+              const uint32_t * bitmask,
+                     int32_t   n_words,
+        const llama_logit_bias * biases,
+                      size_t   n_biases,
+               const int32_t * pen_ids,
+               const int32_t * pen_counts,
+                     int32_t   n_pen,
+                       float   pen_repeat,
+                       float   pen_freq,
+                       float   pen_present,
+                     int32_t   top_k,
+                 llama_token * out_ids,
+                       float * out_logits,
+                     int32_t * out_count) {
+    if (!ctx) {
+        return false;
+    }
+    return ctx->sample_row_masked_gpu(
+        idx, bitmask, n_words, biases, n_biases,
+        pen_ids, pen_counts, n_pen, pen_repeat, pen_freq, pen_present,
+        top_k, out_ids, out_logits, out_count);
+}
+
+bool llama_context_get_logits_row_on_demand(
+        struct llama_context * ctx,
+                     int32_t   idx,
+                       float * dst,
+                     int32_t   n_vocab) {
+    if (!ctx) {
+        return false;
+    }
+    return ctx->get_logits_row_on_demand(idx, dst, n_vocab);
 }
 
 struct ggml_cgraph * llama_graph_reserve(struct llama_context * ctx,

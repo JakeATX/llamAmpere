@@ -38,6 +38,9 @@ struct llama_sampler_chain {
     // fork HOSTCPU-2: per-child (host us, calls); filled only under LLAMA_BOOKKEEP_TIMING=1
     std::vector<std::pair<int64_t, uint64_t>> child_perf;
 
+    // [V082-TOOLSAMP] Disables hot/cold head pruning when grammar/rbudget fallback may need full vocab logits
+    bool needs_full_logits = false;
+
 };
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);

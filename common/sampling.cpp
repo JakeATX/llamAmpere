@@ -447,6 +447,12 @@ struct common_sampler {
         sampled_backend = false;
 
         llama_sampler_reset(chain);
+        if (greedy_backend) {
+            llama_sampler_reset(greedy_backend);
+        }
+        if (topk_backend) {
+            llama_sampler_reset(topk_backend);
+        }
     }
 
     void set_logits(struct llama_context * ctx, int idx, const llama_sampler_output * output = nullptr) {
@@ -505,6 +511,22 @@ struct common_sampler {
     int32_t fused_top_k = 0;
     std::vector<llama_logit_bias> fused_topk_bias {};
     std::vector<float> fused_topk_scratch {};
+
+    // [V082-TOOLSAMP] GPU top-K / greedy sampling with grammars, reasoning budgets, and multi-row penalties
+    int32_t gpu_top_k                  = 0;  // leading top-k eligible for GPU topk_backend (may include active penalties)
+    int32_t topk_backend_first_cpu_idx = 0;  // first chain index CPU must still run after GPU topk_backend
+    int32_t chain_penalties_idx        = -1; // index of active penalties sampler in `chain`, or -1
+    bool    has_active_penalties       = false;
+    bool    topk_backend_has_penalties = false; // true ONLY when penalties sit BEFORE top-k in `chain`
+    bool    has_pos_inf_bias           = false;
+    std::vector<llama_logit_bias> merged_bias_folded {};
+    std::vector<llama_logit_bias> finite_biases {};
+    std::vector<llama_token>      ban_tokens {};
+    std::vector<uint32_t>         grammar_bitmask_buf {};
+    std::vector<float>            fallback_logits_buf {};
+    std::vector<int32_t>          pen_ids_buf {};
+    std::vector<int32_t>          pen_counts_buf {};
+    bool    toolsamp_logged            = false;
 
     // Status of the most recent sample, refreshed before the p/q acceptance check.
     bool sampled_backend = false;
@@ -861,6 +883,62 @@ struct common_sampler * common_sampler_init(
                     strcmp(llama_sampler_name(llama_sampler_chain_get(chain, top_k_idx)), "top-k") == 0) {
                 result->fused_top_k = params.top_k;
                 result->fused_topk_bias = std::move(merged_bias);
+                result->gpu_top_k = params.top_k;
+                result->topk_backend_first_cpu_idx = top_k_idx;
+            } else if (llama_sampler_tool_gpu_enabled() && (bias_idx == 0 || bookkeep_sampler_env) &&
+                    common_sampler_topk_biases_supported(merged_bias) &&
+                    (bias_idx == 0 || (llama_sampler_chain_n(chain) > 0 &&
+                                       strcmp(llama_sampler_name(llama_sampler_chain_get(chain, 0)), "logit-bias") == 0))) {
+                // Allow active penalties before top-k on GPU (skip leading empty ?samplers before/after penalties)
+                int idx_scan = bias_idx;
+                int pen_idx  = -1;
+                while (idx_scan < llama_sampler_chain_n(chain)) {
+                    const char * sname = llama_sampler_name(llama_sampler_chain_get(chain, idx_scan));
+                    if (sname[0] == '?') {
+                        ++idx_scan;
+                        continue;
+                    }
+                    if (pen_idx < 0 && strcmp(sname, "penalties") == 0) {
+                        pen_idx = idx_scan;
+                        ++idx_scan;
+                        continue;
+                    }
+                    break;
+                }
+                if (pen_idx >= 0 && idx_scan < llama_sampler_chain_n(chain) &&
+                        strcmp(llama_sampler_name(llama_sampler_chain_get(chain, idx_scan)), "top-k") == 0) {
+                    result->gpu_top_k = params.top_k;
+                    result->topk_backend_first_cpu_idx = idx_scan;
+                    result->chain_penalties_idx = pen_idx;
+                    result->has_active_penalties = true;
+                    result->topk_backend_has_penalties = true;
+                }
+            }
+        }
+
+        // Also record active penalties for greedy or general fallback export
+        if (result->chain_penalties_idx < 0) {
+            for (int i = 0; i < llama_sampler_chain_n(chain); ++i) {
+                if (strcmp(llama_sampler_name(llama_sampler_chain_get(chain, i)), "penalties") == 0) {
+                    result->chain_penalties_idx = i;
+                    result->has_active_penalties = true;
+                    break;
+                }
+            }
+        }
+
+        // Pre-fold biases once for GPU backend & masked fallback
+        result->merged_bias_folded = common_sampler_greedy_biases(params, vocab);
+        for (const auto & b : result->merged_bias_folded) {
+            if (b.token < 0 || b.token >= llama_vocab_n_tokens(vocab)) {
+                continue;
+            }
+            if (b.bias == -INFINITY) {
+                result->ban_tokens.push_back(b.token);
+            } else if (std::isfinite(b.bias)) {
+                result->finite_biases.push_back(b);
+            } else {
+                result->has_pos_inf_bias = true;
             }
         }
     }
@@ -927,6 +1005,12 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
     }
 
     llama_sampler_accept(gsmpl->chain, token);
+    if (gsmpl->greedy_backend && gsmpl->has_active_penalties) {
+        llama_sampler_accept(gsmpl->greedy_backend, token);
+    }
+    if (gsmpl->topk_backend && gsmpl->topk_backend_has_penalties) {
+        llama_sampler_accept(gsmpl->topk_backend, token);
+    }
 
     gsmpl->prev.push_back(token);
 }
@@ -959,6 +1043,16 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     result->t_total_us = gsmpl->t_total_us;
     result->fused_top_k = gsmpl->fused_top_k;
     result->fused_topk_bias = gsmpl->fused_topk_bias;
+    result->gpu_top_k = gsmpl->gpu_top_k;
+    result->topk_backend_first_cpu_idx = gsmpl->topk_backend_first_cpu_idx;
+    result->chain_penalties_idx = gsmpl->chain_penalties_idx;
+    result->has_active_penalties = gsmpl->has_active_penalties;
+    result->topk_backend_has_penalties = gsmpl->topk_backend_has_penalties;
+    result->has_pos_inf_bias = gsmpl->has_pos_inf_bias;
+    result->merged_bias_folded = gsmpl->merged_bias_folded;
+    result->finite_biases = gsmpl->finite_biases;
+    result->ban_tokens = gsmpl->ban_tokens;
+    result->toolsamp_logged = gsmpl->toolsamp_logged;
     result->sampled_backend = gsmpl->sampled_backend;
     result->prep_perf = gsmpl->prep_perf;
     result->pq_seed    = gsmpl->pq_seed;
@@ -1003,8 +1097,37 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->t_total_us = src->t_total_us;
     dst->fused_top_k = src->fused_top_k;
     dst->fused_topk_bias = src->fused_topk_bias;
+    dst->gpu_top_k = src->gpu_top_k;
+    dst->topk_backend_first_cpu_idx = src->topk_backend_first_cpu_idx;
+    dst->chain_penalties_idx = src->chain_penalties_idx;
+    dst->has_active_penalties = src->has_active_penalties;
+    dst->topk_backend_has_penalties = src->topk_backend_has_penalties;
+    dst->has_pos_inf_bias = src->has_pos_inf_bias;
+    dst->merged_bias_folded = src->merged_bias_folded;
+    dst->finite_biases = src->finite_biases;
+    dst->ban_tokens = src->ban_tokens;
+    dst->toolsamp_logged = src->toolsamp_logged;
     dst->sampled_backend = src->sampled_backend;
     dst->prep_perf = src->prep_perf;
+
+    if (dst->chain_penalties_idx >= 0) {
+        const llama_sampler * src_pen = llama_sampler_chain_get(dst->chain, dst->chain_penalties_idx);
+        auto sync_chain_pen = [&](llama_sampler * bchain) {
+            if (!bchain || !src_pen) {
+                return;
+            }
+            for (int i = 0; i < llama_sampler_chain_n(bchain); ++i) {
+                llama_sampler * s = llama_sampler_chain_get(bchain, i);
+                const char * nm = llama_sampler_name(s);
+                if (nm && (strcmp(nm, "penalties") == 0 || strcmp(nm, "+penalties") == 0 || strcmp(nm, "-penalties") == 0)) {
+                    llama_sampler_copy(src_pen, s);
+                    break;
+                }
+            }
+        };
+        sync_chain_pen(dst->greedy_backend);
+        sync_chain_pen(dst->topk_backend);
+    }
 }
 
 common_sampler_prep_perf common_sampler_get_prep_perf(const common_sampler * gsmpl) {
@@ -1069,8 +1192,9 @@ bool common_sampler_supports_greedy_backend(const common_params_sampling & param
     // logit biases (including the EOG biases that a request with ignore_eos carries) are not listed here:
     // they are applied exactly on the backend, by the same logit-bias sampler the CPU chain uses, in front
     // of the argmax - see common_sampler_get_greedy_backend()
+    const bool tool_gpu = llama_sampler_tool_gpu_enabled();
     if (!(params.temp <= 0.0f) || params.dynatemp_range != 0.0f || params.mirostat != 0 ||
-            params.n_probs != 0 || !common_grammar_value(params.grammar).empty()) {
+            params.n_probs != 0 || (!tool_gpu && !common_grammar_value(params.grammar).empty())) {
         return false;
     }
 
@@ -1103,7 +1227,7 @@ bool common_sampler_supports_greedy_backend(const common_params_sampling & param
                 if (params.dry_multiplier != 0.0f && params.dry_penalty_last_n != 0) { return false; }
                 break;
             case COMMON_SAMPLER_TYPE_PENALTIES:
-                if (params.penalty_last_n != 0 && (params.penalty_repeat != 1.0f ||
+                if (!tool_gpu && params.penalty_last_n != 0 && (params.penalty_repeat != 1.0f ||
                         params.penalty_freq != 0.0f || params.penalty_present != 0.0f)) { return false; }
                 break;
             default:
@@ -1153,12 +1277,32 @@ std::vector<llama_logit_bias> common_sampler_greedy_biases(
     return merged;
 }
 
+static void common_sampler_sync_backend_penalties(struct common_sampler * gsmpl, llama_sampler * bchain) {
+    if (!gsmpl || !bchain || gsmpl->chain_penalties_idx < 0) {
+        return;
+    }
+    const llama_sampler * src_pen = llama_sampler_chain_get(gsmpl->chain, gsmpl->chain_penalties_idx);
+    if (!src_pen) {
+        return;
+    }
+    for (int i = 0; i < llama_sampler_chain_n(bchain); ++i) {
+        llama_sampler * s = llama_sampler_chain_get(bchain, i);
+        const char * nm = llama_sampler_name(s);
+        if (nm && (strcmp(nm, "penalties") == 0 || strcmp(nm, "+penalties") == 0 || strcmp(nm, "-penalties") == 0)) {
+            llama_sampler_copy(src_pen, s);
+            break;
+        }
+    }
+}
+
 struct llama_sampler * common_sampler_get_greedy_backend(struct common_sampler * gsmpl, const struct llama_model * model) {
-    if (!gsmpl || gsmpl->grmr || gsmpl->rbudget || !common_sampler_supports_greedy_backend(gsmpl->params)) {
+    const bool tool_gpu = llama_sampler_tool_gpu_enabled();
+    if (!gsmpl || (!tool_gpu && (gsmpl->grmr || gsmpl->rbudget)) || !common_sampler_supports_greedy_backend(gsmpl->params)) {
         return nullptr;
     }
     if (!gsmpl->greedy_backend) {
         const struct llama_vocab * vocab = llama_model_get_vocab(model);
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
 
         auto params = llama_sampler_chain_default_params();
         params.no_perf = gsmpl->params.no_perf;
@@ -1168,14 +1312,39 @@ struct llama_sampler * common_sampler_get_greedy_backend(struct common_sampler *
         // exactly what the CPU chain does; both sides break ties on the lowest token id (the CPU greedy
         // sampler keeps the first maximum of a candidate list built in id order, and ggml_argmax keeps
         // the lowest column index), so the selected token is identical
-        const auto biases = common_sampler_greedy_biases(gsmpl->params, vocab);
+        std::vector<llama_logit_bias> biases;
+        for (const auto & b : common_sampler_greedy_biases(gsmpl->params, vocab)) {
+            if (b.token >= 0 && b.token < n_vocab) {
+                biases.push_back(b);
+            }
+        }
         if (!biases.empty()) {
             llama_sampler_chain_add(gsmpl->greedy_backend,
-                    llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), biases.size(), biases.data()));
+                    llama_sampler_init_logit_bias(n_vocab, biases.size(), biases.data()));
+            gsmpl->greedy_backend_biased = true;
+        }
+
+        if (tool_gpu && gsmpl->has_active_penalties) {
+            llama_sampler_chain_add(gsmpl->greedy_backend,
+                    llama_sampler_init_penalties(n_vocab, gsmpl->params.penalty_last_n,
+                        gsmpl->params.penalty_repeat, gsmpl->params.penalty_freq, gsmpl->params.penalty_present));
+            common_sampler_sync_backend_penalties(gsmpl, gsmpl->greedy_backend);
             gsmpl->greedy_backend_biased = true;
         }
 
         llama_sampler_chain_add(gsmpl->greedy_backend, llama_sampler_init_greedy());
+        if (gsmpl->grmr || gsmpl->rbudget) {
+            llama_sampler_chain_set_needs_full_logits(gsmpl->greedy_backend, true);
+        }
+
+        if (tool_gpu && !gsmpl->toolsamp_logged && (gsmpl->grmr || gsmpl->rbudget || gsmpl->has_active_penalties)) {
+            gsmpl->toolsamp_logged = true;
+            LOG_INF("[TOOLSAMP-GPU] engaged: GPU greedy sampling active (grammar=%d lazy=%d rbudget=%d penalties=%d)\n",
+                    gsmpl->grmr != nullptr ? 1 : 0,
+                    gsmpl->params.grammar_lazy ? 1 : 0,
+                    gsmpl->rbudget != nullptr ? 1 : 0,
+                    gsmpl->has_active_penalties ? 1 : 0);
+        }
     }
     return gsmpl->greedy_backend;
 }
@@ -1248,40 +1417,77 @@ static struct llama_sampler * common_sampler_build_topk_backend(
         struct common_sampler * gsmpl,
         const struct llama_model * model,
         const std::vector<llama_token> & extra_bans) {
-    // [HOSTGAP08] the card exports biased logits and the CPU chain applies its own logit-bias sampler again, so only bans
-    // (-INFINITY, where twice is still -INFINITY) are exact here; a finite bias takes the full-row path
-    for (const auto & b : gsmpl->fused_topk_bias) {
-        if (b.bias != -INFINITY) {
-            return nullptr;
-        }
+    const bool tool_gpu = llama_sampler_tool_gpu_enabled();
+    const int32_t eff_k = tool_gpu ? gsmpl->gpu_top_k : gsmpl->fused_top_k;
+    if (eff_k <= 0 || eff_k > 64) {
+        return nullptr;
     }
+    if (!tool_gpu) {
+        // [HOSTGAP08] the card exports biased logits and the CPU chain applies its own logit-bias sampler again, so only bans
+        // (-INFINITY, where twice is still -INFINITY) are exact here; a finite bias takes the full-row path
+        for (const auto & b : gsmpl->fused_topk_bias) {
+            if (b.bias != -INFINITY) {
+                return nullptr;
+            }
+        }
+    } else if (gsmpl->has_pos_inf_bias) {
+        return nullptr;
+    }
+
     const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
-    std::vector<llama_logit_bias> bans;
-    bans.reserve(gsmpl->fused_topk_bias.size() + extra_bans.size());
-    auto add_ban = [&](llama_token tok) {
-        if (tok >= 0 && tok < n_vocab &&
-                std::none_of(bans.begin(), bans.end(), [&](const llama_logit_bias & x) { return x.token == tok; })) {
-            bans.push_back({ tok, -INFINITY });
+    std::vector<llama_logit_bias> biases;
+    if (tool_gpu) {
+        biases.reserve(gsmpl->merged_bias_folded.size() + extra_bans.size());
+        for (const auto & b : gsmpl->merged_bias_folded) {
+            if (b.token >= 0 && b.token < n_vocab) {
+                biases.push_back(b);
+            }
         }
-    };
-    // request bans (for example the end-of-turn ids) are forced to -INFINITY before the K best are kept.
-    // INKSPEC2: out-of-range ids (unchecked CLI --logit-bias) are dropped, as the CPU paths ignore them (the card
-    // sampler asserts on them), and repeated bans are kept once (no duplicate rows in the card's set_rows)
-    for (const auto & b : gsmpl->fused_topk_bias) {
-        add_ban(b.token);
-    }
-    for (const llama_token tok : extra_bans) {
-        if (tok < 0 || tok >= n_vocab) {
-            return nullptr;
+        for (const llama_token tok : extra_bans) {
+            if (tok < 0 || tok >= n_vocab) {
+                return nullptr;
+            }
+            bool found = false;
+            for (auto & x : biases) {
+                if (x.token == tok) {
+                    x.bias = -INFINITY;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                biases.push_back({ tok, -INFINITY });
+            }
         }
-        add_ban(tok);
+    } else {
+        biases.reserve(gsmpl->fused_topk_bias.size() + extra_bans.size());
+        auto add_ban = [&](llama_token tok) {
+            if (tok >= 0 && tok < n_vocab &&
+                    std::none_of(biases.begin(), biases.end(), [&](const llama_logit_bias & x) { return x.token == tok; })) {
+                biases.push_back({ tok, -INFINITY });
+            }
+        };
+        for (const auto & b : gsmpl->fused_topk_bias) {
+            add_ban(b.token);
+        }
+        for (const llama_token tok : extra_bans) {
+            if (tok < 0 || tok >= n_vocab) {
+                return nullptr;
+            }
+            add_ban(tok);
+        }
     }
 
     auto params = llama_sampler_chain_default_params();
     params.no_perf = gsmpl->params.no_perf;
     llama_sampler * chain = llama_sampler_chain_init(params);
-    if (!bans.empty()) {
-        llama_sampler_chain_add(chain, llama_sampler_init_logit_bias(n_vocab, bans.size(), bans.data()));
+    if (!biases.empty()) {
+        llama_sampler_chain_add(chain, llama_sampler_init_logit_bias(n_vocab, biases.size(), biases.data()));
+    }
+    if (tool_gpu && gsmpl->topk_backend_has_penalties) {
+        llama_sampler_chain_add(chain, llama_sampler_init_penalties(n_vocab, gsmpl->params.penalty_last_n,
+                gsmpl->params.penalty_repeat, gsmpl->params.penalty_freq, gsmpl->params.penalty_present));
+        common_sampler_sync_backend_penalties(gsmpl, chain);
     }
     // [HOSTGAP08] K = the chain's own top-k: the CPU chain needs no more candidates than that, and the card's tiled /
     // split top-k paths (ggml-cuda/top-k.cu) take wide rows at any K <= 64 (same set as the full row up to equal logits). LLAMA_MTP_TOPK_K=N raises K to N
@@ -1290,22 +1496,56 @@ static struct llama_sampler * common_sampler_build_topk_backend(
         const char * e = std::getenv("LLAMA_MTP_TOPK_K");
         return e ? std::min(64, std::max(0, std::atoi(e))) : 0;  // K <= 64: wider rows go to the slow full-row sort
     }();
-    llama_sampler_chain_add(chain, llama_sampler_init_top_k(std::min(n_vocab, std::max(gsmpl->fused_top_k, k_min))));
+    llama_sampler_chain_add(chain, llama_sampler_init_top_k(std::min(n_vocab, std::max(eff_k, k_min))));
+    if (gsmpl->grmr || gsmpl->rbudget) {
+        llama_sampler_chain_set_needs_full_logits(chain, true);
+    }
     return chain;
 }
 
 struct llama_sampler * common_sampler_get_topk_backend(struct common_sampler * gsmpl, const struct llama_model * model) {
-    // fused_top_k > 0 means the CPU chain's first live samplers are [logit-bias,] top-k, so the CPU chain sees the same
-    // candidates from the K best of the biased row as from the full row (the bias is applied on the card first)
+    // fused_top_k > 0 (or gpu_top_k > 0 with tool_gpu) means the CPU chain's leading live samplers are
+    // [logit-bias,] [penalties,] top-k, so the card exports only the K best candidates per row.
     // [HOSTGAP08] K > 64 keeps the full-row path: the card's wide-row top-k at K > 64 is the radix select or a full sort
-    if (!gsmpl || !model || gsmpl->grmr || gsmpl->rbudget || gsmpl->fused_top_k <= 0 || gsmpl->fused_top_k > 64 ||
-            gsmpl->params.temp <= 0.0f || gsmpl->params.mirostat != 0 || gsmpl->params.n_probs != 0) {
+    const bool tool_gpu = llama_sampler_tool_gpu_enabled();
+    const int32_t eff_k = !gsmpl ? 0 : (tool_gpu ? gsmpl->gpu_top_k : gsmpl->fused_top_k);
+    if (!gsmpl || !model || (!tool_gpu && (gsmpl->grmr || gsmpl->rbudget)) || eff_k <= 0 || eff_k > 64 ||
+            (!tool_gpu && gsmpl->params.temp <= 0.0f) || gsmpl->params.mirostat != 0 || gsmpl->params.n_probs != 0) {
         return nullptr;
     }
     if (!gsmpl->topk_backend) {
         gsmpl->topk_backend = common_sampler_build_topk_backend(gsmpl, model, {});
+        if (gsmpl->topk_backend && tool_gpu && !gsmpl->toolsamp_logged &&
+                (gsmpl->grmr || gsmpl->rbudget || gsmpl->has_active_penalties || !gsmpl->finite_biases.empty())) {
+            gsmpl->toolsamp_logged = true;
+            LOG_INF("[TOOLSAMP-GPU] engaged: GPU top-K (K=%d) sampling active (grammar=%d lazy=%d rbudget=%d penalties=%d)\n",
+                    eff_k,
+                    gsmpl->grmr != nullptr ? 1 : 0,
+                    gsmpl->params.grammar_lazy ? 1 : 0,
+                    gsmpl->rbudget != nullptr ? 1 : 0,
+                    gsmpl->has_active_penalties ? 1 : 0);
+        }
     }
     return gsmpl->topk_backend;
+}
+
+void common_sampler_prepare_backend(struct common_sampler * gsmpl, const llama_token * draft, size_t n_draft) {
+    if (!gsmpl || !gsmpl->has_active_penalties) {
+        return;
+    }
+    if (gsmpl->topk_backend && gsmpl->topk_backend_has_penalties) {
+        llama_sampler_chain_set_verify_draft(gsmpl->topk_backend, draft, n_draft);
+    }
+    if (gsmpl->greedy_backend) {
+        llama_sampler_chain_set_verify_draft(gsmpl->greedy_backend, draft, n_draft);
+    }
+}
+
+bool common_sampler_has_tool_gpu_features(const struct common_sampler * gsmpl) {
+    if (!gsmpl || !llama_sampler_tool_gpu_enabled()) {
+        return false;
+    }
+    return gsmpl->grmr != nullptr || gsmpl->rbudget != nullptr || gsmpl->has_active_penalties;
 }
 
 bool common_sampler_reasoning_done_bans(const struct common_sampler * gsmpl, std::vector<llama_token> & bans) {
@@ -1342,6 +1582,158 @@ bool common_sampler_backend_verify_ready(const struct common_sampler * gsmpl) {
     return gsmpl && llama_sampler_chain_is_backend(gsmpl->chain);
 }
 
+// [V082-TOOLSAMP] Helpers for lazy grammar verification & GPU packed-bitmask single-row fallback
+static bool common_sampler_token_in_list(const std::vector<llama_token> & list, llama_token tok) {
+    for (const llama_token t : list) {
+        if (t == tok) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool common_sampler_check_grammar_single(llama_sampler * grmr, llama_token id) {
+    llama_token_data       td  = { id, 1.0f, 0.0f };
+    llama_token_data_array arr = { &td, 1, -1, false };
+    llama_sampler_apply(grmr, &arr);
+    return arr.data[0].logit != -INFINITY;
+}
+
+// Run single-row masked resampling (either on GPU via 31 KB packed 32-bit bitmask directly on last GPU logits,
+// or via 1-row D2H CPU fallback). Leaves gsmpl->cur_p populated for non-greedy chains and returns selected token.
+static llama_token common_sampler_sample_masked_fallback(
+        struct common_sampler * gsmpl,
+        struct llama_context  * ctx,
+        int                     idx,
+        bool                    apply_grammar,
+        bool                    greedy) {
+    const llama_model * model = llama_get_model(ctx);
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    const int32_t n_words = (n_vocab + 31) / 32;
+
+    bool try_gpu = llama_sampler_tool_gpu_enabled() && !gsmpl->has_pos_inf_bias &&
+                   (greedy || (gsmpl->gpu_top_k > 0 && gsmpl->gpu_top_k <= 64));
+
+    if (try_gpu) {
+        gsmpl->grammar_bitmask_buf.resize((size_t) n_words);
+        uint32_t * bm = gsmpl->grammar_bitmask_buf.data();
+
+        bool mask_ok = true;
+        if (apply_grammar && grammar_should_apply(gsmpl)) {
+            mask_ok = llama_sampler_grammar_fill_bitmask(gsmpl->grmr, bm, n_vocab);
+        } else {
+            std::memset(bm, 0xFF, (size_t) n_words * sizeof(uint32_t));
+            const int32_t rem = n_vocab & 31;
+            if (rem != 0) {
+                bm[n_words - 1] = (1u << (uint32_t) rem) - 1u;
+            }
+        }
+
+        if (mask_ok && gsmpl->rbudget) {
+            const llama_token forced = common_reasoning_budget_forced_token(gsmpl->rbudget);
+            if (forced != LLAMA_TOKEN_NULL) {
+                const bool was_allowed = forced >= 0 && forced < n_vocab &&
+                        ((bm[(size_t) forced >> 5] >> (uint32_t) (forced & 31)) & 1u) != 0u;
+                std::memset(bm, 0, (size_t) n_words * sizeof(uint32_t));
+                if (was_allowed) {
+                    bm[(size_t) forced >> 5] = 1u << (uint32_t) (forced & 31);
+                }
+            } else {
+                std::vector<llama_token> done_bans;
+                if (common_reasoning_budget_done_bans(gsmpl->rbudget, done_bans)) {
+                    for (const llama_token b : done_bans) {
+                        if (b >= 0 && b < n_vocab) {
+                            bm[(size_t) b >> 5] &= ~(1u << (uint32_t) (b & 31));
+                        }
+                    }
+                }
+            }
+        }
+
+        if (mask_ok) {
+            for (const llama_token b : gsmpl->ban_tokens) {
+                if (b >= 0 && b < n_vocab) {
+                    bm[(size_t) b >> 5] &= ~(1u << (uint32_t) (b & 31));
+                }
+            }
+            // Verify at least one allowed token exists; degenerate empty mask falls back to CPU for exact tie order
+            uint32_t any_bits = 0u;
+            for (int32_t w = 0; w < n_words; ++w) {
+                any_bits |= bm[w];
+            }
+            if (any_bits == 0u) {
+                mask_ok = false;
+            }
+        }
+
+        if (mask_ok) {
+            int32_t n_pen = 0;
+            float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
+            const bool apply_gpu_pen = greedy ? (gsmpl->chain_penalties_idx >= 0) : gsmpl->topk_backend_has_penalties;
+            if (apply_gpu_pen && gsmpl->chain_penalties_idx >= 0) {
+                const llama_sampler * pen_smpl = llama_sampler_chain_get(gsmpl->chain, gsmpl->chain_penalties_idx);
+                int32_t n_act = 0;
+                if (llama_sampler_penalties_export_state(pen_smpl, nullptr, &pen_repeat, &pen_freq, &pen_present,
+                            nullptr, nullptr, 0, &n_act) && n_act > 0) {
+                    gsmpl->pen_ids_buf.resize((size_t) n_act);
+                    gsmpl->pen_counts_buf.resize((size_t) n_act);
+                    if (llama_sampler_penalties_export_state(pen_smpl, nullptr, &pen_repeat, &pen_freq, &pen_present,
+                                gsmpl->pen_ids_buf.data(), gsmpl->pen_counts_buf.data(), n_act, &n_act)) {
+                        n_pen = n_act;
+                    }
+                }
+            }
+
+            llama_token out_ids[64];
+            float       out_logits[64];
+            int32_t     out_count = 0;
+            const int32_t want_k = greedy ? 0 : gsmpl->gpu_top_k;
+            if (llama_context_sample_row_masked_gpu(
+                    ctx, idx, bm, n_words,
+                    gsmpl->finite_biases.empty() ? nullptr : gsmpl->finite_biases.data(),
+                    gsmpl->finite_biases.size(),
+                    n_pen > 0 ? gsmpl->pen_ids_buf.data() : nullptr,
+                    n_pen > 0 ? gsmpl->pen_counts_buf.data() : nullptr,
+                    n_pen, pen_repeat, pen_freq, pen_present,
+                    want_k, out_ids, greedy ? nullptr : out_logits, &out_count) && out_count > 0) {
+                if (greedy) {
+                    gsmpl->cur.clear();
+                    gsmpl->cur_p = { nullptr, 0, -1, false };
+                    return out_ids[0];
+                }
+                gsmpl->cur.resize((size_t) out_count);
+                for (int32_t k = 0; k < out_count; ++k) {
+                    gsmpl->cur[(size_t) k] = llama_token_data{ out_ids[k], out_logits[k], 0.0f };
+                }
+                gsmpl->cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), -1, false };
+                llama_sampler_chain_apply_from(gsmpl->chain, gsmpl->topk_backend_first_cpu_idx, &gsmpl->cur_p);
+                GGML_ASSERT(gsmpl->cur_p.selected != -1 && "no selected token during GPU masked fallback");
+                return gsmpl->cur_p.data[gsmpl->cur_p.selected].id;
+            }
+        }
+    }
+
+    // Bulletproof single-row D2H fallback for non-CUDA / llguidance / exotic chains
+    gsmpl->fallback_logits_buf.resize((size_t) n_vocab);
+    const bool got_row = llama_context_get_logits_row_on_demand(ctx, idx, gsmpl->fallback_logits_buf.data(), n_vocab);
+    GGML_ASSERT(got_row && "failed to obtain logits row for grammar/rbudget fallback");
+    gsmpl->cur.resize((size_t) n_vocab);
+    for (llama_token t = 0; t < n_vocab; ++t) {
+        gsmpl->cur[(size_t) t] = llama_token_data{ t, gsmpl->fallback_logits_buf[(size_t) t], 0.0f };
+    }
+    gsmpl->cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), -1, false };
+    if (gsmpl->rbudget) {
+        llama_sampler_apply(gsmpl->rbudget, &gsmpl->cur_p);
+    }
+    if (apply_grammar && grammar_should_apply(gsmpl)) {
+        llama_sampler_apply(gsmpl->grmr, &gsmpl->cur_p);
+    }
+    llama_sampler_apply(gsmpl->chain, &gsmpl->cur_p);
+    GGML_ASSERT(gsmpl->cur_p.selected != -1 && "no selected token during CPU row fallback");
+    return gsmpl->cur_p.data[gsmpl->cur_p.selected].id;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_sampler_output snapshot;
     const llama_sampler_output * output = nullptr;
@@ -1363,13 +1755,46 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
     // Check if a backend sampler has already sampled a token in which case we
-    // return that token id directly.
+    // return that token id directly (or validate against grammar / rbudget when LLAMA_SAMPLER_TOOL_GPU=1).
     {
         id = output ? output->token : llama_get_sampled_token_ith(ctx, idx);
         gsmpl->sampled_backend = id != LLAMA_TOKEN_NULL;
 
         if (id != LLAMA_TOKEN_NULL) {
             LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
+
+            if ((gsmpl->grmr || gsmpl->rbudget) && llama_sampler_tool_gpu_enabled()) {
+                // Fast check for reasoning-budget forced token
+                const llama_token forced = rbudget ? common_reasoning_budget_forced_token(rbudget) : LLAMA_TOKEN_NULL;
+                if (forced != LLAMA_TOKEN_NULL) {
+                    if (!common_sampler_token_in_list(gsmpl->ban_tokens, forced) &&
+                            (!grammar_should_apply(gsmpl) || common_sampler_check_grammar_single(grmr, forced))) {
+                        gsmpl->cur.clear();
+                        cur_p = { nullptr, 0, -1, false };
+                        return forced;
+                    }
+                    return common_sampler_sample_masked_fallback(gsmpl, ctx, idx, /*apply_grammar=*/true, /*greedy=*/true);
+                }
+
+                bool rbudget_rejected = false;
+                if (rbudget) {
+                    std::vector<llama_token> done_bans;
+                    if (common_reasoning_budget_done_bans(rbudget, done_bans) &&
+                            common_sampler_token_in_list(done_bans, id)) {
+                        rbudget_rejected = true;
+                    }
+                }
+
+                const bool need_grmr = grammar_should_apply(gsmpl);
+                if (!grammar_first && !rbudget_rejected && (!need_grmr || common_sampler_check_grammar_single(grmr, id))) {
+                    gsmpl->cur.clear();
+                    cur_p = { nullptr, 0, -1, false };
+                    return id;
+                }
+
+                // Rare grammar rejection, grammar_first=true, or rbudget DONE ban hit -> GPU masked argmax
+                return common_sampler_sample_masked_fallback(gsmpl, ctx, idx, /*apply_grammar=*/need_grmr, /*greedy=*/true);
+            }
 
             GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
             GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
@@ -1392,6 +1817,68 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
             return id;
         }
+    }
+
+    // Check if this row came from GPU topk_backend (leading [logit-bias, penalties, top-k] already applied on GPU)
+    const bool has_sampled_logits = output ? (output->logits != nullptr && output->probs == nullptr)
+                                           : (llama_get_sampled_logits_ith(ctx, idx) != nullptr && llama_get_sampled_probs_ith(ctx, idx) == nullptr);
+    const bool from_gpu_topk = has_sampled_logits && gsmpl->topk_backend != nullptr &&
+                               llama_sampler_chain_is_backend(gsmpl->topk_backend);
+
+    if (from_gpu_topk && llama_sampler_tool_gpu_enabled()) {
+        // 1. Handle reasoning budget FORCING directly
+        const llama_token forced = rbudget ? common_reasoning_budget_forced_token(rbudget) : LLAMA_TOKEN_NULL;
+        if (forced != LLAMA_TOKEN_NULL) {
+            if (!common_sampler_token_in_list(gsmpl->ban_tokens, forced) &&
+                    (!grammar_should_apply(gsmpl) || common_sampler_check_grammar_single(grmr, forced))) {
+                gsmpl->cur = { llama_token_data{ forced, 0.0f, 1.0f } };
+                cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), 0, true };
+                return forced;
+            }
+            return common_sampler_sample_masked_fallback(gsmpl, ctx, idx, /*apply_grammar=*/true, /*greedy=*/false);
+        }
+
+        // 2. If grammar_first is requested and grammar applies, go directly to GPU masked top-K
+        if (grammar_first && grammar_should_apply(gsmpl)) {
+            return common_sampler_sample_masked_fallback(gsmpl, ctx, idx, /*apply_grammar=*/true, /*greedy=*/false);
+        }
+
+        // 3. Load the K GPU-selected (already biased & penalized) candidates
+        gsmpl->set_logits(ctx, idx, output);
+
+        // If rbudget DONE bans overlap with the K candidates, re-select K excluding the banned token(s) on GPU
+        bool rbudget_overlap = false;
+        if (rbudget) {
+            std::vector<llama_token> done_bans;
+            if (common_reasoning_budget_done_bans(rbudget, done_bans) && !done_bans.empty()) {
+                for (size_t k = 0; k < cur_p.size; ++k) {
+                    if (common_sampler_token_in_list(done_bans, cur_p.data[k].id)) {
+                        rbudget_overlap = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (rbudget_overlap) {
+            id = common_sampler_sample_masked_fallback(gsmpl, ctx, idx, /*apply_grammar=*/false, /*greedy=*/false);
+        } else {
+            // Run ONLY the CPU tail starting at top-k (sorts the K candidates, then top-p / min-p / temp / dist)
+            llama_sampler_chain_apply_from(chain, gsmpl->topk_backend_first_cpu_idx, &cur_p);
+            GGML_ASSERT(cur_p.selected != -1 && "no selected token during GPU top-K sampling");
+            id = cur_p.data[cur_p.selected].id;
+        }
+
+        if (!grammar_should_apply(gsmpl)) {
+            return id;
+        }
+
+        // Check if sampled token fits grammar (fast path: 95-99.9% valid!)
+        if (common_sampler_check_grammar_single(grmr, id)) {
+            return id;
+        }
+
+        // Rare grammar rejection: resample grammar-first on GPU via 31 KB packed 32-bit bitmask!
+        return common_sampler_sample_masked_fallback(gsmpl, ctx, idx, /*apply_grammar=*/true, /*greedy=*/false);
     }
 
     gsmpl->set_logits(ctx, idx, output);
@@ -1834,11 +2321,42 @@ static llama_token common_sampler_sample_grammar_law(struct common_sampler * gsm
         llama_synchronize(ctx);
     }
     auto & cur_p = gsmpl->cur_p;
-    gsmpl->set_logits(ctx, idx, output);
-    llama_sampler_apply(gsmpl->rbudget, &cur_p);
-    llama_sampler_apply(gsmpl->chain, &cur_p);
-    GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
-    const llama_token x_c = cur_p.data[cur_p.selected].id;
+    const bool has_sampled_logits = output ? (output->logits != nullptr && output->probs == nullptr)
+                                           : (llama_get_sampled_logits_ith(ctx, idx) != nullptr && llama_get_sampled_probs_ith(ctx, idx) == nullptr);
+    const bool from_gpu_topk = has_sampled_logits && gsmpl->topk_backend != nullptr &&
+                               llama_sampler_chain_is_backend(gsmpl->topk_backend) &&
+                               llama_sampler_tool_gpu_enabled();
+    llama_token x_c = LLAMA_TOKEN_NULL;
+    if (from_gpu_topk) {
+        bool need_unmasked_fb = gsmpl->rbudget && common_reasoning_budget_forced_token(gsmpl->rbudget) != LLAMA_TOKEN_NULL;
+        if (!need_unmasked_fb) {
+            gsmpl->set_logits(ctx, idx, output);
+            if (gsmpl->rbudget) {
+                std::vector<llama_token> done_bans;
+                if (common_reasoning_budget_done_bans(gsmpl->rbudget, done_bans) && !done_bans.empty()) {
+                    for (size_t k = 0; k < cur_p.size; ++k) {
+                        if (common_sampler_token_in_list(done_bans, cur_p.data[k].id)) {
+                            need_unmasked_fb = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (need_unmasked_fb) {
+            x_c = common_sampler_sample_masked_fallback(gsmpl, ctx, idx, /*apply_grammar=*/false, /*greedy=*/false);
+        } else {
+            llama_sampler_chain_apply_from(gsmpl->chain, gsmpl->topk_backend_first_cpu_idx, &cur_p);
+            GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
+            x_c = cur_p.data[cur_p.selected].id;
+        }
+    } else {
+        gsmpl->set_logits(ctx, idx, output);
+        llama_sampler_apply(gsmpl->rbudget, &cur_p);
+        llama_sampler_apply(gsmpl->chain, &cur_p);
+        GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
+        x_c = cur_p.data[cur_p.selected].id;
+    }
     gsmpl->grampq_pos++;
     // one grammar apply over a copy of the chain's candidates (p > 0): a single stack walk, cheap even when top_k is 0 or large
     std::vector<llama_token_data> cand;
@@ -1869,12 +2387,18 @@ static llama_token common_sampler_sample_grammar_law(struct common_sampler * gsm
     }
     // full pass: g, then L = c * [valid] + (1 - V) * g over the union of supports
     gsmpl->grampq_full++;
-    gsmpl->set_logits(ctx, idx, output);
-    llama_sampler_apply(gsmpl->rbudget, &cur_p);
-    llama_sampler_apply(gsmpl->grmr, &cur_p);
-    llama_sampler_apply(gsmpl->chain, &cur_p);
-    GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
-    const llama_token x = x_c_valid ? x_c : cur_p.data[cur_p.selected].id;
+    llama_token x_g = LLAMA_TOKEN_NULL;
+    if (from_gpu_topk) {
+        x_g = common_sampler_sample_masked_fallback(gsmpl, ctx, idx, /*apply_grammar=*/true, /*greedy=*/false);
+    } else {
+        gsmpl->set_logits(ctx, idx, output);
+        llama_sampler_apply(gsmpl->rbudget, &cur_p);
+        llama_sampler_apply(gsmpl->grmr, &cur_p);
+        llama_sampler_apply(gsmpl->chain, &cur_p);
+        GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
+        x_g = cur_p.data[cur_p.selected].id;
+    }
+    const llama_token x = x_c_valid ? x_c : x_g;
     const double w_g = std::max(0.0, 1.0 - v_mass);
     std::vector<llama_token_data> law;
     law.reserve(c_valid.size() + cur_p.size);

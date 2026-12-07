@@ -3236,6 +3236,29 @@ extern "C" {
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
 
+    // Packed 32-bit grammar bitmask apply (built on GGML_OP_TOP_K_MASK, op_params[0] = 1):
+    // logits:  [n_vocab, n_rows] f32
+    // bitmask: [(n_vocab + 31)/32, n_rows] i32 (bit b of word w == 1 keeps token 32*w+b, else -inf)
+    // res:     [n_vocab, n_rows] f32
+    GGML_API struct ggml_tensor * ggml_sampler_grammar_bitmask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * logits,
+            struct ggml_tensor  * bitmask);
+
+    // Multi-row exact sparse penalties apply (built on GGML_OP_TOP_K_MASK, op_params[0] = 2):
+    // logits:     [n_vocab, n_rows] f32
+    // step_meta:  [4, n_rows] i32 (row r: [step_add, step_evict, extra_id, hdr]; hdr[0]=n_base, hdr[1]=n_extra)
+    // base_table: [2, cap_base] i32 (col i < n_base: [token_id, base_count])
+    // res:        [n_vocab, n_rows] f32 (exact IEEE-754 F32 parity with llama_sampler_penalties_apply)
+    GGML_API struct ggml_tensor * ggml_sampler_penalties_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * logits,
+            struct ggml_tensor  * step_meta,
+            struct ggml_tensor  * base_table,
+            float                 penalty_repeat,
+            float                 penalty_freq,
+            float                 penalty_present);
+
     // Pack top-k pool/block cell selections + optional tail cells into per-group deduplicated,
     // ascending cell lists [n_res], optional 1-bit row masks [n_res/32, n_group], and exact
     // live counts [1] in a plane-major I32 buffer: [sel_rows | sel_bits? | counts].
