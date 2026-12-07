@@ -96,8 +96,10 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
                 // if all tokens are output, split by sequence
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
-                // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
-                const bool unified = (mem_attn->get_n_stream() == 1);
+                // if the attention cache is unified, we can use non-sequential split;
+                // for per-stream SJ-KVaRN, keep sequential ordering while allowing seq_id gaps (e.g. {1,3})
+                const bool unified       = (mem_attn->get_n_stream() == 1);
+                const bool allow_seq_gap = !unified && mem_attn->is_sj_kvarn_nonseq_ok();
 
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
@@ -106,7 +108,7 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
                 const uint32_t n_keep_tail = std::max<uint32_t>(n_rs_seq > 0 ? n_rs_seq + 1 : 0, mem_recr->tree1seq_armed_cols());
 
                 ubatch = balloc.split_equal(n_ubatch, !unified, n_keep_tail, rsplit.fn(),
-                        rsplit.strict_fn(), rsplit.n_mixed_min(), rsplit.set_fn());
+                        rsplit.strict_fn(), rsplit.n_mixed_min(), rsplit.set_fn(), allow_seq_gap);
             }
 
             if (ubatch.n_tokens == 0) {

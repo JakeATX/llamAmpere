@@ -34,25 +34,24 @@ static inline int ggml_cuda_split_for_waves(int units, int nsm, int occ, int sma
     return best;
 }
 
-// GGML_CUDA_SPLIT_WAVES=1: the wave rule above at the three mid-T split sites (ait k_ait_mmq mid-T, AIT5_U
-// ai5_midt_splits, FEWPORT port 3 ai4_midt_u_splits). Default 0 = the old nsm / units rule (release behaviour) until
-// the 4-user speed gate passes. Strictly 0 or 1 (unset = 0); any other value aborts so a typo cannot pass as an arm.
-// It changes float summation order only (split count), not the math.
+// GGML_CUDA_SPLIT_WAVES (default 1 = on; =0 kill switch): wave-efficient K-split at the three mid-T (9..64 rows)
+// split sites (ait k_ait_mmq mid-T, AIT5_U ai5_midt_splits, FEWPORT port 3 ai4_midt_u_splits). Strictly 0 or 1
+// when set; any other value aborts so a typo cannot pass as an arm. Changes float summation order only.
 static inline bool ggml_cuda_split_waves_on() {
     static const bool v = [] {
         const char * e = getenv("GGML_CUDA_SPLIT_WAVES");
-        if (e == nullptr || *e == '\0' || strcmp(e, "0") == 0) {
+        if (e == nullptr || *e == '\0' || strcmp(e, "1") == 0) {
+            return true;
+        }
+        if (strcmp(e, "0") == 0) {
             return false;
         }
-        if (strcmp(e, "1") != 0) {
 #ifdef GGML_ABORT
-            GGML_ABORT("GGML_CUDA_SPLIT_WAVES must be 0 or 1 (got '%s')", e);
+        GGML_ABORT("GGML_CUDA_SPLIT_WAVES must be 0 or 1 (got '%s')", e);
 #else
-            fprintf(stderr, "GGML_CUDA_SPLIT_WAVES must be 0 or 1 (got '%s')\n", e);
-            abort();
+        fprintf(stderr, "GGML_CUDA_SPLIT_WAVES must be 0 or 1 (got '%s')\n", e);
+        abort();
 #endif
-        }
-        return true;
     }();
     return v;
 }
