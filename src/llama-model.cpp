@@ -1828,6 +1828,13 @@ struct llama_model::impl {
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
+#ifdef _WIN32
+    // [WINHOSTCOPY] private host buffers holding copied host-resident tensors (llama-model-loader.cpp): their
+    // tensors' data pointers live inside them, so they are freed with the model (after ctxs_bufs, which the
+    // destructor's member destruction frees first -- a buffer free only drops references, and these buffers own
+    // plain host memory the tensors point into)
+    std::vector<ggml_backend_buffer_ptr> win_host_copy_bufs;
+#endif
     std::mutex borrowed_host_mutex;
     std::map<const ggml_tensor *, std::unique_ptr<llama_borrowed_host_pin>> borrowed_host_locks;
 
@@ -1939,6 +1946,15 @@ llama_model::~llama_model() {
     for (auto * lora : loras) {
         delete lora;
     }
+#ifdef _WIN32
+    {
+        // [WINHOSTCOPY] free the private host buffers the copied tensors point into. The tensor metadata lives in
+        // pimpl->ctxs_bufs' ggml_context_ptr entries, destroyed with pimpl; ggml_backend_buffer_free only drops
+        // references and never touches tensor metadata, so freeing here (after all users have stopped) is safe and
+        // keeps the ordering explicit: no tensor can be read between this point and pimpl's destruction.
+        pimpl->win_host_copy_bufs.clear();
+    }
+#endif
 #ifndef _WIN32
     for (int fd : b1_fds) {
         close(fd);
@@ -2929,6 +2945,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             return false;
         }
     }
+#ifdef _WIN32
+    // [WINHOSTCOPY] take ownership of the private host buffers the loader allocated for copied host-resident
+    // tensors (their data pointers live inside them until the model is destroyed)
+    for (auto & buf : ml.win_host_copy_bufs_out) {
+        pimpl->win_host_copy_bufs.emplace_back(buf);
+    }
+    ml.win_host_copy_bufs_out.clear();
+#endif
     load_arch_data_post();
     if (llama_moe_nvme_enabled()) {
         llama_moe_nvme_setup(*this, ml); // fork (NVMETIER)

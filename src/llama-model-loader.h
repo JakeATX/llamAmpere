@@ -173,6 +173,11 @@ struct llama_model_loader {
     // [WINRELEASE] per file: the weight ranges that still back a HOST-resident tensor (the view must not be
     // released while any of them can be read)
     std::vector<std::vector<std::pair<size_t, size_t>>> mmap_live_host;
+#if defined(_WIN32)
+    // [WINRELEASE] private host buffers that hold copied host-resident tensors ([WINHOSTCOPY] in load_all_data);
+    // the model takes ownership (its tensors' data pointers live inside them) and frees them with the model
+    std::vector<ggml_backend_buffer_t> win_host_copy_bufs_out;
+#endif
     int overlay_idx = -1; // LLAMA_MODEL_OVERLAY file index; its page cache is dropped once loaded
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:

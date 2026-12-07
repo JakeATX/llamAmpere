@@ -511,18 +511,19 @@ size_t llama_moe_arena::available_memory() {
 #endif
 }
 
-// Windows commit headroom in MiB: physical RAM minus what is already committed (the figure Task Manager's
-// "Committed" bar tracks against the commit limit). Read-only file mappings and page-cache pages are NOT committed,
-// so this is the real budget for private RAM (VirtualLock, cudaHostAlloc, arenas), which ullAvailPhys alone cannot
-// see: the commit charge can exhaust while free+standby still looks available. -1 when unavailable.
+// Windows commit headroom in MiB: the remaining commit headroom (MEMORYSTATUSEX.ullAvailPageFile -- the commit
+// limit minus the current commit charge, the figure Task Manager's "Committed x/y MB" bar tracks). Read-only file
+// mappings and page-cache pages are NOT committed, so this is the real budget for private committed RAM
+// (VirtualLock, cudaHostAlloc, arenas), which ullAvailPhys alone cannot see. The previous figure (ullTotalPhys minus
+// the commit charge) was wrong on any host whose page file grows past physical RAM: the commit charge routinely
+// exceeds ullTotalPhys (a 31 GB host commits 30-40 GB), so it clamped to 0 and every commit-gated feature stayed
+// off on healthy machines. -1 when unavailable.
 int64_t llama_moe_arena::commit_headroom_mib() {
 #ifdef _WIN32
     MEMORYSTATUSEX st;
     st.dwLength = sizeof(st);
     if (!GlobalMemoryStatusEx(&st)) { return -1; }
-    if (st.ullTotalPageFile <= st.ullAvailPageFile) { return -1; }
-    const ULONGLONG committed = st.ullTotalPageFile - st.ullAvailPageFile;
-    return (int64_t) ((st.ullTotalPhys > committed ? st.ullTotalPhys - committed : 0) >> 20);
+    return (int64_t) (st.ullAvailPageFile >> 20);
 #else
     return -1;
 #endif

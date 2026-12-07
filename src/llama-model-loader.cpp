@@ -3044,10 +3044,26 @@ bool llama_model_loader::load_all_data(
     for (struct ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
         tensors.push_back(cur);
     }
+#ifdef _WIN32
+    // [WINHOSTCOPY] the copy-buffer owner list (freed with the model) and the size cap. With LLAMA_WIN_HOST_COPY=0
+    // the cap is 0 and none of the copy logic runs, so the load path is byte-for-byte the stock one.
+    std::vector<ggml_backend_buffer_t> win_host_copy_bufs;
+    const char * whc_env = getenv("LLAMA_WIN_HOST_COPY");
+    size_t win_host_copy_max = ((size_t) std::max<long>(0, strtol(getenv("LLAMA_WIN_HOST_COPY_MAX_MIB") ?
+            getenv("LLAMA_WIN_HOST_COPY_MAX_MIB") : "1024", nullptr, 10))) << 20;
+    if (whc_env != nullptr && strcmp(whc_env, "0") == 0) {
+        win_host_copy_max = 0;
+    }
+#endif
 
     const auto load_start = std::chrono::steady_clock::now();
     double preread_seconds = 0;
     size_t preread_bytes = 0, upload_bytes = 0;
+#ifdef _WIN32
+    // [WINHOSTCOPY] small host-resident tensors copied into private host memory instead of wrapping the file view
+    size_t win_host_copy_bytes = 0;
+    bool win_host_copy_disabled = false;
+#endif
 #ifdef __linux__
     // LOADFAST (opt-in LLAMA_LOAD_PREREAD=1): tensors copied from the mapping into device buffers
     // are read single-threaded through page faults below. Read their file ranges into the page
@@ -3195,6 +3211,42 @@ bool llama_model_loader::load_all_data(
             }
 
             GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
+#ifdef _WIN32
+            // [WINHOSTCOPY] on Windows a buffer that wraps the mapping keeps the file view's pages charged to the
+            // process (working set + commit) for the life of the model, so one small host-resident weight (e.g.
+            // token_embd.weight) pins the whole GGUF view against the end-of-load [WINRELEASE]. Copy such a tensor
+            // into private host memory instead: the view then has nothing left to keep alive. The copy target is a
+            // plain CPU buffer; ownership and freeing follow the existing allocated-buffer path. Lazy tensors (the
+            // PLE table) and arena tensors never copy. LLAMA_WIN_HOST_COPY=0 disables the copy; a failed allocation
+            // keeps the mapping path (the view stays charged) rather than failing the load.
+            // LLAMA_WIN_HOST_COPY_MAX_MIB caps the copied size (default 1024).
+            const bool win_host_copy = buf_mmap && cur->data == nullptr &&
+                    ggml_backend_buffer_is_host(buf_mmap) &&
+                    !lazy.has(cur) && !arena_tensors.count(cur) &&
+                    !win_host_copy_disabled && n_size <= win_host_copy_max;
+            if (win_host_copy) {
+                ggml_backend_buffer_t copy_buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), n_size);
+                if (!copy_buf) {
+                    win_host_copy_disabled = true;
+                    LLAMA_LOG_WARN("%s: [WINRELEASE] %s: host copy buffer failed; keeping '%s' on the file view\n",
+                            __func__, ggml_backend_buft_name(ggml_backend_cpu_buffer_type()), ggml_get_name(cur));
+                } else {
+                    ggml_backend_buffer_set_usage(copy_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    win_host_copy_bufs.push_back(copy_buf);
+                    // addr must be the buffer base: ggml_backend_tensor_alloc stores it verbatim as tensor->data
+                    // (nullptr would leave a NULL data pointer that the next set_tensor memcpy writes through)
+                    void * copy_addr = ggml_backend_buffer_get_base(copy_buf);
+                    ggml_backend_tensor_alloc(copy_buf, cur, copy_addr);
+                    ggml_backend_tensor_set(cur, data, 0, n_size);
+                    win_host_copy_bytes += n_size;
+                    // the range is private host memory now: it never enters mmap_live_host, and it stays inside the
+                    // used range (the end-of-load unmap_fragment() calls cover only the used range's complement, and
+                    // the [WINRELEASE] view release below checks this file's live-host list, which excludes it)
+                    LLAMA_LOG_INFO("%s: [WINRELEASE] copied '%s' (%zu MiB) into private host memory; the file view no longer needs its range\n",
+                            __func__, ggml_get_name(cur), n_size >> 20);
+                }
+            } else
+#endif
             if (buf_mmap && cur->data == nullptr) {
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
 
@@ -3365,6 +3417,15 @@ bool llama_model_loader::load_all_data(
     for (auto * buf : host_buffers) {
         ggml_backend_buffer_free(buf);
     }
+#ifdef _WIN32
+    if (win_host_copy_bytes) {
+        LLAMA_LOG_INFO("%s: [WINRELEASE] [WINHOSTCOPY] %.2f MiB of host tensors copied out of the file views so [WINRELEASE] can free them (LLAMA_WIN_HOST_COPY=0 disables)\n",
+                __func__, win_host_copy_bytes / 1048576.0);
+        // ownership: the tensors' data pointers live inside these buffers for the life of the model, so hand the
+        // list to the model (llama-model.cpp moves it into pimpl->win_host_copy_bufs and frees it with the model)
+        win_host_copy_bufs_out = std::move(win_host_copy_bufs);
+    }
+#endif
     ggml_backend_free(upload_backend);
 
     // check validation results
