@@ -131,6 +131,24 @@ static size_t ple_warm_page_size() {
 #endif
 }
 
+// [PLEPF] rows per gather before ple_copy_table_rows copies on several threads. A few-hundred-row ubatch of the
+// qwen4exp PLE gather (16 rows per token) faults scattered pages of a cold mapped table one at a time on this
+// single thread; at a lower threshold the same bytes fault in parallel and the cold gather keeps up with the
+// [PLEPF] readers. The old 2048 was sized for warm pages, where threads only add sync cost.
+// LLAMA_PLE_GATHER_PAR_MIN=N overrides (0 = never parallel below 65536 rows).
+static size_t ple_gather_par_min() {
+    static const size_t v = [] {
+        const char * e = getenv("LLAMA_PLE_GATHER_PAR_MIN");
+        if (!e || !*e) {
+            return (size_t) 128;
+        }
+        char * end = nullptr;
+        const long long n = std::strtoll(e, &end, 10);
+        return end != e && *end == '\0' && n >= 0 ? (size_t) n : (size_t) 128;
+    }();
+    return v;
+}
+
 #if defined(__linux__)
 static bool ple_warm_sample_resident(const uint8_t * base, size_t bytes, size_t & in_out, size_t & n_samples_out) {
     in_out = 0;
@@ -1025,7 +1043,7 @@ static void ple_copy_table_rows(
         }
     }
 #else
-    if (!table_complete && count >= 2048) {
+    if (!table_complete && count >= ple_gather_par_min()) {
         need_parallel = true;
     }
 #endif
