@@ -405,7 +405,7 @@ static void test(void) {
                 assert(selected.card_preset == name && selected.card_preset_ctx_default && selected.fit_params);
                 assert(selected.card_preset_headless == headless);
                 const int expected_ctx = name == "8dense" ? 204800 : name == "10dense" ?
-                        (headless ? 212992 : 180224) : name == "12dense" ? (headless ? 262144 : 196608) : 262144;
+                        (headless ? 212992 : 180224) : 262144;
                 assert(selected.n_ctx == expected_ctx);
                 if (name != "24dense") {
                     assert(selected.speculative.draft.vocab_map == "auto:65536");
@@ -726,7 +726,7 @@ static void test(void) {
         assert(!parse_card({"24dense", "--preset", "10dense"}, invalid));
         common_params tiny;
         assert(parse_card({"--preset", "8dense"}, tiny));
-        assert(tiny.n_ctx == 204800 && tiny.n_ubatch == 512);
+        assert(tiny.n_ctx == 204800 && tiny.n_ubatch == 384);
         assert(tiny.cache_type_k == GGML_TYPE_F16 && tiny.cache_type_v == GGML_TYPE_F16);
         assert(tiny.sj_kvarn_bits_k == 3 && tiny.sj_kvarn_bits_v == 3);
         assert(tiny.sj_kvarn_body_type == GGML_TYPE_I16);
@@ -787,6 +787,8 @@ static void test(void) {
                 if (name == "16dense") {
                     assert(std::getenv("LLAMA_LSA_RESIDENT_MIB") == nullptr);
                     assert(std::getenv("GGML_CUDA_LSA_RESIDENT_STAGE") == nullptr);
+                } else if (name == "12dense") {
+                    assert(std::string(std::getenv("LLAMA_LSA_RESIDENT_MIB")) == (headless ? "300.0" : "180.0"));
                 }
                 for (const auto & key : env_keys) {
                     unsetenv(key.c_str());
@@ -863,6 +865,9 @@ static void test(void) {
         assert(common_card_preset_lsa_map_missing().empty());
         std::filesystem::remove(tiny_dir / "lsa-qwen38-27b-d2048.gguf");
         assert(std::string(std::getenv("LLAMA_LSA_MEAN_CHUNKS")) == "1");
+        assert(std::string(std::getenv("LLAMA_LSA_MEAN_Q8")) == "1");
+        assert(std::string(std::getenv("LLAMA_LSA_FUSED_COMP")) == "1");
+        assert(std::string(std::getenv("LLAMA_LSA_RING_ROWS")) == "256");
         assert(std::string(std::getenv("LLAMA_RESERVE_VERIFY_ROWS")) == "7");
         assert(!std::getenv("GGML_CUDA_DISABLE_GRAPHS"));
         assert(std::string(std::getenv("GGML_ALLOC_GROW_PCT")) == "1");

@@ -15011,10 +15011,18 @@ void ggml_compute_forward_lsa_comp_merge(
                 s[b] = -INFINITY;
                 continue;
             }
-            const ggml_fp16_t * kr = (const ggml_fp16_t *) ((const char *) kmv->data + b*kmv->nb[1]) + g*D;
             double dot = 0.0;
-            for (int64_t d = 0; d < D; ++d) {
-                dot += (double) qf[d]*GGML_CPU_FP16_TO_FP32(kr[d]);
+            if (kmv->type == GGML_TYPE_Q8_0) {
+                const block_q8_0 * kb = (const block_q8_0 *) ((const char *) kmv->data + b*kmv->nb[1]) + g*(D/QK8_0);
+                for (int64_t d = 0; d < D; ++d) {
+                    const block_q8_0 & blk = kb[d/QK8_0];
+                    dot += (double) qf[d] * (double) (GGML_CPU_FP16_TO_FP32(blk.d) * (float) blk.qs[d%QK8_0]);
+                }
+            } else {
+                const ggml_fp16_t * kr = (const ggml_fp16_t *) ((const char *) kmv->data + b*kmv->nb[1]) + g*D;
+                for (int64_t d = 0; d < D; ++d) {
+                    dot += (double) qf[d]*GGML_CPU_FP16_TO_FP32(kr[d]);
+                }
             }
             s[b] = (double) scale*dot + std::log((double) nr[b]) + (double) bias;
             m = std::max(m, s[b]);
@@ -15036,9 +15044,17 @@ void ggml_compute_forward_lsa_comp_merge(
             }
             const double w = std::exp(s[b] - m);
             z += w;
-            const ggml_fp16_t * vr = (const ggml_fp16_t *) ((const char *) vmv->data + b*vmv->nb[1]) + g*Dv;
-            for (int64_t d = 0; d < Dv; ++d) {
-                acc[d] += w*GGML_CPU_FP16_TO_FP32(vr[d]);
+            if (vmv->type == GGML_TYPE_Q8_0) {
+                const block_q8_0 * vb = (const block_q8_0 *) ((const char *) vmv->data + b*vmv->nb[1]) + g*(Dv/QK8_0);
+                for (int64_t d = 0; d < Dv; ++d) {
+                    const block_q8_0 & blk = vb[d/QK8_0];
+                    acc[d] += w * (double) (GGML_CPU_FP16_TO_FP32(blk.d) * (float) blk.qs[d%QK8_0]);
+                }
+            } else {
+                const ggml_fp16_t * vr = (const ggml_fp16_t *) ((const char *) vmv->data + b*vmv->nb[1]) + g*Dv;
+                for (int64_t d = 0; d < Dv; ++d) {
+                    acc[d] += w*GGML_CPU_FP16_TO_FP32(vr[d]);
+                }
             }
         }
         for (int64_t d = 0; d < Dv; ++d) {

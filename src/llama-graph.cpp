@@ -7897,11 +7897,19 @@ bool llm_graph_context::build_attn_lsa_mean_refresh(
     auto refresh = [&](ggml_tensor * base, ggml_tensor * ring, ggml_tensor * x_new, ggml_tensor * mc, int64_t dx) {
         ggml_tensor * w = nullptr;
         if (sj && inp->lsa_ring_rows) {
-            // carry ring: gather each block row by row from [carry ring ; this ubatch's rows] (graph scratch). The f16
-            // round trip gives the values the legacy ring held, so the means are the same bits.
+            // carry ring: gather each block row by row from [carry ring ; this ubatch's rows] (graph scratch). On F16
+            // the round trip gives the values the legacy ring held, so the means are the same bits; on Q8_0 the current
+            // ubatch stays F32 (only prior carried rows in ring are Q8_0 quantized).
             const int64_t T  = x_new->ne[2];
             ggml_tensor * xn = ggml_is_contiguous(x_new) ? x_new : ggml_cont(ctx0, x_new);
-            xn = ggml_cast(ctx0, ggml_cast(ctx0, ggml_reshape_2d(ctx0, xn, dx, T), GGML_TYPE_F16), GGML_TYPE_F32);
+            if (ring->type == GGML_TYPE_Q8_0) {
+                xn = ggml_reshape_2d(ctx0, xn, dx, T);
+                if (xn->type != GGML_TYPE_F32) {
+                    xn = ggml_cast(ctx0, xn, GGML_TYPE_F32);
+                }
+            } else {
+                xn = ggml_cast(ctx0, ggml_cast(ctx0, ggml_reshape_2d(ctx0, xn, dx, T), GGML_TYPE_F16), GGML_TYPE_F32);
+            }
             ggml_tensor * xa = ggml_concat(ctx0, ggml_cast(ctx0, ring, GGML_TYPE_F32), xn, 1); // [dx, n_ring + T]
             ggml_tensor * g  = ggml_get_rows(ctx0, xa, inp->lsa_u_rblk);                      // [dx, n_u*B]
             w = ggml_set_rows(ctx0, mc, mean_rows(ggml_reshape_2d(ctx0, g, dx*B, g->ne[1]/B), dx), inp->lsa_u_blk);
@@ -7914,7 +7922,11 @@ bool llm_graph_context::build_attn_lsa_mean_refresh(
             // its unwritten tail is stale but such a block is inside the always-kept window until a later ubatch completes
             // it and recomputes it (rejected draft rows are rewritten the same way)
             ggml_tensor * xn = ggml_is_contiguous(x_new) ? x_new : ggml_cont(ctx0, x_new);
-            ggml_tensor * wr = ggml_set_rows(ctx0, ring, ggml_reshape_2d(ctx0, xn, dx, x_new->ne[2]), inp->lsa_q_ring);
+            xn = ggml_reshape_2d(ctx0, xn, dx, x_new->ne[2]);
+            if (ring->type == GGML_TYPE_Q8_0 && xn->type != GGML_TYPE_F32) {
+                xn = ggml_cast(ctx0, xn, GGML_TYPE_F32);
+            }
+            ggml_tensor * wr = ggml_set_rows(ctx0, ring, xn, inp->lsa_q_ring);
             ggml_build_forward_expand(gf, wr);
             ggml_tensor * g = ggml_get_rows(ctx0, ggml_view_2d(ctx0, wr, dx*B, ring->ne[1]/B, wr->nb[1]*B, 0), inp->lsa_u_rblk);
             w = ggml_set_rows(ctx0, mc, mean_rows(g, dx), inp->lsa_u_blk); // get_rows gives F32
@@ -8003,12 +8015,6 @@ ggml_tensor * llm_graph_context::build_attn_lsa_comp_fast(
     }
     kmv = ggml_view_2d(ctx0, kmv, kmv->ne[0], nbs, kmv->nb[1], 0);
     vmv = ggml_view_2d(ctx0, vmv, vmv->ne[0], nbs, vmv->nb[1], 0);
-    ggml_tensor * Kb = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, kmv, D, H_kv, nbs), 0, 2, 1, 3));   // [D, nbs, H_kv]
-    ggml_tensor * Vb = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, vmv, Dv, H_kv, nbs), 1, 2, 0, 3));  // [nbs, Dv, H_kv]
-
-    ggml_tensor * qp = ggml_cont(ctx0, ggml_permute(ctx0, q, 0, 2, 1, 3));                                          // [D, T, H]
-    ggml_tensor * ks = ggml_mul_mat(ctx0, Kb, qp);                                                                  // [nbs, T, H]
-    ggml_prec_set_acc(ks, GGML_PREC_F32);
 
     ggml_tensor * nd = nullptr;
     if (inp && inp->lsa_comp_nd && inp->lsa_comp_nd_mask == lsa_mask && !cfg.comp_cnt_legacy && !cfg.comp_cnt_exp &&
@@ -8046,20 +8052,29 @@ ggml_tensor * llm_graph_context::build_attn_lsa_comp_fast(
         }
         nd = ggml_sub(ctx0, vis, blk_count(lsa_mask));
     }
+    const bool fused_type_ok = (kmv->type == GGML_TYPE_F16 && vmv->type == GGML_TYPE_F16) ||
+            (kmv->type == GGML_TYPE_Q8_0 && vmv->type == GGML_TYPE_Q8_0 && D % 32 == 0 && Dv % 32 == 0);
     if (cfg.fused_comp && D % 2 == 0 && D <= 512 && H/H_kv <= 8 && q->nb[0] == sizeof(float) && o_kept->nb[0] == sizeof(float) &&
-            nd->nb[0] == sizeof(float) && ggml_nrows(nd) == T && ggml_is_contiguous(lse) && kmv->type == GGML_TYPE_F16 &&
-            vmv->type == GGML_TYPE_F16) {
+            nd->nb[0] == sizeof(float) && ggml_nrows(nd) == T && ggml_is_contiguous(lse) && fused_type_ok) {
         // LLAMA_LSA_FUSED_COMP=1: the chain below as one op (valid-math change: f32 scores instead of the f16-input
         // mul_mat, one exp per stand-in). nd < 0.5 leaves a block out, as the -1e30 offset does below.
         ggml_tensor * out = ggml_lsa_comp_merge(ctx0, o_kept, lse, q, kmv, vmv, nd, (int) H_kv, kq_scale, (float) cfg.comp_bias);
         cb(out, "lsa_comp_out", il);
         static uint32_t logged_ep = 0;
         if (llama_lsa_log_once(logged_ep)) {
-            LLAMA_LOG_WARN("%s: LSA fused compensation merge active (layer %d, %lld mean blocks, T %lld)\n", __func__, il,
-                    (long long) kmv->ne[1], (long long) T);
+            LLAMA_LOG_WARN("%s: LSA fused compensation merge active (layer %d, %lld mean blocks %s, T %lld)\n", __func__, il,
+                    (long long) kmv->ne[1], ggml_type_name(kmv->type), (long long) T);
         }
         return out;
     }
+    ggml_tensor * kmv_use = kmv->type == GGML_TYPE_Q8_0 ? ggml_cast(ctx0, kmv, GGML_TYPE_F32) : kmv;
+    ggml_tensor * vmv_use = vmv->type == GGML_TYPE_Q8_0 ? ggml_cast(ctx0, vmv, GGML_TYPE_F32) : vmv;
+    ggml_tensor * Kb = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, kmv_use, D, H_kv, nbs), 0, 2, 1, 3));   // [D, nbs, H_kv]
+    ggml_tensor * Vb = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, vmv_use, Dv, H_kv, nbs), 1, 2, 0, 3));  // [nbs, Dv, H_kv]
+
+    ggml_tensor * qp = ggml_cont(ctx0, ggml_permute(ctx0, q, 0, 2, 1, 3));                                          // [D, T, H]
+    ggml_tensor * ks = ggml_mul_mat(ctx0, Kb, qp);                                                                  // [nbs, T, H]
+    ggml_prec_set_acc(ks, GGML_PREC_F32);
     ggml_tensor * off  = ggml_scale_bias(ctx0, ggml_step(ctx0, ggml_scale_bias(ctx0, nd, 1.0f, -0.5f)), 1e30f, -1e30f);
     ggml_tensor * bias = ggml_add(ctx0, ggml_scale_bias(ctx0, ggml_log(ctx0, ggml_scale_bias(ctx0, nd, 1.0f, 1e-30f)), 1.0f,
                                   (float) cfg.comp_bias), off);                                                     // [nbs, T]

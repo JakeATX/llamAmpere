@@ -2516,7 +2516,7 @@ extern "C" {
 
     // fork (LSA fast compensation, opt-in): merge the masked attention output with the dropped blocks' stand-ins.
     // o_kept: F32 [Dv*H, T] masked FA output; lse: F32 [H, T] its row log-sum-exp; q: F32 [D, H, T] (unscaled);
-    // kmv/vmv: F16 [D*H_kv, >= nbs] / [Dv*H_kv, >= nbs] block mean K/V; nd: F32 [nbs, T] dropped cells per block.
+    // kmv/vmv: F16/Q8_0 [D*H_kv, >= nbs] / [Dv*H_kv, >= nbs] block mean K/V; nd: F32 [nbs, T] dropped cells per block.
     // Per row t and head h (kv head g = h/(H/H_kv)): s_b = scale*q.Kmean_b + log(nd_b) + bias for nd_b >= 0.5 (else
     // left out), P = softmax([s_b | lse]), out = P_lse*o_kept + sum_b P_b*Vmean_b. Result F32 [Dv*H, T].
     GGML_API struct ggml_tensor * ggml_lsa_comp_merge(

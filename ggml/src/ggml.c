@@ -6413,15 +6413,17 @@ struct ggml_tensor * ggml_lsa_comp_merge(
         float                 scale,
         float                 bias) {
     GGML_ASSERT(o_kept->type == GGML_TYPE_F32 && lse->type == GGML_TYPE_F32 && q->type == GGML_TYPE_F32 &&
-                nd->type == GGML_TYPE_F32 && kmv->type == GGML_TYPE_F16 && vmv->type == GGML_TYPE_F16);
+                nd->type == GGML_TYPE_F32 &&
+                (kmv->type == GGML_TYPE_F16 || kmv->type == GGML_TYPE_Q8_0) && vmv->type == kmv->type);
     const int64_t D = q->ne[0], H = q->ne[1], T = q->ne[2], nbs = nd->ne[0];
     GGML_ASSERT(H_kv >= 1 && H % H_kv == 0 && q->ne[3] == 1);
     GGML_ASSERT(kmv->ne[0] == D*H_kv && vmv->ne[0] % H_kv == 0);
     const int64_t Dv = vmv->ne[0]/H_kv;
+    GGML_ASSERT(D % ggml_blck_size(kmv->type) == 0 && Dv % ggml_blck_size(vmv->type) == 0);
     GGML_ASSERT(kmv->ne[1] >= nbs && vmv->ne[1] >= nbs && nd->ne[1] == T && ggml_nrows(nd) == T);
     GGML_ASSERT(o_kept->ne[0] == Dv*H && ggml_nrows(o_kept) == T && ggml_nelements(lse) == H*T && lse->ne[0] == H);
     GGML_ASSERT(q->nb[0] == sizeof(float) && o_kept->nb[0] == sizeof(float) && nd->nb[0] == sizeof(float) &&
-                kmv->nb[0] == sizeof(ggml_fp16_t) && vmv->nb[0] == sizeof(ggml_fp16_t) && ggml_is_contiguous(lse));
+                kmv->nb[0] == ggml_type_size(kmv->type) && vmv->nb[0] == ggml_type_size(vmv->type) && ggml_is_contiguous(lse));
 
     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, Dv*H, T);
 
