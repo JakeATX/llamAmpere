@@ -7,6 +7,7 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <set>
 #include <numeric>
@@ -1419,7 +1420,7 @@ static bool llama_grammar_shared_rules() {
 
 struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & grammar) {
     if (llama_grammar_shared_rules()) {
-        return new llama_grammar {
+        auto * res = new llama_grammar {
             grammar.vocab,
             grammar.rules_ptr,
             grammar.stacks,
@@ -1431,6 +1432,8 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
             grammar.trigger_tokens,
             grammar.trigger_patterns,
         };
+        res->vocab_cache = grammar.vocab_cache;
+        return res;
     }
 
     auto * result = new llama_grammar {
@@ -1445,6 +1448,7 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
         grammar.trigger_tokens,
         grammar.trigger_patterns,
     };
+    result->vocab_cache = grammar.vocab_cache;
 
     // redirect elements in stacks to point to new rules
     //
@@ -1530,6 +1534,135 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
     const auto rejects = llama_grammar_reject_candidates(grammar.rules, grammar.stacks, candidates_grammar);
     for (const auto & reject : rejects) {
         cur_p->data[reject.index].logit = -INFINITY;
+    }
+}
+
+static const llama_grammar_vocab_cache & llama_grammar_get_vocab_cache(const struct llama_grammar & grammar, int32_t n_vocab) {
+    if (grammar.vocab_cache && grammar.vocab_cache->vocab == grammar.vocab && grammar.vocab_cache->n_vocab == n_vocab) {
+        return *grammar.vocab_cache;
+    }
+    auto cache = std::make_shared<llama_grammar_vocab_cache>();
+    cache->vocab   = grammar.vocab;
+    cache->n_vocab = n_vocab;
+    cache->cp_offsets.resize((size_t) n_vocab, 0u);
+    cache->partial_value.resize((size_t) n_vocab, 0u);
+    cache->partial_remain.resize((size_t) n_vocab, 0);
+    cache->token_kind.resize((size_t) n_vocab, 0u);
+    cache->code_points.reserve((size_t) n_vocab * 5);
+
+    const llama_partial_utf8 zero_partial = { 0, 0 };
+    for (llama_token id = 0; id < n_vocab; ++id) {
+        if (grammar.vocab->is_eog(id)) {
+            cache->token_kind[(size_t) id] = 1u;
+            continue;
+        }
+        const std::string & piece = grammar.vocab->token_to_piece(id);
+        if (piece.empty() || piece[0] == 0) {
+            cache->token_kind[(size_t) id] = 2u;
+            continue;
+        }
+        const auto decoded = decode_utf8(piece, zero_partial);
+        cache->cp_offsets[(size_t) id]     = (uint32_t) cache->code_points.size();
+        cache->partial_value[(size_t) id]  = decoded.second.value;
+        cache->partial_remain[(size_t) id] = (int8_t) decoded.second.n_remain;
+        cache->code_points.insert(cache->code_points.end(), decoded.first.begin(), decoded.first.end());
+    }
+    grammar.vocab_cache = std::move(cache);
+    return *grammar.vocab_cache;
+}
+
+void llama_grammar_fill_bitmask_impl(const struct llama_grammar & grammar, uint32_t * bitmask, int32_t n_vocab) {
+    GGML_ASSERT(grammar.vocab != nullptr);
+    GGML_ASSERT(bitmask != nullptr && n_vocab >= 0);
+
+    const int32_t n_words = (n_vocab + 31) / 32;
+    if (n_words == 0) {
+        return;
+    }
+
+    // Start with all tokens allowed (1); clear disallowed bits below
+    std::memset(bitmask, 0xFF, (size_t) n_words * sizeof(uint32_t));
+    // Clear trailing padding bits beyond n_vocab in the last word
+    const int32_t rem = n_vocab & 31;
+    if (rem != 0) {
+        bitmask[n_words - 1] = (1u << (uint32_t) rem) - 1u;
+    }
+
+    if (grammar.awaiting_trigger) {
+        return;
+    }
+
+    bool allow_eog = false;
+    for (const auto & stack : grammar.stacks) {
+        if (stack.empty()) {
+            allow_eog = true;
+            break;
+        }
+    }
+
+    auto clear_bit = [&](int32_t id) {
+        bitmask[(size_t) id >> 5] &= ~(1u << (uint32_t) (id & 31));
+    };
+
+    llama_grammar_candidates candidates_grammar;
+    candidates_grammar.reserve((size_t) n_vocab);
+
+    if (grammar.partial_utf8.n_remain == 0) {
+        const auto & vc = llama_grammar_get_vocab_cache(grammar, n_vocab);
+        const uint32_t * cp_base = vc.code_points.data();
+        for (int32_t id = 0; id < n_vocab; ++id) {
+            const uint8_t kind = vc.token_kind[(size_t) id];
+            if (kind == 1u) {
+                if (!allow_eog) {
+                    clear_bit(id);
+                }
+            } else if (kind == 2u) {
+                clear_bit(id);
+            } else {
+                const llama_partial_utf8 part = { vc.partial_value[(size_t) id], (int) vc.partial_remain[(size_t) id] };
+                candidates_grammar.push_back({ (size_t) id, cp_base + vc.cp_offsets[(size_t) id], part, id, false });
+            }
+        }
+        const auto rejects = llama_grammar_reject_candidates(grammar.rules, grammar.stacks, candidates_grammar);
+        for (const auto & reject : rejects) {
+            clear_bit((int32_t) reject.index);
+        }
+    } else {
+        // Rare mid-UTF-8 multibyte state: decode into one flat buffer (still avoids 248K individual allocations)
+        std::vector<uint32_t> flat_cp;
+        flat_cp.reserve((size_t) n_vocab * 5);
+        std::vector<uint32_t> offsets;
+        offsets.reserve((size_t) n_vocab);
+        std::vector<llama_partial_utf8> partials;
+        partials.reserve((size_t) n_vocab);
+        std::vector<int32_t> ids;
+        ids.reserve((size_t) n_vocab);
+
+        for (int32_t id = 0; id < n_vocab; ++id) {
+            if (grammar.vocab->is_eog(id)) {
+                if (!allow_eog) {
+                    clear_bit(id);
+                }
+                continue;
+            }
+            const std::string & piece = grammar.vocab->token_to_piece(id);
+            if (piece.empty() || piece[0] == 0) {
+                clear_bit(id);
+                continue;
+            }
+            const auto decoded = decode_utf8(piece, grammar.partial_utf8);
+            offsets.push_back((uint32_t) flat_cp.size());
+            flat_cp.insert(flat_cp.end(), decoded.first.begin(), decoded.first.end());
+            partials.push_back(decoded.second);
+            ids.push_back(id);
+        }
+        for (size_t k = 0; k < ids.size(); ++k) {
+            candidates_grammar.push_back({ (size_t) ids[k], flat_cp.data() + offsets[k], partials[k], ids[k], false });
+        }
+        const auto rejects = llama_grammar_reject_candidates(grammar.rules, grammar.stacks, candidates_grammar);
+        for (const auto & reject : rejects) {
+            clear_bit((int32_t) reject.index);
+        }
     }
 }
 

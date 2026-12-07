@@ -13180,7 +13180,8 @@ void llm_graph_context::build_sampling() const {
             llama_seq_id seq_id = ubatch.seq_id[i][0];
             sampling_input->output_seqs.push_back(seq_id);
             const auto it = samplers.find(seq_id);
-            all_topk = all_topk && it != samplers.end() && ubatch.n_seq_id[i] == 1;
+            all_topk = all_topk && it != samplers.end() && ubatch.n_seq_id[i] == 1 &&
+                       !llama_sampler_chain_needs_full_logits(it->second);
             if (it != samplers.end() && shares_argmax(it->second)) {
                 res->greedy_rows.push_back(logit_row_idx);
             }

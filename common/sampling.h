@@ -130,6 +130,11 @@ bool common_sampler_reasoning_done_bans(const struct common_sampler * gsmpl, std
 struct llama_sampler * common_sampler_rearm_topk_backend(struct common_sampler * gsmpl, const struct llama_model * model);
 bool common_sampler_topk_backend_ready(const struct common_sampler * gsmpl);
 
+// [V082-TOOLSAMP] Notify any active GPU backend sampler (topk_backend / greedy_backend) of the upcoming
+// speculative linear verify draft tokens [draft[0..n_draft-1]] so multi-row GPU penalties match CPU exactly.
+void common_sampler_prepare_backend(struct common_sampler * gsmpl, const llama_token * draft, size_t n_draft);
+bool common_sampler_has_tool_gpu_features(const struct common_sampler * gsmpl);
+
 // extended sampling implementation:
 //
 // - set logits

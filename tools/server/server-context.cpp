@@ -6229,27 +6229,42 @@ private:
 
             llama_sampler * speculative_sampler = nullptr;
             bool speculative_sampled = false;
+            const bool tool_gpu = llama_sampler_tool_gpu_enabled();
+            const bool pen_linear_ok = !spec_tree1seq && !spec_q4s_tree && !common_speculative_verify_prestage_enabled();
+            const bool slot_has_pen = task.params.sampling.penalty_last_n != 0 &&
+                    (task.params.sampling.penalty_repeat != 1.0f ||
+                     task.params.sampling.penalty_freq   != 0.0f ||
+                     task.params.sampling.penalty_present != 0.0f);
             // Beat needs the target probabilities and the residual draw on the CPU.
-            if (slot.can_speculate() && !task.params.sampling.spec_lossy && server_mtp_gpu_verify_enabled()) {
+            if (slot.can_speculate() && !task.params.sampling.spec_lossy && (!slot_has_pen || pen_linear_ok) &&
+                    (server_mtp_gpu_verify_enabled() || (tool_gpu && server_mtp_topk_verify_enabled()))) {
                 speculative_sampler = common_sampler_get_greedy_backend(slot.smpl.get(), model_tgt);
-                if (!speculative_sampler && server_mtp_gpu_verify_sampled_enabled()) {
+                if (!speculative_sampler && server_mtp_gpu_verify_enabled() && server_mtp_gpu_verify_sampled_enabled()) {
                     speculative_sampler = common_sampler_get_backend_verify(slot.smpl.get());
                     speculative_sampled  = speculative_sampler != nullptr;
                 }
-                if (!speculative_sampler) {
+                if (!speculative_sampler && server_mtp_gpu_verify_enabled()) {
                     SLT_INF(slot, "%s", "GPU verification ineligible for sampler settings; using CPU verification\n");
                 }
             }
             bool speculative_topk = false;
-            if (slot.can_speculate() && !speculative_sampler && server_mtp_topk_verify_enabled()) {
+            if (slot.can_speculate() && !speculative_sampler && server_mtp_topk_verify_enabled() &&
+                    (!slot_has_pen || pen_linear_ok)) {
                 speculative_sampler = common_sampler_get_topk_backend(slot.smpl.get(), model_tgt);
                 speculative_topk = speculative_sampler != nullptr;
             }
-            // [TOPK-PLAIN] no draft: the same candidate download for the plain steps (only when the request did not ask
-            // for full backend sampling, which stays as it is)
-            if (!slot.can_speculate() && !use_backend_sampling && !need_pre_sample_logits && server_topk_plain_enabled()) {
-                speculative_sampler = common_sampler_get_topk_backend(slot.smpl.get(), model_tgt);
-                speculative_topk = speculative_sampler != nullptr;
+            // [TOPK-PLAIN] + [V082-TOOLSAMP]: no draft -> card-side greedy / top-K candidate download for plain steps
+            // when LLAMA_TOPK_PLAIN=1 OR when tool-GPU features (grammar / rbudget / penalties) or multi-user are active.
+            if (!slot.can_speculate() && !use_backend_sampling && !need_pre_sample_logits &&
+                    (server_topk_plain_enabled() ||
+                     (tool_gpu && (common_sampler_has_tool_gpu_features(slot.smpl.get()) || params_base.n_parallel > 1)))) {
+                if (tool_gpu) {
+                    speculative_sampler = common_sampler_get_greedy_backend(slot.smpl.get(), model_tgt);
+                }
+                if (!speculative_sampler) {
+                    speculative_sampler = common_sampler_get_topk_backend(slot.smpl.get(), model_tgt);
+                    speculative_topk = speculative_sampler != nullptr;
+                }
             }
             use_backend_sampling &= !slot.can_speculate();
             use_backend_sampling |= speculative_sampler != nullptr;
@@ -11616,6 +11631,18 @@ private:
                         }
                     }
                     llama_set_next_prompt_rows(ctx_tgt, (int32_t) std::min<int64_t>(INT32_MAX, rows_after + unread));
+                }
+                // [V082-TOOLSAMP] Sync upcoming speculative linear verify drafts to multi-row GPU penalties samplers
+                for (auto & slot : slots) {
+                    if (!slot.smpl) {
+                        continue;
+                    }
+                    if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate() &&
+                            !slot.spec_draft.empty() && !slot.spec_smpl_after_verify) {
+                        common_sampler_prepare_backend(slot.smpl.get(), slot.spec_draft.data(), slot.spec_draft.size());
+                    } else {
+                        common_sampler_prepare_backend(slot.smpl.get(), nullptr, 0);
+                    }
                 }
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
                 if (ret == 0 && (spec_tree1seq || spec_q4s_tree)) {

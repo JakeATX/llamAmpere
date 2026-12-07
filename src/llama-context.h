@@ -17,6 +17,7 @@
 
 #include <array>
 #include <atomic>
+#include <mutex>
 #include <thread>
 #include <map>
 #include <vector>
@@ -178,6 +179,27 @@ struct llama_context {
     size_t get_sampled_candidates_count(int32_t idx);
 
     llama_sampler_output get_sampler_output_ith(int32_t idx);
+
+    // [V082-TOOLSAMP] On-demand single-row GPU grammar-masked top-K/argmax directly on last GPU logits
+    bool sample_row_masked_gpu(
+                     int32_t   idx,
+              const uint32_t * bitmask,
+                     int32_t   n_words,
+        const llama_logit_bias * biases,
+                      size_t   n_biases,
+               const int32_t * pen_ids,
+               const int32_t * pen_counts,
+                     int32_t   n_pen,
+                       float   pen_repeat,
+                       float   pen_freq,
+                       float   pen_present,
+                     int32_t   top_k,
+                 llama_token * out_ids,
+                       float * out_logits,
+                     int32_t * out_count);
+
+    // [V082-TOOLSAMP] On-demand single-row raw logits D2H fallback
+    bool get_logits_row_on_demand(int32_t idx, float * dst, int32_t n_vocab);
 
     bool get_causal_attn() const;
 
@@ -651,6 +673,38 @@ private:
     };
 
     sampling_info sampling;
+
+    // [V082-TOOLSAMP] Context-owned GPU logits snapshot for on-demand grammar-masked fallback
+    // (allocated lazily ONLY when an attached backend sampler needs full logits for grammar/rbudget fallback)
+    struct last_logits_info {
+        std::mutex              fb_mtx;
+        ggml_context_ptr        snap_ctx;
+        ggml_backend_buffer_ptr snap_buf;
+        ggml_tensor *           snap_tensor   = nullptr; // [n_vocab, snap_cap_rows] F32 on `snap_backend`
+        ggml_backend_t          snap_backend  = nullptr;
+        int32_t                 snap_cap_rows = 0;
+        std::vector<int32_t>    gpu_row;     // output index j -> row in `snap_tensor` (-1 if not in `snap_tensor`)
+        std::vector<uint8_t>    host_copied; // 1 if row j is already present in host `logits.data`
+
+        // Lazily allocated reusable 1-row GPU masked fallback graph (0 VRAM if never triggered)
+        ggml_context_ptr     fb_ctx;
+        ggml_gallocr_ptr     fb_allocr;
+        ggml_backend_t       fb_backend   = nullptr;
+        int32_t              fb_n_vocab   = 0;
+        int32_t              fb_n_biases  = 0;
+        int32_t              fb_cap_pen   = 0;
+        int32_t              fb_top_k     = -1;
+        ggml_tensor *        fb_row_alias = nullptr;
+        ggml_tensor *        fb_bitmask   = nullptr;
+        ggml_tensor *        fb_bias_vals = nullptr;
+        ggml_tensor *        fb_bias_idxs = nullptr;
+        ggml_tensor *        fb_pen_meta  = nullptr;
+        ggml_tensor *        fb_pen_base  = nullptr;
+        ggml_tensor *        fb_pen_node  = nullptr;
+        ggml_tensor *        fb_out_ids   = nullptr;
+        ggml_tensor *        fb_out_vals  = nullptr;
+        ggml_cgraph *        fb_gf        = nullptr;
+    } last_logits;
 
     // draft-only vocabulary shortlist (MTP draft contexts): persistent I32 map, compact index -> token id.
     // Owned here so graphs reference a fixed device tensor instead of uploading an input per eval.

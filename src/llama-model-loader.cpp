@@ -2757,6 +2757,14 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
         remaining = std::min(remaining, safe);
         return llama_mmap_prefetch_take(remaining, requested);
     };
+    // fork (PINHOST): direct experts are read into their own buffer, so their file pages are not prefetched
+    std::map<uint32_t, llama_mmap::ranges> ink_ranges;
+    for (const ggml_tensor * t : ink_host_tensors) {
+        const auto * w = get_weight(ggml_get_name(t));
+        if (w != nullptr) {
+            ink_ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
+        }
+    }
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
     if (use_mmap || lazy.any()) {
         mappings.reserve(files.size());
@@ -2778,19 +2786,22 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
             const bool direct_overlay = (int) idx == overlay_idx && file->has_direct_io();
             const size_t prefetch_size = prefetch && use_mmap && !use_moe_arena && !direct_overlay ? -1 : 0;
 
-            // fork (NVMETIER): with the NVMe tier on, the expert ranges are not prefetched (the tier reads them)
-            llama_mmap::ranges nvme_lazy;
+            // fork (NVMETIER / PINHOST): excluded ranges are not prefetched into the file mapping
+            llama_mmap::ranges excluded = lazy.for_file(idx);
             const bool nvme_tier = llama_moe_nvme_enabled();
             if (nvme_tier) {
-                nvme_lazy = lazy.for_file(idx);
                 for (const auto & [name, weight] : weights_map) {
                     if (weight.idx == idx && llama_moe_nvme_is_expert_name(name.c_str())) {
-                        nvme_lazy.emplace_back(weight.offs, weight.offs + ggml_nbytes(weight.tensor));
+                        excluded.emplace_back(weight.offs, weight.offs + ggml_nbytes(weight.tensor));
                     }
                 }
             }
+            const auto ink = ink_ranges.find(idx);
+            if (ink != ink_ranges.end()) {
+                excluded.insert(excluded.end(), ink->second.begin(), ink->second.end());
+            }
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
-                    nvme_tier ? nvme_lazy : lazy.for_file(idx), fit_ram ? +fit_prefetch : nullptr, &prefetch_remaining);
+                    excluded, fit_ram ? +fit_prefetch : nullptr, &prefetch_remaining);
             if (private_dense) {
                 for (const char * name : { "token_embd.weight", "output.weight" }) {
                     auto found = weights_map.find(name);
@@ -2873,7 +2884,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
 
     for (ggml_tensor * tensor = ggml_get_first_tensor(ctx); tensor; tensor = ggml_get_next_tensor(ctx, tensor)) {
         const auto * weight = get_weight(ggml_get_name(tensor));
-        if (!weight || weight->idx != idx || arena_tensors.count(tensor)) {
+        if (!weight || weight->idx != idx || arena_tensors.count(tensor) || ink_host_tensors.count(tensor)) {
             continue;
         }
         own.insert(weight);
@@ -2887,7 +2898,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
 
         for (ggml_tensor * tensor = ggml_get_first_tensor(it.second.get()); tensor; tensor = ggml_get_next_tensor(it.second.get(), tensor)) {
             const auto * weight = get_weight(ggml_get_name(tensor));
-            if (!weight || weight->idx != idx || own.count(weight)) {
+            if (!weight || weight->idx != idx || own.count(weight) || ink_host_tensors.count(tensor)) {
                 continue;
             }
             other.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
@@ -3173,7 +3184,7 @@ bool llama_model_loader::load_all_data(
         if (direct_overlay && !upload_backend && !check_tensors) {
             throw std::runtime_error("bank direct reads require a backend with pinned async uploads");
         }
-        const bool from_mapping = (use_mmap || lazy.has(cur)) && !direct_overlay;
+        const bool from_mapping = (use_mmap || lazy.has(cur)) && !direct_overlay && !ink_host_tensors.count(cur);
 
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);

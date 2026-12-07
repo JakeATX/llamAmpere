@@ -1,5 +1,7 @@
 #include "llama-model.h"
 #include "llama-ink-headloan.h"
+#include "llama-ink-host.h"
+#include "llama-ink-stream.h"
 #include "llama-ple-cache.h"
 #include "llama-ple-prefetch.h"
 
@@ -49,6 +51,7 @@
 #include <stdexcept>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <mutex>
 #include <cerrno>
@@ -1825,9 +1828,15 @@ struct llama_model::impl {
     void * moe_resident = nullptr;
     bool moe_resident_attempted = false;
 
+    // fork (PINHOST): backing RAM lives with the donor pimpl and outlives both kinds of memory locks.
+    std::unique_ptr<llama_ink_host_buffer> ink_host;
+
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
     llama_mlocks mlock_mmaps;
+
+    // Release buffer wrappers first, then CUDA registration, OS locks, and backing RAM.
+    std::shared_ptr<void> ink_host_pin;
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
@@ -1932,13 +1941,15 @@ llama_model::~llama_model() {
     // Join any background PLE warm-up threads while tensor buffers and mappings are still intact.
     ple_warm.reset();
     llama_hotcold_head_release(output); // release split hot/cold CUDA state before tearing down model buffers
-    // Unpin host experts before pimpl destroys the backing buffers and file mappings.
-    ink_host.reset();
+    // Unpin host experts before moe_bank unregister and before pimpl destroys backing buffers/mappings.
+    // When a tensor borrower shares pimpl, ~impl() preserves the exact reverse teardown order.
+    if (pimpl && pimpl.use_count() == 1) {
+        pimpl->ink_host_pin.reset();
+    }
     llama_moe_nvme_global_release(this); // fork (NVMETIER): no-op unless LLAMA_MOE_NVME_TIER=1
     for (const void * data : moe_bank_registered) {
         ggml_moe_bank_unregister(data);
     }
-    ink_host.reset(); // unpin host experts before pimpl unmaps/frees their buffers
     for (auto * lora : loras) {
         delete lora;
     }
@@ -2269,6 +2280,156 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
 
     // per-tensor activation precision policy
     prec_policy.load(ml, *this);
+}
+
+struct ink_host_load {
+    // A non-null state records an early decision, even if the weights stay on the normal load path.
+    std::unique_ptr<llama_ink_host_buffer> state;
+    ggml_context * ctx = nullptr;
+    ggml_backend_buffer_ptr buffer;
+};
+
+static ink_host_load prepare_ink_host_load(const llama_model & model, llama_model_loader & ml, int n_gpu_layers, bool use_mlock) {
+    if (!llama_ink_host_direct_enabled() || llama_ink_host_has_overrides() || ml.no_alloc || ml.files.empty() ||
+            ml.use_moe_arena || llama_moe_nvme_enabled() || ml.overlay_idx >= 0 || n_gpu_layers <= 0 ||
+            model.hparams.n_expert == 0 || model.n_devices() != 1 || model.devices.empty() ||
+            !llama_ink_stream::wanted(model) || (ml.use_mmap && use_mlock)) {
+        return {};
+    }
+    const auto dev = model.devices.front().dev;
+    if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+        return {};
+    }
+
+    const auto pin_mode = llama_ink_host_mode();
+    ink_host_load load;
+    if (ml.use_mmap && pin_mode == llama_pinhost_mode::off) {
+        load.state = std::make_unique<llama_ink_host_buffer>();
+        return load;
+    }
+
+    std::unordered_map<const ggml_tensor *, ggml_context *> host_ctx;
+    for (const auto & [key, ctx] : ml.ctx_map) {
+        if (key.lazy || key.buft != ggml_backend_cpu_buffer_type()) {
+            continue;
+        }
+        for (auto * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
+            host_ctx.emplace(t, ctx.get());
+        }
+    }
+
+    // Respect n_trunk (skip MTP layers) and skip hot-bank layers and strided interleaved experts.
+    const int n_trunk = std::min((int) model.layers.size(), (int) model.hparams.n_layer());
+    std::vector<std::vector<ggml_tensor *>> groups;
+    for (int il = 0; il < n_trunk; ++il) {
+        const auto & layer = model.layers[il];
+        if (layer.ffn_exps_hot_map != nullptr) {
+            continue;
+        }
+        auto experts = llama_ink_host_layer_experts(layer);
+        ggml_context * ctx = nullptr;
+        bool eligible = !experts.empty();
+        for (const auto * t : experts) {
+            const auto it = host_ctx.find(t);
+            if (it == host_ctx.end() || t->data || t->buffer || t->view_src || t->extra || !ggml_is_contiguous(t) ||
+                    (ctx && ctx != it->second)) {
+                eligible = false;
+                break;
+            }
+            ctx = it->second;
+        }
+        if (!eligible || std::find(groups.begin(), groups.end(), experts) != groups.end()) {
+            continue;
+        }
+        if (load.ctx && load.ctx != ctx) {
+            return {};
+        }
+        load.ctx = ctx;
+        groups.push_back(std::move(experts));
+    }
+    if (groups.empty()) {
+        return {};
+    }
+
+    const auto gpu_buft = ggml_backend_dev_buffer_type(dev);
+    const size_t page = llama_ink_host_page_size();
+    const size_t align = std::max<size_t>(256, ggml_backend_buft_get_alignment(gpu_buft));
+    struct ink_place { ggml_tensor * tensor; size_t offset; };
+    std::vector<ink_place> places;
+    std::vector<std::pair<size_t, size_t>> spans;
+    std::set<const ggml_tensor *> packed_tensors;
+    size_t total = 0;
+    for (const auto & group : groups) {
+        if (total > SIZE_MAX - page) {
+            return {};
+        }
+        total = GGML_PAD(total, page);
+        llama_ink_host_layer_layout layout;
+        llama_ink_host_layout_layer(group, gpu_buft, align, layout);
+        if (layout.span == 0 || total > SIZE_MAX - layout.span) {
+            return {};
+        }
+        for (size_t i = 0; i < group.size(); ++i) {
+            if (!packed_tensors.insert(group[i]).second) {
+                return {};
+            }
+            places.push_back({ group[i], total + layout.offs[i] });
+        }
+        spans.emplace_back(total, layout.span);
+        total += layout.span;
+    }
+    if (total > SIZE_MAX - page) {
+        return {};
+    }
+    total = GGML_PAD(total, page);
+
+    load.state = std::make_unique<llama_ink_host_buffer>();
+    if (ml.use_mmap && pin_mode == llama_pinhost_mode::automatic) {
+        const double avail = (double) llama_moe_arena::available_memory();
+        const double need = (double) total + llama_ink_host_headroom();
+        LLAMA_LOG_WARN("%s: [PINHOST] auto %s: %.2f GiB of host experts, free RAM %.1f GiB, need %.1f GiB\n",
+                __func__, avail >= need ? "uses the final direct buffer" : "keeps mmap", total / 1073741824.0,
+                avail / 1073741824.0, need / 1073741824.0);
+        if (avail < need) {
+            return load;
+        }
+    }
+
+    void * raw = llama_ink_host_alloc(total);
+    if (!raw) {
+        LLAMA_LOG_WARN("%s: [PINHOST] cannot allocate a %.2f GiB direct expert buffer; using the normal path\n",
+                __func__, total / 1073741824.0);
+        return load;
+    }
+    std::shared_ptr<void> mem(raw, [total](void * ptr) { llama_ink_host_free(ptr, total); });
+    ggml_backend_buffer_ptr buffer(ggml_backend_cpu_buffer_from_ptr(raw, total));
+    if (!buffer) {
+        LLAMA_LOG_WARN("%s: [PINHOST] no CPU buffer for the direct expert block; using the normal path\n", __func__);
+        return load;
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    for (const auto & place : places) {
+        if (ggml_backend_tensor_alloc(buffer.get(), place.tensor, (char *) raw + place.offset) != GGML_STATUS_SUCCESS) {
+            for (const auto & assigned : places) {
+                assigned.tensor->data = nullptr;
+                assigned.tensor->buffer = nullptr;
+            }
+            LLAMA_LOG_WARN("%s: [PINHOST] cannot assign the direct expert tensors; using the normal path\n", __func__);
+            return load;
+        }
+    }
+
+    load.state->mem = std::move(mem);
+    load.state->size = total;
+    load.state->spans = std::move(spans);
+    load.state->mlocked = use_mlock;
+    load.state->pin_mode = pin_mode;
+    load.buffer = std::move(buffer);
+    ml.ink_host_tensors.swap(packed_tensors);
+    LLAMA_LOG_WARN("%s: [PINHOST] %zu expert tensors preassigned to one %.2f GiB direct host buffer (%zu layers, pin %d)\n",
+            __func__, ml.ink_host_tensors.size(), total / 1073741824.0, groups.size(), static_cast<int>(pin_mode));
+    return load;
 }
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
@@ -2765,6 +2926,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const char * pin_borrowed = std::getenv("LLAMA_MTP_PIN_BORROWED_HOST");
     const bool private_dense = pin_borrowed && std::strcmp(pin_borrowed, "1") == 0 && !devices.empty() &&
         std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)), "CUDA") == 0;
+
+    // Decide direct host expert placement before the loader maps or prefetches the file.
+    auto ink_load = prepare_ink_host_load(*this, ml, n_gpu_layers, use_mlock);
+    pimpl->ink_host = std::move(ink_load.state);
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr, private_dense, params.fit_ram);
     prefetch_remaining.store(ml.prefetch_remaining, std::memory_order_relaxed);
     pimpl->mappings.reserve(ml.mappings.size());
@@ -2795,7 +2960,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
             allocated = allocated && t->data != nullptr;
         }
-        if (allocated) {
+        const bool has_ink_buffer = ink_load.buffer && ctx == ink_load.ctx;
+        if (allocated && !has_ink_buffer) {
             pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::vector<ggml_backend_buffer_ptr>{});
             ctx_bufs.emplace_back(ctx, std::vector<ggml_backend_buffer_t>{});
             continue;
@@ -2820,7 +2986,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if (!allocated && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
@@ -2841,7 +3007,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     bufs.emplace_back(buf);
                 }
             }
-        } else {
+        } else if (!allocated) {
             ggml_backend_buffer_t buf;
             if (ml.no_alloc) {
                 buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer
@@ -2858,7 +3024,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (use_mlock && !ml.no_alloc && ggml_backend_buffer_is_host(buf)) {
                 std::vector<ggml_backend_buffer_t> lock_bufs;
                 for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-                    if (t->buffer != nullptr && std::find(lock_bufs.begin(), lock_bufs.end(), t->buffer) == lock_bufs.end()) {
+                    if (t->buffer != nullptr && t->buffer != ink_load.buffer.get() &&
+                            std::find(lock_bufs.begin(), lock_bufs.end(), t->buffer) == lock_bufs.end()) {
                         lock_bufs.push_back(t->buffer);
                     }
                 }
@@ -2870,6 +3037,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
             }
             bufs.emplace_back(buf);
+        }
+
+        if (has_ink_buffer) {
+            if (use_mlock) {
+                auto mlock_buf = std::make_unique<llama_mlock>();
+                mlock_buf->init   (ggml_backend_buffer_get_base(ink_load.buffer.get()));
+                mlock_buf->grow_to(ggml_backend_buffer_get_size(ink_load.buffer.get()));
+                pimpl->mlock_bufs.emplace_back(std::move(mlock_buf));
+            }
+            bufs.emplace_back(std::move(ink_load.buffer));
         }
 
         std::vector<ggml_backend_buffer_t> buf_ptrs;
@@ -2886,6 +3063,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
 
         ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
+    }
+
+    if (ink_load.buffer) {
+        // The direct tensors were assigned and the mapping/CPU allocation already skipped them. Stop instead of
+        // leaving a half-assigned model.
+        throw std::runtime_error(format("%s: [PINHOST] direct expert buffer was not attached to its context", __func__));
     }
 
 
@@ -4039,6 +4222,18 @@ llama_split_mode llama_model::split_mode() const {
 
 bool llama_model::no_alloc() const {
     return params.no_alloc;
+}
+
+const llama_ink_host_buffer * llama_model::ink_host_buffer() const {
+    return pimpl->ink_host.get();
+}
+
+std::shared_ptr<void> llama_model::ink_host_pin() const {
+    return pimpl->ink_host_pin;
+}
+
+void llama_model::ink_host_pin_set(std::shared_ptr<void> state) const {
+    pimpl->ink_host_pin = std::move(state);
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {

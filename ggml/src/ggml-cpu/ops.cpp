@@ -14046,6 +14046,122 @@ static bool ggml_compute_forward_set_rows_sj_kvarn_rot(const ggml_compute_params
 void ggml_compute_forward_top_k_mask(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+    const int32_t mode = ggml_get_op_params_i32(dst, 0);
+    if (mode == 1) {
+        // Packed 32-bit grammar bitmask apply (ggml_sampler_grammar_bitmask)
+        const ggml_tensor * logits  = dst->src[0];
+        const ggml_tensor * bitmask = dst->src[1];
+        GGML_ASSERT(dst->type == GGML_TYPE_F32 && logits->type == GGML_TYPE_F32);
+        GGML_ASSERT(bitmask->type == GGML_TYPE_I32);
+
+        const int64_t n_vocab = logits->ne[0];
+        const int64_t n_words = (n_vocab + 31) / 32;
+        const int64_t ne1     = dst->ne[1];
+        const int64_t ne2     = dst->ne[2];
+        const int64_t n_rows  = ggml_nrows(dst);
+        const int     ith     = params->ith;
+        const int     nth     = params->nth;
+
+        for (int64_t ir = 0; ir < n_rows; ++ir) {
+            if (n_rows > 1 && (ir % nth) != ith) {
+                continue;
+            }
+            const int64_t i1 = ir % ne1;
+            const int64_t i2 = (ir / ne1) % ne2;
+            const int64_t i3 = ir / (ne1 * ne2);
+
+            const float * src_row = (const float *) ((const char *) logits->data
+                + (i1 % logits->ne[1]) * logits->nb[1] + (i2 % logits->ne[2]) * logits->nb[2] + (i3 % logits->ne[3]) * logits->nb[3]);
+            float * dst_row = (float *) ((char *) dst->data + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3]);
+            const uint32_t * bm_row = (const uint32_t *) ((const char *) bitmask->data
+                + i1 * bitmask->nb[1] + i2 * bitmask->nb[2] + i3 * bitmask->nb[3]);
+
+            const int64_t w_start = (n_rows == 1) ? ith : 0;
+            const int64_t w_step  = (n_rows == 1) ? nth : 1;
+            for (int64_t w = w_start; w < n_words; w += w_step) {
+                const uint32_t word = bm_row[w];
+                const int64_t  c0   = w * 32;
+                const int64_t  c1   = std::min<int64_t>(c0 + 32, n_vocab);
+                if (word == 0u) {
+                    for (int64_t c = c0; c < c1; ++c) {
+                        dst_row[c] = -INFINITY;
+                    }
+                } else if (word == 0xFFFFFFFFu) {
+                    if (dst_row != src_row) {
+                        memcpy(dst_row + c0, src_row + c0, (size_t) (c1 - c0) * sizeof(float));
+                    }
+                } else {
+                    for (int64_t c = c0; c < c1; ++c) {
+                        dst_row[c] = ((word >> (uint32_t) (c - c0)) & 1u) ? src_row[c] : -INFINITY;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (mode == 2) {
+        // Multi-row exact sparse penalties apply (ggml_sampler_penalties_rows)
+        const ggml_tensor * logits     = dst->src[0];
+        const ggml_tensor * step_meta  = dst->src[1];
+        const ggml_tensor * base_table = dst->src[3];
+        GGML_ASSERT(dst->type == GGML_TYPE_F32 && logits->type == GGML_TYPE_F32);
+        GGML_ASSERT(step_meta->type == GGML_TYPE_I32 && base_table->type == GGML_TYPE_I32);
+
+        const float repeat  = ggml_get_op_params_f32(dst, 1);
+        const float freq    = ggml_get_op_params_f32(dst, 2);
+        const float present = ggml_get_op_params_f32(dst, 3);
+
+        const int64_t n_vocab  = logits->ne[0];
+        const int64_t n_rows   = ggml_nrows(dst);
+        const int64_t cap_base = base_table->ne[1];
+        const int32_t * meta   = (const int32_t *) step_meta->data;
+        const int32_t * base   = (const int32_t *) base_table->data;
+        const int32_t n_base   = std::min<int32_t>((int32_t) cap_base, std::max<int32_t>(0, meta[3]));
+        const int32_t n_extra  = n_rows > 1 ? std::min<int32_t>((int32_t) n_rows, std::max<int32_t>(0, meta[4 + 3])) : 0;
+
+        const int ith = params->ith;
+        const int nth = params->nth;
+
+        for (int64_t r = ith; r < n_rows; r += nth) {
+            const float * src_row = (const float *) ((const char *) logits->data + r * logits->nb[1]);
+            float *       dst_row = (float *)       ((char *)       dst->data    + r * dst->nb[1]);
+            if (dst_row != src_row) {
+                memcpy(dst_row, src_row, (size_t) n_vocab * sizeof(float));
+            }
+            const int32_t total = n_base + n_extra;
+            for (int32_t i = 0; i < total; ++i) {
+                int32_t tok;
+                int32_t cnt;
+                if (i < n_base) {
+                    tok = base[2 * i];
+                    cnt = base[2 * i + 1];
+                } else {
+                    tok = meta[(i - n_base) * 4 + 2];
+                    cnt = 0;
+                }
+                for (int64_t s = 1; s <= r; ++s) {
+                    if (meta[s * 4 + 0] == tok) { ++cnt; }
+                    if (meta[s * 4 + 1] == tok) { --cnt; }
+                }
+                if (cnt > 0 && tok >= 0 && tok < n_vocab) {
+                    float l = dst_row[tok];
+                    if (l <= 0.0f) {
+                        l *= repeat;
+                    } else {
+                        l /= repeat;
+                    }
+                    // Prevent FMA contraction so CPU matches llama_sampler_penalties_apply and CUDA __fmul_rn/__fadd_rn to 0 ULP.
+                    const volatile float freq_term = float(cnt) * freq;
+                    const volatile float pen_term  = freq_term + present;
+                    l -= pen_term;
+                    dst_row[tok] = l;
+                }
+            }
+        }
+        return;
+    }
+
     const ggml_tensor * mask   = dst->src[0];
     const ggml_tensor * top_k  = dst->src[1];
     const ggml_tensor * score  = dst->src[2];
