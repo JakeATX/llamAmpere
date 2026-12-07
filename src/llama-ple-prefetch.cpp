@@ -27,6 +27,16 @@
 #include <unistd.h>
 #endif
 
+#if defined(_WIN32) && !defined(WIN32_LEAN_AND_MEAN)
+    #define WIN32_LEAN_AND_MEAN
+#endif
+#if defined(_WIN32) && !defined(NOMINMAX)
+    #define NOMINMAX
+#endif
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 // default on (home 5800X3D, 64 GB, cold table: layer-1 prompt wall 4.1 -> 1.2 s, 100K prompt +8.9%);
 // LLAMA_PLE_PREFETCH=0 turns it off. Readers only queue page reads (advise), so they take almost no CPU.
 static constexpr int64_t PLE_PF_DEFAULT_THREADS = 4;
@@ -47,6 +57,23 @@ static int64_t ple_pf_mem_avail_mib() {
     const size_t avail = llama_moe_arena::available_memory();
     return avail > 0 ? (int64_t) (avail >> 20) : -1;
 }
+
+#if defined(_WIN32)
+// PrefetchVirtualMemory (Win8+ / _WIN32_WINNT >= 0x0602), resolved once: kernel32 has it on every supported host,
+// and the guard keeps the library loadable if it is ever absent. llama_prefetch() shares this resolution.
+void * llama_ple_prefetch::resolve_win_prefetch() {
+#if _WIN32_WINNT >= 0x0602
+    using prefetch_virtual_memory_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    static void * fn = [] {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        return (void *) (k32 ? (void *) (prefetch_virtual_memory_t) GetProcAddress(k32, "PrefetchVirtualMemory") : nullptr);
+    }();
+    return fn;
+#else
+    return nullptr;
+#endif
+}
+#endif
 
 void llama_ple_hash_rows(const llama_hparams & hp, llama_token token, const llama_token * prev, int32_t * rows) {
     const uint32_t n_prev = hp.ple_ngram_size - 1;
@@ -75,6 +102,17 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
     const bool explicit_thr = user || getenv("LLAMA_PLE_PF_THREADS") != nullptr;
     if (!explicit_thr && model.arch == LLM_ARCH_QWEN4EXP && t) {
         const int64_t avail = ple_pf_mem_avail_mib();
+#if defined(_WIN32)
+        // [PLEPF] on Windows the readers only queue reads over the file view (standby pages), which need no commit;
+        // gate on the commit headroom too: free+standby can read 8+ GiB while the machine's commit charge is nearly
+        // exhausted, and queued pages there would thrash the page file instead of filling standby RAM.
+        const int64_t commit = llama_moe_arena::commit_headroom_mib();
+        if (commit >= 0 && commit < PLE_PF_DEFAULT_MIN_AVAIL_MIB) {
+            LLAMA_LOG_WARN("%s: [PLEPF] default PLE prefetch off: commit headroom %" PRId64 " MiB < %" PRId64 " MiB (LLAMA_PLE_PREFETCH=N forces it)\n",
+                    __func__, commit, PLE_PF_DEFAULT_MIN_AVAIL_MIB);
+            return nullptr;
+        }
+#endif
         if (avail >= 0 && avail < PLE_PF_DEFAULT_MIN_AVAIL_MIB) {
             LLAMA_LOG_WARN("%s: [PLEPF] default PLE prefetch off: usable RAM %" PRId64 " MiB < %" PRId64 " MiB (LLAMA_PLE_PREFETCH=N forces it)\n",
                     __func__, avail, PLE_PF_DEFAULT_MIN_AVAIL_MIB);
@@ -197,9 +235,26 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
         }
     }
 #else
+#if defined(_WIN32) && _WIN32_WINNT >= 0x0602
+    // [PLEPF] Windows: the readers issue PrefetchVirtualMemory over the mapped table (the fault-reader branch of
+    // reader(), batched), so a table with no verified file behind it still gets its pages queued. Without the entry
+    // point the readers stay on plain faults.
+    pf->page_size    = [] { SYSTEM_INFO si; GetSystemInfo(&si); return si.dwPageSize ? (size_t) si.dwPageSize : (size_t) 4096; }();
+    pf->table_bytes  = pf->n_rows * pf->row_size;
+    pf->win_prefetch = resolve_win_prefetch();
+    if (pf->win_prefetch && pf->page_size == 4096) {
+        // run pages are 4096-byte keys throughout (resident_fraction, verify), so larger system pages would need a
+        // larger key stride.
+        LLAMA_LOG_WARN("%s: [PLEPF] readers queue mapped-table reads with PrefetchVirtualMemory\n", __func__);
+    }
     pf->use_pread = false;
     pf->use_advise = false;
     pf->coalesce = false;
+#else
+    pf->use_pread = false;
+    pf->use_advise = false;
+    pf->coalesce = false;
+#endif
 #endif
 
     LLAMA_LOG_WARN("%s: [PLEPF] PLE prefetch on: %d threads, %s, calls of %u+ tokens, %" PRIu64 " tokens ahead\n", __func__,
@@ -735,6 +790,25 @@ int64_t llama_ple_prefetch::reader() {
                 if (stopping.load()) {
                     break;
                 }
+            }
+        } else
+#endif
+#if defined(_WIN32) && _WIN32_WINNT >= 0x0602
+        if (win_prefetch && page_size > 0) {
+            // [PLEPF] Windows: issue this run's pages as one PrefetchVirtualMemory batch over the mapped table.
+            // On Windows use_pread is false, so `off` is already an absolute virtual byte address (run_key[i]*4096)
+            // and `len` is the byte length (run_len[i]*4096). Clamp directly to the mapped table bounds, then snap
+            // to the system page size.
+            const uintptr_t table_lo = (uintptr_t) ple->data;
+            const uintptr_t table_hi = table_lo + (uintptr_t) table_bytes;
+            const uintptr_t va0 = std::max<uintptr_t>((uintptr_t) off, table_lo);
+            const uintptr_t va1 = std::min<uintptr_t>((uintptr_t) (off + len), table_hi);
+            if (va0 < va1) {
+                const uintptr_t p0 = va0 - va0 % page_size;
+                const uintptr_t p1 = ((va1 + page_size - 1) / page_size) * page_size;
+                WIN32_MEMORY_RANGE_ENTRY entry = { (PVOID) p0, (SIZE_T) (p1 - p0) };
+                using prefetch_virtual_memory_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+                ((prefetch_virtual_memory_t) win_prefetch) (GetCurrentProcess(), 1, &entry, 0);
             }
         } else
 #endif

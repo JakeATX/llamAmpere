@@ -4492,6 +4492,7 @@ void common_prompt_checkpoint::clear() {
     pos_max = 0;
 
     branch = false;
+    pinned = false;
 
     data_tgt.clear();
     data_dft.clear();

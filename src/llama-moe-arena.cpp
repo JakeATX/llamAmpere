@@ -495,14 +495,36 @@ size_t llama_moe_arena::available_memory() {
     return view.available > SIZE_MAX ? SIZE_MAX : (size_t) view.available;
 #elif defined(_WIN32)
     // Windows has no /proc/meminfo: without this every RAM-fit / prefetch budget sees 0 bytes available, so
-    // read-ahead is disabled and cold expert pages fault in one by one. ullAvailPhys counts free + standby,
-    // close to MemAvailable's meaning for the planner's floors.
+    // read-ahead is disabled and cold expert pages fault in one by one.
+    // MemAvailable's meaning is "free + quickly reclaimable", so ullAvailPhys (free + standby, minus running apps'
+    // committed private bytes) is the closest figure. ullAvailPageFile stays out of it: with the system-managed page
+    // file it rides the commit limit and does not fall when physical RAM fills, which would hide real pressure
+    // from every RAM gate.
     MEMORYSTATUSEX st;
     st.dwLength = sizeof(st);
-    if (GlobalMemoryStatusEx(&st)) { return (size_t) st.ullAvailPhys; }
+    if (GlobalMemoryStatusEx(&st)) {
+        return (size_t) st.ullAvailPhys;
+    }
     return 0;
 #else
     return 0;
+#endif
+}
+
+// Windows commit headroom in MiB: physical RAM minus what is already committed (the figure Task Manager's
+// "Committed" bar tracks against the commit limit). Read-only file mappings and page-cache pages are NOT committed,
+// so this is the real budget for private RAM (VirtualLock, cudaHostAlloc, arenas), which ullAvailPhys alone cannot
+// see: the commit charge can exhaust while free+standby still looks available. -1 when unavailable.
+int64_t llama_moe_arena::commit_headroom_mib() {
+#ifdef _WIN32
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    if (!GlobalMemoryStatusEx(&st)) { return -1; }
+    if (st.ullTotalPageFile <= st.ullAvailPageFile) { return -1; }
+    const ULONGLONG committed = st.ullTotalPageFile - st.ullAvailPageFile;
+    return (int64_t) ((st.ullTotalPhys > committed ? st.ullTotalPhys - committed : 0) >> 20);
+#else
+    return -1;
 #endif
 }
 

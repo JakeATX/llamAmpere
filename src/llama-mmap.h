@@ -68,6 +68,12 @@ struct llama_mmap {
     void unmap_fragment(size_t first, size_t last);
     void remap_private_writable(struct llama_file * file, size_t first, size_t last);
 
+    // [WINRELEASE] true when this mapping no longer backs anything the process can read (every range it
+    // covered was released with unmap_fragment): on Windows that means the MapViewOfFile view and the
+    // file-mapping handle are gone and the file's commit charge and working-set pages are freed. The object
+    // stays alive (addr() becomes nullptr) and MUST NOT be dereferenced afterwards.
+    bool released() const;
+
     static const bool SUPPORTED;
 
 private:
