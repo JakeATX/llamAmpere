@@ -432,25 +432,68 @@ static void test_500k_scaling_and_latency(void) {
     assert(per_lookup_us < 20.0); // generous ceiling even on slow/debug CI; typically < 0.2 us
 }
 
-static void test_deep_context_dflash_cold_min(void) {
-    // 1. Default DFlash config from_env: cold_min=8 (<32K), deep_cold_min=16 (>=32K), hot_min=4
-    const auto cfg_df = common_spec_hybrid_ngram_params::from_env(/*cli_setting=*/ 1, /*default_on=*/ true, /*is_dflash=*/ true);
-    assert(cfg_df.enabled);
-    assert(cfg_df.cold_min == 8);
-    assert(cfg_df.deep_cold_ctx == 32768);
-    assert(cfg_df.deep_cold_min == 16);
-    assert(cfg_df.hot_min == 4);
-    assert(cfg_df.effective_cold_min(32767) == 8);
-    assert(cfg_df.effective_cold_min(32768) == 16);
-    assert(cfg_df.effective_cold_min(100000) == 16);
+static void test_set_env(const char * name, const char * val) {
+#ifdef _WIN32
+    _putenv_s(name, val ? val : "");
+#else
+    if (val == nullptr) {
+        unsetenv(name);
+    } else {
+        setenv(name, val, 1);
+    }
+#endif
+}
 
-    // Non-DFlash (e.g. built-in MTP / DSpark): stays at cold_min=8 across all depths
-    const auto cfg_mtp = common_spec_hybrid_ngram_params::from_env(/*cli_setting=*/ 1, /*default_on=*/ true, /*is_dflash=*/ false);
-    assert(cfg_mtp.cold_min == 8);
-    assert(cfg_mtp.deep_cold_min == 0);
-    assert(cfg_mtp.effective_cold_min(32767) == 8);
-    assert(cfg_mtp.effective_cold_min(32768) == 8);
-    assert(cfg_mtp.effective_cold_min(100000) == 8);
+static void test_deep_context_dflash_cold_min(void) {
+    // Isolate from any ambient environment overrides
+    test_set_env("LLAMA_SPEC_HYBRID_NGRAM_COLD_MIN", nullptr);
+    test_set_env("LLAMA_SPEC_HYBRID_NGRAM_DEEP_COLD_MIN", nullptr);
+    test_set_env("LLAMA_SPEC_HYBRID_NGRAM_DEEP_CTX", nullptr);
+    test_set_env("LLAMA_SPEC_HYBRID_NGRAM_HOT_MIN", nullptr);
+
+    // 1. Drafter-type policy: DFlash and built-in MTP tighten cold_min 8 -> 16 at >=32K; DSpark stays at 8
+    assert(common_speculative_hybrid_ngram_deep_cold_16(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH));
+    assert(common_speculative_hybrid_ngram_deep_cold_16(COMMON_SPECULATIVE_TYPE_DRAFT_MTP));
+    assert(common_speculative_hybrid_ngram_deep_cold_16(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE));
+    assert(!common_speculative_hybrid_ngram_deep_cold_16(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK));
+    assert(!common_speculative_hybrid_ngram_deep_cold_16(COMMON_SPECULATIVE_TYPE_NONE));
+
+    // Default DFlash/MTP config from_env: cold_min=8 (<32K), deep_cold_min=16 (>=32K), hot_min=4
+    const auto cfg_df = common_spec_hybrid_ngram_params::from_env(
+            /*cli_setting=*/ 1, /*default_on=*/ true,
+            /*deep_cold_16=*/ common_speculative_hybrid_ngram_deep_cold_16(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH));
+    const auto cfg_mtp = common_spec_hybrid_ngram_params::from_env(
+            /*cli_setting=*/ 1, /*default_on=*/ true,
+            /*deep_cold_16=*/ common_speculative_hybrid_ngram_deep_cold_16(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE));
+    for (const auto & cfg_deep : { cfg_df, cfg_mtp }) {
+        assert(cfg_deep.enabled);
+        assert(cfg_deep.cold_min == 8);
+        assert(cfg_deep.deep_cold_ctx == 32768);
+        assert(cfg_deep.deep_cold_min == 16);
+        assert(cfg_deep.hot_min == 4);
+        assert(cfg_deep.effective_cold_min(32767) == 8);
+        assert(cfg_deep.effective_cold_min(32768) == 16);
+        assert(cfg_deep.effective_cold_min(100000) == 16);
+    }
+
+    // DSpark (deep_cold_16=false): stays at cold_min=8 across all depths
+    const auto cfg_dspark = common_spec_hybrid_ngram_params::from_env(
+            /*cli_setting=*/ 1, /*default_on=*/ true,
+            /*deep_cold_16=*/ common_speculative_hybrid_ngram_deep_cold_16(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK));
+    assert(cfg_dspark.cold_min == 8);
+    assert(cfg_dspark.deep_cold_min == 0);
+    assert(cfg_dspark.effective_cold_min(32767) == 8);
+    assert(cfg_dspark.effective_cold_min(32768) == 8);
+    assert(cfg_dspark.effective_cold_min(100000) == 8);
+
+    // Explicit LLAMA_SPEC_HYBRID_NGRAM_COLD_MIN overrides deep_cold_min=16 on MTP/DFlash
+    test_set_env("LLAMA_SPEC_HYBRID_NGRAM_COLD_MIN", "6");
+    const auto cfg_mtp_ovr = common_spec_hybrid_ngram_params::from_env(
+            /*cli_setting=*/ 1, /*default_on=*/ true,
+            /*deep_cold_16=*/ common_speculative_hybrid_ngram_deep_cold_16(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE));
+    assert(cfg_mtp_ovr.cold_min == 6 && cfg_mtp_ovr.deep_cold_min == 0);
+    assert(cfg_mtp_ovr.effective_cold_min(100000) == 6);
+    test_set_env("LLAMA_SPEC_HYBRID_NGRAM_COLD_MIN", nullptr);
 
     // 2. Short context (< 32K): 8-token match triggers immediately on DFlash
     {

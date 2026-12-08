@@ -42,7 +42,7 @@ struct common_spec_hybrid_ngram_params {
     bool    enabled          = false;
     int32_t cold_min         = 8;     // LLAMA_SPEC_HYBRID_NGRAM_COLD_MIN: min suffix match when cold (>= 4)
     int32_t deep_cold_ctx    = 32768; // LLAMA_SPEC_HYBRID_NGRAM_DEEP_CTX: depth >= which deep_cold_min applies (0 = off)
-    int32_t deep_cold_min    = 0;     // LLAMA_SPEC_HYBRID_NGRAM_DEEP_COLD_MIN: min cold match at >= deep_cold_ctx (0 = cold_min; 16 on DFlash)
+    int32_t deep_cold_min    = 0;     // LLAMA_SPEC_HYBRID_NGRAM_DEEP_COLD_MIN: min cold match at >= deep_cold_ctx (0 = cold_min; 16 on DFlash/MTP)
     int32_t hot_min          = 4;     // LLAMA_SPEC_HYBRID_NGRAM_HOT_MIN:  min suffix match when hot  (>= 4)
     int32_t k_start          = 7;  // LLAMA_SPEC_HYBRID_NGRAM_START:    initial span width (7 -> T=8 MMVQ sweet spot)
     int32_t k_max            = 31; // LLAMA_SPEC_HYBRID_NGRAM_MAX:      max AIMD span width (31 -> T=32)
@@ -114,13 +114,13 @@ struct common_spec_hybrid_ngram_params {
         return cold_min;
     }
 
-    static common_spec_hybrid_ngram_params from_env(int32_t cli_setting, bool default_on = true, bool is_dflash = false) {
+    static common_spec_hybrid_ngram_params from_env(int32_t cli_setting, bool default_on = true, bool deep_cold_16 = false) {
         common_spec_hybrid_ngram_params p;
         p.enabled        = resolve_enabled(cli_setting, default_on);
         p.hot_min        = env_int("LLAMA_SPEC_HYBRID_NGRAM_HOT_MIN",  p.hot_min,        NGRAM_LEN, 32);
         p.cold_min       = env_int("LLAMA_SPEC_HYBRID_NGRAM_COLD_MIN", p.cold_min,       p.hot_min, 32);
         p.deep_cold_ctx  = env_int("LLAMA_SPEC_HYBRID_NGRAM_DEEP_CTX", p.deep_cold_ctx,  0, INT32_MAX);
-        const int32_t default_deep_cold_min = (is_dflash && !env_is_set("LLAMA_SPEC_HYBRID_NGRAM_COLD_MIN")) ? 16 : 0;
+        const int32_t default_deep_cold_min = (deep_cold_16 && !env_is_set("LLAMA_SPEC_HYBRID_NGRAM_COLD_MIN")) ? 16 : 0;
         p.deep_cold_min  = env_int("LLAMA_SPEC_HYBRID_NGRAM_DEEP_COLD_MIN", default_deep_cold_min, 0, 32);
         p.k_max          = env_int("LLAMA_SPEC_HYBRID_NGRAM_MAX",      p.k_max,          1, SPAN_MAX);
         p.k_start        = env_int("LLAMA_SPEC_HYBRID_NGRAM_START",    p.k_start,        1, p.k_max);
@@ -376,9 +376,9 @@ struct common_spec_hybrid_ngram_state {
         last_n_hist = n_hist;
 
         int32_t eff_cap = std::min(cap, cfg.k_max);
-        // At deep context (> 32K) on RS targets whose in-place cap already hits the T=8 MMVQ sweet spot (rs_cap >= 7),
-        // stay in-place so we avoid 7 ms GDN checkpoint saves + wide 100K KV attention reads.
-        // Narrow RS targets (e.g. MTP with rs_cap = 3..4) still benefit from wide AIMD at 100K.
+        // At deep context (> 32K) on RS targets whose in-place cap already hits the T=8 MMVQ sweet spot (rs_cap >= 7,
+        // e.g. DFlash2 or 24 GB 1u Qwen4 MTP), stay in-place so we avoid 7 ms GDN checkpoint saves + wide 100K KV reads.
+        // Narrow RS targets (rs_cap <= 4, e.g. small-card/multi-slot MTP) still benefit from wide AIMD at 100K.
         if (rs_cap >= 7 && cfg.rs_wide_max_ctx_w8 > 0 && n_hist > cfg.rs_wide_max_ctx_w8) {
             eff_cap = std::min(eff_cap, rs_cap);
         }

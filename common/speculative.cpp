@@ -3126,8 +3126,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             auto & conf = lattice_conf[seq_id];
             // n_drafted_ctrl: the width the server verified (it can be shorter than the draft); -1 = the whole draft
             const int32_t n_drafted = n_drafted_ctrl >= 0 ? std::min<int32_t>(n_drafted_ctrl, (int32_t) conf.size()) : (int32_t) conf.size();
-            // [DSPINE2] with mb (mode biasing) the server passes the exact-rule count (first rescue) as n_accepted_ctrl, as it
-            // does for the adaptive MTP depth controller (LLAMA_SPEC_MB_CTRL=beat passes the kept count instead)
+            // [DSPINE2] with mb (mode biasing), n_accepted_ctrl caps the count when LLAMA_SPEC_MB_CTRL=exact is set
+            // (default -1 passes beat's kept count)
             const int32_t n_acc = n_accepted_ctrl >= 0 ? std::min<int32_t>(n_accepted_ctrl, n_acc_base) : n_acc_base;
             lattice_calib[seq_id].update(conf.data(), n_drafted, n_acc);
             conf.clear();
@@ -3167,8 +3167,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             dspine_adapt_last[seq_id] = 0;
         }
-        // INKSPEC2: feed the adaptive depth controller with this seq's own draft; under mode-biased accept the
-        // count is capped at the exact-rule count (the first rescue, [MBFIX]) so mb drafts at the depths exact would
+        // INKSPEC2: feed the adaptive depth controller with this seq's own draft; when LLAMA_SPEC_MB_CTRL=exact is set,
+        // n_accepted_ctrl caps the count at the exact-rule count (the first rescue, [MBFIX])
         if (!ds_adaptive || is_other || seq_id < 0 || seq_id >= (llama_seq_id) ds_ctrl.size()) {
             return;
         }
@@ -6269,7 +6269,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             int own = n_own[seq_id] > 0 ? std::min(attempted, n_own[seq_id]) : attempted;
             int n_acc = std::min<int>(n_accepted_real >= 0 ? n_accepted_real : n_accepted, own);
             if (n_accepted_ctrl >= 0) {
-                n_acc = std::min<int>(n_acc, n_accepted_ctrl); // [MBFIX] exact-rule count under mode-biased MTP
+                n_acc = std::min<int>(n_acc, n_accepted_ctrl); // [MBFIX] optional exact-rule cap (LLAMA_SPEC_MB_CTRL=exact)
             }
             // [WEAKCUT] a cut round is judged as the uncut round would have been: a miss inside the cut draft is the
             // same miss at the controller's own depth; a fully accepted cut draft says nothing about the 2 tokens
@@ -7370,6 +7370,12 @@ static bool common_speculative_copy_fuses(common_speculative_type type) {
 static bool common_speculative_hybrid_ngram_ok(common_speculative_type type) {
     return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
            type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+}
+
+bool common_speculative_hybrid_ngram_deep_cold_16(common_speculative_type type) {
+    return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
            type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
            type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
 }
@@ -8629,8 +8635,8 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             }
         }
         if (result->hybrid_ngram_impl != nullptr) {
-            const bool is_dflash = result->hybrid_ngram_impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
-            const auto hcfg = common_spec_hybrid_ngram_params::from_env(params.hybrid_ngram, /*default_on=*/ true, is_dflash);
+            const bool deep_cold_16 = common_speculative_hybrid_ngram_deep_cold_16(result->hybrid_ngram_impl->type);
+            const auto hcfg = common_spec_hybrid_ngram_params::from_env(params.hybrid_ngram, /*default_on=*/ true, deep_cold_16);
             result->hybrid_ngram = hcfg;
             result->hybrid_ngram_state.assign(n_seq, common_spec_hybrid_ngram_state());
             for (auto & hs : result->hybrid_ngram_state) {
