@@ -7,6 +7,7 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -227,8 +228,53 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         return compact_pool && (!value || std::atoi(value) != 0);
     }()),
     pool_q8([&] {
+        // SWA MTP draft rings use I32[4] two-range masks and stay on F16 compact pools;
+        // trunk QSA contexts (n_swa == 0) use Q8_0 + WHT-128 INT8 TC at >= 1M ctx or LLAMA_QSA_POOL_Q8=1.
+        if (!compact_pool || n_swa > 0 || swa_type != LLAMA_SWA_TYPE_NONE ||
+                model.hparams.indexer_head_size % ggml_blck_size(GGML_TYPE_Q8_0) != 0) {
+            return false;
+        }
         const char * value = std::getenv("LLAMA_QSA_POOL_Q8");
-        return compact_pool && model.hparams.indexer_head_size % ggml_blck_size(GGML_TYPE_Q8_0) == 0 && value && std::atoi(value) != 0;
+        if (value && value[0] != '\0') {
+            return std::atoi(value) != 0;
+        }
+        // Optional allocated-context cutover threshold in tokens (total_ctx = kv_size * active streams,
+        // matching pool_storage capacity). Default: auto-engage at >= 1,048,576 total ctx (1M), saving
+        // ~300 MiB VRAM on Qwen4-35B while keeping <=512K bit-identical to F16 unless LLAMA_QSA_POOL_Q8=1.
+        // Set LLAMA_QSA_POOL_Q8=0 to disable unconditionally, or LLAMA_QSA_POOL_Q8_MIN_CTX=<tokens> to tune.
+        const char * min_ctx_env = std::getenv("LLAMA_QSA_POOL_Q8_MIN_CTX");
+        uint64_t thresh = 1048576ull;
+        if (min_ctx_env && min_ctx_env[0] != '\0') {
+            if (min_ctx_env[0] < '0' || min_ctx_env[0] > '9') {
+                return false;
+            }
+            char * end = nullptr;
+            errno = 0;
+            const unsigned long long parsed = std::strtoull(min_ctx_env, &end, 10);
+            if (errno != 0 || end == min_ctx_env || *end != '\0' || parsed == 0ull) {
+                return false;
+            }
+            thresh = (uint64_t) parsed;
+        }
+        const bool unified_idx = unified && !sj_kvarn.enabled();
+        const uint64_t total_ctx = (uint64_t) kv_size * (unified_idx ? 1u : n_seq_max);
+        return total_ctx >= thresh;
+    }()),
+    pool_q8_rot([&] {
+        if (!pool_q8 || model.hparams.indexer_head_size != 128) {
+            return false;
+        }
+        const char * value = std::getenv("LLAMA_QSA_POOL_Q8_ROT");
+        if (value && value[0] != '\0') {
+            return std::atoi(value) != 0;
+        }
+        // Default ON when pool_q8 is active on d=128 and fused pool update is not disabled
+        // (eliminates Q8_0 E21 KLD penalty: -0.00045 vs F16); LLAMA_QSA_POOL_Q8_ROT=0 disables it.
+        const char * pu = std::getenv("LLAMA_QSA_POOL_UPDATE");
+        if (pu && pu[0] != '\0' && std::atoi(pu) == 0) {
+            return false;
+        }
+        return true;
     }()),
     idx_ring_rows([&] {
         const bool unified_idx = unified && !sj_kvarn.enabled();
@@ -319,8 +365,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             if (!no_alloc) {
                 ggml_backend_buffer_clear(buffer.get(), 0);
             }
-            LLAMA_LOG_INFO("%s: layer %u compact indexer pool (%s): %lld rows, %.3f MiB (raw rows retained on %s)\n",
-                    __func__, il, ggml_type_name(pooled_type), (long long) pooled->ne[1],
+            LLAMA_LOG_INFO("%s: layer %u compact indexer pool (%s%s): %lld rows, %.3f MiB (raw rows retained on %s)\n",
+                    __func__, il, ggml_type_name(pooled_type), pool_q8_rot ? "+wht128" : "", (long long) pooled->ne[1],
                     ggml_backend_buffer_get_size(buffer.get())/1048576.0, host_raw ? "host" : "original backend");
             pool_storage[il] = pooled;
             pool_buffers.emplace_back(std::move(ctx), std::move(buffer));
@@ -3308,7 +3354,7 @@ void llama_memory_hybrid_idx::state_write_qsa_compact(
     const bool     unified     = n_stream_kv == 1;
     const uint32_t kpool       = get_kpool();
     const uint32_t idx_dim     = (uint32_t) hparams_idx.indexer_head_size;
-    const uint32_t pool_type   = (uint32_t) (pool_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16);
+    const uint32_t pool_type   = (uint32_t) (pool_q8 ? (pool_q8_rot ? ((uint32_t) GGML_TYPE_Q8_0 | 0x10000u) : (uint32_t) GGML_TYPE_Q8_0) : (uint32_t) GGML_TYPE_F16);
     const auto &   layer_ids   = mem_idx->get_layer_ids();
     const uint32_t n_layers    = (uint32_t) layer_ids.size();
 
@@ -3521,7 +3567,7 @@ void llama_memory_hybrid_idx::state_read_qsa_compact(
     io.read(&n_unique_slots,   sizeof(uint32_t));
     io.read(&n_seqs_saved,     sizeof(uint32_t));
 
-    const uint32_t expect_pool_type = (uint32_t) (pool_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16);
+    const uint32_t expect_pool_type = (uint32_t) (pool_q8 ? (pool_q8_rot ? ((uint32_t) GGML_TYPE_Q8_0 | 0x10000u) : (uint32_t) GGML_TYPE_Q8_0) : (uint32_t) GGML_TYPE_F16);
     const auto &   layer_ids        = mem_idx->get_layer_ids();
     if (magic != LLAMA_QSA_COMPACT_MAGIC || version != LLAMA_QSA_COMPACT_VERSION) {
         throw std::runtime_error("QSA compact state: invalid section magic or version");

@@ -14949,6 +14949,23 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
 
 // ggml_compute_forward_lightning_indexer
 
+static void ggml_qsa_wht128_f32(float * x) {
+    for (int len = 1; len < 128; len <<= 1) {
+        for (int i = 0; i < 128; i += 2 * len) {
+            for (int j = 0; j < len; ++j) {
+                const float a = x[i + j];
+                const float b = x[i + j + len];
+                x[i + j]       = a + b;
+                x[i + j + len] = a - b;
+            }
+        }
+    }
+    constexpr float inv_sqrt128 = 0.08838834764831844f;
+    for (int i = 0; i < 128; ++i) {
+        x[i] *= inv_sqrt128;
+    }
+}
+
 void ggml_compute_forward_lightning_indexer(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -15005,12 +15022,23 @@ void ggml_compute_forward_lightning_indexer(
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
+    const bool wht_rot  = (dst->op_params[0] & 1) != 0 && n_embd == 128;
+    std::vector<float> q_rot_buf(wht_rot ? (size_t) n_head * 128 : 0);
+
     for (int s = 0; s < n_stream; ++s) {
         for (int t = 0; t < n_tokens; ++t) {
             const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
             const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
             const int32_t     *   m_rng = (const int32_t *) m_row;
             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
+            if (wht_rot) {
+                for (int h = 0; h < n_head; ++h) {
+                    const float * q_src = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
+                    float * q_dst = q_rot_buf.data() + (size_t) h * 128;
+                    memcpy(q_dst, q_src, 128 * sizeof(float));
+                    ggml_qsa_wht128_f32(q_dst);
+                }
+            }
             for (int ik = ir0; ik < ir1; ++ik) {
                 char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
                 if (k_to_float) {
@@ -15022,7 +15050,9 @@ void ggml_compute_forward_lightning_indexer(
                 for (int h = 0; h < n_head; ++h) {
                     // dot product of q and k for head h
                     float qk = 0.0f;
-                    const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
+                    const float * q_row = wht_rot
+                        ? (q_rot_buf.data() + (size_t) h * 128)
+                        : (const float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
                     ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
                     // ReLU and weights (prescaled)
                     score += MAX(qk, 0.0f) * w_row[h];
@@ -15485,7 +15515,8 @@ void ggml_compute_forward_qsa_pool_update(
     memcpy(&eps_norm,    p +  0, sizeof(float));
     const int n_dims     = p[1];
     const int mode       = p[2];
-    const bool truncate  = p[3] == 0;
+    const bool truncate  = (p[3] & 1) == 0;
+    const bool wht_rot   = (p[3] & 2) != 0;
     const int n_ctx_orig = p[4];
     memcpy(&freq_base,   p +  5, sizeof(float));
     memcpy(&freq_scale,  p +  6, sizeof(float));
@@ -15575,6 +15606,10 @@ void ggml_compute_forward_qsa_pool_update(
             } else {
                 rotate_pairs<float>(n_dims, n_dims / 2, cache, x + n_offs, x + n_offs, 2);
             }
+        }
+
+        if (wht_rot && pooled->type == GGML_TYPE_Q8_0 && idx_dim == 128) {
+            ggml_qsa_wht128_f32(x);
         }
 
         pool_from_f32(x, (char *) pooled->data + (size_t) dst_row * pooled->nb[1], idx_dim);

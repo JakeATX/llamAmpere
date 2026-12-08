@@ -94,6 +94,7 @@ public:
     bool has_compact_pool() const { return compact_pool; }
     bool has_host_raw() const { return host_raw; }
     bool has_pool_q8() const { return pool_q8; }
+    bool has_pool_q8_rot() const { return pool_q8_rot; }
     bool has_idx_ring() const { return idx_ring_rows > 0; }
     uint32_t get_idx_ring_rows() const { return idx_ring_rows; }
     uint32_t get_compact_capacity() const { return compact_capacity; }
@@ -165,6 +166,7 @@ private:
     bool compact_pool = false;
     bool host_raw = false;
     bool pool_q8 = false;
+    bool pool_q8_rot = false;
     uint32_t idx_ring_rows = 0;
     uint32_t compact_capacity = 0;
     std::vector<ggml_tensor *> pool_storage;
@@ -287,6 +289,7 @@ public:
     bool has_compact_pool() const { return mem && mem->has_compact_pool(); }
     bool has_host_raw() const { return mem && mem->has_host_raw(); }
     bool has_pool_q8() const { return mem && mem->has_pool_q8(); }
+    bool has_pool_q8_rot() const { return mem && mem->has_pool_q8_rot(); }
     bool has_dev_kpool() const { return mem && mem->has_dev_kpool(); }
     ggml_backend_dev_t get_dev_kpool_dev() const { return mem ? mem->get_dev_kpool_dev() : nullptr; }
     uint32_t get_dev_kpool_cap() const { return mem ? mem->get_dev_kpool_cap() : 0; }
