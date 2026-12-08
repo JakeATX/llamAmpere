@@ -8180,6 +8180,10 @@ private:
             const int32_t dft_sealed = llama_sj_kvarn_seq_sealed_end(ctx_dft, slot.id);
             if (dft_sealed >= 0 && n_tokens_new >= (int64_t) dft_sealed) {
                 cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_SJ_EXACT);
+                // the draft cache holds no image rows, so after an image its sealed end can lie past its cells; keep the suffix only if the restore will take it as exact
+                if (llama_sj_kvarn_ckpt_sealed_end(cur.data_dft.data(), cur.data_dft.size(), nullptr) < 0) {
+                    cur.data_dft.clear();
+                }
             }
         }
         // stash the draft's speculative state with the checkpoint
