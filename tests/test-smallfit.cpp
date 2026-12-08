@@ -88,10 +88,14 @@ int main() {
     set_env("LLAMA_KVGPU_AUTO_SIZE", nullptr);
     CHECK(common_kvgpu_auto_size_margin_bytes(300*MiB, 1) == 896*MiB);
     CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 1) == 1024*MiB);
+    CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 1, 2048000) == 1024*MiB); // -np 1 unaffected
     CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 2) == 1024*MiB);
     CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 4) == 1024*MiB);
+    CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 4, 819200) == 1024*MiB + 375*MiB);            // 4x200K shared-kpool indexer delta
+    CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 4, 2048000) == 1024*MiB + size_t(384000)*2560); // 4x500K (+937.5 MiB prevents OOM)
     set_env("LLAMA_KVGPU_AUTO_MARGIN_MIB", "1536");
     CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 4) == 1536*MiB);
+    CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 4, 2048000) == 1536*MiB);
     set_env("LLAMA_KVGPU_AUTO_MARGIN_MIB", nullptr);
 
     // Default drafter KV budget ladders (24 GB+: 250K/300K/350K/400K; small cards <16 GB: 64K/96K/128K/160K)

@@ -1532,15 +1532,24 @@ bool common_kvgpu_auto_size_enabled() {
     return !(v == "0" || v == "off" || v == "false" || v == "no");
 }
 
-size_t common_kvgpu_auto_size_margin_bytes(size_t fit_target_bytes, uint32_t n_seq_max) {
+size_t common_kvgpu_auto_size_margin_bytes(size_t fit_target_bytes, uint32_t n_seq_max, uint32_t n_ctx) {
     // Honor GPU total - 1,024 MiB (+/- 100 MiB) without double-counting per-slot cushions:
     // - single-user (-np 1): keep 896 MiB floor when headless fit_target_bytes is smaller (300/500 MiB)
-    // - multi-user (-np > 1): keep 1,024 MiB floor matching common_fit_vram_targets (no +256 MiB/slot bloat)
-    size_t margin_mib = n_seq_max > 1 ? 1024 : 896;
+    // - multi-user (-np > 1): keep 1,024 MiB floor matching common_fit_vram_targets, plus the extra
+    //   shared-kpool QSA indexer compute growth beyond single-seq fit (ub_fit=512 score [n_pool, 512] F32
+    //   + gathered keys [128, n_pool] F32 = 2,560 B per extra pool across the other n_seq_max - 1 slots).
     if (const char * e = std::getenv("LLAMA_KVGPU_AUTO_MARGIN_MIB"); e != nullptr && e[0] != '\0') {
-        margin_mib = (size_t) std::max<long>(0, std::strtol(e, nullptr, 10));
+        const size_t margin_mib = (size_t) std::max<long>(0, std::strtol(e, nullptr, 10));
+        return std::max<size_t>(fit_target_bytes, margin_mib << 20);
     }
-    return std::max<size_t>(fit_target_bytes, margin_mib << 20);
+    const size_t base_mib = n_seq_max > 1 ? 1024 : 896;
+    size_t extra_bytes = 0;
+    if (n_seq_max > 1 && n_ctx > 0) {
+        const uint64_t extra_pools = (uint64_t(n_ctx) * uint64_t(n_seq_max - 1)) / (4ULL * uint64_t(n_seq_max));
+        extra_bytes = (size_t) (extra_pools * 2560ULL);
+    }
+    const size_t base_bytes = std::max<size_t>(fit_target_bytes, base_mib << 20);
+    return extra_bytes <= SIZE_MAX - base_bytes ? base_bytes + extra_bytes : SIZE_MAX;
 }
 
 int common_default_draft_window_cap(int n_parallel, bool small_card) {
@@ -1616,14 +1625,15 @@ common_kvgpu_joint_policy common_kvgpu_compute_joint_policy(
         size_t   host_expert_bytes,
         bool     moe_cache_enabled,
         size_t   moe_cache_explicit_bytes,
-        bool     moe_arena_active) {
+        bool     moe_arena_active,
+        uint32_t n_ctx) {
     constexpr size_t MiB                = size_t(1) << 20;
     // Match llama-context.cpp auto MoE cache cap (host_expert_bytes + 64 MiB) plus 128 MiB pool/table slack.
     constexpr size_t k_expert_cap_pad   = 64 * MiB;
     constexpr size_t k_expert_table_pad = 128 * MiB;
 
     common_kvgpu_joint_policy policy;
-    policy.base_margin_bytes = common_kvgpu_auto_size_margin_bytes(fit_target_bytes, n_seq_max);
+    policy.base_margin_bytes = common_kvgpu_auto_size_margin_bytes(fit_target_bytes, n_seq_max, n_ctx);
 
     if (moe_arena_active && host_expert_bytes == 0) {
         // Host arena active without a measured host-expert footprint: stay conservative so expert cache is never starved.
@@ -2626,7 +2636,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             const size_t max_target = fit_targets.empty() ? 0 : *std::max_element(fit_targets.begin(), fit_targets.end());
             const common_kvgpu_joint_policy joint_policy = common_kvgpu_compute_joint_policy(
                     max_target, cparams.n_seq_max, spill_host_expert_bytes, moe_cache_enabled,
-                    moe_cache_explicit_bytes, moe_arena_active);
+                    moe_cache_explicit_bytes, moe_arena_active, spill.n_ctx);
             const char * arch_label = kvgpu_info.arch.empty() ? "QSA" : kvgpu_info.arch.c_str();
             const bool protect_expert_cache = !joint_policy.allow_full_gpu_kv ||
                     (joint_policy.expert_cache_reserve_bytes > 0 && spill_free_min < joint_policy.total_min_free_bytes);
