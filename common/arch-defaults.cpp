@@ -778,17 +778,18 @@ void common_arch_defaults_report(const common_params & params, const llama_model
             for (auto t : params.speculative.types) {
                 mtp = mtp || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
             }
-            auto dname = [&](ggml_type t, ggml_type trunk) -> std::string {
+            auto dname = [&](ggml_type t, ggml_type trunk, int sj_bits) -> std::string {
                 if (t != GGML_TYPE_COUNT) return ggml_type_name(t);
+                if (sj_bits > 0) return "resolver";
                 return params.speculative.has_dft() && !mtp ? ggml_type_name(trunk) : "resolver";
             };
-            const std::string dk = dname(d.cache_type_k, params.cache_type_k) + "/" + dname(d.cache_type_v, params.cache_type_v);
+            const std::string dk = dname(d.cache_type_k, params.cache_type_k, params.sj_kvarn_bits_k) + "/" + dname(d.cache_type_v, params.cache_type_v, params.sj_kvarn_bits_v);
             std::string best_dk;
             if (srow && !best_type.empty() && !srow->value("type_k", "").empty()) {
                 best_dk = srow->value("type_k", "") + "/" + srow->value("type_v", "");
             }
             if (best_dk.empty()) {
-                add("ON", "draft KV", dk, "resolver: DSJ / tq5_0+turbo4 for MTP, else trunk type");
+                add("ON", "draft KV", dk, "resolver: quantized draft KV over SJ-KVaRN trunk or MTP, else trunk type");
             } else {
                 const bool same = dk == best_dk;
                 add(same ? "ON" : "OVERRIDE", "draft KV", dk, same ? "explicit table value" : "best " + best_dk);

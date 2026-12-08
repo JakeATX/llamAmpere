@@ -2559,6 +2559,9 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             bool need_arena_off = false;
             bool checked_old_window = false;
             for (size_t i = 0; i <= ladder.size(); i++) {
+                if (fit_status == COMMON_PARAMS_FIT_STATUS_ERROR) {
+                    break;
+                }
                 const int32_t w = params.speculative.draft.attn_window;
                 if (!checked_old_window && i < ladder.size() && fits() &&
                         (moe_placement.n_cpu_moe > 0 || params.moe_cache.fit_selected ||

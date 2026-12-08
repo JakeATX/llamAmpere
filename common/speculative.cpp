@@ -7492,10 +7492,19 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
     }
 
     const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
+    if (arch == "gemma4-assistant") {
+        SPC_INF("auto-detected speculative type '%s' from the draft model metadata (%s)\n",
+                common_speculative_type_to_str(COMMON_SPECULATIVE_TYPE_DRAFT_MTP).c_str(), arch.c_str());
+        return { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    }
     if (arch != "dflash") {
-        const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str()));
+        const int64_t bc_id = gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str());
+        if (bc_id < 0) {
+            return {};
+        }
+        const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), bc_id);
 
-        if (gguf_find_tensor(gguf_ctx.get(), ("blk." + std::to_string(block_count - 1) + ".nextn.eh_proj.weight").c_str()) >= 0) {
+        if (block_count > 0 && gguf_find_tensor(gguf_ctx.get(), ("blk." + std::to_string(block_count - 1) + ".nextn.eh_proj.weight").c_str()) >= 0) {
             return { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
         }
 
