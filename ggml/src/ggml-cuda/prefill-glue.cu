@@ -941,17 +941,22 @@ static bool pf_reserve_for(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 }
 } // namespace
 
-bool ggml_cuda_prefill_ai4_swiglu_epi_reserve(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
-        const ggml_tensor * glu, int8_t * & q, float * & s) {
+bool ggml_cuda_prefill_ai4_swiglu_epi_reserve_ex(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
+        const ggml_tensor * glu, int xsh, int8_t * & q, float * & s) {
     if (!ggml_cuda_prefill_fuse_glu_actq_on() || !pf_producer_ok(ctx) || !cgraph || !glu || !glu->data ||
             glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) || glu->ne[3] != 1 ||
-            ((uintptr_t) glu->data & 15) != 0 || !pf_cuda_buf(glu, ctx.device)) {
+            ((uintptr_t) glu->data & 15) != 0 || !pf_cuda_buf(glu, ctx.device) || (xsh != 0 && xsh != 1)) {
         return false;
     }
     const int64_t K    = glu->ne[0];
     const int64_t rows = glu->ne[1] * glu->ne[2];
-    // act128 epilogue produces xsh=0, variant=0 (PLAIN); requires K % 128 == 0 and K % 256 != 0.
-    if (K < 128 || K > INT32_MAX || (K % 128) != 0 || (K % 256) == 0 || rows <= 0 || rows > INT32_MAX) {
+    if (rows <= 0 || rows > INT32_MAX || K < 128 || K > INT32_MAX) {
+        return false;
+    }
+    if (xsh == 0 && ((K % 128) != 0 || (K % 256) == 0)) {
+        return false;
+    }
+    if (xsh == 1 && (K % 256) != 0) {
         return false;
     }
     pf_consumer_route tgt;
@@ -959,7 +964,7 @@ bool ggml_cuda_prefill_ai4_swiglu_epi_reserve(ggml_backend_cuda_context & ctx, c
     if (!pf_pick_target(ctx, cgraph, prod_idx, glu, tgt, uses, /*allow_wide_id=*/true)) {
         return false;
     }
-    if (tgt.kind != ggml_backend_cuda_context::PREFILL_ACT_AI4 || tgt.param != 0 || uses <= 0) {
+    if (tgt.kind != ggml_backend_cuda_context::PREFILL_ACT_AI4 || tgt.param != xsh || uses <= 0) {
         return false;
     }
     pf_buffers b;
@@ -969,6 +974,11 @@ bool ggml_cuda_prefill_ai4_swiglu_epi_reserve(ggml_backend_cuda_context & ctx, c
     q = b.q;
     s = b.s;
     return true;
+}
+
+bool ggml_cuda_prefill_ai4_swiglu_epi_reserve(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
+        const ggml_tensor * glu, int8_t * & q, float * & s) {
+    return ggml_cuda_prefill_ai4_swiglu_epi_reserve_ex(ctx, cgraph, prod_idx, glu, /*xsh=*/0, q, s);
 }
 
 // =================================================================================================

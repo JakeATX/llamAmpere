@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "lightning-indexer.cuh"
 #include "q4p-mu.cuh"
+#include "qsa-prefill-tc.cuh"
 #include "fattn-common.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
@@ -2248,10 +2249,16 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return end != value && *end == '\0' && parsed > 0
                 ? int(std::min(parsed, long(std::numeric_limits<int>::max()))) : 0;
         }();
+        static const bool split16_explicit = getenv("GGML_CUDA_LID_SPLIT16") != nullptr;
         static const int split16_mode = [] {
             const char * value = getenv("GGML_CUDA_LID_SPLIT16");
             return value != nullptr ? atoi(value) : 1;
         }();
+        // Prefer Wave 2B 64x64 cp.async TC prefill indexer unless user explicitly forced LID_SPLIT16 or LID_EXACT;
+        // falls back to Wave 1 split16 (default ON) for shapes/batches where qsa-prefill-tc declines.
+        if (!(split16_explicit && split16_mode > 0) && exact_mode == 0 && ggml_cuda_qsa_prefill_tc_indexer_try(ctx, dst)) {
+            return;
+        }
         if (split16_mode > 0 && n_embd == 128 && n_head == 4 && k->type == GGML_TYPE_F32 && GGML_CUDA_CC_IS_NVIDIA(cc) && ampere_mma_available(cc)) {
             const dim3 grid_x((n_kv + LIX_KEYS - 1) / LIX_KEYS, (n_batch + LIX_TOKENS - 1) / LIX_TOKENS, n_stream);
             lightning_indexer_kernel_split16<<<grid_x, 256, 0, ctx.stream()>>>(

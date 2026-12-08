@@ -40,6 +40,9 @@ bool ggml_cuda_prefill_try_mix_norm_actq(ggml_backend_cuda_context & ctx, ggml_c
 // Fused gate_up MUL_MAT_ID -> SwiGLU -> act128 epilogue: reserves an act128 PLAIN (xsh=0, variant=0) entry for glu.
 bool ggml_cuda_prefill_ai4_swiglu_epi_reserve(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
         const ggml_tensor * glu, int8_t * & q, float * & s);
+// Extended reserve supporting both xsh=0 (K % 128 == 0, K % 256 != 0) and xsh=1 (H256, K % 256 == 0).
+bool ggml_cuda_prefill_ai4_swiglu_epi_reserve_ex(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
+        const ggml_tensor * glu, int xsh, int8_t * & q, float * & s);
 
 // Direct kernel launchers (also used by bench-prefill-glue). All write the f32 output and the quantized activation.
 GGML_BACKEND_API void ggml_cuda_prefill_launch_glu_ai4(
