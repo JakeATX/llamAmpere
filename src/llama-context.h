@@ -908,6 +908,7 @@ private:
     std::unique_ptr<llama_ink_headloan> ink_headloan; // [HEADLOAN] (#247) LLAMA_INK_HEAD_LOAN=1
     struct ckpt_async_slot { ggml_backend_buffer_t buf = nullptr; ggml_backend_event_t ev = nullptr; uint8_t * dst = nullptr; size_t size = 0; bool pending = false; };
     std::array<ckpt_async_slot, 2> ckpt_async; // [CKPTASYNC] two in flight (the prompt-end pair)
+    mutable llama_pinned_upload_ring pf_upload; // [PF-WAVE1] 4-slot pinned async H2D ring for packed prefill inputs
     // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1: the fold graph runs on its own backend instance (own lowest-priority
     // stream, own allocator) on the GPU of the recurrent rows; ctx holds the graph's tensors until the fold is waited
     struct gdn_fold_slot {

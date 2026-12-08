@@ -1272,6 +1272,90 @@ struct llm_mtp_ingraph_params {
     bool crop_to_carry_only = false;                   // MODE_SKIP: crop last layer to carry row (or single last output)
 };
 
+// [PF-WAVE1] Persistent 4-slot pinned host upload ring for stream-ordered async H2D of packed prefill inputs
+// (tok_embd + ple_emb). Avoids per-chunk cudaMallocHost/cudaHostRegister and removes sync_before_set_inputs stalls.
+struct llama_pinned_upload_ring {
+    struct slot_t {
+        ggml_backend_buffer_t buf     = nullptr;
+        ggml_backend_event_t  ev      = nullptr;
+        ggml_backend_dev_t    dev     = nullptr;
+        size_t                cap     = 0;
+        bool                  pending = false;
+    };
+    static constexpr int    N_SLOTS        = 4;
+    static constexpr size_t MAX_SLOT_BYTES = 32ULL << 20;
+
+    std::array<slot_t, N_SLOTS> slots{};
+    int next_slot = 0;
+
+    void free_all(ggml_backend_sched_t sched) {
+        bool any_pending = false;
+        for (const auto & s : slots) {
+            any_pending = any_pending || s.pending;
+        }
+        if (any_pending && sched != nullptr) {
+            ggml_backend_sched_synchronize(sched);
+        }
+        for (auto & s : slots) {
+            if (s.buf) { ggml_backend_buffer_free(s.buf); s.buf = nullptr; }
+            if (s.ev)  { ggml_backend_event_free(s.ev);   s.ev  = nullptr; }
+            s.dev = nullptr;
+            s.cap = 0;
+            s.pending = false;
+        }
+        next_slot = 0;
+    }
+
+    int acquire(ggml_backend_t backend, size_t total_bytes, uint8_t * & out_ptr) {
+        out_ptr = nullptr;
+        if (!backend || total_bytes == 0 || total_bytes > MAX_SLOT_BYTES) {
+            return -1;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (!dev || !host_buft) {
+            return -1;
+        }
+        const int idx = next_slot;
+        auto & s = slots[idx];
+        if (s.pending) {
+            ggml_backend_event_synchronize(s.ev);
+            s.pending = false;
+        }
+        if (!s.buf || s.dev != dev || s.cap < total_bytes) {
+            if (s.buf) { ggml_backend_buffer_free(s.buf); s.buf = nullptr; s.cap = 0; }
+            if (s.ev && s.dev != dev) { ggml_backend_event_free(s.ev); s.ev = nullptr; }
+            const size_t alloc_sz = (total_bytes + 4095) & ~size_t(4095);
+            s.buf = ggml_backend_buft_alloc_buffer(host_buft, alloc_sz);
+            if (!s.buf) {
+                return -1;
+            }
+            if (!s.ev) {
+                s.ev = ggml_backend_event_new(dev);
+                if (!s.ev) {
+                    ggml_backend_buffer_free(s.buf);
+                    s.buf = nullptr;
+                    return -1;
+                }
+            }
+            s.dev = dev;
+            s.cap = alloc_sz;
+        }
+        next_slot = (next_slot + 1) % N_SLOTS;
+        out_ptr = (uint8_t *) ggml_backend_buffer_get_base(s.buf);
+        return idx;
+    }
+
+    void commit_async2(int idx, ggml_backend_t backend, ggml_tensor * t1, size_t n1, ggml_tensor * t2, size_t off2, size_t n2) {
+        auto & s = slots[idx];
+        const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(s.buf);
+        ggml_backend_tensor_set_async(backend, t1, base, 0, n1);
+        ggml_backend_tensor_set_async(backend, t2, base + off2, 0, n2);
+        ggml_backend_event_record(s.ev, backend);
+        s.pending = true;
+    }
+};
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -1350,6 +1434,8 @@ struct llm_graph_params {
 
     // [PLEPF] the context's PLE page prefetch (null when off); set after construction
     llama_ple_prefetch * ple_pf = nullptr;
+    // [PF-WAVE1] persistent pinned async upload ring for packed prefill inputs (null when off)
+    llama_pinned_upload_ring * pf_upload = nullptr;
     const llama_ink_stream * moe_stream = nullptr; // fork (INKSTREAM): armed prompt expert streamer, or nullptr
     const llama_peer_experts * moe_peer = nullptr; // [PEERX] second-card expert tier (GGML_PEER_EXPERTS), or nullptr
     // [TSPLITBS] tensor split: the backend sampler chains run on this single-card backend (logits rows gathered
@@ -1741,6 +1827,7 @@ struct llm_graph_context {
     const int32_t       b1_il1;   // see llm_graph_params (-1 = n_layer)
     ggml_tensor * const b1_carry; // see llm_graph_params
     llama_ple_prefetch * const ple_pf; // see llm_graph_params
+    llama_pinned_upload_ring * const pf_upload; // see llm_graph_params
     const bool mtp_tok_row; // see llm_graph_params
     llm_gdn_state_dst_stats * const gdn_state_dst; // see llm_graph_params
     const std::unordered_map<const ggml_tensor *, ggml_tensor *> * const weight_remap; // see llm_graph_params

@@ -79,15 +79,37 @@ int ggml_cuda_q4p_qknr_mode() {
     return mode;
 }
 
+static bool q4p_qknr_prefill_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_Q4P_QKNR_PREFILL");
+        if (e == nullptr || e[0] == '\0') {
+            return true; // Wave 3 prefill glue: default ON; GGML_CUDA_Q4P_QKNR_PREFILL=0 disables
+        }
+        return atoi(e) != 0;
+    }();
+    return on;
+}
+
 static int q4_qknr_qwht_mode() {
     static const int m = [] {
         const char * e = getenv("GGML_CUDA_Q4_QKNR_QWHT");
-        if (e == nullptr || e[0] == '\0' || strcmp(e, "0") == 0 || strcmp(e, "off") == 0) {
+        if (e == nullptr || e[0] == '\0') {
+            return -1; // auto: OFF for decode T <= 8, ON for prefill T > 8 when GGML_CUDA_Q4P_QKNR_PREFILL=1
+        }
+        if (strcmp(e, "0") == 0 || strcmp(e, "off") == 0) {
             return 0;
         }
         return strcmp(e, "2") == 0 ? 2 : 1;
     }();
     return m;
+}
+
+static bool q4_qknr_qwht_on_for_tok(const int64_t n_tok) {
+    const int m = q4_qknr_qwht_mode();
+    if (m >= 0) {
+        return m > 0;
+    }
+    return n_tok > Q4P_QKNR_MAX_T && q4p_qknr_prefill_enabled();
 }
 
 int64_t ggml_cuda_q4p_qknr_count() {
@@ -1256,10 +1278,12 @@ static bool q4p_qknr_match_at(
         const ggml_cgraph *    cgraph,
         const int              i,
         q4p_qknr_match &       m,
-        const bool             any_width,
+        const bool             allow_prefill,
+        const bool             at_eval_time,
         const ggml_cgraph *    full_g,
         q4p_qknr_tensor_pred_t is_view_or_noop,
         q4p_qknr_tensor_pred_t is_kv_stream) {
+    const bool any_width = allow_prefill;
     m = q4p_qknr_match{};
     if (full_g == nullptr) {
         full_g = cgraph;
@@ -1338,8 +1362,13 @@ static bool q4p_qknr_match_at(
                 // Standalone RMS_NORM + MUL + ROPE (e.g. indexer_q, standalone Qcur or Kcur)
                 m.desc.q   = nr0;
                 m.last_idx = last0;
-                // [Q4_QKNR_QWHT] Opt-in: fuse trailing TURBO_WHT(plain256) on standalone Q (q_sj_kvarn_rot).
-                if (q4_qknr_qwht_mode() > 0 && nr0.rope->ne[0] == 256 && ggml_is_contiguous(nr0.rope) &&
+                // [Q4_QKNR_QWHT] Fuse trailing TURBO_WHT(plain256) on standalone Q (q_sj_kvarn_rot).
+                // At alloc-deps time (!at_eval_time), match width-independently when prefill QKNR is on so reserved
+                // prefill and decode graphs have identical alloc-dep node topology.
+                const bool want_qwht = at_eval_time
+                    ? q4_qknr_qwht_on_for_tok(nr0.rope->ne[2])
+                    : (q4_qknr_qwht_mode() > 0 || (q4_qknr_qwht_mode() < 0 && q4p_qknr_prefill_enabled()));
+                if (want_qwht && nr0.rope->ne[0] == 256 && ggml_is_contiguous(nr0.rope) &&
                         (nr0.rope->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
                         ggml_node_get_use_count(full_g, last0) == 1) {
                     const int j_wht = q4p_qknr_next_real(cgraph, last0 + 1, is_view_or_noop);
@@ -1356,7 +1385,7 @@ static bool q4p_qknr_match_at(
                                 views_ok = false;
                             }
                         }
-                        const bool ptr_ok = any_width || (((uintptr_t) wht->data & 15u) == 0u);
+                        const bool ptr_ok = !at_eval_time || (((uintptr_t) wht->data & 15u) == 0u);
                         if (views_ok && ptr_ok && (wht->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
                                 wht->src[1] == nullptr && grp == 256 &&
                                 wht->type == GGML_TYPE_F32 && ggml_is_contiguous(wht) &&
@@ -1393,7 +1422,7 @@ static bool q4p_qknr_match_at(
     }
 
     // Verify no output aliases any input or another output (when pointers are allocated at eval time)
-    if (!any_width) {
+    if (at_eval_time) {
         const ggml_tensor * outs[4] = {
             m.desc.q.rms != nullptr ? (m.desc.q.wht != nullptr ? m.desc.q.wht : m.desc.q.rope) : nullptr,
             (m.desc.k.rms != nullptr && m.desc.k.write_dst) ? m.desc.k.rope : nullptr,
@@ -1450,7 +1479,7 @@ int ggml_cuda_try_fuse_q4p_qknr(
         return -1;
     }
     q4p_qknr_match m;
-    if (!q4p_qknr_match_at(cgraph, i, m, /*any_width =*/ false, full_g, is_view_or_noop, is_kv_stream)) {
+    if (!q4p_qknr_match_at(cgraph, i, m, q4p_qknr_prefill_enabled(), /*at_eval_time =*/ true, full_g, is_view_or_noop, is_kv_stream)) {
         return -1;
     }
 
@@ -1603,7 +1632,7 @@ void ggml_cuda_q4p_qknr_add_alloc_deps(
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_op op0 = cgraph->nodes[i]->op;
         if ((op0 != GGML_OP_RMS_NORM && op0 != GGML_OP_SET_ROWS) ||
-                !q4p_qknr_match_at(cgraph, i, m, /*any_width =*/ true, cgraph, is_view_or_noop, is_kv_stream)) {
+                !q4p_qknr_match_at(cgraph, i, m, /*allow_prefill =*/ true, /*at_eval_time =*/ false, cgraph, is_view_or_noop, is_kv_stream)) {
             continue;
         }
         ggml_tensor * until = cgraph->nodes[m.last_idx];
