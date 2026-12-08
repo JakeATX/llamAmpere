@@ -26,6 +26,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -140,7 +141,8 @@ static __device__ __forceinline__ float4 ld_cg_f4(const float * p) {
     float4 v;
     asm volatile("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
                  : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
-                 : "l"(p));
+                 : "l"(p)
+                 : "memory");
     return v;
 }
 
@@ -179,16 +181,28 @@ struct ctx_state {
     int                 q8_rows       = 0;
     int                 q8_K          = 0;
     bool                q8_valid      = false;
+
+    // Retired device pointers freed only on context reset/teardown (CUDA graph replay safe).
+    std::vector<void *> retired;
 };
 
 static std::mutex g_state_mu;
 static std::unordered_map<const ggml_backend_cuda_context *, ctx_state> g_states;
 
 static void free_state_bufs(ctx_state & st) {
+    if (st.device >= 0) {
+        ggml_cuda_set_device(st.device);
+    }
     if (st.d_route)  { cudaFree(st.d_route);  st.d_route  = nullptr; st.route_cap  = 0; }
     if (st.d_arrive) { cudaFree(st.d_arrive); st.d_arrive = nullptr; st.arrive_cap = 0; }
     if (st.d_q8_xq)  { cudaFree(st.d_q8_xq);  st.d_q8_xq  = nullptr; st.q8_xq_cap  = 0; }
     if (st.d_q8_xds) { cudaFree(st.d_q8_xds); st.d_q8_xds = nullptr; st.q8_xds_cap = 0; }
+    for (void * p : st.retired) {
+        if (p != nullptr) {
+            cudaFree(p);
+        }
+    }
+    st.retired.clear();
     st.route_valid = false;
     st.q8_valid    = false;
 }
@@ -203,26 +217,35 @@ static ctx_state & get_state_locked(const ggml_backend_cuda_context & ctx) {
 }
 
 template <typename T>
-static bool ensure_buf(T * & ptr, size_t & cap, size_t need, bool zero_init, cudaStream_t stream) {
+static bool ensure_buf(
+        int device, std::vector<void *> & retired,
+        T * & ptr, size_t & cap, size_t need, bool zero_init, cudaStream_t stream) {
     if (need <= cap && ptr != nullptr) {
         return true;
     }
-    if (ptr != nullptr) {
-        cudaFree(ptr);
-        ptr = nullptr;
-        cap = 0;
-    }
-    if (cudaMalloc((void **) &ptr, need * sizeof(T)) != cudaSuccess) {
-        ptr = nullptr;
-        cap = 0;
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
         return false;
     }
-    cap = need;
+    ggml_cuda_set_device(device);
+    T * new_ptr = nullptr;
+    if (cudaMalloc((void **) &new_ptr, need * sizeof(T)) != cudaSuccess || new_ptr == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
     if (zero_init) {
-        if (cudaMemsetAsync(ptr, 0, need * sizeof(T), stream) != cudaSuccess) {
+        if (cudaMemsetAsync(new_ptr, 0, need * sizeof(T), stream) != cudaSuccess) {
+            cudaFree(new_ptr);
+            (void) cudaGetLastError();
             return false;
         }
     }
+    if (ptr != nullptr) {
+        retired.push_back((void *) ptr);
+    }
+    ptr = new_ptr;
+    cap = need;
     return true;
 }
 
@@ -517,7 +540,7 @@ static bool build_or_reuse_route(
     }
 
     const int64_t need = var_routing_ints(n_expert, n_pairs, mt128, mt64, mt32);
-    if (!ensure_buf(st.d_route, st.route_cap, (size_t) need, false, ctx.stream())) {
+    if (!ensure_buf(ctx.device, st.retired, st.d_route, st.route_cap, (size_t) need, false, ctx.stream())) {
         st.route_valid = false;
         return false;
     }
@@ -1585,12 +1608,12 @@ static void launch_ai4_gu_bucket(
     constexpr int epi_smem = (BN < 64 ? BN : 64) * 132 * (int) sizeof(float);
     constexpr int stg_smem = STAGES * ai4_gu_stage_bytes<BN, LAY>();
     constexpr int smem     = stg_smem > epi_smem ? stg_smem : epi_smem;
-    static bool attr_set[64] = {};
-    if (!attr_set[dev & 63]) {
-        CUDA_CHECK_AI4K(cudaFuncSetAttribute(
+    static std::atomic<bool> attr_set[64]{};
+    if (!attr_set[dev & 63].load(std::memory_order_acquire)) {
+        CUDA_CHECK(cudaFuncSetAttribute(
             k_ai4_var_gate_up_swiglu<BN, STAGES, LAY, XSH_IN, BUCKET, FUSE_H256>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-        attr_set[dev & 63] = true;
+        attr_set[dev & 63].store(true, std::memory_order_release);
     }
     const dim3 grid((unsigned) (F / 128), (unsigned) max_tiles, 1);
     k_ai4_var_gate_up_swiglu<BN, STAGES, LAY, XSH_IN, BUCKET, FUSE_H256><<<grid, 256, smem, stream>>>(
@@ -1602,12 +1625,12 @@ static void launch_ai4_dn_bucket(
         const uint8_t * w, const int8_t * xq, const float * xs, float * y,
         int M, int K, const var_idmap & idm, int max_tiles, int dev, cudaStream_t stream) {
     constexpr int smem = STAGES * ai4_dn_stage_bytes<BN, LAY>();
-    static bool attr_set[64] = {};
-    if (!attr_set[dev & 63]) {
-        CUDA_CHECK_AI4K(cudaFuncSetAttribute(
+    static std::atomic<bool> attr_set[64]{};
+    if (!attr_set[dev & 63].load(std::memory_order_acquire)) {
+        CUDA_CHECK(cudaFuncSetAttribute(
             k_ai4_var_down_gemm<BN, STAGES, LAY, XSH, BUCKET>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-        attr_set[dev & 63] = true;
+        attr_set[dev & 63].store(true, std::memory_order_release);
     }
     const dim3 grid((unsigned) ((M + 127) / 128), (unsigned) max_tiles, 1);
     k_ai4_var_down_gemm<BN, STAGES, LAY, XSH, BUCKET><<<grid, 256, smem, stream>>>(
@@ -1622,12 +1645,12 @@ static void launch_iq4xs_gu_bucket(
     constexpr int stg_smem = 2 * (BN * 80 + BN * 16);
     constexpr int epi_smem = (BN < 64 ? BN : 64) * 132 * (int) sizeof(float);
     constexpr int smem     = stg_smem > epi_smem ? stg_smem : epi_smem;
-    static bool attr_set[64] = {};
-    if (!attr_set[dev & 63]) {
+    static std::atomic<bool> attr_set[64]{};
+    if (!attr_set[dev & 63].load(std::memory_order_acquire)) {
         CUDA_CHECK(cudaFuncSetAttribute(
             k_iq4xs_var_gate_up_swiglu<BN, BUCKET, FUSE_Q8_OUT>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-        attr_set[dev & 63] = true;
+        attr_set[dev & 63].store(true, std::memory_order_release);
     }
     const dim3 grid((unsigned) (F / 128), (unsigned) max_tiles, 1);
     k_iq4xs_var_gate_up_swiglu<BN, BUCKET, FUSE_Q8_OUT><<<grid, 256, smem, stream>>>(
@@ -1639,12 +1662,12 @@ static void launch_q4k_dn_bucket(
         const char * w, const int8_t * xq, const float2 * xds, float * y,
         int M, int K, const var_idmap & idm, int max_tiles, int dev, cudaStream_t stream) {
     constexpr int smem = 2 * (BN * 80 + BN * 16);
-    static bool attr_set[64] = {};
-    if (!attr_set[dev & 63]) {
+    static std::atomic<bool> attr_set[64]{};
+    if (!attr_set[dev & 63].load(std::memory_order_acquire)) {
         CUDA_CHECK(cudaFuncSetAttribute(
             k_q4k_var_down_gemm<BN, BUCKET>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-        attr_set[dev & 63] = true;
+        attr_set[dev & 63].store(true, std::memory_order_release);
     }
     const dim3 grid((unsigned) ((M + 127) / 128), (unsigned) max_tiles, 1);
     k_q4k_var_down_gemm<BN, BUCKET><<<grid, 256, smem, stream>>>(
@@ -1726,7 +1749,7 @@ int ggml_cuda_try_fuse_moe_prefill_var_gu(
         n_expert <= 0 || n_expert > moe_pf_var::MAX_EXPERTS || n_used <= 0 || n_used > 64) {
         return 0;
     }
-    if (K <= 0 || (K % 256) != 0 || F < 256 || (F % 256) != 0) {
+    if (K <= 0 || K > INT32_MAX || (K % 256) != 0 || F < 256 || F > INT32_MAX || (F % 256) != 0) {
         return 0;
     }
     if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
@@ -1761,7 +1784,8 @@ int ggml_cuda_try_fuse_moe_prefill_var_gu(
         !ctx->stream_context().concurrent_events.empty()) {
         return 0;
     }
-    if (is_ai4 && (ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_DENSE_AI) || !ggml_cuda_ai4_supported(gate_n) || !ggml_cuda_ai4_supported(up_n))) {
+    if (is_ai4 && (ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_DENSE_AI) || ggml_cuda_ai4_id_needs_sync(cc, w_gate->type) ||
+                   !ggml_cuda_ai4_supported(gate_n) || !ggml_cuda_ai4_supported(up_n))) {
         return 0;
     }
     if (is_local == nullptr || !is_local(*ctx, w_gate) || !is_local(*ctx, w_up) ||
@@ -1769,14 +1793,21 @@ int ggml_cuda_try_fuse_moe_prefill_var_gu(
         return 0;
     }
     if (!w_gate->data || !w_up->data || !x->data || !ids->data || !glu->data ||
-        ((uintptr_t) x->data & 15) != 0 || ((uintptr_t) glu->data & 15) != 0) {
+        ((uintptr_t) x->data & 15) != 0 || ((uintptr_t) glu->data & 15) != 0 ||
+        (((uintptr_t) ids->data | ids->nb[0] | ids->nb[1]) & 3u) != 0u) {
         return 0;
     }
     if (is_ai4 && ((((uintptr_t) w_gate->data | (uintptr_t) w_up->data | w_gate->nb[2] | w_up->nb[2]) & 15u) != 0u)) {
         return 0;
     }
-    if (is_iq4xs && ((((uintptr_t) w_gate->data | (uintptr_t) w_up->data | w_gate->nb[2] | w_up->nb[2]) & 3u) != 0u)) {
-        return 0;
+    if (is_iq4xs) {
+        const size_t row_sz = ggml_row_size(GGML_TYPE_IQ4_XS, K);
+        if (w_gate->nb[0] != sizeof(block_iq4_xs) || w_up->nb[0] != sizeof(block_iq4_xs) ||
+            w_gate->nb[1] != row_sz || w_up->nb[1] != row_sz ||
+            w_gate->nb[2] < row_sz * (size_t) F || w_up->nb[2] < row_sz * (size_t) F ||
+            ((((uintptr_t) w_gate->data | (uintptr_t) w_up->data | w_gate->nb[2] | w_up->nb[2]) & 3u) != 0u)) {
+            return 0;
+        }
     }
     if (moe_pf_var::ranges_overlap(glu, w_gate) || moe_pf_var::ranges_overlap(glu, w_up) ||
         moe_pf_var::ranges_overlap(glu, x) || moe_pf_var::ranges_overlap(glu, ids)) {
@@ -1819,11 +1850,21 @@ int ggml_cuda_try_fuse_moe_prefill_var_gu(
         bool fuse_h256 = false;
         if (ggml_cuda_prefill_ai4_swiglu_epi_reserve_ex(*ctx, cgraph, i + 2, glu, /*xsh=*/1, xq_out, xs_out)) {
             const size_t need_arr = (size_t) (idm.max_t128 + idm.max_t64 + idm.max_t32) * (size_t) (F >> 8);
-            std::lock_guard<std::mutex> lock(moe_pf_var::g_state_mu);
-            auto & st = moe_pf_var::get_state_locked(*ctx);
-            if (moe_pf_var::ensure_buf(st.d_arrive, st.arrive_cap, need_arr, /*zero_init=*/true, stream)) {
-                d_arrive  = st.d_arrive;
-                fuse_h256 = true;
+            bool arr_ok = false;
+            {
+                std::lock_guard<std::mutex> lock(moe_pf_var::g_state_mu);
+                auto & st = moe_pf_var::get_state_locked(*ctx);
+                if (moe_pf_var::ensure_buf(ctx->device, st.retired, st.d_arrive, st.arrive_cap, need_arr, /*zero_init=*/true, stream)) {
+                    d_arrive  = st.d_arrive;
+                    fuse_h256 = true;
+                    arr_ok    = true;
+                }
+            }
+            if (!arr_ok) {
+                // Drop the reserved cache entry so downstream down_exps never consumes unwritten VRAM.
+                ggml_cuda_prefill_invalidate_ptr(*ctx, glu->data, ggml_nbytes(glu));
+                xq_out = nullptr;
+                xs_out = nullptr;
             }
         }
 
@@ -1868,7 +1909,16 @@ int ggml_cuda_try_fuse_moe_prefill_var_gu(
         return 2;
     }
 
-    // Pillar B: IQ4_XS fused gate+up+SwiGLU -> block-32 Q8_1 epilogue
+    // Pillar B: IQ4_XS fused gate+up+SwiGLU -> block-32 Q8_1 epilogue (only when a local Q4_K MUL_MAT_ID consumes glu)
+    bool has_q4k_consumer = false;
+    for (int j = i + 3; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * nd = cgraph->nodes[j];
+        if (nd->op == GGML_OP_MUL_MAT_ID && nd->src[1] == glu && nd->src[0] != nullptr &&
+            nd->src[0]->type == GGML_TYPE_Q4_K && is_local(*ctx, nd->src[0])) {
+            has_q4k_consumer = true;
+            break;
+        }
+    }
     ggml_cuda_pool_alloc<int8_t> in_xq_alloc(ctx->pool(), (size_t) n_tok * K);
     ggml_cuda_pool_alloc<float2> in_xds_alloc(ctx->pool(), (size_t) n_tok * (K >> 5));
     int8_t * in_xq  = in_xq_alloc.get();
@@ -1876,11 +1926,11 @@ int ggml_cuda_try_fuse_moe_prefill_var_gu(
     int8_t * out_xq = nullptr;
     float2 * out_xds = nullptr;
     bool fuse_q8_out = false;
-    {
+    if (has_q4k_consumer) {
         std::lock_guard<std::mutex> lock(moe_pf_var::g_state_mu);
         auto & st = moe_pf_var::get_state_locked(*ctx);
-        if (moe_pf_var::ensure_buf(st.d_q8_xq,  st.q8_xq_cap,  (size_t) n_pairs * F,        false, stream) &&
-            moe_pf_var::ensure_buf(st.d_q8_xds, st.q8_xds_cap, (size_t) n_pairs * (F >> 5), false, stream)) {
+        if (moe_pf_var::ensure_buf(ctx->device, st.retired, st.d_q8_xq,  st.q8_xq_cap,  (size_t) n_pairs * F,        false, stream) &&
+            moe_pf_var::ensure_buf(ctx->device, st.retired, st.d_q8_xds, st.q8_xds_cap, (size_t) n_pairs * (F >> 5), false, stream)) {
             out_xq           = st.d_q8_xq;
             out_xds          = st.d_q8_xds;
             st.q8_epoch      = ctx->graph_epoch;
@@ -1960,7 +2010,8 @@ bool ggml_cuda_try_moe_prefill_var_id(
         !ctx.stream_context().concurrent_events.empty()) {
         return false;
     }
-    if (is_ai4 && (ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_DENSE_AI) || !ggml_cuda_ai4_supported(dst))) {
+    if (is_ai4 && (ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_DENSE_AI) || ggml_cuda_ai4_id_needs_sync(cc, w->type) ||
+                   !ggml_cuda_ai4_supported(dst))) {
         return false;
     }
 
@@ -1977,7 +2028,7 @@ bool ggml_cuda_try_moe_prefill_var_id(
         (ne11 != 1 && ne11 != n_used)) {
         return false;
     }
-    if (K <= 0 || (K % 256) != 0 || M < 128 || (M % 128) != 0) {
+    if (K <= 0 || K > INT32_MAX || (K % 256) != 0 || M < 128 || M > INT32_MAX || (M % 128) != 0) {
         return false;
     }
     if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
@@ -1989,14 +2040,19 @@ bool ggml_cuda_try_moe_prefill_var_id(
     if (is_local != nullptr && (!is_local(ctx, w) || !is_local(ctx, x) || !is_local(ctx, ids) || !is_local(ctx, dst))) {
         return false;
     }
-    if (!w->data || !x->data || !ids->data || !dst->data || ((uintptr_t) x->data & 15) != 0) {
+    if (!w->data || !x->data || !ids->data || !dst->data || ((uintptr_t) x->data & 15) != 0 ||
+        (((uintptr_t) ids->data | ids->nb[0] | ids->nb[1]) & 3u) != 0u) {
         return false;
     }
     if (is_ai4 && ((((uintptr_t) w->data | w->nb[2]) & 15u) != 0u)) {
         return false;
     }
-    if (is_q4k && ((((uintptr_t) w->data | w->nb[2]) & 3u) != 0u)) {
-        return false;
+    if (is_q4k) {
+        const size_t row_sz = ggml_row_size(GGML_TYPE_Q4_K, K);
+        if (w->nb[0] != sizeof(block_q4_K) || w->nb[1] != row_sz || w->nb[2] < row_sz * (size_t) M ||
+            ((((uintptr_t) w->data | w->nb[2]) & 3u) != 0u)) {
+            return false;
+        }
     }
     if (moe_pf_var::ranges_overlap(dst, w) || moe_pf_var::ranges_overlap(dst, x) ||
         moe_pf_var::ranges_overlap(dst, ids)) {

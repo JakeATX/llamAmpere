@@ -168,7 +168,7 @@ static __device__ __forceinline__ void qptc_mma_f16(
 //   K_TILE = 64 keys
 //   K_STEP = 16 elements along d = 128 (8 steps, 2-stage cp.async raw buffer -> 0 staging registers!)
 //   4 warps (128 threads), 2x2 warp tiling -> each warp owns 32x32 (2x4 m16n8k16 tiles)
-//   SMEM: ~25.5 KB/CTA -> 3 active CTAs/SM on sm_86, 0 register spills, full ~22-bit split-FP16 precision.
+//   SMEM: ~25.5 KB/CTA -> 3 active CTAs/SM on sm_86, 0 register spills; split-FP16 Q (q_hi + q_lo, ~22-bit mantissa) with FP16-converted K.
 template <bool K_IS_F16>
 static __global__ void __launch_bounds__(128, 3) qsa_prefill_tc_indexer_kernel(
         const float * __restrict__ Q,
@@ -1153,7 +1153,7 @@ bool ggml_cuda_qsa_prefill_tc_indexer_try(
     if (!qptc_lid_enabled() || dst == nullptr) {
         return false;
     }
-    const int device = ggml_cuda_get_device();
+    const int device = ctx.device;
     const int cc     = ggml_cuda_info().devices[device].cc;
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !ampere_mma_available(cc)) {
         return false;
@@ -1164,7 +1164,7 @@ bool ggml_cuda_qsa_prefill_tc_indexer_try(
         const char * exact   = std::getenv("GGML_CUDA_LID_EXACT");
         return (wmma != nullptr && wmma[0] == '1') ||
                (split16 != nullptr && std::atoi(split16) > 0) ||
-               (exact != nullptr && std::atoi(exact) == 2);
+               (exact != nullptr && std::atoi(exact) > 0);
     }();
     if (lid_override) {
         return false;
@@ -1174,7 +1174,8 @@ bool ggml_cuda_qsa_prefill_tc_indexer_try(
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2];
     const ggml_tensor * m = dst->src[3];
-    if (q == nullptr || k == nullptr || w == nullptr || m == nullptr) {
+    if (q == nullptr || k == nullptr || w == nullptr || m == nullptr ||
+        q->data == nullptr || k->data == nullptr || w->data == nullptr || m->data == nullptr || dst->data == nullptr) {
         return false;
     }
     if (dst->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32) {
@@ -1253,13 +1254,16 @@ bool ggml_cuda_qsa_prefill_tc_topk_try(
     if (!qptc_topk_enabled() || dst == nullptr || dst->src[0] == nullptr) {
         return false;
     }
-    const int device = ggml_cuda_get_device();
+    const int device = ctx.device;
     const int cc     = ggml_cuda_info().devices[device].cc;
     if (!GGML_CUDA_CC_IS_NVIDIA(cc)) {
         return false;
     }
 
     const ggml_tensor * src0  = dst->src[0];
+    if (src0->data == nullptr || dst->data == nullptr) {
+        return false;
+    }
     const int64_t       ncols = src0->ne[0];
     const int64_t       nrows = ggml_nrows(src0);
     const int64_t       k     = dst->ne[0];
@@ -1279,9 +1283,13 @@ bool ggml_cuda_qsa_prefill_tc_topk_try(
         const ggml_tensor * m = src0->src[3];
         const bool m_immut = m->op == GGML_OP_NONE ||
             (m->op == GGML_OP_VIEW && m->view_src != nullptr && m->view_src->op == GGML_OP_NONE);
-        if (m_immut && m->type == GGML_TYPE_I32 && m->data != nullptr &&
+        const ggml_backend_buffer_type_t m_buft = m->buffer != nullptr ? ggml_backend_buffer_get_type(m->buffer) : nullptr;
+        const bool m_local = m_buft != nullptr &&
+            (m_buft == ggml_backend_cuda_buffer_type(device) ||
+             m_buft == ggml_backend_cuda_host_buffer_type());
+        if (m_immut && m_local && m->type == GGML_TYPE_I32 && m->data != nullptr &&
             m->ne[0] == 2 && m->ne[1] == nrows && m->ne[2] == 1 && m->ne[3] == 1 &&
-            m->nb[0] == sizeof(int32_t)) {
+            m->nb[0] == sizeof(int32_t) && ((((uintptr_t) m->data | m->nb[1]) & 3u) == 0u)) {
             range_mask = m;
         }
     }

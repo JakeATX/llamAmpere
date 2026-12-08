@@ -2253,7 +2253,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             const char * value = getenv("GGML_CUDA_LID_SPLIT16");
             return value != nullptr ? atoi(value) : 0;
         }();
-        if (split16_mode == 0 && exact_mode != 2 && ggml_cuda_qsa_prefill_tc_indexer_try(ctx, dst)) {
+        if (split16_mode == 0 && exact_mode == 0 && ggml_cuda_qsa_prefill_tc_indexer_try(ctx, dst)) {
             return;
         }
         if (split16_mode > 0 && n_embd == 128 && n_head == 4 && k->type == GGML_TYPE_F32 && GGML_CUDA_CC_IS_NVIDIA(cc) && ampere_mma_available(cc)) {
