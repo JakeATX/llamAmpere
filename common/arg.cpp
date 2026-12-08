@@ -6247,7 +6247,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-mb-kappa"}, "N",
         "mb-MTP likelihood-ratio cap: a rejected draft is kept with a probability that bounds the output law to "
         "p(x)/N <= p_mb(x) <= N*p(x) for every token (no support wipeout; with --spec-mb-pos-weight N is the geometric "
-        "mean of the per-position caps, so early positions get a larger cap); <= 1 = classic rule (default: 0 = off)",
+        "mean of the per-position caps, so early positions get a larger cap); <= 1 = classic unbounded rule (default: 3.0)",
         [](common_params & params, const std::string & value) {
             const float k = std::stof(value);
             if (!std::isfinite(k) || k < 0.0f) {

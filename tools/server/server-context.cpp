@@ -480,11 +480,12 @@ static bool server_mtp_gpu_verify_enabled() {
         (std::strcmp(gpu_verify, "greedy") == 0 || std::strcmp(gpu_verify, "1") == 0);
 }
 
-// [MBFIX] LLAMA_SPEC_MB_CTRL=beat: the adaptive depth controller sees beat's kept count instead of the exact-rule count
+// [MBFIX] Default to beat's kept count under strict mode-biased (--spec-mb-kappa=3.0);
+// LLAMA_SPEC_MB_CTRL=exact restores feeding the exact-rule count to the adaptive depth controller.
 static bool server_mb_ctrl_exact() {
     static const bool on = [] {
         const char * e = std::getenv("LLAMA_SPEC_MB_CTRL");
-        return !(e && std::strcmp(e, "beat") == 0);
+        return e != nullptr && std::strcmp(e, "exact") == 0;
     }();
     return on;
 }
@@ -2723,7 +2724,7 @@ struct server_slot {
                     const auto & ptask = task ? task : task_prev;
                     const auto * sp = ptask ? &ptask->params.sampling : nullptr;
                     if (pq.n_mb_weighted > 0 || pq.n_mb_no_consec > 0 ||
-                            (sp && (sp->spec_mb_kappa > 1.0f || sp->spec_mb_alpha != 1.0f || sp->spec_mb_no_consec))) {
+                            (sp && sp->spec_lossy && (sp->spec_mb_kappa > 1.0f || sp->spec_mb_alpha != 1.0f || sp->spec_mb_no_consec))) {
                         SLT_INF(*this,
                                 "spec pq mb: weighted=%zu no_consec_skip=%zu kappa=%.4g alpha=%.4g pos_weight=%d no_consec=%d\n",
                                 pq.n_mb_weighted, pq.n_mb_no_consec,
@@ -13103,9 +13104,8 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                // [MBFIX] mode-biased MTP changes which word is kept, not the work per round: the adaptive depth
-                // controller is fed the count the exact rule would have accepted (the first rescue ends that count),
-                // so beat drafts at the depths exact would. LLAMA_SPEC_MB_CTRL=beat feeds the kept count (old behavior).
+                // [MBFIX] Under strict mode-biased (--spec-mb-kappa=3.0), default to feeding the kept count to the
+                // adaptive depth controller. LLAMA_SPEC_MB_CTRL=exact restores feeding the exact-rule count (first rescue).
                 int32_t n_ctrl = -1;
                 if (slot.task->params.sampling.spec_lossy && server_mb_ctrl_exact() &&
                         (!slot.spec_draft_q.empty() || replayed_verify) && synth_probs.empty()) {

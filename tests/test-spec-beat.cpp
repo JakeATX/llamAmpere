@@ -826,7 +826,8 @@ static void test_mb_weighted() {
         assert(std::abs(std::exp(log_sum / K) - mb.kappa) < 1e-12);
     }
 
-    // 6. CLI parsing; the defaults select the classic rule
+    // 6. CLI parsing; strict bounded-KL kappa=3.0 is default, --spec-mb-kappa 0 selects classic unbounded,
+    //    and --no-spec-mb-mtp disables mode-biased acceptance entirely
     {
         std::vector<std::string> args = {
             "test-spec-beat", "--spec-mb-kappa", "4.0", "--spec-mb-alpha", "0.75",
@@ -840,10 +841,53 @@ static void test_mb_weighted() {
         assert(std::abs(params.sampling.spec_mb_alpha - 0.75f) < 1e-6f);
         assert(params.sampling.spec_mb_pos_weight);
         assert(params.sampling.spec_mb_no_consec);
+
         common_params defaults;
-        assert(defaults.sampling.spec_mb_kappa <= 1.0f && defaults.sampling.spec_mb_alpha == 1.0f);
+        assert(std::abs(defaults.sampling.spec_mb_kappa - 3.0f) < 1e-6f && defaults.sampling.spec_mb_alpha == 1.0f);
         assert(!defaults.sampling.spec_mb_pos_weight && !defaults.sampling.spec_mb_no_consec);
         assert(!common_sampler_mb_params{}.weighted());
+
+        // Explicit --spec-mb-kappa 0 and <= 1 boundary restore the classic unbounded rule
+        for (const std::string & kval : { std::string("0"), std::string("1") }) {
+            std::vector<std::string> args_classic = { "test-spec-beat", "--spec-mb-mtp", "--spec-mb-kappa", kval };
+            std::vector<char *> argv_classic;
+            for (auto & a : args_classic) argv_classic.push_back(&a[0]);
+            common_params classic;
+            assert(common_params_parse(argv_classic.size(), argv_classic.data(), classic, LLAMA_EXAMPLE_SERVER));
+            assert(classic.sampling.spec_lossy && classic.sampling.spec_mb_kappa <= 1.0f && classic.sampling.spec_mb_alpha == 1.0f);
+            common_sampler_mb_params mb_classic;
+            mb_classic.kappa = classic.sampling.spec_mb_kappa;
+            mb_classic.alpha = classic.sampling.spec_mb_alpha;
+            assert(!mb_classic.weighted());
+        }
+
+        // LLAMA_ARG_SPEC_MB_KAPPA=0 env override restores classic unbounded rule cleanly
+#ifdef _WIN32
+        _putenv_s("LLAMA_ARG_SPEC_MB_KAPPA", "0");
+#else
+        setenv("LLAMA_ARG_SPEC_MB_KAPPA", "0", 1);
+#endif
+        {
+            std::vector<std::string> args_env = { "test-spec-beat", "--spec-mb-mtp" };
+            std::vector<char *> argv_env;
+            for (auto & a : args_env) argv_env.push_back(&a[0]);
+            common_params env_p;
+            assert(common_params_parse(argv_env.size(), argv_env.data(), env_p, LLAMA_EXAMPLE_SERVER));
+            assert(env_p.sampling.spec_lossy && env_p.sampling.spec_mb_kappa == 0.0f);
+        }
+#ifdef _WIN32
+        _putenv_s("LLAMA_ARG_SPEC_MB_KAPPA", "");
+#else
+        unsetenv("LLAMA_ARG_SPEC_MB_KAPPA");
+#endif
+
+        // Explicit --no-spec-mb-mtp keeps 100% exact sampling
+        std::vector<std::string> args_exact = { "test-spec-beat", "--spec-type", "draft-mtp-adaptive", "--no-spec-mb-mtp" };
+        std::vector<char *> argv_exact;
+        for (auto & a : args_exact) argv_exact.push_back(&a[0]);
+        common_params exact;
+        assert(common_params_parse(argv_exact.size(), argv_exact.data(), exact, LLAMA_EXAMPLE_SERVER));
+        assert(!exact.sampling.spec_lossy && exact.sampling.spec_lossy_explicit);
     }
 
     puts("mb weighted rule: law vs draws, ratio bound, classic law identity, pos-weight, CLI: PASS");

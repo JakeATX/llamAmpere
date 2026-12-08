@@ -61,6 +61,9 @@ int32_t common_speculative_copy_tail(const common_params_speculative * spec);
 // max span width when enabled with a compatible neural drafter (0 = off)
 int32_t common_speculative_hybrid_ngram_max(const common_params_speculative * spec);
 
+// true when the drafter type tightens cold_min from 8 to 16 at >= 32K context (DFlash / built-in MTP)
+bool common_speculative_hybrid_ngram_deep_cold_16(common_speculative_type type);
+
 // return the output limits needed for speculative decoding
 common_speculative_output_limits common_speculative_get_output_limits(
         int32_t n_batch, int32_t n_parallel, int32_t n_draft);
@@ -177,8 +180,8 @@ bool common_speculative_ingraph_ckpt_state(const common_speculative * spec, llam
 void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
-// n_accepted_ctrl >= 0 caps what the adaptive depth controller sees (mode-biased MTP passes the exact rule's count, so
-// the depth choices, and with them the work per round, stay those of exact acceptance); -1 = n_accepted.
+// n_accepted_ctrl >= 0 caps what the adaptive depth controller sees (e.g. LLAMA_SPEC_MB_CTRL=exact passes the exact
+// rule's count under mode-biased MTP); -1 = n_accepted (default beat kept count).
 // n_drafted keeps the attempted width across a checkpoint restore (-1 uses the drafter's current state).
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted, int32_t n_accepted_ctrl = -1, int32_t n_drafted = -1);
 void common_speculative_set_accepted_real(common_speculative * spec, llama_seq_id seq_id, int32_t n_real);
