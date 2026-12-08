@@ -4809,6 +4809,192 @@ static void run_chain_merge(bool cuda) {
     }
 }
 
+// Verify hybrid 4-gram prompt-lookup relay + built-in MTP state synchronization across:
+//   1. Multi-user mixed round (seq 0 hits hybrid 4-gram while seq 1 runs MTP -> on_skip_draft prunes rejected deferred rows)
+//   2. All-slot hybrid 4-gram round (ZERO MTP draft forward evaluations)
+//   3. Partial hybrid 4-gram rollback followed by transition back to MTP -> bit-identical MTP draft vs fresh control!
+static void run_hybrid_ngram_mtp_sync(llama_model * model) {
+    struct env_guard {
+        const char * key;
+        std::string old_val;
+        bool had = false;
+        env_guard(const char * k, const char * v) : key(k) {
+            if (const char * e = std::getenv(k)) {
+                had = true;
+                old_val = e;
+            }
+            if (v) {
+                common_set_env(k, v);
+            } else {
+                unsetenv(k);
+            }
+        }
+        ~env_guard() {
+            if (had) {
+                common_set_env(key, old_val);
+            } else {
+                unsetenv(key);
+            }
+        }
+    };
+
+    const cache_config config { "hybrid-ngram MTP sync", GGML_TYPE_F16, GGML_TYPE_F16 };
+    env_guard g_defer("LLAMA_SPEC_DEFER_CATCHUP", "1");
+    env_guard g_hm("LLAMA_SPEC_HYBRID_NGRAM", "1");
+    env_guard g_cmin("LLAMA_SPEC_HYBRID_NGRAM_COLD_MIN", "4");
+    env_guard g_start("LLAMA_SPEC_HYBRID_NGRAM_START", "6");
+
+    // Distinct token alphabets per slot (within n_vocab = 32)
+    // Seq 0 prompt uses tokens [0..15] with an explicit repeated 4-gram {1,2,3,4} -> {5,6,7,8,9,10}
+    llama_tokens hist0 = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3 };
+    llama_token  last0 = 4;
+    // Seq 1 prompt uses tokens [16..31] with no repeat at end initially
+    llama_tokens hist1 = { 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 16, 18, 20, 22 };
+    llama_token  last1 = 24;
+
+    contexts hybrid_ctx(model, config, /*batch_size=*/ 32, COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, /*ubatch_size=*/ 32, /*parallel=*/ 2, /*context_per_seq=*/ 512);
+    common_speculative_begin(hybrid_ctx.spec, 0, hist0);
+    common_speculative_begin(hybrid_ctx.spec, 1, hist1);
+
+    process(hybrid_ctx, hist0, 0, 0);
+    process(hybrid_ctx, hist1, 0, 1);
+    llama_pos pos0 = (llama_pos) hist0.size();
+    llama_pos pos1 = (llama_pos) hist1.size();
+
+    common_params_sampling greedy;
+    greedy.temp = 0.0f;
+
+    // Round 1 (mixed multi-user): seq 0 hits hybrid 4-gram; seq 1 misses and runs MTP
+    {
+        llama_tokens d0, d1;
+        std::vector<std::vector<llama_token_data>> q0 = { { { 1, 0.0f, 1.0f } } }; // must be cleared on hybrid hit
+        auto & dp0 = common_speculative_get_draft_params(hybrid_ctx.spec, 0);
+        dp0 = {};
+        dp0.drafting = true; dp0.pos0 = pos0; dp0.id_last = last0; dp0.prompt = &hist0; dp0.result = &d0;
+        dp0.sampling = &greedy; dp0.result_q = &q0; dp0.n_hybrid_ngram_max = 16; dp0.n_hybrid_ngram_rs_cap = -1;
+
+        auto & dp1 = common_speculative_get_draft_params(hybrid_ctx.spec, 1);
+        dp1 = {};
+        dp1.drafting = true; dp1.pos0 = pos1; dp1.id_last = last1; dp1.prompt = &hist1; dp1.result = &d1;
+        dp1.sampling = &greedy; dp1.n_hybrid_ngram_max = 16; dp1.n_hybrid_ngram_rs_cap = -1;
+
+        common_speculative_draft(hybrid_ctx.spec);
+        require(d0 == (llama_tokens{ 5, 6, 7, 8, 9, 10 }), "seq 0 hybrid 4-gram span matches prompt continuation");
+        require(q0.empty(), "seq 0 hybrid 4-gram hit clears result_q for exact point-mass verification");
+        require(!d1.empty() && d1.size() <= 4, "seq 1 fell through to MTP drafter");
+
+        // Verify both in one multi-user batch
+        common_batch vb(hybrid_ctx.tgt);
+        vb.add(last0, pos0, 0, true);
+        for (size_t i = 0; i < d0.size(); ++i) { vb.add(d0[i], pos0 + 1 + (llama_pos) i, 0, true); }
+        vb.add(last1, pos1, 1, true);
+        for (size_t i = 0; i < d1.size(); ++i) { vb.add(d1[i], pos1 + 1 + (llama_pos) i, 1, true); }
+        require(llama_process(hybrid_ctx.tgt, LLAMA_PROCESS_TYPE_DECODE, vb.get()) == 0, "mixed verify decode");
+        require(common_speculative_process(hybrid_ctx.spec, vb), "mixed verify MTP process");
+
+        // Full accept on seq 0 (6/6), partial accept on seq 1 (1 token)
+        common_speculative_accept(hybrid_ctx.spec, 0, 6);
+        require(common_speculative_last_round_copy(hybrid_ctx.spec, 0), "seq 0 marked as copy/hybrid round");
+        common_speculative_accept(hybrid_ctx.spec, 1, 1);
+        require(!common_speculative_last_round_copy(hybrid_ctx.spec, 1), "seq 1 marked as MTP round");
+
+        hist0.push_back(last0);
+        for (size_t i = 0; i < 6; ++i) { hist0.push_back(d0[i]); }
+        last0 = 11; // continues prompt copy
+        pos0 += 7;
+
+        hist1.push_back(last1);
+        hist1.push_back(d1[0]);
+        last1 = 19; // prepares 4-gram {16,17,18,19} on next setup
+        pos1 += 2;
+        require(llama_memory_seq_rm(llama_get_memory(hybrid_ctx.tgt), 1, pos1, -1), "seq 1 target rollback");
+        require(llama_memory_seq_rm(llama_get_memory(hybrid_ctx.dft), 1, pos1, -1), "seq 1 draft rollback");
+    }
+
+    // Round 2 (all-slot hybrid hit): verify ZERO MTP draft forward evals when all slots hit hybrid 4-gram
+    // Give seq 1 a matching 4-gram suffix by appending {16,17,18} -> id_last=19
+    {
+        llama_tokens bridge = { last1, 16, 17, 18 };
+        process(hybrid_ctx, bridge, pos1, 1);
+        common_speculative_accept(hybrid_ctx.spec, 1, 3);
+        hist1.insert(hist1.end(), bridge.begin(), bridge.end());
+        pos1 += (llama_pos) bridge.size();
+        last1 = 19;
+
+        llama_tokens d0, d1;
+        auto & dp0 = common_speculative_get_draft_params(hybrid_ctx.spec, 0);
+        dp0 = {};
+        dp0.drafting = true; dp0.pos0 = pos0; dp0.id_last = last0; dp0.prompt = &hist0; dp0.result = &d0;
+        dp0.sampling = &greedy; dp0.n_hybrid_ngram_max = 16; dp0.n_hybrid_ngram_rs_cap = -1;
+
+        auto & dp1 = common_speculative_get_draft_params(hybrid_ctx.spec, 1);
+        dp1 = {};
+        dp1.drafting = true; dp1.pos0 = pos1; dp1.id_last = last1; dp1.prompt = &hist1; dp1.result = &d1;
+        dp1.sampling = &greedy; dp1.n_hybrid_ngram_max = 16; dp1.n_hybrid_ngram_rs_cap = -1;
+
+        llama_synchronize(hybrid_ctx.dft);
+        const auto perf_before = llama_perf_context(hybrid_ctx.dft);
+        common_speculative_draft(hybrid_ctx.spec);
+        llama_synchronize(hybrid_ctx.dft);
+        const auto perf_after = llama_perf_context(hybrid_ctx.dft);
+
+        require(d0.size() == 14, "seq 0 AIMD stepped up from 6 -> 14 on full accept");
+        require(d1.size() == 6 && d1[0] == 20, "seq 1 hit hybrid 4-gram");
+        require(perf_after.n_eval == perf_before.n_eval && perf_after.n_p_eval == perf_before.n_p_eval,
+                "all-slot hybrid 4-gram round ran ZERO MTP draft evaluations");
+
+        // Save pre-wide-verify checkpoint (mirrors server-context.cpp when draft.size() > llama_n_rs_seq(ctx_tgt)),
+        // verify seq 0's wide 14-token hybrid span, simulate partial acceptance (2/14) via checkpoint restore + replay!
+        const snapshot pre_wide = save(hybrid_ctx, 0);
+        llama_tokens v0 = { last0 };
+        v0.insert(v0.end(), d0.begin(), d0.end());
+        process(hybrid_ctx, v0, pos0, 0);
+
+        // Partial accept (2/14): restore pre-wide checkpoint, trim KV, replay accepted prefix [last0, d0[0], d0[1]]
+        restore(hybrid_ctx, pre_wide, 0);
+        require(llama_memory_seq_rm(llama_get_memory(hybrid_ctx.tgt), 0, pos0, -1), "seq 0 wide checkpoint target trim");
+        require(llama_memory_seq_rm(llama_get_memory(hybrid_ctx.dft), 0, pos0, -1), "seq 0 wide checkpoint draft trim");
+        llama_tokens replay0 = { last0, d0[0], d0[1] };
+        process(hybrid_ctx, replay0, pos0, 0);
+        common_speculative_accept(hybrid_ctx.spec, 0, 2, -1, (int32_t) d0.size());
+
+        hist0.push_back(last0);
+        hist0.push_back(d0[0]);
+        hist0.push_back(d0[1]);
+        pos0 += 3;
+        last0 = 31; // non-matching token to force clean transition back to MTP
+    }
+
+    // Round 3: Seq 0 transitions back to MTP after hybrid 4-gram streak + partial rollback.
+    // Must produce 100% BIT-IDENTICAL MTP draft as a fresh control context with hybrid 4-gram OFF!
+    llama_tokens hybrid_after_draft;
+    {
+        auto & dp0 = common_speculative_get_draft_params(hybrid_ctx.spec, 0);
+        dp0 = {};
+        dp0.drafting = true; dp0.pos0 = pos0; dp0.id_last = last0; dp0.prompt = &hist0; dp0.result = &hybrid_after_draft;
+        dp0.sampling = &greedy; dp0.n_hybrid_ngram_max = 16; dp0.n_hybrid_ngram_rs_cap = -1;
+        common_speculative_draft(hybrid_ctx.spec);
+        require(!hybrid_after_draft.empty(), "seq 0 transitioned back to MTP cleanly");
+    }
+
+    llama_tokens control_draft;
+    {
+        env_guard g_hm_off("LLAMA_SPEC_HYBRID_NGRAM", "0");
+        contexts ctrl_ctx(model, config, /*batch_size=*/ 32, COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, /*ubatch_size=*/ 32, /*parallel=*/ 1, /*context_per_seq=*/ 512);
+        common_speculative_begin(ctrl_ctx.spec, 0, hist0);
+        process(ctrl_ctx, hist0, 0, 0);
+        auto & dp = common_speculative_get_draft_params(ctrl_ctx.spec, 0);
+        dp = {};
+        dp.drafting = true; dp.pos0 = (llama_pos) hist0.size(); dp.id_last = last0; dp.prompt = &hist0; dp.result = &control_draft;
+        dp.sampling = &greedy;
+        common_speculative_draft(ctrl_ctx.spec);
+        require(!control_draft.empty(), "control MTP drafted cleanly");
+    }
+
+    require(hybrid_after_draft == control_draft, "MTP draft after hybrid 4-gram streak + partial rollback is bit-identical to control");
+    printf("HYBRID_NGRAM_MTP_SYNC multi_user_mixed zero_dft_eval partial_rollback bit_identical_transition PASS\n");
+}
+
 int main(int argc, char ** argv) {
     const bool reserve_probe = (argc == 4 || argc == 5) && std::strcmp(argv[1], "--reserve-probe") == 0;
     common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
@@ -5174,6 +5360,12 @@ int main(int argc, char ** argv) {
             run_eagle_boundary_restore(model);
         } catch (const std::exception & error) {
             fprintf(stderr, "FAIL EAGLE boundary restore: %s\n", error.what());
+            ++failed;
+        }
+        try {
+            run_hybrid_ngram_mtp_sync(model);
+        } catch (const std::exception & error) {
+            fprintf(stderr, "FAIL hybrid 4-gram MTP state sync: %s\n", error.what());
             ++failed;
         }
     } catch (const std::exception & error) {

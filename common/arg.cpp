@@ -5996,6 +5996,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_COPY_JSON"));
 
     add_opt(common_arg(
+        {"--spec-hybrid-ngram"},
+        {"--no-spec-hybrid-ngram"},
+        "hybrid 4-gram prompt-lookup relay ahead of DFlash2 / built-in MTP / DSpark drafters: per-slot isolated 4-gram "
+        "index with AIMD span sizing, cooldown protection, and exact target verification (LLAMA_SPEC_HYBRID_NGRAM=0/1; default: on)",
+        [](common_params & params, bool value) {
+            params.speculative.hybrid_ngram = value ? 1 : 0;
+            params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_HYBRID_NGRAM;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_HYBRID_NGRAM"));
+
+    add_opt(common_arg(
         {"--spec-draft-n-min-adaptive"}, "N",
         string_format("minimum adaptive MTP draft depth; the depth starts here and never drops below it (default: %d)", params.speculative.draft.n_min_adaptive),
         [](common_params & params, int value) {

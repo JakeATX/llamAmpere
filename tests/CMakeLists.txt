@@ -742,6 +742,7 @@ llama_build_and_test(test-speculative-adaptive.cpp)
 llama_build_and_test(test-inkdepth-mu.cpp)
 llama_build_and_test(test-speculative-copy.cpp)
 llama_build_and_test(test-speculative-copy-ctl.cpp)
+llama_build_and_test(test-spec-hybrid-ngram.cpp)
 llama_build(test-spec-copy-json.cpp)
 llama_test(test-spec-copy-json LABEL "main;cpu" ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-deepseek-coder.gguf)
 
