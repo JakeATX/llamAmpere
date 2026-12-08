@@ -177,6 +177,7 @@
 #include "ggml-cuda/ait5a16.cuh"
 #include "ggml-cuda/ai4-swiglu-epi.cuh"
 #include "ggml-cuda/ai4-qwen4-moeglu.cuh"
+#include "ggml-cuda/moe-prefill-var.cuh"
 #include "ggml-cuda/vgemv-exp.cuh"
 #include "ggml-cuda/ait-mm.cuh"
 #include "ggml-cuda/ait-pf-do.cuh"
@@ -1660,6 +1661,7 @@ void ggml_backend_cuda_context::release_scratch(bool preserve_blas) {
     moe_tables_retired.clear();
     moe_slabs.clear();
     ggml_cuda_prefill_glue_free(this);
+    ggml_cuda_moe_prefill_var_free(this);
     ggml_cuda_q8_cache_side_free(this);
 
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
@@ -1690,6 +1692,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_ink_ai4_preq_free(this);
     ggml_cuda_ai4_exp_turbo_free(this);
     ggml_cuda_prefill_glue_free(this);
+    ggml_cuda_moe_prefill_var_free(this);
     ggml_cuda_q8_cache_side_free(this);
     ggml_cuda_routergate_ctx_free(this);
     ggml_cuda_router_union_ctx_free(this);
@@ -6226,7 +6229,16 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_MUL_MAT_ID:
             if (!ggml_cuda_moe_cache_device_compute(ctx, dst)) {
-                ggml_cuda_mul_mat_id(ctx, dst);
+                const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
+                    if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_cuda(t->buffer)) {
+                        return false;
+                    }
+                    const auto * bctx = static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context);
+                    return bctx != nullptr && bctx->device == c.device;
+                };
+                if (!ggml_cuda_try_moe_prefill_var_id(ctx, dst, is_local)) {
+                    ggml_cuda_mul_mat_id(ctx, dst);
+                }
             }
             break;
         case GGML_OP_OUT_PROD:
@@ -20036,6 +20048,22 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_moe_prefill_var_enabled() &&
+            !ggml_cuda_moe_cache_device_supports(node, cuda_ctx->device) &&
+            (i + 1 >= cgraph->n_nodes || !ggml_cuda_moe_cache_device_supports(cgraph->nodes[i + 1], cuda_ctx->device))) {
+        const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
+            if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_cuda(t->buffer)) {
+                return false;
+            }
+            const auto * bctx = static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context);
+            return bctx != nullptr && bctx->device == c.device;
+        };
+        const int n_mpv = ggml_cuda_try_fuse_moe_prefill_var_gu(cuda_ctx, cgraph, i, is_local);
+        if (n_mpv > 0) {
+            return n_mpv;
+        }
+    }
+
     if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_ai4_swiglu_epi_enabled()) {
         const int n_ai4_epi = ggml_cuda_try_fuse_ai4_swiglu_epi(cuda_ctx, cgraph, i);
         if (n_ai4_epi > 0) {
@@ -24607,6 +24635,22 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     if (!disable_fusion && ggml_cuda_q4_ai4_moeglu_enabled()) {
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             const int n = ggml_cuda_try_fuse_q4_ai4_moeglu(nullptr, cgraph, i);
+            if (n > 0) {
+                ggml_tensor * n0  = cgraph->nodes[i];
+                ggml_tensor * n1  = cgraph->nodes[i + 1];
+                ggml_tensor * out = cgraph->nodes[i + n];
+                params->add_alloc_dep(params->user_data, n0->src[0], out);
+                params->add_alloc_dep(params->user_data, n1->src[0], out);
+                params->add_alloc_dep(params->user_data, n0->src[1], out);
+                params->add_alloc_dep(params->user_data, n0->src[2], out);
+                i += n;
+            }
+        }
+    }
+
+    if (!disable_fusion && ggml_cuda_moe_prefill_var_enabled()) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const int n = ggml_cuda_try_fuse_moe_prefill_var_gu(nullptr, cgraph, i);
             if (n > 0) {
                 ggml_tensor * n0  = cgraph->nodes[i];
                 ggml_tensor * n1  = cgraph->nodes[i + 1];
