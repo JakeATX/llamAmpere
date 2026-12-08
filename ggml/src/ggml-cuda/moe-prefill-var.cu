@@ -1124,6 +1124,7 @@ static __device__ __forceinline__ uint32_t iq4nl_pack4_hi(const uint32_t q4, con
 }
 
 // Quantize contiguous [K, n_rows] FP32 -> compact block-32 Q8_1 (xq [n_rows][K], xds [n_rows][K/32] = {d, sum}).
+template <bool ROUND_HALF2>
 static __global__ void __launch_bounds__(256) k_moe_var_quant_q8_1(
         const float * __restrict__ x,
         int8_t      * __restrict__ xq,
@@ -1140,17 +1141,30 @@ static __global__ void __launch_bounds__(256) k_moe_var_quant_q8_1(
     for (int row = (int) blockIdx.y; row < n_rows; row += (int) gridDim.y) {
         const float v = __ldg(x + (int64_t) row * K + sb * 32 + lane);
         float amax = fabsf(v);
-        float sum  = v;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-            sum += __shfl_xor_sync(0xffffffffu, sum, o);
         }
-        const float d  = amax / 127.0f;
+        float sum = 0.0f;
+        if constexpr (ROUND_HALF2) {
+            // Exact float4 reduction tree matching quantize_mmq_q8_1: ((x0+x1)+x2)+x3, then xor 4,2,1 (lanes 16,8,4)
+            const float v1 = __shfl_down_sync(0xffffffffu, v, 1);
+            const float v2 = __shfl_down_sync(0xffffffffu, v, 2);
+            const float v3 = __shfl_down_sync(0xffffffffu, v, 3);
+            sum = ((v + v1) + v2) + v3;
+            sum += __shfl_xor_sync(0xffffffffu, sum, 16);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 8);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+        }
         const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
-        xq[(int64_t) row * K + sb * 32 + lane] = (int8_t) __float2int_rn(v * id);
+        const float d  = amax > 0.0f ? (1.0f / id) : 0.0f;
+        xq[(int64_t) row * K + sb * 32 + lane] = (int8_t) roundf(v * id);
         if (lane == 0) {
-            xds[(int64_t) row * n_sb + sb] = make_float2(d, sum);
+            if constexpr (ROUND_HALF2) {
+                xds[(int64_t) row * n_sb + sb] = __half22float2(__floats2half2_rn(d, sum));
+            } else {
+                xds[(int64_t) row * n_sb + sb] = make_float2(d, 0.0f);
+            }
         }
     }
 }
@@ -1316,10 +1330,10 @@ static __global__ void __launch_bounds__(256, BN == 128 ? 1 : 2) k_iq4xs_var_gat
                     for (int u = 0; u < 4; ++u) {
                         const float dx0 = sxds[((nb + u) * 8 + 2 * t + 0) * 2 + sub].x;
                         const float dx1 = sxds[((nb + u) * 8 + 2 * t + 1) * 2 + sub].x;
-                        acc[nb + u][0] += magic_i2f(p[u][0]) * (df0 * dx0);
-                        acc[nb + u][1] += magic_i2f(p[u][1]) * (df0 * dx1);
-                        acc[nb + u][2] += magic_i2f(p[u][2]) * (df1 * dx0);
-                        acc[nb + u][3] += magic_i2f(p[u][3]) * (df1 * dx1);
+                        acc[nb + u][0] += (magic_i2f(p[u][0]) * df0) * dx0;
+                        acc[nb + u][1] += (magic_i2f(p[u][1]) * df0) * dx1;
+                        acc[nb + u][2] += (magic_i2f(p[u][2]) * df1) * dx0;
+                        acc[nb + u][3] += (magic_i2f(p[u][3]) * df1) * dx1;
                     }
                 }
             }
@@ -1370,17 +1384,22 @@ static __global__ void __launch_bounds__(256, BN == 128 ? 1 : 2) k_iq4xs_var_gat
             Y_glu[(int64_t) tok * F + blk * 128 + sb_loc * 32 + lane] = v;
             if constexpr (FUSE_Q8_OUT) {
                 float amax = fabsf(v);
-                float sum  = v;
 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) {
                     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-                    sum += __shfl_xor_sync(0xffffffffu, sum, o);
                 }
-                const float d  = amax / 127.0f;
+                const float v1 = __shfl_down_sync(0xffffffffu, v, 1);
+                const float v2 = __shfl_down_sync(0xffffffffu, v, 2);
+                const float v3 = __shfl_down_sync(0xffffffffu, v, 3);
+                float sum = ((v + v1) + v2) + v3;
+                sum += __shfl_xor_sync(0xffffffffu, sum, 16);
+                sum += __shfl_xor_sync(0xffffffffu, sum, 8);
+                sum += __shfl_xor_sync(0xffffffffu, sum, 4);
                 const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
-                xq_out[(int64_t) tok * F + blk * 128 + sb_loc * 32 + lane] = (int8_t) __float2int_rn(v * id);
+                const float d  = amax > 0.0f ? (1.0f / id) : 0.0f;
+                xq_out[(int64_t) tok * F + blk * 128 + sb_loc * 32 + lane] = (int8_t) roundf(v * id);
                 if (lane == 0) {
-                    xds_out[(int64_t) tok * n_sb_f + blk * 4 + sb_loc] = make_float2(d, sum);
+                    xds_out[(int64_t) tok * n_sb_f + blk * 4 + sb_loc] = __half22float2(__floats2half2_rn(d, sum));
                 }
             }
         }
@@ -1503,8 +1522,8 @@ static __global__ void __launch_bounds__(256, BN == 128 ? 1 : 2) k_q4k_var_down_
 
         const block_q4_K * b0 = (const block_q4_K *) (W + (int64_t) (r0    ) * row_b) + kb;
         const block_q4_K * b1 = (const block_q4_K *) (W + (int64_t) (r0 + 8) * row_b) + kb;
-        const float2 dm0 = __half22float2(__ldg(&b0->dm));
-        const float2 dm1 = __half22float2(__ldg(&b1->dm));
+        const half2 dm0_w = __hmul2(__ldg(&b0->dm), make_half2(1.0f, -1.0f));
+        const half2 dm1_w = __hmul2(__ldg(&b1->dm), make_half2(1.0f, -1.0f));
         const uint32_t sc0_u[3] = {
             __ldg((const uint32_t *) b0->scales + 0),
             __ldg((const uint32_t *) b0->scales + 1),
@@ -1528,10 +1547,8 @@ static __global__ void __launch_bounds__(256, BN == 128 ? 1 : 2) k_q4k_var_down_
             uint8_t sc0, m0, sc1, m1;
             q4k_get_scale_min_reg(sc0_u, sb, sc0, m0);
             q4k_get_scale_min_reg(sc1_u, sb, sc1, m1);
-            const float d0_sb = dm0.x * (float) sc0;
-            const float m0_sb = dm0.y * (float) m0;
-            const float d1_sb = dm1.x * (float) sc1;
-            const float m1_sb = dm1.y * (float) m1;
+            const float2 dm0_sb = __half22float2(__hmul2(dm0_w, make_half2((float) sc0, (float) m0)));
+            const float2 dm1_sb = __half22float2(__hmul2(dm1_w, make_half2((float) sc1, (float) m1)));
 
             uint32_t a_reg[4];
             if (sub == 0) {
@@ -1570,10 +1587,14 @@ static __global__ void __launch_bounds__(256, BN == 128 ? 1 : 2) k_q4k_var_down_
                 for (int u = 0; u < 4; ++u) {
                     const float2 ds0 = sxds[((nb + u) * 8 + 2 * t + 0) * 2 + sub];
                     const float2 ds1 = sxds[((nb + u) * 8 + 2 * t + 1) * 2 + sub];
-                    acc[nb + u][0] += magic_i2f(p[u][0]) * (d0_sb * ds0.x) - m0_sb * ds0.y;
-                    acc[nb + u][1] += magic_i2f(p[u][1]) * (d0_sb * ds1.x) - m0_sb * ds1.y;
-                    acc[nb + u][2] += magic_i2f(p[u][2]) * (d1_sb * ds0.x) - m1_sb * ds0.y;
-                    acc[nb + u][3] += magic_i2f(p[u][3]) * (d1_sb * ds1.x) - m1_sb * ds1.y;
+                    acc[nb + u][0] += (dm0_sb.x * ds0.x) * magic_i2f(p[u][0]);
+                    acc[nb + u][0] += dm0_sb.y * ds0.y;
+                    acc[nb + u][1] += (dm0_sb.x * ds1.x) * magic_i2f(p[u][1]);
+                    acc[nb + u][1] += dm0_sb.y * ds1.y;
+                    acc[nb + u][2] += (dm1_sb.x * ds0.x) * magic_i2f(p[u][2]);
+                    acc[nb + u][2] += dm1_sb.y * ds0.y;
+                    acc[nb + u][3] += (dm1_sb.x * ds1.x) * magic_i2f(p[u][3]);
+                    acc[nb + u][3] += dm1_sb.y * ds1.y;
                 }
             }
         }
@@ -1945,7 +1966,7 @@ int ggml_cuda_try_fuse_moe_prefill_var_gu(
     }
 
     const dim3 qg((unsigned) (((K >> 5) + 7) / 8), (unsigned) std::min<int64_t>(n_tok, 65535));
-    moe_pf_var::k_moe_var_quant_q8_1<<<qg, 256, 0, stream>>>((const float *) x->data, in_xq, in_xds, (int) K, (int) n_tok);
+    moe_pf_var::k_moe_var_quant_q8_1<false><<<qg, 256, 0, stream>>>((const float *) x->data, in_xq, in_xds, (int) K, (int) n_tok);
 
     const int z_blocks = (int) std::min<int64_t>(n_tok, 65535);
     moe_pf_var::k_moe_var_zero_skipped_f32<<<z_blocks, 256, 0, stream>>>(
@@ -2142,7 +2163,7 @@ bool ggml_cuda_try_moe_prefill_var_id(
         tmp_xq.alloc((size_t) n_rows * K);
         tmp_xds.alloc((size_t) n_rows * (K >> 5));
         const dim3 qg((unsigned) (((K >> 5) + 7) / 8), (unsigned) std::min<int64_t>(n_rows, 65535));
-        moe_pf_var::k_moe_var_quant_q8_1<<<qg, 256, 0, stream>>>((const float *) x->data, tmp_xq.get(), tmp_xds.get(), (int) K, (int) n_rows);
+        moe_pf_var::k_moe_var_quant_q8_1<true><<<qg, 256, 0, stream>>>((const float *) x->data, tmp_xq.get(), tmp_xds.get(), (int) K, (int) n_rows);
         xq  = tmp_xq.get();
         xds = tmp_xds.get();
     }
