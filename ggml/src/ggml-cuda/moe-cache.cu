@@ -12556,7 +12556,17 @@ bool ggml_cuda_moe_skipmass_compute(ggml_backend_cuda_context & ctx, ggml_tensor
         return true;
     }
     auto & session = *active_session;
-    GGML_ASSERT(session.device_ready.load() && session.devices.size() == 1 && session.devices[0]->logical == ctx.device);
+    if (session.devices.size() != 1 || session.devices[0]->logical != ctx.device) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            GGML_LOG_WARN("[moe-skip] expert skipping supports one device only (%zu in use); routing weights are left unchanged\n",
+                    session.devices.size());
+        }
+        session.mass_layer = -1;
+        session.mass_ids = nullptr;
+        CUDA_CHECK(cudaMemcpyAsync(op->data, op->src[0]->data, ggml_nbytes(op), cudaMemcpyDeviceToDevice, ctx.stream()));
+        return true;
+    }
     const int mode = session.skip_mode;
     GGML_ASSERT(mode >= 0);
     const float threshold = session.skip_threshold;
