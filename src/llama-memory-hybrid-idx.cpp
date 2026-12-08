@@ -1165,6 +1165,15 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
 
     lay.n_pool_real = 0;
 
+    const bool by_order   = get_kpool_by_order();
+    const bool align_zero = is_kpool_windowed();
+
+    std::array<bool, LLAMA_MAX_SEQ> seq_active  = {};
+    std::array<bool, LLAMA_MAX_SEQ> seq_scanned = {};
+    std::array<std::vector<int32_t>, LLAMA_MAX_SEQ> seq_reps_to_retain;
+
+    // Pass 1: apply suffix rollbacks, incremental SWA front evictions, and fallback rebuild diffs across all
+    // sequences first so every vanished pool releases its compact slot before Pass 2 allocates any new slots.
     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
         auto & sq = lay.seqs[s];
 
@@ -1183,12 +1192,21 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         const size_t sp_size   = filter_tree ? (sp.size() - (size_t) std::distance(sp_end, sp.end())) : sp.size();
         const bool sp_empty    = sp_size == 0;
 
+        if (sq.cells.empty() && sp_empty) {
+            continue;
+        }
+        seq_active[s] = true;
+
         const uint32_t strm = unified ? 0 : mem_idx->get_stream(s);
+        const bool same_strm = sq.strm == strm;
         bool same_origin = !sq.cells.empty() && !sp_empty &&
-                sq.pos_min == sp.begin()->first && sq.strm == strm;
+                sq.pos_min == sp.begin()->first && same_strm;
+        const bool swa_nosink_advance = is_kpool_windowed() && mem_idx->get_swa_sink() == 0 &&
+                !sq.cells.empty() && !sp_empty && same_strm && sp.begin()->first > sq.pos_min;
 
         bool suffix_rebuilt = false;
-        if (incremental && same_origin && mem_idx_stale[s] != POS_CLEAN && mem_idx_stale[s] > sq.pos_min) {
+        if (incremental && (same_origin || swa_nosink_advance) &&
+                mem_idx_stale[s] != POS_CLEAN && mem_idx_stale[s] > sq.pos_min) {
             const llama_pos stale = filter_tree ? std::min(mem_idx_stale[s], tv->pos0) : mem_idx_stale[s];
             const size_t prefix = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(stale, 0u)) - sq.cells.begin();
             const size_t keep = std::lower_bound(sq.pools.begin(), sq.pools.end(), stale,
@@ -1209,60 +1227,70 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
             suffix_rebuilt = true;
         }
 
-        const bool same_strm = sq.strm == strm;
         sq.strm = strm;
 
         if (mem_idx_stale[s] == POS_CLEAN && !sq.cells.empty() && !sp_empty && same_strm &&
-                (sq.pos_min == sp.begin()->first || (is_kpool_windowed() && mem_idx->get_swa_sink() == 0 && sp.begin()->first > sq.pos_min))) {
+                (same_origin || swa_nosink_advance)) {
             if (!filter_tree || sq.cells.back().first < tv->pos0) {
                 for (auto it = sp.upper_bound(sq.cells.back()); it != sp_end; ++it) {
                     sq.cells.push_back(*it);
                 }
             }
-            // Incremental SWA sliding-window eviction: on a windowed ring (align_zero == true), steady-state
-            // evictions only drop the oldest non-sink cells right after [0, n_swa_sink). Drop only the
-            // affected 0..few pools and shift post-sink indices instead of rebuilding all cells & pools
-            // from std::set on every draft token.
-            if (is_kpool_windowed() && !filter_tree && sq.cells.size() > sp_size) {
-                const size_t n_drop = sq.cells.size() - sp_size;
-                const llama_pos sink_pos = (llama_pos) mem_idx->get_swa_sink();
-                const size_t sink_end = sink_pos > 0
-                        ? (size_t) (std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(sink_pos, 0u)) - sq.cells.begin())
-                        : 0u;
-                const auto sp_post = sink_pos > 0 ? sp.lower_bound(std::make_pair(sink_pos, 0u)) : sp.begin();
-                const bool sink_ok = (sink_end == 0 && sp_post == sp.begin()) ||
-                        (sink_end > 0 && sp_post != sp.begin() &&
-                         sq.cells[0] == *sp.begin() && sq.cells[sink_end - 1] == *std::prev(sp_post) &&
-                         std::distance(sp.begin(), sp_post) == (ptrdiff_t) sink_end);
-                if (sink_ok && sink_end + n_drop <= sq.j_next && sink_end + n_drop < sq.cells.size() &&
-                        sp_post != sp_end && sq.cells[sink_end + n_drop] == *sp_post &&
-                        sq.cells.back() == *std::prev(sp_end)) {
-                    sq.cells.erase(sq.cells.begin() + sink_end, sq.cells.begin() + sink_end + n_drop);
-                    const size_t p_beg = (size_t) (std::lower_bound(sq.pools.begin(), sq.pools.end(), sink_end,
-                            [&](uint32_t j, size_t cut) { return (size_t) j + kpool <= cut; }) - sq.pools.begin());
-                    size_t p_end = p_beg;
-                    while (p_end < sq.pools.size() && (size_t) sq.pools[p_end] < sink_end + n_drop) {
-                        ++p_end;
-                    }
-                    if (p_end > p_beg) {
-                        if (incremental) {
-                            for (size_t k = p_beg; k < p_end; ++k) {
-                                lay.release_rep(sq.pool_cells[k]);
-                            }
-                            sq.pool_cells.erase(sq.pool_cells.begin() + p_beg, sq.pool_cells.begin() + p_end);
-                            sq.pool_end.erase(sq.pool_end.begin() + p_beg, sq.pool_end.begin() + p_end);
-                            sq.pool_idxs.erase(sq.pool_idxs.begin() + p_beg * kpool, sq.pool_idxs.begin() + p_end * kpool);
-                        }
-                        sq.pools.erase(sq.pools.begin() + p_beg, sq.pools.begin() + p_end);
-                        ++kpool_reset_gen;
-                    }
-                    for (size_t k = p_beg; k < sq.pools.size(); ++k) {
-                        sq.pools[k] -= (uint32_t) n_drop;
-                    }
-                    sq.j_next -= n_drop;
-                    sq.pos_min = sq.cells.front().first;
-                    same_origin = true;
+        }
+
+        // Incremental SWA sliding-window eviction: on a windowed ring (align_zero == true), steady-state
+        // evictions drop only the oldest non-sink cells right after [0, n_swa_sink). Run this for BOTH
+        // clean appends AND post-rollback suffix edits (draft reject + catch-up SWA wrap) so wrapped
+        // speculative rounds stay O(1) and never trigger a full rebuild or scramble compact GPU slots.
+        if (is_kpool_windowed() && !filter_tree && same_strm && !sq.cells.empty() && !sp_empty &&
+                (mem_idx_stale[s] == POS_CLEAN || suffix_rebuilt) && sq.cells.size() > sp_size) {
+            const size_t n_drop = sq.cells.size() - sp_size;
+            const llama_pos sink_pos = (llama_pos) mem_idx->get_swa_sink();
+            const size_t sink_end = sink_pos > 0
+                    ? (size_t) (std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(sink_pos, 0u)) - sq.cells.begin())
+                    : 0u;
+            const auto sp_post = sink_pos > 0 ? sp.lower_bound(std::make_pair(sink_pos, 0u)) : sp.begin();
+            const bool sink_ok = (sink_end == 0 && sp_post == sp.begin()) ||
+                    (sink_end > 0 && sp_post != sp.begin() &&
+                     sq.cells[0] == *sp.begin() && sq.cells[sink_end - 1] == *std::prev(sp_post) &&
+                     std::distance(sp.begin(), sp_post) == (ptrdiff_t) sink_end);
+            const bool in_bounds = sink_end + n_drop <= sq.j_next && sink_end + n_drop < sq.cells.size();
+            const bool stale_after_drop = mem_idx_stale[s] == POS_CLEAN ||
+                    (in_bounds && sink_end + n_drop > 0 && sq.cells[sink_end + n_drop - 1].first < mem_idx_stale[s]);
+            if (sink_ok && in_bounds && stale_after_drop &&
+                    sp_post != sp_end && sq.cells[sink_end + n_drop] == *sp_post &&
+                    sq.cells.back() == *std::prev(sp_end)) {
+                sq.cells.erase(sq.cells.begin() + sink_end, sq.cells.begin() + sink_end + n_drop);
+                const size_t p_beg = (size_t) (std::lower_bound(sq.pools.begin(), sq.pools.end(), sink_end,
+                        [&](uint32_t j, size_t cut) { return (size_t) j + kpool <= cut; }) - sq.pools.begin());
+                size_t p_end = p_beg;
+                while (p_end < sq.pools.size() && (size_t) sq.pools[p_end] < sink_end + n_drop) {
+                    ++p_end;
                 }
+                if (p_end > p_beg) {
+                    if (incremental) {
+                        for (size_t k = p_beg; k < p_end; ++k) {
+                            lay.release_rep(sq.pool_cells[k]);
+                        }
+                        sq.pool_cells.erase(sq.pool_cells.begin() + p_beg, sq.pool_cells.begin() + p_end);
+                        sq.pool_end.erase(sq.pool_end.begin() + p_beg, sq.pool_end.begin() + p_end);
+                        sq.pool_idxs.erase(sq.pool_idxs.begin() + p_beg * kpool, sq.pool_idxs.begin() + p_end * kpool);
+                    }
+                    sq.pools.erase(sq.pools.begin() + p_beg, sq.pools.begin() + p_end);
+                    ++kpool_reset_gen;
+                }
+                for (size_t k = p_beg; k < sq.pools.size(); ++k) {
+                    sq.pools[k] -= (uint32_t) n_drop;
+                }
+                if (p_beg == sq.pools.size()) {
+                    // All post-sink pools were erased: restart kpool_scan right after the last surviving pool
+                    // so sq.j_next matches a fresh kpool_scan even when < kpool trailing cells remain.
+                    sq.j_next = sq.pools.empty() ? size_t(0) : (size_t) sq.pools.back() + kpool;
+                } else {
+                    sq.j_next -= n_drop;
+                }
+                sq.pos_min = sq.cells.front().first;
+                same_origin = true;
             }
         }
 
@@ -1272,26 +1300,106 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
                 (incremental && !same_origin)) {
             if (!sq.cells.empty() || !sp.empty()) {
                 ++kpool_reset_gen;
+                if (!sq.cells.empty()) {
+                    ++kpool_full_rebuilds;
+                }
             }
             sq.cells.assign(sp.begin(), sp_end);
-            truncate(s, sq, 0, false);
-            sq.j_next  = 0;
-            sq.pos_min = sp_empty ? 0 : sp.begin()->first;
+            if (incremental && lay.has_compact() && !sq.pool_cells.empty()) {
+                // Preserve existing GPU compact slot mappings for all surviving pool reps during any fallback
+                // rebuild: release only vanished reps now (Pass 1) and retain only new reps in Pass 2 so
+                // surviving pooled keys in GPU pool_storage are never shifted or scrambled.
+                std::vector<int32_t> old_reps = std::move(sq.pool_cells);
+                sq.pools.clear();
+                sq.pool_cells.clear();
+                sq.pool_end.clear();
+                sq.pool_idxs.clear();
+                sq.j_next  = 0;
+                sq.pos_min = sp_empty ? 0 : sp.begin()->first;
+
+                kpool_scan(sq, kpool, by_order, align_zero);
+                sq.pool_cells.reserve(sq.pools.size());
+                sq.pool_end.reserve(sq.pools.size());
+                sq.pool_idxs.reserve(sq.pools.size() * kpool);
+                for (size_t i = 0; i < sq.pools.size(); ++i) {
+                    const uint32_t start = sq.pools[i];
+                    const int32_t rep = (int32_t) ((size_t) sq.strm * mem_idx->get_size() + sq.cells[start + kpool - 1].second);
+                    sq.pool_cells.push_back(rep);
+                    sq.pool_end.push_back(sq.cells[start + kpool - 1].first);
+                    for (uint32_t k = 0; k < kpool; ++k) {
+                        sq.pool_idxs.push_back((int32_t) sq.cells[start + k].second);
+                    }
+                }
+
+                std::vector<std::pair<int32_t, llama_pos>> new_sorted;
+                new_sorted.reserve(sq.pool_cells.size());
+                for (size_t i = 0; i < sq.pool_cells.size(); ++i) {
+                    new_sorted.emplace_back(sq.pool_cells[i], sq.pool_end[i]);
+                }
+                std::sort(old_reps.begin(), old_reps.end());
+                std::sort(new_sorted.begin(), new_sorted.end(),
+                        [](const auto & a, const auto & b) { return a.first < b.first; });
+                size_t io = 0, in = 0;
+                while (io < old_reps.size() && in < new_sorted.size()) {
+                    if (old_reps[io] == new_sorted[in].first) {
+                        const int32_t rep = old_reps[io];
+                        const int32_t slot = lay.compact_slot_of_rep[rep];
+                        // Break cross-stream CoW sharing if this surviving rep is stale and will be re-pooled
+                        // so compact_pool_inputs never scatters into a slot shared with another stream.
+                        const bool break_cow = mem_idx_stale[s] != POS_CLEAN &&
+                                new_sorted[in].second >= mem_idx_stale[s] &&
+                                slot >= 0 && lay.compact_slot_refs[slot] != lay.rep_count[rep];
+                        if (break_cow) {
+                            lay.release_rep(rep);
+                            seq_reps_to_retain[s].push_back(rep);
+                        }
+                        ++io;
+                        ++in;
+                    } else if (old_reps[io] < new_sorted[in].first) {
+                        lay.release_rep(old_reps[io++]);
+                    } else {
+                        seq_reps_to_retain[s].push_back(new_sorted[in++].first);
+                    }
+                }
+                while (io < old_reps.size()) {
+                    lay.release_rep(old_reps[io++]);
+                }
+                while (in < new_sorted.size()) {
+                    seq_reps_to_retain[s].push_back(new_sorted[in++].first);
+                }
+                seq_scanned[s] = true;
+            } else {
+                truncate(s, sq, 0, false);
+                sq.j_next  = 0;
+                sq.pos_min = sp_empty ? 0 : sp.begin()->first;
+            }
         }
+    }
 
-        const bool by_order   = get_kpool_by_order();
-        const bool align_zero = is_kpool_windowed();
-        kpool_scan(sq, kpool, by_order, align_zero);
+    // Pass 2: scan appended pools and retain compact slots for genuinely new reps after all Pass-1 releases.
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        if (!seq_active[s]) {
+            continue;
+        }
+        auto & sq = lay.seqs[s];
 
-        if (incremental) {
-            for (size_t i = sq.pool_cells.size(); i < sq.pools.size(); ++i) {
-                const uint32_t start = sq.pools[i];
-                const int32_t rep = (int32_t) ((size_t) sq.strm*mem_idx->get_size() + sq.cells[start + kpool - 1].second);
-                sq.pool_cells.push_back(rep);
+        if (seq_scanned[s]) {
+            for (int32_t rep : seq_reps_to_retain[s]) {
                 lay.retain_rep_slot(rep);
-                sq.pool_end.push_back(sq.cells[start + kpool - 1].first);
-                for (uint32_t k = 0; k < kpool; ++k) {
-                    sq.pool_idxs.push_back((int32_t) sq.cells[start + k].second);
+            }
+        } else {
+            kpool_scan(sq, kpool, by_order, align_zero);
+
+            if (incremental) {
+                for (size_t i = sq.pool_cells.size(); i < sq.pools.size(); ++i) {
+                    const uint32_t start = sq.pools[i];
+                    const int32_t rep = (int32_t) ((size_t) sq.strm*mem_idx->get_size() + sq.cells[start + kpool - 1].second);
+                    sq.pool_cells.push_back(rep);
+                    lay.retain_rep_slot(rep);
+                    sq.pool_end.push_back(sq.cells[start + kpool - 1].first);
+                    for (uint32_t k = 0; k < kpool; ++k) {
+                        sq.pool_idxs.push_back((int32_t) sq.cells[start + k].second);
+                    }
                 }
             }
         }
@@ -1299,6 +1407,11 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         lay.n_pool_real += (uint32_t) sq.pools.size();
 
         if (incremental && kpool_validate()) {
+            const auto & cells = mem_idx->get_cells(unified ? 0 : s);
+            const auto & sp    = cells.seq_pos_get(s);
+            const bool filter_tree = tv != nullptr && s == tv->seq;
+            const auto sp_end      = filter_tree ? sp.lower_bound(std::make_pair(tv->pos0, 0u)) : sp.end();
+            const bool sp_empty    = (filter_tree ? (sp.size() - (size_t) std::distance(sp_end, sp.end())) : sp.size()) == 0;
             kpool_layout::seq reference;
             reference.pos_min = sp_empty ? 0 : sp.begin()->first;
             reference.cells.assign(sp.begin(), sp_end);
@@ -1942,7 +2055,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool_store(ggml_tensor * new_po
         const uint32_t n_pool = get_n_kpool();
         auto * cells = ggml_new_tensor_1d(reference_ctx.get(), GGML_TYPE_I32, n_pool);
         auto * idxs = ggml_new_tensor_2d(reference_ctx.get(), GGML_TYPE_I32, kpool, n_pool);
-        auto * mask = ggml_new_tensor_2d(reference_ctx.get(), GGML_TYPE_I32, 2, ubatch->n_tokens);
+        auto * mask = ggml_new_tensor_2d(reference_ctx.get(), GGML_TYPE_I32, mem->is_kpool_windowed() ? 4 : 2, ubatch->n_tokens);
         auto * tail = ggml_new_tensor_2d(reference_ctx.get(), GGML_TYPE_I32, kpool - 1, ubatch->n_tokens);
         auto * ref_idx = ggml_dup_tensor(reference_ctx.get(), new_pool_idxs);
         auto * ref_rep = ggml_dup_tensor(reference_ctx.get(), new_pool_rep);
@@ -2122,8 +2235,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool_impl(ggml_tensor * pool_ce
 
     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_real));
     GGML_ASSERT(st.sparse_marks ? st.new_pools.size() == st.n_new_pre : st.is_new.size() == lay.n_pool_real);
-    // an I32 pool_mask is a range mask: [lo, hi) of the visible pools per token
-    GGML_ASSERT(pool_mask->ne[0] == (pool_mask->type == GGML_TYPE_I32 ? 2 : (int64_t) n_pool) && pool_mask->ne[1] == (int64_t) n_tokens);
+    // an I32 pool_mask is a range mask: [lo, hi) (ne[0]==2) or [lo0, hi0, lo1, hi1) (ne[0]==4, windowed SWA + sinks)
+    GGML_ASSERT((pool_mask->type == GGML_TYPE_I32 ? (pool_mask->ne[0] == 2 || pool_mask->ne[0] == 4) :
+            pool_mask->ne[0] == (int64_t) n_pool) && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
@@ -2390,10 +2504,72 @@ void llama_memory_hybrid_idx_context::set_input_kpool_impl(ggml_tensor * pool_ce
                 (uint32_t) (std::upper_bound(first, first + (p1 - p0), p) - first);
 
             if constexpr (std::is_same_v<T, int32_t>) {
-                // Range mask [p0, p0 + nv): covers all resident pools up to position p (on windowed MTP rings,
-                // mem_idx already retains only sink + active window cells, and mem_attn's kq_mask enforces exact SWA).
-                data[(size_t) 2*i + 0] = (int32_t) p0;
-                data[(size_t) 2*i + 1] = (int32_t) (p0 + nv);
+                const int64_t m_stride = pool_mask->ne[0];
+                uint32_t n_vis = nv;
+                if (n_swa == 0 || swa_type == LLAMA_SWA_TYPE_NONE) {
+                    data[(size_t) m_stride*i + 0] = (int32_t) p0;
+                    data[(size_t) m_stride*i + 1] = (int32_t) (p0 + nv);
+                    if (m_stride == 4) {
+                        data[(size_t) m_stride*i + 2] = (int32_t) (p0 + nv);
+                        data[(size_t) m_stride*i + 3] = (int32_t) (p0 + nv);
+                    }
+                } else {
+                    // Windowed ring exact visibility in O(log N): sinks [0, n_sink_vis) + active SWA window
+                    // [first_live, nv), excluding lazy-evicted expired pools between them bit-for-bit with F16.
+                    const auto & sq = lay.seqs[s];
+                    uint32_t n_sink_vis = 0;
+                    if (n_swa_sink > 0 && nv > 0) {
+                        uint32_t lo = 0, hi = nv;
+                        while (lo < hi) {
+                            const uint32_t mid = lo + (hi - lo) / 2;
+                            if (sq.cells[sq.pools[mid]].first < n_swa_sink) {
+                                lo = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        n_sink_vis = lo;
+                    }
+                    uint32_t first_live = n_sink_vis;
+                    {
+                        uint32_t lo = n_sink_vis, hi = nv;
+                        while (lo < hi) {
+                            const uint32_t mid = lo + (hi - lo) / 2;
+                            if (llama_hparams::is_masked_swa(n_swa, swa_type, first[mid], p)) {
+                                lo = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        first_live = lo;
+                    }
+                    if (m_stride == 4) {
+                        if (first_live == n_sink_vis) {
+                            // Contiguous (no expired gap): collapse into range 0, leave range 1 empty.
+                            data[(size_t) 4*i + 0] = (int32_t) p0;
+                            data[(size_t) 4*i + 1] = (int32_t) (p0 + nv);
+                            data[(size_t) 4*i + 2] = (int32_t) (p0 + nv);
+                            data[(size_t) 4*i + 3] = (int32_t) (p0 + nv);
+                        } else {
+                            data[(size_t) 4*i + 0] = (int32_t) p0;
+                            data[(size_t) 4*i + 1] = (int32_t) (p0 + n_sink_vis);
+                            data[(size_t) 4*i + 2] = (int32_t) (p0 + first_live);
+                            data[(size_t) 4*i + 3] = (int32_t) (p0 + nv);
+                        }
+                    } else {
+                        GGML_ASSERT(n_sink_vis == 0 && "I32[2] range mask cannot represent SWA sinks with expired gap");
+                        data[(size_t) 2*i + 0] = (int32_t) (p0 + first_live);
+                        data[(size_t) 2*i + 1] = (int32_t) (p0 + nv);
+                    }
+                    n_vis = n_sink_vis + (nv - first_live);
+                }
+                if (gm != nullptr) {
+                    const uint32_t nvc = std::min(n_vis, n_top);
+                    float * grow = gm + (size_t) i*n_sel;
+                    std::fill(grow,                      grow + (size_t) nvc*kpool,   0.0f);
+                    std::fill(grow + (size_t) nvc*kpool, grow + (size_t) n_top*kpool, -INFINITY);
+                }
+                continue;
             } else {
                 const T keep = llama_cast<T>(0.0f);
                 const T drop = llama_cast<T>(-INFINITY);
@@ -2679,7 +2855,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool_dev(
 
         const uint32_t n_tail = by_order ?
             (uint32_t) ((rank[i] + 1) % kpool) :
-            (uint32_t) ((p - sq.pos_min + 1) % (llama_pos) kpool);
+            (uint32_t) ((p - (mem->is_kpool_windowed() ? (llama_pos) 0 : sq.pos_min) + 1) % (llama_pos) kpool);
 
         for (uint32_t k = 0; k < kpool - 1; ++k) {
             int32_t cell = sentinel;

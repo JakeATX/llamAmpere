@@ -14961,9 +14961,9 @@ void ggml_compute_forward_lightning_indexer(
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
-    // (fork) a range mask, I32 [2, n_tokens]: keys [lo, hi) get 0, the others -inf
-    const bool mrange = m->type == GGML_TYPE_I32;
-    GGML_ASSERT(   m->type == GGML_TYPE_F16 || (mrange && m->ne[0] == 2));
+    // (fork) a range mask, I32 [2, n_tokens] ([lo, hi)) or I32 [4, n_tokens] ([lo0, hi0) U [lo1, hi1))
+    const int mrange = m->type == GGML_TYPE_I32 ? (int) m->ne[0] : 0;
+    GGML_ASSERT(   m->type == GGML_TYPE_F16 || mrange == 2 || mrange == 4);
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -15028,8 +15028,10 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = score + (mrange ? (ik >= m_rng[0] && ik < m_rng[1] ? 0.0f : -INFINITY) :
-                                                GGML_CPU_FP16_TO_FP32(m_row[ik]));
+                const bool m_vis = mrange != 0 &&
+                        ((ik >= m_rng[0] && ik < m_rng[1]) || (mrange == 4 && ik >= m_rng[2] && ik < m_rng[3]));
+                dst_row[ik] = score + (mrange != 0 ? (m_vis ? 0.0f : -INFINITY) :
+                                                     GGML_CPU_FP16_TO_FP32(m_row[ik]));
             }
         }
     }

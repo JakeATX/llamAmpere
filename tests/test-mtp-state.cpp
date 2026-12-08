@@ -1695,6 +1695,169 @@ static void run_qwen4exp_compact_pool(bool cuda) {
     }
     // Regroup every retained suffix pool without assuming contiguous physical cells.
     compare(capacity, capacity + 1);
+    // Wrapped multi-user MTP SWA ring regression test: verifies bit-exact logit parity (compact vs legacy AND
+    // I32[4] two-range mask vs F16 full SWA mask with lazy-evicted expired pools), sink preservation, zero full
+    // kpool rebuilds across interleaved rollback + SWA front eviction, forced Step 1D full-rebuild compact-slot
+    // preservation, and per-width catch-up plan slot reuse (zero n_diff after warmup).
+    {
+        const std::string old_range = common_get_env("LLAMA_QSA_POOL_RANGE");
+        struct range_guard {
+            std::string r;
+            ~range_guard() { common_set_env("LLAMA_QSA_POOL_RANGE", r); }
+        } rg { old_range };
+
+        auto make_wrapped_mtp = [&](bool use_compact, bool use_range) {
+            common_set_env("LLAMA_QSA_POOL_COMPACT", use_compact ? "1" : "0");
+            common_set_env("LLAMA_Q4_MTP_UB", "1");
+            common_set_env("LLAMA_QSA_POOL_RANGE", use_range ? "1" : "0");
+            auto cp = llama_context_default_params();
+            cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            cp.n_ctx = 512;
+            cp.n_batch = cp.n_ubatch = 32;
+            cp.n_seq_max = 2;
+            cp.kv_unified = true;
+            cp.n_threads = cp.n_threads_batch = 2;
+            // offload_kqv = true engages mtp_compact even on CPU models (model.dev_layer is CPU when device == nullptr).
+            cp.offload_kqv = true;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.type_k = cp.type_v = GGML_TYPE_F16;
+            cp.draft_attn_window = 32;
+            cp.draft_attn_sink = 8;
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+            require(ctx != nullptr, "create wrapped SWA MTP context");
+            auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx.get()));
+            require(mem && mem->is_kpool_windowed() && mem->has_compact_pool() == use_compact,
+                    "wrapped SWA MTP compact_pool state matches");
+            return ctx;
+        };
+
+        // Reference: legacy uncompacted + F16 full SWA mask; Candidate: compact pool + I32[4] two-range mask!
+        auto w_legacy  = make_wrapped_mtp(false, false);
+        auto w_compact = make_wrapped_mtp(true,  true);
+        const size_t h_width = llama_model_n_embd_nextn(model.get());
+
+        auto decode_mtp = [&](llama_context * ctx,
+                const std::vector<std::tuple<llama_seq_id, llama_pos, bool>> & items) {
+            common_batch batch(ctx);
+            std::vector<float> hidden(items.size() * h_width);
+            size_t n_out = 0;
+            for (size_t i = 0; i < items.size(); ++i) {
+                const auto [seq, pos, out] = items[i];
+                float * hrow = hidden.data() + i * h_width;
+                for (size_t j = 0; j < h_width; ++j) {
+                    hrow[j] = float((int) ((j * 7 + pos * 3 + seq * 11) % 23) - 11) / 23.0f;
+                }
+                const int row = batch.add(token_at(pos + seq * 13), pos, seq, out);
+                require(batch.set_embd_state(row, { hrow, 1, h_width }), "attach wrapped MTP hidden");
+                if (out) { ++n_out; }
+            }
+            require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "decode wrapped SWA MTP");
+            std::vector<float> out_logits;
+            if (n_out > 0) {
+                for (size_t i = 0; i < items.size(); ++i) {
+                    if (std::get<2>(items[i])) {
+                        const auto * logits = llama_get_logits_ith(ctx, (int32_t) i);
+                        require(logits != nullptr, "wrapped SWA MTP output row exists");
+                        out_logits.insert(out_logits.end(), logits, logits + n_vocab);
+                    }
+                }
+            }
+            return out_logits;
+        };
+
+        auto check_parity = [&](const std::vector<std::tuple<llama_seq_id, llama_pos, bool>> & items) {
+            common_set_env("LLAMA_QSA_POOL_RANGE", "0");
+            const auto exp = decode_mtp(w_legacy.get(), items);
+            common_set_env("LLAMA_QSA_POOL_RANGE", "1");
+            const auto got = decode_mtp(w_compact.get(), items);
+            require(exp.size() == got.size(), "wrapped SWA MTP output shape matches");
+            if (!exp.empty()) {
+                for (size_t i = 0; i < exp.size(); ++i) {
+                    require(std::isfinite(exp[i]) && std::isfinite(got[i]), "wrapped SWA MTP logits finite");
+                }
+                require(std::memcmp(exp.data(), got.data(), exp.size() * sizeof(float)) == 0,
+                        "wrapped SWA MTP compact+I32[4] vs legacy+F16 logits match bit-for-bit");
+            }
+        };
+
+        // 1. Staggered single-seq deep prefill (pos 0..96 on seq 0 while seq 1 is empty) so mem_idx retains
+        // ~56 lazy-evicted SWA-expired tokens between sinks [0..7] and active window [65..96] -> proves I32[4]
+        // excludes expired pools bit-for-bit with the F16 SWA mask before the ring even fills!
+        llama_pos pos_seq[2] = { 0, 0 };
+        for (int chunk = 0; chunk < 12; ++chunk) {
+            std::vector<std::tuple<llama_seq_id, llama_pos, bool>> items;
+            for (int k = 0; k < 8; ++k) {
+                items.emplace_back(0, pos_seq[0]++, false);
+            }
+            check_parity(items);
+        }
+        check_parity({ { 0, pos_seq[0]++, true } });
+
+        // Fill seq 1 past draft_attn_window + fill the 256-cell unified ring so both sequences actively wrap!
+        for (int chunk = 0; chunk < 22; ++chunk) {
+            std::vector<std::tuple<llama_seq_id, llama_pos, bool>> items;
+            for (int k = 0; k < 8; ++k) {
+                items.emplace_back(1, pos_seq[1]++, false);
+            }
+            check_parity(items);
+        }
+        check_parity({ { 0, pos_seq[0]++, true }, { 1, pos_seq[1]++, true } });
+
+        // 2. Run 40 wrapped speculative rounds with varying accept widths, seq_rm rollbacks, store_only catch-up,
+        // and multi-seq draft outputs — asserting ZERO full rebuilds and bit-exact compact+I32[4] vs legacy+F16 logits.
+        const uint64_t rebuilds_before = memory(w_compact.get())->get_kpool_full_rebuilds();
+        int n_diff_after_warmup = -1;
+        for (int r = 0; r < 40; ++r) {
+            for (int step = 0; step < 2; ++step) {
+                check_parity({
+                    { 0, pos_seq[0]++, true },
+                    { 1, pos_seq[1]++, true },
+                });
+            }
+            const llama_pos rej0 = 1 + (r % 2);
+            const llama_pos rej1 = 1 + ((r + 1) % 2);
+            pos_seq[0] -= rej0;
+            pos_seq[1] -= rej1;
+            for (auto * ctx : { w_legacy.get(), w_compact.get() }) {
+                require(llama_memory_seq_rm(llama_get_memory(ctx), 0, pos_seq[0], -1), "wrapped SWA rollback seq 0");
+                require(llama_memory_seq_rm(llama_get_memory(ctx), 1, pos_seq[1], -1), "wrapped SWA rollback seq 1");
+            }
+            const int acc0 = 1 + (r % 3);
+            const int acc1 = 1 + ((r + 2) % 3);
+            std::vector<std::tuple<llama_seq_id, llama_pos, bool>> catchup;
+            for (int k = 0; k < acc0; ++k) { catchup.emplace_back(0, pos_seq[0]++, false); }
+            for (int k = 0; k < acc1; ++k) { catchup.emplace_back(1, pos_seq[1]++, false); }
+            check_parity(catchup);
+            check_parity({
+                { 0, pos_seq[0]++, true },
+                { 1, pos_seq[1]++, true },
+            });
+            if (r == 12) {
+                n_diff_after_warmup = llama_perf_context(w_compact.get()).n_reallocs_diff;
+            }
+        }
+        const uint64_t rebuilds_after = memory(w_compact.get())->get_kpool_full_rebuilds();
+        require(rebuilds_after == rebuilds_before, "wrapped SWA speculative rounds perform zero full kpool rebuilds");
+        const int n_diff_final = llama_perf_context(w_compact.get()).n_reallocs_diff;
+        require(n_diff_final == n_diff_after_warmup, "wrapped SWA multi-width catch-up causes zero n_diff reallocs after warmup");
+
+        // 3. Force an actual Step 1D fallback full rebuild (removing at pos 0 changes pos_min -> same_origin == false)
+        // and verify surviving compact slots still match legacy+F16 bit-for-bit!
+        for (auto * ctx : { w_legacy.get(), w_compact.get() }) {
+            require(llama_memory_seq_rm(llama_get_memory(ctx), 0, 0, 2), "wrapped SWA pos_min edit to force Step 1D");
+        }
+        check_parity({
+            { 0, pos_seq[0]++, true },
+            { 1, pos_seq[1]++, true },
+        });
+        const uint64_t rebuilds_forced = memory(w_compact.get())->get_kpool_full_rebuilds();
+        require(rebuilds_forced > rebuilds_after, "wrapped SWA pos_min edit exercised Step 1D fallback rebuild");
+        printf("PASS wrapped SWA compact+I32[4] MTP %s rounds=40 full_rebuilds=%llu forced_step1d=%llu n_diff_post_warmup=%d->%d\n",
+                cuda ? "GPU" : "CPU", (unsigned long long) (rebuilds_after - rebuilds_before),
+                (unsigned long long) (rebuilds_forced - rebuilds_after),
+                n_diff_after_warmup, n_diff_final);
+    }
+
     common_set_env("LLAMA_QSA_POOL_COMPACT", old_env);
     printf("PASS compact pool %s rows=%zu exact_values=%zu max_logit_error=%.9g restore_error=%.9g cache_bytes=%zu->%zu\n",
             cuda ? "GPU" : "CPU", rows, exact, max_error, restore_error, legacy_bytes, compact_bytes);

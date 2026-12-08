@@ -139,6 +139,7 @@ public:
 
     const kpool_layout & kpool_layout_update(const llama_kv_cache::tree1seq_view * tv = nullptr);
     const kpool_layout & kpool_layout_get() const;
+    uint64_t get_kpool_full_rebuilds() const { return kpool_full_rebuilds; }
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
@@ -176,7 +177,8 @@ private:
     ggml_backend_buffer_ptr dev_kpool_buffer;
     ggml_tensor *           dev_pool_cells   = nullptr;
     ggml_tensor *           dev_pool_idxs    = nullptr;
-    uint64_t                kpool_reset_gen  = 1;
+    uint64_t                kpool_reset_gen     = 1;
+    uint64_t                kpool_full_rebuilds = 0;
     std::array<uint32_t, LLAMA_MAX_SEQ> kpool_seq_dirty_from = [] {
         std::array<uint32_t, LLAMA_MAX_SEQ> a;
         a.fill(UINT32_MAX);

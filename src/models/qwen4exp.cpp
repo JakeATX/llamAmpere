@@ -1949,8 +1949,10 @@ public:
                 for (uint32_t row = 0; ip >= 0 && row < ubatch->n_tokens; ++row) {
                     bool visible;
                     if (pool_mask->type == GGML_TYPE_I32) {
-                        const auto * range = (const int32_t *) pool_mask->data + 2*row;
-                        visible = ip >= range[0] && ip < range[1];
+                        const int64_t stride = pool_mask->ne[0];
+                        const auto * range = (const int32_t *) pool_mask->data + stride*row;
+                        visible = (ip >= range[0] && ip < range[1]) ||
+                                (stride == 4 && ip >= range[2] && ip < range[3]);
                     } else {
                         GGML_ASSERT(pool_mask->type == GGML_TYPE_F16);
                         const auto * mask = (const ggml_fp16_t *) ((const char *) pool_mask->data + row*pool_mask->nb[1]);
@@ -2926,7 +2928,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         // TREE1SEQ: per-column ancestor candidate pools are non-contiguous, so use the F16 mask while a tree is live.
         const char * e_pool_range = std::getenv("LLAMA_QSA_POOL_RANGE");
         const bool pool_range = !tree_live && (e_pool_range != nullptr ? std::atoi(e_pool_range) != 0 : (qsa_cuda && cparams.offload_kqv));
-        inp->pool_mask  = pool_range ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens) :
+        const bool is_swa_idx = mctx_hyb->get_idx() != nullptr && mctx_hyb->get_idx()->get_n_swa() > 0;
+        const int64_t range_ne0 = is_swa_idx ? 4 : 2;
+        inp->pool_mask  = pool_range ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, range_ne0, n_tokens) :
                                        ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
         inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
         ggml_set_input(inp->pool_mask);
@@ -3219,6 +3223,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
             live = ggml_mul(ctx0,
                     ggml_clamp(ctx0, ggml_scale_bias(ctx0, ggml_sub(ctx0, rank, lo), 1.0f, 1.0f), 0.0f, 1.0f),
                     ggml_clamp(ctx0, ggml_neg(ctx0, ggml_sub(ctx0, rank, hi)), 0.0f, 1.0f));
+            if (inp_kpool->pool_mask->ne[0] == 4) {
+                ggml_tensor * lo1 = ggml_view_1d(ctx0, range, 1, 2*sizeof(float));
+                ggml_tensor * hi1 = ggml_view_1d(ctx0, range, 1, 3*sizeof(float));
+                ggml_tensor * live1 = ggml_mul(ctx0,
+                        ggml_clamp(ctx0, ggml_scale_bias(ctx0, ggml_sub(ctx0, rank, lo1), 1.0f, 1.0f), 0.0f, 1.0f),
+                        ggml_clamp(ctx0, ggml_neg(ctx0, ggml_sub(ctx0, rank, hi1)), 0.0f, 1.0f));
+                live = ggml_clamp(ctx0, ggml_add(ctx0, live, live1), 0.0f, 1.0f);
+            }
         } else {
             live = ggml_reshape_1d(ctx0, ggml_cast(ctx0, inp_kpool->pool_mask, GGML_TYPE_F32), n_pool);
             live = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live, 1.0f, 1.0f), 0.0f, 1.0f);

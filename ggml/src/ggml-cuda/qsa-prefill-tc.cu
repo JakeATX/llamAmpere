@@ -1162,9 +1162,11 @@ bool ggml_cuda_qsa_prefill_tc_indexer_try(
         const char * wmma    = std::getenv("GGML_CUDA_LID_WMMA");
         const char * split16 = std::getenv("GGML_CUDA_LID_SPLIT16");
         const char * exact   = std::getenv("GGML_CUDA_LID_EXACT");
+        // Allow Wave 2B TC QSA prefill when llama-moe-arena auto-sets GGML_CUDA_LID_EXACT=1;
+        // only yield to diagnostic exact_mode==2 or explicit WMMA/SPLIT16 overrides.
         return (wmma != nullptr && wmma[0] == '1') ||
                (split16 != nullptr && std::atoi(split16) > 0) ||
-               (exact != nullptr && std::atoi(exact) > 0);
+               (exact != nullptr && std::atoi(exact) == 2);
     }();
     if (lid_override) {
         return false;

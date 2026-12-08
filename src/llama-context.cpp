@@ -8695,9 +8695,18 @@ build_graph:
             //   slots 18..33 = standalone catch-up (n_outputs=0, width 1..16)
             //   slot 1       = sequential draft steps 1..N (n_outputs=1, h_device)
             want = (n_outputs == 1 ? 1 : 17) + (int) ubatch.n_tokens;
-        } else if (llama_q4s_pipestop_enabled() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                !cparams.mtp_chain && n_outputs == 0 && ubatch.n_tokens >= 2 && ubatch.n_tokens <= 16) {
-            // Q4S-PIPESTOP: keep one allocated catch-up graph per verify width (slots 2..16; slot 0 = prompt/other, slot 1 = draft)
+        } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                !cparams.mtp_chain && !(llama_q4s_win_enabled() && model.arch == LLM_ARCH_QWEN4EXP) &&
+                n_outputs == 0 && ubatch.n_tokens >= 2 && ubatch.n_tokens <= 32 &&
+                [] {
+                    static const int env_mode = [] {
+                        const char * v = getenv("LLAMA_MTP_CATCHUP_PLAN_SLOTS");
+                        return v == nullptr ? -1 : (strcmp(v, "0") == 0 ? 0 : 1);
+                    }();
+                    return env_mode == 1 || (env_mode < 0); // default on; LLAMA_MTP_CATCHUP_PLAN_SLOTS=0 disables
+                }()) {
+            // Keep one allocated catch-up graph plan per accept width (slots 2..32; slot 0 = prompt/other, slot 1 = draft;
+            // shares the exact same GPU compute buffer, eliminating multi-user catch-up n_diff reallocations).
             want = (int) ubatch.n_tokens;
         } else if (dflash2_plan_slots_env && is_dflash2_model && !cparams.training) {
             if ((ubatch.embd || ubatch.embd_row) && ubatch.n_tokens >= 1 && ubatch.n_tokens <= 24) {
@@ -8725,15 +8734,15 @@ build_graph:
                 if (llama_log_once(dgraph_logged)) {
                     LLAMA_LOG_INFO("%s: DSpark DGRAPH ENGAGED (LLAMA_DSPARK_DGRAPH=1): one kept drafter graph per inject row count / walk depth\n", __func__);
                 }
-            } else if (llama_q4s_win_enabled() && dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
+            } else if (llama_q4s_win_enabled() && model.arch == LLM_ARCH_QWEN4EXP && dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
                 static std::atomic<int> win_dft_slots_logged{-1};
                 if (llama_log_once(win_dft_slots_logged)) {
                     LLAMA_LOG_INFO("%s: [Q4S-WIN] MTP per-width CUDA graph plan slots enabled (slots 2..33)\n", __func__);
                 }
-            } else if (llama_q4s_pipestop_enabled() && dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
+            } else if (dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
                 static std::atomic<int> catchup_slots_logged{-1};
                 if (llama_log_once(catchup_slots_logged)) {
-                    LLAMA_LOG_INFO("%s: [Q4S-PIPESTOP] MTP per-width catch-up graph plan slots enabled (slots 2..16)\n", __func__);
+                    LLAMA_LOG_INFO("%s: MTP per-width catch-up graph plan slots enabled (slots 2..32; LLAMA_MTP_CATCHUP_PLAN_SLOTS=0 disables)\n", __func__);
                 }
             } else if (dg_slot >= 2 && model.arch == LLM_ARCH_QWEN4EXP) {
                 static std::atomic<int> chain_slots_logged{-1};
