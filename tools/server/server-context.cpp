@@ -41,6 +41,7 @@
 #include "speculative-copy.h"
 #include "speculative-copy-ctl.h"
 #include "speculative-copy-snap.h"
+#include "speculative-hybrid-ngram.h"
 #include "speculative-lookconf.h"
 #include "speculative-cost-depth.h"
 #include "preset.h"
@@ -688,6 +689,11 @@ static common_speculative_output_limits server_output_limits(const common_params
     n_max += common_speculative_copy_tail(&params.speculative);
     // copy-first: a span round verifies up to copy_first tokens instead of the block
     n_max = std::max(n_max, params.speculative.copy_first);
+    // hybrid 4-gram relay: size verify output rows for AIMD span width on 1u; on multi-user stay within the drafter's own width
+    const int32_t hm_max = common_speculative_hybrid_ngram_max(&params.speculative);
+    if (hm_max > 0 && params.n_parallel <= 1) {
+        n_max = std::max(n_max, hm_max);
+    }
 
     auto result = common_speculative_get_output_limits(common_context_n_batch(params), params.n_parallel, n_max);
 
@@ -3261,6 +3267,8 @@ private:
     int32_t spec_tree_n = 0; // UZU-1T: extra verify paths per round (LLAMA_SPEC_TREE, after the config checks)
     bool spec_tree1seq = false; // TREE1SEQ (LLAMA_TREE1SEQ=1): those paths verify in the slot's own sequence
     bool spec_q4s_tree = false; // Q4S-TREE (LLAMA_Q4S_TREE=1): MTP 1-seq multi-leaf tree verify
+    int32_t spec_hybrid_ngram_max     = 0;    // cached max hybrid 4-gram span from load_model() (0 = off)
+    bool    spec_hybrid_ngram_rs_wide = true; // cached LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE from load_model()
     bool    spec_leaf_on = false; // TREELITE-b: one leaf per round in the chain's sequence (LLAMA_SPEC_TREE_LIGHT, after the config checks)
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
@@ -3719,9 +3727,10 @@ private:
                     params.n_seq_tree = 0;
                     SRV_INF("[TREE1SEQ] requested: tree verify in one sequence, max %d columns per round\n", common_tree1seq_cols());
                 }
-                params.speculative.copy_tail  = 0;
-                params.speculative.copy_first = 0;
-                SRV_INF("tree verify: on, %d extra paths per round, max %d children per node (copy mode and copy-first off)\n",
+                params.speculative.copy_tail    = 0;
+                params.speculative.copy_first   = 0;
+                params.speculative.hybrid_ngram = 0;
+                SRV_INF("tree verify: on, %d extra paths per round, max %d children per node (copy mode, copy-first and hybrid-ngram off)\n",
                         spec_tree_n, common_spec_tree_branch());
             }
         }
@@ -3745,12 +3754,13 @@ private:
                 SRV_WRN("light tree verify (LLAMA_SPEC_TREE_LIGHT=1) refused: %s; drafts stay chains\n", why);
             } else {
                 spec_leaf_on = true;
-                params.speculative.copy_tail  = 0;
-                params.speculative.copy_first = 0;
+                params.speculative.copy_tail    = 0;
+                params.speculative.copy_first   = 0;
+                params.speculative.hybrid_ngram = 0;
                 if (common_spec_tree_light_check() == 3) {
-                    SRV_INF("%s", "light tree verify: on, noise-floor check mode (chain row re-decoded across ubatch widths; copy mode and copy-first off)\n");
+                    SRV_INF("%s", "light tree verify: on, noise-floor check mode (chain row re-decoded across ubatch widths; copy mode, copy-first and hybrid-ngram off)\n");
                 } else {
-                    SRV_INF("light tree verify: on, one leaf per round, at most %d verify rows, min gain %.3f (copy mode and copy-first off)\n",
+                    SRV_INF("light tree verify: on, one leaf per round, at most %d verify rows, min gain %.3f (copy mode, copy-first and hybrid-ngram off)\n",
                             common_spec_tree_light_rows(), common_spec_tree_light_min());
                 }
             }
@@ -3838,6 +3848,8 @@ private:
         }
 
         params_base = params_load;
+        spec_hybrid_ngram_max     = common_speculative_hybrid_ngram_max(&params_base.speculative);
+        spec_hybrid_ngram_rs_wide = common_spec_hybrid_ngram_params::rs_wide_enabled();
         server_split_overlap_plan(params_base);
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
@@ -9719,6 +9731,36 @@ private:
                                     (int32_t) std::min<size_t>(spec_prompt->size(), (size_t) std::max(0, (int) slot.task->n_tokens()));
                         }
 
+                        // hybrid 4-gram prompt-lookup relay: works for both single-user and multi-user,
+                        // respecting context/request/output/budget caps and RS rollback limits
+                        {
+                            int32_t hm_cap = 0;
+                            int32_t hm_rs_cap = -1;
+                            if (spec_hybrid_ngram_max > 0) {
+                                const int32_t out_per_slot = generating.size() > 1
+                                    ? std::min(params_base.n_outputs_max_per_seq,
+                                            params_base.n_outputs_max / (int32_t) generating.size())
+                                    : params_base.n_outputs_max_per_seq;
+                                hm_cap = std::min(n_draft_max, spec_hybrid_ngram_max);
+                                hm_cap = std::min(hm_cap, std::max(0, out_per_slot - 1));
+                                if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                                    hm_rs_cap = (int32_t) llama_n_rs_seq(ctx_tgt);
+                                    // Keep multi-user RS batches strictly in-place (no replay stalls on peer slots)
+                                    // and also cap when RS wide streak is disabled or draft context is recurrent.
+                                    if (generating.size() > 1 ||
+                                            !spec_hybrid_ngram_rs_wide ||
+                                            (ctx_dft && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
+                                        hm_cap = std::min(hm_cap, hm_rs_cap);
+                                    }
+                                } else if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+                                    hm_cap = 0;
+                                }
+                            }
+                            auto & dp_hm = common_speculative_get_draft_params(spec.get(), slot.id);
+                            dp_hm.n_hybrid_ngram_max    = hm_cap;
+                            dp_hm.n_hybrid_ngram_rs_cap = hm_rs_cap;
+                        }
+
                         drafting.push_back(&slot);
                     }
                 }
@@ -9843,6 +9885,10 @@ private:
                 if (use_ckpt_tgt && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
                     slot.spec_wide_rounds += 1;
                     slot.spec_kb_rounds   += keep_base ? 1 : 0;
+                }
+
+                if ((use_ckpt_tgt || use_ckpt_dft) && ckpt.data_spec.empty()) {
+                    common_speculative_get_state(spec.get(), slot.id, ckpt.data_spec);
                 }
 
                 if (keep_base) {

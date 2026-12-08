@@ -750,6 +750,10 @@ bool common_speculative_fallback_qwen4_mtp(common_params & params) {
         int32_t n_max = common_speculative_n_max(&spec);
         n_max += std::max<int32_t>(0, spec.copy_tail);
         n_max = std::max<int32_t>(n_max, std::max<int32_t>(0, spec.copy_first));
+        const int32_t hm_max = common_speculative_hybrid_ngram_max(&spec);
+        if (hm_max > 0 && params.n_parallel <= 1) {
+            n_max = std::max<int32_t>(n_max, hm_max);
+        }
         const auto limits = common_speculative_get_output_limits(common_context_n_batch(params), params.n_parallel, n_max);
         params.n_outputs_max         = std::max<int32_t>(1, limits.total);
         params.n_outputs_max_per_seq = std::max<int32_t>(1, limits.per_seq);

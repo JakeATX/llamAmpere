@@ -205,6 +205,7 @@ enum common_params_speculative_user_field : uint32_t {
     COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING       = 1 << 6, // --spec-draft-sampling
     COMMON_PARAMS_SPECULATIVE_USER_COPY_FIRST           = 1 << 7, // --spec-copy-first
     COMMON_PARAMS_SPECULATIVE_USER_COPY_JSON            = 1 << 8, // --spec-copy-json
+    COMMON_PARAMS_SPECULATIVE_USER_HYBRID_NGRAM         = 1 << 9, // --[no-]spec-hybrid-ngram
 };
 
 // Grammar type enumeration
@@ -544,6 +545,11 @@ struct common_params_speculative {
     // --spec-copy-json / LLAMA_SPEC_COPY_JSON=1 (default off): JSON-escape-aware 8-gram copy-spec for tool calls /
     // structured code edits when exact token copy-first misses on \n / \" / \\ escaping or BPE boundary shifts.
     bool    copy_json  = false;
+
+    // --spec-hybrid-ngram / --no-spec-hybrid-ngram (LLAMA_SPEC_HYBRID_NGRAM=0/1):
+    // per-slot 4-gram prompt-lookup relay ahead of DFlash2 / built-in MTP / DSpark with AIMD sizing and cooldown.
+    // -1 = auto, 0 = off, 1 = on.
+    int32_t hybrid_ngram = -1;
 
     // Auto-enabled DFlash 2 companion state for qwen4exp: retains pre-auto settings so VRAM fit can cleanly
     // fall back to built-in MTP if headroom is tight (zero error on small cards or multi-user deep ctx).

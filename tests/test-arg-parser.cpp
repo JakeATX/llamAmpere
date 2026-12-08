@@ -2424,6 +2424,64 @@ static void test(void) {
         std::filesystem::remove_all(tmp_dir);
     }
 
+    // --spec-hybrid-ngram / --no-spec-hybrid-ngram / LLAMA_ARG_SPEC_HYBRID_NGRAM / LLAMA_SPEC_HYBRID_NGRAM
+    {
+        printf("test-arg-parser: test --spec-hybrid-ngram\n");
+        unsetenv("LLAMA_ARG_SPEC_HYBRID_NGRAM");
+        unsetenv("LLAMA_ARG_NO_SPEC_HYBRID_NGRAM");
+        unsetenv("LLAMA_SPEC_HYBRID_NGRAM");
+        {
+            common_params p;
+            std::vector<std::string> args = {"binary_name"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.hybrid_ngram == -1);
+            assert(!(p.speculative.user_set & COMMON_PARAMS_SPECULATIVE_USER_HYBRID_NGRAM));
+        }
+        {
+            common_params p;
+            std::vector<std::string> args = {"binary_name", "--spec-hybrid-ngram"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.hybrid_ngram == 1);
+            assert(p.speculative.user_set & COMMON_PARAMS_SPECULATIVE_USER_HYBRID_NGRAM);
+        }
+        {
+            common_params p;
+            std::vector<std::string> args = {"binary_name", "--no-spec-hybrid-ngram"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.hybrid_ngram == 0);
+            assert(p.speculative.user_set & COMMON_PARAMS_SPECULATIVE_USER_HYBRID_NGRAM);
+        }
+        {
+            common_set_env("LLAMA_ARG_SPEC_HYBRID_NGRAM", "1");
+            common_params p;
+            std::vector<std::string> args = {"binary_name"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.hybrid_ngram == 1);
+            common_params p_off;
+            std::vector<std::string> args_off = {"binary_name", "--no-spec-hybrid-ngram"};
+            assert(common_params_parse(args_off.size(), list_str_to_char(args_off).data(), p_off, LLAMA_EXAMPLE_SERVER));
+            assert(p_off.speculative.hybrid_ngram == 0);
+            unsetenv("LLAMA_ARG_SPEC_HYBRID_NGRAM");
+        }
+        {
+            common_set_env("LLAMA_SPEC_HYBRID_NGRAM", "0");
+            common_params p;
+            std::vector<std::string> args = {"binary_name"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.hybrid_ngram == -1); // resolved by speculative init via LLAMA_SPEC_HYBRID_NGRAM
+            p.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH };
+            assert(common_speculative_hybrid_ngram_max(&p.speculative) == 0);
+            common_params p_on;
+            std::vector<std::string> args_on = {"binary_name", "--spec-hybrid-ngram"};
+            assert(common_params_parse(args_on.size(), list_str_to_char(args_on).data(), p_on, LLAMA_EXAMPLE_SERVER));
+            p_on.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH };
+            assert(common_speculative_hybrid_ngram_max(&p_on.speculative) > 0);
+            unsetenv("LLAMA_SPEC_HYBRID_NGRAM");
+            // Default ON when unset
+            assert(common_speculative_hybrid_ngram_max(&p.speculative) > 0);
+        }
+    }
+
     printf("test-arg-parser: test download functions\n\n");
     const char * GOOD_URL = "http://ggml.ai/";
     const char * BAD_URL  = "http://ggml.ai/404";
