@@ -432,6 +432,124 @@ static void test_500k_scaling_and_latency(void) {
     assert(per_lookup_us < 20.0); // generous ceiling even on slow/debug CI; typically < 0.2 us
 }
 
+static void test_deep_context_dflash_cold_min(void) {
+    // 1. Default DFlash config from_env: cold_min=8 (<32K), deep_cold_min=16 (>=32K), hot_min=4
+    const auto cfg_df = common_spec_hybrid_ngram_params::from_env(/*cli_setting=*/ 1, /*default_on=*/ true, /*is_dflash=*/ true);
+    assert(cfg_df.enabled);
+    assert(cfg_df.cold_min == 8);
+    assert(cfg_df.deep_cold_ctx == 32768);
+    assert(cfg_df.deep_cold_min == 16);
+    assert(cfg_df.hot_min == 4);
+    assert(cfg_df.effective_cold_min(32767) == 8);
+    assert(cfg_df.effective_cold_min(32768) == 16);
+    assert(cfg_df.effective_cold_min(100000) == 16);
+
+    // Non-DFlash (e.g. built-in MTP / DSpark): stays at cold_min=8 across all depths
+    const auto cfg_mtp = common_spec_hybrid_ngram_params::from_env(/*cli_setting=*/ 1, /*default_on=*/ true, /*is_dflash=*/ false);
+    assert(cfg_mtp.cold_min == 8);
+    assert(cfg_mtp.deep_cold_min == 0);
+    assert(cfg_mtp.effective_cold_min(32767) == 8);
+    assert(cfg_mtp.effective_cold_min(32768) == 8);
+    assert(cfg_mtp.effective_cold_min(100000) == 8);
+
+    // 2. Short context (< 32K): 8-token match triggers immediately on DFlash
+    {
+        common_spec_hybrid_ngram_state st;
+        st.reset();
+        toks h(4096);
+        for (int32_t i = 0; i < (int32_t) h.size(); ++i) {
+            h[(size_t) i] = 100000 + i;
+        }
+        // Plant an 8-gram repeat (7 tokens in history + id_last)
+        for (int i = 0; i < 7; ++i) {
+            h.push_back(h[(size_t) (100 + i)]);
+        }
+        assert(h.size() < 32768);
+        toks s_short = st.propose(cfg_df, h.data(), (int32_t) h.size(), h[107], 31, /*rs_cap=*/ 7);
+        assert(s_short.size() == 7 && s_short[0] == h[108]);
+    }
+
+    // 3. Deep context (>= 32K) on DFlash:
+    //    - 8-gram and 15-gram cold matches MUST miss (eliminates false positives at 100K)
+    //    - 16-gram cold match MUST hit
+    //    - Once locked (hot=true), 4-gram match MUST re-lock immediately (hot_min=4)
+    //    - Poor accept drops hot, sets cooled_last during cooldown, and reverts to 16-gram cold threshold
+    {
+        common_spec_hybrid_ngram_state st;
+        st.reset();
+        toks base(32768);
+        for (int32_t i = 0; i < (int32_t) base.size(); ++i) {
+            base[(size_t) i] = 200000 + i;
+        }
+
+        // 8-gram at >= 32K while cold -> MISS
+        toks h8 = base;
+        for (int i = 0; i < 7; ++i) {
+            h8.push_back(base[(size_t) (500 + i)]);
+        }
+        assert(st.propose(cfg_df, h8.data(), (int32_t) h8.size(), base[507], 31, /*rs_cap=*/ 7).empty());
+        assert(!st.cooled_last);
+
+        // 15-gram at >= 32K while cold -> MISS
+        toks h15 = base;
+        for (int i = 0; i < 14; ++i) {
+            h15.push_back(base[(size_t) (500 + i)]);
+        }
+        assert(st.propose(cfg_df, h15.data(), (int32_t) h15.size(), base[514], 31, /*rs_cap=*/ 7).empty());
+
+        // 16-gram at >= 32K while cold -> HIT (k_start = 7)
+        toks h16 = base;
+        for (int i = 0; i < 15; ++i) {
+            h16.push_back(base[(size_t) (500 + i)]);
+        }
+        toks s16 = st.propose(cfg_df, h16.data(), (int32_t) h16.size(), base[515], 31, /*rs_cap=*/ 7);
+        assert(s16.size() == 7 && s16[0] == base[516]);
+        st.on_draft(7);
+        st.on_accept(cfg_df, 7);
+        assert(st.hot);
+
+        // Now hot=true: pure 4-gram at >= 32K MUST re-lock immediately!
+        toks h4 = h16;
+        h4.push_back(999999); // break suffix
+        for (int i = 0; i < 3; ++i) {
+            h4.push_back(base[(size_t) (700 + i)]);
+        }
+        toks s4 = st.propose(cfg_df, h4.data(), (int32_t) h4.size(), base[703], 31, /*rs_cap=*/ 7);
+        assert(s4.size() == 7 && s4[0] == base[704]);
+        st.on_draft(7);
+        // Decent partial accept (5/7, end of copied block) at >= 32K: no cooldown, drops hot cleanly
+        st.on_accept(cfg_df, 5);
+        assert(!st.hot && st.cool == 0 && st.n_fail == 0);
+
+        // Re-lock with 16-gram, then verify 1 miss round decays hot at >= 32K
+        s16 = st.propose(cfg_df, h16.data(), (int32_t) h16.size(), base[515], 31, /*rs_cap=*/ 7);
+        assert(s16.size() == 7);
+        st.on_draft(7);
+        st.on_accept(cfg_df, 7);
+        assert(st.hot && st.hot_ttl == 1);
+        assert(st.propose(cfg_df, h15.data(), (int32_t) h15.size(), 999998, 31, /*rs_cap=*/ 7).empty());
+        assert(!st.hot);
+
+        // Re-lock with 16-gram, then poor accept (1/7 < 50%): drops hot and enters cooldown
+        s16 = st.propose(cfg_df, h16.data(), (int32_t) h16.size(), base[515], 31, /*rs_cap=*/ 7);
+        assert(s16.size() == 7);
+        st.on_draft(7);
+        st.on_accept(cfg_df, 1);
+        assert(!st.hot && st.cool == 4);
+
+        // During cooldown: cooled_last is set and even 16-gram misses
+        for (int i = 0; i < 4; ++i) {
+            assert(st.propose(cfg_df, h16.data(), (int32_t) h16.size(), base[515], 31, /*rs_cap=*/ 7).empty());
+            assert(st.cooled_last);
+        }
+        // After cooldown expires, cooled_last clears and 15-gram still misses while cold
+        assert(st.propose(cfg_df, h15.data(), (int32_t) h15.size(), base[514], 31, /*rs_cap=*/ 7).empty());
+        assert(!st.cooled_last);
+    }
+
+    printf("  test_deep_context_dflash_cold_min OK\n");
+}
+
 static void test_spec_max_helper(void) {
     common_params_speculative sp;
     sp.hybrid_ngram = 0;
@@ -460,6 +578,7 @@ int main(void) {
     test_index_correctness_and_edge_cases();
     test_per_slot_isolation();
     test_aimd_cooldown_and_hot_decay();
+    test_deep_context_dflash_cold_min();
     test_500k_scaling_and_latency();
     test_spec_max_helper();
     printf("test-spec-hybrid-ngram: ALL TESTS PASSED\n");

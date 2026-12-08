@@ -8621,33 +8621,33 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
     }
 
-    if (!params.has_synth()) {
-        const auto hcfg = common_spec_hybrid_ngram_params::from_env(params.hybrid_ngram);
-        if (hcfg.enabled) {
-            for (auto & impl : result->impls) {
-                if (common_speculative_hybrid_ngram_ok(impl->type)) {
-                    result->hybrid_ngram_impl = impl.get();
-                    break;
-                }
+    if (!params.has_synth() && common_spec_hybrid_ngram_params::resolve_enabled(params.hybrid_ngram)) {
+        for (auto & impl : result->impls) {
+            if (common_speculative_hybrid_ngram_ok(impl->type)) {
+                result->hybrid_ngram_impl = impl.get();
+                break;
             }
-            if (result->hybrid_ngram_impl != nullptr) {
-                result->hybrid_ngram = hcfg;
-                result->hybrid_ngram_state.assign(n_seq, common_spec_hybrid_ngram_state());
-                for (auto & hs : result->hybrid_ngram_state) {
-                    hs.reset();
-                }
-                if (result->last_copy.size() < n_seq) {
-                    result->last_copy.assign(n_seq, 0);
-                }
-                LOG_INF("%s: hybrid 4-gram relay (--spec-hybrid-ngram): ENGAGED (drafter %s, cold_min=%d, hot_min=%d, "
-                        "k_start=%d, k_step=%d, k_max=%d, rs_streak=%d, wide_min_toks=%d, wide_cool=%d, cool=%d, rs_wide=%s, slots=%u)\n",
-                        __func__, common_speculative_type_to_str(result->hybrid_ngram_impl->type).c_str(),
-                        hcfg.cold_min, hcfg.hot_min, hcfg.k_start, hcfg.k_step, hcfg.k_max,
-                        hcfg.rs_step_streak, hcfg.rs_wide_min_toks, hcfg.wide_cool_base, hcfg.cool_base,
-                        hcfg.rs_wide ? "on" : "off", n_seq);
-            } else {
-                LOG_INF("%s: hybrid 4-gram relay (--spec-hybrid-ngram): not engaged (no compatible neural drafter)\n", __func__);
+        }
+        if (result->hybrid_ngram_impl != nullptr) {
+            const bool is_dflash = result->hybrid_ngram_impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+            const auto hcfg = common_spec_hybrid_ngram_params::from_env(params.hybrid_ngram, /*default_on=*/ true, is_dflash);
+            result->hybrid_ngram = hcfg;
+            result->hybrid_ngram_state.assign(n_seq, common_spec_hybrid_ngram_state());
+            for (auto & hs : result->hybrid_ngram_state) {
+                hs.reset();
             }
+            if (result->last_copy.size() < n_seq) {
+                result->last_copy.assign(n_seq, 0);
+            }
+            LOG_INF("%s: hybrid 4-gram relay (--spec-hybrid-ngram): ENGAGED (drafter %s, cold_min=%d, deep_cold_min=%d@>=%d, hot_min=%d, "
+                    "k_start=%d, k_step=%d, k_max=%d, rs_streak=%d, wide_min_toks=%d, wide_cool=%d, cool=%d, rs_wide=%s, slots=%u)\n",
+                    __func__, common_speculative_type_to_str(result->hybrid_ngram_impl->type).c_str(),
+                    hcfg.cold_min, hcfg.effective_cold_min(hcfg.deep_cold_ctx > 0 ? hcfg.deep_cold_ctx : 0), hcfg.deep_cold_ctx,
+                    hcfg.hot_min, hcfg.k_start, hcfg.k_step, hcfg.k_max,
+                    hcfg.rs_step_streak, hcfg.rs_wide_min_toks, hcfg.wide_cool_base, hcfg.cool_base,
+                    hcfg.rs_wide ? "on" : "off", n_seq);
+        } else {
+            LOG_INF("%s: hybrid 4-gram relay (--spec-hybrid-ngram): not engaged (no compatible neural drafter)\n", __func__);
         }
     }
 
@@ -9145,7 +9145,8 @@ void common_speculative_draft(common_speculative * spec) {
                 continue;
             }
             auto & hs = spec->hybrid_ngram_state[i];
-            hs.active_n = 0;
+            hs.active_n    = 0;
+            hs.cooled_last = false;
             if (dp.prompt != nullptr && dp.n_hybrid_ngram_max > 0) {
                 llama_tokens span = hs.propose(spec->hybrid_ngram, dp.prompt->data(), (int32_t) dp.prompt->size(),
                         dp.id_last, dp.n_hybrid_ngram_max, dp.n_hybrid_ngram_rs_cap);
@@ -9311,7 +9312,18 @@ void common_speculative_draft(common_speculative * spec) {
                 }
                 continue;
             }
-            const int32_t want = dp.n_first_max > 0 && dp.prompt != nullptr ? std::min(cs.first_want(), dp.n_first_max) : 0;
+            // When hybrid 4-gram is active at an effective cold threshold >= copy-first's threshold (e.g. DFlash at >=32K
+            // where both require 16-token cold matches), hybrid 4-gram owns plain prompt lookup at warm width w7; skip
+            // plain copy-first to avoid redundant 100K bigram indexing, cooldown double-triggers, and cold w4 captures
+            // (copy-json still runs below).
+            const bool hybrid_owns_copy =
+                    spec->hybrid_ngram_impl != nullptr && spec->hybrid_ngram.enabled &&
+                    i < spec->hybrid_ngram_state.size() &&
+                    dp.prompt != nullptr &&
+                    (spec->hybrid_ngram_state[i].cooled_last || dp.n_hybrid_ngram_max > 0) &&
+                    spec->hybrid_ngram.effective_cold_min((int32_t) dp.prompt->size()) >= spec->copy.first_min;
+            const int32_t want = !hybrid_owns_copy && dp.n_first_max > 0 && dp.prompt != nullptr
+                    ? std::min(cs.first_want(), dp.n_first_max) : 0;
             if (want > 0) {
                 const int32_t min_ov = cs.first_hot ? spec->copy.first_hot_min : 0;
                 llama_tokens span = common_speculative_copy_first_propose(spec->copy, dp.prompt->data(),
