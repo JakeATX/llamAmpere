@@ -1485,17 +1485,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const bool off = is_off(cap_env) || is_off(lower(std::getenv("LLAMA_PRESET_MU_WIN0")));
         const bool auto_slots = ctx_arg.ex == LLAMA_EXAMPLE_SERVER && params.n_parallel < 0;
         const int  n_parallel = auto_slots ? common_params::n_parallel_auto_slots : params.n_parallel;
-        const auto default_draft_cap = [](int np_raw) -> int {
-            // Default drafter KV budget across all slots:
-            // 1u: 250K total (<= 256K), 2u: 300K total, 3u: 350K total, 4+u: 400K total split evenly (floor 4096).
-            const int np = std::max(1, np_raw);
-            const int total_budget = np == 1 ? 250000 : (np == 2 ? 300000 : (np == 3 ? 350000 : 400000));
-            const int aligned = ((total_budget / np + 512) / 1024) * 1024;
-            const int capped  = np == 1 ? std::min(aligned, 256000) : aligned;
-            return std::max(4096, capped);
-        };
+        const bool small_card_budget = common_is_small_card_preset_or_gpu(params);
         const int  cap = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes"
-                         ? default_draft_cap(n_parallel)
+                         ? common_default_draft_window_cap(n_parallel, small_card_budget)
                          : std::max(0, std::atoi(cap_env.c_str()));
         const bool kv_unified = auto_slots ? params.kv_unified_for_auto_slots() : params.kv_unified;
         const int  n_slot = params.n_ctx <= 0 ? 0 : params.n_ctx / (kv_unified ? 1 : std::max(1, n_parallel));
@@ -1505,11 +1497,12 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
                 });
         const bool sj_draft_ok = params.n_parallel == 1 && params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0;
-        // Scope (COORD 12-04): the fit does not count the larger MTP draft KV on the small-card presets (measured
-        // +364..+534 MiB process VRAM on 8/10/12/16dense with "fits" logged; the fit already under-projects 8dense by about
-        // 600 MiB, FIT8D), so the cap applies to the 24 GB presets and to runs without a preset; small presets keep their
-        // windows until the fit counts the draft KV (backlog DRAFTCAP-FIT).
-        const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24");
+        // Scope: 24 GB presets and non-preset runs use the full budget ladder; small-card presets (8/10/12 GB)
+        // cap down uncapped windows (prev == 0, e.g. 8/10/12qwen4) or windows exceeding their small-card budget
+        // (64K/96K/128K/160K total) without ever raising tighter small-card preset windows (e.g. 8dense 20480, 10/12dense 2048).
+        const bool small_preset_cap_down = small_card_budget && !params.card_preset.empty() &&
+                (prev == 0 || (cap > 0 && prev > cap));
+        const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24") || small_preset_cap_down;
         // fork (ELASTICMEM): keep the floor draft window for --spec-draft-window-max only when the paged MU elastic
         // pool is active on a single GPU. It needs a unified KV: auto -np is unified only with --kv-unified / --slot-ctx /
         // --kv-unified-per-slot (kv_unified_for_auto_slots), since auto slots split the context per slot by default.

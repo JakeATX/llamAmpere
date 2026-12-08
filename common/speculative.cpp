@@ -7806,14 +7806,30 @@ common_params common_base_params_to_speculative(const common_params & params) {
     // model refuses the SJ-KVaRN cache at context creation (head size), so the switch is the way back there.
     const bool spec_dspark = has_draft && std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
             [](common_speculative_type t) { return t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK; });
-    // Opt-in (2026-11-22 speed gate, ABBA 6v6 vs the F16 drafter: 3K -0.2%, 32K -1.8%, 100K -3.0%; saves the
-    // drafter's 4,096 B/token F16 KV): LLAMA_DSPARK_DRAFT_SJKVARN=1 or --spec-draft-sjkvarn turns it on.
-    const bool dspark_sj = spec_dspark && !spec_mtp && (params_spec.sj_kvarn_explicit ? params_spec.sj_kvarn : [] {
+    const bool small_card_kv = common_is_small_card_preset_or_gpu(params);
+    // Opt-in on 24 GB+ (2026-11-22 speed gate, ABBA 6v6 vs F16 drafter: saves 4,096 B/token F16 KV);
+    // default-ON on small cards (<16 GB / 8/10/12* presets) over a 4/4 SJ-KVaRN trunk so DSpark never
+    // silently allocates F16 draft KV on small cards (LLAMA_DSPARK_DRAFT_SJKVARN=0 or explicit -ctkd f16 wins).
+    const bool dspark_sj = spec_dspark && !spec_mtp && (params_spec.sj_kvarn_explicit ? params_spec.sj_kvarn : [&] {
             const char * e = std::getenv("LLAMA_DSPARK_DRAFT_SJKVARN");
-            return e && *e && std::atoi(e) != 0;
+            if (e && *e) { return std::atoi(e) != 0; }
+            return small_card_kv;
         }()) && params.sj_kvarn_bits_k == 4 && params.sj_kvarn_bits_v == 4 &&
         params_spec.cache_type_k == GGML_TYPE_COUNT && params_spec.cache_type_v == GGML_TYPE_COUNT &&
         params.sj_kvarn_edge_layers == 0 && params.sj_kvarn_transform.empty();
+    // On small cards over a SJ-KVaRN trunk, non-MTP non-DSpark separate drafters (e.g. DFlash2/EAGLE3) also
+    // default to quantized q8_0/q8_0 KV instead of silently inheriting F16 (explicit -ctkd/-ctvd f16 still wins).
+    if (small_card_kv && !sj_kvarn_mtp_default && !dspark_sj &&
+            params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0) {
+        if (params_spec.cache_type_k == GGML_TYPE_COUNT && result.cache_type_k == GGML_TYPE_F16) {
+            result.cache_type_k = GGML_TYPE_Q8_0;
+            result.speculative.draft.cache_type_sj_kvarn_default = true;
+        }
+        if (params_spec.cache_type_v == GGML_TYPE_COUNT && result.cache_type_v == GGML_TYPE_F16) {
+            result.cache_type_v = GGML_TYPE_Q8_0;
+            result.speculative.draft.cache_type_sj_kvarn_default = true;
+        }
+    }
     // fork: the automatic default has the same parameter bounds as explicit DSJ.
     const char * sj_kvarn_error = common_speculative_draft_sj_kvarn_error(params);
     result.speculative.draft.sj_kvarn = !dspark_sj && (params_spec.sj_kvarn ||

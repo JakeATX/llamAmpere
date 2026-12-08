@@ -1450,6 +1450,8 @@ bool     common_gguf_qsa_clock_capable(const common_gguf_info & info);
 uint32_t common_qsa_clock_min_cells(uint32_t sink, uint32_t tail, uint32_t tail_max, uint32_t indexer_top_k = 0);
 bool     common_kvgpu_auto_size_enabled();
 size_t   common_kvgpu_auto_size_margin_bytes(size_t fit_target_bytes, uint32_t n_seq_max = 1);
+int      common_default_draft_window_cap(int n_parallel, bool small_card);
+bool     common_is_small_card_preset_or_gpu(const common_params & params);
 
 struct common_kvgpu_joint_policy {
     size_t base_margin_bytes          = 0; // safety cushion for compute, dynamic ub, and multi-slot runtime headroom

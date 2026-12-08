@@ -94,6 +94,19 @@ int main() {
     CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 4) == 1536*MiB);
     set_env("LLAMA_KVGPU_AUTO_MARGIN_MIB", nullptr);
 
+    // Default drafter KV budget ladders (24 GB+: 250K/300K/350K/400K; small cards <16 GB: 64K/96K/128K/160K)
+    CHECK(common_default_draft_window_cap(1, false) == 249856);
+    CHECK(common_default_draft_window_cap(2, false) == 149504);
+    CHECK(common_default_draft_window_cap(3, false) == 116736);
+    CHECK(common_default_draft_window_cap(4, false) == 100352);
+    CHECK(common_default_draft_window_cap(8, false) == 50176);
+    CHECK(common_default_draft_window_cap(1, true)  == 65536);
+    CHECK(common_default_draft_window_cap(2, true)  == 49152);
+    CHECK(common_default_draft_window_cap(3, true)  == 43008);
+    CHECK(common_default_draft_window_cap(4, true)  == 40960);
+    CHECK(common_default_draft_window_cap(8, true)  == 20480);
+    CHECK(common_default_draft_window_cap(64, true) == 4096);
+
     // Case 1: 24 GB full-GPU experts (host_expert_bytes == 0), -np 4 -> zero expert reserve, 1024 MiB target margin (no +256/slot double-count)
     {
         const auto pol = common_kvgpu_compute_joint_policy(1024*MiB, 4, 0, true, 0, false);

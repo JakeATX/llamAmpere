@@ -1543,6 +1543,73 @@ size_t common_kvgpu_auto_size_margin_bytes(size_t fit_target_bytes, uint32_t n_s
     return std::max<size_t>(fit_target_bytes, margin_mib << 20);
 }
 
+int common_default_draft_window_cap(int n_parallel, bool small_card) {
+    const int np = std::max(1, n_parallel);
+    if (small_card) {
+        // Small cards (8 / 10 / 12 GB): 64K / 96K / 128K / 160K total for 1 / 2 / 3 / 4+ users,
+        // split evenly per user (65536 / 49152 / 43008 / 40960 / 163840/np), floor 4096.
+        const int total_budget = np == 1 ? 65536 : (np == 2 ? 98304 : (np == 3 ? 131072 : 163840));
+        const int aligned = ((total_budget / np) / 1024) * 1024;
+        return std::max(4096, aligned);
+    }
+    // 24 GB+ cards: 250K / 300K / 350K / 400K total for 1 / 2 / 3 / 4+ users,
+    // split evenly per user (249856 / 149504 / 116736 / 100352 / 400K/np), 1u <= 256K, floor 4096.
+    const int total_budget = np == 1 ? 250000 : (np == 2 ? 300000 : (np == 3 ? 350000 : 400000));
+    const int aligned = ((total_budget / np + 512) / 1024) * 1024;
+    const int capped  = np == 1 ? std::min(aligned, 256000) : aligned;
+    return std::max(4096, capped);
+}
+
+bool common_is_small_card_preset_or_gpu(const common_params & params) {
+    if (!params.card_preset.empty()) {
+        return string_starts_with(params.card_preset, "8") ||
+               string_starts_with(params.card_preset, "10") ||
+               string_starts_with(params.card_preset, "12");
+    }
+    if (params.no_kv_offload || params.n_gpu_layers == 0) {
+        return false;
+    }
+    // Check smallest active GPU total VRAM (< 16 GiB = small-card class 8 / 10 / 12 GB).
+    std::vector<ggml_backend_dev_t> devs;
+    if (!params.devices.empty()) {
+        for (ggml_backend_dev_t d : params.devices) {
+            if (d != nullptr && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                devs.push_back(d);
+            }
+        }
+    } else {
+        ggml_backend_load_all();
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+            ggml_backend_dev_props p = {};
+            ggml_backend_dev_get_props(d, &p);
+            const bool dup = p.device_id != nullptr && std::any_of(devs.begin(), devs.end(), [&](ggml_backend_dev_t e) {
+                ggml_backend_dev_props ep = {};
+                ggml_backend_dev_get_props(e, &ep);
+                return ep.device_id != nullptr && std::strcmp(p.device_id, ep.device_id) == 0;
+            });
+            if (!dup) { devs.push_back(d); }
+        }
+    }
+    if (devs.empty()) {
+        return false;
+    }
+    size_t min_total = SIZE_MAX;
+    if (params.split_mode == LLAMA_SPLIT_MODE_NONE && params.main_gpu >= 0 && (size_t) params.main_gpu < devs.size()) {
+        size_t free_b = 0, total_b = 0;
+        ggml_backend_dev_memory(devs[params.main_gpu], &free_b, &total_b);
+        if (total_b > 0) { min_total = total_b; }
+    } else {
+        for (ggml_backend_dev_t d : devs) {
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(d, &free_b, &total_b);
+            if (total_b > 0 && total_b < min_total) { min_total = total_b; }
+        }
+    }
+    return min_total != SIZE_MAX && min_total < (size_t(16) << 30);
+}
+
 common_kvgpu_joint_policy common_kvgpu_compute_joint_policy(
         size_t   fit_target_bytes,
         uint32_t n_seq_max,
@@ -2390,7 +2457,9 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         // The DRAFTCAP ladder below keeps the choice made here.
         // fork (ELASTICMEM): a fit may step the shared KV pool boot share down (LLAMA_ELASTIC_KV_MU_PCT) instead of the context;
         // the pre-fit value is restored with the rest of the pre-fit state and the share is part of the KVGPU outcome compare
-        const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24");
+        const bool small_card_budget = common_is_small_card_preset_or_gpu(params);
+        const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24") ||
+                (small_card_budget && params.speculative.draft.attn_window == 0);
         if (card_ok && spec_mtp && !has_draft && !params.speculative.draft.attn_window_set &&
                 params.speculative.draft.attn_window_max == 0) {
             auto lower_env = [](const char * name) {
@@ -2407,14 +2476,12 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             // left attn_window == 0 because the trunk uses SJ-KVaRN while the QSA MTP drafter uses tq5_0/turbo4).
             if (!cap_off && params.speculative.draft.attn_window == 0 && kvgpu_info.arch == "qwen4exp" && n_slot > 0) {
                 const bool cap_default = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes";
-                const int total_budget = np == 1 ? 250000 : (np == 2 ? 300000 : (np == 3 ? 350000 : 400000));
-                const int default_cap  = std::max(4096, np == 1 ? std::min(((total_budget + 512) / 1024) * 1024, 256000)
-                                                                : ((total_budget / np + 512) / 1024) * 1024);
+                const int default_cap  = common_default_draft_window_cap(np, small_card_budget);
                 const int cap = cap_default ? default_cap : std::max(0, std::atoi(cap_env.c_str()));
                 if (cap > 0 && n_slot > cap) {
                     params.speculative.draft.attn_window = cap;
-                    COM_INF("draft window 0 -> %d (qwen4exp MTP default budget cap for -np %d, slot ctx %d; LLAMA_DRAFT_WINDOW_CAP=off keeps 0)\n",
-                            cap, np, n_slot);
+                    COM_INF("draft window 0 -> %d (qwen4exp MTP default %s budget cap for -np %d, slot ctx %d; LLAMA_DRAFT_WINDOW_CAP=off keeps 0)\n",
+                            cap, small_card_budget ? "small-card" : "24GB+", np, n_slot);
                 }
             }
             if (!cap_off && params.draft_window_ladder.empty() && n_slot > 4096) {
