@@ -72,10 +72,19 @@ struct llama_moe_og {
 private:
     llama_moe_og() = default;
     void run();
+    void * map_alias(uint64_t src, uint64_t bytes) const;
+
+    struct og_alias {
+        uintptr_t host_begin;
+        uintptr_t host_end;
+        uintptr_t dev_begin;
+    };
 
     ggml_backend_t main_backend = nullptr;
     void (*unpin)(void *) = nullptr;
-    std::vector<void *> pinned;
+    void (*pf_bind)(void *, void *) = nullptr;
+    std::vector<void *> pinned; // release tokens; each token releases exactly one registration
+    std::vector<og_alias> aliases; // sorted, immutable after create: the host worker maps copy sources
     ggml_context * ctx_dev = nullptr;
     ggml_backend_buffer_t buf_dev     = nullptr;
     ggml_backend_buffer_t buf_ring    = nullptr;
@@ -84,8 +93,9 @@ private:
     ggml_tensor * ctrl     = nullptr; // ggml-moe-onegraph.h ctrl words
     ggml_tensor * pf_tags  = nullptr; // I64 [GGML_MOE_OG_PF_SETS * GGML_MOE_OG_PF_MAX_K]
     ggml_tensor * pf_stamp = nullptr; // I64 [GGML_MOE_OG_PF_MAX_LAYERS]
-    ggml_moe_og_ring    * ring    = nullptr;
-    ggml_moe_og_pf_ring * pf_ring = nullptr;
+    ggml_moe_og_ring    * ring     = nullptr;
+    ggml_moe_og_ring    * ring_dev = nullptr; // device address of the ring (may differ from ring on WDDM)
+    ggml_moe_og_pf_ring * pf_ring  = nullptr;
     int32_t n_expert = 0, n_rows = 0, mode_val = 0;
     int32_t pf_k_val = 0, pf_budget_val = 0;
     int32_t timeout_ms = 10000;

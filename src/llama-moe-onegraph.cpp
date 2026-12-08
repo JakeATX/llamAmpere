@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 
 static int64_t og_now_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -55,22 +56,42 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
 
     // the GPU copies the missing experts from the host experts: page-lock them read-only and mapped
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
-    auto pin = (bool (*)(ggml_backend_t, void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_pin");
-    og->unpin = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_unpin");
-    if (!pin || !og->unpin) {
+    auto pin = (void * (*)(ggml_backend_t, void *, size_t, void **)) ggml_backend_reg_get_proc_address(reg,
+            "ggml_backend_cuda_moe_og_pin_alias");
+    og->unpin = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_unpin_token");
+    auto host_alias = (void * (*)(ggml_backend_t, void *, size_t)) ggml_backend_reg_get_proc_address(reg,
+            "ggml_backend_cuda_moe_og_host_alias");
+    og->pf_bind = (void (*)(void *, void *)) ggml_backend_reg_get_proc_address(reg,
+            "ggml_backend_cuda_moe_og_pf_bind");
+    if (!pin || !og->unpin || (mode_val == 1 && !host_alias)) {
         LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the backend cannot register host memory\n", __func__);
         return nullptr;
     }
+    og->pinned.reserve(pins.size());
+    og->aliases.reserve(pins.size());
     size_t pinned_bytes = 0;
     for (const auto & p : pins) {
-        if (!pin(main, p.first, p.second)) {
+        void * dev_ptr = nullptr;
+        void * token = pin(main, p.first, p.second, &dev_ptr);
+        if (!token || dev_ptr == nullptr) {
             LLAMA_LOG_WARN("%s: [ONEGRAPH] off: cannot page-lock the host experts (%.1f MiB at %p; a read-only file "
                     "mapping needs a driver with read-only registration, else use --load-mode none)\n", __func__,
                     p.second/1048576.0, p.first);
             return nullptr; // the destructor unpins the ranges pinned so far
         }
-        og->pinned.push_back(p.first);
+        og->pinned.push_back(token);
+        og->aliases.push_back({ (uintptr_t) p.first, (uintptr_t) p.first + p.second, (uintptr_t) dev_ptr });
         pinned_bytes += p.second;
+    }
+    // the worker reads this table without a lock: it is immutable after create
+    std::sort(og->aliases.begin(), og->aliases.end(), [](const og_alias & a, const og_alias & b) {
+        return a.host_begin < b.host_begin;
+    });
+    for (size_t i = 1; i < og->aliases.size(); ++i) {
+        if (og->aliases[i].host_begin < og->aliases[i - 1].host_end) {
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: overlapping host expert ranges\n", __func__);
+            return nullptr;
+        }
     }
     if (mode_val == 2) {
         LLAMA_LOG_WARN("%s: [ONEGRAPH] pin only (LLAMA_MOE_ONEGRAPH=2, diagnostic): %.0f MiB host experts page-locked, regular lookups\n",
@@ -84,7 +105,7 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
         return nullptr;
     }
 
-    // pinned ring: the CUDA host buffer type maps it into the device address space (same pointer under UVA); a
+    // The CUDA host buffer type maps the pinned ring into the device address space. A
     // fallback to plain host memory (GGML_CUDA_NO_PINNED) is refused
     og->buf_ring = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_ring));
     if (!og->buf_ring || ggml_backend_buffer_get_type(og->buf_ring) != host_buft) {
@@ -93,18 +114,37 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     }
     og->ring = (ggml_moe_og_ring *) ggml_backend_buffer_get_base(og->buf_ring);
     memset(og->ring, 0, sizeof(ggml_moe_og_ring));
+    {
+        void * ring_dev = host_alias(main, og->ring, sizeof(ggml_moe_og_ring));
+        if (ring_dev == nullptr) {
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the ring has no device address\n", __func__);
+            return nullptr;
+        }
+        og->ring_dev = (ggml_moe_og_ring *) ring_dev;
+        LLAMA_LOG_WARN("%s: [ONEGRAPH] ring host %p, device %p (%s)\n", __func__, (void *) og->ring, ring_dev,
+                ring_dev == (void *) og->ring ? "same address" : "mapped alias");
+    }
 
     if (pf_k > 0 && n_rows <= GGML_MOE_OG_PF_MAX_LAYERS) {
         og->buf_pf_ring = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_pf_ring));
         if (og->buf_pf_ring && ggml_backend_buffer_get_type(og->buf_pf_ring) == host_buft) {
-            og->pf_ring = (ggml_moe_og_pf_ring *) ggml_backend_buffer_get_base(og->buf_pf_ring);
-            memset(og->pf_ring, 0, sizeof(ggml_moe_og_pf_ring));
-            og->pf_k_val      = std::min<int32_t>(pf_k, GGML_MOE_OG_PF_MAX_K);
-            og->pf_budget_val = pf_budget > 0 ? std::min<int32_t>(pf_budget, og->pf_k_val) : og->pf_k_val;
-            og->pf_ring->k_pf     = og->pf_k_val;
-            og->pf_ring->budget   = og->pf_budget_val;
-            og->pf_ring->n_layers = n_rows;
-            og->ring->pf_ring_ptr = (uint64_t) (uintptr_t) og->pf_ring;
+            auto * pf_host = (ggml_moe_og_pf_ring *) ggml_backend_buffer_get_base(og->buf_pf_ring);
+            void * pf_dev  = host_alias(main, pf_host, sizeof(ggml_moe_og_pf_ring));
+            if (pf_dev != nullptr && og->pf_bind != nullptr) {
+                og->pf_ring = pf_host;
+                memset(og->pf_ring, 0, sizeof(ggml_moe_og_pf_ring));
+                og->pf_k_val      = std::min<int32_t>(pf_k, GGML_MOE_OG_PF_MAX_K);
+                og->pf_budget_val = pf_budget > 0 ? std::min<int32_t>(pf_budget, og->pf_k_val) : og->pf_k_val;
+                og->pf_ring->k_pf     = og->pf_k_val;
+                og->pf_ring->budget   = og->pf_budget_val;
+                og->pf_ring->n_layers = n_rows;
+                og->ring->pf_ring_ptr = (uint64_t) (uintptr_t) pf_dev;
+                og->pf_bind(og->ring_dev, og->pf_ring);
+            } else {
+                ggml_backend_buffer_free(og->buf_pf_ring);
+                og->buf_pf_ring = nullptr;
+                LLAMA_LOG_WARN("%s: [ONEGRAPH-PF] off: prefetch ring has no device address\n", __func__);
+            }
         } else {
             if (og->buf_pf_ring) {
                 ggml_backend_buffer_free(og->buf_pf_ring);
@@ -177,6 +217,9 @@ llama_moe_og::~llama_moe_og() {
                     (unsigned long long) pf_ring->stat_errors);
         }
     }
+    if (pf_bind && ring_dev) {
+        pf_bind(ring_dev, nullptr);
+    }
     if (worker.joinable()) {
         stop = true;
         cv.notify_all();
@@ -196,11 +239,11 @@ llama_moe_og::~llama_moe_og() {
 }
 
 ggml_tensor * llama_moe_og::slots(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const {
-    return ggml_moe_og_slots(ctx, ids, map, ctrl, ring, row, layer, n_slots, n_used, timeout_ms);
+    return ggml_moe_og_slots(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
 }
 
 ggml_tensor * llama_moe_og::prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const {
-    if (!pf_ring || pf_k_val <= 0 || !pred_ids || !ggml_is_contiguous(pred_ids) ||
+    if (!pf_ring || !ring_dev || pf_k_val <= 0 || !pred_ids || !ggml_is_contiguous(pred_ids) ||
             tgt_row < 0 || tgt_row >= n_rows || tgt_layer < 0 || tgt_layer >= GGML_MOE_OG_PF_MAX_LAYERS || n_slots <= 0) {
         return nullptr;
     }
@@ -213,7 +256,7 @@ ggml_tensor * llama_moe_og::prefetch(ggml_context * ctx, ggml_tensor * pred_ids,
     }
     ggml_tensor * node = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
     int32_t op_p[8] = { tgt_row, tgt_layer, n_slots, pf_k_val, timeout_ms, 1, 0, 0 };
-    const int64_t ring_i = (int64_t) (intptr_t) ring;
+    const int64_t ring_i = (int64_t) (intptr_t) ring_dev;
     memcpy(op_p + 6, &ring_i, sizeof(ring_i));
     memcpy(node->op_params, op_p, sizeof(op_p));
     node->op     = GGML_OP_MOE_OG_SLOTS;
@@ -367,6 +410,20 @@ void llama_moe_og::quiesce() {
     }
 }
 
+void * llama_moe_og::map_alias(uint64_t src, uint64_t bytes) const {
+    const uintptr_t s = (uintptr_t) src;
+    const auto it = std::upper_bound(aliases.begin(), aliases.end(), s,
+            [](uintptr_t v, const og_alias & a) { return v < a.host_begin; });
+    if (it == aliases.begin()) {
+        return nullptr;
+    }
+    const og_alias & a = *std::prev(it);
+    if (s < a.host_begin || s >= a.host_end || bytes > a.host_end - s) {
+        return nullptr;
+    }
+    return (void *) (a.dev_begin + (s - a.host_begin));
+}
+
 void llama_moe_og::run() {
     static const bool check_table_env = [] {
         const char * e = getenv("LLAMA_MOE_ONEGRAPH_CHECK");
@@ -398,7 +455,29 @@ void llama_moe_og::run() {
                 upd.clear();
                 int32_t reason = 0;
                 int32_t bad_k = -1, bad_v = 0;
-                if (changed) {
+                bool mapped = true;
+                for (auto & c : copies) {
+                    if (c.src == 0 || c.dst == 0 || c.bytes == 0) {
+                        LLAMA_LOG_ERROR("%s: [ONEGRAPH] invalid copy source\n", __func__);
+                        copies.clear();
+                        mapped = false;
+                        break;
+                    }
+                    void * dev = map_alias(c.src, c.bytes);
+                    if (dev == nullptr) {
+                        LLAMA_LOG_ERROR("%s: [ONEGRAPH] copy source %p (%llu bytes) is not in a pinned expert range\n", __func__,
+                                (const void *) (uintptr_t) c.src, (unsigned long long) c.bytes);
+                        copies.clear();
+                        mapped = false;
+                        break;
+                    }
+                    c.src = (uint64_t) (uintptr_t) dev;
+                }
+                if (!mapped) {
+                    bad = true;
+                    reason |= 32;
+                }
+                if (changed && mapped) {
                     for (const auto & u : raw_upd) {
                         const int32_t k = u.first;
                         const int32_t v = u.second;
@@ -492,8 +571,8 @@ void llama_moe_og::run() {
                 ggml_moe_og_set_if_zero(&ring->error, s);
             }
             if (rec.need) {
-                const size_t nc = std::min(copies.size(), (size_t) GGML_MOE_OG_MAX_COPY);
-                const size_t nu = std::min(upd.size(),    (size_t) GGML_MOE_OG_MAX_UPD);
+                const size_t nc = bad ? 0 : std::min(copies.size(), (size_t) GGML_MOE_OG_MAX_COPY);
+                const size_t nu = bad ? 0 : std::min(upd.size(),    (size_t) GGML_MOE_OG_MAX_UPD);
                 for (size_t i = 0; i < nc; ++i) {
                     out->copy[i] = copies[i];
                 }

@@ -27179,11 +27179,17 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_get_host_weights_buffer_type_dev") == 0) {
         return (void *)ggml_backend_cuda_get_host_weights_buffer_type_dev;
     }
-    if (strcmp(name, "ggml_backend_cuda_moe_og_pin") == 0) {   // fork ONEGRAPH (LLAMA_MOE_ONEGRAPH=1 only)
-        return (void *) ggml_backend_cuda_moe_og_pin;
+    if (strcmp(name, "ggml_backend_cuda_moe_og_pin_alias") == 0) {
+        return (void *) ggml_backend_cuda_moe_og_pin_alias;
     }
-    if (strcmp(name, "ggml_backend_cuda_moe_og_unpin") == 0) {
-        return (void *) ggml_backend_cuda_moe_og_unpin;
+    if (strcmp(name, "ggml_backend_cuda_moe_og_unpin_token") == 0) {
+        return (void *) ggml_backend_cuda_moe_og_unpin_token;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_og_host_alias") == 0) {
+        return (void *) ggml_backend_cuda_moe_og_host_alias;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_og_pf_bind") == 0) {
+        return (void *) ggml_backend_cuda_moe_og_pf_bind;
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;

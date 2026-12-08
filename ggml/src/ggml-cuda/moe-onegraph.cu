@@ -5,11 +5,25 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <utility>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 #if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
 #include <intrin.h>
 #endif
@@ -452,6 +466,30 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
 }
 
 static std::mutex og_pf_start_mutex;
+static std::mutex og_pf_host_mutex;
+static std::map<uintptr_t, ggml_moe_og_pf_ring *> og_pf_hosts;
+
+void ggml_backend_cuda_moe_og_pf_bind(void * ring_dev, void * pf_host) {
+    if (ring_dev == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(og_pf_host_mutex);
+    const uintptr_t key = (uintptr_t) ring_dev;
+    if (pf_host == nullptr) {
+        og_pf_hosts.erase(key);
+    } else {
+        og_pf_hosts[key] = (ggml_moe_og_pf_ring *) pf_host;
+    }
+}
+
+static ggml_moe_og_pf_ring * og_pf_lookup(const ggml_moe_og_ring * ring_dev) {
+    if (ring_dev == nullptr) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(og_pf_host_mutex);
+    const auto it = og_pf_hosts.find((uintptr_t) ring_dev);
+    return it != og_pf_hosts.end() ? it->second : nullptr;
+}
 
 static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
     ggml_cuda_set_device(dev);
@@ -600,7 +638,7 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const int32_t * map_row = (const int32_t *) ((const char *) map->data + (size_t) row * map->nb[1]);
 
     if (op_mode == 1) {
-        ggml_moe_og_pf_ring * pf = (ggml_moe_og_pf_ring *) (uintptr_t) ring->pf_ring_ptr;
+        ggml_moe_og_pf_ring * pf = og_pf_lookup(ring);
         if (pf && ggml_moe_og_load_acq(&pf->enabled) != 0 && og_pf_ensure_started(ctx.device, pf)) {
             if (ids->type == GGML_TYPE_F32) {
                 k_moe_og_pf_submit_f32<<<1, 256, 0, ctx.stream()>>>((const float *) ids->data, (int) ids->ne[1], map_row, n_expert,
@@ -625,87 +663,192 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     CUDA_CHECK(cudaGetLastError());
 }
 
-static std::mutex og_pin_mutex;
-static std::map<void *, std::pair<size_t, int>> og_pinned; // ranges registered here (others were device-accessible already)
+static size_t og_page_size() {
+#if defined(_WIN32)
+    SYSTEM_INFO si = {};
+    GetSystemInfo(&si);
+    return si.dwPageSize ? (size_t) si.dwPageSize : 4096;
+#else
+    static const long page = sysconf(_SC_PAGESIZE);
+    return page > 0 ? (size_t) page : 4096;
+#endif
+}
 
-bool ggml_backend_cuda_moe_og_pin(ggml_backend_t backend, void * ptr, size_t size) {
-    if (!backend || !ggml_backend_is_cuda(backend) || !ptr || size == 0) {
-        return false;
+struct og_pin {
+    uintptr_t base;
+    size_t size;  // page-aligned registration size
+    bool   owned; // cudaHostRegister was done here
+};
+
+struct og_dev_guard {
+    int  dev;
+    bool restore;
+    ~og_dev_guard() {
+        if (restore) {
+            ggml_cuda_set_device(dev);
+        }
     }
-    const int dev = static_cast<ggml_backend_cuda_context *>(backend->context)->device;
-    int prev_dev = dev;
-    const bool restore_dev = cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev;
-    if (!restore_dev) {
-        (void) cudaGetLastError();
-    }
-    struct dev_guard {
-        int dev;
-        bool restore;
-        ~dev_guard() { if (restore) { ggml_cuda_set_device(dev); } }
-    } guard { prev_dev, restore_dev };
-    ggml_cuda_set_device(dev);
-    std::lock_guard<std::mutex> lock(og_pin_mutex);
-    auto it = og_pinned.upper_bound(ptr);
-    if (it != og_pinned.begin()) {
-        --it;
-        const size_t off = (uintptr_t) ptr - (uintptr_t) it->first;
-        if (off <= it->second.first && size <= it->second.first - off) {
-            it->second.second++;
+};
+
+static std::mutex og_pin_mutex;
+static std::map<uintptr_t, og_pin> og_pins; // release token -> registration
+static uintptr_t og_next_token = 1;
+
+// caller holds og_pin_mutex
+// Reject overlaps with ONEGRAPH-owned registrations so ONEGRAPH never borrows a range it will later
+// unregister itself, while allowing multiple contexts to borrow model-owned pins (owned == false).
+static bool og_pin_overlaps_owned(uintptr_t begin, uintptr_t end) {
+    for (const auto & entry : og_pins) {
+        const auto & pin = entry.second;
+        if (pin.owned && pin.base < end && begin < pin.base + pin.size) {
             return true;
         }
     }
-    // already device-accessible at the same address (pinned host buffers)
-    cudaPointerAttributes a0 = {}, a1 = {};
-    void * end_ptr = (char *) ptr + size - 1;
-    if (cudaPointerGetAttributes(&a0, ptr) == cudaSuccess && a0.type == cudaMemoryTypeHost && a0.devicePointer == ptr &&
-            cudaPointerGetAttributes(&a1, end_ptr) == cudaSuccess && a1.type == cudaMemoryTypeHost && a1.devicePointer == end_ptr) {
-        return true;
-    }
-    (void) cudaGetLastError();
-    int ro = 0, same = 0;
-    if (cudaDeviceGetAttribute(&same, cudaDevAttrCanUseHostPointerForRegisteredMem, dev) != cudaSuccess || !same) {
-        (void) cudaGetLastError();
-        GGML_LOG_WARN("%s: the device cannot use host pointers of registered memory\n", __func__);
-        return false;
-    }
-    if (cudaDeviceGetAttribute(&ro, cudaDevAttrHostRegisterReadOnlySupported, dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        ro = 0;
-    }
-    // read-only registration covers read-only file mappings; without it only writable memory registers
-    const unsigned int flags = cudaHostRegisterPortable | cudaHostRegisterMapped | (ro ? cudaHostRegisterReadOnly : 0);
-    const cudaError_t err = ggml_cuda_host_register(ptr, size, flags);
-    if (err != cudaSuccess) {
-        (void) cudaGetLastError();
-        GGML_LOG_WARN("%s: cannot register %.1f MiB (read-only registration %s): %s\n", __func__, size/1048576.0,
-                ro ? "supported" : "not supported", cudaGetErrorString(err));
-        return false;
-    }
-    void * dptr = nullptr;
-    if (cudaHostGetDevicePointer(&dptr, ptr, 0) != cudaSuccess || dptr != ptr) {
-        (void) cudaGetLastError();
-        ggml_cuda_host_unregister(ptr);
-        GGML_LOG_WARN("%s: registered memory is not at the same device address\n", __func__);
-        return false;
-    }
-    og_pinned[ptr] = { size, 1 };
-    return true;
+    return false;
 }
 
-void ggml_backend_cuda_moe_og_unpin(void * ptr) {
+void * ggml_backend_cuda_moe_og_pin_alias(ggml_backend_t backend, void * ptr, size_t size, void ** dev) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !ptr || size == 0 || dev == nullptr) {
+        return nullptr;
+    }
+    *dev = nullptr;
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    int prev_dev = ctx->device;
+    const bool restore_dev = cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != ctx->device;
+    if (!restore_dev) {
+        (void) cudaGetLastError();
+    }
+    og_dev_guard guard { prev_dev, restore_dev };
+    ggml_cuda_set_device(ctx->device);
+
+    // CUDA registers whole pages: cover the requested range
+    const size_t page = og_page_size();
+    const uintptr_t begin = (uintptr_t) ptr;
+    if (size > UINTPTR_MAX - begin || begin + size > UINTPTR_MAX - (page - 1)) {
+        return nullptr;
+    }
+    const uintptr_t base = begin & ~(uintptr_t) (page - 1);
+    const uintptr_t end = (begin + size + page - 1) & ~(uintptr_t) (page - 1);
+    if (end < begin + size) {
+        return nullptr;
+    }
+    const size_t rsize = end - base;
+
     std::lock_guard<std::mutex> lock(og_pin_mutex);
-    auto it = og_pinned.upper_bound(ptr);
-    if (it == og_pinned.begin()) {
+    if (og_pin_overlaps_owned(base, end)) {
+        GGML_LOG_WARN("%s: %.1f MiB at %p overlaps a range this ONEGRAPH already pinned\n", __func__,
+                size/1048576.0, ptr);
+        return nullptr;
+    }
+
+    uintptr_t token = og_next_token++;
+    if (token == 0) { // 0 is the null token
+        token = og_next_token++;
+    }
+
+    bool owned = true;
+    void * dev_ptr = nullptr;
+    // A fully covered range in the tracked host-pin registry (and not owned by ONEGRAPH, verified
+    // above) is borrowed through its device alias without re-registering. The registry owner is
+    // the model's host expert arena: it keeps the registration across host restores so published
+    // aliases stay valid, and this context is destroyed before the model. ONEGRAPH never
+    // unregisters it. No endpoint probe is used.
+    if (ggml_cuda_host_pin_contains(ptr, size)) {
+        cudaPointerAttributes attr = {};
+        if (cudaPointerGetAttributes(&attr, ptr) == cudaSuccess && attr.type == cudaMemoryTypeHost &&
+                attr.devicePointer != nullptr) {
+            owned = false;
+            dev_ptr = attr.devicePointer;
+        } else {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: already registered %.1f MiB at %p has no device alias\n", __func__,
+                    size/1048576.0, ptr);
+            return nullptr;
+        }
+    } else {
+        int ro = 0;
+        if (cudaDeviceGetAttribute(&ro, cudaDevAttrHostRegisterReadOnlySupported, ctx->device) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ro = 0;
+        }
+        // read-only registration covers read-only file mappings; fall back for anonymous memory
+        const unsigned int flags = cudaHostRegisterPortable | cudaHostRegisterMapped;
+        cudaError_t err = ggml_cuda_host_register((void *) base, rsize, flags | (ro ? cudaHostRegisterReadOnly : 0));
+        if (err != cudaSuccess && ro) {
+            (void) cudaGetLastError();
+            err = ggml_cuda_host_register((void *) base, rsize, flags);
+        }
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: cannot register %.1f MiB (read-only registration %s): %s\n", __func__, size/1048576.0,
+                    ro ? "supported" : "not supported", cudaGetErrorString(err));
+            return nullptr;
+        }
+        void * dalign = nullptr;
+        if (cudaHostGetDevicePointer(&dalign, (void *) base, 0) != cudaSuccess || dalign == nullptr) {
+            (void) cudaGetLastError();
+            ggml_cuda_host_unregister((void *) base);
+            GGML_LOG_WARN("%s: registered memory has no device alias\n", __func__);
+            return nullptr;
+        }
+        dev_ptr = (void *) ((uintptr_t) dalign + (begin - base));
+    }
+
+    bool saved = false;
+    try {
+        saved = og_pins.emplace(token, og_pin{ base, rsize, owned }).second;
+    } catch (const std::bad_alloc &) {
+        // The caller has no token yet, so the registration must be rolled back here.
+    }
+    if (!saved) {
+        if (owned) {
+            ggml_cuda_host_unregister((void *) base);
+        }
+        return nullptr;
+    }
+    *dev = dev_ptr;
+    GGML_LOG_INFO("%s: page-locked %.1f MiB, %s device address (%s)\n", __func__, size/1048576.0,
+            ptr == *dev ? "same" : "mapped", owned ? "registered here" : "borrowed");
+    return (void *) token;
+}
+
+void ggml_backend_cuda_moe_og_unpin_token(void * token) {
+    if (token == nullptr) {
         return;
     }
-    --it;
-    if ((uintptr_t) ptr - (uintptr_t) it->first >= it->second.first) {
-        return;
+    std::lock_guard<std::mutex> lock(og_pin_mutex);
+    const auto found = og_pins.find((uintptr_t) token);
+    if (found == og_pins.end()) {
+        return; // not a live token: a repeated release must not touch another registration
     }
-    if (--it->second.second > 0) {
-        return;
+    const og_pin pin = found->second;
+    og_pins.erase(found);
+    if (pin.owned) {
+        ggml_cuda_host_unregister((void *) pin.base);
     }
-    void * base = it->first;
-    og_pinned.erase(it);
-    ggml_cuda_host_unregister(base);
+}
+
+// The caller passes one complete mapped host allocation (the ring) and its size, so the base
+// attributes describe the whole allocation. No endpoint probe is used.
+void * ggml_backend_cuda_moe_og_host_alias(ggml_backend_t backend, void * ptr, size_t size) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !ptr || size == 0) {
+        return nullptr;
+    }
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    int prev_dev = ctx->device;
+    const bool restore_dev = cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != ctx->device;
+    if (!restore_dev) {
+        (void) cudaGetLastError();
+    }
+    og_dev_guard guard { prev_dev, restore_dev };
+    ggml_cuda_set_device(ctx->device);
+    cudaPointerAttributes attr = {};
+    if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    if (attr.type != cudaMemoryTypeHost || attr.devicePointer == nullptr) {
+        return nullptr;
+    }
+    return attr.devicePointer;
 }
