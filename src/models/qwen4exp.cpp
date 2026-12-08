@@ -2920,13 +2920,12 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         }
         // LLAMA_QSA_POOL_RANGE=1 (default ON on CUDA): each token's visible blocks are one run [lo, hi) of the block order, so the mask
         // can be two numbers per token instead of a row of n_pool 0/-inf values (the CPU fill and the copy of that row cost
-        // seconds per 100K prompt). The indexer adds the same 0 or -inf, so the scores are the same bit for bit.
-        // fork (Q4ARCH-G4): windowed rings have two disjoint visible pool runs (sinks + window) that a single [lo, hi)
-        // range mask cannot encode; use the F16 pool mask on windowed rings (8-32 KiB on decode).
+        // seconds per 100K prompt). On windowed QSA MTP rings, mem_idx already holds only sink + window cells and mem_attn's
+        // kq_mask enforces exact SWA masking, so keeping the I32 [2, n_tokens] range mask preserves fast range-aware CUDA
+        // indexer/top-k kernels and eliminates multi-hundred-MiB F16 mask bloat at 100K-256K draft windows.
         // TREE1SEQ: per-column ancestor candidate pools are non-contiguous, so use the F16 mask while a tree is live.
         const char * e_pool_range = std::getenv("LLAMA_QSA_POOL_RANGE");
-        const bool is_swa_idx = mctx_idx->get_n_swa() > 0;
-        const bool pool_range = !tree_live && !is_swa_idx && (e_pool_range != nullptr ? std::atoi(e_pool_range) != 0 : (qsa_cuda && cparams.offload_kqv));
+        const bool pool_range = !tree_live && (e_pool_range != nullptr ? std::atoi(e_pool_range) != 0 : (qsa_cuda && cparams.offload_kqv));
         inp->pool_mask  = pool_range ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens) :
                                        ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
         inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);

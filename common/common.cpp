@@ -1533,13 +1533,10 @@ bool common_kvgpu_auto_size_enabled() {
 }
 
 size_t common_kvgpu_auto_size_margin_bytes(size_t fit_target_bytes, uint32_t n_seq_max) {
-    size_t margin_mib = 896;
-    if (n_seq_max > 1) {
-        // Multi-user CLOCK pools need extra runtime compute/donor-regrow cushion per additional slot
-        // so concurrent prefill/decode stays safely under the 23,552 MiB 24 GB VRAM cap.
-        const size_t extra_slots = std::min<size_t>(size_t(n_seq_max - 1), 8u);
-        margin_mib = 1024 + extra_slots * 256;
-    }
+    // Honor GPU total - 1,024 MiB (+/- 100 MiB) without double-counting per-slot cushions:
+    // - single-user (-np 1): keep 896 MiB floor when headless fit_target_bytes is smaller (300/500 MiB)
+    // - multi-user (-np > 1): keep 1,024 MiB floor matching common_fit_vram_targets (no +256 MiB/slot bloat)
+    size_t margin_mib = n_seq_max > 1 ? 1024 : 896;
     if (const char * e = std::getenv("LLAMA_KVGPU_AUTO_MARGIN_MIB"); e != nullptr && e[0] != '\0') {
         margin_mib = (size_t) std::max<long>(0, std::strtol(e, nullptr, 10));
     }
@@ -2227,12 +2224,16 @@ bool common_fit_probe_single_gpu_replica(const common_params & params_in) {
                           std::find(p_probe.speculative.types.begin(), p_probe.speculative.types.end(),
         COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != p_probe.speculative.types.end();
     if (spec_mtp && !p_probe.speculative.has_dft() &&
-            p_probe.speculative.draft.attn_window == 0 && !p_probe.speculative.draft.attn_window_set) {
-        const char * cap_env = std::getenv("LLAMA_DRAFT_WINDOW_CAP");
-        const bool cap_off = cap_env != nullptr && (
-                std::strcmp(cap_env, "off") == 0 || std::strcmp(cap_env, "0") == 0 ||
-                std::strcmp(cap_env, "false") == 0 || std::strcmp(cap_env, "no") == 0);
-        const int n_slot = c_probe.n_ctx > 0 ? (int) (c_probe.n_ctx / std::max(1, p_probe.n_parallel)) : 0;
+            (p_probe.speculative.draft.attn_window == 0 || p_probe.speculative.draft.attn_window > 4096) &&
+            !p_probe.speculative.draft.attn_window_set) {
+        auto lower_env = [](const char * name) {
+            std::string v = common_get_env(name);
+            std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+            return v;
+        };
+        auto is_off = [](const std::string & v) { return v == "off" || v == "0" || v == "false" || v == "no"; };
+        const bool cap_off = is_off(lower_env("LLAMA_DRAFT_WINDOW_CAP")) || is_off(lower_env("LLAMA_PRESET_MU_WIN0"));
+        const int n_slot = c_probe.n_ctx > 0 ? (int) (c_probe.n_ctx / (p_probe.kv_unified ? 1 : std::max(1, p_probe.n_parallel))) : 0;
         if (!cap_off && n_slot > 4096) {
             return try_probe(4096);
         }
@@ -2389,16 +2390,38 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         // The DRAFTCAP ladder below keeps the choice made here.
         // fork (ELASTICMEM): a fit may step the shared KV pool boot share down (LLAMA_ELASTIC_KV_MU_PCT) instead of the context;
         // the pre-fit value is restored with the rest of the pre-fit state and the share is part of the KVGPU outcome compare
-        if (spec_mtp && !has_draft && params.speculative.draft.attn_window == 0 &&
-                !params.speculative.draft.attn_window_set && params.draft_window_ladder.empty()) {
-            const char * cap_env = std::getenv("LLAMA_DRAFT_WINDOW_CAP");
-            const bool cap_off = cap_env != nullptr && (
-                    std::strcmp(cap_env, "off") == 0 || std::strcmp(cap_env, "0") == 0 ||
-                    std::strcmp(cap_env, "false") == 0 || std::strcmp(cap_env, "no") == 0);
-            const int n_slot = cparams.n_ctx > 0 ? (int) (cparams.n_ctx / std::max(1, params.n_parallel)) : 0;
-            if (!cap_off && n_slot > 4096) {
+        const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24");
+        if (card_ok && spec_mtp && !has_draft && !params.speculative.draft.attn_window_set &&
+                params.speculative.draft.attn_window_max == 0) {
+            auto lower_env = [](const char * name) {
+                std::string v = common_get_env(name);
+                std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                return v;
+            };
+            auto is_off = [](const std::string & v) { return v == "off" || v == "0" || v == "false" || v == "no"; };
+            const std::string cap_env = lower_env("LLAMA_DRAFT_WINDOW_CAP");
+            const bool cap_off = is_off(cap_env) || is_off(lower_env("LLAMA_PRESET_MU_WIN0"));
+            const int np = std::max(1, params.n_parallel);
+            const int n_slot = cparams.n_ctx > 0 ? (int) (cparams.n_ctx / (params.kv_unified ? 1 : np)) : 0;
+            // Apply the default drafter KV budget cap on non-DSJ MTP heads (e.g. qwen4exp at -np 1 where arg.cpp
+            // left attn_window == 0 because the trunk uses SJ-KVaRN while the QSA MTP drafter uses tq5_0/turbo4).
+            if (!cap_off && params.speculative.draft.attn_window == 0 && kvgpu_info.arch == "qwen4exp" && n_slot > 0) {
+                const bool cap_default = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes";
+                const int total_budget = np == 1 ? 250000 : (np == 2 ? 300000 : (np == 3 ? 350000 : 400000));
+                const int default_cap  = std::max(4096, np == 1 ? std::min(((total_budget + 512) / 1024) * 1024, 256000)
+                                                                : ((total_budget / np + 512) / 1024) * 1024);
+                const int cap = cap_default ? default_cap : std::max(0, std::atoi(cap_env.c_str()));
+                if (cap > 0 && n_slot > cap) {
+                    params.speculative.draft.attn_window = cap;
+                    COM_INF("draft window 0 -> %d (qwen4exp MTP default budget cap for -np %d, slot ctx %d; LLAMA_DRAFT_WINDOW_CAP=off keeps 0)\n",
+                            cap, np, n_slot);
+                }
+            }
+            if (!cap_off && params.draft_window_ladder.empty() && n_slot > 4096) {
+                const int eff_w = params.speculative.draft.attn_window > 0
+                        ? std::min(params.speculative.draft.attn_window, n_slot) : n_slot;
                 for (int w : {65536, 16384, 4096}) {
-                    if (w < n_slot) {
+                    if (w < eff_w) {
                         params.draft_window_ladder.push_back(w);
                     }
                 }

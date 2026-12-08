@@ -1483,10 +1483,20 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         auto is_off = [](const std::string & v) { return v == "off" || v == "0" || v == "false" || v == "no"; };
         const std::string cap_env = lower(std::getenv("LLAMA_DRAFT_WINDOW_CAP"));
         const bool off = is_off(cap_env) || is_off(lower(std::getenv("LLAMA_PRESET_MU_WIN0")));
-        const int  cap = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes" ? 262144 :
-                         std::max(0, std::atoi(cap_env.c_str()));
         const bool auto_slots = ctx_arg.ex == LLAMA_EXAMPLE_SERVER && params.n_parallel < 0;
         const int  n_parallel = auto_slots ? common_params::n_parallel_auto_slots : params.n_parallel;
+        const auto default_draft_cap = [](int np_raw) -> int {
+            // Default drafter KV budget across all slots:
+            // 1u: 250K total (<= 256K), 2u: 300K total, 3u: 350K total, 4+u: 400K total split evenly (floor 4096).
+            const int np = std::max(1, np_raw);
+            const int total_budget = np == 1 ? 250000 : (np == 2 ? 300000 : (np == 3 ? 350000 : 400000));
+            const int aligned = ((total_budget / np + 512) / 1024) * 1024;
+            const int capped  = np == 1 ? std::min(aligned, 256000) : aligned;
+            return std::max(4096, capped);
+        };
+        const int  cap = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes"
+                         ? default_draft_cap(n_parallel)
+                         : std::max(0, std::atoi(cap_env.c_str()));
         const bool kv_unified = auto_slots ? params.kv_unified_for_auto_slots() : params.kv_unified;
         const int  n_slot = params.n_ctx <= 0 ? 0 : params.n_ctx / (kv_unified ? 1 : std::max(1, n_parallel));
         const int  prev = params.speculative.draft.attn_window;

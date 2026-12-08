@@ -88,19 +88,19 @@ int main() {
     set_env("LLAMA_KVGPU_AUTO_SIZE", nullptr);
     CHECK(common_kvgpu_auto_size_margin_bytes(300*MiB, 1) == 896*MiB);
     CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 1) == 1024*MiB);
-    CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 2) == 1280*MiB);
-    CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 4) == 1792*MiB);
+    CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 2) == 1024*MiB);
+    CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 4) == 1024*MiB);
     set_env("LLAMA_KVGPU_AUTO_MARGIN_MIB", "1536");
     CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 4) == 1536*MiB);
     set_env("LLAMA_KVGPU_AUTO_MARGIN_MIB", nullptr);
 
-    // Case 1: 24 GB full-GPU experts (host_expert_bytes == 0), -np 4 -> zero expert reserve, 1792 MiB multi-slot cushion
+    // Case 1: 24 GB full-GPU experts (host_expert_bytes == 0), -np 4 -> zero expert reserve, 1024 MiB target margin (no +256/slot double-count)
     {
         const auto pol = common_kvgpu_compute_joint_policy(1024*MiB, 4, 0, true, 0, false);
         CHECK(pol.allow_full_gpu_kv && pol.allow_auto_grow);
-        CHECK(pol.base_margin_bytes == 1792*MiB);
+        CHECK(pol.base_margin_bytes == 1024*MiB);
         CHECK(pol.expert_cache_reserve_bytes == 0);
-        CHECK(pol.total_min_free_bytes == 1792*MiB);
+        CHECK(pol.total_min_free_bytes == 1024*MiB);
     }
 
     // Case 2: 12 GB small card with 12 GiB host experts and 5,000 MiB free -> expert cache NEVER starved

@@ -10141,10 +10141,11 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         if (g_pp_overlap_active.load(std::memory_order_acquire) > 0) {
             rows = std::min(rows, pp_overlap_rows()); // PP-1: the refill owns the rest of the card
         }
-    } else if (ubdefault && alone && dynamic_ubatch && sched_cache_mode == 0 && !moe_cache && n_tokens > 512 &&
+    } else if (ubdefault && single_seq_batch && dynamic_ubatch && sched_cache_mode == 0 && !moe_cache && n_tokens > 512 &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !b1_cache_device_active) {
-        // fork UBDEFAULT: without an expert cache any prompt above 512 rows runs at its own size (rounded up to 512)
-        // up to the ceiling; the exact fit below steps it down when memory is short.
+        // fork UBDEFAULT: without an expert cache any single-sequence prompt above 512 rows runs at its own size
+        // (rounded up to 512) up to the ceiling — even when other slots already hold KV cells (multi-user prefill);
+        // ub_fit_rows below strictly bounds rows to free VRAM / ceiling.
         // fork Q418 (UBTOP): with the keep on, ask for the ceiling instead, so one owned reserve serves every prompt and
         // reply: each new size cost a full re-reserve (0.35-0.7 s; P76 cold 1,023 / 1,165 / 2,044-token reads 1151 /
         // 1016 / 1139 tok/s vs 1903 / 1773 / 1895 in v0.7.5.2). The exact fit still steps down near full context.
@@ -10700,7 +10701,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     if (memo_hit) {
         rows = ub_memo_rows;
     } else if (exact_fit && rows > fit_floor) {
-        rows = ub_fit_rows(rows, fit_floor, n_tokens);
+        rows = ub_fit_rows(rows, fit_floor, n_tokens, alone);
     }
     if (rows <= fit_floor) {
         ub_bound_next_cache = nullptr; // the fit rows keep the whole-cache reserve, as at boot
@@ -10769,7 +10770,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             rows = llama_ub_step_next(rows, floor, fine);
             if (!ubdefault || sched_cache_mode != 0) { dynamic_ubatch_rows = rows; }
             if (exact_fit && rows > fit_floor) {
-                rows = ub_fit_rows(rows, fit_floor, n_tokens);
+                rows = ub_fit_rows(rows, fit_floor, n_tokens, alone);
             }
             if (rows <= fit_floor) {
                 ub_bound_next_cache = nullptr;
@@ -11534,7 +11535,7 @@ void llama_context::ink_loan_shrink(const char * why) {
 // real graph (no allocation). It is taken when the compute fits in free memory under the 23,552 MiB card line
 // (plus 128 MiB for kernel temporaries, the same headroom the turn-scratch borrow uses), or when the whole GPU
 // compute buffer fits in the unused tail of the KV cache (ub_loan_begin). Otherwise the next rung down is tried.
-uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens) {
+uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens, bool allow_loan) {
     if (!memory || model.no_alloc()) {
         return rows;
     }
@@ -11560,7 +11561,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     // while B1 is idle; b1_prepare() releases any loan before B1 starts.
     const bool q4_mtp_ub = llama_q4_mtp_ub_enabled(model) && peer_loan;
     const bool b1_may_run = b1 != nullptr && (int64_t) n_tokens >= llama_b1_min_tokens();
-    const bool loan_ok = !(loan_env && loan_env[0] == '0') && (compute_peer == nullptr || peer_loan) && mtp_scratch_clients.empty() &&
+    const bool loan_ok = allow_loan && !(loan_env && loan_env[0] == '0') && (compute_peer == nullptr || peer_loan) && mtp_scratch_clients.empty() &&
             !mtp_scratch_active && b1_kv_backend == nullptr && (!b1 || (q4_mtp_ub && !b1_may_run));
     // The helper is measured at the loan floor rows (the target's boot reserve rows, the donor size it shares otherwise);
     // while the loan is out its prompt rows are capped there (prompt_buffers_resize), so this is what it allocates.
@@ -11579,6 +11580,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     // fork (UBSTEP): LLAMA_UB_STEP_FINE=1 tops a short KV loan up with owned chunks and tries 3072/1536/768 rungs
     const bool step_fine = llama_ub_step_fine_on();
     const char * loan_off_why = loan_ok && peer_known ? nullptr : loan_ok ? "the MTP helper's compute size could not be measured" :
+            !allow_loan ? "multi-user shared slots (owned VRAM only)" :
             (loan_env && loan_env[0] == '0') ? "LLAMA_UB_KV_LOAN=0" :
             (b1_kv_backend != nullptr || b1) ? "B1 layer-major prefill owns the KV scratch" :
             (!mtp_scratch_clients.empty() || mtp_scratch_active) ? "an MTP KV scratch user" :
@@ -11623,7 +11625,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                 const double per_row = 1.25 * 4.0 * hp.n_expert_used_max() * (hp.n_embd + 3.0 * ff_max);
                 ink_pool_extra = (size_t) (per_row * rows);
             }
-            size_t headroom = std::max<size_t>(256u << 20, total > card_limit ? total - card_limit + (128u << 20) : 0);
+            size_t headroom = std::max<size_t>(256u << 20, total > card_limit ? total - card_limit + (192u << 20) : 0);
             if (total > 0 && total < ((size_t) 20u << 30)) {
                 // On small cards (<20 GB), preserve the fit's verified free margin plus pool/graph cushion
                 // so higher dynamic ub rungs stay within headed/headless card caps.
@@ -11633,21 +11635,25 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                 headroom = std::max<size_t>(headroom, std::max<size_t>((size_t) 384u << 20, fit_guard));
             }
             headroom += ink_pool_extra;
+            // Account for mtp_hidden handoff staging growth outside the compute graph so dynamic ub rungs
+            // stay strictly <= GPU total - 1,024 MiB (eliminating +9/+15 MiB overshoots at cliff edges).
+            size_t handoff_growth = 0;
+            if (mtp_hidden.ring && ubatch_rows_cb && !mtp_ingraph.active && dev == model.dev_output()) {
+                const size_t hb = GGML_PAD(((size_t) rows + 1) * model.hparams.n_embd_nextn() * sizeof(float), 2u << 20);
+                const size_t cur_hb = mtp_hidden.buf ? ggml_backend_buffer_get_size(mtp_hidden.buf.get()) : 0;
+                handoff_growth = hb > cur_hb ? hb - cur_hb : 0;
+            }
             // The current compute buffer is released before the new one is allocated.
             const size_t held = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
             const size_t avail = free + held + ploan_kept;
-            need_mib = std::max(need_mib, (sizes[i] + headroom) >> 20);
+            need_mib = std::max(need_mib, (sizes[i] + handoff_growth + headroom) >> 20);
             free_mib = avail >> 20;
-            fits = fits && sizes[i] + headroom <= avail;
-            fits_owned = fits_owned && sizes[i] + headroom <= avail - ploan_kept;
+            fits = fits && sizes[i] + handoff_growth + headroom <= avail;
+            fits_owned = fits_owned && sizes[i] + handoff_growth + headroom <= avail - ploan_kept;
             // A loan moves only the graph buffer; pool temporaries still need the headroom in free memory.
             // UBPEER: so does the MTP helper's own compute buffer (it cannot share the lent one).
             // fork (Q4ARCH-G4): also account for mtp_hidden handoff staging above ub_peer_need's 64 MiB pad so peak stays <= 23,552 MiB.
-            size_t handoff_extra = 0;
-            if (q4_mtp_ub && mtp_hidden.ring && !mtp_hidden.buf && !mtp_ingraph.active && n_tokens > 3072) {
-                const size_t hb = (size_t) (rows + 1) * model.hparams.n_embd_nextn() * sizeof(float);
-                handoff_extra = hb > (64u << 20) ? hb - (64u << 20) : 0;
-            }
+            const size_t handoff_extra = (q4_mtp_ub && handoff_growth > (64u << 20)) ? handoff_growth - (64u << 20) : 0;
             const size_t peer_need = (peer_loan && peer_known ? ub_peer_need[i] : 0) + handoff_extra;
             head_ok = head_ok && headroom + peer_need <= avail;
             loan_avail = avail > peer_need ? avail - peer_need : 0;

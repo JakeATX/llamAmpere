@@ -214,7 +214,9 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         // LLAMA_Q4_MTP_UB=0 restores the prior uncompacted MTP indexer buffer.
         const char * q4_mtp = std::getenv("LLAMA_Q4_MTP_UB");
         const bool mtp_compact = offload && (q4_mtp == nullptr || std::atoi(q4_mtp) != 0);
-        return value && std::atoi(value) != 0 && incremental && filter_idx && n_swa == 0 &&
+        // Allow compact GPU indexer pool + host raw keys even on windowed QSA rings (n_swa > 0, e.g. MTP
+        // draft windows) so windowed MTP does not fall back to uncompacted 2x F16 GPU indexer storage.
+        return value && std::atoi(value) != 0 && incremental && filter_idx &&
                 model.arch == LLM_ARCH_QWEN4EXP && (!filter_idx(model.hparams.n_layer()) || mtp_compact) &&
                 model.hparams.indexer_kpool_by_order && model.hparams.indexer_kpool > 1 &&
                 model.hparams.indexer_kpool_row == 2 &&
@@ -784,14 +786,23 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
 }
 
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    llama_memory_hybrid::state_write(io, seq_id, flags);
+    // Mirror llama_memory_hybrid_idx::state_read 1-to-1: when PARTIAL_ONLY is set on a windowed (SWA)
+    // non-SJ-KVaRN attention cache (e.g. MTP draft window), mem_attn MUST be serialized too (llama_kv_cache
+    // itself skips PARTIAL_ONLY when swa_type == NONE), otherwise state_read reads mem_recr bytes as mem_attn.
+    const bool partial = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
+    const bool skip_attn = partial && get_mem_attn()->is_sj_kvarn() && !get_mem_attn()->is_sj_kvarn_swa();
+    if (!skip_attn) {
+        get_mem_attn()->state_write(io, seq_id, flags);
+    }
+    get_mem_recr()->state_write(io, seq_id, flags);
+    state_write_sj_exact(io, seq_id, flags);
 
     // [TAG_HYBRID_IDX_STATE] the indexer section goes last, so it is a pure suffix: an old reader stops early instead of misparsing it
     if (mem_idx) {
         if (has_idx_ring()) {
             std::vector<std::vector<uint32_t>> saved_cells;
             mem_idx->state_write_idx_ring_meta(io, seq_id, flags, saved_cells);
-            if (!(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            if (!partial || mem_idx->get_swa_type() != LLAMA_SWA_TYPE_NONE) {
                 state_write_qsa_compact(io, seq_id, saved_cells);
             }
         } else {
@@ -810,10 +821,12 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
     llama_kv_cache::slot_info_vec_t sinfos_attn;
 
     try {
+        const bool partial = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
         // the indexer cache has the SWA type of the attention cache, so both read the same partial state
         // fork: an SJ-KVaRN attention cache is skipped under PARTIAL_ONLY (its checkpoint is the [#240] SJ_EXACT
-        // section below), as llama_memory_hybrid::state_write skips it - must stay in step with that gate
-        if (!((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && get_mem_attn()->is_sj_kvarn())) {
+        // section below), as state_write skips it - must stay in step with that gate
+        const bool skip_attn = partial && get_mem_attn()->is_sj_kvarn() && !get_mem_attn()->is_sj_kvarn_swa();
+        if (!skip_attn) {
             get_mem_attn()->state_read_sinfo(io, seq_id, flags, mem_idx ? &sinfos_attn : nullptr, nullptr);
         }
 
@@ -829,7 +842,9 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
             if (!sinfos_attn.empty()) {
                 mem_idx->state_mirror_cell_ext(*get_mem_attn(), sinfos_attn);
                 if (has_idx_ring()) {
-                    state_read_qsa_compact(io, seq_id, sinfos_attn);
+                    if (!partial || mem_idx->get_swa_type() != LLAMA_SWA_TYPE_NONE) {
+                        state_read_qsa_compact(io, seq_id, sinfos_attn);
+                    }
                 } else {
                     mem_idx_stale_set(seq_id, 0);
                 }
@@ -1169,7 +1184,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         const bool sp_empty    = sp_size == 0;
 
         const uint32_t strm = unified ? 0 : mem_idx->get_stream(s);
-        const bool same_origin = !sq.cells.empty() && !sp_empty &&
+        bool same_origin = !sq.cells.empty() && !sp_empty &&
                 sq.pos_min == sp.begin()->first && sq.strm == strm;
 
         bool suffix_rebuilt = false;
@@ -1194,13 +1209,59 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
             suffix_rebuilt = true;
         }
 
+        const bool same_strm = sq.strm == strm;
         sq.strm = strm;
 
-        if (mem_idx_stale[s] == POS_CLEAN && !sq.cells.empty() && !sp_empty &&
-                sq.pos_min == sp.begin()->first) {
+        if (mem_idx_stale[s] == POS_CLEAN && !sq.cells.empty() && !sp_empty && same_strm &&
+                (sq.pos_min == sp.begin()->first || (is_kpool_windowed() && mem_idx->get_swa_sink() == 0 && sp.begin()->first > sq.pos_min))) {
             if (!filter_tree || sq.cells.back().first < tv->pos0) {
                 for (auto it = sp.upper_bound(sq.cells.back()); it != sp_end; ++it) {
                     sq.cells.push_back(*it);
+                }
+            }
+            // Incremental SWA sliding-window eviction: on a windowed ring (align_zero == true), steady-state
+            // evictions only drop the oldest non-sink cells right after [0, n_swa_sink). Drop only the
+            // affected 0..few pools and shift post-sink indices instead of rebuilding all cells & pools
+            // from std::set on every draft token.
+            if (is_kpool_windowed() && !filter_tree && sq.cells.size() > sp_size) {
+                const size_t n_drop = sq.cells.size() - sp_size;
+                const llama_pos sink_pos = (llama_pos) mem_idx->get_swa_sink();
+                const size_t sink_end = sink_pos > 0
+                        ? (size_t) (std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(sink_pos, 0u)) - sq.cells.begin())
+                        : 0u;
+                const auto sp_post = sink_pos > 0 ? sp.lower_bound(std::make_pair(sink_pos, 0u)) : sp.begin();
+                const bool sink_ok = (sink_end == 0 && sp_post == sp.begin()) ||
+                        (sink_end > 0 && sp_post != sp.begin() &&
+                         sq.cells[0] == *sp.begin() && sq.cells[sink_end - 1] == *std::prev(sp_post) &&
+                         std::distance(sp.begin(), sp_post) == (ptrdiff_t) sink_end);
+                if (sink_ok && sink_end + n_drop <= sq.j_next && sink_end + n_drop < sq.cells.size() &&
+                        sp_post != sp_end && sq.cells[sink_end + n_drop] == *sp_post &&
+                        sq.cells.back() == *std::prev(sp_end)) {
+                    sq.cells.erase(sq.cells.begin() + sink_end, sq.cells.begin() + sink_end + n_drop);
+                    const size_t p_beg = (size_t) (std::lower_bound(sq.pools.begin(), sq.pools.end(), sink_end,
+                            [&](uint32_t j, size_t cut) { return (size_t) j + kpool <= cut; }) - sq.pools.begin());
+                    size_t p_end = p_beg;
+                    while (p_end < sq.pools.size() && (size_t) sq.pools[p_end] < sink_end + n_drop) {
+                        ++p_end;
+                    }
+                    if (p_end > p_beg) {
+                        if (incremental) {
+                            for (size_t k = p_beg; k < p_end; ++k) {
+                                lay.release_rep(sq.pool_cells[k]);
+                            }
+                            sq.pool_cells.erase(sq.pool_cells.begin() + p_beg, sq.pool_cells.begin() + p_end);
+                            sq.pool_end.erase(sq.pool_end.begin() + p_beg, sq.pool_end.begin() + p_end);
+                            sq.pool_idxs.erase(sq.pool_idxs.begin() + p_beg * kpool, sq.pool_idxs.begin() + p_end * kpool);
+                        }
+                        sq.pools.erase(sq.pools.begin() + p_beg, sq.pools.begin() + p_end);
+                        ++kpool_reset_gen;
+                    }
+                    for (size_t k = p_beg; k < sq.pools.size(); ++k) {
+                        sq.pools[k] -= (uint32_t) n_drop;
+                    }
+                    sq.j_next -= n_drop;
+                    sq.pos_min = sq.cells.front().first;
+                    same_origin = true;
                 }
             }
         }
@@ -2329,9 +2390,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool_impl(ggml_tensor * pool_ce
                 (uint32_t) (std::upper_bound(first, first + (p1 - p0), p) - first);
 
             if constexpr (std::is_same_v<T, int32_t>) {
-                // fork (Q4ARCH-G4): range mask [lo, hi) cannot encode disjoint sinks + SWA window
-                GGML_ASSERT(n_swa == 0 || swa_type == LLAMA_SWA_TYPE_NONE);
-                // the range mask: the visible pools are [p0, p0 + nv)
+                // Range mask [p0, p0 + nv): covers all resident pools up to position p (on windowed MTP rings,
+                // mem_idx already retains only sink + active window cells, and mem_attn's kq_mask enforces exact SWA).
                 data[(size_t) 2*i + 0] = (int32_t) p0;
                 data[(size_t) 2*i + 1] = (int32_t) (p0 + nv);
             } else {

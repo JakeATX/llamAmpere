@@ -1049,7 +1049,7 @@ private:
             size_t bytes, size_t largest, uint32_t guard, size_t owned_budget, const char ** why,
             size_t max_chunks = 16, size_t slack = 0, llama_kv_cache * peer_cache = nullptr, bool q4_mix_fill = false);
     void ub_loan_end();
-    uint32_t ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens);
+    uint32_t ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens, bool allow_loan = true);
     // fork (UBPEER): an MTP helper that shares this context's compute cannot use a lent (KV-tail) buffer, so during the
     // loan it allocates its own compute buffer; its reserve size per backend, measured once (0 = not measured yet)
     std::vector<size_t> ub_peer_need;

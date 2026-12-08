@@ -1766,7 +1766,7 @@ int ggml_cuda_try_fuse_moe_prefill_var_gu(
 
     if (w_up->ne[0] != K || w_up->ne[1] != F || w_up->ne[2] != n_expert ||
         w_gate->ne[3] != 1 || w_up->ne[3] != 1 || x->ne[0] != K || x->ne[2] != n_tok || x->ne[3] != 1 ||
-        ne11 != 1 || n_tok < 64 || n_tok > INT32_MAX ||
+        ne11 != 1 || n_tok <= 0 || (ctx != nullptr && n_tok < 64) || n_tok > INT32_MAX ||
         n_expert <= 0 || n_expert > moe_pf_var::MAX_EXPERTS || n_used <= 0 || n_used > 64) {
         return 0;
     }
