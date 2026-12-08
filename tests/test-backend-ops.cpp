@@ -25241,8 +25241,10 @@ struct test_lsa_unit_select : public test_case {
 static ggml_tensor * lsa_comp_chain(ggml_context * ctx, ggml_tensor * ok0, ggml_tensor * lse, ggml_tensor * q,
         ggml_tensor * kmv, ggml_tensor * vmv, ggml_tensor * nd, int64_t H_kv, float scale, float cbias) {
     const int64_t D = q->ne[0], H = q->ne[1], T = q->ne[2], nbs = nd->ne[0], Dv = vmv->ne[0]/H_kv;
-    ggml_tensor * Kb = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, kmv, D, H_kv, nbs), 0, 2, 1, 3));
-    ggml_tensor * Vb = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, vmv, Dv, H_kv, nbs), 1, 2, 0, 3));
+    ggml_tensor * kmv_c = kmv->type == GGML_TYPE_Q8_0 ? ggml_cast(ctx, kmv, GGML_TYPE_F32) : kmv;
+    ggml_tensor * vmv_c = vmv->type == GGML_TYPE_Q8_0 ? ggml_cast(ctx, vmv, GGML_TYPE_F32) : vmv;
+    ggml_tensor * Kb = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, kmv_c, D, H_kv, nbs), 0, 2, 1, 3));
+    ggml_tensor * Vb = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, vmv_c, Dv, H_kv, nbs), 1, 2, 0, 3));
     ggml_tensor * qp = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));
     ggml_tensor * ks = ggml_mul_mat(ctx, Kb, qp);
     ggml_prec_set_acc(ks, GGML_PREC_F32);
@@ -26112,12 +26114,13 @@ struct test_lsa_r2_mass : public test_case {
 
 struct test_lsa_comp_merge : public test_case {
     const int64_t nbs, T, H, H_kv, D, zero_all;
+    const ggml_type mtype;
     static constexpr float scale = 0.0625f, cbias = 0.25f;
 
-    test_lsa_comp_merge(int64_t nbs, int64_t T, int64_t H, int64_t H_kv, int64_t D, int64_t zero_all = 0)
-        : nbs(nbs), T(T), H(H), H_kv(H_kv), D(D), zero_all(zero_all) {}
+    test_lsa_comp_merge(int64_t nbs, int64_t T, int64_t H, int64_t H_kv, int64_t D, int64_t zero_all = 0, ggml_type mtype = GGML_TYPE_F16)
+        : nbs(nbs), T(T), H(H), H_kv(H_kv), D(D), zero_all(zero_all), mtype(mtype) {}
 
-    std::string vars() override { return VARS_TO_STR6(nbs, T, H, H_kv, D, zero_all); }
+    std::string vars() override { return VARS_TO_STR6(nbs, T, H, H_kv, D, zero_all) + ",mtype=" + ggml_type_name(mtype); }
     std::string op_desc(ggml_tensor *) override { return "LSA_COMP_MERGE"; }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 1.0; }
@@ -26138,8 +26141,8 @@ struct test_lsa_comp_merge : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * kmv = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, D*H_kv, nbs + 3); // mean cache wider than nbs
-        ggml_tensor * vmv = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, D*H_kv, nbs + 3);
+        ggml_tensor * kmv = ggml_new_tensor_2d(ctx, mtype, D*H_kv, nbs + 3); // mean cache wider than nbs
+        ggml_tensor * vmv = ggml_new_tensor_2d(ctx, mtype, D*H_kv, nbs + 3);
         ggml_tensor * q   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, H, T);
         ggml_tensor * ok0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D*H, T);
         ggml_tensor * lse = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T);
@@ -27694,11 +27697,12 @@ struct test_lightning_indexer_maskw : public test_lightning_indexer {
 
 // GGML_OP_LIGHTNING_INDEXER with a range mask (fork): I32 [2, nb, 1, nm], keys [lo, hi) get 0 and the others -inf
 struct test_lightning_indexer_rmask : public test_lightning_indexer {
-    test_lightning_indexer_rmask(int64_t hsk, int64_t nh, int64_t kv, int64_t nb, int64_t ns, int64_t nm, ggml_type type_K)
-        : test_lightning_indexer(hsk, nh, kv, nb, ns, nm, type_K) {}
+    const bool wht_rot;
+    test_lightning_indexer_rmask(int64_t hsk, int64_t nh, int64_t kv, int64_t nb, int64_t ns, int64_t nm, ggml_type type_K, bool wht_rot = false)
+        : test_lightning_indexer(hsk, nh, kv, nb, ns, nm, type_K), wht_rot(wht_rot) {}
 
     std::string vars() override {
-        return test_lightning_indexer::vars() + ",mask=range";
+        return test_lightning_indexer::vars() + (wht_rot ? ",mask=range,rot=wht128" : ",mask=range");
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -27715,6 +27719,9 @@ struct test_lightning_indexer_rmask : public test_lightning_indexer {
         ggml_set_name(m, "m");
 
         ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
+        if (wht_rot) {
+            out->op_params[0] = 1;
+        }
         ggml_set_name(out, "out");
 
         return out;
@@ -27906,6 +27913,7 @@ struct test_qsa_pool_update : public test_case {
     const int n_dims;
     const int n_offs;
     const bool has_norm_w;
+    const bool wht_rot;
 
     ggml_tensor * t_raw      = nullptr;
     ggml_tensor * t_pooled   = nullptr;
@@ -27923,7 +27931,8 @@ struct test_qsa_pool_update : public test_case {
     std::string op_desc(ggml_tensor *) override { return "QSA_POOL_UPDATE"; }
 
     std::string vars() override {
-        return VARS_TO_STR11(raw_type, pool_type, idx_dim, kpool, n_raw, n_pool, n_batch, n_active, rope_mode, n_dims, has_norm_w);
+        return VARS_TO_STR11(raw_type, pool_type, idx_dim, kpool, n_raw, n_pool, n_batch, n_active, rope_mode, n_dims, has_norm_w)
+               + (wht_rot ? ",rot=wht128" : "");
     }
 
     bool run_whole_graph() override { return true; }
@@ -27934,10 +27943,10 @@ struct test_qsa_pool_update : public test_case {
 
     test_qsa_pool_update(ggml_type raw_type, ggml_type pool_type, int64_t idx_dim, int64_t kpool,
                          int64_t n_raw, int64_t n_pool, int64_t n_batch, int64_t n_active,
-                         int rope_mode, int n_dims, int n_offs, bool has_norm_w)
+                         int rope_mode, int n_dims, int n_offs, bool has_norm_w, bool wht_rot = false)
         : raw_type(raw_type), pool_type(pool_type), idx_dim(idx_dim), kpool(kpool),
           n_raw(n_raw), n_pool(n_pool), n_batch(n_batch), n_active(n_active),
-          rope_mode(rope_mode), n_dims(n_dims), n_offs(n_offs), has_norm_w(has_norm_w) {}
+          rope_mode(rope_mode), n_dims(n_dims), n_offs(n_offs), has_norm_w(has_norm_w), wht_rot(wht_rot) {}
 
     void get_sections(int32_t sects[4]) const {
         if (n_dims > 0 && (rope_mode & GGML_ROPE_TYPE_MROPE)) {
@@ -27977,6 +27986,9 @@ struct test_qsa_pool_update : public test_case {
                 ctx, t_pooled, t_raw, t_norm_w, t_src_idxs, t_dst_rows, t_pos, nullptr,
                 kEps, n_dims, rope_mode, 4096, kFreqBase, kFreqScale,
                 0.0f, 1.0f, 32.0f, 1.0f, sects, n_offs, true);
+        if (wht_rot) {
+            updated->op_params[3] |= 2;
+        }
         t_out = ggml_cpy(ctx, updated, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, idx_dim, n_pool));
         ggml_set_output(t_out);
         ggml_set_name(t_out, "out");
@@ -28099,6 +28111,22 @@ struct test_qsa_pool_update : public test_case {
                     const float x1 = vec[(size_t) i1];
                     vec[(size_t) i0] = x0 * ct - x1 * st;
                     vec[(size_t) i1] = x0 * st + x1 * ct;
+                }
+            }
+            if (wht_rot && idx_dim == 128) {
+                for (int len = 1; len < 128; len <<= 1) {
+                    for (int i = 0; i < 128; i += 2 * len) {
+                        for (int j = 0; j < len; ++j) {
+                            const float a = vec[(size_t) (i + j)];
+                            const float b = vec[(size_t) (i + j + len)];
+                            vec[(size_t) (i + j)]       = a + b;
+                            vec[(size_t) (i + j + len)] = a - b;
+                        }
+                    }
+                }
+                constexpr float inv_sqrt128 = 0.08838834764831844f;
+                for (int i = 0; i < 128; ++i) {
+                    vec[(size_t) i] *= inv_sqrt128;
                 }
             }
             for (int64_t d = 0; d < idx_dim; ++d) {
@@ -42274,14 +42302,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_lsa_r2_mass(GGML_TYPE_F16, 4100, 9, 256, 24, 4, 10)); // T > 8 declined by CUDA supports_op (checked in support mode; skipped in single-backend test)
     // [LSA] fused compensation merge vs CPU and vs the COMP=2 chain (100K / 200K blocks, decode/verify/prefill-tail
     // widths, Swift heads 24/4 x 256; G = 8 x 128; a small odd case; no stand-in at all)
-    for (int64_t nbs : {784, 1568, 37}) {
-        for (int64_t T : {1, 5, 17}) {
-            test_cases.emplace_back(new test_lsa_comp_merge(nbs, T, 24, 4, 256));
+    for (ggml_type mt : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t nbs : {784, 1568, 37}) {
+            for (int64_t T : {1, 5, 17}) {
+                test_cases.emplace_back(new test_lsa_comp_merge(nbs, T, 24, 4, 256, 0, mt));
+            }
         }
+        test_cases.emplace_back(new test_lsa_comp_merge(1568, 5, 32, 4, 128, 0, mt));
+        test_cases.emplace_back(new test_lsa_comp_merge(300, 3, 6, 6, 64, 0, mt));
+        test_cases.emplace_back(new test_lsa_comp_merge(784, 5, 24, 4, 256, 1, mt));
     }
-    test_cases.emplace_back(new test_lsa_comp_merge(1568, 5, 32, 4, 128));
-    test_cases.emplace_back(new test_lsa_comp_merge(300, 3, 6, 6, 64));
-    test_cases.emplace_back(new test_lsa_comp_merge(784, 5, 24, 4, 256, 1));
 
     add_inkattn_cases(test_cases, false);
     add_inkmu_cases(test_cases);
@@ -45033,6 +45063,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 12345, nb, 1, 1, GGML_TYPE_F16)); // odd key count, F16 keys
         test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 25088, nb, 1, 1, GGML_TYPE_F32));
     }
+    // Q8_0 block-32 QSA indexer (Ampere INT8 TC prefill + streaming DP4A decode) across odd kv, masks, streams
+    for (int nb : { 1, 3, 4, 7, 8, 16, 65, 300 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 1001, nb, 1, 1, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 1001, nb, 1, 1, GGML_TYPE_Q8_0));
+    }
+    for (int kv : { 1, 63, 64, 65, 129 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 17, 2, 1, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, kv, 17, 2, 2, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, kv, 5, 2, 2, GGML_TYPE_Q8_0));
+    }
+    test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129, 17, 2, 2, GGML_TYPE_Q8_0, true));
+    test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129,  3, 1, 1, GGML_TYPE_Q8_0, true));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1001, 5, 2, 1, GGML_TYPE_F32));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1001, 5, 2, 2, GGML_TYPE_F16));
     test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 1001, 3, 2, 2, GGML_TYPE_F16));
@@ -45155,6 +45197,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_pool_update(GGML_TYPE_F16,  GGML_TYPE_F16,  128, 4, 16, 8, 4, 0, GGML_ROPE_TYPE_IMROPE, 64, 0, false));
     test_cases.emplace_back(new test_qsa_pool_update(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 256, 8, 32, 8, 3, 3, GGML_ROPE_TYPE_NORMAL, 64, 0, true));
     test_cases.emplace_back(new test_qsa_pool_update(GGML_TYPE_F16,  GGML_TYPE_Q8_0, 128, 4, 16, 8, 2, 2, GGML_ROPE_TYPE_NORMAL,  0, 0, false));
+    test_cases.emplace_back(new test_qsa_pool_update(GGML_TYPE_F16,  GGML_TYPE_Q8_0, 128, 4, 32, 16, 4, 3, GGML_ROPE_TYPE_IMROPE, 64, 0, true, true));
 
     // [QWEN4-DAY0] TOP_K_ROWS_PACKED across n_group=1/4/8/16, emit_bits, blocks/extra/score, cell-0 sentinel,
     // overflow (>6144), n_res truncation (4096), wide SMEM, and fused top_k->packed at n_pick={1024,8192,32768,40000}

@@ -16,6 +16,16 @@
 #include <limits>
 #include <stdexcept>
 
+#if defined(_WIN32) && !defined(WIN32_LEAN_AND_MEAN)
+    #define WIN32_LEAN_AND_MEAN
+#endif
+#if defined(_WIN32) && !defined(NOMINMAX)
+    #define NOMINMAX
+#endif
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 namespace {
 struct ple_thread_join_guard {
     std::vector<std::thread> & threads;
@@ -293,12 +303,18 @@ std::unique_ptr<llama_ple_cache> llama_ple_cache::load(const ggml_tensor * tenso
         if (llama_moe_arena::pin_supported()) {
             cache->storage->pin();
         } else {
-#ifndef _WIN32
+#if defined(_WIN32)
+            // [PLEPF] the arena rows are private committed memory, so VirtualLock is the mlock() equivalent. It is
+            // quota-limited per process, so a refusal is not fatal: the rows just stay pageable and can be evicted
+            // under pressure (a speed loss, never wrong data). Throwing here would fail model load outright.
+            if (!VirtualLock(cache->storage->data, bytes)) {
+                LLAMA_LOG_WARN("%s: VirtualLock of the PLE row cache failed (%lu); rows stay in pageable RAM\n",
+                        __func__, (unsigned long) GetLastError());
+            }
+#else
             if (mlock(cache->storage->data, bytes) != 0) {
                 throw std::runtime_error("cannot lock PLE row cache in RAM");
             }
-#else
-            throw std::runtime_error("PLE RAM cache requires host memory locking");
 #endif
         }
     }
@@ -513,6 +529,49 @@ bool llama_ple_make_resident(const ggml_tensor * tensor) {
     LLAMA_LOG_WARN("%s: [PLERAM] %zu of %zu bytes moved to anonymous RAM in %.1f ms (%zu threads)\n",
             __func__, len, bytes, (ggml_time_us() - t0) / 1e3, active_thr);
     return true;
+#elif defined(_WIN32)
+    // [PLERAMWIN] Windows: the anonymous-mremap residency trick has no equivalent here, and a bulk page-touch
+    // pre-read faults the whole table into the working set at once. Skip it entirely: the on-demand reads
+    // plus the [PLEPF] PrefetchVirtualMemory readers (gated on commit headroom, src/llama-ple-prefetch.cpp)
+    // are the read-ahead path. LLAMA_PLE_PRERAD=1 restores the page-touch warm-up.
+    if (getenv("LLAMA_PLE_PRERAD") && std::atoi(getenv("LLAMA_PLE_PRERAD")) != 0) {
+        const size_t page = ple_warm_page_size();
+        constexpr size_t chunk = 16ull << 20;
+        const size_t n_chunks = (bytes + chunk - 1) / chunk;
+        const size_t active_thr = std::min(n_thr, std::max<size_t>(1, n_chunks));
+        std::atomic<size_t> next_chunk{0};
+        std::atomic<uint64_t> sink{0};
+        auto worker = [&]() {
+            const uintptr_t base = (uintptr_t) tensor->data;
+            uint64_t local_sum = 0;
+            for (size_t c; (c = next_chunk.fetch_add(1, std::memory_order_relaxed)) < n_chunks;) {
+                const size_t off0 = c * chunk;
+                const size_t off1 = std::min(bytes, off0 + chunk);
+                const uintptr_t lo = base + off0;
+                const uintptr_t hi = base + off1;
+                const uintptr_t p_lo = lo & ~(uintptr_t) (page - 1);
+                for (uintptr_t addr = p_lo; addr < hi; addr += page) {
+                    local_sum += *(const volatile uint8_t *) std::max(lo, addr);
+                }
+            }
+            sink.fetch_add(local_sum, std::memory_order_relaxed);
+        };
+        std::vector<std::thread> workers;
+        workers.reserve(active_thr > 0 ? active_thr - 1 : 0);
+        {
+            ple_thread_join_guard joiner{ workers };
+            for (size_t t = 1; t < active_thr; ++t) {
+                workers.emplace_back(worker);
+            }
+            worker();
+        }
+        (void) sink.load();
+        LLAMA_LOG_WARN("%s: [PLERAM] %zu bytes pre-read into OS file cache across %zu threads\n", __func__, bytes, active_thr);
+    } else {
+        LLAMA_LOG_INFO("%s: [PLERAM] Windows: skipping the %zu MiB bulk pre-read (on-demand reads + [PLEPF] "
+                "read-ahead; LLAMA_PLE_PRERAD=1 restores it)\n", __func__, bytes >> 20);
+    }
+    return false;
 #else
     // Non-Linux fallback: pre-read pages in parallel into the OS file cache.
     const size_t page = ple_warm_page_size();
@@ -607,6 +666,19 @@ std::unique_ptr<llama_ple_warm> llama_ple_warm::create(const ggml_tensor * tenso
                     __func__, 100.0 * (double) res_in / (double) res_n, bytes >> 20);
             return w;
         }
+    }
+#endif
+
+#if defined(_WIN32)
+    // [PLEWARMWIN] the full-table warm-up page-touches the whole table from background threads. On
+    // Windows the [PLEPF] PrefetchVirtualMemory readers (commit-headroom gated) are the read-ahead
+    // path, so skip the warm-up unless LLAMA_PLE_PRERAD=1 asks for it (same switch as
+    // llama_ple_make_resident).
+    const bool win_prerad = getenv("LLAMA_PLE_PRERAD") && std::atoi(getenv("LLAMA_PLE_PRERAD")) != 0;
+    if (full_fit && !win_prerad) {
+        LLAMA_LOG_INFO("%s: [PLEWARM] Windows: skipping the %zu MiB full-table warm-up ([PLEPF] readers cover "
+                "read-ahead; LLAMA_PLE_PRERAD=1 restores it)\n", __func__, bytes >> 20);
+        return nullptr;
     }
 #endif
 
@@ -1067,8 +1139,9 @@ void llama_ple_warm::copy_rows(const int32_t * idx, size_t count, uint8_t * dst)
         return;
     }
 
-    if (!hot_cache_on) {
-        ple_copy_table_rows(src_base, src_stride, row_bytes, n_rows, is_complete(), idx, count, dst);
+    const bool complete = is_complete();
+    if (!hot_cache_on || (count >= 1024 && complete)) {
+        ple_copy_table_rows(src_base, src_stride, row_bytes, n_rows, complete, idx, count, dst);
         return;
     }
 

@@ -96,8 +96,10 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
                 // if all tokens are output, split by sequence
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
-                // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
-                const bool unified = (mem_attn->get_n_stream() == 1);
+                // if the attention cache is unified, we can use non-sequential split;
+                // for per-stream SJ-KVaRN, keep sequential ordering while allowing seq_id gaps (e.g. {1,3})
+                const bool unified       = (mem_attn->get_n_stream() == 1);
+                const bool allow_seq_gap = !unified && mem_attn->is_sj_kvarn_nonseq_ok();
 
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
@@ -106,7 +108,7 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
                 const uint32_t n_keep_tail = std::max<uint32_t>(n_rs_seq > 0 ? n_rs_seq + 1 : 0, mem_recr->tree1seq_armed_cols());
 
                 ubatch = balloc.split_equal(n_ubatch, !unified, n_keep_tail, rsplit.fn(),
-                        rsplit.strict_fn(), rsplit.n_mixed_min(), rsplit.set_fn());
+                        rsplit.strict_fn(), rsplit.n_mixed_min(), rsplit.set_fn(), allow_seq_gap);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -233,8 +235,10 @@ void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id
         const llama_pos pmax = mem_attn->seq_pos_max(seq_id);
         if (pmax >= 0) {
             // LLAMA_LSA_MULTI=1: the side caches of this sequence's stream (no-op scope otherwise)
+            llama_lsa_ctx_scope lsa_ctx(mem_attn.get());
             llama_lsa_stream_scope lsa_scope(std::max<int32_t>(0, llama_lsa_stream_of(seq_id))); // n_seq_max > 64 refused
-            llama_lsa_idx_state_write(io, (int64_t) pmax + 1);
+            const auto ks = mem_attn->lsa_k_tensors();
+            llama_lsa_idx_state_write(io, (int64_t) pmax + 1, ks.data(), ks.size());
         }
     }
 }
@@ -266,8 +270,10 @@ void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
         state_read_sj_exact(io, seq_id, flags);
         if (read_attn && io.n_left() >= 2*sizeof(uint32_t) && mem_attn->is_sj_kvarn()) {
             // LLAMA_LSA_MULTI=1 (n_seq_max > 64 refused); seq_id -1 (whole state) keeps stream 0 as before
+            llama_lsa_ctx_scope lsa_ctx(mem_attn.get());
             llama_lsa_stream_scope lsa_scope(std::max<int32_t>(0, llama_lsa_stream_of(seq_id)));
-            llama_lsa_idx_state_read(io); // LSA index cache suffix (see state_write)
+            const auto ks = mem_attn->lsa_k_tensors();
+            llama_lsa_idx_state_read(io, ks.data(), ks.size()); // LSA index cache suffix (see state_write)
         } else if (read_attn && mem_attn->is_sj_kvarn() && seq_id >= 0 && mem_attn->seq_pos_max(seq_id) >= 0) {
             llama_lsa_warn_restore_dense("the saved state has no LSA index suffix (saved with LSA off or an older build)", 0, 0);
         }

@@ -205,6 +205,7 @@ enum common_params_speculative_user_field : uint32_t {
     COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING       = 1 << 6, // --spec-draft-sampling
     COMMON_PARAMS_SPECULATIVE_USER_COPY_FIRST           = 1 << 7, // --spec-copy-first
     COMMON_PARAMS_SPECULATIVE_USER_COPY_JSON            = 1 << 8, // --spec-copy-json
+    COMMON_PARAMS_SPECULATIVE_USER_HYBRID_NGRAM         = 1 << 9, // --[no-]spec-hybrid-ngram
 };
 
 // Grammar type enumeration
@@ -432,6 +433,7 @@ struct common_params_speculative_draft {
 
     // MTP drafter attention window (default off)
     int32_t attn_window = 0;     // > 0: the MTP drafter attends only to its last attn_window positions (+ sinks)
+    bool    attn_window_set = false; // true when --spec-draft-window was explicitly passed by the user
     int32_t attn_sink   = -1;    // sink positions kept with attn_window (-1 = default 128)
     // fork (WIN0LOAN): > attn_window = the window may grow at runtime up to this while device memory is free and gives
     // it back (several slots, unified KV); -1 = up to the whole context; 0 = fixed window (default)
@@ -543,6 +545,11 @@ struct common_params_speculative {
     // --spec-copy-json / LLAMA_SPEC_COPY_JSON=1 (default off): JSON-escape-aware 8-gram copy-spec for tool calls /
     // structured code edits when exact token copy-first misses on \n / \" / \\ escaping or BPE boundary shifts.
     bool    copy_json  = false;
+
+    // --spec-hybrid-ngram / --no-spec-hybrid-ngram (LLAMA_SPEC_HYBRID_NGRAM=0/1):
+    // per-slot 4-gram prompt-lookup relay ahead of DFlash2 / built-in MTP / DSpark with AIMD sizing and cooldown.
+    // -1 = auto, 0 = off, 1 = on.
+    int32_t hybrid_ngram = -1;
 
     // Auto-enabled DFlash 2 companion state for qwen4exp: retains pre-auto settings so VRAM fit can cleanly
     // fall back to built-in MTP if headroom is tight (zero error on small cards or multi-user deep ctx).
@@ -777,6 +784,13 @@ struct common_params {
     bool fit_params_target_explicit = false;
 
     enum llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER; // how to split the model across GPUs
+    int32_t replicas                 = -1;    // llama-server only: -1 = auto, 0 = off, N >= 1 = exact replica count
+    bool split_mode_explicit         = false; // true when --split-mode / LLAMA_ARG_SPLIT_MODE was set
+    bool gdn_replay_explicit         = false;
+    bool ubatch_size_explicit        = false;
+    bool batch_size_explicit         = false;
+    bool spec_draft_depth_explicit   = false;
+    bool spec_draft_window_explicit  = false;
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
@@ -927,6 +941,11 @@ struct common_params {
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
     bool mmproj_host_weights = false;           // keep projector weights in pinned host memory, compute on GPU
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
+    // Encode images on the GPU even when the projector does not fit alongside
+    // the model: hand the LLM's idle compute buffers back for the duration of
+    // the encode (llama_sched_release()), run the projector there, then give
+    // the memory straight back. Only meaningful with mmproj_use_gpu = false.
+    bool mmproj_vram_swap = false;
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
@@ -1273,6 +1292,26 @@ std::string wstring_to_utf8(const std::wstring & str);
 std::string common_get_env(const std::string & name);
 void        common_set_env(const std::string & name, const std::string & value);
 
+// snapshot/restore transient fit and placement environment variables across per-GPU replica loads
+struct common_fit_env_snapshot {
+    struct entry {
+        std::string name;
+        bool        was_set = false;
+        std::string value;
+    };
+
+    std::vector<entry> entries;
+    std::string        moe_cache_auto_reserve_g;
+    bool               slot_reserve_applied = false;
+
+    void save();
+    void restore() const;
+};
+
+// probe whether params_in (typically pinned to one GPU with LLAMA_SPLIT_MODE_NONE) fits wholly in VRAM
+// without evicting layers/experts to host memory or shrinking context below minimum
+bool common_fit_probe_single_gpu_replica(const common_params & params_in);
+
 //
 // Filesystem utils
 //
@@ -1356,12 +1395,15 @@ common_decision_type common_get_decision_type(const struct llama_model * model);
 
 // metadata of a GGUF file, read without loading the model
 struct common_gguf_info {
-    common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
-    uint32_t             n_ctx_train   = 0;                            // 0 if unknown
-    uint32_t             head_k        = 0;                            // <arch>.attention.key_length, 0 if unknown
-    uint32_t             head_v        = 0;                            // <arch>.attention.value_length (defaults to head_k)
-    bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
-    std::string          arch;                                         // general.architecture, empty if unknown
+    common_decision_type decision_type       = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
+    uint32_t             n_ctx_train         = 0;                            // 0 if unknown
+    uint32_t             head_k              = 0;                            // <arch>.attention.key_length, 0 if unknown
+    uint32_t             head_v              = 0;                            // <arch>.attention.value_length (defaults to head_k)
+    uint32_t             indexer_top_k       = 0;                            // <arch>.attention.indexer_top_k, 0 if unknown/absent
+    bool                 has_compress_ratios = false;                        // GGUF declares <arch>.attention.compress_ratios
+    bool                 has_qsa_clock_pool  = false;                        // any layer uses a 4-cell QSA CLOCK pool (compress_ratio == 4)
+    bool                 has_chat_tmpl       = false;                        // has the default tokenizer.chat_template
+    std::string          arch;                                               // general.architecture, empty if unknown
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);
@@ -1409,9 +1451,31 @@ void common_fit_apply(common_params & params, struct llama_model_params & mparam
         bool * verify_compact_fit_safe = nullptr, size_t * verified_free_min_out = nullptr,
         bool * auto_dflash2_fit_ok_out = nullptr, bool * force_moe_arena_off_out = nullptr);
 
-// Qwen4 (qwen4exp + SJ-KVaRN 4/4) auto-sized GPU KV page cache helpers (LLAMA_KVGPU_AUTO_SIZE=0 disables)
+// Generalized QSA CLOCK paged KV capability & auto-sized GPU page cache helpers (LLAMA_KVGPU_AUTO_SIZE=0 disables)
+bool     common_gguf_qsa_clock_capable(const common_gguf_info & info);
+uint32_t common_qsa_clock_min_cells(uint32_t sink, uint32_t tail, uint32_t tail_max, uint32_t indexer_top_k = 0);
 bool     common_kvgpu_auto_size_enabled();
-size_t   common_kvgpu_auto_size_margin_bytes(size_t fit_target_bytes);
+size_t   common_kvgpu_auto_size_margin_bytes(size_t fit_target_bytes, uint32_t n_seq_max = 1, uint32_t n_ctx = 0);
+int      common_default_draft_window_cap(int n_parallel, bool small_card);
+bool     common_is_small_card_preset_or_gpu(const common_params & params);
+
+struct common_kvgpu_joint_policy {
+    size_t base_margin_bytes          = 0; // safety cushion for compute, dynamic ub, and multi-slot runtime headroom
+    size_t expert_cache_reserve_bytes = 0; // VRAM reserved for GPU expert cache before growing GPU KV page cache
+    size_t total_min_free_bytes       = 0; // saturating base_margin_bytes + expert_cache_reserve_bytes
+    bool   allow_full_gpu_kv          = true;
+    bool   allow_auto_grow            = true;
+};
+
+common_kvgpu_joint_policy common_kvgpu_compute_joint_policy(
+        size_t   fit_target_bytes,
+        uint32_t n_seq_max,
+        size_t   host_expert_bytes,
+        bool     moe_cache_enabled,
+        size_t   moe_cache_explicit_bytes,
+        bool     moe_arena_active,
+        uint32_t n_ctx = 0);
+
 uint32_t common_kvgpu_auto_size_search(
         uint32_t kvgpu_min,
         uint32_t max_ctx,
@@ -1749,8 +1813,11 @@ struct common_prompt_checkpoint {
     // (optional) id of the task that created the checkpoint
     int id_task = -1;
 
-    // [CKPTDYN] made at a message boundary (LLAMA_SERVER_CKPT_BRANCH): eviction and RAM thinning keep these first
+    // [CKPTDYN] made at a message boundary (LLAMA_SERVER_CKPT_BRANCH / LLAMA_CKPT_MSG): eviction and RAM thinning keep these first
     bool branch = false;
+
+    // [CKMSG] pinned checkpoint (end of first system message, LLAMA_CKPT_MSG): kept by eviction and RAM thinning
+    bool pinned = false;
 
     llama_pos pos_min;
     llama_pos pos_max;

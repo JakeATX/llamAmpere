@@ -80,6 +80,8 @@ struct llama_lsa_config {
                                     // LLAMA_LSA_KEEP_FRAC_LAYERS makes dense (L:1): it was written every token, never read
     bool        mean_chunks = false; // LLAMA_LSA_MEAN_CHUNKS=1 (8 GB profile, opt-in): a full block-means rebuild runs in at
                                     // most 8 chunks (bounds its F32 scratch; same means, bitwise)
+    bool        mean_q8   = false;  // LLAMA_LSA_MEAN_Q8=1 (FIT8D-LSAMEAN): store LSA block-mean cache and carry ring as
+                                    // q8_0 (34 B per 32 values instead of 64 B), halving mean-cache VRAM (~62 MiB on 8dense)
     double      topp      = 0.0;    // LLAMA_LSA_TOPP: if > 0, inside the keep cap keep only the smallest set of middle cells
                                     // whose index-softmax mass reaches this share (adaptive keep per row and layer)
     double      topp_tau  = 2.0;    // LLAMA_LSA_TOPP_TAU: softmax scale on row z-scores of the index score
@@ -390,8 +392,10 @@ int32_t llama_lsa_ubatch_seq(const llama_ubatch * ubatch);
 // are rejected with LSA on; rebuild the prompt cache. A flag says whether block means and staging rings follow.
 class llama_io_write_i;
 class llama_io_read_i;
-void llama_lsa_idx_state_write(llama_io_write_i & io, int64_t n_rows);
-void llama_lsa_idx_state_read(llama_io_read_i & io);
+void llama_lsa_idx_state_write(llama_io_write_i & io, int64_t n_rows,
+        const ggml_tensor * const * kcaches = nullptr, size_t n_kcaches = 0);
+void llama_lsa_idx_state_read(llama_io_read_i & io,
+        const ggml_tensor * const * kcaches = nullptr, size_t n_kcaches = 0);
 
 // one-line summary for the log
 std::string llama_lsa_describe();
@@ -431,4 +435,16 @@ struct llama_lsa_stream_scope {
     ~llama_lsa_stream_scope() { llama_lsa_set_stream(prev); }
     llama_lsa_stream_scope(const llama_lsa_stream_scope &) = delete;
     llama_lsa_stream_scope & operator=(const llama_lsa_stream_scope &) = delete;
+};
+
+// Per-KV-cache scope isolating LSA side caches, owners, and ring tracking across concurrent contexts
+const void * llama_lsa_ctx();
+void         llama_lsa_set_ctx(const void * ctx_key);
+void         llama_lsa_ctx_forget(const void * ctx_key);
+struct llama_lsa_ctx_scope {
+    const void * prev;
+    explicit llama_lsa_ctx_scope(const void * ctx_key) : prev(llama_lsa_ctx()) { llama_lsa_set_ctx(ctx_key); }
+    ~llama_lsa_ctx_scope() { llama_lsa_set_ctx(prev); }
+    llama_lsa_ctx_scope(const llama_lsa_ctx_scope &) = delete;
+    llama_lsa_ctx_scope & operator=(const llama_lsa_ctx_scope &) = delete;
 };

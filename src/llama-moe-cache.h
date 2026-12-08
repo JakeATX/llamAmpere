@@ -16,7 +16,7 @@ public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // ploan: a prompt streamer will lend this cache (fork PLOAN: with LLAMA_INK_PLOAN=1 the banks go in a VMM buffer)
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan = false);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan = false, int32_t moe_prefetch = 0);
     ~llama_moe_cache();
 
     // the device that caches layer il
@@ -106,6 +106,9 @@ public:
     // fork (ONEGRAPH, LLAMA_MOE_ONEGRAPH=1, llama-moe-onegraph.h): the GPU-side lookup of layer il for a decode ubatch
     // (<= 8 rows), nullptr when it is off or does not apply; og_prepare() runs before every graph of the context.
     ggml_tensor * og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
+    ggml_tensor * og_prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_il) const;
+    bool          og_prefetch_active() const;
+    int32_t       og_prefetch_k() const;
     void          og_prepare();
 
     // fork (SPLITCAL): boot timings of the CPU expert path and an upload for LLAMA_MOE_CACHE_SPLIT_CAL and

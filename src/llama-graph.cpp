@@ -1286,6 +1286,7 @@ void llm_graph_input_attn_kv::set_input_lsa(const llama_kv_cache_context * kv, c
         }
         return;
     }
+    llama_lsa_ctx_scope lsa_ctx(kv ? kv->get_kv() : nullptr);
     llama_lsa_stream_scope lsa_scope(lsa_stream); // no-op unless LLAMA_LSA_MULTI=1
     if (lsa_cell_pos && lsa_cell_pos->buffer && lsa_q_pos->buffer) {
         kv->set_input_lsa_pos(lsa_cell_pos, lsa_q_pos, ubatch);
@@ -1414,6 +1415,7 @@ bool llm_graph_input_attn_kv::can_reuse_impl(const llm_graph_params & params) {
 
     if (self_sj_kvarn_desc && (!skip_unused || self_sj_kvarn_desc->buffer)) {
         res &= sj_kvarn_n_kv_streams == mctx->get_sj_kvarn_n_kv_streams();
+        res &= sj_kvarn_streams == mctx->get_active_streams();
     }
 
     res &= lsa_graph_reusable(*this, params.ubatch, mctx);
@@ -2055,6 +2057,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     if (inp_attn->self_sj_kvarn_desc) {
         res &= inp_attn->sj_kvarn_n_kv_streams == mctx->get_attn()->get_sj_kvarn_n_kv_streams();
+        res &= inp_attn->sj_kvarn_streams == mctx->get_attn()->get_active_streams();
     }
 
     res &= lsa_graph_reusable(*inp_attn, params.ubatch, mctx->get_attn());
@@ -2851,7 +2854,7 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
             head_pruned = (head_mm->op_params[4] != -1);
         }
     }
-    if (logits_internal || head_pruned) {
+    if ((logits_internal && params.n_outputs > 0) || head_pruned) {
         // allow_reuse checks seq_id[i][0] only; coupled sequences (n_seq_id > 1) can require raw logits on the host
         if (!params.ubatch.output || !params.ubatch.n_seq_id) {
             return false;
@@ -2899,6 +2902,7 @@ void llm_graph_result::set_params(const llm_graph_params & params) {
 //
 
 llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+    lsa_ctx_scope    (params.mctx ? params.mctx->get_lsa_ctx_key() : nullptr),
     model            (*params.model),
     hparams          (params.hparams),
     cparams          (params.cparams),
@@ -2959,6 +2963,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     b1_il1           (params.b1_il1),
     b1_carry         (params.b1_carry),
     ple_pf           (params.ple_pf),
+    pf_upload        (params.pf_upload),
     mtp_tok_row      (params.mtp_tok_row),
     gdn_state_dst    (params.gdn_state_dst),
     weight_remap     (params.weight_remap),
@@ -4381,15 +4386,27 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache, and part of the misses computed from the host experts
-    // the CPU part does not support weights before the FFN, LoRAs or rotated experts
+    // the CPU part does not support weights before the FFN, LoRAs on this layer's routed experts, or rotated experts
     const std::array<ggml_tensor *, 4> exps = { up_exps, gate_exps, down_exps, gate_up_exps };
-    const bool can_cpu_share = !weight_before_ffn && loras->empty() &&
+    const bool has_exp_lora = loras != nullptr && !loras->empty() &&
+        std::any_of(exps.begin(), exps.end(), [&](const ggml_tensor * w) {
+            if (w == nullptr) {
+                return false;
+            }
+            for (const auto & lora : *loras) {
+                if (lora.first != nullptr && lora.first->has_weight(w)) {
+                    return true;
+                }
+            }
+            return false;
+        });
+    const bool can_cpu_share = !weight_before_ffn && !has_exp_lora &&
         std::none_of(exps.begin(), exps.end(), [&](ggml_tensor * w) { return w != nullptr && hdmd != nullptr && hdmd->rot.count(w) > 0; }) &&
         // fork: the hot/cold bank split, the onechain bank fill and the fork Hadamard table keep the cached path only
         (!hadamard_rotations || hadamard_rotations->empty()) && moe_onechain_bank == nullptr && moe_route_skip == nullptr;
     // fork (INKSTREAM): a streamed prompt reads every expert of this visit from its VRAM slot
-    // (not with LoRAs or the paths that keep the cached graph only: the onechain bank fill and the route skip)
-    bool stream_ok = moe_stream && moe_stream->get_map(il) && loras->empty() && moe_onechain_bank == nullptr && moe_route_skip == nullptr;
+    // (not when a LoRA targets this layer's routed experts, or on the paths that keep the cached graph only: the onechain bank fill and the route skip)
+    bool stream_ok = moe_stream && moe_stream->get_map(il) && !has_exp_lora && moe_onechain_bank == nullptr && moe_route_skip == nullptr;
     for (ggml_tensor * w : exps) {
         stream_ok = stream_ok && (w == nullptr || moe_stream->get_experts(w, il) != nullptr);
     }
@@ -5378,7 +5395,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
-    const auto n_stream = kv_rows ? kv_rows->ne[1] : k->ne[3];
+    const bool sj_multi = sj_kvarn_pending.body != nullptr && sj_kvarn_pending.n_kv_streams != nullptr &&
+                          sj_kvarn_pending.n_kv_streams->size() > 1;
+    const auto n_stream = kv_rows ? kv_rows->ne[1] : (sj_multi ? (int64_t) sj_kvarn_pending.n_kv_streams->size() : k->ne[3]);
 
     // the stream dim steps over one stream's worth of dim-2 (tokens): (ne[2]/n_stream) rows of stride nb[2].
     // q->nb[3]/n_stream only equals that for a contiguous q; nope-only MLA (glm5-next) passes a permuted
@@ -5404,7 +5423,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
     // LLAMA_LSA_BLKLIST mask: resolved by single-stream FA node or per-stream SJ-KVaRN FA nodes
     GGML_ASSERT((lsa_fa_sel == nullptr && lsa_fa_sel_streams.empty()) || kq_mask != lsa_fa_m3 ||
-            (use_flash_attn && (k->ne[3] == 1 || (sj_kvarn_pending.body != nullptr && (int64_t) lsa_fa_sel_streams.size() == k->ne[3]))));
+            (use_flash_attn && (k->ne[3] == 1 || (sj_kvarn_pending.body != nullptr && (int64_t) lsa_fa_sel_streams.size() == n_stream))));
     if (use_flash_attn) {
         GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
 
@@ -5438,16 +5457,18 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         const bool tree_mask = mctx != nullptr && mctx->tree1seq_live(&ubatch);
 
-        if (sj_kvarn_pending.body != nullptr && k->ne[3] > 1) {
+        if (sj_kvarn_pending.body != nullptr && (k->ne[3] > 1 || sj_multi)) {
             // SJ-KVaRN with several streams (one per sequence) in the ubatch: one FA node per stream, each with its
-            // own descriptor row (sealed end, ring state, group table) and its own attended length, exactly the
-            // node a single-sequence cache builds for that stream; the outputs are concatenated stream-major
-            const int64_t ns = k->ne[3];
+            // own descriptor row (sealed end, ring state, group table), per-stream QSA selection slice (src[7]), and its
+            // own attended length, matching the single-sequence node; the outputs are concatenated stream-major
+            const int64_t ns = sj_multi ? (int64_t) sj_kvarn_pending.n_kv_streams->size() : k->ne[3];
             const bool packed_mask = kq_mask->type == GGML_TYPE_I32;
             const int64_t mask_width = kq_mask->ne[0]*(packed_mask ? 32 : 1);
+            GGML_ASSERT(fa_sel_rows == nullptr && "multi-stream SJ-KVaRN does not support QSA selected rows (FA src[8])");
+            GGML_ASSERT(fa_kv_rows_counts == nullptr && "multi-stream SJ-KVaRN does not support kv_rows counts");
             GGML_ASSERT(sj_kvarn_pending.n_kv_streams && (int64_t) sj_kvarn_pending.n_kv_streams->size() == ns);
             ggml_tensor * desc = sj_kvarn_pending.desc;
-            GGML_ASSERT(desc->ne[1] == ns && v->ne[3] == ns &&
+            GGML_ASSERT(desc->ne[1] == ns && k->ne[3] == v->ne[3] && k->ne[3] >= ns &&
                     (ragged ? q->ne[3] == 1 && kq_mask->ne[3] == 1 : q->ne[3] == ns && kq_mask->ne[3] == ns));
             const int group = sj_kvarn_pending.body->op_params[7] == GGML_TYPE_TURBO4_0 ? 128 : 256;
             const bool fused_rot = sj_kvarn_pending.fused_rot;
@@ -5460,6 +5481,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             ggml_tensor * lse_all = nullptr;
             const bool kunrot = sj_kvarn_pending.kunrot; // INKKV candidate A
             GGML_ASSERT(!kunrot || !wush_ao);
+            const auto * strms = sj_kvarn_pending.stream_ids;
+            const bool use_strm_map = strms != nullptr && (int64_t) strms->size() == ns;
+            GGML_ASSERT(use_strm_map || k->ne[3] == ns);
+            uint32_t strm_min = 0;
+            if (use_strm_map) {
+                strm_min = *std::min_element(strms->begin(), strms->end());
+            }
             ggml_tensor * out = nullptr;
             for (int64_t s = 0; s < ns; ++s) {
                 const int32_t n_kv_s = (int32_t) (*sj_kvarn_pending.n_kv_streams)[s];
@@ -5467,21 +5495,26 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 // ragged: stream s owns rows [r0, r0 + nr) of the one plane (q and mask)
                 const int64_t r0 = ragged ? (int64_t) ubatch.set_first((uint32_t) s) : 0;
                 const int64_t nr = ragged ? (int64_t) ubatch.set_rows((uint32_t) s) : q->ne[1];
+                const int64_t tok0 = ragged ? r0 : s * nr;
+                const int64_t kv_s = use_strm_map ? (int64_t) ((*strms)[s] - strm_min) : s;
+                GGML_ASSERT(kv_s >= 0 && kv_s < k->ne[3]);
                 ggml_tensor * q_s = ggml_view_4d(ctx0, q, q->ne[0], nr, q->ne[2], 1, q->nb[1], q->nb[2], q->nb[3],
                         ragged ? r0*q->nb[1] : s*q->nb[3]);
-                ggml_tensor * k_s = ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], 1, k->nb[1], k->nb[2], k->nb[3], s*k->nb[3]);
-                ggml_tensor * v_s = ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], 1, v->nb[1], v->nb[2], v->nb[3], s*v->nb[3]);
-                if (sj_kvarn_mask_src != kq_mask) {
+                ggml_tensor * k_s = ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], 1, k->nb[1], k->nb[2], k->nb[3], kv_s*k->nb[3]);
+                ggml_tensor * v_s = ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], 1, v->nb[1], v->nb[2], v->nb[3], kv_s*v->nb[3]);
+                if (sj_kvarn_mask_src != kq_mask || (int64_t) sj_kvarn_mask_s.size() != ns) {
                     sj_kvarn_mask_src = kq_mask;
                     sj_kvarn_mask_s.assign(ns, nullptr);
                 }
                 GGML_ASSERT((int64_t) sj_kvarn_mask_s.size() == ns);
                 ggml_tensor * m_s = sj_kvarn_mask_s[s];
                 const int64_t mask_cols = packed_mask ? (n_kv_s + 31)/32 : n_kv_s;
-                if (m_s == nullptr || m_s->ne[0] != mask_cols) {
+                const size_t mask_align = packed_mask ? sizeof(uint32_t) : 16;
+                if (m_s == nullptr || m_s->ne[0] != mask_cols || m_s->ne[1] != (ragged ? nr : kq_mask->ne[1])) {
                     m_s = ggml_view_4d(ctx0, kq_mask, mask_cols, ragged ? nr : kq_mask->ne[1], kq_mask->ne[2], 1,
                             kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], ragged ? r0*kq_mask->nb[1] : s*kq_mask->nb[3]);
-                    if (!ggml_is_contiguous(m_s)) {
+                    // ggml_is_contiguous returns true for single-row views even when nb[1] or view_offs is misaligned.
+                    if (!ggml_is_contiguous(m_s) || (m_s->nb[1] % mask_align) != 0 || (m_s->view_offs % mask_align) != 0) {
                         m_s = ggml_cont(ctx0, m_s);
                     }
                     sj_kvarn_mask_s[s] = m_s;
@@ -5493,16 +5526,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
                 ggml_flash_attn_ext_set_n_kv_max(c, static_cast<int32_t>(n_kv_max));
                 ggml_prec_set_acc(c, GGML_PREC_F32);
+                if (ggml_tensor * sel = sj_kvarn_pending.selected) {
+                    GGML_ASSERT(sel->type == GGML_TYPE_I32 && sel->ne[2] == 1 && sel->ne[3] == 1);
+                    GGML_ASSERT(sel->nb[0] == sizeof(int32_t) && tok0 >= 0 && tok0 + nr <= sel->ne[1]);
+                    c->src[7] = ggml_view_2d(ctx0, sel, sel->ne[0], nr, sel->nb[1], (size_t) tok0 * sel->nb[1]);
+                }
                 ggml_flash_attn_ext_set_sj_kvarn(c, sj_kvarn_pending.body, d_s,
                         sj_kvarn_pending.bits_k, sj_kvarn_pending.bits_v, n_kv_s);
-                const int64_t q_rows_s = ragged ? nr : q->ne[1];
-                if (sj_kvarn_pending.selected != nullptr && !packed_mask && q_rows_s <= 8 &&
-                        m_s->ne[2] == 1 && m_s->ne[3] == 1 && !tree_mask) {
-                    ggml_tensor * sel = sj_kvarn_pending.selected;
-                    const int64_t row_off_s = ragged ? r0 : s * q->ne[1];
-                    GGML_ASSERT(sel->ne[1] >= row_off_s + q_rows_s && sel->ne[2] == 1 && sel->ne[3] == 1);
-                    c->src[7] = ggml_view_2d(ctx0, sel, sel->ne[0], q_rows_s, sel->nb[1], (size_t) row_off_s * sel->nb[1]);
-                }
                 if ((int64_t) lsa_fa_sel_streams.size() == ns && kq_mask == lsa_fa_m3 && lsa_fa_sel_streams[(size_t) s] != nullptr) {
                     ggml_flash_attn_ext_set_lsa_blocks(c, lsa_fa_sel_streams[(size_t) s], lsa_fa_blk);
                 }
@@ -5968,6 +5998,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
             inp->self_sj_kvarn_desc_edge = mctx_cur->build_input_sj_kvarn_desc(ctx0, ubatch);
         }
         inp->sj_kvarn_n_kv_streams = mctx_cur->get_sj_kvarn_n_kv_streams();
+        inp->sj_kvarn_streams      = mctx_cur->get_active_streams();
     }
 
     // LSA probe (llama-lsa.h): one stream only; rotated-K caches stay dense. SJ-KVaRN: key/pos mode with the index
@@ -6301,6 +6332,7 @@ void llm_graph_context::build_attn_sj_kvarn_pend(
     sj_kvarn_pending.bits_v = (int32_t) bits_v;
     sj_kvarn_pending.fused_rot = fused_rot;
     sj_kvarn_pending.n_kv_streams = &inp->sj_kvarn_n_kv_streams;
+    sj_kvarn_pending.stream_ids = &inp->sj_kvarn_streams;
     sj_kvarn_pending.wush_ao = sj_wush ? sj_wush->ao : nullptr;
     sj_kvarn_pending.n_kv = mctx_cur->get_n_kv();
 }
@@ -7897,11 +7929,19 @@ bool llm_graph_context::build_attn_lsa_mean_refresh(
     auto refresh = [&](ggml_tensor * base, ggml_tensor * ring, ggml_tensor * x_new, ggml_tensor * mc, int64_t dx) {
         ggml_tensor * w = nullptr;
         if (sj && inp->lsa_ring_rows) {
-            // carry ring: gather each block row by row from [carry ring ; this ubatch's rows] (graph scratch). The f16
-            // round trip gives the values the legacy ring held, so the means are the same bits.
+            // carry ring: gather each block row by row from [carry ring ; this ubatch's rows] (graph scratch). On F16
+            // the round trip gives the values the legacy ring held, so the means are the same bits; on Q8_0 the current
+            // ubatch stays F32 (only prior carried rows in ring are Q8_0 quantized).
             const int64_t T  = x_new->ne[2];
             ggml_tensor * xn = ggml_is_contiguous(x_new) ? x_new : ggml_cont(ctx0, x_new);
-            xn = ggml_cast(ctx0, ggml_cast(ctx0, ggml_reshape_2d(ctx0, xn, dx, T), GGML_TYPE_F16), GGML_TYPE_F32);
+            if (ring->type == GGML_TYPE_Q8_0) {
+                xn = ggml_reshape_2d(ctx0, xn, dx, T);
+                if (xn->type != GGML_TYPE_F32) {
+                    xn = ggml_cast(ctx0, xn, GGML_TYPE_F32);
+                }
+            } else {
+                xn = ggml_cast(ctx0, ggml_cast(ctx0, ggml_reshape_2d(ctx0, xn, dx, T), GGML_TYPE_F16), GGML_TYPE_F32);
+            }
             ggml_tensor * xa = ggml_concat(ctx0, ggml_cast(ctx0, ring, GGML_TYPE_F32), xn, 1); // [dx, n_ring + T]
             ggml_tensor * g  = ggml_get_rows(ctx0, xa, inp->lsa_u_rblk);                      // [dx, n_u*B]
             w = ggml_set_rows(ctx0, mc, mean_rows(ggml_reshape_2d(ctx0, g, dx*B, g->ne[1]/B), dx), inp->lsa_u_blk);
@@ -7914,7 +7954,11 @@ bool llm_graph_context::build_attn_lsa_mean_refresh(
             // its unwritten tail is stale but such a block is inside the always-kept window until a later ubatch completes
             // it and recomputes it (rejected draft rows are rewritten the same way)
             ggml_tensor * xn = ggml_is_contiguous(x_new) ? x_new : ggml_cont(ctx0, x_new);
-            ggml_tensor * wr = ggml_set_rows(ctx0, ring, ggml_reshape_2d(ctx0, xn, dx, x_new->ne[2]), inp->lsa_q_ring);
+            xn = ggml_reshape_2d(ctx0, xn, dx, x_new->ne[2]);
+            if (ring->type == GGML_TYPE_Q8_0 && xn->type != GGML_TYPE_F32) {
+                xn = ggml_cast(ctx0, xn, GGML_TYPE_F32);
+            }
+            ggml_tensor * wr = ggml_set_rows(ctx0, ring, xn, inp->lsa_q_ring);
             ggml_build_forward_expand(gf, wr);
             ggml_tensor * g = ggml_get_rows(ctx0, ggml_view_2d(ctx0, wr, dx*B, ring->ne[1]/B, wr->nb[1]*B, 0), inp->lsa_u_rblk);
             w = ggml_set_rows(ctx0, mc, mean_rows(g, dx), inp->lsa_u_blk); // get_rows gives F32
@@ -8003,12 +8047,6 @@ ggml_tensor * llm_graph_context::build_attn_lsa_comp_fast(
     }
     kmv = ggml_view_2d(ctx0, kmv, kmv->ne[0], nbs, kmv->nb[1], 0);
     vmv = ggml_view_2d(ctx0, vmv, vmv->ne[0], nbs, vmv->nb[1], 0);
-    ggml_tensor * Kb = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, kmv, D, H_kv, nbs), 0, 2, 1, 3));   // [D, nbs, H_kv]
-    ggml_tensor * Vb = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, vmv, Dv, H_kv, nbs), 1, 2, 0, 3));  // [nbs, Dv, H_kv]
-
-    ggml_tensor * qp = ggml_cont(ctx0, ggml_permute(ctx0, q, 0, 2, 1, 3));                                          // [D, T, H]
-    ggml_tensor * ks = ggml_mul_mat(ctx0, Kb, qp);                                                                  // [nbs, T, H]
-    ggml_prec_set_acc(ks, GGML_PREC_F32);
 
     ggml_tensor * nd = nullptr;
     if (inp && inp->lsa_comp_nd && inp->lsa_comp_nd_mask == lsa_mask && !cfg.comp_cnt_legacy && !cfg.comp_cnt_exp &&
@@ -8046,20 +8084,29 @@ ggml_tensor * llm_graph_context::build_attn_lsa_comp_fast(
         }
         nd = ggml_sub(ctx0, vis, blk_count(lsa_mask));
     }
+    const bool fused_type_ok = (kmv->type == GGML_TYPE_F16 && vmv->type == GGML_TYPE_F16) ||
+            (kmv->type == GGML_TYPE_Q8_0 && vmv->type == GGML_TYPE_Q8_0 && D % 32 == 0 && Dv % 32 == 0);
     if (cfg.fused_comp && D % 2 == 0 && D <= 512 && H/H_kv <= 8 && q->nb[0] == sizeof(float) && o_kept->nb[0] == sizeof(float) &&
-            nd->nb[0] == sizeof(float) && ggml_nrows(nd) == T && ggml_is_contiguous(lse) && kmv->type == GGML_TYPE_F16 &&
-            vmv->type == GGML_TYPE_F16) {
+            nd->nb[0] == sizeof(float) && ggml_nrows(nd) == T && ggml_is_contiguous(lse) && fused_type_ok) {
         // LLAMA_LSA_FUSED_COMP=1: the chain below as one op (valid-math change: f32 scores instead of the f16-input
         // mul_mat, one exp per stand-in). nd < 0.5 leaves a block out, as the -1e30 offset does below.
         ggml_tensor * out = ggml_lsa_comp_merge(ctx0, o_kept, lse, q, kmv, vmv, nd, (int) H_kv, kq_scale, (float) cfg.comp_bias);
         cb(out, "lsa_comp_out", il);
         static uint32_t logged_ep = 0;
         if (llama_lsa_log_once(logged_ep)) {
-            LLAMA_LOG_WARN("%s: LSA fused compensation merge active (layer %d, %lld mean blocks, T %lld)\n", __func__, il,
-                    (long long) kmv->ne[1], (long long) T);
+            LLAMA_LOG_WARN("%s: LSA fused compensation merge active (layer %d, %lld mean blocks %s, T %lld)\n", __func__, il,
+                    (long long) kmv->ne[1], ggml_type_name(kmv->type), (long long) T);
         }
         return out;
     }
+    ggml_tensor * kmv_use = kmv->type == GGML_TYPE_Q8_0 ? ggml_cast(ctx0, kmv, GGML_TYPE_F32) : kmv;
+    ggml_tensor * vmv_use = vmv->type == GGML_TYPE_Q8_0 ? ggml_cast(ctx0, vmv, GGML_TYPE_F32) : vmv;
+    ggml_tensor * Kb = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, kmv_use, D, H_kv, nbs), 0, 2, 1, 3));   // [D, nbs, H_kv]
+    ggml_tensor * Vb = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, vmv_use, Dv, H_kv, nbs), 1, 2, 0, 3));  // [nbs, Dv, H_kv]
+
+    ggml_tensor * qp = ggml_cont(ctx0, ggml_permute(ctx0, q, 0, 2, 1, 3));                                          // [D, T, H]
+    ggml_tensor * ks = ggml_mul_mat(ctx0, Kb, qp);                                                                  // [nbs, T, H]
+    ggml_prec_set_acc(ks, GGML_PREC_F32);
     ggml_tensor * off  = ggml_scale_bias(ctx0, ggml_step(ctx0, ggml_scale_bias(ctx0, nd, 1.0f, -0.5f)), 1e30f, -1e30f);
     ggml_tensor * bias = ggml_add(ctx0, ggml_scale_bias(ctx0, ggml_log(ctx0, ggml_scale_bias(ctx0, nd, 1.0f, 1e-30f)), 1.0f,
                                   (float) cfg.comp_bias), off);                                                     // [nbs, T]
@@ -9357,6 +9404,7 @@ ggml_tensor * llm_graph_context::build_attn(
                 sj_kvarn_pending.bits_v = (int32_t) bits_v;
                 sj_kvarn_pending.fused_rot = sj_kvarn_fused_rot;
                 sj_kvarn_pending.n_kv_streams = &inp->sj_kvarn_n_kv_streams;
+                sj_kvarn_pending.stream_ids   = &inp->sj_kvarn_streams;
                 sj_kvarn_pending.wush_ao = sj_wush ? sj_wush->ao : nullptr;
                 sj_kvarn_pending.n_kv = mctx_cur->get_n_kv();
             }
@@ -9440,6 +9488,7 @@ ggml_tensor * llm_graph_context::build_attn(
                 ggml_tensor * d = sj_kvarn_pending.desc;
                 sj_kvarn_pending.desc = ggml_view_1d(ctx0, d, d->ne[0], lsa_u*d->nb[1]);
                 sj_kvarn_pending.n_kv_streams = nullptr;
+                sj_kvarn_pending.stream_ids   = nullptr;
             }
         }
         ggml_tensor * kq_mask = lsa_mask_u ? lsa_mask_u : inp->self_attn_mask.raw;
@@ -13156,7 +13205,8 @@ void llm_graph_context::build_sampling() const {
             llama_seq_id seq_id = ubatch.seq_id[i][0];
             sampling_input->output_seqs.push_back(seq_id);
             const auto it = samplers.find(seq_id);
-            all_topk = all_topk && it != samplers.end() && ubatch.n_seq_id[i] == 1;
+            all_topk = all_topk && it != samplers.end() && ubatch.n_seq_id[i] == 1 &&
+                       !llama_sampler_chain_needs_full_logits(it->second);
             if (it != samplers.end() && shares_argmax(it->second)) {
                 res->greedy_rows.push_back(logit_row_idx);
             }

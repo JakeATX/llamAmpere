@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -118,6 +119,16 @@ struct common_fit_vram_layer_result {
 };
 common_fit_vram_layer_result common_fit_vram_layer_step(uint32_t delta, int64_t low, int64_t high, int64_t target, int64_t free_bytes);
 
+// fork (FIT-STEP-MIN): binary-halving search for the largest aligned context in [lo_ctx, hi_ctx] where fits(ctx) holds.
+// Avoids linear-interpolation cliffs that drop straight to n_ctx_min when memory is non-linear in context size.
+// Returns lo_ctx if even lo_ctx does not fit. When hi_known_fail is true, skips re-probing hi_ctx itself.
+uint32_t common_fit_ctx_binary_search(
+        uint32_t lo_ctx,
+        uint32_t hi_ctx,
+        uint32_t align,
+        const std::function<bool(uint32_t)> & fits,
+        bool hi_known_fail = true);
+
 // fork: require a proven fit with at least `floor` (never below 300 MiB) left on every device.
 bool common_fit_verify_compact_safe(bool complete, const std::vector<int64_t> & headroom, const std::vector<int64_t> & margins, int64_t floor = 300ll * 1024 * 1024);
 
@@ -171,6 +182,8 @@ struct common_fit_moe_placement {
     uint32_t n_layers = 0;
     size_t free_bytes = 0;
     bool kept_default_ctx = false;
+    size_t host_expert_bytes = 0; // routed-expert bytes residing on host RAM under the verified placement
+    bool has_moe_experts = false; // true when the model has routed MoE experts (hp_nex > 0)
 
     void log() const;
 };

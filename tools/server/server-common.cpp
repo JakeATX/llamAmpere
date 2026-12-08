@@ -12,7 +12,10 @@
 #include <cpp-httplib/httplib.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <random>
 #include <sstream>
@@ -24,6 +27,7 @@
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <mutex>
 #include <thread>
 
 #ifdef _WIN32
@@ -1037,6 +1041,300 @@ json json_get_nested_values(const std::vector<std::string> & paths, const json &
     return result;
 }
 
+namespace {
+
+// [TOKINC] Incremental suffix tokenization for long BPE multi-turn prompts (default ON; LLAMA_SERVER_TOKINC=0 disables).
+// Splits strictly after verified non-strip special-token boundaries with a >= max_special_len byte guard inside the
+// common prefix, guaranteeing exact token-ID parity with full common_tokenize().
+bool tokinc_enabled() {
+    static const bool enabled = [] {
+        const char * e = std::getenv("LLAMA_SERVER_TOKINC");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    return enabled;
+}
+
+struct tokinc_ckpt {
+    size_t byte_off;
+    size_t tok_idx;
+};
+
+struct tokinc_entry {
+    const llama_vocab * vocab       = nullptr;
+    uint64_t            vocab_fp    = 0;
+    bool                add_special = false;
+    uint64_t            last_use    = 0;
+    std::string         text;
+    llama_tokens        tokens;
+    std::vector<tokinc_ckpt> ckpts;
+};
+
+struct tokinc_vocab_meta {
+    const llama_vocab * vocab           = nullptr;
+    uint64_t            vocab_fp        = 0;
+    size_t              max_special_len = 0;
+    bool                eligible        = false;
+};
+
+uint64_t tokinc_vocab_fingerprint(const llama_vocab * vocab) {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    mix((uint64_t) n_vocab);
+    mix((uint64_t) llama_vocab_bos(vocab));
+    mix((uint64_t) llama_vocab_eos(vocab));
+    mix((uint64_t) llama_vocab_get_add_bos(vocab));
+    mix((uint64_t) llama_vocab_get_add_eos(vocab));
+    mix((uint64_t) llama_vocab_get_add_sep(vocab));
+    if (n_vocab > 0) {
+        const int32_t step = std::max<int32_t>(1, n_vocab / 16);
+        for (int32_t id = 0; id < n_vocab; id += step) {
+            const char * t = llama_vocab_get_text(vocab, id);
+            if (t != nullptr) {
+                for (const unsigned char * p = (const unsigned char *) t; *p != '\0'; ++p) {
+                    mix(*p);
+                }
+            }
+            mix((uint64_t) llama_vocab_get_attr(vocab, id));
+        }
+    }
+    return h;
+}
+
+struct tokinc_cache {
+    static constexpr size_t MAX_ENTRIES       = 8;
+    static constexpr size_t MIN_TEXT_BYTES    = 16384;
+    static constexpr size_t MAX_TEXT_BYTES    = 2u * 1024u * 1024u;
+    static constexpr size_t MIN_REUSE_BYTES   = 4096;
+    static constexpr size_t MIN_CKPT_STRIDE   = 64;
+
+    std::mutex                     mu;
+    uint64_t                       clock = 0;
+    std::vector<tokinc_entry>      entries;
+    std::vector<tokinc_vocab_meta> metas;
+
+    tokinc_vocab_meta meta_for_locked(const llama_vocab * vocab, uint64_t fp) {
+        for (const auto & m : metas) {
+            if (m.vocab == vocab && m.vocab_fp == fp) {
+                return m;
+            }
+        }
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        size_t max_len = 1;
+        std::string probe_tok;
+        llama_token probe_id = LLAMA_TOKEN_NULL;
+        for (int32_t id = 0; id < n_vocab; ++id) {
+            const auto attr = llama_vocab_get_attr(vocab, id);
+            if ((attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN)) != 0) {
+                const char * t = llama_vocab_get_text(vocab, id);
+                if (t != nullptr) {
+                    const size_t len = std::strlen(t);
+                    max_len = std::max(max_len, len);
+                    if (probe_id == LLAMA_TOKEN_NULL && len > 0 &&
+                            (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED)) != 0 &&
+                            (attr & (LLAMA_TOKEN_ATTR_LSTRIP | LLAMA_TOKEN_ATTR_RSTRIP)) == 0 &&
+                            !std::isspace((unsigned char) t[len - 1])) {
+                        probe_id  = id;
+                        probe_tok = t;
+                    }
+                }
+            }
+        }
+        // Verify suffix invariance (excludes BPE vocabs with metaspace prepend_scheme == FIRST)
+        bool eligible = false;
+        if (probe_id != LLAMA_TOKEN_NULL) {
+            auto suffix_invariant = [&](const std::string & sfx) {
+                const llama_tokens full = common_tokenize(vocab, probe_tok + sfx, /*add_special=*/false, /*parse_special=*/true);
+                const llama_tokens tail = common_tokenize(vocab, sfx, /*add_special=*/false, /*parse_special=*/true);
+                if (full.size() != tail.size() + 1 || full[0] != probe_id) {
+                    return false;
+                }
+                return std::equal(tail.begin(), tail.end(), full.begin() + 1);
+            };
+            eligible = suffix_invariant("a") && suffix_invariant(" a");
+        }
+        tokinc_vocab_meta nm { vocab, fp, max_len + 1, eligible };
+        if (metas.size() >= 8) {
+            metas.erase(metas.begin());
+        }
+        metas.push_back(nm);
+        return nm;
+    }
+};
+
+tokinc_cache & tokinc_get_cache() {
+    static tokinc_cache cache;
+    return cache;
+}
+
+void tokinc_scan_checkpoints(
+        const llama_vocab *        vocab,
+        const std::string &        text,
+        const llama_tokens &       tokens,
+        bool                       add_special,
+        size_t                     start_byte,
+        size_t                     start_tok,
+        std::vector<tokinc_ckpt> & ckpts) {
+    const bool        add_bos = add_special && llama_vocab_get_add_bos(vocab);
+    const llama_token bos     = llama_vocab_bos(vocab);
+    char              buf[256];
+    size_t            cursor  = start_byte;
+
+    for (size_t i = start_tok; i < tokens.size(); ++i) {
+        const llama_token tok = tokens[i];
+        // For LLAMA_VOCAB_TYPE_BPE, append_bos unconditionally prepends a 0-byte synthetic BOS at index 0.
+        if (i == 0 && add_bos && tok == bos) {
+            continue;
+        }
+        const int32_t n = llama_token_to_piece(vocab, tok, buf, (int32_t) sizeof(buf), 0, true);
+        if (n < 0) {
+            break;
+        }
+        if (cursor + (size_t) n > text.size() || (n > 0 && std::memcmp(text.data() + cursor, buf, (size_t) n) != 0)) {
+            break;
+        }
+        cursor += (size_t) n;
+        const auto attr       = llama_vocab_get_attr(vocab, tok);
+        const bool is_special = (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED)) != 0;
+        const bool no_strip   = (attr & (LLAMA_TOKEN_ATTR_LSTRIP | LLAMA_TOKEN_ATTR_RSTRIP)) == 0;
+        // Trailing non-whitespace guarantees no later LSTRIP special token can strip backwards across cursor.
+        if (is_special && no_strip && n > 0 && !std::isspace((unsigned char) buf[n - 1])) {
+            if (ckpts.empty() || cursor - ckpts.back().byte_off >= tokinc_cache::MIN_CKPT_STRIDE) {
+                ckpts.push_back({ cursor, i + 1 });
+            }
+        }
+    }
+}
+
+size_t tokinc_common_prefix_len(const std::string & a, const std::string & b) {
+    const size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    while (i + 8 <= n && std::memcmp(a.data() + i, b.data() + i, 8) == 0) {
+        i += 8;
+    }
+    while (i < n && a[i] == b[i]) {
+        ++i;
+    }
+    return i;
+}
+
+llama_tokens tokinc_tokenize(const llama_vocab * vocab, const std::string & text, bool add_special, bool parse_special) {
+    if (!tokinc_enabled() || vocab == nullptr || !parse_special ||
+            llama_vocab_type(vocab) != LLAMA_VOCAB_TYPE_BPE ||
+            llama_vocab_get_add_eos(vocab) || llama_vocab_get_add_sep(vocab) ||
+            text.size() < tokinc_cache::MIN_TEXT_BYTES || text.size() > tokinc_cache::MAX_TEXT_BYTES) {
+        return common_tokenize(vocab, text, add_special, parse_special);
+    }
+
+    auto & cache = tokinc_get_cache();
+    const uint64_t fp = tokinc_vocab_fingerprint(vocab);
+
+    llama_tokens             prefix_tokens;
+    std::vector<tokinc_ckpt> prefix_ckpts;
+    size_t                   split_byte = 0;
+    size_t                   split_tok  = 0;
+    uint64_t                 matched_ts = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(cache.mu);
+        const tokinc_vocab_meta meta = cache.meta_for_locked(vocab, fp);
+        if (!meta.eligible) {
+            return common_tokenize(vocab, text, add_special, parse_special);
+        }
+        const size_t guard = meta.max_special_len;
+        size_t best_idx    = tokinc_cache::MAX_ENTRIES;
+        size_t best_byte   = 0;
+        size_t best_tok    = 0;
+        size_t best_ck_end = 0;
+
+        for (size_t idx = 0; idx < cache.entries.size(); ++idx) {
+            const auto & e = cache.entries[idx];
+            if (e.vocab != vocab || e.vocab_fp != fp ||
+                    e.add_special != add_special || e.ckpts.empty()) {
+                continue;
+            }
+            const size_t lcp = tokinc_common_prefix_len(e.text, text);
+            if (lcp < tokinc_cache::MIN_REUSE_BYTES + guard) {
+                continue;
+            }
+            const size_t limit = lcp - guard;
+            auto it = std::upper_bound(e.ckpts.begin(), e.ckpts.end(), limit,
+                    [](size_t val, const tokinc_ckpt & c) { return val < c.byte_off; });
+            if (it == e.ckpts.begin()) {
+                continue;
+            }
+            --it;
+            if (it->byte_off >= tokinc_cache::MIN_REUSE_BYTES && it->byte_off > best_byte) {
+                best_idx    = idx;
+                best_byte   = it->byte_off;
+                best_tok    = it->tok_idx;
+                best_ck_end = (size_t) (it - e.ckpts.begin()) + 1;
+            }
+        }
+
+        if (best_idx < cache.entries.size()) {
+            auto & e = cache.entries[best_idx];
+            e.last_use = ++cache.clock;
+            matched_ts = e.last_use;
+            split_byte = best_byte;
+            split_tok  = best_tok;
+            prefix_tokens.assign(e.tokens.begin(), e.tokens.begin() + (ptrdiff_t) best_tok);
+            prefix_ckpts.assign(e.ckpts.begin(), e.ckpts.begin() + (ptrdiff_t) best_ck_end);
+        }
+    }
+
+    llama_tokens             result;
+    std::vector<tokinc_ckpt> ckpts;
+    if (split_byte > 0) {
+        llama_tokens suffix = common_tokenize(vocab, text.substr(split_byte), /*add_special=*/false, /*parse_special=*/true);
+        result = std::move(prefix_tokens);
+        result.reserve(result.size() + suffix.size());
+        result.insert(result.end(), suffix.begin(), suffix.end());
+        ckpts = std::move(prefix_ckpts);
+        tokinc_scan_checkpoints(vocab, text, result, add_special, split_byte, split_tok, ckpts);
+    } else {
+        result = common_tokenize(vocab, text, add_special, parse_special);
+        tokinc_scan_checkpoints(vocab, text, result, add_special, 0, 0, ckpts);
+    }
+
+    if (!ckpts.empty()) {
+        std::lock_guard<std::mutex> lock(cache.mu);
+        const uint64_t now = ++cache.clock;
+        // Update matched slot in place when extending a conversation, otherwise insert / evict LRU.
+        for (auto & e : cache.entries) {
+            if (matched_ts != 0 && e.last_use == matched_ts && text.size() >= e.text.size()) {
+                e.last_use = now;
+                e.text     = text;
+                e.tokens   = result;
+                e.ckpts    = std::move(ckpts);
+                return result;
+            }
+        }
+        tokinc_entry ne;
+        ne.vocab       = vocab;
+        ne.vocab_fp    = fp;
+        ne.add_special = add_special;
+        ne.last_use    = now;
+        ne.text        = text;
+        ne.tokens      = result;
+        ne.ckpts       = std::move(ckpts);
+        if (cache.entries.size() < tokinc_cache::MAX_ENTRIES) {
+            cache.entries.push_back(std::move(ne));
+        } else {
+            auto lru = std::min_element(cache.entries.begin(), cache.entries.end(),
+                    [](const tokinc_entry & a, const tokinc_entry & b) { return a.last_use < b.last_use; });
+            *lru = std::move(ne);
+        }
+    }
+
+    return result;
+}
+
+} // namespace
+
 llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt, bool add_special, bool parse_special) {
     // If `add_bos` is true, we only add BOS, when json_prompt is a string,
     // or the first element of the json_prompt array is a string.
@@ -1050,10 +1348,10 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
 
                 llama_tokens p;
                 if (first) {
-                    p = common_tokenize(vocab, s, add_special, parse_special);
+                    p = tokinc_tokenize(vocab, s, add_special, parse_special);
                     first = false;
                 } else {
-                    p = common_tokenize(vocab, s, false, parse_special);
+                    p = tokinc_tokenize(vocab, s, false, parse_special);
                 }
 
                 prompt_tokens.insert(prompt_tokens.end(), p.begin(), p.end());
@@ -1067,7 +1365,7 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
         }
     } else {
         auto s = json_prompt.template get<std::string>();
-        prompt_tokens = common_tokenize(vocab, s, add_special, parse_special);
+        prompt_tokens = tokinc_tokenize(vocab, s, add_special, parse_special);
     }
 
     return prompt_tokens;

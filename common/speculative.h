@@ -57,6 +57,10 @@ struct common_speculative_output_limits {
 // the caller adds it to the draft width when it sizes the verify batch
 int32_t common_speculative_copy_tail(const common_params_speculative * spec);
 
+// hybrid 4-gram prompt-lookup relay (--spec-hybrid-ngram / LLAMA_SPEC_HYBRID_NGRAM):
+// max span width when enabled with a compatible neural drafter (0 = off)
+int32_t common_speculative_hybrid_ngram_max(const common_params_speculative * spec);
+
 // return the output limits needed for speculative decoding
 common_speculative_output_limits common_speculative_get_output_limits(
         int32_t n_batch, int32_t n_parallel, int32_t n_draft);
@@ -121,6 +125,11 @@ struct common_speculative_draft_params {
     int32_t n_first_max = -1;
     // copy-first: history tokens a span may be copied from (the request prompt; < 0: the whole history)
     int32_t n_first_src = -1;
+
+    // hybrid 4-gram prompt-lookup relay: per-round span cap (<= 0: disabled for this sequence) and
+    // in-place rollback cap on recurrent targets (< 0: non-RS target)
+    int32_t n_hybrid_ngram_max    = -1;
+    int32_t n_hybrid_ngram_rs_cap = -1;
 
     // VERIFY-PRESTAGE (LLAMA_SPEC_VERIFY_PRESTAGE=1): the caller allows placeholder draft tokens for this sequence this
     // round. It must then verify *result unchanged (it may only shorten it) in the next target decode, as one batch

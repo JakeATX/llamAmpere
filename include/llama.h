@@ -212,10 +212,11 @@ extern "C" {
     LLAMA_API const char * llama_flash_attn_type_name(enum llama_flash_attn_type flash_attn_type);
 
     enum llama_split_mode {
-        LLAMA_SPLIT_MODE_NONE   = 0, // single GPU
-        LLAMA_SPLIT_MODE_LAYER  = 1, // split layers and KV across GPUs
-        LLAMA_SPLIT_MODE_ROW    = 2, // split layers and KV across GPUs, use tensor parallelism if supported
-        LLAMA_SPLIT_MODE_TENSOR = 3,
+        LLAMA_SPLIT_MODE_NONE    = 0, // single GPU
+        LLAMA_SPLIT_MODE_LAYER   = 1, // split layers and KV across GPUs
+        LLAMA_SPLIT_MODE_ROW     = 2, // split layers and KV across GPUs, use tensor parallelism if supported
+        LLAMA_SPLIT_MODE_TENSOR  = 3,
+        LLAMA_SPLIT_MODE_REPLICA = 4, // llama-server only: one full replica per GPU
     };
 
     enum llama_load_mode {
@@ -1495,6 +1496,14 @@ extern "C" {
     // until hold = false, so several threads may read the finished outputs of one decode at once (llama-server
     // LLAMA_SERVER_PAR_SAMPLE). No decode may be submitted while held. Default: not held.
     LLAMA_API void llama_synchronize_hold(struct llama_context * ctx, bool hold);
+
+    // Release the compute-graph scheduler and hand its buffers back to the
+    // backend allocator. Those buffers hold only per-ubatch scratch, which is
+    // idle between requests and can be gigabytes at a large context, so this
+    // lets another consumer - a vision encoder, say - borrow the VRAM.
+    // The next llama_encode() / llama_decode() re-reserves from the same
+    // worst-case graph; no weights or KV cache are touched.
+    LLAMA_API void llama_sched_release(struct llama_context * ctx);
 
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously

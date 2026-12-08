@@ -22,6 +22,7 @@
 #include "hc-fused.cuh"
 #include "hc-q4p.cuh"
 #include "hc-q8-exact.cuh"
+#include "hc-q8-dp4a.cuh"
 #include "hc-mega-q4f.cuh"
 #include "rq4.cuh"
 #include "q8p.cuh"
@@ -1893,6 +1894,10 @@ void ggml_cuda_op_dsv4_hc_down(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             ggml_cuda_q8_exact_hc_down(ctx, dst, nullptr);
             return;
         }
+        if (ggml_cuda_q4_hc_q8_dp4a_down_supported(ctx, dst)) {
+            ggml_cuda_q4_hc_q8_dp4a_down(ctx, dst, nullptr);
+            return;
+        }
         if (ggml_cuda_q4p_hc_enabled()) {
             ggml_cuda_q4p_hc_down_q8(ctx, dst, nullptr);
             return;
@@ -1929,6 +1934,10 @@ void ggml_cuda_op_dsv4_hc_post_down(ggml_backend_cuda_context & ctx, const ggml_
             ggml_cuda_q8_exact_hc_down(ctx, down, hpost);
             return;
         }
+        if (ggml_cuda_q4_hc_q8_dp4a_down_supported(ctx, down)) {
+            ggml_cuda_q4_hc_q8_dp4a_down(ctx, down, hpost);
+            return;
+        }
         if (ggml_cuda_q4p_hc_enabled()) {
             ggml_cuda_q4p_hc_down_q8(ctx, down, hpost);
             return;
@@ -1948,6 +1957,10 @@ void ggml_cuda_op_dsv4_hc_up(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     }
     if (dst->src[3]->type == GGML_TYPE_Q8_0 && ggml_cuda_q4_hc_q8_exact_enabled()) {
         ggml_cuda_q8_exact_hc_up(ctx, dst, nullptr, false);
+        return;
+    }
+    if (dst->src[3]->type == GGML_TYPE_Q8_0 && ggml_cuda_q4_hc_q8_dp4a_up_supported(ctx, dst)) {
+        ggml_cuda_q4_hc_q8_dp4a_up(ctx, dst, nullptr, false);
         return;
     }
     HCF_DISPATCH(hcf_up_launch, (int) dst->src[0]->ne[2], ctx, dst, nullptr, false);
@@ -1979,6 +1992,10 @@ void ggml_cuda_op_dsv4_hc_up_q8(ggml_backend_cuda_context & ctx, ggml_tensor * d
     }
     if (dst->src[3]->type == GGML_TYPE_Q8_0 && ggml_cuda_q4_hc_q8_exact_enabled()) {
         ggml_cuda_q8_exact_hc_up(ctx, dst, q8, swizzle);
+        return;
+    }
+    if (dst->src[3]->type == GGML_TYPE_Q8_0 && ggml_cuda_q4_hc_q8_dp4a_up_q8_supported(ctx, dst)) {
+        ggml_cuda_q4_hc_q8_dp4a_up(ctx, dst, q8, swizzle);
         return;
     }
     HCF_DISPATCH(hcf_up_launch, (int) dst->src[0]->ne[2], ctx, dst, q8, swizzle);
@@ -2017,6 +2034,10 @@ void ggml_cuda_op_dsv4_hc_up_aiprep(ggml_backend_cuda_context & ctx, ggml_tensor
         int8_t * ai_q, float * ai_s, bool linear) {
     if (dst->src[3]->type == GGML_TYPE_Q8_0 && ggml_cuda_q4_hc_q8_exact_enabled()) {
         ggml_cuda_q8_exact_hc_up_aiprep(ctx, dst, ai_q, ai_s, linear);
+        return;
+    }
+    if (dst->src[3]->type == GGML_TYPE_Q8_0 && ggml_cuda_q4_hc_q8_dp4a_up_aiprep_supported(ctx, dst)) {
+        ggml_cuda_q4_hc_q8_dp4a_up_aiprep(ctx, dst, ai_q, ai_s, linear);
         return;
     }
     HCF_DISPATCH(hcf_up_launch_aiprep, (int) dst->src[0]->ne[2], ctx, dst, ai_q, ai_s, linear);

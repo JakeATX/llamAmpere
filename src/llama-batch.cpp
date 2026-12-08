@@ -670,7 +670,7 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
 }
 
 llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, const seq_compat_fn & compat,
-        const seq_compat_fn & strict, uint32_t n_mixed_min, const seq_set_fn & set_ok) {
+        const seq_compat_fn & strict, uint32_t n_mixed_min, const seq_set_fn & set_ok, bool allow_seq_gap) {
     split_cut = 0;
 
     if (sequential && has_cpl) {
@@ -700,9 +700,13 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             }
         }
 
-        // accept only increasing sequence ids
+        // accept only increasing sequence ids (consecutive +1 unless allow_seq_gap is set)
         if (sequential) {
-            add = add && (cur_seq_set.empty() || batch.seq_id[i][0] == last_seq_id + 1);
+            if (allow_seq_gap) {
+                add = add && (cur_seq_set.empty() || batch.seq_id[i][0] > last_seq_id);
+            } else {
+                add = add && (cur_seq_set.empty() || batch.seq_id[i][0] == last_seq_id + 1);
+            }
         }
 
         // the caller's filter: every seq of the candidate set must be compatible with the first seq

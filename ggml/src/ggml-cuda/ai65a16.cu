@@ -1895,7 +1895,7 @@ static __device__ __forceinline__ void ai65nl_dp4a_quad_step(
     const uint32_t s4     = ((bits26 >> 11) & 0x3u) | ((bits26 >> 22) & 0xCu);
     const uint32_t add4   = (s4 * 0x00204081u) & 0x01010101u;
     const uint32_t w0123  = (p0123 ^ (add4 * 255u)) + add4;
-    acc_i = __dp4a(static_cast<int>(w0123), static_cast<int>(xq[Q]), acc_i);
+    acc_i = ggml_cuda_dp4a(static_cast<int>(w0123), static_cast<int>(xq[Q]), acc_i);
 }
 
 template <size_t... Qs>

@@ -25,6 +25,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
+#include <functional>
 #include "llama.h"
 #include "llama-cpp.h"
 #include "ggml-cpp.h"
@@ -40,6 +41,7 @@
 #include "speculative-copy.h"
 #include "speculative-copy-ctl.h"
 #include "speculative-copy-snap.h"
+#include "speculative-hybrid-ngram.h"
 #include "speculative-lookconf.h"
 #include "speculative-cost-depth.h"
 #include "preset.h"
@@ -687,6 +689,11 @@ static common_speculative_output_limits server_output_limits(const common_params
     n_max += common_speculative_copy_tail(&params.speculative);
     // copy-first: a span round verifies up to copy_first tokens instead of the block
     n_max = std::max(n_max, params.speculative.copy_first);
+    // hybrid 4-gram relay: size verify output rows for AIMD span width on 1u; on multi-user stay within the drafter's own width
+    const int32_t hm_max = common_speculative_hybrid_ngram_max(&params.speculative);
+    if (hm_max > 0 && params.n_parallel <= 1) {
+        n_max = std::max(n_max, hm_max);
+    }
 
     auto result = common_speculative_get_output_limits(common_context_n_batch(params), params.n_parallel, n_max);
 
@@ -992,9 +999,11 @@ struct server_batch {
 
     // in-call checkpoints: the slot whose prompt crosses these checkpoint spots without ending the batch there; the
     // decode copies the state at each spot and the checkpoints are made after it. No other slot joins such a batch.
-    int32_t                ckpt_slot = -1;
-    std::vector<llama_pos> ckpt_spots;
-    std::vector<bool>      ckpt_branch;
+    int32_t                   ckpt_slot = -1;
+    std::vector<llama_pos>    ckpt_spots;
+    std::vector<bool>         ckpt_branch;
+    std::vector<bool>         ckpt_pinned;
+    std::vector<const char *> ckpt_reason;
 
     void init(llama_context * ctx, int32_t n_tokens_alloc, int32_t n_embd) {
         this->n_tokens_alloc = n_tokens_alloc;
@@ -1055,6 +1064,8 @@ struct server_batch {
         ckpt_slot         = -1;
         ckpt_spots.clear();
         ckpt_branch.clear();
+        ckpt_pinned.clear();
+        ckpt_reason.clear();
     }
 
     int32_t size() const {
@@ -1699,6 +1710,9 @@ struct server_slot {
 
     // hand_over_ckpts [#187]: the cache entry takes this slot's checkpoints by move (no multi-GiB copy on the
     // request's critical path); the caller then runs prompt_reclaim_checkpoints once prompt_load has decided
+    // callback when this slot saves its prompt into RAM cache (multi-replica prefix tracking)
+    std::function<void(const llama_tokens &)> callback_on_save;
+
     server_prompt_cache_state * prompt_save(server_prompt_cache & prompt_cache, bool hand_over_ckpts = false) {
         if (prompt.tokens.size() == 0 || state_save_unsupported || spec_media) { // [VISSPEC] no valid draft state
             return nullptr;
@@ -1792,6 +1806,10 @@ struct server_slot {
                 (int) prompt.tokens.size(), cur->size() / (1024.0 * 1024.0), cur_size_tgt / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0),
                 cur->prompt.checkpoints.size(), (cur->size() - cur_size) / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
                 (t_alloc - t_start) / 1000.0, (ggml_time_us() - t_alloc) / 1000.0);
+
+        if (callback_on_save) {
+            callback_on_save(cur->prompt.tokens.get_text_tokens());
+        }
 
         return cur;
     }
@@ -2797,12 +2815,11 @@ struct server_slot {
 
 // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
 // returns 0 on success
-static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
-    const auto & mctx = slot.mctx;
+static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, mtmd_context * enc_ctx) {
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
 
-    mbatch.reset(mtmd_batch_init(mctx));
+    mbatch.reset(mtmd_batch_init(enc_ctx));
     int32_t res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
     GGML_ASSERT(res == 0); // we should never have an empty batch
 
@@ -2833,12 +2850,66 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     return 0;
 }
 
+// Lets the caller lend the LLM's compute buffers to the vision encoder for the
+// duration of one encode. acquire() releases those buffers and returns a
+// GPU-resident mmproj context, or nullptr to encode on the host as before;
+// release() gives the context - and with it the VRAM - straight back.
+// See llama_sched_release() and mtmd_batch_set_ctx().
+struct mtmd_vram_swap {
+    std::function<mtmd_context *()>     acquire;
+    std::function<void(mtmd_context *)> release;
+};
+
+// Encode one media chunk, borrowing the LLM's idle compute buffers for the
+// encode when the caller offered a swap. The batch is re-pointed at the
+// persistent projector before the borrowed context - and with it the VRAM -
+// is given back, so the decode that follows and the batch's host result never
+// depend on the borrowed context.
+static int encode_mtmd_chunk_swapped(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx,
+        const mtmd_vram_swap * swap) {
+    struct borrowed_ctx {
+        const mtmd_vram_swap * swap   = nullptr;
+        mtmd_context *         ctx    = nullptr;
+        mtmd::batch_ptr *      mbatch = nullptr;
+        mtmd_context *         host   = nullptr;
+
+        void give_back() {
+            if (ctx != nullptr) {
+                if (mbatch != nullptr && *mbatch != nullptr && host != nullptr) {
+                    mtmd_batch_set_ctx(mbatch->get(), host);
+                }
+                swap->release(ctx);
+                ctx = nullptr;
+            }
+        }
+
+        ~borrowed_ctx() { give_back(); }
+    } gpu;
+
+    mtmd_context * enc_ctx = slot.mctx;
+    if (swap != nullptr && swap->acquire && swap->release) {
+        gpu.swap   = swap;
+        gpu.mbatch = &mbatch;
+        gpu.host   = slot.mctx;
+        gpu.ctx    = swap->acquire();
+        if (gpu.ctx != nullptr) {
+            enc_ctx = gpu.ctx;
+        }
+    }
+
+    const int res = encode_mtmd_chunk(slot, mbatch, idx, enc_ctx);
+    gpu.give_back();
+
+    return res;
+}
+
 // returns 0 on success
 // caller need to update prompt.tokens after a successful call to keep track of the processing progress
 // note: this is not a member of server_slot because we want to run it inside yield_to_queue
 //       slot is passed as const to avoid accidental modification of the slot state
 //       some pointers are allowed to be used, they are not used by to_json()
-static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out) {
+static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out,
+        const mtmd_vram_swap * swap) {
     GGML_ASSERT(slot.mctx);
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
@@ -2905,7 +2976,7 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
 
     // otherwise, the batch is either uninitialized or is used up
     // we need to create & encode a new batch
-    if (encode_mtmd_chunk(slot, mbatch, idx) != 0) {
+    if (encode_mtmd_chunk_swapped(slot, mbatch, idx, swap) != 0) {
         return -1;
     }
 
@@ -2973,6 +3044,61 @@ public:
     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     const llama_vocab * vocab = nullptr;
+
+    // Hooks for --mmproj-vram-swap. The projector is kept on the host, where it
+    // costs only RAM; for the duration of one encode we hand the LLM's
+    // per-ubatch compute buffers back (idle at that moment, and gigabytes at a
+    // large context) and load a GPU-resident projector into that space. No
+    // weights move between devices: the transient context reads the same mmproj
+    // file, which is in the page cache after the first request.
+    mtmd_vram_swap mmproj_vram_swap_hooks() {
+        mtmd_vram_swap swap;
+
+        swap.acquire = [this]() -> mtmd_context * {
+            if (params_base.mmproj.path.empty() || params_base.mmproj_use_gpu) {
+                return nullptr; // nothing to swap, or already resident
+            }
+
+            const int64_t t_start = ggml_time_us();
+
+            selfcommit_sync_release();
+            llama_sched_release(ctx_tgt);
+            if (ctx_dft) {
+                llama_sched_release(ctx_dft);
+            }
+
+            mtmd_context_params mp = mtmd_context_params_default();
+            mp.use_gpu          = true;
+            mp.device           = params_base.mmproj_device;
+            mp.print_timings    = false;
+            mp.warmup           = false; // one-shot: a warmup encode would double the cost
+            mp.n_threads        = params_base.cpuparams.n_threads;
+            mp.flash_attn_type  = params_base.flash_attn_type;
+            mp.image_min_tokens = params_base.image_min_tokens;
+            mp.image_max_tokens = params_base.image_max_tokens;
+            mp.batch_max_tokens = params_base.mtmd_batch_max_tokens;
+            mp.media_marker     = get_media_marker();
+
+            mtmd_context * gpu = mtmd_init_from_file(params_base.mmproj.path.c_str(), model_tgt, mp);
+            if (gpu == nullptr) {
+                SRV_WRN("%s", "mmproj vram swap: could not place the projector on the GPU, encoding on the host\n");
+                return nullptr;
+            }
+
+            SRV_INF("mmproj vram swap: projector on GPU after %.0f ms\n",
+                    (ggml_time_us() - t_start) / 1000.0);
+            return gpu;
+        };
+
+        swap.release = [](mtmd_context * gpu) {
+            const int64_t t_start = ggml_time_us();
+            mtmd_free(gpu);
+            SRV_DBG("mmproj vram swap: projector released after %.0f ms\n",
+                    (ggml_time_us() - t_start) / 1000.0);
+        };
+
+        return swap;
+    }
     common_grammar_draft_vocab_ptr grammar_draft_vocab; // --spec-grammar-forced lookups, dropped when a model loads
 
     // prompt of the "asr" chat template, for live ASR
@@ -2994,7 +3120,12 @@ public:
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
 
-    server_state_callback_t callback_state = [](server_state, json) -> void {};
+    int replica_id     = -1; // >= 0 in multi-replica mode
+    int slot_id_offset = 0;
+
+    server_state_callback_t      callback_state      = [](server_state, json) -> void {};
+    server_slot_state_callback_t callback_slot_state;
+    server_ram_cache_callback_t  callback_ram_cache;
 
     server_context_impl() {
         mtmd_helper_log_set(common_log_default_callback, nullptr);
@@ -3136,6 +3267,8 @@ private:
     int32_t spec_tree_n = 0; // UZU-1T: extra verify paths per round (LLAMA_SPEC_TREE, after the config checks)
     bool spec_tree1seq = false; // TREE1SEQ (LLAMA_TREE1SEQ=1): those paths verify in the slot's own sequence
     bool spec_q4s_tree = false; // Q4S-TREE (LLAMA_Q4S_TREE=1): MTP 1-seq multi-leaf tree verify
+    int32_t spec_hybrid_ngram_max     = 0;    // cached max hybrid 4-gram span from load_model() (0 = off)
+    bool    spec_hybrid_ngram_rs_wide = true; // cached LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE from load_model()
     bool    spec_leaf_on = false; // TREELITE-b: one leaf per round in the chain's sequence (LLAMA_SPEC_TREE_LIGHT, after the config checks)
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
@@ -3191,6 +3324,7 @@ private:
     std::set<std::string> model_tags;    // informational tags
 
     bool sleeping = false;
+    uint64_t skipped_spec_state_rounds = 0;
 
     int64_t t_last_load_progress_ms = 0;
 
@@ -3593,9 +3727,10 @@ private:
                     params.n_seq_tree = 0;
                     SRV_INF("[TREE1SEQ] requested: tree verify in one sequence, max %d columns per round\n", common_tree1seq_cols());
                 }
-                params.speculative.copy_tail  = 0;
-                params.speculative.copy_first = 0;
-                SRV_INF("tree verify: on, %d extra paths per round, max %d children per node (copy mode and copy-first off)\n",
+                params.speculative.copy_tail    = 0;
+                params.speculative.copy_first   = 0;
+                params.speculative.hybrid_ngram = 0;
+                SRV_INF("tree verify: on, %d extra paths per round, max %d children per node (copy mode, copy-first and hybrid-ngram off)\n",
                         spec_tree_n, common_spec_tree_branch());
             }
         }
@@ -3619,12 +3754,13 @@ private:
                 SRV_WRN("light tree verify (LLAMA_SPEC_TREE_LIGHT=1) refused: %s; drafts stay chains\n", why);
             } else {
                 spec_leaf_on = true;
-                params.speculative.copy_tail  = 0;
-                params.speculative.copy_first = 0;
+                params.speculative.copy_tail    = 0;
+                params.speculative.copy_first   = 0;
+                params.speculative.hybrid_ngram = 0;
                 if (common_spec_tree_light_check() == 3) {
-                    SRV_INF("%s", "light tree verify: on, noise-floor check mode (chain row re-decoded across ubatch widths; copy mode and copy-first off)\n");
+                    SRV_INF("%s", "light tree verify: on, noise-floor check mode (chain row re-decoded across ubatch widths; copy mode, copy-first and hybrid-ngram off)\n");
                 } else {
-                    SRV_INF("light tree verify: on, one leaf per round, at most %d verify rows, min gain %.3f (copy mode and copy-first off)\n",
+                    SRV_INF("light tree verify: on, one leaf per round, at most %d verify rows, min gain %.3f (copy mode, copy-first and hybrid-ngram off)\n",
                             common_spec_tree_light_rows(), common_spec_tree_light_min());
                 }
             }
@@ -3712,6 +3848,8 @@ private:
         }
 
         params_base = params_load;
+        spec_hybrid_ngram_max     = common_speculative_hybrid_ngram_max(&params_base.speculative);
+        spec_hybrid_ngram_rs_wide = common_spec_hybrid_ngram_params::rs_wide_enabled();
         server_split_overlap_plan(params_base);
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
@@ -4106,6 +4244,16 @@ private:
                 params_base.n_cache_reuse = 0;
                 SRV_WRN("%s\n", "cache_reuse is not supported by multimodal, it will be disabled");
             }
+
+            if (params_base.mmproj_vram_swap && params_base.mmproj_use_gpu) {
+                params_base.mmproj_vram_swap = false;
+                SRV_WRN("%s\n", "--mmproj-vram-swap is redundant when the projector is offloaded, it will be disabled");
+            }
+        }
+
+        if (!has_mmproj && params_base.mmproj_vram_swap) {
+            params_base.mmproj_vram_swap = false;
+            SRV_WRN("%s\n", "--mmproj-vram-swap needs a projector, it will be disabled");
         }
 
         mtmd_cap = mtmd_helper_get_capabilities(model_tgt, mctx);
@@ -4386,7 +4534,19 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                if (callback_slot_state) {
+                    if (server_slot * s = get_slot_by_id(id_slot)) {
+                        const llama_tokens toks = s->prompt.tokens.get_text_tokens();
+                        callback_slot_state(replica_id, s->id, false, &toks, s->t_last_used);
+                    }
+                }
                 queue_tasks.pop_deferred_task(id_slot, !params_base.slot_ctx.empty());
+            };
+
+            slot.callback_on_save = [this](const llama_tokens & toks) {
+                if (callback_ram_cache) {
+                    callback_ram_cache(replica_id, toks);
+                }
             };
 
             slot.callback_on_reset = [this](const server_slot & slot) {
@@ -5210,6 +5370,8 @@ private:
             const size_t n = server_prefix_borrow_part_len(n_slot, lcp, task.tokens.size(), 0, min_gain);
             return n > 0 && (size_t) sj_kvarn_rm_floor(donor.id, (llama_pos) n) >= min_gain;
         }
+        // Ensure any in-flight async checkpoints (LLAMA_CKPT_ASYNC=1) have landed in c.data_tgt before inspecting them.
+        llama_state_seq_flush(ctx_tgt);
         std::vector<server_prefix_borrow_ckpt> cand;
         for (const auto & c : donor.prompt.checkpoints) {
             server_prefix_borrow_ckpt v;
@@ -6081,27 +6243,42 @@ private:
 
             llama_sampler * speculative_sampler = nullptr;
             bool speculative_sampled = false;
+            const bool tool_gpu = llama_sampler_tool_gpu_enabled();
+            const bool pen_linear_ok = !spec_tree1seq && !spec_q4s_tree && !common_speculative_verify_prestage_enabled();
+            const bool slot_has_pen = task.params.sampling.penalty_last_n != 0 &&
+                    (task.params.sampling.penalty_repeat != 1.0f ||
+                     task.params.sampling.penalty_freq   != 0.0f ||
+                     task.params.sampling.penalty_present != 0.0f);
             // Beat needs the target probabilities and the residual draw on the CPU.
-            if (slot.can_speculate() && !task.params.sampling.spec_lossy && server_mtp_gpu_verify_enabled()) {
+            if (slot.can_speculate() && !task.params.sampling.spec_lossy && (!slot_has_pen || pen_linear_ok) &&
+                    (server_mtp_gpu_verify_enabled() || (tool_gpu && server_mtp_topk_verify_enabled()))) {
                 speculative_sampler = common_sampler_get_greedy_backend(slot.smpl.get(), model_tgt);
-                if (!speculative_sampler && server_mtp_gpu_verify_sampled_enabled()) {
+                if (!speculative_sampler && server_mtp_gpu_verify_enabled() && server_mtp_gpu_verify_sampled_enabled()) {
                     speculative_sampler = common_sampler_get_backend_verify(slot.smpl.get());
                     speculative_sampled  = speculative_sampler != nullptr;
                 }
-                if (!speculative_sampler) {
+                if (!speculative_sampler && server_mtp_gpu_verify_enabled()) {
                     SLT_INF(slot, "%s", "GPU verification ineligible for sampler settings; using CPU verification\n");
                 }
             }
             bool speculative_topk = false;
-            if (slot.can_speculate() && !speculative_sampler && server_mtp_topk_verify_enabled()) {
+            if (slot.can_speculate() && !speculative_sampler && server_mtp_topk_verify_enabled() &&
+                    (!slot_has_pen || pen_linear_ok)) {
                 speculative_sampler = common_sampler_get_topk_backend(slot.smpl.get(), model_tgt);
                 speculative_topk = speculative_sampler != nullptr;
             }
-            // [TOPK-PLAIN] no draft: the same candidate download for the plain steps (only when the request did not ask
-            // for full backend sampling, which stays as it is)
-            if (!slot.can_speculate() && !use_backend_sampling && !need_pre_sample_logits && server_topk_plain_enabled()) {
-                speculative_sampler = common_sampler_get_topk_backend(slot.smpl.get(), model_tgt);
-                speculative_topk = speculative_sampler != nullptr;
+            // [TOPK-PLAIN] + [V082-TOOLSAMP]: no draft -> card-side greedy / top-K candidate download for plain steps
+            // when LLAMA_TOPK_PLAIN=1 OR when tool-GPU features (grammar / rbudget / penalties) or multi-user are active.
+            if (!slot.can_speculate() && !use_backend_sampling && !need_pre_sample_logits &&
+                    (server_topk_plain_enabled() ||
+                     (tool_gpu && (common_sampler_has_tool_gpu_features(slot.smpl.get()) || params_base.n_parallel > 1)))) {
+                if (tool_gpu) {
+                    speculative_sampler = common_sampler_get_greedy_backend(slot.smpl.get(), model_tgt);
+                }
+                if (!speculative_sampler) {
+                    speculative_sampler = common_sampler_get_topk_backend(slot.smpl.get(), model_tgt);
+                    speculative_topk = speculative_sampler != nullptr;
+                }
             }
             use_backend_sampling &= !slot.can_speculate();
             use_backend_sampling |= speculative_sampler != nullptr;
@@ -6226,6 +6403,13 @@ private:
 
         // reset server kill-switch counter
         n_empty_consecutive = 0;
+
+        if (callback_slot_state && !slot.task->is_child() && !slot.task->is_stateless()) {
+            const llama_tokens prompt_toks = slot.task->tokens.get_text_tokens();
+            callback_slot_state(replica_id, slot.id, true, &prompt_toks, slot.t_last_used);
+        } else if (callback_slot_state) {
+            callback_slot_state(replica_id, slot.id, true, nullptr, slot.t_last_used);
+        }
 
         SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
         return true;
@@ -6710,7 +6894,7 @@ private:
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
         res->id      = slot.task->id;
-        res->id_slot = slot.id;
+        res->id_slot = replica_id >= 0 ? (slot_id_offset + slot.id) : slot.id;
 
         res->index = slot.task->index;
 
@@ -6766,6 +6950,15 @@ private:
         }
 
         res->generation_params = slot.task->params; // copy the parameters
+
+        if (callback_slot_state) {
+            if (!slot.task->is_child() && !slot.task->is_stateless()) {
+                const llama_tokens prompt_toks = slot.prompt.tokens.get_text_tokens();
+                callback_slot_state(replica_id, slot.id, false, &prompt_toks, ggml_time_us());
+            } else {
+                callback_slot_state(replica_id, slot.id, false, nullptr, ggml_time_us());
+            }
+        }
 
         queue_results.send(std::move(res));
     }
@@ -7471,15 +7664,54 @@ private:
         return best;
     }
 
+    // [CKMSG] LLAMA_CKPT_MSG (default ON; =0 disables): exact state checkpoints at chat message starts
+    // (spaced by LLAMA_CKPT_MSG_MIN, default 256) plus always at the last user & last assistant message starts,
+    // a pinned checkpoint at the end of the first system message, periodic checkpoints every LLAMA_CKPT_MSG_STEP
+    // (default --checkpoint-min-step), and gap-based eviction keeping pinned & message-start checkpoints first.
+    static bool ckpt_msg_on() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_CKPT_MSG");
+            if (e != nullptr && *e != '\0') {
+                return atoi(e) != 0;
+            }
+            // Respect explicit legacy opt-in overrides when LLAMA_CKPT_MSG is unset
+            return !ckpt_branch_on() && !server_rtb_ckptgap();
+        }();
+        return on;
+    }
+
+    static int64_t ckpt_msg_min() {
+        static const int64_t v = [] {
+            const char * e = getenv("LLAMA_CKPT_MSG_MIN");
+            const long long n = e && *e ? atoll(e) : 256;
+            return (int64_t) std::clamp<long long>(n, 1LL, 1LL << 24);
+        }();
+        return v;
+    }
+
+    int64_t ckpt_msg_step() const {
+        static const int64_t env_v = [] {
+            const char * e = getenv("LLAMA_CKPT_MSG_STEP");
+            if (e == nullptr || *e == '\0') {
+                return (int64_t) -1;
+            }
+            return (int64_t) std::clamp<long long>(atoll(e), 1LL, 1LL << 24);
+        }();
+        return env_v > 0 ? env_v : std::clamp<int64_t>(params_base.checkpoint_min_step, 1, 1LL << 24);
+    }
+
     // [#240] exact = false: a plain grid checkpoint even when LLAMA_SJKVARN_EXACT_CKPT=1 (the long-prompt grid that keeps
-    // rollbacks into the middle of a prompt reachable)
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool exact = true) {
-        create_checkpoint_at(slot, slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max, exact);
+    // rollbacks into the middle of a prompt reachable). force_sj_exact = true: always include LLAMA_STATE_SEQ_FLAGS_SJ_EXACT
+    // when SJ-KVaRN is active (used for exact chat message-start checkpoints under LLAMA_CKPT_MSG).
+    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max,
+            bool exact = true, bool force_sj_exact = false) {
+        create_checkpoint_at(slot, slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max, exact, force_sj_exact);
     }
 
     // a checkpoint of the first n_tokens_new tokens of the slot's prompt, from the live memory (or from an in-call
     // capture selected with llama_state_seq_capture_select)
-    void create_checkpoint_at(server_slot & slot, const int64_t n_tokens_new, llama_pos pos_min, llama_pos pos_max, bool exact = true) {
+    void create_checkpoint_at(server_slot & slot, const int64_t n_tokens_new, llama_pos pos_min, llama_pos pos_max,
+            bool exact = true, bool force_sj_exact = false) {
         // Slot restore can synthesize a checkpoint without an active inference task.
         const int id_task = slot.task ? slot.task->id : -1;
 
@@ -7489,7 +7721,9 @@ private:
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
         // only when the list is full, otherwise short prompts keep just the oldest checkpoint
-        if (!server_rtb_ckptgap()) {
+        bool superseded_pinned = false;
+        bool superseded_branch = false;
+        if (!server_rtb_ckptgap() && !ckpt_msg_on()) {
             int64_t last = -1;
             for (auto it = slot.prompt.checkpoints.begin();
                     slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
@@ -7512,6 +7746,8 @@ private:
             // supersede any existing checkpoint at n_tokens_new before shortest-gap eviction
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 if (it->n_tokens == n_tokens_new) {
+                    superseded_pinned = superseded_pinned || it->pinned;
+                    superseded_branch = superseded_branch || it->branch;
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", it->n_tokens);
                     slot.ckpt_recycle(*it);
                     it = slot.prompt.checkpoints.erase(it);
@@ -7524,9 +7760,9 @@ private:
         // BC-65 LLAMA_SERVER_CKPT_EVICT_VALUE=1 (default off; port of 9f62fe068): make room by dropping the checkpoint that
         // saves the fewest re-read tokens per resident byte (marginal tokens over the next checkpoint below it; one
         // SJ-KVaRN seq_rm cannot reach saves nothing). The current task's checkpoints go only when nothing else is left.
-        // LLAMA_RTB_CKPTGAP or LLAMA_SERVER_CKPT_BRANCH, when set, keep their own eviction (this one stands aside).
+        // LLAMA_RTB_CKPTGAP, LLAMA_SERVER_CKPT_BRANCH, or LLAMA_CKPT_MSG keep their own eviction.
         static const bool ckpt_evict_value = [] { const char * s = getenv("LLAMA_SERVER_CKPT_EVICT_VALUE"); return s && atoi(s) != 0; }();
-        while (ckpt_evict_value && !server_rtb_ckptgap() && !ckpt_branch_on() &&
+        while (ckpt_evict_value && !server_rtb_ckptgap() && !ckpt_branch_on() && !ckpt_msg_on() &&
                 slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints && !slot.prompt.checkpoints.empty()) {
             auto & cps = slot.prompt.checkpoints;
             std::vector<int64_t> n_tok;
@@ -7560,14 +7796,14 @@ private:
 
         // LLAMA_RTB_CKPTGAP and LLAMA_SERVER_CKPT_BRANCH both set: the CKPTDYN eviction below wins (it keeps the
         // message-boundary checkpoints); the CKPTGAP spacing (ckpt_step at prefill) still applies
-        if (server_rtb_ckptgap() && ckpt_branch_on()) {
+        if (!ckpt_msg_on() && server_rtb_ckptgap() && ckpt_branch_on()) {
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true)) {
                 SRV_INF("%s", "LLAMA_RTB_CKPTGAP + LLAMA_SERVER_CKPT_BRANCH: checkpoint eviction by LLAMA_SERVER_CKPT_BRANCH (message-boundary thinning); CKPTGAP spacing kept\n");
             }
         }
 
-        while (server_rtb_ckptgap() && !ckpt_branch_on() && slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints &&
+        while (server_rtb_ckptgap() && !ckpt_branch_on() && !ckpt_msg_on() && slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints &&
                 slot.prompt.checkpoints.size() >= 2) {
             // LLAMA_RTB_CKPTGAP: drop the checkpoint whose removal leaves the shortest gap between its neighbours
             // (positions sorted; the new checkpoint counts as a neighbour), never the one at the highest position
@@ -7613,7 +7849,7 @@ private:
             cps.erase(ord[victim]);
         }
 
-        while (ckpt_branch_on() && slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+        while (ckpt_branch_on() && !ckpt_msg_on() && slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // [CKPTDYN] the grid checkpoint whose loss costs least for its distance from the tail
             auto it = slot.prompt.checkpoints.begin();
             std::advance(it, ckpt_branch_victim(slot.prompt.checkpoints, std::max<int64_t>(n_tokens_new, slot.prompt.n_tokens())));
@@ -7621,6 +7857,64 @@ private:
                     it->n_tokens, it->branch ? " (message boundary)" : "", (float) it->size() / 1024 / 1024);
             slot.ckpt_recycle(*it);
             slot.prompt.checkpoints.erase(it);
+        }
+
+        while (ckpt_msg_on() && params_base.n_ctx_checkpoints > 0 &&
+                slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints &&
+                !slot.prompt.checkpoints.empty()) {
+            // [CKMSG] drop unpinned periodic checkpoints first, then unpinned message-start checkpoints (never the newest),
+            // picking the candidate whose removal leaves the smallest gap between its neighbours; pinned entries go only
+            // when no unpinned candidate remains.
+            auto & cps = slot.prompt.checkpoints;
+            using cp_it = std::remove_reference_t<decltype(cps)>::iterator;
+            std::vector<cp_it> ord;
+            ord.reserve(cps.size());
+            for (auto it = cps.begin(); it != cps.end(); ++it) {
+                ord.push_back(it);
+            }
+            std::stable_sort(ord.begin(), ord.end(), [](const cp_it & a, const cp_it & b) {
+                return a->n_tokens < b->n_tokens;
+            });
+
+            size_t  victim   = ord.size();
+            int64_t best_gap = INT64_MAX;
+            for (int pass = 0; pass < 2 && victim >= ord.size(); ++pass) {
+                for (size_t k = 0; k + 1 < ord.size(); ++k) {
+                    if (ord[k]->pinned) {
+                        continue;
+                    }
+                    if (pass == 0 && ord[k]->branch) {
+                        continue;
+                    }
+                    int64_t prev = k > 0 ? ord[k - 1]->n_tokens : 0;
+                    int64_t next = ord[k + 1]->n_tokens;
+                    const int64_t self = ord[k]->n_tokens;
+                    if (n_tokens_new > prev && n_tokens_new < self) {
+                        prev = n_tokens_new;
+                    }
+                    if (n_tokens_new > self && n_tokens_new < next) {
+                        next = n_tokens_new;
+                    }
+                    const int64_t gap = next - prev;
+                    if (gap < best_gap) {
+                        best_gap = gap;
+                        victim   = k;
+                    }
+                }
+            }
+            if (victim >= ord.size() && !ord.back()->pinned) {
+                victim   = ord.size() - 1;
+                best_gap = -1;
+            }
+            if (victim >= ord.size()) {
+                victim   = ord.size() >= 3 ? ord.size() - 2 : ord.size() - 1;
+                best_gap = -1;
+            }
+
+            SLT_DBG(slot, "[CKMSG] evicting checkpoint at n_tokens = %" PRId64 " (branch = %d, pinned = %d, gap = %" PRId64 ", remaining = %zu/%d)\n",
+                    ord[victim]->n_tokens, (int) ord[victim]->branch, (int) ord[victim]->pinned, best_gap, cps.size() - 1, params_base.n_ctx_checkpoints);
+            slot.ckpt_recycle(*ord[victim]);
+            cps.erase(ord[victim]);
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
@@ -7650,19 +7944,32 @@ private:
         auto & cur = slot.prompt.checkpoints.emplace_back();
 
         cur.id_task = id_task;
+        if (ckpt_msg_on()) {
+            if (superseded_pinned) { cur.pinned = true; }
+            if (superseded_branch) { cur.branch = true; }
+        }
 
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(n_tokens_new, pos_min, pos_max);
 
-        llama_synchronize(ctx_tgt); // (update_tgt syncs anyway) keep the previous batch's compute out of the copy time
+        static const bool ckpt_async_on = [] {
+            const char * e = getenv("LLAMA_CKPT_ASYNC");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (!ckpt_async_on) {
+            llama_synchronize(ctx_tgt); // (update_tgt syncs anyway) keep the previous batch's compute out of the copy time
+        }
         const int64_t t_ckpt_us = ggml_time_us();
         size_t  pf_bytes   = 0;
         int64_t pf_wait_us = 0;
         const bool pf_taken = slot.ckpt_prefault_take(&pf_bytes, &pf_wait_us);
         const bool had_spare = !slot.ckpt_spare.empty();
-        const llama_state_seq_flags flags = exact ? ckpt_flags() : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+        const bool sj_active = params_base.sj_kvarn_bits_k > 0 || params_base.speculative.draft.sj_kvarn;
+        const llama_state_seq_flags flags = (force_sj_exact && sj_active)
+                ? (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_SJ_EXACT)
+                : (exact ? ckpt_flags() : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         cur.update_tgt(ctx_tgt, slot.id, flags | LLAMA_STATE_SEQ_FLAGS_ASYNC, &slot.ckpt_spare); // ASYNC: only with LLAMA_CKPT_ASYNC=1
         const bool reused = had_spare && slot.ckpt_spare.empty();
         if (pf_taken) {
@@ -7676,6 +7983,13 @@ private:
             // [#240] the exact section rides on a hybrid drafter's recurrent state; a plain-KV drafter checkpoint
             // (LLAMA_CKPT_DFT_KV=1) keeps the whole cache as before
             cur.update_dft(ctx_dft, slot.id, ckpt_dft_flags(flags));
+        } else if (force_sj_exact && ctx_dft && params_base.speculative.draft.sj_kvarn) {
+            // [CKMSG] plain-KV SJ-KVaRN drafter (e.g. 1-layer MTP on 24dense): save only the tiny exact SJ-KVaRN
+            // open-row suffix when past the sink (n >= sealed_end), so off-grid exact message checkpoints restore cleanly.
+            const int32_t dft_sealed = llama_sj_kvarn_seq_sealed_end(ctx_dft, slot.id);
+            if (dft_sealed >= 0 && n_tokens_new >= (int64_t) dft_sealed) {
+                cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_SJ_EXACT);
+            }
         }
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
@@ -8112,7 +8426,13 @@ private:
 
                         // fork (ELASTICMEM): N7 admission /slots capacity hint must report guar_i - held_i per slot
                         // so a client retrying after a 503 knows what fits (B3).
-                        slots_data.push_back(slot.to_json(slots_debug == 0));
+                        json slot_json = slot.to_json(slots_debug == 0);
+                        if (replica_id >= 0) {
+                            slot_json["id"]       = slot_id_offset + slot.id;
+                            slot_json["local_id"] = slot.id;
+                            slot_json["replica"]  = replica_id;
+                        }
+                        slots_data.push_back(std::move(slot_json));
                     }
                     SRV_DBG("n_idle_slots = %d\n", n_idle_slots);
 
@@ -8185,7 +8505,7 @@ private:
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
                     res->id       = task.id;
-                    res->id_slot  = id_slot;
+                    res->id_slot  = replica_id >= 0 ? (slot_id_offset + id_slot) : id_slot;
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
@@ -8313,12 +8633,16 @@ private:
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
                     res->id       = task.id;
-                    res->id_slot  = id_slot;
+                    res->id_slot  = replica_id >= 0 ? (slot_id_offset + id_slot) : id_slot;
                     res->filename = filename;
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
                     res->n_bytes  = nread;
                     res->t_ms     = t_restore_ms;
+                    if (callback_slot_state) {
+                        const llama_tokens restored_toks = slot->prompt.tokens.get_text_tokens();
+                        callback_slot_state(replica_id, slot->id, false, &restored_toks, slot->t_last_used);
+                    }
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_ERASE:
@@ -8342,9 +8666,14 @@ private:
 
                     slot->prompt_clear();
 
+                    if (callback_slot_state) {
+                        const llama_tokens empty_toks;
+                        callback_slot_state(replica_id, slot->id, false, &empty_toks, slot->t_last_used);
+                    }
+
                     auto res = std::make_unique<server_task_result_slot_erase>();
                     res->id       = task.id;
-                    res->id_slot  = id_slot;
+                    res->id_slot  = replica_id >= 0 ? (slot_id_offset + id_slot) : id_slot;
                     res->n_erased = n_erased;
                     queue_results.send(std::move(res));
                 } break;
@@ -9290,7 +9619,6 @@ private:
                         if (need_spec_state) {
                             common_speculative_get_state(spec.get(), slot.id, slot.spec_ckpt.data_spec);
                         } else if (server_q4s_win_enabled()) {
-                            static uint64_t skipped_spec_state_rounds = 0;
                             ++skipped_spec_state_rounds;
                             if (skipped_spec_state_rounds == 1 || (skipped_spec_state_rounds % 2000) == 0) {
                                 SRV_WRN("[Q4S-WIN] skipped unused per-round speculative state snapshot (count=%" PRIu64 ", eff_draft_max=%d, n_rs_seq=%u; LLAMA_SPEC_SKIP_UNUSED_STATE=0 disables)\n",
@@ -9328,6 +9656,18 @@ private:
                         }
                         if (const int dm = draft_budget[slot.id] < 0 ? spec_depth_mix::get().pick() : 0; dm > 0) {
                             n_draft_req = std::min(n_draft_req, dm);
+                        }
+                        // On hybrid/recurrent targets with in-place rollback snapshots (RS), cap ngram-mod drafts
+                        // to min(n_rs_seq, 7) (unless --spec-n-rs-seq overrides) so misses roll back in-place (zero
+                        // 100 ms/round GDN checkpoint stalls) and verify stays within the <=8-row MMVQ fast path.
+                        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                                params_base.speculative.n_rs_seq_override < 0 &&
+                                std::find(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                                    COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != params_base.speculative.types.end()) {
+                            const int rs_cap = std::min((int) llama_n_rs_seq(ctx_tgt), 7);
+                            if (rs_cap > 0) {
+                                n_draft_req = std::min(n_draft_req, rs_cap);
+                            }
                         }
 
                         slot.spec_n_draft_req = n_draft_req;
@@ -9389,6 +9729,36 @@ private:
                             // copy-first source: the request prompt (the reply so far only with LLAMA_SPEC_COPY_FIRST_SRC=all)
                             common_speculative_get_draft_params(spec.get(), slot.id).n_first_src =
                                     (int32_t) std::min<size_t>(spec_prompt->size(), (size_t) std::max(0, (int) slot.task->n_tokens()));
+                        }
+
+                        // hybrid 4-gram prompt-lookup relay: works for both single-user and multi-user,
+                        // respecting context/request/output/budget caps and RS rollback limits
+                        {
+                            int32_t hm_cap = 0;
+                            int32_t hm_rs_cap = -1;
+                            if (spec_hybrid_ngram_max > 0) {
+                                const int32_t out_per_slot = generating.size() > 1
+                                    ? std::min(params_base.n_outputs_max_per_seq,
+                                            params_base.n_outputs_max / (int32_t) generating.size())
+                                    : params_base.n_outputs_max_per_seq;
+                                hm_cap = std::min(n_draft_max, spec_hybrid_ngram_max);
+                                hm_cap = std::min(hm_cap, std::max(0, out_per_slot - 1));
+                                if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                                    hm_rs_cap = (int32_t) llama_n_rs_seq(ctx_tgt);
+                                    // Keep multi-user RS batches strictly in-place (no replay stalls on peer slots)
+                                    // and also cap when RS wide streak is disabled or draft context is recurrent.
+                                    if (generating.size() > 1 ||
+                                            !spec_hybrid_ngram_rs_wide ||
+                                            (ctx_dft && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
+                                        hm_cap = std::min(hm_cap, hm_rs_cap);
+                                    }
+                                } else if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+                                    hm_cap = 0;
+                                }
+                            }
+                            auto & dp_hm = common_speculative_get_draft_params(spec.get(), slot.id);
+                            dp_hm.n_hybrid_ngram_max    = hm_cap;
+                            dp_hm.n_hybrid_ngram_rs_cap = hm_rs_cap;
                         }
 
                         drafting.push_back(&slot);
@@ -9515,6 +9885,10 @@ private:
                 if (use_ckpt_tgt && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
                     slot.spec_wide_rounds += 1;
                     slot.spec_kb_rounds   += keep_base ? 1 : 0;
+                }
+
+                if ((use_ckpt_tgt || use_ckpt_dft) && ckpt.data_spec.empty()) {
+                    common_speculative_get_state(spec.get(), slot.id, ckpt.data_spec);
                 }
 
                 if (keep_base) {
@@ -10014,12 +10388,17 @@ private:
                                     if (!do_reset) {
                                         try {
                                             // fork: invalid disk checkpoints must fall back without aborting the server.
+                                            const bool dft_sj_exact = ctx_dft && !it->data_dft.empty() &&
+                                                    llama_sj_kvarn_ckpt_sealed_end(it->data_dft.data(), it->data_dft.size(), nullptr) >= 0;
+                                            const llama_state_seq_flags dft_restore_flags =
+                                                    (ckpt_needs_dft() ? ckpt_dft_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) |
+                                                    (dft_sj_exact ? LLAMA_STATE_SEQ_FLAGS_SJ_EXACT : 0);
                                             if (it->n_tokens < 0 || it->n_tokens > slot.prompt.n_tokens() || it->pos_min < 0 || it->pos_max < it->pos_min ||
                                                     it->data_tgt.empty() ||
                                                     (ckpt_needs_dft() && it->data_dft.empty()) ||
                                                     llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_tgt.size() ||
                                                     (ctx_dft && !it->data_dft.empty() && llama_state_seq_set_data_ext(ctx_dft, it->data_dft.data(), it->data_dft.size(), slot.id,
-                                                            ckpt_needs_dft() ? ckpt_dft_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_dft.size()) ||
+                                                            dft_restore_flags) != it->data_dft.size()) ||
                                                     !common_speculative_restore_state(spec.get(), slot.id, it->data_spec)) {
                                                 throw std::runtime_error("Invalid context checkpoint");
                                             }
@@ -10305,7 +10684,9 @@ private:
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
                         queue_tasks.yield_to_queue([&]() {
-                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                            const mtmd_vram_swap swap = mmproj_vram_swap_hooks();
+                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out,
+                                    params_base.mmproj_vram_swap ? &swap : nullptr);
                         });
 
                         if (res != 0) {
@@ -10351,16 +10732,39 @@ private:
                     const bool sj_exact = sj_exact_ckpt_for_prompt(n_task, n_ubatch);
                     const int64_t ckpt_call0 = slot.prompt.n_tokens();
                     const bool ckpt_mtp_ranges = common_speculative_supports_process_range(spec.get());
+                    // in-call checkpoints: a spot may stay inside the batch when the batch is this slot's alone and the
+                    // spot ends one of its ubatches, i.e. it is a whole number of ubatches from the batch start and at
+                    // least min_tail tokens before the batch end (the ubatch split keeps that many trailing tokens
+                    // together). The drafter must not need a checkpoint of its own, nor keep speculative state in one.
+                    int32_t ckpt_min_tail = -1;
+                    if (do_checkpoint && sj_align && ckpt_in_call_enabled() && n_tokens_prev == 0 && !has_mtmd && !input_tokens.has_mtmd &&
+                            alora_scale <= 0.0f && slot.task->decision.order.empty() && n_decision_first < 0 &&
+                            !wait_shared && (!ckpt_needs_dft() || (ckpt_mtp_ranges && !dft_windowed())) && mix_prompt_cap < 0) {
+                        std::vector<uint8_t> spec_state;
+                        if (ckpt_mtp_ranges || (!common_speculative_get_state(spec.get(), slot.id, spec_state) && spec_state.empty())) {
+                            ckpt_min_tail = llama_state_seq_capture_min_tail(ctx_tgt);
+                        }
+                    }
+                    if (do_checkpoint && ckpt_in_call_enabled()) {
+                        SLT_INF(slot, "B1 checkpoint plan: start %" PRId64 ", batch %d, ubatch %d, tail %d, draft state %d\n",
+                                ckpt_call0, n_batch, n_ubatch, ckpt_min_tail, (int) ckpt_needs_dft());
+                    }
                     auto ckpt_target_floor = [&](int64_t q) {
-                        llama_pos f = sj_kvarn_ckpt_floor((llama_pos) q);
-                        if (ckpt_in_call_enabled() && ckpt_call0 < f) {
-                            // fork: keep the checkpoint on both the seal grid and an actual ubatch end.
+                        const llama_pos base = sj_kvarn_ckpt_floor((llama_pos) q);
+                        llama_pos f = base;
+                        // Only snap to a ubatch end when in-call capture is active on this solo aligned batch;
+                        // on co-batched unaligned prefills (ckpt_call0 % n_ubatch != 0), snapping monotonically
+                        // collapses f <= ckpt_call0 and suppresses all target checkpoints (BUG-5).
+                        if (ckpt_min_tail >= 0 && ckpt_call0 < f && (ckpt_call0 % n_ubatch) == 0) {
                             while (f > ckpt_call0) {
                                 const llama_pos next = sj_kvarn_ckpt_floor((llama_pos) (ckpt_call0 + ((f - ckpt_call0) / n_ubatch) * n_ubatch));
                                 if (next == f) {
                                     break;
                                 }
                                 f = next;
+                            }
+                            if (f <= ckpt_call0) {
+                                f = base;
                             }
                         }
                         return f;
@@ -10399,23 +10803,6 @@ private:
                         return false;
                     };
 
-                    // in-call checkpoints: a spot may stay inside the batch when the batch is this slot's alone and the
-                    // spot ends one of its ubatches, i.e. it is a whole number of ubatches from the batch start and at
-                    // least min_tail tokens before the batch end (the ubatch split keeps that many trailing tokens
-                    // together). The drafter must not need a checkpoint of its own, nor keep speculative state in one.
-                    int32_t ckpt_min_tail = -1;
-                    if (do_checkpoint && sj_align && ckpt_in_call_enabled() && n_tokens_prev == 0 && !has_mtmd && !input_tokens.has_mtmd &&
-                            alora_scale <= 0.0f && slot.task->decision.order.empty() && n_decision_first < 0 &&
-                            !wait_shared && (!ckpt_needs_dft() || (ckpt_mtp_ranges && !dft_windowed())) && mix_prompt_cap < 0) {
-                        std::vector<uint8_t> spec_state;
-                        if (ckpt_mtp_ranges || (!common_speculative_get_state(spec.get(), slot.id, spec_state) && spec_state.empty())) {
-                            ckpt_min_tail = llama_state_seq_capture_min_tail(ctx_tgt);
-                        }
-                    }
-                    if (do_checkpoint && ckpt_in_call_enabled()) {
-                        SLT_INF(slot, "B1 checkpoint plan: start %" PRId64 ", batch %d, ubatch %d, tail %d, draft state %d\n",
-                                ckpt_call0, n_batch, n_ubatch, ckpt_min_tail, (int) ckpt_needs_dft());
-                    }
                     auto ckpt_in_call = [&](int64_t n) {
                         const int64_t n_end = std::min<int64_t>(slot.task->n_tokens(), ckpt_call0 + n_batch);
                         return ckpt_min_tail >= 0 && (n - ckpt_call0) % n_ubatch == 0 && n_end - n >= ckpt_min_tail;
@@ -10441,6 +10828,165 @@ private:
                             SRV_WRN("LLAMA_RTB_CKPTGAP_ENGAGED: n_prompt=%d budget=%d step %d -> %" PRId64 "\n",
                                     (int) slot.task->n_tokens(), params_base.n_ctx_checkpoints,
                                     params_base.checkpoint_min_step, ckpt_step);
+                        }
+                    }
+
+                    const bool ckpt_msg = ckpt_msg_on();
+                    if (ckpt_possible && ckpt_msg) {
+                        static std::atomic<bool> ckmsg_logged{false};
+                        if (!ckmsg_logged.exchange(true)) {
+                            SRV_INF("[CKMSG] message-start checkpoints on (min %d, step %d, pin system end, exact SJ=%d)\n",
+                                    (int) ckpt_msg_min(), (int) ckpt_msg_step(),
+                                    (int) sj_align);
+                        }
+                    }
+
+                    const int64_t ckpt_msg_min_gap  = ckpt_msg ? ckpt_msg_min()  : 0;
+                    const int64_t ckpt_msg_step_gap = ckpt_msg ? ckpt_msg_step() : 0;
+                    const bool ckpt_msg_sj_exact    = ckpt_msg && sj_align;
+                    int64_t ckpt_msg_sys_pin        = -1;
+                    int64_t ckpt_msg_last_user      = -1;
+                    int64_t ckpt_msg_last_asst      = -1;
+                    std::vector<int64_t> ckpt_msg_starts;
+                    if (do_checkpoint && ckpt_msg && eval_cache_end == 0) {
+                        auto map_pos = [&](int64_t q) -> int64_t {
+                            return (sj_align && !ckpt_msg_sj_exact) ? (int64_t) ckpt_target_floor(q) : q;
+                        };
+                        const int32_t sys_end_raw = spans.first_system_end_pos();
+                        if (sys_end_raw >= ckpt_msg_min_gap && sys_end_raw < n_task) {
+                            const int64_t p = map_pos(sys_end_raw);
+                            if (p >= ckpt_msg_min_gap && p < n_task) {
+                                ckpt_msg_sys_pin = p;
+                            }
+                        }
+                        if (last_user_pos >= ckpt_msg_min_gap && last_user_pos < n_task) {
+                            const int64_t p = map_pos(last_user_pos);
+                            if (p >= ckpt_msg_min_gap && p < n_task) {
+                                ckpt_msg_last_user = p;
+                            }
+                        }
+                        const int32_t last_asst_raw = spans.last_assistant_message_pos();
+                        if (last_asst_raw >= ckpt_msg_min_gap && last_asst_raw < n_task) {
+                            const int64_t p = map_pos(last_asst_raw);
+                            if (p >= ckpt_msg_min_gap && p < n_task) {
+                                ckpt_msg_last_asst = p;
+                            }
+                        }
+                        for (const auto & sp : spans.spans) {
+                            if (sp.valid() && (int64_t) sp.pos >= ckpt_msg_min_gap && (int64_t) sp.pos < n_task) {
+                                const int64_t p = map_pos((int64_t) sp.pos);
+                                if (p >= ckpt_msg_min_gap && p < n_task) {
+                                    ckpt_msg_starts.push_back(p);
+                                }
+                            }
+                        }
+                        std::sort(ckpt_msg_starts.begin(), ckpt_msg_starts.end());
+                        ckpt_msg_starts.erase(std::unique(ckpt_msg_starts.begin(), ckpt_msg_starts.end()), ckpt_msg_starts.end());
+                    }
+
+                    auto ckpt_msg_has_existing = [&](int64_t pos) -> bool {
+                        for (const auto & cp : slot.prompt.checkpoints) {
+                            if (cp.n_tokens == pos && !cp.empty()) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+
+                    auto ckpt_msg_is_end_spot = [&](int64_t pos) -> bool {
+                        if (pos <= 0 || pos >= n_task) {
+                            return false;
+                        }
+                        if (sj_align) {
+                            if (sj_exact_spot(pos)) {
+                                return true;
+                            }
+                            if (sj_kvarn_ckpt_floor((llama_pos) pos) != pos) {
+                                return false;
+                            }
+                            const int64_t end_spots[2] = {
+                                n_task - std::min<int64_t>(n_batch, 4),
+                                n_task - std::min<int64_t>(n_batch, 4 + n_ubatch),
+                            };
+                            for (int64_t q : end_spots) {
+                                if (q > 0 && ckpt_target_floor(q) == pos) {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }
+                        const int64_t off0 = std::min<int64_t>(n_batch, 4 + n_ubatch);
+                        const int64_t off1 = std::min<int64_t>(n_batch, 4);
+                        return pos + off0 == n_task || pos + off1 == n_task;
+                    };
+
+                    auto ckpt_msg_classify = [&](int64_t pos, int64_t last_ckpt, int64_t last_msg_ckpt, bool include_near_end,
+                            bool & out_pinned, bool & out_branch, bool & out_force_exact) -> const char * {
+                        out_pinned      = false;
+                        out_branch      = false;
+                        out_force_exact = false;
+                        if (pos <= 0 || pos >= n_task) {
+                            return nullptr;
+                        }
+                        if (ckpt_msg_sys_pin > 0 && pos == ckpt_msg_sys_pin) {
+                            out_pinned      = true;
+                            out_branch      = true;
+                            out_force_exact = ckpt_msg_sj_exact;
+                            return "sys-pin";
+                        }
+                        if (ckpt_msg_last_user > 0 && pos == ckpt_msg_last_user) {
+                            out_branch      = true;
+                            out_force_exact = ckpt_msg_sj_exact;
+                            return "last-user";
+                        }
+                        if (ckpt_msg_last_asst > 0 && pos == ckpt_msg_last_asst) {
+                            out_branch      = true;
+                            out_force_exact = ckpt_msg_sj_exact;
+                            return "last-asst";
+                        }
+                        if (std::binary_search(ckpt_msg_starts.begin(), ckpt_msg_starts.end(), pos) &&
+                                (last_msg_ckpt < 0 || pos >= last_msg_ckpt + ckpt_msg_min_gap)) {
+                            out_branch      = true;
+                            out_force_exact = ckpt_msg_sj_exact;
+                            return "msg";
+                        }
+                        const bool exact_spot = sj_align && sj_exact_spot(pos);
+                        if (sj_align && !exact_spot && sj_kvarn_ckpt_floor((llama_pos) pos) != pos) {
+                            return nullptr;
+                        }
+                        const int64_t step_base = last_ckpt >= 0 ? last_ckpt : 0;
+                        if (!exact_spot && pos >= step_base + ckpt_msg_step_gap) {
+                            return "step";
+                        }
+                        if (include_near_end && ckpt_msg_is_end_spot(pos)) {
+                            return "end";
+                        }
+                        return nullptr;
+                    };
+
+                    int64_t ckpt_msg_last_existing     = -1;
+                    int64_t ckpt_msg_last_msg_existing = -1;
+                    int64_t ckpt_msg_last_loop         = -1;
+                    int64_t ckpt_msg_last_msg_loop     = -1;
+                    if (do_checkpoint && ckpt_msg) {
+                        for (const auto & cp : slot.prompt.checkpoints) {
+                            ckpt_msg_last_existing = std::max(ckpt_msg_last_existing, cp.n_tokens);
+                            if (cp.branch || cp.pinned) {
+                                ckpt_msg_last_msg_existing = std::max(ckpt_msg_last_msg_existing, cp.n_tokens);
+                            }
+                        }
+                        ckpt_msg_last_loop     = ckpt_msg_last_existing;
+                        ckpt_msg_last_msg_loop = ckpt_msg_last_msg_existing;
+                        // If ckpt_call0 itself will be checkpointed after this loop, measure in-loop spacing from it.
+                        if (ckpt_call0 > 0 && !has_mtmd &&
+                                llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id) >= 0) {
+                            bool s_pin = false, s_br = false, s_ex = false;
+                            if (ckpt_msg_classify(ckpt_call0, ckpt_msg_last_existing, ckpt_msg_last_msg_existing, /*include_near_end=*/ true, s_pin, s_br, s_ex) != nullptr) {
+                                ckpt_msg_last_loop = std::max(ckpt_msg_last_loop, ckpt_call0);
+                                if (s_br || s_pin) {
+                                    ckpt_msg_last_msg_loop = std::max(ckpt_msg_last_msg_loop, ckpt_call0);
+                                }
+                            }
                         }
                     }
 
@@ -10502,43 +11048,69 @@ private:
                             break;
                         }
 
-                        if (do_checkpoint && sj_align) {
-                            if (sj_ckpt_target(slot.prompt.n_tokens())) {
-                                if (!ckpt_in_call(slot.prompt.n_tokens())) {
-                                    break;
-                                }
-                                batch.ckpt_spots.push_back((llama_pos) slot.prompt.n_tokens());
-                                batch.ckpt_branch.push_back(!branch_spots.empty() && sj_branch_target(slot.prompt.n_tokens()));
-                            }
-                        } else
-                        // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && (spans.is_user_start(slot.prompt.n_tokens()) || is_branch(slot.prompt.n_tokens()))) {
-                            const auto pos = slot.prompt.n_tokens();
-                            const auto & checkpoints = slot.prompt.checkpoints;
-
-                            if (pos == last_user_pos || is_branch(pos) || checkpoints.empty() || pos > checkpoints.back().n_tokens + ckpt_step) {
-                                break;
-                            }
-                        }
-
-                        // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
-                        // create checkpoints that many tokens before the end of the prompt:
-                        //  - 4 + n_ubatch
-                        //  - 4
-                        // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint && (!sj_align || sj_exact)) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
-
-                            bool should_break = false;
-                            for (int offset : checkpoint_offsets) {
-                                const int n_last = std::min(n_batch, offset);
-                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
-                                    should_break = true;
+                        if (do_checkpoint && ckpt_msg) {
+                            const int64_t pos = slot.prompt.n_tokens();
+                            bool spot_pinned = false, spot_branch = false, spot_force_exact = false;
+                            const char * spot_reason = ckpt_msg_classify(pos, ckpt_msg_last_loop, ckpt_msg_last_msg_loop,
+                                    /*include_near_end=*/ true, spot_pinned, spot_branch, spot_force_exact);
+                            if (spot_reason != nullptr && !ckpt_msg_has_existing(pos)) {
+                                if (sj_align && !spot_force_exact && !sj_exact_spot(pos) && ckpt_in_call(pos)) {
+                                    batch.ckpt_spots.push_back((llama_pos) pos);
+                                    batch.ckpt_branch.push_back(spot_branch);
+                                    batch.ckpt_pinned.push_back(spot_pinned);
+                                    batch.ckpt_reason.push_back(spot_reason);
+                                    ckpt_msg_last_loop = std::max(ckpt_msg_last_loop, pos);
+                                    if (spot_branch || spot_pinned) {
+                                        ckpt_msg_last_msg_loop = std::max(ckpt_msg_last_msg_loop, pos);
+                                    }
+                                } else {
                                     break;
                                 }
                             }
-                            if (should_break) {
-                                break;
+                        } else {
+                            if (do_checkpoint && sj_align) {
+                                const int64_t pos = slot.prompt.n_tokens();
+                                const bool periodic_unaligned = (ckpt_call0 % n_ubatch) != 0 &&
+                                        pos > 0 && pos < n_task &&
+                                        sj_kvarn_ckpt_floor((llama_pos) pos) == pos &&
+                                        (slot.prompt.checkpoints.empty() || pos > slot.prompt.checkpoints.back().n_tokens + ckpt_step);
+                                if (sj_ckpt_target(pos) || periodic_unaligned) {
+                                    if (!ckpt_in_call(pos)) {
+                                        break;
+                                    }
+                                    batch.ckpt_spots.push_back((llama_pos) pos);
+                                    batch.ckpt_branch.push_back(!branch_spots.empty() && sj_branch_target(pos));
+                                }
+                            } else
+                            // break at the last user message, or at user messages at least min step past the last checkpoint
+                            if (do_checkpoint && (spans.is_user_start(slot.prompt.n_tokens()) || is_branch(slot.prompt.n_tokens()))) {
+                                const auto pos = slot.prompt.n_tokens();
+                                const auto & checkpoints = slot.prompt.checkpoints;
+
+                                if (pos == last_user_pos || is_branch(pos) || checkpoints.empty() || pos > checkpoints.back().n_tokens + ckpt_step) {
+                                    break;
+                                }
+                            }
+
+                            // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
+                            // create checkpoints that many tokens before the end of the prompt:
+                            //  - 4 + n_ubatch
+                            //  - 4
+                            // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+                            if (do_checkpoint && (!sj_align || sj_exact)) {
+                                static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+
+                                bool should_break = false;
+                                for (int offset : checkpoint_offsets) {
+                                    const int n_last = std::min(n_batch, offset);
+                                    if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
+                                        should_break = true;
+                                        break;
+                                    }
+                                }
+                                if (should_break) {
+                                    break;
+                                }
                             }
                         }
 
@@ -10569,6 +11141,15 @@ private:
                         }
                     }
 
+                    // If an earlier in-call spot was queued and a subsequent exact break shortened the batch below
+                    // ckpt_min_tail, drop those trailing spots so capture_select never logs spurious misses.
+                    while (!batch.ckpt_spots.empty() && ckpt_min_tail >= 0 &&
+                            slot.prompt.n_tokens() - batch.ckpt_spots.back() < ckpt_min_tail) {
+                        batch.ckpt_spots.pop_back();
+                        if (!batch.ckpt_branch.empty()) { batch.ckpt_branch.pop_back(); }
+                        if (!batch.ckpt_pinned.empty()) { batch.ckpt_pinned.pop_back(); }
+                        if (!batch.ckpt_reason.empty()) { batch.ckpt_reason.pop_back(); }
+                    }
                     if (!batch.ckpt_spots.empty()) {
                         batch.ckpt_slot = slot.id;
                         SLT_INF(slot, "in-call checkpoints at %zu spot(s), first n_tokens = %d, batch [%" PRId64 ", %d)\n",
@@ -10603,7 +11184,7 @@ private:
                         slot.prompt_checkpoint_restored = false;
 
                         slot.init_sampler();
-                    } else if (!sj_align && !server_rtb_ckptgap()) {
+                    } else if (!ckpt_msg && !sj_align && !server_rtb_ckptgap()) {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
                         if (!is_user_start && !near_prompt_end && !is_branch(n_tokens_start)) {
@@ -10624,7 +11205,39 @@ private:
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
                     bool ckpt_exact = true;
-                    if (sj_align && sj_exact_spot(n_tokens_start)) {
+                    bool ckpt_force_sj_exact = false;
+                    const char * ckpt_msg_reason = nullptr;
+                    bool ckpt_msg_pinned = false;
+                    bool ckpt_msg_branch = false;
+                    if (ckpt_msg) {
+                        if (do_checkpoint) {
+                            ckpt_msg_reason = ckpt_msg_classify(n_tokens_start, ckpt_msg_last_existing, ckpt_msg_last_msg_existing,
+                                    /*include_near_end=*/ true, ckpt_msg_pinned, ckpt_msg_branch, ckpt_force_sj_exact);
+                            if (ckpt_msg_reason == nullptr && !sj_align && near_prompt_end && n_tokens_start > 0 &&
+                                    (ckpt_msg_last_existing < 0 || n_tokens_start > ckpt_msg_last_existing)) {
+                                ckpt_msg_reason = "end";
+                            }
+                            do_checkpoint = ckpt_msg_reason != nullptr;
+                            if (sj_align && !ckpt_force_sj_exact && !sj_exact_spot(n_tokens_start)) {
+                                ckpt_exact = false;
+                            }
+                            if (do_checkpoint) {
+                                for (auto & cp : slot.prompt.checkpoints) {
+                                    if (cp.n_tokens == n_tokens_start && !cp.empty()) {
+                                        if (ckpt_msg_pinned && !cp.pinned) {
+                                            for (auto & o : slot.prompt.checkpoints) { o.pinned = false; }
+                                            cp.pinned = true;
+                                            SLT_DBG(slot, "[CKMSG] pinned existing checkpoint at n_tokens = %" PRId64 " (reason = %s)\n",
+                                                    cp.n_tokens, ckpt_msg_reason);
+                                        }
+                                        if (ckpt_msg_branch) { cp.branch = true; }
+                                        do_checkpoint = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else if (sj_align && sj_exact_spot(n_tokens_start)) {
                         // [#240] exact spot (seal state + open rows in the checkpoint)
                     } else if (sj_align) {
                         // boundary checkpoints: the targeted spots, plus one per min step along a long prompt
@@ -10663,8 +11276,23 @@ private:
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
-                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, ckpt_exact);
-                        if (!branch_spots.empty() && !slot.prompt.checkpoints.empty() &&
+                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, ckpt_exact, ckpt_force_sj_exact);
+                        if (ckpt_msg && !slot.prompt.checkpoints.empty() &&
+                                slot.prompt.checkpoints.back().n_tokens == n_tokens_start) {
+                            if (ckpt_msg_pinned) {
+                                for (auto & o : slot.prompt.checkpoints) { o.pinned = false; }
+                                slot.prompt.checkpoints.back().pinned = true;
+                            }
+                            if (ckpt_msg_branch) {
+                                slot.prompt.checkpoints.back().branch = true;
+                            }
+                            SLT_INF(slot, "[CKMSG] created checkpoint at n_tokens = %" PRId64 " (reason = %s, exact = %d, pinned = %d, total = %zu/%d)\n",
+                                    slot.prompt.checkpoints.back().n_tokens,
+                                    ckpt_msg_reason ? ckpt_msg_reason : "unknown",
+                                    (int) ckpt_force_sj_exact,
+                                    (int) slot.prompt.checkpoints.back().pinned,
+                                    slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints);
+                        } else if (!branch_spots.empty() && !slot.prompt.checkpoints.empty() &&
                                 slot.prompt.checkpoints.back().n_tokens == n_tokens_start &&
                                 (sj_align ? sj_branch_target(n_tokens_start) : is_branch(n_tokens_start))) {
                             slot.prompt.checkpoints.back().branch = true; // [CKPTDYN]
@@ -10727,7 +11355,9 @@ private:
                 // encode on the worker thread, so we can still handle metrics tasks
                 int32_t res = 0;
                 queue_tasks.yield_to_queue([&]() {
-                    res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                    const mtmd_vram_swap swap = mmproj_vram_swap_hooks();
+                    res = encode_mtmd_chunk_swapped(slot, slot.mbatch, cur_token_idx,
+                            params_base.mmproj_vram_swap ? &swap : nullptr);
                 });
                 embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
             }
@@ -10834,6 +11464,8 @@ private:
                 batch.ckpt_slot = -1;
                 batch.ckpt_spots.clear();
                 batch.ckpt_branch.clear();
+                batch.ckpt_pinned.clear();
+                batch.ckpt_reason.clear();
             }
         }
 
@@ -11054,6 +11686,18 @@ private:
                     }
                     llama_set_next_prompt_rows(ctx_tgt, (int32_t) std::min<int64_t>(INT32_MAX, rows_after + unread));
                 }
+                // [V082-TOOLSAMP] Sync upcoming speculative linear verify drafts to multi-row GPU penalties samplers
+                for (auto & slot : slots) {
+                    if (!slot.smpl) {
+                        continue;
+                    }
+                    if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate() &&
+                            !slot.spec_draft.empty() && !slot.spec_smpl_after_verify) {
+                        common_sampler_prepare_backend(slot.smpl.get(), slot.spec_draft.data(), slot.spec_draft.size());
+                    } else {
+                        common_sampler_prepare_backend(slot.smpl.get(), nullptr, 0);
+                    }
+                }
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
                 if (ret == 0 && (spec_tree1seq || spec_q4s_tree)) {
                     batch.tree1seq_hide(off, (llama_seq_id) params_base.n_parallel);
@@ -11106,12 +11750,88 @@ private:
             llama_set_ubatch_abort_callback(ctx_tgt, nullptr, nullptr);
             cancel_guard.ctx = nullptr;
             if (ret == 2) {
-                // stopped between ubatches: the memory holds part of the view, so the slots drop their prompt
+                // stopped between ubatches: the memory holds part of the view. Roll back each cancelled slot to its
+                // newest completed checkpoint before this batch so already-prefilled prompt work survives in the
+                // slot and RAM prompt cache; fall back to prompt_clear() if no clean checkpoint is available.
                 for (auto & slot : slots) {
                     if (slot.task && std::find(prefill_cancel_ids.begin(), prefill_cancel_ids.end(), slot.task->id) != prefill_cancel_ids.end()) {
+                        llama_pos batch_pos0 = INT32_MAX;
+                        for (int32_t i = off; i < batch.size(); ++i) {
+                            if (batch.tokens[i].id_slot == slot.id) {
+                                batch_pos0 = std::min(batch_pos0, batch.tokens[i].pos[0]);
+                            }
+                        }
+                        bool recovered = false;
+                        if (!slot.prompt.tokens.has_mtmd && batch_pos0 < INT32_MAX && !slot.prompt.checkpoints.empty()) {
+                            llama_state_seq_flush(ctx_tgt);
+                            for (auto it = slot.prompt.checkpoints.rbegin(); it != slot.prompt.checkpoints.rend(); ++it) {
+                                if (it->empty() || it->n_tokens <= 0 || it->n_tokens > slot.prompt.n_tokens() ||
+                                        it->pos_min < 0 || it->pos_max < it->pos_min || it->pos_max >= batch_pos0) {
+                                    continue;
+                                }
+                                if (ckpt_needs_dft() && it->data_dft.empty()) {
+                                    continue;
+                                }
+                                if (!sj_kvarn_ckpt_reachable(slot.id, *it)) {
+                                    continue;
+                                }
+                                const llama_pos p_restore = std::max(it->pos_min + 1, it->pos_max);
+                                const size_t    n_restore = std::min(slot.prompt.tokens.size_up_to_pos(p_restore), (size_t) it->n_tokens);
+                                if (p_restore > batch_pos0 || n_restore == 0) {
+                                    continue;
+                                }
+                                try {
+                                    if (llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_tgt.size()) {
+                                        break; // ctx_tgt may have been partially mutated; fall back to prompt_clear()
+                                    }
+                                    const bool dft_sj_exact = ctx_dft && !it->data_dft.empty() &&
+                                            llama_sj_kvarn_ckpt_sealed_end(it->data_dft.data(), it->data_dft.size(), nullptr) >= 0;
+                                    const llama_state_seq_flags dft_restore_flags =
+                                            (ckpt_needs_dft() ? ckpt_dft_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) |
+                                            (dft_sj_exact ? LLAMA_STATE_SEQ_FLAGS_SJ_EXACT : 0);
+                                    if ((ctx_dft && !it->data_dft.empty() && llama_state_seq_set_data_ext(ctx_dft, it->data_dft.data(), it->data_dft.size(), slot.id,
+                                                    dft_restore_flags) != it->data_dft.size()) ||
+                                            !common_speculative_restore_state(spec.get(), slot.id, it->data_spec)) {
+                                        break;
+                                    }
+                                    if (sj_kvarn_rm_floor(slot.id, p_restore) != p_restore) {
+                                        break;
+                                    }
+                                    llama_sj_kvarn_prefill_cut(ctx_tgt, slot.id, p_restore);
+                                    if (ctx_dft) {
+                                        llama_sj_kvarn_prefill_cut(ctx_dft, slot.id, p_restore);
+                                    }
+                                    // Call llama_memory_seq_rm directly instead of slot.mem.seq_rm (which GGML_ABORTs on false)
+                                    if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, p_restore, -1) ||
+                                            (ctx_dft && !llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, p_restore, -1))) {
+                                        break;
+                                    }
+                                    slot.prompt.tokens.keep_first(n_restore);
+                                    for (auto cit = slot.prompt.checkpoints.begin(); cit != slot.prompt.checkpoints.end(); ) {
+                                        if (cit->pos_max > p_restore || cit->n_tokens > (int64_t) n_restore) {
+                                            slot.ckpt_recycle(*cit);
+                                            cit = slot.prompt.checkpoints.erase(cit);
+                                        } else {
+                                            ++cit;
+                                        }
+                                    }
+                                    slot.sj_kvarn_keep_from = -1;
+                                    slot.sj_kvarn_accepted_end = -1;
+                                    recovered = true;
+                                    slot.bump_prompt_state();
+                                    SLT_INF(slot, "prompt read stopped between ubatches: recovered to checkpoint at n_tokens = %zu (%zu checkpoint(s) kept)\n",
+                                            n_restore, slot.prompt.checkpoints.size());
+                                    break;
+                                } catch (const std::exception &) {
+                                    break;
+                                }
+                            }
+                        }
                         SLT_INF(slot, "prompt read stopped between ubatches: the request was cancelled, n_tokens = %d\n", slot.prompt.n_tokens());
+                        if (!recovered) {
+                            slot.prompt_clear();
+                        }
                         slot.release();
-                        slot.prompt_clear();
                         slot.i_batch = -1;
                     }
                 }
@@ -11121,6 +11841,8 @@ private:
                     batch.ckpt_slot = -1;
                     batch.ckpt_spots.clear();
                     batch.ckpt_branch.clear();
+                    batch.ckpt_pinned.clear();
+                    batch.ckpt_reason.clear();
                 }
                 prefill_cancel_stopped = true;
                 return true;
@@ -11152,6 +11874,8 @@ private:
             batch.ckpt_slot = -1;
             batch.ckpt_spots.clear();
             batch.ckpt_branch.clear();
+            batch.ckpt_pinned.clear();
+            batch.ckpt_reason.clear();
         }
 
         if (ret != 0) {
@@ -11374,7 +12098,13 @@ private:
                         victim->release();
                         victim->prompt_clear();
                         victim->i_batch = -1;
-                        if (batch.ckpt_slot == stop_id) { batch.ckpt_slot = -1; batch.ckpt_spots.clear(); batch.ckpt_branch.clear(); }
+                        if (batch.ckpt_slot == stop_id) {
+                            batch.ckpt_slot = -1;
+                            batch.ckpt_spots.clear();
+                            batch.ckpt_branch.clear();
+                            batch.ckpt_pinned.clear();
+                            batch.ckpt_reason.clear();
+                        }
                         const int32_t old_size = batch.size();
                         std::vector<int32_t> remap((size_t) (old_size - off), -1);
                         int32_t dst = off;
@@ -11545,7 +12275,21 @@ private:
                     pf_bufs.pop_back();
                 }
                 create_checkpoint_at(*cslot, batch.ckpt_spots[k], p_min, p_max, /*exact=*/ false); // [#240] in-call spots are seal-grid spots: plain
-                if (k < batch.ckpt_branch.size() && batch.ckpt_branch[k] && !cslot->prompt.checkpoints.empty() &&
+                if (ckpt_msg_on() && !cslot->prompt.checkpoints.empty() &&
+                        cslot->prompt.checkpoints.back().n_tokens == batch.ckpt_spots[k]) {
+                    if (k < batch.ckpt_pinned.size() && batch.ckpt_pinned[k]) {
+                        for (auto & o : cslot->prompt.checkpoints) { o.pinned = false; }
+                        cslot->prompt.checkpoints.back().pinned = true;
+                    }
+                    if (k < batch.ckpt_branch.size() && batch.ckpt_branch[k]) {
+                        cslot->prompt.checkpoints.back().branch = true;
+                    }
+                    const char * reason = k < batch.ckpt_reason.size() && batch.ckpt_reason[k] ? batch.ckpt_reason[k] : "unknown";
+                    SLT_INF(*cslot, "[CKMSG] created in-call checkpoint at n_tokens = %" PRId64 " (reason = %s, pinned = %d, total = %zu/%d)\n",
+                            cslot->prompt.checkpoints.back().n_tokens, reason,
+                            (int) cslot->prompt.checkpoints.back().pinned,
+                            cslot->prompt.checkpoints.size(), params_base.n_ctx_checkpoints);
+                } else if (k < batch.ckpt_branch.size() && batch.ckpt_branch[k] && !cslot->prompt.checkpoints.empty() &&
                         cslot->prompt.checkpoints.back().n_tokens == batch.ckpt_spots[k]) {
                     cslot->prompt.checkpoints.back().branch = true; // [CKPTDYN]
                     SLT_INF(*cslot, "context checkpoint at n_tokens = %" PRId64 " marked as a message boundary (LLAMA_SERVER_CKPT_BRANCH)\n",
@@ -11563,18 +12307,14 @@ private:
                     }
                     cslot->prompt.checkpoints.back().data_spec = std::move(ig_state);
                 }
-                if (k < batch.ckpt_branch.size() && batch.ckpt_branch[k] && !cslot->prompt.checkpoints.empty() &&
-                        cslot->prompt.checkpoints.back().n_tokens == batch.ckpt_spots[k]) {
-                    cslot->prompt.checkpoints.back().branch = true; // [CKPTDYN]
-                    SLT_INF(*cslot, "context checkpoint at n_tokens = %" PRId64 " marked as a message boundary (LLAMA_SERVER_CKPT_BRANCH)\n",
-                            cslot->prompt.checkpoints.back().n_tokens);
-                }
                 llama_state_seq_capture_select(ctx_tgt, -1, nullptr, nullptr);
             }
             llama_state_seq_capture_arm(ctx_tgt, -1, nullptr, 0);
             batch.ckpt_slot = -1;
             batch.ckpt_spots.clear();
             batch.ckpt_branch.clear();
+            batch.ckpt_pinned.clear();
+            batch.ckpt_reason.clear();
         }
         // Defer overlap start past ckpt_armed so create_checkpoint_at (state flush/sync/save) cannot race with pp_warm_thread.
         if (start_pp_overlap && ckpt_armed) {
@@ -13118,8 +13858,16 @@ server_context_meta server_context::get_meta() const {
 struct server_res_generator : server_res_spipe {
     server_response_reader rd;
     server_queue * queue_awake = nullptr; // set while this response keeps the server awake
-    server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
-            : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
+    std::unique_ptr<server_replica_lease> replica_lease;
+    std::function<void()> on_finish_cleanup;
+    server_res_generator(
+            server_queue & queue_tasks,
+            server_response & queue_results,
+            int sleep_idle_seconds,
+            bool bypass_sleep = false,
+            std::unique_ptr<server_replica_lease> lease = nullptr)
+            : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS),
+              replica_lease(std::move(lease)) {
         // fast path in case sleeping is disabled
         bypass_sleep |= sleep_idle_seconds < 0;
         if (!bypass_sleep) {
@@ -13127,7 +13875,19 @@ struct server_res_generator : server_res_spipe {
             queue_awake = &queue_tasks;
         }
     }
+    void release_replica() {
+        if (replica_lease) {
+            replica_lease->release();
+            replica_lease.reset();
+        }
+        if (on_finish_cleanup) {
+            auto fn = std::move(on_finish_cleanup);
+            on_finish_cleanup = nullptr;
+            fn();
+        }
+    }
     ~server_res_generator() {
+        release_replica();
         if (queue_awake) {
             queue_awake->release_inflight();
         }
@@ -13144,6 +13904,94 @@ struct server_res_generator : server_res_spipe {
 
 void server_context::set_state_callback(server_state_callback_t callback) {
     impl->callback_state = std::move(callback);
+}
+
+void server_context::set_replica_info(int replica_id, int slot_id_offset) {
+    impl->replica_id     = replica_id;
+    impl->slot_id_offset = slot_id_offset;
+}
+
+void server_context::set_slot_state_callback(server_slot_state_callback_t callback) {
+    impl->callback_slot_state = std::move(callback);
+}
+
+void server_context::set_ram_cache_callback(server_ram_cache_callback_t callback) {
+    impl->callback_ram_cache = std::move(callback);
+}
+
+int server_context::get_replica_id() const {
+    return impl->replica_id;
+}
+
+int server_context::get_slot_id_offset() const {
+    return impl->slot_id_offset;
+}
+
+server_queue & server_context::get_queue_tasks() {
+    return impl->queue_tasks;
+}
+
+server_response & server_context::get_queue_results() {
+    return impl->queue_results;
+}
+
+const llama_vocab * server_context::get_vocab() const {
+    return impl->vocab;
+}
+
+mtmd_context * server_context::get_mtmd_context() const {
+    return impl->mctx;
+}
+
+const mtmd_helper_init_opt & server_context::get_init_opt() const {
+    return impl->init_opt;
+}
+
+const common_params & server_context::get_params() const {
+    return impl->params_base;
+}
+
+std::vector<int32_t> server_context::get_slot_contexts() const {
+    std::vector<int32_t> out;
+    out.reserve(impl->slots.size());
+    for (const auto & s : impl->slots) {
+        out.push_back(s.n_ctx);
+    }
+    return out;
+}
+
+void server_routes::update_meta_multi(const server_context & primary, const std::vector<int32_t> & all_slot_ctxs) {
+    server_context_meta m = primary.get_meta();
+    if (!all_slot_ctxs.empty()) {
+        int32_t max_c = all_slot_ctxs.front();
+        int32_t min_c = all_slot_ctxs.front();
+        for (const int32_t c : all_slot_ctxs) {
+            max_c = std::max(max_c, c);
+            min_c = std::min(min_c, c);
+        }
+        m.slot_n_ctx     = max_c;
+        m.slot_n_ctx_min = min_c;
+        if (!m.slot_n_ctx_list.empty()) {
+            m.slot_n_ctx_list.assign(all_slot_ctxs.begin(), all_slot_ctxs.end());
+        }
+    }
+    this->meta = std::make_unique<server_context_meta>(std::move(m));
+}
+
+bool server_context::has_cap_chat() const {
+    return impl->has_cap_chat();
+}
+
+bool server_context::has_cap_tts() const {
+    return impl->has_cap_tts();
+}
+
+server_metrics server_context::get_metrics() const {
+    return impl->get_metrics();
+}
+
+void server_context::reset_metrics_bucket() {
+    impl->reset_metrics_bucket();
 }
 
 //
@@ -13296,8 +14144,19 @@ void server_routes::warm_build_and_post(const json & body, const json & reply, i
     }
     prefix.pop_back();
 
+    int warm_replica_id = -1;
+    int local_id_slot   = id_slot;
+    if (replica_router != nullptr) {
+        if (!replica_router->resolve_global_slot(id_slot, warm_replica_id, local_id_slot)) {
+            return;
+        }
+    }
+    server_queue & target_queue = replica_router != nullptr
+        ? replica_router->replica(warm_replica_id).get_queue_tasks()
+        : queue_tasks;
+
     server_task task(SERVER_TASK_TYPE_COMPLETION);
-    task.id     = queue_tasks.get_new_id();
+    task.id     = target_queue.get_new_id();
     task.index  = 0;
     task.tokens = server_tokens(prefix, false);
     task.params = server_schema::eval_llama_cmpl_schema(ctx_server.vocab, params, meta->logit_bias_eog, parsed_first);
@@ -13309,13 +14168,13 @@ void server_routes::warm_build_and_post(const json & body, const json & reply, i
     task.params.res_type      = TASK_RESPONSE_TYPE_NONE;
     task.params.warm          = true;
     task.params.warm_src_task = id_task;
-    task.id_slot              = id_slot;
+    task.id_slot              = local_id_slot;
 
     SRV_INF("warm prefill: posting %zu-token prefix for slot %d (render %.1f ms)\n",
             prefix.size(), id_slot, (ggml_time_us() - t_start) / 1e3);
 
     // nobody waits on this task id, so its results (if any) are dropped by server_response::send()
-    queue_tasks.post(std::move(task));
+    target_queue.post(std::move(task));
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
@@ -13328,19 +14187,18 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const common_chat_session & chat_session) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
-    auto res = create_response();
     auto completion_id = gen_chatcmplid();
-    auto & rd = res->rd;
     auto & params = this->params;
 
-    res->set_req(&req); // will also set spipe if needed
-
     if (!ctx_server.has_cap_chat()) {
+        auto res = create_response(true);
+        res->set_req(&req);
         res->error(format_error_response("this server does not support chat/completions", ERROR_TYPE_NOT_SUPPORTED));
         return res;
     }
 
     int32_t sse_ping_interval = params.sse_ping_interval;
+    std::unique_ptr<server_res_generator> res;
 
     try {
         std::vector<server_task> tasks;
@@ -13359,18 +14217,53 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             }
         }
 
-        // process prompt
-        std::vector<server_tokens> inputs;
-
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
-            // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
-            inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
-        } else {
-            // Everything else, including multimodal completions.
-            inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+        const int requested_id_slot = json_value(data, "id_slot", -1);
+        if (requested_id_slot < -1) {
+            throw std::invalid_argument("id_slot must be >= -1");
         }
 
-        // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
+        std::vector<server_tokens> inputs;
+        int local_id_slot = requested_id_slot;
+
+        if (replica_router != nullptr) {
+            const task_params pre_params = server_schema::eval_llama_cmpl_schema(
+                    ctx_server.vocab,
+                    params,
+                    meta->logit_bias_eog,
+                    data);
+            int replica_id = 0;
+            std::unique_ptr<server_replica_lease> lease;
+            if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+                lease = replica_router->acquire_for_prompt(
+                        {}, requested_id_slot, pre_params.n_cmpl, completion_id, replica_id, local_id_slot);
+                res = create_response_for(replica_id, std::move(lease));
+                res->on_finish_cleanup = [rr = this->replica_router, completion_id]() {
+                    rr->forget_cmpl(completion_id);
+                };
+                auto & rep_ctx = replica_router->replica(replica_id);
+                inputs.push_back(process_mtmd_prompt(rep_ctx.get_mtmd_context(), prompt.get<std::string>(), files, rep_ctx.get_init_opt()));
+            } else {
+                inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+                const llama_tokens route_tokens = inputs.empty() ? llama_tokens{} : inputs[0].get_text_tokens();
+                lease = replica_router->acquire_for_prompt(
+                        route_tokens, requested_id_slot, pre_params.n_cmpl, completion_id, replica_id, local_id_slot);
+                res = create_response_for(replica_id, std::move(lease));
+                res->on_finish_cleanup = [rr = this->replica_router, completion_id]() {
+                    rr->forget_cmpl(completion_id);
+                };
+            }
+        } else {
+            res = create_response();
+            if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+                // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
+                inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
+            } else {
+                // Everything else, including multimodal completions.
+                inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+            }
+        }
+        res->set_req(&req); // will also set spipe if needed
+        auto & rd = res->rd;
 
         for (size_t i = 0; i < inputs.size(); i++) {
             server_task task = server_task(type);
@@ -13386,7 +14279,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             task.apply_chat_session(chat_session);
 
-            task.id_slot = json_value(data, "id_slot", -1);
+            task.id_slot = local_id_slot;
             sse_ping_interval = task.params.sse_ping_interval;
 
             // OAI-compat
@@ -13424,10 +14317,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
         rd.post_tasks(std::move(tasks), chat_session);
     } catch (const std::exception & e) {
+        if (!res) {
+            res = create_response(true);
+            res->set_req(&req);
+        }
+        res->release_replica();
         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
         return res;
     }
 
+    auto & rd = res->rd;
     bool stream = json_value(data, "stream", false);
 
     if (!stream) {
@@ -13475,6 +14374,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         if (keepalive_s <= 0) {
             // non-stream, wait for the results
             auto all_results = rd.wait_for_all(req.should_stop);
+            res->release_replica();
             if (all_results.is_terminated) {
                 return res; // connection is closed
             } else if (all_results.error) {
@@ -13521,6 +14421,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }, first_err);
 
         if (!first_timeout) {
+            res->release_replica();
             if (first_rc == 0) {
                 return res; // connection is closed
             }
@@ -13539,6 +14440,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         res->next = [res_this = res.get(), collected, collect, build_final, keepalive_s](std::string & output) -> bool {
             try {
                 if (!res_this->conn_alive()) {
+                    res_this->release_replica();
                     return false;
                 }
                 if (!res_this->data.empty()) {
@@ -13564,8 +14466,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         output = " ";
                         return true;
                     }
+                    res_this->release_replica();
                     return false; // connection is closed
                 }
+                res_this->release_replica();
                 if (rc < 0) {
                     output = safe_json_to_str({{ "error", err->to_json() }});
                     return false;
@@ -13573,6 +14477,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 output = safe_json_to_str(build_final(*collected));
                 return false;
             } catch (const std::exception & e) {
+                res_this->release_replica();
                 output = safe_json_to_str({{ "error", format_error_response(e.what(), ERROR_TYPE_SERVER) }});
                 return false;
             }
@@ -13607,13 +14512,19 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             res->data = ":\n\n";
         } else {
             if (first_result == nullptr) {
+                res->release_replica();
                 GGML_ASSERT(req.should_stop());
                 return res; // connection is closed
             }
 
             if (first_result->is_error()) {
+                res->release_replica();
                 res->error(first_result->to_json());
                 return res;
+            }
+
+            if (!rd.has_next()) {
+                res->release_replica();
             }
 
             GGML_ASSERT(
@@ -13654,6 +14565,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             try {
                 if (effective_should_stop()) {
+                    res_this->release_replica();
                     SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
                     return false; // should_stop condition met
                 }
@@ -13669,6 +14581,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
                 // check if there is more data
                 if (!rd.has_next()) {
+                    res_this->release_replica();
                     switch (res_type) {
                         case TASK_RESPONSE_TYPE_NONE:
                         case TASK_RESPONSE_TYPE_OAI_RESP:
@@ -13705,6 +14618,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 }
 
                 if (result == nullptr) {
+                    res_this->release_replica();
                     SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
                     GGML_ASSERT(effective_should_stop());
                     return false; // should_stop condition met
@@ -13712,11 +14626,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
                 // send the results
                 if (result->is_error()) {
+                    res_this->release_replica();
                     json res_json = result->to_json();
                     output = format_error(res_type, res_json);
                     SRV_DBG("%s", "error received during streaming, terminating stream\n");
                     return false; // terminate on error
                 } else {
+                    if (!rd.has_next()) {
+                        res_this->release_replica();
+                    }
                     GGML_ASSERT(
                         dynamic_cast<server_task_result_cmpl_partial*>(result.get()) != nullptr
                         || dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr
@@ -13739,6 +14657,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 return true;
 
             } catch (const std::exception & e) {
+                res_this->release_replica();
                 json error_json = format_error_response(e.what(), ERROR_TYPE_SERVER);
                 output = format_error(res_type, error_json);
 
@@ -13755,9 +14674,37 @@ std::unique_ptr<server_res_generator> server_routes::create_response(bool bypass
     return std::make_unique<server_res_generator>(queue_tasks, queue_results, params.sleep_idle_seconds, bypass_sleep);
 }
 
-server_routes::server_routes(const common_params & params, server_context & ctx_server)
+std::unique_ptr<server_res_generator> server_routes::create_response_for(
+        int replica_id,
+        std::unique_ptr<server_replica_lease> lease,
+        bool bypass_sleep) {
+    if (replica_router == nullptr) {
+        return create_response(bypass_sleep);
+    }
+    auto & rep = replica_router->replica(replica_id);
+    return std::make_unique<server_res_generator>(
+            rep.get_queue_tasks(),
+            rep.get_queue_results(),
+            rep.get_params().sleep_idle_seconds,
+            bypass_sleep,
+            std::move(lease));
+}
+
+std::unique_ptr<server_res_generator> server_routes::create_response_least_loaded(
+        int & out_replica_id,
+        bool bypass_sleep) {
+    if (replica_router == nullptr) {
+        out_replica_id = -1;
+        return create_response(bypass_sleep);
+    }
+    auto lease = replica_router->acquire_least_loaded(out_replica_id);
+    return create_response_for(out_replica_id, std::move(lease), bypass_sleep);
+}
+
+server_routes::server_routes(const common_params & params, server_context & ctx_server, server_replica_router * replica_router)
         : params(params),
           ctx_server(*ctx_server.impl),
+          replica_router(replica_router),
           queue_tasks(ctx_server.impl->queue_tasks),
           queue_results(ctx_server.impl->queue_results) {
     if (params.warm_prefill) {
@@ -13835,7 +14782,7 @@ static json get_res_models(const server_context_meta & meta) {
     };
 }
 
-static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping) {
+static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping, int total_slots_override = -1, int n_replicas = 0) {
     // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
 
     task_params tparams;
@@ -13850,7 +14797,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
 
     json props = {
         { "default_generation_settings", default_generation_settings_for_props },
-        { "total_slots",                 params.n_parallel },
+        { "total_slots",                 total_slots_override > 0 ? total_slots_override : params.n_parallel },
         { "eval_cache",                  {
             { "path",     params.eval_cache_path },
             { "build",    params.eval_cache_build },
@@ -13894,6 +14841,10 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         if (!tmpl_tools.empty()) {
             props["chat_template_tool_use"] = tmpl_tools;
         }
+    }
+
+    if (n_replicas > 0) {
+        props["replicas"] = n_replicas;
     }
 
     return props;
@@ -13967,6 +14918,19 @@ void server_routes::init_routes() {
             should_reset_buckets = true;
         };
 
+        if (replica_router != nullptr) {
+            bool ok = false;
+            server_task_result_metrics agg = replica_router->collect_metrics(req.should_stop, ok);
+            if (!ok) {
+                return res;
+            }
+            res->headers["Process-Start-Time-Unix"] = std::to_string(agg.metrics.t_start);
+            res->content_type = "text/plain; version=0.0.4";
+            res->status = 200;
+            res->data = agg.to_metrics();
+            return res;
+        }
+
         if (queue_tasks.is_sleeping()) {
             use_cached_metrics();
 
@@ -14025,6 +14989,24 @@ void server_routes::init_routes() {
             return res;
         }
 
+        if (replica_router != nullptr) {
+            int n_idle_slots = 0;
+            json slots_data = replica_router->collect_slots(req.should_stop, n_idle_slots);
+            if (req.should_stop()) {
+                return res;
+            }
+            if (slots_data.contains("error") && slots_data.is_object()) {
+                res->error(slots_data.at("error"));
+                return res;
+            }
+            if (!req.get_param("fail_on_no_slot").empty() && n_idle_slots == 0) {
+                res->error(format_error_response("no slot available", ERROR_TYPE_UNAVAILABLE));
+                return res;
+            }
+            res->ok(slots_data);
+            return res;
+        }
+
         // request slots data using task queue
         {
             server_task task(SERVER_TASK_TYPE_SLOT_GET);
@@ -14079,14 +15061,23 @@ void server_routes::init_routes() {
 
         std::string action = req.get_param("action");
 
+        int target_replica_id = -1;
+        int local_id_slot    = id_slot;
+        if (replica_router != nullptr) {
+            if (!replica_router->resolve_global_slot(id_slot, target_replica_id, local_id_slot)) {
+                res->error(format_error_response("Invalid slot ID", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        }
+
         if (action == "save") {
-            return handle_slots_save(req, id_slot);
+            return handle_slots_save(req, local_id_slot, target_replica_id);
         }
         if (action == "restore") {
-            return handle_slots_restore(req, id_slot);
+            return handle_slots_restore(req, local_id_slot, target_replica_id);
         }
         if (action == "erase") {
-            return handle_slots_erase(req, id_slot);
+            return handle_slots_erase(req, local_id_slot, target_replica_id);
         }
 
         res->error(format_error_response("Invalid action", ERROR_TYPE_INVALID_REQUEST));
@@ -14099,6 +15090,8 @@ void server_routes::init_routes() {
         if (queue_tasks.is_sleeping()) {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->ok(cached_props);
+        } else if (replica_router != nullptr) {
+            res->ok(get_res_props(*meta, params, false, replica_router->total_slots(), replica_router->size()));
         } else {
             res->ok(get_res_props(*meta, params, false));
         }
@@ -14246,20 +15239,34 @@ void server_routes::init_routes() {
     };
 
     this->post_control = [this](const server_http_req & req) {
-        auto res = create_response();
         const json body = json::parse(req.body);
 
         const std::string cmpl_id = json_value(body, "id", std::string());
         const std::string action  = json_value(body, "action", std::string());
         if (cmpl_id.empty()) {
+            auto res = create_response();
             res->error(format_error_response("missing completion id", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
         if (action != "reasoning_end") {
+            auto res = create_response();
             res->error(format_error_response("unknown control action", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
 
+        int target_replica = -1;
+        if (replica_router != nullptr) {
+            target_replica = replica_router->lookup_cmpl_replica(cmpl_id);
+            if (target_replica < 0) {
+                auto res = create_response(true);
+                res->ok({
+                    {"success", false},
+                    {"message", "no active completion for this id"},
+                });
+                return res;
+            }
+        }
+        auto res = target_replica >= 0 ? create_response_for(target_replica) : create_response();
         auto & rd = res->rd;
         {
             server_task task(SERVER_TASK_TYPE_CONTROL);
@@ -14367,7 +15374,15 @@ void server_routes::init_routes() {
         // live transcription: Voxtral Realtime (no chat), or an "asr" model in a session opened with ?intent=transcription
         const bool live_asr = !ctx_server.asr_prompt.empty() && req.get_param("intent") == "transcription";
         if (ctx_server.mtmd_cap.audio_stream && ctx_server.mtmd_cap.chat && !live_asr) {
-            server_realtime_conversation({queue_tasks, queue_results, *meta, params, ctx_server.mctx, ctx_server.mtmd_cap, ctx_server.vocab}, conn);
+            if (replica_router != nullptr) {
+                int rep_id = 0;
+                auto lease = replica_router->acquire_least_loaded(rep_id);
+                auto & rep_pub = replica_router->replica(rep_id);
+                auto & rep_ctx = *rep_pub.impl;
+                server_realtime_conversation({rep_ctx.queue_tasks, rep_ctx.queue_results, *meta, rep_pub.get_params(), rep_ctx.mctx, rep_ctx.mtmd_cap, rep_ctx.vocab}, conn);
+            } else {
+                server_realtime_conversation({queue_tasks, queue_results, *meta, params, ctx_server.mctx, ctx_server.mtmd_cap, ctx_server.vocab}, conn);
+            }
             return;
         }
 
@@ -14391,7 +15406,8 @@ void server_routes::init_routes() {
             }}}},
         };
 
-        auto res = create_response();
+        int rt_rep_id = -1;
+        auto res = create_response_least_loaded(rt_rep_id);
         auto & rd = res->rd;
         {
             server_task task(SERVER_TASK_TYPE_TRANSCRIBE_RT);
@@ -14434,7 +15450,7 @@ void server_routes::init_routes() {
         };
 
         auto post_control = [&](server_control_action action, std::vector<float> && audio) {
-            server_response_reader ctl(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+            server_response_reader ctl(rd.queue_tasks, rd.queue_results, HTTP_POLLING_SECONDS);
             server_task task(SERVER_TASK_TYPE_CONTROL);
             task.id                     = ctl.get_new_id();
             task.params.control_action  = action;
@@ -14717,8 +15733,10 @@ void server_routes::init_routes() {
     };
 
     this->post_systemone = [this](const server_http_req & req) {
-        auto res = create_response();
-        const auto & decision = ctx_server.decision;
+        int rep_id = -1;
+        auto res = create_response_least_loaded(rep_id);
+        auto & target_ctx = rep_id >= 0 ? *replica_router->replica(rep_id).impl : ctx_server;
+        const auto & decision = target_ctx.decision;
         if (decision.type == COMMON_DECISION_TYPE_NONE) {
             res->error(format_error_response("This model is not a decision model", ERROR_TYPE_NOT_SUPPORTED));
             return res;
@@ -14741,25 +15759,27 @@ void server_routes::init_routes() {
             if (decision.is_joint()) {
                 server_task task = server_task(SERVER_TASK_TYPE_DECISION);
                 task.id = rd.get_new_id();
-                decision.fill_task_joint(state, questions, files, ctx_server.mctx, ctx_server.init_opt, task);
+                decision.fill_task_joint(state, questions, files, target_ctx.mctx, target_ctx.init_opt, task);
                 tasks.push_back(std::move(task));
             } else {
                 for (const auto & question : questions) {
                     for (size_t variant = 0; variant < decision.n_variants(question); variant++) {
                         server_task task = server_task(SERVER_TASK_TYPE_DECISION);
                         task.id = rd.get_new_id();
-                        decision.fill_task(state, questions, question, variant, files, ctx_server.mctx, ctx_server.init_opt, task);
+                        decision.fill_task(state, questions, question, variant, files, target_ctx.mctx, target_ctx.init_opt, task);
                         tasks.push_back(std::move(task));
                     }
                 }
             }
             if (decision.can_share_prompt()) {
-                tasks = server_decision_group_tasks(std::move(tasks), params.n_parallel);
+                const int np_dec = rep_id >= 0 ? replica_router->replica(rep_id).get_params().n_parallel : params.n_parallel;
+                tasks = server_decision_group_tasks(std::move(tasks), np_dec);
             }
             rd.post_tasks(std::move(tasks));
         }
 
         auto all_results = rd.wait_for_all(req.should_stop);
+        res->release_replica();
 
         if (all_results.is_terminated) {
             return res; // connection is closed
@@ -14838,11 +15858,26 @@ void server_routes::init_routes() {
             return res;
         }
 
+        const auto lora_req = parse_lora_request(body);
+        if (replica_router != nullptr) {
+            json err_json;
+            json ok_json = replica_router->set_lora_all(lora_req, req.should_stop, err_json);
+            if (req.should_stop()) {
+                return res;
+            }
+            if (!err_json.is_null()) {
+                res->error(err_json);
+                return res;
+            }
+            res->ok(ok_json);
+            return res;
+        }
+
         auto & rd = res->rd;
         {
             server_task task(SERVER_TASK_TYPE_SET_LORA);
             task.id = rd.get_new_id();
-            task.set_lora = parse_lora_request(body);
+            task.set_lora = lora_req;
             rd.post_task(std::move(task));
         }
 
@@ -14865,8 +15900,8 @@ void server_routes::init_routes() {
     };
 }
 
-std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const server_http_req & req, int id_slot) {
-    auto res = create_response();
+std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const server_http_req & req, int id_slot, int replica_id) {
+    auto res = replica_id >= 0 ? create_response_for(replica_id) : create_response();
     const json request_data = json::parse(req.body);
     std::string filename = request_data.at("filename");
     if (!fs_validate_filename(filename)) {
@@ -14901,8 +15936,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const ser
     return res;
 }
 
-std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const server_http_req & req, int id_slot) {
-    auto res = create_response();
+std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const server_http_req & req, int id_slot, int replica_id) {
+    auto res = replica_id >= 0 ? create_response_for(replica_id) : create_response();
     const json request_data = json::parse(req.body);
     std::string filename = request_data.at("filename");
     if (!fs_validate_filename(filename)) {
@@ -14938,8 +15973,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const 
     return res;
 }
 
-std::unique_ptr<server_res_generator> server_routes::handle_slots_erase(const server_http_req & req, int id_slot) {
-    auto res = create_response();
+std::unique_ptr<server_res_generator> server_routes::handle_slots_erase(const server_http_req & req, int id_slot, int replica_id) {
+    auto res = replica_id >= 0 ? create_response_for(replica_id) : create_response();
     auto & rd = res->rd;
     {
         server_task task(SERVER_TASK_TYPE_SLOT_ERASE);
@@ -14966,7 +16001,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_erase(const se
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(const server_http_req & req, task_response_type res_type) {
-    auto res = create_response();
+    int rep_id = -1;
+    auto res = create_response_least_loaded(rep_id);
+    auto & target_ctx = rep_id >= 0 ? *replica_router->replica(rep_id).impl : ctx_server;
     if (!params.embedding) {
         res->error(format_error_response("This server does not support embeddings. Start it with `--embeddings`", ERROR_TYPE_NOT_SUPPORTED));
         return res;
@@ -15005,9 +16042,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
     // same shapes as tokenize_input_prompts(), plus OAI content: { "content": [ { "type": "text"|"image_url"|"input_audio"|"input_video", ... } ] }
     auto tokenize_entry = [&](const json & p) {
         if (p.is_object() && p.contains("content")) {
-            return tokenize_oai_content_array(ctx_server.vocab, ctx_server.mctx, meta->chat_params, p.at("content"), true, true, ctx_server.init_opt);
+            return tokenize_oai_content_array(target_ctx.vocab, target_ctx.mctx, meta->chat_params, p.at("content"), true, true, target_ctx.init_opt);
         }
-        return tokenize_input_subprompt(ctx_server.vocab, ctx_server.mctx, p, true, true, ctx_server.init_opt);
+        return tokenize_input_subprompt(target_ctx.vocab, target_ctx.mctx, p, true, true, target_ctx.init_opt);
     };
 
     // dispatch to the appropriate tokenizer based on the shape of the input
@@ -15062,6 +16099,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
 
     // wait for the results
     auto all_results = rd.wait_for_all(req.should_stop);
+    res->release_replica();
 
     // collect results
     if (all_results.is_terminated) {
@@ -15085,7 +16123,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const server_http_req & req) {
-    auto res = create_response();
+    int rep_id = -1;
+    auto res = create_response_least_loaded(rep_id);
+    auto & target_ctx = rep_id >= 0 ? *replica_router->replica(rep_id).impl : ctx_server;
     if (!params.embedding || params.pooling_type != LLAMA_POOLING_TYPE_RANK) {
         res->error(format_error_response("This server does not support reranking. Start it with `--reranking`", ERROR_TYPE_NOT_SUPPORTED));
         return res;
@@ -15194,7 +16234,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const se
         std::vector<server_task> tasks;
         tasks.reserve(documents.size());
         for (size_t i = 0; i < documents.size(); i++) {
-            auto tmp = format_prompt_rerank(ctx_server.model_tgt, ctx_server.vocab, ctx_server.mctx, query_str, documents[i], query_files, document_files[i], ctx_server.init_opt);
+            auto tmp = format_prompt_rerank(target_ctx.model_tgt, target_ctx.vocab, target_ctx.mctx, query_str, documents[i], query_files, document_files[i], target_ctx.init_opt);
             server_task task = server_task(SERVER_TASK_TYPE_RERANK);
             task.id     = rd.get_new_id();
             task.tokens = std::move(tmp);
@@ -15205,6 +16245,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const se
 
     // wait for the results
     auto all_results = rd.wait_for_all(req.should_stop);
+    res->release_replica();
 
     // collect results
     if (all_results.is_terminated) {
@@ -15233,15 +16274,17 @@ std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const se
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const server_http_req & req, json body) {
-    auto res = create_response();
+    int rep_id = -1;
+    auto res = create_response_least_loaded(rep_id);
+    auto & target_ctx = rep_id >= 0 ? *replica_router->replica(rep_id).impl : ctx_server;
     res->set_req(&req); // will also set spipe if needed
 
-    if (!ctx_server.has_cap_tts()) {
+    if (!target_ctx.has_cap_tts()) {
         res->error(format_error_response("this server does not support audio generation", ERROR_TYPE_NOT_SUPPORTED));
         return res;
     }
 
-    const auto info = mtmd_gen_audio_get_info(ctx_server.mctx);
+    const auto info = mtmd_gen_audio_get_info(target_ctx.mctx);
 
     std::string prompt = json_value(body, "input", json_value(body, "prompt", std::string()));
     if (prompt.empty()) {
@@ -15264,7 +16307,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
     // a model with predefined voices only speaks with one of them
     mtmd::bitmap_ptr voice_ref;
     if (!voice.empty() && info.n_voices > 0) {
-        voice_ref.reset(mtmd_gen_audio_get_voice(ctx_server.mctx, voice.c_str()));
+        voice_ref.reset(mtmd_gen_audio_get_voice(target_ctx.mctx, voice.c_str()));
         if (!voice_ref) {
             res->error(format_error_response("unknown voice \"" + voice + "\", see \"voices\" in GET /props", ERROR_TYPE_INVALID_REQUEST));
             return res;
@@ -15317,11 +16360,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
             res->error(format_error_response("\"voice\" and \"speaker_ref\" cannot be used together", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        if (!mtmd_support_audio(ctx_server.mctx)) {
+        if (!mtmd_support_audio(target_ctx.mctx)) {
             res->error(format_error_response("this model has no voice encoder, \"speaker_ref\" cannot be used", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        auto wrapper = mtmd_helper_bitmap_init_from_buf(ctx_server.mctx, speaker_ref_data, speaker_ref_len, false, ctx_server.init_opt);
+        auto wrapper = mtmd_helper_bitmap_init_from_buf(target_ctx.mctx, speaker_ref_data, speaker_ref_len, false, target_ctx.init_opt);
         if (!wrapper.bitmap) {
             res->error(format_error_response("failed to decode \"speaker_ref\"", ERROR_TYPE_INVALID_REQUEST));
             return res;
@@ -15331,9 +16374,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
         task.tts_inp.set_speaker_ref(std::move(voice_ref));
     } else if (info.n_voices > 0) {
         // without a voice prompt the model produces near silence: the first voice is the default
-        const char * first = mtmd_gen_audio_voice_name(ctx_server.mctx, 0);
+        const char * first = mtmd_gen_audio_voice_name(target_ctx.mctx, 0);
         SRV_WRN("no voice given, speaking with \"%s\"\n", first);
-        task.tts_inp.set_speaker_ref(mtmd::bitmap_ptr(mtmd_gen_audio_get_voice(ctx_server.mctx, first)));
+        task.tts_inp.set_speaker_ref(mtmd::bitmap_ptr(mtmd_gen_audio_get_voice(target_ctx.mctx, first)));
     } else {
         SRV_WRN("%s", "no speaker reference provided, the model may behave randomly\n");
     }

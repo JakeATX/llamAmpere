@@ -241,6 +241,9 @@ bool ggml_cuda_q4p_mu_lightning_indexer_can_run(
         return false;
     }
     // Respect explicit diagnostic or reduced-precision indexer overrides.
+    // Note: q4p_mu intentionally keeps priority for multi-user n_tok in [8..64] when
+    // GGML_CUDA_LID_SPLIT16 is unset (default-ON in lightning-indexer.cu); an explicit
+    // GGML_CUDA_LID_SPLIT16=1 overrides q4p_mu.
     static const bool lid_override = [] {
         const char * wmma    = getenv("GGML_CUDA_LID_WMMA");
         const char * split16 = getenv("GGML_CUDA_LID_SPLIT16");

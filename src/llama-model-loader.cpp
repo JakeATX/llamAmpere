@@ -2757,6 +2757,14 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
         remaining = std::min(remaining, safe);
         return llama_mmap_prefetch_take(remaining, requested);
     };
+    // fork (PINHOST): direct experts are read into their own buffer, so their file pages are not prefetched
+    std::map<uint32_t, llama_mmap::ranges> ink_ranges;
+    for (const ggml_tensor * t : ink_host_tensors) {
+        const auto * w = get_weight(ggml_get_name(t));
+        if (w != nullptr) {
+            ink_ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
+        }
+    }
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
     if (use_mmap || lazy.any()) {
         mappings.reserve(files.size());
@@ -2778,19 +2786,22 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
             const bool direct_overlay = (int) idx == overlay_idx && file->has_direct_io();
             const size_t prefetch_size = prefetch && use_mmap && !use_moe_arena && !direct_overlay ? -1 : 0;
 
-            // fork (NVMETIER): with the NVMe tier on, the expert ranges are not prefetched (the tier reads them)
-            llama_mmap::ranges nvme_lazy;
+            // fork (NVMETIER / PINHOST): excluded ranges are not prefetched into the file mapping
+            llama_mmap::ranges excluded = lazy.for_file(idx);
             const bool nvme_tier = llama_moe_nvme_enabled();
             if (nvme_tier) {
-                nvme_lazy = lazy.for_file(idx);
                 for (const auto & [name, weight] : weights_map) {
                     if (weight.idx == idx && llama_moe_nvme_is_expert_name(name.c_str())) {
-                        nvme_lazy.emplace_back(weight.offs, weight.offs + ggml_nbytes(weight.tensor));
+                        excluded.emplace_back(weight.offs, weight.offs + ggml_nbytes(weight.tensor));
                     }
                 }
             }
+            const auto ink = ink_ranges.find(idx);
+            if (ink != ink_ranges.end()) {
+                excluded.insert(excluded.end(), ink->second.begin(), ink->second.end());
+            }
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
-                    nvme_tier ? nvme_lazy : lazy.for_file(idx), fit_ram ? +fit_prefetch : nullptr, &prefetch_remaining);
+                    excluded, fit_ram ? +fit_prefetch : nullptr, &prefetch_remaining);
             if (private_dense) {
                 for (const char * name : { "token_embd.weight", "output.weight" }) {
                     auto found = weights_map.find(name);
@@ -2802,6 +2813,10 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 }
             }
             mmaps_used.emplace_back(mapping->size(), 0);
+#ifdef _WIN32
+            mmap_live_host.emplace_back(); // filled as tensors are bound to their buffers ([WINRELEASE] below)
+            mmaps_mlocked = mmaps_mlocked || (mlock_mmaps != nullptr);
+#endif
             if (mlock_mmaps) {
                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
                 mlock_mmap->init(mapping->addr());
@@ -2869,7 +2884,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
 
     for (ggml_tensor * tensor = ggml_get_first_tensor(ctx); tensor; tensor = ggml_get_next_tensor(ctx, tensor)) {
         const auto * weight = get_weight(ggml_get_name(tensor));
-        if (!weight || weight->idx != idx || arena_tensors.count(tensor)) {
+        if (!weight || weight->idx != idx || arena_tensors.count(tensor) || ink_host_tensors.count(tensor)) {
             continue;
         }
         own.insert(weight);
@@ -2883,7 +2898,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
 
         for (ggml_tensor * tensor = ggml_get_first_tensor(it.second.get()); tensor; tensor = ggml_get_next_tensor(it.second.get(), tensor)) {
             const auto * weight = get_weight(ggml_get_name(tensor));
-            if (!weight || weight->idx != idx || own.count(weight)) {
+            if (!weight || weight->idx != idx || own.count(weight) || ink_host_tensors.count(tensor)) {
                 continue;
             }
             other.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
@@ -3169,7 +3184,7 @@ bool llama_model_loader::load_all_data(
         if (direct_overlay && !upload_backend && !check_tensors) {
             throw std::runtime_error("bank direct reads require a backend with pinned async uploads");
         }
-        const bool from_mapping = (use_mmap || lazy.has(cur)) && !direct_overlay;
+        const bool from_mapping = (use_mmap || lazy.has(cur)) && !direct_overlay && !ink_host_tensors.count(cur);
 
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);
@@ -3204,6 +3219,12 @@ bool llama_model_loader::load_all_data(
                 auto & mmap_used = mmaps_used[weight->idx];
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+
+#ifdef _WIN32
+                // [WINRELEASE] any tensor bound directly to buf_mmap reads through this mapping's view for the
+                // life of the model: record its range so the end-of-load release never unmaps a live view.
+                mmap_live_host[weight->idx].push_back({ weight->offs, weight->offs + n_size });
+#endif
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
                 upload_bytes += n_size;
@@ -3368,7 +3389,8 @@ bool llama_model_loader::load_all_data(
 
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
-        // unmap offloaded tensors and metadata
+#ifndef _WIN32
+        // unmap offloaded tensors and metadata (on Windows, [WINRELEASE] below handles guarded whole-view release)
         if (use_mmap) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
@@ -3379,6 +3401,57 @@ bool llama_model_loader::load_all_data(
                 }
             }
         }
+#endif
+
+#ifdef _WIN32
+        // [WINRELEASE] on Windows a read-only FILE_MAP_READ view still charges every touched model byte to
+        // the process (working set + commit). Once the last tensor of a file has been copied into its
+        // backend buffer, free the view unless something can still read it. A file's view stays alive when:
+        // it is the overlay (refills lent tensors later), the MoE arena is on (experts read their file pages
+        // per visit), a host-resident or lazy tensor keeps a range in it (mmap_live_host), or another
+        // context still maps a range of it (the PLE table is gathered from its view for the life of the
+        // model, and the warm-up threads read it through the view until ~llama_model joins them).
+        // LLAMA_MMAP_RELEASE=0 keeps every view alive.
+        const char * win_rel_env = getenv("LLAMA_MMAP_RELEASE");
+        const bool win_rel_on = win_rel_env == nullptr || std::strcmp(win_rel_env, "0") != 0;
+        if (use_mmap && !mmaps_mlocked && win_rel_on) {
+            for (uint32_t idx = 0; idx < mappings.size(); idx++) {
+                auto & mapping = mappings.at(idx);
+                if (mapping->released()) {
+                    continue;
+                }
+                if (overlay_idx >= 0 && (int) idx == overlay_idx) {
+                    continue; // the overlay refills lent tensors from its mapping later
+                }
+                if (use_moe_arena) {
+                    continue; // expert tensors read their file pages per visit (unpinned fallback)
+                }
+                if (idx < mmap_live_host.size() && !mmap_live_host[idx].empty()) {
+                    continue; // lazy / host-resident tensors still read through this view
+                }
+                // any other context that still wraps a range of this file keeps the view alive
+                bool still_mapped = false;
+                for (const auto & it : ctx_map) {
+                    if (!it.second || it.second.get() == ctx) {
+                        continue;
+                    }
+                    if (!get_mapping_ranges(idx, it.second.get()).empty()) {
+                        still_mapped = true;
+                        break;
+                    }
+                }
+                if (still_mapped) {
+                    continue;
+                }
+                // nothing left reads this file's bytes: release the whole view now
+                mapping->unmap_fragment(0, mapping->size());
+                if (mapping->released()) {
+                    LLAMA_LOG_INFO("%s: [WINRELEASE] released the %zu MiB view of %s (fully uploaded; no host tensor reads it)\n",
+                            __func__, mapping->size() >> 20, (idx < d1_paths.size() ? d1_paths[idx].c_str() : "?"));
+                }
+            }
+        }
+#endif
 #ifdef __linux__
         // fork: the overlay (an always-on VRAM expert bank) is not read again except to refill lent tensors; its file
         // pages would only crowd the RAM expert arena. LLAMA_MODEL_OVERLAY_KEEP_CACHE=1 keeps them.

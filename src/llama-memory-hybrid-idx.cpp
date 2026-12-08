@@ -7,6 +7,7 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -39,6 +40,137 @@ uint32_t kpool_pad(uint32_t n_pool) {
 
 }
 
+// Which cells of a sequence make up which pool, for the whole cache.
+struct llama_memory_hybrid_idx::kpool_layout {
+    struct seq {
+        llama_pos pos_min = 0;
+        uint32_t  strm    = 0; // Stream holding this sequence's cells
+        std::vector<std::pair<llama_pos, uint32_t>> cells; // Position and stream local cell pairs, sorted by position.
+        std::vector<uint32_t> pools;
+
+        // fork: cache pool inputs with the layout, including B1 snapshots.
+        std::vector<int32_t> pool_cells;
+        std::vector<int32_t> pool_idxs;
+        std::vector<llama_pos> pool_end;
+
+        // Where the pool scan stopped, so an append resumes instead of starting over.
+        size_t j_next = 0;
+    };
+
+    std::array<seq, LLAMA_MAX_SEQ> seqs;
+
+    uint32_t n_pool_real = 0;
+    std::vector<uint32_t> rep_count;
+
+    // Persistent compact pool slot allocator keyed by representative cell, tied to rep_count.
+    uint32_t compact_n_slots   = 0;
+    uint32_t compact_tree_base = 0;
+    uint32_t compact_tree_cap  = 0;
+    uint32_t compact_dead_slot = 0;
+    uint32_t compact_next_slot = 0;
+    uint32_t compact_n_live    = 0;
+    std::vector<int32_t>  compact_slot_of_rep;
+    std::vector<uint32_t> compact_free_slots;
+    std::vector<uint8_t>  compact_slot_live;
+    std::vector<uint32_t> compact_slot_refs; // total pool references per compact slot (CoW across streams shares a slot)
+
+    bool has_compact() const {
+        return !compact_slot_of_rep.empty();
+    }
+
+    void ensure_init(size_t n_rep_total, bool compact, uint32_t capacity, uint32_t tree_extra) {
+        if (rep_count.empty()) {
+            rep_count.assign(n_rep_total, 0);
+        } else {
+            GGML_ASSERT(rep_count.size() == n_rep_total);
+        }
+        if (compact && compact_slot_of_rep.empty()) {
+            GGML_ASSERT(capacity >= tree_extra + 2);
+            compact_dead_slot = capacity - 1;
+            compact_n_slots   = capacity - 1 - tree_extra;
+            compact_tree_base = compact_n_slots;
+            compact_tree_cap  = tree_extra;
+            compact_next_slot = 0;
+            compact_n_live    = 0;
+            compact_slot_of_rep.assign(n_rep_total, -1);
+            compact_free_slots.clear();
+            compact_slot_live.assign(capacity, 0);
+            compact_slot_refs.assign(capacity, 0);
+        }
+    }
+
+    uint32_t alloc_raw_slot() {
+        uint32_t slot = 0;
+        if (!compact_free_slots.empty()) {
+            slot = compact_free_slots.back();
+            compact_free_slots.pop_back();
+        } else {
+            GGML_ASSERT(compact_next_slot < compact_n_slots);
+            slot = compact_next_slot++;
+        }
+        GGML_ASSERT(slot < compact_n_slots);
+        GGML_ASSERT(compact_slot_live[slot] == 0 && compact_slot_refs[slot] == 0);
+        compact_slot_live[slot] = 1;
+        ++compact_n_live;
+        return slot;
+    }
+
+    void free_unused_raw_slot(uint32_t slot) {
+        GGML_ASSERT(slot < compact_n_slots);
+        GGML_ASSERT(compact_slot_live[slot] != 0 && compact_slot_refs[slot] == 0);
+        compact_free_slots.push_back(slot);
+        compact_slot_live[slot] = 0;
+        GGML_ASSERT(compact_n_live > 0);
+        --compact_n_live;
+    }
+
+    void retain_rep_slot(int32_t rep) {
+        GGML_ASSERT(rep >= 0 && (size_t) rep < rep_count.size());
+        ++rep_count[rep];
+        if (!has_compact()) {
+            return;
+        }
+        int32_t slot = compact_slot_of_rep[rep];
+        if (slot < 0) {
+            slot = (int32_t) alloc_raw_slot();
+            compact_slot_of_rep[rep] = slot;
+        } else {
+            GGML_ASSERT((uint32_t) slot < compact_n_slots && compact_slot_live[slot] != 0);
+        }
+        ++compact_slot_refs[slot];
+    }
+
+    void release_rep(int32_t rep) {
+        GGML_ASSERT(rep >= 0 && (size_t) rep < rep_count.size());
+        auto & refs = rep_count[rep];
+        GGML_ASSERT(refs > 0);
+        --refs;
+        if (!has_compact()) {
+            return;
+        }
+        const int32_t slot = compact_slot_of_rep[rep];
+        GGML_ASSERT(slot >= 0 && (uint32_t) slot < compact_n_slots && compact_slot_live[slot] != 0);
+        if (refs == 0) {
+            compact_slot_of_rep[rep] = -1;
+        }
+        GGML_ASSERT(compact_slot_refs[slot] > 0);
+        if (--compact_slot_refs[slot] == 0) {
+            free_unused_raw_slot((uint32_t) slot);
+        }
+    }
+
+    void reset_slot_pool_if_empty() {
+        if (!has_compact() || n_pool_real != 0) {
+            return;
+        }
+        GGML_ASSERT(compact_n_live == 0);
+        compact_next_slot = 0;
+        compact_free_slots.clear();
+        std::fill(compact_slot_live.begin(), compact_slot_live.end(), 0);
+        std::fill(compact_slot_refs.begin(), compact_slot_refs.end(), 0);
+    }
+};
+
 llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         const llama_model & model,
                      bool   no_alloc,
@@ -63,7 +195,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
     const layer_filter_cb & filter_idx,
-      llama_sj_kvarn_config   sj_kvarn) :
+      llama_sj_kvarn_config   sj_kvarn,
+                   uint32_t   idx_ring_win) :
     llama_memory_hybrid(
         model,
         no_alloc,
@@ -82,7 +215,9 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         // LLAMA_Q4_MTP_UB=0 restores the prior uncompacted MTP indexer buffer.
         const char * q4_mtp = std::getenv("LLAMA_Q4_MTP_UB");
         const bool mtp_compact = offload && (q4_mtp == nullptr || std::atoi(q4_mtp) != 0);
-        return value && std::atoi(value) != 0 && incremental && filter_idx && n_swa == 0 &&
+        // Allow compact GPU indexer pool + host raw keys even on windowed QSA rings (n_swa > 0, e.g. MTP
+        // draft windows) so windowed MTP does not fall back to uncompacted 2x F16 GPU indexer storage.
+        return value && std::atoi(value) != 0 && incremental && filter_idx &&
                 model.arch == LLM_ARCH_QWEN4EXP && (!filter_idx(model.hparams.n_layer()) || mtp_compact) &&
                 model.hparams.indexer_kpool_by_order && model.hparams.indexer_kpool > 1 &&
                 model.hparams.indexer_kpool_row == 2 &&
@@ -93,8 +228,67 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         return compact_pool && (!value || std::atoi(value) != 0);
     }()),
     pool_q8([&] {
+        // SWA MTP draft rings use I32[4] two-range masks and stay on F16 compact pools;
+        // trunk QSA contexts (n_swa == 0) use Q8_0 + WHT-128 INT8 TC at >= 1M ctx or LLAMA_QSA_POOL_Q8=1.
+        if (!compact_pool || n_swa > 0 || swa_type != LLAMA_SWA_TYPE_NONE ||
+                model.hparams.indexer_head_size % ggml_blck_size(GGML_TYPE_Q8_0) != 0) {
+            return false;
+        }
         const char * value = std::getenv("LLAMA_QSA_POOL_Q8");
-        return compact_pool && model.hparams.indexer_head_size % ggml_blck_size(GGML_TYPE_Q8_0) == 0 && value && std::atoi(value) != 0;
+        if (value && value[0] != '\0') {
+            return std::atoi(value) != 0;
+        }
+        // Optional allocated-context cutover threshold in tokens (total_ctx = kv_size * active streams,
+        // matching pool_storage capacity). Default: auto-engage at >= 1,048,576 total ctx (1M), saving
+        // ~300 MiB VRAM on Qwen4-35B while keeping <=512K bit-identical to F16 unless LLAMA_QSA_POOL_Q8=1.
+        // Set LLAMA_QSA_POOL_Q8=0 to disable unconditionally, or LLAMA_QSA_POOL_Q8_MIN_CTX=<tokens> to tune.
+        const char * min_ctx_env = std::getenv("LLAMA_QSA_POOL_Q8_MIN_CTX");
+        uint64_t thresh = 1048576ull;
+        if (min_ctx_env && min_ctx_env[0] != '\0') {
+            if (min_ctx_env[0] < '0' || min_ctx_env[0] > '9') {
+                return false;
+            }
+            char * end = nullptr;
+            errno = 0;
+            const unsigned long long parsed = std::strtoull(min_ctx_env, &end, 10);
+            if (errno != 0 || end == min_ctx_env || *end != '\0' || parsed == 0ull) {
+                return false;
+            }
+            thresh = (uint64_t) parsed;
+        }
+        const bool unified_idx = unified && !sj_kvarn.enabled();
+        const uint64_t total_ctx = (uint64_t) kv_size * (unified_idx ? 1u : n_seq_max);
+        return total_ctx >= thresh;
+    }()),
+    pool_q8_rot([&] {
+        if (!pool_q8 || model.hparams.indexer_head_size != 128) {
+            return false;
+        }
+        const char * value = std::getenv("LLAMA_QSA_POOL_Q8_ROT");
+        if (value && value[0] != '\0') {
+            return std::atoi(value) != 0;
+        }
+        // Default ON when pool_q8 is active on d=128 and fused pool update is not disabled
+        // (eliminates Q8_0 E21 KLD penalty: -0.00045 vs F16); LLAMA_QSA_POOL_Q8_ROT=0 disables it.
+        const char * pu = std::getenv("LLAMA_QSA_POOL_UPDATE");
+        if (pu && pu[0] != '\0' && std::atoi(pu) == 0) {
+            return false;
+        }
+        return true;
+    }()),
+    idx_ring_rows([&] {
+        const bool unified_idx = unified && !sj_kvarn.enabled();
+        if (!compact_pool || !filter_idx || n_swa > 0 || swa_type != LLAMA_SWA_TYPE_NONE ||
+                (unified_idx && n_seq_max > 1)) {
+            return 0u;
+        }
+        const char * value = std::getenv("LLAMA_QSA_IDX_RING");
+        if (value && std::atoi(value) == 0) {
+            return 0u;
+        }
+        const uint32_t win  = std::max<uint32_t>(idx_ring_win, 512u);
+        const uint32_t cand = GGML_PAD(std::max<uint32_t>(8192u, 2u * win + model.hparams.indexer_kpool + 64u), 256u);
+        return kv_size > cand ? cand : 0u;
     }()),
     selfcommit_mode(std::max(llama_selfcommit_mode(), llama_q4s_win_mode())),
     hparams_idx(model.hparams),
@@ -126,21 +320,31 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells, type = %s\n", __func__, kv_size, ggml_type_name(type_k_idx));
 
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k_idx, type_v_idx, v_trans, offload, unified_idx,
+            model, no_alloc, hparams_idx, type_k_idx, type_v_idx, /* v_trans = */ false, offload, unified_idx,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_", 0, nullptr, 0, llama_sj_kvarn_config(), host_raw);
+            nullptr, filter_idx, nullptr, nullptr, "idx_", 0, nullptr, 0, llama_sj_kvarn_config(), host_raw,
+            /* is_indexer = */ false, /* dev_override = */ nullptr, idx_ring_rows);
     }()) {
     if (mem_idx) {
         mem_idx->set_pad_peer(get_mem_attn()); // cell j is the same token in both caches, so n_kv must match
     }
     if (compact_pool) {
+        if (idx_ring_rows > 0 && mem_idx && !mem_idx->get_layer_ids().empty()) {
+            const uint32_t nl_idx = (uint32_t) mem_idx->get_layer_ids().size();
+            const size_t row_b    = mem_idx->get_k_storage(mem_idx->get_layer_ids()[0])->nb[1];
+            const double saved_mib = double((uint64_t) (mem_idx->get_size() - idx_ring_rows) * mem_idx->get_n_stream() * nl_idx * row_b) / 1048576.0;
+            LLAMA_LOG_INFO("%s: [QWG-IDXRING] rolling raw key ring active: %u rows/stream (logical %u, %u stream(s), saves %.2f MiB host RAM)\n",
+                    __func__, idx_ring_rows, mem_idx->get_size(), mem_idx->get_n_stream(), saved_mib);
+        }
         pool_storage.resize(model.hparams.n_layer_all, nullptr);
+        const uint32_t kv_cells_stream = mem_idx->get_size();
         for (uint32_t il : mem_idx->get_layer_ids()) {
             auto * raw = mem_idx->get_k_storage(il);
             GGML_ASSERT(raw->type == GGML_TYPE_F16 && raw->ne[2] >= 1 &&
+                        raw->ne[1] == (int64_t) (idx_ring_rows > 0 ? idx_ring_rows : kv_cells_stream) &&
                         (raw->ne[2] == 1 || raw->nb[2] == raw->nb[1]*(size_t) raw->ne[1]));
-            const uint64_t n_cells    = (uint64_t) raw->ne[1] * raw->ne[2];
-            const uint64_t n_pool_max = uint64_t(raw->ne[1] / get_kpool()) * n_seq_max;
+            const uint64_t n_cells    = (uint64_t) kv_cells_stream * raw->ne[2];
+            const uint64_t n_pool_max = uint64_t(kv_cells_stream / get_kpool()) * n_seq_max;
             const uint64_t tree_extra = get_mem_recr()->q4s_tree_enabled() ? GGML_TREE1SEQ_MAX_COLS : 0;
             const uint64_t cap        = std::min<uint64_t>(n_cells, n_pool_max) + tree_extra + 2;
             GGML_ASSERT(cap <= UINT32_MAX - 64);
@@ -161,8 +365,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             if (!no_alloc) {
                 ggml_backend_buffer_clear(buffer.get(), 0);
             }
-            LLAMA_LOG_INFO("%s: layer %u compact indexer pool (%s): %lld rows, %.3f MiB (raw rows retained on %s)\n",
-                    __func__, il, ggml_type_name(pooled_type), (long long) pooled->ne[1],
+            LLAMA_LOG_INFO("%s: layer %u compact indexer pool (%s%s): %lld rows, %.3f MiB (raw rows retained on %s)\n",
+                    __func__, il, ggml_type_name(pooled_type), pool_q8_rot ? "+wht128" : "", (long long) pooled->ne[1],
                     ggml_backend_buffer_get_size(buffer.get())/1048576.0, host_raw ? "host" : "original backend");
             pool_storage[il] = pooled;
             pool_buffers.emplace_back(std::move(ctx), std::move(buffer));
@@ -371,6 +575,12 @@ void llama_memory_hybrid_idx::clear(bool data) {
                 ggml_backend_buffer_clear(entry.second.get(), 0);
             }
         }
+        if (kpool_lay) {
+            for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                idx_ring_drop_seq_layout(s);
+            }
+            ++kpool_reset_gen;
+        }
         mem_idx_stale_set(-1, 0);
     }
 }
@@ -406,6 +616,10 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
 }
 
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (has_idx_ring() && !idx_ring_can_rm(seq_id, p0, p1)) {
+        return false;
+    }
+
     // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
     if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
         return false;
@@ -438,10 +652,41 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
     // only whole sequences are copied: the recurrent state ignores the range, and a shared cell holds a single pool grouping
     GGML_ASSERT(p0 <= 0 && p1 < 0 && "partial seq_cp is not supported");
 
+    const bool unified_pre = !mem_idx || mem_idx->get_n_stream() == 1;
+    const uint32_t strm_src_pre = (!mem_idx || unified_pre) ? 0u : mem_idx->get_stream(seq_id_src);
+    const uint32_t strm_dst_pre = (!mem_idx || unified_pre) ? 0u : mem_idx->get_stream(seq_id_dst);
+    // Cross-stream CoW requires each stream to map strictly 1:1 with its sequence and have a clean pool suffix
+    // (or live raw ring coverage on any unpooled tail).
+    const bool cow_eligible = mem_idx && !unified_pre && seq_id_src != seq_id_dst && strm_src_pre != strm_dst_pre &&
+            compact_pool && get_kpool() > 0 && kpool_lay != nullptr &&
+            !kpool_lay->seqs[seq_id_src].cells.empty() && kpool_lay->seqs[seq_id_src].strm == strm_src_pre &&
+            mem_idx_stale[seq_id_src] == POS_CLEAN;
+    if (has_idx_ring() && mem_idx && seq_id_src != seq_id_dst && !cow_eligible) {
+        const auto & sp = mem_idx->get_cells(strm_src_pre).seq_pos_get(seq_id_src);
+        for (const auto & pc : sp) {
+            if (!mem_idx->has_idx_ring_cell(strm_src_pre, pc.second)) {
+                throw std::runtime_error("QWG-IDXRING: cannot copy sequence whose pooled history expired from the raw ring");
+            }
+        }
+    }
+
     llama_memory_hybrid::seq_cp(seq_id_src, seq_id_dst, p0, p1);
 
     if (mem_idx) {
+        const bool unified = mem_idx->get_n_stream() == 1;
+        const uint32_t strm_src = unified ? 0u : mem_idx->get_stream(seq_id_src);
+        const uint32_t strm_dst = unified ? 0u : mem_idx->get_stream(seq_id_dst);
+        const bool can_cow = !unified && seq_id_src != seq_id_dst && strm_src != strm_dst &&
+                compact_pool && get_kpool() > 0 && kpool_lay != nullptr;
+
         mem_idx->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+
+        if (can_cow && idx_ring_copy_seq_layout(seq_id_src, seq_id_dst, strm_src, strm_dst)) {
+            return;
+        }
+        if (seq_id_src != seq_id_dst && kpool_lay != nullptr) {
+            idx_ring_drop_seq_layout(seq_id_dst);
+        }
         // a whole sequence copy gives the destination the source's pools, rep rows included: the source keeps its
         // pooled keys, the destination rebuilds its layout and re-pools into the same rows
         mem_idx_stale_set(seq_id_dst, 0);
@@ -453,12 +698,88 @@ void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
 
     if (mem_idx) {
         mem_idx->seq_keep(seq_id);
-        // every other sequence loses its cells, so their layouts must rebuild
-        mem_idx_stale_set(-1, 0);
+        const bool unified = mem_idx->get_n_stream() == 1;
+        const uint32_t strm_keep = unified ? 0u : mem_idx->get_stream(seq_id);
+        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (s != seq_id && (unified || (s < (llama_seq_id) mem_idx->get_n_stream() && mem_idx->get_stream(s) == strm_keep))) {
+                idx_ring_drop_seq_layout(s);
+                mem_idx_stale_set(s, 0);
+            }
+        }
+        if (!has_idx_ring()) {
+            // every other sequence loses its cells, so their layouts must rebuild
+            mem_idx_stale_set(-1, 0);
+        } else {
+            ++kpool_reset_gen;
+        }
     }
 }
 
 void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    if (has_idx_ring() && mem_idx && shift != 0 && seq_id >= 0 && seq_id < LLAMA_MAX_SEQ) {
+        const llama_pos p0_norm = std::max<llama_pos>(p0, 0);
+        const llama_pos p1_norm = p1 < 0 ? std::numeric_limits<llama_pos>::max() : p1;
+        if (p0_norm < p1_norm) {
+            const uint32_t strm = mem_idx->get_n_stream() == 1 ? 0u : mem_idx->get_stream(seq_id);
+            const auto & cells = mem_idx->get_cells(strm);
+            const auto & sp = cells.seq_pos_get(seq_id);
+            if (!sp.empty()) {
+                const uint32_t max_used_p1 = cells.used_max_p1();
+                const auto it0 = sp.lower_bound(std::make_pair(p0_norm, 0u));
+                const auto it1 = p1_norm == std::numeric_limits<llama_pos>::max()
+                        ? sp.end() : sp.lower_bound(std::make_pair(p1_norm, 0u));
+
+                if (it0 != it1) {
+                    if (shift < 0) {
+                        const int64_t neg_shift_64 = -(int64_t) shift;
+                        if ((int64_t) it0->first < neg_shift_64) {
+                            const llama_pos p_del_end = neg_shift_64 >= (int64_t) p1_norm
+                                    ? p1_norm : (llama_pos) neg_shift_64;
+                            if (!idx_ring_can_rm_seq(seq_id, p0_norm, p_del_end)) {
+                                throw std::runtime_error("QWG-IDXRING: seq_add negative shift deleting raw ring cells is not supported");
+                            }
+                        }
+                    }
+
+                    if (max_used_p1 > idx_ring_rows / 2u || sp.size() > idx_ring_rows / 2u) {
+                        const bool suffix_shift = it1 == sp.end();
+                        const bool keeps_order = it0 == sp.begin() || (it0->first + shift > std::prev(it0)->first);
+                        if (!suffix_shift || !keeps_order) {
+                            throw std::runtime_error("QWG-IDXRING: non-suffix or reordering seq_add past half-ring is not supported");
+                        }
+                    }
+
+                    const llama_pos p_edit = shift < 0 ? p0_norm + shift : p0_norm;
+                    const llama_pos stale = std::min(mem_idx_stale_pos(seq_id, p_edit), mem_idx_stale[seq_id]);
+                    auto it_beg = sp.begin();
+                    const uint32_t kpool = get_kpool();
+                    if (kpool > 0 && kpool_lay != nullptr) {
+                        const auto & sq = kpool_lay->seqs[seq_id];
+                        if (!sq.cells.empty() && sq.strm == strm && sq.pos_min == sp.begin()->first && stale > sq.pos_min) {
+                            const size_t keep = std::lower_bound(sq.pools.begin(), sq.pools.end(), stale,
+                                    [&](uint32_t j, llama_pos p) { return sq.cells[j + kpool - 1].first < p; }) - sq.pools.begin();
+                            if (keep > 0) {
+                                const size_t covered_end = (size_t) sq.pools[keep - 1] + kpool;
+                                if (covered_end <= sq.cells.size() && sq.cells[covered_end - 1].first < stale) {
+                                    it_beg = sp.upper_bound(sq.cells[covered_end - 1]);
+                                }
+                            }
+                        }
+                    }
+                    size_t n_unpooled = 0;
+                    for (auto it = it_beg; it != sp.end(); ++it) {
+                        if (!mem_idx->has_idx_ring_cell(strm, it->second)) {
+                            throw std::runtime_error("QWG-IDXRING: seq_add over overwritten raw ring cells is not supported");
+                        }
+                        ++n_unpooled;
+                    }
+                    if (n_unpooled > idx_ring_rows / 2u && max_used_p1 > idx_ring_rows / 2u) {
+                        throw std::runtime_error("QWG-IDXRING: seq_add unpooled span exceeds rolling ring window");
+                    }
+                }
+            }
+        }
+    }
     llama_memory_hybrid::seq_add(seq_id, p0, p1, shift);
 
     if (mem_idx) {
@@ -470,6 +791,15 @@ void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_p
 }
 
 void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    if (has_idx_ring() && d != 1) {
+        const uint32_t strm = mem_idx->get_n_stream() == 1 ? 0u : mem_idx->get_stream(seq_id);
+        const auto & sp = mem_idx->get_cells(strm).seq_pos_get(seq_id);
+        for (const auto & pc : sp) {
+            if (!mem_idx->has_idx_ring_cell(strm, pc.second)) {
+                throw std::runtime_error("QWG-IDXRING: seq_div over overwritten raw ring cells is not supported");
+            }
+        }
+    }
     llama_memory_hybrid::seq_div(seq_id, p0, p1, d);
 
     if (mem_idx) {
@@ -502,11 +832,28 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
 }
 
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    llama_memory_hybrid::state_write(io, seq_id, flags);
+    // Mirror llama_memory_hybrid_idx::state_read 1-to-1: when PARTIAL_ONLY is set on a windowed (SWA)
+    // non-SJ-KVaRN attention cache (e.g. MTP draft window), mem_attn MUST be serialized too (llama_kv_cache
+    // itself skips PARTIAL_ONLY when swa_type == NONE), otherwise state_read reads mem_recr bytes as mem_attn.
+    const bool partial = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
+    const bool skip_attn = partial && get_mem_attn()->is_sj_kvarn() && !get_mem_attn()->is_sj_kvarn_swa();
+    if (!skip_attn) {
+        get_mem_attn()->state_write(io, seq_id, flags);
+    }
+    get_mem_recr()->state_write(io, seq_id, flags);
+    state_write_sj_exact(io, seq_id, flags);
 
     // [TAG_HYBRID_IDX_STATE] the indexer section goes last, so it is a pure suffix: an old reader stops early instead of misparsing it
     if (mem_idx) {
-        mem_idx->state_write(io, seq_id, flags);
+        if (has_idx_ring()) {
+            std::vector<std::vector<uint32_t>> saved_cells;
+            mem_idx->state_write_idx_ring_meta(io, seq_id, flags, saved_cells);
+            if (!partial || mem_idx->get_swa_type() != LLAMA_SWA_TYPE_NONE) {
+                state_write_qsa_compact(io, seq_id, saved_cells);
+            }
+        } else {
+            mem_idx->state_write(io, seq_id, flags);
+        }
     }
 }
 
@@ -520,10 +867,12 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
     llama_kv_cache::slot_info_vec_t sinfos_attn;
 
     try {
+        const bool partial = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
         // the indexer cache has the SWA type of the attention cache, so both read the same partial state
         // fork: an SJ-KVaRN attention cache is skipped under PARTIAL_ONLY (its checkpoint is the [#240] SJ_EXACT
-        // section below), as llama_memory_hybrid::state_write skips it - must stay in step with that gate
-        if (!((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && get_mem_attn()->is_sj_kvarn())) {
+        // section below), as state_write skips it - must stay in step with that gate
+        const bool skip_attn = partial && get_mem_attn()->is_sj_kvarn() && !get_mem_attn()->is_sj_kvarn_swa();
+        if (!skip_attn) {
             get_mem_attn()->state_read_sinfo(io, seq_id, flags, mem_idx ? &sinfos_attn : nullptr, nullptr);
         }
 
@@ -538,7 +887,13 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
             // (PARTIAL_ONLY: the caches apply the flag themselves, upstream e467e5b5e)
             if (!sinfos_attn.empty()) {
                 mem_idx->state_mirror_cell_ext(*get_mem_attn(), sinfos_attn);
-                mem_idx_stale_set(seq_id, 0);
+                if (has_idx_ring()) {
+                    if (!partial || mem_idx->get_swa_type() != LLAMA_SWA_TYPE_NONE) {
+                        state_read_qsa_compact(io, seq_id, sinfos_attn);
+                    }
+                } else {
+                    mem_idx_stale_set(seq_id, 0);
+                }
             }
         }
 
@@ -564,6 +919,8 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
 
     if (mem_idx) {
         mem_idx->state_clear(seq_id);
+        idx_ring_drop_seq_layout(seq_id);
+        ++kpool_reset_gen;
         mem_idx_stale_set(seq_id, 0);
     }
 }
@@ -667,40 +1024,6 @@ static std::vector<uint32_t> llama_memory_hybrid_idx_ns(const llama_kv_cache::sl
 
     return res;
 }
-
-// Which cells of a sequence make up which pool, for the whole cache.
-struct llama_memory_hybrid_idx::kpool_layout {
-    struct seq {
-        llama_pos pos_min = 0;
-        uint32_t  strm    = 0; // Stream holding this sequence's cells
-        std::vector<std::pair<llama_pos, uint32_t>> cells; // Position and stream local cell pairs, sorted by position.
-        std::vector<uint32_t> pools;
-
-        // fork: cache pool inputs with the layout, including B1 snapshots.
-        std::vector<int32_t> pool_cells;
-        std::vector<int32_t> pool_idxs;
-        std::vector<llama_pos> pool_end;
-
-        // Where the pool scan stopped, so an append resumes instead of starting over.
-        size_t j_next = 0;
-    };
-
-    std::array<seq, LLAMA_MAX_SEQ> seqs;
-
-    uint32_t n_pool_real = 0;
-    std::vector<uint32_t> rep_count;
-
-    // Persistent compact pool slot allocator keyed by representative cell, tied to rep_count.
-    uint32_t compact_n_slots   = 0;
-    uint32_t compact_tree_base = 0;
-    uint32_t compact_tree_cap  = 0;
-    uint32_t compact_dead_slot = 0;
-    uint32_t compact_next_slot = 0;
-    uint32_t compact_n_live    = 0;
-    std::vector<int32_t>  compact_slot_of_rep;
-    std::vector<uint32_t> compact_free_slots;
-    std::vector<uint8_t>  compact_slot_live;
-};
 
 // Which pools of the layout the current ubatch must re-pool, in the layout's pool order.
 struct llama_memory_hybrid_idx_context::kpool_state {
@@ -862,21 +1185,9 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
     const bool     unified     = n_stream_kv == 1;
     const bool incremental = kpool_incremental();
 
-    if (incremental && lay.rep_count.empty()) {
-        lay.rep_count.resize((size_t) mem_idx->get_size()*n_stream_kv, 0);
-        if (compact_pool) {
-            const uint32_t tree_extra = get_mem_recr()->q4s_tree_enabled() ? GGML_TREE1SEQ_MAX_COLS : 0;
-            GGML_ASSERT(compact_capacity >= tree_extra + 2);
-            lay.compact_dead_slot = compact_capacity - 1;
-            lay.compact_n_slots   = compact_capacity - 1 - tree_extra;
-            lay.compact_tree_base = lay.compact_n_slots;
-            lay.compact_tree_cap  = tree_extra;
-            lay.compact_next_slot = 0;
-            lay.compact_n_live    = 0;
-            lay.compact_slot_of_rep.assign((size_t) mem_idx->get_size()*n_stream_kv, -1);
-            lay.compact_free_slots.clear();
-            lay.compact_slot_live.assign(compact_capacity, 0);
-        }
+    if (incremental) {
+        const uint32_t tree_extra = get_mem_recr()->q4s_tree_enabled() ? GGML_TREE1SEQ_MAX_COLS : 0;
+        lay.ensure_init((size_t) mem_idx->get_size()*n_stream_kv, compact_pool, compact_capacity, tree_extra);
     }
 
     auto truncate = [&](llama_seq_id s, kpool_layout::seq & sq, size_t count, bool suffix_rollback) {
@@ -889,18 +1200,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         }
         if (incremental) {
             for (size_t i = sq.pool_cells.size(); i > count; --i) {
-                const int32_t rep = sq.pool_cells[i - 1];
-                auto & refs = lay.rep_count[rep];
-                GGML_ASSERT(refs > 0);
-                if (--refs == 0 && !lay.compact_slot_of_rep.empty()) {
-                    const int32_t slot = lay.compact_slot_of_rep[rep];
-                    GGML_ASSERT(slot >= 0 && (uint32_t) slot < lay.compact_n_slots && lay.compact_slot_live[slot] != 0);
-                    lay.compact_free_slots.push_back((uint32_t) slot);
-                    lay.compact_slot_live[slot] = 0;
-                    lay.compact_slot_of_rep[rep] = -1;
-                    GGML_ASSERT(lay.compact_n_live > 0);
-                    --lay.compact_n_live;
-                }
+                lay.release_rep(sq.pool_cells[i - 1]);
             }
             sq.pool_cells.resize(count);
             sq.pool_idxs.resize(count*kpool);
@@ -911,6 +1211,15 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
 
     lay.n_pool_real = 0;
 
+    const bool by_order   = get_kpool_by_order();
+    const bool align_zero = is_kpool_windowed();
+
+    std::array<bool, LLAMA_MAX_SEQ> seq_active  = {};
+    std::array<bool, LLAMA_MAX_SEQ> seq_scanned = {};
+    std::array<std::vector<int32_t>, LLAMA_MAX_SEQ> seq_reps_to_retain;
+
+    // Pass 1: apply suffix rollbacks, incremental SWA front evictions, and fallback rebuild diffs across all
+    // sequences first so every vanished pool releases its compact slot before Pass 2 allocates any new slots.
     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
         auto & sq = lay.seqs[s];
 
@@ -929,12 +1238,21 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         const size_t sp_size   = filter_tree ? (sp.size() - (size_t) std::distance(sp_end, sp.end())) : sp.size();
         const bool sp_empty    = sp_size == 0;
 
+        if (sq.cells.empty() && sp_empty) {
+            continue;
+        }
+        seq_active[s] = true;
+
         const uint32_t strm = unified ? 0 : mem_idx->get_stream(s);
-        const bool same_origin = !sq.cells.empty() && !sp_empty &&
-                sq.pos_min == sp.begin()->first && sq.strm == strm;
+        const bool same_strm = sq.strm == strm;
+        bool same_origin = !sq.cells.empty() && !sp_empty &&
+                sq.pos_min == sp.begin()->first && same_strm;
+        const bool swa_nosink_advance = is_kpool_windowed() && mem_idx->get_swa_sink() == 0 &&
+                !sq.cells.empty() && !sp_empty && same_strm && sp.begin()->first > sq.pos_min;
 
         bool suffix_rebuilt = false;
-        if (incremental && same_origin && mem_idx_stale[s] != POS_CLEAN && mem_idx_stale[s] > sq.pos_min) {
+        if (incremental && (same_origin || swa_nosink_advance) &&
+                mem_idx_stale[s] != POS_CLEAN && mem_idx_stale[s] > sq.pos_min) {
             const llama_pos stale = filter_tree ? std::min(mem_idx_stale[s], tv->pos0) : mem_idx_stale[s];
             const size_t prefix = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(stale, 0u)) - sq.cells.begin();
             const size_t keep = std::lower_bound(sq.pools.begin(), sq.pools.end(), stale,
@@ -957,12 +1275,68 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
 
         sq.strm = strm;
 
-        if (mem_idx_stale[s] == POS_CLEAN && !sq.cells.empty() && !sp_empty &&
-                sq.pos_min == sp.begin()->first) {
+        if (mem_idx_stale[s] == POS_CLEAN && !sq.cells.empty() && !sp_empty && same_strm &&
+                (same_origin || swa_nosink_advance)) {
             if (!filter_tree || sq.cells.back().first < tv->pos0) {
                 for (auto it = sp.upper_bound(sq.cells.back()); it != sp_end; ++it) {
                     sq.cells.push_back(*it);
                 }
+            }
+        }
+
+        // Incremental SWA sliding-window eviction: on a windowed ring (align_zero == true), steady-state
+        // evictions drop only the oldest non-sink cells right after [0, n_swa_sink). Run this for BOTH
+        // clean appends AND post-rollback suffix edits (draft reject + catch-up SWA wrap) so wrapped
+        // speculative rounds stay O(1) and never trigger a full rebuild or scramble compact GPU slots.
+        if (is_kpool_windowed() && !filter_tree && same_strm && !sq.cells.empty() && !sp_empty &&
+                (mem_idx_stale[s] == POS_CLEAN || suffix_rebuilt) && sq.cells.size() > sp_size) {
+            const size_t n_drop = sq.cells.size() - sp_size;
+            const llama_pos sink_pos = (llama_pos) mem_idx->get_swa_sink();
+            const size_t sink_end = sink_pos > 0
+                    ? (size_t) (std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(sink_pos, 0u)) - sq.cells.begin())
+                    : 0u;
+            const auto sp_post = sink_pos > 0 ? sp.lower_bound(std::make_pair(sink_pos, 0u)) : sp.begin();
+            const bool sink_ok = (sink_end == 0 && sp_post == sp.begin()) ||
+                    (sink_end > 0 && sp_post != sp.begin() &&
+                     sq.cells[0] == *sp.begin() && sq.cells[sink_end - 1] == *std::prev(sp_post) &&
+                     std::distance(sp.begin(), sp_post) == (ptrdiff_t) sink_end);
+            const bool in_bounds = sink_end + n_drop <= sq.j_next && sink_end + n_drop < sq.cells.size();
+            const bool stale_after_drop = mem_idx_stale[s] == POS_CLEAN ||
+                    (in_bounds && sink_end + n_drop > 0 && sq.cells[sink_end + n_drop - 1].first < mem_idx_stale[s]);
+            if (sink_ok && in_bounds && stale_after_drop &&
+                    sp_post != sp_end && sq.cells[sink_end + n_drop] == *sp_post &&
+                    sq.cells.back() == *std::prev(sp_end)) {
+                sq.cells.erase(sq.cells.begin() + sink_end, sq.cells.begin() + sink_end + n_drop);
+                const size_t p_beg = (size_t) (std::lower_bound(sq.pools.begin(), sq.pools.end(), sink_end,
+                        [&](uint32_t j, size_t cut) { return (size_t) j + kpool <= cut; }) - sq.pools.begin());
+                size_t p_end = p_beg;
+                while (p_end < sq.pools.size() && (size_t) sq.pools[p_end] < sink_end + n_drop) {
+                    ++p_end;
+                }
+                if (p_end > p_beg) {
+                    if (incremental) {
+                        for (size_t k = p_beg; k < p_end; ++k) {
+                            lay.release_rep(sq.pool_cells[k]);
+                        }
+                        sq.pool_cells.erase(sq.pool_cells.begin() + p_beg, sq.pool_cells.begin() + p_end);
+                        sq.pool_end.erase(sq.pool_end.begin() + p_beg, sq.pool_end.begin() + p_end);
+                        sq.pool_idxs.erase(sq.pool_idxs.begin() + p_beg * kpool, sq.pool_idxs.begin() + p_end * kpool);
+                    }
+                    sq.pools.erase(sq.pools.begin() + p_beg, sq.pools.begin() + p_end);
+                    ++kpool_reset_gen;
+                }
+                for (size_t k = p_beg; k < sq.pools.size(); ++k) {
+                    sq.pools[k] -= (uint32_t) n_drop;
+                }
+                if (p_beg == sq.pools.size()) {
+                    // All post-sink pools were erased: restart kpool_scan right after the last surviving pool
+                    // so sq.j_next matches a fresh kpool_scan even when < kpool trailing cells remain.
+                    sq.j_next = sq.pools.empty() ? size_t(0) : (size_t) sq.pools.back() + kpool;
+                } else {
+                    sq.j_next -= n_drop;
+                }
+                sq.pos_min = sq.cells.front().first;
+                same_origin = true;
             }
         }
 
@@ -972,39 +1346,106 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
                 (incremental && !same_origin)) {
             if (!sq.cells.empty() || !sp.empty()) {
                 ++kpool_reset_gen;
+                if (!sq.cells.empty()) {
+                    ++kpool_full_rebuilds;
+                }
             }
             sq.cells.assign(sp.begin(), sp_end);
-            truncate(s, sq, 0, false);
-            sq.j_next  = 0;
-            sq.pos_min = sp_empty ? 0 : sp.begin()->first;
-        }
+            if (incremental && lay.has_compact() && !sq.pool_cells.empty()) {
+                // Preserve existing GPU compact slot mappings for all surviving pool reps during any fallback
+                // rebuild: release only vanished reps now (Pass 1) and retain only new reps in Pass 2 so
+                // surviving pooled keys in GPU pool_storage are never shifted or scrambled.
+                std::vector<int32_t> old_reps = std::move(sq.pool_cells);
+                sq.pools.clear();
+                sq.pool_cells.clear();
+                sq.pool_end.clear();
+                sq.pool_idxs.clear();
+                sq.j_next  = 0;
+                sq.pos_min = sp_empty ? 0 : sp.begin()->first;
 
-        const bool by_order   = get_kpool_by_order();
-        const bool align_zero = is_kpool_windowed();
-        kpool_scan(sq, kpool, by_order, align_zero);
-
-        if (incremental) {
-            for (size_t i = sq.pool_cells.size(); i < sq.pools.size(); ++i) {
-                const uint32_t start = sq.pools[i];
-                const int32_t rep = (int32_t) ((size_t) sq.strm*mem_idx->get_size() + sq.cells[start + kpool - 1].second);
-                sq.pool_cells.push_back(rep);
-                ++lay.rep_count[rep];
-                if (!lay.compact_slot_of_rep.empty() && lay.compact_slot_of_rep[rep] < 0) {
-                    uint32_t slot;
-                    if (!lay.compact_free_slots.empty()) {
-                        slot = lay.compact_free_slots.back();
-                        lay.compact_free_slots.pop_back();
-                    } else {
-                        GGML_ASSERT(lay.compact_next_slot < lay.compact_n_slots);
-                        slot = lay.compact_next_slot++;
+                kpool_scan(sq, kpool, by_order, align_zero);
+                sq.pool_cells.reserve(sq.pools.size());
+                sq.pool_end.reserve(sq.pools.size());
+                sq.pool_idxs.reserve(sq.pools.size() * kpool);
+                for (size_t i = 0; i < sq.pools.size(); ++i) {
+                    const uint32_t start = sq.pools[i];
+                    const int32_t rep = (int32_t) ((size_t) sq.strm * mem_idx->get_size() + sq.cells[start + kpool - 1].second);
+                    sq.pool_cells.push_back(rep);
+                    sq.pool_end.push_back(sq.cells[start + kpool - 1].first);
+                    for (uint32_t k = 0; k < kpool; ++k) {
+                        sq.pool_idxs.push_back((int32_t) sq.cells[start + k].second);
                     }
-                    lay.compact_slot_of_rep[rep] = (int32_t) slot;
-                    lay.compact_slot_live[slot]  = 1;
-                    ++lay.compact_n_live;
                 }
-                sq.pool_end.push_back(sq.cells[start + kpool - 1].first);
-                for (uint32_t k = 0; k < kpool; ++k) {
-                    sq.pool_idxs.push_back((int32_t) sq.cells[start + k].second);
+
+                std::vector<std::pair<int32_t, llama_pos>> new_sorted;
+                new_sorted.reserve(sq.pool_cells.size());
+                for (size_t i = 0; i < sq.pool_cells.size(); ++i) {
+                    new_sorted.emplace_back(sq.pool_cells[i], sq.pool_end[i]);
+                }
+                std::sort(old_reps.begin(), old_reps.end());
+                std::sort(new_sorted.begin(), new_sorted.end(),
+                        [](const auto & a, const auto & b) { return a.first < b.first; });
+                size_t io = 0, in = 0;
+                while (io < old_reps.size() && in < new_sorted.size()) {
+                    if (old_reps[io] == new_sorted[in].first) {
+                        const int32_t rep = old_reps[io];
+                        const int32_t slot = lay.compact_slot_of_rep[rep];
+                        // Break cross-stream CoW sharing if this surviving rep is stale and will be re-pooled
+                        // so compact_pool_inputs never scatters into a slot shared with another stream.
+                        const bool break_cow = mem_idx_stale[s] != POS_CLEAN &&
+                                new_sorted[in].second >= mem_idx_stale[s] &&
+                                slot >= 0 && lay.compact_slot_refs[slot] != lay.rep_count[rep];
+                        if (break_cow) {
+                            lay.release_rep(rep);
+                            seq_reps_to_retain[s].push_back(rep);
+                        }
+                        ++io;
+                        ++in;
+                    } else if (old_reps[io] < new_sorted[in].first) {
+                        lay.release_rep(old_reps[io++]);
+                    } else {
+                        seq_reps_to_retain[s].push_back(new_sorted[in++].first);
+                    }
+                }
+                while (io < old_reps.size()) {
+                    lay.release_rep(old_reps[io++]);
+                }
+                while (in < new_sorted.size()) {
+                    seq_reps_to_retain[s].push_back(new_sorted[in++].first);
+                }
+                seq_scanned[s] = true;
+            } else {
+                truncate(s, sq, 0, false);
+                sq.j_next  = 0;
+                sq.pos_min = sp_empty ? 0 : sp.begin()->first;
+            }
+        }
+    }
+
+    // Pass 2: scan appended pools and retain compact slots for genuinely new reps after all Pass-1 releases.
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        if (!seq_active[s]) {
+            continue;
+        }
+        auto & sq = lay.seqs[s];
+
+        if (seq_scanned[s]) {
+            for (int32_t rep : seq_reps_to_retain[s]) {
+                lay.retain_rep_slot(rep);
+            }
+        } else {
+            kpool_scan(sq, kpool, by_order, align_zero);
+
+            if (incremental) {
+                for (size_t i = sq.pool_cells.size(); i < sq.pools.size(); ++i) {
+                    const uint32_t start = sq.pools[i];
+                    const int32_t rep = (int32_t) ((size_t) sq.strm*mem_idx->get_size() + sq.cells[start + kpool - 1].second);
+                    sq.pool_cells.push_back(rep);
+                    lay.retain_rep_slot(rep);
+                    sq.pool_end.push_back(sq.cells[start + kpool - 1].first);
+                    for (uint32_t k = 0; k < kpool; ++k) {
+                        sq.pool_idxs.push_back((int32_t) sq.cells[start + k].second);
+                    }
                 }
             }
         }
@@ -1012,6 +1453,11 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         lay.n_pool_real += (uint32_t) sq.pools.size();
 
         if (incremental && kpool_validate()) {
+            const auto & cells = mem_idx->get_cells(unified ? 0 : s);
+            const auto & sp    = cells.seq_pos_get(s);
+            const bool filter_tree = tv != nullptr && s == tv->seq;
+            const auto sp_end      = filter_tree ? sp.lower_bound(std::make_pair(tv->pos0, 0u)) : sp.end();
+            const bool sp_empty    = (filter_tree ? (sp.size() - (size_t) std::distance(sp_end, sp.end())) : sp.size()) == 0;
             kpool_layout::seq reference;
             reference.pos_min = sp_empty ? 0 : sp.begin()->first;
             reference.cells.assign(sp.begin(), sp_end);
@@ -1023,21 +1469,34 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         }
     }
 
-    if (incremental && !lay.compact_slot_of_rep.empty() && lay.n_pool_real == 0) {
-        lay.compact_next_slot = 0;
-        lay.compact_free_slots.clear();
-        std::fill(lay.compact_slot_live.begin(), lay.compact_slot_live.end(), 0);
-        lay.compact_n_live = 0;
+    if (incremental) {
+        lay.reset_slot_pool_if_empty();
     }
 
     if (incremental && kpool_validate()) {
         std::vector<uint32_t> reference(lay.rep_count.size(), 0);
+        std::vector<uint32_t> slot_refs(lay.compact_slot_refs.size(), 0);
         for (const auto & sq : lay.seqs) {
             for (uint32_t j : sq.pools) {
-                ++reference[(size_t) sq.strm*mem_idx->get_size() + sq.cells[j + kpool - 1].second];
+                const size_t rep = (size_t) sq.strm*mem_idx->get_size() + sq.cells[j + kpool - 1].second;
+                ++reference[rep];
+                if (lay.has_compact()) {
+                    const int32_t slot = lay.compact_slot_of_rep[rep];
+                    GGML_ASSERT(slot >= 0 && (uint32_t) slot < lay.compact_n_slots);
+                    ++slot_refs[slot];
+                }
             }
         }
         GGML_ASSERT(reference == lay.rep_count && "incremental pool representative counts differ");
+        if (lay.has_compact()) {
+            GGML_ASSERT(slot_refs == lay.compact_slot_refs && "compact slot reference counts differ");
+            uint32_t live_cnt = 0;
+            for (uint32_t s = 0; s < lay.compact_n_slots; ++s) {
+                GGML_ASSERT(lay.compact_slot_live[s] == (slot_refs[s] > 0 ? 1 : 0));
+                live_cnt += lay.compact_slot_live[s];
+            }
+            GGML_ASSERT(live_cnt == lay.compact_n_live);
+        }
     }
 
     return lay;
@@ -1579,6 +2038,8 @@ void llama_memory_hybrid_idx_context::compact_pool_inputs(ggml_tensor * pool_cel
         GGML_ASSERT(rep >= 0 && (size_t) rep < lay.compact_slot_of_rep.size());
         const int32_t slot = lay.compact_slot_of_rep[rep];
         GGML_ASSERT(slot >= 0 && (uint32_t) slot < lay.compact_n_slots);
+        // Never scatter into a slot still shared CoW-style by another stream.
+        GGML_ASSERT(lay.compact_slot_refs[slot] == lay.rep_count[rep]);
         reps[out] = slot;
     }
     for (uint32_t out = n_new_committed; out < st.n_new; ++out) {
@@ -1612,6 +2073,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool_store(ggml_tensor * new_po
     const auto & lay = kpool_lay_cur();
     const uint32_t kpool = mem->get_kpool();
     const uint32_t kv_size = mem->get_mem_idx()->get_size();
+    const uint32_t raw_stride = mem->has_idx_ring() ? mem->get_idx_ring_rows() : kv_size;
     const int64_t n_cells = (int64_t) kv_size*mem->get_mem_idx()->get_n_stream();
     const uint32_t n_new_g = st.n_new_g;
     GGML_ASSERT(st.n_new <= n_new_g);
@@ -1639,7 +2101,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool_store(ggml_tensor * new_po
         const uint32_t n_pool = get_n_kpool();
         auto * cells = ggml_new_tensor_1d(reference_ctx.get(), GGML_TYPE_I32, n_pool);
         auto * idxs = ggml_new_tensor_2d(reference_ctx.get(), GGML_TYPE_I32, kpool, n_pool);
-        auto * mask = ggml_new_tensor_2d(reference_ctx.get(), GGML_TYPE_I32, 2, ubatch->n_tokens);
+        auto * mask = ggml_new_tensor_2d(reference_ctx.get(), GGML_TYPE_I32, mem->is_kpool_windowed() ? 4 : 2, ubatch->n_tokens);
         auto * tail = ggml_new_tensor_2d(reference_ctx.get(), GGML_TYPE_I32, kpool - 1, ubatch->n_tokens);
         auto * ref_idx = ggml_dup_tensor(reference_ctx.get(), new_pool_idxs);
         auto * ref_rep = ggml_dup_tensor(reference_ctx.get(), new_pool_rep);
@@ -1659,6 +2121,15 @@ void llama_memory_hybrid_idx_context::set_input_kpool_store(ggml_tensor * new_po
         }
     }
 
+    int64_t raw_dummy_cell = 0;
+    if (!pad_neg1 && mem->has_idx_ring()) {
+        const llama_seq_id s = ubatch->seq_id[0][0];
+        const auto & sq = lay.seqs[s];
+        auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(ubatch->pos[0], 0u));
+        GGML_ASSERT(it != sq.cells.end() && it->first == ubatch->pos[0]);
+        raw_dummy_cell = (int64_t) sq.strm*raw_stride + (it->second % raw_stride);
+    }
+
     auto * nidx = (int32_t *) new_pool_idxs->data;
     auto * nrep = (int64_t *) new_pool_rep->data;
     auto * npos = (int32_t *) new_pool_pos->data;
@@ -1676,7 +2147,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool_store(ggml_tensor * new_po
             const uint32_t pi = st.new_pools[i_new] - start;
             const uint32_t j = sq.pools[pi];
             for (uint32_t k = 0; k < kpool; ++k) {
-                nidx[(size_t) i_new*kpool + k] = (int32_t) ((int64_t) sq.strm*kv_size + sq.pool_idxs[(size_t) pi*kpool + k]);
+                const uint32_t c_mem = (uint32_t) sq.pool_idxs[(size_t) pi*kpool + k];
+                nidx[(size_t) i_new*kpool + k] = (int32_t) ((int64_t) sq.strm*raw_stride + (mem->has_idx_ring() ? (c_mem % raw_stride) : c_mem));
             }
             nrep[i_new] = sq.pool_cells[pi];
             const uint32_t c = sq.cells[j].second;
@@ -1706,7 +2178,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool_store(ggml_tensor * new_po
             }
             GGML_ASSERT(pad_cell < n_cells);
             for (uint32_t k = 0; k < kpool; ++k) {
-                nidx[(size_t) i_new*kpool + k] = (int32_t) pad_cell;
+                nidx[(size_t) i_new*kpool + k] = mem->has_idx_ring() ? (int32_t) raw_dummy_cell : (int32_t) pad_cell;
             }
             nrep[i_new] = pad_cell++;
         }
@@ -1809,8 +2281,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool_impl(ggml_tensor * pool_ce
 
     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_real));
     GGML_ASSERT(st.sparse_marks ? st.new_pools.size() == st.n_new_pre : st.is_new.size() == lay.n_pool_real);
-    // an I32 pool_mask is a range mask: [lo, hi) of the visible pools per token
-    GGML_ASSERT(pool_mask->ne[0] == (pool_mask->type == GGML_TYPE_I32 ? 2 : (int64_t) n_pool) && pool_mask->ne[1] == (int64_t) n_tokens);
+    // an I32 pool_mask is a range mask: [lo, hi) (ne[0]==2) or [lo0, hi0, lo1, hi1) (ne[0]==4, windowed SWA + sinks)
+    GGML_ASSERT((pool_mask->type == GGML_TYPE_I32 ? (pool_mask->ne[0] == 2 || pool_mask->ne[0] == 4) :
+            pool_mask->ne[0] == (int64_t) n_pool) && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
@@ -1824,10 +2297,14 @@ void llama_memory_hybrid_idx_context::set_input_kpool_impl(ggml_tensor * pool_ce
     }
 
     const uint32_t kv_size = mem->get_mem_idx()->get_size();
+    const uint32_t raw_stride = mem->has_idx_ring() ? mem->get_idx_ring_rows() : kv_size;
     const uint32_t n_stream_kv = mem->get_mem_idx()->get_n_stream();
 
     auto gcell = [&](const llama_memory_hybrid_idx::kpool_layout::seq & sq, uint32_t cell) {
         return (int64_t) sq.strm*kv_size + cell;
+    };
+    auto raw_gcell = [&](const llama_memory_hybrid_idx::kpool_layout::seq & sq, uint32_t cell) {
+        return (int64_t) sq.strm*raw_stride + (mem->has_idx_ring() ? (cell % raw_stride) : cell);
     };
 
     // Sequences present in this ubatch, pools of absent sequences must fall on the scatter sentinel row.
@@ -1840,14 +2317,18 @@ void llama_memory_hybrid_idx_context::set_input_kpool_impl(ggml_tensor * pool_ce
 
     // a cell of this ubatch, written before any read, so the padded pools read a finite K row
     int64_t dummy_cell = 0;
+    int64_t raw_dummy_cell = 0;
     if (st.tree.active) {
-        dummy_cell = gcell(lay.seqs[st.tree.seq], st.tree.col0_cell);
+        const auto & sq_tree = lay.seqs[st.tree.seq];
+        dummy_cell = gcell(sq_tree, st.tree.col0_cell);
+        raw_dummy_cell = raw_gcell(sq_tree, st.tree.col0_cell);
     } else {
         const llama_seq_id s = ubatch->seq_id[0][0];
         const auto & sq = lay.seqs[s];
         auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(ubatch->pos[0], 0u));
         GGML_ASSERT(it != sq.cells.end() && it->first == ubatch->pos[0]);
         dummy_cell = gcell(sq, it->second);
+        raw_dummy_cell = raw_gcell(sq, it->second);
     }
 
     // in order mode a token sees the pools and the tail up to its own rank in the sequence, which its cell pins down
@@ -1908,7 +2389,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool_impl(ggml_tensor * pool_ce
         const uint32_t j = sq.pools[pi];
         GGML_ASSERT(i_new < n_new);
         for (uint32_t k = 0; k < kpool; ++k) {
-            nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
+            nidx[(size_t) i_new*kpool + k] = (int32_t) raw_gcell(sq, sq.cells[j + k].second);
         }
         nrep[i_new] = gcell(sq, sq.cells[j + kpool - 1].second);
         if (npos != nullptr) {
@@ -1973,7 +2454,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool_impl(ggml_tensor * pool_ce
             pcell[ip] = tp.rep;
             for (uint32_t k = 0; k < kpool; ++k) {
                 pidx[(size_t) ip*kpool + k] = (int32_t) tp.members[k];
-                nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq_tree, tp.members[k]);
+                nidx[(size_t) i_new*kpool + k] = (int32_t) raw_gcell(sq_tree, tp.members[k]);
             }
             nrep[i_new] = tp.rep;
             if (npos != nullptr) {
@@ -2012,7 +2493,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool_impl(ggml_tensor * pool_ce
                 }
                 GGML_ASSERT(pad_cell < (int64_t) kv_size*n_stream_kv);
                 for (uint32_t k = 0; k < kpool; ++k) {
-                    nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
+                    nidx[(size_t) i*kpool + k] = mem->has_idx_ring() ? (int32_t) raw_dummy_cell : (int32_t) pad_cell;
                 }
                 nrep[i] = pad_cell++;
             }
@@ -2069,11 +2550,72 @@ void llama_memory_hybrid_idx_context::set_input_kpool_impl(ggml_tensor * pool_ce
                 (uint32_t) (std::upper_bound(first, first + (p1 - p0), p) - first);
 
             if constexpr (std::is_same_v<T, int32_t>) {
-                // fork (Q4ARCH-G4): range mask [lo, hi) cannot encode disjoint sinks + SWA window
-                GGML_ASSERT(n_swa == 0 || swa_type == LLAMA_SWA_TYPE_NONE);
-                // the range mask: the visible pools are [p0, p0 + nv)
-                data[(size_t) 2*i + 0] = (int32_t) p0;
-                data[(size_t) 2*i + 1] = (int32_t) (p0 + nv);
+                const int64_t m_stride = pool_mask->ne[0];
+                uint32_t n_vis = nv;
+                if (n_swa == 0 || swa_type == LLAMA_SWA_TYPE_NONE) {
+                    data[(size_t) m_stride*i + 0] = (int32_t) p0;
+                    data[(size_t) m_stride*i + 1] = (int32_t) (p0 + nv);
+                    if (m_stride == 4) {
+                        data[(size_t) m_stride*i + 2] = (int32_t) (p0 + nv);
+                        data[(size_t) m_stride*i + 3] = (int32_t) (p0 + nv);
+                    }
+                } else {
+                    // Windowed ring exact visibility in O(log N): sinks [0, n_sink_vis) + active SWA window
+                    // [first_live, nv), excluding lazy-evicted expired pools between them bit-for-bit with F16.
+                    const auto & sq = lay.seqs[s];
+                    uint32_t n_sink_vis = 0;
+                    if (n_swa_sink > 0 && nv > 0) {
+                        uint32_t lo = 0, hi = nv;
+                        while (lo < hi) {
+                            const uint32_t mid = lo + (hi - lo) / 2;
+                            if (sq.cells[sq.pools[mid]].first < n_swa_sink) {
+                                lo = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        n_sink_vis = lo;
+                    }
+                    uint32_t first_live = n_sink_vis;
+                    {
+                        uint32_t lo = n_sink_vis, hi = nv;
+                        while (lo < hi) {
+                            const uint32_t mid = lo + (hi - lo) / 2;
+                            if (llama_hparams::is_masked_swa(n_swa, swa_type, first[mid], p)) {
+                                lo = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        first_live = lo;
+                    }
+                    if (m_stride == 4) {
+                        if (first_live == n_sink_vis) {
+                            // Contiguous (no expired gap): collapse into range 0, leave range 1 empty.
+                            data[(size_t) 4*i + 0] = (int32_t) p0;
+                            data[(size_t) 4*i + 1] = (int32_t) (p0 + nv);
+                            data[(size_t) 4*i + 2] = (int32_t) (p0 + nv);
+                            data[(size_t) 4*i + 3] = (int32_t) (p0 + nv);
+                        } else {
+                            data[(size_t) 4*i + 0] = (int32_t) p0;
+                            data[(size_t) 4*i + 1] = (int32_t) (p0 + n_sink_vis);
+                            data[(size_t) 4*i + 2] = (int32_t) (p0 + first_live);
+                            data[(size_t) 4*i + 3] = (int32_t) (p0 + nv);
+                        }
+                    } else {
+                        GGML_ASSERT(n_sink_vis == 0 && "I32[2] range mask cannot represent SWA sinks with expired gap");
+                        data[(size_t) 2*i + 0] = (int32_t) (p0 + first_live);
+                        data[(size_t) 2*i + 1] = (int32_t) (p0 + nv);
+                    }
+                    n_vis = n_sink_vis + (nv - first_live);
+                }
+                if (gm != nullptr) {
+                    const uint32_t nvc = std::min(n_vis, n_top);
+                    float * grow = gm + (size_t) i*n_sel;
+                    std::fill(grow,                      grow + (size_t) nvc*kpool,   0.0f);
+                    std::fill(grow + (size_t) nvc*kpool, grow + (size_t) n_top*kpool, -INFINITY);
+                }
+                continue;
             } else {
                 const T keep = llama_cast<T>(0.0f);
                 const T drop = llama_cast<T>(-INFINITY);
@@ -2214,11 +2756,15 @@ void llama_memory_hybrid_idx_context::set_input_kpool_dev(
     }
 
     const uint32_t kv_size     = mem->get_mem_idx()->get_size();
+    const uint32_t raw_stride  = mem->has_idx_ring() ? mem->get_idx_ring_rows() : kv_size;
     const uint32_t n_stream_kv = mem->get_mem_idx()->get_n_stream();
     const int32_t  sentinel    = (int32_t) n_kv;
 
     auto gcell = [&](const llama_memory_hybrid_idx::kpool_layout::seq & sq, uint32_t cell) {
         return (int64_t) sq.strm * kv_size + cell;
+    };
+    auto raw_gcell = [&](const llama_memory_hybrid_idx::kpool_layout::seq & sq, uint32_t cell) {
+        return (int64_t) sq.strm * raw_stride + (mem->has_idx_ring() ? (cell % raw_stride) : cell);
     };
 
     std::array<uint8_t, LLAMA_MAX_SEQ> seq_in_ub = {};
@@ -2229,12 +2775,14 @@ void llama_memory_hybrid_idx_context::set_input_kpool_dev(
     }
 
     int64_t dummy_cell = 0;
+    int64_t raw_dummy_cell = 0;
     {
         const llama_seq_id s = ubatch->seq_id[0][0];
         const auto & sq = lay.seqs[s];
         auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(ubatch->pos[0], 0u));
         GGML_ASSERT(it != sq.cells.end() && it->first == ubatch->pos[0]);
         dummy_cell = gcell(sq, it->second);
+        raw_dummy_cell = raw_gcell(sq, it->second);
     }
 
     std::vector<int64_t> rank;
@@ -2262,7 +2810,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool_dev(
         const uint32_t j = sq.pools[pi];
         GGML_ASSERT(i_new < n_new);
         for (uint32_t k = 0; k < kpool; ++k) {
-            nidx[(size_t) i_new * kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
+            nidx[(size_t) i_new * kpool + k] = (int32_t) raw_gcell(sq, sq.cells[j + k].second);
         }
         nrep[i_new] = gcell(sq, sq.cells[j + kpool - 1].second);
         if (npos != nullptr) {
@@ -2306,7 +2854,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool_dev(
                 }
                 GGML_ASSERT(pad_cell < (int64_t) kv_size * n_stream_kv);
                 for (uint32_t k = 0; k < kpool; ++k) {
-                    nidx[(size_t) i * kpool + k] = (int32_t) pad_cell;
+                    nidx[(size_t) i * kpool + k] = mem->has_idx_ring() ? (int32_t) raw_dummy_cell : (int32_t) pad_cell;
                 }
                 nrep[i] = pad_cell++;
             }
@@ -2353,7 +2901,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool_dev(
 
         const uint32_t n_tail = by_order ?
             (uint32_t) ((rank[i] + 1) % kpool) :
-            (uint32_t) ((p - sq.pos_min + 1) % (llama_pos) kpool);
+            (uint32_t) ((p - (mem->is_kpool_windowed() ? (llama_pos) 0 : sq.pos_min) + 1) % (llama_pos) kpool);
 
         for (uint32_t k = 0; k < kpool - 1; ++k) {
             int32_t cell = sentinel;
@@ -2593,4 +3141,836 @@ void llama_memory_hybrid_idx_context::set_input_kpool_dev(
                     bad, got_idxs[bad], want_idxs[bad], n_pool, n_pool_real);
         }
     }
+}
+
+namespace {
+
+static constexpr uint32_t LLAMA_QSA_COMPACT_MAGIC     = 0x43505351u; // "QSPC"
+static constexpr uint32_t LLAMA_QSA_COMPACT_END_MAGIC = 0x45505351u; // "QSPE"
+static constexpr uint32_t LLAMA_QSA_COMPACT_VERSION   = 1u;
+
+template <typename Fn>
+void qsa_coalesce_slot_runs(const std::vector<uint32_t> & slots, size_t row_bytes, Fn && fn) {
+    size_t i = 0;
+    while (i < slots.size()) {
+        size_t j = i + 1;
+        while (j < slots.size() && slots[j] == slots[j - 1] + 1) {
+            ++j;
+        }
+        fn((size_t) slots[i] * row_bytes, (j - i) * row_bytes);
+        i = j;
+    }
+}
+
+} // namespace
+
+bool llama_memory_hybrid_idx::idx_ring_can_rm_seq(llama_seq_id s, llama_pos p0, llama_pos p1) const {
+    if (!has_idx_ring() || !mem_idx || s < 0 || s >= (llama_seq_id) mem_idx->get_n_seq_max()) {
+        return true;
+    }
+    const bool unified = mem_idx->get_n_stream() == 1;
+    if (!unified && s >= (llama_seq_id) mem_idx->get_n_stream()) {
+        return true;
+    }
+    p0 = std::max<llama_pos>(p0, 0);
+    if (p1 < 0) {
+        p1 = std::numeric_limits<llama_pos>::max();
+    }
+    if (p0 >= p1) {
+        return true;
+    }
+
+    const uint32_t strm = unified ? 0u : mem_idx->get_stream(s);
+    const auto & cells = mem_idx->get_cells(strm);
+    const auto & sp = cells.seq_pos_get(s);
+    if (sp.empty()) {
+        return true;
+    }
+
+    auto it0 = sp.lower_bound(std::make_pair(p0, 0u));
+    if (it0 == sp.end() || it0->first >= p1) {
+        return true;
+    }
+    auto it1 = p1 == std::numeric_limits<llama_pos>::max() ? sp.end() : sp.lower_bound(std::make_pair(p1, 0u));
+    if (it0 == sp.begin() && it1 == sp.end()) {
+        return true;
+    }
+
+    const uint32_t max_used_p1 = cells.used_max_p1();
+    if (it1 != sp.end()) {
+        // Interior holes or prefix trims free low cells before surviving high cells; permit only before
+        // half-ring occupancy so subsequent batches cannot wrap and collide with live/regrouped ring slots.
+        if (max_used_p1 > idx_ring_rows / 2u || sp.size() > idx_ring_rows / 2u) {
+            return false;
+        }
+    } else if (max_used_p1 > idx_ring_rows / 2u) {
+        // Once past half-ring, suffix cuts require a contiguous [0 .. n_surv - 1] prefix below all removed cells
+        // so find_slot resumes monotonically at n_surv without reusing low indices that alias live high cells.
+        if (cells.get_used() != sp.size() || max_used_p1 != sp.size()) {
+            return false;
+        }
+        size_t   n_rem       = 0;
+        uint32_t min_rm_cell = std::numeric_limits<uint32_t>::max();
+        for (auto it = it0; it != sp.end(); ++it) {
+            ++n_rem;
+            if (it->second < min_rm_cell) {
+                min_rm_cell = it->second;
+            }
+        }
+        const size_t n_surv = sp.size() - n_rem;
+        if (min_rm_cell < n_surv) {
+            return false;
+        }
+    }
+
+    // Only surviving cells outside intact clean pools ending < min(p0, mem_idx_stale[s]) can require raw keys.
+    auto check_from = sp.begin();
+    const uint32_t kpool = get_kpool();
+    if (kpool > 0 && kpool_lay != nullptr) {
+        const auto & sq = kpool_lay->seqs[s];
+        const llama_pos stale = std::min(p0, mem_idx_stale[s]);
+        if (!sq.cells.empty() && sq.strm == strm && sq.pos_min == sp.begin()->first && stale > sq.pos_min) {
+            const size_t keep = std::lower_bound(sq.pools.begin(), sq.pools.end(), stale,
+                    [&](uint32_t j, llama_pos p) { return sq.cells[j + kpool - 1].first < p; }) - sq.pools.begin();
+            if (keep > 0) {
+                const size_t covered_end = (size_t) sq.pools[keep - 1] + kpool;
+                if (covered_end <= sq.cells.size() && sq.cells[covered_end - 1].first < stale) {
+                    check_from = sp.upper_bound(sq.cells[covered_end - 1]);
+                }
+            }
+        }
+    }
+
+    size_t n_unpooled_surv = 0;
+    for (auto it = check_from; it != sp.end(); ++it) {
+        if (it->first >= p0 && it->first < p1) {
+            if (it1 == sp.end()) {
+                break;
+            }
+            continue;
+        }
+        if (!mem_idx->has_idx_ring_cell(strm, it->second)) {
+            return false;
+        }
+        ++n_unpooled_surv;
+    }
+    // Keep enough ring headroom so a full max-window append cannot overwrite surviving unpooled cells.
+    if (n_unpooled_surv > idx_ring_rows / 2u) {
+        return false;
+    }
+    return true;
+}
+
+bool llama_memory_hybrid_idx::idx_ring_can_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    if (!has_idx_ring() || !mem_idx) {
+        return true;
+    }
+    if (seq_id < 0) {
+        if (p0 <= 0 && p1 < 0) {
+            return true;
+        }
+        for (llama_seq_id s = 0; s < (llama_seq_id) mem_idx->get_n_seq_max(); ++s) {
+            if (!idx_ring_can_rm_seq(s, p0, p1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return idx_ring_can_rm_seq(seq_id, p0, p1);
+}
+
+void llama_memory_hybrid_idx::idx_ring_drop_seq_layout(llama_seq_id seq_id) {
+    if (!kpool_lay || seq_id < 0 || seq_id >= LLAMA_MAX_SEQ) {
+        return;
+    }
+    auto & lay = *kpool_lay;
+    auto & sq = lay.seqs[seq_id];
+    for (int32_t rep : sq.pool_cells) {
+        lay.release_rep(rep);
+    }
+    GGML_ASSERT(lay.n_pool_real >= (uint32_t) sq.pools.size());
+    lay.n_pool_real -= (uint32_t) sq.pools.size();
+    sq = kpool_layout::seq();
+    lay.reset_slot_pool_if_empty();
+}
+
+bool llama_memory_hybrid_idx::idx_ring_copy_seq_layout(
+        llama_seq_id src, llama_seq_id dst, uint32_t strm_src, uint32_t strm_dst) {
+    if (!kpool_lay || !mem_idx || !compact_pool || get_kpool() == 0 || src == dst || strm_src == strm_dst) {
+        return false;
+    }
+    if (src < 0 || src >= LLAMA_MAX_SEQ || dst < 0 || dst >= LLAMA_MAX_SEQ) {
+        return false;
+    }
+    auto & lay = *kpool_lay;
+    const auto & sq_src = lay.seqs[src];
+    if (sq_src.cells.empty() || sq_src.strm != strm_src || mem_idx_stale[src] != POS_CLEAN) {
+        return false;
+    }
+
+    idx_ring_drop_seq_layout(dst);
+
+    const uint32_t kv_size = mem_idx->get_size();
+    const uint32_t tree_extra = get_mem_recr()->q4s_tree_enabled() ? GGML_TREE1SEQ_MAX_COLS : 0;
+    lay.ensure_init((size_t) kv_size * mem_idx->get_n_stream(), compact_pool, compact_capacity, tree_extra);
+
+    auto & sq_dst = lay.seqs[dst];
+    sq_dst.pos_min   = sq_src.pos_min;
+    sq_dst.strm      = strm_dst;
+    sq_dst.cells     = sq_src.cells;
+    sq_dst.pools     = sq_src.pools;
+    sq_dst.pool_idxs = sq_src.pool_idxs;
+    sq_dst.pool_end  = sq_src.pool_end;
+    sq_dst.j_next    = sq_src.j_next;
+    sq_dst.pool_cells.reserve(sq_src.pool_cells.size());
+
+    for (size_t i = 0; i < sq_src.pool_cells.size(); ++i) {
+        const int32_t rep_src = sq_src.pool_cells[i];
+        GGML_ASSERT(rep_src >= 0 && (size_t) rep_src < lay.rep_count.size());
+        const uint32_t local_rep = (uint32_t) ((size_t) rep_src - (size_t) strm_src * kv_size);
+        const int32_t rep_dst = (int32_t) ((size_t) strm_dst * kv_size + local_rep);
+        GGML_ASSERT(rep_dst >= 0 && (size_t) rep_dst < lay.rep_count.size());
+        sq_dst.pool_cells.push_back(rep_dst);
+        ++lay.rep_count[rep_dst];
+        if (lay.has_compact()) {
+            const int32_t slot = lay.compact_slot_of_rep[rep_src];
+            GGML_ASSERT(slot >= 0 && (uint32_t) slot < lay.compact_n_slots && lay.compact_slot_live[slot] != 0);
+            GGML_ASSERT(lay.compact_slot_of_rep[rep_dst] < 0);
+            lay.compact_slot_of_rep[rep_dst] = slot;
+            ++lay.compact_slot_refs[slot];
+        }
+    }
+    lay.n_pool_real += (uint32_t) sq_dst.pools.size();
+    mem_idx_stale[dst] = POS_CLEAN;
+    ++kpool_reset_gen;
+    return true;
+}
+
+void llama_memory_hybrid_idx::state_write_qsa_compact(
+        llama_io_write_i & io, llama_seq_id seq_id, const std::vector<std::vector<uint32_t>> & saved_cells) const {
+    GGML_ASSERT(mem_idx && compact_pool && has_idx_ring() && get_kpool_by_order());
+
+    const uint32_t n_stream_kv = mem_idx->get_n_stream();
+    const bool     unified     = n_stream_kv == 1;
+    const uint32_t kpool       = get_kpool();
+    const uint32_t idx_dim     = (uint32_t) hparams_idx.indexer_head_size;
+    const uint32_t pool_type   = (uint32_t) (pool_q8 ? (pool_q8_rot ? ((uint32_t) GGML_TYPE_Q8_0 | 0x10000u) : (uint32_t) GGML_TYPE_Q8_0) : (uint32_t) GGML_TYPE_F16);
+    const auto &   layer_ids   = mem_idx->get_layer_ids();
+    const uint32_t n_layers    = (uint32_t) layer_ids.size();
+
+    GGML_ASSERT(saved_cells.size() == n_stream_kv);
+    GGML_ASSERT(n_layers > 0 && kpool > 0 && get_kpool_by_order());
+
+    struct saved_pool_export {
+        uint32_t src_slot = 0;
+        std::vector<uint32_t> member_ords;
+    };
+    struct saved_seq_export {
+        llama_seq_id seq       = -1;
+        uint32_t     strm      = 0;
+        uint8_t      is_clean  = 1;
+        int64_t      stale_pos = 0;
+        std::vector<saved_pool_export> pools;
+    };
+
+    auto find_ord = [&](uint32_t strm, uint32_t cell) -> int64_t {
+        const auto & v = saved_cells[strm];
+        auto it = std::lower_bound(v.begin(), v.end(), cell);
+        return (it != v.end() && *it == cell) ? (int64_t) (it - v.begin()) : -1;
+    };
+
+    std::vector<saved_seq_export> seq_exports;
+    std::vector<uint32_t> unique_src_slots;
+
+    const llama_seq_id s_beg = seq_id >= 0 ? seq_id : 0;
+    const llama_seq_id s_end = seq_id >= 0 ? seq_id : (llama_seq_id) LLAMA_MAX_SEQ - 1;
+    for (llama_seq_id s = s_beg; s <= s_end; ++s) {
+        if (!unified && s >= (llama_seq_id) n_stream_kv) {
+            continue;
+        }
+        const uint32_t strm = unified ? 0u : mem_idx->get_stream(s);
+        const auto & cells = mem_idx->get_cells(strm);
+        const auto & sp = cells.seq_pos_get(s);
+        if (sp.empty() || saved_cells[strm].empty()) {
+            continue;
+        }
+
+        saved_seq_export exp;
+        exp.seq  = s;
+        exp.strm = strm;
+        if (!kpool_lay || kpool_lay->seqs[s].cells.empty() || kpool_lay->seqs[s].strm != strm) {
+            // Sequence has live cells whose k-pool layout is stale/unbuilt (e.g., right after seq_add/non-CoW seq_cp).
+            exp.is_clean  = 0;
+            exp.stale_pos = 0;
+            seq_exports.push_back(std::move(exp));
+            continue;
+        }
+
+        const auto & sq = kpool_lay->seqs[s];
+        const llama_pos stale = mem_idx_stale[s];
+        exp.is_clean  = stale == POS_CLEAN ? 1u : 0u;
+        exp.stale_pos = stale == POS_CLEAN ? 0 : (int64_t) stale;
+
+        for (size_t pi = 0; pi < sq.pools.size(); ++pi) {
+            if (stale != POS_CLEAN && sq.pool_end[pi] >= stale) {
+                exp.is_clean  = 0;
+                exp.stale_pos = (int64_t) stale;
+                break;
+            }
+            const uint32_t j = sq.pools[pi];
+            saved_pool_export pe;
+            pe.member_ords.resize(kpool);
+            bool members_ok = true;
+            for (uint32_t k = 0; k < kpool; ++k) {
+                const uint32_t c = sq.cells[j + k].second;
+                const int64_t ord = find_ord(strm, c);
+                if (ord < 0 || !cells.seq_has(c, s)) {
+                    members_ok = false;
+                    break;
+                }
+                pe.member_ords[k] = (uint32_t) ord;
+            }
+            if (!members_ok) {
+                exp.is_clean  = 0;
+                exp.stale_pos = (int64_t) sq.cells[j].first;
+                break;
+            }
+            const int32_t rep = sq.pool_cells[pi];
+            GGML_ASSERT(rep >= 0 && (size_t) rep < kpool_lay->compact_slot_of_rep.size());
+            const int32_t slot = kpool_lay->compact_slot_of_rep[rep];
+            if (slot < 0) {
+                exp.is_clean  = 0;
+                exp.stale_pos = (int64_t) sq.cells[j].first;
+                break;
+            }
+            pe.src_slot = (uint32_t) slot;
+            unique_src_slots.push_back(pe.src_slot);
+            exp.pools.push_back(std::move(pe));
+        }
+        if (exp.is_clean && (exp.pools.size() != sp.size() / kpool || sq.cells.size() != sp.size())) {
+            exp.is_clean  = 0;
+            exp.stale_pos = exp.pools.size() * kpool < sp.size()
+                    ? (int64_t) std::next(sp.begin(), exp.pools.size() * kpool)->first
+                    : 0;
+        }
+        seq_exports.push_back(std::move(exp));
+    }
+
+    std::sort(unique_src_slots.begin(), unique_src_slots.end());
+    unique_src_slots.erase(std::unique(unique_src_slots.begin(), unique_src_slots.end()), unique_src_slots.end());
+
+    // Live raw ring rows (sorted ascending by physical raw row for coalesced tensor reads)
+    struct live_raw_entry {
+        uint32_t phys_row;
+        uint32_t ord;
+    };
+    std::vector<std::vector<live_raw_entry>> live_raw(n_stream_kv);
+    for (uint32_t s = 0; s < n_stream_kv; ++s) {
+        const auto & sc = saved_cells[s];
+        for (uint32_t ord = 0; ord < (uint32_t) sc.size(); ++ord) {
+            const uint32_t c = sc[ord];
+            if (mem_idx->has_idx_ring_cell(s, c)) {
+                const uint32_t phys_row = s * idx_ring_rows + (c % idx_ring_rows);
+                live_raw[s].push_back({ phys_row, ord });
+            }
+        }
+        std::sort(live_raw[s].begin(), live_raw[s].end(),
+                [](const live_raw_entry & a, const live_raw_entry & b) { return a.phys_row < b.phys_row; });
+    }
+
+    const uint32_t n_unique_slots = (uint32_t) unique_src_slots.size();
+    const uint32_t n_seqs_saved   = (uint32_t) seq_exports.size();
+
+    io.write(&LLAMA_QSA_COMPACT_MAGIC,   sizeof(uint32_t));
+    io.write(&LLAMA_QSA_COMPACT_VERSION, sizeof(uint32_t));
+    io.write(&pool_type,                 sizeof(uint32_t));
+    io.write(&idx_dim,                   sizeof(uint32_t));
+    io.write(&kpool,                     sizeof(uint32_t));
+    io.write(&n_layers,                  sizeof(uint32_t));
+    io.write(&idx_ring_rows,             sizeof(uint32_t));
+    io.write(&n_unique_slots,            sizeof(uint32_t));
+    io.write(&n_seqs_saved,              sizeof(uint32_t));
+
+    // Write ALL metadata (sequence pool maps + live raw ring maps) BEFORE tensor data so reads can
+    // validate every structural and unpooled-coverage invariant prior to mutating slots or tensors.
+    for (const auto & exp : seq_exports) {
+        const uint32_t n_pools = (uint32_t) exp.pools.size();
+        io.write(&exp.seq,       sizeof(llama_seq_id));
+        io.write(&exp.strm,      sizeof(uint32_t));
+        io.write(&exp.is_clean,  sizeof(uint8_t));
+        io.write(&exp.stale_pos, sizeof(int64_t));
+        io.write(&n_pools,       sizeof(uint32_t));
+        for (const auto & pe : exp.pools) {
+            auto it = std::lower_bound(unique_src_slots.begin(), unique_src_slots.end(), pe.src_slot);
+            GGML_ASSERT(it != unique_src_slots.end() && *it == pe.src_slot);
+            const uint32_t u_idx = (uint32_t) (it - unique_src_slots.begin());
+            io.write(&u_idx, sizeof(uint32_t));
+            io.write(pe.member_ords.data(), kpool * sizeof(uint32_t));
+        }
+    }
+
+    io.write(&n_stream_kv, sizeof(uint32_t));
+    for (uint32_t s = 0; s < n_stream_kv; ++s) {
+        const uint32_t n_raw = (uint32_t) live_raw[s].size();
+        io.write(&s,     sizeof(uint32_t));
+        io.write(&n_raw, sizeof(uint32_t));
+        for (const auto & e : live_raw[s]) {
+            io.write(&e.ord, sizeof(uint32_t));
+        }
+    }
+
+    if (n_unique_slots > 0) {
+        for (uint32_t il : layer_ids) {
+            ggml_tensor * t = pool_storage.at(il);
+            GGML_ASSERT(t != nullptr && t->buffer != nullptr && ggml_backend_buffer_get_base(t->buffer) != nullptr);
+            const size_t row_b = t->nb[1];
+            GGML_ASSERT(row_b == ggml_row_size(t->type, t->ne[0]));
+            qsa_coalesce_slot_runs(unique_src_slots, row_b, [&](size_t off, size_t bytes) {
+                io.write_tensor(t, off, bytes);
+            });
+        }
+    }
+
+    for (uint32_t il : layer_ids) {
+        ggml_tensor * k_tensor = mem_idx->get_k_storage(il);
+        GGML_ASSERT(k_tensor != nullptr && k_tensor->buffer != nullptr && ggml_backend_buffer_get_base(k_tensor->buffer) != nullptr);
+        const size_t raw_row_b = k_tensor->nb[1];
+        GGML_ASSERT(raw_row_b == ggml_row_size(k_tensor->type, k_tensor->ne[0]));
+        for (uint32_t s = 0; s < n_stream_kv; ++s) {
+            std::vector<uint32_t> phys_rows;
+            phys_rows.reserve(live_raw[s].size());
+            for (const auto & e : live_raw[s]) {
+                phys_rows.push_back(e.phys_row);
+            }
+            qsa_coalesce_slot_runs(phys_rows, raw_row_b, [&](size_t off, size_t bytes) {
+                io.write_tensor(k_tensor, off, bytes);
+            });
+        }
+    }
+
+    io.write(&LLAMA_QSA_COMPACT_END_MAGIC, sizeof(uint32_t));
+}
+
+void llama_memory_hybrid_idx::state_read_qsa_compact(
+        llama_io_read_i & io, llama_seq_id seq_id, const llama_kv_cache::slot_info_vec_t & sinfos_attn) {
+    GGML_ASSERT(mem_idx && compact_pool && has_idx_ring() && get_kpool_by_order());
+
+    uint32_t magic = 0, version = 0, pool_type = 0, idx_dim = 0, kpool = 0, n_layers = 0;
+    uint32_t raw_stride_saved = 0, n_unique_slots = 0, n_seqs_saved = 0;
+    io.read(&magic,            sizeof(uint32_t));
+    io.read(&version,          sizeof(uint32_t));
+    io.read(&pool_type,        sizeof(uint32_t));
+    io.read(&idx_dim,          sizeof(uint32_t));
+    io.read(&kpool,            sizeof(uint32_t));
+    io.read(&n_layers,         sizeof(uint32_t));
+    io.read(&raw_stride_saved, sizeof(uint32_t));
+    io.read(&n_unique_slots,   sizeof(uint32_t));
+    io.read(&n_seqs_saved,     sizeof(uint32_t));
+
+    const uint32_t expect_pool_type = (uint32_t) (pool_q8 ? (pool_q8_rot ? ((uint32_t) GGML_TYPE_Q8_0 | 0x10000u) : (uint32_t) GGML_TYPE_Q8_0) : (uint32_t) GGML_TYPE_F16);
+    const auto &   layer_ids        = mem_idx->get_layer_ids();
+    if (magic != LLAMA_QSA_COMPACT_MAGIC || version != LLAMA_QSA_COMPACT_VERSION) {
+        throw std::runtime_error("QSA compact state: invalid section magic or version");
+    }
+    if (pool_type != expect_pool_type || idx_dim != (uint32_t) hparams_idx.indexer_head_size ||
+            kpool != get_kpool() || n_layers != (uint32_t) layer_ids.size() || raw_stride_saved == 0) {
+        throw std::runtime_error("QSA compact state: incompatible indexer configuration");
+    }
+
+    const uint32_t n_stream_kv = mem_idx->get_n_stream();
+    const bool     unified     = n_stream_kv == 1;
+    const uint32_t kv_size     = mem_idx->get_size();
+    const uint32_t n_seq_max   = mem_idx->get_n_seq_max();
+
+    if (sinfos_attn.size() != n_stream_kv) {
+        throw std::runtime_error("QSA compact state: stream count mismatch with restored layout");
+    }
+    if (n_unique_slots > compact_capacity) {
+        throw std::runtime_error("QSA compact state: slot count exceeds compact pool capacity");
+    }
+    if (n_seqs_saved > LLAMA_MAX_SEQ || (seq_id >= 0 && n_seqs_saved > 1)) {
+        throw std::runtime_error("QSA compact state: invalid sequence record count");
+    }
+
+    int32_t single_dst_strm = -1;
+    if (seq_id >= 0) {
+        for (uint32_t s = 0; s < n_stream_kv; ++s) {
+            if (!sinfos_attn[s].empty()) {
+                if (single_dst_strm >= 0 || sinfos_attn[s].n_stream() != 1) {
+                    throw std::runtime_error("QSA compact state: unexpected multi-stream layout for single sequence");
+                }
+                single_dst_strm = (int32_t) s;
+            }
+        }
+    }
+
+    struct prepped_seq_rec {
+        llama_seq_id target_seq  = -1;
+        uint32_t     target_strm = 0;
+        uint8_t      is_clean    = 1;
+        int64_t      stale_pos   = 0;
+        std::vector<std::pair<llama_pos, uint32_t>> cells;
+        std::vector<uint32_t>  pool_j0;
+        std::vector<uint32_t>  pool_u_idx;
+        std::vector<int32_t>   pool_reps;
+        std::vector<int32_t>   pool_idxs;
+        std::vector<llama_pos> pool_end;
+    };
+
+    std::vector<prepped_seq_rec> seq_recs(n_seqs_saved);
+    std::vector<uint8_t> u_used(n_unique_slots, 0);
+    std::array<uint8_t, LLAMA_MAX_SEQ> seen_seq = {};
+    for (uint32_t i = 0; i < n_seqs_saved; ++i) {
+        llama_seq_id saved_seq = -1;
+        uint32_t     saved_strm = 0, n_pools = 0;
+        uint8_t      is_clean = 1;
+        int64_t      stale_pos = 0;
+        io.read(&saved_seq,  sizeof(llama_seq_id));
+        io.read(&saved_strm, sizeof(uint32_t));
+        io.read(&is_clean,   sizeof(uint8_t));
+        io.read(&stale_pos,  sizeof(int64_t));
+        io.read(&n_pools,    sizeof(uint32_t));
+
+        if (is_clean > 1) {
+            throw std::runtime_error("QSA compact state: invalid is_clean flag");
+        }
+        if (is_clean ? stale_pos != 0 : (stale_pos < 0 || stale_pos >= (int64_t) POS_CLEAN)) {
+            throw std::runtime_error("QSA compact state: invalid stale_pos value");
+        }
+
+        auto & sr = seq_recs[i];
+        if (seq_id >= 0) {
+            if (single_dst_strm < 0) {
+                throw std::runtime_error("QSA compact state: pool records present for empty restored layout");
+            }
+            sr.target_seq  = seq_id;
+            sr.target_strm = (uint32_t) single_dst_strm;
+        } else {
+            if (saved_seq < 0 || (uint32_t) saved_seq >= n_seq_max || saved_strm >= n_stream_kv) {
+                throw std::runtime_error("QSA compact state: invalid sequence or stream id");
+            }
+            if (!unified && saved_strm != mem_idx->get_stream(saved_seq)) {
+                throw std::runtime_error("QSA compact state: stream mismatch for non-unified sequence");
+            }
+            sr.target_seq  = saved_seq;
+            sr.target_strm = saved_strm;
+        }
+        if (seen_seq[sr.target_seq]) {
+            throw std::runtime_error("QSA compact state: duplicate sequence record");
+        }
+        seen_seq[sr.target_seq] = 1;
+
+        if (sinfos_attn[sr.target_strm].empty()) {
+            if (n_pools > 0) {
+                throw std::runtime_error("QSA compact state: pools saved for empty destination stream");
+            }
+        } else {
+            const auto & dst_cells = sinfos_attn[sr.target_strm].idxs[0];
+            if ((uint64_t) n_pools * kpool > dst_cells.size()) {
+                throw std::runtime_error("QSA compact state: pool count exceeds restored cells");
+            }
+        }
+
+        sr.is_clean  = is_clean;
+        sr.stale_pos = stale_pos;
+        const auto & cells = mem_idx->get_cells(sr.target_strm);
+        const auto & sp = cells.seq_pos_get(sr.target_seq);
+        sr.cells.assign(sp.begin(), sp.end());
+        if ((uint64_t) n_pools * kpool > sr.cells.size()) {
+            throw std::runtime_error("QSA compact state: pool count exceeds restored sequence cells");
+        }
+        if (is_clean && n_pools != sr.cells.size() / kpool) {
+            throw std::runtime_error("QSA compact state: clean record pool count omits sequence pools");
+        }
+        sr.pool_j0.resize(n_pools);
+        sr.pool_u_idx.resize(n_pools);
+        sr.pool_reps.resize(n_pools);
+        sr.pool_idxs.resize((size_t) n_pools * kpool);
+        sr.pool_end.resize(n_pools);
+
+        const size_t n_dst_cells = sinfos_attn[sr.target_strm].empty() ? 0 : sinfos_attn[sr.target_strm].idxs[0].size();
+        for (uint32_t p = 0; p < n_pools; ++p) {
+            uint32_t u_idx = 0;
+            io.read(&u_idx, sizeof(uint32_t));
+            if (u_idx >= n_unique_slots) {
+                throw std::runtime_error("QSA compact state: unique slot index out of bounds");
+            }
+            std::vector<uint32_t> member_ords(kpool);
+            io.read(member_ords.data(), kpool * sizeof(uint32_t));
+            for (uint32_t k = 0; k < kpool; ++k) {
+                if (member_ords[k] >= n_dst_cells) {
+                    throw std::runtime_error("QSA compact state: member ordinal out of bounds");
+                }
+            }
+            const auto & dst_cells = sinfos_attn[sr.target_strm].idxs[0];
+            const uint32_t c0 = dst_cells[member_ords[0]];
+            const int64_t  j0 = kpool_rank(sr.cells, cells.pos_get(c0), c0);
+            if (j0 != (int64_t) p * kpool || (size_t) j0 + kpool > sr.cells.size()) {
+                throw std::runtime_error("QSA compact state: pool member rank mismatch or non-contiguous prefix");
+            }
+            for (uint32_t k = 0; k < kpool; ++k) {
+                const uint32_t ck = dst_cells[member_ords[k]];
+                if (sr.cells[(size_t) j0 + k].second != ck) {
+                    throw std::runtime_error("QSA compact state: pool members are not contiguous in sequence order");
+                }
+                sr.pool_idxs[(size_t) p * kpool + k] = (int32_t) ck;
+            }
+            sr.pool_j0[p]    = (uint32_t) j0;
+            sr.pool_u_idx[p] = u_idx;
+            sr.pool_end[p]   = sr.cells[(size_t) j0 + kpool - 1].first;
+            sr.pool_reps[p]  = (int32_t) ((size_t) sr.target_strm * kv_size + sr.cells[(size_t) j0 + kpool - 1].second);
+            u_used[u_idx]    = 1;
+        }
+    }
+
+    if (seq_id >= 0) {
+        if (single_dst_strm >= 0 && n_seqs_saved == 0) {
+            throw std::runtime_error("QSA compact state: missing sequence record for non-empty restored state");
+        }
+    } else {
+        for (uint32_t s = 0; s < n_seq_max; ++s) {
+            const uint32_t strm = unified ? 0u : mem_idx->get_stream(s);
+            if (!mem_idx->get_cells(strm).seq_pos_get(s).empty() && !seen_seq[s]) {
+                throw std::runtime_error("QSA compact state: missing sequence record in whole-context restore");
+            }
+        }
+    }
+
+    for (uint32_t u = 0; u < n_unique_slots; ++u) {
+        if (!u_used[u]) {
+            throw std::runtime_error("QSA compact state: unreferenced compact slot in saved payload");
+        }
+    }
+
+    uint32_t n_live_streams = 0;
+    io.read(&n_live_streams, sizeof(uint32_t));
+    if (n_live_streams == 0 || n_live_streams > LLAMA_MAX_SEQ || (seq_id < 0 && n_live_streams != n_stream_kv)) {
+        throw std::runtime_error("QSA compact state: invalid live raw stream count");
+    }
+
+    struct live_raw_restore {
+        uint32_t target_strm = 0;
+        std::vector<uint32_t> dst_cells;
+        std::vector<uint32_t> sorted_cells;
+        std::vector<uint32_t> phys_rows;
+    };
+    std::vector<live_raw_restore> raw_restores(n_live_streams);
+    bool saw_single_raw = false;
+    for (uint32_t s = 0; s < n_live_streams; ++s) {
+        uint32_t saved_strm = 0, n_raw = 0;
+        io.read(&saved_strm, sizeof(uint32_t));
+        io.read(&n_raw,      sizeof(uint32_t));
+        if (seq_id < 0 && saved_strm != s) {
+            throw std::runtime_error("QSA compact state: saved stream id mismatch in whole-context restore");
+        }
+        if (n_raw > idx_ring_rows) {
+            throw std::runtime_error("QSA compact state: live raw ring rows exceed target ring window");
+        }
+        auto & rr = raw_restores[s];
+        if (n_raw == 0) {
+            continue;
+        }
+        if (seq_id >= 0) {
+            if (single_dst_strm < 0 || saw_single_raw) {
+                throw std::runtime_error("QSA compact state: unexpected raw stream layout for single sequence");
+            }
+            saw_single_raw = true;
+            rr.target_strm = (uint32_t) single_dst_strm;
+        } else {
+            if (s >= n_stream_kv || sinfos_attn[s].empty()) {
+                throw std::runtime_error("QSA compact state: raw rows present for empty restored stream");
+            }
+            rr.target_strm = s;
+        }
+        const auto & dst_cells = sinfos_attn[rr.target_strm].idxs[0];
+        if (n_raw > dst_cells.size()) {
+            throw std::runtime_error("QSA compact state: raw row count exceeds restored cells");
+        }
+        rr.dst_cells.resize(n_raw);
+        rr.phys_rows.resize(n_raw);
+        std::vector<uint8_t> seen_ring_slot(idx_ring_rows, 0);
+        for (uint32_t j = 0; j < n_raw; ++j) {
+            uint32_t ord = 0;
+            io.read(&ord, sizeof(uint32_t));
+            if (ord >= dst_cells.size()) {
+                throw std::runtime_error("QSA compact state: live raw cell ordinal out of bounds");
+            }
+            const uint32_t c = dst_cells[ord];
+            const uint32_t ring_slot = c % idx_ring_rows;
+            if (seen_ring_slot[ring_slot]) {
+                throw std::runtime_error("QSA compact state: aliasing live raw ring cell in payload");
+            }
+            seen_ring_slot[ring_slot] = 1;
+            rr.dst_cells[j] = c;
+            rr.phys_rows[j] = rr.target_strm * idx_ring_rows + ring_slot;
+        }
+        rr.sorted_cells = rr.dst_cells;
+        std::sort(rr.sorted_cells.begin(), rr.sorted_cells.end());
+    }
+
+    // Verify every cell that must be pooled or re-pooled after restore has a live raw row in raw_restores.
+    for (const auto & sr : seq_recs) {
+        size_t unpooled_start = 0;
+        if (sr.is_clean) {
+            unpooled_start = sr.pool_j0.size() * kpool;
+        } else {
+            const llama_pos stale = (llama_pos) sr.stale_pos;
+            if (!sr.cells.empty() && stale > sr.cells.begin()->first) {
+                size_t keep = 0;
+                while (keep < sr.pool_end.size() && sr.pool_end[keep] < stale) {
+                    ++keep;
+                }
+                unpooled_start = keep * kpool;
+            }
+        }
+        const live_raw_restore * stream_raw = nullptr;
+        for (const auto & rr : raw_restores) {
+            if (!rr.dst_cells.empty() && rr.target_strm == sr.target_strm) {
+                stream_raw = &rr;
+                break;
+            }
+        }
+        for (size_t idx = unpooled_start; idx < sr.cells.size(); ++idx) {
+            const uint32_t c = sr.cells[idx].second;
+            if (!stream_raw || !std::binary_search(stream_raw->sorted_cells.begin(), stream_raw->sorted_cells.end(), c)) {
+                throw std::runtime_error("QSA compact state: missing live raw key for unpooled tail or stale cell");
+            }
+        }
+    }
+
+    if (!kpool_lay) {
+        kpool_lay = std::make_unique<kpool_layout>();
+    }
+    auto & lay = *kpool_lay;
+    const uint32_t tree_extra = get_mem_recr()->q4s_tree_enabled() ? GGML_TREE1SEQ_MAX_COLS : 0;
+    lay.ensure_init((size_t) kv_size * n_stream_kv, compact_pool, compact_capacity, tree_extra);
+
+    // Verify representative -> unique-slot consistency before mutating any layout or slot pool.
+    {
+        std::vector<int32_t> rep_u_check(lay.rep_count.size(), -1);
+        for (const auto & sr : seq_recs) {
+            for (size_t p = 0; p < sr.pool_reps.size(); ++p) {
+                const int32_t rep = sr.pool_reps[p];
+                const int32_t u   = (int32_t) sr.pool_u_idx[p];
+                GGML_ASSERT(rep >= 0 && (size_t) rep < rep_u_check.size());
+                if (rep_u_check[rep] >= 0 && rep_u_check[rep] != u) {
+                    throw std::runtime_error("QSA compact state: conflicting compact slot for shared representative");
+                }
+                rep_u_check[rep] = u;
+            }
+        }
+    }
+
+    if (seq_id < 0) {
+        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            idx_ring_drop_seq_layout(s);
+        }
+    } else if (single_dst_strm >= 0 || mem_idx->get_cells(unified ? 0u : mem_idx->get_stream(seq_id)).seq_pos_get(seq_id).empty()) {
+        idx_ring_drop_seq_layout(seq_id);
+    }
+
+    if (n_unique_slots > lay.compact_n_slots - lay.compact_n_live) {
+        throw std::runtime_error("QSA compact state: insufficient free compact pool slots");
+    }
+
+    std::vector<uint32_t> dst_slots;
+    dst_slots.reserve(n_unique_slots);
+    bool committed = false;
+    struct slot_rollback_guard {
+        kpool_layout & lay;
+        std::vector<uint32_t> & dst_slots;
+        bool & committed;
+        ~slot_rollback_guard() {
+            if (!committed) {
+                for (auto it = dst_slots.rbegin(); it != dst_slots.rend(); ++it) {
+                    lay.free_unused_raw_slot(*it);
+                }
+                lay.reset_slot_pool_if_empty();
+            }
+        }
+    } guard { lay, dst_slots, committed };
+
+    for (uint32_t u = 0; u < n_unique_slots; ++u) {
+        dst_slots.push_back(lay.alloc_raw_slot());
+    }
+
+    if (n_unique_slots > 0) {
+        for (uint32_t il : layer_ids) {
+            ggml_tensor * t = pool_storage.at(il);
+            GGML_ASSERT(t != nullptr && t->buffer != nullptr && ggml_backend_buffer_get_base(t->buffer) != nullptr);
+            const size_t row_b = t->nb[1];
+            GGML_ASSERT(row_b == ggml_row_size(t->type, t->ne[0]));
+            qsa_coalesce_slot_runs(dst_slots, row_b, [&](size_t off, size_t bytes) {
+                io.read_tensor(t, off, bytes);
+            });
+        }
+    }
+
+    for (uint32_t il : layer_ids) {
+        ggml_tensor * k_tensor = mem_idx->get_k_storage(il);
+        GGML_ASSERT(k_tensor != nullptr && k_tensor->buffer != nullptr && ggml_backend_buffer_get_base(k_tensor->buffer) != nullptr);
+        const size_t raw_row_b = k_tensor->nb[1];
+        GGML_ASSERT(raw_row_b == ggml_row_size(k_tensor->type, k_tensor->ne[0]));
+        for (const auto & rr : raw_restores) {
+            qsa_coalesce_slot_runs(rr.phys_rows, raw_row_b, [&](size_t off, size_t bytes) {
+                io.read_tensor(k_tensor, off, bytes);
+            });
+        }
+    }
+
+    uint32_t end_magic = 0;
+    io.read(&end_magic, sizeof(uint32_t));
+    if (end_magic != LLAMA_QSA_COMPACT_END_MAGIC) {
+        throw std::runtime_error("QSA compact state: corrupt or truncated trailer");
+    }
+
+    // All reads and validations passed; bind kpool_layout atomically (no-throw).
+    for (auto & sr : seq_recs) {
+        auto & sq = lay.seqs[sr.target_seq];
+        sq = kpool_layout::seq();
+        sq.strm      = sr.target_strm;
+        sq.cells     = std::move(sr.cells);
+        sq.pos_min   = sq.cells.empty() ? 0 : sq.cells.begin()->first;
+        sq.pools     = std::move(sr.pool_j0);
+        sq.pool_idxs = std::move(sr.pool_idxs);
+        sq.pool_end  = std::move(sr.pool_end);
+        sq.pool_cells.reserve(sq.pools.size());
+
+        for (size_t p = 0; p < sq.pools.size(); ++p) {
+            const int32_t  rep  = sr.pool_reps[p];
+            const uint32_t slot = dst_slots[sr.pool_u_idx[p]];
+            sq.pool_cells.push_back(rep);
+            GGML_ASSERT(rep >= 0 && (size_t) rep < lay.rep_count.size());
+            ++lay.rep_count[rep];
+            if (lay.compact_slot_of_rep[rep] < 0) {
+                lay.compact_slot_of_rep[rep] = (int32_t) slot;
+            } else {
+                GGML_ASSERT(lay.compact_slot_of_rep[rep] == (int32_t) slot);
+            }
+            ++lay.compact_slot_refs[slot];
+        }
+        sq.j_next = sq.pools.empty() ? 0 : (size_t) sq.pools.back() + kpool;
+        mem_idx_stale[sr.target_seq] = sr.is_clean ? POS_CLEAN : (llama_pos) sr.stale_pos;
+    }
+
+    // Reconcile idx_ring_cell strictly with the actually restored live raw rows.
+    for (uint32_t s = 0; s < n_stream_kv; ++s) {
+        if (!sinfos_attn[s].empty()) {
+            for (const uint32_t c : sinfos_attn[s].idxs[0]) {
+                mem_idx->invalidate_idx_ring_cell(s, c);
+            }
+        }
+    }
+    for (const auto & rr : raw_restores) {
+        for (const uint32_t c : rr.dst_cells) {
+            mem_idx->mark_idx_ring_cell(rr.target_strm, c);
+        }
+    }
+
+    lay.n_pool_real = 0;
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        lay.n_pool_real += (uint32_t) lay.seqs[s].pools.size();
+    }
+    ++kpool_reset_gen;
+    committed = true;
 }

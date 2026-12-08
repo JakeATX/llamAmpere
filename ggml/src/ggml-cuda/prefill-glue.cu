@@ -4,6 +4,7 @@
 // layout match exactly, so any consumer that does not take it reads the f32 tensor as before.
 
 #include "prefill-glue.cuh"
+#include "pf-wave1-cache.cuh"
 #include "prefill-glue-dev.cuh"
 #include "ai-prefill-fuse.cuh"
 #include "ai-prefill-fuse-graph.h"
@@ -770,7 +771,8 @@ bool ggml_cuda_prefill_fuse_norm_actq_on() {
 }
 
 bool ggml_cuda_prefill_any_on() {
-    static const bool on = ggml_cuda_prefill_fuse_glu_actq_on() || ggml_cuda_prefill_fuse_norm_actq_on();
+    static const bool on = ggml_cuda_prefill_fuse_glu_actq_on() || ggml_cuda_prefill_fuse_norm_actq_on() ||
+                           ggml_cuda_pf_ids_cache_on() || ggml_cuda_pf_act_cache_on();
     return on;
 }
 
@@ -782,6 +784,7 @@ void ggml_cuda_prefill_glue_reset(ggml_backend_cuda_context * ctx) {
     if (!ctx) {
         return;
     }
+    ggml_cuda_pf_wave1_reset(ctx);
     for (auto & c : ctx->prefill_act_cache.entries) {
         pf_clear(c);
     }
@@ -791,6 +794,7 @@ void ggml_cuda_prefill_glue_free(ggml_backend_cuda_context * ctx) {
     if (!ctx) {
         return;
     }
+    ggml_cuda_pf_wave1_free(ctx);
     auto free_buf = [](char * ptr, int dev) {
         if (ptr != nullptr) {
             ggml_cuda_set_device(dev);
@@ -811,7 +815,11 @@ void ggml_cuda_prefill_glue_free(ggml_backend_cuda_context * ctx) {
 }
 
 void ggml_cuda_prefill_invalidate_ptr(ggml_backend_cuda_context & ctx, const void * ptr, size_t nbytes, uint64_t keep_after) {
-    if (!ptr || nbytes == 0 || !ggml_cuda_prefill_any_on()) {
+    if (!ptr || nbytes == 0) {
+        return;
+    }
+    ggml_cuda_pf_wave1_invalidate_ptr(ctx, ptr, nbytes);
+    if (!ggml_cuda_prefill_any_on()) {
         return;
     }
     const char * p = (const char *) ptr;
@@ -933,17 +941,22 @@ static bool pf_reserve_for(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 }
 } // namespace
 
-bool ggml_cuda_prefill_ai4_swiglu_epi_reserve(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
-        const ggml_tensor * glu, int8_t * & q, float * & s) {
+bool ggml_cuda_prefill_ai4_swiglu_epi_reserve_ex(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
+        const ggml_tensor * glu, int xsh, int8_t * & q, float * & s) {
     if (!ggml_cuda_prefill_fuse_glu_actq_on() || !pf_producer_ok(ctx) || !cgraph || !glu || !glu->data ||
             glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) || glu->ne[3] != 1 ||
-            ((uintptr_t) glu->data & 15) != 0 || !pf_cuda_buf(glu, ctx.device)) {
+            ((uintptr_t) glu->data & 15) != 0 || !pf_cuda_buf(glu, ctx.device) || (xsh != 0 && xsh != 1)) {
         return false;
     }
     const int64_t K    = glu->ne[0];
     const int64_t rows = glu->ne[1] * glu->ne[2];
-    // act128 epilogue produces xsh=0, variant=0 (PLAIN); requires K % 128 == 0 and K % 256 != 0.
-    if (K < 128 || K > INT32_MAX || (K % 128) != 0 || (K % 256) == 0 || rows <= 0 || rows > INT32_MAX) {
+    if (rows <= 0 || rows > INT32_MAX || K < 128 || K > INT32_MAX) {
+        return false;
+    }
+    if (xsh == 0 && ((K % 128) != 0 || (K % 256) == 0)) {
+        return false;
+    }
+    if (xsh == 1 && (K % 256) != 0) {
         return false;
     }
     pf_consumer_route tgt;
@@ -951,7 +964,7 @@ bool ggml_cuda_prefill_ai4_swiglu_epi_reserve(ggml_backend_cuda_context & ctx, c
     if (!pf_pick_target(ctx, cgraph, prod_idx, glu, tgt, uses, /*allow_wide_id=*/true)) {
         return false;
     }
-    if (tgt.kind != ggml_backend_cuda_context::PREFILL_ACT_AI4 || tgt.param != 0 || uses <= 0) {
+    if (tgt.kind != ggml_backend_cuda_context::PREFILL_ACT_AI4 || tgt.param != xsh || uses <= 0) {
         return false;
     }
     pf_buffers b;
@@ -961,6 +974,11 @@ bool ggml_cuda_prefill_ai4_swiglu_epi_reserve(ggml_backend_cuda_context & ctx, c
     q = b.q;
     s = b.s;
     return true;
+}
+
+bool ggml_cuda_prefill_ai4_swiglu_epi_reserve(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int prod_idx,
+        const ggml_tensor * glu, int8_t * & q, float * & s) {
+    return ggml_cuda_prefill_ai4_swiglu_epi_reserve_ex(ctx, cgraph, prod_idx, glu, /*xsh=*/0, q, s);
 }
 
 // =================================================================================================

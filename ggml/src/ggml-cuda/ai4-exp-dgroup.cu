@@ -45,7 +45,7 @@ constexpr __host__ __device__ int dgroup_smem_bytes() {
 // Whole-row 8-weight trellis decoders (half the tile LDS reads vs 4-weight decode, bit-exact int8 levels)
 template <uint32_t MULT>
 static __device__ __forceinline__ uint32_t lv1_u(const uint32_t s) {
-    return __dp4a(s * MULT, 0x40404040u, 128u - 32768u);
+    return ai4k::dp4a_u32(s * MULT, 0x40404040u, 128u - 32768u);
 }
 
 static __device__ __forceinline__ uint32_t pack4_b1(
@@ -111,7 +111,7 @@ static __device__ __forceinline__ void levels8_k2(
 // Direct-grouped Split-K expert kernel for verify widths 2..8 (n_pairs <= 64).
 // Grid = (M / 16 slabs, n_used * n_tok). Block own = blockIdx.y builds a 64-route register ballot;
 // only the lowest route of each group of 8 for the same expert executes the K loop (bit-exact to direct_s8).
-template <int LAY, int XSH, int WARPS, int STAGES, int MINB, int KT = 0>
+template <int LAY, int XSH, int WARPS, int STAGES, int MINB, int KT = 0, int MAX_WORDS = 2>
 static __global__ void __launch_bounds__(WARPS * 32, MINB) exp_turbo_dgroup_s8(
         const uint8_t * __restrict__ W,
         const int8_t  * __restrict__ Xq,
@@ -153,32 +153,27 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) exp_turbo_dgroup_s8(
         return;
     }
 
-    // Register-only 64-route warp ballot (no SMEM, no __syncthreads)
-    int id0 = -1;
-    int id1 = -1;
-    if (lane < routes) {
-        id0 = read_id(lane);
-    }
-    if (routes > 32 && (32 + lane) < routes) {
-        id1 = read_id(32 + lane);
+    // Register-only warp ballot (no SMEM, no __syncthreads); supports up to 32 * MAX_WORDS routes.
+    uint32_t m[MAX_WORDS];
+#pragma unroll
+    for (int w = 0; w < MAX_WORDS; ++w) {
+        const int r = w * 32 + lane;
+        const int id_w = (r < routes) ? read_id(r) : -1;
+        m[w] = __ballot_sync(0xffffffffu, (r < routes) && (id_w == e));
     }
 
-    const uint32_t m0 = __ballot_sync(0xffffffffu, (lane < routes) && (id0 == e));
-    const uint32_t m1 = (routes > 32) ? __ballot_sync(0xffffffffu, ((32 + lane) < routes) && (id1 == e)) : 0u;
-
+    const int own_w         = own >> 5;
     const uint32_t own_mask = (1u << (own & 31)) - 1u;
-    const uint32_t prior0   = (own < 32) ? (m0 & own_mask) : m0;
-    const uint32_t prior1   = (own < 32) ? 0u : (m1 & own_mask);
-    const int before        = __popc(prior0) + __popc(prior1);
+    int before = 0;
+#pragma unroll
+    for (int w = 0; w < MAX_WORDS; ++w) {
+        const uint32_t prior_w = (w < own_w) ? m[w] : ((w == own_w) ? (m[w] & own_mask) : 0u);
+        before += __popc(prior_w);
+    }
     // Non-leader blocks exit immediately without touching SMEM or barriers
     if ((before & 7) != 0) {
         return;
     }
-
-    const uint32_t f0 = m0 & ~prior0;
-    const uint32_t f1 = m1 & ~prior1;
-    const int n0 = __popc(f0);
-    const int N  = min(8, n0 + __popc(f1));
 
     // Warp-private 32-byte scatter of up to 8 owned routes into ring[0..31]
     constexpr int CHB = ai4k::ch_bytes<LAY>();
@@ -192,17 +187,22 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) exp_turbo_dgroup_s8(
     uint8_t * ring = smem + warp * STAGES * ST;
     int * wcols = (int *) ring;
     const uint32_t lower = (1u << lane) - 1u;
-    if (f0 & (1u << lane)) {
-        const int idx = __popc(f0 & lower);
-        if (idx < 8) {
-            wcols[idx] = lane;
+    int N = 0;
+#pragma unroll
+    for (int w = 0; w < MAX_WORDS; ++w) {
+        const uint32_t fw = (w < own_w) ? 0u : ((w == own_w) ? (m[w] & ~own_mask) : m[w]);
+        if (N < 8 && fw != 0u) {
+            if (fw & (1u << lane)) {
+                const int idx = N + __popc(fw & lower);
+                if (idx < 8) {
+                    wcols[idx] = w * 32 + lane;
+                }
+            }
+            N += __popc(fw);
         }
     }
-    if (f1 & (1u << lane)) {
-        const int idx = n0 + __popc(f1 & lower);
-        if (idx < 8) {
-            wcols[idx] = 32 + lane;
-        }
+    if (N > 8) {
+        N = 8;
     }
     __syncwarp();
 
@@ -431,9 +431,18 @@ static void launch_dgroup(
         const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y,
         int M, int K, int n_used, int n_tok, const ai4k::idmap & idm, cudaStream_t stream) {
     constexpr int smem = dgroup_smem_bytes<LAY, WARPS, STAGES>();
-    const dim3 grid(M / 16, n_used * n_tok);
-    exp_turbo_dgroup_s8<LAY, XSH, WARPS, STAGES, MINB, KT><<<grid, WARPS * 32, smem, stream>>>(
-            W, Xq, Xs, Y, M, M, K, idm);
+    const int routes = n_used * n_tok;
+    const dim3 grid(M / 16, routes);
+    if (routes <= 64) {
+        exp_turbo_dgroup_s8<LAY, XSH, WARPS, STAGES, MINB, KT, 2><<<grid, WARPS * 32, smem, stream>>>(
+                W, Xq, Xs, Y, M, M, K, idm);
+    } else if (routes <= 128) {
+        exp_turbo_dgroup_s8<LAY, XSH, WARPS, STAGES, MINB, KT, 4><<<grid, WARPS * 32, smem, stream>>>(
+                W, Xq, Xs, Y, M, M, K, idm);
+    } else {
+        exp_turbo_dgroup_s8<LAY, XSH, WARPS, STAGES, MINB, KT, 8><<<grid, WARPS * 32, smem, stream>>>(
+                W, Xq, Xs, Y, M, M, K, idm);
+    }
 }
 
 template <int LAY, int XSH>
@@ -518,7 +527,7 @@ constexpr __host__ __device__ int dgroup_nosplit_smem_bytes() {
     return WARPS * 2 * dgroup_stage_bytes<LAY>();
 }
 
-template <int LAY, int XSH, int WARPS, int MINB, int KT, int FAST_MODE>
+template <int LAY, int XSH, int WARPS, int MINB, int KT, int FAST_MODE, int MAX_WORDS = 2>
 static __global__ void __launch_bounds__(WARPS * 32, MINB) exp_turbo_dgroup_nosplit_s8(
         const uint8_t * __restrict__ W,
         const int8_t  * __restrict__ Xq,
@@ -552,30 +561,25 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) exp_turbo_dgroup_nosp
         return;
     }
 
-    int id0 = -1;
-    int id1 = -1;
-    if (lane < routes) {
-        id0 = read_id(lane);
-    }
-    if (routes > 32 && (32 + lane) < routes) {
-        id1 = read_id(32 + lane);
+    uint32_t m[MAX_WORDS];
+#pragma unroll
+    for (int w = 0; w < MAX_WORDS; ++w) {
+        const int r = w * 32 + lane;
+        const int id_w = (r < routes) ? read_id(r) : -1;
+        m[w] = __ballot_sync(0xffffffffu, (r < routes) && (id_w == e));
     }
 
-    const uint32_t m0 = __ballot_sync(0xffffffffu, (lane < routes) && (id0 == e));
-    const uint32_t m1 = (routes > 32) ? __ballot_sync(0xffffffffu, ((32 + lane) < routes) && (id1 == e)) : 0u;
-
+    const int own_w         = own >> 5;
     const uint32_t own_mask = (1u << (own & 31)) - 1u;
-    const uint32_t prior0   = (own < 32) ? (m0 & own_mask) : m0;
-    const uint32_t prior1   = (own < 32) ? 0u : (m1 & own_mask);
-    const int before        = __popc(prior0) + __popc(prior1);
+    int before = 0;
+#pragma unroll
+    for (int w = 0; w < MAX_WORDS; ++w) {
+        const uint32_t prior_w = (w < own_w) ? m[w] : ((w == own_w) ? (m[w] & own_mask) : 0u);
+        before += __popc(prior_w);
+    }
     if ((before & 7) != 0) {
         return;
     }
-
-    const uint32_t f0 = m0 & ~prior0;
-    const uint32_t f1 = m1 & ~prior1;
-    const int n0 = __popc(f0);
-    const int N  = min(8, n0 + __popc(f1));
 
     constexpr int CHB = ai4k::ch_bytes<LAY>();
     constexpr int UB  = ai4k::u_bytes<LAY>();
@@ -590,17 +594,22 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) exp_turbo_dgroup_nosp
     uint8_t * ring = smem + warp * 2 * ST;
     int * wcols = (int *) ring;
     const uint32_t lower = (1u << lane) - 1u;
-    if (f0 & (1u << lane)) {
-        const int idx = __popc(f0 & lower);
-        if (idx < 8) {
-            wcols[idx] = lane;
+    int N = 0;
+#pragma unroll
+    for (int w = 0; w < MAX_WORDS; ++w) {
+        const uint32_t fw = (w < own_w) ? 0u : ((w == own_w) ? (m[w] & ~own_mask) : m[w]);
+        if (N < 8 && fw != 0u) {
+            if (fw & (1u << lane)) {
+                const int idx = N + __popc(fw & lower);
+                if (idx < 8) {
+                    wcols[idx] = w * 32 + lane;
+                }
+            }
+            N += __popc(fw);
         }
     }
-    if (f1 & (1u << lane)) {
-        const int idx = n0 + __popc(f1 & lower);
-        if (idx < 8) {
-            wcols[idx] = 32 + lane;
-        }
+    if (N > 8) {
+        N = 8;
     }
     __syncwarp();
 
@@ -798,9 +807,18 @@ static void launch_dgroup_nosplit(
         const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y,
         int M, int n_used, int n_tok, int ids_s1, const ai4k::idmap & idm, cudaStream_t stream) {
     constexpr int smem = dgroup_nosplit_smem_bytes<LAY, WARPS>();
-    const dim3 grid(M / (16 * WARPS), n_used * n_tok);
-    exp_turbo_dgroup_nosplit_s8<LAY, XSH, WARPS, MINB, 512, FAST_MODE><<<grid, WARPS * 32, smem, stream>>>(
-            W, Xq, Xs, Y, M, ids_s1, idm);
+    const int routes = n_used * n_tok;
+    const dim3 grid(M / (16 * WARPS), routes);
+    if (routes <= 64) {
+        exp_turbo_dgroup_nosplit_s8<LAY, XSH, WARPS, MINB, 512, FAST_MODE, 2><<<grid, WARPS * 32, smem, stream>>>(
+                W, Xq, Xs, Y, M, ids_s1, idm);
+    } else if (routes <= 128) {
+        exp_turbo_dgroup_nosplit_s8<LAY, XSH, WARPS, MINB, 512, FAST_MODE, 4><<<grid, WARPS * 32, smem, stream>>>(
+                W, Xq, Xs, Y, M, ids_s1, idm);
+    } else {
+        exp_turbo_dgroup_nosplit_s8<LAY, XSH, WARPS, MINB, 512, FAST_MODE, 8><<<grid, WARPS * 32, smem, stream>>>(
+                W, Xq, Xs, Y, M, ids_s1, idm);
+    }
 }
 
 template <int LAY, int XSH>
@@ -812,7 +830,7 @@ static bool try_launch_dgroup_nosplit(
         return false;
     }
     const int warps = (mode == 2) ? 2 : 4;
-    if (M <= 0 || (M % (16 * warps)) != 0 || n_used <= 0 || n_tok <= 0 || n_used * n_tok > 64) {
+    if (M <= 0 || (M % (16 * warps)) != 0 || n_used <= 0 || n_tok <= 0 || n_used * n_tok > 256) {
         return false;
     }
     const bool pow2_used = (n_used & (n_used - 1)) == 0;

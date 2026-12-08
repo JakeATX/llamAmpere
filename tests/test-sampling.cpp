@@ -604,7 +604,12 @@ static void test_greedy_backend_eligibility() {
     params.samplers.push_back(COMMON_SAMPLER_TYPE_PENALTIES);
     GGML_ASSERT(common_sampler_supports_greedy_backend(params));
     params.penalty_repeat = 1.1f;
-    GGML_ASSERT(!common_sampler_supports_greedy_backend(params));
+    {
+        // Active penalties are now handled directly on the backend when LLAMA_SAMPLER_TOOL_GPU != 0.
+        const char * env = std::getenv("LLAMA_SAMPLER_TOOL_GPU");
+        const bool tool_gpu = !(env && std::strcmp(env, "0") == 0);
+        GGML_ASSERT(common_sampler_supports_greedy_backend(params) == tool_gpu);
+    }
     params.penalty_repeat = 1.0f;
     // Active truncation must not be bypassed, including its tie ordering.
     params.samplers.push_back(COMMON_SAMPLER_TYPE_TOP_K);

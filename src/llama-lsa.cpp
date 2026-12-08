@@ -18,7 +18,9 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 #include <iterator>
 #include <set>
@@ -116,6 +118,7 @@ const llama_lsa_config & llama_lsa_cfg() {
         c.idx_q4    = lsa_env_i64("LLAMA_LSA_IDX_Q4",    0) != 0 && c.idx_cache;
         c.idx_skip_dense = lsa_env_i64("LLAMA_LSA_IDX_SKIP_DENSE", 0) != 0;
         c.mean_chunks = lsa_env_i64("LLAMA_LSA_MEAN_CHUNKS", 0) != 0;
+        c.mean_q8   = lsa_env_i64("LLAMA_LSA_MEAN_Q8",   0) != 0;
         c.sj_compact = lsa_env_i64("LLAMA_LSA_SJ_COMPACT", 0) != 0;
         if (c.sj_compact) {
             llama_lsa_setenv("GGML_SJKVARN_COMPACT_MAX_BOUND", "262144", 0); // the kept set is 10-20K cells; ggml's default cap is 4096
@@ -288,7 +291,7 @@ static std::string llama_lsa_describe_cfg(const llama_lsa_config & c) {
     std::ostringstream os;
     os << "mode=" << names[c.mode] << " keep=" << c.keep << " keep_frac=" << c.keep_frac << " sinks=" << c.sinks
        << " window=" << c.window << " bucket=" << c.bucket << " max_rows=" << c.max_rows << " min_pos=" << c.min_pos
-       << " graph_reuse=" << (c.graph_reuse ? 1 : 0) << " fa_sparse=" << (c.fa_sparse ? 1 : 0) << " shared=" << (c.shared_union ? 3 : c.shared ? (c.shared_max ? 2 : 1) : 0) << " smax_chain=" << (c.smax_chain ? 1 : 0) << " elig=" << (c.elig_drop ? 1 : 0) << " pick_every=" << c.pick_every << " pick_check=" << (c.pick_check ? 1 : 0) << " blist_lean=" << (c.blist_lean ? 1 : 0) << " packed=" << (c.packed ? 1 : 0) << " blk_list=" << (c.blk_list ? 1 : 0) << " vk=" << (c.vk ? 1 : 0) << " fast=" << (c.fast ? 1 : 0) << " idx_cache=" << (c.idx_cache ? 1 : 0) << " idx_q8=" << (c.idx_q8 ? 1 : 0) << " idx_q4=" << (c.idx_q4 ? 1 : 0) << " idx_skip_dense=" << (c.idx_skip_dense ? 1 : 0) << " mean_chunks=" << (c.mean_chunks ? 1 : 0) << " sj_compact=" << (c.sj_compact ? 1 : 0) << " block=" << c.block << " block_tau=" << c.block_tau << " block_sum=" << (c.block_sum ? c.block_sum_mode : 0) << " comp=" << (c.comp ? (c.comp_fast ? 2 : 1) : 0) << " comp_bias=" << c.comp_bias << (c.comp_drop ? " comp_drop=1" : "") << (c.comp_var ? " comp_var=1" : "") << " comp_max_t=" << c.comp_max_t << " comp_lb=" << (c.comp_lb ? 1 : 0) << " blk_mask_legacy=" << (c.blk_mask_legacy ? 1 : 0) << " comp_cnt_legacy=" << (c.comp_cnt_legacy ? 1 : 0) << " comp_cnt_exp=" << (c.comp_cnt_exp ? 1 : 0) << " rec_blk=" << (c.rec_blk ? 1 : 0) << " fused_sel=" << (c.fused_sel ? 1 : 0) << " unit_op=" << (c.unit_op ? 1 : 0) << " fused_comp=" << (c.fused_comp ? 1 : 0) << " ring=" << (c.ring_legacy ? std::string("legacy") : std::to_string(c.ring_rows)) << " blk_lse=" << (c.blk_lse ? 1 : 0) << " refine=" << c.refine << " refine_mult=" << c.refine_mult << " refine_sh=" << (c.refine_sh ? 1 : 0) << " blist_fine=" << (c.blist_min_unit < 16 ? 1 : 0) << " dump=" << (c.dump.empty() ? 0 : 1) << " sj_skip=" << (c.sj_skip ? 1 : 0) << " per_head=" << (c.per_head ? 1 : 0) << " resident=" << c.resident << " res_auto=" << (c.resident_auto ? 1 : 0) << " layers=" << (c.layers.empty() ? "all" : c.layers)
+       << " graph_reuse=" << (c.graph_reuse ? 1 : 0) << " fa_sparse=" << (c.fa_sparse ? 1 : 0) << " shared=" << (c.shared_union ? 3 : c.shared ? (c.shared_max ? 2 : 1) : 0) << " smax_chain=" << (c.smax_chain ? 1 : 0) << " elig=" << (c.elig_drop ? 1 : 0) << " pick_every=" << c.pick_every << " pick_check=" << (c.pick_check ? 1 : 0) << " blist_lean=" << (c.blist_lean ? 1 : 0) << " packed=" << (c.packed ? 1 : 0) << " blk_list=" << (c.blk_list ? 1 : 0) << " vk=" << (c.vk ? 1 : 0) << " fast=" << (c.fast ? 1 : 0) << " idx_cache=" << (c.idx_cache ? 1 : 0) << " idx_q8=" << (c.idx_q8 ? 1 : 0) << " idx_q4=" << (c.idx_q4 ? 1 : 0) << " idx_skip_dense=" << (c.idx_skip_dense ? 1 : 0) << " mean_chunks=" << (c.mean_chunks ? 1 : 0) << " mean_q8=" << (c.mean_q8 ? 1 : 0) << " sj_compact=" << (c.sj_compact ? 1 : 0) << " block=" << c.block << " block_tau=" << c.block_tau << " block_sum=" << (c.block_sum ? c.block_sum_mode : 0) << " comp=" << (c.comp ? (c.comp_fast ? 2 : 1) : 0) << " comp_bias=" << c.comp_bias << (c.comp_drop ? " comp_drop=1" : "") << (c.comp_var ? " comp_var=1" : "") << " comp_max_t=" << c.comp_max_t << " comp_lb=" << (c.comp_lb ? 1 : 0) << " blk_mask_legacy=" << (c.blk_mask_legacy ? 1 : 0) << " comp_cnt_legacy=" << (c.comp_cnt_legacy ? 1 : 0) << " comp_cnt_exp=" << (c.comp_cnt_exp ? 1 : 0) << " rec_blk=" << (c.rec_blk ? 1 : 0) << " fused_sel=" << (c.fused_sel ? 1 : 0) << " unit_op=" << (c.unit_op ? 1 : 0) << " fused_comp=" << (c.fused_comp ? 1 : 0) << " ring=" << (c.ring_legacy ? std::string("legacy") : std::to_string(c.ring_rows)) << " blk_lse=" << (c.blk_lse ? 1 : 0) << " refine=" << c.refine << " refine_mult=" << c.refine_mult << " refine_sh=" << (c.refine_sh ? 1 : 0) << " blist_fine=" << (c.blist_min_unit < 16 ? 1 : 0) << " dump=" << (c.dump.empty() ? 0 : 1) << " sj_skip=" << (c.sj_skip ? 1 : 0) << " per_head=" << (c.per_head ? 1 : 0) << " resident=" << c.resident << " res_auto=" << (c.resident_auto ? 1 : 0) << " layers=" << (c.layers.empty() ? "all" : c.layers)
        << " keep_frac_layers=" << (c.keep_frac_layers.empty() ? "none" : c.keep_frac_layers)
        << " keep_sched=" << (c.keep_sched.empty() ? "none" : c.keep_sched) << " resident_mib=" << c.resident_mib << " sticky=" << c.resident_sticky
        << " topp=" << c.topp << " topp_tau=" << c.topp_tau << " topp_min=" << c.topp_min << " stats=" << (c.stats ? 1 : 0) << " recall=" << (c.recall ? 1 : 0)
@@ -369,9 +372,12 @@ void llama_lsa_log_epoch_bump() {
     g_lsa_log_epoch.fetch_add(1, std::memory_order_relaxed);
 }
 
-// state of the "lsa comp on/OFF" line per sequence (llama_lsa_comp_note)
+// Per-KV-cache isolation key (default nullptr for callers outside a scoped KV cache)
+thread_local const void * g_lsa_ctx = nullptr;
+
+// state of the "lsa comp on/OFF" line per (context, sequence) (llama_lsa_comp_note)
 static std::mutex g_lsa_comp_mtx;
-static std::map<int32_t, bool> g_lsa_comp_st;
+static std::map<std::pair<const void *, int32_t>, bool> g_lsa_comp_st;
 static uint32_t g_lsa_comp_ep = 0;
 
 // the one-owner guard fired: every sequence that printed "lsa comp on" gets its OFF line (same format), so a restart at
@@ -382,11 +388,12 @@ static void lsa_comp_note_all_off(const char * why, int32_t only = -1) {
     if (g_lsa_log_epoch.load(std::memory_order_relaxed) != g_lsa_comp_ep) {
         return; // a new context: llama_lsa_comp_note starts again
     }
+    const void * ctx_key = g_lsa_ctx;
     for (auto & it : g_lsa_comp_st) {
-        if (it.second && (only < 0 || it.first == only)) {
+        if (it.first.first == ctx_key && it.second && (only < 0 || it.first.second == only)) {
             it.second = false;
             LLAMA_LOG_WARN("llama_lsa_comp_note: lsa comp OFF mode=%d seq=%d: %s; compensation off until this sequence "
-                    "restarts at position 0\n", 2, (int) it.first, why);
+                    "restarts at position 0\n", 2, (int) it.first.second, why);
         }
     }
 }
@@ -403,11 +410,12 @@ void llama_lsa_comp_note(bool on, int32_t seq, int mode, const char * why, bool 
         ep = e;
         st.clear();
     }
-    auto it = st.find(seq);
+    const std::pair<const void *, int32_t> key(g_lsa_ctx, seq);
+    auto it = st.find(key);
     if (it != st.end() && (it->second == on || (on && !fresh))) {
         return;
     }
-    st[seq] = on;
+    st[key] = on;
     if (on) {
         LLAMA_LOG_WARN("%s: lsa comp on mode=%d seq=%d\n", __func__, mode, (int) seq);
     } else {
@@ -820,20 +828,75 @@ struct lsa_idx_entry {
     std::string           name;               // K cache tensor name: the key in saved states
     ggml_context *        ctx   = nullptr;
 };
+struct lsa_mean_entry {
+    ggml_tensor *         km    = nullptr;
+    ggml_tensor *         vm    = nullptr;
+    ggml_tensor *         kr    = nullptr; // SJ-KVaRN staging ring (n_ring > 0)
+    ggml_tensor *         vr    = nullptr;
+    ggml_backend_buffer_t buf   = nullptr;
+    uint64_t              built = UINT64_MAX;
+    uint64_t              gen   = 0; // same rule as lsa_idx_entry::gen
+    uint64_t              touch = 0; // same rule as lsa_idx_entry::touch
+    std::string           name;      // K cache tensor name (the key in saved states);
+                                     // "#rot" appended when the means are in the rotated SJ-KVaRN basis (LLAMA_LSA_VK),
+                                     // so a state holding one basis never restores into a cache of the other
+    bool                  rot   = false;
+    ggml_context *        ctx   = nullptr;
+};
+struct lsa_pick_entry {
+    ggml_tensor *         sel   = nullptr; // F32 [n_cap]
+    ggml_backend_buffer_t buf   = nullptr;
+    ggml_context *        ctx   = nullptr;
+    uint64_t              gen   = 0;          // bumped by invalidate
+    uint64_t              built = UINT64_MAX; // gen of the committed pick
+    int64_t               pos0  = -1;         // first row position of the pick graph, then of the last reuse
+    int64_t               edge  = 0;
+    int64_t               nbs   = 0;
+    int64_t               n_use = 0;          // graphs that used this pick (1 = the pick itself)
+    int32_t               seq   = -1;         // sequence of the pick graph
+};
 struct lsa_idx_store {
     std::mutex                                     mtx;
     std::map<const ggml_tensor *, lsa_idx_entry>   e;
-    int64_t                                        ring_hi = 0; // LLAMA_LSA_COMP=2 on SJ-KVaRN: staging ring holds positions [ring_hi - n_ring, ring_hi)
+    std::map<const ggml_tensor *, lsa_mean_entry>  means;
+    std::map<const ggml_tensor *, lsa_pick_entry>  picks;
+    int32_t                                        owner    = -1; // guarded by mtx; LLAMA_LSA_MULTI=1: per stream
+    int64_t                                        ring_hi  = 0;  // LLAMA_LSA_COMP=2 on SJ-KVaRN: staging ring holds positions [ring_hi - n_ring, ring_hi)
     int32_t                                        ring_seq = -1; // sequence of the last ubatch that moved ring_hi (-1: none or mixed)
-    int64_t                                        ring_lo = 0; // ... but none below ring_lo: set by a far rewind to a block start, where the
-                                                                // ring rows under the rewind point still hold higher (old) positions
-    uint64_t                                       seq     = 0; // invalidate counter (entry touch)
+    int64_t                                        ring_lo  = 0;  // ... but none below ring_lo: set by a far rewind to a block start, where the
+                                                                  // ring rows under the rewind point still hold higher (old) positions
+    uint64_t                                       seq      = 0;  // invalidate counter (entry touch)
 };
-// LLAMA_LSA_MULTI=1: one store (and one block-mean / pick map, one owner) per KV stream; stream 0 otherwise
+struct lsa_ctx_bucket {
+    std::array<lsa_idx_store, LLAMA_LSA_MAX_STREAMS> stores;
+};
+struct lsa_ctx_registry {
+    std::mutex mtx;
+    std::unordered_map<const void *, std::unique_ptr<lsa_ctx_bucket>> buckets;
+};
+lsa_ctx_registry & lsa_registry() {
+    static auto * reg = new lsa_ctx_registry(); // leaked on purpose, like the map buffers
+    return *reg;
+}
+lsa_ctx_bucket & lsa_bucket_for(const void * ctx_key) {
+    auto & reg = lsa_registry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    auto & ptr = reg.buckets[ctx_key];
+    if (!ptr) {
+        ptr = std::make_unique<lsa_ctx_bucket>();
+    }
+    return *ptr;
+}
+// LLAMA_LSA_MULTI=1: one store (and one block-mean / pick map, one owner) per (context, KV stream); stream 0 otherwise
 thread_local int32_t g_lsa_stream = 0;
 lsa_idx_store & lsa_idx() {
-    static lsa_idx_store * s = new lsa_idx_store[LLAMA_LSA_MAX_STREAMS]; // leaked on purpose, like the map buffers
-    return s[g_lsa_stream];
+    return lsa_bucket_for(g_lsa_ctx).stores[(size_t) g_lsa_stream];
+}
+std::map<const ggml_tensor *, lsa_mean_entry> & lsa_means() { // guarded by lsa_idx().mtx (same stream)
+    return lsa_idx().means;
+}
+std::map<const ggml_tensor *, lsa_pick_entry> & lsa_picks() { // guarded by lsa_idx().mtx (same stream)
+    return lsa_idx().picks;
 }
 // run f once per stream (strm < 0: every stream that may hold entries; else that stream), with it current
 template <typename F> void lsa_for_streams(int32_t strm, F && f) {
@@ -864,6 +927,57 @@ std::string llama_lsa_check_streams(uint32_t n_seq_max) {
                std::to_string(n_seq_max) + "): a sequence past that would share sequence 0's LSA caches";
     }
     return {};
+}
+
+const void * llama_lsa_ctx() {
+    return g_lsa_ctx;
+}
+
+void llama_lsa_set_ctx(const void * ctx_key) {
+    g_lsa_ctx = ctx_key;
+}
+
+void llama_lsa_ctx_forget(const void * ctx_key) {
+    if (ctx_key == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_lsa_comp_mtx);
+        for (auto it = g_lsa_comp_st.begin(); it != g_lsa_comp_st.end(); ) {
+            if (it->first.first == ctx_key) {
+                it = g_lsa_comp_st.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    std::unique_ptr<lsa_ctx_bucket> dropped;
+    {
+        auto & reg = lsa_registry();
+        std::lock_guard<std::mutex> lock(reg.mtx);
+        auto it = reg.buckets.find(ctx_key);
+        if (it != reg.buckets.end()) {
+            dropped = std::move(it->second);
+            reg.buckets.erase(it);
+        }
+    }
+    if (dropped) {
+        for (auto & s : dropped->stores) {
+            std::lock_guard<std::mutex> lock(s.mtx);
+            for (auto & it : s.e) {
+                if (it.second.buf) { ggml_backend_buffer_free(it.second.buf); }
+                if (it.second.ctx) { ggml_free(it.second.ctx); }
+            }
+            for (auto & it : s.means) {
+                if (it.second.buf) { ggml_backend_buffer_free(it.second.buf); }
+                if (it.second.ctx) { ggml_free(it.second.ctx); }
+            }
+            for (auto & it : s.picks) {
+                if (it.second.buf) { ggml_backend_buffer_free(it.second.buf); }
+                if (it.second.ctx) { ggml_free(it.second.ctx); }
+            }
+        }
+    }
 }
 
 void llama_lsa_set_stream(int32_t strm) {
@@ -935,27 +1049,10 @@ void llama_lsa_idx_commit(const ggml_tensor * kcache, uint64_t epoch) {
     }
 }
 
-namespace {
-struct lsa_mean_entry {
-    ggml_tensor *         km    = nullptr;
-    ggml_tensor *         vm    = nullptr;
-    ggml_tensor *         kr    = nullptr; // SJ-KVaRN staging ring (n_ring > 0)
-    ggml_tensor *         vr    = nullptr;
-    ggml_backend_buffer_t buf   = nullptr;
-    uint64_t              built = UINT64_MAX;
-    uint64_t              gen   = 0; // same rule as lsa_idx_entry::gen
-    uint64_t              touch = 0; // same rule as lsa_idx_entry::touch
-    std::string           name;      // K cache tensor name (the key tensor may be gone by the time a state is read);
-                                     // "#rot" appended when the means are in the rotated SJ-KVaRN basis (LLAMA_LSA_VK),
-                                     // so a state holding one basis never restores into a cache of the other
-    bool                  rot   = false;
-    ggml_context *        ctx   = nullptr;
-};
-std::map<const ggml_tensor *, lsa_mean_entry> & lsa_means() { // guarded by lsa_idx().mtx (same stream)
-    static auto * m = new std::map<const ggml_tensor *, lsa_mean_entry>[LLAMA_LSA_MAX_STREAMS];
-    return m[g_lsa_stream];
+// Per-context K-cache tensor filter helper for state serialization/deserialization
+static bool lsa_kcache_allowed(const ggml_tensor * kcache, const std::unordered_set<const ggml_tensor *> & filter) {
+    return filter.empty() || filter.find(kcache) != filter.end();
 }
-} // namespace
 
 bool llama_lsa_mean_get(const ggml_tensor * kcache, int64_t dk, int64_t dv, int64_t n_blk, ggml_backend_buffer_type_t buft,
         ggml_tensor ** km, ggml_tensor ** vm, bool * valid, uint64_t * epoch,
@@ -971,21 +1068,25 @@ bool llama_lsa_mean_get(const ggml_tensor * kcache, int64_t dk, int64_t dv, int6
         return false;
     }
     if (!en.km) {
+        const ggml_type mtype = (llama_lsa_cfg().mean_q8 && !rot &&
+                dk % ggml_blck_size(GGML_TYPE_Q8_0) == 0 && dv % ggml_blck_size(GGML_TYPE_Q8_0) == 0)
+            ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
         ggml_init_params ip = { /*.mem_size =*/ 4*ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
         ggml_context * ctx = ggml_init(ip);
-        ggml_tensor * k = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, dk, n_blk);
-        ggml_tensor * v = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, dv, n_blk);
+        ggml_tensor * k = ggml_new_tensor_2d(ctx, mtype, dk, n_blk);
+        ggml_tensor * v = ggml_new_tensor_2d(ctx, mtype, dv, n_blk);
         ggml_format_name(k, "lsa_kmean_%s", kcache->name);
         ggml_format_name(v, "lsa_vmean_%s", kcache->name);
         if (n_ring > 0) {
-            en.kr = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, dk, n_ring);
-            en.vr = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, dv, n_ring);
+            en.kr = ggml_new_tensor_2d(ctx, mtype, dk, n_ring);
+            en.vr = ggml_new_tensor_2d(ctx, mtype, dv, n_ring);
             ggml_format_name(en.kr, "lsa_kring_%s", kcache->name);
             ggml_format_name(en.vr, "lsa_vring_%s", kcache->name);
         }
         en.buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
         if (!en.buf) {
             LLAMA_LOG_ERROR("%s: cannot allocate the LSA block-mean cache, compensation off for %s\n", __func__, kcache->name);
+            ggml_free(ctx);
             lsa_means().erase(kcache);
             return false;
         }
@@ -996,8 +1097,8 @@ bool llama_lsa_mean_get(const ggml_tensor * kcache, int64_t dk, int64_t dv, int6
         en.ctx = ctx;
         en.name = std::string(kcache->name) + (rot ? "#rot" : "");
         en.rot  = rot;
-        LLAMA_LOG_INFO("%s: LSA block-mean cache for %s: %lld blocks, ring %lld rows (%.1f MiB)\n", __func__, kcache->name,
-                (long long) n_blk, (long long) n_ring, ggml_backend_buffer_get_size(en.buf)/1048576.0);
+        LLAMA_LOG_INFO("%s: LSA block-mean cache for %s: %lld blocks, ring %lld rows %s (%.1f MiB)\n", __func__, kcache->name,
+                (long long) n_blk, (long long) n_ring, ggml_type_name(mtype), ggml_backend_buffer_get_size(en.buf)/1048576.0);
     }
     *km    = en.km;
     *vm    = en.vm;
@@ -1019,24 +1120,7 @@ void llama_lsa_mean_commit(const ggml_tensor * kcache, uint64_t epoch) {
     }
 }
 
-namespace {
-struct lsa_pick_entry {
-    ggml_tensor *         sel   = nullptr; // F32 [n_cap]
-    ggml_backend_buffer_t buf   = nullptr;
-    ggml_context *        ctx   = nullptr;
-    uint64_t              gen   = 0;          // bumped by invalidate
-    uint64_t              built = UINT64_MAX; // gen of the committed pick
-    int64_t               pos0  = -1;         // first row position of the pick graph, then of the last reuse
-    int64_t               edge  = 0;
-    int64_t               nbs   = 0;
-    int64_t               n_use = 0;          // graphs that used this pick (1 = the pick itself)
-    int32_t               seq   = -1;         // sequence of the pick graph
-};
-std::map<const ggml_tensor *, lsa_pick_entry> & lsa_picks() { // guarded by lsa_idx().mtx (same stream)
-    static auto * m = new std::map<const ggml_tensor *, lsa_pick_entry>[LLAMA_LSA_MAX_STREAMS];
-    return m[g_lsa_stream];
-}
-} // namespace
+// (lsa_pick_entry and lsa_picks() live inside lsa_idx_store / lsa_ctx_bucket)
 
 bool llama_lsa_pick_get(const ggml_tensor * kcache, int64_t n_cap, ggml_backend_buffer_type_t buft, int64_t pos0,
         int64_t edge, int64_t nbs, int32_t seq, llama_lsa_pick_slot * out) {
@@ -1112,12 +1196,9 @@ void llama_lsa_seq_guard(int32_t seq, bool fresh, bool mixed, bool is_reserve) {
     if (is_reserve || (seq < 0 && !mixed)) {
         return; // graph reserve / measure: placeholder sequences, the graph never runs
     }
-    static int32_t owners[LLAMA_LSA_MAX_STREAMS] = { -1 }; // guarded by lsa_idx().mtx; LLAMA_LSA_MULTI=1: per stream
-    static bool owners_init = [] { std::fill(std::begin(owners), std::end(owners), -1); return true; }();
-    (void) owners_init;
-    int32_t & own = owners[g_lsa_stream];
     auto & s = lsa_idx();
     std::lock_guard<std::mutex> lock(s.mtx);
+    int32_t & own = s.owner;
     if (!mixed && (fresh || own < 0 || seq == own)) {
         own = seq;
         return;
@@ -1244,16 +1325,24 @@ struct lsa_mean_save {
 };
 }
 
-void llama_lsa_idx_state_write(llama_io_write_i & io, int64_t n_rows) {
+void llama_lsa_idx_state_write(llama_io_write_i & io, int64_t n_rows,
+        const ggml_tensor * const * kcaches, size_t n_kcaches) {
     static const bool test_no_state = lsa_env_i64("LLAMA_LSA_IDX_TEST_NO_STATE", 0) != 0; // negative control only
     if (llama_lsa_cfg().mode == llama_lsa_config::OFF || !llama_lsa_cfg().idx_cache || n_rows <= 0 || test_no_state) {
         return;
+    }
+    std::unordered_set<const ggml_tensor *> filter;
+    if (kcaches != nullptr && n_kcaches > 0) {
+        filter.insert(kcaches, kcaches + n_kcaches);
     }
     std::vector<std::pair<std::string, ggml_tensor *>> valid;
     {
         auto & s = lsa_idx();
         std::lock_guard<std::mutex> lock(s.mtx);
         for (const auto & it : s.e) {
+            if (!lsa_kcache_allowed(it.first, filter)) {
+                continue;
+            }
             const auto & en = it.second;
             if (en.t && en.built == en.gen && n_rows <= en.t->ne[1]) {
                 valid.emplace_back(en.name, en.t);
@@ -1265,7 +1354,11 @@ void llama_lsa_idx_state_write(llama_io_write_i & io, int64_t n_rows) {
         {
             auto & s = lsa_idx();
             std::lock_guard<std::mutex> lock(s.mtx);
-            n_all = s.e.size();
+            for (const auto & it : s.e) {
+                if (lsa_kcache_allowed(it.first, filter)) {
+                    ++n_all;
+                }
+            }
         }
         LLAMA_LOG_WARN("%s: [lsa-trace] save: %zu/%zu index layers valid at %lld rows\n", __func__, valid.size(), n_all,
                 (long long) n_rows);
@@ -1282,6 +1375,9 @@ void llama_lsa_idx_state_write(llama_io_write_i & io, int64_t n_rows) {
         auto & s = lsa_idx();
         std::lock_guard<std::mutex> lock(s.mtx);
         for (const auto & it : lsa_means()) {
+            if (!lsa_kcache_allowed(it.first, filter)) {
+                continue;
+            }
             const auto & en = it.second;
             // the ring must still hold the tail block [B*floor((n_rows-1)/B), n_rows); rows past n_rows are rejected
             // draft rows (seq_rm after verify) and count as stale after the restore
@@ -1295,8 +1391,16 @@ void llama_lsa_idx_state_write(llama_io_write_i & io, int64_t n_rows) {
         }
     }
     std::sort(means.begin(), means.end(), [](const lsa_mean_save & a, const lsa_mean_save & b) { return a.name < b.name; });
+    bool means_typed = false;
+    for (const auto & m : means) {
+        if (m.km->type != GGML_TYPE_F16 || m.vm->type != GGML_TYPE_F16 ||
+                m.kr->type != GGML_TYPE_F16 || m.vr->type != GGML_TYPE_F16) {
+            means_typed = true;
+            break;
+        }
+    }
     const uint32_t version = LSA_IDX_STATE_VERSION_MAP;
-    const uint32_t flags = means.empty() ? 0 : 1;
+    const uint32_t flags = (means.empty() ? 0u : 1u) | (means_typed ? 2u : 0u);
     const auto identity = lsa_map_identity();
     const uint32_t n = (uint32_t) valid.size();
     io.write(&LSA_IDX_STATE_MAGIC, sizeof(uint32_t));
@@ -1327,10 +1431,15 @@ void llama_lsa_idx_state_write(llama_io_write_i & io, int64_t n_rows) {
         for (const auto & m : means) {
             const int64_t dk = m.km->ne[0], dv = m.vm->ne[0];
             const int64_t nb = std::min<int64_t>((n_rows + B - 1)/B, m.km->ne[1]); // the partial tail block too
+            const int32_t mtype = (int32_t) m.km->type;
+            GGML_ASSERT(m.vm->type == m.km->type && m.kr->type == m.km->type && m.vr->type == m.km->type);
             io.write_string(m.name);
             io.write(&dk, sizeof(dk));
             io.write(&dv, sizeof(dv));
             io.write(&nb, sizeof(nb));
+            if (flags & 2) {
+                io.write(&mtype, sizeof(mtype));
+            }
             io.write_tensor(m.km, 0, (size_t) nb*m.km->nb[1]);
             io.write_tensor(m.vm, 0, (size_t) nb*m.vm->nb[1]);
             io.write_tensor(m.kr, 0, ggml_nbytes(m.kr)); // rows of the tail block that later ubatches re-read
@@ -1392,7 +1501,8 @@ static void lsa_sum_from_host(const ggml_tensor * t, int64_t n_rows) {
 
 // version 3 tail: block means + staging rings per K cache tensor; a layer that does not match this process (LSA or
 // compensation off, other -ub or block size) is skipped and its compensation stays off until a restart at position 0
-static void lsa_means_state_read(llama_io_read_i & io, int64_t n_rows) {
+static void lsa_means_state_read(llama_io_read_i & io, int64_t n_rows,
+        const std::unordered_set<const ggml_tensor *> & filter, bool means_typed) {
     uint32_t nm = 0;
     int64_t  ring_n = 0, B = 0;
     io.read(&nm,     sizeof(nm));
@@ -1408,15 +1518,22 @@ static void lsa_means_state_read(llama_io_read_i & io, int64_t n_rows) {
     for (uint32_t i = 0; i < nm; ++i) {
         std::string name;
         int64_t dk = 0, dv = 0, nb = 0;
+        int32_t mtype = (int32_t) GGML_TYPE_F16;
         io.read_string(name);
         io.read(&dk, sizeof(dk));
         io.read(&dv, sizeof(dv));
         io.read(&nb, sizeof(nb));
-        if (dk <= 0 || dk > 65536 || dv <= 0 || dv > 65536 || nb <= 0 || nb > (n_rows + B - 1)/B) {
+        if (means_typed) {
+            io.read(&mtype, sizeof(mtype));
+        }
+        if (dk <= 0 || dk > 65536 || dv <= 0 || dv > 65536 || nb <= 0 || nb > (n_rows + B - 1)/B ||
+                (mtype != GGML_TYPE_F16 && mtype != GGML_TYPE_Q8_0) ||
+                dk % ggml_blck_size((ggml_type) mtype) != 0 || dv % ggml_blck_size((ggml_type) mtype) != 0) {
             throw std::runtime_error("corrupt LSA block-mean state layer");
         }
-        const size_t fp16 = sizeof(ggml_fp16_t);
-        const size_t nbytes = (size_t) nb*(dk + dv)*fp16 + (size_t) ring_n*(dk + dv)*fp16;
+        const size_t rk = ggml_row_size((ggml_type) mtype, dk);
+        const size_t rv = ggml_row_size((ggml_type) mtype, dv);
+        const size_t nbytes = (size_t) nb*(rk + rv) + (size_t) ring_n*(rk + rv);
         lsa_mean_entry * en = nullptr;
         if (on) {
             auto & s = lsa_idx();
@@ -1424,8 +1541,13 @@ static void lsa_means_state_read(llama_io_read_i & io, int64_t n_rows) {
             // several contexts can hold a cache of the same name (MTP drafter, a fit dry run before the forget hook):
             // the K restore that just ran touched this process's live one last
             for (auto & it : lsa_means()) {
+                if (!lsa_kcache_allowed(it.first, filter)) {
+                    continue;
+                }
                 auto & e = it.second;
                 if (e.km && e.kr && name == e.name && e.km->ne[0] == dk && e.vm->ne[0] == dv &&
+                        e.km->type == (ggml_type) mtype && e.vm->type == (ggml_type) mtype &&
+                        e.kr->type == (ggml_type) mtype && e.vr->type == (ggml_type) mtype &&
                         e.km->ne[1] >= nb && e.kr->ne[1] == ring_n && (!en || e.touch > en->touch)) {
                     en = &e;
                 }
@@ -1472,8 +1594,13 @@ void llama_lsa_warn_restore_dense(const char * why, uint32_t n_ok, uint32_t n) {
     }
 }
 
-void llama_lsa_idx_state_read(llama_io_read_i & io) {
+void llama_lsa_idx_state_read(llama_io_read_i & io,
+        const ggml_tensor * const * kcaches, size_t n_kcaches) {
     g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
+    std::unordered_set<const ggml_tensor *> filter;
+    if (kcaches != nullptr && n_kcaches > 0) {
+        filter.insert(kcaches, kcaches + n_kcaches);
+    }
     uint32_t magic = 0, version = 0, n = 0;
     int64_t  n_rows = 0;
     io.read(&magic, sizeof(magic));
@@ -1494,7 +1621,7 @@ void llama_lsa_idx_state_read(llama_io_read_i & io) {
         std::array<uint8_t, SHA256_DIGEST_SIZE> identity;
         io.read(&flags, sizeof(flags));
         io.read(identity.data(), identity.size());
-        if (flags & ~1u) {
+        if ((flags & ~3u) || ((flags & 2u) && !(flags & 1u))) {
             throw std::runtime_error("corrupt LSA index cache state flags");
         }
         if (on && identity != lsa_map_identity()) {
@@ -1533,6 +1660,9 @@ void llama_lsa_idx_state_read(llama_io_read_i & io) {
             // newest-touched entry of this name = the cache whose K restore just ran (see lsa_means_state_read)
             lsa_idx_entry * best = nullptr;
             for (auto & it : s.e) {
+                if (!lsa_kcache_allowed(it.first, filter)) {
+                    continue;
+                }
                 auto & en = it.second;
                 if (en.t && en.name == name && en.t->ne[0] == d_idx && en.t->ne[1] >= n_rows && en.t->ne[2] == n_head &&
                         en.t->type == (ggml_type) type && (!best || en.touch > best->touch)) {
@@ -1570,7 +1700,7 @@ void llama_lsa_idx_state_read(llama_io_read_i & io) {
                 (long long) n_rows, version);
     }
     if (flags & 1) {
-        lsa_means_state_read(io, n_rows);
+        lsa_means_state_read(io, n_rows, filter, (flags & 2) != 0);
     }
 }
 

@@ -321,6 +321,10 @@ static void test(void) {
         assert(common_card_preset_auto_pick("dense", 10240) == "10dense");
         assert(common_card_preset_auto_pick("dense", 8192) == "8dense");
         assert(common_card_preset_auto_pick("dense", 6144).empty());
+        assert(common_card_preset_auto_pick("qwen4", 12288) == "12qwen4");
+        assert(common_card_preset_auto_pick("qwen4", 10240) == "10qwen4");
+        assert(common_card_preset_auto_pick("qwen4", 8192) == "8qwen4");
+        assert(common_card_preset_auto_pick("qwen4", 6144).empty());
         assert(common_card_preset_auto_pick("", 24576).empty());
         assert(common_card_preset_auto_pick("nosuch", 24576).empty());
         {
@@ -341,11 +345,18 @@ static void test(void) {
             dense.model_path = "m.gguf"; dense.arch = "qwen35"; dense.n_layer = 64; dense.n_embd = 5120; dense.gpu_mib = {24576};
             common_card_preset_auto_input ink = dense;
             ink.arch = "inkling2_loop"; ink.n_layer = 24; ink.n_embd = 2304;
+            common_card_preset_auto_input q4 = dense;
+            q4.arch = "qwen4exp"; q4.n_layer = 40; q4.n_embd = 2048; q4.gpu_mib = {12288};
             std::string why;
             assert(common_card_preset_auto_resolve(dense, why) == "24dense" && why.find("smallest 24576 MiB") != std::string::npos);
             assert(common_card_preset_auto_resolve(ink, why) == "24ink");
             ink.arch = "inkling2";
             assert(common_card_preset_auto_resolve(ink, why) == "24ink");
+            assert(common_card_preset_auto_resolve(q4, why) == "12qwen4");
+            q4.gpu_mib = {10240};
+            assert(common_card_preset_auto_resolve(q4, why) == "10qwen4");
+            q4.gpu_mib = {8192};
+            assert(common_card_preset_auto_resolve(q4, why) == "8qwen4");
 
             // another model under the same architecture name (a small dense model loads as qwen35 too)
             auto other = dense; other.n_layer = 32; other.n_embd = 4096;
@@ -405,7 +416,7 @@ static void test(void) {
                 assert(selected.card_preset == name && selected.card_preset_ctx_default && selected.fit_params);
                 assert(selected.card_preset_headless == headless);
                 const int expected_ctx = name == "8dense" ? 204800 : name == "10dense" ?
-                        (headless ? 212992 : 180224) : name == "12dense" ? (headless ? 262144 : 196608) : 262144;
+                        (headless ? 212992 : 180224) : 262144;
                 assert(selected.n_ctx == expected_ctx);
                 if (name != "24dense") {
                     assert(selected.speculative.draft.vocab_map == "auto:65536");
@@ -433,6 +444,22 @@ static void test(void) {
                     assert(overridden.sampling.top_p == 0.9f && overridden.sampling.min_p == 0.1f);
                     assert(overridden.sampling.spec_lossy);
                     assert(overridden.speculative.draft.vocab_map == "none");
+                }
+            }
+        }
+        for (const std::string & name : std::vector<std::string>{"12qwen4", "10qwen4", "8qwen4"}) {
+            for (const auto & args : std::vector<std::vector<std::string>>{
+                    {"--preset", name}, {name}, {"--preset", name, "headless"},
+                    {name, "headless"}, {name + "-headless"}, {"--preset", name + "-headless"}}) {
+                common_params selected;
+                assert(parse_card(args, selected));
+                const bool headless = args.back() == "headless" || string_ends_with(args.back(), "-headless");
+                assert(selected.card_preset == name && selected.card_preset_ctx_default && selected.fit_params);
+                assert(selected.card_preset_headless == headless);
+                assert(selected.n_ctx == (name == "8qwen4" ? 212992 : 262144));
+                assert(selected.n_parallel == 1 && selected.n_ubatch == 512 && selected.n_batch == 4096);
+                for (size_t target : selected.fit_params_target) {
+                    assert(target == size_t(headless ? 500 : 1024) * 1024 * 1024);
                 }
             }
         }
@@ -526,10 +553,11 @@ static void test(void) {
             common_params multi;
             assert(parse_card({"-np", std::to_string(slots), "--preset", "24dense"}, multi));
             assert(multi.n_parallel == slots && multi.kv_unified && multi.speculative.draft.n_min == 4);
-            // DRAFTCAP default (unless a cap env is set in the test's environment): window = min(slot ctx 262144, 262144)
-            // = full (0); the fit may step down to 65536, 16384, then the preset's 4096
+            // DRAFTCAP default budget (unless a cap env is set): 2u=300K (149504/slot), 3u=350K (116736/slot), 4u=400K (100352/slot);
+            // the fit may step down to 65536, 16384, then the preset's 4096
             const bool cap_env = !common_get_env("LLAMA_DRAFT_WINDOW_CAP").empty() || !common_get_env("LLAMA_PRESET_MU_WIN0").empty();
-            assert(cap_env || (multi.speculative.draft.attn_window == 0 &&
+            const int want_w = slots == 2 ? 149504 : (slots == 3 ? 116736 : 100352);
+            assert(cap_env || (multi.speculative.draft.attn_window == want_w &&
                                multi.draft_window_ladder == std::vector<int32_t>({65536, 16384, 4096})));
             assert(multi.gdn_replay);
             assert(multi.speculative.draft.n_max == 5 && multi.speculative.draft.n_min_adaptive == 4);
@@ -537,9 +565,9 @@ static void test(void) {
             assert(!(multi.speculative.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP));
         }
         {
-            // DRAFTCAP (Jake 12-04): default --spec-draft-window = min(slot ctx, 262144) with no preset or a 24 GB preset;
-            // a window equal to the slot ctx is kept as 0 (full). LLAMA_DRAFT_WINDOW_CAP=N sets the cap, =off/0/false/no
-            // (or LLAMA_PRESET_MU_WIN0=off) keeps the pre-cap windows. The ladder = the fit's step-down, old window last.
+            // DRAFTCAP default drafter KV budget across slots: 1u=250K (249856), 2u=300K (149504/u), 3u=350K (116736/u),
+            // 4+u=400K/np (100352/u at 4u, 50176/u at 8u, floor 4096). A window >= slot ctx is kept as 0 (full).
+            // LLAMA_DRAFT_WINDOW_CAP=N sets the cap, =off/0/false/no (or LLAMA_PRESET_MU_WIN0=off) keeps pre-cap windows.
             const std::string cap_saved  = common_get_env("LLAMA_DRAFT_WINDOW_CAP");
             const std::string win0_saved = common_get_env("LLAMA_PRESET_MU_WIN0");
             auto window = [&](std::vector<std::string> args) {
@@ -552,7 +580,8 @@ static void test(void) {
             common_set_env("LLAMA_PRESET_MU_WIN0", "");
             for (int slots : {2, 3, 4}) {
                 const common_params p = window({"-np", std::to_string(slots), "--preset", "24dense"});
-                assert(p.speculative.draft.attn_window == 0 && p.draft_window_ladder == L({65536, 16384, 4096}));
+                const int want_w = slots == 2 ? 149504 : (slots == 3 ? 116736 : 100352);
+                assert(p.speculative.draft.attn_window == want_w && p.draft_window_ladder == L({65536, 16384, 4096}));
                 assert(p.gdn_replay && p.kv_unified && p.n_ubatch == 1024);
             }
             // one-slot 24dense already drafts with full attention: nothing changes, no ladder
@@ -569,11 +598,11 @@ static void test(void) {
                 const common_params p16 = window({"--preset", "16dense"});
                 assert(p16.speculative.draft.attn_window == 2048 && p16.draft_window_ladder.empty());
             }
-            // a slot ctx above the cap gives a 262144 window (still larger than the old 4096: ladder kept); one slot on a
+            // a slot ctx above the cap gives the per-slot budget window (still larger than the old 4096: ladder kept); one slot on a
             // SJ-KVaRN trunk keeps full attention (the SJ-KVaRN draft cache takes no window)
             {
                 const common_params big = window({"-np", "2", "--preset", "24dense", "-c", "400000"});
-                assert(big.speculative.draft.attn_window == 262144 && big.draft_window_ladder == L({65536, 16384, 4096}));
+                assert(big.speculative.draft.attn_window == 149504 && big.draft_window_ladder == L({65536, 16384, 4096}));
                 const common_params big1 = window({"--preset", "24dense", "-c", "400000"});
                 assert(big1.speculative.draft.attn_window == 0 && big1.draft_window_ladder.empty());
                 common_set_env("LLAMA_DRAFT_WINDOW_CAP", "100000");
@@ -583,7 +612,7 @@ static void test(void) {
             }
             for (const char * on : {"on", "true", "yes", "ON"}) {
                 common_set_env("LLAMA_DRAFT_WINDOW_CAP", on);
-                assert(window({"-np", "2", "--preset", "24dense"}).speculative.draft.attn_window == 0);
+                assert(window({"-np", "2", "--preset", "24dense"}).speculative.draft.attn_window == 149504);
             }
             for (const char * off : {"off", "0", "false", "no", "OFF"}) {
                 common_set_env("LLAMA_DRAFT_WINDOW_CAP", off);
@@ -602,15 +631,27 @@ static void test(void) {
                 assert(dft.speculative.draft.attn_window == 0 && dft.draft_window_ladder.empty());
                 const common_params none = window({"-m", "model_file.gguf", "-c", "400000", "-np", "2", "--kv-unified"});
                 assert(none.speculative.draft.attn_window == 0 && none.draft_window_ladder.empty());
-                const common_params mtp = window({"-m", "model_file.gguf", "-c", "400000", "-np", "2", "--kv-unified",
-                                                  "--spec-type", "draft-mtp"});
-                assert(mtp.speculative.draft.attn_window == 262144 && mtp.draft_window_ladder.empty());
+                const common_params mtp2 = window({"-m", "model_file.gguf", "-c", "400000", "-np", "2", "--kv-unified",
+                                                   "--spec-type", "draft-mtp"});
+                assert(mtp2.speculative.draft.attn_window == 149504 && mtp2.draft_window_ladder.empty());
+                const common_params mtp4 = window({"-m", "model_file.gguf", "-c", "1228800", "-np", "4",
+                                                   "--spec-type", "draft-mtp-adaptive"});
+                assert(mtp4.speculative.draft.attn_window == 100352 && mtp4.draft_window_ladder.empty());
+                const common_params mtp8 = window({"-m", "model_file.gguf", "-c", "1048576", "-np", "8",
+                                                   "--spec-type", "draft-mtp-adaptive"});
+                assert(mtp8.speculative.draft.attn_window == 50176 && mtp8.draft_window_ladder.empty());
+                const common_params mtp4_small = window({"-m", "model_file.gguf", "-c", "212992", "-np", "4",
+                                                         "--spec-type", "draft-mtp-adaptive"});
+                assert(mtp4_small.speculative.draft.attn_window == 0 && mtp4_small.draft_window_ladder.empty());
+                const common_params mtp4_expl = window({"-m", "model_file.gguf", "-c", "1228800", "-np", "4",
+                                                        "--spec-type", "draft-mtp-adaptive", "--spec-draft-window", "65536"});
+                assert(mtp4_expl.speculative.draft.attn_window == 65536 && mtp4_expl.draft_window_ladder.empty());
             }
-            // DSpark and an MTP draft file: capped only above 262144 slot ctx (full otherwise), no ladder
+            // DSpark and an MTP draft file: capped only above per-slot budget (full otherwise), no ladder
             {
                 const common_params ds = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-dspark",
                                                  "-c", "400000", "-np", "1"});
-                assert(ds.speculative.draft.dspark_window == 262144 && ds.draft_window_ladder.empty());
+                assert(ds.speculative.draft.dspark_window == 249856 && ds.draft_window_ladder.empty());
                 const common_params ds_small = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-dspark",
                                                        "-c", "200000", "-np", "1"});
                 assert(ds_small.speculative.draft.dspark_window == 0);
@@ -619,10 +660,10 @@ static void test(void) {
                 assert(ds_expl.speculative.draft.dspark_window == 8192);
                 const common_params mf = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-mtp",
                                                  "-c", "400000", "-np", "1"});
-                assert(mf.speculative.draft.file_mtp_window == 262144 && mf.speculative.draft.attn_window == 0);
+                assert(mf.speculative.draft.file_mtp_window == 249856 && mf.speculative.draft.attn_window == 0);
                 llama_context_params cp = llama_context_default_params();
                 common_speculative_mtp_file_cparams(mf, cp);
-                assert(cp.draft_attn_window == 262144 && cp.draft_attn_sink == 128);
+                assert(cp.draft_attn_window == 249856 && cp.draft_attn_sink == 128);
                 const common_params mf_small = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-mtp",
                                                        "-c", "200000", "-np", "1"});
                 assert(mf_small.speculative.draft.file_mtp_window == 0);
@@ -726,7 +767,7 @@ static void test(void) {
         assert(!parse_card({"24dense", "--preset", "10dense"}, invalid));
         common_params tiny;
         assert(parse_card({"--preset", "8dense"}, tiny));
-        assert(tiny.n_ctx == 204800 && tiny.n_ubatch == 512);
+        assert(tiny.n_ctx == 204800 && tiny.n_ubatch == 384);
         assert(tiny.cache_type_k == GGML_TYPE_F16 && tiny.cache_type_v == GGML_TYPE_F16);
         assert(tiny.sj_kvarn_bits_k == 3 && tiny.sj_kvarn_bits_v == 3);
         assert(tiny.sj_kvarn_body_type == GGML_TYPE_I16);
@@ -787,6 +828,8 @@ static void test(void) {
                 if (name == "16dense") {
                     assert(std::getenv("LLAMA_LSA_RESIDENT_MIB") == nullptr);
                     assert(std::getenv("GGML_CUDA_LSA_RESIDENT_STAGE") == nullptr);
+                } else if (name == "12dense") {
+                    assert(std::string(std::getenv("LLAMA_LSA_RESIDENT_MIB")) == (headless ? "300.0" : "180.0"));
                 }
                 for (const auto & key : env_keys) {
                     unsetenv(key.c_str());
@@ -863,6 +906,9 @@ static void test(void) {
         assert(common_card_preset_lsa_map_missing().empty());
         std::filesystem::remove(tiny_dir / "lsa-qwen38-27b-d2048.gguf");
         assert(std::string(std::getenv("LLAMA_LSA_MEAN_CHUNKS")) == "1");
+        assert(std::string(std::getenv("LLAMA_LSA_MEAN_Q8")) == "1");
+        assert(std::string(std::getenv("LLAMA_LSA_FUSED_COMP")) == "1");
+        assert(std::string(std::getenv("LLAMA_LSA_RING_ROWS")) == "256");
         assert(std::string(std::getenv("LLAMA_RESERVE_VERIFY_ROWS")) == "7");
         assert(!std::getenv("GGML_CUDA_DISABLE_GRAPHS"));
         assert(std::string(std::getenv("GGML_ALLOC_GROW_PCT")) == "1");
@@ -2316,7 +2362,124 @@ static void test(void) {
             assert(p_ini.n_parallel_explicit && p_ini.n_parallel == 2);
         }
 
+        // Generalized QSA CLOCK capability discovery across architectures (deepseek4, deepseek41, custom QSA metadata)
+        {
+            auto write_qsa = [&](const char * fname, const char * arch, uint32_t dk, const std::vector<uint32_t> * ratios, uint32_t top_k) {
+                const std::string p = (tmp_dir / fname).string();
+                struct gguf_context * g = gguf_init_empty();
+                gguf_set_val_str(g, "general.architecture", arch);
+                gguf_set_val_u32(g, (std::string(arch) + ".attention.key_length").c_str(), dk);
+                gguf_set_val_u32(g, (std::string(arch) + ".attention.value_length").c_str(), dk);
+                if (ratios != nullptr) {
+                    gguf_set_arr_data(g, (std::string(arch) + ".attention.compress_ratios").c_str(), GGUF_TYPE_UINT32, ratios->data(), ratios->size());
+                }
+                if (top_k > 0) {
+                    gguf_set_val_u32(g, (std::string(arch) + ".attention.indexer_top_k").c_str(), top_k);
+                }
+                gguf_write_to_file(g, p.c_str(), /*only_meta=*/true);
+                gguf_free(g);
+                return p;
+            };
+            const std::vector<uint32_t> ratios_qsa   = {0, 0, 4, 4};
+            const std::vector<uint32_t> ratios_mixed = {0, 2, 4, 4};
+            const std::vector<uint32_t> ratios_none  = {0, 0, 0, 0};
+            const std::string ds4_256     = write_qsa("ds4_256.gguf", "deepseek4", 256, &ratios_qsa, 2048);
+            const std::string ds41_256    = write_qsa("ds41_256.gguf", "deepseek41", 256, nullptr, 0);
+            const std::string custom_qsa  = write_qsa("custom_qsa.gguf", "futureqsa", 256, &ratios_qsa, 4096);
+            const std::string mixed_qsa   = write_qsa("mixed_qsa.gguf", "futureqsa", 256, &ratios_mixed, 2048);
+            const std::string q4_no_qsa   = write_qsa("q4_noqsa.gguf", "qwen4exp", 256, &ratios_none, 0);
+            const std::string ds4_512     = write_qsa("ds4_512.gguf", "deepseek4", 512, &ratios_qsa, 2048);
+
+            assert(common_gguf_qsa_clock_capable(common_get_gguf_info(ds4_256)));
+            assert(common_gguf_qsa_clock_capable(common_get_gguf_info(ds41_256)));
+            assert(common_gguf_qsa_clock_capable(common_get_gguf_info(custom_qsa)));
+            assert(!common_gguf_qsa_clock_capable(common_get_gguf_info(mixed_qsa)));
+            assert(!common_gguf_qsa_clock_capable(common_get_gguf_info(q4_no_qsa)));
+            assert(!common_gguf_qsa_clock_capable(common_get_gguf_info(ds4_512)));
+            assert(common_get_gguf_info(custom_qsa).indexer_top_k == 4096);
+
+            // Multi-user (-np 4) CLOCK paged KV stays active on generalized QSA arches with SJ-KVaRN 4/4
+            common_params p_ds4_mu;
+            std::vector<std::string> a_ds4_mu = {"binary_name", "-m", ds4_256, "-ctk", "sjkvarn4", "-ctv", "sjkvarn4", "-np", "4", "-c", "524288"};
+            assert(common_params_parse(a_ds4_mu.size(), list_str_to_char(a_ds4_mu).data(), p_ds4_mu, LLAMA_EXAMPLE_SERVER));
+            assert(common_context_params_to_llama(p_ds4_mu).kv_gpu_tokens == expected_kv_gpu);
+
+            // Custom QSA arch with indexer_top_k=4096 automatically raises minimum CLOCK cells above 32768
+            common_params p_custom_mu;
+            std::vector<std::string> a_custom_mu = {"binary_name", "-m", custom_qsa, "-ctk", "sjkvarn4", "-ctv", "sjkvarn4", "-np", "2", "-c", "524288"};
+            assert(common_params_parse(a_custom_mu.size(), list_str_to_char(a_custom_mu).data(), p_custom_mu, LLAMA_EXAMPLE_SERVER));
+            const uint32_t expected_custom_tok = expected_kv_gpu > 0
+                ? common_qsa_clock_min_cells(p_custom_mu.sj_kvarn_sink, p_custom_mu.sj_kvarn_tail, p_custom_mu.sj_kvarn_tail_max, 4096)
+                : 0u;
+            assert(expected_custom_tok == (expected_kv_gpu > 0 ? 45056u : 0u));
+            assert(common_context_params_to_llama(p_custom_mu).kv_gpu_tokens == expected_custom_tok);
+
+            // Non-QSA qwen4exp (compress_ratios all 0) disables CLOCK paging cleanly
+            common_params p_no_qsa;
+            std::vector<std::string> a_no_qsa = {"binary_name", "-m", q4_no_qsa, "-np", "2", "-c", "524288"};
+            assert(common_params_parse(a_no_qsa.size(), list_str_to_char(a_no_qsa).data(), p_no_qsa, LLAMA_EXAMPLE_SERVER));
+            assert(common_context_params_to_llama(p_no_qsa).kv_gpu_tokens == 0);
+        }
+
         std::filesystem::remove_all(tmp_dir);
+    }
+
+    // --spec-hybrid-ngram / --no-spec-hybrid-ngram / LLAMA_ARG_SPEC_HYBRID_NGRAM / LLAMA_SPEC_HYBRID_NGRAM
+    {
+        printf("test-arg-parser: test --spec-hybrid-ngram\n");
+        unsetenv("LLAMA_ARG_SPEC_HYBRID_NGRAM");
+        unsetenv("LLAMA_ARG_NO_SPEC_HYBRID_NGRAM");
+        unsetenv("LLAMA_SPEC_HYBRID_NGRAM");
+        {
+            common_params p;
+            std::vector<std::string> args = {"binary_name"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.hybrid_ngram == -1);
+            assert(!(p.speculative.user_set & COMMON_PARAMS_SPECULATIVE_USER_HYBRID_NGRAM));
+        }
+        {
+            common_params p;
+            std::vector<std::string> args = {"binary_name", "--spec-hybrid-ngram"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.hybrid_ngram == 1);
+            assert(p.speculative.user_set & COMMON_PARAMS_SPECULATIVE_USER_HYBRID_NGRAM);
+        }
+        {
+            common_params p;
+            std::vector<std::string> args = {"binary_name", "--no-spec-hybrid-ngram"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.hybrid_ngram == 0);
+            assert(p.speculative.user_set & COMMON_PARAMS_SPECULATIVE_USER_HYBRID_NGRAM);
+        }
+        {
+            common_set_env("LLAMA_ARG_SPEC_HYBRID_NGRAM", "1");
+            common_params p;
+            std::vector<std::string> args = {"binary_name"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.hybrid_ngram == 1);
+            common_params p_off;
+            std::vector<std::string> args_off = {"binary_name", "--no-spec-hybrid-ngram"};
+            assert(common_params_parse(args_off.size(), list_str_to_char(args_off).data(), p_off, LLAMA_EXAMPLE_SERVER));
+            assert(p_off.speculative.hybrid_ngram == 0);
+            unsetenv("LLAMA_ARG_SPEC_HYBRID_NGRAM");
+        }
+        {
+            common_set_env("LLAMA_SPEC_HYBRID_NGRAM", "0");
+            common_params p;
+            std::vector<std::string> args = {"binary_name"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.hybrid_ngram == -1); // resolved by speculative init via LLAMA_SPEC_HYBRID_NGRAM
+            p.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH };
+            assert(common_speculative_hybrid_ngram_max(&p.speculative) == 0);
+            common_params p_on;
+            std::vector<std::string> args_on = {"binary_name", "--spec-hybrid-ngram"};
+            assert(common_params_parse(args_on.size(), list_str_to_char(args_on).data(), p_on, LLAMA_EXAMPLE_SERVER));
+            p_on.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH };
+            assert(common_speculative_hybrid_ngram_max(&p_on.speculative) > 0);
+            unsetenv("LLAMA_SPEC_HYBRID_NGRAM");
+            // Default ON when unset
+            assert(common_speculative_hybrid_ngram_max(&p.speculative) > 0);
+        }
     }
 
     printf("test-arg-parser: test download functions\n\n");

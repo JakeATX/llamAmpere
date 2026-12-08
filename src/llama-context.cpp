@@ -2282,6 +2282,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             // so the worst-case graph (masks, relative positions) is sized for that cap like a separate stream
             if (auto * kv = llama_sj_kvarn_cache(memory.get())) {
                 kv->set_reserve_cap(params.n_ctx_seq_cap);
+                if (auto * hy = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+                    if (auto * idx = hy->get_mem_idx()) {
+                        idx->set_reserve_cap(params.n_ctx_seq_cap);
+                    }
+                }
                 const uint32_t cap = kv->get_reserve_cap();
                 LLAMA_LOG_INFO("%s: graph reserve sized over %u of %u cells per sequence (largest --slot-ctx cap)\n",
                         __func__, cap, cparams.n_ctx_seq);
@@ -2551,7 +2556,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             const bool ploan = ink_rows_cap && !kv_stream_phase_arena.configured &&
                     llama_ink_stream::wanted(model);
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size,
-                    cparams.moe_cache_cpu_share, ploan);
+                    cparams.moe_cache_cpu_share, ploan, cparams.moe_prefetch);
             if (moe_cache->size() == 0) {
                 moe_cache.reset();
             } else {
@@ -2862,6 +2867,7 @@ llama_context::~llama_context() {
     if (gdn_fold.backend) { ggml_backend_free(gdn_fold.backend); gdn_fold.backend = nullptr; }
     if (sched && (ckpt_async[0].pending || ckpt_async[1].pending)) { ggml_backend_sched_synchronize(sched.get()); } // [CKPTASYNC] no copy lands in freed staging
     for (auto & c : ckpt_async) { if (c.buf) { ggml_backend_buffer_free(c.buf); } if (c.ev) { ggml_backend_event_free(c.ev); } }
+    pf_upload.free_all(sched.get()); // [PF-WAVE1] drain & free pinned upload staging before backends go away
     if (ink_stream) {
         ink_stream->disarm(); // its copy stream and events go before the backends
         ink_stream.reset();
@@ -2916,6 +2922,17 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     sched_sync_pending = true;
     synchronize();
+    // [V082-TOOLSAMP] Release GPU snapshot and fallback allocator after synchronize() and before backends tear down
+    {
+        std::lock_guard<std::mutex> lk(last_logits.fb_mtx);
+        last_logits.fb_gf = nullptr;
+        last_logits.fb_allocr.reset();
+        last_logits.fb_ctx.reset();
+        last_logits.snap_buf.reset();
+        last_logits.snap_ctx.reset();
+        last_logits.snap_tensor  = nullptr;
+        last_logits.snap_backend = nullptr;
+    }
     if (ev_h_nextn_written_recorded && ev_h_nextn_written) {
         ggml_backend_event_synchronize(ev_h_nextn_written.get());
         ev_h_nextn_written_recorded = false;
@@ -8638,10 +8655,17 @@ build_graph:
     // LLAMA_DSPINE_PIPE>0 (opt-in): a DSpine/DFlash2 drafter keeps its feature-inject graph (slot 0) apart from the draft graph (slot 1).
     // Matches common/speculative.cpp (is_dflash2 = dflash_selector_top_k > 0, which sets logits=false on draft too).
     const bool is_dflash2_model   = model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_selector_top_k > 0;
-    const bool dflash_split_slots = dspine_pipe_mode() > 0 && is_dflash2_model;
+    // [DFLASH2] LLAMA_DFLASH2_PLAN_SLOTS (default on, =0 off): split inject (slot 0 + slots 2..25) and draft
+    // (slot 1 + slots 26..40) scheduler plans so varying accept widths / block depths reuse CUDA graphs cleanly.
+    static const bool dflash2_plan_slots_env = [] {
+        const char * v = getenv("LLAMA_DFLASH2_PLAN_SLOTS");
+        return v == nullptr || strcmp(v, "0") != 0;
+    }();
+    const bool dflash_split_slots = (dspine_pipe_mode() > 0 || dflash2_plan_slots_env) && is_dflash2_model;
     const int  want_slot          = dflash_split_slots ? ((ubatch.embd || ubatch.embd_row) ? 0 : 1) : (n_outputs > 0 ? 1 : 0);
     const bool use_plan_slots = (plan_slots_env &&
-        (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || (dspark_plan_slots_env && model.arch == LLM_ARCH_DFLASH))) || use_vgraph;
+        (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || (dspark_plan_slots_env && model.arch == LLM_ARCH_DFLASH) ||
+         (dflash2_plan_slots_env && is_dflash2_model))) || use_vgraph;
     if (use_plan_slots && !graph_reuse_disable && !b1_cur.active &&
             !cparams.pipeline_parallel) {
         if (gf_res_prev_active == nullptr) {
@@ -8671,10 +8695,26 @@ build_graph:
             //   slots 18..33 = standalone catch-up (n_outputs=0, width 1..16)
             //   slot 1       = sequential draft steps 1..N (n_outputs=1, h_device)
             want = (n_outputs == 1 ? 1 : 17) + (int) ubatch.n_tokens;
-        } else if (llama_q4s_pipestop_enabled() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                !cparams.mtp_chain && n_outputs == 0 && ubatch.n_tokens >= 2 && ubatch.n_tokens <= 16) {
-            // Q4S-PIPESTOP: keep one allocated catch-up graph per verify width (slots 2..16; slot 0 = prompt/other, slot 1 = draft)
+        } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                !cparams.mtp_chain && !(llama_q4s_win_enabled() && model.arch == LLM_ARCH_QWEN4EXP) &&
+                n_outputs == 0 && ubatch.n_tokens >= 2 && ubatch.n_tokens <= 32 &&
+                [] {
+                    static const int env_mode = [] {
+                        const char * v = getenv("LLAMA_MTP_CATCHUP_PLAN_SLOTS");
+                        return v == nullptr ? -1 : (strcmp(v, "0") == 0 ? 0 : 1);
+                    }();
+                    return env_mode == 1 || (env_mode < 0); // default on; LLAMA_MTP_CATCHUP_PLAN_SLOTS=0 disables
+                }()) {
+            // Keep one allocated catch-up graph plan per accept width (slots 2..32; slot 0 = prompt/other, slot 1 = draft;
+            // shares the exact same GPU compute buffer, eliminating multi-user catch-up n_diff reallocations).
             want = (int) ubatch.n_tokens;
+        } else if (dflash2_plan_slots_env && is_dflash2_model && !cparams.training) {
+            if ((ubatch.embd || ubatch.embd_row) && ubatch.n_tokens >= 1 && ubatch.n_tokens <= 24) {
+                want = 1 + (int) ubatch.n_tokens; // slots 2..25: DFlash2 KV injection widths 1..24
+            } else if (!(ubatch.embd || ubatch.embd_row) && ubatch.token && n_outputs == 0 &&
+                    ubatch.n_tokens >= 2 && ubatch.n_tokens <= 16) {
+                want = 24 + (int) ubatch.n_tokens; // slots 26..40: DFlash2 draft block widths 2..16
+            }
         } else if (dgraph_env && model.arch == LLM_ARCH_DFLASH && !dflash_split_slots) {
             if (want_slot == 0 && (ubatch.embd || ubatch.embd_row) && ubatch.n_tokens >= 1 && ubatch.n_tokens <= 8) {
                 want = 7 + (int) ubatch.n_tokens;
@@ -8684,20 +8724,25 @@ build_graph:
         }
         if (ggml_backend_sched_plan_select(sched.get(), want)) {
             dg_slot = want >= 2 && !use_vgraph ? want : -1;
-            if (dg_slot > 0 && model.arch == LLM_ARCH_DFLASH) {
+            if (dg_slot > 0 && is_dflash2_model) {
+                static std::atomic<int> dflash2_slots_logged{-1};
+                if (llama_log_once(dflash2_slots_logged)) {
+                    LLAMA_LOG_INFO("%s: [DFLASH2] per-width CUDA graph plan slots enabled (inject slots 2..25, draft slots 26..40)\n", __func__);
+                }
+            } else if (dg_slot > 0 && model.arch == LLM_ARCH_DFLASH) {
                 static std::atomic<int> dgraph_logged{-1};
                 if (llama_log_once(dgraph_logged)) {
                     LLAMA_LOG_INFO("%s: DSpark DGRAPH ENGAGED (LLAMA_DSPARK_DGRAPH=1): one kept drafter graph per inject row count / walk depth\n", __func__);
                 }
-            } else if (llama_q4s_win_enabled() && dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
+            } else if (llama_q4s_win_enabled() && model.arch == LLM_ARCH_QWEN4EXP && dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
                 static std::atomic<int> win_dft_slots_logged{-1};
                 if (llama_log_once(win_dft_slots_logged)) {
                     LLAMA_LOG_INFO("%s: [Q4S-WIN] MTP per-width CUDA graph plan slots enabled (slots 2..33)\n", __func__);
                 }
-            } else if (llama_q4s_pipestop_enabled() && dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
+            } else if (dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
                 static std::atomic<int> catchup_slots_logged{-1};
                 if (llama_log_once(catchup_slots_logged)) {
-                    LLAMA_LOG_INFO("%s: [Q4S-PIPESTOP] MTP per-width catch-up graph plan slots enabled (slots 2..16)\n", __func__);
+                    LLAMA_LOG_INFO("%s: MTP per-width catch-up graph plan slots enabled (slots 2..32; LLAMA_MTP_CATCHUP_PLAN_SLOTS=0 disables)\n", __func__);
                 }
             } else if (dg_slot >= 2 && model.arch == LLM_ARCH_QWEN4EXP) {
                 static std::atomic<int> chain_slots_logged{-1};
@@ -8713,6 +8758,8 @@ build_graph:
             gf_res_prev_epoch  = valid ? plan_epoch[want] : 0;
         } else {
             plan_res.fill(nullptr);
+            gf_res_prev_active = nullptr;
+            gf_res_prev_epoch  = 0;
         }
     }
     auto * res = vg_slot > 0 ? get_gf_res_vg(vg_slot)
@@ -8941,6 +8988,10 @@ build_graph:
             compute_peer->ev_peer_h_nextn_only = false;
             compute_peer_synced = true;
         }
+    } else if (compute_is_shared() && compute_peer->sched && compute_peer->sched_sync_pending) {
+        // Order against any shared-buffer peer before async H2D writes device inputs on our stream.
+        sync_compute_peer();
+        compute_peer_synced = true;
     }
     // set the input data for the input tensors
     {
@@ -9513,22 +9564,25 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         ub_bound_next = 0;
         return true;
     }
-    bool alone = batch != nullptr;
+    bool single_seq_batch = batch != nullptr;
     llama_seq_id seq = -1;
     const std::vector<llama_batch_ext::token> empty_tokens;
     const auto & tokens = batch ? batch->tokens : empty_tokens;
     for (const auto & token : tokens) {
         if (token.seq_ids.size() != 1) {
-            alone = false;
+            single_seq_batch = false;
+            seq = -1;
             break;
         }
         const llama_seq_id current = *token.seq_ids.begin();
         if (seq >= 0 && current != seq) {
-            alone = false;
+            single_seq_batch = false;
+            seq = -1;
             break;
         }
         seq = current;
     }
+    bool alone = single_seq_batch;
     for (llama_seq_id s = 0; s < (llama_seq_id) n_seq_max() && alone; ++s) {
         alone = s == seq || memory->seq_pos_max(s) < 0;
     }
@@ -9555,9 +9609,16 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             }
             ink_loan_chunk_n = 0;
         }
-        const bool stream_call = alone && n_tokens > stream_min && phase != LLAMA_DECODE_PHASE_GENERATION;
+        // Allow INKSTREAM on multi-slot prompts even when idle/other slots hold KV history (fixes Wave-2 prefill cliff);
+        // LLAMA_INK_STREAM_MU=0 restores strict single-occupied-slot gating.
+        static const bool ink_stream_mu = [] {
+            const char * e = getenv("LLAMA_INK_STREAM_MU");
+            return !e || !e[0] || atoi(e) != 0;
+        }();
+        const bool stream_call = (alone || (ink_stream_mu && batch != nullptr)) &&
+                n_tokens > stream_min && phase != LLAMA_DECODE_PHASE_GENERATION;
         if (stream_call && !ink_stream->armed() && ink_stream->ok() && ink_stream_fails < 2) {
-            ink_stream_take(n_tokens, seq);
+            ink_stream_take(n_tokens, single_seq_batch ? seq : -1);
         } else if (ink_stream->armed() && !stream_call && (n_tokens <= 32 || phase == LLAMA_DECODE_PHASE_GENERATION)) {
             ink_refill = ink_stream_release(n_tokens == 0 ? "scratch return" : "writing call");
         }
@@ -9958,23 +10019,31 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         const char * e = getenv("LLAMA_UB_KEEP");
         return e && e[0] ? (e[0] == '1' ? 1 : 0) : -1;
     }();
-    bool small_card_vram = false;
-    for (ggml_backend_t backend : backend_ptrs) {
-        if (backend == backend_tsplit_sampler) {
-            continue;
+    bool ub_keep = false;
+    if (ub_keep_env >= 0) {
+        ub_keep = (ub_keep_env == 1);
+    } else if (model.hparams.n_expert == 0) {
+        if (small_card_vram_cache < 0) {
+            bool small_card_vram = false;
+            for (ggml_backend_t backend : backend_ptrs) {
+                if (backend == backend_tsplit_sampler) {
+                    continue;
+                }
+                auto dev = ggml_backend_get_device(backend);
+                if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    continue;
+                }
+                size_t free_b = 0, total_b = 0;
+                ggml_backend_dev_memory(dev, &free_b, &total_b);
+                if (total_b > 0 && total_b < ((size_t) 16u << 30)) {
+                    small_card_vram = true;
+                    break;
+                }
+            }
+            small_card_vram_cache = small_card_vram ? 1 : 0;
         }
-        auto dev = ggml_backend_get_device(backend);
-        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
-            continue;
-        }
-        size_t free_b = 0, total_b = 0;
-        ggml_backend_dev_memory(dev, &free_b, &total_b);
-        if (total_b > 0 && total_b < ((size_t) 16u << 30)) {
-            small_card_vram = true;
-            break;
-        }
+        ub_keep = (small_card_vram_cache == 0);
     }
-    const bool ub_keep = ub_keep_env >= 0 ? ub_keep_env == 1 : (model.hparams.n_expert == 0 && !small_card_vram);
     // fork F1 (V07QW): a short single-sequence prompt on the target (a chat or agent follow-up after a long turn)
     // keeps the writing scratch and runs as ceil(n / decode_rows) writing-sized ubatches through the expert cache,
     // the same path a follow-up of at most decode_rows tokens already takes. Growing to 512 rows for it lent cache
@@ -10081,10 +10150,11 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         if (g_pp_overlap_active.load(std::memory_order_acquire) > 0) {
             rows = std::min(rows, pp_overlap_rows()); // PP-1: the refill owns the rest of the card
         }
-    } else if (ubdefault && alone && dynamic_ubatch && sched_cache_mode == 0 && !moe_cache && n_tokens > 512 &&
+    } else if (ubdefault && single_seq_batch && dynamic_ubatch && sched_cache_mode == 0 && !moe_cache && n_tokens > 512 &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !b1_cache_device_active) {
-        // fork UBDEFAULT: without an expert cache any prompt above 512 rows runs at its own size (rounded up to 512)
-        // up to the ceiling; the exact fit below steps it down when memory is short.
+        // fork UBDEFAULT: without an expert cache any single-sequence prompt above 512 rows runs at its own size
+        // (rounded up to 512) up to the ceiling — even when other slots already hold KV cells (multi-user prefill);
+        // ub_fit_rows below strictly bounds rows to free VRAM / ceiling.
         // fork Q418 (UBTOP): with the keep on, ask for the ceiling instead, so one owned reserve serves every prompt and
         // reply: each new size cost a full re-reserve (0.35-0.7 s; P76 cold 1,023 / 1,165 / 2,044-token reads 1151 /
         // 1016 / 1139 tok/s vs 1903 / 1773 / 1895 in v0.7.5.2). The exact fit still steps down near full context.
@@ -10301,6 +10371,68 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 }
                 grow = grow && free > margin && extra + (size_t(64) << 20) < double(free - margin);
             }
+            // Before cutting the dynamic prompt ceiling on a prompt transition, trim idle CUDA pool memory once
+            // so cached temporaries from a prior turn's decode/prefill never cause a permanent Turn-2+ ub drop.
+            if (gpu && !ink_armed && cut && prompt) {
+                bool synced = false;
+                bool trimmed_any = false;
+                for (auto backend : backend_ptrs) {
+                    if (backend == backend_tsplit_sampler) { continue; }
+                    auto dev = ggml_backend_get_device(backend);
+                    if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+                    auto reg   = ggml_backend_dev_backend_reg(dev);
+                    auto reset = (bool (*)(ggml_backend_t))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
+                    auto trim  = (size_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
+                    if (reset && trim) {
+                        if (!synced) {
+                            synced = true;
+                            synchronize();
+                            detach_compute_borrower();
+                            for (auto & res : gf_res_prev) { if (res) { res->reset(); } }
+                            gf_res_prev_active = nullptr;
+                        }
+                        if (reset(backend) && trim(backend) > 0) {
+                            trimmed_any = true;
+                        }
+                    }
+                }
+                if (trimmed_any) {
+                    cut = false;
+                    low_any = false;
+                    grow = true;
+                    cut_free = 0.0; cut_need = 0.0; cut_alloc = 0;
+                    for (size_t bi = 0; bi < backend_ptrs.size(); ++bi) {
+                        if (backend_ptrs[bi] == backend_tsplit_sampler) { continue; }
+                        auto backend = backend_ptrs[bi];
+                        auto dev = ggml_backend_get_device(backend);
+                        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+                        size_t free = 0, total = 0;
+                        ggml_backend_dev_memory(dev, &free, &total);
+                        size_t margin = 0, shrink_floor = 0, grow_floor = 0;
+                        gpu_floors(total, margin, shrink_floor, grow_floor);
+                        const size_t bytes = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+                        const uint32_t allocated = std::max(1u, sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch);
+                        const double current_extra = double(bytes) *
+                                (dynamic_ubatch_rows - std::min(dynamic_ubatch_rows, allocated)) / allocated;
+                        const double extra = double(bytes) * (next - std::min(next, allocated)) / allocated;
+                        if (!hold) {
+                            cut = cut || free < margin;
+                            cut = cut || (dynamic_ubatch_rows > allocated &&
+                                    current_extra + margin + (size_t(64) << 20) >= double(free));
+                        } else {
+                            const double need = cand_need_bytes(bi, sized, allocated, bytes, target);
+                            const bool low = free < shrink_floor;
+                            const bool over = sized > allocated && (free < grow_floor || need + grow_floor >= double(free));
+                            if ((low || over) && !cut) {
+                                cut_free = double(free); cut_need = need; cut_alloc = allocated;
+                            }
+                            low_any = low_any || low;
+                            cut = cut || low || over;
+                        }
+                        grow = grow && free > margin && extra + (size_t(64) << 20) < double(free - margin);
+                    }
+                }
+            }
             const uint32_t previous = dynamic_ubatch_rows;
             const uint32_t min_rows = std::max(256u, cparams.n_seq_max);
             auto rows_within_floors = [&](uint32_t cand_rows, bool use_target) -> bool {
@@ -10370,7 +10502,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                         size_t free = 0, total = 0;
                         ggml_backend_dev_memory(dev, &free, &total);
                         free += ploan_kept;
-                        const double margin = double(total >= (size_t(16) << 30) ? size_t(2) << 30 : size_t(64) << 20) +
+                        const double fit_margin = cparams.fit_margin_free_mib > 0 ? double((size_t) cparams.fit_margin_free_mib << 20) : 0.0;
+                        const double margin = std::max(double(total >= (size_t(16) << 30) ? size_t(2) << 30 : size_t(64) << 20), fit_margin) +
                                 double(size_t(64) << 20);
                         const double bytes = double(ggml_backend_sched_get_buffer_size(sched.get(), backend));
                         const double sb = rung_hi ? (bytes / allocated + per_row) * step_of(r) : 0.0; // one step's bytes
@@ -10388,7 +10521,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                             // gets back its share of the compute buffer
                             // [AUDIT3 d194] a rung at or below the reserve that does not fit does not fit bare either:
                             // without this, fits_bare stayed true and the hold below took prev_rows unchecked
-                            const bool ok = double(size_t(64) << 20) < double(free) + bytes * (allocated - r) / allocated;
+                            const double floor_keep = std::max(double(size_t(64) << 20), fit_margin);
+                            const bool ok = floor_keep < double(free) + bytes * (allocated - r) / allocated;
                             fits = fits && ok;
                             fits_bare = fits_bare && ok;
                         }
@@ -10576,7 +10710,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     if (memo_hit) {
         rows = ub_memo_rows;
     } else if (exact_fit && rows > fit_floor) {
-        rows = ub_fit_rows(rows, fit_floor, n_tokens);
+        rows = ub_fit_rows(rows, fit_floor, n_tokens, alone);
     }
     if (rows <= fit_floor) {
         ub_bound_next_cache = nullptr; // the fit rows keep the whole-cache reserve, as at boot
@@ -10645,7 +10779,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             rows = llama_ub_step_next(rows, floor, fine);
             if (!ubdefault || sched_cache_mode != 0) { dynamic_ubatch_rows = rows; }
             if (exact_fit && rows > fit_floor) {
-                rows = ub_fit_rows(rows, fit_floor, n_tokens);
+                rows = ub_fit_rows(rows, fit_floor, n_tokens, alone);
             }
             if (rows <= fit_floor) {
                 ub_bound_next_cache = nullptr;
@@ -10963,8 +11097,11 @@ int llama_context::ink_b1_prepare(llama_memory_context_i * mctx, const llama_bat
     if (cparams.embeddings || cparams.embeddings_nextn || cparams.embeddings_nextn_dev || cparams.embeddings_layer_inp_dev ||
             layer_inp || layer_inp_dev || cparams.pipeline_parallel || !cparams.causal_attn || mtp_hidden.enabled ||
             mtp_hidden_source || mtp_feedback.active || mtp_pipe.active || d1 || ple_pf || ubatch_rows_cb ||
-            mctx->has_kv_stream_targets() || (loras && !loras->empty())) {
-        return normal("a feature that reads every layer of a ubatch (embeddings, drafter features, MTP, LoRA)");
+            mctx->has_kv_stream_targets()) {
+        return normal("a feature that reads every layer of a ubatch (embeddings, drafter features, MTP)");
+    }
+    if (loras && ink_stream->has_lora(*loras)) {
+        return normal("a LoRA adapter targets streamed routed experts");
     }
     llama_seq_id seq = -1;
     for (const auto & tok : batch_inp.tokens) {
@@ -11407,7 +11544,7 @@ void llama_context::ink_loan_shrink(const char * why) {
 // real graph (no allocation). It is taken when the compute fits in free memory under the 23,552 MiB card line
 // (plus 128 MiB for kernel temporaries, the same headroom the turn-scratch borrow uses), or when the whole GPU
 // compute buffer fits in the unused tail of the KV cache (ub_loan_begin). Otherwise the next rung down is tried.
-uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens) {
+uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens, bool allow_loan) {
     if (!memory || model.no_alloc()) {
         return rows;
     }
@@ -11433,7 +11570,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     // while B1 is idle; b1_prepare() releases any loan before B1 starts.
     const bool q4_mtp_ub = llama_q4_mtp_ub_enabled(model) && peer_loan;
     const bool b1_may_run = b1 != nullptr && (int64_t) n_tokens >= llama_b1_min_tokens();
-    const bool loan_ok = !(loan_env && loan_env[0] == '0') && (compute_peer == nullptr || peer_loan) && mtp_scratch_clients.empty() &&
+    const bool loan_ok = allow_loan && !(loan_env && loan_env[0] == '0') && (compute_peer == nullptr || peer_loan) && mtp_scratch_clients.empty() &&
             !mtp_scratch_active && b1_kv_backend == nullptr && (!b1 || (q4_mtp_ub && !b1_may_run));
     // The helper is measured at the loan floor rows (the target's boot reserve rows, the donor size it shares otherwise);
     // while the loan is out its prompt rows are capped there (prompt_buffers_resize), so this is what it allocates.
@@ -11452,6 +11589,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     // fork (UBSTEP): LLAMA_UB_STEP_FINE=1 tops a short KV loan up with owned chunks and tries 3072/1536/768 rungs
     const bool step_fine = llama_ub_step_fine_on();
     const char * loan_off_why = loan_ok && peer_known ? nullptr : loan_ok ? "the MTP helper's compute size could not be measured" :
+            !allow_loan ? "multi-user shared slots (owned VRAM only)" :
             (loan_env && loan_env[0] == '0') ? "LLAMA_UB_KV_LOAN=0" :
             (b1_kv_backend != nullptr || b1) ? "B1 layer-major prefill owns the KV scratch" :
             (!mtp_scratch_clients.empty() || mtp_scratch_active) ? "an MTP KV scratch user" :
@@ -11496,7 +11634,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                 const double per_row = 1.25 * 4.0 * hp.n_expert_used_max() * (hp.n_embd + 3.0 * ff_max);
                 ink_pool_extra = (size_t) (per_row * rows);
             }
-            size_t headroom = std::max<size_t>(256u << 20, total > card_limit ? total - card_limit + (128u << 20) : 0);
+            size_t headroom = std::max<size_t>(256u << 20, total > card_limit ? total - card_limit + (192u << 20) : 0);
             if (total > 0 && total < ((size_t) 20u << 30)) {
                 // On small cards (<20 GB), preserve the fit's verified free margin plus pool/graph cushion
                 // so higher dynamic ub rungs stay within headed/headless card caps.
@@ -11506,21 +11644,25 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                 headroom = std::max<size_t>(headroom, std::max<size_t>((size_t) 384u << 20, fit_guard));
             }
             headroom += ink_pool_extra;
+            // Account for mtp_hidden handoff staging growth outside the compute graph so dynamic ub rungs
+            // stay strictly <= GPU total - 1,024 MiB (eliminating +9/+15 MiB overshoots at cliff edges).
+            size_t handoff_growth = 0;
+            if (mtp_hidden.ring && ubatch_rows_cb && !mtp_ingraph.active && dev == model.dev_output()) {
+                const size_t hb = GGML_PAD(((size_t) rows + 1) * model.hparams.n_embd_nextn() * sizeof(float), 2u << 20);
+                const size_t cur_hb = mtp_hidden.buf ? ggml_backend_buffer_get_size(mtp_hidden.buf.get()) : 0;
+                handoff_growth = hb > cur_hb ? hb - cur_hb : 0;
+            }
             // The current compute buffer is released before the new one is allocated.
             const size_t held = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
             const size_t avail = free + held + ploan_kept;
-            need_mib = std::max(need_mib, (sizes[i] + headroom) >> 20);
+            need_mib = std::max(need_mib, (sizes[i] + handoff_growth + headroom) >> 20);
             free_mib = avail >> 20;
-            fits = fits && sizes[i] + headroom <= avail;
-            fits_owned = fits_owned && sizes[i] + headroom <= avail - ploan_kept;
+            fits = fits && sizes[i] + handoff_growth + headroom <= avail;
+            fits_owned = fits_owned && sizes[i] + handoff_growth + headroom <= avail - ploan_kept;
             // A loan moves only the graph buffer; pool temporaries still need the headroom in free memory.
             // UBPEER: so does the MTP helper's own compute buffer (it cannot share the lent one).
             // fork (Q4ARCH-G4): also account for mtp_hidden handoff staging above ub_peer_need's 64 MiB pad so peak stays <= 23,552 MiB.
-            size_t handoff_extra = 0;
-            if (q4_mtp_ub && mtp_hidden.ring && !mtp_hidden.buf && !mtp_ingraph.active && n_tokens > 3072) {
-                const size_t hb = (size_t) (rows + 1) * model.hparams.n_embd_nextn() * sizeof(float);
-                handoff_extra = hb > (64u << 20) ? hb - (64u << 20) : 0;
-            }
+            const size_t handoff_extra = (q4_mtp_ub && handoff_growth > (64u << 20)) ? handoff_growth - (64u << 20) : 0;
             const size_t peer_need = (peer_loan && peer_known ? ub_peer_need[i] : 0) + handoff_extra;
             head_ok = head_ok && headroom + peer_need <= avail;
             loan_avail = avail > peer_need ? avail - peer_need : 0;
@@ -11559,8 +11701,9 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             }
             return floor;
         }
-        // fork (Q4ARCH-G4): once per fit, detach peer caches and trim unused shared VMM pool before sizing the loan
-        if (q4_mtp_ub && !trimmed_peer && n_gpu == 1 && gpu != SIZE_MAX) {
+        // Once per fit on a single GPU, detach peer caches and trim unused CUDA pool before stepping down ub
+        // so prior-turn temporaries never cause a Turn-2/3 ub cliff (with or without an MTP peer).
+        if (!trimmed_peer && n_gpu == 1 && gpu != SIZE_MAX) {
             trimmed_peer = true;
             synchronize();
             detach_compute_borrower();
@@ -11572,10 +11715,13 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             if (reset && trim && reset(backend_ptrs[gpu])) {
                 const size_t released = trim(backend_ptrs[gpu]);
                 if (released > 0) {
-                    LLAMA_LOG_INFO("%s: [Q4-MTP-UB] trimmed %.2f MiB unused shared CUDA pool before fit\n", __func__, released / 1048576.0);
+                    LLAMA_LOG_INFO("%s: [UB-TRIM] trimmed %.2f MiB unused CUDA pool before ub step-down\n", __func__, released / 1048576.0);
+                    continue;
                 }
             }
-            continue;
+            if (q4_mtp_ub) {
+                continue;
+            }
         }
         if (gf && loan_ok && peer_known && head_ok && n_gpu == 1 && ploan_kept > 0) {
             // fork (PLOAN): the KV-tail loan's pool temporaries need the kept pages free, as with the whole cache lent
@@ -12453,7 +12599,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const bool sj_on = llama_sj_kvarn_cache(memory.get()) && llama_sj_kvarn_cache(memory.get())->is_sj_kvarn();
         const llama_pos rm0 = sj_on ? -1 : b1_pos0;
         LLAMA_LOG_WARN("%s: [B1] removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, b1_seq, std::max<llama_pos>(0, rm0));
-        memory->seq_rm(b1_seq, rm0, -1);
+        if (!memory->seq_rm(b1_seq, rm0, -1)) {
+            memory->seq_rm(b1_seq, -1, -1);
+        }
         if (mtp_ingraph.active && mtp_ingraph.wrote_dft && mtp_ingraph.ctx_dft) {
             // fork (Q4ARCH-G4): keep draft memory consistent with B1 whole-batch rollback
             ggml_backend_sched_synchronize(sched.get());
@@ -12485,6 +12633,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     for (const auto & entry : sampling.samplers) {
         llama_sampler_backend_begin(entry.second);
     }
+
+    // [V082-TOOLSAMP] Reset per-batch last GPU logits row map (snap_buf stays allocated across steps)
+    last_logits.gpu_row.assign((size_t) std::max<int64_t>(n_outputs_all, 0), -1);
+    last_logits.host_copied.assign((size_t) std::max<int64_t>(n_outputs_all, 0), 0u);
 
 
     int64_t n_outputs_prev = 0;
@@ -12747,7 +12899,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s,
                                pos_min[s]);
 
-                memory->seq_rm(s, pos_min[s], -1);
+                if (!memory->seq_rm(s, pos_min[s], -1)) {
+                    memory->seq_rm(s, -1, -1);
+                }
             }
 
             switch (status) {
@@ -12829,6 +12983,96 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 const size_t extract_bytes =
                     cparams.mtp_chain ? ggml_nbytes(t_logits) : (size_t) n_outputs * n_vocab * sizeof(float);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, extract_bytes);
+                if (!cparams.mtp_chain && (size_t) (n_outputs_prev + n_outputs) <= last_logits.host_copied.size()) {
+                    for (int32_t k = 0; k < n_outputs; ++k) {
+                        last_logits.host_copied[(size_t) (n_outputs_prev + k)] = 1u;
+                    }
+                }
+            }
+        }
+
+        // [V082-TOOLSAMP] Snapshot GPU logits on-card (async D2D, 0 PCIe D2H) ONLY when an attached backend sampler
+        // may require full logits for grammar/rbudget fallback. Context-owned buffer stays valid across B1/VGRAPH/DFlash.
+        bool any_needs_full_logits = false;
+        if (!raw_logits_copied && !sampling.samplers.empty()) {
+            for (const auto & entry : sampling.samplers) {
+                if (llama_sampler_chain_needs_full_logits(entry.second)) {
+                    any_needs_full_logits = true;
+                    break;
+                }
+            }
+        }
+        if (any_needs_full_logits && t_logits && n_outputs > 0 && !res->logits_internal && !cparams.mtp_chain &&
+                res->t_logits_ids == nullptr && t_logits->type == GGML_TYPE_F32 &&
+                t_logits->ne[0] == (int64_t) n_vocab && t_logits->ne[1] >= n_outputs && ggml_is_contiguous(t_logits)) {
+            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+            ggml_backend_buffer_t src_buf = t_logits->view_src ? t_logits->view_src->buffer : t_logits->buffer;
+            constexpr int32_t k_max_snap_rows = 32;
+            bool snap_copied = false;
+            if (backend_res != nullptr && src_buf != nullptr && t_logits->data != nullptr &&
+                    n_outputs_all <= k_max_snap_rows && (n_outputs_prev + n_outputs) <= n_outputs_all) {
+                const int32_t want_cap = std::max<int32_t>((int32_t) n_outputs_all, last_logits.snap_cap_rows);
+                if (last_logits.snap_tensor == nullptr || last_logits.snap_backend != backend_res ||
+                        last_logits.snap_cap_rows < (int32_t) n_outputs_all ||
+                        last_logits.snap_tensor->ne[0] != (int64_t) n_vocab) {
+                    if (last_logits.snap_backend != nullptr) {
+                        ggml_backend_synchronize(last_logits.snap_backend);
+                    }
+                    last_logits.snap_buf.reset();
+                    last_logits.snap_ctx.reset();
+                    last_logits.snap_tensor   = nullptr;
+                    last_logits.snap_backend  = nullptr;
+                    last_logits.snap_cap_rows = 0;
+                    last_logits.fb_gf         = nullptr;
+
+                    last_logits.snap_ctx.reset(ggml_init({ ggml_tensor_overhead() * 2, nullptr, true }));
+                    if (last_logits.snap_ctx) {
+                        ggml_tensor * st = ggml_new_tensor_2d(last_logits.snap_ctx.get(), GGML_TYPE_F32, n_vocab, want_cap);
+                        ggml_set_name(st, "toolsamp_logits_snap");
+                        last_logits.snap_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(
+                                last_logits.snap_ctx.get(), ggml_backend_get_default_buffer_type(backend_res)));
+                        if (last_logits.snap_buf) {
+                            last_logits.snap_tensor   = st;
+                            last_logits.snap_backend  = backend_res;
+                            last_logits.snap_cap_rows = want_cap;
+                        } else {
+                            last_logits.snap_ctx.reset();
+                        }
+                    }
+                }
+                if (last_logits.snap_tensor != nullptr && last_logits.snap_backend == backend_res) {
+                    ggml_tensor src_v = *t_logits;
+                    src_v.buffer   = src_buf;
+                    src_v.view_src = nullptr;
+                    src_v.ne[1]    = n_outputs;
+                    src_v.ne[2]    = 1;
+                    src_v.ne[3]    = 1;
+                    src_v.nb[2]    = src_v.nb[1] * (size_t) n_outputs;
+                    src_v.nb[3]    = src_v.nb[2];
+
+                    ggml_tensor dst_v = *last_logits.snap_tensor;
+                    dst_v.view_src = nullptr;
+                    dst_v.data     = (char *) last_logits.snap_tensor->data + (size_t) n_outputs_prev * last_logits.snap_tensor->nb[1];
+                    dst_v.ne[1]    = n_outputs;
+                    dst_v.ne[2]    = 1;
+                    dst_v.ne[3]    = 1;
+                    dst_v.nb[2]    = dst_v.nb[1] * (size_t) n_outputs;
+                    dst_v.nb[3]    = dst_v.nb[2];
+
+                    ggml_backend_tensor_copy_async(backend_res, backend_res, &src_v, &dst_v);
+                    for (int32_t k = 0; k < n_outputs && (size_t) (n_outputs_prev + k) < last_logits.gpu_row.size(); ++k) {
+                        last_logits.gpu_row[(size_t) (n_outputs_prev + k)] = (int32_t) (n_outputs_prev + k);
+                    }
+                    snap_copied = true;
+                }
+            }
+            if (!snap_copied && backend_res != nullptr && logits.data != nullptr) {
+                float * logits_out = logits.data + n_outputs_prev * n_vocab;
+                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0,
+                        (size_t) n_outputs * n_vocab * sizeof(float));
+                for (int32_t k = 0; k < n_outputs && (size_t) (n_outputs_prev + k) < last_logits.host_copied.size(); ++k) {
+                    last_logits.host_copied[(size_t) (n_outputs_prev + k)] = 1u;
+                }
             }
         }
 
@@ -13576,6 +13820,13 @@ void llama_context::output_reorder() {
             std::swap(sampling.logits_count[i0], sampling.logits_count[i1]);
             std::swap(sampling.probs_count[i0], sampling.probs_count[i1]);
             std::swap(sampling.candidates_count[i0], sampling.candidates_count[i1]);
+        }
+
+        if (last_logits.gpu_row.size() > std::max(i0, i1)) {
+            std::swap(last_logits.gpu_row[i0], last_logits.gpu_row[i1]);
+        }
+        if (last_logits.host_copied.size() > std::max(i0, i1)) {
+            std::swap(last_logits.host_copied[i0], last_logits.host_copied[i1]);
         }
     }
 
@@ -14596,7 +14847,9 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             if (sj) {
                 sj->b1_sj_rewind();
             }
-            memory->seq_rm(seq, balloc->seq_pos_min(seq), -1);
+            if (!memory->seq_rm(seq, balloc->seq_pos_min(seq), -1)) {
+                memory->seq_rm(seq, -1, -1);
+            }
             return -3;
         }
         mctx->b1_save();
@@ -14609,7 +14862,9 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         if (sj) {
             sj->b1_sj_rewind();
         }
-        memory->seq_rm(seq, balloc->seq_pos_min(seq), -1);
+        if (!memory->seq_rm(seq, balloc->seq_pos_min(seq), -1)) {
+            memory->seq_rm(seq, -1, -1);
+        }
         return -3;
     }
 
@@ -15280,6 +15535,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
         /*.res         =*/ res,
     };
     p.ple_pf = ple_pf.get();
+    p.pf_upload = &pf_upload;
     p.moe_stream = ink_stream && ink_stream->armed() ? ink_stream.get() : nullptr;
     p.moe_peer = moe_peer.get();
     p.backend_sampler = backend_tsplit_sampler;
@@ -16539,7 +16795,7 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 }
 
 bool llama_context::ckpt_async_enabled() {
-    static const bool on = [] { const char * e = getenv("LLAMA_CKPT_ASYNC"); return e && atoi(e) != 0; }();
+    static const bool on = [] { const char * e = getenv("LLAMA_CKPT_ASYNC"); return e == nullptr || atoi(e) != 0; }();
     return on;
 }
 
@@ -16560,7 +16816,7 @@ void llama_context::ckpt_async_finish() {
 
 size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
     gdn_fold_wait(); // [FOLDAHEAD]
-    if (!sched || (ckpt_sel >= 0 && seq_id == ckpt_seq) || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+    if (!sched || pipe_inject_pending || (ckpt_sel >= 0 && seq_id == ckpt_seq) || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
             (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         return 0;
     }
@@ -18460,6 +18716,66 @@ void llama_synchronize_hold(llama_context * ctx, bool hold) {
     ctx->sync_held.store(hold, std::memory_order_release);
 }
 
+void llama_context::sched_release() {
+    if (!sched || kv_stream_phase_arena.configured) {
+        return;
+    }
+
+    // Hand the per-ubatch compute buffers back. Drain any in-flight GPU work,
+    // detach borrowed/helper scratch and active KV loans, and drop captured
+    // CUDA graphs before releasing the compute allocator's buffers.
+    //
+    // Nothing is lost: sched_reserve() runs at the top of both encode() and
+    // decode(), so the next call rebuilds the graphs from the same worst-case
+    // parameters. The caller only pays the reserve, not a reload.
+    if (!prompt_warm_join()) {
+        LLAMA_LOG_WARN("%s: prompt warm thread failed before releasing compute buffers\n", __func__);
+        return;
+    }
+    synchronize();
+    mtp_scratch_end();
+    detach_compute_borrower();
+    if (ub_loan_active) {
+        ub_loan_end();
+    }
+
+    for (ggml_backend_t backend : backend_ptrs) {
+        auto * dev = ggml_backend_get_device(backend);
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        using reset_fn = bool (*)(ggml_backend_t);
+        auto reset = (reset_fn) ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
+        if (reset && !reset(backend)) {
+            LLAMA_LOG_WARN("%s: could not reset CUDA graphs before releasing compute buffers\n", __func__);
+            return;
+        }
+    }
+
+    for (auto & res : gf_res_prev) {
+        res.reset();
+    }
+    if (gf_res_reserve) {
+        gf_res_reserve->reset();
+    }
+    gf_res_prev_active = nullptr;
+    sched_need_reserve = true;
+
+    if (!ggml_backend_sched_reset_compute(sched.get())) {
+        LLAMA_LOG_WARN("%s: could not release the compute buffers\n", __func__);
+        return;
+    }
+
+    LLAMA_LOG_INFO("%s: released the compute buffers\n", __func__);
+}
+
+void llama_sched_release(llama_context * ctx) {
+    if (ctx) {
+        ctx->sched_release();
+    }
+}
+
 float * llama_get_logits(llama_context * ctx) {
     if (!ctx || !ctx->prompt_warm_join()) {
         LLAMA_LOG_ERROR("%s: expert cache refill failed\n", __func__);
@@ -18801,6 +19117,309 @@ llama_sampler_output llama_get_sampler_output_ith(llama_context * ctx, int32_t i
     ctx->synchronize_read(); // [EXACTHEAD] reader
 
     return ctx->get_sampler_output_ith(idx);
+}
+
+bool llama_context::get_logits_row_on_demand(int32_t idx, float * dst, int32_t n_vocab_req) {
+    synchronize_read();
+    output_reorder();
+
+    const int32_t n_vocab = (int32_t) model.vocab.n_tokens();
+    if (!dst || n_vocab_req != n_vocab) {
+        return false;
+    }
+
+    int64_t j = -1;
+    try {
+        j = output_resolve_row(idx);
+    } catch (const std::exception &) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(last_logits.fb_mtx);
+
+    if ((size_t) j < last_logits.host_copied.size() && last_logits.host_copied[(size_t) j] && logits.data != nullptr) {
+        std::memcpy(dst, logits.data + j * n_vocab, (size_t) n_vocab * sizeof(float));
+        return true;
+    }
+
+    if (last_logits.snap_tensor != nullptr && last_logits.snap_backend != nullptr &&
+            last_logits.snap_tensor->buffer != nullptr && last_logits.snap_tensor->data != nullptr &&
+            (size_t) j < last_logits.gpu_row.size() && last_logits.gpu_row[(size_t) j] >= 0) {
+        const int32_t gpu_row = last_logits.gpu_row[(size_t) j];
+        const size_t  offset  = (size_t) gpu_row * last_logits.snap_tensor->nb[1];
+        ggml_backend_tensor_get(last_logits.snap_tensor, dst, offset, (size_t) n_vocab * sizeof(float));
+        return true;
+    }
+
+    if (logits.data != nullptr && sampling.samplers.empty()) {
+        std::memcpy(dst, logits.data + j * n_vocab, (size_t) n_vocab * sizeof(float));
+        return true;
+    }
+
+    return false;
+}
+
+bool llama_context::sample_row_masked_gpu(
+                 int32_t   idx,
+          const uint32_t * bitmask,
+                 int32_t   n_words,
+    const llama_logit_bias * biases,
+                  size_t   n_biases,
+           const int32_t * pen_ids,
+           const int32_t * pen_counts,
+                 int32_t   n_pen,
+                   float   pen_repeat,
+                   float   pen_freq,
+                   float   pen_present,
+                 int32_t   top_k,
+             llama_token * out_ids,
+                   float * out_logits,
+                 int32_t * out_count) {
+    synchronize_read();
+    output_reorder();
+
+    const int32_t n_vocab = (int32_t) model.vocab.n_tokens();
+    if (!bitmask || n_words < (n_vocab + 31) / 32 || !out_ids || !out_count || top_k < 0 || top_k > 64) {
+        return false;
+    }
+    if (top_k > 0 && !out_logits) {
+        return false;
+    }
+
+    int64_t j = -1;
+    try {
+        j = output_resolve_row(idx);
+    } catch (const std::exception &) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(last_logits.fb_mtx);
+
+    if (last_logits.snap_tensor == nullptr || last_logits.snap_backend == nullptr ||
+            last_logits.snap_tensor->buffer == nullptr || last_logits.snap_tensor->data == nullptr ||
+            (size_t) j >= last_logits.gpu_row.size() || last_logits.gpu_row[(size_t) j] < 0) {
+        return false;
+    }
+    ggml_backend_buffer_t src_buf = last_logits.snap_tensor->buffer;
+
+    const int32_t gpu_row = last_logits.gpu_row[(size_t) j];
+    const int32_t want_k  = std::min<int32_t>(top_k, n_vocab);
+    const int32_t want_nb = (int32_t) n_biases;
+    const int32_t want_cp = n_pen > 0 ? std::max<int32_t>(64, std::max<int32_t>(n_pen, last_logits.fb_cap_pen)) : 0;
+
+    const bool need_rebuild =
+        last_logits.fb_gf       == nullptr ||
+        last_logits.fb_backend  != last_logits.snap_backend ||
+        last_logits.fb_n_vocab  != n_vocab ||
+        last_logits.fb_n_biases != want_nb ||
+        (n_pen > 0)             != (last_logits.fb_cap_pen > 0) ||
+        (n_pen > last_logits.fb_cap_pen) ||
+        last_logits.fb_top_k    != want_k;
+
+    if (need_rebuild) {
+        last_logits.fb_gf = nullptr;
+        constexpr size_t max_nodes = 64;
+        struct ggml_init_params gparams = {
+            /*.mem_size   =*/ max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx_new { ggml_init(gparams) };
+        if (!ctx_new) {
+            return false;
+        }
+        auto * gctx = ctx_new.get();
+        auto * gf   = ggml_new_graph_custom(gctx, max_nodes, false);
+
+        ggml_tensor * row_alias = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, n_vocab, 1);
+        ggml_set_name(row_alias, "toolsamp_fb_row");
+        row_alias->buffer = src_buf;
+        row_alias->data   = (char *) last_logits.snap_tensor->data + (size_t) gpu_row * last_logits.snap_tensor->nb[1];
+
+        ggml_tensor * t_bm = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, (n_vocab + 31) / 32, 1);
+        ggml_set_name(t_bm, "toolsamp_fb_bitmask");
+        ggml_set_input(t_bm);
+
+        ggml_tensor * cur = ggml_sampler_grammar_bitmask(gctx, row_alias, t_bm);
+        ggml_set_name(cur, "toolsamp_fb_masked");
+
+        ggml_tensor * t_bvals = nullptr;
+        ggml_tensor * t_bidxs = nullptr;
+        if (want_nb > 0) {
+            t_bvals = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, 1, want_nb);
+            ggml_set_name(t_bvals, "toolsamp_fb_bias_vals");
+            ggml_set_input(t_bvals);
+
+            t_bidxs = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, want_nb);
+            ggml_set_name(t_bidxs, "toolsamp_fb_bias_idxs");
+            ggml_set_input(t_bidxs);
+
+            ggml_tensor * brow = ggml_fill(gctx, ggml_new_tensor_2d(gctx, GGML_TYPE_F32, 1, n_vocab), 0.0f);
+            brow = ggml_set_rows(gctx, brow, t_bvals, t_bidxs);
+            cur  = ggml_add(gctx, cur, ggml_reshape_2d(gctx, brow, n_vocab, 1));
+        }
+
+        ggml_tensor * t_pmeta = nullptr;
+        ggml_tensor * t_pbase = nullptr;
+        ggml_tensor * t_pnode = nullptr;
+        if (want_cp > 0) {
+            t_pmeta = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, 4, 1);
+            ggml_set_name(t_pmeta, "toolsamp_fb_pen_meta");
+            ggml_set_input(t_pmeta);
+
+            t_pbase = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, 2, want_cp);
+            ggml_set_name(t_pbase, "toolsamp_fb_pen_base");
+            ggml_set_input(t_pbase);
+
+            t_pnode = ggml_sampler_penalties_rows(gctx, cur, t_pmeta, t_pbase, pen_repeat, pen_freq, pen_present);
+            ggml_set_name(t_pnode, "toolsamp_fb_pen_out");
+            cur = t_pnode;
+        }
+
+        ggml_tensor * t_oids  = nullptr;
+        ggml_tensor * t_ovals = nullptr;
+        if (want_k == 0) {
+            t_oids = ggml_argmax(gctx, cur);
+            ggml_set_name(t_oids, "toolsamp_fb_argmax");
+            ggml_set_output(t_oids);
+            ggml_build_forward_expand(gf, t_oids);
+        } else {
+            t_oids = ggml_top_k(gctx, cur, want_k);
+            ggml_set_name(t_oids, "toolsamp_fb_topk_ids");
+            ggml_set_output(t_oids);
+
+            ggml_tensor * cur_rows = ggml_reshape_2d(gctx, cur, 1, n_vocab);
+            ggml_tensor * idx_1d   = ggml_reshape_1d(gctx, t_oids, want_k);
+            t_ovals = ggml_get_rows(gctx, cur_rows, idx_1d);
+            ggml_set_name(t_ovals, "toolsamp_fb_topk_vals");
+            ggml_set_output(t_ovals);
+
+            ggml_build_forward_expand(gf, t_oids);
+            ggml_build_forward_expand(gf, t_ovals);
+        }
+
+        auto * dev = ggml_backend_get_device(last_logits.snap_backend);
+        if (dev != nullptr) {
+            for (int ni = 0; ni < ggml_graph_n_nodes(gf); ++ni) {
+                if (!ggml_backend_dev_supports_op(dev, ggml_graph_node(gf, ni))) {
+                    return false;
+                }
+            }
+        }
+
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(last_logits.snap_backend);
+        if (!last_logits.fb_allocr || last_logits.fb_backend != last_logits.snap_backend) {
+            last_logits.fb_allocr.reset(ggml_gallocr_new(buft));
+        }
+        if (!last_logits.fb_allocr || !ggml_gallocr_alloc_graph(last_logits.fb_allocr.get(), gf)) {
+            return false;
+        }
+
+        last_logits.fb_ctx       = std::move(ctx_new);
+        last_logits.fb_backend   = last_logits.snap_backend;
+        last_logits.fb_n_vocab   = n_vocab;
+        last_logits.fb_n_biases  = want_nb;
+        last_logits.fb_cap_pen   = want_cp;
+        last_logits.fb_top_k     = want_k;
+        last_logits.fb_row_alias = row_alias;
+        last_logits.fb_bitmask   = t_bm;
+        last_logits.fb_bias_vals = t_bvals;
+        last_logits.fb_bias_idxs = t_bidxs;
+        last_logits.fb_pen_meta  = t_pmeta;
+        last_logits.fb_pen_base  = t_pbase;
+        last_logits.fb_pen_node  = t_pnode;
+        last_logits.fb_out_ids   = t_oids;
+        last_logits.fb_out_vals  = t_ovals;
+        last_logits.fb_gf        = gf;
+    }
+
+    // Point row alias directly at the owned GPU logits snapshot row (zero D2H copy!)
+    last_logits.fb_row_alias->buffer = src_buf;
+    last_logits.fb_row_alias->data   = (char *) last_logits.snap_tensor->data + (size_t) gpu_row * last_logits.snap_tensor->nb[1];
+
+    const int32_t req_words = (n_vocab + 31) / 32;
+    ggml_backend_tensor_set(last_logits.fb_bitmask, bitmask, 0, (size_t) req_words * sizeof(uint32_t));
+
+    if (want_nb > 0) {
+        std::vector<float>   bvals((size_t) want_nb);
+        std::vector<int32_t> bidxs((size_t) want_nb);
+        for (int32_t i = 0; i < want_nb; ++i) {
+            bvals[(size_t) i] = biases[i].bias;
+            bidxs[(size_t) i] = biases[i].token;
+        }
+        ggml_backend_tensor_set(last_logits.fb_bias_vals, bvals.data(), 0, (size_t) want_nb * sizeof(float));
+        ggml_backend_tensor_set(last_logits.fb_bias_idxs, bidxs.data(), 0, (size_t) want_nb * sizeof(int32_t));
+    }
+
+    if (last_logits.fb_pen_node != nullptr) {
+        std::memcpy(&last_logits.fb_pen_node->op_params[1], &pen_repeat,  sizeof(float));
+        std::memcpy(&last_logits.fb_pen_node->op_params[2], &pen_freq,    sizeof(float));
+        std::memcpy(&last_logits.fb_pen_node->op_params[3], &pen_present, sizeof(float));
+
+        const int32_t meta[4] = { -1, -1, -1, n_pen };
+        ggml_backend_tensor_set(last_logits.fb_pen_meta, meta, 0, sizeof(meta));
+        if (n_pen > 0) {
+            std::vector<int32_t> base((size_t) n_pen * 2);
+            for (int32_t i = 0; i < n_pen; ++i) {
+                base[(size_t) i * 2 + 0] = pen_ids[i];
+                base[(size_t) i * 2 + 1] = pen_counts[i];
+            }
+            ggml_backend_tensor_set(last_logits.fb_pen_base, base.data(), 0, (size_t) n_pen * 2 * sizeof(int32_t));
+        }
+    }
+
+    if (ggml_backend_graph_compute(last_logits.snap_backend, last_logits.fb_gf) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+
+    if (want_k == 0) {
+        int32_t best_id = 0;
+        ggml_backend_tensor_get(last_logits.fb_out_ids, &best_id, 0, sizeof(int32_t));
+        out_ids[0] = best_id;
+        *out_count = 1;
+    } else {
+        ggml_backend_tensor_get(last_logits.fb_out_ids,  out_ids,    0, (size_t) want_k * sizeof(int32_t));
+        ggml_backend_tensor_get(last_logits.fb_out_vals, out_logits, 0, (size_t) want_k * sizeof(float));
+        *out_count = want_k;
+    }
+    return true;
+}
+
+bool llama_context_sample_row_masked_gpu(
+        struct llama_context * ctx,
+                     int32_t   idx,
+              const uint32_t * bitmask,
+                     int32_t   n_words,
+        const llama_logit_bias * biases,
+                      size_t   n_biases,
+               const int32_t * pen_ids,
+               const int32_t * pen_counts,
+                     int32_t   n_pen,
+                       float   pen_repeat,
+                       float   pen_freq,
+                       float   pen_present,
+                     int32_t   top_k,
+                 llama_token * out_ids,
+                       float * out_logits,
+                     int32_t * out_count) {
+    if (!ctx) {
+        return false;
+    }
+    return ctx->sample_row_masked_gpu(
+        idx, bitmask, n_words, biases, n_biases,
+        pen_ids, pen_counts, n_pen, pen_repeat, pen_freq, pen_present,
+        top_k, out_ids, out_logits, out_count);
+}
+
+bool llama_context_get_logits_row_on_demand(
+        struct llama_context * ctx,
+                     int32_t   idx,
+                       float * dst,
+                     int32_t   n_vocab) {
+    if (!ctx) {
+        return false;
+    }
+    return ctx->get_logits_row_on_demand(idx, dst, n_vocab);
 }
 
 struct ggml_cgraph * llama_graph_reserve(struct llama_context * ctx,

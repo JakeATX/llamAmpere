@@ -911,6 +911,11 @@ static void build_dflash2_selector(
     GGML_ASSERT(res->t_embd->ne[1]   == score_tokens);
     const int64_t row_used         = top_k + top_k * top_k;
 
+    // Expand the selector gate projection and Stage A top-k + unary gather cleanly before
+    // building Stage B's selector pack graph so GPU fusion matches Stage A & Stage B contiguously.
+    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+    ggml_build_forward_expand(g.gf, gate);
+
     ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], score_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
@@ -924,7 +929,8 @@ static void build_dflash2_selector(
         ggml_tensor * ids_2d    = ggml_reshape_2d(ctx0, short_ids, 1, short_ids->ne[0]);
         candidates = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ids_2d, flat_cand), top_k, score_tokens);
     }
-    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+    ggml_build_forward_expand(g.gf, unary);
+    ggml_build_forward_expand(g.gf, candidates);
 
     // Everything below indexes [.., n_score_rows, n_blocks]: the block
     // position varies fastest, sequences are the outer dimension.
@@ -1980,6 +1986,9 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
     }
 
     if (model.dflash_selector_hidden) {
+        if (!cparams.embeddings && n_outputs == 0) {
+            res->logits_internal = true;
+        }
         build_dflash2_selector(*this, model, inp_tokens, dflash2_short ? draft_vocab_ids : nullptr, dflash2_lattice_only);
     } else if (model.lilicorr_pass_hidden_proj && ubatch.embd_state && n_tokens == (int64_t) hparams.dflash_block_size * ubatch.n_seqs_unq) {
         build_lilicorr_scores(*this, model, tok_embd, inp_anchor);

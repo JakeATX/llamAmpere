@@ -9,7 +9,12 @@ template<int B, int V> constexpr int unit_bytes = 32 + 64 * tile_words<B, V>;
 
 template<uint32_t C>
 static __device__ __forceinline__ uint32_t level_byte(uint32_t state) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     return __dp4a(state * C, 0x40404040u, 128u - 32768u);
+#else
+    const uint32_t v = state * C;
+    return (128u - 32768u) + (((v & 0xffu) + ((v >> 8) & 0xffu) + ((v >> 16) & 0xffu) + ((v >> 24) & 0xffu)) << 6);
+#endif
 }
 
 template<int B, int V, uint32_t C>

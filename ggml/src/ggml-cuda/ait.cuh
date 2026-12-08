@@ -16,7 +16,12 @@ static __device__ __forceinline__ int ait2p_dev_entry(const uint32_t w) {
 
 static __device__ __forceinline__ int ait_dev_level(const uint32_t st, const int k) {
     const uint32_t x = st * AIT_MUL_FOR_K(k);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     return (int) ((__dp4a(x, 0x01010101u, 2u)) >> 2) - 128;
+#else
+    const uint32_t s = (x & 0xffu) + ((x >> 8) & 0xffu) + ((x >> 16) & 0xffu) + (x >> 24);
+    return (int) ((s + 2u) >> 2) - 128;
+#endif
 }
 
 static __device__ __forceinline__ int64_t ait_dev_chunk_bytes(const int k) { return 32 * (64 * k + 2); }

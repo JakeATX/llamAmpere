@@ -289,6 +289,52 @@ common_fit_vram_layer_result common_fit_vram_layer_step(uint32_t delta, int64_t 
     return {COMMON_PARAMS_FIT_STATUS_SUCCESS, std::max(uint32_t(1), std::min(step, delta - 1))};
 }
 
+uint32_t common_fit_ctx_binary_search(
+        uint32_t lo_ctx,
+        uint32_t hi_ctx,
+        uint32_t align,
+        const std::function<bool(uint32_t)> & fits,
+        bool hi_known_fail) {
+    if (align == 0) {
+        align = 1;
+    }
+    if (lo_ctx >= hi_ctx) {
+        return lo_ctx;
+    }
+    if (!fits(lo_ctx)) {
+        return lo_ctx;
+    }
+    uint32_t best = lo_ctx;
+    const uint64_t lo_u_min = (uint64_t(lo_ctx) + align - 1) / align;
+    uint64_t hi_u = uint64_t(hi_ctx) / align;
+    if (hi_known_fail && hi_u * align == uint64_t(hi_ctx)) {
+        if (hi_u == 0) {
+            return best;
+        }
+        --hi_u;
+    }
+    if (lo_u_min > hi_u) {
+        return best;
+    }
+    uint64_t lo_u = lo_u_min;
+    if (lo_u * align > uint64_t(lo_ctx)) {
+        if (!fits(uint32_t(lo_u * align))) {
+            return best;
+        }
+        best = uint32_t(lo_u * align);
+    }
+    while (lo_u < hi_u) {
+        const uint64_t mid = lo_u + (hi_u - lo_u + 1) / 2;
+        if (fits(uint32_t(mid * align))) {
+            lo_u = mid;
+            best = uint32_t(mid * align);
+        } else {
+            hi_u = mid - 1;
+        }
+    }
+    return best;
+}
+
 struct common_moe_cache_fit_pool {
     ggml_type type = GGML_TYPE_COUNT;
     size_t expert_size = 0;
@@ -620,7 +666,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         ggml_log_level log_level,
         std::vector<llama_moe_tensor_info> * moe_tensors = nullptr,
         llama_context * ctx_parent = nullptr,
-        bool count_scratch = true) {
+        bool count_scratch = true,
+        size_t * host_expert_bytes = nullptr) {
     common_fit_logger_guard logger_guard(log_level);
 
     llama_model_params mparams_copy = *mparams;
@@ -809,6 +856,9 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         moe_tensors->resize(count);
         const size_t written = llama_model_get_moe_tensor_info(model.get(), moe_tensors->data(), moe_tensors->size());
         GGML_ASSERT(written == count);
+    }
+    if (host_expert_bytes) {
+        *host_expert_bytes = llama_model_host_expert_bytes(model.get());
     }
 
     common_memory_breakdown_print(ctx.get());
@@ -1261,9 +1311,11 @@ static void common_params_fit_impl(
         }
         try {
             std::vector<llama_moe_tensor_info> final_tensors;
+            size_t final_host_expert_bytes = 0;
             const auto expected_devs = devs;
             dmds_t final_memory = common_get_device_memory_data_impl(
-                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &final_tensors);
+                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level,
+                &final_tensors, nullptr, true, &final_host_expert_bytes);
             bool devs_same = devs.size() == expected_devs.size();
             for (size_t id = 0; devs_same && id < devs.size(); id++) {
                 devs_same = same_dev(devs[id], expected_devs[id]);
@@ -1295,6 +1347,8 @@ static void common_params_fit_impl(
             if (verified_free_min) {
                 *verified_free_min = size_t(std::max(int64_t(0), *std::min_element(headroom.begin(), headroom.end())));
             }
+            moe_placement.host_expert_bytes = final_host_expert_bytes;
+            moe_placement.has_moe_experts   = hp_nex > 0;
             *margins_verified = true;
         } catch (const std::runtime_error & e) {
             LOG_WRN("%s: cannot verify final memory margins: %s\n", __func__, e.what());
@@ -1324,7 +1378,7 @@ static void common_params_fit_impl(
         }
     };
     apply_inkling_op_offload(*mparams, *cparams);
-    const bool kvfit_qsa_arch = kvfit_arch == "qwen4exp" || kvfit_arch == "deepseek4" || kvfit_arch == "deepseek41";
+    const bool kvfit_qsa_arch = common_gguf_qsa_clock_capable(kvfit_info);
     const bool kvfit_eligible = common_q4p_kvfit_enabled() && !kv_gpu_tokens_explicit && kvfit_qsa_arch &&
             cparams->kv_gpu_tokens > 0 && cparams->sj_kvarn_bits_k == 4 && cparams->sj_kvarn_bits_v == 4 &&
             (cparams->sj_kvarn_body_type == GGML_TYPE_F32 || cparams->sj_kvarn_body_type == GGML_TYPE_COUNT);
@@ -1667,10 +1721,11 @@ static void common_params_fit_impl(
                 llama_context_params cparams_cand = *cparams;
                 apply_inkling_op_offload(candidate, cparams_cand);
                 std::vector<ggml_backend_dev_t> candidate_devs;
+                size_t cand_host_expert_bytes = 0;
                 dmds_t memory;
                 try {
                     memory = common_get_device_memory_data_impl(paths_model, &candidate, &cparams_cand, candidate_devs,
-                            hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                            hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, nullptr, true, &cand_host_expert_bytes);
                 } catch (const std::runtime_error & e) {
                     LOG_TRC("%s: cannot measure CPU expert prefix %" PRIu32 ": %s\n", __func__, n, e.what());
                     break;
@@ -1691,7 +1746,7 @@ static void common_params_fit_impl(
                 }
 
                 const size_t free_bytes = device.free - device.mb.total();
-                best = {n, uint32_t(mid), uint32_t(expert_layers.size()), free_bytes, n_ctx_auto};
+                best = {n, uint32_t(mid), uint32_t(expert_layers.size()), free_bytes, n_ctx_auto, cand_host_expert_bytes, hp_nex > 0};
                 dmds_extra_best = std::move(dmds_extra);
                 hi = mid - 1;
             }
@@ -1943,50 +1998,114 @@ static void common_params_fit_impl(
                             sum_projected_used_min_ctx += dmds_min_ctx[id].mb.total();
                         }
                     }
-                    if (sum_used_target > sum_projected_used_min_ctx) {
-                        // linear interpolation between minimum and maximum context size:
-                        cparams->n_ctx += (n_ctx_max - n_ctx_min_total) * (sum_used_target - sum_projected_used_min_ctx)
-                            / (sum_projected_used - sum_projected_used_min_ctx);
-                        // round down context for CUDA backend, keep it divisible by the number of streams:
-                        const uint32_t align = 256 * n_streams;
-                        cparams->n_ctx = std::max(cparams->n_ctx - cparams->n_ctx % align, n_ctx_min_total);
-
-                        const int64_t bytes_per_ctx = (sum_projected_used - sum_projected_used_min_ctx) / (n_ctx_max - n_ctx_min_total);
-                        const int64_t memory_reduction = (n_ctx_max - cparams->n_ctx) * bytes_per_ctx;
-                        LOG_TRC("%s: context size reduced from %" PRIu32 " to %" PRIu32 " -> need %" PRId64 " MiB less memory in total\n",
-                            __func__, n_ctx_max, cparams->n_ctx, memory_reduction/MiB);
-                        if (nd <= 1) {
-                            // the interpolation assumes memory linear in the context, but the compute buffers are not
-                            // (flash-attention workspace grows with n_kv up to a cap, the MTP draft graph grows the shared
-                            // buffer): measure the chosen context and step down while it misses the target
-                            for (int it = 0; nd == 1 && it < 8; it++) {
-                                dmds_t dmds_chk = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-                                add_extra_memory(dmds_chk);
-                                if (dmds_chk[0].mb.total() > INT64_MAX) {
+                    // round down context for CUDA backend, keep it divisible by the number of streams:
+                    const uint32_t align = 256 * n_streams;
+                    struct extra_state_t {
+                        dmds_t   dmds;
+                        uint32_t n_ctx       = 0;
+                        bool     complete    = true;
+                        size_t   added_bytes = 0;
+                        uint32_t added_ctx   = 0;
+                        bool     added_valid = false;
+                    };
+                    auto save_extra = [&]() -> extra_state_t {
+                        return { dmds_extra, n_ctx_extra, extra_complete, extra_added_bytes, extra_added_ctx, extra_added_valid };
+                    };
+                    auto restore_extra = [&](const extra_state_t & s) {
+                        dmds_extra        = s.dmds;
+                        n_ctx_extra       = s.n_ctx;
+                        extra_complete    = s.complete;
+                        extra_added_bytes = s.added_bytes;
+                        extra_added_ctx   = s.added_ctx;
+                        extra_added_valid = s.added_valid;
+                    };
+                    if (nd <= 1) {
+                        // fork (FIT-STEP-MIN): binary-halving search over [n_ctx_min_total, n_ctx_max] on aligned steps.
+                        // Memory is non-linear in context (FA workspace caps, SJ-KVaRN record granularity, draft KV);
+                        // linear interpolation + slope step-down could overshoot straight to n_ctx_min_total (4096) when
+                        // intermediate contexts fit cleanly.
+                        const bool require_extra = extra_complete;
+                        extra_state_t best_extra = save_extra();
+                        uint32_t best_extra_ctx  = n_ctx_min_total;
+                        auto fits_ctx_single = [&](uint32_t cand) -> bool {
+                            if (cand == n_ctx_min_total) {
+                                const auto & memory = nd == 0 ? dmds_min_ctx.back() : dmds_min_ctx[0];
+                                const int64_t free_bytes = nd == 0 ? memory.total : memory.free;
+                                if (memory.mb.total() > INT64_MAX) {
                                     throw common_params_fit_exception("device memory accounting exceeds the supported size");
                                 }
-                                const int64_t deficit = -common_fit_vram_margin_surplus(dmds_chk[0].free,
-                                    {int64_t(dmds_chk[0].mb.total()), margins[0]});
-                                if (deficit <= 0 || cparams->n_ctx <= n_ctx_min_total) {
-                                    break;
-                                }
-                                const int64_t step = std::min<int64_t>(cparams->n_ctx,
-                                    std::max<int64_t>(align, 1 + (deficit - 1) / std::max<int64_t>(bytes_per_ctx, 1)));
-                                const uint32_t n_ctx_prev = cparams->n_ctx;
-                                cparams->n_ctx = (uint32_t) std::max<int64_t>(int64_t(cparams->n_ctx) - (step + align - 1) / align * align, n_ctx_min_total);
-                                LOG_TRC("%s: context size %" PRIu32 " is projected %" PRId64 " MiB over the target -> reduced to %" PRIu32 "\n",
-                                    __func__, n_ctx_prev, deficit/MiB, cparams->n_ctx);
+                                return common_fit_vram_margin_status(free_bytes, memory.mb.total(), margins_s[0]) == COMMON_PARAMS_FIT_STATUS_SUCCESS;
                             }
+                            cparams->n_ctx = cand;
+                            extra_complete = true;
                             dmds_t dmds_chk = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
                             add_extra_memory(dmds_chk);
-                            const auto & memory = nd == 0 ? dmds_chk.back() : dmds_chk[0];
-                            const int64_t free_bytes = nd == 0 ? memory.total : memory.free;
-                            if (common_fit_vram_margin_status(free_bytes, memory.mb.total(), margins_s[0]) == COMMON_PARAMS_FIT_STATUS_SUCCESS) {
-                                LOG_TRC("%s: entire model can be fit by reducing context\n", __func__);
-                                verify_final_fit();
-                                return;
+                            if (require_extra && !extra_complete) {
+                                return false;
                             }
+                            const auto & memory = nd == 0 ? dmds_chk.back() : dmds_chk[0];
+                            if (memory.mb.total() > INT64_MAX) {
+                                throw common_params_fit_exception("device memory accounting exceeds the supported size");
+                            }
+                            const int64_t free_bytes = nd == 0 ? memory.total : memory.free;
+                            const bool ok = common_fit_vram_margin_status(free_bytes, memory.mb.total(), margins_s[0]) == COMMON_PARAMS_FIT_STATUS_SUCCESS;
+                            if (ok && cand >= best_extra_ctx) {
+                                best_extra = save_extra();
+                                best_extra.complete = require_extra && extra_complete;
+                                best_extra_ctx = cand;
+                            }
+                            return ok;
+                        };
+                        if (fits_ctx_single(n_ctx_min_total)) {
+                            const uint32_t best_ctx = common_fit_ctx_binary_search(
+                                n_ctx_min_total, n_ctx_max, align, fits_ctx_single, /*hi_known_fail=*/true);
+                            restore_extra(best_extra);
+                            cparams->n_ctx = best_ctx;
+                            LOG_TRC("%s: context size reduced from %" PRIu32 " to %" PRIu32 " via binary search\n",
+                                __func__, n_ctx_max, cparams->n_ctx);
+                            LOG_TRC("%s: entire model can be fit by reducing context\n", __func__);
+                            verify_final_fit();
+                            return;
                         }
+                        const int64_t memory_reduction = sum_projected_used - sum_projected_used_min_ctx;
+                        LOG_TRC("%s: context size reduced from %" PRIu32 " to %" PRIu32 " -> need %" PRId64 " MiB less memory in total\n",
+                            __func__, n_ctx_max, cparams->n_ctx, memory_reduction/MiB);
+                    } else if (sum_used_target > sum_projected_used_min_ctx) {
+                        const bool require_extra = extra_complete;
+                        extra_state_t best_extra = save_extra();
+                        uint32_t best_extra_ctx  = n_ctx_min_total;
+                        auto fits_ctx_multi = [&](uint32_t cand) -> bool {
+                            if (cand == n_ctx_min_total) {
+                                return sum_used_target >= sum_projected_used_min_ctx;
+                            }
+                            cparams->n_ctx = cand;
+                            extra_complete = true;
+                            dmds_t dmds_chk = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                            add_extra_memory(dmds_chk);
+                            if (require_extra && !extra_complete) {
+                                return false;
+                            }
+                            int64_t used = 0;
+                            for (size_t id = 0; id < nd; id++) {
+                                if (dmds_chk[id].mb.total() > INT64_MAX || used > INT64_MAX - int64_t(dmds_chk[id].mb.total())) {
+                                    throw common_params_fit_exception("device memory accounting exceeds the supported total size");
+                                }
+                                used += int64_t(dmds_chk[id].mb.total());
+                            }
+                            const bool ok = sum_used_target >= used;
+                            if (ok && cand >= best_extra_ctx) {
+                                best_extra = save_extra();
+                                best_extra.complete = require_extra && extra_complete;
+                                best_extra_ctx = cand;
+                            }
+                            return ok;
+                        };
+                        const uint32_t best_ctx = common_fit_ctx_binary_search(
+                            n_ctx_min_total, n_ctx_max, align, fits_ctx_multi, /*hi_known_fail=*/true);
+                        restore_extra(best_extra);
+                        cparams->n_ctx = best_ctx;
+                        LOG_TRC("%s: context size reduced from %" PRIu32 " to %" PRIu32 " via binary search\n",
+                            __func__, n_ctx_max, cparams->n_ctx);
                         LOG_TRC("%s: entire model should be fit across devices by reducing context\n", __func__);
                     } else {
                         const int64_t memory_reduction = sum_projected_used - sum_projected_used_min_ctx;
@@ -2033,10 +2152,10 @@ static void common_params_fit_impl(
             }
         }
         msg += "; lower -c/--ctx-size, remove -ngl/--cpu-moe, or close other GPU programs";
-        if (kvfit_arch == "qwen4exp" && kvfit_info.head_k == 256 &&
+        if (common_gguf_qsa_clock_capable(kvfit_info) &&
                 !(cparams->sj_kvarn_bits_k == 4 && cparams->sj_kvarn_bits_v == 4 &&
                   (cparams->sj_kvarn_body_type == GGML_TYPE_F32 || cparams->sj_kvarn_body_type == GGML_TYPE_COUNT))) {
-            msg += " (use -ctk sjkvarn4 -ctv sjkvarn4 for Qwen4 host KV paging)";
+            msg += " (use -ctk sjkvarn4 -ctv sjkvarn4 for QSA host KV paging)";
         }
         return {any_no_room, msg};
     };

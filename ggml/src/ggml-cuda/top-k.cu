@@ -6,6 +6,7 @@
 #include "qsa-topk-fattn.cuh"
 #include "q4p-mu.cuh"
 #include "q4-qsa-topk-split.cuh"
+#include "qsa-prefill-tc.cuh"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -1318,6 +1319,11 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         return;
     }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // [QSA-PREFILL-TC] Single-pass fused 11-bit histogram + radix-select Top-K (prefill nrows >= 64).
+    if (can_ampere_topk && !explicit_select_fast && !explicit_upstream && select_mode < 2 && split_mode != 2 &&
+            ggml_cuda_qsa_prefill_tc_topk_try(ctx, dst)) {
+        return;
+    }
     // [Q4_QSA_TOPK_SPLIT] Opt-in multi-CTA exact 2-stage radix split for wide QSA indexer rows (ncols 8193..65536, k 65..1024, nrows 1..32).
     if (can_ampere_topk && !explicit_select_fast && !explicit_upstream && select_mode < 2 && split_mode != 2 &&
             ggml_cuda_q4_qsa_topk_split_try(pool, src0_d, dst_d, ncols, nrows, k, stream)) {

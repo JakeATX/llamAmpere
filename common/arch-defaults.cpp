@@ -177,6 +177,7 @@ R"ARCHJSON(
     {
       "name": "Qwen4-35B-A3B (qwen4exp files)",
       "arch": ["qwen4exp"],
+      "shape": {"n_layer": 40, "n_embd": 2048},
       "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
              "why": "UBDEFAULT generic 24 GB ceiling"},
       "lean_prompt": {"24g": "auto", "small": "auto", "why": "auto = the engine's free-MiB rule"},
@@ -260,7 +261,8 @@ R"ARCHJSON(
       ],
       "best": {
         "24g": null,
-        "small": null
+        "small": {"preset": "12qwen4", "args": "", "env": "", "file": "24gb_1m_fs",
+                  "evidence": "v0.8.2 small-card Qwen4 presets (8/10/12qwen4 by card)"}
       },
       "best_note": "qwen4exp Super-Stack Wave 7.0 defaults wired (Wave 4 3090 Ti 350 W 6-seed ABBA 100K: 242.97 vs 148.05 tok/s, +64.1%; Wave 6 adds native AmpInt+ Q4_AI4_FAST/HC_AIPREP/MOE_GLU + 0-ULP Q4_AI65_GLU + live LLAMA_DRAFT_HOT_AI + auto LLAMA_PLE_HINT + PLERAM hugepage guard; Wave 7.0 adds 0-ULP GGML_CUDA_Q4_GDNG_BF16 + >24,576 pools / >196K auto deep-ctx QSA/LID threshold)"
     }
@@ -776,17 +778,18 @@ void common_arch_defaults_report(const common_params & params, const llama_model
             for (auto t : params.speculative.types) {
                 mtp = mtp || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
             }
-            auto dname = [&](ggml_type t, ggml_type trunk) -> std::string {
+            auto dname = [&](ggml_type t, ggml_type trunk, int sj_bits) -> std::string {
                 if (t != GGML_TYPE_COUNT) return ggml_type_name(t);
+                if (sj_bits > 0) return "resolver";
                 return params.speculative.has_dft() && !mtp ? ggml_type_name(trunk) : "resolver";
             };
-            const std::string dk = dname(d.cache_type_k, params.cache_type_k) + "/" + dname(d.cache_type_v, params.cache_type_v);
+            const std::string dk = dname(d.cache_type_k, params.cache_type_k, params.sj_kvarn_bits_k) + "/" + dname(d.cache_type_v, params.cache_type_v, params.sj_kvarn_bits_v);
             std::string best_dk;
             if (srow && !best_type.empty() && !srow->value("type_k", "").empty()) {
                 best_dk = srow->value("type_k", "") + "/" + srow->value("type_v", "");
             }
             if (best_dk.empty()) {
-                add("ON", "draft KV", dk, "resolver: DSJ / tq5_0+turbo4 for MTP, else trunk type");
+                add("ON", "draft KV", dk, "resolver: quantized draft KV over SJ-KVaRN trunk or MTP, else trunk type");
             } else {
                 const bool same = dk == best_dk;
                 add(same ? "ON" : "OVERRIDE", "draft KV", dk, same ? "explicit table value" : "best " + best_dk);

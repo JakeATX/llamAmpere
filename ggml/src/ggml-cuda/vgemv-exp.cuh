@@ -24,3 +24,23 @@ bool ggml_cuda_vgemv_exp_try(
 
 // Launch counter for test-backend-ops engage checks ("vgemv_exp" in ggml_backend_cuda_fusion_count).
 int64_t ggml_cuda_vgemv_exp_count();
+
+// Wide multi-user (T = 9..32, routes <= 256) Ampere (sm_86+) routed-expert GEMV for IQ4_XS and Q4_K.
+// Default ON (GGML_CUDA_Q4_MU_WIDE=0 disables). Handles both standalone MUL_MAT_ID and fused GLU
+// without falling back to mmq across the 8-row MMVQ cliff.
+bool ggml_cuda_vgemv_exp_wide_supported(
+        int cc,
+        int warp_size,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * ids,
+        const ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion);
+
+bool ggml_cuda_vgemv_exp_wide_try(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * ids,
+        ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion);

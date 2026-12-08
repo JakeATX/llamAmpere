@@ -25,6 +25,7 @@
 #include "speculative-copy.h"
 #include "speculative-copy-ctl.h"
 #include "speculative-copy-json.h"
+#include "speculative-hybrid-ngram.h"
 #include "speculative-occdraft.h"
 #include "speculative-lookconf.h"
 
@@ -296,6 +297,10 @@ struct common_speculative_impl {
     virtual int32_t prestage_take(llama_seq_id /*seq_id*/) { return 0; }
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
+
+    // Called when a higher-priority relay (e.g. hybrid 4-gram or copy-first) supplies the draft for seq_id
+    // instead of this drafter, allowing deferred rejected rows at >= pos0 to be pruned before peer flushes.
+    virtual void on_skip_draft(llama_seq_id /*seq_id*/, llama_pos /*pos0*/) {}
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
@@ -1200,6 +1205,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // INKSPEC2: adaptive draft depth (the MTP streak controller) per seq, in [n_min_adaptive, n_max]; the markov walk
     // runs only to the deepest cap of the round. Drafter-side history only (verified counts), so p/q stays exact.
     bool         ds_adaptive = false;
+    bool         mu2_rowplan = false;
     std::vector<common_speculative_adaptive> ds_ctrl; // [n_seq]
     std::vector<int32_t> ds_cap;   // [n_seq] cap of the last draft call
     std::vector<int32_t> ds_last;  // [n_seq] tokens drafted by the last draft call
@@ -1276,6 +1282,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         selector_top_k = llama_model_dflash_selector_top_k(model_dft);
         is_dflash2     = selector_top_k > 0;
+        if (is_dspark && is_dflash2) {
+            char arch_buf[32] = {};
+            const bool arch_dflash =
+                llama_model_meta_val_str(model_dft, "general.architecture", arch_buf, sizeof(arch_buf)) >= 0 &&
+                std::strcmp(arch_buf, "dflash") == 0;
+            if (arch_dflash) {
+                LOG_WRN("%s: --spec-type draft-dspark was passed with a DFlash 2 drafter model "
+                        "(general.architecture = \"%s\", selector_top_k = %d); "
+                        "use --spec-type draft-dflash (or omit --spec-type to auto-enable DFlash 2) instead\n",
+                        __func__, arch_buf, selector_top_k);
+            }
+        }
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
         if (const char * env = getenv("LLAMA_DSPINE_NUCLEUS"); is_dflash2 && (env ? atoi(env) != 0 : this->params.dflash2_tune)) {
@@ -1346,9 +1364,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if ((int32_t) llama_n_ubatch(ctx_dft) < block_size) {
                 throw std::runtime_error("Inkling2 DSpark needs a draft ubatch of at least the block size");
             }
-            // keep enough anchor context rows for the longest copy-first verification span
+            // keep enough anchor context rows for the longest copy-first or hybrid 4-gram verification span
             const int32_t copy_first_cap = std::max(0, std::min(params.copy_first, common_speculative_copy_params::FIRST_MAX));
-            lilicorr_rows = (size_t) std::max(block_size, copy_first_cap) + 1;
+            const int32_t hybrid_cap     = common_speculative_hybrid_ngram_max(&params);
+            lilicorr_rows = (size_t) std::max({ block_size, copy_first_cap, hybrid_cap }) + 1;
             const size_t slots = (size_t) n_seq * lilicorr_rows;
             lilicorr_embd.resize(slots * (size_t) n_embd_dec);
             lilicorr_pos.assign(slots, -1);
@@ -1521,6 +1540,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             LOG_INF("%s: DSpark draft depth %s %d..%d (LLAMA_DSPARK_MB_DEPTH=N, LLAMA_DSPARK_ADAPT=1)\n", __func__, ds_adaptive ? "adaptive" : "fixed",
                     ds_adaptive ? this->params.n_min_adaptive : this->params.n_max, this->params.n_max);
+            // MU-ROWPLAN: when exactly 2 Inkling DSpark streams draft simultaneously at default fixed depth 4,
+            // cap draft depth to 3 so verify runs T = 2 * (3 + 1) = 8 rows in one NVFP4MT launch instead of a
+            // 2-launch MTSPLIT at T = 10 (+11.2% 6-seed gated at 2u x 100K, 1u +0.41% not-slower).
+            // Counts active drafting streams per round (not static -np); LLAMA_MU_ROWPLAN=0 disables.
+            const char * rp_env = getenv("LLAMA_MU_ROWPLAN");
+            const bool rp_on = rp_env == nullptr ||
+                (strcmp(rp_env, "0") != 0 && strcmp(rp_env, "off") != 0 && strcmp(rp_env, "false") != 0);
+            const bool explicit_mb_depth = getenv("LLAMA_DSPARK_MB_DEPTH") != nullptr;
+            if (rp_on && !ds_adaptive && !idp && idp_mu.empty() && !idmu &&
+                    this->params.dspark_n_max_prev > 0 && !explicit_mb_depth &&
+                    this->params.n_max == 4 && n_seq >= 2) {
+                mu2_rowplan = true;
+                LOG_INF("%s: MU-ROWPLAN 2-user verify cap on: depth 4 -> 3 when 2 Inkling DSpark streams draft together "
+                        "(T = 8 verify rows; LLAMA_MU_ROWPLAN=0 disables)\n", __func__);
+            }
         }
 
         batch        = llama_batch_init(llama_n_batch(ctx_dft), 0,          n_seq);
@@ -2317,6 +2351,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        int n_active_drafting = 0;
+        if (mu2_rowplan) {
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                n_active_drafting += dparams[s].drafting ? 1 : 0;
+            }
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -2369,6 +2410,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // (the server's per-call bound dp.n_max is applied by the caller's truncation, as before, so the walk
                 // length, the noise stream and graph reuse do not follow it)
                 int32_t cap = ds_adaptive ? std::min(ds_ctrl[seq_id].n_cur, params.n_max) : params.n_max;
+                if (mu2_rowplan && n_active_drafting == 2) {
+                    cap = std::min<int32_t>(cap, 3);
+                }
                 if (!idp_mu.empty()) {
                     cap = idp_mu_walk[seq_id] > 0 ? idp_mu_walk[seq_id] : idp_legacy;
                 } else if (idp) {
@@ -2611,8 +2655,31 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // (a request at temperature <= 0 is verified by id-match, so its walk stays greedy)
                 const bool sample = is_dflash2 && params.probabilistic && dp.result_q && dp.temp > 0.0f;
 
-                // greedy keeps temperature 1, sampling uses the target's
-                const float temp = sample ? dp.temp : 1.0f;
+                // greedy keeps temperature 1, sampling uses the target's (optionally scaled by LLAMA_DFLASH2_TSCALE;
+                // exact p/q rejection sampling accepts any positive finite proposal scale with zero output shift)
+                static const float dflash2_tscale = [] {
+                    const char * e = getenv("LLAMA_DFLASH2_TSCALE");
+                    if (e == nullptr || *e == '\0') {
+                        return 1.0f;
+                    }
+                    char * end = nullptr;
+                    const float v = std::strtof(e, &end);
+                    if (end == e || *end != '\0' || !std::isfinite(v) || v <= 0.0f) {
+                        return 1.0f;
+                    }
+                    return v;
+                }();
+                const float raw_temp = dp.temp * dflash2_tscale;
+                const float temp = sample
+                    ? ((std::isfinite(raw_temp) && raw_temp > 0.0f) ? raw_temp : dp.temp)
+                    : 1.0f;
+                if (sample && dflash2_tscale != 1.0f) {
+                    static std::atomic<bool> logged_tscale{false};
+                    if (!logged_tscale.exchange(true, std::memory_order_relaxed)) {
+                        LOG_INF("%s: DFlash2 proposal temperature scale ENGAGED (LLAMA_DFLASH2_TSCALE=%.3f): effective q temp %.3f\n",
+                                __func__, (double) dflash2_tscale, (double) temp);
+                    }
+                }
 
                 if (sample && dflash2_seed[seq_id] != dp.seed) {
                     dflash2_seed[seq_id] = dp.seed;
@@ -6257,6 +6324,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
+    void on_skip_draft(llama_seq_id seq_id, llama_pos pos0) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq && defer_enabled && !defer.tok.empty()) {
+            drop_deferred_from(seq_id, pos0);
+        }
+    }
+
 };
 
 // state of self-speculation (simple implementation, not ngram-map)
@@ -6385,6 +6458,10 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         // consecutive accept rounds with low acceptance fraction (< 0.5)
         int n_low = 0;
+
+        // exponential cooldown rounds after repeated low acceptance (avoids 100K prompt re-hash storms)
+        int n_cool = 0;
+        int cool_step = 0;
     };
 
     std::vector<seq_info> sinfos;
@@ -6417,15 +6494,16 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         sinfo.i_last = 0;
         sinfo.n_draft_last = 0;
+        sinfo.n_low = 0;
+        sinfo.n_cool = 0;
+        sinfo.cool_step = 0;
 
         const size_t n = mod.get_n();
-        if (prompt.size() < n) {
+        if (prompt.size() <= n) {
             return;
         }
 
-        for (size_t i = 0; i < prompt.size() - n; ++i) {
-            mod.add(prompt.data() + i);
-        }
+        mod.add_range(prompt.data(), prompt.size() - n);
 
         sinfo.i_last = prompt.size() - n;
 
@@ -6451,31 +6529,41 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         sinfo.n_draft_last = 0;
 
         const size_t cur_len = prompt.size();
-        if (cur_len < mod.get_n()) {
+        const size_t n = mod.get_n();
+        if (cur_len < n) {
             return;
         }
 
-        const size_t n = mod.get_n();
-
-        // add new ngrams in chunks
-        if (sinfo.i_last + 32 < cur_len) {
-            for (size_t i = sinfo.i_last; i < cur_len - n; ++i) {
-                mod.add(prompt.data() + i);
+        // add new ngrams in chunks (O(1) per token via rolling polynomial hash)
+        if (sinfo.i_last + 32 < cur_len && cur_len > n) {
+            const size_t end = cur_len - n;
+            if (sinfo.i_last < end) {
+                mod.add_range(prompt.data() + sinfo.i_last, end - sinfo.i_last);
+                sinfo.i_last = end;
             }
-
-            sinfo.i_last = cur_len - n;
         }
 
-        result.resize(n + params.n_max);
+        if (sinfo.n_cool > 0) {
+            sinfo.n_cool--;
+            return;
+        }
+
+        const int eff_n_max = dparams.n_max > 0 ? std::min<int>(params.n_max, dparams.n_max) : params.n_max;
+        if (eff_n_max <= 0) {
+            return;
+        }
+        const int eff_n_min = std::min<int>(params.n_min, eff_n_max);
+
+        result.resize(n + eff_n_max);
         for (size_t i = 0; i < n - 1; ++i) {
             result[i] = prompt.at(cur_len - n + 1 + i);
         }
         result[n - 1] = dparams.id_last;
 
-        for (int i = 0; i < params.n_max; ++i) {
+        for (int i = 0; i < eff_n_max; ++i) {
             const llama_token token = mod.get(result.data() + i);
             if (token == common_ngram_mod::EMPTY) {
-                if (i < params.n_min) {
+                if (i < eff_n_min) {
                     result.clear();
                     return;
                 }
@@ -6531,16 +6619,16 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             if (f_acc < 0.25) {
                 sinfo.n_low++;
                 if (sinfo.n_low >= 5) {
+                    sinfo.cool_step = std::min(sinfo.cool_step + 1, 4);
+                    sinfo.n_cool    = 4 << sinfo.cool_step; // 8, 16, 32, 64 rounds
+                    sinfo.n_low     = 0;
                     if (verbose) {
-                        SPC_TRC("low acceptance streak (%d) - resetting ngram_mod\n", sinfo.n_low);
+                        SPC_TRC("low acceptance streak - cooling down ngram_mod for %d rounds\n", sinfo.n_cool);
                     }
-
-                    mod.reset();
-                    sinfo.n_low = 0;
-                    sinfo.i_last = 0;
                 }
             } else {
                 sinfo.n_low = 0;
+                sinfo.cool_step = 0;
             }
         }
     }
@@ -7186,6 +7274,11 @@ struct common_speculative {
     // lookup confidence (LLAMA_SPEC_LOOKCONF, default off; empty = off), see speculative-lookconf.h
     common_spec_lookconf_params           lookconf;
     std::vector<common_spec_lookconf_seq> lookconf_seq; // [n_seq]
+
+    // hybrid 4-gram prompt-lookup relay (--spec-hybrid-ngram, LLAMA_SPEC_HYBRID_NGRAM), see speculative-hybrid-ngram.h
+    common_spec_hybrid_ngram_params             hybrid_ngram;
+    std::vector<common_spec_hybrid_ngram_state> hybrid_ngram_state; // [n_seq]
+    common_speculative_impl *                   hybrid_ngram_impl = nullptr;
 };
 
 void common_speculative_set_seq_muted(common_speculative * spec, llama_seq_id seq_id, bool muted) {
@@ -7272,6 +7365,27 @@ static bool common_speculative_copy_fuses(common_speculative_type type) {
         default:
             return false;
     }
+}
+
+static bool common_speculative_hybrid_ngram_ok(common_speculative_type type) {
+    return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+}
+
+int32_t common_speculative_hybrid_ngram_max(const common_params_speculative * spec) {
+    if (spec == nullptr || spec->has_synth() || !common_spec_hybrid_ngram_params::resolve_enabled(spec->hybrid_ngram)) {
+        return 0;
+    }
+    bool ok = spec->draft.dflash;
+    for (auto t : spec->types) {
+        if (common_speculative_hybrid_ngram_ok(t)) {
+            ok = true;
+            break;
+        }
+    }
+    return ok ? common_spec_hybrid_ngram_params::resolve_k_max() : 0;
 }
 
 int32_t common_speculative_copy_tail(const common_params_speculative * spec) {
@@ -7378,10 +7492,19 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
     }
 
     const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
+    if (arch == "gemma4-assistant") {
+        SPC_INF("auto-detected speculative type '%s' from the draft model metadata (%s)\n",
+                common_speculative_type_to_str(COMMON_SPECULATIVE_TYPE_DRAFT_MTP).c_str(), arch.c_str());
+        return { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    }
     if (arch != "dflash") {
-        const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str()));
+        const int64_t bc_id = gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str());
+        if (bc_id < 0) {
+            return {};
+        }
+        const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), bc_id);
 
-        if (gguf_find_tensor(gguf_ctx.get(), ("blk." + std::to_string(block_count - 1) + ".nextn.eh_proj.weight").c_str()) >= 0) {
+        if (block_count > 0 && gguf_find_tensor(gguf_ctx.get(), ("blk." + std::to_string(block_count - 1) + ".nextn.eh_proj.weight").c_str()) >= 0) {
             return { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
         }
 
@@ -7730,14 +7853,30 @@ common_params common_base_params_to_speculative(const common_params & params) {
     // model refuses the SJ-KVaRN cache at context creation (head size), so the switch is the way back there.
     const bool spec_dspark = has_draft && std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
             [](common_speculative_type t) { return t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK; });
-    // Opt-in (2026-11-22 speed gate, ABBA 6v6 vs the F16 drafter: 3K -0.2%, 32K -1.8%, 100K -3.0%; saves the
-    // drafter's 4,096 B/token F16 KV): LLAMA_DSPARK_DRAFT_SJKVARN=1 or --spec-draft-sjkvarn turns it on.
-    const bool dspark_sj = spec_dspark && !spec_mtp && (params_spec.sj_kvarn_explicit ? params_spec.sj_kvarn : [] {
+    const bool small_card_kv = common_is_small_card_preset_or_gpu(params);
+    // Opt-in on 24 GB+ (2026-11-22 speed gate, ABBA 6v6 vs F16 drafter: saves 4,096 B/token F16 KV);
+    // default-ON on small cards (<16 GB / 8/10/12* presets) over a 4/4 SJ-KVaRN trunk so DSpark never
+    // silently allocates F16 draft KV on small cards (LLAMA_DSPARK_DRAFT_SJKVARN=0 or explicit -ctkd f16 wins).
+    const bool dspark_sj = spec_dspark && !spec_mtp && (params_spec.sj_kvarn_explicit ? params_spec.sj_kvarn : [&] {
             const char * e = std::getenv("LLAMA_DSPARK_DRAFT_SJKVARN");
-            return e && *e && std::atoi(e) != 0;
+            if (e && *e) { return std::atoi(e) != 0; }
+            return small_card_kv;
         }()) && params.sj_kvarn_bits_k == 4 && params.sj_kvarn_bits_v == 4 &&
         params_spec.cache_type_k == GGML_TYPE_COUNT && params_spec.cache_type_v == GGML_TYPE_COUNT &&
         params.sj_kvarn_edge_layers == 0 && params.sj_kvarn_transform.empty();
+    // On small cards over a SJ-KVaRN trunk, non-MTP non-DSpark separate drafters (e.g. DFlash2/EAGLE3) also
+    // default to quantized q8_0/q8_0 KV instead of silently inheriting F16 (explicit -ctkd/-ctvd f16 still wins).
+    if (small_card_kv && !sj_kvarn_mtp_default && !dspark_sj &&
+            params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0) {
+        if (params_spec.cache_type_k == GGML_TYPE_COUNT && result.cache_type_k == GGML_TYPE_F16) {
+            result.cache_type_k = GGML_TYPE_Q8_0;
+            result.speculative.draft.cache_type_sj_kvarn_default = true;
+        }
+        if (params_spec.cache_type_v == GGML_TYPE_COUNT && result.cache_type_v == GGML_TYPE_F16) {
+            result.cache_type_v = GGML_TYPE_Q8_0;
+            result.speculative.draft.cache_type_sj_kvarn_default = true;
+        }
+    }
     // fork: the automatic default has the same parameter bounds as explicit DSJ.
     const char * sj_kvarn_error = common_speculative_draft_sj_kvarn_error(params);
     result.speculative.draft.sj_kvarn = !dspark_sj && (params_spec.sj_kvarn ||
@@ -8390,8 +8529,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             }
             const int32_t first_min_ov = (params.draft.dflash2_tune && !common_arch_defaults_env_is_user("LLAMA_SPEC_COPY_FIRST_MIN")) ? 16 : 0;
             const int32_t first_start_ov = (params.draft.dflash2_tune && !common_arch_defaults_env_is_user("LLAMA_SPEC_COPY_FIRST_START")) ? 4 : 0;
+            const int32_t first_hot_min  = (params.draft.dflash2_tune && !common_arch_defaults_env_is_user("LLAMA_SPEC_COPY_FIRST_MIN")) ? 8 : 0;
             result->copy.set_first(result->first_impl != nullptr && params.copy_first > 0 ? params.copy_first : 0,
-                    first_min_ov, first_start_ov);
+                    first_min_ov, first_start_ov, first_hot_min);
         }
         result->copy_state.assign(n_seq, common_speculative_copy_state());
         result->last_copy.assign(n_seq, 0);
@@ -8481,6 +8621,36 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
     }
 
+    if (!params.has_synth()) {
+        const auto hcfg = common_spec_hybrid_ngram_params::from_env(params.hybrid_ngram);
+        if (hcfg.enabled) {
+            for (auto & impl : result->impls) {
+                if (common_speculative_hybrid_ngram_ok(impl->type)) {
+                    result->hybrid_ngram_impl = impl.get();
+                    break;
+                }
+            }
+            if (result->hybrid_ngram_impl != nullptr) {
+                result->hybrid_ngram = hcfg;
+                result->hybrid_ngram_state.assign(n_seq, common_spec_hybrid_ngram_state());
+                for (auto & hs : result->hybrid_ngram_state) {
+                    hs.reset();
+                }
+                if (result->last_copy.size() < n_seq) {
+                    result->last_copy.assign(n_seq, 0);
+                }
+                LOG_INF("%s: hybrid 4-gram relay (--spec-hybrid-ngram): ENGAGED (drafter %s, cold_min=%d, hot_min=%d, "
+                        "k_start=%d, k_step=%d, k_max=%d, rs_streak=%d, wide_min_toks=%d, wide_cool=%d, cool=%d, rs_wide=%s, slots=%u)\n",
+                        __func__, common_speculative_type_to_str(result->hybrid_ngram_impl->type).c_str(),
+                        hcfg.cold_min, hcfg.hot_min, hcfg.k_start, hcfg.k_step, hcfg.k_max,
+                        hcfg.rs_step_streak, hcfg.rs_wide_min_toks, hcfg.wide_cool_base, hcfg.cool_base,
+                        hcfg.rs_wide ? "on" : "off", n_seq);
+            } else {
+                LOG_INF("%s: hybrid 4-gram relay (--spec-hybrid-ngram): not engaged (no compatible neural drafter)\n", __func__);
+            }
+        }
+    }
+
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
     const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
@@ -8557,6 +8727,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     }
     if (seq_id >= 0 && seq_id < (llama_seq_id) spec->lookconf_seq.size()) {
         spec->lookconf_seq[seq_id].reset_request(); // the learned rates stay
+    }
+    if (seq_id >= 0 && seq_id < (llama_seq_id) spec->hybrid_ngram_state.size()) {
+        spec->hybrid_ngram_state[seq_id].reset();
     }
 }
 
@@ -8943,6 +9116,95 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    // hybrid 4-gram prompt-lookup relay: per-slot isolated 4-gram hash lookup ahead of DFlash2 / built-in MTP / DSpark.
+    // On hit, proposes an AIMD-sized span directly from the slot's history with point-mass verify and skips the neural drafter.
+    if (spec->hybrid_ngram_impl != nullptr && spec->hybrid_ngram.enabled) {
+        int n_active = 0;
+        for (size_t i = 0; i < dparams.size() && i < spec->hybrid_ngram_state.size(); ++i) {
+            if (dparams[i].drafting) {
+                n_active++;
+            }
+        }
+        // Under multi-user MTP with PIPESTOP, partial-slot hybrid hits would make the lockstep verify batch
+        // ragged (busting CUDA graphs and pushing peer slots past the T<=8 MMVQ fast path without skipping the
+        // MTP forward pass). Commit hybrid spans there only when every active drafting slot hits simultaneously.
+        const bool is_mtp = spec->hybrid_ngram_impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+                            spec->hybrid_ngram_impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+        const bool require_all_hits = n_active > 1 && is_mtp && common_q4s_pipestop::cfg().on;
+
+        std::vector<llama_tokens> pending_spans;
+        if (require_all_hits) {
+            pending_spans.resize(dparams.size());
+        }
+
+        int n_hits = 0;
+        int n_drafting = 0;
+        for (size_t i = 0; i < dparams.size() && i < spec->hybrid_ngram_state.size(); ++i) {
+            auto & dp = dparams[i];
+            if (!dp.drafting) {
+                continue;
+            }
+            auto & hs = spec->hybrid_ngram_state[i];
+            hs.active_n = 0;
+            if (dp.prompt != nullptr && dp.n_hybrid_ngram_max > 0) {
+                llama_tokens span = hs.propose(spec->hybrid_ngram, dp.prompt->data(), (int32_t) dp.prompt->size(),
+                        dp.id_last, dp.n_hybrid_ngram_max, dp.n_hybrid_ngram_rs_cap);
+                if (!span.empty()) {
+                    if (require_all_hits) {
+                        pending_spans[i] = std::move(span);
+                        n_hits++;
+                        continue;
+                    }
+                    *dp.result = std::move(span);
+                    if (dp.result_q) {
+                        dp.result_q->clear(); // point-mass verify: 100% exact target distribution at any temperature
+                    }
+                    dp.drafting = false;
+                    spec->impl_last[i] = spec->hybrid_ngram_impl;
+                    hs.on_draft((int32_t) dp.result->size());
+                    if (i < spec->copy_state.size()) {
+                        spec->copy_state[i].first_n    = 0;
+                        spec->copy_state[i].first_json = false;
+                        spec->copy_state[i].on_draft(0, 0);
+                    }
+                    for (auto & impl : spec->impls) {
+                        impl->on_skip_draft((llama_seq_id) i, dp.pos0);
+                    }
+                    continue;
+                }
+            }
+            n_drafting++;
+        }
+        if (require_all_hits && n_hits == n_active && n_active > 0) {
+            for (size_t i = 0; i < dparams.size() && i < spec->hybrid_ngram_state.size(); ++i) {
+                if (pending_spans[i].empty()) {
+                    continue;
+                }
+                auto & dp = dparams[i];
+                auto & hs = spec->hybrid_ngram_state[i];
+                *dp.result = std::move(pending_spans[i]);
+                if (dp.result_q) {
+                    dp.result_q->clear();
+                }
+                dp.drafting = false;
+                spec->impl_last[i] = spec->hybrid_ngram_impl;
+                hs.on_draft((int32_t) dp.result->size());
+                if (i < spec->copy_state.size()) {
+                    spec->copy_state[i].first_n    = 0;
+                    spec->copy_state[i].first_json = false;
+                    spec->copy_state[i].on_draft(0, 0);
+                }
+                for (auto & impl : spec->impls) {
+                    impl->on_skip_draft((llama_seq_id) i, dp.pos0);
+                }
+            }
+            return;
+        }
+        if (!require_all_hits && n_drafting == 0) {
+            return;
+        }
+    }
+
     // copy-first: a sequence whose last tokens repeat earlier text verifies a lookup span this round, and the model
     // drafter does not run for it (see speculative-copy.h and speculative-copy-json.h)
     if (spec->first_impl != nullptr) {
@@ -9051,8 +9313,9 @@ void common_speculative_draft(common_speculative * spec) {
             }
             const int32_t want = dp.n_first_max > 0 && dp.prompt != nullptr ? std::min(cs.first_want(), dp.n_first_max) : 0;
             if (want > 0) {
+                const int32_t min_ov = cs.first_hot ? spec->copy.first_hot_min : 0;
                 llama_tokens span = common_speculative_copy_first_propose(spec->copy, dp.prompt->data(),
-                        (int32_t) dp.prompt->size(), dp.id_last, want, dp.n_first_src, &cs.first_index);
+                        (int32_t) dp.prompt->size(), dp.id_last, want, dp.n_first_src, &cs.first_index, min_ov);
                 if (!span.empty()) {
                     *dp.result = std::move(span);
                     if (dp.result_q) {
@@ -9242,6 +9505,21 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
     {
         common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
 
+        // hybrid 4-gram relay: a hit round was not drafted by the neural drafter; update only the hybrid controller
+        // and notify every drafter via accept(..., is_other = true) so MTP/DFlash2 keep KV & hidden carry synced
+        // without polluting their adaptive depth controllers.
+        if (seq_id >= 0 && seq_id < (llama_seq_id) spec->hybrid_ngram_state.size() &&
+                spec->hybrid_ngram_state[seq_id].active_n > 0) {
+            if (seq_id < (llama_seq_id) spec->last_copy.size()) {
+                spec->last_copy[seq_id] = 1;
+            }
+            spec->hybrid_ngram_state[seq_id].on_accept(spec->hybrid_ngram, n_accepted, n_drafted);
+            for (auto & impl_other : spec->impls) {
+                impl_other->accept(seq_id, n_accepted, true);
+            }
+            return;
+        }
+
         // copy-first: a span round is not the drafter's; it feeds the span controller only. The stand-in drafter gets
         // is_other = true like the rest: DSpark's adaptive depth controller must not score a span it did not draft
         common_speculative_rtb_accept(spec, seq_id, n_accepted, n_drafted);
@@ -9376,6 +9654,18 @@ void common_speculative_print_stats(const common_speculative * spec) {
         LOG_INF("statistics occupancy draft counts: #rounds = %" PRIu64 ", #drafted = %" PRIu64 ", #cut = %" PRIu64 " (%.1f%%)\n",
                 spec->occ_rounds, spec->occ_drafted, spec->occ_cut,
                 spec->occ_drafted > 0 ? 100.0 * (double) spec->occ_cut / (double) spec->occ_drafted : 0.0);
+    }
+
+    for (size_t i = 0; i < spec->hybrid_ngram_state.size(); ++i) {
+        const auto & hs = spec->hybrid_ngram_state[i];
+        if (hs.n_lookups > 0 || hs.n_rounds > 0) {
+            LOG_INF("statistics hybrid-ngram: seq = %zu, #lookups = %" PRIu64 ", #hits = %" PRIu64 ", #rounds = %" PRIu64
+                    ", #gen tokens = %" PRIu64 ", #acc tokens = %" PRIu64 " (%.1f%%), #full spans = %" PRIu64
+                    ", #poor spans = %" PRIu64 ", #cooled = %" PRIu64 ", max K = %d\n",
+                    i, hs.n_lookups, hs.n_hits, hs.n_rounds, hs.n_gen, hs.n_acc,
+                    hs.n_gen > 0 ? 100.0 * (double) hs.n_acc / (double) hs.n_gen : 0.0,
+                    hs.n_full, hs.n_poor, hs.n_cooled, hs.max_k);
+        }
     }
 
     for (size_t i = 0; i < spec->copy_state.size(); ++i) {

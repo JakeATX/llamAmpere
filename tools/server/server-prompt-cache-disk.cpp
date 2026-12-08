@@ -551,13 +551,29 @@ std::vector<const common_prompt_checkpoint *> server_prompt_keep_checkpoints(
         const char * e = getenv("LLAMA_SERVER_CKPT_BRANCH");
         return e != nullptr && *e != '\0' && strcmp(e, "0") != 0;
     }();
+    // [CKMSG] LLAMA_CKPT_MSG (default on; =0 disables): keep pinned system-prompt-end checkpoint and recent message starts
+    static const bool keep_msg = [] {
+        const char * e = getenv("LLAMA_CKPT_MSG");
+        if (e != nullptr && *e != '\0') {
+            return atoi(e) != 0;
+        }
+        const char * g = getenv("LLAMA_RTB_CKPTGAP");
+        const bool rtb_gap = g != nullptr && *g != '\0' && strcmp(g, "0") != 0;
+        return !keep_branch && !rtb_gap;
+    }();
+    size_t extra_branch_kept = 0;
+    const size_t extra_branch_cap = std::max<size_t>(ckpt_keep, 8);
     for (size_t r = 0; r < idx.size(); ++r) {
         const int64_t dist = std::max<int64_t>(1, (int64_t) n_tokens - (int64_t) all[idx[r]]->pos_max);
         if (r < ckpt_keep || dist >= 2 * last_dist) {
             keep[idx[r]] = true;
             last_dist    = dist;
-        } else if (keep_branch && all[idx[r]]->branch) {
+        } else if (keep_msg && all[idx[r]]->pinned) {
             keep[idx[r]] = true;
+        } else if ((keep_branch && all[idx[r]]->branch) ||
+                (keep_msg && all[idx[r]]->branch && extra_branch_kept < extra_branch_cap)) {
+            keep[idx[r]] = true;
+            ++extra_branch_kept;
         }
     }
     std::vector<const common_prompt_checkpoint *> out;

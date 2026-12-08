@@ -2864,14 +2864,10 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     const int64_t n_gather = (ncols1_gather == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1_gather) * (int64_t) n_kv_max;
 
     // GGML_CUDA_FA_SPARSE_MIN_KV=<cells>: prompt batches (>= 256 queries) gather once the cache holds that many cells
-    // (never under 2x the selected cells). Unset or 0 = the tile rule (default; the 16384 default flip waits for its
-    // 6-seed gate, V08_LEDGER GEMAUDIT-SPARSE). The tile rule needs 2x the
-    // union bound of a whole tile (32768 cells for 8 queries x 2048), which leaves the first two 12288-row ubatches of a
-    // 100K prompt on the dense kernel: measured 33 and ~92 ms per attention layer vs ~22 ms gathered. Same mask, so only
-    // the summation order changes.
+    // (never under 2x the selected cells). Default 16384; =0 restores the tile rule (32768).
     static const int64_t min_kv_env = [] {
         const char * value = getenv("GGML_CUDA_FA_SPARSE_MIN_KV");
-        return value ? std::max<int64_t>(0, atoll(value)) : 0;
+        return value ? std::max<int64_t>(0, atoll(value)) : 16384;
     }();
     const int64_t tile_min_kv = std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
     // Only wide multi-query tiles (ncols1 > 1) share one gathered union across queries; keep tile_min_kv for ncols1 == 1.
@@ -4875,6 +4871,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 void ggml_cuda_flash_attn_sj_kvarn_lowbits(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_flash_attn_ext_sj_kvarn_compact_packed_ok(
         int device, const ggml_tensor * dst, cudaStream_t stream = nullptr, bool allow_device_read = false);
+bool ggml_cuda_flash_attn_ext_sj_kvarn_compact_would_run(
+        int device, const ggml_tensor * dst, cudaStream_t stream = nullptr, bool allow_device_read = false);
 bool ggml_cuda_flash_attn_ext_sj_kvarn_compact_direct_sel_skip_rows_mask(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         void (*run_reference)(ggml_backend_cuda_context &, ggml_tensor *));
@@ -4912,6 +4910,22 @@ static bool ggml_cuda_fattn_sj_kvarn_rot_in_kernel(ggml_backend_cuda_context & c
                                 ? atoi(getenv("GGML_SJKVARN_DIRECT_STREAM_MAX")) : 8; // same default as fattn-sjkvarn-direct.cuh
     if (Q->ne[1] > 8 && ggml_cuda_fattn_sj_kvarn_compact16(dst)) {
         return true; // [DSPINE4 VERIFY16] the compact16 tile rotates in-kernel like widths <= 8
+    }
+    const ggml_tensor * mask = dst->src[3];
+    if (mask == nullptr || mask->type != GGML_TYPE_F16) {
+        return false; // direct_supported / stream_impl requires an F16 mask
+    }
+    const ggml_tensor * body_root = dst->src[5];
+    while (body_root && body_root->view_src) {
+        body_root = body_root->view_src;
+    }
+    if (body_root && body_root->buffer &&
+            ggml_cuda_qsa_resident_is_buft(ggml_backend_buffer_get_type(body_root->buffer)) &&
+            !ggml_cuda_qsa_strip_body(dst->src[5])) {
+        return false; // QSA CLOCK / resident bodies must pass through rot_unfused
+    }
+    if (ggml_cuda_flash_attn_ext_sj_kvarn_compact_would_run(ggml_cuda_get_device(), dst, nullptr, /*allow_device_read=*/false)) {
+        return false; // sparse compact decode runs after rot_unfused strips ROT_PARAM
     }
     return Q->ne[1] <= 8 && Q->ne[1] <= stream_max && Q->ne[1] < 128 && ggml_cuda_flash_attn_ext_sj_kvarn_direct_supported(dst);
 }
@@ -5156,10 +5170,13 @@ static bool ggml_cuda_fattn_mask_packed_native(const ggml_tensor * dst, ggml_bac
     if (!enabled || mask->ne[2] != 1 || (mask->nb[1] & 3) != 0 || (ggml_get_op_params_i32(dst, 4) > 0 && !sj_prompt)) {
         return false;
     }
-    // fork: the resident-body fetcher still reads F16 visibility. Prompt batches (> 8 queries) skip the fetcher and the
-    // CLOCK lookup, and the prefill expansion reads packed visibility (LLAMA_QSA_ROWS_MASK).
-    if (dst->src[5] && dst->src[5]->buffer &&
-            ggml_cuda_qsa_resident_is_buft(ggml_backend_buffer_get_type(dst->src[5]->buffer)) && !sj_prompt) {
+    // fork: the non-compact resident/CLOCK fetchers expect F16 visibility. Prompt batches (> 8 queries) skip them and read packed visibility (LLAMA_QSA_ROWS_MASK).
+    const ggml_tensor * body_root = dst->src[5];
+    while (body_root && body_root->view_src) {
+        body_root = body_root->view_src;
+    }
+    if (body_root && body_root->buffer &&
+            ggml_cuda_qsa_resident_is_buft(ggml_backend_buffer_get_type(body_root->buffer)) && !sj_prompt) {
         return false;
     }
     if (dst->src[6] != nullptr) {

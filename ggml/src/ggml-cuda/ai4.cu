@@ -6,6 +6,7 @@
 #include "ai4.cuh"
 #include "inkpreq.cuh"
 #include "prefill-glue.cuh"
+#include "pf-wave1-cache.cuh"
 #include "ai4-kern.cuh"
 #include "ai4-ampere.cuh"
 #include "ai4-prefill-v2.cuh"
@@ -1422,6 +1423,25 @@ static void ai4_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * key, c
         s = (float *) e->ptr;
         q = (int8_t *) (e->ptr + q_off);
         return;
+    }
+    // [PF-WAVE1] Per-tensor prefill activation rotation/quantization cache (N >= 64, shared across dense & MoE ne11==1).
+    if (key != nullptr && key->data == (const void *) X && key->type == GGML_TYPE_F32 && ggml_is_contiguous(key) && N >= 64) {
+        char * pf_ptr = nullptr;
+        const int pf_rc = ggml_cuda_pf_act_acquire(
+                ctx, GGML_CUDA_PF_ACT_AI4, layout,
+                key->data, (size_t) N * (size_t) K * sizeof(float),
+                N, K, K, bytes, q_off, pf_ptr);
+        if (pf_rc >= 0) {
+            s = (float *) pf_ptr;
+            q = (int8_t *) (pf_ptr + q_off);
+            if (pf_rc == 0) {
+                ai4_quantize_variant(variant, X, N, K, xsh, q, s, stream);
+                ctx.fusion_stats.ai_prep_runs++;
+            } else {
+                ctx.fusion_stats.ai_prep_hits++;
+            }
+            return;
+        }
     }
     qa.alloc((size_t) N*K);
     sa.alloc(ns);
@@ -3011,6 +3031,31 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
                           ai4_id_token_first_wide_bytes() >> 20);
         }
     }
+    // [PF-WAVE1] Share prefill H256-rotated int8 activations across gate_exps / up_exps / dense projections (ne11 == 1).
+    if (!pre && !fused && ne11 == 1 && n_rows >= 64 &&
+            src1->data != nullptr && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1)) {
+        const size_t ns    = (size_t) n_rows * (K >> (7 + xsh));
+        const size_t q_off = GGML_PAD(ns * sizeof(float), 256);
+        const size_t bytes = q_off + (size_t) n_rows * K;
+        char * pf_ptr = nullptr;
+        const int pf_rc = ggml_cuda_pf_act_acquire(
+                ctx, GGML_CUDA_PF_ACT_AI4, xsh | (AI4_PREP_PLAIN << 1),
+                src1->data, (size_t) n_rows * (size_t) K * sizeof(float),
+                n_rows, K, K, bytes, q_off, pf_ptr);
+        if (pf_rc >= 0) {
+            float  * fs = (float *) pf_ptr;
+            int8_t * fq = (int8_t *) (pf_ptr + q_off);
+            if (pf_rc == 0) {
+                ai4_quantize_x((const float *) src1->data, n_rows, K, xsh, fq, fs, stream);
+                ctx.fusion_stats.ai_prep_runs++;
+            } else {
+                ctx.fusion_stats.ai_prep_hits++;
+            }
+            pre   = true;
+            pre_q = fq;
+            pre_s = fs;
+        }
+    }
     if (!pre) {
         q_buf.alloc((size_t) n_rows*K);
         s_buf.alloc((size_t) n_rows*(K >> (7 + xsh)));
@@ -3109,14 +3154,17 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
         idm.direct_x = fused ? (const float *) src1->data : nullptr;
         idm.direct_zero = direct_zero;
     } else {
-        routing.alloc((size_t) ai4k::ids_helper_ints(n_expert, n_pairs, max_tiles));
         static const bool route_agg = ai4_env_int("GGML_CUDA_AI23_ID_ROUTE_AGG", nullptr, 0) != 0;
         const bool aggregate = route_agg && (rate == 2 || rate == 3) && bn != ai4k::MMV_ID_BN;
         static const int route_threads = ai4_env_int("GGML_CUDA_AI23_ID_THREADS", nullptr, 1024);
         const bool compact = route_threads == 256 && (rate == 2 || rate == 3) && bn != ai4k::MMV_ID_BN;
-        idm = ai4k::launch_ids_helper(ids->data, ids->nb[0], ids->nb[1], n_used, n_tok, ne11, n_expert, bn,
-                                    max_tiles, src0->nb[2], routing.get(), stream,
-                                    zero_in_helper && ai4_id_skip_on() ? y_out : nullptr, M, aggregate, compact);
+        if (zero_in_helper || !ggml_cuda_pf_ai4_ids_cache_get(
+                ctx, ids, n_used, n_tok, ne11, n_expert, bn, max_tiles, src0->nb[2], aggregate, compact, idm)) {
+            routing.alloc((size_t) ai4k::ids_helper_ints(n_expert, n_pairs, max_tiles));
+            idm = ai4k::launch_ids_helper(ids->data, ids->nb[0], ids->nb[1], n_used, n_tok, ne11, n_expert, bn,
+                                        max_tiles, src0->nb[2], routing.get(), stream,
+                                        zero_in_helper && ai4_id_skip_on() ? y_out : nullptr, M, aggregate, compact);
+        }
         static const bool tail_skip = ai4_env_int("GGML_CUDA_AI4_TAIL_SKIP", nullptr, 1) != 0;   // INKPF3, exact
         idm.tail_skip = tail_skip;
     }

@@ -6413,15 +6413,17 @@ struct ggml_tensor * ggml_lsa_comp_merge(
         float                 scale,
         float                 bias) {
     GGML_ASSERT(o_kept->type == GGML_TYPE_F32 && lse->type == GGML_TYPE_F32 && q->type == GGML_TYPE_F32 &&
-                nd->type == GGML_TYPE_F32 && kmv->type == GGML_TYPE_F16 && vmv->type == GGML_TYPE_F16);
+                nd->type == GGML_TYPE_F32 &&
+                (kmv->type == GGML_TYPE_F16 || kmv->type == GGML_TYPE_Q8_0) && vmv->type == kmv->type);
     const int64_t D = q->ne[0], H = q->ne[1], T = q->ne[2], nbs = nd->ne[0];
     GGML_ASSERT(H_kv >= 1 && H % H_kv == 0 && q->ne[3] == 1);
     GGML_ASSERT(kmv->ne[0] == D*H_kv && vmv->ne[0] % H_kv == 0);
     const int64_t Dv = vmv->ne[0]/H_kv;
+    GGML_ASSERT(D % ggml_blck_size(kmv->type) == 0 && Dv % ggml_blck_size(vmv->type) == 0);
     GGML_ASSERT(kmv->ne[1] >= nbs && vmv->ne[1] >= nbs && nd->ne[1] == T && ggml_nrows(nd) == T);
     GGML_ASSERT(o_kept->ne[0] == Dv*H && ggml_nrows(o_kept) == T && ggml_nelements(lse) == H*T && lse->ne[0] == H);
     GGML_ASSERT(q->nb[0] == sizeof(float) && o_kept->nb[0] == sizeof(float) && nd->nb[0] == sizeof(float) &&
-                kmv->nb[0] == sizeof(ggml_fp16_t) && vmv->nb[0] == sizeof(ggml_fp16_t) && ggml_is_contiguous(lse));
+                kmv->nb[0] == ggml_type_size(kmv->type) && vmv->nb[0] == ggml_type_size(vmv->type) && ggml_is_contiguous(lse));
 
     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, Dv*H, T);
 
@@ -8055,12 +8057,13 @@ struct ggml_tensor * ggml_lightning_indexer(
         struct ggml_tensor  * weights,
         struct ggml_tensor  * mask) {
 
-    // mask: F16 [n_kv, n_tokens, 1, ns] added to the scores, or (fork, opt-in) a range mask I32 [2, n_tokens, 1, ns]:
-    // per token the keys [lo, hi) get 0 added and every other key -inf, the same values as the F16 mask of 0 and -inf
+    // mask: F16 [n_kv, n_tokens, 1, ns] added to the scores, or (fork, opt-in) a range mask:
+    //   I32 [2, n_tokens, 1, ns]: keys [lo, hi) get 0, others -inf
+    //   I32 [4, n_tokens, 1, ns]: keys [lo0, hi0) U [lo1, hi1) get 0, others -inf (windowed SWA + sinks)
     const bool mrange = mask->type == GGML_TYPE_I32;
     GGML_ASSERT(       q->type == GGML_TYPE_F32);
     GGML_ASSERT( weights->type == GGML_TYPE_F32);
-    GGML_ASSERT(    mask->type == GGML_TYPE_F16 || (mrange && mask->ne[0] == 2));
+    GGML_ASSERT(    mask->type == GGML_TYPE_F16 || (mrange && (mask->ne[0] == 2 || mask->ne[0] == 4)));
     GGML_ASSERT(      q->ne[0] == k->ne[0]);
     GGML_ASSERT(mrange || mask->ne[0] == k->ne[2]);
     GGML_ASSERT(      q->ne[1] == weights->ne[0]);
@@ -8370,6 +8373,57 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_sampler_grammar_bitmask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * logits,
+        struct ggml_tensor  * bitmask) {
+    GGML_ASSERT(logits->type == GGML_TYPE_F32);
+    GGML_ASSERT(logits->nb[0] == sizeof(float));
+    GGML_ASSERT(bitmask->type == GGML_TYPE_I32);
+    GGML_ASSERT(bitmask->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(bitmask->ne[0] >= (logits->ne[0] + 31) / 32);
+    GGML_ASSERT(bitmask->ne[1] % logits->ne[1] == 0 && bitmask->ne[2] % logits->ne[2] == 0 && bitmask->ne[3] % logits->ne[3] == 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, logits->ne[0], bitmask->ne[1], bitmask->ne[2], bitmask->ne[3]);
+
+    result->op     = GGML_OP_TOP_K_MASK;
+    result->src[0] = logits;
+    result->src[1] = bitmask;
+    ggml_set_op_params_i32(result, 0, 1);
+
+    return result;
+}
+
+struct ggml_tensor * ggml_sampler_penalties_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * logits,
+        struct ggml_tensor  * step_meta,
+        struct ggml_tensor  * base_table,
+        float                 penalty_repeat,
+        float                 penalty_freq,
+        float                 penalty_present) {
+    GGML_ASSERT(logits->type == GGML_TYPE_F32);
+    GGML_ASSERT(logits->nb[0] == sizeof(float));
+    GGML_ASSERT(step_meta->type == GGML_TYPE_I32);
+    GGML_ASSERT(step_meta->ne[0] == 4);
+    GGML_ASSERT(step_meta->ne[1] >= logits->ne[1] && step_meta->ne[2] == logits->ne[2] && step_meta->ne[3] == logits->ne[3]);
+    GGML_ASSERT(base_table->type == GGML_TYPE_I32);
+    GGML_ASSERT(base_table->ne[0] == 2 && base_table->ne[1] >= 1 && base_table->ne[2] == 1 && base_table->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, logits->ne[0], logits->ne[1], logits->ne[2], logits->ne[3]);
+
+    result->op     = GGML_OP_TOP_K_MASK;
+    result->src[0] = logits;
+    result->src[1] = step_meta;
+    result->src[3] = base_table;
+    ggml_set_op_params_i32(result, 0, 2);
+    ggml_set_op_params_f32(result, 1, penalty_repeat);
+    ggml_set_op_params_f32(result, 2, penalty_freq);
+    ggml_set_op_params_f32(result, 3, penalty_present);
 
     return result;
 }

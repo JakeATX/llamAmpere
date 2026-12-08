@@ -17,6 +17,7 @@
 
 #include <array>
 #include <atomic>
+#include <mutex>
 #include <thread>
 #include <map>
 #include <vector>
@@ -72,6 +73,10 @@ struct llama_context {
     //   - etc.
     void sched_reserve(bool suspend_prompt_cache = false);
     void detach_compute_borrower();
+
+    // release the backend scheduler and hand its compute buffers back to the
+    // backend allocator; the next encode()/decode() re-reserves them
+    void sched_release();
 
     void synchronize();
     // [EXACTHEAD] reader sync (llama_get_logits_ith, llama_get_sampler_output_ith, llama_get_sampled_*_ith): the GPU
@@ -174,6 +179,27 @@ struct llama_context {
     size_t get_sampled_candidates_count(int32_t idx);
 
     llama_sampler_output get_sampler_output_ith(int32_t idx);
+
+    // [V082-TOOLSAMP] On-demand single-row GPU grammar-masked top-K/argmax directly on last GPU logits
+    bool sample_row_masked_gpu(
+                     int32_t   idx,
+              const uint32_t * bitmask,
+                     int32_t   n_words,
+        const llama_logit_bias * biases,
+                      size_t   n_biases,
+               const int32_t * pen_ids,
+               const int32_t * pen_counts,
+                     int32_t   n_pen,
+                       float   pen_repeat,
+                       float   pen_freq,
+                       float   pen_present,
+                     int32_t   top_k,
+                 llama_token * out_ids,
+                       float * out_logits,
+                     int32_t * out_count);
+
+    // [V082-TOOLSAMP] On-demand single-row raw logits D2H fallback
+    bool get_logits_row_on_demand(int32_t idx, float * dst, int32_t n_vocab);
 
     bool get_causal_attn() const;
 
@@ -601,6 +627,8 @@ public:
 
 private:
     bool inkkv_dual_reserve_busy = false; // graph_reserve: INKKV v2 one- + several-sequence reserve in progress
+    // Declared before moe_cache: ONEGRAPH's destructor synchronizes these backends.
+    std::vector<ggml_backend_ptr> backends;
     llama_moe_cache_ptr moe_cache;
     std::unique_ptr<llama_peer_experts> moe_peer; // [PEERX] GGML_PEER_EXPERTS second-card expert tier, or nullptr
 
@@ -647,6 +675,38 @@ private:
     };
 
     sampling_info sampling;
+
+    // [V082-TOOLSAMP] Context-owned GPU logits snapshot for on-demand grammar-masked fallback
+    // (allocated lazily ONLY when an attached backend sampler needs full logits for grammar/rbudget fallback)
+    struct last_logits_info {
+        std::mutex              fb_mtx;
+        ggml_context_ptr        snap_ctx;
+        ggml_backend_buffer_ptr snap_buf;
+        ggml_tensor *           snap_tensor   = nullptr; // [n_vocab, snap_cap_rows] F32 on `snap_backend`
+        ggml_backend_t          snap_backend  = nullptr;
+        int32_t                 snap_cap_rows = 0;
+        std::vector<int32_t>    gpu_row;     // output index j -> row in `snap_tensor` (-1 if not in `snap_tensor`)
+        std::vector<uint8_t>    host_copied; // 1 if row j is already present in host `logits.data`
+
+        // Lazily allocated reusable 1-row GPU masked fallback graph (0 VRAM if never triggered)
+        ggml_context_ptr     fb_ctx;
+        ggml_gallocr_ptr     fb_allocr;
+        ggml_backend_t       fb_backend   = nullptr;
+        int32_t              fb_n_vocab   = 0;
+        int32_t              fb_n_biases  = 0;
+        int32_t              fb_cap_pen   = 0;
+        int32_t              fb_top_k     = -1;
+        ggml_tensor *        fb_row_alias = nullptr;
+        ggml_tensor *        fb_bitmask   = nullptr;
+        ggml_tensor *        fb_bias_vals = nullptr;
+        ggml_tensor *        fb_bias_idxs = nullptr;
+        ggml_tensor *        fb_pen_meta  = nullptr;
+        ggml_tensor *        fb_pen_base  = nullptr;
+        ggml_tensor *        fb_pen_node  = nullptr;
+        ggml_tensor *        fb_out_ids   = nullptr;
+        ggml_tensor *        fb_out_vals  = nullptr;
+        ggml_cgraph *        fb_gf        = nullptr;
+    } last_logits;
 
     // draft-only vocabulary shortlist (MTP draft contexts): persistent I32 map, compact index -> token id.
     // Owned here so graphs reference a fixed device tensor instead of uploading an input per eval.
@@ -848,6 +908,7 @@ private:
     std::unique_ptr<llama_ink_headloan> ink_headloan; // [HEADLOAN] (#247) LLAMA_INK_HEAD_LOAN=1
     struct ckpt_async_slot { ggml_backend_buffer_t buf = nullptr; ggml_backend_event_t ev = nullptr; uint8_t * dst = nullptr; size_t size = 0; bool pending = false; };
     std::array<ckpt_async_slot, 2> ckpt_async; // [CKPTASYNC] two in flight (the prompt-end pair)
+    mutable llama_pinned_upload_ring pf_upload; // [PF-WAVE1] 4-slot pinned async H2D ring for packed prefill inputs
     // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1: the fold graph runs on its own backend instance (own lowest-priority
     // stream, own allocator) on the GPU of the recurrent rows; ctx holds the graph's tensors until the fold is waited
     struct gdn_fold_slot {
@@ -988,7 +1049,7 @@ private:
             size_t bytes, size_t largest, uint32_t guard, size_t owned_budget, const char ** why,
             size_t max_chunks = 16, size_t slack = 0, llama_kv_cache * peer_cache = nullptr, bool q4_mix_fill = false);
     void ub_loan_end();
-    uint32_t ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens);
+    uint32_t ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens, bool allow_loan = true);
     // fork (UBPEER): an MTP helper that shares this context's compute cannot use a lent (KV-tail) buffer, so during the
     // loan it allocates its own compute buffer; its reserve size per backend, measured once (0 = not measured yet)
     std::vector<size_t> ub_peer_need;
@@ -1044,7 +1105,6 @@ private:
     // [TSPLITBS] tensor split: a single-card backend (the meta device's first card) for the backend sampler chains,
     // owned by backends; nullptr unless LLAMA_TSPLIT_BACKEND_SAMPLER=1
     ggml_backend_t backend_tsplit_sampler = nullptr;
-    std::vector<ggml_backend_ptr> backends;
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;
@@ -1098,6 +1158,7 @@ private:
     bool b1_env   = false; // LLAMA_B1 set
     bool b1_tried = false; // b1 construction attempted
     bool small_prompt_card = false; // card headroom before KV/cache allocation
+    int8_t small_card_vram_cache = -1; // cached GPU total VRAM < 16 GiB check (-1 = uninitialized)
     bool b1_ffn_scratch_active = false;
     bool b1_layer_scratch_active = false;
     bool b1_kv_scratch_enabled = false;

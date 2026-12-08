@@ -582,7 +582,7 @@ static void common_ink_kv44_default(common_params & params) {
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         }
-        if (info.head_k != 256 && !params.kv_gpu_tokens_set) {
+        if (!common_gguf_qsa_clock_capable(info) && !params.kv_gpu_tokens_set) {
             params.kv_gpu_tokens = 0;
         }
         LOG_INF("%s: Qwen4: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 = F16)\n", __func__);
@@ -1030,7 +1030,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const std::string card_key = string_ends_with(key, "-headless") ? key.substr(0, key.size() - 9) : key;
         if (key == "--preset" || card_key == "24dense" || card_key == "16dense" || card_key == "12dense" ||
             card_key == "10dense" || card_key == "8dense" ||
-            card_key == "24ink" || card_key == "24ink-mu4" || card_key == "12ink" || card_key == "10ink" || card_key == "8ink") {
+            card_key == "24ink" || card_key == "24ink-mu4" || card_key == "12ink" || card_key == "10ink" || card_key == "8ink" ||
+            card_key == "12qwen4" || card_key == "10qwen4" || card_key == "8qwen4") {
             if (++card_selectors > 1) {
                 throw std::invalid_argument("select only one card preset");
             }
@@ -1423,6 +1424,25 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     }
 
     {
+        auto opt_given = [&](const std::string & key) {
+            auto found = arg_to_options.find(key);
+            return found != arg_to_options.end() &&
+                (explicit_options.count(found->second.first) || found->second.first->has_value_from_env());
+        };
+        params.gdn_replay_explicit        = opt_given("--gdn-replay");
+        params.ubatch_size_explicit       = opt_given("--ubatch-size");
+        params.batch_size_explicit        = opt_given("--batch-size");
+        params.spec_draft_depth_explicit  = opt_given("--spec-draft-n-max") ||
+                                            opt_given("--spec-draft-n-min-adaptive") ||
+                                            opt_given("--spec-chain");
+        params.spec_draft_window_explicit = opt_given("--spec-draft-window");
+        params.speculative.draft.attn_window_set = params.spec_draft_window_explicit;
+        if (params.split_mode == LLAMA_SPLIT_MODE_REPLICA && params.replicas == 0) {
+            throw std::invalid_argument("--split-mode replica cannot be combined with --replicas off");
+        }
+    }
+
+    {
         auto kv_explicit = [&](const std::string & key) {
             auto found = arg_to_options.find(key);
             return found != arg_to_options.end() &&
@@ -1463,10 +1483,12 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         auto is_off = [](const std::string & v) { return v == "off" || v == "0" || v == "false" || v == "no"; };
         const std::string cap_env = lower(std::getenv("LLAMA_DRAFT_WINDOW_CAP"));
         const bool off = is_off(cap_env) || is_off(lower(std::getenv("LLAMA_PRESET_MU_WIN0")));
-        const int  cap = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes" ? 262144 :
-                         std::max(0, std::atoi(cap_env.c_str()));
         const bool auto_slots = ctx_arg.ex == LLAMA_EXAMPLE_SERVER && params.n_parallel < 0;
         const int  n_parallel = auto_slots ? common_params::n_parallel_auto_slots : params.n_parallel;
+        const bool small_card_budget = common_is_small_card_preset_or_gpu(params);
+        const int  cap = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes"
+                         ? common_default_draft_window_cap(n_parallel, small_card_budget)
+                         : std::max(0, std::atoi(cap_env.c_str()));
         const bool kv_unified = auto_slots ? params.kv_unified_for_auto_slots() : params.kv_unified;
         const int  n_slot = params.n_ctx <= 0 ? 0 : params.n_ctx / (kv_unified ? 1 : std::max(1, n_parallel));
         const int  prev = params.speculative.draft.attn_window;
@@ -1475,11 +1497,12 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
                 });
         const bool sj_draft_ok = params.n_parallel == 1 && params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0;
-        // Scope (COORD 12-04): the fit does not count the larger MTP draft KV on the small-card presets (measured
-        // +364..+534 MiB process VRAM on 8/10/12/16dense with "fits" logged; the fit already under-projects 8dense by about
-        // 600 MiB, FIT8D), so the cap applies to the 24 GB presets and to runs without a preset; small presets keep their
-        // windows until the fit counts the draft KV (backlog DRAFTCAP-FIT).
-        const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24");
+        // Scope: 24 GB presets and non-preset runs use the full budget ladder; small-card presets (8/10/12 GB)
+        // cap down uncapped windows (prev == 0, e.g. 8/10/12qwen4) or windows exceeding their small-card budget
+        // (64K/96K/128K/160K total) without ever raising tighter small-card preset windows (e.g. 8dense 20480, 10/12dense 2048).
+        const bool small_preset_cap_down = small_card_budget && !params.card_preset.empty() &&
+                (prev == 0 || (cap > 0 && prev > cap));
+        const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24") || small_preset_cap_down;
         // fork (ELASTICMEM): keep the floor draft window for --spec-draft-window-max only when the paged MU elastic
         // pool is active on a single GPU. It needs a unified KV: auto -np is unified only with --kv-unified / --slot-ctx /
         // --kv-unified-per-slot (kv_unified_for_auto_slots), since auto slots split the context per slot by default.
@@ -3621,8 +3644,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--kv-gpu-tokens"}, "N",
         "QSA layers with SJ-KVaRN: number of KV cells kept in GPU memory; older cells are sealed into pinned RAM and "
-        "fetched on demand; 0 = keep every cell on the GPU (default: 32768; Qwen4 (qwen4exp): every cell on the GPU when the fit "
-        "proves it fits, else 32768)",
+        "fetched on demand; 0 = keep every cell on the GPU (default: 32768; QSA CLOCK models: every cell on the GPU when the fit "
+        "proves it fits, else auto-sized from leftover VRAM across single- and multi-user slots while preserving GPU expert cache; "
+        "LLAMA_KVGPU_AUTO=0 or LLAMA_KVGPU_AUTO_SIZE=0 disables)",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("resident KV cell count must be nonnegative");
@@ -3787,6 +3811,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.mmproj_use_gpu = value;
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
+    add_opt(common_arg(
+        {"--mmproj-vram-swap"},
+        string_format("encode images on the GPU even when the projector does not fit alongside the model: "
+                "release the idle compute buffers for the duration of the encode, then reclaim them "
+                "(default: %s, requires --no-mmproj-offload)", params.mmproj_vram_swap ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.mmproj_vram_swap = true;
+        }
+    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_VRAM_SWAP"));
     add_opt(common_arg(
         {"--mmproj-host-weights"},
         {"--no-mmproj-host-weights"},
@@ -4262,13 +4295,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_N_GPU_LAYERS"));
     add_opt(common_arg(
-        {"-sm", "--split-mode"}, "{none,layer,row,tensor}",
+        {"-sm", "--split-mode"}, "{none,layer,row,tensor,replica}",
         "how to split the model across multiple GPUs, one of:\n"
         "- none: use one GPU only\n"
         "- layer (default): split layers and KV across GPUs (pipelined)\n"
         "- row: split weight across GPUs by rows (parallelized)\n"
-        "- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)",
+        "- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)\n"
+        "- replica: llama-server only, run one full model+KV replica per GPU for zero-PCIe multi-user throughput",
         [](common_params & params, const std::string & value) {
+            params.split_mode_explicit = true;
             if (value == "none") {
                 params.split_mode = LLAMA_SPLIT_MODE_NONE;
             } else if (value == "layer") {
@@ -4277,6 +4312,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.split_mode = LLAMA_SPLIT_MODE_ROW;
             } else if (value == "tensor") {
                 params.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+            } else if (value == "replica") {
+                params.split_mode = LLAMA_SPLIT_MODE_REPLICA;
             } else {
                 throw std::invalid_argument("invalid value");
             }
@@ -4285,6 +4322,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_env("LLAMA_ARG_SPLIT_MODE"));
+    add_opt(common_arg(
+        {"--replicas"}, "{auto,off,N}",
+        "multi-GPU replica mode in llama-server (default: auto, enable one full replica per GPU when n_parallel >= 2 "
+        "and the model+KV fit on a single GPU; LLAMA_REPLICA_AUTO=0 disables auto-activation)",
+        [](common_params & params, const std::string & value) {
+            if (value == "auto") {
+                params.replicas = -1;
+            } else if (value == "off" || value == "0") {
+                params.replicas = 0;
+            } else {
+                size_t pos = 0;
+                const int n = std::stoi(value, &pos);
+                if (pos != value.size() || n < 1) {
+                    throw std::invalid_argument("expected auto, off, or positive integer >= 1");
+                }
+                params.replicas = n;
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REPLICAS"));
     add_opt(common_arg(
         {"-ts", "--tensor-split"}, "N0,N1,N2,...",
         "fraction of the model to offload to each GPU, comma-separated list of proportions, e.g. 3,1",
@@ -5940,6 +5996,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_COPY_JSON"));
 
     add_opt(common_arg(
+        {"--spec-hybrid-ngram"},
+        {"--no-spec-hybrid-ngram"},
+        "hybrid 4-gram prompt-lookup relay ahead of DFlash2 / built-in MTP / DSpark drafters: per-slot isolated 4-gram "
+        "index with AIMD span sizing, cooldown protection, and exact target verification (LLAMA_SPEC_HYBRID_NGRAM=0/1; default: on)",
+        [](common_params & params, bool value) {
+            params.speculative.hybrid_ngram = value ? 1 : 0;
+            params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_HYBRID_NGRAM;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_HYBRID_NGRAM"));
+
+    add_opt(common_arg(
         {"--spec-draft-n-min-adaptive"}, "N",
         string_format("minimum adaptive MTP draft depth; the depth starts here and never drops below it (default: %d)", params.speculative.draft.n_min_adaptive),
         [](common_params & params, int value) {
@@ -6078,6 +6145,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "when it does not fit; LLAMA_DRAFT_WINDOW_CAP=off keeps the old preset windows)",
         [](common_params & params, int value) {
             params.speculative.draft.attn_window = std::max(0, value);
+            params.speculative.draft.attn_window_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -6652,11 +6720,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
     add_opt(common_arg(
-        {"--preset"}, "auto|24dense|16dense|12dense|10dense|8dense|24ink|12ink|10ink|8ink",
+        {"--preset"}, "auto|24dense|16dense|12dense|10dense|8dense|24ink|12ink|10ink|8ink|12qwen4|10qwen4|8qwen4",
         "card profile: auto = picked from the -m file (it must be a model the presets were made for) and the memory of "
         "the smallest GPU in use (--device, else all; cards of different sizes need --device); *dense = 27B dense, *ink = Inkling 2 Mini (8/10/12ink: experts in RAM, auto-sized VRAM expert cache, "
         "4/4 KV, drafter off unless --card-drafter on; 24ink: whole model on the GPU, 262K, DSpark drafter "
-        "Inkling-2-Mini-ATX-Drafter-Q8_0.gguf from beside the model, or from the -hf repo); append headless or "
+        "Inkling-2-Mini-ATX-Drafter-Q8_0.gguf from beside the model, or from the -hf repo), *qwen4 = Qwen4-35B-A3B small cards (8/10/12qwen4: auto-sized VRAM expert cache, 4/4 KV, built-in MTP on GPU); append headless or "
         "-headless for a 500 MiB margin (default: 1024; 8dense: always 500); explicit flags override",
         [](common_params & params, const std::string & value) {
             if (value == "auto" || value == "auto-headless") {
@@ -6710,6 +6778,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg({"8ink", "8ink-headless"}, "alias for --preset 8ink (Inkling 2 Mini, 8 GB card, one slot)",
         [](common_params & params) { params.card_preset = "8ink"; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg({"12qwen4", "12qwen4-headless"}, "alias for --preset 12qwen4 (Qwen4-35B-A3B, 12 GB card, one slot, 256K ctx)",
+        [](common_params & params) { params.card_preset = "12qwen4"; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg({"10qwen4", "10qwen4-headless"}, "alias for --preset 10qwen4 (Qwen4-35B-A3B, 10 GB card, one slot, 256K ctx)",
+        [](common_params & params) { params.card_preset = "10qwen4"; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg({"8qwen4", "8qwen4-headless"}, "alias for --preset 8qwen4 (Qwen4-35B-A3B, 8 GB card, one slot, 208K ctx)",
+        [](common_params & params) { params.card_preset = "8qwen4"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
     add_opt(common_arg(

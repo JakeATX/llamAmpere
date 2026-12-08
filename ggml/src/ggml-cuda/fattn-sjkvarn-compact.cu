@@ -586,6 +586,101 @@ static __device__ __forceinline__ half2 fattn_sj_nibbles_to_half2(const uint32_t
     return __hsub2(v, bias);
 }
 
+// [KVPAGE Step 1] Warp-coalesced 0x6400 LOP3 decode for 4-cell QSA CLOCK pages.
+// Reuses canonical m.meta ordering (k_ch_idx / v_ch_idx) via exact closed-form lane strides:
+//   k_ch_idx(8*lane + 2*it + e) = it*64 + 2*lane + e      -> 4x coalesced 128B half2 loads
+//   v_ch_idx(8*lane + 2*it + e) = (2*it + e)*32 + lane    -> 8x coalesced 64B half loads
+// Nibble words load 1x uint32_t (128B coalesced) per K/V, and K/V outputs issue 1x 512B uint4
+// coalesced warp store each when COALESCED_STORE is true (zero SMEM transpose needed).
+template <bool COALESCED_STORE>
+static __device__ __forceinline__ void fattn_sj_compact_clock_row(
+        const fattn_sj_kvarn_ctx & kv, const int record, const int token,
+        const int lane, half2 * __restrict__ k_out, half2 * __restrict__ v_out, const size_t out) {
+    const auto & m = *kv.resident_map;
+    if (m.cells != GGML_QSA_PAGE_CELLS || m.group != 128u) {
+        if (lane == 0) {
+            printf("SJ compact clock: expected 4-cell G128 CLOCK map (cells=%u group=%u)\n", m.cells, m.group);
+            __trap();
+        }
+        return;
+    }
+    if (record < 0 || (uint32_t) record >= m.records) {
+        if (lane == 0) {
+            printf("SJ compact clock: record %d out of bounds (records=%u)\n", record, m.records);
+            __trap();
+        }
+        return;
+    }
+    const int page = record * 32 + (token >> 2);
+    const int slot = __ldg(m.table + page);
+    if (slot < 0) {
+        if constexpr (COALESCED_STORE) {
+            reinterpret_cast<uint4 *>(k_out + out)[lane] = make_uint4(0u, 0u, 0u, 0u);
+            reinterpret_cast<uint4 *>(v_out + out)[lane] = make_uint4(0u, 0u, 0u, 0u);
+        } else {
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                k_out[out + lane * 4 + it] = make_half2(0.0f, 0.0f);
+                v_out[out + lane * 4 + it] = make_half2(0.0f, 0.0f);
+            }
+        }
+        return;
+    }
+    const char * row  = m.card + (size_t(slot) * m.heads + kv.resident_head) * GGML_QSA_PAGE_HEAD_BYTES;
+    const char * meta = m.meta + (size_t(record) * m.heads + kv.resident_head) * GGML_QSA_META_HEAD_BYTES;
+    const int t = token & 3;
+    half2 vals[4];
+    {
+        const half2 ktok   = __half2half2(__ldg(reinterpret_cast<const half *>(row + 1024) + t));
+        const uint32_t kw  = __ldg(reinterpret_cast<const uint32_t *>(row + t * 128) + lane);
+        const half2 * ks_h2 = reinterpret_cast<const half2 *>(meta);
+        const half2 * kz_h2 = reinterpret_cast<const half2 *>(meta + 512);
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const uint32_t sh = 8u * it;
+            const half2 kcode = fattn_sj_nibbles_to_half2((kw >> sh) & 15u, (kw >> (sh + 4u)) & 15u);
+            const half2 ks    = __ldg(ks_h2 + it * 32 + lane);
+            const half2 kz    = __ldg(kz_h2 + it * 32 + lane);
+            vals[it] = __hmul2(__hfma2(kcode, ks, kz), ktok);
+        }
+        if constexpr (COALESCED_STORE) {
+            uint4 ku4;
+            memcpy(&ku4, vals, sizeof(ku4));
+            reinterpret_cast<uint4 *>(k_out + out)[lane] = ku4;
+        } else {
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                k_out[out + lane * 4 + it] = vals[it];
+            }
+        }
+    }
+    {
+        const half2 vs    = __half2half2(__ldg(reinterpret_cast<const half *>(row + 1032) + t));
+        const half2 vz    = __half2half2(__ldg(reinterpret_cast<const half *>(row + 1040) + t));
+        const uint32_t vw = __ldg(reinterpret_cast<const uint32_t *>(row + 512 + t * 128) + lane);
+        const half * vch_h = reinterpret_cast<const half *>(meta + 1024);
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const uint32_t sh = 8u * it;
+            const half2 vcode = fattn_sj_nibbles_to_half2((vw >> sh) & 15u, (vw >> (sh + 4u)) & 15u);
+            const half2 vch   = __halves2half2(
+                __ldg(vch_h + (2 * it)     * 32 + lane),
+                __ldg(vch_h + (2 * it + 1) * 32 + lane));
+            vals[it] = __hmul2(__hfma2(vcode, vs, vz), vch);
+        }
+        if constexpr (COALESCED_STORE) {
+            uint4 vu4;
+            memcpy(&vu4, vals, sizeof(vu4));
+            reinterpret_cast<uint4 *>(v_out + out)[lane] = vu4;
+        } else {
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                v_out[out + lane * 4 + it] = vals[it];
+            }
+        }
+    }
+}
+
 // [Q4_SJKVARN_COMPACT_FAST_GATHER] Vectorized fragment-order K/V gather + live_count[1] early-out:
 // skips dead padding rows >= live_count[1] (stream-K skips kb0 >= kb0_stop in fattn-mma-f16.cuh),
 // cuts K code loads 4x (2 u32/lane), V code & v_ch loads 2x (4 u32 + 4 half2/lane + 1 warp xor-shfl),
@@ -614,10 +709,16 @@ static __global__ void __launch_bounds__(128) fattn_sj_compact_gather_fast(
     const int lane = threadIdx.x;
     if (p < 0) {
         // Padding rows inside [live_count[0], live_count[1]) must stay finite zero for the last live tile.
-        uint4 * k_u4 = (uint4 *) (k_out + out);
-        uint4 * v_u4 = (uint4 *) (v_out + out);
-        k_u4[lane] = make_uint4(0u, 0u, 0u, 0u);
-        v_u4[lane] = make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (COALESCED_STORE) {
+            reinterpret_cast<uint4 *>(k_out + out)[lane] = make_uint4(0u, 0u, 0u, 0u);
+            reinterpret_cast<uint4 *>(v_out + out)[lane] = make_uint4(0u, 0u, 0u, 0u);
+        } else {
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                k_out[out + lane * 4 + it] = make_half2(0.0f, 0.0f);
+                v_out[out + lane * 4 + it] = make_half2(0.0f, 0.0f);
+            }
+        }
         return;
     }
     const fattn_sj_kvarn_ctx kv = fattn_sj_kvarn_make_ctx(body, desc, head, 256, 4, 4, k_head_stride, v_head_stride);
@@ -631,15 +732,12 @@ static __global__ void __launch_bounds__(128) fattn_sj_compact_gather_fast(
     if (p >= kv.S && p < kv.B) {
         const int group = (p - kv.S) / kv.G;
         const int token = (p - kv.S) % kv.G;
-        const char * rec = fattn_sj_kvarn_rec(kv, group);
         if (kv.resident_map && kv.resident_map->ctl[3]) {
-            const int record = (rec - kv.body) / kv.rec_stride;
-            for (int pair = lane; pair < 128; pair += warp_size) {
-                k_out[out + pair] = fattn_sj_resident_pair<false>(kv, record, token, pair);
-                v_out[out + pair] = fattn_sj_resident_pair<true>(kv, record, token, pair);
-            }
+            const int record = kv.table ? kv.table[group] : group;
+            fattn_sj_compact_clock_row<COALESCED_STORE>(kv, record, token, lane, k_out, v_out, out);
             return;
         }
+        const char * rec = fattn_sj_kvarn_rec(kv, group);
         const half2 ktok = __half2half2(__ldg((const half *) (rec + kv.k_tok) + token));
         const half2 vs   = __half2half2(__ldg((const half *) (rec + kv.v_scale) + token));
         const half2 vz   = __half2half2(__ldg((const half *) (rec + kv.v_zero) + token));
@@ -810,43 +908,48 @@ static int sj_kvarn_compact_fast_gather_mode() {
     return m;
 }
 
+static bool sj_kvarn_compact_clock_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT_CLOCK");
+        return !sj_compact_env_is_off(e);
+    }();
+    return enabled;
+}
+
 static bool sj_kvarn_compact_direct_sel_ensure_smem(const int device, const size_t needed, cudaStream_t stream) {
-    // Account for static __shared__ vars (48 B) + driver headroom before skipping cudaFuncSetAttribute.
-    if (needed + 1024u <= 48u * 1024u) {
-        return true;
-    }
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
-        return false;
+        return needed + 1024u <= 48u * 1024u;
     }
     static std::atomic<int> configured[GGML_CUDA_MAX_DEVICES];
     const int cur = configured[device].load(std::memory_order_acquire);
     if (needed <= (size_t) cur) {
         return true;
     }
-    if (stream != nullptr) {
+    // Eagerly raise opt-in SMEM to target outside stream capture even on small shapes (e.g. T=1 warmup)
+    // so subsequent larger verify shapes (T=2..5) during CUDA graph fast_recapture already see needed <= cur.
+    if (cur == 0 || needed + 1024u > 48u * 1024u) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
-            return false;
+        const bool capturing = stream != nullptr &&
+                (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone);
+        if (!capturing) {
+            int max_optin = 0;
+            if (cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess) {
+                const size_t limit = max_optin > 1024 ? (size_t) (max_optin - 1024) : 0u;
+                const size_t target = std::min<size_t>(
+                    limit,
+                    (size_t(2) * FATTN_SJ_COMPACT_DIRECT_SEL_MAX_ITEMS + 1024u) * sizeof(uint32_t));
+                if (target > 0) {
+                    ggml_cuda_set_device(device);
+                    if (cudaFuncSetAttribute(fattn_sj_compact_direct_sel,
+                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int) target) == cudaSuccess) {
+                        configured[device].store((int) target, std::memory_order_release);
+                        return needed <= target;
+                    }
+                }
+            }
         }
     }
-    int max_optin = 0;
-    if (cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) != cudaSuccess) {
-        return false;
-    }
-    // Leave 1 KiB headroom for static shared vars / driver overhead.
-    const size_t limit = max_optin > 1024 ? (size_t) (max_optin - 1024) : 0u;
-    if (needed > limit) {
-        return false;
-    }
-    const size_t target = std::min<size_t>(
-        limit,
-        (size_t(2) * FATTN_SJ_COMPACT_DIRECT_SEL_MAX_ITEMS + 1024u) * sizeof(uint32_t));
-    ggml_cuda_set_device(device);
-    if (cudaFuncSetAttribute(fattn_sj_compact_direct_sel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) target) != cudaSuccess) {
-        return false;
-    }
-    configured[device].store((int) target, std::memory_order_release);
-    return needed <= target;
+    return needed + 1024u <= 48u * 1024u;
 }
 
 static bool sj_kvarn_compact_direct_sel_rows_meta_ok(const ggml_tensor * dst, size_t & smem_bytes_out) {
@@ -864,7 +967,7 @@ static bool sj_kvarn_compact_direct_sel_rows_meta_ok(const ggml_tensor * dst, si
         return false;
     }
     if (rows->type != GGML_TYPE_I32 || rows->nb[0] != sizeof(int32_t) ||
-            rows->ne[0] <= 0 || rows->ne[1] < queries ||
+            rows->ne[0] <= 0 || rows->ne[1] < queries || rows->ne[2] != 1 || rows->ne[3] != 1 ||
             (rows->nb[1] % sizeof(int32_t)) != 0 || (rows->nb[1] / sizeof(int32_t)) > INT32_MAX ||
             ((uintptr_t) rows->data % sizeof(int32_t)) != 0) {
         return false;
@@ -896,7 +999,7 @@ static __device__ __forceinline__ half fattn_sj_compact_code(
 static __global__ void fattn_sj_compact_gather(
         const char * K, const char * V, const char * body, const int32_t * desc,
         const size_t k_row_stride, const size_t k_head_stride, const size_t v_row_stride, const size_t v_head_stride,
-        const int32_t * indices, half2 * k_out, half2 * v_out, const int capacity) {
+        const int32_t * indices, half2 * k_out, half2 * v_out, const int capacity, const bool clock_fast) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int row_out = blockIdx.x*blockDim.y + threadIdx.y;
     // rows past the live union still get finite zeros: a stream-K block whose KV range starts beyond the device KV
@@ -919,15 +1022,19 @@ static __global__ void fattn_sj_compact_gather(
     if (p >= kv.S && p < kv.B) {
         const int group = (p - kv.S)/kv.G;
         const int token = (p - kv.S)%kv.G;
-        const char * rec = fattn_sj_kvarn_rec(kv, group);
         if (kv.resident_map && kv.resident_map->ctl[3]) {
-            const int record = (rec - kv.body)/kv.rec_stride;
+            const int record = kv.table ? kv.table[group] : group;
+            if (clock_fast) {
+                fattn_sj_compact_clock_row<false>(kv, record, token, threadIdx.x, k_out, v_out, out);
+                return;
+            }
             for (int pair = threadIdx.x; pair < 128; pair += warp_size) {
                 k_out[out + pair] = fattn_sj_resident_pair<false>(kv, record, token, pair);
                 v_out[out + pair] = fattn_sj_resident_pair<true>(kv, record, token, pair);
             }
             return;
         }
+        const char * rec = fattn_sj_kvarn_rec(kv, group);
         const half2 ktok = __half2half2(__ldg((const half *) (rec + kv.k_tok) + token));
         const half2 vs = __half2half2(__ldg((const half *) (rec + kv.v_scale) + token));
         const half2 vz = __half2half2(__ldg((const half *) (rec + kv.v_zero) + token));
@@ -1063,16 +1170,15 @@ static bool sj_kvarn_compact_group_ok(
         if (allow_device_read) {
             ggml_cuda_set_device(device);
             cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-            if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+            if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+                int32_t desc_g = 0;
+                if (cudaMemcpyAsync(&desc_g, (const int32_t *) desc->data + GGML_SJKVARN_DESC_G,
+                        sizeof(desc_g), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+                        cudaStreamSynchronize(stream) == cudaSuccess) {
+                    return desc_g == 128;
+                }
                 return false;
             }
-            int32_t desc_g = 0;
-            if (cudaMemcpyAsync(&desc_g, (const int32_t *) desc->data + GGML_SJKVARN_DESC_G,
-                    sizeof(desc_g), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
-                    cudaStreamSynchronize(stream) == cudaSuccess) {
-                return desc_g == 128;
-            }
-            return false;
         }
     }
     const size_t rec_128 = ggml_sj_kvarn::make_layout(256, 128, 4, 4).bytes * (size_t) dst->src[1]->ne[2];
@@ -1080,7 +1186,7 @@ static bool sj_kvarn_compact_group_ok(
 }
 
 static bool sj_kvarn_compact_eligible(
-        const int device, const ggml_tensor * dst, const bool packed_mask,
+        const int device, const ggml_tensor * dst, const bool packed_mask, const bool allow_rot,
         cudaStream_t stream, bool allow_device_read,
         int & mode_out, int & capacity_out, bool & q4_heads16_out) {
     static const int mode = [] {
@@ -1132,6 +1238,14 @@ static bool sj_kvarn_compact_eligible(
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * body_root = dst->src[5];
+    while (body_root && body_root->view_src) {
+        body_root = body_root->view_src;
+    }
+    const ggml_backend_buffer_type_t body_buft = (body_root && body_root->buffer) ?
+            ggml_backend_buffer_get_type(body_root->buffer) : nullptr;
+    const bool is_clock_pages = dst->src[5] != nullptr && ggml_cuda_qsa_clock_is_buft(body_buft) &&
+            ((reinterpret_cast<uintptr_t>(ggml_cuda_qsa_clock_body(dst->src[5])) & 3u) == 3u);
     const int64_t bound = ggml_get_op_params_i32(dst, 4);
     const int64_t positions = ggml_get_op_params_i32(dst, 6);
     const int cc = ggml_cuda_info().devices[device].cc;
@@ -1140,18 +1254,22 @@ static bool sj_kvarn_compact_eligible(
     const bool is_q4_gqa8 = q4_heads16 && Q->ne[2] == 16 && K->ne[2] == 2;
     const bool heads_ok = (Q->ne[2] == 24 && (K->ne[2] == 2 || (heads4 && K->ne[2] == 4))) || is_q4_gqa8;
     const int64_t max_q = is_q4_gqa8 ? q4_max_q : 5;
+    // rot_unfused (fattn.cu:5406) always strips SJ_KVARN_ROT before dispatch for 4-cell QSA CLOCK (direct_supported
+    // and verify/v16/w8/wide all decline resident_is_buft); allow_rot permits pre-rot packed_native/skip checks.
+    const bool rot_ok = !ggml_cuda_fattn_sj_kvarn_rot(dst) ||
+            (allow_rot && (!packed_mask || (is_clock_pages && sj_kvarn_compact_clock_enabled())));
     if ((cc != 800 && cc != 860) || !ampere_mma_available(cc) || max_bias != 0.0f || dst->src[5] == nullptr || dst->src[6] == nullptr ||
             ggml_flash_attn_ext_get_lse(dst) != nullptr ||
             ggml_flash_attn_ext_get_lsa_block(dst) != 0 || ggml_flash_attn_ext_get_lsa_vk(dst) ||
             ggml_flash_attn_ext_get_sj_kvarn_streams(dst, nullptr, 0) > 0 ||
             ggml_get_op_params_i32(dst, 5) != ((4 << 8) | 4) || ggml_get_op_params_i32(dst, 7) != GGML_TYPE_F32 ||
-            ggml_cuda_fattn_sj_kvarn_rot(dst) || Q->type != GGML_TYPE_F32 || Q->ne[0] != 256 || Q->nb[0] != sizeof(float) ||
+            !rot_ok || Q->type != GGML_TYPE_F32 || Q->ne[0] != 256 || Q->nb[0] != sizeof(float) ||
             Q->ne[1] < 1 || Q->ne[1] > max_q || !heads_ok || Q->ne[3] != 1 ||
             Q->view_offs % 8 != 0 || (Q->data != nullptr && ((uintptr_t) Q->data % 8) != 0) ||
             Q->nb[1] % 16 != 0 || Q->nb[2] % 8 != 0 ||
             K->ne[0] != 256 || V->ne[0] != 256 || V->ne[2] != K->ne[2] || K->ne[3] != 1 || V->ne[3] != 1 ||
             (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0 && K->type != GGML_TYPE_TQ6_0) || V->type != K->type ||
-            dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
+            dst->type != GGML_TYPE_F32 || dst->ne[0] != 256 || !ggml_is_contiguous(dst) ||
             dst->view_offs % 8 != 0 || (dst->data != nullptr && ((uintptr_t) dst->data % 8) != 0) ||
             mask == nullptr || mask->ne[1] < Q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
             bound <= 0 || bound > max_bound || positions <= 0 || positions > (1 << 20) || positions%256 != 0 ||
@@ -1159,16 +1277,20 @@ static bool sj_kvarn_compact_eligible(
         return false;
     }
     if (packed_mask) {
-        // Resident and CLOCK body fetchers expect F16 visibility; packed compact applies only to regular VRAM bodies.
-        const ggml_tensor * body_root = dst->src[5];
-        while (body_root && body_root->view_src) {
-            body_root = body_root->view_src;
-        }
-        if (body_root && body_root->buffer) {
-            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(body_root->buffer);
-            if (ggml_cuda_qsa_resident_is_buft(buft) || ggml_cuda_qsa_clock_is_buft(buft)) {
+        // Non-CLOCK resident bodies and LSA strips/pages expect F16 visibility; packed compact allows regular VRAM and 4-cell QSA CLOCK.
+        if (is_clock_pages) {
+            const ggml_tensor * ids = dst->src[7];
+            const bool ids_ok = ids != nullptr &&
+                    ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
+                    ids->ne[0] > 0 && ids->ne[1] >= Q->ne[1] && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+                    (ids->nb[1] % sizeof(int32_t)) == 0 &&
+                    ((uintptr_t) ids->data % sizeof(int32_t)) == 0 &&
+                    (dst->src[8] == nullptr || ids == dst->src[8]);
+            if (!sj_kvarn_compact_clock_enabled() || !ids_ok) {
                 return false;
             }
+        } else if (body_buft && (ggml_cuda_qsa_resident_is_buft(body_buft) || ggml_cuda_qsa_clock_is_buft(body_buft))) {
+            return false;
         }
         if (mask->type != GGML_TYPE_I32 || mask->nb[0] != sizeof(uint32_t) ||
                 mask->ne[0] * 32 < positions || (mask->nb[1] % sizeof(uint32_t)) != 0 ||
@@ -1202,7 +1324,24 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact_packed_ok(
 #else
     int mode = 0, capacity = 0;
     bool q4_heads16 = false;
-    return sj_kvarn_compact_eligible(device, dst, /*packed_mask=*/true, stream, allow_device_read, mode, capacity, q4_heads16);
+    return sj_kvarn_compact_eligible(device, dst, /*packed_mask=*/true, /*allow_rot=*/true, stream, allow_device_read, mode, capacity, q4_heads16);
+#endif
+}
+
+bool ggml_cuda_flash_attn_ext_sj_kvarn_compact_would_run(
+        int device, const ggml_tensor * dst, cudaStream_t stream, bool allow_device_read) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(device, dst, stream, allow_device_read);
+    return false;
+#else
+    if (ggml_cuda_flash_attn_ext_sj_kvarn_wide_verify_applies(dst)) {
+        return true;
+    }
+    const ggml_tensor * mask = dst->src[3];
+    const bool packed_mask = mask != nullptr && mask->type == GGML_TYPE_I32;
+    int mode = 0, capacity = 0;
+    bool q4_heads16 = false;
+    return sj_kvarn_compact_eligible(device, dst, packed_mask, /*allow_rot=*/true, stream, allow_device_read, mode, capacity, q4_heads16);
 #endif
 }
 
@@ -1222,7 +1361,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact_direct_sel_skip_rows_mask(ggml_ba
     }
     int mode = 0, capacity = 0;
     bool q4_heads16 = false;
-    if (!sj_kvarn_compact_eligible(ctx.device, dst, /*packed_mask=*/true, ctx.stream(), /*allow_device_read=*/true, mode, capacity, q4_heads16)) {
+    if (!sj_kvarn_compact_eligible(ctx.device, dst, /*packed_mask=*/true, /*allow_rot=*/true, ctx.stream(), /*allow_device_read=*/true, mode, capacity, q4_heads16)) {
         return false;
     }
     return sj_kvarn_compact_direct_sel_rows_ok(ctx.device, dst, ctx.stream());
@@ -1243,7 +1382,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
     const bool packed_mask = mask != nullptr && mask->type == GGML_TYPE_I32;
     int mode = 0, capacity = 0;
     bool q4_heads16 = false;
-    if (!sj_kvarn_compact_eligible(ctx.device, dst, packed_mask, ctx.stream(), /*allow_device_read=*/true, mode, capacity, q4_heads16)) {
+    if (!sj_kvarn_compact_eligible(ctx.device, dst, packed_mask, /*allow_rot=*/false, ctx.stream(), /*allow_device_read=*/true, mode, capacity, q4_heads16)) {
         return false;
     }
     const ggml_tensor * Q = dst->src[0];
@@ -1363,12 +1502,24 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
         CUDA_CHECK(cudaGetLastError());
     }
     const char * body_ptr = ggml_cuda_qsa_resident_body(dst->src[5]);
+    const uintptr_t body_tag = reinterpret_cast<uintptr_t>(body_ptr) & 3u;
+    const bool is_clock_body = body_tag == 3u;
+    const bool clock_fast_on = sj_kvarn_compact_clock_enabled();
     // Verify 8-byte alignment of sealed record metadata (layout::bytes=35072, k_scale=32768, k_zero=33280, v_ch=34048)
     // before issuing 64-bit uint2 loads in fattn_sj_compact_gather_fast.
     const auto sj_lay = ggml_sj_kvarn::make_layout(256, 128, 4, 4);
-    const bool fast_gather_aligned = ((uintptr_t) body_ptr & 7u) == 0 &&
+    const bool fast_gather_aligned =
+            ((body_tag == 0u && ((uintptr_t) body_ptr & 7u) == 0u) ||
+             (is_clock_body && clock_fast_on && dst->src[7] != nullptr)) &&
             (sj_lay.bytes % 8u) == 0 && (sj_lay.k_scale % 8u) == 0 &&
             (sj_lay.k_zero % 8u) == 0 && (sj_lay.v_ch % 4u) == 0;
+    if (is_clock_body && clock_fast_on && dst->src[7] != nullptr) {
+        static std::atomic<bool> logged_clock{false};
+        if (!logged_clock.exchange(true)) {
+            GGML_LOG_INFO("[Q4_SJKVARN_COMPACT_CLOCK] engaged (fast_gather=%d, packed=%d, direct_sel=%d, hkv=%d, cap=%d)\n",
+                fast_gather_aligned ? fast_gather_mode : 0, packed_mask ? 1 : 0, use_direct_sel ? 1 : 0, hkv, capacity);
+        }
+    }
     if (fast_gather_mode > 0 && fast_gather_aligned) {
         static const int coal_mode = [] {
             const char * e = getenv("GGML_CUDA_Q4_SJKVARN_GATHER_COAL");
@@ -1398,7 +1549,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
             ggml_cuda_pool_alloc<half> ref_kv(ctx.pool(), 2 * elements);
             fattn_sj_compact_gather<<<dim3((capacity + 3)/4, hkv), dim3(32, 4), 0, ctx.stream()>>>(
                 (const char *) K->data, (const char *) V->data, body_ptr, (const int32_t *) dst->src[6]->data,
-                K->nb[1], K->nb[2], V->nb[1], V->nb[2], indices.ptr, (half2 *) ref_kv.ptr, (half2 *) (ref_kv.ptr + elements), capacity);
+                K->nb[1], K->nb[2], V->nb[1], V->nb[2], indices.ptr, (half2 *) ref_kv.ptr, (half2 *) (ref_kv.ptr + elements), capacity, false);
             CUDA_CHECK(cudaGetLastError());
             fattn_sj_compact_gather_fast_check<<<dim3(capacity, hkv), 128, 0, ctx.stream()>>>(
                 (const uint32_t *) ref_kv.ptr, (const uint32_t *) (ref_kv.ptr + elements),
@@ -1409,7 +1560,8 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
     } else {
         fattn_sj_compact_gather<<<dim3((capacity + 3)/4, hkv), dim3(32, 4), 0, ctx.stream()>>>(
             (const char *) K->data, (const char *) V->data, body_ptr, (const int32_t *) dst->src[6]->data,
-            K->nb[1], K->nb[2], V->nb[1], V->nb[2], indices.ptr, (half2 *) kv.ptr, (half2 *) (kv.ptr + elements), capacity);
+            K->nb[1], K->nb[2], V->nb[1], V->nb[2], indices.ptr, (half2 *) kv.ptr, (half2 *) (kv.ptr + elements), capacity,
+            is_clock_body && clock_fast_on);
         CUDA_CHECK(cudaGetLastError());
     }
     if (mode == 2) {

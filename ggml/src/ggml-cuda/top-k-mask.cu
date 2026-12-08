@@ -1,4 +1,5 @@
 #include "top-k-mask.cuh"
+#include "sampler-tool-gpu.cuh"
 #include "convert.cuh"
 
 #define CUDA_TOP_K_MASK_BLOCK_SIZE 512
@@ -128,6 +129,10 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 }
 
 void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->op_params[0] != 0) {
+        ggml_cuda_op_sampler_tool(ctx, dst);
+        return;
+    }
     switch (dst->type) {
         case GGML_TYPE_F16:
             top_k_mask_cuda<half>(ctx, dst);
