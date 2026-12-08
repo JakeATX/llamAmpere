@@ -40,8 +40,10 @@ struct common_spec_hybrid_ngram_params {
     static constexpr int32_t COOL_MAX  = 64;
 
     bool    enabled          = false;
-    int32_t cold_min         = 8;  // LLAMA_SPEC_HYBRID_NGRAM_COLD_MIN: min suffix match when cold (>= 4)
-    int32_t hot_min          = 4;  // LLAMA_SPEC_HYBRID_NGRAM_HOT_MIN:  min suffix match when hot  (>= 4)
+    int32_t cold_min         = 8;     // LLAMA_SPEC_HYBRID_NGRAM_COLD_MIN: min suffix match when cold (>= 4)
+    int32_t deep_cold_ctx    = 32768; // LLAMA_SPEC_HYBRID_NGRAM_DEEP_CTX: depth >= which deep_cold_min applies (0 = off)
+    int32_t deep_cold_min    = 0;     // LLAMA_SPEC_HYBRID_NGRAM_DEEP_COLD_MIN: min cold match at >= deep_cold_ctx (0 = cold_min; 16 on DFlash)
+    int32_t hot_min          = 4;     // LLAMA_SPEC_HYBRID_NGRAM_HOT_MIN:  min suffix match when hot  (>= 4)
     int32_t k_start          = 7;  // LLAMA_SPEC_HYBRID_NGRAM_START:    initial span width (7 -> T=8 MMVQ sweet spot)
     int32_t k_max            = 31; // LLAMA_SPEC_HYBRID_NGRAM_MAX:      max AIMD span width (31 -> T=32)
     int32_t k_step           = 8;  // LLAMA_SPEC_HYBRID_NGRAM_STEP:     AIMD additive increase (+8: 7->15->23->31)
@@ -100,11 +102,26 @@ struct common_spec_hybrid_ngram_params {
         return env_bool("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", true);
     }
 
-    static common_spec_hybrid_ngram_params from_env(int32_t cli_setting, bool default_on = true) {
+    static bool env_is_set(const char * name) {
+        const char * s = std::getenv(name);
+        return s != nullptr && s[0] != '\0';
+    }
+
+    int32_t effective_cold_min(int32_t n_hist) const {
+        if (deep_cold_ctx > 0 && deep_cold_min > cold_min && n_hist >= deep_cold_ctx) {
+            return deep_cold_min;
+        }
+        return cold_min;
+    }
+
+    static common_spec_hybrid_ngram_params from_env(int32_t cli_setting, bool default_on = true, bool is_dflash = false) {
         common_spec_hybrid_ngram_params p;
         p.enabled        = resolve_enabled(cli_setting, default_on);
         p.hot_min        = env_int("LLAMA_SPEC_HYBRID_NGRAM_HOT_MIN",  p.hot_min,        NGRAM_LEN, 32);
         p.cold_min       = env_int("LLAMA_SPEC_HYBRID_NGRAM_COLD_MIN", p.cold_min,       p.hot_min, 32);
+        p.deep_cold_ctx  = env_int("LLAMA_SPEC_HYBRID_NGRAM_DEEP_CTX", p.deep_cold_ctx,  0, INT32_MAX);
+        const int32_t default_deep_cold_min = (is_dflash && !env_is_set("LLAMA_SPEC_HYBRID_NGRAM_COLD_MIN")) ? 16 : 0;
+        p.deep_cold_min  = env_int("LLAMA_SPEC_HYBRID_NGRAM_DEEP_COLD_MIN", default_deep_cold_min, 0, 32);
         p.k_max          = env_int("LLAMA_SPEC_HYBRID_NGRAM_MAX",      p.k_max,          1, SPAN_MAX);
         p.k_start        = env_int("LLAMA_SPEC_HYBRID_NGRAM_START",    p.k_start,        1, p.k_max);
         p.k_step           = env_int("LLAMA_SPEC_HYBRID_NGRAM_STEP",          p.k_step,           1, 32);
@@ -130,8 +147,8 @@ struct common_spec_hybrid_ngram_match {
 struct common_spec_hybrid_ngram_index {
     static constexpr uint32_t K_BUCKETS   = 1u << 18; // 262,144 buckets (1 MiB/slot; ~1.9 mean occupancy at 500K)
     static constexpr uint32_t K_MASK      = K_BUCKETS - 1u;
-    static constexpr int32_t  MAX_HOPS    = 32;       // max bucket chain hops (tolerates hash collisions at 500K-1M+)
-    static constexpr int32_t  MAX_MATCHES = 8;        // max exact 4-gram suffix extensions evaluated per lookup
+    static constexpr int32_t  MAX_HOPS    = 64;       // max bucket chain hops (tolerates hash collisions & frequent 4-grams at 100K-1M+)
+    static constexpr int32_t  MAX_MATCHES = 32;       // max exact 4-gram suffix extensions evaluated per lookup
     static constexpr int32_t  MAX_LEN     = 32;       // max backward extension check (matches [4, 32] config range)
 
     std::vector<int32_t> head;       // newest position p >= 3 in each 4-gram bucket (-1 = none)
@@ -271,6 +288,7 @@ struct common_spec_hybrid_ngram_state {
     int32_t wide_fail   = 0;     // consecutive wide-RS partial accepts (drives exponential wide_cool)
     bool    hot         = false; // true after a strong hybrid accept (unlocks hot_min=4 matching)
     int32_t hot_ttl     = 0;     // consecutive miss rounds before hot decays back to cold
+    bool    cooled_last = false; // true if the last propose() skipped lookup due to active cooldown
     int32_t active_n    = 0;     // tokens proposed by hybrid ngram on the in-flight round (0 = neural drafter)
     int32_t last_rs_cap = -1;    // in-place rollback cap for the in-flight round (-1 = non-RS)
     int32_t last_n_hist = 0;     // history length at the in-flight round (for depth-aware RS wide gating)
@@ -299,6 +317,7 @@ struct common_spec_hybrid_ngram_state {
         wide_fail   = 0;
         hot         = false;
         hot_ttl     = 0;
+        cooled_last = false;
         active_n    = 0;
         last_rs_cap = -1;
         last_n_hist = 0;
@@ -330,6 +349,7 @@ struct common_spec_hybrid_ngram_state {
         if (cool > 0) {
             cool--;
             n_cooled++;
+            cooled_last = true;
             if (wide_cool > 0) {
                 wide_cool--;
             }
@@ -351,6 +371,7 @@ struct common_spec_hybrid_ngram_state {
             int32_t cap, int32_t rs_cap = -1) {
         std::vector<llama_token> span;
         active_n    = 0;
+        cooled_last = false;
         last_rs_cap = rs_cap;
         last_n_hist = n_hist;
 
@@ -375,7 +396,7 @@ struct common_spec_hybrid_ngram_state {
         }
 
         n_lookups++;
-        const int32_t req_min = hot ? cfg.hot_min : cfg.cold_min;
+        const int32_t req_min = hot ? cfg.hot_min : cfg.effective_cold_min(n_hist);
         const auto m = index.find(hist, n_hist, id_last, req_min, cfg.scan_max);
         if (m.next < 0 || m.len < req_min) {
             // Miss: step AIMD target back down to base width for next hit and decay hot mode
@@ -432,12 +453,13 @@ struct common_spec_hybrid_ngram_state {
 
         if (acc >= n) {
             // Full acceptance: confirm hot mode, clear failure streak, AIMD step-up
+            const bool deep_active = cfg.effective_cold_min(last_n_hist) > cfg.cold_min;
             n_full++;
             n_fail = 0;
             streak++;
             streak_toks += acc;
             hot     = true;
-            hot_ttl = HOT_TTL_INIT;
+            hot_ttl = deep_active ? 1 : HOT_TTL_INIT;
             if (was_wide_rs) {
                 wide_fail = 0;
                 wide_cool = 0;
@@ -481,10 +503,13 @@ struct common_spec_hybrid_ngram_state {
                 cool   = std::min(common_spec_hybrid_ngram_params::COOL_MAX, cfg.cool_base << (n_fail - 1));
             }
         } else {
-            // Decent partial acceptance (>= 50%, e.g., end of copied block): keep hot, no cooldown
+            // Decent partial acceptance (>= 50%, e.g., end of copied block): no cooldown.
+            // At deep context (tightened cold_min), drop hot so the end of a copied block does not
+            // immediately fish for random 4-gram collisions across 100K+ tokens of prompt history.
+            const bool deep_active = cfg.effective_cold_min(last_n_hist) > cfg.cold_min;
             n_fail  = 0;
-            hot     = true;
-            hot_ttl = HOT_TTL_INIT;
+            hot     = !deep_active;
+            hot_ttl = deep_active ? 0 : HOT_TTL_INIT;
         }
     }
 };
