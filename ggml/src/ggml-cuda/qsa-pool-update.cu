@@ -39,7 +39,36 @@ static __device__ __forceinline__ void qsa_rope_yarn(
     sin_theta = sinf(theta) * mscale;
 }
 
-template <ggml_type RAW_TYPE, ggml_type POOL_TYPE, bool HAS_FF>
+// Orthonormal 128-point Sylvester Walsh-Hadamard transform across 32 lanes (4 floats/lane).
+static __device__ __forceinline__ void qsa_wht128_warp(float4 & v, const int lane) {
+    const float a0 = v.x + v.y;
+    const float a1 = v.x - v.y;
+    const float a2 = v.z + v.w;
+    const float a3 = v.z - v.w;
+    v.x = a0 + a2;
+    v.y = a1 + a3;
+    v.z = a0 - a2;
+    v.w = a1 - a3;
+#pragma unroll
+    for (int off = 1; off <= 16; off <<= 1) {
+        const bool  hi = (lane & off) != 0;
+        const float ox = __shfl_xor_sync(0xffffffffu, v.x, off);
+        const float oy = __shfl_xor_sync(0xffffffffu, v.y, off);
+        const float oz = __shfl_xor_sync(0xffffffffu, v.z, off);
+        const float ow = __shfl_xor_sync(0xffffffffu, v.w, off);
+        v.x = hi ? (ox - v.x) : (v.x + ox);
+        v.y = hi ? (oy - v.y) : (v.y + oy);
+        v.z = hi ? (oz - v.z) : (v.z + oz);
+        v.w = hi ? (ow - v.w) : (v.w + ow);
+    }
+    constexpr float inv_sqrt128 = 0.08838834764831844f;
+    v.x *= inv_sqrt128;
+    v.y *= inv_sqrt128;
+    v.z *= inv_sqrt128;
+    v.w *= inv_sqrt128;
+}
+
+template <ggml_type RAW_TYPE, ggml_type POOL_TYPE, bool HAS_FF, bool WHT_ROT = false>
 static __global__ void __launch_bounds__(256) k_qsa_pool_update(
         const char * __restrict__    raw,
         const size_t                 nb_raw1,
@@ -189,6 +218,17 @@ static __global__ void __launch_bounds__(256) k_qsa_pool_update(
         __syncthreads();
     }
 
+    if constexpr (WHT_ROT && POOL_TYPE == GGML_TYPE_Q8_0) {
+        if (idx_dim == 128) {
+            if (warp == 0) {
+                float4 v = ((const float4 *) s_x)[lane];
+                qsa_wht128_warp(v, lane);
+                ((float4 *) s_x)[lane] = v;
+            }
+            __syncthreads();
+        }
+    }
+
     char * dst_ptr = pooled + (size_t) dst_row * nb_pool1;
     if constexpr (POOL_TYPE == GGML_TYPE_F16) {
         half * out = (half *) dst_ptr;
@@ -260,6 +300,10 @@ bool ggml_cuda_qsa_pool_update_supported(const ggml_tensor * op) {
     if (pooled->type == GGML_TYPE_Q8_0 && (idx_dim % QK8_0) != 0) {
         return false;
     }
+    const bool wht_rot = (ggml_get_op_params_i32(op, 3) & 2) != 0;
+    if (wht_rot && (pooled->type != GGML_TYPE_Q8_0 || idx_dim != 128)) {
+        return false;
+    }
     if (raw->type == GGML_TYPE_Q8_0 && (idx_dim % QK8_0) != 0) {
         return false;
     }
@@ -297,6 +341,7 @@ static void launch_qsa_pool_update(
         const qsa_rope_corr_dims & corr_dims,
         const float         theta_scale,
         const qsa_mrope_sections & sections,
+        const bool          wht_rot,
         cudaStream_t        stream) {
     const int idx_dim = (int) raw->ne[0];
     const int kpool   = (int) src_idxs->ne[0];
@@ -315,13 +360,25 @@ static void launch_qsa_pool_update(
     const float *   ff_d    = freq_factors ? (const float *) freq_factors->data : nullptr;
     char *          pool_d  = (char *)          pooled->data;
 
-    if (ff_d != nullptr) {
-        k_qsa_pool_update<RAW_TYPE, POOL_TYPE, true><<<n_new_g, n_t, smem_bytes, stream>>>(
+    if (wht_rot && POOL_TYPE == GGML_TYPE_Q8_0) {
+        if (ff_d != nullptr) {
+            k_qsa_pool_update<RAW_TYPE, POOL_TYPE, true, true><<<n_new_g, n_t, smem_bytes, stream>>>(
+                raw_d, raw->nb[1], nw_d, sidx_d, src_idxs->nb[1], drow_d, pos_d, ff_d, pool_d, pooled->nb[1],
+                idx_dim, kpool, n_new_g, raw->ne[1], pooled->ne[1], eps_norm, n_dims, n_offs, mode,
+                freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections);
+        } else {
+            k_qsa_pool_update<RAW_TYPE, POOL_TYPE, false, true><<<n_new_g, n_t, smem_bytes, stream>>>(
+                raw_d, raw->nb[1], nw_d, sidx_d, src_idxs->nb[1], drow_d, pos_d, nullptr, pool_d, pooled->nb[1],
+                idx_dim, kpool, n_new_g, raw->ne[1], pooled->ne[1], eps_norm, n_dims, n_offs, mode,
+                freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections);
+        }
+    } else if (ff_d != nullptr) {
+        k_qsa_pool_update<RAW_TYPE, POOL_TYPE, true, false><<<n_new_g, n_t, smem_bytes, stream>>>(
             raw_d, raw->nb[1], nw_d, sidx_d, src_idxs->nb[1], drow_d, pos_d, ff_d, pool_d, pooled->nb[1],
             idx_dim, kpool, n_new_g, raw->ne[1], pooled->ne[1], eps_norm, n_dims, n_offs, mode,
             freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections);
     } else {
-        k_qsa_pool_update<RAW_TYPE, POOL_TYPE, false><<<n_new_g, n_t, smem_bytes, stream>>>(
+        k_qsa_pool_update<RAW_TYPE, POOL_TYPE, false, false><<<n_new_g, n_t, smem_bytes, stream>>>(
             raw_d, raw->nb[1], nw_d, sidx_d, src_idxs->nb[1], drow_d, pos_d, nullptr, pool_d, pooled->nb[1],
             idx_dim, kpool, n_new_g, raw->ne[1], pooled->ne[1], eps_norm, n_dims, n_offs, mode,
             freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections);
@@ -346,7 +403,8 @@ void ggml_cuda_qsa_pool_update(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     memcpy(&eps_norm,    p +  0, sizeof(float));
     const int n_dims     = p[1];
     const int mode       = p[2];
-    const bool truncate  = p[3] == 0;
+    const bool truncate  = (p[3] & 1) == 0;
+    const bool wht_rot   = (p[3] & 2) != 0;
     const int n_ctx_orig = p[4];
     memcpy(&freq_base,   p +  5, sizeof(float));
     memcpy(&freq_scale,  p +  6, sizeof(float));
@@ -367,19 +425,19 @@ void ggml_cuda_qsa_pool_update(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     if (raw->type == GGML_TYPE_F16 && pooled->type == GGML_TYPE_F16) {
         launch_qsa_pool_update<GGML_TYPE_F16, GGML_TYPE_F16>(
             raw, norm_w, src_idxs, dst_rows, pos, freq_factors, pooled,
-            eps_norm, n_dims, n_offs, mode, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections, stream);
+            eps_norm, n_dims, n_offs, mode, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections, false, stream);
     } else if (raw->type == GGML_TYPE_F16 && pooled->type == GGML_TYPE_Q8_0) {
         launch_qsa_pool_update<GGML_TYPE_F16, GGML_TYPE_Q8_0>(
             raw, norm_w, src_idxs, dst_rows, pos, freq_factors, pooled,
-            eps_norm, n_dims, n_offs, mode, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections, stream);
+            eps_norm, n_dims, n_offs, mode, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections, wht_rot, stream);
     } else if (raw->type == GGML_TYPE_Q8_0 && pooled->type == GGML_TYPE_F16) {
         launch_qsa_pool_update<GGML_TYPE_Q8_0, GGML_TYPE_F16>(
             raw, norm_w, src_idxs, dst_rows, pos, freq_factors, pooled,
-            eps_norm, n_dims, n_offs, mode, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections, stream);
+            eps_norm, n_dims, n_offs, mode, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections, false, stream);
     } else if (raw->type == GGML_TYPE_Q8_0 && pooled->type == GGML_TYPE_Q8_0) {
         launch_qsa_pool_update<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(
             raw, norm_w, src_idxs, dst_rows, pos, freq_factors, pooled,
-            eps_norm, n_dims, n_offs, mode, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections, stream);
+            eps_norm, n_dims, n_offs, mode, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections, wht_rot, stream);
     } else {
         GGML_ABORT("unsupported QSA_POOL_UPDATE types");
     }

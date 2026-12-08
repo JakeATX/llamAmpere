@@ -3094,6 +3094,9 @@ void llama_model_qwen4exp::graph::build_qsa_store(
                 rope_sections,
                 /*n_offs =*/ 0,
                 /*truncate =*/ true);
+        if (mctx_hyb->has_pool_q8_rot()) {
+            pooled_out->op_params[3] |= 2;
+        }
         if (pool_backend) {
             ggml_backend_sched_set_tensor_backend(sched, pooled_out, pool_backend);
         }
@@ -3103,6 +3106,7 @@ void llama_model_qwen4exp::graph::build_qsa_store(
     }
 
     // pool only the blocks this ubatch completes or regroups
+    GGML_ASSERT(!mctx_hyb->has_pool_q8_rot() && "LLAMA_QSA_POOL_Q8_ROT requires fused GGML_OP_QSA_POOL_UPDATE");
     GGML_ASSERT(!inp_kpool->pad_neg1 && "kpool SET_ROWS fallback requires non-negative indices");
     ggml_tensor * rows = kpool_cache.gather_key_gate(ggml_reshape_1d(ctx0, inp_kpool->new_pool_idxs, kpool*n_new));
     if (raw_backend) {
@@ -3182,6 +3186,48 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather_bytes(
     return result;
 }
 
+// Gather complete Q8_0 pooled indexer rows (136 B/row for d=128) as raw I32 words without widening to F32,
+// keeping the gathered tensor in GGML_TYPE_Q8_0 for direct Ampere INT8 Tensor-Core scoring (3.76x less prefill scratch).
+static ggml_tensor * build_qsa_gather_q8_pooled(
+        ggml_context * ctx, ggml_tensor * cache, ggml_tensor * ids) {
+    GGML_ASSERT(cache->type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(cache->ne[0] > 0 && cache->ne[1] > 0 && cache->ne[2] == 1 && cache->ne[3] == 1);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids));
+    GGML_ASSERT(ids->ne[0] > 0 && ids->ne[1] == 1 && ids->ne[2] == 1 && ids->ne[3] == 1);
+
+    const size_t row_bytes = ggml_row_size(cache->type, cache->ne[0]);
+    GGML_ASSERT(cache->nb[0] == ggml_type_size(cache->type) && cache->nb[1] == row_bytes);
+    GGML_ASSERT(row_bytes % sizeof(int32_t) == 0);
+    GGML_ASSERT(cache->data == nullptr || (uintptr_t) cache->data % alignof(int32_t) == 0);
+
+    ggml_tensor * words = ggml_view_4d(ctx, cache, cache->ne[0], cache->ne[1], 1, 1,
+            cache->nb[1], cache->nb[2], cache->nb[3], 0);
+    words->type  = GGML_TYPE_I32;
+    words->ne[0] = (int64_t) (row_bytes / sizeof(int32_t));
+    words->ne[1] = cache->ne[1];
+    words->nb[0] = sizeof(int32_t);
+    words->nb[1] = row_bytes;
+    words->nb[2] = row_bytes * cache->ne[1];
+    words->nb[3] = words->nb[2];
+    GGML_ASSERT(ggml_nbytes(words) == ggml_nbytes(cache));
+
+    ggml_tensor * gathered = ggml_get_rows(ctx, words, ids);
+    GGML_ASSERT(gathered->type == GGML_TYPE_I32 && ggml_is_contiguous(gathered));
+
+    ggml_tensor * result = ggml_view_4d(ctx, gathered, gathered->ne[0], gathered->ne[1], 1, 1,
+            gathered->nb[1], gathered->nb[2], gathered->nb[3], 0);
+    result->type  = GGML_TYPE_Q8_0;
+    result->ne[0] = cache->ne[0];
+    result->ne[1] = 1;
+    result->ne[2] = ids->ne[0];
+    result->nb[0] = cache->nb[0];
+    result->nb[1] = row_bytes;
+    result->nb[2] = row_bytes;
+    result->nb[3] = row_bytes * ids->ne[0];
+    GGML_ASSERT(ggml_nbytes(result) == ggml_nbytes(gathered) && ggml_is_contiguous(result));
+    return result;
+}
+
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
 ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
@@ -3228,8 +3274,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_tensor * dummy = ggml_view_1d(ctx0, cells, 1, (n_pool - 1)*sizeof(float));
         pool_cells = ggml_cast(ctx0, ggml_add(ctx0, ggml_mul(ctx0, ggml_sub(ctx0, cells, dummy), live), dummy), GGML_TYPE_I32);
     }
-    ggml_tensor * pooled = kpool_cache.gather_pooled(pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+    ggml_tensor * pooled = nullptr;
+    static const bool lid_gather_off = [] {
+        const char * e = std::getenv("GGML_CUDA_LID_GATHER");
+        const char * df = std::getenv("GGML_CUDA_DISABLE_FUSION");
+        return (e && std::atoi(e) == 0) || (df && std::atoi(df) != 0);
+    }();
+    const bool rot_needs_q8_tensor =
+            mctx_hyb->has_pool_q8_rot() &&
+            (lid_gather_off || cparams.cb_eval != nullptr || mctx_hyb->get_n_stream() > 1);
+    const bool direct_q8_gather =
+            mctx_hyb->has_pool_q8() &&
+            (n_tokens >= 8 || rot_needs_q8_tensor) &&
+            kpool_cache.get_pooled()->type == GGML_TYPE_Q8_0 &&
+            idx_dim == 128 &&
+            (ggml_row_size(GGML_TYPE_Q8_0, idx_dim) % sizeof(int32_t)) == 0 &&
+            kpool_cache.get_pooled()->nb[1] == ggml_row_size(GGML_TYPE_Q8_0, idx_dim);
+    if (direct_q8_gather) {
+        pooled = build_qsa_gather_q8_pooled(ctx0, kpool_cache.get_pooled(), pool_cells);
+    } else {
+        pooled = kpool_cache.gather_pooled(pool_cells);
+        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+    }
     cb(pooled, "indexer_k", il);
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
@@ -3242,6 +3308,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    if (mctx_hyb->has_pool_q8_rot()) {
+        score->op_params[0] = 1;
+    }
     res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
     cb(score, "indexer_score", il);
 
