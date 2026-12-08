@@ -1363,7 +1363,12 @@ static bool q4p_qknr_match_at(
                 m.desc.q   = nr0;
                 m.last_idx = last0;
                 // [Q4_QKNR_QWHT] Fuse trailing TURBO_WHT(plain256) on standalone Q (q_sj_kvarn_rot).
-                if (q4_qknr_qwht_on_for_tok(nr0.rope->ne[2]) && nr0.rope->ne[0] == 256 && ggml_is_contiguous(nr0.rope) &&
+                // At alloc-deps time (!at_eval_time), match width-independently when prefill QKNR is on so reserved
+                // prefill and decode graphs have identical alloc-dep node topology.
+                const bool want_qwht = at_eval_time
+                    ? q4_qknr_qwht_on_for_tok(nr0.rope->ne[2])
+                    : (q4_qknr_qwht_mode() > 0 || (q4_qknr_qwht_mode() < 0 && q4p_qknr_prefill_enabled()));
+                if (want_qwht && nr0.rope->ne[0] == 256 && ggml_is_contiguous(nr0.rope) &&
                         (nr0.rope->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
                         ggml_node_get_use_count(full_g, last0) == 1) {
                     const int j_wht = q4p_qknr_next_real(cgraph, last0 + 1, is_view_or_noop);

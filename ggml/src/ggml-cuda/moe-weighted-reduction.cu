@@ -278,7 +278,7 @@ void ggml_cuda_op_moe_weighted_combine(ggml_backend_cuda_context & ctx,
         return e == nullptr || e[0] == '\0' || atoi(e) != 0;
     }();
     const bool vec4_ok = use_vec4 && n_tokens > 1 && (n_embd % 4) == 0 &&
-        (s_shexp % 4) == 0 && (s_dst % 4) == 0 &&
+        (shexp->nb[1] % 16) == 0 && (dst->nb[1] % 16) == 0 &&
         ((uintptr_t) experts->data & 15u) == 0u &&
         ((uintptr_t) shexp->data & 15u) == 0u &&
         ((uintptr_t) dst->data & 15u) == 0u;

@@ -695,7 +695,7 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
             const int64_t ne4    = ne / 4;
             const int64_t ne00_4 = ne00 / 4;
             const int64_t ne10_4 = ne10 / 4;
-            const bool use_fastdiv = ne4 <= (int64_t) UINT32_MAX;
+            const bool use_fastdiv = ne4 <= (int64_t) INT32_MAX;
             uint3 fd0_0{}, fd0_01{}, fd0_012{}, fd1_0{}, fd1_01{}, fd1_012{};
             if (use_fastdiv) {
                 fd0_0   = init_fastdiv_values((uint32_t) ne00_4);

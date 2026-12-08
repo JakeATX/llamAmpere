@@ -51,16 +51,20 @@ static bool q4p_ew_pf_qsa_sel_enabled() {
     return on;
 }
 
-// Cap prefill score pinning at 256 MiB and skip small-card VRAM caps (< 16 GiB) so dynamic ub never steps down.
+// Cap prefill score pinning at 256 MiB and skip small cards (< 16 GiB physical or capped) so dynamic ub never steps down.
 static bool q4p_ew_pf_qsa_full_ok(const int64_t n_pool, const int64_t n_tokens, const int64_t n_sel) {
     if (!q4p_ew_pf_qsa_sel_enabled() || n_tokens <= Q4P_EW_MAX_T || n_tokens > 8192 || n_pool < 1 || n_sel < 1) {
         return false;
     }
-    static const int64_t vram_cap_mib = []() -> int64_t {
-        const char * e = std::getenv("GGML_CUDA_VRAM_CAP_MIB");
-        return (e && e[0] != '\0') ? std::atoll(e) : 0;
+    static const bool has_ge_16g_vram = []() -> bool {
+        size_t free_b = 0, total_b = 0;
+        if (ggml_cuda_mem_get_info_capped(&free_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return total_b >= (16ULL << 30);
     }();
-    if (vram_cap_mib > 0 && vram_cap_mib < 16384) {
+    if (!has_ge_16g_vram) {
         return false;
     }
     if ((uint64_t) n_pool * (uint64_t) n_tokens > (256ULL * 1024ULL * 1024ULL) / sizeof(float)) {
@@ -1230,7 +1234,7 @@ static __global__ void __launch_bounds__(256, 4) k_q4p_qsa_sel_idx(
     }
 
     int64_t t, s;
-    if (total <= (int64_t) UINT32_MAX) {
+    if (total <= (int64_t) INT32_MAX) {
         const uint2 dm = fast_div_modulo((uint32_t) i, n_sel_fd);
         t = (int64_t) dm.x;
         s = (int64_t) dm.y;
@@ -1301,7 +1305,7 @@ struct q4p_ew_qsa_idx_match {
     float               n_kv_m1_f   = 0.0f;
 };
 
-static bool q4p_ew_match_qsa_idx_structural(const ggml_cgraph * cgraph, int i, q4p_ew_qsa_idx_match & m) {
+static bool q4p_ew_match_qsa_idx_structural(const ggml_cgraph * cgraph, int i, q4p_ew_qsa_idx_match & m, bool for_alloc_deps = false) {
     m = {};
     if (i < 0 || i >= cgraph->n_nodes) {
         return false;
@@ -1325,10 +1329,10 @@ static bool q4p_ew_match_qsa_idx_structural(const ggml_cgraph * cgraph, int i, q
         return false;
     }
 
-    // Decode T = 1..Q4P_EW_MAX_T requires GGML_CUDA_Q4P_EW!=0; prefill T > 8 requires GGML_CUDA_PF_QSA_SEL_FUSE!=0.
-    // nodes[base + 3] is idx_f_0 ([n_sel, n_tokens]); reject ineligible widths in O(1).
+    // Decode T = 1..Q4P_EW_MAX_T requires GGML_CUDA_Q4P_EW!=0 (or for_alloc_deps with PF_QSA_SEL_FUSE to keep
+    // graph dep topology identical between reserved prefill and decode); prefill T > 8 requires PF_QSA_SEL_FUSE!=0.
     const int64_t nt0 = cgraph->nodes[base + 3]->ne[1];
-    const bool allow_dec = (q4p_ew_raw_mode() != 0) && nt0 >= 1 && nt0 <= Q4P_EW_MAX_T;
+    const bool allow_dec = (q4p_ew_raw_mode() != 0 || (for_alloc_deps && q4p_ew_pf_qsa_sel_enabled())) && nt0 >= 1 && nt0 <= Q4P_EW_MAX_T;
     const bool allow_pf  = q4p_ew_pf_qsa_sel_enabled() && nt0 > Q4P_EW_MAX_T && nt0 <= 8192;
     if (!allow_dec && !allow_pf) {
         return false;
@@ -1452,13 +1456,13 @@ static bool q4p_ew_match_qsa_idx_structural(const ggml_cgraph * cgraph, int i, q
     const int64_t n_tail     = tail_idxs->ne[0];
     const int64_t n_sel      = kpool * n_top_pool + n_tail;
 
-    if (kpool < 1 || kpool > (int64_t) UINT32_MAX || n_top_pool < 1 || n_tokens < 1 ||
+    if (kpool < 1 || kpool > (int64_t) INT32_MAX || n_top_pool < 1 || n_tokens < 1 ||
             n_pool < 1 || n_tail < 1 ||
-            n_sel < 1 || n_sel > 16777216 || n_sel > (int64_t) UINT32_MAX || lp_rep->ne[3] != 1) {
+            n_sel < 1 || n_sel > 16777216 || lp_rep->ne[3] != 1) {
         return false;
     }
     if (n_tokens <= Q4P_EW_MAX_T) {
-        if (q4p_ew_raw_mode() == 0) {
+        if (q4p_ew_raw_mode() == 0 && !(for_alloc_deps && q4p_ew_pf_qsa_sel_enabled())) {
             return false;
         }
     } else if (!q4p_ew_pf_qsa_full_ok(n_pool, n_tokens, n_sel)) {
@@ -2015,12 +2019,12 @@ void ggml_cuda_q4p_ew_add_alloc_deps(
         } else {
             continue;
         }
-        const bool ok_dec = (raw_mode != 0) && nt_hint >= 1 && nt_hint <= Q4P_EW_MAX_T;
+        const bool ok_dec = (raw_mode != 0 || pf_qsa_on) && nt_hint >= 1 && nt_hint <= Q4P_EW_MAX_T;
         const bool ok_pf  = pf_qsa_on && nt_hint > Q4P_EW_MAX_T && nt_hint <= 8192;
         if (!ok_dec && !ok_pf) {
             continue;
         }
-        if (!q4p_ew_match_qsa_idx_structural(cgraph, i, qm)) {
+        if (!q4p_ew_match_qsa_idx_structural(cgraph, i, qm, /*for_alloc_deps =*/ true)) {
             continue;
         }
         ggml_tensor * until = qm.dst;

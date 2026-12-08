@@ -169,9 +169,9 @@ static __device__ __forceinline__ void mma_m16n8k16_s8_magic(int (&d)[4], int a0
 template <bool DO_POST>
 static __global__ void __launch_bounds__(NTHREADS, 2) k_hc_pf_post_norm_q8(
         const float * __restrict__ hx,         // DO_POST: [n_embd, T]
-        const float * __restrict__ residual,   // DO_POST: [n_embd, 4, T]; !DO_POST: norm input x
+        const float *              residual,   // DO_POST: [n_embd, 4, T] (may alias h_out in-place); !DO_POST: norm input x
         const float * __restrict__ post,       // DO_POST: [4, T]
-        float       * __restrict__ h_out,      // DO_POST: [n_embd, 4, T]
+        float       *              h_out,      // DO_POST: [n_embd, 4, T] (may alias residual in-place)
         const float * __restrict__ gamma,      // [n_embd, 1 or 4]
         Q8SuperBlock * __restrict__ xn_q8,     // K-major: [4 * (n_embd / 128), T]
         float       * __restrict__ row_scale,  // [T, 4]

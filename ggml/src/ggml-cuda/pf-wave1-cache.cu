@@ -169,7 +169,7 @@ static bool pf_ensure_buf(
     if (min_free_headroom > 0) {
         size_t free_b = 0, total_b = 0;
         ggml_cuda_set_device(want_dev);
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        if (ggml_cuda_mem_get_info_capped(&free_b, &total_b) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
