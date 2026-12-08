@@ -26,7 +26,7 @@ static std::atomic<int64_t> g_q4p_ew_conv_count{0};
 static std::atomic<int64_t> g_q4p_ew_qsa_idx_count{0};
 static std::atomic<int64_t> g_q4p_ew_qsa_mask_count{0};
 
-int ggml_cuda_q4p_ew_mode() {
+static int q4p_ew_raw_mode() {
     static const int mode = []() -> int {
         const char * e = std::getenv("GGML_CUDA_Q4P_EW");
         if (e == nullptr || e[0] == '\0') {
@@ -38,6 +38,44 @@ int ggml_cuda_q4p_ew_mode() {
         return std::atoi(e) != 0 ? 1 : 0;
     }();
     return mode;
+}
+
+static bool q4p_ew_pf_qsa_sel_enabled() {
+    static const bool on = []() -> bool {
+        const char * e = std::getenv("GGML_CUDA_PF_QSA_SEL_FUSE");
+        if (e == nullptr || e[0] == '\0') {
+            return true; // Wave 3 prefill glue: default ON; GGML_CUDA_PF_QSA_SEL_FUSE=0 disables
+        }
+        return std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+// Cap prefill score pinning at 256 MiB and skip small-card VRAM caps (< 16 GiB) so dynamic ub never steps down.
+static bool q4p_ew_pf_qsa_full_ok(const int64_t n_pool, const int64_t n_tokens, const int64_t n_sel) {
+    if (!q4p_ew_pf_qsa_sel_enabled() || n_tokens <= Q4P_EW_MAX_T || n_tokens > 8192 || n_pool < 1 || n_sel < 1) {
+        return false;
+    }
+    static const int64_t vram_cap_mib = []() -> int64_t {
+        const char * e = std::getenv("GGML_CUDA_VRAM_CAP_MIB");
+        return (e && e[0] != '\0') ? std::atoll(e) : 0;
+    }();
+    if (vram_cap_mib > 0 && vram_cap_mib < 16384) {
+        return false;
+    }
+    if ((uint64_t) n_pool * (uint64_t) n_tokens > (256ULL * 1024ULL * 1024ULL) / sizeof(float)) {
+        return false;
+    }
+    const uint64_t total = (uint64_t) n_sel * (uint64_t) n_tokens;
+    return total > 0 && ((total + 255ULL) / 256ULL) <= (uint64_t) INT_MAX;
+}
+
+int ggml_cuda_q4p_ew_mode() {
+    const int raw = q4p_ew_raw_mode();
+    if (raw != 0) {
+        return raw;
+    }
+    return q4p_ew_pf_qsa_sel_enabled() ? 1 : 0;
 }
 
 int64_t ggml_cuda_q4p_ew_conv_count() {
@@ -764,7 +802,7 @@ void ggml_cuda_q4p_ew_conv_plan_build(
         q4p_ew_tensor_pred_t         is_view_or_noop,
         q4p_ew_tensor_local_t        is_local) {
     plan = {};
-    const int mode = ggml_cuda_q4p_ew_mode();
+    const int mode = q4p_ew_raw_mode();
     if (mode == 0 || cuda_ctx == nullptr || cgraph == nullptr || cgraph->n_nodes <= 0) {
         return;
     }
@@ -1287,9 +1325,12 @@ static bool q4p_ew_match_qsa_idx_structural(const ggml_cgraph * cgraph, int i, q
         return false;
     }
 
-    // Strictly T = 1..Q4P_EW_MAX_T: never engage on prefill graphs (T > 8).
-    // nodes[base + 3] is idx_f_0 ([n_sel, n_tokens]); checking its ne[1] rejects T > 8 in O(1).
-    if (cgraph->nodes[base + 3]->ne[1] < 1 || cgraph->nodes[base + 3]->ne[1] > Q4P_EW_MAX_T) {
+    // Decode T = 1..Q4P_EW_MAX_T requires GGML_CUDA_Q4P_EW!=0; prefill T > 8 requires GGML_CUDA_PF_QSA_SEL_FUSE!=0.
+    // nodes[base + 3] is idx_f_0 ([n_sel, n_tokens]); reject ineligible widths in O(1).
+    const int64_t nt0 = cgraph->nodes[base + 3]->ne[1];
+    const bool allow_dec = (q4p_ew_raw_mode() != 0) && nt0 >= 1 && nt0 <= Q4P_EW_MAX_T;
+    const bool allow_pf  = q4p_ew_pf_qsa_sel_enabled() && nt0 > Q4P_EW_MAX_T && nt0 <= 8192;
+    if (!allow_dec && !allow_pf) {
         return false;
     }
 
@@ -1411,9 +1452,16 @@ static bool q4p_ew_match_qsa_idx_structural(const ggml_cgraph * cgraph, int i, q
     const int64_t n_tail     = tail_idxs->ne[0];
     const int64_t n_sel      = kpool * n_top_pool + n_tail;
 
-    if (kpool < 1 || kpool > (int64_t) UINT32_MAX || n_top_pool < 1 || n_tokens < 1 || n_tokens > Q4P_EW_MAX_T ||
+    if (kpool < 1 || kpool > (int64_t) UINT32_MAX || n_top_pool < 1 || n_tokens < 1 ||
             n_pool < 1 || n_tail < 1 ||
             n_sel < 1 || n_sel > 16777216 || n_sel > (int64_t) UINT32_MAX || lp_rep->ne[3] != 1) {
+        return false;
+    }
+    if (n_tokens <= Q4P_EW_MAX_T) {
+        if (q4p_ew_raw_mode() == 0) {
+            return false;
+        }
+    } else if (!q4p_ew_pf_qsa_full_ok(n_pool, n_tokens, n_sel)) {
         return false;
     }
     if (score->type != GGML_TYPE_F32 || score->ne[0] != n_pool || score->ne[1] != n_tokens ||
@@ -1855,8 +1903,8 @@ int ggml_cuda_try_fuse_q4p_ew(
         }
     }
 
-    // B2: QSA selection mask fill + scatter (5 launches -> 2 launches).
-    if (node->op == GGML_OP_FILL) {
+    // B2: QSA selection mask fill + scatter (5 launches -> 2 launches, decode opt-in only).
+    if (node->op == GGML_OP_FILL && q4p_ew_raw_mode() != 0) {
         q4p_ew_qsa_mask_match m;
         if (q4p_ew_match_qsa_mask_structural(cgraph, i, m)) {
             const size_t es = ggml_type_size(m.dst_type);
@@ -1912,8 +1960,10 @@ void ggml_cuda_q4p_ew_add_alloc_deps(
         return;
     }
 
+    const int raw_mode = q4p_ew_raw_mode();
     // Sub-lever A: keep conv operands alive until last_idx (T = 1..Q4P_EW_MAX_T only;
     // prefill graphs T > 8 never run Q4P-EW-GDNC and stay 100% identical to base).
+    if (raw_mode != 0) {
     q4p_ew_conv_match cm;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_SSM_CONV || cgraph->nodes[i]->ne[1] > Q4P_EW_MAX_T) {
@@ -1945,23 +1995,29 @@ void ggml_cuda_q4p_ew_add_alloc_deps(
             }
         }
     }
+    }
 
-    // Sub-lever B1: keep QSA sel-idx inputs alive until sel_idx_final (T = 1..Q4P_EW_MAX_T only;
-    // pinning score + top_k at prefill widths T > 8 bloats peak compute memory and can step down
-    // dynamic ub at 3K-6K prompts).
+    // Sub-lever B1: keep QSA sel-idx inputs alive until sel_idx_final (decode T <= 8 if GGML_CUDA_Q4P_EW!=0,
+    // or prefill T > 8 when GGML_CUDA_PF_QSA_SEL_FUSE!=0 and score <= 256 MiB on >= 16 GiB cards).
+    const bool pf_qsa_on = q4p_ew_pf_qsa_sel_enabled();
     q4p_ew_qsa_idx_match qm;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
         const ggml_op op = node->op;
+        int64_t nt_hint = 0;
         if (op == GGML_OP_CPY) {
-            if (node->ne[1] > Q4P_EW_MAX_T) {
-                continue;
-            }
+            nt_hint = node->ne[1];
         } else if (op == GGML_OP_GET_ROWS) {
-            if (i + 3 >= cgraph->n_nodes || cgraph->nodes[i + 3]->ne[1] > Q4P_EW_MAX_T) {
+            if (i + 3 >= cgraph->n_nodes) {
                 continue;
             }
+            nt_hint = cgraph->nodes[i + 3]->ne[1];
         } else {
+            continue;
+        }
+        const bool ok_dec = (raw_mode != 0) && nt_hint >= 1 && nt_hint <= Q4P_EW_MAX_T;
+        const bool ok_pf  = pf_qsa_on && nt_hint > Q4P_EW_MAX_T && nt_hint <= 8192;
+        if (!ok_dec && !ok_pf) {
             continue;
         }
         if (!q4p_ew_match_qsa_idx_structural(cgraph, i, qm)) {

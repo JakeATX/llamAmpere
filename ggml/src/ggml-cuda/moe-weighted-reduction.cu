@@ -201,6 +201,60 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     CUDA_CHECK(cudaGetLastError());
 }
 
+// Vectorized 128-bit MoE weighted combine for prefill (0-ULP bit-identical to moe_weighted_combine_f32).
+// No __restrict__ on shexp/dst: dst may alias shexp at the same index (read before write).
+template <int expert_count>
+static __global__ void moe_weighted_combine_f32_vec4(const float4 * __restrict__ experts,
+                                                     const float *  __restrict__ expert_scale,
+                                                     const float *  __restrict__ weights,
+                                                     const float *  __restrict__ gate_logit,
+                                                     const int64_t               s_gate,
+                                                     const float4 *              shexp,
+                                                     const int64_t               s_shexp4,
+                                                     float4 *                    dst,
+                                                     const int64_t               s_dst4,
+                                                     const int64_t               n_embd4,
+                                                     const int                   n_expert_used) {
+    const int64_t token = blockIdx.x;
+    const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+    if (col >= n_embd4) {
+        return;
+    }
+    const int      count     = expert_count > 0 ? expert_count : n_expert_used;
+    const uint64_t first_row = (uint64_t) token * count;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const float4 first = __ldcs(experts + first_row * n_embd4 + col);
+#else
+    const float4 first = experts[first_row * n_embd4 + col];
+#endif
+    const float s0 = expert_scale ? expert_scale[first_row] : 1.0f;
+    const float w0 = weights[first_row];
+    float4 sum = make_float4((first.x * s0) * w0, (first.y * s0) * w0,
+                             (first.z * s0) * w0, (first.w * s0) * w0);
+#pragma unroll
+    for (int expert = 1; expert < count; ++expert) {
+        const uint64_t row = first_row + expert;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        const float4 value = __ldcs(experts + row * n_embd4 + col);
+#else
+        const float4 value = experts[row * n_embd4 + col];
+#endif
+        const float s = expert_scale ? expert_scale[row] : 1.0f;
+        const float w = weights[row];
+        sum.x += (value.x * s) * w;
+        sum.y += (value.y * s) * w;
+        sum.z += (value.z * s) * w;
+        sum.w += (value.w * s) * w;
+    }
+    const float  sg = 1.0f / (1.0f + expf(-gate_logit[token * s_gate]));
+    const float4 sh = shexp[token * s_shexp4 + col];
+    dst[token * s_dst4 + col] = make_float4(
+        __fadd_rn(sum.x, __fmul_rn(sh.x, sg)),
+        __fadd_rn(sum.y, __fmul_rn(sh.y, sg)),
+        __fadd_rn(sum.z, __fmul_rn(sh.z, sg)),
+        __fadd_rn(sum.w, __fmul_rn(sh.w, sg)));
+}
+
 void ggml_cuda_op_moe_weighted_combine(ggml_backend_cuda_context & ctx,
                                        const ggml_tensor *         experts,
                                        const ggml_tensor *         expert_scale,
@@ -215,14 +269,47 @@ void ggml_cuda_op_moe_weighted_combine(ggml_backend_cuda_context & ctx,
     const int64_t n_embd        = experts->ne[0];
     const int64_t n_expert_used = experts->ne[1];
     const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
+    const int64_t s_gate        = (int64_t) (gate_logit->nb[1] / sizeof(float));
+    const int64_t s_shexp       = (int64_t) (shexp->nb[1] / sizeof(float));
+    const int64_t s_dst         = (int64_t) (dst->nb[1] / sizeof(float));
+
+    static const bool use_vec4 = [] {
+        const char * e = getenv("GGML_CUDA_MOE_COMBINE_VEC4");
+        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    }();
+    const bool vec4_ok = use_vec4 && n_tokens > 1 && (n_embd % 4) == 0 &&
+        (s_shexp % 4) == 0 && (s_dst % 4) == 0 &&
+        ((uintptr_t) experts->data & 15u) == 0u &&
+        ((uintptr_t) shexp->data & 15u) == 0u &&
+        ((uintptr_t) dst->data & 15u) == 0u;
 
     constexpr int threads = 256;
+    if (vec4_ok) {
+        const int64_t n_embd4 = n_embd / 4;
+        const dim3 blocks(n_tokens, (n_embd4 + threads - 1) / threads, 1);
+        if (n_expert_used == 8) {
+            moe_weighted_combine_f32_vec4<8><<<blocks, threads, 0, ctx.stream()>>>(
+                (const float4 *) experts->data, expert_scale ? (const float *) expert_scale->data : nullptr,
+                (const float *) weights->data, (const float *) gate_logit->data, s_gate,
+                (const float4 *) shexp->data, s_shexp / 4,
+                (float4 *) dst->data, s_dst / 4, n_embd4, 8);
+        } else {
+            moe_weighted_combine_f32_vec4<0><<<blocks, threads, 0, ctx.stream()>>>(
+                (const float4 *) experts->data, expert_scale ? (const float *) expert_scale->data : nullptr,
+                (const float *) weights->data, (const float *) gate_logit->data, s_gate,
+                (const float4 *) shexp->data, s_shexp / 4,
+                (float4 *) dst->data, s_dst / 4, n_embd4, (int) n_expert_used);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
     moe_weighted_combine_f32<<<blocks, threads, 0, ctx.stream()>>>(
         (const float *) experts->data, expert_scale ? (const float *) expert_scale->data : nullptr,
-        (const float *) weights->data, (const float *) gate_logit->data, (int64_t) (gate_logit->nb[1] / sizeof(float)),
-        (const float *) shexp->data, (int64_t) (shexp->nb[1] / sizeof(float)),
-        (float *) dst->data, (int64_t) (dst->nb[1] / sizeof(float)), n_embd, (int) n_expert_used);
+        (const float *) weights->data, (const float *) gate_logit->data, s_gate,
+        (const float *) shexp->data, s_shexp,
+        (float *) dst->data, s_dst, n_embd, (int) n_expert_used);
     CUDA_CHECK(cudaGetLastError());
 }
 
