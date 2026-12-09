@@ -1355,33 +1355,35 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     ubdefault = !(ubdef && ubdef[0] == '0');
     dynamic_ubatch = ubdefault ? (!ladder || !ladder[0] || strcmp(ladder, "0") != 0) : (ladder && strcmp(ladder, "1") == 0);
 
-    // fork SMALLCARD-TOTAL (Jake 12-09): a card is "small" by its TOTAL VRAM (< LLAMA_SMALL_CARD_TOTAL_MIB, default
-    // 23,552 MiB), never by the MiB left free after the weights: a 24 GB card holding a 20 GB file has ~5 GB free and was
+    // fork SMALLCARD-TOTAL (Jake 12-09), OPT-IN for now (default off = the old free-MiB-only rule): with
+    // LLAMA_SMALL_CARD_TOTAL_MIB=<MiB> (e.g. 23552) a card is "small" by its TOTAL VRAM below that value, not by the MiB
+    // left free after the weights. Default off because on 24 GB it drops the prompt host carry and costs 200K prefill
+    // (-14.7%, A3B083 P200) until the 24 GB pairing is gated. Rationale: a 24 GB card holding a 20 GB file has ~5 GB free and was
     // treated as a 10 GB card (ub 4096 -> 2048, lean prompt, prompt host carry + async + keep auto). On 24 GB none of the
     // small-card rules below fire and the dynamic ub ladder decides (ceiling 4096, KV-loan gives VRAM back); real 8/10/12 GB
     // cards keep the free-MiB rules unchanged; with the ladder off (LLAMA_UBDEFAULT=0 / LLAMA_DEEPCTX_LADDER=0) the static
-    // ub cap still applies on 24 GB. LLAMA_SMALL_CARD_TOTAL_MIB=0 restores the old free-MiB-only test.
+    // ub cap still applies on 24 GB. Unset or 0 = the old free-MiB-only test.
     // Total = the smallest total over the model's GPUs (same rule as common/arch-defaults card_class), so a 24 GB
     // device 0 next to a 12 GB card counts as small. A card that reports 0 total (failed cudaMemGetInfo) counts as small,
-    // as before. An invalid knob value warns and keeps 23,552.
+    // as before. An invalid knob value warns and keeps the old rule.
     static const long long small_total_lim = [] {
         const char * e = getenv("LLAMA_SMALL_CARD_TOTAL_MIB");
-        if (!e || !*e) { return 23552LL; }
+        if (!e || !*e) { return 0LL; }
         char * end = nullptr;
         const long long v = strtoll(e, &end, 10);
         if (!end || *end != '\0' || v < 0) {
-            LLAMA_LOG_WARN("%s: invalid LLAMA_SMALL_CARD_TOTAL_MIB='%s' (expected an integer >= 0); using 23552\n", __func__, e);
-            return 23552LL;
+            LLAMA_LOG_WARN("%s: invalid LLAMA_SMALL_CARD_TOTAL_MIB='%s' (expected an integer >= 0); old free-MiB rule\n", __func__, e);
+            return 0LL;
         }
         return v;
     }();
-    const bool small_total_rule = small_total_lim > 0; // false = the old free-MiB-only rule (LLAMA_SMALL_CARD_TOTAL_MIB=0)
+    const bool small_total_rule = small_total_lim > 0; // false = the old free-MiB-only rule (default; unset or 0)
     // only MoE contexts read it (every use below sits under n_expert > 0), so dense models skip the queries (MoE fit trials
     // still run them; harmless)
     const bool card_is_small_total = model.hparams.n_expert > 0 && !model.devices.empty() && [&] {
         if (!small_total_rule) {
             if (!model.no_alloc()) {
-                LLAMA_LOG_INFO("%s: SMALLCARD-TOTAL off (LLAMA_SMALL_CARD_TOTAL_MIB=0): old free-MiB-only small-card rule\n", __func__);
+                LLAMA_LOG_INFO("%s: SMALLCARD-TOTAL off (default; LLAMA_SMALL_CARD_TOTAL_MIB=23552 opts in): old free-MiB-only small-card rule\n", __func__);
             }
             return true;
         }
