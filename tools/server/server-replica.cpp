@@ -20,11 +20,11 @@ constexpr size_t k_prefix_hit_max_evict_tokens  = 64;
 constexpr size_t k_strong_hit_over_idle_tokens  = 256;
 constexpr size_t k_max_ram_prompt_history       = 32;
 
-// MCARD083 TSPAUTO1: 1-slot server on 2+ matched GPUs with a DENSE model that fits one card -> -sm tensor.
+// MCARD083 TSPAUTO1: 1-slot server on exactly 2 matched GPUs with a DENSE model that fits one card -> -sm tensor.
 // Eligibility is by file metadata and shape, never by file name: dense (no or zero <arch>.expert_count), an architecture
 // with -sm tensor support (llama_arch_supports_sm_tensor; covers qwen35 and dense qwen4exp files), no Hadamard folding,
 // flash attention not disabled, no explicit split/device/offload flags, and a single-GPU fit probe that passes.
-// Gate: BANDAB-AUTO1 (27B, q88v2 chat, 100K, 1 user, 300 W) user tok/s 96.3 -> 111.3 (+15.7%), acceptance 0.590/0.595.
+// Gate: 27B 1 user 100K chat ABBA, 2 cards vs 1 (lane MCARD083 rows BANDAB-AUTO1 / AUTO1-CONFIRM).
 // Scope = what was measured: exactly 2 matched GPUs, Qwen dense archs (qwen35; qwen4exp dense files such as the coming
 // Qwen4 27B dense), hidden size >= 5120 (27B class: the host-staged AllReduce per layer costs ~6-7% of a 27B round and
 // would cost relatively more on smaller models). MoE is excluded until its own screen (Qwen4-35B-A3B tensor measured
