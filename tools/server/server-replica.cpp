@@ -45,10 +45,13 @@ static bool tsplit_auto1_model_ok(const std::string & path, std::string & arch_o
             dense = (t == GGUF_TYPE_UINT32 && gguf_get_val_u32(g, ke) == 0) ||
                     (t == GGUF_TYPE_INT32  && gguf_get_val_i32(g, ke) == 0);
         }
-        // -sm tensor must be able to load this file: supported arch, no Hadamard-folded weights
-        const llm_arch arch = llama_arch_from_string(arch_out);
-        if (arch == LLM_ARCH_UNKNOWN || !llama_arch_supports_sm_tensor(arch) ||
-                gguf_find_key(g, "prism.hadamard.version") >= 0) {
+        // -sm tensor must be able to load this file: no Hadamard-folded weights, supported arch
+        // (checked only for dense files: the arch probe can set tensor-split env defaults for some archs)
+        if (dense && gguf_find_key(g, "prism.hadamard.version") >= 0) {
+            dense = false;
+        }
+        const llm_arch arch = dense ? llama_arch_from_string(arch_out) : LLM_ARCH_UNKNOWN;
+        if (dense && (arch == LLM_ARCH_UNKNOWN || !llama_arch_supports_sm_tensor(arch))) {
             dense = false;
         }
     }
@@ -391,6 +394,7 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
                     !has_explicit_tensor_split(base_params) && base_params.main_gpu == 0 &&
                     !base_params.n_cpu_moe_set && !base_params.n_cpu_moe_auto && !has_explicit_tbo(base_params) &&
                     !base_params.no_kv_offload && base_params.n_gpu_layers != 0 &&
+                    base_params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && // -sm tensor requires flash attention
                     base_params.mmproj.path.empty() && base_params.speculative.draft.mparams.path.empty() &&
                     tsplit_auto1_gpus_matched(gpus) &&
                     tsplit_auto1_model_ok(base_params.model.path, arch)) {
