@@ -16,6 +16,7 @@
 struct server_tsplit_auto1_gpu {
     std::string desc;
     size_t      total = 0;
+    bool        local = true;  // false for RPC (remote) devices: AUTO1 never splits over the network
 };
 bool server_tsplit_auto1_env_enabled(); // default ON; LLAMA_TSPLIT_AUTO1=0/off/false/no (any case) disables
 bool server_tsplit_auto1_params_ok(const common_params & p);

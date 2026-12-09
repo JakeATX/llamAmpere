@@ -319,6 +319,9 @@ static void test_tsplit_auto1_eligibility() {
 
     CHECK(!server_tsplit_auto1_gpus_matched({ g24 }));
     CHECK(!server_tsplit_auto1_gpus_matched({ g24, g24, g24 }));   // only 2 cards were measured
+    { server_tsplit_auto1_gpu r = g24; r.local = false;              // RPC devices: never split over the network
+      CHECK(!server_tsplit_auto1_gpus_matched({ r, r }));
+      CHECK(!server_tsplit_auto1_gpus_matched({ g24, r })); }
     CHECK(!server_tsplit_auto1_gpus_matched({ g24, { "NVIDIA GeForce RTX 3090 Ti", 24ull << 30 } }));
     CHECK(!server_tsplit_auto1_gpus_matched({ g24, { "NVIDIA GeForce RTX 3090", 12ull << 30 } }));
 

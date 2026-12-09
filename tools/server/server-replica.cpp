@@ -28,7 +28,7 @@ constexpr size_t k_max_ram_prompt_history       = 32;
 // Scope = what was measured: exactly 2 matched GPUs, Qwen dense archs (qwen35; qwen4exp dense files such as the coming
 // Qwen4 27B dense), hidden size >= 5120 (27B class: the host-staged AllReduce per layer costs ~6-7% of a 27B round and
 // would cost relatively more on smaller models). MoE is excluded until its own screen (Qwen4-35B-A3B tensor measured
-// 0.5x of 1 card earlier). The plan pins the devices to the matched GPUs, so RPC/other devices never join the split.
+// 0.5x of 1 card earlier). The plan pins the devices to the 2 matched local GPUs; RPC devices are never eligible.
 // Default ON (Jake 12-09); LLAMA_TSPLIT_AUTO1=0 / off / false / no (any case) is the kill switch.
 static bool tsplit_auto1_env_enabled() {
     std::string v = common_get_env("LLAMA_TSPLIT_AUTO1");
@@ -90,6 +90,11 @@ bool auto1_gpus_matched(const std::vector<server_tsplit_auto1_gpu> & gpus) {
     if (gpus.size() != 2) {
         return false;
     }
+    for (const auto & g : gpus) {
+        if (!g.local) {
+            return false;  // RPC devices (e.g. a GPU-less client with --rpc): host-staged AllReduce over the network, never measured
+        }
+    }
     for (size_t i = 1; i < gpus.size(); ++i) {
         if (gpus[i].desc != gpus[0].desc || gpus[i].total != gpus[0].total) {
             return false;
@@ -103,7 +108,9 @@ static std::vector<server_tsplit_auto1_gpu> tsplit_auto1_gpu_info(const std::vec
     for (ggml_backend_dev_t d : gpus) {
         size_t f = 0, t = 0;
         ggml_backend_dev_memory(d, &f, &t);
-        out.push_back({ ggml_backend_dev_description(d), t });
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(d);
+        const bool rpc = reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "RPC") == 0;
+        out.push_back({ ggml_backend_dev_description(d), t, !rpc });
     }
     return out;
 }
