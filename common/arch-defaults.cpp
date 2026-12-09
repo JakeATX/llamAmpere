@@ -204,7 +204,7 @@ R"ARCHJSON(
       "apply_env": [
         {"env": "GGML_CUDA_Q4P_HC",                   "value": "1",    "why": "fused HC projection kernels (exact with HC_EXACT=1)"},
         {"env": "GGML_CUDA_Q4P_HC_EXACT",             "value": "1",    "why": "bit-exact HC accumulation"},
-        {"env": "GGML_CUDA_P35_HC_DOWN",              "value": "1",    "why": "decode hc down: 4-warp staging + 128-thread finish, bit-identical (=0 kill switch; PROF35 G01 +3.2% no-drafter with AI65PF+RBAN)"},
+        {"env": "GGML_CUDA_P35_HC_DOWN",              "value": "3",    "why": "decode hc down: 4-warp staging + 128-thread finish, 2 rows per warp, bit-identical (=0 kill switch, =1 4 rows per warp; PROF35 G01 +3.2% with AI65PF+RBAN, G02 mode 3 +1.0% more, drafter-on flat)"},
         {"env": "GGML_CUDA_P35_AI65PF",               "value": "1",    "why": "T=1 dense dp4a matvec weight prefetch before LUT/WHT, bit-identical (=0 kill switch)"},
         {"env": "LLAMA_P35_RBAN",                     "value": "1",    "why": "direct-index think-start ban after the answer reserve, same tokens banned (=0 kill switch)"},
         {"env": "GGML_CUDA_Q4P_EW",                   "value": "1",    "why": "fused elementwise decode ops"},
