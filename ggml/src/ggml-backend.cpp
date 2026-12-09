@@ -1653,6 +1653,9 @@ struct ggml_backend_sched {
 
     char * context_buffer;
     size_t context_buffer_size;
+    // size of the scheduler's own context buffer (sized for graph_size); spare plans start with none and grow theirs to
+    // the graph they actually split, never past this (GH #180: ~617 MiB per plan x up to 32 MTP width plans)
+    size_t context_buffer_size_max;
 
     bool op_offload;
 
@@ -2825,6 +2828,34 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     };
 
     ggml_free(sched->ctx);
+    sched->ctx = NULL;
+
+    // a spare plan's context buffer is sized for the graph it splits: the same bound as the scheduler's own buffer
+    // (MAX_SPLIT_INPUTS*2 tensors per possible split, one split per node) with this graph's nodes and leafs in place of
+    // graph_size, capped at the scheduler's own size
+    {
+        const size_t n_obj  = (size_t) (graph->n_nodes + graph->n_leafs) * (GGML_SCHED_MAX_SPLIT_INPUTS*2 + 1) + 1024;
+        const size_t needed = std::min(sched->context_buffer_size_max,
+                n_obj * sched->n_copies * ggml_tensor_overhead() + ggml_graph_overhead_custom(sched->graph_size_cfg, false));
+        if (sched->context_buffer_size < needed) {
+            free(sched->context_buffer);
+            // input copies recorded in the old buffer must not be reused (a caller that splits without a reset)
+            memset(sched->hv_tensor_copies, 0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+            sched->context_buffer      = (char *) malloc(needed);
+            sched->context_buffer_size = needed;
+            if (sched->context_buffer == NULL) {
+                GGML_ABORT("%s: failed to allocate %.1f MiB of host memory for the graph split context\n", __func__,
+                        needed / (1024.0 * 1024.0));
+            }
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                GGML_LOG_INFO("%s: spare plan split context %.1f MiB for %d nodes + %d leafs (full size %.1f MiB)\n", __func__,
+                        needed / (1024.0 * 1024.0), graph->n_nodes, graph->n_leafs, sched->context_buffer_size_max / (1024.0 * 1024.0));
+            }
+        }
+        params.mem_size   = sched->context_buffer_size;
+        params.mem_buffer = sched->context_buffer;
+    }
 
     sched->ctx = ggml_init(params);
     if (sched->ctx == NULL) {
@@ -4086,6 +4117,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
     sched->context_buffer = (char *) malloc(sched->context_buffer_size);
+    sched->context_buffer_size_max = sched->context_buffer_size;
 
     const int initial_splits_capacity = 16;
     sched->splits = (ggml_backend_sched_split *) calloc(initial_splits_capacity, sizeof(sched->splits[0]));
@@ -4696,8 +4728,9 @@ static struct ggml_backend_sched_plan * ggml_backend_sched_plan_new(ggml_backend
     p->leaf_backend_ids      = (int *) calloc(nodes_size, sizeof(p->leaf_backend_ids[0]));
     p->prev_node_backend_ids = (int *) calloc(nodes_size, sizeof(p->prev_node_backend_ids[0]));
     p->prev_leaf_backend_ids = (int *) calloc(nodes_size, sizeof(p->prev_leaf_backend_ids[0]));
-    p->context_buffer_size = sched->context_buffer_size;
-    p->context_buffer = (char *) malloc(p->context_buffer_size);
+    // the context buffer is allocated by the first ggml_backend_sched_split_graph on this plan, sized for its graph
+    p->context_buffer_size = 0;
+    p->context_buffer = NULL;
     p->splits_capacity = 16;
     p->splits = (ggml_backend_sched_split *) calloc(p->splits_capacity, sizeof(p->splits[0]));
     p->graph_inputs_capacity = GGML_SCHED_MAX_SPLIT_INPUTS;
@@ -4707,7 +4740,7 @@ static struct ggml_backend_sched_plan * ggml_backend_sched_plan_new(ggml_backend
             4 * nodes_size * sizeof(int) + p->context_buffer_size;
     if (!(p->hash_set.keys && p->hash_set.used && p->hv_tensor_backend_ids && p->hv_tensor_copies &&
             p->hv_tensor_requires_copy && p->node_backend_ids && p->leaf_backend_ids && p->prev_node_backend_ids &&
-            p->prev_leaf_backend_ids && p->context_buffer && p->splits && p->graph_inputs)) {
+            p->prev_leaf_backend_ids && p->splits && p->graph_inputs)) {
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true)) {
             GGML_LOG_WARN("%s: out of host memory for a spare graph plan (%.1f MiB, graph size %zu); "
@@ -4719,7 +4752,7 @@ static struct ggml_backend_sched_plan * ggml_backend_sched_plan_new(ggml_backend
     {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
-            GGML_LOG_INFO("%s: spare graph plan uses %.1f MiB of host memory (graph size %zu)\n", __func__,
+            GGML_LOG_INFO("%s: spare graph plan uses %.1f MiB of host memory up front (graph size %zu; its split context is sized to its graph)\n", __func__,
                     plan_bytes / (1024.0 * 1024.0), graph_size);
         }
     }
