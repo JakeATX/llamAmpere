@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -166,13 +167,34 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
     }
 }
 
+static bool p35_rban_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_P35_RBAN");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
 
     if (ctx->state == REASONING_BUDGET_DONE && ctx->no_reopen) {
-        for (size_t i = 0; i < cur_p->size; i++) {
-            for (const auto & seq : ctx->start_matcher.seqs) {
-                if (seq.size() == 1 && cur_p->data[i].id == seq[0]) {
+        // [P35-RBAN] the candidate array is usually the full vocab in id order (data[id].id == id): ban each
+        // one-token start sequence by direct index instead of a per-candidate x per-sequence scan of the 248K vocab
+        // (host gap between decode graphs went 195 -> 573 us/token once the answer reserve had closed the think
+        // block, Qwen4-35B-A3B, Taichi). Any other layout falls back to the scan. Same tokens end up at -INFINITY.
+        // LLAMA_P35_RBAN=1 turns it on (default off until gated).
+        for (const auto & seq : ctx->start_matcher.seqs) {
+            if (seq.size() != 1) {
+                continue;
+            }
+            const llama_token id = seq[0];
+            if (p35_rban_enabled() && id >= 0 && (size_t) id < cur_p->size && cur_p->data[id].id == id) {
+                cur_p->data[id].logit = -INFINITY;   // candidate ids are unique, so this is the only match
+                continue;
+            }
+            for (size_t i = 0; i < cur_p->size; i++) {
+                if (cur_p->data[i].id == id) {
                     cur_p->data[i].logit = -INFINITY;
                 }
             }

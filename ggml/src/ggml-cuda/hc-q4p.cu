@@ -12,6 +12,7 @@
 //      (plain or IQ4_XS-swizzled) for downstream shared-quantize cache consumers.
 
 #include "hc-q4p.cuh"
+#include "hc-p35.cuh"
 
 #include <atomic>
 #include <cstdlib>
@@ -1081,6 +1082,16 @@ static void q4p_down_q8_launch(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     ggml_cuda_pool_alloc<float> P(ctx.pool(), (size_t) n_chunks * n_rows * T);
     ggml_cuda_pool_alloc<float> ssq(ctx.pool(), (size_t) (cnt_off >= 0 ? n_rb : 1) * n_chunks * T);
     const dim3 grid(n_rb, n_chunks, 1);
+
+    // [P35-HCDOWN] decode T == 1, exact, fused finish: 4-warp staging + 128-thread finish variant (bit-identical)
+    if (T == 1 && exact && cnt_off >= 0 && ggml_cuda_p35_hc_down_enabled()) {
+        const p35_post_fold pp = { pf.blk, pf.post, pf.res, pf.h, pf.sb1, pf.sp0, pf.sp1 };
+        if (ggml_cuda_p35_hc_down_q8(stream, hpost != nullptr, (const float *) x->data, (const float *) wn->data,
+                (const char *) wd->data, wd->nb[1], wi ? (const char *) wi->data : nullptr, wi ? wi->nb[1] : 0,
+                R, n_rows, hc_dim, P.get(), ssq.get(), cnt_off, n_embd, eps, lo_scale, inj_scale, (float *) dst->data, pp)) {
+            return;
+        }
+    }
 
     auto launch = [&](auto fold, auto aligned, auto ex) {
         constexpr bool F = decltype(fold)::value;
