@@ -2162,13 +2162,14 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    // Verify shipped default-ON AllReduce config (TS_AR_POOL=8, AR_Q8=1 at copy-engine).
+    // Verify the shipped default AllReduce config: Q8 wire and the AR pool are opt-in (flag-off since 9d9b25ebf),
+    // so with the variables unset the pipeline must NOT use the lossy Q8 wire.
     set_env_var("GGML_CUDA_AR_Q8", nullptr);
     set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
     set_env_var("GGML_CUDA_AR_Q8_THRESHOLD", nullptr);
     ggml_cuda_ar_pipeline * p_def = ggml_cuda_ar_pipeline_init(devs, 2);
-    if (!p_def || !ggml_cuda_ar_pipeline_is_q8(p_def)) {
-        std::fprintf(stderr, "FAIL: default pipeline init failed or Q8 default not active\n");
+    if (!p_def || ggml_cuda_ar_pipeline_is_q8(p_def)) {
+        std::fprintf(stderr, "FAIL: default pipeline init failed or Q8 wire active by default (must be opt-in)\n");
         return 1;
     }
     ggml_cuda_ar_pipeline_free(p_def);
