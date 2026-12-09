@@ -1359,11 +1359,34 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     // 23,552 MiB), never by the MiB left free after the weights: a 24 GB card holding a 20 GB file has ~5 GB free and was
     // treated as a 10 GB card (ub 4096 -> 2048, lean prompt, prompt host carry + async + keep auto). On 24 GB none of the
     // small-card rules below fire and the dynamic ub ladder decides (ceiling 4096, KV-loan gives VRAM back); real 8/10/12 GB
-    // cards keep the free-MiB rules unchanged. LLAMA_SMALL_CARD_TOTAL_MIB=0 restores the old free-MiB-only test.
-    const auto card_is_small_total = [](size_t total) {
-        static const long long lim = [] { const char * e = getenv("LLAMA_SMALL_CARD_TOTAL_MIB"); return e ? atoll(e) : 23552LL; }();
-        return lim <= 0 || (total > 0 && (long long) (total >> 20) < lim);
-    };
+    // cards keep the free-MiB rules unchanged; with the ladder off (LLAMA_UBDEFAULT=0 / LLAMA_DEEPCTX_LADDER=0) the static
+    // ub cap still applies on 24 GB. LLAMA_SMALL_CARD_TOTAL_MIB=0 restores the old free-MiB-only test.
+    // Total = the smallest total over the model's GPUs (same rule as common/arch-defaults card_class), so a 24 GB
+    // device 0 next to a 12 GB card counts as small. A card that reports 0 total (failed cudaMemGetInfo) counts as small,
+    // as before. An invalid knob value warns and keeps 23,552.
+    static const long long small_total_lim = [] {
+        const char * e = getenv("LLAMA_SMALL_CARD_TOTAL_MIB");
+        if (!e || !*e) { return 23552LL; }
+        char * end = nullptr;
+        const long long v = strtoll(e, &end, 10);
+        if (!end || *end != '\0' || v < 0) {
+            LLAMA_LOG_WARN("%s: invalid LLAMA_SMALL_CARD_TOTAL_MIB='%s' (expected an integer >= 0); using 23552\n", __func__, e);
+            return 23552LL;
+        }
+        return v;
+    }();
+    const bool small_total_rule = small_total_lim > 0; // false = the old free-MiB-only rule (LLAMA_SMALL_CARD_TOTAL_MIB=0)
+    const bool card_is_small_total = [&] {
+        if (!small_total_rule) { return true; }
+        size_t min_total = SIZE_MAX;
+        for (const auto & d : model.devices) {
+            if (ggml_backend_dev_type(d.dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+            size_t f = 0, t = 0;
+            ggml_backend_dev_memory(d.dev, &f, &t);
+            min_total = std::min(min_total, t);
+        }
+        return min_total == SIZE_MAX ? false : (min_total == 0 || (long long) (min_total >> 20) < small_total_lim);
+    }();
 
     // fork: small-card prompt ubatch. An MoE model asked for -ub > 6144 on a card with less than
     // LLAMA_UB_SMALL_CARD_FREE_MIB (default 14336) free here (after the weights, before KV and the expert cache;
@@ -1382,7 +1405,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
             const char * e = getenv("LLAMA_UB_SMALL_CARD_FREE_MIB");
             ggml_backend_dev_memory(model.devices[0].dev, &free, &total);
-            lean = card_is_small_total(total) && (free >> 20) < (size_t) (e ? atoll(e) : 14336);
+            lean = card_is_small_total && (free >> 20) < (size_t) (e ? atoll(e) : 14336);
         }
 #ifdef _WIN32
         _putenv_s("LLAMA_LEAN_PROMPT", lean ? "1" : "0");
@@ -1430,7 +1453,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 #endif
                 }
             };
-            if (card_is_small_total(total) && (free >> 20) < (size_t) (lim ? atoll(lim) : 14336)) {
+            if (card_is_small_total && (free >> 20) < (size_t) (lim ? atoll(lim) : 14336)) {
                 const bool is_tiny = (free >> 20) < (size_t) (tiny ? atoll(tiny) : 6400);
                 set_unset("LLAMA_B1_HOST_CARRY", "1");
                 set_unset("LLAMA_B1_HOST_CARRY_ASYNC", "1");
@@ -1450,16 +1473,18 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         static const size_t tiny_mib = [] { const char * e = getenv("LLAMA_UB_TINY_CARD_FREE_MIB"); return (size_t) (e ? atoll(e) : 6400); }();
         size_t free = 0, total = 0;
         ggml_backend_dev_memory(model.devices[0].dev, &free, &total);
-        const bool small_total = card_is_small_total(total);
         small_prompt_card = ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
-                ((total > 0 && (total >> 20) < 23552) || (small_total && (free >> 20) < lim_mib));
+                (small_total_rule ? card_is_small_total
+                                  : ((total > 0 && (total >> 20) < 23552) || (free >> 20) < lim_mib));
         const bool adaptive = llama_b1::adaptive_passes_enabled(small_prompt_card);
         const char * layer_major = getenv("LLAMA_B1");
         const char * packed = getenv("LLAMA_B1_FFN");
         const bool adaptive_legacy = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && adaptive &&
                 layer_major && atoi(layer_major) > 0 && (!packed || atoi(packed) == 0);
         // fork: adaptive B1 keeps the requested size until its layer scratch fit fails.
-        if (cparams.n_ubatch > 2048 && cap_on && !adaptive_legacy && ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU && small_total && (free >> 20) < lim_mib) {
+        if (cparams.n_ubatch > 2048 && cap_on && !adaptive_legacy && ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                (card_is_small_total || !dynamic_ubatch) && (free >> 20) < lim_mib) {
+            // a 24 GB card keeps the static cap only when the dynamic ub ladder is off (nothing else would bound -ub)
             // 10 GB uses 2048; the legacy 12 GB path keeps 6144.
             const uint32_t cap = small_plan_file && (free >> 20) < tiny_mib ? 2048 : 6144;
             if (cparams.n_ubatch > cap) {
