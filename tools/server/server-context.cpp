@@ -4372,9 +4372,12 @@ private:
                     SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
                     return false;
                 }
-                if (mtmd_support_audio(mctx)) {
-                    // audio, TTS and streaming paths use the persistent context: under rotation they would run on the host
-                    SRV_WRN("%s", "[VISROT] --mmproj-rotate is for vision-only projectors (this one has audio), it will be disabled\n");
+                if (mtmd_support_audio(mctx) || !mtmd_support_vision(mctx) ||
+                        mtmd_gen_audio_get_info(mctx).type != MTMD_GEN_AUDIO_TYPE_NONE) {
+                    // audio input, TTS and streaming paths use the persistent context: under rotation they would run on
+                    // the host, so rotation is for vision-only projectors
+                    SRV_WRN("%s", "[VISROT] --mmproj-rotate is for vision-only projectors (this one has audio input or "
+                            "output), it will be disabled\n");
                     mtmd_free(mctx);
                     mctx = nullptr;
                     mmproj_rotate_on = false;
@@ -4402,7 +4405,7 @@ private:
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
             // [GH172] the projector's weights on the card come out of the free memory the dynamic ub ladder grows the
             // prompt chunk into; name the switches that give it back (log only, no behaviour change)
-            if (params_base.mmproj_use_gpu && !params_base.mmproj_host_weights && !mmproj_rotate_on) {
+            if (params_base.mmproj_use_gpu && !params_base.mmproj_host_weights && !mmproj_rotate_on && !params_base.mmproj_rotate) {
                 // same rule as llama_context (UBDEFAULT): ladder on unless LLAMA_DEEPCTX_LADDER=0; LLAMA_UBDEFAULT=0 makes it opt-in
                 const char * ladder = getenv("LLAMA_DEEPCTX_LADDER");
                 const char * ubdef  = getenv("LLAMA_UBDEFAULT");
