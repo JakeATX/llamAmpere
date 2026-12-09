@@ -5363,6 +5363,14 @@ int32_t llama_sj_kvarn_ckpt_sealed_end(const uint8_t * data, size_t size, llama_
     if (data == nullptr || size < sizeof(t)) {
         return -1;
     }
+    {
+        // [GH171] an indexer ring tail section after it ends in its own byte count and magic
+        uint32_t q[2];
+        memcpy(q, data + size - sizeof(q), sizeof(q));
+        if (q[1] == LLAMA_IDX_RING_TAIL_END_MAGIC && q[0] <= size - sizeof(t)) {
+            size -= q[0];
+        }
+    }
     memcpy(t, data + size - sizeof(t), sizeof(t));
     if (t[2] != LLAMA_SJ_KVARN_CKPT_END_MAGIC || t[0] > t[1]) {
         return -1;

@@ -4005,14 +4005,15 @@ void llama_memory_hybrid_idx::state_read_qsa_compact(
 // aborted (#171, a system-prompt checkpoint 40K tokens back). The checkpoint now carries the raw keys of its newest
 // cells, and the restore writes them back into their ring rows, so the cut finds them.
 //   u32 magic "QIRT", u32 version 1, u32 n_cells, u32 n_layers, per layer u64 row bytes,
-//   per cell: i32 pos, u32 cell; per layer: the cells' raw rows (cell order); trailer u32 magic "QIRE"
-// LLAMA_IDX_RING_TAIL_CKPT=0 leaves the section out (old behaviour: such a cut falls back to a full re-read).
-static constexpr uint32_t LLAMA_IDX_RING_TAIL_MAGIC     = 0x54524951u; // "QIRT"
-static constexpr uint32_t LLAMA_IDX_RING_TAIL_END_MAGIC = 0x45524951u; // "QIRE"
+//   per cell: i32 pos, u32 cell; per layer: the cells' raw rows (cell order); trailer u32 section bytes, u32 magic "QIRE"
+// (the trailer lets llama_sj_kvarn_ckpt_sealed_end() find an SJ-KVaRN exact section in front of it).
+// Written only with LLAMA_STATE_SEQ_FLAGS_IDX_TAIL (server prompt checkpoints; in-call checkpoints copy per layer and
+// stay without it). LLAMA_IDX_RING_TAIL_CKPT=0 leaves the section out (a cut that needs it is refused as before).
+static constexpr uint32_t LLAMA_IDX_RING_TAIL_MAGIC = 0x54524951u; // "QIRT" (end magic: llama-kv-cache.h)
 
 bool llama_memory_hybrid_idx::idx_ring_tail_section(llama_state_seq_flags flags) const {
     static const bool on = [] { const char * e = getenv("LLAMA_IDX_RING_TAIL_CKPT"); return !(e && atoi(e) == 0); }();
-    if (!on || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) || !has_idx_ring() || !mem_idx ||
+    if (!on || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) || !(flags & LLAMA_STATE_SEQ_FLAGS_IDX_TAIL) || !has_idx_ring() || !mem_idx ||
             mem_idx->get_swa_type() != LLAMA_SWA_TYPE_NONE) {
         return false;
     }
@@ -4059,8 +4060,12 @@ void llama_memory_hybrid_idx::state_write_idx_ring_tail(llama_io_write_i & io, l
             io.write_tensor(raw, (size_t) strm*raw->nb[2] + (size_t) (pc.second % idx_ring_rows)*raw->nb[1], raw->nb[1]);
         }
     }
-    const uint32_t end = LLAMA_IDX_RING_TAIL_END_MAGIC;
-    io.write(&end, sizeof(end));
+    size_t n_bytes = sizeof(hdr) + lids.size()*sizeof(uint64_t) + tail.size()*(sizeof(int32_t) + sizeof(uint32_t));
+    for (uint32_t il : lids) {
+        n_bytes += tail.size()*mem_idx->get_k_storage(il)->nb[1];
+    }
+    const uint32_t trl[2] = { (uint32_t) (n_bytes + 2*sizeof(uint32_t)), LLAMA_IDX_RING_TAIL_END_MAGIC };
+    io.write(trl, sizeof(trl));
 }
 
 void llama_memory_hybrid_idx::state_read_idx_ring_tail(llama_io_read_i & io, llama_seq_id seq_id) {
@@ -4083,9 +4088,10 @@ void llama_memory_hybrid_idx::state_read_idx_ring_tail(llama_io_read_i & io, lla
     const uint32_t strm  = mem_idx->get_stream(seq_id);
     const auto &   cells = mem_idx->get_cells(seq_id);
     std::vector<std::pair<llama_pos, uint32_t>> tail(hdr[2]);
-    // the live cache must still hold these cells at these positions (the cut keeps them); otherwise the rows are skipped
-    // and a cut that needs them is refused as before
-    bool live = true;
+    // the live cache must still hold these cells at these positions (the cut keeps them), and the stream must hold this
+    // sequence alone (a ring slot of a shared stream can belong to another sequence's cell); otherwise the rows are
+    // skipped and a cut that needs them is refused as before
+    bool live = cells.get_used() == cells.seq_pos_get(seq_id).size();
     for (auto & pc : tail) {
         int32_t pos; uint32_t cell;
         io.read(&pos,  sizeof(pos));
@@ -4093,26 +4099,28 @@ void llama_memory_hybrid_idx::state_read_idx_ring_tail(llama_io_read_i & io, lla
         pc = { pos, cell };
         live = live && cell < cells.size() && !cells.is_empty(cell) && cells.pos_get(cell) == pos && cells.seq_has(cell, seq_id);
     }
-    std::vector<uint8_t> skip;
-    for (uint32_t il : lids) {
-        ggml_tensor * raw = mem_idx->get_k_storage(il);
-        for (const auto & pc : tail) {
-            if (live) {
-                io.read_tensor(raw, (size_t) strm*raw->nb[2] + (size_t) (pc.second % idx_ring_rows)*raw->nb[1], raw->nb[1]);
-            } else {
-                skip.resize(raw->nb[1]);
-                io.read(skip.data(), skip.size());
-            }
-        }
+    // all rows are read before any is written: a corrupt section leaves the ring as it was
+    std::vector<std::vector<uint8_t>> rows(lids.size());
+    for (size_t l = 0; l < lids.size(); ++l) {
+        rows[l].resize(tail.size()*mem_idx->get_k_storage(lids[l])->nb[1]);
+        io.read(rows[l].data(), rows[l].size());
     }
-    uint32_t end;
-    io.read(&end, sizeof(end));
-    if (end != LLAMA_IDX_RING_TAIL_END_MAGIC) {
+    uint32_t trl[2];
+    io.read(trl, sizeof(trl));
+    if (trl[1] != LLAMA_IDX_RING_TAIL_END_MAGIC) {
         throw std::runtime_error("indexer ring tail: corrupt section trailer");
     }
-    if (live) {
-        for (const auto & pc : tail) {
-            mem_idx->mark_idx_ring_cell(strm, pc.second);
+    if (!live) {
+        return;
+    }
+    for (size_t l = 0; l < lids.size(); ++l) {
+        ggml_tensor * raw = mem_idx->get_k_storage(lids[l]);
+        const size_t row = raw->nb[1];
+        for (size_t i = 0; i < tail.size(); ++i) {
+            ggml_backend_tensor_set(raw, rows[l].data() + i*row, (size_t) strm*raw->nb[2] + (size_t) (tail[i].second % idx_ring_rows)*row, row);
         }
+    }
+    for (const auto & pc : tail) {
+        mem_idx->mark_idx_ring_cell(strm, pc.second);
     }
 }
