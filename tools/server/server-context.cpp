@@ -4230,6 +4230,21 @@ private:
                 return false;
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+            // [GH172] the projector's weights on the card come out of the free memory the dynamic ub ladder grows the
+            // prompt chunk into; name the switches that give it back (log only, no behaviour change)
+            if (params_base.mmproj_use_gpu && !params_base.mmproj_host_weights) {
+                // same rule as llama_context (UBDEFAULT): ladder on unless LLAMA_DEEPCTX_LADDER=0; LLAMA_UBDEFAULT=0 makes it opt-in
+                const char * ladder = getenv("LLAMA_DEEPCTX_LADDER");
+                const char * ubdef  = getenv("LLAMA_UBDEFAULT");
+                const bool ladder_on = !(ubdef && ubdef[0] == '0')
+                        ? (!ladder || !ladder[0] || strcmp(ladder, "0") != 0)
+                        : (ladder && strcmp(ladder, "1") == 0);
+                if (ladder_on && params_base.n_gpu_layers != 0) {
+                    SRV_INF("%s\n", "the image projector stays on the card: if the log shows 'ub_fit_rows: -ub N not honored', "
+                            "--no-mmproj-offload --mmproj-vram-swap (projector off the card between images) or "
+                            "--mmproj-host-weights frees that memory for full-size prompt chunks");
+                }
+            }
 
             init_opt.video_params.fps_target = params_base.video_fps;
             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
