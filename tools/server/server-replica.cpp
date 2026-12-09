@@ -3,6 +3,7 @@
 #include "arch-defaults.h"
 #include "spec-defaults.h"
 #include "gguf.h"
+#include "../../src/llama-ext.h" // llama_arch_from_string, llama_arch_supports_sm_tensor
 
 #include <algorithm>
 #include <cstring>
@@ -19,14 +20,15 @@ constexpr size_t k_strong_hit_over_idle_tokens  = 256;
 constexpr size_t k_max_ram_prompt_history       = 32;
 
 // MCARD083 TSPAUTO1: 1-slot server on 2+ GPUs with a DENSE model that fits one card -> -sm tensor (gate G27-TEN-ABBA:
-// 27B 1u 100K +12.5% per round, KLD at the 1-card rounding floor). MoE excluded (Qwen4-35B-A3B tensor = 0.5x of 1 card).
+// 27B 1u 100K +12-14% per decode round, user tok/s +4% over 5 valid seeds; KLD at the 1-card rounding floor). MoE excluded
+// (Qwen4-35B-A3B tensor = 0.5x of 1 card); architectures without -sm tensor support, Hadamard-folded files and mixed GPUs excluded.
 // Opt-in until the default flip is approved: LLAMA_TSPLIT_AUTO1=1 enables, unset/0 keeps the current behaviour.
 static bool tsplit_auto1_env_enabled() {
     const std::string v = common_get_env("LLAMA_TSPLIT_AUTO1");
     return v == "1" || v == "on" || v == "true";
 }
 
-static bool tsplit_auto1_model_is_dense(const std::string & path, std::string & arch_out) {
+static bool tsplit_auto1_model_ok(const std::string & path, std::string & arch_out) {
     gguf_init_params gp = { /*no_alloc =*/ true, /*ctx =*/ nullptr };
     gguf_context * g = gguf_init_from_file(path.c_str(), gp);
     if (g == nullptr) {
@@ -43,9 +45,33 @@ static bool tsplit_auto1_model_is_dense(const std::string & path, std::string & 
             dense = (t == GGUF_TYPE_UINT32 && gguf_get_val_u32(g, ke) == 0) ||
                     (t == GGUF_TYPE_INT32  && gguf_get_val_i32(g, ke) == 0);
         }
+        // -sm tensor must be able to load this file: supported arch, no Hadamard-folded weights
+        const llm_arch arch = llama_arch_from_string(arch_out);
+        if (arch == LLM_ARCH_UNKNOWN || !llama_arch_supports_sm_tensor(arch) ||
+                gguf_find_key(g, "prism.hadamard.version") >= 0) {
+            dense = false;
+        }
     }
     gguf_free(g);
     return dense;
+}
+
+// the gates measured two identical cards; mixed cards (different model or VRAM) keep the current behaviour
+static bool tsplit_auto1_gpus_matched(const std::vector<ggml_backend_dev_t> & gpus) {
+    if (gpus.size() < 2) {
+        return false;
+    }
+    const std::string d0 = ggml_backend_dev_description(gpus[0]);
+    size_t f0 = 0, t0 = 0;
+    ggml_backend_dev_memory(gpus[0], &f0, &t0);
+    for (size_t i = 1; i < gpus.size(); ++i) {
+        size_t f = 0, t = 0;
+        ggml_backend_dev_memory(gpus[i], &f, &t);
+        if (d0 != ggml_backend_dev_description(gpus[i]) || t != t0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool replica_auto_env_enabled() {
@@ -366,7 +392,8 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
                     !base_params.n_cpu_moe_set && !base_params.n_cpu_moe_auto && !has_explicit_tbo(base_params) &&
                     !base_params.no_kv_offload && base_params.n_gpu_layers != 0 &&
                     base_params.mmproj.path.empty() && base_params.speculative.draft.mparams.path.empty() &&
-                    tsplit_auto1_model_is_dense(base_params.model.path, arch)) {
+                    tsplit_auto1_gpus_matched(gpus) &&
+                    tsplit_auto1_model_ok(base_params.model.path, arch)) {
                 common_params p1 = base_params;
                 p1.devices = { gpus.front(), nullptr };
                 p1.split_mode = LLAMA_SPLIT_MODE_NONE;
