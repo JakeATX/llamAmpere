@@ -7909,7 +7909,32 @@ private:
             }
             return (int64_t) std::clamp<long long>(atoll(e), 1LL, 1LL << 24);
         }();
-        return env_v > 0 ? env_v : std::clamp<int64_t>(params_base.checkpoint_min_step, 1, 1LL << 24);
+        // #143/#168: without LLAMA_CKPT_MSG_STEP the periodic step is at least 16384 tokens, because every checkpoint
+        // inside one prompt read ends the prompt batch there and copies the whole state to host memory
+        return env_v > 0 ? env_v : std::clamp<int64_t>(std::max<int64_t>(params_base.checkpoint_min_step, 16384), 1, 1LL << 24);
+    }
+
+    // [CKMSG] LLAMA_CKPT_MSG_TAIL (default 3): plain message-start checkpoints ("msg") in one prompt read go only at the
+    // last N message starts; the system-end pin, the last user and the last assistant start are kept as before.
+    // A 50K-token agent transcript had 32 of them in one prompt read, -17% prompt speed (GH #143) and the RAM (GH #168).
+    static size_t ckpt_msg_tail() {
+        static const size_t v = [] {
+            const char * e = getenv("LLAMA_CKPT_MSG_TAIL");
+            const long long n = e && *e ? atoll(e) : 3;
+            return (size_t) std::clamp<long long>(n, 0LL, 1LL << 20);
+        }();
+        return v;
+    }
+
+    // [CKMSG] LLAMA_CKPT_MSG_MAX_MIB (default 4096, 0 = no cap): host memory cap for one slot's checkpoints; older
+    // unpinned checkpoints are evicted first (same order as the count cap)
+    static size_t ckpt_msg_max_bytes() {
+        static const size_t v = [] {
+            const char * e = getenv("LLAMA_CKPT_MSG_MAX_MIB");
+            const long long n = e && *e ? atoll(e) : 4096;
+            return (size_t) std::max<long long>(n, 0LL) * 1024 * 1024;
+        }();
+        return v;
     }
 
     // [#240] exact = false: a plain grid checkpoint even when LLAMA_SJKVARN_EXACT_CKPT=1 (the long-prompt grid that keeps
@@ -8071,9 +8096,20 @@ private:
             slot.prompt.checkpoints.erase(it);
         }
 
-        while (ckpt_msg_on() && params_base.n_ctx_checkpoints > 0 &&
-                slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints &&
-                !slot.prompt.checkpoints.empty()) {
+        // the new checkpoint is assumed to be as large as the newest one (state size barely depends on position)
+        auto ckpt_msg_over_ram = [&]() -> bool {
+            const size_t cap = ckpt_msg_max_bytes();
+            if (cap == 0 || slot.prompt.checkpoints.size() < 2) {
+                return false;
+            }
+            size_t total = 0;
+            for (const auto & cp : slot.prompt.checkpoints) {
+                total += cp.size();
+            }
+            return total + slot.prompt.checkpoints.back().size() > cap;
+        };
+        while (ckpt_msg_on() && params_base.n_ctx_checkpoints > 0 && !slot.prompt.checkpoints.empty() &&
+                (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints || ckpt_msg_over_ram())) {
             // [CKMSG] drop unpinned periodic checkpoints first, then unpinned message-start checkpoints (never the newest),
             // picking the candidate whose removal leaves the smallest gap between its neighbours; pinned entries go only
             // when no unpinned candidate remains.
@@ -11136,6 +11172,9 @@ private:
                         }
                         std::sort(ckpt_msg_starts.begin(), ckpt_msg_starts.end());
                         ckpt_msg_starts.erase(std::unique(ckpt_msg_starts.begin(), ckpt_msg_starts.end()), ckpt_msg_starts.end());
+                        if (ckpt_msg_starts.size() > ckpt_msg_tail()) {
+                            ckpt_msg_starts.erase(ckpt_msg_starts.begin(), ckpt_msg_starts.end() - (std::ptrdiff_t) ckpt_msg_tail());
+                        }
                     }
 
                     auto ckpt_msg_has_existing = [&](int64_t pos) -> bool {
