@@ -260,6 +260,12 @@ static __global__ void k_q8p_mmv(const q8a16_args a, const int nb) {
         return;
     }
 
+    if (a.ids && a.ids[k] < 0) { // [EP2C] skipped route (id < 0): no weight reads, exact zeros in this warp's rows
+        if (lane < RW*T && row0 + lane / T < nrows) {
+            a.dst[k][row0 + lane / T + (int64_t) (lane % T) * a.sd[k]] = 0.0f;
+        }
+        return;
+    }
     const char * vxk = a.ids ? a.vx[0] + (int64_t) a.ids[k] * a.sexp : a.vx[k];
     const char * rptr[RW];
 #pragma unroll

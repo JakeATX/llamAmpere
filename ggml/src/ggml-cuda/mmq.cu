@@ -761,6 +761,16 @@ static void ggml_cuda_mul_mat_q_impl(
         /*planar_q8 =*/ q8p_planar_x};
 
     launch_products(args);
+
+    // [EP2C] routes with id < 0 got no compact column, so no tile wrote their dst slots: zero them.
+    {
+        const int si1_ids = (int) (ids->nb[1] / ggml_element_size(ids));
+        ggml_cuda_mm_ids_zero_skipped((const int32_t *) ids->data, si1_ids, (int) ne12, (int) n_expert_used, dst_d, ne0, s1, s2, stream);
+        if (paired_dst) {
+            ggml_cuda_mm_ids_zero_skipped((const int32_t *) ids->data, si1_ids, (int) ne12, (int) n_expert_used,
+                (float *) paired_dst->data, paired_dst->ne[0], paired_dst->nb[1] / sizeof(float), paired_dst->nb[2] / sizeof(float), stream);
+        }
+    }
 }
 
 void ggml_cuda_mul_mat_q(

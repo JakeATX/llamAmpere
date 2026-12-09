@@ -119,6 +119,17 @@ static __global__ void k_q8a16_moe(const q8a16m_args a, const int nb /* q8_0 blo
     if (mine & ((1ull << s) - 1ull)) {
         return; // an earlier slot's CTA computes this expert
     }
+    if (e < 0) { // [EP2C] skipped routes (id < 0): no weight reads, exact zeros in this warp's rows of every such slot
+        for (unsigned long long left = mine; left; left &= left - 1ull) {
+            const int jj = __ffsll((long long) left) - 1;
+            for (int r = lane; r < RW; r += 32) {
+                if (row0 + r < a.nrows) {
+                    a.dst[(jj % n_used)*a.sdk + (jj / n_used)*a.sdt + row0 + r] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
     const char * vxe = a.vx + (int64_t) e*a.sexp;
     const block_q8_0 * w[RW];
 #pragma unroll

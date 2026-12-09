@@ -251,6 +251,11 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(src0->type));
     }
+
+    // [EP2C] routes with id < 0 match no expert block, so nothing wrote their dst slots: zero them.
+    if (ids) {
+        ggml_cuda_mm_ids_zero_skipped(ids_d, (int) ids_s1, (int) ne12, (int) ids->ne[0], dst_d, ne0, s1, s2, ctx.stream());
+    }
 }
 
 bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const int64_t * src0_ne,

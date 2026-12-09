@@ -15723,6 +15723,9 @@ struct test_mul_mat_id : public test_case {
     void reinit_perf_iter(ggml_context * ctx) override {
         init_mul_mat_id_ids(ctx, n_mats, skip);
     }
+
+    // [EP2C] the CUDA MUL_MAT_ID paths honour id < 0 (skipped route: no weight reads, dst slot = 0)
+    bool handles_skipped_ids() override { return skip; }
 };
 
 // MUL_MAT_ID with expert ids repeated within a token's row
@@ -41629,6 +41632,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             for (bool b : {false, true}) {
                 for (int n : {1, 4, 33, 129}) {
                     test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, n_used, b, 512, n, 256, 0, false, true));
+                }
+            }
+        }
+    }
+    // [EP2C] skipped routes (id < 0 = computed on the other card) with the MoE shapes of the 2-card expert split:
+    // 8 of 128/256 experts, decode (1-4 tokens, MMVQ / Q8A16), the wide routed GEMV (16 tokens), prefill (64/128, MMQ)
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4}) {
+        for (int n_mats : {128, 256}) {
+            for (bool b : {true, false}) {
+                for (int n : {1, 2, 4, 16, 64, 128}) {
+                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, n_mats, 8, b, 512, n, 256, 0, false, true));
                 }
             }
         }

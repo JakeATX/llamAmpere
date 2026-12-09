@@ -5902,6 +5902,41 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     return true;
 }
 
+// [EP2C] Skipped routes: a MUL_MAT_ID id < 0 means "this (token, slot) is computed on the other card": no expert weights
+// are read and the dst slot is exact 0. Honoured by MMVQ, MMVF, Q8A16 / planar Q8_0 (q8p), the wide routed GEMV, MMQ, MMF
+// (ids helper + ggml_cuda_mm_ids_zero_skipped) and the synchronizing fallback. The fork paths that call this guard do
+// not implement it. GGML_CUDA_MMID_SKIP_CHECK=1 makes the guard copy the ids to the host and abort with the path name
+// when one of them receives an id < 0 (it synchronizes, so it is skipped while a CUDA graph is captured: run with
+// GGML_CUDA_DISABLE_GRAPHS=1). Off by default, then it costs one cached getenv.
+static void ggml_cuda_mmid_skip_guard(ggml_backend_cuda_context & ctx, const ggml_tensor * ids, const char * path) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_MMID_SKIP_CHECK"); return e != nullptr && atoi(e) != 0; }();
+    if (!on || ids == nullptr || ids->type != GGML_TYPE_I32) {
+        return;
+    }
+    cudaStream_t stream = ctx.stream();
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    if (capture != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    std::vector<char> host(ggml_nbytes(ids));
+    CUDA_CHECK(cudaMemcpyAsync(host.data(), ids->data, host.size(), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    for (int64_t i3 = 0; i3 < ids->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < ids->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
+                for (int64_t i0 = 0; i0 < ids->ne[0]; ++i0) {
+                    const int32_t id = *(const int32_t *) (host.data() + i0*ids->nb[0] + i1*ids->nb[1] + i2*ids->nb[2] + i3*ids->nb[3]);
+                    if (id < 0) {
+                        GGML_ABORT("%s: MUL_MAT_ID skipped route (id %d at [%lld, %lld]) reached %s, which does not implement id < 0",
+                            __func__, id, (long long) i0, (long long) i1, path);
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -5932,14 +5967,17 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // large batch falls through to the dequant-to-f16 cuBLAS path, which synchronizes the stream.
     const bool is_tq_weight_id = (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S);
     if (src0->type == GGML_TYPE_AI8H) {
+        ggml_cuda_mmid_skip_guard(ctx, ids, "AI8H mul_mat_id");
         ggml_cuda_op_mul_mat_id_ai8h(ctx, dst);
         return;
     }
     if (ggml_is_aif25_v3(src0->type)) {
+        ggml_cuda_mmid_skip_guard(ctx, ids, "AIF25 v3 mul_mat_id");
         ggml_cuda_op_mul_mat_id_aif25_v3(ctx, dst);
         return;
     }
     if (src0->type == GGML_TYPE_AI65NL) {
+        ggml_cuda_mmid_skip_guard(ctx, ids, "AI65NL mul_mat_id");
         ggml_cuda_mul_mat_id_ai65nl(ctx, dst);
         return;
     }
@@ -5949,10 +5987,12 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         return;
     }
     if (ggml_cuda_aif_rows_supported(dst)) {
+        ggml_cuda_mmid_skip_guard(ctx, ids, "AIF rows mul_mat_id");
         ggml_cuda_mul_mat_id_aif_rows(ctx, dst);
         return;
     }
     if (ggml_cuda_dspark_f16_rows_supported(dst)) {
+        ggml_cuda_mmid_skip_guard(ctx, ids, "DSPARK F16 rows mul_mat_id");
         ggml_cuda_dspark_mul_mat_id_f16_rows(ctx, dst);
         return;
     }
@@ -5961,6 +6001,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
             if (is_tq_weight_id && ggml_is_contiguous(src1)) {
                 // Device-side expert routing: no host sync, so the whole decode step is graph-capturable.
+                ggml_cuda_mmid_skip_guard(ctx, ids, "TQ routed matvec");
                 ggml_cuda_mul_mat_id_tq(ctx, src0, src1, ids, dst);
                 return;
             }
@@ -5993,6 +6034,9 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return;
         }
 
+        if (ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_NVFP4_MOE) || ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_Q8_MOE)) {
+            ggml_cuda_mmid_skip_guard(ctx, ids, "wstable NVFP4/Q8_0 MoE");
+        }
         if (ggml_cuda_wstable_nvfp4_mmid_try(ctx, dst)) {
             return;
         }
@@ -6007,6 +6051,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         // keep their ~1.7x-smaller 5bpw footprint without a prefill penalty. Env-gated by GGML_TQ_MMQ.
         if (is_tq_weight_id && src0->type == GGML_TYPE_TQ4_1S && (amd_mfma_available(cc) || amd_wmma_available(cc) || GGML_CUDA_CC_IS_RDNA2(cc))
                 && ggml_is_contiguous(src1) && ggml_cuda_tq_mmq_supported(src0, cc)) {
+            ggml_cuda_mmid_skip_guard(ctx, ids, "TQ4_1S MMQ");
             ggml_cuda_mul_mat_id_tq4_1s_mmq(ctx, src0, src1, ids, dst);
             return;
         }
@@ -6074,7 +6119,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
                 for (int64_t iex = 0; iex < n_expert_used; ++iex) {
                     const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                    assert(expert_to_use >= 0 && expert_to_use < ne02);
+                    assert(expert_to_use < ne02); // [EP2C] id < 0 = skipped route, handled below
                     if (expert_to_use == i02) {
                         ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
                         ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
@@ -6085,7 +6130,17 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
         }
 
-        GGML_ASSERT(ids_to_sorted_host.size() == size_t(ne_get_rows));
+        // [EP2C] skipped routes (id < 0) have no sorted row: they gather sorted row 0 and are zeroed after the GEMMs;
+        // the unused sorted rows read source row 0
+        for (int64_t i12 = 0; i12 < ne12; ++i12) {
+            for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+                if (*(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]) < 0) {
+                    ids_from_sorted_host[i12*n_expert_used + iex] = 0;
+                }
+            }
+        }
+        GGML_ASSERT(ids_to_sorted_host.size() <= size_t(ne_get_rows));
+        ids_to_sorted_host.resize(ne_get_rows, 0);
 
         ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
 
@@ -6095,6 +6150,20 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
     const int32_t * ids_from_sorted = ids_buf_dev.ptr + 1*ne_get_rows;
+
+    // [EP2C] routes with id < 0 ("computed on the other card") belong to no expert, so fewer than ne_get_rows sorted rows
+    // are used. The unused sorted rows gather source row 0 (device route; the host route padded them already) and the
+    // skipped dst slots are zeroed after the scatter back. With valid ids n_routed == ne_get_rows and nothing changes.
+    int64_t n_routed = 0;
+    for (int64_t i02 = 0; i02 < ne02; ++i02) {
+        n_routed += tokens_per_expert[i02];
+    }
+    GGML_ASSERT(n_routed <= ne_get_rows);
+    const bool has_skipped_routes = n_routed < ne_get_rows;
+    if (has_skipped_routes) {
+        GGML_ASSERT(ids->nb[0] == sizeof(int32_t) && ids->nb[1] % sizeof(int32_t) == 0);
+        CUDA_CHECK(cudaMemsetAsync(ids_buf_dev.ptr + n_routed, 0, (ne_get_rows - n_routed)*sizeof(int32_t), stream));
+    }
 
     get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
         ne10, nb11, nb12, nb13,
@@ -6156,6 +6225,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
         ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
         nb1, nb2, nb3, stream);
+
+    if (has_skipped_routes) {
+        ggml_cuda_mm_ids_zero_skipped((const int32_t *) ids->data, (int) (ids->nb[1] / sizeof(int32_t)), (int) ne12, (int) n_expert_used,
+            (float *) dst->data, ne0, nb1 / sizeof(float), nb2 / sizeof(float), stream);
+    }
 }
 
 static bool ggml_cuda_kv_stream_staged_set_rows_range(
@@ -15318,6 +15392,7 @@ static int ggml_cuda_try_fuse_gffn_p9(ggml_backend_cuda_context * ctx, ggml_cgra
             return 0;
         }
     }
+    ggml_cuda_mmid_skip_guard(*ctx, ids, "GFFN-P9 NVFP4 MoE fusion");
     if (!ggml_cuda_gffn_p9_launch(*ctx, gu, s_gu, act, sp, cgraph, last)) {
         return 0;
     }
@@ -15581,6 +15656,7 @@ static int ggml_cuda_try_fuse_ink_nvfp4moe_impl(
         P.s_gu = s_gu ? (const float *) s_gu->data : nullptr;
         P.s_dn = s_dn ? (const float *) s_dn->data : nullptr;
         P.x = (const float *) x->data; P.x_s2 = x->nb[2]/sizeof(float);
+        ggml_cuda_mmid_skip_guard(*ctx, ids, "INKNVFP4K NVFP4 MoE fusion");
         P.ids = (const int32_t *) ids->data; P.ids_s1 = ids->nb[1]/sizeof(int32_t);
         P.act = (block_q8_1 *) act->data;
         P.xq = ggml_cuda_nvfp4moe_xq_slot(act, T, n_used, K, F, is_nk_tc);
@@ -15684,6 +15760,7 @@ static int ggml_cuda_try_fuse_ink_nvfp4moe_impl(
     P.s_gu = s_gu ? (const float *) s_gu->data : nullptr;
     P.s_dn = s_dn ? (const float *) s_dn->data : nullptr;
     P.x = (const float *) x->data; P.x_s2 = x->nb[2]/sizeof(float);
+    ggml_cuda_mmid_skip_guard(*ctx, ids, "INKNVFP4K NVFP4 MoE fusion");
     P.ids = (const int32_t *) ids->data; P.ids_s1 = ids->nb[1]/sizeof(int32_t);
     P.rw = (const float *) rw->data; P.rw_s1 = rw->nb[1]/sizeof(float); P.rw_s2 = rw->nb[2]/sizeof(float);
     P.act = (block_q8_1 *) act->data;
@@ -15915,6 +15992,7 @@ static int ggml_cuda_try_fuse_ink_nvfp4moe_split(ggml_backend_cuda_context * ctx
     P.s_gu = s_gu ? (const float *) s_gu->data : nullptr;
     P.s_dn = s_dn ? (const float *) s_dn->data : nullptr;
     P.x = (const float *) x->data; P.x_s2 = x->nb[2]/sizeof(float);
+    ggml_cuda_mmid_skip_guard(*ctx, ids, "INKNVFP4K NVFP4 MoE fusion");
     P.ids = (const int32_t *) ids->data; P.ids_s1 = ids->nb[1]/sizeof(int32_t);
     P.rw = (const float *) rw->data; P.rw_s1 = rw->nb[1]/sizeof(float); P.rw_s2 = rw->nb[2]/sizeof(float);
     P.out = (float *) sum->data;

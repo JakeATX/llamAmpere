@@ -2578,10 +2578,11 @@ static void ggml_compute_forward_mul_mat_id_impl(
                 }
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
-                // -1 = empty slot (upstream); mixed hot banks also use -1 for zero-weight IQ4_NL filler rows
-                assert(i02 == -1 || (i02 >= 0 && i02 < n_as));
+                // id < 0 = skipped route: -1 = empty slot (upstream); mixed hot banks also use -1 for zero-weight IQ4_NL
+                // filler rows; [EP2C] any id < 0 = computed on the other card. No weights read, the dst row is zero.
+                assert(i02 < n_as);
 
-                if (i02 == -1) {
+                if (i02 < 0) {
                     memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
                     continue;
                 }

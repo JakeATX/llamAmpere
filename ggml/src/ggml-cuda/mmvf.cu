@@ -50,6 +50,15 @@ static __global__ void mul_mat_vec_f(
         sample_dst = ids ? 0                                                   : blockIdx.z;
     }
 
+    // [EP2C] skipped route (id < 0, computed on the other card): no weight reads, exact zeros
+    if (ids && channel_x < 0) {
+        float * dst_slot = dst + int64_t(channel_dst)*stride_channel_dst + (is_multi_token_id ? int64_t(token_idx)*stride_col_dst : 0);
+        for (int j = tid; j < ncols_dst; j += blockDim.x) { // the same slots the normal epilogue writes
+            dst_slot[j*stride_col_dst + row] = 0.0f;
+        }
+        return;
+    }
+
     const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
     const int sample_y    = sample_dst;
 
