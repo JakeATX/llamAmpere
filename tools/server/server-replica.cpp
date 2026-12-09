@@ -6,6 +6,7 @@
 #include "../../src/llama-ext.h" // llama_arch_from_string, llama_arch_supports_sm_tensor
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -19,13 +20,25 @@ constexpr size_t k_prefix_hit_max_evict_tokens  = 64;
 constexpr size_t k_strong_hit_over_idle_tokens  = 256;
 constexpr size_t k_max_ram_prompt_history       = 32;
 
-// MCARD083 TSPAUTO1: 1-slot server on 2+ GPUs with a DENSE model that fits one card -> -sm tensor (gate G27-TEN-ABBA:
-// 27B 1u 100K +12-14% per decode round, user tok/s +4% over 5 valid seeds; KLD at the 1-card rounding floor). MoE excluded
-// (Qwen4-35B-A3B tensor = 0.5x of 1 card); architectures without -sm tensor support, Hadamard-folded files and mixed GPUs excluded.
-// Opt-in until the default flip is approved: LLAMA_TSPLIT_AUTO1=1 enables, unset/0 keeps the current behaviour.
+// MCARD083 TSPAUTO1: 1-slot server on exactly 2 matched GPUs with a DENSE model that fits one card -> -sm tensor.
+// Eligibility is by file metadata and shape, never by file name: dense (no or zero <arch>.expert_count), an architecture
+// with -sm tensor support (llama_arch_supports_sm_tensor; covers qwen35 and dense qwen4exp files), no Hadamard folding,
+// flash attention not disabled, no explicit split/device/offload flags, and a single-GPU fit probe that passes.
+// Gate: 27B 1 user 100K chat ABBA, 2 cards vs 1 (lane MCARD083 rows BANDAB-AUTO1 / AUTO1-CONFIRM).
+// Scope = what was measured: exactly 2 matched GPUs, Qwen dense archs (qwen35; qwen4exp dense files such as the coming
+// Qwen4 27B dense), hidden size >= 5120 (27B class: the host-staged AllReduce per layer costs ~6-7% of a 27B round and
+// would cost relatively more on smaller models). MoE is excluded until its own screen (Qwen4-35B-A3B tensor measured
+// 0.5x of 1 card earlier). The plan pins the devices to the 2 matched local GPUs; RPC devices are never eligible.
+// Default ON (Jake 12-09); LLAMA_TSPLIT_AUTO1=0 / off / false / no (any case) is the kill switch.
 static bool tsplit_auto1_env_enabled() {
-    const std::string v = common_get_env("LLAMA_TSPLIT_AUTO1");
-    return v == "1" || v == "on" || v == "true";
+    std::string v = common_get_env("LLAMA_TSPLIT_AUTO1");
+    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    return !(v == "0" || v == "off" || v == "false" || v == "no");
+}
+
+static constexpr uint32_t k_auto1_min_embd = 5120;
+static bool auto1_arch_allowed(const std::string & arch) {
+    return arch == "qwen35" || arch == "qwen4exp";
 }
 
 bool auto1_model_ok(const std::string & path, std::string & arch_out) {
@@ -50,6 +63,19 @@ bool auto1_model_ok(const std::string & path, std::string & arch_out) {
         if (dense && gguf_find_key(g, "prism.hadamard.version") >= 0) {
             dense = false;
         }
+        if (dense && !auto1_arch_allowed(arch_out)) {
+            dense = false;
+        }
+        if (dense) {
+            const int64_t kn = gguf_find_key(g, (arch_out + ".embedding_length").c_str());
+            uint32_t n_embd = 0;
+            if (kn >= 0 && gguf_get_kv_type(g, kn) == GGUF_TYPE_UINT32) {
+                n_embd = gguf_get_val_u32(g, kn);
+            } else if (kn >= 0 && gguf_get_kv_type(g, kn) == GGUF_TYPE_INT32) {
+                n_embd = (uint32_t) std::max<int32_t>(0, gguf_get_val_i32(g, kn));
+            }
+            dense = n_embd >= k_auto1_min_embd;
+        }
         const llm_arch arch = dense ? llama_arch_from_string(arch_out) : LLM_ARCH_UNKNOWN;
         if (dense && (arch == LLM_ARCH_UNKNOWN || !llama_arch_supports_sm_tensor(arch))) {
             dense = false;
@@ -59,10 +85,15 @@ bool auto1_model_ok(const std::string & path, std::string & arch_out) {
     return dense;
 }
 
-// the gates measured two identical cards; mixed cards (different model or VRAM) keep the current behaviour
+// the gates measured two identical cards; mixed cards (different model or VRAM) and 3+ cards keep the current behaviour
 bool auto1_gpus_matched(const std::vector<server_tsplit_auto1_gpu> & gpus) {
-    if (gpus.size() < 2) {
+    if (gpus.size() != 2) {
         return false;
+    }
+    for (const auto & g : gpus) {
+        if (!g.local) {
+            return false;  // RPC devices (e.g. a GPU-less client with --rpc): host-staged AllReduce over the network, never measured
+        }
     }
     for (size_t i = 1; i < gpus.size(); ++i) {
         if (gpus[i].desc != gpus[0].desc || gpus[i].total != gpus[0].total) {
@@ -77,7 +108,9 @@ static std::vector<server_tsplit_auto1_gpu> tsplit_auto1_gpu_info(const std::vec
     for (ggml_backend_dev_t d : gpus) {
         size_t f = 0, t = 0;
         ggml_backend_dev_memory(d, &f, &t);
-        out.push_back({ ggml_backend_dev_description(d), t });
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(d);
+        const bool rpc = reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "RPC") == 0;
+        out.push_back({ ggml_backend_dev_description(d), t, !rpc });
     }
     return out;
 }
@@ -92,7 +125,19 @@ bool auto1_params_ok(const common_params & p) {
            !p.n_cpu_moe_set && !p.n_cpu_moe_auto && !has_explicit_tbo(p) &&
            !p.no_kv_offload && p.n_gpu_layers != 0 &&
            p.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && // -sm tensor requires flash attention
-           p.mmproj.path.empty() && p.speculative.draft.mparams.path.empty();
+           p.mmproj.path.empty() && p.speculative.draft.mparams.path.empty() &&
+           p.devices.empty(); // explicit --device: the user picked the devices, keep the current behaviour
+}
+
+// any RPC device registered (--rpc): the user asked for remote devices, keep the current behaviour
+static bool auto1_rpc_registered() {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_dev_get(i));
+        if (reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "RPC") == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool replica_auto_env_enabled() {
@@ -259,6 +304,7 @@ common_params make_replica_params(
 
 } // namespace
 
+bool server_tsplit_auto1_env_enabled() { return tsplit_auto1_env_enabled(); }
 bool server_tsplit_auto1_params_ok(const common_params & p) { return auto1_params_ok(p); }
 bool server_tsplit_auto1_gpus_matched(const std::vector<server_tsplit_auto1_gpu> & gpus) { return auto1_gpus_matched(gpus); }
 bool server_tsplit_auto1_model_ok(const std::string & path, std::string & arch_out) { return auto1_model_ok(path, arch_out); }
@@ -412,7 +458,7 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
         if (base_params.n_parallel < 2) {
             plan.reason = "single slot (-np 1)";
             std::string arch;
-            if (tsplit_auto1_env_enabled() && auto1_params_ok(base_params) &&
+            if (tsplit_auto1_env_enabled() && auto1_params_ok(base_params) && !auto1_rpc_registered() &&
                     auto1_gpus_matched(tsplit_auto1_gpu_info(gpus)) &&
                     auto1_model_ok(base_params.model.path, arch)) {
                 common_params p1 = base_params;
@@ -420,8 +466,11 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
                 p1.split_mode = LLAMA_SPLIT_MODE_NONE;
                 if (common_fit_probe_single_gpu_replica(p1)) {
                     plan.global_params.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+                    // split across exactly the matched GPUs checked above (an empty list would add RPC/other devices)
+                    plan.global_params.devices = gpus;
+                    plan.global_params.devices.push_back(nullptr);
                     plan.reason = string_format("single slot, dense model (%s) fits one GPU: -sm tensor across %zu GPUs "
-                                                "(LLAMA_TSPLIT_AUTO1)", arch.c_str(), gpus.size());
+                                                "(LLAMA_TSPLIT_AUTO1=0 disables)", arch.c_str(), gpus.size());
                     SRV_INF("%s\n", plan.reason.c_str());
                 }
             }
