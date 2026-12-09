@@ -277,12 +277,15 @@ static void test_plan_flags() {
 }
 
 // MCARD083 TSPAUTO1: every negative case keeps the current behaviour (no auto -sm tensor)
-static std::string write_meta_gguf(const std::string & name, const char * arch, int expert_count, bool hadamard) {
+static std::string write_meta_gguf(const std::string & name, const char * arch, int expert_count, bool hadamard, uint32_t n_embd = 5120) {
     const std::string path = (std::filesystem::temp_directory_path() / ("test-tsplit-auto1-" + name + ".gguf")).string();
     gguf_context * g = gguf_init_empty();
     gguf_set_val_str(g, "general.architecture", arch);
     if (expert_count >= 0) {
         gguf_set_val_u32(g, (std::string(arch) + ".expert_count").c_str(), (uint32_t) expert_count);
+    }
+    if (n_embd > 0) {
+        gguf_set_val_u32(g, (std::string(arch) + ".embedding_length").c_str(), n_embd);
     }
     if (hadamard) {
         gguf_set_val_u32(g, "prism.hadamard.version", 1);
@@ -313,7 +316,9 @@ static void test_tsplit_auto1_eligibility() {
     // GPUs: two identical cards only
     const server_tsplit_auto1_gpu g24 = { "NVIDIA GeForce RTX 3090", 24ull << 30 };
     CHECK( server_tsplit_auto1_gpus_matched({ g24, g24 }));
+
     CHECK(!server_tsplit_auto1_gpus_matched({ g24 }));
+    CHECK(!server_tsplit_auto1_gpus_matched({ g24, g24, g24 }));   // only 2 cards were measured
     CHECK(!server_tsplit_auto1_gpus_matched({ g24, { "NVIDIA GeForce RTX 3090 Ti", 24ull << 30 } }));
     CHECK(!server_tsplit_auto1_gpus_matched({ g24, { "NVIDIA GeForce RTX 3090", 12ull << 30 } }));
 
@@ -323,20 +328,49 @@ static void test_tsplit_auto1_eligibility() {
     const std::string dense0   = write_meta_gguf("dense0",   "qwen35",      0, false);
     const std::string moe      = write_meta_gguf("moe",      "qwen35",      8, false);
     const std::string moe4     = write_meta_gguf("moe4",     "qwen4exp",  256, false);
+    const std::string q4dense  = write_meta_gguf("q4dense",  "qwen4exp",   -1, false); // coming Qwen4 27B dense: same arch, no experts
+    const std::string q4dense0 = write_meta_gguf("q4dense0", "qwen4exp",    0, false);
     const std::string hadamard = write_meta_gguf("hadamard", "qwen35",     -1, true);
     const std::string unsup    = write_meta_gguf("unsup",    "mpt",        -1, false);
+    const std::string llama    = write_meta_gguf("llama",    "llama",      -1, false);   // supports -sm tensor, not measured
+    const std::string small    = write_meta_gguf("small",    "qwen35",     -1, false, 4096); // 9B class: AllReduce share too high
+    const std::string noembd   = write_meta_gguf("noembd",   "qwen35",     -1, false, 0);
     const std::string unknown  = write_meta_gguf("unknown",  "nosucharch", -1, false);
     CHECK( server_tsplit_auto1_model_ok(dense,  arch) && arch == "qwen35");
     CHECK( server_tsplit_auto1_model_ok(dense0, arch));
     CHECK(!server_tsplit_auto1_model_ok(moe,      arch));
     CHECK(!server_tsplit_auto1_model_ok(moe4,     arch));
+    CHECK( server_tsplit_auto1_model_ok(q4dense,  arch) && arch == "qwen4exp");
+    CHECK( server_tsplit_auto1_model_ok(q4dense0, arch));
     CHECK(!server_tsplit_auto1_model_ok(hadamard, arch));
     CHECK(!server_tsplit_auto1_model_ok(unsup,    arch));
+    CHECK(!server_tsplit_auto1_model_ok(llama,    arch));
+    CHECK(!server_tsplit_auto1_model_ok(small,    arch));
+    CHECK(!server_tsplit_auto1_model_ok(noembd,   arch));
     CHECK(!server_tsplit_auto1_model_ok(unknown,  arch));
     CHECK(!server_tsplit_auto1_model_ok((std::filesystem::temp_directory_path() / "test-tsplit-auto1-missing.gguf").string(), arch));
-    for (const auto & f : { dense, dense0, moe, moe4, hadamard, unsup, unknown }) {
+    for (const auto & f : { dense, dense0, moe, moe4, q4dense, q4dense0, hadamard, unsup, llama, small, noembd, unknown }) {
         std::filesystem::remove(f);
     }
+}
+
+// LLAMA_TSPLIT_AUTO1: default ON (Jake 12-09); 0 / off / false / no in any case is the kill switch
+static void auto1_setenv(const char * v) {
+#ifdef _WIN32
+    _putenv_s("LLAMA_TSPLIT_AUTO1", v ? v : "");
+#else
+    if (v) { setenv("LLAMA_TSPLIT_AUTO1", v, 1); } else { unsetenv("LLAMA_TSPLIT_AUTO1"); }
+#endif
+}
+
+static void test_tsplit_auto1_env() {
+    auto1_setenv(nullptr); CHECK( server_tsplit_auto1_env_enabled());
+    auto1_setenv("1");     CHECK( server_tsplit_auto1_env_enabled());
+    auto1_setenv("on");    CHECK( server_tsplit_auto1_env_enabled());
+    for (const char * off : { "0", "off", "OFF", "false", "False", "no", "NO" }) {
+        auto1_setenv(off); CHECK(!server_tsplit_auto1_env_enabled());
+    }
+    auto1_setenv(nullptr);
 }
 
 int main() {
@@ -349,6 +383,7 @@ int main() {
     test_capacity_and_slot_ctx_routing();
     test_plan_flags();
     test_tsplit_auto1_eligibility();
+    test_tsplit_auto1_env();
 
     std::printf("test-server-replica: ALL TESTS PASSED\n");
     return 0;

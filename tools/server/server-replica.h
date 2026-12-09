@@ -17,6 +17,7 @@ struct server_tsplit_auto1_gpu {
     std::string desc;
     size_t      total = 0;
 };
+bool server_tsplit_auto1_env_enabled(); // default ON; LLAMA_TSPLIT_AUTO1=0/off/false disables
 bool server_tsplit_auto1_params_ok(const common_params & p);
 bool server_tsplit_auto1_gpus_matched(const std::vector<server_tsplit_auto1_gpu> & gpus);
 bool server_tsplit_auto1_model_ok(const std::string & path, std::string & arch_out); // dense, not Hadamard-folded, arch supports -sm tensor
