@@ -434,8 +434,8 @@ static constexpr size_t GGML_CUDA_AR_MAX_BYTES = 1024 * 1024; // 1 MB
 static constexpr size_t GGML_CUDA_AR_POOL_MAX_BYTES_PER_DEV = 32 * 1024 * 1024;
 
 // Number of slots in the event / arrival ring: 2 in stock mode, 3 when
-// Default pool: 8 staging slots with non-blocking cudaStreamWaitEvent slot reuse (GGML_CUDA_TS_AR_POOL=0
-// restores the legacy 2-slot host-sync ring). Lockstep uses its 3-slot device counter ring unless raised.
+// GGML_CUDA_TS_AR_POOL=<n> (default 0 = legacy 2-slot host-sync ring): n staging slots with non-blocking
+// cudaStreamWaitEvent slot reuse. Lockstep uses its 3-slot device counter ring unless raised.
 static constexpr int GGML_CUDA_AR_POOL_SIZE_STOCK = 2;
 static constexpr int GGML_CUDA_AR_POOL_SIZE_MAX   =
     static_cast<int>(GGML_CUDA_AR_POOL_MAX_BYTES_PER_DEV / GGML_CUDA_AR_MAX_BYTES);
@@ -523,7 +523,7 @@ struct ggml_cuda_ar_pipeline {
     bool     use_q8;         // GGML_CUDA_AR_Q8=1: compress reductions via block-32 Q8_0 SoA wire
     size_t   q8_threshold;   // minimum input tensor size (bytes) to use Q8_0 wire
     bool     q8_logged;
-    int      p2p_mode;       // GGML_CUDA_P2P: 0=off, 1=auto (default), 2=require
+    int      p2p_mode;       // GGML_CUDA_AR_P2P: 0=off (default), 1=auto, 2=require
     uint64_t call_count;
     uint64_t timeout_ns;   // GGML_CUDA_AR_TIMEOUT_MS * 1e6; 0 = unbounded peer wait (default)
     bool     tagged;       // GGML_CUDA_AR_TAGGED=1: BF16-wire chunked ARs use tagged words (no arrival int / fence)
@@ -716,7 +716,8 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     p->n_devices        = n_devices;
     p->lockstep         = ggml_cuda_ar_env_u64("GGML_CUDA_AR_LOCKSTEP", 0) != 0;
     const int     min_pool = p->lockstep ? GGML_CUDA_AR_LOCKSTEP_POOL_SIZE : GGML_CUDA_AR_POOL_SIZE_STOCK;
-    const int64_t req_pool = ggml_cuda_ar_env_i64("GGML_CUDA_TS_AR_POOL", 8);
+    // MCARD083 flag-off: the 8-slot event-wait pool is opt-in (GGML_CUDA_TS_AR_POOL=8) until its speed gate passes
+    const int64_t req_pool = ggml_cuda_ar_env_i64("GGML_CUDA_TS_AR_POOL", 0);
     p->async_slot_wait     = req_pool > 0;
     p->pool_size           = p->async_slot_wait
         ? static_cast<int>(std::min<int64_t>(GGML_CUDA_AR_POOL_SIZE_MAX, std::max<int64_t>(min_pool, req_pool)))
@@ -744,7 +745,8 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         const char * ink = getenv("LLAMA_INK_TSPLIT");
         const bool ink_tsplit = (ink && atoi(ink) != 0);
         p->bf16_threshold = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", ink_tsplit ? 0 : 1);
-        p->use_q8         = ggml_cuda_ar_env_u64("GGML_CUDA_AR_Q8", ink_tsplit ? 0 : 1) != 0;
+        // MCARD083 flag-off: the Q8_0 wire rounds every partial sum (not lossless); opt-in GGML_CUDA_AR_Q8=1 until its KLD + speed gate
+        p->use_q8         = ggml_cuda_ar_env_u64("GGML_CUDA_AR_Q8", 0) != 0;
     }
     {
         const char * qt = getenv("GGML_CUDA_AR_Q8_THRESHOLD");
@@ -759,15 +761,16 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             }
             p->p2p_mode = 0;
         } else if (ar_p2p && ar_p2p[0] != '\0') {
-            p->p2p_mode = static_cast<int>(ggml_cuda_ar_env_i64("GGML_CUDA_AR_P2P", 1));
+            p->p2p_mode = static_cast<int>(ggml_cuda_ar_env_i64("GGML_CUDA_AR_P2P", 0));
         } else {
-            p->p2p_mode = 1;
+            // MCARD083 flag-off: P2P AllReduce is opt-in (GGML_CUDA_AR_P2P=1 auto-verify, 2 require) until gated
+            p->p2p_mode = 0;
         }
     }
     if (p->p2p_mode < 0 || p->p2p_mode > 2) {
-        GGML_LOG_WARN("%s: invalid GGML_CUDA_AR_P2P=%d (expected 0, 1, or 2); treating as 1 (auto)\n",
+        GGML_LOG_WARN("%s: invalid GGML_CUDA_AR_P2P=%d (expected 0, 1, or 2); treating as 0 (off)\n",
                       __func__, p->p2p_mode);
-        p->p2p_mode = 1;
+        p->p2p_mode = 0;
     }
     // Default off: D2H and H2D of one device share streams[i], so a device
     // uploads nothing until all of its downloads are queued behind it.  With

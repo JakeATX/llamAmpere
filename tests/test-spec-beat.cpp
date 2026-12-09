@@ -1014,7 +1014,15 @@ static void test_qwen4_dflash2_default() {
         assert(p.speculative.copy_first == 0);
     }
 
-    // 4b. Multi-GPU 24-GiB setup auto-enables DFlash 2 onto secondary card; smaller GPUs or -np > 1 skip cleanly
+    // 4b. Multi-GPU split keeps built-in MTP by default (MCARD083 flag-off); LLAMA_QWEN4_DFLASH2_MULTIGPU=1 auto-enables
+    //     DFlash 2 onto a secondary card; smaller GPUs or -np > 1 skip cleanly either way
+    {
+        common_params p;
+        parse({}, p);
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 2));
+        assert(!p.speculative.auto_qwen4_dflash2);
+    }
+    setenv("LLAMA_QWEN4_DFLASH2_MULTIGPU", "1", 1);
     {
         common_params p;
         parse({}, p);
@@ -1027,6 +1035,7 @@ static void test_qwen4_dflash2_default() {
         assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 2));
         assert(!p.speculative.auto_qwen4_dflash2);
     }
+    unsetenv("LLAMA_QWEN4_DFLASH2_MULTIGPU");
 
     // 5. Small cards (8/10/12 GB) + CPU-only (0 MiB) + CPU offload (-ngl 0 / --cpu-moe) -> skip DFlash2
     for (size_t mib : {size_t(0), size_t(8192), size_t(10240), size_t(12288)}) {

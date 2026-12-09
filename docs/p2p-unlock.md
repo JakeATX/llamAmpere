@@ -1,6 +1,6 @@
 # Linux PCIe P2P Unlock Guide for 2× RTX 3090 (and Ampere GeForce)
 
-`llamAmpere` automatically detects and enables single-process GPU-to-GPU Peer-to-Peer AllReduce (**`TSPLIT-P2P-1STAGE`**) whenever your driver and motherboard allow verified peer memory access across two GPUs:
+`llamAmpere` can detect and enable single-process GPU-to-GPU Peer-to-Peer AllReduce (**`TSPLIT-P2P-1STAGE`**) when you opt in with `GGML_CUDA_AR_P2P=1` and your driver and motherboard allow verified peer memory access across two GPUs:
 
 - **With P2P enabled** (NVLink or Linux P2P-unlocked PCIe): `llamAmpere` runs an active bidirectional BAR1 peer-write canary check at startup, then uses direct posted peer-push kernels (`0` PCIe reads during synchronization, `0` host `cudaEventSynchronize` waits) and direct `cudaMemcpyPeerAsync` for large tensors.
 - **Without P2P** (Windows GeForce drivers or stock Linux drivers): `llamAmpere` automatically falls back to host-staged PCIe AllReduce (`P2P_AR=OFF`).
@@ -174,12 +174,12 @@ ggml_cuda_ar_pipeline_init: P2P_AR=ON (devices 0<->1 verified (...); GGML_CUDA_A
 
 | Variable | Values | Behavior |
 |---|---|---|
-| `GGML_CUDA_AR_P2P` | `1` / unset (**default**) | Auto-detect peer access + run active BAR1 canary; use 1-stage P2P + `cudaMemcpyPeerAsync` if verified, else safe host-staged fallback |
+| `GGML_CUDA_AR_P2P` | `1` (opt-in; unset/`0` = off, **default**) | Auto-detect peer access + run active BAR1 canary; use 1-stage P2P + `cudaMemcpyPeerAsync` if verified, else safe host-staged fallback |
 | `GGML_CUDA_AR_P2P` | `0` | Force host-staged fallback (`GGML_CUDA_P2P=0` also disables) |
 | `GGML_CUDA_AR_P2P` | `2` | Require P2P and abort startup with exact diagnostics if canary/peer check fails (selects internal AR pipeline even on Linux NCCL builds) |
 | `GGML_CUDA_ALLREDUCE` | unset / `internal` | On builds with NCCL enabled (`-DGGML_CUDA_NCCL=ON`), set `GGML_CUDA_ALLREDUCE=internal` to force `TSPLIT-P2P-1STAGE` & `TSPLIT-WIRE-Q8` when `GGML_CUDA_AR_P2P` is `1` |
-| `GGML_CUDA_AR_Q8` | `1` / unset (**default**) / `0` | Compress large Copy-Engine AllReduce tensors (`>= GGML_CUDA_AR_Q8_THRESHOLD`, default `1048576` B wire) via 32-element `Q8_0` SoA wire (`1.88×` fewer bytes than BF16); `0` disables |
-| `GGML_CUDA_TS_AR_POOL` | `8` / unset (**default**) / `0` | Non-blocking event-ring slot count (`cudaStreamWaitEvent`, zero host wait); `0` restores legacy 2-slot host-sync ring |
+| `GGML_CUDA_AR_Q8` | `1` (opt-in) / unset or `0` (**default**, exact wire) | Compress large Copy-Engine AllReduce tensors (`>= GGML_CUDA_AR_Q8_THRESHOLD`, default `1048576` B wire) via 32-element `Q8_0` SoA wire (`1.88×` fewer bytes than BF16); `0` disables |
+| `GGML_CUDA_TS_AR_POOL` | `8` (opt-in) / unset or `0` (**default**) | Non-blocking event-ring slot count (`cudaStreamWaitEvent`, zero host wait); `0` restores legacy 2-slot host-sync ring |
 
 ---
 

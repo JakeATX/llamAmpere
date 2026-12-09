@@ -435,6 +435,11 @@ static bool spec_env_is_off(const char * name) {
     return v == "0" || v == "off" || v == "false" || v == "no";
 }
 
+static bool spec_env_is_on(const char * name) {
+    const char * e = std::getenv(name);
+    return e != nullptr && e[0] != '\0' && !spec_env_is_off(name);
+}
+
 static bool spec_is_embedding_mode(const common_params & params) {
     return params.embedding ||
            (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE);
@@ -631,6 +636,13 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
         return false;
     }
     const size_t gpu_count = n_target_gpus > 0 ? n_target_gpus : common_arch_target_gpu_count(params);
+    // MCARD083 flag-off: a target split over >1 GPU keeps built-in MTP unless LLAMA_QWEN4_DFLASH2_MULTIGPU=1
+    // (DFlash 2 on a secondary card under -sm tensor/layer is not gated yet)
+    if (gpu_count > 1 && !spec_env_is_on("LLAMA_QWEN4_DFLASH2_MULTIGPU")) {
+        LOG_INF("speculative: Qwen4 DFlash 2 auto-default skipped (multi-GPU split across %zu devices; "
+                "LLAMA_QWEN4_DFLASH2_MULTIGPU=1 opts in); using built-in MTP\n", gpu_count);
+        return false;
+    }
     if (min_gpu_mib < 23552) {
         LOG_INF("speculative: Qwen4 DFlash 2 auto-default skipped (smallest GPU %zu MiB < 23552 MiB across %zu GPU(s)); using built-in MTP\n",
                 min_gpu_mib, gpu_count);

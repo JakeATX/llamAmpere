@@ -2540,6 +2540,10 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         LLAMA_LOG_WARN("%s: MoE cache auto-size: only %.0f MiB would be left (free %.0f - reserve %.0f), cache stays off\n",
                                        __func__, want_mib, free_mib, reserve);
                     }
+                } else if (!(getenv("LLAMA_MOE_CACHE_AUTO_MULTI") && atoi(getenv("LLAMA_MOE_CACHE_AUTO_MULTI")) != 0)) {
+                    // MCARD083 flag-off: the multi-GPU auto-size below is opt-in (LLAMA_MOE_CACHE_AUTO_MULTI=1) until gated
+                    LLAMA_LOG_WARN("%s: MoE cache auto-size needs exactly one GPU (found %d); pass --moe-cache-mib N "
+                                   "(LLAMA_MOE_CACHE_AUTO_MULTI=1 sizes it across GPUs)\n", __func__, n_gpu);
                 } else {
                     // Multi-GPU (-sm layer): match llama_moe_cache's per-device split ratio so no GPU exceeds free - reserve
                     const size_t nd_m = model.devices.size();
