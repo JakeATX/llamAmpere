@@ -2847,6 +2847,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 GGML_ABORT("%s: failed to allocate %.1f MiB of host memory for the graph split context\n", __func__,
                         needed / (1024.0 * 1024.0));
             }
+            GGML_LOG_DEBUG("%s: [SCHEDMEM] sched %p split context grown to %.1f MiB (%d nodes, %d leafs)\n", __func__,
+                    (void *) sched, needed / (1024.0 * 1024.0), graph->n_nodes, graph->n_leafs);
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true)) {
                 GGML_LOG_INFO("%s: spare plan split context %.1f MiB for %d nodes + %d leafs (full size %.1f MiB)\n", __func__,
@@ -4118,6 +4120,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
     sched->context_buffer = (char *) malloc(sched->context_buffer_size);
     sched->context_buffer_size_max = sched->context_buffer_size;
+    GGML_LOG_DEBUG("%s: [SCHEDMEM] sched %p: graph size %zu, split context %.1f MiB, node id arrays %.1f MiB\n", __func__,
+            (void *) sched, graph_size, sched->context_buffer_size / (1024.0 * 1024.0), 4.0 * nodes_size * sizeof(int) / (1024.0 * 1024.0));
 
     const int initial_splits_capacity = 16;
     sched->splits = (ggml_backend_sched_split *) calloc(initial_splits_capacity, sizeof(sched->splits[0]));
@@ -4750,6 +4754,9 @@ static struct ggml_backend_sched_plan * ggml_backend_sched_plan_new(ggml_backend
         return NULL;
     }
     {
+        static std::atomic<int> n_plans{0};
+        GGML_LOG_DEBUG("%s: [SCHEDMEM] spare plan #%d for sched %p: %.1f MiB up front (graph size %zu)\n", __func__,
+                ++n_plans, (void *) sched, plan_bytes / (1024.0 * 1024.0), graph_size);
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
             GGML_LOG_INFO("%s: spare graph plan uses %.1f MiB of host memory up front (graph size %zu; its split context is sized to its graph)\n", __func__,
