@@ -15,7 +15,7 @@ bool ggml_cuda_p35_hc_up_q8(cudaStream_t stream, int T, const float * x, const f
 // Same arithmetic as q4p_down_partial_q8<1, FOLD, ALIGNED4=true, EXACT=true> (bit-identical) with:
 //   - activation staging by 4 warps instead of 1 (warp 0 still sums the ssq terms in the base order)
 //   - the last-CTA finish reads its 16 partials with 128 threads instead of 32 (base cc then s order kept)
-// GGML_CUDA_P35_HC_DOWN=1 turns it on; =2 also issues all weight loads before the tail-word smem stores (same bits).
+// GGML_CUDA_P35_HC_DOWN=1 turns it on; =2 also issues all weight loads before the tail-word smem stores (same bits); =3 uses 2 rows per warp (same bits).
 struct p35_post_fold {
     const float * blk;
     const float * post;
@@ -26,6 +26,8 @@ struct p35_post_fold {
     int64_t       sp1;
 };
 bool ggml_cuda_p35_hc_down_enabled();
+// row blocks (grid.x) the launch uses for n_rows: the caller sizes ssq as n_rb * n_chunks
+int ggml_cuda_p35_hc_down_n_rb(int n_rows);
 // fold == false: x is read directly. cnt_off: counter slot offset (slot * 64), >= 0 required. Returns false if not covered.
 bool ggml_cuda_p35_hc_down_q8(cudaStream_t stream, bool fold, const float * x, const float * wn,
         const char * wd, int64_t sd, const char * wi, int64_t si, int R, int n_rows, int hc_dim,

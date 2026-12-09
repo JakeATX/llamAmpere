@@ -1080,7 +1080,9 @@ static void q4p_down_q8_launch(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
     cudaStream_t stream = ctx.stream();
     ggml_cuda_pool_alloc<float> P(ctx.pool(), (size_t) n_chunks * n_rows * T);
-    ggml_cuda_pool_alloc<float> ssq(ctx.pool(), (size_t) (cnt_off >= 0 ? n_rb : 1) * n_chunks * T);
+    // [P35-HCDOWN] its mode 3 uses more row blocks than this kernel: size ssq for the larger of the two
+    const int ssq_rb = (T == 1 && ggml_cuda_p35_hc_down_enabled()) ? std::max(n_rb, ggml_cuda_p35_hc_down_n_rb(n_rows)) : n_rb;
+    ggml_cuda_pool_alloc<float> ssq(ctx.pool(), (size_t) (cnt_off >= 0 ? ssq_rb : 1) * n_chunks * T);
     const dim3 grid(n_rb, n_chunks, 1);
 
     // [P35-HCDOWN] decode T == 1, exact, fused finish: 4-warp staging + 128-thread finish variant (bit-identical)
