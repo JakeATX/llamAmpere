@@ -7911,7 +7911,17 @@ private:
         }();
         // #143/#168: without LLAMA_CKPT_MSG_STEP the periodic step is at least 16384 tokens, because every checkpoint
         // inside one prompt read ends the prompt batch there and copies the whole state to host memory
-        return env_v > 0 ? env_v : std::clamp<int64_t>(std::max<int64_t>(params_base.checkpoint_min_step, 16384), 1, 1LL << 24);
+        if (env_v > 0) {
+            return env_v;
+        }
+        if (params_base.checkpoint_min_step < 16384) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                SRV_INF("[CKMSG] periodic checkpoint step %d -> 16384 tokens with message-start checkpoints (LLAMA_CKPT_MSG_STEP=N sets it)\n",
+                        params_base.checkpoint_min_step);
+            }
+        }
+        return std::clamp<int64_t>(std::max<int64_t>(params_base.checkpoint_min_step, 16384), 1, 1LL << 24);
     }
 
     // [CKMSG] LLAMA_CKPT_MSG_TAIL (default 3): plain message-start checkpoints ("msg") in one prompt read go only at the
@@ -7932,7 +7942,7 @@ private:
         static const size_t v = [] {
             const char * e = getenv("LLAMA_CKPT_MSG_MAX_MIB");
             const long long n = e && *e ? atoll(e) : 4096;
-            return (size_t) std::max<long long>(n, 0LL) * 1024 * 1024;
+            return (size_t) std::clamp<long long>(n, 0LL, 1LL << 30) * 1024 * 1024;
         }();
         return v;
     }
@@ -11172,6 +11182,10 @@ private:
                         }
                         std::sort(ckpt_msg_starts.begin(), ckpt_msg_starts.end());
                         ckpt_msg_starts.erase(std::unique(ckpt_msg_starts.begin(), ckpt_msg_starts.end()), ckpt_msg_starts.end());
+                        // the tail counts only starts that are not already the system-end pin, last user or last assistant start
+                        ckpt_msg_starts.erase(std::remove_if(ckpt_msg_starts.begin(), ckpt_msg_starts.end(), [&](int64_t q) {
+                            return q == ckpt_msg_sys_pin || q == ckpt_msg_last_user || q == ckpt_msg_last_asst;
+                        }), ckpt_msg_starts.end());
                         if (ckpt_msg_starts.size() > ckpt_msg_tail()) {
                             ckpt_msg_starts.erase(ckpt_msg_starts.begin(), ckpt_msg_starts.end() - (std::ptrdiff_t) ckpt_msg_tail());
                         }
