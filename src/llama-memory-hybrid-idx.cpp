@@ -616,17 +616,31 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
 }
 
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    static const bool diag = [] { const char * e = getenv("LLAMA_GH171_DIAG"); return e && atoi(e) != 0; }();
     if (has_idx_ring() && !idx_ring_can_rm(seq_id, p0, p1)) {
+        if (diag) {
+            LLAMA_LOG_WARN("%s: [GH171DIAG] idx ring refused seq %d [%d, %d) (attn pos %d..%d, recr pos %d..%d)\n", __func__, seq_id, p0, p1,
+                    get_mem_attn()->seq_pos_min(seq_id), get_mem_attn()->seq_pos_max(seq_id),
+                    get_mem_recr()->seq_pos_min(seq_id), get_mem_recr()->seq_pos_max(seq_id));
+        }
         return false;
     }
 
     // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
     if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
+        if (diag) {
+            LLAMA_LOG_WARN("%s: [GH171DIAG] recurrent refused seq %d [%d, %d) (recr pos %d..%d)\n", __func__, seq_id, p0, p1,
+                    get_mem_recr()->seq_pos_min(seq_id), get_mem_recr()->seq_pos_max(seq_id));
+        }
         return false;
     }
 
     // the attention cache can refuse too (SJ-KVaRN: a range inside the sealed records), so the indexer follows it
     if (!get_mem_attn()->seq_rm(seq_id, p0, p1)) {
+        if (diag) {
+            LLAMA_LOG_WARN("%s: [GH171DIAG] attention refused seq %d [%d, %d) (attn pos %d..%d)\n", __func__, seq_id, p0, p1,
+                    get_mem_attn()->seq_pos_min(seq_id), get_mem_attn()->seq_pos_max(seq_id));
+        }
         return false;
     }
 
