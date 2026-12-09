@@ -1510,6 +1510,14 @@ extern "C" {
     // worst-case graph; no weights or KV cache are touched.
     LLAMA_API void llama_sched_release(struct llama_context * ctx);
 
+    // fork (VISROT): a caller-owned GPU memory user the prompt ubatch ladder may evict, e.g. a resident vision
+    // projector (llama-server --mmproj-rotate). cb(user_data, false) returns the bytes it holds on the GPU now
+    // (0 = nothing to give back); cb(user_data, true) frees them and returns the bytes freed. The ladder calls it
+    // (on the thread that runs llama_decode) only when a prompt ubatch rung fits neither in free memory nor in the
+    // KV loan, before it steps down. cb = NULL unregisters. Default: none.
+    typedef size_t (*llama_vram_reclaim_cb)(void * user_data, bool evict);
+    LLAMA_API void llama_set_vram_reclaim(struct llama_context * ctx, llama_vram_reclaim_cb cb, void * user_data);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

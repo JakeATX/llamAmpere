@@ -3122,6 +3122,103 @@ public:
 
         return swap;
     }
+
+    // fork (VISROT, --mmproj-rotate, default off; LLAMA_MMPROJ_ROTATE=0 kill switch). The projector is counted in the
+    // memory fit and loaded on the GPU at start, as with plain offload, but it does not hold that memory for good:
+    //  - mctx (every slot's persistent context) is a host copy, used for tokenizing and as the encode fallback;
+    //  - mctx_gpu is the GPU copy. It stays on the card while nothing else wants the memory;
+    //  - the target context's prompt ubatch ladder evicts it (llama_set_vram_reclaim) when a prompt chunk fits
+    //    neither in free memory nor in the KV loan, before it steps down; the ladder then measures again;
+    //  - the next image encode loads it back (the LLM's idle compute buffers are released first, as with
+    //    --mmproj-vram-swap, so the reload never competes with a large prompt reserve) and it stays resident again.
+    // The batch is re-pointed at the host copy after each encode, so freeing mctx_gpu never leaves a dangling user.
+    mtmd_context *      mctx_gpu              = nullptr;
+    bool                mmproj_rotate_on      = false;
+    mtmd_context_params mmproj_rotate_params  = mtmd_context_params_default();
+    size_t              mmproj_rotate_bytes   = 0; // device bytes of the GPU copy (estimate from the fit probe)
+    int                 mmproj_rotate_reloads = 0;
+    int                 mmproj_rotate_evicts  = 0;
+
+    static size_t mmproj_gpu_free_mib() {
+        size_t sum = 0;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                size_t free = 0, total = 0;
+                ggml_backend_dev_memory(dev, &free, &total);
+                sum += free;
+            }
+        }
+        return sum >> 20;
+    }
+
+    // llama_vram_reclaim_cb: called by the target context's ub ladder on the decode thread
+    static size_t mmproj_rotate_reclaim(void * user_data, bool evict) {
+        auto * self = static_cast<server_context_impl *>(user_data);
+        if (self->mctx_gpu == nullptr) {
+            return 0;
+        }
+        if (!evict) {
+            return std::max<size_t>(self->mmproj_rotate_bytes, 1);
+        }
+        const int64_t t_start  = ggml_time_us();
+        const size_t  free_pre = mmproj_gpu_free_mib();
+        mtmd_free(self->mctx_gpu);
+        self->mctx_gpu = nullptr;
+        self->mmproj_rotate_evicts++;
+        const size_t free_post = mmproj_gpu_free_mib();
+        SRV_INF("[VISROT] image projector evicted for the prompt ubatch ladder in %.0f ms: GPU free %zu -> %zu MiB "
+                "(evictions %d, reloads %d)\n", (ggml_time_us() - t_start) / 1000.0, free_pre, free_post,
+                self->mmproj_rotate_evicts, self->mmproj_rotate_reloads);
+        return free_post > free_pre ? (free_post - free_pre) << 20 : 0;
+    }
+
+    mtmd_vram_swap mmproj_rotate_hooks() {
+        mtmd_vram_swap swap;
+
+        swap.acquire = [this]() -> mtmd_context * {
+            if (mctx_gpu != nullptr) {
+                SRV_DBG("%s", "[VISROT] image projector resident, encoding on the GPU\n");
+                return mctx_gpu;
+            }
+            const int64_t t_start = ggml_time_us();
+            // the ladder may hold a large prompt reserve where the projector lived: hand the idle compute back first
+            selfcommit_sync_release();
+            llama_sched_release(ctx_tgt);
+            if (ctx_dft) {
+                llama_sched_release(ctx_dft);
+            }
+            const size_t free_pre = mmproj_gpu_free_mib();
+            mctx_gpu = mtmd_init_from_file(params_base.mmproj.path.c_str(), model_tgt, mmproj_rotate_params);
+            if (mctx_gpu == nullptr) {
+                SRV_WRN("%s", "[VISROT] could not put the image projector back on the GPU, encoding on the host\n");
+                return nullptr;
+            }
+            mmproj_rotate_reloads++;
+            SRV_INF("[VISROT] image projector resident again after %.0f ms (GPU free %zu -> %zu MiB; reloads %d, evictions %d)\n",
+                    (ggml_time_us() - t_start) / 1000.0, free_pre, mmproj_gpu_free_mib(), mmproj_rotate_reloads,
+                    mmproj_rotate_evicts);
+            return mctx_gpu;
+        };
+
+        // stays resident: the ub ladder evicts it when a prompt chunk needs the memory
+        swap.release = [](mtmd_context *) {};
+
+        return swap;
+    }
+
+    // the swap hooks the encode borrows through, or nullptr for the plain path
+    bool mmproj_swap_hooks(mtmd_vram_swap & swap) {
+        if (mmproj_rotate_on) {
+            swap = mmproj_rotate_hooks();
+            return true;
+        }
+        if (params_base.mmproj_vram_swap) {
+            swap = mmproj_vram_swap_hooks();
+            return true;
+        }
+        return false;
+    }
     common_grammar_draft_vocab_ptr grammar_draft_vocab; // --spec-grammar-forced lookups, dropped when a model loads
 
     // prompt of the "asr" chat template, for live ASR
@@ -3625,6 +3722,16 @@ private:
 
         ctx_dft   = nullptr;
         model_dft = nullptr;
+
+        // fork (VISROT): the GPU copy reads the text model; free it (and unhook the ladder) before the model goes
+        if (ctx_tgt && mmproj_rotate_on) {
+            llama_set_vram_reclaim(ctx_tgt, nullptr, nullptr);
+        }
+        if (mctx_gpu) {
+            mtmd_free(mctx_gpu);
+            mctx_gpu = nullptr;
+        }
+        mmproj_rotate_on = false;
 
         llama_init.reset();
 
@@ -4245,8 +4352,62 @@ private:
                 }
             }
 
-            // the fit counted pinned weights as host memory: a pin failure now must not fall back to device memory
-            mctx = mtmd_init_from_file_impl(mmproj_path.c_str(), model_tgt, mparams, params_base.fit_params);
+            // fork (VISROT): --mmproj-rotate; LLAMA_MMPROJ_ROTATE=0 forces it off (kill switch), =1 forces it on
+            mmproj_rotate_on = false;
+            {
+                bool want = params_base.mmproj_rotate;
+                const char * rot_env = getenv("LLAMA_MMPROJ_ROTATE");
+                if (rot_env && rot_env[0] == '0') {
+                    if (want) {
+                        SRV_INF("%s", "[VISROT] LLAMA_MMPROJ_ROTATE=0: --mmproj-rotate is off\n");
+                    }
+                    want = false;
+                } else if (rot_env && rot_env[0] == '1') {
+                    want = true;
+                }
+                if (want && (!params_base.mmproj_use_gpu || params_base.mmproj_host_weights || params_base.n_gpu_layers == 0)) {
+                    SRV_WRN("%s", "[VISROT] --mmproj-rotate needs the projector and the model on the GPU "
+                            "(not with --no-mmproj-offload / --mmproj-host-weights / -ngl 0), it will be disabled\n");
+                    want = false;
+                }
+                mmproj_rotate_on = want;
+            }
+
+            if (mmproj_rotate_on) {
+                // the GPU copy: same parameters as a plain offloaded projector (warmup resolves flash attention the
+                // same way), without the load progress callback; reloads reuse them
+                mmproj_rotate_params = mparams;
+                mmproj_rotate_params.progress_callback           = nullptr;
+                mmproj_rotate_params.progress_callback_user_data = nullptr;
+                mmproj_rotate_bytes = 0;
+                for (const auto & [dev, size] : mmproj_usage.backend_mem_usage) {
+                    if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        mmproj_rotate_bytes += size;
+                    }
+                }
+                // the persistent context: a host copy (tokenizing, and the encode fallback if a reload fails)
+                mtmd_context_params mp_host = mparams;
+                mp_host.use_gpu = false;
+                mp_host.warmup  = false; // a host graph reserve is not needed for tokenizing; a fallback encode reserves itself
+                mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mp_host);
+                if (mctx == nullptr) {
+                    SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
+                    return false;
+                }
+                const size_t free_pre = mmproj_gpu_free_mib();
+                mctx_gpu = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mmproj_rotate_params);
+                if (mctx_gpu == nullptr) {
+                    SRV_WRN("%s", "[VISROT] could not place the image projector on the GPU at start; it loads on the first image\n");
+                }
+                llama_set_vram_reclaim(ctx_tgt, &server_context_impl::mmproj_rotate_reclaim, this);
+                SRV_INF("[VISROT] --mmproj-rotate on: image projector %s (estimate %zu MiB, GPU free %zu -> %zu MiB), host copy kept; "
+                        "the prompt ubatch ladder evicts it when a larger prompt chunk needs the memory, the next image reloads it "
+                        "(LLAMA_MMPROJ_ROTATE=0 turns it off)\n", mctx_gpu ? "resident" : "evicted", mmproj_rotate_bytes >> 20,
+                        free_pre, mmproj_gpu_free_mib());
+            } else {
+                // the fit counted pinned weights as host memory: a pin failure now must not fall back to device memory
+                mctx = mtmd_init_from_file_impl(mmproj_path.c_str(), model_tgt, mparams, params_base.fit_params);
+            }
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
                 return false;
@@ -4254,7 +4415,7 @@ private:
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
             // [GH172] the projector's weights on the card come out of the free memory the dynamic ub ladder grows the
             // prompt chunk into; name the switches that give it back (log only, no behaviour change)
-            if (params_base.mmproj_use_gpu && !params_base.mmproj_host_weights) {
+            if (params_base.mmproj_use_gpu && !params_base.mmproj_host_weights && !mmproj_rotate_on) {
                 // same rule as llama_context (UBDEFAULT): ladder on unless LLAMA_DEEPCTX_LADDER=0; LLAMA_UBDEFAULT=0 makes it opt-in
                 const char * ladder = getenv("LLAMA_DEEPCTX_LADDER");
                 const char * ubdef  = getenv("LLAMA_UBDEFAULT");
@@ -4263,6 +4424,7 @@ private:
                         : (ladder && strcmp(ladder, "1") == 0);
                 if (ladder_on && params_base.n_gpu_layers != 0) {
                     SRV_INF("%s\n", "the image projector stays on the card: if the log shows 'ub_fit_rows: -ub N not honored', "
+                            "--mmproj-rotate (projector leaves the card when a prompt chunk needs it), "
                             "--no-mmproj-offload --mmproj-vram-swap (projector off the card between images) or "
                             "--mmproj-host-weights frees that memory for full-size prompt chunks");
                 }
@@ -10763,9 +10925,10 @@ private:
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
                         queue_tasks.yield_to_queue([&]() {
-                            const mtmd_vram_swap swap = mmproj_vram_swap_hooks();
+                            mtmd_vram_swap swap;
+                            const bool use_swap = mmproj_swap_hooks(swap);
                             res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out,
-                                    params_base.mmproj_vram_swap ? &swap : nullptr);
+                                    use_swap ? &swap : nullptr);
                         });
 
                         if (res != 0) {
@@ -11434,9 +11597,10 @@ private:
                 // encode on the worker thread, so we can still handle metrics tasks
                 int32_t res = 0;
                 queue_tasks.yield_to_queue([&]() {
-                    const mtmd_vram_swap swap = mmproj_vram_swap_hooks();
+                    mtmd_vram_swap swap;
+                    const bool use_swap = mmproj_swap_hooks(swap);
                     res = encode_mtmd_chunk_swapped(slot, slot.mbatch, cur_token_idx,
-                            params_base.mmproj_vram_swap ? &swap : nullptr);
+                            use_swap ? &swap : nullptr);
                 });
                 embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
             }
