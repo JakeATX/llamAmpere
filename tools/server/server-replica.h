@@ -12,6 +12,15 @@
 #include <unordered_map>
 #include <vector>
 
+// MCARD083 TSPAUTO1 (LLAMA_TSPLIT_AUTO1): eligibility pieces of the 1-slot auto -sm tensor choice, exposed for unit tests
+struct server_tsplit_auto1_gpu {
+    std::string desc;
+    size_t      total = 0;
+};
+bool server_tsplit_auto1_params_ok(const common_params & p);
+bool server_tsplit_auto1_gpus_matched(const std::vector<server_tsplit_auto1_gpu> & gpus);
+bool server_tsplit_auto1_model_ok(const std::string & path, std::string & arch_out); // dense, not Hadamard-folded, arch supports -sm tensor
+
 struct server_replica_plan {
     bool ok          = true;
     bool use_replica = false;

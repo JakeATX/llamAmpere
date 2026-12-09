@@ -1,5 +1,10 @@
 #include "server-replica.h"
 
+#include "gguf.h"
+
+#include <filesystem>
+#include <string>
+
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -271,6 +276,69 @@ static void test_plan_flags() {
     }
 }
 
+// MCARD083 TSPAUTO1: every negative case keeps the current behaviour (no auto -sm tensor)
+static std::string write_meta_gguf(const std::string & name, const char * arch, int expert_count, bool hadamard) {
+    const std::string path = (std::filesystem::temp_directory_path() / ("test-tsplit-auto1-" + name + ".gguf")).string();
+    gguf_context * g = gguf_init_empty();
+    gguf_set_val_str(g, "general.architecture", arch);
+    if (expert_count >= 0) {
+        gguf_set_val_u32(g, (std::string(arch) + ".expert_count").c_str(), (uint32_t) expert_count);
+    }
+    if (hadamard) {
+        gguf_set_val_u32(g, "prism.hadamard.version", 1);
+    }
+    CHECK(gguf_write_to_file(g, path.c_str(), /*only_meta =*/ true));
+    gguf_free(g);
+    return path;
+}
+
+static void test_tsplit_auto1_eligibility() {
+    // params: the base case is eligible, every pinned flag or tensor-incompatible setting is not
+    common_params base;
+    base.n_parallel = 1;
+    CHECK(server_tsplit_auto1_params_ok(base));
+    { common_params p = base; p.n_parallel = 2;                                       CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.n_parallel = 4;                                       CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;     CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;      CHECK( server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.split_mode_explicit = true;                           CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.tensor_split[1] = 1.0f;                               CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.main_gpu = 1;                                         CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.no_kv_offload = true;                                 CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.n_gpu_layers = 0;                                     CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.n_cpu_moe_set = true;                                 CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.mmproj.path = "mmproj.gguf";                          CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.speculative.draft.mparams.path = "draft.gguf";        CHECK(!server_tsplit_auto1_params_ok(p)); }
+
+    // GPUs: two identical cards only
+    const server_tsplit_auto1_gpu g24 = { "NVIDIA GeForce RTX 3090", 24ull << 30 };
+    CHECK( server_tsplit_auto1_gpus_matched({ g24, g24 }));
+    CHECK(!server_tsplit_auto1_gpus_matched({ g24 }));
+    CHECK(!server_tsplit_auto1_gpus_matched({ g24, { "NVIDIA GeForce RTX 3090 Ti", 24ull << 30 } }));
+    CHECK(!server_tsplit_auto1_gpus_matched({ g24, { "NVIDIA GeForce RTX 3090", 12ull << 30 } }));
+
+    // model file: dense + supported arch only
+    std::string arch;
+    const std::string dense    = write_meta_gguf("dense",    "qwen35",     -1, false);
+    const std::string dense0   = write_meta_gguf("dense0",   "qwen35",      0, false);
+    const std::string moe      = write_meta_gguf("moe",      "qwen35",      8, false);
+    const std::string moe4     = write_meta_gguf("moe4",     "qwen4exp",  256, false);
+    const std::string hadamard = write_meta_gguf("hadamard", "qwen35",     -1, true);
+    const std::string unsup    = write_meta_gguf("unsup",    "mpt",        -1, false);
+    const std::string unknown  = write_meta_gguf("unknown",  "nosucharch", -1, false);
+    CHECK( server_tsplit_auto1_model_ok(dense,  arch) && arch == "qwen35");
+    CHECK( server_tsplit_auto1_model_ok(dense0, arch));
+    CHECK(!server_tsplit_auto1_model_ok(moe,      arch));
+    CHECK(!server_tsplit_auto1_model_ok(moe4,     arch));
+    CHECK(!server_tsplit_auto1_model_ok(hadamard, arch));
+    CHECK(!server_tsplit_auto1_model_ok(unsup,    arch));
+    CHECK(!server_tsplit_auto1_model_ok(unknown,  arch));
+    CHECK(!server_tsplit_auto1_model_ok((std::filesystem::temp_directory_path() / "test-tsplit-auto1-missing.gguf").string(), arch));
+    for (const auto & f : { dense, dense0, moe, moe4, hadamard, unsup, unknown }) {
+        std::filesystem::remove(f);
+    }
+}
+
 int main() {
     test_cold_spread_with_shared_prompt();
     test_multi_turn_prefix_affinity();
@@ -280,6 +348,7 @@ int main() {
     test_shared_header_does_not_evict_empty_replica();
     test_capacity_and_slot_ctx_routing();
     test_plan_flags();
+    test_tsplit_auto1_eligibility();
 
     std::printf("test-server-replica: ALL TESTS PASSED\n");
     return 0;
