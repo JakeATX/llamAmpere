@@ -8631,8 +8631,9 @@ bool llama_context::get_causal_attn() const {
 // [P35-SAMPSIG] LLAMA_P35_SAMPSIG=1 (default off, needs LLAMA_SAMPLER_RESERVE_KEEP=1): when every backend sampler is removed (the
 // server drops the GPU top-K sampler for the forced tokens of the reasoning-budget think close), skip the reserve: the graph only
 // loses its sampler nodes, so the buffers the last reserve measured (with the sampler) still fit, and the reserved signature
-// stays the armed one, so the re-arm right after needs no reserve either. Two full reserves per long reply go away, and with
-// them the drop of the per-width verify graphs. A graph that still does not fit is re-planned by the allocator, as under keep.
+// stays the armed one, so the re-arm right after needs no reserve either (P05: no reserve after the skip). Two full reserves
+// per think close go away. The per-width verify graphs are still dropped and rebuilt on each sampler change (sampler_changed
+// clears the active graph under keep). A graph that still does not fit is re-planned by the allocator, as under keep.
 static bool llama_p35_sampsig_enabled() {
     static const bool on = [] { const char * e = getenv("LLAMA_P35_SAMPSIG"); return e && e[0] && atoi(e) != 0; }();
     return on;
