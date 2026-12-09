@@ -5,7 +5,7 @@ llamAmpere is llama.cpp (the open-source program that runs AI language models on
 faster GPU code, model files sized for each card, and one `--preset` per card that sets everything up. Linux and
 Windows, text and images, OpenAI-compatible server.
 
-Two model families are tuned and measured across card sizes: **Inkling 2 Mini** and **Qwen3.8 27B** (Swift 1.5), with full Ampere optimization now added for **Qwen4-35B-A3B** (plus Qwen3.8 Flash-Next, Gemma 4 31B, and standard GGUF models). Three terms used below:
+Several model families are tuned and measured across card sizes: **Inkling 2 Mini** and **Qwen3.8 27B** (Swift 1.5), with full Ampere optimization now added for **Qwen4-35B-A3B** (plus Qwen3.8 Flash-Next, Gemma 4 31B, and standard GGUF models). Three terms used below:
 
 - **Drafter**: a small helper model that guesses the next few tokens. The main model checks the guesses in one pass and keeps the ones it agrees with, so replies come faster.
 - **MTP** (multi-token prediction): the drafter built into Qwen3.8 27B. Nothing extra to download on 24 GB.
