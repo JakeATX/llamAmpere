@@ -1376,7 +1376,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         return v;
     }();
     const bool small_total_rule = small_total_lim > 0; // false = the old free-MiB-only rule (LLAMA_SMALL_CARD_TOTAL_MIB=0)
-    const bool card_is_small_total = [&] {
+    // only MoE contexts read it (every use below sits under n_expert > 0), so dense models and fit trials skip the queries
+    const bool card_is_small_total = model.hparams.n_expert > 0 && !model.devices.empty() && [&] {
         if (!small_total_rule) { return true; }
         size_t min_total = SIZE_MAX;
         for (const auto & d : model.devices) {
