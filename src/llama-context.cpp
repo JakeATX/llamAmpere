@@ -1376,9 +1376,15 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         return v;
     }();
     const bool small_total_rule = small_total_lim > 0; // false = the old free-MiB-only rule (LLAMA_SMALL_CARD_TOTAL_MIB=0)
-    // only MoE contexts read it (every use below sits under n_expert > 0), so dense models and fit trials skip the queries
+    // only MoE contexts read it (every use below sits under n_expert > 0), so dense models skip the queries (MoE fit trials
+    // still run them; harmless)
     const bool card_is_small_total = model.hparams.n_expert > 0 && !model.devices.empty() && [&] {
-        if (!small_total_rule) { return true; }
+        if (!small_total_rule) {
+            if (!model.no_alloc()) {
+                LLAMA_LOG_INFO("%s: SMALLCARD-TOTAL off (LLAMA_SMALL_CARD_TOTAL_MIB=0): old free-MiB-only small-card rule\n", __func__);
+            }
+            return true;
+        }
         size_t min_total = SIZE_MAX;
         for (const auto & d : model.devices) {
             if (ggml_backend_dev_type(d.dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
@@ -1386,7 +1392,13 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             ggml_backend_dev_memory(d.dev, &f, &t);
             min_total = std::min(min_total, t);
         }
-        return min_total == SIZE_MAX ? false : (min_total == 0 || (long long) (min_total >> 20) < small_total_lim);
+        const bool small = min_total == SIZE_MAX ? false : (min_total == 0 || (long long) (min_total >> 20) < small_total_lim);
+        if (!model.no_alloc()) {
+            LLAMA_LOG_INFO("%s: SMALLCARD-TOTAL: min GPU total %zu MiB vs %lld -> %s card (free-MiB small-card rules %s)\n", __func__,
+                           min_total == SIZE_MAX ? (size_t) 0 : min_total >> 20, small_total_lim, small ? "small" : "24 GB-class",
+                           small ? "apply" : "off");
+        }
+        return small;
     }();
 
     // fork: small-card prompt ubatch. An MoE model asked for -ub > 6144 on a card with less than
