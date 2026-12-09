@@ -2,6 +2,7 @@
 
 #include "arch-defaults.h"
 #include "spec-defaults.h"
+#include "gguf.h"
 
 #include <algorithm>
 #include <cstring>
@@ -16,6 +17,36 @@ constexpr float  k_prefix_hit_min_keep          = 0.50f;
 constexpr size_t k_prefix_hit_max_evict_tokens  = 64;
 constexpr size_t k_strong_hit_over_idle_tokens  = 256;
 constexpr size_t k_max_ram_prompt_history       = 32;
+
+// MCARD083 TSPAUTO1: 1-slot server on 2+ GPUs with a DENSE model that fits one card -> -sm tensor (gate G27-TEN-ABBA:
+// 27B 1u 100K +12.5% per round, KLD at the 1-card rounding floor). MoE excluded (Qwen4-35B-A3B tensor = 0.5x of 1 card).
+// Opt-in until the default flip is approved: LLAMA_TSPLIT_AUTO1=1 enables, unset/0 keeps the current behaviour.
+static bool tsplit_auto1_env_enabled() {
+    const std::string v = common_get_env("LLAMA_TSPLIT_AUTO1");
+    return v == "1" || v == "on" || v == "true";
+}
+
+static bool tsplit_auto1_model_is_dense(const std::string & path, std::string & arch_out) {
+    gguf_init_params gp = { /*no_alloc =*/ true, /*ctx =*/ nullptr };
+    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    if (g == nullptr) {
+        return false;
+    }
+    bool dense = false;
+    const int64_t ka = gguf_find_key(g, "general.architecture");
+    if (ka >= 0 && gguf_get_kv_type(g, ka) == GGUF_TYPE_STRING) {
+        arch_out = gguf_get_val_str(g, ka);
+        const int64_t ke = gguf_find_key(g, (arch_out + ".expert_count").c_str());
+        dense = ke < 0;
+        if (!dense) {
+            const gguf_type t = gguf_get_kv_type(g, ke);
+            dense = (t == GGUF_TYPE_UINT32 && gguf_get_val_u32(g, ke) == 0) ||
+                    (t == GGUF_TYPE_INT32  && gguf_get_val_i32(g, ke) == 0);
+        }
+    }
+    gguf_free(g);
+    return dense;
+}
 
 bool replica_auto_env_enabled() {
     const std::string v = common_get_env("LLAMA_REPLICA_AUTO");
@@ -329,6 +360,23 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
         }
         if (base_params.n_parallel < 2) {
             plan.reason = "single slot (-np 1)";
+            std::string arch;
+            if (tsplit_auto1_env_enabled() && !base_params.split_mode_explicit &&
+                    !has_explicit_tensor_split(base_params) && base_params.main_gpu == 0 &&
+                    !base_params.n_cpu_moe_set && !base_params.n_cpu_moe_auto && !has_explicit_tbo(base_params) &&
+                    !base_params.no_kv_offload && base_params.n_gpu_layers != 0 &&
+                    base_params.mmproj.path.empty() && base_params.speculative.draft.mparams.path.empty() &&
+                    tsplit_auto1_model_is_dense(base_params.model.path, arch)) {
+                common_params p1 = base_params;
+                p1.devices = { gpus.front(), nullptr };
+                p1.split_mode = LLAMA_SPLIT_MODE_NONE;
+                if (common_fit_probe_single_gpu_replica(p1)) {
+                    plan.global_params.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+                    plan.reason = string_format("single slot, dense model (%s) fits one GPU: -sm tensor across %zu GPUs "
+                                                "(LLAMA_TSPLIT_AUTO1)", arch.c_str(), gpus.size());
+                    SRV_INF("%s\n", plan.reason.c_str());
+                }
+            }
             return plan;
         }
         if (has_explicit_tensor_split(base_params) || base_params.main_gpu != 0 ||
