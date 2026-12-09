@@ -1748,6 +1748,29 @@ static uint64_t test_p2p(
         return 0;
     }
 
+    // cudaDeviceCanAccessPeer can report 1 while BAR1 P2P is blocked (IOMMU/ACS): the auto path's canary then
+    // falls back to host staging, and forcing GGML_CUDA_AR_P2P=2 would abort. Probe the auto path first.
+    {
+        set_env_var("GGML_CUDA_AR_P2P", "1");
+        ggml_cuda_ar_pipeline * p_auto = ggml_cuda_ar_pipeline_init(devs, 2);
+        set_env_var("GGML_CUDA_AR_P2P", nullptr);
+        const bool auto_p2p = p_auto && ggml_cuda_ar_pipeline_is_p2p(p_auto);
+        ggml_cuda_ar_pipeline_free(p_auto);
+        if (!p_auto) {
+            std::fprintf(stderr, "FAIL: auto P2P probe: pipeline init failed\n");
+            return 1;
+        }
+        if (!auto_p2p) {
+            if (require_p2p) {
+                std::fprintf(stderr, "FAIL: --p2p requested but the P2P canary failed on this host (BAR1 P2P blocked)\n");
+                return 1;
+            }
+            std::printf("SKIP P2P_1STAGE (canAccessPeer=1 but P2P canary failed; auto fallback verified PASS)\n");
+            std::fflush(stdout);
+            return 0;
+        }
+    }
+
     uint64_t total_diffs = 0;
 
     for (int use_q8 = 0; use_q8 < 2; ++use_q8) {
