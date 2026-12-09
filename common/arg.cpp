@@ -3865,7 +3865,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--no-mmproj-rotate"},
         string_format("keep the multimodal projector on the GPU only while the memory is free: the dynamic prompt ubatch "
                 "ladder evicts it when a larger prompt chunk needs the space, and the next image re-uploads it "
-                "(default: %s; LLAMA_MMPROJ_ROTATE=0 forces it off)", params.mmproj_rotate ? "enabled" : "disabled"),
+                "(default: %s; env LLAMA_MMPROJ_ROTATE=0 forces it off, =1 forces it on)", params.mmproj_rotate ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.mmproj_rotate = value;
         }
