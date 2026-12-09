@@ -1471,6 +1471,7 @@ struct cmd_params_instance {
         mparams.tensor_split  = tensor_split.data();
         mparams.use_extra_bufts = repack;
         mparams.no_host       = no_host;
+        mparams.sj_kvarn      = !sj_kvarn.empty(); // mirror the attention subgraph under -sm tensor, as the server does
 
         if (n_cpu_moe <= 0) {
             if (tensor_buft_overrides.empty()) {
@@ -1518,6 +1519,7 @@ struct cmd_params_instance {
                main_gpu == other.main_gpu && tensor_split == other.tensor_split &&
                load_mode == other.load_mode && lazy_mode == other.lazy_mode &&
                devices == other.devices && no_host == other.no_host &&
+               sj_kvarn.empty() == other.sj_kvarn.empty() && // the model is loaded with or without the SJ-KVaRN mirror
                vec_tensor_buft_override_equal(tensor_buft_overrides, other.tensor_buft_overrides);
     }
 
