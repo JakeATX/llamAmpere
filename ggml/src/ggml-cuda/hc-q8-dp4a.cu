@@ -1496,6 +1496,17 @@ void ggml_cuda_q4_hc_q8_dp4a_down(ggml_backend_cuda_context & ctx, ggml_tensor *
     if (use_imma2) {
         split_k = (n_tiles_tot >= 32) ? 8 : (n_tiles_tot >= 16 ? 4 : 2);
         use_2w  = false;
+        // [P35-HCDSK] GGML_CUDA_P35_HCD_SPLITK=16|32 (default unset = 8, the base split): more K splits for the verify-width
+        // IMMA2 hc down stage 1 (grid n_slabs x split_k), so 272 / 544 CTAs instead of 136 on 82 SMs at 3 CTAs/SM. Each CTA
+        // then holds 2 / 1 tiles (pairs 2..3 / 1..3 idle). Only the order the finisher adds the partials changes (rounding).
+        static const int p35_hcd_sk = [] {
+            const char * e = getenv("GGML_CUDA_P35_HCD_SPLITK");
+            const int v = e ? atoi(e) : 0;
+            return (v == 16 || v == 32) ? v : 0;
+        }();
+        if (p35_hcd_sk > split_k && n_tiles_tot % p35_hcd_sk == 0) {
+            split_k = p35_hcd_sk;
+        }
     }
 
     static std::atomic<bool> logged{false};
