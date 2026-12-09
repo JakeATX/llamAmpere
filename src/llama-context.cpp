@@ -10713,12 +10713,24 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         }
     }
     // A memo taken over a smaller used-cells bound does not cover a larger one (the masks grow with it).
+    // fork (VISROT): not while a reclaimable projector is resident: the memo was measured without it (or before an
+    // eviction could help), so this rung is measured again and ub_fit_rows may evict it.
     const bool memo_hit = exact_fit && want == ub_memo_want && ggml_time_us() - ub_memo_us < 60ll * 1000 * 1000 &&
-            (ub_memo_bound == 0 || (ub_bound_next != 0 && ub_bound_next <= ub_memo_bound));
+            (ub_memo_bound == 0 || (ub_bound_next != 0 && ub_bound_next <= ub_memo_bound)) && !vram_reclaim_held();
     if (memo_hit) {
         rows = ub_memo_rows;
     } else if (exact_fit && rows > fit_floor) {
         rows = ub_fit_rows(rows, fit_floor, n_tokens, alone);
+    }
+    // fork (VISROT, log only): the prompt ubatch chosen and whether the projector is on the card (one line per change)
+    if (vram_reclaim_cb != nullptr && exact_fit && n_tokens > 512) {
+        const bool held = vram_reclaim_held();
+        if (rows != vram_reclaim_log_rows || held != vram_reclaim_log_held) {
+            vram_reclaim_log_rows = rows;
+            vram_reclaim_log_held = held;
+            LLAMA_LOG_INFO("%s: [VISROT] prompt ubatch %u rows (ceiling %u), image projector %s\n", __func__, rows,
+                    cparams.n_ubatch, held ? "resident" : "evicted");
+        }
     }
     if (rows <= fit_floor) {
         ub_bound_next_cache = nullptr; // the fit rows keep the whole-cache reserve, as at boot
@@ -11612,6 +11624,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     // fork (PLOAN): the kept bank pages count as free; a rung that fits only with them gets them lent too
     size_t ploan_kept = llama_ink_ploan_on() && moe_cache && moe_cache->partial() ? moe_cache->kept_bytes() : 0;
     bool trimmed_peer = false;
+    bool reclaimed = false; // fork (VISROT)
     for (;;) {
         std::fill(sizes.begin(), sizes.end(), 0);
         const uint32_t outputs = tight ? 0 : std::min(rows, ubloan_outputs_max());
@@ -11747,6 +11760,17 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                         __func__, ub_shown, rows, first, first_need_mib, free_mib, last_why ? last_why : "none");
             }
             return rows;
+        }
+        // fork (VISROT): a resident image projector (llama-server --mmproj-rotate) leaves the card before the ladder
+        // steps down (once per fit, after the free-memory and KV-loan tries); this rung is measured again. The server
+        // puts it back when the next image is encoded.
+        if (!reclaimed && gf && vram_reclaim_held()) {
+            reclaimed = true;
+            synchronize();
+            const size_t freed = vram_reclaim_cb(vram_reclaim_ud, true);
+            LLAMA_LOG_WARN("%s: [VISROT] image projector evicted for a %u-row prompt ubatch (need %zu MiB incl. headroom, "
+                    "free %zu MiB before, %zu MiB freed)\n", __func__, rows, need_mib, free_mib, freed >> 20);
+            continue;
         }
         const uint32_t next = llama_ub_step_next(rows, floor, step_fine || q4_mtp_ub);
         last_why = why ? why : "declined";
@@ -18781,6 +18805,21 @@ void llama_context::sched_release() {
 void llama_sched_release(llama_context * ctx) {
     if (ctx) {
         ctx->sched_release();
+    }
+}
+
+void llama_context::set_vram_reclaim(llama_vram_reclaim_cb cb, void * user_data) {
+    vram_reclaim_cb = cb;
+    vram_reclaim_ud = cb ? user_data : nullptr;
+    vram_reclaim_log_rows = 0;
+    if (cb) {
+        ub_memo_want = 0; // a memo taken without the caller's memory in the picture is stale
+    }
+}
+
+void llama_set_vram_reclaim(llama_context * ctx, llama_vram_reclaim_cb cb, void * user_data) {
+    if (ctx) {
+        ctx->set_vram_reclaim(cb, user_data);
     }
 }
 

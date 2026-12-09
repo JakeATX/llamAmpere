@@ -3821,6 +3821,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_VRAM_SWAP"));
     add_opt(common_arg(
+        {"--mmproj-rotate"},
+        {"--no-mmproj-rotate"},
+        string_format("keep the multimodal projector on the GPU only while the memory is free: the dynamic prompt ubatch "
+                "ladder evicts it when a larger prompt chunk needs the space, and the next image re-uploads it "
+                "(default: %s; LLAMA_MMPROJ_ROTATE=0 forces it off)", params.mmproj_rotate ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.mmproj_rotate = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_ROTATE"));
+    add_opt(common_arg(
         {"--mmproj-host-weights"},
         {"--no-mmproj-host-weights"},
         string_format("keep multimodal projector weights in pinned host RAM, run the projector on the GPU anyway\n"
