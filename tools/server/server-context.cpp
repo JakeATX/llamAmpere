@@ -8008,7 +8008,8 @@ private:
         const llama_state_seq_flags flags = (force_sj_exact && sj_active)
                 ? (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_SJ_EXACT)
                 : (exact ? ckpt_flags() : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_tgt(ctx_tgt, slot.id, flags | LLAMA_STATE_SEQ_FLAGS_ASYNC, &slot.ckpt_spare); // ASYNC: only with LLAMA_CKPT_ASYNC=1
+        // IDX_TAIL [GH171]: the raw indexer keys a later cut back to this checkpoint needs (qwen4exp indexer ring only)
+        cur.update_tgt(ctx_tgt, slot.id, flags | LLAMA_STATE_SEQ_FLAGS_ASYNC | LLAMA_STATE_SEQ_FLAGS_IDX_TAIL, &slot.ckpt_spare); // ASYNC: only with LLAMA_CKPT_ASYNC=1
         const bool reused = had_spare && slot.ckpt_spare.empty();
         if (pf_taken) {
             SLT_INF(slot, "[CKPT_PF_NEXT] prefaulted %.3f MiB (wait %.2f ms, %s for %.3f MiB)\n",
