@@ -128,11 +128,17 @@ static constexpr int P35_CNT_SLOTS  = 16;
 static constexpr int P35_CNT_RB     = 64;
 static __device__ unsigned int p35_down_arrive[P35_CNT_SLOTS * P35_CNT_RB];
 
-bool ggml_cuda_p35_hc_down_enabled() {
-    static const bool on = [] {
+// GGML_CUDA_P35_HC_DOWN: 0/unset = off, 1 = on, 2 = on with all weight loads issued before the tail-word smem stores
+static int p35_hc_down_mode() {
+    static const int m = [] {
         const char * e = getenv("GGML_CUDA_P35_HC_DOWN");
-        return e != nullptr && atoi(e) != 0;
+        return e != nullptr ? atoi(e) : 0;
     }();
+    return m;
+}
+
+bool ggml_cuda_p35_hc_down_enabled() {
+    static const bool on = p35_hc_down_mode() != 0;
     return on;
 }
 
@@ -163,7 +169,10 @@ static __device__ __forceinline__ float4 p35_post_val4(
 }
 
 // Grid: (ceil(n_rows/32), hc_dim/512), Block: 256 (8 warps, 4 rows/warp). Weights must be 4-byte aligned (rows and stride).
-template <bool FOLD>
+// HOIST: the lane<2 tail words go to registers first and to smem after the load loop, so the 16 weight loads of a lane
+// are all in flight together (storing each row's tail word right after its load made the next row's loads wait on it).
+// Same values in the same places: bit-identical to HOIST=false.
+template <bool FOLD, bool HOIST>
 static __global__ void __launch_bounds__(P35_DOWN_WARPS * WARP_SIZE, 2)
 p35_hc_down_q8_t1(
         const float * __restrict__ x, const float * __restrict__ wn,
@@ -194,6 +203,7 @@ p35_hc_down_q8_t1(
 
     // weight loads first (independent of the activations)
     uint32_t w0[P35_DOWN_ROWS][NG];
+    uint32_t w1r[P35_DOWN_ROWS][NG];
 #pragma unroll
     for (int q = 0; q < P35_DOWN_ROWS; ++q) {
         const int k = k_base + q;
@@ -205,7 +215,11 @@ p35_hc_down_q8_t1(
                 const uint32_t * p32 = (const uint32_t *) (rp + g * 4);
                 w0[q][g] = __ldg(p32 + lane);
                 if (lane < 2) {
-                    w1_s[warp][q][g][lane] = __ldg(p32 + 32 + lane);
+                    if constexpr (HOIST) {
+                        w1r[q][g] = __ldg(p32 + 32 + lane);
+                    } else {
+                        w1_s[warp][q][g][lane] = __ldg(p32 + 32 + lane);
+                    }
                 }
             }
         } else {
@@ -213,7 +227,22 @@ p35_hc_down_q8_t1(
             for (int g = 0; g < NG; ++g) {
                 w0[q][g] = 0u;
                 if (lane < 2) {
-                    w1_s[warp][q][g][lane] = 0u;
+                    if constexpr (HOIST) {
+                        w1r[q][g] = 0u;
+                    } else {
+                        w1_s[warp][q][g][lane] = 0u;
+                    }
+                }
+            }
+        }
+    }
+    if constexpr (HOIST) {
+        if (lane < 2) {
+#pragma unroll
+            for (int q = 0; q < P35_DOWN_ROWS; ++q) {
+#pragma unroll
+                for (int g = 0; g < NG; ++g) {
+                    w1_s[warp][q][g][lane] = w1r[q][g];
                 }
             }
         }
@@ -378,18 +407,20 @@ bool ggml_cuda_p35_hc_down_q8(cudaStream_t stream, bool fold, const float * x, c
         return false;
     }
     const dim3 grid(n_rb, hc_dim / P35_CHUNK, 1);
+    const bool hoist = p35_hc_down_mode() == 2;
+#define P35_DOWN_LAUNCH(FO, HO) p35_hc_down_q8_t1<FO, HO><<<grid, P35_DOWN_WARPS * WARP_SIZE, 0, stream>>>(x, wn, wd, sd, wi, si, \
+        R, n_rows, hc_dim, P, ssq, cnt_off, n_embd, eps, lo_scale, inj_scale, dst, pf)
     if (fold) {
-        p35_hc_down_q8_t1<true><<<grid, P35_DOWN_WARPS * WARP_SIZE, 0, stream>>>(x, wn, wd, sd, wi, si, R, n_rows, hc_dim,
-            P, ssq, cnt_off, n_embd, eps, lo_scale, inj_scale, dst, pf);
+        if (hoist) { P35_DOWN_LAUNCH(true, true); } else { P35_DOWN_LAUNCH(true, false); }
     } else {
-        p35_hc_down_q8_t1<false><<<grid, P35_DOWN_WARPS * WARP_SIZE, 0, stream>>>(x, wn, wd, sd, wi, si, R, n_rows, hc_dim,
-            P, ssq, cnt_off, n_embd, eps, lo_scale, inj_scale, dst, pf);
+        if (hoist) { P35_DOWN_LAUNCH(false, true); } else { P35_DOWN_LAUNCH(false, false); }
     }
+#undef P35_DOWN_LAUNCH
     CUDA_CHECK(cudaGetLastError());
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
-        GGML_LOG_INFO("[P35-HCDOWN] engaged: decode hc down Q8_0 exact, 4-warp staging + 128-thread finish (fold=%d, n_rows=%d)\n",
-            fold ? 1 : 0, n_rows);
+        GGML_LOG_INFO("[P35-HCDOWN] engaged: decode hc down Q8_0 exact, 4-warp staging + 128-thread finish (fold=%d, n_rows=%d, hoist=%d)\n",
+            fold ? 1 : 0, n_rows, hoist ? 1 : 0);
     }
     return true;
 }

@@ -15,7 +15,7 @@ bool ggml_cuda_p35_hc_up_q8(cudaStream_t stream, int T, const float * x, const f
 // Same arithmetic as q4p_down_partial_q8<1, FOLD, ALIGNED4=true, EXACT=true> (bit-identical) with:
 //   - activation staging by 4 warps instead of 1 (warp 0 still sums the ssq terms in the base order)
 //   - the last-CTA finish reads its 16 partials with 128 threads instead of 32 (base cc then s order kept)
-// GGML_CUDA_P35_HC_DOWN=1 turns it on (default off until gated).
+// GGML_CUDA_P35_HC_DOWN=1 turns it on; =2 also issues all weight loads before the tail-word smem stores (same bits).
 struct p35_post_fold {
     const float * blk;
     const float * post;
