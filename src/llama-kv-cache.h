@@ -304,6 +304,10 @@ public:
     bool     has_idx_ring_cell(uint32_t strm, uint32_t cell) const {
         return idx_ring_rows > 0 && strm < idx_ring_cell.size() && idx_ring_cell[strm][cell % idx_ring_rows] == cell;
     }
+    // [GH171] the cell whose raw row ring slot `cell % rows` holds now (UINT32_MAX: none)
+    uint32_t idx_ring_slot_cell(uint32_t strm, uint32_t cell) const {
+        return idx_ring_rows > 0 && strm < idx_ring_cell.size() ? idx_ring_cell[strm][cell % idx_ring_rows] : UINT32_MAX;
+    }
     void     mark_idx_ring_cell(uint32_t strm, uint32_t cell) {
         if (idx_ring_rows > 0 && strm < idx_ring_cell.size()) {
             idx_ring_cell[strm][cell % idx_ring_rows] = cell;
