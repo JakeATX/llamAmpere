@@ -21369,17 +21369,19 @@ static bool ggml_cuda_env_enabled_default(const char * name, bool default_val) {
 }
 
 static bool ggml_cuda_q4_aux_stream_enabled() {
-    static const bool on = [] {
-        const bool v = !ggml_cuda_pool_debug_enabled() &&
+    // the value actually used (fixed at first use); -sm tensor sets GGML_CUDA_Q4_AUX_STREAM=0 at arg parsing
+    static const bool on = !ggml_cuda_pool_debug_enabled() &&
                ggml_cuda_env_enabled_default("GGML_CUDA_Q4_AUX_STREAM", true);
-        // the value actually used (fixed at first use); -sm tensor sets GGML_CUDA_Q4_AUX_STREAM=0 at arg parsing
-        if (v) {
+    // log once per log-once epoch: first use usually falls inside the --fit probe, whose log scope demotes
+    // lines to debug; the epoch is reset after fit, so the real run prints the line again
+    static std::atomic<int> logged{-1};
+    if (ggml_log_once(logged)) {
+        if (on) {
             GGML_LOG_INFO("[Q4-AUX] aux-stream overlap plan ON for this process\n");
         } else {
             GGML_LOG_WARN("[Q4-AUX] aux-stream overlap plan OFF for this process\n");
         }
-        return v;
-    }();
+    }
     return on;
 }
 
