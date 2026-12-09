@@ -10586,7 +10586,7 @@ private:
                     slot.print_timings_pp();
 
                     // truncate any tokens that are beyond n_past for this slot
-                    const llama_pos p0 = slot.prompt.tokens.pos_next();
+                    llama_pos p0 = slot.prompt.tokens.pos_next();
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
@@ -10599,7 +10599,28 @@ private:
                         llama_sj_kvarn_prefill_cut(ctx_dft, slot.id, p0);
                     }
 
-                    slot.mem.seq_rm(slot.id, p0, -1);
+                    // [GH171] a memory that refuses the cut (hybrid/SJ-KVaRN state not reachable at p0) used to abort the
+                    // server here; drop the cached prompt and read it again instead. LLAMA_SERVER_SEQRM_FATAL=1 keeps the abort.
+                    {
+                        const char * who = "target";
+                        if (!slot.mem.try_seq_rm(slot.id, p0, -1, &who)) {
+                            static const bool seqrm_fatal = [] {
+                                const char * e = getenv("LLAMA_SERVER_SEQRM_FATAL");
+                                return e != nullptr && atoi(e) != 0;
+                            }();
+                            if (seqrm_fatal) {
+                                GGML_ABORT("failed to remove sequence %d with p0=%d, p1=-1 (%s context)\n", slot.id, p0, who);
+                            }
+                            SLT_WRN(slot, "[GH171] the %s memory cannot cut the cached prompt at pos %d (%d cached tokens, %zu checkpoints); re-reading the prompt from the start\n",
+                                    who, p0, slot.prompt.n_tokens(), slot.prompt.checkpoints.size());
+                            slot.prompt_clear();
+                            slot.prompt_checkpoint_restored = false;
+                            // these tokens were counted as cached when the slot resumed; they are read again now
+                            metrics.n_prompt_cached -= std::min(metrics.n_prompt_cached, slot.stats.n_prompt_cached);
+                            slot.stats.n_prompt_cached = 0;
+                            p0 = 0;
+                        }
+                    }
                     if (p0 == 0) { slot.t_kv_nonempty_us = 0; slot.n_prompt_prev = 0; } // fork (ELASTICMEM): KV cleared for new prompt
 
                     // [PFGAP] a long text prompt: the per-layer embedding rows it needs start reading now, while the batch
