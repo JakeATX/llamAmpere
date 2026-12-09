@@ -2007,6 +2007,8 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
     return true;
 }
 
+static void common_tensor_split_aux_stream_guard(bool tensor);
+
 bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
     auto ctx_arg = common_params_parser_init(params, ex, print_usage);
     const common_params params_org = ctx_arg.params; // the example can modify the default params
@@ -2016,6 +2018,8 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             ctx_arg.params = params_org;
             return false;
         }
+        // final say on the -sm tensor aux-stream guard (also covers a child that inherited it and runs without -sm)
+        common_tensor_split_aux_stream_guard(params.split_mode == LLAMA_SPLIT_MODE_TENSOR);
         // Detailed settings win over the preset in either argument order.
         if (params.moe_cache.skip_preset >= 0) {
             const bool on = params.moe_cache.skip_preset != 0;
@@ -2142,22 +2146,32 @@ static std::vector<std::string> parse_csv_row(const std::string& input) {
     return fields;
 }
 
-// see the -sm handler: keep the CUDA Q4 aux stream off under -sm tensor unless the user set it (non-empty)
+// keep the CUDA Q4 aux stream off under -sm tensor unless the user set it (non-empty). Runs after the -sm handler and
+// once more after all arguments are parsed (before any backend work). LLAMA_TSPLIT_AUX_GUARD=1 marks a value this guard
+// set, so a child process that inherits it (router mode) and runs without -sm tensor gets the default back.
 static void common_tensor_split_aux_stream_guard(bool tensor) {
     static bool set_by_us = false;
     const char * e = getenv("GGML_CUDA_Q4_AUX_STREAM");
-    if (tensor && (e == nullptr || *e == '\0')) {
+    const char * g = getenv("LLAMA_TSPLIT_AUX_GUARD");
+    if (!set_by_us && g && strcmp(g, "1") == 0 && e && strcmp(e, "0") == 0) {
+        set_by_us = true;  // inherited from a parent's guard, not a user setting
+    }
+    if (tensor && !set_by_us && (e == nullptr || *e == '\0')) {
 #ifdef _WIN32
         _putenv_s("GGML_CUDA_Q4_AUX_STREAM", "0");
+        _putenv_s("LLAMA_TSPLIT_AUX_GUARD", "1");
 #else
         setenv("GGML_CUDA_Q4_AUX_STREAM", "0", 1);
+        setenv("LLAMA_TSPLIT_AUX_GUARD", "1", 1);
 #endif
         set_by_us = true;
-    } else if (!tensor && set_by_us) {  // a later -sm overrides an earlier -sm tensor
+    } else if (!tensor && set_by_us) {  // a later -sm, or a child without -sm tensor, gets the default back
 #ifdef _WIN32
         _putenv_s("GGML_CUDA_Q4_AUX_STREAM", "");
+        _putenv_s("LLAMA_TSPLIT_AUX_GUARD", "");
 #else
         unsetenv("GGML_CUDA_Q4_AUX_STREAM");
+        unsetenv("LLAMA_TSPLIT_AUX_GUARD");
 #endif
         set_by_us = false;
     }
