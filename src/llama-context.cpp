@@ -1393,7 +1393,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             min_total = std::min(min_total, t);
         }
         const bool small = min_total == SIZE_MAX ? false : (min_total == 0 || (long long) (min_total >> 20) < small_total_lim);
-        if (!model.no_alloc()) {
+        if (!model.no_alloc() && min_total != SIZE_MAX) {
             LLAMA_LOG_INFO("%s: SMALLCARD-TOTAL: min GPU total %zu MiB vs %lld -> %s card (free-MiB small-card rules %s)\n", __func__,
                            min_total == SIZE_MAX ? (size_t) 0 : min_total >> 20, small_total_lim, small ? "small" : "24 GB-class",
                            small ? "apply" : "off");
