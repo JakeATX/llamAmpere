@@ -10611,6 +10611,8 @@ private:
                                     who, p0, slot.prompt.n_tokens(), slot.prompt.checkpoints.size());
                             slot.prompt_clear();
                             slot.prompt_checkpoint_restored = false;
+                            // these tokens were counted as cached when the slot resumed; they are read again now
+                            metrics.n_prompt_cached -= std::min(metrics.n_prompt_cached, slot.stats.n_prompt_cached);
                             slot.stats.n_prompt_cached = 0;
                             p0 = 0;
                         }
