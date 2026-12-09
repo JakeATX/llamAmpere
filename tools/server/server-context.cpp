@@ -4372,6 +4372,15 @@ private:
                     SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
                     return false;
                 }
+                if (mtmd_support_audio(mctx)) {
+                    // audio, TTS and streaming paths use the persistent context: under rotation they would run on the host
+                    SRV_WRN("%s", "[VISROT] --mmproj-rotate is for vision-only projectors (this one has audio), it will be disabled\n");
+                    mtmd_free(mctx);
+                    mctx = nullptr;
+                    mmproj_rotate_on = false;
+                }
+            }
+            if (mmproj_rotate_on) {
                 const size_t free_pre = mmproj_gpu_free_mib();
                 mctx_gpu = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mmproj_rotate_params);
                 if (mctx_gpu == nullptr) {
