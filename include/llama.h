@@ -1209,6 +1209,11 @@ extern "C" {
 // copy is synchronous as usual.
 #define LLAMA_STATE_SEQ_FLAGS_ASYNC 16
 
+// [GH171] with LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY on a qwen4exp memory with the rolling indexer key ring: also save the
+// raw indexer keys of the newest cells, so a restore can cut the live caches back to the checkpoint's end after the
+// ring has moved on (server prompt checkpoints). The load needs no flag: the section is read when present.
+#define LLAMA_STATE_SEQ_FLAGS_IDX_TAIL 32
+
     typedef uint32_t llama_state_seq_flags;
 
     LLAMA_API size_t llama_state_seq_get_size_ext(

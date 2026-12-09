@@ -176,10 +176,22 @@ void llama_memory_hybrid::clear(bool data) {
 bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     // Try removing from the recurrent cache first since it may fail. If it does
     // fail, the cache will not have been mutated.
+    static const bool diag = [] { const char * e = getenv("LLAMA_GH171_DIAG"); return e && atoi(e) != 0; }();
     if (!mem_recr->seq_rm(seq_id, p0, p1)) {
+        if (diag) {
+            LLAMA_LOG_WARN("%s: [GH171DIAG] recurrent refused seq %d [%d, %d) (recr pos %d..%d)\n", __func__, seq_id, p0, p1,
+                    mem_recr->seq_pos_min(seq_id), mem_recr->seq_pos_max(seq_id));
+        }
         return false;
     }
-    return mem_attn->seq_rm(seq_id, p0, p1);
+    if (!mem_attn->seq_rm(seq_id, p0, p1)) {
+        if (diag) {
+            LLAMA_LOG_WARN("%s: [GH171DIAG] attention refused seq %d [%d, %d) (attn pos %d..%d)\n", __func__, seq_id, p0, p1,
+                    mem_attn->seq_pos_min(seq_id), mem_attn->seq_pos_max(seq_id));
+        }
+        return false;
+    }
+    return true;
 }
 
 void llama_memory_hybrid::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
