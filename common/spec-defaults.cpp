@@ -655,6 +655,36 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
         LOG_INF("speculative: no Qwen4 DFlash 2 companion beside model; using built-in MTP\n");
         return false;
     }
+    // fork A3B083 MTPSHORT (flag-off): at a short slot context the built-in MTP head + ub 4096 beats DFlash 2 on a 24 GB
+    // card (Qwen4-35B-A3B 24gb_hq, HOME 3090 Ti, 24 paths/arm: 32K decode +8.77% / prefill +4.20%, 64K +1.51% / +3.51%;
+    // at 100K decode is flat and at 200K prefill loses, so DFlash 2 stays above the limit). The drafter is picked at load,
+    // so the limit is on the slot context (-c with -np 1), not on each prompt. LLAMA_QWEN4_MTP_CTX_MAX=<tokens> keeps
+    // MTP when 0 < n_ctx <= tokens and lifts the small-card ub 4096 -> 2048 cut (LLAMA_UB_SMALL_CARD_CAP=0 unless set);
+    // unset or 0 = off; n_ctx 0 (model maximum) always keeps DFlash 2.
+    {
+        const char * e = std::getenv("LLAMA_QWEN4_MTP_CTX_MAX");
+        long long lim = 0;
+        if (e && *e) {
+            char * end = nullptr;
+            lim = std::strtoll(e, &end, 10);
+            if (!end || *end != '\0' || lim < 0) {
+                LOG_WRN("speculative: invalid LLAMA_QWEN4_MTP_CTX_MAX='%s' (expected an integer >= 0); MTPSHORT off\n", e);
+                lim = 0;
+            }
+        }
+        if (lim > 0 && params.n_ctx > 0 && (long long) params.n_ctx <= lim) {
+            if (std::getenv("LLAMA_UB_SMALL_CARD_CAP") == nullptr) {
+#ifdef _WIN32
+                _putenv_s("LLAMA_UB_SMALL_CARD_CAP", "0");
+#else
+                setenv("LLAMA_UB_SMALL_CARD_CAP", "0", 0);
+#endif
+            }
+            LOG_INF("speculative: MTPSHORT: slot context %d <= LLAMA_QWEN4_MTP_CTX_MAX %lld -> built-in MTP + ub 4096 "
+                    "(DFlash 2 companion not loaded; LLAMA_QWEN4_MTP_CTX_MAX=0 keeps DFlash 2)\n", params.n_ctx, lim);
+            return false;
+        }
+    }
 
     spec.auto_qwen4_dflash2          = true;
     spec.auto_qwen4_n_nextn          = n_nextn;
