@@ -4668,9 +4668,6 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
         return;
     }
     sampler_sig_reserved = sampler_signature(); // fork SAMPKEEP: the sampler set this reserve measures
-    if (std::find(sampler_sigs_measured.begin(), sampler_sigs_measured.end(), sampler_sig_reserved) == sampler_sigs_measured.end()) {
-        sampler_sigs_measured.push_back(sampler_sig_reserved);   // [P35-SAMPSIG]
-    }
 
     mtp_scratch_end();
     detach_compute_borrower();
@@ -8631,18 +8628,18 @@ bool llama_context::get_causal_attn() const {
 // the set; the reserve runs when the composition differs from the one the last reserve measured. Any shape
 // difference the signature misses (a larger top-k) is caught by the allocator's own re-plan, as for any graph.
 // Opt-in (port, default off): LLAMA_SAMPLER_RESERVE_KEEP=1; unset or 0 = a reserve on every change (the base behaviour).
-// [P35-SAMPSIG] LLAMA_P35_SAMPSIG=1 (default off): keep semantics, and a sampler set whose signature an earlier reserve in this
-// context already measured needs no new reserve (compute buffers only grow). Aimed at the reasoning-budget think close, where
-// the server drops the GPU top-K sampler for the forced tokens and re-arms it: two full reserves per reply, each dropping the
-// per-width verify graphs. A shape the signature misses is still caught by the allocator's own re-plan, as under keep.
+// [P35-SAMPSIG] LLAMA_P35_SAMPSIG=1 (default off, needs LLAMA_SAMPLER_RESERVE_KEEP=1): when every backend sampler is removed (the
+// server drops the GPU top-K sampler for the forced tokens of the reasoning-budget think close), skip the reserve: the graph only
+// loses its sampler nodes, so the buffers the last reserve measured (with the sampler) still fit, and the reserved signature
+// stays the armed one, so the re-arm right after needs no reserve either. Two full reserves per long reply go away, and with
+// them the drop of the per-width verify graphs. A graph that still does not fit is re-planned by the allocator, as under keep.
 static bool llama_p35_sampsig_enabled() {
     static const bool on = [] { const char * e = getenv("LLAMA_P35_SAMPSIG"); return e && e[0] && atoi(e) != 0; }();
     return on;
 }
 
 void llama_context::sampler_changed() {
-    static const bool keep = [] { const char * e = getenv("LLAMA_SAMPLER_RESERVE_KEEP"); return e && e[0] && atoi(e) != 0; }() ||
-        llama_p35_sampsig_enabled();
+    static const bool keep = [] { const char * e = getenv("LLAMA_SAMPLER_RESERVE_KEEP"); return e && e[0] && atoi(e) != 0; }();
     if (keep) {
         sampler_set_dirty = true;
         // the allocated graph holds the old chain's nodes and inputs; a new chain can reuse the old one's address, so the
@@ -8677,12 +8674,8 @@ void llama_context::sampler_reserve_check() {
     // a fixed phase arena cannot grow, so a same-name chain with larger nodes (top-k, penalties) must be measured
     const std::string sig = sampler_signature();
     if (kv_stream_phase_arena.configured || sig != sampler_sig_reserved) {
-        if (!kv_stream_phase_arena.configured && llama_p35_sampsig_enabled() &&
-                std::find(sampler_sigs_measured.begin(), sampler_sigs_measured.end(), sig) != sampler_sigs_measured.end()) {
-            static std::atomic<int> logged{0};
-            if (logged.fetch_add(1) < 4) {
-                LLAMA_LOG_INFO("%s: [P35-SAMPSIG] sampler set already measured, reserve skipped\n", __func__);
-            }
+        if (!kv_stream_phase_arena.configured && llama_p35_sampsig_enabled() && sampling.samplers.empty()) {
+            LLAMA_LOG_INFO("%s: [P35-SAMPSIG] backend sampler removed, reserve skipped (buffers sized with it)\n", __func__);
             return;
         }
         sched_need_reserve = true;
