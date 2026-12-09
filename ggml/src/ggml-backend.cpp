@@ -4657,16 +4657,40 @@ uint64_t ggml_backend_sched_get_alloc_epoch(ggml_backend_sched_t sched) {
 }
 
 // fork ROUNDPREP: create a spare plan, empty (the first ggml_backend_sched_reset after it is swapped in clears it)
+// frees a plan that ggml_backend_sched_plan_new could not finish (only the arrays it allocates)
+static void ggml_backend_sched_plan_free_partial(struct ggml_backend_sched_plan * p) {
+    free(p->hash_set.keys);
+    free(p->hash_set.used);
+    free(p->hv_tensor_backend_ids);
+    free(p->hv_tensor_copies);
+    free(p->hv_tensor_requires_copy);
+    free(p->node_backend_ids);
+    free(p->leaf_backend_ids);
+    free(p->prev_node_backend_ids);
+    free(p->prev_leaf_backend_ids);
+    free(p->context_buffer);
+    free(p->splits);
+    free(p->graph_inputs);
+    free(p);
+}
+
+// A spare plan is an optimization (one kept graph per slot). When host memory runs out (Windows commit limit, GH #180)
+// return NULL so ggml_backend_sched_plan_select reports false and the caller keeps using the current plan, instead of
+// aborting the process.
 static struct ggml_backend_sched_plan * ggml_backend_sched_plan_new(ggml_backend_sched_t sched) {
     struct ggml_backend_sched_plan * p = (struct ggml_backend_sched_plan *) calloc(1, sizeof(struct ggml_backend_sched_plan));
     if (!p) {
         return NULL;
     }
     const size_t graph_size = sched->graph_size_cfg;
-    p->hash_set = ggml_hash_set_new(graph_size);
-    p->hv_tensor_backend_ids = (int *) malloc(p->hash_set.size * sizeof(p->hv_tensor_backend_ids[0]));
-    p->hv_tensor_copies      = (ggml_tensor **) malloc(p->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
-    p->hv_tensor_requires_copy = (bool *) malloc(p->hash_set.size * sizeof(p->hv_tensor_requires_copy[0]));
+    // the hash set by hand: ggml_hash_set_new aborts when malloc fails
+    const size_t hash_size = ggml_hash_size(graph_size);
+    p->hash_set.size = hash_size;
+    p->hash_set.keys = (struct ggml_tensor **) malloc(hash_size * sizeof(struct ggml_tensor *));
+    p->hash_set.used = (ggml_bitset_t *) calloc(ggml_bitset_size(hash_size), sizeof(ggml_bitset_t));
+    p->hv_tensor_backend_ids = (int *) malloc(hash_size * sizeof(p->hv_tensor_backend_ids[0]));
+    p->hv_tensor_copies      = (ggml_tensor **) malloc(hash_size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+    p->hv_tensor_requires_copy = (bool *) malloc(hash_size * sizeof(p->hv_tensor_requires_copy[0]));
     const size_t nodes_size = graph_size + graph_size*GGML_SCHED_MAX_SPLIT_INPUTS*2;
     p->node_backend_ids      = (int *) calloc(nodes_size, sizeof(p->node_backend_ids[0]));
     p->leaf_backend_ids      = (int *) calloc(nodes_size, sizeof(p->leaf_backend_ids[0]));
@@ -4678,8 +4702,27 @@ static struct ggml_backend_sched_plan * ggml_backend_sched_plan_new(ggml_backend
     p->splits = (ggml_backend_sched_split *) calloc(p->splits_capacity, sizeof(p->splits[0]));
     p->graph_inputs_capacity = GGML_SCHED_MAX_SPLIT_INPUTS;
     p->graph_inputs = (struct ggml_tensor **) calloc(p->graph_inputs_capacity, sizeof(struct ggml_tensor *));
-    GGML_ASSERT(p->hv_tensor_backend_ids && p->hv_tensor_copies && p->hv_tensor_requires_copy && p->node_backend_ids && p->leaf_backend_ids &&
-            p->prev_node_backend_ids && p->prev_leaf_backend_ids && p->context_buffer && p->splits && p->graph_inputs);
+    const size_t plan_bytes = hash_size * (sizeof(struct ggml_tensor *) + sizeof(int) + sizeof(bool) +
+                sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *)) +
+            4 * nodes_size * sizeof(int) + p->context_buffer_size;
+    if (!(p->hash_set.keys && p->hash_set.used && p->hv_tensor_backend_ids && p->hv_tensor_copies &&
+            p->hv_tensor_requires_copy && p->node_backend_ids && p->leaf_backend_ids && p->prev_node_backend_ids &&
+            p->prev_leaf_backend_ids && p->context_buffer && p->splits && p->graph_inputs)) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            GGML_LOG_WARN("%s: out of host memory for a spare graph plan (%.1f MiB, graph size %zu); "
+                    "keeping the current plan (slower, not fatal)\n", __func__, plan_bytes / (1024.0 * 1024.0), graph_size);
+        }
+        ggml_backend_sched_plan_free_partial(p);
+        return NULL;
+    }
+    {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            GGML_LOG_INFO("%s: spare graph plan uses %.1f MiB of host memory (graph size %zu)\n", __func__,
+                    plan_bytes / (1024.0 * 1024.0), graph_size);
+        }
+    }
     p->is_reset = false;
     p->is_alloc = false;
     return p;
