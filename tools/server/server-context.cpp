@@ -10450,6 +10450,14 @@ private:
                                             slot.prompt_checkpoint_restored = true;
                                             slot.loop_guard = {};
                                             SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024);
+                                            if (getenv("LLAMA_GH171_DIAG")) {
+                                                SLT_WRN(slot, "[GH171DIAG] restored checkpoint pos %d..%d n_tokens %" PRId64 " (n_prefix %d, n_past %d, pos_next %d, sj_end tgt %d dft %d, %zu ckpts) tgt mem %d..%d\n",
+                                                        it->pos_min, it->pos_max, it->n_tokens, n_prefix, n_past, pos_next,
+                                                        llama_sj_kvarn_ckpt_sealed_end(it->data_tgt.data(), it->data_tgt.size(), nullptr),
+                                                        it->data_dft.empty() ? -2 : llama_sj_kvarn_ckpt_sealed_end(it->data_dft.data(), it->data_dft.size(), nullptr),
+                                                        slot.prompt.checkpoints.size(),
+                                                        llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id), llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
+                                            }
                                         } catch (const std::exception & err) {
                                             SLT_WRN(slot, "invalid context checkpoint: %s; reprocessing the prompt\n", err.what());
                                             slot.prompt_clear();
@@ -10640,6 +10648,13 @@ private:
                     // server here; drop the cached prompt and read it again instead. LLAMA_SERVER_SEQRM_FATAL=1 keeps the abort.
                     {
                         const char * who = "target";
+                        if (getenv("LLAMA_GH171_DIAG")) {
+                            SLT_WRN(slot, "[GH171DIAG] cut at p0 %d (cached %d, restored %d) tgt mem %d..%d dft mem %d..%d\n", p0, slot.prompt.n_tokens(),
+                                    (int) slot.prompt_checkpoint_restored,
+                                    llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id), llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id),
+                                    ctx_dft ? llama_memory_seq_pos_min(llama_get_memory(ctx_dft), slot.id) : -2,
+                                    ctx_dft ? llama_memory_seq_pos_max(llama_get_memory(ctx_dft), slot.id) : -2);
+                        }
                         if (!slot.mem.try_seq_rm(slot.id, p0, -1, &who)) {
                             static const bool seqrm_fatal = [] {
                                 const char * e = getenv("LLAMA_SERVER_SEQRM_FATAL");
