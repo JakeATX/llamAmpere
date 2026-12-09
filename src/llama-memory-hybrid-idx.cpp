@@ -4099,6 +4099,13 @@ void llama_memory_hybrid_idx::state_read_idx_ring_tail(llama_io_read_i & io, lla
         pc = { pos, cell };
         live = live && cell < cells.size() && !cells.is_empty(cell) && cells.pos_get(cell) == pos && cells.seq_has(cell, seq_id);
     }
+    // a slot may only be taken back from a cell the cut removes: one of this sequence alone, after the checkpoint's end
+    const uint32_t last = tail.empty() ? 0u : tail.back().second;
+    for (const auto & pc : tail) {
+        const uint32_t owner = live ? mem_idx->idx_ring_slot_cell(strm, pc.second) : UINT32_MAX;
+        live = live && (owner == UINT32_MAX || owner == pc.second ||
+                (owner > last && owner < cells.size() && !cells.is_empty(owner) && cells.seq_has(owner, seq_id) && cells.seq_count(owner) == 1));
+    }
     // all rows are read before any is written: a corrupt section leaves the ring as it was
     std::vector<std::vector<uint8_t>> rows(lids.size());
     for (size_t l = 0; l < lids.size(); ++l) {

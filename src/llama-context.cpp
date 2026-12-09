@@ -16786,7 +16786,7 @@ size_t llama_context::ckpt_capture::blob_size() const {
 }
 
 size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
-    if (ckpt_sel >= 0 && seq_id == ckpt_seq && flags == LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) {
+    if (ckpt_sel >= 0 && seq_id == ckpt_seq && (flags & ~LLAMA_STATE_SEQ_FLAGS_IDX_TAIL) == LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) { // [GH171] the captured blob has no tail section
         return ckpt_caps[ckpt_sel].blob_size();
     }
 
@@ -16898,7 +16898,7 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     if (pipe_inject_pending) {
         synchronize();
     }
-    if (ckpt_sel >= 0 && seq_id == ckpt_seq && flags == LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) {
+    if (ckpt_sel >= 0 && seq_id == ckpt_seq && (flags & ~LLAMA_STATE_SEQ_FLAGS_IDX_TAIL) == LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) { // [GH171] the captured blob has no tail section
         const auto & capture = ckpt_caps[ckpt_sel];
         if (size < capture.blob_size()) {
             LLAMA_LOG_ERROR("%s: error saving state: unexpectedly reached end of buffer\n", __func__);
