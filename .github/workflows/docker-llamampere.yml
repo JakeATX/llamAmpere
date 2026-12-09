@@ -1,6 +1,7 @@
 name: llamAmpere Docker image
 
-# Manual only. Builds .devops/llamampere-cuda.Dockerfile for the chosen ref.
+# Manual only. Builds .devops/llamampere-cuda.Dockerfile for the chosen ref, in both CPU
+# baseline variants (avx2 default and ivybridge).
 # Nothing is published unless the "push" input is set to true.
 
 on:
@@ -23,14 +24,17 @@ permissions:
   contents: read
   packages: write
 
-concurrency:
-  group: docker-llamampere-${{ inputs.ref }}
-  cancel-in-progress: false
-
 jobs:
   server-cuda12:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu_baseline: [avx2, ivybridge]
+    concurrency:
+      group: docker-llamampere-${{ inputs.ref }}-${{ matrix.cpu_baseline }}
+      cancel-in-progress: false
     steps:
       - name: Free disk space
         run: |
@@ -50,8 +54,10 @@ jobs:
           owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           ref_tag=$(echo "${{ inputs.ref }}" | tr '/' '-' | tr -c 'A-Za-z0-9._\n-' '-')
           image=ghcr.io/${owner}/llamampere
+          tag_suffix=""
+          if [ "${{ matrix.cpu_baseline }}" != "avx2" ]; then tag_suffix="-${{ matrix.cpu_baseline }}"; fi
           echo "image=${image}" >> "$GITHUB_OUTPUT"
-          echo "tags=${image}:server-cuda12-${ref_tag}" >> "$GITHUB_OUTPUT"
+          echo "tags=${image}:server-cuda12-${ref_tag}${tag_suffix}" >> "$GITHUB_OUTPUT"
           echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
@@ -74,6 +80,7 @@ jobs:
           target: server
           build-args: |
             CUDA_ARCH=${{ inputs.cuda_arch }}
+            CPU_BASELINE=${{ matrix.cpu_baseline }}
             BUILD_JOBS=4
             APP_VERSION=${{ inputs.ref }}
             APP_REVISION=${{ steps.meta.outputs.revision }}

@@ -11,6 +11,10 @@
 #
 # The build matches the Linux release package: CUDA 12.4, g++-13 on Ubuntu 22.04, shared libraries with
 # RUNPATH $ORIGIN, x86-64 AVX2/FMA/F16C CPU paths (no -march=native), no NCCL.
+#
+# CPU_BASELINE (default avx2) selects the ggml-cpu instruction baseline:
+#   avx2       AVX2+FMA+F16C+BMI2; needs a >= Haswell / Zen1 CPU.
+#   ivybridge  SSE4.2+AVX+F16C (ggml's "ivybridge" variant); e.g. Xeon E5-2600 v2.
 
 ARG UBUNTU_VERSION=22.04
 ARG CUDA_VERSION=12.4.1
@@ -19,6 +23,8 @@ FROM docker.io/nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS buil
 
 # 86 = RTX 30-series / A-series workstation cards; add 80 for A100 ("80;86").
 ARG CUDA_ARCH=86
+# CPU baseline (see header comment).
+ARG CPU_BASELINE=avx2
 # Parallel compile jobs; the CUDA kernels need about 2 GB of RAM per job.
 ARG BUILD_JOBS=8
 
@@ -41,11 +47,17 @@ ENV CC=gcc-13 CXX=g++-13 CUDAHOSTCXX=g++-13
 WORKDIR /app
 COPY . .
 
-RUN cmake -S . -B build -G Ninja \
+RUN set -e; \
+    case "${CPU_BASELINE}" in \
+        avx2)      GGML_CPU_FLAGS="-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON" ;; \
+        ivybridge)  GGML_CPU_FLAGS="-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_F16C=ON -DGGML_AVX=ON -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_BMI2=OFF" ;; \
+        *) echo "unknown CPU_BASELINE '${CPU_BASELINE}' (expected avx2 or ivybridge)" >&2; exit 1 ;; \
+    esac; \
+    cmake -S . -B build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DGGML_CUDA=ON \
       -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}" \
-      -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
+      ${GGML_CPU_FLAGS} \
       -DGGML_CUDA_NCCL=OFF \
       -DBUILD_SHARED_LIBS=ON \
       -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
