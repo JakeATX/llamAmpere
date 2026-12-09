@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 #ifndef _WIN32
@@ -1093,6 +1094,37 @@ static void test_qwen4_dflash2_default() {
         parse(opts, p);
         assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
         assert(!p.speculative.auto_qwen4_dflash2);
+    }
+
+    // 5b. MTPSHORT (LLAMA_QWEN4_MTP_CTX_MAX): short slot context keeps built-in MTP; off by default; n_ctx 0 keeps DFlash 2
+    {
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+        common_params p;
+        parse({"-c", "65536"}, p);
+        assert(common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1)); // unset = off
+        setenv("LLAMA_QWEN4_MTP_CTX_MAX", "98304", 1);
+        common_params q;
+        parse({"-c", "65536"}, q);
+        assert(!common_speculative_apply_qwen4_dflash2_default(q, 1, 24576, 1));
+        assert(!q.speculative.auto_qwen4_dflash2);
+        assert(getenv("LLAMA_UB_SMALL_CARD_CAP") && strcmp(getenv("LLAMA_UB_SMALL_CARD_CAP"), "0") == 0);
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+        common_params r;
+        parse({"-c", "131072"}, r);
+        assert(common_speculative_apply_qwen4_dflash2_default(r, 1, 24576, 1)); // above the limit
+        common_params z;
+        parse({}, z);
+        assert(common_speculative_apply_qwen4_dflash2_default(z, 1, 24576, 1)); // n_ctx 0 = model max
+        setenv("LLAMA_QWEN4_MTP_CTX_MAX", "64k", 1);
+        common_params v;
+        parse({"-c", "65536"}, v);
+        assert(common_speculative_apply_qwen4_dflash2_default(v, 1, 24576, 1)); // invalid = off
+        setenv("LLAMA_QWEN4_MTP_CTX_MAX", "0", 1);
+        common_params k;
+        parse({"-c", "65536"}, k);
+        assert(common_speculative_apply_qwen4_dflash2_default(k, 1, 24576, 1)); // 0 = off
+        unsetenv("LLAMA_QWEN4_MTP_CTX_MAX");
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
     }
 
     // 6. Kill switches & explicit overrides preserved
