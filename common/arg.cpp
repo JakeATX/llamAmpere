@@ -582,7 +582,7 @@ static void common_ink_kv44_default(common_params & params) {
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         }
-        if (!common_gguf_qsa_clock_capable(info) && !params.kv_gpu_tokens_set) {
+        if ((!common_gguf_qsa_clock_capable(info) || params.split_mode == LLAMA_SPLIT_MODE_TENSOR) && !params.kv_gpu_tokens_set) {
             params.kv_gpu_tokens = 0;
         }
         LOG_INF("%s: Qwen4: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 = F16)\n", __func__);
@@ -1453,6 +1453,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 kv_explicit("--sjkvarn-bits-k") || kv_explicit("--sjkvarn-bits-v");
         if (!params.model.path.empty() && !params.kv_cache_type_explicit) {
             common_ink_kv44_default(params);
+        }
+        // Under -sm tensor, QSA layers sit on a Meta device and do not use single-card resident KV;
+        // clear the implicit --kv-gpu-tokens default so -sm tensor runs cleanly out of the box.
+        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && !params.kv_gpu_tokens_set) {
+            params.kv_gpu_tokens = 0;
         }
     }
 

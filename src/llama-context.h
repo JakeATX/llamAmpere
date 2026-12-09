@@ -157,6 +157,7 @@ struct llama_context {
     float * get_embeddings_layer_inp(uint32_t lid);
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
+    ggml_tensor * get_layer_inp_dev_for_dev(ggml_backend_dev_t dev) const;
     int32_t       get_layer_inp_dev_rows() const { return layer_inp_dev ? (int32_t) layer_inp_dev->ne[1] : 0; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
     ggml_backend_dev_t get_h_nextn_dev_dev() const { return h_nextn_dev_dev; }
@@ -450,6 +451,8 @@ private:
     bool h_nextn_dev_alloc();
 
     ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
+    ggml_backend_dev_t layer_inp_reader_dev() const;
+    ggml_tensor * resolve_layer_inp_src() const;
 
     //
     // graph

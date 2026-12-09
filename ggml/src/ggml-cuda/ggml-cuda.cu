@@ -9,6 +9,7 @@
 #include "ggml-alloc-impl.h"
 
 #include "ggml-cuda/allreduce.cuh"
+#include "ggml-cuda/allreduce-p2p.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/q4p-mu.cuh"
 #include "ggml-cuda/q4p-round.cuh"
@@ -522,7 +523,10 @@ static bool ggml_cuda_fusion_disabled() {
 }
 
 static bool ggml_cuda_p2p_enabled() {
-    static const bool enabled = ggml_cuda_env_set("GGML_CUDA_P2P");
+    static const bool enabled = []() {
+        const char * env = getenv("GGML_CUDA_P2P");
+        return env != nullptr && std::strcmp(env, "0") != 0;
+    }();
     return enabled;
 }
 
@@ -762,6 +766,10 @@ static bool ggml_cuda_p2p_probe_pair(int a, int b) {
 // true when the probe found the peer path between two physical devices broken (peer access was disabled for them)
 static bool ggml_cuda_peer_broken(int a, int b) {
     return a >= 0 && b >= 0 && a < GGML_CUDA_MAX_DEVICES && b < GGML_CUDA_MAX_DEVICES && ggml_cuda_peer_broken_tab[a][b];
+}
+
+bool ggml_cuda_is_peer_broken(int a, int b) {
+    return ggml_cuda_peer_broken(a, b);
 }
 
 static bool ggml_cuda_p2p_probe_off() {
@@ -1017,7 +1025,23 @@ static ggml_cuda_device_info ggml_cuda_init() {
     }
 #if defined(GGML_USE_NCCL)
     else {
-        ggml_cuda_p2p_probe_nccl(info);
+        const char * p2p_env = getenv("GGML_CUDA_P2P");
+        const bool p2p_forced_off = (p2p_env != nullptr && std::strcmp(p2p_env, "0") == 0);
+        if (p2p_forced_off) {
+#if defined(_WIN32)
+            _putenv_s("NCCL_P2P_DISABLE", "1");
+#else
+            setenv("NCCL_P2P_DISABLE", "1", 1);
+#endif
+        } else {
+            const char * ar_env  = getenv("GGML_CUDA_ALLREDUCE");
+            const bool ar_internal = (ar_env != nullptr && std::strcmp(ar_env, "internal") == 0);
+            const char * ar_p2p_env = getenv("GGML_CUDA_AR_P2P");
+            const bool ar_p2p_forced = (!ar_env && ar_p2p_env != nullptr && std::atoi(ar_p2p_env) == 2);
+            if (!ar_internal && !ar_p2p_forced) {
+                ggml_cuda_p2p_probe_nccl(info);
+            }
+        }
     }
 #endif // defined(GGML_USE_NCCL)
 
@@ -1282,10 +1306,18 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             // the memory allocation handle is no longer needed after mapping
             CU_CHECK(cuMemRelease(handle));
 
-            // VMM Bug fix for P2P access if GGML_CUDA_P2P is set, or if NCCL build
-            bool use_peer_access = ggml_cuda_p2p_enabled();
+            // VMM Bug fix for P2P access if GGML_CUDA_P2P is set, or if NCCL build (unless GGML_CUDA_P2P=0 or internal AR)
+            const char * p2p_env = getenv("GGML_CUDA_P2P");
+            const bool p2p_forced_off = (p2p_env != nullptr && std::strcmp(p2p_env, "0") == 0);
+            const char * ar_env  = getenv("GGML_CUDA_ALLREDUCE");
+            const bool ar_internal = (ar_env != nullptr && std::strcmp(ar_env, "internal") == 0);
+            const char * ar_p2p_env = getenv("GGML_CUDA_AR_P2P");
+            const bool ar_p2p_forced = (!ar_env && ar_p2p_env != nullptr && std::atoi(ar_p2p_env) == 2);
+            bool use_peer_access = !p2p_forced_off && ggml_cuda_p2p_enabled();
 #if defined(GGML_USE_NCCL)
-            use_peer_access = true;
+            if (!p2p_forced_off && !ar_internal && !ar_p2p_forced) {
+                use_peer_access = true;
+            }
 #endif // defined(GGML_USE_NCCL)
 
             if (use_peer_access) {
@@ -2706,7 +2738,6 @@ static bool ggml_backend_cuda_comm_allreduce_internal(
                            __func__, i, tensors[i]->data, (int) type, ne);
             return false;
         }
-        GGML_ASSERT((ggml_nbytes(tensors[i]) & 0xF) == 0);
     }
 
     return ggml_cuda_ar_allreduce(comm_ctx->ar_pipeline, comm_ctx->backends.data(), tensors);
@@ -2759,6 +2790,11 @@ static void ggml_backend_cuda_comm_init_internal(ggml_backend_cuda_comm_context 
 
     // Clear sticky CUDA error from the failed init.
     (void) cudaGetLastError();
+    const char * ar_p2p = getenv("GGML_CUDA_AR_P2P");
+    if (ar_p2p != nullptr && std::atoi(ar_p2p) == 2) {
+        GGML_ABORT("GGML_CUDA_AR_P2P=2 requested, but internal AllReduce pipeline failed to initialize (%zu devices)",
+                   ret->dev_ids.size());
+    }
     GGML_LOG_WARN("internal AllReduce init failed (n_devices != 2?); "
                   "falling back to meta-backend butterfly\n");
     ggml_backend_cuda_comm_init_none(ret);
@@ -2815,19 +2851,28 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
     }
 
     const char * env = getenv("GGML_CUDA_ALLREDUCE");
+    const char * ar_p2p = getenv("GGML_CUDA_AR_P2P");
+    const bool req_p2p_strict = (ar_p2p != nullptr && std::atoi(ar_p2p) == 2);
     if (!env) {
-        // Platform default: Linux uses NCCL, otherwise (generally Windows) internal
+        if (req_p2p_strict) {
+            // Explicit GGML_CUDA_AR_P2P=2 requires TSPLIT-P2P-1STAGE verification via the internal pipeline.
+            ggml_backend_cuda_comm_init_internal(ret);
+        } else {
+            // Platform default: Linux uses NCCL, otherwise (generally Windows) internal
 #if defined(__linux__)
-        ggml_backend_cuda_comm_init_nccl(ret);
+            ggml_backend_cuda_comm_init_nccl(ret);
 #else
-        ggml_backend_cuda_comm_init_internal(ret);
+            ggml_backend_cuda_comm_init_internal(ret);
 #endif // defined(__linux__)
+        }
     } else {
         std::string env_str(env);
-        if (env_str == "nccl") {
-            ggml_backend_cuda_comm_init_nccl(ret);
-        } else if (env_str == "internal") {
+        if (env_str == "internal") {
             ggml_backend_cuda_comm_init_internal(ret);
+        } else if (req_p2p_strict) {
+            GGML_ABORT("GGML_CUDA_AR_P2P=2 requested, but GGML_CUDA_ALLREDUCE=%s bypasses internal P2P AllReduce", env);
+        } else if (env_str == "nccl") {
+            ggml_backend_cuda_comm_init_nccl(ret);
         } else if (env_str == "none") {
             ggml_backend_cuda_comm_init_none(ret);
         } else {

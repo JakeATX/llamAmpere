@@ -42,7 +42,8 @@ public:
                             /* the indexer cache exists only if this is given */
     const layer_filter_cb & filter_idx,
       llama_sj_kvarn_config   sj_kvarn = llama_sj_kvarn_config(),
-                   uint32_t   idx_ring_win = 512);
+                   uint32_t   idx_ring_win = 512,
+         ggml_backend_dev_t   dev_override = nullptr);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();

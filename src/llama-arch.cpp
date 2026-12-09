@@ -1881,7 +1881,6 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_KIMI_K31:
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_QWEN3TTS:
-        case LLM_ARCH_QWEN4EXP: // tensor split was never run on this arch (MoE arena/cache are single-device); refuse cleanly
         case LLM_ARCH_LIMITE:
             return false;
         default:

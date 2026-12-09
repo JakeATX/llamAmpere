@@ -33,6 +33,8 @@ GGML_BACKEND_API bool ggml_cuda_ar_allreduce(
 // never equals last_slot (1 or 2). Eager lockstep ARs stay in slots {1, 2}, so
 // eager <-> graph replay transitions need no host sync. No-ops when lockstep is off.
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_lockstep(const ggml_cuda_ar_pipeline * pipeline);
+GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_p2p(const ggml_cuda_ar_pipeline * pipeline);
+GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_q8(const ggml_cuda_ar_pipeline * pipeline);
 
 // Bounded peer wait (GGML_CUDA_AR_TIMEOUT_MS=<ms>, default off): bitmask of ranks
 // whose AR kernel gave up waiting for the peer (bits 0-7 chunked kernel, 8-15

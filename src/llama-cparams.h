@@ -116,6 +116,7 @@ struct llama_cparams {
 
     // Mirrored copy of ctx_other's Meta-split output head for DFlash/DSpine drafters under -sm tensor.
     struct ggml_tensor * output_dev = nullptr;
+    struct ggml_tensor * output_s_dev = nullptr;
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;

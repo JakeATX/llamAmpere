@@ -20,6 +20,7 @@
 #include <random>
 #include <vector>
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -937,11 +938,15 @@ static void test_qwen4_dflash2_default() {
     const std::string df2_q5 = dir + "/Qwen4-35B-A3B-Dflash2-Q5_K_M.gguf";
     const std::string df2_glob = dir + "/Qwen4-35B-A3B-Dflash2-IQ4_XS.gguf";
 
-    auto write_qwen4 = [&](const std::string & path) {
+    auto write_qwen4 = [&](const std::string & path, uint32_t n_expert = 256) {
         auto * metadata = gguf_init_empty();
         gguf_set_val_str(metadata, "general.architecture", "qwen4exp");
+        gguf_set_val_u32(metadata, "qwen4exp.embedding_length", 2048);
         gguf_set_val_u32(metadata, "qwen4exp.block_count", 41);
         gguf_set_val_u32(metadata, "qwen4exp.nextn_predict_layers", 1);
+        if (n_expert > 0) {
+            gguf_set_val_u32(metadata, "qwen4exp.expert_count", n_expert);
+        }
         ggml_init_params gp = {ggml_tensor_overhead(), nullptr, true};
         auto * ctx = ggml_init(gp);
         assert(ctx);
@@ -952,10 +957,15 @@ static void test_qwen4_dflash2_default() {
         gguf_free(metadata);
         ggml_free(ctx);
     };
-    auto write_df2 = [&](const std::string & path, uint32_t topk) {
+    auto write_df2 = [&](const std::string & path, uint32_t topk, bool with_layers = true, uint32_t last_layer = 36) {
         auto * metadata = gguf_init_empty();
         gguf_set_val_str(metadata, "general.architecture", "dflash");
         gguf_set_val_u32(metadata, "dflash.block_size", 8);
+        gguf_set_val_u32(metadata, "dflash.embedding_length", 2048);
+        if (with_layers) {
+            const uint32_t layers[] = {20, 24, 28, 32, last_layer};
+            gguf_set_arr_data(metadata, "dflash.target_layers", GGUF_TYPE_UINT32, layers, 5);
+        }
         if (topk > 0) {
             gguf_set_val_u32(metadata, "dflash.selector_top_k", topk);
         }
@@ -984,9 +994,18 @@ static void test_qwen4_dflash2_default() {
         assert(!p.speculative.has_dft());
     }
 
-    // 2. Invalid companion (selector_top_k == 0) rejected -> fallback to MTP
+    // 2. Invalid companion (selector_top_k == 0 or missing/out-of-range target_layers) rejected; final-state (block_count) allowed
     write_df2(df2_q5, 0);
     assert(common_speculative_find_qwen4_dflash2_companion(model).empty());
+    assert(unlink(df2_q5.c_str()) == 0);
+    write_df2(df2_q5, 16, false);
+    assert(common_speculative_find_qwen4_dflash2_companion(model).empty());
+    assert(unlink(df2_q5.c_str()) == 0);
+    write_df2(df2_q5, 16, true, 42);
+    assert(common_speculative_find_qwen4_dflash2_companion(model).empty());
+    assert(unlink(df2_q5.c_str()) == 0);
+    write_df2(df2_q5, 16, true, 41);
+    assert(common_speculative_find_qwen4_dflash2_companion(model) == df2_q5);
     assert(unlink(df2_q5.c_str()) == 0);
 
     // 3. Glob companion discovery (Dflash2-IQ4_XS.gguf when Q5_K_M absent), then Q5_K_M takes priority
@@ -994,6 +1013,20 @@ static void test_qwen4_dflash2_default() {
     assert(common_speculative_find_qwen4_dflash2_companion(model) == df2_glob);
     write_df2(df2_q5, 16);
     assert(common_speculative_find_qwen4_dflash2_companion(model) == df2_q5);
+
+    // 3b. Future dense Qwen4 target (no expert_count) rejects Qwen4-35B-A3B DFlash2 companion
+    {
+        const std::string dense_dir = dir + "/dense";
+        assert(mkdir(dense_dir.c_str(), 0755) == 0);
+        const std::string dense_m = dense_dir + "/Qwen4-Dense.gguf";
+        const std::string dense_df = dense_dir + "/Qwen4-35B-A3B-Dflash2-Q5_K_M.gguf";
+        write_qwen4(dense_m, 0);
+        write_df2(dense_df, 16, true);
+        assert(common_speculative_find_qwen4_dflash2_companion(dense_m).empty());
+        assert(unlink(dense_df.c_str()) == 0);
+        assert(unlink(dense_m.c_str()) == 0);
+        assert(rmdir(dense_dir.c_str()) == 0);
+    }
 
     // 4. 24 GB card (-np 1): auto-enables DFlash2 + q4df49k + copy-json + copy-first 7 + probabilistic
     {
@@ -1025,13 +1058,28 @@ static void test_qwen4_dflash2_default() {
         assert(p.speculative.copy_first == 0);
     }
 
-    // 4b. Multi-GPU split (>1 GPU) skips auto-DFlash 2 cleanly to avoid device placement mismatch
+    // 4b. Multi-GPU split keeps built-in MTP by default (MCARD083 flag-off); LLAMA_QWEN4_DFLASH2_MULTIGPU=1 auto-enables
+    //     DFlash 2 onto a secondary card; smaller GPUs or -np > 1 skip cleanly either way
     {
         common_params p;
         parse({}, p);
         assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 2));
         assert(!p.speculative.auto_qwen4_dflash2);
     }
+    setenv("LLAMA_QWEN4_DFLASH2_MULTIGPU", "1", 1);
+    {
+        common_params p;
+        parse({}, p);
+        assert(common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 2));
+        assert(p.speculative.auto_qwen4_dflash2);
+    }
+    {
+        common_params p;
+        parse({"-np", "2"}, p);
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 2));
+        assert(!p.speculative.auto_qwen4_dflash2);
+    }
+    unsetenv("LLAMA_QWEN4_DFLASH2_MULTIGPU");
 
     // 5. Small cards (8/10/12 GB) + CPU-only (0 MiB) + CPU offload (-ngl 0 / --cpu-moe) -> skip DFlash2
     for (size_t mib : {size_t(0), size_t(8192), size_t(10240), size_t(12288)}) {

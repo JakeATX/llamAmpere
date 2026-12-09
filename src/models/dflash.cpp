@@ -1926,7 +1926,7 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
                     "DFlash decoder requires the target model's output projection");
         }
         output   = cparams.output_dev ? cparams.output_dev : model_other->output;
-        output_s = model_other->output_s;
+        output_s = cparams.output_s_dev ? cparams.output_s_dev : model_other->output_s;
     }
 
     // [DSPINE2] DSpine / DFlash2 with a draft vocabulary shortlist: every block row scores only the shortlisted rows

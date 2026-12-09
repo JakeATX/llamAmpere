@@ -3001,6 +3001,13 @@ struct llama_model_qwen4exp : public llama_model_base {
         graph(const llm_graph_params & params, no_build) :
             llm_build_delta_net_base(params) {}
 
+        // [GRAPH] host_layer -> lw(il) helper lets graph_mtp alias remapped single-card weights cleanly
+        int mtp_layer_il = -1;
+        llama_layer mtp_layer_remapped {};
+        const llama_layer & lw(int il) const {
+            return il == mtp_layer_il ? mtp_layer_remapped : model.layers[il];
+        }
+
         // [HCFUSED] keep the unfused mix (B1 FFN phases hand the raw injection product to another graph)
         bool hc_fused_blocked = false;
 
