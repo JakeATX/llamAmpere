@@ -480,6 +480,8 @@ public:
     void        sampler_reserve_check();
     bool        sampler_set_dirty = false;
     std::string sampler_sig_reserved;
+    // [P35-SAMPSIG] every sampler signature a reserve has measured in this context (LLAMA_P35_SAMPSIG=1)
+    std::vector<std::string> sampler_sigs_measured;
 
     // parse a `llama-mtp-vocab-v1` map and upload it to the head's device (throws on error)
     // the last `n_hot` entries become adaptive slots, see llama_draft_vocab_observe/refresh
