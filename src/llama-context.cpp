@@ -1355,6 +1355,16 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     ubdefault = !(ubdef && ubdef[0] == '0');
     dynamic_ubatch = ubdefault ? (!ladder || !ladder[0] || strcmp(ladder, "0") != 0) : (ladder && strcmp(ladder, "1") == 0);
 
+    // fork SMALLCARD-TOTAL (Jake 12-09): a card is "small" by its TOTAL VRAM (< LLAMA_SMALL_CARD_TOTAL_MIB, default
+    // 23,552 MiB), never by the MiB left free after the weights: a 24 GB card holding a 20 GB file has ~5 GB free and was
+    // treated as a 10 GB card (ub 4096 -> 2048, lean prompt, prompt host carry + async + keep auto). On 24 GB none of the
+    // small-card rules below fire and the dynamic ub ladder decides (ceiling 4096, KV-loan gives VRAM back); real 8/10/12 GB
+    // cards keep the free-MiB rules unchanged. LLAMA_SMALL_CARD_TOTAL_MIB=0 restores the old free-MiB-only test.
+    const auto card_is_small_total = [](size_t total) {
+        static const long long lim = [] { const char * e = getenv("LLAMA_SMALL_CARD_TOTAL_MIB"); return e ? atoll(e) : 23552LL; }();
+        return lim <= 0 || (total > 0 && (long long) (total >> 20) < lim);
+    };
+
     // fork: small-card prompt ubatch. An MoE model asked for -ub > 6144 on a card with less than
     // LLAMA_UB_SMALL_CARD_FREE_MIB (default 14336) free here (after the weights, before KV and the expert cache;
     // a 12 GB card is ~8 GB here, a 24 GB card ~20 GB) runs -ub 6144: the 12 GB measured pick (one layer-major pass
@@ -1372,7 +1382,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
             const char * e = getenv("LLAMA_UB_SMALL_CARD_FREE_MIB");
             ggml_backend_dev_memory(model.devices[0].dev, &free, &total);
-            lean = (free >> 20) < (size_t) (e ? atoll(e) : 14336);
+            lean = card_is_small_total(total) && (free >> 20) < (size_t) (e ? atoll(e) : 14336);
         }
 #ifdef _WIN32
         _putenv_s("LLAMA_LEAN_PROMPT", lean ? "1" : "0");
@@ -1420,7 +1430,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 #endif
                 }
             };
-            if ((free >> 20) < (size_t) (lim ? atoll(lim) : 14336)) {
+            if (card_is_small_total(total) && (free >> 20) < (size_t) (lim ? atoll(lim) : 14336)) {
                 const bool is_tiny = (free >> 20) < (size_t) (tiny ? atoll(tiny) : 6400);
                 set_unset("LLAMA_B1_HOST_CARRY", "1");
                 set_unset("LLAMA_B1_HOST_CARRY_ASYNC", "1");
@@ -1440,15 +1450,16 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         static const size_t tiny_mib = [] { const char * e = getenv("LLAMA_UB_TINY_CARD_FREE_MIB"); return (size_t) (e ? atoll(e) : 6400); }();
         size_t free = 0, total = 0;
         ggml_backend_dev_memory(model.devices[0].dev, &free, &total);
+        const bool small_total = card_is_small_total(total);
         small_prompt_card = ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
-                ((total > 0 && (total >> 20) < 23552) || (free >> 20) < lim_mib);
+                ((total > 0 && (total >> 20) < 23552) || (small_total && (free >> 20) < lim_mib));
         const bool adaptive = llama_b1::adaptive_passes_enabled(small_prompt_card);
         const char * layer_major = getenv("LLAMA_B1");
         const char * packed = getenv("LLAMA_B1_FFN");
         const bool adaptive_legacy = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && adaptive &&
                 layer_major && atoi(layer_major) > 0 && (!packed || atoi(packed) == 0);
         // fork: adaptive B1 keeps the requested size until its layer scratch fit fails.
-        if (cparams.n_ubatch > 2048 && cap_on && !adaptive_legacy && ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU && (free >> 20) < lim_mib) {
+        if (cparams.n_ubatch > 2048 && cap_on && !adaptive_legacy && ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU && small_total && (free >> 20) < lim_mib) {
             // 10 GB uses 2048; the legacy 12 GB path keeps 6144.
             const uint32_t cap = small_plan_file && (free >> 20) < tiny_mib ? 2048 : 6144;
             if (cparams.n_ubatch > cap) {
