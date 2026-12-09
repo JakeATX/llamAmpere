@@ -21418,7 +21418,11 @@ static bool ggml_cuda_q4_aux_stream_enabled() {
         const bool v = !ggml_cuda_pool_debug_enabled() &&
                ggml_cuda_env_enabled_default("GGML_CUDA_Q4_AUX_STREAM", true);
         // the value actually used (fixed at first use); -sm tensor sets GGML_CUDA_Q4_AUX_STREAM=0 at arg parsing
-        GGML_LOG_WARN("[Q4-AUX] aux-stream overlap plan %s for this process\n", v ? "ON" : "OFF");
+        if (v) {
+            GGML_LOG_INFO("[Q4-AUX] aux-stream overlap plan ON for this process\n");
+        } else {
+            GGML_LOG_WARN("[Q4-AUX] aux-stream overlap plan OFF for this process\n");
+        }
         return v;
     }();
     return on;
