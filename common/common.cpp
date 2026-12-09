@@ -3499,17 +3499,10 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
 }
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
-    // -sm tensor + the CUDA Q4 aux-stream overlap plan (shared-expert / QKV / GDN side runs) corrupts Qwen4 output with
-    // speculative decoding at -np >= 3 (garbled text on 2x RTX 3090; clean with the aux stream off or with no drafter).
-    // Until the side-stream plan is fenced against the tensor-split AllReduce, keep it off under -sm tensor unless the
-    // user sets GGML_CUDA_Q4_AUX_STREAM explicitly. Read lazily by ggml-cuda at the first graph, so setting it here works.
-    if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && getenv("GGML_CUDA_Q4_AUX_STREAM") == nullptr) {
-#ifdef _WIN32
-        _putenv_s("GGML_CUDA_Q4_AUX_STREAM", "0");
-#else
-        setenv("GGML_CUDA_Q4_AUX_STREAM", "0", 0);
-#endif
-        COM_INF("%s: -sm tensor: Q4 aux-stream overlap off (GGML_CUDA_Q4_AUX_STREAM=1 forces it on)\n", __func__);
+    if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        // the guard itself runs at -sm parsing (common/arg.cpp); ggml-cuda logs the value it actually uses ([Q4-AUX])
+        const char * e = getenv("GGML_CUDA_Q4_AUX_STREAM");
+        COM_INF("%s: -sm tensor: GGML_CUDA_Q4_AUX_STREAM=%s\n", __func__, e ? e : "(unset)");
     }
     common_init_result_ptr res(new common_init_result(params, model_only));
 
