@@ -24348,6 +24348,8 @@ static void ggml_cuda_nvfp4p_prepare(ggml_backend_cuda_context & ctx, ggml_cgrap
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    // reports the latched aux-stream plan once per log epoch even when every aux-stream caller is itself latched off
+    (void) ggml_cuda_q4_aux_stream_enabled();
     if (ggml_cuda_head_topk_on()) {
         ggml_cuda_head_topk_report(cgraph);
     }
