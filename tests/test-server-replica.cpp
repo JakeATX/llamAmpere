@@ -300,6 +300,7 @@ static void test_tsplit_auto1_eligibility() {
     common_params base;
     base.n_parallel = 1;
     CHECK(server_tsplit_auto1_params_ok(base));
+    { common_params p = base; p.devices = { nullptr };                               CHECK(!server_tsplit_auto1_params_ok(p)); }
     { common_params p = base; p.n_parallel = 2;                                       CHECK(!server_tsplit_auto1_params_ok(p)); }
     { common_params p = base; p.n_parallel = 4;                                       CHECK(!server_tsplit_auto1_params_ok(p)); }
     { common_params p = base; p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;     CHECK(!server_tsplit_auto1_params_ok(p)); }

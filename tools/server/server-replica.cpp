@@ -125,7 +125,19 @@ bool auto1_params_ok(const common_params & p) {
            !p.n_cpu_moe_set && !p.n_cpu_moe_auto && !has_explicit_tbo(p) &&
            !p.no_kv_offload && p.n_gpu_layers != 0 &&
            p.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && // -sm tensor requires flash attention
-           p.mmproj.path.empty() && p.speculative.draft.mparams.path.empty();
+           p.mmproj.path.empty() && p.speculative.draft.mparams.path.empty() &&
+           p.devices.empty(); // explicit --device: the user picked the devices, keep the current behaviour
+}
+
+// any RPC device registered (--rpc): the user asked for remote devices, keep the current behaviour
+static bool auto1_rpc_registered() {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_dev_get(i));
+        if (reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "RPC") == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool replica_auto_env_enabled() {
@@ -446,7 +458,7 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
         if (base_params.n_parallel < 2) {
             plan.reason = "single slot (-np 1)";
             std::string arch;
-            if (tsplit_auto1_env_enabled() && auto1_params_ok(base_params) &&
+            if (tsplit_auto1_env_enabled() && auto1_params_ok(base_params) && !auto1_rpc_registered() &&
                     auto1_gpus_matched(tsplit_auto1_gpu_info(gpus)) &&
                     auto1_model_ok(base_params.model.path, arch)) {
                 common_params p1 = base_params;
