@@ -1103,7 +1103,23 @@ static void test_qwen4_dflash2_default() {
         parse({"-c", "65536"}, p);
         assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1)); // unset = default 131072 -> MTP
         assert(!p.speculative.auto_qwen4_dflash2);
+        assert(!p.sampling.spec_lossy && p.sampling.spec_lossy_explicit); // exact MTP pinned (the gated configuration)
+        common_speculative_apply_mtp_sampling_default(p);
+        assert(!p.sampling.spec_lossy);                                  // the MTP family default cannot turn mb on
+        assert(getenv("LLAMA_UB_SMALL_CARD_CAP") && strcmp(getenv("LLAMA_UB_SMALL_CARD_CAP"), "0") == 0);
         unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+        {   // boundary of the default and the 24 GB-class scope
+            common_params b1; parse({"-c", "131072"}, b1);
+            assert(!common_speculative_apply_qwen4_dflash2_default(b1, 1, 24576, 1));
+            unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+            common_params b2; parse({"-c", "131073"}, b2);
+            assert(common_speculative_apply_qwen4_dflash2_default(b2, 1, 24576, 1));
+            common_params b3; parse({"-c", "65536"}, b3);
+            assert(common_speculative_apply_qwen4_dflash2_default(b3, 1, 49152, 1)); // 48 GB card: not gated, DFlash 2
+            common_params b4; parse({"-c", "65536", "--spec-mb-mtp"}, b4);
+            assert(!common_speculative_apply_qwen4_dflash2_default(b4, 1, 24576, 1) && b4.sampling.spec_lossy); // user mb kept
+            unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+        }
         setenv("LLAMA_QWEN4_MTP_CTX_MAX", "98304", 1);
         common_params q;
         parse({"-c", "65536"}, q);
