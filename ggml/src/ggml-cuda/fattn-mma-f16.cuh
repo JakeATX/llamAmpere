@@ -2091,8 +2091,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr int  cols_per_thread = get_cols_per_thread();
     constexpr int  np              = cols_per_warp > ncols ? nwarps : nwarps * cols_per_warp/ncols; // Number of parallel CUDA warps per Q column.
     constexpr int  nbatch_fa       = ggml_cuda_fattn_mma_get_nbatch_fa_t<type_K, preserve_cand>(DKQ, DV, ncols);
-    // [GEMKV2] D=512 q8_0/q8_0 (fused loader, full rows): Ampere's preserve_cand table already gives D/2; this keeps the
-    // Turing/Volta compile passes (half-row tables) from tripping the full-row asserts. Only Ampere launches it.
+    // [GEMKV2] D=512 q8_0/q8_0 (fused loader, full rows): REQUIRED on Ampere for the (4,8) tile (its preserve_cand entry is
+    // 128) and keeps the Turing/Volta compile passes from tripping the full-row asserts. The host launcher
+    // (fattn-mma-turbo.cuh) applies the same override; keep both in step. Only Ampere launches these instances.
     constexpr int  nbatch_K2       = (type_K == GGML_TYPE_I8 || (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0)) && DKQ == 512 ? DKQ/2 : ggml_cuda_fattn_mma_get_nbatch_K2<preserve_cand>(DKQ, DV, ncols);
     constexpr int  nbatch_V2       = (type_K == GGML_TYPE_I8 || (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0)) && DV == 512 ? DV/2 : ggml_cuda_fattn_mma_get_nbatch_V2<preserve_cand>(DKQ, DV, ncols);
     constexpr bool Q_in_reg        = ggml_cuda_fattn_mma_get_Q_in_reg<preserve_cand> (DKQ, DV, ncols);
