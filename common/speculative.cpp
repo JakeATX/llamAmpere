@@ -8248,6 +8248,10 @@ common_speculative_init_result::common_speculative_init_result(
         mparams.sjkv_heads_veto = !llama_model_sjkv_heads_split(model_tgt);
         LOG_INF("%s: Gemma 4 drafter attention follows the main model's SJ-KVaRN layout (%s)\n", __func__,
                 llama_model_sjkv_heads_split(model_tgt) ? "head-split" : "replicated");
+    } else if (has_draft && !spec_mtp) {
+        // Non-MTP external drafters do not share the target's head-split SJ-KVaRN cache (their own draft cache
+        // runs replicated), so keep their attention weights replicated under default-ON and explicit =1.
+        mparams.sjkv_heads_veto = true;
     }
     auto cparams = common_context_params_to_llama(params);
     if (params.speculative.draft.dflash2_tune && std::getenv("LLAMA_DSPINE_PIPE") == nullptr) {

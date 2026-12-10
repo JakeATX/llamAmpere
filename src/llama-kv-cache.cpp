@@ -688,7 +688,86 @@ llama_kv_cache::llama_kv_cache(
 
     bool sj_kvarn_gqa_warned = false;
     std::map<int32_t, kv_layer> shared_mirrored_layers;
-    uint32_t n_sjkv_layers = 0, n_sjkv_split = 0; // LLAMA_TSPLIT_SJKV_HEADS: one descriptor serves every layer: all or none
+    // LLAMA_TSPLIT_SJKV_HEADS (-sm tensor): pre-scan trunk SJ-KVaRN layers so every layer knows whether the cache has
+    // any head-split layers before creating tensors (keeps multi-stream kv_rows alignment identical across split and
+    // replicated layers when a mixed-format model has an unsplittable layer, e.g. an AIT4 1024-row attn_k).
+    // Draft caches (sj_kvarn.draft) are skipped so an external drafter cannot abort a boot.
+    // LLAMA_TSPLIT_SJKV_HEADS=1 fails fast if zero trunk layers can split or an incompatible option is active.
+    std::unordered_map<uint32_t, uint32_t> sjkv_pre_hkv_local;
+    const bool sjkv_heads_active = llama_tsplit_sjkv_heads_enabled(model);
+    const bool sjkv_heads_explicit = llama_tsplit_sjkv_heads_explicit();
+    if (sj_kvarn.enabled() && !sj_kvarn.draft && (sjkv_heads_active || (sjkv_heads_explicit && !model.get_split_state_ud.sjkv_heads_veto)) &&
+            model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.get_split_state_ud.n_devices > 1) {
+        const size_t n_dev = model.get_split_state_ud.n_devices;
+        uint32_t n_trunk = 0, n_split_pre = 0;
+        uint32_t first_unsplit_il = 0;
+        bool has_unsplit = false;
+        bool hkv_mismatch = false;
+        uint32_t full_hkv_ref = 0;
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if (!hparams.has_kv(il) || (filter && !filter(il)) || (share && other && share(il) >= 0) || il >= hparams.n_layer()) {
+                continue;
+            }
+            ++n_trunk;
+            const uint32_t dk = hparams.n_embd_head_k(il);
+            uint32_t n_embd_k_eff = hparams.n_embd_k_gqa(il);
+            const bool k_turbo = (type_k == GGML_TYPE_TURBO3_0 || type_k == GGML_TYPE_TURBO4_0 || type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TQ6_0 || type_k == GGML_TYPE_TQ5_0);
+            if (k_turbo && dk % 128 != 0) {
+                n_embd_k_eff = (n_embd_k_eff / dk) * (((dk + 127) / 128) * 128);
+            }
+            ggml_init_params pp = { ggml_tensor_overhead(), nullptr, true };
+            ggml_context_ptr pctx { ggml_init(pp) };
+            ggml_tensor * probe = ggml_new_tensor_3d(pctx.get(), type_k, n_embd_k_eff, 1, n_stream);
+            ggml_format_name(probe, "cache_%sk_l%d", name_tag, il);
+            const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(probe,
+                    const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud));
+            if (ss.axis == GGML_BACKEND_SPLIT_AXIS_0) {
+                const int64_t D = dk;
+                GGML_ASSERT(ss.n_segments == 1 && ss.nr[0] == 1);
+                for (size_t j = 0; j < n_dev; ++j) {
+                    if (ss.ne[j] % D != 0 || ss.ne[j] != ss.ne[0]) {
+                        throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS: layer %u K/V split is not whole, equal KV heads per device", il));
+                    }
+                }
+                const uint32_t hkv_dev = (uint32_t) (ss.ne[0] / D);
+                const char * why = sj_kvarn.edge_layers > 0 ? "--sjkvarn-edge-layers" :
+                    sj_wush_host.count((int32_t) il) ? "--sjkvarn-transform (WUSH)" :
+                    llama_lsa_cfg().mode != llama_lsa_config::OFF ? "LSA (LLAMA_LSA_MODE)" :
+                    (getenv("LLAMA_ELASTIC_KV") && atoi(getenv("LLAMA_ELASTIC_KV")) != 0) ? "LLAMA_ELASTIC_KV" : nullptr;
+                if (why) {
+                    throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS does not support %s yet; set LLAMA_TSPLIT_SJKV_HEADS=0 to run this attention replicated", why));
+                }
+                if (sj_kvarn_hkv_local != 0 && sj_kvarn_hkv_local != hkv_dev) {
+                    throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS: head-split layers need the same KV heads per device");
+                }
+                sj_kvarn_hkv_local = hkv_dev;
+                sjkv_pre_hkv_local[il] = hkv_dev;
+                ++n_split_pre;
+            } else if (!has_unsplit) {
+                first_unsplit_il = il;
+                has_unsplit = true;
+            }
+            if (full_hkv_ref == 0) {
+                full_hkv_ref = hparams.n_head_kv(il);
+            } else if (full_hkv_ref != hparams.n_head_kv(il)) {
+                hkv_mismatch = true;
+            }
+        }
+        if (n_split_pre > 0 && hkv_mismatch) {
+            throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS: trunk SJ-KVaRN layers need the same KV head count");
+        }
+        if (n_trunk > 0 && n_split_pre == 0) {
+            if (sjkv_heads_explicit) {
+                throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1: layer %u attention is not head-split (needs a Qwen 3.5 family or Gemma 4 "
+                        "model, n_head_kv %u divisible by the AI+ head unit times %zu devices, and an even -ts); set LLAMA_TSPLIT_SJKV_HEADS=0 to run it replicated",
+                        first_unsplit_il, hparams.n_head_kv(first_unsplit_il), n_dev));
+            }
+            LLAMA_LOG_INFO("%s: SJ-KVaRN attention runs replicated on every device (layer %u: n_head_kv %u does not split "
+                    "evenly over %zu devices with this -ts)\n", __func__, first_unsplit_il, hparams.n_head_kv(first_unsplit_il), n_dev);
+        }
+        sj_kvarn_mixed_split = n_split_pre > 0 && n_split_pre < n_trunk;
+    }
+    uint32_t n_sjkv_layers = 0, n_sjkv_split = 0;
     uint32_t clock_summary_layers   = 0;
     size_t   clock_summary_pages    = 0;
     uint32_t clock_summary_kv_rows  = 0;
@@ -717,6 +796,16 @@ llama_kv_cache::llama_kv_cache(
                 ggml_backend_dev_t src_dev = (layer_share.k && layer_share.k->buffer)
                         ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer_share.k->buffer))
                         : nullptr;
+                if (other->has_sj_kvarn_mixed_split()) {
+                    throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS: shared-KV drafter is not supported over a mixed-split "
+                            "SJ-KVaRN cache; set LLAMA_TSPLIT_SJKV_HEADS=0 to run replicated");
+                }
+                if (layer_share.sj_kvarn_hkv_local != 0 &&
+                        src_dev != nullptr && ggml_backend_dev_type(src_dev) == GGML_BACKEND_DEVICE_TYPE_META &&
+                        (dst_dev == nullptr || ggml_backend_dev_type(dst_dev) != GGML_BACKEND_DEVICE_TYPE_META)) {
+                    throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS: shared-KV drafter must stay on the -sm tensor Meta device "
+                            "(unset GGML_TS_DRAFT_ONE_CARD / --device-draft, or set LLAMA_TSPLIT_SJKV_HEADS=0)");
+                }
                 const bool need_meta_mirror = (llama_ts_draft_one_card_env() || dev_override != nullptr) &&
                         src_dev != nullptr &&
                         ggml_backend_dev_type(src_dev) == GGML_BACKEND_DEVICE_TYPE_META &&
@@ -1085,67 +1174,22 @@ llama_kv_cache::llama_kv_cache(
             }
         }
 
-        // LLAMA_TSPLIT_SJKV_HEADS (opt-in, -sm tensor): the model's split rule (llama-model.cpp sjkv_heads) splits this
-        // layer's attention and its cache_k/v by whole KV heads on axis 0; read the per-device head counts off that rule
-        // LLAMA_TSPLIT_SJKV_HEADS=1 never falls back silently: a trunk layer under -sm tensor is either head-split here or a
-        // named error. The Gemma 4 default (flag unset) runs a layer the split rule left unsplit (uneven -ts, too few KV
-        // heads per device) replicated, as before, and logs it once.
+        // LLAMA_TSPLIT_SJKV_HEADS (-sm tensor): per-layer local KV head count from the pre-scan above (0 = replicated).
         uint32_t sjkv_hkv_local = 0;
-        if (sj_kvarn.enabled() && llama_tsplit_sjkv_heads_enabled(model) && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+        if (sj_kvarn.enabled() && !sj_kvarn.draft && sj_kvarn_hkv_local != 0 && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
                 il < hparams.n_layer() && model.get_split_state_ud.n_devices > 1) {
-            const size_t n_dev = model.get_split_state_ud.n_devices;
-            const bool kv_on_meta = ggml_backend_meta_device_n_devs(ggml_backend_buft_get_device(buft)) == n_dev;
-            ggml_init_params pp = { ggml_tensor_overhead(), nullptr, true };
-            ggml_context_ptr pctx { ggml_init(pp) };
-            ggml_tensor * probe = ggml_new_tensor_3d(pctx.get(), layer_type_k, n_embd_k_gqa_eff, 1, n_stream);
-            ggml_format_name(probe, "cache_%sk_l%d", name_tag, il);
-            const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(probe,
-                    const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud));
-            if (ss.axis != GGML_BACKEND_SPLIT_AXIS_0 && !llama_tsplit_sjkv_heads_explicit()) {
-                static bool logged = false;
-                if (!logged) {
-                    logged = true;
-                    LLAMA_LOG_INFO("%s: SJ-KVaRN attention runs replicated on every device (layer %u: n_head_kv %u does not split "
-                            "evenly over %zu devices with this -ts)\n", __func__, il, hparams.n_head_kv(il), n_dev);
+            auto it_pre = sjkv_pre_hkv_local.find(il);
+            if (it_pre != sjkv_pre_hkv_local.end()) {
+                const size_t n_dev = model.get_split_state_ud.n_devices;
+                const bool kv_on_meta = ggml_backend_meta_device_n_devs(ggml_backend_buft_get_device(buft)) == n_dev;
+                if (!kv_on_meta) {
+                    throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS: layer %u attention is head-split but its KV cache is not on "
+                            "the -sm tensor device (--no-kv-offload, a KV buffer override or KV streaming); set LLAMA_TSPLIT_SJKV_HEADS=0", il));
                 }
-            } else if (ss.axis != GGML_BACKEND_SPLIT_AXIS_0) {
-                throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1: layer %u attention is not head-split (needs a Qwen 3.5 family or Gemma 4 "
-                        "model, n_head_kv %u divisible by the AI+ head unit times %zu devices, and an even -ts); set LLAMA_TSPLIT_SJKV_HEADS=0 to run it replicated",
-                        il, hparams.n_head_kv(il), n_dev));
-            }
-            if (ss.axis == GGML_BACKEND_SPLIT_AXIS_0 && !kv_on_meta) {
-                throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS: layer %u attention is head-split but its KV cache is not on "
-                        "the -sm tensor device (--no-kv-offload, a KV buffer override or KV streaming); set LLAMA_TSPLIT_SJKV_HEADS=0", il));
-            }
-            if (ss.axis == GGML_BACKEND_SPLIT_AXIS_0) {
-                const int64_t D = hparams.n_embd_head_k(il);
-                GGML_ASSERT(ss.n_segments == 1 && ss.nr[0] == 1);
-                for (size_t j = 0; j < n_dev; ++j) {
-                    if (ss.ne[j] % D != 0 || ss.ne[j] != ss.ne[0]) {
-                        throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS: layer %u K/V split is not whole, equal KV heads per device", il));
-                    }
-                }
-                sjkv_hkv_local = (uint32_t) (ss.ne[0] / D);
-                // (resident / paged / elastic bodies are refused where the body buffer is chosen: body_ctx != ctx)
-                const char * why = sj_kvarn.edge_layers > 0 ? "--sjkvarn-edge-layers" :
-                    sj_wush_host.count((int32_t) il) ? "--sjkvarn-transform (WUSH)" :
-                    llama_lsa_cfg().mode != llama_lsa_config::OFF ? "LSA (LLAMA_LSA_MODE)" : nullptr;
-                if (why) {
-                    throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS (head-split SJ-KVaRN attention, default on for Gemma 4) does not support %s yet; set LLAMA_TSPLIT_SJKV_HEADS=0 to run this attention replicated", why));
-                }
-                if (sj_kvarn_hkv_local != 0 && sj_kvarn_hkv_local != sjkv_hkv_local) {
-                    throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS: head-split layers need the same KV heads per device");
-                }
-                sj_kvarn_hkv_local = sjkv_hkv_local;
+                sjkv_hkv_local = it_pre->second;
             }
         }
         if (sj_kvarn.enabled()) {
-            // one descriptor serves every layer of this cache: all head-split or none (checked here, before any
-            // per-layer row-count assert could fire on a mixed cache)
-            if ((sjkv_hkv_local != 0) != (n_sjkv_split == n_sjkv_layers) && n_sjkv_layers > 0) {
-                throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS: layer %u is %shead-split but earlier SJ-KVaRN layers of this cache "
-                        "are %s; the shared descriptor needs all or none", il, sjkv_hkv_local ? "" : "not ", sjkv_hkv_local ? "not" : "split"));
-            }
             n_sjkv_split  += sjkv_hkv_local ? 1 : 0;
             n_sjkv_layers += 1;
         }
@@ -1165,8 +1209,9 @@ llama_kv_cache::llama_kv_cache(
             // n_head_kv*196-byte tq6_0 rows gave 8 mod 16 -> misaligned global read, Xid 13).
             // Single-stream caches keep the release layout (state and identity unchanged).
             const size_t row_bytes = ggml_row_size(layer_type_k, n_embd_k_gqa_eff);
-            // LLAMA_TSPLIT_SJKV_HEADS: each device's stream stride is kv_rows times its own (head-slice) row
-            const size_t row_bytes_dev = sjkv_hkv_local ? ggml_row_size(layer_type_k, (int64_t) sjkv_hkv_local*hparams.n_embd_head_k(il)) : row_bytes;
+            // LLAMA_TSPLIT_SJKV_HEADS: align every layer's stream stride for both full and split-head devices so kv_rows
+            // stays constant across split and replicated layers in a mixed-split cache
+            const size_t row_bytes_dev = sj_kvarn_hkv_local ? ggml_row_size(layer_type_k, (int64_t) sj_kvarn_hkv_local*hparams.n_embd_head_k(il)) : row_bytes;
             while (((size_t) kv_rows*row_bytes) % 256 != 0 || ((size_t) kv_rows*row_bytes_dev) % 256 != 0) {
                 kv_rows++;
             }
@@ -1481,7 +1526,7 @@ llama_kv_cache::llama_kv_cache(
             const bool elastic_single = n_stream == 1 && n_seq_max == 1 && !sj_kvarn_paged;
             // LLAMA_TSPLIT_SJKV_HEADS: a head-split body stays a plain per-device pool (the elastic pool is not split-aware)
             const bool elastic_mu_eligible = sj_kvarn.elastic_mu_owner && sj_kvarn_paged && sj_kvarn_shared_pool && !sj_kvarn_swa &&
-                    sjkv_hkv_local == 0;
+                    sj_kvarn_hkv_local == 0;
             const bool elastic_shared = elastic_mu && elastic_mu_eligible;
             if (body_ctx == ctx && offload && (elastic_single || elastic_shared) && !other &&
                     model.devices.size() == 1 &&
@@ -1507,10 +1552,10 @@ llama_kv_cache::llama_kv_cache(
                 }
             }
 #endif
+            if (sj_kvarn_hkv_local && body_ctx != ctx) {
+                throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS does not support a resident, paged or elastic SJ-KVaRN body yet; set LLAMA_TSPLIT_SJKV_HEADS=0");
+            }
             if (sjkv_hkv_local) {
-                if (body_ctx != ctx) {
-                    throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS does not support a resident, paged or elastic SJ-KVaRN body yet; set LLAMA_TSPLIT_SJKV_HEADS=0");
-                }
                 // one row per group, (group, head) records along it: an axis-0 head split leaves every device a
                 // contiguous (group, local head) pool and keeps the host offsets (state, record table) in whole rows
                 body = ggml_new_tensor_2d(body_ctx, GGML_TYPE_I8, (int64_t) rb * hparams.n_head_kv(il), sj_kvarn_n_groups);
@@ -1524,6 +1569,7 @@ llama_kv_cache::llama_kv_cache(
             body->op_params[7] = layer_new.sj_kvarn_body_type;
             ggml_format_name(body, "cache_%ssj_kvarn_l%d", name_tag, il);
             layer_new.body = body;
+            layer_new.sj_kvarn_hkv_local = sjkv_hkv_local;
             LLAMA_LOG_INFO("%s: SJ-KVaRN layer %u: D=%u, KV heads=%u, K%u/V%u, %s, staging=%u rows/stream, record=%zu bytes\n",
                     __func__, il, D, hparams.n_head_kv(il), layer_new.sj_kvarn_bits_k, layer_new.sj_kvarn_bits_v,
                     sj_kvarn_swa ? "sliding window" : "sealed body", kv_rows, rb);
@@ -1590,12 +1636,23 @@ llama_kv_cache::llama_kv_cache(
     }
 
     if (n_sjkv_split > 0) {
-        if (n_sjkv_split != n_sjkv_layers) {
-            throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS: %u of %u SJ-KVaRN layers are head-split; the shared descriptor "
-                    "needs all or none", n_sjkv_split, n_sjkv_layers));
+        sj_kvarn_mixed_split = n_sjkv_split < n_sjkv_layers;
+        if (!sj_kvarn_mixed_split) {
+            LLAMA_LOG_INFO("%s: LLAMA_TSPLIT_SJKV_HEADS: %u SJ-KVaRN layers split by KV heads, %u of %u KV heads per device\n",
+                    __func__, n_sjkv_split, sj_kvarn_hkv_local, hparams.n_head_kv(layers[0].il));
+        } else {
+            std::string rep_ids;
+            for (const auto & layer : layers) {
+                if (layer.sj_kvarn_hkv_local == 0) {
+                    if (!rep_ids.empty()) {
+                        rep_ids += ",";
+                    }
+                    rep_ids += std::to_string(layer.il);
+                }
+            }
+            LLAMA_LOG_INFO("%s: LLAMA_TSPLIT_SJKV_HEADS: %u of %u SJ-KVaRN layers split by KV heads, %u of %u KV heads per device (%u layer(s) kept replicated: %s)\n",
+                    __func__, n_sjkv_split, n_sjkv_layers, sj_kvarn_hkv_local, hparams.n_head_kv(layers[0].il), n_sjkv_layers - n_sjkv_split, rep_ids.c_str());
         }
-        LLAMA_LOG_INFO("%s: LLAMA_TSPLIT_SJKV_HEADS: %u SJ-KVaRN layers split by KV heads, %u of %u KV heads per device\n",
-                __func__, n_sjkv_split, sj_kvarn_hkv_local, hparams.n_head_kv(layers[0].il));
     }
 
     // SJ-KVaRN fused write rotation (#139, GGML_SJKVARN_FUSED_ROT): the TQ6_0 ring/sink write applies the SJ-KVaRN
@@ -1609,7 +1666,10 @@ llama_kv_cache::llama_kv_cache(
         const int group = sj_kvarn.body_type == GGML_TYPE_TURBO4_0 ? 128 : 256;
         for (const auto & layer : layers) {
             const int64_t ne0 = layer.k->ne[0];
-            if (ne0 % group != 0) { sj_kvarn_fused_rot_on = false; break; }
+            if (ne0 % group != 0 || (layer.sj_kvarn_hkv_local != 0 && ((int64_t) layer.sj_kvarn_hkv_local * hparams.n_embd_head_k(layer.il)) % group != 0)) {
+                sj_kvarn_fused_rot_on = false;
+                break;
+            }
             if (!offload) { continue; }
             ggml_backend_dev_t dev = dev_override ? dev_override : model.dev_layer(layer.il);
             if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) { continue; }
@@ -4863,7 +4923,7 @@ static bool sj_kvarn_tile_skip_env() {
     return on;
 }
 
-void llama_kv_cache::set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo, int tier) const {
+void llama_kv_cache::set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo, int tier, bool force_full_hkv) const {
     GGML_ASSERT(tier == 0 || tier == 1);
     GGML_ASSERT(sj_kvarn.enabled());
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
@@ -4888,7 +4948,7 @@ void llama_kv_cache::set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubat
         d[GGML_SJKVARN_DESC_G]        = (int32_t) sj_kvarn.group;
         d[GGML_SJKVARN_DESC_D]        = (int32_t) hparams.n_embd_head_k(layers[0].il);
         d[GGML_SJKVARN_DESC_RECBYTES] = (int32_t) sj_kvarn_rec_bytes[tier];
-        d[GGML_SJKVARN_DESC_HKV]      = (int32_t) sj_kvarn_desc_hkv();
+        d[GGML_SJKVARN_DESC_HKV]      = (int32_t) (force_full_hkv ? hparams.n_head_kv(layers[0].il) : sj_kvarn_desc_hkv());
         d[GGML_SJKVARN_DESC_B_OLD]    = (int32_t) st.B_prev;
         d[GGML_SJKVARN_DESC_BODY_TYPE] = tier == 1 ? sj_kvarn.edge_body_type : sj_kvarn.body_type;
         d[GGML_SJKVARN_DESC_TYPE_K]   = (int32_t) layers[0].k->type;
@@ -5015,9 +5075,14 @@ int llama_kv_cache::get_sj_kvarn_layer_tier(int32_t il, uint32_t & bits_k, uint3
     return layer.sj_kvarn_tier;
 }
 
-size_t llama_kv_cache::sj_kvarn_sink_io_bytes(uint32_t n_sink, const ggml_tensor * t) const {
+bool llama_kv_cache::is_sj_kvarn_layer_split(int32_t il) const {
+    auto it = map_layer_ids.find(il);
+    return it != map_layer_ids.end() && layers[it->second].sj_kvarn_hkv_local != 0;
+}
+
+size_t llama_kv_cache::sj_kvarn_sink_io_bytes(uint32_t n_sink, const ggml_tensor * t, uint32_t hkv_local) const {
     const size_t bytes = (size_t) n_sink*t->ne[0]*sizeof(ggml_fp16_t);
-    return sj_kvarn_hkv_local ? (bytes + t->nb[1] - 1)/t->nb[1]*t->nb[1] : bytes;
+    return hkv_local ? (bytes + t->nb[1] - 1)/t->nb[1]*t->nb[1] : bytes;
 }
 
 ggml_backend_dev_t llama_kv_cache::layer_k_dev(int32_t il) const {
@@ -5105,10 +5170,17 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
             for (int tier = 0; tier < 2; ++tier) {
                 job.desc[tier] = ggml_new_tensor_1d(job.ctx.get(), GGML_TYPE_I32, desc_n);
                 ggml_set_input(job.desc[tier]);
+                if (sj_kvarn_mixed_split) {
+                    job.desc_full[tier] = ggml_new_tensor_1d(job.ctx.get(), GGML_TYPE_I32, desc_n);
+                    ggml_set_input(job.desc_full[tier]);
+                }
             }
             job.graph = ggml_new_graph_custom(job.ctx.get(), nodes, false);
             for (const auto * layer : group.second) {
-                auto * seal = ggml_sj_kvarn_seal_dyn(job.ctx.get(), layer->body, layer->k_stream[strm], layer->v_stream[strm], job.desc[layer->sj_kvarn_tier],
+                ggml_tensor * ldesc = (sj_kvarn_mixed_split && layer->sj_kvarn_hkv_local == 0)
+                        ? job.desc_full[layer->sj_kvarn_tier]
+                        : job.desc[layer->sj_kvarn_tier];
+                auto * seal = ggml_sj_kvarn_seal_dyn(job.ctx.get(), layer->body, layer->k_stream[strm], layer->v_stream[strm], ldesc,
                     hparams.n_embd_head_k(layer->il), sj_kvarn.group, layer->sj_kvarn_bits_k, layer->sj_kvarn_bits_v, 16, sj_kvarn_n_groups_seal);
                 if (!ggml_backend_supports_op(job.backend, seal)) { LLAMA_LOG_ERROR("%s: backend %s does not support the seal op (layer %d)\n", __func__, ggml_backend_name(job.backend), layer->il); st.B_pending = st.B; return false; }
                 ggml_build_forward_expand(job.graph, seal);
@@ -5195,13 +5267,24 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
                 d[GGML_SJKVARN_DESC_BODY_TYPE] = tier == 1 && !sj_kvarn_noseal ? sj_kvarn.edge_body_type : sj_kvarn.body_type;
                 // [NOSEAL] an empty seal range for the never-seal layers
                 d[GGML_SJKVARN_DESC_B_OLD] = tier == 1 && sj_kvarn_noseal ? end : old;
-                if (!seal_upload || !seal_upload(job.backend, d.data(), job.desc[tier], d.size()*sizeof(int32_t))) {
-                    if (seal_upload) {
-                        ggml_backend_synchronize(job.backend);  // a queued seal may still read this descriptor
+                auto upload_desc = [&](ggml_tensor * dst_desc, uint32_t hkv) {
+                    if (!dst_desc) {
+                        return;
                     }
-                    ggml_backend_tensor_set(job.desc[tier], d.data(), 0, d.size()*sizeof(int32_t));
+                    d[GGML_SJKVARN_DESC_HKV] = (int32_t) hkv;
+                    if (!seal_upload || !seal_upload(job.backend, d.data(), dst_desc, d.size()*sizeof(int32_t))) {
+                        if (seal_upload) {
+                            ggml_backend_synchronize(job.backend);  // a queued seal may still read this descriptor
+                        }
+                        ggml_backend_tensor_set(dst_desc, d.data(), 0, d.size()*sizeof(int32_t));
+                    }
+                };
+                upload_desc(job.desc[tier], sj_kvarn_desc_hkv());
+                if (job.desc_full[tier]) {
+                    upload_desc(job.desc_full[tier], hparams.n_head_kv(layers[0].il));
                 }
             }
+            d[GGML_SJKVARN_DESC_HKV] = sj_kvarn_desc_hkv();
             d[GGML_SJKVARN_DESC_B_OLD] = old;
             success = (seal_upload ? ggml_backend_graph_compute_async(job.backend, job.graph)
                                    : ggml_backend_graph_compute(job.backend, job.graph)) == GGML_STATUS_SUCCESS && success;
@@ -5410,7 +5493,7 @@ bool llama_kv_cache::b1_sj_seal(llama_context * lctx, int32_t il0, int32_t il1) 
             d[GGML_SJKVARN_DESC_N]         = v.N;
             d[GGML_SJKVARN_DESC_G]         = sj_kvarn.group;
             d[GGML_SJKVARN_DESC_D]         = hparams.n_embd_head_k(layers[0].il);
-            d[GGML_SJKVARN_DESC_HKV]       = sj_kvarn_desc_hkv();
+            d[GGML_SJKVARN_DESC_HKV]       = layer.sj_kvarn_hkv_local ? layer.sj_kvarn_hkv_local : hparams.n_head_kv(layer.il);
             d[GGML_SJKVARN_DESC_TYPE_K]    = layers[0].k->type;
             d[GGML_SJKVARN_DESC_TYPE_V]    = layers[0].v->type;
             d[GGML_SJKVARN_DESC_RECBYTES]  = sj_kvarn_rec_bytes[tier];
@@ -8158,6 +8241,11 @@ void llama_kv_cache::state_write_sj_kvarn(llama_io_write_i & io, llama_seq_id se
     }
     if (sj_kvarn_hkv_local) { // LLAMA_TSPLIT_SJKV_HEADS: F16 sink rows are stored per device (head slice per row)
         lf.push_back({ "tsplit_sjkv_heads_local", (int64_t) sj_kvarn_hkv_local });
+        if (sj_kvarn_mixed_split) {
+            for (const auto & layer : layers) {
+                lf.push_back({ "l" + std::to_string(layer.il) + "_tsplit_hkv_local", (int64_t) layer.sj_kvarn_hkv_local });
+            }
+        }
     }
     const auto cfg = sj_kvarn_state_cfg(sj_kvarn, layers[0].k->type, layers[0].v->type, sj_kvarn_fused_rot_on,
             sj_kvarn_rec_bytes, sj_kvarn_n_layers_edge, lf);
@@ -8191,8 +8279,8 @@ void llama_kv_cache::state_write_sj_kvarn(llama_io_write_i & io, llama_seq_id se
         if (sj_kvarn.sink_type == GGML_TYPE_F16) {
             // appended fp16 sink storage: position p at (S + cap)*row + p*n_embd*2 (see the sj_kvarn attention)
             // LLAMA_TSPLIT_SJKV_HEADS: every device packs its own heads' sinks, so whole rows move
-            io.write_tensor(tk, ok + (size_t) (S + sj_kvarn_cap)*rk, sj_kvarn_sink_io_bytes(n_sink, tk));
-            io.write_tensor(tv, ov + (size_t) (S + sj_kvarn_cap)*rv, sj_kvarn_sink_io_bytes(n_sink, tv));
+            io.write_tensor(tk, ok + (size_t) (S + sj_kvarn_cap)*rk, sj_kvarn_sink_io_bytes(n_sink, tk, layer.sj_kvarn_hkv_local));
+            io.write_tensor(tv, ov + (size_t) (S + sj_kvarn_cap)*rv, sj_kvarn_sink_io_bytes(n_sink, tv, layer.sj_kvarn_hkv_local));
         }
         for (int is_v = 0; is_v < 2; ++is_v) {
             ggml_tensor * t = is_v ? tv : tk;
@@ -8331,6 +8419,11 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
     }
     if (sj_kvarn_hkv_local) { // LLAMA_TSPLIT_SJKV_HEADS: F16 sink rows are stored per device (head slice per row)
         lf.push_back({ "tsplit_sjkv_heads_local", (int64_t) sj_kvarn_hkv_local });
+        if (sj_kvarn_mixed_split) {
+            for (const auto & layer : layers) {
+                lf.push_back({ "l" + std::to_string(layer.il) + "_tsplit_hkv_local", (int64_t) layer.sj_kvarn_hkv_local });
+            }
+        }
     }
     const auto cfg = sj_kvarn_state_cfg(sj_kvarn, layers[0].k->type, layers[0].v->type, sj_kvarn_fused_rot_on,
             sj_kvarn_rec_bytes, sj_kvarn_n_layers_edge, lf);
@@ -8345,9 +8438,11 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
         io.read(&v, sizeof(v));
     }
     if (n_cfg != cfg.size() && (n_cfg == cfg.size() + 1 || n_cfg + 1 == cfg.size())) {
-        // one field apart: most likely the K basis (LLAMA_INKKV_KUNROT adds k_domain_unrotated)
-        throw std::runtime_error(std::string("SJ-KVaRN cache: state was saved with a different K basis or layer layout "
-                "(LLAMA_INKKV_KUNROT ") + (sj_kvarn_kunrot_on ? "on" : "off") + " here; " + std::to_string(n_cfg) +
+        // one field apart: either the K basis (LLAMA_INKKV_KUNROT adds k_domain_unrotated) or
+        // uniform KV head-split (LLAMA_TSPLIT_SJKV_HEADS adds tsplit_sjkv_heads_local)
+        throw std::runtime_error(std::string("SJ-KVaRN cache: state was saved with a different K basis or head-split layout "
+                "(LLAMA_INKKV_KUNROT ") + (sj_kvarn_kunrot_on ? "on" : "off") +
+                ", LLAMA_TSPLIT_SJKV_HEADS " + (sj_kvarn_hkv_local ? "on" : "off") + " here; " + std::to_string(n_cfg) +
                 " config fields in the state, " + std::to_string(cfg.size()) + " in this cache)");
     }
     if (n_cfg != cfg.size()) {
@@ -8444,8 +8539,8 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
             io.read_tensor(tk, ok, (size_t) n_sink*rk);
             io.read_tensor(tv, ov, (size_t) n_sink*rv);
             if (sj_kvarn.sink_type == GGML_TYPE_F16) {
-                io.read_tensor(tk, ok + (size_t) (S + sj_kvarn_cap)*rk, sj_kvarn_sink_io_bytes(n_sink, tk));
-                io.read_tensor(tv, ov + (size_t) (S + sj_kvarn_cap)*rv, sj_kvarn_sink_io_bytes(n_sink, tv));
+                io.read_tensor(tk, ok + (size_t) (S + sj_kvarn_cap)*rk, sj_kvarn_sink_io_bytes(n_sink, tk, layer.sj_kvarn_hkv_local));
+                io.read_tensor(tv, ov + (size_t) (S + sj_kvarn_cap)*rv, sj_kvarn_sink_io_bytes(n_sink, tv, layer.sj_kvarn_hkv_local));
             }
             for (int is_v = 0; is_v < 2; ++is_v) {
                 ggml_tensor * t = is_v ? tv : tk;
@@ -9908,8 +10003,8 @@ ggml_tensor * llama_kv_cache_context::build_input_sj_kvarn_desc(ggml_context * c
     return kv->build_input_sj_kvarn_desc(ctx, ubatch);
 }
 
-void llama_kv_cache_context::set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier) const {
-    kv->set_input_sj_kvarn_desc(dst, ubatch, sinfos[i_cur], tier);
+void llama_kv_cache_context::set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier, bool force_full_hkv) const {
+    kv->set_input_sj_kvarn_desc(dst, ubatch, sinfos[i_cur], tier, force_full_hkv);
 }
 
 bool llama_kv_cache_context::is_sj_kvarn_swa() const {
@@ -9963,6 +10058,14 @@ int llama_kv_cache_context::get_sj_kvarn_layer_tier(int32_t il, uint32_t & bits_
 
 bool llama_kv_cache_context::has_sj_kvarn_edge_tier() const {
     return kv->has_sj_kvarn_edge_tier();
+}
+
+bool llama_kv_cache_context::has_sj_kvarn_mixed_split() const {
+    return kv->has_sj_kvarn_mixed_split();
+}
+
+bool llama_kv_cache_context::is_sj_kvarn_layer_split(int32_t il) const {
+    return kv->is_sj_kvarn_layer_split(il);
 }
 
 ggml_tensor * llama_kv_cache_context::build_sj_kvarn_seal(ggml_context * ctx, ggml_tensor * k_store, ggml_tensor * v_store, ggml_tensor * desc, int32_t il) const {
