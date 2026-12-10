@@ -35,6 +35,27 @@ GGML_BACKEND_API bool ggml_cuda_ar_allreduce(
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_lockstep(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_p2p(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_q8(const ggml_cuda_ar_pipeline * pipeline);
+GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_fuse_norm(const ggml_cuda_ar_pipeline * pipeline);
+GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_tag3(const ggml_cuda_ar_pipeline * pipeline);
+
+// Launch & epoch-reset counters for test engagement verification.
+GGML_BACKEND_API uint64_t ggml_cuda_ar_fuse_norm_launch_count();
+GGML_BACKEND_API void     ggml_cuda_ar_fuse_norm_reset_launch_count();
+GGML_BACKEND_API uint64_t ggml_cuda_ar_tag3_ar_launch_count();
+GGML_BACKEND_API void     ggml_cuda_ar_tag3_ar_reset_launch_count();
+GGML_BACKEND_API uint64_t ggml_cuda_ar_tag3_fn_launch_count();
+GGML_BACKEND_API void     ggml_cuda_ar_tag3_fn_reset_launch_count();
+GGML_BACKEND_API uint64_t ggml_cuda_ar_tag3_epoch_reset_count();
+GGML_BACKEND_API void     ggml_cuda_ar_tag3_epoch_reset_reset_count();
+
+// Test-only helper to prime tag3 device counters and host epoch-use counts near 65535
+// so 16-bit tag wrap (both eager epoch reset and in-kernel graph wrap) can be verified
+// deterministically without running 65,535 iterations.
+GGML_BACKEND_API void ggml_cuda_ar_tag3_set_wrap_test_state(
+    ggml_cuda_ar_pipeline * pipeline,
+    uint32_t                counter_val,
+    uint64_t                host_epoch_uses,
+    bool                    clear_stage);
 
 // Bounded peer wait (GGML_CUDA_AR_TIMEOUT_MS=<ms>, default off): bitmask of ranks
 // whose AR kernel gave up waiting for the peer (bits 0-7 chunked kernel, 8-15
@@ -63,4 +84,31 @@ bool ggml_cuda_ar_allreduce_add(
     ggml_tensor           ** partials,
     ggml_tensor           ** residuals,
     ggml_tensor           ** dsts);
+
+// Check whether the 2-GPU fused BF16-wire AllReduce + Residual ADD + RMSNorm * gamma
+// kernel (GGML_CUDA_AR_FUSE_NORM=1) can run on this boundary.
+GGML_BACKEND_API bool ggml_cuda_ar_fuse_norm_fits(
+    const ggml_cuda_ar_pipeline * pipeline,
+    ggml_tensor * const         * partials,
+    ggml_tensor * const         * residuals,
+    ggml_tensor * const         * res_dsts,
+    ggml_tensor * const         * rms_norms,
+    ggml_tensor * const         * gammas,
+    ggml_tensor * const         * norm_dsts);
+
+// Execute fused 2-GPU BF16-wire AllReduce + Residual ADD + RMSNorm * gamma:
+//   res_dsts[i]  = fl(residuals[i] + fl(bf16(partials[0]) + bf16(partials[1])))
+//   norm_dsts[i] = rsqrtf(mean(res_dsts[i]^2) + eps) * res_dsts[i] * gammas[i]
+// Active only when GGML_CUDA_AR_FUSE_NORM=1 (uses compact tag3 1-way push when
+// GGML_CUDA_AR_TAG3=1 is also enabled, otherwise untagged 3-slot device-counter ring).
+// Returns false to decline so the caller runs unfused allreduce + ADD + RMS_NORM + MUL.
+GGML_BACKEND_API bool ggml_cuda_ar_allreduce_add_rms_norm(
+    ggml_cuda_ar_pipeline * pipeline,
+    ggml_backend_t        * backends,
+    ggml_tensor           ** partials,
+    ggml_tensor           ** residuals,
+    ggml_tensor           ** res_dsts,
+    ggml_tensor           ** rms_norms,
+    ggml_tensor           ** gammas,
+    ggml_tensor           ** norm_dsts);
 

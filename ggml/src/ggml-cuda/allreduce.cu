@@ -1,5 +1,7 @@
 #include "allreduce.cuh"
 #include "allreduce-lockstep.cuh"
+#include "allreduce-fuse-norm.cuh"
+#include "allreduce-tag3.cuh"
 #include "allreduce-wire-q8.cuh"
 #include "allreduce-p2p.cuh"
 
@@ -8,6 +10,10 @@
 #include "allreduce-fuse.cuh"
 #include "convert.cuh"
 #include "ggml-impl.h"
+#include "q8p.cuh"
+
+#include <cmath>
+#include <vector>
 
 #include <algorithm>
 #include <atomic>
@@ -528,6 +534,38 @@ struct ggml_cuda_ar_pipeline {
     uint64_t timeout_ns;   // GGML_CUDA_AR_TIMEOUT_MS * 1e6; 0 = unbounded peer wait (default)
     bool     tagged;       // GGML_CUDA_AR_TAGGED=1: BF16-wire chunked ARs use tagged words (no arrival int / fence)
     bool     tagged_logged; // first tagged launch logged (engagement proof for tests)
+    bool     fuse_norm;    // GGML_CUDA_AR_FUSE_NORM=1: fused BF16 AR+ADD+RMSNorm*gamma
+    bool     fuse_norm_logged;
+    bool     tag3;         // GGML_CUDA_AR_TAG3=1: compact 1.33x 3xBF16+16b-tag one-way push (sm_80+ CUDA)
+    bool     tag3_logged;
+
+    // Untagged 3-slot mapped-host device-counter ring for standalone fuse_norm when
+    // !tag3 && !lockstep && !p2p.enabled.
+    bool                      fn_ring_ready;
+    int                       fn_last_slot;
+    int                       fn_saved_last_slot;
+    ggml_cuda_ar_host_mapping fn_host_buf[GGML_CUDA_MAX_DEVICES];
+    ggml_cuda_ar_host_mapping fn_arrival;
+    uint32_t *                fn_dev_counter[GGML_CUDA_MAX_DEVICES];
+
+    // Compact 1.33x 3xBF16+16b-tag one-way push 3-slot rings (host mapped RAM or P2P VRAM).
+    // Normal decode AR ring (0.75 MiB/GPU, allocated when tag3 is on):
+    bool                      tag3_ar_ready;
+    int                       tag3_ar_last_slot;
+    int                       tag3_ar_saved_last_slot;
+    uint64_t                  tag3_ar_epoch_uses[GGML_CUDA_AR_TAG3_POOL_SIZE];
+    ggml_cuda_ar_host_mapping tag3_ar_host[GGML_CUDA_MAX_DEVICES];
+    uint8_t *                 tag3_ar_dev[GGML_CUDA_MAX_DEVICES];
+    uint32_t *                tag3_ar_counter[GGML_CUDA_MAX_DEVICES];
+
+    // Fused AR+ADD+RMSNorm tag3 ring (1.00 MiB/GPU, allocated when tag3 && fuse_norm):
+    bool                      tag3_fn_ready;
+    int                       tag3_fn_last_slot;
+    int                       tag3_fn_saved_last_slot;
+    uint64_t                  tag3_fn_epoch_uses[GGML_CUDA_AR_TAG3_POOL_SIZE];
+    ggml_cuda_ar_host_mapping tag3_fn_host[GGML_CUDA_MAX_DEVICES];
+    uint8_t *                 tag3_fn_dev[GGML_CUDA_MAX_DEVICES];
+    uint32_t *                tag3_fn_counter[GGML_CUDA_MAX_DEVICES];
 
     ggml_cuda_ar_p2p_state p2p;
 
@@ -587,6 +625,55 @@ static int * ggml_cuda_ar_arrival_ptr(const ggml_cuda_ar_pipeline * p, int slot,
 
 static uint32_t * ggml_cuda_ar_lockstep_counter_ptr(const ggml_cuda_ar_pipeline * p, int slot, int rank) {
     return p->dev_counter[rank] + (size_t) slot * GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS;
+}
+
+static uint32_t * ggml_cuda_ar_fn_arrival_ptr(const ggml_cuda_ar_pipeline * p, int slot, int rank) {
+    const size_t offset = ((size_t) slot * p->n_devices + rank) *
+                          GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+    return reinterpret_cast<uint32_t *>(p->fn_arrival.dev + offset);
+}
+
+static uint32_t * ggml_cuda_ar_fn_counter_ptr(const ggml_cuda_ar_pipeline * p, int slot, int rank) {
+    return p->fn_dev_counter[rank] + (size_t) slot * GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS;
+}
+
+static std::atomic<uint64_t> g_ar_fuse_norm_launches{0};
+static std::atomic<uint64_t> g_ar_tag3_ar_launches{0};
+static std::atomic<uint64_t> g_ar_tag3_fn_launches{0};
+static std::atomic<uint64_t> g_ar_tag3_epoch_resets{0};
+
+static bool ggml_cuda_ar_streams_capturing(const ggml_cuda_ar_pipeline * p, ggml_backend_t * backends) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    for (int i = 0; i < p->n_devices; ++i) {
+        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cuda_ctx->stream(), &st) == cudaSuccess &&
+                st == cudaStreamCaptureStatusActive) {
+            return true;
+        }
+    }
+    return false;
+#else
+    GGML_UNUSED_VARS(p, backends);
+    return false;
+#endif
+}
+
+static int ggml_cuda_ar_ring3_next_slot(ggml_cuda_ar_pipeline * p, int & last_slot, bool capturing) {
+    int slot = 0;
+    if (p->lockstep_capture_n > 0) {
+        GGML_ASSERT(p->lockstep_capture_idx < p->lockstep_capture_n);
+        slot = ggml_cuda_ar_lockstep_graph_slot(p->lockstep_capture_idx, p->lockstep_capture_n);
+        p->lockstep_capture_idx++;
+    } else if (capturing) {
+        slot = (last_slot + 1) % GGML_CUDA_AR_TAG3_POOL_SIZE;
+    } else {
+        // Keep eager calls in slots {1, 2} so slot 0 stays clear for graph start
+        // and consecutive eager calls always alternate slots.
+        slot = (last_slot == 1) ? 2 : 1;
+    }
+    last_slot = slot;
+    return slot;
 }
 
 static uint64_t ggml_cuda_ar_env_u64(const char * name, uint64_t default_value) {
@@ -726,6 +813,12 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     p->lockstep_saved_last_slot = -1;
     p->lockstep_capture_n       = 0;
     p->lockstep_capture_idx     = 0;
+    p->fn_last_slot             = -1;
+    p->fn_saved_last_slot       = -1;
+    p->tag3_ar_last_slot        = -1;
+    p->tag3_ar_saved_last_slot  = -1;
+    p->tag3_fn_last_slot        = -1;
+    p->tag3_fn_saved_last_slot  = -1;
     p->copy_bytes       = GGML_CUDA_AR_COPY_MAX_BYTES;
     p->copy_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_COPY_THRESHOLD", GGML_CUDA_AR_COPY_THRESHOLD_DEFAULT);
     // 0 = use the per-call heuristic (default).  Non-zero env value forces a
@@ -782,14 +875,36 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     p->fuse_add         = ggml_cuda_ar_env_u64("GGML_CUDA_AR_FUSE_ADD", 0) != 0;
     p->timeout_ns       = std::min<uint64_t>(ggml_cuda_ar_env_u64("GGML_CUDA_AR_TIMEOUT_MS", 0), 86400000ull) * 1000000ull; // cap 1 day
     p->tagged           = ggml_cuda_ar_env_u64("GGML_CUDA_AR_TAGGED", 0) != 0;
+    p->fuse_norm        = ggml_cuda_ar_env_u64("GGML_CUDA_AR_FUSE_NORM", 0) != 0 && !p->tagged;
+    p->tag3             = ggml_cuda_ar_env_u64("GGML_CUDA_AR_TAG3", 0) != 0 && !p->tagged;
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     if (p->tagged) {
         GGML_LOG_WARN("%s: GGML_CUDA_AR_TAGGED is CUDA only; ignored on HIP/MUSA\n", __func__);
         p->tagged = false;
     }
+    if (p->fuse_norm) {
+        GGML_LOG_WARN("%s: GGML_CUDA_AR_FUSE_NORM is CUDA only; ignored on HIP/MUSA\n", __func__);
+        p->fuse_norm = false;
+    }
+    if (p->tag3) {
+        GGML_LOG_WARN("%s: GGML_CUDA_AR_TAG3 is CUDA only; ignored on HIP/MUSA\n", __func__);
+        p->tag3 = false;
+    }
     if (p->timeout_ns) {
         GGML_LOG_WARN("%s: GGML_CUDA_AR_TIMEOUT_MS is CUDA only; ignored on HIP/MUSA\n", __func__);
         p->timeout_ns = 0;
+    }
+#else
+    if (p->tag3) {
+        for (size_t i = 0; i < n_devices; ++i) {
+            const int cc = ggml_cuda_info().devices[devices[i]].cc;
+            if (cc < GGML_CUDA_CC_AMPERE) {
+                GGML_LOG_WARN("%s: GGML_CUDA_AR_TAG3 requires compute capability >= %d (device %d has cc=%d); disabling\n",
+                              __func__, GGML_CUDA_CC_AMPERE, devices[i], cc);
+                p->tag3 = false;
+                break;
+            }
+        }
     }
 #endif
     for (size_t i = 0; i < n_devices; ++i) {
@@ -979,6 +1094,143 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                       __func__, p->q8_threshold > 0 ? "input_threshold" : "wire_copy_threshold", eff_thresh);
     }
 
+    // Allocate compact 1.33x 3xBF16+16b-tag one-way push 3-slot rings when GGML_CUDA_AR_TAG3=1.
+    // Uses private P2P VRAM when P2P_AR=ON, otherwise mapped pinned host RAM.
+    if (p->tag3) {
+        const size_t ar_stage_total = static_cast<size_t>(GGML_CUDA_AR_TAG3_POOL_SIZE) * GGML_CUDA_AR_TAG3_SLOT_BYTES;
+        const size_t ar_cnt_bytes   = static_cast<size_t>(GGML_CUDA_AR_TAG3_POOL_SIZE) * GGML_CUDA_AR_TAG3_BLOCKS * sizeof(uint32_t);
+        bool tag3_ar_ok = true;
+        for (size_t i = 0; i < n_devices && tag3_ar_ok; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            if (cudaMalloc(reinterpret_cast<void **>(&p->tag3_ar_counter[i]), ar_cnt_bytes) != cudaSuccess ||
+                    cudaMemset(p->tag3_ar_counter[i], 0, ar_cnt_bytes) != cudaSuccess) {
+                tag3_ar_ok = false;
+                break;
+            }
+            if (p->p2p.enabled) {
+                if (cudaMalloc(reinterpret_cast<void **>(&p->tag3_ar_dev[i]), ar_stage_total) != cudaSuccess ||
+                        cudaMemset(p->tag3_ar_dev[i], 0, ar_stage_total) != cudaSuccess) {
+                    tag3_ar_ok = false;
+                    break;
+                }
+            } else {
+                if (p->tag3_ar_host[i].alloc(ar_stage_total) != cudaSuccess) {
+                    tag3_ar_ok = false;
+                    break;
+                }
+                memset(p->tag3_ar_host[i].host, 0, ar_stage_total);
+            }
+            if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+                tag3_ar_ok = false;
+                break;
+            }
+        }
+        if (tag3_ar_ok) {
+            p->tag3_ar_ready = true;
+            GGML_LOG_WARN("%s: AR_TAG3=ON (1.33x 3xBF16+16b-tag one-way push, %s ring, %zu KiB/GPU; GGML_CUDA_AR_TAG3=0 disables)\n",
+                          __func__, p->p2p.enabled ? "P2P VRAM" : "mapped host", ar_stage_total >> 10);
+        } else {
+            for (size_t i = 0; i < n_devices; ++i) {
+                ggml_cuda_set_device(p->devices[i]);
+                if (p->tag3_ar_counter[i]) { (void) cudaFree(p->tag3_ar_counter[i]); p->tag3_ar_counter[i] = nullptr; }
+                if (p->tag3_ar_dev[i])     { (void) cudaFree(p->tag3_ar_dev[i]);     p->tag3_ar_dev[i]     = nullptr; }
+                p->tag3_ar_host[i].free();
+            }
+            p->tag3 = false;
+            GGML_LOG_WARN("%s: AR_TAG3 ring alloc failed; disabling GGML_CUDA_AR_TAG3\n", __func__);
+        }
+    }
+
+    if (p->tag3 && p->fuse_norm) {
+        const size_t fn_stage_total = static_cast<size_t>(GGML_CUDA_AR_TAG3_POOL_SIZE) * GGML_CUDA_AR_TAG3_FN_SLOT_BYTES;
+        const size_t fn_cnt_bytes   = static_cast<size_t>(GGML_CUDA_AR_TAG3_POOL_SIZE) * GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS * sizeof(uint32_t);
+        bool tag3_fn_ok = true;
+        for (size_t i = 0; i < n_devices && tag3_fn_ok; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            if (cudaMalloc(reinterpret_cast<void **>(&p->tag3_fn_counter[i]), fn_cnt_bytes) != cudaSuccess ||
+                    cudaMemset(p->tag3_fn_counter[i], 0, fn_cnt_bytes) != cudaSuccess) {
+                tag3_fn_ok = false;
+                break;
+            }
+            if (p->p2p.enabled) {
+                if (cudaMalloc(reinterpret_cast<void **>(&p->tag3_fn_dev[i]), fn_stage_total) != cudaSuccess ||
+                        cudaMemset(p->tag3_fn_dev[i], 0, fn_stage_total) != cudaSuccess) {
+                    tag3_fn_ok = false;
+                    break;
+                }
+            } else {
+                if (p->tag3_fn_host[i].alloc(fn_stage_total) != cudaSuccess) {
+                    tag3_fn_ok = false;
+                    break;
+                }
+                memset(p->tag3_fn_host[i].host, 0, fn_stage_total);
+            }
+            if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+                tag3_fn_ok = false;
+                break;
+            }
+        }
+        if (tag3_fn_ok) {
+            p->tag3_fn_ready = true;
+            GGML_LOG_WARN("%s: AR_FUSE_NORM=ON (BF16 tag3 1-way AR+ADD+RMSNorm*gamma, %s ring, %zu KiB/GPU; GGML_CUDA_AR_FUSE_NORM=0 disables)\n",
+                          __func__, p->p2p.enabled ? "P2P VRAM" : "mapped host", fn_stage_total >> 10);
+        } else {
+            for (size_t i = 0; i < n_devices; ++i) {
+                ggml_cuda_set_device(p->devices[i]);
+                if (p->tag3_fn_counter[i]) { (void) cudaFree(p->tag3_fn_counter[i]); p->tag3_fn_counter[i] = nullptr; }
+                if (p->tag3_fn_dev[i])     { (void) cudaFree(p->tag3_fn_dev[i]);     p->tag3_fn_dev[i]     = nullptr; }
+                p->tag3_fn_host[i].free();
+            }
+            GGML_LOG_WARN("%s: AR_FUSE_NORM tag3 ring alloc failed; falling back to untagged ring\n", __func__);
+        }
+    }
+
+    // Allocate isolated 3-slot mapped-pinned-host device-counter ring for untagged
+    // standalone fuse_norm when tag3_fn is not active and neither lockstep nor P2P owns a ring.
+    if (p->fuse_norm && !p->tag3_fn_ready && !p->lockstep && !p->p2p.enabled) {
+        const size_t fn_arrival_bytes =
+            static_cast<size_t>(GGML_CUDA_AR_LOCKSTEP_POOL_SIZE) * n_devices *
+            GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+        const size_t fn_counter_bytes =
+            static_cast<size_t>(GGML_CUDA_AR_LOCKSTEP_POOL_SIZE) * GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS * sizeof(uint32_t);
+        const size_t fn_host_total = static_cast<size_t>(GGML_CUDA_AR_LOCKSTEP_POOL_SIZE) * p->buf_bytes;
+        bool fn_ok = (p->fn_arrival.alloc(fn_arrival_bytes) == cudaSuccess);
+        if (fn_ok) {
+            ggml_cuda_set_device(p->devices[0]);
+            fn_ok = (cudaMemset(p->fn_arrival.dev, 0, fn_arrival_bytes) == cudaSuccess &&
+                     cudaStreamSynchronize(nullptr) == cudaSuccess);
+        }
+        for (size_t i = 0; i < n_devices && fn_ok; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            if (p->fn_host_buf[i].alloc(fn_host_total) != cudaSuccess ||
+                    cudaMalloc(reinterpret_cast<void **>(&p->fn_dev_counter[i]), fn_counter_bytes) != cudaSuccess ||
+                    cudaMemset(p->fn_dev_counter[i], 0, fn_counter_bytes) != cudaSuccess ||
+                    cudaStreamSynchronize(nullptr) != cudaSuccess) {
+                fn_ok = false;
+            }
+        }
+        if (fn_ok) {
+            p->fn_ring_ready = true;
+            GGML_LOG_WARN("%s: AR_FUSE_NORM=ON (BF16 device-counter AR+ADD+RMSNorm*gamma, mapped host ring; GGML_CUDA_AR_FUSE_NORM=0 disables)\n",
+                          __func__);
+        } else {
+            for (size_t i = 0; i < n_devices; ++i) {
+                p->fn_host_buf[i].free();
+                if (p->fn_dev_counter[i]) {
+                    ggml_cuda_set_device(p->devices[i]);
+                    (void) cudaFree(p->fn_dev_counter[i]);
+                    p->fn_dev_counter[i] = nullptr;
+                }
+            }
+            p->fn_arrival.free();
+            p->fuse_norm = false;
+            GGML_LOG_WARN("%s: AR_FUSE_NORM ring alloc failed; disabling\n", __func__);
+        }
+    } else if (p->fuse_norm && !p->tag3_fn_ready) {
+        GGML_LOG_WARN("%s: AR_FUSE_NORM=ON (BF16 device-counter AR+ADD+RMSNorm*gamma, %s ring; GGML_CUDA_AR_FUSE_NORM=0 disables)\n",
+                      __func__, p->p2p.enabled ? "P2P" : "AR_LOCKSTEP");
+    }
+
     {
         static std::atomic<int> logged_init{-1};
         if (ggml_log_once(logged_init)) {
@@ -1007,7 +1259,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
 
     // Drain all in-flight kernels before tearing down resources.
     for (int i = 0; i < p->n_devices; ++i) {
-        if (p->lockstep || p->async_slot_wait || p->p2p.enabled) {
+        if (p->lockstep || p->async_slot_wait || p->p2p.enabled || p->tag3 || p->fuse_norm) {
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaDeviceSynchronize());
         } else if (p->streams[i]) {
@@ -1024,6 +1276,9 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         p->host_buf[i].free();
         p->host_tag[i].free();
         p->host_large[i].free();
+        p->fn_host_buf[i].free();
+        p->tag3_ar_host[i].free();
+        p->tag3_fn_host[i].free();
         if (p->dev_tmp[i]) {
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaFree(p->dev_tmp[i]));
@@ -1031,6 +1286,26 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         if (p->dev_counter[i]) {
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaFree(p->dev_counter[i]));
+        }
+        if (p->fn_dev_counter[i]) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaFree(p->fn_dev_counter[i]));
+        }
+        if (p->tag3_ar_dev[i]) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaFree(p->tag3_ar_dev[i]));
+        }
+        if (p->tag3_ar_counter[i]) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaFree(p->tag3_ar_counter[i]));
+        }
+        if (p->tag3_fn_dev[i]) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaFree(p->tag3_fn_dev[i]));
+        }
+        if (p->tag3_fn_counter[i]) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaFree(p->tag3_fn_counter[i]));
         }
         ggml_cuda_set_device(p->devices[i]);
         for (int s = 0; s < p->pool_size; ++s) {
@@ -1059,6 +1334,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         }
     }
     ggml_cuda_ar_p2p_free(&p->p2p);
+    p->fn_arrival.free();
     p->arrival.free();
     if (const uint32_t err = ggml_cuda_ar_pipeline_error(p); err != 0) {
         GGML_LOG_ERROR("%s: AllReduce pipeline freed with a peer-wait timeout recorded (err=0x%x)\n", __func__, err);
@@ -1415,6 +1691,77 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
     return ok;
 }
 
+static void ggml_cuda_ar_abort_on_timeout(const ggml_cuda_ar_pipeline * p) {
+    if (p->timeout_ns) {
+        if (const uint32_t err = ggml_cuda_ar_pipeline_error(p); err != 0) {
+            GGML_ABORT("AllReduce peer wait timed out (GGML_CUDA_AR_TIMEOUT_MS=%llu, err=0x%x: "
+                       "bits 0-7 chunked rank, 8-15 lockstep rank): the other GPU never arrived "
+                       "(peer stalled or out of step; host-side waits are not bounded)",
+                       (unsigned long long) (p->timeout_ns / 1000000ull), err);
+        }
+    }
+}
+
+// Eager-only epoch reset for a tag3 slot before its 16-bit sequence tag (1..65535)
+// can wrap back to 1. Synchronizes both compute streams, zeroes the slot's staging
+// buffers and per-(slot, block/row) device counters on both GPUs, and syncs again
+// before returning so no stale tag from a prior epoch can ever match if count grows.
+static void ggml_cuda_ar_tag3_reset_slot(
+        ggml_cuda_ar_pipeline * p,
+        ggml_backend_t        * backends,
+        bool                    is_fn,
+        int                     slot) {
+    ggml_cuda_ar_abort_on_timeout(p);
+    const int prev_dev = ggml_cuda_get_device();
+
+    for (int i = 0; i < p->n_devices; ++i) {
+        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+        ggml_cuda_set_device(p->devices[i]);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    }
+    ggml_cuda_ar_abort_on_timeout(p);
+
+    if (is_fn) {
+        const size_t slot_bytes = GGML_CUDA_AR_TAG3_FN_SLOT_BYTES;
+        const size_t cnt_bytes  = static_cast<size_t>(GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS) * sizeof(uint32_t);
+        for (int i = 0; i < p->n_devices; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaMemset(
+                p->tag3_fn_counter[i] + static_cast<size_t>(slot) * GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS,
+                0, cnt_bytes));
+            if (p->p2p.enabled) {
+                CUDA_CHECK(cudaMemset(p->tag3_fn_dev[i] + static_cast<size_t>(slot) * slot_bytes, 0, slot_bytes));
+            } else {
+                memset(p->tag3_fn_host[i].host + static_cast<size_t>(slot) * slot_bytes, 0, slot_bytes);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        }
+        p->tag3_fn_epoch_uses[slot] = 0;
+    } else {
+        const size_t slot_bytes = GGML_CUDA_AR_TAG3_SLOT_BYTES;
+        const size_t cnt_bytes  = static_cast<size_t>(GGML_CUDA_AR_TAG3_BLOCKS) * sizeof(uint32_t);
+        for (int i = 0; i < p->n_devices; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaMemset(
+                p->tag3_ar_counter[i] + static_cast<size_t>(slot) * GGML_CUDA_AR_TAG3_BLOCKS,
+                0, cnt_bytes));
+            if (p->p2p.enabled) {
+                CUDA_CHECK(cudaMemset(p->tag3_ar_dev[i] + static_cast<size_t>(slot) * slot_bytes, 0, slot_bytes));
+            } else {
+                memset(p->tag3_ar_host[i].host + static_cast<size_t>(slot) * slot_bytes, 0, slot_bytes);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        }
+        p->tag3_ar_epoch_uses[slot] = 0;
+    }
+
+    if (prev_dev >= 0) {
+        ggml_cuda_set_device(prev_dev);
+    }
+    g_ar_tag3_epoch_resets.fetch_add(1, std::memory_order_relaxed);
+}
+
 bool ggml_cuda_ar_allreduce(
         ggml_cuda_ar_pipeline * p,
         ggml_backend_t        * backends,
@@ -1428,14 +1775,7 @@ bool ggml_cuda_ar_allreduce(
     // step; stop here with a named error instead of reducing on stale data.
     // The read does not sync, so it fires at the first AR issued after the
     // error became visible (usually the next token).
-    if (p->timeout_ns) {
-        if (const uint32_t err = ggml_cuda_ar_pipeline_error(p); err != 0) {
-            GGML_ABORT("AllReduce peer wait timed out (GGML_CUDA_AR_TIMEOUT_MS=%llu, err=0x%x: "
-                       "bits 0-7 chunked rank, 8-15 lockstep rank): the other GPU never arrived "
-                       "(peer stalled or out of step; host-side waits are not bounded)",
-                       (unsigned long long) (p->timeout_ns / 1000000ull), err);
-        }
-    }
+    ggml_cuda_ar_abort_on_timeout(p);
 
     const ggml_type input_type = tensors[0]->type;
     GGML_ASSERT(input_type == GGML_TYPE_F32 || input_type == GGML_TYPE_F16 || input_type == GGML_TYPE_BF16);
@@ -1601,10 +1941,13 @@ bool ggml_cuda_ar_allreduce(
         // keep chunks a multiple of 4 values so each float4 / 16-byte word pair stays aligned.
         // The kernel moves values as float4: needs 16-byte aligned data on both cards (the backend entry point
         // already requires it; a direct caller with unaligned data keeps the stock kernel).
-        const bool   use_tagged      = !use_q8 && !p->p2p.enabled && p->tagged && use_bf16 && !p->lockstep &&
+        const bool   use_tag3        = !use_q8 && p->tag3 && p->tag3_ar_ready && use_bf16 &&
+                                       input_type == GGML_TYPE_F32 && !p->tagged;
+        const bool   use_tagged      = !use_q8 && !use_tag3 && !p->p2p.enabled && p->tagged && use_bf16 && !p->lockstep &&
                                        ((uintptr_t) tensors[0]->data & 0xF) == 0 && ((uintptr_t) tensors[1]->data & 0xF) == 0;
         const size_t max_chunk_elems = use_q8 ? ggml_cuda_ar_q8_max_elems(p->buf_bytes)
-                                              : (use_tagged ? (p->buf_bytes / 4) & ~(size_t) 3 : p->buf_bytes / type_size);
+                                              : (use_tag3 ? GGML_CUDA_AR_TAG3_MAX_CHUNK_ELEMS
+                                                          : (use_tagged ? (p->buf_bytes / 4) & ~(size_t) 3 : p->buf_bytes / type_size));
         const size_t input_type_size = ggml_type_size(input_type);
 
         // Chunked kernel path runs entirely on the caller's compute stream:
@@ -1618,7 +1961,52 @@ bool ggml_cuda_ar_allreduce(
             const size_t chunk_elems = remaining_elems < max_chunk_elems ? remaining_elems : max_chunk_elems;
             const size_t chunk_dst_bytes  = chunk_elems * input_type_size;
 
-            if (p->p2p.enabled) {
+            if (use_tag3) {
+                // Compact 1.33x 3xBF16+16b-tag one-way push (host mapped RAM or direct P2P VRAM).
+                const bool capturing = ggml_cuda_ar_streams_capturing(p, backends);
+                const int  slot      = ggml_cuda_ar_ring3_next_slot(p, p->tag3_ar_last_slot, capturing);
+                if (!capturing) {
+                    if (p->tag3_ar_epoch_uses[slot] >= GGML_CUDA_AR_TAG3_EPOCH_LIMIT) {
+                        ggml_cuda_ar_tag3_reset_slot(p, backends, /*is_fn=*/ false, slot);
+                    }
+                    p->tag3_ar_epoch_uses[slot]++;
+                }
+                for (int i = 0; i < n; ++i) {
+                    const int peer = 1 - i;
+                    ggml_cuda_set_device(p->devices[i]);
+                    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                    GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+                    cudaStream_t stream = cuda_ctx->stream();
+
+                    float * data = reinterpret_cast<float *>(
+                        static_cast<char *>(tensors[i]->data) + chunk_start * (int64_t) input_type_size);
+
+                    uint64_t * stage_out = reinterpret_cast<uint64_t *>(
+                        (p->p2p.enabled ? p->tag3_ar_dev[peer] : p->tag3_ar_host[i].dev) +
+                        static_cast<size_t>(slot) * GGML_CUDA_AR_TAG3_SLOT_BYTES);
+                    const uint64_t * stage_in = reinterpret_cast<const uint64_t *>(
+                        (p->p2p.enabled ? p->tag3_ar_dev[i] : p->tag3_ar_host[peer].dev) +
+                        static_cast<size_t>(slot) * GGML_CUDA_AR_TAG3_SLOT_BYTES);
+                    uint32_t * counter = p->tag3_ar_counter[i] + static_cast<size_t>(slot) * GGML_CUDA_AR_TAG3_BLOCKS;
+
+                    ggml_cuda_ar_tag3_bf16_launch(
+                        data,
+                        data,
+                        stage_out,
+                        stage_in,
+                        static_cast<int>(chunk_elems),
+                        counter,
+                        p->timeout_ns,
+                        ggml_cuda_ar_err_ptr(p, i),
+                        stream);
+                }
+                g_ar_tag3_ar_launches.fetch_add(1, std::memory_order_relaxed);
+                if (!p->tag3_logged) {
+                    p->tag3_logged = true;
+                    GGML_LOG_WARN("%s: AR_TAG3 engaged (ne=%zu p2p=%d capture=%d)\n",
+                                  __func__, chunk_elems, p->p2p.enabled ? 1 : 0, capturing ? 1 : 0);
+                }
+            } else if (p->p2p.enabled) {
                 // Direct 1-stage P2P posted peer-push into peer VRAM + local VRAM arrival spin.
                 // Capture-safe 3-slot device counter ring eliminates host cudaEventSynchronize/Record.
                 const int slot = ggml_cuda_ar_p2p_next_slot(&p->p2p, p->lockstep_capture_n, &p->lockstep_capture_idx);
@@ -1838,6 +2226,102 @@ bool ggml_cuda_ar_pipeline_is_q8(const ggml_cuda_ar_pipeline * p) {
     return p != nullptr && p->use_q8;
 }
 
+bool ggml_cuda_ar_pipeline_is_fuse_norm(const ggml_cuda_ar_pipeline * p) {
+    return p != nullptr && p->fuse_norm && (p->tag3_fn_ready || p->fn_ring_ready || p->lockstep || p->p2p.enabled);
+}
+
+bool ggml_cuda_ar_pipeline_is_tag3(const ggml_cuda_ar_pipeline * p) {
+    return p != nullptr && p->tag3 && p->tag3_ar_ready;
+}
+
+uint64_t ggml_cuda_ar_fuse_norm_launch_count() {
+    return g_ar_fuse_norm_launches.load(std::memory_order_relaxed);
+}
+
+void ggml_cuda_ar_fuse_norm_reset_launch_count() {
+    g_ar_fuse_norm_launches.store(0, std::memory_order_relaxed);
+}
+
+uint64_t ggml_cuda_ar_tag3_ar_launch_count() {
+    return g_ar_tag3_ar_launches.load(std::memory_order_relaxed);
+}
+
+void ggml_cuda_ar_tag3_ar_reset_launch_count() {
+    g_ar_tag3_ar_launches.store(0, std::memory_order_relaxed);
+}
+
+uint64_t ggml_cuda_ar_tag3_fn_launch_count() {
+    return g_ar_tag3_fn_launches.load(std::memory_order_relaxed);
+}
+
+void ggml_cuda_ar_tag3_fn_reset_launch_count() {
+    g_ar_tag3_fn_launches.store(0, std::memory_order_relaxed);
+}
+
+uint64_t ggml_cuda_ar_tag3_epoch_reset_count() {
+    return g_ar_tag3_epoch_resets.load(std::memory_order_relaxed);
+}
+
+void ggml_cuda_ar_tag3_epoch_reset_reset_count() {
+    g_ar_tag3_epoch_resets.store(0, std::memory_order_relaxed);
+}
+
+void ggml_cuda_ar_tag3_set_wrap_test_state(
+        ggml_cuda_ar_pipeline * p,
+        uint32_t                counter_val,
+        uint64_t                host_epoch_uses,
+        bool                    clear_stage) {
+    if (!p || !p->tag3) {
+        return;
+    }
+    const int prev_dev = ggml_cuda_get_device();
+    for (int i = 0; i < p->n_devices; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    if (p->tag3_ar_ready) {
+        std::vector<uint32_t> vals(static_cast<size_t>(GGML_CUDA_AR_TAG3_POOL_SIZE) * GGML_CUDA_AR_TAG3_BLOCKS, counter_val);
+        const size_t total_stage = static_cast<size_t>(GGML_CUDA_AR_TAG3_POOL_SIZE) * GGML_CUDA_AR_TAG3_SLOT_BYTES;
+        for (int i = 0; i < p->n_devices; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaMemcpy(p->tag3_ar_counter[i], vals.data(), vals.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            if (clear_stage) {
+                if (p->p2p.enabled) {
+                    CUDA_CHECK(cudaMemset(p->tag3_ar_dev[i], 0, total_stage));
+                } else {
+                    memset(p->tag3_ar_host[i].host, 0, total_stage);
+                }
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+        for (int s = 0; s < GGML_CUDA_AR_TAG3_POOL_SIZE; ++s) {
+            p->tag3_ar_epoch_uses[s] = host_epoch_uses;
+        }
+    }
+    if (p->tag3_fn_ready) {
+        std::vector<uint32_t> vals(static_cast<size_t>(GGML_CUDA_AR_TAG3_POOL_SIZE) * GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS, counter_val);
+        const size_t total_stage = static_cast<size_t>(GGML_CUDA_AR_TAG3_POOL_SIZE) * GGML_CUDA_AR_TAG3_FN_SLOT_BYTES;
+        for (int i = 0; i < p->n_devices; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaMemcpy(p->tag3_fn_counter[i], vals.data(), vals.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            if (clear_stage) {
+                if (p->p2p.enabled) {
+                    CUDA_CHECK(cudaMemset(p->tag3_fn_dev[i], 0, total_stage));
+                } else {
+                    memset(p->tag3_fn_host[i].host, 0, total_stage);
+                }
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+        for (int s = 0; s < GGML_CUDA_AR_TAG3_POOL_SIZE; ++s) {
+            p->tag3_fn_epoch_uses[s] = host_epoch_uses;
+        }
+    }
+    if (prev_dev >= 0) {
+        ggml_cuda_set_device(prev_dev);
+    }
+}
+
 uint32_t ggml_cuda_ar_pipeline_error(const ggml_cuda_ar_pipeline * p) {
     if (p == nullptr || p->timeout_ns == 0 || p->err.host == nullptr) {
         return 0;
@@ -1852,19 +2336,22 @@ uint32_t ggml_cuda_ar_pipeline_error(const ggml_cuda_ar_pipeline * p) {
 }
 
 void ggml_cuda_ar_lockstep_capture_begin(ggml_cuda_ar_pipeline * p, int n_ar) {
-    if (!p || (!p->lockstep && !p->p2p.enabled)) {
+    if (!p || (!p->lockstep && !p->p2p.enabled && !p->tag3 && !p->fn_ring_ready)) {
         return;
     }
     GGML_ASSERT(p->lockstep_capture_n == 0);
     GGML_ASSERT(n_ar >= 2);
     p->lockstep_saved_last_slot = p->lockstep_last_slot;
     p->p2p.saved_last_slot      = p->p2p.last_slot;
+    p->fn_saved_last_slot       = p->fn_last_slot;
+    p->tag3_ar_saved_last_slot  = p->tag3_ar_last_slot;
+    p->tag3_fn_saved_last_slot  = p->tag3_fn_last_slot;
     p->lockstep_capture_n       = n_ar;
     p->lockstep_capture_idx     = 0;
 }
 
 void ggml_cuda_ar_lockstep_capture_end(ggml_cuda_ar_pipeline * p) {
-    if (!p || (!p->lockstep && !p->p2p.enabled)) {
+    if (!p || (!p->lockstep && !p->p2p.enabled && !p->tag3 && !p->fn_ring_ready)) {
         return;
     }
     GGML_ASSERT(p->lockstep_capture_n >= 2);
@@ -1873,15 +2360,34 @@ void ggml_cuda_ar_lockstep_capture_end(ggml_cuda_ar_pipeline * p) {
     p->lockstep_capture_idx = 0;
     p->lockstep_last_slot   = p->lockstep_saved_last_slot;
     p->p2p.last_slot        = p->p2p.saved_last_slot;
+    p->fn_last_slot         = p->fn_saved_last_slot;
+    p->tag3_ar_last_slot    = p->tag3_ar_saved_last_slot;
+    p->tag3_fn_last_slot    = p->tag3_fn_saved_last_slot;
 }
 
 void ggml_cuda_ar_lockstep_note_graph_replay(ggml_cuda_ar_pipeline * p, int n_ar) {
-    if (!p || (!p->lockstep && !p->p2p.enabled)) {
+    if (!p || (!p->lockstep && !p->p2p.enabled && !p->tag3 && !p->fn_ring_ready)) {
         return;
     }
     GGML_ASSERT(n_ar >= 2);
-    p->lockstep_last_slot = ggml_cuda_ar_lockstep_graph_slot(n_ar - 1, n_ar);
-    p->p2p.last_slot      = p->lockstep_last_slot;
+    const int last = ggml_cuda_ar_lockstep_graph_slot(n_ar - 1, n_ar);
+    p->lockstep_last_slot = last;
+    p->p2p.last_slot      = last;
+    p->fn_last_slot       = last;
+    p->tag3_ar_last_slot  = last;
+    p->tag3_fn_last_slot  = last;
+    // Conservatively account for in-graph tag3 counter advances so any subsequent
+    // eager call triggers an epoch reset before a 16-bit counter can wrap.
+    if (p->tag3_ar_ready) {
+        for (int s = 0; s < GGML_CUDA_AR_TAG3_POOL_SIZE; ++s) {
+            p->tag3_ar_epoch_uses[s] += static_cast<uint64_t>(n_ar);
+        }
+    }
+    if (p->tag3_fn_ready) {
+        for (int s = 0; s < GGML_CUDA_AR_TAG3_POOL_SIZE; ++s) {
+            p->tag3_fn_epoch_uses[s] += static_cast<uint64_t>(n_ar);
+        }
+    }
 }
 
 cudaStream_t ggml_cuda_ar_backend_stream(ggml_backend_t backend) {
@@ -1908,7 +2414,7 @@ bool ggml_cuda_ar_allreduce_add(
         ggml_tensor           ** dsts) {
     // The lockstep ring (GGML_CUDA_AR_LOCKSTEP) has its own slot schedule and arrival counters: decline to the
     // stock allreduce + ADD there (cand9 merge glue).
-    if (p == nullptr || !p->fuse_add || p->lockstep || p->p2p.enabled || p->n_devices != 2 ||
+    if (p == nullptr || !p->fuse_add || p->lockstep || p->p2p.enabled || p->tag3 || p->n_devices != 2 ||
         backends == nullptr || partials == nullptr || residuals == nullptr || dsts == nullptr) {
         return false;
     }
@@ -2035,6 +2541,283 @@ bool ggml_cuda_ar_allreduce_add(
     return true;
 }
 
+static bool ggml_cuda_ar_rms_norm_vec_enabled() {
+    const char * e = getenv("GGML_CUDA_RMS_NORM_VEC");
+    return e != nullptr && atoi(e) != 0;
+}
+
+bool ggml_cuda_ar_fuse_norm_fits(
+        const ggml_cuda_ar_pipeline * p,
+        ggml_tensor * const         * partials,
+        ggml_tensor * const         * residuals,
+        ggml_tensor * const         * res_dsts,
+        ggml_tensor * const         * rms_norms,
+        ggml_tensor * const         * gammas,
+        ggml_tensor * const         * norm_dsts) {
+    if (!ggml_cuda_ar_pipeline_is_fuse_norm(p) || p->n_devices != 2 || p->use_q8 ||
+            partials == nullptr || residuals == nullptr || res_dsts == nullptr ||
+            rms_norms == nullptr || gammas == nullptr || norm_dsts == nullptr) {
+        return false;
+    }
+    if (ggml_cuda_ar_rms_norm_vec_enabled()) {
+        return false;
+    }
+    if (partials[0] == nullptr || residuals[0] == nullptr || res_dsts[0] == nullptr ||
+            rms_norms[0] == nullptr || gammas[0] == nullptr || norm_dsts[0] == nullptr) {
+        return false;
+    }
+
+    const int64_t ncols = partials[0]->ne[0];
+    const int64_t nrows = ggml_nrows(partials[0]);
+    const int64_t ne    = ggml_nelements(partials[0]);
+    if (ncols <= 0 || ncols > GGML_CUDA_AR_FUSE_NORM_MAX_COLS ||
+            nrows <= 0 || nrows > GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS ||
+            ne <= 0 || ne > std::numeric_limits<int>::max()) {
+        return false;
+    }
+
+    // Must match active BF16 wire (F32 input >= bf16_threshold, chunked path).
+    const size_t input_nbytes = static_cast<size_t>(ne) * sizeof(float);
+    const size_t bf16_nbytes  = static_cast<size_t>(ne) * sizeof(nv_bfloat16);
+    if (p->bf16_threshold == 0 || input_nbytes < p->bf16_threshold) {
+        return false;
+    }
+    if (p->copy_threshold > 0 && bf16_nbytes >= p->copy_threshold) {
+        return false;
+    }
+    if (!p->tag3_fn_ready) {
+        const size_t row_stride_bytes = ggml_cuda_ar_fuse_norm_row_stride(static_cast<int>(ncols)) * sizeof(nv_bfloat16);
+        if (static_cast<size_t>(nrows) * row_stride_bytes > p->buf_bytes) {
+            return false;
+        }
+    }
+
+    float eps0 = 0.0f;
+    memcpy(&eps0, rms_norms[0]->op_params, sizeof(float));
+    if (!std::isfinite(eps0) || eps0 < 0.0f) {
+        return false;
+    }
+
+    const size_t gamma_bytes = static_cast<size_t>(ncols) * sizeof(float);
+    for (int i = 0; i < 2; ++i) {
+        const ggml_tensor * tp = partials[i];
+        const ggml_tensor * tx = residuals[i];
+        const ggml_tensor * tr = res_dsts[i];
+        const ggml_tensor * tn = rms_norms[i];
+        const ggml_tensor * tg = gammas[i];
+        const ggml_tensor * tm = norm_dsts[i];
+        if (!tp || !tx || !tr || !tn || !tg || !tm) {
+            return false;
+        }
+        if ((tp->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return false;
+        }
+        if (tp->type != GGML_TYPE_F32 || tx->type != GGML_TYPE_F32 ||
+                tr->type != GGML_TYPE_F32 || tn->type != GGML_TYPE_F32 ||
+                tg->type != GGML_TYPE_F32 || tm->type != GGML_TYPE_F32) {
+            return false;
+        }
+        if (!ggml_is_contiguous(tp) || !ggml_is_contiguous(tx) ||
+                !ggml_is_contiguous(tr) || !ggml_is_contiguous(tn) ||
+                !ggml_is_contiguous(tg) || !ggml_is_contiguous(tm)) {
+            return false;
+        }
+        if (!ggml_are_same_shape(tp, tx) || !ggml_are_same_shape(tp, tr) ||
+                !ggml_are_same_shape(tp, tn) || !ggml_are_same_shape(tp, tm)) {
+            return false;
+        }
+        if (i == 1 && !ggml_are_same_shape(partials[0], tp)) {
+            return false;
+        }
+        if (tg->ne[0] != ncols || tg->ne[1] != 1 || tg->ne[2] != 1 || tg->ne[3] != 1) {
+            return false;
+        }
+        if (!tp->data || !tx->data || !tr->data || !tg->data || !tm->data) {
+            return false;
+        }
+        if (ggml_cuda_q8p_buffer_device(tp->buffer) != p->devices[i] ||
+                ggml_cuda_q8p_buffer_device(tx->buffer) != p->devices[i] ||
+                ggml_cuda_q8p_buffer_device(tr->buffer) != p->devices[i] ||
+                ggml_cuda_q8p_buffer_device(tg->buffer) != p->devices[i] ||
+                ggml_cuda_q8p_buffer_device(tm->buffer) != p->devices[i]) {
+            return false;
+        }
+        float epsi = 0.0f;
+        memcpy(&epsi, tn->op_params, sizeof(float));
+        if (memcmp(&epsi, &eps0, sizeof(float)) != 0) {
+            return false;
+        }
+        // Aliasing rules:
+        // - P and X must be disjoint.
+        // - R and M must be disjoint (both outputs are live).
+        // - R may alias P or X exactly; M may alias P or X exactly; never partial overlap.
+        // - Gamma must be disjoint from R and M.
+        if (!ggml_cuda_ar_ranges_disjoint(tp->data, tx->data, input_nbytes) ||
+                !ggml_cuda_ar_ranges_disjoint(tr->data, tm->data, input_nbytes) ||
+                !ggml_cuda_ar_ranges_same_or_disjoint(tr->data, tp->data, input_nbytes) ||
+                !ggml_cuda_ar_ranges_same_or_disjoint(tr->data, tx->data, input_nbytes) ||
+                !ggml_cuda_ar_ranges_same_or_disjoint(tm->data, tp->data, input_nbytes) ||
+                !ggml_cuda_ar_ranges_same_or_disjoint(tm->data, tx->data, input_nbytes)) {
+            return false;
+        }
+        const uintptr_t ug = reinterpret_cast<uintptr_t>(tg->data);
+        const uintptr_t ur = reinterpret_cast<uintptr_t>(tr->data);
+        const uintptr_t um = reinterpret_cast<uintptr_t>(tm->data);
+        if ((ug < ur + input_nbytes && ur < ug + gamma_bytes) ||
+                (ug < um + input_nbytes && um < ug + gamma_bytes)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool ggml_cuda_ar_allreduce_add_rms_norm(
+        ggml_cuda_ar_pipeline * p,
+        ggml_backend_t        * backends,
+        ggml_tensor           ** partials,
+        ggml_tensor           ** residuals,
+        ggml_tensor           ** res_dsts,
+        ggml_tensor           ** rms_norms,
+        ggml_tensor           ** gammas,
+        ggml_tensor           ** norm_dsts) {
+    if (p == nullptr || backends == nullptr ||
+            !ggml_cuda_ar_fuse_norm_fits(p, partials, residuals, res_dsts, rms_norms, gammas, norm_dsts)) {
+        return false;
+    }
+
+    ggml_cuda_ar_abort_on_timeout(p);
+
+    const int ncols = static_cast<int>(partials[0]->ne[0]);
+    const int nrows = static_cast<int>(ggml_nrows(partials[0]));
+    float eps = 0.0f;
+    memcpy(&eps, rms_norms[0]->op_params, sizeof(float));
+
+    const bool capturing = ggml_cuda_ar_streams_capturing(p, backends);
+
+    if (p->tag3_fn_ready) {
+        const int slot = ggml_cuda_ar_ring3_next_slot(p, p->tag3_fn_last_slot, capturing);
+        if (!capturing) {
+            if (p->tag3_fn_epoch_uses[slot] >= GGML_CUDA_AR_TAG3_EPOCH_LIMIT) {
+                ggml_cuda_ar_tag3_reset_slot(p, backends, /*is_fn=*/ true, slot);
+            }
+            p->tag3_fn_epoch_uses[slot]++;
+        }
+
+        for (int i = 0; i < 2; ++i) {
+            const int peer = 1 - i;
+            ggml_cuda_set_device(p->devices[i]);
+            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+            GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+            cudaStream_t stream = cuda_ctx->stream();
+
+            uint64_t * stage_out = reinterpret_cast<uint64_t *>(
+                (p->p2p.enabled ? p->tag3_fn_dev[peer] : p->tag3_fn_host[i].dev) +
+                static_cast<size_t>(slot) * GGML_CUDA_AR_TAG3_FN_SLOT_BYTES);
+            const uint64_t * stage_in = reinterpret_cast<const uint64_t *>(
+                (p->p2p.enabled ? p->tag3_fn_dev[i] : p->tag3_fn_host[peer].dev) +
+                static_cast<size_t>(slot) * GGML_CUDA_AR_TAG3_FN_SLOT_BYTES);
+            uint32_t * counter = p->tag3_fn_counter[i] + static_cast<size_t>(slot) * GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS;
+
+            ggml_cuda_ar_fuse_norm_tag3_launch(
+                static_cast<const float *>(partials[i]->data),
+                static_cast<const float *>(residuals[i]->data),
+                static_cast<float *>(res_dsts[i]->data),
+                static_cast<const float *>(gammas[i]->data),
+                static_cast<float *>(norm_dsts[i]->data),
+                stage_out,
+                stage_in,
+                ncols,
+                nrows,
+                eps,
+                counter,
+                p->timeout_ns,
+                ggml_cuda_ar_err_ptr(p, i),
+                stream);
+        }
+
+        g_ar_fuse_norm_launches.fetch_add(1, std::memory_order_relaxed);
+        g_ar_tag3_fn_launches.fetch_add(1, std::memory_order_relaxed);
+        if (!p->fuse_norm_logged) {
+            p->fuse_norm_logged = true;
+            GGML_LOG_WARN("%s: AR_FUSE_NORM engaged (ncols=%d nrows=%d p2p=%d tag3=1 capture=%d)\n",
+                          __func__, ncols, nrows, p->p2p.enabled ? 1 : 0, capturing ? 1 : 0);
+        }
+        return true;
+    }
+
+    int slot = 0;
+    if (p->p2p.enabled) {
+        slot = ggml_cuda_ar_p2p_next_slot(&p->p2p, p->lockstep_capture_n, &p->lockstep_capture_idx);
+        p->lockstep_last_slot = slot;
+    } else if (p->lockstep) {
+        slot = ggml_cuda_ar_lockstep_next_slot(p);
+    } else {
+        GGML_ASSERT(p->fn_ring_ready);
+        slot = ggml_cuda_ar_ring3_next_slot(p, p->fn_last_slot, capturing);
+    }
+
+    for (int i = 0; i < 2; ++i) {
+        const int peer = 1 - i;
+        ggml_cuda_set_device(p->devices[i]);
+        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+        cudaStream_t stream = cuda_ctx->stream();
+
+        void           * stage_out   = nullptr;
+        const void     * stage_in    = nullptr;
+        uint32_t       * arrival_out = nullptr;
+        const uint32_t * arrival_in  = nullptr;
+        uint32_t       * counter     = nullptr;
+
+        if (p->p2p.enabled) {
+            stage_out   = p->p2p.dev_stage[peer] + static_cast<size_t>(slot) * p->buf_bytes;
+            stage_in    = p->p2p.dev_stage[i]    + static_cast<size_t>(slot) * p->buf_bytes;
+            arrival_out = ggml_cuda_ar_p2p_arrival_ptr(&p->p2p, slot, peer);
+            arrival_in  = ggml_cuda_ar_p2p_arrival_ptr(&p->p2p, slot, i);
+            counter     = ggml_cuda_ar_p2p_counter_ptr(&p->p2p, slot, i);
+        } else if (p->lockstep) {
+            stage_out   = p->host_buf[i].dev    + static_cast<size_t>(slot) * p->buf_bytes;
+            stage_in    = p->host_buf[peer].dev + static_cast<size_t>(slot) * p->buf_bytes;
+            arrival_out = reinterpret_cast<uint32_t *>(ggml_cuda_ar_arrival_ptr(p, slot, i));
+            arrival_in  = reinterpret_cast<const uint32_t *>(ggml_cuda_ar_arrival_ptr(p, slot, peer));
+            counter     = ggml_cuda_ar_lockstep_counter_ptr(p, slot, i);
+        } else {
+            stage_out   = p->fn_host_buf[i].dev    + static_cast<size_t>(slot) * p->buf_bytes;
+            stage_in    = p->fn_host_buf[peer].dev + static_cast<size_t>(slot) * p->buf_bytes;
+            arrival_out = ggml_cuda_ar_fn_arrival_ptr(p, slot, i);
+            arrival_in  = ggml_cuda_ar_fn_arrival_ptr(p, slot, peer);
+            counter     = ggml_cuda_ar_fn_counter_ptr(p, slot, i);
+        }
+
+        ggml_cuda_ar_fuse_norm_launch(
+            static_cast<const float *>(partials[i]->data),
+            static_cast<const float *>(residuals[i]->data),
+            static_cast<float *>(res_dsts[i]->data),
+            static_cast<const float *>(gammas[i]->data),
+            static_cast<float *>(norm_dsts[i]->data),
+            stage_out,
+            stage_in,
+            ncols,
+            nrows,
+            eps,
+            counter,
+            arrival_out,
+            arrival_in,
+            p->timeout_ns,
+            ggml_cuda_ar_err_ptr(p, i),
+            stream);
+    }
+
+    g_ar_fuse_norm_launches.fetch_add(1, std::memory_order_relaxed);
+    if (!p->fuse_norm_logged) {
+        p->fuse_norm_logged = true;
+        GGML_LOG_WARN("%s: AR_FUSE_NORM engaged (ncols=%d nrows=%d p2p=%d tag3=0 capture=%d)\n",
+                      __func__, ncols, nrows, p->p2p.enabled ? 1 : 0, capturing ? 1 : 0);
+    }
+    return true;
+}
+
 #else // defined(GGML_USE_MUSA)
 
 // MUSA lacks the host-mapped pinned-memory APIs (cudaHostAllocPortable
@@ -2060,6 +2843,34 @@ bool ggml_cuda_ar_pipeline_is_p2p(const ggml_cuda_ar_pipeline *) {
 bool ggml_cuda_ar_pipeline_is_q8(const ggml_cuda_ar_pipeline *) {
     return false;
 }
+bool ggml_cuda_ar_pipeline_is_fuse_norm(const ggml_cuda_ar_pipeline *) {
+    return false;
+}
+bool ggml_cuda_ar_pipeline_is_tag3(const ggml_cuda_ar_pipeline *) {
+    return false;
+}
+uint64_t ggml_cuda_ar_fuse_norm_launch_count() {
+    return 0;
+}
+void ggml_cuda_ar_fuse_norm_reset_launch_count() {
+}
+uint64_t ggml_cuda_ar_tag3_ar_launch_count() {
+    return 0;
+}
+void ggml_cuda_ar_tag3_ar_reset_launch_count() {
+}
+uint64_t ggml_cuda_ar_tag3_fn_launch_count() {
+    return 0;
+}
+void ggml_cuda_ar_tag3_fn_reset_launch_count() {
+}
+uint64_t ggml_cuda_ar_tag3_epoch_reset_count() {
+    return 0;
+}
+void ggml_cuda_ar_tag3_epoch_reset_reset_count() {
+}
+void ggml_cuda_ar_tag3_set_wrap_test_state(ggml_cuda_ar_pipeline *, uint32_t, uint64_t, bool) {
+}
 uint32_t ggml_cuda_ar_pipeline_error(const ggml_cuda_ar_pipeline *) {
     return 0;
 }
@@ -2073,6 +2884,18 @@ cudaStream_t ggml_cuda_ar_backend_stream(ggml_backend_t) {
     return nullptr;
 }
 bool ggml_cuda_ar_allreduce_add(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tensor **, ggml_tensor **, ggml_tensor **) {
+    return false;
+}
+bool ggml_cuda_ar_fuse_norm_fits(
+        const ggml_cuda_ar_pipeline *,
+        ggml_tensor * const *, ggml_tensor * const *, ggml_tensor * const *,
+        ggml_tensor * const *, ggml_tensor * const *, ggml_tensor * const *) {
+    return false;
+}
+bool ggml_cuda_ar_allreduce_add_rms_norm(
+        ggml_cuda_ar_pipeline *, ggml_backend_t *,
+        ggml_tensor **, ggml_tensor **, ggml_tensor **,
+        ggml_tensor **, ggml_tensor **, ggml_tensor **) {
     return false;
 }
 
