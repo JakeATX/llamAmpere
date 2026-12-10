@@ -327,7 +327,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         type_k_swa = GGML_TYPE_F16;
         type_v_swa = GGML_TYPE_F16;
         if (const char * e = getenv("LLAMA_INKKV_SWA_TYPE"); e && *e) {
-            // f16 and q8_0 keep the fused rel-bias decode kernel (inkattn); the others run the generic flash attention
+            // f16 and q8_0 keep the fused rel-bias decode kernel (inkattn; the KV rotation default skips Inkling SWA caches,
+            // an explicit LLAMA_ATTN_ROT_K/V_OVERRIDE=1 rotates them and drops to the generic flash attention); the others run the generic flash attention
             const std::string t = e;
             bool found = false;
             for (ggml_type c : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_TQ6_0, GGML_TYPE_TQ5_0, GGML_TYPE_Q4_0, GGML_TYPE_TURBO4_0}) {
