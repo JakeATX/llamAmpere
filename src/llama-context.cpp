@@ -18806,6 +18806,9 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
                 } else if (model->arch == LLM_ARCH_QWEN35 || model->arch == LLM_ARCH_QWEN35MOE || model->arch == LLM_ARCH_QWEN4EXP ||
                         model->arch == LLM_ARCH_DFLASH) {
                     why = "this architecture (its graph builds its own 256/512-channel SJ-KVaRN attention)";
+                } else if (model->arch == LLM_ARCH_MINIMAX_M3 || model->arch == LLM_ARCH_MOSHI ||
+                        model->arch == LLM_ARCH_T5 || model->arch == LLM_ARCH_T5ENCODER) {
+                    why = "this architecture (its own KV cache or attention: sparse layers, position-bias attention)";
                 }
                 if (why != nullptr) {
                     LLAMA_LOG_ERROR("%s: SJ-KVaRN cache: 128-channel K/V heads (layer %u, %u KV heads) are stored as head pairs, "
