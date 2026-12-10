@@ -7954,6 +7954,14 @@ private:
     // the last user and last assistant starts, the last LLAMA_CKPT_MSG_TAIL other message starts, and one per step
     // (16K) in longer gaps. Each one is taken at the ubatch boundary at or before its target, so no ubatch is cut
     // short; a resume from it re-reads less than one ubatch more than a checkpoint at the exact message start (GH #143).
+    static bool ckpt_sys_first_on() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_CKPT_SYS_FIRST");
+            return e == nullptr || *e == '\0' || atoi(e) != 0;
+        }();
+        return on;
+    }
+
     static bool ckpt_plan_on() {
         static const bool on = [] {
             const char * e = getenv("LLAMA_CKPT_PLAN");
@@ -11171,7 +11179,13 @@ private:
                         auto map_pos = [&](int64_t q) -> int64_t {
                             return (sj_align && !ckpt_msg_sj_exact) ? (int64_t) ckpt_target_floor(q) : q;
                         };
-                        const int32_t sys_end_raw = spans.first_system_end_pos();
+                        int32_t sys_end_raw = spans.first_system_end_pos();
+                        // [CKSYS] LLAMA_CKPT_SYS_FIRST (default ON; =0 disables): templates whose message markers cover only user and
+                        // assistant turns (e.g. Gemma 4) never report a system span, so the pin goes at the first marked message
+                        // start: what comes before it (system prompt, tools) is the part other chats share (GH #143, many tabs)
+                        if (sys_end_raw < 0 && ckpt_sys_first_on() && !spans.spans.empty() && spans.spans.front().valid()) {
+                            sys_end_raw = (int32_t) spans.spans.front().pos;
+                        }
                         if (sys_end_raw >= ckpt_msg_min_gap && sys_end_raw < n_task) {
                             const int64_t p = map_pos(sys_end_raw);
                             if (p >= ckpt_msg_min_gap && p < n_task) {
