@@ -1404,6 +1404,7 @@ k_hc_up_imma2(
 } // namespace hctc
 
 #include "hcd-v1.cuh"
+#include "hcd-f1.cuh"
 
 bool ggml_cuda_q4_hc_q8_dp4a_down_supported(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
     const int mode = hc_tc_mode();
@@ -1517,9 +1518,17 @@ void ggml_cuda_q4_hc_q8_dp4a_down(ggml_backend_cuda_context & ctx, ggml_tensor *
         return e != nullptr && atoi(e) != 0;
     }();
     const bool use_v1 = use_imma2 && p35_hcd_v1;
+    // [P35-HCDF1] GGML_CUDA_P35_HCD_F1=1 (default off): base geometry, acq_rel finish handshake, same bits; =2: 4-warp CTAs +
+    // 2-plane finish, rounding-only (hcd-f1.cuh). Takes precedence over P35-HCDV1.
+    static const int p35_hcd_f1 = [] {
+        const char * e = getenv("GGML_CUDA_P35_HCD_F1");
+        const int v = e ? atoi(e) : 0;
+        return (v == 1 || v == 2) ? v : 0;
+    }();
+    const int use_f1 = use_imma2 ? p35_hcd_f1 : 0;
 
     cudaStream_t stream = ctx.stream();
-    ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) (use_v1 ? hctc::HCDV1_PARTS : 1) * (size_t) split_k * (size_t) n_rows * (size_t) T);
+    ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) (use_f1 == 2 ? 2 : (use_f1 == 0 && use_v1 ? hctc::HCDV1_PARTS : 1)) * (size_t) split_k * (size_t) n_rows * (size_t) T);
     const dim3 grid0(4u, (unsigned) T);
     const int n_slabs = (n_rows + 15) >> 4;
     const int d_slot  = (n_slabs <= hctc::HCD_CNT_SLABS) ? hctc::down_cnt_slot(ctx) : -1;
@@ -1527,7 +1536,7 @@ void ggml_cuda_q4_hc_q8_dp4a_down(ggml_backend_cuda_context & ctx, ggml_tensor *
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true)) {
         GGML_LOG_INFO("[Q4-HC-Q8-TC] engaged hc_down %s (T=%d, n_embd=%d, R=%d, inj=%d, fold=%d, split_k=%d)\n",
-                (use_v1 && cnt_off >= 0) ? "IMMA2-15b 4-warp (P35-HCDV1)" : (use_imma2 ? "IMMA2-15b" : "TF32 TC"), T, n_embd, R, hc_inj, hpost != nullptr ? 1 : 0, split_k);
+                (use_f1 && cnt_off >= 0) ? (use_f1 == 1 ? "IMMA2-15b acq_rel finish (P35-HCDF1=1)" : "IMMA2-15b 4-warp 2-plane finish (P35-HCDF1=2)") : ((use_v1 && cnt_off >= 0) ? "IMMA2-15b 4-warp (P35-HCDV1)" : (use_imma2 ? "IMMA2-15b" : "TF32 TC")), T, n_embd, R, hc_inj, hpost != nullptr ? 1 : 0, split_k);
     }
     const dim3 grid1((unsigned) n_slabs, (unsigned) split_k);
 
@@ -1546,6 +1555,25 @@ void ggml_cuda_q4_hc_q8_dp4a_down(ggml_backend_cuda_context & ctx, ggml_tensor *
         } else {
             hctc::k_hc_down_stage_imma2<false><<<grid0, 256, 0, stream>>>(
                 (const float *) x->data, (const float *) wn->data, n_embd, n_rows, T, eps, Xq.get(), Xs.get(), (float *) dst->data, pf);
+        }
+        if (use_f1 && cnt_off >= 0) {   // same cnt_off < 0 rule as P35-HCDV1
+            if (use_f1 == 1) {
+                constexpr int smem_8 = 4 * hctc::WARP_TILE_B;
+                static std::atomic<uint32_t> co_f8{0};
+                hctc::set_carveout_once(co_f8, ctx.device, reinterpret_cast<const void *>(hctc::k_hc_down_imma2_f1<8>), (int) cudaSharedmemCarveoutMaxShared);
+                hctc::k_hc_down_imma2_f1<8><<<grid1, 256, smem_8, stream>>>(
+                    (const char *) wd->data, wd->nb[1], wi ? (const char *) wi->data : nullptr, wi ? wi->nb[1] : 0,
+                    Xq.get(), Xs.get(), part.get(), R, n_rows, hc_dim, T, split_k, cnt_off, act_slot, lo_scale, inj_scale, (float *) dst->data);
+            } else {
+                constexpr int smem_4 = 2 * hctc::WARP_TILE_B;
+                static std::atomic<uint32_t> co_f4{0};
+                hctc::set_carveout_once(co_f4, ctx.device, reinterpret_cast<const void *>(hctc::k_hc_down_imma2_f1<4>), (int) cudaSharedmemCarveoutMaxShared);
+                hctc::k_hc_down_imma2_f1<4><<<dim3((unsigned) n_slabs, (unsigned) split_k, 2u), 128, smem_4, stream>>>(
+                    (const char *) wd->data, wd->nb[1], wi ? (const char *) wi->data : nullptr, wi ? wi->nb[1] : 0,
+                    Xq.get(), Xs.get(), part.get(), R, n_rows, hc_dim, T, split_k, cnt_off, act_slot, lo_scale, inj_scale, (float *) dst->data);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
         }
         if (use_v1 && cnt_off >= 0) {   // the cnt_off < 0 path finishes in k_hc_down_tf32_s2 with the base part layout
             constexpr int smem_v = 2 * hctc::WARP_TILE_B;
