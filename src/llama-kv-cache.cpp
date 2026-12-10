@@ -1925,17 +1925,24 @@ llama_kv_cache::llama_kv_cache(
         bool attn_rot_v = false;
 
         // KVROT review exemptions from the DEFAULT only (the per-side overrides below still apply):
-        //  - Inkling SWA caches: they hold a plain type only via LLAMA_INKKV_SWA_TYPE; rotating them turns off the fused
-        //    rel-bias decode kernel (INKATTN) and the INKLSA-SJ sparse index refresh, and the near-copy window rows are
-        //    stored unrotated (llama-graph.cpp INKATTN / INKLSA !rot checks);
-        //  - Inkling loop models and LLAMA_INK_LOOPCD_MODE=coda: the read-only Coda pass asserts an unrotated cache
+        //  - Inkling SWA caches stored as q8_0, or typed via LLAMA_INKKV_SWA_TYPE (SJ-KVaRN base): rotating them turns off
+        //    the fused rel-bias q8_0 decode kernel (INKATTN, SWA layers only) and the INKLSA-SJ sparse index refresh
+        //    (llama-graph.cpp !rot checks). Other plain SWA types (q4_0 ...) never used those paths and still rotate
+        //    (measured Inkling q4_0 KV-quant KLD 0.0107 -> 0.0054 with rotation); the Inkling base cache still rotates;
+        //  - Inkling loop models: the read-only Coda pass (inkling2-loop only) asserts an unrotated cache
         //    (llama-graph.cpp Case C GGML_ASSERT(!rot ...)).
         const bool ink_arch = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
-        const char * loopcd_mode = getenv("LLAMA_INK_LOOPCD_MODE");
+        const char * inkkv_swa_type = getenv("LLAMA_INKKV_SWA_TYPE");
         const bool rot_default_exempt =
-            (ink_arch && swa_type != LLAMA_SWA_TYPE_NONE) ||
             model.arch == LLM_ARCH_INKLING2_LOOP ||
-            (loopcd_mode && strcmp(loopcd_mode, "coda") == 0);
+            (ink_arch && swa_type != LLAMA_SWA_TYPE_NONE &&
+             ((type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0) || (inkkv_swa_type && *inkkv_swa_type)));
+        if (rot_default_on && rot_default_exempt && !attn_rot_disable && !sj_kvarn.enabled() &&
+                (plain_block_quant(type_k) || plain_block_quant(type_v))) {
+            LLAMA_LOG_WARN("%s: KVROT: default KV rotation skipped for this %s cache (%s/%s; Inkling SWA fused-kernel or loop "
+                    "exemption; LLAMA_ATTN_ROT_K/V_OVERRIDE=1 still rotates)\n", __func__,
+                    swa_type != LLAMA_SWA_TYPE_NONE ? "SWA" : "base", ggml_type_name(type_k), ggml_type_name(type_v));
+        }
         if (rot_default_on && !rot_default_exempt && !attn_rot_disable && !sj_kvarn.enabled()) {
             attn_rot_k_default =
                 n_embd_head_k_all > 0 &&
