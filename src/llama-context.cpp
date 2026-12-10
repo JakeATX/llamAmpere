@@ -675,7 +675,8 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
 // and a chain that is only a top-k(K) (the server's top-K verification chain) takes K per card from each card's own vocab
 // slice of the logits, gathers n_dev x K (value, token id) pairs to the sampler card and runs its top-k there: the same K
 // candidates as the full-row top-k (exact; equal logits at the K-th value may order differently), without moving the
-// vocab-wide rows. Other chains fall back to the gathered rows (as LLAMA_TSPLIT_BACKEND_SAMPLER=2). Unset = on (default
+// vocab-wide rows. Other target chains stay on CPU sampling (set_sampler refuses them), except with
+// LLAMA_TSPLIT_BACKEND_SAMPLER=2, where they sample the gathered rows on the sampler card. Unset = on (default
 // since v0.8.3), "0"/other = off.
 static bool llama_tsplit_topk_shard_wanted() {
     // default ON since v0.8.3 (TSPVHS + TSPVHG gate: 27B 2x3090 q88 100K drafter on, w7 -0.35..-0.44 ms/round on all three
@@ -8782,6 +8783,26 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         return false;
     }
 
+    // (checked on the chain's shape BEFORE backend_init, which would mark members as offloaded and make the CPU skip them)
+    // [TSPVOCAB] a target context holds the sampler card only for the shard top-K path (LLAMA_TSPLIT_TOPK_SHARD on,
+    // LLAMA_TSPLIT_BACKEND_SAMPLER not "2"): a chain the shard path cannot run (not a lone top-k, K > 64, or no shard
+    // map) would sample gathered vocab rows on the sampler card, the slower =2 path. Keep it on CPU sampling as before.
+    if (sampler && backend_tsplit_sampler && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && llama_tsplit_topk_shard_wanted()) {
+        const char * bs_env = getenv("LLAMA_TSPLIT_BACKEND_SAMPLER");
+        const int32_t k = llama_sampler_topk_only_k_shape(sampler);
+        if ((bs_env == nullptr || strcmp(bs_env, "2") != 0) && (tsplit_shard_offs.empty() || k <= 0 || k > 64)) {
+            static std::atomic<int> warned{-1};
+            if (llama_log_once(warned)) {
+                LLAMA_LOG_WARN("%s: [TSPVOCAB] target chain is not a shard top-K (k = %d); using CPU sampling\n", __func__, (int) k);
+            }
+            if (sampling.samplers.count(seq_id) > 0) {
+                sampler_changed();
+            }
+            sampling.samplers.erase(seq_id);
+            return false;
+        }
+    }
+
     const bool can_offload =
         sampler && sampler->iface->backend_init && sampler->iface->backend_apply && llama_sampler_chain_n(sampler) > 0;
 
@@ -8791,25 +8812,6 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
                                              : ggml_backend_dev_buffer_type(draft_one_card_dev ? draft_one_card_dev : model.dev_output());
 
         sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
-
-        // [TSPVOCAB] a target context holds the sampler card only for the shard top-K path (LLAMA_TSPLIT_TOPK_SHARD on,
-        // LLAMA_TSPLIT_BACKEND_SAMPLER not "2"): a chain the shard path cannot run (not a lone top-k, K > 64, or no shard
-        // map) would sample gathered vocab rows on the sampler card, the slower =2 path. Keep it on CPU sampling as before.
-        if (backend_tsplit_sampler && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && llama_tsplit_topk_shard_wanted()) {
-            const char * bs_env = getenv("LLAMA_TSPLIT_BACKEND_SAMPLER");
-            const int32_t k = llama_sampler_topk_only_k(sampler);
-            if ((bs_env == nullptr || strcmp(bs_env, "2") != 0) && (tsplit_shard_offs.empty() || k <= 0 || k > 64)) {
-                static std::atomic<int> warned{-1};
-                if (llama_log_once(warned)) {
-                    LLAMA_LOG_WARN("%s: [TSPVOCAB] target chain is not a shard top-K (k = %d); using CPU sampling\n", __func__, (int) k);
-                }
-                if (sampling.samplers.count(seq_id) > 0) {
-                    sampler_changed();
-                }
-                sampling.samplers.erase(seq_id);
-                return false;
-            }
-        }
 
         if (backend_tsplit_sampler) {
             static std::atomic<int> told{-1}; // [TSPLITBS] proof the chain really attached (gate ENGAGED line)
