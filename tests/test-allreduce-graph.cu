@@ -1989,6 +1989,33 @@ static uint64_t test_p2p(
 // across both mapped pinned host staging (P2P=0) and direct BAR1 P2P VRAM (P2P=1).
 // ---------------------------------------------------------------------------
 
+static void launch_skew(cudaStream_t stream, uint64_t delay_cycles, uint64_t * sink) {
+    if (delay_cycles > 0) {
+        k_skew_delay<<<1, 1, 0, stream>>>(delay_cycles, sink);
+        CUDA_CK(cudaGetLastError());
+    }
+}
+
+static std::vector<uint64_t> make_skew_cycles(int n_ar, uint64_t max_us, uint64_t cycles_per_us, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<uint64_t> dist(0, max_us);
+    std::vector<uint64_t> out(n_ar, 0);
+    for (int k = 0; k < n_ar; ++k) {
+        out[k] = dist(rng) * cycles_per_us;
+    }
+    return out;
+}
+
+static void capture_lockstep_graph(
+        ggml_cuda_ar_pipeline * p,
+        ggml_backend_t          be[2],
+        ChainBuffers          & cb,
+        cudaStream_t            streams[2],
+        cudaGraph_t             graphs[2],
+        cudaGraphExec_t         execs[2]) {
+    capture_graph_chain(p, be, cb, streams, -1, nullptr, nullptr, graphs, execs);
+}
+
 static uint64_t test_tag3_ar(
         ggml_backend_t be[2], cudaStream_t streams[2], HangWatchdog & watchdog,
         int timing_iters, const uint64_t cycles_per_us[2], uint64_t * d_skew_sink[2],
