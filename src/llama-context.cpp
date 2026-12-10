@@ -675,11 +675,19 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
 // and a chain that is only a top-k(K) (the server's top-K verification chain) takes K per card from each card's own vocab
 // slice of the logits, gathers n_dev x K (value, token id) pairs to the sampler card and runs its top-k there: the same K
 // candidates as the full-row top-k (exact; equal logits at the K-th value may order differently), without moving the
-// vocab-wide rows. Other chains fall back to the gathered rows (as LLAMA_TSPLIT_BACKEND_SAMPLER=2). Unset/other = off.
+// vocab-wide rows. Other chains fall back to the gathered rows (as LLAMA_TSPLIT_BACKEND_SAMPLER=2). Unset = on (default
+// since v0.8.3), "0"/other = off.
 static bool llama_tsplit_topk_shard_wanted() {
+    // default ON since v0.8.3 (TSPVHS + TSPVHG gate: 27B 2x3090 q88 100K drafter on, w7 -0.35..-0.44 ms/round on all three
+    // legs, output identical 18/18). "0" (or anything but "1") = kill switch. An explicit LLAMA_TSPLIT_BACKEND_SAMPLER=0
+    // (sampler card off) also keeps it off, since the shard path needs the sampler card.
     static const bool on = [] {
         const char * env = getenv("LLAMA_TSPLIT_TOPK_SHARD");
-        return env != nullptr && strcmp(env, "1") == 0;
+        if (env != nullptr) {
+            return strcmp(env, "1") == 0;
+        }
+        const char * bs = getenv("LLAMA_TSPLIT_BACKEND_SAMPLER");
+        return bs == nullptr || strcmp(bs, "0") != 0;
     }();
     return on;
 }
@@ -1978,8 +1986,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 for (size_t j = 0; j < n_devs; ++j) {
                     w += (j ? "/" : "") + std::to_string(ss.ne[j]);
                 }
-                LLAMA_LOG_WARN("%s: [TSPVOCAB] shard top-K on (LLAMA_TSPLIT_TOPK_SHARD=1): %zu cards, vocab rows %s\n",
-                        __func__, n_devs, w.c_str());
+                LLAMA_LOG_WARN("%s: [TSPVOCAB] shard top-K on (LLAMA_TSPLIT_TOPK_SHARD=%s): %zu cards, vocab rows %s\n",
+                        __func__, getenv("LLAMA_TSPLIT_TOPK_SHARD") ? getenv("LLAMA_TSPLIT_TOPK_SHARD") : "unset = default on", n_devs, w.c_str());
             }
         }
 
