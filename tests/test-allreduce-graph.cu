@@ -2178,15 +2178,19 @@ static uint64_t test_tag3_ar(
         }
 
         // 4. 16-bit tag wrap (65535 -> 1) BOTH ways:
-        //    (a) Eager epoch-reset wrap with stale tags & growing sizes (5120 -> 20480):
-        //        write tag 1 across 20,480 elems, jump counters & epoch_uses to 65532 WITHOUT
-        //        clearing stage, run small 5,120 calls then grow back to 20,480 across 65534 ->
-        //        proves eager epoch reset zeroes stale tags cleanly!
+        //    (a) Negative control + positive eager epoch-reset proof with POISONED stale tag 1:
+        //        - Seed slots 1 & 2 with poison data at tag 1 (2 calls of cb_big).
+        //        - Refill cb_big with distinct real data.
+        //        - Negative control: jump dev_counter=65535, host_epoch_uses=0 (NO reset), clear_stage=false,
+        //          skew GPU1 by 1500 us -> GPU0 MUST match stale poisoned tag 1 (neg_diffs > 0)!
+        //        - Positive control: re-seed poison tag 1 on slots 1 & 2, jump dev_counter=65535,
+        //          host_epoch_uses=GGML_CUDA_AR_TAG3_EPOCH_LIMIT, clear_stage=false, skew GPU1 by 1500 us ->
+        //          eager epoch reset MUST fire (>=2 resets) and clear both slots (pos_diffs == 0)!
         //    (b) In-kernel 16-bit wrap (65535 -> 1) inside a captured CUDA graph (10 replays).
         {
             uint64_t wrap_diffs = 0;
-            ChainBuffers cb_big(be, 4, 20480);
-            ChainBuffers cb_sml(be, 4, 5120);
+            ChainBuffers cb_big(be, 2, 20480);
+            ChainBuffers cb_sml(be, 2, 5120);
             fill_full_range(cb_big, streams, 20261240u + (uint32_t) mode);
             fill_full_range(cb_sml, streams, 20261241u + (uint32_t) mode);
 
@@ -2199,30 +2203,48 @@ static uint64_t test_tag3_ar(
             run_eager_chain(p_ref, be, cb_sml, streams, -1, nullptr, nullptr);
             cb_sml.download_work(ref_sml, streams);
 
-            // (a) Seed stale tag 1 across full 20,480 elems on slots 1 & 2, then jump to 65532.
-            ggml_cuda_ar_tag3_set_wrap_test_state(p_t3, 0u, 0ull, /*clear_stage=*/ true);
+            auto seed_poison_tag1 = [&]() {
+                ChainBuffers cb_poison(be, 2, 20480);
+                fill_full_range(cb_poison, streams, 0xDEAD0001u + (uint32_t) mode);
+                ggml_cuda_ar_tag3_set_wrap_test_state(p_t3, 0u, 0ull, /*clear_stage=*/ true);
+                cb_poison.reset_work(streams);
+                // 2 eager calls -> 1 call on slot 2 (tag 1) + 1 call on slot 1 (tag 1).
+                run_eager_chain(p_t3, be, cb_poison, streams, -1, nullptr, nullptr);
+                sync_both(streams);
+            };
+
+            // (a1) Negative control: without epoch reset, stale poisoned tag 1 MUST corrupt GPU0.
+            seed_poison_tag1();
+            ggml_cuda_ar_tag3_set_wrap_test_state(p_t3, 65535u, 0ull, /*clear_stage=*/ false);
+            std::vector<uint64_t> skew_neg(2, 1500ull * cycles_per_us[1]);
             cb_big.reset_work(streams);
-            run_eager_chain(p_t3, be, cb_big, streams, -1, nullptr, nullptr);
-            sync_both(streams);
-
-            ggml_cuda_ar_tag3_epoch_reset_reset_count();
-            ggml_cuda_ar_tag3_set_wrap_test_state(p_t3, 65532u, 65532ull, /*clear_stage=*/ false);
-            for (int iter = 0; iter < 4; ++iter) {
-                cb_sml.reset_work(streams);
-                run_eager_chain(p_t3, be, cb_sml, streams, -1, nullptr, nullptr);
-                cb_sml.download_work(out_sml, streams);
-                wrap_diffs += count_bitdiffs(out_sml[0], ref_sml[0], "tag3_wrap_sml_g0", true);
-                wrap_diffs += count_bitdiffs(out_sml[0], out_sml[1], "tag3_wrap_sml_sym", true);
-
-                // Skew GPU1 so GPU0 would immediately see stale tag 1 if epoch reset failed!
-                std::vector<uint64_t> skew1 = make_skew_cycles(4, 300, cycles_per_us[1], 0x7399u + (uint32_t) iter);
-                cb_big.reset_work(streams);
-                run_eager_chain(p_t3, be, cb_big, streams, 1, &skew1, d_skew_sink);
-                cb_big.download_work(out_big, streams);
-                wrap_diffs += count_bitdiffs(out_big[0], ref_big[0], "tag3_wrap_big_g0", true);
-                wrap_diffs += count_bitdiffs(out_big[1], ref_big[1], "tag3_wrap_big_g1", true);
-                wrap_diffs += count_bitdiffs(out_big[0], out_big[1], "tag3_wrap_big_sym", true);
+            run_eager_chain(p_t3, be, cb_big, streams, 1, &skew_neg, d_skew_sink);
+            cb_big.download_work(out_big, streams);
+            const uint64_t neg_diffs = count_bitdiffs(out_big[0], ref_big[0], "tag3_wrap_neg", false);
+            if (neg_diffs == 0) {
+                std::fprintf(stderr, "FAIL: tag3_ar_wrap_%s negative control failed to observe stale tag 1\n", mname);
+                wrap_diffs += 1;
             }
+
+            // (a2) Positive control: at EPOCH_LIMIT, reset MUST zero both poisoned slots before tag wraps.
+            seed_poison_tag1();
+            ggml_cuda_ar_tag3_epoch_reset_reset_count();
+            ggml_cuda_ar_tag3_set_wrap_test_state(p_t3, 65535u, GGML_CUDA_AR_TAG3_EPOCH_LIMIT, /*clear_stage=*/ false);
+            std::vector<uint64_t> skew_pos(2, 1500ull * cycles_per_us[1]);
+            cb_big.reset_work(streams);
+            run_eager_chain(p_t3, be, cb_big, streams, 1, &skew_pos, d_skew_sink);
+            cb_big.download_work(out_big, streams);
+            wrap_diffs += count_bitdiffs(out_big[0], ref_big[0], "tag3_wrap_pos_g0", true);
+            wrap_diffs += count_bitdiffs(out_big[1], ref_big[1], "tag3_wrap_pos_g1", true);
+            wrap_diffs += count_bitdiffs(out_big[0], out_big[1], "tag3_wrap_pos_sym", true);
+
+            // Follow with mixed small -> big calls to verify steady post-reset operation.
+            cb_sml.reset_work(streams);
+            run_eager_chain(p_t3, be, cb_sml, streams, -1, nullptr, nullptr);
+            cb_sml.download_work(out_sml, streams);
+            wrap_diffs += count_bitdiffs(out_sml[0], ref_sml[0], "tag3_wrap_sml_g0", true);
+            wrap_diffs += count_bitdiffs(out_sml[0], out_sml[1], "tag3_wrap_sml_sym", true);
+
             const uint64_t resets = ggml_cuda_ar_tag3_epoch_reset_count();
             if (resets < 2) {
                 std::fprintf(stderr, "FAIL: tag3_ar_wrap_%s expected >=2 epoch resets, got %llu\n",
@@ -2231,20 +2253,27 @@ static uint64_t test_tag3_ar(
             }
 
             // (b) In-kernel 16-bit wrap (65533 -> 65534 -> 65535 -> 1 -> 2 ...) inside captured graph.
+            ChainBuffers cb_g4(be, 4, 20480);
+            fill_full_range(cb_g4, streams, 20261242u + (uint32_t) mode);
+            std::vector<float> ref_g4[2], out_g4[2];
+            cb_g4.reset_work(streams);
+            run_eager_chain(p_ref, be, cb_g4, streams, -1, nullptr, nullptr);
+            cb_g4.download_work(ref_g4, streams);
+
             ggml_cuda_ar_tag3_set_wrap_test_state(p_t3, 65533u, 0ull, /*clear_stage=*/ true);
             cudaGraph_t     graphs[2] = { nullptr, nullptr };
             cudaGraphExec_t execs[2]  = { nullptr, nullptr };
-            capture_lockstep_graph(p_t3, be, cb_big, streams, graphs, execs);
+            capture_lockstep_graph(p_t3, be, cb_g4, streams, graphs, execs);
             for (int r = 0; r < 10; ++r) {
-                cb_big.reset_work(streams);
+                cb_g4.reset_work(streams);
                 for (int d = 0; d < 2; ++d) {
                     CUDA_CK(cudaSetDevice(d));
                     CUDA_CK(cudaGraphLaunch(execs[d], streams[d]));
                 }
                 ggml_cuda_ar_lockstep_note_graph_replay(p_t3, 4);
-                cb_big.download_work(out_big, streams);
-                wrap_diffs += count_bitdiffs(out_big[0], ref_big[0], "tag3_gwrap_g0", true);
-                wrap_diffs += count_bitdiffs(out_big[0], out_big[1], "tag3_gwrap_sym", true);
+                cb_g4.download_work(out_g4, streams);
+                wrap_diffs += count_bitdiffs(out_g4[0], ref_g4[0], "tag3_gwrap_g0", true);
+                wrap_diffs += count_bitdiffs(out_g4[0], out_g4[1], "tag3_gwrap_sym", true);
             }
             for (int d = 0; d < 2; ++d) {
                 CUDA_CK(cudaSetDevice(d));
@@ -2252,9 +2281,9 @@ static uint64_t test_tag3_ar(
                 CUDA_CK(cudaGraphDestroy(graphs[d]));
             }
             watchdog.end();
-            std::printf("UNIT tag3_ar_wrap_%s epoch_resets=%llu bitdiff %llu %s\n",
-                        mname, (unsigned long long) resets, (unsigned long long) wrap_diffs,
-                        wrap_diffs == 0 ? "PASS" : "FAIL");
+            std::printf("UNIT tag3_ar_wrap_%s neg_diffs=%llu epoch_resets=%llu bitdiff %llu %s\n",
+                        mname, (unsigned long long) neg_diffs, (unsigned long long) resets,
+                        (unsigned long long) wrap_diffs, wrap_diffs == 0 ? "PASS" : "FAIL");
             std::fflush(stdout);
             total_diffs += wrap_diffs;
         }
@@ -2651,9 +2680,11 @@ static uint64_t test_fuse_norm_and_tag3(
             std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
             std::uniform_real_distribution<float> gdist(0.7f, 1.3f);
             std::vector<float> pb[2] = { std::vector<float>(ne_big), std::vector<float>(ne_big) };
+            std::vector<float> pb_poison[2] = { std::vector<float>(ne_big), std::vector<float>(ne_big) };
             std::vector<float> ps[2] = { std::vector<float>(ne_sml), std::vector<float>(ne_sml) };
             std::vector<float> xb(ne_big), gb(H_big), xs(ne_sml), gs(H_sml);
             for (size_t k = 0; k < ne_big; ++k) { pb[0][k] = dist(rng); pb[1][k] = dist(rng); xb[k] = dist(rng); }
+            for (size_t k = 0; k < ne_big; ++k) { pb_poison[0][k] = dist(rng) + 7.5f; pb_poison[1][k] = dist(rng) - 7.5f; }
             for (int c = 0; c < H_big; ++c) { gb[c] = gdist(rng); }
             for (size_t k = 0; k < ne_sml; ++k) { ps[0][k] = dist(rng); ps[1][k] = dist(rng); xs[k] = dist(rng); }
             for (int c = 0; c < H_sml; ++c) { gs[c] = gdist(rng); }
@@ -2684,37 +2715,69 @@ static uint64_t test_fuse_norm_and_tag3(
                 }
             };
 
-            ggml_context * ctx_b[2], * ctx_s[2];
-            ggml_backend_buffer_t buf_b[2], buf_s[2];
+            ggml_context * ctx_b[2], * ctx_p[2], * ctx_s[2];
+            ggml_backend_buffer_t buf_b[2], buf_p[2], buf_s[2];
             ggml_tensor * tpb[2], * txb[2], * trb[2], * tnb[2], * tgb[2], * tmb[2];
+            ggml_tensor * tpp[2], * txp[2], * trp[2], * tnp[2], * tgp[2], * tmp[2];
             ggml_tensor * tps[2], * txs[2], * trs[2], * tns[2], * tgs[2], * tms[2];
-            alloc_fn(T_big, H_big, pb, xb, gb, ctx_b, buf_b, tpb, txb, trb, tnb, tgb, tmb);
-            alloc_fn(T_sml, H_sml, ps, xs, gs, ctx_s, buf_s, tps, txs, trs, tns, tgs, tms);
+            alloc_fn(T_big, H_big, pb,        xb, gb, ctx_b, buf_b, tpb, txb, trb, tnb, tgb, tmb);
+            alloc_fn(T_big, H_big, pb_poison, xb, gb, ctx_p, buf_p, tpp, txp, trp, tnp, tgp, tmp);
+            alloc_fn(T_sml, H_sml, ps,        xs, gs, ctx_s, buf_s, tps, txs, trs, tns, tgs, tms);
             sync_both(streams);
+
+            auto seed_fn_poison_tag1 = [&]() {
+                ggml_cuda_ar_tag3_set_wrap_test_state(p_fn, 0u, 0ull, /*clear_stage=*/ true);
+                // 2 eager calls -> seeds poison tag 1 across all 6x5120 rows in BOTH slot 1 and slot 2!
+                for (int k = 0; k < 2; ++k) {
+                    GGML_ASSERT(ggml_cuda_ar_allreduce_add_rms_norm(p_fn, be, tpp, txp, trp, tnp, tgp, tmp));
+                }
+                sync_both(streams);
+            };
 
             watchdog.begin(arm.name, "fuse_norm_tag3_wrap", 4);
-            // Seed stale tag 1 across full 6x5120 on slots 1 & 2, then jump to 65532 without clearing!
-            ggml_cuda_ar_tag3_set_wrap_test_state(p_fn, 0u, 0ull, /*clear_stage=*/ true);
-            for (int k = 0; k < 2; ++k) {
-                GGML_ASSERT(ggml_cuda_ar_allreduce_add_rms_norm(p_fn, be, tpb, txb, trb, tnb, tgb, tmb));
-            }
+            // Negative control: without epoch reset, stale poisoned tag 1 on the target slot MUST corrupt GPU0.
+            seed_fn_poison_tag1();
+            ggml_cuda_ar_tag3_set_wrap_test_state(p_fn, 65535u, 0ull, /*clear_stage=*/ false);
+            CUDA_CK(cudaSetDevice(1));
+            launch_skew(streams[1], 1500ull * cycles_per_us[1], d_skew_sink[1]);
+            GGML_ASSERT(ggml_cuda_ar_allreduce_add_rms_norm(p_fn, be, tpb, txb, trb, tnb, tgb, tmb));
             sync_both(streams);
+            std::vector<float> neg_ob0(ne_big);
+            ggml_backend_tensor_get(tmb[0], neg_ob0.data(), 0, ne_big * sizeof(float));
+            const uint64_t fn_neg_diffs = count_bitdiffs(neg_ob0, ref_mb, "fn_wrap_neg", false);
+            if (fn_neg_diffs == 0) {
+                std::fprintf(stderr, "FAIL: fuse_norm_tag3_wrap (%s) negative control did not detect stale tag 1\n", arm.name);
+                fwrap_diffs += 1;
+            }
 
+            // Positive control: re-seed poison tag 1 in BOTH slots 1 & 2, jump to EPOCH_LIMIT,
+            // then run tpb (6x5120) directly on BOTH slots 1 & 2 with GPU1 skewed 1500 us ->
+            // eager epoch reset MUST fire (>=2 resets) and clear both slots (0 bitdiff)!
+            seed_fn_poison_tag1();
             ggml_cuda_ar_tag3_epoch_reset_reset_count();
-            ggml_cuda_ar_tag3_set_wrap_test_state(p_fn, 65532u, 65532ull, /*clear_stage=*/ false);
-            for (int iter = 0; iter < 6; ++iter) {
-                GGML_ASSERT(ggml_cuda_ar_allreduce_add_rms_norm(p_fn, be, tps, txs, trs, tns, tgs, tms));
+            ggml_cuda_ar_tag3_set_wrap_test_state(p_fn, 65535u, GGML_CUDA_AR_TAG3_EPOCH_LIMIT, /*clear_stage=*/ false);
+            for (int k = 0; k < 2; ++k) {
                 CUDA_CK(cudaSetDevice(1));
-                launch_skew(streams[1], 300ull * cycles_per_us[1], d_skew_sink[1]);
+                launch_skew(streams[1], 1500ull * cycles_per_us[1], d_skew_sink[1]);
                 GGML_ASSERT(ggml_cuda_ar_allreduce_add_rms_norm(p_fn, be, tpb, txb, trb, tnb, tgb, tmb));
                 sync_both(streams);
-                std::vector<float> ob0(ne_big), ob1(ne_big), os0(ne_sml);
+                std::vector<float> ob0(ne_big), ob1(ne_big);
                 ggml_backend_tensor_get(tmb[0], ob0.data(), 0, ne_big * sizeof(float));
                 ggml_backend_tensor_get(tmb[1], ob1.data(), 0, ne_big * sizeof(float));
+                fwrap_diffs += count_bitdiffs(ob0, ref_mb, "fn_wrap_pos_big", true);
+                fwrap_diffs += count_bitdiffs(ob0, ob1,    "fn_wrap_pos_sym", true);
+            }
+            // Follow with mixed small (1x2048) -> big (6x5120) on same slot (2 small + 1 big).
+            GGML_ASSERT(ggml_cuda_ar_allreduce_add_rms_norm(p_fn, be, tps, txs, trs, tns, tgs, tms));
+            GGML_ASSERT(ggml_cuda_ar_allreduce_add_rms_norm(p_fn, be, tps, txs, trs, tns, tgs, tms));
+            GGML_ASSERT(ggml_cuda_ar_allreduce_add_rms_norm(p_fn, be, tpb, txb, trb, tnb, tgb, tmb));
+            sync_both(streams);
+            {
+                std::vector<float> ob0(ne_big), os0(ne_sml);
+                ggml_backend_tensor_get(tmb[0], ob0.data(), 0, ne_big * sizeof(float));
                 ggml_backend_tensor_get(tms[0], os0.data(), 0, ne_sml * sizeof(float));
-                fwrap_diffs += count_bitdiffs(ob0, ref_mb, "fn_wrap_big", true);
-                fwrap_diffs += count_bitdiffs(ob0, ob1,    "fn_wrap_sym", true);
-                fwrap_diffs += count_bitdiffs(os0, ref_ms, "fn_wrap_sml", true);
+                fwrap_diffs += count_bitdiffs(ob0, ref_mb, "fn_wrap_mix_big", true);
+                fwrap_diffs += count_bitdiffs(os0, ref_ms, "fn_wrap_mix_sml", true);
             }
             const uint64_t resets = ggml_cuda_ar_tag3_epoch_reset_count();
             if (resets < 2) {
@@ -2757,13 +2820,14 @@ static uint64_t test_fuse_norm_and_tag3(
                 CUDA_CK(cudaGraphExecDestroy(execs[d]));
                 CUDA_CK(cudaGraphDestroy(graphs[d]));
                 ggml_backend_buffer_free(buf_b[d]); ggml_free(ctx_b[d]);
+                ggml_backend_buffer_free(buf_p[d]); ggml_free(ctx_p[d]);
                 ggml_backend_buffer_free(buf_s[d]); ggml_free(ctx_s[d]);
             }
             watchdog.end();
             arm_diffs += fwrap_diffs;
-            std::printf("UNIT fuse_norm_tag3_wrap arm %s epoch_resets=%llu bitdiff %llu %s\n",
-                        arm.name, (unsigned long long) resets, (unsigned long long) fwrap_diffs,
-                        fwrap_diffs == 0 ? "PASS" : "FAIL");
+            std::printf("UNIT fuse_norm_tag3_wrap arm %s neg_diffs=%llu epoch_resets=%llu bitdiff %llu %s\n",
+                        arm.name, (unsigned long long) fn_neg_diffs, (unsigned long long) resets,
+                        (unsigned long long) fwrap_diffs, fwrap_diffs == 0 ? "PASS" : "FAIL");
             std::fflush(stdout);
         }
 
@@ -3032,14 +3096,27 @@ static uint64_t test_meta_fuse_tag3(
         return res;
     };
 
+    // Probe whether live P2P canary passes before running meta P2P arm; if so,
+    // pass GGML_CUDA_AR_P2P=2 (require) so silent fallback to host is impossible.
+    bool live_p2p_ok = false;
+    if (hw_p2p_capable) {
+        const int devs[2] = { 0, 1 };
+        set_env_var("GGML_CUDA_AR_P2P", "1");
+        set_env_var("GGML_CUDA_AR_TAG3", "1");
+        set_env_var("GGML_CUDA_AR_FUSE_NORM", "0");
+        ggml_cuda_ar_pipeline * p_probe = ggml_cuda_ar_pipeline_init(devs, 2);
+        live_p2p_ok = (p_probe != nullptr && ggml_cuda_ar_pipeline_is_p2p(p_probe));
+        if (p_probe) { ggml_cuda_ar_pipeline_free(p_probe); }
+    }
+
     watchdog.begin("meta_fuse_tag3", "4layer_mix", 4);
     const MetaRunRes r_stock = run_arm("0", "0", "0");
     const MetaRunRes r_fn    = run_arm("1", "0", "0");
     const MetaRunRes r_t3    = run_arm("0", "1", "0");
     const MetaRunRes r_fnt3  = run_arm("1", "1", "0");
     MetaRunRes r_fnt3_p2p;
-    if (hw_p2p_capable) {
-        r_fnt3_p2p = run_arm("1", "1", "1");
+    if (live_p2p_ok) {
+        r_fnt3_p2p = run_arm("1", "1", "2");
     }
     watchdog.end();
 
@@ -3078,8 +3155,10 @@ static uint64_t test_meta_fuse_tag3(
     check_arm("fuse_only",       r_fn,   36,  0,  0);
     check_arm("tag3_host",       r_t3,    0, 48,  0);
     check_arm("fuse_tag3_host",  r_fnt3, 36, 12, 36);
-    if (hw_p2p_capable) {
+    if (live_p2p_ok) {
         check_arm("fuse_tag3_p2p", r_fnt3_p2p, 36, 12, 36);
+    } else if (hw_p2p_capable) {
+        std::printf("SKIP meta_fuse_tag3_p2p (P2P canary declined)\n");
     }
 
     set_env_var("GGML_CUDA_AR_P2P", nullptr);
