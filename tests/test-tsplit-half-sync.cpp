@@ -91,7 +91,7 @@ static void test_eligibility_and_classifier() {
     CHECK(llama_tsplit_half_sync_check(LLM_ARCH_QWEN35, 2, false, 0, 16, false, false, 10 * GiB, vram_24g) != nullptr,
           "reject: looped core (n_layer_loop_slots > 0)");
     CHECK(llama_tsplit_half_sync_check(LLM_ARCH_QWEN35, 2, false, 0, 0, true, false, 10 * GiB, vram_24g) != nullptr,
-          "reject: conflicts with LLAMA_TSPLIT_SJKV_HEADS=1");
+          "reject: conflicts with the active SJ-KVaRN KV head split");
     CHECK(llama_tsplit_half_sync_check(LLM_ARCH_QWEN35, 2, false, 0, 0, false, true, 10 * GiB, vram_24g) != nullptr,
           "reject: conflicts with LLAMA_SM_TENSOR_EXACT=1");
     CHECK(llama_tsplit_half_sync_check(LLM_ARCH_QWEN35, 2, false, 0, 0, false, false, 21 * GiB, vram_24g) != nullptr,

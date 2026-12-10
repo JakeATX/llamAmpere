@@ -155,6 +155,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             // its Q rows split by whole KV groups with the main cache's per-device head count (llama-model.cpp sjkv_heads)
             const uint32_t hkv_base = o->get_base()->sj_kvarn_heads_local();
             const uint32_t hkv_swa  = o->get_swa()->sj_kvarn_heads_local();
+            if (o->get_base()->has_sj_kvarn_mixed_split() || o->get_swa()->has_sj_kvarn_mixed_split()) {
+                throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS: shared-KV drafter is not supported over a mixed-split "
+                        "SJ-KVaRN cache; set LLAMA_TSPLIT_SJKV_HEADS=0 to run replicated");
+            }
             if (hkv_base != 0 || hkv_swa != 0) {
                 // every way out is a named error: an unsplit, un-offloaded (-ngld 0 / partial -ngld), overridden (-ot) or
                 // differently ordered / disjoint (-devd) drafter would otherwise read half the heads or hit a meta assert

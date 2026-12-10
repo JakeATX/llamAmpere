@@ -562,6 +562,7 @@ public:
     // SJ-KVaRN: I32 region descriptor (sink/ring/body bounds for this ubatch), nullptr unless the cache is SJ-KVaRN
     ggml_tensor * self_sj_kvarn_desc = nullptr;
     ggml_tensor * self_sj_kvarn_desc_edge = nullptr; // tiered body: descriptor of the edge tier (nullptr unless edge layers exist)
+    ggml_tensor * self_sj_kvarn_desc_full = nullptr; // mixed LLAMA_TSPLIT_SJKV_HEADS: full-hkv descriptor for replicated layers (nullptr unless mixed)
     // multi-stream SJ-KVaRN: attended (padded) position count per stream of the ubatch; one FA node per stream
     std::vector<uint32_t> sj_kvarn_n_kv_streams;
     // [MU24D-NONSEQ] physical stream IDs for the active ubatch (allows non-contiguous multi-slot SJ-KVaRN batches)

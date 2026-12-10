@@ -531,10 +531,12 @@ public:
     // I32[GGML_SJKVARN_DESC_N_ENTRIES] graph input consumed by the seal op and the attention op
     // multi-stream (paged) caches: I32[GGML_SJKVARN_DESC_N_ENTRIES + n_groups_seq, n_stream of the ubatch], one row per stream
     ggml_tensor * build_input_sj_kvarn_desc(ggml_context * ctx, const llama_ubatch & ubatch) const;
-    void set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo, int tier = 0) const;
+    void set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo, int tier = 0, bool force_full_hkv = false) const;
     // tier (0 interior, 1 edge) and body bits of a model layer
     int get_sj_kvarn_layer_tier(int32_t il, uint32_t & bits_k, uint32_t & bits_v) const;
     bool has_sj_kvarn_edge_tier() const { return sj_kvarn_n_layers_edge > 0; }
+    bool has_sj_kvarn_mixed_split() const { return sj_kvarn_mixed_split; }
+    bool is_sj_kvarn_layer_split(int32_t il) const;
 
     // seal the groups that this ubatch pushed out of the tail: k_store/v_store are the set_rows outputs of cpy_k/cpy_v
     ggml_tensor * build_sj_kvarn_seal(ggml_context * ctx, ggml_tensor * k_store, ggml_tensor * v_store, ggml_tensor * desc, int32_t il) const;
@@ -813,6 +815,7 @@ private:
         uint32_t  sj_kvarn_bits_v    = 0;
         ggml_type sj_kvarn_body_type = GGML_TYPE_F32;
         size_t    sj_kvarn_rec_bytes = 0;
+        uint32_t  sj_kvarn_hkv_local = 0; // LLAMA_TSPLIT_SJKV_HEADS: per-layer local KV heads (0 = replicated)
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
         bool      shared             = false; // tensors belong to the source cache (shared-cell draft cache): never forget them
@@ -845,10 +848,13 @@ private:
     bool     sj_kvarn_fused_rot_on  = false; // #139, see sj_kvarn_fused_rot()
     bool     sj_kvarn_kunrot_on     = false; // INKKV candidate A, see sj_kvarn_kunrot()
     // LLAMA_TSPLIT_SJKV_HEADS (-sm tensor): KV heads per device when the attention layers and their ring/body are split by
-    // heads (0 = not split); the descriptor then carries this count, records are (group, local head) on each device
+    // heads (0 = not split); the descriptor then carries this count, records are (group, local head) on each device.
+    // sj_kvarn_mixed_split is true when some layers are head-split and others stay replicated (e.g. an unsplittable tile
+    // weight on one layer), so replicated layers use a full-hkv descriptor.
     uint32_t sj_kvarn_hkv_local     = 0;
+    bool     sj_kvarn_mixed_split   = false;
     uint32_t sj_kvarn_desc_hkv() const;
-    size_t   sj_kvarn_sink_io_bytes(uint32_t n_sink, const ggml_tensor * t) const; // F16 sink state bytes (whole rows when head-split)
+    size_t   sj_kvarn_sink_io_bytes(uint32_t n_sink, const ggml_tensor * t, uint32_t hkv_local) const; // F16 sink state bytes (whole rows when head-split)
     void sj_wush_upload(); // (re)upload sj_wush_host into the transform tensors
     std::map<int32_t, sj_wush_layer> sj_wush;  // EXPERIMENTAL WUSH-KV, see get_sj_wush()
     std::map<int32_t, std::vector<float>> sj_wush_host; // file contents per layer (AQ|AK|AV|AO), uploaded after the buffer clear
@@ -945,7 +951,8 @@ private:
         ggml_backend_buffer_ptr buffer;
         ggml_backend_t backend = nullptr;
         ggml_cgraph * graph = nullptr;
-        ggml_tensor * desc[2] = {nullptr, nullptr}; // per tier
+        ggml_tensor * desc[2] = {nullptr, nullptr};      // per tier (head-split hkv when split, else full hkv)
+        ggml_tensor * desc_full[2] = {nullptr, nullptr}; // per tier, full hkv for replicated layers in a mixed-split cache
     };
     std::vector<std::vector<sj_kvarn_maintenance_graph>> sj_kvarn_maintenance_graphs; // [stream][backend]
     // [B1] per ubatch of the current layer-major call: the stream bookkeeping its graph sees (B_old = sealed end
@@ -1308,7 +1315,7 @@ public:
     bool sj_kvarn_kunrot() const;    // INKKV candidate A: K un-rotated in the cache
     const llama_kv_cache::sj_wush_layer * get_sj_wush(int32_t il) const; // EXPERIMENTAL WUSH-KV
     ggml_tensor * build_input_sj_kvarn_desc(ggml_context * ctx, const llama_ubatch & ubatch) const;
-    void set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier = 0) const;
+    void set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier = 0, bool force_full_hkv = false) const;
     // SJMTP: the source SJ-KVaRN cache of a shared-cell drafter cache (null otherwise), and its descriptor for this ubatch
     const llama_kv_cache * get_sj_src() const;
     void set_input_sj_src_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier) const;
@@ -1318,6 +1325,8 @@ public:
     std::vector<uint32_t> get_active_streams() const;
     int get_sj_kvarn_layer_tier(int32_t il, uint32_t & bits_k, uint32_t & bits_v) const;
     bool has_sj_kvarn_edge_tier() const;
+    bool has_sj_kvarn_mixed_split() const;
+    bool is_sj_kvarn_layer_split(int32_t il) const;
     ggml_tensor * build_sj_kvarn_seal(ggml_context * ctx, ggml_tensor * k_store, ggml_tensor * v_store, ggml_tensor * desc, int32_t il) const;
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;

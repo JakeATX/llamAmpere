@@ -795,7 +795,7 @@ struct llama_meta_device_get_split_state_userdata {
     size_t                     n_devices;
     const struct llama_model * model;
     bool                       sj_kvarn = false;
-    bool                       sjkv_heads_veto = false; // the Gemma 4 default head split is off for this load (see llama_tsplit_sjkv_heads_enabled)
+    bool                       sjkv_heads_veto = false; // the default head split is off for this load (see llama_tsplit_sjkv_heads_enabled)
     // Latched LLAMA_TSPLIT_HALF_SYNC decision for this model instance:
     // -1 = unchecked, 0 = off/ineligible, 1 = active (immutable across weights and caches).
     mutable int                half_sync_state = -1;
@@ -804,14 +804,18 @@ struct llama_meta_device_get_split_state_userdata {
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
 
 // LLAMA_TSPLIT_SJKV_HEADS (-sm tensor + SJ-KVaRN): split the attention layers and their SJ-KVaRN cache (ring K/V and the
-// sealed body) by whole KV heads instead of running that attention replicated on every device. Default: on for Gemma 4
-// (and its assistant drafter), off otherwise; =1 forces it on (named error where it cannot apply), =0 is the kill switch.
+// sealed body) by whole KV heads instead of running that attention replicated on every device. Default: on for Qwen 3.5
+// and Gemma 4 (and its assistant drafter), opt-in (=1) for other supported arches; =0 is the kill switch.
+int  llama_tsplit_sjkv_heads_env(); // -1 = unset (arch default), 0 = explicit off, 1 = explicit on
 bool llama_tsplit_sjkv_heads_enabled(const llama_model & model);
 bool llama_tsplit_sjkv_heads_explicit(); // LLAMA_TSPLIT_SJKV_HEADS=1 set by the user
+bool llama_tsplit_sjkv_heads_arch_supported(llm_arch arch);
 
 // LLAMA_TSPLIT_HALF_SYNC=1 (opt-in, default off): on Qwen3.5 Dense (-sm tensor), replicate
 // Attention + GDN weights and KV/GDN caches identically on every GPU (0 AllReduce after
 // Attention/GDN) while keeping dense FFN split (1 AllReduce/layer after ffn_down -> 128 -> 64 syncs).
+// LLAMA_TSPLIT_HALF_SYNC=1 takes precedence over the default SJ-KVaRN head split (load_tensors turns the head split off
+// for that load); sjkv_heads_on is the effective head-split decision, true only when LLAMA_TSPLIT_SJKV_HEADS=1 forces it.
 // Returns nullptr when eligible, else a static human-readable reason string.
 const char * llama_tsplit_half_sync_check(
     llm_arch arch,
