@@ -14,7 +14,11 @@
 // cudaMemcpyPeerAsync between device buffers without pinned-host bounce copies.
 // GGML_CUDA_AR_P2P=0/unset = off (default, MCARD083 flag-off), 1 = auto-enable when verified, 2 = require (abort on fail).
 
-static constexpr int GGML_CUDA_AR_P2P_POOL_SIZE = GGML_CUDA_AR_LOCKSTEP_POOL_SIZE; // 3 slots
+static constexpr int    GGML_CUDA_AR_P2P_POOL_SIZE      = GGML_CUDA_AR_LOCKSTEP_POOL_SIZE; // 3 slots
+// Cap per-GPU P2P copy-engine send buffer to 1 MiB so total P2P BAR1 scratch
+// (3 MiB dev_stage + 1 MiB dev_send + metadata = ~4 MiB/GPU) fits trivially
+// inside 256 MiB non-ReBAR BAR1 apertures without risking BAR1 exhaustion.
+static constexpr size_t GGML_CUDA_AR_P2P_MAX_COPY_BYTES = 1024 * 1024; // 1 MiB
 
 struct ggml_cuda_ar_p2p_state {
     bool       enabled          = false;
@@ -45,6 +49,9 @@ bool ggml_cuda_ar_p2p_init(
 
 // Free all VRAM resources owned by `state`.
 void ggml_cuda_ar_p2p_free(ggml_cuda_ar_p2p_state * state);
+
+// Return total per-GPU VRAM/BAR1 scratch bytes allocated by `state` (0 when disabled).
+size_t ggml_cuda_ar_p2p_vram_bytes(const ggml_cuda_ar_p2p_state * state);
 
 // Query whether the CUDA backend's global P2P probe already marked (a, b) broken.
 bool ggml_cuda_is_peer_broken(int a, int b);

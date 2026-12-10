@@ -796,6 +796,9 @@ struct llama_meta_device_get_split_state_userdata {
     const struct llama_model * model;
     bool                       sj_kvarn = false;
     bool                       sjkv_heads_veto = false; // the Gemma 4 default head split is off for this load (see llama_tsplit_sjkv_heads_enabled)
+    // Latched LLAMA_TSPLIT_HALF_SYNC decision for this model instance:
+    // -1 = unchecked, 0 = off/ineligible, 1 = active (immutable across weights and caches).
+    mutable int                half_sync_state = -1;
 };
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
@@ -805,6 +808,24 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 // (and its assistant drafter), off otherwise; =1 forces it on (named error where it cannot apply), =0 is the kill switch.
 bool llama_tsplit_sjkv_heads_enabled(const llama_model & model);
 bool llama_tsplit_sjkv_heads_explicit(); // LLAMA_TSPLIT_SJKV_HEADS=1 set by the user
+
+// LLAMA_TSPLIT_HALF_SYNC=1 (opt-in, default off): on Qwen3.5 Dense (-sm tensor), replicate
+// Attention + GDN weights and KV/GDN caches identically on every GPU (0 AllReduce after
+// Attention/GDN) while keeping dense FFN split (1 AllReduce/layer after ffn_down -> 128 -> 64 syncs).
+// Returns nullptr when eligible, else a static human-readable reason string.
+const char * llama_tsplit_half_sync_check(
+    llm_arch arch,
+    size_t   n_devices,
+    bool     mix_enabled,
+    int64_t  n_ff_par,
+    uint32_t n_layer_loop_slots,
+    bool     sjkv_heads_on,
+    bool     exact_on,
+    size_t   est_per_card_weight_bytes,
+    size_t   min_dev_total_bytes);
+
+// Returns true iff `tensor_name` stays tensor-split (FFN / output head) under LLAMA_TSPLIT_HALF_SYNC=1.
+bool llama_tsplit_half_sync_keep_split(const std::string & tensor_name);
 
 struct llama_prec_policy {
     // the key is the weight tensor `res->src[0]`, stores the recommended accumulation type of the op
