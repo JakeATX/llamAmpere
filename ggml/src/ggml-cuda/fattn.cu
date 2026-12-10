@@ -3397,8 +3397,7 @@ static int ggml_cuda_fattn_q8_d512() {
         const char * e = getenv("GGML_CUDA_FA_Q8_D512");
         const int v = e ? atoi(e) : 0;
         if (v != 0) {
-            GGML_LOG_WARN("GGML_CUDA_FA_Q8_D512=%d: D=512 q8_0 KV fused MMA route enabled%s\n", v,
-                v >= 2 ? " (3..4 query rows in one (4,8) tile)" : "");
+            GGML_LOG_WARN("GGML_CUDA_FA_Q8_D512=%d: D=512 q8_0 KV fused MMA route enabled\n", v);
         }
         return v;
     }();
@@ -4214,7 +4213,7 @@ static bool ggml_cuda_flash_attn_ext_fused(ggml_backend_cuda_context * ctx, ggml
 
     // [GEMKV2] D=512 q8_0 K / q8_0 V (Gemma 4 global layers) at decode/verify widths 1..4 with GQA > 4: the q8_0 tiles are
     // decoded straight into the MMA tile (same loader as the D=256 q8/q8 route above), so the whole q8_0 KV of the layer is
-    // no longer converted to f16 every call. T=3..4 run as two (2,8) query tiles: the (4,8) D=512 tile has half-row K loads.
+    // no longer converted to f16 every call. Tiles (1,8), (2,8), (4,8); all take full-row K/V (D=512 q8 override, host + device).
     if (ggml_cuda_fattn_q8_d512() && kv_rows == nullptr) {
         const ggml_tensor * Q    = dst->src[0];
         const ggml_tensor * K    = dst->src[1];
@@ -4233,11 +4232,11 @@ static bool ggml_cuda_flash_attn_ext_fused(ggml_backend_cuda_context * ctx, ggml
                 ggml_cuda_fattn_q8_d512_log(Q->ne[1], K->ne[1]);
                 if (Q->ne[1] == 1) {
                     ggml_cuda_flash_attn_ext_mma_turbo_case<512, 512, 1, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(*ctx, dst);
-                } else if (Q->ne[1] > 2 && ggml_cuda_fattn_q8_d512() >= 2) {
-                    // experimental: 3..4 rows in one 32-column tile (KV read once), full-row tiles via the D=512 q8 override
-                    ggml_cuda_flash_attn_ext_mma_turbo_case<512, 512, 4, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(*ctx, dst);
-                } else {
+                } else if (Q->ne[1] == 2) {
                     ggml_cuda_flash_attn_ext_mma_turbo_case<512, 512, 2, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(*ctx, dst);
+                } else {
+                    // 3..4 rows in one 32-column tile: the KV is read and decoded once (two (2,8) tiles took 1.66x the time)
+                    ggml_cuda_flash_attn_ext_mma_turbo_case<512, 512, 4, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(*ctx, dst);
                 }
             }
             return true;
