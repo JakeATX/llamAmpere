@@ -1087,9 +1087,11 @@ llama_kv_cache::llama_kv_cache(
 
         // LLAMA_TSPLIT_SJKV_HEADS (opt-in, -sm tensor): the model's split rule (llama-model.cpp sjkv_heads) splits this
         // layer's attention and its cache_k/v by whole KV heads on axis 0; read the per-device head counts off that rule
-        // The flag never falls back silently: a trunk layer under -sm tensor is either head-split here or a named error.
+        // LLAMA_TSPLIT_SJKV_HEADS=1 never falls back silently: a trunk layer under -sm tensor is either head-split here or a
+        // named error. The Gemma 4 default (flag unset) runs a layer the split rule left unsplit (uneven -ts, too few KV
+        // heads per device) replicated, as before, and logs it once.
         uint32_t sjkv_hkv_local = 0;
-        if (sj_kvarn.enabled() && llama_tsplit_sjkv_heads_enabled() && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+        if (sj_kvarn.enabled() && llama_tsplit_sjkv_heads_enabled(model) && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
                 il < hparams.n_layer() && model.get_split_state_ud.n_devices > 1) {
             const size_t n_dev = model.get_split_state_ud.n_devices;
             const bool kv_on_meta = ggml_backend_meta_device_n_devs(ggml_backend_buft_get_device(buft)) == n_dev;
@@ -1099,16 +1101,23 @@ llama_kv_cache::llama_kv_cache(
             ggml_format_name(probe, "cache_%sk_l%d", name_tag, il);
             const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(probe,
                     const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud));
-            if (ss.axis != GGML_BACKEND_SPLIT_AXIS_0) {
+            if (ss.axis != GGML_BACKEND_SPLIT_AXIS_0 && !llama_tsplit_sjkv_heads_explicit()) {
+                static bool logged = false;
+                if (!logged) {
+                    logged = true;
+                    LLAMA_LOG_INFO("%s: SJ-KVaRN attention runs replicated on every device (layer %u: n_head_kv %u does not split "
+                            "evenly over %zu devices with this -ts)\n", __func__, il, hparams.n_head_kv(il), n_dev);
+                }
+            } else if (ss.axis != GGML_BACKEND_SPLIT_AXIS_0) {
                 throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1: layer %u attention is not head-split (needs a Qwen 3.5 family or Gemma 4 "
-                        "model, n_head_kv %u divisible by the AI+ head unit times %zu devices, and an even -ts); unset the flag to run it replicated",
+                        "model, n_head_kv %u divisible by the AI+ head unit times %zu devices, and an even -ts); set LLAMA_TSPLIT_SJKV_HEADS=0 to run it replicated",
                         il, hparams.n_head_kv(il), n_dev));
             }
-            if (!kv_on_meta) {
-                throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1: layer %u KV cache is not on the -sm tensor device "
-                        "(--no-kv-offload, a KV buffer override or KV streaming); unset the flag", il));
+            if (ss.axis == GGML_BACKEND_SPLIT_AXIS_0 && !kv_on_meta) {
+                throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS: layer %u attention is head-split but its KV cache is not on "
+                        "the -sm tensor device (--no-kv-offload, a KV buffer override or KV streaming); set LLAMA_TSPLIT_SJKV_HEADS=0", il));
             }
-            {
+            if (ss.axis == GGML_BACKEND_SPLIT_AXIS_0) {
                 const int64_t D = hparams.n_embd_head_k(il);
                 GGML_ASSERT(ss.n_segments == 1 && ss.nr[0] == 1);
                 for (size_t j = 0; j < n_dev; ++j) {
@@ -1122,7 +1131,7 @@ llama_kv_cache::llama_kv_cache(
                     sj_wush_host.count((int32_t) il) ? "--sjkvarn-transform (WUSH)" :
                     llama_lsa_cfg().mode != llama_lsa_config::OFF ? "LSA (LLAMA_LSA_MODE)" : nullptr;
                 if (why) {
-                    throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1 does not support %s yet; unset it to run this attention replicated", why));
+                    throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS (head-split SJ-KVaRN attention, default on for Gemma 4) does not support %s yet; set LLAMA_TSPLIT_SJKV_HEADS=0 to run this attention replicated", why));
                 }
                 if (sj_kvarn_hkv_local != 0 && sj_kvarn_hkv_local != sjkv_hkv_local) {
                     throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS: head-split layers need the same KV heads per device");
@@ -1470,7 +1479,9 @@ llama_kv_cache::llama_kv_cache(
             const bool elastic_mu = llama_elastic_kv_mu_enabled();
 #endif
             const bool elastic_single = n_stream == 1 && n_seq_max == 1 && !sj_kvarn_paged;
-            const bool elastic_mu_eligible = sj_kvarn.elastic_mu_owner && sj_kvarn_paged && sj_kvarn_shared_pool && !sj_kvarn_swa;
+            // LLAMA_TSPLIT_SJKV_HEADS: a head-split body stays a plain per-device pool (the elastic pool is not split-aware)
+            const bool elastic_mu_eligible = sj_kvarn.elastic_mu_owner && sj_kvarn_paged && sj_kvarn_shared_pool && !sj_kvarn_swa &&
+                    sjkv_hkv_local == 0;
             const bool elastic_shared = elastic_mu && elastic_mu_eligible;
             if (body_ctx == ctx && offload && (elastic_single || elastic_shared) && !other &&
                     model.devices.size() == 1 &&
@@ -1498,7 +1509,7 @@ llama_kv_cache::llama_kv_cache(
 #endif
             if (sjkv_hkv_local) {
                 if (body_ctx != ctx) {
-                    throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS=1 does not support a resident, paged or elastic SJ-KVaRN body yet");
+                    throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS does not support a resident, paged or elastic SJ-KVaRN body yet; set LLAMA_TSPLIT_SJKV_HEADS=0");
                 }
                 // one row per group, (group, head) records along it: an axis-0 head split leaves every device a
                 // contiguous (group, local head) pool and keeps the host offsets (state, record table) in whole rows
