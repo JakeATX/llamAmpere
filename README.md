@@ -177,6 +177,13 @@ on, 6 runs per engine. A different prompt set from ¹, so the two are not compar
 - SJ-KVaRN paper: [paper](https://huggingface.co/spaces/jakeatx/sj-kvarn-paper), codec [JakeATX/sj-kvarn-codec](https://github.com/JakeATX/sj-kvarn-codec) (MIT)
 - Upstream llama.cpp README (quick start, backends, docs index): [docs/llama.cpp-upstream-README.md](docs/llama.cpp-upstream-README.md)
 
+### Related projects
+
+llamAmpere runs on stock NVIDIA drivers. These two community projects unlock more of an Ampere GeForce card, and llamAmpere picks up the extra speed when they are present:
+
+- **[Zagitta/gpu-unlock](https://github.com/Zagitta/gpu-unlock)**: full-rate FP16/BF16 tensor-core math with FP32 accumulate on GeForce Ampere (on our RTX 3090s, BF16 went from about 87 to 157 TFLOPS). llamAmpere's dense BF16/FP16 prompt kernels use it automatically. Linux only; setup is a kernel module plus one boot setting, and the stock driver stays as it is.
+- **[aikitoria/open-gpu-kernel-modules](https://github.com/aikitoria/open-gpu-kernel-modules)** (P2P, based on tinygrad's patch): direct card-to-card transfers between GeForce cards, which speeds up the sync step of `-sm tensor` on 2 cards. In llamAmpere it is opt-in. It is a bigger change than gpu-unlock: Linux only, you build and install a patched open kernel driver that must match your driver version exactly, it needs Resizable BAR in the BIOS and usually IOMMU off, and it has to be rebuilt after driver or kernel updates. Windows can't use it.
+
 ## License and credits
 
 llamAmpere is MIT licensed (see [LICENSE](LICENSE)) and is based on mainline [llama.cpp](https://github.com/ggml-org/llama.cpp) by the ggml authors. It includes TheTom's TurboQuant KV-cache work and contributions from that fork. Original authors and license headers are retained. It is the successor of [llama-cpp-qwen-ampere](https://github.com/JakeATX/llama-cpp-qwen-ampere). See [CREDITS.md](CREDITS.md) for contribution links. Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
