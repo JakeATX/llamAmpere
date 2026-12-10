@@ -2091,8 +2091,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr int  cols_per_thread = get_cols_per_thread();
     constexpr int  np              = cols_per_warp > ncols ? nwarps : nwarps * cols_per_warp/ncols; // Number of parallel CUDA warps per Q column.
     constexpr int  nbatch_fa       = ggml_cuda_fattn_mma_get_nbatch_fa_t<type_K, preserve_cand>(DKQ, DV, ncols);
-    constexpr int  nbatch_K2       = type_K == GGML_TYPE_I8 && DKQ == 512 ? DKQ/2 : ggml_cuda_fattn_mma_get_nbatch_K2<preserve_cand>(DKQ, DV, ncols);
-    constexpr int  nbatch_V2       = type_K == GGML_TYPE_I8 && DV == 512 ? DV/2 : ggml_cuda_fattn_mma_get_nbatch_V2<preserve_cand>(DKQ, DV, ncols);
+    // [GEMKV2] D=512 q8_0/q8_0 (fused loader, full rows): Ampere's preserve_cand table already gives D/2; this keeps the
+    // Turing/Volta compile passes (half-row tables) from tripping the full-row asserts. Only Ampere launches it.
+    constexpr int  nbatch_K2       = (type_K == GGML_TYPE_I8 || (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0)) && DKQ == 512 ? DKQ/2 : ggml_cuda_fattn_mma_get_nbatch_K2<preserve_cand>(DKQ, DV, ncols);
+    constexpr int  nbatch_V2       = (type_K == GGML_TYPE_I8 || (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0)) && DV == 512 ? DV/2 : ggml_cuda_fattn_mma_get_nbatch_V2<preserve_cand>(DKQ, DV, ncols);
     constexpr bool Q_in_reg        = ggml_cuda_fattn_mma_get_Q_in_reg<preserve_cand> (DKQ, DV, ncols);
     // turbo4 KV is dequantized synchronously into SRAM in the load tile; the cp.async
     // multi-stage pipeline (nstages>1) would copy raw turbo bytes as half2 => garbage.
@@ -3084,8 +3086,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     constexpr int  cols_per_thread = get_cols_per_thread();
     constexpr int  np              = cols_per_warp > ncols ? nwarps : nwarps * cols_per_warp/ncols; // Number of parallel CUDA warps per Q column.
     constexpr int  nbatch_fa       = ggml_cuda_fattn_mma_get_nbatch_fa_t<type_K, preserve_cand>(DKQ, DV, ncols);
-    constexpr int  nbatch_K2       = type_K == GGML_TYPE_I8 && DKQ == 512 ? DKQ/2 : ggml_cuda_fattn_mma_get_nbatch_K2<preserve_cand>     (DKQ, DV, ncols);
-    constexpr int  nbatch_V2       = type_K == GGML_TYPE_I8 && DV == 512 ? DV/2 : ggml_cuda_fattn_mma_get_nbatch_V2<preserve_cand>     (DKQ, DV, ncols);
+    constexpr int  nbatch_K2       = (type_K == GGML_TYPE_I8 || (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0)) && DKQ == 512 ? DKQ/2 : ggml_cuda_fattn_mma_get_nbatch_K2<preserve_cand>     (DKQ, DV, ncols);
+    constexpr int  nbatch_V2       = (type_K == GGML_TYPE_I8 || (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0)) && DV == 512 ? DV/2 : ggml_cuda_fattn_mma_get_nbatch_V2<preserve_cand>     (DKQ, DV, ncols);
     constexpr int  nbatch_combine  = ggml_cuda_fattn_mma_get_nbatch_combine<preserve_cand>(DKQ, DV, ncols);
     constexpr bool Q_in_reg        = ggml_cuda_fattn_mma_get_Q_in_reg<preserve_cand>      (DKQ, DV, ncols);
     // Force single-stage synchronous loading for the turbo path (see iter for rationale).

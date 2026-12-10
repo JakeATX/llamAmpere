@@ -3403,12 +3403,14 @@ static bool ggml_cuda_fattn_q8_d512() {
     }();
     return on;
 }
-// engage proof: WARN (INFO never reaches a default server log), once for the first call and once for the first call at 32K+ KV
+// engage proof: WARN (INFO never reaches a default server log)
 static void ggml_cuda_fattn_q8_d512_log(const int64_t n_q, const int64_t n_kv) {
-    static bool logged[2] = {false, false};
+    // once per (query rows 1..4, n_kv below / at or above 32K): rows >= 2 at 32K+ prove the main model's verify ran fused
+    static bool logged[5][2] = {};
+    const int r = n_q < 1 ? 0 : (n_q > 4 ? 4 : (int) n_q);
     const int i = n_kv >= 32768 ? 1 : 0;
-    if (!logged[i]) {
-        logged[i] = true;
+    if (!logged[r][i]) {
+        logged[r][i] = true;
         GGML_LOG_WARN("flash_attn_ext: Q8_D512 ENGAGED: D=512 q8_0/q8_0 fused MMA, n_q %d, n_kv %d\n", (int) n_q, (int) n_kv);
     }
 }
@@ -4223,7 +4225,7 @@ static bool ggml_cuda_flash_attn_ext_fused(ggml_backend_cuda_context * ctx, ggml
             extra_src = extra_src || dst->src[i] != nullptr;
         }
         if (!extra_src && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && Q->ne[0] == 512 && K->ne[0] == 512 &&
-                V->ne[0] == 512 && Q->ne[1] >= 1 && Q->ne[1] <= 4 && mask != nullptr && turing_mma_available(cc) &&
+                V->ne[0] == 512 && Q->ne[1] >= 1 && Q->ne[1] <= 4 && mask != nullptr && ampere_mma_available(cc) &&
                 GGML_CUDA_CC_IS_NVIDIA(cc) && Q->ne[2] % K->ne[2] == 0 && Q->ne[2] / K->ne[2] > 4 &&
                 (Q->ne[2] / K->ne[2]) % 8 == 0 && ggml_cuda_flash_attn_ext_mma_turbo_use_gqa(dst)) {
             if (ctx != nullptr) {
