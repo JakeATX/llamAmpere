@@ -1472,6 +1472,8 @@ struct cmd_params_instance {
         mparams.use_extra_bufts = repack;
         mparams.no_host       = no_host;
         mparams.sj_kvarn      = !sj_kvarn.empty(); // mirror the attention subgraph under -sm tensor, as the server does
+        // fork (SJKVG4): the Gemma 4 default head split cannot serve a KV cache off the cards: keep it replicated
+        mparams.sjkv_heads_veto = no_kv_offload;
 
         if (n_cpu_moe <= 0) {
             if (tensor_buft_overrides.empty()) {
@@ -1520,6 +1522,7 @@ struct cmd_params_instance {
                load_mode == other.load_mode && lazy_mode == other.lazy_mode &&
                devices == other.devices && no_host == other.no_host &&
                sj_kvarn.empty() == other.sj_kvarn.empty() && // the model is loaded with or without the SJ-KVaRN mirror
+               (sj_kvarn.empty() || no_kv_offload == other.no_kv_offload) && // -nkvo sets sjkv_heads_veto (Gemma 4 head split)
                vec_tensor_buft_override_equal(tensor_buft_overrides, other.tensor_buft_overrides);
     }
 
