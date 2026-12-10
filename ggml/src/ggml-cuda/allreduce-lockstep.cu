@@ -79,7 +79,7 @@ static __device__ __forceinline__ void ggml_cuda_ar_ls_load_cv(void * __restrict
 // uint32_t counter in local GPU VRAM (dev_counter_mine[bid]), avoiding a
 // non-posted PCIe read before signalling and staying invariant across CUDA
 // graph replays.
-template <typename T_dst, typename T_wire>
+template <typename T_dst, typename T_wire, bool L2PF = false>
 static __global__ void ggml_cuda_ar_lockstep_kernel(
         const T_dst    *              sendbuf,
         T_dst          *              recvbuf,
@@ -90,7 +90,17 @@ static __global__ void ggml_cuda_ar_lockstep_kernel(
         uint32_t       *              arrival_mine,
         const uint32_t *              arrival_other,
         uint64_t                      timeout_ns,
-        uint32_t       *              err_mine) {
+        uint32_t       *              err_mine,
+        int                           n_ar_blocks,
+        ggml_cuda_ar_l2pf_desc        pf_desc) {
+
+    const int bid = blockIdx.x;
+    if constexpr (L2PF) {
+        if (bid >= n_ar_blocks) {
+            ggml_cuda_ar_l2pf_run(pf_desc, bid - n_ar_blocks, gridDim.x - n_ar_blocks);
+            return;
+        }
+    }
 
     constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
     constexpr int ARRIVAL_WORDS = (int) (GGML_CUDA_AR_LOCKSTEP_ARRIVAL_STRIDE / sizeof(uint32_t));
@@ -98,9 +108,8 @@ static __global__ void ggml_cuda_ar_lockstep_kernel(
 
     const int  tid       = threadIdx.x;
     const int  nt        = blockDim.x;
-    const int  bid       = blockIdx.x;
     const int  gtid      = bid * nt + tid;
-    const int  gnt       = gridDim.x * nt;
+    const int  gnt       = (L2PF ? n_ar_blocks : (int) gridDim.x) * nt;
     const int  count_vec = count / ELEMS_PER_VEC;
     const int  tail      = count_vec * ELEMS_PER_VEC;
     const bool aligned16 = ((reinterpret_cast<uintptr_t>(sendbuf) | reinterpret_cast<uintptr_t>(recvbuf)) & VEC_ALIGN_MASK) == 0;
@@ -249,27 +258,35 @@ void ggml_cuda_ar_lockstep_grid(
     *block_threads_out = block_threads;
 }
 
-void ggml_cuda_ar_lockstep_launch(
-        ggml_type        input_type,
-        bool             use_bf16,
-        const void     * sendbuf,
-        void           * recvbuf,
-        void           * host_mine,
-        const void     * host_other,
-        int              count,
-        uint32_t       * dev_counter_mine,
-        uint32_t       * arrival_mine,
-        const uint32_t * arrival_other,
-        uint64_t         timeout_ns,
-        uint32_t       * err_mine,
-        cudaStream_t     stream) {
+void ggml_cuda_ar_lockstep_launch_l2pf(
+        ggml_type                      input_type,
+        bool                           use_bf16,
+        const void                   * sendbuf,
+        void                         * recvbuf,
+        void                         * host_mine,
+        const void                   * host_other,
+        int                            count,
+        uint32_t                     * dev_counter_mine,
+        uint32_t                     * arrival_mine,
+        const uint32_t               * arrival_other,
+        uint64_t                       timeout_ns,
+        uint32_t                     * err_mine,
+        const ggml_cuda_ar_l2pf_desc * pf_desc,
+        int                            n_pf_blocks,
+        cudaStream_t                   stream) {
     const size_t wire_elem_bytes = use_bf16 ? sizeof(nv_bfloat16) : ggml_type_size(input_type);
     int n_blocks = 1;
     int block_threads = 256;
     ggml_cuda_ar_lockstep_grid(static_cast<size_t>(count), wire_elem_bytes, &n_blocks, &block_threads);
 
-#define LAUNCH_AR_LOCKSTEP(T_dst, T_wire) \
-    ggml_cuda_ar_lockstep_kernel<T_dst, T_wire><<<dim3(n_blocks), dim3(block_threads), 0, stream>>>( \
+    const bool use_l2pf = pf_desc != nullptr &&
+                          pf_desc->mode != GGML_CUDA_AR_L2PF_NONE &&
+                          n_pf_blocks > 0;
+    const ggml_cuda_ar_l2pf_desc desc = use_l2pf ? *pf_desc : ggml_cuda_ar_l2pf_desc{};
+    const int total_blocks = use_l2pf ? (n_blocks + n_pf_blocks) : n_blocks;
+
+#define LAUNCH_AR_LOCKSTEP_IMPL(T_dst, T_wire, L2PF_FLAG) \
+    ggml_cuda_ar_lockstep_kernel<T_dst, T_wire, L2PF_FLAG><<<dim3(total_blocks), dim3(block_threads), 0, stream>>>( \
         reinterpret_cast<const T_dst *>(sendbuf), \
         reinterpret_cast<T_dst *>(recvbuf), \
         reinterpret_cast<T_wire *>(host_mine), \
@@ -279,7 +296,18 @@ void ggml_cuda_ar_lockstep_launch(
         arrival_mine, \
         arrival_other, \
         timeout_ns, \
-        err_mine)
+        err_mine, \
+        n_blocks, \
+        desc)
+
+#define LAUNCH_AR_LOCKSTEP(T_dst, T_wire) \
+    do { \
+        if (use_l2pf) { \
+            LAUNCH_AR_LOCKSTEP_IMPL(T_dst, T_wire, true); \
+        } else { \
+            LAUNCH_AR_LOCKSTEP_IMPL(T_dst, T_wire, false); \
+        } \
+    } while (0)
 
     if (use_bf16) {
         GGML_ASSERT(input_type == GGML_TYPE_F32);
@@ -294,7 +322,28 @@ void ggml_cuda_ar_lockstep_launch(
     }
 
 #undef LAUNCH_AR_LOCKSTEP
+#undef LAUNCH_AR_LOCKSTEP_IMPL
     CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_ar_lockstep_launch(
+        ggml_type        input_type,
+        bool             use_bf16,
+        const void     * sendbuf,
+        void           * recvbuf,
+        void           * host_mine,
+        const void     * host_other,
+        int              count,
+        uint32_t       * dev_counter_mine,
+        uint32_t       * arrival_mine,
+        const uint32_t * arrival_other,
+        uint64_t         timeout_ns,
+        uint32_t       * err_mine,
+        cudaStream_t     stream) {
+    ggml_cuda_ar_lockstep_launch_l2pf(
+        input_type, use_bf16, sendbuf, recvbuf, host_mine, host_other,
+        count, dev_counter_mine, arrival_mine, arrival_other,
+        timeout_ns, err_mine, nullptr, 0, stream);
 }
 
 #else // defined(GGML_USE_MUSA)
@@ -302,6 +351,13 @@ void ggml_cuda_ar_lockstep_launch(
 void ggml_cuda_ar_lockstep_grid(size_t, size_t, int * n_blocks_out, int * block_threads_out) {
     *n_blocks_out      = 1;
     *block_threads_out = 256;
+}
+
+void ggml_cuda_ar_lockstep_launch_l2pf(
+        ggml_type, bool, const void *, void *, void *, const void *, int,
+        uint32_t *, uint32_t *, const uint32_t *, uint64_t, uint32_t *,
+        const ggml_cuda_ar_l2pf_desc *, int, cudaStream_t) {
+    GGML_ABORT("allreduce-lockstep: unsupported on MUSA");
 }
 
 void ggml_cuda_ar_lockstep_launch(

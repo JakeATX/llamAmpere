@@ -33,6 +33,8 @@
 // GGML_CUDA_AIT4_EARLY_X=1 loads each activation vector before decoding its weight group.
 // GGML_CUDA_AIT4_BOUNDS=1 sets the plain decode thread bound to 384 for a larger register budget.
 #include "ait.cuh"
+#include "allreduce-l2pf.cuh"
+#include "wstable.cuh"
 #include "path-log.cuh"
 #include <atomic>
 #include <cstdio>
@@ -458,7 +460,7 @@ static __global__ void __launch_bounds__(CAP ? 256 : LOW || BOUNDS ? 384 : 512, 
     static_assert(!BOUNDS || (KB == 4 && FULL && PC == 0 && V == 0 && DEPTH == 4 && !LOW && !CAP && !PACK && !TAIL && !UNROLL2 && !EARLY_X), "thread bound requires plain full AIT4");
     constexpr bool CO = (V & 2) != 0;
     using namespace aitk;
-    constexpr int BQ = 8 * KB, GB = 16 * BQ, CS = 2048 * KB + 64, MU = 2;
+    constexpr int BQ = 8 * KB, GB = 16 * BQ, CS = ggml_cuda_ait_mmv_chunk_stride(KB), MU = 2;
     const int S = K / 512, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
     extern __shared__ uint32_t ait_mv_tab[];
     if constexpr (PC != 0) {
@@ -467,7 +469,8 @@ static __global__ void __launch_bounds__(CAP ? 256 : LOW || BOUNDS ? 384 : 512, 
     const char * tsm = (const char *) ait_mv_tab;
     const uint32_t lo = plo<PC, 16>(lane);
     const int items = (M / 32) * S, W_ = gridDim.x * nw, w = blockIdx.x * nw + (threadIdx.x >> 5);
-    const int i0 = (int) ((int64_t) w * items / W_), i1 = (int) ((int64_t) (w + 1) * items / W_);
+    int i0 = 0, i1 = 0;
+    ggml_cuda_ait_mmv_warp_range(w, items, W_, i0, i1);
     if (!CO && i0 >= i1) {
         return;
     }
@@ -976,54 +979,63 @@ static void ait_v8_launch_stock(void * p) {
     }
 }
 
-template <int NT>
-static void ait_fast_nt(ggml_backend_cuda_context & ctx, const uint8_t * W, const float * X, float * Y, int M, int K, int k, int warps,
-        int code) {
-    const int id = ggml_cuda_get_device(), S = K / 512;
-    cudaStream_t stream = ctx.stream();
-    if constexpr (NT == 1) {
+struct ait_fast_plan {
+    bool full            = true;
+    int  vexp            = 0;
+    int  l2pf            = 0;
+    int  occ             = 0;
+    bool neighbor4       = false;
+    bool neighbor4_occ   = false;
+    int  grid_factor     = 4;
+    bool ordered         = true;
+    bool sum_cursor      = false;
+    bool use_v           = false;
+    bool fuse            = false;
+    bool cta             = false;
+    int  cta_mode        = 2;
+    bool ait_kernel_exp  = false;
+    bool v8_eligible     = false;
+    bool use_v8          = false;
+    bool row_owned_act   = false;
+    bool row_owned_wide  = false;
+    size_t row_owned_smem = 0;
+    int  total_warps     = 0;
+    int  scratch_warps   = 0;
+};
+
+// Single source of truth for k_ait_mmv kernel selection and warp geometry,
+// shared between ait_fast_nt() and ggml_cuda_ait_mmv_dispatch_warps().
+static ait_fast_plan ait_fast_select_plan(int nsm, int M, int K, int T, int k, int code, int warps) {
+    ait_fast_plan p{};
+    const int S = K / 512;
+    if (T == 1) {
         static const int row_owned = ait_env_int("GGML_CUDA_AIT_ROWOWN", 0);
         const bool wide = row_owned == 16 || (row_owned != 8 && K >= 8192);
         const int nw = wide ? 16 : 8;
-        const size_t shared = K + sizeof(float) * (S + nw * 32);
-        if (row_owned != 0 && k == 4 && code == 0 && shared <= 48 * 1024) {
-            if (wide) {
-                k_ait4_row_owned<16><<<M / 32, 512, shared, stream>>>((const char *) W, X, Y, K);
-            } else {
-                k_ait4_row_owned<8><<<M / 32, 256, shared, stream>>>((const char *) W, X, Y, K);
-            }
-            CUDA_CHECK(cudaGetLastError());
-            return;
+        const size_t shared = (size_t) K + sizeof(float) * ((size_t) S + (size_t) nw * 32u);
+        if (row_owned != 0 && k == 4 && code == 0 && shared <= 48u * 1024u) {
+            p.row_owned_act  = true;
+            p.row_owned_wide = wide;
+            p.row_owned_smem = shared;
+            return p;
         }
     }
-    ggml_cuda_pool_alloc<int8_t> xq(ctx.pool(id), (size_t) NT * K);
-    ggml_cuda_pool_alloc<float>  sa(ctx.pool(id), (size_t) NT * S);
-    const int nsm = ggml_cuda_info().devices[id].nsm;
-    const dim3 grid(nsm), block(32 * warps);
-    static const bool full = ait_env_int("GGML_CUDA_AIT_FULL", 1) != 0;
-    const char * w = (const char *) W;
-    static const int vexp = ait_env_int("GGML_CUDA_AIT_V", 0) & 3;
-    static const int l2pf = std::max(0, std::min(32, ait_env_int("GGML_CUDA_AIT_L2PF", 0)));
-    static const int occ = ait_env_int("GGML_CUDA_AIT_OCC", 0);
-    static const bool neighbor4 = ait_env_int("GGML_CUDA_AIT4_NEIGHBOR", 0) == 1;
+    static const bool full          = ait_env_int("GGML_CUDA_AIT_FULL", 1) != 0;
+    static const int  vexp          = ait_env_int("GGML_CUDA_AIT_V", 0) & 3;
+    static const int  l2pf          = std::max(0, std::min(32, ait_env_int("GGML_CUDA_AIT_L2PF", 0)));
+    static const int  occ           = ait_env_int("GGML_CUDA_AIT_OCC", 0);
+    static const bool neighbor4     = ait_env_int("GGML_CUDA_AIT4_NEIGHBOR", 0) == 1;
     static const bool neighbor4_occ = ait_env_int("GGML_CUDA_AIT4_NEIGHBOR_OCC", 0) == 1;
-    static const int grid_factor = std::max(1, std::min(8, ait_env_int("GGML_CUDA_AIT_OCC_GRID", 4)));
-    static const bool ordered = ait_env_int("GGML_CUDA_AIT_ORDERED", 1) != 0;
-    static const bool sum_cursor = ait_env_int("GGML_CUDA_AIT_SUM_CURSOR", 0) != 0;
-    const bool use_v = (NT == 1 || NT == 4 || NT == 5 || NT == 8) && vexp != 0 && (code != 1 || ait_plds() == 1);
-    int total_warps = nsm * warps;
-    if (!use_v && k == 4 && code == 0 && full && occ > 0) {
-        total_warps = occ >= 3 ? grid_factor * nsm * 8 : 2 * nsm * std::min(warps, 12);
-    }
-    const bool reserve_neighbor_occ = !use_v && k == 4 && code == 0 && full && warps <= 12 && occ == 0 &&
-        neighbor4_occ && neighbor4;
-    const int scratch_warps = reserve_neighbor_occ ? 2 * total_warps : total_warps;
-    const size_t slots = (scratch_warps + M / 32 - 1) / (M / 32) + 2;
-    ggml_cuda_pool_alloc<float> scratch(ctx.pool(id));
-    // GGML_CUDA_AIT_FUSE=1 (opt-in, default 0 = second sum kernel): the last warp of each tile sums its slots in the main kernel, so no second launch. The tile
-    // counters follow the slots and are zeroed by k_ait_actq. Unset, 0 or the V experiments keep the sum kernel.
-    static const bool fuse_opt = ait_env_int("GGML_CUDA_AIT_FUSE", 0) != 0;
-    // These variants keep the second sum kernel. Plain neighbor loads also support the CTA sum below.
+    static const int  grid_factor   = std::max(1, std::min(8, ait_env_int("GGML_CUDA_AIT_OCC_GRID", 4)));
+    static const bool ordered       = ait_env_int("GGML_CUDA_AIT_ORDERED", 1) != 0;
+    static const bool sum_cursor    = ait_env_int("GGML_CUDA_AIT_SUM_CURSOR", 0) != 0;
+    static const bool fuse_opt      = ait_env_int("GGML_CUDA_AIT_FUSE", 0) != 0;
+    static const bool bounds4       = ait_env_int("GGML_CUDA_AIT4_BOUNDS", 0) == 1;
+    static const bool early4_x      = ait_env_int("GGML_CUDA_AIT4_EARLY_X", 0) == 1;
+    static const bool unroll4_two   = ait_env_int("GGML_CUDA_AIT4_UNROLL2", 0) == 1;
+    static const bool pack4         = ait_env_int("GGML_CUDA_AIT4_PACK", 0) == 1;
+    static const bool tail4         = ait_env_int("GGML_CUDA_AIT4_TAIL", 0) == 1;
+    static const bool pre_neighbor4_exp = bounds4 || early4_x || unroll4_two || pack4 || tail4;
     static const bool ait_kernel_exp = [] {
         static const char * const names[] = { "GGML_CUDA_AIT4_BOUNDS", "GGML_CUDA_AIT4_EARLY_X", "GGML_CUDA_AIT4_UNROLL2",
             "GGML_CUDA_AIT4_PACK", "GGML_CUDA_AIT4_TAIL", "GGML_CUDA_AIT4_RING1", "GGML_CUDA_AIT4_RING2",
@@ -1032,20 +1044,104 @@ static void ait_fast_nt(ggml_backend_cuda_context & ctx, const uint8_t * W, cons
         const int p3 = ait_env_int("GGML_CUDA_AIT3_PACK", 0);
         return p3 == 1 || p3 == 2;
     }();
-    static const bool neighbor4_exp = [] {
-        static const char * const names[] = { "GGML_CUDA_AIT4_NEIGHBOR_PACK", "GGML_CUDA_AIT4_NEIGHBOR_RING2",
-            "GGML_CUDA_AIT4_NEIGHBOR_RING1", "GGML_CUDA_AIT4_NEIGHBOR_TAIL", "GGML_CUDA_AIT4_NEIGHBOR_EARLY_X",
-            "GGML_CUDA_AIT4_NEIGHBOR_BOUNDS", "GGML_CUDA_AIT4_NEIGHBOR_UNROLL2", "GGML_CUDA_AIT4_NEIGHBOR_OCC" };
-        for (const char * n : names) { if (ait_env_int(n, 0) == 1) { return true; } }
-        return ait_env_int("GGML_CUDA_AIT4_NEIGHBOR_SCALES", 0) != 0;
-    }();
-    const bool fuse = ordered && fuse_opt && !use_v && !ait_kernel_exp && !neighbor4;
-    static const int cta_env = ait_env_int("GGML_CUDA_AIT_CTA", 2);
-    static const int cta_mode = cta_env == 1 ? 1 : 2;
-    static const bool cta_opt = cta_env != 0;
-    static const bool cta_log = ait_env_int("GGML_CUDA_AIT_CTA_LOG", 0) != 0;
-    const bool cta = ordered && cta_opt && !fuse && !use_v && occ == 0 && code == 0 && full && !ait_kernel_exp &&
+    static const bool neighbor4_pack    = ait_env_int("GGML_CUDA_AIT4_NEIGHBOR_PACK", 0) == 1;
+    static const bool neighbor4_ring2   = ait_env_int("GGML_CUDA_AIT4_NEIGHBOR_RING2", 0) == 1;
+    static const bool neighbor4_ring1   = ait_env_int("GGML_CUDA_AIT4_NEIGHBOR_RING1", 0) == 1;
+    static const bool neighbor4_tail    = ait_env_int("GGML_CUDA_AIT4_NEIGHBOR_TAIL", 0) == 1;
+    static const bool neighbor4_early_x = ait_env_int("GGML_CUDA_AIT4_NEIGHBOR_EARLY_X", 0) == 1;
+    static const bool neighbor4_bounds  = ait_env_int("GGML_CUDA_AIT4_NEIGHBOR_BOUNDS", 0) == 1;
+    static const bool neighbor4_unroll2 = ait_env_int("GGML_CUDA_AIT4_NEIGHBOR_UNROLL2", 0) == 1;
+    static const int  neighbor4_scales  = ait_env_int("GGML_CUDA_AIT4_NEIGHBOR_SCALES", 0);
+    static const bool neighbor4_exp = neighbor4_pack || neighbor4_ring2 || neighbor4_ring1 || neighbor4_tail ||
+        neighbor4_early_x || neighbor4_bounds || neighbor4_unroll2 || neighbor4_occ || neighbor4_scales != 0;
+    static const bool neighbor4_before_occ = neighbor4_pack || neighbor4_ring2 || neighbor4_ring1 || neighbor4_tail ||
+        neighbor4_early_x || neighbor4_bounds || neighbor4_unroll2 || neighbor4_scales == 1 || neighbor4_scales == 2;
+    static const int  cta_env  = ait_env_int("GGML_CUDA_AIT_CTA", 2);
+    static const int  cta_mode = cta_env == 1 ? 1 : 2;
+    static const bool cta_opt  = cta_env != 0;
+
+    const bool use_v = (T == 1 || T == 4 || T == 5 || T == 8) && vexp != 0 && (code != 1 || ait_plds() == 1);
+    const bool fuse  = ordered && fuse_opt && !use_v && !ait_kernel_exp && !neighbor4;
+    const bool cta   = ordered && cta_opt && !fuse && !use_v && occ == 0 && code == 0 && full && !ait_kernel_exp &&
         (!neighbor4 || (k == 4 && warps <= 12 && !neighbor4_exp)) && ait_cta_ok(M, K, nsm, warps);
+    const bool v8_eligible = (T == 7 || T == 8) && (k == 3 || k == 4) && code == 0 && full && ordered &&
+        !fuse && !use_v && occ == 0 && !ait_kernel_exp && !neighbor4 && warps == 12;
+
+    int total_warps = nsm * warps;
+    if (!use_v && k == 4 && code == 0 && full && occ > 0) {
+        total_warps = occ >= 3 ? grid_factor * nsm * 8 : 2 * nsm * std::min(warps, 12);
+    } else if (!use_v && !pre_neighbor4_exp && k == 4 && code == 0 && full && warps <= 12 && occ == 0 &&
+               !cta && neighbor4 && !neighbor4_before_occ && neighbor4_occ) {
+        total_warps = 2 * nsm * warps;
+    }
+
+    const bool reserve_neighbor_occ = !use_v && k == 4 && code == 0 && full && warps <= 12 && occ == 0 &&
+        neighbor4_occ && neighbor4;
+    const int base_warps = (!use_v && k == 4 && code == 0 && full && occ > 0)
+        ? total_warps : nsm * warps;
+
+    p.full           = full;
+    p.vexp           = vexp;
+    p.l2pf           = l2pf;
+    p.occ            = occ;
+    p.neighbor4      = neighbor4;
+    p.neighbor4_occ  = neighbor4_occ;
+    p.grid_factor    = grid_factor;
+    p.ordered        = ordered;
+    p.sum_cursor     = sum_cursor;
+    p.use_v          = use_v;
+    p.fuse           = fuse;
+    p.cta            = cta;
+    p.cta_mode       = cta_mode;
+    p.ait_kernel_exp = ait_kernel_exp;
+    p.v8_eligible    = v8_eligible;
+    p.use_v8         = v8_eligible && ggml_cuda_ait_v8_enabled();
+    p.total_warps    = total_warps;
+    p.scratch_warps  = reserve_neighbor_occ ? 2 * base_warps : base_warps;
+    return p;
+}
+
+template <int NT>
+static void ait_fast_nt(ggml_backend_cuda_context & ctx, const uint8_t * W, const float * X, float * Y, int M, int K, int k, int warps,
+        int code) {
+    const int id = ggml_cuda_get_device(), S = K / 512;
+    cudaStream_t stream = ctx.stream();
+    const int nsm = ggml_cuda_info().devices[id].nsm;
+    const ait_fast_plan plan = ait_fast_select_plan(nsm, M, K, NT, k, code, warps);
+    if constexpr (NT == 1) {
+        if (plan.row_owned_act) {
+            if (plan.row_owned_wide) {
+                k_ait4_row_owned<16><<<M / 32, 512, plan.row_owned_smem, stream>>>((const char *) W, X, Y, K);
+            } else {
+                k_ait4_row_owned<8><<<M / 32, 256, plan.row_owned_smem, stream>>>((const char *) W, X, Y, K);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+    ggml_cuda_pool_alloc<int8_t> xq(ctx.pool(id), (size_t) NT * K);
+    ggml_cuda_pool_alloc<float>  sa(ctx.pool(id), (size_t) NT * S);
+    const dim3 grid(nsm), block(32 * warps);
+    const bool full          = plan.full;
+    const char * w           = (const char *) W;
+    const int  vexp          = plan.vexp;
+    const int  l2pf          = plan.l2pf;
+    const int  occ           = plan.occ;
+    const bool neighbor4     = plan.neighbor4;
+    const bool neighbor4_occ = plan.neighbor4_occ;
+    const int  grid_factor   = plan.grid_factor;
+    const bool ordered       = plan.ordered;
+    const bool sum_cursor    = plan.sum_cursor;
+    const bool use_v         = plan.use_v;
+    const bool fuse          = plan.fuse;
+    const bool cta           = plan.cta;
+    const int  cta_mode      = plan.cta_mode;
+    const bool ait_kernel_exp = plan.ait_kernel_exp;
+    int        total_warps   = plan.total_warps;
+    const int  scratch_warps = plan.scratch_warps;
+    const size_t slots = (scratch_warps + M / 32 - 1) / (M / 32) + 2;
+    ggml_cuda_pool_alloc<float> scratch(ctx.pool(id));
+    static const bool cta_log = ait_env_int("GGML_CUDA_AIT_CTA_LOG", 0) != 0;
     const size_t cta_smem = cta ? (size_t) warps * 2 * (NT * 33 + 2) * sizeof(float) : 0;
     if (cta_log) {
         // one line per distinct shape, so a run shows whether GGML_CUDA_AIT_CTA engaged or fell back to the ordered slots
@@ -2201,4 +2297,27 @@ void ggml_cuda_mul_mat_ait(ggml_backend_cuda_context & ctx, const ggml_tensor * 
                                  &alpha, w.get(), (int) K, xe.get(), (int) K, &beta, Y + m0, (int) M));
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+int ggml_cuda_ait_mmv_dispatch_warps(int device, int M, int K, int T, int k, int code) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || T < 1 || T > 8 ||
+        M < 1024 || (M % 32) != 0 || K <= 0 || (K % 1024) != 0 ||
+        k < 2 || k > 4 || (code != 0 && !(code == 1 && k == 2))) {
+        return 0;
+    }
+    static const bool exact = ait_env_int("GGML_CUDA_AIT_EXACT", 0) != 0;
+    static const bool ref   = ait_env_int("GGML_CUDA_AIT_REF", 0) != 0;
+    if (exact || ref || ait_f16slab_mode(T) != 0 || ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_DENSE_AI)) {
+        return 0;
+    }
+    const int nsm = ggml_cuda_info().devices[device].nsm;
+    if (nsm <= 0) {
+        return 0;
+    }
+    static const int warps = std::max(1, std::min(16, ait_env_int("GGML_CUDA_AIT_WARPS", 12)));
+    const ait_fast_plan plan = ait_fast_select_plan(nsm, M, K, T, k, code, warps);
+    if (plan.row_owned_act || plan.use_v8) {
+        return 0;
+    }
+    return plan.total_warps;
 }
