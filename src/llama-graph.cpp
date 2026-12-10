@@ -4732,7 +4732,10 @@ ggml_tensor * llm_graph_context::build_moe_reduce(ggml_tensor * experts, ggml_te
     // classic view/add tree — keep that path for multi-token.
     // Use the per-layer n_expert_used (not the ubatch one) so the graph stays
     // bounded during warmup. ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+    // fork A3B083 SWP-DRAFTEXP: never sum more expert slices than the tensor holds. A caller may route fewer experts than the
+    // layer's setting (LLAMA_MTP_DRAFT_NEXP on the MTP block); before this the multi-token loop sliced past experts->ne[1].
+    // Every other caller has experts->ne[1] >= the per-layer count, so their graphs are unchanged.
+    const uint32_t n_expert_used_il = std::min<uint32_t>(hparams.n_expert_used(il), (uint32_t) experts->ne[1]);
     static const bool small_reduce = [] {
         const char * value = getenv("LLAMA_MOE_SMALL_REDUCE");
         return !value || atoi(value) != 0;
