@@ -208,6 +208,8 @@ R"ARCHJSON(
         {"env": "GGML_CUDA_P35_HC_DOWN",              "value": "3",    "why": "decode hc down: 4-warp staging + 128-thread finish, 2 rows per warp, bit-identical (=0 kill switch, =1 4 rows per warp; PROF35 G01 +3.2% with AI65PF+RBAN, G02 mode 3 +1.0% more, drafter-on flat)"},
         {"env": "GGML_CUDA_P35_AI65PF",               "value": "1",    "why": "T=1 dense dp4a matvec weight prefetch before LUT/WHT, bit-identical (=0 kill switch)"},
         {"env": "LLAMA_P35_RBAN",                     "value": "1",    "why": "direct-index think-start ban after the answer reserve, same tokens banned (=0 kill switch)"},
+        {"env": "LLAMA_SAMPLER_RESERVE_KEEP",         "value": "1",    "why": "skip the scheduler reserve when a new sampler chain has the reserved composition, same output (=0 kill switch; PROF35 G05 3090 Ti 350 W 6-seed paired 100K +0.14% / 32K +0.26%, text identical)"},
+        {"env": "LLAMA_P35_SAMPSIG",                  "value": "1",    "why": "no reserve when the server drops the GPU top-K sampler at the think close, same output (=0 kill switch; needs RESERVE_KEEP)"},
         {"env": "GGML_CUDA_Q4P_EW",                   "value": "1",    "why": "fused elementwise decode ops"},
         {"env": "GGML_CUDA_Q4F_GDN_NORM",             "value": "1",    "why": "fused NC=4 GDN gated-RMSNorm epilogue + streaming state I/O"},
         {"env": "GGML_CUDA_Q4F_MTP_HC",               "value": "1",    "why": "fused Q5_K MTP draft HC projection"},

@@ -8693,8 +8693,9 @@ bool llama_context::get_causal_attn() const {
 // chain), with the same composition as before, so every follow-up turn paid that reserve. A change now only marks
 // the set; the reserve runs when the composition differs from the one the last reserve measured. Any shape
 // difference the signature misses (a larger top-k) is caught by the allocator's own re-plan, as for any graph.
-// Opt-in (port, default off): LLAMA_SAMPLER_RESERVE_KEEP=1; unset or 0 = a reserve on every change (the base behaviour).
-// [P35-SAMPSIG] LLAMA_P35_SAMPSIG=1 (default off, needs LLAMA_SAMPLER_RESERVE_KEEP=1): when every backend sampler is removed (the
+// Off in code (port): LLAMA_SAMPLER_RESERVE_KEEP=1; unset or 0 = a reserve on every change (the base behaviour). The qwen4exp row in
+// common/arch-defaults.cpp sets it (and LLAMA_P35_SAMPSIG) to 1 when unset; =0 is the kill switch.
+// [P35-SAMPSIG] LLAMA_P35_SAMPSIG=1 (off in code, needs LLAMA_SAMPLER_RESERVE_KEEP=1): when every backend sampler is removed (the
 // server drops the GPU top-K sampler for the forced tokens of the reasoning-budget think close), skip the reserve: the graph only
 // loses its sampler nodes, so the buffers the last reserve measured (with the sampler) still fit, and the reserved signature
 // stays the armed one, so the re-arm right after needs no reserve either (P05: no reserve after the skip). Two full reserves
