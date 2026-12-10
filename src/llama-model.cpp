@@ -453,6 +453,10 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
     return llama_model_create(arch, params);
 }
 
+bool llama_model_sj_kvarn_planned(const llama_model * model) {
+    return model != nullptr && model->get_split_state_ud.sj_kvarn;
+}
+
 bool llama_tsplit_sjkv_heads_enabled() {
     static const bool on = [] { const char * e = getenv("LLAMA_TSPLIT_SJKV_HEADS"); return e && atoi(e) != 0; }();
     return on;

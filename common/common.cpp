@@ -1797,6 +1797,11 @@ static const common_fit_extra_model * common_fit_build_draft_extra(
         s.params_dft.tensor_buft_overrides.push_back({nullptr, nullptr});
     }
     s.mparams_dft = common_model_params_to_llama(s.params_dft);
+    // fork (SJMTP layout): size the Gemma 4 assistant as it will load (common_speculative_init_result)
+    if ((params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0) && has_draft &&
+            common_arch_of_model(s.params_dft.model.path) == "gemma4-assistant") {
+        s.mparams_dft.sj_kvarn = true;
+    }
     common_speculative_mtp_pin_fit(s.params_dft, s.mparams_dft, s.pin_devs_dft, s.pin_split_dft);
     s.cparams_dft = common_context_params_to_llama(s.params_dft);
     if (spec_mtp) {
