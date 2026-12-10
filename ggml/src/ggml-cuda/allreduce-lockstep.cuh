@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "allreduce-l2pf.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -89,3 +90,22 @@ void ggml_cuda_ar_lockstep_launch(
     uint64_t         timeout_ns,   // 0 = unbounded wait (default)
     uint32_t       * err_mine,     // this rank's error word, nullptr when timeout_ns == 0
     cudaStream_t     stream);
+
+// Variant with optional extra L2-prefetch CTAs (blockIdx.x >= n_ar_blocks).
+// When pf_desc == nullptr or n_pf_blocks <= 0, launches the unmodified base kernel.
+void ggml_cuda_ar_lockstep_launch_l2pf(
+    ggml_type                      input_type,
+    bool                           use_bf16,
+    const void                   * sendbuf,
+    void                         * recvbuf,
+    void                         * host_mine,
+    const void                   * host_other,
+    int                            count,
+    uint32_t                     * dev_counter_mine,
+    uint32_t                     * arrival_mine,
+    const uint32_t               * arrival_other,
+    uint64_t                       timeout_ns,
+    uint32_t                     * err_mine,
+    const ggml_cuda_ar_l2pf_desc * pf_desc,
+    int                            n_pf_blocks,
+    cudaStream_t                   stream);

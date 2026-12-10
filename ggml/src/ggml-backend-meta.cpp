@@ -2540,6 +2540,7 @@ struct ggml_backend_meta_context {
         // (1 for R10 ADD(residual, partial); 3 for AR_FUSE_NORM ADD -> RMS_NORM -> MUL(gamma)).
         ggml_cgraph * cgraph_tail = nullptr;
         int           fuse_skip   = 0;
+        ggml_tensor * ar_next_mm  = nullptr; // opt-in (GGML_CUDA_AR_L2PF=1): first dense MUL_MAT in next subgraph for L2 pre-warm
 
         std::vector<ggml_cgraph *> cgraphs_aux;
     };
@@ -2592,6 +2593,9 @@ struct ggml_backend_meta_context {
     ggml_backend_comm_allreduce_add_rms_norm_tensor_t comm_allreduce_add_rms_norm = nullptr;
     // Fused all-reduce for sandwich norms (Gemma), looked up only with GGML_CUDA_AR_FUSE_SANDWICH=1 (default off)
     ggml_backend_comm_allreduce_sandwich_norm_tensor_t comm_allreduce_sandwich_norm = nullptr;
+    typedef bool (*ggml_backend_meta_comm_allreduce_l2pf_fn_t)(
+        void * comm_ctx, struct ggml_tensor ** tensors, struct ggml_tensor ** next_mm);
+    ggml_backend_meta_comm_allreduce_l2pf_fn_t comm_allreduce_l2pf = nullptr;
     bool ar_fuse_add_requested = false;
     bool ar_fuse_add_disabled  = false;
 
@@ -2670,6 +2674,18 @@ struct ggml_backend_meta_context {
                         ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_sandwich_norm_tensor");
                 GGML_LOG_INFO("%s: fused AR sandwich-norm hook %s\n", __func__,
                     comm_allreduce_sandwich_norm ? "armed" : "not offered by the backend");
+            }
+            const char * l2pf_env = getenv("GGML_CUDA_AR_L2PF");
+            if (n_devs == 2 && l2pf_env != nullptr && l2pf_env[0] != '\0') {
+                char * end = nullptr;
+                const unsigned long long v = strtoull(l2pf_env, &end, 10);
+                if (end != l2pf_env && v != 0) {
+                    comm_allreduce_l2pf = (ggml_backend_meta_comm_allreduce_l2pf_fn_t)
+                        ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                            ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor_l2pf");
+                    GGML_LOG_INFO("%s: AR_L2PF weight pre-warm hook %s\n", __func__,
+                        comm_allreduce_l2pf ? "armed" : "not offered by the backend");
+                }
             }
         }
     }
@@ -3634,6 +3650,63 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     __func__, n_subgraphs - 1);
             }
         }
+
+        // Opt-in AR_L2PF (GGML_CUDA_AR_L2PF=1): locate the first dense MUL_MAT following each AllReduce
+        // (+ lightweight residual ADD / RMSNorm / MUL / view glue) so extra AR CTAs pre-warm its weights.
+        if (backend_ctx->comm_allreduce_l2pf) {
+            int n_l2pf_bound = 0;
+            for (size_t i_graph = 0; i_graph < n_subgraphs; i_graph++) {
+                const bool eligible_boundary =
+                    i_graph + 1 < n_subgraphs &&
+                    backend_ctx->subgraphs[i_graph].post_allreduce &&
+                    !backend_ctx->subgraphs[i_graph + 1].pre_gather.active;
+                bool any_found = false;
+                for (size_t j = 0; j < n_backends; j++) {
+                    auto & bcj = backend_ctx->backend_configs[j];
+                    bcj.cgraphs[i_graph].ar_next_mm = nullptr;
+                    if (!eligible_boundary) {
+                        continue;
+                    }
+                    ggml_cgraph * cg_next = bcj.cgraphs[i_graph + 1].cgraph_main;
+                    const int scan_lim = std::min<int>(cg_next->n_nodes, 8);
+                    for (int k = 0; k < scan_lim; k++) {
+                        ggml_tensor * node = cg_next->nodes[k];
+                        if (node->op == GGML_OP_MUL_MAT) {
+                            if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                                node->src[0] != nullptr && node->src[1] != nullptr &&
+                                ggml_nbytes(node->src[0]) >= 65536) {
+                                bcj.cgraphs[i_graph].ar_next_mm = node;
+                                any_found = true;
+                            }
+                            break;
+                        }
+                        if (node->op != GGML_OP_ADD &&
+                            node->op != GGML_OP_RMS_NORM &&
+                            node->op != GGML_OP_NORM &&
+                            node->op != GGML_OP_MUL &&
+                            node->op != GGML_OP_VIEW &&
+                            node->op != GGML_OP_RESHAPE &&
+                            node->op != GGML_OP_PERMUTE &&
+                            node->op != GGML_OP_TRANSPOSE &&
+                            node->op != GGML_OP_CONT &&
+                            node->op != GGML_OP_CPY &&
+                            node->op != GGML_OP_DUP &&
+                            node->op != GGML_OP_SCALE &&
+                            node->op != GGML_OP_NONE) {
+                            break;
+                        }
+                    }
+                }
+                if (any_found) {
+                    n_l2pf_bound++;
+                }
+            }
+            static std::atomic<bool> logged_l2pf_scan{false};
+            if (n_subgraphs > 1 && !logged_l2pf_scan.exchange(true, std::memory_order_relaxed)) {
+                GGML_LOG_WARN("%s: AR_L2PF matched %d of %zu AllReduce boundaries to next MUL_MAT\n",
+                    __func__, n_l2pf_bound, n_subgraphs - 1);
+            }
+        }
     }
 
     size_t iga = 0; // i graph aux
@@ -3962,7 +4035,16 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     ggml_cgraph * cgraph_ij = bcj.cgraphs[i].cgraph_main;
                     nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes-1]);
                 }
-                backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
+                if (backend_ctx->comm_allreduce_l2pf && n_backends == 2) {
+                    ggml_tensor * next_mm[2] = {
+                        backend_ctx->backend_configs[0].cgraphs[i].ar_next_mm,
+                        backend_ctx->backend_configs[1].cgraphs[i].ar_next_mm,
+                    };
+                    backend_allreduce_success = backend_ctx->comm_allreduce_l2pf(backend_ctx->comm_ctx, nodes.data(), next_mm);
+                }
+                if (!backend_allreduce_success) {
+                    backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
+                }
             }
 
             if (!backend_allreduce_success) {

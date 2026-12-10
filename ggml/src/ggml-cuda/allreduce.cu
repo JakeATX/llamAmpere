@@ -1,4 +1,5 @@
 #include "allreduce.cuh"
+#include "allreduce-l2pf.cuh"
 #include "allreduce-lockstep.cuh"
 #include "allreduce-fuse-norm.cuh"
 #include "allreduce-tag3.cuh"
@@ -174,7 +175,7 @@ static_assert(GGML_CUDA_AR_FUSE_KERNEL_BLOCKS  == GGML_CUDA_AR_KERNEL_BLOCKS,  "
 // blocks.  Tail elements (the leftover < ELEMS_PER_VEC at the end) are
 // handled only by block 0 to avoid cross-block writes to the same slots.
 // ---------------------------------------------------------------------------
-template <typename T_dst, typename T_wire>
+template <typename T_dst, typename T_wire, bool L2PF = false>
 static __global__ void ggml_cuda_ar_kernel(
         const T_dst  *              sendbuf,
         T_dst        *              recvbuf,
@@ -185,7 +186,17 @@ static __global__ void ggml_cuda_ar_kernel(
         int *                       arrival_other,
         int                         token,
         uint64_t                    timeout_ns,
-        uint32_t *                  err_mine) {
+        uint32_t *                  err_mine,
+        int                         n_ar_blocks,
+        ggml_cuda_ar_l2pf_desc      pf_desc) {
+
+    const int bid = blockIdx.x;
+    if constexpr (L2PF) {
+        if (bid >= n_ar_blocks) {
+            ggml_cuda_ar_l2pf_run(pf_desc, bid - n_ar_blocks, gridDim.x - n_ar_blocks);
+            return;
+        }
+    }
 
     // Vector unit for the wire type, sized to the arch's widest single-instruction
     // copy (16 B on Volta+).  Each phase-1 iter writes one vector to host memory;
@@ -195,9 +206,8 @@ static __global__ void ggml_cuda_ar_kernel(
 
     const int tid       = threadIdx.x;
     const int nt        = blockDim.x;
-    const int bid       = blockIdx.x;
     const int gtid      = bid * nt + tid;
-    const int gnt       = gridDim.x * nt;
+    const int gnt       = (L2PF ? n_ar_blocks : (int) gridDim.x) * nt;
     const int count_vec = count / ELEMS_PER_VEC;
     const int tail      = count_vec * ELEMS_PER_VEC;
 
@@ -536,6 +546,9 @@ struct ggml_cuda_ar_pipeline {
     uint64_t timeout_ns;   // GGML_CUDA_AR_TIMEOUT_MS * 1e6; 0 = unbounded peer wait (default)
     bool     tagged;       // GGML_CUDA_AR_TAGGED=1: BF16-wire chunked ARs use tagged words (no arrival int / fence)
     bool     tagged_logged; // first tagged launch logged (engagement proof for tests)
+    bool     l2pf;         // GGML_CUDA_AR_L2PF=1: extra AR CTAs pre-warm next MUL_MAT weights into L2
+    bool     l2pf_logged;  // first active L2PF launch logged (engagement proof for tests)
+    size_t   l2pf_budget_bytes[GGML_CUDA_MAX_DEVICES];
     bool     fuse_norm;    // GGML_CUDA_AR_FUSE_NORM=1: fused BF16 AR+ADD+RMSNorm*gamma
     bool     fuse_norm_logged;
     bool     tag3;         // GGML_CUDA_AR_TAG3=1: compact 1.33x 3xBF16+16b-tag one-way push (sm_80+ CUDA)
@@ -918,6 +931,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     p->fuse_norm        = (ggml_cuda_ar_env_u64("GGML_CUDA_AR_FUSE_NORM", 0) != 0 ||
                            ggml_cuda_ar_env_u64("GGML_CUDA_AR_FUSE_SANDWICH", 0) != 0) && !p->tagged;
     p->tag3             = ggml_cuda_ar_env_u64("GGML_CUDA_AR_TAG3", 0) != 0 && !p->tagged;
+    p->l2pf             = ggml_cuda_ar_env_u64("GGML_CUDA_AR_L2PF", 0) != 0;
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     if (p->tagged) {
         GGML_LOG_WARN("%s: GGML_CUDA_AR_TAGGED is CUDA only; ignored on HIP/MUSA\n", __func__);
@@ -930,6 +944,10 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     if (p->tag3) {
         GGML_LOG_WARN("%s: GGML_CUDA_AR_TAG3 is CUDA only; ignored on HIP/MUSA\n", __func__);
         p->tag3 = false;
+    }
+    if (p->l2pf) {
+        GGML_LOG_WARN("%s: GGML_CUDA_AR_L2PF is CUDA only; ignored on HIP/MUSA\n", __func__);
+        p->l2pf = false;
     }
     if (p->timeout_ns) {
         GGML_LOG_WARN("%s: GGML_CUDA_AR_TIMEOUT_MS is CUDA only; ignored on HIP/MUSA\n", __func__);
@@ -957,6 +975,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
 #endif
     for (size_t i = 0; i < n_devices; ++i) {
         p->devices[i] = devices[i];
+        p->l2pf_budget_bytes[i] = p->l2pf ? ggml_cuda_ar_l2pf_budget_bytes(devices[i]) : 0;
     }
 
     // Per-device streams and event pools.
@@ -1162,6 +1181,10 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     if (p->tagged) {
         GGML_LOG_WARN("%s: AR_TAGGED engaged: BF16-wire chunked ARs use tagged 64-bit words%s\n",
                       __func__, (p->lockstep || p->mapped.enabled || p->p2p.enabled) ? " (inactive: superseded by lockstep/mapped/p2p)" : "");
+    }
+    if (p->l2pf) {
+        GGML_LOG_WARN("%s: AR_L2PF enabled: extra AR CTAs pre-warm next MUL_MAT weights (budget dev0=%zu KiB, dev1=%zu KiB; GGML_CUDA_AR_L2PF=0 disables)\n",
+                      __func__, p->l2pf_budget_bytes[0] >> 10, p->l2pf_budget_bytes[1] >> 10);
     }
 
     if (p->lockstep) {
@@ -1844,6 +1867,14 @@ bool ggml_cuda_ar_allreduce(
         ggml_cuda_ar_pipeline * p,
         ggml_backend_t        * backends,
         ggml_tensor           ** tensors) {
+    return ggml_cuda_ar_allreduce_l2pf(p, backends, tensors, nullptr);
+}
+
+bool ggml_cuda_ar_allreduce_l2pf(
+        ggml_cuda_ar_pipeline * p,
+        ggml_backend_t        * backends,
+        ggml_tensor           ** tensors,
+        ggml_tensor           ** next_mm) {
     GGML_ASSERT(p != nullptr);
 
     const int n = p->n_devices;
@@ -2046,6 +2077,16 @@ bool ggml_cuda_ar_allreduce(
                                                           : (use_tagged ? (p->buf_bytes / 4) & ~(size_t) 3 : p->buf_bytes / type_size));
         const size_t input_type_size = ggml_type_size(input_type);
 
+        // Plan optional layout-matched L2 weight prefetch once per AR call (default off).
+        ggml_cuda_ar_l2pf_desc pf_desc[GGML_CUDA_MAX_DEVICES];
+        bool                   pf_ready[GGML_CUDA_MAX_DEVICES] = {};
+        if (p->l2pf && next_mm != nullptr && !use_q8 && !use_tagged) {
+            for (int i = 0; i < n; ++i) {
+                pf_ready[i] = ggml_cuda_ar_l2pf_plan(
+                    p->devices[i], backends[i], next_mm[i], p->l2pf_budget_bytes[i], &pf_desc[i]);
+            }
+        }
+
         // Chunked kernel path runs entirely on the caller's compute stream:
         // since AR is a barrier here, same-stream ordering subsumes any
         // cross-stream event handshake that the copy-engine path needs, and
@@ -2056,6 +2097,7 @@ bool ggml_cuda_ar_allreduce(
             const size_t remaining_elems = (size_t) (ne - chunk_start);
             const size_t chunk_elems = remaining_elems < max_chunk_elems ? remaining_elems : max_chunk_elems;
             const size_t chunk_dst_bytes  = chunk_elems * input_type_size;
+            const bool   is_last_chunk    = remaining_elems <= max_chunk_elems;
 
             if (use_tag3) {
                 // Compact 1.33x 3xBF16+16b-tag one-way push (host mapped RAM or direct P2P VRAM).
@@ -2110,6 +2152,11 @@ bool ggml_cuda_ar_allreduce(
                     p->lockstep_last_slot = slot;
                 }
 
+                int ls_ar_blocks = 1, ls_threads = 256;
+                if (!use_q8) {
+                    ggml_cuda_ar_lockstep_grid(chunk_elems, type_size, &ls_ar_blocks, &ls_threads);
+                }
+
                 for (int i = 0; i < n; ++i) {
                     const int peer = 1 - i;
                     ggml_cuda_set_device(p->devices[i]);
@@ -2145,7 +2192,17 @@ bool ggml_cuda_ar_allreduce(
                             ggml_cuda_ar_err_ptr(p, i),
                             stream);
                     } else {
-                        ggml_cuda_ar_lockstep_launch(
+                        const int n_pf_blocks = (is_last_chunk && pf_ready[i])
+                            ? ggml_cuda_ar_l2pf_extra_blocks(p->devices[i], ls_ar_blocks)
+                            : 0;
+                        if (n_pf_blocks > 0 && !p->l2pf_logged) {
+                            p->l2pf_logged = true;
+                            GGML_LOG_WARN("%s: AR_L2PF engaged (path=p2p, mode=%s, w_bytes=%zu KiB, budget=%zu KiB, ar_blocks=%d, pf_blocks=%d)\n",
+                                          __func__, ggml_cuda_ar_l2pf_mode_name(pf_desc[i].mode),
+                                          pf_desc[i].total_bytes >> 10, pf_desc[i].budget_bytes >> 10,
+                                          ls_ar_blocks, n_pf_blocks);
+                        }
+                        ggml_cuda_ar_lockstep_launch_l2pf(
                             input_type,
                             use_bf16,
                             data,
@@ -2158,6 +2215,8 @@ bool ggml_cuda_ar_allreduce(
                             arrival_in,
                             p->timeout_ns,
                             ggml_cuda_ar_err_ptr(p, i),
+                            n_pf_blocks > 0 ? &pf_desc[i] : nullptr,
+                            n_pf_blocks,
                             stream);
                     }
                 }
@@ -2193,6 +2252,11 @@ bool ggml_cuda_ar_allreduce(
                 // monotonic counters, zero host cudaEventSynchronize/Record.
                 const int slot = ggml_cuda_ar_lockstep_next_slot(p);
 
+                int ls_ar_blocks = 1, ls_threads = 256;
+                if (!use_q8) {
+                    ggml_cuda_ar_lockstep_grid(chunk_elems, type_size, &ls_ar_blocks, &ls_threads);
+                }
+
                 for (int i = 0; i < n; ++i) {
                     const int peer = 1 - i;  // valid for n == 2 only
                     ggml_cuda_set_device(p->devices[i]);
@@ -2222,7 +2286,17 @@ bool ggml_cuda_ar_allreduce(
                             ggml_cuda_ar_err_ptr(p, i),
                             stream);
                     } else {
-                        ggml_cuda_ar_lockstep_launch(
+                        const int n_pf_blocks = (is_last_chunk && pf_ready[i])
+                            ? ggml_cuda_ar_l2pf_extra_blocks(p->devices[i], ls_ar_blocks)
+                            : 0;
+                        if (n_pf_blocks > 0 && !p->l2pf_logged) {
+                            p->l2pf_logged = true;
+                            GGML_LOG_WARN("%s: AR_L2PF engaged (path=lockstep, mode=%s, w_bytes=%zu KiB, budget=%zu KiB, ar_blocks=%d, pf_blocks=%d)\n",
+                                          __func__, ggml_cuda_ar_l2pf_mode_name(pf_desc[i].mode),
+                                          pf_desc[i].total_bytes >> 10, pf_desc[i].budget_bytes >> 10,
+                                          ls_ar_blocks, n_pf_blocks);
+                        }
+                        ggml_cuda_ar_lockstep_launch_l2pf(
                             input_type,
                             use_bf16,
                             data,
@@ -2235,6 +2309,8 @@ bool ggml_cuda_ar_allreduce(
                             reinterpret_cast<const uint32_t *>(ggml_cuda_ar_arrival_ptr(p, slot, peer)),
                             p->timeout_ns,
                             ggml_cuda_ar_err_ptr(p, i),
+                            n_pf_blocks > 0 ? &pf_desc[i] : nullptr,
+                            n_pf_blocks,
                             stream);
                     }
                 }
@@ -2267,8 +2343,21 @@ bool ggml_cuda_ar_allreduce(
                         CUDA_CHECK(cudaMemsetAsync(data, 0, chunk_dst_bytes, stream));
                     }
 
-#define LAUNCH_AR_KERNEL(T_dst, T_wire) \
-                    ggml_cuda_ar_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
+                    const int n_pf_blocks = (is_last_chunk && !use_q8 && !use_tagged && pf_ready[i])
+                        ? ggml_cuda_ar_l2pf_extra_blocks(p->devices[i], GGML_CUDA_AR_KERNEL_BLOCKS)
+                        : 0;
+                    const ggml_cuda_ar_l2pf_desc l2pf_arg = n_pf_blocks > 0 ? pf_desc[i] : ggml_cuda_ar_l2pf_desc{};
+                    const int grid_blocks = GGML_CUDA_AR_KERNEL_BLOCKS + n_pf_blocks;
+                    if (n_pf_blocks > 0 && !p->l2pf_logged) {
+                        p->l2pf_logged = true;
+                        GGML_LOG_WARN("%s: AR_L2PF engaged (path=stock, mode=%s, w_bytes=%zu KiB, budget=%zu KiB, ar_blocks=%d, pf_blocks=%d)\n",
+                                      __func__, ggml_cuda_ar_l2pf_mode_name(pf_desc[i].mode),
+                                      pf_desc[i].total_bytes >> 10, pf_desc[i].budget_bytes >> 10,
+                                      GGML_CUDA_AR_KERNEL_BLOCKS, n_pf_blocks);
+                    }
+
+#define LAUNCH_AR_KERNEL_IMPL(T_dst, T_wire, L2PF_FLAG) \
+                    ggml_cuda_ar_kernel<T_dst, T_wire, L2PF_FLAG><<<dim3(grid_blocks), dim3(256), 0, stream>>>( \
                         reinterpret_cast<const T_dst *>(data), \
                         reinterpret_cast<T_dst *>(data), \
                         reinterpret_cast<T_wire *>(p->host_buf[i].dev + (size_t) slot * p->buf_bytes), \
@@ -2278,7 +2367,18 @@ bool ggml_cuda_ar_allreduce(
                         ggml_cuda_ar_arrival_ptr(p, slot, peer), \
                         token, \
                         p->timeout_ns, \
-                        ggml_cuda_ar_err_ptr(p, i))
+                        ggml_cuda_ar_err_ptr(p, i), \
+                        GGML_CUDA_AR_KERNEL_BLOCKS, \
+                        l2pf_arg)
+
+#define LAUNCH_AR_KERNEL(T_dst, T_wire) \
+                    do { \
+                        if (n_pf_blocks > 0) { \
+                            LAUNCH_AR_KERNEL_IMPL(T_dst, T_wire, true); \
+                        } else { \
+                            LAUNCH_AR_KERNEL_IMPL(T_dst, T_wire, false); \
+                        } \
+                    } while (0)
 
                     if (use_q8) {
                         ggml_cuda_ar_q8_launch(
@@ -2323,6 +2423,7 @@ bool ggml_cuda_ar_allreduce(
                     }
 
 #undef LAUNCH_AR_KERNEL
+#undef LAUNCH_AR_KERNEL_IMPL
                     CUDA_CHECK(cudaGetLastError());
 
                     // Record completion on every chunk so multi-chunk pool
@@ -2359,6 +2460,10 @@ size_t ggml_cuda_ar_pipeline_p2p_vram_bytes(const ggml_cuda_ar_pipeline * p) {
     }
     const size_t dev_tmp_bytes = p->dev_tmp[0] ? ggml_cuda_ar_effective_copy_bytes(p) : 0;
     return ggml_cuda_ar_p2p_vram_bytes(&p->p2p) + dev_tmp_bytes;
+}
+
+bool ggml_cuda_ar_pipeline_is_l2pf(const ggml_cuda_ar_pipeline * p) {
+    return p != nullptr && p->l2pf;
 }
 
 bool ggml_cuda_ar_pipeline_is_fuse_norm(const ggml_cuda_ar_pipeline * p) {
@@ -3054,6 +3159,9 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline *) {
 bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tensor **) {
     return false;
 }
+bool ggml_cuda_ar_allreduce_l2pf(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tensor **, ggml_tensor **) {
+    return false;
+}
 bool ggml_cuda_ar_pipeline_is_lockstep(const ggml_cuda_ar_pipeline *) {
     return false;
 }
@@ -3068,6 +3176,9 @@ bool ggml_cuda_ar_pipeline_is_mapped(const ggml_cuda_ar_pipeline *) {
 }
 size_t ggml_cuda_ar_pipeline_p2p_vram_bytes(const ggml_cuda_ar_pipeline *) {
     return 0;
+}
+bool ggml_cuda_ar_pipeline_is_l2pf(const ggml_cuda_ar_pipeline *) {
+    return false;
 }
 bool ggml_cuda_ar_pipeline_is_fuse_norm(const ggml_cuda_ar_pipeline *) {
     return false;

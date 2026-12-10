@@ -2698,7 +2698,9 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
 // Run the internal AR pipeline.  Returns false on unsupported / failed input
 // -- the caller decides whether to abort (env-forced) or fall back silently.
 static bool ggml_backend_cuda_comm_allreduce_internal(
-        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
+        ggml_backend_cuda_comm_context * comm_ctx,
+        struct ggml_tensor ** tensors,
+        struct ggml_tensor ** next_mm = nullptr) {
     GGML_ASSERT(comm_ctx->ar_pipeline != nullptr);
 
     const size_t n_backends = comm_ctx->backends.size();
@@ -2740,7 +2742,7 @@ static bool ggml_backend_cuda_comm_allreduce_internal(
         }
     }
 
-    return ggml_cuda_ar_allreduce(comm_ctx->ar_pipeline, comm_ctx->backends.data(), tensors);
+    return ggml_cuda_ar_allreduce_l2pf(comm_ctx->ar_pipeline, comm_ctx->backends.data(), tensors, next_mm);
 }
 
 // ---------------------------------------------------------------------------
@@ -3064,6 +3066,25 @@ static bool ggml_backend_cuda_comm_allreduce_sandwich_norm_tensor(
     return ggml_cuda_ar_allreduce_sandwich_norm(
         comm_ctx->ar_pipeline, comm_ctx->backends.data(), partials, gammas_post, residuals, out_scales,
         res_dsts, rms_posts, rms_pres, gammas_pre, norm_dsts);
+}
+
+// Opt-in 2-GPU internal AllReduce with layout-matched extra-CTA L2 weight pre-warm (GGML_CUDA_AR_L2PF=1).
+// Declines (returns false) unless the internal 2-GPU AR pipeline is active with L2PF enabled.
+static bool ggml_backend_cuda_comm_allreduce_l2pf_tensor(
+        void * comm_ctx_v,
+        struct ggml_tensor ** tensors,
+        struct ggml_tensor ** next_mm) {
+    if (comm_ctx_v == nullptr) {
+        return false;
+    }
+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    if (comm_ctx->try_allreduce != ggml_backend_cuda_comm_try_allreduce_internal ||
+        comm_ctx->ar_pipeline == nullptr ||
+        comm_ctx->backends.size() != 2 ||
+        !ggml_cuda_ar_pipeline_is_l2pf(comm_ctx->ar_pipeline)) {
+        return false;
+    }
+    return ggml_backend_cuda_comm_allreduce_internal(comm_ctx, tensors, next_mm);
 }
 
 // host buffer type
@@ -27366,6 +27387,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_sandwich_norm_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_sandwich_norm_tensor;
+    }
+    if (strcmp(name, "ggml_backend_comm_allreduce_tensor_l2pf") == 0) {
+        return (void *)ggml_backend_cuda_comm_allreduce_l2pf_tensor;
     }
     if (strcmp(name, "ggml_backend_cuda_qsa_resident_device_bytes") == 0) {
         return (void *) ggml_backend_cuda_qsa_resident_device_bytes;

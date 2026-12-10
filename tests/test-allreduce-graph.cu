@@ -12,6 +12,7 @@
 
 #include "allreduce.cuh"
 #include "allreduce-tag3.cuh"
+#include "allreduce-l2pf.cuh"
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -1913,15 +1914,22 @@ static uint64_t test_p2p(
                               count_bitdiffs(out_ce[0], out_ce[1], "p2p_ce_sym", true) +
                               count_bitdiffs(out_ce[0], ref_ce[0], "p2p_ce_vs_ref", true);
 
-                // 100+ back-to-back un-synced P2P CUDA graph replays (zero race / zero deadlock).
+                // 104 back-to-back un-synced P2P CUDA graph replays (zero race / zero deadlock).
+                // On BF16 wire, replays r = 1..batch_r-1 round the previous FP32 sum back through
+                // BF16 (round-to-nearest-even) before doubling, so model each replay on the host.
                 if (!use_q8) {
                     const int p2p_reps = 104;
-                    const int batch_r = 52;
-                    for (int rep_b = 0; rep_b < p2p_reps / batch_r; ++rep_b) {
-                        std::vector<float> exp_r(ref_g[0].size());
-                        for (size_t idx = 0; idx < ref_g[0].size(); ++idx) {
-                            exp_r[idx] = std::ldexp(ref_g[0][idx], batch_r - 1);
+                    const int batch_r  = 52;
+                    std::vector<float> exp_r(ref_g[0].size());
+                    for (size_t idx = 0; idx < ref_g[0].size(); ++idx) {
+                        float v = ref_g[0][idx];
+                        for (int r = 1; r < batch_r; ++r) {
+                            const float b = ggml_bf16_to_fp32(ggml_fp32_to_bf16(v));
+                            v = b + b;
                         }
+                        exp_r[idx] = v;
+                    }
+                    for (int rep_b = 0; rep_b < p2p_reps / batch_r; ++rep_b) {
                         watchdog.begin(graph_names[gp], "20K_rep104", n_ar);
                         cb_g.reset_work(streams);
                         sync_both(streams);
@@ -1932,6 +1940,7 @@ static uint64_t test_p2p(
                         ggml_cuda_ar_lockstep_note_graph_replay(graph_pipes[gp], n_ar);
                         watchdog.end();
                         cb_g.download_work(out_g, streams);
+                        dg += count_bitdiffs(out_g[0], out_g[1], "p2p_rep104_sym", rep_b == 0);
                         dg += count_bitdiffs(out_g[0], exp_r, "p2p_rep104_dev0", rep_b == 0);
                         dg += count_bitdiffs(out_g[1], exp_r, "p2p_rep104_dev1", rep_b == 0);
                     }
@@ -3974,6 +3983,383 @@ static uint64_t test_mapped_ingraph(
     return total_diffs;
 }
 
+// ---------------------------------------------------------------------------
+// Idea 5a: Layout-matched L2 weight pre-warm during AllReduce (--l2pf)
+// ---------------------------------------------------------------------------
+static __global__ void k_l2_flush(uint4 * buf, size_t n_vec, uint32_t seed) {
+    const size_t gtid = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t gnt  = (size_t) gridDim.x * blockDim.x;
+    const uint4 v = make_uint4(seed, seed ^ 1u, seed ^ 2u, seed ^ 3u);
+    for (size_t i = gtid; i < n_vec; i += gnt) {
+        buf[i] = v;
+    }
+}
+
+struct L2PfWeightFixture {
+    ggml_context *        ctx[2]    = {};
+    ggml_context *        cg_ctx[2] = {};
+    ggml_cgraph  *        cg[2]     = {};
+    ggml_backend_buffer_t buf[2]    = {};
+    ggml_tensor *         w[2]      = {};
+    ggml_tensor *         x[2]      = {};
+    ggml_tensor *         mm[2]     = {};
+
+    L2PfWeightFixture(ggml_backend_t be[2], ggml_type wtype, int64_t K, int64_t M, int64_t T) {
+        const size_t mem    = 16 * ggml_tensor_overhead();
+        const size_t cg_mem = ggml_graph_overhead_custom(8, false) + 8 * ggml_tensor_overhead();
+        std::vector<float> h_x((size_t) K * (size_t) T, 0.05f);
+        for (int d = 0; d < 2; ++d) {
+            ggml_init_params ip = { mem, nullptr, true };
+            ctx[d] = ggml_init(ip);
+            w[d]   = ggml_new_tensor_2d(ctx[d], wtype, K, M);
+            x[d]   = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, K, T);
+            mm[d]  = ggml_mul_mat(ctx[d], w[d], x[d]);
+            mm[d]->flags |= GGML_TENSOR_FLAG_COMPUTE;
+            buf[d] = ggml_backend_alloc_ctx_tensors(ctx[d], be[d]);
+            if (!buf[d]) {
+                std::fprintf(stderr, "FAIL: L2PfWeightFixture alloc failed on dev %d\n", d);
+                std::_Exit(1);
+            }
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaMemset(w[d]->data, 0x3c, ggml_nbytes(w[d])));
+            ggml_backend_tensor_set(x[d], h_x.data(), 0, h_x.size() * sizeof(float));
+
+            ggml_init_params gip = { cg_mem, nullptr, true };
+            cg_ctx[d] = ggml_init(gip);
+            cg[d]     = ggml_new_graph_custom(cg_ctx[d], 8, false);
+            ggml_build_forward_expand(cg[d], mm[d]);
+        }
+    }
+
+    ~L2PfWeightFixture() {
+        for (int d = 0; d < 2; ++d) {
+            if (cg_ctx[d]) { ggml_free(cg_ctx[d]); }
+            if (buf[d])    { ggml_backend_buffer_free(buf[d]); }
+            if (ctx[d])    { ggml_free(ctx[d]); }
+        }
+    }
+};
+
+static double stats_median(std::vector<double> v) {
+    if (v.empty()) { return 0.0; }
+    std::sort(v.begin(), v.end());
+    const size_t n = v.size();
+    return (n & 1) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+
+static uint64_t test_l2pf(
+        ggml_backend_t be[2],
+        cudaStream_t   streams[2],
+        HangWatchdog & watchdog,
+        int            timing_iters,
+        const uint64_t cycles_per_us[2],
+        uint64_t     * d_skew_sink[2]) {
+    const int devs[2] = { 0, 1 };
+    uint64_t total_diffs = 0;
+
+    set_env_var("GGML_CUDA_AR_P2P", "0");
+    set_env_var("GGML_CUDA_AR_Q8", "0");
+    set_env_var("GGML_CUDA_AR_TAGGED", "0");
+    set_env_var("GGML_CUDA_TS_AR_POOL", "0");
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "8388608");
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "1");
+
+    // Verify default-OFF invariant: unset GGML_CUDA_AR_L2PF must have l2pf == false.
+    set_env_var("GGML_CUDA_AR_L2PF", nullptr);
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+    ggml_cuda_ar_pipeline * p_def = ggml_cuda_ar_pipeline_init(devs, 2);
+    if (!p_def || ggml_cuda_ar_pipeline_is_l2pf(p_def)) {
+        std::fprintf(stderr, "FAIL: AR_L2PF must be OFF by default\n");
+        ggml_cuda_ar_pipeline_free(p_def);
+        return 1;
+    }
+    ggml_cuda_ar_pipeline_free(p_def);
+
+    L2PfWeightFixture fix_ait3(be, GGML_TYPE_AIT3,   5120, 8192, 8); // ~15.9 MB -> AIT_WARP_STRIDED
+    L2PfWeightFixture fix_ai5u(be, GGML_TYPE_AIT5_U, 5120, 5120, 8); // ~17.2 MB -> CONTIG
+    L2PfWeightFixture fix_sml (be, GGML_TYPE_AIT3,   1024, 1024, 1); // ~0.4 MB  -> CONTIG full-fit
+
+    // Direct planner unit assertions: prove layout selection, warp parity, exact byte size, and extra blocks.
+    const size_t budget0 = ggml_cuda_ar_l2pf_budget_bytes(0);
+    const int    extra0  = ggml_cuda_ar_l2pf_extra_blocks(0, 8);
+    {
+        uint64_t plan_fails = 0;
+        if (budget0 < 128u || extra0 <= 0) {
+            std::fprintf(stderr, "FAIL: l2pf budget0=%zu extra0=%d\n", budget0, extra0);
+            plan_fails++;
+        }
+        ggml_cuda_ar_l2pf_desc d_ait3{}, d_ai5u{}, d_sml{}, d_null{};
+        const bool ok_ait3 = ggml_cuda_ar_l2pf_plan(0, be[0], fix_ait3.mm[0], budget0, &d_ait3);
+        const bool ok_ai5u = ggml_cuda_ar_l2pf_plan(0, be[0], fix_ai5u.mm[0], budget0, &d_ai5u);
+        const bool ok_sml  = ggml_cuda_ar_l2pf_plan(0, be[0], fix_sml.mm[0],  budget0, &d_sml);
+        const bool ok_null = ggml_cuda_ar_l2pf_plan(0, be[0], nullptr,        budget0, &d_null);
+        const int  exp_w   = ggml_cuda_ait_mmv_dispatch_warps(0, 8192, 5120, 8, 3, 0);
+        if (!ok_ait3 || d_ait3.mode != GGML_CUDA_AR_L2PF_AIT_WARP_STRIDED ||
+            d_ait3.total_warps != exp_w || exp_w <= 0 || d_ait3.warp_lines < 1 ||
+            (size_t) d_ait3.items * (size_t) d_ait3.chunk_stride != ggml_nbytes(fix_ait3.w[0])) {
+            std::fprintf(stderr, "FAIL: l2pf plan ait3 mismatch (ok=%d mode=%u warps=%d/%d lines=%d)\n",
+                         (int) ok_ait3, (unsigned) d_ait3.mode, d_ait3.total_warps, exp_w, d_ait3.warp_lines);
+            plan_fails++;
+        }
+        if (!ok_ai5u || d_ai5u.mode != GGML_CUDA_AR_L2PF_CONTIG || d_ai5u.budget_bytes != budget0) {
+            std::fprintf(stderr, "FAIL: l2pf plan ai5u mismatch (ok=%d mode=%u budget=%zu/%zu)\n",
+                         (int) ok_ai5u, (unsigned) d_ai5u.mode, d_ai5u.budget_bytes, budget0);
+            plan_fails++;
+        }
+        const size_t sml_exp = std::min<size_t>(budget0, ggml_nbytes(fix_sml.w[0])) & ~(size_t) 127u;
+        if (!ok_sml || d_sml.mode != GGML_CUDA_AR_L2PF_CONTIG || d_sml.budget_bytes != sml_exp) {
+            std::fprintf(stderr, "FAIL: l2pf plan small mismatch (ok=%d mode=%u budget=%zu/%zu)\n",
+                         (int) ok_sml, (unsigned) d_sml.mode, d_sml.budget_bytes, sml_exp);
+            plan_fails++;
+        }
+        if (ok_null || d_null.mode != GGML_CUDA_AR_L2PF_NONE) {
+            std::fprintf(stderr, "FAIL: l2pf plan null should fail (ok=%d mode=%u)\n",
+                         (int) ok_null, (unsigned) d_null.mode);
+            plan_fails++;
+        }
+        std::printf("UNIT l2pf_plan budget_kib %zu extra_blocks %d ait3_warps %d ait3_lines %d fails %llu\n",
+                    budget0 >> 10, extra0, d_ait3.total_warps, d_ait3.warp_lines, (unsigned long long) plan_fails);
+        total_diffs += plan_fails;
+    }
+
+    // Unit bit-exactness across stock, lockstep (eager + CUDA graph), multi-chunk, P2P, and skew.
+    std::mt19937_64 rng(20261210u);
+    for (int mode = 0; mode < 3; ++mode) { // 0=stock, 1=lockstep, 2=p2p(auto)
+        const bool is_ls  = (mode == 1);
+        const bool is_p2p = (mode == 2);
+        set_env_var("GGML_CUDA_AR_P2P",      is_p2p ? "1" : "0");
+        set_env_var("GGML_CUDA_AR_LOCKSTEP", is_ls  ? "1" : "0");
+        set_env_var("GGML_CUDA_AR_L2PF", "0");
+        ggml_cuda_ar_pipeline * p_base = ggml_cuda_ar_pipeline_init(devs, 2);
+        set_env_var("GGML_CUDA_AR_L2PF", "1");
+        ggml_cuda_ar_pipeline * p_pf   = ggml_cuda_ar_pipeline_init(devs, 2);
+        if (!p_base || !p_pf || !ggml_cuda_ar_pipeline_is_l2pf(p_pf)) {
+            std::fprintf(stderr, "FAIL: test_l2pf pipeline init failed (mode=%d)\n", mode);
+            ggml_cuda_ar_pipeline_free(p_base);
+            ggml_cuda_ar_pipeline_free(p_pf);
+            return total_diffs + 1;
+        }
+
+        struct Case { const char * name; ggml_tensor ** next_mm; int count; int n_ar; };
+        const Case cases[] = {
+            { "ait3_strided_80k",  fix_ait3.mm, 20480,  8 },
+            { "ait3_strided_160k", fix_ait3.mm, 40960,  3 },
+            { "ai5u_contig_160k",  fix_ai5u.mm, 40960,  8 },
+            { "ait3_small_20k",    fix_sml.mm,  5120,   5 },
+            { "multichunk_1.2M",   fix_ait3.mm, 600000, 2 }, // > 1 MiB BF16 wire -> 2 chunks (exercises is_last_chunk)
+            { "null_fallback_odd", nullptr,     4099,   3 },
+        };
+
+        for (const auto & c : cases) {
+            if (is_p2p && c.count > 100000) {
+                continue;
+            }
+            ChainBuffers cb(be, c.n_ar, c.count, GGML_TYPE_F32);
+            fill_typed_batch(cb, streams, 0x5a000000u ^ (uint32_t) (c.count * 17 + mode * 31 + c.n_ar));
+            std::vector<uint64_t> skew((size_t) c.n_ar, 0);
+            for (auto & s : skew) { s = (rng() % 300) * cycles_per_us[1]; }
+
+            std::vector<float> ref[2], out[2];
+            cb.reset_work(streams); sync_both(streams);
+            watchdog.begin("l2pf_ref", c.name, c.n_ar);
+            run_eager_chain(p_base, be, cb, streams, -1, nullptr, d_skew_sink);
+            sync_both(streams);
+            watchdog.end();
+            cb.download_work(ref, streams);
+
+            cb.reset_work(streams); sync_both(streams);
+            watchdog.begin("l2pf_run", c.name, c.n_ar);
+            for (int k = 0; k < c.n_ar; ++k) {
+                if (skew[k] > 0) {
+                    CUDA_CK(cudaSetDevice(1));
+                    k_skew_delay<<<1, 1, 0, streams[1]>>>(skew[k], d_skew_sink[1]);
+                }
+                ggml_tensor * pair[2] = { cb.t[0][k], cb.t[1][k] };
+                if (!ggml_cuda_ar_allreduce_l2pf(p_pf, be, pair, c.next_mm)) {
+                    std::fprintf(stderr, "FAIL: ggml_cuda_ar_allreduce_l2pf returned false\n");
+                    std::_Exit(1);
+                }
+            }
+            sync_both(streams);
+            watchdog.end();
+            cb.download_work(out, streams);
+
+            uint64_t d = count_bitdiffs(out[0], out[1], "l2pf_sym", true) +
+                         count_bitdiffs(out[0], ref[0], "l2pf_dev0_vs_base", true) +
+                         count_bitdiffs(out[1], ref[0], "l2pf_dev1_vs_base", true);
+
+            if ((is_ls || (is_p2p && ggml_cuda_ar_pipeline_is_p2p(p_pf))) && c.count <= 100000) {
+                // Verify CUDA graph capture + replay with L2PF active.
+                cudaGraph_t graphs[2] = {};
+                cudaGraphExec_t execs[2] = {};
+                sync_both(streams);
+                ggml_cuda_ar_lockstep_capture_begin(p_pf, c.n_ar);
+                for (int dev = 0; dev < 2; ++dev) {
+                    CUDA_CK(cudaSetDevice(dev));
+                    CUDA_CK(cudaStreamBeginCapture(streams[dev], cudaStreamCaptureModeRelaxed));
+                }
+                for (int k = 0; k < c.n_ar; ++k) {
+                    ggml_tensor * pair[2] = { cb.t[0][k], cb.t[1][k] };
+                    if (!ggml_cuda_ar_allreduce_l2pf(p_pf, be, pair, c.next_mm)) {
+                        std::fprintf(stderr, "FAIL: l2pf graph capture failed\n");
+                        std::_Exit(1);
+                    }
+                }
+                for (int dev = 0; dev < 2; ++dev) {
+                    CUDA_CK(cudaSetDevice(dev));
+                    CUDA_CK(cudaStreamEndCapture(streams[dev], &graphs[dev]));
+                    CUDA_CK(cudaGraphInstantiate(&execs[dev], graphs[dev], nullptr, nullptr, 0));
+                }
+                ggml_cuda_ar_lockstep_capture_end(p_pf);
+
+                cb.reset_work(streams); sync_both(streams);
+                watchdog.begin("l2pf_graph", c.name, c.n_ar);
+                launch_graph_pair(execs, streams);
+                sync_both(streams);
+                ggml_cuda_ar_lockstep_note_graph_replay(p_pf, c.n_ar);
+                watchdog.end();
+                cb.download_work(out, streams);
+                d += count_bitdiffs(out[0], out[1], "l2pf_graph_sym", true) +
+                     count_bitdiffs(out[0], ref[0], "l2pf_graph_vs_base", true);
+                for (int dev = 0; dev < 2; ++dev) {
+                    CUDA_CK(cudaSetDevice(dev));
+                    CUDA_CK(cudaGraphExecDestroy(execs[dev]));
+                    CUDA_CK(cudaGraphDestroy(graphs[dev]));
+                }
+            }
+
+            std::printf("UNIT l2pf mode=%s p2p=%d %s bitdiff %llu\n",
+                        is_p2p ? "p2p" : (is_ls ? "lockstep" : "stock"),
+                        ggml_cuda_ar_pipeline_is_p2p(p_pf) ? 1 : 0,
+                        c.name, (unsigned long long) d);
+            total_diffs += d;
+        }
+        ggml_cuda_ar_pipeline_free(p_pf);
+        ggml_cuda_ar_pipeline_free(p_base);
+    }
+
+    // Microbench: cold-L2 -> AR -> REAL MUL_MAT (k_ait_mmv for AIT3, k_ai5_verify_imma for AIT5_U)
+    // via ggml_backend_graph_compute_async, interleaved ABBA with per-round spread.
+    set_env_var("GGML_CUDA_AR_P2P", "0");
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+    set_env_var("GGML_CUDA_AR_L2PF", "0");
+    ggml_cuda_ar_pipeline * p_s0 = ggml_cuda_ar_pipeline_init(devs, 2);
+    set_env_var("GGML_CUDA_AR_L2PF", "1");
+    ggml_cuda_ar_pipeline * p_s1 = ggml_cuda_ar_pipeline_init(devs, 2);
+
+    const int n_iters = std::max(timing_iters, 20);
+    const size_t flush_bytes = 24u * 1024u * 1024u; // 4x RTX 3090 6 MiB L2
+    uint4 * d_flush[2] = {};
+    cudaEvent_t ev_c0[2] = {}, ev_c1[2] = {};
+    for (int d = 0; d < 2; ++d) {
+        CUDA_CK(cudaSetDevice(d));
+        CUDA_CK(cudaMalloc(&d_flush[d], flush_bytes));
+        CUDA_CK(cudaEventCreate(&ev_c0[d]));
+        CUDA_CK(cudaEventCreate(&ev_c1[d]));
+    }
+
+    struct BenchL2 { const char * name; L2PfWeightFixture * fix; };
+    const BenchL2 benches[] = {
+        { "AIT3_real_mmv_160KiB",  &fix_ait3 },
+        { "AIT5U_real_imma_160KiB", &fix_ai5u },
+    };
+    for (const auto & b : benches) {
+        ChainBuffers cb(be, 1, 40960, GGML_TYPE_F32);
+        fill_typed_batch(cb, streams, 0x5a770001u ^ (uint32_t) (b.fix == &fix_ait3));
+        std::vector<double> ar_samples[2], cons_samples[2], comb_samples[2];
+
+        for (int it = 0; it < n_iters + 4; ++it) {
+            for (int step = 0; step < 2; ++step) {
+                const int arm = (it & 1) ? (1 - step) : step; // ABBA interleaved
+                ggml_cuda_ar_pipeline * p = (arm == 0) ? p_s0 : p_s1;
+                ggml_tensor ** next_mm    = (arm == 0) ? nullptr : b.fix->mm;
+
+                // Flush L2 on both cards before measuring AR + real MUL_MAT.
+                for (int d = 0; d < 2; ++d) {
+                    CUDA_CK(cudaSetDevice(d));
+                    k_l2_flush<<<256, 256, 0, streams[d]>>>(d_flush[d], flush_bytes >> 4, (uint32_t) (it * 7 + arm));
+                }
+                cb.reset_work(streams);
+                sync_both(streams);
+
+                const auto t0 = std::chrono::steady_clock::now();
+                ggml_tensor * pair[2] = { cb.t[0][0], cb.t[1][0] };
+                if (!ggml_cuda_ar_allreduce_l2pf(p, be, pair, next_mm)) {
+                    std::fprintf(stderr, "FAIL: l2pf bench ar failed\n");
+                    std::_Exit(1);
+                }
+                for (int d = 0; d < 2; ++d) {
+                    CUDA_CK(cudaSetDevice(d));
+                    CUDA_CK(cudaEventRecord(ev_c0[d], streams[d]));
+                    if (ggml_backend_graph_compute_async(be[d], b.fix->cg[d]) != GGML_STATUS_SUCCESS) {
+                        std::fprintf(stderr, "FAIL: l2pf real MUL_MAT compute failed on dev %d\n", d);
+                        std::_Exit(1);
+                    }
+                    CUDA_CK(cudaEventRecord(ev_c1[d], streams[d]));
+                }
+                sync_both(streams);
+                const auto t1 = std::chrono::steady_clock::now();
+
+                float c0_ms = 0.0f, c1_ms = 0.0f;
+                CUDA_CK(cudaEventElapsedTime(&c0_ms, ev_c0[0], ev_c1[0]));
+                CUDA_CK(cudaEventElapsedTime(&c1_ms, ev_c0[1], ev_c1[1]));
+                if (it >= 4) {
+                    cons_samples[arm].push_back(0.5 * ((double) c0_ms + (double) c1_ms) * 1000.0);
+                    comb_samples[arm].push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+                }
+
+                // Pure AR latency check (16 ARs back-to-back) on first 10 measured iters.
+                if (it < 14) {
+                    cb.reset_work(streams); sync_both(streams);
+                    const auto a0 = std::chrono::steady_clock::now();
+                    for (int r = 0; r < 16; ++r) {
+                        (void) ggml_cuda_ar_allreduce_l2pf(p, be, pair, next_mm);
+                    }
+                    sync_both(streams);
+                    const auto a1 = std::chrono::steady_clock::now();
+                    if (it >= 4) {
+                        ar_samples[arm].push_back(std::chrono::duration<double, std::micro>(a1 - a0).count() / 16.0);
+                    }
+                }
+            }
+        }
+        const double c_base = stats_median(cons_samples[0]);
+        const double c_pf   = stats_median(cons_samples[1]);
+        const double t_base = stats_median(comb_samples[0]);
+        const double t_pf   = stats_median(comb_samples[1]);
+        const double a_base = stats_median(ar_samples[0]);
+        const double a_pf   = stats_median(ar_samples[1]);
+        const double c0_min = *std::min_element(cons_samples[0].begin(), cons_samples[0].end());
+        const double c0_max = *std::max_element(cons_samples[0].begin(), cons_samples[0].end());
+        const double c1_min = *std::min_element(cons_samples[1].begin(), cons_samples[1].end());
+        const double c1_max = *std::max_element(cons_samples[1].begin(), cons_samples[1].end());
+        std::printf("ARBENCH L2PF %s ar_only_med %.2f->%.2f (%+.2f us) | "
+                    "gemm_med %.2f [%.2f..%.2f] -> %.2f [%.2f..%.2f] (saved %+.2f us) | "
+                    "comb_med %.2f -> %.2f (net %+.2f us) iters %d\n",
+                    b.name, a_base, a_pf, a_pf - a_base,
+                    c_base, c0_min, c0_max, c_pf, c1_min, c1_max, c_base - c_pf,
+                    t_base, t_pf, t_base - t_pf, n_iters);
+        std::fflush(stdout);
+    }
+
+    for (int d = 0; d < 2; ++d) {
+        CUDA_CK(cudaSetDevice(d));
+        CUDA_CK(cudaEventDestroy(ev_c0[d]));
+        CUDA_CK(cudaEventDestroy(ev_c1[d]));
+        CUDA_CK(cudaFree(d_flush[d]));
+    }
+    ggml_cuda_ar_pipeline_free(p_s1);
+    ggml_cuda_ar_pipeline_free(p_s0);
+    set_env_var("GGML_CUDA_AR_L2PF", nullptr);
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", nullptr);
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_Q8", nullptr);
+    set_env_var("GGML_CUDA_AR_P2P", nullptr);
+    return total_diffs;
+}
+
 int main(int argc, char ** argv) {
     int  replays      = 10000;
     int  timing_iters = 50;
@@ -3985,6 +4371,7 @@ int main(int argc, char ** argv) {
     bool wire_q8_only   = false;
     bool p2p_only       = false;
     bool mapped_only    = false;
+    bool l2pf_only      = false;
     bool fuse_tag3_only = false;
     bool fuse_sandwich_only = false;
     if (const char * e = std::getenv("GGML_TEST_AR_NEG_CONTROL"); e != nullptr && std::atoi(e) != 0) {
@@ -4012,12 +4399,14 @@ int main(int argc, char ** argv) {
             p2p_only = true;
         } else if (std::strcmp(argv[i], "--mapped") == 0) {
             mapped_only = true;
+        } else if (std::strcmp(argv[i], "--l2pf") == 0) {
+            l2pf_only = true;
         } else if (std::strcmp(argv[i], "--fuse-tag3") == 0) {
             fuse_tag3_only = true;
         } else if (std::strcmp(argv[i], "--fuse-sandwich") == 0) {
             fuse_sandwich_only = true;
         } else {
-            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control] [--timeout-control] [--tagged] [--wire-q8] [--p2p] [--mapped] [--fuse-tag3] [--fuse-sandwich]\n", argv[0]);
+            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control] [--timeout-control] [--tagged] [--wire-q8] [--p2p] [--mapped] [--l2pf] [--fuse-tag3] [--fuse-sandwich]\n", argv[0]);
             return 1;
         }
     }
@@ -4183,6 +4572,20 @@ int main(int argc, char ** argv) {
         ggml_backend_free(be[0]);
         ggml_backend_free(be[1]);
         return p2pd != 0 ? 1 : 0;
+    }
+
+    if (l2pf_only) {
+        const uint64_t l2d = test_l2pf(be, streams, watchdog, timing_iters, cycles_per_us, d_skew_sink);
+        std::printf("L2PF_TEST %s (bitdiff %llu)\n", l2d == 0 ? "PASS" : "FAIL", (unsigned long long) l2d);
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaFree(d_skew_sink[d]));
+        }
+        ggml_cuda_ar_pipeline_free(p_ls);
+        ggml_cuda_ar_pipeline_free(p_stock);
+        ggml_backend_free(be[0]);
+        ggml_backend_free(be[1]);
+        return l2d != 0 ? 1 : 0;
     }
 
     if (tagged_only) {

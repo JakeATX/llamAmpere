@@ -28,6 +28,15 @@ GGML_BACKEND_API bool ggml_cuda_ar_allreduce(
     ggml_backend_t        * backends,
     ggml_tensor           ** tensors);
 
+// Same as ggml_cuda_ar_allreduce, with optional per-device next MUL_MAT node hints
+// (next_mm[0..1], may be nullptr or contain nullptr entries) for extra-CTA L2 weight
+// pre-warming when GGML_CUDA_AR_L2PF=1 (default off).
+GGML_BACKEND_API bool ggml_cuda_ar_allreduce_l2pf(
+    ggml_cuda_ar_pipeline * pipeline,
+    ggml_backend_t        * backends,
+    ggml_tensor           ** tensors,
+    ggml_tensor           ** next_mm);
+
 // Lockstep capture-safe mode helpers (GGML_CUDA_AR_LOCKSTEP=1).
 // Capture schedule requires n_ar >= 2 chunked ARs per graph so first_slot (0)
 // never equals last_slot (1 or 2). Eager lockstep ARs stay in slots {1, 2}, so
@@ -37,6 +46,7 @@ GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_p2p(const ggml_cuda_ar_pipeline *
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_q8(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_mapped(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API size_t ggml_cuda_ar_pipeline_p2p_vram_bytes(const ggml_cuda_ar_pipeline * pipeline);
+GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_l2pf(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_fuse_norm(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_tag3(const ggml_cuda_ar_pipeline * pipeline);
 
