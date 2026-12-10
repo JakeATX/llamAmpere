@@ -796,6 +796,7 @@ struct llama_meta_device_get_split_state_userdata {
     const struct llama_model * model;
     bool                       sj_kvarn = false;
     bool                       sjkv_heads_veto = false; // the default head split is off for this load (see llama_tsplit_sjkv_heads_enabled)
+    bool                       mtp_sjkv_heads_veto = false; // built-in MTP nextn head split is off for this load without vetoing the trunk
     // Latched LLAMA_TSPLIT_HALF_SYNC decision for this model instance:
     // -1 = unchecked, 0 = off/ineligible, 1 = active (immutable across weights and caches).
     mutable int                half_sync_state = -1;
@@ -810,6 +811,14 @@ int  llama_tsplit_sjkv_heads_env(); // -1 = unset (arch default), 0 = explicit o
 bool llama_tsplit_sjkv_heads_enabled(const llama_model & model);
 bool llama_tsplit_sjkv_heads_explicit(); // LLAMA_TSPLIT_SJKV_HEADS=1 set by the user
 bool llama_tsplit_sjkv_heads_arch_supported(llm_arch arch);
+
+// LLAMA_TSPLIT_MTP_SJKV_HEADS (-sm tensor + SJ-KVaRN built-in MTP nextn layers): split the built-in MTP drafter's
+// attention and SJ-KVaRN cache by whole KV heads alongside the trunk. Default: on for Qwen 3.5 when trunk head-split
+// is active; =0 is the kill switch (MTP stays replicated while trunk stays split); =1 opts in for other supported
+// arches with built-in nextn layers. External -md drafters and Gemma 4 assistant are never affected.
+int  llama_tsplit_mtp_sjkv_heads_env(); // -1 = unset (arch default), 0 = explicit off, 1 = explicit on
+bool llama_tsplit_mtp_sjkv_heads_enabled(const llama_model & model);
+bool llama_tsplit_mtp_sjkv_heads_explicit(); // LLAMA_TSPLIT_MTP_SJKV_HEADS=1 set by the user
 
 // LLAMA_TSPLIT_HALF_SYNC=1 (opt-in, default off): on Qwen3.5 Dense (-sm tensor), replicate
 // Attention + GDN weights and KV/GDN caches identically on every GPU (0 AllReduce after
