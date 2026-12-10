@@ -4293,6 +4293,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
+    // fork A3B083 SWP-DRAFTEXP (flag-off screen): LLAMA_MTP_DRAFT_NEXP=k routes the MTP block (il >= n_layer(), run only to
+    // draft and to fill the draft cache, never by the target verify) through its top k experts instead of n_expert_used. The
+    // target output is unchanged; only draft acceptance and draft time move. Unset/0/invalid/>= n_expert_used = off.
+    int64_t n_used = n_expert_used;
+    if (il >= (int) hparams.n_layer()) {
+        static const int64_t k_draft = [] {
+            const char * e = getenv("LLAMA_MTP_DRAFT_NEXP");
+            if (!e || !*e) {
+                return (int64_t) 0;
+            }
+            char * end = nullptr;
+            const long long v = std::strtoll(e, &end, 10);
+            return (end && *end == '\0' && v > 0) ? (int64_t) v : (int64_t) 0;
+        }();
+        if (k_draft > 0 && k_draft < n_used) {
+            static std::atomic_flag noted = ATOMIC_FLAG_INIT;
+            if (!noted.test_and_set()) {
+                LLAMA_LOG_INFO("%s: SWP-DRAFTEXP: MTP block %d uses %lld of %lld routed experts (LLAMA_MTP_DRAFT_NEXP)\n",
+                        __func__, il, (long long) k_draft, (long long) n_used);
+            }
+            n_used = k_draft;
+        }
+    }
+
     if (fl.ffn_exps_hot_map != nullptr) {
         moe_hot.up       = fl.ffn_up_exps_hot;
         moe_hot.gate     = fl.ffn_gate_exps_hot;
@@ -4325,7 +4349,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
                               fl.ffn_gate_up_exps };
     // same questions as build_moe_cache_slots except its two supports_op checks (always true on CUDA); if those ever
     // fail, the shared leaves come back and so does the held copy
-    bool cache_serves = moe_cache && moe_cache->get_slot_map(il, cur->ne[1], n_expert_used, false);
+    bool cache_serves = moe_cache && moe_cache->get_slot_map(il, cur->ne[1], n_used, false);
     for (ggml_tensor * w : exps) {
         cache_serves = cache_serves && (w == nullptr || moe_cache->get_experts(w) != nullptr);
     }
@@ -4361,7 +4385,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             exps[1],
             exps[2],
             nullptr,
-            n_expert, n_expert_used,
+            n_expert, n_used,
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
