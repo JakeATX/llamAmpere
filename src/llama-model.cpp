@@ -446,9 +446,12 @@ bool llama_tsplit_sjkv_heads_enabled() {
     return on;
 }
 
-// LLAMA_TSPLIT_SJKV_HEADS: the architectures whose SJ-KVaRN attention can be head-split (Qwen 3.5 family layout)
+// LLAMA_TSPLIT_SJKV_HEADS: the architectures whose SJ-KVaRN attention can be head-split (Qwen 3.5 family layout;
+// Gemma 4: both iSWA caches, sliding-window and full attention, each with its own per-device head count; the Gemma 4
+// assistant drafter splits its Q/O by the same KV heads so it reads the main model's head-split cache in place)
 static bool llama_tsplit_sjkv_arch(llm_arch arch) {
-    return arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP;
+    return arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP ||
+           arch == LLM_ARCH_GEMMA4 || arch == LLM_ARCH_GEMMA4_ASSISTANT;
 }
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata) {
@@ -1058,8 +1061,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     // when every device gets the same whole number of AI+ head units (the descriptor carries one per-device head count)
     const bool sjkv_arch = llama_tsplit_sjkv_arch(ud->model->arch);
     auto sjkv_heads = [&](uint32_t il) -> bool {
+        // the Gemma 4 assistant is all nextn layers (n_layer() == 0): its attention layers count up to n_layer_all
+        const uint32_t n_layer_sjkv = ud->model->arch == LLM_ARCH_GEMMA4_ASSISTANT ? hparams.n_layer_all : hparams.n_layer();
         if (!llama_tsplit_sjkv_heads_enabled() || !ud->sj_kvarn || !sjkv_arch || ud->n_devices < 2 ||
-                il >= hparams.n_layer() || hparams.is_recr(il) || hparams.n_head_kv(il) == 0) {
+                il >= n_layer_sjkv || hparams.is_recr(il) || hparams.n_head_kv(il) == 0) {
             return false;
         }
         if (int64_t(hparams.n_head_kv(il)) % (ai_attn_heads(il) * int64_t(ud->n_devices)) != 0) {

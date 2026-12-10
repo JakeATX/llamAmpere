@@ -1100,7 +1100,7 @@ llama_kv_cache::llama_kv_cache(
             const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(probe,
                     const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud));
             if (ss.axis != GGML_BACKEND_SPLIT_AXIS_0) {
-                throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1: layer %u attention is not head-split (needs a Qwen 3.5 family "
+                throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1: layer %u attention is not head-split (needs a Qwen 3.5 family or Gemma 4 "
                         "model, n_head_kv %u divisible by the AI+ head unit times %zu devices, and an even -ts); unset the flag to run it replicated",
                         il, hparams.n_head_kv(il), n_dev));
             }
@@ -5007,6 +5007,18 @@ int llama_kv_cache::get_sj_kvarn_layer_tier(int32_t il, uint32_t & bits_k, uint3
 size_t llama_kv_cache::sj_kvarn_sink_io_bytes(uint32_t n_sink, const ggml_tensor * t) const {
     const size_t bytes = (size_t) n_sink*t->ne[0]*sizeof(ggml_fp16_t);
     return sj_kvarn_hkv_local ? (bytes + t->nb[1] - 1)/t->nb[1]*t->nb[1] : bytes;
+}
+
+ggml_backend_dev_t llama_kv_cache::layer_k_dev(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    const ggml_tensor * k = layers[it->second].k;
+    if (k != nullptr && k->buffer != nullptr) {
+        return ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k->buffer));
+    }
+    return model.dev_layer(il);
 }
 
 uint32_t llama_kv_cache::sj_kvarn_desc_hkv() const {
