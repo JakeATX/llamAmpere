@@ -655,15 +655,17 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
         LOG_INF("speculative: no Qwen4 DFlash 2 companion beside model; using built-in MTP\n");
         return false;
     }
-    // fork A3B083 MTPSHORT (default ON for 24 GB, limit 131,072; gates vs v0.8.2.2: G15a q88 32K decode +6.24% / prefill +5.91%, G15c q88 100K +5.07% / +7.94%,
-    // G15b MIX 64K +1.88% / +5.74%; exact MTP sampling is pinned, so the output distribution is unchanged): at a short slot context the built-in MTP head + ub 4096 beats DFlash 2 on a 24 GB
-    // card (Qwen4-35B-A3B 24gb_hq, HOME 3090 Ti, 24 paths/arm: 32K decode +8.77% / prefill +4.20%, 64K +1.51% / +3.51%;
-    // at 100K decode is flat and at 200K prefill loses, so DFlash 2 stays above the limit). The drafter is picked at load,
-    // so the limit is on the slot context (-c with -np 1), not on each prompt. LLAMA_QWEN4_MTP_CTX_MAX=<tokens> keeps
-    // MTP when 0 < n_ctx <= tokens and lifts the small-card ub 4096 -> 2048 cut (LLAMA_UB_SMALL_CARD_CAP=0 unless set);
-    // unset = 131072 (default), 0 = off (kill switch), invalid = off with a warning; n_ctx 0 (model maximum) always keeps DFlash 2.
-    // Scope: smallest GPU 23,552..30,719 MiB (24 GB class, the only one gated). Not gated: llama-server replica mode, where
-    // each replica gets a share of -c and its own ub (server-replica.cpp); it takes the same rule per replica.
+    // fork A3B083 MTPSHORT (default ON, 24 GB class, limit 131,072): one slot whose slot context (-c) is <= the limit keeps the
+    // built-in MTP head + ub 4096 instead of loading the DFlash 2 companion. Exact MTP sampling is pinned (as gated), so the
+    // output distribution is unchanged. Gates vs v0.8.2.2, Qwen4-35B-A3B 24gb_hq, HOME 3090 Ti 350 W, 24 paths/arm, judged on
+    // arm means (type-stratified bootstrap 95% CI): q88 32K decode +6.24% [+1.4, +11.6] / prefill +5.91%; MIX 64K decode
+    // +1.88% (not significant) / prefill +5.74%; q88 100K at -c 131072 decode not slower (+5.07% [-0.3, +10.5]) / prefill
+    // +7.94% [+7.4, +8.4]. Above the limit DFlash 2 stays (MTP + ub 4096 lost prefill at 200K). The drafter is picked at
+    // load, so the limit is on the slot context, not on each prompt; it also lifts the small-card ub 4096 -> 2048 cut
+    // (LLAMA_UB_SMALL_CARD_CAP=0 unless set). LLAMA_QWEN4_MTP_CTX_MAX: unset = 131072, 0 = off (kill switch, DFlash 2 as
+    // in v0.8.2.2), invalid = off with a warning; n_ctx 0 (model maximum) keeps DFlash 2. Scope: smallest GPU 23,552..30,719
+    // MiB (24 GB class, the only one gated); not in llama-server replica mode (each replica has replicas == 1 and its own
+    // share of -c and ub, never gated), nor with an explicit --replicas 1.
     {
         const char * e = std::getenv("LLAMA_QWEN4_MTP_CTX_MAX");
         long long lim = 131072;
@@ -676,7 +678,8 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
             }
         }
         // gated on a 24 GB card only: larger cards keep DFlash 2 until they are measured
-        if (lim > 0 && params.n_ctx > 0 && (long long) params.n_ctx <= lim && min_gpu_mib < 30720) {
+        if (lim > 0 && params.n_ctx > 0 && (long long) params.n_ctx <= lim && min_gpu_mib < 30720 &&
+                params.replicas != 1) {
             // the gates ran exact MTP (--no-spec-mb-mtp); pin that unless the user chose a sampling mode, so this default
             // does not also turn on mode-biased acceptance (which the MTP family default would otherwise add)
             if (!params.sampling.spec_lossy_explicit) {
@@ -699,7 +702,8 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
     // fork A3B083 DF2UBCTX (flag-off): where DFlash 2 loads and the slot context is <= LLAMA_QWEN4_DF2_UB_CTX_MAX tokens, lift
     // the small-card ub 4096 -> 2048 cut (LLAMA_UB_SMALL_CARD_CAP=0 unless set) and keep the drafter ubatch at 2048 (-ubd, unless
     // given). 24 paths/arm vs v0.8.2.2 on a 3090 Ti, 24gb_hq: q88 100K decode +3.07% / prefill +3.18%; MIX 150K -1.20% / -1.15%,
-    // MIX 200K prefill -3.22%, so it is for slot contexts around 100K, above the MTPSHORT band. Unset/0/invalid = off.
+    // MIX 200K prefill -3.22%. With MTPSHORT on by default (MTP up to 131,072) this band is covered by MTP; DF2UBCTX only
+    // matters with LLAMA_QWEN4_MTP_CTX_MAX=0 or above the MTPSHORT limit, where its own data loses. Unset/0/invalid = off.
     {
         const char * e = std::getenv("LLAMA_QWEN4_DF2_UB_CTX_MAX");
         long long lim = 0;

@@ -1116,6 +1116,8 @@ static void test_qwen4_dflash2_default() {
             assert(common_speculative_apply_qwen4_dflash2_default(b2, 1, 24576, 1));
             common_params b3; parse({"-c", "65536"}, b3);
             assert(common_speculative_apply_qwen4_dflash2_default(b3, 1, 49152, 1)); // 48 GB card: not gated, DFlash 2
+            common_params b5; parse({"-c", "65536"}, b5); b5.replicas = 1;
+            assert(common_speculative_apply_qwen4_dflash2_default(b5, 1, 24576, 1)); // replica (replicas == 1): DFlash 2
             common_params b4; parse({"-c", "65536", "--spec-mb-mtp"}, b4);
             assert(!common_speculative_apply_qwen4_dflash2_default(b4, 1, 24576, 1) && b4.sampling.spec_lossy); // user mb kept
             unsetenv("LLAMA_UB_SMALL_CARD_CAP");
@@ -1146,7 +1148,9 @@ static void test_qwen4_dflash2_default() {
     }
 
     // 5c. DF2UBCTX (LLAMA_QWEN4_DF2_UB_CTX_MAX): DFlash 2 stays, ub cap lifted, drafter ubatch 2048 unless given; off by default
+    // (MTPSHORT off here: by default it keeps MTP at -c 131072, so DFlash 2 would not load)
     {
+        setenv("LLAMA_QWEN4_MTP_CTX_MAX", "0", 1);
         unsetenv("LLAMA_UB_SMALL_CARD_CAP");
         common_params p;
         parse({"-c", "131072"}, p);
@@ -1168,6 +1172,7 @@ static void test_qwen4_dflash2_default() {
         assert(common_speculative_apply_qwen4_dflash2_default(r, 1, 24576, 1) && r.speculative.draft.n_ubatch == -1);
         assert(getenv("LLAMA_UB_SMALL_CARD_CAP") == nullptr);
         unsetenv("LLAMA_QWEN4_DF2_UB_CTX_MAX");
+        unsetenv("LLAMA_QWEN4_MTP_CTX_MAX");
     }
 
     // 6. Kill switches & explicit overrides preserved
