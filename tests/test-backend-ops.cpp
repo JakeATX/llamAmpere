@@ -23202,6 +23202,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     bool sinks_only = false; // INKKV: attention sinks without the logit softcap attn_options adds
     bool mask_bits = false;  // mask "m" as the one-bit packed I32 mask (mask_mode 0, no row_mask / streams / packed_pair)
     bool d128 = false;       // INKPREFILL (ggml-inksjd128.h): also mark the node as packed D 128 pairs (same Q layout as inksj)
+    bool basis128 = false;   // SJKV128 (ggml-inksjd128.h bit 27): with d128 on an unfused node, Q/K/V share the cache basis per half
     bool inksj = false;      // INKKV (ggml-inksj.h): pair-packed Q (zero half per head), only the real output halves compared
     bool tree1seq = false;   // [TREE1SEQ N5] arbitrary DFS tree ancestor mask on the in-ubatch ring tail + arbitrary-mask flag
     int64_t far_gap = 0;     // INKKV far node: query at pos sees positions <= pos - far_gap, desc carries the far visible end
@@ -23322,6 +23323,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         if (sinks_only) { result += ",sinks=1"; }
         if (inksj) { result += ",inksj=1"; }
         if (d128) { result += ",d128=1"; }
+        if (basis128) { result += ",b128=1"; }
         if (tree1seq) { result += ",tree1seq=1"; }
         if (mask_bits) { result += ",mbits=1"; }
         if (far_gap) { result += ",far_gap=" + std::to_string(far_gap); }
@@ -23605,6 +23607,10 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                 }
                 if (d128) {
                     ggml_flash_attn_ext_set_ink_sj_d128(o);
+                    if (basis128) {
+                        GGML_ASSERT(rot == 0);
+                        ggml_flash_attn_ext_set_ink_sj_d128_basis128(o);
+                    }
                 }
                 if (tree1seq) {
                     ggml_flash_attn_ext_set_mask_arbitrary(o);
@@ -43033,6 +43039,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 t->inksj = true;
                 t->lse_out = mode == 0;
                 t->sinks_only = mode == 10;
+                test_cases.emplace_back(t);
+            }
+        }
+    }
+    // SJKV128: head pairs on any GQA model (llm_graph_context::build_attn): no sinks / LSE, broadcast mask, unfused
+    // rotation (the graph's 128-point per-half transform), the D128 marker with the basis128 bit on every node; packed
+    // GQA 12 (Nanbeige 48 q / 8 KV) and 16 (Mellum 32 q / 4 KV), TQ6_0 and Q8_0 staging, decode, verify and prefill
+    // widths
+    for (const auto & sh : std::vector<std::pair<int64_t, int64_t>>{ { 48, 4 }, { 32, 2 } }) {
+        for (int64_t n_q : {1, 4, 8, 9, 128, 512}) {
+            for (ggml_type st : {GGML_TYPE_TQ6_0, GGML_TYPE_Q8_0}) {
+                if (st == GGML_TYPE_Q8_0 && n_q != 4 && n_q != 512) {
+                    continue;
+                }
+                auto * t = new test_flash_attn_ext_sj_kvarn(n_q, sh.first, sh.second, 7, 1100, false, false, st, 128,
+                        st == GGML_TYPE_TQ6_0, GGML_TYPE_F32, 4, 4, 0, 0, 0);
+                t->inksj    = true;
+                t->d128     = true;
+                t->basis128 = true;
                 test_cases.emplace_back(t);
             }
         }

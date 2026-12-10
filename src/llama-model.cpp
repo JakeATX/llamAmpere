@@ -1299,6 +1299,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (int64_t(hparams.n_head_kv(il)) % (ai_attn_heads(il) * int64_t(ud->n_devices)) != 0) {
             return false;
         }
+        if (hparams.n_embd_head_k(il) == 128) {
+            return false; // SJKV128: 128-wide heads live in the cache as head pairs, which must not straddle two devices
+        }
         if (const float * ts = ud->model->tensor_split(); ts != nullptr) {
             for (size_t j = 1; j < ud->n_devices; j++) {
                 if (ts[j] != ts[0]) {
