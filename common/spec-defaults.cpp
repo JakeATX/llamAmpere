@@ -294,11 +294,28 @@ static void common_speculative_apply_file_default(common_params & params, const 
         LOG_WRN("speculative: arch table drafter type '%s' for %s is unknown, no drafter\n", row.type.c_str(), arch.c_str());
         return;
     }
+    // NANBEIGE auto drafter (Jake 12-10): a row with a kill switch is off with <kill_env>=0; a single-slot row only at -np 1
+    if (common_arch_spec_default_killed(row)) {
+        LOG_INF("speculative: %s drafter %s not applied: %s=0 (drafting off)\n", arch.c_str(), row.model.c_str(), row.kill_env.c_str());
+        return;
+    }
     const std::string file = common_arch_spec_default_file(row, params.model.path);
     const size_t min_mib = common_arch_min_gpu_total_mib(params);
     const char * why_not = nullptr;
+    if (!file.empty() && row.single_slot && params.n_parallel > 1) {
+        LOG_INF("speculative: %s drafter %s not applied: -np %d > 1 (one-slot default; drafting off)\n", arch.c_str(),
+                row.model.c_str(), params.n_parallel);
+        return;
+    }
     if (file.empty()) {
-        why_not = "the drafter file is not beside the model";
+        std::string names = row.model;
+        for (const auto & alt : row.model_alt) {
+            names += ", " + alt;
+        }
+        const std::string dir = std::filesystem::path(params.model.path).parent_path().string();
+        LOG_INF("speculative: no %s drafter file found next to the model (looked in %s for %s): drafting is off; put the "
+                "drafter file there or pass -md <file>\n", arch.c_str(), dir.empty() ? "." : dir.c_str(), names.c_str());
+        return;
     } else if (params.n_gpu_layers == 0 || params.n_cpu_moe_auto ||
             (!params.tensor_buft_overrides.empty() && params.tensor_buft_overrides[0].pattern != nullptr)) {
         // (arg.cpp pads tensor_buft_overrides with null entries for the fit: only a real pattern counts)
@@ -336,6 +353,26 @@ static void common_speculative_apply_file_default(common_params & params, const 
             spec.draft.n_gpu_layers, spec.draft.n_ubatch,
             spec.draft.cache_type_k == GGML_TYPE_COUNT ? "trunk" : ggml_type_name(spec.draft.cache_type_k),
             spec.draft.cache_type_v == GGML_TYPE_COUNT ? "trunk" : ggml_type_name(spec.draft.cache_type_v), spec.draft.n_max);
+}
+
+static bool spec_is_embedding_mode(const common_params & params);
+
+// NANBEIGE AUTODRAFT: true when the arch table's single-slot file drafter (non-preset row) would load for this run at one
+// slot: no drafting chosen, arch defaults on, kill switch not 0, file beside the model, whole model on the GPU, card line
+// met. llama-server uses it so the one-slot default comes only with the drafter (else the auto slot count stays).
+bool common_speculative_file_default_will_load(const common_params & params, const std::string & arch) {
+    const auto & spec = params.speculative;
+    common_arch_spec_default row;
+    if (params.model.path.empty() || spec_is_embedding_mode(params) || !common_speculative_family_default_allowed(spec) ||
+            !common_arch_spec_default_get(arch, row) || !row.preset.empty() || !row.single_slot ||
+            common_arch_spec_default_killed(row) || common_arch_spec_default_file(row, params.model.path).empty()) {
+        return false;
+    }
+    if (params.n_gpu_layers == 0 || params.n_cpu_moe_auto ||
+            (!params.tensor_buft_overrides.empty() && params.tensor_buft_overrides[0].pattern != nullptr)) {
+        return false;
+    }
+    return common_arch_min_gpu_total_mib(params) >= row.min_gpu_mib;
 }
 
 // A card preset whose arch row names a file drafter (24dense: DSpine b16 beside the model, opt-in with

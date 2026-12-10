@@ -271,6 +271,29 @@ R"ARCHJSON(
                   "evidence": "v0.8.2 small-card Qwen4 presets (8/10/12qwen4 by card)"}
       },
       "best_note": "qwen4exp Super-Stack Wave 7.0 defaults wired (Wave 4 3090 Ti 350 W 6-seed ABBA 100K: 242.97 vs 148.05 tok/s, +64.1%; Wave 6 adds native AmpInt+ Q4_AI4_FAST/HC_AIPREP/MOE_GLU + 0-ULP Q4_AI65_GLU + live LLAMA_DRAFT_HOT_AI + auto LLAMA_PLE_HINT + PLERAM hugepage guard; Wave 7.0 adds 0-ULP GGML_CUDA_Q4_GDNG_BF16 + >24,576 pools / >196K auto deep-ctx QSA/LID threshold)"
+    },
+)ARCHJSON",
+R"ARCHJSON(
+    {
+      "name": "Nanbeige4.3-3B (looped dense)",
+      "arch": ["nanbeige"],
+      "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
+             "why": "generic 24 GB ceiling (same as with no row; no Nanbeige ub sweep yet)"},
+      "lean_prompt": {"24g": "auto", "small": "auto", "why": "dense: the MoE-only rule never fires (same as with no row)"},
+      "kv": {"type_k": "f16", "type_v": "f16", "why": "engine default (no Nanbeige KV pick yet; SJ-KVaRN 4/4 needs D128 support, row SJKV-D128)"},
+      "spec": {"type": "draft-dflash", "model": "Nanbeige4.3-3B-DFlash2-BF16.gguf",
+               "model_alt": ["Nanbeige4.3-3B-Dflash2-BF16.gguf", "Nanbeige4.3-3B-DFlash2-Q8_0.gguf", "Nanbeige4.3-3B-Dflash2-Q8_0.gguf"],
+               "ngl": 99, "min_gpu_mib": 23552, "single_slot": true, "kill_env": "LLAMA_NANBEIGE_DFLASH2",
+               "why": "Jake 12-10 'make nanbiege draft on by default': DFlash 2 drafter beside the model at one slot (the hybrid 4-gram relay rides on it); same as -md <file> --spec-type draft-dflash -ngld 99 (NANBEIGE SPEED3 rental, q8_0 KV + Q8_TC, 100K, 2 seeds: tok/round 3.40 / 2.82, accept 0.651 / 0.592; f16-KV default config gated by ADGATE); 24 GB class only, like the qwen4exp companion (small cards not measured); LLAMA_NANBEIGE_DFLASH2=0 turns it off"},
+      "parallel": 1,
+      "env_on": [],
+      "apply_env": [],
+      "watch": [
+        {"env": "GGML_CUDA_FATTN_Q8_TC", "why": "head-128 q8_0/q4_0 KV decode tensor-core kernel: default-on decision with Jake (Q8TC_DEFAULT_DECISION)"},
+        {"env": "LLAMA_ATTN_ROT_DEFAULT", "why": "upstream-style KV rotation for plain quantized KV: default decision with Jake (KV_ROTATION_DEFAULT_DECISION)"}
+      ],
+      "best": {"24g": null, "small": null},
+      "best_note": "not frozen yet: take the NANBEIGE auto-drafter speed gate config"
     }
   ]
 }
@@ -633,6 +656,7 @@ bool common_arch_spec_default_get(const std::string & arch, common_arch_spec_def
     out.p_min       = s.value("p_min", -1.0f);
     out.mb_mtp      = s.contains("mb_mtp") ? (s["mb_mtp"].get<bool>() ? 1 : 0) : -1;
     out.fit         = s.value("fit", "");
+    out.single_slot = s.value("single_slot", false);
     return !out.type.empty() && !out.model.empty();
 }
 
@@ -660,6 +684,14 @@ static const json * spec_row_for_run(const json * row, const common_params & par
         d.opt_in    = s.value("opt_in", false);
         if (!common_arch_defaults_enabled() || preset != params.card_preset || params.n_parallel != 1 || common_arch_spec_default_killed(d) ||
                 common_arch_spec_default_file(d, params.model.path).empty()) {
+            return nullptr;
+        }
+    } else {
+        // arch row: its kill switch and single-slot rule decide whether its drafter runs (NANBEIGE AUTODRAFT review)
+        common_arch_spec_default d;
+        d.kill_env = s.value("kill_env", "");
+        d.opt_in   = s.value("opt_in", false);
+        if (common_arch_spec_default_killed(d) || (s.value("single_slot", false) && params.n_parallel > 1)) {
             return nullptr;
         }
     }

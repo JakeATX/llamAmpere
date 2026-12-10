@@ -139,11 +139,12 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             const bool single_slot_arch_default =
                     !params.n_parallel_explicit && !params.kv_unified_set &&
                     params.slot_ctx.empty() && params.kv_unified_per_slot <= 0 &&
-                    (arch == "qwen4exp" || arch == "inkling2" || arch == "inkling2_loop");
+                    (arch == "qwen4exp" || arch == "inkling2" || arch == "inkling2_loop" ||
+                     (arch == "nanbeige" && common_speculative_file_default_will_load(params, arch)));
             if (single_slot_arch_default) {
                 params.n_parallel = 1;
                 SRV_INF("%s: n_parallel defaults to 1 slot (pass -np N for multiple concurrent users)\n",
-                        arch == "qwen4exp" ? "Qwen4" : "Inkling 2");
+                        arch == "qwen4exp" ? "Qwen4" : arch == "nanbeige" ? "Nanbeige (DFlash 2 drafter beside the model)" : "Inkling 2");
             } else {
                 params.n_parallel = common_params::n_parallel_auto_slots;
                 params.kv_unified = params.kv_unified_for_auto_slots();
@@ -865,10 +866,11 @@ static int server_run_instance(common_params & params, server_role & role, commo
         const std::string arch = !params.model.path.empty() ? common_arch_of_model(params.model.path) : std::string();
         if (!params.n_parallel_explicit && params.n_parallel == common_params::n_parallel_auto_slots &&
                 !params.kv_unified_set && params.slot_ctx.empty() && params.kv_unified_per_slot <= 0 &&
-                (arch == "qwen4exp" || arch == "inkling2" || arch == "inkling2_loop")) {
+                (arch == "qwen4exp" || arch == "inkling2" || arch == "inkling2_loop" ||
+                 (arch == "nanbeige" && common_speculative_file_default_will_load(params, arch)))) {
             params.n_parallel = 1;
             SRV_INF("%s: n_parallel defaults to 1 slot after model resolution (pass -np N for multiple concurrent users)\n",
-                    arch == "qwen4exp" ? "Qwen4" : "Inkling 2");
+                    arch == "qwen4exp" ? "Qwen4" : arch == "nanbeige" ? "Nanbeige (DFlash 2 drafter beside the model)" : "Inkling 2");
         }
     }
 
