@@ -427,6 +427,18 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
             throw std::runtime_error(std::string("LLAMA_SPLIT_MODE_TENSOR not implemented for architecture '") + llm_arch_name(arch) + "'" +
                 (ink ? " (Inkling 2 tensor split is opt-in: LLAMA_INK_TSPLIT=1)" : ""));
         }
+        // GEMFUSE: on -sm tensor, Gemma 4 fuses each reduce with its sandwich norms by default (bit-identical to the unfused
+        // graph, 2-card screen 12-10). GGML_CUDA_AR_FUSE_SANDWICH=0 is the kill switch: a value the user set is never replaced.
+        // Read later by the meta backend and the CUDA AllReduce pipeline when the context is created. The variable is
+        // process-wide: a second model on -sm tensor in the same process gets the fusion too (the matcher declines any
+        // graph that is not the exact pattern, and the fused result is bit-identical where it matches).
+        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && arch == LLM_ARCH_GEMMA4 && getenv("GGML_CUDA_AR_FUSE_SANDWICH") == nullptr) {
+#ifdef _WIN32
+            _putenv_s("GGML_CUDA_AR_FUSE_SANDWICH", "1");
+#else
+            setenv("GGML_CUDA_AR_FUSE_SANDWICH", "1", 0);
+#endif
+        }
     }
 
     return model.release();
