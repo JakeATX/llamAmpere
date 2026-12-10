@@ -1675,6 +1675,8 @@ struct server_slot {
     // suffix out of mixed decode batches; the CUDA path is not stable when it is
     // evaluated concurrently with other active slots.
     bool prompt_checkpoint_restored = false;
+    // [CKPLAN] id of the task whose checkpoint plan was logged
+    int ckpt_plan_logged_task = -1;
     // [EVALFLAG] the slot holds an eval-cache entry restored for the current task: its full state is exactly the
     // state a cold prefill has at that token, so it continues from there without a context checkpoint
     bool eval_cache_restored = false;
@@ -7947,6 +7949,19 @@ private:
         return v;
     }
 
+    // [CKPLAN] LLAMA_CKPT_PLAN (default ON; =0 restores the per-position rules): with message-start checkpoints on and a
+    // plain KV cache (not SJ-KVaRN), the checkpoints of one prompt read are planned before the read: the system-end pin,
+    // the last user and last assistant starts, the last LLAMA_CKPT_MSG_TAIL other message starts, and one per step
+    // (16K) in longer gaps. Each one is taken at the ubatch boundary at or before its target, so no ubatch is cut
+    // short; a resume from it re-reads less than one ubatch more than a checkpoint at the exact message start (GH #143).
+    static bool ckpt_plan_on() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_CKPT_PLAN");
+            return e == nullptr || *e == '\0' || atoi(e) != 0;
+        }();
+        return on;
+    }
+
     // [#240] exact = false: a plain grid checkpoint even when LLAMA_SJKVARN_EXACT_CKPT=1 (the long-prompt grid that keeps
     // rollbacks into the middle of a prompt reachable). force_sj_exact = true: always include LLAMA_STATE_SEQ_FLAGS_SJ_EXACT
     // when SJ-KVaRN is active (used for exact chat message-start checkpoints under LLAMA_CKPT_MSG).
@@ -10671,6 +10686,10 @@ private:
                                             slot.prompt_checkpoint_restored = true;
                                             slot.loop_guard = {};
                                             SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024);
+                                            if (ckpt_msg_on()) {
+                                                SLT_INF(slot, "[CKMSG] resume from checkpoint at n_tokens = %" PRId64 " (common prefix %d, n_past = %d, %d prompt tokens)\n",
+                                                        it->n_tokens, n_prefix, n_past, slot.task->n_tokens());
+                                            }
                                             if (getenv("LLAMA_GH171_DIAG")) {
                                                 SLT_WRN(slot, "[GH171DIAG] restored checkpoint pos %d..%d n_tokens %" PRId64 " (n_prefix %d, n_past %d, pos_next %d, sj_end tgt %d dft %d, %zu ckpts) tgt mem %d..%d\n",
                                                         it->pos_min, it->pos_max, it->n_tokens, n_prefix, n_past, pos_next,
@@ -11191,6 +11210,74 @@ private:
                         }
                     }
 
+                    // [CKPLAN] the targets of this prompt read (position, kind), sorted, one per position; kind 0 sys-pin,
+                    // 1 last-user, 2 last-asst, 3 msg, 4 step. A target T is taken at the batch start S when S <= T < the
+                    // batch end, and the batch is ended at a ubatch boundary b when b <= T < b + n_ubatch, so the
+                    // checkpoint lands on the ubatch boundary at or before T. SJ-KVaRN keeps the per-position rules.
+                    const bool ckpt_plan = ckpt_msg && !sj_align && ckpt_plan_on() && eval_cache_end == 0; // eval-cache builder: old rules
+                    std::vector<std::pair<int64_t, int>> ckpt_plan_targets;
+                    if (do_checkpoint && ckpt_plan) {
+                        auto add_target = [&](int64_t p, int kind) {
+                            if (p > 0 && p < n_task) {
+                                ckpt_plan_targets.emplace_back(p, kind);
+                            }
+                        };
+                        add_target(ckpt_msg_sys_pin, 0);
+                        add_target(ckpt_msg_last_user, 1);
+                        add_target(ckpt_msg_last_asst, 2);
+                        for (int64_t p : ckpt_msg_starts) {
+                            add_target(p, 3);
+                        }
+                        // one step target per step tokens in a gap between the read start, the message targets and the end
+                        const int64_t plan_base = std::clamp<int64_t>((int64_t) slot.stats.n_prompt_cached, 0, ckpt_call0);
+                        std::vector<int64_t> anchors = { plan_base, n_task };
+                        for (const auto & t : ckpt_plan_targets) {
+                            if (t.first > plan_base) {
+                                anchors.push_back(t.first);
+                            }
+                        }
+                        std::sort(anchors.begin(), anchors.end());
+                        anchors.erase(std::unique(anchors.begin(), anchors.end()), anchors.end());
+                        if (ckpt_msg_step_gap > 0) {
+                            for (size_t i = 0; i + 1 < anchors.size(); ++i) {
+                                for (int64_t q = anchors[i] + ckpt_msg_step_gap; q + ckpt_msg_min_gap < anchors[i + 1]; q += ckpt_msg_step_gap) {
+                                    add_target(q, 4);
+                                }
+                            }
+                        }
+                        // a cold read cannot take a target inside its first ubatch (that checkpoint would be at 0)
+                        if (plan_base == 0) {
+                            ckpt_plan_targets.erase(std::remove_if(ckpt_plan_targets.begin(), ckpt_plan_targets.end(),
+                                    [&](const auto & t) { return t.first < n_ubatch; }), ckpt_plan_targets.end());
+                        }
+                        // one target per position, the lowest kind wins
+                        std::sort(ckpt_plan_targets.begin(), ckpt_plan_targets.end());
+                        ckpt_plan_targets.erase(std::unique(ckpt_plan_targets.begin(), ckpt_plan_targets.end(),
+                                [](const auto & a, const auto & b) { return a.first == b.first; }), ckpt_plan_targets.end());
+                        if (slot.ckpt_plan_logged_task != slot.task->id) {
+                            slot.ckpt_plan_logged_task = slot.task->id;
+                            int n_kind[5] = {0, 0, 0, 0, 0};
+                            for (const auto & t : ckpt_plan_targets) {
+                                n_kind[t.second]++;
+                            }
+                            SLT_INF(slot, "[CKPLAN] prompt %" PRId64 " tokens read from %" PRId64 ": %zu planned checkpoints "
+                                    "(sys-pin %d, last-user %d, last-asst %d, msg %d, step %d) at ubatch %d boundaries (LLAMA_CKPT_PLAN=0 disables)\n",
+                                    n_task, plan_base, ckpt_plan_targets.size(), n_kind[0], n_kind[1], n_kind[2], n_kind[3], n_kind[4], n_ubatch);
+                        }
+                    }
+                    static const char * const ckpt_plan_names[5] = { "sys-pin", "last-user", "last-asst", "msg", "step" };
+                    // the first target in [lo, hi) with the lowest kind, or -1
+                    auto ckpt_plan_hit = [&](int64_t lo, int64_t hi) -> int {
+                        int kind = -1;
+                        for (auto it = std::lower_bound(ckpt_plan_targets.begin(), ckpt_plan_targets.end(), std::make_pair(lo, -1));
+                                it != ckpt_plan_targets.end() && it->first < hi; ++it) {
+                            if (kind < 0 || it->second < kind) {
+                                kind = it->second;
+                            }
+                        }
+                        return kind;
+                    };
+
                     auto ckpt_msg_has_existing = [&](int64_t pos) -> bool {
                         for (const auto & cp : slot.prompt.checkpoints) {
                             if (cp.n_tokens == pos && !cp.empty()) {
@@ -11355,7 +11442,16 @@ private:
                             break;
                         }
 
-                        if (do_checkpoint && ckpt_msg) {
+                        if (do_checkpoint && ckpt_plan) {
+                            // [CKPLAN] end the batch only at a ubatch boundary with a target in the ubatch that starts
+                            // there, or at the near-end spots (4 + n_ubatch and 4 tokens before the end)
+                            const int64_t pos = slot.prompt.n_tokens();
+                            if (pos > 0 && pos < n_task &&
+                                    ((batch.size() % n_ubatch == 0 && ckpt_plan_hit(pos, pos + n_ubatch) >= 0) ||
+                                     ckpt_msg_is_end_spot(pos)) && !ckpt_msg_has_existing(pos)) {
+                                break;
+                            }
+                        } else if (do_checkpoint && ckpt_msg) {
                             const int64_t pos = slot.prompt.n_tokens();
                             bool spot_pinned = false, spot_branch = false, spot_force_exact = false;
                             const char * spot_reason = ckpt_msg_classify(pos, ckpt_msg_last_loop, ckpt_msg_last_msg_loop,
@@ -11517,7 +11613,23 @@ private:
                     bool ckpt_msg_pinned = false;
                     bool ckpt_msg_branch = false;
                     if (ckpt_msg) {
-                        if (do_checkpoint) {
+                        if (do_checkpoint && ckpt_plan) {
+                            // [CKPLAN] a target inside this batch is taken at its start (the batch was ended at the
+                            // ubatch boundary before any later target)
+                            const int kind = n_tokens_start > 0 ? ckpt_plan_hit(n_tokens_start, slot.prompt.n_tokens()) : -1;
+                            if (kind >= 0) {
+                                ckpt_msg_reason = ckpt_plan_names[kind];
+                                ckpt_msg_pinned = kind == 0;
+                                ckpt_msg_branch = kind <= 3;
+                            } else if (ckpt_msg_is_end_spot(n_tokens_start)) {
+                                ckpt_msg_reason = "end";
+                            }
+                            if (ckpt_msg_reason == nullptr && near_prompt_end && n_tokens_start > 0 &&
+                                    (ckpt_msg_last_existing < 0 || n_tokens_start > ckpt_msg_last_existing)) {
+                                ckpt_msg_reason = "end";
+                            }
+                            do_checkpoint = ckpt_msg_reason != nullptr;
+                        } else if (do_checkpoint) {
                             ckpt_msg_reason = ckpt_msg_classify(n_tokens_start, ckpt_msg_last_existing, ckpt_msg_last_msg_existing,
                                     /*include_near_end=*/ true, ckpt_msg_pinned, ckpt_msg_branch, ckpt_force_sj_exact);
                             if (ckpt_msg_reason == nullptr && !sj_align && near_prompt_end && n_tokens_start > 0 &&
@@ -11528,6 +11640,8 @@ private:
                             if (sj_align && !ckpt_force_sj_exact && !sj_exact_spot(n_tokens_start)) {
                                 ckpt_exact = false;
                             }
+                        }
+                        {
                             if (do_checkpoint) {
                                 for (auto & cp : slot.prompt.checkpoints) {
                                     if (cp.n_tokens == n_tokens_start && !cp.empty()) {
