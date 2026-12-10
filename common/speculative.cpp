@@ -8187,6 +8187,17 @@ common_speculative_init_result::common_speculative_init_result(
     }
 
     auto mparams = common_model_params_to_llama(params);
+    // fork (SJKVG4): the Gemma 4 assistant reads the main model's SJ-KVaRN cache in place (SJMTP), so under -sm tensor its
+    // attention must be laid out like the main model's: replicated when the main attention is replicated, split by the
+    // same KV heads when it is head-split. Before this its Q was split by heads over a replicated cache, so each card
+    // paired its Q heads with the wrong KV heads (draft acceptance 0.000 on 2x RTX 3090, Gemma 4 31B, 12-10).
+    if (has_draft && model_tgt != nullptr && llama_model_sj_kvarn_planned(model_tgt) &&
+            common_arch_of_model(params.model.path) == "gemma4-assistant") {
+        mparams.sj_kvarn        = true;
+        mparams.sjkv_heads_veto = !llama_model_sjkv_heads_split(model_tgt);
+        LOG_INF("%s: Gemma 4 drafter attention follows the main model's SJ-KVaRN layout (%s)\n", __func__,
+                llama_model_sjkv_heads_split(model_tgt) ? "head-split" : "replicated");
+    }
     auto cparams = common_context_params_to_llama(params);
     if (params.speculative.draft.dflash2_tune && std::getenv("LLAMA_DSPINE_PIPE") == nullptr) {
         cparams.dspine_pipe_mode = 1;

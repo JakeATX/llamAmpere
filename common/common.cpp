@@ -1750,6 +1750,8 @@ static void common_fit_rethrow_if_missing_ple(common_params_fit_status status, c
     }
 }
 
+static std::string common_sjkv_heads_veto(const common_params & params); // fork (SJKVG4), below
+
 struct common_fit_draft_extra_state {
     bool                            active = false;
     common_params                   params_dft;
@@ -1798,6 +1800,15 @@ static const common_fit_extra_model * common_fit_build_draft_extra(
         s.params_dft.tensor_buft_overrides.push_back({nullptr, nullptr});
     }
     s.mparams_dft = common_model_params_to_llama(s.params_dft);
+    // fork (SJKVG4): the Gemma 4 assistant reads the main model's SJ-KVaRN cache in place (SJMTP), so under -sm tensor its
+    // attention must be laid out like the main model's: replicated when the main attention is replicated, split by the
+    // same KV heads when it is head-split. Before this its Q was split by heads over a replicated cache, so each card
+    // paired its Q heads with the wrong KV heads (draft acceptance 0.000 on 2x RTX 3090, Gemma 4 31B, 12-10).
+    if ((params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0) && has_draft &&
+            common_arch_of_model(s.params_dft.model.path) == "gemma4-assistant") {
+        s.mparams_dft.sj_kvarn        = true;
+        s.mparams_dft.sjkv_heads_veto = !common_sjkv_heads_veto(params).empty();
+    }
     common_speculative_mtp_pin_fit(s.params_dft, s.mparams_dft, s.pin_devs_dft, s.pin_split_dft);
     s.cparams_dft = common_context_params_to_llama(s.params_dft);
     if (spec_mtp) {

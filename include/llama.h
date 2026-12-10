@@ -763,6 +763,10 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd_nextn (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+    // fork (SJKVG4): the model was loaded for an SJ-KVaRN cache (sj_kvarn), and whether its -sm tensor attention is
+    // head-split (false = replicated or not tensor-split); a drafter that reads its cache in place must match the layout
+    LLAMA_API bool    llama_model_sj_kvarn_planned(const struct llama_model * model);
+    LLAMA_API bool    llama_model_sjkv_heads_split(const struct llama_model * model);
     // device that holds the weights of layer il (nullptr if il is out of range)
     LLAMA_API ggml_backend_dev_t llama_model_dev_layer(const struct llama_model * model, int32_t il);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);

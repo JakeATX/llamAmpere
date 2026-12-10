@@ -460,6 +460,15 @@ bool llama_tsplit_sjkv_heads_enabled(const llama_model & model) {
     return (model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) && !model.get_split_state_ud.sjkv_heads_veto;
 }
 
+bool llama_model_sj_kvarn_planned(const llama_model * model) {
+    return model != nullptr && model->get_split_state_ud.sj_kvarn;
+}
+
+bool llama_model_sjkv_heads_split(const llama_model * model) {
+    return model != nullptr && model->get_split_state_ud.sj_kvarn && model->split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+           model->get_split_state_ud.n_devices > 1 && llama_tsplit_sjkv_heads_enabled(*model);
+}
+
 bool llama_tsplit_sjkv_heads_explicit() {
     return llama_tsplit_sjkv_heads_env() == 1;
 }
