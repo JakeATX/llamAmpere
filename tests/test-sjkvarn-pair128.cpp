@@ -73,7 +73,7 @@ kv_data make_kv(int hkv, int N, uint32_t seed, float spread = 16.0f) {
     return d;
 }
 
-// pair row of position p, pair head i, rotated by H_256 and rounded to fp16 (the cache's stored form)
+// pair row of position p, pair head i, rotated per half (rot_pair) and rounded to fp16 (the cache's stored form)
 void pair_row_rot(const std::vector<float> & X, int hkv, int p, int i, ggml_fp16_t * out) {
     float row[DP];
     memcpy(row,      X.data() + ((size_t) p*hkv + 2*i    )*DH, DH*sizeof(float));
