@@ -2105,6 +2105,15 @@ bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_conte
     return true;
 }
 
+// [CKSYS] minimum pinned-checkpoint length for a cache hit below the 25% rule; 0 disables
+static int64_t pin_hit_min() {
+    static const int64_t v = [] {
+        const char * e = getenv("LLAMA_CKPT_PIN_HIT_MIN");
+        return (int64_t) (e && *e ? std::max(0LL, atoll(e)) : 2048LL);
+    }();
+    return v;
+}
+
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec, int32_t n_ctx_max,
         int64_t * t_kv_nonempty_us, int32_t * n_prompt_prev) {
     // --slot-ctx: an entry larger than the slot's cap would hold cells the slot does not own
@@ -2141,6 +2150,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     auto it_best      = states.end();
     auto it_best_disk = disk.entries.end();
+    bool best_pin_hit = false; // [CKSYS] the RAM pick passed only through its pinned checkpoint: copy it, keep the entry
 
     // [RADIX] LLAMA_CACHE_RADIX=1: the common prefix of every text-only RAM entry from one walk of the prefix index
     const std::unordered_map<uint64_t, size_t> radix_hits = server_prefix_radix_enabled() ? radix_lcp(tokens_new)
@@ -2156,17 +2166,35 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
+        // [CKSYS] LLAMA_CKPT_PIN_HIT_MIN (default 2048, 0 = off): a new chat that shares a cached prompt's system part may load
+        // it below the 25% rule when the entry holds a pinned (system-end) checkpoint of at least that many tokens inside the
+        // common prefix: the slot then resumes from that checkpoint instead of re-reading the shared part (GH #143, many tabs)
+        bool pin_hit = false;
+        if (f_keep_cur < 0.25f && pin_hit_min() > 0) {
+            for (const auto & cp : it->prompt.checkpoints) {
+                if (cp.pinned && cp.n_tokens >= pin_hit_min() && cp.n_tokens <= lcp_cur && !cp.empty()) {
+                    pin_hit = true;
+                    break;
+                }
+            }
+        }
+
         // don't trash large prompts
-        if (f_keep_cur < 0.25f || too_big(it->prompt.tokens.size())) {
+        if ((f_keep_cur < 0.25f && !pin_hit) || too_big(it->prompt.tokens.size())) {
             continue;
         }
 
         if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur && admitted(*it, "RAM")) {
+            if (pin_hit) {
+                SRV_INF(" - [CKSYS] cached prompt with %zu tokens shares %d tokens up to a pinned checkpoint (f_keep %.3f < 0.25)\n",
+                        it->prompt.tokens.size(), lcp_cur, f_keep_cur);
+            }
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp_best    = lcp_cur;
 
             it_best = it;
+            best_pin_hit = pin_hit;
         }
     }
 
@@ -2337,6 +2365,29 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         if (t_kv_nonempty_us) { *t_kv_nonempty_us = 0; }
         if (n_prompt_prev)    { *n_prompt_prev    = 0; }
 
+        return true;
+    }
+
+    if (it_best != states.end() && best_pin_hit) {
+        // [CKSYS] a sibling chat's entry shared only up to its pinned checkpoint: write a copy into the slot and keep the entry
+        // (that chat's own cache stays whole), taking only the checkpoints inside the common prefix
+        const int64_t t_start = ggml_time_us();
+        if (!restore(*it_best, ctx_tgt, ctx_dft, id_slot, spec, /*keep=*/ true)) {
+            return false;
+        }
+        prompt.tokens = it_best->prompt.tokens.clone();
+        prompt.lora_scales = it_best->prompt.lora_scales;
+        prompt.checkpoints.clear();
+        for (const auto & cp : it_best->prompt.checkpoints) {
+            if (cp.n_tokens <= lcp_best) {
+                prompt.checkpoints.push_back(cp);
+            }
+        }
+        SRV_INF(" - [CKSYS] copied cached prompt (%zu tokens, %zu checkpoints in the shared %d) from RAM in %.2f ms, entry kept\n",
+                it_best->prompt.tokens.size(), prompt.checkpoints.size(), lcp_best, (ggml_time_us() - t_start) / 1000.0);
+        if (t_kv_nonempty_us) { *t_kv_nonempty_us = 0; }
+        if (n_prompt_prev)    { *n_prompt_prev    = 0; }
+        states.splice(states.end(), states, it_best); // in use again: the oldest entry is evicted first
         return true;
     }
 
