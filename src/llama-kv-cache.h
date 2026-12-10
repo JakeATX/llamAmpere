@@ -418,6 +418,7 @@ public:
     //
     bool is_sj_kvarn() const { return sj_kvarn.enabled(); }
     uint32_t sj_kvarn_heads_local() const { return sj_kvarn_hkv_local; } // LLAMA_TSPLIT_SJKV_HEADS: 0 = not head-split
+    const llama_hparams & get_hparams() const { return hparams; } // the cache owner's hparams (drafter cross-checks)
     ggml_backend_dev_t layer_k_dev(int32_t il) const; // device of layer il's K (its buffer's once allocated, else the layer's)
     // [MU24D-NONSEQ] allow non-contiguous multi-slot batches over SJ-KVaRN per-sequence streams (LLAMA_SJ_NONSEQ=0 disables)
     bool is_sj_kvarn_nonseq_ok() const;
