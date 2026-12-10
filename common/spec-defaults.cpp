@@ -355,6 +355,8 @@ static void common_speculative_apply_file_default(common_params & params, const 
             spec.draft.cache_type_v == GGML_TYPE_COUNT ? "trunk" : ggml_type_name(spec.draft.cache_type_v), spec.draft.n_max);
 }
 
+static bool spec_is_embedding_mode(const common_params & params);
+
 // NANBEIGE AUTODRAFT: true when the arch table's single-slot file drafter (non-preset row) would load for this run at one
 // slot: no drafting chosen, arch defaults on, kill switch not 0, file beside the model, whole model on the GPU, card line
 // met. llama-server uses it so the one-slot default comes only with the drafter (else the auto slot count stays).
