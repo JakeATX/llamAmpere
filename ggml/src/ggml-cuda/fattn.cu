@@ -3402,15 +3402,23 @@ static int ggml_cuda_fattn_q8_d512() {
         if (e == nullptr || *e == '\0') {
             return 1;
         }
-        // portable case-insensitive match (no strcasecmp on MSVC)
-        auto is = [e](const char * w) {
+        // portable case-insensitive match (no strcasecmp on MSVC), surrounding whitespace ignored
+        const char * b = e;
+        while (isspace((unsigned char) *b)) {
+            ++b;
+        }
+        size_t n = strlen(b);
+        while (n > 0 && isspace((unsigned char) b[n - 1])) {
+            --n;
+        }
+        auto is = [b, n](const char * w) {
             size_t i = 0;
-            for (; e[i] != '\0' && w[i] != '\0'; ++i) {
-                if (tolower((unsigned char) e[i]) != w[i]) {
+            for (; i < n && w[i] != '\0'; ++i) {
+                if (tolower((unsigned char) b[i]) != w[i]) {
                     return false;
                 }
             }
-            return e[i] == '\0' && w[i] == '\0';
+            return i == n && w[i] == '\0';
         };
         const bool off = is("0") || is("off") || is("false") || is("no");
         GGML_LOG_WARN("GGML_CUDA_FA_Q8_D512=%s: D=512 q8_0 KV fused MMA route %s\n", e, off ? "disabled (kill switch)" : "enabled");
