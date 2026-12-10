@@ -13225,10 +13225,12 @@ void llm_graph_context::build_sampling() const {
         t_logits = ggml_reshape_2d(ctx0, v3, n_cand, n_out);
         ggml_build_forward_expand(gf, shard_ids_loc);
         ggml_build_forward_expand(gf, t_logits);
-        static std::atomic<bool> logged{false};
-        if (!logged.exchange(true)) {
-            LLAMA_LOG_WARN("%s: [TSPVOCAB] shard top-K engaged: K=%d per card, %lld candidates per row gathered\n",
-                    __func__, shard_k, (long long) n_cand);
+        // once for single-row graphs and once for multi-row (verify) graphs, so a run log shows which ones took the path
+        static std::atomic<bool> logged_one{false};
+        static std::atomic<bool> logged_multi{false};
+        if (!(n_out > 1 ? logged_multi : logged_one).exchange(true)) {
+            LLAMA_LOG_WARN("%s: [TSPVOCAB] shard top-K engaged (%s graph, %lld rows): K=%d per card, %lld candidates per row gathered\n",
+                    __func__, n_out > 1 ? "multi-row" : "single-row", (long long) n_out, shard_k, (long long) n_cand);
         }
     }
 
