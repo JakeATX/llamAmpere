@@ -1870,11 +1870,11 @@ llama_kv_cache::llama_kv_cache(
             other->shared_mirror_refs++;
         }
     } else {
-        // TurboQuant: master's #21038 attention rotation is OFF by default on this
-        // fork. Enable per-side via LLAMA_ATTN_ROT_K_OVERRIDE=1 and/or
-        // LLAMA_ATTN_ROT_V_OVERRIDE=1 if your specific model+KV combo benefits.
+        // KVROT (12-10): master's #21038 attention rotation is ON by default again for plain block-quantized K/V
+        // (see kAttnRotDefaultOn below); TurboQuant/SJ-KVaRN types keep their own transform and are not touched.
+        // LLAMA_ATTN_ROT_DEFAULT=0 restores the old default-off policy. Per side: LLAMA_ATTN_ROT_K/V_OVERRIDE.
         //
-        // Why default OFF: empirical PPL+KLD testing on 7 model families
+        // History, why the TurboQuant port had it OFF: empirical PPL+KLD testing on 7 model families
         // (gemma-4 26B-A4B/31B/E2B, Qwen2.5-7B, Qwen3.5-2B, Mistral-Small-24B,
         // phi-4, on q8/turbo4 KV) showed the optimal rotation policy is highly
         // model-and-quant specific:
@@ -1907,11 +1907,12 @@ llama_kv_cache::llama_kv_cache(
         // on Mellum/Qwen3.8-27B/Gemma 4/q4_0 (Gemma 4 q8_0 better: 0.019 vs 0.045) but Nanbeige q8_0 at ub 512 stays
         // +0.015 over stock (0.040 vs 0.024); decode cost -0.4..-0.9% (KVROTSPEED). The 07-31 TurboQuant port turned it
         // OFF citing V-side cases on q8 K + turbo4 V; those V caches are turbo types, which this default skips.
-        //   LLAMA_ATTN_ROT_DEFAULT=1 on / =0 off; unset -> kAttnRotDefaultOn (false until Jake's call; flip = one line).
+        //   LLAMA_ATTN_ROT_DEFAULT=1 on / =0 off (kill switch); unset -> kAttnRotDefaultOn (true since KVROT 12-10;
+        //   the Nanbeige q8_0 residual at ub 512 is the int8 prefill attention I8QK, not the rotation: KVI8).
         // With the default on, K uses master's matrix size (largest power of 2 dividing the head) unless
         // LLAMA_ATTN_ROT_K_NROT says otherwise, V uses 64 (as master). Per-side LLAMA_ATTN_ROT_{K,V}_OVERRIDE, when set,
         // decide that side either way (=0 turns a side off); LLAMA_ATTN_ROT_DISABLE=1 stays the hard lock-out.
-        static constexpr bool kAttnRotDefaultOn = false;
+        static constexpr bool kAttnRotDefaultOn = true;
         const auto plain_block_quant = [](ggml_type t) {
             return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 ||
                    t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q5_1 || t == GGML_TYPE_IQ4_NL;
