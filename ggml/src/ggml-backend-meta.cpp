@@ -1,3 +1,4 @@
+#include "ggml-backend-meta-shard.h"
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-backend.h"

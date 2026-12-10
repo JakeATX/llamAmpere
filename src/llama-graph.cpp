@@ -1,3 +1,4 @@
+#include "../ggml/src/ggml-backend-meta-shard.h" // [TSPVOCAB]
 #include "llama-graph.h"
 #include "../common/host-prof.h"
 #include "ggml-fa-mask.h"
