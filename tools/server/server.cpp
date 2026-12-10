@@ -865,10 +865,10 @@ static int server_run_instance(common_params & params, server_role & role, commo
         const std::string arch = !params.model.path.empty() ? common_arch_of_model(params.model.path) : std::string();
         if (!params.n_parallel_explicit && params.n_parallel == common_params::n_parallel_auto_slots &&
                 !params.kv_unified_set && params.slot_ctx.empty() && params.kv_unified_per_slot <= 0 &&
-                (arch == "qwen4exp" || arch == "inkling2" || arch == "inkling2_loop")) {
+                (arch == "qwen4exp" || arch == "inkling2" || arch == "inkling2_loop" || arch == "nanbeige")) {
             params.n_parallel = 1;
             SRV_INF("%s: n_parallel defaults to 1 slot after model resolution (pass -np N for multiple concurrent users)\n",
-                    arch == "qwen4exp" ? "Qwen4" : "Inkling 2");
+                    arch == "qwen4exp" ? "Qwen4" : arch == "nanbeige" ? "Nanbeige" : "Inkling 2");
         }
     }
 

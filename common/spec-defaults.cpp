@@ -294,11 +294,28 @@ static void common_speculative_apply_file_default(common_params & params, const 
         LOG_WRN("speculative: arch table drafter type '%s' for %s is unknown, no drafter\n", row.type.c_str(), arch.c_str());
         return;
     }
+    // NANBEIGE auto drafter (Jake 12-10): a row with a kill switch is off with <kill_env>=0; a single-slot row only at -np 1
+    if (common_arch_spec_default_killed(row)) {
+        LOG_INF("speculative: %s drafter %s not applied: %s=0 (drafting off)\n", arch.c_str(), row.model.c_str(), row.kill_env.c_str());
+        return;
+    }
+    if (row.single_slot && params.n_parallel > 1) {
+        LOG_INF("speculative: %s drafter %s not applied: -np %d > 1 (one-slot default; drafting off)\n", arch.c_str(),
+                row.model.c_str(), params.n_parallel);
+        return;
+    }
     const std::string file = common_arch_spec_default_file(row, params.model.path);
     const size_t min_mib = common_arch_min_gpu_total_mib(params);
     const char * why_not = nullptr;
     if (file.empty()) {
-        why_not = "the drafter file is not beside the model";
+        std::string names = row.model;
+        for (const auto & alt : row.model_alt) {
+            names += ", " + alt;
+        }
+        const std::string dir = std::filesystem::path(params.model.path).parent_path().string();
+        LOG_INF("speculative: no %s drafter file found next to the model (looked in %s for %s): drafting is off; put the "
+                "drafter file there or pass -md <file>\n", arch.c_str(), dir.empty() ? "." : dir.c_str(), names.c_str());
+        return;
     } else if (params.n_gpu_layers == 0 || params.n_cpu_moe_auto ||
             (!params.tensor_buft_overrides.empty() && params.tensor_buft_overrides[0].pattern != nullptr)) {
         // (arg.cpp pads tensor_buft_overrides with null entries for the fit: only a real pattern counts)

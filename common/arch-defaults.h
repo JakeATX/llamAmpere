@@ -76,6 +76,7 @@ struct common_arch_spec_default {
     float       p_min = -1.0f; // --spec-draft-p-min (< 0 = keep)
     int32_t     mb_mtp = -1;   // --spec-mb-mtp: 1 on, 0 off, -1 keep
     std::string fit;        // --fit ("" = keep)
+    bool        single_slot = false; // arch (non-preset) row: only at one slot (-np 1)
     std::string why;
 };
 bool common_arch_spec_default_get(const std::string & arch, common_arch_spec_default & out);
