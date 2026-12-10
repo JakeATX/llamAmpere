@@ -1100,7 +1100,7 @@ llama_kv_cache::llama_kv_cache(
             const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(probe,
                     const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud));
             if (ss.axis != GGML_BACKEND_SPLIT_AXIS_0) {
-                throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1: layer %u attention is not head-split (needs a Qwen 3.5 family "
+                throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1: layer %u attention is not head-split (needs a Qwen 3.5 family or Gemma 4 "
                         "model, n_head_kv %u divisible by the AI+ head unit times %zu devices, and an even -ts); unset the flag to run it replicated",
                         il, hparams.n_head_kv(il), n_dev));
             }

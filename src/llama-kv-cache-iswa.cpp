@@ -150,6 +150,43 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                 throw std::runtime_error("SJ-KVaRN: a drafter that shares the main model's KV cache (Gemma 4 assistant/MTP) "
                         "supports one sequence only (-np 1), or use a plain KV cache (e.g. -ctk q8_0 -ctv q8_0)");
             }
+            // LLAMA_TSPLIT_SJKV_HEADS: a head-split main cache holds only this device's KV heads (sink + ring rows, body
+            // records, descriptor head count), so the drafter must run each shared layer's attention on the same heads:
+            // its Q rows split by whole KV groups with the main cache's per-device head count (llama-model.cpp sjkv_heads)
+            const uint32_t hkv_base = o->get_base()->sj_kvarn_heads_local();
+            const uint32_t hkv_swa  = o->get_swa()->sj_kvarn_heads_local();
+            if (hkv_base != 0 || hkv_swa != 0) {
+                const auto & hp = model.hparams;
+                const size_t n_dev = model.get_split_state_ud.n_devices;
+                if (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR || n_dev < 2) {
+                    throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS=1: the drafter shares the main model's head-split SJ-KVaRN "
+                            "cache but is not on the -sm tensor devices; unset LLAMA_TSPLIT_SJKV_HEADS (attention replicated) or "
+                            "run without the drafter");
+                }
+                for (uint32_t il = 0; il < hp.n_layer_all; ++il) {
+                    const int32_t il_src = share ? share((int32_t) il) : -1;
+                    if (il_src < 0 || (uint32_t) il >= model.layers.size() || model.layers[il].wq == nullptr) {
+                        continue;
+                    }
+                    const uint32_t hkv = hp.is_swa(il) ? hkv_swa : hkv_base;
+                    const ggml_tensor * wq = model.layers[il].wq;
+                    const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(wq,
+                            const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud));
+                    const int64_t q_per_kv = (int64_t) hp.n_embd_head_k(il)*(hp.n_head(il)/std::max<uint32_t>(1, hp.n_head_kv(il)));
+                    bool ok = hkv != 0 && ss.axis == GGML_BACKEND_SPLIT_AXIS_1 && ss.n_segments == 1 && ss.nr[0] == 1 && q_per_kv > 0;
+                    for (size_t j = 0; ok && j < n_dev; ++j) {
+                        ok = ss.ne[j] == (int64_t) hkv*q_per_kv;
+                    }
+                    if (!ok) {
+                        throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1: drafter layer %u reads main-cache layer %d, "
+                                "which holds %u KV heads per device, but the drafter's attention is not split by the same heads "
+                                "(n_head_kv %u, %zu devices, even -ts needed); unset LLAMA_TSPLIT_SJKV_HEADS or run without the drafter",
+                                il, il_src, hkv, hp.n_head_kv(il), n_dev));
+                    }
+                }
+                LLAMA_LOG_INFO("%s: LLAMA_TSPLIT_SJKV_HEADS: the drafter reads the head-split SJ-KVaRN cache in place "
+                        "(%u full / %u sliding-window KV heads per device)\n", __func__, hkv_base, hkv_swa);
+            }
             LLAMA_LOG_INFO("%s: SJMTP: the drafter reads the main model's SJ-KVaRN cache (LLAMA_SJMTP=0 refuses)\n", __func__);
             sj_kvarn = llama_sj_kvarn_config{};
         } else if (other_sj || sj_kvarn.enabled()) {
