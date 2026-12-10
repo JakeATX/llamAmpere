@@ -1939,7 +1939,9 @@ llama_kv_cache::llama_kv_cache(
         // guards still apply: rotation only takes effect on quantized types with head_dim % 64 == 0 (master's #21038).
         const char * ROT_K_OV = getenv("LLAMA_ATTN_ROT_K_OVERRIDE");
         if (ROT_K_OV && *ROT_K_OV && !attn_rot_disable && !sj_kvarn.enabled()) {
-            attn_rot_k_default = false;
+            // =0 turns K off; =1 keeps the default's master-size K when the default already chose K, otherwise it is
+            // the old opt-in (any quantized type, 64 unless LLAMA_ATTN_ROT_K_NROT)
+            attn_rot_k_default = attn_rot_k_default && atoi(ROT_K_OV) != 0;
             attn_rot_k =
                 atoi(ROT_K_OV) != 0 &&
                 n_embd_head_k_all > 0 &&
