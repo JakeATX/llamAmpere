@@ -3390,6 +3390,29 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2(ggml_backend_cuda_c
 // difference that exists between the base f16-MMA and f16-VEC kernels — not a regression — but
 // it fails strict token-identity. GGML_TURBO_MMA_FUSED=0 is the VEC kill-switch for anyone who
 // needs that identity guarantee back.
+// [GEMKV2] GGML_CUDA_FA_Q8_D512=1 (default off): D=512 q8_0/q8_0 flash attention reads the quantized KV in place
+// (fused MMA tile loader) instead of converting the whole K and V to f16 on every call.
+static bool ggml_cuda_fattn_q8_d512() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_FA_Q8_D512");
+        const bool v = e && atoi(e) != 0;
+        if (v) {
+            GGML_LOG_WARN("GGML_CUDA_FA_Q8_D512=1: D=512 q8_0 KV fused MMA route enabled\n");
+        }
+        return v;
+    }();
+    return on;
+}
+// engage proof: WARN (INFO never reaches a default server log), once for the first call and once for the first call at 32K+ KV
+static void ggml_cuda_fattn_q8_d512_log(const int64_t n_q, const int64_t n_kv) {
+    static bool logged[2] = {false, false};
+    const int i = n_kv >= 32768 ? 1 : 0;
+    if (!logged[i]) {
+        logged[i] = true;
+        GGML_LOG_WARN("flash_attn_ext: Q8_D512 ENGAGED: D=512 q8_0/q8_0 fused MMA, n_q %d, n_kv %d\n", (int) n_q, (int) n_kv);
+    }
+}
+
 static bool ggml_cuda_turbo_mma_fused() {
     static const bool v = []{
         const char * s = getenv("GGML_TURBO_MMA_FUSED");
@@ -4183,6 +4206,35 @@ static bool ggml_cuda_flash_attn_ext_fused(ggml_backend_cuda_context * ctx, ggml
         if (ggml_cuda_q8_turbo3_mma_fused() && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
                 Q->ne[0] == 256 && V->ne[0] == 256 && Q->ne[1] >= q8_min_q && Q->ne[1] <= q8_max_q && turing_mma_available(cc)) {
             FATTN_FUSED_LAUNCH(256, 256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+        }
+    }
+
+    // [GEMKV2] D=512 q8_0 K / q8_0 V (Gemma 4 global layers) at decode/verify widths 1..4 with GQA > 4: the q8_0 tiles are
+    // decoded straight into the MMA tile (same loader as the D=256 q8/q8 route above), so the whole q8_0 KV of the layer is
+    // no longer converted to f16 every call. T=3..4 run as two (2,8) query tiles: the (4,8) D=512 tile has half-row K loads.
+    if (ggml_cuda_fattn_q8_d512() && kv_rows == nullptr) {
+        const ggml_tensor * Q    = dst->src[0];
+        const ggml_tensor * K    = dst->src[1];
+        const ggml_tensor * V    = dst->src[2];
+        const ggml_tensor * mask = dst->src[3];
+        const int cc = ggml_cuda_info().devices[device].cc;
+        bool extra_src = false;
+        for (int i = 5; i < GGML_MAX_SRC; ++i) {
+            extra_src = extra_src || dst->src[i] != nullptr;
+        }
+        if (!extra_src && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && Q->ne[0] == 512 && K->ne[0] == 512 &&
+                V->ne[0] == 512 && Q->ne[1] >= 1 && Q->ne[1] <= 4 && mask != nullptr && turing_mma_available(cc) &&
+                GGML_CUDA_CC_IS_NVIDIA(cc) && Q->ne[2] % K->ne[2] == 0 && Q->ne[2] / K->ne[2] > 4 &&
+                (Q->ne[2] / K->ne[2]) % 8 == 0 && ggml_cuda_flash_attn_ext_mma_turbo_use_gqa(dst)) {
+            if (ctx != nullptr) {
+                ggml_cuda_fattn_q8_d512_log(Q->ne[1], K->ne[1]);
+                if (Q->ne[1] == 1) {
+                    ggml_cuda_flash_attn_ext_mma_turbo_case<512, 512, 1, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(*ctx, dst);
+                } else {
+                    ggml_cuda_flash_attn_ext_mma_turbo_case<512, 512, 2, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(*ctx, dst);
+                }
+            }
+            return true;
         }
     }
 
