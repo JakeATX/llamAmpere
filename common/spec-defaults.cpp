@@ -299,14 +299,14 @@ static void common_speculative_apply_file_default(common_params & params, const 
         LOG_INF("speculative: %s drafter %s not applied: %s=0 (drafting off)\n", arch.c_str(), row.model.c_str(), row.kill_env.c_str());
         return;
     }
-    if (row.single_slot && params.n_parallel > 1) {
+    const std::string file = common_arch_spec_default_file(row, params.model.path);
+    const size_t min_mib = common_arch_min_gpu_total_mib(params);
+    const char * why_not = nullptr;
+    if (!file.empty() && row.single_slot && params.n_parallel > 1) {
         LOG_INF("speculative: %s drafter %s not applied: -np %d > 1 (one-slot default; drafting off)\n", arch.c_str(),
                 row.model.c_str(), params.n_parallel);
         return;
     }
-    const std::string file = common_arch_spec_default_file(row, params.model.path);
-    const size_t min_mib = common_arch_min_gpu_total_mib(params);
-    const char * why_not = nullptr;
     if (file.empty()) {
         std::string names = row.model;
         for (const auto & alt : row.model_alt) {
