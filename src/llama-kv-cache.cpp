@@ -1929,12 +1929,14 @@ llama_kv_cache::llama_kv_cache(
         //    the fused rel-bias q8_0 decode kernel (INKATTN, SWA layers only) and the INKLSA-SJ sparse index refresh
         //    (llama-graph.cpp !rot checks). Other plain SWA types (q4_0 ...) never used those paths and still rotate
         //    (measured Inkling q4_0 KV-quant KLD 0.0107 -> 0.0054 with rotation); the Inkling base cache still rotates;
-        //  - Inkling loop models: the read-only Coda pass (inkling2-loop only) asserts an unrotated cache
-        //    (llama-graph.cpp Case C GGML_ASSERT(!rot ...)).
+        //  - Inkling loop models (the shipped Inkling-2-Mini files are inkling2_loop) with LLAMA_INK_LOOPCD_MODE=coda: the
+        //    read-only Coda pass (inkling2-loop.cpp, mode 4) asserts an unrotated cache (llama-graph.cpp Case C
+        //    GGML_ASSERT(!rot ...)). Without coda mode loop models rotate like any other model.
         const bool ink_arch = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
         const char * inkkv_swa_type = getenv("LLAMA_INKKV_SWA_TYPE");
+        const char * loopcd_mode = getenv("LLAMA_INK_LOOPCD_MODE");
         const bool rot_default_exempt =
-            model.arch == LLM_ARCH_INKLING2_LOOP ||
+            (model.arch == LLM_ARCH_INKLING2_LOOP && loopcd_mode && strcmp(loopcd_mode, "coda") == 0) ||
             (ink_arch && swa_type != LLAMA_SWA_TYPE_NONE &&
              ((type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0) || (inkkv_swa_type && *inkkv_swa_type)));
         if (rot_default_on && rot_default_exempt && !attn_rot_disable && !sj_kvarn.enabled() &&
