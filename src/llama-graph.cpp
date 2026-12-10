@@ -13182,6 +13182,16 @@ void llm_graph_context::build_sampling() const {
     if (backend_sampler && tsplit_shard_offs && res->t_logits_ids == nullptr && t_logits->type == GGML_TYPE_F32 &&
             t_logits->ne[1] > 0 && ggml_nrows(t_logits) == t_logits->ne[1] && ggml_is_contiguous(t_logits) &&
             !samplers.empty() && !cparams.mtp_chain) {
+        // the logits must come straight from the vocab-split head (a matmul with model.output, optionally scaled or
+        // biased elementwise), so they are split on axis 0 exactly like the head's rows
+        const ggml_tensor * h = t_logits;
+        for (int d = 0; d < 4 && h != nullptr && h->op != GGML_OP_MUL_MAT; ++d) {
+            h = h->op == GGML_OP_MUL || h->op == GGML_OP_SCALE || h->op == GGML_OP_ADD ? h->src[0] : nullptr;
+        }
+        shard_k = h != nullptr && h->op == GGML_OP_MUL_MAT && h->src[0] == model.output ? -1 : 0;
+    }
+    if (shard_k < 0) {
+        shard_k = 0;
         for (const auto & [seq_id, sampler] : samplers) {
             const int32_t k = llama_sampler_topk_only_k(sampler);
             if (k <= 0 || k > 64 || (shard_k != 0 && k != shard_k)) {
