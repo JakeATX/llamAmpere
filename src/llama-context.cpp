@@ -16105,28 +16105,66 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
         const char * tag = nullptr;
         bool has_host_ref = false;
         if (llama_kq_mask_deferred_get(src, n_visible, &n_kv, &tag, &has_host_ref)) {
-            using fill_fn = bool (*)(ggml_backend_t, ggml_tensor *, const int32_t *, int64_t, int64_t);
-            auto * dev  = ggml_backend_get_device(backend);
-            auto * reg  = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-            fill_fn fill = nullptr;
-            if (reg && nk_dev_mask) {
-                fill = (fill_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nk_fill_prefix_mask");
+            bool filled = false;
+            if (ggml_backend_is_meta(backend)) {
+                if (ggml_nbytes(dst) == ggml_nbytes(src)) {
+                    filled = ggml_backend_meta_fill_prefix_mask(
+                            backend, dst, n_visible.data(), (int64_t) n_visible.size(), n_kv, nk_dev_mask);
+                }
+            } else {
+                using fill_fn = bool (*)(ggml_backend_t, ggml_tensor *, const int32_t *, int64_t, int64_t);
+                auto * dev  = ggml_backend_get_device(backend);
+                auto * reg  = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                fill_fn fill = nullptr;
+                if (reg && nk_dev_mask) {
+                    fill = (fill_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nk_fill_prefix_mask");
+                }
+                if (!fill && reg) {
+                    fill = (fill_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fill_prefix_mask");
+                }
+                if (fill && ggml_nbytes(dst) == ggml_nbytes(src)) {
+                    filled = fill(backend, dst, n_visible.data(), (int64_t) n_visible.size(), n_kv);
+                }
             }
-            if (!fill && reg) {
-                fill = (fill_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fill_prefix_mask");
-            }
-            if (fill && ggml_nbytes(dst) == ggml_nbytes(src) && fill(backend, dst, n_visible.data(), (int64_t) n_visible.size(), n_kv)) {
+            if (filled) {
                 if (nk_dev_mask && has_host_ref && llama_nk_dev_mask_check_enabled()) {
                     ggml_backend_synchronize(backend);
                     const size_t nbytes = ggml_nbytes(dst);
                     const int64_t n_rows = (int64_t) n_visible.size();
                     thread_local std::vector<uint16_t> dev_buf;
                     dev_buf.resize(nbytes / sizeof(uint16_t));
-                    ggml_backend_tensor_get(dst, dev_buf.data(), 0, nbytes);
                     const uint16_t * cpu_buf = (const uint16_t *) src->data;
+                    bool match = true;
+                    int bad_dev = -1;
+                    size_t n_checked = 1;
+                    if (ggml_backend_is_meta(backend)) {
+                        n_checked = ggml_backend_meta_n_backends(backend);
+                        if (n_checked == 0) {
+                            match = false;
+                            bad_dev = 0;
+                        }
+                        for (size_t j = 0; j < n_checked; ++j) {
+                            ggml_tensor * st = ggml_backend_meta_mirrored_simple_tensor(backend, dst, j);
+                            if (st == nullptr || ggml_nbytes(st) != nbytes) {
+                                match = false;
+                                bad_dev = (int) j;
+                                std::memset(dev_buf.data(), 0, nbytes);
+                                break;
+                            }
+                            ggml_backend_tensor_get(st, dev_buf.data(), 0, nbytes);
+                            if (std::memcmp(dev_buf.data(), cpu_buf, nbytes) != 0) {
+                                match = false;
+                                bad_dev = (int) j;
+                                break;
+                            }
+                        }
+                    } else {
+                        ggml_backend_tensor_get(dst, dev_buf.data(), 0, nbytes);
+                        match = (std::memcmp(dev_buf.data(), cpu_buf, nbytes) == 0);
+                    }
                     static std::atomic<int64_t> g_ok{0}, g_fail{0}, g_ok_nc{0}, g_ok_sj{0}, g_ok_c{0};
                     const char * tname = tag ? tag : "?";
-                    if (std::memcmp(dev_buf.data(), cpu_buf, nbytes) == 0) {
+                    if (match) {
                         const int64_t ok_n = g_ok.fetch_add(1, std::memory_order_relaxed) + 1;
                         if (std::strcmp(tname, "kq_noncausal") == 0) {
                             g_ok_nc.fetch_add(1, std::memory_order_relaxed);
@@ -16136,8 +16174,8 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
                             g_ok_c.fetch_add(1, std::memory_order_relaxed);
                         }
                         if (ok_n == 1 || (ok_n % 256) == 0) {
-                            LLAMA_LOG_WARN("[NK_DEV_MASK_CHECK] OK #%lld tag=%s n_rows=%lld n_kv=%lld nv0=%d nv_last=%d (nc=%lld sj=%lld c=%lld fail=%lld)\n",
-                                    (long long) ok_n, tname, (long long) n_rows, (long long) n_kv,
+                            LLAMA_LOG_WARN("[NK_DEV_MASK_CHECK] OK #%lld tag=%s devs=%zu n_rows=%lld n_kv=%lld nv0=%d nv_last=%d (nc=%lld sj=%lld c=%lld fail=%lld)\n",
+                                    (long long) ok_n, tname, n_checked, (long long) n_rows, (long long) n_kv,
                                     n_rows > 0 ? n_visible[0] : 0, n_rows > 0 ? n_visible[(size_t) (n_rows - 1)] : 0,
                                     (long long) g_ok_nc.load(std::memory_order_relaxed),
                                     (long long) g_ok_sj.load(std::memory_order_relaxed),
@@ -16160,8 +16198,8 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
                                 }
                             }
                         }
-                        LLAMA_LOG_ERROR("[NK_DEV_MASK_CHECK] MISMATCH #%lld tag=%s n_rows=%lld n_kv=%lld row=%lld col=%lld dev=0x%04x cpu=0x%04x (ok=%lld)\n",
-                                (long long) fail_n, tname, (long long) n_rows, (long long) n_kv,
+                        LLAMA_LOG_ERROR("[NK_DEV_MASK_CHECK] MISMATCH #%lld tag=%s dev_idx=%d n_rows=%lld n_kv=%lld row=%lld col=%lld dev=0x%04x cpu=0x%04x (ok=%lld)\n",
+                                (long long) fail_n, tname, bad_dev, (long long) n_rows, (long long) n_kv,
                                 (long long) bad_r, (long long) bad_c, (unsigned) dev_v, (unsigned) cpu_v,
                                 (long long) g_ok.load(std::memory_order_relaxed));
                     }
