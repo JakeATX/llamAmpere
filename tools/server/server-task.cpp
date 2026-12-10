@@ -2150,6 +2150,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     auto it_best      = states.end();
     auto it_best_disk = disk.entries.end();
+    bool best_pin_hit = false; // [CKSYS] the RAM pick passed only through its pinned checkpoint: copy it, keep the entry
 
     // [RADIX] LLAMA_CACHE_RADIX=1: the common prefix of every text-only RAM entry from one walk of the prefix index
     const std::unordered_map<uint64_t, size_t> radix_hits = server_prefix_radix_enabled() ? radix_lcp(tokens_new)
@@ -2193,6 +2194,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             lcp_best    = lcp_cur;
 
             it_best = it;
+            best_pin_hit = pin_hit;
         }
     }
 
@@ -2363,6 +2365,29 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         if (t_kv_nonempty_us) { *t_kv_nonempty_us = 0; }
         if (n_prompt_prev)    { *n_prompt_prev    = 0; }
 
+        return true;
+    }
+
+    if (it_best != states.end() && best_pin_hit) {
+        // [CKSYS] a sibling chat's entry shared only up to its pinned checkpoint: write a copy into the slot and keep the entry
+        // (that chat's own cache stays whole), taking only the checkpoints inside the common prefix
+        const int64_t t_start = ggml_time_us();
+        if (!restore(*it_best, ctx_tgt, ctx_dft, id_slot, spec, /*keep=*/ true)) {
+            return false;
+        }
+        prompt.tokens = it_best->prompt.tokens.clone();
+        prompt.lora_scales = it_best->prompt.lora_scales;
+        prompt.checkpoints.clear();
+        for (const auto & cp : it_best->prompt.checkpoints) {
+            if (cp.n_tokens <= lcp_best) {
+                prompt.checkpoints.push_back(cp);
+            }
+        }
+        SRV_INF(" - [CKSYS] copied cached prompt (%zu tokens, %zu checkpoints in the shared %d) from RAM in %.2f ms, entry kept\n",
+                it_best->prompt.tokens.size(), prompt.checkpoints.size(), lcp_best, (ggml_time_us() - t_start) / 1000.0);
+        if (t_kv_nonempty_us) { *t_kv_nonempty_us = 0; }
+        if (n_prompt_prev)    { *n_prompt_prev    = 0; }
+        states.splice(states.end(), states, it_best); // in use again: the oldest entry is evicted first
         return true;
     }
 
