@@ -1900,25 +1900,59 @@ llama_kv_cache::llama_kv_cache(
         const char * LLAMA_ATTN_ROT_DISABLE = getenv("LLAMA_ATTN_ROT_DISABLE");
         const bool attn_rot_disable = !model.attn_rot || (LLAMA_ATTN_ROT_DISABLE ? (atoi(LLAMA_ATTN_ROT_DISABLE) != 0) : false);
 
-        // Default: rotation OFF on both sides (safe across all tested model families).
-        // Override per side via env vars below.
+        // fork KVROTDEF (NANBEIGE 12-10): default policy for master's #21038 rotation on PLAIN block-quantized KV
+        // (q8_0 / q4_0 / q4_1 / q5_0 / q5_1 / iq4_nl). SJ-KVaRN and the TurboQuant types (turbo*, tq*) keep their own
+        // transform and are never touched by this default. Measured (KVDECIDE/KVFLOOR, 5 models x q8_0/q4_0, -ub 512):
+        // rotation OFF costs up to 3.5x stock's KV-quant KLD (Nanbeige q8_0 0.085 vs 0.024); ON matches stock within error
+        // on Mellum/Qwen3.8-27B/Gemma 4/q4_0 (Gemma 4 q8_0 better: 0.019 vs 0.045) but Nanbeige q8_0 at ub 512 stays
+        // +0.015 over stock (0.040 vs 0.024); decode cost -0.4..-0.9% (KVROTSPEED). The 07-31 TurboQuant port turned it
+        // OFF citing V-side cases on q8 K + turbo4 V; those V caches are turbo types, which this default skips.
+        //   LLAMA_ATTN_ROT_DEFAULT=1 on / =0 off; unset -> kAttnRotDefaultOn (false until Jake's call; flip = one line).
+        // With the default on, K uses master's matrix size (largest power of 2 dividing the head) unless
+        // LLAMA_ATTN_ROT_K_NROT says otherwise, V uses 64 (as master). Per-side LLAMA_ATTN_ROT_{K,V}_OVERRIDE, when set,
+        // decide that side either way (=0 turns a side off); LLAMA_ATTN_ROT_DISABLE=1 stays the hard lock-out.
+        static constexpr bool kAttnRotDefaultOn = false;
+        const auto plain_block_quant = [](ggml_type t) {
+            return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 ||
+                   t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q5_1 || t == GGML_TYPE_IQ4_NL;
+        };
+        const char * ROT_DEF = getenv("LLAMA_ATTN_ROT_DEFAULT");
+        const bool rot_default_on = (ROT_DEF && *ROT_DEF) ? atoi(ROT_DEF) != 0 : kAttnRotDefaultOn;
+        bool attn_rot_k_default = false;
+
         bool attn_rot_k = false;
         bool attn_rot_v = false;
 
+        if (rot_default_on && !attn_rot_disable && !sj_kvarn.enabled()) {
+            attn_rot_k_default =
+                n_embd_head_k_all > 0 &&
+                plain_block_quant(type_k) &&
+                hparams.n_embd_head_k() % 64 == 0;
+            attn_rot_k = attn_rot_k_default;
+            attn_rot_v =
+                n_embd_head_v_all > 0 &&
+                plain_block_quant(type_v) &&
+                hparams.n_embd_head_v() % 64 == 0;
+        }
+
         // Per-side overrides. Set LLAMA_ATTN_ROT_K_OVERRIDE=1 / LLAMA_ATTN_ROT_V_OVERRIDE=1
-        // to enable rotation. The cache type and head-dim alignment guards below
-        // still apply: rotation only takes effect on quantized types with
-        // head_dim % 64 == 0 (master's #21038 requirements).
+        // to enable rotation (=0 disables that side under the default). The cache type and head-dim alignment
+        // guards still apply: rotation only takes effect on quantized types with head_dim % 64 == 0 (master's #21038).
         const char * ROT_K_OV = getenv("LLAMA_ATTN_ROT_K_OVERRIDE");
-        if (ROT_K_OV && atoi(ROT_K_OV) != 0 && !attn_rot_disable && !sj_kvarn.enabled()) {
+        if (ROT_K_OV && *ROT_K_OV && !attn_rot_disable && !sj_kvarn.enabled()) {
+            // =0 turns K off; =1 keeps the default's master-size K when the default already chose K, otherwise it is
+            // the old opt-in (any quantized type, 64 unless LLAMA_ATTN_ROT_K_NROT)
+            attn_rot_k_default = attn_rot_k_default && atoi(ROT_K_OV) != 0;
             attn_rot_k =
+                atoi(ROT_K_OV) != 0 &&
                 n_embd_head_k_all > 0 &&
                 ggml_is_quantized(type_k) &&
                 hparams.n_embd_head_k() % 64 == 0;
         }
         const char * ROT_V_OV = getenv("LLAMA_ATTN_ROT_V_OVERRIDE");
-        if (ROT_V_OV && atoi(ROT_V_OV) != 0 && !attn_rot_disable && !sj_kvarn.enabled()) {
+        if (ROT_V_OV && *ROT_V_OV && !attn_rot_disable && !sj_kvarn.enabled()) {
             attn_rot_v =
+                atoi(ROT_V_OV) != 0 &&
                 n_embd_head_v_all > 0 &&
                 ggml_is_quantized(type_v) &&
                 hparams.n_embd_head_v() % 64 == 0;
@@ -1948,7 +1982,7 @@ llama_kv_cache::llama_kv_cache(
             // (gemma-4 26B-A4B reportedly regresses with the largest tile).
             // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4141323088
             const char * LLAMA_ATTN_ROT_K_NROT = getenv("LLAMA_ATTN_ROT_K_NROT");
-            int nrot = LLAMA_ATTN_ROT_K_NROT ? atoi(LLAMA_ATTN_ROT_K_NROT) : 64;
+            int nrot = LLAMA_ATTN_ROT_K_NROT ? atoi(LLAMA_ATTN_ROT_K_NROT) : (attn_rot_k_default ? 0 : 64); // KVROTDEF: default-on K = master size
 
             // the DSA lightning-indexer rotation is not tuning: the deepseek32/dots3note indexer graphs apply it with a
             // plain ggml_mul_mat over the whole indexer head, so it keeps master's size (the largest power of 2 dividing
