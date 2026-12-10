@@ -1903,8 +1903,9 @@ llama_kv_cache::llama_kv_cache(
         // fork KVROTDEF (NANBEIGE 12-10): default policy for master's #21038 rotation on PLAIN block-quantized KV
         // (q8_0 / q4_0 / q4_1 / q5_0 / q5_1 / iq4_nl). SJ-KVaRN and the TurboQuant types (turbo*, tq*) keep their own
         // transform and are never touched by this default. Measured (KVDECIDE/KVFLOOR, 5 models x q8_0/q4_0, -ub 512):
-        // rotation OFF costs up to 2-3x stock's KV-quant KLD (Nanbeige q8_0 0.085 vs 0.024); ON matches stock everywhere
-        // (Gemma 4 q8_0 better: 0.019 vs 0.045); decode cost -0.4..-0.9% (KVROTSPEED). The 07-31 TurboQuant port turned it
+        // rotation OFF costs up to 3.5x stock's KV-quant KLD (Nanbeige q8_0 0.085 vs 0.024); ON matches stock within error
+        // on Mellum/Qwen3.8-27B/Gemma 4/q4_0 (Gemma 4 q8_0 better: 0.019 vs 0.045) but Nanbeige q8_0 at ub 512 stays
+        // +0.015 over stock (0.040 vs 0.024); decode cost -0.4..-0.9% (KVROTSPEED). The 07-31 TurboQuant port turned it
         // OFF citing V-side cases on q8 K + turbo4 V; those V caches are turbo types, which this default skips.
         //   LLAMA_ATTN_ROT_DEFAULT=1 on / =0 off; unset -> kAttnRotDefaultOn (false until Jake's call; flip = one line).
         // With the default on, K uses master's matrix size (largest power of 2 dividing the head) unless
