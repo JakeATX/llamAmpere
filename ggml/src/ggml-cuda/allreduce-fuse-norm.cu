@@ -68,7 +68,7 @@ static __device__ __forceinline__ void ggml_cuda_ar_fn_load_cv(void * __restrict
 // Because nrows <= GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS (8), each CTA uses its
 // own (slot, rank, row) arrival word and monotonic local VRAM counter with
 // zero cross-CTA synchronization.
-template <int block_size>
+template <int block_size, bool sandwich>
 static __global__ void __launch_bounds__(block_size) ggml_cuda_ar_fuse_norm_kernel(
         const float       *                p_own,
         const float       *                x_res,
@@ -84,7 +84,8 @@ static __global__ void __launch_bounds__(block_size) ggml_cuda_ar_fuse_norm_kern
         uint32_t          *                arrival_mine,
         const uint32_t    *                arrival_other,
         const uint64_t                     timeout_ns,
-        uint32_t          *                err_mine) {
+        uint32_t          *                err_mine,
+        const ggml_cuda_ar_sandwich_args   sw) {
     constexpr int ELEMS_PER_VEC = 8; // 16 bytes = 8 x nv_bfloat16
     constexpr int ARRIVAL_WORDS = (int) (GGML_CUDA_AR_LOCKSTEP_ARRIVAL_STRIDE / sizeof(uint32_t));
 
@@ -191,6 +192,16 @@ static __global__ void __launch_bounds__(block_size) ggml_cuda_ar_fuse_norm_kern
 
     __syncthreads();
 
+    if constexpr (sandwich) {
+        const auto ar_sum = [&](const int col) {
+            return ggml_cuda_ar_fadd_rn(
+                ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(p_row[col])),
+                ggml_cuda_cast<float>(s_peer[col]));
+        };
+        ggml_cuda_ar_sandwich_epilogue<block_size>(ar_sum, x_row, r_row, n_row, gamma, sw, ncols, eps, s_sum);
+        return;
+    }
+
     // Phase 3b: compute deterministic BF16-wire sum + residual ADD, write the
     // residual output r_row (needed by the next skip connection), and accumulate
     // sum-of-squares in exact rms_norm_f32<block_size, 1, false> order.
@@ -237,30 +248,29 @@ void ggml_cuda_ar_fuse_norm_launch(
         const uint32_t * arrival_other,
         uint64_t         timeout_ns,
         uint32_t       * err_mine,
-        cudaStream_t     stream) {
+        cudaStream_t     stream,
+        const ggml_cuda_ar_sandwich_args * sw) {
     GGML_ASSERT(ncols > 0 && ncols <= GGML_CUDA_AR_FUSE_NORM_MAX_COLS);
     GGML_ASSERT(nrows > 0 && nrows <= GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS);
 
     const int    row_wire_stride = static_cast<int>(ggml_cuda_ar_fuse_norm_row_stride(ncols));
     const size_t smem_bytes      = static_cast<size_t>(row_wire_stride) * sizeof(nv_bfloat16);
 
+    const ggml_cuda_ar_sandwich_args sw_val = sw != nullptr ? *sw : ggml_cuda_ar_sandwich_args{};
+#define GGML_CUDA_AR_FN_LAUNCH(BS, SW)                                                     \
+    ggml_cuda_ar_fuse_norm_kernel<BS, SW><<<dim3(nrows), dim3(BS), smem_bytes, stream>>>( \
+        p_own, x_res, res_dst, gamma, norm_dst,                                           \
+        reinterpret_cast<nv_bfloat16 *>(host_mine),                                       \
+        reinterpret_cast<const nv_bfloat16 *>(host_other),                                \
+        ncols, row_wire_stride, eps,                                                      \
+        dev_counter_mine, arrival_mine, arrival_other,                                    \
+        timeout_ns, err_mine, sw_val)
     if (ncols < 1024) {
-        ggml_cuda_ar_fuse_norm_kernel<256><<<dim3(nrows), dim3(256), smem_bytes, stream>>>(
-            p_own, x_res, res_dst, gamma, norm_dst,
-            reinterpret_cast<nv_bfloat16 *>(host_mine),
-            reinterpret_cast<const nv_bfloat16 *>(host_other),
-            ncols, row_wire_stride, eps,
-            dev_counter_mine, arrival_mine, arrival_other,
-            timeout_ns, err_mine);
+        if (sw != nullptr) { GGML_CUDA_AR_FN_LAUNCH(256, true); } else { GGML_CUDA_AR_FN_LAUNCH(256, false); }
     } else {
-        ggml_cuda_ar_fuse_norm_kernel<1024><<<dim3(nrows), dim3(1024), smem_bytes, stream>>>(
-            p_own, x_res, res_dst, gamma, norm_dst,
-            reinterpret_cast<nv_bfloat16 *>(host_mine),
-            reinterpret_cast<const nv_bfloat16 *>(host_other),
-            ncols, row_wire_stride, eps,
-            dev_counter_mine, arrival_mine, arrival_other,
-            timeout_ns, err_mine);
+        if (sw != nullptr) { GGML_CUDA_AR_FN_LAUNCH(1024, true); } else { GGML_CUDA_AR_FN_LAUNCH(1024, false); }
     }
+#undef GGML_CUDA_AR_FN_LAUNCH
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -269,7 +279,8 @@ void ggml_cuda_ar_fuse_norm_launch(
 void ggml_cuda_ar_fuse_norm_launch(
         const float *, const float *, float *, const float *, float *,
         void *, const void *, int, int, float,
-        uint32_t *, uint32_t *, const uint32_t *, uint64_t, uint32_t *, cudaStream_t) {
+        uint32_t *, uint32_t *, const uint32_t *, uint64_t, uint32_t *, cudaStream_t,
+        const ggml_cuda_ar_sandwich_args *) {
     GGML_ABORT("allreduce-fuse-norm: unsupported on MUSA");
 }
 
