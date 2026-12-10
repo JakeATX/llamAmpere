@@ -795,13 +795,16 @@ struct llama_meta_device_get_split_state_userdata {
     size_t                     n_devices;
     const struct llama_model * model;
     bool                       sj_kvarn = false;
+    bool                       sjkv_heads_veto = false; // the Gemma 4 default head split is off for this load (see llama_tsplit_sjkv_heads_enabled)
 };
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
 
-// LLAMA_TSPLIT_SJKV_HEADS=1 (opt-in, -sm tensor + SJ-KVaRN): split the full-attention layers and their SJ-KVaRN cache
-// (ring K/V and the sealed body) by whole KV heads instead of running that attention replicated on every device
-bool llama_tsplit_sjkv_heads_enabled();
+// LLAMA_TSPLIT_SJKV_HEADS (-sm tensor + SJ-KVaRN): split the attention layers and their SJ-KVaRN cache (ring K/V and the
+// sealed body) by whole KV heads instead of running that attention replicated on every device. Default: on for Gemma 4
+// (and its assistant drafter), off otherwise; =1 forces it on (named error where it cannot apply), =0 is the kill switch.
+bool llama_tsplit_sjkv_heads_enabled(const llama_model & model);
+bool llama_tsplit_sjkv_heads_explicit(); // LLAMA_TSPLIT_SJKV_HEADS=1 set by the user
 
 struct llama_prec_policy {
     // the key is the weight tensor `res->src[0]`, stores the recommended accumulation type of the op

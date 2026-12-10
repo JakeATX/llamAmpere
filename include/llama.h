@@ -392,6 +392,8 @@ extern "C" {
         bool fit_ram;         // cap optional model read-ahead using available host RAM
         bool fit_ram_full_arena; // fork: launcher RAM-only fit may keep the full expert arena when RAM has headroom
         bool sj_kvarn;        // an SJ-KVaRN KV cache is planned: mirror the attention subgraph under SPLIT_MODE_TENSOR
+        bool sjkv_heads_veto; // fork (SJKVG4): the caller found a setting the default head-split SJ-KVaRN attention cannot
+                              // serve (-nkvo, SJ edge layers, WUSH, a drafter off the -sm tensor cards): keep it replicated
     };
 
     struct llama_sampler_seq_config {

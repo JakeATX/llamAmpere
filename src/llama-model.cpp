@@ -47,6 +47,7 @@
 #include <mutex>
 #include <numeric>
 #include <regex>
+#include "llama-lsa.h"
 #include <sstream>
 #include <stdexcept>
 #include <set>
@@ -441,9 +442,26 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
     return llama_model_create(arch, params);
 }
 
-bool llama_tsplit_sjkv_heads_enabled() {
-    static const bool on = [] { const char * e = getenv("LLAMA_TSPLIT_SJKV_HEADS"); return e && atoi(e) != 0; }();
-    return on;
+// -1 = unset, 0 = off (kill switch), 1 = on
+static int llama_tsplit_sjkv_heads_env() {
+    static const int v = [] { const char * e = getenv("LLAMA_TSPLIT_SJKV_HEADS"); return e ? (atoi(e) != 0 ? 1 : 0) : -1; }();
+    return v;
+}
+
+bool llama_tsplit_sjkv_heads_enabled(const llama_model & model) {
+    const int v = llama_tsplit_sjkv_heads_env();
+    if (v >= 0) {
+        return v != 0;
+    }
+    // default ON for Gemma 4 (Jake 12-10, lossless: split = unsplit SJ, KLD < 0.0001): its SJ attention no longer runs
+    // replicated on every card; LLAMA_TSPLIT_SJKV_HEADS=0 restores the replicated attention. Settings the split cannot
+    // serve were found before the load (common: -nkvo, edge layers, WUSH, drafter; load_tensors: partial -ngl, -ot on
+    // attention, LSA) and set the veto: the default then stays replicated, as before, instead of a load error.
+    return (model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) && !model.get_split_state_ud.sjkv_heads_veto;
+}
+
+bool llama_tsplit_sjkv_heads_explicit() {
+    return llama_tsplit_sjkv_heads_env() == 1;
 }
 
 // LLAMA_TSPLIT_SJKV_HEADS: the architectures whose SJ-KVaRN attention can be head-split (Qwen 3.5 family layout;
@@ -750,7 +768,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // LLAMA_TSPLIT_SJKV_HEADS: the 2-D SJ-KVaRN body [rec_bytes*n_head_kv, n_groups] splits on axis 0 like cache_k
         // (same reference tensor, so the same KV-head units); the rule after the mirror rules keeps it mirrored unless
         // the layer's attention is head-split
-        if (llama_tsplit_sjkv_heads_enabled() && llama_tsplit_sjkv_arch(ud->model->arch) && std::regex_match(tensor_name, pattern_sj_body)) {
+        if (llama_tsplit_sjkv_heads_enabled(*ud->model) && llama_tsplit_sjkv_arch(ud->model->arch) && std::regex_match(tensor_name, pattern_sj_body)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight", "attn_output_a.weight");
         }
 
@@ -1063,7 +1081,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     auto sjkv_heads = [&](uint32_t il) -> bool {
         // the Gemma 4 assistant is all nextn layers (n_layer() == 0): its attention layers count up to n_layer_all
         const uint32_t n_layer_sjkv = ud->model->arch == LLM_ARCH_GEMMA4_ASSISTANT ? hparams.n_layer_all : hparams.n_layer();
-        if (!llama_tsplit_sjkv_heads_enabled() || !ud->sj_kvarn || !sjkv_arch || ud->n_devices < 2 ||
+        if (!llama_tsplit_sjkv_heads_enabled(*ud->model) || !ud->sj_kvarn || !sjkv_arch || ud->n_devices < 2 ||
                 il >= n_layer_sjkv || hparams.is_recr(il) || hparams.n_head_kv(il) == 0) {
             return false;
         }
@@ -1361,7 +1379,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     if (ud->sj_kvarn && is_attention_tensor && !hparams.is_recr(tc.il) && !sjkv_split) {
         tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
     }
-    if (llama_tsplit_sjkv_heads_enabled() && !sjkv_split && std::regex_match(tensor_name, pattern_sj_body)) {
+    if (llama_tsplit_sjkv_heads_enabled(*ud->model) && !sjkv_split && std::regex_match(tensor_name, pattern_sj_body)) {
         tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
     }
 
@@ -2599,6 +2617,42 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
+
+    // fork (SJKVG4): the default (LLAMA_TSPLIT_SJKV_HEADS unset) head-split SJ-KVaRN attention of Gemma 4 needs every
+    // attention layer and its weights on the -sm tensor device and no LSA; otherwise it stays replicated, as before
+    if (get_split_state_ud.sj_kvarn && !get_split_state_ud.sjkv_heads_veto && llama_tsplit_sjkv_heads_enabled(*this) &&
+            !llama_tsplit_sjkv_heads_explicit() && split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        std::string why;
+        for (int il = 0; il < n_layer_all && why.empty(); ++il) {
+            const ggml_backend_dev_t d = pimpl->dev_layer[il].dev;
+            if (d == nullptr || ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_META) {
+                why = format("layer %d is not on the -sm tensor device (-ngl below all layers)", il);
+            }
+        }
+        if (why.empty() && params.tensor_buft_overrides) {
+            static const char * names[] = { "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_qkv.weight",
+                                            "attn_output.weight", "attn_q_norm.weight", "attn_k_norm.weight", "rope_freqs.weight" };
+            for (const auto * o = params.tensor_buft_overrides; o->pattern != nullptr && why.empty(); ++o) {
+                const std::regex re(o->pattern);
+                for (int il = 0; il < n_layer_all && why.empty(); ++il) {
+                    for (const char * n : names) {
+                        if (std::regex_search("blk." + std::to_string(il) + "." + n, re)) {
+                            why = format("-ot '%s' moves attention weights", o->pattern);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (why.empty() && llama_lsa_cfg().mode != llama_lsa_config::OFF) {
+            why = "LSA (LLAMA_LSA_MODE) is on";
+        }
+        if (!why.empty()) {
+            get_split_state_ud.sjkv_heads_veto = true;
+            LLAMA_LOG_INFO("%s: SJ-KVaRN attention runs replicated on every device (the Gemma 4 head split is off: %s; "
+                    "LLAMA_TSPLIT_SJKV_HEADS=1 forces it)\n", __func__, why.c_str());
+        }
+    }
 
     // fork (LOOPSPLIT): a looped core's repeat slots reuse the weights of the physical layer they repeat. Splitting by slot
     // put every physical layer (all weights) on the first devices and the repeat slots' KV and graph on the last ones, so
@@ -5546,6 +5600,7 @@ llama_model_params llama_model_default_params() {
         /*.fit_ram                     =*/ false,
         /*.fit_ram_full_arena          =*/ false,
         /*.sj_kvarn                    =*/ false,
+        /*.sjkv_heads_veto             =*/ false,
     };
 
     return result;

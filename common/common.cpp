@@ -1371,6 +1371,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     };
     info.n_ctx_train   = get_u32("context_length", 0);
     info.head_k        = get_u32("attention.key_length", 0);
+    info.n_layer       = get_u32("block_count", 0);
     info.head_v        = get_u32("attention.value_length", info.head_k);
     info.indexer_top_k = get_u32("attention.indexer_top_k", 0);
 
@@ -3824,6 +3825,61 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
+// fork (SJKVG4): Gemma 4 runs its SJ-KVaRN attention head-split under -sm tensor by default (LLAMA_TSPLIT_SJKV_HEADS
+// unset). Settings the split cannot serve and that only the caller knows are checked here, before the load: any of them
+// keeps the attention replicated, as before, with one log line (load_tensors checks -ngl, -ot and LSA itself).
+// LLAMA_TSPLIT_SJKV_HEADS=1 skips this and keeps the named errors; =0 turns the split off.
+static std::string common_sjkv_heads_veto(const common_params & params) {
+    if (getenv("LLAMA_TSPLIT_SJKV_HEADS") != nullptr || params.split_mode != LLAMA_SPLIT_MODE_TENSOR ||
+            (params.sj_kvarn_bits_k == 0 && params.sj_kvarn_bits_v == 0) || common_arch_of_model(params.model.path) != "gemma4") {
+        return {};
+    }
+    if (params.no_kv_offload) {
+        return "--no-kv-offload";
+    }
+    if (params.sj_kvarn_edge_layers > 0) {
+        return "--sjkvarn-edge-layers";
+    }
+    if (!params.sj_kvarn_transform.empty()) {
+        return "--sjkvarn-transform (WUSH)";
+    }
+    if (params.kv_stream_arena_mib > 0) {
+        return "the KV stream arena";
+    }
+    const auto & d = params.speculative.draft;
+    if (!params.speculative.has_dft()) {
+        return {};
+    }
+    // the drafter reads the main cache in place: it must be fully offloaded on the same devices in the same order
+    const common_gguf_info di = common_get_gguf_info(d.mparams.path);
+    if (d.n_gpu_layers >= 0 && (di.n_layer == 0 || d.n_gpu_layers < (int32_t) di.n_layer + 1)) {
+        return "-ngld below all drafter layers";
+    }
+    auto strip = [](const std::vector<ggml_backend_dev_t> & v) {
+        std::vector<ggml_backend_dev_t> r;
+        for (auto * x : v) { if (x != nullptr) { r.push_back(x); } }
+        return r;
+    };
+    if (!d.devices.empty() && strip(d.devices) != strip(params.devices)) {
+        return "-devd differs from -dev";
+    }
+    static const char * names[] = { "attn_q.weight", "attn_output.weight", "attn_q_norm.weight", "rope_freqs.weight" };
+    for (const auto & o : d.tensor_buft_overrides) {
+        if (o.pattern == nullptr) {
+            continue;
+        }
+        const std::regex re(o.pattern);
+        for (uint32_t il = 0; il < std::max<uint32_t>(di.n_layer, 8); ++il) {
+            for (const char * n : names) {
+                if (std::regex_search("blk." + std::to_string(il) + "." + n, re)) {
+                    return std::string("-otd '") + o.pattern + "' moves drafter attention weights";
+                }
+            }
+        }
+    }
+    return {};
+}
+
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
 
@@ -3844,6 +3900,15 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.fit_ram         = params.fit_params || params.fit_ram_only;
     mparams.fit_ram_full_arena = params.fit_ram_only;
     mparams.sj_kvarn        = params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0;
+    if (const std::string why = common_sjkv_heads_veto(params); !why.empty()) {
+        mparams.sjkv_heads_veto = true;
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LOG_INF("%s: SJ-KVaRN attention runs replicated on every device (the Gemma 4 head split is off: %s; "
+                    "LLAMA_TSPLIT_SJKV_HEADS=1 forces it)\n", __func__, why.c_str());
+        }
+    }
 
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
