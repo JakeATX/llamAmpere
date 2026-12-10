@@ -5009,6 +5009,18 @@ size_t llama_kv_cache::sj_kvarn_sink_io_bytes(uint32_t n_sink, const ggml_tensor
     return sj_kvarn_hkv_local ? (bytes + t->nb[1] - 1)/t->nb[1]*t->nb[1] : bytes;
 }
 
+ggml_backend_dev_t llama_kv_cache::layer_k_dev(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    const ggml_tensor * k = layers[it->second].k;
+    if (k != nullptr && k->buffer != nullptr) {
+        return ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k->buffer));
+    }
+    return model.dev_layer(il);
+}
+
 uint32_t llama_kv_cache::sj_kvarn_desc_hkv() const {
     return sj_kvarn_hkv_local ? sj_kvarn_hkv_local : hparams.n_head_kv(layers[0].il);
 }

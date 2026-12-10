@@ -156,36 +156,84 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             const uint32_t hkv_base = o->get_base()->sj_kvarn_heads_local();
             const uint32_t hkv_swa  = o->get_swa()->sj_kvarn_heads_local();
             if (hkv_base != 0 || hkv_swa != 0) {
+                // every way out is a named error: an unsplit, un-offloaded (-ngld 0 / partial -ngld), overridden (-ot) or
+                // differently ordered / disjoint (-devd) drafter would otherwise read half the heads or hit a meta assert
                 const auto & hp = model.hparams;
                 const size_t n_dev = model.get_split_state_ud.n_devices;
-                if (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR || n_dev < 2) {
-                    throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS=1: the drafter shares the main model's head-split SJ-KVaRN "
-                            "cache but is not on the -sm tensor devices; unset LLAMA_TSPLIT_SJKV_HEADS (attention replicated) or "
-                            "run without the drafter");
+                auto refuse = [&](uint32_t il, int32_t il_src, const char * why) {
+                    throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1: drafter layer %u reads the main model's head-split "
+                            "SJ-KVaRN layer %d, but %s; the drafter must be fully offloaded on the same -sm tensor devices in the "
+                            "same order (no -ngld < all, no -ot on its attention, -devd = -dev, even -ts). Unset "
+                            "LLAMA_TSPLIT_SJKV_HEADS (attention replicated) or run without the drafter", il, il_src, why));
+                };
+                if (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR || n_dev < 2 || !offload) {
+                    refuse(0, -1, "the drafter is not offloaded with -sm tensor on 2+ devices");
                 }
+                // same meta device: same simple devices in the same order (the meta backend compares them in order)
+                auto same_meta = [](ggml_backend_dev_t a, ggml_backend_dev_t b) {
+                    if (a == nullptr || b == nullptr || ggml_backend_dev_type(a) != GGML_BACKEND_DEVICE_TYPE_META ||
+                            ggml_backend_dev_type(b) != GGML_BACKEND_DEVICE_TYPE_META) {
+                        return false;
+                    }
+                    const size_t n = ggml_backend_meta_device_n_devs(a);
+                    if (n != ggml_backend_meta_device_n_devs(b)) {
+                        return false;
+                    }
+                    for (size_t j = 0; j < n; ++j) {
+                        if (ggml_backend_meta_device_simple_dev(a, j) != ggml_backend_meta_device_simple_dev(b, j)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                uint32_t n_checked = 0;
                 for (uint32_t il = 0; il < hp.n_layer_all; ++il) {
                     const int32_t il_src = share ? share((int32_t) il) : -1;
-                    if (il_src < 0 || (uint32_t) il >= model.layers.size() || model.layers[il].wq == nullptr) {
+                    if (il_src < 0) {
                         continue;
                     }
+                    const llama_kv_cache * src = hp.is_swa(il) ? o->get_swa() : o->get_base();
                     const uint32_t hkv = hp.is_swa(il) ? hkv_swa : hkv_base;
+                    if (!src->has_layer(il_src) || hkv == 0) {
+                        refuse(il, il_src, "that layer is not in the matching head-split cache (sliding-window vs full)");
+                    }
+                    if ((uint32_t) il >= model.layers.size() || model.layers[il].wq == nullptr || model.layers[il].wo == nullptr) {
+                        refuse(il, il_src, "the drafter layer has no separate attn_q / attn_output weight");
+                    }
+                    const ggml_backend_dev_t dst_dev = model.dev_layer(il);
+                    if (!same_meta(dst_dev, src->layer_k_dev(il_src))) {
+                        refuse(il, il_src, "the drafter layer is not on the main cache's -sm tensor device (offload / -devd order)");
+                    }
                     const ggml_tensor * wq = model.layers[il].wq;
-                    const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(wq,
-                            const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud));
-                    const int64_t q_per_kv = (int64_t) hp.n_embd_head_k(il)*(hp.n_head(il)/std::max<uint32_t>(1, hp.n_head_kv(il)));
-                    bool ok = hkv != 0 && ss.axis == GGML_BACKEND_SPLIT_AXIS_1 && ss.n_segments == 1 && ss.nr[0] == 1 && q_per_kv > 0;
+                    const ggml_tensor * wo = model.layers[il].wo;
+                    for (const ggml_tensor * w : { wq, wo }) {
+                        if (w->buffer != nullptr &&
+                                !same_meta(dst_dev, ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer)))) {
+                            refuse(il, il_src, "a drafter attention weight sits outside the -sm tensor device (-ot / partial -ngld)");
+                        }
+                    }
+                    auto * ud = const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud);
+                    const int64_t n_gqa = hp.n_head(il)/std::max<uint32_t>(1, hp.n_head_kv(il));
+                    const int64_t rows_q = (int64_t) hkv*n_gqa*hp.n_embd_head_k(il); // Q rows per device (attn_q axis 1)
+                    const int64_t rows_o = (int64_t) hkv*n_gqa*hp.n_embd_head_v(il); // attn_output input per device (axis 0)
+                    const ggml_backend_meta_split_state ssq = llama_meta_device_get_split_state(wq, ud);
+                    const ggml_backend_meta_split_state sso = llama_meta_device_get_split_state(wo, ud);
+                    bool ok = n_gqa > 0 && hp.n_head_kv(il)*1u == hkv*n_dev &&
+                            ssq.axis == GGML_BACKEND_SPLIT_AXIS_1 && ssq.n_segments == 1 && ssq.nr[0] == 1 &&
+                            sso.axis == GGML_BACKEND_SPLIT_AXIS_0 && sso.n_segments == 1 && sso.nr[0] == 1;
                     for (size_t j = 0; ok && j < n_dev; ++j) {
-                        ok = ss.ne[j] == (int64_t) hkv*q_per_kv;
+                        ok = ssq.ne[j] == rows_q && sso.ne[j] == rows_o;
                     }
                     if (!ok) {
-                        throw std::runtime_error(format("LLAMA_TSPLIT_SJKV_HEADS=1: drafter layer %u reads main-cache layer %d, "
-                                "which holds %u KV heads per device, but the drafter's attention is not split by the same heads "
-                                "(n_head_kv %u, %zu devices, even -ts needed); unset LLAMA_TSPLIT_SJKV_HEADS or run without the drafter",
-                                il, il_src, hkv, hp.n_head_kv(il), n_dev));
+                        refuse(il, il_src, "the drafter's attn_q / attn_output are not split by the same KV heads per device");
                     }
+                    n_checked++;
+                }
+                if (n_checked == 0) {
+                    refuse(0, -1, "no shared drafter layer could be checked");
                 }
                 LLAMA_LOG_INFO("%s: LLAMA_TSPLIT_SJKV_HEADS: the drafter reads the head-split SJ-KVaRN cache in place "
-                        "(%u full / %u sliding-window KV heads per device)\n", __func__, hkv_base, hkv_swa);
+                        "(%u layers checked; %u full / %u sliding-window KV heads per device)\n", __func__, n_checked, hkv_base, hkv_swa);
             }
             LLAMA_LOG_INFO("%s: SJMTP: the drafter reads the main model's SJ-KVaRN cache (LLAMA_SJMTP=0 refuses)\n", __func__);
             sj_kvarn = llama_sj_kvarn_config{};
