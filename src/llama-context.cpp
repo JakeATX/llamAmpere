@@ -675,11 +675,23 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
 // and a chain that is only a top-k(K) (the server's top-K verification chain) takes K per card from each card's own vocab
 // slice of the logits, gathers n_dev x K (value, token id) pairs to the sampler card and runs its top-k there: the same K
 // candidates as the full-row top-k (exact; equal logits at the K-th value may order differently), without moving the
-// vocab-wide rows. Other chains fall back to the gathered rows (as LLAMA_TSPLIT_BACKEND_SAMPLER=2). Unset/other = off.
+// vocab-wide rows. Other target chains stay on CPU sampling (set_sampler refuses them), except with
+// LLAMA_TSPLIT_BACKEND_SAMPLER=2, where they sample the gathered rows on the sampler card. Unset = on (default
+// since v0.8.3), "0"/other = off.
 static bool llama_tsplit_topk_shard_wanted() {
+    // default ON since v0.8.3 (TSPVHS + TSPVHG gate: 27B 2x3090 q88 100K drafter on, w7 -0.35..-0.44 ms/round on all three
+    // legs, output identical 18/18). "0" (or anything but "1") = kill switch. An explicit LLAMA_TSPLIT_BACKEND_SAMPLER=0
+    // (sampler card off) also keeps it off, since the shard path needs the sampler card. An explicit
+    // LLAMA_TSPLIT_BACKEND_SAMPLER=1 ("draft context only") no longer keeps the target off the sampler card while this is
+    // on; set_sampler still sends every target chain the shard path cannot take back to CPU sampling, as before.
     static const bool on = [] {
         const char * env = getenv("LLAMA_TSPLIT_TOPK_SHARD");
-        return env != nullptr && strcmp(env, "1") == 0;
+        if (env != nullptr) {
+            return strcmp(env, "1") == 0;
+        }
+        // LLAMA_TSPLIT_BACKEND_SAMPLER: only unset, "1" or "2" leave the sampler card on ("0"/other = off everywhere)
+        const char * bs = getenv("LLAMA_TSPLIT_BACKEND_SAMPLER");
+        return bs == nullptr || strcmp(bs, "1") == 0 || strcmp(bs, "2") == 0;
     }();
     return on;
 }
@@ -1978,8 +1990,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 for (size_t j = 0; j < n_devs; ++j) {
                     w += (j ? "/" : "") + std::to_string(ss.ne[j]);
                 }
-                LLAMA_LOG_WARN("%s: [TSPVOCAB] shard top-K on (LLAMA_TSPLIT_TOPK_SHARD=1): %zu cards, vocab rows %s\n",
-                        __func__, n_devs, w.c_str());
+                LLAMA_LOG_WARN("%s: [TSPVOCAB] shard top-K on (LLAMA_TSPLIT_TOPK_SHARD=%s): %zu cards, vocab rows %s\n",
+                        __func__, getenv("LLAMA_TSPLIT_TOPK_SHARD") ? getenv("LLAMA_TSPLIT_TOPK_SHARD") : "unset = default on", n_devs, w.c_str());
             }
         }
 
@@ -8769,6 +8781,26 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         }
         sampling.samplers.erase(seq_id);
         return false;
+    }
+
+    // (checked on the chain's shape BEFORE backend_init, which would mark members as offloaded and make the CPU skip them)
+    // [TSPVOCAB] a target context holds the sampler card only for the shard top-K path (LLAMA_TSPLIT_TOPK_SHARD on,
+    // LLAMA_TSPLIT_BACKEND_SAMPLER not "2"): a chain the shard path cannot run (not a lone top-k, K > 64, or no shard
+    // map) would sample gathered vocab rows on the sampler card, the slower =2 path. Keep it on CPU sampling as before.
+    if (sampler && backend_tsplit_sampler && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && llama_tsplit_topk_shard_wanted()) {
+        const char * bs_env = getenv("LLAMA_TSPLIT_BACKEND_SAMPLER");
+        const int32_t k = llama_sampler_topk_only_k_shape(sampler);
+        if ((bs_env == nullptr || strcmp(bs_env, "2") != 0) && (tsplit_shard_offs.empty() || k <= 0 || k > 64)) {
+            static std::atomic<int> warned{-1};
+            if (llama_log_once(warned)) {
+                LLAMA_LOG_WARN("%s: [TSPVOCAB] target chain is not a shard top-K (k = %d); using CPU sampling\n", __func__, (int) k);
+            }
+            if (sampling.samplers.count(seq_id) > 0) {
+                sampler_changed();
+            }
+            sampling.samplers.erase(seq_id);
+            return false;
+        }
     }
 
     const bool can_offload =

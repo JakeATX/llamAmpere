@@ -70,3 +70,4 @@ int32_t llama_sampler_hotcold_budget(const llama_sampler * sampler);
 // [TSPVOCAB] K when the chain's only live member is a backend top-k(K) (empty samplers and disabled penalties are skipped),
 // else 0. Such a chain reads only the K best logits of each row, so a top-K of per-shard top-Ks gives it the same input.
 int32_t llama_sampler_topk_only_k(const llama_sampler * sampler);
+int32_t llama_sampler_topk_only_k_shape(const llama_sampler * sampler); // [TSPVOCAB] same test without backend_init
