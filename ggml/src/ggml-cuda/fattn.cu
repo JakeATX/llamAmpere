@@ -3391,23 +3391,46 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2(ggml_backend_cuda_c
 // it fails strict token-identity. GGML_TURBO_MMA_FUSED=0 is the VEC kill-switch for anyone who
 // needs that identity guarantee back.
 // [GEMKV2] D=512 q8_0/q8_0 flash attention (Gemma 4 global layers) reads the quantized KV in place (fused MMA tile
-// loader) instead of converting the whole K and V to f16 on every decode/verify call. DEFAULT ON (lossless: same f16
-// values, rounding-only tile order); GGML_CUDA_FA_Q8_D512=0 = kill switch. q4_0 KV is not covered (still converts).
+// loader) instead of converting the whole K and V to f16 on every decode/verify call. Same f16 values, rounding-only tile
+// order. DEFAULT ON for Ampere (cc 8.0-8.7); newer arches only with an explicit GGML_CUDA_FA_Q8_D512=1 (untested there).
+// GGML_CUDA_FA_Q8_D512=0/off/false/no = kill switch. q4_0 KV is not covered (still converts). The opt-in packed I32 mask
+// (LLAMA_KQ_MASK_PACKED=1) reaches this route through the shared kernel's packed-mask read; not separately tested at D=512.
+// Returns: 0 = off, 1 = default (Ampere only), 2 = explicitly enabled (any arch with Ampere MMA).
 static int ggml_cuda_fattn_q8_d512() {
     static const int on = [] {
         const char * e = getenv("GGML_CUDA_FA_Q8_D512");
-        const int v = e ? atoi(e) : 1;
-        if (e != nullptr) {
-            GGML_LOG_WARN("GGML_CUDA_FA_Q8_D512=%d: D=512 q8_0 KV fused MMA route %s\n", v, v != 0 ? "enabled" : "disabled (kill switch)");
+        if (e == nullptr || *e == '\0') {
+            return 1;
         }
-        return v;
+        // portable case-insensitive match (no strcasecmp on MSVC)
+        auto is = [e](const char * w) {
+            size_t i = 0;
+            for (; e[i] != '\0' && w[i] != '\0'; ++i) {
+                if (tolower((unsigned char) e[i]) != w[i]) {
+                    return false;
+                }
+            }
+            return e[i] == '\0' && w[i] == '\0';
+        };
+        const bool off = is("0") || is("off") || is("false") || is("no");
+        GGML_LOG_WARN("GGML_CUDA_FA_Q8_D512=%s: D=512 q8_0 KV fused MMA route %s\n", e, off ? "disabled (kill switch)" : "enabled");
+        return off ? 0 : 2;
     }();
     return on;
 }
 // engage proof: WARN (INFO never reaches a default server log)
 static void ggml_cuda_fattn_q8_d512_log(const int64_t n_q, const int64_t n_kv) {
-    // once per (query rows 1..4, n_kv below / at or above 32K): rows >= 2 at 32K+ prove the main model's verify ran fused
+    // default: one line per process; explicit env: once per (query rows 1..4, n_kv below / at or above 32K) so rows >= 2
+    // at 32K+ prove the main model's verify ran fused
     static bool logged[5][2] = {};
+    static bool logged_once = false;
+    if (ggml_cuda_fattn_q8_d512() < 2) {
+        if (!logged_once) {
+            logged_once = true;
+            GGML_LOG_WARN("flash_attn_ext: Q8_D512 ENGAGED (default): D=512 q8_0/q8_0 fused MMA, n_q %d, n_kv %d\n", (int) n_q, (int) n_kv);
+        }
+        return;
+    }
     const int r = n_q < 1 ? 0 : (n_q > 4 ? 4 : (int) n_q);
     const int i = n_kv >= 32768 ? 1 : 0;
     if (!logged[r][i]) {
@@ -4226,7 +4249,8 @@ static bool ggml_cuda_flash_attn_ext_fused(ggml_backend_cuda_context * ctx, ggml
             extra_src = extra_src || dst->src[i] != nullptr;
         }
         if (!extra_src && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && Q->ne[0] == 512 && K->ne[0] == 512 &&
-                V->ne[0] == 512 && Q->ne[1] >= 1 && Q->ne[1] <= 4 && mask != nullptr && ampere_mma_available(cc) &&
+                V->ne[0] == 512 && Q->ne[1] >= 1 && Q->ne[1] <= 4 && mask != nullptr &&
+                ampere_mma_available(cc) && (ggml_cuda_fattn_q8_d512() >= 2 || cc < GGML_CUDA_CC_ADA_LOVELACE) &&
                 GGML_CUDA_CC_IS_NVIDIA(cc) && Q->ne[2] % K->ne[2] == 0 && Q->ne[2] / K->ne[2] > 4 &&
                 (Q->ne[2] / K->ne[2]) % 8 == 0 && ggml_cuda_flash_attn_ext_mma_turbo_use_gqa(dst)) {
             if (ctx != nullptr) {
