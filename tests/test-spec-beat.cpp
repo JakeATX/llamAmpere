@@ -1127,6 +1127,31 @@ static void test_qwen4_dflash2_default() {
         unsetenv("LLAMA_UB_SMALL_CARD_CAP");
     }
 
+    // 5c. DF2UBCTX (LLAMA_QWEN4_DF2_UB_CTX_MAX): DFlash 2 stays, ub cap lifted, drafter ubatch 2048 unless given; off by default
+    {
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+        common_params p;
+        parse({"-c", "131072"}, p);
+        assert(common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
+        assert(p.speculative.draft.n_ubatch == -1 && getenv("LLAMA_UB_SMALL_CARD_CAP") == nullptr); // unset = off
+        setenv("LLAMA_QWEN4_DF2_UB_CTX_MAX", "131072", 1);
+        common_params q;
+        parse({"-c", "131072"}, q);
+        assert(common_speculative_apply_qwen4_dflash2_default(q, 1, 24576, 1));
+        assert(q.speculative.auto_qwen4_dflash2 && q.speculative.draft.n_ubatch == 2048);
+        assert(getenv("LLAMA_UB_SMALL_CARD_CAP") && strcmp(getenv("LLAMA_UB_SMALL_CARD_CAP"), "0") == 0);
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+        common_params u;
+        parse({"-c", "131072", "-ubd", "1024"}, u);
+        assert(common_speculative_apply_qwen4_dflash2_default(u, 1, 24576, 1) && u.speculative.draft.n_ubatch == 1024);
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+        common_params r;
+        parse({"-c", "212992"}, r);
+        assert(common_speculative_apply_qwen4_dflash2_default(r, 1, 24576, 1) && r.speculative.draft.n_ubatch == -1);
+        assert(getenv("LLAMA_UB_SMALL_CARD_CAP") == nullptr);
+        unsetenv("LLAMA_QWEN4_DF2_UB_CTX_MAX");
+    }
+
     // 6. Kill switches & explicit overrides preserved
     {
         setenv("LLAMA_QWEN4_DFLASH2", "0", 1);

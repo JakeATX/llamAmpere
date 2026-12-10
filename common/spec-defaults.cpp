@@ -685,6 +685,36 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
             return false;
         }
     }
+    // fork A3B083 DF2UBCTX (flag-off): where DFlash 2 loads and the slot context is <= LLAMA_QWEN4_DF2_UB_CTX_MAX tokens, lift
+    // the small-card ub 4096 -> 2048 cut (LLAMA_UB_SMALL_CARD_CAP=0 unless set) and keep the drafter ubatch at 2048 (-ubd, unless
+    // given). 24 paths/arm vs v0.8.2.2 on a 3090 Ti, 24gb_hq: q88 100K decode +3.07% / prefill +3.18%; MIX 150K -1.20% / -1.15%,
+    // MIX 200K prefill -3.22%, so it is for slot contexts around 100K, above the MTPSHORT band. Unset/0/invalid = off.
+    {
+        const char * e = std::getenv("LLAMA_QWEN4_DF2_UB_CTX_MAX");
+        long long lim = 0;
+        if (e && *e) {
+            char * end = nullptr;
+            lim = std::strtoll(e, &end, 10);
+            if (!end || *end != '\0' || lim < 0) {
+                LOG_WRN("speculative: invalid LLAMA_QWEN4_DF2_UB_CTX_MAX='%s' (expected an integer >= 0); DF2UBCTX off\n", e);
+                lim = 0;
+            }
+        }
+        if (lim > 0 && params.n_ctx > 0 && (long long) params.n_ctx <= lim) {
+            if (std::getenv("LLAMA_UB_SMALL_CARD_CAP") == nullptr) {
+#ifdef _WIN32
+                _putenv_s("LLAMA_UB_SMALL_CARD_CAP", "0");
+#else
+                setenv("LLAMA_UB_SMALL_CARD_CAP", "0", 0);
+#endif
+            }
+            if (spec.draft.n_ubatch == -1) {
+                spec.draft.n_ubatch = 2048;
+            }
+            LOG_INF("speculative: DF2UBCTX: slot context %d <= LLAMA_QWEN4_DF2_UB_CTX_MAX %lld -> ub 4096 kept, drafter ubatch %d\n",
+                    params.n_ctx, lim, spec.draft.n_ubatch);
+        }
+    }
 
     spec.auto_qwen4_dflash2          = true;
     spec.auto_qwen4_n_nextn          = n_nextn;
