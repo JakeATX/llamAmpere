@@ -53,6 +53,8 @@ ggml_type llama_kv_cache_turbo_layer_adaptive_type_v(
 // [#240] SJ-KVaRN exact checkpoint section (llama_kv_cache::state_write_sj_ckpt): header magic, trailer magic
 static constexpr uint32_t LLAMA_SJ_KVARN_CKPT_MAGIC     = 0x4b434a53u; // "SJCK"
 static constexpr uint32_t LLAMA_SJ_KVARN_CKPT_END_MAGIC = 0x45434a53u; // "SJCE"
+// [GH171] trailer of the indexer ring tail section that may follow it: u32 section bytes, u32 magic "QIRE"
+static constexpr uint32_t LLAMA_IDX_RING_TAIL_END_MAGIC = 0x45524951u;
 
 // [PPIMPL] LLAMA_KQ_MASK_DEVICE: deferred sequence-prefix masks (llama-kv-cache.cpp)
 bool llama_kq_mask_device_enabled();
@@ -301,6 +303,10 @@ public:
     uint32_t get_idx_ring_rows() const { return idx_ring_rows; }
     bool     has_idx_ring_cell(uint32_t strm, uint32_t cell) const {
         return idx_ring_rows > 0 && strm < idx_ring_cell.size() && idx_ring_cell[strm][cell % idx_ring_rows] == cell;
+    }
+    // [GH171] the cell whose raw row ring slot `cell % rows` holds now (UINT32_MAX: none)
+    uint32_t idx_ring_slot_cell(uint32_t strm, uint32_t cell) const {
+        return idx_ring_rows > 0 && strm < idx_ring_cell.size() ? idx_ring_cell[strm][cell % idx_ring_rows] : UINT32_MAX;
     }
     void     mark_idx_ring_cell(uint32_t strm, uint32_t cell) {
         if (idx_ring_rows > 0 && strm < idx_ring_cell.size()) {

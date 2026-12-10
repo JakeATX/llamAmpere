@@ -21369,10 +21369,19 @@ static bool ggml_cuda_env_enabled_default(const char * name, bool default_val) {
 }
 
 static bool ggml_cuda_q4_aux_stream_enabled() {
-    static const bool on = [] {
-        return !ggml_cuda_pool_debug_enabled() &&
+    // the value actually used (fixed at first use); -sm tensor sets GGML_CUDA_Q4_AUX_STREAM=0 at arg parsing
+    static const bool on = !ggml_cuda_pool_debug_enabled() &&
                ggml_cuda_env_enabled_default("GGML_CUDA_Q4_AUX_STREAM", true);
-    }();
+    // log once per log-once epoch: first use usually falls inside the --fit probe, whose log scope demotes
+    // lines to debug; the epoch is reset after fit, so the real run prints the line again
+    static std::atomic<int> logged{-1};
+    if (ggml_log_once(logged)) {
+        if (on) {
+            GGML_LOG_INFO("[Q4-AUX] aux-stream overlap plan ON for this process\n");
+        } else {
+            GGML_LOG_WARN("[Q4-AUX] aux-stream overlap plan OFF for this process\n");
+        }
+    }
     return on;
 }
 
@@ -24294,6 +24303,8 @@ static void ggml_cuda_nvfp4p_prepare(ggml_backend_cuda_context & ctx, ggml_cgrap
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    // reports the latched aux-stream plan once per log epoch even when every aux-stream caller is itself latched off
+    (void) ggml_cuda_q4_aux_stream_enabled();
     if (ggml_cuda_head_topk_on()) {
         ggml_cuda_head_topk_report(cgraph);
     }

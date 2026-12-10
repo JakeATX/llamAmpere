@@ -616,17 +616,31 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
 }
 
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    static const bool diag = [] { const char * e = getenv("LLAMA_GH171_DIAG"); return e && atoi(e) != 0; }();
     if (has_idx_ring() && !idx_ring_can_rm(seq_id, p0, p1)) {
+        if (diag) {
+            LLAMA_LOG_WARN("%s: [GH171DIAG] idx ring refused seq %d [%d, %d) (attn pos %d..%d, recr pos %d..%d)\n", __func__, seq_id, p0, p1,
+                    get_mem_attn()->seq_pos_min(seq_id), get_mem_attn()->seq_pos_max(seq_id),
+                    get_mem_recr()->seq_pos_min(seq_id), get_mem_recr()->seq_pos_max(seq_id));
+        }
         return false;
     }
 
     // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
     if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
+        if (diag) {
+            LLAMA_LOG_WARN("%s: [GH171DIAG] recurrent refused seq %d [%d, %d) (recr pos %d..%d)\n", __func__, seq_id, p0, p1,
+                    get_mem_recr()->seq_pos_min(seq_id), get_mem_recr()->seq_pos_max(seq_id));
+        }
         return false;
     }
 
     // the attention cache can refuse too (SJ-KVaRN: a range inside the sealed records), so the indexer follows it
     if (!get_mem_attn()->seq_rm(seq_id, p0, p1)) {
+        if (diag) {
+            LLAMA_LOG_WARN("%s: [GH171DIAG] attention refused seq %d [%d, %d) (attn pos %d..%d)\n", __func__, seq_id, p0, p1,
+                    get_mem_attn()->seq_pos_min(seq_id), get_mem_attn()->seq_pos_max(seq_id));
+        }
         return false;
     }
 
@@ -855,6 +869,11 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
             mem_idx->state_write(io, seq_id, flags);
         }
     }
+
+    // [GH171] last: a suffix that readers without it never reach (the buffer ends before it)
+    if (idx_ring_tail_section(flags) && seq_id >= 0) {
+        state_write_idx_ring_tail(io, seq_id);
+    }
 }
 
 void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -894,6 +913,10 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
                 } else {
                     mem_idx_stale_set(seq_id, 0);
                 }
+            }
+            // [GH171] the raw indexer keys of the checkpoint's newest cells (written after everything above)
+            if (partial && has_idx_ring() && mem_idx->get_swa_type() == LLAMA_SWA_TYPE_NONE && seq_id >= 0 && io.n_left() > 0) {
+                state_read_idx_ring_tail(io, seq_id);
             }
         }
 
@@ -3973,4 +3996,138 @@ void llama_memory_hybrid_idx::state_read_qsa_compact(
     }
     ++kpool_reset_gen;
     committed = true;
+}
+
+// [GH171] A prompt checkpoint of a hybrid model is PARTIAL_ONLY: it holds the recurrent state at its end n, and the
+// attention and indexer caches stay live in the slot and are cut back to n on restore. With the rolling raw-key ring
+// (QWG-IDXRING) that cut needs the raw indexer keys of the cells after the last pooled block below n, and the ring
+// overwrites them once the sequence runs more than the ring size past n: seq_rm then refused the cut and the server
+// aborted (#171, a system-prompt checkpoint 40K tokens back). The checkpoint now carries the raw keys of its newest
+// cells, and the restore writes them back into their ring rows, so the cut finds them.
+//   u32 magic "QIRT", u32 version 1, u32 n_cells, u32 n_layers, per layer u64 row bytes,
+//   per cell: i32 pos, u32 cell; per layer: the cells' raw rows (cell order); trailer u32 section bytes, u32 magic "QIRE"
+// (the trailer lets llama_sj_kvarn_ckpt_sealed_end() find an SJ-KVaRN exact section in front of it).
+// Written only with LLAMA_STATE_SEQ_FLAGS_IDX_TAIL (server prompt checkpoints; in-call checkpoints copy per layer and
+// stay without it). LLAMA_IDX_RING_TAIL_CKPT=0 leaves the section out (a cut that needs it is refused as before).
+static constexpr uint32_t LLAMA_IDX_RING_TAIL_MAGIC = 0x54524951u; // "QIRT" (end magic: llama-kv-cache.h)
+
+bool llama_memory_hybrid_idx::idx_ring_tail_section(llama_state_seq_flags flags) const {
+    static const bool on = [] { const char * e = getenv("LLAMA_IDX_RING_TAIL_CKPT"); return !(e && atoi(e) == 0); }();
+    if (!on || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) || !(flags & LLAMA_STATE_SEQ_FLAGS_IDX_TAIL) || !has_idx_ring() || !mem_idx ||
+            mem_idx->get_swa_type() != LLAMA_SWA_TYPE_NONE) {
+        return false;
+    }
+    // an SJ-KVaRN attention cache reads an exact-checkpoint section whenever bytes follow the recurrent state, so the
+    // tail may only follow that section (a plain SJ-KVaRN grid checkpoint keeps the old layout)
+    const auto * attn = get_mem_attn();
+    return !attn->is_sj_kvarn() || (flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT);
+}
+
+void llama_memory_hybrid_idx::state_write_idx_ring_tail(llama_io_write_i & io, llama_seq_id seq_id) const {
+    const uint32_t strm  = mem_idx->get_stream(seq_id);
+    const auto &   cells = mem_idx->get_cells(seq_id);
+    const auto &   sp    = cells.seq_pos_get(seq_id);
+    const auto     lids  = mem_idx->get_layer_ids();
+
+    // the cells after the last whole pool below the end, with room for a pool that is not aligned to the cell order
+    const uint32_t kpool = std::max<uint32_t>(get_kpool(), 1u);
+    const size_t   want  = std::min<size_t>({ sp.size(), (size_t) 2*kpool + 64, (size_t) idx_ring_rows/2 });
+    std::vector<std::pair<llama_pos, uint32_t>> tail;
+    tail.reserve(want);
+    for (auto it = sp.rbegin(); it != sp.rend() && tail.size() < want; ++it) {
+        if (!mem_idx->has_idx_ring_cell(strm, it->second)) {
+            break; // older cells are no longer held either
+        }
+        tail.push_back(*it);
+    }
+    std::reverse(tail.begin(), tail.end());
+
+    const uint32_t hdr[4] = { LLAMA_IDX_RING_TAIL_MAGIC, 1u, (uint32_t) tail.size(), (uint32_t) lids.size() };
+    io.write(hdr, sizeof(hdr));
+    for (uint32_t il : lids) {
+        const uint64_t row = mem_idx->get_k_storage(il)->nb[1];
+        io.write(&row, sizeof(row));
+    }
+    for (const auto & pc : tail) {
+        const int32_t  pos  = pc.first;
+        const uint32_t cell = pc.second;
+        io.write(&pos,  sizeof(pos));
+        io.write(&cell, sizeof(cell));
+    }
+    for (uint32_t il : lids) {
+        ggml_tensor * raw = mem_idx->get_k_storage(il);
+        for (const auto & pc : tail) {
+            io.write_tensor(raw, (size_t) strm*raw->nb[2] + (size_t) (pc.second % idx_ring_rows)*raw->nb[1], raw->nb[1]);
+        }
+    }
+    size_t n_bytes = sizeof(hdr) + lids.size()*sizeof(uint64_t) + tail.size()*(sizeof(int32_t) + sizeof(uint32_t));
+    for (uint32_t il : lids) {
+        n_bytes += tail.size()*mem_idx->get_k_storage(il)->nb[1];
+    }
+    const uint32_t trl[2] = { (uint32_t) (n_bytes + 2*sizeof(uint32_t)), LLAMA_IDX_RING_TAIL_END_MAGIC };
+    io.write(trl, sizeof(trl));
+}
+
+void llama_memory_hybrid_idx::state_read_idx_ring_tail(llama_io_read_i & io, llama_seq_id seq_id) {
+    uint32_t hdr[4];
+    io.read(hdr, sizeof(hdr));
+    const auto lids = mem_idx->get_layer_ids();
+    if (hdr[0] != LLAMA_IDX_RING_TAIL_MAGIC || hdr[1] != 1u) {
+        throw std::runtime_error("indexer ring tail: unknown section format");
+    }
+    if (hdr[3] != lids.size() || hdr[2] > idx_ring_rows) {
+        throw std::runtime_error("indexer ring tail: saved from a different indexer cache");
+    }
+    for (uint32_t il : lids) {
+        uint64_t row;
+        io.read(&row, sizeof(row));
+        if (row != (uint64_t) mem_idx->get_k_storage(il)->nb[1]) {
+            throw std::runtime_error("indexer ring tail: saved from a cache with a different row layout");
+        }
+    }
+    const uint32_t strm  = mem_idx->get_stream(seq_id);
+    const auto &   cells = mem_idx->get_cells(seq_id);
+    std::vector<std::pair<llama_pos, uint32_t>> tail(hdr[2]);
+    // the live cache must still hold these cells at these positions (the cut keeps them), and the stream must hold this
+    // sequence alone (a ring slot of a shared stream can belong to another sequence's cell); otherwise the rows are
+    // skipped and a cut that needs them is refused as before
+    bool live = cells.get_used() == cells.seq_pos_get(seq_id).size();
+    for (auto & pc : tail) {
+        int32_t pos; uint32_t cell;
+        io.read(&pos,  sizeof(pos));
+        io.read(&cell, sizeof(cell));
+        pc = { pos, cell };
+        live = live && cell < cells.size() && !cells.is_empty(cell) && cells.pos_get(cell) == pos && cells.seq_has(cell, seq_id);
+    }
+    // a slot may only be taken back from a cell the cut removes: one of this sequence alone, after the checkpoint's end
+    const uint32_t last = tail.empty() ? 0u : tail.back().second;
+    for (const auto & pc : tail) {
+        const uint32_t owner = live ? mem_idx->idx_ring_slot_cell(strm, pc.second) : UINT32_MAX;
+        live = live && (owner == UINT32_MAX || owner == pc.second ||
+                (owner > last && owner < cells.size() && !cells.is_empty(owner) && cells.seq_has(owner, seq_id) && cells.seq_count(owner) == 1));
+    }
+    // all rows are read before any is written: a corrupt section leaves the ring as it was
+    std::vector<std::vector<uint8_t>> rows(lids.size());
+    for (size_t l = 0; l < lids.size(); ++l) {
+        rows[l].resize(tail.size()*mem_idx->get_k_storage(lids[l])->nb[1]);
+        io.read(rows[l].data(), rows[l].size());
+    }
+    uint32_t trl[2];
+    io.read(trl, sizeof(trl));
+    if (trl[1] != LLAMA_IDX_RING_TAIL_END_MAGIC) {
+        throw std::runtime_error("indexer ring tail: corrupt section trailer");
+    }
+    if (!live) {
+        return;
+    }
+    for (size_t l = 0; l < lids.size(); ++l) {
+        ggml_tensor * raw = mem_idx->get_k_storage(lids[l]);
+        const size_t row = raw->nb[1];
+        for (size_t i = 0; i < tail.size(); ++i) {
+            ggml_backend_tensor_set(raw, rows[l].data() + i*row, (size_t) strm*raw->nb[2] + (size_t) (tail[i].second % idx_ring_rows)*row, row);
+        }
+    }
+    for (const auto & pc : tail) {
+        mem_idx->mark_idx_ring_cell(strm, pc.second);
+    }
 }

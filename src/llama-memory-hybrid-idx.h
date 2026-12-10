@@ -211,6 +211,10 @@ private:
             const std::vector<std::vector<uint32_t>> & saved_cells) const;
     void state_read_qsa_compact(llama_io_read_i & io, llama_seq_id seq_id,
             const llama_kv_cache::slot_info_vec_t & sinfos_attn);
+    // [GH171] raw indexer keys of the newest cells of a PARTIAL_ONLY checkpoint (see state_write_idx_ring_tail)
+    bool idx_ring_tail_section(llama_state_seq_flags flags) const;
+    void state_write_idx_ring_tail(llama_io_write_i & io, llama_seq_id seq_id) const;
+    void state_read_idx_ring_tail(llama_io_read_i & io, llama_seq_id seq_id);
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
 };

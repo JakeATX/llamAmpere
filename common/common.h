@@ -948,6 +948,10 @@ struct common_params {
     // the encode (llama_sched_release()), run the projector there, then give
     // the memory straight back. Only meaningful with mmproj_use_gpu = false.
     bool mmproj_vram_swap = false;
+    // fork (VISROT): the projector stays on the GPU while nothing else wants the memory, the prompt ubatch ladder
+    // evicts it when a larger prompt chunk needs the space, and the next image puts it back (one reload). Needs
+    // mmproj_use_gpu; counted in the memory fit like an offloaded projector. LLAMA_MMPROJ_ROTATE=0 is the kill switch.
+    bool mmproj_rotate = false;
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
@@ -1558,6 +1562,9 @@ struct common_memory {
     void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
     void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
     void seq_cp (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const;
+
+    // like seq_rm, but returns false instead of aborting; *who names the context that refused ("target" or "draft")
+    bool try_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1, const char ** who = nullptr) const;
 };
 
 //

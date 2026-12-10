@@ -77,6 +77,7 @@ struct llama_context {
     // release the backend scheduler and hand its compute buffers back to the
     // backend allocator; the next encode()/decode() re-reserves them
     void sched_release();
+    void set_vram_reclaim(llama_vram_reclaim_cb cb, void * user_data); // fork (VISROT)
 
     void synchronize();
     // [EXACTHEAD] reader sync (llama_get_logits_ith, llama_get_sampler_output_ith, llama_get_sampled_*_ith): the GPU
@@ -755,7 +756,7 @@ private:
     // reuse the batch_allocr to avoid unnecessary memory allocations
     std::unique_ptr<llama_batch_allocr> balloc;
 
-    // Opt-in MTP catch-up translation storage, at most128MiB hidden payload.
+    // MTP catch-up translation storage (LLAMA_MTP_COMPAT_REUSE=1, opt-in until gated), at most 128 MiB hidden payload.
     // Independent from ubatch/output memory; decode's allocr copies its contents.
     std::unique_ptr<llama_batch_ext> mtp_compat_reuse;
 
@@ -1037,6 +1038,12 @@ private:
     uint32_t ub_bound_cells = 0, ub_bound_next = 0;
     uint32_t ub_memo_want = 0, ub_memo_rows = 0, ub_memo_bound = 0; // last exact fit that stepped down (want -> rows)
     int64_t ub_memo_us = 0;
+    // fork (VISROT): caller GPU memory (a resident vision projector) ub_fit_rows may evict before stepping down
+    llama_vram_reclaim_cb vram_reclaim_cb = nullptr;
+    void * vram_reclaim_ud = nullptr;
+    uint32_t vram_reclaim_log_rows = 0; // last logged prompt ubatch rows (log only)
+    bool vram_reclaim_log_held = false; // projector residency at that log (log only)
+    bool vram_reclaim_held() const { return vram_reclaim_cb != nullptr && vram_reclaim_cb(vram_reclaim_ud, false) > 0; }
     // fork (UBSTEP, LLAMA_UB_STEP_FINE=1): owned chunks topping up a loan the KV tails cannot hold alone (freed at
     // ub_loan_end); owned_budget = 0 keeps the base loan. *why gets the decline reason (log only).
     std::vector<ggml_backend_buffer_ptr> ub_loan_owned;

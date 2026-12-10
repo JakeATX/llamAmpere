@@ -1209,6 +1209,11 @@ extern "C" {
 // copy is synchronous as usual.
 #define LLAMA_STATE_SEQ_FLAGS_ASYNC 16
 
+// [GH171] with LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY on a qwen4exp memory with the rolling indexer key ring: also save the
+// raw indexer keys of the newest cells, so a restore can cut the live caches back to the checkpoint's end after the
+// ring has moved on (server prompt checkpoints). The load needs no flag: the section is read when present.
+#define LLAMA_STATE_SEQ_FLAGS_IDX_TAIL 32
+
     typedef uint32_t llama_state_seq_flags;
 
     LLAMA_API size_t llama_state_seq_get_size_ext(
@@ -1504,6 +1509,14 @@ extern "C" {
     // The next llama_encode() / llama_decode() re-reserves from the same
     // worst-case graph; no weights or KV cache are touched.
     LLAMA_API void llama_sched_release(struct llama_context * ctx);
+
+    // fork (VISROT): a caller-owned GPU memory user the prompt ubatch ladder may evict, e.g. a resident vision
+    // projector (llama-server --mmproj-rotate). cb(user_data, false) returns the bytes it holds on the GPU now
+    // (0 = nothing to give back); cb(user_data, true) frees them and returns the bytes freed. The ladder calls it
+    // (on the thread that runs llama_decode) only when a prompt ubatch rung fits neither in free memory nor in the
+    // KV loan, before it steps down. cb = NULL unregisters. Default: none.
+    typedef size_t (*llama_vram_reclaim_cb)(void * user_data, bool evict);
+    LLAMA_API void llama_set_vram_reclaim(struct llama_context * ctx, llama_vram_reclaim_cb cb, void * user_data);
 
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
