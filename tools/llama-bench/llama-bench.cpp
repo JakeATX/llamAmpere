@@ -1522,6 +1522,7 @@ struct cmd_params_instance {
                load_mode == other.load_mode && lazy_mode == other.lazy_mode &&
                devices == other.devices && no_host == other.no_host &&
                sj_kvarn.empty() == other.sj_kvarn.empty() && // the model is loaded with or without the SJ-KVaRN mirror
+               (sj_kvarn.empty() || no_kv_offload == other.no_kv_offload) && // -nkvo sets sjkv_heads_veto (Gemma 4 head split)
                vec_tensor_buft_override_equal(tensor_buft_overrides, other.tensor_buft_overrides);
     }
 
