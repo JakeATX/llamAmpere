@@ -103,12 +103,13 @@ static bool ai65nl_coop_bm64_sk_on() {
     return on;
 }
 
-// [KLM-AI65SK] GGML_CUDA_AI65NL_SK_MAX (default 4 = unchanged): upper bound on the bm64 split-K count. The split planes are summed
+// [KLM-AI65SK] GGML_CUDA_AI65NL_SK_MAX (default 2): upper bound on the bm64 split-K count. The split planes are summed
 // with float atomicAdd into a zeroed output; with 2 planes that is 0 + a + b in either order (bitwise equal), with 3-4 the result
-// depends on arrival order. =2 makes the bm64 split-K path run-to-run deterministic (opt-in until a speed screen says it costs nothing).
+// depends on arrival order. Default 2 = run-to-run deterministic (PROF35 N06d/N07: the 3-way split on small prefill ubatches was the
+// whole same-seed nondeterminism of Qwen4-35B-A3B; S18b speed screen flat). =4 restores the old 3-4 way split (kill switch).
 static int ai65nl_coop_sk_max() {
     static const int v = [] {
-        const int e = ai65nl_coop_env_int("GGML_CUDA_AI65NL_SK_MAX", 4);
+        const int e = ai65nl_coop_env_int("GGML_CUDA_AI65NL_SK_MAX", 2);
         return e < 1 ? 1 : (e > 4 ? 4 : e);
     }();
     return v;

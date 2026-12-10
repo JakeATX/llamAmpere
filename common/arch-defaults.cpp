@@ -188,6 +188,7 @@ R"ARCHJSON(
       "env_on": [
         {"env": "GGML_CUDA_Q4P_GDNG",                 "off": "0",    "why": "fused GDN gate projection (default ON in code)"},
         {"env": "GGML_CUDA_Q4P_QKNR",                 "off": "0",    "why": "fused QK norm + RoPE (default ON in code)"},
+        {"env": "GGML_CUDA_AI65NL_SK_MAX",            "off": "4",    "why": "AI65NL bm64 split-K capped at 2 = deterministic atomic sum, same-seed runs repeat (default in code)"},
         {"env": "LLAMA_SPEC_COPY_FIRST_INDEX",        "off": "0",    "why": "flat 2-token bigram index for copy-first src=all (default ON in code)"},
         {"env": "LLAMA_Q4S_WIN_TOPK_REARM",           "off": "0",    "why": "re-arm GPU top-K after think-block close under LLAMA_Q4S_WIN=1 (default ON in code)"},
         {"env": "LLAMA_PLE_HINT",                     "off": "0",    "why": "early async PLE page prefetch when falling back to on-demand disk reads (no-op when RAM-resident)"},
