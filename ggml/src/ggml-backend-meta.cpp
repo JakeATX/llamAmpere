@@ -1173,6 +1173,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         }
 
         ggml_backend_meta_split_state split_state;
+        bool keep_ne = false; // [TSPVOCAB] the rule set ne per device itself (no ratio taken over from a source)
         switch (tensor->op) {
             case GGML_OP_NONE: {
                 if (tensor->view_src != nullptr) {
@@ -1262,7 +1263,17 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 split_state = handle_transpose(src_ss);
             } break;
             case GGML_OP_GET_ROWS: {
-                split_state = handle_get_rows(src_ss);
+                if (ggml_get_op_params_i32(tensor, 0) == GGML_BACKEND_META_SHARD_LOCAL) {
+                    // [TSPVOCAB] shard-local gather: src0 rows split on axis 1, src1 = shard-local TOP_K indices split on axis 0
+                    GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_1 && src_ss[0].n_segments == 1 && src_ss[0].nr[0] == 1);
+                    GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[1].n_segments == 1 && src_ss[1].nr[0] == 1);
+                    GGML_ASSERT(tensor->ne[1] == tensor->src[1]->ne[0]);
+                    split_state = src_ss[1];
+                    split_state.axis = GGML_BACKEND_SPLIT_AXIS_1;
+                    keep_ne = true;
+                } else {
+                    split_state = handle_get_rows(src_ss);
+                }
             } break;
             case GGML_OP_GET_ROWS_BACK: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
@@ -1314,8 +1325,24 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_TIMESTEP_EMBEDDING: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
-            case GGML_OP_ARGSORT:
             case GGML_OP_TOP_K: {
+                if (ggml_get_op_params_i32(tensor, 0) == GGML_BACKEND_META_SHARD_LOCAL) {
+                    // [TSPVOCAB] shard-local top-k: each device keeps ne[0]/n_dev slice-local indices of its own slice
+                    GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[0].n_segments == 1 && src_ss[0].nr[0] == 1);
+                    const size_t n_bufs_k = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
+                    GGML_ASSERT(n_bufs_k > 0 && tensor->ne[0] % (int64_t) n_bufs_k == 0);
+                    const int64_t k_dev = tensor->ne[0] / (int64_t) n_bufs_k;
+                    split_state = {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
+                    for (size_t j = 0; j < n_bufs_k; j++) {
+                        GGML_ASSERT(src_ss[0].ne[j] >= k_dev);
+                        split_state.ne[j] = k_dev;
+                    }
+                    keep_ne = true;
+                } else {
+                    split_state = handle_per_row(src_ss);
+                }
+            } break;
+            case GGML_OP_ARGSORT: {
                 split_state = handle_per_row(src_ss);
             } break;
             case GGML_OP_LEAKY_RELU: {
@@ -1421,7 +1448,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 split_state = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
             } break;
         }
-        if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
+        if (!keep_ne && split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
             bool first_src_split_by_axis = true;
             const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
 

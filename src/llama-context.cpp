@@ -671,7 +671,23 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
 // Why "1" skips the target: the gather to one card is host-staged (no peer access between the cards on our boards),
 // so GPU verification moves the (w+1) x n_vocab verify rows D2H and back H2D, where CPU verification reads them once.
 // GH #143 gate r4 (Taichi 2x3090, 27B): verify +0.7 ms/round with the target included.
+// [TSPVOCAB] LLAMA_TSPLIT_TOPK_SHARD (read only under -sm tensor): "1" = the target context also gets the sampler card,
+// and a chain that is only a top-k(K) (the server's top-K verification chain) takes K per card from each card's own vocab
+// slice of the logits, gathers n_dev x K (value, token id) pairs to the sampler card and runs its top-k there: the same K
+// candidates as the full-row top-k (exact; equal logits at the K-th value may order differently), without moving the
+// vocab-wide rows. Other chains fall back to the gathered rows (as LLAMA_TSPLIT_BACKEND_SAMPLER=2). Unset/other = off.
+static bool llama_tsplit_topk_shard_wanted() {
+    static const bool on = [] {
+        const char * env = getenv("LLAMA_TSPLIT_TOPK_SHARD");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return on;
+}
+
 static bool llama_tsplit_backend_sampler_wanted(llama_context_type ctx_type) {
+    if (llama_tsplit_topk_shard_wanted()) {
+        return true; // [TSPVOCAB] every context, like "2"
+    }
     const char * env = getenv("LLAMA_TSPLIT_BACKEND_SAMPLER");
     if (env == nullptr) {
         return ctx_type == LLAMA_CONTEXT_TYPE_MTP; // default ON (= "1"); gate: Taichi 2x3090 300 W, 27B, 100K +4.7%
@@ -1928,6 +1944,42 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             }
             if (backend_tsplit_sampler) {
                 backends.emplace_back(backend_tsplit_sampler);
+            }
+        }
+
+        // [TSPVOCAB] first vocab id of every card's slice of the head (output.weight split by rows on axis 1)
+        if (backend_tsplit_sampler && llama_tsplit_topk_shard_wanted() && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+            ggml_backend_meta_split_state ss = {};
+            size_t n_devs = 0;
+            const char * why = nullptr;
+            if (model.output == nullptr || !ggml_backend_meta_get_tensor_split_state(model.output, &ss, &n_devs)) {
+                why = "head is not a tensor-split weight";
+            } else if (ss.axis != GGML_BACKEND_SPLIT_AXIS_1 || ss.n_segments != 1 || ss.nr[0] != 1 || n_devs < 2) {
+                why = "head is not split by vocab rows";
+            } else {
+                int64_t off = 0;
+                for (size_t j = 0; j < n_devs; ++j) {
+                    if (ss.ne[j] < 64) {
+                        why = "a card holds fewer than 64 vocab rows";
+                        break;
+                    }
+                    tsplit_shard_offs.push_back((float) off);
+                    off += ss.ne[j];
+                }
+                if (!why && (off != model.output->ne[1] || off >= (1 << 24))) {
+                    why = "vocab slices do not add up to the head";
+                }
+            }
+            if (why) {
+                tsplit_shard_offs.clear();
+                LLAMA_LOG_WARN("%s: [TSPVOCAB] shard top-K off: %s; the target samples gathered rows\n", __func__, why);
+            } else {
+                std::string w;
+                for (size_t j = 0; j < n_devs; ++j) {
+                    w += (j ? "/" : "") + std::to_string(ss.ne[j]);
+                }
+                LLAMA_LOG_WARN("%s: [TSPVOCAB] shard top-K on (LLAMA_TSPLIT_TOPK_SHARD=1): %zu cards, vocab rows %s\n",
+                        __func__, n_devs, w.c_str());
             }
         }
 
@@ -15894,6 +15946,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.moe_stream = ink_stream && ink_stream->armed() ? ink_stream.get() : nullptr;
     p.moe_peer = moe_peer.get();
     p.backend_sampler = backend_tsplit_sampler;
+    p.tsplit_shard_offs = tsplit_shard_offs.empty() ? nullptr : &tsplit_shard_offs;
     p.draft_vocab_backend = draft_vocab.ids ? draft_vocab_tsplit_backend : nullptr;
     p.mtp_tok_row = mtp_pipe.active;
     p.moe_onepath_live = ggml_moe_bank_onepath_live();

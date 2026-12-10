@@ -4967,6 +4967,39 @@ bool llama_sampler_chain_is_backend(const llama_sampler * sampler) {
     return true;
 }
 
+int32_t llama_sampler_topk_only_k(const llama_sampler * sampler) {
+    if (!sampler || sampler->iface != &llama_sampler_chain_i) {
+        return 0;
+    }
+    const auto * chain = static_cast<const llama_sampler_chain *>(sampler->ctx);
+    if (!chain->is_init || chain->needs_full_logits) {
+        return 0;
+    }
+    int32_t k = 0;
+    for (const auto & entry : chain->samplers) {
+        if (!entry.is_backend) {
+            return 0; // the backend part of a chain stops at its first CPU member
+        }
+    }
+    for (const auto & entry : chain->samplers) {
+        const auto * iface = entry.ptr->iface;
+        if (iface == &llama_sampler_empty_i) {
+            continue;
+        }
+        if (iface == &llama_sampler_penalties_i && llama_sampler_penalties_is_disabled(entry.ptr)) {
+            continue;
+        }
+        if (iface != &llama_sampler_top_k_i || k != 0) {
+            return 0;
+        }
+        k = static_cast<const llama_sampler_top_k *>(entry.ptr->ctx)->k;
+        if (k <= 0) {
+            return 0;
+        }
+    }
+    return k;
+}
+
 int32_t llama_sampler_hotcold_budget(const llama_sampler * sampler) {
     if (!sampler) {
         return -1;

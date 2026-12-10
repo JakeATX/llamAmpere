@@ -1176,6 +1176,10 @@ public:
         std::vector<int32_t> rows;
     };
     std::map<llama_seq_id, row_input> row_inputs;
+
+    // [TSPVOCAB] F32 [1, n_dev, 1]: first vocab id of each card's slice, added to the gathered slice-local top-K ids
+    ggml_tensor * shard_offs = nullptr;
+    std::vector<float> shard_offs_val;
 };
 
 // [#69] sampled MTP chain: the packed sampling params and the per-step uniforms, owned by the context
@@ -1441,6 +1445,8 @@ struct llm_graph_params {
     // [TSPLITBS] tensor split: the backend sampler chains run on this single-card backend (logits rows gathered
     // to it), or nullptr (LLAMA_TSPLIT_BACKEND_SAMPLER)
     ggml_backend_t backend_sampler = nullptr;
+    // [TSPVOCAB] tensor split + LLAMA_TSPLIT_TOPK_SHARD=1: first vocab id of each card's head slice, or nullptr
+    const std::vector<float> * tsplit_shard_offs = nullptr;
     // [TSPLITVOCAB] tensor split: the draft shortlist head (draft_vocab_compact) and its id map live on this single-card
     // backend (the sampler card), or nullptr (LLAMA_TSPLIT_DRAFT_VOCAB)
     ggml_backend_t draft_vocab_backend = nullptr;
@@ -1803,6 +1809,7 @@ struct llm_graph_context {
     mutable int                    moe_stream_il = -1; // visit whose experts build_lora_mm_id reads from the streamer
     const llama_peer_experts     * moe_peer = nullptr; // [PEERX] second-card expert tier, or nullptr
     ggml_backend_t                 backend_sampler = nullptr; // [TSPLITBS] see llm_graph_params
+    const std::vector<float>     * tsplit_shard_offs = nullptr; // [TSPVOCAB] see llm_graph_params
     ggml_backend_t                 draft_vocab_backend = nullptr; // [TSPLITVOCAB] see llm_graph_params
     mutable bool                   moe_peer_on = false; // build_lora_mm_id reads the peer copies of the experts
 

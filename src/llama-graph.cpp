@@ -2586,6 +2586,11 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
         GGML_ASSERT(inp.t_rows && ggml_nelements(inp.t_rows) == (int64_t) inp.rows.size());
         ggml_backend_tensor_set(inp.t_rows, inp.rows.data(), 0, ggml_nbytes(inp.t_rows));
     }
+
+    if (shard_offs) {
+        GGML_ASSERT(ggml_nelements(shard_offs) == (int64_t) shard_offs_val.size());
+        ggml_backend_tensor_set(shard_offs, shard_offs_val.data(), 0, ggml_nbytes(shard_offs));
+    }
 }
 
 bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
@@ -2945,6 +2950,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     moe_stream       (params.moe_stream),
     moe_peer         (params.moe_peer),
     backend_sampler  (params.backend_sampler),
+    tsplit_shard_offs(params.tsplit_shard_offs),
     draft_vocab_backend(params.draft_vocab_backend),
     prec_policy      (params.prec_policy),
     hdmd             (params.hdmd),
@@ -13167,10 +13173,58 @@ void llm_graph_context::build_sampling() const {
     // card; the scheduler copies the rows there as plain FP32 bytes, no reduce, so the values are the ones the host
     // would read) and run every sampler node on that card.
     ggml_tensor * t_logits = res->t_logits;
+
+    // [TSPVOCAB] LLAMA_TSPLIT_TOPK_SHARD=1: when every chain is only a top-k(K), each card takes the K best logits of its own
+    // vocab slice (meta TOP_K / GET_ROWS with GGML_BACKEND_META_SHARD_LOCAL), and only the n_dev x K (value, id) pairs per
+    // row are gathered to the sampler card; the chain's top-k picks the global K from them (top-K of per-slice top-Ks is
+    // the global top-K). The slice-local ids become token ids by adding each card's first vocab id (exact in F32 below 2^24).
+    int32_t shard_k = 0;
+    if (backend_sampler && tsplit_shard_offs && res->t_logits_ids == nullptr && t_logits->type == GGML_TYPE_F32 &&
+            t_logits->ne[1] > 0 && ggml_nrows(t_logits) == t_logits->ne[1] && ggml_is_contiguous(t_logits) &&
+            !samplers.empty() && !cparams.mtp_chain) {
+        for (const auto & [seq_id, sampler] : samplers) {
+            const int32_t k = llama_sampler_topk_only_k(sampler);
+            if (k <= 0 || k > 64 || (shard_k != 0 && k != shard_k)) {
+                shard_k = 0;
+                break;
+            }
+            shard_k = k;
+        }
+        for (uint32_t i = 0; shard_k > 0 && i < ubatch.n_tokens; i++) {
+            if (ubatch.output[i] && (ubatch.n_seq_id[i] != 1 || samplers.find(ubatch.seq_id[i][0]) == samplers.end())) {
+                shard_k = 0;
+            }
+        }
+    }
+    ggml_tensor * shard_ids = nullptr; // F32 [n_dev*K, n_outputs] token ids on the sampler card, row-aligned with t_logits
+    llm_graph_input_sampling * shard_inp = nullptr;
+    ggml_tensor * shard_ids_loc = nullptr;
+    if (shard_k > 0) {
+        const int64_t n_dev  = (int64_t) tsplit_shard_offs->size();
+        const int64_t n_cand = n_dev * shard_k;
+        const int64_t n_out  = t_logits->ne[1];
+        // meta nodes: added to the graph before n_nodes_pre so they stay on the cards that hold the slices
+        shard_ids_loc = ggml_top_k(ctx0, t_logits, (int) n_cand);              // [n_dev*K, n_out], K slice-local ids per card
+        shard_ids_loc->op_params[0] = GGML_BACKEND_META_SHARD_LOCAL;
+        ggml_set_name(shard_ids_loc, "tspvocab_ids_local");
+        ggml_tensor * a3 = ggml_reshape_3d(ctx0, t_logits, 1, t_logits->ne[0], n_out);
+        ggml_tensor * v3 = ggml_get_rows(ctx0, a3, shard_ids_loc);             // [1, n_dev*K, n_out]
+        v3->op_params[0] = GGML_BACKEND_META_SHARD_LOCAL;
+        ggml_set_name(v3, "tspvocab_vals_local");
+        t_logits = ggml_reshape_2d(ctx0, v3, n_cand, n_out);
+        ggml_build_forward_expand(gf, shard_ids_loc);
+        ggml_build_forward_expand(gf, t_logits);
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            LLAMA_LOG_WARN("%s: [TSPVOCAB] shard top-K engaged: K=%d per card, %lld candidates per row gathered\n",
+                    __func__, shard_k, (long long) n_cand);
+        }
+    }
+
     const int n_nodes_pre = ggml_graph_n_nodes(gf);
     if (backend_sampler) {
         t_logits = ggml_cont(ctx0, t_logits);
-        ggml_set_name(t_logits, "tsplit_sampler_logits");
+        ggml_set_name(t_logits, shard_k > 0 ? "tspvocab_vals" : "tsplit_sampler_logits");
     }
 
     std::array<ggml_tensor *, 2> outs;
@@ -13179,6 +13233,24 @@ void llm_graph_context::build_sampling() const {
     auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
     auto * sampling_input = inp_sampling.get();
     res->add_input(std::move(inp_sampling));
+
+    if (shard_k > 0) {
+        // sampler card: slice-local ids -> token ids, [K, n_dev, n_out] + [1, n_dev, 1]
+        const int64_t n_dev = (int64_t) tsplit_shard_offs->size();
+        shard_inp = sampling_input;
+        shard_inp->shard_offs = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_dev, 1);
+        ggml_set_name(shard_inp->shard_offs, "tspvocab_offs");
+        ggml_set_input(shard_inp->shard_offs);
+        shard_inp->shard_offs_val = *tsplit_shard_offs;
+        ggml_tensor * ids_f = ggml_cast(ctx0, shard_ids_loc, GGML_TYPE_F32);
+        ids_f = ggml_reshape_3d(ctx0, ids_f, shard_k, n_dev, shard_ids_loc->ne[1]);
+        shard_ids = ggml_reshape_2d(ctx0, ggml_add(ctx0, ids_f, shard_inp->shard_offs), n_dev * shard_k, shard_ids_loc->ne[1]);
+        ggml_set_name(shard_ids, "tspvocab_ids");
+    }
+    // [TSPVOCAB] the chain's candidates are F32 token ids here; the host reads I32
+    auto shard_ids_i32 = [&](ggml_tensor * c) {
+        return shard_k > 0 && c != nullptr && c->type == GGML_TYPE_F32 ? ggml_cast(ctx0, c, GGML_TYPE_I32) : c;
+    };
 
     std::map<llama_seq_id, int32_t> seq_to_logit_row;
     std::map<llama_seq_id, std::vector<int32_t>> seq_rows; // all logit rows of each sequence, in output order
@@ -13283,11 +13355,12 @@ void llm_graph_context::build_sampling() const {
                 /*.logits      =*/ logits_rows,
                 /*.probs       =*/ nullptr,
                 /*.sampled     =*/ nullptr,
-                /*.candidates  =*/ nullptr,
+                /*.candidates  =*/ shard_ids ? ggml_get_rows(ctx0, shard_ids, t_rows) : nullptr,
             };
 
             assert(sampler->iface->backend_apply);
             sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+            data.candidates = shard_ids_i32(data.candidates);
 
             // every chain is read on the host after compute: mark them all as outputs to prevent aliasing (upstream 40f4f4ac9)
             if (data.sampled     != nullptr) { res->t_sampling_all.push_back(data.sampled);     }
@@ -13337,11 +13410,12 @@ void llm_graph_context::build_sampling() const {
             /*.logits      =*/ logits_seq,
             /*.probs       =*/ nullptr,
             /*.sampled     =*/ nullptr,
-            /*.candidates  =*/ ids_map,
+            /*.candidates  =*/ shard_ids ? ggml_view_1d(ctx0, shard_ids, shard_ids->ne[0], row_idx * shard_ids->nb[1]) : ids_map,
         };
 
         assert(sampler->iface->backend_apply);
         sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+        data.candidates = shard_ids_i32(data.candidates);
 
         // every chain is read on the host after compute: mark them all as outputs to prevent aliasing (upstream 40f4f4ac9)
         if (data.sampled     != nullptr) { res->t_sampling_all.push_back(data.sampled);     }
