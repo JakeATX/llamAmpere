@@ -3836,13 +3836,16 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
-// fork (SJKVG4): Gemma 4 runs its SJ-KVaRN attention head-split under -sm tensor by default (LLAMA_TSPLIT_SJKV_HEADS
-// unset). Settings the split cannot serve and that only the caller knows are checked here, before the load: any of them
-// keeps the attention replicated, as before, with one log line (load_tensors checks -ngl, -ot and LSA itself).
-// LLAMA_TSPLIT_SJKV_HEADS=1 skips this and keeps the named errors; =0 turns the split off.
+// fork (SJKV-HEADS): Qwen 3.5 and Gemma 4 run SJ-KVaRN attention head-split under -sm tensor by default
+// (LLAMA_TSPLIT_SJKV_HEADS unset). Settings the split cannot serve and that only the caller knows are checked here,
+// before the load: any of them keeps the attention replicated with one log line (load_tensors checks -ngl, -ot, LSA,
+// and elastic KV itself). LLAMA_TSPLIT_SJKV_HEADS=1 skips this and keeps named errors; =0 turns the split off.
 static std::string common_sjkv_heads_veto(const common_params & params) {
-    if (getenv("LLAMA_TSPLIT_SJKV_HEADS") != nullptr || params.split_mode != LLAMA_SPLIT_MODE_TENSOR ||
-            (params.sj_kvarn_bits_k == 0 && params.sj_kvarn_bits_v == 0) || common_arch_of_model(params.model.path) != "gemma4") {
+    const char * env = getenv("LLAMA_TSPLIT_SJKV_HEADS");
+    const std::string arch = common_arch_of_model(params.model.path);
+    if ((env != nullptr && env[0] != '\0') || params.split_mode != LLAMA_SPLIT_MODE_TENSOR ||
+            (params.sj_kvarn_bits_k == 0 && params.sj_kvarn_bits_v == 0) ||
+            (arch != "gemma4" && arch != "qwen35")) {
         return {};
     }
     if (params.no_kv_offload) {
@@ -3854,11 +3857,14 @@ static std::string common_sjkv_heads_veto(const common_params & params) {
     if (!params.sj_kvarn_transform.empty()) {
         return "--sjkvarn-transform (WUSH)";
     }
-    if (params.kv_stream_arena_mib > 0) {
+    if (params.kv_stream_arena_mib != 0) {
         return "the KV stream arena";
     }
+    if (const char * ee = getenv("LLAMA_ELASTIC_KV"); ee && atoi(ee) != 0) {
+        return "LLAMA_ELASTIC_KV";
+    }
     const auto & d = params.speculative.draft;
-    if (!params.speculative.has_dft()) {
+    if (!params.speculative.has_dft() || common_arch_of_model(d.mparams.path) != "gemma4-assistant") {
         return {};
     }
     // the drafter reads the main cache in place: it must be fully offloaded on the same devices in the same order
@@ -3923,7 +3929,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
         static bool logged = false;
         if (!logged) {
             logged = true;
-            LOG_INF("%s: SJ-KVaRN attention runs replicated on every device (the Gemma 4 head split is off: %s; "
+            LOG_INF("%s: SJ-KVaRN attention runs replicated on every device (the default head split is off: %s; "
                     "LLAMA_TSPLIT_SJKV_HEADS=1 forces it)\n", __func__, why.c_str());
         }
     }

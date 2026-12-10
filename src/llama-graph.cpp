@@ -1332,6 +1332,9 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     if (self_sj_kvarn_desc && self_sj_kvarn_desc->buffer) {
         mctx->set_input_sj_kvarn_desc(self_sj_kvarn_desc, ubatch, 0);
     }
+    if (self_sj_kvarn_desc_full && self_sj_kvarn_desc_full->buffer) {
+        mctx->set_input_sj_kvarn_desc(self_sj_kvarn_desc_full, ubatch, 0, /*force_full_hkv =*/ true);
+    }
 
     set_input_lsa(mctx, ubatch);
     if (self_sj_kvarn_desc_edge && self_sj_kvarn_desc_edge->buffer) {
@@ -2030,6 +2033,9 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 
     if (inp_attn->self_sj_kvarn_desc && inp_attn->self_sj_kvarn_desc->buffer) {
         mctx->get_attn()->set_input_sj_kvarn_desc(inp_attn->self_sj_kvarn_desc, ubatch, 0);
+    }
+    if (inp_attn->self_sj_kvarn_desc_full && inp_attn->self_sj_kvarn_desc_full->buffer) {
+        mctx->get_attn()->set_input_sj_kvarn_desc(inp_attn->self_sj_kvarn_desc_full, ubatch, 0, /*force_full_hkv =*/ true);
     }
     if (inp_attn->self_sj_kvarn_desc_edge && inp_attn->self_sj_kvarn_desc_edge->buffer) {
         mctx->get_attn()->set_input_sj_kvarn_desc(inp_attn->self_sj_kvarn_desc_edge, ubatch, 1);
@@ -6007,6 +6013,9 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         if (mctx_cur->has_sj_kvarn_edge_tier()) {
             inp->self_sj_kvarn_desc_edge = mctx_cur->build_input_sj_kvarn_desc(ctx0, ubatch);
         }
+        if (mctx_cur->has_sj_kvarn_mixed_split()) {
+            inp->self_sj_kvarn_desc_full = mctx_cur->build_input_sj_kvarn_desc(ctx0, ubatch);
+        }
         inp->sj_kvarn_n_kv_streams = mctx_cur->get_sj_kvarn_n_kv_streams();
         inp->sj_kvarn_streams      = mctx_cur->get_active_streams();
     }
@@ -6336,8 +6345,11 @@ void llm_graph_context::build_attn_sj_kvarn_pend(
     uint32_t bits_k = 0, bits_v = 0;
     const int tier = mctx_cur->get_sj_kvarn_layer_tier(il, bits_k, bits_v);
     GGML_ASSERT(tier == 0 || inp->self_sj_kvarn_desc_edge != nullptr);
+    const bool use_full_desc = tier == 0 && mctx_cur->has_sj_kvarn_mixed_split() && !mctx_cur->is_sj_kvarn_layer_split(il);
+    GGML_ASSERT(!use_full_desc || inp->self_sj_kvarn_desc_full != nullptr);
     sj_kvarn_pending.body   = mctx_cur->get_sj_kvarn_body(il);
-    sj_kvarn_pending.desc   = tier == 1 ? inp->self_sj_kvarn_desc_edge : inp->self_sj_kvarn_desc;
+    sj_kvarn_pending.desc   = tier == 1 ? inp->self_sj_kvarn_desc_edge
+                            : (use_full_desc ? inp->self_sj_kvarn_desc_full : inp->self_sj_kvarn_desc);
     sj_kvarn_pending.bits_k = (int32_t) bits_k;
     sj_kvarn_pending.bits_v = (int32_t) bits_v;
     sj_kvarn_pending.fused_rot = fused_rot;
@@ -9408,8 +9420,11 @@ ggml_tensor * llm_graph_context::build_attn(
                 uint32_t bits_k = 0, bits_v = 0;
                 const int tier = mctx_cur->get_sj_kvarn_layer_tier(il, bits_k, bits_v);
                 GGML_ASSERT(tier == 0 || inp->self_sj_kvarn_desc_edge != nullptr);
+                const bool use_full_desc = tier == 0 && mctx_cur->has_sj_kvarn_mixed_split() && !mctx_cur->is_sj_kvarn_layer_split(il);
+                GGML_ASSERT(!use_full_desc || inp->self_sj_kvarn_desc_full != nullptr);
                 sj_kvarn_pending.body   = body;
-                sj_kvarn_pending.desc   = tier == 1 ? inp->self_sj_kvarn_desc_edge : inp->self_sj_kvarn_desc;
+                sj_kvarn_pending.desc   = tier == 1 ? inp->self_sj_kvarn_desc_edge
+                                        : (use_full_desc ? inp->self_sj_kvarn_desc_full : inp->self_sj_kvarn_desc);
                 sj_kvarn_pending.bits_k = (int32_t) bits_k;
                 sj_kvarn_pending.bits_v = (int32_t) bits_v;
                 sj_kvarn_pending.fused_rot = sj_kvarn_fused_rot;
