@@ -4968,12 +4968,17 @@ bool llama_sampler_chain_is_backend(const llama_sampler * sampler) {
 }
 
 // [TSPVOCAB] shape check only (no backend_init needed, the chain is not touched): K if the chain's only live member is
-// one top-k(K), else 0. Used to refuse a chain before backend_init marks its members as offloaded.
+// one top-k(K) and it does not need full logits (lazy grammar / reasoning budget), else 0. Used to refuse a chain before
+// backend_init marks its members as offloaded. Unlike llama_sampler_topk_only_k it cannot see a member whose backend_init
+// fails (is_backend false); such a chain is attached, the graph's shard test returns 0 and it samples gathered rows.
 int32_t llama_sampler_topk_only_k_shape(const llama_sampler * sampler) {
     if (!sampler || sampler->iface != &llama_sampler_chain_i) {
         return 0;
     }
     const auto * chain = static_cast<const llama_sampler_chain *>(sampler->ctx);
+    if (chain->needs_full_logits) {
+        return 0;
+    }
     int32_t k = 0;
     for (const auto & entry : chain->samplers) {
         const auto * iface = entry.ptr->iface;
