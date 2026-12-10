@@ -235,6 +235,14 @@ extern "C" {
         struct ggml_tensor ** partials,
         struct ggml_tensor ** residuals,
         struct ggml_tensor ** dsts);
+    typedef bool   (*ggml_backend_comm_allreduce_add_rms_norm_tensor_t)(
+        void * comm_ctx,
+        struct ggml_tensor ** partials,
+        struct ggml_tensor ** residuals,
+        struct ggml_tensor ** res_dsts,
+        struct ggml_tensor ** rms_norms,
+        struct ggml_tensor ** gammas,
+        struct ggml_tensor ** norm_dsts);
 
     // Split buffer type for tensor parallelism (old)
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);

@@ -11,7 +11,9 @@
 // Exits 77 when fewer than 2 CUDA GPUs are present; exits non-zero on any bitdiff or hang.
 
 #include "allreduce.cuh"
+#include "allreduce-tag3.cuh"
 #include "ggml.h"
+#include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
 
@@ -25,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <random>
 #include <string>
@@ -1980,6 +1983,1118 @@ static uint64_t test_p2p(
     return total_diffs;
 }
 
+// ---------------------------------------------------------------------------
+// Phase 2b-pivot Unit Tests: Compact 1.33x Tagged One-Way Push (GGML_CUDA_AR_TAG3=1)
+// + Standalone Fused BF16 AR+ADD+RMSNorm*gamma (GGML_CUDA_AR_FUSE_NORM=1)
+// across both mapped pinned host staging (P2P=0) and direct BAR1 P2P VRAM (P2P=1).
+// ---------------------------------------------------------------------------
+
+static uint64_t test_tag3_ar(
+        ggml_backend_t be[2], cudaStream_t streams[2], HangWatchdog & watchdog,
+        int timing_iters, const uint64_t cycles_per_us[2], uint64_t * d_skew_sink[2],
+        bool hw_p2p_capable) {
+    const int devs[2] = { 0, 1 };
+    uint64_t total_diffs = 0;
+
+    // Stock BF16-wire reference pipeline (TAG3=0, P2P=0, LOCKSTEP=0, BF16_THRESHOLD=1).
+    set_env_var("GGML_CUDA_AR_P2P", "0");
+    set_env_var("GGML_CUDA_AR_Q8", "0");
+    set_env_var("GGML_CUDA_AR_TAGGED", "0");
+    set_env_var("GGML_CUDA_AR_TAG3", "0");
+    set_env_var("GGML_CUDA_AR_FUSE_NORM", "0");
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+    set_env_var("GGML_CUDA_TS_AR_POOL", "0");
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "1");
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+    ggml_cuda_ar_pipeline * p_ref = ggml_cuda_ar_pipeline_init(devs, 2);
+    if (!p_ref || ggml_cuda_ar_pipeline_is_tag3(p_ref)) {
+        std::fprintf(stderr, "FAIL: tag3_ar ref pipeline init\n");
+        if (p_ref) { ggml_cuda_ar_pipeline_free(p_ref); }
+        return 1;
+    }
+
+    const int n_modes = hw_p2p_capable ? 2 : 1;
+    for (int mode = 0; mode < n_modes; ++mode) {
+        const bool want_p2p = (mode == 1);
+        const char * mname  = want_p2p ? "p2p" : "host";
+
+        set_env_var("GGML_CUDA_AR_P2P", want_p2p ? "1" : "0");
+        set_env_var("GGML_CUDA_AR_Q8", "0");
+        set_env_var("GGML_CUDA_AR_TAGGED", "0");
+        set_env_var("GGML_CUDA_AR_TAG3", "1");
+        set_env_var("GGML_CUDA_AR_FUSE_NORM", "0");
+        set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+        set_env_var("GGML_CUDA_TS_AR_POOL", "0");
+        set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "1");
+        set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+        set_env_var("GGML_CUDA_AR_TIMEOUT_MS", "30000");
+
+        ggml_cuda_ar_pipeline * p_t3 = ggml_cuda_ar_pipeline_init(devs, 2);
+        if (!p_t3 || !ggml_cuda_ar_pipeline_is_tag3(p_t3)) {
+            std::fprintf(stderr, "FAIL: tag3_ar (%s) pipeline init failed\n", mname);
+            if (p_t3) { ggml_cuda_ar_pipeline_free(p_t3); }
+            total_diffs += 1;
+            continue;
+        }
+        if (want_p2p && !ggml_cuda_ar_pipeline_is_p2p(p_t3)) {
+            std::printf("SKIP tag3_ar_p2p (P2P canary declined; host fallback verified)\n");
+            ggml_cuda_ar_pipeline_free(p_t3);
+            continue;
+        }
+
+        ggml_cuda_ar_tag3_ar_reset_launch_count();
+        ggml_cuda_ar_tag3_epoch_reset_reset_count();
+
+        // 1. Eager bit-exactness across decode sizes (T=1,4,6,8 x H=2048,5120),
+        //    odd/non-multiple-of-3/6 tails (1,2,3,4,5,6,7,11,4099), and multi-chunk (>98,304).
+        const int test_counts[] = {
+            1, 2, 3, 4, 5, 6, 7, 11, 4099,
+            2048, 8192, 12288, 16384,
+            5120, 20480, 30720, 40960,
+            110000, // multi-chunk (> GGML_CUDA_AR_TAG3_MAX_CHUNK_ELEMS = 98,304)
+        };
+        uint64_t eager_diffs = 0;
+        for (int ci = 0; ci < (int) (sizeof(test_counts) / sizeof(test_counts[0])); ++ci) {
+            const int count = test_counts[ci];
+            for (int n_ar : { 8, 3 }) {
+                ChainBuffers cb(be, n_ar, count);
+                fill_full_range(cb, streams, 20261210u + (uint32_t) (mode * 1000 + ci * 13 + n_ar));
+                std::vector<float> ref_out[2], t3_out[2];
+
+                watchdog.begin(mname, "tag3_eager", n_ar);
+                cb.reset_work(streams);
+                run_eager_chain(p_ref, be, cb, streams, -1, nullptr, nullptr);
+                cb.download_work(ref_out, streams);
+
+                // Test with no skew, dev0 skew, and dev1 skew (~500 us random).
+                for (int sk = -1; sk <= 1; ++sk) {
+                    std::vector<uint64_t> skew;
+                    if (sk >= 0) {
+                        skew = make_skew_cycles(n_ar, 500, cycles_per_us[sk], 0x7310u + (uint32_t) (ci * 7 + sk));
+                    }
+                    cb.reset_work(streams);
+                    run_eager_chain(p_t3, be, cb, streams, sk, sk >= 0 ? &skew : nullptr, d_skew_sink);
+                    cb.download_work(t3_out, streams);
+                    eager_diffs += count_bitdiffs(t3_out[0], ref_out[0], "tag3_eager_g0", true);
+                    eager_diffs += count_bitdiffs(t3_out[1], ref_out[1], "tag3_eager_g1", true);
+                    eager_diffs += count_bitdiffs(t3_out[0], t3_out[1],  "tag3_eager_sym", true);
+                }
+                watchdog.end();
+            }
+        }
+        const uint64_t launches = ggml_cuda_ar_tag3_ar_launch_count();
+        if (launches == 0 || ggml_cuda_ar_pipeline_error(p_t3) != 0) {
+            eager_diffs += 1;
+        }
+        std::printf("UNIT tag3_ar_eager_%s counts=%zu launches=%llu bitdiff %llu %s\n",
+                    mname, sizeof(test_counts) / sizeof(test_counts[0]),
+                    (unsigned long long) launches, (unsigned long long) eager_diffs,
+                    eager_diffs == 0 ? "PASS" : "FAIL");
+        std::fflush(stdout);
+        total_diffs += eager_diffs;
+
+        // 2. Inactive shard handling (!GGML_TENSOR_FLAG_COMPUTE on dev0 and dev1).
+        {
+            uint64_t inact_diffs = 0;
+            ChainBuffers cb(be, 4, 5120);
+            fill_full_range(cb, streams, 20261220u + (uint32_t) mode);
+            for (int inactive_dev = 0; inactive_dev < 2; ++inactive_dev) {
+                for (int k = 0; k < cb.n_ar; ++k) {
+                    cb.t[0][k]->flags = (inactive_dev == 0) ? 0 : GGML_TENSOR_FLAG_COMPUTE;
+                    cb.t[1][k]->flags = (inactive_dev == 1) ? 0 : GGML_TENSOR_FLAG_COMPUTE;
+                }
+                std::vector<float> ref_out[2], t3_out[2];
+                watchdog.begin(mname, "tag3_inactive", cb.n_ar);
+                cb.reset_work(streams);
+                run_eager_chain(p_ref, be, cb, streams, -1, nullptr, nullptr);
+                cb.download_work(ref_out, streams);
+                cb.reset_work(streams);
+                run_eager_chain(p_t3, be, cb, streams, -1, nullptr, nullptr);
+                cb.download_work(t3_out, streams);
+                watchdog.end();
+                inact_diffs += count_bitdiffs(t3_out[0], ref_out[0], "tag3_inact_g0", true);
+                inact_diffs += count_bitdiffs(t3_out[1], ref_out[1], "tag3_inact_g1", true);
+                inact_diffs += count_bitdiffs(t3_out[0], t3_out[1],  "tag3_inact_sym", true);
+            }
+            std::printf("UNIT tag3_ar_inactive_%s bitdiff %llu %s\n",
+                        mname, (unsigned long long) inact_diffs, inact_diffs == 0 ? "PASS" : "FAIL");
+            total_diffs += inact_diffs;
+        }
+
+        // 3. CUDA graph capture + 104 replays (even n_ar=12 and odd n_ar=11) + eager<->graph mix.
+        {
+            uint64_t graph_diffs = 0;
+            for (int n_ar : { 12, 11 }) {
+                ChainBuffers cb(be, n_ar, 20480);
+                fill_full_range(cb, streams, 20261230u + (uint32_t) (mode * 100 + n_ar));
+                std::vector<float> ref_out[2], g_out[2];
+
+                watchdog.begin(mname, "tag3_graph104", n_ar);
+                cb.reset_work(streams);
+                run_eager_chain(p_ref, be, cb, streams, -1, nullptr, nullptr);
+                cb.download_work(ref_out, streams);
+
+                cudaGraph_t     graphs[2] = { nullptr, nullptr };
+                cudaGraphExec_t execs[2]  = { nullptr, nullptr };
+                capture_lockstep_graph(p_t3, be, cb, streams, graphs, execs);
+
+                for (int r = 0; r < 104; ++r) {
+                    cb.reset_work(streams);
+                    for (int d = 0; d < 2; ++d) {
+                        CUDA_CK(cudaSetDevice(d));
+                        CUDA_CK(cudaGraphLaunch(execs[d], streams[d]));
+                    }
+                    ggml_cuda_ar_lockstep_note_graph_replay(p_t3, n_ar);
+                    if (r == 0 || r == 51 || r == 103) {
+                        cb.download_work(g_out, streams);
+                        graph_diffs += count_bitdiffs(g_out[0], ref_out[0], "tag3_g104_g0", true);
+                        graph_diffs += count_bitdiffs(g_out[1], ref_out[1], "tag3_g104_g1", true);
+                        graph_diffs += count_bitdiffs(g_out[0], g_out[1],   "tag3_g104_sym", true);
+                    }
+                    // Interleave zero-sync eager calls mid-stream to verify slot isolation.
+                    if (r == 25 || r == 75) {
+                        cb.reset_work(streams);
+                        run_eager_chain(p_t3, be, cb, streams, -1, nullptr, nullptr);
+                        cb.download_work(g_out, streams);
+                        graph_diffs += count_bitdiffs(g_out[0], ref_out[0], "tag3_mix_g0", true);
+                        graph_diffs += count_bitdiffs(g_out[0], g_out[1],   "tag3_mix_sym", true);
+                    }
+                }
+                sync_both(streams);
+                for (int d = 0; d < 2; ++d) {
+                    CUDA_CK(cudaSetDevice(d));
+                    CUDA_CK(cudaGraphExecDestroy(execs[d]));
+                    CUDA_CK(cudaGraphDestroy(graphs[d]));
+                }
+                watchdog.end();
+            }
+            if (ggml_cuda_ar_pipeline_error(p_t3) != 0) {
+                graph_diffs += 1;
+            }
+            std::printf("UNIT tag3_ar_graph104_%s bitdiff %llu %s\n",
+                        mname, (unsigned long long) graph_diffs, graph_diffs == 0 ? "PASS" : "FAIL");
+            std::fflush(stdout);
+            total_diffs += graph_diffs;
+        }
+
+        // 4. 16-bit tag wrap (65535 -> 1) BOTH ways:
+        //    (a) Eager epoch-reset wrap with stale tags & growing sizes (5120 -> 20480):
+        //        write tag 1 across 20,480 elems, jump counters & epoch_uses to 65532 WITHOUT
+        //        clearing stage, run small 5,120 calls then grow back to 20,480 across 65534 ->
+        //        proves eager epoch reset zeroes stale tags cleanly!
+        //    (b) In-kernel 16-bit wrap (65535 -> 1) inside a captured CUDA graph (10 replays).
+        {
+            uint64_t wrap_diffs = 0;
+            ChainBuffers cb_big(be, 4, 20480);
+            ChainBuffers cb_sml(be, 4, 5120);
+            fill_full_range(cb_big, streams, 20261240u + (uint32_t) mode);
+            fill_full_range(cb_sml, streams, 20261241u + (uint32_t) mode);
+
+            std::vector<float> ref_big[2], ref_sml[2], out_big[2], out_sml[2];
+            watchdog.begin(mname, "tag3_wrap", 4);
+            cb_big.reset_work(streams);
+            run_eager_chain(p_ref, be, cb_big, streams, -1, nullptr, nullptr);
+            cb_big.download_work(ref_big, streams);
+            cb_sml.reset_work(streams);
+            run_eager_chain(p_ref, be, cb_sml, streams, -1, nullptr, nullptr);
+            cb_sml.download_work(ref_sml, streams);
+
+            // (a) Seed stale tag 1 across full 20,480 elems on slots 1 & 2, then jump to 65532.
+            ggml_cuda_ar_tag3_set_wrap_test_state(p_t3, 0u, 0ull, /*clear_stage=*/ true);
+            cb_big.reset_work(streams);
+            run_eager_chain(p_t3, be, cb_big, streams, -1, nullptr, nullptr);
+            sync_both(streams);
+
+            ggml_cuda_ar_tag3_epoch_reset_reset_count();
+            ggml_cuda_ar_tag3_set_wrap_test_state(p_t3, 65532u, 65532ull, /*clear_stage=*/ false);
+            for (int iter = 0; iter < 4; ++iter) {
+                cb_sml.reset_work(streams);
+                run_eager_chain(p_t3, be, cb_sml, streams, -1, nullptr, nullptr);
+                cb_sml.download_work(out_sml, streams);
+                wrap_diffs += count_bitdiffs(out_sml[0], ref_sml[0], "tag3_wrap_sml_g0", true);
+                wrap_diffs += count_bitdiffs(out_sml[0], out_sml[1], "tag3_wrap_sml_sym", true);
+
+                // Skew GPU1 so GPU0 would immediately see stale tag 1 if epoch reset failed!
+                std::vector<uint64_t> skew1 = make_skew_cycles(4, 300, cycles_per_us[1], 0x7399u + (uint32_t) iter);
+                cb_big.reset_work(streams);
+                run_eager_chain(p_t3, be, cb_big, streams, 1, &skew1, d_skew_sink);
+                cb_big.download_work(out_big, streams);
+                wrap_diffs += count_bitdiffs(out_big[0], ref_big[0], "tag3_wrap_big_g0", true);
+                wrap_diffs += count_bitdiffs(out_big[1], ref_big[1], "tag3_wrap_big_g1", true);
+                wrap_diffs += count_bitdiffs(out_big[0], out_big[1], "tag3_wrap_big_sym", true);
+            }
+            const uint64_t resets = ggml_cuda_ar_tag3_epoch_reset_count();
+            if (resets < 2) {
+                std::fprintf(stderr, "FAIL: tag3_ar_wrap_%s expected >=2 epoch resets, got %llu\n",
+                             mname, (unsigned long long) resets);
+                wrap_diffs += 1;
+            }
+
+            // (b) In-kernel 16-bit wrap (65533 -> 65534 -> 65535 -> 1 -> 2 ...) inside captured graph.
+            ggml_cuda_ar_tag3_set_wrap_test_state(p_t3, 65533u, 0ull, /*clear_stage=*/ true);
+            cudaGraph_t     graphs[2] = { nullptr, nullptr };
+            cudaGraphExec_t execs[2]  = { nullptr, nullptr };
+            capture_lockstep_graph(p_t3, be, cb_big, streams, graphs, execs);
+            for (int r = 0; r < 10; ++r) {
+                cb_big.reset_work(streams);
+                for (int d = 0; d < 2; ++d) {
+                    CUDA_CK(cudaSetDevice(d));
+                    CUDA_CK(cudaGraphLaunch(execs[d], streams[d]));
+                }
+                ggml_cuda_ar_lockstep_note_graph_replay(p_t3, 4);
+                cb_big.download_work(out_big, streams);
+                wrap_diffs += count_bitdiffs(out_big[0], ref_big[0], "tag3_gwrap_g0", true);
+                wrap_diffs += count_bitdiffs(out_big[0], out_big[1], "tag3_gwrap_sym", true);
+            }
+            for (int d = 0; d < 2; ++d) {
+                CUDA_CK(cudaSetDevice(d));
+                CUDA_CK(cudaGraphExecDestroy(execs[d]));
+                CUDA_CK(cudaGraphDestroy(graphs[d]));
+            }
+            watchdog.end();
+            std::printf("UNIT tag3_ar_wrap_%s epoch_resets=%llu bitdiff %llu %s\n",
+                        mname, (unsigned long long) resets, (unsigned long long) wrap_diffs,
+                        wrap_diffs == 0 ? "PASS" : "FAIL");
+            std::fflush(stdout);
+            total_diffs += wrap_diffs;
+        }
+
+        // 5. Quick per-AR eager latency microbench vs stock BF16 wire at 20 / 80 / 160 KiB.
+        const struct { const char * name; int count; int n_ar; } bcases[] = {
+            { "20KiB",  5120,  112 },
+            { "80KiB",  20480, 112 },
+            { "160KiB", 40960, 112 },
+        };
+        for (const auto & bc : bcases) {
+            ChainBuffers cb(be, bc.n_ar, bc.count);
+            fill_full_range(cb, streams, 20261250u + (uint32_t) bc.count);
+            auto time_eager = [&](ggml_cuda_ar_pipeline * pp) -> double {
+                cb.reset_work(streams);
+                run_eager_chain(pp, be, cb, streams, -1, nullptr, nullptr);
+                sync_both(streams);
+                std::vector<double> times;
+                times.reserve(timing_iters);
+                for (int it = 0; it < timing_iters; ++it) {
+                    cb.reset_work(streams);
+                    sync_both(streams);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    run_eager_chain(pp, be, cb, streams, -1, nullptr, nullptr);
+                    sync_both(streams);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    times.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / (double) bc.n_ar);
+                }
+                std::sort(times.begin(), times.end());
+                return times[times.size() / 2];
+            };
+            watchdog.begin(mname, bc.name, bc.n_ar);
+            const double ref_us = time_eager(p_ref);
+            const double t3_us  = time_eager(p_t3);
+            watchdog.end();
+            std::printf("ARBENCH TAG3_LIVE_%s %s n %d stock_bf16_us %.2f tag3_us %.2f speedup %.2fx\n",
+                        mname, bc.name, bc.n_ar, ref_us, t3_us, t3_us > 0.0 ? ref_us / t3_us : 0.0);
+            std::fflush(stdout);
+        }
+
+        ggml_cuda_ar_pipeline_free(p_t3);
+    }
+
+    ggml_cuda_ar_pipeline_free(p_ref);
+    set_env_var("GGML_CUDA_AR_P2P", nullptr);
+    set_env_var("GGML_CUDA_AR_Q8", nullptr);
+    set_env_var("GGML_CUDA_AR_TAGGED", nullptr);
+    set_env_var("GGML_CUDA_AR_TAG3", nullptr);
+    set_env_var("GGML_CUDA_AR_FUSE_NORM", nullptr);
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", nullptr);
+    set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_TIMEOUT_MS", nullptr);
+    return total_diffs;
+}
+
+static uint64_t test_fuse_norm_and_tag3(
+        ggml_backend_t be[2], cudaStream_t streams[2], HangWatchdog & watchdog,
+        const uint64_t cycles_per_us[2], uint64_t * d_skew_sink[2],
+        bool hw_p2p_capable) {
+    const int devs[2] = { 0, 1 };
+    uint64_t total_diffs = 0;
+
+    // Stock BF16-wire reference pipeline for unfused AR -> ADD -> RMS_NORM -> MUL.
+    set_env_var("GGML_CUDA_AR_P2P", "0");
+    set_env_var("GGML_CUDA_AR_Q8", "0");
+    set_env_var("GGML_CUDA_AR_TAGGED", "0");
+    set_env_var("GGML_CUDA_AR_TAG3", "0");
+    set_env_var("GGML_CUDA_AR_FUSE_NORM", "0");
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+    set_env_var("GGML_CUDA_TS_AR_POOL", "0");
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "1");
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+    set_env_var("GGML_CUDA_RMS_NORM_VEC", "0");
+    ggml_cuda_ar_pipeline * p_ref = ggml_cuda_ar_pipeline_init(devs, 2);
+    if (!p_ref) {
+        std::fprintf(stderr, "FAIL: fuse_norm ref pipeline init\n");
+        return 1;
+    }
+
+    // Run real ggml-cuda unfused AR -> ADD -> RMS_NORM -> MUL reference on GPU0/GPU1.
+    auto run_unfused_ref = [&](int T, int H, float eps,
+                               const std::vector<float> h_p[2],
+                               const std::vector<float> & h_x,
+                               const std::vector<float> & h_g,
+                               std::vector<float> & ref_r,
+                               std::vector<float> & ref_m) {
+        const size_t ne = (size_t) T * (size_t) H;
+        ggml_init_params ip = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx[2] = { ggml_init(ip), ggml_init(ip) };
+        ggml_tensor  * tp[2], * tx[2], * tg[2], * tr[2], * tn[2], * tm[2];
+        ggml_backend_buffer_t bufs[2];
+        for (int d = 0; d < 2; ++d) {
+            tp[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, T);
+            tp[d]->flags |= GGML_TENSOR_FLAG_COMPUTE;
+            tx[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, T);
+            tg[d] = ggml_new_tensor_1d(ctx[d], GGML_TYPE_F32, H);
+            tr[d] = ggml_add(ctx[d], tx[d], tp[d]);
+            tn[d] = ggml_rms_norm(ctx[d], tr[d], eps);
+            tm[d] = ggml_mul(ctx[d], tn[d], tg[d]);
+            bufs[d] = ggml_backend_alloc_ctx_tensors(ctx[d], be[d]);
+            ggml_backend_tensor_set(tp[d], h_p[d].data(), 0, ne * sizeof(float));
+            ggml_backend_tensor_set(tx[d], h_x.data(),    0, ne * sizeof(float));
+            ggml_backend_tensor_set(tg[d], h_g.data(),    0, (size_t) H * sizeof(float));
+        }
+        sync_both(streams);
+        GGML_ASSERT(ggml_cuda_ar_allreduce(p_ref, be, tp));
+        for (int d = 0; d < 2; ++d) {
+            ggml_cgraph * gf = ggml_new_graph(ctx[d]);
+            ggml_build_forward_expand(gf, tm[d]);
+            GGML_ASSERT(ggml_backend_graph_compute(be[d], gf) == GGML_STATUS_SUCCESS);
+        }
+        sync_both(streams);
+        ref_r.resize(ne);
+        ref_m.resize(ne);
+        ggml_backend_tensor_get(tr[0], ref_r.data(), 0, ne * sizeof(float));
+        ggml_backend_tensor_get(tm[0], ref_m.data(), 0, ne * sizeof(float));
+        for (int d = 0; d < 2; ++d) {
+            ggml_backend_buffer_free(bufs[d]);
+            ggml_free(ctx[d]);
+        }
+    };
+
+    struct FnArm {
+        const char * name;
+        const char * tag3_env;
+        const char * p2p_env;
+        bool         expect_tag3;
+        bool         want_p2p;
+    };
+    std::vector<FnArm> arms = {
+        { "untagged_host", "0", "0", false, false },
+        { "tag3_host",     "1", "0", true,  false },
+    };
+    if (hw_p2p_capable) {
+        arms.push_back({ "tag3_p2p", "1", "1", true, true });
+    }
+
+    enum AliasMode { ALIAS_DISJOINT = 0, ALIAS_RES_EQ_P, ALIAS_RES_EQ_X, ALIAS_NORM_EQ_P, ALIAS_NORM_EQ_X };
+    auto alias_name = [](AliasMode m) -> const char * {
+        switch (m) {
+            case ALIAS_DISJOINT:  return "disjoint";
+            case ALIAS_RES_EQ_P:  return "res_eq_partial";
+            case ALIAS_RES_EQ_X:  return "res_eq_resid";
+            case ALIAS_NORM_EQ_P: return "norm_eq_partial";
+            case ALIAS_NORM_EQ_X: return "norm_eq_resid";
+        }
+        return "?";
+    };
+
+    for (const auto & arm : arms) {
+        set_env_var("GGML_CUDA_AR_P2P", arm.p2p_env);
+        set_env_var("GGML_CUDA_AR_Q8", "0");
+        set_env_var("GGML_CUDA_AR_TAGGED", "0");
+        set_env_var("GGML_CUDA_AR_TAG3", arm.tag3_env);
+        set_env_var("GGML_CUDA_AR_FUSE_NORM", "1");
+        set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+        set_env_var("GGML_CUDA_TS_AR_POOL", "0");
+        set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "1");
+        set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+        set_env_var("GGML_CUDA_AR_TIMEOUT_MS", "30000");
+
+        ggml_cuda_ar_pipeline * p_fn = ggml_cuda_ar_pipeline_init(devs, 2);
+        if (!p_fn || !ggml_cuda_ar_pipeline_is_fuse_norm(p_fn)) {
+            std::fprintf(stderr, "FAIL: fuse_norm (%s) pipeline init failed\n", arm.name);
+            if (p_fn) { ggml_cuda_ar_pipeline_free(p_fn); }
+            total_diffs += 1;
+            continue;
+        }
+        if (arm.want_p2p && !ggml_cuda_ar_pipeline_is_p2p(p_fn)) {
+            std::printf("SKIP fuse_norm_%s (P2P canary declined)\n", arm.name);
+            ggml_cuda_ar_pipeline_free(p_fn);
+            continue;
+        }
+        if (arm.expect_tag3 && !ggml_cuda_ar_pipeline_is_tag3(p_fn)) {
+            std::fprintf(stderr, "FAIL: fuse_norm (%s) tag3 not active\n", arm.name);
+            ggml_cuda_ar_pipeline_free(p_fn);
+            total_diffs += 1;
+            continue;
+        }
+
+        ggml_cuda_ar_fuse_norm_reset_launch_count();
+        ggml_cuda_ar_tag3_fn_reset_launch_count();
+
+        // 1. Eager parity across T=1,4,6,8 x H=2048,5120, odd widths (1,5,6,7,512,1030), and all 4 alias modes.
+        struct FnCase { int T; int H; AliasMode alias; };
+        const FnCase cases[] = {
+            { 1, 2048, ALIAS_DISJOINT },
+            { 4, 2048, ALIAS_DISJOINT },
+            { 6, 2048, ALIAS_DISJOINT },
+            { 8, 2048, ALIAS_DISJOINT },
+            { 1, 5120, ALIAS_DISJOINT },
+            { 4, 5120, ALIAS_DISJOINT },
+            { 6, 5120, ALIAS_DISJOINT },
+            { 8, 5120, ALIAS_DISJOINT },
+            { 2, 1,    ALIAS_DISJOINT },
+            { 2, 5,    ALIAS_DISJOINT },
+            { 2, 6,    ALIAS_DISJOINT },
+            { 2, 7,    ALIAS_DISJOINT },
+            { 2, 512,  ALIAS_DISJOINT },
+            { 3, 1030, ALIAS_DISJOINT },
+            { 4, 5120, ALIAS_RES_EQ_P },
+            { 4, 5120, ALIAS_RES_EQ_X },
+            { 4, 5120, ALIAS_NORM_EQ_P },
+            { 4, 5120, ALIAS_NORM_EQ_X },
+        };
+
+        const float eps = 1e-6f;
+        uint64_t arm_diffs = 0;
+
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const auto & tc = cases[ci];
+            const size_t ne = (size_t) tc.T * (size_t) tc.H;
+            std::mt19937 rng(0x51500000u + (uint32_t) (ci * 97 + tc.T * 13 + tc.H));
+            std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+            std::uniform_real_distribution<float> gdist(0.5f, 1.5f);
+            std::vector<float> h_p[2] = { std::vector<float>(ne), std::vector<float>(ne) };
+            std::vector<float> h_x(ne), h_g(tc.H);
+            for (size_t k = 0; k < ne; ++k) {
+                h_p[0][k] = dist(rng);
+                h_p[1][k] = dist(rng);
+                h_x[k]    = dist(rng);
+            }
+            for (int c = 0; c < tc.H; ++c) { h_g[c] = gdist(rng); }
+
+            std::vector<float> ref_r, ref_m;
+            run_unfused_ref(tc.T, tc.H, eps, h_p, h_x, h_g, ref_r, ref_m);
+
+            ggml_init_params ip = { 32 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context * ctx[2] = { ggml_init(ip), ggml_init(ip) };
+            ggml_tensor * tp[2], * tx[2], * tr[2], * tn[2], * tg[2], * tm[2];
+            ggml_backend_buffer_t bufs[2];
+            for (int d = 0; d < 2; ++d) {
+                tp[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, tc.H, tc.T);
+                tp[d]->flags |= GGML_TENSOR_FLAG_COMPUTE;
+                tx[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, tc.H, tc.T);
+                tg[d] = ggml_new_tensor_1d(ctx[d], GGML_TYPE_F32, tc.H);
+                tr[d] = (tc.alias == ALIAS_RES_EQ_P)  ? tp[d] :
+                        (tc.alias == ALIAS_RES_EQ_X)  ? tx[d] : ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, tc.H, tc.T);
+                tn[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, tc.H, tc.T);
+                memcpy(tn[d]->op_params, &eps, sizeof(float));
+                tm[d] = (tc.alias == ALIAS_NORM_EQ_P) ? tp[d] :
+                        (tc.alias == ALIAS_NORM_EQ_X) ? tx[d] : ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, tc.H, tc.T);
+                bufs[d] = ggml_backend_alloc_ctx_tensors(ctx[d], be[d]);
+                ggml_backend_tensor_set(tp[d], h_p[d].data(), 0, ne * sizeof(float));
+                ggml_backend_tensor_set(tx[d], h_x.data(),    0, ne * sizeof(float));
+                ggml_backend_tensor_set(tg[d], h_g.data(),    0, (size_t) tc.H * sizeof(float));
+            }
+            sync_both(streams);
+
+            // Inject skew on GPU1 for half the cases to verify tag/arrival synchronization.
+            if ((ci & 1u) != 0u) {
+                CUDA_CK(cudaSetDevice(1));
+                launch_skew(streams[1], 300ull * cycles_per_us[1], d_skew_sink[1]);
+            }
+
+            watchdog.begin(arm.name, "fuse_norm", tc.T);
+            const bool ok = ggml_cuda_ar_allreduce_add_rms_norm(p_fn, be, tp, tx, tr, tn, tg, tm);
+            sync_both(streams);
+            watchdog.end();
+
+            std::vector<float> out_r[2], out_m[2];
+            for (int d = 0; d < 2; ++d) {
+                out_r[d].resize(ne);
+                out_m[d].resize(ne);
+                ggml_backend_tensor_get(tr[d], out_r[d].data(), 0, ne * sizeof(float));
+                ggml_backend_tensor_get(tm[d], out_m[d].data(), 0, ne * sizeof(float));
+                ggml_backend_buffer_free(bufs[d]);
+                ggml_free(ctx[d]);
+            }
+
+            const uint64_t sym_r = ok ? count_bitdiffs(out_r[0], out_r[1], "fn_sym_r", true) : 1;
+            const uint64_t sym_m = ok ? count_bitdiffs(out_m[0], out_m[1], "fn_sym_m", true) : 1;
+            const uint64_t ref_rd = ok ? count_bitdiffs(out_r[0], ref_r, "fn_ref_r", true) : 1;
+            const uint64_t ref_md = ok ? count_bitdiffs(out_m[0], ref_m, "fn_ref_m", true) : 1;
+            float max_abs = 0.0f;
+            for (size_t k = 0; k < ne; ++k) {
+                max_abs = std::max(max_abs, std::fabs(out_m[0][k] - ref_m[k]));
+            }
+            const uint64_t cdiff = (ok ? 0 : 1) + sym_r + sym_m + ref_rd + ref_md;
+            arm_diffs += cdiff;
+            std::printf("UNIT fuse_norm arm %s T %d H %d alias %s sym_r %llu sym_m %llu ref_r_diff %llu ref_m_bitdiff %llu max_abs %.3e %s\n",
+                        arm.name, tc.T, tc.H, alias_name(tc.alias),
+                        (unsigned long long) sym_r, (unsigned long long) sym_m,
+                        (unsigned long long) ref_rd, (unsigned long long) ref_md,
+                        max_abs, cdiff == 0 ? "PASS" : "FAIL");
+            std::fflush(stdout);
+        }
+
+        // 2. Odd-length (n=11) CUDA graph capture + 104 replays + interleaved eager calls.
+        {
+            const int n_ops = 11;
+            const int T = 6, H = 5120;
+            const size_t ne = (size_t) T * (size_t) H;
+            std::mt19937 rng(0x62620000u + (arm.expect_tag3 ? 1u : 0u) + (arm.want_p2p ? 2u : 0u));
+            std::uniform_real_distribution<float> dist(-2.5f, 2.5f);
+            std::uniform_real_distribution<float> gdist(0.6f, 1.4f);
+            std::vector<float> h_p[2] = { std::vector<float>(ne), std::vector<float>(ne) };
+            std::vector<float> h_x(ne), h_g(H), ref_r, ref_m;
+            for (size_t k = 0; k < ne; ++k) { h_p[0][k] = dist(rng); h_p[1][k] = dist(rng); h_x[k] = dist(rng); }
+            for (int c = 0; c < H; ++c) { h_g[c] = gdist(rng); }
+            run_unfused_ref(T, H, eps, h_p, h_x, h_g, ref_r, ref_m);
+
+            ggml_init_params ip = { 64 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context * ctx[2] = { ggml_init(ip), ggml_init(ip) };
+            ggml_tensor * tp[2], * tx[2], * tr[2], * tn[2], * tg[2], * tm[2];
+            ggml_backend_buffer_t bufs[2];
+            for (int d = 0; d < 2; ++d) {
+                tp[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, T);
+                tp[d]->flags |= GGML_TENSOR_FLAG_COMPUTE;
+                tx[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, T);
+                tg[d] = ggml_new_tensor_1d(ctx[d], GGML_TYPE_F32, H);
+                tr[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, T);
+                tn[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, T);
+                memcpy(tn[d]->op_params, &eps, sizeof(float));
+                tm[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, T);
+                bufs[d] = ggml_backend_alloc_ctx_tensors(ctx[d], be[d]);
+                ggml_backend_tensor_set(tp[d], h_p[d].data(), 0, ne * sizeof(float));
+                ggml_backend_tensor_set(tx[d], h_x.data(),    0, ne * sizeof(float));
+                ggml_backend_tensor_set(tg[d], h_g.data(),    0, (size_t) H * sizeof(float));
+            }
+            sync_both(streams);
+
+            cudaGraph_t     graphs[2] = { nullptr, nullptr };
+            cudaGraphExec_t execs[2]  = { nullptr, nullptr };
+            watchdog.begin(arm.name, "fuse_norm_cap104", n_ops);
+            ggml_cuda_ar_lockstep_capture_begin(p_fn, n_ops);
+            for (int d = 0; d < 2; ++d) {
+                CUDA_CK(cudaSetDevice(d));
+                CUDA_CK(cudaStreamBeginCapture(streams[d], cudaStreamCaptureModeRelaxed));
+            }
+            bool cap_ok = true;
+            for (int k = 0; k < n_ops; ++k) {
+                cap_ok = cap_ok && ggml_cuda_ar_allreduce_add_rms_norm(p_fn, be, tp, tx, tr, tn, tg, tm);
+            }
+            for (int d = 0; d < 2; ++d) {
+                CUDA_CK(cudaSetDevice(d));
+                CUDA_CK(cudaStreamEndCapture(streams[d], &graphs[d]));
+                CUDA_CK(cudaGraphInstantiate(&execs[d], graphs[d], nullptr, nullptr, 0));
+            }
+            ggml_cuda_ar_lockstep_capture_end(p_fn);
+
+            uint64_t c104_diffs = cap_ok ? 0 : 1;
+            std::vector<float> out_r[2], out_m[2];
+            for (int r = 0; r < 104; ++r) {
+                for (int d = 0; d < 2; ++d) {
+                    CUDA_CK(cudaSetDevice(d));
+                    CUDA_CK(cudaGraphLaunch(execs[d], streams[d]));
+                }
+                ggml_cuda_ar_lockstep_note_graph_replay(p_fn, n_ops);
+                if (r == 0 || r == 51 || r == 103) {
+                    sync_both(streams);
+                    for (int d = 0; d < 2; ++d) {
+                        out_r[d].resize(ne); out_m[d].resize(ne);
+                        ggml_backend_tensor_get(tr[d], out_r[d].data(), 0, ne * sizeof(float));
+                        ggml_backend_tensor_get(tm[d], out_m[d].data(), 0, ne * sizeof(float));
+                    }
+                    c104_diffs += count_bitdiffs(out_r[0], out_r[1], "fn_c104_sr", true);
+                    c104_diffs += count_bitdiffs(out_m[0], out_m[1], "fn_c104_sm", true);
+                    c104_diffs += count_bitdiffs(out_r[0], ref_r,    "fn_c104_rr", true);
+                    c104_diffs += count_bitdiffs(out_m[0], ref_m,    "fn_c104_rm", true);
+                }
+                if (r == 30 || r == 70) {
+                    if (!ggml_cuda_ar_allreduce_add_rms_norm(p_fn, be, tp, tx, tr, tn, tg, tm)) {
+                        c104_diffs += 1;
+                    }
+                }
+            }
+            sync_both(streams);
+            for (int d = 0; d < 2; ++d) {
+                CUDA_CK(cudaSetDevice(d));
+                CUDA_CK(cudaGraphExecDestroy(execs[d]));
+                CUDA_CK(cudaGraphDestroy(graphs[d]));
+                ggml_backend_buffer_free(bufs[d]);
+                ggml_free(ctx[d]);
+            }
+            watchdog.end();
+            arm_diffs += c104_diffs;
+            std::printf("UNIT fuse_norm_cap104 arm %s n_ops %d replays 104 bitdiff %llu %s\n",
+                        arm.name, n_ops, (unsigned long long) c104_diffs, c104_diffs == 0 ? "PASS" : "FAIL");
+            std::fflush(stdout);
+        }
+
+        // 3. For tag3_fn arms: test 16-bit tag wrap (eager epoch reset with growing nrows/ncols
+        //    AND in-kernel 65535 -> 1 wrap inside captured graph).
+        if (arm.expect_tag3) {
+            uint64_t fwrap_diffs = 0;
+            const int T_big = 6, H_big = 5120;
+            const int T_sml = 1, H_sml = 2048;
+            const size_t ne_big = (size_t) T_big * H_big;
+            const size_t ne_sml = (size_t) T_sml * H_sml;
+            std::mt19937 rng(0x74740000u + (arm.want_p2p ? 1u : 0u));
+            std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+            std::uniform_real_distribution<float> gdist(0.7f, 1.3f);
+            std::vector<float> pb[2] = { std::vector<float>(ne_big), std::vector<float>(ne_big) };
+            std::vector<float> ps[2] = { std::vector<float>(ne_sml), std::vector<float>(ne_sml) };
+            std::vector<float> xb(ne_big), gb(H_big), xs(ne_sml), gs(H_sml);
+            for (size_t k = 0; k < ne_big; ++k) { pb[0][k] = dist(rng); pb[1][k] = dist(rng); xb[k] = dist(rng); }
+            for (int c = 0; c < H_big; ++c) { gb[c] = gdist(rng); }
+            for (size_t k = 0; k < ne_sml; ++k) { ps[0][k] = dist(rng); ps[1][k] = dist(rng); xs[k] = dist(rng); }
+            for (int c = 0; c < H_sml; ++c) { gs[c] = gdist(rng); }
+            std::vector<float> ref_rb, ref_mb, ref_rs, ref_ms;
+            run_unfused_ref(T_big, H_big, eps, pb, xb, gb, ref_rb, ref_mb);
+            run_unfused_ref(T_sml, H_sml, eps, ps, xs, gs, ref_rs, ref_ms);
+
+            auto alloc_fn = [&](int T, int H, const std::vector<float> hp[2], const std::vector<float> & hx,
+                                const std::vector<float> & hg, ggml_context * ctx[2], ggml_backend_buffer_t bufs[2],
+                                ggml_tensor * tp[2], ggml_tensor * tx[2], ggml_tensor * tr[2],
+                                ggml_tensor * tn[2], ggml_tensor * tg[2], ggml_tensor * tm[2]) {
+                ggml_init_params ip = { 32 * ggml_tensor_overhead(), nullptr, true };
+                const size_t ne = (size_t) T * (size_t) H;
+                for (int d = 0; d < 2; ++d) {
+                    ctx[d] = ggml_init(ip);
+                    tp[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, T);
+                    tp[d]->flags |= GGML_TENSOR_FLAG_COMPUTE;
+                    tx[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, T);
+                    tg[d] = ggml_new_tensor_1d(ctx[d], GGML_TYPE_F32, H);
+                    tr[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, T);
+                    tn[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, T);
+                    memcpy(tn[d]->op_params, &eps, sizeof(float));
+                    tm[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, T);
+                    bufs[d] = ggml_backend_alloc_ctx_tensors(ctx[d], be[d]);
+                    ggml_backend_tensor_set(tp[d], hp[d].data(), 0, ne * sizeof(float));
+                    ggml_backend_tensor_set(tx[d], hx.data(),    0, ne * sizeof(float));
+                    ggml_backend_tensor_set(tg[d], hg.data(),    0, (size_t) H * sizeof(float));
+                }
+            };
+
+            ggml_context * ctx_b[2], * ctx_s[2];
+            ggml_backend_buffer_t buf_b[2], buf_s[2];
+            ggml_tensor * tpb[2], * txb[2], * trb[2], * tnb[2], * tgb[2], * tmb[2];
+            ggml_tensor * tps[2], * txs[2], * trs[2], * tns[2], * tgs[2], * tms[2];
+            alloc_fn(T_big, H_big, pb, xb, gb, ctx_b, buf_b, tpb, txb, trb, tnb, tgb, tmb);
+            alloc_fn(T_sml, H_sml, ps, xs, gs, ctx_s, buf_s, tps, txs, trs, tns, tgs, tms);
+            sync_both(streams);
+
+            watchdog.begin(arm.name, "fuse_norm_tag3_wrap", 4);
+            // Seed stale tag 1 across full 6x5120 on slots 1 & 2, then jump to 65532 without clearing!
+            ggml_cuda_ar_tag3_set_wrap_test_state(p_fn, 0u, 0ull, /*clear_stage=*/ true);
+            for (int k = 0; k < 2; ++k) {
+                GGML_ASSERT(ggml_cuda_ar_allreduce_add_rms_norm(p_fn, be, tpb, txb, trb, tnb, tgb, tmb));
+            }
+            sync_both(streams);
+
+            ggml_cuda_ar_tag3_epoch_reset_reset_count();
+            ggml_cuda_ar_tag3_set_wrap_test_state(p_fn, 65532u, 65532ull, /*clear_stage=*/ false);
+            for (int iter = 0; iter < 6; ++iter) {
+                GGML_ASSERT(ggml_cuda_ar_allreduce_add_rms_norm(p_fn, be, tps, txs, trs, tns, tgs, tms));
+                CUDA_CK(cudaSetDevice(1));
+                launch_skew(streams[1], 300ull * cycles_per_us[1], d_skew_sink[1]);
+                GGML_ASSERT(ggml_cuda_ar_allreduce_add_rms_norm(p_fn, be, tpb, txb, trb, tnb, tgb, tmb));
+                sync_both(streams);
+                std::vector<float> ob0(ne_big), ob1(ne_big), os0(ne_sml);
+                ggml_backend_tensor_get(tmb[0], ob0.data(), 0, ne_big * sizeof(float));
+                ggml_backend_tensor_get(tmb[1], ob1.data(), 0, ne_big * sizeof(float));
+                ggml_backend_tensor_get(tms[0], os0.data(), 0, ne_sml * sizeof(float));
+                fwrap_diffs += count_bitdiffs(ob0, ref_mb, "fn_wrap_big", true);
+                fwrap_diffs += count_bitdiffs(ob0, ob1,    "fn_wrap_sym", true);
+                fwrap_diffs += count_bitdiffs(os0, ref_ms, "fn_wrap_sml", true);
+            }
+            const uint64_t resets = ggml_cuda_ar_tag3_epoch_reset_count();
+            if (resets < 2) {
+                fwrap_diffs += 1;
+            }
+
+            // In-kernel 65535 -> 1 wrap inside captured graph.
+            ggml_cuda_ar_tag3_set_wrap_test_state(p_fn, 65533u, 0ull, /*clear_stage=*/ true);
+            cudaGraph_t     graphs[2] = { nullptr, nullptr };
+            cudaGraphExec_t execs[2]  = { nullptr, nullptr };
+            ggml_cuda_ar_lockstep_capture_begin(p_fn, 4);
+            for (int d = 0; d < 2; ++d) {
+                CUDA_CK(cudaSetDevice(d));
+                CUDA_CK(cudaStreamBeginCapture(streams[d], cudaStreamCaptureModeRelaxed));
+            }
+            for (int k = 0; k < 4; ++k) {
+                GGML_ASSERT(ggml_cuda_ar_allreduce_add_rms_norm(p_fn, be, tpb, txb, trb, tnb, tgb, tmb));
+            }
+            for (int d = 0; d < 2; ++d) {
+                CUDA_CK(cudaSetDevice(d));
+                CUDA_CK(cudaStreamEndCapture(streams[d], &graphs[d]));
+                CUDA_CK(cudaGraphInstantiate(&execs[d], graphs[d], nullptr, nullptr, 0));
+            }
+            ggml_cuda_ar_lockstep_capture_end(p_fn);
+            for (int r = 0; r < 10; ++r) {
+                for (int d = 0; d < 2; ++d) {
+                    CUDA_CK(cudaSetDevice(d));
+                    CUDA_CK(cudaGraphLaunch(execs[d], streams[d]));
+                }
+                ggml_cuda_ar_lockstep_note_graph_replay(p_fn, 4);
+                sync_both(streams);
+                std::vector<float> ob0(ne_big), ob1(ne_big);
+                ggml_backend_tensor_get(tmb[0], ob0.data(), 0, ne_big * sizeof(float));
+                ggml_backend_tensor_get(tmb[1], ob1.data(), 0, ne_big * sizeof(float));
+                fwrap_diffs += count_bitdiffs(ob0, ref_mb, "fn_gwrap_big", true);
+                fwrap_diffs += count_bitdiffs(ob0, ob1,    "fn_gwrap_sym", true);
+            }
+            for (int d = 0; d < 2; ++d) {
+                CUDA_CK(cudaSetDevice(d));
+                CUDA_CK(cudaGraphExecDestroy(execs[d]));
+                CUDA_CK(cudaGraphDestroy(graphs[d]));
+                ggml_backend_buffer_free(buf_b[d]); ggml_free(ctx_b[d]);
+                ggml_backend_buffer_free(buf_s[d]); ggml_free(ctx_s[d]);
+            }
+            watchdog.end();
+            arm_diffs += fwrap_diffs;
+            std::printf("UNIT fuse_norm_tag3_wrap arm %s epoch_resets=%llu bitdiff %llu %s\n",
+                        arm.name, (unsigned long long) resets, (unsigned long long) fwrap_diffs,
+                        fwrap_diffs == 0 ? "PASS" : "FAIL");
+            std::fflush(stdout);
+        }
+
+        const uint64_t fn_cnt = ggml_cuda_ar_fuse_norm_launch_count();
+        const uint64_t t3_cnt = ggml_cuda_ar_tag3_fn_launch_count();
+        if (fn_cnt == 0 || (arm.expect_tag3 && t3_cnt == 0) || (!arm.expect_tag3 && t3_cnt != 0) ||
+                ggml_cuda_ar_pipeline_error(p_fn) != 0) {
+            std::fprintf(stderr, "FAIL: fuse_norm (%s) engagement/err check fn=%llu tag3=%llu err=0x%x\n",
+                         arm.name, (unsigned long long) fn_cnt, (unsigned long long) t3_cnt,
+                         ggml_cuda_ar_pipeline_error(p_fn));
+            arm_diffs += 1;
+        }
+        total_diffs += arm_diffs;
+        ggml_cuda_ar_pipeline_free(p_fn);
+    }
+
+    // 4. Decline guards (T=9, flag off, bad alias, wrong device, eps<0, bf16_threshold=0, RMS_NORM_VEC=1).
+    {
+        set_env_var("GGML_CUDA_AR_P2P", "0");
+        set_env_var("GGML_CUDA_AR_TAG3", "1");
+        set_env_var("GGML_CUDA_AR_FUSE_NORM", "1");
+        set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "1");
+        ggml_cuda_ar_pipeline * p_fn = ggml_cuda_ar_pipeline_init(devs, 2);
+
+        set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
+        ggml_cuda_ar_pipeline * p_fp32 = ggml_cuda_ar_pipeline_init(devs, 2);
+        set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "1");
+
+        const int H = 2048;
+        const float eps = 1e-6f, neg_eps = -1e-6f;
+        ggml_init_params ip = { 64 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx[2] = { ggml_init(ip), ggml_init(ip) };
+        ggml_tensor * tp[2], * tx[2], * tr[2], * tn[2], * tg[2], * tm[2];
+        ggml_tensor * tp9[2], * tx9[2], * tr9[2], * tn9[2], * tm9[2], * tn_neg[2];
+        ggml_backend_buffer_t bufs[2];
+        for (int d = 0; d < 2; ++d) {
+            tp[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, 4); tp[d]->flags |= GGML_TENSOR_FLAG_COMPUTE;
+            tx[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, 4);
+            tr[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, 4);
+            tn[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, 4); memcpy(tn[d]->op_params, &eps, sizeof(float));
+            tg[d] = ggml_new_tensor_1d(ctx[d], GGML_TYPE_F32, H);
+            tm[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, 4);
+            tp9[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, 9); tp9[d]->flags |= GGML_TENSOR_FLAG_COMPUTE;
+            tx9[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, 9);
+            tr9[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, 9);
+            tn9[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, 9); memcpy(tn9[d]->op_params, &eps, sizeof(float));
+            tm9[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, 9);
+            tn_neg[d] = ggml_new_tensor_2d(ctx[d], GGML_TYPE_F32, H, 4); memcpy(tn_neg[d]->op_params, &neg_eps, sizeof(float));
+            bufs[d] = ggml_backend_alloc_ctx_tensors(ctx[d], be[d]);
+        }
+        ggml_tensor * wrong_dev[2] = { tp[1], tp[0] };
+        const bool d_t9    = !ggml_cuda_ar_fuse_norm_fits(p_fn,   tp9, tx9, tr9, tn9, tg, tm9);
+        const bool d_off   = !ggml_cuda_ar_fuse_norm_fits(p_ref,  tp,  tx,  tr,  tn,  tg, tm);
+        const bool d_alias = !ggml_cuda_ar_fuse_norm_fits(p_fn,   tp,  tx,  tr,  tn,  tg, tr); // res_dst == norm_dst
+        const bool d_dev   = !ggml_cuda_ar_fuse_norm_fits(p_fn,   wrong_dev, tx, tr, tn, tg, tm);
+        const bool d_eps   = !ggml_cuda_ar_fuse_norm_fits(p_fn,   tp,  tx,  tr,  tn_neg, tg, tm);
+        const bool d_fp32  = !ggml_cuda_ar_fuse_norm_fits(p_fp32, tp,  tx,  tr,  tn,  tg, tm);
+        set_env_var("GGML_CUDA_RMS_NORM_VEC", "1");
+        const bool d_vec   = !ggml_cuda_ar_fuse_norm_fits(p_fn,   tp,  tx,  tr,  tn,  tg, tm);
+        set_env_var("GGML_CUDA_RMS_NORM_VEC", "0");
+
+        const bool all_ok = d_t9 && d_off && d_alias && d_dev && d_eps && d_fp32 && d_vec;
+        std::printf("UNIT fuse_norm_declines t9=%d off=%d alias=%d dev=%d eps=%d fp32=%d vec=%d %s\n",
+                    (int) d_t9, (int) d_off, (int) d_alias, (int) d_dev, (int) d_eps, (int) d_fp32, (int) d_vec,
+                    all_ok ? "PASS" : "FAIL");
+        if (!all_ok) { total_diffs += 1; }
+        for (int d = 0; d < 2; ++d) { ggml_backend_buffer_free(bufs[d]); ggml_free(ctx[d]); }
+        ggml_cuda_ar_pipeline_free(p_fp32);
+        ggml_cuda_ar_pipeline_free(p_fn);
+    }
+
+    ggml_cuda_ar_pipeline_free(p_ref);
+    set_env_var("GGML_CUDA_AR_P2P", nullptr);
+    set_env_var("GGML_CUDA_AR_Q8", nullptr);
+    set_env_var("GGML_CUDA_AR_TAGGED", nullptr);
+    set_env_var("GGML_CUDA_AR_TAG3", nullptr);
+    set_env_var("GGML_CUDA_AR_FUSE_NORM", nullptr);
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", nullptr);
+    set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_TIMEOUT_MS", nullptr);
+    set_env_var("GGML_CUDA_RMS_NORM_VEC", nullptr);
+    return total_diffs;
+}
+
+struct MetaSplitMap {
+    std::map<std::string, ggml_backend_meta_split_state> entries;
+};
+
+static ggml_backend_meta_split_state test_meta_split_cb(const ggml_tensor * t, void * ud) {
+    const auto * sm = static_cast<const MetaSplitMap *>(ud);
+    if (t != nullptr && t->name[0] != '\0') {
+        auto it = sm->entries.find(t->name);
+        if (it != sm->entries.end()) {
+            return it->second;
+        }
+    }
+    ggml_backend_meta_split_state ss{};
+    ss.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    ss.n_segments = 1;
+    ss.nr[0] = 1;
+    return ss;
+}
+
+// End-to-end Meta backend test: 4-layer tensor-split graph allocated via ggml_gallocr
+// (USAGE_COMPUTE -> 5 subgraphs, 3 fusable AR+ADD+RMS_NORM+MUL boundaries + 1 unfused AR+ADD)
+// verifying stock vs FUSE vs TAG3_HOST vs FUSE+TAG3_HOST vs FUSE+TAG3_P2P across T=1,4,6,8.
+static uint64_t test_meta_fuse_tag3(
+        ggml_backend_t be[2], HangWatchdog & watchdog, bool hw_p2p_capable) {
+    uint64_t total_diffs = 0;
+    ggml_backend_dev_t gpus[2] = { ggml_backend_get_device(be[0]), ggml_backend_get_device(be[1]) };
+    const int H = 2048;
+    const int F = 2048;
+    const float eps = 1e-6f;
+
+    static MetaSplitMap sm;
+    sm.entries.clear();
+    {
+        ggml_backend_meta_split_state ss_row = {};
+        ss_row.axis = GGML_BACKEND_SPLIT_AXIS_1; ss_row.n_segments = 1; ss_row.nr[0] = 1; ss_row.ne[0] = F / 2; ss_row.ne[1] = F / 2;
+        ggml_backend_meta_split_state ss_col = {};
+        ss_col.axis = GGML_BACKEND_SPLIT_AXIS_0; ss_col.n_segments = 1; ss_col.nr[0] = 1; ss_col.ne[0] = F / 2; ss_col.ne[1] = F / 2;
+        for (int l = 0; l < 4; ++l) {
+            sm.entries["w_up_" + std::to_string(l)] = ss_row;
+            sm.entries["w_dn_" + std::to_string(l)] = ss_col;
+        }
+    }
+
+    uint64_t next_uid = 0x550000u;
+
+    struct MetaRunRes {
+        bool ok = false;
+        uint64_t fn_launches      = 0;
+        uint64_t tag3_ar_launches = 0;
+        uint64_t tag3_fn_launches = 0;
+        std::vector<std::vector<float>> y_by_t;
+    };
+
+    const int test_ts[] = { 1, 4, 6, 8 };
+
+    auto run_arm = [&](const char * fn_env, const char * tag3_env, const char * p2p_env) -> MetaRunRes {
+        MetaRunRes res;
+        ggml_cuda_ar_fuse_norm_reset_launch_count();
+        ggml_cuda_ar_tag3_ar_reset_launch_count();
+        ggml_cuda_ar_tag3_fn_reset_launch_count();
+
+        set_env_var("GGML_CUDA_AR_P2P", p2p_env);
+        set_env_var("GGML_CUDA_AR_Q8", "0");
+        set_env_var("GGML_CUDA_AR_TAGGED", "0");
+        set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+        set_env_var("GGML_CUDA_TS_AR_POOL", "0");
+        set_env_var("GGML_CUDA_AR_FUSE_NORM", fn_env);
+        set_env_var("GGML_CUDA_AR_TAG3", tag3_env);
+        set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "1");
+        set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+        set_env_var("GGML_CUDA_RMS_NORM_VEC", "0");
+
+        ggml_backend_dev_t mdev = ggml_backend_meta_device(gpus, 2, test_meta_split_cb, &sm);
+        ggml_backend_t mbe = ggml_backend_dev_init(mdev, nullptr);
+        if (!mbe) {
+            return res;
+        }
+
+        ggml_init_params wip = { 64 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * wctx = ggml_init(wip);
+        ggml_tensor * w_up[4], * w_dn[4], * gamma[3];
+        for (int l = 0; l < 4; ++l) {
+            w_up[l] = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, H, F);
+            ggml_set_name(w_up[l], ("w_up_" + std::to_string(l)).c_str());
+            w_dn[l] = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, F, H);
+            ggml_set_name(w_dn[l], ("w_dn_" + std::to_string(l)).c_str());
+            if (l < 3) {
+                gamma[l] = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+                ggml_set_name(gamma[l], ("gamma_" + std::to_string(l)).c_str());
+            }
+        }
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, mbe);
+        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        std::mt19937 rng(0x99331100u);
+        std::uniform_real_distribution<float> dw(-0.04f, 0.04f);
+        std::uniform_real_distribution<float> dg(0.8f, 1.2f);
+        std::vector<float> hw((size_t) H * F), hg(H);
+        for (int l = 0; l < 4; ++l) {
+            for (auto & v : hw) { v = dw(rng); }
+            ggml_backend_tensor_set(w_up[l], hw.data(), 0, hw.size() * sizeof(float));
+            for (auto & v : hw) { v = dw(rng); }
+            ggml_backend_tensor_set(w_dn[l], hw.data(), 0, hw.size() * sizeof(float));
+            if (l < 3) {
+                for (auto & v : hg) { v = dg(rng); }
+                ggml_backend_tensor_set(gamma[l], hg.data(), 0, hg.size() * sizeof(float));
+            }
+        }
+
+        res.ok = true;
+        for (int cur_T : test_ts) {
+            ggml_init_params xip = { 8 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context * xctx = ggml_init(xip);
+            ggml_tensor * x_in = ggml_new_tensor_2d(xctx, GGML_TYPE_F32, H, cur_T);
+            ggml_backend_buffer_t xbuf = ggml_backend_alloc_ctx_tensors(xctx, mbe);
+
+            ggml_init_params gip = { 128 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * gctx = ggml_init(gip);
+            ggml_tensor * cur_res = x_in;
+            ggml_tensor * cur_act = x_in;
+            for (int l = 0; l < 4; ++l) {
+                ggml_tensor * up = ggml_mul_mat(gctx, w_up[l], cur_act);
+                ggml_tensor * dn = ggml_mul_mat(gctx, w_dn[l], up);
+                ggml_tensor * r  = ggml_add(gctx, cur_res, dn);
+                cur_res = r;
+                if (l < 3) {
+                    ggml_tensor * rn = ggml_rms_norm(gctx, r, eps);
+                    cur_act = ggml_mul(gctx, rn, gamma[l]);
+                } else {
+                    cur_act = r;
+                }
+            }
+            ggml_set_output(cur_act);
+            ggml_cgraph * gf = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf, cur_act);
+            ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(mbe));
+            if (!galloc || !ggml_gallocr_alloc_graph(galloc, gf)) {
+                if (galloc) { ggml_gallocr_free(galloc); }
+                ggml_free(gctx);
+                ggml_backend_buffer_free(xbuf);
+                ggml_free(xctx);
+                res.ok = false;
+                break;
+            }
+            gf->uid = ++next_uid;
+
+            std::mt19937 xrng(0x11223344u ^ (uint32_t) cur_T);
+            std::uniform_real_distribution<float> dx(-1.5f, 1.5f);
+            std::vector<float> hx((size_t) H * cur_T);
+            for (auto & v : hx) { v = dx(xrng); }
+
+            for (int s = 0; s < 3; ++s) {
+                ggml_backend_tensor_set(x_in, hx.data(), 0, hx.size() * sizeof(float));
+                if (ggml_backend_graph_compute(mbe, gf) != GGML_STATUS_SUCCESS) {
+                    res.ok = false;
+                    break;
+                }
+            }
+            ggml_backend_synchronize(mbe);
+            std::vector<float> y((size_t) H * cur_T);
+            if (res.ok) {
+                ggml_backend_tensor_get(cur_act, y.data(), 0, y.size() * sizeof(float));
+            }
+            res.y_by_t.push_back(std::move(y));
+            ggml_gallocr_free(galloc);
+            ggml_free(gctx);
+            ggml_backend_buffer_free(xbuf);
+            ggml_free(xctx);
+            if (!res.ok) {
+                break;
+            }
+        }
+
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(wctx);
+        ggml_backend_free(mbe);
+
+        res.fn_launches      = ggml_cuda_ar_fuse_norm_launch_count();
+        res.tag3_ar_launches = ggml_cuda_ar_tag3_ar_launch_count();
+        res.tag3_fn_launches = ggml_cuda_ar_tag3_fn_launch_count();
+        return res;
+    };
+
+    watchdog.begin("meta_fuse_tag3", "4layer_mix", 4);
+    const MetaRunRes r_stock = run_arm("0", "0", "0");
+    const MetaRunRes r_fn    = run_arm("1", "0", "0");
+    const MetaRunRes r_t3    = run_arm("0", "1", "0");
+    const MetaRunRes r_fnt3  = run_arm("1", "1", "0");
+    MetaRunRes r_fnt3_p2p;
+    if (hw_p2p_capable) {
+        r_fnt3_p2p = run_arm("1", "1", "1");
+    }
+    watchdog.end();
+
+    // 4 shapes x 3 steps = 12 graph runs -> 36 fused boundaries + 12 unfused boundaries (48 total ARs).
+    bool stock_ok = r_stock.ok && r_stock.fn_launches == 0 && r_stock.tag3_ar_launches == 0 && r_stock.tag3_fn_launches == 0;
+    for (const auto & y : r_stock.y_by_t) {
+        float ma = 0.0f;
+        for (float v : y) {
+            if (!std::isfinite(v)) { stock_ok = false; break; }
+            ma = std::max(ma, std::fabs(v));
+        }
+        if (ma < 1e-3f) { stock_ok = false; }
+    }
+
+    auto check_arm = [&](const char * name, const MetaRunRes & r,
+                         uint64_t want_fn, uint64_t want_t3_ar, uint64_t want_t3_fn) {
+        uint64_t diffs = (r.ok && stock_ok) ? 0 : 1;
+        if (r.fn_launches != want_fn || r.tag3_ar_launches != want_t3_ar || r.tag3_fn_launches != want_t3_fn) {
+            diffs += 1;
+        }
+        if (r.ok && stock_ok && r.y_by_t.size() == r_stock.y_by_t.size()) {
+            for (size_t i = 0; i < r.y_by_t.size(); ++i) {
+                diffs += count_bitdiffs(r.y_by_t[i], r_stock.y_by_t[i], name, true);
+            }
+        }
+        std::printf("UNIT meta_fuse_tag3 arm %s fn=%llu/%llu t3_ar=%llu/%llu t3_fn=%llu/%llu bitdiff %llu %s\n",
+                    name,
+                    (unsigned long long) r.fn_launches,      (unsigned long long) want_fn,
+                    (unsigned long long) r.tag3_ar_launches, (unsigned long long) want_t3_ar,
+                    (unsigned long long) r.tag3_fn_launches, (unsigned long long) want_t3_fn,
+                    (unsigned long long) diffs, diffs == 0 ? "PASS" : "FAIL");
+        std::fflush(stdout);
+        total_diffs += diffs;
+    };
+
+    check_arm("fuse_only",       r_fn,   36,  0,  0);
+    check_arm("tag3_host",       r_t3,    0, 48,  0);
+    check_arm("fuse_tag3_host",  r_fnt3, 36, 12, 36);
+    if (hw_p2p_capable) {
+        check_arm("fuse_tag3_p2p", r_fnt3_p2p, 36, 12, 36);
+    }
+
+    set_env_var("GGML_CUDA_AR_P2P", nullptr);
+    set_env_var("GGML_CUDA_AR_Q8", nullptr);
+    set_env_var("GGML_CUDA_AR_TAGGED", nullptr);
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", nullptr);
+    set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
+    set_env_var("GGML_CUDA_AR_FUSE_NORM", nullptr);
+    set_env_var("GGML_CUDA_AR_TAG3", nullptr);
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_RMS_NORM_VEC", nullptr);
+    return total_diffs;
+}
+
 static __global__ void k_gate(const volatile uint32_t * open_flag, uint64_t max_ns) {
     uint64_t t0 = 0, t = 0;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
@@ -2104,9 +3219,10 @@ int main(int argc, char ** argv) {
     bool check_gate   = false;
     bool neg_control  = false;
     bool to_control   = false;
-    bool tagged_only  = false;
-    bool wire_q8_only = false;
-    bool p2p_only     = false;
+    bool tagged_only    = false;
+    bool wire_q8_only   = false;
+    bool p2p_only       = false;
+    bool fuse_tag3_only = false;
     if (const char * e = std::getenv("GGML_TEST_AR_NEG_CONTROL"); e != nullptr && std::atoi(e) != 0) {
         neg_control = true;
     }
@@ -2130,8 +3246,10 @@ int main(int argc, char ** argv) {
             wire_q8_only = true;
         } else if (std::strcmp(argv[i], "--p2p") == 0) {
             p2p_only = true;
+        } else if (std::strcmp(argv[i], "--fuse-tag3") == 0) {
+            fuse_tag3_only = true;
         } else {
-            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control] [--timeout-control] [--tagged] [--wire-q8] [--p2p]\n", argv[0]);
+            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control] [--timeout-control] [--tagged] [--wire-q8] [--p2p] [--fuse-tag3]\n", argv[0]);
             return 1;
         }
     }
@@ -2190,9 +3308,13 @@ int main(int argc, char ** argv) {
     set_env_var("GGML_CUDA_AR_Q8", nullptr);
     set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
     set_env_var("GGML_CUDA_AR_Q8_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_FUSE_NORM", nullptr);
+    set_env_var("GGML_CUDA_AR_TAG3", nullptr);
     ggml_cuda_ar_pipeline * p_def = ggml_cuda_ar_pipeline_init(devs, 2);
-    if (!p_def || ggml_cuda_ar_pipeline_is_q8(p_def)) {
-        std::fprintf(stderr, "FAIL: default pipeline init failed or Q8 wire active by default (must be opt-in)\n");
+    if (!p_def || ggml_cuda_ar_pipeline_is_q8(p_def) ||
+            ggml_cuda_ar_pipeline_is_fuse_norm(p_def) ||
+            ggml_cuda_ar_pipeline_is_tag3(p_def)) {
+        std::fprintf(stderr, "FAIL: default pipeline init failed or opt-in AR feature active by default\n");
         return 1;
     }
     ggml_cuda_ar_pipeline_free(p_def);
@@ -2230,6 +3352,24 @@ int main(int argc, char ** argv) {
         ggml_backend_free(be[0]);
         ggml_backend_free(be[1]);
         return q8d != 0 ? 1 : 0;
+    }
+
+    if (fuse_tag3_only) {
+        const bool hw_p2p = (can_p2p_01 != 0 && can_p2p_10 != 0);
+        uint64_t ftd = 0;
+        ftd += test_tag3_ar(be, streams, watchdog, timing_iters, cycles_per_us, d_skew_sink, hw_p2p);
+        ftd += test_fuse_norm_and_tag3(be, streams, watchdog, cycles_per_us, d_skew_sink, hw_p2p);
+        ftd += test_meta_fuse_tag3(be, watchdog, hw_p2p);
+        std::printf("FUSE_TAG3_TEST %s (bitdiff %llu)\n", ftd == 0 ? "PASS" : "FAIL", (unsigned long long) ftd);
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaFree(d_skew_sink[d]));
+        }
+        ggml_cuda_ar_pipeline_free(p_ls);
+        ggml_cuda_ar_pipeline_free(p_stock);
+        ggml_backend_free(be[0]);
+        ggml_backend_free(be[1]);
+        return ftd != 0 ? 1 : 0;
     }
 
     if (p2p_only) {
@@ -2360,9 +3500,16 @@ int main(int argc, char ** argv) {
     total_bitdiff += test_wire_q8(be, streams, watchdog, timing_iters, cycles_per_us, d_skew_sink);
 
     // TSPLIT-P2P-1STAGE gate + microbench (verifies non-P2P fallback or full P2P when supported).
+    const bool hw_p2p = (can_p2p_01 != 0 && can_p2p_10 != 0);
     total_bitdiff += test_p2p(
         be, streams, watchdog, timing_iters, cycles_per_us, d_skew_sink,
-        can_p2p_01 != 0 && can_p2p_10 != 0, /*require_p2p=*/ false);
+        hw_p2p, /*require_p2p=*/ false);
+
+    // Compact 1.33x tagged one-way push (GGML_CUDA_AR_TAG3=1) + standalone fused BF16
+    // AR+ADD+RMSNorm*gamma (GGML_CUDA_AR_FUSE_NORM=1) across host & P2P + Meta end-to-end.
+    total_bitdiff += test_tag3_ar(be, streams, watchdog, timing_iters, cycles_per_us, d_skew_sink, hw_p2p);
+    total_bitdiff += test_fuse_norm_and_tag3(be, streams, watchdog, cycles_per_us, d_skew_sink, hw_p2p);
+    total_bitdiff += test_meta_fuse_tag3(be, watchdog, hw_p2p);
 
     const double speedup_20k = s_20k.c_us > 0.0 ? (s_20k.a_us / s_20k.c_us) : 0.0;
     const double speedup_80k = s_80k.c_us > 0.0 ? (s_80k.a_us / s_80k.c_us) : 0.0;
