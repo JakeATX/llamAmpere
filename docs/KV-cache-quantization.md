@@ -203,8 +203,9 @@ K), so V rotation and padding are skipped for them.
 |---------------------------------|---------|-----------------------------------------------------------------|
 | `TURBO_LAYER_ADAPTIVE`          | `0`     | Layer-adaptive KV precision; `7` = Boundary V (first/last layers in `q8_0`, middle in turbo) |
 | `TURBO_AUTO_ASYMMETRIC`         | `1`     | Rewrite a symmetric turbo3 K+V request to q8_0 K on models with GQA ratio >= 6 (`0` disables); turbo4, turbo5 and turbo6 K are never rewritten, turbo2 is V-only |
-| `LLAMA_ATTN_ROT_K_OVERRIDE`     | off     | Enable upstream #21038 attention rotation for K                |
-| `LLAMA_ATTN_ROT_V_OVERRIDE`     | off     | Enable upstream #21038 attention rotation for V                |
+| `LLAMA_ATTN_ROT_DEFAULT`        | `0`     | `1` = rotate plain block-quantized K and V (q8_0, q4_0, q4_1, q5_0, q5_1, iq4_nl) by default, as upstream does; K uses upstream's matrix size. SJ-KVaRN and turbo/tq types are never touched. Overrides below still decide a side when set |
+| `LLAMA_ATTN_ROT_K_OVERRIDE`     | unset   | `1` enables upstream #21038 attention rotation for K, `0` disables it (also under `LLAMA_ATTN_ROT_DEFAULT=1`) |
+| `LLAMA_ATTN_ROT_V_OVERRIDE`     | unset   | `1` enables upstream #21038 attention rotation for V, `0` disables it (also under `LLAMA_ATTN_ROT_DEFAULT=1`) |
 | `LLAMA_ATTN_ROT_DISABLE`        | `0`     | Hard lock-out: force rotation off on both sides (`1` disables) |
 
 Upstream attention rotation is off by default: TurboQuant manages rotation
