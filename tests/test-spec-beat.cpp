@@ -1096,12 +1096,12 @@ static void test_qwen4_dflash2_default() {
         assert(!p.speculative.auto_qwen4_dflash2);
     }
 
-    // 5b. MTPSHORT (LLAMA_QWEN4_MTP_CTX_MAX): short slot context keeps built-in MTP; default 98304, 0 = off; n_ctx 0 keeps DFlash 2
+    // 5b. MTPSHORT (LLAMA_QWEN4_MTP_CTX_MAX): short slot context keeps built-in MTP; default 131072, 0 = off; n_ctx 0 keeps DFlash 2
     {
         unsetenv("LLAMA_UB_SMALL_CARD_CAP");
         common_params p;
         parse({"-c", "65536"}, p);
-        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1)); // unset = default 98304 -> MTP
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1)); // unset = default 131072 -> MTP
         assert(!p.speculative.auto_qwen4_dflash2);
         unsetenv("LLAMA_UB_SMALL_CARD_CAP");
         setenv("LLAMA_QWEN4_MTP_CTX_MAX", "98304", 1);
