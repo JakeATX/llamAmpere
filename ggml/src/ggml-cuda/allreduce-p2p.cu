@@ -4,7 +4,11 @@
 
 #include "ggml-impl.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 static constexpr uint64_t AR_P2P_CANARY_0TO1 = 0xA55A0123456789EFULL;
@@ -126,27 +130,31 @@ static bool ggml_cuda_ar_p2p_verify_canary(const int devices[2], char * diag_buf
             }
             return true;
         };
-        if (chk(cudaSetDevice(devices[0]), "dev0") &&
-            chk(cudaMemcpy(d_canary[0], pat_a, alloc_bytes, cudaMemcpyHostToDevice), "h2d0") &&
-            chk(cudaSetDevice(devices[1]), "dev1") &&
-            chk(cudaMemcpy(d_canary[1], pat_b, alloc_bytes, cudaMemcpyHostToDevice), "h2d1") &&
-            chk(cudaMemcpyPeer(d_canary[1], devices[1], d_canary[0], devices[0], alloc_bytes), "copy0->1") &&
-            chk(cudaDeviceSynchronize(), "sync1") &&
-            chk(cudaMemcpy(got, d_canary[1], alloc_bytes, cudaMemcpyDeviceToHost), "d2h1")) {
-            if (std::memcmp(got, pat_a, alloc_bytes) != 0) {
-                std::snprintf(diag_buf, diag_cap, "peer copy canary mismatch 0->1 (IOMMU/ACS?)");
-                ok = false;
+        ggml_cuda_set_device(devices[0]);
+        if (chk(cudaMemcpy(d_canary[0], pat_a, alloc_bytes, cudaMemcpyHostToDevice), "h2d0")) {
+            ggml_cuda_set_device(devices[1]);
+            if (chk(cudaMemcpy(d_canary[1], pat_b, alloc_bytes, cudaMemcpyHostToDevice), "h2d1") &&
+                chk(cudaMemcpyPeer(d_canary[1], devices[1], d_canary[0], devices[0], alloc_bytes), "copy0->1") &&
+                chk(cudaDeviceSynchronize(), "sync1") &&
+                chk(cudaMemcpy(got, d_canary[1], alloc_bytes, cudaMemcpyDeviceToHost), "d2h1")) {
+                if (std::memcmp(got, pat_a, alloc_bytes) != 0) {
+                    std::snprintf(diag_buf, diag_cap, "peer copy canary mismatch 0->1 (IOMMU/ACS?)");
+                    ok = false;
+                }
             }
         }
-        if (ok &&
-            chk(cudaMemcpy(d_canary[1], pat_b, alloc_bytes, cudaMemcpyHostToDevice), "h2d1_b") &&
-            chk(cudaMemcpyPeer(d_canary[0], devices[0], d_canary[1], devices[1], alloc_bytes), "copy1->0") &&
-            chk(cudaSetDevice(devices[0]), "dev0_b") &&
-            chk(cudaDeviceSynchronize(), "sync0") &&
-            chk(cudaMemcpy(got, d_canary[0], alloc_bytes, cudaMemcpyDeviceToHost), "d2h0")) {
-            if (std::memcmp(got, pat_b, alloc_bytes) != 0) {
-                std::snprintf(diag_buf, diag_cap, "peer copy canary mismatch 1->0 (IOMMU/ACS?)");
-                ok = false;
+        if (ok) {
+            ggml_cuda_set_device(devices[1]);
+            if (chk(cudaMemcpy(d_canary[1], pat_b, alloc_bytes, cudaMemcpyHostToDevice), "h2d1_b") &&
+                chk(cudaMemcpyPeer(d_canary[0], devices[0], d_canary[1], devices[1], alloc_bytes), "copy1->0")) {
+                ggml_cuda_set_device(devices[0]);
+                if (chk(cudaDeviceSynchronize(), "sync0") &&
+                    chk(cudaMemcpy(got, d_canary[0], alloc_bytes, cudaMemcpyDeviceToHost), "d2h0")) {
+                    if (std::memcmp(got, pat_b, alloc_bytes) != 0) {
+                        std::snprintf(diag_buf, diag_cap, "peer copy canary mismatch 1->0 (IOMMU/ACS?)");
+                        ok = false;
+                    }
+                }
             }
         }
     }
@@ -169,12 +177,34 @@ bool ggml_cuda_ar_p2p_init(
         int                      mode,
         char                   * diag_buf,
         size_t                   diag_cap) {
+    // Keep P2P BAR1 scratch compact (default <= 4 MiB stage+send / <= 5 MiB incl. dev_tmp)
+    // so cards with 256 MiB non-ReBAR BAR1 apertures never suffer BAR1 mapping exhaustion.
+    size_t p2p_copy_cap = GGML_CUDA_AR_P2P_MAX_COPY_BYTES;
+    if (const char * cap_env = std::getenv("GGML_CUDA_AR_P2P_COPY_MAX_BYTES"); cap_env && cap_env[0] != '\0') {
+        const char * start = cap_env;
+        while (*start == ' ' || *start == '\t') {
+            ++start;
+        }
+        if (std::isdigit(static_cast<unsigned char>(*start))) {
+            errno = 0;
+            char * end = nullptr;
+            const unsigned long long parsed = std::strtoull(start, &end, 10);
+            while (end && (*end == ' ' || *end == '\t')) {
+                ++end;
+            }
+            if (errno != ERANGE && end != start && *end == '\0' && parsed >= 256ull * 1024ull) {
+                p2p_copy_cap = static_cast<size_t>(parsed) & ~size_t(4095);
+            }
+        }
+    }
+    const size_t eff_copy_bytes = std::min(copy_bytes, p2p_copy_cap) & ~size_t(4095);
+
     *state = {};
     state->devices[0]  = devices[0];
     state->devices[1]  = devices[1];
     state->n_slots     = GGML_CUDA_AR_P2P_POOL_SIZE;
     state->buf_bytes   = buf_bytes;
-    state->copy_bytes  = copy_bytes;
+    state->copy_bytes  = eff_copy_bytes;
     if (diag_buf && diag_cap > 0) {
         diag_buf[0] = '\0';
     }
@@ -252,7 +282,7 @@ bool ggml_cuda_ar_p2p_init(
         cudaError_t e4 = e3;
         state->dev_send[i] = nullptr;
 #else
-        cudaError_t e4 = e3 == cudaSuccess ? cudaMalloc(reinterpret_cast<void **>(&state->dev_send[i]), copy_bytes) : e3;
+        cudaError_t e4 = e3 == cudaSuccess ? cudaMalloc(reinterpret_cast<void **>(&state->dev_send[i]), state->copy_bytes) : e3;
 #endif
         cudaError_t e5 = e4 == cudaSuccess ? cudaMemset(state->dev_arrival[i], 0, arrival_bytes) : e4;
         cudaError_t e6 = e5 == cudaSuccess ? cudaMemset(state->dev_counter[i], 0, counter_bytes) : e5;
@@ -268,15 +298,34 @@ bool ggml_cuda_ar_p2p_init(
     }
 
     state->enabled = true;
-    std::snprintf(diag_buf, diag_cap, "devices %d<->%d verified (%s, %zu MiB stage/GPU)",
+    std::snprintf(diag_buf, diag_cap, "devices %d<->%d verified (%s, %zu KiB stage + %zu KiB send/GPU)",
                   devices[0], devices[1],
 #if defined(GGML_CUDA_NO_PEER_COPY)
                   state->native_atomic ? "NVLink / kernel-only P2P (NO_PEER_COPY)" : "PCIe posted peer-push (NO_PEER_COPY)",
 #else
                   state->native_atomic ? "NVLink / native-atomic P2P" : "PCIe posted peer-push",
 #endif
-                  stage_bytes >> 20);
+                  stage_bytes >> 10,
+#if defined(GGML_CUDA_NO_PEER_COPY)
+                  (size_t) 0
+#else
+                  state->copy_bytes >> 10
+#endif
+                  );
     return true;
+}
+
+size_t ggml_cuda_ar_p2p_vram_bytes(const ggml_cuda_ar_p2p_state * state) {
+    if (!state || !state->enabled) {
+        return 0;
+    }
+    const size_t stage_bytes = (size_t) state->n_slots * state->buf_bytes;
+    const size_t arrival_bytes = (size_t) state->n_slots *
+        GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS * GGML_CUDA_AR_LOCKSTEP_ARRIVAL_STRIDE;
+    const size_t counter_bytes = (size_t) state->n_slots *
+        GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS * sizeof(uint32_t);
+    const size_t send_bytes = state->dev_send[0] ? state->copy_bytes : 0;
+    return stage_bytes + arrival_bytes + counter_bytes + send_bytes;
 }
 
 void ggml_cuda_ar_p2p_free(ggml_cuda_ar_p2p_state * state) {
@@ -376,6 +425,10 @@ void ggml_cuda_ar_p2p_free(ggml_cuda_ar_p2p_state * state) {
     if (state) {
         state->enabled = false;
     }
+}
+
+size_t ggml_cuda_ar_p2p_vram_bytes(const ggml_cuda_ar_p2p_state *) {
+    return 0;
 }
 
 int ggml_cuda_ar_p2p_next_slot(ggml_cuda_ar_p2p_state *, int, int *) {

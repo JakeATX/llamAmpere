@@ -2795,6 +2795,11 @@ static void ggml_backend_cuda_comm_init_internal(ggml_backend_cuda_comm_context 
         GGML_ABORT("GGML_CUDA_AR_P2P=2 requested, but internal AllReduce pipeline failed to initialize (%zu devices)",
                    ret->dev_ids.size());
     }
+    const char * ar_mapped = getenv("GGML_CUDA_AR_MAPPED");
+    if (ar_mapped != nullptr && std::atoi(ar_mapped) == 2) {
+        GGML_ABORT("GGML_CUDA_AR_MAPPED=2 requested, but internal AllReduce pipeline failed to initialize (%zu devices)",
+                   ret->dev_ids.size());
+    }
     GGML_LOG_WARN("internal AllReduce init failed (n_devices != 2?); "
                   "falling back to meta-backend butterfly\n");
     ggml_backend_cuda_comm_init_none(ret);
@@ -2853,9 +2858,16 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
     const char * env = getenv("GGML_CUDA_ALLREDUCE");
     const char * ar_p2p = getenv("GGML_CUDA_AR_P2P");
     const bool req_p2p_strict = (ar_p2p != nullptr && std::atoi(ar_p2p) == 2);
+    const char * ar_mapped = getenv("GGML_CUDA_AR_MAPPED");
+    const int ar_mapped_val = (ar_mapped != nullptr && ar_mapped[0] != '\0') ? std::atoi(ar_mapped) : 0;
+    const bool req_mapped = (ar_mapped_val == 1 || ar_mapped_val == 2);
+    const bool req_mapped_strict = (ar_mapped_val == 2);
+    if (req_p2p_strict && req_mapped_strict) {
+        GGML_ABORT("Conflicting GGML_CUDA_AR_P2P=2 and GGML_CUDA_AR_MAPPED=2");
+    }
     if (!env) {
-        if (req_p2p_strict) {
-            // Explicit GGML_CUDA_AR_P2P=2 requires TSPLIT-P2P-1STAGE verification via the internal pipeline.
+        if (req_p2p_strict || req_mapped) {
+            // Explicit GGML_CUDA_AR_P2P=2 or GGML_CUDA_AR_MAPPED=1/2 selects the internal pipeline.
             ggml_backend_cuda_comm_init_internal(ret);
         } else {
             // Platform default: Linux uses NCCL, otherwise (generally Windows) internal
@@ -2871,6 +2883,8 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
             ggml_backend_cuda_comm_init_internal(ret);
         } else if (req_p2p_strict) {
             GGML_ABORT("GGML_CUDA_AR_P2P=2 requested, but GGML_CUDA_ALLREDUCE=%s bypasses internal P2P AllReduce", env);
+        } else if (req_mapped_strict) {
+            GGML_ABORT("GGML_CUDA_AR_MAPPED=2 requested, but GGML_CUDA_ALLREDUCE=%s bypasses internal mapped AllReduce", env);
         } else if (env_str == "nccl") {
             ggml_backend_cuda_comm_init_nccl(ret);
         } else if (env_str == "none") {

@@ -1788,6 +1788,17 @@ static uint64_t test_p2p(
             std::fprintf(stderr, "FAIL: P2P init failed (use_q8=%d)\n", use_q8);
             return total_diffs + 1;
         }
+        // Audit BAR1 scratch budget: total per-GPU VRAM (dev_stage + dev_send + dev_tmp + metadata)
+        // must stay compact (<= 6 MiB/GPU) to fit comfortably in 256 MiB BAR1 apertures.
+        const size_t p2p_vram = ggml_cuda_ar_pipeline_p2p_vram_bytes(p_p2p);
+        if (p2p_vram == 0 || p2p_vram > (6u * 1024u * 1024u)) {
+            std::fprintf(stderr, "FAIL: P2P BAR1 scratch budget exceeded (%zu bytes > 6 MiB)\n", p2p_vram);
+            ggml_cuda_ar_pipeline_free(p_p2p);
+            set_env_var("GGML_CUDA_AR_P2P", nullptr);
+            set_env_var("GGML_CUDA_AR_Q8", nullptr);
+            return total_diffs + 1;
+        }
+        std::printf("UNIT p2p_bar1_budget_%s vram_bytes %zu (<=6MiB PASS)\n", use_q8 ? "q8" : "bf16", p2p_vram);
 
         set_env_var("GGML_CUDA_AR_P2P", "0");
         set_env_var("GGML_CUDA_AR_Q8", use_q8 ? "1" : "0");
@@ -1901,6 +1912,30 @@ static uint64_t test_p2p(
                               count_bitdiffs(out_g[0], ref_g[0], "p2p_graph_vs_ref", true) +
                               count_bitdiffs(out_ce[0], out_ce[1], "p2p_ce_sym", true) +
                               count_bitdiffs(out_ce[0], ref_ce[0], "p2p_ce_vs_ref", true);
+
+                // 100+ back-to-back un-synced P2P CUDA graph replays (zero race / zero deadlock).
+                if (!use_q8) {
+                    const int p2p_reps = 104;
+                    const int batch_r = 52;
+                    for (int rep_b = 0; rep_b < p2p_reps / batch_r; ++rep_b) {
+                        std::vector<float> exp_r(ref_g[0].size());
+                        for (size_t idx = 0; idx < ref_g[0].size(); ++idx) {
+                            exp_r[idx] = std::ldexp(ref_g[0][idx], batch_r - 1);
+                        }
+                        watchdog.begin(graph_names[gp], "20K_rep104", n_ar);
+                        cb_g.reset_work(streams);
+                        sync_both(streams);
+                        for (int r = 0; r < batch_r; ++r) {
+                            launch_graph_pair(execs, streams);
+                        }
+                        sync_both(streams);
+                        ggml_cuda_ar_lockstep_note_graph_replay(graph_pipes[gp], n_ar);
+                        watchdog.end();
+                        cb_g.download_work(out_g, streams);
+                        dg += count_bitdiffs(out_g[0], exp_r, "p2p_rep104_dev0", rep_b == 0);
+                        dg += count_bitdiffs(out_g[1], exp_r, "p2p_rep104_dev1", rep_b == 0);
+                    }
+                }
                 total_diffs += dg;
                 std::printf("UNIT %s_%s n 113 bitdiff %llu\n", graph_names[gp], use_q8 ? "q8" : "bf16", (unsigned long long) dg);
                 for (int d = 0; d < 2; ++d) {
@@ -3480,9 +3515,12 @@ static uint64_t test_timeout_control(
     uint32_t * d_gate = nullptr;
     CUDA_CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&d_gate), h_gate, 0));
 
-    for (int ls = 0; ls < 2; ++ls) {
-        const char * arm = ls ? "lockstep" : "stock";
+    for (int arm_i = 0; arm_i < 3; ++arm_i) {
+        const bool ls = (arm_i == 1);
+        const bool mp = (arm_i == 2);
+        const char * arm = mp ? "mapped" : (ls ? "lockstep" : "stock");
         set_env_var("GGML_CUDA_AR_LOCKSTEP", ls ? "1" : "0");
+        set_env_var("GGML_CUDA_AR_MAPPED", mp ? "1" : "0");
         set_env_var("GGML_CUDA_AR_P2P", "0");
         set_env_var("GGML_CUDA_AR_Q8", "0");
         set_env_var("GGML_CUDA_TS_AR_POOL", "0");
@@ -3495,6 +3533,10 @@ static uint64_t test_timeout_control(
         set_env_var("GGML_CUDA_AR_TIMEOUT_MS", nullptr);
         if (!p_ref || !p_to) {
             std::fprintf(stderr, "FAIL: timeout-control %s pipeline init\n", arm);
+            ggml_cuda_ar_pipeline_free(p_to);
+            ggml_cuda_ar_pipeline_free(p_ref);
+            set_env_var("GGML_CUDA_AR_MAPPED", nullptr);
+            set_env_var("GGML_CUDA_AR_LOCKSTEP", nullptr);
             return fails + 1;
         }
 
@@ -3557,7 +3599,7 @@ static uint64_t test_timeout_control(
             CUDA_CK(cudaStreamSynchronize(streams[1]));
             watchdog.end();
             const uint32_t err_open = ggml_cuda_ar_pipeline_error(p_to);
-            const uint32_t want     = (ls || ggml_cuda_ar_pipeline_is_p2p(p_to)) ? (1u << 8) : 1u; // rank 0 only
+            const uint32_t want     = mp ? (1u << 16) : ((ls || ggml_cuda_ar_pipeline_is_p2p(p_to)) ? (1u << 8) : 1u); // rank 0 only
             const bool ok = q == cudaSuccess && ms0 >= 150.0 && ms0 < 2000.0 && err_closed == want && err_open == want;
             std::printf("TIMEOUT_NEG %s gpu0_return_ms %.1f (bound 200, 150..2000) err_closed 0x%x err_after_release 0x%x want 0x%x %s\n",
                         arm, ms0, err_closed, err_open, want, ok ? "PASS" : "FAIL");
@@ -3570,10 +3612,366 @@ static uint64_t test_timeout_control(
     }
 
     CUDA_CK(cudaFreeHost(h_gate));
+    set_env_var("GGML_CUDA_AR_MAPPED", nullptr);
     set_env_var("GGML_CUDA_AR_LOCKSTEP", nullptr);
     set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", nullptr);
     set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", nullptr);
     return fails;
+}
+
+// Verify whole-step in-graph zero-copy mapped-host AllReduce (GGML_CUDA_AR_MAPPED=1/2):
+//   - default-OFF verification;
+//   - 0-ULP / bit-exact sums vs host-staged stock reference across all 18 shapes
+//     T = {1, 2, 4, 8, 16, 64} x H = {2048, 4096, 5120} (including 1.25 MiB multi-chunk!),
+//     both eager and inside CUDA Graph capture + 100+ replays with ZERO capture_begin hooks;
+//   - single-AR graph (n_ar=1), odd graph (n_ar=3), half-sync Qwen27B (n_ar=64), full (n_ar=128);
+//   - injected ~500 us skew, zero-sync eager <-> graph mixing, F32/BF16-wire/F16/BF16 types,
+//     and inactive shard zeroing.
+static uint64_t test_mapped_ingraph(
+        ggml_backend_t be[2],
+        cudaStream_t   streams[2],
+        HangWatchdog & watchdog,
+        int            timing_iters,
+        const uint64_t cycles_per_us[2],
+        uint64_t     * d_skew_sink[2]) {
+    const int devs[2] = { 0, 1 };
+    uint64_t total_diffs = 0;
+
+    // 0) Default-OFF check: GGML_CUDA_AR_MAPPED unset must NOT engage mapped mode.
+    set_env_var("GGML_CUDA_AR_MAPPED", nullptr);
+    set_env_var("GGML_CUDA_AR_P2P", "0");
+    set_env_var("GGML_CUDA_AR_Q8", "0");
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+    set_env_var("GGML_CUDA_TS_AR_POOL", "0");
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+    ggml_cuda_ar_pipeline * p_ref = ggml_cuda_ar_pipeline_init(devs, 2);
+    if (!p_ref || ggml_cuda_ar_pipeline_is_mapped(p_ref)) {
+        std::fprintf(stderr, "FAIL: mapped default-OFF check failed (is_mapped=%d)\n",
+                     p_ref ? (int) ggml_cuda_ar_pipeline_is_mapped(p_ref) : -1);
+        ggml_cuda_ar_pipeline_free(p_ref);
+        return 1;
+    }
+
+    // Opt-in mapped pipeline (GGML_CUDA_AR_MAPPED=1 with P2P=0, exact FP32 wire, default copy threshold).
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_MAPPED", "1");
+    ggml_cuda_ar_pipeline * p_map = ggml_cuda_ar_pipeline_init(devs, 2);
+    if (!p_map || !ggml_cuda_ar_pipeline_is_mapped(p_map)) {
+        std::fprintf(stderr, "FAIL: GGML_CUDA_AR_MAPPED=1 pipeline init failed\n");
+        ggml_cuda_ar_pipeline_free(p_map);
+        ggml_cuda_ar_pipeline_free(p_ref);
+        set_env_var("GGML_CUDA_AR_MAPPED", nullptr);
+        return 1;
+    }
+
+    // Helper: capture raw CUDA graphs on both compute streams WITHOUT lockstep_capture_begin/end.
+    auto capture_raw_graph = [&](
+            ggml_cuda_ar_pipeline * p,
+            ChainBuffers          & cb,
+            int                     skew_dev,
+            const std::vector<uint64_t> * skew_cycles,
+            cudaGraph_t             graphs[2],
+            cudaGraphExec_t         execs[2]) {
+        sync_both(streams);
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaStreamBeginCapture(streams[d], cudaStreamCaptureModeRelaxed));
+        }
+        run_eager_chain(p, be, cb, streams, skew_dev, skew_cycles, d_skew_sink);
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaStreamEndCapture(streams[d], &graphs[d]));
+#if CUDART_VERSION >= 12000
+            CUDA_CK(cudaGraphInstantiate(&execs[d], graphs[d], 0));
+#else
+            CUDA_CK(cudaGraphInstantiate(&execs[d], graphs[d], nullptr, nullptr, 0));
+#endif
+        }
+    };
+
+    // 1) All 18 required shapes: T={1,2,4,8,16,64} x H={2048,4096,5120}, eager + CUDA graph (104 replays each!).
+    const int Ts[] = { 1, 2, 4, 8, 16, 64 };
+    const int Hs[] = { 2048, 4096, 5120 };
+    uint64_t shape_diffs = 0;
+    for (int T : Ts) {
+        for (int H : Hs) {
+            const int count = T * H;
+            // Test n_ar=1 for largest multi-chunk shape (proves 1-AR graph & multi-chunk capture!) and n_ar=3 (odd) for smaller shapes.
+            const int n_ar = (count >= 262144) ? 1 : 3;
+            ChainBuffers cb(be, n_ar, count, GGML_TYPE_F32);
+            cudaGraph_t graphs[2] = {};
+            cudaGraphExec_t execs[2] = {};
+            capture_raw_graph(p_map, cb, -1, nullptr, graphs, execs);
+
+            // 1a) Full-range 1-step exactness (eager + graph) vs host-staged stock reference.
+            fill_full_range(cb, streams, 0x4D000000u ^ (uint32_t) (T * 7919 + H));
+            std::vector<float> ref[2], out_e[2], out_g[2];
+
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "T%d_H%d", T, H);
+
+            watchdog.begin("MAP_ref", lbl, n_ar);
+            cb.reset_work(streams); sync_both(streams);
+            run_eager_chain(p_ref, be, cb, streams, -1, nullptr, d_skew_sink);
+            sync_both(streams);
+            watchdog.end();
+            cb.download_work(ref, streams);
+
+            watchdog.begin("MAP_eager", lbl, n_ar);
+            cb.reset_work(streams); sync_both(streams);
+            run_eager_chain(p_map, be, cb, streams, -1, nullptr, d_skew_sink);
+            sync_both(streams);
+            watchdog.end();
+            cb.download_work(out_e, streams);
+
+            watchdog.begin("MAP_graph1", lbl, n_ar);
+            cb.reset_work(streams); sync_both(streams);
+            launch_graph_pair(execs, streams);
+            sync_both(streams);
+            watchdog.end();
+            cb.download_work(out_g, streams);
+
+            uint64_t d_case = 0;
+            d_case += count_bitdiffs(out_e[0], ref[0], "map_eager_dev0", true);
+            d_case += count_bitdiffs(out_e[1], ref[0], "map_eager_dev1", true);
+            d_case += count_bitdiffs(out_g[0], ref[0], "map_graph1_dev0", true);
+            d_case += count_bitdiffs(out_g[1], ref[0], "map_graph1_dev1", true);
+
+            // 1b) 104 back-to-back un-synced CUDA graph replays (2 batches x 52 doublings = 104 replays).
+            fill_stress_batch(cb, streams, 0x4D100000u ^ (uint32_t) (T * 3571 + H));
+            cb.reset_work(streams); sync_both(streams);
+            run_eager_chain(p_ref, be, cb, streams, -1, nullptr, d_skew_sink);
+            sync_both(streams);
+            cb.download_work(ref, streams);
+
+            const int batch_reps = 52;
+            std::vector<float> expected(ref[0].size());
+            for (size_t i = 0; i < ref[0].size(); ++i) {
+                expected[i] = std::ldexp(ref[0][i], batch_reps - 1);
+            }
+            for (int b = 0; b < 2; ++b) {
+                watchdog.begin("MAP_graph104", lbl, n_ar);
+                cb.reset_work(streams); sync_both(streams);
+                for (int r = 0; r < batch_reps; ++r) {
+                    launch_graph_pair(execs, streams);
+                }
+                sync_both(streams);
+                watchdog.end();
+                cb.download_work(out_g, streams);
+                d_case += count_bitdiffs(out_g[0], expected, "map_graph104_dev0", b == 0);
+                d_case += count_bitdiffs(out_g[1], expected, "map_graph104_dev1", b == 0);
+            }
+
+            for (int d = 0; d < 2; ++d) {
+                CUDA_CK(cudaSetDevice(d));
+                CUDA_CK(cudaGraphExecDestroy(execs[d]));
+                CUDA_CK(cudaGraphDestroy(graphs[d]));
+            }
+            shape_diffs += d_case;
+        }
+    }
+    total_diffs += shape_diffs;
+    std::printf("UNIT mapped_shapes_18 T=1..64 H=2048..5120 graph_replays=104 bitdiff %llu hangs 0\n",
+                (unsigned long long) shape_diffs);
+    std::fflush(stdout);
+
+    // 2) Whole-step Qwen 27B chains (n_ar=64 half-sync & n_ar=128 full-sync, H=5120) with skew + zero-sync eager<->graph mix + timing.
+    for (int n_ar : { 64, 128 }) {
+        const int count = 5120;
+        ChainBuffers cb(be, n_ar, count, GGML_TYPE_F32);
+        ChainBuffers cb_e(be, 1, count, GGML_TYPE_F32);
+        std::vector<uint64_t> skew(n_ar, 0);
+        for (int k = 0; k < n_ar; k += 7) {
+            skew[k] = 450u * cycles_per_us[1];
+        }
+        cudaGraph_t graphs[2] = {};
+        cudaGraphExec_t execs[2] = {};
+        capture_raw_graph(p_map, cb, 1, &skew, graphs, execs);
+
+        fill_stress_batch(cb, streams, 0x4D200000u + (uint32_t) n_ar);
+        fill_stress_batch(cb_e, streams, 0x4D300000u + (uint32_t) n_ar);
+        std::vector<float> ref_g[2], ref_e[2], out_g[2], out_e[2];
+        cb.reset_work(streams); cb_e.reset_work(streams); sync_both(streams);
+        run_eager_chain(p_ref, be, cb, streams, -1, nullptr, d_skew_sink);
+        run_eager_chain(p_ref, be, cb_e, streams, -1, nullptr, d_skew_sink);
+        sync_both(streams);
+        cb.download_work(ref_g, streams); cb_e.download_work(ref_e, streams);
+
+        // Interleave 20 rounds of (1 eager AR + 1 captured whole-step graph) with ZERO host sync!
+        const int rounds = 20;
+        watchdog.begin("MAP_skew_mix", "20KiB", n_ar);
+        cb.reset_work(streams); cb_e.reset_work(streams); sync_both(streams);
+        for (int r = 0; r < rounds; ++r) {
+            ggml_tensor * epair[2] = { cb_e.t[0][0], cb_e.t[1][0] };
+            if (!ggml_cuda_ar_allreduce(p_map, be, epair)) {
+                std::fprintf(stderr, "FAIL: mapped eager mix returned false\n");
+                total_diffs += 1;
+                break;
+            }
+            launch_graph_pair(execs, streams);
+        }
+        sync_both(streams);
+        watchdog.end();
+        cb.download_work(out_g, streams); cb_e.download_work(out_e, streams);
+
+        std::vector<float> exp_g(ref_g[0].size()), exp_e(ref_e[0].size());
+        for (size_t i = 0; i < exp_g.size(); ++i) { exp_g[i] = std::ldexp(ref_g[0][i], rounds - 1); }
+        for (size_t i = 0; i < exp_e.size(); ++i) { exp_e[i] = std::ldexp(ref_e[0][i], rounds - 1); }
+        uint64_t dm = 0;
+        dm += count_bitdiffs(out_g[0], exp_g, "map_mix_g_dev0", true);
+        dm += count_bitdiffs(out_g[1], exp_g, "map_mix_g_dev1", true);
+        dm += count_bitdiffs(out_e[0], exp_e, "map_mix_e_dev0", true);
+        dm += count_bitdiffs(out_e[1], exp_e, "map_mix_e_dev1", true);
+        total_diffs += dm;
+
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaGraphExecDestroy(execs[d]));
+            CUDA_CK(cudaGraphDestroy(graphs[d]));
+        }
+
+        // Unskewed timing: stock vs mapped eager vs mapped CUDA graph.
+        capture_raw_graph(p_map, cb, -1, nullptr, graphs, execs);
+        auto bench_us = [&](const char * nm, auto && fn) -> double {
+            for (int w = 0; w < 5; ++w) {
+                watchdog.begin(nm, "20KiB", n_ar);
+                cb.reset_work(streams); sync_both(streams);
+                fn();
+                sync_both(streams);
+                watchdog.end();
+            }
+            std::vector<double> s;
+            s.reserve(timing_iters);
+            for (int it = 0; it < timing_iters; ++it) {
+                watchdog.begin(nm, "20KiB", n_ar);
+                cb.reset_work(streams); sync_both(streams);
+                const auto t0 = std::chrono::steady_clock::now();
+                fn();
+                sync_both(streams);
+                const auto t1 = std::chrono::steady_clock::now();
+                watchdog.end();
+                s.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            }
+            std::sort(s.begin(), s.end());
+            return s[s.size() / 2];
+        };
+        const double stk_us = bench_us("MAP_stk", [&]() { run_eager_chain(p_ref, be, cb, streams, -1, nullptr, d_skew_sink); });
+        const double map_e_us = bench_us("MAP_eag", [&]() { run_eager_chain(p_map, be, cb, streams, -1, nullptr, d_skew_sink); });
+        const double map_g_us = bench_us("MAP_grp", [&]() { launch_graph_pair(execs, streams); });
+        std::printf("ARBENCH MAPPED 20KiB n %d stock_us %.2f mapped_eager_us %.2f mapped_graph_us %.2f graph_vs_stock %.2fx bitdiff %llu hangs 0\n",
+                    n_ar, stk_us, map_e_us, map_g_us, map_g_us > 0.0 ? stk_us / map_g_us : 0.0, (unsigned long long) dm);
+        std::fflush(stdout);
+
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaGraphExecDestroy(execs[d]));
+            CUDA_CK(cudaGraphDestroy(graphs[d]));
+        }
+    }
+
+    // 3) Wire types (F32->BF16, F16, BF16) + odd tail (4099) + inactive shard zeroing.
+    {
+        struct MapWireCase { const char * name; ggml_type type; const char * bf16_thresh; int count; };
+        const MapWireCase wcs[] = {
+            { "F32_bf16wire_odd", GGML_TYPE_F32,  "1", 4099 },
+            { "F16_native_odd",   GGML_TYPE_F16,  "0", 4099 },
+            { "BF16_native_odd",  GGML_TYPE_BF16, "0", 4099 },
+        };
+        uint64_t wd = 0;
+        for (const auto & wc : wcs) {
+            set_env_var("GGML_CUDA_AR_P2P", "0");
+            set_env_var("GGML_CUDA_AR_Q8", "0");
+            set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+            set_env_var("GGML_CUDA_TS_AR_POOL", "0");
+            set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", wc.bf16_thresh);
+            set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+            set_env_var("GGML_CUDA_AR_MAPPED", "0");
+            ggml_cuda_ar_pipeline * pa = ggml_cuda_ar_pipeline_init(devs, 2);
+            set_env_var("GGML_CUDA_AR_MAPPED", "1");
+            ggml_cuda_ar_pipeline * pm = ggml_cuda_ar_pipeline_init(devs, 2);
+            if (!pa || !pm || !ggml_cuda_ar_pipeline_is_mapped(pm)) {
+                ggml_cuda_ar_pipeline_free(pm);
+                ggml_cuda_ar_pipeline_free(pa);
+                wd += 1;
+                continue;
+            }
+            ChainBuffers cb(be, 3, wc.count, wc.type);
+            fill_typed_batch(cb, streams, 0x4D400000u ^ (uint32_t) (wc.type * 53 + wc.count));
+            cb.t[1][0]->flags &= ~GGML_TENSOR_FLAG_COMPUTE; // also exercise inactive shard zeroing
+            std::vector<uint8_t> rbytes[2], mbytes[2];
+            cb.reset_work(streams); sync_both(streams);
+            run_eager_chain(pa, be, cb, streams, -1, nullptr, d_skew_sink);
+            sync_both(streams);
+            cb.download_work_bytes(rbytes, streams);
+
+            cb.reset_work(streams); sync_both(streams);
+            run_eager_chain(pm, be, cb, streams, -1, nullptr, d_skew_sink);
+            sync_both(streams);
+            cb.download_work_bytes(mbytes, streams);
+            wd += count_byte_elem_diffs(mbytes[0], rbytes[0], cb.elem_bytes, wc.name, true);
+            wd += count_byte_elem_diffs(mbytes[1], rbytes[0], cb.elem_bytes, wc.name, true);
+
+            ggml_cuda_ar_pipeline_free(pm);
+            ggml_cuda_ar_pipeline_free(pa);
+        }
+        // 3b) Regression: GGML_CUDA_AR_MAPPED=1 + GGML_CUDA_AR_Q8=1 inside CUDA Graph capture
+        // must remain graph-safe (no host-sync abort or slot corruption) and match exact FP32 sum.
+        {
+            set_env_var("GGML_CUDA_AR_P2P", "0");
+            set_env_var("GGML_CUDA_AR_Q8", "1");
+            set_env_var("GGML_CUDA_AR_Q8_THRESHOLD", "16");
+            set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+            set_env_var("GGML_CUDA_TS_AR_POOL", "0");
+            set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "0");
+            set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+            set_env_var("GGML_CUDA_AR_MAPPED", "1");
+            ggml_cuda_ar_pipeline * pm_q8 = ggml_cuda_ar_pipeline_init(devs, 2);
+            if (!pm_q8 || !ggml_cuda_ar_pipeline_is_mapped(pm_q8)) {
+                ggml_cuda_ar_pipeline_free(pm_q8);
+                wd += 1;
+            } else {
+                ChainBuffers cb_mq(be, 2, 327680, GGML_TYPE_F32); // 2 x 1.25 MiB (multi-chunk!)
+                cudaGraph_t mg[2] = {};
+                cudaGraphExec_t me[2] = {};
+                capture_raw_graph(pm_q8, cb_mq, -1, nullptr, mg, me);
+                fill_full_range(cb_mq, streams, 0x4D500001u);
+                std::vector<float> ref_mq[2], out_mq[2];
+                cb_mq.reset_work(streams); sync_both(streams);
+                run_eager_chain(p_ref, be, cb_mq, streams, -1, nullptr, d_skew_sink);
+                sync_both(streams);
+                cb_mq.download_work(ref_mq, streams);
+
+                cb_mq.reset_work(streams); sync_both(streams);
+                launch_graph_pair(me, streams);
+                sync_both(streams);
+                cb_mq.download_work(out_mq, streams);
+                wd += count_bitdiffs(out_mq[0], ref_mq[0], "map_q8_capture_dev0", true);
+                wd += count_bitdiffs(out_mq[1], ref_mq[0], "map_q8_capture_dev1", true);
+                for (int d = 0; d < 2; ++d) {
+                    CUDA_CK(cudaSetDevice(d));
+                    CUDA_CK(cudaGraphExecDestroy(me[d]));
+                    CUDA_CK(cudaGraphDestroy(mg[d]));
+                }
+                ggml_cuda_ar_pipeline_free(pm_q8);
+            }
+            set_env_var("GGML_CUDA_AR_Q8_THRESHOLD", nullptr);
+        }
+        total_diffs += wd;
+        std::printf("UNIT mapped_wire_types_odd_inactive_q8cap bitdiff %llu\n", (unsigned long long) wd);
+        std::fflush(stdout);
+    }
+
+    ggml_cuda_ar_pipeline_free(p_map);
+    ggml_cuda_ar_pipeline_free(p_ref);
+    set_env_var("GGML_CUDA_AR_MAPPED", nullptr);
+    set_env_var("GGML_CUDA_AR_P2P", nullptr);
+    set_env_var("GGML_CUDA_AR_Q8", nullptr);
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", nullptr);
+    set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", nullptr);
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", nullptr);
+    return total_diffs;
 }
 
 int main(int argc, char ** argv) {
@@ -3586,6 +3984,7 @@ int main(int argc, char ** argv) {
     bool tagged_only    = false;
     bool wire_q8_only   = false;
     bool p2p_only       = false;
+    bool mapped_only    = false;
     bool fuse_tag3_only = false;
     bool fuse_sandwich_only = false;
     if (const char * e = std::getenv("GGML_TEST_AR_NEG_CONTROL"); e != nullptr && std::atoi(e) != 0) {
@@ -3611,12 +4010,14 @@ int main(int argc, char ** argv) {
             wire_q8_only = true;
         } else if (std::strcmp(argv[i], "--p2p") == 0) {
             p2p_only = true;
+        } else if (std::strcmp(argv[i], "--mapped") == 0) {
+            mapped_only = true;
         } else if (std::strcmp(argv[i], "--fuse-tag3") == 0) {
             fuse_tag3_only = true;
         } else if (std::strcmp(argv[i], "--fuse-sandwich") == 0) {
             fuse_sandwich_only = true;
         } else {
-            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control] [--timeout-control] [--tagged] [--wire-q8] [--p2p] [--fuse-tag3] [--fuse-sandwich]\n", argv[0]);
+            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control] [--timeout-control] [--tagged] [--wire-q8] [--p2p] [--mapped] [--fuse-tag3] [--fuse-sandwich]\n", argv[0]);
             return 1;
         }
     }
@@ -3719,6 +4120,20 @@ int main(int argc, char ** argv) {
         ggml_backend_free(be[0]);
         ggml_backend_free(be[1]);
         return q8d != 0 ? 1 : 0;
+    }
+
+    if (mapped_only) {
+        const uint64_t md = test_mapped_ingraph(be, streams, watchdog, timing_iters, cycles_per_us, d_skew_sink);
+        std::printf("MAPPED_TEST %s (bitdiff %llu)\n", md == 0 ? "PASS" : "FAIL", (unsigned long long) md);
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaFree(d_skew_sink[d]));
+        }
+        ggml_cuda_ar_pipeline_free(p_ls);
+        ggml_cuda_ar_pipeline_free(p_stock);
+        ggml_backend_free(be[0]);
+        ggml_backend_free(be[1]);
+        return md != 0 ? 1 : 0;
     }
 
     if (fuse_sandwich_only) {
@@ -3893,6 +4308,9 @@ int main(int argc, char ** argv) {
     total_bitdiff += test_fuse_norm_and_tag3(be, streams, watchdog, cycles_per_us, d_skew_sink, hw_p2p);
     total_bitdiff += test_meta_fuse_tag3(be, watchdog, hw_p2p);
     total_bitdiff += test_fuse_sandwich(be, streams, watchdog, hw_p2p);
+
+    // Whole-step in-graph zero-copy mapped-host AllReduce (GGML_CUDA_AR_MAPPED=1).
+    total_bitdiff += test_mapped_ingraph(be, streams, watchdog, timing_iters, cycles_per_us, d_skew_sink);
 
     const double speedup_20k = s_20k.c_us > 0.0 ? (s_20k.a_us / s_20k.c_us) : 0.0;
     const double speedup_80k = s_80k.c_us > 0.0 ? (s_80k.a_us / s_80k.c_us) : 0.0;
