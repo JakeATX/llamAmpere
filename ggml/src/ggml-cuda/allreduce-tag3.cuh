@@ -17,7 +17,8 @@
 // per-device CUDA subgraphs, so the host epoch guard clears each slot before its
 // 16-bit tag reaches 65535 (tags stay strictly unique in 1..65534 regardless of
 // tensor size changes). Any future caller that captures variable-size tag3 ARs
-// into CUDA graphs must invoke a host epoch reset before 65,534 replays per slot.
+// into CUDA graphs must invoke a host epoch reset before 65,534 launches per slot,
+// summed over replays.
 static constexpr int      GGML_CUDA_AR_TAG3_POOL_SIZE       = GGML_CUDA_AR_LOCKSTEP_POOL_SIZE; // 3
 static constexpr int      GGML_CUDA_AR_TAG3_BLOCKS          = 8;
 static constexpr int      GGML_CUDA_AR_TAG3_THREADS         = 256;
