@@ -2964,6 +2964,245 @@ struct MetaSplitMap {
     std::map<std::string, ggml_backend_meta_split_state> entries;
 };
 
+// GGML_CUDA_AR_FUSE_SANDWICH: fused AR + sandwich norms (Gemma) vs the real ggml-cuda unfused chain
+//   AR(P) -> RMS_NORM(eps_post) -> MUL(gamma_post) -> ADD(X) [-> MUL(out_scale)] -> RMS_NORM(eps) -> MUL(gamma_pre)
+// Bit-identity of R and M on both GPUs and vs the reference, 256- and 1024-thread kernels, ring + tag3, aliasing, declines.
+static uint64_t test_fuse_sandwich(ggml_backend_t be[2], cudaStream_t streams[2], HangWatchdog & watchdog, bool hw_p2p_capable) {
+    const int devs[2] = { 0, 1 };
+    uint64_t total = 0;
+    const float eps_post = 1e-6f, eps_pre = 1e-5f; // different, so a swap shows
+
+    set_env_var("GGML_CUDA_AR_P2P", "0");
+    set_env_var("GGML_CUDA_AR_Q8", "0");
+    set_env_var("GGML_CUDA_AR_TAGGED", "0");
+    set_env_var("GGML_CUDA_AR_TAG3", "0");
+    set_env_var("GGML_CUDA_AR_FUSE_NORM", "0");
+    set_env_var("GGML_CUDA_AR_FUSE_SANDWICH", "0");
+    set_env_var("GGML_CUDA_AR_LOCKSTEP", "0");
+    set_env_var("GGML_CUDA_TS_AR_POOL", "0");
+    set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "1");
+    set_env_var("GGML_CUDA_AR_COPY_THRESHOLD", "1048576");
+    set_env_var("GGML_CUDA_RMS_NORM_VEC", "0");
+    ggml_cuda_ar_pipeline * p_ref = ggml_cuda_ar_pipeline_init(devs, 2);
+    if (!p_ref) {
+        std::fprintf(stderr, "FAIL: fuse_sandwich ref pipeline init\n");
+        return 1;
+    }
+
+    struct Bufs {
+        ggml_context * ctx[2];
+        ggml_backend_buffer_t buf[2];
+        ggml_tensor * p[2], * x[2], * g1[2], * g2[2], * s[2], * n1[2], * n2[2], * r[2], * m[2];
+    };
+    enum Alias { A_NONE = 0, A_R_EQ_P, A_R_EQ_X, A_M_EQ_P, A_M_EQ_X };
+    static const char * alias_names[] = { "disjoint", "res_eq_partial", "res_eq_resid", "norm_eq_partial", "norm_eq_resid" };
+
+    auto fill = [&](Bufs & b, int T, int H, const std::vector<float> h_p[2], const std::vector<float> & h_x,
+                    const std::vector<float> & h_g1, const std::vector<float> & h_g2, float h_s) {
+        const size_t ne = (size_t) T * (size_t) H;
+        for (int d = 0; d < 2; ++d) {
+            ggml_backend_tensor_set(b.p[d], h_p[d].data(), 0, ne * sizeof(float));
+            ggml_backend_tensor_set(b.x[d], h_x.data(), 0, ne * sizeof(float));
+            ggml_backend_tensor_set(b.g1[d], h_g1.data(), 0, (size_t) H * sizeof(float));
+            ggml_backend_tensor_set(b.g2[d], h_g2.data(), 0, (size_t) H * sizeof(float));
+            if (b.s[d]) {
+                ggml_backend_tensor_set(b.s[d], &h_s, 0, sizeof(float));
+            }
+        }
+        sync_both(streams);
+    };
+    auto free_bufs = [](Bufs & b) {
+        for (int d = 0; d < 2; ++d) {
+            ggml_backend_buffer_free(b.buf[d]);
+            ggml_free(b.ctx[d]);
+        }
+    };
+
+    // reference: stock BF16-wire AR in place on P, then the unfused graph on each GPU (the CUDA backend applies its
+    // own RMS_NORM+MUL+ADD and RMS_NORM+MUL fusions exactly as in a model graph)
+    auto run_ref = [&](int T, int H, bool scale, const std::vector<float> h_p[2], const std::vector<float> & h_x,
+                       const std::vector<float> & h_g1, const std::vector<float> & h_g2, float h_s,
+                       std::vector<float> & ref_r, std::vector<float> & ref_m) {
+        const size_t ne = (size_t) T * (size_t) H;
+        Bufs b = {};
+        ggml_init_params ip = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        for (int d = 0; d < 2; ++d) {
+            b.ctx[d] = ggml_init(ip);
+            b.p[d]  = ggml_new_tensor_2d(b.ctx[d], GGML_TYPE_F32, H, T);
+            b.p[d]->flags |= GGML_TENSOR_FLAG_COMPUTE;
+            b.x[d]  = ggml_new_tensor_2d(b.ctx[d], GGML_TYPE_F32, H, T);
+            b.g1[d] = ggml_new_tensor_1d(b.ctx[d], GGML_TYPE_F32, H);
+            b.g2[d] = ggml_new_tensor_1d(b.ctx[d], GGML_TYPE_F32, H);
+            b.s[d]  = scale ? ggml_new_tensor_1d(b.ctx[d], GGML_TYPE_F32, 1) : nullptr;
+            ggml_tensor * add = ggml_add(b.ctx[d], ggml_mul(b.ctx[d], ggml_rms_norm(b.ctx[d], b.p[d], eps_post), b.g1[d]), b.x[d]);
+            b.r[d] = scale ? ggml_mul(b.ctx[d], add, b.s[d]) : add;
+            b.m[d] = ggml_mul(b.ctx[d], ggml_rms_norm(b.ctx[d], b.r[d], eps_pre), b.g2[d]);
+            b.buf[d] = ggml_backend_alloc_ctx_tensors(b.ctx[d], be[d]);
+        }
+        fill(b, T, H, h_p, h_x, h_g1, h_g2, h_s);
+        GGML_ASSERT(ggml_cuda_ar_allreduce(p_ref, be, b.p));
+        for (int d = 0; d < 2; ++d) {
+            ggml_cgraph * gf = ggml_new_graph(b.ctx[d]);
+            ggml_build_forward_expand(gf, b.m[d]);
+            GGML_ASSERT(ggml_backend_graph_compute(be[d], gf) == GGML_STATUS_SUCCESS);
+        }
+        sync_both(streams);
+        ref_r.resize(ne);
+        ref_m.resize(ne);
+        ggml_backend_tensor_get(b.r[0], ref_r.data(), 0, ne * sizeof(float));
+        ggml_backend_tensor_get(b.m[0], ref_m.data(), 0, ne * sizeof(float));
+        free_bufs(b);
+    };
+
+    // fused-call tensors (rms nodes only carry eps); s_ne != 1 / gamma_post length != H build decline cases
+    auto make_fused = [&](Bufs & b, int T, int H, bool scale, Alias alias, int s_ne, int g1_ne, float eps_post_v) {
+        ggml_init_params ip = { 32 * ggml_tensor_overhead(), nullptr, true };
+        for (int d = 0; d < 2; ++d) {
+            b.ctx[d] = ggml_init(ip);
+            b.p[d]  = ggml_new_tensor_2d(b.ctx[d], GGML_TYPE_F32, H, T);
+            b.p[d]->flags |= GGML_TENSOR_FLAG_COMPUTE;
+            b.x[d]  = ggml_new_tensor_2d(b.ctx[d], GGML_TYPE_F32, H, T);
+            b.g1[d] = ggml_new_tensor_1d(b.ctx[d], GGML_TYPE_F32, g1_ne);
+            b.g2[d] = ggml_new_tensor_1d(b.ctx[d], GGML_TYPE_F32, H);
+            b.s[d]  = scale ? ggml_new_tensor_1d(b.ctx[d], GGML_TYPE_F32, s_ne) : nullptr;
+            b.n1[d] = ggml_new_tensor_2d(b.ctx[d], GGML_TYPE_F32, H, T);
+            memcpy(b.n1[d]->op_params, &eps_post_v, sizeof(float));
+            b.n2[d] = ggml_new_tensor_2d(b.ctx[d], GGML_TYPE_F32, H, T);
+            memcpy(b.n2[d]->op_params, &eps_pre, sizeof(float));
+            b.r[d] = alias == A_R_EQ_P ? b.p[d] : alias == A_R_EQ_X ? b.x[d] : ggml_new_tensor_2d(b.ctx[d], GGML_TYPE_F32, H, T);
+            b.m[d] = alias == A_M_EQ_P ? b.p[d] : alias == A_M_EQ_X ? b.x[d] : ggml_new_tensor_2d(b.ctx[d], GGML_TYPE_F32, H, T);
+            b.buf[d] = ggml_backend_alloc_ctx_tensors(b.ctx[d], be[d]);
+        }
+    };
+    auto call = [&](ggml_cuda_ar_pipeline * p, Bufs & b) {
+        return ggml_cuda_ar_allreduce_sandwich_norm(p, be, b.p, b.g1, b.x, b.s, b.r, b.n1, b.n2, b.g2, b.m);
+    };
+
+    struct Arm { const char * name; const char * tag3; const char * p2p; bool want_p2p; };
+    std::vector<Arm> arms = { { "untagged_host", "0", "0", false }, { "tag3_host", "1", "0", false } };
+    const char * p2p_ok = getenv("GGML_CUDA_P2P_CONFIRMED"); // P2P arms are opt-in (COORD 12-10)
+    if (hw_p2p_capable && p2p_ok != nullptr && atoi(p2p_ok) == 1) {
+        arms.push_back({ "tag3_p2p", "1", "1", true });
+    }
+    for (const auto & arm : arms) {
+        set_env_var("GGML_CUDA_AR_P2P", arm.p2p);
+        set_env_var("GGML_CUDA_AR_TAG3", arm.tag3);
+        set_env_var("GGML_CUDA_AR_FUSE_NORM", "0");      // the sandwich knob alone must allocate the fused-norm ring
+        set_env_var("GGML_CUDA_AR_FUSE_SANDWICH", "1");
+        set_env_var("GGML_CUDA_AR_TIMEOUT_MS", "30000");
+        ggml_cuda_ar_pipeline * p_fn = ggml_cuda_ar_pipeline_init(devs, 2);
+        if (!p_fn || !ggml_cuda_ar_pipeline_is_fuse_norm(p_fn)) {
+            std::fprintf(stderr, "FAIL: fuse_sandwich (%s) pipeline init / ring not armed by GGML_CUDA_AR_FUSE_SANDWICH\n", arm.name);
+            if (p_fn) { ggml_cuda_ar_pipeline_free(p_fn); }
+            total += 1;
+            continue;
+        }
+        if (arm.want_p2p && !ggml_cuda_ar_pipeline_is_p2p(p_fn)) {
+            std::printf("SKIP fuse_sandwich_%s (P2P not enabled)\n", arm.name);
+            ggml_cuda_ar_pipeline_free(p_fn);
+            continue;
+        }
+        if (std::strcmp(arm.tag3, "1") == 0 && !ggml_cuda_ar_pipeline_is_tag3(p_fn)) {
+            std::fprintf(stderr, "FAIL: fuse_sandwich (%s) tag3 not active\n", arm.name);
+            ggml_cuda_ar_pipeline_free(p_fn);
+            total += 1;
+            continue;
+        }
+        ggml_cuda_ar_fuse_norm_reset_launch_count();
+
+        struct Case { int T; int H; bool scale; Alias alias; };
+        std::vector<Case> cases;
+        for (int T : { 1, 4, 8 }) {
+            for (int H : { 512, 5376 }) {
+                for (bool sc : { false, true }) {
+                    cases.push_back({ T, H, sc, A_NONE });
+                }
+            }
+        }
+        for (Alias a : { A_R_EQ_P, A_R_EQ_X, A_M_EQ_P, A_M_EQ_X }) {
+            cases.push_back({ 4, 5376, true, a });
+            cases.push_back({ 2, 512, false, a });
+        }
+        uint64_t n_launch = 0;
+        for (size_t ci = 0; ci < cases.size(); ++ci) {
+            const Case & tc = cases[ci];
+            const size_t ne = (size_t) tc.T * (size_t) tc.H;
+            std::mt19937 rng(0x5a4d0000u + (uint32_t) (ci * 131 + tc.T * 17 + tc.H));
+            std::uniform_real_distribution<float> dist(-3.0f, 3.0f), gdist(0.5f, 1.5f);
+            std::vector<float> h_p[2] = { std::vector<float>(ne), std::vector<float>(ne) };
+            std::vector<float> h_x(ne), h_g1(tc.H), h_g2(tc.H);
+            for (size_t k = 0; k < ne; ++k) { h_p[0][k] = dist(rng); h_p[1][k] = dist(rng); h_x[k] = dist(rng); }
+            for (int c = 0; c < tc.H; ++c) { h_g1[c] = gdist(rng); h_g2[c] = gdist(rng); }
+            const float h_s = gdist(rng);
+
+            std::vector<float> ref_r, ref_m;
+            run_ref(tc.T, tc.H, tc.scale, h_p, h_x, h_g1, h_g2, h_s, ref_r, ref_m);
+
+            Bufs b = {};
+            make_fused(b, tc.T, tc.H, tc.scale, tc.alias, 1, tc.H, eps_post);
+            fill(b, tc.T, tc.H, h_p, h_x, h_g1, h_g2, h_s);
+            watchdog.begin(arm.name, "fuse_sandwich", tc.T);
+            const bool ok = call(p_fn, b);
+            sync_both(streams);
+            watchdog.end();
+            n_launch += ok;
+            std::vector<float> out_r[2], out_m[2];
+            for (int d = 0; d < 2; ++d) {
+                out_r[d].resize(ne);
+                out_m[d].resize(ne);
+                ggml_backend_tensor_get(b.r[d], out_r[d].data(), 0, ne * sizeof(float));
+                ggml_backend_tensor_get(b.m[d], out_m[d].data(), 0, ne * sizeof(float));
+            }
+            free_bufs(b);
+            const uint64_t sym_r = ok ? count_bitdiffs(out_r[0], out_r[1], "sw_sym_r", true) : 1;
+            const uint64_t sym_m = ok ? count_bitdiffs(out_m[0], out_m[1], "sw_sym_m", true) : 1;
+            const uint64_t ref_rd = ok ? count_bitdiffs(out_r[0], ref_r, "sw_ref_r", true) : 1;
+            const uint64_t ref_md = ok ? count_bitdiffs(out_m[0], ref_m, "sw_ref_m", true) : 1;
+            const uint64_t cd = (ok ? 0 : 1) + sym_r + sym_m + ref_rd + ref_md;
+            total += cd;
+            std::printf("UNIT fuse_sandwich arm %s T %d H %d scale %d alias %s sym_r %llu sym_m %llu ref_r %llu ref_m %llu %s\n",
+                        arm.name, tc.T, tc.H, tc.scale ? 1 : 0, alias_names[tc.alias], (unsigned long long) sym_r,
+                        (unsigned long long) sym_m, (unsigned long long) ref_rd, (unsigned long long) ref_md, cd == 0 ? "PASS" : "FAIL");
+            std::fflush(stdout);
+        }
+        if (ggml_cuda_ar_fuse_norm_launch_count() != n_launch || n_launch != cases.size()) {
+            std::fprintf(stderr, "FAIL: fuse_sandwich (%s) launch count %llu vs %llu calls\n", arm.name,
+                         (unsigned long long) ggml_cuda_ar_fuse_norm_launch_count(), (unsigned long long) n_launch);
+            total += 1;
+        }
+
+        // declines: nothing enqueued, false returned
+        {
+            const float neg = -1.0f;
+            struct Dec { const char * name; int s_ne; int g1_ne; float eps; ggml_cuda_ar_pipeline * p; };
+            const Dec decs[] = {
+                { "scale_2elem", 2, 5376, eps_post, p_fn },
+                { "gamma_post_len", 1, 5375, eps_post, p_fn },
+                { "eps_post_neg", 1, 5376, neg, p_fn },
+                { "knob_off_pipeline", 1, 5376, eps_post, p_ref },
+            };
+            int bad = 0;
+            for (const auto & dc : decs) {
+                Bufs b = {};
+                make_fused(b, 4, 5376, true, A_NONE, dc.s_ne, dc.g1_ne, dc.eps);
+                const bool took = call(dc.p, b);
+                sync_both(streams);
+                free_bufs(b);
+                if (took) {
+                    std::fprintf(stderr, "FAIL: fuse_sandwich (%s) decline %s was accepted\n", arm.name, dc.name);
+                    bad++;
+                }
+            }
+            total += bad;
+            std::printf("UNIT fuse_sandwich_declines arm %s %s\n", arm.name, bad == 0 ? "PASS" : "FAIL");
+        }
+        ggml_cuda_ar_pipeline_free(p_fn);
+    }
+    set_env_var("GGML_CUDA_AR_FUSE_SANDWICH", "0");
+    ggml_cuda_ar_pipeline_free(p_ref);
+    return total;
+}
+
 static ggml_backend_meta_split_state test_meta_split_cb(const ggml_tensor * t, void * ud) {
     const auto * sm = static_cast<const MetaSplitMap *>(ud);
     if (t != nullptr && t->name[0] != '\0') {
@@ -3348,6 +3587,7 @@ int main(int argc, char ** argv) {
     bool wire_q8_only   = false;
     bool p2p_only       = false;
     bool fuse_tag3_only = false;
+    bool fuse_sandwich_only = false;
     if (const char * e = std::getenv("GGML_TEST_AR_NEG_CONTROL"); e != nullptr && std::atoi(e) != 0) {
         neg_control = true;
     }
@@ -3373,8 +3613,10 @@ int main(int argc, char ** argv) {
             p2p_only = true;
         } else if (std::strcmp(argv[i], "--fuse-tag3") == 0) {
             fuse_tag3_only = true;
+        } else if (std::strcmp(argv[i], "--fuse-sandwich") == 0) {
+            fuse_sandwich_only = true;
         } else {
-            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control] [--timeout-control] [--tagged] [--wire-q8] [--p2p] [--fuse-tag3]\n", argv[0]);
+            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control] [--timeout-control] [--tagged] [--wire-q8] [--p2p] [--fuse-tag3] [--fuse-sandwich]\n", argv[0]);
             return 1;
         }
     }
@@ -3477,6 +3719,21 @@ int main(int argc, char ** argv) {
         ggml_backend_free(be[0]);
         ggml_backend_free(be[1]);
         return q8d != 0 ? 1 : 0;
+    }
+
+    if (fuse_sandwich_only) {
+        const bool hw_p2p = (can_p2p_01 != 0 && can_p2p_10 != 0);
+        const uint64_t fsd = test_fuse_sandwich(be, streams, watchdog, hw_p2p);
+        std::printf("FUSE_SANDWICH_TEST %s (bitdiff %llu)\n", fsd == 0 ? "PASS" : "FAIL", (unsigned long long) fsd);
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaFree(d_skew_sink[d]));
+        }
+        ggml_cuda_ar_pipeline_free(p_ls);
+        ggml_cuda_ar_pipeline_free(p_stock);
+        ggml_backend_free(be[0]);
+        ggml_backend_free(be[1]);
+        return fsd != 0 ? 1 : 0;
     }
 
     if (fuse_tag3_only) {
@@ -3635,6 +3892,7 @@ int main(int argc, char ** argv) {
     total_bitdiff += test_tag3_ar(be, streams, watchdog, timing_iters, cycles_per_us, d_skew_sink, hw_p2p);
     total_bitdiff += test_fuse_norm_and_tag3(be, streams, watchdog, cycles_per_us, d_skew_sink, hw_p2p);
     total_bitdiff += test_meta_fuse_tag3(be, watchdog, hw_p2p);
+    total_bitdiff += test_fuse_sandwich(be, streams, watchdog, hw_p2p);
 
     const double speedup_20k = s_20k.c_us > 0.0 ? (s_20k.a_us / s_20k.c_us) : 0.0;
     const double speedup_80k = s_80k.c_us > 0.0 ? (s_80k.a_us / s_80k.c_us) : 0.0;
