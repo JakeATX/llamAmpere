@@ -7887,6 +7887,36 @@ common_params common_base_params_to_speculative(const common_params & params) {
             result.split_mode = LLAMA_SPLIT_MODE_LAYER;
         }
 
+        // fork (DRAFTPLACE): the Gemma 4 assistant reads the main model's KV cache in place. Under -sm tensor that cache
+        // lives on the tensor-split (Meta) device, and drafter layers placed anywhere else cannot read it: the load
+        // aborted with GGML_ASSERT(ggml_backend_buffer_is_meta) for -ngld below all drafter layers and for -devd with
+        // other devices, and failed for -devd none (12-10, 2x RTX 3090, q8_0 and SJ-KVaRN KV). Only
+        // GGML_TS_DRAFT_ONE_CARD over a plain KV cache has a working copy path (an SJ-KVaRN cache has none), so every
+        // other such placement loads the drafter like the main model instead (its devices, -sm tensor, its -ngl).
+        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && common_arch_of_model(params_spec.mparams.path) == "gemma4-assistant") {
+            const bool sj_main = params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0;
+            const common_gguf_info di = common_get_gguf_info(params_spec.mparams.path);
+            std::string why;
+            auto devs = [](const std::vector<ggml_backend_dev_t> & v) {
+                return std::vector<ggml_backend_dev_t>(v.begin(), std::find(v.begin(), v.end(), nullptr));
+            };
+            if (!params_spec.devices.empty() && devs(params_spec.devices) != devs(params.devices)) {
+                why = params_spec.devices.front() == nullptr ? "-devd none" : "-devd (devices other than the main model's)";
+            } else if (params_spec.n_gpu_layers >= 0 && (di.n_layer == 0 || params_spec.n_gpu_layers < (int32_t) di.n_layer + 1)) {
+                why = "-ngld " + std::to_string(params_spec.n_gpu_layers);
+            } else if (sj_main && result.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                why = "GGML_TS_DRAFT_ONE_CARD over an SJ-KVaRN cache";
+            }
+            if (!why.empty()) {
+                result.devices      = params.devices;
+                result.split_mode   = params.split_mode;
+                result.n_gpu_layers = params.n_gpu_layers;
+                static std::atomic<bool> warned{false};
+                if (!warned.exchange(true)) LOG_WRN("%s: %s ignored: the Gemma 4 drafter reads the main model's KV cache in place, so under -sm tensor "
+                        "it loads on the main model's devices with -sm tensor and the main model's -ngl\n", __func__, why.c_str());
+            }
+        }
+
         if (params_spec.cpuparams.n_threads > 0) {
             result.cpuparams.n_threads       = params_spec.cpuparams.n_threads;
             result.cpuparams_batch.n_threads = params_spec.cpuparams_batch.n_threads;

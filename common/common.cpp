@@ -1371,6 +1371,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     };
     info.n_ctx_train   = get_u32("context_length", 0);
     info.head_k        = get_u32("attention.key_length", 0);
+    info.n_layer       = get_u32("block_count", 0);
     info.head_v        = get_u32("attention.value_length", info.head_k);
     info.indexer_top_k = get_u32("attention.indexer_top_k", 0);
 

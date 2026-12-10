@@ -1404,6 +1404,7 @@ struct common_gguf_info {
     common_decision_type decision_type       = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
     uint32_t             n_ctx_train         = 0;                            // 0 if unknown
     uint32_t             head_k              = 0;                            // <arch>.attention.key_length, 0 if unknown
+    uint32_t             n_layer             = 0;                            // <arch>.block_count, 0 if unknown
     uint32_t             head_v              = 0;                            // <arch>.attention.value_length (defaults to head_k)
     uint32_t             indexer_top_k       = 0;                            // <arch>.attention.indexer_top_k, 0 if unknown/absent
     bool                 has_compress_ratios = false;                        // GGUF declares <arch>.attention.compress_ratios
