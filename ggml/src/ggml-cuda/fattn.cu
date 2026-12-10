@@ -3392,12 +3392,13 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2(ggml_backend_cuda_c
 // needs that identity guarantee back.
 // [GEMKV2] GGML_CUDA_FA_Q8_D512=1 (default off): D=512 q8_0/q8_0 flash attention reads the quantized KV in place
 // (fused MMA tile loader) instead of converting the whole K and V to f16 on every call.
-static bool ggml_cuda_fattn_q8_d512() {
-    static const bool on = [] {
+static int ggml_cuda_fattn_q8_d512() {
+    static const int on = [] {
         const char * e = getenv("GGML_CUDA_FA_Q8_D512");
-        const bool v = e && atoi(e) != 0;
-        if (v) {
-            GGML_LOG_WARN("GGML_CUDA_FA_Q8_D512=1: D=512 q8_0 KV fused MMA route enabled\n");
+        const int v = e ? atoi(e) : 0;
+        if (v != 0) {
+            GGML_LOG_WARN("GGML_CUDA_FA_Q8_D512=%d: D=512 q8_0 KV fused MMA route enabled%s\n", v,
+                v >= 2 ? " (3..4 query rows in one (4,8) tile)" : "");
         }
         return v;
     }();
@@ -4232,6 +4233,9 @@ static bool ggml_cuda_flash_attn_ext_fused(ggml_backend_cuda_context * ctx, ggml
                 ggml_cuda_fattn_q8_d512_log(Q->ne[1], K->ne[1]);
                 if (Q->ne[1] == 1) {
                     ggml_cuda_flash_attn_ext_mma_turbo_case<512, 512, 1, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(*ctx, dst);
+                } else if (Q->ne[1] > 2 && ggml_cuda_fattn_q8_d512() >= 2) {
+                    // experimental: 3..4 rows in one 32-column tile (KV read once), full-row tiles via the D=512 q8 override
+                    ggml_cuda_flash_attn_ext_mma_turbo_case<512, 512, 4, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(*ctx, dst);
                 } else {
                     ggml_cuda_flash_attn_ext_mma_turbo_case<512, 512, 2, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(*ctx, dst);
                 }
