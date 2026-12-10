@@ -3390,14 +3390,15 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2(ggml_backend_cuda_c
 // difference that exists between the base f16-MMA and f16-VEC kernels — not a regression — but
 // it fails strict token-identity. GGML_TURBO_MMA_FUSED=0 is the VEC kill-switch for anyone who
 // needs that identity guarantee back.
-// [GEMKV2] GGML_CUDA_FA_Q8_D512=1 (default off): D=512 q8_0/q8_0 flash attention reads the quantized KV in place
-// (fused MMA tile loader) instead of converting the whole K and V to f16 on every call.
+// [GEMKV2] D=512 q8_0/q8_0 flash attention (Gemma 4 global layers) reads the quantized KV in place (fused MMA tile
+// loader) instead of converting the whole K and V to f16 on every decode/verify call. DEFAULT ON (lossless: same f16
+// values, rounding-only tile order); GGML_CUDA_FA_Q8_D512=0 = kill switch. q4_0 KV is not covered (still converts).
 static int ggml_cuda_fattn_q8_d512() {
     static const int on = [] {
         const char * e = getenv("GGML_CUDA_FA_Q8_D512");
-        const int v = e ? atoi(e) : 0;
-        if (v != 0) {
-            GGML_LOG_WARN("GGML_CUDA_FA_Q8_D512=%d: D=512 q8_0 KV fused MMA route enabled\n", v);
+        const int v = e ? atoi(e) : 1;
+        if (e != nullptr) {
+            GGML_LOG_WARN("GGML_CUDA_FA_Q8_D512=%d: D=512 q8_0 KV fused MMA route %s\n", v, v != 0 ? "enabled" : "disabled (kill switch)");
         }
         return v;
     }();
