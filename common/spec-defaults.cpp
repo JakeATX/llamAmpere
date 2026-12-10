@@ -655,20 +655,22 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
         LOG_INF("speculative: no Qwen4 DFlash 2 companion beside model; using built-in MTP\n");
         return false;
     }
-    // fork A3B083 MTPSHORT (default ON, 24 GB class, limit 131,072): one slot whose slot context (-c) is <= the limit keeps the
+    // fork A3B083 MTPSHORT (default ON, 24 GB class, limit 163,840): one slot whose slot context (-c) is <= the limit keeps the
     // built-in MTP head + ub 4096 instead of loading the DFlash 2 companion. Exact MTP sampling is pinned (as gated), so the
     // output distribution is unchanged. Gates vs v0.8.2.2, Qwen4-35B-A3B 24gb_hq, HOME 3090 Ti 350 W, 24 paths/arm, judged on
     // arm means (type-stratified bootstrap 95% CI): q88 32K decode +6.24% [+1.4, +11.6] / prefill +5.91%; MIX 64K decode
     // +1.88% (not significant) / prefill +5.74%; q88 100K at -c 131072 decode not slower (+5.07% [-0.3, +10.5]) / prefill
-    // +7.94% [+7.4, +8.4]. Above the limit DFlash 2 stays (MTP + ub 4096 lost prefill at 200K). The drafter is picked at
+    // +7.94% [+7.4, +8.4]; MIX 150K at -c 163840 (two runs, G15d / G15h) decode +3.36% [-1.2, +8.1] / +4.46% [+1.5, +7.7],
+    // prefill +5.74% [+4.6, +7.1] / +4.29% [+3.7, +4.9]. Above the limit DFlash 2 stays (MIX 200K at -c 212992: decode +7.59%
+    // [+4.2, +11.1] but prefill -4.58% [-5.1, -4.0], a trade, not gated). The drafter is picked at
     // load, so the limit is on the slot context, not on each prompt; it also lifts the small-card ub 4096 -> 2048 cut
-    // (LLAMA_UB_SMALL_CARD_CAP=0 unless set). LLAMA_QWEN4_MTP_CTX_MAX: unset = 131072, 0 = off (kill switch, DFlash 2 as
+    // (LLAMA_UB_SMALL_CARD_CAP=0 unless set). LLAMA_QWEN4_MTP_CTX_MAX: unset = 163840, 0 = off (kill switch, DFlash 2 as
     // in v0.8.2.2), invalid = off with a warning; n_ctx 0 (model maximum) keeps DFlash 2. Scope: smallest GPU 23,552..30,719
     // MiB (24 GB class, the only one gated); not in llama-server replica mode (each replica has replicas == 1 and its own
     // share of -c and ub, never gated), nor with an explicit --replicas 1.
     {
         const char * e = std::getenv("LLAMA_QWEN4_MTP_CTX_MAX");
-        long long lim = 131072;
+        long long lim = 163840;
         if (e && *e) {
             char * end = nullptr;
             lim = std::strtoll(e, &end, 10);
@@ -702,7 +704,7 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
     // fork A3B083 DF2UBCTX (flag-off): where DFlash 2 loads and the slot context is <= LLAMA_QWEN4_DF2_UB_CTX_MAX tokens, lift
     // the small-card ub 4096 -> 2048 cut (LLAMA_UB_SMALL_CARD_CAP=0 unless set) and keep the drafter ubatch at 2048 (-ubd, unless
     // given). 24 paths/arm vs v0.8.2.2 on a 3090 Ti, 24gb_hq: q88 100K decode +3.07% / prefill +3.18%; MIX 150K -1.20% / -1.15%,
-    // MIX 200K prefill -3.22%. With MTPSHORT on by default (MTP up to 131,072) this band is covered by MTP; DF2UBCTX only
+    // MIX 200K prefill -3.22%. With MTPSHORT on by default (MTP up to 163,840) this band is covered by MTP; DF2UBCTX only
     // matters with LLAMA_QWEN4_MTP_CTX_MAX=0 or above the MTPSHORT limit, where its own data loses. Unset/0/invalid = off.
     {
         const char * e = std::getenv("LLAMA_QWEN4_DF2_UB_CTX_MAX");

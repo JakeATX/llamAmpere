@@ -1096,12 +1096,12 @@ static void test_qwen4_dflash2_default() {
         assert(!p.speculative.auto_qwen4_dflash2);
     }
 
-    // 5b. MTPSHORT (LLAMA_QWEN4_MTP_CTX_MAX): short slot context keeps built-in MTP; default 131072, 0 = off; n_ctx 0 keeps DFlash 2
+    // 5b. MTPSHORT (LLAMA_QWEN4_MTP_CTX_MAX): short slot context keeps built-in MTP; default 163840, 0 = off; n_ctx 0 keeps DFlash 2
     {
         unsetenv("LLAMA_UB_SMALL_CARD_CAP");
         common_params p;
         parse({"-c", "65536"}, p);
-        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1)); // unset = default 131072 -> MTP
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1)); // unset = default 163840 -> MTP
         assert(!p.speculative.auto_qwen4_dflash2);
         assert(!p.sampling.spec_lossy && p.sampling.spec_lossy_explicit); // exact MTP pinned (the gated configuration)
         common_speculative_apply_mtp_sampling_default(p);
@@ -1109,10 +1109,10 @@ static void test_qwen4_dflash2_default() {
         assert(getenv("LLAMA_UB_SMALL_CARD_CAP") && strcmp(getenv("LLAMA_UB_SMALL_CARD_CAP"), "0") == 0);
         unsetenv("LLAMA_UB_SMALL_CARD_CAP");
         {   // boundary of the default and the 24 GB-class scope
-            common_params b1; parse({"-c", "131072"}, b1);
+            common_params b1; parse({"-c", "163840"}, b1);
             assert(!common_speculative_apply_qwen4_dflash2_default(b1, 1, 24576, 1));
             unsetenv("LLAMA_UB_SMALL_CARD_CAP");
-            common_params b2; parse({"-c", "131073"}, b2);
+            common_params b2; parse({"-c", "163841"}, b2);
             assert(common_speculative_apply_qwen4_dflash2_default(b2, 1, 24576, 1));
             common_params b3; parse({"-c", "65536"}, b3);
             assert(common_speculative_apply_qwen4_dflash2_default(b3, 1, 49152, 1)); // 48 GB card: not gated, DFlash 2
@@ -1148,7 +1148,7 @@ static void test_qwen4_dflash2_default() {
     }
 
     // 5c. DF2UBCTX (LLAMA_QWEN4_DF2_UB_CTX_MAX): DFlash 2 stays, ub cap lifted, drafter ubatch 2048 unless given; off by default
-    // (MTPSHORT off here: by default it keeps MTP at -c 131072, so DFlash 2 would not load)
+    // (MTPSHORT off here: by default it keeps MTP at -c 131072 (limit 163840), so DFlash 2 would not load)
     {
         setenv("LLAMA_QWEN4_MTP_CTX_MAX", "0", 1);
         unsetenv("LLAMA_UB_SMALL_CARD_CAP");
