@@ -2979,9 +2979,9 @@ static int ggml_backend_meta_sandwich_skip(ggml_backend_meta_context * ctx, ggml
     if (i_first + 5 > i_stop_next) {
         return 0;
     }
-    auto inner = [&](int i) { // node whose result only the next node consumes
+    auto inner = [&](int i) { // node whose result only the next node consumes; no view/in-place op whose side effect skipping would drop
         ggml_tensor * t = cgraph->nodes[i];
-        return ggml_node_get_use_count(cgraph, i) == 1 && (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0;
+        return ggml_node_get_use_count(cgraph, i) == 1 && (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && t->view_src == nullptr;
     };
     auto mirrored = [](ggml_tensor * t) {
         return t != nullptr && ggml_backend_meta_get_split_state(t, false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;

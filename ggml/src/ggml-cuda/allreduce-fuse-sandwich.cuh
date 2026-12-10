@@ -37,11 +37,12 @@ static __device__ __forceinline__ void ggml_cuda_ar_sandwich_epilogue(
     const float scale_post = rsqrtf(mean_post + sw.eps_post);
     __syncthreads(); // s_sum is reused by the second block_reduce
 
+    const float out_s = sw.out_scale != nullptr ? sw.out_scale[0] : 1.0f; // loaded once: r_row may alias p/x
     tmp = 0.0f;
     for (int col = tid; col < ncols; col += block_size) {
         float xi = scale_post * ar_sum(col) * sw.gamma_post[col] + x_row[col];
         if (sw.out_scale != nullptr) {
-            xi = xi * sw.out_scale[0];
+            xi = xi * out_s;
         }
         r_row[col] = xi;
         tmp += xi * xi;
