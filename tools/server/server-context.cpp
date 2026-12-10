@@ -11214,9 +11214,9 @@ private:
                     // 1 last-user, 2 last-asst, 3 msg, 4 step. A target T is taken at the batch start S when S <= T < the
                     // batch end, and the batch is ended at a ubatch boundary b when b <= T < b + n_ubatch, so the
                     // checkpoint lands on the ubatch boundary at or before T. SJ-KVaRN keeps the per-position rules.
-                    const bool ckpt_plan = ckpt_msg && !sj_align && ckpt_plan_on();
+                    const bool ckpt_plan = ckpt_msg && !sj_align && ckpt_plan_on() && eval_cache_end == 0; // eval-cache builder: old rules
                     std::vector<std::pair<int64_t, int>> ckpt_plan_targets;
-                    if (do_checkpoint && ckpt_plan && eval_cache_end == 0) {
+                    if (do_checkpoint && ckpt_plan) {
                         auto add_target = [&](int64_t p, int kind) {
                             if (p > 0 && p < n_task) {
                                 ckpt_plan_targets.emplace_back(p, kind);
@@ -11244,6 +11244,11 @@ private:
                                     add_target(q, 4);
                                 }
                             }
+                        }
+                        // a cold read cannot take a target inside its first ubatch (that checkpoint would be at 0)
+                        if (plan_base == 0) {
+                            ckpt_plan_targets.erase(std::remove_if(ckpt_plan_targets.begin(), ckpt_plan_targets.end(),
+                                    [&](const auto & t) { return t.first < n_ubatch; }), ckpt_plan_targets.end());
                         }
                         // one target per position, the lowest kind wins
                         std::sort(ckpt_plan_targets.begin(), ckpt_plan_targets.end());
@@ -11441,9 +11446,9 @@ private:
                             // [CKPLAN] end the batch only at a ubatch boundary with a target in the ubatch that starts
                             // there, or at the near-end spots (4 + n_ubatch and 4 tokens before the end)
                             const int64_t pos = slot.prompt.n_tokens();
-                            if (pos > 0 && pos < n_task && !ckpt_msg_has_existing(pos) &&
+                            if (pos > 0 && pos < n_task &&
                                     ((batch.size() % n_ubatch == 0 && ckpt_plan_hit(pos, pos + n_ubatch) >= 0) ||
-                                     ckpt_msg_is_end_spot(pos))) {
+                                     ckpt_msg_is_end_spot(pos)) && !ckpt_msg_has_existing(pos)) {
                                 break;
                             }
                         } else if (do_checkpoint && ckpt_msg) {
