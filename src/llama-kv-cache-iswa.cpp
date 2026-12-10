@@ -243,6 +243,26 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                 LLAMA_LOG_INFO("%s: LLAMA_TSPLIT_SJKV_HEADS: the drafter reads the head-split SJ-KVaRN cache in place "
                         "(%u layers checked; %u full / %u sliding-window KV heads per device)\n", __func__, n_checked, hkv_base, hkv_swa);
             }
+            // the mirror image: over a replicated main SJ cache under -sm tensor the drafter's attention must be replicated
+            // too, else each card pairs its Q heads with the wrong KV heads (draft acceptance 0, decode ~2.7x slower;
+            // output stays correct because drafts are verified). common loads the Gemma 4 assistant that way; warn for
+            // any other loader rather than refuse a setup that runs.
+            if (hkv_base == 0 && hkv_swa == 0 && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+                    model.get_split_state_ud.n_devices > 1) {
+                for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
+                    if (!share || share((int32_t) il) < 0 || (uint32_t) il >= model.layers.size() || model.layers[il].wq == nullptr) {
+                        continue;
+                    }
+                    const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(model.layers[il].wq,
+                            const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud));
+                    if (ss.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                        LLAMA_LOG_WARN("%s: SJMTP: the drafter's attention (layer %u) is split across devices but the main "
+                                "SJ-KVaRN cache is replicated: drafts will mostly be rejected (load the drafter with "
+                                "llama_model_params.sj_kvarn = true and sjkv_heads_veto = true)\n", __func__, il);
+                        break;
+                    }
+                }
+            }
             LLAMA_LOG_INFO("%s: SJMTP: the drafter reads the main model's SJ-KVaRN cache (LLAMA_SJMTP=0 refuses)\n", __func__);
             sj_kvarn = llama_sj_kvarn_config{};
         } else if (other_sj || sj_kvarn.enabled()) {
