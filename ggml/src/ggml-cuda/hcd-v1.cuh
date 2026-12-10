@@ -3,8 +3,9 @@
 // Included by hc-q8-dp4a.cu after namespace hctc (uses its file-static helpers and counters).
 //
 // k_hc_down_imma2_s1 runs one 8-warp CTA per (slab, split): 17 x 8 = 136 CTAs at <= 3 per SM, one load-then-compute round
-// each, so a third of the SMs get a second CTA. This variant splits every CTA in two along the warp pairs (grid z = 2):
-// 272 CTAs of 4 warps, up to 6 per SM, so the grid is one even wave. Same tiles, same per-warp math.
+// each. This variant splits every CTA in two along the warp pairs (grid z = 2): 272 CTAs of 4 warps, same tiles, same
+// per-warp math. On 82-84 SMs the busiest SM still holds 16 warps (4 x 4 instead of 2 x 8), and the finisher reads 5x the
+// partials with twice the arrivals. MEASURED-NEGATIVE (PROF35 B11, RTX 3090 300 W): +2% per call at T=2 to +96% at T=8.
 //
 // Bit-identical to k_hc_down_imma2_s1 by construction. The base sums the eight warp accumulators of one split as
 // ((((((w0 + w1) + w2) + w3) + w4) + w5) + w6) + w7 and the finisher adds the splits 0..split_k-1 onto 0.0f. Here the

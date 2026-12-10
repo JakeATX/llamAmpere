@@ -1518,18 +1518,17 @@ void ggml_cuda_q4_hc_q8_dp4a_down(ggml_backend_cuda_context & ctx, ggml_tensor *
     }();
     const bool use_v1 = use_imma2 && p35_hcd_v1;
 
-    static std::atomic<bool> logged{false};
-    if (!logged.exchange(true)) {
-        GGML_LOG_INFO("[Q4-HC-Q8-TC] engaged hc_down %s (T=%d, n_embd=%d, R=%d, inj=%d, fold=%d, split_k=%d)\n",
-                use_v1 ? "IMMA2-15b 4-warp (P35-HCDV1)" : (use_imma2 ? "IMMA2-15b" : "TF32 TC"), T, n_embd, R, hc_inj, hpost != nullptr ? 1 : 0, split_k);
-    }
-
     cudaStream_t stream = ctx.stream();
     ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) (use_v1 ? hctc::HCDV1_PARTS : 1) * (size_t) split_k * (size_t) n_rows * (size_t) T);
     const dim3 grid0(4u, (unsigned) T);
     const int n_slabs = (n_rows + 15) >> 4;
     const int d_slot  = (n_slabs <= hctc::HCD_CNT_SLABS) ? hctc::down_cnt_slot(ctx) : -1;
     const int cnt_off = (d_slot >= 0) ? (d_slot * hctc::HCD_CNT_SLABS) : -1;
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        GGML_LOG_INFO("[Q4-HC-Q8-TC] engaged hc_down %s (T=%d, n_embd=%d, R=%d, inj=%d, fold=%d, split_k=%d)\n",
+                (use_v1 && cnt_off >= 0) ? "IMMA2-15b 4-warp (P35-HCDV1)" : (use_imma2 ? "IMMA2-15b" : "TF32 TC"), T, n_embd, R, hc_inj, hpost != nullptr ? 1 : 0, split_k);
+    }
     const dim3 grid1((unsigned) n_slabs, (unsigned) split_k);
 
     if (use_imma2) {
