@@ -7767,6 +7767,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
     }
 
     if (has_draft) {
+        bool one_card_env = false; // GGML_TS_DRAFT_ONE_CARD pinned the drafter to one card (DRAFTPLACE below)
         // default to global devices value
         if (!params_spec.devices.empty()) {
             result.devices           = params_spec.devices;
@@ -7831,6 +7832,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
                     if (end != env_dev && *end == '\0' && idx >= 0 && (size_t) idx < cand.size()) {
                         result.devices    = { cand[(size_t) idx], nullptr };
                         result.split_mode = LLAMA_SPLIT_MODE_LAYER;
+                        one_card_env      = true;
                     } else {
                         static bool warned = false;
                         if (!warned) {
@@ -7885,6 +7887,55 @@ common_params common_base_params_to_speculative(const common_params & params) {
                 [](ggml_backend_dev_t d) { return d != nullptr; });
         if (n_devs == 1) {
             result.split_mode = LLAMA_SPLIT_MODE_LAYER;
+        }
+
+        // fork (DRAFTPLACE): the Gemma 4 assistant reads the main model's KV cache in place. Under -sm tensor that cache
+        // lives on the tensor-split (Meta) device, and drafter layers placed anywhere else cannot read it: the load
+        // aborted with GGML_ASSERT(ggml_backend_buffer_is_meta) for -ngld below all drafter layers and for -devd with
+        // other devices, and failed for -devd none (12-10, 2x RTX 3090, q8_0 and SJ-KVaRN KV). Only
+        // GGML_TS_DRAFT_ONE_CARD over a plain KV cache has a working copy path (an SJ-KVaRN cache has none), so every
+        // other such placement loads the drafter like the main model instead (its devices, -sm tensor, its -ngl).
+        const common_gguf_info di = params.split_mode == LLAMA_SPLIT_MODE_TENSOR
+                ? common_get_gguf_info(params_spec.mparams.path) : common_gguf_info{};
+        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && di.arch == "gemma4-assistant") {
+            const bool sj_main = params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0;
+            // the main model's Meta devices as llama_prepare_model_devices resolves them: -dev, else every non-CPU device
+            auto devs = [](const std::vector<ggml_backend_dev_t> & v) {
+                return std::vector<ggml_backend_dev_t>(v.begin(), std::find(v.begin(), v.end(), nullptr));
+            };
+            std::vector<ggml_backend_dev_t> main_devs = devs(params.devices);
+            if (params.devices.empty()) {
+                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                    ggml_backend_dev_t d = ggml_backend_dev_get(i);
+                    if (ggml_backend_dev_buffer_type(d) != ggml_backend_cpu_buffer_type()) {
+                        main_devs.push_back(d);
+                    }
+                }
+            }
+            std::string why;
+            if (!params_spec.devices.empty() && params_spec.devices.front() == nullptr) {
+                why = "-devd none";
+            } else if (!params_spec.devices.empty() && devs(params_spec.devices) != main_devs) {
+                why = "-devd (devices other than the main model's)";
+            } else if (params_spec.n_gpu_layers >= 0 && (di.n_layer == 0 || params_spec.n_gpu_layers < (int32_t) di.n_layer + 1)) {
+                why = "-ngld " + std::to_string(params_spec.n_gpu_layers);
+            } else if (one_card_env && sj_main) {
+                why = "GGML_TS_DRAFT_ONE_CARD over an SJ-KVaRN cache";
+            }
+            if (!why.empty()) {
+                result.devices      = params.devices;
+                result.n_gpu_layers = params.n_gpu_layers;
+                static std::atomic<bool> warned{false};
+                if (!warned.exchange(true)) {
+                    LOG_WRN("%s: %s ignored: the Gemma 4 drafter reads the main model's KV cache in place, so under -sm tensor "
+                            "it loads on the main model's devices with -sm tensor and the main model's -ngl\n", __func__, why.c_str());
+                }
+            }
+            // the main model is a Meta device even over one card (-sm tensor -dev CUDA0); only the GGML_TS_DRAFT_ONE_CARD
+            // copy path (plain KV) may take the drafter off it
+            if (!why.empty() || !one_card_env) {
+                result.split_mode = params.split_mode;
+            }
         }
 
         if (params_spec.cpuparams.n_threads > 0) {
