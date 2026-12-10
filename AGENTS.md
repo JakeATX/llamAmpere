@@ -49,7 +49,7 @@ Any combination of `f16`/`q8_0`/`turbo2`/`turbo3`/`turbo4` for K and V is suppor
 | `GGML_CUDA_FUSE_CHAIN`      | unset    | `0` disables the elementwise chain fusion (SILU/GELU/ADD/MUL/SCALE/CLAMP runs into one kernel, `ggml_cuda_fuse_elem_chain`) |
 | `GGML_CUDA_Q8CACHE`         | unset    | `0` disables the per-graph shared-quantize cache in mmvq (gate and up projections reuse one q8_1 copy of the activation) |
 | `LLAMA_ATTN_ROT_K/V_OVERRIDE` | unset | `1`/`0` turn upstream attention rotation on/off per side (TurboQuant and SJ-KVaRN manage their own rotation) |
-| `LLAMA_ATTN_ROT_DEFAULT`    | unset    | `1` rotates plain block-quantized K/V by default as upstream does (code default `kAttnRotDefaultOn`, false) |
+| `LLAMA_ATTN_ROT_DEFAULT`    | unset    | `0` stops rotating plain block-quantized K/V by default (on as upstream; code default `kAttnRotDefaultOn`, true) |
 
 ### Test gates (all must pass before touching quant/backend code)
 

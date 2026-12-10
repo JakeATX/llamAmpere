@@ -203,20 +203,25 @@ K), so V rotation and padding are skipped for them.
 |---------------------------------|---------|-----------------------------------------------------------------|
 | `TURBO_LAYER_ADAPTIVE`          | `0`     | Layer-adaptive KV precision; `7` = Boundary V (first/last layers in `q8_0`, middle in turbo) |
 | `TURBO_AUTO_ASYMMETRIC`         | `1`     | Rewrite a symmetric turbo3 K+V request to q8_0 K on models with GQA ratio >= 6 (`0` disables); turbo4, turbo5 and turbo6 K are never rewritten, turbo2 is V-only |
-| `LLAMA_ATTN_ROT_DEFAULT`        | `0`     | `1` = rotate plain block-quantized K and V (q8_0, q4_0, q4_1, q5_0, q5_1, iq4_nl) by default, as upstream does; K uses upstream's matrix size. SJ-KVaRN and turbo/tq types are never touched. Overrides below still decide a side when set |
+| `LLAMA_ATTN_ROT_DEFAULT`        | `1`     | `1` = rotate plain block-quantized K and V (q8_0, q4_0, q4_1, q5_0, q5_1, iq4_nl) by default, as upstream does; K uses upstream's matrix size. SJ-KVaRN and turbo/tq types are never touched. `0` = old fork default (no rotation). Overrides below still decide a side when set |
 | `LLAMA_ATTN_ROT_K_OVERRIDE`     | unset   | `1` enables upstream #21038 attention rotation for K, `0` disables it (also under `LLAMA_ATTN_ROT_DEFAULT=1`) |
 | `LLAMA_ATTN_ROT_V_OVERRIDE`     | unset   | `1` enables upstream #21038 attention rotation for V, `0` disables it (also under `LLAMA_ATTN_ROT_DEFAULT=1`) |
 | `LLAMA_ATTN_ROT_DISABLE`        | `0`     | Hard lock-out: force rotation off on both sides (`1` disables) |
 
-Upstream attention rotation is off by default unless `LLAMA_ATTN_ROT_DEFAULT=1`:
-TurboQuant and SJ-KVaRN manage rotation themselves (the WHT applied at cache
-write is equivalent and interacts with the cache types). `LLAMA_ATTN_ROT_*`
-only affects the upstream rotation path. `LLAMA_ATTN_ROT_DEFAULT=1` applies it
-to plain block-quantized K/V (q8_0, q4_0, q4_1, q5_0, q5_1, iq4_nl), as
-upstream does by default; on Nanbeige4.3-3B q8_0 KV this cuts the KV-quant KLD
-from 0.085 to 0.040 (stock 0.024) for about -0.4 to -0.9% decode. The rotation
-sizes are saved with session/slot state, so state saved with one setting does
-not load under the other ("incompatible key rotation").
+Upstream attention rotation is on by default for plain block-quantized K/V
+(q8_0, q4_0, q4_1, q5_0, q5_1, iq4_nl), as upstream does; `LLAMA_ATTN_ROT_DEFAULT=0`
+turns that default off. The default skips drafter caches of MTP, DFlash and EAGLE3 contexts (they cannot change the verified output,
+so rotation would only cost speed; a classic separate `-md` draft model still rotates its own q8_0/q4_0 cache, and
+drafters that share the target cache follow the target), Inkling SWA caches with q8_0 K and V, or typed via `LLAMA_INKKV_SWA_TYPE` (keeps the fused
+q8_0 decode kernel and the sparse index; other SWA types such as q4_0 and the Inkling base cache still rotate) and
+Inkling loop models when run with `LLAMA_INK_LOOPCD_MODE=coda` (that read-only Coda pass needs an unrotated cache;
+an explicit `LLAMA_ATTN_ROT_K/V_OVERRIDE=1` there aborts at the first Coda decode); the per-side overrides still apply there. TurboQuant and SJ-KVaRN manage rotation themselves (the
+WHT applied at cache write is equivalent and interacts with the cache types), so
+`LLAMA_ATTN_ROT_*` only affects the upstream rotation path. On Nanbeige4.3-3B
+q8_0 KV the rotation cuts the KV-quant KLD from 0.085 to 0.040 (stock 0.024;
+the rest is the int8 prefill attention, `GGML_CUDA_FA_I8QK=0` gives 0.023) for
+about -0.4 to -0.9% decode. The rotation sizes are saved with session/slot
+state, so state saved with one setting does not load under the other ("incompatible key rotation").
 
 ## Model-weight quantization (TQ3_1S / TQ4_1S)
 

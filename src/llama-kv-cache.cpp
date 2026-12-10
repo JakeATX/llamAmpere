@@ -259,6 +259,10 @@ ggml_type llama_kv_cache_turbo_layer_adaptive_type_v(
     return type_v;
 }
 
+static thread_local bool g_kv_rot_drafter = false;
+llama_kv_rot_drafter_scope::llama_kv_rot_drafter_scope(bool on) : prev(g_kv_rot_drafter) { g_kv_rot_drafter = on; }
+llama_kv_rot_drafter_scope::~llama_kv_rot_drafter_scope() { g_kv_rot_drafter = prev; }
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
                      bool   no_alloc,
@@ -1881,11 +1885,11 @@ llama_kv_cache::llama_kv_cache(
             other->shared_mirror_refs++;
         }
     } else {
-        // TurboQuant: master's #21038 attention rotation is OFF by default on this
-        // fork. Enable per-side via LLAMA_ATTN_ROT_K_OVERRIDE=1 and/or
-        // LLAMA_ATTN_ROT_V_OVERRIDE=1 if your specific model+KV combo benefits.
+        // KVROT (12-10): master's #21038 attention rotation is ON by default again for plain block-quantized K/V
+        // (see kAttnRotDefaultOn below); TurboQuant/SJ-KVaRN types keep their own transform and are not touched.
+        // LLAMA_ATTN_ROT_DEFAULT=0 restores the old default-off policy. Per side: LLAMA_ATTN_ROT_K/V_OVERRIDE.
         //
-        // Why default OFF: empirical PPL+KLD testing on 7 model families
+        // History, why the TurboQuant port had it OFF: empirical PPL+KLD testing on 7 model families
         // (gemma-4 26B-A4B/31B/E2B, Qwen2.5-7B, Qwen3.5-2B, Mistral-Small-24B,
         // phi-4, on q8/turbo4 KV) showed the optimal rotation policy is highly
         // model-and-quant specific:
@@ -1918,11 +1922,12 @@ llama_kv_cache::llama_kv_cache(
         // on Mellum/Qwen3.8-27B/Gemma 4/q4_0 (Gemma 4 q8_0 better: 0.019 vs 0.045) but Nanbeige q8_0 at ub 512 stays
         // +0.015 over stock (0.040 vs 0.024); decode cost -0.4..-0.9% (KVROTSPEED). The 07-31 TurboQuant port turned it
         // OFF citing V-side cases on q8 K + turbo4 V; those V caches are turbo types, which this default skips.
-        //   LLAMA_ATTN_ROT_DEFAULT=1 on / =0 off; unset -> kAttnRotDefaultOn (false until Jake's call; flip = one line).
+        //   LLAMA_ATTN_ROT_DEFAULT=1 on / =0 off (kill switch); unset -> kAttnRotDefaultOn (true since KVROT 12-10;
+        //   the Nanbeige q8_0 residual at ub 512 is the int8 prefill attention I8QK, not the rotation: KVI8).
         // With the default on, K uses master's matrix size (largest power of 2 dividing the head) unless
         // LLAMA_ATTN_ROT_K_NROT says otherwise, V uses 64 (as master). Per-side LLAMA_ATTN_ROT_{K,V}_OVERRIDE, when set,
         // decide that side either way (=0 turns a side off); LLAMA_ATTN_ROT_DISABLE=1 stays the hard lock-out.
-        static constexpr bool kAttnRotDefaultOn = false;
+        static constexpr bool kAttnRotDefaultOn = true;
         const auto plain_block_quant = [](ggml_type t) {
             return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 ||
                    t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q5_1 || t == GGML_TYPE_IQ4_NL;
@@ -1934,7 +1939,29 @@ llama_kv_cache::llama_kv_cache(
         bool attn_rot_k = false;
         bool attn_rot_v = false;
 
-        if (rot_default_on && !attn_rot_disable && !sj_kvarn.enabled()) {
+        // KVROT review exemptions from the DEFAULT only (the per-side overrides below still apply):
+        //  - drafter contexts (MTP / DFlash / EAGLE3; llama_kv_rot_drafter_scope): no output-quality effect, only cost;
+        //  - Inkling SWA caches stored as q8_0, or typed via LLAMA_INKKV_SWA_TYPE (SJ-KVaRN base): rotating them turns off
+        //    the fused rel-bias q8_0 decode kernel (INKATTN, SWA layers only) and the INKLSA-SJ sparse index refresh
+        //    (llama-graph.cpp !rot checks). Other plain SWA types (q4_0 ...) never used those paths and still rotate
+        //    (measured Inkling q4_0 KV-quant KLD 0.0107 -> 0.0054 with rotation); the Inkling base cache still rotates;
+        //  - Inkling loop models (the shipped Inkling-2-Mini files are inkling2_loop) with LLAMA_INK_LOOPCD_MODE=coda: the
+        //    read-only Coda pass (inkling2-loop.cpp, mode 4) asserts an unrotated cache (llama-graph.cpp Case C
+        //    GGML_ASSERT(!rot ...)). Without coda mode loop models rotate like any other model.
+        const bool ink_arch = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
+        const char * inkkv_swa_type = getenv("LLAMA_INKKV_SWA_TYPE");
+        const char * loopcd_mode = getenv("LLAMA_INK_LOOPCD_MODE");
+        const bool rot_default_exempt = g_kv_rot_drafter ||
+            (model.arch == LLM_ARCH_INKLING2_LOOP && loopcd_mode && strcmp(loopcd_mode, "coda") == 0) ||
+            (ink_arch && swa_type != LLAMA_SWA_TYPE_NONE &&
+             ((type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0) || (inkkv_swa_type && *inkkv_swa_type)));
+        if (rot_default_on && rot_default_exempt && !attn_rot_disable && !sj_kvarn.enabled() &&
+                (plain_block_quant(type_k) || plain_block_quant(type_v))) {
+            LLAMA_LOG_WARN("%s: KVROT: default KV rotation skipped for this %s cache (%s/%s; Inkling SWA fused-kernel or loop "
+                    "exemption, or drafter cache; LLAMA_ATTN_ROT_K/V_OVERRIDE=1 still rotates)\n", __func__,
+                    g_kv_rot_drafter ? "drafter" : (swa_type != LLAMA_SWA_TYPE_NONE ? "SWA" : "base"), ggml_type_name(type_k), ggml_type_name(type_v));
+        }
+        if (rot_default_on && !rot_default_exempt && !attn_rot_disable && !sj_kvarn.enabled()) {
             attn_rot_k_default =
                 n_embd_head_k_all > 0 &&
                 plain_block_quant(type_k) &&

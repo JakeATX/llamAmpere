@@ -78,6 +78,17 @@ struct llama_kv_state_read_pos_end_scope {
     llama_pos prev;
 };
 
+// KVROT: set (RAII) while llama_model::create_memory builds the caches of a drafter context (MTP / DFlash / EAGLE3).
+// The KV rotation default skips those caches: a drafter cache cannot change the verified output, so rotating it
+// only costs a Hadamard per draft step (8dense gate: no acceptance gain). Per-side overrides still apply.
+struct llama_kv_rot_drafter_scope {
+    explicit llama_kv_rot_drafter_scope(bool on);
+    ~llama_kv_rot_drafter_scope();
+    llama_kv_rot_drafter_scope(const llama_kv_rot_drafter_scope &) = delete;
+    llama_kv_rot_drafter_scope & operator=(const llama_kv_rot_drafter_scope &) = delete;
+    bool prev;
+};
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {
