@@ -210,7 +210,8 @@ K), so V rotation and padding are skipped for them.
 
 Upstream attention rotation is on by default for plain block-quantized K/V
 (q8_0, q4_0, q4_1, q5_0, q5_1, iq4_nl), as upstream does; `LLAMA_ATTN_ROT_DEFAULT=0`
-turns that default off. The default skips Inkling SWA caches with q8_0 K and V, or typed via `LLAMA_INKKV_SWA_TYPE` (keeps the fused
+turns that default off. The default skips drafter caches (MTP, DFlash, EAGLE3 contexts: they cannot change the verified output, so
+rotation would only cost speed), Inkling SWA caches with q8_0 K and V, or typed via `LLAMA_INKKV_SWA_TYPE` (keeps the fused
 q8_0 decode kernel and the sparse index; other SWA types such as q4_0 and the Inkling base cache still rotate) and
 Inkling loop models when run with `LLAMA_INK_LOOPCD_MODE=coda` (that read-only Coda pass needs an unrotated cache;
 an explicit `LLAMA_ATTN_ROT_K/V_OVERRIDE=1` there aborts at the first Coda decode); the per-side overrides still apply there. TurboQuant and SJ-KVaRN manage rotation themselves (the
