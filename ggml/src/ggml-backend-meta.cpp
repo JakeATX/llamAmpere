@@ -2520,6 +2520,7 @@ static ggml_guid_t ggml_backend_meta_guid() {
 
 using ggml_backend_meta_upload_small_fn_t = bool (*)(ggml_backend_t, const void *, ggml_tensor *, size_t);
 using ggml_backend_meta_upload_flush_fn_t = void (*)(ggml_backend_t);
+using ggml_backend_meta_fill_mask_fn_t    = bool (*)(ggml_backend_t, ggml_tensor *, const int32_t *, int64_t, int64_t);
 
 struct ggml_backend_meta_context {
     struct gather_op {
@@ -2554,6 +2555,8 @@ struct ggml_backend_meta_context {
 
         ggml_backend_meta_upload_small_fn_t upload_small = nullptr;
         ggml_backend_meta_upload_flush_fn_t upload_flush = nullptr;
+        ggml_backend_meta_fill_mask_fn_t    fill_mask    = nullptr;
+        ggml_backend_meta_fill_mask_fn_t    nk_fill_mask = nullptr;
 
         backend_config(ggml_backend_t backend, const size_t n_reduce_steps) : backend(backend) {
             bufs.resize(n_reduce_steps);
@@ -2573,6 +2576,7 @@ struct ggml_backend_meta_context {
     uint64_t                    uid           = 0;
     bool                        upload_all_supported = false;
     bool                        upload_logged        = false;
+    bool                        fill_mask_logged     = false;
     ggml_backend_dev_t           meta_dev        = nullptr;
     std::vector<subgraph_config> subgraphs;
     ggml_backend_buffer_ptr      gather_host_buf[2];
@@ -2614,6 +2618,10 @@ struct ggml_backend_meta_context {
                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_host_small");
                 bc.upload_flush = (ggml_backend_meta_upload_flush_fn_t)
                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_flush");
+                bc.fill_mask = (ggml_backend_meta_fill_mask_fn_t)
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fill_prefix_mask");
+                bc.nk_fill_mask = (ggml_backend_meta_fill_mask_fn_t)
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nk_fill_prefix_mask");
             }
             if (bc.upload_small == nullptr) {
                 upload_all_supported = false;
@@ -4017,12 +4025,12 @@ ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, siz
 static bool ggml_backend_meta_upload_kernel_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_META_UPLOAD_KERNEL");
-        return e != nullptr && atoi(e) != 0;
+        return e == nullptr || atoi(e) != 0;
     }();
     return on;
 }
 
-// GGML_META_UPLOAD_KERNEL=1 (default off): stage small mirrored host->Meta inputs through each
+// GGML_META_UPLOAD_KERNEL (default on; =0 disables): stage small mirrored host->Meta inputs through each
 // sub-backend's stream-ordered upload kernel instead of synchronizing every sub-stream on the host.
 bool ggml_backend_meta_upload_host_small(
         ggml_backend_t meta_backend, const void * src, struct ggml_tensor * dst, size_t size) {
@@ -4082,7 +4090,7 @@ bool ggml_backend_meta_upload_host_small(
 
     if (!backend_ctx->upload_logged) {
         backend_ctx->upload_logged = true;
-        GGML_LOG_WARN("%s: META_UPLOAD_KERNEL engaged (GGML_META_UPLOAD_KERNEL=1): %s (%zu backends, first=%s %zu B)\n",
+        GGML_LOG_WARN("%s: META_UPLOAD_KERNEL engaged (default on; GGML_META_UPLOAD_KERNEL=0 disables): %s (%zu backends, first=%s %zu B)\n",
                       __func__, backend_ctx->name.c_str(), n_backends, dst->name, size);
     }
     return true;
@@ -4098,4 +4106,120 @@ void ggml_backend_meta_upload_flush(ggml_backend_t meta_backend) {
             bc.upload_flush(bc.backend);
         }
     }
+}
+
+static bool ggml_backend_meta_fill_mask_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_META_FILL_MASK");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// GGML_META_FILL_MASK (default on; =0 disables): fill mirrored F16 prefix masks directly on each
+// sub-backend's stream instead of building the mask on the host and copying it to every GPU.
+bool ggml_backend_meta_fill_prefix_mask(
+        ggml_backend_t meta_backend, struct ggml_tensor * dst, const int32_t * n_visible,
+        int64_t n_rows, int64_t n_kv, bool nk) {
+    if (!ggml_backend_meta_fill_mask_enabled() || !ggml_backend_is_meta(meta_backend) ||
+            dst == nullptr || n_visible == nullptr || n_rows <= 0 || n_kv <= 0 ||
+            dst->buffer == nullptr || !ggml_backend_buffer_is_meta(dst->buffer) ||
+            dst->view_src != nullptr || dst->type != GGML_TYPE_F16 || !ggml_is_contiguous(dst) ||
+            dst->ne[0] != n_kv || n_rows != dst->ne[1] * dst->ne[2] * dst->ne[3]) {
+        return false;
+    }
+
+    ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) meta_backend->context;
+    const size_t n_backends = backend_ctx->backend_configs.size();
+    if (n_backends == 0 || ggml_backend_meta_buffer_n_bufs(dst->buffer) != n_backends) {
+        return false;
+    }
+
+    const ggml_backend_meta_split_state ss = ggml_backend_meta_get_split_state(dst, /*assume_sync =*/ false);
+    if (ss.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED || ss.n_segments != 1 || ss.nr[0] != 1) {
+        return false;
+    }
+
+    constexpr size_t max_stack = 16;
+    ggml_tensor *                    simple_stack[max_stack];
+    ggml_backend_meta_fill_mask_fn_t fn_stack[max_stack];
+    std::vector<ggml_tensor *>                    simple_vec;
+    std::vector<ggml_backend_meta_fill_mask_fn_t> fn_vec;
+    ggml_tensor **                    simple_tensors = simple_stack;
+    ggml_backend_meta_fill_mask_fn_t * fns           = fn_stack;
+    if (n_backends > max_stack) {
+        simple_vec.resize(n_backends);
+        fn_vec.resize(n_backends);
+        simple_tensors = simple_vec.data();
+        fns            = fn_vec.data();
+    }
+
+    const size_t dst_bytes = ggml_nbytes(dst);
+    // Resolve and validate every sub-backend before launching any fill kernel.
+    for (size_t j = 0; j < n_backends; j++) {
+        auto & bc = backend_ctx->backend_configs[j];
+        ggml_backend_meta_fill_mask_fn_t fn = (nk && bc.nk_fill_mask != nullptr) ? bc.nk_fill_mask : bc.fill_mask;
+        if (fn == nullptr) {
+            return false;
+        }
+        ggml_backend_buffer_t sbuf = ggml_backend_meta_buffer_simple_buffer(dst->buffer, j);
+        if (sbuf == nullptr || !ggml_backend_supports_buft(bc.backend, sbuf->buft)) {
+            return false;
+        }
+        ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(dst, j);
+        if (st == nullptr || st->data == nullptr || st->type != GGML_TYPE_F16 ||
+                !ggml_is_contiguous(st) || ggml_nbytes(st) != dst_bytes ||
+                st->ne[0] != n_kv || n_rows != st->ne[1] * st->ne[2] * st->ne[3]) {
+            return false;
+        }
+        simple_tensors[j] = st;
+        fns[j]            = fn;
+    }
+
+    for (size_t j = 0; j < n_backends; j++) {
+        auto & bc = backend_ctx->backend_configs[j];
+        if (!fns[j](bc.backend, simple_tensors[j], n_visible, n_rows, n_kv)) {
+            return false;
+        }
+    }
+
+    if (!backend_ctx->fill_mask_logged) {
+        backend_ctx->fill_mask_logged = true;
+        GGML_LOG_WARN("%s: META_FILL_MASK engaged (default on; GGML_META_FILL_MASK=0 disables): %s (%zu backends, nk=%d, first=%s %lldx%lld)\n",
+                      __func__, backend_ctx->name.c_str(), n_backends, nk ? 1 : 0, dst->name, (long long) n_rows, (long long) n_kv);
+    }
+    return true;
+}
+
+struct ggml_tensor * ggml_backend_meta_mirrored_simple_tensor(
+        ggml_backend_t meta_backend, struct ggml_tensor * tensor, size_t index) {
+    if (!ggml_backend_is_meta(meta_backend) || tensor == nullptr || tensor->buffer == nullptr ||
+            !ggml_backend_buffer_is_meta(tensor->buffer) || tensor->view_src != nullptr ||
+            !ggml_is_contiguous(tensor)) {
+        return nullptr;
+    }
+
+    ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) meta_backend->context;
+    const size_t n_backends = backend_ctx->backend_configs.size();
+    if (index >= n_backends || ggml_backend_meta_buffer_n_bufs(tensor->buffer) != n_backends) {
+        return nullptr;
+    }
+
+    const ggml_backend_meta_split_state ss = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    if (ss.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED || ss.n_segments != 1 || ss.nr[0] != 1) {
+        return nullptr;
+    }
+
+    auto & bc = backend_ctx->backend_configs[index];
+    ggml_backend_buffer_t sbuf = ggml_backend_meta_buffer_simple_buffer(tensor->buffer, index);
+    if (sbuf == nullptr || !ggml_backend_supports_buft(bc.backend, sbuf->buft)) {
+        return nullptr;
+    }
+
+    ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(tensor, index);
+    if (st == nullptr || st->data == nullptr || !ggml_is_contiguous(st) ||
+            st->type != tensor->type || ggml_nbytes(st) != ggml_nbytes(tensor)) {
+        return nullptr;
+    }
+    return st;
 }

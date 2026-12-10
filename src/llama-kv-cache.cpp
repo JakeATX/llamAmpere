@@ -6185,21 +6185,38 @@ bool llama_kv_cache::is_sj_kvarn_nonseq_ok() const {
            llama_lsa_cfg().mode == llama_lsa_config::OFF && sj_nonseq_enabled();
 }
 
+// the visible-cell count of each row, if the used cells are contiguous from 0 and ascending in position.
+// For M-RoPE (is_pos_2d), a row is still an exact prefix iff no used cell at the same 1D position has a greater 2D (y, x).
 static bool kq_mask_seq_prefix_counts(const llama_kv_cells & cells, const llama_ubatch * ubatch, int64_t n_kv,
                                       std::vector<int32_t> & out) {
-    if (ubatch->is_pos_2d() || cells.used_min() != 0 || cells.used_max_p1() != cells.get_used()) {
+    if (cells.used_min() != 0 || cells.used_max_p1() != cells.get_used()) {
         return false;
     }
     const llama_pos * pos = cells.pos_data();
     const int64_t n_prefix = std::min<int64_t>(n_kv, cells.used_max_p1());
+    if (n_prefix > 0 && pos[0] < 0) {
+        return false;
+    }
     for (int64_t j = 1; j < n_prefix; ++j) {
         if (pos[j - 1] > pos[j]) {
             return false;
         }
     }
+    const bool is_2d = ubatch->is_pos_2d();
     out.resize(ubatch->n_tokens);
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
-        out[i] = (int32_t) (std::upper_bound(pos, pos + n_prefix, ubatch->pos[i]) - pos);
+        const llama_pos p1 = ubatch->pos[i];
+        const int64_t hi = std::upper_bound(pos, pos + n_prefix, p1) - pos;
+        if (is_2d) {
+            const llama_pos p1_y = ubatch->pos[i + ubatch->n_tokens];
+            const llama_pos p1_x = ubatch->pos[i + ubatch->n_tokens * 2];
+            for (int64_t j = hi - 1; j >= 0 && pos[j] == p1; --j) {
+                if (cells.ext_get((uint32_t) j).is_2d_gt(p1_x, p1_y)) {
+                    return false;
+                }
+            }
+        }
+        out[i] = (int32_t) hi;
     }
     return true;
 }
