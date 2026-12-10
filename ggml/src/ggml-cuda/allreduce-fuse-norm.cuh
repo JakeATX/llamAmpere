@@ -2,6 +2,7 @@
 
 #include "common.cuh"
 #include "allreduce-lockstep.cuh"
+#include "allreduce-fuse-sandwich.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -46,4 +47,5 @@ void ggml_cuda_ar_fuse_norm_launch(
     const uint32_t * arrival_other,
     uint64_t         timeout_ns,
     uint32_t       * err_mine,
-    cudaStream_t     stream);
+    cudaStream_t     stream,
+    const ggml_cuda_ar_sandwich_args * sw = nullptr); // non-null: sandwich-norm epilogue (allreduce-fuse-sandwich.cuh)

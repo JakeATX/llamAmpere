@@ -2586,6 +2586,8 @@ struct ggml_backend_meta_context {
     ggml_backend_comm_allreduce_add_tensor_t          comm_allreduce_add          = nullptr;
     // Fused BF16 all-reduce + residual add + RMSNorm * gamma, looked up only with GGML_CUDA_AR_FUSE_NORM=1 (default off)
     ggml_backend_comm_allreduce_add_rms_norm_tensor_t comm_allreduce_add_rms_norm = nullptr;
+    // Fused all-reduce for sandwich norms (Gemma), looked up only with GGML_CUDA_AR_FUSE_SANDWICH=1 (default off)
+    ggml_backend_comm_allreduce_sandwich_norm_tensor_t comm_allreduce_sandwich_norm = nullptr;
     bool ar_fuse_add_requested = false;
     bool ar_fuse_add_disabled  = false;
 
@@ -2652,6 +2654,14 @@ struct ggml_backend_meta_context {
                         ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_add_rms_norm_tensor");
                 GGML_LOG_INFO("%s: fused AR+ADD+RMSNorm hook %s\n", __func__,
                     comm_allreduce_add_rms_norm ? "armed" : "not offered by the backend");
+            }
+            const char * fs = getenv("GGML_CUDA_AR_FUSE_SANDWICH");
+            if (n_devs == 2 && fs != nullptr && atoi(fs) != 0) {
+                comm_allreduce_sandwich_norm = (ggml_backend_comm_allreduce_sandwich_norm_tensor_t)
+                    ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                        ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_sandwich_norm_tensor");
+                GGML_LOG_INFO("%s: fused AR sandwich-norm hook %s\n", __func__,
+                    comm_allreduce_sandwich_norm ? "armed" : "not offered by the backend");
             }
         }
     }
@@ -2956,6 +2966,92 @@ static uint32_t ggml_backend_meta_resolve_split_repeat(
     GGML_LOG_WARN("%s: could not resolve single-segment split repeat for %s (op=%s, ok=%d, n_segs=%zu), falling back to nr=1\n",
         __func__, t->name, ggml_op_name(t->op), (int) info.ok, info.n_segs);
     return 1;
+}
+
+// GGML_CUDA_AR_FUSE_SANDWICH: match sandwich norms (Gemma) at the start of the subgraph after a reduce of P = nodes[i_first - 1]:
+//   RMS_NORM(P) -> MUL(gamma_post) -> ADD(X) [-> MUL(out_scale, 1 element)] -> RMS_NORM -> MUL(gamma_pre)
+// Returns how many leading nodes the fused reduce computes (5, or 6 with out_scale), 0 if no match. Only the ADD
+// (or out_scale MUL) result and the last MUL are written by the fused kernel, so every other matched node must
+// have no other consumer and must not be a graph output.
+static int ggml_backend_meta_sandwich_skip(ggml_backend_meta_context * ctx, ggml_cgraph * cgraph,
+        const int i_first, const int i_stop_next, const bool next_post_allreduce) {
+    const int i_last = i_first - 1;
+    if (i_first + 5 > i_stop_next) {
+        return 0;
+    }
+    auto inner = [&](int i) { // node whose result only the next node consumes
+        ggml_tensor * t = cgraph->nodes[i];
+        return ggml_node_get_use_count(cgraph, i) == 1 && (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0;
+    };
+    auto mirrored = [](ggml_tensor * t) {
+        return t != nullptr && ggml_backend_meta_get_split_state(t, false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    };
+    auto src_idx = [](ggml_tensor * t, ggml_tensor * in) { return t->src[0] == in ? 0 : t->src[1] == in ? 1 : -1; };
+
+    ggml_tensor * p    = cgraph->nodes[i_last];
+    ggml_tensor * rms1 = cgraph->nodes[i_first];
+    ggml_tensor * mul1 = cgraph->nodes[i_first + 1];
+    ggml_tensor * add  = cgraph->nodes[i_first + 2];
+    if (!inner(i_last) || !ggml_backend_buffer_is_meta(p->buffer) ||
+            ggml_backend_meta_get_split_state(p, false).axis != GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
+        return 0;
+    }
+    if (rms1->op != GGML_OP_RMS_NORM || rms1->src[0] != p || !inner(i_first) || !mirrored(rms1)) {
+        return 0;
+    }
+    const int k1 = mul1->op == GGML_OP_MUL ? src_idx(mul1, rms1) : -1;
+    if (k1 < 0 || !inner(i_first + 1) || !mirrored(mul1) || !mirrored(mul1->src[k1 ^ 1]) || mul1->src[k1 ^ 1] == rms1) {
+        return 0;
+    }
+    const int ka = add->op == GGML_OP_ADD ? src_idx(add, mul1) : -1;
+    if (ka < 0 || add->src[ka ^ 1] == mul1 || !mirrored(add) || !mirrored(add->src[ka ^ 1]) ||
+            !ggml_backend_buffer_is_meta(add->buffer)) {
+        return 0;
+    }
+    int j = i_first + 3;
+    int ks = -1;
+    ggml_tensor * res = add;
+    {
+        ggml_tensor * ms = cgraph->nodes[j];
+        ks = ms->op == GGML_OP_MUL ? src_idx(ms, add) : -1;
+        if (ks >= 0 && ms->src[ks ^ 1] != add && ms->src[ks ^ 1] != nullptr && ggml_nelements(ms->src[ks ^ 1]) == 1 &&
+                mirrored(ms) && mirrored(ms->src[ks ^ 1]) && inner(i_first + 2)) {
+            res = ms;
+            j++;
+        } else {
+            ks = -1;
+        }
+    }
+    if (j + 2 > i_stop_next) {
+        return 0;
+    }
+    ggml_tensor * rms2 = cgraph->nodes[j];
+    ggml_tensor * mul2 = cgraph->nodes[j + 1];
+    if (rms2->op != GGML_OP_RMS_NORM || rms2->src[0] != res || !inner(j) || !mirrored(rms2)) {
+        return 0;
+    }
+    const int k2 = mul2->op == GGML_OP_MUL ? src_idx(mul2, rms2) : -1;
+    if (k2 < 0 || mul2->src[k2 ^ 1] == rms2 || !mirrored(mul2) || !mirrored(mul2->src[k2 ^ 1]) ||
+            !ggml_backend_buffer_is_meta(mul2->buffer)) {
+        return 0;
+    }
+    const int skip = j + 2 - i_first;
+    // the reduce at the end of the next subgraph needs that subgraph's last node computed
+    if (i_stop_next - i_first == skip && next_post_allreduce) {
+        return 0;
+    }
+    // the per-device graphs must have the same links
+    for (size_t d = 0; d < 2; d++) {
+        ggml_tensor ** n = ctx->backend_configs[d].nodes.data();
+        const int js = i_first + 3;
+        if (n[i_first]->src[0] != n[i_last] || n[i_first + 1]->src[k1] != n[i_first] || n[i_first + 1]->src[k1 ^ 1] == nullptr ||
+                n[i_first + 2]->src[ka] != n[i_first + 1] || n[i_first + 2]->src[ka ^ 1] == nullptr ||
+                (ks >= 0 && (n[js]->src[ks] != n[i_first + 2] || n[js]->src[ks ^ 1] == nullptr)) ||
+                n[j]->src[0] != n[j - 1] || n[j + 1]->src[k2] != n[j] || n[j + 1]->src[k2 ^ 1] == nullptr) {
+            return 0;
+        }
+    }
+    return skip;
 }
 
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
@@ -3337,7 +3433,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             backend_ctx->max_subgraphs = std::max(backend_ctx->max_subgraphs, n_subgraphs);
             const size_t n_nodes_per_device = 3 * backend_ctx->n_reduce_steps; // tmp + ADD (+zeroing) graph per step and device
             const size_t n_cgraphs_per_device = 2 * backend_ctx->n_reduce_steps; // ADD ( + zeroing) graph per step and device
-            const bool   need_tail_cgraph = backend_ctx->comm_allreduce_add != nullptr || backend_ctx->comm_allreduce_add_rms_norm != nullptr;
+            const bool   need_tail_cgraph = backend_ctx->comm_allreduce_add != nullptr || backend_ctx->comm_allreduce_add_rms_norm != nullptr ||
+                                            backend_ctx->comm_allreduce_sandwich_norm != nullptr;
             const size_t n_main_graphs = need_tail_cgraph ? 2 : 1; // + cgraph_tail per subgraph when fused reduce is armed
             const size_t mem_per_device_graphs_main = n_main_graphs*backend_ctx->max_subgraphs*ggml_graph_overhead_custom(backend_ctx->max_nnodes, cgraph->grads);
             const size_t mem_per_device_graphs_aux = n_cgraphs_per_device*backend_ctx->max_subgraphs*ggml_graph_overhead_custom(1, cgraph->grads);
@@ -3408,9 +3505,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         //   - fuse_skip == 3 (AR_FUSE_NORM): ADD(X, P) -> RMS_NORM(add) -> MUL(rms, gamma)
         //   - fuse_skip == 1 (R10 FUSE_ADD): ADD(X, P) only
         // When fused, subgraph i+1 runs from cgraph_tail (skipping the fused prefix nodes).
-        if (backend_ctx->comm_allreduce_add || backend_ctx->comm_allreduce_add_rms_norm) {
+        if (backend_ctx->comm_allreduce_add || backend_ctx->comm_allreduce_add_rms_norm || backend_ctx->comm_allreduce_sandwich_norm) {
             int n_fusable_add  = 0;
             int n_fusable_norm = 0;
+            int n_fusable_sw   = 0;
             for (size_t i_graph = 0; i_graph < n_subgraphs; i_graph++) {
                 int fuse_skip = 0;
                 if (i_graph + 1 < n_subgraphs && n_backends == 2 &&
@@ -3462,6 +3560,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     if (fuse_skip == 0 && add_ok && backend_ctx->comm_allreduce_add) {
                         fuse_skip = 1;
                     }
+                    if (fuse_skip == 0 && backend_ctx->comm_allreduce_sandwich_norm) {
+                        fuse_skip = ggml_backend_meta_sandwich_skip(backend_ctx, cgraph, i_first, i_stop_next,
+                            backend_ctx->subgraphs[i_graph + 1].post_allreduce);
+                    }
                 }
                 for (size_t j = 0; j < n_backends; j++) {
                     auto & bcj = backend_ctx->backend_configs[j];
@@ -3488,6 +3590,14 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 }
                 if (fuse_skip == 1) { n_fusable_add++;  }
                 if (fuse_skip == 3) { n_fusable_norm++; }
+                if (fuse_skip == 5 || fuse_skip == 6) { n_fusable_sw++; }
+            }
+            if (backend_ctx->comm_allreduce_sandwich_norm) {
+                static std::atomic<bool> logged_sw_warn{false};
+                if (n_subgraphs > 1 && !logged_sw_warn.exchange(true, std::memory_order_relaxed)) {
+                    GGML_LOG_WARN("%s: AR_FUSE_SANDWICH fusable %d of %zu boundaries\n",
+                        __func__, n_fusable_sw, n_subgraphs - 1);
+                }
             }
             if (backend_ctx->comm_allreduce_add) {
                 static std::atomic<bool> logged_r10_warn{false};
@@ -3744,6 +3854,45 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         if (n_backends > 1 && backend_ctx->subgraphs[i].post_allreduce) {
             bool backend_allreduce_success = false;
             const int fuse_skip = backend_ctx->backend_configs[0].cgraphs[i].fuse_skip;
+            if (backend_ctx->comm_allreduce_sandwich_norm && (fuse_skip == 5 || fuse_skip == 6)) {
+                // next subgraph starts RMS_NORM, MUL(gamma_post), ADD(X) [, MUL(out_scale)], RMS_NORM, MUL(gamma_pre)
+                ggml_tensor * partials[2];
+                ggml_tensor * gammas_post[2];
+                ggml_tensor * residuals[2];
+                ggml_tensor * out_scales[2];
+                ggml_tensor * res_dsts[2];
+                ggml_tensor * rms_posts[2];
+                ggml_tensor * rms_pres[2];
+                ggml_tensor * gammas_pre[2];
+                ggml_tensor * norm_dsts[2];
+                for (size_t j = 0; j < 2; j++) {
+                    auto & bcj = backend_ctx->backend_configs[j];
+                    ggml_cgraph * cgraph_ij = bcj.cgraphs[i].cgraph_main;
+                    ggml_tensor ** nx = bcj.cgraphs[i + 1].cgraph_main->nodes;
+                    ggml_tensor * mul1 = nx[1];
+                    ggml_tensor * add  = nx[2];
+                    ggml_tensor * mul2 = nx[fuse_skip - 1];
+                    partials[j]    = cgraph_ij->nodes[cgraph_ij->n_nodes - 1];
+                    rms_posts[j]   = nx[0];
+                    gammas_post[j] = mul1->src[0] == nx[0] ? mul1->src[1] : mul1->src[0];
+                    residuals[j]   = add->src[0] == mul1 ? add->src[1] : add->src[0];
+                    out_scales[j]  = fuse_skip == 6 ? (nx[3]->src[0] == add ? nx[3]->src[1] : nx[3]->src[0]) : nullptr;
+                    res_dsts[j]    = nx[fuse_skip - 3];
+                    rms_pres[j]    = nx[fuse_skip - 2];
+                    gammas_pre[j]  = mul2->src[0] == rms_pres[j] ? mul2->src[1] : mul2->src[0];
+                    norm_dsts[j]   = mul2;
+                }
+                // on false nothing was enqueued: the stock reduce below and the full next subgraph run instead
+                if (backend_ctx->comm_allreduce_sandwich_norm(backend_ctx->comm_ctx, partials, gammas_post, residuals,
+                        out_scales, res_dsts, rms_posts, rms_pres, gammas_pre, norm_dsts)) {
+                    static std::atomic<bool> logged_sw{false};
+                    if (!logged_sw.exchange(true)) {
+                        GGML_LOG_WARN("%s: fused AR sandwich-norm engaged\n", __func__);
+                    }
+                    skip_first = true;
+                    continue;
+                }
+            }
             if (backend_ctx->comm_allreduce_add_rms_norm && fuse_skip == 3) {
                 ggml_tensor * partials[2];
                 ggml_tensor * residuals[2];

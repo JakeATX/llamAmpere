@@ -875,7 +875,9 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     p->fuse_add         = ggml_cuda_ar_env_u64("GGML_CUDA_AR_FUSE_ADD", 0) != 0;
     p->timeout_ns       = std::min<uint64_t>(ggml_cuda_ar_env_u64("GGML_CUDA_AR_TIMEOUT_MS", 0), 86400000ull) * 1000000ull; // cap 1 day
     p->tagged           = ggml_cuda_ar_env_u64("GGML_CUDA_AR_TAGGED", 0) != 0;
-    p->fuse_norm        = ggml_cuda_ar_env_u64("GGML_CUDA_AR_FUSE_NORM", 0) != 0 && !p->tagged;
+    // GGML_CUDA_AR_FUSE_SANDWICH=1 (Gemma sandwich norms) uses the same fused-norm rings.
+    p->fuse_norm        = (ggml_cuda_ar_env_u64("GGML_CUDA_AR_FUSE_NORM", 0) != 0 ||
+                           ggml_cuda_ar_env_u64("GGML_CUDA_AR_FUSE_SANDWICH", 0) != 0) && !p->tagged;
     p->tag3             = ggml_cuda_ar_env_u64("GGML_CUDA_AR_TAG3", 0) != 0 && !p->tagged;
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     if (p->tagged) {
@@ -2672,7 +2674,9 @@ bool ggml_cuda_ar_fuse_norm_fits(
     return true;
 }
 
-bool ggml_cuda_ar_allreduce_add_rms_norm(
+// sw: nullptr for the plain fused epilogue, else per-device sandwich-norm args (GGML_CUDA_AR_FUSE_SANDWICH).
+// The caller has checked ggml_cuda_ar_fuse_norm_fits.
+static bool ggml_cuda_ar_allreduce_add_rms_norm_impl(
         ggml_cuda_ar_pipeline * p,
         ggml_backend_t        * backends,
         ggml_tensor           ** partials,
@@ -2680,12 +2684,8 @@ bool ggml_cuda_ar_allreduce_add_rms_norm(
         ggml_tensor           ** res_dsts,
         ggml_tensor           ** rms_norms,
         ggml_tensor           ** gammas,
-        ggml_tensor           ** norm_dsts) {
-    if (p == nullptr || backends == nullptr ||
-            !ggml_cuda_ar_fuse_norm_fits(p, partials, residuals, res_dsts, rms_norms, gammas, norm_dsts)) {
-        return false;
-    }
-
+        ggml_tensor           ** norm_dsts,
+        const ggml_cuda_ar_sandwich_args * sw) {
     ggml_cuda_ar_abort_on_timeout(p);
 
     const int ncols = static_cast<int>(partials[0]->ne[0]);
@@ -2733,15 +2733,16 @@ bool ggml_cuda_ar_allreduce_add_rms_norm(
                 counter,
                 p->timeout_ns,
                 ggml_cuda_ar_err_ptr(p, i),
-                stream);
+                stream,
+                sw != nullptr ? &sw[i] : nullptr);
         }
 
         g_ar_fuse_norm_launches.fetch_add(1, std::memory_order_relaxed);
         g_ar_tag3_fn_launches.fetch_add(1, std::memory_order_relaxed);
         if (!p->fuse_norm_logged) {
             p->fuse_norm_logged = true;
-            GGML_LOG_WARN("%s: AR_FUSE_NORM engaged (ncols=%d nrows=%d p2p=%d tag3=1 capture=%d)\n",
-                          __func__, ncols, nrows, p->p2p.enabled ? 1 : 0, capturing ? 1 : 0);
+            GGML_LOG_WARN("%s: AR_FUSE_NORM%s engaged (ncols=%d nrows=%d p2p=%d tag3=1 capture=%d)\n",
+                          __func__, sw != nullptr ? " SANDWICH" : "", ncols, nrows, p->p2p.enabled ? 1 : 0, capturing ? 1 : 0);
         }
         return true;
     }
@@ -2806,16 +2807,101 @@ bool ggml_cuda_ar_allreduce_add_rms_norm(
             arrival_in,
             p->timeout_ns,
             ggml_cuda_ar_err_ptr(p, i),
-            stream);
+            stream,
+            sw != nullptr ? &sw[i] : nullptr);
     }
 
     g_ar_fuse_norm_launches.fetch_add(1, std::memory_order_relaxed);
     if (!p->fuse_norm_logged) {
         p->fuse_norm_logged = true;
-        GGML_LOG_WARN("%s: AR_FUSE_NORM engaged (ncols=%d nrows=%d p2p=%d tag3=0 capture=%d)\n",
-                      __func__, ncols, nrows, p->p2p.enabled ? 1 : 0, capturing ? 1 : 0);
+        GGML_LOG_WARN("%s: AR_FUSE_NORM%s engaged (ncols=%d nrows=%d p2p=%d tag3=0 capture=%d)\n",
+                      __func__, sw != nullptr ? " SANDWICH" : "", ncols, nrows, p->p2p.enabled ? 1 : 0, capturing ? 1 : 0);
     }
     return true;
+}
+
+bool ggml_cuda_ar_allreduce_add_rms_norm(
+        ggml_cuda_ar_pipeline * p,
+        ggml_backend_t        * backends,
+        ggml_tensor           ** partials,
+        ggml_tensor           ** residuals,
+        ggml_tensor           ** res_dsts,
+        ggml_tensor           ** rms_norms,
+        ggml_tensor           ** gammas,
+        ggml_tensor           ** norm_dsts) {
+    if (p == nullptr || backends == nullptr ||
+            !ggml_cuda_ar_fuse_norm_fits(p, partials, residuals, res_dsts, rms_norms, gammas, norm_dsts)) {
+        return false;
+    }
+    return ggml_cuda_ar_allreduce_add_rms_norm_impl(p, backends, partials, residuals, res_dsts, rms_norms, gammas,
+        norm_dsts, nullptr);
+}
+
+bool ggml_cuda_ar_allreduce_sandwich_norm(
+        ggml_cuda_ar_pipeline * p,
+        ggml_backend_t        * backends,
+        ggml_tensor           ** partials,
+        ggml_tensor           ** gammas_post,
+        ggml_tensor           ** residuals,
+        ggml_tensor           ** out_scales,
+        ggml_tensor           ** res_dsts,
+        ggml_tensor           ** rms_posts,
+        ggml_tensor           ** rms_pres,
+        ggml_tensor           ** gammas_pre,
+        ggml_tensor           ** norm_dsts) {
+    // P, X, R, the second norm and its output follow the plain fused kernel's rules; then the extra inputs.
+    if (p == nullptr || backends == nullptr || gammas_post == nullptr || out_scales == nullptr || rms_posts == nullptr ||
+            !ggml_cuda_ar_fuse_norm_fits(p, partials, residuals, res_dsts, rms_pres, gammas_pre, norm_dsts)) {
+        return false;
+    }
+    const int64_t ncols       = partials[0]->ne[0];
+    const size_t  row_bytes   = static_cast<size_t>(ggml_nelements(partials[0])) * sizeof(float);
+    const size_t  gamma_bytes = static_cast<size_t>(ncols) * sizeof(float);
+    ggml_cuda_ar_sandwich_args sw[2];
+    for (int i = 0; i < 2; ++i) {
+        const ggml_tensor * tg = gammas_post[i];
+        const ggml_tensor * ts = out_scales[i];
+        const ggml_tensor * tn = rms_posts[i];
+        if (tg == nullptr || tn == nullptr || (ts == nullptr) != (out_scales[0] == nullptr)) {
+            return false;
+        }
+        if (tg->type != GGML_TYPE_F32 || !ggml_is_contiguous(tg) || tg->data == nullptr ||
+                tg->ne[0] != ncols || tg->ne[1] != 1 || tg->ne[2] != 1 || tg->ne[3] != 1 ||
+                ggml_cuda_q8p_buffer_device(tg->buffer) != p->devices[i]) {
+            return false;
+        }
+        if (ts != nullptr && (ts->type != GGML_TYPE_F32 || ggml_nelements(ts) != 1 || ts->data == nullptr ||
+                ggml_cuda_q8p_buffer_device(ts->buffer) != p->devices[i])) {
+            return false;
+        }
+        float eps_post = 0.0f;
+        memcpy(&eps_post, tn->op_params, sizeof(float));
+        if (!std::isfinite(eps_post) || eps_post < 0.0f) {
+            return false;
+        }
+        // the extra inputs are read while R and M are written: they must not overlap them
+        const ggml_tensor * extra[2] = { tg, ts };
+        for (const ggml_tensor * t : extra) {
+            if (t == nullptr) {
+                continue;
+            }
+            const uintptr_t ut = reinterpret_cast<uintptr_t>(t->data);
+            const size_t    nt = t == tg ? gamma_bytes : sizeof(float);
+            const uintptr_t ur = reinterpret_cast<uintptr_t>(res_dsts[i]->data);
+            const uintptr_t um = reinterpret_cast<uintptr_t>(norm_dsts[i]->data);
+            if ((ut < ur + row_bytes && ur < ut + nt) || (ut < um + row_bytes && um < ut + nt)) {
+                return false;
+            }
+        }
+        sw[i].gamma_post = static_cast<const float *>(tg->data);
+        sw[i].out_scale  = ts != nullptr ? static_cast<const float *>(ts->data) : nullptr;
+        sw[i].eps_post   = eps_post;
+    }
+    if (memcmp(&sw[0].eps_post, &sw[1].eps_post, sizeof(float)) != 0) {
+        return false;
+    }
+    return ggml_cuda_ar_allreduce_add_rms_norm_impl(p, backends, partials, residuals, res_dsts, rms_pres, gammas_pre,
+        norm_dsts, sw);
 }
 
 #else // defined(GGML_USE_MUSA)
@@ -2896,6 +2982,12 @@ bool ggml_cuda_ar_allreduce_add_rms_norm(
         ggml_cuda_ar_pipeline *, ggml_backend_t *,
         ggml_tensor **, ggml_tensor **, ggml_tensor **,
         ggml_tensor **, ggml_tensor **, ggml_tensor **) {
+    return false;
+}
+bool ggml_cuda_ar_allreduce_sandwich_norm(
+        ggml_cuda_ar_pipeline *, ggml_backend_t *,
+        ggml_tensor **, ggml_tensor **, ggml_tensor **, ggml_tensor **, ggml_tensor **,
+        ggml_tensor **, ggml_tensor **, ggml_tensor **, ggml_tensor **) {
     return false;
 }
 

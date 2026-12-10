@@ -243,6 +243,18 @@ extern "C" {
         struct ggml_tensor ** rms_norms,
         struct ggml_tensor ** gammas,
         struct ggml_tensor ** norm_dsts);
+    // sandwich norms (Gemma): R = (rms_norm(AR(P)) * gamma_post + X) [* out_scale], M = rms_norm(R) * gamma_pre
+    typedef bool   (*ggml_backend_comm_allreduce_sandwich_norm_tensor_t)(
+        void * comm_ctx,
+        struct ggml_tensor ** partials,
+        struct ggml_tensor ** gammas_post,
+        struct ggml_tensor ** residuals,
+        struct ggml_tensor ** out_scales,
+        struct ggml_tensor ** res_dsts,
+        struct ggml_tensor ** rms_posts,
+        struct ggml_tensor ** rms_pres,
+        struct ggml_tensor ** gammas_pre,
+        struct ggml_tensor ** norm_dsts);
 
     // Split buffer type for tensor parallelism (old)
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);

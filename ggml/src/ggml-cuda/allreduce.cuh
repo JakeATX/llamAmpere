@@ -112,3 +112,20 @@ GGML_BACKEND_API bool ggml_cuda_ar_allreduce_add_rms_norm(
     ggml_tensor           ** gammas,
     ggml_tensor           ** norm_dsts);
 
+// GGML_CUDA_AR_FUSE_SANDWICH=1: fused 2-GPU BF16-wire AllReduce for sandwich-norm blocks (Gemma):
+//   R = (rms_norm(P0 + P1) * gamma_post + X) [* out_scale],  M = rms_norm(R) * gamma_pre
+// Writes R (res_dsts) and M (norm_dsts) only; out_scales entries may be nullptr (no multiplier).
+// Returns false to decline so the caller runs the unfused allreduce and graph nodes.
+GGML_BACKEND_API bool ggml_cuda_ar_allreduce_sandwich_norm(
+    ggml_cuda_ar_pipeline * pipeline,
+    ggml_backend_t        * backends,
+    ggml_tensor           ** partials,
+    ggml_tensor           ** gammas_post,
+    ggml_tensor           ** residuals,
+    ggml_tensor           ** out_scales,
+    ggml_tensor           ** res_dsts,
+    ggml_tensor           ** rms_posts,
+    ggml_tensor           ** rms_pres,
+    ggml_tensor           ** gammas_pre,
+    ggml_tensor           ** norm_dsts);
+

@@ -3025,6 +3025,33 @@ static bool ggml_backend_cuda_comm_allreduce_add_rms_norm_tensor(
         partials, residuals, res_dsts, rms_norms, gammas, norm_dsts);
 }
 
+// Fused 2-GPU BF16-wire AllReduce for sandwich-norm blocks (GGML_CUDA_AR_FUSE_SANDWICH=1); same transports and
+// declines as ggml_backend_cuda_comm_allreduce_add_rms_norm_tensor.
+static bool ggml_backend_cuda_comm_allreduce_sandwich_norm_tensor(
+        void * comm_ctx_v,
+        struct ggml_tensor ** partials,
+        struct ggml_tensor ** gammas_post,
+        struct ggml_tensor ** residuals,
+        struct ggml_tensor ** out_scales,
+        struct ggml_tensor ** res_dsts,
+        struct ggml_tensor ** rms_posts,
+        struct ggml_tensor ** rms_pres,
+        struct ggml_tensor ** gammas_pre,
+        struct ggml_tensor ** norm_dsts) {
+    if (comm_ctx_v == nullptr) {
+        return false;
+    }
+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    if (comm_ctx->try_allreduce != ggml_backend_cuda_comm_try_allreduce_internal ||
+        comm_ctx->ar_pipeline == nullptr ||
+        comm_ctx->backends.size() != 2) {
+        return false;
+    }
+    return ggml_cuda_ar_allreduce_sandwich_norm(
+        comm_ctx->ar_pipeline, comm_ctx->backends.data(), partials, gammas_post, residuals, out_scales,
+        res_dsts, rms_posts, rms_pres, gammas_pre, norm_dsts);
+}
+
 // host buffer type
 
 static const char * ggml_backend_cuda_host_buffer_type_name(ggml_backend_buffer_type_t buft) {
@@ -27322,6 +27349,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_add_rms_norm_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_add_rms_norm_tensor;
+    }
+    if (strcmp(name, "ggml_backend_comm_allreduce_sandwich_norm_tensor") == 0) {
+        return (void *)ggml_backend_cuda_comm_allreduce_sandwich_norm_tensor;
     }
     if (strcmp(name, "ggml_backend_cuda_qsa_resident_device_bytes") == 0) {
         return (void *) ggml_backend_cuda_qsa_resident_device_bytes;

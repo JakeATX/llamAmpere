@@ -170,7 +170,7 @@ static __global__ void __launch_bounds__(GGML_CUDA_AR_TAG3_THREADS) ggml_cuda_ar
 // and its own per-(slot, row) counter. Pushes tagged 16-byte word pairs, immediately polls peer
 // words into shared memory s_peer[] with zero arrival flag or system fence, then runs the exact
 // scalar rms_norm_f32<block_size, 1, false> reduction order for bit-exact parity.
-template <int block_size>
+template <int block_size, bool sandwich>
 static __global__ void __launch_bounds__(block_size) ggml_cuda_ar_fuse_norm_tag3_kernel(
         const float    *                p_own,
         const float    *                x_res,
@@ -183,7 +183,8 @@ static __global__ void __launch_bounds__(block_size) ggml_cuda_ar_fuse_norm_tag3
         const float                     eps,
         uint32_t       * __restrict__   dev_counter_mine,
         const uint64_t                  timeout_ns,
-        uint32_t       *                err_mine) {
+        uint32_t       *                err_mine,
+        const ggml_cuda_ar_sandwich_args sw) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     const int tid = threadIdx.x;
     const int row = blockIdx.x;
@@ -298,6 +299,16 @@ static __global__ void __launch_bounds__(block_size) ggml_cuda_ar_fuse_norm_tag3
         return;
     }
 
+    if constexpr (sandwich) {
+        const auto ar_sum = [&](const int col) {
+            return ggml_cuda_ar_fadd_rn(
+                ggml_cuda_ar_tag3_bf16_round(p_row[col]),
+                __bfloat162float(s_peer[col]));
+        };
+        ggml_cuda_ar_sandwich_epilogue<block_size>(ar_sum, x_row, r_row, n_row, gamma, sw, ncols, eps, s_sum);
+        return;
+    }
+
     // Step 3: deterministic BF16-wire sum + residual ADD + exact scalar rms_norm_f32 accumulation.
     float tmp = 0.0f;
     for (int col = tid; col < ncols; col += block_size) {
@@ -322,7 +333,7 @@ static __global__ void __launch_bounds__(block_size) ggml_cuda_ar_fuse_norm_tag3
     }
 #else
     GGML_UNUSED_VARS(p_own, x_res, res_dst, gamma, norm_dst, stage_out, stage_in,
-                     ncols, eps, dev_counter_mine, timeout_ns, err_mine);
+                     ncols, eps, dev_counter_mine, timeout_ns, err_mine, sw);
     NO_DEVICE_CODE;
 #endif
 }
@@ -357,20 +368,23 @@ void ggml_cuda_ar_fuse_norm_tag3_launch(
         uint32_t       * dev_counter_mine,
         uint64_t         timeout_ns,
         uint32_t       * err_mine,
-        cudaStream_t     stream) {
+        cudaStream_t     stream,
+        const ggml_cuda_ar_sandwich_args * sw) {
     GGML_ASSERT(ncols > 0 && ncols <= GGML_CUDA_AR_FUSE_NORM_MAX_COLS);
     GGML_ASSERT(nrows > 0 && nrows <= GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS);
 
     const size_t smem_bytes = ggml_cuda_ar_fuse_norm_row_stride(ncols) * sizeof(nv_bfloat16);
+    const ggml_cuda_ar_sandwich_args sw_val = sw != nullptr ? *sw : ggml_cuda_ar_sandwich_args{};
+#define GGML_CUDA_AR_FN_TAG3_LAUNCH(BS, SW)                                                     \
+    ggml_cuda_ar_fuse_norm_tag3_kernel<BS, SW><<<dim3(nrows), dim3(BS), smem_bytes, stream>>>( \
+        p_own, x_res, res_dst, gamma, norm_dst, stage_out, stage_in,                           \
+        ncols, eps, dev_counter_mine, timeout_ns, err_mine, sw_val)
     if (ncols < 1024) {
-        ggml_cuda_ar_fuse_norm_tag3_kernel<256><<<dim3(nrows), dim3(256), smem_bytes, stream>>>(
-            p_own, x_res, res_dst, gamma, norm_dst, stage_out, stage_in,
-            ncols, eps, dev_counter_mine, timeout_ns, err_mine);
+        if (sw != nullptr) { GGML_CUDA_AR_FN_TAG3_LAUNCH(256, true); } else { GGML_CUDA_AR_FN_TAG3_LAUNCH(256, false); }
     } else {
-        ggml_cuda_ar_fuse_norm_tag3_kernel<1024><<<dim3(nrows), dim3(1024), smem_bytes, stream>>>(
-            p_own, x_res, res_dst, gamma, norm_dst, stage_out, stage_in,
-            ncols, eps, dev_counter_mine, timeout_ns, err_mine);
+        if (sw != nullptr) { GGML_CUDA_AR_FN_TAG3_LAUNCH(1024, true); } else { GGML_CUDA_AR_FN_TAG3_LAUNCH(1024, false); }
     }
+#undef GGML_CUDA_AR_FN_TAG3_LAUNCH
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -385,7 +399,7 @@ void ggml_cuda_ar_tag3_bf16_launch(
 void ggml_cuda_ar_fuse_norm_tag3_launch(
         const float *, const float *, float *, const float *, float *,
         uint64_t *, const uint64_t *, int, int, float,
-        uint32_t *, uint64_t, uint32_t *, cudaStream_t) {
+        uint32_t *, uint64_t, uint32_t *, cudaStream_t, const ggml_cuda_ar_sandwich_args *) {
     GGML_ABORT("allreduce-tag3: unsupported on HIP/MUSA");
 }
 

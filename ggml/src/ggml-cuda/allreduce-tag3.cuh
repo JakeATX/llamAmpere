@@ -64,4 +64,5 @@ void ggml_cuda_ar_fuse_norm_tag3_launch(
     uint32_t       * dev_counter_mine,
     uint64_t         timeout_ns,
     uint32_t       * err_mine,
-    cudaStream_t     stream);
+    cudaStream_t     stream,
+    const ggml_cuda_ar_sandwich_args * sw = nullptr); // non-null: sandwich-norm epilogue (allreduce-fuse-sandwich.cuh)
