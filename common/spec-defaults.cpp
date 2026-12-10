@@ -355,6 +355,24 @@ static void common_speculative_apply_file_default(common_params & params, const 
             spec.draft.cache_type_v == GGML_TYPE_COUNT ? "trunk" : ggml_type_name(spec.draft.cache_type_v), spec.draft.n_max);
 }
 
+// NANBEIGE AUTODRAFT: true when the arch table's single-slot file drafter (non-preset row) would load for this run at one
+// slot: no drafting chosen, arch defaults on, kill switch not 0, file beside the model, whole model on the GPU, card line
+// met. llama-server uses it so the one-slot default comes only with the drafter (else the auto slot count stays).
+bool common_speculative_file_default_will_load(const common_params & params, const std::string & arch) {
+    const auto & spec = params.speculative;
+    common_arch_spec_default row;
+    if (params.model.path.empty() || spec_is_embedding_mode(params) || !common_speculative_family_default_allowed(spec) ||
+            !common_arch_spec_default_get(arch, row) || !row.preset.empty() || !row.single_slot ||
+            common_arch_spec_default_killed(row) || common_arch_spec_default_file(row, params.model.path).empty()) {
+        return false;
+    }
+    if (params.n_gpu_layers == 0 || params.n_cpu_moe_auto ||
+            (!params.tensor_buft_overrides.empty() && params.tensor_buft_overrides[0].pattern != nullptr)) {
+        return false;
+    }
+    return common_arch_min_gpu_total_mib(params) >= row.min_gpu_mib;
+}
+
 // A card preset whose arch row names a file drafter (24dense: DSpine b16 beside the model, opt-in with
 // LLAMA_DSPINE_DEFAULT=1) swaps the preset's own drafter (the built-in MTP head) for it at one slot. Called by arg.cpp after the preset values are in place; `given`
 // tells which flags the user set (flag or env). Any explicit drafter choice, <kill_env>=0 (opt-in row: unless =1), LLAMA_ARCH_DEFAULTS=0, a

@@ -282,7 +282,7 @@ R"ARCHJSON(
       "spec": {"type": "draft-dflash", "model": "Nanbeige4.3-3B-DFlash2-BF16.gguf",
                "model_alt": ["Nanbeige4.3-3B-Dflash2-BF16.gguf", "Nanbeige4.3-3B-DFlash2-Q8_0.gguf", "Nanbeige4.3-3B-Dflash2-Q8_0.gguf"],
                "ngl": 99, "min_gpu_mib": 23552, "single_slot": true, "kill_env": "LLAMA_NANBEIGE_DFLASH2",
-               "why": "Jake 12-10 'make nanbiege draft on by default': DFlash 2 drafter beside the model at one slot (the hybrid 4-gram relay rides on it); same as -md <file> --spec-type draft-dflash -ngld 99 (NANBEIGE SPEED3 rental: tok/round 3.4, accept 0.65 at 100K); 24 GB class only, like the qwen4exp companion (small cards not measured); LLAMA_NANBEIGE_DFLASH2=0 turns it off"},
+               "why": "Jake 12-10 'make nanbiege draft on by default': DFlash 2 drafter beside the model at one slot (the hybrid 4-gram relay rides on it); same as -md <file> --spec-type draft-dflash -ngld 99 (NANBEIGE SPEED3 rental, q8_0 KV + Q8_TC, 100K, 2 seeds: tok/round 3.40 / 2.82, accept 0.651 / 0.592; f16-KV default config gated by ADGATE); 24 GB class only, like the qwen4exp companion (small cards not measured); LLAMA_NANBEIGE_DFLASH2=0 turns it off"},
       "parallel": 1,
       "env_on": [],
       "apply_env": [],
@@ -682,6 +682,14 @@ static const json * spec_row_for_run(const json * row, const common_params & par
         d.opt_in    = s.value("opt_in", false);
         if (!common_arch_defaults_enabled() || preset != params.card_preset || params.n_parallel != 1 || common_arch_spec_default_killed(d) ||
                 common_arch_spec_default_file(d, params.model.path).empty()) {
+            return nullptr;
+        }
+    } else {
+        // arch row: its kill switch and single-slot rule decide whether its drafter runs (NANBEIGE AUTODRAFT review)
+        common_arch_spec_default d;
+        d.kill_env = s.value("kill_env", "");
+        d.opt_in   = s.value("opt_in", false);
+        if (common_arch_spec_default_killed(d) || (s.value("single_slot", false) && params.n_parallel > 1)) {
             return nullptr;
         }
     }
