@@ -3851,6 +3851,10 @@ static std::string common_sjkv_heads_veto(const common_params & params) {
         return {};
     }
     // the drafter reads the main cache in place: it must be fully offloaded on the same devices in the same order
+    if (const char * one = getenv("GGML_TS_DRAFT_ONE_CARD"); one != nullptr && one[0] != '\0' &&
+            strcmp(one, "off") != 0 && strcmp(one, "-1") != 0) {
+        return "GGML_TS_DRAFT_ONE_CARD pins the drafter to one card";
+    }
     const common_gguf_info di = common_get_gguf_info(d.mparams.path);
     if (d.n_gpu_layers >= 0 && (di.n_layer == 0 || d.n_gpu_layers < (int32_t) di.n_layer + 1)) {
         return "-ngld below all drafter layers";
@@ -3860,6 +3864,9 @@ static std::string common_sjkv_heads_veto(const common_params & params) {
         for (auto * x : v) { if (x != nullptr) { r.push_back(x); } }
         return r;
     };
+    if (!d.devices.empty() && strip(d.devices).empty()) {
+        return "-devd none (drafter on the CPU)";
+    }
     if (!d.devices.empty() && strip(d.devices) != strip(params.devices)) {
         return "-devd differs from -dev";
     }

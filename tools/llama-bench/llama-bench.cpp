@@ -1472,6 +1472,8 @@ struct cmd_params_instance {
         mparams.use_extra_bufts = repack;
         mparams.no_host       = no_host;
         mparams.sj_kvarn      = !sj_kvarn.empty(); // mirror the attention subgraph under -sm tensor, as the server does
+        // fork (SJKVG4): the Gemma 4 default head split cannot serve a KV cache off the cards: keep it replicated
+        mparams.sjkv_heads_veto = no_kv_offload;
 
         if (n_cpu_moe <= 0) {
             if (tensor_buft_overrides.empty()) {

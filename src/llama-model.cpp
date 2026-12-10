@@ -453,8 +453,8 @@ bool llama_tsplit_sjkv_heads_enabled(const llama_model & model) {
     if (v >= 0) {
         return v != 0;
     }
-    // default ON for Gemma 4 (Jake 12-10, lossless: split = unsplit SJ, KLD < 0.0001): its SJ attention no longer runs
-    // replicated on every card; LLAMA_TSPLIT_SJKV_HEADS=0 restores the replicated attention. Settings the split cannot
+    // default ON for Gemma 4 (Jake 12-10; merged only after the split = unsplit SJ identity/KLD screen and a speed row
+    // that is not slower): its SJ attention no longer runs replicated on every card; LLAMA_TSPLIT_SJKV_HEADS=0 restores the replicated attention. Settings the split cannot
     // serve were found before the load (common: -nkvo, edge layers, WUSH, drafter; load_tensors: partial -ngl, -ot on
     // attention, LSA) and set the veto: the default then stays replicated, as before, instead of a load error.
     return (model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) && !model.get_split_state_ud.sjkv_heads_veto;
@@ -2646,6 +2646,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
         if (why.empty() && llama_lsa_cfg().mode != llama_lsa_config::OFF) {
             why = "LSA (LLAMA_LSA_MODE) is on";
+        }
+        // both iSWA caches and every layer of each must split (all or none per cache, and the drafter reads both)
+        const size_t n_dev_ss = get_split_state_ud.n_devices;
+        if (why.empty() && params.tensor_split != nullptr) {
+            for (size_t j = 1; j < n_dev_ss; ++j) {
+                if (params.tensor_split[j] != params.tensor_split[0]) {
+                    why = "uneven -ts";
+                    break;
+                }
+            }
+        }
+        for (int il = 0; il < n_layer_all && why.empty(); ++il) {
+            if (hparams.n_head_kv(il) > 0 && n_dev_ss > 0 && hparams.n_head_kv(il) % n_dev_ss != 0) {
+                why = format("layer %d has %u KV heads, not a multiple of %zu devices", il, hparams.n_head_kv(il), n_dev_ss);
+            }
         }
         if (!why.empty()) {
             get_split_state_ud.sjkv_heads_veto = true;
