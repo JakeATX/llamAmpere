@@ -1739,6 +1739,61 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
     return process_mtmd_prompt(mctx, prompt, files, init_opt);
 }
 
+// fork (SORTKEYS): LLAMA_SERVER_TOOL_SORTKEYS=1 sorts the object keys of every tool's "parameters" schema
+// (recursively; arrays keep their order) before the chat template renders them, so a client that reorders
+// keys between requests cannot change the prompt prefix. Default off: tools pass through untouched.
+json server_json_sort_keys(const json & v, int depth) {
+    if (depth >= COMMON_RECURSIVE_LIMIT) {
+        throw std::invalid_argument("JSON is nested more than " + std::to_string(COMMON_RECURSIVE_LIMIT) + " levels deep");
+    }
+    if (v.is_array()) {
+        json out = json::array();
+        for (const auto & e : v) {
+            out.push_back(server_json_sort_keys(e, depth + 1));
+        }
+        return out;
+    }
+    if (!v.is_object()) {
+        return v;
+    }
+    std::vector<std::string> keys;
+    for (const auto & [k, _] : v.items()) {
+        keys.push_back(k);
+    }
+    std::sort(keys.begin(), keys.end());
+    json out = json::object();
+    for (const auto & k : keys) {
+        out[k] = server_json_sort_keys(v.at(k), depth + 1);
+    }
+    return out;
+}
+
+bool server_tools_sort_keys(json & tools) {
+    if (!tools.is_array()) {
+        return false;
+    }
+    bool any = false;
+    for (auto & tool : tools) {
+        if (!tool.is_object() || !tool.contains("function") || !tool.at("function").is_object()) {
+            continue;
+        }
+        auto & fn = tool["function"];
+        if (fn.contains("parameters") && fn.at("parameters").is_object()) {
+            fn["parameters"] = server_json_sort_keys(fn.at("parameters"));
+            any = true;
+        }
+    }
+    return any;
+}
+
+static bool tool_sortkeys_enabled() {
+    static const bool enabled = [] {
+        const char * e = std::getenv("LLAMA_SERVER_TOOL_SORTKEYS");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+    return enabled;
+}
+
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(
     const llama_vocab * vocab,
@@ -1751,6 +1806,12 @@ json oaicompat_chat_params_parse(
 
     auto tools = json_value(body, "tools", json());
     auto has_tools = tools.is_array() && !tools.empty();
+    if (has_tools && tool_sortkeys_enabled() && server_tools_sort_keys(tools)) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            LOG_WRN("[SORTKEYS] ENGAGED: tool parameter schema keys sorted before templating (LLAMA_SERVER_TOOL_SORTKEYS=1)\n");
+        }
+    }
     auto stream = json_value(body, "stream", false);
     auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
 

@@ -386,6 +386,10 @@ struct server_chat_params {
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);
 
+// fork (SORTKEYS): recursive key sort of a JSON value (arrays keep order); sort every tool's "parameters" in place.
+json server_json_sort_keys(const json & v, int depth = 0); // throws past COMMON_RECURSIVE_LIMIT levels
+bool server_tools_sort_keys(json & tools);
+
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(
     const llama_vocab * vocab,
