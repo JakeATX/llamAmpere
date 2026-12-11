@@ -280,6 +280,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-tfsrv.cpp) # --heat-gate (#236) + receipt (#230) unit tests
     target_include_directories(test-server-tfsrv PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-tfsrv PRIVATE server-context)
+    llama_build_and_test(test-server-sortkeys.cpp) # SORTKEYS tool schema key sort
+    target_include_directories(test-server-sortkeys PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-sortkeys PRIVATE server-context)
     llama_build_and_test(test-prompt-cache-disk.cpp)
     target_include_directories(test-prompt-cache-disk PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-prompt-cache-disk PRIVATE server-context)
