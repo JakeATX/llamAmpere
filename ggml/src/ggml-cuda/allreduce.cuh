@@ -50,6 +50,8 @@ GGML_BACKEND_API size_t ggml_cuda_ar_pipeline_p2p_vram_bytes(const ggml_cuda_ar_
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_l2pf(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_fuse_norm(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_tag3(const ggml_cuda_ar_pipeline * pipeline);
+// [TSP35-POOL8] slot ring size: > 0 = event-wait pool (cudaStreamWaitEvent), < 0 = host-sync ring of -n slots, 0 = no pipeline
+GGML_BACKEND_API int  ggml_cuda_ar_pipeline_pool_size(const ggml_cuda_ar_pipeline * pipeline);
 
 // Launch & epoch-reset counters for test engagement verification.
 GGML_BACKEND_API uint64_t ggml_cuda_ar_fuse_norm_launch_count();

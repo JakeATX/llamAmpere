@@ -450,9 +450,9 @@ static constexpr size_t GGML_CUDA_AR_MAX_BYTES = 1024 * 1024; // 1 MB
 // Cap chunked staging at 32 MiB per device (matching COPY_MAX_BYTES) -> max 32 slots.
 static constexpr size_t GGML_CUDA_AR_POOL_MAX_BYTES_PER_DEV = 32 * 1024 * 1024;
 
-// Number of slots in the event / arrival ring: 2 in stock mode, 3 when
-// GGML_CUDA_TS_AR_POOL=<n> (default 8; 0 = legacy 2-slot host-sync ring): n staging slots with non-blocking
-// cudaStreamWaitEvent slot reuse. Lockstep uses its 3-slot device counter ring unless raised.
+// Number of slots in the event / arrival ring. GGML_CUDA_TS_AR_POOL=<n> (default 8): n staging slots with non-blocking
+// cudaStreamWaitEvent slot reuse; 0 (or off/no/false) = legacy 2-slot ring guarded by a host cudaEventSynchronize.
+// Lockstep keeps its 3-slot staging and device counter ring (the pool only sizes its counters).
 static constexpr int GGML_CUDA_AR_POOL_SIZE_STOCK = 2;
 static constexpr int GGML_CUDA_AR_POOL_SIZE_MAX   =
     static_cast<int>(GGML_CUDA_AR_POOL_MAX_BYTES_PER_DEV / GGML_CUDA_AR_MAX_BYTES);
@@ -864,7 +864,13 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // event syncs per round), so it could queue at most ~2 subgraphs ahead of the GPUs. The pool guards slot reuse
     // with cudaStreamWaitEvent instead (same kernels, same sums, same bytes). GGML_CUDA_TS_AR_POOL=0 restores the 2-slot
     // host-sync ring; any other value sets the pool size (clamped to [min, GGML_CUDA_AR_POOL_SIZE_MAX]).
-    const int64_t req_pool = ggml_cuda_ar_env_i64("GGML_CUDA_TS_AR_POOL", 8);
+    const int64_t req_pool = [] {
+        const char * v = getenv("GGML_CUDA_TS_AR_POOL");
+        if (v != nullptr && (strcmp(v, "off") == 0 || strcmp(v, "no") == 0 || strcmp(v, "false") == 0)) {
+            return (int64_t) 0;
+        }
+        return ggml_cuda_ar_env_i64("GGML_CUDA_TS_AR_POOL", 8);
+    }();
     p->async_slot_wait     = req_pool > 0;
     p->pool_size           = p->async_slot_wait
         ? static_cast<int>(std::min<int64_t>(GGML_CUDA_AR_POOL_SIZE_MAX, std::max<int64_t>(min_pool, req_pool)))
@@ -2534,6 +2540,10 @@ bool ggml_cuda_ar_pipeline_is_fuse_norm(const ggml_cuda_ar_pipeline * p) {
     return p != nullptr && p->fuse_norm && (p->tag3_fn_ready || p->fn_ring_ready || p->lockstep || p->p2p.enabled);
 }
 
+int ggml_cuda_ar_pipeline_pool_size(const ggml_cuda_ar_pipeline * p) {
+    return p ? (p->async_slot_wait ? p->pool_size : -p->pool_size) : 0;
+}
+
 bool ggml_cuda_ar_pipeline_is_tag3(const ggml_cuda_ar_pipeline * p) {
     return p != nullptr && p->tag3 && p->tag3_ar_ready;
 }
@@ -3273,6 +3283,10 @@ bool ggml_cuda_ar_pipeline_is_l2pf(const ggml_cuda_ar_pipeline *) {
 bool ggml_cuda_ar_pipeline_is_fuse_norm(const ggml_cuda_ar_pipeline *) {
     return false;
 }
+int ggml_cuda_ar_pipeline_pool_size(const ggml_cuda_ar_pipeline *) {
+    return 0;
+}
+
 bool ggml_cuda_ar_pipeline_is_tag3(const ggml_cuda_ar_pipeline *) {
     return false;
 }

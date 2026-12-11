@@ -4741,8 +4741,13 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    // Verify the shipped default AllReduce config: Q8 wire and the AR pool are opt-in (flag-off since 9d9b25ebf),
-    // so with the variables unset the pipeline must NOT use the lossy Q8 wire.
+    // [TSP35-POOL8] the legacy arm above (GGML_CUDA_TS_AR_POOL=0) must be the 2-slot host-sync ring
+    if (ggml_cuda_ar_pipeline_pool_size(p_stock) != -2) {
+        std::fprintf(stderr, "FAIL: GGML_CUDA_TS_AR_POOL=0 pool size %d, want -2 (2-slot host-sync ring)\n", ggml_cuda_ar_pipeline_pool_size(p_stock));
+        return 1;
+    }
+    // Verify the shipped default AllReduce config: the Q8 wire is opt-in (flag-off since 9d9b25ebf), so with the
+    // variables unset the pipeline must NOT use the lossy Q8 wire; the 8-slot event-wait pool is ON by default (TSP35).
     set_env_var("GGML_CUDA_AR_Q8", nullptr);
     set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
     set_env_var("GGML_CUDA_AR_Q8_THRESHOLD", nullptr);
@@ -4755,7 +4760,19 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "FAIL: default pipeline init failed or opt-in AR feature active by default\n");
         return 1;
     }
+    if (ggml_cuda_ar_pipeline_pool_size(p_def) != 8) {
+        std::fprintf(stderr, "FAIL: default pool size %d, want 8 (event-wait pool on by default)\n", ggml_cuda_ar_pipeline_pool_size(p_def));
+        return 1;
+    }
     ggml_cuda_ar_pipeline_free(p_def);
+    set_env_var("GGML_CUDA_TS_AR_POOL", "off");
+    ggml_cuda_ar_pipeline * p_off = ggml_cuda_ar_pipeline_init(devs, 2);
+    if (!p_off || ggml_cuda_ar_pipeline_pool_size(p_off) != -2) {
+        std::fprintf(stderr, "FAIL: GGML_CUDA_TS_AR_POOL=off pool size %d, want -2\n", p_off ? ggml_cuda_ar_pipeline_pool_size(p_off) : 0);
+        return 1;
+    }
+    ggml_cuda_ar_pipeline_free(p_off);
+    set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
 
     // Arm B / C pipeline: lockstep (GGML_CUDA_AR_LOCKSTEP=1, GGML_CUDA_TS_AR_POOL=0), FP32 wire, chunked < 1 MiB.
     set_env_var("GGML_CUDA_AR_Q8", "0");
