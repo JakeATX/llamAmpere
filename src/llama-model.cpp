@@ -2531,6 +2531,15 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
+    // looped core (qwen35 / qwen4exp loop.count T > 1): the pass slots run the core layers' weights under their own
+    // KV / recurrent-state slots, which the -sm tensor split map does not know (it looks weights up by slot index), so a
+    // tensor-split load would abort. Refuse with a named reason; llama-server's automatic 2-GPU tensor split skips these
+    // files and keeps the layer split.
+    if (n_layer_loop_slots > 0 && split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        throw std::runtime_error(format("-sm tensor does not support looped-core files yet (%u pass slots); "
+                "use -sm layer, or LLAMA_LOOP_PASSES=1 for the stock single-pass model", n_layer_loop_slots));
+    }
+
     pimpl->n_bytes = ml.n_bytes;
 
     pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();

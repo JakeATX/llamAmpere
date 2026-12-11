@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -65,6 +66,18 @@ bool auto1_model_ok(const std::string & path, std::string & arch_out) {
         }
         if (dense && !auto1_arch_allowed(arch_out)) {
             dense = false;
+        }
+        // looped-core files run more than one pass unless LLAMA_LOOP_PASSES=1: -sm tensor refuses them (llama-model.cpp)
+        if (dense && gguf_find_key(g, (arch_out + ".loop.start").c_str()) >= 0) {
+            const char * lp = getenv("LLAMA_LOOP_PASSES");
+            const int64_t kc = gguf_find_key(g, (arch_out + ".loop.count").c_str());
+            uint32_t passes = (kc >= 0 && gguf_get_kv_type(g, kc) == GGUF_TYPE_UINT32) ? gguf_get_val_u32(g, kc) : 2;
+            if (lp != nullptr && lp[0] != '\0') {
+                passes = (uint32_t) std::max(0, atoi(lp));
+            }
+            if (passes > 1) {
+                dense = false;
+            }
         }
         if (dense) {
             const int64_t kn = gguf_find_key(g, (arch_out + ".embedding_length").c_str());
