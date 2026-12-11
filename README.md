@@ -181,7 +181,7 @@ on, 6 runs per engine. A different prompt set from ¹, so the two are not compar
 
 llamAmpere runs on stock NVIDIA drivers. These two community projects unlock more of an Ampere GeForce card, and llamAmpere picks up the extra speed when they are present:
 
-- **[Zagitta/gpu-unlock](https://github.com/Zagitta/gpu-unlock)**: full-rate FP16/BF16 tensor-core math with FP32 accumulate on GeForce Ampere (on our RTX 3090s, BF16 went from about 87 to 157 TFLOPS). llamAmpere's dense BF16/FP16 prompt kernels use it automatically. Linux only; setup is a kernel module plus one boot setting, and the stock driver stays as it is.
+- **[Zagitta/gpu-unlock](https://github.com/Zagitta/gpu-unlock)**: full-rate FP16/BF16 tensor-core math with FP32 accumulate on GeForce Ampere (on our RTX 3090s at a 300 W power limit, BF16 with FP32 accumulate went from about 87 to about 110 TFLOPS). llamAmpere's dense BF16/FP16 prompt kernels use it automatically. Linux only; setup is a kernel module plus one boot setting, and the stock driver stays as it is.
 - **[aikitoria/open-gpu-kernel-modules](https://github.com/aikitoria/open-gpu-kernel-modules)** (P2P, based on tinygrad's patch): direct card-to-card transfers between GeForce cards, which speeds up the sync step of `-sm tensor` on 2 cards. In llamAmpere it is opt-in. It is a bigger change than gpu-unlock: Linux only, you build and install a patched open kernel driver that must match your driver version exactly, it needs Resizable BAR in the BIOS and usually IOMMU off, and it has to be rebuilt after driver or kernel updates. Windows can't use it.
 
 ## License and credits
