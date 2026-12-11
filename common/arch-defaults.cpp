@@ -202,6 +202,17 @@ R"ARCHJSON(
         {"env": "LLAMA_INK_STREAM_DIRECT",            "off": "0",    "why": "direct H2D streamed expert copies from page-locked host memory on small cards (default ON for qwen4exp)"},
         {"env": "LLAMA_MTP_KEEP_GPU",                 "off": "0",    "why": "keep MTP nextn layer on GPU under --cpu-moe / small-card fit (default ON)"}
       ],
+      "env_exceptions": [
+        {"env": "LLAMA_UB_SMALL_CARD_CAP", "value": "0", "setter": "spec-defaults.cpp", "by": "MTPSHORT",
+         "when": "1 slot, slot context <= LLAMA_QWEN4_MTP_CTX_MAX (163840), 24 GB class, DFlash 2 companion beside the model, variable unset",
+         "why": "the gated MTPSHORT config is built-in MTP + ub 4096 (G15a/G17/G19/G21 vs v0.8.2.2/v0.8.2.3, exact MTP; strict mb pending G23); with ~5 GB free after weights the free-MiB cap cuts the ub ladder ceiling to 2048; logged at boot; LLAMA_QWEN4_MTP_CTX_MAX=0 turns MTPSHORT off"},
+        {"env": "LLAMA_UB_SMALL_CARD_CAP", "value": "0", "setter": "spec-defaults.cpp", "by": "MTPUB",
+         "when": "auto-picked 1-slot built-in MTP (any qwen4exp file with an MTP head, gated on Qwen4-35B-A3B 24gb_hq only), no DFlash 2 companion beside the model, -c given and <= LLAMA_QWEN4_MTP_CTX_MAX (163840), one 24 GB-class GPU, variable unset",
+         "why": "same ub 4096 ceiling as MTPSHORT so prompt speed does not depend on the companion file (G23 model_only dir ub 2048 vs MTPSHORT 4096: prefill ~+9%); gate G23d/G23f/G23e; logged at boot; LLAMA_QWEN4_MTP_CTX_MAX=0 turns it off"},
+        {"env": "LLAMA_UB_SMALL_CARD_CAP", "value": "0", "setter": "spec-defaults.cpp", "by": "DF2UBCTX",
+         "when": "opt-in only: LLAMA_QWEN4_DF2_UB_CTX_MAX set and slot context <= it, variable unset",
+         "why": "flag-off DF2UBCTX keeps ub 4096 with DFlash 2 at short slot contexts; logged at boot"}
+      ],
       "apply_env": [
         {"env": "GGML_CUDA_Q4P_HC",                   "value": "1",    "why": "fused HC projection kernels (exact with HC_EXACT=1)"},
         {"env": "GGML_CUDA_Q4P_HC_EXACT",             "value": "1",    "why": "bit-exact HC accumulation"},
