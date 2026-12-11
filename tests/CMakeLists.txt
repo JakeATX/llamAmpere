@@ -307,6 +307,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     llama_build_and_test(test-tsplit-half-sync.cpp LABEL behavior)
     target_include_directories(test-tsplit-half-sync PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+    llama_build_and_test(test-tsplit-rotblk.cpp LABEL behavior)
+    target_include_directories(test-tsplit-rotblk PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
