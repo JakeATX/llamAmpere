@@ -1558,6 +1558,7 @@ static uint64_t test_wire_q8(
         { "F32_ce_1536K",   GGML_TYPE_F32,  393216,  "65536"   },
         { "F16_ce_1536K",   GGML_TYPE_F16,  393216,  "65536"   },
         { "BF16_ce_1536K",  GGML_TYPE_BF16, 393216,  "65536"   },
+        { "F32_ce_odd",     GGML_TYPE_F32,  393217,  "65536"   }, // copy-engine path with a padded tail block
     };
 
     for (const auto & qc : cases) {
@@ -1647,8 +1648,8 @@ static uint64_t test_wire_q8(
             }
 
             total_diffs += diffs;
-            std::printf("UNIT wire_q8 %s ls=%d bitdiff %llu rel_rmse %.5f\n",
-                        qc.name, ls, (unsigned long long) diffs, rel_rmse);
+            std::printf("UNIT wire_q8 %s ls=%d rot32=%d bitdiff %llu rel_rmse %.5f\n",
+                        qc.name, ls, ggml_cuda_ar_q8_rot_enabled() ? 1 : 0, (unsigned long long) diffs, rel_rmse);
             std::fflush(stdout);
             ggml_cuda_ar_pipeline_free(p_q8);
         }

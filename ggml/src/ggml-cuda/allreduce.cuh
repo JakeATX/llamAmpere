@@ -44,6 +44,7 @@ GGML_BACKEND_API bool ggml_cuda_ar_allreduce_l2pf(
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_lockstep(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_p2p(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_q8(const ggml_cuda_ar_pipeline * pipeline);
+GGML_BACKEND_API bool ggml_cuda_ar_q8_rot_enabled(); // GGML_CUDA_AR_Q8_ROT=1: rotated Q8 wire (allreduce-wire-q8.cu)
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_mapped(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API size_t ggml_cuda_ar_pipeline_p2p_vram_bytes(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_l2pf(const ggml_cuda_ar_pipeline * pipeline);
