@@ -121,7 +121,10 @@ inline std::vector<double> transpose(const std::vector<double> & A, int D) {
 inline std::vector<double> hadamard(int D) {
     std::vector<double> H((size_t) D*D);
     const double s = 1.0/std::sqrt((double) D);
-    for (int i = 0; i < D; ++i) for (int j = 0; j < D; ++j) { H[(size_t) i*D + j] = (__builtin_popcount(i & j) & 1) ? -s : s; }
+    for (int i = 0; i < D; ++i) for (int j = 0; j < D; ++j) {
+        int par = 0; for (unsigned b = (unsigned) (i & j); b; b &= b - 1) { par ^= 1; } // parity of i & j (portable)
+        H[(size_t) i*D + j] = par ? -s : s;
+    }
     return H;
 }
 

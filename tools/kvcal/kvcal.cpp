@@ -5,6 +5,8 @@
 //            sum k, sum k k^T (post-RoPE K), sum q q^T (post-RoPE Q of the head's query group) and sum v v^T, read from
 //            the graph's Qcur/Kcur/Vcur nodes through the eval callback (no runtime change). Qwen 3.5/3.6 naming
 //            (kvcal-capture.h); head dim 256 only (the loader's limit); other naming, e.g. Gemma 4, stops with an error.
+//            Statistics are post-RoPE over positions 0..c-1: slow RoPE channels barely turn there, so judge a file
+//            with a deep-context KLD screen too, not only short windows.
 //   fit:     llama-kvcal fit --stats stats.kvcs -o model.sjwu [--ridge 0.05] [--only k|v] [--identity] [-t N]
 //            fits the transforms (see kvcal-fit.h) and prints the model error against the built-in Hadamard per layer.
 
@@ -16,6 +18,7 @@
 #include "kvcal-fit.h"
 
 #include <atomic>
+#include <cmath>
 #include <clocale>
 #include <cstdio>
 #include <cstdlib>
@@ -198,6 +201,17 @@ int main(int argc, char ** argv) {
     LOG_WRN("kvcal: collecting K/V/Q statistics over %d chunks of %d tokens (batch %d)\n", n_chunk, n_ctx, params.n_batch);
 
     common_batch batch(ctx);
+    {
+        // probe: one short decode fixes D and the KV head count before Q (n_head wide) arrives, then is discarded
+        batch.clear();
+        for (int k = 0; k < std::min(8, n_ctx); ++k) { batch.add(tokens[k], k, 0, false); }
+        batch.set_output(batch.size() - 1, true);
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) || g_col.D == 0) {
+            LOG_ERR("kvcal: probe decode found no Kcur/Vcur capture node: this model's graph names differ\n");
+            return 1;
+        }
+        g_col.layers.clear();
+    }
     for (int ch = 0; ch < n_chunk; ++ch) {
         llama_memory_clear(llama_get_memory(ctx), true);
         for (int p = 0; p < n_ctx; p += params.n_batch) {
@@ -230,6 +244,11 @@ int main(int argc, char ** argv) {
     for (auto & [il, L] : g_col.layers) {
         for (auto & h : L.heads) { kvcal::sym_fill(h.skk, g_col.D); kvcal::sym_fill(h.sqq, g_col.D); kvcal::sym_fill(h.svv, g_col.D); }
         out.push_back(std::move(L));
+    }
+    for (const auto & l : out) for (const auto & h : l.heads) for (const auto * m : { &h.skk, &h.sqq, &h.svv, &h.sk }) {
+        for (double x : *m) {
+            if (!std::isfinite(x)) { LOG_ERR("kvcal: non-finite statistics in layer %d (model output NaN/inf?); nothing written\n", l.il); return 1; }
+        }
     }
     if (!kvcal::write_stats(params.out_file, g_col.D, g_col.H, out)) {
         LOG_ERR("kvcal: cannot write %s\n", params.out_file.c_str());
