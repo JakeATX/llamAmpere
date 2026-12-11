@@ -4505,7 +4505,8 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     const buft_list_t * buft_list_layer = nullptr;
     if (tn.bid != -1) {
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
-        buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
+        const int bid = tn.bid == create_bid_from && create_bid_to >= 0 ? create_bid_to : tn.bid;
+        buft_list_layer = (size_t) bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(bid).buft_list : pimpl->dev_output.buft_list;
     }
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,

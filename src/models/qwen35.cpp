@@ -490,7 +490,11 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
             if (!ml.get_tensor_meta(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", loop_n_phys).str().c_str())) {
                 throw std::runtime_error("qwen35 loop: nextn_predict_layers = 1 but the MTP block is missing");
             }
+            // weights on the MTP slot's device (slot n_phys is a pass slot placed with its core layer under -sm layer)
+            create_bid_from = loop_n_phys;
+            create_bid_to   = n_layer;
             load_block_mtp(loop_n_phys);
+            create_bid_from = create_bid_to = -1;
             layers[n_layer] = layers[loop_n_phys];
         }
     }
