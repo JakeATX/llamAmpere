@@ -2785,6 +2785,16 @@ struct llama_model_qwen35 : public llama_model_base {
     int  loop_phys(int il) const {
         return il < loop_n_phys ? il : (int) loop_start + (il - loop_n_phys) % (int) (loop_end - loop_start);
     }
+    // fork (LOOPSPLIT): -sm layer places each pass slot with the core layer whose weights it shares (llama-model.cpp);
+    // trunk, MTP and loop-off slots map to themselves (the MTP weights, loaded under file index n_phys, are created on
+    // slot n_layer's device: create_bid_from/to in load_arch_tensors)
+    int32_t layer_weight_slot(int32_t il) const override {
+        const int nc = (int) (loop_end - loop_start);
+        if (!loop_on() || il < loop_n_phys || il >= loop_n_phys + ((int) loop_T - 1)*nc) {
+            return il;
+        }
+        return loop_phys(il);
+    }
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
@@ -2988,6 +2998,8 @@ struct llama_model_qwen4exp : public llama_model_base {
         }
         return (int) loop_start + (il - loop_n_phys) % nc;
     }
+    // fork (LOOPSPLIT): -sm layer places each pass slot with the core layer whose weights it shares (llama-model.cpp)
+    int32_t layer_weight_slot(int32_t il) const override { return loop_phys(il); }
     void loop_copy_slot(int dst, int src);
 
     struct graph : public llm_build_delta_net_base {

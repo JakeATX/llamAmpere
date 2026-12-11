@@ -2590,6 +2590,15 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
+    // looped core (qwen35 / qwen4exp loop.count T > 1): the pass slots run the core layers' weights under their own
+    // KV / recurrent-state slots, which the -sm tensor split map does not know (it looks weights up by slot index), so a
+    // tensor-split load would abort. Refuse with a named reason; llama-server's automatic 2-GPU tensor split skips these
+    // files and keeps the layer split.
+    if (n_layer_loop_slots > 0 && split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        throw std::runtime_error(format("-sm tensor does not support looped-core files yet (%u pass slots); "
+                "use -sm layer, or LLAMA_LOOP_PASSES=1 for the stock single-pass model", n_layer_loop_slots));
+    }
+
     pimpl->n_bytes = ml.n_bytes;
 
     pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();
@@ -3745,6 +3754,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    // fork (LOOPSPLIT): a looped file's MTP block runs at slot n_layer(); report where its weights landed vs that slot's device
+    if (n_layer_loop_slots > 0 && hparams.n_layer_nextn > 0 && !no_alloc() && (size_t) hparams.n_layer() < layers.size()) {
+        const int im = (int) hparams.n_layer();
+        const llama_layer & m = layers[im];
+        const ggml_tensor * w = m.wq ? m.wq : (m.wqkv ? m.wqkv : m.ffn_down);
+        if (w != nullptr && w->buffer != nullptr) {
+            ggml_backend_dev_t dw = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
+            ggml_backend_dev_t ds = pimpl->dev_layer.at(im).dev;
+            LLAMA_LOG_INFO("%s: [LOOPSPLIT] MTP block (slot %d) weights on %s, its KV and graph on %s%s\n", __func__, im,
+                    dw ? ggml_backend_dev_name(dw) : "?", ds ? ggml_backend_dev_name(ds) : "?",
+                    dw != ds ? " (MISMATCH: drafting crosses devices)" : "");
+        }
+    }
+
     load_tensors_hadamard();
 
     register_moe_bank();
@@ -4634,7 +4657,8 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     const buft_list_t * buft_list_layer = nullptr;
     if (tn.bid != -1) {
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
-        buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
+        const int bid = tn.bid == create_bid_from && create_bid_to >= 0 ? create_bid_to : tn.bid;
+        buft_list_layer = (size_t) bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(bid).buft_list : pimpl->dev_output.buft_list;
     }
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -41,7 +42,10 @@ static bool auto1_arch_allowed(const std::string & arch) {
     return arch == "qwen35" || arch == "qwen4exp";
 }
 
-bool auto1_model_ok(const std::string & path, std::string & arch_out) {
+bool auto1_model_ok(const std::string & path, std::string & arch_out, bool * looped_out = nullptr) {
+    if (looped_out) {
+        *looped_out = false;
+    }
     gguf_init_params gp = { /*no_alloc =*/ true, /*ctx =*/ nullptr };
     gguf_context * g = gguf_init_from_file(path.c_str(), gp);
     if (g == nullptr) {
@@ -65,6 +69,21 @@ bool auto1_model_ok(const std::string & path, std::string & arch_out) {
         }
         if (dense && !auto1_arch_allowed(arch_out)) {
             dense = false;
+        }
+        // looped-core files run more than one pass unless LLAMA_LOOP_PASSES=1: -sm tensor refuses them (llama-model.cpp)
+        if (dense && gguf_find_key(g, (arch_out + ".loop.start").c_str()) >= 0) {
+            const char * lp = getenv("LLAMA_LOOP_PASSES");
+            const int64_t kc = gguf_find_key(g, (arch_out + ".loop.count").c_str());
+            uint32_t passes = (kc >= 0 && gguf_get_kv_type(g, kc) == GGUF_TYPE_UINT32) ? gguf_get_val_u32(g, kc) : 2;
+            if (lp != nullptr && lp[0] != '\0') {
+                passes = (uint32_t) std::max(0, atoi(lp));
+            }
+            if (passes > 1) {
+                dense = false;
+                if (looped_out) {
+                    *looped_out = true;
+                }
+            }
         }
         if (dense) {
             const int64_t kn = gguf_find_key(g, (arch_out + ".embedding_length").c_str());
@@ -307,7 +326,7 @@ common_params make_replica_params(
 bool server_tsplit_auto1_env_enabled() { return tsplit_auto1_env_enabled(); }
 bool server_tsplit_auto1_params_ok(const common_params & p) { return auto1_params_ok(p); }
 bool server_tsplit_auto1_gpus_matched(const std::vector<server_tsplit_auto1_gpu> & gpus) { return auto1_gpus_matched(gpus); }
-bool server_tsplit_auto1_model_ok(const std::string & path, std::string & arch_out) { return auto1_model_ok(path, arch_out); }
+bool server_tsplit_auto1_model_ok(const std::string & path, std::string & arch_out, bool * looped_out) { return auto1_model_ok(path, arch_out, looped_out); }
 
 std::vector<ggml_backend_dev_t> server_replica_detect_gpu_devices(const common_params & params) {
     ggml_backend_load_all();
@@ -458,9 +477,31 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
         if (base_params.n_parallel < 2) {
             plan.reason = "single slot (-np 1)";
             std::string arch;
-            if (tsplit_auto1_env_enabled() && auto1_params_ok(base_params) && !auto1_rpc_registered() &&
-                    auto1_gpus_matched(tsplit_auto1_gpu_info(gpus)) &&
-                    auto1_model_ok(base_params.model.path, arch)) {
+            bool looped = false;
+            const bool auto1_base = tsplit_auto1_env_enabled() && auto1_params_ok(base_params) && !auto1_rpc_registered() &&
+                    auto1_gpus_matched(tsplit_auto1_gpu_info(gpus));
+            if (auto1_base && !auto1_model_ok(base_params.model.path, arch, &looped) && looped) {
+                // looped-core file (more than one pass): -sm tensor refuses it; one slot on one GPU is the measured looped path
+                // (no cross-card hop per pass), so use it when it fits; otherwise keep the layer split (pass slots follow their
+                // core layer's device, LOOPSPLIT)
+                common_params p1 = base_params;
+                p1.devices = { gpus.front(), nullptr };
+                p1.split_mode = LLAMA_SPLIT_MODE_NONE;
+                if (common_fit_probe_single_gpu_replica(p1)) {
+                    plan.global_params.split_mode = LLAMA_SPLIT_MODE_NONE;
+                    plan.global_params.devices = { gpus.front(), nullptr };
+                    plan.reason = string_format("single slot, looped-core file (%s) fits one GPU: running on %s only "
+                                                "(-sm tensor does not support looped files yet; -sm layer spreads it over the GPUs)",
+                                                arch.c_str(), ggml_backend_dev_name(gpus.front()));
+                    SRV_INF("%s\n", plan.reason.c_str());
+                } else {
+                    plan.reason = string_format("single slot, looped-core file (%s) does not fit one GPU at this context: layer split",
+                                                arch.c_str());
+                    SRV_INF("%s\n", plan.reason.c_str());
+                }
+                return plan;
+            }
+            if (auto1_base && auto1_model_ok(base_params.model.path, arch)) {
                 common_params p1 = base_params;
                 p1.devices = { gpus.front(), nullptr };
                 p1.split_mode = LLAMA_SPLIT_MODE_NONE;

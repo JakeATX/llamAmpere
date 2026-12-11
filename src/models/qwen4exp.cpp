@@ -514,7 +514,11 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             }
         }
         loop_copy_slot(np, n_layer);
+        // weights on the MTP slot's device (slot np is a pass slot placed with its core layer under -sm layer)
+        create_bid_from = np;
+        create_bid_to   = n_layer;
         load_mtp(np);
+        create_bid_from = create_bid_to = -1;
         layers[n_layer] = layers[np];
         loop_copy_slot(np, loop_phys(np));
     }

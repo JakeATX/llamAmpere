@@ -1315,6 +1315,10 @@ struct llama_model {
     // core layer). -sm layer splits the devices over the physical layers and puts each repeat slot (KV, graph) on the
     // device of the layer it repeats; read in load_tensors, after load_arch_hparams.
     virtual int32_t layer_weight_slot(int32_t il) const { return il; }
+    // fork (LOOPSPLIT): while >= 0, create_tensor places block create_bid_from's weights on block create_bid_to's device
+    // (a looped file's MTP block loads under its file index, which is also the first pass slot, but runs at slot n_layer)
+    int32_t create_bid_from = -1;
+    int32_t create_bid_to   = -1;
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
 
     // optional, runs after the scale pass
