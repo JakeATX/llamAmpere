@@ -4748,7 +4748,7 @@ int main(int argc, char ** argv) {
     }
     // Verify the shipped default AllReduce config: the Q8 wire is opt-in (flag-off since 9d9b25ebf), so with the
     // variables unset the pipeline must NOT use the lossy Q8 wire; with GGML_CUDA_TS_AR_POOL unset the ring is the legacy
-    // 2-slot one (llama itself sets the variable to 8 for one-slot qwen4exp -sm tensor contexts, TSP35).
+    // 2-slot one (opt-in: set it to 8 to use the pool, TSP35).
     set_env_var("GGML_CUDA_AR_Q8", nullptr);
     set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
     set_env_var("GGML_CUDA_AR_Q8_THRESHOLD", nullptr);
