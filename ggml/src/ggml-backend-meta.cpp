@@ -2876,7 +2876,14 @@ struct ggml_backend_meta_context {
         // [TSP35-TESTAB] test-only (GGML_RUNTIME_SWITCH_FILE set): a file value GGML_META_PLAN_CACHE=0 runs the stock single-entry
         // path in the same process; any other value keeps the cache on (its size stays the one read at start). Production
         // never reads the switch.
-        static const bool rs_live = getenv("GGML_RUNTIME_SWITCH_FILE") != nullptr && getenv("GGML_RUNTIME_SWITCH_FILE")[0] != '\0';
+        static const bool rs_live = [] {
+            const char * f = getenv("GGML_RUNTIME_SWITCH_FILE");
+            const bool live = f != nullptr && f[0] != '\0';
+            if (live) {
+                GGML_LOG_INFO("[TSP35-TESTAB] test-only A/B switch live (GGML_RUNTIME_SWITCH_FILE=%s): plan cache on/off per call\n", f);
+            }
+            return live;
+        }();
         const bool ab_on = !rs_live || ggml_rs_get_int("GGML_META_PLAN_CACHE", plan_cache_n) != 0;
         if (rs_live && ab_on != plan_ab_last_on) {
             plan_ab_last_on = ab_on;
