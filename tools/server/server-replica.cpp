@@ -6,11 +6,16 @@
 #include "../../src/llama-ext.h" // llama_arch_from_string, llama_arch_supports_sm_tensor
 
 #include <algorithm>
+#include <map>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <utility>
+
+#if !defined(_WIN32)
+extern char ** environ; // TSP35 ONEGPU env snapshot (global scope: not inside the anonymous namespace)
+#endif
 
 namespace {
 
@@ -204,6 +209,44 @@ static bool onegpu_moe_model_ok(const std::string & path, std::string & arch_out
     return moe;
 }
 
+// TSP35 ONEGPU: whole-process environment snapshot, so a probe that applies the drafter defaults (which may set env
+// such as LLAMA_UB_SMALL_CARD_CAP) leaves no trace when the model does not fit one GPU and the layer split is kept
+static std::map<std::string, std::string> onegpu_env_snapshot() {
+    std::map<std::string, std::string> out;
+#if defined(_WIN32)
+    char ** env = _environ;
+#else
+    char ** env = environ;
+#endif
+    for (char ** e = env; e != nullptr && *e != nullptr; ++e) {
+        const char * eq = std::strchr(*e, '=');
+        if (eq != nullptr && eq != *e) {
+            out.emplace(std::string(*e, eq - *e), std::string(eq + 1));
+        }
+    }
+    return out;
+}
+
+static void onegpu_env_restore(const std::map<std::string, std::string> & before) {
+    const auto now = onegpu_env_snapshot();
+    for (const auto & kv : now) {
+        if (before.find(kv.first) == before.end()) {
+            common_set_env(kv.first, std::string()); // set by the probe: unset it again
+        }
+    }
+    for (const auto & kv : before) {
+        auto it = now.find(kv.first);
+        if (it == now.end() || it->second != kv.second) {
+            common_set_env(kv.first, kv.second);
+        }
+    }
+}
+
+// all layers on the GPU: -ngl unset/auto (< 0) or above the block count (n_layer 0 = unknown -> only < 0 passes)
+static bool onegpu_ngl_ok(int32_t n_gpu_layers, uint32_t n_layer) {
+    return n_gpu_layers < 0 || (n_layer > 0 && n_gpu_layers > (int32_t) n_layer);
+}
+
 bool replica_auto_env_enabled() {
     const std::string v = common_get_env("LLAMA_REPLICA_AUTO");
     if (v.empty()) {
@@ -373,6 +416,7 @@ bool server_tsplit_auto1_params_ok(const common_params & p) { return auto1_param
 bool server_tsplit_auto1_gpus_matched(const std::vector<server_tsplit_auto1_gpu> & gpus) { return auto1_gpus_matched(gpus); }
 bool server_tsplit_auto1_model_ok(const std::string & path, std::string & arch_out, bool * looped_out) { return auto1_model_ok(path, arch_out, looped_out); }
 bool server_onegpu_auto_env_enabled() { return onegpu_auto_env_enabled(); }
+bool server_onegpu_ngl_ok(int32_t n_gpu_layers, uint32_t n_layer) { return onegpu_ngl_ok(n_gpu_layers, n_layer); }
 bool server_onegpu_params_ok(const common_params & p) { return onegpu_params_ok(p); }
 bool server_onegpu_moe_model_ok(const std::string & path, std::string & arch_out, uint32_t * n_layer_out) { return onegpu_moe_model_ok(path, arch_out, n_layer_out); }
 
@@ -568,21 +612,26 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
                     onegpu_params_ok(base_params) && !auto1_rpc_registered() &&
                     auto1_gpus_matched(tsplit_auto1_gpu_info(gpus)) &&
                     onegpu_moe_model_ok(base_params.model.path, arch, &n_layer) &&
-                    (base_params.n_gpu_layers < 0 || (n_layer > 0 && base_params.n_gpu_layers > (int32_t) n_layer))) {
+                    onegpu_ngl_ok(base_params.n_gpu_layers, n_layer)) {
                 // TSP35 ONEGPU: a 1-slot qwen4exp MoE file that fits one GPU runs on that GPU alone instead of the default
-                // layer split (AUTO1 -sm tensor excludes MoE files). Measured on Qwen4-35B-A3B 1u 100K: 2 visible cards
-                // (layer split) 130-141 tok/s vs one card 310-321 on a rented 2x3090 box; Taichi check row OG35.
-                // Scope: exactly 2 matched local GPUs (as AUTO1), nothing pinned, all layers on GPU. The probe sees the
-                // drafter the load will use: the family default first (DFlash 2 companion or the MTP head), then the MTP
-                // fallback the load-time fit takes when DFlash 2 does not fit (same order as the replica path).
+                // layer split (AUTO1 -sm tensor excludes MoE files): Qwen4-35B-A3B 1u 100K, Taichi row OG35, about 1.5-1.8x
+                // the layer split. Scope: exactly 2 matched local GPUs (as AUTO1), nothing pinned, all layers on GPU. The
+                // probe sees the drafter the load will use: the family default first (DFlash 2 companion or the MTP head),
+                // then the MTP fallback the load-time fit takes when DFlash 2 does not fit (same order as the replica path);
+                // the environment it touches is restored when the model does not fit.
                 common_params p1 = base_params;
                 p1.devices = { gpus.front(), nullptr };
                 p1.split_mode = LLAMA_SPLIT_MODE_NONE;
-                bool fits = common_speculative_apply_model_default(p1) && common_fit_probe_single_gpu_replica(p1);
-                if (!fits && p1.speculative.auto_qwen4_dflash2) {
+                const auto env_before = onegpu_env_snapshot();
+                const bool spec_ok = common_speculative_apply_model_default(p1);
+                bool fits = spec_ok && common_fit_probe_single_gpu_replica(p1);
+                if (spec_ok && !fits && p1.speculative.auto_qwen4_dflash2) {
                     common_params p1m = p1;
                     common_speculative_fallback_qwen4_mtp(p1m);
                     fits = common_fit_probe_single_gpu_replica(p1m);
+                }
+                if (!fits) {
+                    onegpu_env_restore(env_before);
                 }
                 if (fits) {
                     plan.global_params.split_mode = LLAMA_SPLIT_MODE_NONE;
@@ -592,8 +641,11 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
                                                 arch.c_str(), ggml_backend_dev_name(gpus.front()),
                                                 base_params.n_ctx == 0 ? "; no -c given: context is sized for one GPU" : "");
                 } else {
-                    plan.reason = string_format("single slot, MoE model (%s) with its drafter does not fit one GPU at this "
-                                                "context: layer split", arch.c_str());
+                    plan.reason = spec_ok
+                            ? string_format("single slot, MoE model (%s) with its drafter does not fit one GPU at this "
+                                            "context: layer split", arch.c_str())
+                            : string_format("single slot, MoE model (%s): drafter defaults could not be resolved for one "
+                                            "GPU: layer split", arch.c_str());
                 }
                 SRV_INF("[TSP35-ONEGPU] %s\n", plan.reason.c_str());
             }

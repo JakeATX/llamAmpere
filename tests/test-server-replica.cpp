@@ -442,6 +442,14 @@ static void test_onegpu_eligibility() {
         p.tensor_buft_overrides.push_back({ nullptr, nullptr });
         CHECK(!server_onegpu_params_ok(p));
     }
+    CHECK( server_onegpu_ngl_ok(-1, 40));
+    CHECK( server_onegpu_ngl_ok(-2, 40));
+    CHECK( server_onegpu_ngl_ok(99, 40));
+    CHECK( server_onegpu_ngl_ok(41, 40));
+    CHECK(!server_onegpu_ngl_ok(40, 40));   // block count only: output layer stays off the GPU
+    CHECK(!server_onegpu_ngl_ok(20, 40));   // partial offload
+    CHECK(!server_onegpu_ngl_ok(99, 0));    // unknown block count: only auto passes
+    CHECK( server_onegpu_ngl_ok(-1, 0));
     std::string arch;
     const std::string moe4    = write_meta_gguf("og-moe4",    "qwen4exp", 256, false);
     const std::string q4dense = write_meta_gguf("og-q4dense", "qwen4exp",  -1, false);
