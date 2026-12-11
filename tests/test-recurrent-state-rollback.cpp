@@ -4,6 +4,7 @@
 #include "llama.h"
 
 #include "../src/llama-context.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-io.h"
 #include "../src/llama-memory.h"
 #include "../src/llama-memory-hybrid-idx.h"
@@ -1697,6 +1698,100 @@ static bool test_single_seq_reserve(const common_params & params, llama_model * 
     return true;
 }
 
+static bool test_live_kv_fork(llama_context * ctx, const llama_model * model) {
+    if (!llama_kv_cow_enabled(ctx)) {
+        fprintf(stderr, "live KV fork: requires the CUDA Qwen4 CoW configuration\n");
+        return false;
+    }
+    const auto * vocab = llama_model_get_vocab(model);
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+    const auto prompt = common_tokenize(vocab, "The following is a list of words: apple", true, false);
+    auto * memory = llama_get_memory(ctx);
+    const llama_pos prefix_size = std::max<llama_pos>(12007, 2*llama_n_batch(ctx) + 7);
+    const auto prefill = [&](llama_seq_id seq) {
+        for (llama_pos pos = 0; pos < prefix_size;) {
+            const int count = std::min<llama_pos>(llama_n_batch(ctx), prefix_size - pos);
+            llama_batch batch = llama_batch_init(count, 0, 1);
+            for (int i = 0; i < count; ++i) {
+                const llama_pos index = pos + i;
+                common_batch_add(batch, index < (llama_pos) prompt.size() ? prompt[index] : prompt.back(),
+                        index, {seq}, i + 1 == count);
+            }
+            const bool ok = llama_decode(ctx, batch) == 0;
+            llama_batch_free(batch);
+            if (!ok) {
+                return false;
+            }
+            pos += count;
+        }
+        return true;
+    };
+    const auto suffix = common_tokenize(vocab, " red green blue gold", false, false);
+    if (prompt.empty() || suffix.size() < 2) {
+        return false;
+    }
+
+    for (llama_seq_id released : {0, 1}) {
+        llama_memory_clear(memory, true);
+        if (!prefill(0)) {
+            return false;
+        }
+        llama_memory_seq_cp(memory, 0, 1, -1, -1);
+        if (!llama_memory_update(ctx)) {
+            return false;
+        }
+        llama_batch batch = llama_batch_init(2, 0, 1);
+        for (llama_seq_id seq : {0, 1}) {
+            common_batch_add(batch, suffix[seq], prefix_size, {seq}, true);
+        }
+        const bool ok = llama_decode(ctx, batch) == 0;
+        llama_batch_free(batch);
+        if (!ok) {
+            return false;
+        }
+        std::vector<float> mixed[2];
+        for (llama_seq_id seq : {0, 1}) {
+            const float * logits = llama_get_logits_ith(ctx, seq);
+            if (!logits) {
+                return false;
+            }
+            mixed[seq].assign(logits, logits + n_vocab);
+        }
+        const llama_seq_id survivor = 1 - released;
+        if (!llama_memory_seq_rm(memory, released, -1, -1) ||
+                !decode_one_seq(ctx, suffix[survivor], prefix_size + 1, survivor)) {
+            return false;
+        }
+        const float * survivor_logits = llama_get_logits_ith(ctx, 0);
+        if (!survivor_logits) {
+            return false;
+        }
+        const std::vector<float> after_release(survivor_logits, survivor_logits + n_vocab);
+
+        for (llama_seq_id seq : {0, 1}) {
+            llama_memory_clear(memory, true);
+            if (!prefill(seq) || !decode_one_seq(ctx, suffix[seq], prefix_size, seq)) {
+                return false;
+            }
+            const float * logits = llama_get_logits_ith(ctx, 0);
+            if (!logits || !logits_match({mixed[seq]}, {std::vector<float>(logits, logits + n_vocab)}, 0.02f, "live fork mixed suffix")) {
+                return false;
+            }
+            if (seq == survivor) {
+                if (!decode_one_seq(ctx, suffix[seq], prefix_size + 1, seq)) {
+                    return false;
+                }
+                logits = llama_get_logits_ith(ctx, 0);
+                if (!logits || !logits_match({after_release}, {std::vector<float>(logits, logits + n_vocab)}, 0.02f, "live fork survivor")) {
+                    return false;
+                }
+            }
+        }
+    }
+    fprintf(stderr, "live KV fork: divergent mixed suffixes and both release orders match independent replays\n");
+    return true;
+}
+
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
 
@@ -1717,6 +1812,10 @@ int main(int argc, char ** argv) {
     if (model == nullptr) {
         fprintf(stderr, "%s : failed to init model\n", __func__);
         return 1;
+    }
+
+    if (common_get_env("LLAMA_TEST_LIVE_KV_FORK") == "1") {
+        return test_live_kv_fork(llama_init->context(), model) ? 0 : 1;
     }
 
     if (!llama_model_is_recurrent(model) && !llama_model_is_hybrid(model)) {
