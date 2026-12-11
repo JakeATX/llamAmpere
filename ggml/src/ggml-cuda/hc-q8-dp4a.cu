@@ -955,7 +955,7 @@ k_hc_up_tf32(
 // =================================================================================================
 // IMMA2 Stage 0: 128-bit float4 loads + 8-lane-parallel 15-bit quant (ZERO packing shuffles!)
 // =================================================================================================
-// [P35-HCDPF] PF = true (GGML_CUDA_P35_HCD_PF=1, default off): before its own work every thread issues prefetch.global.L2 for
+// [P35-HCDPF] PF = true (GGML_CUDA_P35_HCD_PF=<min T>, used at T >= that, default off): before its own work every thread issues prefetch.global.L2 for
 // a grid-strided share of the next stage-1 weight bytes (pf_w0[0, pf_n0) and pf_w1[0, pf_n1), 128-byte lines), so the
 // ~2.3 MB of hc down weights are on their way into L2 while stage 0 runs (stage 1 cannot start its cp.async loads until
 // stage 0 ends). Hint only: no value or order changes, same bits. PF = false compiles the base kernel unchanged.
@@ -1569,7 +1569,7 @@ void ggml_cuda_q4_hc_q8_dp4a_down(ggml_backend_cuda_context & ctx, ggml_tensor *
         }
         // [P35-HCDPF] GGML_CUDA_P35_HCD_PF=<min T> (default unset/0 = off): stage 0 prefetches the stage-1 weights into L2 when
         // T >= min T (same bits). B14 (RTX 3090 bench): -0.31/-0.51/-0.64 us per call at T=3/4/5..8, but +0.05 at T=2 and +1.03 at
-        // T=1 (only 4*T stage-0 CTAs issue all ~18K line prefetches), so 3 is the useful setting; 1 = every width.
+        // T=1 (only 4*T stage-0 CTAs issue all ~18K line prefetches; this op path itself only runs at T >= 2), so 3 is the useful setting.
         static const int p35_hcd_pf_min_t = [] {
             const char * e = getenv("GGML_CUDA_P35_HCD_PF");
             const int v = e ? atoi(e) : 0;
