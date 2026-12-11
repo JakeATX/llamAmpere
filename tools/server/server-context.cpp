@@ -6042,7 +6042,10 @@ private:
         }
         tokens.resize(n_tokens);
 
-        const size_t n_checkpoints = std::count_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+        static const bool lean = common_get_env("LLAMA_EVAL_CACHE_LEAN") == "1";
+        const std::list<common_prompt_checkpoint> empty_checkpoints;
+        const auto & checkpoints = lean ? empty_checkpoints : slot.prompt.checkpoints;
+        const size_t n_checkpoints = std::count_if(checkpoints.begin(), checkpoints.end(),
                 [n_tokens](const common_prompt_checkpoint & c) { return c.n_tokens <= n_tokens; });
         std::vector<uint8_t> spec_state;
         common_speculative_get_state(spec.get(), slot.id, spec_state);
@@ -6055,7 +6058,7 @@ private:
         }
         const uint64_t index_budget = common_fit_eval_cache_ram_bytes(available_ram, fit_ram);
         std::string err;
-        if (!eval_cache->can_add(tokens, slot.prompt.checkpoints, spec_state.size(), err, n_tokens, index_budget)) {
+        if (!eval_cache->can_add(tokens, checkpoints, spec_state.size(), err, n_tokens, index_budget)) {
             SLT_ERR(slot, "eval cache: failed to add entry: %s\n", err.c_str());
             return false;
         }
@@ -6087,7 +6090,7 @@ private:
         }
 
         std::string out_id;
-        if (!eval_cache->add(tokens, slot.prompt.checkpoints, spec_state, has_dft, out_id, err, n_tokens, index_budget)) {
+        if (!eval_cache->add(tokens, checkpoints, spec_state, has_dft, out_id, err, n_tokens, index_budget)) {
             SLT_ERR(slot, "eval cache: failed to add entry: %s\n", err.c_str());
             return false;
         }
