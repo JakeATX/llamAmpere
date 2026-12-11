@@ -4519,7 +4519,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int>                    d16_cap;  // [n_seq] deep cap this round (0 = no deep pass possible)
     std::vector<uint8_t>                d16_deep; // [n_seq] this round went past the base depth
     std::vector<common_spec_deep16_est> d16_est;  // [n_seq] running top-1 products this round
-    uint64_t n_d16_checks = 0, n_d16_deep = 0, n_d16_deep_drafted = 0, n_d16_deep_acc = 0;
+    uint64_t n_d16_checks = 0, n_d16_deep = 0, n_d16_scored = 0, n_d16_deep_drafted = 0, n_d16_deep_acc = 0;
     bool     d16_logged   = false;
 
     // the adaptive controller's ceiling: DEEP16 bounds it at the base depth, so it climbs as with n_max = base
@@ -5181,8 +5181,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 c.reset(this->params.n_max, this->params.n_min_adaptive);
             }
         } else if (d16.on) {
-            if (d16.min >= (float) d16.base) {
-                SPC_WRN("[DEEP16] min est %.2f >= base %d: the estimate cannot reach it, no round goes deep\n", (double) d16.min, d16.base);
+            if (d16.min > (float) d16.base) {
+                SPC_WRN("[DEEP16] min est %.2f > base %d: the estimate cannot reach it, no round goes deep\n", (double) d16.min, d16.base);
             }
             if (!adaptive && d16.base < this->params.n_min) {
                 SPC_WRN("[DEEP16] base %d < --spec-draft-n-min %d with fixed depth: rounds stopped at the base are dropped\n",
@@ -5203,8 +5203,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (d16.on && n_d16_checks > 0) {
             LOG_WRN("[DEEP16] summary: rounds at base depth %d = %" PRIu64 ", deep = %" PRIu64 " (%.1f%%), deep drafted %.2f / accepted %.2f per round\n",
                     d16.base, n_d16_checks, n_d16_deep, 100.0 * (double) n_d16_deep / (double) n_d16_checks,
-                    n_d16_deep ? (double) n_d16_deep_drafted / (double) n_d16_deep : 0.0,
-                    n_d16_deep ? (double) n_d16_deep_acc / (double) n_d16_deep : 0.0);
+                    n_d16_scored ? (double) n_d16_deep_drafted / (double) n_d16_scored : 0.0,
+                    n_d16_scored ? (double) n_d16_deep_acc / (double) n_d16_scored : 0.0);
         }
 
         auto * ctx_dft = this->params.ctx_dft;
@@ -8284,6 +8284,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (d16.on && d16_deep[seq_id]) {
             d16_deep[seq_id] = 0;
             if (!is_other) {
+                n_d16_scored++;
                 n_d16_deep_drafted += (uint64_t) n_last[seq_id];
                 n_d16_deep_acc     += (uint64_t) std::min<int>(n_accepted, n_last[seq_id]);
             }
