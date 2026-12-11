@@ -511,8 +511,11 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         }
         CUDA_CHECK(cudaGetLastError());
     }
-    static std::atomic<int> noted{-1}; // once per log epoch (a muted fit probe no longer uses the line up)
-    if (ggml_log_once(noted)) {
+    // once per log epoch (a muted fit probe no longer uses the line up), and again whenever the attention branch changes
+    static std::atomic<int> noted{-1};
+    static std::atomic<int> noted_share{-100};
+    const bool new_epoch = ggml_log_once(noted);
+    if (noted_share.exchange(tile_share) != tile_share || new_epoch) {
         GGML_LOG_WARN("[INKSJD128] packed D128 SJ-KVaRN prefill: %d packed heads x 2 at D 128 (GQA %d), T %d, n_kv %d, %s rotation, KV %s, %d heads per group%s, attention branch %d (1/2/4/8 = MMA ncols2, 0 = int8 Q.K, -1 = INKGQA, -2 = direct)\n", P, g, T, n_kv, basis128 ? "graph 128-point" : rot ? "graph" : "fused", direct ? "direct" : reserved ? "reserved" : "pool", G, basis128 ? "" : kunrot ? ", K un-rotated (KUNROT)" : "",
             tile_share);
     }
