@@ -1677,6 +1677,10 @@ struct server_slot {
     bool prompt_checkpoint_restored = false;
     // [CKPLAN] id of the task whose checkpoint plan was logged
     int ckpt_plan_logged_task = -1;
+    // [CKREPLY] n_tokens of the prompt-end / reply-end checkpoints the last task left (-1 = none); the next task's
+    // common prefix is compared against them (hit / miss log). Kept across tasks, not cleared by reset().
+    int64_t ckreply_pend_n = -1;
+    int64_t ckreply_end_n  = -1;
     // [EVALFLAG] the slot holds an eval-cache entry restored for the current task: its full state is exactly the
     // state a cold prefill has at that token, so it continues from there without a context checkpoint
     bool eval_cache_restored = false;
@@ -8060,6 +8064,152 @@ private:
         return v;
     }
 
+    // [CKREPLY] LLAMA_CKPT_REPLY=1 (default off; needs LLAMA_CKPT_MSG, the default): a checkpoint at the prompt end
+    // (taken once the last prompt batch has run, before the first reply token is decoded: the next agent turn
+    // resumes there when its template re-renders the reply), one at the reply end (taken after the final response
+    // when the memory ends exactly at the slot's tokens), and a logits-tail rung 4 tokens before the prompt end
+    // (an exact resend resumes there). LLAMA_CKPT_TAIL=1 (default off): rungs LLAMA_CKPT_TAIL_TOKENS (default 64;
+    // at most two, comma separated) tokens before the prompt end. Under SJ-KVaRN all of them are exact checkpoints
+    // (open rows in the checkpoint), as the message-start ones, so no grid snap is needed. Neither kind is pinned or
+    // a message boundary: the existing count / byte eviction drops them first.
+    static bool ckpt_reply_on() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_CKPT_REPLY");
+            return e != nullptr && *e != '\0' && atoi(e) != 0;
+        }();
+        return on;
+    }
+
+    static const std::vector<int64_t> & ckpt_tail_offsets() {
+        static const std::vector<int64_t> v = [] {
+            std::vector<int64_t> r;
+            const char * t = getenv("LLAMA_CKPT_TAIL");
+            if (t != nullptr && *t != '\0' && atoi(t) != 0) {
+                const char * e = getenv("LLAMA_CKPT_TAIL_TOKENS");
+                std::string list = e && *e ? e : "64";
+                size_t start = 0;
+                while (start <= list.size() && r.size() < 2) {
+                    const size_t comma = list.find(',', start);
+                    const long long n = atoll(list.substr(start, comma == std::string::npos ? std::string::npos : comma - start).c_str());
+                    if (n > 0) {
+                        r.push_back((int64_t) std::min<long long>(n, 1LL << 24));
+                    }
+                    if (comma == std::string::npos) {
+                        break;
+                    }
+                    start = comma + 1;
+                }
+            }
+            if (ckpt_reply_on()) {
+                r.push_back(4); // logits tail of the prompt-end checkpoint
+            }
+            std::sort(r.begin(), r.end());
+            r.erase(std::unique(r.begin(), r.end()), r.end());
+            if (!r.empty()) {
+                std::string txt;
+                for (int64_t q : r) {
+                    txt += (txt.empty() ? "" : ",") + std::to_string(q);
+                }
+                LOG_INF("[CKREPLY] tail checkpoint rungs configured at prompt end minus %s tokens (LLAMA_CKPT_TAIL / LLAMA_CKPT_REPLY)\n", txt.c_str());
+            }
+            return r;
+        }();
+        return v;
+    }
+
+    // [CKREPLY] a checkpoint of the slot's whole token list (prompt end or reply end), when the memory ends exactly there
+    bool ckreply_take(server_slot & slot, const char * kind) {
+        const char * why = nullptr;
+        const int64_t n = slot.prompt.n_tokens();
+        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+        const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+        if (params_base.n_ctx_checkpoints <= 0 || !ckpt_msg_on()) {
+            why = "checkpoints or LLAMA_CKPT_MSG off";
+        } else if (!slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->is_child() ||
+                slot.task->is_stateless() || slot.task->params.warm) {
+            why = "task kind";
+        } else if (!(ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0)) {
+            why = "memory can be cut anywhere";
+        } else if (slot.prompt.tokens.has_media()) {
+            why = "media prompt";
+        } else if (!slot.spec_replay_prefix.empty()) {
+            why = "drafter ahead of the target (replay pending)";
+        } else if (n < ckpt_msg_min()) {
+            why = "shorter than LLAMA_CKPT_MSG_MIN";
+        } else if (n <= 0 || pos_min < 0 || pos_max + 1 != slot.prompt.tokens.pos_next()) {
+            why = "memory does not end at the slot's tokens";
+        } else {
+            for (const auto & cp : slot.prompt.checkpoints) {
+                if (cp.n_tokens == n && !cp.empty()) {
+                    why = "already checkpointed";
+                    break;
+                }
+            }
+        }
+        if (why != nullptr) {
+            SLT_INF(slot, "[CKREPLY] no %s checkpoint at n_tokens = %" PRId64 ": %s\n", kind, n, why);
+            return false;
+        }
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            SRV_WRN("[CKREPLY] reply checkpoints ENGAGED: first %s checkpoint at n_tokens = %" PRId64 " (LLAMA_CKPT_REPLY)\n", kind, n);
+        }
+        const bool sj_active = params_base.sj_kvarn_bits_k > 0 || params_base.speculative.draft.sj_kvarn;
+        create_checkpoint_at(slot, n, pos_min, pos_max, /*exact=*/ true, /*force_sj_exact=*/ sj_active);
+        const bool ok = !slot.prompt.checkpoints.empty() && slot.prompt.checkpoints.back().n_tokens == n;
+        SLT_INF(slot, "[CKREPLY] %s checkpoint at n_tokens = %" PRId64 " %s (total = %zu/%d)\n", kind, n,
+                ok ? "created" : "dropped (empty state)", slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints);
+        return ok;
+    }
+
+    // [CKREPLY] outcome of the prompt-end and reply-end checkpoints for the next prompt of the same slot: HIT = the
+    // resume restored that checkpoint; LIVE = the live state was reused (no checkpoint needed); UNUSABLE = the common
+    // prefix covers it but another checkpoint (or none) was used (e.g. an exact resend: one token must be evaluated);
+    // MISS = the common prefix ends before it (the template re-rendered the reply / prompt end)
+    size_t ckreply_n_hit[2]      = {0, 0};
+    size_t ckreply_n_live[2]     = {0, 0};
+    size_t ckreply_n_unusable[2] = {0, 0};
+    size_t ckreply_n_miss[2]     = {0, 0};
+
+    void ckreply_note_prefix(server_slot & slot, int64_t n_prefix, bool searched, int64_t used) {
+        const int64_t ns[2] = {slot.ckreply_pend_n, slot.ckreply_end_n};
+        static const char * const names[2] = {"prompt-end", "reply-end"};
+        for (int k = 0; k < 2; ++k) {
+            if (ns[k] <= 0) {
+                continue;
+            }
+            bool present = false;
+            for (const auto & cp : slot.prompt.checkpoints) {
+                present = present || (cp.n_tokens == ns[k] && !cp.empty());
+            }
+            if (!present && used != ns[k]) {
+                SLT_INF(slot, "[CKREPLY] %s checkpoint at %" PRId64 " no longer in the slot (evicted or slot reloaded), not counted\n",
+                        names[k], ns[k]);
+                continue;
+            }
+            const char * res;
+            if (used == ns[k]) {
+                res = "HIT";
+                ckreply_n_hit[k]++;
+            } else if (n_prefix < ns[k]) {
+                res = "MISS";
+                ckreply_n_miss[k]++;
+            } else if (!searched && n_prefix > 0) {
+                res = "LIVE";
+                ckreply_n_live[k]++;
+            } else {
+                res = "UNUSABLE";
+                ckreply_n_unusable[k]++;
+            }
+            SLT_INF(slot, "[CKREPLY] %s checkpoint at %" PRId64 " %s: common prefix %" PRId64 " of %d prompt tokens, resumed from %" PRId64 " "
+                    "(%s so far: %zu hit, %zu live, %zu unusable, %zu miss)\n", names[k], ns[k], res, n_prefix,
+                    slot.task ? slot.task->n_tokens() : -1, used, names[k],
+                    ckreply_n_hit[k], ckreply_n_live[k], ckreply_n_unusable[k], ckreply_n_miss[k]);
+        }
+        slot.ckreply_pend_n = -1;
+        slot.ckreply_end_n  = -1;
+    }
+
     // [CKPLAN] LLAMA_CKPT_PLAN (default ON; =0 restores the per-position rules): with message-start checkpoints on and a
     // plain KV cache (not SJ-KVaRN), the checkpoints of one prompt read are planned before the read: the system-end pin,
     // the last user and last assistant starts, the last LLAMA_CKPT_MSG_TAIL other message starts, and one per step
@@ -10649,6 +10799,9 @@ private:
 
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
                             const int n_prefix = n_past;
+                            // [CKREPLY] what the resume below used: a checkpoint search ran / the n_tokens restored
+                            bool    ckreply_searched = false;
+                            int64_t ckreply_used     = -1;
 
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
@@ -10745,6 +10898,7 @@ private:
                                 } else if (pos_min >= pos_min_thold || !live_ok) {
                                     // --cache-admission (default off): count the position-eligible checkpoints refused
                                     size_t n_ckpt_refused = 0;
+                                    ckreply_searched = true;
                                     // search for a context checkpoint
                                     const auto it = std::find_if(
                                         slot.prompt.checkpoints.rbegin(),
@@ -10824,6 +10978,7 @@ private:
                                             n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
                                             slot.prompt_checkpoint_restored = true;
                                             slot.loop_guard = {};
+                                            ckreply_used = it->n_tokens;
                                             SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024);
                                             if (ckpt_msg_on()) {
                                                 SLT_INF(slot, "[CKMSG] resume from checkpoint at n_tokens = %" PRId64 " (common prefix %d, n_past = %d, %d prompt tokens)\n",
@@ -10852,6 +11007,10 @@ private:
                                         n_past = 0;
                                     }
                                 }
+                            }
+
+                            if (slot.ckreply_pend_n > 0 || slot.ckreply_end_n > 0) {
+                                ckreply_note_prefix(slot, n_prefix, ckreply_searched, ckreply_used); // [CKREPLY]
                             }
 
                             {
@@ -11432,6 +11591,19 @@ private:
                         return false;
                     };
 
+                    // [CKREPLY] a tail rung: prompt end minus one of ckpt_tail_offsets() (LLAMA_CKPT_TAIL / LLAMA_CKPT_REPLY)
+                    auto ckpt_tail_spot = [&](int64_t pos) -> bool {
+                        if (pos <= 0 || pos >= n_task || pos < ckpt_msg_min_gap) {
+                            return false;
+                        }
+                        for (int64_t off : ckpt_tail_offsets()) {
+                            if (pos + off == n_task) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+
                     auto ckpt_msg_is_end_spot = [&](int64_t pos) -> bool {
                         if (pos <= 0 || pos >= n_task) {
                             return false;
@@ -11488,6 +11660,10 @@ private:
                             out_branch      = true;
                             out_force_exact = ckpt_msg_sj_exact;
                             return "msg";
+                        }
+                        if (ckpt_tail_spot(pos)) {
+                            out_force_exact = ckpt_msg_sj_exact; // [CKREPLY] exact under SJ-KVaRN: no grid snap
+                            return "tail";
                         }
                         const bool exact_spot = sj_align && sj_exact_spot(pos);
                         if (sj_align && !exact_spot && sj_kvarn_ckpt_floor((llama_pos) pos) != pos) {
@@ -11593,7 +11769,7 @@ private:
                             const int64_t pos = slot.prompt.n_tokens();
                             if (pos > 0 && pos < n_task &&
                                     ((batch.size() % n_ubatch == 0 && ckpt_plan_hit(pos, pos + n_ubatch) >= 0) ||
-                                     ckpt_msg_is_end_spot(pos)) && !ckpt_msg_has_existing(pos)) {
+                                     ckpt_msg_is_end_spot(pos) || ckpt_tail_spot(pos)) && !ckpt_msg_has_existing(pos)) {
                                 break;
                             }
                         } else if (do_checkpoint && ckpt_msg) {
@@ -11768,6 +11944,8 @@ private:
                                 ckpt_msg_branch = kind <= 3;
                             } else if (ckpt_msg_is_end_spot(n_tokens_start)) {
                                 ckpt_msg_reason = "end";
+                            } else if (ckpt_tail_spot(n_tokens_start)) {
+                                ckpt_msg_reason = "tail"; // [CKREPLY]
                             }
                             if (ckpt_msg_reason == nullptr && near_prompt_end && n_tokens_start > 0 &&
                                     (ckpt_msg_last_existing < 0 || n_tokens_start > ckpt_msg_last_existing)) {
@@ -11851,6 +12029,13 @@ private:
                             }
                             if (ckpt_msg_branch) {
                                 slot.prompt.checkpoints.back().branch = true;
+                            }
+                            if (ckpt_msg_reason != nullptr && strcmp(ckpt_msg_reason, "tail") == 0) {
+                                static std::atomic<bool> tail_logged{false};
+                                if (!tail_logged.exchange(true)) {
+                                    SLT_WRN(slot, "[CKREPLY] tail checkpoint ENGAGED: first rung at n_tokens = %" PRId64 " of %" PRId64 "\n",
+                                            slot.prompt.checkpoints.back().n_tokens, n_task);
+                                }
                             }
                             SLT_INF(slot, "[CKMSG] created checkpoint at n_tokens = %" PRId64 " (reason = %s, exact = %d, pinned = %d, total = %zu/%d)\n",
                                     slot.prompt.checkpoints.back().n_tokens,
@@ -13193,6 +13378,11 @@ private:
 
                 GGML_ASSERT(slot.task->need_sampling());
 
+                // [CKREPLY] prompt-end checkpoint: the memory holds exactly the prompt here
+                if (ckpt_reply_on() && ckreply_take(slot, "prompt-end")) {
+                    slot.ckreply_pend_n = slot.prompt.n_tokens();
+                }
+
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
 
@@ -13279,6 +13469,9 @@ private:
                 selfcommit_sync_release();
                 slot.print_timings();
                 send_final_response(slot);
+                if (ckpt_reply_on() && ckreply_take(slot, "reply-end")) { // [CKREPLY] after the response is out
+                    slot.ckreply_end_n = slot.prompt.n_tokens();
+                }
                 slot.release();
 
                 return;
@@ -13915,6 +14108,9 @@ private:
                 if (!process_token(result, slot, i + 1 == ids.size())) {
                     slot.print_timings();
                     send_final_response(slot);
+                    if (ckpt_reply_on() && ckreply_take(slot, "reply-end")) { // [CKREPLY] after the response is out
+                        slot.ckreply_end_n = slot.prompt.n_tokens();
+                    }
                     slot.release();
 
                     return;
