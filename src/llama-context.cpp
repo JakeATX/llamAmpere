@@ -14351,6 +14351,14 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         }
     }
 
+    // SJKV128: head-pair caches add the Q pack / output unpack per layer, and the decode split (llama-graph.cpp) two GQA-g
+    // attention builds per layer and KV stream (about 18 more nodes per layer, about 12 per extra stream): budget 32 per
+    // layer plus 32 per layer and stream, so multi-stream contexts on the default 8 x tensors budget do not run out
+    if (memory && llama_memory_has_sj_pair128(memory.get())) {
+        const uint32_t n_streams = cparams.kv_unified ? 1u : std::max<uint32_t>(1u, cparams.n_seq_max);
+        res += model.hparams.n_layer() * (32u + 32u*n_streams);
+    }
+
     if (mtp_chain_qwen4exp_reserve) {
         // fork: Each unrolled step builds one helper body; catch-up builds one additional front.
         res *= LLAMA_MTP_QWEN4EXP_CHAIN_MAX + 1;

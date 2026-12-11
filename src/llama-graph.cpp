@@ -9338,6 +9338,19 @@ static ggml_tensor * llm_graph_sj_pair_unpack(ggml_context * ctx0, ggml_tensor *
     return ggml_reshape_2d(ctx0, ggml_concat(ctx0, oe, oo, 1), dh*H, T);
 }
 
+// SJKV128 decode split (build_attn): pair nodes of at most 8 rows per KV stream (on average over streams) run as two GQA-g
+// nodes, one per half; those nodes carry neither the pair-packed marker nor the D128 marker, so any g (odd too) is fine.
+// LLAMA_SJKV_PAIR_SPLIT=0 = off (one GQA-2g node, the general tile build).
+// Only where it helps: the packed ratio 2g is past the decode kernels' 8 head columns and g is within them (g 5..8); at g <= 4
+// the packed node already takes those kernels in one pass over the records, above 8 the halves would still take the tile build.
+static bool llm_graph_sj_pair_split_applies(const ggml_tensor * q, int64_t g, size_t n_kv_streams) {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SJKV_PAIR_SPLIT");
+        return !(e && *e && atoi(e) == 0);
+    }();
+    return on && 2*g > 8 && g <= 8 && q->ne[2] <= 8*(int64_t) std::max<size_t>(1, n_kv_streams);
+}
+
 // INKPREFILL (ggml-inksjd128.h): tell the backend the heads of the SJ-KVaRN FA node(s) behind cur are packed D128 pairs
 // (CUDA runs prompt batches at D 128). One FA node per KV stream: multi-stream builds join them with CONCAT. kunrot =
 // LLAMA_INKKV_KUNROT (Inkling only): fused KUNROT nodes (flagged) get the D128 marker too (its expand then skips the K
@@ -9574,6 +9587,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * cur_all = nullptr;
     // ns == 1 under LLAMA_LSA_MULTI=1: the one input set addresses its sequence's caches (no-op otherwise)
     llama_lsa_stream_scope lsa_scope_one(inp->lsa_streams.empty() ? inp->lsa_stream : llama_lsa_stream());
+    bool sj_split = false; // SJKV128 decode split taken (no D128 marker on its GQA-g nodes)
     for (int64_t lsa_u = 0; lsa_u < lsa_n_units; ++lsa_u) {
         ggml_tensor * lsa_mask_u = nullptr;
         std::unique_ptr<llama_lsa_stream_scope> lsa_scope_u;
@@ -9719,7 +9733,36 @@ ggml_tensor * llm_graph_context::build_attn(
             // no LSE at >= 128 rows on any SJ-KVaRN body (the expand-to-f16 prefill path would take it and writes none)
             lsa_lse_req = lsa_comp && !vk_pending && lcfg.comp_fast && lsa_means_ok && q->ne[2] <= lcfg.comp_max_t &&
                     !(is_sj_kvarn && q->ne[2] >= 128);
-            cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, lsa_n_kv_max, kq_scale, il);
+            if (sj_pair && llm_graph_sj_pair_split_applies(q, sj_pair_H/sj_pair_Hkv, inp->sj_kvarn_n_kv_streams.size()) && kq_b == nullptr &&
+                    sinks == nullptr && kv_rows == nullptr && v_mla == nullptr && !lsa_applied && lsa_n_units == 1 && !lsa_lse_req) {
+                // SJKV128 decode split: the packed node has GQA 2g over the pair heads (12 on Nanbeige, 16 on Mellum), past
+                // the decode kernels' head-column limit (8), so it falls to the general tile build that walks the records
+                // once per 8-column group. Two nodes, each with the g q heads of one half ([q, 0] or [0, q]), are GQA g
+                // over the same records and take the fast decode kernels; the outputs join back in packed head order.
+                const int64_t P  = sj_pair_Hkv/2;
+                const int64_t g  = q->ne[1]/(2*P);
+                const int64_t T  = q->ne[2];
+                ggml_tensor * q4 = ggml_reshape_4d(ctx0, ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q), q->ne[0], 2*g, P, T);
+                const auto pending = sj_kvarn_pending;
+                ggml_tensor * o[2];
+                for (int side = 0; side < 2; ++side) {
+                    ggml_tensor * qs = ggml_view_4d(ctx0, q4, q4->ne[0], g, P, T, q4->nb[1], q4->nb[2], q4->nb[3], side*g*q4->nb[1]);
+                    qs = ggml_reshape_3d(ctx0, ggml_cont(ctx0, qs), q4->ne[0], g*P, T);
+                    sj_kvarn_pending = pending; // build_attn_mha consumes it: both nodes read the same records
+                    sj_kvarn_pending.inksj = false; // one kind of padded head per node: not the [q, 0] / [0, q] pair-packed marker
+                    ggml_tensor * os = build_attn_mha(qs, k, v, nullptr, kq_mask, nullptr, nullptr, nullptr, lsa_n_kv_max, kq_scale, il);
+                    o[side] = ggml_reshape_4d(ctx0, ggml_is_contiguous(os) ? os : ggml_cont(ctx0, os), q4->ne[0], g, P, T);
+                }
+                cur = ggml_reshape_2d(ctx0, ggml_concat(ctx0, o[0], o[1], 1), q4->ne[0]*2*g*P, T);
+                sj_split = true;
+                static std::atomic_flag told = ATOMIC_FLAG_INIT;
+                if (!told.test_and_set()) {
+                    LLAMA_LOG_WARN("%s: SJKV128 decode split engaged: %lld-row pair nodes run as two GQA-%lld nodes "
+                            "(LLAMA_SJKV_PAIR_SPLIT=0 = off)\n", __func__, (long long) T, (long long) g);
+                }
+            } else {
+                cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, lsa_n_kv_max, kq_scale, il);
+            }
             ggml_tensor * lse = lsa_lse;
             lsa_lse     = nullptr;
             lsa_lse_req = false;
@@ -9775,7 +9818,9 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * cur = cur_all;
     if (sj_pair) {
         // SJKV128: CUDA runs prompt batches of the pair heads at D 128 (ggml-inksjd128.h); back to 128-wide heads
-        llm_graph_sj_pair_mark_d128(cur, false, true);
+        if (!sj_split) {
+            llm_graph_sj_pair_mark_d128(cur, false, true);
+        }
         cur = llm_graph_sj_pair_unpack(ctx0, cur, sj_pair_H, sj_pair_Hkv);
     }
     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
