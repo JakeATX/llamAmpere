@@ -1649,10 +1649,65 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         }
     }
 
-    ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = kv_only ? nullptr : qwen35_build_inp_out_ids(*this);
+    ggml_tensor * inp_pos = build_inp_pos();
+    // flag off: out ids built in the base order (before the attention inputs), so res->inputs is unchanged
+    const bool mixed_flag = llama_mtp_mixed_kvonly_enabled();
+    ggml_tensor * inp_out_ids = (kv_only || mixed_flag) ? nullptr : qwen35_build_inp_out_ids(*this);
 
     auto * inp_attn = build_attn_inp_kv();
+
+    // [MTPKVC] LLAMA_MTP_MIXED_KVONLY=1 (opt-in): when deferred catch-up rows lead the output rows in a
+    // sequential single-stream MTP batch, compute only K/V + cache store for the catch-up rows and run Q,
+    // attention, output projection, FFN and head on the trailing output rows only.
+    bool outputs_trailing = false;
+    if (n_outputs > 0 && n_outputs < n_tokens && ubatch.output != nullptr) {
+        const int64_t n_catchup_chk = n_tokens - n_outputs;
+        outputs_trailing = true;
+        for (int64_t i = 0; i < n_catchup_chk; ++i) {
+            if (ubatch.output[i] != 0) {
+                outputs_trailing = false;
+                break;
+            }
+        }
+        for (int64_t i = n_catchup_chk; outputs_trailing && i < n_tokens; ++i) {
+            if (ubatch.output[i] == 0) {
+                outputs_trailing = false;
+                break;
+            }
+        }
+    }
+    const bool mixed_kvonly = mixed_flag &&
+            !kv_only && !cparams.mtp_chain &&
+            outputs_trailing &&
+            !cparams.embeddings &&
+            (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) &&
+            !cparams.training &&
+            !cparams.pipeline_parallel &&
+            !ubatch.is_ragged() &&
+            inp_attn->mctx != nullptr &&
+            inp_attn->mctx->get_n_stream_cache() == 1 &&
+            inp_attn->self_attn_mask.rows == nullptr &&
+            inp_attn->self_attn_mask.raw != nullptr &&
+            inp_attn->self_attn_mask.raw->ne[2] == 1 &&
+            inp_attn->self_attn_mask.raw->ne[3] == 1 &&
+            inp_attn->self_attn_mask.raw->ne[1] == n_tokens &&
+            inp_attn->lsa_cell_pos == nullptr &&
+            inp_attn->lsa_streams.empty();
+
+    auto note_mixed = [&](int64_t n_catchup_m, int64_t n_out_m) {
+        res->mtp_mixed_kvonly  = true;
+        res->mtp_mixed_catchup = n_catchup_m;
+        res->mtp_mixed_outputs = n_out_m;
+        static std::atomic<int> logged_mixed{-1};
+        if (!is_reserve && llama_log_once(logged_mixed)) {
+            LLAMA_LOG_WARN("[MTPKVC] mixed MTP graph: K/V only for %d catch-up rows, full for %d output rows\n",
+                    (int) n_catchup_m, (int) n_out_m);
+        }
+    };
+
+    if (mixed_flag && !kv_only && !mixed_kvonly) {
+        inp_out_ids = qwen35_build_inp_out_ids(*this);
+    }
 
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
@@ -1822,6 +1877,8 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             }
         } else if (n_catchup > 0) {
             ggml_tensor * proj_c = ggml_view_2d(ctx0, proj_all, proj_all->ne[0], n_catchup, proj_all->nb[1], 0);
+            // [MTPKVC] the chained catch-up block already drops attention/wo/FFN (never added to the graph); only the
+            // query side would be saved and its K/V store path differs (FP8 scales), so it stays on build_block.
             build_block(proj_c, 0, n_catchup);
         }
 
@@ -1949,49 +2006,133 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_attn_norm", il);
 
-    auto [Qcur_full, Kcur, Vcur] = build_qkv(layer, cur,
-            n_embd_head * 2, n_head,
-            n_embd_head,     n_head_kv,
-            n_embd_head,     n_head_kv,
-            il, false);
-    cb(Qcur_full, "mtp_Qcur_full", il);
+    ggml_tensor * gate = nullptr;
+    if (mixed_kvonly) {
+        const int64_t n_catchup = n_tokens - n_outputs;
+        ggml_tensor * cur_out = ggml_view_2d(ctx0, cur, cur->ne[0], n_outputs,
+                cur->nb[1], (size_t) n_catchup * cur->nb[1]);
+        inpSA = ggml_view_2d(ctx0, inpSA, inpSA->ne[0], n_outputs,
+                inpSA->nb[1], (size_t) n_catchup * inpSA->nb[1]);
 
-    ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full,
-            n_embd_head, n_head, n_tokens,
-            ggml_element_size(Qcur_full) * n_embd_head * 2,
-            ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
-            0);
-    Qcur = build_norm(Qcur, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il);
-    cb(Qcur, "mtp_Qcur_normed", il);
+        ggml_tensor * Qcur_full = nullptr;
+        ggml_tensor * Kcur      = nullptr;
+        ggml_tensor * Vcur      = nullptr;
+        if (layer.wqkv != nullptr) {
+            auto [Qall, Kall, Vall] = build_qkv(layer, cur,
+                    n_embd_head * 2, n_head,
+                    n_embd_head,     n_head_kv,
+                    n_embd_head,     n_head_kv,
+                    il, false);
+            Qcur_full = ggml_view_2d(ctx0, Qall, Qall->ne[0], n_outputs,
+                    Qall->nb[1], (size_t) n_catchup * Qall->nb[1]);
+            Kcur = Kall;
+            Vcur = Vall;
+        } else {
+            Kcur = build_lora_mm(layer.wk, cur, layer.wk_s);
+            if (layer.wk_b) {
+                Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
+            }
+            Vcur = build_lora_mm(layer.wv, cur, layer.wv_s);
+            if (layer.wv_b) {
+                Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
+            }
+        }
 
-    ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full,
-            n_embd_head, n_head, n_tokens,
-            ggml_element_size(Qcur_full) * n_embd_head * 2,
-            ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
-            ggml_element_size(Qcur_full) * n_embd_head);
-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
-    cb(gate, "mtp_gate", il);
+        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+        Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+        cb(Kcur, "mtp_Kcur_normed", il);
 
-    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
-    Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
-    cb(Kcur, "mtp_Kcur_normed", il);
+        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+        cb(Vcur, "mtp_Vcur", il);
 
-    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
-    cb(Vcur, "mtp_Vcur", il);
+        Kcur = build_rope(Kcur, inp_pos, il);
 
-    Qcur = build_rope(Qcur, inp_pos, il);
-    Kcur = build_rope(Kcur, inp_pos, il);
-
-    if (kv_only) {
-        // the Q/gate nodes built above are not expanded, so they drop out of the graph
+        // store K/V for all n_tokens rows (catch-up + output) before output rows attend
         build_attn_store(inp_attn, Kcur, Vcur, il);
-        return;
-    }
 
-    cur = build_attn(inp_attn,
-            nullptr, nullptr, nullptr,
-            Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
-    cb(cur, "mtp_attn_pregate", il);
+        if (Qcur_full == nullptr) {
+            Qcur_full = build_lora_mm(layer.wq, cur_out, layer.wq_s);
+            if (layer.wq_b) {
+                Qcur_full = ggml_add(ctx0, Qcur_full, layer.wq_b);
+            }
+        }
+        cb(Qcur_full, "mtp_Qcur_full", il);
+
+        ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full,
+                n_embd_head, n_head, n_outputs,
+                ggml_element_size(Qcur_full) * n_embd_head * 2,
+                Qcur_full->nb[1],
+                0);
+        Qcur = build_norm(Qcur, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il);
+        cb(Qcur, "mtp_Qcur_normed", il);
+
+        gate = ggml_view_3d(ctx0, Qcur_full,
+                n_embd_head, n_head, n_outputs,
+                ggml_element_size(Qcur_full) * n_embd_head * 2,
+                Qcur_full->nb[1],
+                ggml_element_size(Qcur_full) * n_embd_head);
+        gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_outputs);
+        cb(gate, "mtp_gate", il);
+
+        const int64_t n_pos = hparams.n_pos_per_embd();
+        ggml_tensor * pos_out = n_pos == 1
+                ? ggml_view_1d(ctx0, inp_pos, n_outputs, (size_t) n_catchup * inp_pos->nb[0])
+                : ggml_reshape_1d(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, inp_pos, n_outputs, n_pos,
+                        (size_t) n_tokens * inp_pos->nb[0], (size_t) n_catchup * inp_pos->nb[0])), n_pos * n_outputs);
+        Qcur = build_rope(Qcur, pos_out, il);
+
+        ggml_tensor * kq_mask = inp_attn->self_attn_mask.raw;
+        ggml_tensor * mask_out = ggml_view_2d(ctx0, kq_mask, kq_mask->ne[0], n_outputs,
+                kq_mask->nb[1], (size_t) n_catchup * kq_mask->nb[1]);
+
+        cur = build_attn_read(inp_attn, Qcur, mask_out, kq_scale, il);
+        cb(cur, "mtp_attn_pregate", il);
+        note_mixed(n_catchup, n_outputs);
+    } else {
+        auto [Qcur_full, Kcur, Vcur] = build_qkv(layer, cur,
+                n_embd_head * 2, n_head,
+                n_embd_head,     n_head_kv,
+                n_embd_head,     n_head_kv,
+                il, false);
+        cb(Qcur_full, "mtp_Qcur_full", il);
+
+        ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full,
+                n_embd_head, n_head, n_tokens,
+                ggml_element_size(Qcur_full) * n_embd_head * 2,
+                ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+                0);
+        Qcur = build_norm(Qcur, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il);
+        cb(Qcur, "mtp_Qcur_normed", il);
+
+        gate = ggml_view_3d(ctx0, Qcur_full,
+                n_embd_head, n_head, n_tokens,
+                ggml_element_size(Qcur_full) * n_embd_head * 2,
+                ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+                ggml_element_size(Qcur_full) * n_embd_head);
+        gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+        cb(gate, "mtp_gate", il);
+
+        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+        Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+        cb(Kcur, "mtp_Kcur_normed", il);
+
+        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+        cb(Vcur, "mtp_Vcur", il);
+
+        Qcur = build_rope(Qcur, inp_pos, il);
+        Kcur = build_rope(Kcur, inp_pos, il);
+
+        if (kv_only) {
+            // the Q/gate nodes built above are not expanded, so they drop out of the graph
+            build_attn_store(inp_attn, Kcur, Vcur, il);
+            return;
+        }
+
+        cur = build_attn(inp_attn,
+                nullptr, nullptr, nullptr,
+                Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+        cb(cur, "mtp_attn_pregate", il);
+    }
 
     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
     cur = build_lora_mm(layer.wo, cur, layer.wo_s);
