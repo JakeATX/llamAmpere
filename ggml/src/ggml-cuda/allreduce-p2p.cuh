@@ -12,7 +12,9 @@
 // buffer via posted PCIe/NVLink writes and poll an arrival counter in local VRAM (0 PCIe
 // polling traffic, 0 host synchronization), while large reductions use direct
 // cudaMemcpyPeerAsync between device buffers without pinned-host bounce copies.
-// GGML_CUDA_AR_P2P=0/unset = off (default, MCARD083 flag-off), 1 = auto-enable when verified, 2 = require (abort on fail).
+// GGML_CUDA_AR_P2P=0/unset = off (default, flag-off), 1 = auto-enable when verified, 2 = require (abort on fail).
+// 3 = sized (flag-off): auto + a 64 KiB word-for-word canary both ways (SM stores and copy engine);
+// P2P only for reductions >= GGML_CUDA_AR_P2P_MIN_BYTES (default 1 MiB), host-staged below; any canary failure = host-staged run.
 
 static constexpr int    GGML_CUDA_AR_P2P_POOL_SIZE      = GGML_CUDA_AR_LOCKSTEP_POOL_SIZE; // 3 slots
 // Cap per-GPU P2P copy-engine send buffer to 1 MiB so total P2P BAR1 scratch
@@ -43,7 +45,7 @@ bool ggml_cuda_ar_p2p_init(
     const int                devices[2],
     size_t                   buf_bytes,
     size_t                   copy_bytes,
-    int                      mode, // 0 = off, 1 = auto, 2 = force fail-fast
+    int                      mode, // 0 = off, 1 = auto, 2 = force fail-fast, 3 = sized (auto + full canary)
     char                   * diag_buf,
     size_t                   diag_cap);
 
@@ -55,6 +57,15 @@ size_t ggml_cuda_ar_p2p_vram_bytes(const ggml_cuda_ar_p2p_state * state);
 
 // Query whether the CUDA backend's global P2P probe already marked (a, b) broken.
 bool ggml_cuda_is_peer_broken(int a, int b);
+
+// P2P platform gates (user confirm + BAR1 >= VRAM on PCIe + no earlier canary failure); diag says why on false.
+// cudaDeviceCanAccessPeer is checked by the callers.
+bool ggml_cuda_p2p_platform_ok(int a, int b, char * diag_buf, size_t diag_cap);
+void ggml_cuda_p2p_latch_off();
+// true once any P2P data canary failed in this process: every AllReduce pipeline must stop using P2P
+bool ggml_cuda_p2p_killed();
+// defined in ggml-cuda.cu: kill ALL P2P for the process (peer access, copy paths, VMM peer mappings)
+void ggml_cuda_p2p_disable_all();
 
 // Acquire next slot index for P2P 1-stage kernel (capture-aware or eager {1, 2} alternation).
 int ggml_cuda_ar_p2p_next_slot(

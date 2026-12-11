@@ -1790,8 +1790,8 @@ static uint64_t test_p2p(
             std::fprintf(stderr, "FAIL: P2P init failed (use_q8=%d)\n", use_q8);
             return total_diffs + 1;
         }
-        // Audit BAR1 scratch budget: total per-GPU VRAM (dev_stage + dev_send + dev_tmp + metadata)
-        // must stay compact (<= 6 MiB/GPU) to fit comfortably in 256 MiB BAR1 apertures.
+        // Audit P2P scratch budget: per-GPU P2P-owned VRAM (dev_stage + dev_send + peer-copy share of dev_tmp + metadata)
+        // must stay compact (<= 6 MiB/GPU). The host-staged fallback scratch is not counted.
         const size_t p2p_vram = ggml_cuda_ar_pipeline_p2p_vram_bytes(p_p2p);
         if (p2p_vram == 0 || p2p_vram > (6u * 1024u * 1024u)) {
             std::fprintf(stderr, "FAIL: P2P BAR1 scratch budget exceeded (%zu bytes > 6 MiB)\n", p2p_vram);
@@ -3125,7 +3125,7 @@ static uint64_t test_fuse_sandwich(ggml_backend_t be[2], cudaStream_t streams[2]
 
     struct Arm { const char * name; const char * tag3; const char * p2p; bool want_p2p; };
     std::vector<Arm> arms = { { "untagged_host", "0", "0", false }, { "tag3_host", "1", "0", false } };
-    const char * p2p_ok = getenv("GGML_CUDA_P2P_CONFIRMED"); // P2P arms are opt-in (COORD 12-10)
+    const char * p2p_ok = getenv("GGML_CUDA_P2P_CONFIRMED"); // P2P arms are opt-in
     if (hw_p2p_capable && p2p_ok != nullptr && atoi(p2p_ok) == 1) {
         arms.push_back({ "tag3_p2p", "1", "1", true });
     }
@@ -4361,6 +4361,283 @@ static uint64_t test_l2pf(
     return total_diffs;
 }
 
+// --p2p-graph: P2P AllReduce (GGML_CUDA_AR_P2P=2)
+// vs the default host-staged path at real 27B -sm tensor sizes. Decode shapes (n_embd 5120 F32: 1 token = 20 KiB,
+// 4-token MTP verify = 80 KiB; 128 ARs per chain = 64 layers x 2) run eager and inside CUDA graphs (whole chain
+// captured per card); prefill shapes (ub 512 = 10 MiB, ub 2048 = 40 MiB) run eager only, as in the server.
+// Arms interleaved per iteration. EVERY call is checked word by word: dev0 == dev1 bitwise, == the host-staged eager
+// reference bitwise, and within BF16 tolerance of the CPU sum a+b. Any bad word prints BADWORD and exits 2 at once.
+struct P2PGArm {
+    const char * name;
+    const char * p2p;       // GGML_CUDA_AR_P2P value
+    const char * lockstep;  // GGML_CUDA_AR_LOCKSTEP value (nullptr = default)
+    bool         graph;
+    ggml_cuda_ar_pipeline * p = nullptr;
+    cudaGraph_t     graphs[2] = {};
+    cudaGraphExec_t execs[2]  = {};
+    std::vector<double> us;
+};
+
+static uint64_t p2pg_check_words(const std::vector<uint8_t> out[2], const std::vector<uint8_t> & ref,
+                                 const std::vector<float> & cpu_sum, const char * arm, const char * shape, int call) {
+    const size_t n = cpu_sum.size();
+    uint64_t bad = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t w0, w1, wr;
+        std::memcpy(&w0, out[0].data() + 4 * i, 4);
+        std::memcpy(&w1, out[1].data() + 4 * i, 4);
+        std::memcpy(&wr, ref.data() + 4 * i, 4);
+        float g; std::memcpy(&g, &w0, 4);
+        const float e = cpu_sum[i];
+        const bool tol_ok = std::isfinite(g) && std::fabs(g - e) <= 0.02f * std::fabs(e) + 0.03f;
+        if (w0 != w1 || w0 != wr || !tol_ok) {
+            if (bad < 4) {
+                std::printf("BADWORD arm %s shape %s call %d idx %zu dev0 0x%08x dev1 0x%08x ref 0x%08x cpu %.6g\n",
+                            arm, shape, call, i, w0, w1, wr, e);
+            }
+            ++bad;
+        }
+    }
+    return bad;
+}
+
+// GGML_CUDA_AR_P2P=3 mixed sizes on ONE pipeline: 20 KiB / 80 KiB / 1.5 MiB / 10 MiB calls interleaved,
+// fresh random inputs every call, each call word-checked against a host-staged pipeline and the CPU sum, and the path taken
+// checked with the per-path call counters (P2P iff input >= 1 MiB). Returns 0 = PASS, 2 = bad word, 3 = wrong path / setup.
+static int test_p2p_sized_mixed(ggml_backend_t be[2], cudaStream_t streams[2], HangWatchdog & watchdog) {
+    const int devs[2] = { 0, 1 };
+    const char * ar_vars[] = { "GGML_CUDA_AR_P2P", "GGML_CUDA_AR_Q8", "GGML_CUDA_AR_Q8_THRESHOLD", "GGML_CUDA_AR_LOCKSTEP",
+                               "GGML_CUDA_TS_AR_POOL", "GGML_CUDA_AR_BF16_THRESHOLD", "GGML_CUDA_AR_COPY_THRESHOLD", "GGML_CUDA_AR_P2P_MIN_BYTES" };
+    for (const char * v : ar_vars) { set_env_var(v, nullptr); }
+    set_env_var("GGML_CUDA_AR_P2P", "0");
+    ggml_cuda_ar_pipeline * p_ref = ggml_cuda_ar_pipeline_init(devs, 2);
+    set_env_var("GGML_CUDA_AR_P2P", "3");
+    ggml_cuda_ar_pipeline * p_sz = ggml_cuda_ar_pipeline_init(devs, 2);
+    for (const char * v : ar_vars) { set_env_var(v, nullptr); }
+    if (!p_ref || !p_sz || ggml_cuda_ar_pipeline_is_p2p(p_ref) || !ggml_cuda_ar_pipeline_is_p2p(p_sz)) {
+        std::printf("FAIL: sized mixed setup (ref=%p sized=%p sized_is_p2p=%d)\n", (void *) p_ref, (void *) p_sz,
+                    p_sz ? (int) ggml_cuda_ar_pipeline_is_p2p(p_sz) : -1);
+        return 3;
+    }
+    const int counts[4] = { 5120, 20480, 393216, 2621440 };
+    const char * names[4] = { "20KiB", "80KiB", "1.5MiB", "10MiB" };
+    ChainBuffers * bufs[4];
+    for (int k = 0; k < 4; ++k) { bufs[k] = new ChainBuffers(be, 1, counts[k], GGML_TYPE_F32); }
+    uint64_t n_p2p = 0, n_host = 0, calls = 0;
+    int rc = 0;
+    std::mt19937 order_rng(0x5172EDu);
+    int prev_k = -1;
+    int seen_pair[4][4] = {};
+    for (int it = 0; it < 160 && rc == 0; ++it) {
+        const int k = (int) (order_rng() % 4u);  // random order: every size-to-size transition occurs (counted below)
+        if (prev_k >= 0) { seen_pair[prev_k][k]++; }
+        prev_k = k;
+        ChainBuffers & cb = *bufs[k];
+        std::mt19937 rng(0xB1E5u + (uint32_t) it);
+        std::uniform_real_distribution<float> mag(0.25f, 2.0f);
+        std::vector<float> cpu_sum((size_t) counts[k]);
+        for (int i = 0; i < counts[k]; ++i) {
+            const float a = ((rng() & 1u) ? 1.0f : -1.0f) * mag(rng);
+            const float b = ((rng() & 1u) ? 1.0f : -1.0f) * mag(rng);
+            cb.h_init_f32(0)[i] = a; cb.h_init_f32(1)[i] = b; cpu_sum[(size_t) i] = a + b;
+        }
+        cb.upload_init(streams);
+        std::vector<uint8_t> ref[2], out[2];
+        watchdog.begin("sized_mixed_ref", names[k], 1);
+        cb.reset_work(streams); sync_both(streams);
+        run_eager_chain(p_ref, be, cb, streams, -1, nullptr, nullptr); sync_both(streams);
+        watchdog.end();
+        cb.download_work_bytes(ref, streams);
+        uint64_t c0p, c0h, c1p, c1h;
+        ggml_cuda_ar_pipeline_path_counts(p_sz, &c0p, &c0h);
+        watchdog.begin("sized_mixed", names[k], 1);
+        cb.reset_work(streams); sync_both(streams);
+        run_eager_chain(p_sz, be, cb, streams, -1, nullptr, nullptr); sync_both(streams);
+        watchdog.end();
+        ggml_cuda_ar_pipeline_path_counts(p_sz, &c1p, &c1h);
+        cb.download_work_bytes(out, streams);
+        ++calls;
+        const bool want_p2p = (size_t) counts[k] * sizeof(float) >= 1024 * 1024;
+        if (c1p - c0p != (want_p2p ? 1u : 0u) || c1h - c0h != (want_p2p ? 0u : 1u)) {
+            std::printf("FAIL: sized mixed call %d size %s took the wrong path (p2p +%llu host +%llu, want %s)\n", it, names[k],
+                        (unsigned long long) (c1p - c0p), (unsigned long long) (c1h - c0h), want_p2p ? "p2p" : "host");
+            rc = 3; break;
+        }
+        n_p2p += c1p - c0p; n_host += c1h - c0h;
+        if (p2pg_check_words(ref, ref[0], cpu_sum, "sized_mixed_ref", names[k], it) != 0) { rc = 2; break; }
+        const uint64_t b = p2pg_check_words(out, ref[0], cpu_sum, "sized_mixed", names[k], it);
+        if (b != 0) {
+            std::printf("BADWORD STOP arm sized_mixed shape %s call %d bad_words %llu\n", names[k], it, (unsigned long long) b);
+            rc = 2; break;
+        }
+    }
+    int pairs_seen = 0;
+    for (int a = 0; a < 4; ++a) { for (int b = 0; b < 4; ++b) { pairs_seen += seen_pair[a][b] > 0; } }
+    if (rc == 0 && pairs_seen < 16) {
+        std::printf("FAIL: sized mixed covered only %d of 16 size transitions\n", pairs_seen);
+        rc = 3;
+    }
+    std::printf("P2PS_MIXED transitions %d/16 calls %llu p2p_path %llu host_path %llu bad_words %s -> %s\n", pairs_seen, (unsigned long long) calls,
+                (unsigned long long) n_p2p, (unsigned long long) n_host, rc == 2 ? ">0" : "0", rc == 0 ? "PASS" : "FAIL");
+    std::fflush(stdout);
+    if (rc == 2) { return rc; }  // leave buffers; the caller exits at once
+    for (int k = 0; k < 4; ++k) { delete bufs[k]; }
+    ggml_cuda_ar_pipeline_free(p_sz);
+    ggml_cuda_ar_pipeline_free(p_ref);
+    return rc;
+}
+
+static int test_p2p_graph(ggml_backend_t be[2], cudaStream_t streams[2], HangWatchdog & watchdog, int dec_iters, int pf_iters) {
+    const int devs[2] = { 0, 1 };
+    const char * ar_vars[] = { "GGML_CUDA_AR_P2P", "GGML_CUDA_AR_Q8", "GGML_CUDA_AR_Q8_THRESHOLD", "GGML_CUDA_AR_LOCKSTEP",
+                               "GGML_CUDA_TS_AR_POOL", "GGML_CUDA_AR_BF16_THRESHOLD", "GGML_CUDA_AR_COPY_THRESHOLD" };
+    struct Shape { const char * name; int count; int n_ar; bool decode; };
+    const Shape shapes[] = {
+        { "dec1_20KiB",   5120,          128, true  },
+        { "dec4_80KiB",   5120 * 4,      128, true  },
+        { "mid256KiB",    65536,         32,  false },   // threshold region (reviews 025920Z item 3, 030505Z item 4)
+        { "mid512KiB",    131072,        32,  false },
+        { "mid1MiB",      262144,        16,  false },
+        { "mid2MiB",      524288,        16,  false },
+        { "mid4MiB",      1048576,       8,   false },
+        { "pf512_10MiB",  5120 * 512,    8,   false },
+        { "pf2048_40MiB", 5120 * 2048,   4,   false },
+    };
+    uint64_t total_calls = 0;
+    for (const Shape & s : shapes) {
+        std::vector<P2PGArm> arms;
+        arms.push_back({ "host_eager", "0", nullptr, false });
+        arms.push_back({ "p2p_eager",  "2", nullptr, false });
+        arms.push_back({ "p2p_sized",  "3", nullptr, false });  // GGML_CUDA_AR_P2P=3: host-staged below 1 MiB, P2P at/above
+        if (s.decode) {
+            arms.push_back({ "host_graph_ls", "0", "1",     true });
+            arms.push_back({ "p2p_graph",     "2", nullptr, true });
+            arms.push_back({ "p2p_graph_ls",  "2", "1",     true });
+        }
+        for (P2PGArm & a : arms) {
+            for (const char * v : ar_vars) { set_env_var(v, nullptr); }
+            set_env_var("GGML_CUDA_AR_P2P", a.p2p);
+            if (a.lockstep) { set_env_var("GGML_CUDA_AR_LOCKSTEP", a.lockstep); }
+            a.p = ggml_cuda_ar_pipeline_init(devs, 2);
+            if (!a.p) { std::printf("FAIL: pipeline init %s\n", a.name); return 3; }
+            const bool want_p2p = std::strcmp(a.p2p, "0") != 0;
+            if (ggml_cuda_ar_pipeline_is_p2p(a.p) != want_p2p) { std::printf("FAIL: %s is_p2p=%d\n", a.name, (int) ggml_cuda_ar_pipeline_is_p2p(a.p)); return 3; }
+        }
+        for (const char * v : ar_vars) { set_env_var(v, nullptr); }
+
+        ChainBuffers cb(be, s.n_ar, s.count, GGML_TYPE_F32);
+        const size_t total = (size_t) s.n_ar * (size_t) s.count;
+        // Two input sets (own device init buffers, own CPU sums, own host-staged references); calls alternate between
+        // them, so a stale read of the previous call's data can never match the expected words.
+        uint8_t * d_set[2][2] = {};       // [set][dev]
+        std::vector<float> cpu_sum[2];
+        std::vector<uint8_t> ref[2][2];   // [set][dev]
+        std::vector<uint8_t> out[2];
+        for (int set = 0; set < 2; ++set) {
+            std::mt19937 rng(0x5eed0000u ^ (uint32_t) s.count ^ (uint32_t) (set * 0x9e3779b9u));
+            std::uniform_real_distribution<float> mag(0.25f, 2.0f);
+            cpu_sum[set].resize(total);
+            for (size_t i = 0; i < total; ++i) {
+                const float a = ((rng() & 1u) ? 1.0f : -1.0f) * mag(rng);
+                const float b = ((rng() & 1u) ? 1.0f : -1.0f) * mag(rng);
+                cb.h_init_f32(0)[i] = a; cb.h_init_f32(1)[i] = b; cpu_sum[set][i] = a + b;
+            }
+            for (int d = 0; d < 2; ++d) {
+                CUDA_CK(cudaSetDevice(d));
+                CUDA_CK(cudaMalloc(&d_set[set][d], total * sizeof(float)));
+                CUDA_CK(cudaMemcpy(d_set[set][d], cb.h_init[d].data(), total * sizeof(float), cudaMemcpyHostToDevice));
+            }
+        }
+        auto use_set = [&](int set) { for (int d = 0; d < 2; ++d) { cb.d_init[d] = d_set[set][d]; } };
+        uint8_t * own_init[2] = { cb.d_init[0], cb.d_init[1] };
+
+        // References: host-staged eager (arm 0), one call per set.
+        for (int set = 0; set < 2; ++set) {
+            use_set(set);
+            cb.reset_work(streams); sync_both(streams);
+            run_eager_chain(arms[0].p, be, cb, streams, -1, nullptr, nullptr);
+            sync_both(streams);
+            cb.download_work_bytes(ref[set], streams);
+            const uint64_t b = p2pg_check_words(ref[set], ref[set][0], cpu_sum[set], "host_eager_ref", s.name, -1 - set);
+            if (b != 0) {
+                std::printf("BADWORD reference itself bad (set %d, %llu)\n", set, (unsigned long long) b); return 2;
+            }
+        }
+        if (std::memcmp(ref[0][0].data(), ref[1][0].data(), ref[0][0].size()) == 0) {
+            std::printf("FAIL: the two input sets give identical references\n"); return 3;
+        }
+
+        for (P2PGArm & a : arms) {
+            if (!a.graph) { continue; }
+            cb.reset_work(streams);
+            capture_graph_chain(a.p, be, cb, streams, -1, nullptr, nullptr, a.graphs, a.execs);
+        }
+
+        const int iters  = s.decode ? dec_iters : pf_iters;
+        const int warmup = s.decode ? 10 : 2;
+        for (int it = 0; it < warmup + iters; ++it) {
+            for (size_t k = 0; k < arms.size(); ++k) {
+                const size_t j = (k + (size_t) it) % arms.size();      // rotate arm order per iteration
+                P2PGArm & a = arms[j];
+                const int set = (int) (((size_t) it + j) & 1u);         // each arm alternates input sets call to call, every shape
+                use_set(set);
+                watchdog.begin(a.name, s.name, s.n_ar);
+                cb.reset_work(streams);
+                sync_both(streams);
+                const auto t0 = std::chrono::steady_clock::now();
+                if (a.graph) {
+                    launch_graph_pair(a.execs, streams);
+                } else {
+                    run_eager_chain(a.p, be, cb, streams, -1, nullptr, nullptr);
+                }
+                sync_both(streams);
+                const auto t1 = std::chrono::steady_clock::now();
+                watchdog.end();
+                if (a.graph) { ggml_cuda_ar_lockstep_note_graph_replay(a.p, s.n_ar); }
+                cb.download_work_bytes(out, streams);
+                const uint64_t b = p2pg_check_words(out, ref[set][0], cpu_sum[set], a.name, s.name, it);
+                ++total_calls;
+                if (b != 0) {
+                    std::printf("BADWORD STOP arm %s shape %s call %d bad_words %llu\n", a.name, s.name, it, (unsigned long long) b);
+                    std::fflush(stdout);
+                    return 2;
+                }
+                if (it >= warmup) {
+                    a.us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / s.n_ar);
+                }
+            }
+        }
+        double base_med = 0.0;
+        for (P2PGArm & a : arms) {
+            std::sort(a.us.begin(), a.us.end());
+            const size_t m = a.us.size();
+            const double med = a.us[m / 2], p10 = a.us[m / 10], p90 = a.us[(m * 9) / 10];
+            if (&a == &arms[0]) { base_med = med; }
+            std::printf("P2PG %s arm %s per_sync_us med %.2f p10 %.2f p90 %.2f calls %zu vs_host_eager %.3fx bad_words 0\n",
+                        s.name, a.name, med, p10, p90, m, med > 0.0 ? base_med / med : 0.0);
+            std::fflush(stdout);
+        }
+        for (P2PGArm & a : arms) {
+            if (a.graph) {
+                for (int d = 0; d < 2; ++d) {
+                    CUDA_CK(cudaSetDevice(d));
+                    CUDA_CK(cudaGraphExecDestroy(a.execs[d]));
+                    CUDA_CK(cudaGraphDestroy(a.graphs[d]));
+                }
+            }
+            ggml_cuda_ar_pipeline_free(a.p);
+        }
+        for (int d = 0; d < 2; ++d) {
+            cb.d_init[d] = own_init[d];
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaFree(d_set[0][d]));
+            CUDA_CK(cudaFree(d_set[1][d]));
+        }
+    }
+    std::printf("P2PG DONE calls_checked %llu bad_words 0\n", (unsigned long long) total_calls);
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     int  replays      = 10000;
     int  timing_iters = 50;
@@ -4375,6 +4652,7 @@ int main(int argc, char ** argv) {
     bool l2pf_only      = false;
     bool fuse_tag3_only = false;
     bool fuse_sandwich_only = false;
+    bool p2p_graph      = false;
     if (const char * e = std::getenv("GGML_TEST_AR_NEG_CONTROL"); e != nullptr && std::atoi(e) != 0) {
         neg_control = true;
     }
@@ -4398,6 +4676,8 @@ int main(int argc, char ** argv) {
             wire_q8_only = true;
         } else if (std::strcmp(argv[i], "--p2p") == 0) {
             p2p_only = true;
+        } else if (std::strcmp(argv[i], "--p2p-graph") == 0) {
+            p2p_graph = true;
         } else if (std::strcmp(argv[i], "--mapped") == 0) {
             mapped_only = true;
         } else if (std::strcmp(argv[i], "--l2pf") == 0) {
@@ -4407,7 +4687,7 @@ int main(int argc, char ** argv) {
         } else if (std::strcmp(argv[i], "--fuse-sandwich") == 0) {
             fuse_sandwich_only = true;
         } else {
-            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control] [--timeout-control] [--tagged] [--wire-q8] [--p2p] [--mapped] [--l2pf] [--fuse-tag3] [--fuse-sandwich]\n", argv[0]);
+            std::fprintf(stderr, "Usage: %s [--replays N] [--iters N] [--timeout SEC] [--check-gate] [--neg-control] [--timeout-control] [--tagged] [--wire-q8] [--p2p] [--mapped] [--l2pf] [--fuse-tag3] [--fuse-sandwich] [--p2p-graph]\n", argv[0]);
             return 1;
         }
     }
@@ -4497,6 +4777,27 @@ int main(int argc, char ** argv) {
 
     HangWatchdog watchdog(timeout_s);
     uint64_t total_bitdiff = 0;
+
+    if (p2p_graph) {
+        int rc = test_p2p_sized_mixed(be, streams, watchdog);
+        if (rc == 0) {
+            rc = test_p2p_graph(be, streams, watchdog, 300, 20);
+        }
+        std::printf("P2P_GRAPH %s\n", rc == 0 ? "PASS" : "FAIL");
+        std::fflush(stdout);
+        if (rc != 0) {
+            std::_Exit(rc);  // stop at once on a bad word; do not touch the pipelines again
+        }
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CK(cudaSetDevice(d));
+            CUDA_CK(cudaFree(d_skew_sink[d]));
+        }
+        ggml_cuda_ar_pipeline_free(p_ls);
+        ggml_cuda_ar_pipeline_free(p_stock);
+        ggml_backend_free(be[0]);
+        ggml_backend_free(be[1]);
+        return 0;
+    }
 
     if (wire_q8_only) {
         const uint64_t q8d = test_wire_q8(be, streams, watchdog, timing_iters, cycles_per_us, d_skew_sink);

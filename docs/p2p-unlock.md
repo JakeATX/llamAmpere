@@ -5,6 +5,21 @@
 - **With P2P enabled** (NVLink or Linux P2P-unlocked PCIe): `llamAmpere` runs an active bidirectional BAR1 peer-write canary check at startup, then uses direct posted peer-push kernels (`0` PCIe reads during synchronization, `0` host `cudaEventSynchronize` waits) and direct `cudaMemcpyPeerAsync` for large tensors.
 - **Without P2P** (Windows GeForce drivers or stock Linux drivers): `llamAmpere` automatically falls back to host-staged PCIe AllReduce (`P2P_AR=OFF`).
 
+## Before you turn it on
+
+P2P is a niche feature for a few platforms. On a platform that only looks P2P-capable, peer writes can land in host RAM and silently corrupt it (we saw page-cache corruption on a 2× RTX 3090 board before its firmware settings were fixed: ACS redirect on and BAR1 not yet full-size). `llamAmpere` therefore never tries P2P unless all of these hold:
+
+1. You opt in: `GGML_CUDA_AR_P2P=1` (auto) or `3` (sized: P2P only for large prefill reductions, `GGML_CUDA_AR_P2P_MIN_BYTES`, default 1 MiB); both fall back to host-staged when a check below fails. `2` (require) is a test mode: it stops the program with the failing check named instead of falling back.
+2. You confirm the platform: `GGML_CUDA_P2P_CONFIRMED=1` (also `yes`/`true`/`on`) or an empty file `$XDG_CONFIG_HOME/llama/p2p-confirmed` (default `~/.config/llama/p2p-confirmed`). `GGML_CUDA_P2P_CONFIRMED=0` (or `no`/`false`/`off`) overrides the file and keeps P2P off. Do this only after you have verified, on this exact machine and boot configuration:
+   - `nvidia-smi -q -d MEMORY`: **BAR1 Memory Usage, Total is at least the card's VRAM on every GPU** (e.g. 32768 MiB for a 24 GB card);
+   - IOMMU in passthrough (`iommu=pt`) or off, and ACS not redirecting peer traffic between the two GPUs (see the checks below and `scripts/check-p2p.sh`);
+   - a P2P data check passes: `test-allreduce-graph --p2p-graph` (with the confirm flag set) prints `P2P_GRAPH PASS` with 0 bad words, and your system stays stable afterwards.
+3. `cudaDeviceCanAccessPeer` reports yes both ways, and the BAR1 of each card (read from Linux sysfs) is at least its VRAM. Only the BAR1 and peer-access checks are automatic; IOMMU and ACS cannot be checked by `llamAmpere`, which is why the confirm step exists.
+
+Only then does `llamAmpere` run its startup data canaries. If a canary fails, all P2P (AllReduce, peer copies and peer memory mappings) is switched off for the rest of the process, an error line is logged, and inference continues on the host-staged path. The startup log always says why P2P is on or off (`P2P_AR=ON` / `P2P_AR=OFF (...)`). The same gates apply to `GGML_CUDA_P2P=1` (global peer mapping for copies between cards): a pair that fails them is logged and its copies go through host memory. The data check cannot be skipped: with `GGML_CUDA_P2P_PROBE=0`, `GGML_CUDA_P2P` peer mapping stays off for the process.
+
+Note: builds with NCCL (`-DGGML_CUDA_NCCL=ON`, not used by `llamAmpere` releases) still run NCCL's own peer-copy check at startup, outside these gates; on an unconfirmed platform set `NCCL_P2P_DISABLE=1`.
+
 ## Open-Source Credit & License
 
 Consumer GeForce PCIe BAR1 Peer-to-Peer support on Linux builds on the open-source NVIDIA kernel module patches pioneered and released by:

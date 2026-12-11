@@ -522,6 +522,9 @@ struct ggml_cuda_ar_host_mapping {
     }
 };
 
+// CUDA graphs captured with P2P AllReduce nodes, process-wide (a P2P kill must not let them replay)
+static std::atomic<int> g_ggml_cuda_ar_p2p_graphs{0};
+
 struct ggml_cuda_ar_pipeline {
     int      n_devices;
     int      devices[GGML_CUDA_MAX_DEVICES];
@@ -540,8 +543,14 @@ struct ggml_cuda_ar_pipeline {
     bool     use_q8;         // GGML_CUDA_AR_Q8=1: compress reductions via block-32 Q8_0 SoA wire
     size_t   q8_threshold;   // minimum input tensor size (bytes) to use Q8_0 wire
     bool     q8_logged;
-    int      p2p_mode;       // GGML_CUDA_AR_P2P: 0=off (default), 1=auto, 2=require
+    int      p2p_mode;       // GGML_CUDA_AR_P2P: 0=off (default), 1=auto, 2=require, 3=sized (auto + full canary, size gate)
     int      mapped_mode;    // GGML_CUDA_AR_MAPPED: 0=off (default), 1=opt-in (non-P2P), 2=force mapped
+    size_t   p2p_min_bytes;  // mode 3: P2P only for reductions whose input is >= this many bytes (GGML_CUDA_AR_P2P_MIN_BYTES,
+                             // default 1 MiB); host-staged below. 0 (modes 1/2) = P2P for every reduction, as before.
+    bool     p2p_call;       // per-call: this reduction may use P2P (set at the top of ggml_cuda_ar_allreduce)
+    uint64_t n_p2p_calls;    // calls that took the P2P path (test hook)
+    int      n_p2p_graphs = 0; // graphs captured with P2P AllReduce nodes on this pipeline
+    uint64_t n_host_calls;   // calls that took the host-staged path (test hook)
     uint64_t call_count;
     uint64_t timeout_ns;   // GGML_CUDA_AR_TIMEOUT_MS * 1e6; 0 = unbounded peer wait (default)
     bool     tagged;       // GGML_CUDA_AR_TAGGED=1: BF16-wire chunked ARs use tagged words (no arrival int / fence)
@@ -782,12 +791,18 @@ static void ggml_cuda_ar_wait_for_compute(
     CUDA_CHECK(cudaStreamWaitEvent(p->streams[rank], ev.app));
 }
 
-static constexpr bool ggml_cuda_ar_peer_copy_allowed(const ggml_cuda_ar_pipeline * p) {
+// P2P for the reduction in flight: verified at init AND allowed for this call's size (mode 3 size gate).
+static inline bool ggml_cuda_ar_p2p_active(const ggml_cuda_ar_pipeline * p) {
+    // the process-wide kill also stops pipelines whose own canary passed earlier (folded into p2p_call per call)
+    return p->p2p.enabled && p->p2p_call;
+}
+
+static inline bool ggml_cuda_ar_peer_copy_allowed(const ggml_cuda_ar_pipeline * p) {
 #if defined(GGML_CUDA_NO_PEER_COPY)
     GGML_UNUSED(p);
     return false;
 #else
-    return p->p2p.enabled;
+    return ggml_cuda_ar_p2p_active(p);
 #endif
 }
 
@@ -901,8 +916,8 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             p->p2p_mode = 0;
         }
     }
-    if (p->p2p_mode < 0 || p->p2p_mode > 2) {
-        GGML_LOG_WARN("%s: invalid GGML_CUDA_AR_P2P=%d (expected 0, 1, or 2); treating as 0 (off)\n",
+    if (p->p2p_mode < 0 || p->p2p_mode > 3) {
+        GGML_LOG_WARN("%s: invalid GGML_CUDA_AR_P2P=%d (expected 0, 1, 2, or 3); treating as 0 (off)\n",
                       __func__, p->p2p_mode);
         p->p2p_mode = 0;
     }
@@ -917,6 +932,15 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             p->mapped_mode = 0;
         }
     }
+    // Flag-off: GGML_CUDA_AR_P2P=3 = P2P only for large (prefill) reductions, host-staged for small (decode)
+    // ones; P2P costs ~17% more per decode-size sync on PCIe 3090s but is 1.6-1.7x faster at prefill sizes (measured on 2x RTX 3090).
+    p->p2p_min_bytes = 0;
+    if (p->p2p_mode == 3) {
+        p->p2p_min_bytes = std::max<uint64_t>(1, ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_MIN_BYTES", 1024 * 1024));
+    }
+    p->p2p_call = true;
+    p->n_p2p_calls = 0;
+    p->n_host_calls = 0;
     // Default off: D2H and H2D of one device share streams[i], so a device
     // uploads nothing until all of its downloads are queued behind it.  With
     // GGML_CUDA_AR_DUPLEX=1 the H2Ds get their own stream and the two
@@ -1066,16 +1090,37 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     p->buf_bytes = GGML_CUDA_AR_MAX_BYTES;
 
     // Initialize P2P and Mapped-Host paths BEFORE allocating fallback host_buf/host_large/dev_tmp
-    // so P2P avoids allocating 32 MiB dead dev_tmp / 64 MiB unused host_large (protecting 256 MiB BAR1),
-    // and strict mutual exclusion holds between P2P and Mapped-Host.
+    // so mapped mode can skip the host-staged buffers and strict mutual exclusion holds between P2P and Mapped-Host.
+    // Sized mode mixes P2P and host-staged calls; the lockstep slot ring shares lockstep_last_slot with the P2P path, so
+    // the two are not combined (lockstep is opt-in and off by default).
+    if (p->p2p_mode == 3 && p->lockstep) {
+        GGML_LOG_WARN("%s: GGML_CUDA_AR_P2P=3 (sized) is not supported with GGML_CUDA_AR_LOCKSTEP=1; P2P off\n", __func__);
+        p->p2p_mode = 0;
+    }
     char p2p_diag[256] = {};
     const int eff_p2p_mode = (p->mapped_mode == 2) ? 0 : p->p2p_mode;
-    if (ggml_cuda_ar_p2p_init(&p->p2p, p->devices, p->buf_bytes, p->copy_bytes, eff_p2p_mode, p2p_diag, sizeof(p2p_diag))) {
-        GGML_LOG_WARN("%s: P2P_AR=ON (%s; GGML_CUDA_AR_P2P=0 disables)\n", __func__, p2p_diag);
+    const bool p2p_ok = ggml_cuda_ar_p2p_init(&p->p2p, p->devices, p->buf_bytes, p->copy_bytes, eff_p2p_mode, p2p_diag, sizeof(p2p_diag));
+    if (!p2p_ok && ggml_cuda_p2p_killed() && g_ggml_cuda_ar_p2p_graphs.load() > 0) {
+        // Eager calls of earlier pipelines now take the host path, but CUDA graphs captured with P2P AllReduce nodes
+        // (opt-in lockstep / test capture only; the server runs the AllReduce eagerly) would replay peer writes.
+        GGML_ABORT("P2P data canary failed while %d CUDA graph(s) with P2P AllReduce nodes exist; stopping instead of "
+                   "replaying peer writes on a platform that failed the check (see docs/p2p-unlock.md)",
+                   (int) g_ggml_cuda_ar_p2p_graphs.load());
+    }
+    if (p2p_ok) {
+        if (p->p2p_mode == 3) {
+            GGML_LOG_WARN("%s: P2P_AR=ON sized (P2P for reductions >= %zu B, host-staged below; %s; GGML_CUDA_AR_P2P=0 disables)\n",
+                          __func__, p->p2p_min_bytes, p2p_diag);
+        } else {
+            GGML_LOG_WARN("%s: P2P_AR=ON (%s; GGML_CUDA_AR_P2P=0 disables)\n", __func__, p2p_diag);
+        }
+    } else if (p->p2p_mode == 3) {
+        GGML_LOG_WARN("%s: P2P_AR=OFF (sized mode: %s; host-staged for the whole run)\n", __func__, p2p_diag);
     } else {
         if (p->p2p_mode == 2) {
             ggml_cuda_ar_pipeline_free(p);
-            GGML_ABORT("GGML_CUDA_AR_P2P=2 requested but P2P AllReduce init failed: %s", p2p_diag);
+            GGML_ABORT("GGML_CUDA_AR_P2P=2 (require, test/gate mode) requested but P2P was refused: %s. "
+                       "See docs/p2p-unlock.md ('Before you turn it on'); modes 1 and 3 fall back to host-staged instead", p2p_diag);
         }
         GGML_LOG_WARN("%s: P2P_AR=OFF (%s; using host-staged fallback)\n", __func__, p2p_diag);
     }
@@ -1127,7 +1172,9 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // (stock, lockstep, tagged, or Q8 over host_buf) can be dispatched.
     const int    host_buf_slots = p->lockstep ? GGML_CUDA_AR_LOCKSTEP_POOL_SIZE : p->pool_size;
     const size_t host_buf_total = (size_t) host_buf_slots * p->buf_bytes;
-    const bool   need_host_buf  = !p->p2p.enabled && (!p->mapped.enabled || p->use_q8);
+    // With P2P on, the host-staged path stays allocated: sized mode (GGML_CUDA_AR_P2P=3) sends small reductions through it,
+    // and a process-wide P2P kill (failed data canary) moves every pipeline to it mid-run.
+    const bool   need_host_buf  = !p->mapped.enabled || p->use_q8;
     if (need_host_buf) {
         for (size_t i = 0; i < n_devices; ++i) {
             if (p->host_buf[i].alloc(host_buf_total) != cudaSuccess) {
@@ -1147,20 +1194,17 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         }
     }
 
-    // Copy-engine path: size dev_tmp to effective copy bytes (1 MiB when P2P peer-copy is
-    // active instead of 32 MiB, keeping total P2P BAR1 VRAM <= ~5 MiB/GPU and skipping
-    // unused 64 MiB pinned host_large).
-    const bool   peer_copy_on   = ggml_cuda_ar_peer_copy_allowed(p);
-    const size_t dev_tmp_bytes  = peer_copy_on ? p->p2p.copy_bytes : p->copy_bytes;
+    // Copy-engine path.
+    // P2P peer-copy calls use p2p.copy_bytes (<= copy_bytes) of dev_tmp; host-staged calls (sized mode below the size gate,
+    // or after a P2P kill) need the full copy_bytes scratch and host_large, so both are sized for the host path.
+    const size_t dev_tmp_bytes  = p->copy_bytes;
     for (size_t i = 0; i < n_devices; ++i) {
         ggml_cuda_set_device(p->devices[i]);
-        if (!peer_copy_on) {
-            if (p->host_large[i].alloc(p->copy_bytes) != cudaSuccess) {
-                GGML_LOG_ERROR("%s: alloc for large staging failed (%zu bytes)\n",
-                               __func__, p->copy_bytes);
-                ggml_cuda_ar_pipeline_free(p);
-                return nullptr;
-            }
+        if (p->host_large[i].alloc(p->copy_bytes) != cudaSuccess) {
+            GGML_LOG_ERROR("%s: alloc for large staging failed (%zu bytes)\n",
+                           __func__, p->copy_bytes);
+            ggml_cuda_ar_pipeline_free(p);
+            return nullptr;
         }
         if (cudaMalloc(reinterpret_cast<void **>(&p->dev_tmp[i]), dev_tmp_bytes) != cudaSuccess) {
             GGML_LOG_ERROR("%s: cudaMalloc for copy scratch failed (%zu bytes) on device %d\n",
@@ -1347,7 +1391,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                           "copy_threshold=%zu KB, bf16_threshold=%zu B, lockstep=%d, p2p=%d, mapped=%d, q8_wire=%d\n",
                           __func__, n_devices,
                           need_host_buf ? (p->buf_bytes >> 10) : (size_t) 0,
-                          (peer_copy_on ? dev_tmp_bytes : p->copy_bytes) >> 20,
+                          p->copy_bytes >> 20,
                           p->copy_threshold >> 10, p->bf16_threshold, p->lockstep ? 1 : 0,
                           p->p2p.enabled ? 1 : 0, p->mapped.enabled ? 1 : 0, p->use_q8 ? 1 : 0);
         }
@@ -1365,6 +1409,10 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
 void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
     if (!p) {
         return;
+    }
+    if (p->n_p2p_graphs > 0) {
+        g_ggml_cuda_ar_p2p_graphs.fetch_sub(p->n_p2p_graphs);
+        p->n_p2p_graphs = 0;
     }
 
     // Drain all in-flight kernels before tearing down resources.
@@ -1894,6 +1942,9 @@ bool ggml_cuda_ar_allreduce_l2pf(
     GGML_ASSERT(ne > 0);
 
     const size_t   input_nbytes = ggml_nbytes(tensors[0]);
+    // the process-wide kill is read ONCE per call here, so one call never mixes P2P and host-staged decisions
+    p->p2p_call = (p->p2p_min_bytes == 0 || input_nbytes >= p->p2p_min_bytes) && !ggml_cuda_p2p_killed();
+    if (ggml_cuda_ar_p2p_active(p)) { p->n_p2p_calls++; } else { p->n_host_calls++; }
 
     // Detect active CUDA graph capture up-front so graph-safe paths never enter
     // non-capturable copy-engine or stock host-sync paths (e.g. MAPPED + Q8).
@@ -1941,7 +1992,7 @@ bool ggml_cuda_ar_allreduce_l2pf(
     if (use_q8 && !p->q8_logged) {
         p->q8_logged = true;
         GGML_LOG_WARN("%s: TSPLIT_WIRE_Q8 engaged (ne=%lld, wire=%zu B vs %zu B input, p2p=%d)\n",
-                      __func__, (long long) ne, nbytes, input_nbytes, p->p2p.enabled ? 1 : 0);
+                      __func__, (long long) ne, nbytes, input_nbytes, ggml_cuda_ar_p2p_active(p) ? 1 : 0);
     }
 
     // Decide between copy-engine and chunked kernel paths based on the working
@@ -2070,8 +2121,9 @@ bool ggml_cuda_ar_allreduce_l2pf(
         // The kernel moves values as float4: needs 16-byte aligned data on both cards (the backend entry point
         // already requires it; a direct caller with unaligned data keeps the stock kernel).
         const bool   use_tag3        = !use_q8 && p->tag3 && p->tag3_ar_ready && use_bf16 &&
-                                       input_type == GGML_TYPE_F32 && !p->tagged && !p->mapped.enabled;
-        const bool   use_tagged      = !use_q8 && !use_tag3 && !p->p2p.enabled && !p->mapped.enabled && p->tagged && use_bf16 && !p->lockstep &&
+                                       input_type == GGML_TYPE_F32 && !p->tagged && !p->mapped.enabled &&
+                                       (!p->p2p.enabled || ggml_cuda_ar_p2p_active(p)); // P2P staging only while P2P is allowed for this call
+        const bool   use_tagged      = !use_q8 && !use_tag3 && !ggml_cuda_ar_p2p_active(p) && !p->mapped.enabled && p->tagged && use_bf16 && !p->lockstep &&
                                        ((uintptr_t) tensors[0]->data & 0xF) == 0 && ((uintptr_t) tensors[1]->data & 0xF) == 0;
         const size_t max_chunk_elems = use_q8 ? ggml_cuda_ar_q8_max_elems(p->buf_bytes)
                                               : (use_tag3 ? GGML_CUDA_AR_TAG3_MAX_CHUNK_ELEMS
@@ -2145,11 +2197,11 @@ bool ggml_cuda_ar_allreduce_l2pf(
                     GGML_LOG_WARN("%s: AR_TAG3 engaged (ne=%zu p2p=%d capture=%d)\n",
                                   __func__, chunk_elems, p->p2p.enabled ? 1 : 0, capturing ? 1 : 0);
                 }
-            } else if (p->p2p.enabled) {
+            } else if (ggml_cuda_ar_p2p_active(p)) {
                 // Direct 1-stage P2P posted peer-push into peer VRAM + local VRAM arrival spin.
                 // Capture-safe 3-slot device counter ring eliminates host cudaEventSynchronize/Record.
                 const int slot = ggml_cuda_ar_p2p_next_slot(&p->p2p, p->lockstep_capture_n, &p->lockstep_capture_idx);
-                if (p->lockstep || p->p2p.enabled) {
+                if (p->lockstep || ggml_cuda_ar_p2p_active(p)) {
                     p->lockstep_last_slot = slot;
                 }
 
@@ -2443,8 +2495,13 @@ bool ggml_cuda_ar_pipeline_is_lockstep(const ggml_cuda_ar_pipeline * p) {
     return p != nullptr && p->lockstep;
 }
 
+void ggml_cuda_ar_pipeline_path_counts(const ggml_cuda_ar_pipeline * p, uint64_t * n_p2p, uint64_t * n_host) {
+    *n_p2p  = p ? p->n_p2p_calls  : 0;
+    *n_host = p ? p->n_host_calls : 0;
+}
+
 bool ggml_cuda_ar_pipeline_is_p2p(const ggml_cuda_ar_pipeline * p) {
-    return p != nullptr && p->p2p.enabled;
+    return p != nullptr && p->p2p.enabled && !ggml_cuda_p2p_killed();
 }
 
 bool ggml_cuda_ar_pipeline_is_q8(const ggml_cuda_ar_pipeline * p) {
@@ -2459,8 +2516,10 @@ size_t ggml_cuda_ar_pipeline_p2p_vram_bytes(const ggml_cuda_ar_pipeline * p) {
     if (p == nullptr || !p->p2p.enabled) {
         return 0;
     }
-    const size_t dev_tmp_bytes = p->dev_tmp[0] ? ggml_cuda_ar_effective_copy_bytes(p) : 0;
-    return ggml_cuda_ar_p2p_vram_bytes(&p->p2p) + dev_tmp_bytes;
+    // P2P-owned scratch only: the peer-copy share of dev_tmp (p2p.copy_bytes). dev_tmp itself is allocated at the full
+    // host-staged copy size (sized mode below the gate and the post-kill fallback use it); that part is not P2P scratch.
+    const size_t dev_tmp_p2p = p->dev_tmp[0] ? std::min(p->p2p.copy_bytes, p->copy_bytes) : 0;
+    return ggml_cuda_ar_p2p_vram_bytes(&p->p2p) + dev_tmp_p2p;
 }
 
 bool ggml_cuda_ar_pipeline_is_l2pf(const ggml_cuda_ar_pipeline * p) {
@@ -2581,6 +2640,14 @@ void ggml_cuda_ar_lockstep_capture_begin(ggml_cuda_ar_pipeline * p, int n_ar) {
     if (!p || (!p->lockstep && !p->p2p.enabled && !p->tag3 && !p->fn_ring_ready)) {
         return;
     }
+    // Sized P2P mixes the host-staged chunked path (host slot waits, not capture-safe) with P2P; the backend calls
+    // the AllReduce eagerly between per-card graph segments, so capture is refused rather than half-supported.
+    GGML_ASSERT(!(p->p2p.enabled && p->p2p_mode == 3) && "GGML_CUDA_AR_P2P=3 (sized) does not support CUDA graph capture of the AllReduce");
+    if (!p->lockstep && p->p2p.enabled && ggml_cuda_p2p_killed()) {
+        // after a P2P kill this pipeline's AllReduce runs host-staged, whose slot waits are not capture-safe
+        GGML_ABORT("P2P was disabled for this process after a data-canary failure; this P2P AllReduce pipeline can no "
+                   "longer be captured into a CUDA graph (run eagerly, or GGML_CUDA_AR_LOCKSTEP=1; see docs/p2p-unlock.md)");
+    }
     GGML_ASSERT(p->lockstep_capture_n == 0);
     GGML_ASSERT(n_ar >= 2);
     p->lockstep_saved_last_slot = p->lockstep_last_slot;
@@ -2598,6 +2665,11 @@ void ggml_cuda_ar_lockstep_capture_end(ggml_cuda_ar_pipeline * p) {
     }
     GGML_ASSERT(p->lockstep_capture_n >= 2);
     GGML_ASSERT(p->lockstep_capture_idx == p->lockstep_capture_n);
+    // counted when P2P was live for this capture; released only at pipeline_free (over-counts re-captures: the safe direction)
+    if (ggml_cuda_ar_p2p_active(p)) {
+        p->n_p2p_graphs++;
+        g_ggml_cuda_ar_p2p_graphs.fetch_add(1);
+    }
     p->lockstep_capture_n   = 0;
     p->lockstep_capture_idx = 0;
     p->lockstep_last_slot   = p->lockstep_saved_last_slot;
@@ -2816,6 +2888,14 @@ bool ggml_cuda_ar_fuse_norm_fits(
             nrows <= 0 || nrows > GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS ||
             ne <= 0 || ne > std::numeric_limits<int>::max()) {
         return false;
+    }
+    // The fused rings stage over P2P whenever the pipeline has P2P: decline (the stock AllReduce runs, host-staged)
+    // after a process-wide P2P kill, and in sized mode (GGML_CUDA_AR_P2P=3) for reductions below the P2P size gate.
+    if (p->p2p.enabled) {
+        const size_t in_bytes = (size_t) ne * ggml_type_size(partials[0]->type);
+        if (ggml_cuda_p2p_killed() || (p->p2p_min_bytes != 0 && in_bytes < p->p2p_min_bytes)) {
+            return false;
+        }
     }
 
     // Must match active BF16 wire (F32 input >= bf16_threshold, chunked path).
@@ -3166,6 +3246,11 @@ bool ggml_cuda_ar_allreduce_l2pf(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml
 bool ggml_cuda_ar_pipeline_is_lockstep(const ggml_cuda_ar_pipeline *) {
     return false;
 }
+void ggml_cuda_ar_pipeline_path_counts(const ggml_cuda_ar_pipeline *, uint64_t * n_p2p, uint64_t * n_host) {
+    *n_p2p = 0;
+    *n_host = 0;
+}
+
 bool ggml_cuda_ar_pipeline_is_p2p(const ggml_cuda_ar_pipeline *) {
     return false;
 }

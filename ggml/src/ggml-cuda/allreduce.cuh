@@ -69,6 +69,8 @@ GGML_BACKEND_API void ggml_cuda_ar_tag3_set_wrap_test_state(
     uint32_t                counter_val,
     uint64_t                host_epoch_uses,
     bool                    clear_stage);
+// Calls that took the P2P path / the host-staged path so far (GGML_CUDA_AR_P2P=3 size gate test hook).
+GGML_BACKEND_API void ggml_cuda_ar_pipeline_path_counts(const ggml_cuda_ar_pipeline * pipeline, uint64_t * n_p2p, uint64_t * n_host);
 
 // Bounded peer wait (GGML_CUDA_AR_TIMEOUT_MS=<ms>, default off): bitmask of ranks
 // whose AR kernel gave up waiting for the peer (bits 0-7 chunked kernel, 8-15
