@@ -3693,7 +3693,8 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         ggml_backend_buffer_type_t hb = ggml_backend_buffer_get_type(head->buffer);
         ggml_backend_buffer_type_t tb = ggml_backend_get_default_buffer_type(draft_vocab_tsplit_backend);
         // AI65NL / AI8H heads have no plain rows (16-row slabs): the shortlist head is decoded from the slabs into Q6_K
-        // rows (LLAMA_DRAFT_HEAD_Q4=1: Q4_0), as the one-card compact head does; static map (no hot slots), as there.
+        // rows (LLAMA_DRAFT_HEAD_Q4=1: Q4_0) with llama_draft_compact_build, the decoder of the one-card AI compact head
+        // (same rows fnv64 as one card for an AI65NL head); static map (no hot slots, LLAMA_DRAFT_HOT_AI is not read here).
         const bool ai_head = head->type == GGML_TYPE_AI65NL || head->type == GGML_TYPE_AI8H;
         const ggml_type ai_ct = llama_draft_head_q4_enabled() && llama_draft_head_q4_can_convert(GGML_TYPE_Q6_K, head->ne[0]) ?
                 GGML_TYPE_Q4_0 : GGML_TYPE_Q6_K;
