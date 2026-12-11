@@ -196,6 +196,8 @@ target_include_directories(test-sjkvarn-attn PRIVATE ${PROJECT_SOURCE_DIR}/ggml/
 llama_build_and_test(test-sjkvarn-fused-rot.cpp LABEL "turbo")
 llama_build_and_test(test-sjkvarn-state.cpp LABEL "turbo")
 target_include_directories(test-sjkvarn-state PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+llama_build_and_test(test-kvcal-fit.cpp LABEL "turbo") # [KVCAL] SJWU transform fitter math
+target_include_directories(test-kvcal-fit PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/tools/kvcal)
 llama_build_and_test(test-verify-ragged.cpp)
 llama_build_and_test(test-sjkvarn-split.cpp LABEL "turbo")
 target_include_directories(test-sjkvarn-split PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
