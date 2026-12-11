@@ -92,6 +92,8 @@ struct llama_context::b1_warm_job {
 #include <sys/resource.h>
 #endif
 
+static int vgraph_default_maxw(); // [VGRAPH2C] default kept-width cap (LLAMA_SPEC_VGRAPH_MAXW)
+
 static bool llama_q4p_round_enabled() {
     const char * e = std::getenv("GGML_CUDA_Q4P_ROUND");
     return e != nullptr && std::atoi(e) != 0;
@@ -9086,15 +9088,32 @@ build_graph:
         const char * v = getenv("LLAMA_DSPARK_PLAN_SLOTS");
         return v == nullptr || strcmp(v, "0") != 0; // default on; =0 turns it off
     }();
-    // VGRAPH (opt-in: LLAMA_SPEC_VGRAPH=1): the target context keeps one allocated verify graph per draft width.
+    // VGRAPH (LLAMA_SPEC_VGRAPH=1; default on for one-slot qwen35 under -sm tensor, see [VGRAPH2C]): the target context keeps one allocated verify graph per draft width.
     // A speculative verify ubatch (2..LLAMA_PLAN_SLOTS_MAX tokens, every token an output) gets plan slot n_tokens-1
     // and its own graph result; every other ubatch uses slot 0. Without it a round whose draft depth differs from
     // the previous round's rebuilds, splits and allocates the verify graph (~7-8 ms on a 3090, MTPPUNCT). Graphs
     // and their allocation are the same as without slots, so outputs are unchanged.
-    const bool vgraph_env = [] {
+    // [VGRAPH2C] default on for Qwen 3.5 dense (qwen35) under -sm tensor with one slot (-np 1): gated there (6-seed ABBA,
+    // Taichi 2x RTX 3090 300 W, 27B P76 24dense, replies identical, fewer verify graph rebuilds when the draft width changes;
+    // numbers in the commit message). One card and multi-slot servers are not gated and keep the old default.
+    // LLAMA_SPEC_VGRAPH=0 turns it off, =1 forces it on.
+    // [VGRAPH2C] cap: under the default only verify widths <= LLAMA_SPEC_VGRAPH_MAXW (default 8, 2..64) get their own kept graph;
+    // wider verifies (hybrid n-gram rounds reach 32) use slot 0 as before, so host RAM stays bounded (~80 MiB per kept width).
+    // An explicit LLAMA_SPEC_VGRAPH=1 keeps every width (unchanged opt-in behaviour).
+    int vgraph_maxw = LLAMA_PLAN_SLOTS_MAX;
+    const bool vgraph_env = [&] {
         const char * v = getenv("LLAMA_SPEC_VGRAPH");
         if (v != nullptr && *v != '\0') {
             return atoi(v) != 0;
+        }
+        if (model.arch == LLM_ARCH_QWEN35 && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && cparams.n_seq_max == 1) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                LLAMA_LOG_INFO("llama_context: [VGRAPH2C] per-width verify graph default on (qwen35, -sm tensor, one slot; widths <= %d kept; LLAMA_SPEC_VGRAPH=0 turns it off)\n",
+                        vgraph_default_maxw());
+            }
+            vgraph_maxw = vgraph_default_maxw();
+            return true;
         }
         return llama_q4p_round_enabled() || llama_q4p_mu_enabled() || llama_q4s_pipestop_enabled() || llama_q4s_win_enabled();
     }();
@@ -9141,7 +9160,8 @@ build_graph:
                 n_outputs > 0 && n_outputs < ubatch.n_tokens;
         int want = want_slot;
         if (use_vgraph) {
-            const bool verify = ubatch.n_tokens >= 2 && ubatch.n_tokens <= LLAMA_PLAN_SLOTS_MAX && n_outputs == ubatch.n_tokens;
+            const bool verify = ubatch.n_tokens >= 2 && ubatch.n_tokens <= (uint32_t) std::min(vgraph_maxw, (int) LLAMA_PLAN_SLOTS_MAX) &&
+                    n_outputs == ubatch.n_tokens;
             want = verify ? (int) ubatch.n_tokens - 1 : 0;
         } else if (chain_plan_slots_env && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                 model.arch == LLM_ARCH_QWEN4EXP && cparams.mtp_chain &&
@@ -14440,6 +14460,15 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
 
 llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
+}
+
+static int vgraph_default_maxw() {
+    static const int w = [] {
+        const char * v = getenv("LLAMA_SPEC_VGRAPH_MAXW");
+        const int x = (v != nullptr && *v != '\0') ? atoi(v) : 8;
+        return std::max(2, std::min(x, 64));
+    }();
+    return w;
 }
 
 llm_graph_result * llama_context::get_gf_res_vg(int slot) {

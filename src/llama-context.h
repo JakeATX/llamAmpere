@@ -1142,7 +1142,7 @@ private:
     uint64_t           gf_res_prev_epoch  = 0; // ggml_backend_sched_get_alloc_epoch when gf_res_prev_active was allocated
     // fork ROUNDPREP (LLAMA_MTP_PLAN_SLOTS=1): the helper keeps its catch-up graph (slot 0) and its guess-step graph
     // (slot 1) allocated in two scheduler plans, so the first guess step of a round reuses last round's graph
-    // VGRAPH (LLAMA_SPEC_VGRAPH=1) widens this to one slot per speculative verify width (slot = n_tokens - 1)
+    // VGRAPH (LLAMA_SPEC_VGRAPH=1 or the one-slot qwen35 -sm tensor default) widens this to one slot per speculative verify width (slot = n_tokens - 1)
     static constexpr int LLAMA_PLAN_SLOTS_MAX = 64; // matches GGML_SCHED_MAX_PLANS
     std::array<llm_graph_result *, LLAMA_PLAN_SLOTS_MAX> plan_res    = {};
     std::array<uint64_t, LLAMA_PLAN_SLOTS_MAX>           plan_epoch  = {};
