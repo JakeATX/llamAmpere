@@ -74,7 +74,12 @@ static void test_split_reader() {
     std::filesystem::remove_all(dir);
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    if (argc > 1) { // optional: census of a real model (split or not), e.g. a Flash-Next 2-file split
+        const common_feature_census c = common_feature_read_census(argv[1]);
+        printf("census %s: ok=%d tensors=%zu\n", argv[1], c.ok ? 1 : 0, c.tensors.size());
+        return c.ok ? 0 : 1;
+    }
     test_split_reader();
 
     common_params params;
