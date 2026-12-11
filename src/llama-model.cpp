@@ -1313,6 +1313,23 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (type == GGML_TYPE_AIF25_V3 || type == GGML_TYPE_AIF25_V3_128) {
             return axis == 1 ? 16 : (type == GGML_TYPE_AIF25_V3 ? 256 : 128);
         }
+        // rotated 8-bit formats: a K slice must hold whole rotation blocks.
+        //   AI8H: 16-row slabs on M; on K the rotation is H256 when K % 256 == 0, else H128, chosen from the slice's own K
+        //   (same rule as the AI4 branch below), so a K slice must keep K % 256 == 0, and an H128 tensor stays whole.
+        //   ConvRot Q8_CR/Q5_CR/Q6_CR: rows rotated in groups of QK8_CR = 256 along K.
+        // Other axes (3-D group/head splits) carry no rotation constraint.
+        if (type == GGML_TYPE_AI8H) {
+            if (axis == 1) {
+                return 16;
+            }
+            if (axis != 0) {
+                return 1;
+            }
+            return t->ne[0] % 256 != 0 ? t->ne[0] : 256;
+        }
+        if (type == GGML_TYPE_Q8_CR || type == GGML_TYPE_Q5_CR || type == GGML_TYPE_Q6_CR) {
+            return axis == 0 ? 256 : 1;
+        }
         if (ggml_ai4_rate(type) != 0 || type == GGML_TYPE_AIF25_U || type == GGML_TYPE_AIF25_U2 || type == GGML_TYPE_AIF175_U2 ||
                 type == GGML_TYPE_AIF25_U2_512 || type == GGML_TYPE_AI65NL) {
             if (axis == 1) {

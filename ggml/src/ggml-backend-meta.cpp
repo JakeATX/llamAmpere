@@ -1930,7 +1930,7 @@ static size_t ggml_backend_meta_slab_rows(const ggml_tensor * tensor) {
         slab = 32;
     } else if (ggml_ai4_rate(tensor->type) != 0 || tensor->type == GGML_TYPE_AIF25_U || tensor->type == GGML_TYPE_AIF25_U2 ||
             tensor->type == GGML_TYPE_AIF175_U2 || tensor->type == GGML_TYPE_AIF25_U2_512 ||
-            tensor->type == GGML_TYPE_AI65NL ||
+            tensor->type == GGML_TYPE_AI65NL || tensor->type == GGML_TYPE_AI8H ||
             tensor->type == GGML_TYPE_AIF25_V3 || tensor->type == GGML_TYPE_AIF25_V3_128) {
         slab = 16;
     }
