@@ -22,6 +22,8 @@ struct ggml_cuda_elastic {
     uint8_t     value    = 0; // fill of a newly mapped page
     std::vector<uint8_t> mapped;
     std::vector<std::shared_ptr<allocation>> aliases;
+    int test_fail_alias_after = -1;
+    bool test_fail_detach = false;
     size_t      n_mapped    = 0;
     cudaStream_t fill_stream = nullptr; // fork (ELASTICMEM): non-blocking stream for zero-filling newly mapped pages
 };
@@ -88,15 +90,20 @@ void ggml_cuda_elastic_first_ranges(const size_t * off, const size_t * len, int 
     t_first_len.assign(len, len + (n > 0 ? n : 0));
 }
 
-ggml_cuda_elastic * ggml_cuda_elastic_create(int device, int physical_device, size_t size, void ** base) {
-    const bool first = t_first_set;
-    t_first_set = false;
+size_t ggml_cuda_elastic_granularity(int physical_device) {
     CUmemAllocationProp prop = {};
     prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     prop.location.id   = physical_device;
     size_t page = 0;
-    if (cuMemGetAllocationGranularity(&page, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || page == 0) {
+    return cuMemGetAllocationGranularity(&page, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS ? page : 0;
+}
+
+ggml_cuda_elastic * ggml_cuda_elastic_create(int device, int physical_device, size_t size, void ** base) {
+    const bool first = t_first_set;
+    t_first_set = false;
+    const size_t page = ggml_cuda_elastic_granularity(physical_device);
+    if (page == 0) {
         return nullptr;
     }
     auto * e = new ggml_cuda_elastic;
@@ -104,7 +111,7 @@ ggml_cuda_elastic * ggml_cuda_elastic_create(int device, int physical_device, si
     e->physical = physical_device;
     e->page     = page;
     e->size     = std::max(page, (size + page - 1)/page*page);
-    if (cuMemAddressReserve(&e->base, e->size, 0, 0, 0) != CUDA_SUCCESS) {
+    if (cuMemAddressReserve(&e->base, e->size, page, 0, 0) != CUDA_SUCCESS) {
         delete e;
         return nullptr;
     }
@@ -306,6 +313,10 @@ bool ggml_cuda_elastic_alias(ggml_cuda_elastic * e, size_t src, size_t dst, size
     }
     size_t done = 0;
     for (; done < count; ++done) {
+        if (e->test_fail_alias_after == static_cast<int>(done)) {
+            e->test_fail_alias_after = -1;
+            break;
+        }
         if (!elastic_rebind(e, dst+done, e->aliases[src+done]->handle, previous[done]->handle)) {
             break;
         }
@@ -343,6 +354,10 @@ bool ggml_cuda_elastic_detach(ggml_cuda_elastic * e, size_t offset, size_t size)
         if (!ref || ref.unique()) {
             continue;
         }
+        if (e->test_fail_detach) {
+            e->test_fail_detach = false;
+            return false;
+        }
         if (!synchronized) {
             ggml_cuda_set_device(e->device);
             CUDA_CHECK(cudaDeviceSynchronize());
@@ -357,7 +372,7 @@ bool ggml_cuda_elastic_detach(ggml_cuda_elastic * e, size_t offset, size_t size)
             return false;
         }
         CUdeviceptr temporary;
-        if (cuMemAddressReserve(&temporary, e->page, 0, 0, 0) != CUDA_SUCCESS) {
+        if (cuMemAddressReserve(&temporary, e->page, e->page, 0, 0) != CUDA_SUCCESS) {
             CU_CHECK(cuMemRelease(handle));
             return false;
         }
@@ -384,9 +399,16 @@ bool ggml_cuda_elastic_detach(ggml_cuda_elastic * e, size_t offset, size_t size)
     return true;
 }
 
+void ggml_cuda_elastic_fail_next(ggml_cuda_elastic * e, int alias_pages, bool detach) {
+    e->test_fail_alias_after = alias_pages;
+    e->test_fail_detach = detach;
+}
+
 #else // no VMM: the elastic buffer type is not offered
 
 struct ggml_cuda_elastic {};
+
+size_t ggml_cuda_elastic_granularity(int) { return 0; }
 
 ggml_cuda_elastic * ggml_cuda_elastic_create(int, int, size_t, void **) { return nullptr; }
 void   ggml_cuda_elastic_first_ranges(const size_t *, const size_t *, int) {}
@@ -397,5 +419,6 @@ size_t ggml_cuda_elastic_mapped(const ggml_cuda_elastic *) { return 0; }
 size_t ggml_cuda_elastic_page(const ggml_cuda_elastic *) { return 0; }
 bool ggml_cuda_elastic_alias(ggml_cuda_elastic *, size_t, size_t, size_t) { return false; }
 bool ggml_cuda_elastic_detach(ggml_cuda_elastic *, size_t, size_t) { return false; }
+void ggml_cuda_elastic_fail_next(ggml_cuda_elastic *, int, bool) {}
 
 #endif

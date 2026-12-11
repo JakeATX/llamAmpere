@@ -5623,6 +5623,17 @@ llama_seq_id llama_elastic_kv_oom_seq(llama_context * ctx) {
     return kv && kv->elastic_paged() ? kv->elastic_oom_seq() : -1;
 }
 
+llama_seq_id llama_kv_cow_write_failure(llama_context * ctx) {
+    const auto * memory = ctx ? dynamic_cast<const llama_memory_hybrid_idx *>(ctx->get_memory()) : nullptr;
+    return memory ? memory->get_cow_write_failure() : -1;
+}
+
+bool llama_kv_cow_enabled(llama_context * ctx) {
+    const auto * memory = ctx ? dynamic_cast<const llama_memory_hybrid_idx *>(ctx->get_memory()) : nullptr;
+    return memory && memory->get_mem_attn()->has_cow_pages() &&
+           memory->get_mem_idx() && memory->get_mem_idx()->has_cow_pages();
+}
+
 int32_t llama_elastic_kv_oom_seq_delta(llama_context * ctx, llama_seq_id seq_id) {
     auto * kv = ctx ? llama_sj_kvarn_cache(ctx->get_memory()) : nullptr;
     return kv && kv->elastic_paged() ? kv->elastic_oom_seq_delta(seq_id) : 0;
@@ -5710,8 +5721,7 @@ bool llama_context::memory_update(bool optimize, bool * success) {
     // fork: LLAMA_MEMCP_NORESERVE=1 (default off): an explicit llama_memory_update() that only copied KV streams keeps
     // the scheduler's graph reserve (the copy runs outside the graph and does not reset the scheduler). Decode callers
     // (success == nullptr) always take the reserve below, as before.
-    const char * cow = std::getenv("LLAMA_Q4_KV_COW");
-    if (success && update_ok && !reserve_needed && (llama_memcp_noreserve_enabled() || (cow && std::atoi(cow) != 0))) {
+    if (success && update_ok && !reserve_needed && (llama_memcp_noreserve_enabled() || llama_kv_cow_enabled(this))) {
         *success = true;
         return true;
     }
@@ -12660,6 +12670,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
                 {
+                    if (llama_kv_cow_write_failure(this) >= 0) {
+                        return 1;
+                    }
                     if (elastic_kv && elastic_kv->elastic_oom_seq() >= 0) {
                         // fork (ELASTICMEM): paged elastic KV could not map the next records for this seq; do not
                         // grow other buffers or fail with -2, return 1 so the server stops only that slot.

@@ -287,7 +287,8 @@ bool ggml_cuda_kvstore_store_ok(const ggml_tensor * st) {
     if (st->op != GGML_OP_SET_ROWS || st->type != GGML_TYPE_TQ6_0 ||
             ggml_get_op_params_i32(st, 1) != GGML_SET_ROWS_SJKVARN_ROT256 || src0->type != GGML_TYPE_F32 ||
             (src1->type != GGML_TYPE_I64 && src1->type != GGML_TYPE_I32) || src0->nb[0] != sizeof(float) ||
-            src0->ne[0] % KVS_GROUP != 0 || ggml_nelements(src0) == 0) {
+            src0->ne[0] % KVS_GROUP != 0 || ggml_nelements(src0) == 0 ||
+            ggml_get_op_params_i32(st, 5) != 0) { // padded streams require the stride-aware SET_ROWS kernel
         return false;
     }
     const int sink_rows = ggml_get_op_params_i32(st, 2);

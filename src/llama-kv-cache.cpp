@@ -1024,7 +1024,8 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_type_t cow_buft = nullptr;
         const char * cow = std::getenv("LLAMA_Q4_KV_COW");
         if (cow && std::atoi(cow) != 0 && (idx_ring_rows > 0 ||
-                (sj_kvarn.enabled() && !is_mla && !sj_kvarn_swa && type_k == GGML_TYPE_TQ6_0 && type_v == GGML_TYPE_TQ6_0 &&
+                (sj_kvarn.enabled() && !is_mla && !sj_kvarn_swa && sj_kvarn.transform.empty() &&
+                 type_k == GGML_TYPE_TQ6_0 && type_v == GGML_TYPE_TQ6_0 &&
                  llama_sj_kvarn_fused_rot_switch())) && n_stream > 1 &&
                 !v_trans && !other && !ggml_backend_buft_is_host(buft) && model.devices.size() == 1 &&
                 model.arch == LLM_ARCH_QWEN4EXP && buft == ggml_backend_dev_buffer_type(model.devices.front().dev)) {
@@ -1032,7 +1033,7 @@ llama_kv_cache::llama_kv_cache(
             auto * reg = ggml_backend_dev_backend_reg(dev);
             using buffer_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
             auto * get_type = reinterpret_cast<buffer_type_fn>(ggml_backend_reg_get_proc_address(
-                    reg, "ggml_backend_cuda_elastic_buffer_type"));
+                    reg, "ggml_backend_cuda_cow_buffer_type"));
             if (auto * elastic_type = get_type ? get_type(dev) : nullptr) {
                 buft = elastic_type;
                 cow_buft = elastic_type;
@@ -2095,6 +2096,9 @@ void llama_kv_cache::init_rotation(const char * name_tag, ggml_backend_buffer_ty
 void llama_kv_cache::clear(bool data) {
     scratch_cancel();
     tree1.clear();
+    if (cow_alias) {
+        sc_info = {};
+    }
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -4876,6 +4880,32 @@ void llama_kv_cache::cow_detach_rows(const int64_t * rows, uint32_t count, uint3
             }
         }
     }
+}
+
+llama_seq_id llama_kv_cache::prepare_cow_writes(const slot_info_vec_t & slots) {
+    if (!cow_forked) {
+        return -1;
+    }
+    const uint32_t stride = sj_kvarn.enabled() ? sj_kvarn_kv_rows : idx_ring_rows;
+    GGML_ASSERT(stride > 0);
+    std::vector<int64_t> rows;
+    for (const auto & slot : slots) {
+        for (size_t s = 0; s < slot.n_stream(); ++s) {
+            const llama_seq_id stream = slot.strm[s];
+            rows.clear();
+            for (uint32_t cell : slot.idxs[s]) {
+                const uint32_t row = sj_kvarn.enabled() ? sj_kvarn_ring_row(cell) : cell % stride;
+                rows.push_back((int64_t) stream*stride + row);
+            }
+            try {
+                cow_detach_rows(rows.data(), rows.size(), stride);
+            } catch (const std::runtime_error & err) {
+                LLAMA_LOG_WARN("%s: stream %d: %s\n", __func__, stream, err.what());
+                return stream; // CoW is restricted to one sequence per stream
+            }
+        }
+    }
+    return -1;
 }
 
 void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {

@@ -538,6 +538,8 @@ public:
     // find places for the provided ubatches in the cache, returns the slot infos
     // return empty vector on failure
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
+    llama_seq_id prepare_cow_writes(const slot_info_vec_t & slots);
+    bool has_cow_pages() const { return cow_alias != nullptr; }
 
     bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
 

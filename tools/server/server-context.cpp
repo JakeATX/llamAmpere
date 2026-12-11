@@ -2815,18 +2815,22 @@ struct server_slot {
         other.bump_prompt_state();
     }
 
-    void copy_state_to(server_slot & other) const {
+    void copy_state_to(server_slot & other, bool finish_memory = false) const {
         GGML_ASSERT(state == SLOT_STATE_DONE_PROMPT);
 
+        llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] checkpoint bytes must land before cloning
+        auto child_prompt = prompt.clone();
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
+        if (finish_memory && !llama_memory_update(ctx_tgt)) {
+            throw std::runtime_error("cannot finish the KV fork");
+        }
 
         other.i_batch = i_batch;
 
         other.stats = stats;
 
-        llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] checkpoint bytes must land before cloning
-        other.prompt = prompt.clone();
+        other.prompt = std::move(child_prompt);
         // fork (ELASTICMEM): an n>1 child continues its parent's conversation, so it takes the parent's age
         other.t_kv_nonempty_us = t_kv_nonempty_us; other.n_prompt_prev = n_prompt_prev;
         other.bump_prompt_state();
@@ -3713,6 +3717,12 @@ private:
         common_arch_defaults_sync_spec(params);
 
         common_speculative_resolve_copy(params, /*log=*/true);
+        const char * cow = std::getenv("LLAMA_Q4_KV_COW");
+        if (cow && std::atoi(cow) != 0 && std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+                [](common_speculative_type type) { return type != COMMON_SPECULATIVE_TYPE_NONE; })) {
+            SRV_ERR("%s: experimental Qwen4 KV sharing requires --spec-type none\n", __func__);
+            return false;
+        }
         const bool spec_mtp_init = std::find(params.speculative.types.begin(),
                                              params.speculative.types.end(),
                                              COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() ||
@@ -11970,7 +11980,8 @@ private:
             // SERVER_TASK_TYPE_SLOT_GET (/slots); N7's /slots capacity hint must report guar_i - held_i per slot so a
             // retrying client knows what fits (B3), keeping this path for unbounded growth refusal (DESIGN 7.1(d)).
             if (ret == 1) {
-                const llama_seq_id oom_seq = llama_elastic_kv_oom_seq(ctx_tgt);
+                const llama_seq_id cow_oom_seq = llama_kv_cow_write_failure(ctx_tgt);
+                const llama_seq_id oom_seq = cow_oom_seq >= 0 ? cow_oom_seq : llama_elastic_kv_oom_seq(ctx_tgt);
                 if (oom_seq >= 0) {
                     if (try_clear_idle_slots()) { return false; }
                     const auto    mem_tgt     = llama_get_memory(ctx_tgt);
@@ -12032,6 +12043,7 @@ private:
                         }
                         const int64_t owned = (int64_t) llama_elastic_kv_seq_owned_pos(ctx_tgt, s.id);
                         const int64_t kv_us = s.t_kv_nonempty_us > 0 ? s.t_kv_nonempty_us : INT64_MAX;
+                        if (cow_oom_seq >= 0 && s.id != cow_oom_seq) { continue; }
                         active.push_back({ &s, s.id, 0, 0, owned, 0, kv_us, 0, 0, 0 });
                         active_seqs.push_back((llama_seq_id) s.id);
                     }
@@ -12146,7 +12158,8 @@ private:
                         SRV_WRN("[ELASTICKV-MU] slot %d stopped (%s) at %d positions (owned %" PRId64 ", guar %" PRId64 ", over %" PRId64 ", avail %" PRId64 ", unowned %" PRId64 "): %s (other slots continue)\n",
                                 stop_id, generating ? "length" : "503 unavailable", n_pos,
                                 victim_owned, victim_guar, victim_over, avail_pos, unowned_pos,
-                                no_slot_ctx_pick ? "newest conversation refused without --slot-ctx"
+                                cow_oom_seq >= 0 ? "cannot reserve a private KV page"
+                                        : no_slot_ctx_pick ? "newest conversation refused without --slot-ctx"
                                         : (victim_over > 0 ? "most over guarantee" : "no VRAM for next records"));
                         if (!victim->prompt.tokens.has_mtmd && n_pos < victim->prompt.n_tokens()) {
                             victim->prompt.tokens.keep_first((size_t) n_pos);
@@ -12483,16 +12496,12 @@ private:
                     GGML_ASSERT(slot.task->n_tokens_shared == 0);
 
                     selfcommit_sync_release();
-                    if (const char * cow = std::getenv("LLAMA_Q4_KV_COW"); cow && std::atoi(cow) != 0) {
+                    if (!spec && !ctx_dft && llama_kv_cow_enabled(ctx_tgt)) {
                         try {
-                            slot.copy_state_to(*child);
-                            if (!llama_memory_update(ctx_tgt)) {
-                                throw std::runtime_error("cannot finish the KV fork");
-                            }
+                            slot.copy_state_to(*child, true);
                         } catch (const std::exception & err) {
-                            child->prompt_clear();
                             send_error(*child, err.what());
-                            child->release();
+                            child->release(); // clears the child's caches and any pending CoW copy
                             continue;
                         }
                     } else {
