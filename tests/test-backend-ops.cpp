@@ -4407,9 +4407,11 @@ struct test_norm_mrope_fuse : public test_case {
         const char * e = getenv("GGML_CUDA_Q4P_QKNR");
         return e != nullptr && strcmp(e, "0") == 0;
     }
-    bool fused_expected() const { return flag_on() && qknr_off() && n_offs == 0; }
+    // the gate also refuses ne[2] or ne[3] > 65535 (grid limits), so those shapes must not fuse either
+    bool gate_refuses() const { return !flag_on() || n_offs != 0 || ne[2] > 65535 || ne[3] > 65535; }
+    bool fused_expected() const { return qknr_off() && !gate_refuses(); }
     const char * required_fusion() override { return fused_expected() ? "norm_mrope" : nullptr; }
-    const char * forbidden_fusion() override { return (!flag_on() || n_offs != 0) ? "norm_mrope" : nullptr; }
+    const char * forbidden_fusion() override { return gate_refuses() ? "norm_mrope" : nullptr; }
     int graph_replays() override { return 2; }
 
     double max_nmse_err() override {
@@ -45163,8 +45165,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_norm_mrope_fuse({ 64,  4, nt, 1}, mode));
         }
         test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 8192, 1}, mode));
-        test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 65536, 1}, mode));          // grid.y clamp loop
-        test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 9, 65536}, mode));          // grid.z clamp loop
+        test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 65536, 1}, mode));          // ne2 > 65535: gate declines
+        test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 9, 65536}, mode));          // ne3 > 65535: gate declines
         // product shape (Flash-Next attention): head dim 256, 64 dims rotated, sections {11, 11, 10, 0}; q-like and k-like
         // head counts, plus a prompt-sized ubatch
         for (int64_t heads : {16, 2}) {
