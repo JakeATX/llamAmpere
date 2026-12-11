@@ -3178,9 +3178,9 @@ void llama_model_qwen4exp::graph::build_qsa_store(
         // pad_neg1 padding is safe here: padded members name raw cell 0 and the fused op skips rep -1.
         GGML_ASSERT(rp.type != GGML_ROPE_TYPE_VISION && "LLAMA_QSA_POOL_Q8_ROT: fused pool update has no vision RoPE");
         GGML_ASSERT(kpool_cache.get_key_gate()->type == GGML_TYPE_F16);
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
+        static std::atomic<int> logged{-1}; // once per log epoch: the fit step mutes its pass
+        const int log_epoch = ggml_log_once_epoch();
+        if (logged.exchange(log_epoch, std::memory_order_relaxed) != log_epoch) {
             LLAMA_LOG_INFO("%s: [QSAHOSTROT] layer %d: fused pool update cannot read the raw key history in place "
                     "(fused=%d, pool on %s, raw on %s): copying the named rows, then the fused Q8_0+WHT-128 update\n",
                     __func__, il, (int) inp_kpool->use_pool_update,
