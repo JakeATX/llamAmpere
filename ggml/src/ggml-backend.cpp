@@ -20,44 +20,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
-#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <thread>
 #include <string>
 #include <vector>
-
-// [TSP35-TESTAB] see ggml-impl.h. Test-only; the reader thread is started on first use and only with GGML_TEST_AB_FILE set.
-static std::atomic<int> g_ggml_test_ab_bits{-1};
-static int ggml_test_ab_read(const std::string & path) {
-    int v = -1;
-    if (FILE * fp = fopen(path.c_str(), "r")) {
-        if (fscanf(fp, "%d", &v) != 1) {
-            v = -1;
-        }
-        fclose(fp);
-    }
-    return v;
-}
-int ggml_test_ab_bits(void) {
-    static const bool on = [] {
-        const char * f = getenv("GGML_TEST_AB_FILE");
-        if (f == nullptr || f[0] == '\0') {
-            return false;
-        }
-        const std::string path(f);
-        g_ggml_test_ab_bits.store(ggml_test_ab_read(path), std::memory_order_relaxed);
-        std::thread([path] {
-            for (;;) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                g_ggml_test_ab_bits.store(ggml_test_ab_read(path), std::memory_order_relaxed);
-            }
-        }).detach();
-        GGML_LOG_WARN("[TSP35-TESTAB] test-only A/B switch live: re-reading %s every 20 ms (never set GGML_TEST_AB_FILE in production)\n", f);
-        return true;
-    }();
-    return on ? g_ggml_test_ab_bits.load(std::memory_order_relaxed) : -1;
-}
 
 #if defined(__linux__)
 #include <sys/mman.h>

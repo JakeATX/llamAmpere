@@ -11,6 +11,7 @@
 
 #include "allreduce-fuse.cuh"
 #include "convert.cuh"
+#include "../ggml-runtime-switch.h"
 #include "ggml-impl.h"
 #include "q8p.cuh"
 
@@ -735,19 +736,29 @@ static ggml_cuda_ar_slot_info ggml_cuda_ar_acquire_slot(ggml_cuda_ar_pipeline * 
     bool async_wait = p->async_slot_wait;
     int  pool_size  = p->pool_size;
     if (async_wait) {
-        // [TSP35-TESTAB] test-only: value bit 1 (mask & 1) clear in the A/B file runs this call as the stock 2-slot ring with the host wait,
-        // inside the same process (slots 0-1 of the allocated pool). Switching either way keeps every slot's reuse guarded:
-        // both modes wait on the slot's latest ker record, and a slot s < 2 used at call c is next used at c' >= c + 2 in
-        // either mode (c' and c are both = s mod 2), so the arrival tokens of two uses of one slot still differ by >= 2.
-        const int ab = ggml_test_ab_bits();
-        if (ab >= 0 && (ab & 1) == 0) {
-            async_wait = false;
-            pool_size  = GGML_CUDA_AR_POOL_SIZE_STOCK;
-        }
-        if (ab >= 0 && async_wait != p->test_ab_last_async) {
-            p->test_ab_last_async = async_wait;
-            GGML_LOG_WARN("[TSP35-TESTAB] AllReduce pool -> %s at call %llu\n", async_wait ? "8-slot event wait" : "2-slot host wait",
-                          (unsigned long long) p->call_count);
+        // [TSP35-TESTAB] test-only (GGML_RUNTIME_SWITCH_FILE set, see ggml-runtime-switch.h): a file value GGML_CUDA_TS_AR_POOL=0
+        // runs this call as the stock 2-slot ring with the host wait, inside the same process (slots 0-1 of the allocated pool).
+        // Production never reads the switch. Switching either way keeps every slot's reuse guarded: both modes wait on the
+        // slot's latest ker record, and a slot s < 2 used at call c is next used at c' >= c + 2 in either mode (c' and c are
+        // both = s mod 2), so the arrival tokens of two uses of one slot still differ by >= 2.
+        static const bool rs_live = [] {
+            const char * f = getenv("GGML_RUNTIME_SWITCH_FILE");
+            const bool live = f != nullptr && f[0] != '\0';
+            if (live) {
+                GGML_LOG_WARN("[TSP35-TESTAB] test-only A/B switch live (GGML_RUNTIME_SWITCH_FILE=%s): AllReduce pool mode per call\n", f);
+            }
+            return live;
+        }();
+        if (rs_live && p->pool_size % 2 == 0) { // the token-distance argument below needs an even pool (n = 8 in all gates)
+            if (ggml_rs_get_int("GGML_CUDA_TS_AR_POOL", 1) <= 0) {
+                async_wait = false;
+                pool_size  = GGML_CUDA_AR_POOL_SIZE_STOCK;
+            }
+            if (async_wait != p->test_ab_last_async) {
+                p->test_ab_last_async = async_wait;
+                GGML_LOG_WARN("[TSP35-TESTAB] AllReduce pool -> %s at call %llu\n", async_wait ? "8-slot event wait" : "2-slot host wait",
+                              (unsigned long long) p->call_count);
+            }
         }
     }
     const int  slot        = static_cast<int>(p->call_count % (uint64_t) pool_size);

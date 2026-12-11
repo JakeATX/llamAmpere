@@ -5,6 +5,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
+#include "ggml-runtime-switch.h"
 
 #include <algorithm>
 #if defined(__linux__)
@@ -2872,10 +2873,12 @@ struct ggml_backend_meta_context {
         if (plan_cache_n == 0) {
             return;
         }
-        // [TSP35-TESTAB] test-only: with GGML_TEST_AB_FILE set, bit value 4 clear runs the stock single-entry path
-        const int ab = ggml_test_ab_bits();
-        const bool ab_on = ab < 0 || (ab & 4) != 0;
-        if (ab >= 0 && ab_on != plan_ab_last_on) {
+        // [TSP35-TESTAB] test-only (GGML_RUNTIME_SWITCH_FILE set): a file value GGML_META_PLAN_CACHE=0 runs the stock single-entry
+        // path in the same process; any other value keeps the cache on (its size stays the one read at start). Production
+        // never reads the switch.
+        static const bool rs_live = getenv("GGML_RUNTIME_SWITCH_FILE") != nullptr && getenv("GGML_RUNTIME_SWITCH_FILE")[0] != '\0';
+        const bool ab_on = !rs_live || ggml_rs_get_int("GGML_META_PLAN_CACHE", plan_cache_n) != 0;
+        if (rs_live && ab_on != plan_ab_last_on) {
             plan_ab_last_on = ab_on;
             if (ab_on) {
                 for (plan_state & p : plan_cache) {
