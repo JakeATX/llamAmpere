@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <mutex>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -2795,6 +2796,10 @@ struct ggml_backend_meta_context {
     ggml_backend_meta_comm_allreduce_l2pf_fn_t comm_allreduce_l2pf = nullptr;
     bool ar_fuse_add_requested = false;
     bool ar_fuse_add_disabled  = false;
+    // [CONVRING2C] the simple backend's conv ring allocation deps (CUDA: ggml_backend_cuda_conv_ring_alloc_deps), see
+    // ggml_backend_meta_graph_optimize
+    typedef int (*ggml_backend_meta_conv_ring_deps_fn_t)(struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
+    ggml_backend_meta_conv_ring_deps_fn_t conv_ring_deps = nullptr;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) : meta_dev(meta_dev) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
@@ -2829,6 +2834,18 @@ struct ggml_backend_meta_context {
             }
         }
         name += ")";
+
+        // [CONVRING2C] only when every simple backend offers the same deps function (one backend type)
+        for (size_t i = 0; i < n_devs; i++) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[i]));
+            auto fn = reg != nullptr ? (ggml_backend_meta_conv_ring_deps_fn_t)
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_conv_ring_alloc_deps") : nullptr;
+            if (i == 0) {
+                conv_ring_deps = fn;
+            } else if (fn != conv_ring_deps) {
+                conv_ring_deps = nullptr;
+            }
+        }
 
         if (n_devs > 1) {
             ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
@@ -4255,6 +4272,45 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     return GGML_STATUS_SUCCESS;
 }
 
+// [CONVRING2C] GGML_META_CONV_RING_DEPS (default on, =0 kill switch): the meta backend allocates the logical graph and every
+// device's tensors sit at the same offsets in its own buffer, but it had no graph_optimize, so the simple backend's allocation
+// deps were never added under -sm tensor. On one card the CUDA graph_optimize keeps a GDN layer's CONCAT operands (conv state
+// and new columns) and the window row indices allocated until the ssm_conv's last fused node; without that the allocator may
+// reuse their memory before the ssm_conv, the eval-time conv ring check refuses, and each layer runs the CONCAT and its
+// window copies as separate kernels. This adds only those deps (no node is moved or fused here); the per-device eval-time
+// check still decides, and the ring keeps bit copies of what the copies wrote, so the output bytes do not change.
+static bool ggml_backend_meta_conv_ring_deps_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_META_CONV_RING_DEPS");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * cgraph,
+                                             struct ggml_backend_graph_optimize_params * params) {
+    const ggml_backend_meta_context * backend_ctx = (const ggml_backend_meta_context *) backend->context;
+    if (backend_ctx->conv_ring_deps == nullptr || params == nullptr || cgraph == nullptr ||
+            !ggml_backend_meta_conv_ring_deps_enabled()) {
+        return;
+    }
+    const int n_conv = backend_ctx->conv_ring_deps(cgraph, params);
+    // engagement: one line per distinct ssm_conv count (prefill / decode widths), at most 8 lines
+    // the --fit pass logs below ERROR as DEBUG: start over on each log-once epoch (fit starts a new one when it ends)
+    static std::mutex mtx;
+    static std::set<int> seen;
+    static int seen_epoch = -1;
+    std::lock_guard<std::mutex> lock(mtx);
+    if (seen_epoch != ggml_log_once_epoch()) {
+        seen_epoch = ggml_log_once_epoch();
+        seen.clear();
+    }
+    if (n_conv > 0 && seen.size() < 8 && seen.insert(n_conv).second) {
+        GGML_LOG_WARN("%s: [CONVRING2C] conv ring allocation deps for %d ssm_conv nodes (GGML_META_CONV_RING_DEPS=0 turns them off)\n",
+                      __func__, n_conv);
+    }
+}
+
 static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_name                = */ ggml_backend_meta_get_name,
     /* .free                    = */ ggml_backend_meta_free,
@@ -4271,7 +4327,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
     /* .event_record            = */ nullptr,
     /* .event_wait              = */ nullptr,
-    /* .graph_optimize          = */ nullptr,
+    /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {

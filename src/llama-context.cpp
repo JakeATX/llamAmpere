@@ -759,6 +759,24 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     if (cparams.n_seq_max > LLAMA_MAX_SEQ) {
         throw std::runtime_error("n_seq_max must be <= " + std::to_string(LLAMA_MAX_SEQ));
     }
+    // [CONVRING2C] the -sm tensor conv ring allocation deps (GGML_META_CONV_RING_DEPS, ggml-backend-meta.cpp) stay on by
+    // default only for a single-slot Qwen 3.5 dense context, the measured case (2x RTX 3090: +3.7% at 100K, +4.3% at 32K,
+    // same tokens). Multi-slot servers and other models are not gated, so the variable is set to 0 for them here, where
+    // n_seq_max is known and before the meta backend first reads it. A value the user set is never replaced (=1 forces it
+    // on for any slot count or model, =0 turns it off). The variable is process-wide.
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && getenv("GGML_META_CONV_RING_DEPS") == nullptr) {
+        if (model.arch == LLM_ARCH_QWEN35 && cparams.n_seq_max == 1) {
+            LLAMA_LOG_INFO("%s: [CONVRING2C] conv ring deps default on (1 slot, qwen35, -sm tensor; GGML_META_CONV_RING_DEPS=0 disables)\n", __func__);
+        } else {
+#ifdef _WIN32
+            _putenv_s("GGML_META_CONV_RING_DEPS", "0");
+#else
+            setenv("GGML_META_CONV_RING_DEPS", "0", 0);
+#endif
+            LLAMA_LOG_INFO("%s: [CONVRING2C] conv ring deps default off (%u slots, arch %s; GGML_META_CONV_RING_DEPS=1 forces them on)\n",
+                    __func__, cparams.n_seq_max, llm_arch_name(model.arch));
+        }
+    }
 
     cparams.n_rs_seq = params.n_rs_seq;
     if (cparams.n_rs_seq > 0 && (!llm_arch_supports_rs_rollback(model.arch) || !hparams.causal_attn)) {

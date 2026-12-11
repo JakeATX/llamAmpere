@@ -24857,6 +24857,66 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+// [#110] a planned ssm_conv reads the CONCAT operands and the window row indices at its own position: keep them
+// allocated until its last fused node (the eval-time plan re-checks with pointers and falls back otherwise).
+// Shared by the CUDA graph_optimize and, through ggml_backend_cuda_conv_ring_alloc_deps, the meta backend's (-sm tensor):
+// without the deps the allocator may hand the operands' memory to a node before the ssm_conv, the pointer check refuses
+// and the CONCAT + window copies run unfused.
+// skip_allocated (meta path): no dep for a tensor that already has memory (weights such as the conv weight): the allocator
+// never frees it, and under the meta backend a dep view of a weight lands in the weight buffer's view container and its
+// split-state cache every graph. Returns the number of ssm_conv nodes matched (deps requested for each).
+static int ggml_cuda_conv_ring_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params,
+        const std::vector<uint8_t> * pfconv_owned, const std::vector<uint8_t> * ew_conv_owned, bool skip_allocated = false) {
+    auto add = [&](ggml_tensor * t, ggml_tensor * until) {
+        if (skip_allocated && (t->data != nullptr || t->buffer != nullptr ||
+                (t->view_src != nullptr && (t->view_src->data != nullptr || t->view_src->buffer != nullptr)))) {
+            return;
+        }
+        params->add_alloc_dep(params->user_data, t, until);
+    };
+    int n_conv = 0;
+    ggml_cuda_conv_ring_match m;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if ((pfconv_owned != nullptr && !pfconv_owned->empty() && (*pfconv_owned)[i]) ||
+                (ew_conv_owned != nullptr && !ew_conv_owned->empty() && (*ew_conv_owned)[i]) ||
+                cgraph->nodes[i]->op != GGML_OP_SSM_CONV || !ggml_cuda_conv_ring_match_at(cgraph, i, m)) {
+            continue;
+        }
+        // the dep's position must not depend on the ubatch width: the scheduler places each dep right after its
+        // `until`, and ggml-alloc compares a graph to the reserved one node by node, so a decode or draft-verify
+        // graph whose deps sit at i+7 while the reserved prefill graph has them at m.last_idx fails that compare
+        // and reallocates; on a pipelined multi-GPU split the re-reserve keeps only the current sizes, so every
+        // later prefill ubatch (its KQ mask one ubatch wider) reallocates again, each with a full sync
+        float eps;
+        const bool fused = m.last_idx == i + 1 && ggml_cuda_gdn_conv_norm_match(cgraph, i, eps, /*any_width =*/ true);
+        const int  epi   = !fused && ggml_cuda_conv_ring_mu_epi_enabled()
+            ? ggml_cuda_try_fuse_ink_conv_epi(nullptr, cgraph, i) : 0;
+        ggml_tensor * until = cgraph->nodes[fused ? i + 7 : epi > 0 ? i + epi : m.last_idx];
+        if (fused) {
+            add(cgraph->nodes[i]->src[1], until);
+            add(cgraph->nodes[i + 1], until);
+        }
+        add(m.concat->src[0], until);
+        add(m.concat->src[1], until);
+        for (int k = 0; k < m.n_win; ++k) {
+            if (m.win[k].rows != nullptr) {
+                add(const_cast<ggml_tensor *>(m.win[k].rows), until);
+            }
+        }
+        n_conv++;
+    }
+    return n_conv;
+}
+
+// [CONVRING2C] meta backend entry (proc address "ggml_backend_cuda_conv_ring_alloc_deps"): the same deps for the logical
+// graph the meta backend allocates, so every device's slice of the operands stays alive as on one card
+static int ggml_backend_cuda_conv_ring_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    if (ggml_cuda_fusion_disabled() || !ggml_cuda_conv_ring_any_enabled()) {
+        return 0;
+    }
+    return ggml_cuda_conv_ring_add_alloc_deps(cgraph, params, nullptr, nullptr, /*skip_allocated =*/ true);
+}
+
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     const ggml_cuda_draft_graph_scope draft_scope(ggml_cuda_mmq_few_draft_scoped() && ggml_cuda_cgraph_is_draft(cgraph));
@@ -25421,38 +25481,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
 
-    // [#110] a planned ssm_conv reads the CONCAT operands and the window row indices at its own position: keep them
-    // allocated until its last fused node (the eval-time plan re-checks with pointers and falls back otherwise)
     if (!disable_fusion && ggml_cuda_conv_ring_any_enabled()) {
-        ggml_cuda_conv_ring_match m;
-        for (int i = 0; i < cgraph->n_nodes; ++i) {
-            if ((!pfconv_owned.empty() && pfconv_owned[i]) ||
-                    (!ew_conv_owned.empty() && ew_conv_owned[i]) ||
-                    cgraph->nodes[i]->op != GGML_OP_SSM_CONV || !ggml_cuda_conv_ring_match_at(cgraph, i, m)) {
-                continue;
-            }
-            // the dep's position must not depend on the ubatch width: the scheduler places each dep right after its
-            // `until`, and ggml-alloc compares a graph to the reserved one node by node, so a decode or draft-verify
-            // graph whose deps sit at i+7 while the reserved prefill graph has them at m.last_idx fails that compare
-            // and reallocates; on a pipelined multi-GPU split the re-reserve keeps only the current sizes, so every
-            // later prefill ubatch (its KQ mask one ubatch wider) reallocates again, each with a full sync
-            float eps;
-            const bool fused = m.last_idx == i + 1 && ggml_cuda_gdn_conv_norm_match(cgraph, i, eps, /*any_width =*/ true);
-            const int  epi   = !fused && ggml_cuda_conv_ring_mu_epi_enabled()
-                ? ggml_cuda_try_fuse_ink_conv_epi(nullptr, cgraph, i) : 0;
-            ggml_tensor * until = cgraph->nodes[fused ? i + 7 : epi > 0 ? i + epi : m.last_idx];
-            if (fused) {
-                params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], until);
-                params->add_alloc_dep(params->user_data, cgraph->nodes[i + 1], until);
-            }
-            params->add_alloc_dep(params->user_data, m.concat->src[0], until);
-            params->add_alloc_dep(params->user_data, m.concat->src[1], until);
-            for (int k = 0; k < m.n_win; ++k) {
-                if (m.win[k].rows != nullptr) {
-                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(m.win[k].rows), until);
-                }
-            }
-        }
+        ggml_cuda_conv_ring_add_alloc_deps(cgraph, params, &pfconv_owned, &ew_conv_owned);
     }
 
 #ifdef USE_CUDA_GRAPH
@@ -27977,6 +28007,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_nk_fill_prefix_mask") == 0) {
         return (void *) ggml_backend_cuda_nk_fill_prefix_mask;
+    }
+    if (strcmp(name, "ggml_backend_cuda_conv_ring_alloc_deps") == 0) {
+        return (void *) ggml_backend_cuda_conv_ring_alloc_deps;
     }
     if (strcmp(name, "ggml_backend_cuda_sj_kvarn_compact_rows") == 0) {
         return (void *) ggml_backend_cuda_sj_kvarn_compact_rows;
