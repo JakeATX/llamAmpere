@@ -195,7 +195,7 @@ ggml_cuda_ar_pipeline_init: P2P_AR=ON (devices 0<->1 verified (...); GGML_CUDA_A
 | `GGML_CUDA_ALLREDUCE` | unset / `internal` | On builds with NCCL enabled (`-DGGML_CUDA_NCCL=ON`), set `GGML_CUDA_ALLREDUCE=internal` to force `TSPLIT-P2P-1STAGE` & `TSPLIT-WIRE-Q8` when `GGML_CUDA_AR_P2P` is `1` |
 | `GGML_CUDA_AR_Q8` | `1` (opt-in) / unset or `0` (**default**, exact wire) | Compress large Copy-Engine AllReduce tensors (`>= GGML_CUDA_AR_Q8_THRESHOLD`, default `1048576` B wire) via 32-element `Q8_0` SoA wire (`1.88×` fewer bytes than BF16); `0` disables |
 | `GGML_CUDA_AR_Q8_ROT` | `1` (opt-in, with `GGML_CUDA_AR_Q8=1`) / unset or `0` (**default**) | Rotate every 32-element Q8 block with a fixed orthonormal sign-flipped Walsh-Hadamard before int8 + scale and rotate the sum back (spreads block outliers, lowers the int8 error); both cards stay bit-identical. A NaN/Inf zeroes its whole block |
-| `GGML_CUDA_TS_AR_POOL` | `8` (opt-in) / unset or `0` (**default**) | Non-blocking event-ring slot count (`cudaStreamWaitEvent`, zero host wait); `0` restores legacy 2-slot host-sync ring |
+| `GGML_CUDA_TS_AR_POOL` | unset = `8` (**default**) / `0` | Non-blocking event-ring slot count (`cudaStreamWaitEvent`, zero host wait); `0` restores legacy 2-slot host-sync ring |
 
 ---
 

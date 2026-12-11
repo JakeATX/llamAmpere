@@ -451,7 +451,7 @@ static constexpr size_t GGML_CUDA_AR_MAX_BYTES = 1024 * 1024; // 1 MB
 static constexpr size_t GGML_CUDA_AR_POOL_MAX_BYTES_PER_DEV = 32 * 1024 * 1024;
 
 // Number of slots in the event / arrival ring: 2 in stock mode, 3 when
-// GGML_CUDA_TS_AR_POOL=<n> (default 0 = legacy 2-slot host-sync ring): n staging slots with non-blocking
+// GGML_CUDA_TS_AR_POOL=<n> (default 8; 0 = legacy 2-slot host-sync ring): n staging slots with non-blocking
 // cudaStreamWaitEvent slot reuse. Lockstep uses its 3-slot device counter ring unless raised.
 static constexpr int GGML_CUDA_AR_POOL_SIZE_STOCK = 2;
 static constexpr int GGML_CUDA_AR_POOL_SIZE_MAX   =
@@ -859,8 +859,12 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     p->n_devices        = n_devices;
     p->lockstep         = ggml_cuda_ar_env_u64("GGML_CUDA_AR_LOCKSTEP", 0) != 0;
     const int     min_pool = p->lockstep ? GGML_CUDA_AR_LOCKSTEP_POOL_SIZE : GGML_CUDA_AR_POOL_SIZE_STOCK;
-    // MCARD083 flag-off: the 8-slot event-wait pool is opt-in (GGML_CUDA_TS_AR_POOL=8) until its speed gate passes
-    const int64_t req_pool = ggml_cuda_ar_env_i64("GGML_CUDA_TS_AR_POOL", 0);
+    // [TSP35-POOL8] the 8-slot event-wait pool is the default: with the legacy 2-slot ring the host blocked in
+    // cudaEventSynchronize on every AllReduce once the ring wrapped (PROF35, Qwen4-35B-A3B -sm tensor 1u 100K: 140 host
+    // event syncs per round), so it could queue at most ~2 subgraphs ahead of the GPUs. The pool guards slot reuse
+    // with cudaStreamWaitEvent instead (same kernels, same sums, same bytes). GGML_CUDA_TS_AR_POOL=0 restores the 2-slot
+    // host-sync ring; any other value sets the pool size (clamped to [min, GGML_CUDA_AR_POOL_SIZE_MAX]).
+    const int64_t req_pool = ggml_cuda_ar_env_i64("GGML_CUDA_TS_AR_POOL", 8);
     p->async_slot_wait     = req_pool > 0;
     p->pool_size           = p->async_slot_wait
         ? static_cast<int>(std::min<int64_t>(GGML_CUDA_AR_POOL_SIZE_MAX, std::max<int64_t>(min_pool, req_pool)))
