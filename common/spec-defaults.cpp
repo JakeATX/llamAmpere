@@ -654,7 +654,7 @@ static long long qwen4_mtp_ctx_max() {
         char * end = nullptr;
         lim = std::strtoll(e, &end, 10);
         if (!end || *end != '\0' || lim < 0) {
-            LOG_WRN("speculative: invalid LLAMA_QWEN4_MTP_CTX_MAX='%s' (expected an integer >= 0); MTPSHORT off\n", e);
+            LOG_WRN("speculative: invalid LLAMA_QWEN4_MTP_CTX_MAX='%s' (expected an integer >= 0); MTPSHORT and MTPUB off\n", e);
             lim = 0;
         }
     }
@@ -705,7 +705,9 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
     const std::string companion = common_speculative_find_qwen4_dflash2_companion(params.model.path, &block_size);
     if (companion.empty()) {
         LOG_INF("speculative: no Qwen4 DFlash 2 companion beside model; using built-in MTP\n");
-        // fork A3B083 MTPUB (default ON, COORD GO 12-11): the same ub 4096 ceiling as MTPSHORT for a 1-slot built-in MTP run
+        // fork A3B083 MTPUB (default ON, COORD GO 12-11): the same ub 4096 ceiling as MTPSHORT for an auto-picked 1-slot
+        // built-in MTP run (any qwen4exp file with an MTP head; runs that return earlier, e.g. LLAMA_QWEN4_DFLASH2=0, an
+        // explicit --spec-type, no -c or a multi-GPU split, keep the small-card cap)
         // whose slot context is <= LLAMA_QWEN4_MTP_CTX_MAX on a 24 GB-class card, so prompt speed no longer depends on
         // whether the DFlash 2 file sits beside the model (G23, HOME 3090 Ti 350 W, MIX/q88 100K: model-only dir ub 2048
         // vs MTPSHORT ub 4096, prefill ~+9%). LLAMA_QWEN4_MTP_CTX_MAX=0 turns it off with MTPSHORT.
