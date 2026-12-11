@@ -9172,7 +9172,7 @@ build_graph:
                 want = cparams.dspark_walk;
             }
         } else if (mtp_mixed_slot) {
-            // [MTPKVC] keep mixed catch-up+draft graphs (slots 2..15 by n_catchup) apart from pure 1-row drafts (slot 1)
+            // [MTPKVC] keep mixed catch-up+draft graphs (slot 1 + n_catchup, up to LLAMA_PLAN_SLOTS_MAX - 1; shares the slot range of the separate catch-up graphs) apart from pure 1-row drafts (slot 1)
             const int n_catchup = (int) (ubatch.n_tokens - n_outputs);
             if (n_catchup >= 1 && n_catchup <= LLAMA_PLAN_SLOTS_MAX - 2) {
                 want = 1 + n_catchup;

@@ -1650,6 +1650,9 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     }
 
     ggml_tensor * inp_pos = build_inp_pos();
+    // flag off: out ids built in the base order (before the attention inputs), so res->inputs is unchanged
+    const bool mixed_flag = llama_mtp_mixed_kvonly_enabled();
+    ggml_tensor * inp_out_ids = (kv_only || mixed_flag) ? nullptr : qwen35_build_inp_out_ids(*this);
 
     auto * inp_attn = build_attn_inp_kv();
 
@@ -1673,7 +1676,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             }
         }
     }
-    const bool mixed_kvonly = llama_mtp_mixed_kvonly_enabled() &&
+    const bool mixed_kvonly = mixed_flag &&
             !kv_only && !cparams.mtp_chain &&
             outputs_trailing &&
             !cparams.embeddings &&
@@ -1702,7 +1705,9 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         }
     };
 
-    ggml_tensor * inp_out_ids = (kv_only || mixed_kvonly) ? nullptr : qwen35_build_inp_out_ids(*this);
+    if (mixed_flag && !kv_only && !mixed_kvonly) {
+        inp_out_ids = qwen35_build_inp_out_ids(*this);
+    }
 
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
@@ -1837,7 +1842,6 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
             return cur_b;
         };
-
 
         // leading rows without outputs are deferred catch-up rows carrying real batch
         // inputs; they only contribute their K/V. The chain starts at the first output row.
