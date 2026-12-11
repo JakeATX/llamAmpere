@@ -731,7 +731,7 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
             }
             LOG_INF("speculative: MTPSHORT: slot context %d <= LLAMA_QWEN4_MTP_CTX_MAX %lld -> built-in MTP + ub 4096, %s sampling "
                     "(DFlash 2 companion not loaded; LLAMA_QWEN4_MTP_CTX_MAX=0 keeps DFlash 2)\n", params.n_ctx, lim,
-                    !params.sampling.spec_lossy_explicit ? "default (strict mode-biased; --no-spec-mb-mtp = exact)" :
+                    !params.sampling.spec_lossy_explicit ? "MTP family default (mode-biased unless --no-spec-mb-mtp)" :
                     params.sampling.spec_lossy ? "mode-biased (user)" : "exact (user)");
             return false;
         }
