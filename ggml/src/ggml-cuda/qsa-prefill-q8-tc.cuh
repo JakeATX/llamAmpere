@@ -30,3 +30,7 @@ bool ggml_cuda_qsa_decode_q8_dp4a_try(
         size_t                      kstream,
         const int32_t             * krows,
         bool                        rows_skip_dead);
+
+// True when the WHT-128 query rotation path can serve a rotated lightning indexer node on this device
+// (NVIDIA, 128-wide query rows): any indexer path then scores the rotated keys from the rotated query.
+bool ggml_cuda_qsa_wht128_rotate_supported(int device, const ggml_tensor * dst);

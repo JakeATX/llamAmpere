@@ -66,6 +66,10 @@ bool ggml_cuda_qsa_decode_q8_dp4a_try(
     return false;
 }
 
+bool ggml_cuda_qsa_wht128_rotate_supported(int, const ggml_tensor *) {
+    return false;
+}
+
 #else // NVIDIA CUDA
 
 namespace {
@@ -1276,6 +1280,14 @@ bool ggml_cuda_qsa_q8_tc_supports_rot(const int device, const ggml_tensor * dst)
     }
     return t->op == GGML_OP_GET_ROWS && t->src[0] != nullptr && t->src[0]->type == GGML_TYPE_Q8_0 &&
            (t->src[0]->nb[1] & 3u) == 0u;
+}
+
+bool ggml_cuda_qsa_wht128_rotate_supported(const int device, const ggml_tensor * dst) {
+    if (dst == nullptr || dst->src[0] == nullptr) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && dst->src[0]->type == GGML_TYPE_F32 && dst->src[0]->ne[0] == 128;
 }
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

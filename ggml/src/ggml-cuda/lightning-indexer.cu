@@ -2345,6 +2345,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         // Prefer Wave 2B 64x64 cp.async TC prefill indexer unless user explicitly forced LID_SPLIT16 or
         // diagnostic LID_EXACT=2 bit-compare (llama-moe-arena auto-sets LID_EXACT=1 at model load, which
         // must not silently disable Wave 2B TC QSA prefill on F16 compact pools).
+        // The Wave 2B scorer reads the query from dst->src[0]: not usable once the query had to be rotated here.
         if (!(split16_explicit && split16_mode > 0) && exact_mode != 2 && !q_rot && ggml_cuda_qsa_prefill_tc_indexer_try(ctx, dst)) {
             return;
         }
@@ -2580,7 +2581,9 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
 bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) {
     if ((dst->op_params[0] & 1) != 0) {
-        if (!ggml_cuda_qsa_q8_tc_supports_rot(device, dst)) {
+        // WHT-128 rotated pool: the Q8_0 scorers rotate the query natively; every other path gets the rotated
+        // query from ggml_cuda_qsa_wht128_rotate_q, so support does not hinge on a later gather fusion
+        if (!ggml_cuda_qsa_q8_tc_supports_rot(device, dst) && !ggml_cuda_qsa_wht128_rotate_supported(device, dst)) {
             return false;
         }
     }
