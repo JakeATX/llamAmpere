@@ -1320,8 +1320,17 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             path = nullptr;
         }
         if (path != nullptr && path[0] != '\0') {
+            // [TSP35-D1CV] an MTP drafter that runs on one card (GGML_TS_DRAFT_ONE_CARD, e.g. in-model qwen4exp MTP) has a plain
+            // single-device head copy: it builds its shortlist through init_draft_vocab below, exactly as on one card. The
+            // tensor-split shortlist branch needs the meta sampler card, which a one-card drafter never gets, so it only ever
+            // fell through to scoring the full head (PROF35: 248K-row head 0.85 ms/round on CUDA1 vs 0.18 ms shortlist on
+            // 1 card). LLAMA_TSPLIT_D1C_VOCAB=0 restores the old order. Draft-only: the target graph is unchanged.
+            static const bool d1c_vocab = [] {
+                const char * e = getenv("LLAMA_TSPLIT_D1C_VOCAB");
+                return e == nullptr || atoi(e) != 0;
+            }();
             if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                    llama_tsplit_draft_vocab_wanted()) {
+                    llama_tsplit_draft_vocab_wanted() && !(d1c_vocab && draft_one_card_dev != nullptr)) {
                 // [TSPLITVOCAB] LLAMA_TSPLIT_DRAFT_VOCAB=1: built after the backends exist, on the sampler card
                 draft_vocab_tsplit_path = path;
                 draft_vocab_tsplit_hot  = params.draft_vocab_hot;
