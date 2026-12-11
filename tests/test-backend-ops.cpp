@@ -43127,6 +43127,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // SJKV128-PF prefill cases (only with SJKV128_PF_CASES=1; filter -p route=pf): the packed D128 prefill route at the
+    // production widths (T 512 and 1024, where the mask scan meets the two-stage loader) on GQA 6 / 8 / 4 pairs (ncols2 2 / 8 / 4
+    // under GGML_CUDA_INK_SJ_D128_GQA=1), two depths. Run once with the flag off and once on; each comparison prints its NMSE.
+    if (getenv("SJKV128_PF_CASES") && atoi(getenv("SJKV128_PF_CASES")) != 0) {
+        for (const auto & sh : std::vector<std::pair<int64_t, int64_t>>{ { 48, 4 }, { 32, 2 }, { 16, 2 } }) {
+            for (int64_t n_q : {512, 1024}) {
+                for (const auto & dr : std::vector<std::pair<int64_t, int64_t>>{ { 7, 1100 }, { 30, 600 } }) {
+                    auto * t = new test_flash_attn_ext_sj_kvarn(n_q, sh.first, sh.second, dr.first, dr.second, false, false,
+                            GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0, 0, 0);
+                    t->inksj = t->d128 = t->basis128 = true;
+                    t->route_tag = "pf";
+                    test_cases.emplace_back(t);
+                }
+            }
+        }
+    }
     // INKPREFILL packed D128 route (inksjd128.cu; with GGML_CUDA_INKGQA_FAR=1 its FA runs in inkgqa.cu): prefill widths
     for (int64_t n_q : {128, 257, 1024}) {
         for (int mode : {0, 10}) {
