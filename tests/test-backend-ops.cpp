@@ -23203,6 +23203,10 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     bool mask_bits = false;  // mask "m" as the one-bit packed I32 mask (mask_mode 0, no row_mask / streams / packed_pair)
     bool d128 = false;       // INKPREFILL (ggml-inksjd128.h): also mark the node as packed D 128 pairs (same Q layout as inksj)
     bool basis128 = false;   // SJKV128 (ggml-inksjd128.h bit 27): with d128 on an unfused node, Q/K/V share the cache basis per half
+    int split_side = -1;     // SJKV128 decode split: >= 0 = one half of a split pair node (plain node, no markers); every q
+                             // head holds real values in half split_side only and only that output half is compared
+    float q_mult = 1.0f;     // SJKV128 route cases: scale of the real q values (larger = peakier softmax)
+    const char * route_tag = nullptr; // SJKV128 route cases: print "SJROUTE <tag> <vars> nmse=" for every comparison
     bool inksj = false;      // INKKV (ggml-inksj.h): pair-packed Q (zero half per head), only the real output halves compared
     bool tree1seq = false;   // [TREE1SEQ N5] arbitrary DFS tree ancestor mask on the in-ubatch ring tail + arbitrary-mask flag
     int64_t far_gap = 0;     // INKKV far node: query at pos sees positions <= pos - far_gap, desc carries the far visible end
@@ -23322,6 +23326,9 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         if (lse_out) { result += ",lse=1"; }
         if (sinks_only) { result += ",sinks=1"; }
         if (inksj) { result += ",inksj=1"; }
+        if (split_side >= 0) { result += ",split_side=" + std::to_string(split_side); }
+        if (q_mult != 1.0f) { result += ",q_mult=" + std::to_string((int) q_mult); }
+        if (route_tag) { result += std::string(",route=") + route_tag; }
         if (d128) { result += ",d128=1"; }
         if (basis128) { result += ",b128=1"; }
         if (tree1seq) { result += ",tree1seq=1"; }
@@ -23372,6 +23379,27 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     }
 
     double err(const float * a, const float * b, size_t n) override {
+        const double e = err_sj(a, b, n);
+        if (route_tag) {
+            printf("SJROUTE %s %s nmse=%.9f\n", route_tag, vars().c_str(), e);
+        }
+        return e;
+    }
+
+    double err_sj(const float * a, const float * b, size_t n) {
+        if (split_side >= 0) {
+            // output rows [D] per (q head, query): keep half split_side of every row
+            GGML_ASSERT(ns == 0 && rot == 0 && data_case == 0 && !packed_pair && !lse_out && !inksj);
+            const size_t rows = (size_t) nh*n_q;
+            GGML_ASSERT(n == rows*D);
+            std::vector<float> fa, fb;
+            for (size_t rr = 0; rr < rows; ++rr) {
+                const size_t off = rr*D + 128*(size_t) split_side;
+                fa.insert(fa.end(), a + off, a + off + 128);
+                fb.insert(fb.end(), b + off, b + off + 128);
+            }
+            return nmse(fa.data(), fb.data(), fa.size());
+        }
         if (inksj) {
             // output rows [D] per (q head, query), then the LSE (lse_out); keep the real half of each row
             GGML_ASSERT((ns == 0 || ms_single) && rot != 2 && data_case == 0 && !packed_pair);
@@ -23712,7 +23740,14 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                 for (size_t i = 0; i < values.size(); ++i) {
                     const size_t row = i/D;
                     const int h = (int) (rot != 0 ? row % nh : row / n_q % nh);
-                    values[i] = (int) ((i % D)/128) == ggml_inksj_half(h, r) ? uni(-1.0f, 1.0f) : 0.0f;
+                    values[i] = (int) ((i % D)/128) == ggml_inksj_half(h, r) ? q_mult*uni(-1.0f, 1.0f) : 0.0f;
+                }
+                ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(float));
+            } else if (strcmp(t->name, "q") == 0 && split_side >= 0) {
+                // one half of a split pair node: every q head real in half split_side, zero in the other
+                std::vector<float> values(ggml_nelements(t));
+                for (size_t i = 0; i < values.size(); ++i) {
+                    values[i] = (int) ((i % D)/128) == split_side ? q_mult*uni(-1.0f, 1.0f) : 0.0f;
                 }
                 ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(float));
             } else if (strcmp(t->name, "q") == 0 && (data_case == 1 || data_case == 2)) {
@@ -43059,6 +43094,36 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 t->d128     = true;
                 t->basis128 = true;
                 test_cases.emplace_back(t);
+            }
+        }
+    }
+    // SJKV128 per-route accuracy (only with SJKV128_ROUTE_CASES=1; filter with -p route=): the unsplit pair node (packed
+    // GQA 2g, inksj + D128 + basis128 markers) and both halves of the decode split (plain GQA-g nodes, zero q half) at
+    // the decode widths, model head shapes (Nanbeige 48/8, Mellum 32/4, Qwen2.5-7B 28/4 as pairs), sealed-body and
+    // ring depths like a forced-sealing run (tail 512), flat and peaky softmax. Each comparison prints its NMSE.
+    if (getenv("SJKV128_ROUTE_CASES") && atoi(getenv("SJKV128_ROUTE_CASES")) != 0) {
+        struct shp { const char * name; int64_t g, P; };
+        for (const shp & m : std::vector<shp>{ { "nb", 6, 4 }, { "ml", 8, 2 }, { "qw", 7, 2 } }) {
+            for (int64_t n_q : {1, 4, 8}) {
+                for (int64_t ng : {2, 6, 12}) {
+                    for (int64_t ring : {130, 517}) {
+                        for (float qm : {1.0f, 8.0f}) {
+                            for (int side = -1; side <= 1; ++side) {
+                                const int64_t nh = side < 0 ? 2*m.g*m.P : m.g*m.P;
+                                auto * t = new test_flash_attn_ext_sj_kvarn(n_q, nh, m.P, ng, ring, false, false,
+                                        GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0, 0, 0);
+                                if (side < 0) {
+                                    t->inksj = t->d128 = t->basis128 = true;
+                                } else {
+                                    t->split_side = side;
+                                }
+                                t->q_mult = qm;
+                                t->route_tag = m.name;
+                                test_cases.emplace_back(t);
+                            }
+                        }
+                    }
+                }
             }
         }
     }

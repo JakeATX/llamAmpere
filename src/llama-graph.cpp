@@ -9755,8 +9755,11 @@ ggml_tensor * llm_graph_context::build_attn(
                 }
                 cur = ggml_reshape_2d(ctx0, ggml_concat(ctx0, o[0], o[1], 1), q4->ne[0]*2*g*P, T);
                 sj_split = true;
-                static std::atomic_flag told = ATOMIC_FLAG_INIT;
-                if (!told.test_and_set()) {
+                // once per log-once epoch: the fit probes run muted and start a new epoch when they end, so the real
+                // context prints this at default verbosity (a process-wide one-shot was used up by the muted probe)
+                static std::atomic<int> told{-1};
+                const int epoch = ggml_log_once_epoch();
+                if (told.exchange(epoch) != epoch) {
                     LLAMA_LOG_WARN("%s: SJKV128 decode split engaged: %lld-row pair nodes run as two GQA-%lld nodes "
                             "(LLAMA_SJKV_PAIR_SPLIT=0 = off)\n", __func__, (long long) T, (long long) g);
                 }
