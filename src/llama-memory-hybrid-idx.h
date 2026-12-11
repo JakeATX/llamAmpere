@@ -91,6 +91,7 @@ public:
     bool         tree1seq_commit(llama_context * lctx, llama_seq_id seq, const int32_t * path_cols, int32_t n) override;
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
+    llama_seq_id get_cow_write_failure() const { return cow_write_failure; }
 
     bool has_compact_pool() const { return compact_pool; }
     bool has_host_raw() const { return host_raw; }
@@ -159,6 +160,7 @@ public:
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
 private:
+    llama_seq_id cow_write_failure = -1;
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
     void state_drop(llama_seq_id seq_id);

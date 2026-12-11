@@ -22,6 +22,10 @@ LLAMA_API const char * llama_model_last_load_error();
 // Returns true on success, including when nothing was queued; false on failure.
 LLAMA_API bool llama_memory_update(llama_context * ctx);
 
+// Sequence whose copy-on-write page reservation failed during batch preparation, or -1.
+LLAMA_API llama_seq_id llama_kv_cow_write_failure(llama_context * ctx);
+LLAMA_API bool llama_kv_cow_enabled(llama_context * ctx);
+
 // fork (gh-135 RAMTIER F1): the cgroup v2 memory limit of this process (the tightest memory.max / memory.high from its
 // group up to the root) and the room left under it (limit - non-file usage), as the expert arena reads them.
 // false = no limit found (no cgroup v2, no limit, LLAMA_RAM_AVAIL_SOURCE=meminfo, or not Linux): use /proc/meminfo alone.

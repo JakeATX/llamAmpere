@@ -572,6 +572,8 @@ public:
     // find places for the provided ubatches in the cache, returns the slot infos
     // return empty vector on failure
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
+    llama_seq_id prepare_cow_writes(const slot_info_vec_t & slots);
+    bool has_cow_pages() const { return cow_alias != nullptr; }
 
     // update the KV cache (stream copies and K-shift). Returns true if a compute graph ran;
     // when ok_out is non-null, sets *ok_out = false if VMM mapping failed (remaining copies stay queued).
