@@ -57,10 +57,10 @@ static constexpr __host__ __device__ mmq_q8_1_ds_layout mmq_exact_ds_layout(cons
 }
 
 // Quantize 2D contiguous src1 (<= 8 columns) into the single-column-group MMQ_FEW MMA layout
-// using the exact quantize_mmq_q8_1 formula (unquantized F32 sum for DS4).
+// using the exact quantize_mmq_q8_1 formula (DS4 sum: quantized values, or the unquantized F32 sum with GGML_CUDA_MMQ_QSUM=0).
 template <mmq_q8_1_ds_layout ds_layout>
 static __global__ void quantize_mmq_few_exact_q8_1(
-        const float * x_ptr, void * vy_ptr, const int64_t ne00, const int64_t s01, const int ne1) {
+        const float * x_ptr, void * vy_ptr, const int64_t ne00, const int64_t s01, const int ne1, const bool qsum) {
     ggml_cuda_pdl_lc();
     const float * GGML_CUDA_RESTRICT x  = x_ptr;
     int4        * GGML_CUDA_RESTRICT vy = (int4 *) vy_ptr;
@@ -87,7 +87,7 @@ static __global__ void quantize_mmq_few_exact_q8_1(
     }
 
     [[maybe_unused]] float sum = 0.0f;
-    if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+    if (!qsum && ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
         sum = xi.x + xi.y + xi.z + xi.w;
 #pragma unroll
         for (int offset = 4; offset > 0; offset >>= 1) {
@@ -102,6 +102,18 @@ static __global__ void quantize_mmq_few_exact_q8_1(
     q.z = roundf(xi.z * d_inv);
     q.w = roundf(xi.w * d_inv);
     const float d = 1.0f / d_inv;
+
+    // [MMQ_QSUM] same rule as quantize_mmq_q8_1 (DS4: 8 threads x 4 values)
+    if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+        if (qsum) {
+            int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+#pragma unroll
+            for (int offset = 4; offset > 0; offset >>= 1) {
+                sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, WARP_SIZE);
+            }
+            sum = d * float(sum_q);
+        }
+    }
 
     int q_packed = 0;
     memcpy(&q_packed, &q, sizeof(q_packed));
@@ -657,10 +669,10 @@ void ggml_cuda_mul_mat_q_few_exact(
     const int64_t s01 = src1->nb[1] / sizeof(float);
     if (mmq_exact_ds_layout(src0->type) == MMQ_Q8_1_DS_LAYOUT_DS4) {
         ggml_cuda_kernel_launch(quantize_mmq_few_exact_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4>, q_params,
-            (const float *) src1->data, src1_q.get(), ne00, s01, (int) ne11);
+            (const float *) src1->data, src1_q.get(), ne00, s01, (int) ne11, ggml_cuda_mmq_qsum());
     } else {
         ggml_cuda_kernel_launch(quantize_mmq_few_exact_q8_1<MMQ_Q8_1_DS_LAYOUT_D4>, q_params,
-            (const float *) src1->data, src1_q.get(), ne00, s01, (int) ne11);
+            (const float *) src1->data, src1_q.get(), ne00, s01, (int) ne11, false);
     }
 
     if (src0->type == GGML_TYPE_Q4_K) {
