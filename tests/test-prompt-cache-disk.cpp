@@ -841,13 +841,24 @@ static void test_hand_over() {
     CHECK(e->prompt.checkpoints.front().data_tgt.data() == d0); // moved, not copied
     CHECK(e->size() == 4*MiB + 3*MiB && pc.size() == 7*MiB);
 
-    // without hand_over the slot keeps its own copy
+    // without hand_over the slot keeps its own list, sharing immutable checkpoint bytes
     server_prompt q;
     q.tokens = server_tokens(llama_tokens{9, 10, 11}, false);
     q.checkpoints.emplace_back().data_tgt.assign(1*MiB, 7);
+    q.checkpoints.front().data_dft.assign(128, 3);
+    auto fork = q.clone();
+    CHECK(fork.checkpoints.front().data_tgt.data() == q.checkpoints.front().data_tgt.data());
+    CHECK(fork.checkpoints.front().data_dft.data() == q.checkpoints.front().data_dft.data());
+    fork.checkpoints.front().data_dft.clear();
+    CHECK(q.checkpoints.front().data_dft.read().front() == 3);
     auto * f = pc.alloc(q, 1*MiB, 0);
     CHECK(f != nullptr && q.checkpoints.size() == 1 && f->prompt.checkpoints.size() == 1);
-    CHECK(f->prompt.checkpoints.front().data_tgt.data() != q.checkpoints.front().data_tgt.data());
+    CHECK(f->prompt.checkpoints.front().data_tgt.data() == q.checkpoints.front().data_tgt.data());
+    CHECK(q.checkpoints.front().data_tgt.take_unique().empty());
+    q.checkpoints.front().data_tgt.assign(1*MiB, 9);
+    CHECK(f->prompt.checkpoints.front().data_tgt.read().front() == 7);
+    CHECK(q.checkpoints.front().data_tgt.read().front() == 9);
+    CHECK(q.checkpoints.front().data_tgt.take_unique().size() == 1*MiB);
 
     // an evicted entry is no longer held
     const server_prompt_cache_state * none = nullptr;
@@ -1141,7 +1152,7 @@ static void test_fit_ram(const std::string & root) {
     move_prompt.tokens = server_tokens(llama_tokens{100, 101}, false);
     auto & checkpoint = move_prompt.checkpoints.emplace_back();
     checkpoint.data_tgt.reserve(9 * MiB);
-    checkpoint.data_tgt.resize(8 * MiB);
+    checkpoint.data_tgt.assign(8 * MiB, 0);
     CHECK(pc->alloc(move_prompt, 7 * MiB, 0, &move_prompt.checkpoints) == nullptr);
     CHECK(move_prompt.checkpoints.size() == 1);
     auto * moved = pc->alloc(move_prompt, 6 * MiB, 0, &move_prompt.checkpoints);

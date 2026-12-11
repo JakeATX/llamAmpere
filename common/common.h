@@ -11,6 +11,7 @@
 #include <array>
 #include <functional>
 #include <list>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -1812,6 +1813,66 @@ using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>
 // Opt-in (port, default off): LLAMA_HOST_HUGEPAGES=1; unset or 0 = plain resize (reserve cap, then resize).
 void common_buf_resize(std::vector<uint8_t> & buf, size_t n, size_t cap = 0);
 
+// Snapshots share their bytes until a writer replaces them. Readers must use
+// read() so inspecting a checkpoint never detaches it from its siblings.
+class common_checkpoint_blob {
+    std::shared_ptr<std::vector<uint8_t>> bytes;
+
+public:
+    const std::vector<uint8_t> & read() const {
+        static const std::vector<uint8_t> empty;
+        return bytes ? *bytes : empty;
+    }
+
+    std::vector<uint8_t> & overwrite() {
+        if (!bytes || !bytes.unique()) {
+            bytes = std::make_shared<std::vector<uint8_t>>();
+        }
+        return *bytes;
+    }
+
+    std::vector<uint8_t> take_unique() {
+        if (!bytes || !bytes.unique()) {
+            return {};
+        }
+        auto result = std::move(*bytes);
+        bytes.reset();
+        return result;
+    }
+
+    void clear() {
+        if (bytes && bytes.unique()) {
+            bytes->clear();
+        } else {
+            bytes.reset();
+        }
+    }
+    size_t size() const { return read().size(); }
+    size_t capacity() const { return read().capacity(); }
+    bool empty() const { return read().empty(); }
+    const uint8_t * data() const { return read().data(); }
+
+    void assign(size_t count, uint8_t value) { overwrite().assign(count, value); }
+    void reserve(size_t count) {
+        if (capacity() < count) {
+            if (bytes && !bytes.unique()) {
+                bytes = std::make_shared<std::vector<uint8_t>>(*bytes);
+            }
+            overwrite().reserve(count);
+        }
+    }
+
+    common_checkpoint_blob & operator=(std::vector<uint8_t> value) {
+        overwrite() = std::move(value);
+        return *this;
+    }
+
+    bool operator==(const common_checkpoint_blob & other) const {
+        return bytes == other.bytes || read() == other.read();
+    }
+    bool operator!=(const common_checkpoint_blob & other) const { return !(*this == other); }
+};
+
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
@@ -1827,9 +1888,8 @@ struct common_prompt_checkpoint {
     llama_pos pos_min;
     llama_pos pos_max;
 
-    // fork: plain vectors (not common_state_data) so update_tgt can swap in the recycled spare buffer
-    std::vector<uint8_t> data_tgt;
-    std::vector<uint8_t> data_dft;
+    common_checkpoint_blob data_tgt;
+    common_checkpoint_blob data_dft;
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)
