@@ -994,6 +994,28 @@ static void test_qwen4_dflash2_default() {
         assert(p.speculative.types.back() == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE);
         assert(!p.speculative.has_dft());
     }
+    {   // 1b. MTPUB: no companion, 1 slot, slot context <= LLAMA_QWEN4_MTP_CTX_MAX, 24 GB class -> ub cap off (ub 4096)
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP"); unsetenv("LLAMA_QWEN4_MTP_CTX_MAX");
+        common_params a; parse({"-c", "65536"}, a);
+        assert(!common_speculative_apply_qwen4_dflash2_default(a, 1, 24576, 1));
+        assert(getenv("LLAMA_UB_SMALL_CARD_CAP") && strcmp(getenv("LLAMA_UB_SMALL_CARD_CAP"), "0") == 0);
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+        common_params b; parse({"-c", "200000"}, b);                       // above the limit
+        assert(!common_speculative_apply_qwen4_dflash2_default(b, 1, 24576, 1) && !getenv("LLAMA_UB_SMALL_CARD_CAP"));
+        common_params c; parse({"-c", "65536"}, c);                        // no MTP head
+        assert(!common_speculative_apply_qwen4_dflash2_default(c, 0, 24576, 1) && !getenv("LLAMA_UB_SMALL_CARD_CAP"));
+        common_params d; parse({"-c", "65536"}, d);                        // 48 GB card: not gated
+        assert(!common_speculative_apply_qwen4_dflash2_default(d, 1, 49152, 1) && !getenv("LLAMA_UB_SMALL_CARD_CAP"));
+        setenv("LLAMA_QWEN4_MTP_CTX_MAX", "0", 1);                       // kill switch
+        common_params k; parse({"-c", "65536"}, k);
+        assert(!common_speculative_apply_qwen4_dflash2_default(k, 1, 24576, 1) && !getenv("LLAMA_UB_SMALL_CARD_CAP"));
+        unsetenv("LLAMA_QWEN4_MTP_CTX_MAX");
+        setenv("LLAMA_UB_SMALL_CARD_CAP", "1", 1);                       // a user value wins
+        common_params u; parse({"-c", "65536"}, u);
+        assert(!common_speculative_apply_qwen4_dflash2_default(u, 1, 24576, 1));
+        assert(strcmp(getenv("LLAMA_UB_SMALL_CARD_CAP"), "1") == 0);
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+    }
 
     // 2. Invalid companion (selector_top_k == 0 or missing/out-of-range target_layers) rejected; final-state (block_count) allowed
     write_df2(df2_q5, 0);

@@ -646,6 +646,21 @@ std::string common_speculative_find_qwen4_dflash2_companion(const std::string & 
     return common_speculative_find_qwen4_dflash2_companion_impl(model_path, out_block_size, info_ptr);
 }
 
+// LLAMA_QWEN4_MTP_CTX_MAX: unset = 163840, 0 = off, invalid = off with a warning (MTPSHORT and MTPUB share it)
+static long long qwen4_mtp_ctx_max() {
+    const char * e = std::getenv("LLAMA_QWEN4_MTP_CTX_MAX");
+    long long lim = 163840;
+    if (e && *e) {
+        char * end = nullptr;
+        lim = std::strtoll(e, &end, 10);
+        if (!end || *end != '\0' || lim < 0) {
+            LOG_WRN("speculative: invalid LLAMA_QWEN4_MTP_CTX_MAX='%s' (expected an integer >= 0); MTPSHORT off\n", e);
+            lim = 0;
+        }
+    }
+    return lim;
+}
+
 bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint32_t n_nextn, size_t min_gpu_mib, size_t n_target_gpus) {
     auto & spec = params.speculative;
     if (spec_is_embedding_mode(params)) {
@@ -690,6 +705,24 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
     const std::string companion = common_speculative_find_qwen4_dflash2_companion(params.model.path, &block_size);
     if (companion.empty()) {
         LOG_INF("speculative: no Qwen4 DFlash 2 companion beside model; using built-in MTP\n");
+        // fork A3B083 MTPUB (default ON, COORD GO 12-11): the same ub 4096 ceiling as MTPSHORT for a 1-slot built-in MTP run
+        // whose slot context is <= LLAMA_QWEN4_MTP_CTX_MAX on a 24 GB-class card, so prompt speed no longer depends on
+        // whether the DFlash 2 file sits beside the model (G23, HOME 3090 Ti 350 W, MIX/q88 100K: model-only dir ub 2048
+        // vs MTPSHORT ub 4096, prefill ~+9%). LLAMA_QWEN4_MTP_CTX_MAX=0 turns it off with MTPSHORT.
+        const long long lim = qwen4_mtp_ctx_max();
+        if (n_nextn > 0 && lim > 0 && params.n_ctx > 0 && (long long) params.n_ctx <= lim && min_gpu_mib < 30720 &&
+                params.replicas != 1) {
+            if (std::getenv("LLAMA_UB_SMALL_CARD_CAP") == nullptr) {
+#ifdef _WIN32
+                _putenv_s("LLAMA_UB_SMALL_CARD_CAP", "0");
+#else
+                setenv("LLAMA_UB_SMALL_CARD_CAP", "0", 0);
+#endif
+            }
+            LOG_INF("speculative: MTPUB sets LLAMA_UB_SMALL_CARD_CAP=0 unless set (named table exception, qwen4exp row "
+                    "env_exceptions): built-in MTP, slot context %d <= LLAMA_QWEN4_MTP_CTX_MAX %lld -> ub 4096 ceiling\n",
+                    params.n_ctx, lim);
+        }
         return false;
     }
     // fork A3B083 MTPSHORT (default ON, 24 GB class, limit 163,840): one slot whose slot context (-c) is <= the limit keeps the
@@ -707,16 +740,7 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
     // MiB (24 GB class, the only one gated); not in llama-server replica mode (each replica has replicas == 1 and its own
     // share of -c and ub, never gated), nor with an explicit --replicas 1.
     {
-        const char * e = std::getenv("LLAMA_QWEN4_MTP_CTX_MAX");
-        long long lim = 163840;
-        if (e && *e) {
-            char * end = nullptr;
-            lim = std::strtoll(e, &end, 10);
-            if (!end || *end != '\0' || lim < 0) {
-                LOG_WRN("speculative: invalid LLAMA_QWEN4_MTP_CTX_MAX='%s' (expected an integer >= 0); MTPSHORT off\n", e);
-                lim = 0;
-            }
-        }
+        const long long lim = qwen4_mtp_ctx_max();
         // gated on a 24 GB card only: larger cards keep DFlash 2 until they are measured
         if (lim > 0 && params.n_ctx > 0 && (long long) params.n_ctx <= lim && min_gpu_mib < 30720 &&
                 params.replicas != 1) {

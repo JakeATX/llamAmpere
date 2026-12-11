@@ -125,20 +125,28 @@ SETVAL = re.compile(r'(?:setenv|_putenv_s|common_set_env)\s*\(\s*"([A-Z0-9_]+)"\
 
 
 def excused(name, fname, lines, i, allowed, used):
-    """the env_exceptions entry that covers the setter at lines[i], or None (value + nearby LOG line must match)"""
-    m = SETVAL.search(lines[i])
-    if not m or m.group(1) != name:
+    """the env_exceptions entry that covers EVERY setter call of `name` on lines[i], or None
+    (each call's value must match the entry, and a non-comment LOG_* statement within 12 lines must say '<by> sets <env>=<value>')"""
+    calls = [m for m in SETVAL.finditer(lines[i]) if m.group(1) == name]
+    if not calls or len(calls) != len(re.findall(r'(?:setenv|_putenv_s|common_set_env)\s*\(\s*"' + re.escape(name) + '"', lines[i])):
         return None
-    for k, e in enumerate(allowed):
-        if e['env'] != name or e['setter'] != fname or e['value'] != m.group(2):
-            continue
-        want = f"{e['by']} sets {name}={e['value']}"
-        for j in range(max(0, i - 12), min(len(lines), i + 13)):
-            t = lines[j].strip()
-            if not t.startswith('//') and 'LOG_' in t and want in ' '.join(x.strip() for x in lines[j:j + 3]):
-                used.add(k)
-                return e
-    return None
+    hit = None
+    for m in calls:
+        hit = None
+        for k, e in enumerate(allowed):
+            if e['env'] != name or e['setter'] != fname or e['value'] != m.group(2):
+                continue
+            want = f"{e['by']} sets {name}={e['value']}"
+            for j in range(max(0, i - 12), min(len(lines), i + 13)):
+                if lines[j].lstrip().startswith(('//', '/*', '*')) or 'LOG_' not in lines[j]:
+                    continue
+                stmt = ' '.join(x.strip() for x in lines[j:j + 3] if not x.lstrip().startswith(('//', '/*', '*')))
+                if want in stmt:
+                    used.add(k); hit = e; break
+            if hit: break
+        if not hit:
+            return None
+    return hit
 
 
 def setters(name, texts, allowed=(), used=None):
@@ -170,6 +178,10 @@ def selftest():
     h, _, n = setters('LLAMA_UB_SMALL_CARD_CAP', {f: extra}, allow); ok &= len(h) == 1 and len(n) == 2
     nolog = ['    // MTPSHORT sets LLAMA_UB_SMALL_CARD_CAP=0 (comment only)'] + good[1:]       # log line removed
     h, _, n = setters('LLAMA_UB_SMALL_CARD_CAP', {f: nolog}, allow); ok &= len(h) == 2 and not n
+    twin = good[:4] + ['    setenv("LLAMA_UB_SMALL_CARD_CAP", "0", 0); setenv("LLAMA_UB_SMALL_CARD_CAP", "1", 1);', '#endif']
+    h, _, n = setters('LLAMA_UB_SMALL_CARD_CAP', {f: twin}, allow); ok &= len(h) == 1                 # second call on one line
+    cmt = ['    LOG_INF("unrelated\\n");', '    // MTPSHORT sets LLAMA_UB_SMALL_CARD_CAP=0'] + good[1:]
+    h, _, n = setters('LLAMA_UB_SMALL_CARD_CAP', {f: cmt}, allow); ok &= len(h) == 2 and not n          # comment after a log
     print(f'CHECK_TABLE SELFTEST {"PASS" if ok else "FAIL"}'); return 0 if ok else 1
 
 
