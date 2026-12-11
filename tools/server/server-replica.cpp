@@ -622,6 +622,19 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
                 common_params p1 = base_params;
                 p1.devices = { gpus.front(), nullptr };
                 p1.split_mode = LLAMA_SPLIT_MODE_NONE;
+                // the arch env defaults (GGML_CUDA_Q4P_*, fused HC, ...) must be in place before the probe builds any graph:
+                // several kernels latch their flag in a static on first read, and a probe that ran first left them off for
+                // the whole process (OG35C: decode graph 4881 vs 4308 nodes, fused kernels off, ~0.75x of one card). The
+                // apply runs once per process; it gets the one-GPU params with the drafter resolved (on a copy, env put back)
+                // so its spec rows see the same drafter as the load. The snapshot is taken after it, so the does-not-fit
+                // restore keeps the arch defaults and drops only what the probe set.
+                {
+                    const auto env_pre = onegpu_env_snapshot();
+                    common_params pa = p1;
+                    common_speculative_apply_model_default(pa);
+                    onegpu_env_restore(env_pre);
+                    common_arch_defaults_apply(pa);
+                }
                 const auto env_before = onegpu_env_snapshot();
                 const bool spec_ok = common_speculative_apply_model_default(p1);
                 bool fits = spec_ok && common_fit_probe_single_gpu_replica(p1);
@@ -634,9 +647,8 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
                     onegpu_env_restore(env_before);
                 }
                 if (fits) {
-                    // the same parameters as -sm none -mg 0 (device list left empty): OG35C measured that path identical
-                    // to a one-card run (same replies, same per-width ms/round), while an explicit one-entry device list
-                    // took different common/ branches (decode graph 4881 vs 4308 nodes, fused HC kernels off, ~0.75x)
+                    // the same parameters as -sm none -mg 0 (device list left empty), the path OG35C measured identical to a
+                    // one-card run
                     plan.global_params.split_mode = LLAMA_SPLIT_MODE_NONE;
                     plan.global_params.main_gpu = 0;
                     plan.reason = string_format("single slot, MoE model (%s) fits one GPU: running on %s only "
