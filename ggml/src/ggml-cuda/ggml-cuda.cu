@@ -702,7 +702,7 @@ cudaError_t ggml_cuda_mem_get_info_capped(size_t * free, size_t * total) {
     return err;
 }
 
-// P2P sanity probe. Jake 12-10: the data canary always runs before P2P is used, so GGML_CUDA_P2P_PROBE=0 does not skip
+// P2P sanity probe. The data canary always runs before P2P is used, so GGML_CUDA_P2P_PROBE=0 does not skip
 // it: it keeps GGML_CUDA_P2P peer mapping OFF for the process (one log line). (The NCCL-build probe keeps its old meaning.)
 // Some IOMMU/ACS root complexes report cudaDeviceCanAccessPeer = 1 but drop or zero peer
 // transfers, which gives silent garbage under layer/tensor split. After peer access is enabled, a 4 KiB pattern is
@@ -766,7 +766,7 @@ static bool ggml_cuda_p2p_probe_pair(int a, int b) {
 }
 
 // true when the probe found the peer path between two physical devices broken (peer access was disabled for them)
-// Process-wide P2P kill (Jake 12-10 rule 3): set by any failed P2P data canary (global probe or AllReduce canary).
+// Process-wide P2P kill: set by any failed P2P data canary (global probe or AllReduce canary).
 static std::atomic<bool> g_ggml_cuda_p2p_all_off{false};
 
 static bool ggml_cuda_peer_broken(int a, int b) {
@@ -1019,7 +1019,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
     // CUBLAS_CHECK(cublasLoggerConfigure(1, 1, 0, nullptr));
 
     if (ggml_cuda_p2p_enabled()) {
-        // Jake 12-10 P2P rule: opted in (GGML_CUDA_P2P) is not enough; the pair must pass peer access both ways and the
+        // P2P rule: opted in (GGML_CUDA_P2P) is not enough; the pair must pass peer access both ways and the
         // platform gates (user confirm + BAR1 >= VRAM on PCIe) before any peer access is enabled or any probe write runs.
         bool pair_ok[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};
         const bool probe_off = ggml_cuda_p2p_probe_off();
@@ -1071,7 +1071,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
             const char * ar_env  = getenv("GGML_CUDA_ALLREDUCE");
             const bool ar_internal = (ar_env != nullptr && std::strcmp(ar_env, "internal") == 0);
             const char * ar_p2p_env = getenv("GGML_CUDA_AR_P2P");
-            const bool ar_p2p_forced = (!ar_env && ar_p2p_env != nullptr && (std::atoi(ar_p2p_env) == 2 || std::atoi(ar_p2p_env) == 3)); // 3 = sized P2P (MCARD083)
+            const bool ar_p2p_forced = (!ar_env && ar_p2p_env != nullptr && (std::atoi(ar_p2p_env) == 2 || std::atoi(ar_p2p_env) == 3)); // 3 = sized P2P
             if (!ar_internal && !ar_p2p_forced) {
                 ggml_cuda_p2p_probe_nccl(info);
             }
@@ -1370,8 +1370,8 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             const char * ar_env  = getenv("GGML_CUDA_ALLREDUCE");
             const bool ar_internal = (ar_env != nullptr && std::strcmp(ar_env, "internal") == 0);
             const char * ar_p2p_env = getenv("GGML_CUDA_AR_P2P");
-            const bool ar_p2p_forced = (!ar_env && ar_p2p_env != nullptr && (std::atoi(ar_p2p_env) == 2 || std::atoi(ar_p2p_env) == 3)); // 3 = sized P2P (MCARD083)
-            // GGML_CUDA_P2P: only pairs that passed the Jake 12-10 gates + data canary (info.peer_access) get peer mappings
+            const bool ar_p2p_forced = (!ar_env && ar_p2p_env != nullptr && (std::atoi(ar_p2p_env) == 2 || std::atoi(ar_p2p_env) == 3)); // 3 = sized P2P
+            // GGML_CUDA_P2P: only pairs that passed the P2P platform gates + data canary (info.peer_access) get peer mappings
             const bool p2p_gated = !p2p_forced_off && ggml_cuda_p2p_enabled();
             bool use_peer_access = p2p_gated;
 #if defined(GGML_USE_NCCL)
@@ -3004,7 +3004,7 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
     const char * env = getenv("GGML_CUDA_ALLREDUCE");
     const char * ar_p2p = getenv("GGML_CUDA_AR_P2P");
     const bool req_p2p_strict = (ar_p2p != nullptr && std::atoi(ar_p2p) == 2);
-    const bool req_p2p_sized  = (ar_p2p != nullptr && std::atoi(ar_p2p) == 3); // MCARD083 sized P2P: internal pipeline, no abort
+    const bool req_p2p_sized  = (ar_p2p != nullptr && std::atoi(ar_p2p) == 3); // sized P2P: internal pipeline, no abort
     const char * ar_mapped = getenv("GGML_CUDA_AR_MAPPED");
     const int ar_mapped_val = (ar_mapped != nullptr && ar_mapped[0] != '\0') ? std::atoi(ar_mapped) : 0;
     const bool req_mapped = (ar_mapped_val == 1 || ar_mapped_val == 2);

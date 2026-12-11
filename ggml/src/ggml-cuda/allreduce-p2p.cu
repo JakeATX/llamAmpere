@@ -97,9 +97,9 @@ static bool ggml_cuda_ar_p2p_verify_full(const int devices[2], char * diag_buf, 
     return ok;
 }
 
-// Jake 12-10 P2P design rule: P2P is a niche feature and must never be attempted on a platform not confirmed to support it,
-// because a write canary on a broken platform is itself the hazard (Taichi 12-09: peer writes landed in host RAM and corrupted
-// the page cache). Order: (1) explicit opt-in (GGML_CUDA_AR_P2P != 0, checked by the caller); (2) platform gates below, before
+// P2P design rule: P2P is a niche feature and must never be attempted on a platform not confirmed to support it,
+// because a write canary on a broken platform is itself the hazard (seen on a consumer board: peer writes landed in host RAM
+// and corrupted the page cache). Order: (1) explicit opt-in (GGML_CUDA_AR_P2P != 0, checked by the caller); (2) platform gates below, before
 // ANY peer access or peer write; (3) only then the data canaries. A canary mismatch disables P2P for the rest of the process.
 static std::atomic<bool> g_ar_p2p_canary_failed{false};
 
@@ -131,7 +131,7 @@ static bool ggml_cuda_ar_p2p_user_confirmed() {
 }
 
 // PCIe P2P writes go through the peer's BAR1 aperture: a BAR1 smaller than the card's VRAM (no Resizable BAR / large BAR)
-// is one of the Taichi failure conditions per Jake (with ACS redirect, which code cannot check: hence the user confirm).
+// is one of the known failure conditions (with ACS redirect, which code cannot check: hence the user confirm).
 // Linux: BAR1 size = sysfs resource line 1 of the GPU's PCI function. Other platforms: unknown, so P2P stays off.
 // Returns 0 when it cannot be read.
 static size_t ggml_cuda_ar_p2p_bar1_bytes(int device) {
