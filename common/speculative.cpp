@@ -54,7 +54,7 @@
 // times the top probability of slot j's distribution. The rule never looks at the token it would drop (d_j), so the
 // draft length is a stopping time of the drafter's own draws and exact p/q verification keeps the output
 // distribution; it is not same-seed identical (fewer verify positions, different RNG use). Rationale and est. gain
-// (with LLAMA_SPEC_VGRAPH=1 only; without it every depth change costs a graph rebuild): MTPPUNCT.
+// (with LLAMA_SPEC_VGRAPH on only, =1 or the one-slot qwen35 -sm tensor default; without it every depth change costs a graph rebuild): MTPPUNCT.
 static float spec_conf_stop_th() {
     static const float th = [] {
         const char * v = getenv("LLAMA_SPEC_CONF_STOP");
