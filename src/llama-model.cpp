@@ -3616,6 +3616,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    // fork (LOOPSPLIT): a looped file's MTP block runs at slot n_layer(); report where its weights landed vs that slot's device
+    if (n_layer_loop_slots > 0 && hparams.n_layer_nextn > 0 && !no_alloc() && (size_t) hparams.n_layer() < layers.size()) {
+        const int im = (int) hparams.n_layer();
+        const llama_layer & m = layers[im];
+        const ggml_tensor * w = m.wq ? m.wq : (m.wqkv ? m.wqkv : m.ffn_down);
+        if (w != nullptr && w->buffer != nullptr) {
+            ggml_backend_dev_t dw = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
+            ggml_backend_dev_t ds = pimpl->dev_layer.at(im).dev;
+            LLAMA_LOG_INFO("%s: [LOOPSPLIT] MTP block (slot %d) weights on %s, its KV and graph on %s%s\n", __func__, im,
+                    dw ? ggml_backend_dev_name(dw) : "?", ds ? ggml_backend_dev_name(ds) : "?",
+                    dw != ds ? " (MISMATCH: drafting crosses devices)" : "");
+        }
+    }
+
     load_tensors_hadamard();
 
     register_moe_bank();
