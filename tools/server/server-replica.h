@@ -25,7 +25,7 @@ bool server_tsplit_auto1_model_ok(const std::string & path, std::string & arch_o
 // TSP35 ONEGPU (LLAMA_ONEGPU_AUTO, default ON): 1-slot qwen4exp MoE file that fits one GPU runs on one GPU, not the layer split
 bool server_onegpu_auto_env_enabled();
 bool server_onegpu_params_ok(const common_params & p);
-bool server_onegpu_moe_model_ok(const std::string & path, std::string & arch_out); // qwen4exp with expert_count > 0
+bool server_onegpu_moe_model_ok(const std::string & path, std::string & arch_out, uint32_t * n_layer_out = nullptr); // qwen4exp with expert_count > 0; n_layer_out = block_count
 
 struct server_replica_plan {
     bool ok          = true;

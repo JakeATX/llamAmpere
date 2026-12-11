@@ -431,6 +431,17 @@ static void test_onegpu_eligibility() {
     { common_params p = base; p.devices = { nullptr };         CHECK(!server_onegpu_params_ok(p)); }
     { common_params p = base; p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED; CHECK(server_onegpu_params_ok(p)); }
     { common_params p = base; p.mmproj.path = "x.gguf";        CHECK(server_onegpu_params_ok(p)); }
+    { common_params p = base; p.n_cpu_moe_auto = true;         CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.mmproj_device = (ggml_backend_dev_t) &p; CHECK(!server_onegpu_params_ok(p)); } // -mmdev (any non-null)
+    { common_params p = base; p.speculative.draft.devices = { nullptr }; CHECK(!server_onegpu_params_ok(p)); } // -devd
+    { common_params p = base; p.speculative.draft.n_gpu_layers = 10;      CHECK(!server_onegpu_params_ok(p)); } // -ngld
+    {   // -ot: any tensor buffer override pins placement
+        static ggml_backend_buffer_type_t dummy = nullptr;
+        common_params p = base;
+        p.tensor_buft_overrides.push_back({ "exps", dummy });
+        p.tensor_buft_overrides.push_back({ nullptr, nullptr });
+        CHECK(!server_onegpu_params_ok(p));
+    }
     std::string arch;
     const std::string moe4    = write_meta_gguf("og-moe4",    "qwen4exp", 256, false);
     const std::string q4dense = write_meta_gguf("og-q4dense", "qwen4exp",  -1, false);
@@ -441,6 +452,18 @@ static void test_onegpu_eligibility() {
     CHECK(!server_onegpu_moe_model_ok(q4zero,  arch));
     CHECK(!server_onegpu_moe_model_ok(moe35,   arch));
     CHECK(!server_onegpu_moe_model_ok((std::filesystem::temp_directory_path() / "test-onegpu-missing.gguf").string(), arch));
+    {   // INT32 expert_count and the block count used to tell a partial -ngl N from all layers
+        const std::string path = (std::filesystem::temp_directory_path() / "test-onegpu-i32.gguf").string();
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "qwen4exp");
+        gguf_set_val_i32(g, "qwen4exp.expert_count", 256);
+        gguf_set_val_u32(g, "qwen4exp.block_count", 40);
+        CHECK(gguf_write_to_file(g, path.c_str(), /*only_meta =*/ true));
+        gguf_free(g);
+        uint32_t n_layer = 0;
+        CHECK(server_onegpu_moe_model_ok(path, arch, &n_layer) && n_layer == 40);
+        std::filesystem::remove(path);
+    }
     for (const auto & f : { moe4, q4dense, q4zero, moe35 }) {
         std::filesystem::remove(f);
     }
