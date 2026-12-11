@@ -163,6 +163,32 @@ To use the IQ4_XS-M file (15.6 GB, also runs in mainline llama.cpp; not re-measu
 replace `-m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf` with
 `--hf-repo jakeatx/ATX-Swift-1.5-Qwen3.8-27B-Uncensored-IQ4_XS-M-GGUF --hf-file ATX-Swift-1.5-Qwen3.8-27B-Uncensored-IQ4_XS-M.gguf`.
 
+## Turning off a v0.8.3 default
+
+Each new default in v0.8.3 has an environment variable that turns it off (set it before starting `llama-server`).
+Use these only to compare or to work around a problem, and please report what you saw.
+
+| Variable | Default | What it controls |
+|---|---|---|
+| `LLAMA_ATTN_ROT_DEFAULT` | on | Rotates plain block-quantized KV caches (`q8_0`, `q4_0`, ...) for better quality, as upstream llama.cpp does. `0` turns it off; that also lets slot/session files saved with plain-quant caches by older versions load again. |
+| `LLAMA_TSPLIT_AUTO1` | on | With two matched local GPUs, one slot and a dense Qwen 27B-class model, the server picks `-sm tensor` (split each layer over both cards) by itself. `0` keeps the old layer split. Explicit `--device`, `--rpc` or `-sm` still win. |
+| `LLAMA_TSPLIT_SJKV_HEADS` | on | Under `-sm tensor`, the SJ-KVaRN cache of Qwen 3.5 / Qwen3.8 27B and Gemma 4 is split by attention head across the cards. `0` turns it off. |
+| `LLAMA_TSPLIT_TOPK_SHARD` | on | Under `-sm tensor`, each card picks its top tokens from its half of the vocabulary before sampling. `0` turns it off. |
+| `GGML_CUDA_AR_FUSE_SANDWICH` | on for Gemma 4 under `-sm tensor` | Fuses Gemma 4's extra normalization steps into the cross-card sync. `0` turns it off. |
+| `GGML_CUDA_FA_Q8_D512` | on (Ampere) | Fast attention kernel for Gemma 4's wide (512) layers with a `q8_0` KV cache. `0` turns it off. |
+| `LLAMA_NANBEIGE_DFLASH2` | on | Loads the Nanbeige DFlash 2 drafter when its file sits beside the model (one slot, 24 GB card). `0` turns it off. |
+| `LLAMA_QWEN4_MTP_CTX_MAX` | 163840 | Qwen4-35B-A3B on a 24 GB card with one slot: at or below this context the built-in MTP head drafts (instead of the DFlash 2 companion) and prompts are read in 4,096-token chunks. `0` turns it off. |
+| `LLAMA_SAMPLER_RESERVE_KEEP`, `LLAMA_P35_SAMPSIG` | on (Qwen4-35B-A3B) | Skip re-planning GPU memory when the sampler settings change between requests (same output). `0` turns each off. |
+| `GGML_CUDA_P35_HC_DOWN`, `GGML_CUDA_P35_AI65PF`, `LLAMA_P35_RBAN` | on (Qwen4-35B-A3B) | Faster decode kernels and a cheaper think-token ban (same output). `0` turns each off. |
+| `GGML_CUDA_AI65NL_SK_MAX` | 2 | Caps a matrix-multiply split so repeated runs with the same seed give the same text. `4` restores the old cap. |
+| `LLAMA_CKPT_PLAN` | on | Plans prompt checkpoints before a prompt is read, on chunk boundaries. `0` restores the v0.8.2.3 behaviour. |
+| `LLAMA_CKPT_PIN_HIT_MIN` | 2048 | A new chat that shares a cached chat's system prompt (at least this many tokens) reuses it instead of reading it again. `0` turns it off. |
+
+Opt-in switches added in v0.8.3 (off unless you set them): `LLAMA_QWEN4_DF2_UB_CTX_MAX` (Qwen4-35B-A3B with DFlash 2:
+keep 4,096-token prompt chunks at or below this context; unset = off), `GGML_CUDA_HC_PREFILL_MIN_T` (Qwen4-35B-A3B
+multi-user verify kernel threshold; default 16 = unchanged), `GGML_CUDA_Q4P_MU_LID_FAST` (Qwen4-35B-A3B multi-user
+indexer kernel; default off). Card-to-card P2P (`GGML_CUDA_AR_P2P`) stays opt-in; see [p2p-unlock.md](p2p-unlock.md).
+
 ## Docker (Linux)
 
 From v0.8 on, each release also ships a Linux image at `ghcr.io/jakeatx/llamampere`, tagged `server-cuda12-<release>`
