@@ -254,6 +254,24 @@ static void onegpu_env_restore(const std::map<std::string, std::string> & before
     }
 }
 
+// re-apply what changed between two snapshots (from -> to) onto the current environment: the fit probe's own model
+// load sets env through once-only setters (llama_qwen4exp_apply_runtime_defaults: GGML_CUDA_TOPK_AMPERE, ...) that
+// never run again, so the load needs what the probe left (OG35F: dropping them turned the fused hist Top-K off)
+static void onegpu_env_reapply_delta(const std::map<std::string, std::string> & from,
+                                     const std::map<std::string, std::string> & to) {
+    for (const auto & kv : to) {
+        auto it = from.find(kv.first);
+        if (it == from.end() || it->second != kv.second) {
+            onegpu_env_put(kv.first, kv.second);
+        }
+    }
+    for (const auto & kv : from) {
+        if (to.find(kv.first) == to.end()) {
+            common_set_env(kv.first, std::string());
+        }
+    }
+}
+
 // all layers on the GPU: -ngl unset/auto (< 0) or above the block count (n_layer 0 = unknown -> only < 0 passes)
 static bool onegpu_ngl_ok(int32_t n_gpu_layers, uint32_t n_layer) {
     return n_gpu_layers < 0 || (n_layer > 0 && n_gpu_layers > (int32_t) n_layer);
@@ -430,6 +448,8 @@ bool server_tsplit_auto1_model_ok(const std::string & path, std::string & arch_o
 bool server_onegpu_auto_env_enabled() { return onegpu_auto_env_enabled(); }
 bool server_onegpu_ngl_ok(int32_t n_gpu_layers, uint32_t n_layer) { return onegpu_ngl_ok(n_gpu_layers, n_layer); }
 std::map<std::string, std::string> server_onegpu_env_snapshot() { return onegpu_env_snapshot(); }
+void server_onegpu_env_reapply_delta(const std::map<std::string, std::string> & from,
+                                     const std::map<std::string, std::string> & to) { onegpu_env_reapply_delta(from, to); }
 void server_onegpu_env_restore(const std::map<std::string, std::string> & before) { onegpu_env_restore(before); }
 bool server_onegpu_params_ok(const common_params & p) { return onegpu_params_ok(p); }
 bool server_onegpu_moe_model_ok(const std::string & path, std::string & arch_out, uint32_t * n_layer_out) { return onegpu_moe_model_ok(path, arch_out, n_layer_out); }
@@ -643,8 +663,10 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
                 // same drafter as the load. After the probe the environment goes back to exactly what it was before the
                 // early apply, and the apply is re-armed, on both outcomes: the load applies the table at its usual point,
                 // after the spec defaults have read the environment (OG35D: an early LLAMA_SPEC_COPY_FIRST=4 cut the DFlash 2
-                // copy-first span from 7 to 4, a different reply than one card). The statics the probe latched hold the
-                // same table values the load sets again (the values do not depend on the GPU count on 24 GB cards).
+                // copy-first span from 7 to 4, a different reply than one card). What the probe's own model load set stays
+                // (env_spec -> env_probe delta): some of its setters run once per process (OG35F). The statics the probe
+                // latched hold the same table values the load sets again (the values do not depend on the GPU count on
+                // 24 GB cards).
                 const auto env_pre = onegpu_env_snapshot();
                 {
                     common_params pa = p1;
@@ -653,13 +675,16 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
                     common_arch_defaults_apply(pa);
                 }
                 const bool spec_ok = common_speculative_apply_model_default(p1);
+                const auto env_spec = onegpu_env_snapshot();
                 bool fits = spec_ok && common_fit_probe_single_gpu_replica(p1);
                 if (spec_ok && !fits && p1.speculative.auto_qwen4_dflash2) {
                     common_params p1m = p1;
                     common_speculative_fallback_qwen4_mtp(p1m);
                     fits = common_fit_probe_single_gpu_replica(p1m);
                 }
+                const auto env_probe = onegpu_env_snapshot();
                 onegpu_env_restore(env_pre);
+                onegpu_env_reapply_delta(env_spec, env_probe);
                 common_arch_defaults_rearm();
                 if (fits) {
                     // the same parameters as -sm none -mg 0 (device list left empty), the path OG35C measured identical to a

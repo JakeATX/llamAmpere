@@ -514,6 +514,27 @@ static void test_onegpu_eligibility() {
 #endif
         put("TSP35_OG_KEEP", nullptr);
     }
+    {   // probe sequence: pre -> table var (dropped) -> spec snapshot -> load sets/clears vars (kept) -> restore + delta
+        auto put = [](const char * k, const char * v) {
+#if defined(_WIN32)
+            _putenv_s(k, v ? v : "");
+#else
+            if (v) { setenv(k, v, 1); } else { unsetenv(k); }
+#endif
+        };
+        put("TSP35_OG_TABLE", nullptr); put("TSP35_OG_LOAD", nullptr); put("TSP35_OG_GONE", "g");
+        const auto pre = server_onegpu_env_snapshot();
+        put("TSP35_OG_TABLE", "4");
+        const auto spec = server_onegpu_env_snapshot();
+        put("TSP35_OG_LOAD", "1"); put("TSP35_OG_GONE", nullptr);
+        const auto probe = server_onegpu_env_snapshot();
+        server_onegpu_env_restore(pre);
+        server_onegpu_env_reapply_delta(spec, probe);
+        CHECK(getenv("TSP35_OG_TABLE") == nullptr);
+        CHECK(getenv("TSP35_OG_LOAD") && std::string(getenv("TSP35_OG_LOAD")) == "1");
+        CHECK(getenv("TSP35_OG_GONE") == nullptr);
+        put("TSP35_OG_LOAD", nullptr);
+    }
     {   // an explicit -md drafter keeps the old path
         common_params p; p.n_parallel = 1; p.speculative.draft.mparams.path = "draft.gguf";
         CHECK(!server_onegpu_params_ok(p));
