@@ -390,9 +390,9 @@ struct keep_warm_manager {
         }
     }
 
-    void start(int dev, double seconds) {
+    bool start(int dev, double seconds) {
         if (!(seconds > 0.0) || !std::isfinite(seconds)) {
-            return;
+            return false;
         }
 
         constexpr double MAX_SECONDS = 86400.0 * 365.0;
@@ -408,7 +408,7 @@ struct keep_warm_manager {
             std::lock_guard<std::mutex> lock(state_mu);
             if (active) {
                 deadline = new_deadline;
-                return;
+                return true;
             }
         }
 
@@ -418,7 +418,7 @@ struct keep_warm_manager {
         }
 
         if (!ensure_resources_locked(dev)) {
-            return;
+            return false;
         }
 
         *host_flag = 0;
@@ -440,7 +440,9 @@ struct keep_warm_manager {
             }
             stream_dirty = false;
             GGML_LOG_WARN("%s: failed to start keep-warm thread: %s\n", __func__, e.what());
+            return false;
         }
+        return true;
     }
 
     void stop() {
@@ -496,8 +498,8 @@ static keep_warm_manager & get_keep_warm_manager() {
 
 } // namespace
 
-void ggml_backend_cuda_keep_warm_start(int device, double seconds) {
-    get_keep_warm_manager().start(device, seconds);
+bool ggml_backend_cuda_keep_warm_start(int device, double seconds) {
+    return get_keep_warm_manager().start(device, seconds);
 }
 
 void ggml_backend_cuda_keep_warm_stop(void) {
@@ -514,9 +516,10 @@ void ggml_cuda_keep_warm_on_backend_free(int device) {
 
 #else // GGML_USE_HIP || GGML_USE_MUSA
 
-void ggml_backend_cuda_keep_warm_start(int device, double seconds) {
+bool ggml_backend_cuda_keep_warm_start(int device, double seconds) {
     GGML_UNUSED(device);
     GGML_UNUSED(seconds);
+    return false;
 }
 
 void ggml_backend_cuda_keep_warm_stop(void) {

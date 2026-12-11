@@ -3424,7 +3424,7 @@ private:
     std::vector<warm_parked_task> warm_parked; // warm tasks waiting for their turn, at most one per slot
 
     // --keep-warm N (opt-in, default 0 = off): keep GPU clocks boosted between requests via optional CUDA hooks
-    using keep_warm_start_fn = void (*)(int, double);
+    using keep_warm_start_fn = bool (*)(int, double);
     using keep_warm_stop_fn  = void (*)(void);
     keep_warm_start_fn keep_warm_start_proc = nullptr;
     keep_warm_stop_fn  keep_warm_stop_proc  = nullptr;
@@ -3447,6 +3447,12 @@ private:
             keep_warm_logged = true;
             // WARN, not INF: ggml/server INFO maps to trace in common/log.cpp
             SRV_WRN("[KEEPWARM] requested: %g s after each request\n", params_base.keep_warm_seconds);
+        }
+
+        if (replica_id >= 0) {
+            // one process-wide warm state: replicas would stop each other's warming
+            SRV_WRN("%s", "[KEEPWARM] not supported in multi-replica mode (one shared warm state); keep-warm disabled\n");
+            return;
         }
 
         ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA");
@@ -3508,12 +3514,12 @@ private:
 
     void keep_warm_start() {
         if (keep_warm_start_proc != nullptr && keep_warm_device >= 0 && params_base.keep_warm_seconds > 0.0) {
-            if (!keep_warm_engaged) {
+            const bool started = keep_warm_start_proc(keep_warm_device, params_base.keep_warm_seconds);
+            if (started && !keep_warm_engaged) {
                 keep_warm_engaged = true;
                 SRV_WRN("[KEEPWARM] ENGAGED: device %d warm for %g s after each request (stops on the next request)\n",
                         keep_warm_device, params_base.keep_warm_seconds);
             }
-            keep_warm_start_proc(keep_warm_device, params_base.keep_warm_seconds);
         }
     }
 
