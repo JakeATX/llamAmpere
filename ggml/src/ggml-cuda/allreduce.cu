@@ -1197,8 +1197,9 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
 
     if (p->use_q8) {
         const size_t eff_thresh = p->q8_threshold > 0 ? p->q8_threshold : p->copy_threshold;
-        GGML_LOG_WARN("%s: TSPLIT_WIRE_Q8=ON (GGML_CUDA_AR_Q8=1, %s=%zu B, 1.88x compressed Q8_0 SoA wire vs BF16; GGML_CUDA_AR_Q8=0 disables)\n",
-                      __func__, p->q8_threshold > 0 ? "input_threshold" : "wire_copy_threshold", eff_thresh);
+        GGML_LOG_WARN("%s: TSPLIT_WIRE_Q8=ON (GGML_CUDA_AR_Q8=1, %s=%zu B, 1.88x compressed Q8_0 SoA wire vs BF16; GGML_CUDA_AR_Q8=0 disables; rot32=%d via GGML_CUDA_AR_Q8_ROT)\n",
+                      __func__, p->q8_threshold > 0 ? "input_threshold" : "wire_copy_threshold", eff_thresh,
+                      ggml_cuda_ar_q8_rot_enabled() ? 1 : 0);
     }
 
     // Allocate compact 1.33x 3xBF16+16b-tag one-way push 3-slot rings when GGML_CUDA_AR_TAG3=1.

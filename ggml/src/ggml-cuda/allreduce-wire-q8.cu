@@ -6,6 +6,7 @@
 #include "convert.cuh"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 static constexpr int AR_Q8_THREADS = 256;
@@ -68,9 +69,47 @@ static __device__ __forceinline__ float ggml_cuda_ar_q8_fadd_rn(const float a, c
 #endif
 }
 
+// GGML_CUDA_AR_Q8_ROT=1 (default off): rotate every 32-element Q8 block before int8 + scale and rotate the summed block
+// back after. R = H * D / sqrt(32) (H = 32-point Walsh-Hadamard, D = fixed +-1 sign diagonal) is orthonormal and linear,
+// so sum(R x_i) = R sum(x_i): each card rotates only its own partial, both cards sum identical rotated blocks in the same
+// order and run the identical inverse D * H / sqrt(32), so the two results stay bit-identical. The rotation spreads a
+// block's outliers over all 32 lanes, which lowers the block scale and the int8 rounding error of the other elements.
+// Non-finite input: plain Q8 zeroes only a NaN element (an Inf zeroes its block via the scale); with the rotation a NaN or
+// Inf in a block spreads to all 32 rotated lanes, so the whole block is sent as zeros.
+static constexpr uint32_t AR_Q8_ROT_SIGNS = 0x6A09E667u; // bit l set -> lane l sign -1
+static constexpr float    AR_Q8_ROT_NORM  = 0.17677669529663687f; // 1 / sqrt(32)
+
+// Whole warp must call this (5 shuffle stages); lane l holds element l of the block.
+template <bool inverse>
+static __device__ __forceinline__ float ggml_cuda_ar_q8_rot32(float v, const int lane) {
+    const float sgn = ((AR_Q8_ROT_SIGNS >> lane) & 1u) ? -1.0f : 1.0f;
+    if constexpr (!inverse) {
+        v *= sgn;
+    }
+#pragma unroll
+    for (int mask = 1; mask < 32; mask <<= 1) {
+        const float other = __shfl_xor_sync(0xffffffffu, v, mask);
+        v = (lane & mask) ? (other - v) : (v + other);
+    }
+    v *= AR_Q8_ROT_NORM;
+    if constexpr (inverse) {
+        v *= sgn;
+    }
+    return v;
+}
+
+bool ggml_cuda_ar_q8_rot_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_AR_Q8_ROT");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 // Quantize one 32-element block deterministically into (half scale, int8 quant).
 // Every active warp lane runs uniformly; elements >= count contribute 0.0f.
-template <typename T_dst>
+// rot: quantize R x instead of x (the whole warp must be active).
+template <typename T_dst, bool rot = false>
 static __device__ __forceinline__ void ggml_cuda_ar_q8_quant_block(
         const T_dst * __restrict__ src,
         size_t                     qb,
@@ -79,7 +118,10 @@ static __device__ __forceinline__ void ggml_cuda_ar_q8_quant_block(
         half                     & d_out,
         int8_t                   & q_out) {
     const size_t idx = qb * GGML_CUDA_AR_Q8_BLOCK_SIZE + (size_t) lane;
-    const float  val = idx < count ? ggml_cuda_cast<float>(src[idx]) : 0.0f;
+    float        val = idx < count ? ggml_cuda_cast<float>(src[idx]) : 0.0f;
+    if constexpr (rot) {
+        val = ggml_cuda_ar_q8_rot32<false>(val, lane);
+    }
 
     float amax = fabsf(val);
     amax = warp_reduce_max<32>(amax);
@@ -98,7 +140,7 @@ static __device__ __forceinline__ void ggml_cuda_ar_q8_quant_block(
 }
 
 // One-stage chunked / P2P Q8_0 SoA AllReduce kernel.
-template <typename T_dst>
+template <typename T_dst, bool rot>
 static __global__ void __launch_bounds__(AR_Q8_THREADS) ggml_cuda_ar_q8_kernel(
         const T_dst    *              sendbuf,
         T_dst          *              recvbuf,
@@ -149,7 +191,7 @@ static __global__ void __launch_bounds__(AR_Q8_THREADS) ggml_cuda_ar_q8_kernel(
         if (qb < b1) {
             half   d_q = __float2half_rn(0.0f);
             int8_t q_i = 0;
-            ggml_cuda_ar_q8_quant_block(sendbuf, (size_t) qb, (size_t) count, lane, d_q, q_i);
+            ggml_cuda_ar_q8_quant_block<T_dst, rot>(sendbuf, (size_t) qb, (size_t) count, lane, d_q, q_i);
             s_qs[wid * 32 + lane] = q_i;
             if (lane == 0) {
                 s_d[wid] = d_q;
@@ -236,23 +278,27 @@ static __global__ void __launch_bounds__(AR_Q8_THREADS) ggml_cuda_ar_q8_kernel(
         half   my_d = __float2half_rn(0.0f);
         int8_t my_q = 0;
         if (qb < b1) {
-            ggml_cuda_ar_q8_quant_block(sendbuf, (size_t) qb, (size_t) count, lane, my_d, my_q);
+            ggml_cuda_ar_q8_quant_block<T_dst, rot>(sendbuf, (size_t) qb, (size_t) count, lane, my_d, my_q);
         }
         __syncthreads();
 
-        if (qb < b1) {
+        if (qb < b1) { // warp-uniform: the inverse rotation below needs all 32 lanes
             const size_t idx = (size_t) qb * 32 + (size_t) lane;
+            const float  a   = __half2float(my_d) * static_cast<float>(my_q);
+            const float  b   = __half2float(s_d[wid]) * static_cast<float>(s_qs[wid * 32 + lane]);
+            float        sum = ggml_cuda_ar_q8_fadd_rn(a, b);
+            if constexpr (rot) {
+                sum = ggml_cuda_ar_q8_rot32<true>(sum, lane);
+            }
             if (idx < (size_t) count) {
-                const float a   = __half2float(my_d) * static_cast<float>(my_q);
-                const float b   = __half2float(s_d[wid]) * static_cast<float>(s_qs[wid * 32 + lane]);
-                recvbuf[idx]    = ggml_cuda_cast<T_dst>(ggml_cuda_ar_q8_fadd_rn(a, b));
+                recvbuf[idx] = ggml_cuda_cast<T_dst>(sum);
             }
         }
         __syncthreads();
     }
 }
 
-template <typename T_dst>
+template <typename T_dst, bool rot>
 static __global__ void __launch_bounds__(AR_Q8_THREADS) ggml_cuda_ar_q8_quantize_kernel(
         const T_dst * __restrict__ src,
         uint8_t     * __restrict__ dst_soa,
@@ -271,7 +317,7 @@ static __global__ void __launch_bounds__(AR_Q8_THREADS) ggml_cuda_ar_q8_quantize
     for (size_t qb = gwid; qb < n_q8_blocks; qb += gwarps) {
         half   d_q = __float2half_rn(0.0f);
         int8_t q_i = 0;
-        ggml_cuda_ar_q8_quant_block(src, qb, ne, lane, d_q, q_i);
+        ggml_cuda_ar_q8_quant_block<T_dst, rot>(src, qb, ne, lane, d_q, q_i);
         s_qs[wid * 32 + lane] = q_i;
         __syncwarp();
         if (lane < 2) {
@@ -305,6 +351,33 @@ static __global__ void __launch_bounds__(AR_Q8_THREADS) ggml_cuda_ar_q8_add_kern
     }
 }
 
+// Rotated variant of the add kernel: one warp per Q8 block (the inverse rotation mixes the 32 lanes of a block).
+template <typename T_dst>
+static __global__ void __launch_bounds__(AR_Q8_THREADS) ggml_cuda_ar_q8_add_rot_kernel(
+        T_dst         * __restrict__ dst,
+        const uint8_t * __restrict__ my_soa,
+        const uint8_t * __restrict__ peer_soa,
+        size_t                       ne) {
+    const size_t   n_q8_blocks = ggml_cuda_ar_q8_num_blocks(ne);
+    const int8_t * my_qs       = reinterpret_cast<const int8_t *>(my_soa);
+    const half   * my_d        = reinterpret_cast<const half *>(my_qs + n_q8_blocks * GGML_CUDA_AR_Q8_BLOCK_SIZE);
+    const int8_t * pe_qs       = reinterpret_cast<const int8_t *>(peer_soa);
+    const half   * pe_d        = reinterpret_cast<const half *>(pe_qs + n_q8_blocks * GGML_CUDA_AR_Q8_BLOCK_SIZE);
+
+    const size_t gwid   = ((size_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const size_t gwarps = ((size_t) gridDim.x * blockDim.x) >> 5;
+    const int    lane   = threadIdx.x & 31;
+    for (size_t qb = gwid; qb < n_q8_blocks; qb += gwarps) {
+        const size_t i = qb * 32 + (size_t) lane; // qs holds n_q8_blocks * 32 entries (tail padded), so i is in bounds
+        const float  a = __half2float(my_d[qb]) * static_cast<float>(my_qs[i]);
+        const float  b = __half2float(pe_d[qb]) * static_cast<float>(pe_qs[i]);
+        const float  s = ggml_cuda_ar_q8_rot32<true>(ggml_cuda_ar_q8_fadd_rn(a, b), lane);
+        if (i < ne) {
+            dst[i] = ggml_cuda_cast<T_dst>(s);
+        }
+    }
+}
+
 void ggml_cuda_ar_q8_grid(
         size_t count,
         int  * n_blocks_out,
@@ -335,8 +408,9 @@ void ggml_cuda_ar_q8_launch(
     int block_threads = AR_Q8_THREADS;
     ggml_cuda_ar_q8_grid(static_cast<size_t>(count), &n_blocks, &block_threads);
 
-#define LAUNCH_AR_Q8(T_dst) \
-    ggml_cuda_ar_q8_kernel<T_dst><<<dim3(n_blocks), dim3(block_threads), 0, stream>>>( \
+    const bool rot = ggml_cuda_ar_q8_rot_enabled();
+#define LAUNCH_AR_Q8_R(T_dst, ROT) \
+    ggml_cuda_ar_q8_kernel<T_dst, ROT><<<dim3(n_blocks), dim3(block_threads), 0, stream>>>( \
         reinterpret_cast<const T_dst *>(sendbuf), \
         reinterpret_cast<T_dst *>(recvbuf), \
         reinterpret_cast<uint8_t *>(stage_out), \
@@ -348,6 +422,7 @@ void ggml_cuda_ar_q8_launch(
         arrival_in, \
         timeout_ns, \
         err_mine)
+#define LAUNCH_AR_Q8(T_dst) do { if (rot) { LAUNCH_AR_Q8_R(T_dst, true); } else { LAUNCH_AR_Q8_R(T_dst, false); } } while (0)
 
     switch (input_type) {
         case GGML_TYPE_F32:  LAUNCH_AR_Q8(float);       break;
@@ -357,6 +432,7 @@ void ggml_cuda_ar_q8_launch(
     }
 
 #undef LAUNCH_AR_Q8
+#undef LAUNCH_AR_Q8_R
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -371,11 +447,13 @@ void ggml_cuda_ar_q8_quantize_launch(
     int n_blocks = static_cast<int>((n_threads + AR_Q8_THREADS - 1) / AR_Q8_THREADS);
     n_blocks = std::max(1, std::min(n_blocks, 1024));
 
-#define LAUNCH_Q8_QUANT(T_dst) \
-    ggml_cuda_ar_q8_quantize_kernel<T_dst><<<n_blocks, AR_Q8_THREADS, 0, stream>>>( \
+    const bool rot = ggml_cuda_ar_q8_rot_enabled();
+#define LAUNCH_Q8_QUANT_R(T_dst, ROT) \
+    ggml_cuda_ar_q8_quantize_kernel<T_dst, ROT><<<n_blocks, AR_Q8_THREADS, 0, stream>>>( \
         reinterpret_cast<const T_dst *>(src), \
         reinterpret_cast<uint8_t *>(dst_soa), \
         ne)
+#define LAUNCH_Q8_QUANT(T_dst) do { if (rot) { LAUNCH_Q8_QUANT_R(T_dst, true); } else { LAUNCH_Q8_QUANT_R(T_dst, false); } } while (0)
 
     switch (input_type) {
         case GGML_TYPE_F32:  LAUNCH_Q8_QUANT(float);       break;
@@ -385,6 +463,7 @@ void ggml_cuda_ar_q8_quantize_launch(
     }
 
 #undef LAUNCH_Q8_QUANT
+#undef LAUNCH_Q8_QUANT_R
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -398,12 +477,18 @@ void ggml_cuda_ar_q8_add_launch(
     int n_blocks = static_cast<int>((ne + AR_Q8_THREADS - 1) / AR_Q8_THREADS);
     n_blocks = std::max(1, std::min(n_blocks, 1024));
 
-#define LAUNCH_Q8_ADD(T_dst) \
-    ggml_cuda_ar_q8_add_kernel<T_dst><<<n_blocks, AR_Q8_THREADS, 0, stream>>>( \
+    const bool rot = ggml_cuda_ar_q8_rot_enabled();
+    if (rot) { // one warp per Q8 block
+        const size_t n_q8_threads = ggml_cuda_ar_q8_num_blocks(ne) * 32;
+        n_blocks = static_cast<int>(std::max<size_t>(1, std::min<size_t>((n_q8_threads + AR_Q8_THREADS - 1) / AR_Q8_THREADS, 1024)));
+    }
+#define LAUNCH_Q8_ADD_R(KERNEL, T_dst) \
+    KERNEL<T_dst><<<n_blocks, AR_Q8_THREADS, 0, stream>>>( \
         reinterpret_cast<T_dst *>(dst), \
         reinterpret_cast<const uint8_t *>(my_soa), \
         reinterpret_cast<const uint8_t *>(peer_soa), \
         ne)
+#define LAUNCH_Q8_ADD(T_dst) do { if (rot) { LAUNCH_Q8_ADD_R(ggml_cuda_ar_q8_add_rot_kernel, T_dst); } else { LAUNCH_Q8_ADD_R(ggml_cuda_ar_q8_add_kernel, T_dst); } } while (0)
 
     switch (dst_type) {
         case GGML_TYPE_F32:  LAUNCH_Q8_ADD(float);       break;
@@ -413,11 +498,15 @@ void ggml_cuda_ar_q8_add_launch(
     }
 
 #undef LAUNCH_Q8_ADD
+#undef LAUNCH_Q8_ADD_R
     CUDA_CHECK(cudaGetLastError());
 }
 
 #else // defined(GGML_USE_MUSA)
 
+bool ggml_cuda_ar_q8_rot_enabled() {
+    return false;
+}
 void ggml_cuda_ar_q8_grid(size_t, int * n_blocks_out, int * block_threads_out) {
     *n_blocks_out      = 1;
     *block_threads_out = 256;

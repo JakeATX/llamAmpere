@@ -51,6 +51,10 @@ static inline size_t ggml_cuda_ar_q8_max_elems(size_t max_bytes) {
 }
 #endif
 
+// GGML_CUDA_AR_Q8_ROT=1 (default off, read once): every Q8 block is rotated by a fixed orthonormal 32-point
+// sign-flipped Walsh-Hadamard before int8 + scale and rotated back after the sum (all three launchers below).
+GGML_BACKEND_API bool ggml_cuda_ar_q8_rot_enabled();
+
 // Compute CTA and thread counts for a chunk of `count` elements.
 void ggml_cuda_ar_q8_grid(
     size_t count,
