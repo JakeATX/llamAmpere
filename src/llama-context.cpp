@@ -3730,6 +3730,12 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
     if (draft_vocab_tsplit_backend != nullptr) {
         ggml_backend_buffer_type_t hb = ggml_backend_buffer_get_type(head->buffer);
         ggml_backend_buffer_type_t tb = ggml_backend_get_default_buffer_type(draft_vocab_tsplit_backend);
+        // AI65NL / AI8H heads have no plain rows (16-row slabs): the shortlist head is decoded from the slabs into Q6_K
+        // rows (LLAMA_DRAFT_HEAD_Q4=1: Q4_0) with llama_draft_compact_build, the decoder of the one-card AI compact head
+        // (same rows fnv64 as one card for an AI65NL head); static map (no hot slots, LLAMA_DRAFT_HOT_AI is not read here).
+        const bool ai_head = head->type == GGML_TYPE_AI65NL || head->type == GGML_TYPE_AI8H;
+        const ggml_type ai_ct = llama_draft_head_q4_enabled() && llama_draft_head_q4_can_convert(GGML_TYPE_Q6_K, head->ne[0]) ?
+                GGML_TYPE_Q4_0 : GGML_TYPE_Q6_K;
         const char * why = nullptr;
         if (!ggml_backend_buft_is_meta(hb)) {
             why = "head is not on the tensor-split device";
@@ -3737,9 +3743,14 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
             why = "the map has as many rows as the head";
         } else if (!ggml_is_contiguous(head) || ggml_n_dims(head) != 2) {
             why = "head is not a contiguous matrix";
-        } else if (ggml_get_type_traits(head->type)->to_float == nullptr || ggml_exl3_bits(head->type) != 0 ||
+        } else if (head_model->no_alloc()) {
+            why = "the head is not allocated (fit pass)";
+        } else if (ai_head && (head->ne[1] % 16 != 0 || llama_ai_slab_nbytes(head->type, head->ne[0]) == 0 ||
+                !llama_draft_compact_type_ok(ai_ct, head->ne[0]))) {
+            why = "AI+ head is not whole 16-row slabs of a compact-head row length";
+        } else if (!ai_head && (ggml_get_type_traits(head->type)->to_float == nullptr || ggml_exl3_bits(head->type) != 0 ||
                 ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 || llama_draft_vocab_aif_head(head->type) ||
-                (head_model->arch == LLM_ARCH_QWEN4EXP && llama_is_ai_slab_type(head->type))) {
+                (head_model->arch == LLM_ARCH_QWEN4EXP && llama_is_ai_slab_type(head->type)))) {
             why = "head type has no plain rows (EXL3 / AI+ slabs)";
         } else if (head_model->hadamard_rotations.count(head) || head_model->hadamard_inverses.count(head)) {
             why = "the output head is Hadamard-rotated";
@@ -3752,8 +3763,13 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
             return;
         }
         // fork (Q4ARCH-G4): optionally quantize the tensor-split shortlist head to Q4_0
-        const bool      use_q4 = llama_draft_head_q4_enabled() && llama_draft_head_q4_can_convert(head->type, head->ne[0]);
-        const ggml_type ct     = use_q4 ? GGML_TYPE_Q4_0 : head->type;
+        const bool      use_q4 = !ai_head && llama_draft_head_q4_enabled() && llama_draft_head_q4_can_convert(head->type, head->ne[0]);
+        const ggml_type ct     = ai_head ? ai_ct : use_q4 ? GGML_TYPE_Q4_0 : head->type;
+        if (ai_head && n_hot > 0) {
+            LLAMA_LOG_WARN("%s: the %d adaptive hot slots are disabled with the %s compact draft head (static map)\n",
+                    __func__, n_hot, ggml_type_name(head->type));
+            n_hot = 0;
+        }
         ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
         draft_vocab.ctx.reset(ggml_init(ip));
         draft_vocab.ids = ggml_new_tensor_1d(draft_vocab.ctx.get(), GGML_TYPE_I32, n_sel);
@@ -3767,7 +3783,27 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         ggml_backend_buffer_set_usage(draft_vocab.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         ggml_backend_tensor_set(draft_vocab.ids, map.ids.data(), 0, (size_t) n_sel * sizeof(int32_t));
         const int64_t t0 = ggml_time_us();
-        if (use_q4) {
+        if (ai_head) {
+            // whole-head host copy (the Meta buffer reads an AXIS_1 head whole; rows come back in global slab order)
+            std::vector<uint8_t> head_bytes(ggml_nbytes(head));
+            ggml_backend_tensor_get(head, head_bytes.data(), 0, head_bytes.size());
+            llama_draft_compact_src src;
+            src.data = head_bytes.data();
+            src.type = head->type;
+            src.K    = head->ne[0];
+            src.N    = head->ne[1];
+            std::vector<uint8_t> rows(ggml_nbytes(draft_vocab.compact));
+            const int n_thr = std::max(1, (int) std::min<uint32_t>(cparams.n_threads_batch, 16));
+            if (!llama_draft_compact_build(src, map.ids.data(), n_sel, ct, rows.data(), n_thr)) {
+                throw std::runtime_error("draft vocabulary map: building the tensor-split AI+ shortlist head failed");
+            }
+            ggml_backend_tensor_set(draft_vocab.compact, rows.data(), 0, rows.size());
+            llama_fnv1a64 rh;
+            rh.add(rows.data(), rows.size());
+            // same hash as the one-card "compact draft head ... rows fnv64" line for the same file, map and row type
+            LLAMA_LOG_WARN("%s: [TSPLITVOCAB] %s shortlist head rows fnv64 %016llx\n", __func__, ggml_type_name(ct),
+                    (unsigned long long) rh.h);
+        } else if (use_q4) {
             const int n_thr = std::max(1, (int) std::min<uint32_t>(cparams.n_threads_batch, 16));
             llama_draft_compact_upload_converted(head, draft_vocab.compact, map.ids.data(), n_sel, n_thr);
             llama_draft_head_q4_log(head->type, ct, ggml_row_size(head->type, head->ne[0]) * (size_t) n_sel,
@@ -3783,7 +3819,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
             ggml_backend_tensor_set(draft_vocab.compact, rows.data(), 0, rows.size());
         }
         draft_vocab.compact_src = head;
-        draft_vocab.compact_raw = true;
+        draft_vocab.compact_raw = !ai_head; // decoded AI+ rows: no row copies to follow the hot tail
         draft_vocab.host  = std::move(map.ids);
         draft_vocab.n_hot = n_hot;
         if (n_hot > 0) {
@@ -3794,7 +3830,8 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                 "%s %.1f MiB + map %.1f KiB (%s %s, %.2f s)\n", __func__, ggml_backend_buft_name(tb),
                 (long long) n_sel, (long long) n_vocab, source.c_str(), n_hot, ggml_type_name(ct),
                 ggml_nbytes(draft_vocab.compact) / 1024.0 / 1024.0, (double) n_sel * sizeof(int32_t) / 1024.0,
-                use_q4 ? "quantized from" : "row copies of", ggml_get_name(head), (ggml_time_us() - t0) / 1e6);
+                ai_head ? "decoded from" : use_q4 ? "quantized from" : "row copies of", ggml_get_name(head),
+                (ggml_time_us() - t0) / 1e6);
         return;
     }
 
