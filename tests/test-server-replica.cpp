@@ -416,6 +416,131 @@ static void test_tsplit_auto1_env() {
     auto1_setenv(nullptr);
 }
 
+// TSP35 ONEGPU: only 1-slot qwen4exp MoE files with nothing pinned move to one GPU
+static void test_onegpu_eligibility() {
+    common_params base;
+    base.n_parallel = 1;
+    CHECK(server_onegpu_params_ok(base));
+    { common_params p = base; p.n_parallel = 2;                CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.split_mode_explicit = true;    CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.tensor_split[1] = 1.0f;        CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.main_gpu = 1;                  CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.no_kv_offload = true;          CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.n_gpu_layers = 0;              CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.n_cpu_moe_set = true;          CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.devices = { nullptr };         CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED; CHECK(server_onegpu_params_ok(p)); }
+    { common_params p = base; p.mmproj.path = "x.gguf";        CHECK(server_onegpu_params_ok(p)); }
+    { common_params p = base; p.n_cpu_moe_auto = true;         CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.mmproj_device = (ggml_backend_dev_t) &p; CHECK(!server_onegpu_params_ok(p)); } // -mmdev (any non-null)
+    { common_params p = base; p.speculative.draft.devices = { nullptr }; CHECK(!server_onegpu_params_ok(p)); } // -devd
+    { common_params p = base; p.speculative.draft.n_gpu_layers = 10;      CHECK(!server_onegpu_params_ok(p)); } // -ngld
+    {   // -ot: any tensor buffer override pins placement
+        static ggml_backend_buffer_type_t dummy = nullptr;
+        common_params p = base;
+        p.tensor_buft_overrides.push_back({ "exps", dummy });
+        p.tensor_buft_overrides.push_back({ nullptr, nullptr });
+        CHECK(!server_onegpu_params_ok(p));
+    }
+    CHECK( server_onegpu_ngl_ok(-1, 40));
+    CHECK( server_onegpu_ngl_ok(-2, 40));
+    CHECK( server_onegpu_ngl_ok(99, 40));
+    CHECK( server_onegpu_ngl_ok(41, 40));
+    CHECK(!server_onegpu_ngl_ok(40, 40));   // block count only: output layer stays off the GPU
+    CHECK(!server_onegpu_ngl_ok(20, 40));   // partial offload
+    CHECK(!server_onegpu_ngl_ok(99, 0));    // unknown block count: only auto passes
+    CHECK( server_onegpu_ngl_ok(-1, 0));
+    std::string arch;
+    const std::string moe4    = write_meta_gguf("og-moe4",    "qwen4exp", 256, false);
+    const std::string q4dense = write_meta_gguf("og-q4dense", "qwen4exp",  -1, false);
+    const std::string q4zero  = write_meta_gguf("og-q4zero",  "qwen4exp",   0, false);
+    const std::string moe35   = write_meta_gguf("og-moe35",   "qwen35",     8, false);
+    CHECK( server_onegpu_moe_model_ok(moe4,    arch) && arch == "qwen4exp");
+    CHECK(!server_onegpu_moe_model_ok(q4dense, arch));
+    CHECK(!server_onegpu_moe_model_ok(q4zero,  arch));
+    CHECK(!server_onegpu_moe_model_ok(moe35,   arch));
+    CHECK(!server_onegpu_moe_model_ok((std::filesystem::temp_directory_path() / "test-onegpu-missing.gguf").string(), arch));
+    {   // INT32 expert_count and the block count used to tell a partial -ngl N from all layers
+        const std::string path = (std::filesystem::temp_directory_path() / "test-onegpu-i32.gguf").string();
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "qwen4exp");
+        gguf_set_val_i32(g, "qwen4exp.expert_count", 256);
+        gguf_set_val_u32(g, "qwen4exp.block_count", 40);
+        CHECK(gguf_write_to_file(g, path.c_str(), /*only_meta =*/ true));
+        gguf_free(g);
+        uint32_t n_layer = 0;
+        CHECK(server_onegpu_moe_model_ok(path, arch, &n_layer) && n_layer == 40);
+        std::filesystem::remove(path);
+    }
+    for (const auto & f : { moe4, q4dense, q4zero, moe35 }) {
+        std::filesystem::remove(f);
+    }
+    auto og_setenv = [](const char * v) {
+#ifdef _WIN32
+        _putenv_s("LLAMA_ONEGPU_AUTO", v ? v : "");
+#else
+        if (v) { setenv("LLAMA_ONEGPU_AUTO", v, 1); } else { unsetenv("LLAMA_ONEGPU_AUTO"); }
+#endif
+    };
+    og_setenv(nullptr); CHECK( server_onegpu_auto_env_enabled());
+    og_setenv("1");     CHECK( server_onegpu_auto_env_enabled());
+    for (const char * off : { "0", "off", "OFF", "false", "No" }) {
+        og_setenv(off); CHECK(!server_onegpu_auto_env_enabled());
+    }
+    og_setenv(nullptr);
+    {   // env snapshot/restore: a variable the probe added is removed, a changed one comes back (empty value kept on POSIX)
+        auto put = [](const char * k, const char * v) {
+#ifdef _WIN32
+            _putenv_s(k, v ? v : "");
+#else
+            if (v) { setenv(k, v, 1); } else { unsetenv(k); }
+#endif
+        };
+        put("TSP35_OG_KEEP", "a"); put("TSP35_OG_NEW", nullptr);
+#ifndef _WIN32
+        put("TSP35_OG_EMPTY", "");
+#endif
+        const auto snap = server_onegpu_env_snapshot();
+        put("TSP35_OG_KEEP", "b"); put("TSP35_OG_NEW", "x");
+#ifndef _WIN32
+        put("TSP35_OG_EMPTY", "y");
+#endif
+        server_onegpu_env_restore(snap);
+        CHECK(getenv("TSP35_OG_KEEP") && std::string(getenv("TSP35_OG_KEEP")) == "a");
+        CHECK(getenv("TSP35_OG_NEW") == nullptr);
+#ifndef _WIN32
+        CHECK(getenv("TSP35_OG_EMPTY") && std::string(getenv("TSP35_OG_EMPTY")).empty());
+        put("TSP35_OG_EMPTY", nullptr);
+#endif
+        put("TSP35_OG_KEEP", nullptr);
+    }
+    {   // probe sequence: pre -> table var (dropped) -> spec snapshot -> load sets/clears vars (kept) -> restore + delta
+        auto put = [](const char * k, const char * v) {
+#if defined(_WIN32)
+            _putenv_s(k, v ? v : "");
+#else
+            if (v) { setenv(k, v, 1); } else { unsetenv(k); }
+#endif
+        };
+        put("TSP35_OG_TABLE", nullptr); put("TSP35_OG_LOAD", nullptr); put("TSP35_OG_GONE", "g");
+        const auto pre = server_onegpu_env_snapshot();
+        put("TSP35_OG_TABLE", "4");
+        const auto spec = server_onegpu_env_snapshot();
+        put("TSP35_OG_LOAD", "1"); put("TSP35_OG_GONE", nullptr);
+        const auto probe = server_onegpu_env_snapshot();
+        server_onegpu_env_restore(pre);
+        server_onegpu_env_reapply_delta(spec, probe);
+        CHECK(getenv("TSP35_OG_TABLE") == nullptr);
+        CHECK(getenv("TSP35_OG_LOAD") && std::string(getenv("TSP35_OG_LOAD")) == "1");
+        CHECK(getenv("TSP35_OG_GONE") == nullptr);
+        put("TSP35_OG_LOAD", nullptr);
+    }
+    {   // an explicit -md drafter keeps the old path
+        common_params p; p.n_parallel = 1; p.speculative.draft.mparams.path = "draft.gguf";
+        CHECK(!server_onegpu_params_ok(p));
+    }
+}
+
 int main() {
     test_cold_spread_with_shared_prompt();
     test_multi_turn_prefix_affinity();
@@ -427,6 +552,7 @@ int main() {
     test_plan_flags();
     test_tsplit_auto1_eligibility();
     test_tsplit_auto1_env();
+    test_onegpu_eligibility();
 
     std::printf("test-server-replica: ALL TESTS PASSED\n");
     return 0;

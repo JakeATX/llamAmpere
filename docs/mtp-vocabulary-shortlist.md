@@ -48,6 +48,12 @@ are on unless set to `0` (kill switches; either one at `0` makes the draft score
 reads the logits on the same card. Plain row types only (no EXL3 / AI+ heads, no Hadamard-rotated or scaled head); the
 in-graph MTP chain keeps the full head. Look for the `[TSPLITVOCAB]` lines in the log (WARN level).
 
+One-card drafter under tensor split (`LLAMA_TSPLIT_D1C_VOCAB=1`, opt-in): when the MTP drafter runs on one card
+(`GGML_TS_DRAFT_ONE_CARD`, e.g. the in-model Qwen4 MoE drafter), it has a plain single-device head copy, so it builds
+the shortlist exactly as on one card (AI+ heads included) instead of taking the tensor-split path above, which needs the
+sampler card and otherwise falls back to the full head. The map adds ~72 MiB on the draft card that `--fit` does not
+count. `LLAMA_TSPLIT_DRAFT_VOCAB=0` also reaches the one-card path for such a drafter.
+
 ## Adaptive tail (`--spec-draft-vocab-hot`)
 
 `--spec-draft-vocab-hot N` (env `LLAMA_ARG_SPEC_DRAFT_VOCAB_HOT`, default 0) declares that the **last N

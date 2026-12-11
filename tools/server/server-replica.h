@@ -1,5 +1,7 @@
 #pragma once
 
+#include <map>
+
 #include "server-context.h"
 
 #include <atomic>
@@ -22,6 +24,15 @@ bool server_tsplit_auto1_env_enabled(); // default ON; LLAMA_TSPLIT_AUTO1=0/off/
 bool server_tsplit_auto1_params_ok(const common_params & p);
 bool server_tsplit_auto1_gpus_matched(const std::vector<server_tsplit_auto1_gpu> & gpus);
 bool server_tsplit_auto1_model_ok(const std::string & path, std::string & arch_out, bool * looped_out = nullptr); // looped_out: set when the file is a looped-core file running > 1 pass (checked before the width rule); dense, arch qwen35/qwen4exp with -sm tensor support, embedding_length >= 5120, not Hadamard-folded, not a looped-core file running > 1 pass
+// TSP35 ONEGPU (LLAMA_ONEGPU_AUTO, default ON): 1-slot qwen4exp MoE file that fits one GPU runs on one GPU, not the layer split
+bool server_onegpu_auto_env_enabled();
+bool server_onegpu_ngl_ok(int32_t n_gpu_layers, uint32_t n_layer); // all layers on GPU: ngl < 0 or > block count
+std::map<std::string, std::string> server_onegpu_env_snapshot();                 // whole-process environment
+void server_onegpu_env_restore(const std::map<std::string, std::string> & before); // back to a snapshot exactly
+void server_onegpu_env_reapply_delta(const std::map<std::string, std::string> & from,
+                                     const std::map<std::string, std::string> & to); // what changed from -> to, onto now
+bool server_onegpu_params_ok(const common_params & p);
+bool server_onegpu_moe_model_ok(const std::string & path, std::string & arch_out, uint32_t * n_layer_out = nullptr); // qwen4exp with expert_count > 0; n_layer_out = block_count
 
 struct server_replica_plan {
     bool ok          = true;

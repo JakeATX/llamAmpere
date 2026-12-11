@@ -780,6 +780,32 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         }
     }
 
+    // [TSP35-POOL8] one-slot Qwen4 MoE (qwen4exp) -sm tensor: the 2-GPU AllReduce uses the 8-slot event-wait pool
+    // (GGML_CUDA_TS_AR_POOL=8) instead of the 2-slot ring, whose host cudaEventSynchronize on every wrap kept the host from
+    // queueing more than ~2 subgraphs ahead (PROF35: 140 host event syncs per round on 35B-A3B at 1 user, 100K). Same
+    // kernels, sums and bytes. Not for 27B (qwen35): one copy-heavy screen seed read -2.5% with it. Set here (n_seq_max
+    // known, before this context creates its backends and the AllReduce pipeline reads it); a value the user set is never
+    // replaced (=0 restores the 2-slot ring). The variable is process-wide: a later context outside this scope warns.
+    {
+        static std::atomic<bool> pool8_set_by_llama{false};
+        const bool in_scope = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.arch == LLM_ARCH_QWEN4EXP && cparams.n_seq_max == 1;
+        if (in_scope && getenv("GGML_CUDA_TS_AR_POOL") == nullptr) {
+#ifdef _WIN32
+            _putenv_s("GGML_CUDA_TS_AR_POOL", "8");
+#else
+            setenv("GGML_CUDA_TS_AR_POOL", "8", 0);
+#endif
+            pool8_set_by_llama = true;
+        }
+        if (in_scope && pool8_set_by_llama) {
+            LLAMA_LOG_INFO("%s: [TSP35-POOL8] AllReduce 8-slot event-wait pool default on (1 slot, qwen4exp, -sm tensor; GGML_CUDA_TS_AR_POOL=0 disables)\n", __func__);
+        } else if (!in_scope && pool8_set_by_llama && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+            LLAMA_LOG_WARN("%s: [TSP35-POOL8] AllReduce 8-slot pool stays on for this context (%u slots, arch %s): an earlier one-slot "
+                           "qwen4exp context in this process turned it on (process-wide); set GGML_CUDA_TS_AR_POOL=0 to keep it off\n",
+                           __func__, cparams.n_seq_max, llm_arch_name(model.arch));
+        }
+    }
+
     // On -sm tensor, a single-slot Qwen 3.5 dense context fuses each 2-GPU reduce with the residual add and the next
     // RMSNorm by default (GGML_CUDA_AR_FUSE_NORM: fused BF16 AllReduce + Add + RMSNorm, same BF16 wire and rms_norm order
     // as the unfused graph, bit-identical output). Single slot only: 1 slot is the measured win (+1.7 to +2.0%); a 4-slot
@@ -1305,8 +1331,20 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             path = nullptr;
         }
         if (path != nullptr && path[0] != '\0') {
+            // [TSP35-D1CV] an MTP drafter that runs on one card (GGML_TS_DRAFT_ONE_CARD, e.g. in-model qwen4exp MTP) has a plain
+            // single-device head copy: it builds its shortlist through init_draft_vocab below, exactly as on one card. The
+            // tensor-split shortlist branch needs the meta sampler card, which a one-card drafter never gets, so it only ever
+            // fell through to scoring the full head (PROF35: 248K-row head 0.85 ms/round on CUDA1 vs 0.18 ms shortlist on
+            // 1 card). Opt-in until its gate passes: LLAMA_TSPLIT_D1C_VOCAB=1. Draft-only: the target graph is unchanged, but a
+            // different draft changes verify widths, and on batch-width-sensitive models (Qwen4-35B-A3B) temp-0 replies can
+            // then differ by rounding (DV35: both seeds differed; controls in the gate). Not counted by --fit (+72 MiB on the
+            // draft card for the 65,536-row map on 35B-A3B).
+            static const bool d1c_vocab = [] {
+                const char * e = getenv("LLAMA_TSPLIT_D1C_VOCAB");
+                return e != nullptr && atoi(e) != 0;
+            }();
             if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                    llama_tsplit_draft_vocab_wanted()) {
+                    llama_tsplit_draft_vocab_wanted() && !(d1c_vocab && draft_one_card_dev != nullptr)) {
                 // [TSPLITVOCAB] LLAMA_TSPLIT_DRAFT_VOCAB=1: built after the backends exist, on the sampler card
                 draft_vocab_tsplit_path = path;
                 draft_vocab_tsplit_hot  = params.draft_vocab_hot;
