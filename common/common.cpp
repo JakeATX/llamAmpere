@@ -1808,6 +1808,9 @@ static const common_fit_extra_model * common_fit_build_draft_extra(
             common_arch_of_model(s.params_dft.model.path) == "gemma4-assistant") {
         s.mparams_dft.sj_kvarn        = true;
         s.mparams_dft.sjkv_heads_veto = !common_sjkv_heads_veto(params).empty();
+    } else if (has_draft) {
+        // Match common_speculative_init: external -md drafters (non-Gemma4-assistant) keep attention replicated.
+        s.mparams_dft.sjkv_heads_veto = true;
     }
     common_speculative_mtp_pin_fit(s.params_dft, s.mparams_dft, s.pin_devs_dft, s.pin_split_dft);
     s.cparams_dft = common_context_params_to_llama(s.params_dft);

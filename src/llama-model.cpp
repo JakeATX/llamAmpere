@@ -523,6 +523,36 @@ bool llama_tsplit_sjkv_heads_explicit() {
     return llama_tsplit_sjkv_heads_env() == 1;
 }
 
+int llama_tsplit_mtp_sjkv_heads_env() {
+    return llama_parse_bool_env(getenv("LLAMA_TSPLIT_MTP_SJKV_HEADS"));
+}
+
+bool llama_tsplit_mtp_sjkv_heads_enabled(const llama_model & model) {
+    const int v = llama_tsplit_mtp_sjkv_heads_env();
+    if (v == 0) {
+        return false;
+    }
+    if (model.get_split_state_ud.mtp_sjkv_heads_veto) {
+        return false;
+    }
+    if (!llama_tsplit_sjkv_heads_enabled(model)) {
+        return false;
+    }
+    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT || model.hparams.n_layer() == 0 || model.hparams.n_layer_nextn == 0) {
+        return false;
+    }
+    if (v == 1) {
+        return llama_tsplit_sjkv_heads_arch_supported(model.arch);
+    }
+    // default ON for Qwen 3.5 built-in MTP when trunk SJ-KVaRN head-split is active;
+    // LLAMA_TSPLIT_MTP_SJKV_HEADS=0 keeps MTP attention replicated while trunk stays split.
+    return model.arch == LLM_ARCH_QWEN35;
+}
+
+bool llama_tsplit_mtp_sjkv_heads_explicit() {
+    return llama_tsplit_mtp_sjkv_heads_env() == 1;
+}
+
 const char * llama_tsplit_half_sync_check(
         llm_arch arch,
         size_t   n_devices,
@@ -656,7 +686,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_qkv_bias        ("blk\\.\\d*\\.attn_qkv.bias");
     static const std::regex pattern_qk_norm         ("blk\\.\\d*\\.attn_(q|k)_norm\\.weight");
     static const std::regex pattern_kv_cache        ("cache_(k|v)_l\\d*");
-    static const std::regex pattern_sj_body         ("cache_sj_kvarn_l\\d+"); // SJ-KVaRN sealed record pool of a trunk layer
+    static const std::regex pattern_sj_body         ("cache_sj_kvarn_l\\d+"); // SJ-KVaRN sealed record pool of a trunk or built-in MTP layer
     static const std::regex pattern_idx_cache       ("cache_idx_(k|v)_l\\d*");
     static const std::regex pattern_dsv4_state      ("dsv4_(csa|hca|lid)_state_(kv|score)_l\\d*");
     static const std::regex pattern_attn_sinks      ("blk\\.\\d*\\.attn_sinks.weight");
@@ -1321,20 +1351,32 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
         return h;
     };
-    // LLAMA_TSPLIT_SJKV_HEADS: a trunk full-attention layer of an SJ-KVaRN model keeps its attention split by KV heads
-    // when every device gets the same whole number of AI+ head units (the descriptor carries one per-device head count)
-    const bool sjkv_enabled = llama_tsplit_sjkv_heads_enabled(*ud->model);
+    // LLAMA_TSPLIT_SJKV_HEADS / LLAMA_TSPLIT_MTP_SJKV_HEADS: a trunk or built-in MTP full-attention layer of an
+    // SJ-KVaRN model keeps its attention split by KV heads when every device gets the same whole number of AI+ head
+    // units (the descriptor carries one per-device head count)
+    const bool sjkv_enabled     = llama_tsplit_sjkv_heads_enabled(*ud->model);
+    const bool sjkv_mtp_enabled = llama_tsplit_mtp_sjkv_heads_enabled(*ud->model);
     auto sjkv_heads = [&](uint32_t il) -> bool {
         // the Gemma 4 assistant is all nextn layers (n_layer() == 0): its attention layers count up to n_layer_all
         const uint32_t n_layer_sjkv = ud->model->arch == LLM_ARCH_GEMMA4_ASSISTANT ? hparams.n_layer_all : hparams.n_layer();
-        if (!sjkv_enabled || !ud->sj_kvarn || ud->n_devices < 2 ||
-                il >= n_layer_sjkv || hparams.is_recr(il) || hparams.n_head_kv(il) == 0) {
+        const bool is_mtp_nextn = ud->model->arch != LLM_ARCH_GEMMA4_ASSISTANT &&
+                il >= hparams.n_layer() && il < hparams.n_layer_all;
+        if (!ud->sj_kvarn || ud->n_devices < 2 || hparams.is_recr(il) || hparams.n_head_kv(il) == 0) {
             return false;
         }
-        // Every trunk full-attention layer must sit on the -sm tensor Meta device (keeps partial -ngl on the
-        // replicated path and prevents reused-KV source/consumer split mismatches), and every trunk layer in
-        // the same KV cache class (SWA vs global) must share one KV head count.
-        for (uint32_t jl = 0; jl < n_layer_sjkv; ++jl) {
+        if (is_mtp_nextn) {
+            if (!sjkv_mtp_enabled) {
+                return false;
+            }
+        } else if (!sjkv_enabled || il >= n_layer_sjkv) {
+            return false;
+        }
+        // Every full-attention layer in this group (trunk or built-in MTP nextn) must sit on the -sm tensor Meta
+        // device (keeps partial -ngl on the replicated path and prevents reused-KV source/consumer split mismatches),
+        // and every layer in the same KV cache class (SWA vs global) must share one KV head count.
+        const uint32_t jl_lo = is_mtp_nextn ? hparams.n_layer() : 0;
+        const uint32_t jl_hi = is_mtp_nextn ? hparams.n_layer_all : n_layer_sjkv;
+        for (uint32_t jl = jl_lo; jl < jl_hi; ++jl) {
             if (!hparams.is_recr(jl) && hparams.n_head_kv(jl) > 0) {
                 ggml_backend_dev_t dev_jl = ud->model->dev_layer(jl);
                 if (!dev_jl || ggml_backend_dev_type(dev_jl) != GGML_BACKEND_DEVICE_TYPE_META) {
@@ -2963,6 +3005,85 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             get_split_state_ud.sjkv_heads_veto = true;
             LLAMA_LOG_INFO("%s: SJ-KVaRN attention runs replicated on every device (the default head split is off: %s; "
                     "LLAMA_TSPLIT_SJKV_HEADS=1 forces it)\n", __func__, why.c_str());
+        }
+    }
+
+    // fork (MTP-SJKV-HEADS): built-in MTP nextn layers stay independently vetted so partial -ngl or -ot on nextn
+    // layers falls back to replicated MTP without vetoing the trunk head split.
+    if (ml.load_mtp && get_split_state_ud.sj_kvarn && !get_split_state_ud.mtp_sjkv_heads_veto &&
+            split_mode == LLAMA_SPLIT_MODE_TENSOR && get_split_state_ud.n_devices > 1 &&
+            arch != LLM_ARCH_GEMMA4_ASSISTANT && hparams.n_layer_nextn > 0 &&
+            llama_tsplit_mtp_sjkv_heads_enabled(*this)) {
+        const bool mtp_explicit = llama_tsplit_mtp_sjkv_heads_explicit();
+        std::string ot_why;
+        if (params.tensor_buft_overrides) {
+            static const char * names[] = { "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_qkv.weight",
+                                            "attn_output.weight", "attn_q_norm.weight", "attn_k_norm.weight", "rope_freqs.weight" };
+            for (const auto * o = params.tensor_buft_overrides; o->pattern != nullptr && ot_why.empty(); ++o) {
+                const std::regex re(o->pattern);
+                for (int il = (int) hparams.n_layer(); il < n_layer_all && ot_why.empty(); ++il) {
+                    if (hparams.is_recr(il) || hparams.n_head_kv(il) == 0) {
+                        continue;
+                    }
+                    for (const char * n : names) {
+                        if (std::regex_search("blk." + std::to_string(il) + "." + n, re)) {
+                            ot_why = format("-ot '%s' moves MTP attention weights", o->pattern);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!ot_why.empty()) {
+            if (mtp_explicit) {
+                throw std::runtime_error(format("LLAMA_TSPLIT_MTP_SJKV_HEADS=1 cannot split MTP attention when %s; "
+                        "set LLAMA_TSPLIT_MTP_SJKV_HEADS=0 to run MTP attention replicated", ot_why.c_str()));
+            }
+            get_split_state_ud.mtp_sjkv_heads_veto = true;
+            if (!no_alloc()) {
+                LLAMA_LOG_INFO("%s: MTP SJ-KVaRN attention runs replicated on every device (default MTP head split is off: %s; "
+                        "LLAMA_TSPLIT_MTP_SJKV_HEADS=0 disables explicitly)\n", __func__, ot_why.c_str());
+            }
+        } else if (!mtp_explicit) {
+            std::string why;
+            for (int il = (int) hparams.n_layer(); il < n_layer_all && why.empty(); ++il) {
+                if (hparams.is_recr(il) || hparams.n_head_kv(il) == 0) {
+                    continue;
+                }
+                const ggml_backend_dev_t d = pimpl->dev_layer[il].dev;
+                if (d == nullptr || ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_META) {
+                    why = format("MTP layer %d is not on the -sm tensor device (-ngl below all layers)", il);
+                }
+            }
+            if (why.empty() && llama_lsa_cfg().mode != llama_lsa_config::OFF) {
+                why = "LSA (LLAMA_LSA_MODE) is on";
+            }
+            if (why.empty()) {
+                if (const char * ee = getenv("LLAMA_ELASTIC_KV"); ee && atoi(ee) != 0) {
+                    why = "LLAMA_ELASTIC_KV is on";
+                }
+            }
+            const size_t n_dev_ss = get_split_state_ud.n_devices;
+            if (why.empty() && params.tensor_split != nullptr) {
+                for (size_t j = 1; j < n_dev_ss; ++j) {
+                    if (params.tensor_split[j] != params.tensor_split[0]) {
+                        why = "uneven -ts";
+                        break;
+                    }
+                }
+            }
+            for (int il = (int) hparams.n_layer(); il < n_layer_all && why.empty(); ++il) {
+                if (!hparams.is_recr(il) && hparams.n_head_kv(il) > 0 && n_dev_ss > 0 && hparams.n_head_kv(il) % n_dev_ss != 0) {
+                    why = format("MTP layer %d has %u KV heads, not a multiple of %zu devices", il, hparams.n_head_kv(il), n_dev_ss);
+                }
+            }
+            if (!why.empty()) {
+                get_split_state_ud.mtp_sjkv_heads_veto = true;
+                if (!no_alloc()) {
+                    LLAMA_LOG_INFO("%s: MTP SJ-KVaRN attention runs replicated on every device (default MTP head split is off: %s; "
+                            "LLAMA_TSPLIT_MTP_SJKV_HEADS=1 forces it)\n", __func__, why.c_str());
+                }
+            }
         }
     }
 
