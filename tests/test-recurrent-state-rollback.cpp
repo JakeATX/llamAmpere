@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <limits>
 #include <set>
@@ -1698,16 +1699,21 @@ static bool test_single_seq_reserve(const common_params & params, llama_model * 
     return true;
 }
 
-static bool test_live_kv_fork(llama_context * ctx, const llama_model * model) {
-    if (!llama_kv_cow_enabled(ctx)) {
-        fprintf(stderr, "live KV fork: requires the CUDA Qwen4 CoW configuration\n");
+static bool test_live_kv_fork(llama_context * ctx, const llama_model * model, bool expect_cow) {
+    if (llama_kv_cow_enabled(ctx) != expect_cow) {
+        fprintf(stderr, "live KV fork: expected CUDA CoW to be %s\n", expect_cow ? "enabled" : "disabled");
         return false;
     }
     const auto * vocab = llama_model_get_vocab(model);
     const int n_vocab = llama_vocab_n_tokens(vocab);
     const auto prompt = common_tokenize(vocab, "The following is a list of words: apple", true, false);
     auto * memory = llama_get_memory(ctx);
-    const llama_pos prefix_size = std::max<llama_pos>(12007, 2*llama_n_batch(ctx) + 7);
+    const auto * hybrid = dynamic_cast<const llama_memory_hybrid_idx *>(memory);
+    if (!hybrid || !hybrid->has_idx_ring() || llama_n_seq_max(ctx) < 2) {
+        fprintf(stderr, "live KV fork: requires two sequences and a wrapped raw index ring\n");
+        return false;
+    }
+    const llama_pos prefix_size = std::max({12007u, 2*llama_n_batch(ctx) + 7, hybrid->get_idx_ring_rows() + 7});
     const auto prefill = [&](llama_seq_id seq) {
         for (llama_pos pos = 0; pos < prefix_size;) {
             const int count = std::min<llama_pos>(llama_n_batch(ctx), prefix_size - pos);
@@ -1731,6 +1737,14 @@ static bool test_live_kv_fork(llama_context * ctx, const llama_model * model) {
         return false;
     }
 
+    const auto trace_path = common_get_env("LLAMA_TEST_LIVE_KV_FORK_TRACE");
+    // Copy mode records the same mixed batch that CoW mode must reproduce.
+    std::unique_ptr<FILE, decltype(&fclose)> trace(
+            trace_path.empty() ? nullptr : fopen(trace_path.c_str(), expect_cow ? "rb" : "wb"), fclose);
+    if (!trace_path.empty() && !trace) {
+        return false;
+    }
+    bool parity = true;
     for (llama_seq_id released : {0, 1}) {
         llama_memory_clear(memory, true);
         if (!prefill(0)) {
@@ -1739,6 +1753,27 @@ static bool test_live_kv_fork(llama_context * ctx, const llama_model * model) {
         llama_memory_seq_cp(memory, 0, 1, -1, -1);
         if (!llama_memory_update(ctx)) {
             return false;
+        }
+        if (expect_cow) {
+            const auto * attn = hybrid->get_mem_attn();
+            auto * key = attn->get_k_storage(attn->get_layer_ids().front());
+            auto * cuda = ggml_backend_reg_by_name("CUDA");
+            using fail_fn = void (*)(ggml_backend_buffer_t, int, bool);
+            auto * fail = reinterpret_cast<fail_fn>(ggml_backend_reg_get_proc_address(cuda, "ggml_backend_cuda_elastic_fail_next"));
+            if (!key || !fail) {
+                return false;
+            }
+            fail(key->buffer, -1, true);
+            llama_batch rejected = llama_batch_init(1, 0, 1);
+            common_batch_add(rejected, suffix[1], prefix_size, {1}, true);
+            const int rc = llama_decode(ctx, rejected);
+            llama_batch_free(rejected);
+            if (rc != 1 || llama_kv_cow_write_failure(ctx) != 1 ||
+                    llama_memory_seq_pos_max(memory, 0) != prefix_size - 1 ||
+                    llama_memory_seq_pos_max(memory, 1) != prefix_size - 1) {
+                fprintf(stderr, "live KV fork: detach failure was not isolated to sequence 1\n");
+                return false;
+            }
         }
         llama_batch batch = llama_batch_init(2, 0, 1);
         for (llama_seq_id seq : {0, 1}) {
@@ -1767,6 +1802,21 @@ static bool test_live_kv_fork(llama_context * ctx, const llama_model * model) {
             return false;
         }
         const std::vector<float> after_release(survivor_logits, survivor_logits + n_vocab);
+        if (trace) {
+            const std::vector<float> * rows[] = {&mixed[0], &mixed[1], &after_release};
+            for (const auto * row : rows) {
+                if (expect_cow) {
+                    std::vector<float> reference(row->size());
+                    if (fread(reference.data(), sizeof(float), reference.size(), trace.get()) != reference.size() ||
+                            std::memcmp(reference.data(), row->data(), row->size()*sizeof(float)) != 0) {
+                        fprintf(stderr, "live KV fork: copy/CoW logit mismatch after release order %d\n", released);
+                        return false;
+                    }
+                } else if (fwrite(row->data(), sizeof(float), row->size(), trace.get()) != row->size()) {
+                    return false;
+                }
+            }
+        }
 
         for (llama_seq_id seq : {0, 1}) {
             llama_memory_clear(memory, true);
@@ -1774,21 +1824,37 @@ static bool test_live_kv_fork(llama_context * ctx, const llama_model * model) {
                 return false;
             }
             const float * logits = llama_get_logits_ith(ctx, 0);
-            if (!logits || !logits_match({mixed[seq]}, {std::vector<float>(logits, logits + n_vocab)}, 0.02f, "live fork mixed suffix")) {
+            if (!logits) {
                 return false;
             }
+            parity &= logits_match({mixed[seq]}, {std::vector<float>(logits, logits + n_vocab)}, 0.02f, "live fork mixed suffix");
             if (seq == survivor) {
                 if (!decode_one_seq(ctx, suffix[seq], prefix_size + 1, seq)) {
                     return false;
                 }
                 logits = llama_get_logits_ith(ctx, 0);
-                if (!logits || !logits_match({after_release}, {std::vector<float>(logits, logits + n_vocab)}, 0.02f, "live fork survivor")) {
+                if (!logits) {
                     return false;
                 }
+                parity &= logits_match({after_release}, {std::vector<float>(logits, logits + n_vocab)}, 0.02f, "live fork survivor");
             }
         }
     }
-    fprintf(stderr, "live KV fork: divergent mixed suffixes and both release orders match independent replays\n");
+    if (parity) {
+        fprintf(stderr, "live KV fork: divergent mixed suffixes and both release orders match independent replays\n");
+    }
+    // Trace mode compares identical mixed batches with and without CoW;
+    // independent replay can differ even on the existing copy path.
+    if (!trace) {
+        return parity;
+    }
+    if (!expect_cow) {
+        return fclose(trace.release()) == 0;
+    }
+    if (fgetc(trace.get()) != EOF || ferror(trace.get())) {
+        return false;
+    }
+    fprintf(stderr, "live KV fork: copy/CoW logits match exactly for mixed suffixes and both release orders\n");
     return true;
 }
 
@@ -1814,8 +1880,9 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    if (common_get_env("LLAMA_TEST_LIVE_KV_FORK") == "1") {
-        return test_live_kv_fork(llama_init->context(), model) ? 0 : 1;
+    const auto fork_test = common_get_env("LLAMA_TEST_LIVE_KV_FORK");
+    if (fork_test == "1" || fork_test == "copy") {
+        return test_live_kv_fork(llama_init->context(), model, fork_test == "1") ? 0 : 1;
     }
 
     if (!llama_model_is_recurrent(model) && !llama_model_is_hybrid(model)) {
