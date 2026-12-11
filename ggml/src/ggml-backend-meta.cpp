@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <mutex>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -2600,7 +2601,7 @@ struct ggml_backend_meta_context {
     bool ar_fuse_add_disabled  = false;
     // [CONVRING2C] the simple backend's conv ring allocation deps (CUDA: ggml_backend_cuda_conv_ring_alloc_deps), see
     // ggml_backend_meta_graph_optimize
-    typedef void (*ggml_backend_meta_conv_ring_deps_fn_t)(struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
+    typedef int (*ggml_backend_meta_conv_ring_deps_fn_t)(struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
     ggml_backend_meta_conv_ring_deps_fn_t conv_ring_deps = nullptr;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) : meta_dev(meta_dev) {
@@ -4096,11 +4097,15 @@ static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml
             !ggml_backend_meta_conv_ring_deps_enabled()) {
         return;
     }
-    static std::atomic<bool> logged{false};
-    if (!logged.exchange(true)) {
-        GGML_LOG_WARN("%s: [CONVRING2C] conv ring allocation deps on (GGML_META_CONV_RING_DEPS=0 turns them off)\n", __func__);
+    const int n_conv = backend_ctx->conv_ring_deps(cgraph, params);
+    // engagement: one line per distinct ssm_conv count (prefill / decode widths), at most 8 lines
+    static std::mutex mtx;
+    static std::set<int> seen;
+    std::lock_guard<std::mutex> lock(mtx);
+    if (n_conv > 0 && seen.size() < 8 && seen.insert(n_conv).second) {
+        GGML_LOG_WARN("%s: [CONVRING2C] conv ring allocation deps for %d ssm_conv nodes (GGML_META_CONV_RING_DEPS=0 turns them off)\n",
+                      __func__, n_conv);
     }
-    backend_ctx->conv_ring_deps(cgraph, params);
 }
 
 static const ggml_backend_i ggml_backend_meta_i = {
