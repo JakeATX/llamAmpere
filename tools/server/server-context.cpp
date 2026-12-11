@@ -1678,6 +1678,7 @@ struct server_slot {
     // [EVALFLAG] the slot holds an eval-cache entry restored for the current task: its full state is exactly the
     // state a cold prefill has at that token, so it continues from there without a context checkpoint
     bool eval_cache_restored = false;
+    bool live_prefix_reused = false;
 
     // id of the last task this slot finished (used to reject stale warm-prefill tasks)
     int id_last_task = -1;
@@ -1880,6 +1881,7 @@ struct server_slot {
     }
 
     void prompt_clear() {
+        live_prefix_reused = false;
         sj_kvarn_accepted_end = -1;
         sj_kvarn_idle_pending = false;
         sj_kvarn_keep_from = -1;
@@ -5381,6 +5383,10 @@ private:
                 eval_cache_load(*ret, task);
             }
 
+            if (!ret->is_processing()) {
+                reuse_live_prefix(*ret, task);
+            }
+
             // [S2-BORROW] another live slot holds more of this prompt than the chosen one (default off)
             if (server_prefix_borrow_enabled() && !ret->is_processing()) {
                 borrow_prompt_prefix(*ret, task);
@@ -5388,6 +5394,51 @@ private:
         }
 
         return ret;
+    }
+
+    void reuse_live_prefix(server_slot & receiver, const server_task & task) {
+        static const bool enabled = common_get_env("LLAMA_Q4_REUSE_LIVE_PREFIX") == "1";
+        if (!enabled || receiver.ctx_shared || n_swa != 0 || params_base.ctx_shift ||
+                spec || ctx_dft || !llama_kv_cow_enabled(ctx_tgt) || task.type != SERVER_TASK_TYPE_COMPLETION ||
+                !task.params.cache_prompt || task.params.eval_cache_save_at != 0 || task.is_child() ||
+                task.is_stateless() || task.tokens.has_mtmd || !receiver.prompt.tokens.empty() ||
+                task.tokens.size() >= (size_t) receiver.n_ctx || !task.params.lora.empty() || !params_base.lora_adapters.empty()) {
+            return;
+        }
+
+        auto * memory = llama_get_memory(ctx_tgt);
+        server_slot * donor = nullptr;
+        size_t best = 0;
+        for (auto & candidate : slots) {
+            const size_t prefix = candidate.prompt.tokens.size();
+            if (candidate.id == receiver.id || candidate.is_processing() ||
+                    candidate.prompt.tokens.has_mtmd || !candidate.lora.empty() || prefix <= best || prefix >= task.tokens.size() ||
+                    llama_memory_seq_pos_max(memory, candidate.id) != (llama_pos) prefix - 1 ||
+                    candidate.prompt.tokens.get_common_prefix(task.tokens) != prefix) {
+                continue;
+            }
+            donor = &candidate;
+            best = prefix;
+        }
+        if (!donor) {
+            return;
+        }
+
+        try {
+            llama_state_seq_flush(ctx_tgt);
+            auto prefix = donor->prompt.clone();
+            donor->mem.seq_cp(donor->id, receiver.id, -1, -1);
+            if (!llama_memory_update(ctx_tgt) ||
+                    llama_memory_seq_pos_max(memory, receiver.id) != (llama_pos) best - 1) {
+                throw std::runtime_error("cannot finish live prefix copy");
+            }
+            receiver.prompt = std::move(prefix);
+            receiver.live_prefix_reused = true;
+            SLT_INF(receiver, "reused %zu live prefix tokens from slot %d\n", best, donor->id);
+        } catch (const std::exception & err) {
+            SLT_WRN(receiver, "live prefix copy failed: %s; reading the full prompt\n", err.what());
+            receiver.prompt_clear();
+        }
     }
 
     // [S2-BORROW] why no request can borrow on this server (nullptr = it can). Fixed after load.
@@ -10374,10 +10425,14 @@ private:
                                     SLT_WRN(slot, "live state ends at %d, not before pos_next = %d: searching a checkpoint\n",
                                             llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id), pos_next);
                                 }
-                                if (eval_cache_exact && pos_min >= pos_min_thold_swa) {
+                                const bool live_prefix_exact = slot.live_prefix_reused && has_new_tokens &&
+                                    n_past == slot.prompt.n_tokens() &&
+                                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == pos_next;
+                                if (live_prefix_exact || (eval_cache_exact && pos_min >= pos_min_thold_swa)) {
                                     slot.prompt_checkpoint_restored = true;
                                     slot.loop_guard = {};
-                                    SLT_INF(slot, "eval cache: continuing from the restored entry at n_past = %d (pos_min = %d)\n", n_past, pos_min);
+                                    SLT_INF(slot, "%s: continuing from the restored entry at n_past = %d (pos_min = %d)\n",
+                                            live_prefix_exact ? "live prefix" : "eval cache", n_past, pos_min);
                                 } else if (pos_min >= pos_min_thold || !live_ok) {
                                     // --cache-admission (default off): count the position-eligible checkpoints refused
                                     size_t n_ckpt_refused = 0;
@@ -10533,6 +10588,7 @@ private:
                         }
 
                         slot.eval_cache_restored      = false;
+                        slot.live_prefix_reused       = false;
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
 
