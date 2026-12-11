@@ -1103,9 +1103,10 @@ static void test_qwen4_dflash2_default() {
         parse({"-c", "65536"}, p);
         assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1)); // unset = default 163840 -> MTP
         assert(!p.speculative.auto_qwen4_dflash2);
-        assert(!p.sampling.spec_lossy && p.sampling.spec_lossy_explicit); // exact MTP pinned (the gated configuration)
+        assert(!p.sampling.spec_lossy_explicit);                         // sampling mode not pinned (Jake 12-10)
+        p.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE }; // the server's built-in MTP pick
         common_speculative_apply_mtp_sampling_default(p);
-        assert(!p.sampling.spec_lossy);                                  // the MTP family default cannot turn mb on
+        assert(p.sampling.spec_lossy);                                   // MTP family default: strict mode-biased
         assert(getenv("LLAMA_UB_SMALL_CARD_CAP") && strcmp(getenv("LLAMA_UB_SMALL_CARD_CAP"), "0") == 0);
         unsetenv("LLAMA_UB_SMALL_CARD_CAP");
         {   // boundary of the default and the 24 GB-class scope
@@ -1120,6 +1121,11 @@ static void test_qwen4_dflash2_default() {
             assert(common_speculative_apply_qwen4_dflash2_default(b5, 1, 24576, 1)); // replica (replicas == 1): DFlash 2
             common_params b4; parse({"-c", "65536", "--spec-mb-mtp"}, b4);
             assert(!common_speculative_apply_qwen4_dflash2_default(b4, 1, 24576, 1) && b4.sampling.spec_lossy); // user mb kept
+            common_params b6; parse({"-c", "65536", "--no-spec-mb-mtp"}, b6);
+            assert(!common_speculative_apply_qwen4_dflash2_default(b6, 1, 24576, 1));
+            b6.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE };
+            common_speculative_apply_mtp_sampling_default(b6);
+            assert(!b6.sampling.spec_lossy && b6.sampling.spec_lossy_explicit); // user exact kept
             unsetenv("LLAMA_UB_SMALL_CARD_CAP");
         }
         setenv("LLAMA_QWEN4_MTP_CTX_MAX", "98304", 1);
