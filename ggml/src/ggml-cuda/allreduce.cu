@@ -530,6 +530,7 @@ struct ggml_cuda_ar_pipeline {
     int      devices[GGML_CUDA_MAX_DEVICES];
     int      pool_size;
     bool     async_slot_wait; // GGML_CUDA_TS_AR_POOL>0: guard slot reuse with cudaStreamWaitEvent (no host sync)
+    bool     test_ab_last_async = true; // [TSP35-TESTAB] last mode logged by the test-only A/B switch
     bool     lockstep;
     int      lockstep_last_slot;
     int      lockstep_saved_last_slot;
@@ -727,21 +728,40 @@ struct ggml_cuda_ar_slot_info {
     int  slot;
     int  token;
     bool pool_lapped;
+    bool async_wait; // guard slot reuse on device (event-wait pool) instead of the host sync done here
 };
 
 static ggml_cuda_ar_slot_info ggml_cuda_ar_acquire_slot(ggml_cuda_ar_pipeline * p) {
-    const int  slot        = static_cast<int>(p->call_count % (uint64_t) p->pool_size);
-    const bool pool_lapped = p->call_count >= (uint64_t) p->pool_size;
+    bool async_wait = p->async_slot_wait;
+    int  pool_size  = p->pool_size;
+    if (async_wait) {
+        // [TSP35-TESTAB] test-only: value bit 1 (mask & 1) clear in the A/B file runs this call as the stock 2-slot ring with the host wait,
+        // inside the same process (slots 0-1 of the allocated pool). Switching either way keeps every slot's reuse guarded:
+        // both modes wait on the slot's latest ker record, and a slot s < 2 used at call c is next used at c' >= c + 2 in
+        // either mode (c' and c are both = s mod 2), so the arrival tokens of two uses of one slot still differ by >= 2.
+        const int ab = ggml_test_ab_bits();
+        if (ab >= 0 && (ab & 1) == 0) {
+            async_wait = false;
+            pool_size  = GGML_CUDA_AR_POOL_SIZE_STOCK;
+        }
+        if (ab >= 0 && async_wait != p->test_ab_last_async) {
+            p->test_ab_last_async = async_wait;
+            GGML_LOG_WARN("[TSP35-TESTAB] AllReduce pool -> %s at call %llu\n", async_wait ? "8-slot event wait" : "2-slot host wait",
+                          (unsigned long long) p->call_count);
+        }
+    }
+    const int  slot        = static_cast<int>(p->call_count % (uint64_t) pool_size);
+    const bool pool_lapped = p->call_count >= (uint64_t) pool_size;
     p->call_count++;
 
-    if (pool_lapped && !p->async_slot_wait) {
+    if (pool_lapped && !async_wait) {
         for (int i = 0; i < p->n_devices; ++i) {
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaEventSynchronize(p->ev_pool[i][slot].ker));
         }
     }
 
-    return { slot, (int) p->call_count, pool_lapped };
+    return { slot, (int) p->call_count, pool_lapped, async_wait };
 }
 
 // Device-side guard for slot reuse when async_slot_wait is enabled: enqueue
@@ -1545,7 +1565,7 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
     const size_t copy_chunks = (nbytes + chunk_bytes - 1) / chunk_bytes;
     GGML_ASSERT(copy_chunks <= GGML_CUDA_AR_COPY_MAX_CHUNKS);
 
-    if (p->async_slot_wait && slot_info.pool_lapped) {
+    if (slot_info.async_wait && slot_info.pool_lapped) {
         ggml_cuda_ar_wait_slot_async(p, p->streams, slot);
     }
 
@@ -2387,7 +2407,7 @@ bool ggml_cuda_ar_allreduce_l2pf(
                     GGML_ASSERT(cuda_ctx->device == p->devices[i]);
                     compute_streams[i] = cuda_ctx->stream();
                 }
-                if (p->async_slot_wait && slot_info.pool_lapped) {
+                if (slot_info.async_wait && slot_info.pool_lapped) {
                     ggml_cuda_ar_wait_slot_async(p, compute_streams, slot);
                 }
 
@@ -2836,7 +2856,7 @@ bool ggml_cuda_ar_allreduce_add(
             GGML_ASSERT(cuda_ctx->device == p->devices[i]);
             compute_streams[i] = cuda_ctx->stream();
         }
-        if (p->async_slot_wait && slot_info.pool_lapped) {
+        if (slot_info.async_wait && slot_info.pool_lapped) {
             ggml_cuda_ar_wait_slot_async(p, compute_streams, slot);
         }
 

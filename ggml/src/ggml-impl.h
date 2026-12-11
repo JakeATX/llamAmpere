@@ -153,6 +153,12 @@ GGML_API bool ggml_rope_get_truncate(const struct ggml_tensor * a);
 // logging
 //
 
+// [TSP35-TESTAB] TEST-ONLY runtime A/B switch (speed gates; never set in production). When GGML_TEST_AB_FILE names a file,
+// a background thread re-reads one integer from it every 20 ms; this returns that bit mask (-1 = no file or no number).
+// Without GGML_TEST_AB_FILE it returns -1 and costs one branch. Bits: 1 = TSP35 AllReduce pool (set: 8-slot event wait,
+// clear: stock 2-slot host wait; needs GGML_CUDA_TS_AR_POOL=8 at start), 2 = reserved for HOSTFREE GATHEVT.
+GGML_API int ggml_test_ab_bits(void);
+
 GGML_ATTRIBUTE_FORMAT(2, 3)
 GGML_API void ggml_log_internal        (enum ggml_log_level level, const char * format, ...);
 GGML_API void ggml_log_callback_default(enum ggml_log_level level, const char * text, void * user_data);
