@@ -12483,7 +12483,21 @@ private:
                     GGML_ASSERT(slot.task->n_tokens_shared == 0);
 
                     selfcommit_sync_release();
-                    slot.copy_state_to(*child);
+                    if (const char * cow = std::getenv("LLAMA_Q4_KV_COW"); cow && std::atoi(cow) != 0) {
+                        try {
+                            slot.copy_state_to(*child);
+                            if (!llama_memory_update(ctx_tgt)) {
+                                throw std::runtime_error("cannot finish the KV fork");
+                            }
+                        } catch (const std::exception & err) {
+                            child->prompt_clear();
+                            send_error(*child, err.what());
+                            child->release();
+                            continue;
+                        }
+                    } else {
+                        slot.copy_state_to(*child);
+                    }
                     child->state = SLOT_STATE_DONE_PROMPT;
                 }
             }

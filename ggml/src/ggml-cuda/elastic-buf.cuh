@@ -25,3 +25,5 @@ bool   ggml_cuda_elastic_set_ranges(ggml_cuda_elastic * e, const size_t * off, c
         void (*sync_fn)(void *) = nullptr, void * sync_user = nullptr);
 size_t ggml_cuda_elastic_mapped(const ggml_cuda_elastic * e);
 size_t ggml_cuda_elastic_page(const ggml_cuda_elastic * e);
+bool ggml_cuda_elastic_alias(ggml_cuda_elastic * e, size_t src, size_t dst, size_t size);
+bool ggml_cuda_elastic_detach(ggml_cuda_elastic * e, size_t offset, size_t size);

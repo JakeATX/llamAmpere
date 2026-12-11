@@ -806,6 +806,15 @@ private:
 
     bool v_trans = true;  // the value tensor is transposed
 
+    using cow_alias_fn = bool (*)(ggml_backend_buffer_t, size_t, size_t, size_t);
+    using cow_detach_fn = bool (*)(ggml_backend_buffer_t, size_t, size_t);
+    using cow_page_fn = size_t (*)(ggml_backend_buffer_t);
+    cow_alias_fn cow_alias = nullptr;
+    cow_detach_fn cow_detach = nullptr;
+    cow_page_fn cow_page = nullptr;
+    bool cow_forked = false;
+    void cow_detach_rows(const int64_t * rows, uint32_t count, uint32_t rows_per_stream) const;
+
     // LLAMA_KQ_MASK_DEVICE defers the f16 mask fill to the scheduler's input copy. With any KV layer in a host buffer the
     // attention can read the host mask with no copy, so the fill would never run (stale mask, NaN on CPU / -ngl 0).
     bool kq_mask_defer_ok = true;

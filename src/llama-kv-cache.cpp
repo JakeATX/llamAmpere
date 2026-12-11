@@ -1021,6 +1021,30 @@ llama_kv_cache::llama_kv_cache(
             }
         }
 
+        ggml_backend_buffer_type_t cow_buft = nullptr;
+        const char * cow = std::getenv("LLAMA_Q4_KV_COW");
+        if (cow && std::atoi(cow) != 0 && (idx_ring_rows > 0 ||
+                (sj_kvarn.enabled() && !is_mla && !sj_kvarn_swa && type_k == GGML_TYPE_TQ6_0 && type_v == GGML_TYPE_TQ6_0 &&
+                 llama_sj_kvarn_fused_rot_switch())) && n_stream > 1 &&
+                !v_trans && !other && !ggml_backend_buft_is_host(buft) && model.devices.size() == 1 &&
+                model.arch == LLM_ARCH_QWEN4EXP && buft == ggml_backend_dev_buffer_type(model.devices.front().dev)) {
+            auto * dev = ggml_backend_buft_get_device(buft);
+            auto * reg = ggml_backend_dev_backend_reg(dev);
+            using buffer_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
+            auto * get_type = reinterpret_cast<buffer_type_fn>(ggml_backend_reg_get_proc_address(
+                    reg, "ggml_backend_cuda_elastic_buffer_type"));
+            if (auto * elastic_type = get_type ? get_type(dev) : nullptr) {
+                buft = elastic_type;
+                cow_buft = elastic_type;
+                cow_alias = reinterpret_cast<cow_alias_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_alias"));
+                cow_detach = reinterpret_cast<cow_detach_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_detach"));
+                cow_page = reinterpret_cast<cow_page_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_page"));
+                if (!cow_alias || !cow_detach || !cow_page) {
+                    throw std::runtime_error("CUDA KV CoW backend operations are unavailable");
+                }
+            }
+        }
+
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
         if (ggml_backend_buft_is_host(buft)) {
             kq_mask_defer_ok = false;   // a host-side attention reads the mask directly: no input copy would fill it
@@ -1179,6 +1203,13 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, layer_type_k, n_embd_k_gqa_eff, kv_rows, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, layer_type_v, n_embd_v_gqa_eff, kv_rows, n_stream) : nullptr;
+
+        if (cow_buft && sj_kvarn.enabled()) {
+            for (auto * tensor : {k, v}) {
+                tensor->nb[2] = GGML_PAD(tensor->nb[2], ggml_backend_buft_get_alignment(buft));
+                tensor->nb[3] = tensor->nb[2]*n_stream;
+            }
+        }
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -1623,6 +1654,10 @@ llama_kv_cache::llama_kv_cache(
         }
         sj_kvarn_kunrot_on = true;
         LLAMA_LOG_INFO("%s: SJ-KVaRN K stored un-rotated, V rotated (LLAMA_INKKV_KUNROT, candidate A, %s ring)\n", __func__, ggml_type_name(type_k));
+    }
+
+    if (cow_alias && sj_kvarn.enabled() && !sj_kvarn_fused_rot_on) {
+        throw std::runtime_error("CUDA KV CoW requires fused SJ-KVaRN staging writes");
     }
 
     if (reuse) {
@@ -2263,6 +2298,16 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
+    if (p0 == 0 && p1 == std::numeric_limits<llama_pos>::max() && !sc_info.empty() && cow_alias) {
+        // An abandoned child must not receive a queued copy when its slot is reused.
+        for (size_t i = sc_info.sdst.size(); i > 0; --i) {
+            if (seq_id < 0 || sc_info.sdst[i - 1] == seq_to_stream[seq_id]) {
+                sc_info.ssrc.erase(sc_info.ssrc.begin() + i - 1);
+                sc_info.sdst.erase(sc_info.sdst.begin() + i - 1);
+            }
+        }
+    }
+
     if (seq_id >= 0) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
         auto & head  = v_heads[seq_to_stream[seq_id]];
@@ -2372,6 +2417,14 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     return true;
 }
 
+static bool kv_copy_trace_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("LLAMA_KV_COPY_TRACE");
+        return value != nullptr && std::atoi(value) != 0;
+    }();
+    return enabled;
+}
+
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     scratch_cancel();
     if (kv_stream_runtime.runtime != nullptr) {
@@ -2379,6 +2432,9 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     }
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
+        if (kv_copy_trace_enabled()) {
+            LLAMA_LOG_WARN("%s: KV fork %d -> %d skipped for borrowed cache\n", __func__, seq_id_src, seq_id_dst);
+        }
         return;
     }
 
@@ -2387,6 +2443,11 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 
     const auto s0 = seq_to_stream[seq_id_src];
     const auto s1 = seq_to_stream[seq_id_dst];
+
+    if (kv_copy_trace_enabled()) {
+        LLAMA_LOG_WARN("%s: KV fork %d -> %d, stream %u -> %u, SJ-KVaRN %d\n",
+                __func__, seq_id_src, seq_id_dst, s0, s1, sj_kvarn.enabled());
+    }
 
     if (s0 == s1) {
         // since both sequences are in the same stream, no data copy is necessary
@@ -3031,14 +3092,40 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
             assert(ssrc != sdst);
 
+            const bool trace_copy = kv_copy_trace_enabled();
+            size_t payload_bytes = 0;
+            size_t shared_bytes = 0;
             for (uint32_t il = 0; il < layers.size(); ++il) {
                 const auto & layer = layers[il];
-
-                ggml_backend_tensor_copy(layer.k_stream[ssrc], layer.k_stream[sdst]);
-
-                if (layer.v_stream[ssrc]) {
-                    ggml_backend_tensor_copy(layer.v_stream[ssrc], layer.v_stream[sdst]);
+                for (const auto * streams : { &layer.k_stream, &layer.v_stream }) {
+                    auto * src = (*streams)[ssrc];
+                    auto * dst = (*streams)[sdst];
+                    if (!src) {
+                        continue;
+                    }
+                    const size_t size = ggml_nbytes(src);
+                    if (cow_alias && cow_page(dst->view_src->buffer)) {
+                        auto * buf = dst->view_src->buffer;
+                        const auto * base = (char *) ggml_backend_buffer_get_base(buf);
+                        const size_t dst_offset = (char *) dst->data - base;
+                        const size_t page = cow_page(buf);
+                        const size_t span = page ? GGML_PAD(size, page) : size;
+                        if (span <= src->view_src->nb[2] && cow_alias(buf, (char *) src->data - base, dst_offset, span)) {
+                            shared_bytes += size;
+                            cow_forked = true;
+                            continue;
+                        }
+                        if (!cow_detach(buf, dst_offset, size)) {
+                            throw std::runtime_error("unable to detach CUDA KV stream for copy");
+                        }
+                    }
+                    ggml_backend_tensor_copy(src, dst);
+                    payload_bytes += size;
                 }
+            }
+            if (trace_copy) {
+                LLAMA_LOG_WARN("%s: KV stream copy %u -> %u: %zu payload bytes, %zu shared bytes\n",
+                        __func__, ssrc, sdst, payload_bytes, shared_bytes);
             }
         }
     }
@@ -3522,7 +3609,7 @@ bool llama_kv_cache::get_can_shift() const {
     // host cache is authoritative. Report shifting as unsupported so callers disable context
     // shift up front (common_init_from_params does exactly that) instead of discovering it
     // mid-request when the context first fills.
-    if (kv_stream_runtime.runtime != nullptr) {
+    if (kv_stream_runtime.runtime != nullptr || cow_alias) {
         return false;
     }
     if (sj_kvarn.enabled()) {
@@ -4411,8 +4498,7 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
                 head_k, hparams.n_head_kv(il), n_rows, ns,
                 ggml_row_size(k->type, head_k),
                 ggml_row_size(k->type, n_embd_k_gqa),
-                ggml_row_size(k->type, n_embd_k_gqa*n_rows),
-                ggml_row_size(k->type, n_embd_k_gqa*n_rows)*sinfo.s0);
+                k->nb[2], k->nb[2]*sinfo.s0);
     }
 
     // For turbo-padded caches, n_embd_k_gqa may be larger than hparams value
@@ -4454,8 +4540,7 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
                 head_v, hparams.n_head_kv(il), n_rows, ns,
                 ggml_row_size(v->type, head_v),
                 ggml_row_size(v->type, n_embd_v_gqa),
-                ggml_row_size(v->type, n_embd_v_gqa*n_rows),
-                ggml_row_size(v->type, n_embd_v_gqa*n_rows)*sinfo.s0);
+                v->nb[2], v->nb[2]*sinfo.s0);
     }
 
     // [TAG_V_CACHE_VARIABLE] — for turbo-padded V, cache may be larger
@@ -4553,7 +4638,9 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
         assert(kv_size    == k->ne[1]);
 
         // merge the buffer across all streams because the idxs are global
-        k = ggml_reshape_2d(ctx, k, n_embd_gqa, kv_size*n_stream);
+        if (!(sj_kvarn.enabled() && k->nb[2] != k->nb[1]*k->ne[1])) {
+            k = ggml_reshape_2d(ctx, k, n_embd_gqa, kv_size*n_stream);
+        }
     }
 
     // store the current K values into the cache
@@ -4616,7 +4703,9 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
             assert(kv_size    == v->ne[1]);
 
             // merge the buffer across all streams because the idxs are global
-            v = ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream);
+            if (!(sj_kvarn.enabled() && v->nb[2] != v->nb[1]*v->ne[1])) {
+                v = ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream);
+            }
         }
 
         ggml_tensor * result = sj_kvarn_fused_rot_on ? ggml_set_rows_sj_kvarn_rot(ctx, v, v_cur, v_idxs, sj_kvarn_rot_group())
@@ -4722,6 +4811,9 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
                 data[j] = offs + sj_kvarn_ring_row(sinfo.idxs[s][i]);
             }
         }
+        if (cow_forked) {
+            cow_detach_rows(data, n_tokens, sj_kvarn_kv_rows);
+        }
         return;
     }
 
@@ -4736,11 +4828,53 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
         }
     }
 
+    if (cow_forked) {
+        cow_detach_rows(data, n_tokens, row_stride);
+    }
+
     if (kv_stream_runtime.runtime != nullptr) {
         GGML_ASSERT(kv_stream_runtime.mark_dirty_rows_fn != nullptr);
         const bool marked = kv_stream_runtime.mark_dirty_rows_fn(
             kv_stream_runtime.runtime, data, n_tokens);
         GGML_ASSERT(marked);
+    }
+}
+
+void llama_kv_cache::cow_detach_rows(const int64_t * rows, uint32_t count, uint32_t rows_per_stream) const {
+    // Detach the rows SET_ROWS will touch before submitting GPU work. K and V
+    // share index values in this layout; an F16 sink also has a mirror write.
+    for (const auto & layer : layers) {
+        for (auto * tensor : {layer.k, layer.v}) {
+            if (!tensor) {
+                continue;
+            }
+            auto * buf = tensor->buffer;
+            const size_t page = cow_page(buf);
+            if (!page) {
+                continue;
+            }
+            const auto * base = (char *) ggml_backend_buffer_get_base(buf);
+            const size_t offset = (char *) tensor->data - base;
+            size_t previous = SIZE_MAX;
+            for (uint32_t i = 0; i < count; ++i) {
+                const size_t row = rows[i] % rows_per_stream;
+                const size_t stream = offset + (rows[i] / rows_per_stream)*tensor->nb[2];
+                const size_t write = stream + row*tensor->nb[1];
+                const size_t first = write/page;
+                const size_t last = (write + tensor->nb[1] - 1)/page;
+                if ((first != previous || first != last) && !cow_detach(buf, write, tensor->nb[1])) {
+                    throw std::runtime_error("unable to detach CUDA KV pages before decode");
+                }
+                previous = last;
+                if (sj_kvarn.enabled() && sj_kvarn.sink_type == GGML_TYPE_F16 && row < sj_kvarn.sink) {
+                    const size_t mirror_row_bytes = tensor->ne[0]*sizeof(ggml_fp16_t);
+                    const size_t mirror = stream + (sj_kvarn.sink + sj_kvarn_cap)*tensor->nb[1] + row*mirror_row_bytes;
+                    if (!cow_detach(buf, mirror, mirror_row_bytes)) {
+                        throw std::runtime_error("unable to detach CUDA KV sink mirror before decode");
+                    }
+                }
+            }
+        }
     }
 }
 

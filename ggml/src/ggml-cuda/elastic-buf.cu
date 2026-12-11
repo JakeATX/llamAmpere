@@ -1,6 +1,7 @@
 #include "elastic-buf.cuh"
 
 #include <algorithm>
+#include <memory>
 #include <vector>
 
 // fork (SURGE-cache, elastic KV): see elastic-buf.cuh. One physical allocation per page, so any page can be given back.
@@ -8,6 +9,11 @@
 #if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 struct ggml_cuda_elastic {
+    struct allocation {
+        CUmemGenericAllocationHandle handle;
+        explicit allocation(CUmemGenericAllocationHandle handle) : handle(handle) {}
+        ~allocation() { CU_CHECK(cuMemRelease(handle)); }
+    };
     int         device   = 0;
     int         physical = 0;
     CUdeviceptr base     = 0;
@@ -15,6 +21,7 @@ struct ggml_cuda_elastic {
     size_t      page     = 0;
     uint8_t     value    = 0; // fill of a newly mapped page
     std::vector<uint8_t> mapped;
+    std::vector<std::shared_ptr<allocation>> aliases;
     size_t      n_mapped    = 0;
     cudaStream_t fill_stream = nullptr; // fork (ELASTICMEM): non-blocking stream for zero-filling newly mapped pages
 };
@@ -63,6 +70,9 @@ static bool elastic_map_run(ggml_cuda_elastic * e, size_t i, size_t n) {
 
 static void elastic_unmap_page(ggml_cuda_elastic * e, size_t i) {
     CU_CHECK(cuMemUnmap(e->base + i*e->page, e->page));
+    if (!e->aliases.empty()) {
+        e->aliases[i].reset();
+    }
     e->mapped[i] = 0;
     e->n_mapped--;
 }
@@ -140,6 +150,8 @@ void ggml_cuda_elastic_destroy(ggml_cuda_elastic * e) {
 void ggml_cuda_elastic_clear(ggml_cuda_elastic * e, uint8_t value) {
     ggml_cuda_set_device(e->device);
     CUDA_CHECK(cudaDeviceSynchronize());
+    // All virtual aliases are cleared together. Keep their ownership
+    // bookkeeping intact so the first branch write still detaches.
     e->value = value;
     for (size_t i = 0; i < e->mapped.size();) {
         if (!e->mapped[i]) {
@@ -226,6 +238,152 @@ size_t ggml_cuda_elastic_page(const ggml_cuda_elastic * e) {
     return e->page;
 }
 
+// Retain handles explicitly across alias/remap; the virtual addresses stay
+// stable for graph views. These operations run on the serving thread.
+static auto elastic_retain(ggml_cuda_elastic * e, size_t page) {
+    if (e->aliases.empty()) {
+        e->aliases.resize(e->mapped.size());
+    }
+    auto & ref = e->aliases[page];
+    if (!ref) {
+        CUmemGenericAllocationHandle handle;
+        CU_CHECK(cuMemRetainAllocationHandle(&handle, (void *)(e->base + page*e->page)));
+        try {
+            ref = std::make_shared<ggml_cuda_elastic::allocation>(handle);
+        } catch (...) {
+            CU_CHECK(cuMemRelease(handle));
+            throw;
+        }
+    }
+    return ref;
+}
+
+static bool elastic_bind(ggml_cuda_elastic * e, CUdeviceptr addr, CUmemGenericAllocationHandle handle) {
+    if (cuMemMap(addr, e->page, 0, handle, 0) != CUDA_SUCCESS) {
+        return false;
+    }
+    CUmemAccessDesc access = {};
+    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access.location.id = e->physical;
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (cuMemSetAccess(addr, e->page, &access, 1) != CUDA_SUCCESS) {
+        CU_CHECK(cuMemUnmap(addr, e->page));
+        return false;
+    }
+    return true;
+}
+
+static bool elastic_rebind(ggml_cuda_elastic * e, size_t page, CUmemGenericAllocationHandle next,
+        CUmemGenericAllocationHandle previous) {
+    const CUdeviceptr addr = e->base + page*e->page;
+    CU_CHECK(cuMemUnmap(addr, e->page));
+    if (elastic_bind(e, addr, next)) {
+        return true;
+    }
+    GGML_ASSERT(elastic_bind(e, addr, previous) && "could not restore the original KV page mapping");
+    return false;
+}
+
+bool ggml_cuda_elastic_alias(ggml_cuda_elastic * e, size_t src, size_t dst, size_t size) {
+    if (size == 0 || src % e->page || dst % e->page || size % e->page ||
+            src > e->size || size > e->size - src || dst > e->size || size > e->size - dst ||
+            (src < dst + size && dst < src + size)) {
+        return false;
+    }
+    ggml_cuda_set_device(e->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    src /= e->page;
+    dst /= e->page;
+    const size_t count = size/e->page;
+    std::vector<std::shared_ptr<ggml_cuda_elastic::allocation>> previous;
+    previous.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (!e->mapped[src+i] || !e->mapped[dst+i]) {
+            return false;
+        }
+        elastic_retain(e, src+i);
+        previous.push_back(elastic_retain(e, dst+i));
+    }
+    size_t done = 0;
+    for (; done < count; ++done) {
+        if (!elastic_rebind(e, dst+done, e->aliases[src+done]->handle, previous[done]->handle)) {
+            break;
+        }
+        e->aliases[dst+done] = e->aliases[src+done];
+    }
+    if (done == count) {
+        const char * trace = std::getenv("LLAMA_KV_COPY_TRACE");
+        if (trace && std::atoi(trace) != 0) {
+            const size_t released = std::count_if(previous.begin(), previous.end(),
+                    [](const auto & ref) { return ref.unique(); });
+            GGML_LOG_WARN("CUDA KV CoW: aliased %zu pages, released %zu private pages, allocated 0 pages\n", count, released);
+        }
+        return true;
+    }
+    while (done > 0) {
+        --done;
+        GGML_ASSERT(elastic_rebind(e, dst+done, previous[done]->handle, e->aliases[dst+done]->handle));
+        e->aliases[dst+done] = previous[done];
+    }
+    return false;
+}
+
+bool ggml_cuda_elastic_detach(ggml_cuda_elastic * e, size_t offset, size_t size) {
+    if (size == 0 || e->aliases.empty()) {
+        return true;
+    }
+    if (offset > e->size || size > e->size - offset) {
+        return false;
+    }
+    const size_t first = offset/e->page;
+    const size_t last = (offset + size - 1)/e->page;
+    bool synchronized = false;
+    for (size_t i = first; i <= last; ++i) {
+        auto & ref = e->aliases[i];
+        if (!ref || ref.unique()) {
+            continue;
+        }
+        if (!synchronized) {
+            ggml_cuda_set_device(e->device);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            synchronized = true;
+        }
+        CUmemAllocationProp prop = {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = e->physical;
+        CUmemGenericAllocationHandle handle;
+        if (cuMemCreate(&handle, e->page, &prop, 0) != CUDA_SUCCESS) {
+            return false;
+        }
+        CUdeviceptr temporary;
+        if (cuMemAddressReserve(&temporary, e->page, 0, 0, 0) != CUDA_SUCCESS) {
+            CU_CHECK(cuMemRelease(handle));
+            return false;
+        }
+        const bool mapped = elastic_bind(e, temporary, handle);
+        const bool copied = mapped && cuMemcpyDtoDAsync(temporary, e->base + i*e->page, e->page, e->fill_stream) == CUDA_SUCCESS;
+        if (copied) {
+            CUDA_CHECK(cudaStreamSynchronize(e->fill_stream));
+        }
+        const bool replaced = copied && elastic_rebind(e, i, handle, ref->handle);
+        if (mapped) {
+            CU_CHECK(cuMemUnmap(temporary, e->page));
+        }
+        CU_CHECK(cuMemAddressFree(temporary, e->page));
+        CU_CHECK(cuMemRelease(handle));
+        if (!replaced) {
+            return false;
+        }
+        ref.reset();
+        const char * trace = std::getenv("LLAMA_KV_COPY_TRACE");
+        if (trace && std::atoi(trace) != 0) {
+            GGML_LOG_WARN("CUDA KV CoW: detached %zu payload bytes\n", e->page);
+        }
+    }
+    return true;
+}
+
 #else // no VMM: the elastic buffer type is not offered
 
 struct ggml_cuda_elastic {};
@@ -237,5 +395,7 @@ void   ggml_cuda_elastic_clear(ggml_cuda_elastic *, uint8_t) {}
 bool   ggml_cuda_elastic_set_ranges(ggml_cuda_elastic *, const size_t *, const size_t *, int, void (*)(void *), void *) { return false; }
 size_t ggml_cuda_elastic_mapped(const ggml_cuda_elastic *) { return 0; }
 size_t ggml_cuda_elastic_page(const ggml_cuda_elastic *) { return 0; }
+bool ggml_cuda_elastic_alias(ggml_cuda_elastic *, size_t, size_t, size_t) { return false; }
+bool ggml_cuda_elastic_detach(ggml_cuda_elastic *, size_t, size_t) { return false; }
 
 #endif

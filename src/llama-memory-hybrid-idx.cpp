@@ -225,6 +225,11 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                 (sj_kvarn.enabled() || rotating || type_k == GGML_TYPE_F16);
     }()),
     host_raw([&] {
+        const char * cow = std::getenv("LLAMA_Q4_KV_COW");
+        if (cow && std::atoi(cow) != 0 && sj_kvarn.enabled() && n_seq_max > 1 &&
+                offload && model.devices.size() == 1 && n_swa == 0 && model.arch == LLM_ARCH_QWEN4EXP) {
+            return false;
+        }
         const char * value = std::getenv("LLAMA_QSA_RAW_HOST");
         return compact_pool && (!value || std::atoi(value) != 0);
     }()),
@@ -921,7 +926,7 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
                 state_read_idx_ring_tail(io, seq_id);
             }
         }
-
+        io.finish();
     } catch (...) {
         // a half-restored context is the one state the indexer cannot fix by itself: attention holds new cells, the indexer old ones
         // drop what was being restored from all of them, which is a state they do agree on.

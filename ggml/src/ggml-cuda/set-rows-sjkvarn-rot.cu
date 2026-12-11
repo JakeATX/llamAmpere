@@ -22,6 +22,7 @@ static __global__ void k_set_rows_tq6_sj_kvarn_rot(
         const int     sink_rows,
         const int64_t sink_rows_per_stream, // multi-stream cache: one sink per stream of this many rows (0: single)
         const size_t  sink_stream_bytes,
+        const int64_t rows_per_stream,
         const int64_t ne00,
         const int64_t ne01,
         const int64_t ne02,
@@ -59,7 +60,9 @@ static __global__ void k_set_rows_tq6_sj_kvarn_rot(
 
     const int64_t dst_row = *(src1 + i10*s10 + i11*s11 + i12*s12);
     const float * src_row = src0 + i01*s01 + i02*s02 + i03*s03 + i_grp*GROUP;
-    block_tq6_0 * blk = (block_tq6_0 *) (dst + dst_row*s1 + i02*s2 + i03*s3) + i_grp*NB + b;
+    const int64_t stream = rows_per_stream ? dst_row/rows_per_stream : i02;
+    const int64_t row = rows_per_stream ? dst_row%rows_per_stream : dst_row;
+    block_tq6_0 * blk = (block_tq6_0 *) (dst + row*s1 + stream*s2 + i03*s3) + i_grp*NB + b;
 
     // ---- SJ-KVaRN rotation (forward) ----
     __shared__ float x[GROUP];
@@ -185,6 +188,7 @@ static void set_rows_cuda_tq6_sj_kvarn_rot(ggml_backend_cuda_context & ctx, cons
     char * sink = nullptr;
     const int sink_rows = ggml_get_op_params_i32(dst, 2);
     const int64_t sink_rows_per_stream = ggml_get_op_params_i32(dst, 4); // 0: single stream
+    const int64_t rows_per_stream = ggml_get_op_params_i32(dst, 5); // padded 3D destination
     if (sink_rows > 0) {
         GGML_ASSERT(ne02 == 1 && ne03 == 1);
         const size_t offset = (size_t) ggml_get_op_params_i32(dst, 3)*nb1;
@@ -192,7 +196,7 @@ static void set_rows_cuda_tq6_sj_kvarn_rot(ggml_backend_cuda_context & ctx, cons
         GGML_ASSERT(sink_rows_per_stream == 0 || (offset + (size_t) sink_rows*ne00*sizeof(half) <= (size_t) sink_rows_per_stream*nb1 && (sink_rows_per_stream*nb1) % sizeof(half) == 0));
         sink = (char *) dst->data + offset;
     }
-    const size_t sink_stream_bytes = (size_t) sink_rows_per_stream*nb1;
+    const size_t sink_stream_bytes = rows_per_stream ? nb2 : (size_t) sink_rows_per_stream*nb1;
 
     const int64_t n_slices = (ne00/group)*ne01*ne02*ne03;
     if (n_slices == 0) {
@@ -212,11 +216,11 @@ static void set_rows_cuda_tq6_sj_kvarn_rot(ggml_backend_cuda_context & ctx, cons
 
     if (group == 256) {
         k_set_rows_tq6_sj_kvarn_rot<idx_t, 256><<<(int) n_slices, 256, 0, stream>>>(
-            src0_d, src1_d, (char *) dst->data, sink, sink_rows, sink_rows_per_stream, sink_stream_bytes, ne00, ne01, ne02, ne11, ne12,
+            src0_d, src1_d, (char *) dst->data, sink, sink_rows, sink_rows_per_stream, sink_stream_bytes, rows_per_stream, ne00, ne01, ne02, ne11, ne12,
             s01, s02, s03, s10, s11, s12, nb1, nb2, nb3);
     } else {
         k_set_rows_tq6_sj_kvarn_rot<idx_t, 128><<<(int) n_slices, 128, 0, stream>>>(
-            src0_d, src1_d, (char *) dst->data, sink, sink_rows, sink_rows_per_stream, sink_stream_bytes, ne00, ne01, ne02, ne11, ne12,
+            src0_d, src1_d, (char *) dst->data, sink, sink_rows, sink_rows_per_stream, sink_stream_bytes, rows_per_stream, ne00, ne01, ne02, ne11, ne12,
             s01, s02, s03, s10, s11, s12, nb1, nb2, nb3);
     }
 }

@@ -1908,6 +1908,10 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_q8p_ensure_blocks(tensor);
     ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
+    if (ctx->elastic && !ggml_cuda_elastic_detach(ctx->elastic,
+            (char *) tensor->data - (char *) ctx->dev_ptr + offset, size)) {
+        throw std::runtime_error("unable to detach CUDA KV pages for memset");
+    }
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1931,6 +1935,10 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_q8p_ensure_blocks(tensor);
     ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
+    if (ctx->elastic && !ggml_cuda_elastic_detach(ctx->elastic,
+            (char *) tensor->data - (char *) ctx->dev_ptr + offset, size)) {
+        throw std::runtime_error("unable to detach CUDA KV pages for restore");
+    }
     // TQ4_1S → q8_0 load-time conversion (default on, GGML_TQ_NATIVE=1 disables). Skipped for views
     // and for bases that already have a view (see ggml_backend_cuda_buffer_tq_view_follow_base).
     if (ggml_tq_convert_q8() && tensor->type == GGML_TYPE_TQ4_1S && offset == 0 && size == ggml_nbytes(tensor) &&
@@ -2003,6 +2011,17 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
 
     ggml_cuda_set_device(ctx->device);
 
+    for (size_t i = 0; i < n_tensors; ++i) {
+        auto * tensor = tensors[i];
+        auto * owner = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+        auto * dst_ctx = static_cast<ggml_backend_cuda_buffer_context *>(owner->context);
+        if (dst_ctx->elastic && !ggml_cuda_elastic_detach(dst_ctx->elastic,
+                (char *) tensor->data - (char *) dst_ctx->dev_ptr + offsets[i], sizes[i])) {
+            throw std::runtime_error("unable to detach CUDA KV pages for batched restore");
+        }
+    }
+    ggml_cuda_set_device(ctx->device);
+
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_cuda_q8p_ensure_blocks(tensors[i]);
         ggml_cuda_nvfp4_planar_ensure_blocks(tensors[i]);
@@ -2063,6 +2082,10 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+        if (dst_ctx->elastic && !ggml_cuda_elastic_detach(dst_ctx->elastic,
+                (char *) dst->data - (char *) dst_ctx->dev_ptr, ggml_nbytes(dst))) {
+            throw std::runtime_error("unable to detach CUDA KV pages for tensor copy");
+        }
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
@@ -2110,6 +2133,16 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
     }
 #endif
 
+    ggml_cuda_set_device(dst_ctx->device);
+    for (size_t i = 0; i < n_tensors; ++i) {
+        auto * dst = dsts[i];
+        auto * owner = dst->view_src ? dst->view_src->buffer : dst->buffer;
+        auto * tensor_ctx = static_cast<ggml_backend_cuda_buffer_context *>(owner->context);
+        if (tensor_ctx->elastic && !ggml_cuda_elastic_detach(tensor_ctx->elastic,
+                (char *) dst->data - (char *) tensor_ctx->dev_ptr, ggml_nbytes(dst))) {
+            throw std::runtime_error("unable to detach CUDA KV pages for batched tensor copy");
+        }
+    }
     ggml_cuda_set_device(dst_ctx->device);
     if (ggml_cuda_q8p_active()) {
         for (size_t i = 0; i < n_tensors; i++) {
@@ -2497,6 +2530,10 @@ static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_type_alloc(ggml_ba
 
 static size_t ggml_backend_cuda_elastic_buffer_type_alignment(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
+    const char * cow = std::getenv("LLAMA_Q4_KV_COW");
+    if (cow && std::atoi(cow) != 0) {
+        return 2u << 20;
+    }
     return 128;
 }
 
@@ -27605,6 +27642,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *) +[](ggml_backend_buffer_t buf, const size_t * off, const size_t * len, int n) -> bool {
             ggml_cuda_elastic * e = ggml_backend_cuda_buffer_elastic(buf);
             return e != nullptr && ggml_cuda_elastic_set_ranges(e, off, len, n);
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_alias") == 0) {
+        return (void *) +[](ggml_backend_buffer_t buf, size_t src, size_t dst, size_t size) -> bool {
+            auto * e = ggml_backend_cuda_buffer_elastic(buf);
+            return e && ggml_cuda_elastic_alias(e, src, dst, size);
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_detach") == 0) {
+        return (void *) +[](ggml_backend_buffer_t buf, size_t offset, size_t size) -> bool {
+            auto * e = ggml_backend_cuda_buffer_elastic(buf);
+            return e && ggml_cuda_elastic_detach(e, offset, size);
         };
     }
     if (strcmp(name, "ggml_backend_cuda_elastic_set_ranges_stream") == 0) {

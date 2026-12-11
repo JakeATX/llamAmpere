@@ -5710,7 +5710,8 @@ bool llama_context::memory_update(bool optimize, bool * success) {
     // fork: LLAMA_MEMCP_NORESERVE=1 (default off): an explicit llama_memory_update() that only copied KV streams keeps
     // the scheduler's graph reserve (the copy runs outside the graph and does not reset the scheduler). Decode callers
     // (success == nullptr) always take the reserve below, as before.
-    if (success && update_ok && !reserve_needed && llama_memcp_noreserve_enabled()) {
+    const char * cow = std::getenv("LLAMA_Q4_KV_COW");
+    if (success && update_ok && !reserve_needed && (llama_memcp_noreserve_enabled() || (cow && std::atoi(cow) != 0))) {
         *success = true;
         return true;
     }
@@ -9272,7 +9273,13 @@ build_graph:
             LLAMA_LOG_INFO("INKPF3 pre-inputs (build/alloc incl.): %.1f ms (n_tokens %u)\n", (ggml_time_us() - ipt0)/1000.0, ubatch.n_tokens);
         }
         LLAMA_HOSTPROF_SCOPE("ctx.set_inputs");
-        res->set_inputs(&ubatch);
+        try {
+            res->set_inputs(&ubatch);
+        } catch (const std::runtime_error & err) {
+            LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
         if (b1_cur.active && ink_b1.active) {
             ink_b1_capture(res); // [INKB1] keep the inputs this graph made for the ubatch's later graphs
         }
@@ -16538,7 +16545,7 @@ class llama_io_read_host : public llama_io_read_i {
 public:
     llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
 
-    ~llama_io_read_host() {
+    void finish() override {
         if (rinfos.empty()) {
             return;
         }
@@ -16560,6 +16567,7 @@ public:
         }
 
         ggml_backend_tensor_set_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), rinfos.size());
+        rinfos.clear();
     }
 
     void read(void * dst, size_t size) override {
@@ -16815,7 +16823,10 @@ class llama_io_read_device : public llama_io_read_i {
         buf_size(len),
         mbufs(mbufs) {}
 
-    ~llama_io_read_device() {
+    void finish() override {
+        if (rinfos.empty()) {
+            return;
+        }
         llama_memory_buffers mbufs_new;
 
         for (const auto & rinfo : rinfos) {
@@ -16946,6 +16957,7 @@ class llama_io_read_device : public llama_io_read_i {
         }
 
         GGML_ASSERT(buf_size == 0);
+        rinfos.clear();
     }
 
     void read(void * dst, size_t size) override {
@@ -17019,7 +17031,9 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
     gdn_fold_wait(); // [FOLDAHEAD]
     llama_io_read_host io(src, size);
     try {
-        return state_read_data(io);
+        const size_t consumed = state_read_data(io);
+        io.finish();
+        return consumed;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
         io.discard();
@@ -17591,7 +17605,9 @@ size_t llama_context::state_seq_set_data(llama_seq_id          seq_id,
         llama_seq_id seq_id_read;
         io->read(&seq_id_read, sizeof(seq_id_read));
 
-        return state_seq_read_data(*io, seq_id, flags);
+        const size_t consumed = state_seq_read_data(*io, seq_id, flags);
+        io->finish();
+        return consumed;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
         io->discard();
