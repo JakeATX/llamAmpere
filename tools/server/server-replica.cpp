@@ -481,8 +481,9 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
             const bool auto1_base = tsplit_auto1_env_enabled() && auto1_params_ok(base_params) && !auto1_rpc_registered() &&
                     auto1_gpus_matched(tsplit_auto1_gpu_info(gpus));
             if (auto1_base && !auto1_model_ok(base_params.model.path, arch, &looped) && looped) {
-                // looped-core file (more than one pass): -sm tensor refuses it and the default layer split does not fit it
-                // (pass slots are placed by slot index while they share the core weights), so run it on one GPU when it fits
+                // looped-core file (more than one pass): -sm tensor refuses it; one slot on one GPU is the measured looped path
+                // (no cross-card hop per pass), so use it when it fits; otherwise keep the layer split (pass slots follow their
+                // core layer's device, LOOPSPLIT)
                 common_params p1 = base_params;
                 p1.devices = { gpus.front(), nullptr };
                 p1.split_mode = LLAMA_SPLIT_MODE_NONE;
@@ -490,8 +491,12 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
                     plan.global_params.split_mode = LLAMA_SPLIT_MODE_NONE;
                     plan.global_params.devices = { gpus.front(), nullptr };
                     plan.reason = string_format("single slot, looped-core file (%s) fits one GPU: running on %s only "
-                                                "(-sm tensor does not support looped files yet; -sm layer to override)",
+                                                "(-sm tensor does not support looped files yet; -sm layer spreads it over the GPUs)",
                                                 arch.c_str(), ggml_backend_dev_name(gpus.front()));
+                    SRV_INF("%s\n", plan.reason.c_str());
+                } else {
+                    plan.reason = string_format("single slot, looped-core file (%s) does not fit one GPU at this context: layer split",
+                                                arch.c_str());
                     SRV_INF("%s\n", plan.reason.c_str());
                 }
                 return plan;
