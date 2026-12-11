@@ -45,7 +45,9 @@ Under `--split-mode tensor` the head lives on the Meta device (sharded across th
 is kept there by default: `LLAMA_TSPLIT_BACKEND_SAMPLER` (MTP draft sampler on one card) and `LLAMA_TSPLIT_DRAFT_VOCAB`
 are on unless set to `0` (kill switches; either one at `0` makes the draft score the full sharded head). The shortlisted head rows are copied (raw bytes, same type) into a plain tensor on the sampler card
 (about 98 MiB for the 24,576-row Qwen3.8-27B list with a Q6_K head), the draft scores it there and the backend sampler
-reads the logits on the same card. Plain row types only (no EXL3 / AI+ heads, no Hadamard-rotated or scaled head); the
+reads the logits on the same card. Plain row types, plus AI65NL / AI8H heads: their shortlisted rows are decoded from
+the 16-row slabs into a Q6_K head (Q4_0 with `LLAMA_DRAFT_HEAD_Q4=1`) with no hot slots, as on one card (no EXL3 or other
+AI+ heads, no Hadamard-rotated or scaled head); the
 in-graph MTP chain keeps the full head. Look for the `[TSPLITVOCAB]` lines in the log (WARN level).
 
 ## Adaptive tail (`--spec-draft-vocab-hot`)

@@ -3704,14 +3704,14 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
             why = "the map has as many rows as the head";
         } else if (!ggml_is_contiguous(head) || ggml_n_dims(head) != 2) {
             why = "head is not a contiguous matrix";
+        } else if (head_model->no_alloc()) {
+            why = "the head is not allocated (fit pass)";
         } else if (ai_head && (head->ne[1] % 16 != 0 || llama_ai_slab_nbytes(head->type, head->ne[0]) == 0 ||
                 !llama_draft_compact_type_ok(ai_ct, head->ne[0]))) {
             why = "AI+ head is not whole 16-row slabs of a compact-head row length";
-        } else if (ai_head) {
-            // decoded below
-        } else if (ggml_get_type_traits(head->type)->to_float == nullptr || ggml_exl3_bits(head->type) != 0 ||
+        } else if (!ai_head && (ggml_get_type_traits(head->type)->to_float == nullptr || ggml_exl3_bits(head->type) != 0 ||
                 ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 || llama_draft_vocab_aif_head(head->type) ||
-                (head_model->arch == LLM_ARCH_QWEN4EXP && llama_is_ai_slab_type(head->type))) {
+                (head_model->arch == LLM_ARCH_QWEN4EXP && llama_is_ai_slab_type(head->type)))) {
             why = "head type has no plain rows (EXL3 / AI+ slabs)";
         } else if (head_model->hadamard_rotations.count(head) || head_model->hadamard_inverses.count(head)) {
             why = "the output head is Hadamard-rotated";
@@ -3759,6 +3759,11 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                 throw std::runtime_error("draft vocabulary map: building the tensor-split AI+ shortlist head failed");
             }
             ggml_backend_tensor_set(draft_vocab.compact, rows.data(), 0, rows.size());
+            llama_fnv1a64 rh;
+            rh.add(rows.data(), rows.size());
+            // same hash as the one-card "compact draft head ... rows fnv64" line for the same file, map and row type
+            LLAMA_LOG_WARN("%s: [TSPLITVOCAB] %s shortlist head rows fnv64 %016llx\n", __func__, ggml_type_name(ct),
+                    (unsigned long long) rh.h);
         } else if (use_q4) {
             const int n_thr = std::max(1, (int) std::min<uint32_t>(cparams.n_threads_batch, 16));
             llama_draft_compact_upload_converted(head, draft_vocab.compact, map.ids.data(), n_sel, n_thr);
