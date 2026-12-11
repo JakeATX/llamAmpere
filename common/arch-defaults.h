@@ -63,6 +63,9 @@ int32_t common_arch_fit_target_mib(const std::string & arch);
 
 // set the env values of the arch row that are not set yet (before the model load); remembers which were the user's
 void common_arch_defaults_apply(const common_params & params);
+// undo the once-per-process latch of common_arch_defaults_apply() after a caller that applied it early (an in-process
+// fit probe) has put the environment back: the next apply decides again from the restored environment
+void common_arch_defaults_rearm();
 bool common_arch_defaults_env_is_user(const char * name);
 void common_arch_defaults_sync_spec(common_params & params);
 size_t common_arch_target_gpu_count(const common_params & params);

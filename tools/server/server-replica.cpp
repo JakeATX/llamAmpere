@@ -632,24 +632,26 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
                 // the layer split. Scope: exactly 2 matched local GPUs (as AUTO1), nothing pinned, all layers on GPU. The
                 // probe sees the drafter the load will use: the family default first (DFlash 2 companion or the MTP head),
                 // then the MTP fallback the load-time fit takes when DFlash 2 does not fit (same order as the replica path);
-                // the environment it touches is restored when the model does not fit.
+                // the environment the probe touches is restored on both outcomes.
                 common_params p1 = base_params;
                 p1.devices = { gpus.front(), nullptr };
                 p1.split_mode = LLAMA_SPLIT_MODE_NONE;
                 // the arch env defaults (GGML_CUDA_Q4P_*, fused HC, ...) must be in place before the probe builds any graph:
                 // several kernels latch their flag in a static on first read, and a probe that ran first left them off for
                 // the whole process (OG35C: decode graph 4881 vs 4308 nodes, fused kernels off, ~0.75x of one card). The
-                // apply runs once per process; it gets the one-GPU params with the drafter resolved (on a copy, env put back)
-                // so its spec rows see the same drafter as the load. The snapshot is taken after it, so the does-not-fit
-                // restore keeps the arch defaults and drops only what the probe set.
+                // apply gets the one-GPU params with the drafter resolved (on a copy, env put back) so its spec rows see the
+                // same drafter as the load. After the probe the environment goes back to exactly what it was before the
+                // early apply, and the apply is re-armed, on both outcomes: the load applies the table at its usual point,
+                // after the spec defaults have read the environment (OG35D: an early LLAMA_SPEC_COPY_FIRST=4 cut the DFlash 2
+                // copy-first span from 7 to 4, a different reply than one card). The statics the probe latched hold the
+                // same table values the load sets again (the values do not depend on the GPU count on 24 GB cards).
+                const auto env_pre = onegpu_env_snapshot();
                 {
-                    const auto env_pre = onegpu_env_snapshot();
                     common_params pa = p1;
                     common_speculative_apply_model_default(pa);
                     onegpu_env_restore(env_pre);
                     common_arch_defaults_apply(pa);
                 }
-                const auto env_before = onegpu_env_snapshot();
                 const bool spec_ok = common_speculative_apply_model_default(p1);
                 bool fits = spec_ok && common_fit_probe_single_gpu_replica(p1);
                 if (spec_ok && !fits && p1.speculative.auto_qwen4_dflash2) {
@@ -657,9 +659,8 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
                     common_speculative_fallback_qwen4_mtp(p1m);
                     fits = common_fit_probe_single_gpu_replica(p1m);
                 }
-                if (!fits) {
-                    onegpu_env_restore(env_before);
-                }
+                onegpu_env_restore(env_pre);
+                common_arch_defaults_rearm();
                 if (fits) {
                     // the same parameters as -sm none -mg 0 (device list left empty), the path OG35C measured identical to a
                     // one-card run
