@@ -46477,6 +46477,25 @@ static void add_inkdense_cases(std::vector<std::unique_ptr<test_case>> & tc) {
 
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // SJKV128 profile cases (SJKV128_PROF_CASES=1; perf mode, for nsys/ncu): Nanbeige4.3-3B attention at ~100K depth (48 q heads,
+    // 8 KV heads of 128 = 4 SJ head pairs). Verify width 4 and prefill ubatch 1024: q8_0 K/V (filter kv=100352), the SJ split half
+    // (plain GQA-6 node, zero q half; route=prof_split), the unsplit pair node (route=prof_pair) and the pair prefill (D128 route).
+    if (getenv("SJKV128_PROF_CASES") && atoi(getenv("SJKV128_PROF_CASES")) != 0) {
+        for (int64_t nb : {4, 1024}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, 100352, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32,
+                    GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        }
+        auto * ts = new test_flash_attn_ext_sj_kvarn(4, 24, 4, 780, 512, false, false, GGML_TYPE_TQ6_0, 128, true,
+                GGML_TYPE_F32, 4, 4, 0, 0, 0);
+        ts->split_side = 0; ts->route_tag = "prof_split";
+        test_cases.emplace_back(ts);
+        for (int64_t n_q : {4, 1024}) {
+            auto * tp = new test_flash_attn_ext_sj_kvarn(n_q, 48, 4, 780, n_q == 4 ? 512 : 1100, false, false, GGML_TYPE_TQ6_0, 128, true,
+                    GGML_TYPE_F32, 4, 4, 0, 0, 0);
+            tp->inksj = tp->d128 = tp->basis128 = true; tp->route_tag = "prof_pair";
+            test_cases.emplace_back(tp);
+        }
+    }
     // [SJPF512] GGML_TEST_SJPF512_PERF=1: Gemma 4 31B global-layer prefill attention (32 q heads, 4 KV heads, ub 4096, ~32K KV)
     // at D 512 and D 256 (control: the expand-once route), SJ-KVaRN 4/4 (q8_0 staging) vs plain q8_0 and f16 KV.
     if (getenv("GGML_TEST_SJPF512_PERF") != nullptr) {
