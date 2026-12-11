@@ -13,7 +13,11 @@
 // probability of a drawn token at a slot not yet kept), so the draft length stays a stopping time of the drafter's
 // own draws and exact verification keeps the target distribution. The 9-16 row verify itself runs on whatever
 // verify path the target has (e.g. the wide verify attention, GGML_SJKVARN_WIDE_VERIFY=1).
-// The adaptive depth controller is fed and bounded at the base depth, so it behaves as with --spec-draft-n-max = base.
+// The adaptive depth controller is fed and bounded at the base depth, so it behaves as with --spec-draft-n-max = base
+// (not fully: the opt-in TPM depth picker (LLAMA_SPEC_TPM=1) and the server's cost-depth controllers still see the
+// full n_max, and recurrent snapshots are sized by n_max, so a deep config costs VRAM even when no round goes deep).
+// Only the sequential one-head MTP drafter takes the deep pass; chain / multi-head / same-position / CDEPTH /
+// Q4S-PIPESTOP modes turn it off with a warning.
 
 #include <cstdio>
 #include <cstdlib>

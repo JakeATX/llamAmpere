@@ -5171,6 +5171,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         verify_h_rows.assign(n_seq, 0);
         verify_h_on_dev.assign(n_seq, 0);
         verify_h_col_override.assign(n_seq, -1);
+
+        if (d16.on && (chain_graph || chain_heads || same_position_draft || cdepth || pipestop_on)) {
+            // [DEEP16] only the sequential one-head drafter takes the deep pass: turn it off (and restore the controller ceiling)
+            SPC_WRN("[DEEP16] never engages in this mode (chain=%d heads=%d same_pos=%d cdepth=%d pipestop=%d): DEEP16 off\n",
+                    (int) chain_graph, (int) chain_heads, (int) same_position_draft, (int) cdepth, (int) pipestop_on);
+            d16.on = false;
+            for (auto & c : adaptive_ctrl) {
+                c.reset(this->params.n_max, this->params.n_min_adaptive);
+            }
+        } else if (d16.on) {
+            if (d16.min >= (float) d16.base) {
+                SPC_WRN("[DEEP16] min est %.2f >= base %d: the estimate cannot reach it, no round goes deep\n", (double) d16.min, d16.base);
+            }
+            if (!adaptive && d16.base < this->params.n_min) {
+                SPC_WRN("[DEEP16] base %d < --spec-draft-n-min %d with fixed depth: rounds stopped at the base are dropped\n",
+                        d16.base, this->params.n_min);
+            }
+        }
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -8265,8 +8283,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         if (d16.on && d16_deep[seq_id]) {
             d16_deep[seq_id] = 0;
-            n_d16_deep_drafted += (uint64_t) n_last[seq_id];
-            n_d16_deep_acc     += (uint64_t) n_accepted;
+            if (!is_other) {
+                n_d16_deep_drafted += (uint64_t) n_last[seq_id];
+                n_d16_deep_acc     += (uint64_t) std::min<int>(n_accepted, n_last[seq_id]);
+            }
         }
 
         if (xbyte && seq_id < (llama_seq_id) xb.size()) {
