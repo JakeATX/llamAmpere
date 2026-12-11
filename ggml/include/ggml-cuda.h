@@ -143,6 +143,12 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 // ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count").
 GGML_BACKEND_API int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name);
 
+// Keep GPU clocks boosted for up to `seconds` after a request finishes using a low-priority
+// background stream; stop() blocks until no keep-warm kernel is running. Also reachable through
+// ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_keep_warm_start" / "..._stop").
+GGML_BACKEND_API void ggml_backend_cuda_keep_warm_start(int device, double seconds);
+GGML_BACKEND_API void ggml_backend_cuda_keep_warm_stop(void);
+
 #ifdef  __cplusplus
 }
 #endif
