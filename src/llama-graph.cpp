@@ -122,6 +122,15 @@ static bool llm_sched_needs_moe_f16_act_guard(ggml_backend_sched_t sched) {
     return false;
 }
 
+// [MTPKVC] LLAMA_MTP_MIXED_KVONLY=1 (default unset = off): compute only K/V for catch-up rows riding in an MTP draft batch
+bool llama_mtp_mixed_kvonly_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_MTP_MIXED_KVONLY");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 // llamAmpere: K/V cache types whose FA paths do not implement kv_rows (ggml_flash_attn_ext_rows)
 static bool llm_graph_kv_type_is_turbo(ggml_type t) {
     return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0 ||
@@ -2684,7 +2693,10 @@ void llm_graph_result::reset() {
     params = {};
 
     inputs.clear();
-    mtp_device_input = false;
+    mtp_device_input  = false;
+    mtp_mixed_kvonly  = false;
+    mtp_mixed_catchup = 0;
+    mtp_mixed_outputs = 0;
     fused_nodes.clear();
     hdmd_inputs.clear();
 
@@ -6239,7 +6251,9 @@ void llm_graph_context::build_attn_store(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * k_cur,
         ggml_tensor * v_cur,
-            int       il) const {
+            int       il,
+        ggml_tensor * k_idxs,
+        ggml_tensor * v_idxs) const {
     // same rotations, expand order and stores as build_attn, so the cache bytes match it
     if (inp->self_k_rot[il]) {
         k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
@@ -6284,8 +6298,8 @@ void llm_graph_context::build_attn_store(
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
 
-    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, inp->get_k_idxs(), il));
-    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, inp->get_v_idxs(), il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs ? k_idxs : inp->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs ? v_idxs : inp->get_v_idxs(), il));
 }
 
 // the same rotation build_attn applies below, step for step, so the cache bytes and the FA node match it
@@ -6391,6 +6405,86 @@ static ggml_tensor * build_attn_scale_kv_output(
     if (ggml_tensor * scale = mctx->get_v_scale(il)) {
         // P*(V/s)*s = P*V.
         cur = ggml_mul(ctx, cur, scale);
+    }
+
+    return cur;
+}
+
+// [MTPKVC] query + attention read half of build_attn(llm_graph_input_attn_kv *), paired with build_attn_store
+ggml_tensor * llm_graph_context::build_attn_read(
+        llm_graph_input_attn_kv * inp,
+        ggml_tensor * q_cur,
+        ggml_tensor * kq_mask,
+            float     kq_scale,
+            int       il) const {
+    if (inp->self_k_rot[il]) {
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
+    }
+
+    const auto * mctx_cur = inp->mctx;
+
+    const bool is_sj_kvarn = inp->self_sj_kvarn_desc != nullptr;
+    const auto * sj_wush = is_sj_kvarn ? mctx_cur->get_sj_wush(il) : nullptr;
+    const bool sj_swa_plain = is_sj_kvarn && sj_wush == nullptr && mctx_cur->is_sj_kvarn_swa() &&
+        mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 && inp->sj_kvarn_n_kv_streams.size() <= 1 &&
+        inp->lsa_cell_pos == nullptr && inp->lsa_streams.empty() && inp->lsa_kq_mask == nullptr &&
+        !cparams.training && cparams.flash_attn && llm_sj_swa_plain_enabled() &&
+        llm_sj_swa_plain_type_ok(mctx_cur->type_k(), mctx_cur->type_v());
+    const bool sj_kvarn_fused_rot = is_sj_kvarn && !sj_swa_plain && sj_wush == nullptr &&
+        mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 && ggml_sj_kvarn_fused_rot_enabled();
+
+    if (is_sj_kvarn) {
+        GGML_ASSERT(!mctx_cur->sj_kvarn_kunrot() && "LLAMA_INKKV_KUNROT: Inkling pair path only");
+        GGML_ASSERT(q_cur->ne[0] == 256 || q_cur->ne[0] == 512);
+        if (!sj_kvarn_fused_rot && !ggml_is_contiguous(q_cur)) {
+            q_cur = ggml_cont(ctx0, q_cur);
+        }
+        const int group = mctx_cur->get_sj_kvarn().body_type == GGML_TYPE_TURBO4_0 ? 128 : 256;
+        if (sj_wush) {
+            q_cur = llm_graph_sj_wush_apply(ctx0, q_cur, sj_wush->aq);
+            cb(q_cur, "q_sj_kvarn_rot", il);
+        } else if (!sj_kvarn_fused_rot) {
+            q_cur = ggml_turbo_wht(ctx0, q_cur, 0, group, nullptr);
+            cb(q_cur, "q_sj_kvarn_rot", il);
+        }
+    }
+
+    if (ggml_tensor * scale = mctx_cur->get_k_scale(il)) {
+        q_cur = ggml_mul(ctx0, q_cur, scale);
+    }
+
+    ggml_build_forward_expand(gf, q_cur);
+
+    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+    GGML_ASSERT(k->ne[3] == 1 && v->ne[3] == 1);
+
+    if (is_sj_kvarn) {
+        if (sj_swa_plain) {
+            GGML_ASSERT(kq_mask != nullptr && inp->self_attn_mask.rows == nullptr);
+            const ggml_tensor * mask_src = kq_mask->view_src ? kq_mask->view_src : kq_mask;
+            const int64_t n_kv = kq_mask->type == GGML_TYPE_I32 ? mask_src->op_params[0] : kq_mask->ne[0];
+            k = llm_sj_swa_plain_rows(ctx0, k, n_kv);
+            v = llm_sj_swa_plain_rows(ctx0, v, n_kv);
+            sj_kvarn_pending = {};
+            sj_kvarn_pending.swa_plain = true;
+        } else {
+            build_attn_sj_kvarn_pend(inp, sj_kvarn_fused_rot, il);
+        }
+    }
+
+    q_cur = build_attn_turbo_q(q_cur, k, mctx_cur);
+
+    ggml_tensor * cur = build_attn_mha(q_cur, k, v, nullptr, kq_mask, nullptr, nullptr, nullptr, 0, kq_scale, il);
+    cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
+    cb(cur, "kqv_out", il);
+
+    GGML_ASSERT(sj_kvarn_pending.body == nullptr && "SJ-KVaRN cache requires the flash-attention path");
+
+    cur = build_attn_turbo_v_out(cur, v, il);
+
+    if (inp->self_v_rot[il]) {
+        cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
     }
 
     return cur;

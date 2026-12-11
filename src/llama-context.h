@@ -1154,6 +1154,12 @@ private:
     size_t   vg_free0        = 0;
     uint64_t           backend_buf_exp_epoch = 0; // ggml_backend_sched_get_alloc_epoch when backend_buf_exp_size was taken
 
+    // [MTPKVC] mixed MTP graph counters (printed at context destruction when nonzero)
+    uint64_t n_mtp_mixed_builds       = 0;
+    uint64_t n_mtp_mixed_evals        = 0;
+    uint64_t n_mtp_mixed_catchup_rows = 0;
+    uint64_t n_mtp_mixed_output_rows  = 0;
+
     // [B1] layer-major prefill (LLAMA_B1=1, opt-in; see llama-b1.h). Declared after the backends so it is
     // destroyed first; the destructor also resets it explicitly.
     std::unique_ptr<llama_b1> b1;

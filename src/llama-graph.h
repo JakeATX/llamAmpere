@@ -37,6 +37,9 @@ bool llama_wstable_graph(int64_t n_tokens, const char * what);
 #define LLAMA_WSTABLE_GROUP     256u
 bool llama_wstable_group(int64_t n_tokens, const char * what);
 
+// [MTPKVC] LLAMA_MTP_MIXED_KVONLY=1 (default unset = off): compute only K/V for catch-up rows riding in an MTP draft batch
+bool llama_mtp_mixed_kvonly_enabled();
+
 // Maps a folded model weight to the activation-side transform applied
 // immediately before the matmul: optional sign flip, then the normalized
 // blockwise Hadamard rotation.
@@ -1540,6 +1543,19 @@ struct llm_graph_params {
             }
         }
 
+        // [MTPKVC] (flag on only, so flag-off reuse is unchanged) mixed MTP graphs bake which rows are outputs into the graph topology
+        if (gtype == LLM_GRAPH_TYPE_DECODER_MTP && n_outputs > 0 && n_outputs < ubatch.n_tokens && llama_mtp_mixed_kvonly_enabled()) {
+            if (!ubatch.data || !other.ubatch.data || !ubatch.output || !other.ubatch.output) {
+                return false;
+            }
+
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                if ((ubatch.output[i] != 0) != (other.ubatch.output[i] != 0)) {
+                    return false;
+                }
+            }
+        }
+
         // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
         if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset || cparams.dspark_walk != other.cparams.dspark_walk ||
             cparams.dspark_ids_out != other.cparams.dspark_ids_out || cparams.dspark_sample_k != other.cparams.dspark_sample_k ||
@@ -1690,6 +1706,9 @@ public:
 
     std::vector<llm_graph_input_ptr> inputs;
     bool mtp_device_input = false; // fork: device-input and host-input allocations cannot share a graph
+    bool mtp_mixed_kvonly = false; // [MTPKVC] this graph ran the mixed catch-up K/V-only + output-only MTP path
+    int64_t mtp_mixed_catchup = 0;
+    int64_t mtp_mixed_outputs = 0;
 
     std::map<std::pair<const ggml_tensor *, const ggml_tensor *>, ggml_tensor *> hdmd_inputs;
 
@@ -2394,10 +2413,22 @@ struct llm_graph_context {
                     int   il) const;
 
     // [#91] the K/V store half of the build_attn above, for graphs whose attention output nothing reads
+    // optional k_idxs/v_idxs override the full-batch index tensors (e.g. for a row slice in chained MTP)
     void build_attn_store(
             llm_graph_input_attn_kv * inp,
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
+                    int   il,
+            ggml_tensor * k_idxs = nullptr,
+            ggml_tensor * v_idxs = nullptr) const;
+
+    // [MTPKVC] the query + attention read half of build_attn above, paired with an earlier build_attn_store:
+    // attends q_cur (a subset of rows) against the already-updated single-stream KV cache using kq_mask
+    ggml_tensor * build_attn_read(
+            llm_graph_input_attn_kv * inp,
+            ggml_tensor * q_cur,   // [n_embd_head_q, n_head_q, n_q]
+            ggml_tensor * kq_mask, // [n_kv_or_words, n_q, 1, 1]
+                  float   kq_scale,
                     int   il) const;
 
     // SJ-KVaRN steps of build_attn above, for model graphs that store K/V and call build_attn_mha themselves

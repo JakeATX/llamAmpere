@@ -3221,6 +3221,11 @@ llama_context::~llama_context() {
                 (unsigned long long) mtp_pipe.n_cancel, mtp_pipe.failed ? ", stopped after a timeout" : "");
     }
     perf_print_gdn_state_dst(__func__);
+    if (n_mtp_mixed_evals > 0 || n_mtp_mixed_builds > 0) {
+        LLAMA_LOG_WARN("[MTPKVC] mixed MTP graph summary: builds=%llu, evals=%llu, catchup_rows=%llu, output_rows=%llu\n",
+                (unsigned long long) n_mtp_mixed_builds, (unsigned long long) n_mtp_mixed_evals,
+                (unsigned long long) n_mtp_mixed_catchup_rows, (unsigned long long) n_mtp_mixed_output_rows);
+    }
     ub_loan_end();
     if (auto * kv = llama_sj_kvarn_cache(memory.get())) {
         kv->scratch_cancel();
@@ -5261,6 +5266,31 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
         n_nodes_tg         = ggml_graph_n_nodes(gf);
         n_inputs_tg        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_tg = this->n_input_tensors;
+    }
+
+    // [MTPKVC] reserve the worst-case mixed MTP graph (defer_max = 64 catch-up rows + output rows)
+    if (!cparams.training && llama_mtp_mixed_kvonly_enabled() &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+            model.arch == LLM_ARCH_QWEN35 &&
+            !cparams.mtp_chain &&
+            !cparams.embeddings &&
+            (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) &&
+            (cparams.n_seq_max == 1 || cparams.kv_unified)) {
+        const uint32_t n_mix_out = sampling.samplers.empty()
+                ? std::min(n_seqs, cparams.n_outputs_max)
+                : std::min<uint32_t>(1u, cparams.n_outputs_max);
+        const uint32_t n_mix_tok = std::min<uint32_t>(n_tokens, (uint32_t) (64ull + n_mix_out));
+        if (n_mix_out > 0 && n_mix_tok > n_mix_out) {
+            std::vector<size_t> mix_sizes(model.no_alloc() ? backend_ptrs.size() : 0);
+            auto * gf = graph_reserve(n_mix_tok, 1, n_mix_out, mctx.get(), model.no_alloc(),
+                    mix_sizes.empty() ? nullptr : mix_sizes.data());
+            if (!gf) {
+                throw std::runtime_error("failed to allocate compute mixed MTP buffers");
+            }
+            for (size_t i = 0; i < mix_sizes.size(); ++i) {
+                backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], mix_sizes[i]);
+            }
+        }
     }
 
     const char * verify_env = getenv("LLAMA_RESERVE_VERIFY_ROWS");
@@ -9087,6 +9117,10 @@ build_graph:
         if (gf_res_prev_active == nullptr) {
             plan_res.fill(nullptr);
         }
+        const bool mtp_mixed_slot = llama_mtp_mixed_kvonly_enabled() &&
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                model.arch == LLM_ARCH_QWEN35 && !cparams.mtp_chain &&
+                n_outputs > 0 && n_outputs < ubatch.n_tokens;
         int want = want_slot;
         if (use_vgraph) {
             const bool verify = ubatch.n_tokens >= 2 && ubatch.n_tokens <= LLAMA_PLAN_SLOTS_MAX && n_outputs == ubatch.n_tokens;
@@ -9136,6 +9170,12 @@ build_graph:
                 want = 7 + (int) ubatch.n_tokens;
             } else if (want_slot == 1 && ubatch.token && cparams.dspark_walk >= 2 && cparams.dspark_walk <= 7) {
                 want = cparams.dspark_walk;
+            }
+        } else if (mtp_mixed_slot) {
+            // [MTPKVC] keep mixed catch-up+draft graphs (slots 2..15 by n_catchup) apart from pure 1-row drafts (slot 1)
+            const int n_catchup = (int) (ubatch.n_tokens - n_outputs);
+            if (n_catchup >= 1 && n_catchup <= LLAMA_PLAN_SLOTS_MAX - 2) {
+                want = 1 + n_catchup;
             }
         }
         if (ggml_backend_sched_plan_select(sched.get(), want)) {
@@ -9328,6 +9368,9 @@ build_graph:
                 }
             }
         }
+        if (res->mtp_mixed_kvonly) {
+            n_mtp_mixed_builds++;
+        }
     }
 
     if (mtp_scratch_active && ggml_backend_dev_type(ggml_backend_get_device(mtp_scratch_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
@@ -9367,6 +9410,12 @@ build_graph:
         }
     };
     bool compute_peer_synced = false;
+
+    if (res->mtp_mixed_kvonly) {
+        n_mtp_mixed_evals++;
+        n_mtp_mixed_catchup_rows += (uint64_t) res->mtp_mixed_catchup;
+        n_mtp_mixed_output_rows  += (uint64_t) res->mtp_mixed_outputs;
+    }
 
     bookkeep_stage.next(bookkeep_perf ? &bookkeep_perf->set_inputs_host_us : nullptr);
     // [Q4S-WIN] Drain our own prior async MTP compute (e.g. kv_only catch-up on ctx->stream())
@@ -14538,8 +14587,14 @@ ggml_cgraph * llama_context::graph_reserve(
     // fork: ARG2 (bl/arg2-tailchunk 410568fae) - every arch's chained MTP batch puts catch-up rows before the
     // output chain (Qwen35 too, not only Qwen4exp); a generic outputs-first mask made Qwen35 reserve all rows
     // as chain steps after a restored prompt tail and exhausted graph metadata.
-    if (qwen_chain || (cparams.mtp_chain && n_seqs == 1)) {
-        // fork: Chain outputs follow the catch-up prefix, unlike generic reserve outputs.
+    const bool qwen_mixed_reserve = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+            model.arch == LLM_ARCH_QWEN35 &&
+            !cparams.mtp_chain &&
+            n_outputs > 0 && n_outputs < n_tokens &&
+            (n_seqs == 1 || cparams.kv_unified) &&
+            llama_mtp_mixed_kvonly_enabled();
+    if (qwen_chain || (cparams.mtp_chain && n_seqs == 1) || qwen_mixed_reserve) {
+        // fork: Chain / mixed-MTP outputs follow the catch-up prefix, unlike generic reserve outputs.
         for (uint32_t i = 0; i < n_tokens; ++i) {
             ubatch.output[i] = i >= n_tokens - n_outputs;
         }
@@ -16181,7 +16236,7 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
     // its row counts, in stream order (no host wait, no mask copy). Otherwise its host buffer is filled now and the normal copy follows.
     const bool nk_dev_mask = llama_nk_dev_mask_enabled();
     if ((llama_kq_mask_device_enabled() || nk_dev_mask) && src->type == GGML_TYPE_F16) {
-        if (src->view_src != nullptr) {
+        if (src->view_src != nullptr && !(llama_mtp_mixed_kvonly_enabled() && lctx->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !lctx->cparams.mtp_chain)) {
             // a view of a deferred mask (row chunks, per-stream nodes): the record is keyed on the whole tensor, so
             // fill its host bytes before any part of it is copied (no-op without a pending record)
             llama_kq_mask_deferred_fill_host(src->view_src);
