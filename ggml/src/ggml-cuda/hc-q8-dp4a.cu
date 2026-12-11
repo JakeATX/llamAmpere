@@ -1567,14 +1567,19 @@ void ggml_cuda_q4_hc_q8_dp4a_down(ggml_backend_cuda_context & ctx, ggml_tensor *
         if (act_slot < 0) {
             hctc::act_slot_invalidate(ctx, d_slot, dst);
         }
-        // [P35-HCDPF] GGML_CUDA_P35_HCD_PF=1 (default off): stage 0 prefetches the stage-1 weights into L2 (same bits).
-        static const bool p35_hcd_pf = [] {
+        // [P35-HCDPF] GGML_CUDA_P35_HCD_PF=<min T> (default unset/0 = off): stage 0 prefetches the stage-1 weights into L2 when
+        // T >= min T (same bits). B14 (RTX 3090 bench): -0.31/-0.51/-0.64 us per call at T=3/4/5..8, but +0.05 at T=2 and +1.03 at
+        // T=1 (only 4*T stage-0 CTAs issue all ~18K line prefetches), so 3 is the useful setting; 1 = every width.
+        static const int p35_hcd_pf_min_t = [] {
             const char * e = getenv("GGML_CUDA_P35_HCD_PF");
-            return e != nullptr && atoi(e) == 1;
+            const int v = e ? atoi(e) : 0;
+            return (v >= 1 && v <= 8) ? v : 0;
         }();
+        const bool p35_hcd_pf = p35_hcd_pf_min_t > 0 && T >= p35_hcd_pf_min_t;
         static std::atomic<bool> logged_pf{false};
         if (p35_hcd_pf && !logged_pf.exchange(true)) {
-            GGML_LOG_INFO("[Q4-HC-Q8-TC] P35-HCDPF=1 hc down stage 0 prefetches stage-1 weights into L2 (T=%d)\n", T);
+            GGML_LOG_INFO("[Q4-HC-Q8-TC] P35-HCDPF=%d hc down stage 0 prefetches stage-1 weights into L2 for T >= %d (first T=%d)\n",
+                    p35_hcd_pf_min_t, p35_hcd_pf_min_t, T);
         }
         const char *  pf_w0 = (const char *) wd->data;
         const int64_t pf_n0 = (int64_t) R * wd->nb[1];
