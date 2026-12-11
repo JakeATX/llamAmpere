@@ -862,7 +862,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // [TSP35-POOL8] GGML_CUDA_TS_AR_POOL=<n>: n-slot event-wait pool (cudaStreamWaitEvent slot guard, no host wait); unset or
     // 0/off = legacy 2-slot ring whose host cudaEventSynchronize blocks on every AllReduce once it wraps. llama sets it to 8
     // for one-slot Qwen4 MoE (qwen4exp) -sm tensor contexts, where that host wait capped how far the host could queue ahead
-    // (PROF35: 140 host event syncs per round). Not a global default: 27B 24dense is GPU-bound there and read -2.5% with it.
+    // (PROF35: 140 host event syncs per round). Not a global default: 27B 24dense read -2.5% with it (one copy-heavy screen seed).
     const int64_t req_pool = [] {
         const char * v = getenv("GGML_CUDA_TS_AR_POOL");
         if (v != nullptr && (strcmp(v, "off") == 0 || strcmp(v, "no") == 0 || strcmp(v, "false") == 0)) {
