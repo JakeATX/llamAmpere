@@ -299,6 +299,11 @@ static void common_speculative_apply_file_default(common_params & params, const 
         LOG_INF("speculative: %s drafter %s not applied: %s=0 (drafting off)\n", arch.c_str(), row.model.c_str(), row.kill_env.c_str());
         return;
     }
+    if (row.same_shape && !common_arch_model_matches_shape(arch, params.model.path)) {
+        LOG_INF("speculative: %s drafter %s not applied: the model is not the size the table row was measured on "
+                "(pass -md <file> for its own drafter)\n", arch.c_str(), row.model.c_str());
+        return;
+    }
     const std::string file = common_arch_spec_default_file(row, params.model.path);
     const size_t min_mib = common_arch_min_gpu_total_mib(params);
     const char * why_not = nullptr;

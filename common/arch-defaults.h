@@ -49,6 +49,15 @@ std::string common_arch_best_preset(const std::string & arch, bool card_24g);
 // the model shape the arch row was measured on (layers without the MTP layers, embedding size) and the row's name;
 // false = no row or no shape in it
 bool common_arch_shape(const std::string & arch, int32_t & n_layer, int32_t & n_embd, std::string & name);
+// the file at model_path is the arch row's measured model: same arch and <arch>.block_count == the row's shape n_layer
+// (only for rows whose arch has no MTP layers in the trunk, e.g. gemma4); false = other file, no row or no shape
+bool common_arch_model_matches_shape(const std::string & arch, const std::string & model_path);
+// GEMDEF (REL083 row 6): the Gemma 4 31B defaults (one slot, SJ-KVaRN 4/4 KV) apply to this run. Only the measured
+// 31B file (row shape), not --embedding, not with --kv-stream-arena-mib; slot count resolved to one: -np 1, a non-server
+// tool (one sequence), or server auto slots with no --kv-unified / --slot-ctx / --kv-unified-per-slot and
+// LLAMA_GEMMA4_ONE_SLOT not 0/off/false/no. -np N > 1 keeps F16 (a gemma4-assistant drafter cannot share an SJ cache
+// with more than one sequence).
+bool common_gemma4_one_slot_default(const common_params & params);
 
 // set the env values of the arch row that are not set yet (before the model load); remembers which were the user's
 void common_arch_defaults_apply(const common_params & params);
@@ -77,6 +86,7 @@ struct common_arch_spec_default {
     int32_t     mb_mtp = -1;   // --spec-mb-mtp: 1 on, 0 off, -1 keep
     std::string fit;        // --fit ("" = keep)
     bool        single_slot = false; // arch (non-preset) row: only at one slot (-np 1)
+    bool        same_shape = false;  // arch row: only when the target is the row's measured model (common_arch_model_matches_shape)
     std::string why;
 };
 bool common_arch_spec_default_get(const std::string & arch, common_arch_spec_default & out);

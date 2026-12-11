@@ -16,6 +16,7 @@
 #include "spec-defaults.h"
 #include "preset.h"
 #include "preset-auto.h"
+#include "arch-defaults.h"
 #include "../src/llama-ext.h" // llama_parse_moe_keep_map
 
 #include <algorithm>
@@ -586,9 +587,10 @@ static void common_ink_kv44_default(common_params & params) {
             params.kv_gpu_tokens = 0;
         }
         LOG_INF("%s: Qwen4: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 = F16)\n", __func__);
-    } else if (info.arch == "gemma4" && (info.head_k == 256 || info.head_k == 512) && info.head_k == info.head_v) {
+    } else if (info.arch == "gemma4" && info.head_k == 512 && info.head_k == info.head_v && common_gemma4_one_slot_default(params)) {
         // GEMDEF (REL083 row 6): plain Gemma 4 31B ran F16 KV x 4 slots, spilled 19 of 61 layers to the CPU and decoded
-        // 14.1 tok/s; -np 1 -ctk/-ctv sjkvarn4 = 105.4 tok/s (HOME 3090 Ti 350 W). One slot: tools/server/server.cpp.
+        // 14.1 tok/s; -np 1 -ctk/-ctv sjkvarn4 = 105.4 tok/s (HOME 3090 Ti 350 W, 32K, 1-run screen). Only at one slot
+        // and on the 31B file (common_gemma4_one_slot_default); the one-slot default itself: tools/server/server.cpp.
         params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;

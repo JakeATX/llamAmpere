@@ -122,16 +122,11 @@ static server_role_type server_role_detect(const common_params & params, server_
     return has_model ? SERVER_ROLE_INSTANCE : SERVER_ROLE_ROUTER;
 }
 
-// GEMDEF (REL083 row 6): Gemma 4 defaults to one slot like Qwen4 / Inkling 2: 4 auto slots at F16 KV do not fit a 24 GB card
-// and spilled 19 of 61 layers of the 31B to the CPU (14.1 tok/s vs 105.4 at -np 1 SJ-KVaRN 4/4, HOME 3090 Ti 350 W).
-// -np N wins; LLAMA_GEMMA4_ONE_SLOT=0 / off / false / no keeps the 4 auto slots.
-static bool server_gemma4_one_slot(const std::string & arch) {
-    if (arch != "gemma4") {
-        return false;
-    }
-    std::string v = common_get_env("LLAMA_GEMMA4_ONE_SLOT");
-    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
-    return !(v == "0" || v == "off" || v == "false" || v == "no");
+// GEMDEF (REL083 row 6): Gemma 4 31B defaults to one slot like Qwen4 / Inkling 2: 4 auto slots at F16 KV do not fit a 24 GB
+// card and spilled 19 of 61 layers to the CPU (14.1 tok/s vs 105.4 at -np 1 SJ-KVaRN 4/4, HOME 3090 Ti 350 W, 32K, 1-run
+// screen). -np N wins; LLAMA_GEMMA4_ONE_SLOT=0 / off / false / no keeps the 4 auto slots (common/arch-defaults.cpp).
+static bool server_gemma4_one_slot(const std::string & arch, const common_params & params) {
+    return arch == "gemma4" && common_gemma4_one_slot_default(params);
 }
 
 static const char * server_one_slot_name(const std::string & arch) {
@@ -156,7 +151,7 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             const bool single_slot_arch_default =
                     !params.n_parallel_explicit && !params.kv_unified_set &&
                     params.slot_ctx.empty() && params.kv_unified_per_slot <= 0 &&
-                    (arch == "qwen4exp" || arch == "inkling2" || arch == "inkling2_loop" || server_gemma4_one_slot(arch) ||
+                    (arch == "qwen4exp" || arch == "inkling2" || arch == "inkling2_loop" || server_gemma4_one_slot(arch, params) ||
                      (arch == "nanbeige" && common_speculative_file_default_will_load(params, arch)));
             if (single_slot_arch_default) {
                 params.n_parallel = 1;
@@ -883,7 +878,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
         const std::string arch = !params.model.path.empty() ? common_arch_of_model(params.model.path) : std::string();
         if (!params.n_parallel_explicit && params.n_parallel == common_params::n_parallel_auto_slots &&
                 !params.kv_unified_set && params.slot_ctx.empty() && params.kv_unified_per_slot <= 0 &&
-                (arch == "qwen4exp" || arch == "inkling2" || arch == "inkling2_loop" || server_gemma4_one_slot(arch) ||
+                (arch == "qwen4exp" || arch == "inkling2" || arch == "inkling2_loop" || server_gemma4_one_slot(arch, params) ||
                  (arch == "nanbeige" && common_speculative_file_default_will_load(params, arch)))) {
             params.n_parallel = 1;
             SRV_INF("%s: n_parallel defaults to 1 slot after model resolution (pass -np N for multiple concurrent users)\n",
