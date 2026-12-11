@@ -23363,7 +23363,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         return result;
     }
 
-    bool run_whole_graph() override { return rot == 2 || data_case != 0 || (ns > 1 && !ms_single) || packed_pair || lse_out || inksj; } // lse: output is CONCAT(out, lse), time the FA too
+    bool run_whole_graph() override { return rot == 2 || data_case != 0 || (ns > 1 && !ms_single) || packed_pair || lse_out || inksj || split_side >= 0; } // lse: output is CONCAT(out, lse), time the FA too
     // Repeat the producer attention nodes each time, as well as the final CONCAT.
     bool perf_whole_graph() override { return (ns > 1 && !ms_single) || (ms_single && lse_out); }
     const char * required_fusion() override {
