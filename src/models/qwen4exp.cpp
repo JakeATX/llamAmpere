@@ -3170,7 +3170,72 @@ void llama_model_qwen4exp::graph::build_qsa_store(
     }
 
     // pool only the blocks this ubatch completes or regroups
-    GGML_ASSERT(!mctx_hyb->has_pool_q8_rot() && "LLAMA_QSA_POOL_Q8_ROT requires fused GGML_OP_QSA_POOL_UPDATE");
+    if (mctx_hyb->has_pool_q8_rot()) {
+        // [QSAHOSTROT] Q8_0 + WHT-128 pooled keys (default on at >= 1M ctx) but the fused op cannot read the raw history
+        // in place, e.g. raw history in host memory the pool's device cannot map (2-GPU layer split at 1M). Copy only
+        // the member rows this ubatch names off the raw backend (F16 -> F32 -> F16 is exact), then run the same fused
+        // op on that dense copy with identity indices: every live pool slot gets the same bytes as the in-place path.
+        // pad_neg1 padding is safe here: padded members name raw cell 0 and the fused op skips rep -1.
+        GGML_ASSERT(rp.type != GGML_ROPE_TYPE_VISION && "LLAMA_QSA_POOL_Q8_ROT: fused pool update has no vision RoPE");
+        GGML_ASSERT(kpool_cache.get_key_gate()->type == GGML_TYPE_F16);
+        static std::atomic<int> logged{-1}; // once per log epoch: the fit step mutes its pass
+        const int log_epoch = ggml_log_once_epoch();
+        if (logged.exchange(log_epoch, std::memory_order_relaxed) != log_epoch) {
+            LLAMA_LOG_INFO("%s: [QSAHOSTROT] layer %d: fused pool update cannot read the raw key history in place "
+                    "(fused=%d, pool on %s, raw on %s): copying the named rows, then the fused Q8_0+WHT-128 update\n",
+                    __func__, il, (int) inp_kpool->use_pool_update,
+                    pool_backend ? ggml_backend_name(pool_backend) : "graph default",
+                    raw_backend ? ggml_backend_name(raw_backend) : "graph default");
+        }
+        const int64_t n_rows = kpool*n_new;
+        if (n_rows == 0) {
+            return; // no pool completes or regroups in this ubatch
+        }
+        ggml_tensor * rows = kpool_cache.gather_key_gate(ggml_reshape_1d(ctx0, inp_kpool->new_pool_idxs, n_rows));
+        if (raw_backend) {
+            ggml_backend_sched_set_tensor_backend(sched, rows, raw_backend);
+        }
+        rows = ggml_cast(ctx0, rows, GGML_TYPE_F16);
+        if (raw_backend) {
+            ggml_backend_sched_set_tensor_backend(sched, rows, raw_backend);
+        }
+        cb(rows, "indexer_pool_rows", il);
+        ggml_tensor * ids = ggml_cast(ctx0, ggml_arange(ctx0, 0.0f, (float) n_rows, 1.0f), GGML_TYPE_I32);
+        ids = ggml_reshape_2d(ctx0, ids, kpool, n_new);
+        int32_t rope_sections[GGML_MROPE_SECTIONS] = {};
+        if (rp.type & GGML_ROPE_TYPE_MROPE) {
+            std::copy(hparams.rope_sections.begin(), hparams.rope_sections.end(), rope_sections);
+        }
+        ggml_tensor * pooled_out = ggml_qsa_pool_update(
+                ctx0,
+                kpool_cache.get_pooled(),
+                rows,
+                lw(il).index_k_norm,
+                ids,
+                inp_kpool->new_pool_rep,
+                inp_kpool->new_pool_pos,
+                rp.factors,
+                hparams.f_norm_rms_eps,
+                rp.n_rot,
+                rp.type,
+                rp.n_ctx_orig,
+                rp.freq_base,
+                rp.freq_scale,
+                rp.ext_factor,
+                rp.attn_factor,
+                rp.beta_fast,
+                rp.beta_slow,
+                rope_sections,
+                /*n_offs =*/ 0,
+                /*truncate =*/ true);
+        pooled_out->op_params[3] |= 2;
+        if (pool_backend) {
+            ggml_backend_sched_set_tensor_backend(sched, pooled_out, pool_backend);
+        }
+        cb(pooled_out, "indexer_pool_k_new", il);
+        ggml_build_forward_expand(gf, pooled_out);
+        return;
+    }
     GGML_ASSERT(!inp_kpool->pad_neg1 && "kpool SET_ROWS fallback requires non-negative indices");
     ggml_tensor * rows = kpool_cache.gather_key_gate(ggml_reshape_1d(ctx0, inp_kpool->new_pool_idxs, kpool*n_new));
     if (raw_backend) {
