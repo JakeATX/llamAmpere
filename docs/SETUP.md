@@ -174,6 +174,7 @@ Use these only to compare or to work around a problem, and please report what yo
 | `LLAMA_TSPLIT_AUTO1` | on | With two matched local GPUs, one slot and a dense Qwen 27B-class model, the server picks `-sm tensor` (split each layer over both cards) by itself. `0` keeps the old layer split. Explicit `--device`, `--rpc` or `-sm` still win. |
 | `LLAMA_TSPLIT_SJKV_HEADS` | on | Under `-sm tensor`, the SJ-KVaRN cache of Qwen 3.5 / Qwen3.8 27B and Gemma 4 is split by attention head across the cards. `0` turns it off. |
 | `LLAMA_TSPLIT_MTP_SJKV_HEADS` | on | Under `-sm tensor`, the built-in MTP drafter's SJ-KVaRN attention and KV cache are also split by attention head across the cards (27B). `0` keeps the drafter's cache whole on each card. |
+| `GGML_META_SS_PREFILL` | on | Under `-sm tensor`, deep split-state lookups (for example the first graph after a context checkpoint is restored) are filled step by step instead of recursively, which keeps stack use small. `0` turns this off; use it only for diagnosis. |
 | `GGML_CUDA_AIF_STAGED_GEMM` | on with `--preset 8dense` | Faster prompt reading for the 8 GB 27B file: each weight block is unpacked once and shared by a group of threads. Same output. `0` turns it off. |
 | `LLAMA_TSPLIT_TOPK_SHARD` | on | Under `-sm tensor`, each card picks its top tokens from its half of the vocabulary before sampling. `0` turns it off. |
 | `GGML_CUDA_AR_FUSE_SANDWICH` | on for Gemma 4 under `-sm tensor` | Fuses Gemma 4's extra normalization steps into the cross-card sync. `0` turns it off. |
