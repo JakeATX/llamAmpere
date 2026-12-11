@@ -488,7 +488,7 @@ bool common_gemma4_one_slot_default(const common_params & params) {
 
 int32_t common_arch_fit_target_mib(const std::string & arch) {
     const json * row = arch_row(arch);
-    return row ? row->value("fit_target_mib", 0) : 0;
+    return row && common_arch_defaults_enabled() ? row->value("fit_target_mib", 0) : 0;
 }
 
 std::string common_arch_best_preset(const std::string & arch, bool card_24g) {

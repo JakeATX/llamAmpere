@@ -166,10 +166,11 @@ std::vector<size_t> common_fit_vram_targets(const common_params & params, size_t
     // GEMDEF (COORD 12-11): the Gemma 4 31B one-slot default grows its context until the fit target; with the headless
     // floor (300 MiB) it peaked at 23,946 MiB on a 24 GB card (HOME 3090 Ti). Default runs must fit a headed desktop, so
     // the row's fit_target_mib (headed line: total - 1,024 MiB) replaces the floor. An explicit --fit-target (returned
-    // above) or -c (the fit then does not grow the context) keeps the old floor rule; LLAMA_GEMMA4_ONE_SLOT=0 turns the
-    // whole Gemma default off.
+    // above) or -c N / -c 0 (the fit then does not size the context) keeps the old floor rule; LLAMA_GEMMA4_ONE_SLOT=0
+    // turns it off for auto slots (an explicit -np 1 keeps it), LLAMA_ARCH_DEFAULTS=0 turns it off everywhere.
     size_t row_target = 0;
-    if (params.n_ctx <= 0 && params.card_preset.empty() && common_gemma4_one_slot_default(params)) {
+    if (params.n_ctx <= 0 && (uint32_t) params.fit_params_min_ctx != UINT32_MAX && params.card_preset.empty() &&
+            common_gemma4_one_slot_default(params)) {
         row_target = (size_t) common_arch_fit_target_mib("gemma4") << 20;
     }
     // fork: retain programmatic overrides that differ from the stock margin.
