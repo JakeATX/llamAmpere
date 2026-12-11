@@ -1,7 +1,9 @@
 // -sm tensor split of rotated 8-bit weights (AI8H, ConvRot Q8_CR) on 2 CPU devices vs 1 device.
 // A K slice of a rotated tensor must hold whole rotation blocks: AI8H rotates with H256 when the slice K % 256 == 0 (else H128),
 // ConvRot in groups of 256. The FFN down projection (split on K) of a tiny Qwen3.5 Dense model is quantized to those types with
-// n_ff an odd multiple of 256 (768, 1280: a 128-unit split would cut a 256 rotation block), with an even and an uneven -ts.
+// n_ff an odd multiple of 256: AI8H at 768 even (a 128 unit would cut 384 / 384) and 1280 at -ts 0.7,0.3 (896 / 384), plus a
+// Q8_0 gate/up + Q8_CR down case at 768 (Q8_CR's own 256 block already forces the cut there, so it only checks the copy path;
+// the ConvRot rule matters for attention head units, which this test does not cover).
 // Checks: every ffn_down slice is a multiple of 256, and the 2-device logits match the 1-device reference (prefill + decode).
 
 #include "ggml.h"
@@ -279,7 +281,7 @@ int main() {
     struct Case { const char * tag; uint32_t n_ff; ggml_type gu; ggml_type down; float ts[2]; };
     const Case cases[] = {
         { "ai8h-768-even",    768,  GGML_TYPE_AI8H, GGML_TYPE_AI8H,  { 0.5f, 0.5f } },
-        { "ai8h-1280-uneven", 1280, GGML_TYPE_AI8H, GGML_TYPE_AI8H,  { 0.6f, 0.4f } },
+        { "ai8h-1280-uneven", 1280, GGML_TYPE_AI8H, GGML_TYPE_AI8H,  { 0.7f, 0.3f } },
         { "q8cr-768-even",    768,  GGML_TYPE_Q8_0, GGML_TYPE_Q8_CR, { 0.5f, 0.5f } },
     };
     for (const Case & c : cases) {
