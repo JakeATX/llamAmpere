@@ -7,11 +7,15 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 #include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -640,6 +644,11 @@ static int ggml_backend_meta_view_slab_dim(const struct ggml_tensor * view, cons
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
 
+// tensors whose split state is being computed on this thread, outermost first (recursion depth = size)
+static thread_local std::vector<const ggml_tensor *> g_ss_chain;
+// deepest split-state recursion seen in this process (reported in the deep-fill log)
+static std::atomic<size_t> g_ss_max_depth{0};
+
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
     // FIXME Currently this function preserves/erases the information in n_segments and nr in an inconsistent way.
@@ -1078,6 +1087,59 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     };
 
     auto calculate_split_state = [&]() -> ggml_backend_meta_split_state {
+        // the split state of a tensor is derived from its sources (and view source) recursively: a cycle in those links
+        // would recurse until the stack overflows (a segfault with no message). Track the chain and stop with the
+        // tensors involved instead.
+        std::vector<const ggml_tensor *> & ss_chain = g_ss_chain;
+        struct ss_chain_guard {
+            explicit ss_chain_guard(const ggml_tensor * t) {
+                g_ss_chain.push_back(t);
+                if (g_ss_chain.size() > g_ss_max_depth.load(std::memory_order_relaxed)) {
+                    g_ss_max_depth.store(g_ss_chain.size(), std::memory_order_relaxed);
+                }
+            }
+            ~ss_chain_guard() { g_ss_chain.pop_back(); }
+        } ss_guard(tensor);
+        const bool ss_cycle = ss_chain.size() > 64 && std::find(ss_chain.begin(), ss_chain.end() - 1, tensor) != ss_chain.end() - 1;
+        // each level costs ~23 KB of stack (split-state structs are 2 KB each): stop cleanly while 512 KB are left
+        static thread_local uintptr_t ss_stack_lo = 0;
+        static thread_local size_t    ss_stack_sz = 0;
+#if defined(__linux__)
+        if (ss_stack_lo == 0) {
+            pthread_attr_t attr;
+            void * lo = nullptr;
+            size_t sz = 0;
+            if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+                if (pthread_attr_getstack(&attr, &lo, &sz) == 0) {
+                    ss_stack_lo = (uintptr_t) lo;
+                    ss_stack_sz = sz;
+                }
+                pthread_attr_destroy(&attr);
+            }
+            if (ss_stack_lo == 0) {
+                ss_stack_lo = 1; // unknown: skip the stack check
+            }
+        }
+#endif
+        const uintptr_t ss_sp  = (uintptr_t) &ss_guard;
+        const bool      ss_low = ss_stack_lo > 1 && ss_sp > ss_stack_lo && ss_sp - ss_stack_lo < (512u << 10);
+        if (ss_low) {
+            GGML_LOG_ERROR("%s: split-state recursion near the end of the thread stack: depth %zu, %zu KiB of %zu KiB used\n",
+                    __func__, ss_chain.size(), (size_t) ((ss_stack_lo + ss_stack_sz - ss_sp) >> 10), ss_stack_sz >> 10);
+        }
+        if (ss_cycle || ss_low || ss_chain.size() > 2048) {
+            GGML_LOG_ERROR("%s: split-state %s at depth %zu; last tensors in the chain:\n", __func__,
+                    ss_cycle ? "cycle" : (ss_low ? "stack nearly exhausted" : "recursion too deep"), ss_chain.size());
+            const size_t n_show = std::min<size_t>(ss_chain.size(), 24);
+            for (size_t k = ss_chain.size() - n_show; k < ss_chain.size(); ++k) {
+                const ggml_tensor * t = ss_chain[k];
+                GGML_LOG_ERROR("  [%zu] %p '%s' op=%s view_src=%p src0=%p src1=%p src2=%p ne=[%lld,%lld,%lld,%lld]\n", k, (const void *) t,
+                        t->name, ggml_op_name(t->op), (const void *) t->view_src, (const void *) t->src[0], (const void *) t->src[1],
+                        (const void *) t->src[2], (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3]);
+            }
+            GGML_ABORT("ggml_backend_meta: split-state %s for tensor '%s' (op %s)", ss_cycle ? "cycle" : (ss_low ? "stack nearly exhausted" : "recursion too deep"),
+                    tensor->name, ggml_op_name(tensor->op));
+        }
         if (ggml_nelements(tensor) == 0) {
             return {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
         }
@@ -1508,8 +1570,143 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     const std::pair key = std::make_pair(tensor, assume_sync);
     auto it = buf_ctx->split_state_cache.find(key);
     if (it != buf_ctx->split_state_cache.end() && memcmp(it->second.second, (const char *) tensor, sizeof(it->second.second)) != 0) {
+        GGML_LOG_DEBUG("%s: [SSDEPTH] split-state cache clear: '%s' (op %s) changed at a cached address\n", __func__,
+                tensor->name, ggml_op_name(tensor->op));
         buf_ctx->split_state_cache.clear();
         it = buf_ctx->split_state_cache.end();
+    }
+
+    // [SSDEPTH] calculate_split_state follows every source link back to the graph inputs. With a warm cache each call
+    // goes one level down, but once the cache is cleared (a cached address holds a changed tensor header) a query on a
+    // late node walks back through many layers, tens of levels per layer at ~23 KB of stack each: 4 users with
+    // -sm tensor --replicas off on a 27B, after context-checkpoint restores, reached depth 336 / 7.5 MiB and segfaulted.
+    // Once the recursion is 8 levels deep, fill the cache for this tensor's sources first, deepest first, with an explicit
+    // stack: the recursive calls below then find their sources cached, so the depth stays near 8 (~10 levels, ~250 KB,
+    // inside a 1 MB Windows thread stack; the stack-headroom guard above is Linux only). Same states, computed in a
+    // different order; lookups that stay shallow (almost all: 1-2 levels) pay nothing. GGML_META_SS_PREFILL=0 turns it off.
+    static thread_local bool ss_prefill_active = false;
+    static const bool ss_prefill_on = [] {
+        const char * e = getenv("GGML_META_SS_PREFILL");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (it == buf_ctx->split_state_cache.end() && ss_prefill_on && !ss_prefill_active && g_ss_chain.size() >= 8) {
+        struct prefill_flag {
+            prefill_flag()  { ss_prefill_active = true; }
+            ~prefill_flag() { ss_prefill_active = false; }
+        } ss_prefill_scope;
+        std::set<ggml_backend_meta_buffer_context *> stale_ctx;
+        // true if (t, sync) holds a valid cache entry; a stale entry marks its cache for one clear before filling
+        auto cached_ok = [&](const ggml_tensor * t, bool sync) -> bool {
+            if (t->buffer == nullptr || !ggml_backend_buffer_is_meta(t->buffer)) {
+                return true; // not a meta tensor: nothing to fill
+            }
+            ggml_backend_meta_buffer_context * bc = (ggml_backend_meta_buffer_context *) t->buffer->context;
+            auto f = bc->split_state_cache.find(std::make_pair(t, sync));
+            if (f == bc->split_state_cache.end()) {
+                return false;
+            }
+            if (memcmp(f->second.second, (const char *) t, sizeof(f->second.second)) != 0) {
+                stale_ctx.insert(bc);
+                return false;
+            }
+            return true;
+        };
+        // the early returns of calculate_split_state: these tensors do not look at their sources
+        auto reads_sources = [](const ggml_tensor * t) -> bool {
+            return t->buffer != nullptr && ggml_backend_buffer_is_meta(t->buffer) && ggml_nelements(t) != 0 &&
+                !(ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && t->view_src == nullptr);
+        };
+        {
+            struct frame {
+                const ggml_tensor * t;
+                int next; // 0..GGML_MAX_SRC-1: src[next]; GGML_MAX_SRC: view_src
+            };
+            std::vector<frame> stk;
+            std::vector<const ggml_tensor *> order; // post-order: every tensor after its sources
+            std::set<const ggml_tensor *> seen;
+            size_t n_walk_clears = 0;
+            size_t walk_depth    = 0; // longest chain of uncached tensors the walk filled (information only: after a clear
+                                      // it can exceed the depth the old recursive lookup reached)
+            std::set<const ggml_tensor *> via_src; // reached through a src link: computed with assume_sync = true, exactly as
+                                                   // calculate_split_state would; view_src targets are only walked through
+            // a stale entry clears its whole cache, including hits the walk stopped at: clear, then walk again until a
+            // walk sees no stale entry (each cache is cleared at most once, so this ends)
+            for (int pass = 0; ; ++pass) {
+                stk.clear();
+                order.clear();
+                seen.clear();
+                via_src.clear();
+                stk.push_back({tensor, 0});
+                seen.insert(tensor);
+                while (!stk.empty()) {
+                    const ggml_tensor * t = stk.back().t;
+                    const ggml_tensor * child = nullptr;
+                    if (reads_sources(t)) {
+                        while (child == nullptr && stk.back().next <= GGML_MAX_SRC) {
+                            const int k = stk.back().next++;
+                            const ggml_tensor * c = k < GGML_MAX_SRC ? t->src[k] : t->view_src;
+                            if (c == nullptr || c == t) {
+                                continue;
+                            }
+                            if (k < GGML_MAX_SRC) {
+                                via_src.insert(c);
+                            } else {
+                                cached_ok(c, false); // only to see a stale entry
+                            }
+                            if (seen.count(c) != 0 || cached_ok(c, true)) {
+                                continue;
+                            }
+                            seen.insert(c);
+                            child = c;
+                        }
+                    }
+                    if (child != nullptr) {
+                        stk.push_back({child, 0});
+                        walk_depth = std::max(walk_depth, stk.size());
+                        continue;
+                    }
+                    order.push_back(t);
+                    stk.pop_back();
+                }
+                if (stale_ctx.empty() || pass >= 16) {
+                    break;
+                }
+                for (ggml_backend_meta_buffer_context * bc : stale_ctx) {
+                    bc->split_state_cache.clear();
+                }
+                n_walk_clears += stale_ctx.size();
+                stale_ctx.clear();
+            }
+            for (const ggml_tensor * t : order) {
+                if (t != tensor && via_src.count(t) != 0 && ggml_backend_buffer_is_meta(t->buffer)) {
+                    ggml_backend_meta_get_split_state(stc, t, /*assume_sync =*/ true);
+                }
+            }
+            {
+                // short chains are routine (first use of each weight, rebuilt graphs); long ones include the case that used
+                // to overflow the stack (one ~23 KB frame per level, ~330 levels on an 8 MB stack): log every chain of 64+
+                // levels (first 100, then every 100th) with its length and the caches cleared first
+                const size_t n_filled = order.size() > 0 ? order.size() - 1 : 0;
+                if (walk_depth >= 64) {
+                    static std::atomic<int64_t> n_deep{0};
+                    const int64_t nd = ++n_deep;
+                    if (nd <= 100 || nd % 100 == 0) {
+                        GGML_LOG_INFO("%s: [SSDEPTH] deep split-state fill #%lld for '%s' (op %s): chain depth %zu, %zu source states "
+                                "filled iteratively, %zu stale caches cleared first, max recursion depth so far %zu\n", __func__, (long long) nd,
+                                tensor->name, ggml_op_name(tensor->op), walk_depth, n_filled, n_walk_clears,
+                                g_ss_max_depth.load(std::memory_order_relaxed));
+                    }
+                } else {
+                    GGML_LOG_DEBUG("%s: [SSDEPTH] split-state fill for '%s': %zu source states, %zu stale caches cleared\n", __func__,
+                            tensor->name, n_filled, n_walk_clears);
+                }
+            }
+        }
+        it = buf_ctx->split_state_cache.find(key);
+        if (it != buf_ctx->split_state_cache.end() && memcmp(it->second.second, (const char *) tensor, sizeof(it->second.second)) != 0) {
+            buf_ctx->split_state_cache.clear();
+            it = buf_ctx->split_state_cache.end();
+        }
     }
 
     if (it == buf_ctx->split_state_cache.end()) {
