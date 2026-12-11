@@ -191,6 +191,7 @@ Use these only to compare or to work around a problem, and please report what yo
 | `GGML_CUDA_AI65NL_SK_MAX` | 2 | Caps a matrix-multiply split so repeated runs with the same seed give the same text. `4` restores the old cap. |
 | `LLAMA_CKPT_PLAN` | on | Plans prompt checkpoints before a prompt is read, on chunk boundaries. `0` restores the v0.8.2.3 behaviour. |
 | `LLAMA_CKPT_PIN_HIT_MIN` | 2048 | A new chat that shares a cached chat's system prompt (at least this many tokens) reuses it instead of reading it again. `0` turns it off. |
+| `GGML_CUDA_MMQ_QSUM` | on | Prompt reading on Q4_0, Q4_1, Q5_1, Q4_K, Q5_K, Q2_K and IQ1_S weights uses the sum of the rounded activations in its correction term, as upstream llama.cpp does: closer to the full-precision model (Qwen2.5-7B Q4_K_M: KLD vs the F16 model 0.0208 -> 0.0198). Token generation is unchanged. `0` restores the v0.8.2.3 arithmetic. |
 
 Opt-in switches added in v0.8.3 (off unless you set them): `LLAMA_QWEN4_DF2_UB_CTX_MAX` (Qwen4-35B-A3B with DFlash 2:
 keep 4,096-token prompt chunks at or below this context; unset = off), `GGML_CUDA_HC_PREFILL_MIN_T` (Qwen4-35B-A3B
