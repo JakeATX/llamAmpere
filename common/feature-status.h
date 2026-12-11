@@ -26,7 +26,7 @@ struct common_feature_census {
 common_feature_census common_feature_read_census(const std::string & path);
 
 struct common_feature_eval {
-    std::vector<std::string> rows;    // "  [STATE] name reason"
+    std::vector<std::string> rows;    // "  [STATE] name reason"; SET = switch on, weights not checked (census unreadable)
     std::vector<std::string> why_not; // "[FEATURE-WHY-NOT] name: reason and fix"
 };
 common_feature_eval common_feature_status_eval(const common_params & params, uint32_t n_ubatch, bool moe,

@@ -112,10 +112,10 @@ common_feature_census common_feature_read_census(const std::string & path) {
     }
     if (n_split > 1) {
         char prefix[4096] = {0};
-        if (!llama_split_prefix(prefix, sizeof(prefix), path.c_str(), 1, n_split)) {
-            return c; // not the first split's name: cannot find the others
+        if (!llama_split_prefix(prefix, sizeof(prefix), path.c_str(), 0, n_split)) {
+            return c; // not the first split's name: cannot find the others (split_no is 0-based)
         }
-        for (int i = 2; i <= n_split; ++i) {
+        for (int i = 1; i < n_split; ++i) {
             char split[4096] = {0};
             int  dummy = 0;
             llama_split_path(split, sizeof(split), prefix, i, n_split);
@@ -161,9 +161,9 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
                   "(dense: %s)%s; nothing to route", top_types(wc, false).c_str(), n_exp > 0 ? string_format("; %d expert "
                   "tensors of those types are MoE expert matmuls, which DENSE_TC excludes", n_exp).c_str() : ""));
         } else {
-            row(mode > 0 ? "ON" : "AUTO", "DENSE_TC", string_format("%s, %s eligible dense weights, >= %lld tokens (-ub %u)%s",
+            row(!wc.ok ? "SET" : mode > 0 ? "ON" : "AUTO", "DENSE_TC", string_format("%s, %s eligible dense weights, >= %lld tokens (-ub %u)%s",
                 mode > 0 ? "forced; the [DENSE_TC] start line confirms the card took it" : "probe decides, see the [DENSE_TC] line",
-                wc.ok ? std::to_string(n_dense).c_str() : "?", min_tc, ub, moe ? "; MoE expert matmuls excluded" : ""));
+                wc.ok ? std::to_string(n_dense).c_str() : "weights not checked:", min_tc, ub, moe ? "; MoE expert matmuls excluded" : ""));
         }
     }
     // AIT_F16SLAB: fp16 tensor-core slabs for dense AIT prompt matmuls (ait.cu): opt-in 1|2, >= MIN_N tokens
@@ -191,8 +191,8 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
             no_op("AIT_F16SLAB", string_format("no dense AIT2/AIT3/AIT4/AIT2P matmul weights (dense: %s); nothing to route",
                   top_types(wc, false).c_str()));
         } else {
-            row("ON", "AIT_F16SLAB", string_format("mode %d, %s eligible dense weights, >= %lld tokens (-ub %u); the first "
-                "launch prints AITF16SLAB ENGAGED", mode, wc.ok ? std::to_string(n_dense).c_str() : "?", min_n, ub));
+            row(wc.ok ? "ON" : "SET", "AIT_F16SLAB", string_format("mode %d, %s eligible dense weights, >= %lld tokens (-ub %u); the first "
+                "launch prints AITF16SLAB ENGAGED", mode, wc.ok ? std::to_string(n_dense).c_str() : "weights not checked:", min_n, ub));
         }
     }
     // dynamic ub ladder (UBDEFAULT; same rule as the DEFPATH report)

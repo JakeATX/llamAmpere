@@ -2,7 +2,12 @@
 
 #include "feature-status.h"
 
+#include "gguf.h"
+#include "llama.h"
+
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <cstdlib>
 #include <string>
 
@@ -37,7 +42,41 @@ static void clear_env() {
     }
 }
 
+// write a tiny split GGUF (one F32 tensor per file, split.count in each) and read it back through the census
+static void test_split_reader() {
+    const std::string dir    = (std::filesystem::temp_directory_path() / "test-feature-status").string();
+    std::filesystem::create_directories(dir);
+    const std::string prefix = dir + "/tiny";
+    const int n_split = 2;
+    std::string first;
+    for (int i = 0; i < n_split; ++i) {
+        ggml_init_params ip = { /*mem_size =*/ 1 << 20, /*mem_buffer =*/ nullptr, /*no_alloc =*/ false };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 4);
+        ggml_set_name(t, i == 0 ? "blk.0.ffn_up.weight" : "blk.1.ffn_up.weight");
+        memset(t->data, 0, ggml_nbytes(t));
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_u16(g, "split.no", (uint16_t) i);
+        gguf_set_val_u16(g, "split.count", (uint16_t) n_split);
+        gguf_add_tensor(g, t);
+        char path[4096];
+        llama_split_path(path, sizeof(path), prefix.c_str(), i, n_split);
+        if (i == 0) {
+            first = path;
+        }
+        gguf_write_to_file(g, path, false);
+        gguf_free(g);
+        ggml_free(ctx);
+    }
+    const common_feature_census c = common_feature_read_census(first);
+    check(c.ok && c.tensors.size() == 2 && c.tensors[1].ne[0] == 32 && c.tensors[1].ne[1] == 4,
+          "split reader: both files of a 2-split GGUF read");
+    std::filesystem::remove_all(dir);
+}
+
 int main() {
+    test_split_reader();
+
     common_params params;
 
     // 27B AI4-like: AIT4 dense layers, Q4_K token_embd (row lookup), Q6_K output too big for a bf16 copy
@@ -74,9 +113,9 @@ int main() {
         check(has(e.why_not, "DENSE_TC: no dense"), "DENSE_TC=1 on AI4 file (embd lookup + 2.4 GiB output): why-not");
         e = common_feature_status_eval(params, 4096, true, moe);
         check(has(e.why_not, "MoE expert matmuls"), "DENSE_TC=1 on K-quant experts only: why-not names MoE");
-        common_feature_census unk; // unreadable tables: no weight verdict
+        common_feature_census unk; // unreadable tables: no weight verdict, no ON claim
         e = common_feature_status_eval(params, 4096, false, unk);
-        check(!has(e.why_not, "DENSE_TC"), "unreadable census: no weight-based why-not");
+        check(!has(e.why_not, "DENSE_TC") && has(e.rows, "[SET  ] DENSE_TC"), "unreadable census: SET, no weight-based why-not");
     }
     clear_env();
     set_env("GGML_CUDA_DENSE_TC_MIN", "2048");
