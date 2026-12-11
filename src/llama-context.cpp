@@ -780,31 +780,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         }
     }
 
-    // [TSP35-POOL8] one-slot Qwen4 MoE (qwen4exp) -sm tensor: the 2-GPU AllReduce uses the 8-slot event-wait pool
-    // (GGML_CUDA_TS_AR_POOL=8) instead of the 2-slot ring, whose host cudaEventSynchronize on every wrap kept the host from
-    // queueing more than ~2 subgraphs ahead (PROF35: 140 host event syncs per round on 35B-A3B at 1 user, 100K). Same
-    // kernels, sums and bytes. Not for 27B (qwen35): one copy-heavy screen seed read -2.5% with it. Set here (n_seq_max
-    // known, before this context creates its backends and the AllReduce pipeline reads it); a value the user set is never
-    // replaced (=0 restores the 2-slot ring). The variable is process-wide: a later context outside this scope warns.
-    {
-        static std::atomic<bool> pool8_set_by_llama{false};
-        const bool in_scope = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.arch == LLM_ARCH_QWEN4EXP && cparams.n_seq_max == 1;
-        if (in_scope && getenv("GGML_CUDA_TS_AR_POOL") == nullptr) {
-#ifdef _WIN32
-            _putenv_s("GGML_CUDA_TS_AR_POOL", "8");
-#else
-            setenv("GGML_CUDA_TS_AR_POOL", "8", 0);
-#endif
-            pool8_set_by_llama = true;
-        }
-        if (in_scope && pool8_set_by_llama) {
-            LLAMA_LOG_INFO("%s: [TSP35-POOL8] AllReduce 8-slot event-wait pool default on (1 slot, qwen4exp, -sm tensor; GGML_CUDA_TS_AR_POOL=0 disables)\n", __func__);
-        } else if (!in_scope && pool8_set_by_llama && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-            LLAMA_LOG_WARN("%s: [TSP35-POOL8] AllReduce 8-slot pool stays on for this context (%u slots, arch %s): an earlier one-slot "
-                           "qwen4exp context in this process turned it on (process-wide); set GGML_CUDA_TS_AR_POOL=0 to keep it off\n",
-                           __func__, cparams.n_seq_max, llm_arch_name(model.arch));
-        }
-    }
+    // [TSP35-POOL8] OPT-IN in v0.8.3 (COORD 12-11): GGML_CUDA_TS_AR_POOL=8 turns on the 8-slot event-wait AllReduce pool for
+    // -sm tensor (measured only on 1-slot Qwen4-35B-A3B; its 6-seed gate was swamped by 2-card host noise, so it is not proven
+    // either way). Nothing is set here: the variable is read by the AllReduce pipeline, unset = the 2-slot ring.
 
     // On -sm tensor, a single-slot Qwen 3.5 dense context fuses each 2-GPU reduce with the residual add and the next
     // RMSNorm by default (GGML_CUDA_AR_FUSE_NORM: fused BF16 AllReduce + Add + RMSNorm, same BF16 wire and rms_norm order

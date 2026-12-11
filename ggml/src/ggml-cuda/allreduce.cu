@@ -450,7 +450,7 @@ static constexpr size_t GGML_CUDA_AR_MAX_BYTES = 1024 * 1024; // 1 MB
 // Cap chunked staging at 32 MiB per device (matching COPY_MAX_BYTES) -> max 32 slots.
 static constexpr size_t GGML_CUDA_AR_POOL_MAX_BYTES_PER_DEV = 32 * 1024 * 1024;
 
-// Number of slots in the event / arrival ring. GGML_CUDA_TS_AR_POOL=<n> (default 0; llama sets 8 for 1-slot qwen4exp -sm tensor): n staging slots with non-blocking
+// Number of slots in the event / arrival ring. GGML_CUDA_TS_AR_POOL=<n> (default 0 = opt-in; measured only on 1-slot qwen4exp -sm tensor): n staging slots with non-blocking
 // cudaStreamWaitEvent slot reuse; 0 (or off/no/false) = legacy 2-slot ring guarded by a host cudaEventSynchronize.
 // Lockstep keeps its 3-slot staging and device counter ring (the pool only sizes its counters).
 static constexpr int GGML_CUDA_AR_POOL_SIZE_STOCK = 2;
