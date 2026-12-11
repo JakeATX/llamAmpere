@@ -8884,6 +8884,7 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
                                                     const ggml_tensor * mul,
                                                     const ggml_tensor * rope,
                                                     const bool          with_set_rows = false) {
+    GGML_UNUSED(with_set_rows); // multi-axis now fuses with or without the cache store, as NORMAL/NEOX always did
     if (rms_norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || rope->op != GGML_OP_ROPE) {
         return false;
     }
@@ -8913,15 +8914,16 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
-    // the fused kernel handles the norm/neox rope modes, plus multi-axis rope on prompts when opted in
+    // the fused kernel handles the norm/neox rope modes, plus multi-axis rope when opted in
     const int mode = ((const int32_t *) rope->op_params)[2];
     if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX) {
-        // GGML_CUDA_FUSE_NORM_MROPE=1 (default off): prompt-only multi-axis fusion; decode keeps its existing path
+        // GGML_CUDA_FUSE_NORM_MROPE=1 (default off): multi-axis fusion for prompts and (port of upstream #32500's decode
+        // path) for 1..8-token decode/verify steps too, with or without the trailing VIEW + SET_ROWS cache store
         static const bool multi = [] {
             const char * value = getenv("GGML_CUDA_FUSE_NORM_MROPE");
             return value != nullptr && atoi(value) == 1;
         }();
-        if (!multi || with_set_rows || (mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) || rope->ne[2] <= 8) {
+        if (!multi || (mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE)) {
             return false;
         }
         int64_t section_sum = 0;
