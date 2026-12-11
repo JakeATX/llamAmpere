@@ -5573,7 +5573,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--keep-warm"}, "SECONDS",
-        string_format("keep GPU clocks warm for SECONDS once every slot is idle after a request (main GPU only; default: %g; 0 = off)", params.keep_warm_seconds),
+        string_format("keep GPU clocks warm for SECONDS once every slot is idle after a request (main GPU only, not in multi-replica mode; default: %g; 0 = off)", params.keep_warm_seconds),
         [](common_params & params, const std::string & value) {
             size_t pos = 0;
             const double v = std::stod(value, &pos);
