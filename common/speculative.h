@@ -215,6 +215,9 @@ bool common_speculative_restore_state(common_speculative * spec, llama_seq_id se
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
 
+// flush any buffered LLAMA_SPEC_DGATE_LOG lines for seq_id (no-op when logging is off)
+void common_speculative_dgate_flush(common_speculative * spec, llama_seq_id seq_id);
+
 struct common_speculative_deleter {
     void operator()(common_speculative * s) { common_speculative_free(s); }
 };

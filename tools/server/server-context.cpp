@@ -2468,6 +2468,7 @@ struct server_slot {
             GGML_ASSERT(task);
 
             draft_vocab_observe_generated();
+            common_speculative_dgate_flush(spec, id);
 
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
 
