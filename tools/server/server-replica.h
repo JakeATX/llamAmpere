@@ -21,7 +21,7 @@ struct server_tsplit_auto1_gpu {
 bool server_tsplit_auto1_env_enabled(); // default ON; LLAMA_TSPLIT_AUTO1=0/off/false/no (any case) disables
 bool server_tsplit_auto1_params_ok(const common_params & p);
 bool server_tsplit_auto1_gpus_matched(const std::vector<server_tsplit_auto1_gpu> & gpus);
-bool server_tsplit_auto1_model_ok(const std::string & path, std::string & arch_out); // dense, arch qwen35/qwen4exp with -sm tensor support, embedding_length >= 5120, not Hadamard-folded, not a looped-core file running > 1 pass
+bool server_tsplit_auto1_model_ok(const std::string & path, std::string & arch_out, bool * looped_out = nullptr); // looped_out: set when only a looped-core file (> 1 pass) blocked it; dense, arch qwen35/qwen4exp with -sm tensor support, embedding_length >= 5120, not Hadamard-folded, not a looped-core file running > 1 pass
 
 struct server_replica_plan {
     bool ok          = true;

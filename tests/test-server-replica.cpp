@@ -353,6 +353,45 @@ static void test_tsplit_auto1_eligibility() {
     CHECK(!server_tsplit_auto1_model_ok(noembd,   arch));
     CHECK(!server_tsplit_auto1_model_ok(unknown,  arch));
     CHECK(!server_tsplit_auto1_model_ok((std::filesystem::temp_directory_path() / "test-tsplit-auto1-missing.gguf").string(), arch));
+    // looped-core files: more than one pass is not tensor-split (looped flag set so the server runs them on one GPU)
+    auto write_loop = [](const std::string & name, const char * a, int count) {
+        const std::string path = (std::filesystem::temp_directory_path() / ("test-tsplit-auto1-" + name + ".gguf")).string();
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", a);
+        gguf_set_val_u32(g, (std::string(a) + ".embedding_length").c_str(), 5120);
+        gguf_set_val_u32(g, (std::string(a) + ".loop.start").c_str(), 16);
+        if (count >= 0) {
+            gguf_set_val_u32(g, (std::string(a) + ".loop.count").c_str(), (uint32_t) count);
+        }
+        CHECK(gguf_write_to_file(g, path.c_str(), /*only_meta =*/ true));
+        gguf_free(g);
+        return path;
+    };
+    const std::string loop3   = write_loop("loop3",   "qwen35",   3);
+    const std::string loop1   = write_loop("loop1",   "qwen35",   1);
+    const std::string loopdef = write_loop("loopdef", "qwen35",  -1); // no count key: treated as > 1 pass
+    const std::string loop4x  = write_loop("loop4x",  "qwen4exp", 3);
+    bool looped = false;
+    CHECK(!server_tsplit_auto1_model_ok(loop3,   arch, &looped) && looped);
+    CHECK( server_tsplit_auto1_model_ok(loop1,   arch, &looped) && !looped);
+    CHECK(!server_tsplit_auto1_model_ok(loopdef, arch, &looped) && looped);
+    CHECK(!server_tsplit_auto1_model_ok(loop4x,  arch, &looped) && looped);
+    CHECK( server_tsplit_auto1_model_ok(dense,   arch, &looped) && !looped);
+    CHECK(!server_tsplit_auto1_model_ok(moe,     arch, &looped) && !looped);
+#ifdef _WIN32
+    _putenv_s("LLAMA_LOOP_PASSES", "1");
+#else
+    setenv("LLAMA_LOOP_PASSES", "1", 1);
+#endif
+    CHECK( server_tsplit_auto1_model_ok(loop3,   arch, &looped) && !looped);
+#ifdef _WIN32
+    _putenv_s("LLAMA_LOOP_PASSES", "");
+#else
+    unsetenv("LLAMA_LOOP_PASSES");
+#endif
+    for (const auto & f : { loop3, loop1, loopdef, loop4x }) {
+        std::filesystem::remove(f);
+    }
     for (const auto & f : { dense, dense0, moe, moe4, q4dense, q4dense0, hadamard, unsup, llama, small, noembd, unknown }) {
         std::filesystem::remove(f);
     }
