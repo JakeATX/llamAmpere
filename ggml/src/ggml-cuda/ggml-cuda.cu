@@ -205,6 +205,7 @@
 #include "ggml-cuda/elastic-buf.cuh"
 #include "ggml-cuda/prefill-glue.cuh"
 #include "ggml-cuda/dspine-ops.cuh"
+#include "ggml-cuda/keep-warm.cuh"
 #include "ggml-cuda/mmq-few-exact.cuh"
 #include "ggml.h"
 
@@ -6584,6 +6585,7 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
 static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+    ggml_cuda_keep_warm_on_backend_free(cuda_ctx->device);
     ggml_cuda_nvfp4_planar_on_ctx_free(cuda_ctx);
     delete cuda_ctx;
     delete backend;
@@ -28110,6 +28112,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
                 *cuda_ctx, static_cast<ggml_cuda_router_union_map *>(out_map));
         };
     }
+    if (strcmp(name, "ggml_backend_cuda_keep_warm_start") == 0) {
+        return (void *)ggml_backend_cuda_keep_warm_start;
+    }
+    if (strcmp(name, "ggml_backend_cuda_keep_warm_stop") == 0) {
+        return (void *)ggml_backend_cuda_keep_warm_stop;
+    }
     return nullptr;
 }
 
@@ -28311,6 +28319,8 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
         /* .context = */ ctx,
     };
+
+    ggml_cuda_keep_warm_on_backend_init(device);
 
     return cuda_backend;
 }

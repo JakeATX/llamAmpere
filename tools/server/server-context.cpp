@@ -3423,6 +3423,106 @@ private:
     server_warm_stagger           warm_stagger = server_warm_stagger::from_env();
     std::vector<warm_parked_task> warm_parked; // warm tasks waiting for their turn, at most one per slot
 
+    // --keep-warm N (opt-in, default 0 = off): keep GPU clocks boosted between requests via optional CUDA hooks
+    using keep_warm_start_fn = bool (*)(int, double);
+    using keep_warm_stop_fn  = void (*)(void);
+    keep_warm_start_fn keep_warm_start_proc = nullptr;
+    keep_warm_stop_fn  keep_warm_stop_proc  = nullptr;
+    int                keep_warm_device     = -1;
+    bool               keep_warm_pending    = false;
+    bool               keep_warm_logged     = false;
+    bool               keep_warm_engaged    = false; // [KEEPWARM] ENGAGED line printed once
+
+    void keep_warm_init() {
+        keep_warm_start_proc = nullptr;
+        keep_warm_stop_proc  = nullptr;
+        keep_warm_device     = -1;
+        keep_warm_pending    = false;
+
+        if (!(params_base.keep_warm_seconds > 0.0)) {
+            return;
+        }
+
+        if (!keep_warm_logged) {
+            keep_warm_logged = true;
+            // WARN, not INF: ggml/server INFO maps to trace in common/log.cpp
+            SRV_WRN("[KEEPWARM] requested: %g s after each request\n", params_base.keep_warm_seconds);
+        }
+
+        if (replica_id >= 0) {
+            // one process-wide warm state: replicas would stop each other's warming
+            SRV_WRN("%s", "[KEEPWARM] not supported in multi-replica mode (one shared warm state); keep-warm disabled\n");
+            return;
+        }
+
+        ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA");
+        if (cuda_reg == nullptr) {
+            SRV_WRN("%s", "[KEEPWARM] CUDA backend not available; keep-warm disabled\n");
+            return;
+        }
+
+        auto start_fn = reinterpret_cast<keep_warm_start_fn>(
+            ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_keep_warm_start"));
+        auto stop_fn = reinterpret_cast<keep_warm_stop_fn>(
+            ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_keep_warm_stop"));
+        if (start_fn == nullptr || stop_fn == nullptr) {
+            SRV_WRN("%s", "[KEEPWARM] CUDA backend does not export keep-warm hooks; keep-warm disabled\n");
+            return;
+        }
+
+        const size_t n_cuda = ggml_backend_reg_dev_count(cuda_reg);
+        const std::vector<ggml_backend_dev_t> target_devs = server_target_fit_devices(params_base);
+        auto find_cuda_idx = [&](ggml_backend_dev_t dev) -> int {
+            if (dev == nullptr || ggml_backend_dev_backend_reg(dev) != cuda_reg) {
+                return -1;
+            }
+            for (size_t i = 0; i < n_cuda; ++i) {
+                if (ggml_backend_reg_dev_get(cuda_reg, i) == dev) {
+                    return (int) i;
+                }
+            }
+            return -1;
+        };
+
+        int target_dev = -1;
+        if (params_base.main_gpu >= 0 && (size_t) params_base.main_gpu < target_devs.size()) {
+            target_dev = find_cuda_idx(target_devs[params_base.main_gpu]);
+        }
+        if (target_dev < 0) {
+            for (ggml_backend_dev_t dev : target_devs) {
+                target_dev = find_cuda_idx(dev);
+                if (target_dev >= 0) {
+                    break;
+                }
+            }
+        }
+        if (target_dev < 0) {
+            SRV_WRN("%s", "[KEEPWARM] no target CUDA device selected; keep-warm disabled\n");
+            return;
+        }
+
+        keep_warm_start_proc = start_fn;
+        keep_warm_stop_proc  = stop_fn;
+        keep_warm_device     = target_dev;
+    }
+
+    void keep_warm_stop() {
+        if (keep_warm_stop_proc != nullptr) {
+            keep_warm_stop_proc();
+        }
+    }
+
+    void keep_warm_start() {
+        if (keep_warm_start_proc != nullptr && keep_warm_device >= 0 && params_base.keep_warm_seconds > 0.0) {
+            const bool started = keep_warm_start_proc(keep_warm_device, params_base.keep_warm_seconds);
+            if (started && !keep_warm_engaged) {
+                keep_warm_engaged = true;
+                SRV_WRN("[KEEPWARM] ENGAGED: device %d warm for %g s after each request (stops on the next request)\n",
+                        keep_warm_device, params_base.keep_warm_seconds);
+            }
+        }
+    }
+
     // --eval-cache [EVALFLAG]
     std::unique_ptr<server_eval_cache> eval_cache;
     uint64_t n_eval_cache_hits   = 0;
@@ -3718,6 +3818,9 @@ private:
     }
 
     void destroy() {
+        keep_warm_stop();
+        keep_warm_pending = false;
+
         warm_parked.clear();
         spec.reset();
         spec_init.reset();
@@ -3752,6 +3855,8 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
+            keep_warm_stop();
+            keep_warm_pending = false;
             prompt_cache_flush();
             destroy();
         } else {
@@ -5070,6 +5175,8 @@ private:
         }
         server_setup_report(params_base, ctx_tgt, ctx_dft);
 
+        keep_warm_init();
+
         // propagate new defaults back to the initial caller
         if (!is_resume) {
             params = params_base;
@@ -6332,6 +6439,8 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        keep_warm_stop();
+
         // fork (ELASTICMEM): N7 admission plugs in here (LLAMA_ADMIT_WAIT_MS -> 503); N7's /slots capacity hint
         // (SERVER_TASK_TYPE_SLOT_GET) must report guar_i - held_i per slot so a retrying client knows what fits (B3).
         // process per-request lora adapters
@@ -6617,6 +6726,7 @@ private:
 
         // reset server kill-switch counter
         n_empty_consecutive = 0;
+        keep_warm_pending = true;
 
         if (callback_slot_state && !slot.task->is_child() && !slot.task->is_stateless()) {
             const llama_tokens prompt_toks = slot.task->tokens.get_text_tokens();
@@ -8478,6 +8588,9 @@ private:
                     // for more than the ubatch that is already in flight
                     stop_warm_slots("new request", server_warm_stagger::STOP_NEW_REQUEST);
 
+                    // stop any idle GPU keep-warm kernel before slot selection / cache loads touch the GPU
+                    keep_warm_stop();
+
                     server_slot * slot = get_available_slot(task);
 
                     //
@@ -8745,6 +8858,7 @@ private:
                         break;
                     }
                     slot->bump_prompt_state();
+                    keep_warm_stop();
 
                     const int64_t t_start = ggml_time_us();
 
@@ -8814,6 +8928,8 @@ private:
                         queue_tasks.defer(std::move(task));
                         break;
                     }
+
+                    keep_warm_stop();
 
                     const int64_t t_start = ggml_time_us();
 
@@ -8948,6 +9064,7 @@ private:
                     }
 
                     // Erase token cache
+                    keep_warm_stop();
                     const size_t n_erased = slot->prompt.tokens.size();
 
                     slot->prompt_clear();
@@ -9407,6 +9524,7 @@ private:
                     // when they sit at or above the new sealed end or on a group boundary (whole sealed
                     // groups can be dropped by seq_rm); the server creates them on boundaries.
                     const int64_t start = ggml_time_us();
+                    keep_warm_stop();
                     const int32_t result = llama_sj_kvarn_compress_idle_keep(ctx_tgt, slot.id, end, slot.sj_kvarn_keep_from);
                     if (result < 0) {
                         SLT_WRN(slot, "%s", "SJ-KVaRN idle compression failed\n");
@@ -9435,12 +9553,16 @@ private:
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
         {
-            bool all_idle = true;
+            bool all_idle       = true;
+            bool any_processing = false;
 
             for (auto & slot : slots) {
-                if (slot.is_processing() && !slot.audio_wait) {
-                    all_idle = false;
-                    break;
+                if (slot.is_processing()) {
+                    any_processing = true;
+                    if (!slot.audio_wait) {
+                        all_idle = false;
+                        break;
+                    }
                 }
             }
 
@@ -9449,9 +9571,17 @@ private:
 
                 metrics_flush_idle();
 
+                if (!any_processing && keep_warm_pending) {
+                    keep_warm_pending = false;
+                    keep_warm_start();
+                }
+
                 return; // skip further processing
 
             } else {
+                keep_warm_stop();
+                keep_warm_pending = true;
+
                 SRV_DBG("%s", "posting NEXT_RESPONSE\n");
 
                 server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
@@ -14212,6 +14342,7 @@ void server_context::start_loop() {
 
     // the loop returns on shutdown: keep the cached conversations for the next run
     if (!impl->sleeping) {
+        impl->keep_warm_stop(); // no warm kernel beside the prompt-cache copies
         impl->prompt_cache_flush();
     }
 }
