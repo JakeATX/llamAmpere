@@ -488,6 +488,36 @@ static void test_onegpu_eligibility() {
         og_setenv(off); CHECK(!server_onegpu_auto_env_enabled());
     }
     og_setenv(nullptr);
+    {   // env snapshot/restore: a variable the probe added is removed, a changed one comes back (empty value kept on POSIX)
+        auto put = [](const char * k, const char * v) {
+#ifdef _WIN32
+            _putenv_s(k, v ? v : "");
+#else
+            if (v) { setenv(k, v, 1); } else { unsetenv(k); }
+#endif
+        };
+        put("TSP35_OG_KEEP", "a"); put("TSP35_OG_NEW", nullptr);
+#ifndef _WIN32
+        put("TSP35_OG_EMPTY", "");
+#endif
+        const auto snap = server_onegpu_env_snapshot();
+        put("TSP35_OG_KEEP", "b"); put("TSP35_OG_NEW", "x");
+#ifndef _WIN32
+        put("TSP35_OG_EMPTY", "y");
+#endif
+        server_onegpu_env_restore(snap);
+        CHECK(getenv("TSP35_OG_KEEP") && std::string(getenv("TSP35_OG_KEEP")) == "a");
+        CHECK(getenv("TSP35_OG_NEW") == nullptr);
+#ifndef _WIN32
+        CHECK(getenv("TSP35_OG_EMPTY") && std::string(getenv("TSP35_OG_EMPTY")).empty());
+        put("TSP35_OG_EMPTY", nullptr);
+#endif
+        put("TSP35_OG_KEEP", nullptr);
+    }
+    {   // an explicit -md drafter keeps the old path
+        common_params p; p.n_parallel = 1; p.speculative.draft.mparams.path = "draft.gguf";
+        CHECK(!server_onegpu_params_ok(p));
+    }
 }
 
 int main() {

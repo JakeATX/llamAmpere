@@ -177,7 +177,8 @@ static bool onegpu_params_ok(const common_params & p) {
     return p.n_parallel < 2 && !p.split_mode_explicit && !has_explicit_tensor_split(p) && p.main_gpu == 0 &&
            !p.n_cpu_moe_set && !p.n_cpu_moe_auto && !has_explicit_tbo(p) && !p.no_kv_offload && p.n_gpu_layers != 0 &&
            p.devices.empty() && p.mmproj_device == nullptr &&
-           p.speculative.draft.devices.empty() && p.speculative.draft.n_gpu_layers == -1; // -devd / -ngld pin the drafter
+           p.speculative.draft.devices.empty() && p.speculative.draft.n_gpu_layers == -1 && // -devd / -ngld pin the drafter
+           p.speculative.draft.mparams.path.empty(); // an explicit -md drafter is placed across the GPUs by the server: keep the old path
 }
 
 // qwen4exp file with experts (expert_count > 0), by metadata only; arch_out gets the architecture name, n_layer_out the
@@ -227,6 +228,17 @@ static std::map<std::string, std::string> onegpu_env_snapshot() {
     return out;
 }
 
+// exact value, including a variable set to the empty string (common_set_env("") would unset it); Windows keeps no
+// empty variables, so there an empty value stays unset as before
+static void onegpu_env_put(const std::string & name, const std::string & value) {
+#if defined(_WIN32)
+    _putenv_s(name.c_str(), value.c_str());
+#else
+    setenv(name.c_str(), value.c_str(), 1);
+#endif
+}
+
+// runs at server start before any worker thread exists (the plan is built before the model loads), so no lock is taken
 static void onegpu_env_restore(const std::map<std::string, std::string> & before) {
     const auto now = onegpu_env_snapshot();
     for (const auto & kv : now) {
@@ -237,7 +249,7 @@ static void onegpu_env_restore(const std::map<std::string, std::string> & before
     for (const auto & kv : before) {
         auto it = now.find(kv.first);
         if (it == now.end() || it->second != kv.second) {
-            common_set_env(kv.first, kv.second);
+            onegpu_env_put(kv.first, kv.second);
         }
     }
 }
@@ -417,6 +429,8 @@ bool server_tsplit_auto1_gpus_matched(const std::vector<server_tsplit_auto1_gpu>
 bool server_tsplit_auto1_model_ok(const std::string & path, std::string & arch_out, bool * looped_out) { return auto1_model_ok(path, arch_out, looped_out); }
 bool server_onegpu_auto_env_enabled() { return onegpu_auto_env_enabled(); }
 bool server_onegpu_ngl_ok(int32_t n_gpu_layers, uint32_t n_layer) { return onegpu_ngl_ok(n_gpu_layers, n_layer); }
+std::map<std::string, std::string> server_onegpu_env_snapshot() { return onegpu_env_snapshot(); }
+void server_onegpu_env_restore(const std::map<std::string, std::string> & before) { onegpu_env_restore(before); }
 bool server_onegpu_params_ok(const common_params & p) { return onegpu_params_ok(p); }
 bool server_onegpu_moe_model_ok(const std::string & path, std::string & arch_out, uint32_t * n_layer_out) { return onegpu_moe_model_ok(path, arch_out, n_layer_out); }
 

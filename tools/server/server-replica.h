@@ -1,5 +1,7 @@
 #pragma once
 
+#include <map>
+
 #include "server-context.h"
 
 #include <atomic>
@@ -25,6 +27,8 @@ bool server_tsplit_auto1_model_ok(const std::string & path, std::string & arch_o
 // TSP35 ONEGPU (LLAMA_ONEGPU_AUTO, default ON): 1-slot qwen4exp MoE file that fits one GPU runs on one GPU, not the layer split
 bool server_onegpu_auto_env_enabled();
 bool server_onegpu_ngl_ok(int32_t n_gpu_layers, uint32_t n_layer); // all layers on GPU: ngl < 0 or > block count
+std::map<std::string, std::string> server_onegpu_env_snapshot();                 // whole-process environment
+void server_onegpu_env_restore(const std::map<std::string, std::string> & before); // back to a snapshot exactly
 bool server_onegpu_params_ok(const common_params & p);
 bool server_onegpu_moe_model_ok(const std::string & path, std::string & arch_out, uint32_t * n_layer_out = nullptr); // qwen4exp with expert_count > 0; n_layer_out = block_count
 
