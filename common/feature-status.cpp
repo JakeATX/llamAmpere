@@ -29,10 +29,12 @@ bool is_expert(const common_feature_tensor & t) {
 }
 
 // ggml-cuda dense-tc.cu ggml_cuda_dense_tc_wants (types) + ggml-cuda.cu ggml_cuda_dense_tc_fits (2D, bf16 copy <= 512 MiB)
+bool dense_tc_type(const common_feature_tensor & t) {
+    return t.type == GGML_TYPE_Q4_K || t.type == GGML_TYPE_Q5_K || t.type == GGML_TYPE_Q6_K || t.type == GGML_TYPE_IQ4_XS;
+}
+
 bool dense_tc_eligible(const common_feature_tensor & t) {
-    const bool type_ok = t.type == GGML_TYPE_Q4_K || t.type == GGML_TYPE_Q5_K || t.type == GGML_TYPE_Q6_K ||
-                         t.type == GGML_TYPE_IQ4_XS;
-    return type_ok && t.ne[2] == 1 && t.ne[3] == 1 && t.ne[0] * t.ne[1] * 2 <= ((int64_t) 512 << 20);
+    return dense_tc_type(t) && t.ne[2] == 1 && t.ne[3] == 1 && t.ne[0] * t.ne[1] * 2 <= ((int64_t) 512 << 20);
 }
 
 // ggml-cuda ait.cu ggml_cuda_ait_supported / ggml_cuda_mul_mat_ait: AIT2/3/4/2P, K % 1024, M % 32, M >= 1024, 2D
@@ -143,7 +145,7 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
         const int    mode   = e ? atoi(e) : 0;
         long long    min_tc = env_ll("GGML_CUDA_DENSE_TC_MIN", 4096);
         min_tc = min_tc > 0 ? min_tc : 4096;
-        const int n_dense = count_if(wc, false, dense_tc_eligible), n_exp = count_if(wc, true, dense_tc_eligible);
+        const int n_dense = count_if(wc, false, dense_tc_eligible), n_exp = count_if(wc, true, dense_tc_type);
         if (mode == 0) {
             if (env_str("GGML_CUDA_DENSE_TC_MIN")) {
                 no_op("DENSE_TC", "GGML_CUDA_DENSE_TC_MIN is set but GGML_CUDA_DENSE_TC is unset/0 (mode off): the MIN does "
