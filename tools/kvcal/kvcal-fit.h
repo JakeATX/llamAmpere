@@ -89,11 +89,11 @@ inline void eig_sym(std::vector<double> A, int D, std::vector<double> & V, std::
     for (int i = 0; i < D; ++i) { w[i] = A[(size_t) i*D + i]; }
 }
 
-// M^p for symmetric positive semi-definite M (eigenvalues floored at 1e-12 of the largest)
+// M^p for symmetric positive semi-definite M (eigenvalues floored at 1e-10 of the largest)
 inline std::vector<double> sym_pow(const std::vector<double> & V, const std::vector<double> & w, int D, double p) {
     const double wmax = std::max(*std::max_element(w.begin(), w.end()), 1e-300);
     std::vector<double> f(D), R((size_t) D*D, 0.0);
-    for (int k = 0; k < D; ++k) { f[k] = std::pow(std::max(w[k], 1e-12*wmax), p); }
+    for (int k = 0; k < D; ++k) { f[k] = std::pow(std::max(w[k], 1e-10*wmax), p); }
     for (int i = 0; i < D; ++i) for (int j = 0; j < D; ++j) {
         double s = 0.0;
         for (int k = 0; k < D; ++k) { s += V[(size_t) i*D + k]*f[k]*V[(size_t) j*D + k]; }
@@ -146,15 +146,17 @@ inline double model_error(const std::vector<double> & A, const std::vector<doubl
     return e;
 }
 
+constexpr double min_ridge = 1e-4; // below this rounding leaves C indefinite and A blows up (review 12-11)
+
 struct fit_opts {
-    double ridge = 0.05;  // fraction of the mean eigenvalue added to every matrix
+    double ridge = 0.05;  // fraction of the mean eigenvalue added to every matrix (at least min_ridge)
     bool   fit_k = true;  // false: AK = AQ = H
     bool   fit_v = true;  // false: AV = AO = H
 };
 
 struct head_fit {
     std::vector<double> aq, ak, av, ao; // D*D row-major, y = A x
-    double ek_had = 0, ek_fit = 0, ev_had = 0, ev_fit = 0; // model errors on the unregularised statistics
+    double ek_had = 0, ek_fit = 0, ev_had = 0, ev_fit = 0; // model errors on the statistics (min_ridge only)
 };
 
 inline head_fit fit_head(const head_stats & st, int D, const fit_opts & o) {
@@ -163,6 +165,7 @@ inline head_fit fit_head(const head_stats & st, int D, const fit_opts & o) {
     for (int i = 0; i < D; ++i) { I[(size_t) i*D + i] = 1.0; }
     head_fit r;
     r.aq = r.ak = r.av = r.ao = H;
+    const double ridge = std::max(o.ridge, min_ridge);
 
     // statistics: centred K covariance, E[q q^T], E[v v^T]
     std::vector<double> C((size_t) D*D), Sq((size_t) D*D), Sv((size_t) D*D);
@@ -176,33 +179,45 @@ inline head_fit fit_head(const head_stats & st, int D, const fit_opts & o) {
 
     std::vector<double> V, w;
     if (o.fit_k && st.n_k > 0 && st.n_q > 0) {
-        eig_sym(ridged(C, D, o.ridge), D, V, w);
+        const auto Cr = ridged(C, D, ridge);
+        eig_sym(Cr, D, V, w);
         const auto Ch = sym_pow(V, w, D, 0.5), Cmh = sym_pow(V, w, D, -0.5);
-        const auto P = matmul(matmul(Ch, ridged(Sq, D, o.ridge), D), Ch, D);
+        const auto P = matmul(matmul(Ch, ridged(Sq, D, ridge), D), Ch, D);
         eig_sym(P, D, V, w);
         auto ak = matmul(matmul(H, sym_pow(V, w, D, 0.25), D), Cmh, D);
         auto aq = matmul(matmul(H, sym_pow(V, w, D, -0.25), D), Ch, D);
         // keep the transformed K energy equal to the Hadamard's (fp16 range of the cache input)
-        const double c = std::sqrt(trace(C, D)/std::max(trace(matmul(matmul(ak, C, D), transpose(ak, D), D), D), 1e-300));
+        const double c = std::sqrt(trace(Cr, D)/trace(matmul(matmul(ak, Cr, D), transpose(ak, D), D), D)); // Cr: positive definite
         for (auto & x : ak) { x *= c; }
         for (auto & x : aq) { x /= c; }
         r.ak = ak; r.aq = aq;
     }
     if (o.fit_v && st.n_v > 0) {
-        eig_sym(ridged(Sv, D, o.ridge), D, V, w);
+        const auto Svr = ridged(Sv, D, ridge);
+        eig_sym(Svr, D, V, w);
         auto av = matmul(H, sym_pow(V, w, D, -0.25), D);
         auto ao = matmul(sym_pow(V, w, D, 0.25), H, D);
-        const double c = std::sqrt(trace(Sv, D)/std::max(trace(matmul(matmul(av, Sv, D), transpose(av, D), D), D), 1e-300));
+        const double c = std::sqrt(trace(Svr, D)/trace(matmul(matmul(av, Svr, D), transpose(av, D), D), D));
         for (auto & x : av) { x *= c; }
         for (auto & x : ao) { x /= c; }
         r.av = av; r.ao = ao;
     }
+    // model errors on the statistics made positive semi-definite (rounding can leave C slightly indefinite)
+    C = ridged(C, D, min_ridge); Sq = ridged(Sq, D, min_ridge); Sv = ridged(Sv, D, min_ridge);
     r.ek_had = model_error(H, C, H, Sq, D);
     r.ek_fit = model_error(r.ak, C, r.aq, Sq, D);
     const auto aoT = transpose(r.ao, D);
     r.ev_had = model_error(H, Sv, H, I, D);
     r.ev_fit = model_error(r.av, Sv, aoT, I, D); // (AO^T AO)_ii = (AO^T I AO)_ii
     return r;
+}
+
+// every matrix entry finite and representable in f32, model errors non-negative: refuse to write otherwise
+inline bool fit_ok(const head_fit & r) {
+    for (const auto * m : { &r.aq, &r.ak, &r.av, &r.ao }) {
+        for (double x : *m) { if (!std::isfinite(x) || std::fabs(x) > 1e30) { return false; } }
+    }
+    return r.ek_fit >= 0 && r.ev_fit >= 0 && std::isfinite(r.ek_fit) && std::isfinite(r.ev_fit);
 }
 
 // ---- files ----

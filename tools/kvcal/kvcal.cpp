@@ -3,7 +3,8 @@
 //   collect: llama-kvcal -m model.gguf -f calib.txt -c 4096 -b 512 -ub 512 --chunks 8 -ngl 99 -o stats.kvcs
 //            runs the model over the text with a plain KV cache and accumulates, per full-attention layer and KV head,
 //            sum k, sum k k^T (post-RoPE K), sum q q^T (post-RoPE Q of the head's query group) and sum v v^T, read from
-//            the graph's Qcur/Kcur/Vcur nodes through the eval callback (no runtime change).
+//            the graph's Qcur/Kcur/Vcur nodes through the eval callback (no runtime change). Qwen 3.5/3.6 naming
+//            (kvcal-capture.h); head dim 256 only (the loader's limit); other naming, e.g. Gemma 4, stops with an error.
 //   fit:     llama-kvcal fit --stats stats.kvcs -o model.sjwu [--ridge 0.05] [--only k|v] [--identity] [-t N]
 //            fits the transforms (see kvcal-fit.h) and prints the model error against the built-in Hadamard per layer.
 
@@ -11,6 +12,7 @@
 #include "common.h"
 #include "log.h"
 #include "llama.h"
+#include "kvcal-capture.h"
 #include "kvcal-fit.h"
 
 #include <atomic>
@@ -36,35 +38,22 @@ struct collector {
 };
 collector g_col;
 
-// which of q/k/v this node is, and its layer; -1 if none
-int classify(const ggml_tensor * t, int & il) {
-    const char * nm = t->name;
-    const char * dash = strrchr(nm, '-');
-    if (dash == nullptr || dash[1] == '\0') { return -1; }
-    char * end = nullptr;
-    il = (int) strtol(dash + 1, &end, 10);
-    if (*end != '\0') { return -1; }
-    const size_t len = (size_t) (dash - nm);
-    if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16) { return -1; }
-    if (ggml_n_dims(t) < 2 || t->ne[3] != 1) { return -1; }
-    // post-RoPE Q/K only (the pre-norm projections carry the same name)
-    if (len == 4 && memcmp(nm, "Qcur", 4) == 0 && t->op == GGML_OP_ROPE) { return 0; }
-    if (len == 4 && memcmp(nm, "Kcur", 4) == 0 && t->op == GGML_OP_ROPE) { return 1; }
-    // V: the model names the projection and its head reshape both Vcur; count only the first (src not also Vcur-N)
-    if (len == 4 && memcmp(nm, "Vcur", 4) == 0 && ggml_n_dims(t) == 3 && !(t->src[0] && strcmp(t->src[0]->name, nm) == 0)) { return 2; }
-    return -1;
-}
-
 bool collect_cb(ggml_tensor * t, bool ask, void *) {
     collector & c = g_col;
     int il = -1;
-    const int kind = classify(t, il);
+    const int kind = kvcal::classify(t, il);
     if (kind < 0) { return ask ? false : true; }
     if (ask) {
         return true;
     }
     const int64_t D = t->ne[0], nh = t->ne[1], T = t->ne[2];
-    if (c.D == 0 && kind != 0) { c.D = (int) D; c.H = (int) nh; } // Q (n_head wide) may come first: dropped until K/V fix H
+    if (c.D == 0 && kind != 0) { // Q (n_head wide) may come first: dropped until K/V fix H
+        if (D != 256) {
+            LOG_ERR("kvcal: head dim %lld, the SJWU loader takes 256 only\n", (long long) D);
+            exit(1);
+        }
+        c.D = (int) D; c.H = (int) nh;
+    }
     if (c.D == 0 || D != c.D || (kind != 0 && nh != c.H) || (kind == 0 && nh % c.H != 0)) {
         return true; // geometry differs from the cache's (e.g. a mixed-shape layer): not a transform layer
     }
@@ -132,7 +121,7 @@ int run_fit(int argc, char ** argv) {
     if (!kvcal::read_stats(in, D, H, L)) { fprintf(stderr, "kvcal fit: cannot read statistics %s\n", in.c_str()); return 1; }
     if (D != 256) { fprintf(stderr, "kvcal fit: head dim %d, the SJWU loader takes 256 only\n", D); return 1; }
     if (identity) { o.fit_k = o.fit_v = false; } // the built-in Hadamard written as a file: control arm
-    fprintf(stderr, "kvcal fit: %zu layers, %d KV heads, D=%d, ridge %.4f, fit K %d V %d\n", L.size(), H, D, o.ridge, o.fit_k, o.fit_v);
+    fprintf(stderr, "kvcal fit: %zu layers, %d KV heads, D=%d, ridge %.4f (min %.4f), fit K %d V %d\n", L.size(), H, D, o.ridge, kvcal::min_ridge, o.fit_k, o.fit_v);
 
     std::vector<std::vector<kvcal::head_fit>> fits(L.size(), std::vector<kvcal::head_fit>(H));
     std::atomic<size_t> next_job{0};
@@ -156,6 +145,12 @@ int run_fit(int argc, char ** argv) {
     }
     fprintf(stderr, "kvcal fit: all layers  model error fit/Hadamard  K %.4f  V %.4f (model only: the KLD screen decides)\n",
             sk_f/std::max(sk_h, 1e-300), sv_f/std::max(sv_h, 1e-300));
+    for (size_t l = 0; l < L.size(); ++l) for (int h = 0; h < H; ++h) {
+        if (!kvcal::fit_ok(fits[l][h])) {
+            fprintf(stderr, "kvcal fit: layer %d head %d: non-finite or degenerate fit (raise --ridge); nothing written\n", L[l].il, h);
+            return 1;
+        }
+    }
     if (!kvcal::write_sjwu(out, D, H, ils, fits)) { fprintf(stderr, "kvcal fit: cannot write %s\n", out.c_str()); return 1; }
     fprintf(stderr, "kvcal fit: wrote %s\n", out.c_str());
     return 0;

@@ -2,6 +2,7 @@
 // eigen solver, identity statistics give the built-in Hadamard, AQ^T AK = I and AO AV = I, file layouts, and the real
 // SJ-KVaRN 4/4 scalar codec: the fitted transform lowers the score error and the V reconstruction error vs the Hadamard.
 
+#include "kvcal-capture.h"
 #include "kvcal-fit.h"
 #include "ggml-sjkvarn.h"
 
@@ -119,8 +120,35 @@ static void codec_error(const synth & s, const kvcal::head_fit & f, int D, doubl
     e_score /= (s.nq + 7)/8;
 }
 
+// capture filter on the node shapes and names the Qwen 3.5 graph builds: exactly one Q, K and V per layer
+static void test_classify() {
+    ggml_init_params ip = { 16*1024*1024, nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    const int D = 256, Hq = 6, Hkv = 2, T = 8;
+    ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
+    ggml_tensor * vproj = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D*Hkv, T);    ggml_set_name(vproj, "Vcur-3");
+    ggml_tensor * v3    = ggml_reshape_3d(ctx, vproj, D, Hkv, T);              ggml_set_name(v3, "Vcur-3");
+    ggml_tensor * v3b   = ggml_reshape_3d(ctx, v3, D, Hkv, T);                 ggml_set_name(v3b, "Vcur-3");
+    ggml_tensor * kpre  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, Hkv, T);   ggml_set_name(kpre, "Kcur-3");
+    ggml_tensor * krope = ggml_rope(ctx, kpre, pos, 64, 0);                    ggml_set_name(krope, "Kcur-3");
+    ggml_tensor * qpre  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, Hq, T);    ggml_set_name(qpre, "Qcur_normed-3");
+    ggml_tensor * qrope = ggml_rope(ctx, qpre, pos, 64, 0);                    ggml_set_name(qrope, "Qcur-3");
+    ggml_tensor * other = ggml_rope(ctx, qpre, pos, 64, 0);                    ggml_set_name(other, "lsa_spec_q-3");
+    int counts[3] = { 0, 0, 0 };
+    for (ggml_tensor * t : { vproj, v3, v3b, kpre, krope, qpre, qrope, other, pos }) {
+        int il = -1;
+        const int k = kvcal::classify(t, il);
+        if (k >= 0) { ++counts[k]; CHECK(il == 3, "layer parse"); }
+    }
+    CHECK(counts[0] == 1 && counts[1] == 1 && counts[2] == 1, "capture counts q %d k %d v %d", counts[0], counts[1], counts[2]);
+    int il = -1;
+    CHECK(kvcal::classify(v3, il) == 2 && kvcal::classify(krope, il) == 1 && kvcal::classify(qrope, il) == 0, "capture picks");
+    ggml_free(ctx);
+}
+
 int main() {
     test_eig();
+    test_classify();
 
     const int D = 256;
     const auto H = kvcal::hadamard(D);
@@ -144,6 +172,7 @@ int main() {
         const double ik = max_abs_diff(kvcal::matmul(kvcal::transpose(f.aq, D), f.ak, D), I);
         const double iv = max_abs_diff(kvcal::matmul(f.ao, f.av, D), I);
         CHECK(ik < 1e-6 && iv < 1e-6, "inverse pair broken: AQ^T AK %g, AO AV %g (ridge %g)", ik, iv, ridge);
+        CHECK(kvcal::fit_ok(f), "fit not finite (ridge %g, clamped to at least %g)", ridge, kvcal::min_ridge);
         CHECK(f.ek_fit < f.ek_had && f.ev_fit < f.ev_had, "model error not lowered (ridge %g)", ridge);
         kvcal::head_fit hf; hf.aq = hf.ak = hf.av = hf.ao = H;
         double sh, vh, sf, vf;
