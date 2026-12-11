@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace amp {
@@ -103,6 +104,47 @@ static __global__ void k_amp_gather_rows(
     for (int64_t k = (int64_t) threadIdx.x; k < K; k += (int64_t) blockDim.x) {
         y[k] = x[k];
     }
+}
+
+static constexpr int64_t AMP_CAL_HOST_ACC_MIN_ELEMS = 65536;
+
+static int host_acc_threads(int64_t n_elems, int64_t n_rows) {
+    if (n_elems < AMP_CAL_HOST_ACC_MIN_ELEMS || n_rows <= 1) return 1;
+    const unsigned int hw_u = std::thread::hardware_concurrency();
+    const int cap = (hw_u > 0u) ? (int) std::min<unsigned int>(hw_u, 16u) : 1;
+    const int64_t by_work = std::min<int64_t>(cap, n_elems / (AMP_CAL_HOST_ACC_MIN_ELEMS / 2));
+    return (int) std::max<int64_t>(1, std::min<int64_t>(by_work, n_rows));
+}
+
+// Balanced contiguous row boundary for upper-triangular loop dr in [0, mr).
+static int64_t tri_row_bound(int tid, int nt, int64_t mr) {
+    if (tid <= 0) return 0;
+    if (tid >= nt) return mr;
+    const double frac_rem = (double) (nt - tid) / (double) nt;
+    const int64_t rem = (int64_t) std::llround(std::sqrt(frac_rem) * (double) mr);
+    return std::max<int64_t>(0, std::min<int64_t>(mr, mr - rem));
+}
+
+template <typename Fn>
+static void run_parallel_host(int n_threads, Fn && fn) {
+    if (n_threads <= 1) {
+        fn(0, 1);
+        return;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve((size_t) (n_threads - 1));
+    struct JoinGuard {
+        std::vector<std::thread> & ws;
+        ~JoinGuard() {
+            for (auto & th : ws) {
+                if (th.joinable()) th.join();
+            }
+        }
+    } join_guard{workers};
+    for (int tid = 1; tid < n_threads; ++tid) {
+        workers.emplace_back([&fn, tid, n_threads]() { fn(tid, n_threads); });
+    }
+    fn(0, n_threads);
 }
 
 } // namespace
@@ -304,18 +346,23 @@ bool AmpCalCudaCtx::accumulate_syrk_upper(
         if (!cu_ok(cudaMemcpy(h_tile_pinned_, ds->d_tile, diag_bytes, cudaMemcpyDeviceToHost), "D2H diag tile")) {
             return false;
         }
-        for (int64_t dr = 0; dr < mr; ++dr) {
-            const int64_t r = r0 + dr;
-            double * dst_row = H_triu_acc_f64 + triu_row_off(r);
-            const float * src_col = h_tile_pinned_ + (size_t) dr * (size_t) mr + (size_t) dr;
-            const int64_t len = mr - dr;
-            if (diag_acc_f64) {
-                diag_acc_f64[r] += (double) src_col[0];
+        const int diag_nt = host_acc_threads(mr * (mr + 1) / 2, mr);
+        run_parallel_host(diag_nt, [&](int tid, int nt) {
+            const int64_t dr_beg = tri_row_bound(tid, nt, mr);
+            const int64_t dr_end = tri_row_bound(tid + 1, nt, mr);
+            for (int64_t dr = dr_beg; dr < dr_end; ++dr) {
+                const int64_t r = r0 + dr;
+                double * dst_row = H_triu_acc_f64 + triu_row_off(r);
+                const float * src_col = h_tile_pinned_ + (size_t) dr * (size_t) mr + (size_t) dr;
+                const int64_t len = mr - dr;
+                if (diag_acc_f64) {
+                    diag_acc_f64[r] += (double) src_col[0];
+                }
+                for (int64_t k = 0; k < len; ++k) {
+                    dst_row[k] += (double) src_col[k];
+                }
             }
-            for (int64_t k = 0; k < len; ++k) {
-                dst_row[k] += (double) src_col[k];
-            }
-        }
+        });
 
         for (int64_t c0 = r0 + mr; c0 < K; c0 += T) {
             const int64_t mc = std::min<int64_t>(T, K - c0);
@@ -333,14 +380,19 @@ bool AmpCalCudaCtx::accumulate_syrk_upper(
             if (!cu_ok(cudaMemcpy(h_tile_pinned_, ds->d_tile, off_bytes, cudaMemcpyDeviceToHost), "D2H offdiag tile")) {
                 return false;
             }
-            for (int64_t dr = 0; dr < mr; ++dr) {
-                const int64_t r = r0 + dr;
-                double * dst = H_triu_acc_f64 + triu_row_off(r) + (size_t) (c0 - r);
-                const float * src = h_tile_pinned_ + (size_t) dr * (size_t) mc;
-                for (int64_t dc = 0; dc < mc; ++dc) {
-                    dst[dc] += (double) src[dc];
+            const int off_nt = host_acc_threads(mr * mc, mr);
+            run_parallel_host(off_nt, [&](int tid, int nt) {
+                const int64_t dr_beg = (mr * tid) / nt;
+                const int64_t dr_end = (mr * (tid + 1)) / nt;
+                for (int64_t dr = dr_beg; dr < dr_end; ++dr) {
+                    const int64_t r = r0 + dr;
+                    double * dst = H_triu_acc_f64 + triu_row_off(r) + (size_t) (c0 - r);
+                    const float * src = h_tile_pinned_ + (size_t) dr * (size_t) mc;
+                    for (int64_t dc = 0; dc < mc; ++dc) {
+                        dst[dc] += (double) src[dc];
+                    }
                 }
-            }
+            });
         }
     }
     return true;
