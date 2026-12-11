@@ -955,7 +955,11 @@ k_hc_up_tf32(
 // =================================================================================================
 // IMMA2 Stage 0: 128-bit float4 loads + 8-lane-parallel 15-bit quant (ZERO packing shuffles!)
 // =================================================================================================
-template <bool FOLD>
+// [P35-HCDPF] PF = true (GGML_CUDA_P35_HCD_PF=<min T>, used at T >= that, default off): before its own work every thread issues prefetch.global.L2 for
+// a grid-strided share of the next stage-1 weight bytes (pf_w0[0, pf_n0) and pf_w1[0, pf_n1), 128-byte lines), so the
+// ~2.3 MB of hc down weights are on their way into L2 while stage 0 runs (stage 1 cannot start its cp.async loads until
+// stage 0 ends). Hint only: no value or order changes, same bits. PF = false compiles the base kernel unchanged.
+template <bool FOLD, bool PF = false>
 static __global__ void __launch_bounds__(256)
 k_hc_down_stage_imma2(
         const float * __restrict__ x,
@@ -967,8 +971,22 @@ k_hc_down_stage_imma2(
         uint2       * __restrict__ Xq,
         float       * __restrict__ Xs,
         float       * __restrict__ dst,
-        const PostFold             pf) {
+        const PostFold             pf,
+        const char  *              pf_w0 = nullptr,
+        const int64_t              pf_n0 = 0,
+        const char  *              pf_w1 = nullptr,
+        const int64_t              pf_n1 = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (PF) {
+        const int64_t nthr = (int64_t) gridDim.x * gridDim.y * blockDim.x;
+        const int64_t i0   = ((int64_t) blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+        for (int64_t off = i0 * 128; off < pf_n0; off += nthr * 128) {
+            ggml_cuda_prefetch_l2(pf_w0 + off);
+        }
+        for (int64_t off = i0 * 128; off < pf_n1; off += nthr * 128) {
+            ggml_cuda_prefetch_l2(pf_w1 + off);
+        }
+    }
     const int s        = (int) blockIdx.x;
     const int t        = (int) blockIdx.y;
     const int tid      = (int) threadIdx.x;
@@ -1077,7 +1095,7 @@ k_hc_down_stage_imma2(
         }
     }
 #else
-    GGML_UNUSED_VARS(x, wn, n_embd, n_rows, T, eps, Xq, Xs, dst, pf);
+    GGML_UNUSED_VARS(x, wn, n_embd, n_rows, T, eps, Xq, Xs, dst, pf, pf_w0, pf_n0, pf_w1, pf_n1);
 #endif
 }
 
@@ -1549,12 +1567,42 @@ void ggml_cuda_q4_hc_q8_dp4a_down(ggml_backend_cuda_context & ctx, ggml_tensor *
         if (act_slot < 0) {
             hctc::act_slot_invalidate(ctx, d_slot, dst);
         }
+        // [P35-HCDPF] GGML_CUDA_P35_HCD_PF=<min T> (default unset/0 = off): stage 0 prefetches the stage-1 weights into L2 when
+        // T >= min T (same bits). B14 (RTX 3090 bench): -0.31/-0.51/-0.64 us per call at T=3/4/5..8, but +0.05 at T=2 and +1.03 at
+        // T=1 (only 4*T stage-0 CTAs issue all ~18K line prefetches; this op path itself only runs at T >= 2), so 3 is the useful setting.
+        static const int p35_hcd_pf_min_t = [] {
+            const char * e = getenv("GGML_CUDA_P35_HCD_PF");
+            const int v = e ? atoi(e) : 0;
+            return (v >= 1 && v <= 8) ? v : 0;
+        }();
+        const bool p35_hcd_pf = p35_hcd_pf_min_t > 0 && T >= p35_hcd_pf_min_t;
+        static std::atomic<bool> logged_pf{false};
+        if (p35_hcd_pf && !logged_pf.exchange(true)) {
+            GGML_LOG_INFO("[Q4-HC-Q8-TC] P35-HCDPF=%d hc down stage 0 prefetches stage-1 weights into L2 for T >= %d (first T=%d)\n",
+                    p35_hcd_pf_min_t, p35_hcd_pf_min_t, T);
+        }
+        const char *  pf_w0 = (const char *) wd->data;
+        const int64_t pf_n0 = (int64_t) R * wd->nb[1];
+        const char *  pf_w1 = wi ? (const char *) wi->data : nullptr;
+        const int64_t pf_n1 = wi ? (int64_t) (n_rows - R) * wi->nb[1] : 0;
         if (hpost != nullptr) {
-            hctc::k_hc_down_stage_imma2<true ><<<grid0, 256, 0, stream>>>(
-                (const float *) x->data, (const float *) wn->data, n_embd, n_rows, T, eps, Xq.get(), Xs.get(), (float *) dst->data, pf);
+            if (p35_hcd_pf) {
+                hctc::k_hc_down_stage_imma2<true, true><<<grid0, 256, 0, stream>>>(
+                    (const float *) x->data, (const float *) wn->data, n_embd, n_rows, T, eps, Xq.get(), Xs.get(), (float *) dst->data, pf,
+                    pf_w0, pf_n0, pf_w1, pf_n1);
+            } else {
+                hctc::k_hc_down_stage_imma2<true ><<<grid0, 256, 0, stream>>>(
+                    (const float *) x->data, (const float *) wn->data, n_embd, n_rows, T, eps, Xq.get(), Xs.get(), (float *) dst->data, pf);
+            }
         } else {
-            hctc::k_hc_down_stage_imma2<false><<<grid0, 256, 0, stream>>>(
-                (const float *) x->data, (const float *) wn->data, n_embd, n_rows, T, eps, Xq.get(), Xs.get(), (float *) dst->data, pf);
+            if (p35_hcd_pf) {
+                hctc::k_hc_down_stage_imma2<false, true><<<grid0, 256, 0, stream>>>(
+                    (const float *) x->data, (const float *) wn->data, n_embd, n_rows, T, eps, Xq.get(), Xs.get(), (float *) dst->data, pf,
+                    pf_w0, pf_n0, pf_w1, pf_n1);
+            } else {
+                hctc::k_hc_down_stage_imma2<false><<<grid0, 256, 0, stream>>>(
+                    (const float *) x->data, (const float *) wn->data, n_embd, n_rows, T, eps, Xq.get(), Xs.get(), (float *) dst->data, pf);
+            }
         }
         if (use_f1 && cnt_off >= 0) {   // same cnt_off < 0 rule as P35-HCDV1
             if (use_f1 == 1) {
