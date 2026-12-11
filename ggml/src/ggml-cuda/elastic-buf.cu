@@ -281,10 +281,10 @@ static bool elastic_bind(ggml_cuda_elastic * e, CUdeviceptr addr, CUmemGenericAl
 }
 
 static bool elastic_rebind(ggml_cuda_elastic * e, size_t page, CUmemGenericAllocationHandle next,
-        CUmemGenericAllocationHandle previous) {
+        CUmemGenericAllocationHandle previous, bool fail_map = false) {
     const CUdeviceptr addr = e->base + page*e->page;
     CU_CHECK(cuMemUnmap(addr, e->page));
-    if (elastic_bind(e, addr, next)) {
+    if (!fail_map && elastic_bind(e, addr, next)) {
         return true;
     }
     GGML_ASSERT(elastic_bind(e, addr, previous) && "could not restore the original KV page mapping");
@@ -313,11 +313,11 @@ bool ggml_cuda_elastic_alias(ggml_cuda_elastic * e, size_t src, size_t dst, size
     }
     size_t done = 0;
     for (; done < count; ++done) {
-        if (e->test_fail_alias_after == static_cast<int>(done)) {
+        const bool fail_map = e->test_fail_alias_after == static_cast<int>(done);
+        if (fail_map) {
             e->test_fail_alias_after = -1;
-            break;
         }
-        if (!elastic_rebind(e, dst+done, e->aliases[src+done]->handle, previous[done]->handle)) {
+        if (!elastic_rebind(e, dst+done, e->aliases[src+done]->handle, previous[done]->handle, fail_map)) {
             break;
         }
         e->aliases[dst+done] = e->aliases[src+done];
