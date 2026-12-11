@@ -4373,8 +4373,10 @@ uint32_t llama_kv_cache::nk_kv_pad_for(uint32_t used_max_p1, uint32_t n_tps) con
         if (!e || !*e) {
             return 4096u;
         }
-        const int v = atoi(e);
-        return v < 0 ? 4096u : (uint32_t) std::min(v, 16384);
+        char * end = nullptr;
+        const long v = strtol(e, &end, 10);
+        // a non-number or negative value keeps the old floor (never silently turns the coarse pad on)
+        return (end == e || *end != '\0' || v < 0) ? 4096u : (uint32_t) std::min<long>(v, 16384);
     }();
     const uint32_t min_used = from_mu ? 16384u : pad_min_env;
     if (step <= 256u || swa_type != LLAMA_SWA_TYPE_NONE || used_max_p1 < min_used || n_tps == 0u || n_tps > 32u) {
