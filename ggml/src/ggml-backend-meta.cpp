@@ -524,6 +524,10 @@ struct ggml_backend_meta_simple_tensor_container {
     ggml_backend_meta_simple_tensor_container() {}
 };
 
+// [TSP35-PLANCACHE] bumped whenever a compute container is reset: the per-card simple tensors a cached subgraph plan
+// points at may then be gone, so the plan cache (GGML_META_PLAN_CACHE) drops every cached plan when it sees a new value
+static std::atomic<uint64_t> g_ggml_meta_stc_reset_gen{0};
+
 struct ggml_backend_meta_buffer_context {
     // FIXME
     // Most tensors can simply be stored statically in their own buffer.
@@ -1997,6 +2001,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer
         }
         stc.spill.clear();
         buf_ctx->stc_compute_dirty[buf_ctx->stc_compute_index] = false;
+        g_ggml_meta_stc_reset_gen.fetch_add(1, std::memory_order_relaxed);
     }
     return ggml_backend_meta_buffer_init_tensor_impl(stc, tensor);
 }
@@ -2801,6 +2806,119 @@ struct ggml_backend_meta_context {
     typedef int (*ggml_backend_meta_conv_ring_deps_fn_t)(struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
     ggml_backend_meta_conv_ring_deps_fn_t conv_ring_deps = nullptr;
 
+    // [TSP35-PLANCACHE] GGML_META_PLAN_CACHE=N (default 0 = off): keep the subgraph plans of up to N split graphs, keyed by
+    // graph UID. The scheduler hands this backend several split graphs per llama graph (and MTP alternates target/verify
+    // widths), so the single-entry UID check above misses on every call and the plan is rebuilt each time (HP35 12-11:
+    // rebuild_frac 1.000, ~0.4 ms per call). A plan is everything the rebuild writes that the dispatch reads; the cache
+    // swaps it in and out of the fields the rebuild and the dispatch already use, so neither path changes. Shared buffers
+    // (tmp, gather) are not part of a plan: plans are dropped when the gather buffer moves (gather tensors point into it)
+    // or a compute container is reset (the per-card node tensors may be gone).
+    struct plan_state {
+        struct per_backend {
+            std::vector<cgraph_config> cgraphs;
+            std::vector<ggml_tensor *> nodes;
+            std::vector<ggml_tensor *> gather_tensors;
+            std::vector<ggml_tensor *> gather_srcs;
+        };
+        uint64_t                     uid           = 0;
+        ggml_context_ptr             ctx;
+        std::vector<ggml_cgraph *>   cgraphs_aux;
+        std::vector<ggml_tensor *>   nodes_aux;
+        int                          max_nnodes    = 0;
+        size_t                       max_subgraphs = 0;
+        size_t                       n_subgraphs   = 0;
+        std::vector<subgraph_config> subgraphs;
+        std::vector<per_backend>     be;
+        uint64_t                     last_use      = 0;
+    };
+    int                     plan_cache_n     = -1; // read from the env on first use
+    std::vector<plan_state> plan_cache;
+    uint64_t                plan_epoch       = 0;  // bumped when the gather buffer is reallocated
+    uint64_t                plan_epoch_seen  = 0;
+    uint64_t                plan_reset_seen  = 0;
+    uint64_t                plan_tick        = 0;
+    uint64_t                plan_stats[4]    = {0, 0, 0, 0}; // calls, hits, misses, flushes
+
+    void plan_swap(plan_state & p) {
+        std::swap(p.uid, uid);
+        std::swap(p.ctx, ctx);
+        std::swap(p.cgraphs_aux, cgraphs_aux);
+        std::swap(p.nodes_aux, nodes_aux);
+        std::swap(p.max_nnodes, max_nnodes);
+        std::swap(p.max_subgraphs, max_subgraphs);
+        std::swap(p.n_subgraphs, n_subgraphs);
+        std::swap(p.subgraphs, subgraphs);
+        p.be.resize(backend_configs.size());
+        for (size_t j = 0; j < backend_configs.size(); j++) {
+            std::swap(p.be[j].cgraphs,        backend_configs[j].cgraphs);
+            std::swap(p.be[j].nodes,          backend_configs[j].nodes);
+            std::swap(p.be[j].gather_tensors, backend_configs[j].gather_tensors);
+            std::swap(p.be[j].gather_srcs,    backend_configs[j].gather_srcs);
+        }
+    }
+
+    // Called before the UID check. On return, uid == cgraph_uid means a valid plan for this graph is loaded (no rebuild);
+    // otherwise the loaded plan is free to be rebuilt (the previous plan was stashed in the cache).
+    void plan_select(uint64_t cgraph_uid) {
+        if (plan_cache_n < 0) {
+            const char * v = getenv("GGML_META_PLAN_CACHE");
+            plan_cache_n = v != nullptr ? std::max(0, std::min(256, atoi(v))) : 0;
+            if (plan_cache_n > 0) {
+                GGML_LOG_INFO("%s: [TSP35-PLANCACHE] subgraph plan cache on, %d entries\n", __func__, plan_cache_n);
+            }
+            plan_reset_seen = g_ggml_meta_stc_reset_gen.load(std::memory_order_relaxed);
+        }
+        if (plan_cache_n == 0) {
+            return;
+        }
+        plan_stats[0]++;
+        const uint64_t reset_gen = g_ggml_meta_stc_reset_gen.load(std::memory_order_relaxed);
+        if (reset_gen != plan_reset_seen || plan_epoch != plan_epoch_seen) {
+            for (plan_state & p : plan_cache) {
+                p.uid = 0; // keep the allocations for reuse, drop the plans
+            }
+            uid = 0;       // the loaded plan is stale too
+            plan_reset_seen = reset_gen;
+            plan_epoch_seen = plan_epoch;
+            plan_stats[3]++;
+        }
+        if (cgraph_uid != 0 && cgraph_uid != uid) {
+            plan_state * hit  = nullptr;
+            plan_state * slot = nullptr; // where the loaded plan goes on a miss: a free entry, else the least recently used
+            for (plan_state & p : plan_cache) {
+                if (p.uid == cgraph_uid) {
+                    hit = &p;
+                    break;
+                }
+                if (slot == nullptr || (slot->uid != 0 && (p.uid == 0 || p.last_use < slot->last_use))) {
+                    slot = &p;
+                }
+            }
+            if (hit != nullptr) {
+                plan_stats[1]++;
+                plan_swap(*hit); // the loaded plan goes where the hit was
+                hit->last_use = plan_tick;
+            } else {
+                plan_stats[2]++;
+                if (uid != 0) {
+                    if ((int) plan_cache.size() < plan_cache_n && (slot == nullptr || slot->uid != 0)) {
+                        plan_cache.emplace_back();
+                        slot = &plan_cache.back();
+                    }
+                    plan_swap(*slot); // stash the loaded plan; take that entry's allocations for the rebuild
+                    slot->last_use = plan_tick;
+                    uid = 0;
+                }
+            }
+        }
+        plan_tick++;
+        if (plan_stats[0] % 4000 == 0) {
+            GGML_LOG_INFO("[TSP35-PLANCACHE] calls=%llu hits=%llu misses=%llu flushes=%llu entries=%zu\n",
+                (unsigned long long) plan_stats[0], (unsigned long long) plan_stats[1], (unsigned long long) plan_stats[2],
+                (unsigned long long) plan_stats[3], plan_cache.size());
+        }
+    }
+
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) : meta_dev(meta_dev) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
         n_reduce_steps = std::ceil(std::log2(n_devs));
@@ -3297,6 +3415,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
 
+    backend_ctx->plan_select(cgraph->uid); // [TSP35-PLANCACHE] no-op unless GGML_META_PLAN_CACHE is set
+
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
     const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
 
@@ -3665,6 +3785,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 GGML_ASSERT(bcj.gather_buf != nullptr);
             }
             backend_ctx->max_gather_size = max_gather_size;
+            backend_ctx->plan_epoch++; // [TSP35-PLANCACHE] cached plans' gather tensors point into the old buffers
         }
 
         if (max_nnodes_raised || n_subgraphs > backend_ctx->max_subgraphs) {
