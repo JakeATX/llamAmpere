@@ -4872,16 +4872,17 @@ void common_prompt_checkpoint::update_tgt(
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
     // reuse the spare only when it fits without growing and without wasting more than 1/8 of it
-    if (spare != nullptr && data_tgt.capacity() < ckpt_size &&
+    auto & bytes = data_tgt.overwrite();
+    if (spare != nullptr && bytes.capacity() < ckpt_size &&
             spare->size() >= ckpt_size && spare->size() - ckpt_size <= ckpt_size / 8) {
-        data_tgt.swap(*spare);
+        bytes.swap(*spare);
         spare->clear();
         spare->shrink_to_fit();
     }
 
-    common_buf_resize(data_tgt, ckpt_size);
+    common_buf_resize(bytes, ckpt_size);
 
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
+    const size_t n = llama_state_seq_get_data_ext(ctx, bytes.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
@@ -4897,9 +4898,10 @@ void common_prompt_checkpoint::update_dft(
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
-    common_buf_resize(data_dft, ckpt_size);
+    auto & bytes = data_dft.overwrite();
+    common_buf_resize(bytes, ckpt_size);
 
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, flags);
+    const size_t n = llama_state_seq_get_data_ext(ctx, bytes.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }

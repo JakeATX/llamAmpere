@@ -763,8 +763,8 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
         w.val<int32_t>(c.id_task);
         w.val<int32_t>(c.pos_min);
         w.val<int32_t>(c.pos_max);
-        w.blob(c.data_tgt);
-        w.blob(c.data_dft);
+        w.blob(c.data_tgt.read());
+        w.blob(c.data_dft.read());
         w.blob(c.data_spec);
     }
     w.val<uint32_t>((uint32_t) lora_scales.size());
@@ -886,7 +886,7 @@ bool server_prompt_disk_tier::read(std::list<server_prompt_disk_entry>::iterator
     for (uint32_t i = 0; !why && i < n_ckpt; ++i) {
         common_prompt_checkpoint c;
         if (!r.claim(sizeof(c) + 2 * sizeof(void *)) || !r.val(c.n_tokens) || !r.val(c.id_task) || !r.val(c.pos_min) || !r.val(c.pos_max) ||
-            !r.blob(c.data_tgt) || !r.blob(c.data_dft) || !r.blob(c.data_spec)) {
+            !r.blob(c.data_tgt.overwrite()) || !r.blob(c.data_dft.overwrite()) || !r.blob(c.data_spec)) {
             why = "truncated checkpoint";
             break;
         }

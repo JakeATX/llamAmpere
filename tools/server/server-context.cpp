@@ -1406,7 +1406,10 @@ struct server_slot {
 
     void ckpt_recycle(common_prompt_checkpoint & c) {
         if (c.data_tgt.size() > ckpt_spare.size()) {
-            ckpt_spare = std::move(c.data_tgt);
+            auto spare = c.data_tgt.take_unique();
+            if (!spare.empty()) {
+                ckpt_spare = std::move(spare);
+            }
         }
     }
 
@@ -7321,7 +7324,7 @@ private:
             ok = ok && fwrite(&n_tokens,   sizeof(n_tokens),   1, f) == 1;
             ok = ok && fwrite(&cur.pos_min, sizeof(cur.pos_min), 1, f) == 1;
             ok = ok && fwrite(&cur.pos_max, sizeof(cur.pos_max), 1, f) == 1;
-            ok = ok && blob(cur.data_tgt) && blob(cur.data_dft) && blob(cur.data_spec);
+            ok = ok && blob(cur.data_tgt.read()) && blob(cur.data_dft.read()) && blob(cur.data_spec);
         }
         ok = ok && blob(spec);
         return fclose(f) == 0 && ok;
@@ -7383,7 +7386,7 @@ private:
                      cur.pos_max < std::numeric_limits<llama_pos>::max();
                 if (ok) {
                     remaining -= metadata_size;
-                    ok = blob(cur.data_tgt, limits[0]) && blob(cur.data_dft, limits[1]) && blob(cur.data_spec, limits[2]);
+                    ok = blob(cur.data_tgt.overwrite(), limits[0]) && blob(cur.data_dft.overwrite(), limits[1]) && blob(cur.data_spec, limits[2]);
                 }
             }
             ok = ok && blob(loaded_spec, limits[2]) && remaining == 0 && fgetc(f) == EOF && !ferror(f);

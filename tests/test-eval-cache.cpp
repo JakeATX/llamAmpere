@@ -490,7 +490,7 @@ static void test_streamed_header(const std::string & root) {
     put(&n, sizeof(n));
     put(&pmin, sizeof(pmin));
     put(&pmax, sizeof(pmax));
-    for (const auto * blob : {&c.data_tgt, &c.data_dft, &c.data_spec, &spec}) {
+    for (const auto * blob : {&c.data_tgt.read(), &c.data_dft.read(), &c.data_spec, &spec}) {
         const uint64_t size = blob->size();
         put(&size, sizeof(size));
         put(blob->data(), blob->size());
@@ -586,7 +586,7 @@ static void test_borrowed_checkpoints(const std::string & root) {
         return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     };
     for (const int64_t limit : {int64_t(0), int64_t(5), int64_t(7), INT64_MAX}) {
-        // Reproduce the old caller's deep-copy selection as a positive allocation control.
+        // Selecting checkpoints shares target and draft payloads; spec state is still copied.
         std::list<common_prompt_checkpoint> selected;
         allocation_probe::start(payload);
         for (const auto & c : checkpoints) {
@@ -595,7 +595,7 @@ static void test_borrowed_checkpoints(const std::string & root) {
             }
         }
         const size_t copies = allocation_probe::stop();
-        CHECK(copies == 3 * selected.size());
+        CHECK(copies == selected.size());
         CHECK(ec.add(tokens, selected, spec, true, id, err));
         const std::string expected = header_bytes();
 
