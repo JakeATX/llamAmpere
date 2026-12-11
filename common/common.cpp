@@ -5,6 +5,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "arch-defaults.h"
+#include "feature-status.h"
 
 #include "../src/llama-ext.h"
 
@@ -3471,6 +3472,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     // fork DEFPATH: one WARN block, every speed lever on/off/overridden and why (LLAMA_ENGAGED_REPORT=0 hides it)
     common_arch_defaults_report(params, model, lctx);
+    // fork (FEATLOG): LLAMA_LOG_FEATURES=1 adds the feature status block + FEATURE-WHY-NOT lines (log only)
+    common_feature_status_report(params, model, lctx);
 
     set_process_priority(params.cpuparams.priority);
 
