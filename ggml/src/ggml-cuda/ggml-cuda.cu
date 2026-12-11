@@ -6632,6 +6632,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     ggml_backend_cuda_prepare_write(buf_ctx_dst, dst, 0, ggml_nbytes(dst));
 
     if (backend_src != backend_dst) {
+        ggml_cuda_set_device(cuda_ctx_src->device);
         // copy on src stream
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
