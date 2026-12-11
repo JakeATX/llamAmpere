@@ -4747,7 +4747,8 @@ int main(int argc, char ** argv) {
         return 1;
     }
     // Verify the shipped default AllReduce config: the Q8 wire is opt-in (flag-off since 9d9b25ebf), so with the
-    // variables unset the pipeline must NOT use the lossy Q8 wire; the 8-slot event-wait pool is ON by default (TSP35).
+    // variables unset the pipeline must NOT use the lossy Q8 wire; with GGML_CUDA_TS_AR_POOL unset the ring is the legacy
+    // 2-slot one (llama itself sets the variable to 8 for one-slot qwen4exp -sm tensor contexts, TSP35).
     set_env_var("GGML_CUDA_AR_Q8", nullptr);
     set_env_var("GGML_CUDA_TS_AR_POOL", nullptr);
     set_env_var("GGML_CUDA_AR_Q8_THRESHOLD", nullptr);
@@ -4760,11 +4761,18 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "FAIL: default pipeline init failed or opt-in AR feature active by default\n");
         return 1;
     }
-    if (ggml_cuda_ar_pipeline_pool_size(p_def) != 8) {
-        std::fprintf(stderr, "FAIL: default pool size %d, want 8 (event-wait pool on by default)\n", ggml_cuda_ar_pipeline_pool_size(p_def));
+    if (ggml_cuda_ar_pipeline_pool_size(p_def) != -2) {
+        std::fprintf(stderr, "FAIL: default pool size %d, want -2 (variable unset = 2-slot ring)\n", ggml_cuda_ar_pipeline_pool_size(p_def));
         return 1;
     }
     ggml_cuda_ar_pipeline_free(p_def);
+    set_env_var("GGML_CUDA_TS_AR_POOL", "8");
+    ggml_cuda_ar_pipeline * p_8 = ggml_cuda_ar_pipeline_init(devs, 2);
+    if (!p_8 || ggml_cuda_ar_pipeline_pool_size(p_8) != 8) {
+        std::fprintf(stderr, "FAIL: GGML_CUDA_TS_AR_POOL=8 pool size %d, want 8\n", p_8 ? ggml_cuda_ar_pipeline_pool_size(p_8) : 0);
+        return 1;
+    }
+    ggml_cuda_ar_pipeline_free(p_8);
     set_env_var("GGML_CUDA_TS_AR_POOL", "off");
     ggml_cuda_ar_pipeline * p_off = ggml_cuda_ar_pipeline_init(devs, 2);
     if (!p_off || ggml_cuda_ar_pipeline_pool_size(p_off) != -2) {

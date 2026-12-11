@@ -788,6 +788,21 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     // the variable when this context creates its backends. A value the user set is never replaced (=0 disables, =1 forces
     // it on for any slot count). The variable is process-wide, and --fit probe contexts (same slot count, log muted) run
     // first, so the flag below lets the real context report a default that a probe applied.
+    // [TSP35-POOL8] one-slot Qwen4 MoE (qwen4exp) -sm tensor: the 2-GPU AllReduce uses the 8-slot event-wait pool
+    // (GGML_CUDA_TS_AR_POOL=8) instead of the 2-slot ring, whose host cudaEventSynchronize on every wrap kept the host from
+    // queueing more than ~2 subgraphs ahead (PROF35: 140 host event syncs per round on 35B-A3B at 1 user, 100K). Same
+    // kernels, sums and bytes. Set here (n_seq_max known, before this context creates its backends and the AllReduce
+    // pipeline reads it); a value the user set is never replaced (=0 restores the 2-slot ring). Process-wide variable.
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.arch == LLM_ARCH_QWEN4EXP && cparams.n_seq_max == 1 &&
+            getenv("GGML_CUDA_TS_AR_POOL") == nullptr) {
+#ifdef _WIN32
+        _putenv_s("GGML_CUDA_TS_AR_POOL", "8");
+#else
+        setenv("GGML_CUDA_TS_AR_POOL", "8", 0);
+#endif
+        LLAMA_LOG_INFO("%s: [TSP35-POOL8] AllReduce 8-slot event-wait pool default on (1 slot, qwen4exp, -sm tensor; GGML_CUDA_TS_AR_POOL=0 disables)\n", __func__);
+    }
+
     if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.arch == LLM_ARCH_QWEN35) {
         static std::atomic<bool> fuse_norm_set_by_llama{false};
         if (getenv("GGML_CUDA_AR_FUSE_NORM") == nullptr) {
