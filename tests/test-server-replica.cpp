@@ -416,6 +416,49 @@ static void test_tsplit_auto1_env() {
     auto1_setenv(nullptr);
 }
 
+// TSP35 ONEGPU: only 1-slot qwen4exp MoE files with nothing pinned move to one GPU
+static void test_onegpu_eligibility() {
+    common_params base;
+    base.n_parallel = 1;
+    CHECK(server_onegpu_params_ok(base));
+    { common_params p = base; p.n_parallel = 2;                CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.split_mode_explicit = true;    CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.tensor_split[1] = 1.0f;        CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.main_gpu = 1;                  CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.no_kv_offload = true;          CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.n_gpu_layers = 0;              CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.n_cpu_moe_set = true;          CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.devices = { nullptr };         CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED; CHECK(server_onegpu_params_ok(p)); }
+    { common_params p = base; p.mmproj.path = "x.gguf";        CHECK(server_onegpu_params_ok(p)); }
+    std::string arch;
+    const std::string moe4    = write_meta_gguf("og-moe4",    "qwen4exp", 256, false);
+    const std::string q4dense = write_meta_gguf("og-q4dense", "qwen4exp",  -1, false);
+    const std::string q4zero  = write_meta_gguf("og-q4zero",  "qwen4exp",   0, false);
+    const std::string moe35   = write_meta_gguf("og-moe35",   "qwen35",     8, false);
+    CHECK( server_onegpu_moe_model_ok(moe4,    arch) && arch == "qwen4exp");
+    CHECK(!server_onegpu_moe_model_ok(q4dense, arch));
+    CHECK(!server_onegpu_moe_model_ok(q4zero,  arch));
+    CHECK(!server_onegpu_moe_model_ok(moe35,   arch));
+    CHECK(!server_onegpu_moe_model_ok((std::filesystem::temp_directory_path() / "test-onegpu-missing.gguf").string(), arch));
+    for (const auto & f : { moe4, q4dense, q4zero, moe35 }) {
+        std::filesystem::remove(f);
+    }
+    auto og_setenv = [](const char * v) {
+#ifdef _WIN32
+        _putenv_s("LLAMA_ONEGPU_AUTO", v ? v : "");
+#else
+        if (v) { setenv("LLAMA_ONEGPU_AUTO", v, 1); } else { unsetenv("LLAMA_ONEGPU_AUTO"); }
+#endif
+    };
+    og_setenv(nullptr); CHECK( server_onegpu_auto_env_enabled());
+    og_setenv("1");     CHECK( server_onegpu_auto_env_enabled());
+    for (const char * off : { "0", "off", "OFF", "false", "No" }) {
+        og_setenv(off); CHECK(!server_onegpu_auto_env_enabled());
+    }
+    og_setenv(nullptr);
+}
+
 int main() {
     test_cold_spread_with_shared_prompt();
     test_multi_turn_prefix_affinity();
@@ -427,6 +470,7 @@ int main() {
     test_plan_flags();
     test_tsplit_auto1_eligibility();
     test_tsplit_auto1_env();
+    test_onegpu_eligibility();
 
     std::printf("test-server-replica: ALL TESTS PASSED\n");
     return 0;

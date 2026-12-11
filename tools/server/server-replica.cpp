@@ -159,6 +159,43 @@ static bool auto1_rpc_registered() {
     return false;
 }
 
+// TSP35 ONEGPU: default ON; LLAMA_ONEGPU_AUTO=0 / off / false / no (any case) keeps the layer split for 1-slot MoE files
+static bool onegpu_auto_env_enabled() {
+    std::string v = common_get_env("LLAMA_ONEGPU_AUTO");
+    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    return !(v == "0" || v == "off" || v == "false" || v == "no");
+}
+
+// nothing the user pinned (same rules as the looped/AUTO1 paths, minus the -sm tensor-only needs: flash attention,
+// no projector, no external draft model; those all run on one GPU)
+static bool onegpu_params_ok(const common_params & p) {
+    return p.n_parallel < 2 && !p.split_mode_explicit && !has_explicit_tensor_split(p) && p.main_gpu == 0 &&
+           !p.n_cpu_moe_set && !p.n_cpu_moe_auto && !has_explicit_tbo(p) && !p.no_kv_offload && p.n_gpu_layers != 0 &&
+           p.devices.empty() && (p.mmproj_device == nullptr);
+}
+
+// qwen4exp file with experts (expert_count > 0), by metadata only; arch_out gets the architecture name
+static bool onegpu_moe_model_ok(const std::string & path, std::string & arch_out) {
+    gguf_init_params gp = { /*no_alloc =*/ true, /*ctx =*/ nullptr };
+    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    if (g == nullptr) {
+        return false;
+    }
+    bool moe = false;
+    const int64_t ka = gguf_find_key(g, "general.architecture");
+    if (ka >= 0 && gguf_get_kv_type(g, ka) == GGUF_TYPE_STRING) {
+        arch_out = gguf_get_val_str(g, ka);
+        const int64_t ke = gguf_find_key(g, (arch_out + ".expert_count").c_str());
+        if (arch_out == "qwen4exp" && ke >= 0) {
+            const gguf_type t = gguf_get_kv_type(g, ke);
+            moe = (t == GGUF_TYPE_UINT32 && gguf_get_val_u32(g, ke) > 0) ||
+                  (t == GGUF_TYPE_INT32  && gguf_get_val_i32(g, ke) > 0);
+        }
+    }
+    gguf_free(g);
+    return moe;
+}
+
 bool replica_auto_env_enabled() {
     const std::string v = common_get_env("LLAMA_REPLICA_AUTO");
     if (v.empty()) {
@@ -327,6 +364,9 @@ bool server_tsplit_auto1_env_enabled() { return tsplit_auto1_env_enabled(); }
 bool server_tsplit_auto1_params_ok(const common_params & p) { return auto1_params_ok(p); }
 bool server_tsplit_auto1_gpus_matched(const std::vector<server_tsplit_auto1_gpu> & gpus) { return auto1_gpus_matched(gpus); }
 bool server_tsplit_auto1_model_ok(const std::string & path, std::string & arch_out, bool * looped_out) { return auto1_model_ok(path, arch_out, looped_out); }
+bool server_onegpu_auto_env_enabled() { return onegpu_auto_env_enabled(); }
+bool server_onegpu_params_ok(const common_params & p) { return onegpu_params_ok(p); }
+bool server_onegpu_moe_model_ok(const std::string & path, std::string & arch_out) { return onegpu_moe_model_ok(path, arch_out); }
 
 std::vector<ggml_backend_dev_t> server_replica_detect_gpu_devices(const common_params & params) {
     ggml_backend_load_all();
@@ -514,6 +554,28 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
                                                 "(LLAMA_TSPLIT_AUTO1=0 disables)", arch.c_str(), gpus.size());
                     SRV_INF("%s\n", plan.reason.c_str());
                 }
+            }
+            if (plan.global_params.split_mode == LLAMA_SPLIT_MODE_LAYER && onegpu_auto_env_enabled() &&
+                    onegpu_params_ok(base_params) && !auto1_rpc_registered() && gpus.size() >= 2 &&
+                    onegpu_moe_model_ok(base_params.model.path, arch)) {
+                // TSP35 ONEGPU: a 1-slot qwen4exp MoE file that fits one GPU runs on that GPU alone. Neither the default
+                // layer split (no overlap at 1 user, a cross-card hop per token) nor -sm tensor (AllReduce per MoE layer)
+                // beats one card: Qwen4-35B-A3B 1u 100K read 130-141 tok/s on 2 cards (layer) vs 310-321 on one card of the
+                // same rented 2x3090 box, and 2c tensor 0.5x of 1 card on Taichi. Revisit when -sm tensor beats one card.
+                common_params p1 = base_params;
+                p1.devices = { gpus.front(), nullptr };
+                p1.split_mode = LLAMA_SPLIT_MODE_NONE;
+                if (common_fit_probe_single_gpu_replica(p1)) {
+                    plan.global_params.split_mode = LLAMA_SPLIT_MODE_NONE;
+                    plan.global_params.devices = { gpus.front(), nullptr };
+                    plan.reason = string_format("single slot, MoE model (%s) fits one GPU: running on %s only "
+                                                "(faster than layer or tensor split at 1 user; LLAMA_ONEGPU_AUTO=0 disables)",
+                                                arch.c_str(), ggml_backend_dev_name(gpus.front()));
+                } else {
+                    plan.reason = string_format("single slot, MoE model (%s) does not fit one GPU at this context: layer split",
+                                                arch.c_str());
+                }
+                SRV_INF("[TSP35-ONEGPU] %s\n", plan.reason.c_str());
             }
             return plan;
         }
