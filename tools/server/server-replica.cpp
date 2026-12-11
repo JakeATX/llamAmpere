@@ -634,8 +634,11 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
                     onegpu_env_restore(env_before);
                 }
                 if (fits) {
+                    // the same parameters as -sm none -mg 0 (device list left empty): OG35C measured that path identical
+                    // to a one-card run (same replies, same per-width ms/round), while an explicit one-entry device list
+                    // took different common/ branches (decode graph 4881 vs 4308 nodes, fused HC kernels off, ~0.75x)
                     plan.global_params.split_mode = LLAMA_SPLIT_MODE_NONE;
-                    plan.global_params.devices = { gpus.front(), nullptr };
+                    plan.global_params.main_gpu = 0;
                     plan.reason = string_format("single slot, MoE model (%s) fits one GPU: running on %s only "
                                                 "(faster than the layer split at 1 user; LLAMA_ONEGPU_AUTO=0 keeps the layer split)%s",
                                                 arch.c_str(), ggml_backend_dev_name(gpus.front()),
