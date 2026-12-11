@@ -2110,6 +2110,23 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     static const bool li_mma = [] { const char * e = getenv("GGML_CUDA_LI_MMA"); return e && atoi(e) != 0; }();
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+    // A WHT-128 rotated Q8_0 pool (op_params[0] bit 0) stores H*k. The Q8_0 DP4A/TC scorers rotate the query
+    // themselves; every other path scores q against the keys as stored, so it needs the rotated query H*q.
+    // That happens whenever the keys arrive as a plain (unfused) F32 gather of the pool, e.g. when the
+    // graph evaluator cannot fuse the gather (GDN state hazard, multi-sequence decode).
+    ggml_cuda_pool_alloc<char> q_rot(ctx.pool());
+    auto use_rotated_query = [&]() {
+        if ((dst->op_params[0] & 1) == 0 || q_d != (const float *) q->data) {
+            return;
+        }
+        GGML_ASSERT(n_embd == 128 && "WHT-128 rotated QSA indexer requires 128-wide query rows");
+        q_rot.alloc(ggml_nbytes(q));
+        const bool ok = ggml_cuda_qsa_wht128_rotate_q(ctx, q_d, (float *) q_rot.get(), nbq1, nbq2, nbq3,
+                                                      n_head, n_batch, n_stream);
+        GGML_ASSERT(ok && "WHT-128 rotated QSA indexer: query rotation unavailable on this backend");
+        q_d = (const float *) q_rot.get();
+    };
+
     if (n_embd == 128 && n_head == 64) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         if (!li_mma && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
@@ -2281,11 +2298,14 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         if (k->type == GGML_TYPE_Q8_0 && exact_mode != 2 && ggml_cuda_qsa_prefill_q8_tc_try(ctx, dst)) {
             return;
         }
-        GGML_ASSERT((dst->op_params[0] & 1) == 0 && "WHT-128 rotated QSA indexer requires Q8_0 TC prefill path");
+        use_rotated_query();
         // Prefer Wave 2B 64x64 cp.async TC prefill indexer unless user explicitly forced LID_SPLIT16 or
         // diagnostic LID_EXACT=2 bit-compare (llama-moe-arena auto-sets LID_EXACT=1 at model load, which
         // must not silently disable Wave 2B TC QSA prefill on F16 compact pools).
-        if (!(split16_explicit && split16_mode > 0) && exact_mode != 2 && ggml_cuda_qsa_prefill_tc_indexer_try(ctx, dst)) {
+        // the Wave 2B scorer reads the query from dst->src[0]: not usable once the query had to be rotated here
+        const bool q_rotated_here = q_d != (const float *) q->data;
+        if (!(split16_explicit && split16_mode > 0) && exact_mode != 2 && !q_rotated_here &&
+                ggml_cuda_qsa_prefill_tc_indexer_try(ctx, dst)) {
             return;
         }
         if (split16_mode > 0 && n_embd == 128 && n_head == 4 && k->type == GGML_TYPE_F32 && GGML_CUDA_CC_IS_NVIDIA(cc) && ampere_mma_available(cc)) {
@@ -2457,7 +2477,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                         ggml_cuda_qsa_decode_q8_dp4a_try(ctx, dst, kp, ks, kz, kr, rows_skip_dead)) {
                     continue;
                 }
-                GGML_ASSERT((dst->op_params[0] & 1) == 0 && "WHT-128 rotated QSA indexer requires Q8_0 DP4A decode path");
+                use_rotated_query();
                 if (n_embd == 128 && n_head == 4) {
                     lightning_indexer_launch_rows<128, 4>(ctx, eff_k_type, q_d, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, ks, kz, nbw1, nbw3, nbm1, nbm3, nem3, mrange, rows_skip_dead, kr);
                 } else if (n_embd == 128 && n_head == 16) {
@@ -2481,7 +2501,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 GGML_ASSERT(!gather_e->used && n_stream == 1);
                 gather_e->used = true;
             }
-            GGML_ASSERT((dst->op_params[0] & 1) == 0 && "WHT-128 rotated QSA indexer requires Q8_0 DP4A decode path");
+            use_rotated_query();
             if (n_embd == 128 && n_head == 4) {
                 lightning_indexer_launch_vec<128, 4>(ctx, eff_k_type, q_d, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, ks0, ks, kz, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange, kr, grid, block);
             } else if (n_embd == 128 && n_head == 16) {
@@ -2520,7 +2540,9 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
 bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) {
     if ((dst->op_params[0] & 1) != 0) {
-        if (!ggml_cuda_qsa_q8_tc_supports_rot(device, dst)) {
+        // WHT-128 rotated pool: the Q8_0 scorers rotate the query natively; every other path gets the rotated
+        // query from ggml_cuda_qsa_wht128_rotate_q, so support does not hinge on a later gather fusion
+        if (!ggml_cuda_qsa_q8_tc_supports_rot(device, dst) && !ggml_cuda_qsa_wht128_rotate_supported(device, dst)) {
             return false;
         }
     }

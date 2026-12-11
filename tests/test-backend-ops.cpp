@@ -45075,6 +45075,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129, 17, 2, 2, GGML_TYPE_Q8_0, true));
     test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129,  3, 1, 1, GGML_TYPE_Q8_0, true));
+    // rotated (WHT-128) pool keys that reach the indexer as a plain F32/F16 gather (graph evaluator could not
+    // fuse the gather, e.g. multi-sequence decode next to a GDN state read): the query must be rotated too
+    for (int ns : { 1, 2 }) {
+        for (int nb : { 1, 2, 3, 8, 17 }) {
+            test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129,  nb, ns, ns, GGML_TYPE_F32, true));
+            test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 1001, nb, ns, ns, GGML_TYPE_F32, true));
+        }
+        test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 1001, 2,  ns, ns, GGML_TYPE_F16, true));
+        test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 1001, 97, ns, ns, GGML_TYPE_F16, true));
+    }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1001, 5, 2, 1, GGML_TYPE_F32));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1001, 5, 2, 2, GGML_TYPE_F16));
     test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 1001, 3, 2, 2, GGML_TYPE_F16));

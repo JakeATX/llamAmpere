@@ -66,6 +66,15 @@ bool ggml_cuda_qsa_decode_q8_dp4a_try(
     return false;
 }
 
+bool ggml_cuda_qsa_wht128_rotate_q(
+        ggml_backend_cuda_context &, const float *, float *, size_t, size_t, size_t, int, int, int) {
+    return false;
+}
+
+bool ggml_cuda_qsa_wht128_rotate_supported(int, const ggml_tensor *) {
+    return false;
+}
+
 #else // NVIDIA CUDA
 
 namespace {
@@ -1276,6 +1285,64 @@ bool ggml_cuda_qsa_q8_tc_supports_rot(const int device, const ggml_tensor * dst)
     }
     return t->op == GGML_OP_GET_ROWS && t->src[0] != nullptr && t->src[0]->type == GGML_TYPE_Q8_0 &&
            (t->src[0]->nb[1] & 3u) == 0u;
+}
+
+bool ggml_cuda_qsa_wht128_rotate_supported(const int device, const ggml_tensor * dst) {
+    if (dst == nullptr || dst->src[0] == nullptr) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && dst->src[0]->type == GGML_TYPE_F32 && dst->src[0]->ne[0] == 128;
+}
+
+// One warp per 128-float query row; same in-register transform as the rotated decode/prefill scorers.
+static __global__ void qsa_wht128_rotate_q_kernel(
+        const char * __restrict__ q, char * __restrict__ out,
+        const size_t nb1, const size_t nb2, const size_t nb3,
+        const int n_head, const int n_batch, const int n_rows) {
+    const int row  = blockIdx.x * blockDim.y + threadIdx.y;
+    const int lane = threadIdx.x;
+    if (row >= n_rows) {
+        return;
+    }
+    const int h = row % n_head;
+    const int t = (row / n_head) % n_batch;
+    const int s = row / (n_head * n_batch);
+    const size_t off = (size_t) h * nb1 + (size_t) t * nb2 + (size_t) s * nb3;
+    const float * src = (const float *) (q + off) + 4 * lane;
+    float       * dst = (float *) (out + off) + 4 * lane;
+    float4 v = make_float4(src[0], src[1], src[2], src[3]);
+    q8tc_wht128_warp(v, lane);
+    dst[0] = v.x;
+    dst[1] = v.y;
+    dst[2] = v.z;
+    dst[3] = v.w;
+}
+
+bool ggml_cuda_qsa_wht128_rotate_q(
+        ggml_backend_cuda_context & ctx,
+        const float               * q,
+        float                     * out,
+        const size_t                nb1,
+        const size_t                nb2,
+        const size_t                nb3,
+        const int                   n_head,
+        const int                   n_batch,
+        const int                   n_stream) {
+    if (q == nullptr || out == nullptr || n_head <= 0 || n_batch <= 0 || n_stream <= 0) {
+        return false;
+    }
+    const int64_t n_rows = (int64_t) n_head * n_batch * n_stream;
+    if (n_rows > INT_MAX) {
+        return false;
+    }
+    constexpr int ROWS_PER_BLOCK = 8;
+    const dim3 block(WARP_SIZE, ROWS_PER_BLOCK);
+    const dim3 grid((unsigned) ((n_rows + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK));
+    qsa_wht128_rotate_q_kernel<<<grid, block, 0, ctx.stream()>>>(
+        (const char *) q, (char *) out, nb1, nb2, nb3, n_head, n_batch, (int) n_rows);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
