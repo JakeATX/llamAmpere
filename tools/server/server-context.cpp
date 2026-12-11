@@ -1678,6 +1678,7 @@ struct server_slot {
     // [EVALFLAG] the slot holds an eval-cache entry restored for the current task: its full state is exactly the
     // state a cold prefill has at that token, so it continues from there without a context checkpoint
     bool eval_cache_restored = false;
+    bool live_prefix_reused = false;
 
     // id of the last task this slot finished (used to reject stale warm-prefill tasks)
     int id_last_task = -1;
@@ -1880,6 +1881,7 @@ struct server_slot {
     }
 
     void prompt_clear() {
+        live_prefix_reused = false;
         sj_kvarn_accepted_end = -1;
         sj_kvarn_idle_pending = false;
         sj_kvarn_keep_from = -1;
@@ -2815,18 +2817,22 @@ struct server_slot {
         other.bump_prompt_state();
     }
 
-    void copy_state_to(server_slot & other) const {
+    void copy_state_to(server_slot & other, bool finish_memory = false) const {
         GGML_ASSERT(state == SLOT_STATE_DONE_PROMPT);
 
+        llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] checkpoint bytes must land before cloning
+        auto child_prompt = prompt.clone();
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
+        if (finish_memory && !llama_memory_update(ctx_tgt)) {
+            throw std::runtime_error("cannot finish the KV fork");
+        }
 
         other.i_batch = i_batch;
 
         other.stats = stats;
 
-        llama_state_seq_flush(ctx_tgt); // [CKPTASYNC] checkpoint bytes must land before cloning
-        other.prompt = prompt.clone();
+        other.prompt = std::move(child_prompt);
         // fork (ELASTICMEM): an n>1 child continues its parent's conversation, so it takes the parent's age
         other.t_kv_nonempty_us = t_kv_nonempty_us; other.n_prompt_prev = n_prompt_prev;
         other.bump_prompt_state();
@@ -3713,6 +3719,12 @@ private:
         common_arch_defaults_sync_spec(params);
 
         common_speculative_resolve_copy(params, /*log=*/true);
+        const char * cow = std::getenv("LLAMA_Q4_KV_COW");
+        if (cow && std::atoi(cow) != 0 && std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+                [](common_speculative_type type) { return type != COMMON_SPECULATIVE_TYPE_NONE; })) {
+            SRV_ERR("%s: experimental Qwen4 KV sharing requires --spec-type none\n", __func__);
+            return false;
+        }
         const bool spec_mtp_init = std::find(params.speculative.types.begin(),
                                              params.speculative.types.end(),
                                              COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() ||
@@ -5371,6 +5383,10 @@ private:
                 eval_cache_load(*ret, task);
             }
 
+            if (!ret->is_processing()) {
+                reuse_live_prefix(*ret, task);
+            }
+
             // [S2-BORROW] another live slot holds more of this prompt than the chosen one (default off)
             if (server_prefix_borrow_enabled() && !ret->is_processing()) {
                 borrow_prompt_prefix(*ret, task);
@@ -5378,6 +5394,51 @@ private:
         }
 
         return ret;
+    }
+
+    void reuse_live_prefix(server_slot & receiver, const server_task & task) {
+        static const bool enabled = common_get_env("LLAMA_Q4_REUSE_LIVE_PREFIX") == "1";
+        if (!enabled || receiver.ctx_shared || n_swa != 0 || params_base.ctx_shift ||
+                spec || ctx_dft || !llama_kv_cow_enabled(ctx_tgt) || task.type != SERVER_TASK_TYPE_COMPLETION ||
+                !task.params.cache_prompt || task.params.eval_cache_save_at != 0 || task.is_child() ||
+                task.is_stateless() || task.tokens.has_mtmd || !receiver.prompt.tokens.empty() ||
+                task.tokens.size() >= (size_t) receiver.n_ctx || !task.params.lora.empty() || !params_base.lora_adapters.empty()) {
+            return;
+        }
+
+        auto * memory = llama_get_memory(ctx_tgt);
+        server_slot * donor = nullptr;
+        size_t best = 0;
+        for (auto & candidate : slots) {
+            const size_t prefix = candidate.prompt.tokens.size();
+            if (candidate.id == receiver.id || candidate.is_processing() ||
+                    candidate.prompt.tokens.has_mtmd || !candidate.lora.empty() || prefix <= best || prefix >= task.tokens.size() ||
+                    llama_memory_seq_pos_max(memory, candidate.id) != (llama_pos) prefix - 1 ||
+                    candidate.prompt.tokens.get_common_prefix(task.tokens) != prefix) {
+                continue;
+            }
+            donor = &candidate;
+            best = prefix;
+        }
+        if (!donor) {
+            return;
+        }
+
+        try {
+            llama_state_seq_flush(ctx_tgt);
+            auto prefix = donor->prompt.clone();
+            donor->mem.seq_cp(donor->id, receiver.id, -1, -1);
+            if (!llama_memory_update(ctx_tgt) ||
+                    llama_memory_seq_pos_max(memory, receiver.id) != (llama_pos) best - 1) {
+                throw std::runtime_error("cannot finish live prefix copy");
+            }
+            receiver.prompt = std::move(prefix);
+            receiver.live_prefix_reused = true;
+            SLT_INF(receiver, "reused %zu live prefix tokens from slot %d\n", best, donor->id);
+        } catch (const std::exception & err) {
+            SLT_WRN(receiver, "live prefix copy failed: %s; reading the full prompt\n", err.what());
+            receiver.prompt_clear();
+        }
     }
 
     // [S2-BORROW] why no request can borrow on this server (nullptr = it can). Fixed after load.
@@ -10364,10 +10425,14 @@ private:
                                     SLT_WRN(slot, "live state ends at %d, not before pos_next = %d: searching a checkpoint\n",
                                             llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id), pos_next);
                                 }
-                                if (eval_cache_exact && pos_min >= pos_min_thold_swa) {
+                                const bool live_prefix_exact = slot.live_prefix_reused && has_new_tokens &&
+                                    n_past == slot.prompt.n_tokens() &&
+                                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == pos_next;
+                                if (live_prefix_exact || (eval_cache_exact && pos_min >= pos_min_thold_swa)) {
                                     slot.prompt_checkpoint_restored = true;
                                     slot.loop_guard = {};
-                                    SLT_INF(slot, "eval cache: continuing from the restored entry at n_past = %d (pos_min = %d)\n", n_past, pos_min);
+                                    SLT_INF(slot, "%s: continuing from the restored entry at n_past = %d (pos_min = %d)\n",
+                                            live_prefix_exact ? "live prefix" : "eval cache", n_past, pos_min);
                                 } else if (pos_min >= pos_min_thold || !live_ok) {
                                     // --cache-admission (default off): count the position-eligible checkpoints refused
                                     size_t n_ckpt_refused = 0;
@@ -10523,6 +10588,7 @@ private:
                         }
 
                         slot.eval_cache_restored      = false;
+                        slot.live_prefix_reused       = false;
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
 
@@ -11970,7 +12036,8 @@ private:
             // SERVER_TASK_TYPE_SLOT_GET (/slots); N7's /slots capacity hint must report guar_i - held_i per slot so a
             // retrying client knows what fits (B3), keeping this path for unbounded growth refusal (DESIGN 7.1(d)).
             if (ret == 1) {
-                const llama_seq_id oom_seq = llama_elastic_kv_oom_seq(ctx_tgt);
+                const llama_seq_id cow_oom_seq = llama_kv_cow_write_failure(ctx_tgt);
+                const llama_seq_id oom_seq = cow_oom_seq >= 0 ? cow_oom_seq : llama_elastic_kv_oom_seq(ctx_tgt);
                 if (oom_seq >= 0) {
                     if (try_clear_idle_slots()) { return false; }
                     const auto    mem_tgt     = llama_get_memory(ctx_tgt);
@@ -12032,6 +12099,7 @@ private:
                         }
                         const int64_t owned = (int64_t) llama_elastic_kv_seq_owned_pos(ctx_tgt, s.id);
                         const int64_t kv_us = s.t_kv_nonempty_us > 0 ? s.t_kv_nonempty_us : INT64_MAX;
+                        if (cow_oom_seq >= 0 && s.id != cow_oom_seq) { continue; }
                         active.push_back({ &s, s.id, 0, 0, owned, 0, kv_us, 0, 0, 0 });
                         active_seqs.push_back((llama_seq_id) s.id);
                     }
@@ -12146,7 +12214,8 @@ private:
                         SRV_WRN("[ELASTICKV-MU] slot %d stopped (%s) at %d positions (owned %" PRId64 ", guar %" PRId64 ", over %" PRId64 ", avail %" PRId64 ", unowned %" PRId64 "): %s (other slots continue)\n",
                                 stop_id, generating ? "length" : "503 unavailable", n_pos,
                                 victim_owned, victim_guar, victim_over, avail_pos, unowned_pos,
-                                no_slot_ctx_pick ? "newest conversation refused without --slot-ctx"
+                                cow_oom_seq >= 0 ? "cannot reserve a private KV page"
+                                        : no_slot_ctx_pick ? "newest conversation refused without --slot-ctx"
                                         : (victim_over > 0 ? "most over guarantee" : "no VRAM for next records"));
                         if (!victim->prompt.tokens.has_mtmd && n_pos < victim->prompt.n_tokens()) {
                             victim->prompt.tokens.keep_first((size_t) n_pos);
@@ -12483,7 +12552,17 @@ private:
                     GGML_ASSERT(slot.task->n_tokens_shared == 0);
 
                     selfcommit_sync_release();
-                    slot.copy_state_to(*child);
+                    if (!spec && !ctx_dft && llama_kv_cow_enabled(ctx_tgt)) {
+                        try {
+                            slot.copy_state_to(*child, true);
+                        } catch (const std::exception & err) {
+                            send_error(*child, err.what());
+                            child->release(); // clears the child's caches and any pending CoW copy
+                            continue;
+                        }
+                    } else {
+                        slot.copy_state_to(*child);
+                    }
                     child->state = SLOT_STATE_DONE_PROMPT;
                 }
             }

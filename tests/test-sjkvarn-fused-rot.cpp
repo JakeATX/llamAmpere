@@ -25,6 +25,7 @@ struct shape {
     bool sink;      // f16 sink mirror (op_params 2/3)
     bool strided;   // source rows with a padded token stride (non-contiguous view)
     bool i32;       // I32 row indices instead of I64
+    bool padded_streams = false;
 };
 
 static bool run_shape(ggml_backend_t backend, const shape & s, uint32_t seed) {
@@ -37,8 +38,13 @@ static bool run_shape(ggml_backend_t backend, const shape & s, uint32_t seed) {
     ggml_init_params ip = { 64*ggml_tensor_overhead() + ggml_graph_overhead(), NULL, true };
     ggml_context * ctx = ggml_init(ip);
 
-    ggml_tensor * dst_a = ggml_new_tensor_2d(ctx, GGML_TYPE_TQ6_0, ne0, rows);
-    ggml_tensor * dst_b = ggml_new_tensor_2d(ctx, GGML_TYPE_TQ6_0, ne0, rows);
+    const int64_t streams = s.padded_streams ? 2 : 1;
+    ggml_tensor * dst_a = ggml_new_tensor_2d(ctx, GGML_TYPE_TQ6_0, ne0, rows*streams);
+    ggml_tensor * dst_b = ggml_new_tensor_3d(ctx, GGML_TYPE_TQ6_0, ne0, rows, streams);
+    if (s.padded_streams) {
+        dst_b->nb[2] += 256;
+        dst_b->nb[3] = dst_b->nb[2]*streams;
+    }
     ggml_tensor * src_m = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0 + pad, s.n_tok);
     ggml_tensor * idx   = ggml_new_tensor_1d(ctx, s.i32 ? GGML_TYPE_I32 : GGML_TYPE_I64, s.n_tok);
     ggml_tensor * src   = ggml_view_2d(ctx, src_m, ne0, s.n_tok, src_m->nb[1], 0);
@@ -51,6 +57,7 @@ static bool run_shape(ggml_backend_t backend, const shape & s, uint32_t seed) {
         if (s.sink) {
             w->op_params[2] = sink_rows;
             w->op_params[3] = s.n_rows;
+            w->op_params[4] = s.padded_streams ? rows : 0;
         }
         int32_t g128 = 128;
         memcpy(w->op_params, &g128, sizeof(g128));  // what cpy_k/cpy_v store for TQ6
@@ -83,9 +90,19 @@ static bool run_shape(ggml_backend_t backend, const shape & s, uint32_t seed) {
     ggml_backend_tensor_set(src_m, h_src.data(), 0, h_src.size()*sizeof(float));
 
     // distinct target rows, some of them in [0, sink_rows) so the sink mirror is exercised
-    std::vector<int64_t> perm(s.n_rows);
-    for (int i = 0; i < s.n_rows; ++i) { perm[i] = i; }
+    std::vector<int64_t> perm;
+    for (int64_t stream = 0; stream < streams; ++stream) {
+        for (int i = 0; i < s.n_rows; ++i) { perm.push_back(stream*rows + i); }
+    }
     std::shuffle(perm.begin(), perm.end(), rng);
+    if (s.padded_streams) {
+        // Force writes to both sink mirrors and staging rings.
+        perm[0] = 0;
+        perm[1] = rows;
+        for (int i = 2; i < s.n_tok; ++i) {
+            perm[i] = (i % streams)*rows + sink_rows + i;
+        }
+    }
     if (s.i32) {
         std::vector<int32_t> h(s.n_tok);
         for (int i = 0; i < s.n_tok; ++i) { h[i] = (int32_t) perm[i]; }
@@ -97,21 +114,26 @@ static bool run_shape(ggml_backend_t backend, const shape & s, uint32_t seed) {
     std::vector<uint8_t> fill(ggml_nbytes(dst_a));
     for (auto & b : fill) { b = (uint8_t) rng(); }
     ggml_backend_tensor_set(dst_a, fill.data(), 0, fill.size());
-    ggml_backend_tensor_set(dst_b, fill.data(), 0, fill.size());
+    const size_t bytes_per_stream = dst_a->nb[1]*rows;
+    for (int64_t stream = 0; stream < streams; ++stream) {
+        ggml_backend_tensor_set(dst_b, fill.data() + stream*bytes_per_stream, stream*dst_b->nb[2], bytes_per_stream);
+    }
 
     ggml_backend_graph_compute(backend, gf);
 
     std::vector<uint8_t> a(fill.size()), b(fill.size());
     ggml_backend_tensor_get(dst_a, a.data(), 0, a.size());
-    ggml_backend_tensor_get(dst_b, b.data(), 0, b.size());
+    for (int64_t stream = 0; stream < streams; ++stream) {
+        ggml_backend_tensor_get(dst_b, b.data() + stream*bytes_per_stream, stream*dst_b->nb[2], bytes_per_stream);
+    }
 
     size_t n_diff = 0, first = 0, n_changed = 0;
     for (size_t i = 0; i < a.size(); ++i) {
         if (a[i] != b[i]) { if (n_diff++ == 0) { first = i; } }
         if (a[i] != fill[i]) { n_changed++; }
     }
-    printf("  %-6s hkv=%d n_tok=%4d group=%d sink=%d strided=%d idx=%s: %s (%zu bytes written, %zu differ%s)\n",
-            ggml_backend_name(backend), s.hkv, s.n_tok, s.group, s.sink, s.strided, s.i32 ? "i32" : "i64",
+    printf("  %-6s hkv=%d n_tok=%4d group=%d sink=%d strided=%d padded-streams=%d idx=%s: %s (%zu bytes written, %zu differ%s)\n",
+            ggml_backend_name(backend), s.hkv, s.n_tok, s.group, s.sink, s.strided, s.padded_streams, s.i32 ? "i32" : "i64",
             n_diff == 0 && n_changed > 0 ? "OK" : "FAIL", n_changed, n_diff,
             n_diff ? (", first at byte " + std::to_string(first)).c_str() : "");
 
@@ -133,6 +155,7 @@ int main() {
         shapes.push_back({ 1, 3, 512, group, true, true, true });
         shapes.push_back({ 4, 5, 512, group, false, true, false });
         shapes.push_back({ 2, 64, 512, group, true, false, true });
+        shapes.push_back({ 4, 8, 512, group, true, true, false, true });
     }
 
     bool ok = true;

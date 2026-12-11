@@ -13977,6 +13977,7 @@ static void ggml_compute_forward_set_rows_sj_kvarn_rot_impl(const ggml_compute_p
 
     const float inv_sqrt = 1.0f / sqrtf((float)group);
     std::vector<float> rot(nc);
+    const int64_t rows_per_stream = ggml_get_op_params_i32(dst, 5);
 
     for (int64_t i03 = 0; i03 < ne03; ++i03) {
         for (int64_t i02 = 0; i02 < ne02; ++i02) {
@@ -13986,7 +13987,9 @@ static void ggml_compute_forward_set_rows_sj_kvarn_rot_impl(const ggml_compute_p
                 const int64_t i10 = i;
 
                 const int64_t i1 = *(idx_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
-                GGML_ASSERT(i1 >= 0 && i1 < ne1);
+                GGML_ASSERT(i1 >= 0 && i1 < ne1*(rows_per_stream ? ne2 : 1));
+                const int64_t stream = rows_per_stream ? i1/rows_per_stream : i02;
+                const int64_t row = rows_per_stream ? i1%rows_per_stream : i1;
 
                 const float * in = (const float *) ((const char *) src0->data + i*nb01 + i02*nb02 + i03*nb03);
                 for (int64_t base = 0; base < nc; base += group) {
@@ -14015,13 +14018,14 @@ static void ggml_compute_forward_set_rows_sj_kvarn_rot_impl(const ggml_compute_p
                 const int64_t i1_r = i1 - i1_s*sink_rps;
                 if (sink > 0 && i1_r < sink) {
                     GGML_ASSERT(ne02 == 1 && ne03 == 1);
-                    const size_t offset = (size_t) ggml_get_op_params_i32(dst, 3)*nb1 + (size_t) i1_s*sink_rps*nb1;
+                    const size_t sink_stride = rows_per_stream ? nb2 : (size_t) sink_rps*nb1;
+                    const size_t offset = (size_t) ggml_get_op_params_i32(dst, 3)*nb1 + i1_s*sink_stride;
                     GGML_ASSERT(offset + (size_t) sink*nc*sizeof(ggml_fp16_t) <= ggml_nbytes(dst));
                     ggml_fp32_to_fp16_row(rot.data(), (ggml_fp16_t *) ((char *) dst->data + offset) + i1_r*nc, nc);
                     continue;
                 }
 
-                quantize_row_tq6_0_rotated_ref(rot.data(), (block_tq6_0 *) ((char *) dst->data + i1*nb1 + i02*nb2 + i03*nb3), nc);
+                quantize_row_tq6_0_rotated_ref(rot.data(), (block_tq6_0 *) ((char *) dst->data + row*nb1 + stream*nb2 + i03*nb3), nc);
             }
         }
     }

@@ -225,6 +225,10 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                 (sj_kvarn.enabled() || rotating || type_k == GGML_TYPE_F16);
     }()),
     host_raw([&] {
+        const char * cow = std::getenv("LLAMA_Q4_KV_COW");
+        if (cow && std::atoi(cow) != 0 && compact_pool && get_mem_attn()->has_cow_pages()) {
+            return false;
+        }
         const char * value = std::getenv("LLAMA_QSA_RAW_HOST");
         return compact_pool && (!value || std::atoi(value) != 0);
     }()),
@@ -432,6 +436,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 }
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+    cow_write_failure = -1;
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
     llama_pfdiag_kv_begin(balloc.get_n_tokens());
     do {
@@ -498,6 +503,15 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         llama_kv_cache::slot_info_vec_t heads_idx;
         if (mem_idx) {
             heads_idx = heads_attn;
+        }
+
+        // Reserve private pages before any ubatch commits cells or recurrent state.
+        cow_write_failure = get_mem_attn()->prepare_cow_writes(heads_attn);
+        if (cow_write_failure < 0 && mem_idx) {
+            cow_write_failure = mem_idx->prepare_cow_writes(heads_idx);
+        }
+        if (cow_write_failure >= 0) {
+            return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
         }
 
         get_mem_attn()->tree1seq_plan(ubatches, heads_attn);
@@ -921,7 +935,7 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
                 state_read_idx_ring_tail(io, seq_id);
             }
         }
-
+        io.finish();
     } catch (...) {
         // a half-restored context is the one state the indexer cannot fix by itself: attention holds new cells, the indexer old ones
         // drop what was being restored from all of them, which is a state they do agree on.

@@ -1902,12 +1902,26 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
     return GGML_STATUS_SUCCESS;
 }
 
+static void ggml_backend_cuda_prepare_write(ggml_backend_cuda_buffer_context * ctx, const ggml_tensor * tensor,
+        size_t offset, size_t size, size_t count = 1, size_t stride = 0) {
+    if (!ctx->elastic || size == 0) {
+        return;
+    }
+    const size_t base = (const char *) tensor->data - (const char *) ctx->dev_ptr;
+    for (size_t i = 0; i < count; ++i) {
+        if (!ggml_cuda_elastic_detach(ctx->elastic, base + offset + i*stride, size)) {
+            throw std::runtime_error("unable to detach CUDA KV pages before writing");
+        }
+    }
+}
+
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_q8p_ensure_blocks(tensor);
     ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
+    ggml_backend_cuda_prepare_write(ctx, tensor, offset, size);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1931,6 +1945,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_q8p_ensure_blocks(tensor);
     ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
+    ggml_backend_cuda_prepare_write(ctx, tensor, offset, size);
     // TQ4_1S → q8_0 load-time conversion (default on, GGML_TQ_NATIVE=1 disables). Skipped for views
     // and for bases that already have a view (see ggml_backend_cuda_buffer_tq_view_follow_base).
     if (ggml_tq_convert_q8() && tensor->type == GGML_TYPE_TQ4_1S && offset == 0 && size == ggml_nbytes(tensor) &&
@@ -1981,6 +1996,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_q8p_ensure_blocks(tensor);
     ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
+    ggml_backend_cuda_prepare_write(ctx, tensor, offset, size, n_copies, stride_tensor);
     CUDA_CHECK(ggml_cuda_memcpy_h2d_2d_async(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -2001,6 +2017,14 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+    ggml_cuda_set_device(ctx->device);
+
+    for (size_t i = 0; i < n_tensors; ++i) {
+        auto * tensor = tensors[i];
+        auto * owner = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+        auto * dst_ctx = static_cast<ggml_backend_cuda_buffer_context *>(owner->context);
+        ggml_backend_cuda_prepare_write(dst_ctx, tensor, offsets[i], sizes[i]);
+    }
     ggml_cuda_set_device(ctx->device);
 
     for (size_t i = 0; i < n_tensors; i++) {
@@ -2063,6 +2087,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+        ggml_backend_cuda_prepare_write(dst_ctx, dst, 0, ggml_nbytes(dst));
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
@@ -2110,6 +2135,13 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
     }
 #endif
 
+    ggml_cuda_set_device(dst_ctx->device);
+    for (size_t i = 0; i < n_tensors; ++i) {
+        auto * dst = dsts[i];
+        auto * owner = dst->view_src ? dst->view_src->buffer : dst->buffer;
+        auto * tensor_ctx = static_cast<ggml_backend_cuda_buffer_context *>(owner->context);
+        ggml_backend_cuda_prepare_write(tensor_ctx, dst, 0, ggml_nbytes(dst));
+    }
     ggml_cuda_set_device(dst_ctx->device);
     if (ggml_cuda_q8p_active()) {
         for (size_t i = 0; i < n_tensors; i++) {
@@ -2474,6 +2506,7 @@ size_t ggml_backend_cuda_phase_arena_size(ggml_backend_cuda_phase_arena_t arena)
 struct ggml_backend_cuda_elastic_buft_context {
     int device;
     std::string name;
+    size_t alignment;
 };
 
 static const char * ggml_backend_cuda_elastic_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
@@ -2496,8 +2529,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_type_alloc(ggml_ba
 }
 
 static size_t ggml_backend_cuda_elastic_buffer_type_alignment(ggml_backend_buffer_type_t buft) {
-    GGML_UNUSED(buft);
-    return 128;
+    return static_cast<ggml_backend_cuda_elastic_buft_context *>(buft->context)->alignment;
 }
 
 static size_t ggml_backend_cuda_elastic_buffer_type_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
@@ -2516,28 +2548,33 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_elastic_buffer_type_in
     /* .is_host          = */ nullptr,
 };
 
-static ggml_backend_buffer_type_t ggml_backend_cuda_elastic_buffer_type(int device) {
+static ggml_backend_buffer_type_t ggml_backend_cuda_elastic_buffer_type(int device, bool cow = false) {
 #if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     static std::mutex mutex;
-    static ggml_backend_buffer_type types[GGML_CUDA_MAX_DEVICES];
-    static ggml_backend_cuda_elastic_buft_context ctxs[GGML_CUDA_MAX_DEVICES];
-    static bool init[GGML_CUDA_MAX_DEVICES] = {};
+    static ggml_backend_buffer_type types[2][GGML_CUDA_MAX_DEVICES];
+    static ggml_backend_cuda_elastic_buft_context ctxs[2][GGML_CUDA_MAX_DEVICES];
     if (device < 0 || device >= ggml_backend_cuda_get_device_count() || !ggml_cuda_info().devices[device].vmm) {
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(mutex);
-    if (!init[device]) {
-        ctxs[device]  = { device, GGML_CUDA_NAME + std::to_string(device) + "_Elastic" };
-        types[device] = {
+    auto & ctx = ctxs[cow][device];
+    auto & type = types[cow][device];
+    if (ctx.alignment == 0) {
+        const size_t alignment = cow ? ggml_cuda_elastic_granularity(ggml_cuda_get_physical_device(device)) : 128;
+        if (alignment == 0) {
+            return nullptr;
+        }
+        ctx = { device, GGML_CUDA_NAME + std::to_string(device) + (cow ? "_CoW" : "_Elastic"), alignment };
+        type = {
             /* .iface   = */ ggml_backend_cuda_elastic_buffer_type_interface,
             /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
-            /* .context = */ &ctxs[device],
+            /* .context = */ &ctx,
         };
-        init[device] = true;
     }
-    return &types[device];
+    return &type;
 #else
     GGML_UNUSED(device);
+    GGML_UNUSED(cow);
     return nullptr;
 #endif
 }
@@ -6511,6 +6548,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_cuda_q8p_ensure_blocks(tensor);
     ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
 
+    ggml_backend_cuda_prepare_write(static_cast<ggml_backend_cuda_buffer_context *>(buf->context), tensor, offset, size);
     CUDA_CHECK(ggml_cuda_memcpy_h2d_async((char *) tensor->data + offset, data, size, cuda_ctx->stream()));
 }
 
@@ -6538,6 +6576,8 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     ggml_cuda_q8p_ensure_blocks(tensor);
     ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
 
+    ggml_backend_cuda_prepare_write(static_cast<ggml_backend_cuda_buffer_context *>(buf->context),
+            tensor, offset, size, n_copies, stride_tensor);
     CUDA_CHECK(ggml_cuda_memcpy_h2d_2d_async(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cuda_ctx->stream()));
 }
@@ -6589,7 +6629,10 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         return false;
     }
 
+    ggml_backend_cuda_prepare_write(buf_ctx_dst, dst, 0, ggml_nbytes(dst));
+
     if (backend_src != backend_dst) {
+        ggml_cuda_set_device(cuda_ctx_src->device);
         // copy on src stream
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
@@ -27605,6 +27648,33 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *) +[](ggml_backend_buffer_t buf, const size_t * off, const size_t * len, int n) -> bool {
             ggml_cuda_elastic * e = ggml_backend_cuda_buffer_elastic(buf);
             return e != nullptr && ggml_cuda_elastic_set_ranges(e, off, len, n);
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_cow_buffer_type") == 0) {
+        return (void *) +[](ggml_backend_dev_t dev) -> ggml_backend_buffer_type_t {
+            if (dev == nullptr || dev->iface.get_name != ggml_backend_cuda_device_get_name) {
+                return nullptr;
+            }
+            return ggml_backend_cuda_elastic_buffer_type(static_cast<ggml_backend_cuda_device_context *>(dev->context)->device, true);
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_alias") == 0) {
+        return (void *) +[](ggml_backend_buffer_t buf, size_t src, size_t dst, size_t size) -> bool {
+            auto * e = ggml_backend_cuda_buffer_elastic(buf);
+            return e && ggml_cuda_elastic_alias(e, src, dst, size);
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_detach") == 0) {
+        return (void *) +[](ggml_backend_buffer_t buf, size_t offset, size_t size) -> bool {
+            auto * e = ggml_backend_cuda_buffer_elastic(buf);
+            return e && ggml_cuda_elastic_detach(e, offset, size);
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_fail_next") == 0) {
+        return (void *) +[](ggml_backend_buffer_t buf, int alias_pages, bool detach) {
+            if (auto * e = ggml_backend_cuda_buffer_elastic(buf)) {
+                ggml_cuda_elastic_fail_next(e, alias_pages, detach);
+            }
         };
     }
     if (strcmp(name, "ggml_backend_cuda_elastic_set_ranges_stream") == 0) {

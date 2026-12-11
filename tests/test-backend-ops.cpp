@@ -25420,23 +25420,32 @@ struct test_loop_gate_exact : public test_loop_gate {
 struct test_ink_kvstore : public test_case {
     const int64_t nqg, T;
     const ggml_type type_idx;
+    const bool padded_streams;
     std::vector<ggml_tensor *> checked;
-    test_ink_kvstore(int64_t nqg, int64_t T, ggml_type type_idx) : nqg(nqg), T(T), type_idx(type_idx) {}
+    test_ink_kvstore(int64_t nqg, int64_t T, ggml_type type_idx, bool padded_streams = false) :
+        nqg(nqg), T(T), type_idx(type_idx), padded_streams(padded_streams) {}
     std::string op_desc(ggml_tensor *) override { return "INKKVSTORE"; }
-    std::string vars() override { return VARS_TO_STR3(nqg, T, type_idx); }
+    std::string vars() override { return VARS_TO_STR4(nqg, T, type_idx, padded_streams); }
     bool run_whole_graph() override { return true; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return checked; }
     bool dump_hash() override { return true; }
     double max_nmse_err() override { return 0.005; } // as test_set_rows_tq6: the 6-bit round trip vs the CPU reference
     const char * required_fusion() override {
         const char * e = getenv("GGML_CUDA_FUSE_KVSTORE");
-        return e && atoi(e) != 0 ? "ink_kvstore" : nullptr;
+        return !padded_streams && e && atoi(e) != 0 ? "ink_kvstore" : nullptr;
     }
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t D = 1024, rows = 16;
         ggml_tensor * q  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, nqg*T);
-        ggml_tensor * kc = ggml_new_tensor_2d(ctx, GGML_TYPE_TQ6_0, D, rows);
-        ggml_tensor * vc = ggml_new_tensor_2d(ctx, GGML_TYPE_TQ6_0, D, rows);
+        const int64_t streams = padded_streams ? 2 : 1;
+        ggml_tensor * kc = ggml_new_tensor_3d(ctx, GGML_TYPE_TQ6_0, D, rows, streams);
+        ggml_tensor * vc = ggml_new_tensor_3d(ctx, GGML_TYPE_TQ6_0, D, rows, streams);
+        if (padded_streams) {
+            for (auto * cache : {kc, vc}) {
+                cache->nb[2] += 256;
+                cache->nb[3] = cache->nb[2]*streams;
+            }
+        }
         ggml_tensor * k  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, T);
         ggml_tensor * v  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, T);
         ggml_tensor * ik = ggml_new_tensor_1d(ctx, type_idx, T);
@@ -25449,8 +25458,8 @@ struct test_ink_kvstore : public test_case {
         ggml_build_forward_expand(gf, ggml_set_rows_sj_kvarn_rot(ctx, vc, v, iv, 256));
         // the readers take the cache tensors, not the SET_ROWS results (as the model's attention does)
         ggml_tensor * qo = ggml_scale(ctx, qr, 1.0f);
-        ggml_tensor * ko = ggml_cpy(ctx, kc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, rows));
-        ggml_tensor * vo = ggml_cpy(ctx, vc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, rows));
+        ggml_tensor * ko = ggml_cpy(ctx, kc, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, rows, streams));
+        ggml_tensor * vo = ggml_cpy(ctx, vc, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, rows, streams));
         checked = { qo, ko, vo };
         return ggml_add(ctx, ggml_add(ctx, ggml_sum(ctx, qo), ggml_sum(ctx, ko)), ggml_sum(ctx, vo));
     }
@@ -25465,7 +25474,7 @@ struct test_ink_kvstore : public test_case {
                 std::vector<int64_t> r64(t->ne[0]);
                 std::vector<int32_t> r32(t->ne[0]);
                 for (int64_t i = 0; i < t->ne[0]; ++i) {
-                    r64[i] = (i*5 + off) % 16;
+                    r64[i] = (i*5 + off) % 16 + (padded_streams ? 16 : 0);
                     r32[i] = (int32_t) r64[i];
                 }
                 ggml_backend_tensor_set(t, t->type == GGML_TYPE_I64 ? (const void *) r64.data() : (const void *) r32.data(), 0,
@@ -42263,6 +42272,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_ink_kvstore(20, 1, GGML_TYPE_I64));
+    test_cases.emplace_back(new test_ink_kvstore(24, 3, GGML_TYPE_I64, true));
     // fork LLAMA_INKLING2_GATE_PP: prompt widths (row tiles of 32 with tails, k splits, one-split short rows, R < 64,
     // the top of the dynamic-ub ladder, x and m with different strides)
     for (ggml_type wt : {GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_F16}) {

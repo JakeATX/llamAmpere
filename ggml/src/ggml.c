@@ -4614,13 +4614,14 @@ struct ggml_tensor * ggml_get_rows_back(
 
 // ggml_set_rows
 
-struct ggml_tensor * ggml_set_rows(
+static struct ggml_tensor * ggml_set_rows_impl(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
         struct ggml_tensor  * b,
-        struct ggml_tensor  * c) {
+        struct ggml_tensor  * c,
+        bool stream_rows) {
     GGML_ASSERT(a->ne[0] == b->ne[0]);
-    GGML_ASSERT(a->ne[2] == b->ne[2]);
+    GGML_ASSERT(stream_rows ? b->ne[2] == 1 : a->ne[2] == b->ne[2]);
     GGML_ASSERT(a->ne[3] == b->ne[3]);
     GGML_ASSERT(b->ne[1] == c->ne[0]);
     GGML_ASSERT(b->ne[2] % c->ne[1] == 0);
@@ -4642,6 +4643,14 @@ struct ggml_tensor * ggml_set_rows(
     return result;
 }
 
+struct ggml_tensor * ggml_set_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor * a,
+        struct ggml_tensor * b,
+        struct ggml_tensor * c) {
+    return ggml_set_rows_impl(ctx, a, b, c, false);
+}
+
 struct ggml_tensor * ggml_set_rows_tq6_rotated(
         struct ggml_context * ctx, struct ggml_tensor * a,
         struct ggml_tensor * b, struct ggml_tensor * c) {
@@ -4658,8 +4667,11 @@ struct ggml_tensor * ggml_set_rows_sj_kvarn_rot(
     GGML_ASSERT(a->type == GGML_TYPE_TQ6_0 && b->type == GGML_TYPE_F32);
     GGML_ASSERT((group == 256 || group == 128) && b->ne[0] % group == 0);
     GGML_ASSERT(b->nb[0] == sizeof(float));
-    struct ggml_tensor * result = ggml_set_rows(ctx, a, b, c);
+    const bool stream_rows = a->ne[2] > 1 && b->ne[2] == 1;
+    GGML_ASSERT(!stream_rows || a->ne[3] == 1);
+    struct ggml_tensor * result = ggml_set_rows_impl(ctx, a, b, c, stream_rows);
     ggml_set_op_params_i32(result, 1, group == 256 ? GGML_SET_ROWS_SJKVARN_ROT256 : GGML_SET_ROWS_SJKVARN_ROT128);
+    ggml_set_op_params_i32(result, 5, stream_rows ? a->ne[1] : 0);
     return result;
 }
 
