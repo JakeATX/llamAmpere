@@ -5,11 +5,14 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 static constexpr uint64_t AR_P2P_CANARY_0TO1 = 0xA55A0123456789EFULL;
 static constexpr uint64_t AR_P2P_CANARY_1TO0 = 0x5AA5FEDCBA987610ULL;
@@ -19,6 +22,199 @@ static __global__ void ggml_cuda_ar_p2p_canary_write_kernel(uint64_t * peer_ptr,
         *peer_ptr = val;
         __threadfence_system();
     }
+}
+
+// Sized-mode (GGML_CUDA_AR_P2P=3) startup check: a 64 KiB pattern pushed into the peer's VRAM both ways, first by SM
+// stores (the kernel path) and then by the copy engine (cudaMemcpyPeer, the large-reduction path), and every 32-bit
+// word read back and compared. Any mismatch or CUDA error -> P2P stays off for the whole run.
+static __global__ void ggml_cuda_ar_p2p_full_store_kernel(uint32_t * peer_ptr, size_t n_words, uint32_t seed) {
+    for (size_t k = blockIdx.x * (size_t) blockDim.x + threadIdx.x; k < n_words; k += (size_t) gridDim.x * blockDim.x) {
+        peer_ptr[k] = (0x9E3779B9u * (uint32_t) (k + 1)) ^ seed;
+    }
+    __threadfence_system();
+}
+
+static bool ggml_cuda_ar_p2p_verify_full(const int devices[2], char * diag_buf, size_t diag_cap) {
+    constexpr size_t n_words = 16384; // 64 KiB per direction
+    const size_t bytes = n_words * sizeof(uint32_t);
+    const uint32_t seeds[2] = { 0x0A11C0DEu, 0x51DEB00Fu }; // [writer]
+    uint32_t * d_buf[2] = { nullptr, nullptr };
+    std::vector<uint32_t> want(n_words), got(n_words);
+    bool ok = true;
+    auto chk = [&](cudaError_t e, const char * step) {
+        if (ok && e != cudaSuccess) {
+            (void) cudaGetLastError();
+            std::snprintf(diag_buf, diag_cap, "full canary %s failed: %s", step, cudaGetErrorString(e));
+            ok = false;
+        }
+        return ok;
+    };
+    for (int i = 0; i < 2; ++i) {
+        chk(cudaSetDevice(devices[i]), "set device");
+        chk(cudaMalloc(reinterpret_cast<void **>(&d_buf[i]), bytes), "cudaMalloc");
+    }
+    // pass 0: SM stores into the peer; pass 1: copy engine (local pattern copied to the peer)
+    for (int pass = 0; pass < 2 && ok; ++pass) {
+        for (int w = 0; w < 2 && ok; ++w) {
+            const int r = 1 - w; // reader / owner of the destination
+            const uint32_t seed = seeds[w] ^ (pass ? 0xC0FFEE00u : 0u);
+            for (size_t k = 0; k < n_words; ++k) {
+                want[k] = (0x9E3779B9u * (uint32_t) (k + 1)) ^ seed;
+            }
+            chk(cudaSetDevice(devices[r]), "set reader");
+            chk(cudaMemset(d_buf[r], 0, bytes), "clear");
+            chk(cudaDeviceSynchronize(), "clear sync");
+            chk(cudaSetDevice(devices[w]), "set writer");
+            if (pass == 0) {
+                if (ok) {
+                    ggml_cuda_ar_p2p_full_store_kernel<<<16, 256>>>(d_buf[r], n_words, seed);
+                    chk(cudaGetLastError(), "store kernel launch");
+                }
+            } else {
+                chk(cudaMemcpy(d_buf[w], want.data(), bytes, cudaMemcpyHostToDevice), "h2d pattern");
+                chk(cudaMemcpyPeer(d_buf[r], devices[r], d_buf[w], devices[w], bytes), "cudaMemcpyPeer");
+            }
+            chk(cudaDeviceSynchronize(), "writer sync");
+            chk(cudaSetDevice(devices[r]), "set reader 2");
+            chk(cudaDeviceSynchronize(), "reader sync");
+            chk(cudaMemcpy(got.data(), d_buf[r], bytes, cudaMemcpyDeviceToHost), "readback");
+            if (ok) {
+                size_t bad = 0, first = n_words;
+                for (size_t k = 0; k < n_words; ++k) {
+                    if (got[k] != want[k]) { if (first == n_words) { first = k; } ++bad; }
+                }
+                if (bad != 0) {
+                    std::snprintf(diag_buf, diag_cap, "full canary %s %d->%d: %zu/%zu words bad (first %zu: 0x%08x want 0x%08x)",
+                                  pass ? "copy-engine" : "SM-store", devices[w], devices[r], bad, n_words, first, got[first], want[first]);
+                    ok = false;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (d_buf[i]) { ggml_cuda_set_device(devices[i]); (void) cudaFree(d_buf[i]); }
+    }
+    return ok;
+}
+
+// Jake 12-10 P2P design rule: P2P is a niche feature and must never be attempted on a platform not confirmed to support it,
+// because a write canary on a broken platform is itself the hazard (Taichi 12-09: peer writes landed in host RAM and corrupted
+// the page cache). Order: (1) explicit opt-in (GGML_CUDA_AR_P2P != 0, checked by the caller); (2) platform gates below, before
+// ANY peer access or peer write; (3) only then the data canaries. A canary mismatch disables P2P for the rest of the process.
+static std::atomic<bool> g_ar_p2p_canary_failed{false};
+
+static bool ggml_cuda_ar_p2p_user_confirmed() {
+    if (const char * c = getenv("GGML_CUDA_P2P_CONFIRMED"); c != nullptr) {
+        std::string v(c);
+        for (char & ch : v) { ch = (char) std::tolower((unsigned char) ch); }
+        if (v == "1" || v == "yes" || v == "true" || v == "on") {
+            return true;
+        }
+        if (v == "0" || v == "no" || v == "false" || v == "off") {
+            return false; // an explicit "no" wins over the confirm file
+        }
+    }
+    std::string path;
+    if (const char * x = getenv("XDG_CONFIG_HOME"); x != nullptr && x[0] != '\0') {
+        path = std::string(x) + "/llama/p2p-confirmed";
+    } else if (const char * h = getenv("HOME"); h != nullptr && h[0] != '\0') {
+        path = std::string(h) + "/.config/llama/p2p-confirmed";
+    } else {
+        return false;
+    }
+    FILE * f = std::fopen(path.c_str(), "r");
+    if (f != nullptr) {
+        std::fclose(f);
+        return true;
+    }
+    return false;
+}
+
+// PCIe P2P writes go through the peer's BAR1 aperture: a BAR1 smaller than the card's VRAM (no Resizable BAR / large BAR)
+// is one of the Taichi failure conditions per Jake (with ACS redirect, which code cannot check: hence the user confirm).
+// Linux: BAR1 size = sysfs resource line 1 of the GPU's PCI function. Other platforms: unknown, so P2P stays off.
+// Returns 0 when it cannot be read.
+static size_t ggml_cuda_ar_p2p_bar1_bytes(int device) {
+#if defined(__linux__)
+    char bus[32] = {};
+    if (cudaDeviceGetPCIBusId(bus, (int) sizeof(bus), device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    std::string id(bus);
+    for (char & ch : id) { ch = (char) std::tolower((unsigned char) ch); }
+    if (id.size() > 12 && id.compare(0, 4, "0000") == 0 && id[8] == ':') {
+        id = id.substr(4); // "00000000:01:00.0" -> "0000:01:00.0"
+    }
+    FILE * f = std::fopen(("/sys/bus/pci/devices/" + id + "/resource").c_str(), "r");
+    if (f == nullptr) {
+        return 0;
+    }
+    unsigned long long s = 0, e = 0, fl = 0;
+    size_t size = 0;
+    for (int line = 0; line < 2; ++line) {
+        if (std::fscanf(f, "%llx %llx %llx", &s, &e, &fl) != 3) {
+            s = e = 0;
+            break;
+        }
+    }
+    std::fclose(f);
+    if (e > s) {
+        size = (size_t) (e - s + 1);
+    }
+    return size;
+#else
+    GGML_UNUSED(device);
+    return 0;
+#endif
+}
+
+static bool ggml_cuda_ar_p2p_platform_ok(const int devices[2], char * diag_buf, size_t diag_cap) {
+    if (g_ar_p2p_canary_failed.load()) {
+        std::snprintf(diag_buf, diag_cap, "disabled for this process after an earlier P2P data-canary failure");
+        return false;
+    }
+    if (!ggml_cuda_ar_p2p_user_confirmed()) {
+        std::snprintf(diag_buf, diag_cap, "platform not confirmed: P2P needs GGML_CUDA_P2P_CONFIRMED=1 or the file "
+                      "$XDG_CONFIG_HOME/llama/p2p-confirmed (default ~/.config/llama/p2p-confirmed) after the checks in docs/p2p-unlock.md");
+        return false;
+    }
+    // No NVLink exemption: the rule asks for BAR1 >= VRAM on every card (fail-safe; NVLink boards normally have it).
+    for (int i = 0; i < 2; ++i) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, devices[i]) != cudaSuccess) {
+            (void) cudaGetLastError();
+            std::snprintf(diag_buf, diag_cap, "cannot read CUDA%d properties", devices[i]);
+            return false;
+        }
+        const size_t bar1 = ggml_cuda_ar_p2p_bar1_bytes(devices[i]);
+        if (bar1 == 0) {
+            std::snprintf(diag_buf, diag_cap, "cannot read the BAR1 size of CUDA%d (PCIe P2P needs Linux sysfs); P2P stays off",
+                          devices[i]);
+            return false;
+        }
+        if (bar1 < prop.totalGlobalMem) {
+            std::snprintf(diag_buf, diag_cap, "CUDA%d BAR1 %zu MiB < VRAM %zu MiB (enable Resizable BAR / large BAR1); P2P stays off",
+                          devices[i], bar1 >> 20, (size_t) prop.totalGlobalMem >> 20);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Same gates for the global GGML_CUDA_P2P=1 peer mapping (ggml-cuda.cu), before it enables peer access or probes.
+bool ggml_cuda_p2p_platform_ok(int a, int b, char * diag_buf, size_t diag_cap) {
+    const int devices[2] = { a, b };
+    return ggml_cuda_ar_p2p_platform_ok(devices, diag_buf, diag_cap);
+}
+
+// A failed peer-copy probe anywhere latches all P2P off for the rest of the process.
+void ggml_cuda_p2p_latch_off() {
+    g_ar_p2p_canary_failed.store(true);
+}
+
+bool ggml_cuda_p2p_killed() {
+    return g_ar_p2p_canary_failed.load(std::memory_order_relaxed);
 }
 
 static bool ggml_cuda_ar_p2p_enable_pair(int src, int dst, bool * newly_enabled, char * diag_buf, size_t diag_cap) {
@@ -210,7 +406,7 @@ bool ggml_cuda_ar_p2p_init(
     }
 
     if (mode == 0) {
-        std::snprintf(diag_buf, diag_cap, "disabled via GGML_CUDA_AR_P2P=0");
+        std::snprintf(diag_buf, diag_cap, "off: GGML_CUDA_AR_P2P unset or 0, or GGML_CUDA_P2P=0");
         return false;
     }
 
@@ -242,6 +438,11 @@ bool ggml_cuda_ar_p2p_init(
         return false;
     }
 
+    // Platform gates (confirm + BAR1 >= VRAM on PCIe) BEFORE any peer access or peer write.
+    if (!ggml_cuda_ar_p2p_platform_ok(devices, diag_buf, diag_cap)) {
+        return false;
+    }
+
     bool newly01 = false, newly10 = false;
     auto disable_newly_enabled = [&]() {
         if (newly01) { ggml_cuda_set_device(devices[0]); (void) cudaDeviceDisablePeerAccess(devices[1]); }
@@ -255,8 +456,14 @@ bool ggml_cuda_ar_p2p_init(
         return false;
     }
 
-    if (!ggml_cuda_ar_p2p_verify_canary(devices, diag_buf, diag_cap)) {
+    if (!ggml_cuda_ar_p2p_verify_canary(devices, diag_buf, diag_cap) ||
+        (mode == 3 && !ggml_cuda_ar_p2p_verify_full(devices, diag_buf, diag_cap))) {
+        // A failed data canary on a platform that passed the gates is serious: never probe again in this process.
+        g_ar_p2p_canary_failed.store(true);
         disable_newly_enabled();
+        ggml_cuda_p2p_disable_all();
+        GGML_LOG_ERROR("%s: P2P DATA CANARY FAILED (%s): ALL P2P disabled for this process (peer access, peer copies, VMM peer mappings), host-staged AllReduce only. "
+                       "Peer writes may have landed elsewhere; check docs/p2p-unlock.md before enabling P2P again.\n", __func__, diag_buf);
         return false;
     }
 
@@ -437,6 +644,21 @@ int ggml_cuda_ar_p2p_next_slot(ggml_cuda_ar_p2p_state *, int, int *) {
 
 void ggml_cuda_ar_p2p_copy_peer_chunks(
         int, void *, int, const void *, size_t, size_t, cudaStream_t) {
+}
+
+// HIP/MUSA: the platform gates are not implemented, so the global GGML_CUDA_P2P mapping stays off (unconfirmed = off).
+bool ggml_cuda_p2p_platform_ok(int, int, char * diag_buf, size_t diag_cap) {
+    if (diag_buf && diag_cap > 0) {
+        std::snprintf(diag_buf, diag_cap, "P2P platform gates are CUDA-only");
+    }
+    return false;
+}
+
+void ggml_cuda_p2p_latch_off() {
+}
+
+bool ggml_cuda_p2p_killed() {
+    return false;
 }
 
 #endif

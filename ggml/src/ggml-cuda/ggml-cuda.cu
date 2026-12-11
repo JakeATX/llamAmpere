@@ -226,6 +226,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <tuple>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -701,7 +702,8 @@ cudaError_t ggml_cuda_mem_get_info_capped(size_t * free, size_t * total) {
     return err;
 }
 
-// P2P sanity probe (GGML_CUDA_P2P_PROBE=0 turns it off).
+// P2P sanity probe. Jake 12-10: the data canary always runs before P2P is used, so GGML_CUDA_P2P_PROBE=0 does not skip
+// it: it keeps GGML_CUDA_P2P peer mapping OFF for the process (one log line). (The NCCL-build probe keeps its old meaning.)
 // Some IOMMU/ACS root complexes report cudaDeviceCanAccessPeer = 1 but drop or zero peer
 // transfers, which gives silent garbage under layer/tensor split. After peer access is enabled, a 4 KiB pattern is
 // copied peer-to-peer in both directions and read back; on a mismatch (or any CUDA error) peer access is disabled for
@@ -753,7 +755,7 @@ static bool ggml_cuda_p2p_probe_pair(int a, int b) {
         const cudaError_t e = cudaSetDevice(d) == cudaSuccess ? cudaDeviceSynchronize() : cudaErrorInvalidDevice;
         if (e != cudaSuccess) {
             GGML_LOG_ERROR("ggml_cuda_p2p_probe: CUDA%d is unusable after probing peer copies %d <-> %d (%s); "
-                           "run without GGML_CUDA_P2P or with GGML_CUDA_P2P_PROBE=0\n", d, a, b, cudaGetErrorString(e));
+                           "run without GGML_CUDA_P2P\n", d, a, b, cudaGetErrorString(e));
             GGML_ABORT("peer copy probe left a sticky CUDA error");
         }
     }
@@ -764,7 +766,13 @@ static bool ggml_cuda_p2p_probe_pair(int a, int b) {
 }
 
 // true when the probe found the peer path between two physical devices broken (peer access was disabled for them)
+// Process-wide P2P kill (Jake 12-10 rule 3): set by any failed P2P data canary (global probe or AllReduce canary).
+static std::atomic<bool> g_ggml_cuda_p2p_all_off{false};
+
 static bool ggml_cuda_peer_broken(int a, int b) {
+    if (g_ggml_cuda_p2p_all_off.load()) {
+        return true;
+    }
     return a >= 0 && b >= 0 && a < GGML_CUDA_MAX_DEVICES && b < GGML_CUDA_MAX_DEVICES && ggml_cuda_peer_broken_tab[a][b];
 }
 
@@ -826,17 +834,21 @@ static void ggml_cuda_p2p_probe(ggml_cuda_device_info & info) {
             if (ggml_cuda_p2p_probe_pair(a, b)) {
                 continue;
             }
-            GGML_LOG_WARN("%s: peer copies between CUDA%d and CUDA%d return wrong data (IOMMU/ACS?): "
-                          "peer access disabled for this pair, copies go through host memory\n", __func__, a, b);
-            for (const auto & [from, to] : { std::pair<int, int>{a, b}, std::pair<int, int>{b, a} }) {
-                if (info.peer_access[from][to]) {
-                    (void) cudaSetDevice(from);
-                    (void) cudaDeviceDisablePeerAccess(to);
-                    (void) cudaGetLastError();
-                    info.peer_access[from][to] = false;
+            GGML_LOG_ERROR("%s: P2P DATA CANARY FAILED: peer copies between CUDA%d and CUDA%d return wrong data (IOMMU/ACS?): "
+                           "all P2P disabled for this process, copies go through host memory\n", __func__, a, b);
+            for (int x = 0; x < info.physical_device_count; ++x) {
+                for (int y = 0; y < info.physical_device_count; ++y) {
+                    if (info.peer_access[x][y]) {
+                        (void) cudaSetDevice(x);
+                        (void) cudaDeviceDisablePeerAccess(y);
+                        (void) cudaGetLastError();
+                        info.peer_access[x][y] = false;
+                    }
                 }
-                ggml_cuda_peer_broken_tab[from][to] = true;
             }
+            g_ggml_cuda_p2p_all_off.store(true);
+            ggml_cuda_p2p_latch_off();
+            return; // no further peer writes in this process
         }
     }
 }
@@ -1007,15 +1019,37 @@ static ggml_cuda_device_info ggml_cuda_init() {
     // CUBLAS_CHECK(cublasLoggerConfigure(1, 1, 0, nullptr));
 
     if (ggml_cuda_p2p_enabled()) {
+        // Jake 12-10 P2P rule: opted in (GGML_CUDA_P2P) is not enough; the pair must pass peer access both ways and the
+        // platform gates (user confirm + BAR1 >= VRAM on PCIe) before any peer access is enabled or any probe write runs.
+        bool pair_ok[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};
+        const bool probe_off = ggml_cuda_p2p_probe_off();
+        if (probe_off && info.physical_device_count > 1) {
+            GGML_LOG_WARN("%s: GGML_CUDA_P2P: P2P off for this process: GGML_CUDA_P2P_PROBE=0 would skip the peer-copy data check, "
+                          "and P2P is never used without it; copies go through host memory\n", __func__);
+        }
+        for (int a = 0; a < info.physical_device_count && !probe_off; ++a) {
+            for (int b = a + 1; b < info.physical_device_count; ++b) {
+                int ab = 0, ba = 0;
+                CUDA_CHECK(cudaDeviceCanAccessPeer(&ab, a, b));
+                CUDA_CHECK(cudaDeviceCanAccessPeer(&ba, b, a));
+                char diag[256] = {};
+                if (!ab || !ba) {
+                    GGML_LOG_INFO("%s: GGML_CUDA_P2P: CUDA%d<->CUDA%d no peer access (cudaDeviceCanAccessPeer=%d/%d); copies go through host memory\n",
+                                  __func__, a, b, ab, ba);
+                } else if (!ggml_cuda_p2p_platform_ok(a, b, diag, sizeof(diag))) {
+                    GGML_LOG_WARN("%s: GGML_CUDA_P2P: CUDA%d<->CUDA%d P2P off: %s; copies go through host memory\n", __func__, a, b, diag);
+                } else {
+                    pair_ok[a][b] = pair_ok[b][a] = true;
+                }
+            }
+        }
         for (int id = 0; id < info.physical_device_count; ++id) {
             CUDA_CHECK(cudaSetDevice(id));
             for (int id_other = 0; id_other < info.physical_device_count; ++id_other) {
                 if (id == id_other) {
                     continue;
                 }
-                int can_access_peer;
-                CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access_peer, id, id_other));
-                if (can_access_peer) {
+                if (pair_ok[id][id_other]) {
                     CUDA_CHECK(cudaDeviceEnablePeerAccess(id_other, 0));
                     info.peer_access[id][id_other] = true;
                 }
@@ -1037,7 +1071,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
             const char * ar_env  = getenv("GGML_CUDA_ALLREDUCE");
             const bool ar_internal = (ar_env != nullptr && std::strcmp(ar_env, "internal") == 0);
             const char * ar_p2p_env = getenv("GGML_CUDA_AR_P2P");
-            const bool ar_p2p_forced = (!ar_env && ar_p2p_env != nullptr && std::atoi(ar_p2p_env) == 2);
+            const bool ar_p2p_forced = (!ar_env && ar_p2p_env != nullptr && (std::atoi(ar_p2p_env) == 2 || std::atoi(ar_p2p_env) == 3)); // 3 = sized P2P (MCARD083)
             if (!ar_internal && !ar_p2p_forced) {
                 ggml_cuda_p2p_probe_nccl(info);
             }
@@ -1187,6 +1221,19 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 
 // pool with virtual memory
 #if defined(GGML_USE_VMM)
+struct ggml_cuda_pool_vmm;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// VMM pools that granted peer mappings, so a late P2P kill can revoke them (cuMemSetAccess PROT_NONE).
+static std::mutex                          g_ggml_cuda_vmm_peer_mutex;
+static std::vector<ggml_cuda_pool_vmm *>   g_ggml_cuda_vmm_peer_pools;
+static void ggml_cuda_vmm_peer_unregister(ggml_cuda_pool_vmm * p) {
+    std::lock_guard<std::mutex> lock(g_ggml_cuda_vmm_peer_mutex);
+    auto & v = g_ggml_cuda_vmm_peer_pools;
+    v.erase(std::remove(v.begin(), v.end(), p), v.end());
+}
+static void ggml_cuda_vmm_peer_revoke_all();
+#endif
+
 struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     static const size_t CUDA_POOL_VMM_MAX_SIZE = 1ull << 35; // 32 GB
 
@@ -1200,6 +1247,10 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     size_t granularity;
 #if defined(GGML_USE_HIP)
     std::vector<std::pair<CUdeviceptr, size_t>> mappings;
+#endif
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // chunks mapped READWRITE for peers (start, size, peer physical-device bitmask); revoked if P2P is killed later
+    std::vector<std::tuple<CUdeviceptr, size_t, uint64_t>> peer_chunks;
 #endif
 
     explicit ggml_cuda_pool_vmm(int device) :
@@ -1223,6 +1274,10 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         mappings.clear();
 #else
         CU_CHECK(cuMemUnmap(pool_addr, pool_size));
+#if !defined(GGML_USE_MUSA)
+        ggml_cuda_vmm_peer_unregister(this);
+        peer_chunks.clear();
+#endif
 #endif
         pool_size = 0;
         return released;
@@ -1236,6 +1291,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                 CU_CHECK(cuMemUnmap(mapping.first, mapping.second));
             }
 #else
+#if !defined(GGML_USE_MUSA)
+            ggml_cuda_vmm_peer_unregister(this);
+#endif
             if (pool_size != 0) {
                 CU_CHECK(cuMemUnmap(pool_addr, pool_size));
             }
@@ -1312,8 +1370,10 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             const char * ar_env  = getenv("GGML_CUDA_ALLREDUCE");
             const bool ar_internal = (ar_env != nullptr && std::strcmp(ar_env, "internal") == 0);
             const char * ar_p2p_env = getenv("GGML_CUDA_AR_P2P");
-            const bool ar_p2p_forced = (!ar_env && ar_p2p_env != nullptr && std::atoi(ar_p2p_env) == 2);
-            bool use_peer_access = !p2p_forced_off && ggml_cuda_p2p_enabled();
+            const bool ar_p2p_forced = (!ar_env && ar_p2p_env != nullptr && (std::atoi(ar_p2p_env) == 2 || std::atoi(ar_p2p_env) == 3)); // 3 = sized P2P (MCARD083)
+            // GGML_CUDA_P2P: only pairs that passed the Jake 12-10 gates + data canary (info.peer_access) get peer mappings
+            const bool p2p_gated = !p2p_forced_off && ggml_cuda_p2p_enabled();
+            bool use_peer_access = p2p_gated;
 #if defined(GGML_USE_NCCL)
             if (!p2p_forced_off && !ar_internal && !ar_p2p_forced) {
                 use_peer_access = true;
@@ -1338,6 +1398,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                         if (!can_access_peer || ggml_cuda_peer_broken(id_physical, physical_device)) {
                             continue;
                         }
+                        if (p2p_gated && !ggml_cuda_info().peer_access[id_physical][physical_device]) {
+                            continue;
+                        }
                     }
                     if (physical_seen[id_physical]) {
                         continue;
@@ -1349,7 +1412,30 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
                     access_descs.push_back(access);
                 }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                // grant + register under the registry lock, re-checking the kill flag, so a concurrent
+                // ggml_cuda_p2p_disable_all either sees this chunk or this chunk sees the kill
+                std::unique_lock<std::mutex> reg_lock(g_ggml_cuda_vmm_peer_mutex);
+                if (g_ggml_cuda_p2p_all_off.load()) {
+                    access_descs.erase(std::remove_if(access_descs.begin(), access_descs.end(),
+                        [&](const CUmemAccessDesc & d) { return d.location.id != physical_device; }), access_descs.end());
+                }
+#endif
                 CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, access_descs.data(), access_descs.size()));
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                uint64_t peers = 0;
+                for (const CUmemAccessDesc & d : access_descs) {
+                    if (d.location.id != physical_device) {
+                        peers |= 1ull << d.location.id;
+                    }
+                }
+                if (peers) {
+                    if (peer_chunks.empty()) {
+                        g_ggml_cuda_vmm_peer_pools.push_back(this); // registry lock held
+                    }
+                    peer_chunks.emplace_back(start_ptr, reserve_size, peers);
+                }
+#endif
             } else {
                 // set access for non P2P
                 CUmemAccessDesc access = {};
@@ -1394,7 +1480,65 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used));
     }
 };
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static void ggml_cuda_vmm_peer_revoke_all() {
+    std::lock_guard<std::mutex> lock(g_ggml_cuda_vmm_peer_mutex);
+    for (ggml_cuda_pool_vmm * p : g_ggml_cuda_vmm_peer_pools) {
+        for (const auto & [start, size, peers] : p->peer_chunks) {
+            std::vector<CUmemAccessDesc> descs;
+            for (int d = 0; d < 64; ++d) {
+                if (peers & (1ull << d)) {
+                    CUmemAccessDesc a = {};
+                    a.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                    a.location.id   = d;
+                    a.flags         = CU_MEM_ACCESS_FLAGS_PROT_NONE;
+                    descs.push_back(a);
+                }
+            }
+            if (cuMemSetAccess(start, size, descs.data(), descs.size()) != CUDA_SUCCESS) {
+                GGML_LOG_ERROR("%s: could not revoke peer mapping of CUDA%d pool chunk\n", __func__, p->device);
+            }
+        }
+        p->peer_chunks.clear();
+    }
+    g_ggml_cuda_vmm_peer_pools.clear();
+}
+#endif
+
 #endif // defined(GGML_USE_VMM)
+
+// Rule 3: a failed P2P data canary anywhere (here: the AllReduce canary) disables ALL P2P for the process: peer access
+// off on every pair, copies take the host path, new VMM chunks are not peer-mapped and existing peer mappings are revoked.
+void ggml_cuda_p2p_disable_all() {
+    if (g_ggml_cuda_p2p_all_off.exchange(true)) {
+        return;
+    }
+    ggml_cuda_p2p_latch_off();
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess) {
+        n = 0;
+    }
+    int cur = 0;
+    (void) cudaGetDevice(&cur);
+    for (int x = 0; x < n; ++x) {
+        (void) cudaSetDevice(x);
+        (void) cudaDeviceSynchronize();
+    }
+    for (int x = 0; x < n; ++x) {
+        for (int y = 0; y < n; ++y) {
+            if (x != y) {
+                (void) cudaSetDevice(x);
+                (void) cudaDeviceDisablePeerAccess(y); // cudaErrorPeerAccessNotEnabled when it was off: fine
+            }
+        }
+    }
+    (void) cudaGetLastError();
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    ggml_cuda_vmm_peer_revoke_all();
+#endif
+    (void) cudaSetDevice(cur);
+}
 
 // Debug pool for NVIDIA compute-sanitizer, e.g.
 // `GGML_CUDA_POOL_DEBUG=1 compute-sanitizer --tool memcheck ./build/bin/test-backend-ops -b CUDA0`
@@ -2069,7 +2213,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
         const int dst_physical = ggml_cuda_get_physical_device(dst_ctx->device);
         if (src_physical == dst_physical) {
             CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(src), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
-        } else if (ggml_cuda_info().peer_access[src_ctx->device][dst_ctx->device]) {
+        } else if (ggml_cuda_info().peer_access[src_ctx->device][dst_ctx->device] && !g_ggml_cuda_p2p_all_off.load()) {
             CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_ctx->device, src->data, src_ctx->device, ggml_nbytes(src), cudaStreamPerThread));
         } else {
 #ifdef GGML_CUDA_NO_PEER_COPY
@@ -2860,6 +3004,7 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
     const char * env = getenv("GGML_CUDA_ALLREDUCE");
     const char * ar_p2p = getenv("GGML_CUDA_AR_P2P");
     const bool req_p2p_strict = (ar_p2p != nullptr && std::atoi(ar_p2p) == 2);
+    const bool req_p2p_sized  = (ar_p2p != nullptr && std::atoi(ar_p2p) == 3); // MCARD083 sized P2P: internal pipeline, no abort
     const char * ar_mapped = getenv("GGML_CUDA_AR_MAPPED");
     const int ar_mapped_val = (ar_mapped != nullptr && ar_mapped[0] != '\0') ? std::atoi(ar_mapped) : 0;
     const bool req_mapped = (ar_mapped_val == 1 || ar_mapped_val == 2);
@@ -2868,8 +3013,8 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
         GGML_ABORT("Conflicting GGML_CUDA_AR_P2P=2 and GGML_CUDA_AR_MAPPED=2");
     }
     if (!env) {
-        if (req_p2p_strict || req_mapped) {
-            // Explicit GGML_CUDA_AR_P2P=2 or GGML_CUDA_AR_MAPPED=1/2 selects the internal pipeline.
+        if (req_p2p_strict || req_p2p_sized || req_mapped) {
+            // Explicit GGML_CUDA_AR_P2P=2 (require) / 3 (sized) or GGML_CUDA_AR_MAPPED=1/2 selects the internal pipeline.
             ggml_backend_cuda_comm_init_internal(ret);
         } else {
             // Platform default: Linux uses NCCL, otherwise (generally Windows) internal
@@ -6685,7 +6830,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         const int dst_physical = ggml_cuda_get_physical_device(cuda_ctx_dst->device);
         if (src_physical == dst_physical) {
             CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
-        } else if (ggml_cuda_info().peer_access[cuda_ctx_src->device][cuda_ctx_dst->device]) {
+        } else if (ggml_cuda_info().peer_access[cuda_ctx_src->device][cuda_ctx_dst->device] && !g_ggml_cuda_p2p_all_off.load()) {
             CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, cuda_ctx_dst->device, src->data, cuda_ctx_src->device, ggml_nbytes(dst), cuda_ctx_src->stream()));
         } else if (ggml_cuda_peer_copy_on() && ggml_cuda_peer_copy(backend_src, backend_dst, src, dst)) {
             // GGML_PEER_EXPERTS copy hook (off unless enabled): mailbox post/wait, stream-ordered on both sides
