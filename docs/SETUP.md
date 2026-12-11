@@ -186,9 +186,9 @@ Use these only to compare or to work around a problem, and please report what yo
 
 Opt-in switches added in v0.8.3 (off unless you set them): `LLAMA_QWEN4_DF2_UB_CTX_MAX` (Qwen4-35B-A3B with DFlash 2:
 keep 4,096-token prompt chunks at or below this context; unset = off), `GGML_CUDA_HC_PREFILL_MIN_T` (Qwen4-35B-A3B
-multi-user verify kernel threshold; default 16 = unchanged), `GGML_CUDA_Q4P_MU_LID_FAST` (Qwen4-35B-A3B multi-user
-indexer kernel; default off), `GGML_CUDA_QSA_CLOCK_FAST` (faster sparse-attention cache bookkeeping kernel; default
-off). Card-to-card P2P (`GGML_CUDA_AR_P2P`) stays opt-in; see [p2p-unlock.md](p2p-unlock.md).
+multi-user verify kernel threshold; default 16 = unchanged), `GGML_CUDA_QSA_CLOCK_FAST` (faster sparse-attention cache bookkeeping kernel; default
+off). On by default for Qwen4-35B-A3B from v0.8.3: `GGML_CUDA_Q4P_MU_LID_FAST` (faster multi-user indexer kernel, same
+output; `=0` turns it off). Card-to-card P2P (`GGML_CUDA_AR_P2P`) stays opt-in; see [p2p-unlock.md](p2p-unlock.md).
 
 ## Docker (Linux)
 

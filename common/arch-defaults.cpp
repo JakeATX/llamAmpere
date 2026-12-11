@@ -213,7 +213,10 @@ R"ARCHJSON(
          "when": "opt-in only: LLAMA_QWEN4_DF2_UB_CTX_MAX set and slot context <= it, variable unset",
          "why": "flag-off DF2UBCTX keeps ub 4096 with DFlash 2 at short slot contexts; logged at boot"}
       ],
+)ARCHJSON",
+R"ARCHJSON(
       "apply_env": [
+        {"env": "GGML_CUDA_Q4P_MU_LID_FAST", "value": "1", "why": "MTPLIM L1 multi-user lightning indexer; L12 gate vs v0.8.2.2 Vast 3090 350 W: 2u +3.5/+5.4%, 4u +10.2/+11.1% (clean +15.1%, q88 +11.5%), 8u32K +13.0%, 1u +2.3%; mode=2 0 mismatches (=0 kill switch)"},
         {"env": "GGML_CUDA_Q4P_HC",                   "value": "1",    "why": "fused HC projection kernels (exact with HC_EXACT=1)"},
         {"env": "GGML_CUDA_Q4P_HC_EXACT",             "value": "1",    "why": "bit-exact HC accumulation"},
         {"env": "GGML_CUDA_P35_HC_DOWN",              "value": "3",    "why": "decode hc down: 4-warp staging + 128-thread finish, 2 rows per warp, bit-identical (=0 kill switch, =1 4 rows per warp; PROF35 G01 +3.2% with AI65PF+RBAN, G02 mode 3 +1.0% more, drafter-on flat)"},
