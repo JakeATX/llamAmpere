@@ -559,7 +559,7 @@ static std::vector<common_download_task> build_url_tasks(const common_params_mod
     return tasks;
 }
 
-// INKKV: Inkling 2 ships the SJ-KVaRN 4/4 KV cache (Jake 11-22). Applied here, once the model path is final and before
+// INKKV: Inkling 2 ships the SJ-KVaRN 4/4 KV cache (Jake 11-22); Qwen4 and Gemma 4 take the same default. Applied here, once the model path is final and before
 // anything reads the KV settings, so the default run is the same as -ctk sjkvarn4 -ctv sjkvarn4. Only when K/V are left at
 // the default F16, no SJ-KVaRN bits are set and flash attention is not off. LLAMA_INK_KV44=0 = the plain F16 cache.
 static void common_ink_kv44_default(common_params & params) {
@@ -586,6 +586,14 @@ static void common_ink_kv44_default(common_params & params) {
             params.kv_gpu_tokens = 0;
         }
         LOG_INF("%s: Qwen4: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 = F16)\n", __func__);
+    } else if (info.arch == "gemma4" && (info.head_k == 256 || info.head_k == 512) && info.head_k == info.head_v) {
+        // GEMDEF (REL083 row 6): plain Gemma 4 31B ran F16 KV x 4 slots, spilled 19 of 61 layers to the CPU and decoded
+        // 14.1 tok/s; -np 1 -ctk/-ctv sjkvarn4 = 105.4 tok/s (HOME 3090 Ti 350 W). One slot: tools/server/server.cpp.
+        params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
+        if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
+            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        }
+        LOG_INF("%s: Gemma 4: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 = F16)\n", __func__);
     }
 }
 

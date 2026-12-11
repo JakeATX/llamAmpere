@@ -308,6 +308,29 @@ R"ARCHJSON(
       ],
       "best": {"24g": null, "small": null},
       "best_note": "not frozen yet: take the NANBEIGE auto-drafter speed gate config"
+    },
+)ARCHJSON",
+R"ARCHJSON(
+    {
+      "name": "Gemma 4 31B",
+      "arch": ["gemma4"],
+      "shape": {"n_layer": 60, "n_embd": 5376},
+      "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
+             "why": "generic 24 GB ceiling (same as with no row; no Gemma ub sweep yet); REL083 105.4 tok/s screen ran it"},
+      "lean_prompt": {"24g": "auto", "small": "auto", "why": "dense: the MoE-only rule never fires (same as with no row)"},
+      "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4",
+             "why": "GEMDEF engine default (arg.cpp common_ink_kv44_default, LLAMA_INK_KV44=0 = F16; q8_0 SJ tail = LLAMA_SJKVARN_GEMMA_Q8TAIL): plain run F16 x 4 slots spilled 19/61 layers, 14.1 tok/s; -np 1 SJ 4/4 105.4 tok/s, accept 0.74 (REL083, HOME 3090 Ti 350 W, IQ4_XS, 32K, chat temp 1, 1 run)"},
+      "spec": {"type": "draft-mtp", "model": "mtp-gemma-4-31B-it.gguf",
+               "model_alt": ["mtp-gemma-4-31B-it-Q8_0.gguf", "mtp-gemma-4-31B-it-BF16.gguf", "mtp-gemma-4-31B-it-Q4_0.gguf"],
+               "min_gpu_mib": 23552, "single_slot": true, "kill_env": "LLAMA_GEMMA4_MTP",
+               "why": "GEMDEF: the gemma4-assistant MTP drafter beside the model at one slot, same as -md <file> (type auto-detected from its metadata); 24 GB class; LLAMA_GEMMA4_MTP=0 or --spec-type none turns it off"},
+      "spec_note": "gemma4-assistant drafter shares the trunk KV (no draft window); under -sm tensor it must be fully offloaded for the SJ-KVaRN head split (common.cpp common_sjkv_heads_veto)",
+      "parallel": 1,
+      "env_on": [],
+      "apply_env": [],
+      "watch": [],
+      "best": {"24g": null, "small": null},
+      "best_note": "one slot (server.cpp, LLAMA_GEMMA4_ONE_SLOT=0 keeps 4 auto slots) + SJ-KVaRN 4/4 + MTP drafter; not frozen until a Gemma speed gate"
     }
   ]
 }
