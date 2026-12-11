@@ -113,16 +113,23 @@ def helper_defaults(texts):
     return h
 
 
-def setters(name, texts):
-    """code that sets `name` (not the table): file:line list, preset ones separately"""
+def exceptions(tab):
+    """named, logged exceptions: {(env, setter file name)} from each row's env_exceptions list"""
+    return {(e['env'], e['setter']) for r in tab['rows'] for e in r.get('env_exceptions', [])}
+
+
+def setters(name, texts, allowed=frozenset()):
+    """code that sets `name` (not the table): file:line list, preset ones separately, named exceptions separately"""
     pat = re.compile(r'(setenv|_putenv_s|common_set_env|set_unset|llama_lsa_setenv)\s*\(\s*"' + re.escape(name) + r'"|\{\s*"' + re.escape(name) + r'"\s*,\s*"[^"]*"\s*\}')
-    hits, preset = [], []
+    hits, preset, named = [], [], []
     for p, lines in texts.items():
         if p.name == 'arch-defaults.cpp': continue
+        logged = (name + '=') in '\n'.join(lines)   # the exception must also name itself in a log line of that file
         for i, l in enumerate(lines):
             if pat.search(l) and not l.lstrip().startswith('//'):
-                (preset if p.name == 'preset.cpp' else hits).append(f'{p.name}:{i + 1}')
-    return hits, preset
+                if (name, p.name) in allowed and logged: named.append(f'{p.name}:{i + 1}')
+                else: (preset if p.name == 'preset.cpp' else hits).append(f'{p.name}:{i + 1}')
+    return hits, preset, named
 
 
 def main():
@@ -131,6 +138,7 @@ def main():
     tab = table(root)
     texts = {p: p.read_text(errors='replace').splitlines() for p in files(root)}
     helpers = helper_defaults(texts)
+    allowed = exceptions(tab)
     want = {'env_on': 'ON', 'apply_env': 'OFF', 'watch': 'OFF'}
     fails = 0
     for row in tab['rows']:
@@ -141,13 +149,14 @@ def main():
                 got = sorted({c for _, c in rd})
                 bad = [f'{w} = {c}' for w, c in rd if c not in (exp, 'UNKNOWN')]
                 unk = [w for w, c in rd if c == 'UNKNOWN']
-                hits, preset = setters(name, texts)
+                hits, preset, named = setters(name, texts, allowed)
                 st = 'FAIL' if bad or hits or not rd else 'OK'
                 if not rd: bad = ['no reader found']
                 print(f'{st:4} {row["name"][:22]:22} {lst:9} {name:34} code default {"/".join(got) or "-":12}'
                       + (f' | table says {exp}: ' + '; '.join(bad) if bad else '')
                       + (f' | hidden setter: {", ".join(hits)}' if hits else '')
                       + (f' | INFO preset sets it: {", ".join(preset)}' if preset else '')
+                      + (f' | INFO named table exception (env_exceptions, logged): {", ".join(named)}' if named else '')
                       + (f' | INFO unclassified reader: {", ".join(unk)}' if unk else ''))
                 fails += st == 'FAIL'
     print(f'CHECK_TABLE {"PASS" if not fails else "FAIL"}: {fails} entr{"y" if fails == 1 else "ies"} disagree with the code (table {tab["version"]})')

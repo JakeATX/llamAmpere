@@ -729,6 +729,8 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
                 setenv("LLAMA_UB_SMALL_CARD_CAP", "0", 0);
 #endif
             }
+            LOG_INF("speculative: MTPSHORT sets LLAMA_UB_SMALL_CARD_CAP=0 unless set (named table exception, qwen4exp row "
+                    "env_exceptions): keeps the gated ub 4096 ceiling\n");
             LOG_INF("speculative: MTPSHORT: slot context %d <= LLAMA_QWEN4_MTP_CTX_MAX %lld -> built-in MTP + ub 4096, %s sampling "
                     "(DFlash 2 companion not loaded; LLAMA_QWEN4_MTP_CTX_MAX=0 keeps DFlash 2)\n", params.n_ctx, lim,
                     !params.sampling.spec_lossy_explicit ? "MTP family default (mode-biased unless --no-spec-mb-mtp)" :
@@ -763,6 +765,8 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
             if (spec.draft.n_ubatch == -1) {
                 spec.draft.n_ubatch = 2048;
             }
+            LOG_INF("speculative: DF2UBCTX sets LLAMA_UB_SMALL_CARD_CAP=0 unless set (named table exception, qwen4exp row "
+                    "env_exceptions)\n");
             LOG_INF("speculative: DF2UBCTX: slot context %d <= LLAMA_QWEN4_DF2_UB_CTX_MAX %lld -> ub 4096 kept, drafter ubatch %d\n",
                     params.n_ctx, lim, spec.draft.n_ubatch);
         }
