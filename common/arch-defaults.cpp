@@ -308,6 +308,31 @@ R"ARCHJSON(
       ],
       "best": {"24g": null, "small": null},
       "best_note": "not frozen yet: take the NANBEIGE auto-drafter speed gate config"
+    },
+)ARCHJSON",
+R"ARCHJSON(
+    {
+      "name": "Gemma 4 31B",
+      "arch": ["gemma4"],
+      "shape": {"n_layer": 60, "n_embd": 5376},
+      "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
+             "why": "generic 24 GB ceiling (same as with no row; no Gemma ub sweep yet); REL083 105.4 tok/s screen ran it"},
+      "lean_prompt": {"24g": "auto", "small": "auto", "why": "dense: the MoE-only rule never fires (same as with no row)"},
+      "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4",
+             "why": "GEMDEF engine default at one slot, 31B file (arg.cpp common_ink_kv44_default, LLAMA_INK_KV44=0 = F16; q8_0 SJ tail = LLAMA_SJKVARN_GEMMA_Q8TAIL): plain run F16 x 4 slots spilled 19/61 layers, 14.1 tok/s; -np 1 SJ 4/4 105.4 tok/s, accept 0.74 (REL083 screen, HOME 3090 Ti 350 W, IQ4_XS, 32K, chat temp 1, 1 run, 512 tok)"},
+      "spec": {"type": "draft-mtp", "model": "mtp-gemma-4-31B-it.gguf",
+               "model_alt": ["mtp-gemma-4-31B-it-Q8_0.gguf", "mtp-gemma-4-31B-it-BF16.gguf", "mtp-gemma-4-31B-it-Q4_0.gguf"],
+               "min_gpu_mib": 23552, "single_slot": true, "same_shape": true, "kill_env": "LLAMA_GEMMA4_MTP",
+               "why": "GEMDEF: the gemma4-assistant MTP drafter beside the model at one slot, same as -md <file> (type auto-detected from its metadata); 31B file only (shape), 24 GB class; LLAMA_GEMMA4_MTP=0 or --spec-type none turns it off"},
+      "spec_note": "gemma4-assistant drafter shares the trunk KV (no draft window); under -sm tensor it must be fully offloaded for the SJ-KVaRN head split (common.cpp common_sjkv_heads_veto)",
+      "parallel": 1,
+      "fit_target_mib": 1024,
+      "fit_why": "COORD 12-11 headed line (total - 1,024 MiB): with the 300 MiB headless floor the one-slot default fit 213,248 ctx and peaked at 23,946 MiB (HOME 3090 Ti); --fit-target or -c overrides",
+      "env_on": [],
+      "apply_env": [],
+      "watch": [],
+      "best": {"24g": null, "small": null},
+      "best_note": "one slot (server.cpp, LLAMA_GEMMA4_ONE_SLOT=0 keeps 4 auto slots) + SJ-KVaRN 4/4 + MTP drafter; not frozen until a Gemma speed gate"
     }
   ]
 }
@@ -427,6 +452,43 @@ bool common_arch_shape(const std::string & arch, int32_t & n_layer, int32_t & n_
     n_embd  = (*row)["shape"].value("n_embd", 0);
     name    = row->value("name", arch);
     return n_layer > 0 && n_embd > 0;
+}
+
+bool common_arch_model_matches_shape(const std::string & arch, const std::string & model_path) {
+    int32_t n_layer = 0, n_embd = 0;
+    std::string name;
+    if (arch.empty() || !common_arch_shape(arch, n_layer, n_embd, name)) {
+        return false;
+    }
+    const common_gguf_info info = common_get_gguf_info(model_path);
+    return info.arch == arch && (int32_t) info.n_layer == n_layer;
+}
+
+bool common_gemma4_one_slot_default(const common_params & params) {
+    if (params.model.path.empty() || params.embedding || params.kv_stream_arena_mib != 0 ||
+            !common_arch_model_matches_shape("gemma4", params.model.path)) {
+        return false;
+    }
+    // server auto slots: -1 before tools/server/server.cpp resolves them, or the 4 it picked before the model path was
+    // known (-hf download); a 4 from -np or LLAMA_ARG_N_PARALLEL is the user's
+    const bool auto_slots = params.n_parallel < 0 ||
+            (params.n_parallel == common_params::n_parallel_auto_slots && !params.n_parallel_explicit &&
+             common_get_env("LLAMA_ARG_N_PARALLEL").empty());
+    if (!auto_slots) {
+        return params.n_parallel <= 1; // -np 1 or a one-sequence tool
+    }
+    // the same conditions as the one-slot arch default in tools/server/server.cpp
+    if (params.n_parallel_explicit || params.kv_unified_set || !params.slot_ctx.empty() || params.kv_unified_per_slot > 0) {
+        return false;
+    }
+    std::string v = common_get_env("LLAMA_GEMMA4_ONE_SLOT");
+    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    return !(v == "0" || v == "off" || v == "false" || v == "no");
+}
+
+int32_t common_arch_fit_target_mib(const std::string & arch) {
+    const json * row = arch_row(arch);
+    return row && common_arch_defaults_enabled() ? row->value("fit_target_mib", 0) : 0;
 }
 
 std::string common_arch_best_preset(const std::string & arch, bool card_24g) {
@@ -671,6 +733,7 @@ bool common_arch_spec_default_get(const std::string & arch, common_arch_spec_def
     out.mb_mtp      = s.contains("mb_mtp") ? (s["mb_mtp"].get<bool>() ? 1 : 0) : -1;
     out.fit         = s.value("fit", "");
     out.single_slot = s.value("single_slot", false);
+    out.same_shape  = s.value("same_shape", false);
     return !out.type.empty() && !out.model.empty();
 }
 
