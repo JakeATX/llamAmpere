@@ -952,6 +952,12 @@ struct common_params {
     // evicts it when a larger prompt chunk needs the space, and the next image puts it back (one reload). Needs
     // mmproj_use_gpu; counted in the memory fit like an offloaded projector. LLAMA_MMPROJ_ROTATE=0 is the kill switch.
     bool mmproj_rotate = false;
+    // [GH172] with mmproj_rotate: evict the projector only when the prompt still to be read is at least this many
+    // tokens (0 = always evict, the v0.8.2.3 behaviour). Break-even from the numbers in issue #172 (reporter's RTX 3090 Ti,
+    // 27B 24dense): reload 0.6 s, prompt reading 1,585 tok/s at 512 rows vs 1,815 tok/s at 2048 rows, so 2048-row chunks
+    // save 1/1585 - 1/1815 = 0.0000799 s per token and pay for the reload at 0.6 / 0.0000799 = ~7,500 tokens, rounded
+    // up to 8192. Worst case: it assumes another image follows.
+    int32_t mmproj_rotate_min_tokens = 8192;
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
