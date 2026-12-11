@@ -3091,9 +3091,19 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 // fork: exact QSA raw indexer history in mapped pinned host memory. Its CUDA device gathers and scatters
 // rows in place (supports_op admits only GET_ROWS, SET_ROWS and views), so the full history never takes
 // VRAM, and only the rows an op names cross the bus. Host I/O (state save/restore, clear) is plain memcpy.
+// One buffer type per device. The name must differ per device: llama's KV caches and the model loader key
+// their buft -> context maps by name (ggml_backend_buft_comparator), so a shared name merges every device's
+// tensors into the first device's buffer (multi-GPU -sm layer then gets host rows mapped for the wrong GPU).
 static const char * ggml_backend_cuda_qsa_raw_host_buffer_type_name(ggml_backend_buffer_type_t buft) {
-    GGML_UNUSED(buft);
-    return GGML_CUDA_NAME "_QSA_Raw_Host";
+    static const auto names = [] {
+        std::array<std::string, GGML_CUDA_MAX_DEVICES> n;
+        for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+            n[i] = GGML_CUDA_NAME + std::to_string(i) + "_QSA_Raw_Host";
+        }
+        return n;
+    }();
+    const intptr_t device = buft != nullptr ? (intptr_t) buft->context : 0;
+    return names[device >= 0 && device < GGML_CUDA_MAX_DEVICES ? device : 0].c_str();
 }
 
 static bool ggml_backend_buft_is_cuda_qsa_raw_host(ggml_backend_buffer_type_t buft) {
@@ -3152,9 +3162,19 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_qsa_raw_host_buffer_type(ggm
 // pinned host memory. Its CUDA device runs every op on it in place through the host pointer (unified addressing):
 // the sparse decode attention walks only the live (picked) records, so only those cross the bus; dense prefill reads
 // the whole body over PCIe (correct, slower). Host I/O (state save/restore, clear) is plain memcpy.
+// One buffer type per device. The name must differ per device: llama's KV caches and the model loader key
+// their buft -> context maps by name (ggml_backend_buft_comparator), so a shared name merges every device's
+// tensors into the first device's buffer (multi-GPU -sm layer then gets host rows mapped for the wrong GPU).
 static const char * ggml_backend_cuda_inklsa_host_buffer_type_name(ggml_backend_buffer_type_t buft) {
-    GGML_UNUSED(buft);
-    return GGML_CUDA_NAME "_INKLSA_Host";
+    static const auto names = [] {
+        std::array<std::string, GGML_CUDA_MAX_DEVICES> n;
+        for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+            n[i] = GGML_CUDA_NAME + std::to_string(i) + "_INKLSA_Host";
+        }
+        return n;
+    }();
+    const intptr_t device = buft != nullptr ? (intptr_t) buft->context : 0;
+    return names[device >= 0 && device < GGML_CUDA_MAX_DEVICES ? device : 0].c_str();
 }
 
 static bool ggml_backend_buft_is_cuda_inklsa_host(ggml_backend_buffer_type_t buft) {
