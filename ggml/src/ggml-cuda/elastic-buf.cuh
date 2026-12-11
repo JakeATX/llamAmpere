@@ -27,3 +27,5 @@ size_t ggml_cuda_elastic_mapped(const ggml_cuda_elastic * e);
 size_t ggml_cuda_elastic_page(const ggml_cuda_elastic * e);
 // Number of contiguous mapped pages starting at `byte_off` within `[byte_off, byte_off + nbytes)`.
 size_t ggml_cuda_elastic_mapped_prefix(const ggml_cuda_elastic * e, size_t byte_off, size_t nbytes);
+bool ggml_cuda_elastic_alias(ggml_cuda_elastic * e, size_t src, size_t dst, size_t size);
+bool ggml_cuda_elastic_detach(ggml_cuda_elastic * e, size_t offset, size_t size);
