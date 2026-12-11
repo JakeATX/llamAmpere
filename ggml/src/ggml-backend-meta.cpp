@@ -4099,9 +4099,15 @@ static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml
     }
     const int n_conv = backend_ctx->conv_ring_deps(cgraph, params);
     // engagement: one line per distinct ssm_conv count (prefill / decode widths), at most 8 lines
+    // the --fit pass logs below ERROR as DEBUG: start over on each log-once epoch (fit starts a new one when it ends)
     static std::mutex mtx;
     static std::set<int> seen;
+    static int seen_epoch = -1;
     std::lock_guard<std::mutex> lock(mtx);
+    if (seen_epoch != ggml_log_once_epoch()) {
+        seen_epoch = ggml_log_once_epoch();
+        seen.clear();
+    }
     if (n_conv > 0 && seen.size() < 8 && seen.insert(n_conv).second) {
         GGML_LOG_WARN("%s: [CONVRING2C] conv ring allocation deps for %d ssm_conv nodes (GGML_META_CONV_RING_DEPS=0 turns them off)\n",
                       __func__, n_conv);
