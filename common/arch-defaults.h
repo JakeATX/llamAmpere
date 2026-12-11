@@ -58,6 +58,8 @@ bool common_arch_model_matches_shape(const std::string & arch, const std::string
 // LLAMA_GEMMA4_ONE_SLOT not 0/off/false/no. -np N > 1 keeps F16 (a gemma4-assistant drafter cannot share an SJ cache
 // with more than one sequence).
 bool common_gemma4_one_slot_default(const common_params & params);
+// the arch row's single-slot fit target in MiB (fit_target_mib; 0 = none: the fit's own floor rule)
+int32_t common_arch_fit_target_mib(const std::string & arch);
 
 // set the env values of the arch row that are not set yet (before the model load); remembers which were the user's
 void common_arch_defaults_apply(const common_params & params);

@@ -326,6 +326,8 @@ R"ARCHJSON(
                "why": "GEMDEF: the gemma4-assistant MTP drafter beside the model at one slot, same as -md <file> (type auto-detected from its metadata); 31B file only (shape), 24 GB class; LLAMA_GEMMA4_MTP=0 or --spec-type none turns it off"},
       "spec_note": "gemma4-assistant drafter shares the trunk KV (no draft window); under -sm tensor it must be fully offloaded for the SJ-KVaRN head split (common.cpp common_sjkv_heads_veto)",
       "parallel": 1,
+      "fit_target_mib": 1024,
+      "fit_why": "COORD 12-11 headed line (total - 1,024 MiB): with the 300 MiB headless floor the one-slot default fit 213,248 ctx and peaked at 23,946 MiB (HOME 3090 Ti); --fit-target or -c overrides",
       "env_on": [],
       "apply_env": [],
       "watch": [],
@@ -482,6 +484,11 @@ bool common_gemma4_one_slot_default(const common_params & params) {
     std::string v = common_get_env("LLAMA_GEMMA4_ONE_SLOT");
     std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
     return !(v == "0" || v == "off" || v == "false" || v == "no");
+}
+
+int32_t common_arch_fit_target_mib(const std::string & arch) {
+    const json * row = arch_row(arch);
+    return row ? row->value("fit_target_mib", 0) : 0;
 }
 
 std::string common_arch_best_preset(const std::string & arch, bool card_24g) {
