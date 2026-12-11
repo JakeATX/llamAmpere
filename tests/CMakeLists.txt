@@ -181,6 +181,7 @@ if (NOT GGML_BACKEND_DL)
 endif()
 
 llama_build_and_test(test-gdn-ingredient-replay.cpp LABEL "turbo")
+llama_build_and_test(test-feature-status.cpp) # [FEATLOG] LLAMA_LOG_FEATURES decision table, pure CPU
 llama_build_and_test(test-inkling2-conv-span.cpp LABEL "turbo")
 llama_build_and_test(test-kq-mask-pack.cpp)
 llama_build_and_test(test-kld-topk.cpp)

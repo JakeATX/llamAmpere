@@ -1,0 +1,118 @@
+// fork (FEATLOG): feature status / FEATURE-WHY-NOT decision table (pure CPU, no model)
+
+#include "feature-status.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+static void set_env(const char * k, const char * v) {
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    if (v) { setenv(k, v, 1); } else { unsetenv(k); }
+#endif
+}
+
+static int n_fail = 0;
+
+static bool has(const std::vector<std::string> & v, const std::string & needle) {
+    for (const auto & s : v) {
+        if (s.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void check(bool ok, const char * what) {
+    printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+    n_fail += ok ? 0 : 1;
+}
+
+static void clear_env() {
+    for (const char * k : { "GGML_CUDA_DENSE_TC", "GGML_CUDA_DENSE_TC_MIN", "GGML_CUDA_AIT_F16SLAB", "GGML_CUDA_AIT_F16SLAB_MIN_N",
+                            "GGML_CUDA_AIT_REF", "LLAMA_LSA_MODE", "LLAMA_LSA_MAP", "GGML_CUDA_TC_RATE_PROBE" }) {
+        set_env(k, nullptr);
+    }
+}
+
+int main() {
+    common_params params;
+
+    // 27B AI4-like: AIT4 dense layers, Q4_K token_embd (row lookup), Q6_K output too big for a bf16 copy
+    common_feature_census ai4;
+    ai4.ok = true;
+    ai4.tensors.push_back({ "token_embd.weight",       GGML_TYPE_Q4_K, { 5120, 248320, 1, 1 } });
+    ai4.tensors.push_back({ "output.weight",           GGML_TYPE_Q6_K, { 5120, 248320, 1, 1 } });
+    ai4.tensors.push_back({ "blk.0.ffn_up.weight",     GGML_TYPE_AIT4, { 5120, 17408, 1, 1 } });
+    ai4.tensors.push_back({ "blk.0.attn_norm.weight",  GGML_TYPE_F32,  { 5120, 1, 1, 1 } });
+
+    // dense K-quant model
+    common_feature_census kq;
+    kq.ok = true;
+    kq.tensors.push_back({ "blk.0.ffn_up.weight", GGML_TYPE_Q4_K, { 4096, 14336, 1, 1 } });
+
+    // MoE with K-quant experts only
+    common_feature_census moe;
+    moe.ok = true;
+    moe.tensors.push_back({ "blk.0.ffn_up_exps.weight", GGML_TYPE_Q4_K, { 2048, 768, 128, 1 } });
+    moe.tensors.push_back({ "blk.0.attn_q.weight",      GGML_TYPE_Q8_0, { 2048, 4096, 1, 1 } });
+
+    clear_env();
+    {
+        auto e = common_feature_status_eval(params, 2048, false, kq);
+        check(has(e.rows, "[OFF  ] DENSE_TC") && e.why_not.empty(), "all unset: OFF rows, no why-not");
+    }
+    set_env("GGML_CUDA_DENSE_TC", "1");
+    {
+        auto e = common_feature_status_eval(params, 2048, false, kq);
+        check(has(e.why_not, "DENSE_TC: -ub 2048 < GGML_CUDA_DENSE_TC_MIN 4096"), "DENSE_TC=1 -ub 2048: why-not floor");
+        e = common_feature_status_eval(params, 4096, false, kq);
+        check(has(e.rows, "[ON   ] DENSE_TC") && e.why_not.empty(), "DENSE_TC=1 -ub 4096 Q4_K dense: ON");
+        e = common_feature_status_eval(params, 4096, false, ai4);
+        check(has(e.why_not, "DENSE_TC: no dense"), "DENSE_TC=1 on AI4 file (embd lookup + 2.4 GiB output): why-not");
+        e = common_feature_status_eval(params, 4096, true, moe);
+        check(has(e.why_not, "MoE expert matmuls"), "DENSE_TC=1 on K-quant experts only: why-not names MoE");
+        common_feature_census unk; // unreadable tables: no weight verdict
+        e = common_feature_status_eval(params, 4096, false, unk);
+        check(!has(e.why_not, "DENSE_TC"), "unreadable census: no weight-based why-not");
+    }
+    clear_env();
+    set_env("GGML_CUDA_DENSE_TC_MIN", "2048");
+    check(has(common_feature_status_eval(params, 4096, false, kq).why_not, "DENSE_TC_MIN is set but"), "MIN without switch");
+
+    clear_env();
+    set_env("GGML_CUDA_AIT_F16SLAB", "1");
+    check(has(common_feature_status_eval(params, 512, false, ai4).why_not, "AIT_F16SLAB: -ub 512"), "F16SLAB -ub 512: why-not");
+    check(has(common_feature_status_eval(params, 2048, false, ai4).rows, "[ON   ] AIT_F16SLAB"), "F16SLAB on AIT4: ON");
+    check(has(common_feature_status_eval(params, 2048, false, kq).why_not, "no dense AIT"), "F16SLAB on K-quant: why-not");
+    set_env("GGML_CUDA_AIT_F16SLAB", "3");
+    check(has(common_feature_status_eval(params, 2048, false, ai4).why_not, "is not 1 or 2"), "F16SLAB=3: why-not");
+    set_env("GGML_CUDA_AIT_F16SLAB", "0");
+    check(common_feature_status_eval(params, 2048, false, ai4).why_not.empty(), "F16SLAB=0: plain OFF");
+
+    clear_env();
+    set_env("LLAMA_LSA_MAP", "/nonexistent/map.gguf");
+    set_env("LLAMA_LSA_MODE", "off");
+    {
+        auto e = common_feature_status_eval(params, 2048, false, kq);
+        check(has(e.rows, "[OFF  ] LSA") && !has(e.why_not, "LSA"), "LSA mode off with a preset map: OFF");
+    }
+    set_env("LLAMA_LSA_MODE", "lsa");
+    check(has(common_feature_status_eval(params, 2048, false, kq).why_not, "not a readable file"), "LSA missing map file");
+    set_env("LLAMA_LSA_MODE", "bogus");
+    check(has(common_feature_status_eval(params, 2048, false, kq).why_not, "unknown LLAMA_LSA_MODE"), "LSA unknown mode");
+    set_env("LLAMA_LSA_MAP", nullptr);
+    set_env("LLAMA_LSA_MODE", "oracle");
+    check(has(common_feature_status_eval(params, 2048, false, kq).rows, "[ON   ] LSA"), "LSA oracle runs mapless");
+    set_env("LLAMA_LSA_MODE", "lsa");
+    check(has(common_feature_status_eval(params, 2048, false, kq).why_not, "needs a map"), "LSA lsa without map");
+
+    clear_env();
+    set_env("GGML_CUDA_TC_RATE_PROBE", "-1");
+    check(has(common_feature_status_eval(params, 2048, false, kq).rows, "[OFF  ] TC unlock"), "TC probe <= 0: not run");
+
+    printf("%s (%d failed)\n", n_fail ? "FAIL" : "PASS", n_fail);
+    return n_fail ? 1 : 0;
+}
