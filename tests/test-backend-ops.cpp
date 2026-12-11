@@ -4243,6 +4243,7 @@ struct test_rms_norm_mul_rope : public test_case {
     int mode;
     const bool yarn;
     const bool truncate;
+    const int n_rot; // [NORM-MROPE] rotated dims (0 = all), e.g. Qwen 27B rotates 64 of 256
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -4252,15 +4253,19 @@ struct test_rms_norm_mul_rope : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR11(ne, eps, multi_add, mul, rope, set_rows, broadcast, mode, set_rows_type, yarn, truncate);
+        std::string s = VARS_TO_STR11(ne, eps, multi_add, mul, rope, set_rows, broadcast, mode, set_rows_type, yarn, truncate);
+        if (n_rot > 0) {
+            s += "," + VAR_TO_STR(n_rot);
+        }
+        return s;
     }
 
     test_rms_norm_mul_rope(std::array<int64_t, 4> ne, float eps = 1e-6f, bool multi_add = false,
                            bool set_rows = false, bool broadcast = false, int mode = GGML_ROPE_TYPE_NORMAL,
                            bool mul = true, bool rope = true, ggml_type set_rows_type = GGML_TYPE_F16,
-                           bool yarn = false, bool truncate = true)
+                           bool yarn = false, bool truncate = true, int n_rot = 0)
         : ne(ne), eps(eps), multi_add(multi_add), mul(mul), rope(rope), set_rows(set_rows), broadcast(broadcast),
-          set_rows_type(set_rows_type), mode(mode), yarn(yarn), truncate(truncate) {}
+          set_rows_type(set_rows_type), mode(mode), yarn(yarn), truncate(truncate), n_rot(n_rot) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3]);
@@ -4297,14 +4302,20 @@ struct test_rms_norm_mul_rope : public test_case {
             const float freq_scale = yarn ? 1.0f/256 : 1.0f;
             const float ext_factor = yarn ? 1.0f : 0.0f;
 
+            const int n_dims = n_rot > 0 ? n_rot : (int) ne[0];
             if (is_mrope) {
-                const int n_dims = ne[0];
-                int sections[4] = { n_dims/3, n_dims/3, n_dims/3, 0 };
+                const int npairs = n_dims/2;
+                int sections[4] = {
+                    n_rot > 0 ? npairs - 2*(npairs/3) : n_dims/3,
+                    n_rot > 0 ? npairs/3              : n_dims/3,
+                    n_rot > 0 ? npairs/3              : n_dims/3,
+                    0
+                };
                 a = ggml_rope_multi(ctx, a, pos, nullptr, n_dims, sections, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
             } else if (yarn) {
-                a = ggml_rope_ext(ctx, a, pos, nullptr, ne[0], mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
+                a = ggml_rope_ext(ctx, a, pos, nullptr, n_dims, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
             } else {
-                a = ggml_rope(ctx, a, pos, ne[0], mode);
+                a = ggml_rope(ctx, a, pos, n_dims, mode);
             }
             ggml_rope_set_truncate(a, truncate);
         }
@@ -4364,7 +4375,7 @@ struct test_norm_mrope_fuse : public test_case {
     const bool freq_factors;
     const bool strided;
     const int n_offs;
-    const bool set_rows;             // K-cache style VIEW + SET_ROWS tail: the five-node multi-axis fusion must decline it
+    const bool set_rows;             // K-cache style VIEW + SET_ROWS tail: fused as the five-node fusion since [NORM-MROPE] decode
     const std::array<int, 4> secs;   // explicit rope sections; all 0 = derived from n_rot (n/8, n/16, n/32, rest)
     ggml_tensor * result = nullptr;
     int64_t last_count = -1;
@@ -4390,10 +4401,17 @@ struct test_norm_mrope_fuse : public test_case {
         const char * e = getenv("GGML_CUDA_FUSE_NORM_MROPE");
         return e != nullptr && atoi(e) == 1;
     }
-    // a VIEW + SET_ROWS tail declines the five-node fusion, but the three-node norm + mul + rope fusion still runs
-    bool fused_expected() const { return flag_on() && ne[2] > 8 && n_offs == 0; }
+    // the default-on Q4P-QKNR fusion is tried first and claims rows of <= 256 columns, so the fusion is required only with
+    // GGML_CUDA_Q4P_QKNR=0; with QKNR on it may or may not fire. Without the flag (or with a rope offset) it must not fire.
+    static bool qknr_off() {
+        const char * e = getenv("GGML_CUDA_Q4P_QKNR");
+        return e != nullptr && strcmp(e, "0") == 0;
+    }
+    // the gate also refuses ne[2] or ne[3] > 65535 (grid limits), so those shapes must not fuse either
+    bool gate_refuses() const { return !flag_on() || n_offs != 0 || ne[2] > 65535 || ne[3] > 65535; }
+    bool fused_expected() const { return qknr_off() && !gate_refuses(); }
     const char * required_fusion() override { return fused_expected() ? "norm_mrope" : nullptr; }
-    const char * forbidden_fusion() override { return fused_expected() ? nullptr : "norm_mrope"; }
+    const char * forbidden_fusion() override { return gate_refuses() ? "norm_mrope" : nullptr; }
     int graph_replays() override { return 2; }
 
     double max_nmse_err() override {
@@ -40310,7 +40328,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (auto multi_add : {false, true}) {
         for (auto set_rows : {false, true}) {
             for (auto broadcast : {false, true}) {
-                for (auto rope : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_IMROPE}) {
+                for (auto rope : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE}) {
                     test_cases.emplace_back(new test_rms_norm_mul_rope({768, 1, 1, 1}, 1e-6f, multi_add, set_rows, broadcast, rope));
                     test_cases.emplace_back(new test_rms_norm_mul_rope({768, 3, 1, 1}, 1e-6f, multi_add, set_rows, broadcast, rope));
                     test_cases.emplace_back(new test_rms_norm_mul_rope({768, 3, 5, 1}, 1e-6f, multi_add, set_rows, broadcast, rope));
@@ -40337,6 +40355,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
+    }
+    // [NORM-MROPE] multi-axis rope at the widths of every block size of the fused launch (32/64/256/1024 threads), with
+    // and without the cache store, plus partial rotation and the Qwen 27B Q/K shapes (head 256, 64 rotated dims, IMROPE):
+    // one token, a 5-token verify step and a prompt. They reach the new kernel only with GGML_CUDA_FUSE_NORM_MROPE=1 and
+    // GGML_CUDA_Q4P_QKNR=0 (QKNR, default on, claims rows of <= 256 columns first); NORM_MROPE checks the fusion fired.
+    for (int mode : {GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE}) {
+        for (int64_t n : {64, 128, 256, 1024}) {
+            for (bool truncate : {false, true}) {
+                test_cases.emplace_back(new test_rms_norm_mul_rope({n, 2, 3, 1}, 1e-6f, false, false, true, mode, true, true, GGML_TYPE_F16, true, truncate));
+                for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+                    test_cases.emplace_back(new test_rms_norm_mul_rope({n, 2, 3, 1}, 1e-6f, false, true, true, mode, true, true, type, true, truncate));
+                }
+            }
+        }
+        for (int64_t n : {128, 256}) {
+            test_cases.emplace_back(new test_rms_norm_mul_rope({n, 8, 5, 1}, 1e-6f, false, false, true, mode, true, true, GGML_TYPE_F16, false, true, 64));
+            test_cases.emplace_back(new test_rms_norm_mul_rope({n, 8, 5, 1}, 1e-6f, false, true,  true, mode, true, true, GGML_TYPE_F16, false, true, 64));
+        }
+    }
+    for (int64_t n_tok : {1, 5, 512}) {
+        test_cases.emplace_back(new test_rms_norm_mul_rope({256, 24, n_tok, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_IMROPE, true, true, GGML_TYPE_F16, false, true, 64));
+        test_cases.emplace_back(new test_rms_norm_mul_rope({256,  4, n_tok, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_IMROPE, true, true, GGML_TYPE_F16, false, true, 64));
+        test_cases.emplace_back(new test_rms_norm_mul_rope({256,  4, n_tok, 1}, 1e-6f, false, true,  true, GGML_ROPE_TYPE_IMROPE, true, true, GGML_TYPE_F16, false, true, 64));
     }
 
     for (int64_t d_conv : {3, 4, 7, 9}) {
@@ -45111,14 +45152,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
-        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 7, 1}, mode));            // decode-sized: declined
-        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 8, 1}, mode));            // ne2 == 8: declined
-        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 9, 1}, mode));            // smallest prompt fused
+        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 7, 1}, mode));            // decode/verify width: fused since [NORM-MROPE]
+        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 8, 1}, mode));
+        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 9, 1}, mode));
         test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 37, 1}, mode, 32, false, false, 16)); // offset: declined
-        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 37, 1}, mode, 0, false, false, 0, true)); // set_rows tail: 3-node fusion only
+        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 37, 1}, mode, 0, false, false, 0, true)); // set_rows tail: five-node fusion
+        // [NORM-MROPE] decode path: Qwen 27B Q / K heads (256 columns, 64 rotated, sections {11, 11, 10, 0}) at 1 and 5
+        // tokens, K with the cache store, and 64-column rows (32-thread block). Needs GGML_CUDA_Q4P_QKNR=0 to reach the kernel.
+        for (int64_t nt : {1, 5}) {
+            test_cases.emplace_back(new test_norm_mrope_fuse({256, 24, nt, 1}, mode, 64, false, false, 0, false, {11, 11, 10, 0}));
+            test_cases.emplace_back(new test_norm_mrope_fuse({256,  4, nt, 1}, mode, 64, false, false, 0, true,  {11, 11, 10, 0}));
+            test_cases.emplace_back(new test_norm_mrope_fuse({ 64,  4, nt, 1}, mode));
+        }
         test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 8192, 1}, mode));
-        test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 65536, 1}, mode));          // grid.y clamp loop
-        test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 9, 65536}, mode));          // grid.z clamp loop
+        test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 65536, 1}, mode));          // ne2 > 65535: gate declines
+        test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 9, 65536}, mode));          // ne3 > 65535: gate declines
         // product shape (Flash-Next attention): head dim 256, 64 dims rotated, sections {11, 11, 10, 0}; q-like and k-like
         // head counts, plus a prompt-sized ubatch
         for (int64_t heads : {16, 2}) {

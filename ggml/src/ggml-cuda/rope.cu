@@ -725,7 +725,7 @@ void ggml_cuda_op_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rope
     ggml_cuda_op_rope_impl<true>(ctx, rope, set_rows);
 }
 
-// launches of the prompt multi-axis RMS_NORM + MUL + ROPE fusion (process-wide; read by ggml_backend_cuda_fusion_count "norm_mrope")
+// launches of the multi-axis RMS_NORM + MUL + ROPE fusion (prompts and, since [NORM-MROPE] decode, 1..8 tokens) (process-wide; read by ggml_backend_cuda_fusion_count "norm_mrope")
 static std::atomic<int64_t> g_norm_mrope_count{0};
 
 int64_t ggml_cuda_norm_mrope_count() {
@@ -873,7 +873,45 @@ static void rms_norm_mul_rope_cuda(
     const uint3 mul_nchannels_packed = init_fastdiv_values(mul_nchannels);
     const uint3 mul_nsamples_packed  = init_fastdiv_values(mul_nsamples);
 
-    if (ncols < 1024) {
+    if constexpr (multi) {
+        // [NORM-MROPE] block size by row width (port of upstream #32500's tuning; multi-axis launches only, so the
+        // NORMAL/NEOX fused path keeps its 256/1024 blocks bit for bit). Short head rows (64..256 columns) leave most of a
+        // 256-thread block idle when there are many tokens; one token keeps the wide block (few blocks in flight).
+        auto launch_block = [&](auto bs_tag) {
+            constexpr int block_size = decltype(bs_tag)::value;
+            const dim3 block_dims(block_size, 1, 1);
+            const size_t shmem = block_size > WARP_SIZE ? 32*sizeof(float) : 0;
+            const ggml_cuda_kernel_launch_params launch_params = {blocks_num, block_dims, shmem, stream};
+            if (freq_factors == nullptr) {
+                ggml_cuda_kernel_launch(rms_norm_mul_rope_f32<block_size, false, D, true>, launch_params,
+                    x, dst, ncols, nchannels, nsamples, s01, s02, s03, s1, s2, s3, eps, mul, mul_s01, mul_s02, mul_s03,
+                    mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
+                    n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
+                    freq_factors, row_indices, set_rows_stride, is_neox, sections, is_imrope);
+            } else {
+                ggml_cuda_kernel_launch(rms_norm_mul_rope_f32<block_size, true, D, true>, launch_params,
+                    x, dst, ncols, nchannels, nsamples, s01, s02, s03, s1, s2, s3, eps, mul, mul_s01, mul_s02, mul_s03,
+                    mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
+                    n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
+                    freq_factors, row_indices, set_rows_stride, is_neox, sections, is_imrope);
+            }
+        };
+        if (ncols <= 2*WARP_SIZE) {
+            launch_block(std::integral_constant<int, WARP_SIZE>{});
+        } else if (ncols <= 4*WARP_SIZE) {
+            launch_block(std::integral_constant<int, 2*WARP_SIZE>{});
+        } else if (ncols <= 8*WARP_SIZE) {
+            if (nchannels == 1 && nsamples == 1) {
+                launch_block(std::integral_constant<int, 256>{});
+            } else {
+                launch_block(std::integral_constant<int, 2*WARP_SIZE>{});
+            }
+        } else if (ncols < 1024) {
+            launch_block(std::integral_constant<int, 256>{});
+        } else {
+            launch_block(std::integral_constant<int, 1024>{});
+        }
+    } else if (ncols < 1024) {
         const dim3 block_dims(256, 1, 1);
         const ggml_cuda_kernel_launch_params launch_params = {blocks_num, block_dims, 32*sizeof(float), stream};
         if (freq_factors == nullptr) {
@@ -986,18 +1024,34 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
     cudaStream_t stream = ctx.stream();
 
     if (is_multi) {
-        // prompt multi-axis norm + rope (GGML_CUDA_FUSE_NORM_MROPE=1, gated in ggml_cuda_should_fuse_rms_norm_mul_rope);
-        // multi-axis rope pairs channels neox-style, as rope_multi does
-        GGML_ASSERT(dst_type == GGML_TYPE_F32 && set_rows == nullptr);
+        // multi-axis norm + rope (GGML_CUDA_FUSE_NORM_MROPE=1, gated in ggml_cuda_should_fuse_rms_norm_mul_rope): prompts
+        // and, with the decode path (port of upstream #32500), 1..8-token decode/verify steps and the K cache store
+        // (+ VIEW + SET_ROWS). Multi-axis rope pairs channels neox-style, as rope_multi does.
+        GGML_ASSERT(dst_type == GGML_TYPE_F32 || (set_rows != nullptr && dst_type == GGML_TYPE_F16));
         g_norm_mrope_count.fetch_add(1, std::memory_order_relaxed);
-        static const bool noted = (GGML_LOG_INFO("%s: [NORM-MROPE] ENGAGED fused prompt multi-axis norm + rope\n", __func__), true);
+        static const bool noted = (GGML_LOG_WARN("%s: [NORM-MROPE] ENGAGED fused multi-axis norm + rope (first launch: %d tokens, %d cols)\n",
+            __func__, (int) x->ne[2], (int) x->ne[0]), true);
         GGML_UNUSED(noted);
-        rms_norm_mul_rope_cuda<float, true>((const float *) x->data, (float *) dst_d,
-            x->ne[0], x->ne[1], x->ne[2], x->ne[3], s01, s02, s03, s1, s2, s3, eps,
-            (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
-            mul_src->ne[0], mul_src->ne[1], mul_src->ne[2], mul_src->ne[3],
-            n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims,
-            freq_factors, row_indices, set_rows_stride, true, sections, is_imrope, stream);
+        if (x->ne[2] <= 8) {
+            static const bool noted_decode = (GGML_LOG_WARN("%s: [NORM-MROPE] ENGAGED decode width (%d tokens, %d cols, %s)\n",
+                __func__, (int) x->ne[2], (int) x->ne[0], set_rows ? "with set_rows" : "no set_rows"), true);
+            GGML_UNUSED(noted_decode);
+        }
+        if (dst_type == GGML_TYPE_F32) {
+            rms_norm_mul_rope_cuda<float, true>((const float *) x->data, (float *) dst_d,
+                x->ne[0], x->ne[1], x->ne[2], x->ne[3], s01, s02, s03, s1, s2, s3, eps,
+                (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
+                mul_src->ne[0], mul_src->ne[1], mul_src->ne[2], mul_src->ne[3],
+                n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims,
+                freq_factors, row_indices, set_rows_stride, true, sections, is_imrope, stream);
+        } else {
+            rms_norm_mul_rope_cuda<half, true>((const float *) x->data, (half *) dst_d,
+                x->ne[0], x->ne[1], x->ne[2], x->ne[3], s01, s02, s03, s1, s2, s3, eps,
+                (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
+                mul_src->ne[0], mul_src->ne[1], mul_src->ne[2], mul_src->ne[3],
+                n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims,
+                freq_factors, row_indices, set_rows_stride, true, sections, is_imrope, stream);
+        }
     } else if (dst_type == GGML_TYPE_F32) {
         rms_norm_mul_rope_cuda((const float *) x->data, (float *) dst_d,
             x->ne[0], x->ne[1], x->ne[2], x->ne[3], s01, s02, s03, s1, s2, s3, eps,
