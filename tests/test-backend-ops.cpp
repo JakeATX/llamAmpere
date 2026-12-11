@@ -4375,7 +4375,7 @@ struct test_norm_mrope_fuse : public test_case {
     const bool freq_factors;
     const bool strided;
     const int n_offs;
-    const bool set_rows;             // K-cache style VIEW + SET_ROWS tail: the five-node multi-axis fusion must decline it
+    const bool set_rows;             // K-cache style VIEW + SET_ROWS tail: fused as the five-node fusion since [NORM-MROPE] decode
     const std::array<int, 4> secs;   // explicit rope sections; all 0 = derived from n_rot (n/8, n/16, n/32, rest)
     ggml_tensor * result = nullptr;
     int64_t last_count = -1;
@@ -4401,10 +4401,15 @@ struct test_norm_mrope_fuse : public test_case {
         const char * e = getenv("GGML_CUDA_FUSE_NORM_MROPE");
         return e != nullptr && atoi(e) == 1;
     }
-    // a VIEW + SET_ROWS tail declines the five-node fusion, but the three-node norm + mul + rope fusion still runs
-    bool fused_expected() const { return flag_on() && ne[2] > 8 && n_offs == 0; }
+    // the default-on Q4P-QKNR fusion is tried first and claims rows of <= 256 columns, so the fusion is required only with
+    // GGML_CUDA_Q4P_QKNR=0; with QKNR on it may or may not fire. Without the flag (or with a rope offset) it must not fire.
+    static bool qknr_off() {
+        const char * e = getenv("GGML_CUDA_Q4P_QKNR");
+        return e != nullptr && strcmp(e, "0") == 0;
+    }
+    bool fused_expected() const { return flag_on() && qknr_off() && n_offs == 0; }
     const char * required_fusion() override { return fused_expected() ? "norm_mrope" : nullptr; }
-    const char * forbidden_fusion() override { return fused_expected() ? nullptr : "norm_mrope"; }
+    const char * forbidden_fusion() override { return (!flag_on() || n_offs != 0) ? "norm_mrope" : nullptr; }
     int graph_replays() override { return 2; }
 
     double max_nmse_err() override {
@@ -40349,9 +40354,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
-    // [NORM-MROPE] multi-axis rope through every block size of the fused launch (32/64/256/1024 threads), with and
-    // without the cache store, plus partial rotation and the Qwen 27B Q/K shapes (head 256, 64 rotated dims, IMROPE):
-    // one token, a 5-token verify step and a prompt. GGML_CUDA_FUSE_NORM_MROPE=1 runs them through the fused kernel.
+    // [NORM-MROPE] multi-axis rope at the widths of every block size of the fused launch (32/64/256/1024 threads), with
+    // and without the cache store, plus partial rotation and the Qwen 27B Q/K shapes (head 256, 64 rotated dims, IMROPE):
+    // one token, a 5-token verify step and a prompt. They reach the new kernel only with GGML_CUDA_FUSE_NORM_MROPE=1 and
+    // GGML_CUDA_Q4P_QKNR=0 (QKNR, default on, claims rows of <= 256 columns first); NORM_MROPE checks the fusion fired.
     for (int mode : {GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE}) {
         for (int64_t n : {64, 128, 256, 1024}) {
             for (bool truncate : {false, true}) {
@@ -45144,11 +45150,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
-        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 7, 1}, mode));            // decode-sized: declined
-        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 8, 1}, mode));            // ne2 == 8: declined
-        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 9, 1}, mode));            // smallest prompt fused
+        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 7, 1}, mode));            // decode/verify width: fused since [NORM-MROPE]
+        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 8, 1}, mode));
+        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 9, 1}, mode));
         test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 37, 1}, mode, 32, false, false, 16)); // offset: declined
-        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 37, 1}, mode, 0, false, false, 0, true)); // set_rows tail: 3-node fusion only
+        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 37, 1}, mode, 0, false, false, 0, true)); // set_rows tail: five-node fusion
+        // [NORM-MROPE] decode path: Qwen 27B Q / K heads (256 columns, 64 rotated, sections {11, 11, 10, 0}) at 1 and 5
+        // tokens, K with the cache store, and 64-column rows (32-thread block). Needs GGML_CUDA_Q4P_QKNR=0 to reach the kernel.
+        for (int64_t nt : {1, 5}) {
+            test_cases.emplace_back(new test_norm_mrope_fuse({256, 24, nt, 1}, mode, 64, false, false, 0, false, {11, 11, 10, 0}));
+            test_cases.emplace_back(new test_norm_mrope_fuse({256,  4, nt, 1}, mode, 64, false, false, 0, true,  {11, 11, 10, 0}));
+            test_cases.emplace_back(new test_norm_mrope_fuse({ 64,  4, nt, 1}, mode));
+        }
         test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 8192, 1}, mode));
         test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 65536, 1}, mode));          // grid.y clamp loop
         test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 9, 65536}, mode));          // grid.z clamp loop

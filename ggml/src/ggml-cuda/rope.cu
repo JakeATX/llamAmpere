@@ -725,7 +725,7 @@ void ggml_cuda_op_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rope
     ggml_cuda_op_rope_impl<true>(ctx, rope, set_rows);
 }
 
-// launches of the prompt multi-axis RMS_NORM + MUL + ROPE fusion (process-wide; read by ggml_backend_cuda_fusion_count "norm_mrope")
+// launches of the multi-axis RMS_NORM + MUL + ROPE fusion (prompts and, since [NORM-MROPE] decode, 1..8 tokens) (process-wide; read by ggml_backend_cuda_fusion_count "norm_mrope")
 static std::atomic<int64_t> g_norm_mrope_count{0};
 
 int64_t ggml_cuda_norm_mrope_count() {
