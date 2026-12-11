@@ -2838,6 +2838,7 @@ struct ggml_backend_meta_context {
     uint64_t                plan_reset_seen  = 0;
     uint64_t                plan_tick        = 0;
     uint64_t                plan_stats[4]    = {0, 0, 0, 0}; // calls, hits, misses, flushes
+    bool                    plan_ab_last_on  = true; // [TSP35-TESTAB] last logged mode
 
     void plan_swap(plan_state & p) {
         std::swap(p.uid, uid);
@@ -2869,6 +2870,22 @@ struct ggml_backend_meta_context {
             plan_reset_seen = g_ggml_meta_stc_reset_gen.load(std::memory_order_relaxed);
         }
         if (plan_cache_n == 0) {
+            return;
+        }
+        // [TSP35-TESTAB] test-only: with GGML_TEST_AB_FILE set, bit value 4 clear runs the stock single-entry path
+        const int ab = ggml_test_ab_bits();
+        const bool ab_on = ab < 0 || (ab & 4) != 0;
+        if (ab >= 0 && ab_on != plan_ab_last_on) {
+            plan_ab_last_on = ab_on;
+            if (ab_on) {
+                for (plan_state & p : plan_cache) {
+                    p.uid = 0; // the stock path may have rebuilt a plan we also hold: start the cache clean
+                }
+            }
+            GGML_LOG_INFO("[TSP35-TESTAB] plan cache -> %s at call %llu\n", ab_on ? "on" : "off (stock)",
+                (unsigned long long) plan_stats[0]);
+        }
+        if (!ab_on) {
             return;
         }
         plan_stats[0]++;
