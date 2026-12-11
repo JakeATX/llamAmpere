@@ -2515,8 +2515,10 @@ size_t ggml_cuda_ar_pipeline_p2p_vram_bytes(const ggml_cuda_ar_pipeline * p) {
     if (p == nullptr || !p->p2p.enabled) {
         return 0;
     }
-    const size_t dev_tmp_bytes = p->dev_tmp[0] ? p->copy_bytes : 0; // allocated full size for the host-staged fallback
-    return ggml_cuda_ar_p2p_vram_bytes(&p->p2p) + dev_tmp_bytes;
+    // P2P-owned scratch only: the peer-copy share of dev_tmp (p2p.copy_bytes). dev_tmp itself is allocated at the full
+    // host-staged copy size (sized mode below the gate and the post-kill fallback use it); that part is not P2P scratch.
+    const size_t dev_tmp_p2p = p->dev_tmp[0] ? std::min(p->p2p.copy_bytes, p->copy_bytes) : 0;
+    return ggml_cuda_ar_p2p_vram_bytes(&p->p2p) + dev_tmp_p2p;
 }
 
 bool ggml_cuda_ar_pipeline_is_l2pf(const ggml_cuda_ar_pipeline * p) {

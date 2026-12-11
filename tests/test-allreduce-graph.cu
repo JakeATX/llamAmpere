@@ -1789,8 +1789,8 @@ static uint64_t test_p2p(
             std::fprintf(stderr, "FAIL: P2P init failed (use_q8=%d)\n", use_q8);
             return total_diffs + 1;
         }
-        // Audit BAR1 scratch budget: total per-GPU VRAM (dev_stage + dev_send + dev_tmp + metadata)
-        // must stay compact (<= 6 MiB/GPU) to fit comfortably in 256 MiB BAR1 apertures.
+        // Audit P2P scratch budget: per-GPU P2P-owned VRAM (dev_stage + dev_send + peer-copy share of dev_tmp + metadata)
+        // must stay compact (<= 6 MiB/GPU). The host-staged fallback scratch is not counted.
         const size_t p2p_vram = ggml_cuda_ar_pipeline_p2p_vram_bytes(p_p2p);
         if (p2p_vram == 0 || p2p_vram > (6u * 1024u * 1024u)) {
             std::fprintf(stderr, "FAIL: P2P BAR1 scratch budget exceeded (%zu bytes > 6 MiB)\n", p2p_vram);
@@ -3124,7 +3124,7 @@ static uint64_t test_fuse_sandwich(ggml_backend_t be[2], cudaStream_t streams[2]
 
     struct Arm { const char * name; const char * tag3; const char * p2p; bool want_p2p; };
     std::vector<Arm> arms = { { "untagged_host", "0", "0", false }, { "tag3_host", "1", "0", false } };
-    const char * p2p_ok = getenv("GGML_CUDA_P2P_CONFIRMED"); // P2P arms are opt-in (COORD 12-10)
+    const char * p2p_ok = getenv("GGML_CUDA_P2P_CONFIRMED"); // P2P arms are opt-in
     if (hw_p2p_capable && p2p_ok != nullptr && atoi(p2p_ok) == 1) {
         arms.push_back({ "tag3_p2p", "1", "1", true });
     }
@@ -4360,7 +4360,7 @@ static uint64_t test_l2pf(
     return total_diffs;
 }
 
-// --p2p-graph (MCARD083 12-10, COORD step 4 after the Taichi ACS/BAR1 fix): P2P AllReduce (GGML_CUDA_AR_P2P=2)
+// --p2p-graph: P2P AllReduce (GGML_CUDA_AR_P2P=2)
 // vs the default host-staged path at real 27B -sm tensor sizes. Decode shapes (n_embd 5120 F32: 1 token = 20 KiB,
 // 4-token MTP verify = 80 KiB; 128 ARs per chain = 64 layers x 2) run eager and inside CUDA graphs (whole chain
 // captured per card); prefill shapes (ub 512 = 10 MiB, ub 2048 = 40 MiB) run eager only, as in the server.
@@ -4400,7 +4400,7 @@ static uint64_t p2pg_check_words(const std::vector<uint8_t> out[2], const std::v
     return bad;
 }
 
-// GGML_CUDA_AR_P2P=3 mixed sizes on ONE pipeline (review 025920Z item 1): 20 KiB / 80 KiB / 1.5 MiB / 10 MiB calls interleaved,
+// GGML_CUDA_AR_P2P=3 mixed sizes on ONE pipeline: 20 KiB / 80 KiB / 1.5 MiB / 10 MiB calls interleaved,
 // fresh random inputs every call, each call word-checked against a host-staged pipeline and the CPU sum, and the path taken
 // checked with the per-path call counters (P2P iff input >= 1 MiB). Returns 0 = PASS, 2 = bad word, 3 = wrong path / setup.
 static int test_p2p_sized_mixed(ggml_backend_t be[2], cudaStream_t streams[2], HangWatchdog & watchdog) {

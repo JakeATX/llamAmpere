@@ -12,7 +12,7 @@
 // buffer via posted PCIe/NVLink writes and poll an arrival counter in local VRAM (0 PCIe
 // polling traffic, 0 host synchronization), while large reductions use direct
 // cudaMemcpyPeerAsync between device buffers without pinned-host bounce copies.
-// GGML_CUDA_AR_P2P=0/unset = off (default, MCARD083 flag-off), 1 = auto-enable when verified, 2 = require (abort on fail).
+// GGML_CUDA_AR_P2P=0/unset = off (default, flag-off), 1 = auto-enable when verified, 2 = require (abort on fail).
 // 3 = sized (flag-off): auto + a 64 KiB word-for-word canary both ways (SM stores and copy engine);
 // P2P only for reductions >= GGML_CUDA_AR_P2P_MIN_BYTES (default 1 MiB), host-staged below; any canary failure = host-staged run.
 

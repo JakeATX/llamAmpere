@@ -373,7 +373,7 @@ bool ggml_cuda_ar_p2p_init(
         int                      mode,
         char                   * diag_buf,
         size_t                   diag_cap) {
-    // Keep P2P BAR1 scratch compact (default <= 4 MiB stage+send / <= 5 MiB incl. dev_tmp)
+    // Keep P2P BAR1 scratch compact (default <= 4 MiB stage+send / <= 5 MiB incl. the peer-copy share of dev_tmp)
     // so cards with 256 MiB non-ReBAR BAR1 apertures never suffer BAR1 mapping exhaustion.
     size_t p2p_copy_cap = GGML_CUDA_AR_P2P_MAX_COPY_BYTES;
     if (const char * cap_env = std::getenv("GGML_CUDA_AR_P2P_COPY_MAX_BYTES"); cap_env && cap_env[0] != '\0') {
