@@ -717,7 +717,7 @@ struct server_task_result_apply_lora : server_task_result {
 struct server_prompt {
     server_tokens tokens;
 
-    // fork: value list (not upstream's shared_ptr<const> list): our slot recycles/reclaims checkpoint buffers in place
+    // Slots own their checkpoint lists; cloned checkpoints share their target and draft payloads.
     std::list<common_prompt_checkpoint> checkpoints;
 
     // scale of each --lora adapter when this KV state was computed
