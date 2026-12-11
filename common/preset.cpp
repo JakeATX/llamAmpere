@@ -141,7 +141,11 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 // Same tokens (LG-T8-LSAAHEAD-IDENT-8dense IDENTICAL). 8dense, q88 docs ~100K, chat, temp 1, 5,120 tok,
                 // ABBA 6 seeds/arm: Taichi RTX 3090 300 W decode 47.46 -> 52.50 tok/s (+10.62%, 6/6), prefill -0.10%;
                 // HOME 3090 Ti 350 W +7.2% (4/4); Vast 3090 +13.88%. Kill switch: GGML_CUDA_LSA_AHEAD_GRAPHS=0.
-                {"GGML_CUDA_LSA_AHEAD_GRAPHS", "2"}
+                // AIF staged prompt GEMM (K126-ITEM4): each fractional AI+ weight block is decoded once per thread block
+                // through a cp.async ring. Same tokens (MERGEAUDIT-AIFIDENT HOME 3090 Ti 350 W, 8dense ~9.8K + ~100K,
+                // greedy 256 tok, A1 B A2 IDENTICAL, engaged on B only). TQF9-K126STAGED-8dense-F 6 seeds ABBA ~100K:
+                // cold prefill 446.7 -> 565.7 tok/s (+26.65%, 6/6), decode +0.10%. Kill switch: GGML_CUDA_AIF_STAGED_GEMM=0.
+                {"GGML_CUDA_LSA_AHEAD_GRAPHS", "2"}, {"GGML_CUDA_AIF_STAGED_GEMM", "1"}
             }
         };
         tiny.fit_margin_mib = 500;
