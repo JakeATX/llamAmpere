@@ -2787,9 +2787,9 @@ struct ggml_backend_meta_context {
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
     // INKTSPLIT R10: fused all-reduce + residual add, looked up only with GGML_CUDA_AR_FUSE_ADD=1 (default off)
     ggml_backend_comm_allreduce_add_tensor_t          comm_allreduce_add          = nullptr;
-    // Fused BF16 all-reduce + residual add + RMSNorm * gamma, looked up only with GGML_CUDA_AR_FUSE_NORM=1 (default off)
+    // Fused BF16 all-reduce + residual add + RMSNorm * gamma, looked up when GGML_CUDA_AR_FUSE_NORM is non-zero (llama sets it for a 1-slot Qwen 3.5 context on -sm tensor unless the user set it; =0 disables)
     ggml_backend_comm_allreduce_add_rms_norm_tensor_t comm_allreduce_add_rms_norm = nullptr;
-    // Fused all-reduce for sandwich norms (Gemma), looked up only with GGML_CUDA_AR_FUSE_SANDWICH=1 (default off)
+    // Fused all-reduce for sandwich norms (Gemma), looked up when GGML_CUDA_AR_FUSE_SANDWICH is non-zero (llama sets it for Gemma 4 on -sm tensor unless the user set it; =0 disables)
     ggml_backend_comm_allreduce_sandwich_norm_tensor_t comm_allreduce_sandwich_norm = nullptr;
     typedef bool (*ggml_backend_meta_comm_allreduce_l2pf_fn_t)(
         void * comm_ctx, struct ggml_tensor ** tensors, struct ggml_tensor ** next_mm);

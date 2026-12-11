@@ -1324,7 +1324,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         }
         if (tag3_fn_ok) {
             p->tag3_fn_ready = true;
-            GGML_LOG_WARN("%s: AR_FUSE_NORM=ON (BF16 tag3 1-way AR+ADD+RMSNorm*gamma, %s ring, %zu KiB/GPU; GGML_CUDA_AR_FUSE_NORM / GGML_CUDA_AR_FUSE_SANDWICH unset disables)\n",
+            GGML_LOG_WARN("%s: AR_FUSE_NORM=ON (BF16 tag3 1-way AR+ADD+RMSNorm*gamma, %s ring, %zu KiB/GPU; GGML_CUDA_AR_FUSE_NORM=0 / GGML_CUDA_AR_FUSE_SANDWICH=0 disables; default on for 1-slot Qwen 3.5 and for Gemma 4 on -sm tensor)\n",
                           __func__, p->p2p.enabled ? "P2P VRAM" : "mapped host", fn_stage_total >> 10);
         } else {
             for (size_t i = 0; i < n_devices; ++i) {
@@ -1363,7 +1363,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         }
         if (fn_ok) {
             p->fn_ring_ready = true;
-            GGML_LOG_WARN("%s: AR_FUSE_NORM=ON (BF16 device-counter AR+ADD+RMSNorm*gamma, mapped host ring; GGML_CUDA_AR_FUSE_NORM / GGML_CUDA_AR_FUSE_SANDWICH unset disables)\n",
+            GGML_LOG_WARN("%s: AR_FUSE_NORM=ON (BF16 device-counter AR+ADD+RMSNorm*gamma, mapped host ring; GGML_CUDA_AR_FUSE_NORM=0 / GGML_CUDA_AR_FUSE_SANDWICH=0 disables; default on for 1-slot Qwen 3.5 and for Gemma 4 on -sm tensor)\n",
                           __func__);
         } else {
             for (size_t i = 0; i < n_devices; ++i) {
@@ -1379,7 +1379,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             GGML_LOG_WARN("%s: AR_FUSE_NORM ring alloc failed; disabling\n", __func__);
         }
     } else if (p->fuse_norm && !p->tag3_fn_ready) {
-        GGML_LOG_WARN("%s: AR_FUSE_NORM=ON (BF16 device-counter AR+ADD+RMSNorm*gamma, %s ring; GGML_CUDA_AR_FUSE_NORM / GGML_CUDA_AR_FUSE_SANDWICH unset disables)\n",
+        GGML_LOG_WARN("%s: AR_FUSE_NORM=ON (BF16 device-counter AR+ADD+RMSNorm*gamma, %s ring; GGML_CUDA_AR_FUSE_NORM=0 / GGML_CUDA_AR_FUSE_SANDWICH=0 disables; default on for 1-slot Qwen 3.5 and for Gemma 4 on -sm tensor)\n",
                       __func__, p->p2p.enabled ? "P2P" : "AR_LOCKSTEP");
     }
 

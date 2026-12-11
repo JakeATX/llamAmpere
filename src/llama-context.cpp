@@ -780,6 +780,38 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         }
     }
 
+    // On -sm tensor, a single-slot Qwen 3.5 dense context fuses each 2-GPU reduce with the residual add and the next
+    // RMSNorm by default (GGML_CUDA_AR_FUSE_NORM: fused BF16 AllReduce + Add + RMSNorm, same BF16 wire and rms_norm order
+    // as the unfused graph, bit-identical output). Single slot only: 1 slot is the measured win (+1.7 to +2.0%); a 4-slot
+    // screen (2 seeds) read 4-8% slower per user, and 2 slots were not measured, so multi-slot stays opt-in.
+    // Set here, not at model load, because n_seq_max is known here and the meta backend and the AllReduce pipeline read
+    // the variable when this context creates its backends. A value the user set is never replaced (=0 disables, =1 forces
+    // it on for any slot count). The variable is process-wide, and --fit probe contexts (same slot count, log muted) run
+    // first, so the flag below lets the real context report a default that a probe applied.
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.arch == LLM_ARCH_QWEN35) {
+        static std::atomic<bool> fuse_norm_set_by_llama{false};
+        if (getenv("GGML_CUDA_AR_FUSE_NORM") == nullptr) {
+            if (cparams.n_seq_max == 1) {
+#ifdef _WIN32
+                _putenv_s("GGML_CUDA_AR_FUSE_NORM", "1");
+#else
+                setenv("GGML_CUDA_AR_FUSE_NORM", "1", 0);
+#endif
+                fuse_norm_set_by_llama = true;
+                LLAMA_LOG_INFO("%s: AR_FUSE_NORM default on (1 slot, -sm tensor; GGML_CUDA_AR_FUSE_NORM=0 disables)\n", __func__);
+            } else {
+                LLAMA_LOG_INFO("%s: AR_FUSE_NORM default off (%u slots; GGML_CUDA_AR_FUSE_NORM=1 forces it on)\n", __func__, cparams.n_seq_max);
+            }
+        } else if (fuse_norm_set_by_llama) {
+            if (cparams.n_seq_max == 1) {
+                LLAMA_LOG_INFO("%s: AR_FUSE_NORM default on (1 slot, -sm tensor; GGML_CUDA_AR_FUSE_NORM=0 disables)\n", __func__);
+            } else {
+                LLAMA_LOG_WARN("%s: AR_FUSE_NORM on for a %u-slot context: an earlier 1-slot context in this process turned the "
+                               "default on (process-wide); set GGML_CUDA_AR_FUSE_NORM=0 to keep it off\n", __func__, cparams.n_seq_max);
+            }
+        }
+    }
+
     cparams.n_rs_seq = params.n_rs_seq;
     if (cparams.n_rs_seq > 0 && (!llm_arch_supports_rs_rollback(model.arch) || !hparams.causal_attn)) {
         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
