@@ -3,7 +3,14 @@
 #include "server-common.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
 #include <string>
+
+#ifdef _WIN32
+#include <stdlib.h>
+static int setenv(const char * name, const char * value, int) { return _putenv_s(name, value); }
+#endif
 
 static int g_failures = 0;
 
@@ -17,7 +24,26 @@ static int g_failures = 0;
         }                                                        \
     } while (0)
 
+// render a request through oaicompat_chat_params_parse with a template that prints the tools as JSON
+static std::string render_prompt(const json & tools) {
+    server_chat_params opt;
+    opt.use_jinja         = true;
+    opt.prefill_assistant = false;
+    opt.reasoning_format  = COMMON_REASONING_FORMAT_NONE;
+    opt.allow_image = opt.allow_audio = opt.allow_video = false;
+    opt.tmpls = common_chat_templates_init(nullptr,
+        "{% for t in tools %}{{ t | tojson }}\n{% endfor %}{% for m in messages %}<{{ m.role }}>{{ m.content }}\n{% endfor %}");
+    json body = json::object();
+    body["messages"] = json::parse(R"([{"role":"user","content":"hi"}])");
+    body["tools"]    = tools;
+    std::vector<raw_buffer> files;
+    common_chat_session session;
+    json out = oaicompat_chat_params_parse(nullptr, body, opt, files, session);
+    return out.at("prompt").get<std::string>();
+}
+
 int main() {
+    setenv("LLAMA_SERVER_TOOL_SORTKEYS", "1", 1);
     // same schema, two client key orders
     const json a = json::parse(R"([{"type":"function","function":{"name":"run","description":"d","parameters":
         {"type":"object","properties":{"zeta":{"type":"string","enum":["b","a"]},"alpha":{"items":{"type":"integer","minimum":0},"type":"array"}},
@@ -52,6 +78,34 @@ int main() {
 
     // only "parameters" is touched: function key order stays as sent
     CHECK(tb[0].dump().rfind(R"({"function":{"parameters":)", 0) == 0, "outer order changed: %s", tb[0].dump().c_str());
+
+    // deep nesting throws instead of recursing without bound
+    {
+        json deep = json::array();
+        for (int i = 0; i < 300; ++i) {
+            json w = json::array();
+            w.push_back(deep);
+            deep = w;
+        }
+        bool threw = false;
+        try {
+            server_json_sort_keys(deep);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        CHECK(threw, "300-level nesting did not throw");
+    }
+
+    // end to end: the flag (set above) reaches the call site, both key orders render the same prompt
+    try {
+        const std::string ra = render_prompt(a);
+        const std::string rb = render_prompt(b);
+        CHECK(ra == rb, "rendered prompts differ with the flag on:\n%s\n%s", ra.c_str(), rb.c_str());
+        const size_t pa_ = ra.find("\"alpha\""), pz_ = ra.find("\"zeta\"");
+        CHECK(pa_ != std::string::npos && pz_ != std::string::npos && pa_ < pz_, "sorted properties not in prompt:\n%s", ra.c_str());
+    } catch (const std::exception & e) {
+        CHECK(false, "render threw: %s", e.what());
+    }
 
     if (g_failures) {
         fprintf(stderr, "test-server-sortkeys: %d failure(s)\n", g_failures);

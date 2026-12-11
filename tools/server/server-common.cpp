@@ -1739,15 +1739,17 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
     return process_mtmd_prompt(mctx, prompt, files, init_opt);
 }
 
-// used by /chat/completions endpoint
 // fork (SORTKEYS): LLAMA_SERVER_TOOL_SORTKEYS=1 sorts the object keys of every tool's "parameters" schema
 // (recursively; arrays keep their order) before the chat template renders them, so a client that reorders
 // keys between requests cannot change the prompt prefix. Default off: tools pass through untouched.
-json server_json_sort_keys(const json & v) {
+json server_json_sort_keys(const json & v, int depth) {
+    if (depth >= COMMON_RECURSIVE_LIMIT) {
+        throw std::invalid_argument("JSON is nested more than " + std::to_string(COMMON_RECURSIVE_LIMIT) + " levels deep");
+    }
     if (v.is_array()) {
         json out = json::array();
         for (const auto & e : v) {
-            out.push_back(server_json_sort_keys(e));
+            out.push_back(server_json_sort_keys(e, depth + 1));
         }
         return out;
     }
@@ -1761,7 +1763,7 @@ json server_json_sort_keys(const json & v) {
     std::sort(keys.begin(), keys.end());
     json out = json::object();
     for (const auto & k : keys) {
-        out[k] = server_json_sort_keys(v.at(k));
+        out[k] = server_json_sort_keys(v.at(k), depth + 1);
     }
     return out;
 }
@@ -1792,6 +1794,7 @@ static bool tool_sortkeys_enabled() {
     return enabled;
 }
 
+// used by /chat/completions endpoint
 json oaicompat_chat_params_parse(
     const llama_vocab * vocab,
     json & body, /* openai api json semantics */
