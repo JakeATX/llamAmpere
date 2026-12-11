@@ -1,4 +1,5 @@
 #include "qsa-resident-clock.cuh"
+#include "qsa-clock-fast.cuh"
 #include "ggml-backend-impl.h"
 #include "../ggml-sjkvarn.h"
 #include "../ggml-lsa-recall.h"
@@ -1556,6 +1557,14 @@ void ggml_cuda_qsa_clock_prepare(ggml_backend_cuda_context & ctx, const ggml_ten
         } else {
             mask_kind = 1;
         }
+    }
+    if (ggml_cuda_qsa_clock_fast_prepare(e->map,
+            static_cast<const int32_t *>(dst->src[6]->data),
+            static_cast<const int32_t *>(resolve_ids->data), resolve_ids->nb[1],
+            int(resolve_ids->ne[0]), queries,
+            static_cast<const char *>(mask->data), mask->nb[1], mask_n, mask_kind,
+            ctx.stream())) {
+        return;
     }
     qsa_clock_resolve<<<1, 1024, 0, ctx.stream()>>>(e->map,
         static_cast<const int32_t *>(dst->src[6]->data),
