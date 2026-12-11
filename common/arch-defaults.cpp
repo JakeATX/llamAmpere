@@ -258,6 +258,7 @@ R"ARCHJSON(
         {"env": "LLAMA_Q4S_WIN",                      "value": "1",    "single_slot": true, "why": "single-split MTP draft/verify window + SELFCOMMIT (-np 1 only)"},
         {"env": "LLAMA_TOPK_PLAIN",                   "value": "0",    "why": "keep plain no-draft decode fast under LLAMA_Q4S_WIN=1"},
         {"env": "LLAMA_NK_KV_PAD",                    "value": "4096", "single_slot": true, "why": "coarser deep-context n_kv padding step (-np 1 only; preserves Q4P_MU guard on multi-slot)"},
+        {"env": "LLAMA_NK_KV_PAD_MIN",                "value": "0",    "single_slot": true, "why": "SHORTCTX35: use the coarse n_kv pad from the first decode step, not only above 4,096 cells, so short chats do not rebuild every per-width graph at each 256-cell crossing (=4096 restores the old floor)"},
         {"env": "GGML_CUDA_MTP_DRAFT_FAST",           "value": "1",    "why": "fused MTP draft head + sampling kernel"},
         {"env": "LLAMA_MTP_DEVICE_FEEDBACK",          "value": "1",    "single_slot": true, "why": "device-side MTP hidden state feedback (-np 1 only)"},
         {"env": "LLAMA_MTP_PIPELINE",                 "value": "0",    "single_slot": true, "why": "keep sequential device feedback under PIPESTOP; LLAMA_MTP_PIPELINE=1 opt-in"},
