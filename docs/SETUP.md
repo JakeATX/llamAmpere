@@ -188,7 +188,15 @@ Opt-in switches added in v0.8.3 (off unless you set them): `LLAMA_QWEN4_DF2_UB_C
 keep 4,096-token prompt chunks at or below this context; unset = off), `GGML_CUDA_HC_PREFILL_MIN_T` (Qwen4-35B-A3B
 multi-user verify kernel threshold; default 16 = unchanged), `GGML_CUDA_QSA_CLOCK_FAST` (faster sparse-attention cache bookkeeping kernel; default
 off). On by default for Qwen4-35B-A3B from v0.8.3: `GGML_CUDA_Q4P_MU_LID_FAST` (faster multi-user indexer kernel; it sums
-in a different order, so outputs can differ at rounding level only; `=0` turns it off). Card-to-card P2P (`GGML_CUDA_AR_P2P`) stays opt-in; see [p2p-unlock.md](p2p-unlock.md).
+in a different order, so outputs can differ at rounding level only; `=0` turns it off), `GGML_CUDA_NVFP4_DQ8` (NVFP4 dequantize with 8 blocks per GPU thread group; default off),
+`LLAMA_CKPT_REPLY` (also save a checkpoint at the end of each prompt; default off), `LLAMA_CKPT_TAIL` with
+`LLAMA_CKPT_TAIL_TOKENS` (extra checkpoints near the prompt end, every 64 tokens by default; default off),
+`LLAMA_MTP_MIXED_KVONLY` (MTP drafter computes only the cache for catch-up rows; default off),
+`LLAMA_SERVER_TOOL_SORTKEYS` (sort the keys of each tool's parameter schema before the chat template; default off),
+`LLAMA_SPEC_DGATE` (per-depth confidence stop rules for drafting; default off) and `LLAMA_SPEC_DGATE_LOG=<path>`
+(per-round drafting log; default off), `LLAMA_LOG_FEATURES=1` (print which speed features are on and why others are
+off; log only, default off), and `--keep-warm SECONDS` (`LLAMA_ARG_KEEP_WARM`; keep the GPU clocks up for that long
+after the last request; default 0 = off). Card-to-card P2P (`GGML_CUDA_AR_P2P`) stays opt-in; see [p2p-unlock.md](p2p-unlock.md).
 
 ## Docker (Linux)
 
