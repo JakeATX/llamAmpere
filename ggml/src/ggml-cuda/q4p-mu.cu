@@ -258,6 +258,10 @@ bool ggml_cuda_q4p_mu_lightning_indexer_can_run(
     if (lid->op != GGML_OP_LIGHTNING_INDEXER || lid->type != GGML_TYPE_F32) {
         return false;
     }
+    // a WHT-128 rotated Q8_0 pool needs the rotated query; this scorer reads q as is
+    if ((lid->op_params[0] & 1) != 0) {
+        return false;
+    }
     const ggml_tensor * q = lid->src[0];
     const ggml_tensor * k = lid->src[1];
     const ggml_tensor * w = lid->src[2];
