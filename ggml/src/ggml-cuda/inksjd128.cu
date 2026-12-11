@@ -24,7 +24,19 @@
 #include "qsa-resident.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
+
+// SJKV128-PF GGML_CUDA_INK_SJ_D128_GQA=1 (opt-in, default off): the D = 128 attention of each head group shares every K/V tile
+// between ncols2 q heads of the same 128-wide KV plane (ncols2 = 8, 4 or 2, the largest that divides g) instead of reading the
+// group's expanded K/V once per q head (ncols2 = 1). Same kernel family and math, fewer K/V reads (Nanbeige g 6: 2x, Mellum g 8: 8x).
+static bool ink_sj_d128_gqa_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_CUDA_INK_SJ_D128_GQA");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
 
 static bool ink_sj_d128_enabled() {
     static const bool on = [] {
@@ -338,6 +350,14 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         --G;
     }
     if (G < 1) {
+        // SJKV128-PF diagnostic: the long-context cliff (one packed head's full-length f16 K/V does not fit the reserve or
+        // the pool cap, so the node leaves this route); once per log epoch
+        static std::atomic<int> told{-1};
+        if (ggml_log_once(told)) {
+            GGML_LOG_WARN("[INKSJD128] declined at n_kv %d, T %d: one packed head's K/V %.1f MiB, reserve %.1f MiB, pool cap %.0f MiB "
+                "(Q/O %.1f MiB) -> generic D 256 route\n", n_kv, T, kv_head_bytes/1048576.0, avail_r/1048576.0,
+                pool_cap/1048576.0, pool_bytes_for(1, true, false)/1048576.0);
+        }
         return false; // keep the VMM pool bounded: the generic route
     }
     const bool reserved = !direct && reserved_ref;
@@ -450,6 +470,12 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             // [I8X] opt-in (GGML_CUDA_FA_I8QK_F16=1): int8 Q.K on the group's expanded f16 K/V; INKGQA keeps priority
             if (try_i8qk && ggml_cuda_fattn_i8qk_applies_f16kv(cc, &out)) {
                 ggml_cuda_flash_attn_ext_i8qk(ctx, &out, 0, 2*Gc, kq_ws, nullptr);
+            } else if (ink_sj_d128_gqa_enabled() && g % 8 == 0) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 8>(ctx, &out);
+            } else if (ink_sj_d128_gqa_enabled() && g % 4 == 0) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 16, 4>(ctx, &out);
+            } else if (ink_sj_d128_gqa_enabled() && g % 2 == 0) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 32, 2>(ctx, &out);
             } else {
                 ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 64, 1>(ctx, &out);
             }
@@ -467,10 +493,10 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         }
         CUDA_CHECK(cudaGetLastError());
     }
-    static bool noted = false;
-    if (!noted) {
-        noted = true;
-        GGML_LOG_WARN("[INKSJD128] packed D128 SJ-KVaRN prefill: %d packed heads x 2 at D 128 (GQA %d), T %d, n_kv %d, %s rotation, KV %s, %d heads per group%s\n", P, g, T, n_kv, basis128 ? "graph 128-point" : rot ? "graph" : "fused", direct ? "direct" : reserved ? "reserved" : "pool", G, basis128 ? "" : kunrot ? ", K un-rotated (KUNROT)" : "");
+    static std::atomic<int> noted{-1}; // once per log epoch (a muted fit probe no longer uses the line up)
+    if (ggml_log_once(noted)) {
+        GGML_LOG_WARN("[INKSJD128] packed D128 SJ-KVaRN prefill: %d packed heads x 2 at D 128 (GQA %d), T %d, n_kv %d, %s rotation, KV %s, %d heads per group%s, K/V tile shared by %d q heads\n", P, g, T, n_kv, basis128 ? "graph 128-point" : rot ? "graph" : "fused", direct ? "direct" : reserved ? "reserved" : "pool", G, basis128 ? "" : kunrot ? ", K un-rotated (KUNROT)" : "",
+            direct || !ink_sj_d128_gqa_enabled() ? 1 : g % 8 == 0 ? 8 : g % 4 == 0 ? 4 : g % 2 == 0 ? 2 : 1);
     }
     return true;
 }
