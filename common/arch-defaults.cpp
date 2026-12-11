@@ -638,6 +638,7 @@ void common_arch_defaults_rearm() {
     arch_defaults_done() = false;
     env_preset().clear();
     env_by_table().clear();
+    common_q4s_pipestop::refresh(); // the early apply refreshed it from the table env; read the restored env again
 }
 
 void common_arch_defaults_apply(const common_params & params) {
