@@ -2427,6 +2427,7 @@ struct llm_graph_context {
     mutable int64_t chimera_off    = 0;  // first ubatch row of the pass being built (row-indexed inputs the layer needs, e.g. the PLE rows)
     mutable bool    chimera_twin   = false;
     int64_t n_seqs_eff() const { return chimera_n_seqs >= 0 ? chimera_n_seqs : (int64_t) ubatch.n_seqs; }
+    int64_t n_seqs_unq_eff() const { return chimera_n_seqs >= 0 ? chimera_n_seqs : (int64_t) ubatch.n_seqs_unq; } // a pass holds whole, un-coupled sequences
     const llama_layer & layer_of(int il) const; // llama-chimera.cpp: layers[il], or card 1's copy while a data-parallel pass 1 is built
     // inp_rs: the recurrent input of a hybrid model (nullptr for attention-only models); the layer function gets the pass's
     // views of both inputs

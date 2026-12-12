@@ -71,23 +71,14 @@ float llama_chimera_split_penalty_ms(llm_arch arch) {
     }
 }
 
-// qwen4exp runs data-parallel GDN + MoE (+ PLE) layers: its full-attention layers are QSA (indexer cache + k-pool inputs not sliced per card yet)
-// and stay tensor-split. Other arches take every layer.
-static bool llama_chimera_layer_ok(llm_arch arch, const llama_hparams & hp, int il, std::string * why) {
-    if (arch != LLM_ARCH_QWEN4EXP) {
-        return true;
-    }
-    if (!hp.is_recr(il)) {
-        if (why) { *why = "a full-attention (QSA) layer: not supported in a data-parallel block yet"; }
-        return false;
-    }
+// every layer of the supported arches can be data-parallel (qwen4exp: GDN, QSA attention, MoE and PLE layers all have a pass body)
+static bool llama_chimera_layer_ok(llm_arch, const llama_hparams &, int, std::string *) {
     return true;
 }
 
 // automatic layer picker: spec = auto[!][:<reserve MiB per card>]
 //   - the layers form one contiguous block [0, K) where every layer is eligible (one merge at the block end, the input rows are already
-//     mirrored); where an arch has ineligible layers (qwen4exp: attention / PLE) they stay split and the picked layers form several runs,
-//     each with its own merge: the measured per-layer penalty was taken for one block, so the first GPU screen must check `auto` on that arch
+//     mirrored); an arch with ineligible layers would leave them split and get several runs, each with its own merge
 //   - every DP layer keeps its whole weights on each card instead of half, so it costs weight_bytes/2 more per card; K grows
 //     while the extra bytes stay inside  free - model_slice - reserve  (reserve = what the K/V caches and the compute buffers
 //     of the run need, default LLAMA_TSPLIT_CHIMERA_RESERVE_MIB or 6144; it is not knowable at load time, so it is an input)
@@ -177,6 +168,10 @@ void llama_model_base::chimera_setup() {
         pos = e + 1;
         int a = -1, b = -1, k = -1;
         int used = -1;
+        if (tok == "all") { // every layer but the last: one block, one merge
+            for (int il = 0; il < n - 1; ++il) { dp[il] = 1; }
+            continue;
+        }
         if (tok == "recr" || (sscanf(tok.c_str(), "recr:%d%n", &k, &used) == 1 && (size_t) used == tok.size())) {
             // the first K (all) recurrent layers that can be data-parallel
             if (tok != "recr" && k < 0) {

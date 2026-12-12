@@ -3053,6 +3053,16 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il,
                            bool   skip_store = false);
 
+        // [CHIMERA] build_layer_attn for a data-parallel pass: the k-pool inputs of the ubatch are cut to the pass's rows
+        // (the pooled-key update lists stay whole: each card re-pools every new block, only its own sequences' blocks are valid there)
+        ggml_tensor * build_layer_attn_dp(
+              llm_graph_input_attn_kv * inp_attn,
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int   il);
+
         // dense self-attention over the cells the QSA mask keeps
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,

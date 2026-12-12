@@ -650,7 +650,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             il_dp = atoi(tensor_name.c_str() + 9);
             is_cache = true;
         }
-        if (il_dp < 0 && tensor_name.compare(0, 13, "cache_ple_r_l") == 0) { // the PLE conv history of qwen4exp
+        if (il_dp < 0 && (tensor_name.compare(0, 13, "cache_ple_r_l") == 0 || tensor_name.compare(0, 13, "cache_idx_k_l") == 0 ||
+                          tensor_name.compare(0, 13, "cache_idx_v_l") == 0)) { // qwen4exp: the PLE conv history and the QSA indexer cache
             il_dp = atoi(tensor_name.c_str() + 13);
             is_cache = true;
         }

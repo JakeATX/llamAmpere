@@ -1256,7 +1256,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 // [CHIMERA] a DP pass writes its own rows into a mirrored cache (each card keeps the rows of its own users)
                 GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (chimera_dp && src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED));
             } else if (tensor->op == GGML_OP_QSA_POOL_UPDATE) {
-                GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
+                // [CHIMERA] a DP pass re-pools into its card's copy of the mirrored indexer cache (input 5 = the pooled half)
+                GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (chimera_dp && src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED));
             } else if (tensor->op == GGML_OP_SET || tensor->op == GGML_OP_ACC) {
                 GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
             }
