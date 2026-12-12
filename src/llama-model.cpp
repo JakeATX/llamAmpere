@@ -3684,6 +3684,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (ml.no_alloc) {
         load_head_hotword(-1); // HOTWORD-ROWS: placeholder tensors so the fit counts them (no-op when unset)
+        chimera_make_twins(); // CHIMERA: placeholder card-1 copies, so the reserve graph of the fit run has them (no-op without the policy)
         return true;
     }
 

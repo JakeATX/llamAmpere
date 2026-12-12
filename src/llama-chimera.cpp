@@ -235,7 +235,10 @@ void llama_model_base::chimera_make_twins() {
         if (name.compare(0, 4, "blk.") != 0 || sscanf(name.c_str() + 4, "%d.", &il) != 1 || il < 0 || il >= n || !chimera.dp[il] || t == nullptr) {
             continue;
         }
-        if (t->buffer == nullptr || !ggml_backend_buffer_is_meta(t->buffer)) {
+        // the dry run (no_alloc) gives every weight a 0-size dummy buffer of the meta buffer TYPE (its free function is not the meta one),
+        // so there the type is what counts
+        const bool in_meta = t->buffer != nullptr && (no_alloc() ? ggml_backend_buft_is_meta(ggml_backend_buffer_get_type(t->buffer)) : ggml_backend_buffer_is_meta(t->buffer));
+        if (!in_meta) {
             throw std::runtime_error(format("[CHIMERA] weight %s is not in a meta buffer", name.c_str()));
         }
         if (hdmd.weight_blocks.count(name) || hadamard_rotations.count(t)) { // weight_blocks (by name) is filled at hparams load; the pointer table only after this runs
@@ -255,19 +258,33 @@ void llama_model_base::chimera_make_twins() {
         throw std::runtime_error("[CHIMERA] no weights in the data-parallel layers");
     }
     // own meta buffer: the originals take card 0 only (NONE), the copies take card 1 only, so each card ends up with the
-    // whole of every DP layer (the memory is NOT counted by the load-time fit: use an explicit -c and --fit off)
-    chimera.twin_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(chimera.twin_ctx.get(), buft));
-    if (!chimera.twin_buf) {
-        throw std::runtime_error("[CHIMERA] cannot allocate the card-1 weight copies");
-    }
-    ggml_backend_buffer_set_usage(chimera.twin_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-    std::vector<uint8_t> tmp;
+    // whole of every DP layer (counted by the load-time fit through the originals, which the meta estimator counts whole on every device)
     size_t bytes = 0;
-    for (const auto & [t, tw] : pairs) {
-        tmp.resize(ggml_nbytes(t));
-        ggml_backend_tensor_get(t, tmp.data(), 0, tmp.size());
-        ggml_backend_tensor_set(tw, tmp.data(), 0, tmp.size());
-        bytes += tmp.size();
+    if (no_alloc()) {
+        // memory-fit dry run: the copies are 0-size placeholders (like create_derived_tensor) so the graph can be built and
+        // reserved with card 1's pass on card 1; the originals, counted whole per device by the meta estimator, stand for them
+        chimera.twin_buf.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0));
+        if (!chimera.twin_buf) {
+            throw std::runtime_error("[CHIMERA] cannot allocate the placeholder buffer for the card-1 weight copies");
+        }
+        ggml_backend_buffer_set_usage(chimera.twin_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS); // as the originals' dummies (the scheduler places ops by it)
+        for (const auto & [t, tw] : pairs) {
+            tw->buffer = chimera.twin_buf.get();
+            bytes += ggml_nbytes(t);
+        }
+    } else {
+        chimera.twin_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(chimera.twin_ctx.get(), buft));
+        if (!chimera.twin_buf) {
+            throw std::runtime_error("[CHIMERA] cannot allocate the card-1 weight copies");
+        }
+        ggml_backend_buffer_set_usage(chimera.twin_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        std::vector<uint8_t> tmp;
+        for (const auto & [t, tw] : pairs) {
+            tmp.resize(ggml_nbytes(t));
+            ggml_backend_tensor_get(t, tmp.data(), 0, tmp.size());
+            ggml_backend_tensor_set(tw, tmp.data(), 0, tmp.size());
+            bytes += tmp.size();
+        }
     }
     // layers[il] with the originals swapped for the copies (the layer struct is a bag of tensor pointers and a few small
     // sub-structs of pointers; every pointer word that is an original weight is replaced)
