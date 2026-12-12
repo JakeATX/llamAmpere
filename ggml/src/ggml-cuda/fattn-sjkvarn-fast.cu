@@ -1150,7 +1150,8 @@ bool ggml_cuda_fattn_sj_kvarn_fast_try(ggml_backend_cuda_context & ctx, ggml_ten
         const char * e = getenv("GGML_SJKVARN_CI4_MIN_W");
         return e && *e ? atoi(e) : 5;
     }();
-    const int ci_eff = ci_mode >= 0 ? ci_mode : ((6*n_q + 7)/8 >= ci4_min_w ? 4 : 0);
+    // auto only replaces mode 1 (the default fast mode it was screened against); GGML_SJKVARN_FAST=2/3 keep their kernels
+    const int ci_eff = ci_mode >= 0 ? ci_mode : ((mode == 1 && (6*n_q + 7)/8 >= ci4_min_w) ? 4 : 0);
     if (ci_eff > 0 && half < 0 && ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc)) {
         if (rot ? fattn_sj_kvarn_fast::dispatch_ci<true>(ctx, dst, ci_eff)
                 : fattn_sj_kvarn_fast::dispatch_ci<false>(ctx, dst, ci_eff)) {
