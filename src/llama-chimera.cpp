@@ -3,7 +3,7 @@
 #include "llama-batch.h"
 #include "llama-model.h"
 #include "llama-impl.h"
-#include "ggml-backend-impl.h"
+#include "../ggml/src/ggml-backend-impl.h" // as llama-context.cpp includes it
 
 #include <atomic>
 #include <cstdlib>
