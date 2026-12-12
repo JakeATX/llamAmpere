@@ -25,6 +25,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -33,8 +34,6 @@
 #if !defined(_WIN32)
 extern char ** environ;
 #endif
-
-#include <mutex>
 
 // [MC09-MTPGPU] number of NextN (MTP) layers of the model the fit last measured (set where hp_ngl is read) and the last "experts do not
 // fit" startup warning of the fit (cleared at every fit start, printed again by the server after the other startup guards).
@@ -2086,6 +2085,8 @@ static void common_params_fit_impl(
     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
     dmds_t dmds_full = common_get_device_memory_data_impl(
             paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &moe_tensors);
+    // [MC09-MTPGPU] the main model's NextN count, read right after the main-model probe (the drafter probes overwrite the global later)
+    const uint32_t fit_main_nextn = g_fit_nextn_layers.load();
 
     if (preset_total_margin) {
         for (size_t id = 0; id < devs.size(); ++id) {
@@ -3232,7 +3233,7 @@ static void common_params_fit_impl(
             for (uint32_t il = il0; il < il0 + ngl_per_device[id].n_part; il++) {
                 part_idx.push_back(il);
             }
-            const uint32_t n_nextn = g_fit_nextn_layers.load();
+            const uint32_t n_nextn = fit_main_nextn;
             if (nd == 1 && mparams.load_mtp && n_nextn > 0 && hp_ngl > n_nextn && common_get_env("LLAMA_FIT_MTP_GPU") != "0") {
                 const uint32_t trunk_end = hp_ngl - n_nextn;
                 uint32_t swapped = 0;
