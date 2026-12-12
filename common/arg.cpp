@@ -3881,6 +3881,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_ROTATE"));
     add_opt(common_arg(
+        {"--mmproj-rotate-min-tokens"}, "N",
+        string_format("with --mmproj-rotate: move the projector off the card only when the prompt still to be read has at "
+                "least N tokens; a shorter prompt keeps it on the card (smaller prompt chunks, no reload for the next image). "
+                "0 = always move it off (default: %d)", params.mmproj_rotate_min_tokens),
+        [](common_params & params, int value) {
+            params.mmproj_rotate_min_tokens = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_ROTATE_MIN_TOKENS"));
+    add_opt(common_arg(
         {"--mmproj-host-weights"},
         {"--no-mmproj-host-weights"},
         string_format("keep multimodal projector weights in pinned host RAM, run the projector on the GPU anyway\n"

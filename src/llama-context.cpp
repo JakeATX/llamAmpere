@@ -12360,9 +12360,11 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             reclaimed = true;
             synchronize();
             const size_t freed = vram_reclaim_cb(vram_reclaim_ud, true);
-            LLAMA_LOG_WARN("%s: [VISROT] image projector evicted for a %u-row prompt ubatch (need %zu MiB incl. headroom, "
-                    "free %zu MiB before, %zu MiB freed)\n", __func__, rows, need_mib, free_mib, freed >> 20);
-            continue;
+            if (!vram_reclaim_held()) { // [GH172] else the caller kept it (short prompt): step down, no second measure
+                LLAMA_LOG_WARN("%s: [VISROT] image projector evicted for a %u-row prompt ubatch (need %zu MiB incl. headroom, "
+                        "free %zu MiB before, %zu MiB freed)\n", __func__, rows, need_mib, free_mib, freed >> 20);
+                continue;
+            }
         }
         const uint32_t next = llama_ub_step_next(rows, floor, step_fine || q4_mtp_ub);
         last_why = why ? why : "declined";

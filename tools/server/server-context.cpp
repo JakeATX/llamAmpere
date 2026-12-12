@@ -3145,6 +3145,10 @@ public:
     size_t              mmproj_rotate_bytes   = 0; // device bytes of the GPU copy (estimate from the fit probe)
     int                 mmproj_rotate_reloads = 0;
     int                 mmproj_rotate_evicts  = 0;
+    int                 mmproj_rotate_skips   = 0;  // [GH172] prompts too short to evict for
+    int64_t             mmproj_rotate_prompt_left = -1; // prompt tokens left incl. the decode in flight (-1 = unknown)
+    int64_t             mmproj_rotate_prompt_seq  = 0;  // counts prompts: one skip log line per prompt
+    int64_t             mmproj_rotate_skip_seq    = -1;
 
     static size_t mmproj_gpu_free_mib() {
         size_t sum = 0;
@@ -3167,6 +3171,21 @@ public:
         }
         if (!evict) {
             return std::max<size_t>(self->mmproj_rotate_bytes, 1);
+        }
+        // [GH172] a short prompt does not gain enough from 2048-row chunks to pay the next image's reload: keep it.
+        // mmproj_rotate_prompt_left is set by update_slots() just before each prompt decode (this call's rows plus every
+        // slot's unread prompt); -1 = not a prompt decode, evict as before.
+        const int64_t min_tokens = self->params_base.mmproj_rotate_min_tokens;
+        const int64_t left       = self->mmproj_rotate_prompt_left;
+        if (min_tokens > 0 && left >= 0 && left < min_tokens) {
+            if (self->mmproj_rotate_skip_seq != self->mmproj_rotate_prompt_seq) {
+                self->mmproj_rotate_skip_seq = self->mmproj_rotate_prompt_seq;
+                self->mmproj_rotate_skips++;
+                SRV_INF("[VISROT] image projector kept on the card: %lld prompt tokens still to read < %lld "
+                        "(--mmproj-rotate-min-tokens; skips %d)\n", (long long) left, (long long) min_tokens,
+                        self->mmproj_rotate_skips);
+            }
+            return 0;
         }
         const int64_t t_start  = ggml_time_us();
         const size_t  free_pre = mmproj_gpu_free_mib();
@@ -4525,9 +4544,10 @@ private:
                 }
                 llama_set_vram_reclaim(ctx_tgt, &server_context_impl::mmproj_rotate_reclaim, this);
                 SRV_INF("[VISROT] --mmproj-rotate on: image projector %s (estimate %zu MiB, GPU free %zu -> %zu MiB), host copy kept; "
-                        "the prompt ubatch ladder evicts it when a larger prompt chunk needs the memory, the next image reloads it "
+                        "the prompt ubatch ladder evicts it when a larger prompt chunk needs the memory and at least %d prompt tokens "
+                        "are still to be read (--mmproj-rotate-min-tokens), the next image reloads it "
                         "(LLAMA_MMPROJ_ROTATE=0 turns it off)\n", mctx_gpu ? "resident" : "evicted", mmproj_rotate_bytes >> 20,
-                        free_pre, mmproj_gpu_free_mib());
+                        free_pre, mmproj_gpu_free_mib(), (int) params_base.mmproj_rotate_min_tokens);
             } else {
                 // the fit counted pinned weights as host memory: a pin failure now must not fall back to device memory
                 mctx = mtmd_init_from_file_impl(mmproj_path.c_str(), model_tgt, mparams, params_base.fit_params);
@@ -6706,6 +6726,7 @@ private:
                 ? SLOT_STATE_WAIT_OTHER // wait for the parent to process prompt
                 : SLOT_STATE_STARTED;
         }
+        mmproj_rotate_prompt_seq++; // [GH172] one skip log line per launched task
 
         // no prompt, the rows come from the audio stream, which audio controls reach from now on
         if (slot.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
@@ -11302,8 +11323,11 @@ private:
                         queue_tasks.yield_to_queue([&]() {
                             mtmd_vram_swap swap;
                             const bool use_swap = mmproj_swap_hooks(swap);
+                            // [GH172] the image's own decode: this chunk plus everything after it in the prompt
+                            mmproj_rotate_prompt_left = (int64_t) slot.task->n_tokens() - (int64_t) cur_token_idx;
                             res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out,
                                     use_swap ? &swap : nullptr);
+                            mmproj_rotate_prompt_left = -1;
                         });
 
                         if (res != 0) {
@@ -12420,6 +12444,7 @@ private:
                     }
                 }
                 llama_set_next_decode_phase(ctx_tgt, batch_phase);
+                mmproj_rotate_prompt_left = -1; // [GH172]
                 // [SPLITOVL] a single-slot verify longer than the first window runs as pipelined windows
                 // (verify rows only: a prompt chunk keeps its ubatch size)
                 const bool ovl_win = split_ovl_window > 0 && batch_phase == LLAMA_DECODE_PHASE_GENERATION &&
@@ -12437,6 +12462,8 @@ private:
                         }
                     }
                     llama_set_next_prompt_rows(ctx_tgt, (int32_t) std::min<int64_t>(INT32_MAX, rows_after + unread));
+                    // [GH172] --mmproj-rotate-min-tokens: what this decode and the later ones still have to read
+                    mmproj_rotate_prompt_left = (int64_t) n_view + rows_after + unread;
                 }
                 // [V082-TOOLSAMP] Sync upcoming speculative linear verify drafts to multi-row GPU penalties samplers
                 for (auto & slot : slots) {
@@ -12451,6 +12478,7 @@ private:
                     }
                 }
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                mmproj_rotate_prompt_left = -1; // [GH172] only valid inside the decode above
                 if (ret == 0 && (spec_tree1seq || spec_q4s_tree)) {
                     batch.tree1seq_hide(off, (llama_seq_id) params_base.n_parallel);
                 }
