@@ -146,7 +146,8 @@ void llama_model_base::chimera_setup() {
         LLAMA_LOG_INFO("%s: [CHIMERA] off for this model (split mode is not tensor)\n", __func__);
         return;
     }
-    if (n_devices() != 2) {
+    // under -sm tensor the model has ONE meta device that wraps the cards: count its simple devices
+    if (devices.empty() || !devices[0].is_meta || ggml_backend_meta_device_n_devs(devices[0].dev) != 2) {
         throw std::runtime_error("LLAMA_TSPLIT_CHIMERA needs -sm tensor on exactly 2 devices");
     }
     if (!llama_chimera_arch_supported(arch)) {
