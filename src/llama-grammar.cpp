@@ -1266,7 +1266,7 @@ static bool llama_grammar_detect_left_recursion(
 }
 
 const llama_grammar_rules & llama_grammar_get_rules(const struct llama_grammar * grammar) {
-    return *grammar->rules;
+    return grammar->rules;
 }
 
 llama_grammar_stacks & llama_grammar_get_stacks(struct llama_grammar * grammar) {
@@ -1295,7 +1295,7 @@ static void llama_grammar_accept_chr(
         if (!llama_grammar_is_end_of_sequence(match.second)) {
             new_stack.push_back(match.second);
         }
-        llama_grammar_advance_stack(*grammar.rules, new_stack, new_stacks);
+        llama_grammar_advance_stack(grammar.rules, new_stack, new_stacks);
     }
 }
 
@@ -1704,6 +1704,7 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
             grammar.trigger_buffer_positions,
             grammar.trigger_tokens,
             grammar.trigger_patterns,
+            grammar.opaque_tokens,
         };
         res->vocab_cache = grammar.vocab_cache;
         return res;
@@ -1720,6 +1721,7 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
         grammar.trigger_buffer_positions,
         grammar.trigger_tokens,
         grammar.trigger_patterns,
+        grammar.opaque_tokens,
     };
     result->vocab_cache = grammar.vocab_cache;
 
@@ -1805,7 +1807,7 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
         }
     }
 
-    const auto rejects = llama_grammar_reject_candidates(*grammar.rules, grammar.stacks, candidates_grammar);
+    const auto rejects = llama_grammar_reject_candidates(grammar.rules, grammar.stacks, candidates_grammar);
     for (const auto & reject : rejects) {
         cur_p->data[reject.index].logit = -INFINITY;
     }
@@ -1835,7 +1837,7 @@ static const llama_grammar_vocab_cache & llama_grammar_get_vocab_cache(const str
             cache->token_kind[(size_t) id] = 2u;
             continue;
         }
-        const auto decoded = decode_utf8(piece, zero_partial);
+        const auto decoded = decode_utf8(piece.c_str(), zero_partial);
         cache->cp_offsets[(size_t) id]     = (uint32_t) cache->code_points.size();
         cache->partial_value[(size_t) id]  = decoded.second.value;
         cache->partial_remain[(size_t) id] = (int8_t) decoded.second.n_remain;
@@ -1924,7 +1926,7 @@ void llama_grammar_fill_bitmask_impl(const struct llama_grammar & grammar, uint3
                 clear_bit(id);
                 continue;
             }
-            const auto decoded = decode_utf8(piece, grammar.partial_utf8);
+            const auto decoded = decode_utf8(piece.c_str(), grammar.partial_utf8);
             offsets.push_back((uint32_t) flat_cp.size());
             flat_cp.insert(flat_cp.end(), decoded.first.begin(), decoded.first.end());
             partials.push_back(decoded.second);
@@ -2043,7 +2045,7 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
                 if (!llama_grammar_is_end_of_sequence(match.second)) {
                     new_stack.push_back(match.second);
                 }
-                llama_grammar_advance_stack(*grammar.rules, new_stack, stacks_new);
+                llama_grammar_advance_stack(grammar.rules, new_stack, stacks_new);
             }
         } else if (!opaque) {
             llama_grammar_stacks current_stacks = {stack};
