@@ -449,7 +449,7 @@ void llama_lsa_adapt_init(const void * ctx_key, int64_t kv_size, int64_t residen
             __func__, (long long) st.resident_tokens, (long long) st.kv_size, (long long) out.keep_lr,
             (long long) cfg.keep_min_cells, (long long) out.keep_start, (long long) (cfg.sinks + cfg.window),
             free_bytes >= 0 ? free_bytes / MiB : -1.0, st.reserve_bytes / MiB, st.span_bytes / MiB);
-    if (!cfg.keep_sched.empty() || cfg.keep_frac > 0.0) {
+    if (!cfg.keep_sched.empty() || cfg.keep_frac > 0.0 || getenv("LLAMA_LSA_KEEP") != nullptr) {
         LLAMA_LOG_WARN("%s: LLAMA_LSA_ADAPT=1 overrides LLAMA_LSA_KEEP_SCHED / LLAMA_LSA_KEEP_FRAC / LLAMA_LSA_KEEP "
                 "(per-layer dense overrides in LLAMA_LSA_KEEP_FRAC_LAYERS still apply)\n", __func__);
     }
@@ -524,6 +524,7 @@ int64_t llama_lsa_adapt_eval(const llama_lsa_config & cfg, int64_t n_kv, bool is
     in.free_bytes          = free_bytes;
     in.reserve_bytes       = reserve_bytes;
     in.pressure_span_bytes = span_bytes;
+    in.is_reserve          = is_reserve;
     const auto out = llama_lsa_adapt_keep(in);
 
     if (found && !is_reserve) {

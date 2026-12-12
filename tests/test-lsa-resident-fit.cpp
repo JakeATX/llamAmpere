@@ -556,17 +556,26 @@ int main() {
         const auto a262 = llama_lsa_adapt_keep(in);
         CHECK(!a262.dense && a262.keep_lr == 51072 && std::string(a262.reason) == "floor");
 
-        // Monotonic non-increasing keep_lr across full depth sweep, always >= 51,072
+        // Monotonic non-increasing keep_lr across full depth sweep, always >= 51,072,
+        // and reserve pass (is_reserve=true at kv_size) covers the peak runtime sparse keep_lr (H1).
         int64_t prev = INT64_MAX;
-        for (int64_t depth = 65536; depth <= 262144; depth += 4096) {
+        int64_t max_sparse_keep = 0;
+        for (int64_t depth = 65536; depth <= 262144; depth += 1024) {
             in.n_kv = depth;
             const auto r = llama_lsa_adapt_keep(in);
             CHECK(r.keep_lr >= 51072 && r.keep_lr <= prev);
+            if (!r.dense) {
+                max_sparse_keep = std::max(max_sparse_keep, r.keep_lr);
+            }
             prev = r.keep_lr;
         }
+        in.n_kv       = 262144;
+        in.is_reserve = true;
+        const auto a_res = llama_lsa_adapt_keep(in);
+        CHECK(!a_res.dense && a_res.keep_lr >= max_sparse_keep && a_res.keep_lr > 51072);
     }
-    // 2. Live VRAM pressure: at fixed depth 160K, dropping free_bytes from roomy -> tight smoothly shrinks keep_lr
-    //    down to the 51,072-cell floor and never below it.
+    // 2. Live VRAM pressure: post-compute margin floor (H2: reserve_bytes = margin/2 = 256 MiB, span = 1024 MiB)
+    //    is not pinned at 512 MiB planned margin, smoothly shrinks as free drops, and clamps at 51,072 at <= 256 MiB.
     {
         llama_lsa_adapt_in in;
         in.kv_size             = 262144;
@@ -576,18 +585,18 @@ int main() {
         in.window              = 8192;
         in.keep_floor          = 51072;
         in.step_cells          = 4096;
-        in.reserve_bytes       = 1536ll * MiB;
-        in.pressure_span_bytes = 2048ll * MiB;
+        in.reserve_bytes       = 256ll * MiB;
+        in.pressure_span_bytes = 1024ll * MiB;
 
-        in.free_bytes = 6000ll * MiB; // roomy: no VRAM pressure
+        in.free_bytes = 2048ll * MiB; // roomy: no VRAM pressure
         const auto r_roomy = llama_lsa_adapt_keep(in);
         CHECK(r_roomy.p_vram == 0.0 && r_roomy.keep_lr > 100000);
 
-        in.free_bytes = 2560ll * MiB; // midpoint of [1536, 3584]: p_vram == 0.5
-        const auto r_mid = llama_lsa_adapt_keep(in);
-        CHECK(r_mid.p_vram > 0.49 && r_mid.p_vram < 0.51 && r_mid.keep_lr < r_roomy.keep_lr && r_mid.keep_lr > 51072);
+        in.free_bytes = 512ll * MiB; // planned 512 MiB post-compute margin: moderate pressure, NOT pinned to 1.0
+        const auto r_margin = llama_lsa_adapt_keep(in);
+        CHECK(r_margin.p_vram > 0.70 && r_margin.p_vram < 0.80 && r_margin.keep_lr > 51072 && r_margin.keep_lr < r_roomy.keep_lr);
 
-        in.free_bytes = 1536ll * MiB; // at reserve: p_vram == 1.0 -> exact floor
+        in.free_bytes = 256ll * MiB; // at floor: p_vram == 1.0 -> exact floor
         const auto r_res = llama_lsa_adapt_keep(in);
         CHECK(r_res.p_vram == 1.0 && r_res.keep_lr == 51072 && !r_res.dense && std::string(r_res.reason) == "floor");
 
@@ -595,7 +604,7 @@ int main() {
         const auto r_zero = llama_lsa_adapt_keep(in);
         CHECK(r_zero.p_vram == 1.0 && r_zero.keep_lr == 51072);
     }
-    // 3. Partial on-card residency (12 GB card, 131K resident tokens on 262K ctx) and edge cases:
+    // 3. Partial on-card residency (12 GB card, 131K resident tokens on 262K ctx), smooth crossing at res (M1), and edge cases:
     {
         llama_lsa_adapt_in in;
         in.kv_size         = 262144;
@@ -604,6 +613,18 @@ int main() {
         in.window          = 8192;
         in.keep_floor      = 51072;
         in.step_cells      = 4096;
+
+        // Smooth crossing across n_kv == resident_tokens (131072): monotonic, no step jump > step_cells
+        int64_t prev_k = INT64_MAX;
+        for (int64_t depth = 100096; depth <= 140032; depth += 128) {
+            in.n_kv = depth;
+            const auto r = llama_lsa_adapt_keep(in);
+            CHECK(r.keep_lr >= 51072 && r.keep_lr <= prev_k);
+            if (prev_k != INT64_MAX) {
+                CHECK(prev_k - r.keep_lr <= in.step_cells);
+            }
+            prev_k = r.keep_lr;
+        }
 
         // Below resident_tokens: no swapping yet
         in.n_kv = 100096;
@@ -653,16 +674,18 @@ int main() {
         CHECK(!llama_lsa_resolve_keep_lr(c, 0, 32768, true, &k)); // below 64K -> dense
         CHECK(llama_lsa_resolve_keep_lr(c, 0, 200000, true, &k) && k == 60000);
 
-        // Adaptive mode overrides legacy KEEP/KEEP_FRAC/KEEP_SCHED and enforces floor
+        // Adaptive mode overrides legacy KEEP/KEEP_FRAC/KEEP_SCHED and enforces floor (runtime vs reserve)
         int dummy_ctx = 0;
         {
             llama_lsa_ctx_scope scope(&dummy_ctx);
-            llama_lsa_adapt_init(&dummy_ctx, 262144, 262144, 1536ll * MiB, 2048ll * MiB, nullptr, 0);
+            llama_lsa_adapt_init(&dummy_ctx, 262144, 262144, 256ll * MiB, 1024ll * MiB, nullptr, 0);
             c.adapt          = true;
             c.keep_min_cells = 51072;
-            CHECK(!llama_lsa_resolve_keep_lr(c, 0, 100096, true, &k)); // start-max -> dense at 100K
-            CHECK(llama_lsa_resolve_keep_lr(c, 0, 200064, true, &k) && k > 51072);
-            CHECK(llama_lsa_resolve_keep_lr(c, 0, 262144, true, &k) && k == 51072);
+            CHECK(!llama_lsa_resolve_keep_lr(c, 0, 100096, false, &k)); // start-max -> dense at 100K
+            CHECK(llama_lsa_resolve_keep_lr(c, 0, 200064, false, &k) && k > 51072);
+            CHECK(llama_lsa_resolve_keep_lr(c, 0, 262144, false, &k) && k == 51072);
+            // Reserve pass at kv_size returns peak sparse keep (> 51072) so compute buffers never under-allocate
+            CHECK(llama_lsa_resolve_keep_lr(c, 0, 262144, true, &k) && k > 100000);
         }
         llama_lsa_ctx_forget(&dummy_ctx);
     }

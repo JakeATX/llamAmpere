@@ -1998,7 +1998,7 @@ llama_kv_cache::llama_kv_cache(
             const int64_t rt = (int64_t) groups * sj_kvarn.group;
             lsa_res_tokens_min = lsa_res_tokens_min < 0 ? rt : std::min(lsa_res_tokens_min, rt);
         }
-        lsa_adapt_reserve_bytes = std::max(lsa_adapt_reserve_bytes, rv.reserve_bytes);
+        lsa_adapt_reserve_bytes = std::max(lsa_adapt_reserve_bytes, rv.margin_bytes / 2);
         lsa_adapt_span_bytes    = std::max(lsa_adapt_span_bytes, in.body_bytes);
         lsa_auto_any_res = lsa_auto_any_res || res_buft != nullptr;
         alloc_list.emplace_back(res_buft ? res_buft : e0.card_buft, std::move(dctx));
@@ -2075,7 +2075,7 @@ llama_kv_cache::llama_kv_cache(
                 const auto rv = llama_lsa_resident_reserve((int64_t) (lc.resident_reserve_mib * MiB),
                     (int64_t) (lc.resident_compute_mib * MiB), lc.resident_reserve_set, lc.resident_compute_set,
                     measured, lc.resident_margin_mib >= 0.0 ? (int64_t) (lc.resident_margin_mib * MiB) : -1);
-                lsa_adapt_reserve_bytes = rv.reserve_bytes;
+                lsa_adapt_reserve_bytes = rv.margin_bytes / 2;
             }
             if (lsa_adapt_span_bytes <= 0) {
                 lsa_adapt_span_bytes = (int64_t) (size_k_bytes() + size_v_bytes());

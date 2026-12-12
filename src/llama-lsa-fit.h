@@ -247,8 +247,9 @@ struct llama_lsa_adapt_in {
     int64_t keep_ceil           = 0;     // optional ceiling on starting long-range keep cells (0 = auto from resident_tokens)
     int64_t step_cells          = 4096;  // quantization step above keep_floor (<= 1 = no quantization)
     int64_t free_bytes          = -1;    // live device free VRAM in bytes (< 0 = unknown, depth-only)
-    int64_t reserve_bytes       = 0;     // target VRAM reserve floor (at or below this, VRAM pressure = 1.0)
+    int64_t reserve_bytes       = 0;     // post-compute VRAM margin floor (at or below this, VRAM pressure = 1.0)
     int64_t pressure_span_bytes = 0;     // headroom band above reserve_bytes over which VRAM pressure ramps 0 -> 1
+    bool    is_reserve          = false; // true during graph reserve: return worst-case sparse keep_lr so compute buffers never grow mid-run
 };
 
 struct llama_lsa_adapt_out {
@@ -273,16 +274,54 @@ static inline llama_lsa_adapt_out llama_lsa_adapt_keep(const llama_lsa_adapt_in 
                                    ? std::min(in.resident_tokens, kv_size)
                                    : kv_size;
 
-    // When n_kv exceeds on-card resident capacity, swapping is active: cap the starting keep so one
-    // decode step's 1.25x read set fits inside the resident slots (never dropping below keep_floor).
-    const bool    swapping       = res > 0 && n_kv > res;
-    const int64_t card_cap_total = swapping ? (int64_t) std::floor((double) res / 1.25) : res;
-    int64_t       keep_start     = card_cap_total > fixed ? card_cap_total - fixed : 0;
+    // When residency is partial (res < kv_size), smoothly ramp the on-card read-set cap from res down to
+    // floor(res / 1.25) across [floor(res / 1.25), res] so there is no step discontinuity at n_kv == res.
+    int64_t card_cap_total = res;
+    if (res > 0 && res < kv_size) {
+        const int64_t res_safe = (int64_t) std::floor((double) res / 1.25);
+        if (in.is_reserve) {
+            // Reserve pass must cover the largest sparse keep_lr reachable at any depth (pre-swapping ceiling).
+            card_cap_total = res;
+        } else if (n_kv >= res) {
+            card_cap_total = res_safe;
+        } else if (n_kv > res_safe && res > res_safe) {
+            const double t = (double) (n_kv - res_safe) / (double) (res - res_safe);
+            card_cap_total = res - (int64_t) std::llround(t * (double) (res - res_safe));
+        }
+    }
+    int64_t keep_start = card_cap_total > fixed ? card_cap_total - fixed : 0;
     if (in.keep_ceil > 0) {
         keep_start = std::min(keep_start, in.keep_ceil);
     }
     keep_start     = std::max(keep_floor, keep_start);
     out.keep_start = keep_start;
+
+    if (in.is_reserve) {
+        // Worst-case sparse keep_lr occurs at the dense->sparse crossover where fixed + keep_lr == n_kv:
+        //   keep_lr_peak = keep_floor + floor(S * D / (D + S)), where S = keep_start - keep_floor, D = kv_size - (fixed + keep_floor).
+        // Returning keep_lr_peak during graph reserve ensures compute buffers (top-k, gather, masks) are sized
+        // for the largest sparse keep that can ever occur at runtime without growing mid-generation.
+        int64_t peak = keep_floor;
+        if (fixed <= INT64_MAX - keep_floor) {
+            const int64_t d0 = fixed + keep_floor;
+            const int64_t D  = kv_size > d0 ? (kv_size - d0) : 0;
+            const int64_t S  = keep_start - keep_floor;
+            if (D > 0 && S > 0) {
+                peak = keep_floor + (int64_t) std::ceil(((double) S * (double) D) / ((double) D + (double) S));
+            }
+        }
+        if (in.step_cells > 1 && peak > keep_floor) {
+            peak = keep_floor + ((peak - keep_floor + in.step_cells - 1) / in.step_cells) * in.step_cells;
+        }
+        const int64_t max_sparse = kv_size > fixed + 1 ? kv_size - fixed - 1 : keep_floor;
+        peak               = std::max(keep_floor, std::min(std::min(keep_start, max_sparse), peak));
+        out.keep_lr        = peak;
+        const bool dense   = (peak >= n_kv) || (fixed >= n_kv - peak);
+        out.dense          = dense;
+        out.attended_cells = dense ? n_kv : (fixed + peak);
+        out.reason         = dense ? "dense" : "reserve_peak";
+        return out;
+    }
 
     // Depth pressure ramps linearly from d0 = fixed + keep_floor to d1 = kv_size.
     double p_depth = 0.0;
