@@ -650,6 +650,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             il_dp = atoi(tensor_name.c_str() + 9);
             is_cache = true;
         }
+        if (il_dp < 0 && tensor_name.compare(0, 13, "cache_ple_r_l") == 0) { // the PLE conv history of qwen4exp
+            il_dp = atoi(tensor_name.c_str() + 13);
+            is_cache = true;
+        }
         if (il_dp >= 0 && (size_t) il_dp < ud->model->chimera.dp.size() && ud->model->chimera.dp[il_dp]) {
             if (is_cache) {
                 return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};

@@ -71,18 +71,14 @@ float llama_chimera_split_penalty_ms(llm_arch arch) {
     }
 }
 
-// qwen4exp v1 runs data-parallel GDN + MoE layers only: its full-attention layers are QSA (indexer + k-pool inputs not sliced per card yet)
-// and its PLE layers need the n-gram rows of the pass; both stay tensor-split. Other arches take every layer.
+// qwen4exp runs data-parallel GDN + MoE (+ PLE) layers: its full-attention layers are QSA (indexer cache + k-pool inputs not sliced per card yet)
+// and stay tensor-split. Other arches take every layer.
 static bool llama_chimera_layer_ok(llm_arch arch, const llama_hparams & hp, int il, std::string * why) {
     if (arch != LLM_ARCH_QWEN4EXP) {
         return true;
     }
     if (!hp.is_recr(il)) {
         if (why) { *why = "a full-attention (QSA) layer: not supported in a data-parallel block yet"; }
-        return false;
-    }
-    if (hp.is_ple(il)) {
-        if (why) { *why = "a PLE layer: not supported in a data-parallel block yet"; }
         return false;
     }
     return true;
@@ -386,12 +382,14 @@ ggml_tensor * llm_graph_context::build_chimera_block(ggml_tensor * x, int il0, i
         }
 
         n_tokens = n;
+        chimera_off = off;
         chimera_n_seqs = n_s;
         chimera_twin = p == 1;
         for (int il = il0; il < il1; ++il) {
             cur = layer_fn(cur, il, &sub, sub_rs.get(), pos);
         }
         chimera_twin = false;
+        chimera_off = 0;
         chimera_n_seqs = -1;
         n_tokens = n_all;
 

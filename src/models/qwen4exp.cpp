@@ -1452,7 +1452,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             GGML_ASSERT(cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && "CHIMERA: target context only");
             int il_end = il;
             while (il_end < (int) n_layer && llama_chimera_dp_layer(model, il_end) && il_end - il < 64) {
-                GGML_ASSERT(hparams.is_recr(il_end) && !hparams.is_ple(il_end));
+                GGML_ASSERT(hparams.is_recr(il_end));
+                GGML_ASSERT(!hparams.is_ple(il_end) || ple_emb != nullptr);
                 GGML_ASSERT(!((size_t) il_end < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il_end]) && "CHIMERA: layer-input capture");
                 il_end++;
             }
@@ -1460,6 +1461,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 [&](ggml_tensor * x, int jl, llm_graph_input_attn_kv *, llm_graph_input_rs * sub_rs, ggml_tensor *) -> ggml_tensor * {
                     rs_rows.clear(); // the conv-state gather is cached per state tensor and graph; each pass gathers its own sequences
                     const auto & ly = layer_of(jl);
+                    if (hparams.is_ple(jl)) {
+                        // the pass's rows of the per-layer-embedding input (mirrored, row r = ubatch token r)
+                        ggml_tensor * e = ggml_view_2d(ctx0, ple_emb, ple_emb->ne[0], n_tokens, ple_emb->nb[1], chimera_off * ple_emb->nb[1]);
+                        x = build_ple(sub_rs, e, x, jl);
+                    }
                     hc_mix amix = build_hc_mix(x, ly.hc_attn_norm, ly.hc_attn_down, ly.hc_attn_up, ly.hc_attn_inject, ly.hc_attn_down_inject, jl);
                     ggml_tensor * c = build_layer_attn_linear(sub_rs, amix.cur, jl);
                     ggml_tensor * r = build_hc_combine(x, c, amix.inject, jl);
@@ -5011,8 +5017,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t hc      = hparams.dsv4_hc_mult;
     const int64_t hc_dim  = hc * n_embd;
 
-    ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb);
-    ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);
+    ggml_tensor * key   = build_lora_mm(layer_of(il).ple_key,   emb);
+    ggml_tensor * value = build_lora_mm(layer_of(il).ple_value, emb);
 
     // both norms group over one hc stream, with a [n_embd, hc] weight
     auto grouped_norm = [&](ggml_tensor * x, ggml_tensor * w) {
@@ -5020,8 +5026,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         return ggml_mul(ctx0, ggml_rms_norm(ctx0, t, hparams.f_norm_rms_eps), w);
     };
 
-    key = grouped_norm(key, model.layers[il].ple_norm_key);
-    ggml_tensor * query = grouped_norm(hidden, model.layers[il].ple_norm_query);
+    key = grouped_norm(key, layer_of(il).ple_norm_key);
+    ggml_tensor * query = grouped_norm(hidden, layer_of(il).ple_norm_query);
 
     // per-stream dot product, then a signed square root before the sigmoid
     ggml_tensor * s = ggml_sum_rows(ctx0, ggml_mul(ctx0, key, query));
@@ -5055,7 +5061,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
     ggml_tensor * normalized = grouped_norm(
             ggml_reshape_2d(ctx0, gated, hc_dim, n_tokens),
-            model.layers[il].ple_norm_conv);
+            layer_of(il).ple_norm_conv);
     normalized = ggml_reshape_2d(ctx0, normalized, hc_dim, n_tokens);
 
     // depthwise causal conv, dilated by the n-gram size, as a sum of shifted copies
@@ -5067,7 +5073,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t hist = (kern - 1) * dil;
 
     // the conv history is per sequence, so the input carries the sequence axis too
-    const int64_t n_seqs       = ubatch.n_seqs;
+    const int64_t n_seqs       = n_seqs_eff(); // [CHIMERA] the sequences of the data-parallel pass
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
     // LLAMA_PLE_CONV_CM=1 (opt-in): keep the padded input channel-major, [hc_dim, hist + n_seq_tokens, n_seqs], so
@@ -5092,7 +5098,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
                 ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
                 hist, hc_dim, il, /*chan_major=*/ false);
-        ggml_tensor * w = model.layers[il].ple_conv1d; // [kern, hc_dim]
+        ggml_tensor * w = layer_of(il).ple_conv1d; // [kern, hc_dim]
         w = w->type == GGML_TYPE_F32 ? w : ggml_cast(ctx0, w, GGML_TYPE_F32);
         ggml_tensor * conv_raw = ggml_ssm_conv_tree_dilated(ctx0, padded, w, inp->tree_parent, (int32_t) dil);
         ggml_tensor * conv_out = ggml_silu(ctx0, conv_raw); // [hc_dim, n_seq_tokens, n_seqs]
@@ -5108,7 +5114,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
             hist, hc_dim, il, conv_cm && !conv_ssm);
 
     if (conv_ssm) {
-        ggml_tensor * w = model.layers[il].ple_conv1d;  // [kern, hc_dim]
+        ggml_tensor * w = layer_of(il).ple_conv1d;  // [kern, hc_dim]
         w = w->type == GGML_TYPE_F32 ? w : ggml_cast(ctx0, w, GGML_TYPE_F32);
         // dil-1 zero columns between taps: 0 * w keeps the shape and is exactly zero for finite weights
         ggml_tensor * gap = dil > 1
@@ -5145,9 +5151,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
         // column k of the [kern, hc_dim] kernel is one weight per channel
         ggml_tensor * wk = ggml_cont(ctx0,
-                ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,
-                        model.layers[il].ple_conv1d->nb[1],
-                        k * model.layers[il].ple_conv1d->nb[0]));
+                ggml_view_2d(ctx0, layer_of(il).ple_conv1d, 1, hc_dim,
+                        layer_of(il).ple_conv1d->nb[1],
+                        k * layer_of(il).ple_conv1d->nb[0]));
         // this kernel keeps the file type, so cast it before it multiplies an f32 activation
         wk = ggml_reshape_1d(ctx0, wk, hc_dim);
         if (wk->type != GGML_TYPE_F32) {

@@ -2424,6 +2424,7 @@ struct llm_graph_context {
     int32_t chimera_n0 = -1;
     // sequences of the pass being built (-1 = the whole ubatch) and whether it runs on card 1's weight copies
     mutable int64_t chimera_n_seqs = -1;
+    mutable int64_t chimera_off    = 0;  // first ubatch row of the pass being built (row-indexed inputs the layer needs, e.g. the PLE rows)
     mutable bool    chimera_twin   = false;
     int64_t n_seqs_eff() const { return chimera_n_seqs >= 0 ? chimera_n_seqs : (int64_t) ubatch.n_seqs; }
     const llama_layer & layer_of(int il) const; // llama-chimera.cpp: layers[il], or card 1's copy while a data-parallel pass 1 is built
