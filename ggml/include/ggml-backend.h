@@ -493,6 +493,12 @@ extern "C" {
         uint32_t n_segments;
     };
 
+    // [CHIMERA] a NONE state with ne[j] == 2 on the holding device marks a chimera data-parallel pass: the pass runs on that
+    // device only, its matmuls stay NONE (no all-reduce), it writes into mirrored caches, and a SCALE node whose name starts
+    // with GGML_BACKEND_META_DP_MERGE turns its rows into a partial sum so that the next all-reduce mirrors them
+#define GGML_BACKEND_META_DP_MERGE "chimera_merge"
+    GGML_API bool ggml_backend_meta_split_state_is_dp(const struct ggml_backend_meta_split_state * ss);
+
     // function to assign split states for statically allocated tensors, compute tensor split states will be assigned to be compatible:
     typedef struct ggml_backend_meta_split_state(*ggml_backend_meta_get_split_state_t)(const struct ggml_tensor * tensor, void * userdata);
 

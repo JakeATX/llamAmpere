@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-chimera.h"
 
 void llama_model_qwen2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -69,6 +70,43 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     for (int il = 0; il < n_layer; ++il) {
+        if (llama_chimera_dp_layer(model, il)) {
+            // CHIMERA: a block of data-parallel layers, each card over the rows of its own sequences (llama-chimera.h)
+            int il_end = il;
+            while (il_end < n_layer && llama_chimera_dp_layer(model, il_end)) {
+                il_end++;
+            }
+            inpL = build_chimera_block(inpL, il, il_end, inp_attn, inp_pos,
+                [&](ggml_tensor * x, int jl, const llama_layer & lyr, llm_graph_input_attn_kv * sub, ggml_tensor * pos) -> ggml_tensor * {
+                    ggml_tensor * res_sa = x;
+                    ggml_tensor * c = build_norm(x, lyr.attn_norm, NULL, LLM_NORM_RMS, jl);
+                    cb(c, "attn_norm", jl);
+                    auto [Qc, Kc, Vc] = build_qkv(lyr, c, n_embd_head, n_head, n_head_kv, jl);
+                    Qc = build_rope(Qc, pos, jl);
+                    Kc = build_rope(Kc, pos, jl);
+                    cb(Qc, "Qcur", jl);
+                    cb(Kc, "Kcur", jl);
+                    cb(Vc, "Vcur", jl);
+                    c = build_attn(sub, lyr.wo, lyr.wo_b, lyr.wo_s, Qc, Kc, Vc, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), jl);
+                    ggml_tensor * ffn_in = ggml_add(ctx0, c, res_sa);
+                    cb(ffn_in, "ffn_inp", jl);
+                    c = build_norm(ffn_in, lyr.ffn_norm, NULL, LLM_NORM_RMS, jl);
+                    cb(c, "ffn_norm", jl);
+                    c = build_ffn(c,
+                            lyr.ffn_up,   NULL, lyr.ffn_up_s,
+                            lyr.ffn_gate, NULL, lyr.ffn_gate_s,
+                            lyr.ffn_down, NULL, lyr.ffn_down_s,
+                            NULL, LLM_FFN_SILU, LLM_FFN_PAR, jl);
+                    cb(c, "ffn_out", jl);
+                    c = ggml_add(ctx0, c, ffn_in);
+                    c = build_cvec(c, jl);
+                    cb(c, "l_out", jl);
+                    return c;
+                });
+            il = il_end - 1;
+            continue;
+        }
+
         ggml_tensor * inpSA = inpL;
 
         // norm

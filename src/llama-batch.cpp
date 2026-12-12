@@ -1,4 +1,5 @@
 #include "llama-batch.h"
+#include "llama-chimera.h"
 #include "llama-verify-ragged.h"
 
 #include "llama-impl.h"
@@ -664,6 +665,13 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
         if (split_on_grid(cur_idx)) {
             break;
         }
+    }
+
+    // [CHIMERA] rows of the sequences of card 0 first (stable: the order inside a sequence is kept)
+    if (llama_chimera_env() != nullptr) {
+        std::stable_partition(idxs.begin(), idxs.end(), [&](int32_t i) {
+            return batch.n_seq_id[i] == 1 && llama_chimera_seq_dev(batch.seq_id[i][0]) == 0;
+        });
     }
 
     return ubatch_add(idxs, idxs.size(), false);

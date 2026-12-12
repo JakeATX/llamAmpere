@@ -2999,6 +2999,10 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);
+        if (llama_chimera_active(model)) {
+            chimera_n0 = llama_chimera_dev0_rows(ubatch);
+            GGML_ASSERT(chimera_n0 >= 0 && "CHIMERA: the ubatch rows are not grouped by card (card-0 sequences first); run with -kvu (unified KV)");
+        }
     }
 
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {

@@ -3,6 +3,7 @@
 #include "llama-expmix.h"
 #include "llama-arch.h"
 #include "llama-batch.h"
+#include "llama-chimera.h"
 #include "llama-inklsa.h"
 #include "llama-lsa.h"
 #include "llama-hparams.h"
@@ -1517,6 +1518,11 @@ struct llm_graph_params {
             can_reuse_ubatch = ubatch.data && llm_graph_ubatch_row_groups(ubatch) == llm_graph_ubatch_row_groups(other.ubatch);
         }
 
+        // [CHIMERA] the rows of each card are baked into the graph
+        if (can_reuse_ubatch && model && llama_chimera_active(*model)) {
+            can_reuse_ubatch = llama_chimera_dev0_rows(ubatch) == llama_chimera_dev0_rows(other.ubatch);
+        }
+
         if (!can_reuse_ubatch) {
             return false;
         }
@@ -1807,7 +1813,7 @@ struct llm_graph_context {
     const float norm_eps;
     const float norm_rms_eps;
 
-    const int64_t n_tokens;
+    mutable int64_t n_tokens; // mutable: a CHIMERA data-parallel pass builds its layers over its own rows
     const int64_t n_outputs;
     const int32_t n_ctx_orig; // yarn
 
@@ -2396,6 +2402,13 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
+
+    // CHIMERA (llama-chimera.cpp): rows of the ubatch owned by card 0 (-1 = chimera off), and the data-parallel block builder:
+    // x [n_embd, n_tokens] mirrored in, layers [il0, il1) run once per card over that card's rows (layer_fn builds one layer
+    // from the weights and attention inputs it is handed), mirrored rows out
+    int32_t chimera_n0 = -1;
+    ggml_tensor * build_chimera_block(ggml_tensor * x, int il0, int il1, llm_graph_input_attn_kv * inp, ggml_tensor * inp_pos,
+            const std::function<ggml_tensor *(ggml_tensor *, int, const llama_layer &, llm_graph_input_attn_kv *, ggml_tensor *)> & layer_fn) const;
     // fork (Q4ARCH-G4): store-only KV inputs targeting a draft KV cache context
     llm_graph_input_attn_kv * build_attn_inp_kv_store(const llama_kv_cache_context * mctx_dft) const;
 

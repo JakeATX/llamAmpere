@@ -32,6 +32,19 @@ struct ggml_backend_meta_buffer_type;
 struct ggml_backend_meta_buffer;
 struct ggml_backend_meta;
 
+// [CHIMERA] helper declared in ggml-backend.h
+bool ggml_backend_meta_split_state_is_dp(const struct ggml_backend_meta_split_state * ss) {
+    if (ss->axis != GGML_BACKEND_SPLIT_AXIS_NONE) {
+        return false;
+    }
+    for (size_t j = 0; j < GGML_BACKEND_META_MAX_DEVICES; j++) {
+        if (ss->ne[j] == 2) {
+            return true;
+        }
+    }
+    return false;
+}
+
 const char * ggml_backend_meta_split_axis_name(enum ggml_backend_meta_split_axis split_axis) {
     switch (split_axis) {
         case GGML_BACKEND_SPLIT_AXIS_0:
@@ -1223,16 +1236,25 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (has_none_axis) {
             // if at least one NONE, then all other sources must be NONE with same dev or MIRRORED:
             GGML_ASSERT(all_axes_none_or_mirrored);
+            // [CHIMERA] a "DP" NONE state (ne[j] == 2 on the holding device) is a chimera data-parallel pass: the whole chain
+            // of the pass runs on one card with no synchronization (matmuls stay NONE) and writes its rows into mirrored caches
+            const bool chimera_dp = ggml_backend_meta_split_state_is_dp(&single_dev_ss);
+            if (chimera_dp && tensor->op == GGML_OP_SCALE && strncmp(tensor->name, GGML_BACKEND_META_DP_MERGE, strlen(GGML_BACKEND_META_DP_MERGE)) == 0) {
+                // the chimera merge: the holding card's rows become a partial sum (the other card adds zeros) and the
+                // all-reduce that follows leaves the rows mirrored on both cards
+                return {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
+            }
             if (tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID) {
                 // the synchronization pattern is to sync and restore MIRRORED after 2 matrix multiplications,
                 //   therefore if src1 is already NONE, then we should transition back to PARTIAL/MIRRORED
-                if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
+                if (!chimera_dp && src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
                     return {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
                 }
             } else if (tensor->op == GGML_OP_CPY) {
-                GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
+                GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (chimera_dp && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED));
             } else if (tensor->op == GGML_OP_SET_ROWS) {
-                GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
+                // [CHIMERA] a DP pass writes its own rows into a mirrored cache (each card keeps the rows of its own users)
+                GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (chimera_dp && src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED));
             } else if (tensor->op == GGML_OP_QSA_POOL_UPDATE) {
                 GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
             } else if (tensor->op == GGML_OP_SET || tensor->op == GGML_OP_ACC) {

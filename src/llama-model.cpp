@@ -637,6 +637,28 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
     }
 
+    // [CHIMERA] weights of a data-parallel layer live whole on one card (originals on card 0, the copy on card 1; NONE with
+    // ne[dev] == 2 marks the data-parallel flavor, see ggml_backend_meta_split_state_is_dp); its K/V cache is mirrored so each
+    // card keeps the rows of its own users
+    if (ud->model->chimera.on) {
+        int il_dp = -1;
+        bool is_cache = false;
+        if (tensor_name.compare(0, 4, "blk.") == 0) {
+            if (sscanf(tensor_name.c_str() + 4, "%d.", &il_dp) != 1) { il_dp = -1; }
+        } else if (tensor_name.compare(0, 9, "cache_k_l") == 0 || tensor_name.compare(0, 9, "cache_v_l") == 0) {
+            il_dp = atoi(tensor_name.c_str() + 9);
+            is_cache = true;
+        }
+        if (il_dp >= 0 && (size_t) il_dp < ud->model->chimera.dp.size() && ud->model->chimera.dp[il_dp]) {
+            if (is_cache) {
+                return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+            }
+            ggml_backend_meta_split_state ss = {GGML_BACKEND_SPLIT_AXIS_NONE, {0}, {1}, 1};
+            ss.ne[ud->model->chimera.twins.count(tensor) ? 1 : 0] = 2;
+            return ss;
+        }
+    }
+
     // EXL3 side vectors: .suh [K] scales the input of the weight W[K, N], .svh [N] its output (see build_lora_mm).
     // Every rule below is written for the weight, so a side vector takes its weight's name and reference tensor
     // and its axis is mapped afterwards: split on its only axis where it follows the weight's split axis, mirrored
@@ -2840,6 +2862,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
+    chimera_setup(); // CHIMERA: before any buffer is allocated (the split-state callback reads the policy)
+
     if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
         for (const auto & dev : devices) {
             ggml_backend_dev_props props;
@@ -3672,6 +3696,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
     load_arch_data_post();
+    chimera_make_twins(); // CHIMERA: the card-1 copies of the data-parallel layers' weights (no-op without the policy)
     if (llama_moe_nvme_enabled()) {
         llama_moe_nvme_setup(*this, ml); // fork (NVMETIER)
     }
