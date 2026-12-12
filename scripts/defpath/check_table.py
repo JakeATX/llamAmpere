@@ -23,6 +23,7 @@ from pathlib import Path
 # (pattern, default when unset), most specific first; X = the getenv value. First match wins.
 PATTERNS = [
     (r'if\s*\(\s*(!\s*X|X\s*==\s*nullptr)\s*\|\|[^)]*\)\s*\{?\s*return\s+(0|false)\s*;', 'OFF'),               # if (e == nullptr || e[0] == '\\0') { return 0; } (q4p-mu-lid.cu)
+    (r'if\s*\(\s*!X\s*\|\|\s*!\*X\s*\)\s*\{?\s*return\s+4096u\s*;', 'OFF'),                       # if (!e || !*e) { return 4096u; } (LLAMA_NK_KV_PAD_MIN: unset keeps the old 4096-cell floor = feature off)
     (r'if\s*\(\s*!X\s*\|\|\s*!\*X\s*\)\s*\{?\s*return\s+0', 'OFF'),                                    # if (!e || !*e) return 0
     (r'if\s*\(\s*!X\s*\|\|\s*!\*X\s*\)\s*\{?\s*return\s+(false|nullptr|\{\}|r)\s*;', 'OFF'),               # if (!e || !*e) return r; (empty selection list, e.g. q8tc.cu Q8TC_M1)
     (r'!\(\s*X\s*(!=\s*nullptr\s*)?&&\s*\*X\s*&&\s*(std::)?atoi\(X\)\s*!=\s*0\s*\)', 'OFF'),             # !(e && *e && atoi(e) != 0)
