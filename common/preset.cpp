@@ -148,9 +148,11 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 {"GGML_CUDA_LSA_AHEAD_GRAPHS", "2"}, {"GGML_CUDA_AIF_STAGED_GEMM", "1"},
                 // 8D-NGRAM15: cap the hybrid 4-gram relay span at 15 tokens (default 31). On 8dense the 24/32-wide rounds
                 // measured ~1.0 / ~1.9 s each (verify + "other" time; width-3 rounds ~48 ms); cause not isolated. Spec decode,
-                // same output distribution. Gate G8b (LMX8G, ABBA 6 seeds ~100K 5,120 tok, HOME 3090 Ti hard 8,192 MiB, together with ub 768): decode 60.35 -> 62.54 tok/s (+3.6%) on the seeds
-                // valid in both arms (rag 2, rag 5, agentic 6), acceptance within 0.01; old coding seed 1 ran 33.7 tok/s on
-                // 157 ms rounds (new 66.3). 2,048-token screen, cap alone: +3.1%. Kill switch: LLAMA_SPEC_HYBRID_NGRAM_MAX=31.
+                // same output distribution. Gate G8c (LMX8G, cap alone vs 7b3bd8776, ABBA 2 visits per arm, 6 q88v2 seeds ~100K,
+                // 5,120-token replies, HOME 3090 Ti 350 W held to a hard 8,192 MiB card): seeds valid in both arms rag 2 / rag 5 /
+                // agentic 3 / agentic 6 = +5.2 / +0.2 / +10.9 / +9.8% (mean 60.94 -> 64.93 tok/s; replies differ at temp 1, agentic
+                // acceptance +0.03, so treat the size as rough: not slower on any seed). Peak 7,665 -> 7,663 MiB, ctx 204,800.
+                // Kill switch: LLAMA_SPEC_HYBRID_NGRAM_MAX=31.
                 {"LLAMA_SPEC_HYBRID_NGRAM_MAX", "15"}
             }
         };
