@@ -2563,15 +2563,15 @@ static void common_params_fit_impl(
                 // the user's -c to the largest value that keeps every expert on the GPU, warn) | refuse (stop with the -c that would fit).
                 // Only acts when -c is set by the user, the expert type has no fast CPU kernel and the stock placement does not fit.
                 const std::string user_c_policy = common_get_env("LLAMA_FIT_USER_C_EXPERTS");
-                if (user_c_policy == "shrink" || user_c_policy == "refuse") {
+                if (!n_ctx_auto && (user_c_policy == "shrink" || user_c_policy == "refuse")) {  // only a user-set -c (not -c 0 / auto)
                     uint32_t k = keep_units.load();
                     if (keep_sig.load() != hint_sig) {
-                        k = search(std::max<uint32_t>(1, (8192u * n_seq_ctx + step - 1) / step), hi_units);
+                        k = search(std::max<uint32_t>(1, (uint32_t) std::min<uint64_t>(((uint64_t) std::max<uint64_t>(8192ull * n_seq_ctx, n_ctx_min_total) + step - 1) / step, UINT32_MAX)), hi_units);  // floor: 8192/slot and --fit-ctx
                         keep_units.store(k); keep_sig.store(hint_sig);
                     }
                     if (user_c_policy == "refuse") {
                         restore_extra();
-                        throw common_params_fit_exception(string_format("-c %" PRIu32 " (%" PRIu32 " slots) leaves no room for every expert on the GPU and "
+                        throw common_params_fit_no_room(string_format("-c %" PRIu32 " (%" PRIu32 " slots) leaves no room for every expert on the GPU and "
                             "LLAMA_FIT_USER_C_EXPERTS=refuse; %s (LLAMA_FIT_USER_C_EXPERTS=keep spills expert layers to system RAM, much slower)",
                             cparams->n_ctx, n_seq_ctx, k ? string_format("use -c %u or less (about %u tokens per slot) or fewer slots (-np)", k * step, k * step / std::max<uint32_t>(1, n_seq_ctx)).c_str()
                                                          : "use a smaller -c or fewer slots (-np)"));
