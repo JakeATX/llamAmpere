@@ -5,6 +5,7 @@
 #include "../src/llama-grammar.h"
 #include "../src/llama-vocab.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
