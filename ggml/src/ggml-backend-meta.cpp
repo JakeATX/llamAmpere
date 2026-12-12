@@ -1251,6 +1251,13 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                     return {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
                 }
             } else if (tensor->op == GGML_OP_CPY) {
+                if (!(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (chimera_dp && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED))) {
+                    // [CHIMERA] name the offending copy (its destination is not NONE / mirrored) before the assert aborts
+                    const ggml_tensor * d = tensor->src[1];
+                    const ggml_tensor * dv = d != nullptr && d->view_src != nullptr ? d->view_src : d;
+                    GGML_LOG_ERROR("%s: [CHIMERA] CPY '%s' dst '%s' (view of '%s') axis %d, src '%s' axis %d, chimera_dp %d\n", __func__, tensor->name,
+                            d ? d->name : "?", dv ? dv->name : "?", (int) src_ss[1].axis, tensor->src[0] ? tensor->src[0]->name : "?", (int) src_ss[0].axis, (int) chimera_dp);
+                }
                 GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (chimera_dp && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED));
             } else if (tensor->op == GGML_OP_SET_ROWS) {
                 // [CHIMERA] a DP pass writes its own rows into a mirrored cache (each card keeps the rows of its own users)
