@@ -9467,7 +9467,7 @@ static bool llm_graph_sj_pair_split_applies(const ggml_tensor * q, int64_t g, si
 
 // SJKV128-HALF (default on; LLAMA_SJKV_HALF=0 = off): mark each decode-split node with its half (ggml-inksj.h), so a backend
 // may read and multiply only that half's 128 channels of the pair records (the two split nodes otherwise both read every record
-// whole). Lossless: same PPL, 6-seed ABBA pass; the SJ attention kernel drops 241 -> 157 regs (2 -> 3 CTA/SM), -34% per call.
+// whole). Lossless: same PPL, 6-seed ABBA pass; the SJ attention kernel drops 241 -> 157 regs (more CTAs per SM), -34% per call.
 static bool llm_graph_sj_half_enabled() {
     static const bool on = [] {
         const char * e = getenv("LLAMA_SJKV_HALF");
@@ -9890,7 +9890,7 @@ ggml_tensor * llm_graph_context::build_attn(
                 const int epoch = ggml_log_once_epoch();
                 if (told.exchange(epoch) != epoch) {
                     LLAMA_LOG_WARN("%s: SJKV128 decode split engaged: %lld-row pair nodes run as two GQA-%lld nodes "
-                            "(LLAMA_SJKV_PAIR_SPLIT=0 = off), half nodes %s (LLAMA_SJKV_HALF)\n", __func__, (long long) T,
+                            "(LLAMA_SJKV_PAIR_SPLIT=0 = off), half nodes %s (LLAMA_SJKV_HALF=0 = off)\n", __func__, (long long) T,
                             (long long) g, llm_graph_sj_half_enabled() ? "on" : "off");
                 }
             } else {
