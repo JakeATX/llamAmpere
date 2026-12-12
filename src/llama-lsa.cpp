@@ -365,7 +365,7 @@ struct lsa_adapt_state {
     // Runtime tracking (updated only when !is_reserve)
     std::array<lsa_adapt_stream_state, LLAMA_LSA_MAX_STREAMS> streams = {};
     int64_t cached_free      = -1;
-    int64_t baseline_free    = -1; // post-compute steady-state free VRAM sampled on first non-reserve graph
+    int64_t baseline_free    = -1; // free VRAM sampled on first non-reserve graph (before first-prefill pool growth)
     std::chrono::steady_clock::time_point last_vram_poll = {};
     bool    has_vram_poll    = false;
     bool    has_baseline     = false;
@@ -488,9 +488,11 @@ void llama_lsa_adapt_begin_graph(bool is_reserve) {
         it->second.cached_free    = free_bytes;
         it->second.last_vram_poll = now;
         it->second.has_vram_poll  = true;
-        if (!it->second.has_baseline && !env_override && free_bytes >= 0) {
-            it->second.baseline_free = free_bytes;
-            it->second.has_baseline  = true;
+        if (!it->second.has_baseline && !env_override) {
+            if (free_bytes > 0) {
+                it->second.baseline_free = free_bytes;
+            }
+            it->second.has_baseline = true;
         }
     }
 }
@@ -528,17 +530,11 @@ int64_t llama_lsa_adapt_eval(const llama_lsa_config & cfg, int64_t n_kv, bool is
         }
     }
 
-    // Calibrate the live VRAM pressure band against the post-compute steady-state baseline_free so a
-    // tightly-fitted card starts at p_vram == 0.0 (true start-max) and reacts only when free VRAM drops
-    // below its post-compute baseline.
+    // Calibrate the live VRAM pressure band against the initial non-reserve baseline minus expected CUDA
+    // temp-pool / workspace growth so normal prefill pool growth stays at p_vram == 0.0.
     int64_t eff_reserve = reserve_bytes;
     int64_t eff_span    = span_bytes;
-    if (baseline_free >= 0) {
-        const int64_t raw_high = reserve_bytes <= INT64_MAX - span_bytes ? reserve_bytes + span_bytes : INT64_MAX;
-        const int64_t eff_high = std::min(baseline_free, raw_high);
-        eff_reserve            = std::min(reserve_bytes, eff_high / 2);
-        eff_span               = std::max<int64_t>(0, eff_high - eff_reserve);
-    }
+    llama_lsa_adapt_vram_band(reserve_bytes, span_bytes, baseline_free, &eff_reserve, &eff_span);
 
     llama_lsa_adapt_in in;
     in.kv_size             = kv_size;

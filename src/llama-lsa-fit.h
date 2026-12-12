@@ -381,3 +381,23 @@ static inline llama_lsa_adapt_out llama_lsa_adapt_keep(const llama_lsa_adapt_in 
     }
     return out;
 }
+
+// Calibrate the live VRAM pressure band (eff_reserve, eff_span) against the sampled baseline_free.
+// Subtracts up to 256 MiB (capped at baseline_free/2) of expected CUDA temp-pool / cuBLAS workspace growth
+// so normal first-prefill pool growth on a tightly-fitted card stays at p_vram == 0.0, while genuine external
+// VRAM pressure below (eff_high) smoothly ramps p_vram from 0.0 to 1.0 at eff_reserve.
+static inline void llama_lsa_adapt_vram_band(int64_t reserve_bytes, int64_t span_bytes, int64_t baseline_free,
+        int64_t * eff_reserve_out, int64_t * eff_span_out) {
+    int64_t eff_reserve = std::max<int64_t>(0, reserve_bytes);
+    int64_t eff_span    = std::max<int64_t>(0, span_bytes);
+    if (baseline_free > 0) {
+        const int64_t raw_high   = eff_reserve <= INT64_MAX - eff_span ? eff_reserve + eff_span : INT64_MAX;
+        const int64_t pool_slack = std::min<int64_t>(256ll << 20, baseline_free / 2);
+        const int64_t adj_base   = std::max<int64_t>(0, baseline_free - pool_slack);
+        const int64_t eff_high   = std::min(adj_base, raw_high);
+        eff_reserve              = std::min(eff_reserve, eff_high / 2);
+        eff_span                 = std::max<int64_t>(0, eff_high - eff_reserve);
+    }
+    if (eff_reserve_out) { *eff_reserve_out = eff_reserve; }
+    if (eff_span_out)    { *eff_span_out    = eff_span; }
+}

@@ -603,6 +603,21 @@ int main() {
         in.free_bytes = 0; // extreme pressure: hard floor still holds
         const auto r_zero = llama_lsa_adapt_keep(in);
         CHECK(r_zero.p_vram == 1.0 && r_zero.keep_lr == 51072);
+
+        // Baseline calibration (llama_lsa_adapt_vram_band): tight RESIDENT=auto card with baseline_free = 512 MiB
+        // absorbs up to 256 MiB of CUDA temp-pool growth at p_vram == 0.0, then smoothly shrinks down to 128 MiB.
+        int64_t eff_res = 0, eff_span = 0;
+        llama_lsa_adapt_vram_band(256ll * MiB, 1024ll * MiB, 512ll * MiB, &eff_res, &eff_span);
+        CHECK(eff_res == 128ll * MiB && eff_span == 128ll * MiB);
+        in.reserve_bytes       = eff_res;
+        in.pressure_span_bytes = eff_span;
+        in.free_bytes          = 400ll * MiB; // 112 MiB pool growth after first prefill: still p_vram == 0.0
+        CHECK(llama_lsa_adapt_keep(in).p_vram == 0.0);
+        in.free_bytes          = 192ll * MiB; // external pressure: midpoint -> p_vram == 0.5
+        const auto r_ext = llama_lsa_adapt_keep(in);
+        CHECK(r_ext.p_vram > 0.49 && r_ext.p_vram < 0.51 && r_ext.keep_lr > 51072);
+        in.free_bytes          = 128ll * MiB; // floor
+        CHECK(llama_lsa_adapt_keep(in).p_vram == 1.0 && llama_lsa_adapt_keep(in).keep_lr == 51072);
     }
     // 3. Partial on-card residency (12 GB card, 131K resident tokens on 262K ctx), smooth crossing at res (M1), and edge cases:
     {
