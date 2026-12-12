@@ -5485,6 +5485,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             const bool fused_rot = sj_kvarn_pending.fused_rot;
             ggml_tensor * wush_ao = sj_kvarn_pending.wush_ao; // EXPERIMENTAL WUSH-KV layer (fused_rot is off then)
             const bool inksj = sj_kvarn_pending.inksj;
+            const int half_side = sj_kvarn_pending.half_side;
             // the INKKV multi-sequence far node: one LSE leaf per stream node, joined [H, T/ns, ns] below (the in-order
             // schedule runs every node before the merge that reads them, as the one-stream LSE)
             const bool want_lse = lsa_lse_req;
@@ -5552,6 +5553,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 }
                 if (inksj) {
                     ggml_flash_attn_ext_set_inksj(c); // as the one-stream node (pair-packed Inkling heads)
+                }
+                if (half_side >= 0) {
+                    ggml_flash_attn_ext_set_sj_half(c, half_side); // SJKV128-HALF (ggml-inksj.h)
                 }
                 if (tree_mask) {
                     ggml_flash_attn_ext_set_mask_arbitrary(c);
@@ -5719,9 +5723,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             ggml_tensor * wush_ao = sj_kvarn_pending.wush_ao;
             const bool inksj = sj_kvarn_pending.inksj;
             const bool kunrot = sj_kvarn_pending.kunrot;
+            const int half_side = sj_kvarn_pending.half_side;
             sj_kvarn_pending = {};
             if (inksj) {
                 ggml_flash_attn_ext_set_inksj(cur); // INKKV: pair-packed Inkling heads (ggml-inksj.h)
+            }
+            if (half_side >= 0) {
+                ggml_flash_attn_ext_set_sj_half(cur, half_side); // SJKV128-HALF: decode-split half node (ggml-inksj.h)
             }
             if (!kv_rows && q->ne[1] == (int64_t) ubatch.n_tokens && q->ne[3] == 1) {
                 // [POSTREV4] GGML_SJKVARN_MU_SPLIT (0 = no hint unless the flag is on)
@@ -9351,6 +9359,16 @@ static bool llm_graph_sj_pair_split_applies(const ggml_tensor * q, int64_t g, si
     return on && 2*g > 8 && g <= 8 && q->ne[2] <= 8*(int64_t) std::max<size_t>(1, n_kv_streams);
 }
 
+// SJKV128-HALF (opt-in, LLAMA_SJKV_HALF=1): mark each decode-split node with its half (ggml-inksj.h), so a backend may read
+// and multiply only that half's 128 channels of the pair records (the two split nodes otherwise both read every record whole).
+static bool llm_graph_sj_half_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SJKV_HALF");
+        return e && *e && atoi(e) != 0;
+    }();
+    return on;
+}
+
 // INKPREFILL (ggml-inksjd128.h): tell the backend the heads of the SJ-KVaRN FA node(s) behind cur are packed D128 pairs
 // (CUDA runs prompt batches at D 128). One FA node per KV stream: multi-stream builds join them with CONCAT. kunrot =
 // LLAMA_INKKV_KUNROT (Inkling only): fused KUNROT nodes (flagged) get the D128 marker too (its expand then skips the K
@@ -9750,6 +9768,7 @@ ggml_tensor * llm_graph_context::build_attn(
                     qs = ggml_reshape_3d(ctx0, ggml_cont(ctx0, qs), q4->ne[0], g*P, T);
                     sj_kvarn_pending = pending; // build_attn_mha consumes it: both nodes read the same records
                     sj_kvarn_pending.inksj = false; // one kind of padded head per node: not the [q, 0] / [0, q] pair-packed marker
+                    sj_kvarn_pending.half_side = llm_graph_sj_half_enabled() ? side : -1; // SJKV128-HALF (opt-in)
                     ggml_tensor * os = build_attn_mha(qs, k, v, nullptr, kq_mask, nullptr, nullptr, nullptr, lsa_n_kv_max, kq_scale, il);
                     o[side] = ggml_reshape_4d(ctx0, ggml_is_contiguous(os) ? os : ggml_cont(ctx0, os), q4->ne[0], g, P, T);
                 }
@@ -9761,7 +9780,8 @@ ggml_tensor * llm_graph_context::build_attn(
                 const int epoch = ggml_log_once_epoch();
                 if (told.exchange(epoch) != epoch) {
                     LLAMA_LOG_WARN("%s: SJKV128 decode split engaged: %lld-row pair nodes run as two GQA-%lld nodes "
-                            "(LLAMA_SJKV_PAIR_SPLIT=0 = off)\n", __func__, (long long) T, (long long) g);
+                            "(LLAMA_SJKV_PAIR_SPLIT=0 = off), half nodes %s (LLAMA_SJKV_HALF)\n", __func__, (long long) T,
+                            (long long) g, llm_graph_sj_half_enabled() ? "on" : "off");
                 }
             } else {
                 cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, lsa_n_kv_max, kq_scale, il);
