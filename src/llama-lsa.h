@@ -234,6 +234,11 @@ struct llama_lsa_config {
     bool        resident_keep_fit = false; // LLAMA_LSA_RESIDENT_LOWER_KEEP=1 (old name _KEEP_FIT; auto, opt-in, lossy): if the auto share is
                                     // below one row's read set, cap the keep fraction so the read set fits the slots
     double      resident_keep_min = 0.25; // LLAMA_LSA_RESIDENT_KEEP_MIN: the cap never goes under this fraction
+    bool        adapt             = false; // LLAMA_LSA_ADAPT=1 (opt-in, default off): start-max / shrink-to-floor runtime keep controller;
+                                    // starts at max on-card keep, smoothly gives back under depth or VRAM pressure, never below keep_min_cells
+    int64_t     keep_min_cells    = 0;     // LLAMA_LSA_KEEP_MIN_CELLS: hard floor in cells (default 51072 when LLAMA_LSA_ADAPT=1, 0 otherwise;
+                                    // also enforces a cell floor on LLAMA_LSA_RESIDENT_LOWER_KEEP when > 0)
+    int64_t     keep_max_cells    = 0;     // LLAMA_LSA_KEEP_MAX_CELLS: optional ceiling on start-max long-range keep cells (0 = auto from VRAM/residency)
     bool        resident_stage_auto = true; // LLAMA_LSA_RESIDENT_AUTO_STAGE (auto, default 1): when auto keeps a slot pool
                                     // below one step's read set, size the record-page stage for the excess; an explicit
                                     // GGML_CUDA_LSA_RESIDENT_STAGE wins (auto stage then off)
@@ -289,6 +294,18 @@ uint64_t llama_lsa_graph_gen();
 void   llama_lsa_set_keep_cap(double frac, int64_t cells);
 double llama_lsa_keep_cap_frac();
 int64_t llama_lsa_keep_cap_cells();
+
+// LLAMA_LSA_ADAPT=1: per-KV-cache runtime start-max / shrink-to-floor controller.
+// init() registers the cache's context capacity, on-card resident tokens, VRAM reserve/span, and KV devices,
+// and logs both on-card resident tokens and initial attended keep cells.
+// eval() resolves keep_lr for the current n_kv and live VRAM pressure (logging on shrink/change when !is_reserve).
+// resolve_keep_lr() is the single keep resolver for graph builds (adaptive when cfg.adapt, legacy otherwise);
+// returns false if the layer should stay dense, true with *keep_lr_out set if sparse.
+void    llama_lsa_adapt_init(const void * ctx_key, int64_t kv_size, int64_t resident_tokens,
+        int64_t reserve_bytes, int64_t span_bytes, const ggml_backend_dev_t * devs, size_t n_devs);
+void    llama_lsa_adapt_begin_graph(bool is_reserve);
+int64_t llama_lsa_adapt_eval(const llama_lsa_config & cfg, int64_t n_kv, bool is_reserve);
+bool    llama_lsa_resolve_keep_lr(const llama_lsa_config & cfg, int il, int64_t n_kv, bool is_reserve, int64_t * keep_lr_out);
 
 // LLAMA_LSA_RESIDENT=auto: compute buffer bytes a memory-check pass (no_alloc context) measured for a device (largest
 // seen per device); the real context's resident sizing uses it instead of the default reserve (llama_lsa_resident_reserve).

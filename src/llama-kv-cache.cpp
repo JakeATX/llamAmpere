@@ -613,6 +613,9 @@ llama_kv_cache::llama_kv_cache(
     };
     std::vector<lsa_auto_layer> lsa_auto;
     std::map<ggml_backend_dev_t, ggml_context_ptr> lsa_auto_ctx;
+    int64_t lsa_res_tokens_min      = -1; // minimum on-card resident tokens across LSA resident layers (-1 = whole kv_size on card)
+    int64_t lsa_adapt_reserve_bytes = 0;  // VRAM reserve for LLAMA_LSA_ADAPT=1
+    int64_t lsa_adapt_span_bytes    = 0;  // VRAM headroom span for LLAMA_LSA_ADAPT=1
     auto lsa_auto_defer = [&](uint32_t il, ggml_backend_dev_t dev, ggml_backend_buffer_type_t card_buft, void * get_type, bool page,
             size_t stride, uint32_t heads) -> ggml_context * {
         auto it = lsa_auto_ctx.find(dev);
@@ -1519,7 +1522,8 @@ llama_kv_cache::llama_kv_cache(
                     const int64_t kv = (int64_t) sj_kvarn_n_groups*sj_kvarn.group;
                     const double fs = lc.keep_frac_sched(kv);
                     const double f  = fs >= 0.0 ? fs : lc.keep_frac_for((int) il);
-                    const int64_t need = std::min<int64_t>(kv, (f > 0.0 ? (int64_t) (f*kv) : lc.keep) + lc.window + lc.sinks);
+                    const int64_t need_keep = lc.adapt ? lc.keep_min_cells : (f > 0.0 ? (int64_t) (f*kv) : lc.keep);
+                    const int64_t need = std::min<int64_t>(kv, need_keep + lc.window + lc.sinks);
                     const int64_t have = (int64_t) std::min(groups, sj_kvarn_n_groups)*sj_kvarn.group;
                     if (have < sj_kvarn_n_groups*(int64_t) sj_kvarn.group && 4*have < 5*need && llama_log_once(said)) {
                         LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT: %lld cells of slots per layer vs >= %lld cells one decode row reads at full context "
@@ -1551,6 +1555,10 @@ llama_kv_cache::llama_kv_cache(
                         body_ctx = defer_ctx;
                     } else if (page_buft) {
                         lsa_res_check(groups, 128);
+                        if (groups < sj_kvarn_n_groups) {
+                            const int64_t rt = (int64_t) groups * sj_kvarn.group;
+                            lsa_res_tokens_min = lsa_res_tokens_min < 0 ? rt : std::min(lsa_res_tokens_min, rt);
+                        }
                         body_ctx = ctx_for_buft(page_buft);
                         const double slot_mib = (double) std::min(groups, sj_kvarn_n_groups)*rb*hparams.n_head_kv(il)/(1024.0*1024.0);
                         const double body_mib = (double) sj_kvarn_n_groups*rb*hparams.n_head_kv(il)/(1024.0*1024.0);
@@ -1573,6 +1581,10 @@ llama_kv_cache::llama_kv_cache(
                         body_ctx = defer_ctx;
                     } else if (strip_buft) {
                         lsa_res_check(groups, 16);
+                        if (groups < sj_kvarn_n_groups) {
+                            const int64_t rt = (int64_t) groups * sj_kvarn.group;
+                            lsa_res_tokens_min = lsa_res_tokens_min < 0 ? rt : std::min(lsa_res_tokens_min, rt);
+                        }
                         body_ctx = ctx_for_buft(strip_buft);
                         const double strip_mib = (double) groups*(sj_kvarn.group/16)*hparams.n_head_kv(il)*4192/(1024.0*1024.0);
                         const double body_mib  = (double) sj_kvarn_n_groups*rb*hparams.n_head_kv(il)/(1024.0*1024.0);
@@ -1910,12 +1922,15 @@ llama_kv_cache::llama_kv_cache(
             const int64_t kv = (int64_t) sj_kvarn_n_groups*sj_kvarn.group;
             const double fs = lc.keep_frac_sched(kv);
             const double f  = fs >= 0.0 ? fs : lc.keep_frac_for((int) e0.il);
-            const int64_t need = std::min<int64_t>(kv, (f > 0.0 ? (int64_t) (f*kv) : lc.keep) + lc.window + lc.sinks);
+            const int64_t need_keep = lc.adapt ? lc.keep_min_cells : (f > 0.0 ? (int64_t) (f*kv) : lc.keep);
+            const int64_t need = std::min<int64_t>(kv, need_keep + lc.window + lc.sinks);
             in.need_share = std::min(1.0, 1.25*(double) need/(double) std::max<int64_t>(1, kv));
-            in.keep_fit    = lc.resident_keep_fit;
-            in.keep_min    = lc.resident_keep_min;
-            in.keep_now    = std::min(1.0, (f > 0.0 ? f*kv : (double) lc.keep)/(double) std::max<int64_t>(1, kv));
-            in.fixed_share = (double) (lc.window + lc.sinks)/(double) std::max<int64_t>(1, kv);
+            in.keep_fit       = lc.resident_keep_fit;
+            in.keep_min       = lc.resident_keep_min;
+            in.keep_min_cells = lc.keep_min_cells;
+            in.kv_size        = kv;
+            in.keep_now       = std::min(1.0, (double) need_keep/(double) std::max<int64_t>(1, kv));
+            in.fixed_share    = (double) (lc.window + lc.sinks)/(double) std::max<int64_t>(1, kv);
         }
         using set_stage_fn = void (*)(uint32_t);
         auto * set_stage = reinterpret_cast<set_stage_fn>(ggml_backend_reg_get_proc_address(
@@ -1980,7 +1995,11 @@ llama_kv_cache::llama_kv_cache(
             (res_buft ? (double) r.card_bytes : (double) in.body_bytes)/MiB, res_buft ? in.body_bytes/MiB : 0.0);
         if (res_buft) {
             lsa_auto_host_used += in.body_bytes;
+            const int64_t rt = (int64_t) groups * sj_kvarn.group;
+            lsa_res_tokens_min = lsa_res_tokens_min < 0 ? rt : std::min(lsa_res_tokens_min, rt);
         }
+        lsa_adapt_reserve_bytes = std::max(lsa_adapt_reserve_bytes, rv.reserve_bytes);
+        lsa_adapt_span_bytes    = std::max(lsa_adapt_span_bytes, in.body_bytes);
         lsa_auto_any_res = lsa_auto_any_res || res_buft != nullptr;
         alloc_list.emplace_back(res_buft ? res_buft : e0.card_buft, std::move(dctx));
     }
@@ -2019,6 +2038,51 @@ llama_kv_cache::llama_kv_cache(
             }
 
             LLAMA_LOG_INFO("%s: TurboQuant rotation matrices initialized (128x128)\n", __func__);
+        }
+    }
+
+    // LLAMA_LSA_ADAPT=1 (opt-in): initialize the per-KV-cache runtime start-max / shrink-to-floor keep controller
+    if (!ctxs_bufs.no_alloc && !sj_kvarn_swa && llama_lsa_cfg().mode != llama_lsa_config::OFF && llama_lsa_cfg().adapt) {
+        const auto & lc = llama_lsa_cfg();
+        bool has_lsa_layer = false;
+        for (const auto & layer : layers) {
+            if (lc.layer_enabled((int) layer.il) && (lc.mapless_probe() || llama_lsa_map_has_layer((int) layer.il))) {
+                has_lsa_layer = true;
+                break;
+            }
+        }
+        if (has_lsa_layer) {
+            std::vector<ggml_backend_dev_t> gpu_devs;
+            for (const auto & [buft, _] : alloc_list) {
+                ggml_backend_dev_t d = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+                if (d && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+                        std::find(gpu_devs.begin(), gpu_devs.end(), d) == gpu_devs.end()) {
+                    gpu_devs.push_back(d);
+                }
+            }
+            const int64_t adapt_kv = (int64_t) kv_size;
+            int64_t res_per_stream = lsa_res_tokens_min;
+            if (res_per_stream > 0 && sj_kvarn_paged && !sj_kvarn_shared_pool && n_stream > 1) {
+                res_per_stream /= (int64_t) n_stream;
+            }
+            const int64_t adapt_res = res_per_stream > 0 ? std::min(res_per_stream, adapt_kv) : adapt_kv;
+            if (lsa_adapt_reserve_bytes <= 0) {
+                constexpr double MiB = 1024.0 * 1024.0;
+                int64_t measured = 0;
+                for (ggml_backend_dev_t d : gpu_devs) {
+                    measured = std::max(measured, llama_lsa_measured_compute(d));
+                }
+                const auto rv = llama_lsa_resident_reserve((int64_t) (lc.resident_reserve_mib * MiB),
+                    (int64_t) (lc.resident_compute_mib * MiB), lc.resident_reserve_set, lc.resident_compute_set,
+                    measured, lc.resident_margin_mib >= 0.0 ? (int64_t) (lc.resident_margin_mib * MiB) : -1);
+                lsa_adapt_reserve_bytes = rv.reserve_bytes;
+            }
+            if (lsa_adapt_span_bytes <= 0) {
+                lsa_adapt_span_bytes = (int64_t) (size_k_bytes() + size_v_bytes());
+            }
+            lsa_adapt_span_bytes = std::max<int64_t>(512ll << 20, std::min<int64_t>(4096ll << 20, lsa_adapt_span_bytes));
+            llama_lsa_adapt_init(this, adapt_kv, adapt_res, lsa_adapt_reserve_bytes, lsa_adapt_span_bytes,
+                    gpu_devs.data(), gpu_devs.size());
         }
     }
 

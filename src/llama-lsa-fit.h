@@ -37,6 +37,8 @@ struct llama_lsa_resident_fit_in {
     bool    keep_fit     = false;
     double  keep_now     = 0.0;   // keep fraction of the full context the pick uses now (absolute keep: keep/kv)
     double  keep_min     = 0.25;
+    int64_t keep_min_cells = 0;   // optional hard floor in cells for keep_fit (0 = fractional keep_min only)
+    int64_t kv_size      = 0;     // full context cells, used to convert keep_min_cells into a fraction floor
     double  fixed_share  = 0.0;   // (sinks + window)/kv: cells every row reads regardless of keep
     // Auto stage (record pages, LLAMA_LSA_RESIDENT_AUTO_STAGE, default on under auto): when the slot pool is kept below
     // one step's read set (thrash), size one on-card stage per buffer for the records past the slots. Its records are
@@ -118,7 +120,11 @@ static inline llama_lsa_resident_fit_out llama_lsa_resident_fit(const llama_lsa_
     char fitbuf[160] = "";
     double need = in.need_share;
     if (in.keep_fit && s < need && in.keep_now > 0.0) {
-        const double kmin = std::min(in.keep_now, std::max(0.0, in.keep_min));
+        double kmin_base = std::max(0.0, in.keep_min);
+        if (in.keep_min_cells > 0 && in.kv_size > 0) {
+            kmin_base = std::max(kmin_base, std::min(1.0, (double) in.keep_min_cells/(double) in.kv_size));
+        }
+        const double kmin = std::min(in.keep_now, kmin_base);
         const double kfit = std::max(kmin, std::min(in.keep_now, s/1.25 - in.fixed_share));
         if (kfit < in.keep_now) {
             out.keep_cap = kfit;
@@ -219,5 +225,120 @@ inline llama_lsa_resident_reserve_out llama_lsa_resident_reserve(int64_t def_res
     }
     out.compute_bytes = std::min(out.compute_bytes, out.reserve_bytes);
     out.margin_bytes  = out.reserve_bytes - out.compute_bytes;
+    return out;
+}
+
+// Runtime start-max / shrink-to-floor LSA keep controller (LLAMA_LSA_ADAPT=1, opt-in).
+// Pure function (no ggml, no I/O) so tests/test-lsa-resident-fit.cpp can verify every regime directly.
+//
+// Design:
+//   - Starts at the maximum long-range keep supported by on-card residency (start-max).
+//   - Smoothly gives back attended keep cells as context depth (n_kv) grows toward kv_size OR as live device
+//     free VRAM drops toward reserve_bytes (same start-high / give-back pattern as dynamic-ub KV-loan).
+//   - Enforces a hard floor in cells (keep_floor, default 51,072): keep_lr never drops below keep_floor.
+//   - Quantizes (keep_lr - keep_floor) down in clean steps (step_cells) so graph shapes do not churn every token.
+struct llama_lsa_adapt_in {
+    int64_t kv_size             = 0;     // full context capacity in cells
+    int64_t n_kv                = 0;     // current attended context length in cells
+    int64_t resident_tokens     = 0;     // on-card resident KV tokens (<= 0 means whole kv_size on card)
+    int64_t sinks               = 128;   // always-kept sink cells
+    int64_t window              = 8192;  // always-kept recent window cells
+    int64_t keep_floor          = 51072; // hard floor on long-range keep cells (never drops below this)
+    int64_t keep_ceil           = 0;     // optional ceiling on starting long-range keep cells (0 = auto from resident_tokens)
+    int64_t step_cells          = 4096;  // quantization step above keep_floor (<= 1 = no quantization)
+    int64_t free_bytes          = -1;    // live device free VRAM in bytes (< 0 = unknown, depth-only)
+    int64_t reserve_bytes       = 0;     // target VRAM reserve floor (at or below this, VRAM pressure = 1.0)
+    int64_t pressure_span_bytes = 0;     // headroom band above reserve_bytes over which VRAM pressure ramps 0 -> 1
+};
+
+struct llama_lsa_adapt_out {
+    int64_t      keep_lr        = 0;       // resolved long-range keep cells (always >= max(0, keep_floor))
+    int64_t      keep_start     = 0;       // starting max long-range keep cells for this residency/ceiling
+    int64_t      attended_cells = 0;       // effective attended cells (n_kv if dense, else sinks + window + keep_lr)
+    bool         dense          = false;   // true when n_kv <= sinks + window + keep_lr (no sparsity needed)
+    double       p_depth        = 0.0;     // depth pressure in [0, 1]
+    double       p_vram         = 0.0;     // VRAM pressure in [0, 1]
+    const char * reason         = "dense"; // "dense" | "start_max" | "depth" | "vram" | "depth+vram" | "floor"
+};
+
+static inline llama_lsa_adapt_out llama_lsa_adapt_keep(const llama_lsa_adapt_in & in) {
+    llama_lsa_adapt_out out;
+    const int64_t kv_size    = std::max<int64_t>(0, in.kv_size);
+    const int64_t n_kv       = std::max<int64_t>(0, in.n_kv);
+    const int64_t sinks      = std::max<int64_t>(0, in.sinks);
+    const int64_t window     = std::max<int64_t>(0, in.window);
+    const int64_t keep_floor = std::max<int64_t>(0, in.keep_floor);
+    const int64_t fixed      = sinks <= INT64_MAX - window ? sinks + window : INT64_MAX;
+    const int64_t res        = (in.resident_tokens > 0 && kv_size > 0)
+                                   ? std::min(in.resident_tokens, kv_size)
+                                   : kv_size;
+
+    // When n_kv exceeds on-card resident capacity, swapping is active: cap the starting keep so one
+    // decode step's 1.25x read set fits inside the resident slots (never dropping below keep_floor).
+    const bool    swapping       = res > 0 && n_kv > res;
+    const int64_t card_cap_total = swapping ? (int64_t) std::floor((double) res / 1.25) : res;
+    int64_t       keep_start     = card_cap_total > fixed ? card_cap_total - fixed : 0;
+    if (in.keep_ceil > 0) {
+        keep_start = std::min(keep_start, in.keep_ceil);
+    }
+    keep_start     = std::max(keep_floor, keep_start);
+    out.keep_start = keep_start;
+
+    // Depth pressure ramps linearly from d0 = fixed + keep_floor to d1 = kv_size.
+    double p_depth = 0.0;
+    if (fixed <= INT64_MAX - keep_floor) {
+        const int64_t d0 = fixed + keep_floor;
+        if (kv_size > d0 && n_kv > d0) {
+            p_depth = std::min(1.0, std::max(0.0, (double) (n_kv - d0) / (double) (kv_size - d0)));
+        }
+    }
+
+    // Live VRAM pressure ramps linearly from 0 at (reserve + span) to 1 at reserve.
+    double p_vram = 0.0;
+    if (in.free_bytes >= 0 && in.reserve_bytes >= 0) {
+        if (in.free_bytes <= in.reserve_bytes) {
+            p_vram = 1.0;
+        } else if (in.pressure_span_bytes > 0) {
+            const int64_t high = in.reserve_bytes <= INT64_MAX - in.pressure_span_bytes
+                                     ? in.reserve_bytes + in.pressure_span_bytes
+                                     : INT64_MAX;
+            if (in.free_bytes < high) {
+                p_vram = std::min(1.0, std::max(0.0, (double) (high - in.free_bytes) / (double) in.pressure_span_bytes));
+            }
+        }
+    }
+
+    out.p_depth = p_depth;
+    out.p_vram  = p_vram;
+
+    const double  p        = std::max(p_depth, p_vram);
+    const int64_t span     = keep_start - keep_floor;
+    int64_t       raw_keep = keep_start - (int64_t) std::llround(p * (double) span);
+    raw_keep               = std::max(keep_floor, std::min(keep_start, raw_keep));
+
+    int64_t keep_lr = raw_keep;
+    if (in.step_cells > 1 && raw_keep > keep_floor) {
+        keep_lr = keep_floor + ((raw_keep - keep_floor) / in.step_cells) * in.step_cells;
+    }
+    keep_lr     = std::max(keep_floor, keep_lr);
+    out.keep_lr = keep_lr;
+
+    const bool dense = (keep_lr >= n_kv) || (fixed >= n_kv - keep_lr);
+    out.dense          = dense;
+    out.attended_cells = dense ? n_kv : (fixed + keep_lr);
+
+    if (dense) {
+        out.reason = "dense";
+    } else if (keep_lr <= keep_floor) {
+        out.reason = "floor";
+    } else if (p_vram > 0.0 && p_depth > 0.0) {
+        out.reason = "depth+vram";
+    } else if (p_vram > 0.0) {
+        out.reason = "vram";
+    } else if (p_depth > 0.0) {
+        out.reason = "depth";
+    } else {
+        out.reason = "start_max";
+    }
     return out;
 }
