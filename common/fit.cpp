@@ -2556,8 +2556,36 @@ static void common_params_fit_impl(
             } else {
                 // the fit runs several times per boot (KVGPU, DRAFTCAP refits): search and warn once per (ctx, slots)
                 static std::atomic<int64_t> last_hint_sig{-1};
+                static std::atomic<int64_t> keep_sig{-1};   // [MC09-USERC] cache of the 'keep' search for the policy below
+                static std::atomic<uint32_t> keep_units{0};
                 const int64_t hint_sig = (int64_t(cparams->n_ctx) << 16) | n_seq_ctx;
-                if (last_hint_sig.exchange(hint_sig, std::memory_order_relaxed) != hint_sig) {
+                // [MC09-USERC] LLAMA_FIT_USER_C_EXPERTS = keep (default, old behaviour: honour -c, spill expert layers, warn) | shrink (lower
+                // the user's -c to the largest value that keeps every expert on the GPU, warn) | refuse (stop with the -c that would fit).
+                // Only acts when -c is set by the user, the expert type has no fast CPU kernel and the stock placement does not fit.
+                const std::string user_c_policy = common_get_env("LLAMA_FIT_USER_C_EXPERTS");
+                if (user_c_policy == "shrink" || user_c_policy == "refuse") {
+                    uint32_t k = keep_units.load();
+                    if (keep_sig.load() != hint_sig) {
+                        k = search(std::max<uint32_t>(1, (8192u * n_seq_ctx + step - 1) / step), hi_units);
+                        keep_units.store(k); keep_sig.store(hint_sig);
+                    }
+                    if (user_c_policy == "refuse") {
+                        restore_extra();
+                        throw common_params_fit_exception(string_format("-c %" PRIu32 " (%" PRIu32 " slots) leaves no room for every expert on the GPU and "
+                            "LLAMA_FIT_USER_C_EXPERTS=refuse; %s (LLAMA_FIT_USER_C_EXPERTS=keep spills expert layers to system RAM, much slower)",
+                            cparams->n_ctx, n_seq_ctx, k ? string_format("use -c %u or less (about %u tokens per slot) or fewer slots (-np)", k * step, k * step / std::max<uint32_t>(1, n_seq_ctx)).c_str()
+                                                         : "use a smaller -c or fewer slots (-np)"));
+                    }
+                    if (k > 0 && stock_fits_at(k * step, dmds_stock, free_min)) {
+                        LOG_WRN("%s: MoE placement: -c %" PRIu32 " lowered to %" PRIu32 " (%" PRIu32 " per slot) so every expert stays on the GPU "
+                            "(LLAMA_FIT_USER_C_EXPERTS=shrink; a prompt longer than the per-slot context will be refused)\n", __func__, cparams->n_ctx, k * step, k * step / n_seq_ctx);
+                        cparams->n_ctx = k * step;
+                        fits = true;
+                    } else {
+                        restore_extra();
+                    }
+                }
+                if (!fits && last_hint_sig.exchange(hint_sig, std::memory_order_relaxed) != hint_sig) {
                     const uint32_t keep = search(std::max<uint32_t>(1, (8192u * n_seq_ctx + step - 1) / step), hi_units);
                     restore_extra();
                     LOG_WRN("%s: MoE placement: ctx %" PRIu32 " (%s) does not leave room for every expert on the GPU, and this model's expert "
@@ -2573,7 +2601,7 @@ static void common_params_fit_impl(
                         g_fit_slow_last = w;
                     }
                 }
-                { std::lock_guard<std::mutex> lk(g_fit_slow_mu); g_fit_slow_warning = g_fit_slow_last; }
+                if (!fits) { std::lock_guard<std::mutex> lk(g_fit_slow_mu); g_fit_slow_warning = g_fit_slow_last; }
             }
         }
         if (fits) {
