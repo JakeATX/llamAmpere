@@ -43114,7 +43114,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     if (getenv("SJKV128_ROUTE_CASES") && atoi(getenv("SJKV128_ROUTE_CASES")) != 0) {
         struct shp { const char * name; int64_t g, P; };
         for (const shp & m : std::vector<shp>{ { "nb", 6, 4 }, { "ml", 8, 2 }, { "qw", 7, 2 } }) {
-            for (int64_t n_q : {1, 4, 8}) {
+            for (int64_t n_q : {1, 2, 3, 4, 8}) { // 2, 3: the rows path with 2 and 3 query warps (SJKV128-HALF review)
                 for (int64_t ng : {2, 6, 12}) {
                     for (int64_t ring : {130, 517}) {
                         for (float qm : {1.0f, 8.0f}) {

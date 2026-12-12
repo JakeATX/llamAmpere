@@ -1127,7 +1127,7 @@ bool ggml_cuda_fattn_sj_kvarn_fast_try(ggml_backend_cuda_context & ctx, ggml_ten
         const char * e = getenv("GGML_SJKVARN_FAST_MIN_NQ");
         return e && *e ? std::max(1, atoi(e)) : 2;
     }();
-    if ((n_q < min_nq && half < 0) || n_q > 8) {
+    if ((n_q < min_nq && !(half >= 0 && mode == 1)) || n_q > 8) { // half kernels exist in mode 1 only
         return false;
     }
     // [A8] Opt-in folded CI mode (GGML_SJKVARN_FAST_CI=1/2/3, default OFF): 3-stage 1-barrier ring +
