@@ -645,15 +645,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         bool is_cache = false;
         if (tensor_name.compare(0, 4, "blk.") == 0) {
             if (sscanf(tensor_name.c_str() + 4, "%d.", &il_dp) != 1) { il_dp = -1; }
-        } else if (tensor_name.compare(0, 9, "cache_k_l") == 0 || tensor_name.compare(0, 9, "cache_v_l") == 0 ||
-                   tensor_name.compare(0, 9, "cache_r_l") == 0 || tensor_name.compare(0, 9, "cache_s_l") == 0) { // K/V and the conv / delta-net state
-            il_dp = atoi(tensor_name.c_str() + 9);
-            is_cache = true;
-        }
-        if (il_dp < 0 && (tensor_name.compare(0, 13, "cache_ple_r_l") == 0 || tensor_name.compare(0, 13, "cache_idx_k_l") == 0 ||
-                          tensor_name.compare(0, 13, "cache_idx_v_l") == 0)) { // qwen4exp: the PLE conv history and the QSA indexer cache
-            il_dp = atoi(tensor_name.c_str() + 13);
-            is_cache = true;
+        } else if (tensor_name.compare(0, 6, "cache_") == 0) {
+            // matches cache_k_l%d, cache_v_l%d, cache_r_l%d, cache_s_l%d, cache_s2_l%d, cache_ingr_l%d,
+            // cache_s_ckpt_l%d, cache_ple_r_l%d, cache_idx_k_l%d, cache_idx_v_l%d, cache_sj_kvarn_l%d,
+            // cache_sj_wush_*_l%d, cache_k_rot_l%d, cache_v_rot_l%d, cache_k_l%d_mirror, etc.
+            const size_t pos = tensor_name.rfind("_l");
+            if (pos != std::string::npos && pos + 2 < tensor_name.size() &&
+                    std::isdigit((unsigned char) tensor_name[pos + 2])) {
+                il_dp = atoi(tensor_name.c_str() + pos + 2);
+                is_cache = true;
+            }
         }
         if (il_dp >= 0 && (size_t) il_dp < ud->model->hydra.dp.size() && ud->model->hydra.dp[il_dp]) {
             if (is_cache) {

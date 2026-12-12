@@ -3495,6 +3495,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         pooled = build_qsa_gather_q8_pooled(ctx0, kpool_cache.get_pooled(), pool_cells);
     } else {
         pooled = kpool_cache.gather_pooled(pool_cells);
+        if (hydra_n_seqs >= 0) {
+            // [HYDRA] pin pass-local gather to its owning card so the other card skips it and LID_GATHER fuses it
+            ggml_format_name(pooled, "hydra_dp%d_kpool_%d", hydra_twin ? 1 : 0, il);
+        }
         pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     }
     cb(pooled, "indexer_k", il);

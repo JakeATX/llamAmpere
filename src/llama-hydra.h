@@ -11,6 +11,7 @@
 
 #include "llama.h"
 #include "llama-arch.h"
+#include "ggml-backend.h"
 
 struct llama_model;
 struct llama_ubatch;
@@ -36,3 +37,22 @@ bool llama_hydra_dp_layer(const llama_model & model, int il);
 // set when a model of this process runs with the policy (the cache refusals key on this, not on the env variable)
 void llama_hydra_set_active();
 bool llama_hydra_process_active();
+
+// RAII guard: directs MIRRORED meta-tensor reads to seq_id's owning card (seq_id & 1) during state_write
+struct llama_hydra_read_dev_guard {
+    int  prev   = 0;
+    bool active = false;
+    explicit llama_hydra_read_dev_guard(llama_seq_id seq_id) {
+        if (llama_hydra_process_active() && seq_id >= 0) {
+            prev = ggml_backend_meta_set_mirrored_read_dev(llama_hydra_seq_dev(seq_id));
+            active = true;
+        }
+    }
+    ~llama_hydra_read_dev_guard() {
+        if (active) {
+            ggml_backend_meta_set_mirrored_read_dev(prev);
+        }
+    }
+    llama_hydra_read_dev_guard(const llama_hydra_read_dev_guard &) = delete;
+    llama_hydra_read_dev_guard & operator=(const llama_hydra_read_dev_guard &) = delete;
+};

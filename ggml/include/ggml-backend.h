@@ -514,6 +514,8 @@ extern "C" {
     GGML_API ggml_backend_dev_t ggml_backend_meta_device_simple_dev(ggml_backend_dev_t dev, size_t index);
     // static sub-device tensor of a meta-buffered tensor (if mirrored_only, requires GGML_BACKEND_SPLIT_AXIS_MIRRORED)
     GGML_API struct ggml_tensor * ggml_backend_meta_buffer_get_simple_tensor(const struct ggml_tensor * tensor, size_t index, bool mirrored_only);
+    // [HYDRA] thread-local device index for reading MIRRORED meta tensors (returns previous value; default 0)
+    GGML_API int ggml_backend_meta_set_mirrored_read_dev(int dev);
 
     //
     // Utils

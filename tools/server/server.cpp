@@ -1084,13 +1084,6 @@ int llama_server(int argc, char ** argv) {
         return 1;
     }
 
-    // [HYDRA] the mirrored caches of the data-parallel layers cannot be serialized yet: no slot save/restore endpoints, no eval-cache
-    // (the routes read this shared copy of the settings; server-context.cpp turns off the prompt cache, idle-slot save and checkpoints)
-    if (const char * hy = getenv("LLAMA_TSPLIT_HYDRA"); hy != nullptr && *hy && strcmp(hy, "0") != 0 && strcmp(hy, "off") != 0) {
-        params.slot_save_path.clear();
-        params.eval_cache_path.clear();
-    }
-
     SRV_INF("%s", "initializing ...\n");
 
     llama_backend_init();

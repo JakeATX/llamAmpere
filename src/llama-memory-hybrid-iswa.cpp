@@ -1,4 +1,5 @@
 #include "llama-memory-hybrid-iswa.h"
+#include "llama-hydra.h"
 #include "llama-verify-ragged.h"
 #include "llama-io.h"
 
@@ -260,6 +261,7 @@ std::vector<llama_kv_stream_target> llama_memory_hybrid_iswa::get_kv_stream_targ
 }
 
 void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    llama_hydra_read_dev_guard hydra_read_guard(seq_id);
     llama_kv_cache * base = mem_attn->get_base();
     if (base->is_sj_kvarn()) {
         // INKKV: as llama_memory_hybrid: a partial state (server checkpoint) holds no full-attention cache, only the SWA

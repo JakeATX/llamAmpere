@@ -397,7 +397,8 @@ public:
     // set when the cells of the ubatch are not contiguous / at graph reserve: the whole-ubatch gather is shared between the passes
     struct hydra_full_gather {
         int64_t n_seqs = 0;
-        std::unordered_map<const ggml_tensor *, ggml_tensor *> gathered; // cache tensor -> {state_size, n_seqs} states of the ubatch
+        std::unordered_map<const ggml_tensor *, ggml_tensor *> gathered;      // cache tensor -> {state_size, n_seqs} states of the ubatch
+        std::unordered_map<const ggml_tensor *, ggml_tensor *> gathered_conv; // conv cache tensor -> {state_size, n_seqs} via s_copy_conv
     };
     std::shared_ptr<hydra_full_gather> hydra_full;
     uint32_t head_eff() const;
@@ -586,6 +587,9 @@ public:
     std::vector<uint32_t> sj_kvarn_n_kv_streams;
     // [MU24D-NONSEQ] physical stream IDs for the active ubatch (allows non-contiguous multi-slot SJ-KVaRN batches)
     std::vector<uint32_t> sj_kvarn_streams;
+    // [HYDRA] minimum stream id across the full ubatch (UINT32_MAX = derive from sj_kvarn_streams) and first stream offset
+    uint32_t sj_kvarn_strm_min = UINT32_MAX;
+    int64_t  sj_kvarn_s0_strm  = 0;
     bool skip_unused = false; // fork: KV-only device-input graphs do not consume attention geometry
     bool tree1seq_live = false; // TREE1SEQ (N5): live tree ubatch (keeps chain and tree graphs distinct)
 
@@ -1918,6 +1922,8 @@ struct llm_graph_context {
         bool fused_rot = false; // Q/output rotation inside the FA node (ggml_sj_kvarn_fused_rot_enabled)
         const std::vector<uint32_t> * n_kv_streams = nullptr; // multi-stream: per-stream n_kv (see llm_graph_input_attn_kv)
         const std::vector<uint32_t> * stream_ids   = nullptr; // [MU24D-NONSEQ] physical stream IDs for non-contiguous ubatches
+        uint32_t strm_min = UINT32_MAX;                       // [HYDRA] min stream id across full ubatch (UINT32_MAX = derive from stream_ids)
+        int64_t  s0_strm  = 0;                                // [HYDRA] first stream index of this pass in the full ubatch (for ragged)
         ggml_tensor * wush_ao = nullptr; // EXPERIMENTAL WUSH-KV: output transform replacing the inverse Hadamard
         bool inksj = false; // INKKV: Inkling pair-packed heads (ggml-inksj.h marker on the node)
         bool kunrot = false; // INKKV candidate A: K un-rotated in the cache, the node keeps Q un-rotated (ggml-inksj.h)

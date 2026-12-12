@@ -1,4 +1,5 @@
 #include "llama-memory-hybrid-idx.h"
+#include "llama-hydra.h"
 
 #include "ggml-tree1seq.h"
 #include "llama-impl.h"
@@ -460,8 +461,9 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 const uint32_t n_rs_seq    = get_mem_recr()->n_rs_seq;
                 const uint32_t n_keep_tail = std::max<uint32_t>(n_rs_seq > 0 ? n_rs_seq + 1 : 0, get_mem_recr()->tree1seq_armed_cols());
 
+                const bool allow_seq_gap = !unified && get_mem_attn()->is_sj_kvarn_nonseq_ok();
                 ubatch = balloc.split_equal(n_ubatch, !unified, n_keep_tail, rsplit.fn(),
-                        rsplit.strict_fn(), rsplit.n_mixed_min(), rsplit.set_fn());
+                        rsplit.strict_fn(), rsplit.n_mixed_min(), rsplit.set_fn(), allow_seq_gap);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -848,6 +850,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
 }
 
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    if (llama_hydra_process_active() && seq_id < 0) {
+        throw std::runtime_error("LLAMA_TSPLIT_HYDRA: whole-context hybrid_idx state_write (seq_id == -1) is not supported; save per sequence");
+    }
+    llama_hydra_read_dev_guard hydra_read_guard(seq_id);
     // Mirror llama_memory_hybrid_idx::state_read 1-to-1: when PARTIAL_ONLY is set on a windowed (SWA)
     // non-SJ-KVaRN attention cache (e.g. MTP draft window), mem_attn MUST be serialized too (llama_kv_cache
     // itself skips PARTIAL_ONLY when swa_type == NONE), otherwise state_read reads mem_recr bytes as mem_attn.

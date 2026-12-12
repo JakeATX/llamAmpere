@@ -2999,10 +2999,10 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);
-        if (llama_hydra_active(model)) {
+        if (llama_hydra_active(model) && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
             // graph reserve: its ubatch carries sequences 0, 1, 2 ... in any order; the block sizes both cards for the worst case there
             hydra_n0 = is_reserve ? (int32_t) ubatch.n_tokens : llama_hydra_dev0_rows(ubatch);
-            GGML_ASSERT(hydra_n0 >= 0 && "HYDRA: the ubatch rows are not grouped by card (card-0 sequences first); run with -kvu (unified KV)");
+            GGML_ASSERT(hydra_n0 >= 0 && "HYDRA: the ubatch rows are not grouped by card (card-0 sequences first); run with -kvu or SJ-KVaRN");
         }
     }
 
@@ -5428,16 +5428,18 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
-    const bool sj_multi = sj_kvarn_pending.body != nullptr && sj_kvarn_pending.n_kv_streams != nullptr &&
-                          sj_kvarn_pending.n_kv_streams->size() > 1;
-    const auto n_stream = kv_rows ? kv_rows->ne[1] : (sj_multi ? (int64_t) sj_kvarn_pending.n_kv_streams->size() : k->ne[3]);
+    const bool sj_has_streams = sj_kvarn_pending.body != nullptr && sj_kvarn_pending.n_kv_streams != nullptr &&
+                                !sj_kvarn_pending.n_kv_streams->empty();
+    const bool sj_multi = sj_has_streams && sj_kvarn_pending.n_kv_streams->size() > 1;
+    const auto n_stream = kv_rows ? kv_rows->ne[1] : (sj_has_streams ? (int64_t) sj_kvarn_pending.n_kv_streams->size() : k->ne[3]);
 
     // the stream dim steps over one stream's worth of dim-2 (tokens): (ne[2]/n_stream) rows of stride nb[2].
     // q->nb[3]/n_stream only equals that for a contiguous q; nope-only MLA (glm5-next) passes a permuted
     // q_absorbed where nb[3] != ne[2]*nb[2], so using nb[3] read another head's queries for streams s >= 1.
     // LLAMA_VERIFY_RAGGED: the rows of a ragged ubatch stay one plane (stream-major, one-plane mask): the node reads K/V
     // plane s for row group s (ggml_flash_attn_ext_set_row_groups), the SJ-KVaRN stream nodes below take row views
-    const bool ragged = kv_rows == nullptr && n_stream > 1 && ubatch.is_ragged() && q->ne[2] == (int64_t) ubatch.n_tokens;
+    const bool ragged = kv_rows == nullptr && (n_stream > 1 || (sj_has_streams && k->ne[3] > 1)) &&
+                        ubatch.is_ragged() && q->ne[2] == (int64_t) n_tokens;
     const int64_t n_stream_q = ragged ? 1 : n_stream;
     GGML_ASSERT(!ragged || (kq_mask && kq_mask->ne[3] == 1 && kq_b == nullptr && cparams.flash_attn));
     q = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2]/n_stream_q, n_stream_q, q->nb[1], q->nb[2], q->nb[2]*(q->ne[2]/n_stream_q), 0);
@@ -5494,7 +5496,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             // SJ-KVaRN with several streams (one per sequence) in the ubatch: one FA node per stream, each with its
             // own descriptor row (sealed end, ring state, group table), per-stream QSA selection slice (src[7]), and its
             // own attended length, matching the single-sequence node; the outputs are concatenated stream-major
-            const int64_t ns = sj_multi ? (int64_t) sj_kvarn_pending.n_kv_streams->size() : k->ne[3];
+            const int64_t ns = sj_has_streams ? (int64_t) sj_kvarn_pending.n_kv_streams->size() : k->ne[3];
             const bool packed_mask = kq_mask->type == GGML_TYPE_I32;
             const int64_t mask_width = kq_mask->ne[0]*(packed_mask ? 32 : 1);
             GGML_ASSERT(fa_sel_rows == nullptr && "multi-stream SJ-KVaRN does not support QSA selected rows (FA src[8])");
@@ -5520,15 +5522,18 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             GGML_ASSERT(use_strm_map || k->ne[3] == ns);
             uint32_t strm_min = 0;
             if (use_strm_map) {
-                strm_min = *std::min_element(strms->begin(), strms->end());
+                strm_min = sj_kvarn_pending.strm_min != UINT32_MAX
+                        ? sj_kvarn_pending.strm_min
+                        : *std::min_element(strms->begin(), strms->end());
             }
             ggml_tensor * out = nullptr;
             for (int64_t s = 0; s < ns; ++s) {
                 const int32_t n_kv_s = (int32_t) (*sj_kvarn_pending.n_kv_streams)[s];
                 GGML_ASSERT(n_kv_s > 0 && n_kv_s % 64 == 0 && n_kv_s <= mask_width);
                 // ragged: stream s owns rows [r0, r0 + nr) of the one plane (q and mask)
-                const int64_t r0 = ragged ? (int64_t) ubatch.set_first((uint32_t) s) : 0;
-                const int64_t nr = ragged ? (int64_t) ubatch.set_rows((uint32_t) s) : q->ne[1];
+                const uint32_t s_ub = (uint32_t) (sj_kvarn_pending.s0_strm + s);
+                const int64_t r0 = ragged ? (int64_t) ubatch.set_first(s_ub) - hydra_off : 0;
+                const int64_t nr = ragged ? (int64_t) ubatch.set_rows(s_ub) : q->ne[1];
                 const int64_t tok0 = ragged ? r0 : s * nr;
                 const int64_t kv_s = use_strm_map ? (int64_t) ((*strms)[s] - strm_min) : s;
                 GGML_ASSERT(kv_s >= 0 && kv_s < k->ne[3]);
@@ -6377,6 +6382,8 @@ void llm_graph_context::build_attn_sj_kvarn_pend(
     sj_kvarn_pending.fused_rot = fused_rot;
     sj_kvarn_pending.n_kv_streams = &inp->sj_kvarn_n_kv_streams;
     sj_kvarn_pending.stream_ids = &inp->sj_kvarn_streams;
+    sj_kvarn_pending.strm_min   = inp->sj_kvarn_strm_min;
+    sj_kvarn_pending.s0_strm    = inp->sj_kvarn_s0_strm;
     sj_kvarn_pending.wush_ao = sj_wush ? sj_wush->ao : nullptr;
     sj_kvarn_pending.n_kv = mctx_cur->get_n_kv();
 }
@@ -9658,6 +9665,8 @@ ggml_tensor * llm_graph_context::build_attn(
                 sj_kvarn_pending.fused_rot = sj_kvarn_fused_rot;
                 sj_kvarn_pending.n_kv_streams = &inp->sj_kvarn_n_kv_streams;
                 sj_kvarn_pending.stream_ids   = &inp->sj_kvarn_streams;
+                sj_kvarn_pending.strm_min     = inp->sj_kvarn_strm_min;
+                sj_kvarn_pending.s0_strm      = inp->sj_kvarn_s0_strm;
                 sj_kvarn_pending.wush_ao = sj_wush ? sj_wush->ao : nullptr;
                 sj_kvarn_pending.n_kv = mctx_cur->get_n_kv();
                 sj_kvarn_pending.inksj = sj_pair; // SJKV128: pair-packed Q (ggml-inksj.h), zero half kept by the 128-point rotation
@@ -9670,8 +9679,9 @@ ggml_tensor * llm_graph_context::build_attn(
 
         if (sj_swa_plain) {
             GGML_ASSERT(k->ne[3] == 1 && inp->self_attn_mask.raw && inp->self_attn_mask.rows == nullptr);
+            const ggml_tensor * mask_src = inp->self_attn_mask.raw->view_src ? inp->self_attn_mask.raw->view_src : inp->self_attn_mask.raw;
             const int64_t n_kv = inp->self_attn_mask.raw->type == GGML_TYPE_I32 ?
-                    inp->self_attn_mask.raw->op_params[0] : inp->self_attn_mask.raw->ne[0];
+                    mask_src->op_params[0] : inp->self_attn_mask.raw->ne[0];
             const int64_t n_slots = k->ne[2];
             k = llm_sj_swa_plain_rows(ctx0, k, n_kv);
             v = llm_sj_swa_plain_rows(ctx0, v, n_kv);
@@ -10947,6 +10957,40 @@ ggml_tensor * llm_graph_context::build_rs(
         const llm_graph_get_rows_fn & get_state_rows) const {
     const auto * kv_state = inp->mctx;
 
+    // [HYDRA] data-parallel pass over a ubatch whose cells move (extra / zeroed states / rs_old_src) or at graph reserve:
+    // the first pass to ask gathers the states of the WHOLE ubatch and copies the extras/older planes once (so every read
+    // happens before any write), then each pass takes its sequences' rows of that gather
+    if (inp->hydra_full != nullptr) {
+        ggml_tensor *& all = inp->hydra_full->gathered[s];
+        if (all == nullptr) {
+            ggml_tensor * states_h = nullptr;
+            ggml_tensor * older_h  = nullptr;
+            if (inp->rs_old_src != nullptr) {
+                states_h = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
+                older_h  = ggml_get_rows(ctx0, states_h, inp->rs_old_src);
+                ggml_build_forward_expand(gf, older_h);
+            }
+            ggml_tensor * s_eff = s;
+            ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : inp->s_copy;
+            ggml_tensor * copy_main  = inp->s_copy_main;
+            if (inp->s_copy_pair != nullptr && older_h == nullptr && s->view_src != nullptr && s->view_offs == 0 &&
+                    s->view_src->ne[1] == 2 * s->ne[1] && strncmp(s->view_src->name, "cache_s2_l", 10) == 0) {
+                s_eff      = s->view_src;
+                state_copy = get_state_rows ? inp->s_copy_tail : inp->s_copy_pair;
+                copy_main  = inp->s_copy_pair_main;
+            }
+            all = build_rs(s_eff, state_copy, copy_main, state_size, (int32_t) inp->hydra_full->n_seqs,
+                    kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(), get_state_rows);
+            if (older_h != nullptr) {
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx0, states_h, older_h, inp->rs_old_dst));
+            }
+        }
+        if (get_state_rows != nullptr && all->ne[1] == 0) {
+            return all; // empty-view bookkeeping call (e.g. checkpoint extra/zeroed copy)
+        }
+        return ggml_view_2d(ctx0, all, state_size, n_seqs, all->nb[1], inp->hydra_s0 * all->nb[1]);
+    }
+
     // [TAG_RECURRENT_ROLLBACK_RING] a seq whose data moves cells this ubatch takes its older
     // rollback groups along, plane for plane. Gather before build_rs's extra-state copy (an
     // extra may be the seq that was swapped out of our destination cell, and it reads from
@@ -10957,19 +11001,6 @@ ggml_tensor * llm_graph_context::build_rs(
         states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
         older  = ggml_get_rows(ctx0, states, inp->rs_old_src);
         ggml_build_forward_expand(gf, older);
-    }
-
-    // [HYDRA] data-parallel pass over a ubatch whose cells move (extra / zeroed states) or at graph reserve: the first pass to ask
-    // gathers the states of the WHOLE ubatch and copies the extras exactly as the plain path does (so every read happens before
-    // any write), the passes take their sequences' rows of that gather
-    if (inp->hydra_full != nullptr) {
-        GGML_ASSERT(get_state_rows == nullptr && older == nullptr && inp->s_copy_pair == nullptr);
-        ggml_tensor *& all = inp->hydra_full->gathered[s];
-        if (all == nullptr) {
-            all = build_rs(s, inp->s_copy, inp->s_copy_main, state_size, (int32_t) inp->hydra_full->n_seqs,
-                    kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(), nullptr);
-        }
-        return ggml_view_2d(ctx0, all, state_size, n_seqs, all->nb[1], inp->hydra_s0 * all->nb[1]);
     }
 
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first
@@ -11033,8 +11064,16 @@ ggml_tensor * llm_graph_context::build_rs_conv(
         return build_rs(inp, s, state_size, n_seqs);
     }
     const auto * kv_state = inp->mctx;
-    return build_rs(s, inp->s_copy_conv, inp->s_copy_conv_main, state_size, n_seqs,
+    if (inp->hydra_full != nullptr) {
+        ggml_tensor *& all = inp->hydra_full->gathered_conv[s];
+        if (all == nullptr) {
+            all = build_rs(s, inp->s_copy_conv, inp->s_copy_conv_main, state_size, (int32_t) inp->hydra_full->n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z());
+        }
+        return ggml_view_2d(ctx0, all, state_size, n_seqs, all->nb[1], inp->hydra_s0 * all->nb[1]);
+    }
+    return build_rs(s, inp->s_copy_conv, inp->s_copy_conv_main, state_size, n_seqs,
+                    inp->n_rs_eff(), inp->head_eff(), kv_state->get_size(), kv_state->get_rs_z());
 }
 
 void llm_graph_context::build_conv_state_store(
@@ -11051,7 +11090,7 @@ void llm_graph_context::build_conv_state_store(
     const int64_t n_seqs   = conv_x->ne[2];
 
     const size_t row_size  = s->nb[1];
-    const size_t cell_offs = mctx_cur->get_head()*row_size + offs;
+    const size_t cell_offs = inp->head_eff()*row_size + offs;
 
     if (cparams.n_rs_seq == 0) {
         ggml_tensor * last = ggml_view_3d(ctx0, conv_x,
@@ -11188,7 +11227,7 @@ void llm_graph_context::build_conv_state_span_store(
 
     const size_t elem_size = ggml_element_size(s);
     const size_t row_size  = s->nb[1];
-    const size_t cell_offs = (size_t) mctx_cur->get_head() * row_size + (size_t) channel_offset * (size_t) span_w * elem_size;
+    const size_t cell_offs = (size_t) inp->head_eff() * row_size + (size_t) channel_offset * (size_t) span_w * elem_size;
 
     ggml_tensor * span_src = ggml_view_3d(ctx0, conv_x,
             span_cols, channels, n_seqs,

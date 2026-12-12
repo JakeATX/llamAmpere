@@ -3018,9 +3018,11 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
         balloc.split_reset();
         balloc.set_split_pos_grid(sj_kvarn_split_grid); // [#197] full grid mode only
 
+        const bool allow_seq_gap = n_stream > 1 && is_sj_kvarn_nonseq_ok();
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
+            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch)
+                    : balloc.split_equal(n_ubatch, true, 0, nullptr, nullptr, 0, nullptr, allow_seq_gap);
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -3471,17 +3473,16 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
     uint32_t i_next = 0; // ragged: first ubatch row of stream s
     for (uint32_t s = 0; s < n_seqs; ++s) {
-        const auto seq_id = ubatch.seq_id_unq[s];
-
         // rows of this stream and its first row in the ubatch (equal: n_tps rows at s*n_tps)
         const uint32_t n_tokens = ragged ? ubatch.data->seq_rows[s] : n_tps;
         const uint32_t i0       = ragged ? i_next : s*n_tps;
         i_next += n_tokens;
 
         if (n_stream > 1) {
-            GGML_ASSERT(ubatch.n_seq_id[i0]    == 1);
-            GGML_ASSERT(ubatch.seq_id  [i0][0] == seq_id);
+            GGML_ASSERT(ubatch.n_seq_id[i0] == 1);
         }
+        // [HYDRA] with n_stream > 1 and card-0-first partitioning, row stream order may differ from ascending seq_id_unq
+        const auto seq_id = n_stream > 1 ? ubatch.seq_id[i0][0] : ubatch.seq_id_unq[s];
 
         res.s0 = std::min<uint32_t>(res.s0, seq_to_stream[seq_id]);
         res.s1 = std::max<uint32_t>(res.s1, seq_to_stream[seq_id]);
@@ -7974,9 +7975,10 @@ void llama_kv_cache::state_write_idx_ring_meta(llama_io_write_i & io, llama_seq_
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    if (llama_hydra_process_active()) {
-        GGML_ABORT("LLAMA_TSPLIT_HYDRA v0: saving cache state is not supported (run with --cache-ram 0, no slot save)");
+    if (llama_hydra_process_active() && seq_id < 0) {
+        throw std::runtime_error("LLAMA_TSPLIT_HYDRA: whole-context state_write (seq_id == -1) is not supported; save per sequence");
     }
+    llama_hydra_read_dev_guard hydra_read_guard(seq_id);
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -8020,9 +8022,6 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    if (llama_hydra_process_active()) {
-        GGML_ABORT("LLAMA_TSPLIT_HYDRA v0: restoring cache state is not supported (run with --cache-ram 0, no slot save)");
-    }
     scratch_cancel();
     // restored K bypasses the graph: LSA index cache rebuilds on the next graph. LLAMA_LSA_MULTI=1: only the restored
     // sequence's stream (its caches are keyed by the sequence id; the other slots keep theirs)
@@ -8814,6 +8813,7 @@ void llama_kv_cache::state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
         throw std::runtime_error("SJ-KVaRN exact checkpoint: needs one sequence");
     }
+    llama_hydra_read_dev_guard hydra_read_guard(seq_id);
     const uint32_t strm = seq_to_stream[seq_id];
     const auto & st = sj_kvarn_st[strm];
     const auto & cells = v_cells[strm];
@@ -10865,6 +10865,7 @@ void llama_kv_cache::tree1seq_compact_rows(
 }
 
 bool llama_kv_cache::tree1seq_commit(llama_seq_id seq, const int32_t * path_cols, int32_t n, llama_context * lctx) {
+    llama_hydra_read_dev_guard hydra_read_guard(seq);
     auto it = tree1.find(seq);
     if (it == tree1.end() || !it->second.recorded || n < 1 || path_cols == nullptr || path_cols[0] != 0) {
         return false;

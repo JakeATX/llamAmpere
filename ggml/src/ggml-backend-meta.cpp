@@ -1274,6 +1274,17 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             return single_dev_ss;
         }
 
+        // [HYDRA] pass-local QSA pooled-key gather: pin to its owning card so the other card skips it and
+        // the owning card's GGML_CUDA_LID_GATHER fusion can fold it into the lightning indexer
+        if (tensor->op == GGML_OP_GET_ROWS && strncmp(tensor->name, "hydra_dp", 8) == 0 &&
+                (tensor->name[8] == '0' || tensor->name[8] == '1') && tensor->name[9] == '_') {
+            const size_t dp_dev = (size_t) (tensor->name[8] - '0');
+            GGML_ASSERT(dp_dev < GGML_BACKEND_META_MAX_DEVICES);
+            ggml_backend_meta_split_state dp_ss = {GGML_BACKEND_SPLIT_AXIS_NONE, {0}, {1}, 1};
+            dp_ss.ne[dp_dev] = 2;
+            return dp_ss;
+        }
+
         ggml_backend_meta_split_state split_state;
         bool keep_ne = false; // [TSPVOCAB] the rule set ne per device itself (no ratio taken over from a source)
         switch (tensor->op) {
@@ -2441,6 +2452,14 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     }
 }
 
+static thread_local int g_meta_mirrored_read_dev = 0;
+
+int ggml_backend_meta_set_mirrored_read_dev(int dev) {
+    const int prev = g_meta_mirrored_read_dev;
+    g_meta_mirrored_read_dev = dev >= 0 ? dev : 0;
+    return prev;
+}
+
 static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
@@ -2564,8 +2583,8 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
             GGML_ASSERT(offset_j == chunk_size_full);
         } break;
         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
-            // TODO other simple backend may be better
-            const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
+            const size_t dev = (size_t) g_meta_mirrored_read_dev < n_bufs ? (size_t) g_meta_mirrored_read_dev : 0;
+            const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, dev);
             ggml_backend_tensor_get(simple_tensor, data, offset, size);
         } break;
         case GGML_BACKEND_SPLIT_AXIS_NONE: {
@@ -3206,9 +3225,9 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
             GGML_ASSERT(offset_j == chunk_size_full);
         } break;
         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
-            // TODO other simple backend may be better
-            ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, 0);
-            const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
+            const size_t dev = (size_t) g_meta_mirrored_read_dev < n_backends ? (size_t) g_meta_mirrored_read_dev : 0;
+            ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, dev);
+            const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, dev);
             ggml_backend_tensor_get_async(simple_backend, simple_tensor, data, offset, size);
         } break;
         case GGML_BACKEND_SPLIT_AXIS_NONE: {

@@ -353,24 +353,24 @@ ggml_tensor * llm_graph_context::build_hydra_block(ggml_tensor * x, int il0, int
     const int64_t n_all = n_tokens;
     const int64_t n_pos = hparams.n_pos_per_embd();
     GGML_ASSERT(x->ne[row_dim] == n_all && x->ne[3] == 1 && (row_dim == 2 || x->ne[2] == 1) && x->nb[0] == ggml_type_size(x->type) && x->nb[1] == ggml_row_size(x->type, x->ne[0]));
-    GGML_ASSERT(inp->self_attn_mask.rows == nullptr && inp->self_sj_kvarn_desc == nullptr && inp->lsa_cell_pos == nullptr && "HYDRA v0: plain KV only");
-    GGML_ASSERT(inp->self_attn_mask.raw && (inp->self_attn_mask.raw->type == GGML_TYPE_F16 || inp->self_attn_mask.raw->type == GGML_TYPE_F32) &&
-            inp->self_attn_mask.raw->ne[1] == n_all && inp->self_attn_mask.raw->ne[3] == 1 && "HYDRA v0: unified KV, plain KQ mask");
-    GGML_ASSERT(inp->self_k_idxs->ne[0] == n_all && inp->self_v_idxs->ne[0] == n_all && "HYDRA v0: flash attention (V is not transposed)");
+    GGML_ASSERT(inp->self_attn_mask.rows == nullptr && inp->lsa_cell_pos == nullptr && "HYDRA: packed kv_rows and LSA are not supported in DP blocks yet");
+    const bool is_sj = inp->self_sj_kvarn_desc != nullptr;
+    const ggml_tensor * m_in = inp->self_attn_mask.raw;
+    GGML_ASSERT(m_in != nullptr && (m_in->type == GGML_TYPE_F16 || m_in->type == GGML_TYPE_F32 || m_in->type == GGML_TYPE_I32) &&
+            (m_in->ne[3] > 1 ? (m_in->ne[1] * m_in->ne[3] == n_all) : (m_in->ne[1] == n_all)) && "HYDRA: unexpected KQ mask shape");
+    GGML_ASSERT(inp->self_k_idxs->ne[0] == n_all && inp->self_v_idxs->ne[0] == n_all && "HYDRA: flash attention (V is not transposed)");
     GGML_ASSERT(inp_pos->ne[0] == n_all * n_pos);
 
-    // the recurrent half of a hybrid layer: whole sequences of equal length, no rollback / replay / tree machinery
+    // the recurrent half of a hybrid layer: whole sequences of equal length (supports MTP rollback / replay / ring / conv_span)
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
     std::shared_ptr<llm_graph_input_rs::hydra_full_gather> rs_full;
     if (inp_rs != nullptr) {
-        GGML_ASSERT(cparams.n_rs_seq == 0 && "HYDRA: recurrent rollback (n_rs_seq > 0: speculative decoding with MTP) is not ported yet");
         GGML_ASSERT(ubatch.equal_seqs() && n_seq_tokens > 0 && n_all == n_seq_tokens * ubatch.n_seqs && "HYDRA: hybrid layers need whole sequences of equal length");
-        GGML_ASSERT(inp_rs->s_copy_conv == nullptr && inp_rs->s_copy_pair == nullptr && inp_rs->tree_parent == nullptr && inp_rs->rs_wr == nullptr &&
-                inp_rs->rs_old_src == nullptr && inp_rs->replay_w == nullptr && inp_rs->s_copy_shift == nullptr && inp_rs->snap_shift == 0 &&
-                !inp_rs->conv_span && !inp_rs->fast_verify && inp_rs->hydra_ns < 0 && "HYDRA: recurrent rollback inputs are not ported yet");
-        // cells contiguous (n_rs == n_seqs, nothing zeroed): every pass gathers its own sequences. Otherwise (a new sequence zeroes a
-        // cell, a moved cell drags an extra state along, graph reserve): one gather of the whole ubatch is shared (see build_rs)
-        if (is_reserve || inp_rs->s_copy->ne[0] != (int64_t) ubatch.n_seqs || inp_rs->mctx->get_rs_z() >= 0) {
+        GGML_ASSERT(inp_rs->hydra_ns < 0 && "HYDRA: nested hydra_block is not supported");
+        // cells contiguous (n_rs == n_seqs, nothing zeroed, no older-plane moves): every pass gathers its own sequences.
+        // Otherwise (new sequence zeroes a cell, moved cell drags extra/older states, graph reserve): one gather of the
+        // whole ubatch is shared (see build_rs / build_rs_conv)
+        if (is_reserve || inp_rs->s_copy->ne[0] != (int64_t) ubatch.n_seqs || inp_rs->mctx->get_rs_z() >= 0 || inp_rs->rs_old_src != nullptr) {
             rs_full = std::make_shared<llm_graph_input_rs::hydra_full_gather>();
             rs_full->n_seqs = ubatch.n_seqs;
         }
@@ -380,6 +380,38 @@ ggml_tensor * llm_graph_context::build_hydra_block(ggml_tensor * x, int il0, int
     // run never has to grow the buffers (and --fit sees the real peak). Both passes then take all rows and the merges are added
     const bool reserve = is_reserve;
     const int64_t ns[2] = { reserve ? n_all : hydra_n0, reserve ? n_all : n_all - hydra_n0 };
+
+    // multi-stream SJ-KVaRN: compute per-card stream counts and full-ubatch minimum stream id
+    const int64_t n_strm_all = is_sj ? (int64_t) inp->sj_kvarn_n_kv_streams.size() : 0;
+    int64_t n_strm[2] = { n_strm_all, n_strm_all };
+    uint32_t strm_min_all = UINT32_MAX;
+    if (is_sj && n_strm_all > 0) {
+        if (!inp->sj_kvarn_streams.empty()) {
+            strm_min_all = *std::min_element(inp->sj_kvarn_streams.begin(), inp->sj_kvarn_streams.end());
+        }
+        if (!reserve) {
+            if (ubatch.is_ragged()) {
+                int64_t s0_cnt = 0;
+                int64_t r_acc = 0;
+                for (int64_t s = 0; s < n_strm_all; ++s) {
+                    const int64_t r_first = (int64_t) ubatch.set_first((uint32_t) s);
+                    const int64_t r_cnt   = (int64_t) ubatch.set_rows((uint32_t) s);
+                    if (r_first < hydra_n0) {
+                        s0_cnt++;
+                        r_acc += r_cnt;
+                    }
+                }
+                GGML_ASSERT(r_acc == hydra_n0);
+                n_strm[0] = s0_cnt;
+                n_strm[1] = n_strm_all - s0_cnt;
+            } else {
+                const int64_t n_tps = n_all / n_strm_all;
+                GGML_ASSERT(n_all % n_strm_all == 0 && hydra_n0 % n_tps == 0);
+                n_strm[0] = hydra_n0 / n_tps;
+                n_strm[1] = n_strm_all - n_strm[0];
+            }
+        }
+    }
     if (!reserve) {
         // unconditional engagement proof at run time: the per-card row split of the first few distinct ubatches
         static std::atomic<int> n_logged{0};
@@ -392,9 +424,7 @@ ggml_tensor * llm_graph_context::build_hydra_block(ggml_tensor * x, int il0, int
     }
     // chunks of the layer range: the passes are interleaved per chunk, [pass 0 chunk 0, pass 1 chunk 0, pass 0 chunk 1, ...], and every chunk
     // but the last ends in a "hydra_brk" node (a meta subgraph boundary without an all-reduce). One chunk (LLAMA_TSPLIT_HYDRA_CHUNK=0)
-    // is the old order [pass 0, pass 1]. Why: a whole DP block is ONE CUDA graph per card (~0.5 ms to launch per 580 kernels), launched
-    // card 0 then card 1 by one host thread, so card 0 idled for the whole launch and card 1 started a launch later (nsys, 35A3B 4 users:
-    // 955 + 921 us per round of 15.2 ms, the merge all-reduce on card 0 waited 1019 us)
+    // is the old order [pass 0, pass 1].
     const int chunk_l = llama_hydra_chunk_layers() > 0 ? llama_hydra_chunk_layers() : il1 - il0;
     struct hydra_pass {
         int64_t n = 0, off = 0, n_s = -1;
@@ -404,11 +434,15 @@ ggml_tensor * llm_graph_context::build_hydra_block(ggml_tensor * x, int il0, int
         ggml_tensor * cur = nullptr;
     } ps[2];
     int64_t off = 0;
+    int64_t s_strm_off = 0;
     for (int p = 0; p < 2; ++p) {
         hydra_pass & P = ps[p];
         P.n = ns[p];
         P.off = off;
+        const int64_t sp_off = s_strm_off;
+        const int64_t n_sp   = n_strm[p];
         off += reserve ? 0 : P.n;
+        s_strm_off += reserve ? 0 : n_sp;
         if (P.n == 0) {
             continue;
         }
@@ -418,7 +452,35 @@ ggml_tensor * llm_graph_context::build_hydra_block(ggml_tensor * x, int il0, int
         sub.self_k_idxs = ggml_view_1d(ctx0, inp->self_k_idxs, n, P.off * inp->self_k_idxs->nb[0]);
         sub.self_v_idxs = ggml_view_1d(ctx0, inp->self_v_idxs, n, P.off * inp->self_v_idxs->nb[0]);
         ggml_tensor * m = inp->self_attn_mask.raw;
-        sub.self_attn_mask.raw = ggml_view_4d(ctx0, m, m->ne[0], n, 1, 1, m->nb[1], m->nb[2], m->nb[3], P.off * m->nb[1]);
+        if (m->ne[3] > 1) {
+            GGML_ASSERT(is_sj && n_strm_all == m->ne[3] && n_sp > 0);
+            sub.self_attn_mask.raw = reserve ? m : ggml_view_4d(ctx0, m, m->ne[0], m->ne[1], m->ne[2], n_sp,
+                    m->nb[1], m->nb[2], m->nb[3], sp_off * m->nb[3]);
+        } else {
+            sub.self_attn_mask.raw = ggml_view_4d(ctx0, m, m->ne[0], n, 1, 1, m->nb[1], m->nb[2], m->nb[3], P.off * m->nb[1]);
+        }
+        if (is_sj && n_strm_all > 0) {
+            auto slice_desc = [&](ggml_tensor * d) -> ggml_tensor * {
+                if (d == nullptr || reserve || d->ne[1] <= 1) {
+                    return d;
+                }
+                GGML_ASSERT(d->ne[1] == n_strm_all);
+                return ggml_view_2d(ctx0, d, d->ne[0], n_sp, d->nb[1], sp_off * d->nb[1]);
+            };
+            sub.self_sj_kvarn_desc      = slice_desc(inp->self_sj_kvarn_desc);
+            sub.self_sj_kvarn_desc_full = slice_desc(inp->self_sj_kvarn_desc_full);
+            sub.self_sj_kvarn_desc_edge = slice_desc(inp->self_sj_kvarn_desc_edge);
+            if (!reserve) {
+                sub.sj_kvarn_n_kv_streams.assign(inp->sj_kvarn_n_kv_streams.begin() + sp_off,
+                        inp->sj_kvarn_n_kv_streams.begin() + sp_off + n_sp);
+                if (!inp->sj_kvarn_streams.empty()) {
+                    sub.sj_kvarn_streams.assign(inp->sj_kvarn_streams.begin() + sp_off,
+                            inp->sj_kvarn_streams.begin() + sp_off + n_sp);
+                }
+            }
+            sub.sj_kvarn_strm_min = strm_min_all;
+            sub.sj_kvarn_s0_strm  = reserve ? 0 : sp_off;
+        }
         // positions: n_pos sections of n_all entries; a pass takes its rows of every section, contiguous
         P.pos = n_pos == 1 ? ggml_view_1d(ctx0, inp_pos, n, P.off * inp_pos->nb[0]) :
                 ggml_reshape_1d(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, inp_pos, n, n_pos, n_all * inp_pos->nb[0], P.off * inp_pos->nb[0])), n * n_pos);
@@ -429,16 +491,67 @@ ggml_tensor * llm_graph_context::build_hydra_block(ggml_tensor * x, int il0, int
             GGML_ASSERT(n % n_seq_tokens == 0);
             P.n_s = n / n_seq_tokens;
             const int64_t s0 = P.off / n_seq_tokens;
+            const int64_t n_all_seqs = (int64_t) ubatch.n_seqs;
             P.sub_rs = std::make_unique<llm_graph_input_rs>(*inp_rs);
+            auto & sr = *P.sub_rs;
+            sr.s_copy_all = nullptr; // per-pass gather inside DP blocks
+            sr.r_rows_all = nullptr;
             if (rs_full == nullptr) {
-                P.sub_rs->s_copy      = ggml_view_1d(ctx0, inp_rs->s_copy,      P.n_s, s0 * inp_rs->s_copy->nb[0]);
-                P.sub_rs->s_copy_main = ggml_view_1d(ctx0, inp_rs->s_copy_main, P.n_s, s0 * inp_rs->s_copy_main->nb[0]);
+                sr.s_copy      = ggml_view_1d(ctx0, inp_rs->s_copy,      P.n_s, s0 * inp_rs->s_copy->nb[0]);
+                sr.s_copy_main = ggml_view_1d(ctx0, inp_rs->s_copy_main, P.n_s, s0 * inp_rs->s_copy_main->nb[0]);
+                if (inp_rs->s_copy_conv != nullptr) {
+                    sr.s_copy_conv      = ggml_view_1d(ctx0, inp_rs->s_copy_conv,      P.n_s, s0 * inp_rs->s_copy_conv->nb[0]);
+                    sr.s_copy_conv_main = ggml_view_1d(ctx0, inp_rs->s_copy_conv_main, P.n_s, s0 * inp_rs->s_copy_conv_main->nb[0]);
+                }
+                if (inp_rs->s_copy_pair != nullptr) {
+                    sr.s_copy_pair      = ggml_view_1d(ctx0, inp_rs->s_copy_pair,      P.n_s, s0 * inp_rs->s_copy_pair->nb[0]);
+                    sr.s_copy_pair_main = ggml_view_1d(ctx0, inp_rs->s_copy_pair_main, P.n_s, s0 * inp_rs->s_copy_pair_main->nb[0]);
+                }
+                sr.s_copy_tail = ggml_view_1d(ctx0, sr.s_copy, P.n_s - 1, sr.s_copy->nb[0]); // needed by --gdn-replay checkpoint bookkeeping (delta-net-base.cpp)
             }
-            P.sub_rs->s_copy_tail = nullptr; // only the custom state getter reads it (LLAMA_GDN_STATE_GETTER), refused in the builder
-            P.sub_rs->hydra_ns   = (int32_t) P.n_s;
-            P.sub_rs->hydra_head = inp_rs->mctx->get_head() + (uint32_t) s0;
-            P.sub_rs->hydra_s0   = s0;
-            P.sub_rs->hydra_full = rs_full;
+            if (!reserve && P.n_s < n_all_seqs) {
+                if (inp_rs->replay_w != nullptr && inp_rs->replay_w->ne[1] == n_all_seqs) {
+                    sr.replay_w = ggml_view_2d(ctx0, inp_rs->replay_w, inp_rs->replay_w->ne[0], P.n_s,
+                            inp_rs->replay_w->nb[1], s0 * inp_rs->replay_w->nb[1]);
+                }
+                if (inp_rs->rs_wr != nullptr) {
+                    const int64_t nw = (int64_t) inp_rs->n_written;
+                    GGML_ASSERT(inp_rs->rs_wr->ne[0] == n_all_seqs * nw);
+                    if (nw == 1) {
+                        sr.rs_wr = ggml_view_1d(ctx0, inp_rs->rs_wr, P.n_s, s0 * inp_rs->rs_wr->nb[0]);
+                    } else {
+                        ggml_tensor * w2 = ggml_reshape_2d(ctx0, inp_rs->rs_wr, n_all_seqs, nw);
+                        sr.rs_wr = ggml_reshape_1d(ctx0, ggml_cont(ctx0,
+                                ggml_view_2d(ctx0, w2, P.n_s, nw, w2->nb[1], s0 * w2->nb[0])), P.n_s * nw);
+                    }
+                    for (size_t j = 0; j < sr.rs_wr_conv.size(); ++j) {
+                        sr.rs_wr_conv[j] = ggml_view_1d(ctx0, inp_rs->rs_wr_conv[j], P.n_s, s0 * inp_rs->rs_wr_conv[j]->nb[0]);
+                    }
+                }
+                if (inp_rs->s_copy_shift != nullptr && inp_rs->snap_shift > 0) {
+                    const int64_t ns_sh = (int64_t) inp_rs->snap_shift;
+                    GGML_ASSERT(inp_rs->s_copy_shift->ne[0] == n_all_seqs * ns_sh);
+                    if (ns_sh == 1) {
+                        sr.s_copy_shift = ggml_view_1d(ctx0, inp_rs->s_copy_shift, P.n_s, s0 * inp_rs->s_copy_shift->nb[0]);
+                    } else {
+                        ggml_tensor * sh2 = ggml_reshape_2d(ctx0, inp_rs->s_copy_shift, n_all_seqs, ns_sh);
+                        sr.s_copy_shift = ggml_reshape_1d(ctx0, ggml_cont(ctx0,
+                                ggml_view_2d(ctx0, sh2, P.n_s, ns_sh, sh2->nb[1], s0 * sh2->nb[0])), P.n_s * ns_sh);
+                    }
+                }
+                if (inp_rs->fast_s_wr != nullptr) {
+                    sr.fast_s_wr = ggml_view_1d(ctx0, inp_rs->fast_s_wr, P.n_s, s0 * inp_rs->fast_s_wr->nb[0]);
+                }
+                if (inp_rs->rs_col_off != nullptr) {
+                    sr.rs_col_off      = ggml_view_1d(ctx0, inp_rs->rs_col_off, P.n_s, s0 * inp_rs->rs_col_off->nb[0]);
+                    sr.rs_col_off_dev  = nullptr;
+                    sr.rs_col_off_view = nullptr;
+                }
+            }
+            sr.hydra_ns   = (int32_t) P.n_s;
+            sr.hydra_head = inp_rs->mctx->get_head() + (uint32_t) s0;
+            sr.hydra_s0   = s0;
+            sr.hydra_full = rs_full;
         }
     }
     ggml_tensor * merged[2] = { nullptr, nullptr };
