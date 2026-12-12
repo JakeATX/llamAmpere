@@ -1896,7 +1896,7 @@ void llama_grammar_fill_bitmask_impl(const struct llama_grammar & grammar, uint3
                 clear_bit(id);
             } else {
                 const llama_partial_utf8 part = { vc.partial_value[(size_t) id], (int) vc.partial_remain[(size_t) id] };
-                candidates_grammar.push_back({ (size_t) id, cp_base + vc.cp_offsets[(size_t) id], part, id, false });
+                candidates_grammar.push_back({ (size_t) id, cp_base + vc.cp_offsets[(size_t) id], part, id, llama_grammar_is_opaque(grammar, id) });
             }
         }
         const auto rejects = llama_grammar_reject_candidates(grammar.rules, grammar.stacks, candidates_grammar);
@@ -1933,7 +1933,7 @@ void llama_grammar_fill_bitmask_impl(const struct llama_grammar & grammar, uint3
             ids.push_back(id);
         }
         for (size_t k = 0; k < ids.size(); ++k) {
-            candidates_grammar.push_back({ (size_t) ids[k], flat_cp.data() + offsets[k], partials[k], ids[k], false });
+            candidates_grammar.push_back({ (size_t) ids[k], flat_cp.data() + offsets[k], partials[k], ids[k], llama_grammar_is_opaque(grammar, ids[k]) });
         }
         const auto rejects = llama_grammar_reject_candidates(grammar.rules, grammar.stacks, candidates_grammar);
         for (const auto & reject : rejects) {
