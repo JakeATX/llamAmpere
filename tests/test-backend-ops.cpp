@@ -43140,6 +43140,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // SJKV128 deep split-half accuracy (only with SJKV128_DEEP_CASES=1; filter -p route=deep): Nanbeige shape at 16K and 100K
+    // depth (128 / 780 record groups), both decode-split sides with and without the half marker, the decode widths. Added
+    // after the model KLD (half marker on vs off) was bit-identical at 2K depth but 0.0081 at 16K: each case prints its NMSE.
+    if (getenv("SJKV128_DEEP_CASES") && atoi(getenv("SJKV128_DEEP_CASES")) != 0) {
+        for (int64_t n_q : {1, 4, 8}) {
+            for (int64_t ng : {128, 780}) {
+                for (float qm : {1.0f, 8.0f}) {
+                    for (int side = 0; side <= 1; ++side) {
+                        for (int hm = 0; hm <= 1; ++hm) {
+                            auto * t = new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, ng, 517, false, false,
+                                    GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0, 0, 0);
+                            t->split_side = side;
+                            t->sj_half = hm != 0;
+                            t->q_mult = qm;
+                            t->route_tag = "deep";
+                            test_cases.emplace_back(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
     // SJKV128-PF prefill cases (only with SJKV128_PF_CASES=1; filter -p route=pf): the packed D128 prefill route at the
     // production widths (T 512 and 1024, where the mask scan meets the two-stage loader) on GQA 6 / 8 / 4 pairs (ncols2 2 / 8 / 4
     // under GGML_CUDA_INK_SJ_D128_GQA=1), two depths. Run once with the flag off and once on; each comparison prints its NMSE.
