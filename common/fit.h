@@ -126,6 +126,9 @@ bool common_moe_cache_snap_dsv41_layer_split(
         std::vector<uint32_t> & layers,
         uint32_t n_model_layers);
 
+// [MC09-MTPGPU] last startup warning of the fit about experts that do not fit on the GPU (empty when none); copy, thread-safe
+const std::string common_fit_moe_slow_warning();
+
 enum common_params_fit_status {
     COMMON_PARAMS_FIT_STATUS_SUCCESS = 0, // found allocations that are projected to fit
     COMMON_PARAMS_FIT_STATUS_FAILURE = 1, // could not find allocations that are projected to fit

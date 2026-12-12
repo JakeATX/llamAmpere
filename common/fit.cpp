@@ -34,6 +34,19 @@
 extern char ** environ;
 #endif
 
+#include <mutex>
+
+// [MC09-MTPGPU] number of NextN (MTP) layers of the model the fit last measured (set where hp_ngl is read) and the last "experts do not
+// fit" startup warning of the fit (cleared at every fit start, printed again by the server after the other startup guards).
+static std::atomic<uint32_t> g_fit_nextn_layers{0};
+static std::mutex            g_fit_slow_mu;
+static std::string           g_fit_slow_warning;
+static std::string           g_fit_slow_last;   // the text last built (the build is deduplicated per (ctx, slots), the publish is not)
+const std::string common_fit_moe_slow_warning() {
+    std::lock_guard<std::mutex> lk(g_fit_slow_mu);
+    return g_fit_slow_warning;
+}
+
 common_fit_ram_result common_fit_ram_plan(uint64_t available,
         const std::array<common_fit_ram_request, COMMON_FIT_RAM_COUNT> & requests) {
     constexpr uint64_t MiB = 1ull << 20;
@@ -1285,6 +1298,7 @@ static std::vector<llama_device_memory_data> common_measure_device_memory(
         }
     }
     hp_ngl         = llama_model_n_layer(model.get());
+    g_fit_nextn_layers.store(eff_load_mtp ? llama_model_n_layer_nextn(model.get()) : 0);
     if (eff_load_mtp) {
         hp_ngl    += llama_model_n_layer_nextn(model.get());
     }
@@ -1697,6 +1711,8 @@ static void common_params_fit_impl(
     constexpr int64_t MiB = 1024*1024;
     typedef std::vector<llama_device_memory_data> dmds_t;
     const llama_model_params default_mparams = llama_model_default_params();
+
+    { std::lock_guard<std::mutex> lk(g_fit_slow_mu); g_fit_slow_warning.clear(); } // [MC09-MTPGPU] each fit run re-decides
 
     std::vector<ggml_backend_dev_t> devs;
     uint32_t hp_ngl = 0; // hparams.n_gpu_layers
@@ -2365,7 +2381,16 @@ static void common_params_fit_impl(
                         "type has no fast CPU kernel, so each expert layer left in system RAM is slow%s\n", __func__, cparams->n_ctx,
                         n_ctx_auto ? "full context requested" : "set by -c",
                         keep ? string_format(" (-c %u or less keeps every expert on the GPU)", keep * step).c_str() : "");
+                    {   // [MC09-MTPGPU] loud startup warning (also re-printed by the server after the startup guards)
+                        std::string w = string_format("SLOW PATH: -c %" PRIu32 " (%" PRIu32 " slots) leaves no room for every expert on the GPU; the layers left in system RAM run "
+                            "much slower (decode and prefill). ", cparams->n_ctx, n_seq_ctx);
+                        w += keep ? string_format("Use -c %u or less (about %u tokens per slot) to keep every expert on the GPU, or fewer slots (-np).", keep * step, keep * step / std::max<uint32_t>(1, n_seq_ctx))
+                                  : std::string("Use a smaller -c or fewer slots (-np).");
+                        std::lock_guard<std::mutex> lk(g_fit_slow_mu);
+                        g_fit_slow_last = w;
+                    }
                 }
+                { std::lock_guard<std::mutex> lk(g_fit_slow_mu); g_fit_slow_warning = g_fit_slow_last; }
             }
         }
         if (fits) {
@@ -3178,6 +3203,7 @@ static void common_params_fit_impl(
         }
         assert(uint32_t(mparams.n_gpu_layers) <= hp_ngl + 1);
         uint32_t il0 = hp_ngl + 1 - mparams.n_gpu_layers; // start index for tensor buft overrides
+        const uint32_t il_gpu_start = il0;                // first layer index that is not wholly on the CPU
 
         // the skipped NextN layers come right before the output layer, put them on the same device as the output layer
         // so that the layers assigned by the model loader match the layers above
@@ -3198,7 +3224,41 @@ static void common_params_fit_impl(
         size_t itbo = 0;
         for (size_t id = 0; id < nd; id++) {
             il0 += ngl_per_device[id].n_full();
+            // [MC09-MTPGPU] the overflow walks the LAST layers, which are the NextN/MTP layers. A drafter layer whose experts live on the
+            // host stalls every draft step (3-4 per round) and the MTP prompt pass; a trunk layer is read once per round. So the overflow
+            // never picks an MTP layer (single device, default ON, LLAMA_FIT_MTP_GPU=0 restores the old pick): each MTP layer in the range
+            // is swapped for the highest trunk layer that is not already in the range and is not wholly on the CPU. Same bytes, no math change.
+            std::vector<uint32_t> part_idx;
             for (uint32_t il = il0; il < il0 + ngl_per_device[id].n_part; il++) {
+                part_idx.push_back(il);
+            }
+            const uint32_t n_nextn = g_fit_nextn_layers.load();
+            if (nd == 1 && mparams.load_mtp && n_nextn > 0 && hp_ngl > n_nextn && common_get_env("LLAMA_FIT_MTP_GPU") != "0") {
+                const uint32_t trunk_end = hp_ngl - n_nextn;
+                uint32_t swapped = 0;
+                for (uint32_t & il : part_idx) {
+                    if (il < trunk_end || il >= hp_ngl) {
+                        continue; // trunk layer, or the output slot (no expert tensors)
+                    }
+                    for (uint32_t r = trunk_end; r-- > il_gpu_start; ) {
+                        if (std::find(part_idx.begin(), part_idx.end(), r) == part_idx.end()) {
+                            il = r;
+                            swapped++;
+                            break;
+                        }
+                    }
+                }
+                std::sort(part_idx.begin(), part_idx.end());
+                if (swapped > 0) {
+                    static std::atomic<bool> logged{false};
+                    if (!logged.exchange(true)) {
+                        LOG_INF("%s: MTP-on-GPU: %u MTP layer(s) kept off the host overflow; the same expert bytes come from trunk layer(s) %u..%u (LLAMA_FIT_MTP_GPU=0 restores the old pick)\n",
+                            __func__, swapped, part_idx.front(), part_idx.back());
+                    }
+                }
+            }
+            for (size_t ip = 0; ip < part_idx.size(); ip++) {
+                const uint32_t il = part_idx[ip];
                 if (itbo + 1 >= ntbo) {
                     tensor_buft_overrides[itbo].pattern = nullptr;
                     tensor_buft_overrides[itbo].buft    = nullptr;
@@ -3207,8 +3267,8 @@ static void common_params_fit_impl(
                     throw common_params_fit_exception("llama_max_tensor_buft_overrides() == "
                         + std::to_string(ntbo) + " is insufficient for model");
                 }
-                tensor_buft_overrides[itbo].pattern = get_overflow_pattern(il, il == il0 ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE);
-                tensor_buft_overrides[itbo].buft = il == il0 ? overflow_bufts[id] : ggml_backend_cpu_buffer_type();
+                tensor_buft_overrides[itbo].pattern = get_overflow_pattern(il, ip == 0 ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE);
+                tensor_buft_overrides[itbo].buft = ip == 0 ? overflow_bufts[id] : ggml_backend_cpu_buffer_type();
                 itbo++;
             }
             il0 += ngl_per_device[id].n_part;

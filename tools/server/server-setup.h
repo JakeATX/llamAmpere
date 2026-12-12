@@ -2,6 +2,7 @@
 
 #include "server-common.h"
 #include "common.h"
+#include "fit.h"
 #include "src/llama-context.h"
 #include "src/llama-model.h"
 #include "ggml/src/ggml-backend-moe-cache.h"
@@ -122,6 +123,10 @@ static void server_setup_report(const common_params & params, llama_context * ct
     const char * draft_device = server_setup_draft_device(draft);
     if (gpu_exists && draft && std::strcmp(draft_device, "GPU") != 0) {
         warn("draft/MTP has CPU work while a GPU exists; remove CPU draft overrides and check draft GPU layers");
+    }
+    // [MC09-MTPGPU] the fit's "experts do not fit on the GPU" decision, repeated here so it is not lost among the other startup lines
+    if (const std::string slow = common_fit_moe_slow_warning(); !slow.empty()) {
+        warn(slow);
     }
     const int cores = common_cpu_get_num_physical_cores();
     if (llama_n_threads(ctx) != cores || llama_n_threads_batch(ctx) != cores) {
