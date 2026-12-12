@@ -4,6 +4,7 @@
 #include "common.h"
 #include "src/llama-context.h"
 #include "src/llama-model.h"
+#include "src/llama-ink-host.h"
 #include "ggml/src/ggml-backend-moe-cache.h"
 
 #include <algorithm>
@@ -177,8 +178,14 @@ static void server_setup_report(const common_params & params, llama_context * ct
             warn(string_format("host experts need %.2f GiB, available RAM/job headroom is %.2f GiB; disk paging is likely", (host_experts + draft_experts) / 1073741824.0, available / 1073741824.0));
         }
     }
-    // fork (FNFALLBACK): repeat the load-time pin refusal at the end of startup, where it is seen
-    if (model.moe_unpinned_bytes && !model.moe_unpinned_need) {
+    // fork (FNFALLBACK): repeat the load-time pin refusal at the end of startup, where it is seen.
+    // LAPTOP16B: but not when the experts were page-locked after the load (PINHOST / INKHOST pin a copy or the file pages
+    // in place): the load-time line says what the loader did, the [PINHOST]/[INKHOST] line says what is true now.
+    const size_t late_pinned = llama_ink_host_pinned_bytes(model);
+    if (model.moe_unpinned_bytes && late_pinned >= model.moe_unpinned_bytes) {
+        SRV_INF("experts: the loader left %.2f GiB in file pages, then page-locked %.2f GiB (see the [PINHOST]/[INKHOST] line): pinned\n",
+                model.moe_unpinned_bytes / 1073741824.0, late_pinned / 1073741824.0);
+    } else if (model.moe_unpinned_bytes && !model.moe_unpinned_need) {
         warn(string_format("EXPERTS NOT PINNED (slower decode): %.2f GiB experts run from model file pages because this system cannot pin them",
                 model.moe_unpinned_bytes / 1073741824.0));
     } else if (model.moe_unpinned_bytes) {
@@ -225,5 +232,5 @@ static void server_setup_report(const common_params & params, llama_context * ct
             effective_cache_bytes / 1048576.0, legacy_cache_bytes > 0 && cache_status <= 0 ? 1 : cache_status,
             b1 < 0 ? "pending" : b1 ? "on" : "off", passes, llama_n_threads(ctx), llama_n_threads_batch(ctx), draft ? llama_n_threads(draft) : 0, draft ? llama_n_threads_batch(draft) : 0, cores,
             batch, ubatch, context, draft_device, server_setup_kv(ctx).c_str(), server_setup_kv(draft).c_str(), warnings,
-            llama_model_moe_arena_size(&model) ? "pinned" : model.moe_unpinned_bytes ? "file-pages" : "n/a");
+            llama_model_moe_arena_size(&model) ? "pinned" : model.moe_unpinned_bytes ? (late_pinned >= model.moe_unpinned_bytes ? "pinned" : "file-pages") : "n/a");
 }

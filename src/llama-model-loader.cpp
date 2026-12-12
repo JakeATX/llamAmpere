@@ -3579,10 +3579,14 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
             LLAMA_LOG_WARN("%s: EXPERTS NOT PINNED (slower decode): this system cannot pin %.2f GiB of expert memory; "
                     "experts stay in model file pages\n", __func__, total / double(GiB));
         } else {
-            LLAMA_LOG_WARN("%s: EXPERTS NOT PINNED (slower decode): %.2f GiB experts need %.2f GiB usable RAM to pin "
-                    "(%.2f GiB headroom%s), %.2f GiB usable now; free %.2f GiB more RAM and restart for full speed. "
+            // LAPTOP16B: "need" is the LOADER's pin-in-place rule (experts + headroom, or under --fit 5 GiB + 2.5x the experts, the
+            // RAM share); the post-load page-lock (PINHOST / INKHOST) has its own, smaller test and may still pin a copy: say so
+            LLAMA_LOG_WARN("%s: EXPERTS NOT PINNED AT LOAD (slower decode unless the [PINHOST]/[INKHOST] line after it says they were "
+                    "page-locked): %.2f GiB experts need %.2f GiB usable RAM to pin in place "
+                    "(%.2f GiB headroom%s), %.2f GiB usable now%s; free %.2f GiB more RAM and restart for full speed. "
                     "Experts stay in model file pages\n", __func__, total / double(GiB), need / double(GiB),
                     reserve / double(GiB), quota_ok ? "" : " and the --fit RAM share", available / double(GiB),
+                    llama_moe_arena::ram_limit_note().c_str(),
                     (need > available ? need - available : 0) / double(GiB));
         }
 #ifdef __linux__

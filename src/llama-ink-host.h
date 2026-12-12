@@ -69,6 +69,9 @@ void llama_ink_host_free(void * ptr, size_t size);
 // streamer allocates its slots from (for the arena layout), may be nullptr. No-op unless one of the env vars is set.
 void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_t buft_dev);
 
+// LAPTOP16B: bytes of host experts that llama_ink_host_prepare page-locked for this model (0 when none)
+size_t llama_ink_host_pinned_bytes(const llama_model & model);
+
 // whether [ptr, ptr + size) is host expert memory that llama_ink_host_prepare page-locked
 bool llama_ink_host_pinned(const void * ptr, size_t size);
 

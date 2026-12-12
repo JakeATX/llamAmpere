@@ -397,6 +397,17 @@ size_t llama_ink_host_layer_span(const void * ptr, ggml_backend_buffer_type_t bu
     return it != r.spans.end() && it->second.second == buft_dev ? it->second.first : 0;
 }
 
+size_t llama_ink_host_pinned_bytes(const llama_model & model) {
+    const auto state = std::static_pointer_cast<ink_host_state>(model.ink_host_pin());
+    size_t n = 0;
+    if (state) {
+        for (const auto & p : state->pinned_ranges) {
+            n += p.second - p.first;
+        }
+    }
+    return n;
+}
+
 void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_t buft_dev) {
     if (model.ink_host_pin() || model.hparams.n_expert == 0) {
         return;
@@ -421,8 +432,8 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
             const double need = llama_ink_host_headroom();
             if (avail < need) {
                 LLAMA_LOG_WARN("%s: [PINHOST] auto off (post-load free RAM below headroom): %.2f GiB of host experts stay in "
-                        "unpinned anonymous RAM (may swap), free RAM %.1f GiB, need %.1f GiB; LLAMA_PINHOST=0 turns it off\n", __func__,
-                        ink_buf->size / 1073741824.0, avail / 1073741824.0, need / 1073741824.0);
+                        "unpinned anonymous RAM (may swap), free RAM %.1f GiB%s, need %.1f GiB; LLAMA_PINHOST=0 turns it off\n", __func__,
+                        ink_buf->size / 1073741824.0, avail / 1073741824.0, llama_moe_arena::ram_limit_note().c_str(), need / 1073741824.0);
                 return;
             }
         }
@@ -536,10 +547,10 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
         if (!why && pinhost == llama_pinhost_mode::automatic && avail < need) {
             why = "not enough free RAM";
         }
-        LLAMA_LOG_WARN("%s: [PINHOST] %s%s%s: %.2f GiB of host experts (%s), free RAM %.1f GiB, need %.1f GiB "
+        LLAMA_LOG_WARN("%s: [PINHOST] %s%s%s: %.2f GiB of host experts (%s), free RAM %.1f GiB%s, need %.1f GiB "
                 "(%.1f GiB headroom); LLAMA_PINHOST=0 turns it off\n", __func__, why ? "off (" : "on", why ? why : "",
                 why ? ")" : "", bytes/1073741824.0, file_backed ? "file pages -> anonymous arena" : "anonymous, pinned in place",
-                avail/1073741824.0, need/1073741824.0, headroom/1073741824.0);
+                avail/1073741824.0, why ? llama_moe_arena::ram_limit_note().c_str() : "", need/1073741824.0, headroom/1073741824.0);
         in_place_ro = file_backed;
 #else
         // no RAM probe and no arena off Linux: auto stays off, LLAMA_PINHOST=1 pins writable experts in place

@@ -87,6 +87,8 @@ struct llama_moe_arena {
         uint64_t memtotal  = 0;          // MemTotal (0 when not found)
         uint64_t limit     = UINT64_MAX; // tightest min(memory.max, memory.high) on the path; UINT64_MAX = none
         uint64_t total     = 0;          // min(memtotal, limit): host RAM this process may use; 0 when unknown
+        std::string limit_file;          // LAPTOP16B: "memory.max" or "memory.high": the file that gave `limit`
+        std::string limit_dir;           // LAPTOP16B: the group directory of that file
     };
     // Pure reader behind available_memory(): meminfo_path is a /proc/meminfo, cgroup_root a /sys/fs/cgroup and
     // cgroup_rel the "0::" path of /proc/self/cgroup ("" skips the group check). Tests pass fake files.
@@ -94,6 +96,9 @@ struct llama_moe_arena {
             const std::string & cgroup_rel);
     // RAMSAFE: host RAM from the same reader, capped by the tightest cgroup v2 limit; 0 when unknown.
     static size_t total_memory();
+    // LAPTOP16B: one sentence naming a cgroup memory.max / memory.high that holds the usable RAM below the machine's
+    // (" (cgroup memory.high=20.00 GiB ... )"), "" when no limit binds. For the messages that say how much RAM is usable.
+    static std::string ram_limit_note();
     // RAMSAFE (opt-in): RAM left free when page-locked expert storage is admitted (the arena, and the in-place
     // locked mappings behind it). One sixth of RAM, held to 8..16 GiB: 64 GB -> about 10.4 GiB, 96 GB and up ->
     // 16 GiB. The 5 GiB stop is separate and unchanged.

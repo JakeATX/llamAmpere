@@ -275,7 +275,7 @@ R"ARCHJSON(
         {"env": "LLAMA_SPEC_COPY_FIRST_COOL",         "value": "2",    "single_slot": true, "why": "copy-first cooldown rounds after poor span (-np 1 only)"}
       ],
       "watch": [
-        {"env": "GGML_CUDA_Q4_QKNR_QWHT",       "why": "Wave 7.2 fused Q plain256 WHT in the QK norm + RoPE kernel: never printed its engaged line in the Wave 7.2 trap or speed arms on the ship config, so it stays opt-in =1 until it engages and passes its =2 check"},
+        {"env": "GGML_CUDA_Q4_QKNR_QWHT",       "why": "Wave 7.2 fused Q plain256 WHT in the QK norm + RoPE kernel. OFF here only means the variable is unset: unset is 'auto', which runs it for prefill rows (T > 8, with GGML_CUDA_Q4P_QKNR_PREFILL default on) and not for decode, so a '[Q4_QKNR_QWHT] engaged (mode=-1 ...)' line in the log is expected on a prompt; =1 also runs it for decode, =2 adds the check, =0 turns it off"},
         {"env": "GGML_CUDA_AI5_VERIFY_W2",       "why": "Wave 7.1 AI5 verify W2: opt-in =1 only; about -10% vs baseline and not output-identical (greedy diverged at char 166 and 225 on the two test prompts)"},
         {"env": "GGML_CUDA_AI4_ID_TOKEN_FIRST", "why": "BC-251: gate and up expert matmuls share one activation quantize (_VIEW, _WIDE extend it); exact, gate pending"},
         {"env": "LLAMA_MOE_COPY_DENSE",         "why": "GS12: bridge short gaps in routed expert uploads with one dense copy; exact, gate pending"}

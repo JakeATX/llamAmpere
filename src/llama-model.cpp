@@ -2784,9 +2784,9 @@ static ink_host_load prepare_ink_host_load(const llama_model & model, llama_mode
     if (ml.use_mmap && pin_mode == llama_pinhost_mode::automatic) {
         const double avail = (double) llama_moe_arena::available_memory();
         const double need = (double) total + llama_ink_host_headroom();
-        LLAMA_LOG_WARN("%s: [PINHOST] auto %s: %.2f GiB of host experts, free RAM %.1f GiB, need %.1f GiB\n",
+        LLAMA_LOG_WARN("%s: [PINHOST] auto %s: %.2f GiB of host experts, free RAM %.1f GiB%s, need %.1f GiB\n",
                 __func__, avail >= need ? "uses the final direct buffer" : "keeps mmap", total / 1073741824.0,
-                avail / 1073741824.0, need / 1073741824.0);
+                avail / 1073741824.0, avail < need ? llama_moe_arena::ram_limit_note().c_str() : "", need / 1073741824.0);
         if (avail < need) {
             return load;
         }

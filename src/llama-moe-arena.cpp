@@ -384,8 +384,13 @@ llama_moe_arena::ram_view llama_moe_arena::read_ram_view(const std::string & mem
         const std::string dir = cgroup_root + (rel == "/" ? "" : rel);
         uint64_t limit = UINT64_MAX, high = 0, current = 0;
         ram_file_value(dir + "/memory.max", limit); // "max" or no file leaves UINT64_MAX
-        if (ram_file_value(dir + "/memory.high", high) && high < limit) { limit = high; }
-        if (limit < view.limit) { view.limit = limit; } // RAMSAFE: caps total_memory(); does not touch available
+        const char * limit_file = "memory.max";
+        if (ram_file_value(dir + "/memory.high", high) && high < limit) { limit = high; limit_file = "memory.high"; }
+        if (limit < view.limit) { // RAMSAFE: caps total_memory(); does not touch available
+            view.limit = limit;
+            view.limit_file = limit_file;
+            view.limit_dir = dir;
+        }
         if (limit != UINT64_MAX && ram_file_value(dir + "/memory.current", current)) {
             // The group's file LRU (active + inactive) is page cache the kernel reclaims at the limit, as MemAvailable
             // assumes system-wide. shmem sits on the anon LRU in cgroup v2 and mlocked pages on unevictable, so both
@@ -433,6 +438,25 @@ static const std::string & arena_cgroup_rel() {
     return rel;
 }
 #endif
+
+std::string llama_moe_arena::ram_limit_note() {
+#ifdef __linux__
+    const ram_view v = read_ram_view("/proc/meminfo", "/sys/fs/cgroup", arena_cgroup_rel());
+    if (v.limit == UINT64_MAX || v.limit >= v.memtotal) {
+        return std::string();
+    }
+    char buf[640];
+    const bool high = v.limit_file == "memory.high";
+    snprintf(buf, sizeof(buf), " (usable RAM is held below the machine's %.2f GiB by a cgroup limit: %s=%.2f GiB on %s%s; "
+            "raise it or start the server in its own unit, e.g. systemd-run --user --scope -p MemoryHigh=infinity -p MemoryMax=infinity)",
+            v.memtotal / 1073741824.0, v.limit_file.c_str(), v.limit / 1073741824.0, v.limit_dir.c_str(),
+            high ? ", a soft limit: above it the kernel throttles and reclaims, and pinned pages cannot be reclaimed, so it is honoured" :
+                   ", a hard limit");
+    return buf;
+#else
+    return std::string();
+#endif
+}
 
 size_t llama_moe_arena::total_memory() {
 #ifdef __linux__
