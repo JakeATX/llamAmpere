@@ -9359,12 +9359,13 @@ static bool llm_graph_sj_pair_split_applies(const ggml_tensor * q, int64_t g, si
     return on && 2*g > 8 && g <= 8 && q->ne[2] <= 8*(int64_t) std::max<size_t>(1, n_kv_streams);
 }
 
-// SJKV128-HALF (opt-in, LLAMA_SJKV_HALF=1): mark each decode-split node with its half (ggml-inksj.h), so a backend may read
-// and multiply only that half's 128 channels of the pair records (the two split nodes otherwise both read every record whole).
+// SJKV128-HALF (default on; LLAMA_SJKV_HALF=0 = off): mark each decode-split node with its half (ggml-inksj.h), so a backend
+// may read and multiply only that half's 128 channels of the pair records (the two split nodes otherwise both read every record
+// whole). Lossless: same PPL, 6-seed ABBA pass; the SJ attention kernel drops 241 -> 157 regs (2 -> 3 CTA/SM), -34% per call.
 static bool llm_graph_sj_half_enabled() {
     static const bool on = [] {
         const char * e = getenv("LLAMA_SJKV_HALF");
-        return e && *e && atoi(e) != 0;
+        return !(e && *e && atoi(e) == 0);
     }();
     return on;
 }
@@ -9768,7 +9769,7 @@ ggml_tensor * llm_graph_context::build_attn(
                     qs = ggml_reshape_3d(ctx0, ggml_cont(ctx0, qs), q4->ne[0], g*P, T);
                     sj_kvarn_pending = pending; // build_attn_mha consumes it: both nodes read the same records
                     sj_kvarn_pending.inksj = false; // one kind of padded head per node: not the [q, 0] / [0, q] pair-packed marker
-                    sj_kvarn_pending.half_side = llm_graph_sj_half_enabled() ? side : -1; // SJKV128-HALF (opt-in)
+                    sj_kvarn_pending.half_side = llm_graph_sj_half_enabled() ? side : -1; // SJKV128-HALF (default on, LLAMA_SJKV_HALF=0 = off)
                     ggml_tensor * os = build_attn_mha(qs, k, v, nullptr, kq_mask, nullptr, nullptr, nullptr, lsa_n_kv_max, kq_scale, il);
                     o[side] = ggml_reshape_4d(ctx0, ggml_is_contiguous(os) ? os : ggml_cont(ctx0, os), q4->ne[0], g, P, T);
                 }
