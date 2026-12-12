@@ -8046,9 +8046,8 @@ bool llm_graph_context::build_attn_lsa_mean_refresh(
     }
     inp->lsa_n_blk = nbm;
 
-    // F32 [dx*B, n] rows of B cells -> [dx, n] block means
-    auto mean_rows = [&](ggml_tensor * x, int64_t dx) {
-        const int64_t n = x->ne[1];
+    // F32 [dx, B*n] or [dx*B, n] rows of B cells -> [dx, n] block means
+    auto mean_rows = [&](ggml_tensor * x, int64_t dx, int64_t n) {
         ggml_tensor * xt = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, x, dx, B, n), 1, 0, 2, 3)); // [B, dx, n]
         return ggml_reshape_2d(ctx0, ggml_scale(ctx0, ggml_sum_rows(ctx0, xt), 1.0f/(float) B), dx, n);
     };
@@ -8071,7 +8070,7 @@ bool llm_graph_context::build_attn_lsa_mean_refresh(
             }
             ggml_tensor * xa = ggml_concat(ctx0, ggml_cast(ctx0, ring, GGML_TYPE_F32), xn, 1); // [dx, n_ring + T]
             ggml_tensor * g  = ggml_get_rows(ctx0, xa, inp->lsa_u_rblk);                      // [dx, n_u*B]
-            w = ggml_set_rows(ctx0, mc, mean_rows(ggml_reshape_2d(ctx0, g, dx*B, g->ne[1]/B), dx), inp->lsa_u_blk);
+            w = ggml_set_rows(ctx0, mc, mean_rows(g, dx, g->ne[1]/B), inp->lsa_u_blk);
             // carry the ubatch's last m rows; reading them from xa orders this write after the gather's ring read
             const int64_t m = inp->lsa_q_ring->ne[0];
             ggml_tensor * tail = ggml_view_2d(ctx0, xa, dx, m, xa->nb[1], (size_t) (ring->ne[1] + T - m)*xa->nb[1]);
@@ -8088,7 +8087,7 @@ bool llm_graph_context::build_attn_lsa_mean_refresh(
             ggml_tensor * wr = ggml_set_rows(ctx0, ring, xn, inp->lsa_q_ring);
             ggml_build_forward_expand(gf, wr);
             ggml_tensor * g = ggml_get_rows(ctx0, ggml_view_2d(ctx0, wr, dx*B, ring->ne[1]/B, wr->nb[1]*B, 0), inp->lsa_u_rblk);
-            w = ggml_set_rows(ctx0, mc, mean_rows(g, dx), inp->lsa_u_blk); // get_rows gives F32
+            w = ggml_set_rows(ctx0, mc, mean_rows(g, dx, g->ne[1]), inp->lsa_u_blk); // get_rows gives F32
         } else if (!valid) {
             if (nbs <= 0) {
                 return (ggml_tensor *) nullptr;
@@ -8104,13 +8103,13 @@ bool llm_graph_context::build_attn_lsa_mean_refresh(
                 const int64_t nc = std::min<int64_t>(CB, nbs - c0);
                 ggml_tensor * x  = ggml_cast(ctx0, ggml_view_2d(ctx0, base, dx*B, nc, base->nb[1]*B, (size_t) c0*B*base->nb[1]),
                                              GGML_TYPE_F32);
-                ggml_tensor * mx = mean_rows(x, dx);
+                ggml_tensor * mx = mean_rows(x, dx, x->ne[1]);
                 m = m ? ggml_concat(ctx0, m, mx, 1) : mx;
             }
             w = ggml_cpy(ctx0, m, ggml_view_2d(ctx0, mc, dx, nbs, mc->nb[1], 0));
         } else {
             ggml_tensor * g = ggml_get_rows(ctx0, ggml_view_2d(ctx0, base, dx*B, nbm, base->nb[1]*B, 0), inp->lsa_u_blk);
-            w = ggml_set_rows(ctx0, mc, mean_rows(g, dx), inp->lsa_u_blk);
+            w = ggml_set_rows(ctx0, mc, mean_rows(g, dx, g->ne[1]), inp->lsa_u_blk);
         }
         ggml_build_forward_expand(gf, w);
         return ggml_view_2d(ctx0, w, dx, std::max<int64_t>(nbs, 1), mc->nb[1], 0); // ordered after this graph's refresh

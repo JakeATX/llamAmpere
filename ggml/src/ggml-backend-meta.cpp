@@ -775,8 +775,15 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         }
         if (src_ss[0].axis == src_ss[1].axis && src_ss[0].axis >= GGML_BACKEND_SPLIT_AXIS_2 &&
                 src_ss[0].axis < GGML_MAX_DIMS) {
-            GGML_ASSERT(split_states_equal(src_ss[0], src_ss[1]));
-            return src_ss[0];
+            const int ax = src_ss[0].axis;
+            if (tensor->src[0]->ne[ax] == tensor->src[1]->ne[ax]) {
+                GGML_ASSERT(split_states_equal(src_ss[0], src_ss[1]));
+                return src_ss[0];
+            }
+            // GQA broadcast on batch axis (e.g. unfused LSA COMP=2 Kb [D,nbs,H_kv] x qp [D,T,H]):
+            // each device holds matching head fractions; the ratio loop below checks exact consistency.
+            GGML_ASSERT(tensor->src[1]->ne[ax] % tensor->src[0]->ne[ax] == 0);
+            return {src_ss[1].axis, {0}, {1}, 1};
         }
         // batched matmul with the batches split across devices and a replicated activation
         if (src_ss[0].axis >= GGML_BACKEND_SPLIT_AXIS_2 && src_ss[0].axis < GGML_MAX_DIMS &&
@@ -996,6 +1003,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             GGML_ASSERT(tensor->src[4] == nullptr || src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             // SJ-KVaRN (src[5] body, src[6] descriptor): replicated attention needs the whole body on every device
             GGML_ASSERT(!ggml_flash_attn_ext_is_sj_kvarn(tensor) || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            GGML_ASSERT(tensor->src[7] == nullptr || src_ss[7].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            GGML_ASSERT(tensor->src[8] == nullptr || src_ss[8].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            GGML_ASSERT(tensor->src[9] == nullptr || src_ss[9].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
         }
 
@@ -1011,6 +1021,20 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         GGML_ASSERT(!ggml_flash_attn_ext_is_sj_kvarn(tensor) || src_ss[6].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         GGML_ASSERT(!ggml_flash_attn_ext_is_sj_kvarn(tensor) ||
                 src_ss[5].axis == (kv_split ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_MIRRORED));
+        // LSA extra FA sources: src[7] = VK K means (axis 0 if kv_split), src[8] = block/unit pick (mirrored),
+        // src[9] = VK V means (axis 0 if kv_split), LSE output (axis 0 matching Q heads), or kv_rows (mirrored).
+        GGML_ASSERT(tensor->src[7] == nullptr ||
+                src_ss[7].axis == (ggml_flash_attn_ext_get_lsa_vk(tensor) && kv_split ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_MIRRORED));
+        GGML_ASSERT(tensor->src[8] == nullptr || src_ss[8].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        if (tensor->src[9] != nullptr) {
+            if (ggml_flash_attn_ext_get_lsa_vk(tensor)) {
+                GGML_ASSERT(src_ss[9].axis == (kv_split ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_MIRRORED));
+            } else if (ggml_flash_attn_ext_get_lse(tensor) != nullptr) {
+                GGML_ASSERT(src_ss[9].axis == GGML_BACKEND_SPLIT_AXIS_0);
+            } else {
+                GGML_ASSERT(src_ss[9].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
+        }
         return {GGML_BACKEND_SPLIT_AXIS_1, {0}, {1}, 1};
     };
 
@@ -1255,6 +1279,17 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 } else if (tensor->view_src != nullptr) {
                     // full-tensor view created with ggml_view_tensor, transparent for the split state
                     split_state = ggml_backend_meta_get_split_state(stc, tensor->view_src, assume_sync);
+                } else if (strncmp(tensor->name, "lsa_lse", 7) == 0) {
+                    // LLAMA_LSA_HEADSPLIT: FA LSE auxiliary output is a compute-buffer leaf (op=NONE) whose head dim
+                    // splits on axis 0 when the layer's attention is head-split.
+                    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
+                    const ggml_backend_meta_device_context * dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+                    if (dev_ctx != nullptr && dev_ctx->get_split_state != nullptr) {
+                        split_state = dev_ctx->get_split_state(tensor, dev_ctx->get_split_state_ud);
+                        keep_ne = true;
+                    } else {
+                        split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+                    }
                 } else {
                     split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
                 }
@@ -1511,13 +1546,74 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_QWEN4_ATTN_GATE_MUL:
             case GGML_OP_QWEN4_MTP_COMB:
             case GGML_OP_DFLASH2_CONV:
-            case GGML_OP_LSA_BLOCK_SELECT:
-            case GGML_OP_LSA_COMP_MERGE:
             case GGML_OP_LSA_UNIT_LSE: {
-                // depth mix / loop gate read the replicated stream; the LSA select / merge ops read the replicated KV
-                // body and in-graph selection state. Not listed on purpose (they abort below): LSA_PREFETCH and
-                // MOE_OG_SLOTS keep host-side state with one consumer, which a replicated node would drain twice.
+                // depth mix / loop gate read the replicated stream; LSA_UNIT_LSE reads the mirrored index cache and
+                // mirrored query index (produced by all-reduced wq^T qs). Not listed on purpose (they abort below):
+                // LSA_PREFETCH and MOE_OG_SLOTS keep host-side state with one consumer, which a replicated node would drain twice.
                 split_state = handle_mirrored_only(src_ss);
+            } break;
+            case GGML_OP_LSA_BLOCK_SELECT: {
+                // Scoring, positions, mask, gate, summary planes, and desc (src[0..6], src[8]) are mirrored;
+                // optional src[7] (LLAMA_LSA_RESIDENT_STICKY body) may be split on axis 0 under LLAMA_LSA_HEADSPLIT.
+                for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+                    if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
+                        continue;
+                    }
+                    if (i == 7 && src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_0) {
+                        continue;
+                    }
+                    if (src_ss[i].axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                        GGML_ABORT("%s (%s): src[%zu] %s has split axis %d, expected mirrored",
+                            tensor->name, ggml_op_name(tensor->op), i, tensor->src[i]->name, (int) src_ss[i].axis);
+                    }
+                }
+                split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+            } break;
+            case GGML_OP_LSA_COMP_MERGE: {
+                // Mirrored: all sources mirrored -> mirrored output.
+                // Head-split (LLAMA_LSA_HEADSPLIT): o_kept/lse/kmv/vmv split on axis 0, q split on axis 1, nd mirrored ->
+                // each device merges its own heads locally (zero cross-card sync); H_kv in op_params[0] is scaled per device.
+                if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                    split_state = handle_mirrored_only(src_ss);
+                } else {
+                    GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0);
+                    GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_0);
+                    GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_1);
+                    GGML_ASSERT(src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_0);
+                    GGML_ASSERT(src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_0);
+                    GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                    split_state = {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
+                }
+            } break;
+            case GGML_OP_LSA_R2_MASS: {
+                // Exact shortlisted head-summed attention mass: linear sum across heads, so head-split computes a
+                // partial sum on each card (op_params[0] scaled to local H_kv) and all-reduces to mirrored [n_kv, T].
+                if (src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                    split_state = handle_mirrored_only(src_ss);
+                } else {
+                    const bool is_sj = tensor->src[3] != nullptr;
+                    GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_1);
+                    GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                    GGML_ASSERT(src_ss[0].axis == (is_sj ? GGML_BACKEND_SPLIT_AXIS_2 : GGML_BACKEND_SPLIT_AXIS_0));
+                    if (is_sj) {
+                        GGML_ASSERT(src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_0);
+                        GGML_ASSERT(tensor->src[4] == nullptr || src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                    }
+                    // Verify matching head ratios across q (src[1]), k (src[0]), and optional SJ body (src[3]).
+                    const size_t n_b = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
+                    for (size_t j = 0; j < n_b; j++) {
+                        int64_t q_j = 0, k_j = 0;
+                        for (size_t s = 0; s < src_ss[1].n_segments; s++) { q_j += src_ss[1].ne[s*n_b + j] * src_ss[1].nr[s]; }
+                        for (size_t s = 0; s < src_ss[0].n_segments; s++) { k_j += src_ss[0].ne[s*n_b + j] * src_ss[0].nr[s]; }
+                        GGML_ASSERT(q_j * tensor->src[0]->ne[src_ss[0].axis] == k_j * tensor->src[1]->ne[1]);
+                        if (is_sj) {
+                            int64_t b_j = 0;
+                            for (size_t s = 0; s < src_ss[3].n_segments; s++) { b_j += src_ss[3].ne[s*n_b + j] * src_ss[3].nr[s]; }
+                            GGML_ASSERT(q_j * tensor->src[3]->ne[0] == b_j * tensor->src[1]->ne[1]);
+                        }
+                    }
+                    split_state = {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
+                }
             } break;
             default: {
                 GGML_ABORT("ggml op not implemented: %s", ggml_op_name(tensor->op));
@@ -1876,6 +1972,23 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
         }
         t_ij->flags = tensor->flags;
         memcpy(t_ij->op_params, tensor->op_params, sizeof(tensor->op_params));
+        if (tensor->op == GGML_OP_LSA_COMP_MERGE && split_dim == GGML_BACKEND_SPLIT_AXIS_0) {
+            const int64_t h_kv_full = ggml_get_op_params_i32(tensor, 0);
+            GGML_ASSERT(h_kv_full > 0 && tensor->ne[0] > 0 && (h_kv_full * ne[0]) % tensor->ne[0] == 0);
+            ggml_set_op_params_i32(t_ij, 0, (int32_t) ((h_kv_full * ne[0]) / tensor->ne[0]));
+        } else if (tensor->op == GGML_OP_LSA_R2_MASS && tensor->src[1] != nullptr &&
+                ggml_backend_buffer_is_meta(tensor->src[1]->buffer)) {
+            const ggml_backend_meta_split_state q_ss = ggml_backend_meta_get_split_state(stc, tensor->src[1], /*assume_sync =*/ true);
+            if (q_ss.axis == GGML_BACKEND_SPLIT_AXIS_1) {
+                int64_t q_j = 0;
+                for (size_t s = 0; s < q_ss.n_segments; s++) {
+                    q_j += q_ss.ne[s*n_simple_bufs + j] * q_ss.nr[s];
+                }
+                const int64_t h_kv_full = ggml_get_op_params_i32(tensor, 0);
+                GGML_ASSERT(h_kv_full > 0 && tensor->src[1]->ne[1] > 0 && (h_kv_full * q_j) % tensor->src[1]->ne[1] == 0);
+                ggml_set_op_params_i32(t_ij, 0, (int32_t) ((h_kv_full * q_j) / tensor->src[1]->ne[1]));
+            }
+        }
         ggml_set_name(t_ij, tensor->name);
         t_ij->buffer = simple_buf;
         t_ij->view_src = tensor->view_src;

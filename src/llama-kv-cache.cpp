@@ -817,7 +817,8 @@ llama_kv_cache::llama_kv_cache(
                 const uint32_t hkv_dev = (uint32_t) (ss.ne[0] / D);
                 const char * why = sj_kvarn.edge_layers > 0 ? "--sjkvarn-edge-layers" :
                     sj_wush_host.count((int32_t) il) ? "--sjkvarn-transform (WUSH)" :
-                    llama_lsa_cfg().mode != llama_lsa_config::OFF ? "LSA (LLAMA_LSA_MODE)" :
+                    (llama_lsa_cfg().mode != llama_lsa_config::OFF && (!llama_lsa_cfg().headsplit || llama_lsa_cfg().per_head)) ?
+                        (llama_lsa_cfg().headsplit ? "LSA per-head mode (LLAMA_LSA_PER_HEAD)" : "LSA (LLAMA_LSA_MODE)") :
                     (getenv("LLAMA_ELASTIC_KV") && atoi(getenv("LLAMA_ELASTIC_KV")) != 0) ? "LLAMA_ELASTIC_KV" : nullptr;
                 if (why) {
                     throw std::runtime_error(format("%s does not support %s yet; set %s=0 to run this attention replicated", sjkv_flag_name, why, sjkv_flag_name));

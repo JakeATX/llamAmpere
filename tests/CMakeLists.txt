@@ -1128,6 +1128,13 @@ target_link_libraries(test-ai-act-opt-cpu PRIVATE ggml-base)
 target_include_directories(test-ai-act-opt-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_test(test-ai-act-opt-cpu LABEL "main;cpu")
 
+# Split-head LSA parity harness (runs on 2 CUDA GPUs if present, else 2 CPU backends via meta device)
+add_executable(test-lsa-headsplit test-lsa-headsplit.cpp)
+target_link_libraries(test-lsa-headsplit PRIVATE ggml ggml-base)
+target_include_directories(test-lsa-headsplit PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/include)
+llama_test(test-lsa-headsplit LABEL "main;cpu")
+set_tests_properties(test-lsa-headsplit PROPERTIES SKIP_RETURN_CODE 77)
+
 if (GGML_CUDA)
     # GPU parity & physical FP32-skip verification harness for runtime activation & prefill optimizations
     add_executable(test-ai-act-opt-gpu test-ai-act-opt-gpu.cpp)

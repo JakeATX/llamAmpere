@@ -687,6 +687,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_qk_norm         ("blk\\.\\d*\\.attn_(q|k)_norm\\.weight");
     static const std::regex pattern_kv_cache        ("cache_(k|v)_l\\d*");
     static const std::regex pattern_sj_body         ("cache_sj_kvarn_l\\d+"); // SJ-KVaRN sealed record pool of a trunk or built-in MTP layer
+    static const std::regex pattern_lsa_map         ("lsa\\.\\d+\\.(wq|wk)"); // LLAMA_LSA_HEADSPLIT: per-KV-head slice of LSA map
+    static const std::regex pattern_lsa_mean        ("lsa_(kmean|vmean|kring|vring)_cache_.*_l\\d+"); // LLAMA_LSA_HEADSPLIT: per-KV-head block means / staging ring
+    static const std::regex pattern_lsa_lse         ("lsa_lse-\\d+(-s\\d+)?"); // LLAMA_LSA_HEADSPLIT: per-Q-head FA LSE output
     static const std::regex pattern_idx_cache       ("cache_idx_(k|v)_l\\d*");
     static const std::regex pattern_dsv4_state      ("dsv4_(csa|hca|lid)_state_(kv|score)_l\\d*");
     static const std::regex pattern_attn_sinks      ("blk\\.\\d*\\.attn_sinks.weight");
@@ -941,6 +944,24 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             il = std::stoull(tensor_name.substr(layer_index_start + 2));
             prefix = "blk." + std::to_string(il) + ".";
             rotation = get_il_eff(il) % ud->n_devices;
+        } else if (tensor_name.compare(0, 4, "lsa.") == 0) {
+            const size_t dot = tensor_name.find('.', 4);
+            GGML_ASSERT(dot != std::string::npos);
+            il = std::stoull(tensor_name.substr(4, dot - 4));
+            prefix = "blk." + std::to_string(il) + ".";
+            rotation = get_il_eff(il) % ud->n_devices;
+        } else if (tensor_name.compare(0, 10, "lsa_kmean_") == 0 || tensor_name.compare(0, 10, "lsa_vmean_") == 0 ||
+                   tensor_name.compare(0, 10, "lsa_kring_") == 0 || tensor_name.compare(0, 10, "lsa_vring_") == 0) {
+            const size_t layer_index_start = tensor_name.rfind("_l");
+            GGML_ASSERT(layer_index_start != std::string::npos);
+            il = std::stoull(tensor_name.substr(layer_index_start + 2));
+            prefix = "blk." + std::to_string(il) + ".";
+            rotation = get_il_eff(il) % ud->n_devices;
+        } else if (tensor_name.compare(0, 8, "lsa_lse-") == 0) {
+            const size_t dash = tensor_name.find('-', 8);
+            il = std::stoull(tensor_name.substr(8, dash == std::string::npos ? std::string::npos : dash - 8));
+            prefix = "blk." + std::to_string(il) + ".";
+            rotation = get_il_eff(il) % ud->n_devices;
         } else {
             il = 0;
             rotation = hparams.n_layer() % ud->n_devices;
@@ -1045,6 +1066,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // (same reference tensor, so the same KV-head units); the rule after the mirror rules keeps it mirrored unless
         // the layer's attention is head-split
         if (llama_tsplit_sjkv_heads_enabled(*ud->model) && std::regex_match(tensor_name, pattern_sj_body)) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight", "attn_output_a.weight");
+        }
+        // LLAMA_LSA_HEADSPLIT: split LSA map (wq/wk), block means/rings (kmean/vmean/kring/vring), and FA LSE
+        // along the head axis matching cache_k / attn_output.weight; non-head-split layers fall back to MIRRORED below.
+        if (ud->sj_kvarn && llama_tsplit_sjkv_heads_enabled(*ud->model) && llama_lsa_cfg().headsplit &&
+                (std::regex_match(tensor_name, pattern_lsa_map) ||
+                 std::regex_match(tensor_name, pattern_lsa_mean) ||
+                 std::regex_match(tensor_name, pattern_lsa_lse))) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight", "attn_output_a.weight");
         }
 
@@ -1520,7 +1549,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             // K/V. With an AI+ head unit the old lcm(2*n_embd_q, blck_size_perf) can be half the K/V groups (h even).
             const int64_t granularity_qg   = ai_h > 1 ? 2*granularity_q : std::lcm(2*int64_t(n_embd_q), blck_size_perf);
             const int64_t granularity_head = granularity_q / hparams.n_embd_head_k(il); // for tensors with one value per head
-            if (std::regex_match(tensor_name, pattern_attn_gate_bias)) {
+            if (std::regex_match(tensor_name, pattern_attn_gate_bias) ||
+                std::regex_match(tensor_name, pattern_lsa_lse)) {
                 GGML_ASSERT(segments.size() == 1);
                 return {granularity_head};
             }
@@ -1580,9 +1610,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_kv_weight) ||
                 std::regex_match(tensor_name, pattern_v_exps_weight) ||
                 std::regex_match(tensor_name, pattern_kv_bias) ||
-                std::regex_match(tensor_name, pattern_kv_cache)) {
+                std::regex_match(tensor_name, pattern_kv_cache) ||
+                std::regex_match(tensor_name, pattern_lsa_map) ||
+                std::regex_match(tensor_name, pattern_lsa_mean)) {
                 GGML_ASSERT(segments.size() == 1);
-                const bool is_v = tensor_name.find("attn_v") != std::string::npos || tensor_name.find("cache_v") != std::string::npos;
+                const bool is_v = tensor_name.find("attn_v") != std::string::npos ||
+                    tensor_name.find("cache_v") != std::string::npos ||
+                    tensor_name.find("lsa_vmean_") != std::string::npos ||
+                    tensor_name.find("lsa_vring_") != std::string::npos;
                 return {is_v ? granularity_v : granularity_kv};
             }
             if (std::regex_match(tensor_name, pattern_sj_body)) {
@@ -1708,7 +1743,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     if (ud->sj_kvarn && is_attention_tensor && !hparams.is_recr(tc.il) && !sjkv_split) {
         tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
     }
-    if (sjkv_enabled && !sjkv_split && std::regex_match(tensor_name, pattern_sj_body)) {
+    if (sjkv_enabled && !sjkv_split &&
+            (std::regex_match(tensor_name, pattern_sj_body) ||
+             std::regex_match(tensor_name, pattern_lsa_map) ||
+             std::regex_match(tensor_name, pattern_lsa_mean) ||
+             std::regex_match(tensor_name, pattern_lsa_lse))) {
         tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
     }
 
@@ -3008,8 +3047,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
             }
         }
-        if (why.empty() && llama_lsa_cfg().mode != llama_lsa_config::OFF) {
-            why = "LSA (LLAMA_LSA_MODE) is on";
+        if (why.empty() && llama_lsa_cfg().mode != llama_lsa_config::OFF &&
+                (!llama_lsa_cfg().headsplit || llama_lsa_cfg().per_head)) {
+            why = llama_lsa_cfg().headsplit ? "LSA per-head mode (LLAMA_LSA_PER_HEAD)"
+                : "LSA (LLAMA_LSA_MODE) is on (set LLAMA_LSA_HEADSPLIT=1 to enable head split)";
         }
         if (why.empty()) {
             if (const char * ee = getenv("LLAMA_ELASTIC_KV"); ee && atoi(ee) != 0) {
@@ -3084,8 +3125,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     why = format("MTP layer %d is not on the -sm tensor device (-ngl below all layers)", il);
                 }
             }
-            if (why.empty() && llama_lsa_cfg().mode != llama_lsa_config::OFF) {
-                why = "LSA (LLAMA_LSA_MODE) is on";
+            if (why.empty() && llama_lsa_cfg().mode != llama_lsa_config::OFF &&
+                    (!llama_lsa_cfg().headsplit || llama_lsa_cfg().per_head)) {
+                why = llama_lsa_cfg().headsplit ? "LSA per-head mode (LLAMA_LSA_PER_HEAD)"
+                    : "LSA (LLAMA_LSA_MODE) is on (set LLAMA_LSA_HEADSPLIT=1 to enable head split)";
             }
             if (why.empty()) {
                 if (const char * ee = getenv("LLAMA_ELASTIC_KV"); ee && atoi(ee) != 0) {
