@@ -27,7 +27,7 @@ bool llama_chimera_dp_layer(const llama_model & model, int il) {
 
 int32_t llama_chimera_dev0_rows(const llama_ubatch & ub) {
     if (ub.seq_id == nullptr || ub.n_seq_id == nullptr) {
-        return (int32_t) ub.n_tokens; // graph reserve: no sequences yet, size the worst case (everything on card 0)
+        return (int32_t) ub.n_tokens; // no sequence ids: everything on card 0
     }
     int32_t n0 = 0;
     bool seen1 = false;
@@ -55,14 +55,19 @@ void llama_model_base::chimera_setup() {
     if (spec == nullptr) {
         return;
     }
-    if (split_mode() != LLAMA_SPLIT_MODE_TENSOR || n_devices() != 2) {
+    if (split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+        // a drafter or any other model of the process that is not tensor-split: the policy is for the -sm tensor target only
+        LLAMA_LOG_INFO("%s: [CHIMERA] off for this model (split mode is not tensor)\n", __func__);
+        return;
+    }
+    if (n_devices() != 2) {
         throw std::runtime_error("LLAMA_TSPLIT_CHIMERA needs -sm tensor on exactly 2 devices");
     }
     if (arch != LLM_ARCH_QWEN2) {
         // v0: the arches whose graph builder has the DP block hook
         throw std::runtime_error(format("LLAMA_TSPLIT_CHIMERA: arch %s has no chimera block yet (v0: qwen2)", llm_arch_name(arch)));
     }
-    const int n = (int) hparams.n_layer_all;
+    const int n = (int) hparams.n_layer();
     std::vector<uint8_t> dp(n, 0);
     std::string s(spec);
     size_t pos = 0;
@@ -72,11 +77,12 @@ void llama_model_base::chimera_setup() {
         const std::string tok = s.substr(pos, e - pos);
         pos = e + 1;
         int a = -1, b = -1, k = -1;
-        if (sscanf(tok.c_str(), "first:%d", &k) == 1) {
+        int used = -1;
+        if (sscanf(tok.c_str(), "first:%d%n", &k, &used) == 1 && (size_t) used == tok.size()) {
             a = 0; b = k;
-        } else if (sscanf(tok.c_str(), "last:%d", &k) == 1) {
+        } else if (sscanf(tok.c_str(), "last:%d%n", &k, &used) == 1 && (size_t) used == tok.size()) {
             a = n - k; b = n;
-        } else if (sscanf(tok.c_str(), "%d-%d", &a, &b) != 2) {
+        } else if (sscanf(tok.c_str(), "%d-%d%n", &a, &b, &k) != 2 || (size_t) k != tok.size()) {
             throw std::runtime_error(format("LLAMA_TSPLIT_CHIMERA: cannot parse '%s'", tok.c_str()));
         }
         if (a < 0 || b > n || a >= b) {
@@ -105,12 +111,11 @@ void llama_model_base::chimera_make_twins() {
     if (!chimera.on) {
         return;
     }
-    const int n = (int) hparams.n_layer_all;
+    const int n = (int) chimera.dp.size();
     std::vector<std::pair<ggml_tensor *, ggml_tensor *>> pairs; // original -> twin
     ggml_init_params ip = { ggml_tensor_overhead() * (tensors_by_name.size() + 16), nullptr, true };
     chimera.twin_ctx.reset(ggml_init(ip));
     GGML_ASSERT(chimera.twin_ctx);
-    ggml_backend_buffer_type_t buft = nullptr;
     for (const auto & [name, t] : tensors_by_name) {
         int il = -1;
         if (name.compare(0, 4, "blk.") != 0 || sscanf(name.c_str() + 4, "%d.", &il) != 1 || il < 0 || il >= n || !chimera.dp[il] || t == nullptr) {
@@ -122,21 +127,20 @@ void llama_model_base::chimera_make_twins() {
         if (w_scales.scale.count(t) || w_scales.input_scale.count(t)) {
             throw std::runtime_error(format("[CHIMERA] weight %s has a weight scale (not supported in v0)", name.c_str()));
         }
-        buft = ggml_backend_buffer_get_type(t->buffer);
+        // the copy sits at the SAME meta offset as the original: the original is only valid on card 0 and the copy only on
+        // card 1, so the two share the address range and no memory is added
         ggml_tensor * tw = ggml_dup_tensor(chimera.twin_ctx.get(), t);
         ggml_set_name(tw, (name + "#dp").c_str());
         ggml_set_weight_role(tw, ggml_get_weight_role(t), ggml_weight_role_is_draft(t));
         chimera.twins.insert(tw);
+        if (ggml_backend_tensor_alloc(t->buffer, tw, t->data) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error(format("[CHIMERA] cannot place the card-1 copy of %s", name.c_str()));
+        }
         pairs.emplace_back(t, tw);
     }
     if (pairs.empty()) {
         throw std::runtime_error("[CHIMERA] no weights in the data-parallel layers");
     }
-    chimera.twin_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(chimera.twin_ctx.get(), buft));
-    if (!chimera.twin_buf) {
-        throw std::runtime_error("[CHIMERA] cannot allocate the card-1 weight copies");
-    }
-    ggml_backend_buffer_set_usage(chimera.twin_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     std::vector<uint8_t> tmp;
     size_t bytes = 0;
     for (const auto & [t, tw] : pairs) {
@@ -210,6 +214,9 @@ ggml_tensor * llm_graph_context::build_chimera_block(ggml_tensor * x, int il0, i
         }
         n_tokens = n_all;
 
+        // add this pass's last layer to the graph now, before the other pass starts, so the node order is
+        // [pass 0, pass 1, merge 0, merge 1] and the cards overlap (the K/V stores are added inside build_attn)
+        ggml_build_forward_expand(gf, cur);
         merged[p] = ggml_scale(ctx0, cur, 1.0f);
         ggml_format_name(merged[p], "%s-%d", GGML_BACKEND_META_DP_MERGE, p);
         off += n;
