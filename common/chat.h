@@ -191,10 +191,39 @@ struct common_chat_msg_spans {
         return false;
     }
 
+    bool is_msg_start(int32_t pos) const {
+        for (auto it = spans.begin(); it != spans.end(); ++it) {
+            if (it->valid() && pos == (int32_t) it->pos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     int32_t last_user_message_pos() const {
         for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
             if (it->role == COMMON_CHAT_ROLE_USER) {
                 return (int32_t) it->pos;
+            }
+        }
+        return -1;
+    }
+
+    int32_t last_assistant_message_pos() const {
+        for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
+            if (it->role == COMMON_CHAT_ROLE_ASSISTANT && it->valid() && it->pos > 0) {
+                return (int32_t) it->pos;
+            }
+        }
+        return -1;
+    }
+
+    int32_t first_system_end_pos() const {
+        for (size_t i = 0; i + 1 < spans.size(); ++i) {
+            if (spans[i].role == COMMON_CHAT_ROLE_SYSTEM &&
+                    spans[i + 1].role != COMMON_CHAT_ROLE_SYSTEM &&
+                    spans[i + 1].valid()) {
+                return (int32_t) spans[i + 1].pos;
             }
         }
         return -1;
