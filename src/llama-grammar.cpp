@@ -1837,7 +1837,7 @@ static const llama_grammar_vocab_cache & llama_grammar_get_vocab_cache(const str
             cache->token_kind[(size_t) id] = 2u;
             continue;
         }
-        const auto decoded = decode_utf8(piece.c_str(), zero_partial);
+        const auto decoded = llama_grammar_decode_utf8(piece, zero_partial);
         cache->cp_offsets[(size_t) id]     = (uint32_t) cache->code_points.size();
         cache->partial_value[(size_t) id]  = decoded.second.value;
         cache->partial_remain[(size_t) id] = (int8_t) decoded.second.n_remain;
@@ -1926,7 +1926,7 @@ void llama_grammar_fill_bitmask_impl(const struct llama_grammar & grammar, uint3
                 clear_bit(id);
                 continue;
             }
-            const auto decoded = decode_utf8(piece.c_str(), grammar.partial_utf8);
+            const auto decoded = llama_grammar_decode_utf8(piece, grammar.partial_utf8);
             offsets.push_back((uint32_t) flat_cp.size());
             flat_cp.insert(flat_cp.end(), decoded.first.begin(), decoded.first.end());
             partials.push_back(decoded.second);
