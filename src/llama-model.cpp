@@ -949,19 +949,19 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             GGML_ASSERT(dot != std::string::npos);
             il = std::stoull(tensor_name.substr(4, dot - 4));
             prefix = "blk." + std::to_string(il) + ".";
-            rotation = get_il_eff(il) % ud->n_devices;
+            rotation = get_il_eff(hparams.kv_source(il)) % ud->n_devices;
         } else if (tensor_name.compare(0, 10, "lsa_kmean_") == 0 || tensor_name.compare(0, 10, "lsa_vmean_") == 0 ||
                    tensor_name.compare(0, 10, "lsa_kring_") == 0 || tensor_name.compare(0, 10, "lsa_vring_") == 0) {
             const size_t layer_index_start = tensor_name.rfind("_l");
             GGML_ASSERT(layer_index_start != std::string::npos);
             il = std::stoull(tensor_name.substr(layer_index_start + 2));
             prefix = "blk." + std::to_string(il) + ".";
-            rotation = get_il_eff(il) % ud->n_devices;
+            rotation = get_il_eff(hparams.kv_source(il)) % ud->n_devices;
         } else if (tensor_name.compare(0, 8, "lsa_lse-") == 0) {
             const size_t dash = tensor_name.find('-', 8);
             il = std::stoull(tensor_name.substr(8, dash == std::string::npos ? std::string::npos : dash - 8));
             prefix = "blk." + std::to_string(il) + ".";
-            rotation = get_il_eff(il) % ud->n_devices;
+            rotation = get_il_eff(hparams.kv_source(il)) % ud->n_devices;
         } else {
             il = 0;
             rotation = hparams.n_layer() % ud->n_devices;
@@ -3048,9 +3048,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         if (why.empty() && llama_lsa_cfg().mode != llama_lsa_config::OFF &&
-                (!llama_lsa_cfg().headsplit || llama_lsa_cfg().per_head)) {
-            why = llama_lsa_cfg().headsplit ? "LSA per-head mode (LLAMA_LSA_PER_HEAD)"
-                : "LSA (LLAMA_LSA_MODE) is on (set LLAMA_LSA_HEADSPLIT=1 to enable head split)";
+                (!llama_lsa_cfg().headsplit || llama_lsa_cfg().per_head || llama_lsa_cfg().resident_sticky != 0.0)) {
+            why = !llama_lsa_cfg().headsplit ? "LSA (LLAMA_LSA_MODE) is on (set LLAMA_LSA_HEADSPLIT=1 to enable head split)"
+                : llama_lsa_cfg().per_head ? "LSA per-head mode (LLAMA_LSA_PER_HEAD)"
+                : "LSA sticky residency (LLAMA_LSA_RESIDENT_STICKY)";
         }
         if (why.empty()) {
             if (const char * ee = getenv("LLAMA_ELASTIC_KV"); ee && atoi(ee) != 0) {
@@ -3126,9 +3127,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
             }
             if (why.empty() && llama_lsa_cfg().mode != llama_lsa_config::OFF &&
-                    (!llama_lsa_cfg().headsplit || llama_lsa_cfg().per_head)) {
-                why = llama_lsa_cfg().headsplit ? "LSA per-head mode (LLAMA_LSA_PER_HEAD)"
-                    : "LSA (LLAMA_LSA_MODE) is on (set LLAMA_LSA_HEADSPLIT=1 to enable head split)";
+                    (!llama_lsa_cfg().headsplit || llama_lsa_cfg().per_head || llama_lsa_cfg().resident_sticky != 0.0)) {
+                why = !llama_lsa_cfg().headsplit ? "LSA (LLAMA_LSA_MODE) is on (set LLAMA_LSA_HEADSPLIT=1 to enable head split)"
+                    : llama_lsa_cfg().per_head ? "LSA per-head mode (LLAMA_LSA_PER_HEAD)"
+                    : "LSA sticky residency (LLAMA_LSA_RESIDENT_STICKY)";
             }
             if (why.empty()) {
                 if (const char * ee = getenv("LLAMA_ELASTIC_KV"); ee && atoi(ee) != 0) {

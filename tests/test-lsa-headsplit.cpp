@@ -12,6 +12,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <random>
@@ -103,11 +104,11 @@ bool pick_two_devs(ggml_backend_dev_t devs[2], std::string & label) {
     return true;
 }
 
-// Test 1: Split-head LSA query projection + LSA_UNIT_LSE + LSA_BLOCK_SELECT (with split sticky body)
+// Test 1: Split-head LSA query projection + LSA_UNIT_LSE + LSA_BLOCK_SELECT
 bool test_select_unit_lse(ggml_backend_dev_t devs[2]) {
     const int64_t D = 64, H = 8, H_kv = 2, g = H / H_kv, d_kv = D * H_kv, d_idx = 32;
     const int64_t T = 2, n_kv = 512, B = 128, F = 16;
-    const int64_t nb = n_kv / B, nu = n_kv / F;
+    const int64_t nu = n_kv / F;
 
     const auto q_data   = rand_f32((size_t) (D * H * T), 101, -0.5f, 0.5f);
     const auto wq_data  = rand_f32((size_t) (d_kv * d_idx), 102, -0.3f, 0.3f);
@@ -119,15 +120,12 @@ bool test_select_unit_lse(ggml_backend_dev_t devs[2]) {
         cpos_data[(size_t) i] = (float) i;
     }
     std::vector<float> qpos_data = { (float) (n_kv - 2), (float) (n_kv - 1) };
-    std::vector<float> body_data((size_t) (64 * H_kv * nb), 0.0f);
-    std::vector<int32_t> desc_data(64, 0);
 
     auto run_arm = [&](bool split, std::vector<float> & ul_out, std::vector<float> & sel_out) {
         split_map sm;
         if (split) {
             sm.entries["q"]    = make_even_split(GGML_BACKEND_SPLIT_AXIS_1, H);
             sm.entries["wq"]   = make_even_split(GGML_BACKEND_SPLIT_AXIS_0, d_kv);
-            sm.entries["body"] = make_even_split(GGML_BACKEND_SPLIT_AXIS_0, 64 * H_kv);
         }
         ggml_backend_dev_t mdev = ggml_backend_meta_device(devs, 2, split_cb, &sm);
         ggml_backend_t mbe = ggml_backend_dev_init(mdev, nullptr);
@@ -141,8 +139,6 @@ bool test_select_unit_lse(ggml_backend_dev_t devs[2]) {
         ggml_tensor * t_mk   = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, n_kv, T);       ggml_set_name(t_mk, "mk");
         ggml_tensor * t_cpos = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, n_kv);          ggml_set_name(t_cpos, "cpos");
         ggml_tensor * t_qpos = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, T);             ggml_set_name(t_qpos, "qpos");
-        ggml_tensor * t_body = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 64 * H_kv, nb); ggml_set_name(t_body, "body");
-        ggml_tensor * t_desc = ggml_new_tensor_1d(ctx_in, GGML_TYPE_I32, 64);            ggml_set_name(t_desc, "desc");
 
         ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors_from_buft(ctx_in, mbuft);
         ggml_backend_buffer_set_usage(buf_in, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -152,8 +148,6 @@ bool test_select_unit_lse(ggml_backend_dev_t devs[2]) {
         ggml_backend_tensor_set(t_mk,   mk_data.data(),   0, mk_data.size() * sizeof(float));
         ggml_backend_tensor_set(t_cpos, cpos_data.data(), 0, cpos_data.size() * sizeof(float));
         ggml_backend_tensor_set(t_qpos, qpos_data.data(), 0, qpos_data.size() * sizeof(float));
-        ggml_backend_tensor_set(t_body, body_data.data(), 0, body_data.size() * sizeof(float));
-        ggml_backend_tensor_set(t_desc, desc_data.data(), 0, desc_data.size() * sizeof(int32_t));
 
         ggml_init_params p_gf = { ggml_tensor_overhead() * 128 + ggml_graph_overhead(), nullptr, true };
         ggml_context * ctx_gf = ggml_init(p_gf);
@@ -168,12 +162,7 @@ bool test_select_unit_lse(ggml_backend_dev_t devs[2]) {
         ggml_tensor * ul = ggml_lsa_unit_lse(ctx_gf, t_idx, qi, t_mk, (int) F, 2.0f);
         ggml_tensor * cpu = ggml_reshape_1d(ctx_gf, ggml_cont(ctx_gf, ggml_view_2d(ctx_gf, t_cpos, 1, nu, F * t_cpos->nb[0], 0)), nu);
         ggml_tensor * sel1 = ggml_lsa_block_select_cells(ctx_gf, ul, nullptr, cpu, t_qpos, (int) (B / F), 1.0f, 64, 16, 2, 1);
-        // Attach split body on src[7] and desc on src[8] (bonus = 0 so math stays identical while exercising split-body src[7])
-        sel1->src[7] = t_body;
-        sel1->src[8] = t_desc;
         ggml_tensor * selu = ggml_lsa_block_select_cells_gated_ext(ctx_gf, ul, nullptr, cpu, t_qpos, 1, 1.0f, 64, 16, 8, sel1, (int) (B / F), 1);
-        selu->src[7] = t_body;
-        selu->src[8] = t_desc;
 
         ggml_build_forward_expand(gf, ul);
         ggml_build_forward_expand(gf, selu);
@@ -386,6 +375,10 @@ bool test_r2_mass(ggml_backend_dev_t devs[2]) {
         ggml_cgraph * gf = ggml_new_graph(ctx_gf);
 
         ggml_tensor * s = ggml_lsa_r2_mass(ctx_gf, t_k, t_q, t_msk, (int) H_kv, 1.0f / std::sqrt((float) D));
+        if (split) {
+            // Restore -1e30f on masked cells after AllReduce (zero-sentinel reduction is BF16/Q8-wire safe)
+            s = ggml_add(ctx_gf, s, ggml_clamp(ctx_gf, t_msk, -1e30f, 0.0f));
+        }
         ggml_build_forward_expand(gf, s);
 
         ggml_gallocr_t alloc = ggml_gallocr_new(mbuft);
@@ -500,6 +493,11 @@ bool test_fa_lse_comp_merge(ggml_backend_dev_t devs[2]) {
 } // namespace
 
 int main() {
+    // Force exact F32 AllReduce wire in this unit parity harness unless the caller explicitly overrides it,
+    // so BF16 wire rounding (~1e-3) does not mask real op bugs against strict 1e-4/1e-5 tolerances.
+#if !defined(_WIN32)
+    setenv("GGML_CUDA_AR_BF16_THRESHOLD", "0", 0);
+#endif
     ggml_backend_load_all();
 
     ggml_backend_dev_t devs[2] = { nullptr, nullptr };

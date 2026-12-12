@@ -1005,9 +1005,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             GGML_ASSERT(tensor->src[4] == nullptr || src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             // SJ-KVaRN (src[5] body, src[6] descriptor): replicated attention needs the whole body on every device
             GGML_ASSERT(!ggml_flash_attn_ext_is_sj_kvarn(tensor) || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
-            GGML_ASSERT(tensor->src[7] == nullptr || src_ss[7].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
-            GGML_ASSERT(tensor->src[8] == nullptr || src_ss[8].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
-            GGML_ASSERT(tensor->src[9] == nullptr || src_ss[9].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            GGML_ASSERT(!ggml_flash_attn_ext_get_lsa_vk(tensor) || (src_ss[7].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                    src_ss[8].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[9].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED));
+            GGML_ASSERT(ggml_flash_attn_ext_get_lsa_block(tensor) == 0 || src_ss[8].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            GGML_ASSERT(ggml_flash_attn_ext_get_lse(tensor) == nullptr || src_ss[9].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
         }
 
@@ -1023,17 +1024,16 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         GGML_ASSERT(!ggml_flash_attn_ext_is_sj_kvarn(tensor) || src_ss[6].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         GGML_ASSERT(!ggml_flash_attn_ext_is_sj_kvarn(tensor) ||
                 src_ss[5].axis == (kv_split ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_MIRRORED));
-        // LSA extra FA sources: src[7] = VK K means (axis 0 if kv_split), src[8] = block/unit pick (mirrored),
-        // src[9] = VK V means (axis 0 if kv_split), LSE output (axis 0 matching Q heads), or kv_rows (mirrored).
-        GGML_ASSERT(tensor->src[7] == nullptr ||
-                src_ss[7].axis == (ggml_flash_attn_ext_get_lsa_vk(tensor) && kv_split ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_MIRRORED));
-        GGML_ASSERT(tensor->src[8] == nullptr || src_ss[8].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
-        if (tensor->src[9] != nullptr) {
-            if (ggml_flash_attn_ext_get_lsa_vk(tensor)) {
-                GGML_ASSERT(src_ss[9].axis == (kv_split ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_MIRRORED));
-            } else if (ggml_flash_attn_ext_get_lse(tensor) != nullptr) {
+        // LSA extra FA sources (scoped to LSA/VK/LSE nodes so non-LSA src[7]/src[8] users like INKREL stay untouched):
+        if (ggml_flash_attn_ext_get_lsa_vk(tensor)) {
+            GGML_ASSERT(src_ss[7].axis == (kv_split ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_MIRRORED));
+            GGML_ASSERT(src_ss[8].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            GGML_ASSERT(src_ss[9].axis == (kv_split ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_MIRRORED));
+        } else {
+            GGML_ASSERT(ggml_flash_attn_ext_get_lsa_block(tensor) == 0 || src_ss[8].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            if (ggml_flash_attn_ext_get_lse(tensor) != nullptr) {
                 GGML_ASSERT(src_ss[9].axis == GGML_BACKEND_SPLIT_AXIS_0);
-            } else {
+            } else if (ggml_flash_attn_ext_get_kv_rows(tensor) != nullptr) {
                 GGML_ASSERT(src_ss[9].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
         }
@@ -1281,11 +1281,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 } else if (tensor->view_src != nullptr) {
                     // full-tensor view created with ggml_view_tensor, transparent for the split state
                     split_state = ggml_backend_meta_get_split_state(stc, tensor->view_src, assume_sync);
-                } else if (strncmp(tensor->name, "lsa_lse", 7) == 0) {
+                } else if (strncmp(tensor->name, "lsa_lse", 7) == 0 && tensor->buffer != nullptr) {
                     // LLAMA_LSA_HEADSPLIT: FA LSE auxiliary output is a compute-buffer leaf (op=NONE) whose head dim
                     // splits on axis 0 when the layer's attention is head-split.
                     ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
-                    const ggml_backend_meta_device_context * dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+                    const ggml_backend_meta_device_context * dev_ctx = dev != nullptr ? (const ggml_backend_meta_device_context *) dev->context : nullptr;
                     if (dev_ctx != nullptr && dev_ctx->get_split_state != nullptr) {
                         split_state = dev_ctx->get_split_state(tensor, dev_ctx->get_split_state_ud);
                         keep_ne = true;
@@ -1548,28 +1548,14 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_QWEN4_ATTN_GATE_MUL:
             case GGML_OP_QWEN4_MTP_COMB:
             case GGML_OP_DFLASH2_CONV:
+            case GGML_OP_LSA_BLOCK_SELECT:
             case GGML_OP_LSA_UNIT_LSE: {
-                // depth mix / loop gate read the replicated stream; LSA_UNIT_LSE reads the mirrored index cache and
-                // mirrored query index (produced by all-reduced wq^T qs). Not listed on purpose (they abort below):
-                // LSA_PREFETCH and MOE_OG_SLOTS keep host-side state with one consumer, which a replicated node would drain twice.
+                // depth mix / loop gate read the replicated stream; LSA_UNIT_LSE and LSA_BLOCK_SELECT read the
+                // mirrored index cache, mirrored query index (produced by all-reduced wq^T qs), and mirrored
+                // selection state. LLAMA_LSA_RESIDENT_STICKY is vetoed under headsplit so src[7] is always mirrored.
+                // Not listed on purpose (they abort below): LSA_PREFETCH and MOE_OG_SLOTS keep host-side state with
+                // one consumer, which a replicated node would drain twice.
                 split_state = handle_mirrored_only(src_ss);
-            } break;
-            case GGML_OP_LSA_BLOCK_SELECT: {
-                // Scoring, positions, mask, gate, summary planes, and desc (src[0..6], src[8]) are mirrored;
-                // optional src[7] (LLAMA_LSA_RESIDENT_STICKY body) may be split on axis 0 under LLAMA_LSA_HEADSPLIT.
-                for (size_t i = 0; i < GGML_MAX_SRC; i++) {
-                    if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
-                        continue;
-                    }
-                    if (i == 7 && src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_0) {
-                        continue;
-                    }
-                    if (src_ss[i].axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
-                        GGML_ABORT("%s (%s): src[%zu] %s has split axis %d, expected mirrored",
-                            tensor->name, ggml_op_name(tensor->op), i, tensor->src[i]->name, (int) src_ss[i].axis);
-                    }
-                }
-                split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
             } break;
             case GGML_OP_LSA_COMP_MERGE: {
                 // Mirrored: all sources mirrored -> mirrored output.
@@ -1989,8 +1975,9 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
                 const int64_t h_kv_full = ggml_get_op_params_i32(tensor, 0);
                 GGML_ASSERT(h_kv_full > 0 && tensor->src[1]->ne[1] > 0 && (h_kv_full * q_j) % tensor->src[1]->ne[1] == 0);
                 ggml_set_op_params_i32(t_ij, 0, (int32_t) ((h_kv_full * q_j) / tensor->src[1]->ne[1]));
-                // Rank 0 writes -1e30f on masked cells, ranks > 0 write 0.0f so AllReduce sum preserves exact -1e30f.
-                ggml_set_op_params_i32(t_ij, 5, j == 0 ? 0 : 1);
+                // Every rank writes 0.0f on masked cells so no -1e30f sentinel enters AllReduce (safe under BF16 and Q8
+                // wires); callers restore -1e30f on masked cells from the mirrored mask after reduction.
+                ggml_set_op_params_i32(t_ij, 5, 1);
             }
         }
         ggml_set_name(t_ij, tensor->name);

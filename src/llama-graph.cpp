@@ -7754,6 +7754,11 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
                 } else {
                     S = ggml_lsa_r2_mass(ctx0, kv2, q_r2, sl_r2, (int) n_head_kv, kq_scale_lsa);
                 }
+                if (cfg.headsplit && sj && inp->mctx->is_sj_kvarn_layer_split(il)) {
+                    // Under head-split, every rank writes 0.0f on masked cells so no -1e30f sentinel enters AllReduce;
+                    // restore exact -1e30f on masked cells from the mirrored mask after reduction.
+                    S = ggml_add(ctx0, S, ggml_clamp(ctx0, sl_r2, -1e30f, 0.0f));
+                }
                 cb(S, "lsa_r2_mass", il);
                 static uint32_t logged_r2 = 0;
                 if (llama_lsa_log_once(logged_r2)) {
@@ -9912,18 +9917,25 @@ ggml_tensor * llm_graph_context::build_attn(
             if (lsa_comp && lsa_means_rot && lse && !vk_done) {
                 // rotated means (LLAMA_LSA_VK) on a graph the kernel path does not serve (e.g. 9..16 rows): merge in the
                 // cache basis, rotated q and o_kept in, output rotated back (the rotation is orthonormal and an involution).
-                // Reshape 2D [Dv*H, T] -> 3D [Dv, H, T] around turbo_wht so head-split tensors split on axis 1 (not axis 0).
+                // When Dv is a multiple of 256, reshape 2D [Dv*H, T] -> 3D [Dv, H, T] around turbo_wht so head-split
+                // tensors split on axis 1 (not axis 0).
                 const int64_t H_w  = q_lsa->ne[1];
                 const int64_t T_w  = cur->ne[1];
+                GGML_ASSERT(cur->ne[0] % H_w == 0);
                 const int64_t Dv_w = cur->ne[0] / H_w;
+                const bool wht_3d  = (Dv_w % 256) == 0;
                 ggml_tensor * qr  = ggml_turbo_wht(ctx0, ggml_is_contiguous(q_lsa) ? q_lsa : ggml_cont(ctx0, q_lsa), 0, 256, nullptr);
-                ggml_tensor * c3  = ggml_reshape_3d(ctx0, ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur), Dv_w, H_w, T_w);
-                ggml_tensor * orr = ggml_reshape_2d(ctx0, ggml_turbo_wht(ctx0, c3, 0, 256, nullptr), Dv_w * H_w, T_w);
+                ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+                ggml_tensor * orr = wht_3d
+                        ? ggml_reshape_2d(ctx0, ggml_turbo_wht(ctx0, ggml_reshape_3d(ctx0, cur_c, Dv_w, H_w, T_w), 0, 256, nullptr), Dv_w * H_w, T_w)
+                        : ggml_turbo_wht(ctx0, cur_c, 0, 256, nullptr);
                 ggml_tensor * c = build_attn_lsa_comp_fast(inp, orr, lse, qr, lsa_kmv, lsa_vmv, lsa_nbs, k_lsa->ne[1], kq_mask,
                         kq_mask_dense, kq_scale, il);
                 if (c) {
-                    ggml_tensor * cr = ggml_reshape_3d(ctx0, ggml_is_contiguous(c) ? c : ggml_cont(ctx0, c), Dv_w, H_w, T_w);
-                    cur = ggml_reshape_2d(ctx0, ggml_turbo_wht(ctx0, cr, 0, 256, nullptr), Dv_w * H_w, T_w);
+                    ggml_tensor * cc = ggml_is_contiguous(c) ? c : ggml_cont(ctx0, c);
+                    cur = wht_3d
+                            ? ggml_reshape_2d(ctx0, ggml_turbo_wht(ctx0, ggml_reshape_3d(ctx0, cc, Dv_w, H_w, T_w), 0, 256, nullptr), Dv_w * H_w, T_w)
+                            : ggml_turbo_wht(ctx0, cc, 0, 256, nullptr);
                 }
             } else if (lsa_comp && !vk_done) {
                 ggml_tensor * c = !lcfg.comp_fast ? build_attn_lsa_comp(cur, q, k, v, kq_mask, kq_mask_dense, kq_scale, il) :
