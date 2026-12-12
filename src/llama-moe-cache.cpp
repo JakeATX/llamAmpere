@@ -3080,6 +3080,8 @@ struct llama_moe_cache::impl {
     }
 
     bool resume(const llama_moe_cache::uploader & up) {
+        res_n_up = res_n_all = 0; // LAPTOP16B: counters of THIS call (a call that finds the cache resident uploads nothing)
+        res_bytes  = 0;
         if (!is_suspended) {
             return true;
         }
@@ -3211,7 +3213,9 @@ struct llama_moe_cache::impl {
         // uploader (REFILLPIPE) the runs go to it as one list, else (or when it declines) one synchronous copy each
         std::vector<llama_moe_cache::copy_op> ops;
         bool use_up = (bool) up && !tsplit; // [INKTSPLIT] the uploader's copy stream writes at offsets: synchronous copies
+        size_t n_put = 0; // LAPTOP16B: copies (runs of consecutive experts) this resume issues
         auto put = [&](ggml_tensor * bank, const ggml_tensor * w, const void * src, size_t offs, size_t len) {
+            n_put++;
             if (use_up && w->buffer && ggml_backend_buffer_is_host(w->buffer)) {
                 ops.push_back({ bank, offs, src, len });
             } else {
@@ -3219,9 +3223,6 @@ struct llama_moe_cache::impl {
                 ggml_backend_tensor_set(bank, src, offs, len);
             }
         };
-        // LAPTOP16B: the slot and byte counters run with PLOAN off too (the refill log line reads them)
-        res_n_up = res_n_all = 0;
-        res_bytes  = 0;
         if (ploan_on) {
             res_map_us = ggml_time_us() - t_map;
         }
@@ -3275,6 +3276,8 @@ struct llama_moe_cache::impl {
         if (nvme != nullptr) {
             nvme_refill_flush();
         }
+        LLAMA_LOG_INFO("%s: [moe-cache] resume: %.0f MiB in %zu copies (avg %.2f MiB), %s\n", __func__, res_bytes/1048576.0, n_put,
+                n_put > 0 ? res_bytes/1048576.0/n_put : 0.0, use_up ? "one list to the staging uploader" : "synchronous copies");
         if (!ops.empty() && !(use_up && up(ops))) {
             for (const auto & op : ops) {
                 ggml_backend_tensor_set(op.dst, op.src, op.offs, op.len);

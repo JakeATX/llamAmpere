@@ -4,7 +4,6 @@
 #include "common.h"
 #include "src/llama-context.h"
 #include "src/llama-model.h"
-#include "src/llama-ink-host.h"
 #include "ggml/src/ggml-backend-moe-cache.h"
 
 #include <algorithm>
@@ -181,7 +180,7 @@ static void server_setup_report(const common_params & params, llama_context * ct
     // fork (FNFALLBACK): repeat the load-time pin refusal at the end of startup, where it is seen.
     // LAPTOP16B: but not when the experts were page-locked after the load (PINHOST / INKHOST pin a copy or the file pages
     // in place): the load-time line says what the loader did, the [PINHOST]/[INKHOST] line says what is true now.
-    const size_t late_pinned = llama_ink_host_pinned_bytes(model);
+    const size_t late_pinned = llama_model_host_pinned_size(&model);
     if (model.moe_unpinned_bytes && late_pinned >= model.moe_unpinned_bytes) {
         SRV_INF("experts: the loader left %.2f GiB in file pages, then page-locked %.2f GiB (see the [PINHOST]/[INKHOST] line): pinned\n",
                 model.moe_unpinned_bytes / 1073741824.0, late_pinned / 1073741824.0);
@@ -223,7 +222,9 @@ static void server_setup_report(const common_params & params, llama_context * ct
             }
             device = device.parent_path();
         }
-        if (ec) { warn("model disk speed is unknown (not a local block device): " + file); }
+        // LAPTOP16B: btrfs, zfs, overlayfs and network mounts have no /sys/dev/block entry for their st_dev, so this fires for a
+        // model on btrfs over NVMe. Not a fault and not a warning of this setup: the type was not checked.
+        if (ec) { SRV_INF("model disk type not checked (the filesystem has no single block device: btrfs, zfs, overlay or network): %s\n", file.c_str()); }
 #endif
     }
     const int b1 = ctx->b1_status();

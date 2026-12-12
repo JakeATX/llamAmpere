@@ -6585,6 +6585,10 @@ uint64_t llama_model_moe_unpinned_size(const llama_model * model) {
     return model ? model->moe_unpinned_bytes : 0;
 }
 
+uint64_t llama_model_host_pinned_size(const llama_model * model) {
+    return model ? llama_ink_host_pinned_bytes(*model) : 0;
+}
+
 uint64_t llama_model_size(const llama_model * model) {
     return model->size();
 }
