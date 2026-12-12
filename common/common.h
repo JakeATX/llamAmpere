@@ -1450,6 +1450,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 
 // SJTAIL: Gemma 4 SJ-KVaRN tail default (q8_0, sink inherits); every path that turns common_params into a context calls it
 bool common_sjkvarn_gemma_q8tail(const std::string & model_path); // arch gemma4 and LLAMA_SJKVARN_GEMMA_Q8TAIL not 0/false/off
+bool common_sjkvarn_nanbeige_q8ring(const std::string & model_path); // arch nanbeige and LLAMA_SJKVARN_NANBEIGE_Q8RING not 0/false/off
 void common_sjkvarn_tail_default_apply(common_params & params);
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);

@@ -2877,16 +2877,31 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
 // SJTAIL (Jake 11-28): Gemma 4 keeps its 50 SWA layers wholly in the SJ-KVaRN tail, so it defaults to a q8_0 tail
 // (sink inherits) instead of tq6_0. LLAMA_SJKVARN_GEMMA_Q8TAIL=0/false/off is the kill switch.
+static bool common_sjkvarn_env_off(const char * name) {
+    const char * v = getenv(name);
+    if (!v) {
+        return false;
+    }
+    std::string s(v);
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    return s == "0" || s == "false" || s == "off" || s == "no";
+}
+
 bool common_sjkvarn_gemma_q8tail(const std::string & model_path) {
-    const char * v = getenv("LLAMA_SJKVARN_GEMMA_Q8TAIL");
-    if (v) {
-        std::string s(v);
-        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
-        if (s == "0" || s == "false" || s == "off" || s == "no") {
-            return false;
-        }
+    if (common_sjkvarn_env_off("LLAMA_SJKVARN_GEMMA_Q8TAIL")) {
+        return false;
     }
     return common_arch_of_model(model_path) == "gemma4";
+}
+
+// SJKV128 (Jake 12-12): Nanbeige (all layers full attention, 128-wide heads) defaults to a q8_0 ring with the sink
+// following it (q8_0) instead of the TQ6 ring + f16 sink. Kill switches: an explicit --sjkvarn-staging-type tq6_0 (or any
+// explicit staging/sink type), or LLAMA_SJKVARN_NANBEIGE_Q8RING=0/false/off.
+bool common_sjkvarn_nanbeige_q8ring(const std::string & model_path) {
+    if (common_sjkvarn_env_off("LLAMA_SJKVARN_NANBEIGE_Q8RING")) {
+        return false;
+    }
+    return common_arch_of_model(model_path) == "nanbeige";
 }
 
 // One place for every common_params path (common_init_result, common_measure_memory, batched-bench, fit-params):
@@ -2900,12 +2915,23 @@ void common_sjkvarn_tail_default_apply(common_params & params) {
     }
     const bool user_set = !params.sj_kvarn_tail_from_preset &&
             (params.sj_kvarn_staging_type_set || params.sj_kvarn_sink_type_set);
-    if (user_set || !common_sjkvarn_gemma_q8tail(params.model.path)) {
+    if (user_set) {
+        return;
+    }
+    const bool gemma    = common_sjkvarn_gemma_q8tail(params.model.path);
+    const bool nanbeige = !gemma && common_sjkvarn_nanbeige_q8ring(params.model.path);
+    if (!gemma && !nanbeige) {
         return;
     }
     params.sj_kvarn_staging_type = GGML_TYPE_Q8_0;
     params.sj_kvarn_sink_type    = GGML_TYPE_COUNT;
-    LOG_INF("SJ-KVaRN tail q8_0 (Gemma default%s)\n", params.sj_kvarn_tail_from_preset ? ", over the card preset's tq6_0" : "");
+    if (gemma) {
+        LOG_INF("SJ-KVaRN tail q8_0 (Gemma default%s)\n", params.sj_kvarn_tail_from_preset ? ", over the card preset's tq6_0" : "");
+    } else {
+        LOG_INF("SJ-KVaRN ring q8_0, sink follows (Nanbeige default%s; --sjkvarn-staging-type tq6_0 or "
+                "LLAMA_SJKVARN_NANBEIGE_Q8RING=0 = TQ6 ring + f16 sink)\n",
+                params.sj_kvarn_tail_from_preset ? ", over the card preset's tq6_0" : "");
+    }
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
