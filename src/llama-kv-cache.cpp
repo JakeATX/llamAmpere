@@ -4366,7 +4366,19 @@ uint32_t llama_kv_cache::nk_kv_pad_for(uint32_t used_max_p1, uint32_t n_tps) con
     bool from_mu = false;
     const llama_kv_cache * src = pad_peer ? pad_peer : this;
     const uint32_t step = llama_nk_kv_pad_step_for(src->n_stream, src->sj_kvarn.enabled(), src->sj_kvarn.resident_cells, &from_mu);
-    const uint32_t min_used = from_mu ? 16384u : 4096u;
+    // SHORTCTX35: LLAMA_NK_KV_PAD_MIN=N lowers the used-cells floor below which decode keeps the base 256 pad (default 4096).
+    // Below the floor every 256-cell n_kv crossing invalidates all per-width graph plan slots (one rebuild per width used).
+    static const uint32_t pad_min_env = []() -> uint32_t {
+        const char * e = getenv("LLAMA_NK_KV_PAD_MIN");
+        if (!e || !*e) {
+            return 4096u;
+        }
+        char * end = nullptr;
+        const long v = strtol(e, &end, 10);
+        // a non-number or negative value keeps the old floor (never silently turns the coarse pad on)
+        return (end == e || *end != '\0' || v < 0) ? 4096u : (uint32_t) std::min<long>(v, 16384);
+    }();
+    const uint32_t min_used = from_mu ? 16384u : pad_min_env;
     if (step <= 256u || swa_type != LLAMA_SWA_TYPE_NONE || used_max_p1 < min_used || n_tps == 0u || n_tps > 32u) {
         return 256u;
     }

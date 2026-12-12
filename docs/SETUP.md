@@ -191,6 +191,7 @@ Use these only to compare or to work around a problem, and please report what yo
 | `LLAMA_QWEN4_MTP_CTX_MAX` | 163840 | Qwen4-35B-A3B on a 24 GB card with one slot: at or below this context the built-in MTP head drafts (instead of the DFlash 2 companion) and prompts are read in 4,096-token chunks. `0` turns it off. |
 | `LLAMA_SAMPLER_RESERVE_KEEP`, `LLAMA_P35_SAMPSIG` | on (Qwen4-35B-A3B) | Skip re-planning GPU memory when the sampler settings change between requests (same output). `0` turns each off. |
 | `GGML_CUDA_P35_HC_DOWN`, `GGML_CUDA_P35_AI65PF`, `LLAMA_P35_RBAN` | on (Qwen4-35B-A3B) | Faster decode kernels and a cheaper think-token ban (same output). `0` turns each off. |
+| `LLAMA_NK_KV_PAD_MIN` | 0 (Qwen4-35B-A3B, one slot) | Short chats (under about 4,000 tokens of context) keep the same decode graphs for longer instead of rebuilding them every 256 tokens: about 10% faster decode at a ~300-token prompt, same text. `4096` restores the old behaviour. |
 | `GGML_CUDA_AI65NL_SK_MAX` | 2 | Caps a matrix-multiply split so repeated runs with the same seed give the same text. `4` restores the old cap. |
 | `LLAMA_CKPT_PLAN` | on | Plans prompt checkpoints before a prompt is read, on chunk boundaries. `0` restores the v0.8.2.3 behaviour. |
 | `LLAMA_CKPT_PIN_HIT_MIN` | 2048 | A new chat that shares a cached chat's system prompt (at least this many tokens) reuses it instead of reading it again. `0` turns it off. |
