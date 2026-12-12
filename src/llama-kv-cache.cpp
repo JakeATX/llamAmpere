@@ -2620,7 +2620,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     // [CHIMERA] the two cards hold different cells of a data-parallel layer's cache: a copy across cards would miss its rows
-    if (llama_chimera_env() != nullptr && llama_chimera_seq_dev(seq_id_src) != llama_chimera_seq_dev(seq_id_dst)) {
+    if (llama_chimera_process_active() && llama_chimera_seq_dev(seq_id_src) != llama_chimera_seq_dev(seq_id_dst)) {
         GGML_ABORT("LLAMA_TSPLIT_CHIMERA v0: seq_cp between sequences of different cards is not supported (shared prefixes, parallel completions)");
     }
     scratch_cancel();
@@ -7936,7 +7936,7 @@ void llama_kv_cache::state_write_idx_ring_meta(llama_io_write_i & io, llama_seq_
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    if (llama_chimera_env() != nullptr) {
+    if (llama_chimera_process_active()) {
         GGML_ABORT("LLAMA_TSPLIT_CHIMERA v0: saving cache state is not supported (run with --cache-ram 0, no slot save)");
     }
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
@@ -7982,7 +7982,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    if (llama_chimera_env() != nullptr) {
+    if (llama_chimera_process_active()) {
         GGML_ABORT("LLAMA_TSPLIT_CHIMERA v0: restoring cache state is not supported (run with --cache-ram 0, no slot save)");
     }
     scratch_cancel();

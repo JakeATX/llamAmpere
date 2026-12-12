@@ -792,7 +792,8 @@ struct llama_chimera_cfg {
     std::vector<uint8_t> dp;                              // per layer: 1 = data-parallel
     std::unordered_set<const struct ggml_tensor *> twins; // the copy of every DP-layer weight that lives on card 1 (the originals sit on card 0)
     std::vector<llama_layer> twin_layers;                 // per layer (DP layers only): layers[il] with every weight swapped for its twin
-    ggml_context_ptr         twin_ctx;                    // the copies are tensor structs placed at their original's address (no extra buffer)
+    ggml_context_ptr         twin_ctx;
+    ggml_backend_buffer_ptr  twin_buf;
 };
 
 struct llama_device {

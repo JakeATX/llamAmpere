@@ -26,3 +26,7 @@ int32_t llama_chimera_dev0_rows(const llama_ubatch & ub);
 // true when this model runs with a chimera policy (at least one DP layer)
 bool llama_chimera_active(const llama_model & model);
 bool llama_chimera_dp_layer(const llama_model & model, int il);
+
+// set when a model of this process runs with the policy (the cache refusals key on this, not on the env variable)
+void llama_chimera_set_active();
+bool llama_chimera_process_active();

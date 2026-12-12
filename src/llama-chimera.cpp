@@ -4,10 +4,15 @@
 #include "llama-model.h"
 #include "llama-impl.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
+
+static std::atomic<bool> g_chimera_active{false};
+void llama_chimera_set_active() { g_chimera_active.store(true); }
+bool llama_chimera_process_active() { return g_chimera_active.load(); }
 
 const char * llama_chimera_env() {
     const char * e = getenv("LLAMA_TSPLIT_CHIMERA");
@@ -101,6 +106,7 @@ void llama_model_base::chimera_setup() {
     }
     chimera.dp = std::move(dp);
     chimera.on = true;
+    llama_chimera_set_active();
     LLAMA_LOG_INFO("%s: [CHIMERA] LLAMA_TSPLIT_CHIMERA=%s: %d of %d layers data-parallel (rows split by sequence over 2 cards), the rest tensor-split\n",
             __func__, spec, n_dp, n);
 }
@@ -113,6 +119,7 @@ void llama_model_base::chimera_make_twins() {
     }
     const int n = (int) chimera.dp.size();
     std::vector<std::pair<ggml_tensor *, ggml_tensor *>> pairs; // original -> twin
+    ggml_backend_buffer_type_t buft = nullptr;
     ggml_init_params ip = { ggml_tensor_overhead() * (tensors_by_name.size() + 16), nullptr, true };
     chimera.twin_ctx.reset(ggml_init(ip));
     GGML_ASSERT(chimera.twin_ctx);
@@ -127,20 +134,23 @@ void llama_model_base::chimera_make_twins() {
         if (w_scales.scale.count(t) || w_scales.input_scale.count(t)) {
             throw std::runtime_error(format("[CHIMERA] weight %s has a weight scale (not supported in v0)", name.c_str()));
         }
-        // the copy sits at the SAME meta offset as the original: the original is only valid on card 0 and the copy only on
-        // card 1, so the two share the address range and no memory is added
         ggml_tensor * tw = ggml_dup_tensor(chimera.twin_ctx.get(), t);
         ggml_set_name(tw, (name + "#dp").c_str());
         ggml_set_weight_role(tw, ggml_get_weight_role(t), ggml_weight_role_is_draft(t));
-        chimera.twins.insert(tw);
-        if (ggml_backend_tensor_alloc(t->buffer, tw, t->data) != GGML_STATUS_SUCCESS) {
-            throw std::runtime_error(format("[CHIMERA] cannot place the card-1 copy of %s", name.c_str()));
-        }
+        chimera.twins.insert(tw); // before the allocation: the split-state callback reads this set
+        buft = ggml_backend_buffer_get_type(t->buffer);
         pairs.emplace_back(t, tw);
     }
     if (pairs.empty()) {
         throw std::runtime_error("[CHIMERA] no weights in the data-parallel layers");
     }
+    // own meta buffer: the originals take card 0 only (NONE), the copies take card 1 only, so each card ends up with the
+    // whole of every DP layer (the memory is NOT counted by the load-time fit: use an explicit -c and --fit off)
+    chimera.twin_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(chimera.twin_ctx.get(), buft));
+    if (!chimera.twin_buf) {
+        throw std::runtime_error("[CHIMERA] cannot allocate the card-1 weight copies");
+    }
+    ggml_backend_buffer_set_usage(chimera.twin_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     std::vector<uint8_t> tmp;
     size_t bytes = 0;
     for (const auto & [t, tw] : pairs) {
