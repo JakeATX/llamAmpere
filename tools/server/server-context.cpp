@@ -4975,6 +4975,16 @@ private:
             params_base.cache_ram_mib = 0;
         }
 
+        // [HYDRA] the mirrored caches of the data-parallel layers cannot be serialized yet (llama_kv_cache::state_write aborts): no prompt cache,
+        // no idle-slot save, no context checkpoints, no slot save/restore while LLAMA_TSPLIT_HYDRA is set
+        if (const char * hy = getenv("LLAMA_TSPLIT_HYDRA"); hy != nullptr && *hy && strcmp(hy, "0") != 0 && strcmp(hy, "off") != 0) {
+            SRV_INF("LLAMA_TSPLIT_HYDRA=%s: prompt cache (--cache-ram), idle-slot save, context checkpoints and slot save are forced off (hydra v0 cannot serialize its mirrored caches)\n", hy);
+            params_base.cache_ram_mib      = 0;
+            params_base.cache_idle_slots   = false;
+            params_base.n_ctx_checkpoints  = 0;
+            params_base.slot_save_path.clear();
+        }
+
         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
         if (decision.type != COMMON_DECISION_TYPE_NONE && !params_base.cache_ram_explicit) {
             SRV_INF("%s", "decision model: prompt cache disabled by default, use `--cache-ram N` to enable it\n");

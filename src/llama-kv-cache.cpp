@@ -1,5 +1,6 @@
 #include "llama-kv-cache.h"
 #include "llama-hydra.h"
+#include "../ggml/src/ggml-backend-impl.h" // ggml_backend_buft_is_meta (as llama-context.cpp)
 #include "llama-memory-hybrid.h"
 #include "llama-split-buft.h"
 #include "llama-inklsa.h"
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cinttypes>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1989,6 +1991,40 @@ llama_kv_cache::llama_kv_cache(
     lsa_res_auto_off = !lsa_auto_ctx.empty() && !lsa_auto_any_res;
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
+    // [HYDRA] the caches of the data-parallel layers are mirrored: every card holds all of their cells. Refuse cleanly (a load error naming the
+    // range) when that plus the split share of the other caches cannot fit in the free memory of the card with the least, instead of the
+    // allocation aborting inside the meta backend. The compute buffers come later, so the margin is only a floor.
+    if (llama_hydra_active(model) && !model.no_alloc() && !model.devices.empty() && model.devices[0].is_meta) {
+        size_t mirrored = 0, split = 0;
+        int n_mirrored_layers = 0;
+        std::vector<char> seen_layer(model.hydra.dp.size(), 0);
+        for (auto & [buft, ctx] : alloc_list) {
+            if (!ggml_backend_buft_is_meta(buft)) { continue; }
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                int il = -1;
+                const char * us = strrchr(t->name, '_'); // "cache_k_l12", "cache_idx_k_l12", ...: the layer is after the last "_l"
+                if (strncmp(t->name, "cache_", 6) != 0 || us == nullptr || us[1] != 'l' || !isdigit((unsigned char) us[2])) { continue; }
+                il = atoi(us + 2);
+                if ((size_t) il < model.hydra.dp.size() && model.hydra.dp[il]) {
+                    mirrored += ggml_nbytes(t);
+                    if (!seen_layer[il]) { seen_layer[il] = 1; n_mirrored_layers++; }
+                } else {
+                    split += ggml_nbytes(t) / 2;
+                }
+            }
+        }
+        size_t dfree = 0, dtotal = 0;
+        ggml_backend_meta_device_get_memory_min(model.devices[0].dev, &dfree, &dtotal);
+        const size_t need = mirrored + split, floor_bytes = (size_t) 1024 << 20; // floor only: the compute buffers and the recurrent states come later
+        if (need + floor_bytes > dfree) {
+            throw std::runtime_error(format("LLAMA_TSPLIT_HYDRA=%s: the mirrored KV of the %d data-parallel layers needs %.0f MiB per card (+ %.0f MiB for the split caches), only %.0f MiB are free "
+                    "after the weights: use a shorter range (e.g. first:K), a smaller context / fewer users, or a smaller KV type",
+                    llama_hydra_env() ? llama_hydra_env() : "?", n_mirrored_layers, mirrored / 1048576.0, split / 1048576.0, dfree / 1048576.0));
+        }
+        LLAMA_LOG_INFO("%s: [HYDRA] mirrored KV of %d data-parallel layers: %.0f MiB per card (+ %.0f MiB split share), %.0f MiB free per card: fits\n",
+                __func__, n_mirrored_layers, mirrored / 1048576.0, split / 1048576.0, dfree / 1048576.0);
+    }
+
     for (auto & [buft, ctx] : alloc_list) {
         // fork (ELASTICMEM): map only the boot share of a paged shared elastic record pool at boot (first_ranges)
         struct elastic_first_guard {
