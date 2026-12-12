@@ -43173,7 +43173,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // GGML_SJKVARN_FAST_FILL raises the split count, flat and peaky softmax. Run with the flag off and on; each prints its NMSE.
     if (getenv("SJKVFILL_CASES") && atoi(getenv("SJKVFILL_CASES")) != 0) {
         for (const auto & sh : std::vector<std::pair<int64_t, int64_t>>{ { 12, 2 }, { 24, 4 } }) {
-            for (int64_t n_q : {1, 2, 4, 8}) {
+            for (int64_t n_q : {1, 2, 4, 5, 6, 8}) {
                 for (int64_t ng : {2, 24, 40, 128}) {
                     for (int64_t ring : {130, 517}) {
                         for (float qm : {1.0f, 8.0f}) {
