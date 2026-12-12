@@ -948,7 +948,8 @@ static bool dispatch_ci(ggml_backend_cuda_context & ctx, ggml_tensor * dst, cons
     if (shared_bytes_ci(W) > ggml_cuda_info().devices[ctx.device].smpbo) {
         return false;
     }
-    const int fmode = (ci_mode == 3) ? 2 : 3;
+    // ci 4 = folded structure on the default FP32-accumulate mode 1 (ci 1/2 run mode 3, ci 3 mode 2: FP16 accumulate, KLD ~0.008)
+    const int fmode = (ci_mode == 4) ? 1 : ((ci_mode == 3) ? 2 : 3);
     const bool evict = (ci_mode == 2);
     static std::atomic_flag engaged = ATOMIC_FLAG_INIT;
     if (!engaged.test_and_set(std::memory_order_relaxed)) {
@@ -965,7 +966,9 @@ static bool dispatch_ci(ggml_backend_cuda_context & ctx, ggml_tensor * dst, cons
             default: launch_ci_w<6, rot, FM, EV>(ctx, dst); break;
         }
     };
-    if (fmode == 2) {
+    if (fmode == 1) {
+        go(std::integral_constant<int, 1>{}, std::false_type{});
+    } else if (fmode == 2) {
         go(std::integral_constant<int, 2>{}, std::false_type{});
     } else if (evict) {
         go(std::integral_constant<int, 3>{}, std::true_type{});
@@ -1074,7 +1077,7 @@ bool ggml_cuda_fattn_sj_kvarn_fast_try(ggml_backend_cuda_context & ctx, ggml_ten
     if (n_q < min_nq || n_q > 8) {
         return false;
     }
-    // [A8] Opt-in folded CI mode (GGML_SJKVARN_FAST_CI=1/2/3, default OFF): 3-stage 1-barrier ring +
+    // [A8] Opt-in folded CI mode (GGML_SJKVARN_FAST_CI=1/2/3/4, default OFF; 4 keeps FP32 accumulate): 3-stage 1-barrier ring +
     // 3 CTAs/SM at W<=4 + SMEM Q cache + mask prefetch + FP16-accum HMMA (512 TC cyc < HBM floor).
     static const int ci_mode = [] {
         const char * e = getenv("GGML_SJKVARN_FAST_CI");
