@@ -1996,15 +1996,17 @@ llama_kv_cache::llama_kv_cache(
     // allocation aborting inside the meta backend. The compute buffers come later, so the margin is only a floor.
     if (llama_hydra_active(model) && !model.no_alloc() && !model.devices.empty() && model.devices[0].is_meta) {
         size_t mirrored = 0, split = 0;
-        int n_mirrored_layers = 0;
+        int n_mirrored_layers = 0, n_cache_tensors = 0;
         std::vector<char> seen_layer(model.hydra.dp.size(), 0);
         for (auto & [buft, ctx] : alloc_list) {
             if (!ggml_backend_buft_is_meta(buft)) { continue; }
             for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                if (t->view_src != nullptr) { continue; } // stream views of a cache tensor share its memory
                 int il = -1;
                 const char * us = strrchr(t->name, '_'); // "cache_k_l12", "cache_idx_k_l12", ...: the layer is after the last "_l"
                 if (strncmp(t->name, "cache_", 6) != 0 || us == nullptr || us[1] != 'l' || !isdigit((unsigned char) us[2])) { continue; }
                 il = atoi(us + 2);
+                n_cache_tensors++;
                 if ((size_t) il < model.hydra.dp.size() && model.hydra.dp[il]) {
                     mirrored += ggml_nbytes(t);
                     if (!seen_layer[il]) { seen_layer[il] = 1; n_mirrored_layers++; }
@@ -2017,9 +2019,9 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_meta_device_get_memory_min(model.devices[0].dev, &dfree, &dtotal);
         const size_t need = mirrored + split, floor_bytes = (size_t) 1024 << 20; // floor only: the compute buffers and the recurrent states come later
         if (need + floor_bytes > dfree) {
-            throw std::runtime_error(format("LLAMA_TSPLIT_HYDRA=%s: the mirrored KV of the %d data-parallel layers needs %.0f MiB per card (+ %.0f MiB for the split caches), only %.0f MiB are free "
+            throw std::runtime_error(format("LLAMA_TSPLIT_HYDRA=%s: the mirrored KV of the %d data-parallel layers needs %.0f MiB per card (+ %.0f MiB for the split caches), only %.0f MiB are free (%d cache tensors counted) "
                     "after the weights: use a shorter range (e.g. first:K), a smaller context / fewer users, or a smaller KV type",
-                    llama_hydra_env() ? llama_hydra_env() : "?", n_mirrored_layers, mirrored / 1048576.0, split / 1048576.0, dfree / 1048576.0));
+                    llama_hydra_env() ? llama_hydra_env() : "?", n_mirrored_layers, mirrored / 1048576.0, split / 1048576.0, dfree / 1048576.0, n_cache_tensors));
         }
         LLAMA_LOG_INFO("%s: [HYDRA] mirrored KV of %d data-parallel layers: %.0f MiB per card (+ %.0f MiB split share), %.0f MiB free per card: fits\n",
                 __func__, n_mirrored_layers, mirrored / 1048576.0, split / 1048576.0, dfree / 1048576.0);
