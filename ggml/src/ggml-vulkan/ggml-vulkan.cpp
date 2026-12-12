@@ -18327,6 +18327,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             {
                 // K/V row lists (ggml_flash_attn_ext_rows) are not supported
                 // kv_rows: src[9] here (upstream uses src[5], taken by SJ-KVaRN); src[5..8] = SJ-KVaRN / LSA (not here)
+                // the Vulkan FA shaders read q through 16-byte aligned row strides (upstream asserts this in ggml_flash_attn_ext;
+                // here the assert is dropped for the CUDA paths, so the Vulkan backend refuses unaligned q itself)
+                if (!ggml_is_contiguous_rows(op->src[0]) ||
+                        op->src[0]->nb[1] % 16 != 0 || op->src[0]->nb[2] % 16 != 0 || op->src[0]->nb[3] % 16 != 0) {
+                    return false;
+                }
                 if (ggml_flash_attn_ext_uses_src9(op) || op->src[5] || op->src[6] || op->src[7] || op->src[8] ||
                     (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op))) {
                     return false;
