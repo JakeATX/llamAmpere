@@ -3,11 +3,14 @@
 #include "llama-batch.h"
 #include "llama-model.h"
 #include "llama-impl.h"
+#include "ggml-backend-impl.h"
 
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 static std::atomic<bool> g_chimera_active{false};
