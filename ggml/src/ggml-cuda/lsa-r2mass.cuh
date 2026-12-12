@@ -17,4 +17,5 @@ void ggml_cuda_lsa_r2m_finish(
         int            n_chunk,
         int            chunk_sz,
         int            H,
-        int            T);
+        int            T,
+        float          masked_val = -1e30f);

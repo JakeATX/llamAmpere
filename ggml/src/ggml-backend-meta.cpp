@@ -782,6 +782,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             }
             // GQA broadcast on batch axis (e.g. unfused LSA COMP=2 Kb [D,nbs,H_kv] x qp [D,T,H]):
             // each device holds matching head fractions; the ratio loop below checks exact consistency.
+            GGML_ASSERT(src_ss[0].n_segments == 1 && src_ss[0].nr[0] == 1 &&
+                        src_ss[1].n_segments == 1 && src_ss[1].nr[0] == 1);
             GGML_ASSERT(tensor->src[1]->ne[ax] % tensor->src[0]->ne[ax] == 0);
             return {src_ss[1].axis, {0}, {1}, 1};
         }
@@ -1987,6 +1989,8 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
                 const int64_t h_kv_full = ggml_get_op_params_i32(tensor, 0);
                 GGML_ASSERT(h_kv_full > 0 && tensor->src[1]->ne[1] > 0 && (h_kv_full * q_j) % tensor->src[1]->ne[1] == 0);
                 ggml_set_op_params_i32(t_ij, 0, (int32_t) ((h_kv_full * q_j) / tensor->src[1]->ne[1]));
+                // Rank 0 writes -1e30f on masked cells, ranks > 0 write 0.0f so AllReduce sum preserves exact -1e30f.
+                ggml_set_op_params_i32(t_ij, 5, j == 0 ? 0 : 1);
             }
         }
         ggml_set_name(t_ij, tensor->name);

@@ -350,10 +350,12 @@ bool test_r2_mass(ggml_backend_dev_t devs[2]) {
 
     const auto k_data = rand_f32((size_t) (D * H_kv * n_kv), 401, -0.5f, 0.5f);
     const auto q_data = rand_f32((size_t) (D * H * T), 402, -0.5f, 0.5f);
-    std::vector<float> msk_data((size_t) (n_kv * T), 0.0f);
+    std::vector<float> msk_data((size_t) (n_kv * T), -INFINITY);
     for (int64_t t = 0; t < T; ++t) {
         for (int64_t i = 0; i < n_kv; ++i) {
-            msk_data[(size_t) (t * n_kv + i)] = (i % 4 == 0) ? 1.0f : 0.0f;
+            if (i % 4 == 0) {
+                msk_data[(size_t) (t * n_kv + i)] = 0.0f;
+            }
         }
     }
 
@@ -411,7 +413,7 @@ bool test_r2_mass(ggml_backend_dev_t devs[2]) {
 
 // Test 5: Split-head FLASH_ATTN_EXT with compute-buffer leaf lsa_lse-0 -> LSA_COMP_MERGE
 bool test_fa_lse_comp_merge(ggml_backend_dev_t devs[2]) {
-    const int64_t D = 64, Dv = 64, H = 8, H_kv = 2, T = 2, n_kv = 64, nbs = 4;
+    const int64_t D = 64, Dv = 64, H = 8, H_kv = 2, T = 2, n_kv = 256, nbs = 4;
 
     const auto q_data  = rand_f32((size_t) (D * T * H), 501, -0.5f, 0.5f);
     const auto k_f16   = to_f16(rand_f32((size_t) (D * n_kv * H_kv), 502, -0.5f, 0.5f));

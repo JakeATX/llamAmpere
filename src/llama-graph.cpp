@@ -9911,13 +9911,19 @@ ggml_tensor * llm_graph_context::build_attn(
             }
             if (lsa_comp && lsa_means_rot && lse && !vk_done) {
                 // rotated means (LLAMA_LSA_VK) on a graph the kernel path does not serve (e.g. 9..16 rows): merge in the
-                // cache basis, rotated q and o_kept in, output rotated back (the rotation is orthonormal and an involution)
-                ggml_tensor * qr = ggml_turbo_wht(ctx0, ggml_is_contiguous(q_lsa) ? q_lsa : ggml_cont(ctx0, q_lsa), 0, 256, nullptr);
-                ggml_tensor * orr = ggml_turbo_wht(ctx0, ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur), 0, 256, nullptr);
+                // cache basis, rotated q and o_kept in, output rotated back (the rotation is orthonormal and an involution).
+                // Reshape 2D [Dv*H, T] -> 3D [Dv, H, T] around turbo_wht so head-split tensors split on axis 1 (not axis 0).
+                const int64_t H_w  = q_lsa->ne[1];
+                const int64_t T_w  = cur->ne[1];
+                const int64_t Dv_w = cur->ne[0] / H_w;
+                ggml_tensor * qr  = ggml_turbo_wht(ctx0, ggml_is_contiguous(q_lsa) ? q_lsa : ggml_cont(ctx0, q_lsa), 0, 256, nullptr);
+                ggml_tensor * c3  = ggml_reshape_3d(ctx0, ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur), Dv_w, H_w, T_w);
+                ggml_tensor * orr = ggml_reshape_2d(ctx0, ggml_turbo_wht(ctx0, c3, 0, 256, nullptr), Dv_w * H_w, T_w);
                 ggml_tensor * c = build_attn_lsa_comp_fast(inp, orr, lse, qr, lsa_kmv, lsa_vmv, lsa_nbs, k_lsa->ne[1], kq_mask,
                         kq_mask_dense, kq_scale, il);
                 if (c) {
-                    cur = ggml_turbo_wht(ctx0, c, 0, 256, nullptr);
+                    ggml_tensor * cr = ggml_reshape_3d(ctx0, ggml_is_contiguous(c) ? c : ggml_cont(ctx0, c), Dv_w, H_w, T_w);
+                    cur = ggml_reshape_2d(ctx0, ggml_turbo_wht(ctx0, cr, 0, 256, nullptr), Dv_w * H_w, T_w);
                 }
             } else if (lsa_comp && !vk_done) {
                 ggml_tensor * c = !lcfg.comp_fast ? build_attn_lsa_comp(cur, q, k, v, kq_mask, kq_mask_dense, kq_scale, il) :

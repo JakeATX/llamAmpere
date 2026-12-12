@@ -15470,10 +15470,11 @@ void ggml_compute_forward_lsa_r2_mass(
         }
     }
 
+    const float masked_val = ggml_get_op_params_i32(dst, 5) != 0 ? 0.0f : -1e30f;
     float * out = (float *) dst->data;
     for (int64_t t = 0; t < T; ++t) {
         for (int64_t c = 0; c < n_kv; ++c) {
-            out[t*n_kv + c] = mk[t*n_kv + c] > -1e29f ? 0.0f : -1e30f;
+            out[t*n_kv + c] = mk[t*n_kv + c] > -1e29f ? 0.0f : masked_val;
         }
         for (int64_t h = 0; h < H; ++h) {
             const float * lr = l.data() + ((size_t) t*H + h)*n_kv;
