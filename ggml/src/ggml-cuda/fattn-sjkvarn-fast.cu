@@ -7,6 +7,7 @@
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-sjkvarn-rot.cuh"
+#include "fattn-sjkvarn-pipe.cuh"
 #include "mma.cuh"
 #include "ggml-inksj.h" // GGML_INKSJ_DESC_FLAGS, GGML_INKSJ_FAR_END_SHIFT
 
@@ -1088,6 +1089,10 @@ bool ggml_cuda_fattn_sj_kvarn_fast_try(ggml_backend_cuda_context & ctx, ggml_ten
                 : fattn_sj_kvarn_fast::dispatch_ci<false>(ctx, dst, ci_mode)) {
             return true;
         }
+    }
+    // SJKV-PIPE (GGML_SJKVARN_PIPE=<lever mask>, default off): restructured mode-1 kernel for the compact GQA-6 shapes
+    if (mode == 1 && ggml_cuda_fattn_sj_kvarn_pipe_try(ctx, dst, rot)) {
+        return true;
     }
     // Default NSTAGE: 4 for mode >= 2 (higher HBM demand), 2 for mode 1 (override with GGML_SJKVARN_FAST_NSTAGE).
     static const int nstage_env = [] {

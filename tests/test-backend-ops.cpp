@@ -23399,7 +23399,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     double err(const float * a, const float * b, size_t n) override {
         const double e = err_sj(a, b, n);
         if (route_tag) {
-            printf("SJROUTE %s %s nmse=%.9f\n", route_tag, vars().c_str(), e);
+            printf("SJROUTE %s %s nmse=%.9f nmse_e=%.9e\n", route_tag, vars().c_str(), e, e);
         }
         return e;
     }
