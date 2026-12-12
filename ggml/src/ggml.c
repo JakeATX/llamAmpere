@@ -4021,8 +4021,8 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
     result->src[1] = b;
     result->src[2] = ids;
 
-    if (scale_as) {
-        struct ggml_tensor * s = scale_as;
+    if (scale_weight) {
+        struct ggml_tensor * s = scale_weight;
         const bool per_tensor = ggml_is_scalar(s);
         const bool per_expert = ggml_is_vector(s) && s->ne[0] == as->ne[2];
         const bool per_ch_exp = s->ne[0] == as->ne[1] && s->ne[1] == as->ne[2] && s->ne[2] == 1 && s->ne[3] == 1;
@@ -4031,7 +4031,7 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
     }
 
     if (scale_activations) {
-        struct ggml_tensor * s = scale_b;
+        struct ggml_tensor * s = scale_activations;
         const bool per_tensor = ggml_is_scalar(s);
         const bool per_expert = ggml_is_vector(s) && s->ne[0] == as->ne[2];
         GGML_ASSERT(per_tensor || per_expert);
