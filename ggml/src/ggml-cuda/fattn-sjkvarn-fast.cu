@@ -7,6 +7,7 @@
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-sjkvarn-rot.cuh"
+#include "fattn-sjkvarn-pipe.cuh"
 #include "mma.cuh"
 #include "ggml-inksj.h" // GGML_INKSJ_DESC_FLAGS, GGML_INKSJ_FAR_END_SHIFT
 
@@ -1133,17 +1134,33 @@ bool ggml_cuda_fattn_sj_kvarn_fast_try(ggml_backend_cuda_context & ctx, ggml_ten
     if ((n_q < min_nq && !(half >= 0 && mode == 1)) || n_q > 8) { // half kernels exist in mode 1 only
         return false;
     }
-    // [A8] Opt-in folded CI mode (GGML_SJKVARN_FAST_CI=1/2/3/4, default OFF; 4 keeps FP32 accumulate): 3-stage 1-barrier ring +
+    // [A8] Folded CI mode (GGML_SJKVARN_FAST_CI=1/2/3/4 forces one mode; default = auto below; 4 keeps FP32 accumulate): 3-stage 1-barrier ring +
     // 3 CTAs/SM at W<=4 + SMEM Q cache + mask prefetch + FP16-accum HMMA (512 TC cyc < HBM floor).
+    // GGML_SJKVARN_FAST_CI=auto (SJKV-CI4AUTO): CI 4 (FP32 accumulate) only where its op screen won, i.e. kernels of at least
+    // GGML_SJKVARN_CI4_MIN_W warps (default 5 = 6..8 query rows). 12-12 RTX 3090 screen at the 27B 2-card shape, 24..780
+    // records: n_q 6 -1..-5%, n_q 7 -3..-7%, n_q 8 -5..-7%; n_q 4 (3 warps) +11..+15%, n_q 5 (4 warps) +6..+14%.
+    // Default ON as auto (unset or "auto"); GGML_SJKVARN_FAST_CI=0 (or any negative value) = off, 1..4 = force that mode on every width.
+    // Lossless check 12-12, 27B: KLD vs an f16-KV reference changes by -0.000091 (192 chunks).
     static const int ci_mode = [] {
         const char * e = getenv("GGML_SJKVARN_FAST_CI");
-        return e && *e ? atoi(e) : 0;
+        if (!e || !*e || strcmp(e, "auto") == 0) return -1;
+        return std::max(0, atoi(e));
     }();
-    if (ci_mode > 0 && half < 0 && ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc)) {
-        if (rot ? fattn_sj_kvarn_fast::dispatch_ci<true>(ctx, dst, ci_mode)
-                : fattn_sj_kvarn_fast::dispatch_ci<false>(ctx, dst, ci_mode)) {
+    static const int ci4_min_w = [] {
+        const char * e = getenv("GGML_SJKVARN_CI4_MIN_W");
+        return e && *e ? atoi(e) : 5;
+    }();
+    // auto only replaces mode 1 (the default fast mode it was screened against); GGML_SJKVARN_FAST=2/3 keep their kernels
+    const int ci_eff = ci_mode >= 0 ? ci_mode : ((mode == 1 && (6*n_q + 7)/8 >= ci4_min_w) ? 4 : 0);
+    if (ci_eff > 0 && half < 0 && ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc)) {
+        if (rot ? fattn_sj_kvarn_fast::dispatch_ci<true>(ctx, dst, ci_eff)
+                : fattn_sj_kvarn_fast::dispatch_ci<false>(ctx, dst, ci_eff)) {
             return true;
         }
+    }
+    // SJKV-PIPE (GGML_SJKVARN_PIPE=<lever mask>, default off): restructured mode-1 kernel for the compact GQA-6 shapes (half nodes keep the half kernels)
+    if (mode == 1 && half < 0 && ggml_cuda_fattn_sj_kvarn_pipe_try(ctx, dst, rot)) {
+        return true;
     }
     // Default NSTAGE: 4 for mode >= 2 (higher HBM demand), 2 for mode 1 (override with GGML_SJKVARN_FAST_NSTAGE).
     static const int nstage_env = [] {
