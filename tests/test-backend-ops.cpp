@@ -43168,6 +43168,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // SJKV-FILL accuracy (only with SJKVFILL_CASES=1; route=fill): native 256-wide SJ-KVaRN 4/4 nodes at the 27B shapes (GQA 6:
+    // 12/2 per card under a 2-card tensor split, 24/4 on one card), verify widths, short sealed bodies where
+    // GGML_SJKVARN_FAST_FILL raises the split count, flat and peaky softmax. Run with the flag off and on; each prints its NMSE.
+    if (getenv("SJKVFILL_CASES") && atoi(getenv("SJKVFILL_CASES")) != 0) {
+        for (const auto & sh : std::vector<std::pair<int64_t, int64_t>>{ { 12, 2 }, { 24, 4 } }) {
+            for (int64_t n_q : {1, 2, 4, 8}) {
+                for (int64_t ng : {2, 24, 40, 128}) {
+                    for (int64_t ring : {130, 517}) {
+                        for (float qm : {1.0f, 8.0f}) {
+                            auto * t = new test_flash_attn_ext_sj_kvarn(n_q, sh.first, sh.second, ng, ring, false, false,
+                                    GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0, 0, 0);
+                            t->q_mult = qm;
+                            t->route_tag = "fill";
+                            test_cases.emplace_back(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
     // SJKV128-PF prefill cases (only with SJKV128_PF_CASES=1; filter -p route=pf): the packed D128 prefill route at the
     // production widths (T 512 and 1024, where the mask scan meets the two-stage loader) on GQA 6 / 8 / 4 pairs (ncols2 2 / 8 / 4
     // under GGML_CUDA_INK_SJ_D128_GQA=1), two depths. Run once with the flag off and once on; each comparison prints its NMSE.
@@ -46525,6 +46545,19 @@ static void add_inkdense_cases(std::vector<std::unique_ptr<test_case>> & tc) {
 
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // SJKV-FILL profile cases (SJKVFILL_PROF27=1; perf mode): the 27B 2-card verify attention per card (native 256-wide, 12 q
+    // heads, 2 KV heads, GQA 6), widths 4 and 8, sealed body 24 / 40 / 128 / 780 records (3.7K / 5.8K / 17K / 100K positions with
+    // ring 512 and 128 sinks). Run with GGML_SJKVARN_FAST_FILL unset and =1 (and other split knobs) to compare.
+    if (getenv("SJKVFILL_PROF27") && atoi(getenv("SJKVFILL_PROF27")) != 0) {
+        for (int64_t ng : {24, 40, 128, 780}) {
+            for (int64_t n_q : {4, 8}) {
+                auto * t = new test_flash_attn_ext_sj_kvarn(n_q, 12, 2, ng, 512, false, false, GGML_TYPE_TQ6_0, 128, true,
+                        GGML_TYPE_F32, 4, 4, 0, 0, 0);
+                t->route_tag = "prof27";
+                test_cases.emplace_back(t);
+            }
+        }
+    }
     // SJKV128 profile cases (SJKV128_PROF_CASES=1; perf mode, for nsys/ncu): Nanbeige4.3-3B attention at ~100K depth (48 q heads,
     // 8 KV heads of 128 = 4 SJ head pairs). Verify width 4 and prefill ubatch 1024: q8_0 K/V (filter kv=100352), the SJ split half
     // (plain GQA-6 node, zero q half; route=prof_split), the unsplit pair node (route=prof_pair) and the pair prefill (D128 route).
