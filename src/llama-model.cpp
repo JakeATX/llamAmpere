@@ -367,8 +367,7 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_hrm_text(params);
         case LLM_ARCH_BEAM:
             return new llama_model_beam(params);
-        case LLM_ARCH_ERGO:
-            return new llama_model_ergo(params);
+        // LLM_ARCH_ERGO: upstream model code (src/models/ergo.cpp) not ported yet, it needs upstream's build_attn/build_ffn signatures (UPSYNC09 pass 2)
         case LLM_ARCH_LIMITE:
             return new llama_model_limite(params);
         case LLM_ARCH_COGVLM:
