@@ -3,7 +3,7 @@
 // CHIMERA (-sm tensor, 2 cards): some layers run data-parallel (a "DP block": each card runs whole layers on the rows of
 // its own users, no synchronization inside the block), the rest stay tensor-split. Off unless LLAMA_TSPLIT_CHIMERA is set.
 //
-//   LLAMA_TSPLIT_CHIMERA=<spec>   spec = comma list of  a-b (layers [a,b))  |  first:K  |  last:K,  or  auto[!][:<reserve MiB>]
+//   LLAMA_TSPLIT_CHIMERA=<spec>   spec = comma list of  a-b (layers [a,b))  |  first:K  |  last:K  |  recr[:K] (the first K recurrent layers),  or  auto[!][:<reserve MiB>]
 //   (automatic block [0,K) from the free memory and the measured per-layer penalty, see llama_model_base::chimera_pick_auto)
 //
 // A user (sequence) lives on card (seq_id & 1) for its whole life: the layers of a DP block keep its KV rows on that card

@@ -57,7 +57,7 @@ int32_t llama_chimera_dev0_rows(const llama_ubatch & ub) {
 }
 
 bool llama_chimera_arch_supported(llm_arch arch) {
-    return arch == LLM_ARCH_QWEN2 || arch == LLM_ARCH_QWEN35;
+    return arch == LLM_ARCH_QWEN2 || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN4EXP;
 }
 
 // measured per-layer cost of a SPLIT layer minus a layer run whole on one card (ms; CHIMERA2 decider, 1 user, 100K fill,
@@ -71,8 +71,27 @@ float llama_chimera_split_penalty_ms(llm_arch arch) {
     }
 }
 
+// qwen4exp v1 runs data-parallel GDN + MoE layers only: its full-attention layers are QSA (indexer + k-pool inputs not sliced per card yet)
+// and its PLE layers need the n-gram rows of the pass; both stay tensor-split. Other arches take every layer.
+static bool llama_chimera_layer_ok(llm_arch arch, const llama_hparams & hp, int il, std::string * why) {
+    if (arch != LLM_ARCH_QWEN4EXP) {
+        return true;
+    }
+    if (!hp.is_recr(il)) {
+        if (why) { *why = "a full-attention (QSA) layer: not supported in a data-parallel block yet"; }
+        return false;
+    }
+    if (hp.is_ple(il)) {
+        if (why) { *why = "a PLE layer: not supported in a data-parallel block yet"; }
+        return false;
+    }
+    return true;
+}
+
 // automatic layer picker: spec = auto[!][:<reserve MiB per card>]
-//   - the layers form one contiguous block [0, K) (one merge at the block end, the input rows are already mirrored)
+//   - the layers form one contiguous block [0, K) where every layer is eligible (one merge at the block end, the input rows are already
+//     mirrored); where an arch has ineligible layers (qwen4exp: attention / PLE) they stay split and the picked layers form several runs,
+//     each with its own merge: the measured per-layer penalty was taken for one block, so the first GPU screen must check `auto` on that arch
 //   - every DP layer keeps its whole weights on each card instead of half, so it costs weight_bytes/2 more per card; K grows
 //     while the extra bytes stay inside  free - model_slice - reserve  (reserve = what the K/V caches and the compute buffers
 //     of the run need, default LLAMA_TSPLIT_CHIMERA_RESERVE_MIB or 6144; it is not knowable at load time, so it is an input)
@@ -113,9 +132,16 @@ void llama_model_base::chimera_pick_auto(const std::string & spec, std::vector<u
     const size_t budget = free_b > slice + reserve ? free_b - slice - reserve : 0;
     size_t used = 0;
     int k = 0;
-    while (k < n - 1 && used + bytes[k] / 2 <= budget) { // the last layer is never data-parallel (it crops to the output rows)
-        used += bytes[k] / 2;
-        dp[k++] = 1;
+    for (int il = 0; il < n - 1; ++il) { // the last layer is never data-parallel (it crops to the output rows)
+        if (!llama_chimera_layer_ok(arch, hparams, il, nullptr)) {
+            continue; // stays tensor-split; the layers around it form separate runs
+        }
+        if (used + bytes[il] / 2 > budget) {
+            break;
+        }
+        used += bytes[il] / 2;
+        dp[il] = 1;
+        k++;
     }
     LLAMA_LOG_INFO("%s: [CHIMERA] auto: free %.0f MiB/card (min), model slice %.0f MiB, reserve %zu MiB -> budget %.0f MiB: %d of %d layers data-parallel (+%.0f MiB/card), penalty %+.2f ms/layer%s\n",
             __func__, free_b / 1048576.0, slice / 1048576.0, reserve_mib, budget / 1048576.0, k, n, used / 1048576.0, pen, force ? " (forced)" : "");
@@ -155,6 +181,17 @@ void llama_model_base::chimera_setup() {
         pos = e + 1;
         int a = -1, b = -1, k = -1;
         int used = -1;
+        if (tok == "recr" || (sscanf(tok.c_str(), "recr:%d%n", &k, &used) == 1 && (size_t) used == tok.size())) {
+            // the first K (all) recurrent layers that can be data-parallel
+            if (tok != "recr" && k < 0) {
+                throw std::runtime_error(format("LLAMA_TSPLIT_CHIMERA: cannot parse '%s'", tok.c_str()));
+            }
+            int left = tok == "recr" ? n : k;
+            for (int il = 0; il < n - 1 && left > 0; ++il) {
+                if (hparams.is_recr(il) && llama_chimera_layer_ok(arch, hparams, il, nullptr)) { dp[il] = 1; left--; }
+            }
+            continue;
+        }
         if (sscanf(tok.c_str(), "first:%d%n", &k, &used) == 1 && (size_t) used == tok.size()) {
             a = 0; b = k;
         } else if (sscanf(tok.c_str(), "last:%d%n", &k, &used) == 1 && (size_t) used == tok.size()) {
@@ -172,7 +209,13 @@ void llama_model_base::chimera_setup() {
         throw std::runtime_error("LLAMA_TSPLIT_CHIMERA: the last layer cannot be data-parallel in v0 (it crops to the output rows)");
     }
     int n_dp = 0;
-    for (int il = 0; il < n; ++il) { n_dp += dp[il]; }
+    for (int il = 0; il < n; ++il) {
+        std::string why;
+        if (dp[il] && !llama_chimera_layer_ok(arch, hparams, il, &why)) {
+            throw std::runtime_error(format("LLAMA_TSPLIT_CHIMERA: layer %d is %s (use 'recr' or 'recr:K' for the GDN layers)", il, why.c_str()));
+        }
+        n_dp += dp[il];
+    }
     if (n_dp == 0) {
         return;
     }
@@ -202,6 +245,9 @@ void llama_model_base::chimera_make_twins() {
         }
         if (t->buffer == nullptr || !ggml_backend_buffer_is_meta(t->buffer)) {
             throw std::runtime_error(format("[CHIMERA] weight %s is not in a meta buffer", name.c_str()));
+        }
+        if (hdmd.weight_blocks.count(name) || hadamard_rotations.count(t)) { // weight_blocks (by name) is filled at hparams load; the pointer table only after this runs
+            throw std::runtime_error(format("[CHIMERA] weight %s is Hadamard-rotated (the copy would miss its rotation; not supported)", name.c_str()));
         }
         if (w_scales.scale.count(t) || w_scales.input_scale.count(t)) {
             throw std::runtime_error(format("[CHIMERA] weight %s has a weight scale (not supported in v0)", name.c_str()));
@@ -270,11 +316,12 @@ const llama_layer & llm_graph_context::layer_of(int il) const {
 }
 
 ggml_tensor * llm_graph_context::build_chimera_block(ggml_tensor * x, int il0, int il1, llm_graph_input_attn_kv * inp, llm_graph_input_rs * inp_rs,
-        ggml_tensor * inp_pos, const chimera_layer_fn & layer_fn) const {
+        ggml_tensor * inp_pos, const chimera_layer_fn & layer_fn, int row_dim) const {
     GGML_ASSERT(chimera_n0 >= 0);
+    GGML_ASSERT(row_dim == 1 || row_dim == 2);
     const int64_t n_all = n_tokens;
     const int64_t n_pos = hparams.n_pos_per_embd();
-    GGML_ASSERT(x->ne[1] == n_all && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == ggml_type_size(x->type) && x->nb[1] == ggml_row_size(x->type, x->ne[0]));
+    GGML_ASSERT(x->ne[row_dim] == n_all && x->ne[3] == 1 && (row_dim == 2 || x->ne[2] == 1) && x->nb[0] == ggml_type_size(x->type) && x->nb[1] == ggml_row_size(x->type, x->ne[0]));
     GGML_ASSERT(inp->self_attn_mask.rows == nullptr && inp->self_sj_kvarn_desc == nullptr && inp->lsa_cell_pos == nullptr && "CHIMERA v0: plain KV only");
     GGML_ASSERT(inp->self_attn_mask.raw && (inp->self_attn_mask.raw->type == GGML_TYPE_F16 || inp->self_attn_mask.raw->type == GGML_TYPE_F32) &&
             inp->self_attn_mask.raw->ne[1] == n_all && inp->self_attn_mask.raw->ne[3] == 1 && "CHIMERA v0: unified KV, plain KQ mask");
@@ -317,7 +364,8 @@ ggml_tensor * llm_graph_context::build_chimera_block(ggml_tensor * x, int il0, i
         // positions: n_pos sections of n_all entries; a pass takes its rows of every section, contiguous
         ggml_tensor * pos = n_pos == 1 ? ggml_view_1d(ctx0, inp_pos, n, off * inp_pos->nb[0]) :
                 ggml_reshape_1d(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, inp_pos, n, n_pos, n_all * inp_pos->nb[0], off * inp_pos->nb[0])), n * n_pos);
-        ggml_tensor * cur = ggml_view_2d(ctx0, x, x->ne[0], n, x->nb[1], off * x->nb[1]);
+        ggml_tensor * cur = row_dim == 1 ? ggml_view_2d(ctx0, x, x->ne[0], n, x->nb[1], off * x->nb[1]) :
+                ggml_view_3d(ctx0, x, x->ne[0], x->ne[1], n, x->nb[1], x->nb[2], off * x->nb[2]);
 
         std::unique_ptr<llm_graph_input_rs> sub_rs;
         int64_t n_s = -1;
@@ -360,7 +408,7 @@ ggml_tensor * llm_graph_context::build_chimera_block(ggml_tensor * x, int il0, i
             continue;
         }
         ggml_build_forward_expand(gf, merged[p]);
-        out = out == nullptr ? merged[p] : reserve ? ggml_add(ctx0, out, merged[p]) : ggml_concat(ctx0, out, merged[p], 1);
+        out = out == nullptr ? merged[p] : reserve ? ggml_add(ctx0, out, merged[p]) : ggml_concat(ctx0, out, merged[p], row_dim);
     }
     return out;
 }

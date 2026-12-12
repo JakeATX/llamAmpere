@@ -2431,7 +2431,7 @@ struct llm_graph_context {
     // views of both inputs
     typedef std::function<ggml_tensor *(ggml_tensor *, int, llm_graph_input_attn_kv *, llm_graph_input_rs *, ggml_tensor *)> chimera_layer_fn;
     ggml_tensor * build_chimera_block(ggml_tensor * x, int il0, int il1, llm_graph_input_attn_kv * inp, llm_graph_input_rs * inp_rs,
-            ggml_tensor * inp_pos, const chimera_layer_fn & layer_fn) const;
+            ggml_tensor * inp_pos, const chimera_layer_fn & layer_fn, int row_dim = 1) const; // row_dim: the axis of x that holds the rows (1 = [d, n], 2 = [d, hc, n])
     // fork (Q4ARCH-G4): store-only KV inputs targeting a draft KV cache context
     llm_graph_input_attn_kv * build_attn_inp_kv_store(const llama_kv_cache_context * mctx_dft) const;
 

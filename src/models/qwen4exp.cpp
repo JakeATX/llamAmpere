@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-chimera.h"
 #include "ggml-tree1seq.h"
 #include "llama-impl.h"
 #include "llama-lsa.h"
@@ -1436,8 +1437,42 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     };
 
     bool mtp_ig_cropped_carry = false;
+    int chimera_until = -1; // [CHIMERA] layers below this were built by a data-parallel block
     for (size_t oi = 0; oi < order.size(); ++oi) {
         const int il = order[oi];
+        if (il < chimera_until) {
+            continue;
+        }
+        if (llama_chimera_dp_layer(model, il)) {
+            // a run of data-parallel GDN + MoE layers (llama-chimera.h): each card runs whole layers over the rows of its own
+            // sequences. v1 covers the plain path only; llama_model_base::chimera_setup keeps attention (QSA) and PLE layers out
+            GGML_ASSERT(!loop && b1_full && b1_first && !mtp_ig_active && "CHIMERA: looped / B1 / in-graph MTP graphs are not supported");
+            GGML_ASSERT(moe_cache == nullptr && moe_stream == nullptr && moe_route_skip == nullptr && moe_onechain_bank == nullptr && "CHIMERA: the MoE cache / streamer is off in a data-parallel block");
+            GGML_ASSERT((!loras || loras->empty()) && "CHIMERA: LoRA is not supported in a data-parallel block");
+            GGML_ASSERT(cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && "CHIMERA: target context only");
+            int il_end = il;
+            while (il_end < (int) n_layer && llama_chimera_dp_layer(model, il_end) && il_end - il < 64) {
+                GGML_ASSERT(hparams.is_recr(il_end) && !hparams.is_ple(il_end));
+                GGML_ASSERT(!((size_t) il_end < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il_end]) && "CHIMERA: layer-input capture");
+                il_end++;
+            }
+            res_hc = build_chimera_block(res_hc, il, il_end, inp->get_attn(), inp->get_recr(), inp_pos,
+                [&](ggml_tensor * x, int jl, llm_graph_input_attn_kv *, llm_graph_input_rs * sub_rs, ggml_tensor *) -> ggml_tensor * {
+                    rs_rows.clear(); // the conv-state gather is cached per state tensor and graph; each pass gathers its own sequences
+                    const auto & ly = layer_of(jl);
+                    hc_mix amix = build_hc_mix(x, ly.hc_attn_norm, ly.hc_attn_down, ly.hc_attn_up, ly.hc_attn_inject, ly.hc_attn_down_inject, jl);
+                    ggml_tensor * c = build_layer_attn_linear(sub_rs, amix.cur, jl);
+                    ggml_tensor * r = build_hc_combine(x, c, amix.inject, jl);
+                    hc_mix fmix = build_hc_mix(r, ly.hc_ffn_norm, ly.hc_ffn_down, ly.hc_ffn_up, ly.hc_ffn_inject, ly.hc_ffn_down_inject, jl);
+                    c = build_layer_ffn(fmix.cur, jl);
+                    cb(c, "ffn_out", jl);
+                    r = build_hc_combine(r, c, fmix.inject, jl);
+                    cb(r, "l_last", jl);
+                    return r;
+                }, 2);
+            chimera_until = il_end;
+            continue;
+        }
         if (loop) {
             const int cs = (int) qm.loop_start, ce = (int) qm.loop_end, nc = ce - cs, np = qm.loop_n_phys;
             const int T = (int) qm.loop_T;
@@ -4161,7 +4196,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     const auto * mctx_cur = inp->mctx;
 
     const int64_t d_inner      = hparams.ssm_d_inner;
-    const int64_t n_seqs       = ubatch.n_seqs;
+    const int64_t n_seqs       = n_seqs_eff(); // [CHIMERA] the sequences of the data-parallel pass
     const int64_t head_k_dim   = hparams.ssm_d_state;
     const int64_t num_k_heads  = hparams.ssm_n_group;
     const int64_t num_v_heads  = hparams.ssm_dt_rank;
@@ -4170,7 +4205,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     GGML_ASSERT(n_seqs != 0);
     GGML_ASSERT(ubatch.equal_seqs());
-    GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
+    GGML_ASSERT(n_tokens == n_seq_tokens * n_seqs);
     GGML_ASSERT(head_v_dim * num_v_heads == d_inner);
 
     loop_att = loop_lora(LQFN_ATT, cur);
@@ -4180,9 +4215,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     ggml_tensor * beta  = nullptr;
     ggml_tensor * alpha = nullptr;
-    if (model.layers[il].ssm_beta_alpha_cat) {
+    if (layer_of(il).ssm_beta_alpha_cat) {
         // beta and alpha read the same input: one matmul, then the beta rows and the alpha rows
-        ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
+        ggml_tensor * ba = build_lora_mm(layer_of(il).ssm_beta_alpha_cat, cur);
         if (loop_att[2]) {
             ba = loop_add(ba, ggml_concat(ctx0, loop_att[2], loop_att[3], 0));
         }
@@ -4193,10 +4228,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         alpha = ggml_view_3d(ctx0, ba, num_v_heads, n_seq_tokens, n_seqs,
                 ba->nb[1], ba->nb[1] * n_seq_tokens, ggml_row_size(ba->type, num_v_heads));
     } else {
-        beta = loop_add(build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s), loop_att[2]);
+        beta = loop_add(build_lora_mm(layer_of(il).ssm_beta, cur, layer_of(il).ssm_beta_s), loop_att[2]);
         beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
 
-        alpha = loop_add(build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s), loop_att[3]);
+        alpha = loop_add(build_lora_mm(layer_of(il).ssm_alpha, cur, layer_of(il).ssm_alpha_s), loop_att[3]);
         alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
     }
     cb(beta, "beta", il);
@@ -4209,7 +4244,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     // matmul; cast it once and feed both: the same rounding (round to nearest even) and the same GEMM. Plain matmuls on
     // cur only (no LoRA or precision policy); small batches take the vector / mmf kernels, which read cur in f32.
     // LLAMA_NO_GDN_BF16_ONCE=1 keeps the two conversions. The merged [beta | alpha] weight is one matmul already.
-    if (!model.layers[il].ssm_beta_alpha_cat) {
+    if (!layer_of(il).ssm_beta_alpha_cat) {
         static const bool no_once = [] { const char * e = getenv("LLAMA_NO_GDN_BF16_ONCE"); return e && atoi(e) != 0; }();
         const auto plain_bf16_mm = [&](const ggml_tensor * t, const ggml_tensor * w) {
             if (t->op != GGML_OP_MUL_MAT || t->src[0] != w || t->src[1] != cur || w->type != GGML_TYPE_BF16) {
@@ -4230,9 +4265,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         while (alpha_mm != nullptr && alpha_mm->op == GGML_OP_RESHAPE) {
             alpha_mm = alpha_mm->src[0];
         }
-        if (!no_once && ubatch.n_tokens >= 32 && cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
-                beta_mm != nullptr && plain_bf16_mm(beta_mm, model.layers[il].ssm_beta) &&
-                alpha_mm != nullptr && plain_bf16_mm(alpha_mm, model.layers[il].ssm_alpha)) {
+        if (!no_once && n_tokens >= 32 && cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
+                beta_mm != nullptr && plain_bf16_mm(beta_mm, layer_of(il).ssm_beta) &&
+                alpha_mm != nullptr && plain_bf16_mm(alpha_mm, layer_of(il).ssm_alpha)) {
             ggml_tensor * xb = ggml_cast(ctx0, cur, GGML_TYPE_BF16);
             cb(xb, "gdn_in_bf16", il);
             beta_mm->src[1]  = xb;
@@ -4240,11 +4275,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         }
     }
 
-    ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, model.layers[il].ssm_dt);
+    ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, layer_of(il).ssm_dt);
     ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
     cb(alpha_softplus, "a_softplus", il);
 
-    ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, model.layers[il].ssm_a);  // -A_log.exp() * softplus
+    ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, layer_of(il).ssm_a);  // -A_log.exp() * softplus
     cb(gate, "gate", il);
 
     gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
@@ -4252,7 +4287,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
 
-    ggml_tensor * conv_kernel      = model.layers[il].ssm_conv1d;
+    ggml_tensor * conv_kernel      = layer_of(il).ssm_conv1d;
     const int64_t conv_kernel_size = conv_kernel->ne[0];
 
     // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
@@ -4265,6 +4300,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     // instead of a view of the one combined gather, so that GET_ROWS has the gdn as its only reader and the CUDA
     // #87 plan (gdn reads the cache rows in place) can take it. Same rows, same bytes; default off.
     static const bool gdn_getter = [] { const char * e = getenv("LLAMA_GDN_STATE_GETTER"); return e != nullptr && atoi(e) != 0; }();
+    GGML_ASSERT(!(gdn_getter && chimera_n_seqs >= 0) && "CHIMERA: LLAMA_GDN_STATE_GETTER is not supported");
     ggml_tensor * state = gdn_getter ?
         build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs,
                  [](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) { return ggml_get_rows(ctx, states, ids); }) :
@@ -4336,12 +4372,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_build_forward_expand(gf, z_2d);
 
     // gated normalization, as self.norm(core_attn_out, z) in the reference
-    ggml_tensor * attn_out_norm = build_norm_gated(output, model.layers[il].ssm_norm, z_2d, il);
+    ggml_tensor * attn_out_norm = build_norm_gated(output, layer_of(il).ssm_norm, z_2d, il);
 
     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
     cb(final_output, "final_output", il);
 
-    cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s);
+    cur = build_lora_mm(layer_of(il).ssm_out, final_output, layer_of(il).ssm_out_s);
     cur = loop_add(cur, loop_lora(LQFN_OUT, final_output)[0]);
     loop_att = {};
     cb(cur, "linear_attn_out", il);
@@ -4767,9 +4803,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         bool                 chan_major) {
     const auto * mctx_cur = inp->mctx;
 
-    const auto kv_head = mctx_cur->get_head();
+    const auto kv_head = inp->head_eff(); // [CHIMERA] moved by the sequences before a data-parallel pass
 
-    const int64_t n_seqs    = ubatch.n_seqs;
+    const int64_t n_seqs    = n_seqs_eff();
     const int64_t row_total = conv_states_all->ne[0];
 
     // the row is exactly this convolution's state, so the gather is reused as a whole
