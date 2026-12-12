@@ -46516,17 +46516,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // 8 KV heads of 128 = 4 SJ head pairs). Verify width 4 and prefill ubatch 1024: q8_0 K/V (filter kv=100352), the SJ split half
     // (plain GQA-6 node, zero q half; route=prof_split), the unsplit pair node (route=prof_pair) and the pair prefill (D128 route).
     if (getenv("SJKV128_PROF_CASES") && atoi(getenv("SJKV128_PROF_CASES")) != 0) {
-        for (int64_t nb : {4, 1024}) {
-            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, 100352, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32,
-                    GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
-        }
-        for (int64_t n_q : {1, 4}) {
-            for (int side = 0; side <= 1; ++side) {
-                for (bool hm : {false, true}) { // SJKV128-HALF: the split half without and with the half marker
-                    auto * ts = new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 780, 512, false, false, GGML_TYPE_TQ6_0, 128, true,
-                            GGML_TYPE_F32, 4, 4, 0, 0, 0);
-                    ts->split_side = side; ts->sj_half = hm; ts->route_tag = "prof_split";
-                    test_cases.emplace_back(ts);
+        // depth: 24 groups = 3.6K, 128 = 16.9K, 780 = 100.4K KV positions (128 per group + ring 512); q8_0 control at each
+        for (int64_t ng : {24, 128, 780}) {
+            for (int64_t nb : {4, 1024}) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, ng * 128 + 512, nb, true, false, 0.0f, 0.0f,
+                        GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            }
+            for (int64_t n_q : {1, 4}) {
+                for (int side = 0; side <= 1; ++side) {
+                    for (bool hm : {false, true}) { // SJKV128-HALF: the split half without and with the half marker
+                        auto * ts = new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, ng, 512, false, false, GGML_TYPE_TQ6_0, 128, true,
+                                GGML_TYPE_F32, 4, 4, 0, 0, 0);
+                        ts->split_side = side; ts->sj_half = hm; ts->route_tag = "prof_split";
+                        test_cases.emplace_back(ts);
+                    }
                 }
             }
         }
