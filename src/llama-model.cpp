@@ -255,8 +255,7 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_t5(params);
         case LLM_ARCH_T5ENCODER:
             return new llama_model_t5encoder(params);
-        case LLM_ARCH_COHERE_ASR_V2:
-            return new llama_model_cohere_asr_v2(params);
+        // LLM_ARCH_COHERE_ASR_V2: upstream model code (src/models/cohere-asr-v2.cpp) not ported yet (upstream graph signatures, audio mtmd; UPSYNC09 pass 2)
         case LLM_ARCH_JAIS:
             return new llama_model_jais(params);
         case LLM_ARCH_JAIS2:
