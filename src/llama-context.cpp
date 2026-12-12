@@ -4511,7 +4511,8 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     }
 
     if (cparams.auto_fcdw) {
-        resolve(llm_fused_op_conv_2d_dw_probe, cparams.fused_conv_2d_dw);
+        // upstream direct depthwise conv fusion: no CUDA path in this fork's backend, stays off
+        cparams.fused_conv_2d_dw = false;
         cparams.auto_fcdw = false;
     }
 }
@@ -16803,10 +16804,6 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         first = last + 1;
-    }
-
-    if (lctx->moe_cache) {
-        lctx->moe_cache->flush_uploads(backend);
     }
 
     return true;
