@@ -3017,7 +3017,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         int mtp_layer_il = -1;
         llama_layer mtp_layer_remapped {};
         const llama_layer & lw(int il) const {
-            return il == mtp_layer_il ? mtp_layer_remapped : layer_of(il); // [CHIMERA] layer_of: card 1's weight copy inside a data-parallel pass
+            return il == mtp_layer_il ? mtp_layer_remapped : layer_of(il); // [HYDRA] layer_of: card 1's weight copy inside a data-parallel pass
         }
 
         // [HCFUSED] keep the unfused mix (B1 FFN phases hand the raw injection product to another graph)
@@ -3053,7 +3053,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il,
                            bool   skip_store = false);
 
-        // [CHIMERA] build_layer_attn for a data-parallel pass: the k-pool inputs of the ubatch are cut to the pass's rows
+        // [HYDRA] build_layer_attn for a data-parallel pass: the k-pool inputs of the ubatch are cut to the pass's rows
         // (the pooled-key update lists stay whole: each card re-pools every new block, only its own sequences' blocks are valid there)
         ggml_tensor * build_layer_attn_dp(
               llm_graph_input_attn_kv * inp_attn,

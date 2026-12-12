@@ -1,4 +1,4 @@
-#include "llama-chimera.h"
+#include "llama-hydra.h"
 
 #include "llama-batch.h"
 #include "llama-model.h"
@@ -13,27 +13,27 @@
 #include <unordered_map>
 #include <vector>
 
-static std::atomic<bool> g_chimera_active{false};
-void llama_chimera_set_active() { g_chimera_active.store(true); }
-bool llama_chimera_process_active() { return g_chimera_active.load(); }
+static std::atomic<bool> g_hydra_active{false};
+void llama_hydra_set_active() { g_hydra_active.store(true); }
+bool llama_hydra_process_active() { return g_hydra_active.load(); }
 
-const char * llama_chimera_env() {
-    const char * e = getenv("LLAMA_TSPLIT_CHIMERA");
+const char * llama_hydra_env() {
+    const char * e = getenv("LLAMA_TSPLIT_HYDRA");
     if (e == nullptr || !*e || strcmp(e, "0") == 0 || strcmp(e, "off") == 0) {
         return nullptr;
     }
     return e;
 }
 
-bool llama_chimera_active(const llama_model & model) {
-    return model.chimera.on;
+bool llama_hydra_active(const llama_model & model) {
+    return model.hydra.on;
 }
 
-bool llama_chimera_dp_layer(const llama_model & model, int il) {
-    return model.chimera.on && il >= 0 && (size_t) il < model.chimera.dp.size() && model.chimera.dp[il] != 0;
+bool llama_hydra_dp_layer(const llama_model & model, int il) {
+    return model.hydra.on && il >= 0 && (size_t) il < model.hydra.dp.size() && model.hydra.dp[il] != 0;
 }
 
-int32_t llama_chimera_dev0_rows(const llama_ubatch & ub) {
+int32_t llama_hydra_dev0_rows(const llama_ubatch & ub) {
     if (ub.seq_id == nullptr || ub.n_seq_id == nullptr) {
         return (int32_t) ub.n_tokens; // no sequence ids: everything on card 0
     }
@@ -43,7 +43,7 @@ int32_t llama_chimera_dev0_rows(const llama_ubatch & ub) {
         if (ub.n_seq_id[i] != 1) {
             return -1;
         }
-        const int d = llama_chimera_seq_dev(ub.seq_id[i][0]);
+        const int d = llama_hydra_seq_dev(ub.seq_id[i][0]);
         if (d == 0) {
             if (seen1) {
                 return -1;
@@ -56,14 +56,14 @@ int32_t llama_chimera_dev0_rows(const llama_ubatch & ub) {
     return n0;
 }
 
-bool llama_chimera_arch_supported(llm_arch arch) {
+bool llama_hydra_arch_supported(llm_arch arch) {
     return arch == LLM_ARCH_QWEN2 || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN4EXP;
 }
 
-// measured per-layer cost of a SPLIT layer minus a layer run whole on one card (ms; CHIMERA2 decider, 1 user, 100K fill,
+// measured per-layer cost of a SPLIT layer minus a layer run whole on one card (ms; HYDRA2 decider, 1 user, 100K fill,
 // Taichi 2x3090 300 W): MoE 35A3B +0.19..0.23 (a data-parallel layer is cheaper), dense 27B -0.18 (the split layer is cheaper).
 // 0 = never measured for this arch.
-float llama_chimera_split_penalty_ms(llm_arch arch) {
+float llama_hydra_split_penalty_ms(llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_QWEN4EXP: return  0.20f;
         case LLM_ARCH_QWEN35:   return -0.18f;
@@ -72,7 +72,7 @@ float llama_chimera_split_penalty_ms(llm_arch arch) {
 }
 
 // every layer of the supported arches can be data-parallel (qwen4exp: GDN, QSA attention, MoE and PLE layers all have a pass body)
-static bool llama_chimera_layer_ok(llm_arch, const llama_hparams &, int, std::string *) {
+static bool llama_hydra_layer_ok(llm_arch, const llama_hparams &, int, std::string *) {
     return true;
 }
 
@@ -81,20 +81,20 @@ static bool llama_chimera_layer_ok(llm_arch, const llama_hparams &, int, std::st
 //     mirrored); an arch with ineligible layers would leave them split and get several runs, each with its own merge
 //   - every DP layer keeps its whole weights on each card instead of half, so it costs weight_bytes/2 more per card; K grows
 //     while the extra bytes stay inside  free - model_slice - reserve  (reserve = what the K/V caches and the compute buffers
-//     of the run need, default LLAMA_TSPLIT_CHIMERA_RESERVE_MIB or 6144; it is not knowable at load time, so it is an input)
+//     of the run need, default LLAMA_TSPLIT_HYDRA_RESERVE_MIB or 6144; it is not knowable at load time, so it is an input)
 //   - the measured per-layer penalty decides whether a DP layer helps at all: <= 0.05 ms picks nothing, unless the spec ends in
 //     "!" ("auto!" forces the memory-only rule, for gates and for models never measured)
-void llama_model_base::chimera_pick_auto(const std::string & spec, std::vector<uint8_t> & dp) {
+void llama_model_base::hydra_pick_auto(const std::string & spec, std::vector<uint8_t> & dp) {
     const int n = (int) dp.size();
     const bool force = spec.size() > 4 && spec[4] == '!';
     size_t reserve_mib = 6144;
-    if (const char * e = getenv("LLAMA_TSPLIT_CHIMERA_RESERVE_MIB")) { reserve_mib = (size_t) std::max(0, atoi(e)); }
+    if (const char * e = getenv("LLAMA_TSPLIT_HYDRA_RESERVE_MIB")) { reserve_mib = (size_t) std::max(0, atoi(e)); }
     const size_t colon = spec.find(':');
     if (colon != std::string::npos) { reserve_mib = (size_t) std::max(0, atoi(spec.c_str() + colon + 1)); }
 
-    const float pen = llama_chimera_split_penalty_ms(arch);
+    const float pen = llama_hydra_split_penalty_ms(arch);
     if (!force && pen <= 0.05f) {
-        LLAMA_LOG_INFO("%s: [CHIMERA] auto: no layer picked: split-minus-whole penalty of %s is %+.2f ms/layer (<= 0.05, a split layer is not slower); 'auto!' forces the memory rule\n",
+        LLAMA_LOG_INFO("%s: [HYDRA] auto: no layer picked: split-minus-whole penalty of %s is %+.2f ms/layer (<= 0.05, a split layer is not slower); 'auto!' forces the memory rule\n",
                 __func__, llm_arch_name(arch), pen);
         return;
     }
@@ -110,7 +110,7 @@ void llama_model_base::chimera_pick_auto(const std::string & spec, std::vector<u
     }
     ggml_backend_dev_t dev = devices.empty() || !devices[0].is_meta ? nullptr : devices[0].dev;
     if (dev == nullptr) {
-        throw std::runtime_error("LLAMA_TSPLIT_CHIMERA=auto: no meta device");
+        throw std::runtime_error("LLAMA_TSPLIT_HYDRA=auto: no meta device");
     }
     size_t free_b = 0, total_b = 0;
     ggml_backend_meta_device_get_memory_min(dev, &free_b, &total_b);
@@ -120,7 +120,7 @@ void llama_model_base::chimera_pick_auto(const std::string & spec, std::vector<u
     size_t used = 0;
     int k = 0;
     for (int il = 0; il < n - 1; ++il) { // the last layer is never data-parallel (it crops to the output rows)
-        if (!llama_chimera_layer_ok(arch, hparams, il, nullptr)) {
+        if (!llama_hydra_layer_ok(arch, hparams, il, nullptr)) {
             continue; // stays tensor-split; the layers around it form separate runs
         }
         if (used + bytes[il] / 2 > budget) {
@@ -130,36 +130,36 @@ void llama_model_base::chimera_pick_auto(const std::string & spec, std::vector<u
         dp[il] = 1;
         k++;
     }
-    LLAMA_LOG_INFO("%s: [CHIMERA] auto: free %.0f MiB/card (min), model slice %.0f MiB, reserve %zu MiB -> budget %.0f MiB: %d of %d layers data-parallel (+%.0f MiB/card), penalty %+.2f ms/layer%s\n",
+    LLAMA_LOG_INFO("%s: [HYDRA] auto: free %.0f MiB/card (min), model slice %.0f MiB, reserve %zu MiB -> budget %.0f MiB: %d of %d layers data-parallel (+%.0f MiB/card), penalty %+.2f ms/layer%s\n",
             __func__, free_b / 1048576.0, slice / 1048576.0, reserve_mib, budget / 1048576.0, k, n, used / 1048576.0, pen, force ? " (forced)" : "");
 }
 
 // spec: comma list of a-b | first:K | last:K
-void llama_model_base::chimera_setup() {
-    chimera = llama_chimera_cfg();
-    const char * spec = llama_chimera_env();
+void llama_model_base::hydra_setup() {
+    hydra = llama_hydra_cfg();
+    const char * spec = llama_hydra_env();
     if (spec == nullptr) {
         return;
     }
     if (split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
         // a drafter or any other model of the process that is not tensor-split: the policy is for the -sm tensor target only
-        LLAMA_LOG_INFO("%s: [CHIMERA] off for this model (split mode is not tensor)\n", __func__);
+        LLAMA_LOG_INFO("%s: [HYDRA] off for this model (split mode is not tensor)\n", __func__);
         return;
     }
     // under -sm tensor the model has ONE meta device that wraps the cards: count its simple devices
     if (devices.empty() || !devices[0].is_meta || ggml_backend_meta_device_n_devs(devices[0].dev) != 2) {
-        throw std::runtime_error("LLAMA_TSPLIT_CHIMERA needs -sm tensor on exactly 2 devices");
+        throw std::runtime_error("LLAMA_TSPLIT_HYDRA needs -sm tensor on exactly 2 devices");
     }
-    if (!llama_chimera_arch_supported(arch)) {
+    if (!llama_hydra_arch_supported(arch)) {
         // the arches whose graph builder has the DP block hook
-        throw std::runtime_error(format("LLAMA_TSPLIT_CHIMERA: arch %s has no chimera block yet", llm_arch_name(arch)));
+        throw std::runtime_error(format("LLAMA_TSPLIT_HYDRA: arch %s has no hydra block yet", llm_arch_name(arch)));
     }
     const int n = (int) hparams.n_layer();
     std::vector<uint8_t> dp(n, 0);
     std::string s(spec);
     size_t pos = 0;
     if (s.compare(0, 4, "auto") == 0) {
-        chimera_pick_auto(s, dp);
+        hydra_pick_auto(s, dp);
         pos = s.size();
     }
     while (pos < s.size()) {
@@ -176,11 +176,11 @@ void llama_model_base::chimera_setup() {
         if (tok == "recr" || (sscanf(tok.c_str(), "recr:%d%n", &k, &used) == 1 && (size_t) used == tok.size())) {
             // the first K (all) recurrent layers that can be data-parallel
             if (tok != "recr" && k < 0) {
-                throw std::runtime_error(format("LLAMA_TSPLIT_CHIMERA: cannot parse '%s'", tok.c_str()));
+                throw std::runtime_error(format("LLAMA_TSPLIT_HYDRA: cannot parse '%s'", tok.c_str()));
             }
             int left = tok == "recr" ? n : k;
             for (int il = 0; il < n - 1 && left > 0; ++il) {
-                if (hparams.is_recr(il) && llama_chimera_layer_ok(arch, hparams, il, nullptr)) { dp[il] = 1; left--; }
+                if (hparams.is_recr(il) && llama_hydra_layer_ok(arch, hparams, il, nullptr)) { dp[il] = 1; left--; }
             }
             continue;
         }
@@ -189,84 +189,84 @@ void llama_model_base::chimera_setup() {
         } else if (sscanf(tok.c_str(), "last:%d%n", &k, &used) == 1 && (size_t) used == tok.size()) {
             a = n - k; b = n;
         } else if (sscanf(tok.c_str(), "%d-%d%n", &a, &b, &k) != 2 || (size_t) k != tok.size()) {
-            throw std::runtime_error(format("LLAMA_TSPLIT_CHIMERA: cannot parse '%s'", tok.c_str()));
+            throw std::runtime_error(format("LLAMA_TSPLIT_HYDRA: cannot parse '%s'", tok.c_str()));
         }
         if (a < 0 || b > n || a >= b) {
-            throw std::runtime_error(format("LLAMA_TSPLIT_CHIMERA: layer range %d-%d is outside 0-%d", a, b, n));
+            throw std::runtime_error(format("LLAMA_TSPLIT_HYDRA: layer range %d-%d is outside 0-%d", a, b, n));
         }
         for (int il = a; il < b; ++il) { dp[il] = 1; }
     }
     // the last layer crops its rows to the output rows (out_ids): the row groups of the block would no longer line up
     if (dp[n - 1]) {
-        throw std::runtime_error("LLAMA_TSPLIT_CHIMERA: the last layer cannot be data-parallel in v0 (it crops to the output rows)");
+        throw std::runtime_error("LLAMA_TSPLIT_HYDRA: the last layer cannot be data-parallel in v0 (it crops to the output rows)");
     }
     int n_dp = 0;
     for (int il = 0; il < n; ++il) {
         std::string why;
-        if (dp[il] && !llama_chimera_layer_ok(arch, hparams, il, &why)) {
-            throw std::runtime_error(format("LLAMA_TSPLIT_CHIMERA: layer %d is %s (use 'recr' or 'recr:K' for the GDN layers)", il, why.c_str()));
+        if (dp[il] && !llama_hydra_layer_ok(arch, hparams, il, &why)) {
+            throw std::runtime_error(format("LLAMA_TSPLIT_HYDRA: layer %d is %s (use 'recr' or 'recr:K' for the GDN layers)", il, why.c_str()));
         }
         n_dp += dp[il];
     }
     if (n_dp == 0) {
         return;
     }
-    chimera.dp = std::move(dp);
-    chimera.on = true;
-    llama_chimera_set_active();
+    hydra.dp = std::move(dp);
+    hydra.on = true;
+    llama_hydra_set_active();
     {
         std::string ranges;
         for (int il = 0; il < n; ) {
-            if (!chimera.dp[il]) { ++il; continue; }
+            if (!hydra.dp[il]) { ++il; continue; }
             int jl = il;
-            while (jl < n && chimera.dp[jl]) { ++jl; }
+            while (jl < n && hydra.dp[jl]) { ++jl; }
             ranges += format("%s[%d,%d)", ranges.empty() ? "" : " ", il, jl);
             il = jl;
         }
         // WARN level on purpose: llama-perplexity and the server drop the INFO lines of the loader (engagement proof, must always show)
-        LLAMA_LOG_WARN("%s: [CHIMERA] ENGAGED LLAMA_TSPLIT_CHIMERA=%s: %d of %d layers data-parallel, mirrored layer ranges %s (sequence s runs on card s&1), the rest tensor-split\n",
+        LLAMA_LOG_WARN("%s: [HYDRA] ENGAGED LLAMA_TSPLIT_HYDRA=%s: %d of %d layers data-parallel, mirrored layer ranges %s (sequence s runs on card s&1), the rest tensor-split\n",
                 __func__, spec, n_dp, n, ranges.c_str());
     }
 }
 
 // the originals of the DP layers sit on card 0 (split state NONE, see llama_meta_device_get_split_state); every weight
 // gets a copy on card 1 here, after the load, and twin_layers[il] is layers[il] with the copies swapped in
-void llama_model_base::chimera_make_twins() {
-    if (!chimera.on) {
+void llama_model_base::hydra_make_twins() {
+    if (!hydra.on) {
         return;
     }
-    const int n = (int) chimera.dp.size();
+    const int n = (int) hydra.dp.size();
     std::vector<std::pair<ggml_tensor *, ggml_tensor *>> pairs; // original -> twin
     ggml_backend_buffer_type_t buft = nullptr;
     ggml_init_params ip = { ggml_tensor_overhead() * (tensors_by_name.size() + 16), nullptr, true };
-    chimera.twin_ctx.reset(ggml_init(ip));
-    GGML_ASSERT(chimera.twin_ctx);
+    hydra.twin_ctx.reset(ggml_init(ip));
+    GGML_ASSERT(hydra.twin_ctx);
     for (const auto & [name, t] : tensors_by_name) {
         int il = -1;
-        if (name.compare(0, 4, "blk.") != 0 || sscanf(name.c_str() + 4, "%d.", &il) != 1 || il < 0 || il >= n || !chimera.dp[il] || t == nullptr) {
+        if (name.compare(0, 4, "blk.") != 0 || sscanf(name.c_str() + 4, "%d.", &il) != 1 || il < 0 || il >= n || !hydra.dp[il] || t == nullptr) {
             continue;
         }
         // the dry run (no_alloc) gives every weight a 0-size dummy buffer of the meta buffer TYPE (its free function is not the meta one),
         // so there the type is what counts
         const bool in_meta = t->buffer != nullptr && (no_alloc() ? ggml_backend_buft_is_meta(ggml_backend_buffer_get_type(t->buffer)) : ggml_backend_buffer_is_meta(t->buffer));
         if (!in_meta) {
-            throw std::runtime_error(format("[CHIMERA] weight %s is not in a meta buffer", name.c_str()));
+            throw std::runtime_error(format("[HYDRA] weight %s is not in a meta buffer", name.c_str()));
         }
         if (hdmd.weight_blocks.count(name) || hadamard_rotations.count(t)) { // weight_blocks (by name) is filled at hparams load; the pointer table only after this runs
-            throw std::runtime_error(format("[CHIMERA] weight %s is Hadamard-rotated (the copy would miss its rotation; not supported)", name.c_str()));
+            throw std::runtime_error(format("[HYDRA] weight %s is Hadamard-rotated (the copy would miss its rotation; not supported)", name.c_str()));
         }
         if (w_scales.scale.count(t) || w_scales.input_scale.count(t)) {
-            throw std::runtime_error(format("[CHIMERA] weight %s has a weight scale (not supported in v0)", name.c_str()));
+            throw std::runtime_error(format("[HYDRA] weight %s has a weight scale (not supported in v0)", name.c_str()));
         }
-        ggml_tensor * tw = ggml_dup_tensor(chimera.twin_ctx.get(), t);
+        ggml_tensor * tw = ggml_dup_tensor(hydra.twin_ctx.get(), t);
         ggml_set_name(tw, (name + "#dp").c_str());
         ggml_set_weight_role(tw, ggml_get_weight_role(t), ggml_weight_role_is_draft(t));
-        chimera.twins.insert(tw); // before the allocation: the split-state callback reads this set
+        hydra.twins.insert(tw); // before the allocation: the split-state callback reads this set
         buft = ggml_backend_buffer_get_type(t->buffer);
         pairs.emplace_back(t, tw);
     }
     if (pairs.empty()) {
-        throw std::runtime_error("[CHIMERA] no weights in the data-parallel layers");
+        throw std::runtime_error("[HYDRA] no weights in the data-parallel layers");
     }
     // own meta buffer: the originals take card 0 only (NONE), the copies take card 1 only, so each card ends up with the
     // whole of every DP layer (counted by the load-time fit through the originals, which the meta estimator counts whole on every device)
@@ -274,21 +274,21 @@ void llama_model_base::chimera_make_twins() {
     if (no_alloc()) {
         // memory-fit dry run: the copies are 0-size placeholders (like create_derived_tensor) so the graph can be built and
         // reserved with card 1's pass on card 1; the originals, counted whole per device by the meta estimator, stand for them
-        chimera.twin_buf.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0));
-        if (!chimera.twin_buf) {
-            throw std::runtime_error("[CHIMERA] cannot allocate the placeholder buffer for the card-1 weight copies");
+        hydra.twin_buf.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0));
+        if (!hydra.twin_buf) {
+            throw std::runtime_error("[HYDRA] cannot allocate the placeholder buffer for the card-1 weight copies");
         }
-        ggml_backend_buffer_set_usage(chimera.twin_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS); // as the originals' dummies (the scheduler places ops by it)
+        ggml_backend_buffer_set_usage(hydra.twin_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS); // as the originals' dummies (the scheduler places ops by it)
         for (const auto & [t, tw] : pairs) {
-            tw->buffer = chimera.twin_buf.get();
+            tw->buffer = hydra.twin_buf.get();
             bytes += ggml_nbytes(t);
         }
     } else {
-        chimera.twin_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(chimera.twin_ctx.get(), buft));
-        if (!chimera.twin_buf) {
-            throw std::runtime_error("[CHIMERA] cannot allocate the card-1 weight copies");
+        hydra.twin_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(hydra.twin_ctx.get(), buft));
+        if (!hydra.twin_buf) {
+            throw std::runtime_error("[HYDRA] cannot allocate the card-1 weight copies");
         }
-        ggml_backend_buffer_set_usage(chimera.twin_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_buffer_set_usage(hydra.twin_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         std::vector<uint8_t> tmp;
         for (const auto & [t, tw] : pairs) {
             tmp.resize(ggml_nbytes(t));
@@ -301,12 +301,12 @@ void llama_model_base::chimera_make_twins() {
     // sub-structs of pointers; every pointer word that is an original weight is replaced)
     std::unordered_map<const void *, void *> remap;
     for (const auto & [t, tw] : pairs) { remap[t] = tw; }
-    chimera.twin_layers.assign(layers.size(), llama_layer());
+    hydra.twin_layers.assign(layers.size(), llama_layer());
     static_assert(sizeof(llama_layer) % sizeof(void *) == 0, "llama_layer must be pointer-sized words");
     for (int il = 0; il < n; ++il) {
-        if (!chimera.dp[il]) { continue; }
-        chimera.twin_layers[il] = layers[il];
-        void ** w = reinterpret_cast<void **>(&chimera.twin_layers[il]);
+        if (!hydra.dp[il]) { continue; }
+        hydra.twin_layers[il] = layers[il];
+        void ** w = reinterpret_cast<void **>(&hydra.twin_layers[il]);
         for (size_t i = 0; i < sizeof(llama_layer) / sizeof(void *); ++i) {
             const auto it = remap.find(w[i]);
             if (w[i] != nullptr && it != remap.end()) {
@@ -314,8 +314,8 @@ void llama_model_base::chimera_make_twins() {
             }
         }
     }
-    LLAMA_LOG_WARN("%s: [CHIMERA] twin weights: %zu tensors, originals on card 0 %.1f MiB, copies on card 1 %.1f MiB (twin buffer %.1f MiB, %s)\n", __func__,
-            pairs.size(), bytes / 1048576.0, bytes / 1048576.0, ggml_backend_buffer_get_size(chimera.twin_buf.get()) / 1048576.0, no_alloc() ? "dry run, placeholders" : "allocated");
+    LLAMA_LOG_WARN("%s: [HYDRA] twin weights: %zu tensors, originals on card 0 %.1f MiB, copies on card 1 %.1f MiB (twin buffer %.1f MiB, %s)\n", __func__,
+            pairs.size(), bytes / 1048576.0, bytes / 1048576.0, ggml_backend_buffer_get_size(hydra.twin_buf.get()) / 1048576.0, no_alloc() ? "dry run, placeholders" : "allocated");
 }
 
 // ---- graph: the data-parallel block --------------------------------------------------------------------------------------
@@ -329,39 +329,39 @@ void llama_model_base::chimera_make_twins() {
 //     layers are mirrored, each card writes and reads only the cells of its own sequences;
 //   - a hybrid model's recurrent inputs are views of the pass's own sequences (s_copy rows, the cell head moved past the
 //     sequences of the card before it), the conv / delta-net state caches are mirrored like the K/V caches;
-//   - the pass ends in a "chimera_merge" node: the card's rows as a partial sum (the other card adds zeros), so that one
+//   - the pass ends in a "hydra_merge" node: the card's rows as a partial sum (the other card adds zeros), so that one
 //     all-reduce leaves the rows mirrored on both cards; the two passes are concatenated back into ubatch order.
 // The node order is [pass 0 ... , pass 1 ... , merge 0, merge 1], so both cards compute their pass at the same time.
 const llama_layer & llm_graph_context::layer_of(int il) const {
-    return chimera_twin ? model.chimera.twin_layers[il] : model.layers[il];
+    return hydra_twin ? model.hydra.twin_layers[il] : model.layers[il];
 }
 
-ggml_tensor * llm_graph_context::build_chimera_block(ggml_tensor * x, int il0, int il1, llm_graph_input_attn_kv * inp, llm_graph_input_rs * inp_rs,
-        ggml_tensor * inp_pos, const chimera_layer_fn & layer_fn, int row_dim) const {
-    GGML_ASSERT(chimera_n0 >= 0);
+ggml_tensor * llm_graph_context::build_hydra_block(ggml_tensor * x, int il0, int il1, llm_graph_input_attn_kv * inp, llm_graph_input_rs * inp_rs,
+        ggml_tensor * inp_pos, const hydra_layer_fn & layer_fn, int row_dim) const {
+    GGML_ASSERT(hydra_n0 >= 0);
     GGML_ASSERT(row_dim == 1 || row_dim == 2);
     const int64_t n_all = n_tokens;
     const int64_t n_pos = hparams.n_pos_per_embd();
     GGML_ASSERT(x->ne[row_dim] == n_all && x->ne[3] == 1 && (row_dim == 2 || x->ne[2] == 1) && x->nb[0] == ggml_type_size(x->type) && x->nb[1] == ggml_row_size(x->type, x->ne[0]));
-    GGML_ASSERT(inp->self_attn_mask.rows == nullptr && inp->self_sj_kvarn_desc == nullptr && inp->lsa_cell_pos == nullptr && "CHIMERA v0: plain KV only");
+    GGML_ASSERT(inp->self_attn_mask.rows == nullptr && inp->self_sj_kvarn_desc == nullptr && inp->lsa_cell_pos == nullptr && "HYDRA v0: plain KV only");
     GGML_ASSERT(inp->self_attn_mask.raw && (inp->self_attn_mask.raw->type == GGML_TYPE_F16 || inp->self_attn_mask.raw->type == GGML_TYPE_F32) &&
-            inp->self_attn_mask.raw->ne[1] == n_all && inp->self_attn_mask.raw->ne[3] == 1 && "CHIMERA v0: unified KV, plain KQ mask");
-    GGML_ASSERT(inp->self_k_idxs->ne[0] == n_all && inp->self_v_idxs->ne[0] == n_all && "CHIMERA v0: flash attention (V is not transposed)");
+            inp->self_attn_mask.raw->ne[1] == n_all && inp->self_attn_mask.raw->ne[3] == 1 && "HYDRA v0: unified KV, plain KQ mask");
+    GGML_ASSERT(inp->self_k_idxs->ne[0] == n_all && inp->self_v_idxs->ne[0] == n_all && "HYDRA v0: flash attention (V is not transposed)");
     GGML_ASSERT(inp_pos->ne[0] == n_all * n_pos);
 
     // the recurrent half of a hybrid layer: whole sequences of equal length, no rollback / replay / tree machinery
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
-    std::shared_ptr<llm_graph_input_rs::chimera_full_gather> rs_full;
+    std::shared_ptr<llm_graph_input_rs::hydra_full_gather> rs_full;
     if (inp_rs != nullptr) {
-        GGML_ASSERT(cparams.n_rs_seq == 0 && "CHIMERA: recurrent rollback (n_rs_seq > 0: speculative decoding with MTP) is not ported yet");
-        GGML_ASSERT(ubatch.equal_seqs() && n_seq_tokens > 0 && n_all == n_seq_tokens * ubatch.n_seqs && "CHIMERA: hybrid layers need whole sequences of equal length");
+        GGML_ASSERT(cparams.n_rs_seq == 0 && "HYDRA: recurrent rollback (n_rs_seq > 0: speculative decoding with MTP) is not ported yet");
+        GGML_ASSERT(ubatch.equal_seqs() && n_seq_tokens > 0 && n_all == n_seq_tokens * ubatch.n_seqs && "HYDRA: hybrid layers need whole sequences of equal length");
         GGML_ASSERT(inp_rs->s_copy_conv == nullptr && inp_rs->s_copy_pair == nullptr && inp_rs->tree_parent == nullptr && inp_rs->rs_wr == nullptr &&
                 inp_rs->rs_old_src == nullptr && inp_rs->replay_w == nullptr && inp_rs->s_copy_shift == nullptr && inp_rs->snap_shift == 0 &&
-                !inp_rs->conv_span && !inp_rs->fast_verify && inp_rs->chimera_ns < 0 && "CHIMERA: recurrent rollback inputs are not ported yet");
+                !inp_rs->conv_span && !inp_rs->fast_verify && inp_rs->hydra_ns < 0 && "HYDRA: recurrent rollback inputs are not ported yet");
         // cells contiguous (n_rs == n_seqs, nothing zeroed): every pass gathers its own sequences. Otherwise (a new sequence zeroes a
         // cell, a moved cell drags an extra state along, graph reserve): one gather of the whole ubatch is shared (see build_rs)
         if (is_reserve || inp_rs->s_copy->ne[0] != (int64_t) ubatch.n_seqs || inp_rs->mctx->get_rs_z() >= 0) {
-            rs_full = std::make_shared<llm_graph_input_rs::chimera_full_gather>();
+            rs_full = std::make_shared<llm_graph_input_rs::hydra_full_gather>();
             rs_full->n_seqs = ubatch.n_seqs;
         }
     }
@@ -369,14 +369,14 @@ ggml_tensor * llm_graph_context::build_chimera_block(ggml_tensor * x, int il0, i
     // graph reserve: size each card's compute buffer for the worst case, every row on that card, so a
     // run never has to grow the buffers (and --fit sees the real peak). Both passes then take all rows and the merges are added
     const bool reserve = is_reserve;
-    const int64_t ns[2] = { reserve ? n_all : chimera_n0, reserve ? n_all : n_all - chimera_n0 };
+    const int64_t ns[2] = { reserve ? n_all : hydra_n0, reserve ? n_all : n_all - hydra_n0 };
     if (!reserve) {
         // unconditional engagement proof at run time: the per-card row split of the first few distinct ubatches
         static std::atomic<int> n_logged{0};
         static std::atomic<int64_t> last_key{-1};
-        const int64_t key = n_all * 65536 + chimera_n0;
+        const int64_t key = n_all * 65536 + hydra_n0;
         if (n_logged.load() < 6 && last_key.exchange(key) != key && n_logged.fetch_add(1) < 6) {
-            LLAMA_LOG_WARN("%s: [CHIMERA] run: layers [%d,%d) data-parallel, ubatch rows %lld: card 0 gets %lld rows, card 1 gets %lld rows\n", __func__,
+            LLAMA_LOG_WARN("%s: [HYDRA] run: layers [%d,%d) data-parallel, ubatch rows %lld: card 0 gets %lld rows, card 1 gets %lld rows\n", __func__,
                     il0, il1, (long long) n_all, (long long) ns[0], (long long) ns[1]);
         }
     }
@@ -410,22 +410,22 @@ ggml_tensor * llm_graph_context::build_chimera_block(ggml_tensor * x, int il0, i
                 sub_rs->s_copy_main = ggml_view_1d(ctx0, inp_rs->s_copy_main, n_s, s0 * inp_rs->s_copy_main->nb[0]);
             }
             sub_rs->s_copy_tail = nullptr; // only the custom state getter reads it (LLAMA_GDN_STATE_GETTER), refused in the builder
-            sub_rs->chimera_ns   = (int32_t) n_s;
-            sub_rs->chimera_head = inp_rs->mctx->get_head() + (uint32_t) s0;
-            sub_rs->chimera_s0   = s0;
-            sub_rs->chimera_full = rs_full;
+            sub_rs->hydra_ns   = (int32_t) n_s;
+            sub_rs->hydra_head = inp_rs->mctx->get_head() + (uint32_t) s0;
+            sub_rs->hydra_s0   = s0;
+            sub_rs->hydra_full = rs_full;
         }
 
         n_tokens = n;
-        chimera_off = off;
-        chimera_n_seqs = n_s;
-        chimera_twin = p == 1;
+        hydra_off = off;
+        hydra_n_seqs = n_s;
+        hydra_twin = p == 1;
         for (int il = il0; il < il1; ++il) {
             cur = layer_fn(cur, il, &sub, sub_rs.get(), pos);
         }
-        chimera_twin = false;
-        chimera_off = 0;
-        chimera_n_seqs = -1;
+        hydra_twin = false;
+        hydra_off = 0;
+        hydra_n_seqs = -1;
         n_tokens = n_all;
 
         // add this pass's last layer to the graph now, before the other pass starts, so the node order is

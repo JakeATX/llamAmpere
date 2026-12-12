@@ -1,5 +1,5 @@
 #include "models.h"
-#include "llama-chimera.h"
+#include "llama-hydra.h"
 
 void llama_model_qwen2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -70,13 +70,13 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     for (int il = 0; il < n_layer; ++il) {
-        if (llama_chimera_dp_layer(model, il)) {
-            // CHIMERA: a block of data-parallel layers, each card over the rows of its own sequences (llama-chimera.h)
+        if (llama_hydra_dp_layer(model, il)) {
+            // HYDRA: a block of data-parallel layers, each card over the rows of its own sequences (llama-hydra.h)
             int il_end = il;
-            while (il_end < n_layer && llama_chimera_dp_layer(model, il_end)) {
+            while (il_end < n_layer && llama_hydra_dp_layer(model, il_end)) {
                 il_end++;
             }
-            inpL = build_chimera_block(inpL, il, il_end, inp_attn, nullptr, inp_pos,
+            inpL = build_hydra_block(inpL, il, il_end, inp_attn, nullptr, inp_pos,
                 [&](ggml_tensor * x, int jl, llm_graph_input_attn_kv * sub, llm_graph_input_rs *, ggml_tensor * pos) -> ggml_tensor * {
                     const llama_layer & lyr = layer_of(jl);
                     ggml_tensor * res_sa = x;

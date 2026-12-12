@@ -1,7 +1,7 @@
 #include "models.h"
 #include "ggml-tree1seq.h"
 #include "llama-impl.h"
-#include "llama-chimera.h"
+#include "llama-hydra.h"
 #include "llama-lsa.h"
 #include "llama-kv-cache.h"
 #include "llama-memory-recurrent.h"
@@ -773,21 +773,21 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     };
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    int chimera_until = -1; // [CHIMERA] layers below this were built by a data-parallel block
+    int hydra_until = -1; // [HYDRA] layers below this were built by a data-parallel block
     for (int il : order) {
-        if (il < chimera_until) {
+        if (il < hydra_until) {
             continue;
         }
-        if (llama_chimera_dp_layer(model, il)) {
-            // a block of data-parallel layers: each card runs whole layers over the rows of its own sequences (llama-chimera.h).
+        if (llama_hydra_dp_layer(model, il)) {
+            // a block of data-parallel layers: each card runs whole layers over the rows of its own sequences (llama-hydra.h).
             // The side hooks of the layer loop (looped core, mixed-shape, LSA probes / J3) stay out of v1: refuse them
-            GGML_ASSERT(!loop && !hparams.mix_enabled && !j3_inp && !spec_probe && "CHIMERA: looped / mixed-shape / LSA side hooks are not supported in a data-parallel block");
+            GGML_ASSERT(!loop && !hparams.mix_enabled && !j3_inp && !spec_probe && "HYDRA: looped / mixed-shape / LSA side hooks are not supported in a data-parallel block");
             int il_end = il;
-            while (il_end < n_layer && llama_chimera_dp_layer(model, il_end)) {
+            while (il_end < n_layer && llama_hydra_dp_layer(model, il_end)) {
                 il_end++;
             }
             res->t_layer_inp[il] = inpL; // the block's input; the layers inside a block record none (their consumers need n_rs_seq > 0, refused)
-            inpL = build_chimera_block(inpL, il, il_end, inp->get_attn(), inp->get_recr(), inp_pos,
+            inpL = build_hydra_block(inpL, il, il_end, inp->get_attn(), inp->get_recr(), inp_pos,
                 [&](ggml_tensor * x, int jl, llm_graph_input_attn_kv * sub_attn, llm_graph_input_rs * sub_rs, ggml_tensor * pos) -> ggml_tensor * {
                     ggml_tensor * res_in = x;
                     ggml_tensor * c = build_norm(x, layer_of(jl).attn_norm, nullptr, LLM_NORM_RMS, jl);
@@ -806,7 +806,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
                     cb(c, "l_out", jl);
                     return c;
                 });
-            chimera_until = il_end;
+            hydra_until = il_end;
             continue;
         }
         if (loop) {
@@ -1135,7 +1135,7 @@ ggml_tensor * llama_model_qwen35::graph::loop_lora_add(ggml_tensor * y, ggml_ten
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
                 ggml_tensor * input,
                         int   il) {
-    const int64_t n_seqs       = n_seqs_eff(); // [CHIMERA] the sequences of the data-parallel pass
+    const int64_t n_seqs       = n_seqs_eff(); // [HYDRA] the sequences of the data-parallel pass
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
     if (layer_of(il).wqkv_z) {
@@ -1382,7 +1382,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
     // a mixed-shape pruned model cuts value heads per layer (the key heads are never cut)
     const int64_t d_inner      = hparams.ssm_d_inner_l(il);
-    const int64_t n_seqs       = n_seqs_eff(); // [CHIMERA] the sequences of the data-parallel pass
+    const int64_t n_seqs       = n_seqs_eff(); // [HYDRA] the sequences of the data-parallel pass
     const int64_t head_k_dim   = hparams.ssm_k_dim_l(il);
     const int64_t num_k_heads  = hparams.ssm_k_heads_l(il);
     const int64_t num_v_heads  = hparams.mix_enabled ? hparams.mix_ssm_v_heads[il] : hparams.ssm_dt_rank;
@@ -1447,7 +1447,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     // [GDNGETTER] LLAMA_GDN_STATE_GETTER=1: own GET_ROWS(cache, s_copy_main) for the ubatch states, so the CUDA #87
     // plan can let the gdn read the cache rows in place (see qwen4exp.cpp). Same rows, same bytes; default off.
     static const bool gdn_getter = [] { const char * e = getenv("LLAMA_GDN_STATE_GETTER"); return e != nullptr && atoi(e) != 0; }();
-    GGML_ASSERT(!(gdn_getter && chimera_n_seqs >= 0) && "CHIMERA: LLAMA_GDN_STATE_GETTER is not supported");
+    GGML_ASSERT(!(gdn_getter && hydra_n_seqs >= 0) && "HYDRA: LLAMA_GDN_STATE_GETTER is not supported");
     ggml_tensor * state = gdn_getter ?
         build_rs(inp, ssm_states_all, hparams.n_embd_s(il), n_seqs,
                  [](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) { return ggml_get_rows(ctx, states, ids); }) :

@@ -2999,10 +2999,10 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);
-        if (llama_chimera_active(model)) {
+        if (llama_hydra_active(model)) {
             // graph reserve: its ubatch carries sequences 0, 1, 2 ... in any order; the block sizes both cards for the worst case there
-            chimera_n0 = is_reserve ? (int32_t) ubatch.n_tokens : llama_chimera_dev0_rows(ubatch);
-            GGML_ASSERT(chimera_n0 >= 0 && "CHIMERA: the ubatch rows are not grouped by card (card-0 sequences first); run with -kvu (unified KV)");
+            hydra_n0 = is_reserve ? (int32_t) ubatch.n_tokens : llama_hydra_dev0_rows(ubatch);
+            GGML_ASSERT(hydra_n0 >= 0 && "HYDRA: the ubatch rows are not grouped by card (card-0 sequences first); run with -kvu (unified KV)");
         }
     }
 
@@ -10800,8 +10800,8 @@ ggml_tensor * llm_graph_context::build_rs(
     return output_states;
 }
 
-uint32_t llm_graph_input_rs::head_eff() const { return chimera_ns >= 0 ? chimera_head : mctx->get_head(); }
-uint32_t llm_graph_input_rs::n_rs_eff() const { return chimera_ns >= 0 ? (uint32_t) chimera_ns : mctx->get_n_rs(); }
+uint32_t llm_graph_input_rs::head_eff() const { return hydra_ns >= 0 ? hydra_head : mctx->get_head(); }
+uint32_t llm_graph_input_rs::n_rs_eff() const { return hydra_ns >= 0 ? (uint32_t) hydra_ns : mctx->get_n_rs(); }
 
 static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
            ggml_context * ctx0,
@@ -10959,17 +10959,17 @@ ggml_tensor * llm_graph_context::build_rs(
         ggml_build_forward_expand(gf, older);
     }
 
-    // [CHIMERA] data-parallel pass over a ubatch whose cells move (extra / zeroed states) or at graph reserve: the first pass to ask
+    // [HYDRA] data-parallel pass over a ubatch whose cells move (extra / zeroed states) or at graph reserve: the first pass to ask
     // gathers the states of the WHOLE ubatch and copies the extras exactly as the plain path does (so every read happens before
     // any write), the passes take their sequences' rows of that gather
-    if (inp->chimera_full != nullptr) {
+    if (inp->hydra_full != nullptr) {
         GGML_ASSERT(get_state_rows == nullptr && older == nullptr && inp->s_copy_pair == nullptr);
-        ggml_tensor *& all = inp->chimera_full->gathered[s];
+        ggml_tensor *& all = inp->hydra_full->gathered[s];
         if (all == nullptr) {
-            all = build_rs(s, inp->s_copy, inp->s_copy_main, state_size, (int32_t) inp->chimera_full->n_seqs,
+            all = build_rs(s, inp->s_copy, inp->s_copy_main, state_size, (int32_t) inp->hydra_full->n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(), nullptr);
         }
-        return ggml_view_2d(ctx0, all, state_size, n_seqs, all->nb[1], inp->chimera_s0 * all->nb[1]);
+        return ggml_view_2d(ctx0, all, state_size, n_seqs, all->nb[1], inp->hydra_s0 * all->nb[1]);
     }
 
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first

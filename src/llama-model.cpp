@@ -637,10 +637,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
     }
 
-    // [CHIMERA] weights of a data-parallel layer live whole on one card (originals on card 0, the copy on card 1; NONE with
+    // [HYDRA] weights of a data-parallel layer live whole on one card (originals on card 0, the copy on card 1; NONE with
     // ne[dev] == 2 marks the data-parallel flavor, see ggml_backend_meta_split_state_is_dp); its K/V cache is mirrored so each
     // card keeps the rows of its own users
-    if (ud->model->chimera.on) {
+    if (ud->model->hydra.on) {
         int il_dp = -1;
         bool is_cache = false;
         if (tensor_name.compare(0, 4, "blk.") == 0) {
@@ -655,12 +655,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             il_dp = atoi(tensor_name.c_str() + 13);
             is_cache = true;
         }
-        if (il_dp >= 0 && (size_t) il_dp < ud->model->chimera.dp.size() && ud->model->chimera.dp[il_dp]) {
+        if (il_dp >= 0 && (size_t) il_dp < ud->model->hydra.dp.size() && ud->model->hydra.dp[il_dp]) {
             if (is_cache) {
                 return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
             }
             ggml_backend_meta_split_state ss = {GGML_BACKEND_SPLIT_AXIS_NONE, {0}, {1}, 1};
-            ss.ne[ud->model->chimera.twins.count(tensor) ? 1 : 0] = 2;
+            ss.ne[ud->model->hydra.twins.count(tensor) ? 1 : 0] = 2;
             return ss;
         }
     }
@@ -3505,7 +3505,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    chimera_setup(); // CHIMERA: after the tensor list exists (the auto picker sizes layers), before any buffer is allocated (the split-state callback reads the policy)
+    hydra_setup(); // HYDRA: after the tensor list exists (the auto picker sizes layers), before any buffer is allocated (the split-state callback reads the policy)
 
     load_prec_policy(ml);
 
@@ -3684,7 +3684,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (ml.no_alloc) {
         load_head_hotword(-1); // HOTWORD-ROWS: placeholder tensors so the fit counts them (no-op when unset)
-        chimera_make_twins(); // CHIMERA: placeholder card-1 copies, so the reserve graph of the fit run has them (no-op without the policy)
+        hydra_make_twins(); // HYDRA: placeholder card-1 copies, so the reserve graph of the fit run has them (no-op without the policy)
         return true;
     }
 
@@ -3703,7 +3703,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
     load_arch_data_post();
-    chimera_make_twins(); // CHIMERA: the card-1 copies of the data-parallel layers' weights (no-op without the policy)
+    hydra_make_twins(); // HYDRA: the card-1 copies of the data-parallel layers' weights (no-op without the policy)
     if (llama_moe_nvme_enabled()) {
         llama_moe_nvme_setup(*this, ml); // fork (NVMETIER)
     }

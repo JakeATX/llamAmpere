@@ -1,5 +1,5 @@
 #include "models.h"
-#include "llama-chimera.h"
+#include "llama-hydra.h"
 #include "ggml-tree1seq.h"
 #include "llama-impl.h"
 #include "llama-lsa.h"
@@ -1437,32 +1437,32 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     };
 
     bool mtp_ig_cropped_carry = false;
-    int chimera_until = -1; // [CHIMERA] layers below this were built by a data-parallel block
+    int hydra_until = -1; // [HYDRA] layers below this were built by a data-parallel block
     for (size_t oi = 0; oi < order.size(); ++oi) {
         const int il = order[oi];
-        if (il < chimera_until) {
+        if (il < hydra_until) {
             continue;
         }
-        if (llama_chimera_dp_layer(model, il)) {
-            // a run of data-parallel layers (GDN / QSA attention, MoE, PLE; llama-chimera.h): each card runs whole layers over the rows of
+        if (llama_hydra_dp_layer(model, il)) {
+            // a run of data-parallel layers (GDN / QSA attention, MoE, PLE; llama-hydra.h): each card runs whole layers over the rows of
             // its own sequences. Plain K/V only (no SJ-KVaRN), no MoE cache, no MTP
-            GGML_ASSERT(!loop && b1_full && b1_first && !mtp_ig_active && "CHIMERA: looped / B1 / in-graph MTP graphs are not supported");
-            GGML_ASSERT(moe_cache == nullptr && moe_stream == nullptr && moe_route_skip == nullptr && moe_onechain_bank == nullptr && "CHIMERA: the MoE cache / streamer is off in a data-parallel block");
-            GGML_ASSERT((!loras || loras->empty()) && "CHIMERA: LoRA is not supported in a data-parallel block");
-            GGML_ASSERT(cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && "CHIMERA: target context only");
+            GGML_ASSERT(!loop && b1_full && b1_first && !mtp_ig_active && "HYDRA: looped / B1 / in-graph MTP graphs are not supported");
+            GGML_ASSERT(moe_cache == nullptr && moe_stream == nullptr && moe_route_skip == nullptr && moe_onechain_bank == nullptr && "HYDRA: the MoE cache / streamer is off in a data-parallel block");
+            GGML_ASSERT((!loras || loras->empty()) && "HYDRA: LoRA is not supported in a data-parallel block");
+            GGML_ASSERT(cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && "HYDRA: target context only");
             int il_end = il;
-            while (il_end < (int) n_layer && llama_chimera_dp_layer(model, il_end) && il_end - il < 64) {
+            while (il_end < (int) n_layer && llama_hydra_dp_layer(model, il_end) && il_end - il < 64) {
                 GGML_ASSERT(!hparams.is_ple(il_end) || ple_emb != nullptr);
-                GGML_ASSERT(!((size_t) il_end < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il_end]) && "CHIMERA: layer-input capture");
+                GGML_ASSERT(!((size_t) il_end < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il_end]) && "HYDRA: layer-input capture");
                 il_end++;
             }
-            res_hc = build_chimera_block(res_hc, il, il_end, inp->get_attn(), inp->get_recr(), inp_pos,
+            res_hc = build_hydra_block(res_hc, il, il_end, inp->get_attn(), inp->get_recr(), inp_pos,
                 [&](ggml_tensor * x, int jl, llm_graph_input_attn_kv * sub_attn, llm_graph_input_rs * sub_rs, ggml_tensor * pos) -> ggml_tensor * {
                     rs_rows.clear(); // the conv-state gather is cached per state tensor and graph; each pass gathers its own sequences
                     const auto & ly = layer_of(jl);
                     if (hparams.is_ple(jl)) {
                         // the pass's rows of the per-layer-embedding input (mirrored, row r = ubatch token r)
-                        ggml_tensor * e = ggml_view_2d(ctx0, ple_emb, ple_emb->ne[0], n_tokens, ple_emb->nb[1], chimera_off * ple_emb->nb[1]);
+                        ggml_tensor * e = ggml_view_2d(ctx0, ple_emb, ple_emb->ne[0], n_tokens, ple_emb->nb[1], hydra_off * ple_emb->nb[1]);
                         x = build_ple(sub_rs, e, x, jl);
                     }
                     hc_mix amix = build_hc_mix(x, ly.hc_attn_norm, ly.hc_attn_down, ly.hc_attn_up, ly.hc_attn_inject, ly.hc_attn_down_inject, jl);
@@ -1476,7 +1476,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                     cb(r, "l_last", jl);
                     return r;
                 }, 2);
-            chimera_until = il_end;
+            hydra_until = il_end;
             continue;
         }
         if (loop) {
@@ -2853,7 +2853,7 @@ ggml_tensor * llama_model_qwen4exp::graph::loop_add(ggml_tensor * y, ggml_tensor
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
                 ggml_tensor * input,
                         int   il) {
-    const int64_t n_seqs       = n_seqs_eff(); // [CHIMERA] the sequences of the data-parallel pass
+    const int64_t n_seqs       = n_seqs_eff(); // [HYDRA] the sequences of the data-parallel pass
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
     if (layer_of(il).wqkv_z) {
@@ -3127,8 +3127,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_dp(
         return build_layer_attn(inp_attn, mctx_hyb, nullptr, cur, inp_pos, il);
     }
     GGML_ASSERT(inp_kpool->source == nullptr && inp_kpool->dev_kpool_backend == nullptr && !inp_kpool->store_only &&
-            !inp_kpool->tree1seq_live && !inp_kpool->for_mtp_ingraph && "CHIMERA: only the plain host k-pool inputs of the target graph");
-    const int64_t n = n_tokens, off = chimera_off;
+            !inp_kpool->tree1seq_live && !inp_kpool->for_mtp_ingraph && "HYDRA: only the plain host k-pool inputs of the target graph");
+    const int64_t n = n_tokens, off = hydra_off;
     GGML_ASSERT(off + n <= inp_kpool->k_idxs->ne[0]);
     llm_graph_input_kpool sub(*inp_kpool); // a copy that is never registered: the originals' set_input fills every shared tensor
     sub.k_idxs    = ggml_view_1d(ctx0, inp_kpool->k_idxs, n, off * inp_kpool->k_idxs->nb[0]);
@@ -4093,7 +4093,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
             mctx_hyb->get_attn()->get_sj_kvarn().resident_cells > 0;
     const bool single_seq_union = (cparams.n_seq_max == 1 || sj_clock_active) && n_tokens <= 8 && n_seqs_eff() == 1;
     int64_t max_seq_rows = n_tokens;
-    const bool multi_seq_split_ok = chimera_n_seqs < 0 && ubatch.n_seqs_unq > 1 && ubatch.n_seqs == ubatch.n_seqs_unq && // [CHIMERA] not inside a pass (SJ-KVaRN clock union only)
+    const bool multi_seq_split_ok = hydra_n_seqs < 0 && ubatch.n_seqs_unq > 1 && ubatch.n_seqs == ubatch.n_seqs_unq && // [HYDRA] not inside a pass (SJ-KVaRN clock union only)
             (ubatch.is_ragged() || (n_tokens % (int64_t) ubatch.n_seqs_unq) == 0);
     if (multi_seq_split_ok) {
         max_seq_rows = 0;
@@ -4225,7 +4225,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     const auto * mctx_cur = inp->mctx;
 
     const int64_t d_inner      = hparams.ssm_d_inner;
-    const int64_t n_seqs       = n_seqs_eff(); // [CHIMERA] the sequences of the data-parallel pass
+    const int64_t n_seqs       = n_seqs_eff(); // [HYDRA] the sequences of the data-parallel pass
     const int64_t head_k_dim   = hparams.ssm_d_state;
     const int64_t num_k_heads  = hparams.ssm_n_group;
     const int64_t num_v_heads  = hparams.ssm_dt_rank;
@@ -4329,7 +4329,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     // instead of a view of the one combined gather, so that GET_ROWS has the gdn as its only reader and the CUDA
     // #87 plan (gdn reads the cache rows in place) can take it. Same rows, same bytes; default off.
     static const bool gdn_getter = [] { const char * e = getenv("LLAMA_GDN_STATE_GETTER"); return e != nullptr && atoi(e) != 0; }();
-    GGML_ASSERT(!(gdn_getter && chimera_n_seqs >= 0) && "CHIMERA: LLAMA_GDN_STATE_GETTER is not supported");
+    GGML_ASSERT(!(gdn_getter && hydra_n_seqs >= 0) && "HYDRA: LLAMA_GDN_STATE_GETTER is not supported");
     ggml_tensor * state = gdn_getter ?
         build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs,
                  [](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) { return ggml_get_rows(ctx, states, ids); }) :
@@ -4832,7 +4832,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         bool                 chan_major) {
     const auto * mctx_cur = inp->mctx;
 
-    const auto kv_head = inp->head_eff(); // [CHIMERA] moved by the sequences before a data-parallel pass
+    const auto kv_head = inp->head_eff(); // [HYDRA] moved by the sequences before a data-parallel pass
 
     const int64_t n_seqs    = n_seqs_eff();
     const int64_t row_total = conv_states_all->ne[0];
@@ -5096,7 +5096,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t hist = (kern - 1) * dil;
 
     // the conv history is per sequence, so the input carries the sequence axis too
-    const int64_t n_seqs       = n_seqs_eff(); // [CHIMERA] the sequences of the data-parallel pass
+    const int64_t n_seqs       = n_seqs_eff(); // [HYDRA] the sequences of the data-parallel pass
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
     // LLAMA_PLE_CONV_CM=1 (opt-in): keep the padded input channel-major, [hc_dim, hist + n_seq_tokens, n_seqs], so

@@ -32,7 +32,7 @@ struct ggml_backend_meta_buffer_type;
 struct ggml_backend_meta_buffer;
 struct ggml_backend_meta;
 
-// [CHIMERA] helper declared in ggml-backend.h
+// [HYDRA] helper declared in ggml-backend.h
 bool ggml_backend_meta_split_state_is_dp(const struct ggml_backend_meta_split_state * ss) {
     if (ss->axis != GGML_BACKEND_SPLIT_AXIS_NONE) {
         return false;
@@ -1236,38 +1236,38 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (has_none_axis) {
             // if at least one NONE, then all other sources must be NONE with same dev or MIRRORED:
             GGML_ASSERT(all_axes_none_or_mirrored);
-            // [CHIMERA] a "DP" NONE state (ne[j] == 2 on the holding device) is a chimera data-parallel pass: the whole chain
+            // [HYDRA] a "DP" NONE state (ne[j] == 2 on the holding device) is a hydra data-parallel pass: the whole chain
             // of the pass runs on one card with no synchronization (matmuls stay NONE) and writes its rows into mirrored caches
-            const bool chimera_dp = ggml_backend_meta_split_state_is_dp(&single_dev_ss);
-            if (chimera_dp && tensor->op == GGML_OP_SCALE && strncmp(tensor->name, GGML_BACKEND_META_DP_MERGE, strlen(GGML_BACKEND_META_DP_MERGE)) == 0) {
-                // the chimera merge: the holding card's rows become a partial sum (the other card adds zeros) and the
+            const bool hydra_dp = ggml_backend_meta_split_state_is_dp(&single_dev_ss);
+            if (hydra_dp && tensor->op == GGML_OP_SCALE && strncmp(tensor->name, GGML_BACKEND_META_DP_MERGE, strlen(GGML_BACKEND_META_DP_MERGE)) == 0) {
+                // the hydra merge: the holding card's rows become a partial sum (the other card adds zeros) and the
                 // all-reduce that follows leaves the rows mirrored on both cards
                 return {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
             }
             if (tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID) {
                 // the synchronization pattern is to sync and restore MIRRORED after 2 matrix multiplications,
                 //   therefore if src1 is already NONE, then we should transition back to PARTIAL/MIRRORED
-                if (!chimera_dp && src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
+                if (!hydra_dp && src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
                     return {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
                 }
             } else if (tensor->op == GGML_OP_CPY && tensor->src[1] == tensor) {
-                // [CHIMERA] ggml_cast: the result is its own destination (src[1] == tensor), there is no cache to check; it follows its
+                // [HYDRA] ggml_cast: the result is its own destination (src[1] == tensor), there is no cache to check; it follows its
                 // source (e.g. the F32 cast of a data-parallel layer's small weight, qwen4exp ple_conv1d)
             } else if (tensor->op == GGML_OP_CPY) {
-                if (!(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (chimera_dp && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED))) {
-                    // [CHIMERA] name the offending copy (its destination is not NONE / mirrored) before the assert aborts
+                if (!(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (hydra_dp && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED))) {
+                    // [HYDRA] name the offending copy (its destination is not NONE / mirrored) before the assert aborts
                     const ggml_tensor * d = tensor->src[1];
                     const ggml_tensor * dv = d != nullptr && d->view_src != nullptr ? d->view_src : d;
-                    GGML_LOG_ERROR("%s: [CHIMERA] CPY '%s' dst '%s' (view of '%s') axis %d, src '%s' axis %d, chimera_dp %d\n", __func__, tensor->name,
-                            d ? d->name : "?", dv ? dv->name : "?", (int) src_ss[1].axis, tensor->src[0] ? tensor->src[0]->name : "?", (int) src_ss[0].axis, (int) chimera_dp);
+                    GGML_LOG_ERROR("%s: [HYDRA] CPY '%s' dst '%s' (view of '%s') axis %d, src '%s' axis %d, hydra_dp %d\n", __func__, tensor->name,
+                            d ? d->name : "?", dv ? dv->name : "?", (int) src_ss[1].axis, tensor->src[0] ? tensor->src[0]->name : "?", (int) src_ss[0].axis, (int) hydra_dp);
                 }
-                GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (chimera_dp && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED));
+                GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (hydra_dp && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED));
             } else if (tensor->op == GGML_OP_SET_ROWS) {
-                // [CHIMERA] a DP pass writes its own rows into a mirrored cache (each card keeps the rows of its own users)
-                GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (chimera_dp && src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED));
+                // [HYDRA] a DP pass writes its own rows into a mirrored cache (each card keeps the rows of its own users)
+                GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (hydra_dp && src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED));
             } else if (tensor->op == GGML_OP_QSA_POOL_UPDATE) {
-                // [CHIMERA] a DP pass re-pools into its card's copy of the mirrored indexer cache (input 5 = the pooled half)
-                GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (chimera_dp && src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED));
+                // [HYDRA] a DP pass re-pools into its card's copy of the mirrored indexer cache (input 5 = the pooled half)
+                GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (hydra_dp && src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED));
             } else if (tensor->op == GGML_OP_SET || tensor->op == GGML_OP_ACC) {
                 GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
             }
