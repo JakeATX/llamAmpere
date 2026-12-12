@@ -1250,6 +1250,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 if (!chimera_dp && src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
                     return {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
                 }
+            } else if (tensor->op == GGML_OP_CPY && tensor->src[1] == tensor) {
+                // [CHIMERA] ggml_cast: the result is its own destination (src[1] == tensor), there is no cache to check; it follows its
+                // source (e.g. the F32 cast of a data-parallel layer's small weight, qwen4exp ple_conv1d)
             } else if (tensor->op == GGML_OP_CPY) {
                 if (!(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (chimera_dp && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED))) {
                     // [CHIMERA] name the offending copy (its destination is not NONE / mirrored) before the assert aborts
