@@ -3219,9 +3219,10 @@ struct llama_moe_cache::impl {
                 ggml_backend_tensor_set(bank, src, offs, len);
             }
         };
+        // LAPTOP16B: the slot and byte counters run with PLOAN off too (the refill log line reads them)
+        res_n_up = res_n_all = 0;
+        res_bytes  = 0;
         if (ploan_on) {
-            res_n_up = res_n_all = 0;
-            res_bytes  = 0;
             res_map_us = ggml_time_us() - t_map;
         }
         for (size_t ig = 0; ig < groups.size(); ++ig) {
@@ -3239,10 +3240,8 @@ struct llama_moe_cache::impl {
                 while (s + n < g.n_slots && lru.key_of[s + n] == key + n && lru.key_layer(key + n) == il) {
                     n++;
                 }
-                if (ploan_on) {
-                    res_n_up  += n;
-                    res_bytes += (size_t) n*slot_bytes(g);
-                }
+                res_n_up  += n;
+                res_bytes += (size_t) n*slot_bytes(g);
                 const layer & l = layers[il];
                 if (nvme != nullptr) {
                     // fork (NVMETIER): queued, read into the RAM tier in parallel batches below

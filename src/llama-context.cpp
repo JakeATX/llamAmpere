@@ -94,6 +94,12 @@ struct llama_context::b1_warm_job {
 
 static int vgraph_default_maxw(); // [VGRAPH2C] default kept-width cap (LLAMA_SPEC_VGRAPH_MAXW)
 
+// fork (LAPTOP16B): LLAMA_INK_LOAN_LEARN=1 learns the reserve growth of a failed grown-cache check (flag off by default)
+static bool loan_learn_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_INK_LOAN_LEARN"); return e && e[0] && atoi(e) != 0; }();
+    return on;
+}
+
 static bool llama_q4p_round_enabled() {
     const char * e = std::getenv("GGML_CUDA_Q4P_ROUND");
     return e != nullptr && std::atoi(e) != 0;
@@ -10373,7 +10379,15 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 }
             }
             const size_t free = gpu_free() + (ploan_part ? moe_cache->kept_bytes() : 0);
-            const size_t want = std::min(cap, free > loan_margin ? free - loan_margin : 0);
+            size_t want = std::min(cap, free > loan_margin ? free - loan_margin : 0);
+            // fork (LAPTOP16B, LLAMA_INK_LOAN_LEARN=1): the grown size leaves exactly loan_margin free BEFORE the reserve with the
+            // cache, and the check below wants loan_margin (or half) free AFTER it, so a reserve that takes anything fails the
+            // check on every request: grow, refill, reserve, give back, refill again (3.3 s on a 16 GB laptop, 0.45-0.88 s on a
+            // 3090 Ti), and the cache never counts as lent (the short-prompt crossover never runs). The shortfall the failed
+            // check measured is kept and taken off the next grow, so it passes from the second request on.
+            if (loan_learn_on() && ink_loan_short_b > 0 && want > ink_loan_boot) {
+                want = std::max<size_t>(ink_loan_boot, want > ink_loan_short_b ? want - ink_loan_short_b : 0);
+            }
             // fork (ING-S1c item 1, LLAMA_MOE_KVTAIL_HEADROOM=1, default off, under LLAMA_MOE_KVTAIL=1 and elastic KV): banks
             // sized at the cap with only `want` of them mapped; the rest are retired tail slots that a take-again maps as
             // the KV frees VRAM, with no refill. Not possible (logged by the cache when it engages): the plain `want`.
@@ -10465,15 +10479,28 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             };
         }
         double copy_ms = 0.0;
+        size_t up_bytes = 0;       // LAPTOP16B: bytes the resumes uploaded (all of them, a refill after a failed grow counts twice)
+        int    n_resume = 0;
+        std::string resume_ms_txt;
         bool resumed_partial = false;
         auto resume = [&]() {
             const bool part = moe_cache->partial();
             const int64_t t = ggml_time_us();
             const bool r = moe_cache->resume(up);
-            copy_ms += (ggml_time_us() - t)/1000.0;
+            const double ms_r = (ggml_time_us() - t)/1000.0;
+            copy_ms += ms_r;
             if (r) {
                 resumed_partial = part;
+                int32_t n_u = 0, n_f = 0;
+                size_t  by  = 0;
+                double  mp  = 0.0;
+                moe_cache->last_resume(&n_u, &n_f, &by, &mp);
+                up_bytes += by;
             }
+            n_resume++;
+            char ms_buf[32];
+            snprintf(ms_buf, sizeof(ms_buf), "%s%.0f", resume_ms_txt.empty() ? "" : "+", ms_r);
+            resume_ms_txt += ms_buf;
             return r;
         };
         bool ok = !skip_refill && resume();
@@ -10551,6 +10578,12 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             const size_t free = gpu_free();
             const size_t min_free_after = cparams.fit_margin_free_mib > 0 ? loan_margin : loan_margin/2;
             if (!fits || free < min_free_after) {
+                if (fits && loan_learn_on()) {
+                    const size_t short_now = min_free_after - free + (size_t(32) << 20);
+                    ink_loan_short_b = std::min<size_t>(std::max(ink_loan_short_b, short_now), size_t(2048) << 20);
+                    LLAMA_LOG_WARN("%s: [CACHELOAN] learned: the reserve with the grown cache needs %.0f MiB more than the margin; "
+                            "the next grow leaves it\n", __func__, ink_loan_short_b/1048576.0);
+                }
                 moe_cache->suspend();
                 moe_cache->resize(ink_loan_boot);
                 grown = false;
@@ -10587,8 +10620,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         ink_loan_regrown = false; // fork (ING-S1c): a refill sizes the loan itself
         const double ms = (ggml_time_us() - t0)/1000.0;
         ink_loan_refill_ms = ink_loan_refill_ms > 0 ? 0.5*(ink_loan_refill_ms + ms) : ms;
-        LLAMA_LOG_WARN("%s: [INKSTREAM] MoE cache refilled in %.1f ms (bank alloc + copies %.1f ms%s)\n", __func__, ms, copy_ms,
-                piped ? ", staged pipe" : "");
+        LLAMA_LOG_WARN("%s: [INKSTREAM] MoE cache refilled in %.1f ms (bank alloc + copies %.1f ms%s) [%d resume(s) %s ms, %.0f MiB "
+                "uploaded, %.2f GB/s over the copy time; %.0f ms is not copy]\n", __func__, ms, copy_ms, piped ? ", staged pipe" : "",
+                n_resume, resume_ms_txt.c_str(), up_bytes/1048576.0, copy_ms > 0 ? up_bytes/1e6/copy_ms : 0.0, ms - copy_ms);
         if (llama_ink_ploan_on()) {
             int32_t n_up = 0, n_filled = 0;
             size_t bytes = 0;

@@ -950,6 +950,7 @@ private:
     double   ink_loan_pass_ms   = 0;  // measured: one streamed prompt ubatch
     double   ink_loan_take_ms   = 0;  // measured: lend the cache and arm the streamer
     double   ink_loan_refill_ms = 0;  // measured: refill (resize, upload, reserve)
+    size_t   ink_loan_short_b   = 0;  // LAPTOP16B (LLAMA_INK_LOAN_LEARN=1): reserve growth a failed grown-cache check measured past the margin
     int64_t  ink_loan_chunk_t0  = 0;
     uint32_t ink_loan_chunk_n   = 0;
     uint32_t ink_loan_cross(uint32_t ink_min) const;
