@@ -1907,6 +1907,12 @@ inline bool ggml_cuda_fa_bounded_merge() {
 // Inkling 24ink deep decode/verify: the far/near split's far node (broadcast far mask, no sinks, LSE, fused rotation) runs
 // fattn.cu switch_ncols2 -> sj_kvarn_direct -> stream_impl -> fast_try (fattn-sjkvarn-fast.cu) at 2..8 rows, stream at 1.
 enum ggml_cuda_sj_fill_route_id { SJ_FILL_ROUTE_STREAM = 0, SJ_FILL_ROUTE_TILE = 1, SJ_FILL_ROUTE_FAST = 2, SJ_FILL_ROUTE_W8 = 3, SJ_FILL_ROUTE_N = 4 };
+// SJKV-FILL (GGML_SJKVARN_FAST_FILL=1, default off): finer KV split for the SJ-KVaRN 4/4 fast kernel at short depth (see launch_fattn).
+static inline bool ggml_cuda_sjkvarn_fast_fill_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_SJKVARN_FAST_FILL"); return e && *e && atoi(e) != 0; }();
+    return on;
+}
+
 static inline bool ggml_cuda_sj_fill_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_SJ_FILL"); return e && strcmp(e, "1") == 0; }();
     return on;
@@ -2339,6 +2345,29 @@ void launch_fattn(
                 nsm, max_blocks_per_sm, ntiles_dst, n_kv, nbatch_fa,
                 (int) K->ne[2], DV, ggml_nrows(KQV), ggml_cuda_info().devices[id].smpb,
                 has_lse ? 2 : 1);
+        }
+
+        // SJKV-FILL (GGML_SJKVARN_FAST_FILL=1, default off): the 4/4 fast kernel (route "fast") splits the sealed body by
+        // 16-position strips (s_lo/s_hi in fattn-sjkvarn-fast.cu), so it can split finer than the 128-position KV tiles that
+        // cap parallel_blocks above. At short depth that cap leaves the only wave part empty (27B 2-card verify at ~3K: 44
+        // splits x 2 KV heads = 88 blocks on 82 SMs x 2 slots). Raise the split count to fill one wave, keeping >= 2 strips
+        // of positions per split. A split with no body strips and no exact rows writes a zero partial (kq_sum 0) that the
+        // combine weights out. Changes only the summation order (rounding), not the arithmetic.
+        if (sj_fill_route == SJ_FILL_ROUTE_FAST && sj_fill_kv_splits > 0 && is_sj_kvarn && !output_partial &&
+                parallel_blocks_override == 0 && !sj_wavefill_active && !ggml_cuda_sj_fill_enabled() &&
+                ggml_cuda_sjkvarn_fast_fill_enabled()) {
+            const int pb_wave  = std::max(1, blocks_per_wave / std::max(1, ntiles_dst));
+            const int pb_strip = (int) std::max<int64_t>(1, n_kv / (32 * (int64_t) sj_fill_kv_splits));
+            const int pb_fill  = std::min(pb_wave, pb_strip);
+            if (pb_fill > parallel_blocks) {
+                static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+                if (!logged.test_and_set(std::memory_order_relaxed)) {
+                    GGML_LOG_WARN("%s: ENGAGED GGML_SJKVARN_FAST_FILL: %s n_kv %d tiles %d splits %d -> %d (wave %d blocks)\n",
+                        __func__, sj_kernel_name ? sj_kernel_name : "sj_kvarn_fast", (int) n_kv, ntiles_dst, parallel_blocks,
+                        pb_fill, blocks_per_wave);
+                }
+                parallel_blocks = pb_fill;
+            }
         }
 
         // fork (LSA compensation): an LSE output (src[9]) is written by the parallel-block combine, so keep >= 2 blocks
