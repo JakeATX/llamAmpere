@@ -276,7 +276,7 @@ static value tojson(const func_args & args) {
     if (args.ctx.is_get_stats) {
         // mark as used (recursively) for stats
         auto val_input = args.get_pos(0);
-        value_t::stats_t::mark_used(const_cast<value&>(val_input), true);
+        value_t::stats_t::mark_used(val_input, true);
     }
     if (is_val<value_int>(val_indent)) {
         indent = static_cast<int>(val_indent->as_int());
@@ -505,7 +505,12 @@ const func_builtins & global_builtins() {
         }},
         {"test_is_divisibleby", [](const func_args & args) -> value {
             args.ensure_vals<value_int, value_int>();
-            bool res = args.get_pos(0)->val_int % args.get_pos(1)->val_int == 0;
+            const int64_t a = args.get_pos(0)->as_int();
+            const int64_t b = args.get_pos(1)->as_int();
+            if (b == 0) {
+                throw std::runtime_error("divisibleby: division by zero");
+            }
+            bool res = b == -1 || a % b == 0; // avoid INT64_MIN % -1 overflow
             return mk_val<value_bool>(res);
         }},
         {"test_is_string", test_type_fn<value_string>},
@@ -517,11 +522,11 @@ const func_builtins & global_builtins() {
         {"test_is_mapping", test_type_fn<value_object>},
         {"test_is_lower", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
-            return mk_val<value_bool>(args.get_pos(0)->val_str.is_lowercase());
+            return mk_val<value_bool>(cast_val<value_string>(args.get_pos(0))->val_str.is_lowercase());
         }},
         {"test_is_upper", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
-            return mk_val<value_bool>(args.get_pos(0)->val_str.is_uppercase());
+            return mk_val<value_bool>(cast_val<value_string>(args.get_pos(0))->val_str.is_uppercase());
         }},
         {"test_is_none", test_type_fn<value_none>},
         {"test_is_defined", [](const func_args & args) -> value {
@@ -569,7 +574,7 @@ const func_builtins & global_builtins() {
         {"test_is_test", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
             auto & builtins = global_builtins();
-            std::string test_name = args.get_pos(0)->val_str.str();
+            std::string test_name = cast_val<value_string>(args.get_pos(0))->val_str.str();
             auto it = builtins.find("test_is_" + test_name);
             bool res = it != builtins.end();
             return mk_val<value_bool>(res);
@@ -611,17 +616,25 @@ const func_builtins & global_builtins() {
     return builtins;
 }
 
-value try_builtin_func(context & ctx, const std::string & name, value & input, bool undef_on_missing) {
+value find_builtin_func(context & ctx, const std::string & name, value & input) {
     JJ_DEBUG("Trying built-in function '%s' for type %s", name.c_str(), input->type().c_str());
     if (ctx.is_get_stats) {
         value_t::stats_t::mark_used(input);
         input->stats.ops.insert(name);
     }
-    auto builtins = input->get_builtins();
+    const auto & builtins = input->get_builtins();
     auto it = builtins.find(name);
     if (it != builtins.end()) {
         JJ_DEBUG("Binding built-in '%s'", name.c_str());
         return mk_val<value_func>(name, it->second, input);
+    }
+    return nullptr;
+}
+
+value try_builtin_func(context & ctx, const std::string & name, value & input, bool undef_on_missing) {
+    value func = find_builtin_func(ctx, name, input);
+    if (func) {
+        return func;
     }
     if (undef_on_missing) {
         return mk_val<value_undefined>(name);
@@ -702,7 +715,7 @@ const func_builtins & value_float_t::get_builtins() const {
         }},
         {"int", [](const func_args & args) -> value {
             args.ensure_vals<value_float>();
-            int64_t val = static_cast<int64_t>(args.get_pos(0)->as_float());
+            int64_t val = float_to_int(args.get_pos(0)->as_float());
             return mk_val<value_int>(val);
         }},
         {"float", [](const func_args & args) -> value {
@@ -730,6 +743,24 @@ static bool string_endswith(const std::string & str, const std::string & suffix)
     throw not_implemented_exception("String join builtin not implemented");
 }
 
+static value string_strip_impl(const func_args & args, bool left, bool right) {
+    args.ensure_kwargs({"chars"});
+    args.ensure_count(1, 2);
+    const std::string & name = args.func_name;
+    value val_input = args.get_pos(0);
+    if (!is_val<value_string>(val_input)) {
+        throw raised_exception(name + "() first argument must be a string");
+    }
+    value val_chars = args.get_kwarg_or_pos("chars", 1);
+    if (val_chars->is_undefined() || is_val<value_none>(val_chars)) {
+        return mk_val<value_string>(val_input->as_string().strip(left, right));
+    }
+    if (!is_val<value_string>(val_chars)) {
+        throw raised_exception(name + "() argument must be None or str");
+    }
+    return mk_val<value_string>(val_input->as_string().strip(left, right, val_chars->as_string().str()));
+}
+
 const func_builtins & value_string_t::get_builtins() const {
     static const func_builtins builtins = {
         {"default", default_value},
@@ -748,36 +779,13 @@ const func_builtins & value_string_t::get_builtins() const {
             return mk_val<value_string>(str);
         }},
         {"strip", [](const func_args & args) -> value {
-            args.ensure_kwargs({"chars"});
-            args.ensure_count(1, 2);
-            value val_input = args.get_pos(0);
-            if (!is_val<value_string>(val_input)) {
-                throw raised_exception("strip() first argument must be a string");
-            }
-            value val_chars = args.get_kwarg_or_pos("chars", 1);
-            if (val_chars->is_undefined()) {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(true, true));
-            } else {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(true, true, val_chars->as_string().str()));
-            }
+            return string_strip_impl(args, true, true);
         }},
         {"rstrip", [](const func_args & args) -> value {
-            args.ensure_vals<value_string>();
-            value val_chars = args.get_kwarg_or_pos("chars", 1);
-            if (val_chars->is_undefined()) {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(false, true));
-            } else {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(false, true, val_chars->as_string().str()));
-            }
+            return string_strip_impl(args, false, true);
         }},
         {"lstrip", [](const func_args & args) -> value {
-            args.ensure_vals<value_string>();
-            value val_chars = args.get_kwarg_or_pos("chars", 1);
-            if (val_chars->is_undefined()) {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(true, false));
-            } else {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(true, false, val_chars->as_string().str()));
-            }
+            return string_strip_impl(args, true, false);
         }},
         {"title", [](const func_args & args) -> value {
             args.ensure_kwargs();
@@ -833,7 +841,7 @@ const func_builtins & value_string_t::get_builtins() const {
                 --maxsplit;
             }
             auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(args.get_pos(0)->val_str);
+            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
             result->push_back(std::move(res));
             return result;
         }},
@@ -860,7 +868,7 @@ const func_builtins & value_string_t::get_builtins() const {
                 --maxsplit;
             }
             auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(args.get_pos(0)->val_str);
+            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
             result->push_back(std::move(res));
             result->reverse();
             return result;
@@ -874,7 +882,7 @@ const func_builtins & value_string_t::get_builtins() const {
             if (count > 0) {
                 throw not_implemented_exception("String replace with count argument not implemented");
             }
-            if (old_str != new_str) {
+            if (count != 0 && old_str != new_str) {
                 size_t pos = 0;
                 if (old_str.empty()) {
                     std::string new_res;
@@ -893,7 +901,7 @@ const func_builtins & value_string_t::get_builtins() const {
                 }
             }
             auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(args.get_pos(0)->val_str);
+            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
             return res;
         }},
         {"format", [](const func_args & args) -> value {
@@ -1051,6 +1059,7 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("slice step cannot be zero");
             }
             auto input = args.get_pos(0);
+            // FIXME: byte-based slicing splits UTF-8 codepoints in multibyte strings
             auto sliced = slice(input->as_string().str(), start, stop, step);
             auto res = mk_val<value_string>(sliced);
             res->val_str.mark_input_based_on(input->as_string());
@@ -1134,8 +1143,28 @@ const func_builtins & value_bool_t::get_builtins() const {
     return builtins;
 }
 
-[[noreturn]] static value array_sum_not_implemented(const func_args &) {
-    throw not_implemented_exception("Array sum builtin not implemented");
+static value array_sum(const func_args & args) {
+    args.ensure_kwargs({"attribute", "start"});
+    args.ensure_count(1, 3);
+    args.ensure_vals<value_array>();
+    value undef     = mk_val<value_undefined>();
+    value attribute = args.get_kwarg_or_pos("attribute", 1);
+    value start     = args.get_kwarg_or_pos("start",     2);
+    // same as the + operator: compute in double, int result if all operands are int
+    bool   is_float = is_val<value_float>(start);
+    double sum      = start->is_undefined() ? 0.0 : start->as_float();
+    for (const auto & item : args.get_pos(0)->as_array()) {
+        value v = attribute->is_undefined() ? item : get_attribute(item, attribute, undef);
+        if (v->is_undefined() && !attribute->is_undefined()) {
+            throw raised_exception("sum: " + item->type() + " has no attribute '" + attribute->as_string().str() + "'");
+        }
+        if (!is_val<value_int>(v) && !is_val<value_float>(v)) {
+            throw raised_exception("sum: unsupported operand type " + v->type());
+        }
+        is_float = is_float || is_val<value_float>(v);
+        sum += v->as_float();
+    }
+    return is_float ? value(mk_val<value_float>(sum)) : value(mk_val<value_int>(float_to_int(sum)));
 }
 
 const func_builtins & value_array_t::get_builtins() const {
@@ -1204,7 +1233,7 @@ const func_builtins & value_array_t::get_builtins() const {
         {"select", select_or_reject<false, false>},
         {"rejectattr", select_or_reject<true, true>},
         {"reject", select_or_reject<true, false>},
-        {"sum", array_sum_not_implemented},
+        {"sum", array_sum},
         {"join", [](const func_args & args) -> value {
             args.ensure_kwargs({"d", "attribute"});
             args.ensure_count(1, 3);
@@ -1237,7 +1266,7 @@ const func_builtins & value_array_t::get_builtins() const {
             if (args.ctx.is_get_stats) {
                 // mark as used (recursively) for stats
                 auto val_input = args.get_pos(0);
-                value_t::stats_t::mark_used(const_cast<value&>(val_input), true);
+                value_t::stats_t::mark_used(val_input, true);
             }
             return mk_val<value_string>(args.get_pos(0)->as_string());
         }},
@@ -1485,7 +1514,7 @@ const func_builtins & value_object_t::get_builtins() const {
             if (args.ctx.is_get_stats) {
                 // mark as used (recursively) for stats
                 auto val_input = args.get_pos(0);
-                value_t::stats_t::mark_used(const_cast<value&>(val_input), true);
+                value_t::stats_t::mark_used(val_input, true);
             }
             return mk_val<value_string>(args.get_pos(0)->as_string());
         }},
@@ -1584,6 +1613,12 @@ const func_builtins & value_undefined_t::get_builtins() const {
         {"wordcount", empty_value_fn<value_int>},
     };
     return builtins;
+}
+
+const func_builtins & value_func_t::get_builtins() const {
+    // no attributes, so func.foo and func['foo'] are undefined
+    static const func_builtins no_builtins = {};
+    return no_builtins;
 }
 
 
@@ -1720,7 +1755,6 @@ void value_mark_input(const value & val, uint32_t mark) {
 
 template<>
 void global_from_json(context & ctx, const common_json & json_obj, uint32_t mark) {
-void global_from_json(context & ctx, const common_json & json_obj, bool mark_input) {
     // printf("global_from_json: %s\n" , json_obj.dump(2).c_str());
     if (json_obj.is_null() || !json_obj.is_object()) {
         throw std::runtime_error("global_from_json: input JSON value must be an object");
@@ -1917,18 +1951,18 @@ std::string value_to_string_repr(const value & val) {
 }
 
 // stats utility
-void value_t::stats_t::mark_used(value & val, bool deep, int depth) {
+void value_t::stats_t::mark_used(const value & val, bool deep, int depth) {
     val->stats.used = true;
     if (deep && (is_val<value_array>(val) || is_val<value_object>(val)) && depth >= JINJA_RECURSIVE_LIMIT) {
         throw std::runtime_error("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
     }
     if (deep) {
         if (is_val<value_array>(val)) {
-            for (auto & item : val->val_arr) {
+            for (auto & item : val->as_array()) {
                 mark_used(item, deep, depth + 1);
             }
         } else if (is_val<value_object>(val)) {
-            for (auto & pair : val->val_obj) {
+            for (auto & pair : val->as_ordered_object()) {
                 mark_used(pair.first, deep, depth + 1);
                 mark_used(pair.second, deep, depth + 1);
             }

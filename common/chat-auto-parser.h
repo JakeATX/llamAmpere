@@ -71,6 +71,7 @@ struct generation_params {
     bool                                  is_inference  = true;
     bool                                  add_inference = false;
     bool                                  mark_input    = true;  // whether to mark input strings in the jinja context
+    common_peg_tokens                     specials;
 
     // texts of the media_marker parts, the renderer marks them with COMMON_CHAT_MARK_MEDIA
     std::vector<std::string> media_markers;

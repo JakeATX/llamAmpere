@@ -413,8 +413,7 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_kolibri1(params);
         case LLM_ARCH_BIENENELFE1:
             return new llama_model_bienenelfe1(params);
-        case LLM_ARCH_DOMYN_EDGE:
-            return new llama_model_domyn_edge(params);
+        // LLM_ARCH_DOMYN_EDGE: upstream-only arch, not ported (UPSYNC09 pass 2)
         default:
             throw std::runtime_error(std::string("unsupported model architecture: '") + llm_arch_name(arch) + "'");
     }
@@ -4845,6 +4844,8 @@ std::shared_ptr<void> llama_model::ink_host_pin() const {
 
 void llama_model::ink_host_pin_set(std::shared_ptr<void> state) const {
     pimpl->ink_host_pin = std::move(state);
+}
+
 bool llama_model::no_host() const {
     return params.no_host;
 }

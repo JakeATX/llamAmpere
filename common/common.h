@@ -1425,6 +1425,7 @@ struct common_gguf_info {
     bool                 has_compress_ratios = false;                        // GGUF declares <arch>.attention.compress_ratios
     bool                 has_qsa_clock_pool  = false;                        // any layer uses a 4-cell QSA CLOCK pool (compress_ratio == 4)
     bool                 has_chat_tmpl       = false;                        // has the default tokenizer.chat_template
+    bool                 is_enc_dec          = false;                        // encoder-decoder model, it has a decoder start token
     std::string          arch;                                               // general.architecture, empty if unknown
 };
 
