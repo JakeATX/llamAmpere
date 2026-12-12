@@ -6,6 +6,11 @@
 //   lever 0 (mask 0): straight copy of the fast kernel (harness control: must time and score exactly like the fast kernel)
 //   lever 1 (mask 1): scaled Q fragments (qp, 32 registers) live in a per-warp shared-memory slot instead of registers;
 //                     each lane writes and reads only its own words, so no barrier is needed. Bit-identical results.
+//   lever 2 (mask 2, with 1 = 3): software pipeline. While strip s's P.V runs on the tensor cores, the same warp issues strip
+//                     s+1's K.Q (independent accumulators), so the tensor pipe is not idle during the next softmax. 4-stage
+//                     ring + 4 record-metadata slots let the copy for strip s+2 go out before the barrier: 1 barrier per
+//                     strip instead of 2. The mask for strip s+1 is loaded with its K.Q. Same operations in the same order
+//                     per accumulator: bit-identical results.
 
 #include "fattn-sjkvarn-pipe.cuh"
 #include "fattn-common.cuh"
@@ -43,16 +48,20 @@ constexpr int RMETA_BYTES = 6*D;
 constexpr int QP_WARP_BYTES = NTC*WARP_SIZE*8;          // 4096 B per warp (lever 1)
 
 constexpr int LEV_QP_SMEM = 1;
+constexpr int LEV_PIPE    = 2;
 
 typedef tile<16, 8, half2> T_A;
 typedef tile< 8, 8, half2> T_B;
 typedef tile<16, 8, float> T_C;
 
-static __host__ __device__ __forceinline__ size_t ring_bytes(const int nstage) {
-    return (size_t) nstage*STAGE_BYTES + 2*RMETA_BYTES;
+static __host__ __device__ __forceinline__ constexpr int n_rmeta(const int lev) {
+    return (lev & LEV_PIPE) ? 4 : 2;
+}
+static __host__ __device__ __forceinline__ size_t ring_bytes(const int nstage, const int lev) {
+    return (size_t) nstage*STAGE_BYTES + (size_t) n_rmeta(lev)*RMETA_BYTES;
 }
 static __host__ __forceinline__ size_t smem_bytes(const int W, const int nstage, const int lev) {
-    return ring_bytes(nstage) + ((lev & LEV_QP_SMEM) ? (size_t) W*QP_WARP_BYTES : 0);
+    return ring_bytes(nstage, lev) + ((lev & LEV_QP_SMEM) ? (size_t) W*QP_WARP_BYTES : 0);
 }
 
 static __device__ __forceinline__ void bar_sync1(const int nthreads) {
@@ -126,6 +135,9 @@ static __global__ void flash_attn_ext_sj_kvarn_pipe(
                      nb13, nb23, ne31, ne32, ne33, nb32, nb33);
 
     constexpr bool qp_smem = (lev & LEV_QP_SMEM) != 0;
+    constexpr bool pipe    = (lev & LEV_PIPE) != 0;
+    constexpr int  RMS     = n_rmeta(lev) - 1; // record-metadata slot mask
+    static_assert(!pipe || NSTAGE == 4, "lever 2 needs the 4-stage ring");
     constexpr int NTHR = W*WARP_SIZE;
 
     extern __shared__ __align__(16) char smem[];
@@ -170,7 +182,7 @@ static __global__ void flash_attn_ext_sj_kvarn_pipe(
     const uint32_t ring_s  = ggml_cuda_cvta_generic_to_shared(ring);
     const uint32_t rmeta_s = ring_s + NSTAGE*STAGE_BYTES;
     // lever 1: this warp's qp slot; lane l owns words [c*32 + l] only (no barrier needed)
-    uint2 * const sqp = reinterpret_cast<uint2 *>(smem + ring_bytes(NSTAGE) + (size_t) nt*QP_WARP_BYTES);
+    uint2 * const sqp = reinterpret_cast<uint2 *>(smem + ring_bytes(NSTAGE, lev) + (size_t) nt*QP_WARP_BYTES);
     GGML_UNUSED(sqp);
 
     auto sync_split = [&]() { bar_sync1(NTHR); };
@@ -354,7 +366,7 @@ static __global__ void flash_attn_ext_sj_kvarn_pipe(
         const char * vs  = ks + kv.v_payload;
         const uint32_t dst_s = ring_s + stage*STAGE_BYTES;
         if (with_meta) {
-            const uint32_t dst_m = rmeta_s + (g & 1)*RMETA_BYTES;
+            const uint32_t dst_m = rmeta_s + (g & RMS)*RMETA_BYTES;
             if (tid_s < RMETA_VCH/16) {
                 cp_async_cg_16<0>(dst_m + 16*tid_s, rec + kv.k_scale + 16*tid_s);
             } else if (tid_s < RMETA_BYTES/16) {
@@ -420,94 +432,224 @@ static __global__ void flash_attn_ext_sj_kvarn_pipe(
     int gc = gi, slc = sli, p0c = 16*s_lo;
     int stage_i = 0, stage_c = 0;
 
-#pragma unroll
-    for (int i = 0; i < NSTAGE - 1; ++i) {
-        if (s_lo + i < s_hi) {
-            issue_fast(gi, sli, stage_i, i == 0 || sli == 0);
-            if (++sli == G16) { sli = 0; ++gi; }
-            stage_i = stage_i + 1 == NSTAGE ? 0 : stage_i + 1;
-        } else {
-            cp_async_commit();
-        }
-    }
-
     int cur_id = INT_MIN;
     const char * cur_rm = nullptr;
 
-    for (int s = s_lo; s < s_hi; ++s) {
-        if (s + NSTAGE - 1 < s_hi) {
-            issue_fast(gi, sli, stage_i, sli == 0);
-            if (++sli == G16) { sli = 0; ++gi; }
-            stage_i = stage_i + 1 == NSTAGE ? 0 : stage_i + 1;
-        } else {
-            cp_async_commit();
-        }
-        cp_async_wait_group<NSTAGE - 1>();
-        sync_split();
-
-        const int id = gc;
-        const char * rm = rmeta + (gc & 1)*RMETA_BYTES;
-        if (id != cur_id) {
-            if (cur_id != INT_MIN) {
-                record_change(cur_rm, rm);
+    if constexpr (!pipe) {
+    #pragma unroll
+        for (int i = 0; i < NSTAGE - 1; ++i) {
+            if (s_lo + i < s_hi) {
+                issue_fast(gi, sli, stage_i, i == 0 || sli == 0);
+                if (++sli == G16) { sli = 0; ++gi; }
+                stage_i = stage_i + 1 == NSTAGE ? 0 : stage_i + 1;
+            } else {
+                cp_async_commit();
             }
-            setup_body(rm);
-            cur_id = id;
-            cur_rm = rm;
         }
 
-        const char * st = ring + stage_c*STAGE_BYTES;
-        const uint32_t * kwp = (const uint32_t *) st + lane;
-        const uint32_t * vwp = (const uint32_t *) (st + STRIP_BYTES) + lane;
+        for (int s = s_lo; s < s_hi; ++s) {
+            if (s + NSTAGE - 1 < s_hi) {
+                issue_fast(gi, sli, stage_i, sli == 0);
+                if (++sli == G16) { sli = 0; ++gi; }
+                stage_i = stage_i + 1 == NSTAGE ? 0 : stage_i + 1;
+            } else {
+                cp_async_commit();
+            }
+            cp_async_wait_group<NSTAGE - 1>();
+            sync_split();
 
-        T_C kq;
+            const int id = gc;
+            const char * rm = rmeta + (gc & RMS)*RMETA_BYTES;
+            if (id != cur_id) {
+                if (cur_id != INT_MIN) {
+                    record_change(cur_rm, rm);
+                }
+                setup_body(rm);
+                cur_id = id;
+                cur_rm = rm;
+            }
+
+            const char * st = ring + stage_c*STAGE_BYTES;
+            const uint32_t * kwp = (const uint32_t *) st + lane;
+            const uint32_t * vwp = (const uint32_t *) (st + STRIP_BYTES) + lane;
+
+            T_C kq;
+    #pragma unroll
+            for (int c = 0; c < NTC; ++c) {
+                T_A a;
+                raw_pairs(kwp[c*WARP_SIZE], magic, a.x);
+                mma(kq, a, get_qp(c));
+            }
+
+            const half * ktok = (const half *) (st + META_KTOK);
+            const half * vsh  = (const half *) (st + META_VS);
+            const half * vzh  = (const half *) (st + META_VZ);
+            const float tok0  = __half2float(ktok[lane >> 2]);
+            const float tok1  = __half2float(ktok[(lane >> 2) + 8]);
+            const float mk0   = __half2float(mrow_h[p0c + (lane >> 2)]);
+            const float mk1   = __half2float(mrow_h[p0c + (lane >> 2) + 8]);
+
+            const float tok1_s = 0.0625f*tok1;
+            kq.x[0] = tok0  *(kq.x[0] + c_r[0])    + mk0;
+            kq.x[1] = tok0  *(kq.x[1] + c_r[1])    + mk0;
+            kq.x[2] = tok1_s*(kq.x[2] + c_r_hi[0]) + mk1;
+            kq.x[3] = tok1_s*(kq.x[3] + c_r_hi[1]) + mk1;
+
+            T_B P = softmax(kq);
+
+            const half2 vs_b0 = *(const half2 *) (vsh + 2*(lane & 3));
+            const half2 vs_b1 = *(const half2 *) (vsh + 2*(lane & 3) + 8);
+            P.x[0] = __hmul2(P.x[0], vs_b0);
+            P.x[1] = __hmul2(P.x[1], vs_b1);
+            const float2 vz_c = make_float2(__half2float(vzh[lane >> 2]), __half2float(vzh[(lane >> 2) + 8]));
+            pz[0] += kq.x[0]*vz_c.x + kq.x[2]*vz_c.y;
+            pz[1] += kq.x[1]*vz_c.x + kq.x[3]*vz_c.y;
+
+            const half2 vs_c = __halves2half2(vsh[lane >> 2], vsh[(lane >> 2) + 8]);
+            const float2 pe0 = __half22float2(__hmul2(make_half2(kq.x[0], kq.x[2]), vs_c));
+            const float2 pe1 = __half22float2(__hmul2(make_half2(kq.x[1], kq.x[3]), vs_c));
+            ps[0] += pe0.x + pe0.y;
+            ps[1] += pe1.x + pe1.y;
+    #pragma unroll
+            for (int c = 0; c < NTC; ++c) {
+                T_A a;
+                raw_pairs(vwp[c*WARP_SIZE], magic, a.x);
+                mma(acc[c], a, P);
+            }
+
+            sync_split();
+            p0c += 16;
+            if (++slc == G16) { slc = 0; ++gc; }
+            stage_c = stage_c + 1 == NSTAGE ? 0 : stage_c + 1;
+        }
+    } else {
+        // ---- lever 2: K.Q(s+1) overlapped with P.V(s); 1 barrier per strip ----
+        GGML_UNUSED_VARS(gc, slc, p0c, stage_i, stage_c);
+        // Strip t lives in ring stage (t - s_lo) & 3: its K is read in iteration t-1, its metadata and V in iteration t.
+        // The copy for strip s+2 is issued at the top of iteration s, before the barrier; it overwrites strip s-2's stage,
+        // last read in iteration s-2, which every warp has finished once it passed the barrier of iteration s-1.
+        // Record metadata of record g sits in slot g & 3 (written with g's first strip, last read 3 records later at most).
+        auto stage_ptr = [&](const int t) -> const char * { return ring + ((t - s_lo) & 3)*STAGE_BYTES; };
+        auto kq_strip = [&](const int t, T_C & kq, float & mk0, float & mk1) {
+            const uint32_t * kwp = (const uint32_t *) stage_ptr(t) + lane;
+            const int p0 = 16*t;
+            mk0 = __half2float(mrow_h[p0 + (lane >> 2)]);
+            mk1 = __half2float(mrow_h[p0 + (lane >> 2) + 8]);
 #pragma unroll
-        for (int c = 0; c < NTC; ++c) {
-            T_A a;
-            raw_pairs(kwp[c*WARP_SIZE], magic, a.x);
-            mma(kq, a, get_qp(c));
-        }
-
-        const half * ktok = (const half *) (st + META_KTOK);
-        const half * vsh  = (const half *) (st + META_VS);
-        const half * vzh  = (const half *) (st + META_VZ);
-        const float tok0  = __half2float(ktok[lane >> 2]);
-        const float tok1  = __half2float(ktok[(lane >> 2) + 8]);
-        const float mk0   = __half2float(mrow_h[p0c + (lane >> 2)]);
-        const float mk1   = __half2float(mrow_h[p0c + (lane >> 2) + 8]);
-
-        const float tok1_s = 0.0625f*tok1;
-        kq.x[0] = tok0  *(kq.x[0] + c_r[0])    + mk0;
-        kq.x[1] = tok0  *(kq.x[1] + c_r[1])    + mk0;
-        kq.x[2] = tok1_s*(kq.x[2] + c_r_hi[0]) + mk1;
-        kq.x[3] = tok1_s*(kq.x[3] + c_r_hi[1]) + mk1;
-
-        T_B P = softmax(kq);
-
-        const half2 vs_b0 = *(const half2 *) (vsh + 2*(lane & 3));
-        const half2 vs_b1 = *(const half2 *) (vsh + 2*(lane & 3) + 8);
-        P.x[0] = __hmul2(P.x[0], vs_b0);
-        P.x[1] = __hmul2(P.x[1], vs_b1);
-        const float2 vz_c = make_float2(__half2float(vzh[lane >> 2]), __half2float(vzh[(lane >> 2) + 8]));
-        pz[0] += kq.x[0]*vz_c.x + kq.x[2]*vz_c.y;
-        pz[1] += kq.x[1]*vz_c.x + kq.x[3]*vz_c.y;
-
-        const half2 vs_c = __halves2half2(vsh[lane >> 2], vsh[(lane >> 2) + 8]);
-        const float2 pe0 = __half22float2(__hmul2(make_half2(kq.x[0], kq.x[2]), vs_c));
-        const float2 pe1 = __half22float2(__hmul2(make_half2(kq.x[1], kq.x[3]), vs_c));
-        ps[0] += pe0.x + pe0.y;
-        ps[1] += pe1.x + pe1.y;
+            for (int c = 0; c < NTC; ++c) {
+                T_A a;
+                raw_pairs(kwp[c*WARP_SIZE], magic, a.x);
+                mma(kq, a, get_qp(c));
+            }
+        };
+        auto kq_scale = [&](const int t, T_C & kq, const float mk0, const float mk1) {
+            const half * ktok = (const half *) (stage_ptr(t) + META_KTOK);
+            const float tok0  = __half2float(ktok[lane >> 2]);
+            const float tok1  = __half2float(ktok[(lane >> 2) + 8]);
+            const float tok1_s = 0.0625f*tok1;
+            kq.x[0] = tok0  *(kq.x[0] + c_r[0])    + mk0;
+            kq.x[1] = tok0  *(kq.x[1] + c_r[1])    + mk0;
+            kq.x[2] = tok1_s*(kq.x[2] + c_r_hi[0]) + mk1;
+            kq.x[3] = tok1_s*(kq.x[3] + c_r_hi[1]) + mk1;
+        };
+        // softmax(s) + the per-strip V scale / zero bookkeeping; returns P for strip s
+        auto p_strip = [&](const int t, T_C & kq) -> T_B {
+            const char * st = stage_ptr(t);
+            const half * vsh = (const half *) (st + META_VS);
+            const half * vzh = (const half *) (st + META_VZ);
+            T_B P = softmax(kq);
+            const half2 vs_b0 = *(const half2 *) (vsh + 2*(lane & 3));
+            const half2 vs_b1 = *(const half2 *) (vsh + 2*(lane & 3) + 8);
+            P.x[0] = __hmul2(P.x[0], vs_b0);
+            P.x[1] = __hmul2(P.x[1], vs_b1);
+            const float2 vz_c = make_float2(__half2float(vzh[lane >> 2]), __half2float(vzh[(lane >> 2) + 8]));
+            pz[0] += kq.x[0]*vz_c.x + kq.x[2]*vz_c.y;
+            pz[1] += kq.x[1]*vz_c.x + kq.x[3]*vz_c.y;
+            const half2 vs_c = __halves2half2(vsh[lane >> 2], vsh[(lane >> 2) + 8]);
+            const float2 pe0 = __half22float2(__hmul2(make_half2(kq.x[0], kq.x[2]), vs_c));
+            const float2 pe1 = __half22float2(__hmul2(make_half2(kq.x[1], kq.x[3]), vs_c));
+            ps[0] += pe0.x + pe0.y;
+            ps[1] += pe1.x + pe1.y;
+            return P;
+        };
+        auto pv_strip = [&](const int t, const T_B & P) {
+            const uint32_t * vwp = (const uint32_t *) (stage_ptr(t) + STRIP_BYTES) + lane;
 #pragma unroll
-        for (int c = 0; c < NTC; ++c) {
-            T_A a;
-            raw_pairs(vwp[c*WARP_SIZE], magic, a.x);
-            mma(acc[c], a, P);
-        }
+            for (int c = 0; c < NTC; ++c) {
+                T_A a;
+                raw_pairs(vwp[c*WARP_SIZE], magic, a.x);
+                mma(acc[c], a, P);
+            }
+        };
+        // strip -> record id / slot pointer (G16 strips per record, body starts at sb0)
+        auto rec_of = [&](const int t) -> int { return (16*t - kv.S) / kv.G; };
+        auto rm_of  = [&](const int g) -> const char * { return rmeta + (g & RMS)*RMETA_BYTES; };
 
-        sync_split();
-        p0c += 16;
-        if (++slc == G16) { slc = 0; ++gc; }
-        stage_c = stage_c + 1 == NSTAGE ? 0 : stage_c + 1;
+        if (s_lo < s_hi) {
+            for (int i = 0; i < 2; ++i) { // strips s_lo, s_lo + 1
+                if (s_lo + i < s_hi) {
+                    issue_fast(gi, sli, (i & 3), i == 0 || sli == 0);
+                    if (++sli == G16) { sli = 0; ++gi; }
+                } else {
+                    cp_async_commit();
+                }
+            }
+            cp_async_wait_group<1>();
+            sync_split();
+            cur_id = rec_of(s_lo);
+            cur_rm = rm_of(cur_id);
+            setup_body(cur_rm);
+            T_C kq;
+            float mk0, mk1;
+            kq_strip(s_lo, kq, mk0, mk1);
+            kq_scale(s_lo, kq, mk0, mk1);
+
+            for (int s = s_lo; s < s_hi; ++s) {
+                if (s + 2 < s_hi) {
+                    issue_fast(gi, sli, (s + 2 - s_lo) & 3, sli == 0);
+                    if (++sli == G16) { sli = 0; ++gi; }
+                } else {
+                    cp_async_commit();
+                }
+                cp_async_wait_group<1>(); // strips <= s+1 landed (this thread's copies)
+                sync_split();             // ... and every thread's
+
+                const T_B P = p_strip(s, kq);
+                if (s + 1 < s_hi) {
+                    const int g1 = rec_of(s + 1);
+                    T_C kq1;
+                    float mk0n, mk1n;
+                    if (g1 == cur_id) {
+                        // independent accumulators: the scheduler interleaves the two HMMA streams
+                        const uint32_t * kwp = (const uint32_t *) stage_ptr(s + 1) + lane;
+                        const uint32_t * vwp = (const uint32_t *) (stage_ptr(s) + STRIP_BYTES) + lane;
+                        const int p0 = 16*(s + 1);
+                        mk0n = __half2float(mrow_h[p0 + (lane >> 2)]);
+                        mk1n = __half2float(mrow_h[p0 + (lane >> 2) + 8]);
+#pragma unroll
+                        for (int c = 0; c < NTC; ++c) {
+                            T_A ak, av;
+                            raw_pairs(kwp[c*WARP_SIZE], magic, ak.x);
+                            mma(kq1, ak, get_qp(c));
+                            raw_pairs(vwp[c*WARP_SIZE], magic, av.x);
+                            mma(acc[c], av, P);
+                        }
+                    } else {
+                        pv_strip(s, P);
+                        const char * rm1 = rm_of(g1);
+                        record_change(cur_rm, rm1);
+                        setup_body(rm1);
+                        cur_id = g1;
+                        cur_rm = rm1;
+                        kq_strip(s + 1, kq1, mk0n, mk1n);
+                    }
+                    kq_scale(s + 1, kq1, mk0n, mk1n);
+                    kq = kq1;
+                } else {
+                    pv_strip(s, P);
+                }
+            }
+        }
     }
 
     if (cur_id != INT_MIN) {
@@ -658,6 +800,7 @@ static bool launch_lev(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const
     switch (lev) {
         case 0: launch<W, 2, rot, 0>(ctx, dst); return true;
         case 1: launch<W, 2, rot, LEV_QP_SMEM>(ctx, dst); return true;
+        case 3: launch<W, 4, rot, LEV_QP_SMEM | LEV_PIPE>(ctx, dst); return true;
         default: return false;
     }
 }
@@ -684,7 +827,7 @@ bool ggml_cuda_fattn_sj_kvarn_pipe_try(ggml_backend_cuda_context & ctx, ggml_ten
     }
     const int W = (6*n_q + 7)/8; // 4->3, 5->4, 6->5, 7/8->6
     using namespace fattn_sj_kvarn_pipe;
-    if (smem_bytes(W, 2, lev) > ggml_cuda_info().devices[ctx.device].smpbo) {
+    if (smem_bytes(W, (lev & LEV_PIPE) ? 4 : 2, lev) > ggml_cuda_info().devices[ctx.device].smpbo) {
         return false;
     }
     switch (W) {
