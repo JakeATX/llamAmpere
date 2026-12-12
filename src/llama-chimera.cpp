@@ -214,8 +214,19 @@ void llama_model_base::chimera_setup() {
     chimera.dp = std::move(dp);
     chimera.on = true;
     llama_chimera_set_active();
-    LLAMA_LOG_INFO("%s: [CHIMERA] LLAMA_TSPLIT_CHIMERA=%s: %d of %d layers data-parallel (rows split by sequence over 2 cards), the rest tensor-split\n",
-            __func__, spec, n_dp, n);
+    {
+        std::string ranges;
+        for (int il = 0; il < n; ) {
+            if (!chimera.dp[il]) { ++il; continue; }
+            int jl = il;
+            while (jl < n && chimera.dp[jl]) { ++jl; }
+            ranges += format("%s[%d,%d)", ranges.empty() ? "" : " ", il, jl);
+            il = jl;
+        }
+        // WARN level on purpose: llama-perplexity and the server drop the INFO lines of the loader (engagement proof, must always show)
+        LLAMA_LOG_WARN("%s: [CHIMERA] ENGAGED LLAMA_TSPLIT_CHIMERA=%s: %d of %d layers data-parallel, mirrored layer ranges %s (sequence s runs on card s&1), the rest tensor-split\n",
+                __func__, spec, n_dp, n, ranges.c_str());
+    }
 }
 
 // the originals of the DP layers sit on card 0 (split state NONE, see llama_meta_device_get_split_state); every weight
@@ -303,7 +314,8 @@ void llama_model_base::chimera_make_twins() {
             }
         }
     }
-    LLAMA_LOG_INFO("%s: [CHIMERA] %zu weights (%.1f MiB) copied to card 1 for the data-parallel layers\n", __func__, pairs.size(), bytes / 1048576.0);
+    LLAMA_LOG_WARN("%s: [CHIMERA] twin weights: %zu tensors, originals on card 0 %.1f MiB, copies on card 1 %.1f MiB (twin buffer %.1f MiB, %s)\n", __func__,
+            pairs.size(), bytes / 1048576.0, bytes / 1048576.0, ggml_backend_buffer_get_size(chimera.twin_buf.get()) / 1048576.0, no_alloc() ? "dry run, placeholders" : "allocated");
 }
 
 // ---- graph: the data-parallel block --------------------------------------------------------------------------------------
@@ -358,6 +370,16 @@ ggml_tensor * llm_graph_context::build_chimera_block(ggml_tensor * x, int il0, i
     // run never has to grow the buffers (and --fit sees the real peak). Both passes then take all rows and the merges are added
     const bool reserve = is_reserve;
     const int64_t ns[2] = { reserve ? n_all : chimera_n0, reserve ? n_all : n_all - chimera_n0 };
+    if (!reserve) {
+        // unconditional engagement proof at run time: the per-card row split of the first few distinct ubatches
+        static std::atomic<int> n_logged{0};
+        static std::atomic<int64_t> last_key{-1};
+        const int64_t key = n_all * 65536 + chimera_n0;
+        if (n_logged.load() < 6 && last_key.exchange(key) != key && n_logged.fetch_add(1) < 6) {
+            LLAMA_LOG_WARN("%s: [CHIMERA] run: layers [%d,%d) data-parallel, ubatch rows %lld: card 0 gets %lld rows, card 1 gets %lld rows\n", __func__,
+                    il0, il1, (long long) n_all, (long long) ns[0], (long long) ns[1]);
+        }
+    }
     ggml_tensor * merged[2] = { nullptr, nullptr };
     int64_t off = 0;
     for (int p = 0; p < 2; ++p) {
