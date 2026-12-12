@@ -397,8 +397,10 @@ public:
     // set when the cells of the ubatch are not contiguous / at graph reserve: the whole-ubatch gather is shared between the passes
     struct hydra_full_gather {
         int64_t n_seqs = 0;
-        std::unordered_map<const ggml_tensor *, ggml_tensor *> gathered;      // cache tensor -> {state_size, n_seqs} states of the ubatch
-        std::unordered_map<const ggml_tensor *, ggml_tensor *> gathered_conv; // conv cache tensor -> {state_size, n_seqs} via s_copy_conv
+        // keyed by (base tensor, view_offs) so distinct slices of cache_s2_l (s vs s_ckpt) never collide,
+        // while identical per-pass views (e.g. conv_rollback view of cache_r_l) share one gather
+        std::map<std::pair<const ggml_tensor *, size_t>, ggml_tensor *> gathered;
+        std::map<std::pair<const ggml_tensor *, size_t>, ggml_tensor *> gathered_conv;
     };
     std::shared_ptr<hydra_full_gather> hydra_full;
     uint32_t head_eff() const;

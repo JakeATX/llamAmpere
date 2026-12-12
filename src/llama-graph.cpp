@@ -10961,8 +10961,12 @@ ggml_tensor * llm_graph_context::build_rs(
     // the first pass to ask gathers the states of the WHOLE ubatch and copies the extras/older planes once (so every read
     // happens before any write), then each pass takes its sequences' rows of that gather
     if (inp->hydra_full != nullptr) {
-        // key on base tensor so per-pass views (e.g. conv_rollback view in delta-net-base.cpp) share one gather
-        const ggml_tensor * gather_key = s->view_src != nullptr ? s->view_src : s;
+        // key on (base tensor, view_offs) so s_l and s_ckpt_l (distinct offsets of cache_s2_l) never collide,
+        // while identical per-pass views (e.g. conv_rollback view in delta-net-base.cpp) share one gather
+        const std::pair<const ggml_tensor *, size_t> gather_key = {
+            s->view_src != nullptr ? s->view_src : s,
+            s->view_src != nullptr ? s->view_offs : (size_t) 0,
+        };
         ggml_tensor *& all = inp->hydra_full->gathered[gather_key];
         if (all == nullptr) {
             ggml_tensor * states_h = nullptr;
@@ -11067,7 +11071,10 @@ ggml_tensor * llm_graph_context::build_rs_conv(
     }
     const auto * kv_state = inp->mctx;
     if (inp->hydra_full != nullptr) {
-        const ggml_tensor * gather_key = s->view_src != nullptr ? s->view_src : s;
+        const std::pair<const ggml_tensor *, size_t> gather_key = {
+            s->view_src != nullptr ? s->view_src : s,
+            s->view_src != nullptr ? s->view_offs : (size_t) 0,
+        };
         ggml_tensor *& all = inp->hydra_full->gathered_conv[gather_key];
         if (all == nullptr) {
             all = build_rs(s, inp->s_copy_conv, inp->s_copy_conv_main, state_size, (int32_t) inp->hydra_full->n_seqs,
