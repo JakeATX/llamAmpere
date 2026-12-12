@@ -401,7 +401,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     ggml_type type_k_swa = type_k;
     ggml_type type_v_swa = type_v;
     // SJ-KVaRN on both halves: models other than Inkling and the Inkling DSpark drafter (INKKV above) seal the
-    // full-attention half and keep bounded, unsealed SJ staging slots on the SWA half (256- or 512-channel heads).
+    // full-attention half and keep bounded, unsealed SJ staging slots on the SWA half (256- or 512-channel heads; 128-channel
+    // heads as head pairs, see llama_kv_cache).
     const bool sj_both = sj_kvarn.enabled() && model.arch != LLM_ARCH_INKLING2 && model.arch != LLM_ARCH_INKLING2_LOOP &&
             model.arch != LLM_ARCH_DFLASH;
     if (sj_both && (has_swa_mid || base_ring)) {

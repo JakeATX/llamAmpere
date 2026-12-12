@@ -5498,7 +5498,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             ggml_tensor * desc = sj_kvarn_pending.desc;
             GGML_ASSERT(desc->ne[1] == ns && k->ne[3] == v->ne[3] && k->ne[3] >= ns &&
                     (ragged ? q->ne[3] == 1 && kq_mask->ne[3] == 1 : q->ne[3] == ns && kq_mask->ne[3] == ns));
-            const int group = sj_kvarn_pending.body->op_params[7] == GGML_TYPE_TURBO4_0 ? 128 : 256;
+            const int group = sj_kvarn_pending.rot_group ? sj_kvarn_pending.rot_group :
+                    sj_kvarn_pending.body->op_params[7] == GGML_TYPE_TURBO4_0 ? 128 : 256;
             const bool fused_rot = sj_kvarn_pending.fused_rot;
             ggml_tensor * wush_ao = sj_kvarn_pending.wush_ao; // EXPERIMENTAL WUSH-KV layer (fused_rot is off then)
             const bool inksj = sj_kvarn_pending.inksj;
@@ -5730,7 +5731,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur->src[7] = sj_kvarn_pending.selected;
             ggml_flash_attn_ext_set_sj_kvarn(cur, sj_kvarn_pending.body, sj_kvarn_pending.desc,
                     sj_kvarn_pending.bits_k, sj_kvarn_pending.bits_v, (int32_t) n_kv_pad);
-            const int group = sj_kvarn_pending.body->op_params[7] == GGML_TYPE_TURBO4_0 ? 128 : 256;
+            const int group = sj_kvarn_pending.rot_group ? sj_kvarn_pending.rot_group :
+                    sj_kvarn_pending.body->op_params[7] == GGML_TYPE_TURBO4_0 ? 128 : 256;
             const bool fused_rot = sj_kvarn_pending.fused_rot;
             ggml_tensor * wush_ao = sj_kvarn_pending.wush_ao;
             const bool inksj = sj_kvarn_pending.inksj;
@@ -5761,9 +5763,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             }
         } else if (sj_swa_plain_attn) {
             // SJSWAPLAIN: a plain FA node over rotated q8_0 rows; V is rotated, so un-rotate the output
+            const int group = sj_kvarn_pending.rot_group ? sj_kvarn_pending.rot_group : 256;
             sj_kvarn_pending = {};
             if (!ggml_is_contiguous(cur)) { cur = ggml_cont(ctx0, cur); }
-            cur = ggml_turbo_wht(ctx0, cur, 1, 256, nullptr);
+            cur = ggml_turbo_wht(ctx0, cur, 1, group, nullptr);
         }
 
         if (lsa_fa_sel != nullptr && kq_mask == lsa_fa_m3) {
@@ -9389,6 +9392,109 @@ ggml_tensor * llm_graph_context::build_attn_lsa_fast(
     return m;
 }
 
+// SJ-KVaRN head pairs (INKKV, generalized by SJKV128): 128-wide K/V heads live in an SJ-KVaRN cache as 256-wide heads,
+// KV head 2i in lanes [0, 128) and 2i+1 in [128, 256) of pair head i (the same bytes per token; see llama_kv_cache).
+// Q head 2g*i + c (g = q heads per 128-wide KV head) is padded to [q, 0] for c < g and [0, q] for c >= g, so every
+// logit is the 128-wide one (the zero half meets the other head) and the mask, sinks and q head order are unchanged;
+// the kernels see GQA ratio 2g over Hkv/2 heads. Shared by the Inkling builder (build_attn_sj_pair) and the generic
+// build_attn below.
+static ggml_tensor * llm_graph_sj_pair_pack_q(ggml_context * ctx0, ggml_tensor * q_cur, int64_t Hkv) {
+    const int64_t dh = q_cur->ne[0];
+    const int64_t H  = q_cur->ne[1];
+    const int64_t T  = q_cur->ne[2];
+    GGML_ASSERT(dh == 128 && Hkv % 2 == 0 && H % Hkv == 0 && q_cur->ne[3] == 1);
+    const int64_t g = H/Hkv; // q heads per KV head
+    const int64_t P = Hkv/2; // 256-wide pair heads
+    static const bool qpack2 = [] {
+        const char * e = getenv("LLAMA_INKKV_QPACK");
+        return !(e && *e && atoi(e) == 0);
+    }();
+    if (qpack2 && q_cur->type == GGML_TYPE_F32 && q_cur->nb[0] == sizeof(float)) {
+        // two kernels instead of fill + 3 concats: W = [0, q, 0] per head (pad), then packed head (c, side s) is the
+        // 256 lanes of W starting at lane 128*(1 - s), one strided view over W made contiguous (an exact copy).
+        // LLAMA_INKKV_QPACK=0: the concat form below
+        const size_t es = sizeof(float);
+        ggml_tensor * q4 = ggml_view_4d(ctx0, q_cur, dh, 1, H, T, q_cur->nb[1], q_cur->nb[1], q_cur->nb[2], 0);
+        ggml_tensor * w  = ggml_pad_ext(ctx0, q4, 0, 0, 1, 1, 0, 0, 0, 0);                        // [128, 3, H, T]
+        ggml_tensor * q  = ggml_view_4d(ctx0, w, 2*dh, g, 2, P*T, 3*dh*es, (3*dh*g - dh)*es, 6*dh*g*es, dh*es);
+        return ggml_reshape_3d(ctx0, ggml_cont(ctx0, q), 2*dh, H, T);
+    }
+    const size_t hs = q_cur->nb[1];
+    ggml_tensor * qe = ggml_view_4d(ctx0, q_cur, dh, g, P, T, hs, 2*g*hs, q_cur->nb[2], 0);
+    ggml_tensor * qo = ggml_view_4d(ctx0, q_cur, dh, g, P, T, hs, 2*g*hs, q_cur->nb[2], g*hs);
+    ggml_tensor * z  = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, q_cur->type, dh, g, P, T), 0.0f);
+    ggml_tensor * q  = ggml_concat(ctx0, ggml_concat(ctx0, qe, z, 0), ggml_concat(ctx0, z, qo, 0), 1); // [256, 2g, P, T]
+    return ggml_reshape_3d(ctx0, q, 2*dh, H, T);
+}
+
+// the attention output [256*H, T] of packed q heads -> [128*H, T]: packed head 2g*i + c keeps lanes [0, 128) for c < g
+// and [128, 256) for c >= g
+static ggml_tensor * llm_graph_sj_pair_unpack(ggml_context * ctx0, ggml_tensor * cur, int64_t H, int64_t Hkv) {
+    const int64_t dh = 128;
+    GGML_ASSERT(Hkv % 2 == 0 && H % Hkv == 0 && ggml_nelements(cur) % (2*dh*H) == 0);
+    const int64_t g = H/Hkv;
+    const int64_t P = Hkv/2;
+    const int64_t T = ggml_nelements(cur)/(2*dh*H);
+    if (!ggml_is_contiguous(cur)) {
+        cur = ggml_cont(ctx0, cur);
+    }
+    const size_t es = ggml_element_size(cur);
+    ggml_tensor * oe = ggml_view_4d(ctx0, cur, dh, g, P, T, 2*dh*es, 2*g*2*dh*es, H*2*dh*es, 0);
+    ggml_tensor * oo = ggml_view_4d(ctx0, cur, dh, g, P, T, 2*dh*es, 2*g*2*dh*es, H*2*dh*es, g*2*dh*es + dh*es);
+    return ggml_reshape_2d(ctx0, ggml_concat(ctx0, oe, oo, 1), dh*H, T);
+}
+
+// SJKV128 decode split (build_attn): pair nodes of at most 8 rows per KV stream (on average over streams) run as two GQA-g
+// nodes, one per half; those nodes carry neither the pair-packed marker nor the D128 marker, so any g (odd too) is fine.
+// LLAMA_SJKV_PAIR_SPLIT=0 = off (one GQA-2g node, the general tile build).
+// Only where it helps: the packed ratio 2g is past the decode kernels' 8 head columns and g is within them (g 5..8); at g <= 4
+// the packed node already takes those kernels in one pass over the records, above 8 the halves would still take the tile build.
+static bool llm_graph_sj_pair_split_applies(const ggml_tensor * q, int64_t g, size_t n_kv_streams) {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SJKV_PAIR_SPLIT");
+        return !(e && *e && atoi(e) == 0);
+    }();
+    return on && 2*g > 8 && g <= 8 && q->ne[2] <= 8*(int64_t) std::max<size_t>(1, n_kv_streams);
+}
+
+// INKPREFILL (ggml-inksjd128.h): tell the backend the heads of the SJ-KVaRN FA node(s) behind cur are packed D128 pairs
+// (CUDA runs prompt batches at D 128). One FA node per KV stream: multi-stream builds join them with CONCAT. kunrot =
+// LLAMA_INKKV_KUNROT (Inkling only): fused KUNROT nodes (flagged) get the D128 marker too (its expand then skips the K
+// un-rotate); unfused KUNROT nodes (no KUNROT flag: the graph skipped the Q WHT) get it with the K-plain bit.
+// basis128: SJKV128 pairs (128-point block rotation): Q, K and V share the cache basis per half (ggml-inksjd128.h)
+static void llm_graph_sj_pair_mark_d128(ggml_tensor * cur, bool kunrot, bool basis128 = false) {
+    std::vector<ggml_tensor *> todo = { cur };
+    for (int n = 0; !todo.empty() && n < 64; ++n) {
+        ggml_tensor * t = todo.back();
+        todo.pop_back();
+        if (!t) {
+            continue;
+        }
+        if (t->op == GGML_OP_FLASH_ATTN_EXT) {
+            const bool unfused_kplain = kunrot && t->src[6] != nullptr &&
+                    ggml_flash_attn_ext_get_sj_kvarn_rot(t) != 256 && !ggml_flash_attn_ext_is_sj_kunrot(t);
+            if (t->src[6] != nullptr && t->src[0] != nullptr && t->src[0]->ne[3] == 1 &&
+                    ggml_flash_attn_ext_get_sj_kvarn_streams(t, nullptr, 0) == 0 &&
+                    (t->op_params[GGML_INK_SJ_D128_PARAM] & ~GGML_INKSJ_KUNROT_BIT) == 0 &&
+                    (!kunrot || ggml_flash_attn_ext_is_sj_kunrot(t) || unfused_kplain)) {
+                ggml_flash_attn_ext_set_ink_sj_d128(t);
+                if (unfused_kplain) {
+                    ggml_flash_attn_ext_set_ink_sj_d128_kplain(t);
+                }
+                if (basis128) {
+                    GGML_ASSERT(ggml_flash_attn_ext_get_sj_kvarn_rot(t) == 0);
+                    ggml_flash_attn_ext_set_ink_sj_d128_basis128(t);
+                }
+            }
+        } else if (t->op == GGML_OP_CONCAT) {
+            todo.push_back(t->src[0]);
+            todo.push_back(t->src[1]);
+        } else if (n < 16) {
+            todo.push_back(t->src[0]); // reshape / permute / cont between the node and cur
+        }
+    }
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * wo,
@@ -9418,6 +9524,26 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto * mctx_cur = inp->mctx;
 
     const bool is_sj_kvarn = inp->self_sj_kvarn_desc != nullptr;
+
+    // SJKV128: an SJ-KVaRN cache stores 128-wide K/V heads as 256-wide head pairs (llama_kv_cache::sj_kvarn_pair128):
+    // pad each Q head to its half of the pair, view K/V as pair heads (KV heads 2i and 2i+1 are adjacent, so this is a
+    // reshape), run the D 256 path below unchanged, and unpack the output after the attention
+    const bool sj_pair = is_sj_kvarn && mctx_cur->sj_kvarn_pair128();
+    int64_t sj_pair_H = 0, sj_pair_Hkv = 0;
+    if (sj_pair) {
+        sj_pair_H   = q_cur->ne[1];
+        sj_pair_Hkv = k_cur->ne[1];
+        GGML_ASSERT(!cparams.training && q_cur->ne[0] == 128 && k_cur->ne[0] == 128 && v_cur->ne[0] == 128 &&
+                v_cur->ne[1] == sj_pair_Hkv && k_cur->ne[3] == 1 && v_cur->ne[3] == 1);
+        GGML_ASSERT(mctx_cur->get_sj_wush(il) == nullptr && inp->lsa_cell_pos == nullptr && inp->lsa_streams.empty() &&
+                "SJ-KVaRN head pairs: no WUSH transforms or LSA (refused at context creation)");
+        if (!ggml_is_contiguous(q_cur)) { q_cur = ggml_cont(ctx0, q_cur); }
+        q_cur = llm_graph_sj_pair_pack_q(ctx0, q_cur, sj_pair_Hkv);
+        cb(q_cur, "q_sj_pair", il);
+        k_cur = ggml_reshape_3d(ctx0, ggml_is_contiguous(k_cur) ? k_cur : ggml_cont(ctx0, k_cur), 256, sj_pair_Hkv/2, k_cur->ne[2]);
+        v_cur = ggml_reshape_3d(ctx0, ggml_is_contiguous(v_cur) ? v_cur : ggml_cont(ctx0, v_cur), 256, sj_pair_Hkv/2, v_cur->ne[2]);
+    }
+
     ggml_tensor * q_lsa = q_cur; // LSA on SJ-KVaRN: the index map reads q/k before the SJ-KVaRN rotation
     ggml_tensor * k_lsa = k_cur;
     ggml_tensor * v_lsa = v_cur; // LLAMA_LSA_COMP=2 on SJ-KVaRN: block means in the un-rotated basis
@@ -9433,7 +9559,10 @@ ggml_tensor * llm_graph_context::build_attn(
         inp->lsa_cell_pos == nullptr && inp->lsa_streams.empty() && inp->lsa_kq_mask == nullptr &&
         !cparams.training && cparams.flash_attn && kq_b == nullptr && llm_sj_swa_plain_enabled() &&
         llm_sj_swa_plain_type_ok(mctx_cur->type_k(), mctx_cur->type_v());
-    const bool sj_kvarn_fused_rot = is_sj_kvarn && !sj_swa_plain && sj_wush == nullptr &&
+    // SJKV128: head pairs rotate each 128-wide half on its own (block-diagonal 128-point transform, ggml_turbo_wht group
+    // 128): a 256-point Hadamard would mix the two heads' channels before the 4-bit codec, and Q keeps its zero half in
+    // the rotated basis. The in-node (fused) Q/output rotation is 256-point only, so pair nodes rotate in the graph.
+    const bool sj_kvarn_fused_rot = is_sj_kvarn && !sj_swa_plain && sj_wush == nullptr && !sj_pair &&
         mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 && ggml_sj_kvarn_fused_rot_enabled();
     if (is_sj_kvarn) {
         GGML_ASSERT(!mctx_cur->sj_kvarn_kunrot() && "LLAMA_INKKV_KUNROT: Inkling pair path only");
@@ -9442,7 +9571,7 @@ ggml_tensor * llm_graph_context::build_attn(
         if (!sj_kvarn_fused_rot && !ggml_is_contiguous(q_cur)) { q_cur = ggml_cont(ctx0, q_cur); }
         if (!ggml_is_contiguous(k_cur)) { k_cur = ggml_cont(ctx0, k_cur); }
         if (!ggml_is_contiguous(v_cur)) { v_cur = ggml_cont(ctx0, v_cur); }
-        const int group = mctx_cur->get_sj_kvarn().body_type == GGML_TYPE_TURBO4_0 ? 128 : 256;
+        const int group = mctx_cur->sj_kvarn_rot_group();
         if (sj_wush) {
             q_cur = llm_graph_sj_wush_apply(ctx0, q_cur, sj_wush->aq);
             k_cur = llm_graph_sj_wush_apply(ctx0, k_cur, sj_wush->ak);
@@ -9526,6 +9655,8 @@ ggml_tensor * llm_graph_context::build_attn(
                 sj_kvarn_pending.stream_ids   = &inp->sj_kvarn_streams;
                 sj_kvarn_pending.wush_ao = sj_wush ? sj_wush->ao : nullptr;
                 sj_kvarn_pending.n_kv = mctx_cur->get_n_kv();
+                sj_kvarn_pending.inksj = sj_pair; // SJKV128: pair-packed Q (ggml-inksj.h), zero half kept by the 128-point rotation
+                sj_kvarn_pending.rot_group = mctx_cur->sj_kvarn_rot_group();
             }
         }
 
@@ -9541,6 +9672,7 @@ ggml_tensor * llm_graph_context::build_attn(
             v = llm_sj_swa_plain_rows(ctx0, v, n_kv);
             sj_kvarn_pending = {};
             sj_kvarn_pending.swa_plain = true;
+            sj_kvarn_pending.rot_group = mctx_cur->sj_kvarn_rot_group();
             if (mctx_cur->sj_swa_plain_first_use(0)) {
                 LLAMA_LOG_INFO("%s: SJSWAPLAIN engaged: SJ-KVaRN sliding-window layers attend as plain FA nodes "
                         "(Q rotated, output un-rotated, n_kv %lld of %lld slots now; LLAMA_SJ_SWA_PLAIN=0 to disable)\n",
@@ -9564,6 +9696,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * cur_all = nullptr;
     // ns == 1 under LLAMA_LSA_MULTI=1: the one input set addresses its sequence's caches (no-op otherwise)
     llama_lsa_stream_scope lsa_scope_one(inp->lsa_streams.empty() ? inp->lsa_stream : llama_lsa_stream());
+    bool sj_split = false; // SJKV128 decode split taken (no D128 marker on its GQA-g nodes)
     for (int64_t lsa_u = 0; lsa_u < lsa_n_units; ++lsa_u) {
         ggml_tensor * lsa_mask_u = nullptr;
         std::unique_ptr<llama_lsa_stream_scope> lsa_scope_u;
@@ -9709,7 +9842,39 @@ ggml_tensor * llm_graph_context::build_attn(
             // no LSE at >= 128 rows on any SJ-KVaRN body (the expand-to-f16 prefill path would take it and writes none)
             lsa_lse_req = lsa_comp && !vk_pending && lcfg.comp_fast && lsa_means_ok && q->ne[2] <= lcfg.comp_max_t &&
                     !(is_sj_kvarn && q->ne[2] >= 128);
-            cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, lsa_n_kv_max, kq_scale, il);
+            if (sj_pair && llm_graph_sj_pair_split_applies(q, sj_pair_H/sj_pair_Hkv, inp->sj_kvarn_n_kv_streams.size()) && kq_b == nullptr &&
+                    sinks == nullptr && kv_rows == nullptr && v_mla == nullptr && !lsa_applied && lsa_n_units == 1 && !lsa_lse_req) {
+                // SJKV128 decode split: the packed node has GQA 2g over the pair heads (12 on Nanbeige, 16 on Mellum), past
+                // the decode kernels' head-column limit (8), so it falls to the general tile build that walks the records
+                // once per 8-column group. Two nodes, each with the g q heads of one half ([q, 0] or [0, q]), are GQA g
+                // over the same records and take the fast decode kernels; the outputs join back in packed head order.
+                const int64_t P  = sj_pair_Hkv/2;
+                const int64_t g  = q->ne[1]/(2*P);
+                const int64_t T  = q->ne[2];
+                ggml_tensor * q4 = ggml_reshape_4d(ctx0, ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q), q->ne[0], 2*g, P, T);
+                const auto pending = sj_kvarn_pending;
+                ggml_tensor * o[2];
+                for (int side = 0; side < 2; ++side) {
+                    ggml_tensor * qs = ggml_view_4d(ctx0, q4, q4->ne[0], g, P, T, q4->nb[1], q4->nb[2], q4->nb[3], side*g*q4->nb[1]);
+                    qs = ggml_reshape_3d(ctx0, ggml_cont(ctx0, qs), q4->ne[0], g*P, T);
+                    sj_kvarn_pending = pending; // build_attn_mha consumes it: both nodes read the same records
+                    sj_kvarn_pending.inksj = false; // one kind of padded head per node: not the [q, 0] / [0, q] pair-packed marker
+                    ggml_tensor * os = build_attn_mha(qs, k, v, nullptr, kq_mask, nullptr, nullptr, nullptr, lsa_n_kv_max, kq_scale, il);
+                    o[side] = ggml_reshape_4d(ctx0, ggml_is_contiguous(os) ? os : ggml_cont(ctx0, os), q4->ne[0], g, P, T);
+                }
+                cur = ggml_reshape_2d(ctx0, ggml_concat(ctx0, o[0], o[1], 1), q4->ne[0]*2*g*P, T);
+                sj_split = true;
+                // once per log-once epoch: the fit probes run muted and start a new epoch when they end, so the real
+                // context prints this at default verbosity (a process-wide one-shot was used up by the muted probe)
+                static std::atomic<int> told{-1};
+                const int epoch = ggml_log_once_epoch();
+                if (told.exchange(epoch) != epoch) {
+                    LLAMA_LOG_WARN("%s: SJKV128 decode split engaged: %lld-row pair nodes run as two GQA-%lld nodes "
+                            "(LLAMA_SJKV_PAIR_SPLIT=0 = off)\n", __func__, (long long) T, (long long) g);
+                }
+            } else {
+                cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, lsa_n_kv_max, kq_scale, il);
+            }
             ggml_tensor * lse = lsa_lse;
             lsa_lse     = nullptr;
             lsa_lse_req = false;
@@ -9763,12 +9928,21 @@ ggml_tensor * llm_graph_context::build_attn(
         v = v_all; // build_attn_turbo_v_out below: the cache view (one pass keeps whatever the LSA path left in v)
     }
     ggml_tensor * cur = cur_all;
+    if (sj_pair) {
+        // SJKV128: CUDA runs prompt batches of the pair heads at D 128 (ggml-inksjd128.h); back to 128-wide heads
+        if (!sj_split) {
+            llm_graph_sj_pair_mark_d128(cur, false, true);
+        }
+        cur = llm_graph_sj_pair_unpack(ctx0, cur, sj_pair_H, sj_pair_Hkv);
+    }
     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
     cb(cur, "kqv_out", il);
 
     GGML_ASSERT(sj_kvarn_pending.body == nullptr && "SJ-KVaRN cache requires the flash-attention path");
 
-    cur = build_attn_turbo_v_out(cur, v, il);
+    if (!sj_pair) { // (the 256-wide pair rows are not zero-padded 128-wide heads: no V-pad trim)
+        cur = build_attn_turbo_v_out(cur, v, il);
+    }
 
     if (inp->self_v_rot[il]) {
         cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
@@ -11705,34 +11879,12 @@ ggml_tensor * llm_graph_context::build_attn_sj_pair(
     GGML_ASSERT((k_cur == nullptr) == (v_cur == nullptr));
     GGML_ASSERT(dh == 128 && (!k_cur || (k_cur->ne[0] == dh && v_cur->ne[0] == dh && v_cur->ne[1] == Hkv)));
     GGML_ASSERT(Hkv % 2 == 0 && H % Hkv == 0 && q_cur->ne[3] == 1);
-    const int64_t g = H/Hkv; // q heads per KV head
-    const int64_t P = Hkv/2; // 256-wide cache heads: KV heads 2i (lanes [0, 128)) and 2i+1 (lanes [128, 256))
+    // 256-wide cache heads: KV heads 2i (lanes [0, 128)) and 2i+1 (lanes [128, 256))
 
     // Q: packed head 2g*i + c (= q head 2g*i + c) holds [q, 0] for c < g (KV head 2i) and [0, q] for c >= g (KV head
     // 2i+1); the zero half meets the other KV head, so every logit is the 128-wide one, and the mask, sinks and
     // output head order are unchanged (GQA ratio 2g over P heads)
-    ggml_tensor * q;
-    static const bool qpack2 = [] {
-        const char * e = getenv("LLAMA_INKKV_QPACK");
-        return !(e && *e && atoi(e) == 0);
-    }();
-    if (qpack2 && q_cur->type == GGML_TYPE_F32 && q_cur->nb[0] == sizeof(float)) {
-        // two kernels instead of fill + 3 concats: W = [0, q, 0] per head (pad), then packed head (c, side s) is the
-        // 256 lanes of W starting at lane 128*(1 - s), one strided view over W made contiguous (an exact copy).
-        // LLAMA_INKKV_QPACK=0: the concat form below
-        const size_t es = sizeof(float);
-        ggml_tensor * q4 = ggml_view_4d(ctx0, q_cur, dh, 1, H, T, q_cur->nb[1], q_cur->nb[1], q_cur->nb[2], 0);
-        ggml_tensor * w  = ggml_pad_ext(ctx0, q4, 0, 0, 1, 1, 0, 0, 0, 0);                        // [128, 3, H, T]
-        q = ggml_view_4d(ctx0, w, 2*dh, g, 2, P*T, 3*dh*es, (3*dh*g - dh)*es, 6*dh*g*es, dh*es);
-        q = ggml_reshape_3d(ctx0, ggml_cont(ctx0, q), 2*dh, H, T);
-    } else {
-        const size_t hs = q_cur->nb[1];
-        ggml_tensor * qe = ggml_view_4d(ctx0, q_cur, dh, g, P, T, hs, 2*g*hs, q_cur->nb[2], 0);
-        ggml_tensor * qo = ggml_view_4d(ctx0, q_cur, dh, g, P, T, hs, 2*g*hs, q_cur->nb[2], g*hs);
-        ggml_tensor * z  = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, q_cur->type, dh, g, P, T), 0.0f);
-        q = ggml_concat(ctx0, ggml_concat(ctx0, qe, z, 0), ggml_concat(ctx0, z, qo, 0), 1); // [256, 2g, P, T]
-        q = ggml_reshape_3d(ctx0, q, 2*dh, H, T);
-    }
+    ggml_tensor * q = llm_graph_sj_pair_pack_q(ctx0, q_cur, Hkv);
     cb(q, "q_inkkv_pack", il);
 
     // the SJ-KVaRN rotation, step for step as build_attn (llm_graph_input_attn_kv) does it
@@ -11765,39 +11917,8 @@ ggml_tensor * llm_graph_context::build_attn_sj_pair(
     ggml_tensor * cur = build_attn_mha(q, mctx_cur->get_k(ctx0, il), mctx_cur->get_v(ctx0, il), nullptr, kq_mask, nullptr, sinks,
             nullptr, 0, kq_scale, il); // [256*H, T], un-rotated
     GGML_ASSERT(sj_kvarn_pending.body == nullptr);
-    {
-        // INKPREFILL (ggml-inksjd128.h): tell the backend the heads are packed D128 pairs (CUDA runs them at D 128)
-        // (one FA node per KV stream: multi-stream builds join them with CONCAT)
-        std::vector<ggml_tensor *> todo = { cur };
-        for (int n = 0; !todo.empty() && n < 64; ++n) {
-            ggml_tensor * t = todo.back();
-            todo.pop_back();
-            if (!t) {
-                continue;
-            }
-            if (t->op == GGML_OP_FLASH_ATTN_EXT) {
-                // LLAMA_INKKV_KUNROT: fused KUNROT nodes (flagged) get the D128 marker too (its expand then skips the K
-                // un-rotate); unfused KUNROT nodes (no KUNROT flag: the graph skipped the Q WHT) get it with the
-                // K-plain bit (ggml-inksjd128.h), which only the D128 path reads
-                const bool unfused_kplain = mctx_cur->sj_kvarn_kunrot() && t->src[6] != nullptr &&
-                        ggml_flash_attn_ext_get_sj_kvarn_rot(t) != 256 && !ggml_flash_attn_ext_is_sj_kunrot(t);
-                if (t->src[6] != nullptr && t->src[0] != nullptr && t->src[0]->ne[3] == 1 &&
-                        ggml_flash_attn_ext_get_sj_kvarn_streams(t, nullptr, 0) == 0 &&
-                        (t->op_params[GGML_INK_SJ_D128_PARAM] & ~GGML_INKSJ_KUNROT_BIT) == 0 &&
-                        (!mctx_cur->sj_kvarn_kunrot() || ggml_flash_attn_ext_is_sj_kunrot(t) || unfused_kplain)) {
-                    ggml_flash_attn_ext_set_ink_sj_d128(t);
-                    if (unfused_kplain) {
-                        ggml_flash_attn_ext_set_ink_sj_d128_kplain(t);
-                    }
-                }
-            } else if (t->op == GGML_OP_CONCAT) {
-                todo.push_back(t->src[0]);
-                todo.push_back(t->src[1]);
-            } else if (n < 16) {
-                todo.push_back(t->src[0]); // reshape / permute / cont between the node and cur
-            }
-        }
-    }
+    // INKPREFILL (ggml-inksjd128.h): tell the backend the heads are packed D128 pairs (CUDA runs them at D 128)
+    llm_graph_sj_pair_mark_d128(cur, mctx_cur->sj_kvarn_kunrot());
     if (lse_out != nullptr) {
         // packed q head index == q head index, so the LSE rows are the 128-wide heads' (the rotation keeps the logits)
         GGML_ASSERT(lsa_lse != nullptr && lsa_lse->ne[0] == H);
@@ -11806,15 +11927,7 @@ ggml_tensor * llm_graph_context::build_attn_sj_pair(
     }
 
     // unpack: packed head 2g*i + c keeps lanes [0, 128) for c < g and [128, 256) for c >= g
-    if (!ggml_is_contiguous(cur)) {
-        cur = ggml_cont(ctx0, cur);
-    }
-    {
-        const size_t es = ggml_element_size(cur);
-        ggml_tensor * oe = ggml_view_4d(ctx0, cur, dh, g, P, T, 2*dh*es, 2*g*2*dh*es, H*2*dh*es, 0);
-        ggml_tensor * oo = ggml_view_4d(ctx0, cur, dh, g, P, T, 2*dh*es, 2*g*2*dh*es, H*2*dh*es, g*2*dh*es + dh*es);
-        cur = ggml_reshape_2d(ctx0, ggml_concat(ctx0, oe, oo, 1), dh*H, T);
-    }
+    cur = llm_graph_sj_pair_unpack(ctx0, cur, H, Hkv);
     cb(cur, "kqv_out", il);
     return cur;
 }

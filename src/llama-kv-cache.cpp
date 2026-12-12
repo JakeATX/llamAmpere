@@ -263,10 +263,62 @@ static thread_local bool g_kv_rot_drafter = false;
 llama_kv_rot_drafter_scope::llama_kv_rot_drafter_scope(bool on) : prev(g_kv_rot_drafter) { g_kv_rot_drafter = on; }
 llama_kv_rot_drafter_scope::~llama_kv_rot_drafter_scope() { g_kv_rot_drafter = prev; }
 
+// SJKV128: LLAMA_SJKV_PAIR128=0 turns the head-pair storage of 128-wide K/V heads off (the context then refuses them)
+bool llama_sj_kvarn_pair128_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SJKV_PAIR128");
+        return !(e && *e && atoi(e) == 0);
+    }();
+    return on;
+}
+
+// SJKV128: the SJ-KVaRN kernels, seal and rotation take 256- or 512-wide heads. A cache whose attention layers all have
+// 128-wide K and V heads and an even KV head count stores each pair of neighbouring KV heads as one 256-wide head
+// (2i in lanes [0, 128), 2i+1 in [128, 256)): the same bytes per token, one sealed record per pair, and the D 256 paths
+// serve it unchanged; the graph pads each q head to its half (llm_graph_context::build_attn). Returns this cache's own
+// hparams in that layout, or null when the cache keeps the given layout (no SJ-KVaRN, other or mixed head widths, an odd
+// KV head count: the context refuses those first; or hparams already packed by the caller, as Inkling's iSWA cache does).
+static std::unique_ptr<llama_hparams> llama_kv_cache_sj_pair128_hparams(
+        const llama_hparams & hp, const llama_sj_kvarn_config & sj, const llama_kv_cache::layer_filter_cb & filter) {
+    if (!sj.enabled() || !llama_sj_kvarn_pair128_enabled() || hp.mix_enabled) {
+        return nullptr;
+    }
+    bool any = false, any_swa = false, any_full = false;
+    for (uint32_t il = 0; il < hp.n_layer_all; ++il) {
+        if ((filter && !filter(il)) || !hp.has_kv(il) || hp.is_recr(il)) {
+            continue;
+        }
+        if (hp.n_embd_head_k(il) != 128 || hp.n_embd_head_v(il) != 128 || hp.n_head_kv(il) == 0 || hp.n_head_kv(il) % 2 != 0) {
+            return nullptr;
+        }
+        any = true;
+        (hp.is_swa(il) ? any_swa : any_full) = true;
+    }
+    if (!any) {
+        return nullptr;
+    }
+    auto res = std::make_unique<llama_hparams>(hp);
+    if (any_full) {
+        res->n_embd_head_k_full = 256;
+        res->n_embd_head_v_full = 256;
+    }
+    if (any_swa) {
+        res->n_embd_head_k_swa = 256;
+        res->n_embd_head_v_swa = 256;
+    }
+    for (uint32_t il = 0; il < hp.n_layer_all; ++il) {
+        if ((filter && !filter(il)) || !hp.has_kv(il) || hp.is_recr(il)) {
+            continue;
+        }
+        res->n_head_kv_arr[il] = hp.n_head_kv(il)/2;
+    }
+    return res;
+}
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
                      bool   no_alloc,
-      const llama_hparams & hparams,
+      const llama_hparams & hparams_in,
                 ggml_type   type_k,
                 ggml_type   type_v,
                      bool   v_trans,
@@ -289,7 +341,8 @@ llama_kv_cache::llama_kv_cache(
                      bool   is_indexer,
        ggml_backend_dev_t   dev_override,
                  uint32_t   idx_ring_rows_in) :
-    model(model), hparams(hparams), v_trans(v_trans),
+    hparams_pair128(llama_kv_cache_sj_pair128_hparams(hparams_in, sj_kvarn, filter)),
+    model(model), hparams(hparams_pair128 ? *hparams_pair128 : hparams_in), v_trans(v_trans),
     sj_kvarn(sj_kvarn), n_seq_max(n_seq_max), n_stream((unified && !sj_kvarn.enabled()) ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     idx_ring_rows(idx_ring_rows_in),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -306,6 +359,20 @@ llama_kv_cache::llama_kv_cache(
             LLAMA_LOG_WARN("%s: kv_size = %u overridden to %u to match the shared source cache\n", __func__, kv_size, size_other);
             kv_size = size_other;
         }
+    }
+
+    if (other && other->sj_kvarn_pair128()) {
+        // SJKV128: a shared-cell drafter would read the pair rows as 128-wide heads
+        throw std::runtime_error("SJ-KVaRN 128-channel head pairs: a shared-cell draft cache over this cache is not supported "
+                "(use a drafter with its own KV cache, or LLAMA_SJKV_PAIR128=0)");
+    }
+    if (hparams_pair128) {
+        uint32_t il0 = 0;
+        while (il0 + 1 < hparams_in.n_layer_all && ((filter && !filter(il0)) || !hparams_in.has_kv(il0) || hparams_in.is_recr(il0))) {
+            ++il0;
+        }
+        LLAMA_LOG_INFO("%s: SJ-KVaRN: 128-channel K/V heads stored as head pairs (%u KV heads -> %u 256-channel heads per layer; "
+                "LLAMA_SJKV_PAIR128=0 = off)\n", __func__, hparams_in.n_head_kv(il0), hparams.n_head_kv(il0));
     }
 
     if (this->sj_kvarn.enabled()) {
@@ -1713,7 +1780,7 @@ llama_kv_cache::llama_kv_cache(
     }
     if (sj_kvarn.enabled() && sj_wush.empty() && type_k == GGML_TYPE_TQ6_0 && type_v == GGML_TYPE_TQ6_0 && llama_sj_kvarn_fused_rot_switch()) {
         sj_kvarn_fused_rot_on = true;
-        const int group = sj_kvarn.body_type == GGML_TYPE_TURBO4_0 ? 128 : 256;
+        const int group = sj_kvarn_rot_group();
         for (const auto & layer : layers) {
             const int64_t ne0 = layer.k->ne[0];
             if (ne0 % group != 0 || (layer.sj_kvarn_hkv_local != 0 && ((int64_t) layer.sj_kvarn_hkv_local * hparams.n_embd_head_k(layer.il)) % group != 0)) {
@@ -10065,6 +10132,14 @@ bool llama_kv_cache_context::sj_kvarn_fused_rot() const {
 
 bool llama_kv_cache_context::sj_kvarn_kunrot() const {
     return kv->sj_kvarn_kunrot();
+}
+
+int llama_kv_cache_context::sj_kvarn_rot_group() const {
+    return kv->sj_kvarn_rot_group();
+}
+
+bool llama_kv_cache_context::sj_kvarn_pair128() const {
+    return kv->sj_kvarn_pair128();
 }
 
 void llama_kv_cache::sj_wush_upload() {

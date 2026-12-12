@@ -78,6 +78,9 @@ struct llama_kv_state_read_pos_end_scope {
     llama_pos prev;
 };
 
+// SJKV128: head-pair storage of 128-wide K/V heads in SJ-KVaRN caches (LLAMA_SJKV_PAIR128=0 = off)
+bool llama_sj_kvarn_pair128_enabled();
+
 // KVROT: set (RAII) while llama_model::create_memory builds the caches of a drafter context (MTP / DFlash / EAGLE3).
 // The KV rotation default skips those caches: a drafter cache cannot change the verified output, so rotating it
 // only costs a Hadamard per draft step (8dense gate: no acceptance gain). Per-side overrides still apply.
@@ -446,6 +449,8 @@ public:
     }
     // SJ-KVaRN fused write rotation (#139): cpy_k/cpy_v rotate K/V inside the TQ6_0 cache write
     bool sj_kvarn_fused_rot() const { return sj_kvarn_fused_rot_on; }
+    // SJKV128: 128-wide K/V heads stored as 256-wide head pairs (the graph pads Q to the pair; see llama_kv_cache)
+    bool sj_kvarn_pair128() const { return hparams_pair128 != nullptr; }
     // INKKV candidate A (LLAMA_INKKV_KUNROT): K stored un-rotated, V rotated; the FA node keeps Q un-rotated
     bool sj_kvarn_kunrot() const { return sj_kvarn_kunrot_on; }
     // EXPERIMENTAL WUSH-KV (arXiv 2609.38121): per-layer transforms replacing the Hadamard; nullptr = Hadamard layer
@@ -460,7 +465,8 @@ public:
         return it == sj_wush.end() ? nullptr : &it->second;
     }
     bool has_sj_wush() const { return !sj_wush.empty(); }
-    int  sj_kvarn_rot_group() const { return sj_kvarn.body_type == GGML_TYPE_TURBO4_0 ? 128 : 256; }
+    // SJKV128 head pairs: 128-point block rotation (each 128-wide head on its own, see build_attn)
+    int  sj_kvarn_rot_group() const { return hparams_pair128 || sj_kvarn.body_type == GGML_TYPE_TURBO4_0 ? 128 : 256; }
     ggml_tensor * get_sj_kvarn_body(int32_t il) const;
     bool maintain_sj_kvarn(llama_context * lctx);
     // [B1] layer-major prefill: every ubatch of the call is applied up front, so the seal bookkeeping of each one is
@@ -789,6 +795,10 @@ private:
     bool     elastic_boot_partial = false, elastic_map_capped = false;
     llama_seq_id elastic_oom_seq_id = -1; // seq whose growth could not be mapped in prepare()
     std::vector<int32_t> elastic_oom_seq_deltas; // indexed by seq_id: new record groups needed in failed prepare()
+
+    // SJKV128: this cache's own hparams when it stores 128-wide K/V heads as 256-wide head pairs (null otherwise);
+    // declared before hparams, which refers to it
+    std::unique_ptr<llama_hparams> hparams_pair128;
 
     const llama_model & model;
     const llama_hparams & hparams;
@@ -1313,6 +1323,8 @@ public:
     bool is_sj_kvarn_swa() const;    // SJSWAPLAIN (see llama_kv_cache)
     bool sj_swa_plain_first_use(int which) const;
     bool sj_kvarn_kunrot() const;    // INKKV candidate A: K un-rotated in the cache
+    bool sj_kvarn_pair128() const;   // SJKV128: 128-wide heads stored as 256-wide head pairs
+    int  sj_kvarn_rot_group() const; // ggml_turbo_wht group of the cache basis (256; 128 for pairs and turbo4 bodies)
     const llama_kv_cache::sj_wush_layer * get_sj_wush(int32_t il) const; // EXPERIMENTAL WUSH-KV
     ggml_tensor * build_input_sj_kvarn_desc(ggml_context * ctx, const llama_ubatch & ubatch) const;
     void set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier = 0, bool force_full_hkv = false) const;

@@ -1901,6 +1901,7 @@ struct llm_graph_context {
         bool inksj = false; // INKKV: Inkling pair-packed heads (ggml-inksj.h marker on the node)
         bool kunrot = false; // INKKV candidate A: K un-rotated in the cache, the node keeps Q un-rotated (ggml-inksj.h)
         bool swa_plain = false; // SJSWAPLAIN: body == nullptr, a plain FA node in the rotated basis; un-rotate its output
+        int rot_group = 0; // SJKV128: un-rotate the output with this ggml_turbo_wht group (0: from the body type / 256)
         int64_t n_kv = 0; // padded KV length for SJ-KVaRN nodes whose mask width < n_kv (e.g. packed kv_rows)
     } sj_kvarn_pending;
     // QSA prompt (LLAMA_QSA_DIRECT_LISTS): final selected-cell rows [n_sel, n_tokens] for the next flash attention node's

@@ -5691,6 +5691,18 @@ static enum ggml_type llama_memory_get_kv_type(const llama_memory_i * mem, bool 
     return GGML_TYPE_COUNT;
 }
 
+// SJKV128: does the memory hold an SJ-KVaRN cache with 128-wide heads stored as head pairs (either half of an iSWA pair)?
+static bool llama_memory_has_sj_pair128(llama_memory_i * memory) {
+    auto iswa = [](const llama_kv_cache_iswa * kv) {
+        return kv && ((kv->get_base() && kv->get_base()->sj_kvarn_pair128()) || (kv->get_swa() && kv->get_swa()->sj_kvarn_pair128()));
+    };
+    if (auto * kv = dynamic_cast<llama_kv_cache *>(memory))           { return kv->sj_kvarn_pair128(); }
+    if (auto * hy = dynamic_cast<llama_memory_hybrid *>(memory))      { return hy->get_mem_attn() && hy->get_mem_attn()->sj_kvarn_pair128(); }
+    if (auto * hy = dynamic_cast<llama_memory_hybrid_iswa *>(memory)) { return iswa(hy->get_mem_attn()); }
+    if (auto * kv = dynamic_cast<llama_kv_cache_iswa *>(memory))      { return iswa(kv); }
+    return false;
+}
+
 static llama_kv_cache * llama_sj_kvarn_cache(llama_memory_i * memory) {
     if (auto * kv = dynamic_cast<llama_kv_cache *>(memory)) { return kv; }
     if (auto * hy = dynamic_cast<llama_memory_hybrid *>(memory)) { return hy->get_mem_attn(); }
@@ -14511,6 +14523,14 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         }
     }
 
+    // SJKV128: head-pair caches add the Q pack / output unpack per layer, and the decode split (llama-graph.cpp) two GQA-g
+    // attention builds per layer and KV stream (about 18 more nodes per layer, about 12 per extra stream): budget 32 per
+    // layer plus 32 per layer and stream, so multi-stream contexts on the default 8 x tensors budget do not run out
+    if (memory && llama_memory_has_sj_pair128(memory.get())) {
+        const uint32_t n_streams = cparams.kv_unified ? 1u : std::max<uint32_t>(1u, cparams.n_seq_max);
+        res += model.hparams.n_layer() * (32u + 32u*n_streams);
+    }
+
     if (mtp_chain_qwen4exp_reserve) {
         // fork: Each unrolled step builds one helper body; catch-up builds one additional front.
         res *= LLAMA_MTP_QWEN4EXP_CHAIN_MAX + 1;
@@ -18928,6 +18948,7 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
         }
     }
     // (after the LSA check, so a refusal reports the LSA reason first)
+    bool sj_pair_expected = false; // SJKV128: a 128-wide layer passed the gate, so the memory must hold a head-pair cache
     if (params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0) {
         const bool inkling = model->arch == LLM_ARCH_INKLING2 || model->arch == LLM_ARCH_INKLING2_LOOP ||
                 (model->arch == LLM_ARCH_DFLASH && model->hparams.dspark_markov_rank > 0 && model->hparams.swa_type != LLAMA_SWA_TYPE_NONE);
@@ -18939,6 +18960,9 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
                     model->hparams.n_layer_all - (uint32_t) model->hparams.n_layer_kv_from_start, model->hparams.n_layer_all);
             return nullptr;
         }
+        // SJKV128: 128-wide K/V heads are stored as 256-wide head pairs by any cache whose layers are all 128 wide
+        // (llama_kv_cache); per cache = per sliding-window class of layers (iSWA models keep two caches)
+        bool seen_128[2] = { false, false }, seen_other[2] = { false, false };
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
             if (!model->hparams.has_kv(il) || model->hparams.is_recr(il)) {
                 continue;
@@ -18955,9 +18979,56 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
                 }
             }
             const uint32_t D = model->hparams.n_embd_head_k(il);
+            const int swa_class = model->hparams.is_swa(il) ? 1 : 0;
+            if (!inkling && D == 128 && model->hparams.n_embd_head_v(il) == 128) {
+                // SJKV128: head pairs (two neighbouring KV heads in one 256-wide head; the graph pads Q to the pair)
+                const uint32_t n_kv_h = model->hparams.n_head_kv(il);
+                const bool edge_44 = params.sj_kvarn_edge_layers == 0 ||
+                        (params.sj_kvarn_edge_bits_k == 4 && params.sj_kvarn_edge_bits_v == 4 && params.sj_kvarn_edge_body_type == GGML_TYPE_F32);
+                const char * why = nullptr;
+                if (!llama_sj_kvarn_pair128_enabled()) {
+                    why = "LLAMA_SJKV_PAIR128=0 is set";
+                } else if (n_kv_h == 0 || n_kv_h % 2 != 0) {
+                    why = "an odd KV head count";
+                } else if (model->hparams.mix_enabled) {
+                    why = "mixed-shape (pruned) models";
+                } else if (params.sj_kvarn_bits_k != 4 || params.sj_kvarn_bits_v != 4 || params.sj_kvarn_body_type != GGML_TYPE_F32 || !edge_44) {
+                    why = "K/V pairs other than 4/4 with the scalar sjkvarn4 body (no trellis / turbo4 bodies, lower-bit pairs or non-4/4 edge tiers yet)";
+                } else if (params.sj_kvarn_transform && params.sj_kvarn_transform[0]) {
+                    why = "--sjkvarn-transform (WUSH)";
+                } else if (llama_lsa_cfg().mode != llama_lsa_config::OFF && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+                    why = "LSA";
+                } else if (model->arch == LLM_ARCH_QWEN35 || model->arch == LLM_ARCH_QWEN35MOE || model->arch == LLM_ARCH_QWEN4EXP ||
+                        model->arch == LLM_ARCH_DFLASH) {
+                    why = "this architecture (its graph builds its own 256/512-channel SJ-KVaRN attention)";
+                } else if (model->arch == LLM_ARCH_MINIMAX_M3 || model->arch == LLM_ARCH_MOSHI ||
+                        model->arch == LLM_ARCH_T5 || model->arch == LLM_ARCH_T5ENCODER) {
+                    why = "this architecture (its own KV cache or attention: sparse layers, position-bias attention)";
+                }
+                if (why != nullptr) {
+                    LLAMA_LOG_ERROR("%s: SJ-KVaRN cache: 128-channel K/V heads (layer %u, %u KV heads) are stored as head pairs, "
+                            "which does not support %s; supported: 128-channel heads with an even KV head count, 256- or 512-channel heads\n",
+                            __func__, il, n_kv_h, why);
+                    return nullptr;
+                }
+                seen_128[swa_class] = true;
+                sj_pair_expected = true;
+                if (seen_other[swa_class]) {
+                    LLAMA_LOG_ERROR("%s: SJ-KVaRN cache: layer %u has 128-channel K/V heads but other %s layers do not; head pairs need "
+                            "every layer of one cache 128 wide\n", __func__, il, swa_class ? "sliding-window" : "full-attention");
+                    return nullptr;
+                }
+                continue;
+            }
             if ((D != 256 && D != 512) || model->hparams.n_embd_head_v(il) != D) {
-                LLAMA_LOG_ERROR("%s: SJ-KVaRN cache requires equal 256- or 512-channel K/V heads (layer %u has %u/%u)\n", __func__,
-                        il, D, model->hparams.n_embd_head_v(il));
+                LLAMA_LOG_ERROR("%s: SJ-KVaRN cache requires equal K/V head widths of 128 (stored as head pairs), 256 or 512 channels "
+                        "(layer %u has %u/%u)\n", __func__, il, D, model->hparams.n_embd_head_v(il));
+                return nullptr;
+            }
+            seen_other[swa_class] = true;
+            if (seen_128[swa_class]) {
+                LLAMA_LOG_ERROR("%s: SJ-KVaRN cache: layer %u has %u-channel K/V heads but other %s layers are 128 wide; head pairs need "
+                        "every layer of one cache 128 wide\n", __func__, il, D, swa_class ? "sliding-window" : "full-attention");
                 return nullptr;
             }
             const bool edge = params.sj_kvarn_edge_layers > 0 &&
@@ -19087,6 +19158,15 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
     try {
         auto * ctx = new llama_context(*model, params);
         const auto & cparams = ctx->get_cparams();
+
+        if (sj_pair_expected && !llama_memory_has_sj_pair128(ctx->get_memory())) {
+            // SJKV128: the architecture's KV cache did not take the SJ-KVaRN settings (its own cache class or attention
+            // builder), so the 128-wide heads would run as a plain staging-type cache; refuse instead of degrading quietly
+            LLAMA_LOG_ERROR("%s: SJ-KVaRN cache: architecture '%s' has 128-channel K/V heads but its KV cache does not "
+                    "support SJ-KVaRN head pairs; use f16 / q8_0 K/V for this model\n", __func__, llm_arch_name(model->arch));
+            delete ctx;
+            return nullptr;
+        }
 
         if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_YARN && cparams.rope_freq_scale != model->hparams.rope_freq_scale_train) {
             LLAMA_LOG_INFO("%s: custom YaRN scaling detected, re-adjusting n_ctx_train(%u)...\n", __func__, model->hparams.n_ctx_train);
