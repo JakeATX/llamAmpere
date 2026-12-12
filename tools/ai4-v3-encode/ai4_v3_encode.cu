@@ -1766,6 +1766,9 @@ static int gpu_encode_impl(
 
     const int rb = ai4_v3_rot_size(type, K);
     const bool use_ldlq = (plan != nullptr) || (U_rot_legacy != nullptr);
+    // One decision for the AITk intra-128 blk8 route, taken before any upload so the feedback uploads, scratch sizes and
+    // launches all follow it (ai4_v3_plan_prefers_aitk_blk8 already requires plan->for_aitk and a non-empty G_sub8).
+    const bool use_blk8 = ai4_v3_is_aitk_type(type) && ai4_v3_plan_prefers_aitk_blk8(plan, opts);
     const size_t slab_b = ai4_v3_tensor_nbytes(type, 16, K);
     if (slab_b == 0 || (M % 16) != 0) return 2;
 
@@ -1822,15 +1825,16 @@ static int gpu_encode_impl(
                 V3_CU_CHECK(cudaMalloc(&d_S_all, plan->S_ch.size() * sizeof(float)));
                 V3_CU_CHECK(cudaMemcpy(d_S_all, plan->S_ch.data(), plan->S_ch.size() * sizeof(float), cudaMemcpyHostToDevice));
             }
-            if (plan->for_aitk && !plan->G_sub8.empty()) {
+            if (use_blk8) {
                 V3_CU_CHECK(cudaMalloc(&d_Gsub8, plan->G_sub8.size() * sizeof(float)));
                 V3_CU_CHECK(cudaMemcpy(d_Gsub8, plan->G_sub8.data(), plan->G_sub8.size() * sizeof(float), cudaMemcpyHostToDevice));
             }
-            if (!plan->G_sub16.empty()) {
+            // The AITk routes never read G_sub16 / G_sub32 (blk8 uses G_sub8, the MM route uses S_ch).
+            if (!ai4_v3_is_aitk_type(type) && !plan->G_sub16.empty()) {
                 V3_CU_CHECK(cudaMalloc(&d_Gsub16, plan->G_sub16.size() * sizeof(float)));
                 V3_CU_CHECK(cudaMemcpy(d_Gsub16, plan->G_sub16.data(), plan->G_sub16.size() * sizeof(float), cudaMemcpyHostToDevice));
             }
-            if (!plan->G_sub32.empty()) {
+            if (!ai4_v3_is_aitk_type(type) && !plan->G_sub32.empty()) {
                 V3_CU_CHECK(cudaMalloc(&d_Gsub32, plan->G_sub32.size() * sizeof(float)));
                 V3_CU_CHECK(cudaMemcpy(d_Gsub32, plan->G_sub32.data(), plan->G_sub32.size() * sizeof(float), cudaMemcpyHostToDevice));
             }
@@ -1878,7 +1882,8 @@ static int gpu_encode_impl(
         const int G     = 1 << (16 - kbits);
         const int tw    = 4 * kbits;
         const int cta_cap = (kbits == 5) ? 328 : ((kbits == 4) ? 256 : (kbits == 3 ? 164 : 96));
-        aitk_max_ctas = (int) std::min<int64_t>(cta_cap, M_chunk);
+        // The blk8 kernel owns one 16-row slab per CTA, so it never launches more than M_chunk / 16 CTAs.
+        aitk_max_ctas = (int) std::min<int64_t>(cta_cap, use_blk8 ? M_chunk / 16 : M_chunk);
         V3_CU_CHECK(cudaMalloc(&d_arg, (size_t) aitk_max_ctas * 128u * (size_t) G));
         if (kbits == 2) {
             V3_CU_CHECK(cudaMalloc(&d_aitk_mscr, (size_t) aitk_max_ctas * 2u * (size_t) G * sizeof(float)));
@@ -1890,7 +1895,7 @@ static int gpu_encode_impl(
         V3_CU_CHECK(cudaMalloc(&d_wdbest, (size_t) M_chunk * (size_t) tw * sizeof(uint32_t)));
         V3_CU_CHECK(cudaMalloc(&d_SQ_span, (size_t) units * (size_t) M_chunk * 128u * sizeof(float)));
         V3_CU_CHECK(cudaMalloc(&d_SY_span, (size_t) units * (size_t) M_chunk * 128u * sizeof(float)));
-        if (use_ldlq) {
+        if (use_ldlq && !use_blk8) { // MM-Viterbi candidate buffers; the blk8 route never touches them
             V3_CU_CHECK(cudaMalloc(&d_qcand, (size_t) M_chunk * 128u * sizeof(float)));
             V3_CU_CHECK(cudaMalloc(&d_wdcand, (size_t) M_chunk * (size_t) tw * sizeof(uint32_t)));
             V3_CU_CHECK(cudaMalloc(&d_Ebest, (size_t) M_chunk * 128u * sizeof(float)));
@@ -2098,7 +2103,6 @@ static int gpu_encode_impl(
             const int n_passes = std::max(1, std::min(2, opts.refine_passes));
             const int grid_tiles = (int) std::min<int64_t>(aitk_max_ctas, M_cur);
             const int grid_slabs = (int) std::min<int64_t>(aitk_max_ctas, n_slabs_cur);
-            const bool use_blk8 = use_ldlq && (d_Gsub8 != nullptr) && ai4_v3_plan_prefers_aitk_blk8(plan, opts);
             const float one = 1.0f, zero = 0.0f;
 
             // Opt into 64 KB dynamic SMEM per device for k=3 (sm_80/sm_86 supports up to 100 KB; blk8 uses 64 KB + 10.5 KB static = 74.5 KB!)
