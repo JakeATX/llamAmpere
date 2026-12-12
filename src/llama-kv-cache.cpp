@@ -2003,9 +2003,10 @@ llama_kv_cache::llama_kv_cache(
             for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
                 if (t->view_src != nullptr) { continue; } // stream views of a cache tensor share its memory
                 int il = -1;
-                const char * us = strrchr(t->name, '_'); // "cache_k_l12", "cache_idx_k_l12", ...: the layer is after the last "_l"
-                if (strncmp(t->name, "cache_", 6) != 0 || us == nullptr || us[1] != 'l' || !isdigit((unsigned char) us[2])) { continue; }
-                il = atoi(us + 2);
+                const std::string tname(t->name);
+                const size_t pos_l = tname.rfind("_l");
+                if (tname.compare(0, 6, "cache_") != 0 || pos_l == std::string::npos || pos_l + 2 >= tname.size() || !isdigit((unsigned char) tname[pos_l + 2])) { continue; }
+                il = atoi(tname.c_str() + pos_l + 2);
                 n_cache_tensors++;
                 if ((size_t) il < model.hydra.dp.size() && model.hydra.dp[il]) {
                     mirrored += ggml_nbytes(t);
@@ -2658,8 +2659,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     // [HYDRA] the two cards hold different cells of a data-parallel layer's cache: a copy across cards would miss its rows
-    if (llama_hydra_process_active() && llama_hydra_seq_dev(seq_id_src) != llama_hydra_seq_dev(seq_id_dst)) {
-        GGML_ABORT("LLAMA_TSPLIT_HYDRA v0: seq_cp between sequences of different cards is not supported (shared prefixes, parallel completions)");
+    if (llama_hydra_active(model) && llama_hydra_seq_dev(seq_id_src) != llama_hydra_seq_dev(seq_id_dst)) {
+        GGML_ABORT("LLAMA_TSPLIT_HYDRA: seq_cp between sequences of different cards is not supported (shared prefixes, parallel completions)");
     }
     scratch_cancel();
     if (kv_stream_runtime.runtime != nullptr) {
@@ -3018,7 +3019,7 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
         balloc.split_reset();
         balloc.set_split_pos_grid(sj_kvarn_split_grid); // [#197] full grid mode only
 
-        const bool allow_seq_gap = n_stream > 1 && is_sj_kvarn_nonseq_ok();
+        const bool allow_seq_gap = llama_hydra_active(model) && n_stream > 1 && is_sj_kvarn_nonseq_ok();
         std::vector<llama_ubatch> ubatches;
         while (true) {
             auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch)
@@ -6475,6 +6476,10 @@ bool llama_kv_cache::is_sj_kvarn_nonseq_ok() const {
            llama_lsa_cfg().mode == llama_lsa_config::OFF && sj_nonseq_enabled();
 }
 
+bool llama_kv_cache::is_hydra_active() const {
+    return llama_hydra_active(model);
+}
+
 // the visible-cell count of each row, if the used cells are contiguous from 0 and ascending in position.
 // For M-RoPE (is_pos_2d), a row is still an exact prefix iff no used cell at the same 1D position has a greater 2D (y, x).
 static bool kq_mask_seq_prefix_counts(const llama_kv_cells & cells, const llama_ubatch * ubatch, int64_t n_kv,
@@ -7975,10 +7980,10 @@ void llama_kv_cache::state_write_idx_ring_meta(llama_io_write_i & io, llama_seq_
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    if (llama_hydra_process_active() && seq_id < 0) {
+    if (llama_hydra_active(model) && seq_id < 0) {
         throw std::runtime_error("LLAMA_TSPLIT_HYDRA: whole-context state_write (seq_id == -1) is not supported; save per sequence");
     }
-    llama_hydra_read_dev_guard hydra_read_guard(seq_id);
+    llama_hydra_read_dev_guard hydra_read_guard(llama_hydra_active(model) ? seq_id : -1);
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -8813,7 +8818,7 @@ void llama_kv_cache::state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
         throw std::runtime_error("SJ-KVaRN exact checkpoint: needs one sequence");
     }
-    llama_hydra_read_dev_guard hydra_read_guard(seq_id);
+    llama_hydra_read_dev_guard hydra_read_guard(llama_hydra_active(model) ? seq_id : -1);
     const uint32_t strm = seq_to_stream[seq_id];
     const auto & st = sj_kvarn_st[strm];
     const auto & cells = v_cells[strm];
@@ -10865,7 +10870,7 @@ void llama_kv_cache::tree1seq_compact_rows(
 }
 
 bool llama_kv_cache::tree1seq_commit(llama_seq_id seq, const int32_t * path_cols, int32_t n, llama_context * lctx) {
-    llama_hydra_read_dev_guard hydra_read_guard(seq);
+    llama_hydra_read_dev_guard hydra_read_guard(llama_hydra_active(model) ? seq : -1);
     auto it = tree1.find(seq);
     if (it == tree1.end() || !it->second.recorded || n < 1 || path_cols == nullptr || path_cols[0] != 0) {
         return false;

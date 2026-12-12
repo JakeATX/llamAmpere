@@ -2455,8 +2455,9 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 static thread_local int g_meta_mirrored_read_dev = 0;
 
 int ggml_backend_meta_set_mirrored_read_dev(int dev) {
+    GGML_ASSERT(dev >= 0 && (size_t) dev < GGML_BACKEND_META_MAX_DEVICES);
     const int prev = g_meta_mirrored_read_dev;
-    g_meta_mirrored_read_dev = dev >= 0 ? dev : 0;
+    g_meta_mirrored_read_dev = dev;
     return prev;
 }
 

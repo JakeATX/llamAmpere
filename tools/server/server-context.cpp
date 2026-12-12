@@ -5802,6 +5802,11 @@ private:
                     !are_lora_equal(other.lora, requested_lora)) {
                 continue;
             }
+            // [HYDRA] skip cross-card donors: DP-layer mirrored caches are owned by card (seq_id & 1)
+            if (const char * hy = getenv("LLAMA_TSPLIT_HYDRA"); hy != nullptr && *hy && strcmp(hy, "0") != 0 && strcmp(hy, "off") != 0 &&
+                    (other.id & 1) != (receiver.id & 1)) {
+                continue;
+            }
             const size_t lcp = other.prompt.tokens.get_common_prefix(task.tokens);
             if (lcp <= best) {
                 continue;
@@ -5919,6 +5924,11 @@ private:
                      other.state != SLOT_STATE_PROCESSING_PROMPT && !started_ok) ||
                     (other.state != SLOT_STATE_IDLE && !server_prefix_borrow_busy_donor()) ||
                     !are_lora_equal(other.lora, requested_lora)) {
+                continue;
+            }
+            // [HYDRA] skip cross-card donors: DP-layer mirrored caches are owned by card (seq_id & 1)
+            if (const char * hy = getenv("LLAMA_TSPLIT_HYDRA"); hy != nullptr && *hy && strcmp(hy, "0") != 0 && strcmp(hy, "off") != 0 &&
+                    (other.id & 1) != (receiver.id & 1)) {
                 continue;
             }
             const size_t lcp = other.prompt.tokens.get_common_prefix(task.tokens);

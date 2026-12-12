@@ -242,7 +242,7 @@ std::vector<llama_kv_stream_target> llama_memory_hybrid::get_kv_stream_targets()
 }
 
 void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    llama_hydra_read_dev_guard hydra_read_guard(seq_id);
+    llama_hydra_read_dev_guard hydra_read_guard(mem_attn->is_hydra_active() ? seq_id : -1);
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
         mem_attn->state_write(io, seq_id, flags);
     }

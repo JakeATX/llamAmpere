@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-hydra.h"
 #include "llama-head-tiers.h"
 #include "ggml-alloc.h"
 #include "llama-split-buft.h"
@@ -17964,6 +17965,9 @@ void llama_context::capture_ubatch(const llama_ubatch & ubatch, int32_t il0, int
         }
 
         // copy the rows of the layers this graph computed
+        // [HYDRA] deferred layout copies read MIRRORED DP-layer caches from ckpt_seq's owning card (ckpt_seq & 1)
+        GGML_ASSERT(!llama_hydra_active(model) || ckpt_seq >= 0);
+        llama_hydra_read_dev_guard hydra_read_guard(llama_hydra_active(model) ? ckpt_seq : -1);
         for (const auto & w : c.writes) {
             if (w.il >= il0 && w.il < il1) {
                 ggml_backend_tensor_get(w.t, c.blob_data() + w.blob_off, w.offset, w.size);

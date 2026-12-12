@@ -786,7 +786,10 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
             while (il_end < n_layer && llama_hydra_dp_layer(model, il_end)) {
                 il_end++;
             }
-            res->t_layer_inp[il] = inpL; // the block's input; the layers inside a block record none (their consumers need n_rs_seq > 0, refused)
+            res->t_layer_inp[il] = inpL; // the block's input; intermediate layers inside a DP block do not record t_layer_inp
+            for (int jl = il + 1; jl < il_end; ++jl) {
+                GGML_ASSERT(!cparams.embeddings_layer_inp[jl] && "HYDRA: layer input extraction inside a DP block is not supported");
+            }
             inpL = build_hydra_block(inpL, il, il_end, inp->get_attn(), inp->get_recr(), inp_pos,
                 [&](ggml_tensor * x, int jl, llm_graph_input_attn_kv * sub_attn, llm_graph_input_rs * sub_rs, ggml_tensor * pos) -> ggml_tensor * {
                     ggml_tensor * res_in = x;
