@@ -364,9 +364,11 @@ struct lsa_adapt_state {
 
     // Runtime tracking (updated only when !is_reserve)
     std::array<lsa_adapt_stream_state, LLAMA_LSA_MAX_STREAMS> streams = {};
-    int64_t cached_free     = -1;
+    int64_t cached_free      = -1;
+    int64_t baseline_free    = -1; // post-compute steady-state free VRAM sampled on first non-reserve graph
     std::chrono::steady_clock::time_point last_vram_poll = {};
-    bool    has_vram_poll   = false;
+    bool    has_vram_poll    = false;
+    bool    has_baseline     = false;
 };
 
 static std::mutex g_lsa_adapt_mtx;
@@ -463,14 +465,14 @@ void llama_lsa_adapt_begin_graph(bool is_reserve) {
     std::vector<ggml_backend_dev_t> devs;
     const auto now = std::chrono::steady_clock::now();
     bool need_poll = false;
+    const bool env_override = getenv("LLAMA_LSA_ADAPT_FREE_MIB") != nullptr;
     {
         std::lock_guard<std::mutex> lk(g_lsa_adapt_mtx);
         auto it = g_lsa_adapt_st.find(ctx_key);
         if (it == g_lsa_adapt_st.end()) {
             return;
         }
-        const bool env_override = getenv("LLAMA_LSA_ADAPT_FREE_MIB") != nullptr;
-        if (env_override || !it->second.has_vram_poll ||
+        if (!it->second.has_baseline || env_override || !it->second.has_vram_poll ||
                 std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second.last_vram_poll).count() >= 250) {
             need_poll = true;
             devs = it->second.devs;
@@ -486,6 +488,10 @@ void llama_lsa_adapt_begin_graph(bool is_reserve) {
         it->second.cached_free    = free_bytes;
         it->second.last_vram_poll = now;
         it->second.has_vram_poll  = true;
+        if (!it->second.has_baseline && !env_override && free_bytes >= 0) {
+            it->second.baseline_free = free_bytes;
+            it->second.has_baseline  = true;
+        }
     }
 }
 
@@ -498,6 +504,7 @@ int64_t llama_lsa_adapt_eval(const llama_lsa_config & cfg, int64_t n_kv, bool is
     int64_t reserve_bytes   = 0;
     int64_t span_bytes      = 0;
     int64_t free_bytes      = -1;
+    int64_t baseline_free   = -1;
     bool    found           = false;
     {
         std::lock_guard<std::mutex> lk(g_lsa_adapt_mtx);
@@ -509,7 +516,28 @@ int64_t llama_lsa_adapt_eval(const llama_lsa_config & cfg, int64_t n_kv, bool is
             reserve_bytes   = it->second.reserve_bytes;
             span_bytes      = it->second.span_bytes;
             free_bytes      = is_reserve ? -1 : it->second.cached_free;
+            baseline_free   = it->second.baseline_free;
         }
+    }
+
+    if (!found && !is_reserve) {
+        static uint32_t warned_uninit_ep = 0;
+        if (llama_lsa_log_once(warned_uninit_ep)) {
+            LLAMA_LOG_WARN("%s: LSA adaptive keep running on an uninitialized cache (using floor=%lld)\n",
+                    __func__, (long long) cfg.keep_min_cells);
+        }
+    }
+
+    // Calibrate the live VRAM pressure band against the post-compute steady-state baseline_free so a
+    // tightly-fitted card starts at p_vram == 0.0 (true start-max) and reacts only when free VRAM drops
+    // below its post-compute baseline.
+    int64_t eff_reserve = reserve_bytes;
+    int64_t eff_span    = span_bytes;
+    if (baseline_free >= 0) {
+        const int64_t raw_high = reserve_bytes <= INT64_MAX - span_bytes ? reserve_bytes + span_bytes : INT64_MAX;
+        const int64_t eff_high = std::min(baseline_free, raw_high);
+        eff_reserve            = std::min(reserve_bytes, eff_high / 2);
+        eff_span               = std::max<int64_t>(0, eff_high - eff_reserve);
     }
 
     llama_lsa_adapt_in in;
@@ -522,8 +550,8 @@ int64_t llama_lsa_adapt_eval(const llama_lsa_config & cfg, int64_t n_kv, bool is
     in.keep_ceil           = cfg.keep_max_cells;
     in.step_cells          = lsa_adapt_step_cells(cfg);
     in.free_bytes          = free_bytes;
-    in.reserve_bytes       = reserve_bytes;
-    in.pressure_span_bytes = span_bytes;
+    in.reserve_bytes       = eff_reserve;
+    in.pressure_span_bytes = eff_span;
     in.is_reserve          = is_reserve;
     const auto out = llama_lsa_adapt_keep(in);
 
