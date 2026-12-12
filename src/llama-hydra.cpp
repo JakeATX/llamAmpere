@@ -5,6 +5,7 @@
 #include "llama-impl.h"
 #include "../ggml/src/ggml-backend-impl.h" // as llama-context.cpp includes it
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +17,15 @@
 static std::atomic<bool> g_hydra_active{false};
 void llama_hydra_set_active() { g_hydra_active.store(true); }
 bool llama_hydra_process_active() { return g_hydra_active.load(); }
+
+// layers per chunk of a data-parallel block (LLAMA_TSPLIT_HYDRA_CHUNK, default 6; 0 = one chunk = the old single graph per card)
+static int llama_hydra_chunk_layers() {
+    static const int n = [] {
+        const char * e = getenv("LLAMA_TSPLIT_HYDRA_CHUNK");
+        return e != nullptr && *e ? std::max(0, atoi(e)) : 6;
+    }();
+    return n;
+}
 
 const char * llama_hydra_env() {
     const char * e = getenv("LLAMA_TSPLIT_HYDRA");
@@ -380,60 +390,93 @@ ggml_tensor * llm_graph_context::build_hydra_block(ggml_tensor * x, int il0, int
                     il0, il1, (long long) n_all, (long long) ns[0], (long long) ns[1]);
         }
     }
-    ggml_tensor * merged[2] = { nullptr, nullptr };
+    // chunks of the layer range: the passes are interleaved per chunk, [pass 0 chunk 0, pass 1 chunk 0, pass 0 chunk 1, ...], and every chunk
+    // but the last ends in a "hydra_brk" node (a meta subgraph boundary without an all-reduce). One chunk (LLAMA_TSPLIT_HYDRA_CHUNK=0)
+    // is the old order [pass 0, pass 1]. Why: a whole DP block is ONE CUDA graph per card (~0.5 ms to launch per 580 kernels), launched
+    // card 0 then card 1 by one host thread, so card 0 idled for the whole launch and card 1 started a launch later (nsys, 35A3B 4 users:
+    // 955 + 921 us per round of 15.2 ms, the merge all-reduce on card 0 waited 1019 us)
+    const int chunk_l = llama_hydra_chunk_layers() > 0 ? llama_hydra_chunk_layers() : il1 - il0;
+    struct hydra_pass {
+        int64_t n = 0, off = 0, n_s = -1;
+        std::unique_ptr<llm_graph_input_attn_kv> sub;
+        std::unique_ptr<llm_graph_input_rs> sub_rs;
+        ggml_tensor * pos = nullptr;
+        ggml_tensor * cur = nullptr;
+    } ps[2];
     int64_t off = 0;
     for (int p = 0; p < 2; ++p) {
-        const int64_t n = ns[p];
-        if (n == 0) {
+        hydra_pass & P = ps[p];
+        P.n = ns[p];
+        P.off = off;
+        off += reserve ? 0 : P.n;
+        if (P.n == 0) {
             continue;
         }
-        llm_graph_input_attn_kv sub(*inp);
-        sub.self_k_idxs = ggml_view_1d(ctx0, inp->self_k_idxs, n, off * inp->self_k_idxs->nb[0]);
-        sub.self_v_idxs = ggml_view_1d(ctx0, inp->self_v_idxs, n, off * inp->self_v_idxs->nb[0]);
+        const int64_t n = P.n;
+        P.sub = std::make_unique<llm_graph_input_attn_kv>(*inp);
+        llm_graph_input_attn_kv & sub = *P.sub;
+        sub.self_k_idxs = ggml_view_1d(ctx0, inp->self_k_idxs, n, P.off * inp->self_k_idxs->nb[0]);
+        sub.self_v_idxs = ggml_view_1d(ctx0, inp->self_v_idxs, n, P.off * inp->self_v_idxs->nb[0]);
         ggml_tensor * m = inp->self_attn_mask.raw;
-        sub.self_attn_mask.raw = ggml_view_4d(ctx0, m, m->ne[0], n, 1, 1, m->nb[1], m->nb[2], m->nb[3], off * m->nb[1]);
+        sub.self_attn_mask.raw = ggml_view_4d(ctx0, m, m->ne[0], n, 1, 1, m->nb[1], m->nb[2], m->nb[3], P.off * m->nb[1]);
         // positions: n_pos sections of n_all entries; a pass takes its rows of every section, contiguous
-        ggml_tensor * pos = n_pos == 1 ? ggml_view_1d(ctx0, inp_pos, n, off * inp_pos->nb[0]) :
-                ggml_reshape_1d(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, inp_pos, n, n_pos, n_all * inp_pos->nb[0], off * inp_pos->nb[0])), n * n_pos);
-        ggml_tensor * cur = row_dim == 1 ? ggml_view_2d(ctx0, x, x->ne[0], n, x->nb[1], off * x->nb[1]) :
-                ggml_view_3d(ctx0, x, x->ne[0], x->ne[1], n, x->nb[1], x->nb[2], off * x->nb[2]);
+        P.pos = n_pos == 1 ? ggml_view_1d(ctx0, inp_pos, n, P.off * inp_pos->nb[0]) :
+                ggml_reshape_1d(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, inp_pos, n, n_pos, n_all * inp_pos->nb[0], P.off * inp_pos->nb[0])), n * n_pos);
+        P.cur = row_dim == 1 ? ggml_view_2d(ctx0, x, x->ne[0], n, x->nb[1], P.off * x->nb[1]) :
+                ggml_view_3d(ctx0, x, x->ne[0], x->ne[1], n, x->nb[1], x->nb[2], P.off * x->nb[2]);
 
-        std::unique_ptr<llm_graph_input_rs> sub_rs;
-        int64_t n_s = -1;
         if (inp_rs != nullptr) {
             GGML_ASSERT(n % n_seq_tokens == 0);
-            n_s = n / n_seq_tokens;
-            const int64_t s0 = off / n_seq_tokens;
-            sub_rs = std::make_unique<llm_graph_input_rs>(*inp_rs);
+            P.n_s = n / n_seq_tokens;
+            const int64_t s0 = P.off / n_seq_tokens;
+            P.sub_rs = std::make_unique<llm_graph_input_rs>(*inp_rs);
             if (rs_full == nullptr) {
-                sub_rs->s_copy      = ggml_view_1d(ctx0, inp_rs->s_copy,      n_s, s0 * inp_rs->s_copy->nb[0]);
-                sub_rs->s_copy_main = ggml_view_1d(ctx0, inp_rs->s_copy_main, n_s, s0 * inp_rs->s_copy_main->nb[0]);
+                P.sub_rs->s_copy      = ggml_view_1d(ctx0, inp_rs->s_copy,      P.n_s, s0 * inp_rs->s_copy->nb[0]);
+                P.sub_rs->s_copy_main = ggml_view_1d(ctx0, inp_rs->s_copy_main, P.n_s, s0 * inp_rs->s_copy_main->nb[0]);
             }
-            sub_rs->s_copy_tail = nullptr; // only the custom state getter reads it (LLAMA_GDN_STATE_GETTER), refused in the builder
-            sub_rs->hydra_ns   = (int32_t) n_s;
-            sub_rs->hydra_head = inp_rs->mctx->get_head() + (uint32_t) s0;
-            sub_rs->hydra_s0   = s0;
-            sub_rs->hydra_full = rs_full;
+            P.sub_rs->s_copy_tail = nullptr; // only the custom state getter reads it (LLAMA_GDN_STATE_GETTER), refused in the builder
+            P.sub_rs->hydra_ns   = (int32_t) P.n_s;
+            P.sub_rs->hydra_head = inp_rs->mctx->get_head() + (uint32_t) s0;
+            P.sub_rs->hydra_s0   = s0;
+            P.sub_rs->hydra_full = rs_full;
         }
+    }
+    ggml_tensor * merged[2] = { nullptr, nullptr };
+    for (int c0 = il0, ic = 0; c0 < il1; c0 += chunk_l, ++ic) {
+        const int c1 = std::min(il1, c0 + chunk_l);
+        for (int p = 0; p < 2; ++p) {
+            hydra_pass & P = ps[p];
+            if (P.n == 0) {
+                continue;
+            }
+            n_tokens = P.n;
+            hydra_off = P.off;
+            hydra_n_seqs = P.n_s;
+            hydra_twin = p == 1;
+            for (int il = c0; il < c1; ++il) {
+                P.cur = layer_fn(P.cur, il, P.sub.get(), P.sub_rs.get(), P.pos);
+            }
+            hydra_twin = false;
+            hydra_off = 0;
+            hydra_n_seqs = -1;
+            n_tokens = n_all;
 
-        n_tokens = n;
-        hydra_off = off;
-        hydra_n_seqs = n_s;
-        hydra_twin = p == 1;
-        for (int il = il0; il < il1; ++il) {
-            cur = layer_fn(cur, il, &sub, sub_rs.get(), pos);
+            // add this pass's chunk to the graph now, before the other pass's chunk, so the node order is
+            // [pass 0, pass 1, pass 0, pass 1, ..., merge 0, merge 1] and the cards overlap (the K/V stores are added inside build_attn)
+            ggml_build_forward_expand(gf, P.cur);
+            if (c1 < il1) {
+                P.cur = ggml_scale(ctx0, P.cur, 1.0f);
+                ggml_format_name(P.cur, "hydra_brk-%d-%d", ic, p); // ggml-backend-meta.cpp cuts the meta subgraph at nodes of this name
+                ggml_build_forward_expand(gf, P.cur);
+            }
         }
-        hydra_twin = false;
-        hydra_off = 0;
-        hydra_n_seqs = -1;
-        n_tokens = n_all;
-
-        // add this pass's last layer to the graph now, before the other pass starts, so the node order is
-        // [pass 0, pass 1, merge 0, merge 1] and the cards overlap (the K/V stores are added inside build_attn)
-        ggml_build_forward_expand(gf, cur);
-        merged[p] = ggml_scale(ctx0, cur, 1.0f);
+    }
+    for (int p = 0; p < 2; ++p) {
+        if (ps[p].n == 0) {
+            continue;
+        }
+        merged[p] = ggml_scale(ctx0, ps[p].cur, 1.0f);
         ggml_format_name(merged[p], "%s-%d", GGML_BACKEND_META_DP_MERGE, p);
-        off += reserve ? 0 : n;
     }
     ggml_tensor * out = nullptr;
     for (int p = 0; p < 2; ++p) {

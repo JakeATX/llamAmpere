@@ -3756,7 +3756,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
                     max_tmp_size = std::max(max_tmp_size, ggml_nbytes(node));
                 }
-                const bool new_subgraph = i + 1 == cgraph->n_nodes || split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL;
+                // [HYDRA] a chunk break of the data-parallel block: a SCALE(x, 1.0) node named hydra_brk-* is a subgraph boundary without an all-reduce
+                // (llama-hydra.cpp build_hydra_block cuts the block into chunks so the cards' CUDA graphs launch in turn)
+                const bool hydra_brk = node->op == GGML_OP_SCALE && strncmp(node->name, "hydra_brk", 9) == 0;
+                const bool new_subgraph = i + 1 == cgraph->n_nodes || split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL || hydra_brk;
                 if (!new_subgraph) {
                     continue;
                 }
