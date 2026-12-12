@@ -2681,7 +2681,13 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
     bufs.reserve(n_simple_bufts);
     for (size_t i = 0; i < n_simple_bufts; i++) {
         bufs.push_back(ggml_backend_buft_alloc_buffer(ggml_backend_meta_buft_simple_buft(buft, i), size));
-        GGML_ASSERT(bufs.back() != nullptr);
+        if (bufs.back() == nullptr) {
+            // [HYDRA] an out-of-memory card is an allocation failure the caller reports (e.g. "failed to allocate compute buffer"), not an abort
+            GGML_LOG_ERROR("%s: allocating %.2f MiB on device %zu of the meta device failed\n", __func__, size / 1048576.0, i);
+            bufs.pop_back();
+            for (ggml_backend_buffer_t b : bufs) { ggml_backend_buffer_free(b); }
+            return nullptr;
+        }
         max_size = std::max(max_size, ggml_backend_buffer_get_size(bufs.back()));
     }
     ggml_backend_meta_buffer_context * buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, bufs);
