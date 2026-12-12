@@ -3922,8 +3922,8 @@ struct ggml_tensor * ggml_mul_mat_ext(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
         struct ggml_tensor  * b,
-        struct ggml_tensor  * scale_a,
-        struct ggml_tensor  * scale_b) {
+        struct ggml_tensor  * scale_weight,
+        struct ggml_tensor  * scale_activations) {
     GGML_ASSERT(ggml_can_mul_mat(a, b));
     GGML_ASSERT(!ggml_is_transposed(a));
     if (ggml_needs_scale(b->type)) {
@@ -3931,8 +3931,8 @@ struct ggml_tensor * ggml_mul_mat_ext(
                 __func__, ggml_type_name(b->type));
         GGML_ABORT("fatal error");
     }
-    GGML_ASSERT(scale_a == NULL || scale_a->type == GGML_TYPE_F32);
-    GGML_ASSERT(scale_b == NULL || scale_b->type == GGML_TYPE_F32);
+    GGML_ASSERT(scale_weight == NULL || scale_weight->type == GGML_TYPE_F32);
+    GGML_ASSERT(scale_activations == NULL || scale_activations->type == GGML_TYPE_F32);
 
     const int64_t ne[4] = { a->ne[1], b->ne[1], b->ne[2], b->ne[3] };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
@@ -3994,8 +3994,8 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
         struct ggml_tensor  * as,
         struct ggml_tensor  * b,
         struct ggml_tensor  * ids,
-        struct ggml_tensor  * scale_as,
-        struct ggml_tensor  * scale_b) {
+        struct ggml_tensor  * scale_weight,
+        struct ggml_tensor  * scale_activations) {
     GGML_ASSERT(!ggml_is_transposed(as));
     GGML_ASSERT(ids->type == GGML_TYPE_I32);
     if (ggml_needs_scale(b->type)) {
@@ -4030,7 +4030,7 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
         result->src[GGML_MM_SRC_SCALE] = s; // upstream: src[3]
     }
 
-    if (scale_b) {
+    if (scale_activations) {
         struct ggml_tensor * s = scale_b;
         const bool per_tensor = ggml_is_scalar(s);
         const bool per_expert = ggml_is_vector(s) && s->ne[0] == as->ne[2];
