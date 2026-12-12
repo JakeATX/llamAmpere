@@ -46584,8 +46584,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // heads, 2 KV heads, GQA 6), widths 4 and 8, sealed body 24 / 40 / 128 / 780 records (3.7K / 5.8K / 17K / 100K positions with
     // ring 512 and 128 sinks). Run with GGML_SJKVARN_FAST_FILL unset and =1 (and other split knobs) to compare.
     if (getenv("SJKVFILL_PROF27") && atoi(getenv("SJKVFILL_PROF27")) != 0) {
+        // SJKVFILL_PROF27=2: every compact width (n_q 4..8 = 3..6 warps), for the GGML_SJKVARN_FAST_CI=auto cut
+        const bool all_nq = atoi(getenv("SJKVFILL_PROF27")) == 2;
         for (int64_t ng : {24, 40, 128, 780}) {
-            for (int64_t n_q : {4, 8}) {
+            for (int64_t n_q : {4, 5, 6, 7, 8}) {
+                if (!all_nq && n_q != 4 && n_q != 8) {
+                    continue;
+                }
                 auto * t = new test_flash_attn_ext_sj_kvarn(n_q, 12, 2, ng, 512, false, false, GGML_TYPE_TQ6_0, 128, true,
                         GGML_TYPE_F32, 4, 4, 0, 0, 0);
                 t->route_tag = "prof27";

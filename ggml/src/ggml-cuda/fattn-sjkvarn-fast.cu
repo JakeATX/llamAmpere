@@ -1136,13 +1136,22 @@ bool ggml_cuda_fattn_sj_kvarn_fast_try(ggml_backend_cuda_context & ctx, ggml_ten
     }
     // [A8] Opt-in folded CI mode (GGML_SJKVARN_FAST_CI=1/2/3/4, default OFF; 4 keeps FP32 accumulate): 3-stage 1-barrier ring +
     // 3 CTAs/SM at W<=4 + SMEM Q cache + mask prefetch + FP16-accum HMMA (512 TC cyc < HBM floor).
+    // GGML_SJKVARN_FAST_CI=auto (SJKV-CI4AUTO): CI 4 (FP32 accumulate) only where its op screen won, i.e. kernels of at least
+    // GGML_SJKVARN_CI4_MIN_W warps (default 5 = 6..8 query rows). 12-12 RTX 3090 screen at the 27B 2-card shape, 24..780
+    // records: n_q 6 -1..-5%, n_q 7 -3..-7%, n_q 8 -5..-7%; n_q 4 (3 warps) +11..+15%, n_q 5 (4 warps) +6..+14%. Unset = off.
     static const int ci_mode = [] {
         const char * e = getenv("GGML_SJKVARN_FAST_CI");
+        if (e && strcmp(e, "auto") == 0) return -1;
         return e && *e ? atoi(e) : 0;
     }();
-    if (ci_mode > 0 && half < 0 && ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc)) {
-        if (rot ? fattn_sj_kvarn_fast::dispatch_ci<true>(ctx, dst, ci_mode)
-                : fattn_sj_kvarn_fast::dispatch_ci<false>(ctx, dst, ci_mode)) {
+    static const int ci4_min_w = [] {
+        const char * e = getenv("GGML_SJKVARN_CI4_MIN_W");
+        return e && *e ? atoi(e) : 5;
+    }();
+    const int ci_eff = ci_mode >= 0 ? ci_mode : ((6*n_q + 7)/8 >= ci4_min_w ? 4 : 0);
+    if (ci_eff > 0 && half < 0 && ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc)) {
+        if (rot ? fattn_sj_kvarn_fast::dispatch_ci<true>(ctx, dst, ci_eff)
+                : fattn_sj_kvarn_fast::dispatch_ci<false>(ctx, dst, ci_eff)) {
             return true;
         }
     }
