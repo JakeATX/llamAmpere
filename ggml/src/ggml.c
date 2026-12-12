@@ -7892,6 +7892,7 @@ struct ggml_tensor * ggml_gated_delta_net(
         int64_t               K,
         int32_t               emit_mode) {
     GGML_ASSERT(emit_mode >= 0 && emit_mode <= 2);
+    GGML_ASSERT(ggml_is_contiguous_rows(q));
     GGML_ASSERT(ggml_is_contiguous_rows(k));
     GGML_ASSERT(ggml_is_contiguous_rows(v));
     GGML_ASSERT(ggml_is_contiguous(g));
