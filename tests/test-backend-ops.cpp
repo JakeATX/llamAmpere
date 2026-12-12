@@ -23221,6 +23221,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     bool mask_bits = false;  // mask "m" as the one-bit packed I32 mask (mask_mode 0, no row_mask / streams / packed_pair)
     bool d128 = false;       // INKPREFILL (ggml-inksjd128.h): also mark the node as packed D 128 pairs (same Q layout as inksj)
     bool basis128 = false;   // SJKV128 (ggml-inksjd128.h bit 27): with d128 on an unfused node, Q/K/V share the cache basis per half
+    bool sj_half = false;    // SJKV128-HALF: split_side >= 0 node carries the half marker (ggml-inksj.h)
     int split_side = -1;     // SJKV128 decode split: >= 0 = one half of a split pair node (plain node, no markers); every q
                              // head holds real values in half split_side only and only that output half is compared
     float q_mult = 1.0f;     // SJKV128 route cases: scale of the real q values (larger = peakier softmax)
@@ -23345,6 +23346,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         if (sinks_only) { result += ",sinks=1"; }
         if (inksj) { result += ",inksj=1"; }
         if (split_side >= 0) { result += ",split_side=" + std::to_string(split_side); }
+        if (sj_half) { result += ",half=1"; }
         if (q_mult != 1.0f) { result += ",q_mult=" + std::to_string((int) q_mult); }
         if (route_tag) { result += std::string(",route=") + route_tag; }
         if (d128) { result += ",d128=1"; }
@@ -23571,6 +23573,10 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                 if (inksj) {
                     ggml_flash_attn_ext_set_inksj(o);
                 }
+                if (sj_half) {
+                    GGML_ASSERT(split_side >= 0);
+                    ggml_flash_attn_ext_set_sj_half(o, split_side);
+                }
                 if (fused_rot) {
                     ggml_flash_attn_ext_set_sj_kvarn_rot(o, 256);
                 }
@@ -23650,6 +23656,10 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                 }
                 if (inksj) {
                     ggml_flash_attn_ext_set_inksj(o);
+                }
+                if (sj_half) {
+                    GGML_ASSERT(split_side >= 0);
+                    ggml_flash_attn_ext_set_sj_half(o, split_side);
                 }
                 if (d128) {
                     ggml_flash_attn_ext_set_ink_sj_d128(o);
@@ -43145,11 +43155,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     if (getenv("SJKV128_ROUTE_CASES") && atoi(getenv("SJKV128_ROUTE_CASES")) != 0) {
         struct shp { const char * name; int64_t g, P; };
         for (const shp & m : std::vector<shp>{ { "nb", 6, 4 }, { "ml", 8, 2 }, { "qw", 7, 2 } }) {
-            for (int64_t n_q : {1, 4, 8}) {
+            for (int64_t n_q : {1, 2, 3, 4, 8}) { // 2, 3: the rows path with 2 and 3 query warps (SJKV128-HALF review)
                 for (int64_t ng : {2, 6, 12}) {
                     for (int64_t ring : {130, 517}) {
                         for (float qm : {1.0f, 8.0f}) {
                             for (int side = -1; side <= 1; ++side) {
+                              for (int hm = 0; hm <= (side < 0 ? 0 : 1); ++hm) { // SJKV128-HALF: split halves with and without the marker
                                 const int64_t nh = side < 0 ? 2*m.g*m.P : m.g*m.P;
                                 auto * t = new test_flash_attn_ext_sj_kvarn(n_q, nh, m.P, ng, ring, false, false,
                                         GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0, 0, 0);
@@ -43157,11 +43168,35 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                     t->inksj = t->d128 = t->basis128 = true;
                                 } else {
                                     t->split_side = side;
+                                    t->sj_half = hm != 0;
                                 }
                                 t->q_mult = qm;
                                 t->route_tag = m.name;
                                 test_cases.emplace_back(t);
+                              }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // SJKV128 deep split-half accuracy (only with SJKV128_DEEP_CASES=1; filter -p route=deep): Nanbeige shape at 16K and 100K
+    // depth (128 / 780 record groups), both decode-split sides with and without the half marker, the decode widths. Added
+    // after the model KLD (half marker on vs off) was bit-identical at 2K depth but 0.0081 at 16K: each case prints its NMSE.
+    if (getenv("SJKV128_DEEP_CASES") && atoi(getenv("SJKV128_DEEP_CASES")) != 0) {
+        for (int64_t n_q : {1, 4, 8}) {
+            for (int64_t ng : {128, 780}) {
+                for (float qm : {1.0f, 8.0f}) {
+                    for (int side = 0; side <= 1; ++side) {
+                        for (int hm = 0; hm <= 1; ++hm) {
+                            auto * t = new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, ng, 517, false, false,
+                                    GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0, 0, 0);
+                            t->split_side = side;
+                            t->sj_half = hm != 0;
+                            t->q_mult = qm;
+                            t->route_tag = "deep";
+                            test_cases.emplace_back(t);
                         }
                     }
                 }
@@ -46529,14 +46564,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // 8 KV heads of 128 = 4 SJ head pairs). Verify width 4 and prefill ubatch 1024: q8_0 K/V (filter kv=100352), the SJ split half
     // (plain GQA-6 node, zero q half; route=prof_split), the unsplit pair node (route=prof_pair) and the pair prefill (D128 route).
     if (getenv("SJKV128_PROF_CASES") && atoi(getenv("SJKV128_PROF_CASES")) != 0) {
-        for (int64_t nb : {4, 1024}) {
-            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, 100352, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32,
-                    GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        // depth: 24 groups = 3.6K, 128 = 16.9K, 780 = 100.4K KV positions (128 per group + ring 512); q8_0 control at each
+        for (int64_t ng : {24, 128, 780}) {
+            for (int64_t nb : {4, 1024}) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, ng * 128 + 512, nb, true, false, 0.0f, 0.0f,
+                        GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            }
+            for (int64_t n_q : {1, 4}) {
+                for (int side = 0; side <= 1; ++side) {
+                    for (bool hm : {false, true}) { // SJKV128-HALF: the split half without and with the half marker
+                        auto * ts = new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, ng, 512, false, false, GGML_TYPE_TQ6_0, 128, true,
+                                GGML_TYPE_F32, 4, 4, 0, 0, 0);
+                        ts->split_side = side; ts->sj_half = hm; ts->route_tag = "prof_split";
+                        test_cases.emplace_back(ts);
+                    }
+                }
+            }
         }
-        auto * ts = new test_flash_attn_ext_sj_kvarn(4, 24, 4, 780, 512, false, false, GGML_TYPE_TQ6_0, 128, true,
-                GGML_TYPE_F32, 4, 4, 0, 0, 0);
-        ts->split_side = 0; ts->route_tag = "prof_split";
-        test_cases.emplace_back(ts);
         for (int64_t n_q : {4, 1024}) {
             auto * tp = new test_flash_attn_ext_sj_kvarn(n_q, 48, 4, 780, n_q == 4 ? 512 : 1100, false, false, GGML_TYPE_TQ6_0, 128, true,
                     GGML_TYPE_F32, 4, 4, 0, 0, 0);

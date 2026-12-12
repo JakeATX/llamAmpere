@@ -1899,6 +1899,7 @@ struct llm_graph_context {
         const std::vector<uint32_t> * stream_ids   = nullptr; // [MU24D-NONSEQ] physical stream IDs for non-contiguous ubatches
         ggml_tensor * wush_ao = nullptr; // EXPERIMENTAL WUSH-KV: output transform replacing the inverse Hadamard
         bool inksj = false; // INKKV: Inkling pair-packed heads (ggml-inksj.h marker on the node)
+        int half_side = -1; // SJKV128-HALF: decode-split half node, real q values in lanes [128*side, +128) (ggml-inksj.h)
         bool kunrot = false; // INKKV candidate A: K un-rotated in the cache, the node keeps Q un-rotated (ggml-inksj.h)
         bool swa_plain = false; // SJSWAPLAIN: body == nullptr, a plain FA node in the rotated basis; un-rotate its output
         int rot_group = 0; // SJKV128: un-rotate the output with this ggml_turbo_wht group (0: from the body type / 256)

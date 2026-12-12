@@ -138,7 +138,7 @@ static __device__ __forceinline__ void cp_async_cg_16_ci(const uint32_t dst_s, c
 //   1 = FP32 HMMA on K (raw_pairs K, zero HADD2/HFMA2!) + FP32 HMMA on V (raw_pairs V) [NMSE ~3.9e-10]
 //   2 = FP32 HMMA on K (raw_pairs K) + per-strip FP16 HMMA.16816.F16 on decoded V -> FP32 acc [NMSE ~2.1e-7, LSE err = 0]
 //   3 = FP16 HMMA.16816.F16 on decoded K + per-strip FP16 HMMA.16816.F16 on decoded V -> FP32 acc [NMSE ~3.2e-5]
-template <int max_warps, int NSTAGE, bool rot, bool compact, int fast_mode, bool ci_opt = false, bool evict = false>
+template <int max_warps, int NSTAGE, bool rot, bool compact, int fast_mode, bool ci_opt = false, bool evict = false, int HALF = -1>
 __launch_bounds__(WARP_SIZE*max_warps, (ci_opt && max_warps <= 4) ? 3 : (max_warps <= 6 ? 2 : 1))
 static __global__ void flash_attn_ext_sj_kvarn_fast(
         const char * __restrict__ Q,
@@ -172,6 +172,12 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
     constexpr bool use_raw_k = (fast_mode == 1 || fast_mode == 2);
     constexpr bool use_f16_k = (fast_mode == 3);
     constexpr bool use_f16_v = (fast_mode == 2 || fast_mode == 3);
+    // SJKV128-HALF (ggml-inksj.h): HALF >= 0 = a decode-split half node, Q real only in channel tiles [CT0, CT0 + NTC_E):
+    // load and multiply only those tiles of K and V (the other half's terms are exact zeros: Q is zero there, and its
+    // output half is not defined by the node contract, written as zeros). Loop index c is local, tile CT0 + c in memory.
+    static_assert(HALF >= -1 && HALF <= 1 && !(HALF >= 0 && rot), "half nodes: graph rotation only");
+    constexpr int NTC_E = HALF < 0 ? NTC : NTC/2;
+    constexpr int CT0   = HALF < 0 ? 0 : HALF*(NTC/2);
 
     extern __shared__ __align__(16) char smem[];
 
@@ -233,10 +239,10 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
 
     const uint32_t magic = 0x64006400U;
 
-    T_B   qp[NTC];
+    T_B   qp[NTC_E];
     float c_r[2]    = {0.0f, 0.0f};
     float c_r_hi[2] = {0.0f, 0.0f}; // used only when use_raw_k == true: 16*c_r - 1024*q_sum
-    T_C   acc[NTC];
+    T_C   acc[NTC_E];
     float kq_max[2] = {-FLT_MAX/2, -FLT_MAX/2};
     float kq_sum[2] = {0.0f, 0.0f};
     float ps[2]     = {0.0f, 0.0f};
@@ -260,9 +266,9 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
     if constexpr (ci_opt) {
         uint2 * const sQ_w = sQ_warp();
 #pragma unroll
-        for (int c = 0; c < NTC; ++c) {
+        for (int c = 0; c < NTC_E; ++c) {
             float2 q0, q1;
-            load_q(c, q0, q1);
+            load_q(CT0 + c, q0, q1);
             const half2 h0 = __floats2half2_rn(q0.x, q0.y);
             const half2 h1 = __floats2half2_rn(q1.x, q1.y);
             sQ_w[c * WARP_SIZE + lane] = make_uint2(
@@ -277,9 +283,9 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
         float cr = 0.0f;
         float qs = 0.0f;
 #pragma unroll
-        for (int c = 0; c < NTC; ++c) {
-            const uint2 ks = ks2[c];
-            const uint2 kz = kz2[c];
+        for (int c = 0; c < NTC_E; ++c) {
+            const uint2 ks = ks2[CT0 + c];
+            const uint2 kz = kz2[CT0 + c];
             float2 q0, q1;
             half2 hq0, hq1;
             if constexpr (ci_opt) {
@@ -289,7 +295,7 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
                 q0 = __half22float2(hq0);
                 q1 = __half22float2(hq1);
             } else {
-                load_q(c, q0, q1);
+                load_q(CT0 + c, q0, q1);
                 hq0 = __floats2half2_rn(q0.x, q0.y);
                 hq1 = __floats2half2_rn(q1.x, q1.y);
             }
@@ -327,14 +333,14 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
 
     auto setup_exact = [&]() {
 #pragma unroll
-        for (int c = 0; c < NTC; ++c) {
+        for (int c = 0; c < NTC_E; ++c) {
             if constexpr (ci_opt) {
                 const uint2 qr = sQ_warp()[c * WARP_SIZE + lane];
                 qp[c].x[0] = fattn_sj_kvarn_u32_as_half2(qr.x);
                 qp[c].x[1] = fattn_sj_kvarn_u32_as_half2(qr.y);
             } else {
                 float2 q0, q1;
-                load_q(c, q0, q1);
+                load_q(CT0 + c, q0, q1);
                 qp[c].x[0] = __floats2half2_rn(q0.x, q0.y);
                 qp[c].x[1] = __floats2half2_rn(q1.x, q1.y);
             }
@@ -363,14 +369,14 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
             const float lo0 = z0s - 1024.0f*p0s,       lo1 = z1s - 1024.0f*p1s;
             const float hi0 = 16.0f*z0s - 1024.0f*p0s, hi1 = 16.0f*z1s - 1024.0f*p1s;
 #pragma unroll
-            for (int c = 0; c < NTC; ++c) {
+            for (int c = 0; c < NTC_E; ++c) {
                 acc[c].x[0] += lo0; acc[c].x[1] += lo1; acc[c].x[2] += hi0; acc[c].x[3] += hi1;
             }
             ps[0] = 0.0f; ps[1] = 0.0f;
         } else {
             // Decoded V (q in 0..15): no 1024*ps bias and no s=16 factor!
 #pragma unroll
-            for (int c = 0; c < NTC; ++c) {
+            for (int c = 0; c < NTC_E; ++c) {
                 acc[c].x[0] += z0s; acc[c].x[1] += z1s; acc[c].x[2] += z0s; acc[c].x[3] += z1s;
             }
         }
@@ -379,9 +385,9 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
         const uint32_t * vo = (const uint32_t *) (rec_old + RMETA_VCH + 2*((lane >> 2)*(D/8)));
         const uint32_t * vn = (const uint32_t *) (rec_new + RMETA_VCH + 2*((lane >> 2)*(D/8)));
 #pragma unroll
-        for (int c = 0; c < NTC; ++c) {
-            const float2 o = __half22float2(fattn_sj_kvarn_u32_as_half2(vo[c]));
-            const float2 n = __half22float2(fattn_sj_kvarn_u32_as_half2(vn[c]));
+        for (int c = 0; c < NTC_E; ++c) {
+            const float2 o = __half22float2(fattn_sj_kvarn_u32_as_half2(vo[CT0 + c]));
+            const float2 n = __half22float2(fattn_sj_kvarn_u32_as_half2(vn[CT0 + c]));
             // Note: 0.0625f cancels identically in (0.0625 * o.y) / (0.0625 * n.y) == o.y / n.y!
             const float r_lo = __fdividef(o.x, n.x);
             const float r_hi = __fdividef(o.y, n.y);
@@ -408,13 +414,13 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
             const float lo0 = z0s - 1024.0f*p0s,       lo1 = z1s - 1024.0f*p1s;
             const float hi0 = 16.0f*z0s - 1024.0f*p0s, hi1 = 16.0f*z1s - 1024.0f*p1s;
 #pragma unroll
-            for (int c = 0; c < NTC; ++c) {
+            for (int c = 0; c < NTC_E; ++c) {
                 acc[c].x[0] += lo0; acc[c].x[1] += lo1; acc[c].x[2] += hi0; acc[c].x[3] += hi1;
             }
             ps[0] = 0.0f; ps[1] = 0.0f;
         } else {
 #pragma unroll
-            for (int c = 0; c < NTC; ++c) {
+            for (int c = 0; c < NTC_E; ++c) {
                 acc[c].x[0] += z0s; acc[c].x[1] += z1s; acc[c].x[2] += z0s; acc[c].x[3] += z1s;
             }
         }
@@ -422,8 +428,8 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
 
         const uint32_t * vo = (const uint32_t *) (rec_old + RMETA_VCH + 2*((lane >> 2)*(D/8)));
 #pragma unroll
-        for (int c = 0; c < NTC; ++c) {
-            const float2 o = __half22float2(fattn_sj_kvarn_u32_as_half2(vo[c]));
+        for (int c = 0; c < NTC_E; ++c) {
+            const float2 o = __half22float2(fattn_sj_kvarn_u32_as_half2(vo[CT0 + c]));
             const float r_lo = o.x;
             const float r_hi = use_f16_v ? o.y : 0.0625f*o.y;
             acc[c].x[0] *= r_lo; acc[c].x[1] *= r_lo; acc[c].x[2] *= r_hi; acc[c].x[3] *= r_hi;
@@ -454,7 +460,7 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
             }
             pz[0] *= sc0; pz[1] *= sc1;
 #pragma unroll
-            for (int c = 0; c < NTC; ++c) {
+            for (int c = 0; c < NTC_E; ++c) {
                 acc[c].x[0] *= sc0; acc[c].x[1] *= sc1; acc[c].x[2] *= sc0; acc[c].x[3] *= sc1;
             }
         }
@@ -479,7 +485,32 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
         const char * vs  = ks + kv.v_payload;
         const uint32_t dst_s = ring_s + stage*STAGE_BYTES;
 
-        if constexpr (fixed_nt) {
+        if constexpr (HALF >= 0) {
+            // half node: the half's 8 channel tiles of the K and V strips (64 + 64 chunks of 16 B), full record vectors
+            constexpr int HCH = STRIP_BYTES/32; // 64 chunks per half strip
+            const int nthr_h = fixed_nt ? max_warps*WARP_SIZE : NT*WARP_SIZE;
+            if (with_meta) {
+                const uint32_t dst_m = rmeta_s + (g & 1)*RMETA_BYTES;
+                for (int q = tid_s; q < RMETA_VCH/16; q += nthr_h) {
+                    cp_async_cg_16_ci<evict>(dst_m + 16*q, rec + kv.k_scale + 16*q, evict_pol);
+                }
+                for (int q = tid_s; q < (RMETA_BYTES - RMETA_VCH)/16; q += nthr_h) {
+                    cp_async_cg_16_ci<evict>(dst_m + RMETA_VCH + 16*q, rec + kv.v_ch + 16*q, evict_pol);
+                }
+            }
+            for (int q = tid_s; q < 2*HCH; q += nthr_h) {
+                const int which = q >= HCH;
+                const int ch = CT0*8 + (q - which*HCH);
+                cp_async_cg_16_ci<evict>(dst_s + which*STRIP_BYTES + 16*ch, (which ? vs : ks) + 16*ch, evict_pol);
+            }
+            if (tid_s < 6) {
+                const int half_off = 16*(tid_s & 1);
+                const char * src = tid_s < 2 ? rec + kv.k_tok   + sl*32 + half_off
+                                 : tid_s < 4 ? rec + kv.v_scale + sl*32 + half_off
+                                 :             rec + kv.v_zero  + sl*32 + half_off;
+                cp_async_cg_16_ci<evict>(dst_s + 2*STRIP_BYTES + 16*tid_s, src, evict_pol);
+            }
+        } else if constexpr (fixed_nt) {
             constexpr int NTHR = max_warps*WARP_SIZE;
             if (with_meta) {
                 const uint32_t dst_m = rmeta_s + (g & 1)*RMETA_BYTES;
@@ -552,9 +583,11 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
 
     auto issue_exact = [&](const char * rows, const size_t nb, const int type) {
         const float tq6_mag = type == GGML_TYPE_TQ6_0 ? TQ6_CENTROIDS[32 + lane] : 0.0f;
-        for (int q = tid_s; q < EXACT_BYTES/16; q += nthr_s) {
-            const int r = q / (EXACT_ROW_BYTES/16);
-            const int j = q % (EXACT_ROW_BYTES/16);
+        // half node: the half's 16 of the 32 chunks per row (the swizzle j ^ (r & 7) keeps a chunk inside its half)
+        constexpr int XCH = HALF < 0 ? EXACT_ROW_BYTES/16 : EXACT_ROW_BYTES/32;
+        for (int q = tid_s; q < 16*XCH; q += nthr_s) {
+            const int r = q / XCH;
+            const int j = (HALF < 0 ? 0 : HALF*XCH) + q % XCH;
             if (type != GGML_TYPE_F16) {
                 half2 * out = (half2 *) (ring + r*EXACT_ROW_BYTES + 16*(j ^ (r & 7)));
 #pragma unroll
@@ -654,9 +687,9 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
             // 2x SM 8.6 TC throughput: HMMA.16816.F16 on decoded K codes [0..15]
             T_CH kqh;
 #pragma unroll
-            for (int c = 0; c < NTC; ++c) {
+            for (int c = 0; c < NTC_E; ++c) {
                 T_A a;
-                decode_pairs(kwp[c*WARP_SIZE], magic, a.x);
+                decode_pairs(kwp[(CT0 + c)*WARP_SIZE], magic, a.x);
                 mma(kqh, a, qp[c]);
             }
             const float2 f0 = __half22float2(kqh.x[0]);
@@ -665,9 +698,9 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
         } else {
             // Exact FP32 HMMA with raw_pairs K (ZERO HADD2 / HFMA2 decode insns!)
 #pragma unroll
-            for (int c = 0; c < NTC; ++c) {
+            for (int c = 0; c < NTC_E; ++c) {
                 T_A a;
-                raw_pairs(kwp[c*WARP_SIZE], magic, a.x);
+                raw_pairs(kwp[(CT0 + c)*WARP_SIZE], magic, a.x);
                 mma(kq, a, qp[c]);
             }
         }
@@ -712,17 +745,17 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
             ps[0] += pe0.x + pe0.y;
             ps[1] += pe1.x + pe1.y;
 #pragma unroll
-            for (int c = 0; c < NTC; ++c) {
+            for (int c = 0; c < NTC_E; ++c) {
                 T_A a;
-                raw_pairs(vwp[c*WARP_SIZE], magic, a.x);
+                raw_pairs(vwp[(CT0 + c)*WARP_SIZE], magic, a.x);
                 mma(acc[c], a, P);
             }
         } else {
             // Per-strip FP16 HMMA.16816.F16 on decoded V [0..15] accumulated into FP32 acc[c] (2x V TC rate!)
 #pragma unroll
-            for (int c = 0; c < NTC; ++c) {
+            for (int c = 0; c < NTC_E; ++c) {
                 T_A a;
-                decode_pairs(vwp[c*WARP_SIZE], magic, a.x);
+                decode_pairs(vwp[(CT0 + c)*WARP_SIZE], magic, a.x);
                 T_CH dv;
                 mma(dv, a, P);
                 const float2 d0 = __half22float2(dv.x[0]);
@@ -765,12 +798,12 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
 
         T_C kq;
 #pragma unroll
-        for (int c = 0; c < NTC; ++c) {
+        for (int c = 0; c < NTC_E; ++c) {
             T_A a;
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const int row = (lane >> 2) + 8*(l & 1);
-                const int cp  = 8*c + 4*(l >> 1) + (lane & 3);
+                const int cp  = 8*(CT0 + c) + 4*(l >> 1) + (lane & 3);
                 a.x[l] = fattn_sj_kvarn_u32_as_half2(exact_word(row, cp));
             }
             mma(kq, a, qp[c]);
@@ -785,12 +818,12 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
         cp_async_wait_all();
         sync_split();
 #pragma unroll
-        for (int c = 0; c < NTC; ++c) {
+        for (int c = 0; c < NTC_E; ++c) {
             T_A a;
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const int row = 8*(l >> 1) + (lane >> 2);
-                const int cp  = 8*c + 4*(l & 1) + (lane & 3);
+                const int cp  = 8*(CT0 + c) + 4*(l & 1) + (lane & 3);
                 a.x[l] = ggml_cuda_movmatrix(fattn_sj_kvarn_u32_as_half2(exact_word(row, cp)));
             }
             mma(acc[c], a, P);
@@ -814,7 +847,7 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
             float * a = slot_acc (smem_combine, slot);
             float * m = slot_meta(smem_combine, slot);
 #pragma unroll
-            for (int c = 0; c < NTC; ++c) {
+            for (int c = 0; c < NTC_E; ++c) {
 #pragma unroll
                 for (int l = 0; l < 4; ++l) {
                     const int col = 2*(lane & 3) + (l & 1);
@@ -841,7 +874,7 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
             kq_sum[0] = sa0*kq_sum[0] + sb0*os0;
             kq_sum[1] = sa1*kq_sum[1] + sb1*os1;
 #pragma unroll
-            for (int c = 0; c < NTC; ++c) {
+            for (int c = 0; c < NTC_E; ++c) {
 #pragma unroll
                 for (int l = 0; l < 4; ++l) {
                     const int col = 2*(lane & 3) + (l & 1);
@@ -864,13 +897,13 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
         if (single) {
             const float inv0 = 1.0f/kq_sum[0], inv1 = 1.0f/kq_sum[1];
 #pragma unroll
-            for (int c = 0; c < NTC; ++c) {
+            for (int c = 0; c < NTC_E; ++c) {
 #pragma unroll
                 for (int l = 0; l < 4; ++l) {
                     acc[c].x[l] *= (l & 1) ? inv1 : inv0;
                 }
             }
-            sj_kvarn_rot256_frag<T_C, NTC>(acc, lane);
+            sj_kvarn_rot256_frag<T_C, NTC_E>(acc, lane);
             kq_sum[0] = 1.0f;
             kq_sum[1] = 1.0f;
         }
@@ -887,9 +920,16 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
             const float inv = single ? 1.0f/kq_sum[e] : 1.0f;
             float * out = dst + ((size_t) (col_query(col)*ne02 + head)*gridDim.y + blockIdx.y)*D;
 #pragma unroll
-            for (int c = 0; c < NTC; ++c) {
-                const int d = 16*c + (lane >> 2) + 8*(l >> 1);
+            for (int c = 0; c < NTC_E; ++c) {
+                const int d = 16*(CT0 + c) + (lane >> 2) + 8*(l >> 1);
                 out[d] = acc[c].x[l + e]*inv;
+            }
+            if constexpr (HALF >= 0) {
+#pragma unroll
+                for (int c = 0; c < NTC_E; ++c) {
+                    const int d = 16*((NTC/2 - CT0) + c) + (lane >> 2) + 8*(l >> 1);
+                    out[d] = 0.0f;
+                }
             }
         }
     }
@@ -910,9 +950,9 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
 #endif
 }
 
-template <int max_warps, int NSTAGE, bool rot, bool compact, int fast_mode, bool ci_opt = false, bool evict = false>
+template <int max_warps, int NSTAGE, bool rot, bool compact, int fast_mode, bool ci_opt = false, bool evict = false, int HALF = -1>
 static fattn_kernel_t get_fast_kernel() {
-    fattn_kernel_t kernel = flash_attn_ext_sj_kvarn_fast<max_warps, NSTAGE, rot, compact, fast_mode, ci_opt, evict>;
+    fattn_kernel_t kernel = flash_attn_ext_sj_kvarn_fast<max_warps, NSTAGE, rot, compact, fast_mode, ci_opt, evict, HALF>;
     const int id = ggml_cuda_get_device();
     static bool initialized[GGML_CUDA_MAX_DEVICES] = {false};
     if (!initialized[id]) {
@@ -948,7 +988,8 @@ static bool dispatch_ci(ggml_backend_cuda_context & ctx, ggml_tensor * dst, cons
     if (shared_bytes_ci(W) > ggml_cuda_info().devices[ctx.device].smpbo) {
         return false;
     }
-    const int fmode = (ci_mode == 3) ? 2 : 3;
+    // ci 4 = folded structure on the default FP32-accumulate mode 1 (ci 1/2 run mode 3, ci 3 mode 2: FP16 accumulate, KLD ~0.008)
+    const int fmode = (ci_mode == 4) ? 1 : ((ci_mode == 3) ? 2 : 3);
     const bool evict = (ci_mode == 2);
     static std::atomic_flag engaged = ATOMIC_FLAG_INIT;
     if (!engaged.test_and_set(std::memory_order_relaxed)) {
@@ -965,7 +1006,9 @@ static bool dispatch_ci(ggml_backend_cuda_context & ctx, ggml_tensor * dst, cons
             default: launch_ci_w<6, rot, FM, EV>(ctx, dst); break;
         }
     };
-    if (fmode == 2) {
+    if (fmode == 1) {
+        go(std::integral_constant<int, 1>{}, std::false_type{});
+    } else if (fmode == 2) {
         go(std::integral_constant<int, 2>{}, std::false_type{});
     } else if (evict) {
         go(std::integral_constant<int, 3>{}, std::true_type{});
@@ -975,24 +1018,24 @@ static bool dispatch_ci(ggml_backend_cuda_context & ctx, ggml_tensor * dst, cons
     return true;
 }
 
-template <int max_warps, bool rot, bool compact, int fast_mode>
+template <int max_warps, bool rot, bool compact, int fast_mode, int HALF = -1>
 static void launch_fast_nstage(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int NT, const int KW, const int nstage_req) {
     const bool use4 = nstage_req >= 4;
     const int nstage = use4 ? 4 : 2;
-    fattn_kernel_t kernel = use4 ? get_fast_kernel<max_warps, 4, rot, compact, fast_mode>()
-                                 : get_fast_kernel<max_warps, 2, rot, compact, fast_mode>();
+    fattn_kernel_t kernel = use4 ? get_fast_kernel<max_warps, 4, rot, compact, fast_mode, false, false, HALF>()
+                                 : get_fast_kernel<max_warps, 2, rot, compact, fast_mode, false, false, HALF>();
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set()) {
         cudaFuncAttributes attr;
         CUDA_CHECK(cudaFuncGetAttributes(&attr, reinterpret_cast<const void *>(kernel)));
         int ctas = 0;
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, kernel, WARP_SIZE*NT*KW, shared_bytes(NT, KW, nstage)));
-        GGML_LOG_INFO("SJKVARN FAST: mode=%d warps=%d compact=%d rot=%d nstage=%d -> %d CTA/SM (regs %d, local %zu B)\n",
-            fast_mode, NT*KW, (int) compact, (int) rot, nstage, ctas, attr.numRegs, attr.localSizeBytes);
+        GGML_LOG_INFO("SJKVARN FAST: mode=%d warps=%d compact=%d rot=%d nstage=%d half=%d -> %d CTA/SM (regs %d, local %zu B)\n",
+            fast_mode, NT*KW, (int) compact, (int) rot, nstage, HALF, ctas, attr.numRegs, attr.localSizeBytes);
     }
     char kname[64];
-    snprintf(kname, sizeof(kname), "sj_kvarn_fast_%s_w%d_m%d_n%d_r%d",
-             compact ? "c" : "rows", max_warps, fast_mode, nstage, (int) rot);
+    snprintf(kname, sizeof(kname), "sj_kvarn_fast_%s_w%d_m%d_n%d_r%d%s",
+             compact ? "c" : "rows", max_warps, fast_mode, nstage, (int) rot, HALF < 0 ? "" : HALF == 0 ? "_h0" : "_h1");
     launch_fattn<D, NCOLS2, NCOLS2>(
         ctx, dst, kernel, NT*KW, shared_bytes(NT, KW, nstage), UNIT,
         /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/false, /*use_sparse=*/false,
@@ -1002,7 +1045,20 @@ static void launch_fast_nstage(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 }
 
 template <int max_warps, bool rot, bool compact>
-static void dispatch_mode(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int NT, const int KW, const int mode, const int nstage) {
+static void dispatch_mode(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int NT, const int KW, const int mode, const int nstage,
+                          const int half = -1) {
+    // SJKV128-HALF: half nodes take the half kernels in the default mode (1) without fused rotation; anything else
+    // computes the full 256-wide node, which agrees on the real half
+    if constexpr (!rot) {
+        if (half >= 0 && mode == 1) {
+            if (half == 0) {
+                launch_fast_nstage<max_warps, rot, compact, 1, 0>(ctx, dst, NT, KW, nstage);
+            } else {
+                launch_fast_nstage<max_warps, rot, compact, 1, 1>(ctx, dst, NT, KW, nstage);
+            }
+            return;
+        }
+    }
     if (mode == 3) {
         launch_fast_nstage<max_warps, rot, compact, 3>(ctx, dst, NT, KW, nstage);
     } else if (mode == 2) {
@@ -1013,21 +1069,21 @@ static void dispatch_mode(ggml_backend_cuda_context & ctx, ggml_tensor * dst, co
 }
 
 template <bool rot>
-static bool dispatch_shape(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int mode, const int nstage) {
+static bool dispatch_shape(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int mode, const int nstage, const int half = -1) {
     const int n_q = (int) dst->src[0]->ne[1];
     const int gqa = (int) (dst->src[0]->ne[2] / dst->src[1]->ne[2]);
     if (n_q >= 4 && n_q <= 8 && gqa == 6) {
         const int W = (6*n_q + 7)/8; // 4->3, 5->4, 6->5, 7/8->6
         switch (W) {
-            case 3:  dispatch_mode<3, rot, true>(ctx, dst, 3, 1, mode, nstage); return true;
-            case 4:  dispatch_mode<4, rot, true>(ctx, dst, 4, 1, mode, nstage); return true;
-            case 5:  dispatch_mode<5, rot, true>(ctx, dst, 5, 1, mode, nstage); return true;
-            default: dispatch_mode<6, rot, true>(ctx, dst, 6, 1, mode, nstage); return true;
+            case 3:  dispatch_mode<3, rot, true>(ctx, dst, 3, 1, mode, nstage, half); return true;
+            case 4:  dispatch_mode<4, rot, true>(ctx, dst, 4, 1, mode, nstage, half); return true;
+            case 5:  dispatch_mode<5, rot, true>(ctx, dst, 5, 1, mode, nstage, half); return true;
+            default: dispatch_mode<6, rot, true>(ctx, dst, 6, 1, mode, nstage, half); return true;
         }
     }
     if (n_q >= 1 && n_q <= 4) {
         const int KW = 4 / n_q;
-        dispatch_mode<4, rot, false>(ctx, dst, n_q, KW, mode, nstage);
+        dispatch_mode<4, rot, false>(ctx, dst, n_q, KW, mode, nstage, half);
         return true;
     }
     return false;
@@ -1065,22 +1121,25 @@ bool ggml_cuda_fattn_sj_kvarn_fast_try(ggml_backend_cuda_context & ctx, ggml_ten
         return false;
     }
     const int n_q = (int) dst->src[0]->ne[1];
+    // SJKV128-HALF (ggml-inksj.h): a decode-split half node; the half kernels read half of every strip, so n_q = 1 takes them
+    // too (the stream kernel reads the whole records)
+    const int half = rot ? -1 : ggml_flash_attn_ext_sj_half(dst);
     // n_q = 1 stays on the stream kernel by default (INKDEC perf, 3090: fast 200.7 vs stream 189.1 us at ring 4096);
     // GGML_SJKVARN_FAST_MIN_NQ=1 sends it here too
     static const int min_nq = [] {
         const char * e = getenv("GGML_SJKVARN_FAST_MIN_NQ");
         return e && *e ? std::max(1, atoi(e)) : 2;
     }();
-    if (n_q < min_nq || n_q > 8) {
+    if ((n_q < min_nq && !(half >= 0 && mode == 1)) || n_q > 8) { // half kernels exist in mode 1 only
         return false;
     }
-    // [A8] Opt-in folded CI mode (GGML_SJKVARN_FAST_CI=1/2/3, default OFF): 3-stage 1-barrier ring +
+    // [A8] Opt-in folded CI mode (GGML_SJKVARN_FAST_CI=1/2/3/4, default OFF; 4 keeps FP32 accumulate): 3-stage 1-barrier ring +
     // 3 CTAs/SM at W<=4 + SMEM Q cache + mask prefetch + FP16-accum HMMA (512 TC cyc < HBM floor).
     static const int ci_mode = [] {
         const char * e = getenv("GGML_SJKVARN_FAST_CI");
         return e && *e ? atoi(e) : 0;
     }();
-    if (ci_mode > 0 && ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc)) {
+    if (ci_mode > 0 && half < 0 && ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc)) {
         if (rot ? fattn_sj_kvarn_fast::dispatch_ci<true>(ctx, dst, ci_mode)
                 : fattn_sj_kvarn_fast::dispatch_ci<false>(ctx, dst, ci_mode)) {
             return true;
@@ -1093,5 +1152,5 @@ bool ggml_cuda_fattn_sj_kvarn_fast_try(ggml_backend_cuda_context & ctx, ggml_ten
     }();
     const int nstage = nstage_env != 0 ? nstage_env : (mode >= 2 ? 4 : 2);
     return rot ? fattn_sj_kvarn_fast::dispatch_shape<true>(ctx, dst, mode, nstage)
-               : fattn_sj_kvarn_fast::dispatch_shape<false>(ctx, dst, mode, nstage);
+               : fattn_sj_kvarn_fast::dispatch_shape<false>(ctx, dst, mode, nstage, half);
 }
