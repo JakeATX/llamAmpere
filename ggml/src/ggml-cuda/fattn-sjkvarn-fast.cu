@@ -1142,7 +1142,7 @@ bool ggml_cuda_fattn_sj_kvarn_fast_try(ggml_backend_cuda_context & ctx, ggml_ten
     static const int ci_mode = [] {
         const char * e = getenv("GGML_SJKVARN_FAST_CI");
         if (e && strcmp(e, "auto") == 0) return -1;
-        return e && *e ? atoi(e) : 0;
+        return e && *e ? std::max(0, atoi(e)) : 0; // only "auto" selects the width cut
     }();
     static const int ci4_min_w = [] {
         const char * e = getenv("GGML_SJKVARN_CI4_MIN_W");
