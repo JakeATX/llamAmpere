@@ -4069,9 +4069,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     cb(selected_experts, "ffn_moe_topk", il);
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
-        // TODO: Use scalar div instead when/if implemented
-        ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
-        selected_experts = ggml_cast(ctx0, ggml_scale(ctx0, f_sel, 1.0f / float(hparams.n_group_experts)), GGML_TYPE_I32);
         probs = ggml_reshape_3d(ctx0, probs, 1, hparams.n_expert, n_tokens);
     } else {
         probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
@@ -4080,6 +4077,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
     cb(weights, "ffn_moe_weights", il);
 
+    if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
+        // the weights are indexed by the experts, the ids below select the adjugate experts
+        // TODO: Use scalar div instead when/if implemented
+        ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
+        selected_experts = ggml_cast(ctx0, ggml_scale(ctx0, f_sel, 1.0f / float(hparams.n_group_experts)), GGML_TYPE_I32);
+    }
 
     if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
@@ -4711,9 +4714,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     // an expert output can be scaled by a norm weight, then normalized, before the router weights apply
-    if (post_exp_norm) {
+    // ergo: each expert has its own norm weight [n_embd, n_expert], applied after the norm
+    if (post_exp_norm && arch != LLM_ARCH_ERGO) {
         experts = ggml_mul(ctx0, experts, post_exp_norm);
         experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
+        cb(experts, "ffn_moe_post_exp_norm", il);
+    } else if (post_exp_norm) {
+        GGML_ASSERT(post_exp_norm->ne[1] == n_expert);
+        ggml_tensor * ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+        ids = ggml_reshape_1d(ctx0, ids, n_expert_used * n_tokens);
+        ggml_tensor * norm_w = ggml_get_rows(ctx0, post_exp_norm, ids); // [n_embd, n_expert_used * n_tokens]
+        norm_w = ggml_reshape_3d(ctx0, norm_w, experts->ne[0], n_expert_used, n_tokens);
+        experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
+        experts = ggml_mul(ctx0, experts, norm_w);
         cb(experts, "ffn_moe_post_exp_norm", il);
     }
 
@@ -13297,9 +13310,10 @@ void llm_graph_context::build_pooling(
 
 void llm_graph_context::build_logits() const {
     // a pooled embeddings context outputs one vector per sequence, so its graph skips the LM head
-    if (cparams.embeddings && pooling_type != LLAMA_POOLING_TYPE_NONE) {
-        res->t_logits     = nullptr;
-        res->t_logits_ref = nullptr;
+    // the dense modules mark an embedding model: its outputs are the projected rows, see build_dense_out()
+    const bool has_dense = model.dense_2_out_layers || model.dense_2_out_layers_b || model.dense_3_out_layers;
+    if (cparams.embeddings && (pooling_type != LLAMA_POOLING_TYPE_NONE || has_dense)) {
+        res->t_logits = nullptr;
     }
 
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here

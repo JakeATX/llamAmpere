@@ -267,7 +267,7 @@ static ggml_backend_buft_alloc_buffer_n_plan_t ggml_backend_buft_alloc_buffer_n_
         }
 
         // flush the current buffer if adding this tensor would exceed max_size
-        if (cur_buf_size > 0 && (cur_buf_size + this_size) > max_size) {
+        if (this_size > 0 && cur_buf_size > 0 && (cur_buf_size + this_size) > max_size) {
             plan.push_back({ cur_buf_size, first, i });
             cur_buf_size = this_size;
             first        = i;
@@ -781,6 +781,11 @@ void ggml_backend_tensor_get_async(ggml_backend_t backend, const struct ggml_ten
     ggml_moe_cache_host_restore((const char *) tensor->data + offset, size);
     GGML_ASSERT(backend);
     GGML_ASSERT(tensor);
+
+    if (size == 0) {
+        return;
+    }
+
     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
     GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor read out of bounds");
 
@@ -1563,6 +1568,8 @@ static bool ggml_is_view_op(enum ggml_op op) {
 #ifndef GGML_SCHED_MAX_PLANS
 #define GGML_SCHED_MAX_PLANS 64
 #endif
+
+static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, struct ggml_tensor * node, int cur_backend_id, int * node_backend_id);
 
 struct ggml_backend_sched_split {
     int backend_id;
@@ -2773,7 +2780,10 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
                 if (src == NULL) {
                     continue;
                 }
-                ggml_backend_t src_backend = ggml_backend_sched_get_tensor_backend(sched, src);
+                size_t src_id = ggml_hash_find(&sched->hash_set, src);
+                int src_backend_id = (src_id != GGML_HASHSET_FULL && ggml_bitset_get(sched->hash_set.used, src_id))
+                    ? sched->hv_tensor_backend_ids[src_id] : -1;
+                ggml_backend_t src_backend = src_backend_id != -1 ? sched->backends[src_backend_id] : NULL;
                 GGML_LOG_DEBUG(" %20.20s (%5.5s) [%5.5s %8.8s]", src->name,
                     fmt_size(ggml_nbytes(src)), src_backend ? ggml_backend_name(src_backend) : "NULL", GET_CAUSE(src));
             }
@@ -3071,9 +3081,20 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         int * cur_backend_id = &tensor_backend_id(node);
-        if (node->view_src != NULL && *cur_backend_id == -1) {
-            *cur_backend_id = tensor_backend_id(node->view_src);
-            SET_CAUSE(node, "4.vsrc");
+        if (node->view_src != NULL) {
+            const int view_backend_id = tensor_backend_id(node->view_src);
+            if (view_backend_id != -1 && (*cur_backend_id == -1 || !ggml_backend_sched_buffer_supported(sched, node->view_src, *cur_backend_id))) {
+                // An in-place result must be written to the original buffer even if the scheduler copies its inputs.
+                *cur_backend_id = -1;
+                ggml_backend_sched_set_if_supported(sched, node, view_backend_id, cur_backend_id);
+                for (int b = 0; b < sched->n_backends && *cur_backend_id == -1; b++) {
+                    if (ggml_backend_sched_buffer_supported(sched, node->view_src, b)) {
+                        ggml_backend_sched_set_if_supported(sched, node, b, cur_backend_id);
+                    }
+                }
+                GGML_ASSERT(*cur_backend_id != -1);
+                SET_CAUSE(node, "4.vsrc");
+            }
         }
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             struct ggml_tensor * src = node->src[j];
@@ -3138,7 +3159,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     }
                     // check if a weight is on a different and incompatible backend
                     // by starting a new split, the memory of the previously offloaded weights can be reused
-                    if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                    ggml_backend_buffer_t src_buf = src->view_src ? src->view_src->buffer : src->buffer;
+                    if (src_buf != NULL && src_buf->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                         int src_backend_id = tensor_backend_id(src);
                         if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id) &&
                             !(j == 0 && ggml_backend_sched_moe_device_supports(sched, node, cur_backend_id)) &&
@@ -3585,9 +3607,10 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 }
 
 static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
-    return t->buffer != NULL &&
-        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-        ggml_backend_buffer_is_host(t->buffer);
+    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    return buf != NULL &&
+        ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        ggml_backend_buffer_is_host(buf);
 }
 
 static bool ggml_sched_upload_kernel_enabled() {

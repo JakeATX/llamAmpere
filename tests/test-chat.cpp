@@ -2106,6 +2106,79 @@ static void test_convert_responses_to_chatcmpl() {
     }
 }
 
+// Qwen3-ASR expects conditioning text in the system turn, not next to the audio
+static void test_convert_transcriptions_to_chatcmpl() {
+    LOG_DBG("%s\n", __func__);
+
+    auto tmpls = read_templates("models/templates/Qwen3-ASR.jinja");
+
+    json input = json::parse(R"({
+        "model": "qwen3-asr",
+        "prompt": "previous segment transcript"
+    })");
+
+    std::map<std::string, uploaded_file> in_files;
+    uploaded_file file;
+    file.data = raw_buffer{ 1, 2, 3 };
+    in_files["file"] = file;
+
+    std::vector<raw_buffer> out_files;
+    json result = convert_transcriptions_to_chatcmpl(input, tmpls.get(), in_files, out_files);
+
+    const auto & messages = result.at("messages");
+    assert_equals((size_t)2, messages.size());
+
+    assert_equals(std::string("system"), messages[0].at("role").get<std::string>());
+    assert_equals(std::string("previous segment transcript"), messages[0].at("content").get<std::string>());
+
+    assert_equals(std::string("user"), messages[1].at("role").get<std::string>());
+    // the audio marker must be a media_marker part, so the server can splice the media in
+    auto assert_media_only = [](const json & content) {
+        assert_equals((size_t)1, content.size());
+        assert_equals(std::string("media_marker"), content[0].at("type").get<std::string>());
+        assert_equals(std::string(get_media_marker()), content[0].at("text").get<std::string>());
+    };
+    auto content_text = [](const json & content) {
+        std::string text;
+        for (const auto & part : content) {
+            text += part.at("text").get<std::string>();
+        }
+        return text;
+    };
+    assert_not_contains(content_text(messages[1].at("content")), "previous segment transcript");
+    assert_media_only(messages[1].at("content"));
+
+    assert_equals((size_t)1, out_files.size());
+
+    // a supplied language must not be appended back into the user turn
+    {
+        json input_lang = json::parse(R"({
+            "model": "qwen3-asr",
+            "prompt": "previous segment transcript",
+            "language": "ja"
+        })");
+        std::vector<raw_buffer> out_files_lang;
+        json result_lang = convert_transcriptions_to_chatcmpl(input_lang, tmpls.get(), in_files, out_files_lang);
+        const auto & messages_lang = result_lang.at("messages");
+        assert_equals((size_t)2, messages_lang.size());
+        assert_equals(std::string("previous segment transcript"), messages_lang[0].at("content").get<std::string>());
+        const auto user_lang = content_text(messages_lang[1].at("content"));
+        assert_not_contains(user_lang, "previous segment transcript");
+        assert_not_contains(user_lang, "language");
+    }
+
+    // no prompt means no system message and an audio-only user turn
+    {
+        json input_empty = json::parse(R"({ "model": "qwen3-asr" })");
+        std::vector<raw_buffer> out_files_empty;
+        json result_empty = convert_transcriptions_to_chatcmpl(input_empty, tmpls.get(), in_files, out_files_empty);
+        const auto & messages_empty = result_empty.at("messages");
+        assert_equals((size_t)1, messages_empty.size());
+        assert_equals(std::string("user"), messages_empty[0].at("role").get<std::string>());
+        assert_media_only(messages_empty[0].at("content"));
+    }
+}
+
 // Shared LFM2 parser cases - all variants use one output format and parser
 static void test_lfm2_parser(const std::string & template_path, bool detailed_debug) {
     auto tst = peg_tester(template_path, detailed_debug);
@@ -2714,6 +2787,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     {
         // Qwen4: Qwen3-Coder tool calls, compact "<think>...</think>" with no separators
         auto tst = peg_tester("models/templates/Qwen4-35B-A3B.jinja", detailed_debug);
+        tst.specials(qwen3_coder_specials);
 
         tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
@@ -2767,6 +2841,39 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_tool_calls({
                 { "special_function", R"({"arg1": 1})", {} },
                 { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+            })
+            .run();
+
+        // empty string value with a single newline must not consume the next parameter
+        tst.test(
+               "<tool_call>\n"
+               "<function=edit>\n"
+               "<parameter=filename>\nfoo.cpp\n</parameter>\n"
+               "<parameter=newString>\n</parameter>\n"
+               "<parameter=oldString>\nfoo\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ edit_tool })
+            .expect_tool_calls({
+                { "edit", R"({"filename": "foo.cpp", "newString": "", "oldString": "foo"})", {} },
+            })
+            .run();
+
+        tst.test(
+               "<tool_call>\n"
+               "<function=edit>\n"
+               "<parameter=filename>\nfoo.cpp\n</parameter>\n"
+               "<parameter=newString>\n\n</parameter>\n"
+               "<parameter=oldString>\nfoo\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ edit_tool })
+            .expect_tool_calls({
+                { "edit", R"({"filename": "foo.cpp", "newString": "", "oldString": "foo"})", {} },
             })
             .run();
 
@@ -7228,6 +7335,63 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
+    // Olala format tests
+    {
+        auto tst = peg_tester("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", detailed_debug);
+        tst.specials({ "<|im_start|>", "<|channel_start|>", "<|channel_end|>", "<|content|>" });
+
+        // The generation prompt opens the analysis channel, the answer follows in the final channel
+        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|>Hello, world!\nWhat's up?<|channel_end|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        // Without reasoning extraction the analysis channel stays in the content
+        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|>Hello, world!\nWhat's up?<|channel_end|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .expect_content("<|channel_start|>analysis<|content|>I'm\nthinking<|channel_end|>Hello, world!\nWhat's up?")
+            .run();
+
+        // A tool call after an empty answer, its id is kept
+        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|><|channel_end|>"
+                 "<|channel_start|>tools<|content|><toolcalls><call id=\"call_0\"><name>special_function</name>"
+                 "<arguments>{\"arg1\": 1}</arguments></call></toolcalls><|channel_end|>")
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("I'm\nthinking")
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", "call_0" } })
+            .run();
+
+        // Parallel calls, written over several lines
+        tst.test("<|channel_end|><|channel_start|>tools<|content|><toolcalls>\n"
+                 "    <call id=\"call_1\">\n        <name>special_function</name>\n        <arguments>{\"arg1\": 1}</arguments>\n    </call>\n"
+                 "    <call id=\"call_2\">\n        <name>special_function_with_opt</name>\n        <arguments>{\"arg1\": 1, \"arg2\": 2}</arguments>\n    </call>\n"
+                 "</toolcalls><|channel_end|>")
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .parallel_tool_calls(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", "call_1" },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", "call_2" },
+            })
+            .run();
+
+        // Tool markup in the answer is content, not a call
+        tst.test("<|channel_end|><|channel_start|>final<|content|>Call it like <toolcalls></toolcalls><|channel_end|>")
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content("Call it like <toolcalls></toolcalls>")
+            .run();
+
+        // Structured output
+        tst.test("I need JSON<|channel_end|><|channel_start|>final<|content|>" R"({"amount": 123.45, "date": "2025-12-03"})" "<|channel_end|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+    }
+
     // Muse Spark format tests
     {
         auto tst = peg_tester("models/templates/muse-spark.jinja", detailed_debug);
@@ -7924,6 +8088,48 @@ static void test_inkling2_media_blocks() {
     assert_equals(U + T + "a" + E,                             render({ "a" }));
 }
 
+// only the text of media_marker parts gets COMMON_CHAT_MARK_MEDIA, another marker typed in user text stays normal input
+static void test_media_marker_marks() {
+    LOG_DBG("%s\n", __func__);
+
+    const std::string M    = "<__media_req__>";
+    const std::string FAKE = "<__media__>";
+    const char * src = "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}"
+                       "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+    common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, src));
+
+    common_chat_msg msg;
+    msg.role = "user";
+    msg.content_parts = {
+        { "text",         "fake " + FAKE + " here", "" },
+        { "media_marker", M,                        "" },
+        { "media_marker", M,                        "" },
+        { "text",         "end",                    "" },
+    };
+
+    for (bool use_jinja : { true, false }) {
+        common_chat_templates_inputs inputs;
+        inputs.messages              = { msg };
+        inputs.use_jinja             = use_jinja;
+        inputs.add_generation_prompt = true;
+        const auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+
+        std::string media;
+        bool fake_is_text = false;
+        for (const auto & part : prompt.parts) {
+            if (part.is_media()) {
+                assert_equals(true, part.is_input());
+                media += part.text;
+            } else if (part.text.find("fake " + FAKE) != std::string::npos) {
+                fake_is_text = true;
+            }
+        }
+        assert_equals(M + M, media);
+        assert_equals(true, fake_is_text);
+        assert_contains(prompt.str(), "fake " + FAKE + " here");
+    }
+}
+
 static void test_template_generation_prompt() {
     common_chat_msg system_msg;
     system_msg.role = "system";
@@ -8527,18 +8733,18 @@ static void test_prompt_parts() {
     auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
     assert_equals<size_t>(3, prompt.parts.size());
     assert_equals(std::string("<s><|user|>"), prompt.parts[0].text);
-    assert_equals(false, prompt.parts[0].is_input);
+    assert_equals(false, prompt.parts[0].is_input());
     assert_equals(msg.content, prompt.parts[1].text);
-    assert_equals(true, prompt.parts[1].is_input);
+    assert_equals(true, prompt.parts[1].is_input());
     assert_equals(std::string("<|end|>\n<|assistant|>"), prompt.parts[2].text);
-    assert_equals(false, prompt.parts[2].is_input);
+    assert_equals(false, prompt.parts[2].is_input());
     assert_equals(prompt.parts[0].text + prompt.parts[1].text + prompt.parts[2].text, prompt.str());
 
     // the legacy path has no marking, everything is template text
     inputs.use_jinja = false;
     prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
     assert_equals<size_t>(1, prompt.parts.size());
-    assert_equals(false, prompt.parts[0].is_input);
+    assert_equals(false, prompt.parts[0].is_input());
 }
 
 static void test_chat_session() {
@@ -9015,6 +9221,8 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_tool_result_ordering();
         test_deepseek_v4_1_message_fields();
         test_inkling2_media_blocks();
+        test_media_marker_marks();
+        test_raon_prompt();
         test_template_generation_prompt();
         test_reasoning_effort_caps();
         test_prompt_parts();
