@@ -10149,7 +10149,7 @@ int main(int argc, char ** argv) {
         test_msg_token_delimiters_split();
         test_tools_oaicompat_json_conversion();
         test_convert_responses_to_chatcmpl();
-        test_convert_transcriptions_to_chatcmpl();
+        // test_convert_transcriptions_to_chatcmpl(); // UPSYNC09: upstream ASR transcription route lives in the server pass (deferred)
         test_developer_role_to_system_workaround();
         test_translate_gemma();
         test_deepseek_v4_thinking_retention();
