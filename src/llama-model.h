@@ -1410,6 +1410,7 @@ struct llama_model_base : public llama_model {
     // CHIMERA (llama-chimera.cpp): read the policy before the buffers are allocated; make the card-1 weight copies after the load
     void chimera_setup();
     void chimera_make_twins();
+    void chimera_pick_auto(const std::string & spec, std::vector<uint8_t> & dp);
 
     // model must define these
     void load_arch_hparams(llama_model_loader & ml) override = 0;

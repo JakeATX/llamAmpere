@@ -3,12 +3,14 @@
 // CHIMERA (-sm tensor, 2 cards): some layers run data-parallel (a "DP block": each card runs whole layers on the rows of
 // its own users, no synchronization inside the block), the rest stay tensor-split. Off unless LLAMA_TSPLIT_CHIMERA is set.
 //
-//   LLAMA_TSPLIT_CHIMERA=<spec>   spec = comma list of  a-b (layers [a,b))  |  first:K  |  last:K
+//   LLAMA_TSPLIT_CHIMERA=<spec>   spec = comma list of  a-b (layers [a,b))  |  first:K  |  last:K,  or  auto[!][:<reserve MiB>]
+//   (automatic block [0,K) from the free memory and the measured per-layer penalty, see llama_model_base::chimera_pick_auto)
 //
 // A user (sequence) lives on card (seq_id & 1) for its whole life: the layers of a DP block keep its KV rows on that card
 // only, and the ubatch rows are grouped so that the card-0 rows come first (llama_batch_allocr::split_simple).
 
 #include "llama.h"
+#include "llama-arch.h"
 
 struct llama_model;
 struct llama_ubatch;
@@ -22,6 +24,10 @@ static inline int llama_chimera_seq_dev(llama_seq_id s) { return (int) (s & 1); 
 // ubatch rows owned by card 0 when the rows are grouped (card 0 first); -1 when they are not grouped or a row has several
 // sequence ids; n_tokens when the ubatch carries no sequence ids (graph reserve)
 int32_t llama_chimera_dev0_rows(const llama_ubatch & ub);
+
+// arches whose graph builder carries the DP block hook, and the measured per-layer split penalty used by the auto picker
+bool  llama_chimera_arch_supported(llm_arch arch);
+float llama_chimera_split_penalty_ms(llm_arch arch);
 
 // true when this model runs with a chimera policy (at least one DP layer)
 bool llama_chimera_active(const llama_model & model);

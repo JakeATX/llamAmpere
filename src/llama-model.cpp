@@ -645,7 +645,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         bool is_cache = false;
         if (tensor_name.compare(0, 4, "blk.") == 0) {
             if (sscanf(tensor_name.c_str() + 4, "%d.", &il_dp) != 1) { il_dp = -1; }
-        } else if (tensor_name.compare(0, 9, "cache_k_l") == 0 || tensor_name.compare(0, 9, "cache_v_l") == 0) {
+        } else if (tensor_name.compare(0, 9, "cache_k_l") == 0 || tensor_name.compare(0, 9, "cache_v_l") == 0 ||
+                   tensor_name.compare(0, 9, "cache_r_l") == 0 || tensor_name.compare(0, 9, "cache_s_l") == 0) { // K/V and the conv / delta-net state
             il_dp = atoi(tensor_name.c_str() + 9);
             is_cache = true;
         }
@@ -2862,8 +2863,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
-    chimera_setup(); // CHIMERA: before any buffer is allocated (the split-state callback reads the policy)
-
     if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
         for (const auto & dev : devices) {
             ggml_backend_dev_props props;
@@ -3500,6 +3499,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             tensors_by_name.emplace_back(ggml_get_name(cur), cur);
         }
     }
+
+    chimera_setup(); // CHIMERA: after the tensor list exists (the auto picker sizes layers), before any buffer is allocated (the split-state callback reads the policy)
 
     load_prec_policy(ml);
 

@@ -388,6 +388,21 @@ public:
 
     ggml_tensor * s_copy;  // I32 [n_rs]
 
+    // [CHIMERA] a data-parallel pass of the hybrid block works on seqs [s0, s0 + chimera_ns) of a ubatch whose cells are
+    // contiguous (n_rs == n_seqs): a copy of this input with s_copy / s_copy_main as views of those seqs and the cell head moved
+    // by s0 (llm_graph_context::build_chimera_block). -1 = the whole ubatch
+    int32_t  chimera_ns   = -1;
+    uint32_t chimera_head = 0;
+    int64_t  chimera_s0   = 0; // first sequence of the pass in the ubatch
+    // set when the cells of the ubatch are not contiguous / at graph reserve: the whole-ubatch gather is shared between the passes
+    struct chimera_full_gather {
+        int64_t n_seqs = 0;
+        std::unordered_map<const ggml_tensor *, ggml_tensor *> gathered; // cache tensor -> {state_size, n_seqs} states of the ubatch
+    };
+    std::shared_ptr<chimera_full_gather> chimera_full;
+    uint32_t head_eff() const;
+    uint32_t n_rs_eff() const;
+
     // views of s_copy, computed once per graph
     // and shared across layers which use build_rs
     ggml_tensor * s_copy_main; // I32 [n_seqs]
@@ -2407,8 +2422,16 @@ struct llm_graph_context {
     // x [n_embd, n_tokens] mirrored in, layers [il0, il1) run once per card over that card's rows (layer_fn builds one layer
     // from the weights and attention inputs it is handed), mirrored rows out
     int32_t chimera_n0 = -1;
-    ggml_tensor * build_chimera_block(ggml_tensor * x, int il0, int il1, llm_graph_input_attn_kv * inp, ggml_tensor * inp_pos,
-            const std::function<ggml_tensor *(ggml_tensor *, int, const llama_layer &, llm_graph_input_attn_kv *, ggml_tensor *)> & layer_fn) const;
+    // sequences of the pass being built (-1 = the whole ubatch) and whether it runs on card 1's weight copies
+    mutable int64_t chimera_n_seqs = -1;
+    mutable bool    chimera_twin   = false;
+    int64_t n_seqs_eff() const { return chimera_n_seqs >= 0 ? chimera_n_seqs : (int64_t) ubatch.n_seqs; }
+    const llama_layer & layer_of(int il) const; // llama-chimera.cpp: layers[il], or card 1's copy while a data-parallel pass 1 is built
+    // inp_rs: the recurrent input of a hybrid model (nullptr for attention-only models); the layer function gets the pass's
+    // views of both inputs
+    typedef std::function<ggml_tensor *(ggml_tensor *, int, llm_graph_input_attn_kv *, llm_graph_input_rs *, ggml_tensor *)> chimera_layer_fn;
+    ggml_tensor * build_chimera_block(ggml_tensor * x, int il0, int il1, llm_graph_input_attn_kv * inp, llm_graph_input_rs * inp_rs,
+            ggml_tensor * inp_pos, const chimera_layer_fn & layer_fn) const;
     // fork (Q4ARCH-G4): store-only KV inputs targeting a draft KV cache context
     llm_graph_input_attn_kv * build_attn_inp_kv_store(const llama_kv_cache_context * mctx_dft) const;
 

@@ -512,10 +512,10 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
         int                  il) {
     const auto * mctx_cur = inp->mctx;
 
-    const auto kv_head  = mctx_cur->get_head();
+    const auto kv_head  = inp->head_eff(); // [CHIMERA] moved by the seqs before a data-parallel pass
     const auto mem_size = mctx_cur->get_size();
 
-    const int64_t n_seqs = ubatch.n_seqs;
+    const int64_t n_seqs = n_seqs_eff();
 
     // gdn_replay rolls the GDN recurrent state back by replaying ingredients, so seq_rm records
     // replay_len INSTEAD of calling set_rs_idx (llama-memory-recurrent.cpp) -- rs_idx stays pinned
@@ -672,7 +672,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_tensor *        s,
         int                  il) {
     const auto * mctx_cur   = inp->mctx;
-    const auto   kv_head    = mctx_cur->get_head();
+    const auto   kv_head    = inp->head_eff(); // [CHIMERA]
     const uint32_t mem_size = mctx_cur->get_size();
 
     const int64_t S_v          = s->ne[0];

@@ -76,8 +76,9 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
             while (il_end < n_layer && llama_chimera_dp_layer(model, il_end)) {
                 il_end++;
             }
-            inpL = build_chimera_block(inpL, il, il_end, inp_attn, inp_pos,
-                [&](ggml_tensor * x, int jl, const llama_layer & lyr, llm_graph_input_attn_kv * sub, ggml_tensor * pos) -> ggml_tensor * {
+            inpL = build_chimera_block(inpL, il, il_end, inp_attn, nullptr, inp_pos,
+                [&](ggml_tensor * x, int jl, llm_graph_input_attn_kv * sub, llm_graph_input_rs *, ggml_tensor * pos) -> ggml_tensor * {
+                    const llama_layer & lyr = layer_of(jl);
                     ggml_tensor * res_sa = x;
                     ggml_tensor * c = build_norm(x, lyr.attn_norm, NULL, LLM_NORM_RMS, jl);
                     cb(c, "attn_norm", jl);
