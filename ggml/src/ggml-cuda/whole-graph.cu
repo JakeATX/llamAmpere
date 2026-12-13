@@ -1049,6 +1049,17 @@ int ggml_backend_cuda_whole_graph_try_compute(
                 }
             }
 
+            // Re-check device reset/pool-eviction generations after capture so a legacy pool
+            // eviction during capture cannot publish or launch a graph with freed scratch pointers.
+            for (int d : wg->devices) {
+                if (d >= 0 && d < GGML_CUDA_MAX_DEVICES) {
+                    if (g_wg_device_reset_gen[d].load(std::memory_order_acquire) != wg->dev_reset_seen[d]) {
+                        capture_ok = false;
+                        break;
+                    }
+                }
+            }
+
             if (ar_plan.n_ring3_ar >= 2) {
                 if (capture_ok && ggml_cuda_ar_lockstep_capture_idx(ar_p) == ar_plan.n_ring3_ar) {
                     ggml_cuda_ar_lockstep_capture_end(ar_p);

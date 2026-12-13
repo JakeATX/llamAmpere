@@ -82,7 +82,8 @@ static GraphInstance build_mlp_graph(
         int            n_layers,
         ggml_tensor ** w_up,
         ggml_tensor ** w_dn,
-        ggml_tensor ** gamma) {
+        ggml_tensor ** gamma,
+        bool           disable_fuse_norm = false) {
     GraphInstance gi;
     gi.T = T;
 
@@ -104,7 +105,7 @@ static GraphInstance build_mlp_graph(
         cur_res = r;
         if (l + 1 < n_layers) {
             ggml_tensor * rn = ggml_rms_norm(gi.gctx, r, eps);
-            cur_act = ggml_mul(gi.gctx, rn, gamma[l]);
+            cur_act = ggml_mul(gi.gctx, rn, disable_fuse_norm ? rn : gamma[l]);
         } else {
             cur_act = r;
         }
@@ -470,22 +471,30 @@ int main() {
     }
 
     // 8. Negative revalidation tests: rebuilt plans retaining the same UID with mutated
-    //    op_params, device addresses, or AR boundaries must reject replay and cleanly recapture;
-    //    mutations during incomplete warmup must restart warmup rather than capturing prematurely.
+    //    op_params, device addresses, or AR fusion eligibility (with identical node/subgraph counts)
+    //    must reject replay and cleanly recapture; mutations during incomplete warmup must restart warmup.
     {
-        auto set_first_rms_eps = [](ggml_cgraph * gf, float eps) -> bool {
-            for (int i = 0; i < gf->n_nodes; ++i) {
-                if (gf->nodes[i]->op == GGML_OP_RMS_NORM) {
-                    std::memcpy(gf->nodes[i]->op_params, &eps, sizeof(float));
-                    return true;
+        auto set_first_rms_eps_and_realloc = [](GraphInstance & gi, float eps) -> bool {
+            bool found = false;
+            for (int i = 0; i < gi.gf->n_nodes; ++i) {
+                if (gi.gf->nodes[i]->op == GGML_OP_RMS_NORM) {
+                    std::memcpy(gi.gf->nodes[i]->op_params, &eps, sizeof(float));
+                    found = true;
+                    break;
                 }
             }
-            return false;
+            if (!found) {
+                return false;
+            }
+            // Re-run gallocr_alloc_graph so ggml_backend_meta_buffer_init_tensor refreshes
+            // the per-device simple tensor copies with the updated op_params at the same addresses.
+            return ggml_gallocr_alloc_graph(gi.allocr, gi.gf);
         };
 
-        // 8a. Mutate logical op_params (RMSNorm eps) on captured g3, trigger host rebuild via uid==0 eager ref.
-        if (!set_first_rms_eps(g3.gf, 1.0f)) {
-            std::fprintf(stderr, "FAIL: no GGML_OP_RMS_NORM node found in g3\n");
+        // 8a. Isolated logical+device op_params mutation (RMSNorm eps 1e-6 -> 1.0) on captured g3.
+        // Same UID, same n_nodes/n_subgraphs, same buffers/addresses; only op_params changes.
+        if (!set_first_rms_eps_and_realloc(g3, 1.0f)) {
+            std::fprintf(stderr, "FAIL: set_first_rms_eps_and_realloc(1.0f) failed for g3\n");
             return 1;
         }
         const auto y3_eps_a_ref = run_eager_ref(g3, x3_a);
@@ -513,13 +522,22 @@ int main() {
             std::fprintf(stderr, "FAIL: op_params mutation did not replay on call #3\n");
             return 1;
         }
-        // Restore original eps on g3 for subsequent tests.
-        set_first_rms_eps(g3.gf, 1e-6f);
 
-        // 8b. Distinct device addresses (new buffers) reusing g3's UID must reject replay and recapture.
+        // Restore original eps=1e-6f on g3 and re-establish a live captured g3 before Test 8b
+        // so Test 8b isolates device-address changes with identical eps=1e-6f and topology.
+        if (!set_first_rms_eps_and_realloc(g3, 1e-6f)) {
+            std::fprintf(stderr, "FAIL: set_first_rms_eps_and_realloc(1e-6f) failed for g3\n");
+            return 1;
+        }
+        (void) run_eager_ref(g3, x3_a);
+        check_exact("T=3 restore warm", y3_a_ref, run_and_read(g3, x3_a));
+        check_exact("T=3 restore cap",  y3_a_ref, run_and_read(g3, x3_a));
+        check_exact("T=3 restore rep",  y3_b_ref, run_and_read(g3, x3_b));
+
+        // 8b. Isolated device-address mismatch: same UID, same eps=1e-6f, same n_nodes/n_subgraphs/AR plan,
+        //     only new buffers/device addresses.
         GraphInstance g3_alt = build_mlp_graph(mbe, H, 3, N_LAYERS, w_up, w_dn, gamma);
         g3_alt.gf->uid = g3.uid;
-        // Force a host plan rebuild by running an unrelated uid first.
         (void) run_eager_ref(g3_alt, x3_b);
         const uint64_t cap1 = get_captures();
         const uint64_t rep1 = get_replays();
@@ -539,35 +557,32 @@ int main() {
             return 1;
         }
 
-        // 8c. Changed AllReduce boundary count / fusion eligibility reusing g3's UID (4-layer fused -> 2-layer 1-AR unfused).
-        GraphInstance g_ar_mut = build_mlp_graph(mbe, H, 3, 2, w_up, w_dn, gamma);
+        // 8c. Changed AR fusion eligibility (fuse_skip 3 -> 0, ring3_ar 3 -> 0) with IDENTICAL
+        //     n_nodes and n_subgraphs (same 4 layers, T=3, eps=1e-6f) reusing g3's UID.
+        GraphInstance g_ar_mut = build_mlp_graph(mbe, H, 3, N_LAYERS, w_up, w_dn, gamma, /*disable_fuse_norm=*/ true);
+        if (g_ar_mut.gf->n_nodes != g3.gf->n_nodes) {
+            std::fprintf(stderr, "FAIL: g_ar_mut n_nodes (%d) != g3 n_nodes (%d)\n",
+                         g_ar_mut.gf->n_nodes, g3.gf->n_nodes);
+            return 1;
+        }
         g_ar_mut.gf->uid = g3.uid;
-        const auto y3_2l_ref = run_eager_ref(g_ar_mut, x3_a);
+        const auto y3_nofuse_ref = run_eager_ref(g_ar_mut, x3_a);
         const uint64_t cap2 = get_captures();
         const uint64_t rep2 = get_replays();
-        const auto y3_2l_warm = run_and_read(g_ar_mut, x3_a);
+        check_exact("T=3 ar-mut reject/warm", y3_nofuse_ref, run_and_read(g_ar_mut, x3_a));
         if (get_captures() != cap2 || get_replays() != rep2) {
-            std::fprintf(stderr, "FAIL: AR-boundary mutation was not rejected on call #1\n");
+            std::fprintf(stderr, "FAIL: AR-fusion mutation was not rejected on call #1\n");
             return 1;
         }
-        const auto y3_2l_cap = run_and_read(g_ar_mut, x3_a);
+        check_exact("T=3 ar-mut cap", y3_nofuse_ref, run_and_read(g_ar_mut, x3_a));
         if (get_captures() != cap2 + 1 || get_replays() != rep2) {
-            std::fprintf(stderr, "FAIL: AR-boundary mutation did not recapture on call #2\n");
+            std::fprintf(stderr, "FAIL: AR-fusion mutation did not recapture on call #2\n");
             return 1;
         }
-        const auto y3_2l_rep = run_and_read(g_ar_mut, x3_a);
+        check_exact("T=3 ar-mut rep", y3_nofuse_ref, run_and_read(g_ar_mut, x3_a));
         if (get_captures() != cap2 + 1 || get_replays() != rep2 + 1) {
-            std::fprintf(stderr, "FAIL: AR-boundary mutation did not replay on call #3\n");
+            std::fprintf(stderr, "FAIL: AR-fusion mutation did not replay on call #3\n");
             return 1;
-        }
-        check_exact("T=3 ar-mut cap vs warm", y3_2l_warm, y3_2l_cap);
-        check_exact("T=3 ar-mut rep vs cap",  y3_2l_cap,  y3_2l_rep);
-        for (size_t i = 0; i < y3_2l_ref.size(); ++i) {
-            if (std::fabs(y3_2l_ref[i] - y3_2l_cap[i]) > 1e-4f) {
-                std::fprintf(stderr, "FAIL [ar-mut vs eager]: diff=%.8g at %zu\n",
-                             std::fabs(y3_2l_ref[i] - y3_2l_cap[i]), i);
-                return 1;
-            }
         }
 
         // 8d. Property change during incomplete warmup must restart warmup (no premature capture on call #2).
@@ -579,7 +594,10 @@ int main() {
             std::fprintf(stderr, "FAIL: mid-warmup call #1 should not capture/replay\n");
             return 1;
         }
-        set_first_rms_eps(g_mut.gf, 1.0f);
+        if (!set_first_rms_eps_and_realloc(g_mut, 1.0f)) {
+            std::fprintf(stderr, "FAIL: set_first_rms_eps_and_realloc(1.0f) failed for g_mut\n");
+            return 1;
+        }
         check_exact("T=3 mid-warmup mut call #2", y3_eps_a_ref, run_and_read(g_mut, x3_a));
         if (get_captures() != cap3 || get_replays() != rep3) {
             std::fprintf(stderr, "FAIL: mid-warmup mutation captured prematurely on call #2\n");
@@ -601,19 +619,39 @@ int main() {
         g3_alt.free_all();
     }
 
-    // 9. Device graph-reset recovery: reset CUDA0 graphs and verify g3 cleanly re-warms & re-captures.
-    const uint64_t cap_before_dev_reset = get_captures();
+    // 9. Device graph-reset recovery: first re-establish a live, replaying g3 capture AFTER
+    //    the meta-buffer frees in Test 8, then reset CUDA0 graphs and verify g3 cleanly
+    //    invalidates and re-warms -> re-captures -> replays.
     if (graph_reset != nullptr) {
+        check_exact("T=3 pre-reset warm", y3_a_ref, run_and_read(g3, x3_a));
+        check_exact("T=3 pre-reset cap",  y3_a_ref, run_and_read(g3, x3_a));
+        const uint64_t rep_pre_reset = get_replays();
+        check_exact("T=3 pre-reset rep",  y3_b_ref, run_and_read(g3, x3_b));
+        if (get_replays() != rep_pre_reset + 1) {
+            std::fprintf(stderr, "FAIL: expected live g3 replay before graph_reset\n");
+            return 1;
+        }
+        const uint64_t cap_before_dev_reset = get_captures();
+        const uint64_t rep_before_dev_reset = get_replays();
+
         ggml_backend_t be0 = ggml_backend_dev_init(gpus[0], nullptr);
         if (be0 != nullptr) {
             graph_reset(be0);
             ggml_backend_free(be0);
             check_exact("T=3 post-reset warm", y3_a_ref, run_and_read(g3, x3_a));
-            check_exact("T=3 post-reset cap",  y3_a_ref, run_and_read(g3, x3_a));
-            check_exact("T=3 post-reset rep",  y3_a_ref, run_and_read(g3, x3_a));
-            if (get_captures() != cap_before_dev_reset + 1) {
+            if (get_captures() != cap_before_dev_reset || get_replays() != rep_before_dev_reset) {
+                std::fprintf(stderr, "FAIL: post-reset call #1 should warm only\n");
+                return 1;
+            }
+            check_exact("T=3 post-reset cap",  y3_b_ref, run_and_read(g3, x3_b));
+            if (get_captures() != cap_before_dev_reset + 1 || get_replays() != rep_before_dev_reset) {
                 std::fprintf(stderr, "FAIL: expected re-capture after graph_reset (%llu -> %llu)\n",
                              (unsigned long long) cap_before_dev_reset, (unsigned long long) get_captures());
+                return 1;
+            }
+            check_exact("T=3 post-reset rep",  y3_a_ref, run_and_read(g3, x3_a));
+            if (get_replays() != rep_before_dev_reset + 1) {
+                std::fprintf(stderr, "FAIL: expected replay on post-reset call #3\n");
                 return 1;
             }
         }
