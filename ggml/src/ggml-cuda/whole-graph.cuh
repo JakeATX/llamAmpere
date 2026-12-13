@@ -73,6 +73,7 @@ int ggml_backend_cuda_whole_graph_try_compute(
 uint64_t ggml_cuda_whole_graph_replay_count();
 uint64_t ggml_cuda_whole_graph_capture_count();
 uint64_t ggml_cuda_whole_graph_exec_update_count();
+int      ggml_cuda_whole_graph_active_graph_count(int device);
 void     ggml_cuda_whole_graph_reset_counts();
 // Test-only one-shot fault injection for donor update/instantiate error paths (0=off).
 void     ggml_cuda_whole_graph_test_inject_fail(int mode);

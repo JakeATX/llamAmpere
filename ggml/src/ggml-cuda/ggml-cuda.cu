@@ -27744,6 +27744,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_cuda_whole_graph_has_active_graphs") == 0) {
         return (void *) ggml_cuda_whole_graph_has_active_graphs;
     }
+    if (strcmp(name, "ggml_cuda_whole_graph_active_graph_count") == 0) {
+        return (void *) ggml_cuda_whole_graph_active_graph_count;
+    }
     if (strcmp(name, "ggml_cuda_whole_graph_test_inject_fail") == 0) {
         return (void *) ggml_cuda_whole_graph_test_inject_fail;
     }

@@ -156,6 +156,7 @@ int main() {
     typedef void (*void_fn_t)();
     typedef bool (*graph_reset_fn_t)(ggml_backend_t);
     typedef bool (*has_active_fn_t)(int);
+    typedef int (*active_count_fn_t)(int);
     typedef void (*inject_fail_fn_t)(int);
     typedef void * (*comm_init_fn_t)(ggml_backend_t *, size_t);
     typedef void (*comm_free_fn_t)(void *);
@@ -172,6 +173,7 @@ int main() {
     auto reset_counts      = (void_fn_t)           ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_reset_counts");
     auto graph_reset       = (graph_reset_fn_t)    ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_graph_reset");
     auto has_active_graphs = (has_active_fn_t)     ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_has_active_graphs");
+    auto active_graph_cnt  = (active_count_fn_t)   ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_active_graph_count");
     auto inject_fail       = (inject_fail_fn_t)    ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_test_inject_fail");
     auto comm_init         = (comm_init_fn_t)      ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_init");
     auto comm_free         = (comm_free_fn_t)      ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_free");
@@ -179,7 +181,7 @@ int main() {
     auto wg_free           = (wg_free_fn_t)        ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_free");
     auto wg_try_compute    = (wg_try_compute_fn_t) ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_try_compute");
     if (!get_replays || !get_captures || !get_exec_updates || !reset_counts ||
-        !graph_reset || !has_active_graphs || !inject_fail ||
+        !graph_reset || !has_active_graphs || !active_graph_cnt || !inject_fail ||
         !comm_init || !comm_free || !wg_init || !wg_free || !wg_try_compute) {
         std::fprintf(stderr, "FAIL: whole-graph/comm proc addresses not found in CUDA backend\n");
         return 1;
@@ -843,14 +845,21 @@ int main() {
             return 1;
         }
 
-        // Async in-flight update: launch g3_pad1 asynchronously without host sync, then immediately
-        // launch g3_pad2 (different buffers + different RMSNorm eps) so cudaGraphExecUpdate runs
-        // while the prior g3_pad1 launch is still in flight on the stream!
+        // Async in-flight update: poison g3_pad2.out first so stale eager output can never mask a missed launch,
+        // queue 4 back-to-back async g3_pad1 replays without host sync so the GPU stream stays busy, then
+        // immediately submit g3_pad2 (different buffers + different RMSNorm eps) to run cudaGraphExecUpdate in flight!
+        std::vector<float> poison((size_t) H * 3, -999.0f);
+        ggml_backend_tensor_set(g3_pad2.out, poison.data(), 0, poison.size() * sizeof(float));
         ggml_backend_tensor_set(g3_pad1.x_in, x3_b.data(), 0, x3_b.size() * sizeof(float));
         ggml_backend_tensor_set(g3_pad2.x_in, x3_b.data(), 0, x3_b.size() * sizeof(float));
-        if (ggml_backend_graph_compute_async(mbe, g3_pad1.gf) != GGML_STATUS_SUCCESS ||
-            ggml_backend_graph_compute_async(mbe, g3_pad2.gf) != GGML_STATUS_SUCCESS) {
-            std::fprintf(stderr, "FAIL: async in-flight exec_update failed\n");
+        for (int iter = 0; iter < 4; ++iter) {
+            if (ggml_backend_graph_compute_async(mbe, g3_pad1.gf) != GGML_STATUS_SUCCESS) {
+                std::fprintf(stderr, "FAIL: async pre-update g3_pad1 replay failed at iter %d\n", iter);
+                return 1;
+            }
+        }
+        if (ggml_backend_graph_compute_async(mbe, g3_pad2.gf) != GGML_STATUS_SUCCESS) {
+            std::fprintf(stderr, "FAIL: async in-flight g3_pad2 exec_update failed\n");
             return 1;
         }
         ggml_backend_synchronize(mbe);
@@ -859,7 +868,7 @@ int main() {
         ggml_backend_tensor_get(g3_pad2.out, y_pad2_async.data(), 0, y_pad2_async.size() * sizeof(float));
         check_exact("T=3 pad1 async pre-update", y3_b_ref,      y_pad1_async);
         check_exact("T=3 pad2 async in-flight",  y3_pad2_b_ref, y_pad2_async);
-        if (get_replays() != rep0 + 1 || get_exec_updates() != upd0 + 2 || get_captures() != cap0) {
+        if (get_replays() != rep0 + 4 || get_exec_updates() != upd0 + 2 || get_captures() != cap0) {
             std::fprintf(stderr, "FAIL: async in-flight update counters wrong (rep +%llu, upd +%llu, cap +%llu)\n",
                          (unsigned long long) (get_replays() - rep0),
                          (unsigned long long) (get_exec_updates() - upd0),
@@ -867,7 +876,7 @@ int main() {
             return 1;
         }
         check_exact("T=3 pad2 replay", y3_pad2_a_ref, run_and_read(g3_pad2, x3_a));
-        if (get_replays() != rep0 + 2 || get_exec_updates() != upd0 + 2 || get_captures() != cap0) {
+        if (get_replays() != rep0 + 5 || get_exec_updates() != upd0 + 2 || get_captures() != cap0) {
             std::fprintf(stderr, "FAIL: expected replay on g3_pad2 call #2\n");
             return 1;
         }
@@ -948,9 +957,10 @@ int main() {
             std::fprintf(stderr, "FAIL: fi3 expected GGML_STATUS_FAILED on unexpected CUDA error, got %d\n", (int) st_fi3);
             return 1;
         }
-        // Both T=3 donors were evicted by fi2/fi3; verify active_graphs refcount returned cleanly to 0.
-        if (has_active_graphs(0) || has_active_graphs(1)) {
-            std::fprintf(stderr, "FAIL: expected 0 active graphs after fi2/fi3 evicted all live donors\n");
+        // Both T=3 donors were evicted by fi2/fi3; verify signed active_graphs refcount returned cleanly to exactly 0.
+        if (active_graph_cnt(0) != 0 || active_graph_cnt(1) != 0) {
+            std::fprintf(stderr, "FAIL: expected exact 0 active graphs after fi2/fi3 evicted all live donors (got %d, %d)\n",
+                         active_graph_cnt(0), active_graph_cnt(1));
             return 1;
         }
 

@@ -187,16 +187,21 @@ static void wg_sync_all_streams(ggml_cuda_whole_graph_ctx * wg) {
     }
 }
 
-static void wg_destroy_entry_graphs(ggml_cuda_whole_graph_ctx * wg, ggml_cuda_whole_graph_entry & e) {
+static void wg_destroy_entry_graphs_impl(ggml_cuda_whole_graph_ctx * wg, ggml_cuda_whole_graph_entry & e, bool best_effort) {
     for (size_t j = 0; j < wg->devices.size(); ++j) {
         const int dev = wg->devices[j];
         if (e.execs[j] != nullptr || e.graphs[j] != nullptr) {
-            ggml_cuda_set_device(dev);
+            if (best_effort) {
+                (void) cudaSetDevice(dev);
+            } else {
+                ggml_cuda_set_device(dev);
+            }
             if (e.execs[j] != nullptr) {
                 (void) cudaGraphExecDestroy(e.execs[j]);
                 e.execs[j] = nullptr;
                 if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
-                    g_wg_device_active_graphs[dev].fetch_sub(1, std::memory_order_acq_rel);
+                    const int prev = g_wg_device_active_graphs[dev].fetch_sub(1, std::memory_order_acq_rel);
+                    GGML_ASSERT(prev > 0);
                 }
             }
             if (e.graphs[j] != nullptr) {
@@ -225,6 +230,10 @@ static void wg_destroy_entry_graphs(ggml_cuda_whole_graph_ctx * wg, ggml_cuda_wh
     e.post_allreduce.clear();
     e.pre_gather.clear();
     e.fuse_skip.clear();
+}
+
+static void wg_destroy_entry_graphs(ggml_cuda_whole_graph_ctx * wg, ggml_cuda_whole_graph_entry & e) {
+    wg_destroy_entry_graphs_impl(wg, e, /*best_effort=*/ false);
 }
 
 static bool wg_was_rekeyed(const ggml_cuda_whole_graph_ctx * wg, uint64_t uid) {
@@ -301,9 +310,48 @@ static bool wg_donor_structure_matches(
     return true;
 }
 
-static bool wg_devices_have_capture_headroom(const ggml_cuda_whole_graph_ctx * wg) {
+// Conservative upper bound on additional temporary scratch bytes that could be needed when
+// a donor-matched graph grows tensor dimensions (e.g. KV-pad growth or FP16 conversion buffers
+// proportional to src tensor elements). Accounts for both element growth and output byte growth.
+static size_t wg_donor_growth_scratch_bytes(
+        const ggml_cuda_whole_graph_entry & e,
+        const ggml_cgraph                 * logical_cgraph) {
+    size_t max_growth = 0;
+    const size_t cap  = (size_t) 1 << 34; // 16 GiB saturation cap (prevents overflow)
+    for (int i = 0; i < logical_cgraph->n_nodes && i < (int) e.logical_nodes.size(); ++i) {
+        const ggml_tensor * t = logical_cgraph->nodes[i];
+        const wg_node_snapshot & s = e.logical_nodes[i];
+        const int64_t new_ne = ggml_nelements(t);
+        const int64_t old_ne = s.ne[0] * s.ne[1] * s.ne[2] * s.ne[3];
+        if (new_ne > old_ne) {
+            const size_t diff_bytes = (size_t) (new_ne - old_ne) * sizeof(float);
+            max_growth = std::min(cap, max_growth + diff_bytes);
+        }
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            const ggml_tensor * src = t->src[k];
+            if (src == nullptr) {
+                continue;
+            }
+            const int64_t new_sne = ggml_nelements(src);
+            const int64_t old_sne = s.src_ne[k][0] * s.src_ne[k][1] * s.src_ne[k][2] * s.src_ne[k][3];
+            if (new_sne > old_sne) {
+                // Account for full-tensor FP16/F32 scratch conversion buffers (e.g. fattn K/V conversion).
+                const size_t full_bytes = (size_t) new_sne * sizeof(float);
+                max_growth = std::min(cap, std::max(max_growth, full_bytes));
+            }
+        }
+    }
+    return max_growth;
+}
+
+static bool wg_devices_have_capture_headroom(
+        const ggml_cuda_whole_graph_ctx   * wg,
+        const ggml_cuda_whole_graph_entry & donor,
+        const ggml_cgraph                 * logical_cgraph) {
     static const size_t min_free_bytes = (size_t) std::max(0, wg_env_int("GGML_CUDA_GRAPH_FAST_RECAPTURE_MIN_FREE_MIB", 256)) << 20;
-    if (min_free_bytes == 0) {
+    const size_t growth_bytes = wg_donor_growth_scratch_bytes(donor, logical_cgraph);
+    const size_t req_free     = min_free_bytes + growth_bytes;
+    if (req_free == 0) {
         return true;
     }
     for (int dev : wg->devices) {
@@ -315,7 +363,7 @@ static bool wg_devices_have_capture_headroom(const ggml_cuda_whole_graph_ctx * w
             (void) cudaGetLastError();
             return false;
         }
-        if (free_b < min_free_bytes) {
+        if (free_b < req_free) {
             return false;
         }
     }
@@ -727,6 +775,13 @@ bool ggml_cuda_whole_graph_has_active_graphs(int device) {
     return g_wg_device_active_graphs[device].load(std::memory_order_acquire) > 0;
 }
 
+int ggml_cuda_whole_graph_active_graph_count(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return 0;
+    }
+    return g_wg_device_active_graphs[device].load(std::memory_order_acquire);
+}
+
 uint64_t ggml_cuda_whole_graph_replay_count() {
     return g_wg_replays.load(std::memory_order_relaxed);
 }
@@ -1029,9 +1084,9 @@ int ggml_backend_cuda_whole_graph_try_compute(
                 }
             }
         }
-        // Require free VRAM headroom before skipping warmup so capture cannot trigger
-        // a legacy pool OOM sync/evict inside cudaStreamBeginCapture.
-        if (donor != nullptr && !wg_devices_have_capture_headroom(wg)) {
+        // Require free VRAM headroom (base + conservative tensor-growth scratch) before skipping
+        // warmup so capture cannot trigger a legacy pool OOM sync/evict inside cudaStreamBeginCapture.
+        if (donor != nullptr && !wg_devices_have_capture_headroom(wg, *donor, logical_cgraph)) {
             donor = nullptr;
         }
     }
@@ -1297,7 +1352,7 @@ int ggml_backend_cuda_whole_graph_try_compute(
             if (fatal_cuda_error) {
                 for (size_t j = 0; j < n_backends; ++j) {
                     if (captured_graphs[j] != nullptr) {
-                        ggml_cuda_set_device(wg->devices[j]);
+                        (void) cudaSetDevice(wg->devices[j]);
                         (void) cudaGraphDestroy(captured_graphs[j]);
                     }
                 }
@@ -1377,9 +1432,14 @@ int ggml_backend_cuda_whole_graph_try_compute(
     }
 
     if (evict_mutated_donor) {
+        if (fatal_cuda_error) {
+            // Best-effort non-aborting cleanup when CUDA may be in a sticky error state.
+            wg_destroy_entry_graphs_impl(wg, *entry, /*best_effort=*/ true);
+            return -1;
+        }
         wg_sync_all_streams(wg);
         wg_destroy_entry_graphs(wg, *entry);
-        return fatal_cuda_error ? -1 : 0;
+        return 0;
     }
     if (fatal_cuda_error) {
         return -1;
@@ -1400,7 +1460,8 @@ int ggml_backend_cuda_whole_graph_try_compute(
             if (old_execs[j] != nullptr) {
                 (void) cudaGraphExecDestroy(old_execs[j]);
                 if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
-                    g_wg_device_active_graphs[dev].fetch_sub(1, std::memory_order_acq_rel);
+                    const int prev = g_wg_device_active_graphs[dev].fetch_sub(1, std::memory_order_acq_rel);
+                    GGML_ASSERT(prev > 0);
                 }
             }
             if (old_graphs[j] != nullptr) {
