@@ -396,17 +396,17 @@ MTMD_API float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input
 // Both contexts must come from the same mmproj file.
 MTMD_API void mtmd_batch_set_ctx(mtmd_batch * batch, mtmd_context * ctx);
 
-// Estimate exact compute/weight memory needed to encode `batch` for its actual media resolution
-// and count without allocating any device buffers.
+// Estimate target-device weight and compute workspace bytes for a vision `batch` (actual image
+// resolution and count) without allocating any GPU/device buffers.
+// - target_dev: target backend device whose buffer type & alignment are measured (NULL = batch ctx's device).
 // - flash_attn_type: resolved GPU flash-attention setting (AUTO / ENABLED / DISABLED).
-// - out_weights_bytes: optional; receives total projector weight bytes for the batch modality.
-// - out_compute_bytes: optional; receives exact graph compute workspace bytes for this batch.
-//   Note: when called on a host-only mtmd_context, out_compute_bytes is a CPU-aligned lower bound
-//   (excluding GPU alignment/padding and backend-specific flash-attn scratch); callers targeting a GPU
-//   should add alignment/workspace slack.
-// Returns 0 on success, non-zero on error.
+// - out_weights_bytes: optional; receives aligned projector weight buffer bytes on `target_dev`.
+// - out_compute_bytes: optional; receives graph compute workspace bytes on `target_dev`'s buffer type
+//   (callers should still keep a small runtime margin for CUDA/cuBLAS scratch pools).
+// Supported for vision batches only; returns 0 on success, non-zero on error/unsupported modality.
 MTMD_API int32_t mtmd_batch_estimate_vram(
         const mtmd_batch * batch,
+        ggml_backend_dev_t target_dev,
         enum llama_flash_attn_type flash_attn_type,
         size_t * out_weights_bytes,
         size_t * out_compute_bytes);

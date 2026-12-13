@@ -384,7 +384,10 @@ common_params make_replica_params(
         rp.fit_params_mmproj[0] = base.fit_params_mmproj[replica_idx];
     }
 
-    if (!rp.mmproj.path.empty() && (rp.mmproj_use_gpu || rp.mmproj_vram_swap || rp.mmproj_dynamic) &&
+    if (!rp.mmproj.path.empty() && rp.mmproj_dynamic) {
+        // Dynamic vision borrows from this replica's local context; always bind projector to the replica's GPU.
+        rp.mmproj_device = dev;
+    } else if (!rp.mmproj.path.empty() && (rp.mmproj_use_gpu || rp.mmproj_vram_swap) &&
             (rp.mmproj_device == nullptr || (!base.devices.empty() && rp.mmproj_device == base.devices.front()))) {
         rp.mmproj_device = dev;
     }

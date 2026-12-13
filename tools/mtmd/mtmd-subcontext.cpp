@@ -115,6 +115,9 @@ mtmd_backends::~mtmd_backends() {
 }
 
 std::map<ggml_backend_dev_t, size_t> mtmd_backends::get_mem_compute() const {
+    if (!no_alloc_compute_mem.empty()) {
+        return no_alloc_compute_mem;
+    }
     std::map<ggml_backend_dev_t, size_t> res;
     for (ggml_backend_t b : ptrs) {
         res[ggml_backend_get_device(b)] += ggml_backend_sched_get_buffer_size(sched.get(), b);
@@ -126,7 +129,8 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
         model(model),
         backends(backends),
         max_nodes(model.max_nodes),
-        flash_attn_type(params.flash_attn_type) {
+        flash_attn_type(params.flash_attn_type),
+        no_alloc(params.no_alloc) {
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO && !model.flash_attn_auto) {
         flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
     }
@@ -241,13 +245,28 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
 }
 
 mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const mtmd_image_f32_batch & batch) {
-    ggml_cgraph * gf = mtmd_get_graph_builder(this, batch)->build();
-    ggml_backend_sched_reserve(backends.sched.get(), gf);
+    if (no_alloc) {
+        // Allocation-free startup probe: measure exact compute workspace for backends.backend without allocating GPU buffers
+        ggml_backend_dev_t dev = ggml_backend_get_device(backends.backend);
+        const size_t sz = estimate_compute_bytes(batch, dev, flash_attn_type);
+        size_t & cur = backends.no_alloc_compute_mem[dev];
+        cur = std::max(cur, sz);
+    }
 
-    const int n_splits = ggml_backend_sched_get_n_splits(backends.sched.get());
-    const int n_nodes  = ggml_graph_n_nodes(gf);
+    auto builder = mtmd_get_graph_builder(this, batch);
+    ggml_cgraph * gf = builder->build();
 
-    LOG_INF("%s: graph splits = %d, nodes = %d\n", __func__,  n_splits, n_nodes);
+    if (!no_alloc) {
+        if (!ggml_backend_sched_reserve(backends.sched.get(), gf)) {
+            throw std::runtime_error(mtmd_format("%s: failed to reserve compute buffers on \"%s\"\n",
+                    __func__, ggml_backend_name(backends.backend)));
+        }
+
+        const int n_splits = ggml_backend_sched_get_n_splits(backends.sched.get());
+        const int n_nodes  = ggml_graph_n_nodes(gf);
+
+        LOG_INF("%s: graph splits = %d, nodes = %d\n", __func__,  n_splits, n_nodes);
+    }
 
     support_info_graph res {
         /*.fattn    = */ true,
@@ -271,7 +290,10 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
     return res;
 }
 
-size_t mtmd_subcontext::estimate_compute_bytes(const mtmd_image_f32_batch & batch, mtmd_flash_attn_type fa_override) {
+size_t mtmd_subcontext::estimate_compute_bytes(
+        const mtmd_image_f32_batch & batch,
+        ggml_backend_dev_t target_dev,
+        mtmd_flash_attn_type fa_override) {
     const mtmd_flash_attn_type saved_fa = flash_attn_type;
     if (fa_override != MTMD_FLASH_ATTN_TYPE_AUTO) {
         flash_attn_type = fa_override;
@@ -281,27 +303,51 @@ size_t mtmd_subcontext::estimate_compute_bytes(const mtmd_image_f32_batch & batc
     struct fa_restore_guard {
         mtmd_flash_attn_type & dst;
         mtmd_flash_attn_type   val;
-        ~fa_restore_guard() { dst = val; }
+        ~fa_restore_guard() noexcept { dst = val; }
     } guard { flash_attn_type, saved_fa };
+
+    ggml_backend_buffer_type_t target_buft = target_dev != nullptr
+        ? ggml_backend_dev_buffer_type(target_dev)
+        : ggml_backend_get_default_buffer_type(backends.backend);
+    if (target_buft == nullptr) {
+        throw std::runtime_error("mtmd_subcontext::estimate_compute_bytes: null target buffer type");
+    }
+
+    // If weights have no backing allocation yet (no_alloc probe), mark them as external so gallocr
+    // measures only compute inputs/intermediates/outputs. ggml_gallocr_reserve_n_size only tests data != NULL.
+    struct weight_mark_guard {
+        std::vector<ggml_tensor *> marked;
+        ~weight_mark_guard() noexcept {
+            for (ggml_tensor * t : marked) {
+                t->data = nullptr;
+            }
+        }
+    } wguard;
+    if (model.ctx_data) {
+        const uintptr_t sentinel = std::max<uintptr_t>(64u, (uintptr_t) ggml_backend_buft_get_alignment(target_buft));
+        for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t != nullptr; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+            if (t->data == nullptr) {
+                t->data = reinterpret_cast<void *>(sentinel);
+                wguard.marked.push_back(t);
+            }
+        }
+    }
 
     auto builder = mtmd_get_graph_builder(this, batch);
     ggml_cgraph * gf = builder->build();
-    std::vector<size_t> sizes(backends.ptrs.size(), 0);
-    ggml_backend_sched_reserve_size(backends.sched.get(), gf, sizes.data());
-    ggml_backend_sched_reset(backends.sched.get());
 
-    const bool has_accel = backends.backend != backends.backend_cpu;
-    size_t total = 0;
-    for (size_t i = 0; i < sizes.size(); ++i) {
-        if (has_accel) {
-            ggml_backend_dev_t dev = ggml_backend_get_device(backends.ptrs[i]);
-            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-                continue;
-            }
-        }
-        total += sizes[i];
+    ggml_gallocr_t galloc = ggml_gallocr_new_n(&target_buft, 1);
+    if (galloc == nullptr) {
+        throw std::runtime_error("mtmd_subcontext::estimate_compute_bytes: failed to create gallocr");
     }
-    return total;
+    struct gallocr_guard {
+        ggml_gallocr_t g;
+        ~gallocr_guard() noexcept { ggml_gallocr_free(g); }
+    } gguard { galloc };
+
+    size_t sz = 0;
+    ggml_gallocr_reserve_n_size(galloc, gf, nullptr, nullptr, &sz);
+    return sz;
 }
 
 bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samples, const float * window, int64_t n_frames, float * out) {

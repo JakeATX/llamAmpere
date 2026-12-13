@@ -77,9 +77,11 @@ struct llama_context {
     // release the backend scheduler and hand its compute buffers back to the
     // backend allocator; the next encode()/decode() re-reserves them
     void sched_release();
+    bool sched_release_stream(ggml_backend_dev_t dev);
     void set_vram_reclaim(llama_vram_reclaim_cb cb, void * user_data); // fork (VISROT)
     llama_vram_borrow_result vram_borrow_begin(ggml_backend_dev_t dev, size_t need_bytes, size_t margin_bytes);
-    size_t vram_borrow_end();
+    size_t vram_borrow_end(uint64_t token);
+    void vram_borrow_try_restore();
 
     void synchronize();
     // [EXACTHEAD] reader sync (llama_get_logits_ith, llama_get_sampler_output_ith, llama_get_sampled_*_ith): the GPU
@@ -989,13 +991,27 @@ private:
     // pages it may reach (shrinking the grown MoE cache if VRAM is short) and unmap the pages past it (lent to the cache
     // at its next refill). make_room frees `bytes` of VRAM by shrinking the cache, never below its boot size.
     llama_kv_cache * elastic_kv = nullptr;
-    // fork (VISDYN): active temporary VRAM borrow state (paired begin/end; never drops active prompt KV)
+    // fork (VISDYN): active temporary VRAM borrow state (token-owned, stream-scoped, strictly reversible)
     struct vram_borrow_state_t {
-        bool   active               = false;
-        bool   moe_sched_trimmed    = false;
-        bool   moe_cache_suspended  = false;
-        size_t kvtail_dropped_bytes = 0;
+        bool               active               = false;
+        uint64_t           token                = 0;
+        ggml_backend_dev_t dev                  = nullptr;
+        bool               moe_sched_trimmed    = false;
+        bool               moe_cache_suspended  = false;
+        size_t             moe_orig_size        = 0;
+        size_t             moe_suspended_bytes  = 0;
+        size_t             kvtail_dropped_bytes = 0;
     } vram_borrow_state;
+    uint64_t vram_borrow_next_token = 1;
+    // Retained recovery state if cache restoration failed or had to step down on vram_borrow_end()
+    struct vram_borrow_pending_t {
+        bool               moe_cache_pending    = false;
+        size_t             moe_orig_size        = 0;
+        size_t             kvtail_pending_bytes = 0;
+        ggml_backend_dev_t dev                  = nullptr;
+        int64_t            last_retry_us        = 0;
+        bool any() const { return moe_cache_pending || kvtail_pending_bytes > 0; }
+    } vram_borrow_pending;
 
     // fork (ELASTICMEM): per-device VRAM ledger and unified give-back chain (llama-vram-ledger.{h,cpp})
     std::unique_ptr<llama_vram_ledger> vram_ledger;

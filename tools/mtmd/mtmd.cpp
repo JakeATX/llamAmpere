@@ -772,6 +772,7 @@ struct mtmd_context {
         mtmd_subctx_params sctx_params {
             /* flash_attn_type   */ mtmd_to_flash_attn_type(ctx_params.flash_attn_type),
             /* warmup            */ ctx_params.warmup,
+            /* no_alloc          */ no_alloc,
         };
         if (models.v) {
             ctx_v = std::make_unique<mtmd_subcontext>(*models.v, *backends, sctx_params);
@@ -3365,6 +3366,7 @@ void mtmd_batch_set_ctx(mtmd_batch * batch, mtmd_context * ctx) {
 
 int32_t mtmd_batch_estimate_vram(
         const mtmd_batch * batch,
+        ggml_backend_dev_t target_dev,
         enum llama_flash_attn_type flash_attn_type,
         size_t * out_weights_bytes,
         size_t * out_compute_bytes) {
@@ -3388,96 +3390,64 @@ int32_t mtmd_batch_estimate_vram(
         const mtmd_flash_attn_type fa_type = mtmd_to_flash_attn_type(flash_attn_type);
         const auto * first = batch->entries[0];
 
-        if (first->tokens_image) {
-            if (!batch->ctx->ctx_v || !batch->ctx->models.v) {
-                return 1;
+        // Vision batches only (non-vision / specialized audio pipelines return unsupported)
+        if (!first->tokens_image) {
+            return 1;
+        }
+        if (!batch->ctx->ctx_v || !batch->ctx->models.v) {
+            return 1;
+        }
+
+        size_t weights = 0;
+        ggml_backend_buffer_type_t w_buft = target_dev != nullptr
+            ? ggml_backend_dev_buffer_type(target_dev)
+            : nullptr;
+        if (w_buft != nullptr && batch->ctx->models.v->ctx_data) {
+            const size_t align = std::max<size_t>(1, ggml_backend_buft_get_alignment(w_buft));
+            for (ggml_tensor * t = ggml_get_first_tensor(batch->ctx->models.v->ctx_data.get());
+                    t != nullptr;
+                    t = ggml_get_next_tensor(batch->ctx->models.v->ctx_data.get(), t)) {
+                const size_t alloc_sz = ggml_backend_buft_get_alloc_size(w_buft, t);
+                weights += ((alloc_sz + align - 1) / align) * align;
             }
-            size_t weights = 0;
+        } else {
             for (const auto & [dev, sz] : batch->ctx->models.v->mem_weights) {
                 (void) dev;
                 weights += sz;
             }
-            mtmd_image_f32_batch combined = first->tokens_image->batch_f32.clone();
-            for (size_t ic = 1; ic < batch->entries.size(); ++ic) {
-                const auto * chunk = batch->entries[ic];
-                if (!chunk->tokens_image) {
-                    return 1;
-                }
-                auto extra = chunk->tokens_image->batch_f32.clone();
-                for (auto & entry : extra.entries) {
-                    combined.entries.push_back(std::move(entry));
-                }
-            }
-            if (combined.entries.empty()) {
-                return 1;
-            }
-            size_t compute = 0;
-            if (first->tokens_image->pos == MTMD_POS_TYPE_CANVAS) {
-                for (const auto & entry : combined.entries) {
-                    mtmd_image_f32_batch one;
-                    one.entries.push_back(entry);
-                    compute = std::max(compute, batch->ctx->ctx_v->estimate_compute_bytes(one, fa_type));
-                }
-            } else {
-                compute = batch->ctx->ctx_v->estimate_compute_bytes(combined, fa_type);
-            }
-            if (out_weights_bytes) {
-                *out_weights_bytes = weights;
-            }
-            if (out_compute_bytes) {
-                *out_compute_bytes = compute;
-            }
-            return 0;
         }
 
-        if (first->tokens_audio) {
-            if (!batch->ctx->ctx_a || !batch->ctx->models.a) {
+        mtmd_image_f32_batch combined = first->tokens_image->batch_f32.clone();
+        for (size_t ic = 1; ic < batch->entries.size(); ++ic) {
+            const auto * chunk = batch->entries[ic];
+            if (!chunk->tokens_image) {
                 return 1;
             }
-            size_t weights = 0;
-            for (const auto & [dev, sz] : batch->ctx->models.a->mem_weights) {
-                (void) dev;
-                weights += sz;
+            auto extra = chunk->tokens_image->batch_f32.clone();
+            for (auto & entry : extra.entries) {
+                combined.entries.push_back(std::move(entry));
             }
-            size_t compute = 0;
-            if (first->tokens_audio->track) {
-                const auto & track = first->tokens_audio->track;
-                if (!track->embd.empty()) {
-                    compute = 0;
-                } else if (!track->batch_f32.entries.empty()) {
-                    compute = batch->ctx->ctx_a->estimate_compute_bytes(track->batch_f32, fa_type);
-                } else {
-                    return 1;
-                }
-            } else if (!first->tokens_audio->batch_f32.entries.empty()) {
-                mtmd_image_f32_batch combined = first->tokens_audio->batch_f32.clone();
-                for (size_t ic = 1; ic < batch->entries.size(); ++ic) {
-                    const auto * chunk = batch->entries[ic];
-                    if (!chunk->tokens_audio) {
-                        return 1;
-                    }
-                    auto extra = chunk->tokens_audio->batch_f32.clone();
-                    for (auto & entry : extra.entries) {
-                        combined.entries.push_back(std::move(entry));
-                    }
-                }
-                if (combined.entries.empty()) {
-                    return 1;
-                }
-                compute = batch->ctx->ctx_a->estimate_compute_bytes(combined, fa_type);
-            } else {
-                return 1;
-            }
-            if (out_weights_bytes) {
-                *out_weights_bytes = weights;
-            }
-            if (out_compute_bytes) {
-                *out_compute_bytes = compute;
-            }
-            return 0;
         }
-
-        return 1;
+        if (combined.entries.empty()) {
+            return 1;
+        }
+        size_t compute = 0;
+        if (first->tokens_image->pos == MTMD_POS_TYPE_CANVAS) {
+            for (const auto & entry : combined.entries) {
+                mtmd_image_f32_batch one;
+                one.entries.push_back(entry);
+                compute = std::max(compute, batch->ctx->ctx_v->estimate_compute_bytes(one, target_dev, fa_type));
+            }
+        } else {
+            compute = batch->ctx->ctx_v->estimate_compute_bytes(combined, target_dev, fa_type);
+        }
+        if (out_weights_bytes) {
+            *out_weights_bytes = weights;
+        }
+        if (out_compute_bytes) {
+            *out_compute_bytes = compute;
+        }
+        return 0;
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return 1;

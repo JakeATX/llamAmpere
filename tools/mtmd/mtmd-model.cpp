@@ -3558,6 +3558,32 @@ struct mtmd_model_loader {
             }
 
             // alloc memory and offload data
+            if (no_alloc) {
+                // Allocation-free startup probe: compute exact aligned backend weight buffer bytes
+                // without allocating GPU/host buffers (zero OOM / zero GGML_ASSERT risk during probe).
+                ggml_backend_buffer_type_t size_buft = host_weights_buft ? host_weights_buft : buft;
+                const size_t align = std::max<size_t>(1, ggml_backend_buft_get_alignment(size_buft));
+                size_t aligned_total = 0;
+                size_t max_tensor = 0;
+                for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t != nullptr; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+                    const size_t alloc_sz = ggml_backend_buft_get_alloc_size(size_buft, t);
+                    const size_t padded   = ((alloc_sz + align - 1) / align) * align;
+                    aligned_total += padded;
+                    max_tensor = std::max(max_tensor, padded);
+                }
+                model.mem_weights.clear();
+                if (host_weights_buft) {
+                    model.mem_weights[cpu_dev]     = aligned_total;
+                    model.mem_weights[weights_dev] = max_tensor;
+                } else {
+                    model.mem_weights[weights_dev] = aligned_total;
+                }
+                LOG_DBG("%s: no_alloc is set, skipping buffer allocation and tensor data loading (%zu tensors, %.2f MiB)\n",
+                        __func__, tensors_to_load.size(), aligned_total / 1048576.0);
+                fin.close();
+                return;
+            }
+
             // weights in pinned host memory, compute stays on the GPU; uses CUDA_Host_W, not the shared host buft that holds model inputs
             if (host_weights_buft) {
                 model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), host_weights_buft));
@@ -3566,7 +3592,7 @@ struct mtmd_model_loader {
                     LOG_INF("%s: --mmproj-host-weights: projector weights in host memory, buffer \"%s\", device %s\n",
                             __func__, ggml_backend_buft_name(host_weights_buft),
                             ggml_backend_dev_name(ggml_backend_buft_get_device(host_weights_buft)));
-                } else if (model_params.host_weights_strict && !no_alloc) {
+                } else if (model_params.host_weights_strict) {
                     // the memory fit counted these weights as host memory, so device memory may not have room for them
                     throw std::runtime_error(mtmd_format("%s: --mmproj-host-weights: failed to pin host memory after the memory fit; free host RAM, or use --fit off or --no-mmproj-host-weights\n", __func__));
                 } else {
@@ -3579,9 +3605,13 @@ struct mtmd_model_loader {
             if (!model.buf) {
                 model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
             }
+            if (!model.buf) {
+                throw std::runtime_error(mtmd_format("%s: failed to allocate model buffer on \"%s\"\n",
+                        __func__, ggml_backend_buft_name(buft)));
+            }
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
-            if (!no_alloc) {
+            {
                 size_t data_loaded = 0;
                 for (auto & t : tensors_to_load) {
                     ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
@@ -3612,8 +3642,6 @@ struct mtmd_model_loader {
                     }
                 }
                 LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
-            } else {
-                LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, tensors_to_load.size());
             }
             fin.close();
         }
