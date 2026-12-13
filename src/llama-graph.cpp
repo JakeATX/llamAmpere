@@ -7375,12 +7375,14 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
                         cb(Ul, "lsa_unit_lse", il);
                         if (llama_kv_tier_cfg().enabled && inp->mctx != nullptr && inp->mctx->get_sj_kvarn_body(il) != nullptr) {
                             const ggml_tensor * body_il = inp->mctx->get_sj_kvarn_body(il);
-                            const auto & sj = inp->mctx->get_sj_kvarn();
-                            const bool is_paged = inp->mctx->get_n_stream_cache() > 1;
-                            llama_kv_tier_bind_scores(Ul, body_il, (uint32_t) F, sj.sink, is_paged);
-                            if (res && body_il->buffer) {
-                                res->add_kv_tier_score(
-                                        ggml_backend_buft_get_device(ggml_backend_buffer_get_type(body_il->buffer)), Ul);
+                            if (body_il->buffer && ggml_backend_meta_buft_n_bufts(ggml_backend_buffer_get_type(body_il->buffer)) == 0) {
+                                const auto & sj = inp->mctx->get_sj_kvarn();
+                                const bool is_paged = inp->mctx->get_n_stream_cache() > 1;
+                                llama_kv_tier_bind_scores(Ul, body_il, (uint32_t) F, sj.sink, is_paged);
+                                if (res) {
+                                    res->add_kv_tier_score(
+                                            ggml_backend_buft_get_device(ggml_backend_buffer_get_type(body_il->buffer)), Ul);
+                                }
                             }
                         }
                         if (!cfg.score_log.empty() && n_kv >= cfg.score_log_min_kv && Ul->type == GGML_TYPE_F32) {

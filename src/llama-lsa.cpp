@@ -93,6 +93,10 @@ const llama_lsa_config & llama_lsa_cfg() {
         }
         c.map_path  = lsa_env_str("LLAMA_LSA_MAP");
         c.keep      = lsa_env_i64("LLAMA_LSA_KEEP",      c.keep);
+        {
+            const char * ks = getenv("LLAMA_LSA_KEEP");
+            c.keep_set = ks != nullptr && ks[0] != '\0';
+        }
         c.keep_frac = lsa_env_f64("LLAMA_LSA_KEEP_FRAC", c.keep_frac);
         c.sinks     = lsa_env_i64("LLAMA_LSA_SINKS",     c.sinks);
         c.window    = lsa_env_i64("LLAMA_LSA_WINDOW",    c.window);

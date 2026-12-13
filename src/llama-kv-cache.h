@@ -553,6 +553,8 @@ public:
     bool has_sj_kvarn_mixed_split() const { return sj_kvarn_mixed_split; }
     bool is_sj_kvarn_layer_split(int32_t il) const;
     bool has_lsa_resident() const { return lsa_has_resident; }
+    llama_kv_tier_runtime & get_kv_tier() { return kv_tier; }
+    bool kv_tier_evaluate_live(uint32_t min_groups_needed = 0, bool exact_demand = false, uint32_t extra_alloc_count = 0);
 
     // seal the groups that this ubatch pushed out of the tail: k_store/v_store are the set_rows outputs of cpy_k/cpy_v
     ggml_tensor * build_sj_kvarn_seal(ggml_context * ctx, ggml_tensor * k_store, ggml_tensor * v_store, ggml_tensor * desc, int32_t il) const;
@@ -697,6 +699,7 @@ public:
     bool               kv_tier_on() const     { return kv_tier.active(); }
     ggml_backend_dev_t kv_tier_device() const { return kv_tier.active() ? kv_tier.get_entries()[0].dev : nullptr; }
     void               kv_tier_bind_backend(ggml_backend_dev_t dev, ggml_backend_t be) { kv_tier.bind_backend(dev, be); }
+    double             kv_tier_moe_reserve_mib(ggml_backend_dev_t dev, double moe_margin_mib = 0.0) const;
     ggml_backend_t     kv_tier_be = nullptr;  // fallback owning CUDA backend for stream-scoped KV-tier VMM sync/unmap
     // fork (WIN0LOAN, LLAMA_ELASTIC_KV_MU=1): the shared record pool of several slots in the VMM buffer. Records go out
     // lowest id first, so the ones in use sit below elastic_records_hw(); the context keeps the pages of the records
@@ -817,15 +820,20 @@ private:
 
     void     elastic_init(); // after the buffers are allocated
     void     kv_tier_init(); // Dynamic Tiered KV Cache (LLAMA_KV_TIER=auto, opt-in)
-    bool     kv_tier_evaluate_live(uint32_t min_groups_needed = 0);
     bool     kv_tier_require_groups(uint32_t g);
+    bool     kv_tier_prepare_restore(uint32_t n_rec);
     uint32_t kv_tier_boot_groups() const;
+    uint32_t kv_tier_boot_groups_for(ggml_backend_buffer_type_t buft) const;
     size_t   kv_tier_boot_mapped_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const;
     llama_kv_tier_runtime kv_tier;
     struct kv_tier_pending_info {
         ggml_backend_dev_t dev = nullptr;
         llama_kv_tier_spec spec{};
         int64_t            hot_ceiling_cells = 0;
+        bool               has_hot_ceiling   = false;
+        int64_t            floor_cells       = 0;
+        int64_t            window_cells      = -1;
+        bool               lsa_active        = false;
     };
     std::map<ggml_backend_buffer_type_t, kv_tier_pending_info> kv_tier_pending;
     // fork (ELASTICMEM): boot-share mapping and no_alloc breakdown estimate for the paged shared record pool

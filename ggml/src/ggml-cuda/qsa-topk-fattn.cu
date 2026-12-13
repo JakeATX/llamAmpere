@@ -9,6 +9,7 @@
 #include "mma.cuh"
 #include "qsa-resident.cuh"
 #include "qsa-resident-clock.cuh"
+#include "kv-tier-buf.cuh"
 #include "top-k-ampere.cuh"
 #include "top-k-rows-packed.cuh"
 #include "../ggml-sjkvarn.h"
@@ -2974,6 +2975,9 @@ bool ggml_cuda_q4p_qsa_fattn_try(ggml_backend_cuda_context & ctx, ggml_tensor * 
             partial_O, partial_meta, sinks ? (const float *) sinks->data : nullptr, (float *) dst->data, n_splits);
     }
     CUDA_CHECK(cudaGetLastError());
+    if (is_sj) {
+        ggml_cuda_kv_tier_page_ahead(ctx, dst);
+    }
     return true;
 }
 

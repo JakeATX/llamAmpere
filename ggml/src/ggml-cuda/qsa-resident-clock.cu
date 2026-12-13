@@ -2654,8 +2654,7 @@ static void lsa_ahead_issue(ggml_backend_cuda_context & ctx, qsa_clock_tensor * 
 void ggml_cuda_lsa_page_ahead(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
     if (!dst->src[5] || !dst->src[6] || dst->src[0]->ne[1] > 8 || lsa_ahead_blocked) return;
     if (ggml_cuda_kv_tier_is_tensor(dst->src[5])) {
-        ggml_cuda_kv_tier_page_ahead(ctx, dst);
-        return;
+        return; // Tiered KV bodies invoke ggml_cuda_kv_tier_page_ahead() uniformly across all 3 codecs in fattn.cu
     }
     auto * e = qsa_clock_entry(dst->src[5]);
     if (!e || e->map.cells != GGML_LSA_PAGE_CELLS || !e->map.ahead_list || e->device < 0) return;
@@ -2735,6 +2734,9 @@ static qsa_clock_tensor * lsa_ahead_g_entry(const ggml_tensor * node, int dev) {
 bool ggml_cuda_lsa_ahead_cut_at(const ggml_cgraph * cgraph, int i) {
     if (lsa_ahead_blocked || !cgraph || i <= 0 || i >= cgraph->n_nodes) {
         return false;
+    }
+    if (ggml_cuda_kv_tier_ahead_cut_at(cgraph, i)) {
+        return true;
     }
     return lsa_ahead_g_entry(cgraph->nodes[i], -1) != nullptr ||
         (lsa_ahead_graphs_env() == 2 && lsa_ahead_g_entry(cgraph->nodes[i - 1], -1) != nullptr);
@@ -2831,6 +2833,9 @@ static void lsa_ahead_g_issue(ggml_backend_cuda_context & ctx, qsa_clock_tensor 
 // chunk launched next. With =2 the queueing moves to the cut right after the attention (see lsa_ahead_graphs_env).
 void ggml_cuda_lsa_ahead_replay_cut(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int * cuts,
         int n_cuts, int c) {
+    if (!lsa_ahead_blocked) {
+        ggml_cuda_kv_tier_ahead_replay_cut(ctx, cgraph, cuts, n_cuts, c);
+    }
     const int dev = ctx.device;
     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || !lsa_ahead_stream[dev] || lsa_ahead_blocked) {
         return;
