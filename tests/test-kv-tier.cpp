@@ -238,10 +238,13 @@ static void test_51072_floor_and_small_card_stage() {
         in.stage                  = LLAMA_KV_TIER_STAGE3_HYBRID;
         in.vmm_mapped_bytes       = 1400 * MiB;
         in.fixed_meta_bytes_total = 400 * MiB; // already deducted from free_vram_bytes!
+        // R3-M1: Stage 3 with headroom >= 0 MUST preserve enable_admit_2hit when live active slots < 1.25 * one_step_read_set!
+        in.current_active_slots = 4000; // 4000 * 16 = 64000 < 1.25 * 59392 = 74240 -> 2-hit MUST remain ON!
         auto out_ok = llama_kv_tier_step(in);
         CHECK(out_ok.action == LLAMA_KV_TIER_ACT_NONE);
         CHECK(!out_ok.budget_infeasible);
         CHECK(out_ok.target_hot_units == 0); // headroom >= 0 -> keep current slots untouched!
+        CHECK(out_ok.enable_admit_2hit);     // R3-M1: 2-hit admission preserved!
 
         // External VRAM pressure: free drops 200 MiB below eff_reserve (824 < 1024) -> budget = 1400 - 200 = 1200 MiB
         // (4,800 strips = 76,800 cells, NOT 1200 - 400 = 800 MiB!).
@@ -277,15 +280,24 @@ static void test_51072_floor_and_small_card_stage() {
         CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
         CHECK(!out.urgent_evac); // H7: In-place codec with free > eff_reserve/2 stays bounded, NOT urgent!
     }
-    // QSA --kv-gpu-tokens ceiling override
+    // QSA --kv-gpu-tokens ceiling override (R3-H6: valid ceiling >= floor succeeds; incompatible ceiling < floor is REJECTED!)
     {
         auto in = make_base_in(24576, 1100, 262144);
         in.unit_cells        = 4;
         in.vmm_mapped_bytes  = 2400 * MiB;
-        in.hot_ceiling_cells = 65536;
+        in.hot_ceiling_cells = 65536; // >= 51072 + 128 + 8192 = 59392 -> valid!
         auto out = llama_kv_tier_step(in);
         CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!out.budget_infeasible);
         CHECK(out.target_hot_cells <= 65536);
+        CHECK(out.target_hot_cells >= 51072 + 128 + 8192);
+
+        // Incompatible ceiling (< 59,392 hard floor) MUST be explicitly rejected instead of silently lowering floor!
+        in.hot_ceiling_cells = 32768;
+        auto out_bad = llama_kv_tier_step(in);
+        CHECK(out_bad.action == LLAMA_KV_TIER_ACT_NONE);
+        CHECK(out_bad.budget_infeasible);
+        CHECK(out_bad.target_hot_units == 0);
     }
 }
 
@@ -356,6 +368,7 @@ using fn_vmm_avail      = bool (*)(ggml_backend_dev_t);
 using fn_first_ranges   = void (*)(const size_t *, const size_t *, int);
 using fn_buft           = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, const llama_kv_tier_spec *);
 using fn_get_stats      = bool (*)(ggml_backend_buffer_t, llama_kv_tier_stats *);
+using fn_set_reserve    = bool (*)(ggml_backend_buffer_t, size_t);
 using fn_estimate_bytes = bool (*)(ggml_backend_buffer_t, uint32_t, uint32_t, uint32_t, llama_kv_tier_budget_est *);
 using fn_map_groups     = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
 using fn_extend_s2_vmm  = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
@@ -380,6 +393,7 @@ struct cuda_tier_procs {
     fn_first_ranges   first_ranges   = nullptr;
     fn_buft           get_buft       = nullptr;
     fn_get_stats      get_stats      = nullptr;
+    fn_set_reserve    set_reserve    = nullptr;
     fn_estimate_bytes estimate_bytes = nullptr;
     fn_map_groups     map_groups     = nullptr;
     fn_extend_s2_vmm  extend_s2_vmm  = nullptr;
@@ -399,7 +413,14 @@ struct cuda_tier_procs {
     fn_graph_matches  graph_matches  = nullptr;
 };
 
-static bool load_cuda_tier_procs(cuda_tier_procs & p) {
+enum class proc_load_status {
+    NO_CUDA_VMM = 0,
+    MISSING_PROCS = 1,
+    OK = 2,
+};
+
+// R3-M3: Distinguish unavailable CUDA VMM hardware from missing proc registration (never false-skip!).
+static proc_load_status load_cuda_tier_procs(cuda_tier_procs & p) {
     ggml_backend_load_all();
     const size_t n_dev = ggml_backend_dev_count();
     for (size_t i = 0; i < n_dev; ++i) {
@@ -417,6 +438,7 @@ static bool load_cuda_tier_procs(cuda_tier_procs & p) {
         p.first_ranges   = reinterpret_cast<fn_first_ranges>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_first_ranges"));
         p.get_buft       = reinterpret_cast<fn_buft>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_buffer_type"));
         p.get_stats      = reinterpret_cast<fn_get_stats>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_get_stats"));
+        p.set_reserve    = reinterpret_cast<fn_set_reserve>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_set_hard_reserve"));
         p.estimate_bytes = reinterpret_cast<fn_estimate_bytes>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_estimate_bytes"));
         p.map_groups     = reinterpret_cast<fn_map_groups>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_map_groups"));
         p.extend_s2_vmm  = reinterpret_cast<fn_extend_s2_vmm>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_extend_stage2_vmm"));
@@ -434,13 +456,14 @@ static bool load_cuda_tier_procs(cuda_tier_procs & p) {
         p.body_ptr       = reinterpret_cast<fn_body_ptr>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_body"));
         p.generation     = reinterpret_cast<fn_generation>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_generation"));
         p.graph_matches  = reinterpret_cast<fn_graph_matches>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_graph_matches"));
-        // M4: Verify ALL required procs are resolved before running CUDA suite!
-        return p.first_ranges && p.get_buft && p.get_stats && p.estimate_bytes && p.map_groups &&
-               p.extend_s2_vmm && p.begin && p.step && p.update_pol && p.shrink_slots && p.reset &&
-               p.unbind_scores && p.test_resolve && p.test_capture && p.test_seal &&
-               p.test_async && p.test_paged_sc && p.body_ptr && p.generation && p.graph_matches;
+        const bool all_present = p.first_ranges && p.get_buft && p.get_stats && p.set_reserve && p.estimate_bytes &&
+                                 p.map_groups && p.extend_s2_vmm && p.begin && p.step && p.update_pol &&
+                                 p.shrink_slots && p.reset && p.unbind_scores && p.test_resolve && p.test_capture &&
+                                 p.test_seal && p.test_async && p.test_paged_sc &&
+                                 p.body_ptr && p.generation && p.graph_matches;
+        return all_present ? proc_load_status::OK : proc_load_status::MISSING_PROCS;
     }
-    return false;
+    return proc_load_status::NO_CUDA_VMM;
 }
 
 static void fill_deterministic(std::vector<uint8_t> & buf, uint32_t seed) {
@@ -1193,12 +1216,17 @@ int main() {
     test_stage2_quanta_stage3_protect_and_reset();
 
     cuda_tier_procs procs{};
-    if (load_cuda_tier_procs(procs)) {
+    const proc_load_status lstat = load_cuda_tier_procs(procs);
+    if (lstat == proc_load_status::OK) {
         printf("CUDA VMM device detected (%s): running GPU 3-stage tests...\n", ggml_backend_dev_name(procs.dev));
         test_cuda_inplace_3stage_lifecycle(procs);
         test_cuda_repacked_codecs_and_stage(procs);
         test_cuda_importance_clock_2hit_and_protect(procs);
         test_cuda_edge_cases_and_real_graph(procs);
+    } else if (lstat == proc_load_status::MISSING_PROCS) {
+        fprintf(stderr, "FAIL: CUDA VMM device present (%s) but required kv-tier proc registrations are missing!\n",
+                procs.dev ? ggml_backend_dev_name(procs.dev) : "unknown");
+        g_fail++;
     } else {
         printf("No CUDA VMM device available in this environment: CPU pure-function tests passed, CUDA tests skipped.\n");
     }

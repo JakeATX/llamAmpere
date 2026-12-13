@@ -1410,8 +1410,11 @@ llama_kv_cache::llama_kv_cache(
                     if (eligible) {
                         if (auto * tbuft = llama_kv_tier_get_buffer_type(dev_tier, spec)) {
                             body_ctx = ctx_for_buft(tbuft);
-                            const int64_t ceil_cells = is_qsa && sj_kvarn.resident_cells > 0
-                                    ? int64_t(sj_kvarn.resident_cells) : 0;
+                            // R3-H6: Deduct permanent on-card sink + tail cells from --kv-gpu-tokens ceiling,
+                            // matching legacy QSA accounting!
+                            const uint64_t exact_cells64 = uint64_t(sj_kvarn.sink) + std::max(sj_kvarn.tail, sj_kvarn.tail_max);
+                            const int64_t ceil_cells = (is_qsa && sj_kvarn.resident_cells > exact_cells64)
+                                    ? int64_t(sj_kvarn.resident_cells - exact_cells64) : 0;
                             kv_tier_pending[tbuft] = { dev_tier, spec, ceil_cells };
                         }
                     }
@@ -5336,7 +5339,9 @@ void llama_kv_cache::set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubat
         // bit 0: GGML_SJKVARN_TILE_SKIP=1, the low-bit tile kernel skips body tiles whose mask is all -inf (opt-in)
         // LLAMA_LSA_RESIDENT also turns it on (exact): a fully masked tile of a record that is not on the card would
         // otherwise be read from pinned host RAM over the bus for nothing
-        d[15] = (sj_kvarn_tile_skip_env() || (llama_lsa_cfg().resident > 0.0 && !lsa_res_auto_off)) ? 1 : 0;
+        // R3-M4: Also enable exact masked-tile skipping when Dynamic Tiered KV Cache is in Stage 2/3 hybrid
+        // so fully masked low-bit tiles never read cold pinned-host records over PCIe!
+        d[15] = (sj_kvarn_tile_skip_env() || (llama_lsa_cfg().resident > 0.0 && !lsa_res_auto_off) || kv_tier.any_hybrid()) ? 1 : 0;
         if (tier == 1 && sj_kvarn_noseal) {
             // [NOSEAL] nothing of this layer is sealed: positions [sink, N) are all ring rows (the ring never wraps)
             d[GGML_SJKVARN_DESC_B]     = (int32_t) sj_kvarn.sink;

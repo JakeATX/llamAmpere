@@ -218,6 +218,7 @@ struct llama_kv_tier_step_in {
     int64_t  stage_copies                = 1; // 1 or 2 (double-buffered shared stage)
     int64_t  stage_max_units             = 4096;
     int64_t  vmm_mapped_bytes            = 0; // currently mapped VMM bytes on this card
+    uint32_t current_active_slots        = 0; // live Stage 3 active hot slots per layer (for M1 policy preservation)
     bool     in_place_codec              = false; // true for 128-cell low-bit (seals go directly to host_dev in Stage 2)
 
     // Sparsity / floor / multi-user policy
@@ -311,22 +312,35 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         const int64_t one_step_units  = std::min(total_units, (one_step_cells + unit_cells - 1) / unit_cells);
         const int64_t safe_read_units = std::min(total_units, (int64_t) std::ceil(1.25 * double(one_step_units)));
 
-        // Hard cell floor: max(keep_floor + sinks + window) clamped to kv_cells (R2-H3).
-        const int64_t min_cells   = std::min(kv_cells, keep_floor + sinks + window);
-        const int64_t s_min_units = std::max<int64_t>(1, std::min(total_units, (min_cells + unit_cells - 1) / unit_cells));
+        // Hard cell floor: max(keep_floor + sinks + window) clamped only to total_units (R3-H6: NEVER lowered by ceiling!).
+        const int64_t min_cells     = std::min(kv_cells, keep_floor + sinks + window);
+        const int64_t s_min_units   = std::max<int64_t>(1, std::min(total_units, (min_cells + unit_cells - 1) / unit_cells));
+        const int64_t effective_min = s_min_units;
 
-        // Apply optional explicit hot-cell ceiling (e.g., QSA --kv-gpu-tokens)
+        // Apply optional explicit hot-cell ceiling (e.g., QSA --kv-gpu-tokens minus permanent sink/tail residency).
+        // R3-H6: Reject incompatible floor/ceiling configurations explicitly instead of silently lowering the floor!
         int64_t max_allowed_units = total_units;
         if (in.hot_ceiling_cells > 0) {
             max_allowed_units = std::min(max_allowed_units, std::max<int64_t>(1, (in.hot_ceiling_cells + unit_cells - 1) / unit_cells));
+            if (max_allowed_units < effective_min) {
+                out.budget_infeasible = true;
+                out.floor_clamped     = true;
+                out.target_hot_units  = 0;
+                out.target_hot_cells  = 0;
+                out.stage_units       = 0;
+                return;
+            }
         }
-        const int64_t effective_min = std::min(max_allowed_units, s_min_units);
 
         const int64_t headroom = in.free_vram_bytes >= 0
                 ? (in.free_vram_bytes - eff_reserve)
                 : 0;
 
         if (stage3_live_resize) {
+            // R3-M1: Always derive 2-hit admission from live active slots vs one-step read set even when headroom >= 0!
+            const int64_t live_slots = in.current_active_slots > 0 ? int64_t(in.current_active_slots) : total_units;
+            out.enable_admit_2hit    = (live_slots < safe_read_units);
+
             // R2-H5: In Stage 3, metadata & staging are ALREADY allocated (already absent from free_vram_bytes).
             // Never double-count them, and never shrink when headroom >= 0 (no external VRAM pressure)!
             if (headroom >= 0) {
@@ -536,8 +550,10 @@ const llama_kv_tier_config & llama_kv_tier_cfg();
 int64_t llama_kv_tier_host_mem_available();
 
 // Process-wide serialized host RAM reservation gate (H4): prevents concurrent contexts from
-// double-spending the 5 GiB host RAM floor. Pass host_avail_override >= 0 for unit testing.
-bool llama_kv_tier_try_reserve_host_ram(int64_t bytes, int64_t floor_bytes, int64_t host_avail_override = -1);
+// double-spending the 5 GiB host RAM floor.
+// R3-M2: host_avail_override == INT64_MIN selects live /proc/meminfo probing; any negative value
+// other than INT64_MIN (e.g., -1) injects an unreadable/unknown host RAM result (fails closed!).
+bool llama_kv_tier_try_reserve_host_ram(int64_t bytes, int64_t floor_bytes, int64_t host_avail_override = INT64_MIN);
 void llama_kv_tier_release_host_ram(int64_t bytes);
 
 // Query whether the device supports CUDA VMM tiered buffers, and build a single-device buffer type.
@@ -573,6 +589,14 @@ public:
     ~llama_kv_tier_runtime();
 
     bool active() const { return !entries.empty(); }
+    bool any_hybrid() const {
+        for (const auto & e : entries) {
+            if (e.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM) {
+                return true;
+            }
+        }
+        return false;
+    }
     const std::vector<entry> & get_entries() const { return entries; }
 
     void attach(ggml_backend_device * dev, ggml_backend_buffer * buf,

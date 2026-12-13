@@ -2567,6 +2567,10 @@ static void lsa_ahead_issue(ggml_backend_cuda_context & ctx, qsa_clock_tensor * 
 // attention kernel, which fills every SM). Its prepare joins the copy before the stage reset applies it.
 void ggml_cuda_lsa_page_ahead(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
     if (!dst->src[5] || !dst->src[6] || dst->src[0]->ne[1] > 8 || lsa_ahead_blocked) return;
+    if (ggml_cuda_kv_tier_is_tensor(dst->src[5])) {
+        ggml_cuda_kv_tier_page_ahead(ctx, dst);
+        return;
+    }
     auto * e = qsa_clock_entry(dst->src[5]);
     if (!e || e->map.cells != GGML_LSA_PAGE_CELLS || !e->map.ahead_list || e->device < 0) return;
     const int dev = e->device;
@@ -2606,6 +2610,7 @@ static bool lsa_stage_ahead_first() {
 }
 
 void ggml_cuda_lsa_ahead_graph_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    ggml_cuda_kv_tier_graph_begin(ctx);
     const int dev = ctx.device;
     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || !lsa_ahead_stream[dev]) return;
     lsa_ahead_join(ctx.stream(), dev);

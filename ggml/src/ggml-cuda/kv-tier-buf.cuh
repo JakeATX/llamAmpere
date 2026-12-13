@@ -128,6 +128,8 @@ void ggml_cuda_kv_tier_prepare_strip_multi(ggml_backend_cuda_context & ctx, cons
         const int32_t * desc, const int32_t * lists, int n_lists, int list_stride);
 void ggml_cuda_kv_tier_join(ggml_backend_cuda_context & ctx, const ggml_tensor * body);
 void ggml_cuda_kv_tier_refresh(ggml_backend_cuda_context & ctx, const ggml_tensor * body);
+void ggml_cuda_kv_tier_page_ahead(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
+void ggml_cuda_kv_tier_graph_begin(ggml_backend_cuda_context & ctx);
 
 // Importance score plug-in: bind/unbind LSA unit-LSE or QSA indexer_score tensor to a tiered body.
 // Paged caches ingest scores inside prepare_* using the scheduler-managed device-local descriptor.
@@ -138,6 +140,7 @@ void ggml_cuda_kv_tier_ingest_scores(ggml_backend_cuda_context & ctx, const ggml
 
 // Host-side 3-stage lifecycle control (called from llama_kv_tier_runtime / unit tests).
 bool ggml_backend_cuda_kv_tier_get_stats(ggml_backend_buffer_t buf, ggml_kv_tier_stats * out);
+bool ggml_backend_cuda_kv_tier_set_hard_reserve(ggml_backend_buffer_t buf, size_t reserve_bytes);
 bool ggml_backend_cuda_kv_tier_estimate_bytes(ggml_backend_buffer_t buf,
         uint32_t target_hot_units, uint32_t stage_units, uint32_t grow_to_groups,
         ggml_kv_tier_budget_est * out);
