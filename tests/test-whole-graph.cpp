@@ -155,6 +155,8 @@ int main() {
     typedef uint64_t (*u64_fn_t)();
     typedef void (*void_fn_t)();
     typedef bool (*graph_reset_fn_t)(ggml_backend_t);
+    typedef bool (*has_active_fn_t)(int);
+    typedef void (*inject_fail_fn_t)(int);
     typedef void * (*comm_init_fn_t)(ggml_backend_t *, size_t);
     typedef void (*comm_free_fn_t)(void *);
     typedef void * (*wg_init_fn_t)(ggml_backend_t *, size_t, void *);
@@ -164,17 +166,20 @@ int main() {
         void *, const struct ggml_cgraph *, struct ggml_cgraph * const * const *,
         const uint8_t *, const uint8_t *, const int *, size_t,
         uint64_t, uint64_t, uint64_t, wg_eval_fn_t, void *);
-    auto get_replays      = (u64_fn_t)            ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_replay_count");
-    auto get_captures     = (u64_fn_t)            ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_capture_count");
-    auto get_exec_updates = (u64_fn_t)            ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_exec_update_count");
-    auto reset_counts     = (void_fn_t)           ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_reset_counts");
-    auto graph_reset      = (graph_reset_fn_t)    ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_graph_reset");
-    auto comm_init        = (comm_init_fn_t)      ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_init");
-    auto comm_free        = (comm_free_fn_t)      ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_free");
-    auto wg_init          = (wg_init_fn_t)        ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_init");
-    auto wg_free          = (wg_free_fn_t)        ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_free");
-    auto wg_try_compute   = (wg_try_compute_fn_t) ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_try_compute");
+    auto get_replays       = (u64_fn_t)            ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_replay_count");
+    auto get_captures      = (u64_fn_t)            ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_capture_count");
+    auto get_exec_updates  = (u64_fn_t)            ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_exec_update_count");
+    auto reset_counts      = (void_fn_t)           ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_reset_counts");
+    auto graph_reset       = (graph_reset_fn_t)    ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_graph_reset");
+    auto has_active_graphs = (has_active_fn_t)     ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_has_active_graphs");
+    auto inject_fail       = (inject_fail_fn_t)    ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_test_inject_fail");
+    auto comm_init         = (comm_init_fn_t)      ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_init");
+    auto comm_free         = (comm_free_fn_t)      ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_free");
+    auto wg_init           = (wg_init_fn_t)        ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_init");
+    auto wg_free           = (wg_free_fn_t)        ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_free");
+    auto wg_try_compute    = (wg_try_compute_fn_t) ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_try_compute");
     if (!get_replays || !get_captures || !get_exec_updates || !reset_counts ||
+        !graph_reset || !has_active_graphs || !inject_fail ||
         !comm_init || !comm_free || !wg_init || !wg_free || !wg_try_compute) {
         std::fprintf(stderr, "FAIL: whole-graph/comm proc addresses not found in CUDA backend\n");
         return 1;
@@ -788,18 +793,47 @@ int main() {
         }
     }
 
-    // 10. In-place cudaGraphExecUpdate across simulated KV-pad UID transitions (U1 -> U2 -> U3)
-    //     + anti-ping-pong promotion when a previously re-keyed UID returns and alternates live.
+    // 10. In-place cudaGraphExecUpdate across simulated KV-pad UID transitions (U1 -> U2 -> U3),
+    //     async in-flight update with changed kernel args, anti-ping-pong promotion, and
+    //     deterministic partial multi-GPU failure recovery / active-graph accounting.
     {
+        // Explicitly verify live g3 donor is active before starting Test 10.
+        const uint64_t rep_verify_donor = get_replays();
+        check_exact("T=3 verify live donor", y3_b_ref, run_and_read(g3, x3_b));
+        if (get_replays() != rep_verify_donor + 1 || !has_active_graphs(0) || !has_active_graphs(1)) {
+            std::fprintf(stderr, "FAIL: expected live g3 donor with active graphs on both GPUs before Test 10\n");
+            return 1;
+        }
+
         GraphInstance g3_pad1 = build_mlp_graph(mbe, H, 3, N_LAYERS, w_up, w_dn, gamma);
         GraphInstance g3_pad2 = build_mlp_graph(mbe, H, 3, N_LAYERS, w_up, w_dn, gamma);
+        // Mutate RMSNorm eps on g3_pad2 so Test 10a verifies kernel-arg update (not just pointer swap).
+        for (int i = 0; i < g3_pad2.gf->n_nodes; ++i) {
+            if (g3_pad2.gf->nodes[i]->op == GGML_OP_RMS_NORM) {
+                const float eps_new = 1.0f;
+                std::memcpy(g3_pad2.gf->nodes[i]->op_params, &eps_new, sizeof(float));
+                break;
+            }
+        }
+        for (int i = 0; i < g3_pad2.gf->n_nodes; ++i) {
+            if (g3_pad2.gf->nodes[i]->buffer != nullptr &&
+                ggml_backend_buffer_init_tensor(g3_pad2.gf->nodes[i]->buffer, g3_pad2.gf->nodes[i]) != GGML_STATUS_SUCCESS) {
+                std::fprintf(stderr, "FAIL: reinit g3_pad2 failed\n");
+                return 1;
+            }
+        }
+        const auto y3_pad2_a_ref = run_eager_ref(g3_pad2, x3_a);
+        const auto y3_pad2_b_ref = run_eager_ref(g3_pad2, x3_b);
+        if (!vectors_differ(y3_a_ref, y3_pad2_a_ref)) {
+            std::fprintf(stderr, "FAIL: g3_pad2 eps mutation did not change eager output\n");
+            return 1;
+        }
 
         const uint64_t cap0 = get_captures();
         const uint64_t upd0 = get_exec_updates();
         const uint64_t rep0 = get_replays();
 
-        // Call #1 of g3_pad1 (same topology as live g3 donor): must update in-place via cudaGraphExecUpdate
-        // with 0 warmup passes and 0 new cudaGraphInstantiate calls!
+        // 10a. Call #1 of g3_pad1 (same topology as live g3 donor): in-place cudaGraphExecUpdate on call #1!
         check_exact("T=3 pad1 exec_update", y3_a_ref, run_and_read(g3_pad1, x3_a));
         if (get_exec_updates() != upd0 + 1 || get_captures() != cap0 || get_replays() != rep0) {
             std::fprintf(stderr, "FAIL: expected in-place exec_update on g3_pad1 call #1 (upd %llu->%llu, cap %llu->%llu, rep %llu->%llu)\n",
@@ -808,26 +842,38 @@ int main() {
                          (unsigned long long) rep0, (unsigned long long) get_replays());
             return 1;
         }
-        check_exact("T=3 pad1 replay", y3_b_ref, run_and_read(g3_pad1, x3_b));
-        if (get_replays() != rep0 + 1 || get_exec_updates() != upd0 + 1 || get_captures() != cap0) {
-            std::fprintf(stderr, "FAIL: expected replay on g3_pad1 call #2\n");
-            return 1;
-        }
 
-        // Call #1 of g3_pad2 (re-keys g3_pad1's donor slot in-place): +1 exec_update, +0 captures.
-        check_exact("T=3 pad2 exec_update", y3_b_ref, run_and_read(g3_pad2, x3_b));
-        if (get_exec_updates() != upd0 + 2 || get_captures() != cap0 || get_replays() != rep0 + 1) {
-            std::fprintf(stderr, "FAIL: expected in-place exec_update on g3_pad2 call #1\n");
+        // Async in-flight update: launch g3_pad1 asynchronously without host sync, then immediately
+        // launch g3_pad2 (different buffers + different RMSNorm eps) so cudaGraphExecUpdate runs
+        // while the prior g3_pad1 launch is still in flight on the stream!
+        ggml_backend_tensor_set(g3_pad1.x_in, x3_b.data(), 0, x3_b.size() * sizeof(float));
+        ggml_backend_tensor_set(g3_pad2.x_in, x3_b.data(), 0, x3_b.size() * sizeof(float));
+        if (ggml_backend_graph_compute_async(mbe, g3_pad1.gf) != GGML_STATUS_SUCCESS ||
+            ggml_backend_graph_compute_async(mbe, g3_pad2.gf) != GGML_STATUS_SUCCESS) {
+            std::fprintf(stderr, "FAIL: async in-flight exec_update failed\n");
             return 1;
         }
-        check_exact("T=3 pad2 replay", y3_a_ref, run_and_read(g3_pad2, x3_a));
+        ggml_backend_synchronize(mbe);
+        std::vector<float> y_pad1_async((size_t) H * 3), y_pad2_async((size_t) H * 3);
+        ggml_backend_tensor_get(g3_pad1.out, y_pad1_async.data(), 0, y_pad1_async.size() * sizeof(float));
+        ggml_backend_tensor_get(g3_pad2.out, y_pad2_async.data(), 0, y_pad2_async.size() * sizeof(float));
+        check_exact("T=3 pad1 async pre-update", y3_b_ref,      y_pad1_async);
+        check_exact("T=3 pad2 async in-flight",  y3_pad2_b_ref, y_pad2_async);
+        if (get_replays() != rep0 + 1 || get_exec_updates() != upd0 + 2 || get_captures() != cap0) {
+            std::fprintf(stderr, "FAIL: async in-flight update counters wrong (rep +%llu, upd +%llu, cap +%llu)\n",
+                         (unsigned long long) (get_replays() - rep0),
+                         (unsigned long long) (get_exec_updates() - upd0),
+                         (unsigned long long) (get_captures() - cap0));
+            return 1;
+        }
+        check_exact("T=3 pad2 replay", y3_pad2_a_ref, run_and_read(g3_pad2, x3_a));
         if (get_replays() != rep0 + 2 || get_exec_updates() != upd0 + 2 || get_captures() != cap0) {
             std::fprintf(stderr, "FAIL: expected replay on g3_pad2 call #2\n");
             return 1;
         }
 
-        // Anti-ping-pong: g3_pad1 returns after being re-keyed out by g3_pad2 -> must promote to its
-        // own dedicated slot (warm -> capture) instead of stealing g3_pad2's donor slot.
+        // 10b. Anti-ping-pong: g3_pad1 returns after being re-keyed out by g3_pad2 -> must promote to its
+        //      own dedicated slot (warm -> capture) instead of stealing g3_pad2's donor slot.
         const uint64_t cap_pp = get_captures();
         const uint64_t upd_pp = get_exec_updates();
         const uint64_t rep_pp = get_replays();
@@ -847,8 +893,8 @@ int main() {
         const uint64_t upd_alt = get_exec_updates();
         const uint64_t rep_alt = get_replays();
         for (int iter = 0; iter < 3; ++iter) {
-            check_exact("T=3 pad1 alt", y3_a_ref, run_and_read(g3_pad1, x3_a));
-            check_exact("T=3 pad2 alt", y3_b_ref, run_and_read(g3_pad2, x3_b));
+            check_exact("T=3 pad1 alt", y3_a_ref,      run_and_read(g3_pad1, x3_a));
+            check_exact("T=3 pad2 alt", y3_pad2_b_ref, run_and_read(g3_pad2, x3_b));
         }
         if (get_captures() != cap_alt || get_exec_updates() != upd_alt || get_replays() != rep_alt + 6) {
             std::fprintf(stderr, "FAIL: live alternating pair did not stabilize (cap %llu->%llu, upd %llu->%llu, rep %llu->%llu)\n",
@@ -858,6 +904,59 @@ int main() {
             return 1;
         }
 
+        // 10c. Fault injection mode 1: GPU 0 update succeeds, GPU 1 returns cudaErrorGraphExecUpdateFailure
+        //      -> must cleanly fall back to fresh cudaGraphInstantiate (+1 capture, +0 exec_update, 0-ULP exact).
+        GraphInstance g3_fi1 = build_mlp_graph(mbe, H, 3, N_LAYERS, w_up, w_dn, gamma);
+        GraphInstance g3_fi2 = build_mlp_graph(mbe, H, 3, N_LAYERS, w_up, w_dn, gamma);
+        GraphInstance g3_fi3 = build_mlp_graph(mbe, H, 3, N_LAYERS, w_up, w_dn, gamma);
+        const uint64_t cap_fi1 = get_captures();
+        const uint64_t upd_fi1 = get_exec_updates();
+        inject_fail(1);
+        check_exact("T=3 fi1 fallback-instantiate", y3_a_ref, run_and_read(g3_fi1, x3_a));
+        if (get_captures() != cap_fi1 + 1 || get_exec_updates() != upd_fi1 ||
+            !has_active_graphs(0) || !has_active_graphs(1)) {
+            std::fprintf(stderr, "FAIL: fi1 partial-update fallback instantiate failed (cap +%llu, upd +%llu)\n",
+                         (unsigned long long) (get_captures() - cap_fi1),
+                         (unsigned long long) (get_exec_updates() - upd_fi1));
+            return 1;
+        }
+
+        // 10d. Fault injection mode 2: GPU 0 update succeeds, GPU 1 fails BOTH update and instantiate
+        //      -> must evict mutated donor, fall back cleanly to eager (0-ULP exact), and route next call through warmup.
+        const uint64_t cap_fi2 = get_captures();
+        const uint64_t upd_fi2 = get_exec_updates();
+        const uint64_t rep_fi2 = get_replays();
+        inject_fail(2);
+        check_exact("T=3 fi2 evict-donor eager", y3_b_ref, run_and_read(g3_fi2, x3_b));
+        if (get_captures() != cap_fi2 || get_exec_updates() != upd_fi2 || get_replays() != rep_fi2) {
+            std::fprintf(stderr, "FAIL: fi2 should fall back to eager after evicting mutated donor\n");
+            return 1;
+        }
+        // Next call for g3_fi2 must warm (not retry donor update infinitely).
+        check_exact("T=3 fi2 post-evict warm", y3_a_ref, run_and_read(g3_fi2, x3_a));
+        if (get_captures() != cap_fi2 || get_exec_updates() != upd_fi2) {
+            std::fprintf(stderr, "FAIL: fi2 retried donor update instead of routing to normal warmup\n");
+            return 1;
+        }
+
+        // 10e. Fault injection mode 3: GPU 0 update succeeds, GPU 1 returns unexpected CUDA error
+        //      -> must evict mutated donor and return GGML_STATUS_FAILED (never suppress as topology mismatch).
+        ggml_backend_tensor_set(g3_fi3.x_in, x3_a.data(), 0, x3_a.size() * sizeof(float));
+        inject_fail(3);
+        const enum ggml_status st_fi3 = ggml_backend_graph_compute(mbe, g3_fi3.gf);
+        if (st_fi3 != GGML_STATUS_FAILED) {
+            std::fprintf(stderr, "FAIL: fi3 expected GGML_STATUS_FAILED on unexpected CUDA error, got %d\n", (int) st_fi3);
+            return 1;
+        }
+        // Both T=3 donors were evicted by fi2/fi3; verify active_graphs refcount returned cleanly to 0.
+        if (has_active_graphs(0) || has_active_graphs(1)) {
+            std::fprintf(stderr, "FAIL: expected 0 active graphs after fi2/fi3 evicted all live donors\n");
+            return 1;
+        }
+
+        g3_fi3.free_all();
+        g3_fi2.free_all();
+        g3_fi1.free_all();
         g3_pad2.free_all();
         g3_pad1.free_all();
     }

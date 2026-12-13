@@ -21,6 +21,7 @@ thread_local uint32_t g_wg_capturing_mask = 0;
 std::atomic<uint64_t> g_wg_replays{0};
 std::atomic<uint64_t> g_wg_captures{0};
 std::atomic<uint64_t> g_wg_exec_updates{0};
+std::atomic<int>      g_wg_test_inject_fail{0};
 std::atomic<uint64_t> g_wg_device_reset_gen[GGML_CUDA_MAX_DEVICES];
 std::atomic<int>      g_wg_device_active_graphs[GGML_CUDA_MAX_DEVICES];
 
@@ -254,6 +255,71 @@ static void wg_invalidate_locked(ggml_cuda_whole_graph_ctx * wg) {
         wg_destroy_entry_graphs(wg, e);
     }
     wg->cache.clear();
+}
+
+static bool wg_donor_structure_matches(
+        const ggml_cuda_whole_graph_entry  & e,
+        const ggml_cgraph                  * logical_cgraph,
+        ggml_cgraph * const * const        * subgraphs_per_dev,
+        const uint8_t                      * post_allreduce,
+        const uint8_t                      * pre_gather,
+        const int                          * fuse_skip,
+        size_t                               n_backends,
+        size_t                               n_subgraphs) {
+    if (e.n_nodes != logical_cgraph->n_nodes ||
+        e.n_subgraphs != n_subgraphs ||
+        (int) e.logical_nodes.size() != logical_cgraph->n_nodes ||
+        e.subgraph_n_nodes.size() != n_backends * n_subgraphs ||
+        e.post_allreduce.size() != n_subgraphs ||
+        e.pre_gather.size() != n_subgraphs ||
+        e.fuse_skip.size() != n_subgraphs) {
+        return false;
+    }
+    for (size_t i = 0; i < n_subgraphs; ++i) {
+        const int fs = fuse_skip != nullptr ? fuse_skip[i] : 0;
+        if (e.post_allreduce[i] != post_allreduce[i] ||
+            e.pre_gather[i] != pre_gather[i] ||
+            e.fuse_skip[i] != fs) {
+            return false;
+        }
+    }
+    for (int i = 0; i < logical_cgraph->n_nodes; ++i) {
+        const ggml_tensor * t = logical_cgraph->nodes[i];
+        if (e.logical_nodes[i].op != t->op || e.logical_nodes[i].type != t->type) {
+            return false;
+        }
+    }
+    for (size_t j = 0; j < n_backends; ++j) {
+        for (size_t i = 0; i < n_subgraphs; ++i) {
+            const ggml_cgraph * sg = subgraphs_per_dev[j][i];
+            const int nn = sg != nullptr ? sg->n_nodes : 0;
+            if (e.subgraph_n_nodes[j * n_subgraphs + i] != nn) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool wg_devices_have_capture_headroom(const ggml_cuda_whole_graph_ctx * wg) {
+    static const size_t min_free_bytes = (size_t) std::max(0, wg_env_int("GGML_CUDA_GRAPH_FAST_RECAPTURE_MIN_FREE_MIB", 256)) << 20;
+    if (min_free_bytes == 0) {
+        return true;
+    }
+    for (int dev : wg->devices) {
+        ggml_cuda_set_device(dev);
+        size_t free_b  = 0;
+        size_t total_b = 0;
+        const cudaError_t err = cudaMemGetInfo(&free_b, &total_b);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (free_b < min_free_bytes) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool wg_snapshot_matches(
@@ -679,6 +745,10 @@ void ggml_cuda_whole_graph_reset_counts() {
     g_wg_exec_updates.store(0, std::memory_order_relaxed);
 }
 
+void ggml_cuda_whole_graph_test_inject_fail(int mode) {
+    g_wg_test_inject_fail.store(mode, std::memory_order_release);
+}
+
 void * ggml_backend_cuda_whole_graph_init(
         ggml_backend_t * backends,
         size_t           n_backends,
@@ -950,11 +1020,19 @@ int ggml_backend_cuda_whole_graph_try_compute(
                 e.allow_fuse_norm == ar_plan.allow_fuse_norm &&
                 e.n_ring3_ar == ar_plan.n_ring3_ar &&
                 e.captured_p2p == cur_p2p &&
-                e.q8p_gen == q8p_gen) {
+                e.q8p_gen == q8p_gen &&
+                wg_donor_structure_matches(e, logical_cgraph, subgraphs_per_dev,
+                                           post_allreduce, pre_gather, fuse_skip,
+                                           n_backends, n_subgraphs)) {
                 if (donor == nullptr || e.last_use < donor->last_use) {
                     donor = &e;
                 }
             }
+        }
+        // Require free VRAM headroom before skipping warmup so capture cannot trigger
+        // a legacy pool OOM sync/evict inside cudaStreamBeginCapture.
+        if (donor != nullptr && !wg_devices_have_capture_headroom(wg)) {
+            donor = nullptr;
         }
     }
 
@@ -971,6 +1049,7 @@ int ggml_backend_cuda_whole_graph_try_compute(
             }
         }
         if (!compat_ok) {
+            wg_note_rekeyed(wg, uid);
             wg->stat_fallbacks++;
             return 0;
         }
@@ -1086,6 +1165,7 @@ int ggml_backend_cuda_whole_graph_try_compute(
     bool            has_old_execs                          = false;
     bool            has_old_graphs                         = false;
     bool            evict_mutated_donor                    = false;
+    bool            fatal_cuda_error                       = false;
     enum ggml_status eval_status                           = GGML_STATUS_SUCCESS;
 
     {
@@ -1163,6 +1243,10 @@ int ggml_backend_cuda_whole_graph_try_compute(
             }
             if (!is_donor_update) {
                 entry->disabled = true;
+            } else {
+                // Route subsequent calls for this UID through the ordinary warmup/disabled state machine
+                // while leaving the unmodified donor intact.
+                wg_note_rekeyed(wg, uid);
             }
             wg->stat_fallbacks++;
             GGML_LOG_WARN("%s: [WHOLEGRAPH] capture declined/failed for uid=%llu (subgraphs=%zu, ar=%d, ring3=%d, donor=%d); falling back to per-subgraph\n",
@@ -1171,30 +1255,58 @@ int ggml_backend_cuda_whole_graph_try_compute(
         }
 
         // 2. Update donor executable graphs in-place via cudaGraphExecUpdate when available;
-        //    otherwise (or on topology-mismatch update failure) instantiate fresh executables.
+        //    only cudaErrorGraphExecUpdateFailure falls back to fresh cudaGraphInstantiate.
+        //    Unexpected CUDA errors abort and retire any partially updated donor.
         bool need_instantiate = !is_donor_update;
         bool donor_mutated    = false;
+        const int inject_mode = is_donor_update ? g_wg_test_inject_fail.exchange(0, std::memory_order_acq_rel) : 0;
         if (is_donor_update) {
             bool update_ok = true;
             for (size_t j = 0; j < n_backends; ++j) {
                 ggml_cuda_set_device(wg->devices[j]);
                 (void) cudaGraphGetNodes(captured_graphs[j], nullptr, &node_counts[j]);
+                cudaError_t err = cudaSuccess;
+                if (j == 1 && (inject_mode == 1 || inject_mode == 2)) {
+                    err = cudaErrorGraphExecUpdateFailure;
+                } else if (j == 1 && inject_mode == 3) {
+                    err = cudaErrorIllegalAddress;
+                } else {
 #if CUDART_VERSION >= 12000
-                cudaGraphExecUpdateResultInfo result_info{};
-                const cudaError_t err = cudaGraphExecUpdate(entry->execs[j], captured_graphs[j], &result_info);
+                    cudaGraphExecUpdateResultInfo result_info{};
+                    err = cudaGraphExecUpdate(entry->execs[j], captured_graphs[j], &result_info);
 #else
-                cudaGraphNode_t error_node = nullptr;
-                cudaGraphExecUpdateResult result_info = cudaGraphExecUpdateSuccess;
-                const cudaError_t err = cudaGraphExecUpdate(entry->execs[j], captured_graphs[j], &error_node, &result_info);
+                    cudaGraphNode_t error_node = nullptr;
+                    cudaGraphExecUpdateResult result_info = cudaGraphExecUpdateSuccess;
+                    err = cudaGraphExecUpdate(entry->execs[j], captured_graphs[j], &error_node, &result_info);
 #endif
-                if (err != cudaSuccess) {
+                }
+                if (err == cudaErrorGraphExecUpdateFailure) {
                     (void) cudaGetLastError();
                     update_ok = false;
                     break;
                 }
+                if (err != cudaSuccess) {
+                    update_ok        = false;
+                    fatal_cuda_error = true;
+                    GGML_LOG_ERROR("%s: [WHOLEGRAPH] unexpected CUDA error %d (%s) in cudaGraphExecUpdate for uid=%llu on dev=%d\n",
+                                   __func__, (int) err, cudaGetErrorString(err), (unsigned long long) uid, wg->devices[j]);
+                    break;
+                }
                 donor_mutated = true;
             }
-            if (update_ok) {
+            if (fatal_cuda_error) {
+                for (size_t j = 0; j < n_backends; ++j) {
+                    if (captured_graphs[j] != nullptr) {
+                        ggml_cuda_set_device(wg->devices[j]);
+                        (void) cudaGraphDestroy(captured_graphs[j]);
+                    }
+                }
+                if (donor_mutated) {
+                    evict_mutated_donor = true;
+                }
+                wg_note_rekeyed(wg, uid);
+                wg->stat_fallbacks++;
+            } else if (update_ok) {
                 for (size_t j = 0; j < n_backends; ++j) {
                     old_graphs[j]    = entry->graphs[j];
                     entry->graphs[j] = captured_graphs[j];
@@ -1206,12 +1318,17 @@ int ggml_backend_cuda_whole_graph_try_compute(
             }
         }
 
-        if (need_instantiate) {
+        if (need_instantiate && !fatal_cuda_error) {
             bool inst_ok = true;
             for (size_t j = 0; j < n_backends; ++j) {
                 ggml_cuda_set_device(wg->devices[j]);
                 (void) cudaGraphGetNodes(captured_graphs[j], nullptr, &node_counts[j]);
-                const cudaError_t err = cudaGraphInstantiate(&execs[j], captured_graphs[j], nullptr, nullptr, 0);
+                cudaError_t err = cudaSuccess;
+                if (j == 1 && inject_mode == 2) {
+                    err = cudaErrorMemoryAllocation;
+                } else {
+                    err = cudaGraphInstantiate(&execs[j], captured_graphs[j], nullptr, nullptr, 0);
+                }
                 if (err != cudaSuccess || execs[j] == nullptr) {
                     (void) cudaGetLastError();
                     inst_ok = false;
@@ -1231,8 +1348,11 @@ int ggml_backend_cuda_whole_graph_try_compute(
                 }
                 if (!is_donor_update) {
                     entry->disabled = true;
-                } else if (donor_mutated) {
-                    evict_mutated_donor = true;
+                } else {
+                    wg_note_rekeyed(wg, uid);
+                    if (donor_mutated) {
+                        evict_mutated_donor = true;
+                    }
                 }
                 wg->stat_fallbacks++;
                 GGML_LOG_WARN("%s: [WHOLEGRAPH] cudaGraphInstantiate failed for uid=%llu; falling back to per-subgraph\n",
@@ -1259,7 +1379,10 @@ int ggml_backend_cuda_whole_graph_try_compute(
     if (evict_mutated_donor) {
         wg_sync_all_streams(wg);
         wg_destroy_entry_graphs(wg, *entry);
-        return 0;
+        return fatal_cuda_error ? -1 : 0;
+    }
+    if (fatal_cuda_error) {
+        return -1;
     }
     if (!used_exec_update && !is_donor_update && entry->disabled) {
         return 0;
