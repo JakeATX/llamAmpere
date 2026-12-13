@@ -4085,6 +4085,15 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
     int64_t hc_n_hot = 0;
     int     hc_mode  = 0;
     const bool hc_active = use_compact && llama_hotcold_head_map_rows(head, nullptr, 0, nullptr, &hc_n_hot, &hc_mode);
+    if (use_compact) {
+        using head2_reg_fn = bool (*)(const ggml_tensor *);
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+        head2_reg_fn is_h2 = reg ? (head2_reg_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_head2_is_registered") : nullptr;
+        if (is_h2 != nullptr && is_h2(head)) {
+            LLAMA_LOG_WARN("%s: [HEAD2] output head is relaid out into bit planes; compact draft head disabled (using direct MUL_MAT_ID)\n", __func__);
+            use_compact = false;
+        }
+    }
     std::vector<int32_t> hc_phys_ids;
     if (hc_active) {
         hc_phys_ids.resize((size_t) n_sel);

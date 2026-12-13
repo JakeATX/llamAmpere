@@ -14004,7 +14004,14 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
     }
     // [#81] a compact head built from this head replaces the hadamard_head / head_layout outcomes
     const bool compact = draft_vocab_compact != nullptr && draft_vocab_compact_src == head_w;
-    const bool full_head = !compact && llama_draft_vocab_full_head(head_w);
+    bool head2_q8_full = false;
+    if (!compact && head_w->type == GGML_TYPE_Q8_0) {
+        using head2_reg_fn = bool (*)(const ggml_tensor *);
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+        head2_reg_fn is_h2 = reg ? (head2_reg_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_head2_is_registered") : nullptr;
+        head2_q8_full = is_h2 != nullptr && is_h2(head_w);
+    }
+    const bool full_head = !compact && (llama_draft_vocab_full_head(head_w) || head2_q8_full);
     if (!compact && hadamard_rotations && hadamard_rotations->count(head_w)) {
         return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HADAMARD, "the output head is Hadamard-rotated");
     }

@@ -27993,6 +27993,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             return ggml_cuda_head2_prepare(t, mode, device, top_k, delta, softcap);
         };
     }
+    if (strcmp(name, "ggml_backend_cuda_head2_release") == 0) {
+        return (void *) ggml_cuda_head2_release;
+    }
+    if (strcmp(name, "ggml_backend_cuda_head2_is_registered") == 0) {
+        return (void *) ggml_cuda_head2_is_registered;
+    }
     if (strcmp(name, "ggml_backend_cuda_hotcold_head_prepare") == 0) {
         return (void *) +[](ggml_tensor * t, int mode, int host_device, const int32_t * hot_ids, int64_t n_hot_req,
                 int top_k, float delta, int subspace_r) -> bool {

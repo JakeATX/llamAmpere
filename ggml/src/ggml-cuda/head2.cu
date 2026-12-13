@@ -24,6 +24,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -41,6 +42,7 @@ struct h2_counters {
 
 struct h2_entry {
     const ggml_tensor * t;
+    ggml_type wtype;
     int      device;
     int      mode;
     int      nb;
@@ -57,21 +59,33 @@ struct h2_entry {
     ggml_backend_buffer_t own_buf;
     void   * lo_host;
     void   * shadow;
+    bool     shadow_on;
+    h2_counters * cnt;
+
+    ~h2_entry() {
+        if (rn || lo_host || shadow || own_buf) {
+            ggml_cuda_set_device(device);
+        }
+        if (rn)      { cudaFree(rn); }
+        if (lo_host) { cudaFreeHost(lo_host); }
+        if (shadow)  { cudaFree(shadow); }
+        if (own_buf) { ggml_backend_buffer_free(own_buf); }
+    }
 };
 
-static std::mutex               g_h2_mutex;
-static std::vector<h2_entry *>  g_h2;
-bool                            g_ggml_cuda_head2_on = false;
-static h2_counters            * g_h2_cnt    = nullptr; // mapped pinned host memory
-static bool                     g_h2_shadow = false;
-static bool                     g_h2_stats  = false;
+static std::mutex                                g_h2_mutex;
+static std::vector<std::shared_ptr<h2_entry>>    g_h2;
+std::atomic<bool>                                g_ggml_cuda_head2_on{false};
+static h2_counters                             * g_h2_cnt    = nullptr; // mapped pinned host memory
+static std::atomic<bool>                         g_h2_shadow{false};
+static bool                                      g_h2_stats  = false;
 
-static const h2_entry * h2_find(const ggml_tensor * w) {
+static std::shared_ptr<h2_entry> h2_find_locked(const ggml_tensor * w) {
     if (w == nullptr) {
         return nullptr;
     }
     const ggml_tensor * root = w->view_src ? w->view_src : w;
-    for (const h2_entry * e : g_h2) {
+    for (const auto & e : g_h2) {
         if (e->t == root) {
             return e;
         }
@@ -79,15 +93,24 @@ static const h2_entry * h2_find(const ggml_tensor * w) {
     return nullptr;
 }
 
+static std::shared_ptr<h2_entry> h2_find_shared(const ggml_tensor * w) {
+    if (w == nullptr) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_h2_mutex);
+    return h2_find_locked(w);
+}
+
 bool ggml_cuda_head2_touches(const ggml_tensor * node) {
-    if (!g_ggml_cuda_head2_on || node == nullptr) {
+    if (!g_ggml_cuda_head2_on.load(std::memory_order_acquire) || node == nullptr) {
         return false;
     }
-    if (h2_find(node) != nullptr) {
+    std::lock_guard<std::mutex> lock(g_h2_mutex);
+    if (h2_find_locked(node) != nullptr) {
         return true;
     }
     for (int i = 0; i < GGML_MAX_SRC; ++i) {
-        if (node->src[i] && h2_find(node->src[i]) != nullptr) {
+        if (node->src[i] && h2_find_locked(node->src[i]) != nullptr) {
             return true;
         }
     }
@@ -106,7 +129,7 @@ static void h2_print_stats() {
     }
     fprintf(stderr, "head2: %llu calls, %llu columns, %.1f rows rescored per column of %.0f (%.3f%%)",
             c->calls, c->cols, (double) c->cand/c->cols, (double) c->nrows/c->cols, 100.0*c->cand/(double) c->nrows);
-    if (g_h2_shadow) {
+    if (g_h2_shadow.load(std::memory_order_acquire)) {
         fprintf(stderr, "; shadow: %llu kept logits compared, %llu differ, %llu dropped rows reach tau -> %s",
                 c->compared, c->mism, c->viol, c->mism == 0 && c->viol == 0 && c->compared > 0 ? "EXACT" : "FAIL");
     }
@@ -253,6 +276,132 @@ static __global__ void k_h2_screen(const uint8_t * __restrict__ hi, const int64_
             float l = __fsub_rd(cs, rho);
             float h = __fadd_ru(cs, rho);
             if (!(isfinite(l) && isfinite(h))) {
+                l = -INFINITY;
+                h =  INFINITY;
+            }
+            if (row0 + r < nr) {
+                if (lane == 0) {
+                    lo_o[(int64_t) t*nr + row0 + r] = l;
+                    hi_o[(int64_t) t*nr + row0 + r] = h;
+                }
+                mymax[t] = fmaxf(mymax[t], l);
+            }
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            smax[warp][t] = mymax[t];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < T) {
+        float m = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < NW; ++i) {
+            m = fmaxf(m, smax[i][threadIdx.x]);
+        }
+        bmax[(int64_t) threadIdx.x*gridDim.x + blockIdx.x] = m;
+    }
+}
+
+// Q6_K Stage 1 (screen): reads 146*nb bytes/row (top-4 bits + scales + d; -30.5% vs 210*nb Q6_K).
+// All 32 lanes collaborate on one 256-weight super-block per iteration (lane l owns weights 8*l..8*l+7 in sub-block l>>1).
+// Note: Stage 2 computes exact FP32-activation Q6_K dot products (higher precision than Q8_1-activation MMVQ); for finite
+// non-overflowing activations (guarded below), [lo, hi] provably contains Stage 2's exact FP32-activation Q6_K result.
+template <int T, int RW, int NW>
+__launch_bounds__(32*NW)
+static __global__ void k_h2_q6k_screen(const uint8_t * __restrict__ hi, const int64_t hs, const int nb, const int nr,
+        const float * __restrict__ x, const int64_t sx, const float * __restrict__ s8, const float * __restrict__ a8,
+        const int g8, const float cslack, const float cl1, const float * __restrict__ rn, const float * __restrict__ xn,
+        float * __restrict__ lo_o, float * __restrict__ hi_o, float * __restrict__ bmax) {
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int row0 = ((int) blockIdx.x*NW + warp)*RW;
+
+    float c[RW][T];
+    float a[RW][T];
+    bool  ovf[RW];
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        ovf[r] = false;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            c[r][t] = 0.0f;
+            a[r][t] = 0.0f;
+        }
+    }
+
+    if (row0 < nr) {
+        const uint8_t * w[RW];
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            const int row = row0 + r < nr ? row0 + r : nr - 1;
+            w[r] = hi + (int64_t) row*hs;
+        }
+        const int64_t off_sc = 128*(int64_t) nb;
+        const int64_t off_d  = 144*(int64_t) nb;
+        for (int ib = 0; ib < nb; ++ib) {
+            float xv[T][8];
+            float sv[T];
+            float av[T];
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const float * xp = x + t*sx + (int64_t) ib*QK_K + lane*8;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    xv[t][k] = xp[k];
+                }
+                sv[t] = s8[t*g8 + ib*32 + lane];
+                av[t] = a8[t*g8 + ib*32 + lane];
+            }
+#pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                const uint32_t nw = *(const uint32_t *) (w[r] + 128*(int64_t) ib + 4*lane);
+                const int      sc = (int) (int8_t) w[r][off_sc + 16*(int64_t) ib + (lane >> 1)];
+                const float    ds = __half2float(*(const half *) (w[r] + off_d + 2*(int64_t) ib)) * (float) sc;
+                if (!isfinite(ds) || fabsf(ds) > 1e30f) {
+                    ovf[r] = true;
+                }
+                float h[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    h[k] = (float) ((nw >> (4*k)) & 15u);
+                }
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    float p = h[0]*xv[t][0];
+#pragma unroll
+                    for (int k = 1; k < 8; ++k) {
+                        p = fmaf(h[k], xv[t][k], p);
+                    }
+                    c[r][t] = fmaf(ds, fmaf(4.0f, p, -30.5f*sv[t]), c[r][t]);
+                    a[r][t] = fmaf(fabsf(ds), av[t], a[r][t]);
+                }
+            }
+        }
+    }
+
+    __shared__ float smax[NW][T];
+    float mymax[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        mymax[t] = -INFINITY;
+    }
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        const float rnr = rn[row0 + r < nr ? row0 + r : nr - 1];
+        const bool any_ovf = __any_sync(0xffffffff, ovf[r]);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float cs   = warp_reduce_sum<32>(c[r][t]);
+            const float as   = warp_reduce_sum<32>(a[r][t]);
+            const float xnt  = xn[t];
+            const float lowb = fminf(__fmul_ru(as, cl1), __fmul_ru(rnr, xnt));
+            const float rho  = __fadd_ru(__fadd_ru(__fmul_ru(as, cslack), lowb), 1e-30f);
+            float l = __fsub_rd(cs, rho);
+            float h = __fadd_ru(cs, rho);
+            if (any_ovf || !isfinite(xnt) || xnt > 1e30f || !(isfinite(l) && isfinite(h))) {
                 l = -INFINITY;
                 h =  INFINITY;
             }
@@ -477,6 +626,223 @@ static __global__ void k_h2_rescore(const uint8_t * __restrict__ hi, const int64
     }
 }
 
+// Q6_K Stage 2 (exact rescore): reconstructs exact 6-bit codes u6 = (h << 2) | l and computes exact FP32 dot product.
+template <int T, int NW, bool STAGE>
+__launch_bounds__(32*NW)
+static __global__ void k_h2_q6k_rescore(const uint8_t * __restrict__ hi, const int64_t hs, const uint8_t * __restrict__ lo, const int64_t ls,
+        const int nb, const float * __restrict__ x, const int64_t sx, const int * __restrict__ list, const unsigned * __restrict__ cnt,
+        float * __restrict__ dst, const int64_t sd) {
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int n    = (int) *cnt;
+    const int64_t off_sc = 128*(int64_t) nb;
+    const int64_t off_d  = 144*(int64_t) nb;
+    for (int i = blockIdx.x*NW + warp; i < n; i += gridDim.x*NW) {
+        const int r = list[i];
+        const uint8_t * wh = hi + (int64_t) r*hs;
+        const uint8_t * wl = lo + (int64_t) r*ls;
+        if constexpr (STAGE) {
+            extern __shared__ uint4 h2_slo[];
+            uint4 * sl = h2_slo + warp*(ls/16);
+            const uint4 * gl = (const uint4 *) wl;
+            __syncwarp();
+            for (int j = lane; j < ls/16; j += 32) {
+                sl[j] = gl[j];
+            }
+            __syncwarp();
+            wl = (const uint8_t *) sl;
+        }
+        float acc[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            acc[t] = 0.0f;
+        }
+        for (int ib = 0; ib < nb; ++ib) {
+            float xv[T][8];
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const float * xp = x + t*sx + (int64_t) ib*QK_K + lane*8;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    xv[t][k] = xp[k];
+                }
+            }
+            const uint32_t nw = *(const uint32_t *) (wh + 128*(int64_t) ib + 4*lane);
+            const uint32_t lw = *(const uint16_t *) (wl +  64*(int64_t) ib + 2*lane);
+            const int      sc = (int) (int8_t) wh[off_sc + 16*(int64_t) ib + (lane >> 1)];
+            const float    ds = __half2float(*(const half *) (wh + off_d + 2*(int64_t) ib)) * (float) sc;
+            float f[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int u6 = (int) ((((nw >> (4*k)) & 15u) << 2) | ((lw >> (2*k)) & 3u));
+                f[k] = (float) (u6 - 32);
+            }
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                float p = f[0]*xv[t][0];
+                p = fmaf(f[1], xv[t][1], p);
+                p = fmaf(f[2], xv[t][2], p);
+                p = fmaf(f[3], xv[t][3], p);
+                p = fmaf(f[4], xv[t][4], p);
+                p = fmaf(f[5], xv[t][5], p);
+                p = fmaf(f[6], xv[t][6], p);
+                p = fmaf(f[7], xv[t][7], p);
+                acc[t] = fmaf(ds, p, acc[t]);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float s = warp_reduce_sum<32>(acc[t]);
+            if (lane == 0) {
+                dst[t*sd + r] = s;
+            }
+        }
+    }
+}
+
+// Q6_K shadow reference: evaluates all nr rows with exact k_h2_q6k_rescore arithmetic (test/shadow only).
+template <int T, int NW>
+__launch_bounds__(32*NW)
+static __global__ void k_h2_q6k_ref(const uint8_t * __restrict__ hi, const int64_t hs, const uint8_t * __restrict__ lo, const int64_t ls,
+        const int nb, const int nr, const float * __restrict__ x, const int64_t sx, float * __restrict__ ref) {
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int r    = (int) blockIdx.x*NW + warp;
+    if (r >= nr) {
+        return;
+    }
+    const uint8_t * wh = hi + (int64_t) r*hs;
+    const uint8_t * wl = lo + (int64_t) r*ls;
+    const int64_t off_sc = 128*(int64_t) nb;
+    const int64_t off_d  = 144*(int64_t) nb;
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        acc[t] = 0.0f;
+    }
+    for (int ib = 0; ib < nb; ++ib) {
+        float xv[T][8];
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float * xp = x + t*sx + (int64_t) ib*QK_K + lane*8;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                xv[t][k] = xp[k];
+            }
+        }
+        const uint32_t nw = *(const uint32_t *) (wh + 128*(int64_t) ib + 4*lane);
+        const uint32_t lw = *(const uint16_t *) (wl +  64*(int64_t) ib + 2*lane);
+        const int      sc = (int) (int8_t) wh[off_sc + 16*(int64_t) ib + (lane >> 1)];
+        const float    ds = __half2float(*(const half *) (wh + off_d + 2*(int64_t) ib)) * (float) sc;
+        float f[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int u6 = (int) ((((nw >> (4*k)) & 15u) << 2) | ((lw >> (2*k)) & 3u));
+            f[k] = (float) (u6 - 32);
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float p = f[0]*xv[t][0];
+            p = fmaf(f[1], xv[t][1], p);
+            p = fmaf(f[2], xv[t][2], p);
+            p = fmaf(f[3], xv[t][3], p);
+            p = fmaf(f[4], xv[t][4], p);
+            p = fmaf(f[5], xv[t][5], p);
+            p = fmaf(f[6], xv[t][6], p);
+            p = fmaf(f[7], xv[t][7], p);
+            acc[t] = fmaf(ds, p, acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float s = warp_reduce_sum<32>(acc[t]);
+        if (lane == 0) {
+            ref[(int64_t) t*nr + r] = s;
+        }
+    }
+}
+
+// Q6_K indexed-rows (MTP draft shortlist MUL_MAT_ID): scores n_sel rows from ids[0..n_sel-1] across T columns.
+// USE_LO=true (mode 1, VRAM): exact 6-bit Q6_K dot product; USE_LO=false (mode 2, lo in host RAM): fast 4-bit hi-plane
+// dot product (zero PCIe traffic; lossless for speculative drafting when paired with exact p/q rejection sampling).
+template <int T, int NW, bool USE_LO>
+__launch_bounds__(32*NW)
+static __global__ void k_h2_q6k_mul_mat_id(const uint8_t * __restrict__ hi, const int64_t hs,
+        const uint8_t * __restrict__ lo, const int64_t ls, const int nb, const int64_t nrows,
+        const float * __restrict__ x, const int64_t sx, const int32_t * __restrict__ ids, const int n_sel,
+        float * __restrict__ dst, const int64_t sd_row, const int64_t sd_col) {
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int i    = (int) blockIdx.x*NW + warp;
+    if (i >= n_sel) {
+        return;
+    }
+    const int32_t r = ids[i];
+    if (r < 0 || (int64_t) r >= nrows) {
+        if (lane == 0) {
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                dst[(int64_t) t*sd_col + (int64_t) i*sd_row] = 0.0f;
+            }
+        }
+        return;
+    }
+    const uint8_t * wh = hi + (int64_t) r*hs;
+    const uint8_t * wl = USE_LO ? (lo + (int64_t) r*ls) : nullptr;
+    const int64_t off_sc = 128*(int64_t) nb;
+    const int64_t off_d  = 144*(int64_t) nb;
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        acc[t] = 0.0f;
+    }
+    for (int ib = 0; ib < nb; ++ib) {
+        float xv[T][8];
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float * xp = x + (int64_t) t*sx + (int64_t) ib*QK_K + lane*8;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                xv[t][k] = xp[k];
+            }
+        }
+        const uint32_t nw = *(const uint32_t *) (wh + 128*(int64_t) ib + 4*lane);
+        const uint32_t lw = USE_LO ? (uint32_t) (*(const uint16_t *) (wl + 64*(int64_t) ib + 2*lane)) : 0u;
+        const int      sc = (int) (int8_t) wh[off_sc + 16*(int64_t) ib + (lane >> 1)];
+        const float    ds = __half2float(*(const half *) (wh + off_d + 2*(int64_t) ib)) * (float) sc;
+        float f[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if constexpr (USE_LO) {
+                const int u6 = (int) ((((nw >> (4*k)) & 15u) << 2) | ((lw >> (2*k)) & 3u));
+                f[k] = (float) (u6 - 32);
+            } else {
+                const int h = (int) ((nw >> (4*k)) & 15u);
+                f[k] = 4.0f*(float) h - 30.5f;
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float p = f[0]*xv[t][0];
+            p = fmaf(f[1], xv[t][1], p);
+            p = fmaf(f[2], xv[t][2], p);
+            p = fmaf(f[3], xv[t][3], p);
+            p = fmaf(f[4], xv[t][4], p);
+            p = fmaf(f[5], xv[t][5], p);
+            p = fmaf(f[6], xv[t][6], p);
+            p = fmaf(f[7], xv[t][7], p);
+            acc[t] = fmaf(ds, p, acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float s = warp_reduce_sum<32>(acc[t]);
+        if (lane == 0) {
+            dst[(int64_t) t*sd_col + (int64_t) i*sd_row] = s;
+        }
+    }
+}
+
 static __global__ void k_h2_count(const unsigned * __restrict__ cnt, const int T, const int nr, h2_counters * c) {
     h2_add(&c->calls, 1ull);
     h2_add(&c->cols, (unsigned long long) T);
@@ -524,8 +890,9 @@ static void h2_run(ggml_backend_cuda_context & ctx, const h2_entry & e, const gg
     cudaStream_t stream = ctx.stream();
     const int     nb  = e.nb;
     const int     g8  = (int) (e.ne0 / 8);
-    const int64_t hs  = head2::hi_row_bytes(nb);
-    const int64_t ls  = head2::lo_row_bytes(nb);
+    const bool    is_q6k = e.wtype == GGML_TYPE_Q6_K;
+    const int64_t hs  = is_q6k ? head2::hi_row_bytes_q6_k(nb) : head2::hi_row_bytes(nb);
+    const int64_t ls  = is_q6k ? head2::lo_row_bytes_q6_k(nb) : head2::lo_row_bytes(nb);
     constexpr int RW  = T <= 2 ? 2 : 1;
     constexpr int NW  = 4;
     const int     nblk = (nr + RW*NW - 1) / (RW*NW);
@@ -543,13 +910,18 @@ static void h2_run(ggml_backend_cuda_context & ctx, const h2_entry & e, const gg
     ggml_cuda_pool_alloc<int>      list(ctx.pool(), (size_t) nr);
     ggml_cuda_pool_alloc<unsigned> cnt (ctx.pool(), 1);
     ggml_cuda_pool_alloc<uint8_t>  flag;
-    if (g_h2_shadow) {
+    if (e.shadow_on) {
         flag.alloc(ctx.pool(), (size_t) nr);
     }
 
     k_h2_prep<<<T, 256, 0, stream>>>(x, sx, g8, s8.get(), a8.get(), xn.get(), hist.get(), cnt.get());
-    k_h2_screen<T, RW, NW><<<nblk, 32*NW, 0, stream>>>(hi, hs, nb, nr, x, sx, s8.get(), a8.get(), g8, e.cslack, e.cl1, e.rn + r0, xn.get(),
-            lob.get(), hib.get(), bmax.get());
+    if (is_q6k) {
+        k_h2_q6k_screen<T, RW, NW><<<nblk, 32*NW, 0, stream>>>(hi, hs, nb, nr, x, sx, s8.get(), a8.get(), g8, e.cslack, e.cl1, e.rn + r0, xn.get(),
+                lob.get(), hib.get(), bmax.get());
+    } else {
+        k_h2_screen<T, RW, NW><<<nblk, 32*NW, 0, stream>>>(hi, hs, nb, nr, x, sx, s8.get(), a8.get(), g8, e.cslack, e.cl1, e.rn + r0, xn.get(),
+                lob.get(), hib.get(), bmax.get());
+    }
     k_h2_max<<<T, 1024, 0, stream>>>(bmax.get(), nblk, Mv.get());
     if (e.top_k > 0) {
         const int nbh = std::min(4*ggml_cuda_info().devices[ctx.device].nsm, (nr + 255) / 256);
@@ -557,57 +929,69 @@ static void h2_run(ggml_backend_cuda_context & ctx, const h2_entry & e, const gg
     }
     k_h2_tau<<<1, 32, 0, stream>>>(hist.get(), Mv.get(), T, nr, e.top_k, W, e.delta, e.softcap, tau.get());
     k_h2_compact<T><<<(nr + 255) / 256, 256, 0, stream>>>(hib.get(), tau.get(), nr, e.top_k > 0, dst, sd, list.get(), cnt.get(),
-            g_h2_shadow ? flag.get() : nullptr);
+            e.shadow_on ? flag.get() : nullptr);
     constexpr int NWR = 4;
     const int grid = 8*ggml_cuda_info().devices[ctx.device].nsm;
-    if (e.mode == 2) {
+    const bool stage = (e.mode == 2) && ((size_t) NWR*(size_t) ls <= 48u*1024u);
+    if (is_q6k) {
+        if (stage) {
+            k_h2_q6k_rescore<T, NWR, true><<<grid, 32*NWR, NWR*ls, stream>>>(hi, hs, lo, ls, nb, x, sx, list.get(), cnt.get(), dst, sd);
+        } else {
+            k_h2_q6k_rescore<T, NWR, false><<<grid, 32*NWR, 0, stream>>>(hi, hs, lo, ls, nb, x, sx, list.get(), cnt.get(), dst, sd);
+        }
+    } else if (stage) {
         k_h2_rescore<T, NWR, true><<<grid, 32*NWR, NWR*ls, stream>>>(hi, hs, lo, ls, nb, x, sx, list.get(), cnt.get(), dst, sd);
     } else {
         k_h2_rescore<T, NWR, false><<<grid, 32*NWR, 0, stream>>>(hi, hs, lo, ls, nb, x, sx, list.get(), cnt.get(), dst, sd);
     }
     CUDA_CHECK(cudaGetLastError());
 
-    if (g_h2_cnt) {
-        k_h2_count<<<1, 1, 0, stream>>>(cnt.get(), T, nr, g_h2_cnt);
+    if (e.cnt) {
+        k_h2_count<<<1, 1, 0, stream>>>(cnt.get(), T, nr, e.cnt);
     }
-    if (g_h2_shadow && e.shadow) {
-        // the default route on the original bytes: Q8A16, the route the head takes without HEAD2 at T <= 8
+    if (e.shadow_on && (is_q6k || e.shadow)) {
         ggml_cuda_pool_alloc<float> ref(ctx.pool(), (size_t) T*nr);
-        ggml_tensor w = *src0;
-        w.view_src  = nullptr;
-        w.view_offs = 0;
-        w.data      = (char *) e.shadow + r0*(int64_t) nb*sizeof(block_q8_0);
-        w.ne[1]     = nr;
-        w.nb[1]     = (size_t) nb*sizeof(block_q8_0);
-        w.nb[2]     = w.nb[1]*nr;
-        w.nb[3]     = w.nb[2];
-        ggml_tensor xs = {};
-        xs.type  = GGML_TYPE_F32;
-        xs.ne[0] = e.ne0; xs.ne[1] = T; xs.ne[2] = 1; xs.ne[3] = 1;
-        xs.nb[0] = sizeof(float); xs.nb[1] = sx*sizeof(float); xs.nb[2] = xs.nb[1]*T; xs.nb[3] = xs.nb[2];
-        xs.data  = const_cast<float *>(x);
-        ggml_tensor ds = {};
-        ds.type  = GGML_TYPE_F32;
-        ds.ne[0] = nr; ds.ne[1] = T; ds.ne[2] = 1; ds.ne[3] = 1;
-        ds.nb[0] = sizeof(float); ds.nb[1] = (size_t) nr*sizeof(float); ds.nb[2] = ds.nb[1]*T; ds.nb[3] = ds.nb[2];
-        ds.data  = ref.get();
-        if (ggml_cuda_q8a16_mul_mat(ctx, &w, &xs, &ds)) {
-            k_h2_check<<<(nr + 255) / 256, 256, 0, stream>>>(dst, sd, ref.get(), tau.get(), flag.get(), nr, T, g_h2_cnt);
+        if (is_q6k) {
+            const int nblk_ref = (nr + NWR - 1) / NWR;
+            k_h2_q6k_ref<T, NWR><<<nblk_ref, 32*NWR, 0, stream>>>(hi, hs, lo, ls, nb, nr, x, sx, ref.get());
+            k_h2_check<<<(nr + 255) / 256, 256, 0, stream>>>(dst, sd, ref.get(), tau.get(), flag.get(), nr, T, e.cnt);
         } else {
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
-                GGML_LOG_WARN("head2: shadow check skipped: the Q8A16 route refused this call\n");
+            // the default route on the original bytes: Q8A16, the route the head takes without HEAD2 at T <= 8
+            ggml_tensor w = *src0;
+            w.view_src  = nullptr;
+            w.view_offs = 0;
+            w.data      = (char *) e.shadow + r0*(int64_t) nb*sizeof(block_q8_0);
+            w.ne[1]     = nr;
+            w.nb[1]     = (size_t) nb*sizeof(block_q8_0);
+            w.nb[2]     = w.nb[1]*nr;
+            w.nb[3]     = w.nb[2];
+            ggml_tensor xs = {};
+            xs.type  = GGML_TYPE_F32;
+            xs.ne[0] = e.ne0; xs.ne[1] = T; xs.ne[2] = 1; xs.ne[3] = 1;
+            xs.nb[0] = sizeof(float); xs.nb[1] = sx*sizeof(float); xs.nb[2] = xs.nb[1]*T; xs.nb[3] = xs.nb[2];
+            xs.data  = const_cast<float *>(x);
+            ggml_tensor ds = {};
+            ds.type  = GGML_TYPE_F32;
+            ds.ne[0] = nr; ds.ne[1] = T; ds.ne[2] = 1; ds.ne[3] = 1;
+            ds.nb[0] = sizeof(float); ds.nb[1] = (size_t) nr*sizeof(float); ds.nb[2] = ds.nb[1]*T; ds.nb[3] = ds.nb[2];
+            ds.data  = ref.get();
+            if (ggml_cuda_q8a16_mul_mat(ctx, &w, &xs, &ds)) {
+                k_h2_check<<<(nr + 255) / 256, 256, 0, stream>>>(dst, sd, ref.get(), tau.get(), flag.get(), nr, T, e.cnt);
+            } else {
+                static bool warned = false;
+                if (!warned) {
+                    warned = true;
+                    GGML_LOG_WARN("head2: shadow check skipped: the Q8A16 route refused this call\n");
+                }
             }
         }
         cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
         CUDA_CHECK(cudaStreamIsCapturing(stream, &st));
-        if (st == cudaStreamCaptureStatusNone) {
+        if (st == cudaStreamCaptureStatusNone && e.cnt != nullptr) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            static unsigned long long last_bad = 0;
-            const unsigned long long bad = g_h2_cnt->mism + g_h2_cnt->viol;
-            if (bad != last_bad || g_h2_cnt->calls % 256 == 0) {
-                last_bad = bad;
+            static std::atomic<unsigned long long> last_bad{0};
+            const unsigned long long bad = e.cnt->mism + e.cnt->viol;
+            if (bad != last_bad.exchange(bad, std::memory_order_relaxed) || e.cnt->calls % 256 == 0) {
                 h2_print_stats();
             }
         }
@@ -615,17 +999,81 @@ static void h2_run(ggml_backend_cuda_context & ctx, const h2_entry & e, const gg
 }
 
 bool ggml_cuda_head2_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const h2_entry * e = dst->op == GGML_OP_MUL_MAT ? h2_find(dst->src[0]) : nullptr;
-    if (e == nullptr) {
+    if (dst->op == GGML_OP_NONE || dst->op == GGML_OP_VIEW || dst->op == GGML_OP_RESHAPE ||
+            dst->op == GGML_OP_TRANSPOSE || dst->op == GGML_OP_PERMUTE || ggml_is_empty(dst)) {
+        return false;
+    }
+    if (dst->op == GGML_OP_MUL_MAT_ID) {
+        std::shared_ptr<h2_entry> e_sp = h2_find_shared(dst->src[0]);
+        if (e_sp != nullptr && e_sp->wtype == GGML_TYPE_Q6_K) {
+            const h2_entry * e = e_sp.get();
+            const ggml_tensor * src0 = dst->src[0];
+            const ggml_tensor * src1 = dst->src[1];
+            const ggml_tensor * ids  = dst->src[2];
+            const int64_t n_out = ids->ne[1];
+            const int64_t n_sel = ids->ne[0];
+            const bool broadcast_ids = (n_out == 1) || (ids->nb[1] == 0);
+            const size_t q6k_row_bytes = (size_t) e->nb * sizeof(block_q6_K);
+            if (ctx.device != e->device || src0->ne[0] != e->ne0 || src0->ne[1] != 1 || src0->ne[2] != e->nrows ||
+                    src0->ne[3] != 1 || (src0->view_src && src0->view_offs != 0) ||
+                    src0->nb[1] != q6k_row_bytes || src0->nb[2] != q6k_row_bytes ||
+                    src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+                    src1->ne[0] != e->ne0 || src1->ne[1] != 1 || src1->ne[2] != n_out || src1->ne[3] != 1 ||
+                    src1->nb[0] != sizeof(float) || src1->nb[2] % sizeof(float) != 0 ||
+                    ids->nb[0] != sizeof(int32_t) || !broadcast_ids ||
+                    dst->ne[0] != 1 || dst->ne[1] != n_sel || dst->ne[2] != n_out || dst->ne[3] != 1 ||
+                    dst->nb[1] % sizeof(float) != 0 || dst->nb[2] % sizeof(float) != 0 || n_sel > INT32_MAX) {
+                GGML_ABORT("head2: %s: unsupported Q6_K MUL_MAT_ID shape", dst->name);
+            }
+            const int64_t hs = head2::hi_row_bytes_q6_k(e->nb);
+            const int64_t ls = head2::lo_row_bytes_q6_k(e->nb);
+            const int64_t sx = (int64_t) (src1->nb[2] / sizeof(float));
+            const int64_t sd_row = (int64_t) (dst->nb[1] / sizeof(float));
+            const int64_t sd_col = (int64_t) (dst->nb[2] / sizeof(float));
+            const float   * x_base = (const float *) src1->data;
+            float         * d_base = (float *) dst->data;
+            const int32_t * id_ptr = (const int32_t *) ids->data;
+            constexpr int NW = 4;
+            const int nblk = ((int) n_sel + NW - 1) / NW;
+            cudaStream_t stream = ctx.stream();
+            for (int64_t c0 = 0; c0 < n_out; c0 += 8) {
+                const int T = (int) std::min<int64_t>(8, n_out - c0);
+                const float * xc = x_base + c0*sx;
+                float       * dc = d_base + c0*sd_col;
+#define H2_Q6K_MMID_CASE(TW) \
+                case TW: \
+                    if (e->mode == 1) { \
+                        k_h2_q6k_mul_mat_id<TW, NW, true><<<nblk, 32*NW, 0, stream>>>( \
+                                e->hi, hs, e->lo, ls, e->nb, e->nrows, xc, sx, id_ptr, (int) n_sel, dc, sd_row, sd_col); \
+                    } else { \
+                        k_h2_q6k_mul_mat_id<TW, NW, false><<<nblk, 32*NW, 0, stream>>>( \
+                                e->hi, hs, e->lo, ls, e->nb, e->nrows, xc, sx, id_ptr, (int) n_sel, dc, sd_row, sd_col); \
+                    } \
+                    break
+                switch (T) {
+                    H2_Q6K_MMID_CASE(1); H2_Q6K_MMID_CASE(2); H2_Q6K_MMID_CASE(3); H2_Q6K_MMID_CASE(4);
+                    H2_Q6K_MMID_CASE(5); H2_Q6K_MMID_CASE(6); H2_Q6K_MMID_CASE(7); H2_Q6K_MMID_CASE(8);
+                    default: GGML_ABORT("head2: mul_mat_id width");
+                }
+#undef H2_Q6K_MMID_CASE
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
+    }
+    std::shared_ptr<h2_entry> e_sp = dst->op == GGML_OP_MUL_MAT ? h2_find_shared(dst->src[0]) : nullptr;
+    if (e_sp == nullptr) {
         if (ggml_cuda_head2_touches(dst)) {
             GGML_ABORT("head2: %s (%s) reads the relaid-out output head; only MUL_MAT is supported (unset LLAMA_HEAD2)",
                     dst->name, ggml_op_name(dst->op));
         }
         return false;
     }
+    const h2_entry * e = e_sp.get();
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
-    const int64_t row_bytes = (int64_t) e->nb*sizeof(block_q8_0);
+    const bool    is_q6k    = e->wtype == GGML_TYPE_Q6_K;
+    const int64_t row_bytes = (int64_t) e->nb*(is_q6k ? (int64_t) sizeof(block_q6_K) : (int64_t) sizeof(block_q8_0));
     const int64_t offs      = src0->view_src ? (int64_t) src0->view_offs : 0;
     if (ctx.device != e->device || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || src0->ne[0] != e->ne0 ||
             src0->nb[1] != (size_t) row_bytes || offs % row_bytes != 0 || offs/row_bytes + src0->ne[1] > e->nrows ||
@@ -638,8 +1086,8 @@ bool ggml_cuda_head2_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     }
     const int64_t r0 = offs/row_bytes;
     const int     nr = (int) src0->ne[1];
-    const uint8_t * hi = e->hi + r0*head2::hi_row_bytes(e->nb);
-    const uint8_t * lo = e->lo + r0*head2::lo_row_bytes(e->nb);
+    const uint8_t * hi = e->hi + r0*(is_q6k ? head2::hi_row_bytes_q6_k(e->nb) : head2::hi_row_bytes(e->nb));
+    const uint8_t * lo = e->lo + r0*(is_q6k ? head2::lo_row_bytes_q6_k(e->nb) : head2::lo_row_bytes(e->nb));
     const int64_t sx = src1->nb[1]/sizeof(float);
     const int64_t sd = dst->nb[1]/sizeof(float);
     const float * x  = (const float *) src1->data;
@@ -668,15 +1116,19 @@ bool ggml_cuda_head2_prepare(ggml_tensor * t, int mode, int device, int top_k, f
     if (t == nullptr || t->buffer == nullptr || t->data == nullptr || (mode != 1 && mode != 2) || ggml_cuda_q8p_is_planar(t)) {
         return false;
     }
-    const int64_t ne0 = t->ne[0];
-    const int     nb  = (int) (ne0 / QK8_0);
-    if (t->type != GGML_TYPE_Q8_0 || t->view_src || ne0 % QK8_0 != 0 || nb % 2 != 0 || t->ne[2] != 1 || t->ne[3] != 1 ||
-            t->nb[1] != (size_t) nb*sizeof(block_q8_0) || t->ne[1] > INT32_MAX) {
-        GGML_LOG_WARN("head2: %s: %s [%" PRId64 ", %" PRId64 "] is not a plain Q8_0 head with an even block count; head2 off\n",
+    const int64_t ne0    = t->ne[0];
+    const bool    is_q6k = t->type == GGML_TYPE_Q6_K;
+    const bool    is_q8  = t->type == GGML_TYPE_Q8_0;
+    const int64_t qk     = is_q6k ? QK_K : QK8_0;
+    const size_t  blk_sz = is_q6k ? sizeof(block_q6_K) : sizeof(block_q8_0);
+    const int     nb     = (int) (ne0 / qk);
+    if ((!is_q8 && !is_q6k) || t->view_src || ne0 % qk != 0 || nb % 2 != 0 || t->ne[2] != 1 || t->ne[3] != 1 ||
+            t->nb[1] != (size_t) nb*blk_sz || t->ne[1] > INT32_MAX) {
+        GGML_LOG_WARN("head2: %s: %s [%" PRId64 ", %" PRId64 "] is not a plain Q8_0/Q6_K head with an even block count; head2 off\n",
                 __func__, ggml_type_name(t->type), t->ne[0], t->ne[1]);
         return false;
     }
-    for (const h2_entry * e : g_h2) {
+    for (const auto & e : g_h2) {
         if (e->t == t) {
             return false;
         }
@@ -684,9 +1136,9 @@ bool ggml_cuda_head2_prepare(ggml_tensor * t, int mode, int device, int top_k, f
     ggml_cuda_set_device(device);
 
     const int64_t nrows   = t->ne[1];
-    const int64_t hs      = head2::hi_row_bytes(nb);
-    const int64_t ls      = head2::lo_row_bytes(nb);
-    const size_t  nbytes  = (size_t) nrows*nb*sizeof(block_q8_0);
+    const int64_t hs      = is_q6k ? head2::hi_row_bytes_q6_k(nb) : head2::hi_row_bytes(nb);
+    const int64_t ls      = is_q6k ? head2::lo_row_bytes_q6_k(nb) : head2::lo_row_bytes(nb);
+    const size_t  nbytes  = (size_t) nrows*(size_t) nb*blk_sz;
     const bool    on_host = ggml_backend_buffer_is_host(t->buffer);
 
     std::vector<uint8_t> orig;
@@ -699,8 +1151,9 @@ bool ggml_cuda_head2_prepare(ggml_tensor * t, int mode, int device, int top_k, f
         src = orig.data();
     }
 
-    auto * e = new h2_entry{};
+    auto e = std::make_shared<h2_entry>();
     e->t       = t;
+    e->wtype   = t->type;
     e->device  = device;
     e->mode    = mode;
     e->nb      = nb;
@@ -709,12 +1162,17 @@ bool ggml_cuda_head2_prepare(ggml_tensor * t, int mode, int device, int top_k, f
     e->top_k   = top_k;
     e->delta   = delta;
     e->softcap = softcap;
-    e->cslack  = head2::coef_slack(nb);
-    e->cl1     = head2::coef_l1(nb);
+    e->cslack  = is_q6k ? head2::coef_slack_q6_k(nb) : head2::coef_slack(nb);
+    e->cl1     = is_q6k ? head2::coef_l1_q6_k(nb)    : head2::coef_l1(nb);
 
-    g_h2_shadow = getenv("GGML_CUDA_HEAD2_SHADOW") && atoi(getenv("GGML_CUDA_HEAD2_SHADOW")) != 0;
-    g_h2_stats  = g_h2_shadow || (getenv("GGML_CUDA_HEAD2_STATS") && atoi(getenv("GGML_CUDA_HEAD2_STATS")) != 0);
-    if (g_h2_shadow) {
+    const bool shadow_on = getenv("GGML_CUDA_HEAD2_SHADOW") && atoi(getenv("GGML_CUDA_HEAD2_SHADOW")) != 0;
+    const bool stats_on  = shadow_on || (getenv("GGML_CUDA_HEAD2_STATS") && atoi(getenv("GGML_CUDA_HEAD2_STATS")) != 0);
+    if (shadow_on) {
+        g_h2_shadow.store(true, std::memory_order_release);
+    }
+    g_h2_stats  = g_h2_stats  || stats_on;
+    e->shadow_on = shadow_on;
+    if (shadow_on && !is_q6k) {
         CUDA_CHECK(cudaMalloc(&e->shadow, nbytes));
         CUDA_CHECK(cudaMemcpy(e->shadow, src, nbytes, cudaMemcpyHostToDevice));
     }
@@ -723,8 +1181,14 @@ bool ggml_cuda_head2_prepare(ggml_tensor * t, int mode, int device, int top_k, f
     std::vector<uint8_t> lo((size_t) nrows*ls);
     std::vector<float>   rn((size_t) nrows);
     for (int64_t r = 0; r < nrows; ++r) {
-        head2::split_row_q8_0(src + r*nb*sizeof(block_q8_0), nb, hi.data() + r*hs, lo.data() + r*ls);
-        rn[r] = head2::row_lo_norm_q8_0(src + r*nb*sizeof(block_q8_0), nb);
+        const uint8_t * rsrc = src + (size_t) r*(size_t) nb*blk_sz;
+        if (is_q6k) {
+            head2::split_row_q6_k(rsrc, nb, hi.data() + r*hs, lo.data() + r*ls);
+            rn[r] = head2::row_lo_norm_q6_k(rsrc, nb);
+        } else {
+            head2::split_row_q8_0(rsrc, nb, hi.data() + r*hs, lo.data() + r*ls);
+            rn[r] = head2::row_lo_norm_q8_0(rsrc, nb);
+        }
     }
     CUDA_CHECK(cudaMalloc(&e->rn, rn.size()*sizeof(float)));
     CUDA_CHECK(cudaMemcpy(e->rn, rn.data(), rn.size()*sizeof(float), cudaMemcpyHostToDevice));
@@ -743,9 +1207,6 @@ bool ggml_cuda_head2_prepare(ggml_tensor * t, int mode, int device, int top_k, f
         e->own_buf = ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(device), dev_bytes);
         if (e->own_buf == nullptr) {
             GGML_LOG_ERROR("head2: %s: cannot allocate %zu device bytes for the head planes\n", __func__, dev_bytes);
-            if (e->lo_host) { cudaFreeHost(e->lo_host); }
-            if (e->shadow)  { cudaFree(e->shadow); }
-            delete e;
             return false;
         }
         uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(e->own_buf);
@@ -772,7 +1233,7 @@ bool ggml_cuda_head2_prepare(ggml_tensor * t, int mode, int device, int top_k, f
     }
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    if (g_h2_stats && g_h2_cnt == nullptr) {
+    if (stats_on && g_h2_cnt == nullptr) {
         CUDA_CHECK(cudaHostAlloc((void **) &g_h2_cnt, sizeof(h2_counters), cudaHostAllocMapped | cudaHostAllocPortable));
         memset(g_h2_cnt, 0, sizeof(h2_counters));
         h2_counters * dev = nullptr;
@@ -780,14 +1241,42 @@ bool ggml_cuda_head2_prepare(ggml_tensor * t, int mode, int device, int top_k, f
         GGML_ASSERT(dev == g_h2_cnt && "head2: stats need unified addressing");
         atexit(h2_print_stats);
     }
+    e->cnt = stats_on ? g_h2_cnt : nullptr;
 
-    g_h2.push_back(e);
-    g_ggml_cuda_head2_on = true;
-    GGML_LOG_INFO("head2: %s [%" PRId64 ", %" PRId64 "] Q8_0 on CUDA%d, mode %d (%s), %s, screen reads %.1f%% of the head%s%s\n",
-            t->name, ne0, nrows, device, mode, mode == 1 ? "planes in VRAM" : "low planes in pinned host memory",
+    g_h2.push_back(std::move(e));
+    g_ggml_cuda_head2_on.store(true, std::memory_order_release);
+    GGML_LOG_INFO("head2: %s [%" PRId64 ", %" PRId64 "] %s on CUDA%d, mode %d (%s), %s, screen reads %.1f%% of the head%s%s\n",
+            t->name, ne0, nrows, ggml_type_name(t->type), device, mode, mode == 1 ? "planes in VRAM" : "low planes in pinned host memory",
             top_k > 0 ? (std::string("top-") + std::to_string(top_k) + " exact").c_str() :
                         (std::string("mass mode, delta ") + std::to_string(delta)).c_str(),
             100.0*hs/(hs + ls), freed ? (", frees " + std::to_string(freed >> 20) + " MiB VRAM").c_str() : "",
-            g_h2_shadow ? ", SHADOW CHECK ON" : "");
+            shadow_on ? ", SHADOW CHECK ON" : "");
     return true;
+}
+
+void ggml_cuda_head2_release(const ggml_tensor * t) {
+    if (t == nullptr) {
+        return;
+    }
+    std::shared_ptr<h2_entry> drop;
+    {
+        std::lock_guard<std::mutex> lock(g_h2_mutex);
+        const ggml_tensor * root = t->view_src ? t->view_src : t;
+        for (auto it = g_h2.begin(); it != g_h2.end(); ++it) {
+            if ((*it)->t == root) {
+                drop = std::move(*it);
+                g_h2.erase(it);
+                g_ggml_cuda_head2_on.store(!g_h2.empty(), std::memory_order_release);
+                break;
+            }
+        }
+    }
+}
+
+bool ggml_cuda_head2_is_registered(const ggml_tensor * t) {
+    if (!g_ggml_cuda_head2_on.load(std::memory_order_acquire) || t == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_h2_mutex);
+    return h2_find_locked(t) != nullptr;
 }
