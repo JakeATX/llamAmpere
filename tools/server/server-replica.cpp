@@ -714,7 +714,8 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
             return plan;
         }
         if (!base_params.mmproj.path.empty() && base_params.mmproj_device != nullptr &&
-                base_params.mmproj_device != gpus.front()) {
+                ((base_params.mmproj_device_explicit && !common_mmproj_dynamic_effective(base_params)) ||
+                 base_params.mmproj_device != gpus.front())) {
             plan.reason = "explicit -mmdev pins projector to a single device";
             return plan;
         }

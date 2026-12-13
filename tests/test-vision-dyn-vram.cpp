@@ -150,6 +150,16 @@ static void run_unit_tests() {
         common_set_env("LLAMA_VISION_DYNAMIC", "0");
         CHECK(!parse_server({ "llama-server" }).mmproj_dynamic,
               "LLAMA_VISION_DYNAMIC=0 alone must disable mmproj_dynamic");
+
+        // Explicit --mmproj-device tracking (distinguishes explicit -mmdev from automatic inheritance)
+        unset_env_var("LLAMA_VISION_DYNAMIC");
+        CHECK(!parse_server({ "llama-server" }).mmproj_device_explicit,
+              "default mmproj_device_explicit must be false");
+        const common_params p_explicit_none = parse_server({ "llama-server", "--mmproj-device", "none" });
+        CHECK(p_explicit_none.mmproj_device_explicit && !p_explicit_none.mmproj_use_gpu && p_explicit_none.mmproj_device == nullptr,
+              "--mmproj-device none must set mmproj_device_explicit=true and disable GPU offload");
+        CHECK(!common_mmproj_dynamic_effective(p_explicit_none),
+              "common_mmproj_dynamic_effective must be false when GPU offload is disabled");
     }
 }
 
