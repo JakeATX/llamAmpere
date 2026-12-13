@@ -5696,6 +5696,30 @@ bool ggml_backend_cuda_kv_tier_test_qsa_multi_stream_scores(
     return true;
 }
 
+// R8-M3: Direct device-VMM record read helper (bypasses host_cpu!) to independently prove Stage 2 H2D mirroring.
+bool ggml_backend_cuda_kv_tier_test_read_vmm_record(
+        ggml_backend_buffer_t buf, const ggml_tensor * tensor,
+        uint32_t record_id, void * out_bytes, size_t size) {
+    if (!buf || !tensor || !out_bytes || size == 0 || !ggml_cuda_kv_tier_is_buft(buf->buft)) {
+        return false;
+    }
+    auto * b = static_cast<kv_tier_buffer *>(buf->context);
+    auto * e = kv_tier_entry(tensor);
+    if (!e || !e->vmm_ptr || record_id >= e->records) {
+        return false;
+    }
+    const size_t stride = b->type->spec.record_stride;
+    if (size > stride) {
+        return false;
+    }
+    ggml_cuda_set_device(b->device);
+    if (b->copy_stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(b->copy_stream));
+    }
+    CUDA_CHECK(cudaMemcpy(out_bytes, e->vmm_ptr + size_t(record_id) * stride, size, cudaMemcpyDeviceToHost));
+    return true;
+}
+
 #else // !GGML_USE_VMM || GGML_USE_HIP || GGML_USE_MUSA (R3-B1: clean HIP/MUSA/no-VMM compilation stubs)
 
 bool ggml_backend_cuda_kv_tier_vmm_available(ggml_backend_dev_t) { return false; }
@@ -5750,5 +5774,6 @@ bool ggml_backend_cuda_kv_tier_test_async_ahead_order(ggml_backend_buffer_t, con
 bool ggml_backend_cuda_kv_tier_test_graph_handshake(ggml_backend_buffer_t, const ggml_tensor *, const ggml_tensor *, uint32_t) { return false; }
 bool ggml_backend_cuda_kv_tier_test_qsa_prepare(ggml_backend_buffer_t, const ggml_tensor *, bool, const int32_t *, uint32_t, uint32_t *, int32_t *, void *, size_t) { return false; }
 bool ggml_backend_cuda_kv_tier_test_qsa_multi_stream_scores(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, const int32_t *, uint32_t, uint32_t, uint16_t *, uint16_t *, uint32_t) { return false; }
+bool ggml_backend_cuda_kv_tier_test_read_vmm_record(ggml_backend_buffer_t, const ggml_tensor *, uint32_t, void *, size_t) { return false; }
 
 #endif

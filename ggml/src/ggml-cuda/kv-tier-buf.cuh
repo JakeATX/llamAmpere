@@ -228,3 +228,6 @@ bool ggml_backend_cuda_kv_tier_test_qsa_multi_stream_scores(ggml_backend_buffer_
         const ggml_tensor * tensor,
         const int32_t * seq0_rec_table, const int32_t * seq1_rec_table, uint32_t n_groups_each,
         uint32_t sink_cells, uint16_t * out_seq0_imp, uint16_t * out_seq1_imp, uint32_t n_units_each);
+// 12. Direct device-VMM record read helper to independently verify Stage 2 H2D mirroring (R8-M3).
+bool ggml_backend_cuda_kv_tier_test_read_vmm_record(ggml_backend_buffer_t buf,
+        const ggml_tensor * tensor, uint32_t record_id, void * out_bytes, size_t size);

@@ -492,10 +492,10 @@ static void test_stage2_quanta_stage3_protect_and_reset() {
         CHECK(entered_s2);
         CHECK(reached_s3);
 
-        // R7-H1: Preallocated hot-arena zero-VMM-delta interval test!
-        // Reproduces Astra's exact failure trace: 6 GiB evac remaining, 864 MiB preallocated VMM slack,
-        // 4 MiB physical headroom, next_vmm_growth_bytes == 0 during all 54 preallocated batches,
-        // logical_growth_bytes == 16 MiB/step -> MUST still pace at 128 MiB/step and reach Stage 3 with 0 urgent stalls!
+        // R7-H1 + R8-M1: Preallocated hot-arena zero-VMM-delta interval test in EXACT CUDA queue-insertion order!
+        // Reproduces Astra's exact 54-batch trace: 6 GiB initial backlog, 864 MiB preallocated VMM slack (54 * 16 MiB),
+        // 4 MiB physical headroom. On EVERY batch, CUDA enqueues newly sealed records (+16 MiB) BEFORE draining!
+        // Verifies completion (pre_evac == 0) WITHIN 54 batches with 0 urgent stalls!
         auto pre = make_base_in(24576, 1028, 131072); // free = 1028 MiB -> headroom = 4 MiB above 1024 MiB reserve
         pre.stage                    = LLAMA_KV_TIER_STAGE2_CUTOVER;
         pre.in_place_codec           = false;
@@ -506,30 +506,58 @@ static void test_stage2_quanta_stage3_protect_and_reset() {
         pre.baseline_free_bytes      = 12288 * MiB;
         int64_t pre_evac             = 6144 * MiB; // 6 GiB backlog
         int64_t pre_slack            = 864 * MiB;  // 54 batches * 16 MiB preallocated hot arena!
-        bool pre_done = false;
-        for (int b = 0; b < 80; ++b) {
+        int batches_used = 0;
+        for (int b = 0; b < 54 && pre_evac > 0; ++b) {
+            // Exact CUDA queue-insertion order: new seals (+16 MiB) land & consume slack BEFORE draining!
+            pre_evac  += 16 * MiB;
+            pre_slack -= 16 * MiB;
             pre.evac_remaining_bytes     = pre_evac;
-            pre.next_vmm_growth_bytes    = (pre_slack >= 16 * MiB) ? 0 : (16 * MiB); // 0 during preallocated interval!
+            pre.next_vmm_growth_bytes    = 0; // preallocated VMM covers this batch!
             pre.logical_growth_bytes     = 16 * MiB;
             pre.stage2_free_runway_bytes = 4 * MiB + pre_slack;
             auto r = llama_kv_tier_step(pre);
-            if (r.action == LLAMA_KV_TIER_ACT_FINISH_CUTOVER) {
-                pre_done = true;
-                break;
-            }
             CHECK(r.action == LLAMA_KV_TIER_ACT_STEP_CUTOVER);
             CHECK(!r.urgent_evac);
             CHECK(r.evac_quantum_bytes <= 256 * MiB);
             if (b < 10) {
-                CHECK(r.evac_quantum_bytes >= 128 * MiB); // Active rate-coupled pacing even when next_vmm_growth_bytes == 0!
+                CHECK(r.evac_quantum_bytes >= 128 * MiB);
             }
             pre_evac = std::max<int64_t>(0, pre_evac - r.evac_quantum_bytes);
-            if (pre_evac > 0) {
-                pre_evac += 16 * MiB;
-                pre_slack = std::max<int64_t>(0, pre_slack - 16 * MiB);
-            }
+            ++batches_used;
         }
-        CHECK(pre_done);
+        CHECK(pre_evac == 0); // Finished completely within the 54-batch preallocated runway (0 MiB remaining)!
+        CHECK(batches_used <= 54);
+        pre.evac_remaining_bytes = 0;
+        auto r_fin = llama_kv_tier_step(pre);
+        CHECK(r_fin.action == LLAMA_KV_TIER_ACT_FINISH_CUTOVER);
+
+        // R8-M2: Oversized LLAMA_KV_TIER_QUANTUM_MIB (e.g., 512 MiB) MUST still clamp non-urgent quanta to <= 256 MiB,
+        // while true emergency urgent_evac still drains full backlog!
+        {
+            auto bigq = make_base_in(24576, 1200, 131072);
+            bigq.stage                = LLAMA_KV_TIER_STAGE2_CUTOVER;
+            bigq.in_place_codec       = false;
+            bigq.quantum_bytes        = 512 * MiB;
+            bigq.evac_remaining_bytes = 2048 * MiB;
+            bigq.logical_growth_bytes = 16 * MiB;
+            auto r_nonurgent = llama_kv_tier_step(bigq);
+            CHECK(!r_nonurgent.urgent_evac);
+            CHECK(r_nonurgent.evac_quantum_bytes == 256 * MiB);
+
+            // Stage 1 begin also respects the 256 MiB non-urgent cap!
+            auto bigq_s1 = make_base_in(24576, 1100, 131072);
+            bigq_s1.quantum_bytes = 512 * MiB;
+            auto r_s1 = llama_kv_tier_step(bigq_s1);
+            CHECK(r_s1.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+            CHECK(!r_s1.urgent_evac);
+            CHECK(r_s1.evac_quantum_bytes == 256 * MiB);
+
+            // True emergency (< eff_reserve/2) still triggers full urgent drain!
+            bigq.free_vram_bytes = 256 * MiB;
+            auto r_urg = llama_kv_tier_step(bigq);
+            CHECK(r_urg.urgent_evac);
+            CHECK(r_urg.evac_quantum_bytes == 2048 * MiB);
+        }
     }
 
     // R6-M2: Unit test production llama_kv_tier_plan_restore_groups() with fragmented peer physical IDs!
@@ -596,6 +624,7 @@ using fn_test_async_ord = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, c
 using fn_test_graph_hs  = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const ggml_tensor *, uint32_t);
 using fn_test_qsa_prep  = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, bool, const int32_t *, uint32_t, uint32_t *, int32_t *, void *, size_t);
 using fn_test_qsa_ms    = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, const int32_t *, uint32_t, uint32_t, uint16_t *, uint16_t *, uint32_t);
+using fn_test_read_vmm  = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, uint32_t, void *, size_t);
 using fn_body_ptr       = const char * (*)(const ggml_tensor *);
 using fn_generation     = uint64_t (*)();
 using fn_graph_matches  = bool (*)(const void *, const void *, bool);
@@ -627,6 +656,7 @@ struct cuda_tier_procs {
     fn_test_graph_hs  test_graph_hs  = nullptr;
     fn_test_qsa_prep  test_qsa_prep  = nullptr;
     fn_test_qsa_ms    test_qsa_ms    = nullptr;
+    fn_test_read_vmm  test_read_vmm  = nullptr;
     fn_body_ptr       body_ptr       = nullptr;
     fn_generation     generation     = nullptr;
     fn_graph_matches  graph_matches  = nullptr;
@@ -689,6 +719,7 @@ static proc_load_status load_cuda_tier_procs(cuda_tier_procs & p) {
         p.test_graph_hs  = reinterpret_cast<fn_test_graph_hs>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_graph_handshake"));
         p.test_qsa_prep  = reinterpret_cast<fn_test_qsa_prep>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_qsa_prepare"));
         p.test_qsa_ms    = reinterpret_cast<fn_test_qsa_ms>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_qsa_multi_stream_scores"));
+        p.test_read_vmm  = reinterpret_cast<fn_test_read_vmm>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_read_vmm_record"));
         p.body_ptr       = reinterpret_cast<fn_body_ptr>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_body"));
         p.generation     = reinterpret_cast<fn_generation>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_generation"));
         p.graph_matches  = reinterpret_cast<fn_graph_matches>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_graph_matches"));
@@ -697,7 +728,7 @@ static proc_load_status load_cuda_tier_procs(cuda_tier_procs & p) {
                                  p.shrink_slots && p.reset && p.unbind_scores && p.test_resolve && p.test_capture &&
                                  p.test_seal && p.test_async && p.test_paged_sc && p.test_two_ctx && p.test_ahead_rs &&
                                  p.test_async_ord && p.test_graph_hs && p.test_qsa_prep && p.test_qsa_ms &&
-                                 p.body_ptr && p.generation && p.graph_matches;
+                                 p.test_read_vmm && p.body_ptr && p.generation && p.graph_matches;
         return all_present ? proc_load_status::OK : proc_load_status::MISSING_PROCS;
     }
     return proc_load_status::NO_CUDA_VMM;
@@ -1637,8 +1668,10 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
                 CHECK(p.test_resolve(buf, t, kvr_unit_ids, nullptr, 4, nullptr, ref_kvr.data(), qsa_unit_bytes));
                 CHECK(std::memcmp(out_kvr.data(), ref_kvr.data(), out_kvr.size()) == 0);
 
-                // R7-H2: Repacked Stage 2 host write beyond mapped_cap -> extend_stage2_vmm -> step_cutover
-                // MUST preserve authoritative nonzero host bytes (never overwrite with zero-filled VMM page)!
+                // R7-H2 + R8-M3: Repacked Stage 2 host write beyond mapped_cap -> extend_stage2_vmm ->
+                // (1) IMMEDIATELY verify device VMM bytes directly (proves H2D mirror independently of host_cpu!),
+                // (2) complete Stage 2 -> Stage 3 without GPU rewrite (proves host_valid[40] preservation!),
+                // (3) repeat with a subsequent GPU reseal on record 40 after extend (proves evac_dirty overrides!).
                 {
                     CHECK(p.reset(buf, 16, nullptr));
                     CHECK(p.map_groups(buf, 16, nullptr));
@@ -1649,8 +1682,13 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
                     std::vector<uint8_t> rec40(spec.record_stride);
                     fill_deterministic(rec40, 40404u);
                     ggml_backend_tensor_set(t, rec40.data(), 40 * spec.record_stride, spec.record_stride);
-                    // Extend Stage 2 VMM to 41 records (mirrors host_valid[40] H2D) & step_cutover(41)!
+                    // Extend Stage 2 VMM to 41 records -> MUST mirror host_valid[40] H2D into device VMM!
                     CHECK(p.extend_s2_vmm(buf, 41, nullptr));
+                    // (1) R8-M3: Direct device-VMM read BEFORE step_cutover / Stage 3!
+                    std::vector<uint8_t> vmm40(spec.record_stride, 0);
+                    CHECK(p.test_read_vmm(buf, t, 40u, vmm40.data(), spec.record_stride));
+                    CHECK(std::memcmp(vmm40.data(), rec40.data(), spec.record_stride) == 0);
+                    // (2) Complete Stage 2 -> Stage 3 without GPU rewrite: record 40 stays bit-exact nonzero!
                     bool h2_done = false;
                     for (int s = 0; s < 64 && !h2_done; ++s) {
                         h2_done = p.step(buf, 2 * size_t(MiB), 41, false, nullptr);
@@ -1659,6 +1697,23 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
                     std::vector<uint8_t> got40(spec.record_stride, 0);
                     ggml_backend_tensor_get(t, got40.data(), 40 * spec.record_stride, spec.record_stride);
                     CHECK(std::memcmp(got40.data(), rec40.data(), spec.record_stride) == 0);
+
+                    // (3) R8-M3: Subsequent GPU reseal on record 40 AFTER extend_stage2_vmm MUST override host_valid!
+                    CHECK(p.reset(buf, 16, nullptr));
+                    CHECK(p.map_groups(buf, 16, nullptr));
+                    CHECK(p.begin(buf, &cp_h2));
+                    ggml_backend_tensor_set(t, rec40.data(), 40 * spec.record_stride, spec.record_stride);
+                    CHECK(p.extend_s2_vmm(buf, 41, nullptr));
+                    std::vector<uint8_t> rec40_gpu(spec.record_stride);
+                    fill_deterministic(rec40_gpu, 80808u);
+                    CHECK(p.test_seal(buf, t, 40u, rec40_gpu.data()));
+                    bool h2_done2 = false;
+                    for (int s = 0; s < 64 && !h2_done2; ++s) {
+                        h2_done2 = p.step(buf, 2 * size_t(MiB), 41, false, nullptr);
+                    }
+                    CHECK(h2_done2);
+                    ggml_backend_tensor_get(t, got40.data(), 40 * spec.record_stride, spec.record_stride);
+                    CHECK(std::memcmp(got40.data(), rec40_gpu.data(), spec.record_stride) == 0);
                 }
 
                 // R7-M4: Shrink exact occupied-slot recount regression!

@@ -463,19 +463,20 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         const int64_t trigger_line = eff_reserve <= INT64_MAX - hyst ? eff_reserve + hyst : INT64_MAX;
         const bool reactive = (in.free_vram_bytes >= 0) && (in.free_vram_bytes < trigger_line);
         const int64_t headroom = (in.free_vram_bytes >= 0) ? std::max<int64_t>(0, in.free_vram_bytes - eff_reserve) : INT64_MAX;
-        // H5 + R5-H5 + R6-H2 + R7-H1: Account for cutover peak (meta_pool + stage_buf + head VMM growth allocated before tail VMM unmapping).
+        // H5 + R5-H5 + R6-H2 + R7-H1 + R8-M2: Account for cutover peak (meta_pool + stage_buf + head VMM growth allocated before tail VMM unmapping).
         // For repacked codecs (!in_place_codec), couple Stage 1 runway to total sealed bytes and logical/VMM growth rate
-        // so sustained context growth finishes Stage 2 within bounded quanta (<= max_bounded_quantum) without urgent stalls!
-        const int64_t base_quantum        = std::max<int64_t>(1ll << 20, in.quantum_bytes);
-        const int64_t max_bounded_quantum = std::max<int64_t>(base_quantum, 128ll << 20);
+        // so sustained context growth finishes Stage 2 within bounded non-urgent quanta (hard 256 MiB/step ceiling).
+        constexpr int64_t k_max_nonurgent_quantum = 256ll << 20;
+        const int64_t base_quantum        = std::min<int64_t>(k_max_nonurgent_quantum, std::max<int64_t>(1ll << 20, in.quantum_bytes));
+        const int64_t s1_pace_target      = std::min<int64_t>(k_max_nonurgent_quantum, std::max<int64_t>(base_quantum, 128ll << 20));
         const int64_t peak_extra          = std::max<int64_t>(0, in.cutover_peak_extra_bytes);
         const int64_t eff_s1_growth       = std::max<int64_t>(in.next_vmm_growth_bytes, in.logical_growth_bytes);
         int64_t repacked_runway = 0;
         if (!in.in_place_codec && in.n_sealed_records > 0 && eff_s1_growth > 0) {
             const int64_t sealed_bytes = in.n_sealed_records * std::max<int64_t>(1, in.record_bytes_total);
-            const int64_t eff_drain    = (eff_s1_growth < max_bounded_quantum)
-                    ? (max_bounded_quantum - eff_s1_growth)
-                    : max_bounded_quantum;
+            const int64_t eff_drain    = (eff_s1_growth < s1_pace_target)
+                    ? (s1_pace_target - eff_s1_growth)
+                    : s1_pace_target;
             const int64_t steps_to_drain = (sealed_bytes + eff_drain - 1) / eff_drain;
             const int64_t growth_during_drain = (steps_to_drain > 0 && eff_s1_growth <= INT64_MAX / steps_to_drain)
                     ? (steps_to_drain * eff_s1_growth)
@@ -537,7 +538,7 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         // ordinary reactive/proactive cutovers run bounded quanta!
         out.urgent_evac        = (in.free_vram_bytes >= 0 && in.free_vram_bytes < eff_reserve / 2) ||
                                  (!in.in_place_codec && in.next_vmm_growth_bytes > headroom);
-        out.evac_quantum_bytes = std::max<int64_t>(1ll << 20, in.quantum_bytes);
+        out.evac_quantum_bytes = base_quantum;
         snprintf(buf, sizeof(buf),
                 "Stage 1 -> Stage 2 cutover (%s): free %.0f MiB vs trigger %.0f MiB; target %u hot units (%lld cells), stage %u units%s",
                 proactive ? "proactive growth" : "reactive VRAM",
@@ -558,24 +559,29 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
             return out;
         }
         const int64_t headroom = (in.free_vram_bytes >= 0) ? std::max<int64_t>(0, in.free_vram_bytes - eff_reserve) : INT64_MAX;
-        const int64_t base_quantum        = std::max<int64_t>(1ll << 20, in.quantum_bytes);
-        // Stage 1 triggers conservatively for 128 MiB/step; Stage 2 allows up to 256 MiB/step (~20 ms at 12 GB/s,
-        // << 150 ms G4 cap) as a 2x burst cushion when hot-arena preallocation or external VRAM pressure trims runway.
-        const int64_t max_bounded_quantum = std::max<int64_t>(base_quantum, 256ll << 20);
-        // H7 + R6-H2 + R7-H1: Only urgent-drain if VRAM is critically below eff_reserve/2 or repacked growth cannot fit in VMM.
-        // During sustained repacked growth, pace bounded quanta inside [base_quantum, max_bounded_quantum] using
-        // logical consumption rate & total runway (headroom + preallocated unconsumed VMM slack) so pacing stays active
-        // even while seals consume a preallocated hot arena (where next_vmm_growth_bytes == 0)!
+        // R8-M2: Hard unconditional 256 MiB/step ceiling on non-urgent Stage 2 quanta (~20 ms at 12 GB/s,
+        // << 150 ms G4 cap) regardless of configured LLAMA_KV_TIER_QUANTUM_MIB; emergency urgent drain remains unbounded.
+        constexpr int64_t k_max_nonurgent_quantum = 256ll << 20;
+        const int64_t base_quantum        = std::min<int64_t>(k_max_nonurgent_quantum, std::max<int64_t>(1ll << 20, in.quantum_bytes));
+        const int64_t max_bounded_quantum = k_max_nonurgent_quantum;
+        // H7 + R6-H2 + R7-H1 + R8-M1: Only urgent-drain if VRAM is critically below eff_reserve/2 or repacked growth cannot fit in VMM.
+        // During sustained repacked growth, pace bounded quanta inside [base_quantum, 256 MiB] using logical consumption
+        // rate, post-enqueue backlog (in.evac_remaining_bytes), and total runway (headroom + preallocated VMM slack)!
         const bool urgent = (in.free_vram_bytes >= 0 && in.free_vram_bytes < eff_reserve / 2) ||
                             (!in.in_place_codec && in.next_vmm_growth_bytes > 0 && in.next_vmm_growth_bytes > headroom);
         const int64_t eff_rate   = std::max<int64_t>(in.next_vmm_growth_bytes, in.logical_growth_bytes);
         const int64_t eff_runway = (in.stage2_free_runway_bytes > 0) ? in.stage2_free_runway_bytes : headroom;
         int64_t step_quantum = base_quantum;
         if (!urgent && !in.in_place_codec && eff_rate > 0 && eff_runway < INT64_MAX) {
-            const int64_t steps_avail = std::max<int64_t>(1, eff_runway / eff_rate);
-            const int64_t net_needed  = (in.evac_remaining_bytes + steps_avail - 1) / steps_avail;
-            const int64_t paced       = (net_needed <= INT64_MAX - eff_rate)
-                    ? (net_needed + eff_rate) : max_bounded_quantum;
+            // Exact CUDA queue-insertion pacing: in.evac_remaining_bytes already includes this step's newly sealed bytes,
+            // and eff_runway covers `steps_avail` future growth steps -> total remaining work over `steps_avail + 1`
+            // (including this step) is evac_remaining + steps_avail * eff_rate!
+            const int64_t future_steps = eff_runway / eff_rate;
+            const int64_t total_steps  = future_steps + 1;
+            const int64_t future_work  = (future_steps > 0 && eff_rate <= (INT64_MAX - in.evac_remaining_bytes) / future_steps)
+                    ? (future_steps * eff_rate) : (INT64_MAX - in.evac_remaining_bytes);
+            const int64_t total_work   = in.evac_remaining_bytes + future_work;
+            const int64_t paced        = (total_work + total_steps - 1) / total_steps;
             step_quantum = std::max(base_quantum, std::min(max_bounded_quantum, paced));
         }
         out.next_stage         = LLAMA_KV_TIER_STAGE2_CUTOVER;

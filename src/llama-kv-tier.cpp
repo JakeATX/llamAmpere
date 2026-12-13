@@ -102,7 +102,8 @@ const llama_kv_tier_config & llama_kv_tier_cfg() {
             c.floor_cells = 51072;
         }
         c.hysteresis_mib = env_i64("LLAMA_KV_TIER_HYSTERESIS_MIB", 256,  0);
-        c.quantum_mib    = env_i64("LLAMA_KV_TIER_QUANTUM_MIB",    32,   1);
+        // R8-M2: Clamp non-urgent Stage 2 quantum to [1, 256] MiB so env overrides cannot violate the 256 MiB cap.
+        c.quantum_mib    = std::min<int64_t>(256, env_i64("LLAMA_KV_TIER_QUANTUM_MIB", 32, 1));
         // H4: Hard 5 GiB (5,120 MiB) minimum host RAM floor — never allow lowering below 5 GiB via env!
         c.host_floor_mib = env_i64("LLAMA_KV_TIER_HOST_FLOOR_MIB", 5120, 5120);
         c.reserve_mib    = env_i64("LLAMA_KV_TIER_RESERVE_MIB",    1024, 256);
@@ -534,9 +535,15 @@ bool llama_kv_tier_runtime::evaluate(
         in.has_hot_ceiling           = e.has_hot_ceiling;
         in.n_active_streams          = std::max<uint32_t>(1u, n_active_streams);
         in.quantum_bytes             = cfg.quantum_mib << 20;
-        in.evac_remaining_bytes      = (st.evac_total_bytes > st.evac_done_bytes)
-                                               ? int64_t(st.evac_total_bytes - st.evac_done_bytes)
-                                               : 0;
+        // R8-M1: Include newly sealed repacked records about to be enqueued by step_cutover() in evac_remaining_bytes
+        // so the controller never under-caps the final bounded quantum against a stale pre-enqueue backlog!
+        const int64_t base_rem = (st.evac_total_bytes > st.evac_done_bytes)
+                ? int64_t(st.evac_total_bytes - st.evac_done_bytes)
+                : 0;
+        const int64_t pending_enqueue = (!inplace && e.stage == LLAMA_KV_TIER_STAGE2_CUTOVER && delta_sealed > 0)
+                ? (int64_t(delta_sealed) * rec_bytes_total)
+                : 0;
+        in.evac_remaining_bytes      = base_rem + pending_enqueue;
 
         // R2-H2: 2-pass exact plan validation & serialized host RAM reservation (H4)!
         llama_kv_tier_step_out dec;
