@@ -2392,7 +2392,11 @@ void llama_kv_cache::clear(bool data) {
 
     if (kv_tier.active()) {
         tree1seq_async_sync();
-        const uint32_t init_g = sj_kvarn_n_groups > 0 ? std::min<uint32_t>(sj_kvarn_n_groups, 128u) : 0u;
+        // B3: Guarantee descending free-list order (lowest record ID at back()) after clear().
+        if (sj_kvarn_paged && !sj_kvarn_free.empty()) {
+            std::sort(sj_kvarn_free.begin(), sj_kvarn_free.end(), std::greater<int32_t>());
+        }
+        const uint32_t init_g = kv_tier_boot_groups();
         kv_tier.reset(init_g, kv_tier_be);
     }
 
@@ -2968,8 +2972,28 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
     for (const auto & [ctx, buf] : ctxs_bufs) {
         ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf.get());
 
-        // LLAMA_LSA_RESIDENT strip buffers split the same way (pinned master on the host, slots + meta on the card)
-        if (llama_buft_is_split_body(buft)) {
+        // M2: Dynamic Tiered KV Cache (CUDA_KV_Tier_*) reports actual mapped VRAM + metadata + pinned host RAM
+        // (and initial Stage 1 boot footprint in no_alloc fit mode, matching B1).
+        if (llama_buft_is_kv_tier(buft)) {
+            auto * dev = ggml_backend_buft_get_device(buft);
+            auto * dev_buft = dev ? ggml_backend_dev_buffer_type(dev) : buft;
+            if (ctxs_bufs.no_alloc) {
+                ret[dev_buft] += kv_tier_boot_mapped_estimate(ctx.get(), buft);
+            } else {
+                using stats_fn_t = bool (*)(ggml_backend_buffer_t, llama_kv_tier_stats *);
+                auto * stats_fn = dev ? reinterpret_cast<stats_fn_t>(ggml_backend_reg_get_proc_address(
+                        ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_kv_tier_get_stats")) : nullptr;
+                llama_kv_tier_stats st{};
+                if (stats_fn && stats_fn(buf.get(), &st)) {
+                    ret[dev_buft] += st.vmm_mapped + st.meta_vram_bytes;
+                    if (st.pinned_host_bytes > 0) {
+                        ret[ggml_backend_cpu_buffer_type()] += st.pinned_host_bytes;
+                    }
+                } else {
+                    ret[dev_buft] += ggml_backend_buffer_get_size(buf.get());
+                }
+            }
+        } else if (llama_buft_is_split_body(buft)) {
             auto * dev = ggml_backend_buft_get_device(buft);
             using bytes_fn = size_t (*)(ggml_backend_buffer_type_t, const ggml_tensor *);
             auto * device_bytes = reinterpret_cast<bytes_fn>(ggml_backend_reg_get_proc_address(
@@ -3250,6 +3274,37 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
                 }
             }
             elastic_oom_seq_id = best_seq;
+            success = false;
+        }
+    }
+
+    // B2 + B3: Dynamic Tiered KV Cache admission gate at prepare() (outside graph capture).
+    // Projects the exact physical record IDs this batch will seal and rejects the batch cleanly if
+    // physical backing (VMM pages or Stage 2/3 host_dev) cannot be secured!
+    if (success && kv_tier.active() && sj_kvarn.enabled()) {
+        uint32_t target_g = 0;
+        if (sj_kvarn_paged) {
+            const int64_t total_pop = (int64_t) sj_kvarn_free.size() - sj_kvarn_free_left;
+            if (total_pop > 0 && (size_t) total_pop <= sj_kvarn_free.size()) {
+                target_g = (uint32_t) sj_kvarn_free[sj_kvarn_free.size() - (size_t) total_pop] + 1u;
+            }
+            for (const auto & st : sj_kvarn_st) {
+                for (int32_t r : st.table) {
+                    if (r >= 0) {
+                        target_g = std::max(target_g, uint32_t(r) + 1u);
+                    }
+                }
+            }
+        } else {
+            for (const auto & st : sj_kvarn_st) {
+                if (st.B_pending > sj_kvarn.sink) {
+                    target_g = std::max(target_g, (st.B_pending - sj_kvarn.sink) / sj_kvarn.group);
+                }
+            }
+        }
+        if (!kv_tier_evaluate_live(target_g)) {
+            LLAMA_LOG_ERROR("%s: [KV-TIER] unable to secure physical backing for %u groups; rejecting batch\n",
+                    __func__, target_g);
             success = false;
         }
     }
@@ -3815,7 +3870,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     }
 
     if (!in_prepare && kv_tier.active()) {
-        kv_tier_evaluate_live();
+        (void) kv_tier_evaluate_live();
     }
 }
 
@@ -3837,21 +3892,33 @@ void llama_kv_cache::kv_tier_init() {
         slot.first = it->second;
         slot.second += 1u;
     }
-    const uint32_t init_groups = std::min<uint32_t>(sj_kvarn_n_groups, 128u);
+    // B3: Ensure paged free list starts in descending order (lowest ID at back()) for kv_tier!
+    if (sj_kvarn_paged && !sj_kvarn_free.empty()) {
+        std::sort(sj_kvarn_free.begin(), sj_kvarn_free.end(), std::greater<int32_t>());
+    }
+    const uint32_t init_groups = kv_tier_boot_groups();
     for (const auto & [buf, info] : by_buf) {
         kv_tier.attach(info.first.dev, buf, info.first.spec, info.second, sj_kvarn_n_groups,
                 init_groups, info.first.hot_ceiling_cells);
     }
 }
 
-void llama_kv_cache::kv_tier_evaluate_live() {
+bool llama_kv_cache::kv_tier_require_groups(uint32_t g) {
+    if (!kv_tier.active() || g == 0) {
+        return true;
+    }
+    return kv_tier.ensure_groups(std::min(g, sj_kvarn_n_groups), kv_tier_be);
+}
+
+bool llama_kv_cache::kv_tier_evaluate_live(uint32_t min_groups_needed) {
     if (!kv_tier.active() || !sj_kvarn.enabled()) {
-        return;
+        return true;
     }
     uint32_t n_active = 0;
     uint32_t max_n    = 0;
     uint32_t sealed_g = 0;
-    uint32_t need_g   = 0;
+    uint32_t need_g   = min_groups_needed;
+    uint32_t delta_g  = 0;
     for (uint32_t s = 0; s < (uint32_t) sj_kvarn_st.size(); ++s) {
         const auto & st = sj_kvarn_st[s];
         if (st.N > 0) {
@@ -3862,14 +3929,16 @@ void llama_kv_cache::kv_tier_evaluate_live() {
         const uint32_t pend_g = st.B_pending > sj_kvarn.sink ? (st.B_pending - sj_kvarn.sink) / sj_kvarn.group : cur_g;
         if (sj_kvarn_paged) {
             sealed_g += cur_g;
-            need_g   += pend_g;
+            if (pend_g > cur_g) {
+                delta_g += (pend_g - cur_g);
+            }
         } else {
             sealed_g = std::max(sealed_g, cur_g);
             need_g   = std::max(need_g, pend_g);
         }
     }
     if (sj_kvarn_paged) {
-        // Paged multi-stream pool: records are allocated lowest-id first; high-water bound covers all live records.
+        // B3: Project the EXACT physical IDs that will be popped from the sorted descending sj_kvarn_free stack!
         uint32_t hw = 0;
         for (const auto & st : sj_kvarn_st) {
             for (int32_t r : st.table) {
@@ -3879,14 +3948,38 @@ void llama_kv_cache::kv_tier_evaluate_live() {
             }
         }
         sealed_g = std::max(sealed_g, hw);
-        need_g   = std::max(need_g, hw + 4u);
+        need_g   = std::max(need_g, hw);
+        const size_t k_proj = std::max<size_t>(size_t(delta_g), 4u);
+        if (!sj_kvarn_free.empty()) {
+            const size_t idx = sj_kvarn_free.size() >= k_proj ? (sj_kvarn_free.size() - k_proj) : 0u;
+            need_g = std::max(need_g, uint32_t(sj_kvarn_free[idx]) + 1u);
+        }
     }
     const auto & lc = llama_lsa_cfg();
+    const auto & tc = llama_kv_tier_cfg();
     const int64_t kv_cells = int64_t(sj_kvarn_n_groups) * int64_t(sj_kvarn.group);
-    const int64_t keep_cur = lc.mode != llama_lsa_config::OFF
-            ? std::max<int64_t>(llama_kv_tier_cfg().floor_cells, lc.keep)
-            : llama_kv_tier_cfg().floor_cells;
-    kv_tier.evaluate(kv_cells, int64_t(max_n), sealed_g,
+    // H6: Connect live adaptive keep sizing (interpolating between floor_cells and configured lc.keep by VRAM band).
+    int64_t keep_cur = tc.floor_cells;
+    if (lc.mode != llama_lsa_config::OFF) {
+        const int64_t keep_hi = std::max<int64_t>(tc.floor_cells, lc.keep);
+        keep_cur = keep_hi;
+        if (keep_hi > tc.floor_cells && !kv_tier.get_entries().empty()) {
+            const auto & e0 = kv_tier.get_entries()[0];
+            size_t dfree = 0, dtotal = 0;
+            if (e0.dev) {
+                ggml_backend_dev_memory(e0.dev, &dfree, &dtotal);
+                int64_t eff_res = 0, eff_span = 0;
+                llama_kv_tier_vram_band(tc.reserve_mib << 20, 1024ll << 20, e0.baseline_free,
+                        int64_t(dtotal), tc.headless, &eff_res, &eff_span);
+                if (eff_span > 0 && int64_t(dfree) < eff_res + eff_span) {
+                    const double frac = std::max(0.0, std::min(1.0,
+                            double(int64_t(dfree) - eff_res) / double(eff_span)));
+                    keep_cur = tc.floor_cells + int64_t(frac * double(keep_hi - tc.floor_cells));
+                }
+            }
+        }
+    }
+    return kv_tier.evaluate(kv_cells, int64_t(max_n), sealed_g,
             std::min(need_g, sj_kvarn_n_groups), std::max<uint32_t>(1u, n_active),
             keep_cur, int64_t(sj_kvarn.sink), int64_t(std::max<int64_t>(lc.window, sj_kvarn.tail)),
             kv_tier_be);
@@ -5306,6 +5399,8 @@ bool llama_kv_cache::sj_kvarn_alloc_groups(uint32_t strm, uint32_t g0, uint32_t 
     if (need > sj_kvarn_free.size()) {
         return false;
     }
+    std::vector<uint32_t> newly_assigned;
+    newly_assigned.reserve(need);
     for (uint32_t g = g0; g < g1; ++g) {
         if (st.table[g] >= 0) {
             // only reachable for a group re-sealed in place: it must not be shared, or the seal would change
@@ -5317,10 +5412,23 @@ bool llama_kv_cache::sj_kvarn_alloc_groups(uint32_t strm, uint32_t g0, uint32_t 
         if (elastic_buf != nullptr) {
             elastic_require_groups((uint32_t) r + 1); // fork (WIN0LOAN): the context maps ahead; this is the backstop
         }
+        if (kv_tier.active() && !kv_tier_require_groups((uint32_t) r + 1u)) {
+            // B2 + B3: Roll back partial allocations cleanly so no unmapped record is ever returned!
+            for (auto it = newly_assigned.rbegin(); it != newly_assigned.rend(); ++it) {
+                const int32_t prev_r = st.table[*it];
+                st.table[*it] = -1;
+                if (prev_r >= 0) {
+                    sj_kvarn_ref[prev_r] = 0;
+                    sj_kvarn_free_put(prev_r);
+                }
+            }
+            return false;
+        }
         sj_kvarn_free.pop_back();
         GGML_ASSERT(sj_kvarn_ref[r] == 0);
         sj_kvarn_ref[r] = 1;
         st.table[g] = r;
+        newly_assigned.push_back(g);
     }
     return true;
 }
@@ -5522,6 +5630,25 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
         st.B_pending = st.B;
         return false;
     }
+    if (kv_tier.active()) {
+        uint32_t req_g = 0;
+        if (sj_kvarn_paged) {
+            const uint32_t g0 = (st.B - sj_kvarn.sink) / sj_kvarn.group;
+            const uint32_t g1 = (target - sj_kvarn.sink) / sj_kvarn.group;
+            for (uint32_t g = g0; g < g1; ++g) {
+                if (st.table[g] >= 0) {
+                    req_g = std::max(req_g, uint32_t(st.table[g]) + 1u);
+                }
+            }
+        } else if (target > sj_kvarn.sink) {
+            req_g = (target - sj_kvarn.sink) / sj_kvarn.group;
+        }
+        if (req_g > 0 && !kv_tier_require_groups(req_g)) {
+            LLAMA_LOG_ERROR("%s: [KV-TIER] failed to secure backing for %u groups before seal\n", __func__, req_g);
+            st.B_pending = st.B;
+            return false;
+        }
+    }
     std::vector<int32_t> d(desc_n, 0);
     if (sj_kvarn_paged) {
         d[GGML_SJKVARN_DESC_TABLE] = 1;
@@ -5712,6 +5839,24 @@ bool llama_kv_cache::b1_sj_seal(llama_context * lctx, int32_t il0, int32_t il1) 
         d[GGML_SJKVARN_DESC_TABLE] = 1;
         for (uint32_t g = 0; g < sj_kvarn_n_groups_seq; ++g) {
             d[GGML_SJKVARN_DESC_N_ENTRIES + g] = std::max<int32_t>(0, st.table[g]);
+        }
+    }
+    if (kv_tier.active()) {
+        uint32_t req_g = 0;
+        if (sj_kvarn_paged) {
+            const uint32_t g0 = (v.B_old - sj_kvarn.sink) / sj_kvarn.group;
+            const uint32_t g1 = (v.B - sj_kvarn.sink) / sj_kvarn.group;
+            for (uint32_t g = g0; g < g1; ++g) {
+                if (st.table[g] >= 0) {
+                    req_g = std::max(req_g, uint32_t(st.table[g]) + 1u);
+                }
+            }
+        } else if (v.B > sj_kvarn.sink) {
+            req_g = (v.B - sj_kvarn.sink) / sj_kvarn.group;
+        }
+        if (req_g > 0 && !kv_tier_require_groups(req_g)) {
+            LLAMA_LOG_ERROR("%s: [KV-TIER] failed to secure backing for %u groups before B1 seal\n", __func__, req_g);
+            return false;
         }
     }
     bool synced = false;
@@ -8845,6 +8990,9 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
                 if (n_rec > 0 && elastic_buf != nullptr && layer.body->buffer == elastic_buf) {
                     elastic_require(sj_kvarn.sink + n_rec*sj_kvarn.group); // fork (SURGE-cache): pages for the records read
                 }
+                if (n_rec > 0 && kv_tier.active() && !kv_tier_require_groups(n_rec)) {
+                    throw std::runtime_error("KV-tier: out of VRAM mapping records for state restore");
+                }
                 if (n_rec > 0) {
                     io.read_tensor(layer.body, 0, (size_t) n_rec*rec_stride);
                 }
@@ -10524,8 +10672,9 @@ const char * llama_kv_cache::tree1seq_unsupported() const {
                     l.sj_kvarn_body_type != GGML_TYPE_F32) {
                 return "SJ-KVaRN unsupported layer layout";
             }
-            if (l.body->buffer && llama_buft_is_split_body(ggml_backend_buffer_get_type(l.body->buffer))) {
-                return "SJ-KVaRN split resident body (LSA/QSA)";
+            if (l.body->buffer && (llama_buft_is_split_body(ggml_backend_buffer_get_type(l.body->buffer)) ||
+                                   llama_buft_is_kv_tier(ggml_backend_buffer_get_type(l.body->buffer)))) {
+                return "SJ-KVaRN split/tiered resident body (LSA/QSA)";
             }
         }
         return nullptr;

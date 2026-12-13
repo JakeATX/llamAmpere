@@ -3045,11 +3045,13 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 };
             }
             if (kv && kv->kv_tier_on()) {
-                if (ggml_backend_dev_t tdev = kv->kv_tier_device()) {
-                    for (ggml_backend_t be : backend_ptrs) {
-                        if (be != backend_tsplit_sampler && ggml_backend_get_device(be) == tdev) {
+                // M1: Bind every CUDA backend to its matching physical device entry (supports multi-GPU layer-split).
+                for (ggml_backend_t be : backend_ptrs) {
+                    if (be != backend_tsplit_sampler) {
+                        ggml_backend_dev_t bdev = ggml_backend_get_device(be);
+                        kv->kv_tier_bind_backend(bdev, be);
+                        if (kv->kv_tier_be == nullptr && bdev == kv->kv_tier_device()) {
                             kv->kv_tier_be = be;
-                            break;
                         }
                     }
                 }
@@ -17177,8 +17179,9 @@ class llama_io_write_device : public llama_io_write_i {
                 if (!mbuf_cur.buf || mbuf_cur.total_size != mbuf.total_size) {
                     mbuf_cur = std::move(mbuf);
 
-                    // fork: a split QSA checkpoint needs authoritative RAM bytes, not a second card window.
-                    auto * copy_buft = llama_buft_is_qsa_split(buft) ? ggml_backend_cpu_buffer_type() : buft;
+                    // fork: a split QSA or dynamic tiered KV checkpoint needs authoritative RAM bytes, not a second card VMM window (M2).
+                    auto * copy_buft = (llama_buft_is_qsa_split(buft) || llama_buft_is_kv_tier(buft))
+                            ? ggml_backend_cpu_buffer_type() : buft;
                     mbuf_cur.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), copy_buft));
 
                     LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(copy_buft),

@@ -7327,7 +7327,8 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
                         if (llama_kv_tier_cfg().enabled && inp->mctx != nullptr && inp->mctx->get_sj_kvarn_body(il) != nullptr) {
                             const auto & sj = inp->mctx->get_sj_kvarn();
                             const bool is_paged = inp->mctx->get_n_stream_cache() > 1;
-                            llama_kv_tier_bind_scores(Ul, inp->mctx->get_sj_kvarn_body(il), (uint32_t) F, sj.sink, is_paged);
+                            llama_kv_tier_bind_scores(Ul, inp->mctx->get_sj_kvarn_body(il), (uint32_t) F, sj.sink,
+                                    is_paged, inp->self_sj_kvarn_desc);
                         }
                         if (!cfg.score_log.empty() && n_kv >= cfg.score_log_min_kv && Ul->type == GGML_TYPE_F32) {
                             // LLAMA_LSA_SCORE_LOG: row 0 position, T, then the row max of each unit score, to the host log

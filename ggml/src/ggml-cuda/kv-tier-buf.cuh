@@ -51,6 +51,7 @@ struct ggml_cuda_tiered_map {
     uint16_t              * unit_imp;        // [total_units] latest ingested unit importance
     uint32_t              * seen_unit;       // [total_units] 2-hit admission filter last-seen epoch
     uint32_t              * evac_valid;      // [records] 1 once record has valid pinned-host backing
+    uint32_t              * evac_dirty;      // [records] 1 if Stage 2 repacked VMM record was resealed after D2H
 };
 
 static_assert(offsetof(ggml_cuda_tiered_map, base) == 0,
@@ -83,8 +84,20 @@ struct ggml_kv_tier_stats {
     bool     chunked_pin       = false;
 };
 
+struct ggml_kv_tier_budget_est {
+    size_t vmm_growth_delta_bytes  = 0; // exact per-layer 2 MiB rounded delta to grow Stage 1 to grow_to_groups
+    size_t fixed_meta_bytes        = 0; // exact slot-independent aligned GPU metadata across all layers
+    size_t per_slot_meta_bytes     = 0; // exact per-slot GPU metadata across all layers (tags/stamp/ref/imp16/miss)
+    size_t vmm_hot_rounding_bytes  = 0; // worst-case per-layer VMM 2 MiB rounding overhead for hot slot pool
+    size_t cutover_peak_extra_bytes = 0; // exact meta_pool + stage_buf allocated before tail VMM unmapping
+    size_t pinned_host_total_bytes = 0; // exact packed pinned host bytes across all layers
+};
+
 // Runtime probe: true when CUDA VMM (cuMemAddressReserve/cuMemCreate) works on `dev`.
 bool ggml_backend_cuda_kv_tier_vmm_available(ggml_backend_dev_t dev);
+
+// Arm one-shot initial VMM page ranges on the calling thread before allocating a tiered buffer (B1).
+void ggml_backend_cuda_kv_tier_first_ranges(const size_t * off, const size_t * len, int n);
 
 // Create/intern a unified dynamic tiered KV buffer type for a single simple CUDA device.
 // Designed to compose cleanly with Phase 1's ggml_backend_meta_buffer_type_from_simple once merged.
@@ -117,12 +130,16 @@ void ggml_cuda_kv_tier_join(ggml_backend_cuda_context & ctx, const ggml_tensor *
 void ggml_cuda_kv_tier_refresh(ggml_backend_cuda_context & ctx, const ggml_tensor * body);
 
 // Importance score plug-in: bind LSA unit-LSE or QSA indexer_score tensor to a tiered body.
+// `desc` (optional) provides the SJ-KVaRN descriptor tensor for paged multi-user physical record translation.
 void ggml_backend_cuda_kv_tier_bind_scores(const ggml_tensor * scores, const ggml_tensor * body,
-        uint32_t score_unit_cells, uint32_t sink_cells, bool paged);
+        uint32_t score_unit_cells, uint32_t sink_cells, bool paged, const ggml_tensor * desc = nullptr);
 void ggml_cuda_kv_tier_ingest_scores(ggml_backend_cuda_context & ctx, const ggml_tensor * scores);
 
 // Host-side 3-stage lifecycle control (called from llama_kv_tier_runtime / unit tests).
 bool ggml_backend_cuda_kv_tier_get_stats(ggml_backend_buffer_t buf, ggml_kv_tier_stats * out);
+bool ggml_backend_cuda_kv_tier_estimate_bytes(ggml_backend_buffer_t buf,
+        uint32_t target_hot_units, uint32_t stage_units, uint32_t grow_to_groups,
+        ggml_kv_tier_budget_est * out);
 bool ggml_backend_cuda_kv_tier_map_groups(ggml_backend_buffer_t buf, uint32_t n_groups,
         ggml_backend_t owning_be = nullptr);
 bool ggml_backend_cuda_kv_tier_begin_cutover(ggml_backend_buffer_t buf, const ggml_kv_tier_cutover_params * params);
@@ -130,11 +147,21 @@ bool ggml_backend_cuda_kv_tier_step_cutover(ggml_backend_buffer_t buf, size_t qu
         uint32_t n_sealed_records, bool urgent, ggml_backend_t owning_be = nullptr);
 bool ggml_backend_cuda_kv_tier_update_policy(ggml_backend_buffer_t buf, uint32_t protect,
         bool admit_2hit, uint32_t sink_units);
+bool ggml_backend_cuda_kv_tier_shrink_slots(ggml_backend_buffer_t buf, uint32_t new_hot_units,
+        ggml_backend_t owning_be = nullptr);
 bool ggml_backend_cuda_kv_tier_reset_to_stage1(ggml_backend_buffer_t buf, uint32_t initial_groups,
         ggml_backend_t owning_be = nullptr);
 
-// Direct unit-test helper: resolve an explicit list of unit IDs (+ optional float importance scores)
-// and copy hot/staged units, returning table entries and copied bytes for verification.
+// Direct unit-test helpers:
+// 1. Resolve an explicit list of unit IDs (+ optional float importance scores) and return table entries + bytes.
 bool ggml_backend_cuda_kv_tier_test_resolve(ggml_backend_buffer_t buf, const ggml_tensor * tensor,
         const int32_t * unit_ids_host, const float * unit_scores_host, uint32_t n_units,
         int32_t * out_table_entries, void * out_unit_bytes, size_t out_unit_stride);
+// 2. Capture a real CUDA graph of the resolve pipeline, mutate policy without recapturing, and replay it.
+bool ggml_backend_cuda_kv_tier_test_capture_replay(ggml_backend_buffer_t buf, const ggml_tensor * tensor,
+        const int32_t * unit_ids_host, uint32_t n_units,
+        uint32_t new_protect, bool new_admit_2hit, uint32_t new_sink_units,
+        int32_t * out_table_before, int32_t * out_table_after);
+// 3. Simulate a real seal write + ggml_cuda_kv_tier_refresh on a specific record (tests Stage 2 reseal & Stage 3 refresh).
+bool ggml_backend_cuda_kv_tier_test_seal_refresh(ggml_backend_buffer_t buf, const ggml_tensor * tensor,
+        uint32_t record_id, const void * record_bytes);

@@ -80,6 +80,16 @@ struct llama_kv_tier_stats {
     bool     chunked_pin       = false;
 };
 
+// ABI-compatible with ggml_kv_tier_budget_est in ggml/src/ggml-cuda/kv-tier-buf.cuh.
+struct llama_kv_tier_budget_est {
+    size_t vmm_growth_delta_bytes   = 0;
+    size_t fixed_meta_bytes         = 0;
+    size_t per_slot_meta_bytes      = 0;
+    size_t vmm_hot_rounding_bytes   = 0;
+    size_t cutover_peak_extra_bytes = 0;
+    size_t pinned_host_total_bytes  = 0;
+};
+
 // Unified codec spec constructors (QSA 4-cell, LSA 16-cell 4/4 strip, LSA 128-cell low-bit, plain 16-cell).
 static inline llama_kv_tier_spec llama_kv_tier_spec_qsa(uint32_t heads_local, size_t record_stride) {
     llama_kv_tier_spec s;
@@ -199,11 +209,15 @@ struct llama_kv_tier_step_in {
     uint32_t unit_cells                  = 128;
     int64_t  record_bytes_total          = 0; // bytes of 1 record across all tiered layers on this card
     int64_t  unit_slot_bytes_total       = 0; // bytes of 1 hot unit slot across all tiered layers on this card
+    int64_t  per_slot_meta_bytes_total   = 0; // per-slot GPU metadata across all tiered layers (tags/stamp/ref/imp16/miss)
     int64_t  fixed_meta_bytes_total      = 0; // fixed per-record metadata + tables across all tiered layers on this card
+    int64_t  vmm_page_rounding_bytes     = 0; // per-layer 2 MiB VMM rounding overhead for hot slot pool
+    int64_t  cutover_peak_extra_bytes    = 0; // meta_pool + stage_buf temporarily coexisting with mapped VMM during cutover
     int64_t  stage_unit_bytes            = 0; // bytes of 1 unit in shared stage (1 layer)
     int64_t  stage_copies                = 1; // 1 or 2 (double-buffered shared stage)
     int64_t  stage_max_units             = 4096;
     int64_t  vmm_mapped_bytes            = 0; // currently mapped VMM bytes on this card
+    bool     in_place_codec              = false; // true for 128-cell low-bit (seals go directly to host_dev in Stage 2)
 
     // Sparsity / floor / multi-user policy
     int64_t  sinks_cells                 = 128;
@@ -226,9 +240,10 @@ struct llama_kv_tier_step_out {
     uint32_t    stage_units         = 0;     // shared on-card staging units (0 if not needed)
     uint32_t    protect             = 1;     // max(1, n_active_streams)
     bool        enable_admit_2hit   = false; // auto-enabled when S_target < 1.25 * one_step_read_set
-    bool        host_ram_vetoed     = false; // true when < 5 GiB host floor blocks pinned alloc
-    bool        urgent_evac         = false; // true when headroom < eff_reserve/2 or proactive shortfall
+    bool        host_ram_vetoed     = false; // true when < 5 GiB host floor (or unknown RAM) blocks pinned alloc
+    bool        urgent_evac         = false; // true when headroom < eff_reserve/2 or repacked growth cannot fit
     bool        floor_clamped       = false; // true when S_target hit the 51,072-cell floor
+    bool        budget_infeasible   = false; // true when physical VRAM cannot hold even the hard floor
     int64_t     evac_quantum_bytes  = 0;     // D2H bytes to evacuate this step
     int64_t     eff_reserve_bytes   = 0;     // calibrated VRAM reserve floor
     int64_t     planned_pinned_bytes = 0;    // total_records * record_bytes_total
@@ -287,22 +302,24 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         const int64_t keep_cur   = in.keep_cur_cells > 0 ? std::max(keep_floor, in.keep_cur_cells) : keep_floor;
 
         // One-step read set (cells): sinks + window + current sparse keep (capped to kv_cells)
-        const int64_t one_step_cells = std::min(kv_cells, sinks + window + keep_cur);
-        const int64_t one_step_units = std::min(total_units, (one_step_cells + unit_cells - 1) / unit_cells);
+        const int64_t one_step_cells  = std::min(kv_cells, sinks + window + keep_cur);
+        const int64_t one_step_units  = std::min(total_units, (one_step_cells + unit_cells - 1) / unit_cells);
         const int64_t safe_read_units = std::min(total_units, (int64_t) std::ceil(1.25 * double(one_step_units)));
 
-        // Hard cell floor: max(keep_floor + sinks + window, one_step_read_set_min)
-        const int64_t min_cells = std::min(kv_cells, keep_floor + sinks + window);
+        // Hard cell floor: max(keep_floor + sinks + window) clamped to kv_cells (H6).
+        const int64_t min_cells   = std::min(kv_cells, keep_floor + sinks + window);
         const int64_t s_min_units = std::max<int64_t>(1, std::min(total_units, (min_cells + unit_cells - 1) / unit_cells));
 
-        // Available VRAM budget for tiered KV slots + fixed metadata + stage:
-        // current mapped VMM (which we can reclaim down to S_target) + free headroom above eff_reserve.
+        // H5: Account for fixed metadata, per-layer VMM 2 MiB rounding, AND per-slot metadata!
+        const int64_t eff_slot_bytes = in.unit_slot_bytes_total + std::max<int64_t>(0, in.per_slot_meta_bytes_total);
         const int64_t headroom = in.free_vram_bytes >= 0
                 ? (in.free_vram_bytes - eff_reserve)
                 : 0;
         const int64_t vram_budget_kv = std::max<int64_t>(0, in.vmm_mapped_bytes + headroom);
-        const int64_t vram_for_slots = std::max<int64_t>(0, vram_budget_kv - std::max<int64_t>(0, in.fixed_meta_bytes_total));
-        const int64_t budget_units   = vram_for_slots / in.unit_slot_bytes_total;
+        const int64_t fixed_overhead = std::max<int64_t>(0, in.fixed_meta_bytes_total) +
+                                       std::max<int64_t>(0, in.vmm_page_rounding_bytes);
+        const int64_t vram_for_slots = std::max<int64_t>(0, vram_budget_kv - fixed_overhead);
+        const int64_t budget_units   = vram_for_slots / eff_slot_bytes;
 
         // Apply optional explicit hot-cell ceiling (e.g., QSA --kv-gpu-tokens)
         int64_t max_allowed_units = total_units;
@@ -310,21 +327,39 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
             max_allowed_units = std::min(max_allowed_units, std::max<int64_t>(1, (in.hot_ceiling_cells + unit_cells - 1) / unit_cells));
         }
 
-        // Clamp S_target: respect 51,072-cell hard floor whenever VRAM can hold it without breaching hard cap;
-        // if even the hard floor exceeds physical VRAM cap (e.g., tight 8 GB card), cap to budget_units (>= 1)
-        // and auto-size the shared staging buffer to absorb the read-set excess with zero OOM and zero PCIe cliff.
-        int64_t s_target = std::max<int64_t>(1, std::min(max_allowed_units, budget_units));
-        if (budget_units >= s_min_units && s_target == s_min_units) {
-            out.floor_clamped = true;
+        const int64_t effective_min = std::min(max_allowed_units, s_min_units);
+        if (budget_units < 1) {
+            out.budget_infeasible = true;
+            out.floor_clamped     = true;
+            out.target_hot_units  = 0;
+            out.target_hot_cells  = 0;
+            out.stage_units       = 0;
+            return;
+        }
+
+        int64_t s_target = std::min(max_allowed_units, budget_units);
+        if (budget_units < effective_min) {
+            // Physical VRAM cannot fit even the hard cell floor; flag infeasible clearly (H6).
+            out.budget_infeasible = true;
+            out.floor_clamped     = true;
+        } else {
+            // H6: Enforce s_target >= effective_min strictly whenever feasible!
+            if (s_target <= effective_min) {
+                s_target          = effective_min;
+                out.floor_clamped = true;
+            }
         }
 
         // If S_target < 1.25 * one_step_read_set, auto-size shared on-card staging buffer + enable 2-hit filter!
-        // Never collapse hot slots down to 1 when VRAM can keep a meaningful hot pool alongside staging.
+        // H6: When the floor is feasible (budget_units >= effective_min), NEVER let staging push s_target
+        // below effective_min!
         int64_t stage_u = 0;
         if (s_target < safe_read_units && in.stage_unit_bytes > 0) {
             const int64_t sc = std::max<int64_t>(1, in.stage_copies);
-            const int64_t min_hot = std::max<int64_t>(1, std::min(s_target, std::max<int64_t>(1, budget_units / 2)));
-            const int64_t max_stage_budget = std::max<int64_t>(0, vram_for_slots - min_hot * in.unit_slot_bytes_total);
+            const int64_t min_hot = (budget_units >= effective_min)
+                    ? effective_min
+                    : std::max<int64_t>(1, std::min(s_target, std::max<int64_t>(1, budget_units / 2)));
+            const int64_t max_stage_budget = std::max<int64_t>(0, vram_for_slots - min_hot * eff_slot_bytes);
             const int64_t max_stage_fit = std::min(in.stage_max_units, max_stage_budget / (sc * in.stage_unit_bytes));
             int64_t ss = s_target;
             for (int it = 0; it < 3; ++it) {
@@ -332,10 +367,13 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
                 stage_u = std::min(max_stage_fit, std::max<int64_t>(0, excess));
                 const int64_t stage_cost = stage_u * sc * in.stage_unit_bytes;
                 const int64_t avail_after_stage = std::max<int64_t>(0, vram_for_slots - stage_cost);
-                ss = std::max<int64_t>(min_hot, std::min(max_allowed_units, avail_after_stage / in.unit_slot_bytes_total));
+                ss = std::max<int64_t>(min_hot, std::min(max_allowed_units, avail_after_stage / eff_slot_bytes));
             }
             if (stage_u > 0) {
                 s_target = ss;
+                if (budget_units >= effective_min && s_target == effective_min) {
+                    out.floor_clamped = true;
+                }
                 out.enable_admit_2hit = true;
             }
         }
@@ -347,14 +385,19 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
 
     char buf[512];
 
-    // 3. Stage 1 (Full-VRAM): monitor reactive VRAM pressure + proactive growth projection
+    // 3. Stage 1 (Full-VRAM): monitor reactive VRAM pressure + proactive growth & cutover-peak projection
     if (in.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM) {
         const int64_t hyst = std::max<int64_t>(0, in.hysteresis_bytes);
         const int64_t trigger_line = eff_reserve <= INT64_MAX - hyst ? eff_reserve + hyst : INT64_MAX;
         const bool reactive = (in.free_vram_bytes >= 0) && (in.free_vram_bytes < trigger_line);
         const int64_t headroom = (in.free_vram_bytes >= 0) ? std::max<int64_t>(0, in.free_vram_bytes - eff_reserve) : INT64_MAX;
-        const bool proactive = (in.free_vram_bytes >= 0) && (in.next_vmm_growth_bytes > 0) &&
-                               (in.next_vmm_growth_bytes > headroom);
+        // H5: Account for cutover peak (meta_pool + stage_buf allocated before tail VMM unmapping)
+        const int64_t peak_extra = std::max<int64_t>(0, in.cutover_peak_extra_bytes);
+        const bool proactive_growth = (in.free_vram_bytes >= 0) && (in.next_vmm_growth_bytes > 0) &&
+                                      (in.next_vmm_growth_bytes + peak_extra > headroom);
+        const bool proactive_peak   = (in.free_vram_bytes >= 0) && (peak_extra > 0) &&
+                                      (peak_extra > headroom);
+        const bool proactive = proactive_growth || proactive_peak;
 
         if (!reactive && !proactive) {
             out.next_stage = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
@@ -363,32 +406,49 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
             return out;
         }
 
-        // Host RAM 5 GiB hard safety gate (accumulated across all cards)
-        if (in.host_avail_bytes >= 0 &&
+        // H4: Host RAM 5 GiB hard safety gate — FAIL CLOSED when host_avail_bytes < 0 (unknown)!
+        if (in.host_avail_bytes < 0 ||
             (in.host_avail_bytes - in.host_pinned_committed_bytes - planned_pin) < in.host_floor_bytes) {
             out.next_stage      = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
             out.action          = LLAMA_KV_TIER_ACT_HOST_RAM_VETO;
             out.host_ram_vetoed = true;
-            snprintf(buf, sizeof(buf),
-                    "Stage 2 vetoed by host RAM floor: need %.0f MiB pinned (committed %.0f MiB), "
-                    "host avail %.0f MiB < %.0f MiB floor; staying in Stage 1",
-                    planned_pin / MiB, in.host_pinned_committed_bytes / MiB,
-                    in.host_avail_bytes / MiB, in.host_floor_bytes / MiB);
+            if (in.host_avail_bytes < 0) {
+                snprintf(buf, sizeof(buf),
+                        "Stage 2 vetoed (fail-closed): host MemAvailable unknown/unreadable; need %.0f MiB pinned; staying in Stage 1",
+                        planned_pin / MiB);
+            } else {
+                snprintf(buf, sizeof(buf),
+                        "Stage 2 vetoed by host RAM floor: need %.0f MiB pinned (committed %.0f MiB), "
+                        "host avail %.0f MiB < %.0f MiB floor; staying in Stage 1",
+                        planned_pin / MiB, in.host_pinned_committed_bytes / MiB,
+                        in.host_avail_bytes / MiB, in.host_floor_bytes / MiB);
+            }
             out.why = buf;
             return out;
         }
 
         compute_target_pool();
+        if (out.target_hot_units == 0) {
+            // H6: Explicitly reject completely infeasible VRAM budget (< 1 hot unit fits).
+            out.next_stage = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+            out.action     = LLAMA_KV_TIER_ACT_NONE;
+            out.why        = "Stage 2 cutover rejected: VRAM budget infeasible (cannot fit even 1 hot unit + metadata)";
+            return out;
+        }
         out.next_stage         = LLAMA_KV_TIER_STAGE2_CUTOVER;
         out.action             = LLAMA_KV_TIER_ACT_BEGIN_CUTOVER;
-        out.urgent_evac        = (in.free_vram_bytes >= 0 && in.free_vram_bytes < eff_reserve / 2) || proactive;
+        // H7: Only trigger urgent drain on true emergency (< eff_reserve/2) or repacked growth shortfall;
+        // ordinary reactive/proactive cutovers run bounded quanta!
+        out.urgent_evac        = (in.free_vram_bytes >= 0 && in.free_vram_bytes < eff_reserve / 2) ||
+                                 (!in.in_place_codec && in.next_vmm_growth_bytes > headroom);
         out.evac_quantum_bytes = std::max<int64_t>(1ll << 20, in.quantum_bytes);
         snprintf(buf, sizeof(buf),
-                "Stage 1 -> Stage 2 cutover (%s): free %.0f MiB vs trigger %.0f MiB; target %u hot units (%lld cells), stage %u units%s",
+                "Stage 1 -> Stage 2 cutover (%s): free %.0f MiB vs trigger %.0f MiB; target %u hot units (%lld cells), stage %u units%s%s",
                 proactive ? "proactive growth" : "reactive VRAM",
                 in.free_vram_bytes / MiB, trigger_line / MiB,
                 out.target_hot_units, (long long) out.target_hot_cells, out.stage_units,
-                out.enable_admit_2hit ? ", 2-hit admit ON" : "");
+                out.enable_admit_2hit ? ", 2-hit admit ON" : "",
+                out.budget_infeasible ? ", below hard floor" : "");
         out.why = buf;
         return out;
     }
@@ -403,8 +463,9 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
             return out;
         }
         const int64_t headroom = (in.free_vram_bytes >= 0) ? std::max<int64_t>(0, in.free_vram_bytes - eff_reserve) : INT64_MAX;
+        // H7: Only urgent-drain if VRAM is critically below eff_reserve/2 or repacked growth cannot fit in VMM.
         const bool urgent = (in.free_vram_bytes >= 0 && in.free_vram_bytes < eff_reserve / 2) ||
-                            (in.next_vmm_growth_bytes > 0 && in.next_vmm_growth_bytes > headroom);
+                            (!in.in_place_codec && in.next_vmm_growth_bytes > 0 && in.next_vmm_growth_bytes > headroom);
         out.next_stage         = LLAMA_KV_TIER_STAGE2_CUTOVER;
         out.action             = LLAMA_KV_TIER_ACT_STEP_CUTOVER;
         out.urgent_evac        = urgent;
@@ -445,6 +506,11 @@ const llama_kv_tier_config & llama_kv_tier_cfg();
 // Query live Linux /proc/meminfo MemAvailable in bytes (-1 if unavailable).
 int64_t llama_kv_tier_host_mem_available();
 
+// Process-wide serialized host RAM reservation gate (H4): prevents concurrent contexts from
+// double-spending the 5 GiB host RAM floor. Pass host_avail_override >= 0 for unit testing.
+bool llama_kv_tier_try_reserve_host_ram(int64_t bytes, int64_t floor_bytes, int64_t host_avail_override = -1);
+void llama_kv_tier_release_host_ram(int64_t bytes);
+
 // Query whether the device supports CUDA VMM tiered buffers, and build a single-device buffer type.
 // Designed to compose cleanly with Phase 1's ggml_backend_meta_buffer_type_from_simple once merged.
 bool llama_kv_tier_dev_vmm_available(ggml_backend_device * dev);
@@ -452,25 +518,28 @@ ggml_backend_buffer_type * llama_kv_tier_get_buffer_type(
         ggml_backend_device * dev, const llama_kv_tier_spec & spec);
 
 // Unified LSA/QSA importance-score plug-in: bind LSA unit-LSE or QSA indexer_score tensor to a tiered body.
+// `desc` (optional) supplies the SJ-KVaRN descriptor tensor for paged multi-user physical record translation.
 void llama_kv_tier_bind_scores(const ggml_tensor * scores, const ggml_tensor * body,
-        uint32_t score_unit_cells, uint32_t sink_cells = 0, bool paged = false);
+        uint32_t score_unit_cells, uint32_t sink_cells = 0, bool paged = false,
+        const ggml_tensor * desc = nullptr);
 
 // Per-KV-cache runtime manager driving Stage 1 -> Stage 2 -> Stage 3 and Stage 3 -> Stage 1 reset.
 class llama_kv_tier_runtime {
 public:
     struct entry {
-        ggml_backend_device * dev              = nullptr;
-        ggml_backend_buffer * buf              = nullptr;
+        ggml_backend_device * dev               = nullptr;
+        ggml_backend        * owning_be         = nullptr; // M1: per-device owning backend for multi-GPU sync
+        ggml_backend_buffer * buf               = nullptr;
         llama_kv_tier_spec    spec{};
-        uint32_t              n_layers         = 0;
-        uint32_t              total_records    = 0;
-        uint32_t              mapped_groups    = 0;
-        uint32_t              stage            = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
-        int64_t               baseline_free    = -1;
-        int64_t               total_vram       = 0;
+        uint32_t              n_layers          = 0;
+        uint32_t              total_records     = 0;
+        uint32_t              mapped_groups     = 0;
+        uint32_t              stage             = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+        int64_t               baseline_free     = -1;
+        int64_t               total_vram        = 0;
         int64_t               hot_ceiling_cells = 0;
-        int64_t               pinned_committed = 0;
-        bool                  host_veto_warned = false;
+        int64_t               pinned_committed  = 0;
+        bool                  host_veto_warned  = false;
     };
 
     ~llama_kv_tier_runtime();
@@ -482,14 +551,22 @@ public:
             const llama_kv_tier_spec & spec, uint32_t n_layers, uint32_t total_records,
             uint32_t initial_groups, int64_t hot_ceiling_cells = 0);
 
-    // Called at ubatch boundaries (prepare / update) outside graph capture.
-    void evaluate(int64_t kv_size_cells, int64_t n_kv_cells, uint32_t n_sealed_records,
+    // M1: Associate each physical CUDA device with its owning ggml_backend for stream-scoped sync.
+    void bind_backend(ggml_backend_device * dev, ggml_backend * be);
+
+    // B2: Called at ubatch boundaries (prepare / update) outside graph capture.
+    // Returns false if physical backing for `groups_needed` could NOT be secured (caller must reject ubatch!).
+    bool evaluate(int64_t kv_size_cells, int64_t n_kv_cells, uint32_t n_sealed_records,
             uint32_t groups_needed, uint32_t n_active_streams,
             int64_t keep_cur_cells, int64_t sinks_cells, int64_t window_cells,
-            ggml_backend * owning_be = nullptr);
+            ggml_backend * fallback_be = nullptr);
+
+    // B2: Allocation-time / seal-time backstop: verifies every Stage 1 buffer has at least `groups_needed` mapped
+    // (or is in Stage 2/3 with host_dev backing). Returns false if mapping fails!
+    bool ensure_groups(uint32_t groups_needed, ggml_backend * fallback_be = nullptr);
 
     // Called on llama_kv_cache::clear() to cleanly reset Stage 3/2 -> Stage 1 and free pinned RAM.
-    void reset(uint32_t initial_groups = 0, ggml_backend * owning_be = nullptr);
+    void reset(uint32_t initial_groups = 0, ggml_backend * fallback_be = nullptr);
 
 private:
     std::vector<entry> entries;

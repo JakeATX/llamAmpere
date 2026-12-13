@@ -27639,11 +27639,17 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_kv_tier_vmm_available") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_vmm_available;
     }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_first_ranges") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_first_ranges;
+    }
     if (strcmp(name, "ggml_backend_cuda_kv_tier_buffer_type") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_buffer_type;
     }
     if (strcmp(name, "ggml_backend_cuda_kv_tier_get_stats") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_get_stats;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_estimate_bytes") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_estimate_bytes;
     }
     if (strcmp(name, "ggml_backend_cuda_kv_tier_map_groups") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_map_groups;
@@ -27657,6 +27663,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_kv_tier_update_policy") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_update_policy;
     }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_shrink_slots") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_shrink_slots;
+    }
     if (strcmp(name, "ggml_backend_cuda_kv_tier_reset_to_stage1") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_reset_to_stage1;
     }
@@ -27665,6 +27674,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_kv_tier_test_resolve") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_test_resolve;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_test_capture_replay") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_test_capture_replay;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_test_seal_refresh") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_test_seal_refresh;
     }
     if (strcmp(name, "ggml_cuda_kv_tier_body") == 0) {
         return (void *) ggml_cuda_kv_tier_body;

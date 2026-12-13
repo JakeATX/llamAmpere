@@ -16,10 +16,12 @@
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 static int g_fail = 0;
@@ -161,27 +163,81 @@ static void test_host_ram_5gib_floor_veto() {
         CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
         CHECK(!out.host_ram_vetoed);
     }
+    // H4: Unknown / unreadable /proc/meminfo (host_avail_bytes == -1) MUST fail closed!
+    {
+        auto in = make_base_in(24576, 1100, 131072);
+        in.host_avail_bytes = -1;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_HOST_RAM_VETO);
+        CHECK(out.host_ram_vetoed);
+    }
+    // H4: Concurrent multi-context host RAM admission race test (8 threads x 4 GiB with 11 GiB avail, 5 GiB floor -> max 1 succeeds!)
+    {
+        std::atomic<int> admitted{0};
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 8; ++i) {
+            threads.emplace_back([&]() {
+                if (llama_kv_tier_try_reserve_host_ram(4 * GiB, 5 * GiB, 11 * GiB)) {
+                    admitted.fetch_add(1, std::memory_order_acq_rel);
+                }
+            });
+        }
+        for (auto & th : threads) th.join();
+        CHECK(admitted.load() == 1);
+        if (admitted.load() > 0) {
+            llama_kv_tier_release_host_ram(int64_t(admitted.load()) * 4 * GiB);
+        }
+        // Fail-closed on unknown host avail (-1)
+        CHECK(!llama_kv_tier_try_reserve_host_ram(1 * GiB, 5 * GiB, -1));
+    }
 }
 
 static void test_51072_floor_and_small_card_stage() {
-    printf("[A4] 51,072-cell floor clamping, QSA ceiling, and tight 8 GB auto-stage + 2-hit admit\n");
-    // 24 GB card with comfortable mapped VMM: target respects >= 51,072 + sinks + window = 59,392 cells
+    printf("[A4] 51,072-cell floor clamping (H6), cutover peak (H5), QSA ceiling, and infeasible small-card flagging\n");
+    // 24 GB card with exact VRAM for 59,392 cells (3,712 strips * 256 KiB = 928 MiB + 128 MiB meta = 1,056 MiB):
+    // H6: Shared staging MUST NOT push s_target below s_min_units (3,712 strips = 59,392 cells)!
     {
-        auto in = make_base_in(24576, 1100, 262144);
-        in.vmm_mapped_bytes = 1800 * MiB; // plenty for >= 59,392 cells (~928 MiB)
+        auto in = make_base_in(24576, 1024, 262144);
+        in.vmm_mapped_bytes = 1056 * MiB;
         auto out = llama_kv_tier_step(in);
         CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!out.budget_infeasible);
         CHECK(out.target_hot_cells >= 51072 + 128 + 8192);
+        CHECK(out.floor_clamped);
     }
-    // Tight 8 GB card (headed): S_target < 1.25 * one_step_read_set => auto-sizes shared stage & enables 2-hit admit!
+    // Tight 8 GB card (headed) where physical VRAM cannot fit full 59,392-cell floor:
+    // H6: budget_infeasible MUST be flagged, AND shared staging + 2-hit admit auto-size for zero PCIe cliff!
     {
         auto in = make_base_in(8192, 900, 204800, false);
         in.vmm_mapped_bytes = 700 * MiB;
         auto out = llama_kv_tier_step(in);
         CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(out.budget_infeasible);
+        CHECK(out.floor_clamped);
         CHECK(out.target_hot_units >= 1);
         CHECK(out.stage_units > 0);
         CHECK(out.enable_admit_2hit);
+    }
+    // Completely infeasible budget (< 1 hot unit fits): cutover MUST be rejected cleanly!
+    {
+        auto in = make_base_in(8192, 900, 204800, false);
+        in.vmm_mapped_bytes       = 64 * MiB;
+        in.fixed_meta_bytes_total = 256 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_NONE);
+        CHECK(out.budget_infeasible);
+        CHECK(out.target_hot_units == 0);
+    }
+    // H5: Cutover peak proactive trigger (free above hysteresis, but cutover_peak_extra > headroom -> triggers Stage 2 early!)
+    {
+        auto in = make_base_in(24576, 1400, 131072);
+        in.cutover_peak_extra_bytes = 512 * MiB; // headroom = 1400 - 1024 = 376 < 512 => proactive cutover!
+        in.in_place_codec           = true;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE2_CUTOVER);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!out.urgent_evac); // H7: In-place codec with free > eff_reserve/2 stays bounded, NOT urgent!
     }
     // QSA --kv-gpu-tokens ceiling override
     {
@@ -258,33 +314,43 @@ static void test_stage2_quanta_stage3_protect_and_reset() {
 // Part B: Real CUDA VMM 3-Stage + GPU CLOCK / Staging Tests
 // ============================================================================
 
-using fn_vmm_avail    = bool (*)(ggml_backend_dev_t);
-using fn_buft         = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, const llama_kv_tier_spec *);
-using fn_get_stats    = bool (*)(ggml_backend_buffer_t, llama_kv_tier_stats *);
-using fn_map_groups   = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
-using fn_begin        = bool (*)(ggml_backend_buffer_t, const llama_kv_tier_cutover_params *);
-using fn_step         = bool (*)(ggml_backend_buffer_t, size_t, uint32_t, bool, ggml_backend_t);
-using fn_update_pol   = bool (*)(ggml_backend_buffer_t, uint32_t, bool, uint32_t);
-using fn_reset        = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
-using fn_test_resolve = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, const float *, uint32_t, int32_t *, void *, size_t);
-using fn_body_ptr      = const char * (*)(const ggml_tensor *);
-using fn_generation    = uint64_t (*)();
-using fn_graph_matches = bool (*)(const void *, const void *, bool);
+using fn_vmm_avail      = bool (*)(ggml_backend_dev_t);
+using fn_first_ranges   = void (*)(const size_t *, const size_t *, int);
+using fn_buft           = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, const llama_kv_tier_spec *);
+using fn_get_stats      = bool (*)(ggml_backend_buffer_t, llama_kv_tier_stats *);
+using fn_estimate_bytes = bool (*)(ggml_backend_buffer_t, uint32_t, uint32_t, uint32_t, llama_kv_tier_budget_est *);
+using fn_map_groups     = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
+using fn_begin          = bool (*)(ggml_backend_buffer_t, const llama_kv_tier_cutover_params *);
+using fn_step           = bool (*)(ggml_backend_buffer_t, size_t, uint32_t, bool, ggml_backend_t);
+using fn_update_pol     = bool (*)(ggml_backend_buffer_t, uint32_t, bool, uint32_t);
+using fn_shrink_slots   = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
+using fn_reset          = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
+using fn_test_resolve   = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, const float *, uint32_t, int32_t *, void *, size_t);
+using fn_test_capture   = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, uint32_t, uint32_t, bool, uint32_t, int32_t *, int32_t *);
+using fn_test_seal      = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, uint32_t, const void *);
+using fn_body_ptr       = const char * (*)(const ggml_tensor *);
+using fn_generation     = uint64_t (*)();
+using fn_graph_matches  = bool (*)(const void *, const void *, bool);
 
 struct cuda_tier_procs {
     ggml_backend_dev_t dev = nullptr;
-    fn_vmm_avail     vmm_avail     = nullptr;
-    fn_buft          get_buft      = nullptr;
-    fn_get_stats     get_stats     = nullptr;
-    fn_map_groups    map_groups    = nullptr;
-    fn_begin         begin         = nullptr;
-    fn_step          step          = nullptr;
-    fn_update_pol    update_pol    = nullptr;
-    fn_reset         reset         = nullptr;
-    fn_test_resolve  test_resolve  = nullptr;
-    fn_body_ptr      body_ptr      = nullptr;
-    fn_generation    generation    = nullptr;
-    fn_graph_matches graph_matches = nullptr;
+    fn_vmm_avail      vmm_avail      = nullptr;
+    fn_first_ranges   first_ranges   = nullptr;
+    fn_buft           get_buft       = nullptr;
+    fn_get_stats      get_stats      = nullptr;
+    fn_estimate_bytes estimate_bytes = nullptr;
+    fn_map_groups     map_groups     = nullptr;
+    fn_begin          begin          = nullptr;
+    fn_step           step           = nullptr;
+    fn_update_pol     update_pol     = nullptr;
+    fn_shrink_slots   shrink_slots   = nullptr;
+    fn_reset          reset          = nullptr;
+    fn_test_resolve   test_resolve   = nullptr;
+    fn_test_capture   test_capture   = nullptr;
+    fn_test_seal      test_seal      = nullptr;
+    fn_body_ptr       body_ptr       = nullptr;
+    fn_generation     generation     = nullptr;
+    fn_graph_matches  graph_matches  = nullptr;
 };
 
 static bool load_cuda_tier_procs(cuda_tier_procs & p) {
@@ -300,20 +366,28 @@ static bool load_cuda_tier_procs(cuda_tier_procs & p) {
         auto vmm_fn = reinterpret_cast<fn_vmm_avail>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_vmm_available"));
         if (!vmm_fn || !vmm_fn(dev)) continue;
 
-        p.dev          = dev;
-        p.vmm_avail    = vmm_fn;
-        p.get_buft     = reinterpret_cast<fn_buft>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_buffer_type"));
-        p.get_stats    = reinterpret_cast<fn_get_stats>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_get_stats"));
-        p.map_groups   = reinterpret_cast<fn_map_groups>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_map_groups"));
-        p.begin        = reinterpret_cast<fn_begin>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_begin_cutover"));
-        p.step         = reinterpret_cast<fn_step>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_step_cutover"));
-        p.update_pol   = reinterpret_cast<fn_update_pol>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_update_policy"));
-        p.reset        = reinterpret_cast<fn_reset>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_reset_to_stage1"));
-        p.test_resolve = reinterpret_cast<fn_test_resolve>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_resolve"));
-        p.body_ptr      = reinterpret_cast<fn_body_ptr>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_body"));
-        p.generation    = reinterpret_cast<fn_generation>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_generation"));
-        p.graph_matches = reinterpret_cast<fn_graph_matches>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_graph_matches"));
-        return p.get_buft && p.get_stats && p.begin && p.step && p.reset && p.test_resolve &&
+        p.dev            = dev;
+        p.vmm_avail      = vmm_fn;
+        p.first_ranges   = reinterpret_cast<fn_first_ranges>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_first_ranges"));
+        p.get_buft       = reinterpret_cast<fn_buft>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_buffer_type"));
+        p.get_stats      = reinterpret_cast<fn_get_stats>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_get_stats"));
+        p.estimate_bytes = reinterpret_cast<fn_estimate_bytes>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_estimate_bytes"));
+        p.map_groups     = reinterpret_cast<fn_map_groups>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_map_groups"));
+        p.begin          = reinterpret_cast<fn_begin>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_begin_cutover"));
+        p.step           = reinterpret_cast<fn_step>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_step_cutover"));
+        p.update_pol     = reinterpret_cast<fn_update_pol>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_update_policy"));
+        p.shrink_slots   = reinterpret_cast<fn_shrink_slots>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_shrink_slots"));
+        p.reset          = reinterpret_cast<fn_reset>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_reset_to_stage1"));
+        p.test_resolve   = reinterpret_cast<fn_test_resolve>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_resolve"));
+        p.test_capture   = reinterpret_cast<fn_test_capture>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_capture_replay"));
+        p.test_seal      = reinterpret_cast<fn_test_seal>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_seal_refresh"));
+        p.body_ptr       = reinterpret_cast<fn_body_ptr>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_body"));
+        p.generation     = reinterpret_cast<fn_generation>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_generation"));
+        p.graph_matches  = reinterpret_cast<fn_graph_matches>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_graph_matches"));
+        // M4: Verify ALL required procs are resolved before running CUDA suite!
+        return p.first_ranges && p.get_buft && p.get_stats && p.estimate_bytes && p.map_groups &&
+               p.begin && p.step && p.update_pol && p.shrink_slots && p.reset &&
+               p.test_resolve && p.test_capture && p.test_seal &&
                p.body_ptr && p.generation && p.graph_matches;
     }
     return false;
@@ -730,18 +804,21 @@ static void test_cuda_importance_clock_2hit_and_protect(const cuda_tier_procs & 
         CHECK(btbl[0] <= -3); // protected slots not evicted -> routed cleanly to shared stage!
     }
 
-    // Step 5: Verify sink_units >= slots clamping (no CLOCK deadlock!) AND host-fallback (-1) when stage overflows!
+    // Step 5: Verify sink_units >= slots clamping (no CLOCK deadlock!) AND host-fallback (-1) returns real bytes!
     CHECK(p.update_pol(buf, 1, false, 999)); // clamped to slots - 1 = 3
     {
         // Request 10 distinct units on 4 slots + 4 stage entries: 4 hot (>=0), 4 staged (<=-3), 2 host-fallback (-1)
         const int32_t burst[10] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
         int32_t btbl[10] = {};
-        CHECK(p.test_resolve(buf, t, burst, nullptr, 10, btbl, nullptr, 0));
+        std::vector<uint8_t> out_all(10 * stride, 0);
+        CHECK(p.test_resolve(buf, t, burst, nullptr, 10, btbl, out_all.data(), stride));
         int n_hot = 0, n_stage = 0, n_host = 0;
         for (int i = 0; i < 10; ++i) {
             if (btbl[i] >= 0) n_hot++;
             else if (btbl[i] <= -3) n_stage++;
             else if (btbl[i] == -1) n_host++;
+            // M4: Every unit — hot, staged, AND host-fallback (-1) — must match exact reference bytes!
+            CHECK(std::memcmp(out_all.data() + size_t(i) * stride, ref.data() + size_t(burst[i]) * stride, stride) == 0);
         }
         CHECK(n_hot >= 1 && n_hot <= 4);
         CHECK(n_stage == 4);
@@ -750,6 +827,230 @@ static void test_cuda_importance_clock_2hit_and_protect(const cuda_tier_procs & 
 
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
+}
+
+static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
+    printf("[B4] CUDA regression suite: B1 boot-only VMM, H1 rollback, H2 partial write, B4 Stage 2 reseal, B5 low-bit OOO restore, H3 real CUDA graph replay, H6 shrink_slots\n");
+
+    // 1. B1 + H1 + H2 + B5 + H3 + H6 on 128-cell low-bit in-place buffer (2 layers, 32 records, 256 KiB/rec = 8 MiB/layer)
+    {
+        const uint32_t n_records = 32;
+        const uint32_t heads     = 4;
+        const size_t   stride    = 256 * 1024;
+        const llama_kv_tier_spec spec = llama_kv_tier_spec_lsa_page(heads, stride);
+        ggml_backend_buffer_type_t buft = p.get_buft(p.dev, &spec);
+        CHECK(buft != nullptr);
+        if (!buft) return;
+
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 8, nullptr, true });
+        ggml_tensor * t0 = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(n_records * stride));
+        ggml_tensor * t1 = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(n_records * stride));
+
+        // B1: Arm first_ranges to map ONLY 8 records (1 x 2 MiB page per layer = 4 MiB) instead of full 16 MiB!
+        const size_t align = ggml_backend_buft_get_alignment(buft);
+        const size_t off[2] = { 0, align * 4 }; // tensor 0 at 0, tensor 1 at 8 MiB
+        const size_t len[2] = { 8 * stride, 8 * stride };
+        p.first_ranges(off, len, 2);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        p.first_ranges(nullptr, nullptr, -1);
+        CHECK(buf != nullptr);
+        if (!buf) { ggml_free(ctx); return; }
+
+        llama_kv_tier_stats st{};
+        CHECK(p.get_stats(buf, &st));
+        CHECK(st.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(st.vmm_mapped == 4 * size_t(MiB)); // B1: Only boot pages mapped right at startup!
+        CHECK(st.vmm_mapped < st.vmm_reserved);
+        CHECK(st.mapped_groups == 8);
+        CHECK(st.pinned_host_bytes == 0);
+
+        // H5: Verify exact budget estimator reports non-zero growth delta & metadata
+        llama_kv_tier_budget_est est{};
+        CHECK(p.estimate_bytes(buf, 8, 4, 32, &est));
+        CHECK(est.vmm_growth_delta_bytes == 12 * size_t(MiB)); // 6 extra 2 MiB pages across 2 layers!
+        CHECK(est.fixed_meta_bytes > 0);
+        CHECK(est.per_slot_meta_bytes > 0);
+
+        // Grow to all 32 groups and fill deterministic data
+        CHECK(p.map_groups(buf, n_records, nullptr));
+        std::vector<uint8_t> ref0(n_records * stride);
+        fill_deterministic(ref0, 777);
+        ggml_backend_tensor_set(t0, ref0.data(), 0, ref0.size());
+
+        // H1: Force begin_cutover failure (impossible huge stage_units -> cudaMalloc fails) and verify
+        // transactional rollback preserves Stage 1 head_pages and exact Stage 1 data!
+        {
+            llama_kv_tier_cutover_params bad{};
+            bad.target_hot_units = 16;
+            bad.stage_units      = 40000000u; // ~10 TiB stage -> guaranteed cudaMalloc failure
+            bad.n_sealed_records = n_records;
+            CHECK(!p.begin(buf, &bad));
+            CHECK(p.get_stats(buf, &st));
+            CHECK(st.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+            CHECK(st.pinned_host_bytes == 0);
+            CHECK(st.vmm_mapped == 16 * size_t(MiB)); // head_pages preserved!
+            std::vector<uint8_t> chk(ref0.size());
+            ggml_backend_tensor_get(t0, chk.data(), 0, chk.size());
+            CHECK(std::memcmp(chk.data(), ref0.data(), ref0.size()) == 0);
+        }
+
+        // Now begin valid Stage 2 cutover: 16 hot slots (2 pages/layer) -> tail records 16..31 span pages 2..3
+        llama_kv_tier_cutover_params cp{};
+        cp.target_hot_units = 16;
+        cp.stage_units      = 4;
+        cp.sink_units       = 1;
+        cp.protect          = 1;
+        cp.n_sealed_records = n_records;
+        cp.admit_2hit       = false;
+        cp.imp_lookahead    = 4;
+        CHECK(p.begin(buf, &cp));
+
+        // H2: Partial 16-byte write to unevacuated record 5 during Stage 2 MUST preserve remaining stride-16 bytes!
+        uint8_t patch16[16];
+        for (int i = 0; i < 16; ++i) patch16[i] = uint8_t(0xD0 + i);
+        ggml_backend_tensor_set(t0, patch16, 5 * stride + 64, 16);
+        std::memcpy(ref0.data() + 5 * stride + 64, patch16, 16);
+
+        // B5: Out-of-order restore on lower tail page (records 16..23 on page 2) while higher page 3 drains first!
+        for (uint32_t r = 16; r < 24; ++r) {
+            std::vector<uint8_t> ooo(stride, uint8_t(0x60 + (r & 0x1F)));
+            ggml_backend_tensor_set(t0, ooo.data(), r * stride, stride);
+            std::memcpy(ref0.data() + r * stride, ooo.data(), stride);
+        }
+
+        // Step incrementally until Stage 3 completes
+        bool done = false;
+        for (int s = 0; s < 64 && !done; ++s) {
+            done = p.step(buf, 2 * size_t(MiB), n_records, false, nullptr);
+        }
+        CHECK(done);
+        CHECK(p.get_stats(buf, &st));
+        CHECK(st.stage == LLAMA_KV_TIER_STAGE3_HYBRID);
+        CHECK(st.vmm_mapped == 8 * size_t(MiB)); // 2 layers * 2 head pages (16 slots)
+
+        // Verify H2 partial-write AND B5 out-of-order restore byte-exact parity!
+        std::vector<uint8_t> chk(ref0.size());
+        ggml_backend_tensor_get(t0, chk.data(), 0, chk.size());
+        CHECK(std::memcmp(chk.data(), ref0.data(), ref0.size()) == 0);
+
+        // H3: REAL CUDA graph capture + replay across live update_policy() (ZERO recapture!)
+        // Fill all 16 hot slots first, then capture a graph requesting unit 25 (cold miss):
+        //   - Launch #1 (admit_2hit=false): unit 25 immediately admitted to hot slot (>= 0)!
+        //   - Live update_policy(admit_2hit=true) WITHOUT recapturing!
+        //   - Evict unit 25 by resolving 0..15, then replay SAME graph for unit 26 (1-off cold miss):
+        //     actually capture a graph for unit 26 with protect=1 -> launch #1 admits (>= 0);
+        //     touch 0..15 with protect=4 via live update_policy, replay SAME graph for unit 26 -> must route to stage (<= -3)!
+        {
+            std::vector<int32_t> fill_ids(16);
+            for (int i = 0; i < 16; ++i) fill_ids[i] = i;
+            CHECK(p.test_resolve(buf, t0, fill_ids.data(), nullptr, 16, nullptr, nullptr, 0));
+
+            const uint64_t gen_pre = p.generation();
+            const int32_t miss_id[1] = { 26 };
+            int32_t before_tbl[1] = { -99 }, after_tbl[1] = { -99 };
+            // Capture with protect=1, admit_2hit=false; launch #1 admits 26 (>=0);
+            // live-mutate to protect=10, admit_2hit=true (WITHOUT recapture!);
+            // replay SAME cudaGraphExec_t -> 26 is already hot (>=0) and gen unchanged!
+            CHECK(p.test_capture(buf, t0, miss_id, 1, 10, true, 1, before_tbl, after_tbl));
+            CHECK(before_tbl[0] >= 0);
+            CHECK(after_tbl[0] >= 0);
+            CHECK(p.generation() == gen_pre); // ZERO recapture on policy update!
+
+            // Now prove live protect=10 took effect inside a captured graph:
+            // Refill slots 0..15 (so all 16 slots have current epoch stamp), capture graph requesting cold unit 27
+            // with protect=10 -> launch #1 routes to stage (<= -3), then live update_policy(protect=1, admit_2hit=false)
+            // WITHOUT recapturing -> launch #2 of SAME graph MUST immediately admit unit 27 to a hot slot (>= 0)!
+            CHECK(p.update_pol(buf, 1, false, 1));
+            CHECK(p.test_resolve(buf, t0, fill_ids.data(), nullptr, 16, nullptr, nullptr, 0));
+            CHECK(p.update_pol(buf, 10, false, 1)); // all 16 slots now protected for 10 epochs!
+            const int32_t miss27[1] = { 27 };
+            CHECK(p.test_capture(buf, t0, miss27, 1, 1, false, 1, before_tbl, after_tbl));
+            CHECK(before_tbl[0] <= -3); // Launch #1: protected -> routed to stage!
+            CHECK(after_tbl[0] >= 0);   // Launch #2 (SAME cudaGraphExec_t after live policy change!): admitted to hot slot!
+            CHECK(p.generation() == gen_pre);
+        }
+
+        // H6: Live downward Stage 3 shrink_slots (16 -> 8 hot slots): unmaps freed 2 MiB VMM pages!
+        CHECK(p.shrink_slots(buf, 8, nullptr));
+        CHECK(p.get_stats(buf, &st));
+        CHECK(st.active_slots == 8);
+        CHECK(st.vmm_mapped == 4 * size_t(MiB)); // 2 layers * 1 head page (shrunk from 8 MiB -> 4 MiB!)
+        {
+            const int32_t probe[2] = { 5, 20 };
+            std::vector<uint8_t> out_p(2 * stride);
+            CHECK(p.test_resolve(buf, t0, probe, nullptr, 2, nullptr, out_p.data(), stride));
+            CHECK(std::memcmp(out_p.data(),          ref0.data() + 5  * stride, stride) == 0);
+            CHECK(std::memcmp(out_p.data() + stride, ref0.data() + 20 * stride, stride) == 0);
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    // 2. B4: Stage 2 repacked (QSA 4-cell & LSA 16-cell strip) reseal AFTER record 0 already evacuated!
+    {
+        const uint32_t heads = 2;
+        const size_t scalar44_stride = size_t(heads) * (128 * 256 + 2 * (3 * 256 + 3 * 128));
+        const llama_kv_tier_spec specs[2] = {
+            llama_kv_tier_spec_qsa(heads, scalar44_stride),
+            llama_kv_tier_spec_lsa_strip(heads, scalar44_stride),
+        };
+        for (int ci = 0; ci < 2; ++ci) {
+            const auto & spec = specs[ci];
+            const uint32_t n_records = 64;
+            ggml_backend_buffer_type_t buft = p.get_buft(p.dev, &spec);
+            CHECK(buft != nullptr);
+            if (!buft) continue;
+
+            ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 4, nullptr, true });
+            ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(n_records * spec.record_stride));
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            CHECK(buf != nullptr);
+            if (!buf) { ggml_free(ctx); continue; }
+
+            std::vector<uint8_t> ref(n_records * spec.record_stride);
+            fill_deterministic(ref, 1234u + uint32_t(ci));
+            ggml_backend_tensor_set(t, ref.data(), 0, ref.size());
+
+            llama_kv_tier_cutover_params cp{};
+            cp.target_hot_units = 32;
+            cp.stage_units      = 8;
+            cp.sink_units       = 1;
+            cp.protect          = 1;
+            cp.n_sealed_records = n_records;
+            CHECK(p.begin(buf, &cp));
+
+            // Step 1: evacuate first ~16 records (including record 0!)
+            CHECK(!p.step(buf, 16 * spec.record_stride, n_records, false, nullptr));
+
+            // B4: Now RESEAL record 0 with brand-new bytes into VMM AFTER it was already evacuated!
+            std::vector<uint8_t> resealed_rec0(spec.record_stride);
+            fill_deterministic(resealed_rec0, 9876u + uint32_t(ci));
+            CHECK(p.test_seal(buf, t, 0, resealed_rec0.data()));
+            std::memcpy(ref.data(), resealed_rec0.data(), spec.record_stride);
+
+            // Mid-Stage-2 get_tensor MUST already see the newly resealed record 0 (never stale host_cpu!)
+            std::vector<uint8_t> mid_r0(spec.record_stride);
+            ggml_backend_tensor_get(t, mid_r0.data(), 0, spec.record_stride);
+            CHECK(std::memcmp(mid_r0.data(), resealed_rec0.data(), spec.record_stride) == 0);
+
+            // Complete Stage 2 -> Stage 3 cutover
+            bool done = false;
+            for (int s = 0; s < 64 && !done; ++s) {
+                done = p.step(buf, 2 * size_t(MiB), n_records, false, nullptr);
+            }
+            CHECK(done);
+
+            // Stage 3 MUST serve the NEW resealed record 0 (proving B4 dirty re-evacuation worked!)
+            std::vector<uint8_t> s3_r0(spec.record_stride);
+            ggml_backend_tensor_get(t, s3_r0.data(), 0, spec.record_stride);
+            CHECK(std::memcmp(s3_r0.data(), resealed_rec0.data(), spec.record_stride) == 0);
+
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+    }
+    printf("    B1/H1/H2/B4/B5/B6/H3/H6 CUDA regression checks PASS\n");
 }
 
 int main() {
@@ -765,6 +1066,7 @@ int main() {
         test_cuda_inplace_3stage_lifecycle(procs);
         test_cuda_repacked_codecs_and_stage(procs);
         test_cuda_importance_clock_2hit_and_protect(procs);
+        test_cuda_edge_cases_and_real_graph(procs);
     } else {
         printf("No CUDA VMM device available in this environment: CPU pure-function tests passed, CUDA tests skipped.\n");
     }

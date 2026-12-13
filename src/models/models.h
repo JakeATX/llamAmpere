@@ -3091,7 +3091,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor ** rows_packed,
                         int32_t   sel_group,
                             int   il,
-                           bool   skip_store = false);
+                           bool   skip_store = false,
+              const ggml_tensor * sj_desc = nullptr);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,

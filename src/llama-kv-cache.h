@@ -683,7 +683,8 @@ public:
     ggml_backend_t                                  elastic_be = nullptr; // fork (ELASTICMEM): owning CUDA backend for stream-scoped map/unmap
     bool               kv_tier_on() const     { return kv_tier.active(); }
     ggml_backend_dev_t kv_tier_device() const { return kv_tier.active() ? kv_tier.get_entries()[0].dev : nullptr; }
-    ggml_backend_t     kv_tier_be = nullptr;  // owning CUDA backend for stream-scoped KV-tier VMM sync/unmap
+    void               kv_tier_bind_backend(ggml_backend_dev_t dev, ggml_backend_t be) { kv_tier.bind_backend(dev, be); }
+    ggml_backend_t     kv_tier_be = nullptr;  // fallback owning CUDA backend for stream-scoped KV-tier VMM sync/unmap
     // fork (WIN0LOAN, LLAMA_ELASTIC_KV_MU=1): the shared record pool of several slots in the VMM buffer. Records go out
     // lowest id first, so the ones in use sit below elastic_records_hw(); the context keeps the pages of the records
     // below the high-water mark plus one call's worth mapped, never fewer than LLAMA_ELASTIC_KV_MU_PCT % (default 80)
@@ -785,9 +786,12 @@ private:
     // fork (SWA-GROW): the cells kept at n_new and where they go; false if they do not fit (or a K shift is pending)
     bool swa_plan(uint32_t n_new, std::vector<uint32_t> & keep, std::vector<uint32_t> & dst, bool & same) const;
 
-    void elastic_init(); // after the buffers are allocated
-    void kv_tier_init(); // Dynamic Tiered KV Cache (LLAMA_KV_TIER=auto, opt-in)
-    void kv_tier_evaluate_live();
+    void     elastic_init(); // after the buffers are allocated
+    void     kv_tier_init(); // Dynamic Tiered KV Cache (LLAMA_KV_TIER=auto, opt-in)
+    bool     kv_tier_evaluate_live(uint32_t min_groups_needed = 0);
+    bool     kv_tier_require_groups(uint32_t g);
+    uint32_t kv_tier_boot_groups() const;
+    size_t   kv_tier_boot_mapped_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const;
     llama_kv_tier_runtime kv_tier;
     struct kv_tier_pending_info {
         ggml_backend_dev_t dev = nullptr;
