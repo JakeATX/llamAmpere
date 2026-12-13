@@ -8,7 +8,6 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
-#include "ggml-backend-meta.h"
 
 #include <cmath>
 #include <cstdio>
