@@ -18236,6 +18236,8 @@ size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * ds
     if (!slot->ev || !gpu_be) {
         return 0;
     }
+    // [HYDRA] keep mirrored-read routing to seq_id's owning card alive across writer lifetime / deferred copies
+    llama_hydra_read_dev_guard hydra_read_guard(llama_hydra_active(model) ? seq_id : -1);
     llama_io_write_async io((uint8_t *) ggml_backend_buffer_get_base(slot->buf), size, backend_of,
             [this]() { ggml_backend_sched_synchronize(sched.get()); });
     try {
@@ -18287,6 +18289,8 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
         return capture.blob_size();
     }
 
+    // [HYDRA] keep mirrored-read routing to seq_id's owning card alive across io_dev->finish() and ~llama_io_write_host()
+    llama_hydra_read_dev_guard hydra_read_guard(llama_hydra_active(model) ? seq_id : -1);
     llama_io_write_device * io_dev = nullptr;
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
@@ -18887,6 +18891,8 @@ size_t llama_context::state_seq_save_file(llama_seq_id        seq_id,
     file.write_raw(tokens, sizeof(llama_token) * n_token_count);
 
     // save the context state using stream saving
+    // [HYDRA] keep mirrored-read routing to seq_id's owning card alive across writer lifetime
+    llama_hydra_read_dev_guard hydra_read_guard(llama_hydra_active(model) ? seq_id : -1);
     llama_io_write_file io(&file);
     state_seq_write_data(io, seq_id, flags);
 

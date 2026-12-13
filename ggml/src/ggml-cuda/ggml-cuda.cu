@@ -26231,7 +26231,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         const auto * src = op->src[i];
         if (src && src->buffer && ggml_backend_buft_is_cuda_qsa_raw_host(src->buffer->buft) &&
             (src->buffer->buft->device != dev || !(ggml_op_is_empty(op->op) ||
-             (i == 0 && (op->op == GGML_OP_GET_ROWS || op->op == GGML_OP_SET_ROWS || op->op == GGML_OP_QSA_POOL_UPDATE))))) {
+             (i == 0 && (op->op == GGML_OP_GET_ROWS || op->op == GGML_OP_QSA_POOL_UPDATE)) ||
+             (i == 2 && op->op == GGML_OP_SET_ROWS)))) {
             return false; // never stream the mapped history: only named rows cross the bus
         }
         if (src && src->buffer && (ggml_cuda_qsa_resident_is_buft(src->buffer->buft) || ggml_cuda_kv_tier_is_buft(src->buffer->buft))) {

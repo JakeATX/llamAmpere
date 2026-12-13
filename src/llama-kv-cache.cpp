@@ -277,6 +277,20 @@ ggml_type llama_kv_cache_turbo_layer_adaptive_type_v(
     return type_v;
 }
 
+static bool llama_buft_is_meta_host(ggml_backend_buffer_type_t buft) {
+    const size_t n_sub = ggml_backend_meta_buft_n_bufts(buft);
+    if (n_sub == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < n_sub; ++i) {
+        ggml_backend_buffer_type_t sbuft = ggml_backend_meta_buft_simple_buft(buft, i);
+        if (sbuft == nullptr || !ggml_backend_buft_is_host(sbuft)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static thread_local bool g_kv_rot_drafter = false;
 llama_kv_rot_drafter_scope::llama_kv_rot_drafter_scope(bool on) : prev(g_kv_rot_drafter) { g_kv_rot_drafter = on; }
 llama_kv_rot_drafter_scope::~llama_kv_rot_drafter_scope() { g_kv_rot_drafter = prev; }
@@ -1249,11 +1263,38 @@ llama_kv_cache::llama_kv_cache(
             dev_name = ggml_backend_dev_name(dev);
 
             if (k_host_mapped) {
-                // the device reads and writes rows in place; a device without mapping keeps them in plain host memory
+                // the device reads and writes rows in place; a device without mapping keeps them in plain host memory.
+                // Under -sm tensor (meta device), wrap each simple device's mapped pinned host buffer type into a
+                // meta buffer type so raw writes and fused QSA pool updates stay on-device with zero CPU-GPU splits.
+                // Kill switch: LLAMA_QSA_RAW_META=0 restores plain host CPU fallback on meta devices.
                 using mapped_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
-                auto * get_type = reinterpret_cast<mapped_type_fn>(ggml_backend_reg_get_proc_address(
-                    ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_qsa_raw_host_buffer_type"));
-                auto * mapped = get_type ? get_type(dev) : nullptr;
+                ggml_backend_buffer_type_t mapped = nullptr;
+                const size_t n_meta_devs = ggml_backend_meta_dev_n_devs(dev);
+                const char * e_meta_raw  = std::getenv("LLAMA_QSA_RAW_META");
+                const bool allow_meta_raw = (e_meta_raw == nullptr || std::atoi(e_meta_raw) != 0);
+                if (n_meta_devs > 0 && allow_meta_raw) {
+                    std::vector<ggml_backend_buffer_type_t> simple_bufts;
+                    simple_bufts.reserve(n_meta_devs);
+                    bool ok = true;
+                    for (size_t d = 0; d < n_meta_devs; ++d) {
+                        ggml_backend_dev_t sdev = ggml_backend_meta_dev_simple_dev(dev, d);
+                        auto * s_get = sdev ? reinterpret_cast<mapped_type_fn>(ggml_backend_reg_get_proc_address(
+                            ggml_backend_dev_backend_reg(sdev), "ggml_backend_cuda_qsa_raw_host_buffer_type")) : nullptr;
+                        ggml_backend_buffer_type_t sbuft = s_get ? s_get(sdev) : nullptr;
+                        if (!sbuft) {
+                            ok = false;
+                            break;
+                        }
+                        simple_bufts.push_back(sbuft);
+                    }
+                    if (ok) {
+                        mapped = ggml_backend_meta_buffer_type_from_simple(dev, simple_bufts.data(), n_meta_devs);
+                    }
+                } else if (n_meta_devs == 0) {
+                    auto * get_type = reinterpret_cast<mapped_type_fn>(ggml_backend_reg_get_proc_address(
+                        ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_qsa_raw_host_buffer_type"));
+                    mapped = get_type ? get_type(dev) : nullptr;
+                }
                 buft = mapped ? mapped : ggml_backend_cpu_buffer_type();
                 dev_name = ggml_backend_buft_name(buft);
             }
@@ -2646,7 +2687,7 @@ llama_kv_cache::llama_kv_cache(
                 auto & c = item.ctx;
                 ggml_backend_dev_t bdev = ggml_backend_buft_get_device(b);
                 if ((bdev == sdev || (is_meta && bdev == dev)) && !ggml_backend_buft_is_host(b) &&
-                        !llama_buft_is_split_body(b)) {
+                        !llama_buft_is_meta_host(b) && !llama_buft_is_split_body(b)) {
                     in.other_bytes += (int64_t) ggml_backend_alloc_ctx_tensors_from_buft_size(c.get(), b);
                 }
             }
@@ -2958,7 +2999,7 @@ llama_kv_cache::llama_kv_cache(
         for (auto & item : alloc_list) {
             auto * buft = item.buft;
             auto & ctx  = item.ctx;
-            if (!ggml_backend_buft_is_meta(buft)) { continue; }
+            if (!ggml_backend_buft_is_meta(buft) || llama_buft_is_meta_host(buft)) { continue; }
             if (llama_buft_is_kv_tier(buft)) {
                 // Dynamic Tiered KV (Meta-wrapped CUDA_KV_Tier_*): charge actual per-card Stage 1 boot-mapped VMM bytes,
                 // not the full logical virtual reservation (mirrors memory_breakdown() no_alloc accounting).
@@ -4889,6 +4930,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
                     if (!t->view_src) ret[ggml_backend_dev_buffer_type(dev)] += device_bytes(buft, t);
                 }
             }
+        } else if (llama_buft_is_meta_host(buft)) {
+            // Host-backed Meta buffer (e.g. Meta(CUDA0_QSA_Raw_Host, CUDA1_QSA_Raw_Host)): consumes 0 VRAM,
+            // only pinned host RAM across its simple devices.
+            const size_t n_sub = ggml_backend_meta_buft_n_bufts(buft);
+            const size_t slice_bytes = ctxs_bufs.no_alloc
+                ? ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft)
+                : ggml_backend_buffer_get_size(buf.get());
+            ret[ggml_backend_cpu_buffer_type()] += n_sub * slice_bytes;
         } else if (ctxs_bufs.no_alloc) {
             GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) == nullptr);
             // fork (ELASTICMEM): in no_alloc mode (fit), count the paged shared elastic record pool at its boot share
