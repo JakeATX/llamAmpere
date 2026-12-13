@@ -455,7 +455,7 @@ bool test_fa_lse_comp_merge(ggml_backend_dev_t devs[2]) {
 
         const float scale = 1.0f / std::sqrt((float) D);
         ggml_tensor * fa = ggml_flash_attn_ext(ctx_gf, t_q, t_k, t_v, t_mk, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(fa, GGML_PREC_F32);
+        ggml_prec_set_acc(fa, GGML_PREC_F32);
         // Compute-buffer leaf lsa_lse-0 (op=NONE) written by FLASH_ATTN_EXT, split on axis 0
         ggml_tensor * lse = ggml_new_tensor_3d(ctx_gf, GGML_TYPE_F32, H, T, 1);
         ggml_set_name(lse, "lsa_lse-0");
