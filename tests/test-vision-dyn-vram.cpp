@@ -11,6 +11,8 @@
 //   (d) Verifies active prompt KV preservation after borrowing/rollback,
 //   (e) Verifies bit/numerically identical image embeddings vs always-resident GPU vision.
 
+#include "arg.h"
+#include "common.h"
 #include "ggml-backend.h"
 #include "llama.h"
 #include "mtmd.h"
@@ -85,6 +87,70 @@ static void run_unit_tests() {
     const size_t at_target = need_small + margin;
     CHECK(below_target < target, "strictly below target must fail gate");
     CHECK(at_target >= target, "at target must pass gate");
+
+    // 5. CLI & LLAMA_VISION_DYNAMIC environment parsing precedence (regression test for non-LLAMA_ARG_ neg env)
+    {
+        const char * prev_env = std::getenv("LLAMA_VISION_DYNAMIC");
+        const bool had_prev   = prev_env != nullptr;
+        const std::string saved_prev = had_prev ? std::string(prev_env) : std::string();
+        auto unset_env_var = [](const char * name) {
+#ifdef _WIN32
+            _putenv_s(name, "");
+#else
+            unsetenv(name);
+#endif
+        };
+
+        struct env_restore_guard {
+            bool        had;
+            std::string val;
+            ~env_restore_guard() noexcept {
+                if (had) {
+                    common_set_env("LLAMA_VISION_DYNAMIC", val);
+                } else {
+#ifdef _WIN32
+                    _putenv_s("LLAMA_VISION_DYNAMIC", "");
+#else
+                    unsetenv("LLAMA_VISION_DYNAMIC");
+#endif
+                }
+            }
+        } env_guard { had_prev, saved_prev };
+
+        auto parse_server = [](std::vector<const char *> args) -> common_params {
+            common_params p;
+            std::vector<char *> argv;
+            argv.reserve(args.size());
+            for (const char * s : args) {
+                argv.push_back(const_cast<char *>(s));
+            }
+            const bool ok = common_params_parse((int) argv.size(), argv.data(), p, LLAMA_EXAMPLE_SERVER);
+            CHECK(ok, "common_params_parse must succeed for test args");
+            return p;
+        };
+
+        // Unset env + no flag -> default off
+        unset_env_var("LLAMA_VISION_DYNAMIC");
+        CHECK(!parse_server({ "llama-server" }).mmproj_dynamic, "default mmproj_dynamic must be false");
+
+        // Unset env + --mmproj-dynamic -> on
+        CHECK(parse_server({ "llama-server", "--mmproj-dynamic" }).mmproj_dynamic,
+              "--mmproj-dynamic CLI flag must enable mmproj_dynamic");
+
+        // Env-only LLAMA_VISION_DYNAMIC=1 -> on
+        common_set_env("LLAMA_VISION_DYNAMIC", "1");
+        CHECK(parse_server({ "llama-server" }).mmproj_dynamic,
+              "LLAMA_VISION_DYNAMIC=1 alone must enable mmproj_dynamic");
+
+        // Env LLAMA_VISION_DYNAMIC=1 + --no-mmproj-dynamic -> off (CLI precedence)
+        CHECK(!parse_server({ "llama-server", "--no-mmproj-dynamic" }).mmproj_dynamic,
+              "--no-mmproj-dynamic must override LLAMA_VISION_DYNAMIC=1");
+
+        // Env LLAMA_VISION_DYNAMIC=0 alone -> off
+        common_set_env("LLAMA_VISION_DYNAMIC", "0");
+        CHECK(!parse_server({ "llama-server" }).mmproj_dynamic,
+              "LLAMA_VISION_DYNAMIC=0 alone must disable mmproj_dynamic");
+    }
 }
 
 static size_t query_dev_free(ggml_backend_dev_t dev) {

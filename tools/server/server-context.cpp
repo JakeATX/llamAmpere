@@ -4501,6 +4501,15 @@ private:
                 }
             }
             mmproj_dynamic_on = want;
+            // Apply local GPU placement only after effective dynamic eligibility is confirmed,
+            // so disabled dynamic mode (e.g. LLAMA_VISION_DYNAMIC=0 or audio projector) preserves explicit --mmproj-device.
+            if (mmproj_dynamic_on && params_base.devices.size() == 2 &&
+                    params_base.devices[0] != nullptr && params_base.devices[1] == nullptr &&
+                    mparams.device != nullptr && mparams.device != params_base.devices[0]) {
+                SRV_INF("[VISDYN] rebinding dynamic vision projector device from %s to local model GPU %s\n",
+                        ggml_backend_dev_name(mparams.device), ggml_backend_dev_name(params_base.devices[0]));
+                mparams.device = params_base.devices[0];
+            }
         }
 
         // get the memory usage of mmproj, also used to check image_max_tokens against n_ubatch

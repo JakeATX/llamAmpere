@@ -114,13 +114,15 @@ bool common_arg::is_exclude(enum llama_example ex) {
 bool common_arg::get_value_from_env(std::string & output) const {
     if (env == nullptr) return false;
     if (!args_neg.empty()) {
-        // for compatibility, we need to check LLAMA_ARG_NO_ env as well
+        // for compatibility, we need to check LLAMA_ARG_NO_ env as well (only when the derived name differs)
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        char * neg_value = std::getenv(neg_env.c_str());
-        if (neg_value) {
-            output = "0"; // falsey
-            return true;
+        if (neg_env != env) {
+            char * neg_value = std::getenv(neg_env.c_str());
+            if (neg_value) {
+                output = "0"; // falsey
+                return true;
+            }
         }
     }
     char * value = std::getenv(env);
@@ -133,10 +135,10 @@ bool common_arg::get_value_from_env(std::string & output) const {
 
 bool common_arg::has_value_from_env() const {
     if (env != nullptr && !args_neg.empty()) {
-        // for compatibility, we need to check LLAMA_ARG_NO_ env as well
+        // for compatibility, we need to check LLAMA_ARG_NO_ env as well (only when the derived name differs)
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        if (std::getenv(neg_env.c_str())) {
+        if (neg_env != env && std::getenv(neg_env.c_str())) {
             return true;
         }
     }
