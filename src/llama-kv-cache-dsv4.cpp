@@ -1849,20 +1849,34 @@ void llama_kv_cache_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
 
     kv_raw->state_read(io, seq_id, flags);
 
-    if (!partial_only) {
-        clear_compressed(seq_id, true);
+    try {
+        if (!partial_only) {
+            clear_compressed(seq_id, true);
 
-        dsv4_state_read_k_cache(io, kv_csa.get(), seq_id, flags, comp_il_src);
-        dsv4_state_read_k_cache(io, kv_hca.get(), seq_id, flags, comp_il_src);
-        dsv4_state_read_k_cache(io, kv_lid.get(), seq_id, flags, comp_il_src);
+            dsv4_state_read_k_cache(io, kv_csa.get(), seq_id, flags, comp_il_src);
+            dsv4_state_read_k_cache(io, kv_hca.get(), seq_id, flags, comp_il_src);
+            dsv4_state_read_k_cache(io, kv_lid.get(), seq_id, flags, comp_il_src);
 
-        // the io can defer the tensor reads until it is destroyed, so the mirrors are refilled before the next graph
-        comp_mirrors_stale = true;
+            // the io can defer the tensor reads until it is destroyed, so the mirrors are refilled before the next graph
+            comp_mirrors_stale = true;
+        }
+
+        csa_state->state_read(io, seq_id, flags);
+        hca_state->state_read(io, seq_id, flags);
+        lid_state->state_read(io, seq_id, flags);
+    } catch (...) {
+        if (!partial_only) {
+            kv_raw->get_base()->state_clear(seq_id);
+        }
+        kv_raw->get_swa()->state_clear(seq_id);
+        if (auto * swa_mid = kv_raw->get_swa_mid()) {
+            swa_mid->state_clear(seq_id);
+        }
+        if (!partial_only) {
+            clear_compressed(seq_id, true);
+        }
+        throw;
     }
-
-    csa_state->state_read(io, seq_id, flags);
-    hca_state->state_read(io, seq_id, flags);
-    lid_state->state_read(io, seq_id, flags);
 
     // the blob carries only the live plane: a restored sequence has no snapshots of its own
     if (seq_id >= 0) {

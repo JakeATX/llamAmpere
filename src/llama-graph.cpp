@@ -8491,6 +8491,13 @@ ggml_tensor * llm_graph_context::build_attn_lsa_j3_units(
     const int64_t ku = std::max<int64_t>(1, std::min<int64_t>(nu, keep_lr/F));
 
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+    const int64_t d_head    = sq->ne[0];
+    const int64_t n_head    = sq->ne[1];
+    const int64_t n_head_kv = hparams.n_head_kv(il);
+    const int64_t d_kv      = d_head*n_head_kv;
+    if (n_head_kv <= 0 || n_head % n_head_kv != 0 || k->nb[2] != k->nb[1]*n_head_kv) {
+        return nullptr;
+    }
     const ggml_tensor * kbase = k->view_src ? k->view_src : k;
     if (!kbase->buffer) {
         return nullptr;
@@ -8498,11 +8505,7 @@ ggml_tensor * llm_graph_context::build_attn_lsa_j3_units(
     const auto buft = ggml_backend_buffer_get_type(kbase->buffer);
     ggml_tensor * wq = nullptr;
     ggml_tensor * wk = nullptr;
-    const int64_t d_head    = sq->ne[0];
-    const int64_t n_head    = sq->ne[1];
-    const int64_t n_head_kv = hparams.n_head_kv(il);
-    const int64_t d_kv      = d_head*n_head_kv;
-    if (n_head_kv <= 0 || n_head % n_head_kv != 0 || !llama_lsa_get_map(il, buft, &wq, &wk) || wk->ne[0] != d_kv) {
+    if (!llama_lsa_get_map(il, buft, &wq, &wk) || wk->ne[0] != d_kv) {
         return nullptr;
     }
     const int64_t d_idx   = wk->ne[1];
@@ -11688,14 +11691,16 @@ ggml_tensor * llm_graph_context::build_attn(
 // reinterpreted as I32 words so GET_ROWS copies raw bytes ([cell_bytes*cells/4, n_kv/cells])
 static ggml_tensor * inklsa_words(ggml_context * ctx, ggml_tensor * t, int64_t cells) {
     const size_t cell_bytes = ggml_row_size(t->type, t->ne[0])*t->ne[1];
-    GGML_ASSERT(t->nb[0] == ggml_type_size(t->type) && t->nb[1] == ggml_row_size(t->type, t->ne[0]) && t->nb[2] == cell_bytes);
+    const size_t row_stride = cells == 1 ? t->nb[2] : cell_bytes*cells;
+    GGML_ASSERT(t->nb[0] == ggml_type_size(t->type) && t->nb[1] == ggml_row_size(t->type, t->ne[0]));
+    GGML_ASSERT(cells == 1 ? (t->nb[2] >= cell_bytes && t->nb[2] % sizeof(int32_t) == 0) : (t->nb[2] == cell_bytes));
     GGML_ASSERT(t->ne[2] % cells == 0 && (cell_bytes*cells) % sizeof(int32_t) == 0);
-    ggml_tensor * w = ggml_view_2d(ctx, t, t->ne[0], t->ne[2]/cells, cell_bytes*cells, 0);
+    ggml_tensor * w = ggml_view_2d(ctx, t, t->ne[0], t->ne[2]/cells, row_stride, 0);
     w->type  = GGML_TYPE_I32;
     w->ne[0] = (int64_t) (cell_bytes*cells/sizeof(int32_t));
     w->ne[1] = t->ne[2]/cells;
     w->nb[0] = sizeof(int32_t);
-    w->nb[1] = cell_bytes*cells;
+    w->nb[1] = row_stride;
     w->nb[2] = w->nb[1]*w->ne[1];
     w->nb[3] = w->nb[2];
     return w;
@@ -12461,9 +12466,8 @@ ggml_tensor * llm_graph_context::build_attn_rel_chunked(
                     }
                     inp->inklsa_sj_d = D;
                     inp->inklsa_sj_kcaches.emplace_back(kc_base, std::move(valid_vec));
-                    ggml_tensor * k_swa     = mswa->get_k(ctx0, il);
-                    ggml_tensor * k_swa_raw = k_swa->view_src ? k_swa->view_src : k_swa;
-                    GGML_ASSERT(k_swa_raw->ne[0] == D && k_swa_raw->nb[2] == k_swa_raw->nb[1] * k_swa_raw->ne[1]);
+                    ggml_tensor * k_swa_raw = mswa->get_k_storage(il);
+                    GGML_ASSERT(k_swa_raw != nullptr && k_swa_raw->ne[0] == D && k_swa_raw->nb[2] == k_swa_raw->nb[1] * k_swa_raw->ne[1]);
                     ggml_tensor * k_swa_2d  = ggml_view_2d(ctx0, k_swa_raw, D, k_swa_raw->ne[1] * k_swa_raw->ne[2], k_swa_raw->nb[1], 0);
                     ggml_tensor * ub = ggml_get_rows(ctx0, k_swa_2d, in.u_cells);
                     ub = ggml_reshape_3d(ctx0, ub, D, in.B, in.n_u);
@@ -12622,8 +12626,9 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
     ggml_tensor * kc = nullptr;
     if (!is_swa && layer_is_lsa && inp->inklsa_on && !inp->inklsa.sj_mode) {
         ggml_tensor * kv = mctx_cur->get_k(ctx0, il);
-        kc = kv->view_src ? kv->view_src : kv;
-        if (!kc->buffer || kv->type != GGML_TYPE_F16 || kv->ne[3] != 1 || inp_attn->self_k_rot[il] || inp_attn->self_v_rot[il] ||
+        kc = mctx_cur->get_k_storage(il);
+        if (!kc || !kc->buffer || kv->type != GGML_TYPE_F16 || kv->ne[3] != 1 ||
+                kv->nb[2] != kv->nb[1]*kv->ne[1] || inp_attn->self_k_rot[il] || inp_attn->self_v_rot[il] ||
                 mctx_cur->get_k_scale(il) || mctx_cur->get_v_scale(il)) {
             kc = nullptr; // memory-fit dry run, or a cache INKLSA does not cover: dense
         }
@@ -12632,9 +12637,8 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
     // INKLSA on but this graph does not keep the index (n_kv % B != 0, no flash attention, several sequences, ...):
     // the K it writes is not folded into the index, so mark the index stale (rebuilt by the next INKLSA graph)
     if (!is_swa && layer_is_lsa && !inp->inklsa_on && (llama_inklsa_cfg().on || hparams.is_lsa_any())) {
-        ggml_tensor * kv = mctx_cur->get_k(ctx0, il);
-        const ggml_tensor * kst = kv->view_src ? kv->view_src : kv;
-        if (kst->buffer) {
+        const ggml_tensor * kst = mctx_cur->get_k_storage(il);
+        if (kst && kst->buffer) {
             llama_inklsa_invalidate(&kst, 1);
         }
     }
@@ -12714,9 +12718,8 @@ ggml_tensor * llm_graph_context::build_attn_rel_base(
         }
         inp->inklsa_sj_d = D;
         inp->inklsa_sj_kcaches.emplace_back(kc_base, std::move(valid_vec));
-        ggml_tensor * k_swa     = mswa->get_k(ctx0, il);
-        ggml_tensor * k_swa_raw = k_swa->view_src ? k_swa->view_src : k_swa;
-        GGML_ASSERT(k_swa_raw->ne[0] == D && k_swa_raw->nb[2] == k_swa_raw->nb[1] * k_swa_raw->ne[1]);
+        ggml_tensor * k_swa_raw = mswa->get_k_storage(il);
+        GGML_ASSERT(k_swa_raw != nullptr && k_swa_raw->ne[0] == D && k_swa_raw->nb[2] == k_swa_raw->nb[1] * k_swa_raw->ne[1]);
         ggml_tensor * k_swa_2d  = ggml_view_2d(ctx0, k_swa_raw, D, k_swa_raw->ne[1] * k_swa_raw->ne[2], k_swa_raw->nb[1], 0);
         ggml_tensor * ub        = ggml_get_rows(ctx0, k_swa_2d, in.u_cells);
         ub = ggml_reshape_3d(ctx0, ub, D, in.B, in.n_u);

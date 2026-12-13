@@ -284,6 +284,23 @@ void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id s
 }
 
 void llama_memory_hybrid_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    auto clear_attn = [&](bool include_base) {
+        if (include_base) {
+            mem_attn->get_base()->state_clear(seq_id);
+        }
+        mem_attn->get_swa()->state_clear(seq_id);
+        if (auto * swa_mid = mem_attn->get_swa_mid()) {
+            swa_mid->state_clear(seq_id);
+        }
+    };
+    auto clear_recr = [&]() {
+        if (seq_id == -1) {
+            mem_recr->clear(true);
+        } else {
+            mem_recr->seq_rm(seq_id, -1, -1);
+        }
+    };
+
     llama_kv_cache * base = mem_attn->get_base();
     if (base->is_sj_kvarn()) {
         const bool partial = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
@@ -301,15 +318,20 @@ void llama_memory_hybrid_iswa::state_read(llama_io_read_i & io, llama_seq_id seq
                 base->state_read_sj_ckpt(io, seq_id); // checkpoints without the suffix end with the recurrent state
             }
         } catch (...) {
-            if (!partial) {
-                base->state_clear(seq_id); // the full-attention part is already restored - undo it
-            }
+            clear_recr();
+            clear_attn(/*include_base=*/!partial);
             throw;
         }
         return;
     }
+    const bool partial = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
     mem_attn->state_read(io, seq_id, flags);
-    mem_recr->state_read(io, seq_id, flags);
+    try {
+        mem_recr->state_read(io, seq_id, flags);
+    } catch (...) {
+        clear_attn(/*include_base=*/!partial);
+        throw;
+    }
 }
 
 llama_kv_cache_iswa * llama_memory_hybrid_iswa::get_mem_attn() const {

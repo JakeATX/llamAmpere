@@ -100,8 +100,15 @@ public:
             return ssrc.empty();
         }
 
+        void clear() {
+            ssrc.clear();
+            sdst.clear();
+            n_cells.clear();
+        }
+
         std::vector<uint32_t> ssrc;
         std::vector<uint32_t> sdst;
+        std::vector<uint32_t> n_cells;
     };
 
     // for each ubatch, create a slot_info that contains information about where the ubatch should be inserted in the
@@ -561,7 +568,11 @@ public:
     // return empty vector on failure
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
 
-    bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
+    // update the KV cache (stream copies and K-shift). Returns true if a compute graph ran;
+    // when ok_out is non-null, sets *ok_out = false if VMM mapping failed (remaining copies stay queued).
+    bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info, bool * ok_out = nullptr);
+
+    void restore_sc_info(const stream_copy_info & pending);
 
     // find a slot of kv cells that can hold the ubatch
     // if cont == true, then the slot must be continuous
@@ -707,6 +718,20 @@ public:
                                      uint32_t * active_shared_pos = nullptr, uint32_t * fixed_slot_pos = nullptr) const;
     void         elastic_clear_oom()     { elastic_oom_seq_id = -1; elastic_oom_seq_deltas.clear(); }
 
+    // Opt-in single-range interleaved VMM KV pool (LLAMA_KV_VMM_POOL=1) and
+    // lazy per-slot SJ-KVaRN staging VMM (LLAMA_SLOT_STATE_LAZY=1).
+    bool   vmm_pool_on()             const { return !vmm_slabs.empty(); }
+    size_t vmm_pool_mapped_bytes()   const;
+    size_t vmm_pool_reserved_bytes() const;
+    size_t vmm_pool_n_slabs()        const { return vmm_slabs.size(); }
+    size_t vmm_pool_cell_stride(size_t slab_idx) const {
+        return slab_idx < vmm_slabs.size() ? vmm_slabs[slab_idx].cell_stride : 0;
+    }
+    bool   sj_lazy_on()             const { return !sj_lazy_bufs.empty(); }
+    size_t sj_lazy_mapped_bytes()   const;
+    size_t sj_lazy_reserved_bytes() const;
+    void   vmm_pool_bind_backend(ggml_backend_t be);
+
     // fork (SWA-GROW, LLAMA_INK_SWA_GROW=1, off by default; llama-kv-swa-grow.cpp): a single-stream window cache
     // re-allocates its K/V tensors with n cells and keeps its live cells (indices kept when they fit, else packed in
     // position order; cells no query can attend again go first). The caller has synchronized and dropped every graph
@@ -795,6 +820,42 @@ private:
     bool     elastic_boot_partial = false, elastic_map_capped = false;
     llama_seq_id elastic_oom_seq_id = -1; // seq whose growth could not be mapped in prepare()
     std::vector<int32_t> elastic_oom_seq_deltas; // indexed by seq_id: new record groups needed in failed prepare()
+
+    // Single-range interleaved VMM KV pool (LLAMA_KV_VMM_POOL=1)
+    struct vmm_kv_slab {
+        ggml_backend_dev_t    dev           = nullptr;
+        ggml_backend_buffer_t buf           = nullptr;
+        ggml_backend_t        be            = nullptr;
+        ggml_tensor         * slab_tensor   = nullptr;
+        size_t                cell_stride   = 0;
+        size_t                stream_stride = 0;
+        uint32_t              kv_rows       = 0;
+        std::vector<uint32_t> mapped_cells; // per stream: currently mapped cells [0, mapped_cells[s])
+    };
+    std::vector<vmm_kv_slab> vmm_slabs;
+    std::map<ggml_backend_buffer_type_t, size_t> vmm_pool_no_alloc_pad;
+
+    const vmm_kv_slab * vmm_pool_find_slab(const ggml_tensor * t) const;
+    uint32_t resolve_pending_copy_src(uint32_t strm) const;
+    void prune_dead_sc_info();
+
+    // Lazy per-stream SJ-KVaRN staging VMM buffers (LLAMA_SLOT_STATE_LAZY=1)
+    struct sj_lazy_vmm_buf {
+        ggml_backend_dev_t         dev = nullptr;
+        ggml_backend_buffer_t      buf = nullptr;
+        ggml_backend_t             be  = nullptr;
+        std::vector<ggml_tensor *> tensors; // non-view K/V staging tensors [ne0, kv_rows, n_stream]
+        std::vector<uint8_t>       mapped_streams;
+    };
+    std::vector<sj_lazy_vmm_buf> sj_lazy_bufs;
+
+    bool vmm_pool_sync(const slot_info * active_sinfo, bool allow_unmap);
+    bool vmm_pool_ensure_stream_cells(uint32_t strm, uint32_t n_cells);
+    bool sj_lazy_sync(const slot_info * active_sinfo, bool allow_unmap);
+    bool sj_lazy_ensure_stream(uint32_t strm);
+public:
+    bool vmm_preflight_sinfo(const slot_info & sinfo);
+private:
 
     // SJKV128: this cache's own hparams when it stores 128-wide K/V heads as 256-wide head pairs (null otherwise);
     // declared before hparams, which refers to it
@@ -1303,6 +1364,7 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_k_storage(int32_t il) const { return kv->get_k_storage(il); }
 
     // TurboQuant rotation accessors
     ggml_tensor * get_turbo_rotation() const;

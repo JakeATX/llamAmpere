@@ -7,6 +7,7 @@
 #include "llama-io.h"
 #include "llama-batch.h"
 #include "llama-model.h"
+#include "llama-vmm-pool.h"
 
 #include <algorithm>
 #include <cassert>
@@ -40,7 +41,8 @@ llama_memory_recurrent::llama_memory_recurrent(
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
                      bool   gdn_replay_req,
-    const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
+    const layer_filter_cb & filter,
+       ggml_backend_dev_t   dev_override) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
     const int32_t n_layer = hparams.n_layer();
 
     head = 0;
@@ -196,6 +198,50 @@ llama_memory_recurrent::llama_memory_recurrent(
         s_ckpt_l.resize(n_layer);
     }
 
+    // Opt-in lazy per-slot VMM state (LLAMA_SLOT_STATE_LAZY=1): reserve full virtual range on GPU VMM
+    // with 0 MiB mapped at boot, mapping 2 MiB pages only while cells are active. Falls back cleanly
+    // to standard buffers when VMM is unavailable or quantized state types require padding init.
+    const bool lazy_req = llama_slot_state_lazy_enabled() && !no_alloc && offload && mem_size > 0 &&
+            !ggml_is_quantized(type_r) && !ggml_is_quantized(type_s);
+    auto layer_dev = [&](int il) -> ggml_backend_dev_t {
+        return dev_override ? dev_override : model.dev_layer(il);
+    };
+    auto rs_buft_for_dev = [&](ggml_backend_dev_t dev) -> ggml_backend_buffer_type_t {
+        if (lazy_req) {
+            if (auto * ebuft = llama_vmm_elastic_buft(dev)) {
+                return ebuft;
+            }
+        }
+        return ggml_backend_dev_buffer_type(dev);
+    };
+
+    // When lazy VMM is active, allocate large s_l / s_pair tensors first so 2 MiB-per-row GDN states
+    // land on exact 2 MiB physical page boundaries without straddling across small conv tensors.
+    if (lazy_req) {
+        for (int i = 0; i < n_layer; i++) {
+            if (filter && !filter(i)) {
+                continue;
+            }
+            ggml_backend_buffer_type_t buft = offload ? rs_buft_for_dev(layer_dev(i)) : ggml_backend_cpu_buffer_type();
+            ggml_context * ctx = ctx_for_buft(buft);
+            if (!ctx) {
+                throw std::runtime_error("failed to create ggml context for rs cache");
+            }
+            const uint32_t n_rows_s = gdn_replay ? mem_size : mem_size * (1 + n_rs_seq);
+            ggml_tensor * s_pair = gdn_replay ? ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(i), 2 * (int64_t) mem_size) : nullptr;
+            ggml_tensor * s = s_pair ? ggml_view_2d(ctx, s_pair, hparams.n_embd_s(i), mem_size, s_pair->nb[1], 0)
+                                     : ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(i), n_rows_s);
+            if (s_pair) {
+                ggml_format_name(s_pair, "cache_s2_l%d", i);
+                ggml_tensor * ckpt = ggml_view_2d(ctx, s_pair, hparams.n_embd_s(i), mem_size, s_pair->nb[1], (size_t) mem_size * s_pair->nb[1]);
+                ggml_format_name(ckpt, "cache_s_ckpt_l%d", i);
+                s_ckpt_l[i] = ckpt;
+            }
+            ggml_format_name(s, "cache_s_l%d", i);
+            s_l[i] = s;
+        }
+    }
+
     // [CONVGATHER] LLAMA_INKLING2_CONV_GATHER=1 (Inkling 2, default off): every layer's conv state is a plane of one 3-D
     // tensor, so a one-sequence graph gathers the conv history of all layers with one get_rows instead of one per layer
     // (llm_graph_context::build_rs_all). Same bytes, same layout per layer; only where the planes sit changes.
@@ -205,10 +251,10 @@ llama_memory_recurrent::llama_memory_recurrent(
                 model.split_mode() != LLAMA_SPLIT_MODE_TENSOR && hparams.ple_conv_state() == 0 && hparams.n_embd_r(0) > 0;
         for (int i = 0; i < n_layer && all; i++) {
             all = (!filter || filter(i)) && hparams.n_embd_r(i) == hparams.n_embd_r(0) &&
-                  (!offload || model.dev_layer(i) == model.dev_layer(0));
+                  (!offload || layer_dev(i) == layer_dev(0));
         }
         if (all) {
-            ggml_backend_buffer_type_t buft = offload ? ggml_backend_dev_buffer_type(model.dev_layer(0)) : ggml_backend_cpu_buffer_type();
+            ggml_backend_buffer_type_t buft = offload ? rs_buft_for_dev(layer_dev(0)) : ggml_backend_cpu_buffer_type();
             ggml_context * ctx = ctx_for_buft(buft);
             if (!ctx) {
                 throw std::runtime_error("failed to create ggml context for rs cache");
@@ -232,8 +278,8 @@ llama_memory_recurrent::llama_memory_recurrent(
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
         if (offload) {
-            auto * dev = model.dev_layer(i);
-            buft = ggml_backend_dev_buffer_type(dev);
+            auto * dev = layer_dev(i);
+            buft = rs_buft_for_dev(dev);
 
             dev_name = ggml_backend_dev_name(dev);
         }
@@ -254,19 +300,29 @@ llama_memory_recurrent::llama_memory_recurrent(
         const uint32_t n_rows_s = gdn_replay ? mem_size : mem_size * (1 + n_rs_seq);
         ggml_tensor * r = r_all ? ggml_view_2d(ctx, r_all, r_all->ne[0], r_all->ne[1], r_all->nb[1], (size_t) i * r_all->nb[2])
                                 : ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows_r);
-        // with gdn_replay the state rows and the checkpoint rows share one tensor (s_l = plane 0,
-        // s_ckpt_l = plane 1, same bytes as two tensors): one gather can then pick either row by
-        // index, which the rollback-independent verify graph uses as its replay base
-        ggml_tensor * s_pair = gdn_replay ? ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(i), 2 * (int64_t) mem_size) : nullptr;
-        ggml_tensor * s = s_pair ? ggml_view_2d(ctx, s_pair, hparams.n_embd_s(i), mem_size, s_pair->nb[1], 0)
-                                 : ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(i), n_rows_s);
-        if (s_pair) {
-            ggml_format_name(s_pair, "cache_s2_l%d", i);
-        }
         ggml_format_name(r, "cache_r_l%d", i);
-        ggml_format_name(s, "cache_s_l%d", i);
         r_l[i] = r;
-        s_l[i] = s;
+
+        if (!lazy_req) {
+            // with gdn_replay the state rows and the checkpoint rows share one tensor (s_l = plane 0,
+            // s_ckpt_l = plane 1, same bytes as two tensors): one gather can then pick either row by
+            // index, which the rollback-independent verify graph uses as its replay base
+            ggml_tensor * s_pair = gdn_replay ? ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(i), 2 * (int64_t) mem_size) : nullptr;
+            ggml_tensor * s = s_pair ? ggml_view_2d(ctx, s_pair, hparams.n_embd_s(i), mem_size, s_pair->nb[1], 0)
+                                     : ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(i), n_rows_s);
+            if (s_pair) {
+                ggml_format_name(s_pair, "cache_s2_l%d", i);
+            }
+            ggml_format_name(s, "cache_s_l%d", i);
+            s_l[i] = s;
+
+            if (gdn_replay) {
+                // oldest-edge-of-window checkpoint to replay from -- see the field comment in the header.
+                ggml_tensor * ckpt = ggml_view_2d(ctx, s_pair, hparams.n_embd_s(i), mem_size, s_pair->nb[1], (size_t) mem_size * s_pair->nb[1]);
+                ggml_format_name(ckpt, "cache_s_ckpt_l%d", i);
+                s_ckpt_l[i] = ckpt;
+            }
+        }
 
         if (gdn_replay) {
             // one row per cell, n_rs_seq ingredient slots back to back (see the header). Always F32,
@@ -275,11 +331,6 @@ llama_memory_recurrent::llama_memory_recurrent(
             ggml_tensor * ingr = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) hparams.n_embd_s_ingredient(i) * n_rs_seq, mem_size);
             ggml_format_name(ingr, "cache_ingr_l%d", i);
             ingr_l[i] = ingr;
-
-            // oldest-edge-of-window checkpoint to replay from -- see the field comment in the header.
-            ggml_tensor * ckpt = ggml_view_2d(ctx, s_pair, hparams.n_embd_s(i), mem_size, s_pair->nb[1], (size_t) mem_size * s_pair->nb[1]);
-            ggml_format_name(ckpt, "cache_s_ckpt_l%d", i);
-            s_ckpt_l[i] = ckpt;
         }
 
         if (hparams.ple_conv_state() > 0 && hparams.is_ple(i)) {
@@ -293,9 +344,40 @@ llama_memory_recurrent::llama_memory_recurrent(
     // with no_alloc (the -fit memory probe) the state is only sized, like the KV cache: a real allocation here would
     // lower the device free memory the probe measures while the same bytes are also reported by memory_breakdown()
     for (auto & [buft, ctx] : ctx_map) {
-        ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "rs cache");
+        const char * bname = ggml_backend_buft_name(buft);
+        const bool is_lazy_vmm = lazy_req && bname != nullptr && strstr(bname, "_Elastic") != nullptr;
+        ggml_context * raw_ctx = ctx.get();
+        ggml_backend_buffer_t buf = nullptr;
+        {
+            llama_vmm_first_ranges_guard first_guard(is_lazy_vmm ? buft : nullptr, nullptr, nullptr, 0);
+            buf = ctxs_bufs.emplace(std::move(ctx), buft, "rs cache");
+        }
+        if (is_lazy_vmm && buf != nullptr && llama_vmm_buf_proc(buf, "ggml_backend_cuda_elastic_set_ranges") != nullptr) {
+            lazy_vmm_buf lb;
+            lb.buf = buf;
+            for (ggml_tensor * t = ggml_get_first_tensor(raw_ctx); t != nullptr; t = ggml_get_next_tensor(raw_ctx, t)) {
+                if (t->view_src != nullptr || t->buffer != buf || ggml_nbytes(t) == 0 || t->ne[1] <= 0) {
+                    continue;
+                }
+                GGML_ASSERT((uint64_t) t->ne[1] % mem_size == 0);
+                lazy_vmm_tensor lt;
+                lt.t        = t;
+                lt.n_planes = (uint32_t) ((uint64_t) t->ne[1] / mem_size);
+                lt.n_slices = (uint32_t) std::max<int64_t>(1, t->ne[2]);
+                lb.tensors.push_back(lt);
+            }
+            if (!lb.tensors.empty()) {
+                lazy_bufs.push_back(std::move(lb));
+            }
+        }
 
         LLAMA_LOG_INFO("%s: %10s RS buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+    if (!lazy_bufs.empty()) {
+        lazy_mapped.assign(mem_size, 0);
+        LLAMA_LOG_WARN("%s: [SLOTLAZY] lazy per-slot VMM recurrent state on: %.2f/%.2f MiB mapped at boot across %u slots (%zu VMM buffer(s); LLAMA_SLOT_STATE_LAZY=1)\n",
+                __func__, lazy_mapped_bytes() / (1024.0 * 1024.0), lazy_reserved_bytes() / (1024.0 * 1024.0),
+                mem_size, lazy_bufs.size());
     }
 
     if (is_empty()) {
@@ -415,23 +497,170 @@ llama_memory_recurrent::~llama_memory_recurrent() {
     }
 }
 
+size_t llama_memory_recurrent::lazy_mapped_bytes() const {
+    size_t total = 0;
+    for (const auto & lb : lazy_bufs) {
+        total += llama_vmm_mapped_bytes(lb.buf);
+    }
+    return total;
+}
+
+size_t llama_memory_recurrent::lazy_reserved_bytes() const {
+    size_t total = 0;
+    for (const auto & lb : lazy_bufs) {
+        total += lb.buf ? ggml_backend_buffer_get_size(lb.buf) : 0;
+    }
+    return total;
+}
+
+bool llama_memory_recurrent::lazy_sync_cells(bool include_ubatch, bool allow_unmap, uint32_t force_upto) {
+    if (lazy_bufs.empty() || size == 0) {
+        return true;
+    }
+
+    std::vector<uint8_t> want(size, 0);
+    auto mark = [&](int32_t idx) {
+        if (idx >= 0 && (uint32_t) idx < size) {
+            want[(uint32_t) idx] = 1;
+        }
+    };
+
+    for (uint32_t c = 0; c < size; ++c) {
+        if (!cells[c].is_empty()) {
+            want[c] = 1;
+            mark(cells[c].src);
+        }
+    }
+    for (uint32_t c = 0; c < std::min(force_upto, size); ++c) {
+        want[c] = 1;
+    }
+    for (const auto & fv : fast_verify) {
+        if (fv.active) {
+            mark(fv.cell);
+        }
+    }
+    if (include_ubatch) {
+        mark(rs_z);
+        const uint32_t end = std::min(size, head + n);
+        for (uint32_t c = head; c < end; ++c) {
+            want[c] = 1;
+            mark(cells[c].src);
+            mark(cells[c].src0);
+        }
+    }
+
+    std::vector<uint8_t> target(size, 0);
+    bool changed = false;
+    for (uint32_t c = 0; c < size; ++c) {
+        const uint8_t cur = c < lazy_mapped.size() ? lazy_mapped[c] : 0;
+        target[c] = allow_unmap ? want[c] : (uint8_t) (cur | want[c]);
+        if (target[c] != cur) {
+            changed = true;
+        }
+    }
+    if (!changed) {
+        return true;
+    }
+
+    auto apply_one = [&](size_t bi, const std::vector<uint8_t> & mask) -> bool {
+        std::vector<size_t> offs;
+        std::vector<size_t> lens;
+        const auto & lb = lazy_bufs[bi];
+        const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(lb.buf);
+        for (const auto & lt : lb.tensors) {
+            const size_t t_off = (size_t) ((const uint8_t *) lt.t->data - base);
+            const size_t nb1   = lt.t->nb[1];
+            const size_t nb2   = lt.t->nb[2];
+            for (uint32_t z = 0; z < lt.n_slices; ++z) {
+                const size_t z_off = t_off + (size_t) z * nb2;
+                for (uint32_t p = 0; p < lt.n_planes; ++p) {
+                    const size_t p_off = z_off + (size_t) p * size * nb1;
+                    for (uint32_t c = 0; c < size; ) {
+                        if (!mask[c]) {
+                            ++c;
+                            continue;
+                        }
+                        uint32_t c_end = c + 1;
+                        while (c_end < size && mask[c_end]) {
+                            ++c_end;
+                        }
+                        offs.push_back(p_off + (size_t) c * nb1);
+                        lens.push_back((size_t) (c_end - c) * nb1);
+                        c = c_end;
+                    }
+                }
+            }
+        }
+        return llama_vmm_set_ranges(lb.buf, fast_cuda_be, offs.data(), lens.data(), (int) offs.size());
+    };
+
+    // Two-phase grow-then-reclaim: complete all growth across every lazy buffer first so an OOM rollback
+    // only ever unmaps newly added pages and can never discard previously live pages.
+    std::vector<uint8_t> grow_target(size, 0);
+    bool need_grow = false;
+    for (uint32_t c = 0; c < size; ++c) {
+        const uint8_t cur = c < lazy_mapped.size() ? lazy_mapped[c] : 0;
+        grow_target[c] = (uint8_t) (cur | want[c]);
+        if (grow_target[c] > cur) {
+            need_grow = true;
+        }
+    }
+
+    if (need_grow) {
+        for (size_t bi = 0; bi < lazy_bufs.size(); ++bi) {
+            if (!apply_one(bi, grow_target)) {
+                bool rollback_ok = true;
+                for (size_t prev = 0; prev < bi; ++prev) {
+                    if (!apply_one(prev, lazy_mapped)) {
+                        rollback_ok = false;
+                    }
+                }
+                if (!rollback_ok) {
+                    LLAMA_LOG_ERROR("%s: [SLOTLAZY] partial rollback failure after OOM on buffer %zu\n", __func__, bi);
+                }
+                return false;
+            }
+        }
+        lazy_mapped = std::move(grow_target);
+    }
+
+    if (allow_unmap) {
+        bool need_shrink = false;
+        for (uint32_t c = 0; c < size; ++c) {
+            if (want[c] != lazy_mapped[c]) {
+                need_shrink = true;
+                break;
+            }
+        }
+        if (need_shrink) {
+            bool all_ok = true;
+            for (size_t bi = 0; bi < lazy_bufs.size(); ++bi) {
+                if (!apply_one(bi, want)) {
+                    all_ok = false;
+                }
+            }
+            if (all_ok) {
+                lazy_mapped = std::move(want);
+            }
+        }
+    }
+    return true;
+}
+
 void llama_memory_recurrent::clear(bool data) {
     for (int32_t i = 0; i < (int32_t) size; ++i) {
         cells[i].pos = -1;
         cells[i].seq_id.clear();
         cells[i].src = -1;
+        cells[i].src0 = -1;
         cells[i].tail = -1;
         cells[i].rs_max = 0;
     }
 
     head = 0;
+    n    = 0;
+    rs_z = -1;
     used = 0;
-
-    if (data) {
-        for (auto & [_, buf] : ctxs_bufs) {
-            ggml_backend_buffer_clear(buf.get(), 0);
-        }
-    }
 
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
     std::fill(replay_len.begin(), replay_len.end(), 0);
@@ -444,6 +673,15 @@ void llama_memory_recurrent::clear(bool data) {
     std::fill(fast_s_plane.begin(), fast_s_plane.end(), 0);
     std::fill(fast_verify.begin(), fast_verify.end(), fast_verify_state{});
     tree1.clear();
+
+    // Unmap all lazy VMM pages back to 0 MiB before clearing remaining buffers.
+    (void) lazy_sync_cells(/*include_ubatch=*/false, /*allow_unmap=*/true);
+
+    if (data) {
+        for (auto & [_, buf] : ctxs_bufs) {
+            ggml_backend_buffer_clear(buf.get(), 0);
+        }
+    }
 }
 
 bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -641,6 +879,10 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
         head = new_head;
     }
 
+    if (new_head != size || rm_all) {
+        (void) lazy_sync_cells(/*include_ubatch=*/false, /*allow_unmap=*/true);
+    }
+
     return true;
 }
 
@@ -681,6 +923,7 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
                     fast_s_plane[old_tail] = 0;
                 }
                 used -= 1;
+                (void) lazy_sync_cells(/*include_ubatch=*/false, /*allow_unmap=*/true);
             }
         }
         if (tail_src.tail >= 0) {
@@ -756,6 +999,8 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
     if (new_head != size && new_head < head) {
         head = new_head;
     }
+
+    (void) lazy_sync_cells(/*include_ubatch=*/false, /*allow_unmap=*/true);
 }
 
 void llama_memory_recurrent::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
@@ -1368,6 +1613,8 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     auto org_cells = cells;
     auto org_used = used;
     auto org_head = head;
+    auto org_n    = n;
+    auto org_rs_z = rs_z;
     // find_slot credits each sequence's rs_valid with the ubatch's tokens; this dry run must not,
     // or apply() credits them a second time and a rollback deeper than the real history is accepted
     auto org_rs_valid = rs_valid;
@@ -1386,6 +1633,8 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     cells = std::move(org_cells);
     used = org_used;
     head = org_head;
+    n    = org_n;
+    rs_z = org_rs_z;
     rs_valid = std::move(org_rs_valid);
     rs_keep_n = std::move(org_rs_keep_n);
 
@@ -1399,6 +1648,46 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
         if (!flush_fast_verify(/*commit_conv=*/true, /*sync=*/false, -1, /*normalize_plane0=*/!is_fast_verify_ubatch(ubatch))) {
             return false;
         }
+    }
+
+    // Snapshot recurrent metadata when lazy VMM mapping is active so OOM leaves all cells/swaps/rollback untouched.
+    struct lazy_find_slot_snap {
+        bool                                 on   = false;
+        uint32_t                             head = 0;
+        uint32_t                             n    = 0;
+        uint32_t                             used = 0;
+        int32_t                              rs_z = -1;
+        std::vector<mem_cell>                cells;
+        std::vector<uint32_t>                rs_idx;
+        std::vector<uint32_t>                rs_base;
+        std::vector<uint32_t>                rs_off;
+        std::vector<uint32_t>                rs_valid;
+        std::vector<uint32_t>                rs_keep_n;
+        std::vector<uint32_t>                replay_len;
+        std::vector<uint32_t>                ckpt_span;
+        std::vector<uint8_t>                 s_stale;
+        std::vector<uint8_t>                 fast_s_plane;
+        std::vector<fast_verify_state>       fast_verify;
+        std::map<llama_seq_id, tree1seq_state> tree1;
+    } lazy_snap;
+    if (!dry_run && lazy_slot_state_on()) {
+        lazy_snap.on           = true;
+        lazy_snap.head         = head;
+        lazy_snap.n            = n;
+        lazy_snap.used         = used;
+        lazy_snap.rs_z         = rs_z;
+        lazy_snap.cells        = cells;
+        lazy_snap.rs_idx       = rs_idx;
+        lazy_snap.rs_base      = rs_base;
+        lazy_snap.rs_off       = rs_off;
+        lazy_snap.rs_valid     = rs_valid;
+        lazy_snap.rs_keep_n    = rs_keep_n;
+        lazy_snap.replay_len   = replay_len;
+        lazy_snap.ckpt_span    = ckpt_span;
+        lazy_snap.s_stale      = s_stale;
+        lazy_snap.fast_s_plane = fast_s_plane;
+        lazy_snap.fast_verify  = fast_verify;
+        lazy_snap.tree1        = tree1;
     }
 
     if (!dry_run && !tree1.empty()) {
@@ -1768,6 +2057,29 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
         }
     }
 
+    if (!dry_run && n >= n_seqs && !lazy_sync_cells(/*include_ubatch=*/true, /*allow_unmap=*/false)) {
+        LLAMA_LOG_ERROR("%s: [SLOTLAZY] out of VRAM mapping active recurrent slot pages\n", __func__);
+        if (lazy_snap.on) {
+            head         = lazy_snap.head;
+            n            = lazy_snap.n;
+            used         = lazy_snap.used;
+            rs_z         = lazy_snap.rs_z;
+            cells        = std::move(lazy_snap.cells);
+            rs_idx       = std::move(lazy_snap.rs_idx);
+            rs_base      = std::move(lazy_snap.rs_base);
+            rs_off       = std::move(lazy_snap.rs_off);
+            rs_valid     = std::move(lazy_snap.rs_valid);
+            rs_keep_n    = std::move(lazy_snap.rs_keep_n);
+            replay_len   = std::move(lazy_snap.replay_len);
+            ckpt_span    = std::move(lazy_snap.ckpt_span);
+            s_stale      = std::move(lazy_snap.s_stale);
+            fast_s_plane = std::move(lazy_snap.fast_s_plane);
+            fast_verify  = std::move(lazy_snap.fast_verify);
+            tree1        = std::move(lazy_snap.tree1);
+        }
+        return false;
+    }
+
     // sanity check
     return n >= n_seqs;
 }
@@ -2020,16 +2332,17 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
     uint32_t cell_count;
     io.read(&cell_count, sizeof(cell_count));
 
-    bool res = true;
-
-    // save the head of the restored cells - could be needed to clear the state
-    // the head is valid only when state_read_meta() succeeded
-    const bool meta_read = state_read_meta(io, cell_count, seq_id);
-    const uint32_t cell_head = head;
-
-    res = res && meta_read;
+    bool res       = true;
+    bool meta_read = false;
+    uint32_t cell_head = head;
 
     try {
+        // save the head of the restored cells - could be needed to clear the state
+        // the head is valid only when state_read_meta() succeeded
+        meta_read = state_read_meta(io, cell_count, seq_id);
+        cell_head = head;
+
+        res = res && meta_read;
         res = res && state_read_data(io, cell_count);
         if (gdn_replay) {
             res = res && state_read_replay(io, cell_count);
@@ -2457,6 +2770,11 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
         cells[cell_id].src = cell_id;
     }
 
+    if (dest_seq_id == -1 && cell_count > 0 && !lazy_sync_cells(/*include_ubatch=*/false, /*allow_unmap=*/false, cell_count)) {
+        LLAMA_LOG_ERROR("%s: [SLOTLAZY] out of VRAM mapping restored recurrent state cells\n", __func__);
+        return false;
+    }
+
     return true;
 }
 
@@ -2615,6 +2933,31 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
         return;
     }
 
+    auto lazy_owns = [&](const ggml_tensor * t) -> bool {
+        if (t == nullptr || t->buffer == nullptr || lazy_bufs.empty()) {
+            return false;
+        }
+        for (const auto & lb : lazy_bufs) {
+            if (lb.buf == t->buffer) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto clear_rows = [&](ggml_tensor * t, size_t row_bytes) {
+        if (!lazy_owns(t)) {
+            llama_clear_tensor_data(t, cell_head * row_bytes, cell_count * row_bytes);
+            return;
+        }
+        for (uint32_t i = 0; i < cell_count; ++i) {
+            const uint32_t c = cell_head + i;
+            if (c < lazy_mapped.size() && lazy_mapped[c]) {
+                llama_clear_tensor_data(t, (size_t) c * row_bytes, row_bytes);
+            }
+        }
+    };
+
     const uint32_t n_layer = hparams.n_layer();
 
     for (uint32_t il = 0; il < n_layer; ++il) {
@@ -2622,17 +2965,17 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
             const size_t r_size_row = conv_span
                 ? ggml_row_size(r_l[il]->type, r_l[il]->ne[0])
                 : ggml_row_size(r_l[il]->type, hparams.n_embd_r(il));
-            llama_clear_tensor_data(r_l[il], cell_head * r_size_row, cell_count * r_size_row);
+            clear_rows(r_l[il], r_size_row);
         }
 
         if (s_l[il] != nullptr) {
             const size_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s(il));
-            llama_clear_tensor_data(s_l[il], cell_head * s_size_row, cell_count * s_size_row);
+            clear_rows(s_l[il], s_size_row);
         }
 
         if (p_l[il] != nullptr) {
             const size_t p_size_row = ggml_row_size(p_l[il]->type, hparams.ple_conv_state());
-            llama_clear_tensor_data(p_l[il], cell_head * p_size_row, cell_count * p_size_row);
+            clear_rows(p_l[il], p_size_row);
         }
     }
 }
@@ -2845,6 +3188,7 @@ void llama_memory_recurrent_context::b1_undo() {
     }
     b1_pre    = {};
     b1_pre_on = false;
+    (void) mem->lazy_sync_cells(/*include_ubatch=*/mem->used > 0 && mem->n > 0, /*allow_unmap=*/true);
 }
 
 bool llama_memory_recurrent_context::b1_seek(size_t i) {
@@ -2869,6 +3213,9 @@ bool llama_memory_recurrent_context::b1_seek(size_t i) {
     if (mem->fast_ssm_verify) {
         mem->fast_s_plane = v.fast_s_plane;
         mem->fast_verify  = v.fast_verify;
+    }
+    if (!mem->lazy_sync_cells(/*include_ubatch=*/true, /*allow_unmap=*/false)) {
+        return false;
     }
     i_next = i;
     return true;
@@ -3955,6 +4302,11 @@ bool llama_memory_recurrent::ensure_tree_staging(uint32_t n_cols, uint32_t n_seq
                 continue;
             }
             ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(ref_l[il]->buffer);
+            if (lazy_slot_state_on()) {
+                if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+                    buft = ggml_backend_dev_buffer_type(dev);
+                }
+            }
             ggml_context * ctx = get_ctx(buft);
             if (!ctx) {
                 return false;
@@ -4128,9 +4480,13 @@ bool llama_memory_recurrent::try_tree1seq_fast_commit(
         return false;
     }
 
+    ggml_backend_buffer_type_t ebuft0 = lazy_slot_state_on() ? llama_vmm_elastic_buft(dev) : nullptr;
     auto same_buft = [&](const ggml_tensor * x) {
-        return x != nullptr && x->buffer != nullptr && !ggml_backend_buffer_is_host(x->buffer) &&
-               ggml_backend_buffer_get_type(x->buffer) == buft0;
+        if (x == nullptr || x->buffer == nullptr || ggml_backend_buffer_is_host(x->buffer)) {
+            return false;
+        }
+        ggml_backend_buffer_type_t bt = ggml_backend_buffer_get_type(x->buffer);
+        return bt == buft0 || (ebuft0 != nullptr && bt == ebuft0);
     };
     auto conv_dst_type_ok = [](ggml_type tp) {
         return tp == GGML_TYPE_F32 || tp == GGML_TYPE_F16 || tp == GGML_TYPE_BF16;

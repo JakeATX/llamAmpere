@@ -823,15 +823,37 @@ void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
         kv_swa->state_read(io, seq_id, flags);
         // fork: server restores omit SJ_EXACT; older partial states have no suffix.
         if ((flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT) || io.n_left() > 0) {
-            kv_base->state_read(io, seq_id, flags | LLAMA_STATE_SEQ_FLAGS_SJ_EXACT);
+            try {
+                kv_base->state_read(io, seq_id, flags | LLAMA_STATE_SEQ_FLAGS_SJ_EXACT);
+            } catch (...) {
+                kv_swa->state_clear(seq_id);
+                throw;
+            }
         }
         return;
     }
 
+    const bool partial = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
+
     kv_base->state_read(io, seq_id, flags);
-    kv_swa ->state_read(io, seq_id, flags);
+    try {
+        kv_swa->state_read(io, seq_id, flags);
+    } catch (...) {
+        if (!partial) {
+            kv_base->state_clear(seq_id);
+        }
+        throw;
+    }
     if (kv_swa_mid) {
-        kv_swa_mid->state_read(io, seq_id, flags);
+        try {
+            kv_swa_mid->state_read(io, seq_id, flags);
+        } catch (...) {
+            kv_swa->state_clear(seq_id);
+            if (!partial) {
+                kv_base->state_clear(seq_id);
+            }
+            throw;
+        }
     }
 }
 

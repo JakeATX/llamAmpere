@@ -163,8 +163,16 @@ void llama_kv_cache_msa::state_write(llama_io_write_i & io, llama_seq_id seq_id,
 }
 
 void llama_kv_cache_msa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    const bool base_participates = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0 || swa_type != LLAMA_SWA_TYPE_NONE;
     kv_base->state_read(io, seq_id, flags);
-    kv_idx ->state_read(io, seq_id, flags);
+    try {
+        kv_idx->state_read(io, seq_id, flags);
+    } catch (...) {
+        if (base_participates) {
+            kv_base->state_clear(seq_id);
+        }
+        throw;
+    }
 }
 
 llama_kv_cache * llama_kv_cache_msa::get_base() const {

@@ -138,7 +138,7 @@ struct llama_context {
     enum ggml_type get_kv_type_v() const;
 
     // return true if the memory was updated
-    bool memory_update(bool optimize, bool * success = nullptr);
+    bool memory_update(bool optimize, bool * success = nullptr, bool allow_noreserve = true);
 
     enum llama_pooling_type pooling_type() const;
 
