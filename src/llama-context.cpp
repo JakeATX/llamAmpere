@@ -4779,10 +4779,16 @@ static int64_t llama_b1_min_tokens() {
     return (env && env[0]) ? strtoll(env, nullptr, 10) : 16384;
 }
 
-void llama_context::detach_compute_borrower() {
+void llama_context::detach_compute_borrower(bool stream_only) {
     for (auto * client : mtp_scratch_clients) { client->mtp_scratch_end(); }
     // fork: Replacing the target allocator must not leave the helper's donor pointer stale.
     if (compute_peer && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && compute_peer->sched) {
+        if (stream_only && compute_peer->sched_stream_released && compute_peer->sched_need_reserve) {
+            // Peer was already stream-reset, donor-detached, and had its compute buffers released by sched_release_stream().
+            // Skip device-wide ggml_backend_cuda_reset_scratch() so restoration stays stream-scoped.
+            return;
+        }
+        compute_peer->sched_stream_released = false;
         compute_peer->synchronize();
         ggml_backend_sched_set_donor(compute_peer->sched.get(), nullptr);
         for (auto & backend : compute_peer->backends) {
@@ -4845,8 +4851,11 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     }
     sampler_sig_reserved = sampler_signature(); // fork SAMPKEEP: the sampler set this reserve measures
 
+    const bool was_stream_released = sched_stream_released;
+    sched_stream_released = false;
+
     mtp_scratch_end();
-    detach_compute_borrower();
+    detach_compute_borrower(was_stream_released);
     sched_need_reserve = false;
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
@@ -4945,8 +4954,15 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
                 continue;
             }
             using reset_fn = bool (*)(ggml_backend_t);
-            auto reset = (reset_fn) ggml_backend_reg_get_proc_address(
-                ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
+            reset_fn reset = nullptr;
+            if (was_stream_released) {
+                reset = (reset_fn) ggml_backend_reg_get_proc_address(
+                    ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset_stream");
+            }
+            if (!reset) {
+                reset = (reset_fn) ggml_backend_reg_get_proc_address(
+                    ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
+            }
             if (!reset) {
                 // Other GPU providers retain their original scheduler lifecycle.
                 preserve_cache = false;
@@ -19619,6 +19635,7 @@ bool llama_context::sched_release_stream(ggml_backend_dev_t dev) {
             return false;
         }
         compute_peer->sched_need_reserve = true;
+        compute_peer->sched_stream_released = true;
     }
 
     // Stream-scoped release of active KV-tail compute loan if present
@@ -19671,6 +19688,7 @@ bool llama_context::sched_release_stream(ggml_backend_dev_t dev) {
         LLAMA_LOG_WARN("%s: [VISDYN] could not release compute buffers\n", __func__);
         return false;
     }
+    sched_stream_released = true;
     return true;
 }
 

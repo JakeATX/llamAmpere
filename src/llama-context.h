@@ -72,7 +72,7 @@ struct llama_context {
     //   - changing attention type
     //   - etc.
     void sched_reserve(bool suspend_prompt_cache = false);
-    void detach_compute_borrower();
+    void detach_compute_borrower(bool stream_only = false);
 
     // release the backend scheduler and hand its compute buffers back to the
     // backend allocator; the next encode()/decode() re-reserves them
@@ -894,6 +894,8 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    // true when sched_release_stream() released compute buffers and stream-reset CUDA graphs (keeps subsequent sched_reserve stream-scoped)
+    bool sched_stream_released = false;
     // fork: limit only the reserved graph, not the caller's physical batch size.
     uint32_t sched_reserve_tokens = 0;
     // true only when the default context entered the dynamic-ub dense boot-reserve ladder (!rotate).
