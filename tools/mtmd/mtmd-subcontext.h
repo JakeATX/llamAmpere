@@ -171,6 +171,9 @@ struct mtmd_subcontext {
     // reserve the compute buffers for the given batch
     void warmup(const mtmd_image_f32_batch & batch);
 
+    // measure exact compute workspace bytes for `batch` without allocating backend buffers
+    size_t estimate_compute_bytes(const mtmd_image_f32_batch & batch, mtmd_flash_attn_type fa_override);
+
     // TODO: remove encode_image() and always use batched version
     bool encode_image(int n_threads, const mtmd_image_f32 * img, std::vector<float> & out_vec);
     bool encode_batch(int n_threads, const mtmd_image_f32_batch * imgs, std::vector<float> & out_batch_embd);

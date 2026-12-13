@@ -78,6 +78,8 @@ struct llama_context {
     // backend allocator; the next encode()/decode() re-reserves them
     void sched_release();
     void set_vram_reclaim(llama_vram_reclaim_cb cb, void * user_data); // fork (VISROT)
+    llama_vram_borrow_result vram_borrow_begin(ggml_backend_dev_t dev, size_t need_bytes, size_t margin_bytes);
+    size_t vram_borrow_end();
 
     void synchronize();
     // [EXACTHEAD] reader sync (llama_get_logits_ith, llama_get_sampler_output_ith, llama_get_sampled_*_ith): the GPU
@@ -987,6 +989,14 @@ private:
     // pages it may reach (shrinking the grown MoE cache if VRAM is short) and unmap the pages past it (lent to the cache
     // at its next refill). make_room frees `bytes` of VRAM by shrinking the cache, never below its boot size.
     llama_kv_cache * elastic_kv = nullptr;
+    // fork (VISDYN): active temporary VRAM borrow state (paired begin/end; never drops active prompt KV)
+    struct vram_borrow_state_t {
+        bool   active               = false;
+        bool   moe_sched_trimmed    = false;
+        bool   moe_cache_suspended  = false;
+        size_t kvtail_dropped_bytes = 0;
+    } vram_borrow_state;
+
     // fork (ELASTICMEM): per-device VRAM ledger and unified give-back chain (llama-vram-ledger.{h,cpp})
     std::unique_ptr<llama_vram_ledger> vram_ledger;
     std::vector<uint64_t>              vram_peer_entries; // entries this peer registered on compute_peer->vram_ledger

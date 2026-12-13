@@ -3890,6 +3890,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_ROTATE_MIN_TOKENS"));
     add_opt(common_arg(
+        {"--mmproj-dynamic"},
+        {"--no-mmproj-dynamic"},
+        string_format("keep the vision projector at 0 MiB GPU VRAM on text turns; on image arrival, query exact "
+                "needed VRAM for the image batch, cooperatively borrow temporary VRAM from the LLM if needed "
+                "without dropping active prompt KV, encode on GPU, and immediately return the VRAM (safe CPU "
+                "fallback if VRAM cannot be borrowed; default: %s; env LLAMA_VISION_DYNAMIC=1 turns it on, "
+                "=0 forces it off)", params.mmproj_dynamic ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.mmproj_dynamic = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_VISION_DYNAMIC"));
+    add_opt(common_arg(
         {"--mmproj-host-weights"},
         {"--no-mmproj-host-weights"},
         string_format("keep multimodal projector weights in pinned host RAM, run the projector on the GPU anyway\n"

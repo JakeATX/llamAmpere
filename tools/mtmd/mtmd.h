@@ -396,6 +396,21 @@ MTMD_API float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input
 // Both contexts must come from the same mmproj file.
 MTMD_API void mtmd_batch_set_ctx(mtmd_batch * batch, mtmd_context * ctx);
 
+// Estimate exact compute/weight memory needed to encode `batch` for its actual media resolution
+// and count without allocating any device buffers.
+// - flash_attn_type: resolved GPU flash-attention setting (AUTO / ENABLED / DISABLED).
+// - out_weights_bytes: optional; receives total projector weight bytes for the batch modality.
+// - out_compute_bytes: optional; receives exact graph compute workspace bytes for this batch.
+//   Note: when called on a host-only mtmd_context, out_compute_bytes is a CPU-aligned lower bound
+//   (excluding GPU alignment/padding and backend-specific flash-attn scratch); callers targeting a GPU
+//   should add alignment/workspace slack.
+// Returns 0 on success, non-zero on error.
+MTMD_API int32_t mtmd_batch_estimate_vram(
+        const mtmd_batch * batch,
+        enum llama_flash_attn_type flash_attn_type,
+        size_t * out_weights_bytes,
+        size_t * out_compute_bytes);
+
 
 // Set callback for all future logging events.
 // If this is not called, or NULL is supplied, everything is output on stderr.
@@ -594,8 +609,11 @@ MTMD_API mtmd_input_chunks * mtmd_test_create_input_chunks(void);
 struct mtmd_memory_usage {
     std::map<ggml_backend_dev_t, size_t> backend_mem_usage;
     // for models that use non-causal attention, max_tokens must not exceed n_ubatch of llama_context
-    int image_max_tokens;
-    bool use_non_causal;
+    int image_max_tokens = -1;
+    bool use_non_causal = false;
+    std::map<ggml_backend_dev_t, size_t> backend_mem_weights;
+    std::map<ggml_backend_dev_t, size_t> backend_mem_compute;
+    bool flash_attn_enabled = false;
 };
 MTMD_API struct mtmd_memory_usage mtmd_get_memory_usage(
     const char * mmproj_fname,

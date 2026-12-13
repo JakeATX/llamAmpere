@@ -2843,13 +2843,12 @@ struct server_slot {
     }
 };
 
-// encode the mtmd chunk at idx, batched with as many of the next chunks as possible
-// returns 0 on success
-static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, mtmd_context * enc_ctx) {
+// Build the mtmd batch starting at idx, batching as many consecutive compatible media chunks as possible.
+static void build_mtmd_batch(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, mtmd_context * batch_ctx) {
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
 
-    mbatch.reset(mtmd_batch_init(enc_ctx));
+    mbatch.reset(mtmd_batch_init(batch_ctx));
     int32_t res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
     GGML_ASSERT(res == 0); // we should never have an empty batch
 
@@ -2870,31 +2869,23 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
 
     // TODO @ngxson : move this log line to debug when it become more stable
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
-
-    res = mtmd_batch_encode(mbatch.get());
-    if (res != 0) {
-        SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
-        return -1;
-    }
-
-    return 0;
 }
 
-// Lets the caller lend the LLM's compute buffers to the vision encoder for the
-// duration of one encode. acquire() releases those buffers and returns a
-// GPU-resident mmproj context, or nullptr to encode on the host as before;
+// Lets the caller lend the LLM's VRAM to the vision encoder for the duration of
+// one encode. acquire(batch) receives the exact batch to be encoded and returns
+// a GPU-resident mmproj context, or nullptr to encode on the host as before;
 // release() gives the context - and with it the VRAM - straight back.
-// See llama_sched_release() and mtmd_batch_set_ctx().
+// See llama_sched_release(), llama_vram_borrow_begin(), and mtmd_batch_set_ctx().
 struct mtmd_vram_swap {
-    std::function<mtmd_context *()>     acquire;
-    std::function<void(mtmd_context *)> release;
+    std::function<mtmd_context *(const mtmd_batch *)> acquire;
+    std::function<void(mtmd_context *)>               release;
 };
 
-// Encode one media chunk, borrowing the LLM's idle compute buffers for the
-// encode when the caller offered a swap. The batch is re-pointed at the
-// persistent projector before the borrowed context - and with it the VRAM -
-// is given back, so the decode that follows and the batch's host result never
-// depend on the borrowed context.
+// Encode one media chunk, borrowing the LLM's idle/loanable VRAM for the
+// encode when the caller offered a swap. The batch is built first on the
+// persistent context so acquire() knows the exact image resolution and count,
+// and re-pointed back at the persistent projector before the borrowed context
+// - and with it the VRAM - is given back.
 static int encode_mtmd_chunk_swapped(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx,
         const mtmd_vram_swap * swap) {
     struct borrowed_ctx {
@@ -2916,21 +2907,35 @@ static int encode_mtmd_chunk_swapped(const server_slot & slot, mtmd::batch_ptr &
         ~borrowed_ctx() { give_back(); }
     } gpu;
 
-    mtmd_context * enc_ctx = slot.mctx;
+    build_mtmd_batch(slot, mbatch, idx, slot.mctx);
+
     if (swap != nullptr && swap->acquire && swap->release) {
         gpu.swap   = swap;
         gpu.mbatch = &mbatch;
         gpu.host   = slot.mctx;
-        gpu.ctx    = swap->acquire();
+        gpu.ctx    = swap->acquire(mbatch.get());
         if (gpu.ctx != nullptr) {
-            enc_ctx = gpu.ctx;
+            mtmd_batch_set_ctx(mbatch.get(), gpu.ctx);
         }
     }
 
-    const int res = encode_mtmd_chunk(slot, mbatch, idx, enc_ctx);
+    int32_t res = mtmd_batch_encode(mbatch.get());
+    const bool was_swapped = gpu.ctx != nullptr;
     gpu.give_back();
 
-    return res;
+    if (res != 0 && was_swapped) {
+        SLT_WRN(slot, "swapped/dynamic GPU mtmd encode failed for chunk idx = %zu (res = %d), falling back to host\n",
+                idx, res);
+        mtmd_batch_set_ctx(mbatch.get(), slot.mctx);
+        res = mtmd_batch_encode(mbatch.get());
+    }
+
+    if (res != 0) {
+        SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
+        return -1;
+    }
+
+    return 0;
 }
 
 // returns 0 on success
@@ -3084,7 +3089,7 @@ public:
     mtmd_vram_swap mmproj_vram_swap_hooks() {
         mtmd_vram_swap swap;
 
-        swap.acquire = [this]() -> mtmd_context * {
+        swap.acquire = [this](const mtmd_batch *) -> mtmd_context * {
             if (params_base.mmproj.path.empty() || params_base.mmproj_use_gpu) {
                 return nullptr; // nothing to swap, or already resident
             }
@@ -3202,7 +3207,7 @@ public:
     mtmd_vram_swap mmproj_rotate_hooks() {
         mtmd_vram_swap swap;
 
-        swap.acquire = [this]() -> mtmd_context * {
+        swap.acquire = [this](const mtmd_batch *) -> mtmd_context * {
             if (mctx_gpu != nullptr) {
                 SRV_DBG("%s", "[VISROT] image projector resident, encoding on the GPU\n");
                 return mctx_gpu;
@@ -3233,8 +3238,160 @@ public:
         return swap;
     }
 
+    // fork (VISDYN, --mmproj-dynamic / LLAMA_VISION_DYNAMIC=1, default off):
+    // 0 MiB idle GPU vision VRAM on text turns (weights off-GPU, 0 MiB vision workspace).
+    // On image arrival: query exact weights + token-sized workspace for the batch, cooperatively
+    // borrow temporary VRAM from the LLM without dropping active prompt KV, encode on GPU,
+    // immediately free GPU vision workspace/weights and return borrowed VRAM (or fall back safely to CPU).
+    bool                       mmproj_dynamic_on            = false;
+    mtmd_context_params        mmproj_dynamic_params        = mtmd_context_params_default();
+    ggml_backend_dev_t         mmproj_dynamic_dev           = nullptr;
+    size_t                     mmproj_dynamic_weights_bytes = 0;
+    size_t                     mmproj_dynamic_compute_bytes = 0;
+    size_t                     mmproj_dynamic_saved_bytes   = 0;
+    enum llama_flash_attn_type mmproj_dynamic_flash_attn    = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    int                        mmproj_dynamic_encodes       = 0;
+    int                        mmproj_dynamic_fallbacks     = 0;
+
+    static size_t mmproj_dev_free_bytes(ggml_backend_dev_t dev) {
+        if (dev != nullptr) {
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(dev, &free, &total);
+            return free;
+        }
+        return mmproj_gpu_free_mib() << 20;
+    }
+
+    static size_t mmproj_dynamic_margin_bytes() {
+        const char * e = getenv("LLAMA_VISION_DYNAMIC_MARGIN_MIB");
+        const long mib = std::max<long>(32l, e && e[0] ? strtol(e, nullptr, 10) : 128l);
+        return (size_t) mib << 20;
+    }
+
+    mtmd_vram_swap mmproj_dynamic_hooks() {
+        mtmd_vram_swap swap;
+
+        swap.acquire = [this](const mtmd_batch * batch) -> mtmd_context * {
+            if (!mmproj_dynamic_on || params_base.mmproj.path.empty()) {
+                return nullptr;
+            }
+            const int64_t t_start = ggml_time_us();
+
+            size_t est_weights = 0;
+            size_t est_compute = 0;
+            const int32_t est_rc = batch != nullptr
+                ? mtmd_batch_estimate_vram(batch, mmproj_dynamic_flash_attn, &est_weights, &est_compute)
+                : 1;
+
+            const size_t weights_need = mmproj_dynamic_weights_bytes > 0 ? mmproj_dynamic_weights_bytes : est_weights;
+            const size_t compute_need = (est_rc == 0 && est_compute > 0) ? est_compute : mmproj_dynamic_compute_bytes;
+            // Slack covers CUDA 256B alignment/padding and backend-specific flash-attn scratch beyond CPU-aligned estimate
+            const size_t slack_bytes  = std::max(compute_need / 8, size_t(32) << 20) + (size_t(32) << 20);
+            const size_t margin_bytes = mmproj_dynamic_margin_bytes();
+
+            auto sat_add = [](size_t a, size_t b) -> size_t {
+                return a > SIZE_MAX - b ? SIZE_MAX : a + b;
+            };
+            const size_t need_bytes  = sat_add(sat_add(weights_need, compute_need), slack_bytes);
+            const size_t target_free = sat_add(need_bytes, margin_bytes);
+
+            selfcommit_sync_release();
+
+            const size_t free_before = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+            size_t free_after_borrow = free_before;
+            bool borrowed_dft = false;
+            bool borrowed_tgt = false;
+
+            auto rollback = [&]() {
+                if (borrowed_tgt) {
+                    llama_vram_borrow_end(ctx_tgt);
+                    borrowed_tgt = false;
+                }
+                if (borrowed_dft) {
+                    llama_vram_borrow_end(ctx_dft);
+                    borrowed_dft = false;
+                }
+            };
+
+            if (free_after_borrow < target_free) {
+                if (ctx_dft != nullptr) {
+                    (void) llama_vram_borrow_begin(ctx_dft, mmproj_dynamic_dev, need_bytes, margin_bytes);
+                    borrowed_dft = true;
+                    free_after_borrow = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+                }
+                if (free_after_borrow < target_free && ctx_tgt != nullptr) {
+                    (void) llama_vram_borrow_begin(ctx_tgt, mmproj_dynamic_dev, need_bytes, margin_bytes);
+                    borrowed_tgt = true;
+                    free_after_borrow = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+                }
+            }
+
+            const size_t borrowed_mib_bytes = free_after_borrow > free_before ? free_after_borrow - free_before : 0;
+            if (free_after_borrow < target_free) {
+                rollback();
+                mmproj_dynamic_fallbacks++;
+                SRV_WRN("[VISDYN] insufficient GPU VRAM for vision encode (need %.1f MiB: weights %.1f + exact workspace %.1f "
+                        "+ slack %.1f + margin %.1f; GPU free %.1f -> %.1f MiB, borrowed %.1f MiB); returned borrowed VRAM, "
+                        "falling back to CPU (fallbacks %d)\n",
+                        need_bytes / 1048576.0, weights_need / 1048576.0, compute_need / 1048576.0,
+                        slack_bytes / 1048576.0, margin_bytes / 1048576.0,
+                        free_before / 1048576.0, free_after_borrow / 1048576.0, borrowed_mib_bytes / 1048576.0,
+                        mmproj_dynamic_fallbacks);
+                return nullptr;
+            }
+
+            mtmd_context * gpu = mtmd_init_from_file(params_base.mmproj.path.c_str(), model_tgt, mmproj_dynamic_params);
+            if (gpu == nullptr) {
+                rollback();
+                mmproj_dynamic_fallbacks++;
+                SRV_WRN("[VISDYN] could not load GPU vision projector (need %.1f MiB, free %.1f MiB); returned borrowed VRAM, "
+                        "falling back to CPU (fallbacks %d)\n",
+                        need_bytes / 1048576.0, free_after_borrow / 1048576.0, mmproj_dynamic_fallbacks);
+                return nullptr;
+            }
+
+            mmproj_dynamic_encodes++;
+            const size_t free_post_load = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+            SRV_INF("[VISDYN] acquired GPU vision in %.0f ms: need %.1f MiB (weights %.1f + exact workspace %.1f), "
+                    "borrowed %.1f MiB, GPU free %.1f -> %.1f -> %.1f MiB (encodes %d)\n",
+                    (ggml_time_us() - t_start) / 1000.0,
+                    need_bytes / 1048576.0, weights_need / 1048576.0, compute_need / 1048576.0,
+                    borrowed_mib_bytes / 1048576.0,
+                    free_before / 1048576.0, free_after_borrow / 1048576.0, free_post_load / 1048576.0,
+                    mmproj_dynamic_encodes);
+            return gpu;
+        };
+
+        swap.release = [this](mtmd_context * gpu) {
+            const int64_t t_start = ggml_time_us();
+            const size_t free_pre = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+            mtmd_free(gpu);
+            const size_t free_after_free = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+            size_t restored = 0;
+            if (ctx_tgt != nullptr) {
+                restored += llama_vram_borrow_end(ctx_tgt);
+            }
+            if (ctx_dft != nullptr) {
+                restored += llama_vram_borrow_end(ctx_dft);
+            }
+            const size_t free_post = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+            const size_t freed_vision = free_after_free > free_pre ? free_after_free - free_pre : 0;
+            SRV_INF("[VISDYN] returned GPU vision in %.0f ms: freed %.1f MiB vision VRAM (0 MiB idle), "
+                    "restored %.1f MiB LLM caches (GPU free %.1f -> %.1f -> %.1f MiB)\n",
+                    (ggml_time_us() - t_start) / 1000.0,
+                    freed_vision / 1048576.0, restored / 1048576.0,
+                    free_pre / 1048576.0, free_after_free / 1048576.0, free_post / 1048576.0);
+        };
+
+        return swap;
+    }
+
     // the swap hooks the encode borrows through, or nullptr for the plain path
     bool mmproj_swap_hooks(mtmd_vram_swap & swap) {
+        if (mmproj_dynamic_on) {
+            swap = mmproj_dynamic_hooks();
+            return true;
+        }
         if (mmproj_rotate_on) {
             swap = mmproj_rotate_hooks();
             return true;
@@ -3861,6 +4018,12 @@ private:
             mctx_gpu = nullptr;
         }
         mmproj_rotate_on = false;
+        mmproj_dynamic_on            = false;
+        mmproj_dynamic_dev           = nullptr;
+        mmproj_dynamic_weights_bytes = 0;
+        mmproj_dynamic_compute_bytes = 0;
+        mmproj_dynamic_saved_bytes   = 0;
+        mmproj_dynamic_flash_attn    = LLAMA_FLASH_ATTN_TYPE_AUTO;
 
         llama_init.reset();
 
@@ -4219,18 +4382,88 @@ private:
             mparams.progress_callback_user_data = &load_progress_mmproj;
         }
 
+        // fork (VISDYN): decide --mmproj-dynamic before fit/auto-cache accounting so idle vision holds 0 MiB VRAM
+        mmproj_dynamic_on            = false;
+        mmproj_dynamic_dev           = nullptr;
+        mmproj_dynamic_weights_bytes = 0;
+        mmproj_dynamic_compute_bytes = 0;
+        mmproj_dynamic_saved_bytes   = 0;
+        mmproj_dynamic_flash_attn    = params_base.flash_attn_type;
+        if (has_mmproj) {
+            bool want = params_base.mmproj_dynamic;
+            const char * dyn_env = getenv("LLAMA_VISION_DYNAMIC");
+            if (dyn_env && dyn_env[0] == '0') {
+                if (want) {
+                    SRV_INF("%s", "[VISDYN] LLAMA_VISION_DYNAMIC=0: --mmproj-dynamic is off\n");
+                }
+                want = false;
+            } else if (dyn_env && dyn_env[0] == '1') {
+                want = true;
+            }
+            if (want && (!params_base.mmproj_use_gpu || params_base.mmproj_host_weights || params_base.n_gpu_layers == 0)) {
+                SRV_WRN("%s", "[VISDYN] --mmproj-dynamic needs the projector and model on the GPU "
+                        "(not with --no-mmproj-offload / --mmproj-host-weights / -ngl 0), it will be disabled\n");
+                want = false;
+            }
+            if (want) {
+                const mtmd_caps caps = mtmd_get_cap_from_file(mmproj_path.c_str());
+                if (!caps.inp_vision || caps.inp_audio || caps.gen_audio) {
+                    SRV_WRN("%s", "[VISDYN] --mmproj-dynamic is for vision-only projectors (this projector has audio "
+                            "input/output or no vision), it will be disabled\n");
+                    want = false;
+                }
+            }
+            mmproj_dynamic_on = want;
+        }
+
         // get the memory usage of mmproj, also used to check image_max_tokens against n_ubatch
-        mtmd_memory_usage mmproj_usage = {{}, -1, false};
+        mtmd_memory_usage mmproj_usage = {};
         int64_t mmproj_usage_t_us = 0;
         if (has_mmproj) {
             int64_t t_start = ggml_time_us();
-            mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams);
+            mtmd_context_params mparams_probe = mparams;
+            if (mmproj_dynamic_on) {
+                mparams_probe.warmup = true; // resolve GPU flash-attn + measure exact weights and worst-case workspace
+            }
+            mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams_probe);
             mmproj_usage_t_us = ggml_time_us() - t_start;
+            if (mmproj_dynamic_on) {
+                for (const auto & [dev, size] : mmproj_usage.backend_mem_usage) {
+                    if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        if (mmproj_dynamic_dev == nullptr) {
+                            mmproj_dynamic_dev = dev;
+                        }
+                        mmproj_dynamic_saved_bytes += size;
+                    }
+                }
+                for (const auto & [dev, size] : mmproj_usage.backend_mem_weights) {
+                    if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        mmproj_dynamic_weights_bytes += size;
+                    }
+                }
+                for (const auto & [dev, size] : mmproj_usage.backend_mem_compute) {
+                    if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        mmproj_dynamic_compute_bytes += size;
+                    }
+                }
+                mmproj_dynamic_flash_attn = mmproj_usage.flash_attn_enabled
+                    ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+                    : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+                if (mmproj_dynamic_dev == nullptr || mmproj_dynamic_saved_bytes == 0) {
+                    SRV_WRN("%s", "[VISDYN] --mmproj-dynamic found no GPU device memory usage for projector, disabling\n");
+                    mmproj_dynamic_on = false;
+                }
+            }
         }
 
         // fork (INKVIS): an auto-sized MoE expert cache (small-card presets) takes the free VRAM left after the target
         // context, and the mmproj loads after it: keep the mmproj's device memory (weights + warmup compute) out of it
-        if (has_mmproj && mparams.use_gpu && params_base.moe_cache_size == 0) {
+        // (skipped under --mmproj-dynamic, where idle vision holds 0 MiB VRAM)
+        if (has_mmproj && mmproj_dynamic_on) {
+            common_set_env("LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB", "0");
+            SRV_INF("[VISDYN] fit accounting: 0 MiB reserved for idle vision projector (saving %.1f MiB VRAM for context/KV/experts)\n",
+                    mmproj_dynamic_saved_bytes / 1048576.0);
+        } else if (has_mmproj && mparams.use_gpu && params_base.moe_cache_size == 0) {
             size_t mm_dev = 0;
             for (const auto & [dev, size] : mmproj_usage.backend_mem_usage) {
                 if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
@@ -4242,9 +4475,9 @@ private:
             }
         }
 
-        // optionally fit mmproj memory usage
+        // optionally fit mmproj memory usage (skipped under --mmproj-dynamic: 0 MiB idle vision VRAM)
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        if (has_mmproj && params_base.fit_params && !is_resume && !mmproj_dynamic_on) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
@@ -4485,7 +4718,15 @@ private:
 
             // fork (VISROT): --mmproj-rotate; LLAMA_MMPROJ_ROTATE=0 forces it off (kill switch), =1 forces it on
             mmproj_rotate_on = false;
-            {
+            if (mmproj_dynamic_on) {
+                if (params_base.mmproj_rotate) {
+                    SRV_WRN("%s", "[VISDYN] --mmproj-dynamic supersedes --mmproj-rotate\n");
+                }
+                if (params_base.mmproj_vram_swap) {
+                    SRV_WRN("%s", "[VISDYN] --mmproj-dynamic supersedes --mmproj-vram-swap\n");
+                    params_base.mmproj_vram_swap = false;
+                }
+            } else {
                 bool want = params_base.mmproj_rotate;
                 const char * rot_env = getenv("LLAMA_MMPROJ_ROTATE");
                 if (rot_env && rot_env[0] == '0') {
@@ -4504,7 +4745,35 @@ private:
                 mmproj_rotate_on = want;
             }
 
-            if (mmproj_rotate_on) {
+            if (mmproj_dynamic_on) {
+                mmproj_dynamic_params = mparams;
+                mmproj_dynamic_params.device                      = mmproj_dynamic_dev;
+                mmproj_dynamic_params.warmup                      = false; // exact batch-sized workspace allocated on image arrival
+                mmproj_dynamic_params.flash_attn_type             = mmproj_dynamic_flash_attn;
+                mmproj_dynamic_params.progress_callback           = nullptr;
+                mmproj_dynamic_params.progress_callback_user_data = nullptr;
+
+                // Persistent context stays strictly off-GPU (0 MiB idle vision VRAM; used for tokenizing and safe CPU fallback)
+                mtmd_context_params mp_host = mparams;
+                mp_host.use_gpu = false;
+                mp_host.warmup  = false;
+                const size_t free_pre = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+                mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mp_host);
+                if (mctx == nullptr) {
+                    SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
+                    return false;
+                }
+                const size_t free_post = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+                SRV_INF("[VISDYN] --mmproj-dynamic on: 0 MiB idle vision VRAM on text turns "
+                        "(saved %.1f MiB vs always-resident GPU projector: weights %.1f MiB + worst-case workspace %.1f MiB; "
+                        "device %s, GPU free %.1f -> %.1f MiB, margin %.0f MiB; LLAMA_VISION_DYNAMIC=0 turns it off)\n",
+                        mmproj_dynamic_saved_bytes / 1048576.0,
+                        mmproj_dynamic_weights_bytes / 1048576.0,
+                        mmproj_dynamic_compute_bytes / 1048576.0,
+                        mmproj_dynamic_dev ? ggml_backend_dev_name(mmproj_dynamic_dev) : "GPU",
+                        free_pre / 1048576.0, free_post / 1048576.0,
+                        mmproj_dynamic_margin_bytes() / 1048576.0);
+            } else if (mmproj_rotate_on) {
                 // the GPU copy: same parameters as a plain offloaded projector (warmup resolves flash attention the
                 // same way), without the load progress callback; reloads reuse them
                 mmproj_rotate_params = mparams;
@@ -4536,7 +4805,9 @@ private:
                     mmproj_rotate_on = false;
                 }
             }
-            if (mmproj_rotate_on) {
+            if (mmproj_dynamic_on) {
+                // already loaded host-only persistent context above
+            } else if (mmproj_rotate_on) {
                 const size_t free_pre = mmproj_gpu_free_mib();
                 mctx_gpu = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mmproj_rotate_params);
                 if (mctx_gpu == nullptr) {
@@ -4559,7 +4830,7 @@ private:
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
             // [GH172] the projector's weights on the card come out of the free memory the dynamic ub ladder grows the
             // prompt chunk into; name the switches that give it back (log only, no behaviour change)
-            if (params_base.mmproj_use_gpu && !params_base.mmproj_host_weights && !mmproj_rotate_on && !params_base.mmproj_rotate) {
+            if (params_base.mmproj_use_gpu && !params_base.mmproj_host_weights && !mmproj_rotate_on && !params_base.mmproj_rotate && !mmproj_dynamic_on) {
                 // same rule as llama_context (UBDEFAULT): ladder on unless LLAMA_DEEPCTX_LADDER=0; LLAMA_UBDEFAULT=0 makes it opt-in
                 const char * ladder = getenv("LLAMA_DEEPCTX_LADDER");
                 const char * ubdef  = getenv("LLAMA_UBDEFAULT");

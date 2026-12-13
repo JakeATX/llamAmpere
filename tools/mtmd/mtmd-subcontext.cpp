@@ -271,6 +271,39 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
     return res;
 }
 
+size_t mtmd_subcontext::estimate_compute_bytes(const mtmd_image_f32_batch & batch, mtmd_flash_attn_type fa_override) {
+    const mtmd_flash_attn_type saved_fa = flash_attn_type;
+    if (fa_override != MTMD_FLASH_ATTN_TYPE_AUTO) {
+        flash_attn_type = fa_override;
+    } else if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO) {
+        flash_attn_type = model.flash_attn_auto ? MTMD_FLASH_ATTN_TYPE_ENABLED : MTMD_FLASH_ATTN_TYPE_DISABLED;
+    }
+    struct fa_restore_guard {
+        mtmd_flash_attn_type & dst;
+        mtmd_flash_attn_type   val;
+        ~fa_restore_guard() { dst = val; }
+    } guard { flash_attn_type, saved_fa };
+
+    auto builder = mtmd_get_graph_builder(this, batch);
+    ggml_cgraph * gf = builder->build();
+    std::vector<size_t> sizes(backends.ptrs.size(), 0);
+    ggml_backend_sched_reserve_size(backends.sched.get(), gf, sizes.data());
+    ggml_backend_sched_reset(backends.sched.get());
+
+    const bool has_accel = backends.backend != backends.backend_cpu;
+    size_t total = 0;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (has_accel) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backends.ptrs[i]);
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                continue;
+            }
+        }
+        total += sizes[i];
+    }
+    return total;
+}
+
 bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samples, const float * window, int64_t n_frames, float * out) {
     ggml_backend_sched_t sched = config.sched;
     ggml_backend_t backend_cpu = ggml_backend_sched_get_backend(sched, ggml_backend_sched_get_n_backends(sched) - 1);

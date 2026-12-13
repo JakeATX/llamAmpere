@@ -1524,6 +1524,36 @@ extern "C" {
     typedef size_t (*llama_vram_reclaim_cb)(void * user_data, bool evict);
     LLAMA_API void llama_set_vram_reclaim(struct llama_context * ctx, llama_vram_reclaim_cb cb, void * user_data);
 
+    // Cooperative temporary GPU VRAM borrow for transient external GPU work (e.g. dynamic vision encoding).
+    // Never drops active prompt KV cache.
+    struct llama_vram_borrow_result {
+        size_t free_before;      // device free bytes before borrowing
+        size_t free_after;       // device free bytes after borrowing
+        size_t borrowed_bytes;   // net device bytes freed / lent for this borrow
+        size_t margin_bytes;     // safety margin enforced
+        bool   sufficient;       // true iff free_after >= need_bytes + margin_bytes
+        bool   sched_released;   // true if idle compute scheduler buffers were released
+        bool   pool_trimmed;     // true if GPU backend temporary pool was trimmed
+        bool   moe_trimmed;      // true if runtime scheduler MoE cache was trimmed
+        bool   moe_suspended;    // true if MoE expert cache banks were suspended/shrunk
+        bool   kvtail_dropped;   // true if VMM kvtail expert slots were retired
+        bool   ledger_reclaimed; // true if VRAM ledger / draft-window borrowers gave back memory
+    };
+
+    // Borrow temporary GPU VRAM from `ctx` for `need_bytes` (+ `margin_bytes` safety cushion) on `dev`
+    // (NULL = primary GPU device of `ctx`). Never drops active prompt KV. Always pair with
+    // llama_vram_borrow_end() (a safe no-op if nothing was borrowed).
+    LLAMA_API struct llama_vram_borrow_result llama_vram_borrow_begin(
+            struct llama_context * ctx,
+            ggml_backend_dev_t     dev,
+            size_t                 need_bytes,
+            size_t                 margin_bytes);
+
+    // Return VRAM borrowed by llama_vram_borrow_begin() back to `ctx` (restores any trimmed/suspended
+    // expert caches or retired kvtail slots; compute buffers re-reserve lazily on next decode).
+    // Returns bytes restored to caches.
+    LLAMA_API size_t llama_vram_borrow_end(struct llama_context * ctx);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

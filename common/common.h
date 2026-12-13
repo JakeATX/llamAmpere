@@ -958,6 +958,12 @@ struct common_params {
     // save 1/1585 - 1/1815 = 0.0000799 s per token and pay for the reload at 0.6 / 0.0000799 = ~7,500 tokens, rounded
     // up to 8192. Worst case: it assumes another image follows.
     int32_t mmproj_rotate_min_tokens = 8192;
+    // fork (VISDYN): keep the vision projector at 0 MiB GPU VRAM on text turns (weights off-GPU,
+    // 0 MiB compute workspace). On image arrival, query exact needed VRAM (weights + exact token-sized
+    // workspace), cooperatively borrow temporary VRAM from the LLM if needed without dropping active
+    // prompt KV, encode on GPU, and immediately free/return VRAM back to the LLM (or fall back safely
+    // to CPU with zero OOM). LLAMA_VISION_DYNAMIC=1 turns it on, =0 forces it off.
+    bool mmproj_dynamic = false;
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;

@@ -695,9 +695,9 @@ void llama_context::vram_ledger_init() {
                         ? cur : std::min(cur, boot_compute_bytes);
             },
             [this, dev, be](size_t need) -> size_t {
-                if (!dynamic_ubatch || elastic_boot_rows == 0 || sched_reserve_tokens <= elastic_boot_rows) { return 0; }
-                const size_t free0 = llama_vram_ledger::dev_free(dev);
                 const size_t buf0  = sched ? ggml_backend_sched_get_buffer_size(sched.get(), be) : 0;
+                if (buf0 == 0 || !dynamic_ubatch || elastic_boot_rows == 0 || sched_reserve_tokens <= elastic_boot_rows) { return 0; }
+                const size_t free0 = llama_vram_ledger::dev_free(dev);
                 if (!elastic_kv_shrink_compute(need + (size_t(64) << 20), dev)) { return 0; }
                 const size_t free1 = llama_vram_ledger::dev_free(dev);
                 const size_t buf1  = sched ? ggml_backend_sched_get_buffer_size(sched.get(), be) : 0;

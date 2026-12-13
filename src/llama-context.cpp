@@ -19539,6 +19539,323 @@ void llama_set_vram_reclaim(llama_context * ctx, llama_vram_reclaim_cb cb, void 
     }
 }
 
+llama_vram_borrow_result llama_context::vram_borrow_begin(ggml_backend_dev_t dev, size_t need_bytes, size_t margin_bytes) {
+    llama_vram_borrow_result res = {};
+    res.margin_bytes = margin_bytes;
+
+    if (vram_borrow_state.active) {
+        LLAMA_LOG_WARN("%s: [VISDYN] nested VRAM borrow rejected\n", __func__);
+        return res;
+    }
+
+    if (dev == nullptr) {
+        for (ggml_backend_t be : backend_ptrs) {
+            if (be == backend_tsplit_sampler) {
+                continue;
+            }
+            ggml_backend_dev_t d = ggml_backend_get_device(be);
+            if (d && (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                      ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+                dev = d;
+                break;
+            }
+        }
+    }
+    if (dev == nullptr || (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU &&
+                           ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+        return res;
+    }
+
+    const size_t free0       = llama_vram_ledger::dev_free(dev);
+    const size_t target_free = (need_bytes > SIZE_MAX - margin_bytes) ? SIZE_MAX : (need_bytes + margin_bytes);
+    res.free_before = free0;
+    res.free_after  = free0;
+    if (free0 >= target_free) {
+        res.sufficient = true;
+        return res;
+    }
+
+    const bool can_trim = !mtp_pipe.pending && (compute_peer == nullptr || !compute_peer->mtp_pipe.pending);
+    if (!can_trim) {
+        LLAMA_LOG_WARN("%s: [VISDYN] skipping VRAM borrow while pipelined MTP compute is pending\n", __func__);
+        return res;
+    }
+
+    if (!prompt_warm_join()) {
+        LLAMA_LOG_WARN("%s: [VISDYN] prompt warm thread failed before VRAM borrow\n", __func__);
+        return res;
+    }
+    synchronize();
+
+    vram_borrow_state = {};
+    vram_borrow_state.active = true;
+
+    auto find_peer_backend = [&](ggml_backend_dev_t bdev) -> ggml_backend_t {
+        if (compute_peer == nullptr) {
+            return nullptr;
+        }
+        for (ggml_backend_t pb : compute_peer->backend_ptrs) {
+            if (pb != compute_peer->backend_tsplit_sampler && ggml_backend_get_device(pb) == bdev) {
+                return pb;
+            }
+        }
+        return nullptr;
+    };
+
+    auto reset_graphs_and_trim = [&](bool do_trim) -> bool {
+        bool ok = true;
+        for (ggml_backend_t backend : backend_ptrs) {
+            if (backend == backend_tsplit_sampler) {
+                continue;
+            }
+            ggml_backend_dev_t bdev = ggml_backend_get_device(backend);
+            if (bdev != dev) {
+                continue;
+            }
+            auto reg = ggml_backend_dev_backend_reg(bdev);
+            using reset_fn       = bool   (*)(ggml_backend_t);
+            using trim_fn        = size_t (*)(ggml_backend_t);
+            using trim_stream_fn = size_t (*)(ggml_backend_t, ggml_backend_t);
+            auto reset_s = (reset_fn)       ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset_stream");
+            auto reset   = (reset_fn)       ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
+            auto trim_s  = (trim_stream_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim_stream");
+            auto trim    = (trim_fn)        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
+
+            ggml_backend_t peer_be = find_peer_backend(bdev);
+            ggml_backend_synchronize(backend);
+            if (peer_be != nullptr) {
+                ggml_backend_synchronize(peer_be);
+            }
+            auto do_reset = reset_s ? reset_s : reset;
+            if (do_reset) {
+                if (!do_reset(backend)) {
+                    ok = false;
+                    continue;
+                }
+                if (peer_be != nullptr && !do_reset(peer_be)) {
+                    ok = false;
+                    continue;
+                }
+            }
+            if (do_trim) {
+                const size_t trimmed = trim_s ? trim_s(backend, peer_be) : (trim ? trim(backend) : 0);
+                if (trimmed > 0) {
+                    res.pool_trimmed = true;
+                }
+            }
+        }
+        return ok;
+    };
+
+    size_t free_now = free0;
+
+    // 1. Release idle compute scheduler buffers (only if this context holds compute memory on `dev`)
+    //    and trim GPU backend temp pools (including shared draft/target pools)
+    if (sched && !kv_stream_phase_arena.configured) {
+        size_t buf_before = 0;
+        for (ggml_backend_t backend : backend_ptrs) {
+            if (backend != backend_tsplit_sampler && ggml_backend_get_device(backend) == dev) {
+                buf_before += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            }
+        }
+        if (buf_before > 0) {
+            sched_release();
+            res.sched_released = true;
+        }
+    }
+    reset_graphs_and_trim(/* do_trim */ true);
+    free_now = llama_vram_ledger::dev_free(dev);
+
+    // 2. Shrink movable draft KV window above its floor (never touches target prompt KV)
+    if (free_now < target_free && dloan_kv != nullptr && dloan_kv->dwin_device() == dev) {
+        if (dloan_give_back(target_free - free_now, "dynamic vision borrow") > 0) {
+            res.ledger_reclaimed = true;
+        }
+        free_now = llama_vram_ledger::dev_free(dev);
+    }
+
+    // 3. Trim runtime CUDA MoE cache (evictable expert copies only; canonical copies stay on host)
+    if (free_now < target_free && sched && reset_graphs_and_trim(/* do_trim */ false)) {
+        for (auto & r : gf_res_prev) {
+            r.reset();
+        }
+        gf_res_prev_active = nullptr;
+        const size_t released = ggml_backend_sched_moe_cache_trim(sched.get(), target_free - free_now);
+        if (released > 0) {
+            vram_borrow_state.moe_sched_trimmed = true;
+            res.moe_trimmed = true;
+            if (!kv_stream_phase_arena.configured) {
+                sched_need_reserve = true;
+            }
+        }
+        free_now = llama_vram_ledger::dev_free(dev);
+    }
+
+    // 4. Cooperatively borrow from C++ MoE expert cache on this device (kvtail VMM unmap first, then suspend)
+    auto moe_on_dev = [&]() -> bool {
+        if (!moe_cache) {
+            return false;
+        }
+        for (const auto & [buft, sz] : moe_cache->memory_breakdown()) {
+            if (sz > 0 && !ggml_backend_buft_is_host(buft) && ggml_backend_buft_get_device(buft) == dev) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (free_now < target_free && moe_cache && !moe_cache->suspended() && moe_on_dev()) {
+        if (moe_cache->kvtail_droppable() > 0) {
+            synchronize();
+            const size_t ask = target_free - free_now;
+            const size_t drop_ask = ask > SIZE_MAX - (size_t(8) << 20) ? SIZE_MAX : ask + (size_t(8) << 20);
+            const size_t dropped = moe_cache->kvtail_drop(drop_ask);
+            if (dropped > 0) {
+                vram_borrow_state.kvtail_dropped_bytes += dropped;
+                res.kvtail_dropped = true;
+                ink_loan_grown = moe_cache->size() > ink_loan_boot;
+                if (!ink_loan_grown) {
+                    ink_loan_regrown = false;
+                }
+            }
+            free_now = llama_vram_ledger::dev_free(dev);
+        }
+        if (free_now < target_free && !kv_stream_phase_arena.configured && reset_graphs_and_trim(/* do_trim */ true)) {
+            for (auto & r : gf_res_prev) {
+                r.reset();
+            }
+            gf_res_prev_active = nullptr;
+            free_now = llama_vram_ledger::dev_free(dev);
+            if (free_now < target_free) {
+                const size_t sz = moe_cache->size();
+                const size_t slack = size_t(32) << 20;
+                const size_t short_b = target_free - free_now;
+                if (sz > slack && sz - slack > short_b) {
+                    moe_cache->suspend_keep(sz - slack - short_b);
+                    free_now = llama_vram_ledger::dev_free(dev);
+                }
+                if (free_now < target_free && (!moe_cache->suspended() || moe_cache->partial())) {
+                    moe_cache->suspend();
+                }
+                vram_borrow_state.moe_cache_suspended = true;
+                res.moe_suspended = true;
+                sched_need_reserve = true;
+                free_now = llama_vram_ledger::dev_free(dev);
+            }
+        }
+    }
+
+    // 5. Walk VRAM ledger borrowers (never touches LLAMA_VRAM_KV_OWNER / active prompt KV).
+    //    When kv_stream_phase_arena is configured, cap at PRIO_KVTAIL so cache_loan/evict/compute_rows
+    //    never trigger sched_reserve() over the phase arena.
+    if (free_now < target_free && vram_ledger) {
+        const size_t before_ledger = free_now;
+        const int  max_prio   = kv_stream_phase_arena.configured ? LLAMA_VRAM_PRIO_KVTAIL : LLAMA_VRAM_PRIO_ALL;
+        const bool allow_trim = !kv_stream_phase_arena.configured;
+        vram_ledger->make_room(dev, target_free - free_now, "vision_dynamic", max_prio, allow_trim);
+        free_now = llama_vram_ledger::dev_free(dev);
+        if (free_now > before_ledger) {
+            res.ledger_reclaimed = true;
+        }
+    }
+
+    res.free_after     = free_now;
+    res.borrowed_bytes = free_now > free0 ? free_now - free0 : 0;
+    res.sufficient     = free_now >= target_free;
+    return res;
+}
+
+size_t llama_context::vram_borrow_end() {
+    if (!vram_borrow_state.active) {
+        return 0;
+    }
+    const auto st = vram_borrow_state;
+    vram_borrow_state = {};
+    size_t restored = 0;
+
+    if (st.moe_cache_suspended && moe_cache) {
+        if (moe_cache->suspended() || moe_cache->partial()) {
+            bool resumed = moe_cache->resume();
+            if (!resumed) {
+                // Trim GPU pools and retry resume once; if still tight, step down size so non-ink_stream caches recover
+                for (ggml_backend_t backend : backend_ptrs) {
+                    if (backend == backend_tsplit_sampler) { continue; }
+                    ggml_backend_dev_t bdev = ggml_backend_get_device(backend);
+                    if (!bdev || (ggml_backend_dev_type(bdev) != GGML_BACKEND_DEVICE_TYPE_GPU &&
+                                  ggml_backend_dev_type(bdev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) { continue; }
+                    auto reg = ggml_backend_dev_backend_reg(bdev);
+                    using trim_fn = size_t (*)(ggml_backend_t);
+                    if (auto trim = (trim_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim")) {
+                        trim(backend);
+                    }
+                }
+                resumed = moe_cache->resume();
+                if (!resumed && moe_cache->size() > (size_t(256) << 20)) {
+                    size_t target = moe_cache->size() / 2;
+                    for (int tries = 0; tries < 2 && !resumed && target >= (size_t(128) << 20); ++tries) {
+                        if (moe_cache->resize(target) && moe_cache->resume()) {
+                            resumed = true;
+                            break;
+                        }
+                        if (!moe_cache->suspended()) {
+                            moe_cache->suspend();
+                        }
+                        target /= 2;
+                    }
+                }
+            }
+            if (resumed) {
+                restored += moe_cache->size();
+                if (st.kvtail_dropped_bytes > 0 && moe_cache->kvtail_retired() > 0) {
+                    restored += moe_cache->kvtail_grow(st.kvtail_dropped_bytes);
+                }
+                ink_loan_grown = moe_cache->size() > ink_loan_boot;
+            } else {
+                ink_loan_grown   = false;
+                ink_loan_regrown = false;
+                LLAMA_LOG_WARN("%s: [VISDYN] could not restore MoE expert cache after vision encode (will retry on refill)\n", __func__);
+            }
+            if (!kv_stream_phase_arena.configured) {
+                sched_need_reserve = true;
+            }
+        }
+    } else if (st.kvtail_dropped_bytes > 0 && moe_cache && !moe_cache->suspended()) {
+        restored += moe_cache->kvtail_grow(st.kvtail_dropped_bytes);
+        ink_loan_grown = moe_cache->size() > ink_loan_boot;
+    }
+
+    if (st.moe_sched_trimmed && sched) {
+        synchronize();
+        for (auto & r : gf_res_prev) {
+            r.reset();
+        }
+        gf_res_prev_active = nullptr;
+        restored += ggml_backend_sched_moe_cache_restore(sched.get());
+        if (!kv_stream_phase_arena.configured) {
+            sched_need_reserve = true;
+        }
+    }
+
+    return restored;
+}
+
+struct llama_vram_borrow_result llama_vram_borrow_begin(
+        struct llama_context * ctx,
+        ggml_backend_dev_t     dev,
+        size_t                 need_bytes,
+        size_t                 margin_bytes) {
+    if (!ctx) {
+        llama_vram_borrow_result empty = {};
+        empty.margin_bytes = margin_bytes;
+        return empty;
+    }
+    return ctx->vram_borrow_begin(dev, need_bytes, margin_bytes);
+}
+
+size_t llama_vram_borrow_end(struct llama_context * ctx) {
+    return ctx ? ctx->vram_borrow_end() : 0;
+}
+
 float * llama_get_logits(llama_context * ctx) {
     if (!ctx || !ctx->prompt_warm_join()) {
         LLAMA_LOG_ERROR("%s: expert cache refill failed\n", __func__);
