@@ -27735,6 +27735,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_cuda_whole_graph_capture_count") == 0) {
         return (void *) ggml_cuda_whole_graph_capture_count;
     }
+    if (strcmp(name, "ggml_cuda_whole_graph_exec_update_count") == 0) {
+        return (void *) ggml_cuda_whole_graph_exec_update_count;
+    }
     if (strcmp(name, "ggml_cuda_whole_graph_reset_counts") == 0) {
         return (void *) ggml_cuda_whole_graph_reset_counts;
     }

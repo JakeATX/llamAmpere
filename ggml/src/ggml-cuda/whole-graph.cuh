@@ -72,6 +72,7 @@ int ggml_backend_cuda_whole_graph_try_compute(
 // Test/diagnostic counters (process-wide, relaxed atomics).
 uint64_t ggml_cuda_whole_graph_replay_count();
 uint64_t ggml_cuda_whole_graph_capture_count();
+uint64_t ggml_cuda_whole_graph_exec_update_count();
 void     ggml_cuda_whole_graph_reset_counts();
 
 // Bridge helpers implemented in ggml-cuda.cu (avoids touching common.cuh).

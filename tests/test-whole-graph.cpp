@@ -7,6 +7,7 @@
 //   5. Alternating widths + dynamic new-width builds (stc_compute reset / plan_cache flush) reuse cached graphs with 0 spurious wipes.
 //   6. Meta-buffer free invalidation (ggml_backend_buffer_free invalidates cached whole graphs safely).
 //   7. Device graph-reset recovery (ggml_backend_cuda_graph_reset invalidates live whole graphs and re-captures cleanly).
+//   8. In-place cudaGraphExecUpdate across KV-pad UID steps + anti-ping-pong promotion for live alternating pairs.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -163,16 +164,17 @@ int main() {
         void *, const struct ggml_cgraph *, struct ggml_cgraph * const * const *,
         const uint8_t *, const uint8_t *, const int *, size_t,
         uint64_t, uint64_t, uint64_t, wg_eval_fn_t, void *);
-    auto get_replays    = (u64_fn_t)            ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_replay_count");
-    auto get_captures   = (u64_fn_t)            ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_capture_count");
-    auto reset_counts   = (void_fn_t)           ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_reset_counts");
-    auto graph_reset    = (graph_reset_fn_t)    ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_graph_reset");
-    auto comm_init      = (comm_init_fn_t)      ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_init");
-    auto comm_free      = (comm_free_fn_t)      ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_free");
-    auto wg_init        = (wg_init_fn_t)        ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_init");
-    auto wg_free        = (wg_free_fn_t)        ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_free");
-    auto wg_try_compute = (wg_try_compute_fn_t) ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_try_compute");
-    if (!get_replays || !get_captures || !reset_counts ||
+    auto get_replays      = (u64_fn_t)            ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_replay_count");
+    auto get_captures     = (u64_fn_t)            ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_capture_count");
+    auto get_exec_updates = (u64_fn_t)            ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_exec_update_count");
+    auto reset_counts     = (void_fn_t)           ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_reset_counts");
+    auto graph_reset      = (graph_reset_fn_t)    ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_graph_reset");
+    auto comm_init        = (comm_init_fn_t)      ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_init");
+    auto comm_free        = (comm_free_fn_t)      ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_free");
+    auto wg_init          = (wg_init_fn_t)        ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_init");
+    auto wg_free          = (wg_free_fn_t)        ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_free");
+    auto wg_try_compute   = (wg_try_compute_fn_t) ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_try_compute");
+    if (!get_replays || !get_captures || !get_exec_updates || !reset_counts ||
         !comm_init || !comm_free || !wg_init || !wg_free || !wg_try_compute) {
         std::fprintf(stderr, "FAIL: whole-graph/comm proc addresses not found in CUDA backend\n");
         return 1;
@@ -786,8 +788,84 @@ int main() {
         }
     }
 
-    std::printf("test-whole-graph: PASS (captures=%llu replays=%llu)\n",
-                (unsigned long long) get_captures(), (unsigned long long) get_replays());
+    // 10. In-place cudaGraphExecUpdate across simulated KV-pad UID transitions (U1 -> U2 -> U3)
+    //     + anti-ping-pong promotion when a previously re-keyed UID returns and alternates live.
+    {
+        GraphInstance g3_pad1 = build_mlp_graph(mbe, H, 3, N_LAYERS, w_up, w_dn, gamma);
+        GraphInstance g3_pad2 = build_mlp_graph(mbe, H, 3, N_LAYERS, w_up, w_dn, gamma);
+
+        const uint64_t cap0 = get_captures();
+        const uint64_t upd0 = get_exec_updates();
+        const uint64_t rep0 = get_replays();
+
+        // Call #1 of g3_pad1 (same topology as live g3 donor): must update in-place via cudaGraphExecUpdate
+        // with 0 warmup passes and 0 new cudaGraphInstantiate calls!
+        check_exact("T=3 pad1 exec_update", y3_a_ref, run_and_read(g3_pad1, x3_a));
+        if (get_exec_updates() != upd0 + 1 || get_captures() != cap0 || get_replays() != rep0) {
+            std::fprintf(stderr, "FAIL: expected in-place exec_update on g3_pad1 call #1 (upd %llu->%llu, cap %llu->%llu, rep %llu->%llu)\n",
+                         (unsigned long long) upd0, (unsigned long long) get_exec_updates(),
+                         (unsigned long long) cap0, (unsigned long long) get_captures(),
+                         (unsigned long long) rep0, (unsigned long long) get_replays());
+            return 1;
+        }
+        check_exact("T=3 pad1 replay", y3_b_ref, run_and_read(g3_pad1, x3_b));
+        if (get_replays() != rep0 + 1 || get_exec_updates() != upd0 + 1 || get_captures() != cap0) {
+            std::fprintf(stderr, "FAIL: expected replay on g3_pad1 call #2\n");
+            return 1;
+        }
+
+        // Call #1 of g3_pad2 (re-keys g3_pad1's donor slot in-place): +1 exec_update, +0 captures.
+        check_exact("T=3 pad2 exec_update", y3_b_ref, run_and_read(g3_pad2, x3_b));
+        if (get_exec_updates() != upd0 + 2 || get_captures() != cap0 || get_replays() != rep0 + 1) {
+            std::fprintf(stderr, "FAIL: expected in-place exec_update on g3_pad2 call #1\n");
+            return 1;
+        }
+        check_exact("T=3 pad2 replay", y3_a_ref, run_and_read(g3_pad2, x3_a));
+        if (get_replays() != rep0 + 2 || get_exec_updates() != upd0 + 2 || get_captures() != cap0) {
+            std::fprintf(stderr, "FAIL: expected replay on g3_pad2 call #2\n");
+            return 1;
+        }
+
+        // Anti-ping-pong: g3_pad1 returns after being re-keyed out by g3_pad2 -> must promote to its
+        // own dedicated slot (warm -> capture) instead of stealing g3_pad2's donor slot.
+        const uint64_t cap_pp = get_captures();
+        const uint64_t upd_pp = get_exec_updates();
+        const uint64_t rep_pp = get_replays();
+        check_exact("T=3 pad1 return warm", y3_a_ref, run_and_read(g3_pad1, x3_a));
+        if (get_exec_updates() != upd_pp || get_captures() != cap_pp || get_replays() != rep_pp) {
+            std::fprintf(stderr, "FAIL: returning re-keyed UID stole donor instead of warming dedicated slot\n");
+            return 1;
+        }
+        check_exact("T=3 pad1 return cap", y3_b_ref, run_and_read(g3_pad1, x3_b));
+        if (get_exec_updates() != upd_pp || get_captures() != cap_pp + 1 || get_replays() != rep_pp) {
+            std::fprintf(stderr, "FAIL: returning re-keyed UID did not capture dedicated slot on call #2\n");
+            return 1;
+        }
+
+        // Both g3_pad1 and g3_pad2 now coexist: alternating 3x each must yield +6 replays, 0 updates, 0 captures.
+        const uint64_t cap_alt = get_captures();
+        const uint64_t upd_alt = get_exec_updates();
+        const uint64_t rep_alt = get_replays();
+        for (int iter = 0; iter < 3; ++iter) {
+            check_exact("T=3 pad1 alt", y3_a_ref, run_and_read(g3_pad1, x3_a));
+            check_exact("T=3 pad2 alt", y3_b_ref, run_and_read(g3_pad2, x3_b));
+        }
+        if (get_captures() != cap_alt || get_exec_updates() != upd_alt || get_replays() != rep_alt + 6) {
+            std::fprintf(stderr, "FAIL: live alternating pair did not stabilize (cap %llu->%llu, upd %llu->%llu, rep %llu->%llu)\n",
+                         (unsigned long long) cap_alt, (unsigned long long) get_captures(),
+                         (unsigned long long) upd_alt, (unsigned long long) get_exec_updates(),
+                         (unsigned long long) rep_alt, (unsigned long long) get_replays());
+            return 1;
+        }
+
+        g3_pad2.free_all();
+        g3_pad1.free_all();
+    }
+
+    std::printf("test-whole-graph: PASS (captures=%llu exec_updates=%llu replays=%llu)\n",
+                (unsigned long long) get_captures(),
+                (unsigned long long) get_exec_updates(),
+                (unsigned long long) get_replays());
 
     g1ar.free_all();
     g5.free_all();
