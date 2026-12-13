@@ -9,7 +9,10 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
-#include "ggml-impl.h"
+
+// Exported GGML_BACKEND_API counters from ggml-cuda/allreduce.cu (no CUDA headers needed).
+GGML_BACKEND_API uint64_t ggml_cuda_ar_fuse_norm_launch_count();
+GGML_BACKEND_API void     ggml_cuda_ar_fuse_norm_reset_launch_count();
 
 #include <cmath>
 #include <cstdio>
@@ -113,7 +116,8 @@ static GraphInstance build_mlp_graph(
         std::fprintf(stderr, "FAIL: ggml_gallocr_alloc_graph failed (T=%d, layers=%d)\n", T, n_layers);
         std::exit(1);
     }
-    gi.uid     = ggml_graph_next_uid();
+    static uint64_t s_next_uid = 0x770000u;
+    gi.uid     = ++s_next_uid;
     gi.gf->uid = gi.uid;
     return gi;
 }
@@ -276,12 +280,25 @@ int main() {
     }
 
     // 2. Warmup (#1) -> Capture (#2) -> Replay (#3) for both T=3 and T=5.
+    ggml_cuda_ar_fuse_norm_reset_launch_count();
     const auto y3_warm = run_and_read(g3, x3_a);
     const auto y3_cap  = run_and_read(g3, x3_a);
+    const uint64_t fn_after_g3_cap = ggml_cuda_ar_fuse_norm_launch_count();
     const auto y3_rep1 = run_and_read(g3, x3_a);
+    const uint64_t fn_after_g3_rep = ggml_cuda_ar_fuse_norm_launch_count();
     check_exact("T=3 warm vs eager", y3_a_ref, y3_warm);
     check_exact("T=3 cap  vs eager", y3_a_ref, y3_cap);
     check_exact("T=3 rep1 vs eager", y3_a_ref, y3_rep1);
+    if (fn_after_g3_cap < 6) {
+        std::fprintf(stderr, "FAIL: expected fused AR+ADD+RMSNorm to fire during g3 warmup+capture (>=6), got %llu\n",
+                     (unsigned long long) fn_after_g3_cap);
+        return 1;
+    }
+    if (fn_after_g3_rep != fn_after_g3_cap) {
+        std::fprintf(stderr, "FAIL: expected 0 host fused-norm dispatches during g3 replay, got +%llu\n",
+                     (unsigned long long) (fn_after_g3_rep - fn_after_g3_cap));
+        return 1;
+    }
 
     const auto y5_warm = run_and_read(g5, x5_a);
     const auto y5_cap  = run_and_read(g5, x5_a);
@@ -316,9 +333,15 @@ int main() {
     check_exact("T=5 async back-to-back", y5_b_ref, y5_async);
 
     // 5. 1-fused-norm-AR graph (ring3==1 -> mapped fallback, warms unfused, captures & replays).
+    ggml_cuda_ar_fuse_norm_reset_launch_count();
     const auto y2_warm = run_and_read(g1ar, x2_a);
     const auto y2_cap  = run_and_read(g1ar, x2_a);
     const auto y2_rep  = run_and_read(g1ar, x2_a);
+    if (ggml_cuda_ar_fuse_norm_launch_count() != 0) {
+        std::fprintf(stderr, "FAIL: 1-AR fallback graph should not invoke fused-norm AR (got %llu)\n",
+                     (unsigned long long) ggml_cuda_ar_fuse_norm_launch_count());
+        return 1;
+    }
     check_exact("1-AR cap vs warm", y2_warm, y2_cap);
     check_exact("1-AR rep vs cap",  y2_cap,  y2_rep);
     for (size_t i = 0; i < y2_a_ref.size(); ++i) {

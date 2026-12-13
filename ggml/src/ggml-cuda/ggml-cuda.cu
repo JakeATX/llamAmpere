@@ -7189,6 +7189,7 @@ static bool ggml_backend_cuda_reset_scratch(ggml_backend_t backend) {
         return false;
     }
     auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_whole_graph_reset_device(cuda_ctx->device);
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, [] {
         return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0;

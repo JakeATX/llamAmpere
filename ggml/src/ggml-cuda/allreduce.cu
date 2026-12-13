@@ -1,4 +1,5 @@
 #include "allreduce.cuh"
+#include "whole-graph.cuh"
 #include "allreduce-l2pf.cuh"
 #include "allreduce-lockstep.cuh"
 #include "allreduce-fuse-norm.cuh"
@@ -966,11 +967,10 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         if (ar_mapped && ar_mapped[0] != '\0') {
             p->mapped_mode = static_cast<int>(ggml_cuda_ar_env_i64("GGML_CUDA_AR_MAPPED", 0));
         } else {
-            // When GGML_CUDA_WHOLE_GRAPH=1 is active and neither P2P nor lockstep nor tag3 was
-            // explicitly requested, auto-enable zero-copy mapped-host AllReduce so whole-step
-            // graph capture works out of the box without extra env vars.
-            const char * wg = getenv("GGML_CUDA_WHOLE_GRAPH");
-            const bool wg_on = wg != nullptr && atoi(wg) != 0 && !ggml_cuda_graphs_disabled_by_env();
+            // When GGML_CUDA_WHOLE_GRAPH=1 is active (and CUDA graphs are compiled in and enabled)
+            // and neither P2P nor lockstep nor tag3 was explicitly requested, auto-enable zero-copy
+            // mapped-host AllReduce so whole-step graph capture works out of the box.
+            const bool wg_on = ggml_cuda_whole_graph_enabled();
             const bool tag3_req = ggml_cuda_ar_env_u64("GGML_CUDA_AR_TAG3", 0) != 0;
             p->mapped_mode = (wg_on && p->p2p_mode == 0 && !p->lockstep && !tag3_req) ? 1 : 0;
         }
