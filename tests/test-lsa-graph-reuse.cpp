@@ -179,6 +179,30 @@ static void test_pure_eligibility_and_step_state() {
     assert(!llama_lsa_reuse_step_ok(c, st));
     st.commits_empty = true;
 
+    // Adaptive keep (c.adapt=true): reusable iff both built and current snapshots are valid and match
+    c.adapt = true;
+    assert(llama_lsa_graph_reuse_eligible(c, false));
+    assert(llama_lsa_graph_reuse_eligible(c, true));
+    st.built_adapt_valid   = true;
+    st.cur_adapt_valid     = true;
+    st.built_adapt_keep_lr = 51072;
+    st.cur_adapt_keep_lr   = 51072;
+    st.built_adapt_dense   = false;
+    st.cur_adapt_dense     = false;
+    assert(llama_lsa_reuse_step_ok(c, st));
+    st.cur_adapt_keep_lr = 49152;
+    assert(!llama_lsa_reuse_step_ok(c, st));
+    st.cur_adapt_keep_lr = 51072;
+    st.cur_adapt_dense = true;
+    assert(!llama_lsa_reuse_step_ok(c, st));
+    st.cur_adapt_dense = false;
+    st.built_adapt_valid = false;
+    assert(!llama_lsa_reuse_step_ok(c, st));
+    st.built_adapt_valid = true;
+    st.cur_adapt_valid = false;
+    assert(!llama_lsa_reuse_step_ok(c, st));
+    c.adapt = false;
+
     // Dense fallback graph (has_cell_pos == false) on SJ-KVaRN with LSA active:
     // must NOT blindly reuse (prevents skipping llama_lsa_seq_guard or trapping MULTI dense)
     st.has_cell_pos = false;
@@ -233,11 +257,15 @@ static int exercise_env(const std::string & dir, const std::string & mode) {
     setenv("LLAMA_LSA_MAP", (dir + "/a.gguf").c_str(), 1);
     setenv("LLAMA_LSA_IDX_CACHE", "1", 1);
     if (mode == "adapt_default") {
-        // LLAMA_LSA_ADAPT defaults ON when LSA is enabled (51K floor), which disables static graph reuse
+        // LLAMA_LSA_ADAPT defaults ON when LSA is enabled (51K floor) and now allows adaptive-checked graph reuse
         assert(llama_lsa_cfg().adapt);
         assert(llama_lsa_cfg().keep_min_cells == 51072);
-        assert(!llama_lsa_graph_reuse_on(false));
-        assert(!llama_lsa_graph_reuse_on(true));
+        assert(llama_lsa_graph_reuse_on(false));
+        assert(llama_lsa_graph_reuse_on(true));
+        // Uninitialized context must fail closed in llama_lsa_adapt_peek
+        int64_t klr = -1;
+        bool dense = false;
+        assert(!llama_lsa_adapt_peek(llama_lsa_cfg(), 100000, &klr, &dense));
         return 0;
     }
     setenv("LLAMA_LSA_ADAPT", "0", 1);

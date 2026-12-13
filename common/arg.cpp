@@ -1045,7 +1045,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         if (key == "--preset" || card_key == "24dense" || card_key == "16dense" || card_key == "12dense" ||
             card_key == "10dense" || card_key == "8dense" ||
             card_key == "24ink" || card_key == "24ink-mu4" || card_key == "12ink" || card_key == "10ink" || card_key == "8ink" ||
-            card_key == "12qwen4" || card_key == "10qwen4" || card_key == "8qwen4") {
+            card_key == "16qwen4" || card_key == "12qwen4" || card_key == "10qwen4" || card_key == "8qwen4") {
             if (++card_selectors > 1) {
                 throw std::invalid_argument("select only one card preset");
             }
@@ -6865,11 +6865,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
     add_opt(common_arg(
-        {"--preset"}, "auto|24dense|16dense|12dense|10dense|8dense|24ink|12ink|10ink|8ink|12qwen4|10qwen4|8qwen4",
+        {"--preset"}, "auto|24dense|16dense|12dense|10dense|8dense|24ink|12ink|10ink|8ink|16qwen4|12qwen4|10qwen4|8qwen4",
         "card profile: auto = picked from the -m file (it must be a model the presets were made for) and the memory of "
         "the smallest GPU in use (--device, else all; cards of different sizes need --device); *dense = 27B dense, *ink = Inkling 2 Mini (8/10/12ink: experts in RAM, auto-sized VRAM expert cache, "
         "4/4 KV, drafter off unless --card-drafter on; 24ink: whole model on the GPU, 262K, DSpark drafter "
-        "Inkling-2-Mini-ATX-Drafter-Q8_0.gguf from beside the model, or from the -hf repo), *qwen4 = Qwen4-35B-A3B small cards (8/10/12qwen4: auto-sized VRAM expert cache, 4/4 KV, built-in MTP on GPU); append headless or "
+        "Inkling-2-Mini-ATX-Drafter-Q8_0.gguf from beside the model, or from the -hf repo), *qwen4 = Qwen4-35B-A3B small cards (8/10/12/16qwen4: auto-sized VRAM expert cache, 4/4 KV, built-in MTP on GPU); append headless or "
         "-headless for a 500 MiB margin (default: 1024; 8dense: always 500); explicit flags override",
         [](common_params & params, const std::string & value) {
             if (value == "auto" || value == "auto-headless") {
@@ -6923,6 +6923,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg({"8ink", "8ink-headless"}, "alias for --preset 8ink (Inkling 2 Mini, 8 GB card, one slot)",
         [](common_params & params) { params.card_preset = "8ink"; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg({"16qwen4", "16qwen4-headless"}, "alias for --preset 16qwen4 (Qwen4-35B-A3B, 16 GB card, one slot, 256K ctx)",
+        [](common_params & params) { params.card_preset = "16qwen4"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg({"12qwen4", "12qwen4-headless"}, "alias for --preset 12qwen4 (Qwen4-35B-A3B, 12 GB card, one slot, 256K ctx)",
         [](common_params & params) { params.card_preset = "12qwen4"; }
