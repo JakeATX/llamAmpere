@@ -5506,6 +5506,8 @@ private:
                     prompt_cache->disk.guard_cap  = 0;
                 }
 
+                prompt_cache->disk.max_age_s = 86400ll * params_base.cache_disk_max_age_days;
+
                 std::string err;
                 if (dir.empty() || !prompt_cache->disk_open(dir, disk_cache_key, limit, err)) {
                     SRV_WRN("prompt cache disk tier disabled, running RAM-only: %s\n",

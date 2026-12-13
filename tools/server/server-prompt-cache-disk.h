@@ -6,7 +6,7 @@
 // consulted on a RAM miss. Entries are keyed: the key string describes the model and every setting that
 // changes the layout or the meaning of the serialized KV / recurrent state, and an entry whose key does not
 // match is never restored. Several servers (different models, different KV settings) can share a directory:
-// foreign entries count toward the size limit and the FIFO order, but are never read.
+// foreign entries count toward the size limit and the eviction order, but are never read.
 //
 // file layout (little-endian), version 4:
 //   magic "LCPC", u32 version, u64 key_hash, u32 key_len, char key[key_len],
@@ -20,6 +20,8 @@
 // Writes go to a ".pc-*.tmp" file that is renamed into place, so a crash never leaves a readable partial
 // entry. At startup, stale temp files, files of another format version, truncated files and files whose
 // header does not parse are deleted; a checksum mismatch found at read time deletes the file too.
+// The eviction order is least recently used: a restore updates the file's modification time like a write does.
+// Entries not written or restored for max_age_s seconds are deleted (0 = no age limit).
 
 #include "common.h"
 #include "llama.h"
@@ -34,7 +36,7 @@ struct server_prompt_disk_entry {
     std::string  file;
     llama_tokens tokens;          // only loaded for entries whose key matches
     size_t       size  = 0;       // bytes on disk
-    int64_t      mtime = 0;       // write time (ns since the epoch), defines the FIFO order
+    int64_t      mtime = 0;       // last write or restore (ns since the epoch), defines the eviction order
     bool         match = false;   // key matches this server's model + KV configuration
 };
 
@@ -85,7 +87,10 @@ struct server_prompt_disk_tier {
     // temp files older than this are leftovers of a crashed writer
     int64_t     tmp_stale_s = 120;
 
-    // all entries in the directory, oldest first
+    // entries not written or restored for this many seconds are deleted (0 = no age limit)
+    int64_t     max_age_s = 0;
+
+    // all entries in the directory, least recently used first
     std::list<server_prompt_disk_entry> entries;
 
     // counters (for logs and tests)
@@ -135,8 +140,10 @@ struct server_prompt_disk_tier {
 
     void remove(std::list<server_prompt_disk_entry>::iterator it);
 
-    // drop index entries whose file is gone, pick up files written by other processes, then evict the
-    // oldest entries (by write time) until the directory fits the limit
+    // mark an entry as just used: it moves to the end of the eviction order and its age restarts
+    void touch(std::list<server_prompt_disk_entry>::iterator it);
+
+    // drop index entries whose file is gone, pick up files written by other processes, then evict the least recently used entries until the directory fits the limit
     void enforce_limit();
 
 private:
@@ -149,5 +156,6 @@ private:
 
     bool parse_header(const std::string & file, server_prompt_disk_entry & e, bool & bad) const;
     void scan(bool initial);
+    void expire();
     bool guard_allows(uint64_t need);
 };
