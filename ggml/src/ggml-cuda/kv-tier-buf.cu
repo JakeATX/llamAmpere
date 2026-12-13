@@ -544,13 +544,34 @@ static __global__ void kv_tier_shrink_slots_kernel(
             tm.imp16[s] = 0u;
         }
     }
-    if (blockIdx.x == 0 && threadIdx.x == 0 && new_slots > 0) {
+}
+
+// R7-M4: Exact single-block recount of remaining occupied hot slots in [0, new_slots) after shrink
+// so ctl[5] never stays inflated above actual live occupancy (preventing false 2-hit admission gating!).
+static __global__ void kv_tier_recount_occupied_kernel(
+        const ggml_cuda_tiered_map * d_tm, uint32_t new_slots) {
+    const ggml_cuda_tiered_map tm = *d_tm;
+    const auto & m = tm.base;
+    __shared__ uint32_t s_sum[256];
+    uint32_t local = 0u;
+    for (uint32_t s = threadIdx.x; s < new_slots; s += blockDim.x) {
+        if (m.tags[s] >= 0) {
+            ++local;
+        }
+    }
+    s_sum[threadIdx.x] = local;
+    __syncthreads();
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1u) {
+        if (threadIdx.x < stride) {
+            s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0 && new_slots > 0u) {
         if (m.ctl[1] >= new_slots) {
             m.ctl[1] %= new_slots;
         }
-        if (m.ctl[5] > new_slots) {
-            m.ctl[5] = new_slots;
-        }
+        m.ctl[5] = s_sum[0];
     }
 }
 
@@ -3666,6 +3687,37 @@ bool ggml_backend_cuda_kv_tier_extend_stage2_vmm(
         b->stage1_mapped_groups = prev_g;
         return false;
     }
+    // R7-H2: Mirror any authoritative host_valid[r] == 1 records inside [prev_g, target_g) H2D into
+    // the newly zero-mapped VMM pages so Stage 2 GPU readers see authoritative bytes and subsequent
+    // step_cutover expansion never overwrites host_cpu with zero-filled VMM pages!
+    bool mirrored_any = false;
+    for (auto & e : b->tensors) {
+        const uint32_t g = std::min(target_g, e->records);
+        if (e->host_cpu == nullptr || e->vmm_ptr == nullptr || e->host_valid.size() < g) {
+            continue;
+        }
+        uint32_t r = std::min(prev_g, g);
+        while (r < g) {
+            if (e->host_valid[r] == 0) {
+                ++r;
+                continue;
+            }
+            uint32_t run_end = r + 1u;
+            while (run_end < g && e->host_valid[run_end] != 0) {
+                ++run_end;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(
+                    e->vmm_ptr  + size_t(r) * stride,
+                    e->host_cpu + size_t(r) * stride,
+                    size_t(run_end - r) * stride,
+                    cudaMemcpyHostToDevice, b->copy_stream));
+            mirrored_any = true;
+            r = run_end;
+        }
+    }
+    if (mirrored_any && b->copy_stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(b->copy_stream));
+    }
     return true;
 }
 
@@ -4035,7 +4087,11 @@ bool ggml_backend_cuda_kv_tier_step_cutover(
                 const uint32_t want = std::min(n_sealed_records, mapped_cap);
                 if (want > e->evac_target) {
                     for (uint32_t r = e->evac_target; r < want; ++r) {
-                        e->host_valid[r] = 0;
+                        // R7-H2: Preserve authoritative host writes landed via set_tensor/memset_tensor before extend!
+                        // Any GPU seal onto record r sets evac_dirty[r] = 1, which kv_tier_drain_dirty_vmm already queued!
+                        if (e->host_valid[r] != 0) {
+                            continue;
+                        }
                         if (e->in_evac_queue[r] == 0) {
                             e->in_evac_queue[r] = 1;
                             e->evac_order.push_back(r);
@@ -4302,6 +4358,7 @@ bool ggml_backend_cuda_kv_tier_shrink_slots(
         const uint32_t n_evict = old_slots - new_slots;
         const uint32_t nblk = std::max<uint32_t>(1u, (n_evict + 255u) / 256u);
         kv_tier_shrink_slots_kernel<<<nblk, 256, 0, b->copy_stream>>>(e->device_map, new_slots, old_slots);
+        kv_tier_recount_occupied_kernel<<<1, 256, 0, b->copy_stream>>>(e->device_map, new_slots);
         CUDA_CHECK(cudaGetLastError());
         e->map.base.slots = new_slots;
         if (e->map.sink_units >= new_slots) {
@@ -4416,11 +4473,13 @@ bool ggml_backend_cuda_kv_tier_test_resolve(
 
     if (e->map.base.stage_n > 0) {
         kv_tier_stage_reset_kernel<<<1, 256>>>(e->device_map);
+        ++e->reset_launched;
     }
     kv_tier_begin_epoch_kernel<<<1, 256>>>(e->device_map);
     const uint32_t nb = std::max<uint32_t>(1u, (n_units + 255u) / 256u);
     kv_tier_mark_units_body_kernel<<<nb, 256>>>(e->device_map, d_ids, d_scores, n_units);
     kv_tier_assign_clock_kernel<<<1, 256>>>(e->device_map);
+    ++e->assign_launched;
     kv_tier_copy_assigned_kernel<<<dim3(64, e->map.base.heads), 128>>>(e->device_map);
     if (e->map.base.stage_n > 0) {
         kv_tier_copy_staged_kernel<<<dim3(64, e->map.base.heads), 128>>>(e->device_map);
@@ -4506,6 +4565,8 @@ bool ggml_backend_cuda_kv_tier_test_capture_replay(
     CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
 
     // Launch #1 (with original policy)
+    if (e->map.base.stage_n > 0) { ++e->reset_launched; }
+    ++e->assign_launched;
     CUDA_CHECK(cudaGraphLaunch(exec, cap_stream));
     CUDA_CHECK(cudaStreamSynchronize(cap_stream));
     std::vector<int32_t> h_table(e->total_units);
@@ -4527,6 +4588,8 @@ bool ggml_backend_cuda_kv_tier_test_capture_replay(
     }
 
     // Launch #2 (replaying the EXACT SAME cudaGraphExec_t!)
+    if (e->map.base.stage_n > 0) { ++e->reset_launched; }
+    ++e->assign_launched;
     CUDA_CHECK(cudaGraphLaunch(exec, cap_stream));
     CUDA_CHECK(cudaStreamSynchronize(cap_stream));
     if (out_table_after) {
@@ -4868,10 +4931,12 @@ bool ggml_backend_cuda_kv_tier_test_two_ctx_join(
     ggml_cuda_kv_tier_join(ctxA, tensor);
     if (e->map.base.stage_n > 0) {
         kv_tier_stage_reset_kernel<<<1, 256, 0, ctxA.stream()>>>(e->device_map);
+        ++e->reset_launched;
     }
     kv_tier_begin_epoch_kernel<<<1, 256, 0, ctxA.stream()>>>(e->device_map);
     kv_tier_mark_units_body_kernel<<<1, 256, 0, ctxA.stream()>>>(e->device_map, d_ids, nullptr, n_units);
     kv_tier_assign_clock_kernel<<<1, 256, 0, ctxA.stream()>>>(e->device_map);
+    ++e->assign_launched;
     kv_tier_launch_staged_copy(ctxA, b, e);
     kv_tier_copy_assigned_kernel<<<dim3(128, e->map.base.heads), 128, 0, ctxA.stream()>>>(e->device_map);
 
@@ -5053,17 +5118,12 @@ bool ggml_backend_cuda_kv_tier_test_ahead_reseal(
     return step1_staged && step2_armed && step2_old_dma_present && step4_restaged_fresh;
 }
 
-// Deterministic small GPU delay kernel (~2 ms) to verify busy-stream ahead-skip guard without fast-GPU races (R6-M3).
-static __global__ void kv_tier_test_spin_kernel(unsigned long long cycles) {
-    const unsigned long long t0 = clock64();
-    while (clock64() - t0 < cycles) {
-        __nanosleep(100);
-    }
-}
-
-// R5-B2 + R5-H4 + R6-M3: Back-to-back async submission ahead-ordering & strict slot <= -3 2-hit promotion test!
-// 1. Proves execution-time busy-skip vs idle-arm ordering: while ctx.stream() has an in-flight unarmed prepare,
-//    page_ahead MUST skip arming (ahead_ctl_host[0] == 0); once synced, page_ahead MUST arm (ahead_ctl_host[0] == 1).
+// R5-B2 + R5-H4 + R6-M3 + R7-M3 + R7-M5: Deterministic ahead-ordering & strict slot <= -3 2-hit promotion test!
+// 1. Proves deterministic busy-skip vs idle-arm guard (ZERO timing dependence, ZERO SM70 intrinsics):
+//    - Outstanding reset (reset_done < reset_launched) -> page_ahead MUST skip (ahead_ctl_host[0] == 0).
+//    - Outstanding assign (assign_done < assign_launched) -> page_ahead MUST skip (ahead_ctl_host[0] == 0).
+//    - Matching counters -> page_ahead MUST arm (ahead_ctl_host[0] == 1).
+//    - Back-to-back async loop without intermediate host sync finishes with exact counter parity.
 // 2. Shifts working set from unit_a -> unit_b and verifies obsolete unit_a is dropped from ahead_mirror_host!
 // 3. Enables 2-hit admission and tests a brand-new untouched cold unit_c:
 //    - Initial table[unit_c] == -1 (cold)
@@ -5133,14 +5193,25 @@ bool ggml_backend_cuda_kv_tier_test_async_ahead_order(
     ggml_cuda_kv_tier_prepare_page(ctx, &dst1_a);
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
 
-    // 1b. R6-M3: Deterministic execution-time busy-skip check!
-    // Delay ctx.stream() ~3 ms BEFORE prepare_page so GPU has NOT completed stage_reset/assign_clock yet!
-    kv_tier_test_spin_kernel<<<1, 1, 0, ctx.stream()>>>(8000000ULL);
-    ggml_cuda_kv_tier_prepare_page(ctx, &dst1_a);
-    ggml_cuda_kv_tier_page_ahead(ctx, &dst0_a); // MUST skip while reset_done < reset_launched!
-    const bool busy_skipped_ok = (e1->ahead_ctl_host[0] == 0);
-    // Queue 3 more back-to-back async resolves without intermediate sync!
-    for (int iter = 0; iter < 3; ++iter) {
+    // 1b. R7-M3 + R7-M5: 100% deterministic busy-skip guard check (no spin kernel, no timing race, SM50+ clean)!
+    // Simulate an in-flight outstanding stage_reset (reset_done < reset_launched) -> page_ahead MUST skip!
+    const uint32_t saved_r = e1->reset_launched;
+    ++e1->reset_launched;
+    ggml_cuda_kv_tier_page_ahead(ctx, &dst0_a);
+    const bool busy_reset_skipped = (e1->ahead_ctl_host[0] == 0);
+    e1->reset_launched = saved_r;
+    // Simulate an in-flight outstanding assign_clock (assign_done < assign_launched) -> page_ahead MUST skip!
+    const uint32_t saved_a = e1->assign_launched;
+    ++e1->assign_launched;
+    ggml_cuda_kv_tier_page_ahead(ctx, &dst0_a);
+    const bool busy_assign_skipped = (e1->ahead_ctl_host[0] == 0);
+    e1->assign_launched = saved_a;
+    // With counters restored/matching -> page_ahead MUST immediately arm!
+    ggml_cuda_kv_tier_page_ahead(ctx, &dst0_a);
+    const bool idle_rearmed_after_skip = (e1->ahead_ctl_host[0] == 1);
+    const bool busy_skipped_ok = busy_reset_skipped && busy_assign_skipped && idle_rearmed_after_skip;
+    // Queue 4 back-to-back async resolves without intermediate sync!
+    for (int iter = 0; iter < 4; ++iter) {
         ggml_cuda_kv_tier_prepare_page(ctx, &dst1_a);
         ggml_cuda_kv_tier_page_ahead(ctx, &dst0_a);
     }
@@ -5361,22 +5432,66 @@ bool ggml_backend_cuda_kv_tier_test_qsa_prepare(
     ggml_tensor counts_t{};
     ggml_tensor mask_t{};
 
+    const size_t unit_total_bytes = size_t(e->map.base.heads) * e->map.unit_head_bytes;
+    const uint32_t P = std::max<uint32_t>(1u, e->map.base.group / GGML_QSA_PAGE_CELLS);
+
+    // R7-M2: Verify every requested target page starts COLD (table == -1) so prepare_qsa MUST actually mark & load it!
+    for (uint32_t i = 0; i < n_positions; ++i) {
+        const int pos = cell_positions_host[i];
+        if (pos < 0 || pos >= mask_n) {
+            CUDA_CHECK(cudaFree(d_desc));
+            return false;
+        }
+        const uint32_t page = (uint32_t(pos) / e->map.base.group) * P + ((uint32_t(pos) % e->map.base.group) / GGML_QSA_PAGE_CELLS);
+        int32_t pre_entry = 0;
+        CUDA_CHECK(cudaMemcpy(&pre_entry, e->map.base.table + page, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        if (pre_entry != -1) {
+            CUDA_CHECK(cudaFree(d_desc));
+            return false;
+        }
+    }
+
+    // R7-M2: For kv_rows route, include TWO distinct cold decoys exercising mask exclusion & counts exclusion INDEPENDENTLY!
+    int32_t decoy_masked_pos   = -1;
+    int32_t decoy_over_cnt_pos = -1;
+    uint32_t decoy_masked_page   = UINT32_MAX;
+    uint32_t decoy_over_cnt_page = UINT32_MAX;
+    if (use_kv_rows && e->records >= 4u) {
+        decoy_masked_pos    = int32_t((e->records - 2u) * e->map.base.group);
+        decoy_over_cnt_pos  = int32_t((e->records - 1u) * e->map.base.group);
+        decoy_masked_page   = (e->records - 2u) * P;
+        decoy_over_cnt_page = (e->records - 1u) * P;
+        int32_t d0 = 0, d1 = 0;
+        CUDA_CHECK(cudaMemcpy(&d0, e->map.base.table + decoy_masked_page, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&d1, e->map.base.table + decoy_over_cnt_page, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        if (d0 != -1 || d1 != -1) {
+            CUDA_CHECK(cudaFree(d_desc));
+            return false;
+        }
+    }
+
     if (use_kv_rows) {
-        // Build kv_rows [n_res] with n_positions live entries + 1 masked-out decoy at the end, plus counts + packed I32 mask!
-        const uint32_t n_res = n_positions + 1u;
+        // Layout: [0..n_positions-1] = live targets (j < cnt, mask bit = 1)
+        //         [n_positions]      = decoy_masked_pos (j < cnt, mask bit = 0 -> excluded ONLY by packed I32 mask!)
+        //         [n_positions + 1]  = decoy_over_cnt_pos (j >= cnt, mask bit = 1 -> excluded ONLY by counts!)
+        const uint32_t n_res = n_positions + 2u;
         std::vector<int32_t> h_rows(n_res, 0);
         for (uint32_t i = 0; i < n_positions; ++i) { h_rows[i] = cell_positions_host[i]; }
-        h_rows[n_positions] = 0; // decoy beyond counts or masked out!
+        h_rows[n_positions]      = decoy_masked_pos;
+        h_rows[n_positions + 1u] = decoy_over_cnt_pos;
         CUDA_CHECK(cudaMalloc(&d_ids, n_res * sizeof(int32_t)));
         CUDA_CHECK(cudaMemcpyAsync(d_ids, h_rows.data(), n_res * sizeof(int32_t), cudaMemcpyHostToDevice, ctx.stream()));
 
-        const int32_t cnt_val = int32_t(n_positions);
+        const int32_t cnt_val = int32_t(n_positions + 1u); // includes decoy_masked_pos, excludes decoy_over_cnt_pos!
         CUDA_CHECK(cudaMalloc(&d_counts, sizeof(int32_t)));
         CUDA_CHECK(cudaMemcpyAsync(d_counts, &cnt_val, sizeof(int32_t), cudaMemcpyHostToDevice, ctx.stream()));
 
         const size_t n_words = (n_res + 31u) / 32u;
         std::vector<uint32_t> h_mask(n_words, 0u);
         for (uint32_t i = 0; i < n_positions; ++i) { h_mask[i >> 5] |= (1u << (i & 31u)); }
+        // Bit n_positions stays 0 (excludes decoy_masked_pos via mask ONLY!)
+        // Bit n_positions + 1 is SET to 1 (so decoy_over_cnt_pos is excluded via counts ONLY!)
+        h_mask[(n_positions + 1u) >> 5] |= (1u << ((n_positions + 1u) & 31u));
         CUDA_CHECK(cudaMalloc(&d_mask, n_words * sizeof(uint32_t)));
         CUDA_CHECK(cudaMemcpyAsync(d_mask, h_mask.data(), n_words * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx.stream()));
 
@@ -5421,8 +5536,14 @@ bool ggml_backend_cuda_kv_tier_test_qsa_prepare(
     CUDA_CHECK(cudaMemcpy(&ctl3, e->map.base.ctl + 3, sizeof(uint32_t), cudaMemcpyDeviceToHost));
     if (out_ctl3) { *out_ctl3 = ctl3; }
 
-    const size_t unit_total_bytes = size_t(e->map.base.heads) * e->map.unit_head_bytes;
-    const uint32_t P = std::max<uint32_t>(1u, e->map.base.group / GGML_QSA_PAGE_CELLS);
+    bool decoys_excluded = true;
+    if (use_kv_rows && decoy_masked_page < e->total_units && decoy_over_cnt_page < e->total_units) {
+        int32_t dm = 0, dc = 0;
+        CUDA_CHECK(cudaMemcpy(&dm, e->map.base.table + decoy_masked_page, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&dc, e->map.base.table + decoy_over_cnt_page, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        decoys_excluded = (dm == -1 && dc == -1);
+    }
+
     for (uint32_t i = 0; i < n_positions; ++i) {
         const int pos = cell_positions_host[i];
         const uint32_t g = uint32_t(pos) / e->map.base.group;
@@ -5448,7 +5569,7 @@ bool ggml_backend_cuda_kv_tier_test_qsa_prepare(
     if (d_counts) { CUDA_CHECK(cudaFree(d_counts)); }
     CUDA_CHECK(cudaFree(d_ids));
     CUDA_CHECK(cudaFree(d_desc));
-    return true;
+    return decoys_excluded;
 }
 
 // R6-M1: Multi-user QSA concatenated pool-score ingestion & per-stream physical scatter regression test!

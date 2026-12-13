@@ -491,6 +491,45 @@ static void test_stage2_quanta_stage3_protect_and_reset() {
         }
         CHECK(entered_s2);
         CHECK(reached_s3);
+
+        // R7-H1: Preallocated hot-arena zero-VMM-delta interval test!
+        // Reproduces Astra's exact failure trace: 6 GiB evac remaining, 864 MiB preallocated VMM slack,
+        // 4 MiB physical headroom, next_vmm_growth_bytes == 0 during all 54 preallocated batches,
+        // logical_growth_bytes == 16 MiB/step -> MUST still pace at 128 MiB/step and reach Stage 3 with 0 urgent stalls!
+        auto pre = make_base_in(24576, 1028, 131072); // free = 1028 MiB -> headroom = 4 MiB above 1024 MiB reserve
+        pre.stage                    = LLAMA_KV_TIER_STAGE2_CUTOVER;
+        pre.in_place_codec           = false;
+        pre.record_bytes_total       = 4 * MiB;
+        pre.n_sealed_records         = 1536;
+        pre.total_records            = 2048;
+        pre.quantum_bytes            = 32 * MiB;
+        pre.baseline_free_bytes      = 12288 * MiB;
+        int64_t pre_evac             = 6144 * MiB; // 6 GiB backlog
+        int64_t pre_slack            = 864 * MiB;  // 54 batches * 16 MiB preallocated hot arena!
+        bool pre_done = false;
+        for (int b = 0; b < 80; ++b) {
+            pre.evac_remaining_bytes     = pre_evac;
+            pre.next_vmm_growth_bytes    = (pre_slack >= 16 * MiB) ? 0 : (16 * MiB); // 0 during preallocated interval!
+            pre.logical_growth_bytes     = 16 * MiB;
+            pre.stage2_free_runway_bytes = 4 * MiB + pre_slack;
+            auto r = llama_kv_tier_step(pre);
+            if (r.action == LLAMA_KV_TIER_ACT_FINISH_CUTOVER) {
+                pre_done = true;
+                break;
+            }
+            CHECK(r.action == LLAMA_KV_TIER_ACT_STEP_CUTOVER);
+            CHECK(!r.urgent_evac);
+            CHECK(r.evac_quantum_bytes <= 256 * MiB);
+            if (b < 10) {
+                CHECK(r.evac_quantum_bytes >= 128 * MiB); // Active rate-coupled pacing even when next_vmm_growth_bytes == 0!
+            }
+            pre_evac = std::max<int64_t>(0, pre_evac - r.evac_quantum_bytes);
+            if (pre_evac > 0) {
+                pre_evac += 16 * MiB;
+                pre_slack = std::max<int64_t>(0, pre_slack - 16 * MiB);
+            }
+        }
+        CHECK(pre_done);
     }
 
     // R6-M2: Unit test production llama_kv_tier_plan_restore_groups() with fragmented peer physical IDs!
@@ -1569,23 +1608,87 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
             ggml_backend_tensor_get(t, s3_r0.data(), 0, spec.record_stride);
             CHECK(std::memcmp(s3_r0.data(), resealed_rec0.data(), spec.record_stride) == 0);
 
-            // R6-H1 + R6-M1: On QSA fixture (ci == 0), test BOTH production prepare_qsa routes
-            // (src[7] union_ids AND Split-K kv_rows + counts + packed I32 mask) AND 2-sequence opposing-importance scores!
+            // R7-M2: On QSA fixture (ci == 0), test BOTH production prepare_qsa routes on DISJOINT COLD positions!
+            // Route 1 (src[7] union_ids) and Route 2 (Split-K kv_rows + counts + packed I32 mask) each prove cold (-1)
+            // -> resident/staged transitions, independent mask & counts decoy exclusion, and exact unpacked QSA bytes!
             if (ci == 0) {
                 const size_t qsa_unit_bytes = size_t(spec.heads_local) * spec.unit_head_bytes;
-                const int32_t qsa_pos[4] = { 0, 128 * 4 + 4, 128 * 10 + 12, 128 * 25 + 20 };
+                const int32_t qsa_pos_ids[4] = { 128 * 2 + 0, 128 * 4 + 4, 128 * 10 + 12, 128 * 25 + 20 };
+                const int32_t qsa_pos_kvr[4] = { 128 * 3 + 8, 128 * 7 + 4, 128 * 14 + 16, 128 * 30 + 24 };
                 uint32_t ctl3_ids = 0, ctl3_kvr = 0;
                 int32_t tbl_ids[4] = {}, tbl_kvr[4] = {};
                 std::vector<uint8_t> out_ids(4 * qsa_unit_bytes, 0), out_kvr(4 * qsa_unit_bytes, 0);
-                // Route 1: src[7] union_ids
-                CHECK(p.test_qsa_prep(buf, t, /*use_kv_rows=*/false, qsa_pos, 4, &ctl3_ids, tbl_ids, out_ids.data(), qsa_unit_bytes));
+                // Route 1: src[7] union_ids (disjoint cold positions!)
+                CHECK(p.test_qsa_prep(buf, t, /*use_kv_rows=*/false, qsa_pos_ids, 4, &ctl3_ids, tbl_ids, out_ids.data(), qsa_unit_bytes));
                 CHECK(ctl3_ids == 1u);
                 for (int i = 0; i < 4; ++i) { CHECK(tbl_ids[i] >= 0 || tbl_ids[i] <= -3); }
-                // Route 2: Split-K kv_rows + counts + packed I32 mask (src[7] == nullptr!)
-                CHECK(p.test_qsa_prep(buf, t, /*use_kv_rows=*/true, qsa_pos, 4, &ctl3_kvr, tbl_kvr, out_kvr.data(), qsa_unit_bytes));
+                // Route 2: Split-K kv_rows + counts + packed I32 mask on DISJOINT cold positions + independent decoys!
+                CHECK(p.test_qsa_prep(buf, t, /*use_kv_rows=*/true, qsa_pos_kvr, 4, &ctl3_kvr, tbl_kvr, out_kvr.data(), qsa_unit_bytes));
                 CHECK(ctl3_kvr == 1u);
                 for (int i = 0; i < 4; ++i) { CHECK(tbl_kvr[i] >= 0 || tbl_kvr[i] <= -3); }
-                CHECK(std::memcmp(out_ids.data(), out_kvr.data(), out_ids.size()) == 0);
+                // Verify Route 2 unpacked QSA bytes match canonical test_resolve bytes bit-for-bit!
+                int32_t kvr_unit_ids[4] = {};
+                const uint32_t P = spec.record_cells / spec.unit_cells;
+                for (int i = 0; i < 4; ++i) {
+                    kvr_unit_ids[i] = int32_t((uint32_t(qsa_pos_kvr[i]) / spec.record_cells) * P +
+                                              ((uint32_t(qsa_pos_kvr[i]) % spec.record_cells) / spec.unit_cells));
+                }
+                std::vector<uint8_t> ref_kvr(4 * qsa_unit_bytes, 0);
+                CHECK(p.test_resolve(buf, t, kvr_unit_ids, nullptr, 4, nullptr, ref_kvr.data(), qsa_unit_bytes));
+                CHECK(std::memcmp(out_kvr.data(), ref_kvr.data(), out_kvr.size()) == 0);
+
+                // R7-H2: Repacked Stage 2 host write beyond mapped_cap -> extend_stage2_vmm -> step_cutover
+                // MUST preserve authoritative nonzero host bytes (never overwrite with zero-filled VMM page)!
+                {
+                    CHECK(p.reset(buf, 16, nullptr));
+                    CHECK(p.map_groups(buf, 16, nullptr));
+                    llama_kv_tier_cutover_params cp_h2 = cp;
+                    cp_h2.n_sealed_records = 16;
+                    CHECK(p.begin(buf, &cp_h2));
+                    // Write complete nonzero record 40 while mapped_cap == 16 (lands in host_cpu, host_valid[40]=1)
+                    std::vector<uint8_t> rec40(spec.record_stride);
+                    fill_deterministic(rec40, 40404u);
+                    ggml_backend_tensor_set(t, rec40.data(), 40 * spec.record_stride, spec.record_stride);
+                    // Extend Stage 2 VMM to 41 records (mirrors host_valid[40] H2D) & step_cutover(41)!
+                    CHECK(p.extend_s2_vmm(buf, 41, nullptr));
+                    bool h2_done = false;
+                    for (int s = 0; s < 64 && !h2_done; ++s) {
+                        h2_done = p.step(buf, 2 * size_t(MiB), 41, false, nullptr);
+                    }
+                    CHECK(h2_done);
+                    std::vector<uint8_t> got40(spec.record_stride, 0);
+                    ggml_backend_tensor_get(t, got40.data(), 40 * spec.record_stride, spec.record_stride);
+                    CHECK(std::memcmp(got40.data(), rec40.data(), spec.record_stride) == 0);
+                }
+
+                // R7-M4: Shrink exact occupied-slot recount regression!
+                // Populate 8 units scattered across 16 hot slots, shrink 16 -> 8 (removing some occupied slots),
+                // enable 2-hit admission -> because empty hot slots remain (ctl[5] < 8), a brand-new cold unit
+                // MUST be admitted to a hot VRAM slot on its 1st hit (NOT falsely gated as full)!
+                {
+                    CHECK(p.reset(buf, 16, nullptr));
+                    llama_kv_tier_cutover_params cp_m4{};
+                    cp_m4.target_hot_units = 16;
+                    cp_m4.stage_units      = 4;
+                    cp_m4.sink_units       = 0;
+                    cp_m4.protect          = 1;
+                    cp_m4.n_sealed_records = 0;
+                    cp_m4.admit_2hit       = false;
+                    cp_m4.imp_lookahead    = 4;
+                    CHECK(p.begin(buf, &cp_m4));
+                    CHECK(p.step(buf, SIZE_MAX, 0, /*urgent=*/true, nullptr));
+                    // 8 misses on empty 16-slot pool with lookahead=4 scatter across [0..15] (some in [8..15]!)
+                    const int32_t init8[8] = { 10, 11, 12, 13, 14, 15, 16, 17 };
+                    CHECK(p.test_resolve(buf, t, init8, nullptr, 8, nullptr, nullptr, 0));
+                    // Shrink 16 -> 8: removes occupied slots in [8..15], recounting exact ctl[5] < 8!
+                    CHECK(p.shrink_slots(buf, 8, nullptr));
+                    CHECK(p.update_pol(buf, /*protect=*/1u, /*admit_2hit=*/true, /*sink_units=*/0u));
+                    // Brand-new cold unit 50 MUST admit directly to an empty hot VRAM slot (>= 0) on 1st hit!
+                    const int32_t cold50[1] = { 50 };
+                    int32_t tbl50[1] = { -1 };
+                    CHECK(p.test_resolve(buf, t, cold50, nullptr, 1, tbl50, nullptr, 0));
+                    CHECK(tbl50[0] >= 0);
+                }
 
                 // R6-M1: 2-sequence opposing-importance concatenated QSA score tensor + pool_idxs!
                 // Seq 0 owns physical records {5, 19} (+12.0 high), Seq 1 owns physical records {8, 41} (-12.0 low)!

@@ -216,6 +216,8 @@ llama_kv_tier_runtime::~llama_kv_tier_runtime() {
             g_host_pinned_committed.fetch_sub(e.pinned_committed, std::memory_order_acq_rel);
             e.pinned_committed = 0;
         }
+        e.last_sealed_recs = 0;
+        e.s2_growth_rate   = 0;
     }
 }
 
@@ -468,6 +470,27 @@ bool llama_kv_tier_runtime::evaluate(
                     int64_t(e.total_records) * int64_t(u_per_rec) * 16ll);
         }
 
+        // R7-H1: Track logical seal consumption rate & total Stage 2 runway (headroom + preallocated unconsumed VMM slack)
+        // so repacked Stage 2 pacing remains active even while new seals consume a preallocated hot arena (vmm_delta == 0)!
+        const uint32_t delta_sealed = (n_sealed_records > e.last_sealed_recs) ? (n_sealed_records - e.last_sealed_recs) : 0u;
+        const uint32_t pending_recs = (clamped_need > n_sealed_records) ? (clamped_need - n_sealed_records) : 0u;
+        const int64_t  cur_logical  = std::max<int64_t>(
+                int64_t(std::max(delta_sealed, pending_recs)) * rec_bytes_total,
+                next_growth_bytes);
+        if (e.stage == LLAMA_KV_TIER_STAGE2_CUTOVER) {
+            e.s2_growth_rate = std::max<int64_t>(cur_logical, (e.s2_growth_rate * 7) / 8);
+        } else {
+            e.s2_growth_rate = cur_logical;
+        }
+        e.last_sealed_recs = n_sealed_records;
+        const int64_t prealloc_slack = (st.vmm_mapped > size_t(n_sealed_records) * size_t(rec_bytes_total))
+                ? int64_t(st.vmm_mapped - size_t(n_sealed_records) * size_t(rec_bytes_total))
+                : 0;
+        int64_t eff_res_now = 0, eff_span_now = 0;
+        llama_kv_tier_vram_band(cfg.reserve_mib << 20, 1024ll << 20, e.baseline_free,
+                e.total_vram, cfg.headless, &eff_res_now, &eff_span_now);
+        const int64_t cur_headroom = std::max<int64_t>(0, int64_t(dfree) - eff_res_now);
+
         llama_kv_tier_step_in in;
         in.stage                     = e.stage;
         in.vmm_available             = llama_kv_tier_dev_vmm_available(e.dev);
@@ -480,6 +503,8 @@ bool llama_kv_tier_runtime::evaluate(
         in.pressure_span_bytes       = 1024ll << 20;
         in.hysteresis_bytes          = cfg.hysteresis_mib << 20;
         in.next_vmm_growth_bytes     = next_growth_bytes;
+        in.logical_growth_bytes      = std::max<int64_t>(cur_logical, e.s2_growth_rate);
+        in.stage2_free_runway_bytes  = cur_headroom + prealloc_slack;
         in.host_floor_bytes          = cfg.host_floor_mib << 20;
         in.kv_size_cells             = kv_size_cells;
         in.n_kv_cells                = n_kv_cells;
@@ -872,6 +897,8 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
             g_host_pinned_committed.fetch_sub(e.pinned_committed, std::memory_order_acq_rel);
             e.pinned_committed = 0;
         }
+        e.last_sealed_recs = 0;
+        e.s2_growth_rate   = 0;
         e.stage            = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
         e.host_veto_warned = false;
         // R2-H6: Always query live surviving mapped_groups from backend stats (never fabricate initial_groups on failure!).
