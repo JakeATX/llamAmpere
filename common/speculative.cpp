@@ -199,6 +199,14 @@ static bool common_speculative_mtp_chain_enabled(const common_params_speculative
     return params.chain || (env != nullptr && std::strcmp(env, "0") != 0);
 }
 
+static bool common_speculative_mtp_batch_draft_enabled() {
+    static const bool v = [] {
+        const char * env = std::getenv("LLAMA_MTP_BATCH_DRAFT");
+        return env != nullptr && std::atoi(env) != 0;
+    }();
+    return v;
+}
+
 struct common_speculative_config {
     common_speculative_type type;
     common_params_speculative params;
@@ -3492,6 +3500,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool defer_enabled = false;
     bool chain_graph   = false;
     bool chain_qwen4exp = false;
+    bool batch_draft   = false;
+    bool batch_draft_logged = false;
 
     // [#69] sampled chain (LLAMA_SPEC_CHAIN_SAMPLED=1 with the chain graph and exact p/q): the chain draws each
     // step in-graph against uniforms drawn here, the host re-derives every step and cuts at the first
@@ -3962,6 +3972,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        batch_draft = common_speculative_mtp_batch_draft_enabled() &&
+                n_seq > 1 && !is_mem_shared && !chain_heads && !chain_qwen4exp &&
+                llama_supports_mtp_batch_draft(ctx_dft);
+        if (batch_draft) {
+            if (chain_rng.size() < n_seq) {
+                chain_rng.resize(n_seq);
+            }
+            if (chain_rng_seeded.size() < n_seq) {
+                chain_rng_seeded.assign(n_seq, 0);
+            }
+            LOG_INF("%s: [MTP-BATCH] batched multi-slot MTP drafting enabled (LLAMA_MTP_BATCH_DRAFT=1, n_seq=%u)\n",
+                    __func__, n_seq);
+        }
+
         // [DRAFTFAST] LLAMA_SPEC_DEFER_CATCHUP=1: the sequential drafter also absorbs the verified catch-up rows
         // into its first draft decode, the way the chain decode does: one helper decode (and one helper graph
         // build) fewer per round. The first draft batch changes shape, so the draft's own numbers can move by
@@ -4078,7 +4102,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     ~common_speculative_impl_draft_mtp() override {
-        if (chain_sampled) {
+        if (chain_sampled || chain_st.rounds > 0) {
             chain_log_stats();
         }
         if (pipestop_on && ps_total.rounds > 0) {
@@ -5637,6 +5661,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         }
                     }
                     if (!adaptive && !pipestop_round && !(gate_on && !dp.result_q->empty()) &&
+                            !(batch_draft && !dp.result_q->empty()) &&
                             dp.result->size() < (size_t) (dp.n_min >= 0 ? dp.n_min : params.n_min)) {
                         dp.result->clear();
                         dp.result_q->clear();
@@ -5711,6 +5736,325 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result->clear();
                 }
                 return;
+            }
+        }
+
+        // [MTP-BATCH] LLAMA_MTP_BATCH_DRAFT=1: batch >= 2 active slots into one chained MTP decode
+        // (step-major layout: all S active slots share every MTP layer + LM head matmul per step, with
+        // zero inter-step host round-trips). Falls through to the sequential loop for 1 slot, lockstep
+        // multi-user pipestop, or unsupported params.
+        bool batch_caps_precomputed = false;
+        if (batch_draft && any_drafting && !cdepth && !(pipestop_round && equal_depth_enabled())) {
+            std::vector<llama_seq_id> active_seqs;
+            active_seqs.reserve(n_seq);
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                if (dparams[s].drafting) {
+                    active_seqs.push_back(s);
+                }
+            }
+            const size_t S = active_seqs.size();
+            if (S >= 2) {
+                const char * env_cs = std::getenv("LLAMA_SPEC_CHAIN_SAMPLED");
+                const bool sampled_chain_disabled = env_cs != nullptr && std::strcmp(env_cs, "0") == 0;
+                const int32_t eff_vocab = llama_mtp_chain_vocab_limit(ctx_dft);
+
+                bool    can_batch     = true;
+                bool    batch_sampled = false;
+                int32_t s_k     = 0;
+                float   s_temp  = 0.0f;
+                float   s_top_p = 1.0f;
+                float   s_min_p = 0.0f;
+                for (size_t si = 0; can_batch && si < S; ++si) {
+                    const auto & dp = dparams[active_seqs[si]];
+                    const bool want_pq = pq_enabled && dp.sampling && dp.result_q && pq_params_ok(*dp.sampling);
+                    int32_t ki = 0;
+                    float ti = 0.0f, pi = 1.0f, mi = 0.0f;
+                    if (want_pq) {
+                        if (sampled_chain_disabled ||
+                                !chain_sampled_params(*dp.sampling, ki, ti, pi, mi, 0, false) ||
+                                ki > eff_vocab) {
+                            can_batch = false;
+                            break;
+                        }
+                    }
+                    if (si == 0) {
+                        batch_sampled = want_pq;
+                        s_k     = ki;
+                        s_temp  = ti;
+                        s_top_p = pi;
+                        s_min_p = mi;
+                    } else if (want_pq != batch_sampled ||
+                            (batch_sampled && (ki != s_k || ti != s_temp || pi != s_top_p || mi != s_min_p))) {
+                        can_batch = false;
+                    }
+                }
+
+                int n_chain = 0;
+                if (can_batch) {
+                    int c_max = 0;
+                    for (llama_seq_id seq_id : active_seqs) {
+                        const auto & dp = dparams[seq_id];
+                        int cap = (adaptive && !pipestop_round) ? adaptive_depth(seq_id) : params.n_max;
+                        if (dp.n_max > 0 && dp.n_max < cap) {
+                            cap = dp.n_max;
+                        }
+                        n_cap[seq_id] = cap;
+                        n_own[seq_id] = cap;
+                        c_max = std::max(c_max, cap);
+                    }
+                    batch_caps_precomputed = true;
+                    if (equal_depth_enabled()) {
+                        for (llama_seq_id seq_id : active_seqs) {
+                            const int bound = dparams[seq_id].n_max > 0 ? dparams[seq_id].n_max : c_max;
+                            n_cap[seq_id] = std::max(n_cap[seq_id], std::min(c_max, bound));
+                        }
+                    }
+                    n_chain = n_cap[active_seqs[0]];
+                    constexpr size_t k_batch_chain_max_rows = 30; // matches plan slots 35..63 & metadata budget
+                    can_batch = n_chain >= 1 &&
+                            (size_t) n_chain * S <= k_batch_chain_max_rows &&
+                            (size_t) n_chain * S <= (size_t) std::min(batch_capacity, ubatch_capacity);
+                    for (size_t si = 1; can_batch && si < S; ++si) {
+                        if (n_cap[active_seqs[si]] != n_chain) {
+                            can_batch = false;
+                        }
+                    }
+                }
+
+                if (can_batch) {
+                    for (llama_seq_id seq_id : active_seqs) {
+                        drop_deferred_from(seq_id, dparams[seq_id].pos0);
+                    }
+                    if (!defer.tok.empty()) {
+                        if (!flush_deferred()) {
+                            return;
+                        }
+                    }
+
+                    common_batch_clear(batch);
+                    auto * mem_dft = llama_get_memory(ctx_dft);
+                    for (llama_seq_id seq_id : active_seqs) {
+                        auto & dp = dparams[seq_id];
+                        ensure_host_carry(seq_id);
+                        const llama_pos pos_max_pre = llama_memory_seq_pos_max(mem_dft, seq_id);
+                        if (pos_max_pre >= dp.pos0) {
+                            SPC_WRN("stale draft KV for seq %d before batched chain decode: pos_max %d >= pos0 %d, trimming\n",
+                                    (int) seq_id, (int) pos_max_pre, (int) dp.pos0);
+                            if (!llama_memory_seq_rm(mem_dft, seq_id, dp.pos0, -1)) {
+                                SPC_ERR("failed to trim draft memory for sequence %d before batched chain decode\n", (int) seq_id);
+                                return;
+                            }
+                        }
+                    }
+
+                    // Step-major batch: [step 0: s_0..s_{S-1}, step 1: s_0..s_{S-1}, ...]
+                    for (int j = 0; j < n_chain; ++j) {
+                        for (size_t si = 0; si < S; ++si) {
+                            const llama_seq_id seq_id = active_seqs[si];
+                            const auto & dp = dparams[seq_id];
+                            common_batch_add(batch, j == 0 ? dp.id_last : 0, dp.pos0 + j, { seq_id }, true);
+                            const size_t row_idx = (size_t) j * S + si;
+                            if (j == 0) {
+                                std::memcpy(batch.embd + row_idx * (size_t) n_embd, pending_h[seq_id].data(), row_bytes);
+                            } else {
+                                std::memset(batch.embd + row_idx * (size_t) n_embd, 0, row_bytes);
+                            }
+                        }
+                    }
+
+                    if (batch_sampled) {
+                        chain_u.resize((size_t) n_chain * S);
+                        for (size_t si = 0; si < S; ++si) {
+                            const llama_seq_id seq_id = active_seqs[si];
+                            const auto & dp = dparams[seq_id];
+                            auto & rng = chain_rng[seq_id];
+                            if (!chain_rng_seeded[seq_id]) {
+                                const uint32_t seed = dp.sampling->seed == LLAMA_DEFAULT_SEED
+                                        ? std::random_device{}()
+                                        : (dp.sampling->seed ^ 0x6a09e667u);
+                                rng.seed(seed);
+                                chain_rng_seeded[seq_id] = 1;
+                            }
+                            for (int j = 0; j < n_chain; ++j) {
+                                chain_u[(size_t) j * S + si] = (float) ((double) (rng() >> 40) * 0x1.0p-24);
+                            }
+                        }
+                        llama_set_mtp_chain_sampling(ctx_dft, s_k, s_temp, s_top_p, s_min_p,
+                                chain_u.data(), (int32_t) ((size_t) n_chain * S));
+                    }
+
+                    llama_set_mtp_chain(ctx_dft, true);
+                    const int ret = llama_decode(ctx_dft, batch);
+                    llama_set_mtp_chain(ctx_dft, false);
+                    if (batch_sampled) {
+                        llama_set_mtp_chain_sampling(ctx_dft, 0, 0.0f, 0.0f, 0.0f, nullptr, 0);
+                    }
+
+                    if (ret == -4) {
+                        // Effective ubatch could not hold the indivisible chain: fall through cleanly to sequential.
+                        common_batch_clear(batch);
+                    } else if (ret != 0) {
+                        SPC_ERR("llama_decode(batch-mtp-chain) returned %d\n", ret);
+                        return;
+                    } else {
+                        for (llama_seq_id seq_id : active_seqs) {
+                            auto & dp = dparams[seq_id];
+                            common_sampler_reset(smpls[seq_id].get());
+                            if (dp.result_q) {
+                                dp.result_q->clear();
+                            }
+                            spec_ple_hint(params.ctx_tgt, dp, nullptr);
+                        }
+
+                        if (!batch_draft_logged) {
+                            batch_draft_logged = true;
+                            LOG_INF("%s: [MTP-BATCH] engaged: %zu active slots x %d steps in 1 MTP chain decode (sampled=%d, top_k=%d)\n",
+                                    __func__, S, n_chain, batch_sampled ? 1 : 0, batch_sampled ? s_k : 0);
+                        }
+
+                        const float * lp = llama_get_logits(ctx_dft);
+                        const bool gate_on      = spec_gate_enabled();
+                        const bool gate_top1    = spec_gate_is_top1();
+                        const bool dgate_log_on = common_spec_dgate_log_enabled();
+                        if (dgate_log_on && dgate_log_slots.size() < n_seq) {
+                            dgate_log_slots.resize(n_seq);
+                        }
+                        const int32_t W = batch_sampled ? LLAMA_MTP_CHAIN_ROW(s_k) : 2;
+                        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
+                        if (batch_sampled) {
+                            chain_st.rounds += S;
+                        }
+
+                        for (size_t si = 0; si < S; ++si) {
+                            const llama_seq_id seq_id = active_seqs[si];
+                            auto & dp = dparams[seq_id];
+                            auto & result = *dp.result;
+                            if (dgate_log_on) {
+                                dgate_log_slots[seq_id].clear();
+                            }
+
+                            float conf_prod = 1.0f;
+                            common_q4s_pipestop::round_state ps_chain_st;
+                            const int ps_chain_nmin = std::min(ps_cfg.n_min, std::max(1, n_chain));
+                            bool ps_chain_stopped = false;
+                            common_q4s_pipestop::stop_reason ps_chain_reason = common_q4s_pipestop::STOP_NONE;
+
+                            for (int j = 0; j < n_chain; ++j) {
+                                const float * row = lp + (size_t) ((size_t) j * S + si) * (size_t) W;
+                                if (batch_sampled) {
+                                    std::vector<llama_token_data> q;
+                                    const int32_t pick = llama_mtp_chain_rederive(
+                                            row, s_k, s_temp, s_top_p, s_min_p,
+                                            (double) chain_u[(size_t) j * S + si], n_vocab, q);
+                                    if (pick < 0) {
+                                        chain_st.bad++;
+                                        break;
+                                    }
+                                    if (q[0].p < params.p_min) {
+                                        break;
+                                    }
+                                    if (gate_on) {
+                                        const int slot = j + 1;
+                                        const float thr = spec_gate_thr(slot);
+                                        if (thr > 0.0f && conf_prod * q[0].p < thr) {
+                                            record_gate_stop(slot);
+                                            break;
+                                        }
+                                    }
+                                    const llama_token id = (llama_token) row[2 + pick];
+                                    float selected_p = 0.0f;
+                                    for (const auto & candidate : q) {
+                                        if (candidate.id == id) {
+                                            selected_p = candidate.p;
+                                            break;
+                                        }
+                                    }
+                                    if (gate_on) {
+                                        conf_prod *= gate_top1 ? q[0].p : selected_p;
+                                    }
+                                    result.push_back(id);
+                                    dp.result_q->push_back(std::move(q));
+                                    chain_st.steps++;
+
+                                    if (pipestop_round &&
+                                            !ps_chain_st.observe_and_continue(selected_p, (int) result.size(), ps_chain_nmin, n_chain, ps_cfg)) {
+                                        if ((int) result.size() < n_chain) {
+                                            ps_chain_stopped = true;
+                                            ps_chain_reason  = ps_chain_st.reason();
+                                        }
+                                        break;
+                                    }
+                                    if ((int32_t) row[1] != pick) {
+                                        chain_st.cut++;
+                                        break;
+                                    }
+                                } else {
+                                    const llama_token id = (llama_token) row[0];
+                                    const float       p  =               row[1];
+                                    if (p < params.p_min) {
+                                        break;
+                                    }
+                                    if (gate_on) {
+                                        const int slot = j + 1;
+                                        const float thr = spec_gate_thr(slot);
+                                        if (thr > 0.0f && conf_prod * p < thr) {
+                                            record_gate_stop(slot);
+                                            break;
+                                        }
+                                        conf_prod *= p;
+                                    }
+                                    result.push_back(id);
+                                    if (dp.result_q) {
+                                        dp.result_q->emplace_back(); // id-match row, keeps result_q aligned with result
+                                    }
+                                    if (dgate_log_on) {
+                                        dgate_log_slots[seq_id].emplace_back(p, p);
+                                    }
+                                    if (pipestop_round &&
+                                            !ps_chain_st.observe_and_continue(p, (int) result.size(), ps_chain_nmin, n_chain, ps_cfg)) {
+                                        if ((int) result.size() < n_chain) {
+                                            ps_chain_stopped = true;
+                                            ps_chain_reason  = ps_chain_st.reason();
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+
+                            // Determine final retained length (including n_min cutoff) before trimming KV and recording n_last.
+                            // For exact p/q sampled drafts, never retrospectively discard a valid sampled prefix on n_min
+                            // (dropping earlier steps conditioned on later logits would bias the retained proposal distribution).
+                            if (!adaptive && !pipestop_round && !batch_sampled &&
+                                    dp.result->size() < (size_t) (dp.n_min >= 0 ? dp.n_min : params.n_min)) {
+                                dp.result->clear();
+                                if (dp.result_q) {
+                                    dp.result_q->clear();
+                                }
+                            }
+
+                            if ((int) result.size() < n_chain) {
+                                llama_memory_seq_rm(mem_dft, seq_id, dp.pos0 + (llama_pos) result.size(), -1);
+                            }
+                            n_last[seq_id] = (int) result.size();
+                            if (pipestop_round) {
+                                const uint64_t kept = (uint64_t) result.size();
+                                const bool reached_cap = (int) kept >= n_chain;
+                                ps_req[seq_id].record_round(kept, ps_chain_stopped, ps_chain_reason, reached_cap);
+                                ps_total.record_round(kept, ps_chain_stopped, ps_chain_reason, reached_cap);
+                                if (ps_chain_stopped && (int) kept < n_chain) {
+                                    const uint64_t wasted = (uint64_t) (n_chain - (int) kept);
+                                    ps_req[seq_id].wasted_preq += wasted;
+                                    ps_total.wasted_preq        += wasted;
+                                }
+                            }
+                        }
+
+                        if (batch_sampled && (chain_st.rounds & 1023) < S) {
+                            chain_log_stats();
+                        }
+                        return;
+                    }
+                }
             }
         }
 
@@ -5791,15 +6135,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             // effective draft cap for this step: adaptive depth (or the user n_max),
             // then clamped by the per-call context bound from the server
-            n_cap[seq_id] = (adaptive && !cdepth && !pipestop_round) ? adaptive_depth(seq_id) : params.n_max;
-            if (cdepth) {
-                cd_state[seq_id].begin_round();
-            }
-            if (dp.n_max > 0 && dp.n_max < n_cap[seq_id]) {
-                n_cap[seq_id] = dp.n_max;
-            }
+            if (!batch_caps_precomputed) {
+                n_cap[seq_id] = (adaptive && !cdepth && !pipestop_round) ? adaptive_depth(seq_id) : params.n_max;
+                if (cdepth) {
+                    cd_state[seq_id].begin_round();
+                }
+                if (dp.n_max > 0 && dp.n_max < n_cap[seq_id]) {
+                    n_cap[seq_id] = dp.n_max;
+                }
 
-            n_own[seq_id] = n_cap[seq_id];
+                n_own[seq_id] = n_cap[seq_id];
+            }
             wc_prod[seq_id] = 1.0f;
             wc_cut[seq_id]  = 0;
 
@@ -6296,9 +6642,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             // the adaptive controller decides its own depth, so the generic n_min
-            // draft cutoff does not apply to it
+            // draft cutoff does not apply to it; for exact p/q sampled drafts, do not
+            // retrospectively discard a valid sampled prefix on n_min (would bias q).
             const bool conf_sampled = gate_on && dp.result_q && !dp.result_q->empty();
-            if (!adaptive && !pipestop_round && !conf_sampled && dp.result->size() < (size_t) (dp.n_min >= 0 ? dp.n_min : params.n_min)) {
+            const bool exact_pq_prefix = batch_draft && dp.result_q && !dp.result_q->empty() && !dp.result_q->front().empty();
+            if (!adaptive && !pipestop_round && !conf_sampled && !exact_pq_prefix &&
+                    dp.result->size() < (size_t) (dp.n_min >= 0 ? dp.n_min : params.n_min)) {
                 dp.result->clear();
                 if (dp.result_q) {
                     dp.result_q->clear();
@@ -8212,7 +8561,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
     const char * qwen_chain = std::getenv("LLAMA_MTP_QWEN4EXP_CHAIN");
     const bool qwen_chain_on = (qwen_chain && std::strcmp(qwen_chain, "1") == 0) ||
             (common_speculative_q4p_round_enabled() && !(qwen_chain && std::strcmp(qwen_chain, "0") == 0));
-    if (common_speculative_mtp_chain_enabled(params_spec) || qwen_chain_on) {
+    if (common_speculative_mtp_chain_enabled(params_spec) || qwen_chain_on || common_speculative_mtp_batch_draft_enabled()) {
         const int32_t per_seq = std::max(1, params_spec.n_max);
         result.n_outputs_max = std::max(result.n_outputs_max, params.n_parallel * per_seq);
     }

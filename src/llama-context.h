@@ -248,6 +248,8 @@ struct llama_context {
     void set_dspark_sample(int32_t k, float temp, const float * noise, size_t n);
     void set_mtp_chain(bool value);
     void set_mtp_chain_sampling(int32_t top_k, float temp, float top_p, float min_p, const float * u, int32_t n_u); // [#69]
+    bool supports_mtp_batch_draft() const;
+    int32_t mtp_chain_vocab_limit() const;
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);

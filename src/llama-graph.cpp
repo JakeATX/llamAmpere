@@ -13984,7 +13984,8 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits_chain(
             return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, why);
         }
     }
-    GGML_ASSERT(cur->ne[1] == 1);
+    const int64_t n_rows = cur->ne[1];
+    GGML_ASSERT(n_rows >= 1);
     if (full_head) {
         return llama_draft_vocab_gather_logits(ctx0, build_lora_mm(head_w, cur, head_s), draft_vocab_ids);
     }
@@ -13995,7 +13996,28 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits_chain(
     const int64_t n_sel = draft_vocab_ids->ne[0];
 
     ggml_tensor * rows   = ggml_reshape_3d(ctx0, head_w, head_w->ne[0], 1, head_w->ne[1]);
-    ggml_tensor * logits = ggml_reshape_2d(ctx0, ggml_mul_mat_id(ctx0, rows, cur, draft_vocab_ids), n_sel, 1);
+    ggml_tensor * logits = nullptr;
+    static const bool batched = [] {
+        const char * env = getenv("LLAMA_DRAFT_VOCAB_BATCHED");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (n_rows == 1) {
+        logits = ggml_reshape_2d(ctx0, ggml_mul_mat_id(ctx0, rows, cur, draft_vocab_ids), n_sel, 1);
+    } else if (batched && n_rows <= 4 && ggml_is_contiguous(cur)) {
+        // Cap broadcast MUL_MAT_ID at n_rows <= 4 so quantized heads (e.g. Q3_K, max MMVQ MMID batch 5)
+        // never fall through to mmid.cu's 10-bit expert-count limit when n_sel >= 1024.
+        ggml_tensor * ids_b = ggml_view_2d(ctx0, draft_vocab_ids, n_sel, 1, draft_vocab_ids->nb[1], 0);
+        ids_b->ne[1] = n_rows; // broadcast view: every active slot reads the same shortlist id list
+        ids_b->nb[1] = 0;
+        ggml_tensor * x3 = ggml_reshape_3d(ctx0, cur, cur->ne[0], 1, n_rows);
+        logits = ggml_reshape_2d(ctx0, ggml_mul_mat_id(ctx0, rows, x3, ids_b), n_sel, n_rows);
+    } else {
+        for (int64_t i = 0; i < n_rows; ++i) {
+            ggml_tensor * h_i = ggml_view_2d(ctx0, cur, cur->ne[0], 1, cur->nb[1], (size_t) i * cur->nb[1]);
+            ggml_tensor * l_i = ggml_reshape_2d(ctx0, ggml_mul_mat_id(ctx0, rows, h_i, draft_vocab_ids), n_sel, 1);
+            logits = logits ? ggml_concat(ctx0, logits, l_i, 1) : l_i;
+        }
+    }
     if (head_s) {
         logits = ggml_mul(ctx0, logits, head_s);
     }

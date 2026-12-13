@@ -1597,6 +1597,31 @@ struct llm_graph_params {
             return false;
         }
 
+        // [MTP-BATCH] multi-slot chained MTP bakes the per-step slot count S into the graph topology
+        if (cparams.mtp_chain && ubatch.n_seqs_unq > 1) {
+            if (!ubatch.data || !other.ubatch.data || !ubatch.output || !other.ubatch.output || !ubatch.seq_id || !other.ubatch.seq_id) {
+                return false;
+            }
+            auto chain_width = [](const llama_ubatch & ub) -> int64_t {
+                int64_t nc = 0;
+                while (nc < (int64_t) ub.n_tokens && ub.output[nc] == 0) {
+                    ++nc;
+                }
+                if (nc >= (int64_t) ub.n_tokens || !ub.seq_id[nc]) {
+                    return -1;
+                }
+                const llama_seq_id first_seq = ub.seq_id[nc][0];
+                int64_t w = 1;
+                while (nc + w < (int64_t) ub.n_tokens && ub.seq_id[nc + w] && ub.seq_id[nc + w][0] != first_seq) {
+                    ++w;
+                }
+                return w;
+            };
+            if (chain_width(ubatch) != chain_width(other.ubatch)) {
+                return false;
+            }
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
