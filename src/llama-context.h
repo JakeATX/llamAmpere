@@ -4,6 +4,7 @@
 #include "llama-ext.h"
 #include "llama-cparams.h"
 #include "llama-graph.h"
+#include "llama-spec-dev-accept.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
@@ -787,6 +788,9 @@ private:
     bool                   ev_peer_compute_recorded = false;
     bool                   ev_peer_h_nextn_only = false;
     bool                   sched_sync_pending = true;
+    // [DEVACCEPT] LLAMA_SPEC_DEV_ACCEPT=1: pinned-host async upload ring for next-round metadata
+    llama_spec_async_upload_ring spec_async_upload;
+    std::vector<ggml_backend_t>  spec_upload_backends;
     struct {
         ggml_context_ptr        ctx;
         ggml_backend_buffer_ptr buf;

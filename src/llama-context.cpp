@@ -3321,6 +3321,7 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     sched_sync_pending = true;
     synchronize();
+    spec_async_upload.flush_all(); // [DEVACCEPT] drain pinned-host upload events before backends tear down
     // [V082-TOOLSAMP] Release GPU snapshot and fallback allocator after synchronize() and before backends tear down
     {
         std::lock_guard<std::mutex> lk(last_logits.fb_mtx);
@@ -5523,7 +5524,7 @@ void llama_context::synchronize_impl(bool drain_d1) {
         if (mtp_pipe.seq > 1) {
             ggml_backend_event_synchronize(mtp_pipe.ev[(mtp_pipe.seq - 1) & 1].get());
         }
-    } else if (!((llama_q4p_round_enabled() || llama_q4p_mu_enabled() || llama_q4s_win_enabled()) && !pipe_inject_pending &&
+    } else if (!((llama_q4p_round_enabled() || llama_q4p_mu_enabled() || llama_q4s_win_enabled() || llama_spec_dev_accept_enabled()) && !pipe_inject_pending &&
             !split_ovl.win_pending && n_queued_tokens == 0 &&
             (!sched_sync_pending || (!drain_d1 && (llama_q4p_round_enabled() || llama_q4s_win_enabled()) && ev_peer_h_nextn_only)))) {
         ggml_backend_sched_synchronize(sched.get());
@@ -9535,6 +9536,9 @@ build_graph:
                     peer_ordered = true;
                 }
             }
+        } else if (llama_spec_dev_accept_enabled() && !compute_peer->sched_sync_pending && !compute_peer->ev_peer_compute_recorded) {
+            // [DEVACCEPT] peer is already synchronized; skip redundant cross-device sched sync
+            peer_ordered = true;
         }
         if (!peer_ordered) {
             // the peer's last graph may still be running on its own stream over the shared buffers
@@ -9594,6 +9598,19 @@ build_graph:
         compute_peer_synced = true;
     }
     // set the input data for the input tensors
+    const bool use_dev_async_upload = llama_spec_dev_accept_enabled() && !b1_cur.active && sched != nullptr;
+    struct spec_async_upload_guard {
+        llama_spec_async_upload_ring * ring     = nullptr;
+        const std::vector<ggml_backend_t> * bes = nullptr;
+        bool armed = false;
+        void finish() {
+            if (armed) {
+                ring->record_step(*bes);
+                armed = false;
+            }
+        }
+        ~spec_async_upload_guard() { finish(); }
+    } dev_upload_guard;
     {
         //const auto t_start_us = ggml_time_us();
 
@@ -9608,7 +9625,23 @@ build_graph:
             LLAMA_LOG_INFO("INKPF3 pre-inputs (build/alloc incl.): %.1f ms (n_tokens %u)\n", (ggml_time_us() - ipt0)/1000.0, ubatch.n_tokens);
         }
         LLAMA_HOSTPROF_SCOPE("ctx.set_inputs");
-        res->set_inputs(&ubatch);
+        if (use_dev_async_upload) {
+            if (spec_upload_backends.size() != backends.size()) {
+                spec_upload_backends.clear();
+                spec_upload_backends.reserve(backends.size());
+                for (const auto & b : backends) {
+                    spec_upload_backends.push_back(b.get());
+                }
+            }
+            spec_async_upload.begin_step(spec_upload_backends);
+            dev_upload_guard.ring  = &spec_async_upload;
+            dev_upload_guard.bes   = &spec_upload_backends;
+            dev_upload_guard.armed = true;
+            llama_spec_async_upload_scope upload_scope(&spec_async_upload, sched.get());
+            res->set_inputs(&ubatch);
+        } else {
+            res->set_inputs(&ubatch);
+        }
         if (b1_cur.active && ink_b1.active) {
             ink_b1_capture(res); // [INKB1] keep the inputs this graph made for the ubatch's later graphs
         }
@@ -9708,6 +9741,7 @@ build_graph:
         }
     }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, cpu_lite);
+    dev_upload_guard.finish();
     bookkeep_stage.next(nullptr);
     if (b1_cur.active) {
         b1_pp_submit_us += ggml_time_us() - pp_submit_t0;
@@ -19462,6 +19496,10 @@ void llama_synchronize_hold(llama_context * ctx, bool hold) {
         ctx->synchronize();
     }
     ctx->sync_held.store(hold, std::memory_order_release);
+}
+
+bool llama_synchronize_is_held(const llama_context * ctx) {
+    return ctx != nullptr && ctx->sync_held.load(std::memory_order_acquire);
 }
 
 void llama_context::sched_release() {

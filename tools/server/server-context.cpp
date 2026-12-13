@@ -12514,6 +12514,15 @@ private:
                         }
                         llama_synchronize_hold(ctx_tgt, true);
                         selfcommit_sync_held = true;
+                    } else if (llama_spec_dev_accept_is_enabled() && spec && !ckpt_armed && !handoff_on &&
+                            batch_phase == LLAMA_DECODE_PHASE_GENERATION) {
+                        static bool logged_dev_accept = false;
+                        if (!logged_dev_accept) {
+                            logged_dev_accept = true;
+                            SRV_INF("%s", "[DEVACCEPT] device-side accept & async next-round upload ENGAGED (LLAMA_SPEC_DEV_ACCEPT=1)\n");
+                        }
+                        llama_synchronize_hold(ctx_tgt, true);
+                        selfcommit_sync_held = true;
                     } else {
                         llama_synchronize(ctx_tgt);
                     }
@@ -13610,14 +13619,20 @@ private:
                                     }
                                 }
                             }
+                            const bool use_dev_accept = llama_spec_dev_accept_is_enabled();
                             accepted = !synth_probs.empty()
                                 ? server_sample_and_accept_synth(
                                         slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                                         synth_probs, slot.spec_synth_rng, slot.spec_is_replay)
                                 : ((slot.spec_draft_q.empty() || common_sampler_rtb_hash_enabled())
-                                    ? common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop)
-                                    : common_sampler_sample_and_accept_n_pq(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
-                                            slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, is_stop));
+                                    ? (use_dev_accept
+                                        ? common_sampler_sample_and_accept_dev(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop)
+                                        : common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop))
+                                    : (use_dev_accept
+                                        ? common_sampler_sample_and_accept_dev_pq(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
+                                                slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, is_stop)
+                                        : common_sampler_sample_and_accept_n_pq(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
+                                                slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, is_stop)));
                             slot.spec_n_nat = accepted.size();
                             slot.spec_forced = server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, slot.spec_draft, accepted);
                         }
@@ -13839,6 +13854,7 @@ private:
 
                         const int64_t t_restore0 = ggml_time_us();
 
+                        selfcommit_sync_release();
                         GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
                         if (slot.ctx_dft) {

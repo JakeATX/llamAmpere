@@ -227,6 +227,44 @@ bool common_sampler_q4s_dq_enabled();
 std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false, bool replay = false, int32_t seq = -1, int64_t generated = -1,
         const std::function<bool(llama_token, const llama_tokens &)> & is_stop = {});
 
+// [DEVACCEPT] Coalesced single-fence speculative accept & RNG/sampling bookkeeping (LLAMA_SPEC_DEV_ACCEPT=1).
+// Preserves exact bit- and seed-identical token selection, p/q rejection sampling, mode-biased rescue, and RNG state.
+struct common_sampler_dev_accept_row {
+    llama_token_data_array p;
+    llama_token            x        = LLAMA_TOKEN_NULL;
+    bool                   cpu_p    = true;
+    float                  top1     = -1.0f;
+};
+
+struct common_sampler_dev_accept_result {
+    std::vector<llama_token> tokens;
+    std::vector<float>       top1_trace;
+    std::vector<float>       pq_trace;
+    int32_t                  first_rescue = -1;
+};
+
+common_sampler_dev_accept_result common_sampler_dev_accept_batch_pq(
+        const std::vector<common_sampler_dev_accept_row> & rows,
+        const llama_tokens & draft,
+        const std::vector<std::vector<llama_token_data>> & draft_q,
+        std::mt19937 & rng,
+        bool spec_lossy,
+        const common_sampler_mb_params & mb_base,
+        common_sampler_pq_stats & stats,
+        const llama_vocab * vocab = nullptr,
+        bool replay = false,
+        bool record_pq_trace = false,
+        const std::function<bool(llama_token, const llama_tokens &)> & is_stop = {});
+
+std::vector<llama_token> common_sampler_sample_and_accept_dev_pq(struct common_sampler * gsmpl, struct llama_context * ctx,
+        const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q,
+        bool grammar_first = false, bool replay = false, int32_t seq = -1, int64_t generated = -1,
+        const std::function<bool(llama_token, const llama_tokens &)> & is_stop = {});
+
+std::vector<llama_token> common_sampler_sample_and_accept_dev(struct common_sampler * gsmpl, struct llama_context * ctx,
+        const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first = false,
+        const std::function<bool(llama_token, const llama_tokens &)> & is_stop = {});
+
 // [Q4S-TREE] exact multi-candidate without-replacement p/q verification over chain + sibling leaves
 struct common_q4s_tree_plan;
 
