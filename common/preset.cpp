@@ -47,9 +47,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 {"--spec-draft-n-max", "4"}, {"--spec-draft-p-min", "0"},
                 {"--spec-draft-vocab-map", "auto:65536"}, {"--spec-draft-window", "2048"},
                 {"--spec-draft-type-k", "q8_0"}, {"--spec-draft-type-v", "q8_0"},
-                {"--sjkvarn-sink", "128"}, {"--sjkvarn-sink-type", "f16"},
-                {"--sjkvarn-staging-type", "tq6_0"}, {"--sjkvarn-tail", "4096"},
-                {"--sjkvarn-tail-max", "8192"},
+                {"--sjkvarn-sink", "128"}, {"--sjkvarn-tail", "4096"},
                 // GHFIX-40: projector weights in pinned host RAM, projector still on the GPU (the F16 projector on
                 // the GPU fails the 12dense fit at 196,608; CPU loads but its image turns are 5.4x slower).
                 // Off: --no-mmproj-host-weights or LLAMA_ARG_MMPROJ_HOST_WEIGHTS=0; CPU: --no-mmproj-offload.

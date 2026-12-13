@@ -19384,7 +19384,20 @@ void llama_context::opt_epoch(ggml_opt_dataset_t      dataset,
 // interface implementation
 //
 
+static bool llama_sjkvarn_q8_staging_off() {
+    const char * v = getenv("LLAMA_SJKVARN_Q8_STAGING");
+    if (!v || v[0] == '\0') {
+        return false;
+    }
+    std::string s(v);
+    for (char & c : s) {
+        c = (char) std::tolower((unsigned char) c);
+    }
+    return s == "0" || s == "false" || s == "off" || s == "no";
+}
+
 llama_context_params llama_context_default_params() {
+    const bool q8_staging = !llama_sjkvarn_q8_staging_off();
     llama_context_params result = {
         /*.n_ctx                       =*/ 512,
         /*.n_batch                     =*/ 2048,
@@ -19429,9 +19442,9 @@ llama_context_params llama_context_default_params() {
         /*.sj_kvarn_tail                  =*/ 4096,
         /*.sj_kvarn_sink                  =*/ 128,
         /*.sj_kvarn_body_type             =*/ GGML_TYPE_F32,
-        /*.sj_kvarn_sink_type             =*/ GGML_TYPE_F16,
-        /*.sj_kvarn_staging_type          =*/ GGML_TYPE_TQ6_0,
-        /*.sj_kvarn_tail_max              =*/ 8192,
+        /*.sj_kvarn_sink_type             =*/ q8_staging ? GGML_TYPE_COUNT : GGML_TYPE_F16,
+        /*.sj_kvarn_staging_type          =*/ q8_staging ? GGML_TYPE_Q8_0  : GGML_TYPE_TQ6_0,
+        /*.sj_kvarn_tail_max              =*/ q8_staging ? 4864u           : 8192u,
         /*.sj_kvarn_edge_layers           =*/ 0,
         /*.sj_kvarn_edge_bits_k           =*/ 4,
         /*.sj_kvarn_edge_bits_v           =*/ 4,

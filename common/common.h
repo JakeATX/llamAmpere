@@ -918,13 +918,13 @@ struct common_params {
     uint32_t sj_kvarn_bits_v = 0;
     uint32_t sj_kvarn_tail   = 4096;
     uint32_t sj_kvarn_sink   = 128;
-    ggml_type sj_kvarn_staging_type = GGML_TYPE_TQ6_0; // intermediate tail precision; f16 is opt-in only; Gemma 4 defaults to q8_0 (common_init_result)
-    ggml_type sj_kvarn_sink_type = GGML_TYPE_F16;      // separate F16 sink (TQ6 staging); q8_0 staging inherits
+    ggml_type sj_kvarn_staging_type = GGML_TYPE_Q8_0;  // intermediate tail precision; LLAMA_SJKVARN_Q8_STAGING=0 restores legacy tq6_0 + f16 sink
+    ggml_type sj_kvarn_sink_type = GGML_TYPE_COUNT;    // inherits staging (q8_0); separate F16 sink with TQ6 staging
     bool      sj_kvarn_sink_type_set = false;          // --sjkvarn-sink-type given explicitly
     bool      sj_kvarn_staging_type_set = false;       // --sjkvarn-staging-type (or --tiered-tq) given explicitly
-    bool      sj_kvarn_tail_from_preset = false;       // staging/sink type came from a card preset (not explicit; Gemma default wins)
+    bool      sj_kvarn_tail_from_preset = false;       // staging/sink type came from a card preset (not explicit)
     ggml_type sj_kvarn_body_type = GGML_TYPE_F32; // F32 sentinel selects scalar SJ-KVaRN records; I16 = trellis body; COUNT = auto (see llama.h)
-    uint32_t sj_kvarn_tail_max = 8192;   // adaptive tail by default; 0 = fixed tail
+    uint32_t sj_kvarn_tail_max = 4864;   // adaptive tail by default (matched VRAM to legacy TQ6+8192); 0 = fixed tail
     bool     sj_kvarn_tail_max_set = false; // --sjkvarn-tail-max given explicitly
     uint32_t sj_kvarn_edge_layers = 0; // tiered body: first/last N cache layers sealed at sj_kvarn_edge_bits_k/v
     uint32_t sj_kvarn_edge_bits_k = 4;

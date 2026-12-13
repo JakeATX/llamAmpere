@@ -2949,12 +2949,49 @@ void common_sjkvarn_tail_default_apply(common_params & params) {
     if (params.sj_kvarn_bits_k == 0 && params.sj_kvarn_bits_v == 0) {
         return;
     }
+    const bool staging_set = !params.sj_kvarn_tail_from_preset && params.sj_kvarn_staging_type_set;
+    const bool sink_set    = !params.sj_kvarn_tail_from_preset && params.sj_kvarn_sink_type_set;
+    const std::string arch = common_arch_of_model(params.model.path);
+    const bool global_off  = common_sjkvarn_env_off("LLAMA_SJKVARN_Q8_STAGING");
+    const bool gemma_off   = arch == "gemma4" && common_sjkvarn_env_off("LLAMA_SJKVARN_GEMMA_Q8TAIL");
+    const bool nanb_off    = arch == "nanbeige" && common_sjkvarn_env_off("LLAMA_SJKVARN_NANBEIGE_Q8RING");
+    if (global_off || gemma_off || nanb_off) {
+        bool changed = false;
+        if (!staging_set) {
+            if (params.sj_kvarn_staging_type != GGML_TYPE_TQ6_0) {
+                params.sj_kvarn_staging_type = GGML_TYPE_TQ6_0;
+                changed = true;
+            }
+            if (!sink_set && params.sj_kvarn_sink_type != GGML_TYPE_F16) {
+                params.sj_kvarn_sink_type = GGML_TYPE_F16;
+                changed = true;
+            }
+        }
+        if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
+            const uint32_t target_max = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? 8192u : 4864u;
+            const uint32_t wanted = std::max<uint32_t>(target_max, params.sj_kvarn_tail);
+            if (params.sj_kvarn_tail_max != wanted) {
+                params.sj_kvarn_tail_max = wanted;
+                changed = true;
+            }
+        }
+        if (changed) {
+            LOG_INF("SJ-KVaRN staging=%s sink=%s tail_max=%u (%s=0)\n",
+                    ggml_type_name(params.sj_kvarn_staging_type),
+                    params.sj_kvarn_sink_type == GGML_TYPE_F16 ? "f16" : "staging",
+                    params.sj_kvarn_tail_max,
+                    global_off ? "LLAMA_SJKVARN_Q8_STAGING" : gemma_off ? "LLAMA_SJKVARN_GEMMA_Q8TAIL" : "LLAMA_SJKVARN_NANBEIGE_Q8RING");
+        }
+        return;
+    }
+    if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
+        const uint32_t target_max = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? 8192u : 4864u;
+        params.sj_kvarn_tail_max = std::max<uint32_t>(target_max, params.sj_kvarn_tail);
+    }
     if (params.sj_kvarn_staging_type != GGML_TYPE_TQ6_0) {
         return;
     }
-    const bool user_set = !params.sj_kvarn_tail_from_preset &&
-            (params.sj_kvarn_staging_type_set || params.sj_kvarn_sink_type_set);
-    if (user_set) {
+    if (staging_set || sink_set) {
         return;
     }
     const bool gemma    = common_sjkvarn_gemma_q8tail(params.model.path);

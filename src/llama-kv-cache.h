@@ -970,6 +970,7 @@ private:
     uint32_t sj_kvarn_n_groups_seal = 0; // static per-ubatch seal launch size
     bool     sj_kvarn_fused_rot_on  = false; // #139, see sj_kvarn_fused_rot()
     bool     sj_kvarn_kunrot_on     = false; // INKKV candidate A, see sj_kvarn_kunrot()
+    int32_t  sj_kvarn_seal_iters    = 4;     // resolved once per cache from LLAMA_SJ_KVARN_SEAL_ITERS (default 4)
     // LLAMA_TSPLIT_SJKV_HEADS (-sm tensor): KV heads per device when the attention layers and their ring/body are split by
     // heads (0 = not split); the descriptor then carries this count, records are (group, local head) on each device.
     // sj_kvarn_mixed_split is true when some layers are head-split and others stay replicated (e.g. an unsplittable tile

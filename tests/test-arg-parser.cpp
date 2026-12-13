@@ -1569,6 +1569,126 @@ static void test(void) {
         assert(!draft.speculative.draft.cache_type_sj_kvarn_default);
     }
 
+    // SJ-KVaRN default Q8 staging + tail_max 4864, explicit opt-outs, sink-only compat, C API & kill switches
+    {
+        const char * prev_q8 = getenv("LLAMA_SJKVARN_Q8_STAGING");
+        const std::string saved_q8 = prev_q8 ? prev_q8 : "";
+        struct q8_env_guard {
+            std::string saved;
+            ~q8_env_guard() { common_set_env("LLAMA_SJKVARN_Q8_STAGING", saved); }
+        } guard{saved_q8};
+
+        common_set_env("LLAMA_SJKVARN_Q8_STAGING", "");
+        std::vector<std::string> sj_def_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4"};
+        common_params sj_def;
+        assert(common_params_parse(sj_def_argv.size(), list_str_to_char(sj_def_argv).data(), sj_def, LLAMA_EXAMPLE_SERVER));
+        common_sjkvarn_tail_default_apply(sj_def);
+        assert(sj_def.sj_kvarn_staging_type == GGML_TYPE_Q8_0);
+        assert(sj_def.sj_kvarn_sink_type == GGML_TYPE_COUNT);
+        assert(sj_def.sj_kvarn_tail == 4096 && sj_def.sj_kvarn_tail_max == 4864);
+
+        const llama_context_params capi_def = llama_context_default_params();
+        assert(capi_def.sj_kvarn_staging_type == GGML_TYPE_Q8_0);
+        assert(capi_def.sj_kvarn_sink_type == GGML_TYPE_COUNT);
+        assert(capi_def.sj_kvarn_tail_max == 4864);
+
+        // Explicit --sjkvarn-staging-type tq6_0 auto-selects f16 sink and restores 8192 adaptive ceiling
+        std::vector<std::string> sj_tq6_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                "--sjkvarn-staging-type", "tq6_0"};
+        common_params sj_tq6;
+        assert(common_params_parse(sj_tq6_argv.size(), list_str_to_char(sj_tq6_argv).data(), sj_tq6, LLAMA_EXAMPLE_SERVER));
+        common_sjkvarn_tail_default_apply(sj_tq6);
+        assert(sj_tq6.sj_kvarn_staging_type == GGML_TYPE_TQ6_0);
+        assert(sj_tq6.sj_kvarn_sink_type == GGML_TYPE_F16);
+        assert(sj_tq6.sj_kvarn_tail_max == 8192);
+
+        // Explicit --sjkvarn-sink-type f16 alone auto-selects compatible tq6_0 staging and 8192 adaptive ceiling
+        std::vector<std::string> sj_f16sink_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                "--sjkvarn-sink-type", "f16"};
+        common_params sj_f16sink;
+        assert(common_params_parse(sj_f16sink_argv.size(), list_str_to_char(sj_f16sink_argv).data(), sj_f16sink, LLAMA_EXAMPLE_SERVER));
+        common_sjkvarn_tail_default_apply(sj_f16sink);
+        assert(sj_f16sink.sj_kvarn_staging_type == GGML_TYPE_TQ6_0);
+        assert(sj_f16sink.sj_kvarn_sink_type == GGML_TYPE_F16);
+        assert(sj_f16sink.sj_kvarn_tail_max == 8192);
+
+        // Env LLAMA_ARG_SJKVARN_STAGING_TYPE=tq6_0 overridden by CLI --sjkvarn-staging-type q8_0 restores tail_max 4864
+        const char * prev_stg_env = getenv("LLAMA_ARG_SJKVARN_STAGING_TYPE");
+        const std::string saved_stg_env = prev_stg_env ? prev_stg_env : "";
+        common_set_env("LLAMA_ARG_SJKVARN_STAGING_TYPE", "tq6_0");
+        std::vector<std::string> sj_env_cli_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                "--sjkvarn-staging-type", "q8_0"};
+        common_params sj_env_cli;
+        assert(common_params_parse(sj_env_cli_argv.size(), list_str_to_char(sj_env_cli_argv).data(), sj_env_cli, LLAMA_EXAMPLE_SERVER));
+        common_set_env("LLAMA_ARG_SJKVARN_STAGING_TYPE", saved_stg_env);
+        common_sjkvarn_tail_default_apply(sj_env_cli);
+        assert(sj_env_cli.sj_kvarn_staging_type == GGML_TYPE_Q8_0);
+        assert(sj_env_cli.sj_kvarn_sink_type == GGML_TYPE_COUNT);
+        assert(sj_env_cli.sj_kvarn_tail_max == 4864);
+
+        // Argument-order invariance: LLAMA_ARG_SJKVARN_TAIL=6144 with CLI --sjkvarn-staging-type q8_0 --sjkvarn-tail 4096 (both orders) -> 4864
+        {
+            const char * prev_tail_env = getenv("LLAMA_ARG_SJKVARN_TAIL");
+            const std::string saved_tail_env = prev_tail_env ? prev_tail_env : "";
+            common_set_env("LLAMA_ARG_SJKVARN_TAIL", "6144");
+            std::vector<std::string> ord1 = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                    "--sjkvarn-staging-type", "q8_0", "--sjkvarn-tail", "4096"};
+            std::vector<std::string> ord2 = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                    "--sjkvarn-tail", "4096", "--sjkvarn-staging-type", "q8_0"};
+            common_params p_ord1, p_ord2;
+            assert(common_params_parse(ord1.size(), list_str_to_char(ord1).data(), p_ord1, LLAMA_EXAMPLE_SERVER));
+            assert(common_params_parse(ord2.size(), list_str_to_char(ord2).data(), p_ord2, LLAMA_EXAMPLE_SERVER));
+            common_set_env("LLAMA_ARG_SJKVARN_TAIL", saved_tail_env);
+            common_sjkvarn_tail_default_apply(p_ord1);
+            common_sjkvarn_tail_default_apply(p_ord2);
+            assert(p_ord1.sj_kvarn_tail == 4096 && p_ord1.sj_kvarn_tail_max == 4864);
+            assert(p_ord2.sj_kvarn_tail == 4096 && p_ord2.sj_kvarn_tail_max == 4864);
+        }
+
+        // LLAMA_SJKVARN_Q8_STAGING=0 restores legacy TQ6 + F16 sink + max(8192, tail) across common and C API
+        common_set_env("LLAMA_SJKVARN_Q8_STAGING", "0");
+        common_params sj_off;
+        assert(common_params_parse(sj_def_argv.size(), list_str_to_char(sj_def_argv).data(), sj_off, LLAMA_EXAMPLE_SERVER));
+        common_sjkvarn_tail_default_apply(sj_off);
+        assert(sj_off.sj_kvarn_staging_type == GGML_TYPE_TQ6_0);
+        assert(sj_off.sj_kvarn_sink_type == GGML_TYPE_F16);
+        assert(sj_off.sj_kvarn_tail_max == 8192);
+
+        // Explicit --sjkvarn-sink-type staging under rollback keeps inheriting sink while rolling staging back to tq6_0
+        std::vector<std::string> sj_inh_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                "--sjkvarn-sink-type", "staging"};
+        common_params sj_inh;
+        assert(common_params_parse(sj_inh_argv.size(), list_str_to_char(sj_inh_argv).data(), sj_inh, LLAMA_EXAMPLE_SERVER));
+        common_sjkvarn_tail_default_apply(sj_inh);
+        assert(sj_inh.sj_kvarn_staging_type == GGML_TYPE_TQ6_0);
+        assert(sj_inh.sj_kvarn_sink_type == GGML_TYPE_COUNT);
+        assert(sj_inh.sj_kvarn_tail_max == 8192);
+
+        // Intermediate explicit tail 6144 under rollback restores 8192 (not 6144)
+        std::vector<std::string> sj_tail6144_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                "--sjkvarn-tail", "6144"};
+        common_params sj_tail6144;
+        assert(common_params_parse(sj_tail6144_argv.size(), list_str_to_char(sj_tail6144_argv).data(), sj_tail6144, LLAMA_EXAMPLE_SERVER));
+        common_sjkvarn_tail_default_apply(sj_tail6144);
+        assert(sj_tail6144.sj_kvarn_staging_type == GGML_TYPE_TQ6_0);
+        assert(sj_tail6144.sj_kvarn_tail == 6144 && sj_tail6144.sj_kvarn_tail_max == 8192);
+
+        // Explicit --sjkvarn-staging-type q8_0 under LLAMA_SJKVARN_Q8_STAGING=0 keeps q8_0 and 4864 ceiling
+        std::vector<std::string> sj_expl_q8_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                "--sjkvarn-staging-type", "q8_0"};
+        common_params sj_expl_q8;
+        assert(common_params_parse(sj_expl_q8_argv.size(), list_str_to_char(sj_expl_q8_argv).data(), sj_expl_q8, LLAMA_EXAMPLE_SERVER));
+        common_sjkvarn_tail_default_apply(sj_expl_q8);
+        assert(sj_expl_q8.sj_kvarn_staging_type == GGML_TYPE_Q8_0);
+        assert(sj_expl_q8.sj_kvarn_sink_type == GGML_TYPE_COUNT);
+        assert(sj_expl_q8.sj_kvarn_tail_max == 4864);
+
+        const llama_context_params capi_off = llama_context_default_params();
+        assert(capi_off.sj_kvarn_staging_type == GGML_TYPE_TQ6_0);
+        assert(capi_off.sj_kvarn_sink_type == GGML_TYPE_F16);
+        assert(capi_off.sj_kvarn_tail_max == 8192);
+    }
+
     argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "draft-mtp-adaptive",
             "--spec-draft-sjkvarn", "-ctk", "sjkvarn3", "-ctv", "sjkvarn2", "--sjkvarn-body-type", "sjkvarn4t",
             "--sjkvarn-staging-type", "tq6_0", "--sjkvarn-sink-type", "f16", "--sjkvarn-tail", "4096",
@@ -2432,14 +2552,25 @@ static void test(void) {
             assert(common_context_params_to_llama(p_ds4_mu).kv_gpu_tokens == expected_kv_gpu);
 
             // Custom QSA arch with indexer_top_k=4096 automatically raises minimum CLOCK cells above 32768
+            // (with default tail_max=4864: 128 + 4864 + 257*128 = 37888 -> padded 40960; legacy tail_max=8192 -> 45056)
             common_params p_custom_mu;
             std::vector<std::string> a_custom_mu = {"binary_name", "-m", custom_qsa, "-ctk", "sjkvarn4", "-ctv", "sjkvarn4", "-np", "2", "-c", "524288"};
             assert(common_params_parse(a_custom_mu.size(), list_str_to_char(a_custom_mu).data(), p_custom_mu, LLAMA_EXAMPLE_SERVER));
             const uint32_t expected_custom_tok = expected_kv_gpu > 0
                 ? common_qsa_clock_min_cells(p_custom_mu.sj_kvarn_sink, p_custom_mu.sj_kvarn_tail, p_custom_mu.sj_kvarn_tail_max, 4096)
                 : 0u;
-            assert(expected_custom_tok == (expected_kv_gpu > 0 ? 45056u : 0u));
+            assert(expected_custom_tok == (expected_kv_gpu > 0 ? 40960u : 0u));
             assert(common_context_params_to_llama(p_custom_mu).kv_gpu_tokens == expected_custom_tok);
+
+            common_params p_custom_mu_legacy;
+            std::vector<std::string> a_custom_mu_legacy = {"binary_name", "-m", custom_qsa, "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                "--sjkvarn-tail-max", "8192", "-np", "2", "-c", "524288"};
+            assert(common_params_parse(a_custom_mu_legacy.size(), list_str_to_char(a_custom_mu_legacy).data(), p_custom_mu_legacy, LLAMA_EXAMPLE_SERVER));
+            const uint32_t expected_custom_legacy = expected_kv_gpu > 0
+                ? common_qsa_clock_min_cells(p_custom_mu_legacy.sj_kvarn_sink, p_custom_mu_legacy.sj_kvarn_tail, p_custom_mu_legacy.sj_kvarn_tail_max, 4096)
+                : 0u;
+            assert(expected_custom_legacy == (expected_kv_gpu > 0 ? 45056u : 0u));
+            assert(common_context_params_to_llama(p_custom_mu_legacy).kv_gpu_tokens == expected_custom_legacy);
 
             // Non-QSA qwen4exp (compress_ratios all 0) disables CLOCK paging cleanly
             common_params p_no_qsa;

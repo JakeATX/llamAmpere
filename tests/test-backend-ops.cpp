@@ -38329,7 +38329,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
     // [SJPF512] GGML_TEST_SJPF512=1 limits the eval list to D 512 SJ-KVaRN 4/4 prefill cases (Gemma 4 global shape, GQA 8);
-    // run with LLAMA_SJ_PF512 unset (mma_sj_kvarn<512>) and =1 (expand once + plain f16 route), and GGML_SJ_PF512_MIB=1
+    // run with LLAMA_SJ_PF512=0 (mma_sj_kvarn<512>) and unset/=1 (default: expand once + plain f16 route), and GGML_SJ_PF512_MIB=1
     // (one KV head per group: grouped output + scatter)
     if (getenv("GGML_TEST_SJPF512") != nullptr) {
         for (int64_t n_q : {128, 384}) {
@@ -43699,6 +43699,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 2, 256, 512, 256, 256 + 128, 4, 1, 4, 4, 16, GGML_TYPE_Q8_0));
     // A pressure flush compresses 3072 rows and leaves other body records unchanged.
     test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 256, 4096, 256 + 24*128, 256 + 48*128, 50, 24, 4, 4, 16, GGML_TYPE_Q8_0));
+    // Default 4-pass sealer parity with Q8_0 staging at D=256, D=512, and low-bit trellis.
+    test_cases.emplace_back(new test_sj_kvarn_seal(256, 128, 4, 2, 4, 4, 4, false, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_sj_kvarn_seal(512, 128, 2, 1, 4, 4, 4, false, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 5*128, 128 + 7*128, 9, 3, 4, 4, 4, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_sj_kvarn_seal_dyn(512, 128, 2, 128, 384, 128 + 2*128, 128 + 4*128, 6, 2, 4, 4, 4, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_sj_kvarn_seal_dyn(256, 128, 4, 128, 384, 128 + 5*128, 128 + 7*128, 9, 3, 3, 3, 4, GGML_TYPE_Q8_0, GGML_TYPE_I16, true));
 
     for (int64_t n_q : {1, 3, 4, 5, 6, 7, 8}) {
         test_cases.emplace_back(new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, 3, 1024, true, false, GGML_TYPE_TQ6_0, 128));

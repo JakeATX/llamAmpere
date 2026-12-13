@@ -72,7 +72,7 @@ Narrow CUDA attention directly stages packed Turbo4 strips and decodes their cen
 
 ## Hybrid SJ-KVaRN4/4 with TQ6 staging
 
-`--sjkvarn-staging-type tq6_0` stores both the leading sink and the unsealed tail in TQ6 while keeping sealed K and V body records at 4 bits. This experimental mode requires `-ctk sjkvarn4 -ctv sjkvarn4`, flash attention, 256-channel K/V heads, and a single sequence. CPU and CUDA implement the stored-domain writer and SJ-KVaRN attention path. Other backends must reject unsupported operations.
+`--sjkvarn-staging-type tq6_0` stores the unsealed tail in TQ6 with a separate F16 sink by default (pass `--sjkvarn-sink-type staging` to store the sink in TQ6 too), while keeping sealed K and V body records at 4 bits. This mode requires `-ctk sjkvarn4 -ctv sjkvarn4`, flash attention, 256-channel K/V heads, and a single sequence. CPU and CUDA implement the stored-domain writer and SJ-KVaRN attention path. Other backends must reject unsupported operations.
 
 ```bash
 llama-cli -m model.gguf -c 32768 -ngl 99 -fa on \
@@ -80,7 +80,7 @@ llama-cli -m model.gguf -c 32768 -ngl 99 -fa on \
     --sjkvarn-sink 128 --sjkvarn-tail 2048 --sjkvarn-tail-max 8192
 ```
 
-The default staging is `tq6_0` with a separate F16 sink; `q8_0` staging stores the sink in Q8_0 as well, and `f16` staging is opt-in only. The tail grows toward 8192 positions during active generation, then complete 128-token groups are compressed toward the 2048-position floor. The allocation includes group and batch headroom. Server idle maintenance can compress toward the floor after resolving speculative rollback and discarding prompt checkpoints. See [SJ-KVaRN CUDA attention](development/sjkvarn-cuda.md) for the maintenance contract.
+The default staging is `q8_0` (sink inherits `q8_0`, adaptive ceiling `--sjkvarn-tail-max 4864`, matched VRAM to legacy `tq6_0` + `f16` sink + `8192`); `LLAMA_SJKVARN_Q8_STAGING=0` (or explicit `--sjkvarn-staging-type tq6_0`) restores legacy `tq6_0` with a separate F16 sink and `8192` ceiling, and `f16` staging is opt-in only. Sealer balancing defaults to 4 passes (`LLAMA_SJ_KVARN_SEAL_ITERS=16` restores legacy 16-pass sealing; saved KV states include the staging/tail/iteration configuration and reject mismatched restores). The tail grows toward the adaptive ceiling during active generation, then complete 128-token groups are compressed toward the tail floor. The allocation includes group and batch headroom. Server idle maintenance can compress toward the floor after resolving speculative rollback and discarding prompt checkpoints. See [SJ-KVaRN CUDA attention](development/sjkvarn-cuda.md) for the maintenance contract.
 
 SJ-KVaRN rotates Q, K, and V once with its 256-point Hadamard transform. TQ6 staging applies its 64-entry codebook, norm correction, and 6-bit packing separately to each 128-value block in that existing basis, without another WHT128 or InnerQ scaling. Attention reads that same basis and applies only the inverse SJ-KVaRN256 transform to its output. SJ-KVaRN ignores `TURBO_LAYER_ADAPTIVE` and the optional `LLAMA_ATTN_ROT_K/V_OVERRIDE` rotations. Ordinary `-ctk tq6_0 -ctv tq6_0` retains its existing WHT128 behavior.
 
@@ -99,7 +99,7 @@ In matched 100,000-token inference checks with 131,072 cells allocated and the s
 `test-sjkvarn-attn --resident` and `--resident-tq6` compare split and full-card attention exactly, including cold and warm selected blocks. `test-sjkvarn-state --resident` checks split/full state transfers and continuation. A saved 100,000-token prefix must survive a cold server restart: the main state, `.ckpt` checkpoint sidecar, and `.dft` MTP draft state keep the same size and SHA-256 hash, and the restored continuation reuses the saved prefix.
 
 Three SJ-KVaRN body configurations are the production paths, all with the staged sink (`--sjkvarn-sink 128`) and the
-adaptive tq6_0 tail (`--sjkvarn-tail 4096 --sjkvarn-tail-max 8192`). The adaptive tail is the default for every SJ-KVaRN body (`--sjkvarn-tail 4096 --sjkvarn-tail-max 8192`); `--sjkvarn-tail-max 0` selects a fixed tail. A larger `--sjkvarn-tail` without `--sjkvarn-tail-max` raises the ceiling to match:
+adaptive `q8_0` tail (`--sjkvarn-tail 4096 --sjkvarn-tail-max 4864`; `LLAMA_SJKVARN_Q8_STAGING=0` restores legacy `tq6_0` + `f16` sink + `8192`). The adaptive tail is the default for every SJ-KVaRN body; `--sjkvarn-tail-max 0` selects a fixed tail. A larger `--sjkvarn-tail` without `--sjkvarn-tail-max` raises the ceiling to match:
 
 | Path        | Flags                                                  | Body bits per element | Sealed body codec                     |
 |-------------|--------------------------------------------------------|-----------------------|---------------------------------------|

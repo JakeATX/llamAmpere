@@ -3951,16 +3951,23 @@ private:
         auto add_type = [&](const char * name, ggml_type t) {
             add(name, t == GGML_TYPE_COUNT ? std::string("unset") : std::string(ggml_type_name(t)));
         };
+        bool any_sj_active = false;
         auto add_kv = [&](const char * pfx, const common_params & p) {
             const std::string s(pfx);
+            const bool sj_on = p.sj_kvarn_bits_k > 0 || p.sj_kvarn_bits_v > 0;
+            any_sj_active = any_sj_active || sj_on;
             add_type((s + "ctk").c_str(), p.cache_type_k);
             add_type((s + "ctv").c_str(), p.cache_type_v);
             add_type((s + "cts").c_str(), p.cache_type_s);
+            // When SJ-KVaRN is disabled, emit the legacy inactive defaults (preserving 0 on inactive drafts) so ordinary non-SJ caches keep identical keys
+            const uint32_t  eff_tail_max = sj_on ? p.sj_kvarn_tail_max     : (p.sj_kvarn_tail_max == 0 ? 0u : 8192u);
+            const ggml_type eff_staging  = sj_on ? p.sj_kvarn_staging_type : GGML_TYPE_TQ6_0;
+            const ggml_type eff_sink     = sj_on ? p.sj_kvarn_sink_type    : GGML_TYPE_F16;
             add((s + "sjkvarn").c_str(), string_format("%u/%u,tail=%u,sink=%u,tailmax=%u,edge=%u:%u/%u,flush=%u",
-                    p.sj_kvarn_bits_k, p.sj_kvarn_bits_v, p.sj_kvarn_tail, p.sj_kvarn_sink, p.sj_kvarn_tail_max,
+                    p.sj_kvarn_bits_k, p.sj_kvarn_bits_v, p.sj_kvarn_tail, p.sj_kvarn_sink, eff_tail_max,
                     p.sj_kvarn_edge_layers, p.sj_kvarn_edge_bits_k, p.sj_kvarn_edge_bits_v, p.sj_kvarn_flush_chunk));
-            add_type((s + "sjstage").c_str(), p.sj_kvarn_staging_type);
-            add_type((s + "sjsink").c_str(),  p.sj_kvarn_sink_type);
+            add_type((s + "sjstage").c_str(), eff_staging);
+            add_type((s + "sjsink").c_str(),  eff_sink);
             add_type((s + "sjbody").c_str(),  p.sj_kvarn_body_type);
         };
 
@@ -4066,6 +4073,20 @@ private:
         for (const char * name : env_names) {
             if (const char * v = getenv(name)) {
                 add(name, v);
+            }
+        }
+        // Effective SJ-KVaRN sealer iterations: emit only when SJ-KVaRN is active and != legacy 16
+        if (any_sj_active) {
+            int seal_iters = 4;
+            if (const char * e = getenv("LLAMA_SJ_KVARN_SEAL_ITERS"); e && e[0] != '\0') {
+                char * end = nullptr;
+                const long v = strtol(e, &end, 10);
+                if (end != e && *end == '\0' && v >= 1 && v <= 64) {
+                    seal_iters = (int) v;
+                }
+            }
+            if (seal_iters != 16) {
+                add("sj_kvarn_seal_iters", std::to_string(seal_iters));
             }
         }
         if (getenv("TURBO_INNERQ")) {
