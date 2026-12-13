@@ -10131,16 +10131,23 @@ bool llama_context::prompt_oom_cut(const char * where, uint32_t rows, int try_n,
         if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
             continue;
         }
-        using trim_fn  = size_t (*)(ggml_backend_t);
-        using reset_fn = bool (*)(ggml_backend_t);
-        auto reg   = ggml_backend_dev_backend_reg(dev);
-        auto trim  = (trim_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
-        auto reset = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
-        if (reset && !reset(backend)) {
-            return false;
-        }
-        if (trim) {
-            trim(backend);
+        if (sched_stream_released) {
+            if (!cuda_graph_reset_scoped(backend, /* stream_only */ true)) {
+                return false;
+            }
+            cuda_pool_trim_scoped(backend, /* stream_only */ true);
+        } else {
+            using trim_fn  = size_t (*)(ggml_backend_t);
+            using reset_fn = bool (*)(ggml_backend_t);
+            auto reg   = ggml_backend_dev_backend_reg(dev);
+            auto trim  = (trim_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
+            auto reset = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
+            if (reset && !reset(backend)) {
+                return false;
+            }
+            if (trim) {
+                trim(backend);
+            }
         }
     }
     if (reset_results) {
@@ -10287,13 +10294,14 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 (grown && n_tokens <= loan_cross && phase != LLAMA_DECODE_PHASE_GENERATION))));
     };
     // refill the head (HEADLOAN) and hot experts once the prompt scratch is back to its boot size and pool is trimmed
-    auto ink_cache_refill = [&]() {
+    auto ink_cache_refill = [&](bool stream_only = false) {
         const bool want_head = !ink_armed && ink_headloan && ink_headloan->is_lent() &&
                 (ink_refill || n_tokens == 0 || ++ink_head_retry % 64 == 0);
         const bool want_cache = ink_refill && moe_cache != nullptr;
         if (!want_head && !want_cache) {
             return true;
         }
+        const bool use_stream = stream_only || sched_stream_released;
         if (want_head) {
             synchronize();
         }
@@ -10303,14 +10311,20 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
                 continue;
             }
-            using trim_fn  = size_t (*)(ggml_backend_t);
-            using reset_fn = bool (*)(ggml_backend_t);
-            auto reg   = ggml_backend_dev_backend_reg(dev);
-            auto trim  = (trim_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
-            auto reset = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
-            // the temporary pool grew with the prompt ubatches: give it back before the head and banks are allocated
-            if (trim && reset && reset(backend)) {
-                trim(backend);
+            if (use_stream) {
+                if (cuda_graph_reset_scoped(backend, /* stream_only */ true)) {
+                    cuda_pool_trim_scoped(backend, /* stream_only */ true);
+                }
+            } else {
+                using trim_fn  = size_t (*)(ggml_backend_t);
+                using reset_fn = bool (*)(ggml_backend_t);
+                auto reg   = ggml_backend_dev_backend_reg(dev);
+                auto trim  = (trim_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
+                auto reset = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
+                // the temporary pool grew with the prompt ubatches: give it back before the head and banks are allocated
+                if (trim && reset && reset(backend)) {
+                    trim(backend);
+                }
             }
         }
         for (auto & res : gf_res_prev) {
@@ -10323,7 +10337,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             if (ink_headloan->restore()) {
                 LLAMA_LOG_WARN("%s: [HEADLOAN] head uploaded again in %.1f ms%s\n", __func__,
                         (ggml_time_us() - t_head0)/1000.0, ink_refill ? "" : " (retry)");
-                sched_need_reserve = true;
+                if (!use_stream || !sched_mark_stream_reserve()) {
+                    sched_need_reserve = true;
+                }
             }
         }
         if (ink_refill) {
@@ -10550,7 +10566,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             moe_cache->kvtail_arm(ink_loan_boot);
         }
         // the reserve above ran without the cache (its expert ops on the host): reserve again with it
-        sched_need_reserve = true;
+        if (!use_stream || !sched_mark_stream_reserve()) {
+            sched_need_reserve = true;
+        }
         if (grown) {
             // invariant: the reserve with the cache fits and leaves half the margin, else back to the boot size
             bool fits = true;
@@ -10579,15 +10597,19 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 if (!resume()) {
                     ink_loan_grown   = false;
                     ink_loan_regrown = false;
-                    if (compute_peer && compute_peer->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                    if (use_stream) {
+                        (void) sched_mark_stream_reserve();
+                    } else if (compute_peer && compute_peer->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
                         compute_peer->sched_need_reserve = true;
                     }
                     LLAMA_LOG_ERROR("%s: [INKSTREAM] no VRAM to refill the MoE cache; decode runs its experts on the host until it fits\n", __func__);
                     return true;
                 }
-                sched_need_reserve = true;
-                if (compute_peer && compute_peer->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
-                    compute_peer->sched_need_reserve = true;
+                if (!use_stream || !sched_mark_stream_reserve()) {
+                    sched_need_reserve = true;
+                    if (compute_peer && compute_peer->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                        compute_peer->sched_need_reserve = true;
+                    }
                 }
             } else {
                 LLAMA_LOG_WARN("%s: [CACHELOAN] grown cache %.0f MiB, %.0f MiB free after the %u-row reserve\n", __func__,
@@ -11407,6 +11429,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             sched_reserve(suspend_prompt_cache);
             break;
         } catch (const std::exception & error) {
+            if (keep_stream_scoped) {
+                sched_stream_released = true;
+            }
             if (llama_ink_ploan_on() && ink_armed && moe_cache && moe_cache->partial()) {
                 // fork (PLOAN): never a smaller rung for the kept banks: lend them too and retry these rows
                 LLAMA_LOG_WARN("%s: [PLOAN] %u-row reserve failed beside the kept banks: %s\n", __func__, rows, error.what());
@@ -11432,7 +11457,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             if (rows <= floor && prompt_oom_evict && prompt_oom_tries < 4 && prompt_oom_cut("reserve", rows, ++prompt_oom_tries, true)) {
                 continue;
             }
-            if (rows <= floor) { sched_need_reserve = true; ink_cache_refill(); return false; }
+            if (rows <= floor) { sched_need_reserve = true; ink_cache_refill(keep_stream_scoped); return false; }
             rows = llama_ub_step_next(rows, floor, fine);
             if (!ubdefault || sched_cache_mode != 0) { dynamic_ubatch_rows = rows; }
             if (exact_fit && rows > fit_floor) {
@@ -11503,7 +11528,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         }
         ink_stream_rows_max = std::max(ink_stream_rows_max, rows);
     }
-    return ink_cache_refill();
+    return ink_cache_refill(keep_stream_scoped);
 }
 
 // fork (PLOAN): the VRAM a streamed prompt of n_tokens needs beside the kept banks, and the bank bytes it can keep

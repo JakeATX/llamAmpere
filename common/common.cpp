@@ -1699,12 +1699,37 @@ uint32_t common_kvgpu_auto_size_search(
     return (best_k - 1) * k_step;
 }
 
+static bool common_mmproj_is_vision_only(const std::string & path) {
+    if (path.empty()) {
+        return false;
+    }
+    struct gguf_init_params gp = { /* no_alloc = */ true, /* ctx = */ nullptr };
+    struct gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    if (!g) {
+        return false;
+    }
+    auto get_bool_key = [&](const char * key) -> bool {
+        const int64_t idx = gguf_find_key(g, key);
+        return idx >= 0 && gguf_get_kv_type(g, idx) == GGUF_TYPE_BOOL && gguf_get_val_bool(g, idx);
+    };
+    const bool has_vision    = get_bool_key("clip.has_vision_encoder");
+    const bool has_audio     = get_bool_key("clip.has_audio_encoder");
+    const bool has_gen_audio = get_bool_key("clip.has_gen_audio_encoder");
+    gguf_free(g);
+    return has_vision && !has_audio && !has_gen_audio;
+}
+
 static bool common_fit_apply_mmproj_reserve(
         const common_params & params,
         std::vector<size_t> & fit_targets,
         size_t min_floor) {
+    const char * dyn_env = std::getenv("LLAMA_VISION_DYNAMIC");
+    const bool mmproj_dynamic_eff = params.mmproj_dynamic && params.mmproj_use_gpu &&
+            !params.mmproj_host_weights && params.n_gpu_layers != 0 &&
+            !(dyn_env && std::strcmp(dyn_env, "0") == 0) &&
+            common_mmproj_is_vision_only(params.mmproj.path);
     size_t mmproj_reserve = 0;
-    if (!params.mmproj.path.empty() && params.mmproj_use_gpu) {
+    if (!params.mmproj.path.empty() && params.mmproj_use_gpu && !mmproj_dynamic_eff) {
         std::error_code ec;
         const auto mm_sz = std::filesystem::file_size(params.mmproj.path, ec);
         if (ec || mm_sz == 0) {
