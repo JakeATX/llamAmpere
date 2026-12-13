@@ -1,4 +1,5 @@
 #include "allreduce.cuh"
+#include "whole-graph.cuh"
 #include "allreduce-l2pf.cuh"
 #include "allreduce-lockstep.cuh"
 #include "allreduce-fuse-norm.cuh"
@@ -963,9 +964,16 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     }
     {
         const char * ar_mapped = getenv("GGML_CUDA_AR_MAPPED");
-        p->mapped_mode = (ar_mapped && ar_mapped[0] != '\0')
-            ? static_cast<int>(ggml_cuda_ar_env_i64("GGML_CUDA_AR_MAPPED", 0))
-            : 0;
+        if (ar_mapped && ar_mapped[0] != '\0') {
+            p->mapped_mode = static_cast<int>(ggml_cuda_ar_env_i64("GGML_CUDA_AR_MAPPED", 0));
+        } else {
+            // When GGML_CUDA_WHOLE_GRAPH=1 is active (and CUDA graphs are compiled in and enabled)
+            // and neither P2P nor lockstep nor tag3 was explicitly requested, auto-enable zero-copy
+            // mapped-host AllReduce so whole-step graph capture works out of the box.
+            const bool wg_on = ggml_cuda_whole_graph_enabled();
+            const bool tag3_req = ggml_cuda_ar_env_u64("GGML_CUDA_AR_TAG3", 0) != 0;
+            p->mapped_mode = (wg_on && p->p2p_mode == 0 && !p->lockstep && !tag3_req) ? 1 : 0;
+        }
         if (p->mapped_mode < 0 || p->mapped_mode > 2) {
             GGML_LOG_WARN("%s: invalid GGML_CUDA_AR_MAPPED=%d (expected 0, 1, or 2); treating as 0 (off)\n",
                           __func__, p->mapped_mode);
@@ -2570,12 +2578,28 @@ bool ggml_cuda_ar_pipeline_is_fuse_norm(const ggml_cuda_ar_pipeline * p) {
     return p != nullptr && p->fuse_norm && (p->tag3_fn_ready || p->fn_ring_ready || p->lockstep || p->p2p.enabled);
 }
 
+bool ggml_cuda_ar_pipeline_is_fuse_add(const ggml_cuda_ar_pipeline * p) {
+    return p != nullptr && p->fuse_add;
+}
+
+bool ggml_cuda_ar_pipeline_is_p2p_sized(const ggml_cuda_ar_pipeline * p) {
+    return p != nullptr && p->p2p.enabled && p->p2p_mode == 3;
+}
+
 int ggml_cuda_ar_pipeline_pool_size(const ggml_cuda_ar_pipeline * p) {
     return p ? (p->async_slot_wait ? p->pool_size : -p->pool_size) : 0;
 }
 
 bool ggml_cuda_ar_pipeline_is_tag3(const ggml_cuda_ar_pipeline * p) {
     return p != nullptr && p->tag3 && p->tag3_ar_ready;
+}
+
+size_t ggml_cuda_ar_pipeline_buf_bytes(const ggml_cuda_ar_pipeline * p) {
+    return p != nullptr ? p->buf_bytes : 0;
+}
+
+size_t ggml_cuda_ar_pipeline_copy_threshold(const ggml_cuda_ar_pipeline * p) {
+    return p != nullptr ? p->copy_threshold : 0;
 }
 
 uint64_t ggml_cuda_ar_fuse_norm_launch_count() {
@@ -2721,6 +2745,23 @@ void ggml_cuda_ar_lockstep_capture_end(ggml_cuda_ar_pipeline * p) {
     p->fn_last_slot         = p->fn_saved_last_slot;
     p->tag3_ar_last_slot    = p->tag3_ar_saved_last_slot;
     p->tag3_fn_last_slot    = p->tag3_fn_saved_last_slot;
+}
+
+void ggml_cuda_ar_lockstep_capture_abort(ggml_cuda_ar_pipeline * p) {
+    if (!p || p->lockstep_capture_n == 0) {
+        return;
+    }
+    p->lockstep_capture_n   = 0;
+    p->lockstep_capture_idx = 0;
+    p->lockstep_last_slot   = p->lockstep_saved_last_slot;
+    p->p2p.last_slot        = p->p2p.saved_last_slot;
+    p->fn_last_slot         = p->fn_saved_last_slot;
+    p->tag3_ar_last_slot    = p->tag3_ar_saved_last_slot;
+    p->tag3_fn_last_slot    = p->tag3_fn_saved_last_slot;
+}
+
+int ggml_cuda_ar_lockstep_capture_idx(const ggml_cuda_ar_pipeline * p) {
+    return p != nullptr ? p->lockstep_capture_idx : 0;
 }
 
 void ggml_cuda_ar_lockstep_note_graph_replay(ggml_cuda_ar_pipeline * p, int n_ar) {
@@ -3201,20 +3242,19 @@ bool ggml_cuda_ar_allreduce_add_rms_norm(
         norm_dsts, nullptr);
 }
 
-bool ggml_cuda_ar_allreduce_sandwich_norm(
-        ggml_cuda_ar_pipeline * p,
-        ggml_backend_t        * backends,
-        ggml_tensor           ** partials,
-        ggml_tensor           ** gammas_post,
-        ggml_tensor           ** residuals,
-        ggml_tensor           ** out_scales,
-        ggml_tensor           ** res_dsts,
-        ggml_tensor           ** rms_posts,
-        ggml_tensor           ** rms_pres,
-        ggml_tensor           ** gammas_pre,
-        ggml_tensor           ** norm_dsts) {
-    // P, X, R, the second norm and its output follow the plain fused kernel's rules; then the extra inputs.
-    if (p == nullptr || backends == nullptr || gammas_post == nullptr || out_scales == nullptr || rms_posts == nullptr ||
+static bool ggml_cuda_ar_sandwich_norm_validate(
+        const ggml_cuda_ar_pipeline * p,
+        ggml_tensor * const         * partials,
+        ggml_tensor * const         * gammas_post,
+        ggml_tensor * const         * residuals,
+        ggml_tensor * const         * out_scales,
+        ggml_tensor * const         * res_dsts,
+        ggml_tensor * const         * rms_posts,
+        ggml_tensor * const         * rms_pres,
+        ggml_tensor * const         * gammas_pre,
+        ggml_tensor * const         * norm_dsts,
+        ggml_cuda_ar_sandwich_args  * sw_out) {
+    if (p == nullptr || gammas_post == nullptr || out_scales == nullptr || rms_posts == nullptr ||
             !ggml_cuda_ar_fuse_norm_fits(p, partials, residuals, res_dsts, rms_pres, gammas_pre, norm_dsts)) {
         return false;
     }
@@ -3262,6 +3302,45 @@ bool ggml_cuda_ar_allreduce_sandwich_norm(
         sw[i].eps_post   = eps_post;
     }
     if (memcmp(&sw[0].eps_post, &sw[1].eps_post, sizeof(float)) != 0) {
+        return false;
+    }
+    if (sw_out != nullptr) {
+        sw_out[0] = sw[0];
+        sw_out[1] = sw[1];
+    }
+    return true;
+}
+
+bool ggml_cuda_ar_sandwich_norm_fits(
+        const ggml_cuda_ar_pipeline * p,
+        ggml_tensor * const         * partials,
+        ggml_tensor * const         * gammas_post,
+        ggml_tensor * const         * residuals,
+        ggml_tensor * const         * out_scales,
+        ggml_tensor * const         * res_dsts,
+        ggml_tensor * const         * rms_posts,
+        ggml_tensor * const         * rms_pres,
+        ggml_tensor * const         * gammas_pre,
+        ggml_tensor * const         * norm_dsts) {
+    return ggml_cuda_ar_sandwich_norm_validate(
+        p, partials, gammas_post, residuals, out_scales, res_dsts, rms_posts, rms_pres, gammas_pre, norm_dsts, nullptr);
+}
+
+bool ggml_cuda_ar_allreduce_sandwich_norm(
+        ggml_cuda_ar_pipeline * p,
+        ggml_backend_t        * backends,
+        ggml_tensor           ** partials,
+        ggml_tensor           ** gammas_post,
+        ggml_tensor           ** residuals,
+        ggml_tensor           ** out_scales,
+        ggml_tensor           ** res_dsts,
+        ggml_tensor           ** rms_posts,
+        ggml_tensor           ** rms_pres,
+        ggml_tensor           ** gammas_pre,
+        ggml_tensor           ** norm_dsts) {
+    ggml_cuda_ar_sandwich_args sw[2];
+    if (backends == nullptr || !ggml_cuda_ar_sandwich_norm_validate(
+            p, partials, gammas_post, residuals, out_scales, res_dsts, rms_posts, rms_pres, gammas_pre, norm_dsts, sw)) {
         return false;
     }
     return ggml_cuda_ar_allreduce_add_rms_norm_impl(p, backends, partials, residuals, res_dsts, rms_pres, gammas_pre,
@@ -3313,12 +3392,24 @@ bool ggml_cuda_ar_pipeline_is_l2pf(const ggml_cuda_ar_pipeline *) {
 bool ggml_cuda_ar_pipeline_is_fuse_norm(const ggml_cuda_ar_pipeline *) {
     return false;
 }
+bool ggml_cuda_ar_pipeline_is_fuse_add(const ggml_cuda_ar_pipeline *) {
+    return false;
+}
+bool ggml_cuda_ar_pipeline_is_p2p_sized(const ggml_cuda_ar_pipeline *) {
+    return false;
+}
 int ggml_cuda_ar_pipeline_pool_size(const ggml_cuda_ar_pipeline *) {
     return 0;
 }
 
 bool ggml_cuda_ar_pipeline_is_tag3(const ggml_cuda_ar_pipeline *) {
     return false;
+}
+size_t ggml_cuda_ar_pipeline_buf_bytes(const ggml_cuda_ar_pipeline *) {
+    return 0;
+}
+size_t ggml_cuda_ar_pipeline_copy_threshold(const ggml_cuda_ar_pipeline *) {
+    return 0;
 }
 uint64_t ggml_cuda_ar_fuse_norm_launch_count() {
     return 0;
@@ -3349,6 +3440,11 @@ void ggml_cuda_ar_lockstep_capture_begin(ggml_cuda_ar_pipeline *, int) {
 }
 void ggml_cuda_ar_lockstep_capture_end(ggml_cuda_ar_pipeline *) {
 }
+void ggml_cuda_ar_lockstep_capture_abort(ggml_cuda_ar_pipeline *) {
+}
+int ggml_cuda_ar_lockstep_capture_idx(const ggml_cuda_ar_pipeline *) {
+    return 0;
+}
 void ggml_cuda_ar_lockstep_note_graph_replay(ggml_cuda_ar_pipeline *, int) {
 }
 cudaStream_t ggml_cuda_ar_backend_stream(ggml_backend_t) {
@@ -3367,6 +3463,12 @@ bool ggml_cuda_ar_allreduce_add_rms_norm(
         ggml_cuda_ar_pipeline *, ggml_backend_t *,
         ggml_tensor **, ggml_tensor **, ggml_tensor **,
         ggml_tensor **, ggml_tensor **, ggml_tensor **) {
+    return false;
+}
+bool ggml_cuda_ar_sandwich_norm_fits(
+        const ggml_cuda_ar_pipeline *,
+        ggml_tensor * const *, ggml_tensor * const *, ggml_tensor * const *, ggml_tensor * const *, ggml_tensor * const *,
+        ggml_tensor * const *, ggml_tensor * const *, ggml_tensor * const *, ggml_tensor * const *) {
     return false;
 }
 bool ggml_cuda_ar_allreduce_sandwich_norm(
