@@ -47,6 +47,7 @@
 #include <mutex>
 #include <numeric>
 #include <regex>
+#include "llama-lsa.h"
 #include <sstream>
 #include <stdexcept>
 #include <set>
@@ -254,6 +255,7 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_t5(params);
         case LLM_ARCH_T5ENCODER:
             return new llama_model_t5encoder(params);
+        // LLM_ARCH_COHERE_ASR_V2: upstream model code (src/models/cohere-asr-v2.cpp) not ported yet (upstream graph signatures, audio mtmd; UPSYNC09 pass 2)
         case LLM_ARCH_JAIS:
             return new llama_model_jais(params);
         case LLM_ARCH_JAIS2:
@@ -364,6 +366,7 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_hrm_text(params);
         case LLM_ARCH_BEAM:
             return new llama_model_beam(params);
+        // LLM_ARCH_ERGO: upstream model code (src/models/ergo.cpp) not ported yet, it needs upstream's build_attn/build_ffn signatures (UPSYNC09 pass 2)
         case LLM_ARCH_LIMITE:
             return new llama_model_limite(params);
         case LLM_ARCH_COGVLM:
@@ -408,6 +411,9 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_k2_horizon(params);
         case LLM_ARCH_KOLIBRI1:
             return new llama_model_kolibri1(params);
+        case LLM_ARCH_BIENENELFE1:
+            return new llama_model_bienenelfe1(params);
+        // LLM_ARCH_DOMYN_EDGE: upstream-only arch, not ported (UPSYNC09 pass 2)
         default:
             throw std::runtime_error(std::string("unsupported model architecture: '") + llm_arch_name(arch) + "'");
     }
@@ -427,6 +433,18 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
             throw std::runtime_error(std::string("LLAMA_SPLIT_MODE_TENSOR not implemented for architecture '") + llm_arch_name(arch) + "'" +
                 (ink ? " (Inkling 2 tensor split is opt-in: LLAMA_INK_TSPLIT=1)" : ""));
         }
+        // GEMFUSE: on -sm tensor, Gemma 4 fuses each reduce with its sandwich norms by default (bit-identical to the unfused
+        // graph, 2-card screen 12-10). GGML_CUDA_AR_FUSE_SANDWICH=0 is the kill switch: a value the user set is never replaced.
+        // Read later by the meta backend and the CUDA AllReduce pipeline when the context is created. The variable is
+        // process-wide: a second model on -sm tensor in the same process gets the fusion too (the matcher declines any
+        // graph that is not the exact pattern, and the fused result is bit-identical where it matches).
+        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && arch == LLM_ARCH_GEMMA4 && getenv("GGML_CUDA_AR_FUSE_SANDWICH") == nullptr) {
+#ifdef _WIN32
+            _putenv_s("GGML_CUDA_AR_FUSE_SANDWICH", "1");
+#else
+            setenv("GGML_CUDA_AR_FUSE_SANDWICH", "1", 0);
+#endif
+        }
     }
 
     return model.release();
@@ -441,14 +459,169 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
     return llama_model_create(arch, params);
 }
 
-bool llama_tsplit_sjkv_heads_enabled() {
-    static const bool on = [] { const char * e = getenv("LLAMA_TSPLIT_SJKV_HEADS"); return e && atoi(e) != 0; }();
-    return on;
+static int llama_parse_bool_env(const char * e) {
+    if (!e || !*e) {
+        return -1;
+    }
+    std::string s(e);
+    for (char & c : s) {
+        c = (char) std::tolower((unsigned char) c);
+    }
+    if (s == "0" || s == "false" || s == "off" || s == "no") {
+        return 0;
+    }
+    if (s == "1" || s == "true" || s == "on" || s == "yes") {
+        return 1;
+    }
+    return atoi(e) != 0 ? 1 : 0;
 }
 
-// LLAMA_TSPLIT_SJKV_HEADS: the architectures whose SJ-KVaRN attention can be head-split (Qwen 3.5 family layout)
-static bool llama_tsplit_sjkv_arch(llm_arch arch) {
-    return arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP;
+// -1 = unset, 0 = off (kill switch), 1 = on
+int llama_tsplit_sjkv_heads_env() {
+    return llama_parse_bool_env(getenv("LLAMA_TSPLIT_SJKV_HEADS"));
+}
+
+// Default-ON architectures:
+// - Qwen 3.5 (LLM_ARCH_QWEN35): lossless KLD, -9.2% ms/round at 100K on 2x RTX 3090
+// - Gemma 4 (and its assistant drafter): both iSWA caches split by KV heads, drafter reads main cache in place
+static bool llama_tsplit_sjkv_default_arch(llm_arch arch) {
+    return arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_GEMMA4 || arch == LLM_ARCH_GEMMA4_ASSISTANT;
+}
+
+// Opt-in architectures (require explicit LLAMA_TSPLIT_SJKV_HEADS=1 until individually verified):
+static bool llama_tsplit_sjkv_optin_arch(llm_arch arch) {
+    return arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP;
+}
+
+bool llama_tsplit_sjkv_heads_arch_supported(llm_arch arch) {
+    return llama_tsplit_sjkv_default_arch(arch) || llama_tsplit_sjkv_optin_arch(arch);
+}
+
+bool llama_tsplit_sjkv_heads_enabled(const llama_model & model) {
+    const int v = llama_tsplit_sjkv_heads_env();
+    if (v == 0) {
+        return false;
+    }
+    if (model.get_split_state_ud.sjkv_heads_veto) {
+        return false;
+    }
+    if (v == 1) {
+        return llama_tsplit_sjkv_heads_arch_supported(model.arch);
+    }
+    // default ON for Qwen 3.5 and Gemma 4: SJ attention no longer runs replicated on every card;
+    // LLAMA_TSPLIT_SJKV_HEADS=0 restores replicated attention. Settings the split cannot serve were found before
+    // the load (common: -nkvo, edge layers, WUSH, elastic KV, drafter; load_tensors: partial -ngl, -ot on
+    // attention, LSA, elastic KV) and set sjkv_heads_veto so the default stays replicated instead of a load error.
+    return llama_tsplit_sjkv_default_arch(model.arch);
+}
+
+bool llama_model_sj_kvarn_planned(const llama_model * model) {
+    return model != nullptr && model->get_split_state_ud.sj_kvarn;
+}
+
+bool llama_model_sjkv_heads_split(const llama_model * model) {
+    return model != nullptr && model->get_split_state_ud.sj_kvarn && model->split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+           model->get_split_state_ud.n_devices > 1 && llama_tsplit_sjkv_heads_enabled(*model);
+}
+
+bool llama_tsplit_sjkv_heads_explicit() {
+    return llama_tsplit_sjkv_heads_env() == 1;
+}
+
+int llama_tsplit_mtp_sjkv_heads_env() {
+    return llama_parse_bool_env(getenv("LLAMA_TSPLIT_MTP_SJKV_HEADS"));
+}
+
+bool llama_tsplit_mtp_sjkv_heads_enabled(const llama_model & model) {
+    const int v = llama_tsplit_mtp_sjkv_heads_env();
+    if (v == 0) {
+        return false;
+    }
+    if (model.get_split_state_ud.mtp_sjkv_heads_veto) {
+        return false;
+    }
+    if (!llama_tsplit_sjkv_heads_enabled(model)) {
+        return false;
+    }
+    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT || model.hparams.n_layer() == 0 || model.hparams.n_layer_nextn == 0) {
+        return false;
+    }
+    if (v == 1) {
+        return llama_tsplit_sjkv_heads_arch_supported(model.arch);
+    }
+    // default ON for Qwen 3.5 built-in MTP when trunk SJ-KVaRN head-split is active;
+    // LLAMA_TSPLIT_MTP_SJKV_HEADS=0 keeps MTP attention replicated while trunk stays split.
+    return model.arch == LLM_ARCH_QWEN35;
+}
+
+bool llama_tsplit_mtp_sjkv_heads_explicit() {
+    return llama_tsplit_mtp_sjkv_heads_env() == 1;
+}
+
+const char * llama_tsplit_half_sync_check(
+        llm_arch arch,
+        size_t   n_devices,
+        bool     mix_enabled,
+        int64_t  n_ff_par,
+        uint32_t n_layer_loop_slots,
+        bool     sjkv_heads_on,
+        bool     exact_on,
+        size_t   est_per_card_weight_bytes,
+        size_t   min_dev_total_bytes) {
+    if (n_devices < 2) {
+        return "requires >= 2 devices";
+    }
+    if (arch != LLM_ARCH_QWEN35) {
+        return "unsupported arch (qwen35 dense only)";
+    }
+    if (mix_enabled) {
+        return "mixed-shape pruned model not supported";
+    }
+    if (n_ff_par != 0) {
+        return "parallel FFN (n_ff_par > 0) not supported";
+    }
+    if (n_layer_loop_slots != 0) {
+        return "looped core not supported";
+    }
+    // exact first: load_tensors only vetoes the default head split when every static check above and EXACT pass, so a
+    // head split still on here was forced by LLAMA_TSPLIT_SJKV_HEADS=1
+    if (exact_on) {
+        return "conflicts with LLAMA_SM_TENSOR_EXACT=1";
+    }
+    if (sjkv_heads_on) {
+        return "conflicts with the active SJ-KVaRN KV head split (forced by LLAMA_TSPLIT_SJKV_HEADS=1; unset it or set it to 0)";
+    }
+    // Reserve at least 3 GiB per card for KV cache, GDN recurrent state, and compute scratch.
+    constexpr size_t k_min_headroom_bytes = 3ull << 30;
+    if (min_dev_total_bytes > 0) {
+        if (min_dev_total_bytes <= k_min_headroom_bytes ||
+                est_per_card_weight_bytes > min_dev_total_bytes - k_min_headroom_bytes) {
+            return "insufficient VRAM headroom for replicated Attention/GDN";
+        }
+    }
+    return nullptr;
+}
+
+bool llama_tsplit_half_sync_keep_split(const std::string & tensor_name) {
+    static const std::regex hs_ffn_up_weight      ("blk\\.\\d*\\.ffn_up\\.weight");
+    static const std::regex hs_ffn_up_bias        ("blk\\.\\d*\\.ffn_up\\.bias");
+    static const std::regex hs_ffn_gate_weight    ("blk\\.\\d*\\.ffn_gate\\.weight");
+    static const std::regex hs_ffn_gate_bias      ("blk\\.\\d*\\.ffn_gate\\.bias");
+    static const std::regex hs_ffn_gate_up_weight ("blk\\.\\d*\\.ffn_gate_up\\.weight");
+    static const std::regex hs_ffn_down_weight    ("blk\\.\\d*\\.ffn_down\\.weight");
+    static const std::regex hs_ffn_down_bias      ("blk\\.\\d*\\.ffn_down\\.bias");
+    static const std::regex hs_output_weight      ("output\\.weight");
+    static const std::regex hs_output_bias        ("output\\.bias");
+
+    return std::regex_match(tensor_name, hs_ffn_up_weight)      ||
+           std::regex_match(tensor_name, hs_ffn_up_bias)        ||
+           std::regex_match(tensor_name, hs_ffn_gate_weight)    ||
+           std::regex_match(tensor_name, hs_ffn_gate_bias)      ||
+           std::regex_match(tensor_name, hs_ffn_gate_up_weight) ||
+           std::regex_match(tensor_name, hs_ffn_down_weight)    ||
+           std::regex_match(tensor_name, hs_ffn_down_bias)      ||
+           std::regex_match(tensor_name, hs_output_weight)      ||
+           std::regex_match(tensor_name, hs_output_bias);
 }
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata) {
@@ -466,6 +639,35 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         const size_t pos_blk = tensor_name.find("blk.", 10);
         if (pos_blk != std::string::npos) {
             tensor_name = tensor_name.substr(pos_blk);
+        }
+    }
+
+    // [HYDRA] weights of a data-parallel layer live whole on one card (originals on card 0, the copy on card 1; NONE with
+    // ne[dev] == 2 marks the data-parallel flavor, see ggml_backend_meta_split_state_is_dp); its K/V cache is mirrored so each
+    // card keeps the rows of its own users
+    if (ud->model->hydra.on) {
+        int il_dp = -1;
+        bool is_cache = false;
+        if (tensor_name.compare(0, 4, "blk.") == 0) {
+            if (sscanf(tensor_name.c_str() + 4, "%d.", &il_dp) != 1) { il_dp = -1; }
+        } else if (tensor_name.compare(0, 6, "cache_") == 0) {
+            // matches cache_k_l%d, cache_v_l%d, cache_r_l%d, cache_s_l%d, cache_s2_l%d, cache_ingr_l%d,
+            // cache_s_ckpt_l%d, cache_ple_r_l%d, cache_idx_k_l%d, cache_idx_v_l%d, cache_sj_kvarn_l%d,
+            // cache_sj_wush_*_l%d, cache_k_rot_l%d, cache_v_rot_l%d, cache_k_l%d_mirror, etc.
+            const size_t pos = tensor_name.rfind("_l");
+            if (pos != std::string::npos && pos + 2 < tensor_name.size() &&
+                    std::isdigit((unsigned char) tensor_name[pos + 2])) {
+                il_dp = atoi(tensor_name.c_str() + pos + 2);
+                is_cache = true;
+            }
+        }
+        if (il_dp >= 0 && (size_t) il_dp < ud->model->hydra.dp.size() && ud->model->hydra.dp[il_dp]) {
+            if (is_cache) {
+                return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+            }
+            ggml_backend_meta_split_state ss = {GGML_BACKEND_SPLIT_AXIS_NONE, {0}, {1}, 1};
+            ss.ne[ud->model->hydra.twins.count(tensor) ? 1 : 0] = 2;
+            return ss;
         }
     }
 
@@ -518,7 +720,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_qkv_bias        ("blk\\.\\d*\\.attn_qkv.bias");
     static const std::regex pattern_qk_norm         ("blk\\.\\d*\\.attn_(q|k)_norm\\.weight");
     static const std::regex pattern_kv_cache        ("cache_(k|v)_l\\d*");
-    static const std::regex pattern_sj_body         ("cache_sj_kvarn_l\\d+"); // SJ-KVaRN sealed record pool of a trunk layer
+    static const std::regex pattern_sj_body         ("cache_sj_kvarn_l\\d+"); // SJ-KVaRN sealed record pool of a trunk or built-in MTP layer
+    static const std::regex pattern_lsa_map         ("lsa\\.\\d+\\.(wq|wk)"); // LLAMA_LSA_HEADSPLIT: per-KV-head slice of LSA map
+    static const std::regex pattern_lsa_mean        ("lsa_(kmean|vmean|kring|vring)_cache_.*_l\\d+"); // LLAMA_LSA_HEADSPLIT: per-KV-head block means / staging ring
+    static const std::regex pattern_lsa_lse         ("lsa_lse-\\d+(-s\\d+)?"); // LLAMA_LSA_HEADSPLIT: per-Q-head FA LSE output
     static const std::regex pattern_idx_cache       ("cache_idx_(k|v)_l\\d*");
     static const std::regex pattern_dsv4_state      ("dsv4_(csa|hca|lid)_state_(kv|score)_l\\d*");
     static const std::regex pattern_attn_sinks      ("blk\\.\\d*\\.attn_sinks.weight");
@@ -609,6 +814,130 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
     }
 
+    // LLAMA_TSPLIT_HALF_SYNC=1 (default off): on Qwen3.5 Dense (-sm tensor), replicate
+    // Attention + GDN weights and KV/GDN caches identically on every device (0 AllReduce
+    // after Attention/GDN) while keeping dense FFN split (1 AllReduce/layer after ffn_down).
+    // Decision is latched once per model instance so every weight and cache tensor observes
+    // the exact same split contract.
+    bool half_sync_active = false;
+    {
+        static std::mutex half_sync_mu;
+        std::lock_guard<std::mutex> lock(half_sync_mu);
+        if (ud->half_sync_state < 0) {
+            const char * hs_env = getenv("LLAMA_TSPLIT_HALF_SYNC");
+            if (hs_env == nullptr || atoi(hs_env) == 0) {
+                ud->half_sync_state = 0;
+            } else {
+                const bool exact_req = exact_env_str != nullptr && atoi(exact_env_str) != 0;
+                // the effective head-split decision (default ON for Qwen 3.5): load_tensors already vetoed the default
+                // split for this load when HALF_SYNC=1 asked, so this is true only when LLAMA_TSPLIT_SJKV_HEADS=1 forces it
+                const bool sjkv_req = ud->sj_kvarn && llama_tsplit_sjkv_heads_enabled(*ud->model);
+
+                size_t split_bytes    = 0;
+                size_t mirrored_bytes = 0;
+                std::unordered_set<const ggml_tensor *> seen_tensors;
+                for (const auto & [name, t] : ud->model->tensors_by_name) {
+                    if (t == nullptr || !seen_tensors.insert(t).second) {
+                        continue;
+                    }
+                    // Exclude host-resident input embeddings (dev_input is CPU) and already host-bound tensors.
+                    if (t == ud->model->tok_embd) {
+                        continue;
+                    }
+                    if (t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer)) {
+                        continue;
+                    }
+                    std::string base_name = name;
+                    bool is_exl3_suh = false;
+                    if (base_name.size() > 6 && base_name.compare(base_name.size() - 6, 6, ".scale") == 0) {
+                        base_name = base_name.substr(0, base_name.size() - 6) + ".weight";
+                    } else if (base_name.size() > 4 && base_name.compare(base_name.size() - 4, 4, ".suh") == 0) {
+                        is_exl3_suh = true;
+                        base_name = base_name.substr(0, base_name.size() - 4) + ".weight";
+                    } else if (base_name.size() > 4 && base_name.compare(base_name.size() - 4, 4, ".svh") == 0) {
+                        base_name = base_name.substr(0, base_name.size() - 4) + ".weight";
+                    }
+                    const size_t nb = ggml_nbytes(t);
+                    const bool suh_on_axis1 = is_exl3_suh && base_name.find(".ffn_down.") == std::string::npos;
+                    if (!suh_on_axis1 && llama_tsplit_half_sync_keep_split(base_name)) {
+                        split_bytes += nb;
+                    } else {
+                        mirrored_bytes += nb;
+                    }
+                }
+
+                // Compute peak single-card split fraction (handles both equal and uneven -ts).
+                double max_split_frac = ud->n_devices > 0 ? 1.0 / (double) ud->n_devices : 1.0;
+                if (const float * ts = ud->model->tensor_split(); ts != nullptr && ud->n_devices > 0) {
+                    double ts_sum = 0.0;
+                    double ts_max = 0.0;
+                    for (size_t j = 0; j < ud->n_devices; ++j) {
+                        const double v = ts[j] > 0.0f ? (double) ts[j] : 0.0;
+                        ts_sum += v;
+                        if (v > ts_max) {
+                            ts_max = v;
+                        }
+                    }
+                    if (ts_sum > 0.0) {
+                        max_split_frac = ts_max / ts_sum;
+                    }
+                }
+                const size_t est_split_per_card = (size_t) std::ceil((double) split_bytes * max_split_frac);
+                const size_t est_per_card_weights = mirrored_bytes + est_split_per_card;
+
+                size_t min_dev_avail = 0;
+                for (const auto & d : ud->model->devices) {
+                    if (d.is_meta && d.dev != nullptr) {
+                        const size_t n_sub = ggml_backend_meta_device_n_devs(d.dev);
+                        for (size_t j = 0; j < n_sub; ++j) {
+                            ggml_backend_dev_t sub = ggml_backend_meta_device_simple_dev(d.dev, j);
+                            if (sub != nullptr && ggml_backend_dev_type(sub) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                                size_t free_b = 0, total_b = 0;
+                                ggml_backend_dev_memory(sub, &free_b, &total_b);
+                                const size_t avail_b = (free_b > 0 && total_b > 0) ? std::min(free_b, total_b) : total_b;
+                                if (avail_b > 0 && (min_dev_avail == 0 || avail_b < min_dev_avail)) {
+                                    min_dev_avail = avail_b;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+
+                const char * refuse = llama_tsplit_half_sync_check(
+                    ud->model->arch,
+                    ud->n_devices,
+                    hparams.mix_enabled,
+                    hparams.n_ff_par,
+                    ud->model->n_layer_loop_slots,
+                    sjkv_req,
+                    exact_req,
+                    est_per_card_weights,
+                    min_dev_avail);
+                ud->half_sync_state = (refuse == nullptr) ? 1 : 0;
+
+                if (!ud->model->no_alloc()) {
+                    if (refuse == nullptr) {
+                        LLAMA_LOG_WARN("LLAMA_TSPLIT_HALF_SYNC=1: engaged for %s (%zu devices): "
+                                       "replicated Attention+GDN=%.1f MiB + split FFN/head=%.1f MiB/card "
+                                       "(est %.1f MiB/card vs %.1f MiB min free GPU VRAM); AllReduce syncs halved (1/layer)\n",
+                                       ud->model->arch_name().c_str(), ud->n_devices,
+                                       mirrored_bytes / 1048576.0, est_split_per_card / 1048576.0,
+                                       est_per_card_weights / 1048576.0, min_dev_avail / 1048576.0);
+                    } else {
+                        LLAMA_LOG_WARN("LLAMA_TSPLIT_HALF_SYNC=1: %s (arch=%s, est=%.1f MiB/card, min_vram=%.1f MiB); "
+                                       "falling back to normal tensor split%s\n",
+                                       refuse, ud->model->arch_name().c_str(),
+                                       est_per_card_weights / 1048576.0, min_dev_avail / 1048576.0,
+                                       ud->sj_kvarn && ud->sjkv_heads_veto ?
+                                           " (SJ-KVaRN attention stays replicated: the KV head split is off for this load)" : "");
+                    }
+                }
+            }
+        }
+        half_sync_active = (ud->half_sync_state == 1);
+    }
+
     struct tensor_config {
         ggml_backend_meta_split_axis axis;
 
@@ -632,6 +961,21 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return ret;
         };
 
+        // a Gemma 4 assistant (MTP) model shares the KV cache of the last target layer with own KV of each SWA type,
+        //     but it cannot see the target's layer layout when its weights are split,
+        //     so count the layers with own KV from the end for the target: the shared layers then always get rotation 0
+        auto get_il_eff_kv = [&](const size_t il){
+            if (ud->model->arch != LLM_ARCH_GEMMA4) {
+                return get_il_eff(il);
+            }
+            size_t ret = 0;
+            const bool il_is_swa = hparams.is_swa(il);
+            for (size_t il_next = il + 1; il_next < hparams.n_layer(); il_next++) {
+                ret += hparams.has_kv(il_next) && hparams.is_swa(il_next) == il_is_swa;
+            }
+            return ret;
+        };
+
         uint32_t il;
         std::string prefix;
         size_t rotation;
@@ -641,14 +985,37 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             prefix = tensor_name.substr(0, length_prefix + 1);
             il = std::stoull(tensor_name.substr(4, length_prefix));
             const bool is_attn = tensor_name.compare(prefix.size(), 5, "attn_") == 0;
-            // attention heads must be on the same device as the KV of the source layer
-            rotation = get_il_eff(is_attn ? hparams.kv_source(il) : il) % ud->n_devices;
+            if (is_attn && ud->model->arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+                // the assistant reads the KV of the last target layer with own KV and the same SWA type, see get_il_eff_kv
+                rotation = 0;
+            } else {
+                // attention heads must be on the same device as the KV of the source layer
+                rotation = (is_attn ? get_il_eff_kv(hparams.kv_source(il)) : get_il_eff(il)) % ud->n_devices;
+            }
         } else if (tensor_name.substr(0, 6) == "cache_") {
             const size_t layer_index_start = tensor_name.find("_l", 6);
             GGML_ASSERT(layer_index_start != std::string::npos);
             il = std::stoull(tensor_name.substr(layer_index_start + 2));
             prefix = "blk." + std::to_string(il) + ".";
-            rotation = get_il_eff(il) % ud->n_devices;
+            rotation = get_il_eff_kv(il) % ud->n_devices;
+        } else if (tensor_name.compare(0, 4, "lsa.") == 0) {
+            const size_t dot = tensor_name.find('.', 4);
+            GGML_ASSERT(dot != std::string::npos);
+            il = std::stoull(tensor_name.substr(4, dot - 4));
+            prefix = "blk." + std::to_string(il) + ".";
+            rotation = get_il_eff_kv(hparams.kv_source(il)) % ud->n_devices;
+        } else if (tensor_name.compare(0, 10, "lsa_kmean_") == 0 || tensor_name.compare(0, 10, "lsa_vmean_") == 0 ||
+                   tensor_name.compare(0, 10, "lsa_kring_") == 0 || tensor_name.compare(0, 10, "lsa_vring_") == 0) {
+            const size_t layer_index_start = tensor_name.rfind("_l");
+            GGML_ASSERT(layer_index_start != std::string::npos);
+            il = std::stoull(tensor_name.substr(layer_index_start + 2));
+            prefix = "blk." + std::to_string(il) + ".";
+            rotation = get_il_eff_kv(hparams.kv_source(il)) % ud->n_devices;
+        } else if (tensor_name.compare(0, 8, "lsa_lse-") == 0) {
+            const size_t dash = tensor_name.find('-', 8);
+            il = std::stoull(tensor_name.substr(8, dash == std::string::npos ? std::string::npos : dash - 8));
+            prefix = "blk." + std::to_string(il) + ".";
+            rotation = get_il_eff_kv(hparams.kv_source(il)) % ud->n_devices;
         } else {
             il = 0;
             rotation = hparams.n_layer() % ud->n_devices;
@@ -670,6 +1037,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             // (unmatched by pattern_kv_weight -> SET_ROWS mismatch against split cache_k/v) plus
             // Markov argmax/top-k cannot satisfy meta-split invariants, so replicate all tensors
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
+        }
+        if (half_sync_active) {
+            if (!llama_tsplit_half_sync_keep_split(tensor_name)) {
+                return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
+            }
         }
         if (is_inkling2) {
             // [INKTSPLIT] Inkling 2 split map. Only the routed experts are cut, on the hidden axis:
@@ -747,7 +1119,15 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // LLAMA_TSPLIT_SJKV_HEADS: the 2-D SJ-KVaRN body [rec_bytes*n_head_kv, n_groups] splits on axis 0 like cache_k
         // (same reference tensor, so the same KV-head units); the rule after the mirror rules keeps it mirrored unless
         // the layer's attention is head-split
-        if (llama_tsplit_sjkv_heads_enabled() && llama_tsplit_sjkv_arch(ud->model->arch) && std::regex_match(tensor_name, pattern_sj_body)) {
+        if (llama_tsplit_sjkv_heads_enabled(*ud->model) && std::regex_match(tensor_name, pattern_sj_body)) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight", "attn_output_a.weight");
+        }
+        // LLAMA_LSA_HEADSPLIT: split LSA map (wq/wk), block means/rings (kmean/vmean/kring/vring), and FA LSE
+        // along the head axis matching cache_k / attn_output.weight; non-head-split layers fall back to MIRRORED below.
+        if (ud->sj_kvarn && llama_tsplit_sjkv_heads_enabled(*ud->model) && llama_lsa_cfg().headsplit &&
+                (std::regex_match(tensor_name, pattern_lsa_map) ||
+                 std::regex_match(tensor_name, pattern_lsa_mean) ||
+                 std::regex_match(tensor_name, pattern_lsa_lse))) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight", "attn_output_a.weight");
         }
 
@@ -1016,6 +1396,23 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (type == GGML_TYPE_AIF25_V3 || type == GGML_TYPE_AIF25_V3_128) {
             return axis == 1 ? 16 : (type == GGML_TYPE_AIF25_V3 ? 256 : 128);
         }
+        // rotated 8-bit formats: a K slice must hold whole rotation blocks.
+        //   AI8H: 16-row slabs on M; on K the rotation is H256 when K % 256 == 0, else H128, chosen from the slice's own K
+        //   (same rule as the AI4 branch below), so a K slice must keep K % 256 == 0, and an H128 tensor stays whole.
+        //   ConvRot Q8_CR/Q5_CR/Q6_CR: rows rotated in groups of QK8_CR = 256 along K.
+        // Other axes (3-D group/head splits) carry no rotation constraint.
+        if (type == GGML_TYPE_AI8H) {
+            if (axis == 1) {
+                return 16;
+            }
+            if (axis != 0) {
+                return 1;
+            }
+            return t->ne[0] % 256 != 0 ? t->ne[0] : 256;
+        }
+        if (type == GGML_TYPE_Q8_CR || type == GGML_TYPE_Q5_CR || type == GGML_TYPE_Q6_CR) {
+            return axis == 0 ? 256 : 1;
+        }
         if (ggml_ai4_rate(type) != 0 || type == GGML_TYPE_AIF25_U || type == GGML_TYPE_AIF25_U2 || type == GGML_TYPE_AIF175_U2 ||
                 type == GGML_TYPE_AIF25_U2_512 || type == GGML_TYPE_AI65NL) {
             if (axis == 1) {
@@ -1054,16 +1451,52 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
         return h;
     };
-    // LLAMA_TSPLIT_SJKV_HEADS: a trunk full-attention layer of an SJ-KVaRN model keeps its attention split by KV heads
-    // when every device gets the same whole number of AI+ head units (the descriptor carries one per-device head count)
-    const bool sjkv_arch = llama_tsplit_sjkv_arch(ud->model->arch);
+    // LLAMA_TSPLIT_SJKV_HEADS / LLAMA_TSPLIT_MTP_SJKV_HEADS: a trunk or built-in MTP full-attention layer of an
+    // SJ-KVaRN model keeps its attention split by KV heads when every device gets the same whole number of AI+ head
+    // units (the descriptor carries one per-device head count)
+    const bool sjkv_enabled     = llama_tsplit_sjkv_heads_enabled(*ud->model);
+    const bool sjkv_mtp_enabled = llama_tsplit_mtp_sjkv_heads_enabled(*ud->model);
     auto sjkv_heads = [&](uint32_t il) -> bool {
-        if (!llama_tsplit_sjkv_heads_enabled() || !ud->sj_kvarn || !sjkv_arch || ud->n_devices < 2 ||
-                il >= hparams.n_layer() || hparams.is_recr(il) || hparams.n_head_kv(il) == 0) {
+        // the Gemma 4 assistant is all nextn layers (n_layer() == 0): its attention layers count up to n_layer_all
+        const uint32_t n_layer_sjkv = ud->model->arch == LLM_ARCH_GEMMA4_ASSISTANT ? hparams.n_layer_all : hparams.n_layer();
+        const bool is_mtp_nextn = ud->model->arch != LLM_ARCH_GEMMA4_ASSISTANT &&
+                il >= hparams.n_layer() && il < hparams.n_layer_all;
+        if (!ud->sj_kvarn || ud->n_devices < 2 || hparams.is_recr(il) || hparams.n_head_kv(il) == 0) {
             return false;
         }
-        if (int64_t(hparams.n_head_kv(il)) % (ai_attn_heads(il) * int64_t(ud->n_devices)) != 0) {
+        if (is_mtp_nextn) {
+            if (!sjkv_mtp_enabled) {
+                return false;
+            }
+        } else if (!sjkv_enabled || il >= n_layer_sjkv) {
             return false;
+        }
+        // Every full-attention layer in this group (trunk or built-in MTP nextn) must sit on the -sm tensor Meta
+        // device (keeps partial -ngl on the replicated path and prevents reused-KV source/consumer split mismatches),
+        // and every layer in the same KV cache class (SWA vs global) must share one KV head count.
+        const uint32_t jl_lo = is_mtp_nextn ? hparams.n_layer() : 0;
+        const uint32_t jl_hi = is_mtp_nextn ? hparams.n_layer_all : n_layer_sjkv;
+        for (uint32_t jl = jl_lo; jl < jl_hi; ++jl) {
+            if (!hparams.is_recr(jl) && hparams.n_head_kv(jl) > 0) {
+                ggml_backend_dev_t dev_jl = ud->model->dev_layer(jl);
+                if (!dev_jl || ggml_backend_dev_type(dev_jl) != GGML_BACKEND_DEVICE_TYPE_META) {
+                    return false;
+                }
+                if (hparams.is_swa(jl) == hparams.is_swa(il) &&
+                        hparams.n_head_kv(jl) != hparams.n_head_kv(il)) {
+                    return false;
+                }
+            }
+        }
+        // Reused-KV layers (e.g. Gemma 4 E-series shared_kv_layers) must agree with both their own Q/O and
+        // their KV source layer's AI+ head granularity so split Q never reads replicated K/V.
+        const uint32_t il_src = hparams.kv_source(il);
+        const int64_t req_heads = il_src != il ? std::lcm(ai_attn_heads(il), ai_attn_heads(il_src)) : ai_attn_heads(il);
+        if (int64_t(hparams.n_head_kv(il)) % (req_heads * int64_t(ud->n_devices)) != 0) {
+            return false;
+        }
+        if (hparams.n_embd_head_k(il) == 128) {
+            return false; // SJKV128: 128-wide heads live in the cache as head pairs, which must not straddle two devices
         }
         if (const float * ts = ud->model->tensor_split(); ts != nullptr) {
             for (size_t j = 1; j < ud->n_devices; j++) {
@@ -1170,7 +1603,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             // K/V. With an AI+ head unit the old lcm(2*n_embd_q, blck_size_perf) can be half the K/V groups (h even).
             const int64_t granularity_qg   = ai_h > 1 ? 2*granularity_q : std::lcm(2*int64_t(n_embd_q), blck_size_perf);
             const int64_t granularity_head = granularity_q / hparams.n_embd_head_k(il); // for tensors with one value per head
-            if (std::regex_match(tensor_name, pattern_attn_gate_bias)) {
+            if (std::regex_match(tensor_name, pattern_attn_gate_bias) ||
+                std::regex_match(tensor_name, pattern_lsa_lse)) {
                 GGML_ASSERT(segments.size() == 1);
                 return {granularity_head};
             }
@@ -1230,9 +1664,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_kv_weight) ||
                 std::regex_match(tensor_name, pattern_v_exps_weight) ||
                 std::regex_match(tensor_name, pattern_kv_bias) ||
-                std::regex_match(tensor_name, pattern_kv_cache)) {
+                std::regex_match(tensor_name, pattern_kv_cache) ||
+                std::regex_match(tensor_name, pattern_lsa_map) ||
+                std::regex_match(tensor_name, pattern_lsa_mean)) {
                 GGML_ASSERT(segments.size() == 1);
-                const bool is_v = tensor_name.find("attn_v") != std::string::npos || tensor_name.find("cache_v") != std::string::npos;
+                const bool is_v = tensor_name.find("attn_v") != std::string::npos ||
+                    tensor_name.find("cache_v") != std::string::npos ||
+                    tensor_name.find("lsa_vmean_") != std::string::npos ||
+                    tensor_name.find("lsa_vring_") != std::string::npos;
                 return {is_v ? granularity_v : granularity_kv};
             }
             if (std::regex_match(tensor_name, pattern_sj_body)) {
@@ -1257,13 +1696,23 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
 
         // FFN
-        if (std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_up_bias) ||
-                std::regex_match(tensor_name, pattern_ffn_gate_weight) || std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
-                std::regex_match(tensor_name, pattern_ffn_gate_up_weight) ||
-                std::regex_match(tensor_name, pattern_ffn_down_weight) ||
+        const bool is_shexp =
                 std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
-                std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
+                std::regex_match(tensor_name, pattern_ffn_down_shexp_weight);
+        const bool is_exps =
+                (std::regex_match(tensor_name, pattern_ffn_up_weight) ||
+                 std::regex_match(tensor_name, pattern_ffn_up_bias) ||
+                 std::regex_match(tensor_name, pattern_ffn_gate_weight) ||
+                 std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
+                 std::regex_match(tensor_name, pattern_ffn_gate_up_weight) ||
+                 std::regex_match(tensor_name, pattern_ffn_down_weight)) &&
+                tensor_name.find("_exps.") != std::string::npos;
+        if (is_shexp ||
+                std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_up_bias) ||
+                std::regex_match(tensor_name, pattern_ffn_gate_weight) || std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
+                std::regex_match(tensor_name, pattern_ffn_gate_up_weight) ||
+                std::regex_match(tensor_name, pattern_ffn_down_weight)) {
             // [INKTSPLIT] R9: Inkling 2 Mini has n_ff_exp = 1152 = 2 x 576 (NVFP4 blck_size = 64).
             // The generic 128-col perf floor forces an uneven 512 | 640 cut (making the 512 card wait at every
             // AllReduce and sizing MoE cache slots for 640). Every NVFP4 kernel on the Inkling path (A1 fused
@@ -1274,10 +1723,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const ggml_tensor * ink_gu = is_inkling2 ? ud->model->get_tensor(("blk." + std::to_string(il) + ".ffn_gate_up_exps.weight").c_str()) : nullptr;
             const bool ink_nvfp4_64 = is_inkling2 && ink_dn != nullptr && ink_dn->type == GGML_TYPE_NVFP4 &&
                 (ink_gu == nullptr || ink_gu->type == GGML_TYPE_NVFP4);
-            const int64_t blck_size_perf = std::lcm(std::lcm(blck_size, ink_nvfp4_64 ? int64_t(64) : int64_t(128)), ai_layer_req(il,
-                {{"ffn_gate.weight", 1}, {"ffn_up.weight", 1}, {"ffn_gate_up.weight", 1}, {"ffn_down.weight", 0},
-                 {"ffn_gate_exps.weight", 1}, {"ffn_up_exps.weight", 1}, {"ffn_gate_up_exps.weight", 1}, {"ffn_down_exps.weight", 0},
-                 {"ffn_gate_shexp.weight", 1}, {"ffn_up_shexp.weight", 1}, {"ffn_down_shexp.weight", 0}}));
+            // Isolate AI+ layer granularity per FFN group so a wide-block shared expert (e.g. AIT4_U2_512 on a 512-dim
+            // shexp) cannot inflate the granularity requirement of routed or dense FFN projections.
+            const int64_t ffn_ai_req = is_shexp
+                ? ai_layer_req(il, {{"ffn_gate_shexp.weight", 1}, {"ffn_up_shexp.weight", 1}, {"ffn_down_shexp.weight", 0}})
+                : is_exps
+                ? ai_layer_req(il, {{"ffn_gate_exps.weight", 1}, {"ffn_up_exps.weight", 1}, {"ffn_gate_up_exps.weight", 1}, {"ffn_down_exps.weight", 0}})
+                : ai_layer_req(il, {{"ffn_gate.weight", 1}, {"ffn_up.weight", 1}, {"ffn_gate_up.weight", 1}, {"ffn_down.weight", 0}});
+            const int64_t blck_size_perf = std::lcm(std::lcm(blck_size, ink_nvfp4_64 ? int64_t(64) : int64_t(128)), ffn_ai_req);
             GGML_ASSERT(segments.size() == 1);
             return {blck_size_perf};
         }
@@ -1302,7 +1755,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             ud->model->arch == LLM_ARCH_QWEN3NEXT ||
             ud->model->arch == LLM_ARCH_QWEN35     ||
             ud->model->arch == LLM_ARCH_QWEN35MOE  ||
-            ud->model->arch == LLM_ARCH_QWEN4EXP;
+            ud->model->arch == LLM_ARCH_QWEN4EXP   ||
+            ud->model->arch == LLM_ARCH_GEMMA4     ||
+            ud->model->arch == LLM_ARCH_GEMMA4_ASSISTANT;
     const bool is_attention_tensor =
             std::regex_match(tensor_name, pattern_q_weight)        ||
             std::regex_match(tensor_name, pattern_kv_weight)       ||
@@ -1342,13 +1797,38 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     if (ud->sj_kvarn && is_attention_tensor && !hparams.is_recr(tc.il) && !sjkv_split) {
         tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
     }
-    if (llama_tsplit_sjkv_heads_enabled() && !sjkv_split && std::regex_match(tensor_name, pattern_sj_body)) {
+    if (sjkv_enabled && !sjkv_split &&
+            (std::regex_match(tensor_name, pattern_sj_body) ||
+             std::regex_match(tensor_name, pattern_lsa_map) ||
+             std::regex_match(tensor_name, pattern_lsa_mean) ||
+             std::regex_match(tensor_name, pattern_lsa_lse))) {
         tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
     }
 
     if (exl3_side != EXL3_SIDE_NONE) {
         const bool follows = exl3_side == EXL3_SIDE_SUH ? tc.axis == GGML_BACKEND_SPLIT_AXIS_0 : tc.axis == GGML_BACKEND_SPLIT_AXIS_1;
         tc.axis = follows ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    }
+
+    // Shared experts whose intermediate dimension cannot split cleanly across ud->n_devices (e.g. narrow shexp or
+    // wide-block AI+ quant) mirror cleanly as a cohesive FFN group rather than aborting layer load.
+    const bool is_shexp_tensor =
+            std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
+            std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
+            std::regex_match(tensor_name, pattern_ffn_down_shexp_weight);
+    if (is_shexp_tensor && tc.axis >= 0 && tc.axis < GGML_MAX_DIMS) {
+        const int64_t blck_s = ggml_blck_size(tc.tensor_axis_0->type);
+        const std::vector<std::pair<int64_t, uint32_t>> segs_s = get_split_segments(tc.axis, tc.il);
+        const std::vector<int64_t> gran_s = get_split_granularity(blck_s, tc.il, segs_s);
+        const int64_t self_ai_s = ai_split_req(self_ref, tc.axis);
+        for (size_t is = 0; is < segs_s.size(); ++is) {
+            const int64_t g_s = std::lcm(gran_s[is], self_ai_s);
+            const int64_t ne_s = segs_s[is].first;
+            if ((self_ai_s > 1 && ne_s % g_s != 0) || (ne_s + g_s - 1) / g_s < (int64_t) ud->n_devices) {
+                tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+                break;
+            }
+        }
     }
 
     split_state.axis = tc.axis;
@@ -1830,6 +2310,7 @@ struct llama_model::impl {
 
     // fork (PINHOST): backing RAM lives with the donor pimpl and outlives both kinds of memory locks.
     std::unique_ptr<llama_ink_host_buffer> ink_host;
+    std::vector<std::string> mapping_paths;
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -2206,6 +2687,15 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
+    // looped core (qwen35 / qwen4exp loop.count T > 1): the pass slots run the core layers' weights under their own
+    // KV / recurrent-state slots, which the -sm tensor split map does not know (it looks weights up by slot index), so a
+    // tensor-split load would abort. Refuse with a named reason; llama-server's automatic 2-GPU tensor split skips these
+    // files and keeps the layer split.
+    if (n_layer_loop_slots > 0 && split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        throw std::runtime_error(format("-sm tensor does not support looped-core files yet (%u pass slots); "
+                "use -sm layer, or LLAMA_LOOP_PASSES=1 for the stock single-pass model", n_layer_loop_slots));
+    }
+
     pimpl->n_bytes = ml.n_bytes;
 
     pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();
@@ -2559,6 +3049,172 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
+
+    // LLAMA_TSPLIT_HALF_SYNC=1 (opt-in) takes precedence over the default head split: replicated Attention/GDN and a
+    // head-split attention cannot both hold, so a Qwen 3.5 load that passes the static half-sync checks keeps attention
+    // replicated (the VRAM headroom check runs later, in the latch). LLAMA_TSPLIT_SJKV_HEADS=1 still forces the split, and
+    // then half sync falls back with a named reason.
+    if (get_split_state_ud.sj_kvarn && !get_split_state_ud.sjkv_heads_veto && split_mode == LLAMA_SPLIT_MODE_TENSOR &&
+            get_split_state_ud.n_devices > 1 && !llama_tsplit_sjkv_heads_explicit() && llama_tsplit_sjkv_heads_enabled(*this)) {
+        const char * hs_env    = getenv("LLAMA_TSPLIT_HALF_SYNC");
+        const char * exact_env = getenv("LLAMA_SM_TENSOR_EXACT");
+        if (hs_env != nullptr && atoi(hs_env) != 0 &&
+                llama_tsplit_half_sync_check(arch, get_split_state_ud.n_devices, hparams.mix_enabled, hparams.n_ff_par,
+                    n_layer_loop_slots, /*sjkv_heads_on =*/ false, exact_env != nullptr && atoi(exact_env) != 0, 0, 0) == nullptr) {
+            get_split_state_ud.sjkv_heads_veto = true;
+            if (!no_alloc()) {
+                LLAMA_LOG_WARN("%s: LLAMA_TSPLIT_HALF_SYNC=1 takes precedence: SJ-KVaRN KV head split off for this load "
+                        "(attention runs replicated; LLAMA_TSPLIT_SJKV_HEADS=1 forces the split and disables half sync)\n", __func__);
+            }
+        }
+    }
+
+    // fork (SJKV-HEADS): the default (LLAMA_TSPLIT_SJKV_HEADS unset) head-split SJ-KVaRN attention (Qwen 3.5, Gemma 4)
+    // needs every full-attention layer and its weights on the -sm tensor device and no LSA/elastic KV; otherwise it stays replicated
+    if (get_split_state_ud.sj_kvarn && !get_split_state_ud.sjkv_heads_veto && llama_tsplit_sjkv_heads_enabled(*this) &&
+            !llama_tsplit_sjkv_heads_explicit() && split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        std::string why;
+        const int n_check = arch == LLM_ARCH_GEMMA4_ASSISTANT ? n_layer_all : (int) hparams.n_layer();
+        for (int il = 0; il < n_check && why.empty(); ++il) {
+            if (hparams.is_recr(il) || hparams.n_head_kv(il) == 0) {
+                continue;
+            }
+            const ggml_backend_dev_t d = pimpl->dev_layer[il].dev;
+            if (d == nullptr || ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_META) {
+                why = format("layer %d is not on the -sm tensor device (-ngl below all layers)", il);
+            }
+        }
+        if (why.empty() && params.tensor_buft_overrides) {
+            static const char * names[] = { "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_qkv.weight",
+                                            "attn_output.weight", "attn_q_norm.weight", "attn_k_norm.weight", "rope_freqs.weight" };
+            for (const auto * o = params.tensor_buft_overrides; o->pattern != nullptr && why.empty(); ++o) {
+                const std::regex re(o->pattern);
+                for (int il = 0; il < n_check && why.empty(); ++il) {
+                    if (hparams.is_recr(il) || hparams.n_head_kv(il) == 0) {
+                        continue;
+                    }
+                    for (const char * n : names) {
+                        if (std::regex_search("blk." + std::to_string(il) + "." + n, re)) {
+                            why = format("-ot '%s' moves attention weights", o->pattern);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (why.empty() && llama_lsa_cfg().mode != llama_lsa_config::OFF &&
+                (!llama_lsa_cfg().headsplit || llama_lsa_cfg().per_head || llama_lsa_cfg().resident_sticky != 0.0)) {
+            why = !llama_lsa_cfg().headsplit ? "LSA (LLAMA_LSA_MODE) is on (set LLAMA_LSA_HEADSPLIT=1 to enable head split)"
+                : llama_lsa_cfg().per_head ? "LSA per-head mode (LLAMA_LSA_PER_HEAD)"
+                : "LSA sticky residency (LLAMA_LSA_RESIDENT_STICKY)";
+        }
+        if (why.empty()) {
+            if (const char * ee = getenv("LLAMA_ELASTIC_KV"); ee && atoi(ee) != 0) {
+                why = "LLAMA_ELASTIC_KV is on";
+            }
+        }
+        const size_t n_dev_ss = get_split_state_ud.n_devices;
+        if (why.empty() && params.tensor_split != nullptr) {
+            for (size_t j = 1; j < n_dev_ss; ++j) {
+                if (params.tensor_split[j] != params.tensor_split[0]) {
+                    why = "uneven -ts";
+                    break;
+                }
+            }
+        }
+        for (int il = 0; il < n_check && why.empty(); ++il) {
+            if (!hparams.is_recr(il) && hparams.n_head_kv(il) > 0 && n_dev_ss > 0 && hparams.n_head_kv(il) % n_dev_ss != 0) {
+                why = format("layer %d has %u KV heads, not a multiple of %zu devices", il, hparams.n_head_kv(il), n_dev_ss);
+            }
+        }
+        if (!why.empty()) {
+            get_split_state_ud.sjkv_heads_veto = true;
+            LLAMA_LOG_INFO("%s: SJ-KVaRN attention runs replicated on every device (the default head split is off: %s; "
+                    "LLAMA_TSPLIT_SJKV_HEADS=1 forces it)\n", __func__, why.c_str());
+        }
+    }
+
+    // fork (MTP-SJKV-HEADS): built-in MTP nextn layers stay independently vetted so partial -ngl or -ot on nextn
+    // layers falls back to replicated MTP without vetoing the trunk head split.
+    if (ml.load_mtp && get_split_state_ud.sj_kvarn && !get_split_state_ud.mtp_sjkv_heads_veto &&
+            split_mode == LLAMA_SPLIT_MODE_TENSOR && get_split_state_ud.n_devices > 1 &&
+            arch != LLM_ARCH_GEMMA4_ASSISTANT && hparams.n_layer_nextn > 0 &&
+            llama_tsplit_mtp_sjkv_heads_enabled(*this)) {
+        const bool mtp_explicit = llama_tsplit_mtp_sjkv_heads_explicit();
+        std::string ot_why;
+        if (params.tensor_buft_overrides) {
+            static const char * names[] = { "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_qkv.weight",
+                                            "attn_output.weight", "attn_q_norm.weight", "attn_k_norm.weight", "rope_freqs.weight" };
+            for (const auto * o = params.tensor_buft_overrides; o->pattern != nullptr && ot_why.empty(); ++o) {
+                const std::regex re(o->pattern);
+                for (int il = (int) hparams.n_layer(); il < n_layer_all && ot_why.empty(); ++il) {
+                    if (hparams.is_recr(il) || hparams.n_head_kv(il) == 0) {
+                        continue;
+                    }
+                    for (const char * n : names) {
+                        if (std::regex_search("blk." + std::to_string(il) + "." + n, re)) {
+                            ot_why = format("-ot '%s' moves MTP attention weights", o->pattern);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!ot_why.empty()) {
+            if (mtp_explicit) {
+                throw std::runtime_error(format("LLAMA_TSPLIT_MTP_SJKV_HEADS=1 cannot split MTP attention when %s; "
+                        "set LLAMA_TSPLIT_MTP_SJKV_HEADS=0 to run MTP attention replicated", ot_why.c_str()));
+            }
+            get_split_state_ud.mtp_sjkv_heads_veto = true;
+            if (!no_alloc()) {
+                LLAMA_LOG_INFO("%s: MTP SJ-KVaRN attention runs replicated on every device (default MTP head split is off: %s; "
+                        "LLAMA_TSPLIT_MTP_SJKV_HEADS=0 disables explicitly)\n", __func__, ot_why.c_str());
+            }
+        } else if (!mtp_explicit) {
+            std::string why;
+            for (int il = (int) hparams.n_layer(); il < n_layer_all && why.empty(); ++il) {
+                if (hparams.is_recr(il) || hparams.n_head_kv(il) == 0) {
+                    continue;
+                }
+                const ggml_backend_dev_t d = pimpl->dev_layer[il].dev;
+                if (d == nullptr || ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_META) {
+                    why = format("MTP layer %d is not on the -sm tensor device (-ngl below all layers)", il);
+                }
+            }
+            if (why.empty() && llama_lsa_cfg().mode != llama_lsa_config::OFF &&
+                    (!llama_lsa_cfg().headsplit || llama_lsa_cfg().per_head || llama_lsa_cfg().resident_sticky != 0.0)) {
+                why = !llama_lsa_cfg().headsplit ? "LSA (LLAMA_LSA_MODE) is on (set LLAMA_LSA_HEADSPLIT=1 to enable head split)"
+                    : llama_lsa_cfg().per_head ? "LSA per-head mode (LLAMA_LSA_PER_HEAD)"
+                    : "LSA sticky residency (LLAMA_LSA_RESIDENT_STICKY)";
+            }
+            if (why.empty()) {
+                if (const char * ee = getenv("LLAMA_ELASTIC_KV"); ee && atoi(ee) != 0) {
+                    why = "LLAMA_ELASTIC_KV is on";
+                }
+            }
+            const size_t n_dev_ss = get_split_state_ud.n_devices;
+            if (why.empty() && params.tensor_split != nullptr) {
+                for (size_t j = 1; j < n_dev_ss; ++j) {
+                    if (params.tensor_split[j] != params.tensor_split[0]) {
+                        why = "uneven -ts";
+                        break;
+                    }
+                }
+            }
+            for (int il = (int) hparams.n_layer(); il < n_layer_all && why.empty(); ++il) {
+                if (!hparams.is_recr(il) && hparams.n_head_kv(il) > 0 && n_dev_ss > 0 && hparams.n_head_kv(il) % n_dev_ss != 0) {
+                    why = format("MTP layer %d has %u KV heads, not a multiple of %zu devices", il, hparams.n_head_kv(il), n_dev_ss);
+                }
+            }
+            if (!why.empty()) {
+                get_split_state_ud.mtp_sjkv_heads_veto = true;
+                if (!no_alloc()) {
+                    LLAMA_LOG_INFO("%s: MTP SJ-KVaRN attention runs replicated on every device (default MTP head split is off: %s; "
+                            "LLAMA_TSPLIT_MTP_SJKV_HEADS=1 forces it)\n", __func__, why.c_str());
+                }
+            }
+        }
+    }
 
     // fork (LOOPSPLIT): a looped core's repeat slots reuse the weights of the physical layer they repeat. Splitting by slot
     // put every physical layer (all weights) on the first devices and the repeat slots' KV and graph on the last ones, so
@@ -2921,6 +3577,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    hydra_setup(); // HYDRA: after the tensor list exists (the auto picker sizes layers), before any buffer is allocated (the split-state callback reads the policy)
+
     load_prec_policy(ml);
 
     const char * pin_borrowed = std::getenv("LLAMA_MTP_PIN_BORROWED_HOST");
@@ -3098,6 +3756,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (ml.no_alloc) {
         load_head_hotword(-1); // HOTWORD-ROWS: placeholder tensors so the fit counts them (no-op when unset)
+        hydra_make_twins(); // HYDRA: placeholder card-1 copies, so the reserve graph of the fit run has them (no-op without the policy)
         return true;
     }
 
@@ -3116,6 +3775,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
     load_arch_data_post();
+    hydra_make_twins(); // HYDRA: the card-1 copies of the data-parallel layers' weights (no-op without the policy)
     if (llama_moe_nvme_enabled()) {
         llama_moe_nvme_setup(*this, ml); // fork (NVMETIER)
     }
@@ -3123,8 +3783,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // Transfer mmap ownership into pimpl before background PLE warm-up threads start so any later error during load
     // joins warm workers via ~llama_model() before pimpl unmaps the backing table.
     if (use_mmap_buffer) {
-        for (auto & mapping : ml.mappings) {
-            pimpl->mappings.emplace_back(std::move(mapping));
+        for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
+            pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
+            pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
         }
         ml.mappings.clear();
     }
@@ -3199,6 +3860,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (per_layer_tok_embd_s) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+    }
+
+    // fork (LOOPSPLIT): a looped file's MTP block runs at slot n_layer(); report where its weights landed vs that slot's device
+    if (n_layer_loop_slots > 0 && hparams.n_layer_nextn > 0 && !no_alloc() && (size_t) hparams.n_layer() < layers.size()) {
+        const int im = (int) hparams.n_layer();
+        const llama_layer & m = layers[im];
+        const ggml_tensor * w = m.wq ? m.wq : (m.wqkv ? m.wqkv : m.ffn_down);
+        if (w != nullptr && w->buffer != nullptr) {
+            ggml_backend_dev_t dw = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
+            ggml_backend_dev_t ds = pimpl->dev_layer.at(im).dev;
+            LLAMA_LOG_INFO("%s: [LOOPSPLIT] MTP block (slot %d) weights on %s, its KV and graph on %s%s\n", __func__, im,
+                    dw ? ggml_backend_dev_name(dw) : "?", ds ? ggml_backend_dev_name(ds) : "?",
+                    dw != ds ? " (MISMATCH: drafting crosses devices)" : "");
+        }
     }
 
     load_tensors_hadamard();
@@ -4090,7 +4765,8 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     const buft_list_t * buft_list_layer = nullptr;
     if (tn.bid != -1) {
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
-        buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
+        const int bid = tn.bid == create_bid_from && create_bid_to >= 0 ? create_bid_to : tn.bid;
+        buft_list_layer = (size_t) bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(bid).buft_list : pimpl->dev_output.buft_list;
     }
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
@@ -4220,6 +4896,18 @@ llama_split_mode llama_model::split_mode() const {
     return params.split_mode;
 }
 
+llama_load_mode llama_model::load_mode() const {
+    return params.load_mode;
+}
+
+std::vector<llama_model::mapping> llama_model::get_mappings() const {
+    std::vector<mapping> res;
+    for (size_t i = 0; i < pimpl->mappings.size(); i++) {
+        res.push_back({ pimpl->mapping_paths[i], pimpl->mappings[i]->addr(), pimpl->mappings[i]->size() });
+    }
+    return res;
+}
+
 bool llama_model::no_alloc() const {
     return params.no_alloc;
 }
@@ -4234,6 +4922,10 @@ std::shared_ptr<void> llama_model::ink_host_pin() const {
 
 void llama_model::ink_host_pin_set(std::shared_ptr<void> state) const {
     pimpl->ink_host_pin = std::move(state);
+}
+
+bool llama_model::no_host() const {
+    return params.no_host;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
@@ -4648,6 +5340,10 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     llama_memory_i * res;
+
+    // KVROT: caches built here for a drafter context skip the KV rotation default (llama-kv-cache.h)
+    const llama_kv_rot_drafter_scope kvrot_drafter_scope(params.ctx_type == LLAMA_CONTEXT_TYPE_MTP ||
+            arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_EAGLE3);
 
     // the non-causal LFM2 and LFM3 decision graphs read the whole prompt in one batch, nothing is kept
     if (arch == LLM_ARCH_LFM2 && !hparams.causal_attn && hparams.n_layer_decision > 0) {
@@ -5238,7 +5934,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_recr       */ std::move(filter_recr),
                             /* filter_idx        */ std::move(filter_idx),
                             /* sj_kvarn          */ params.sj_kvarn,
-                            /* idx_ring_win      */ std::max(cparams.n_ubatch, cparams.n_batch));
+                            /* idx_ring_win      */ std::max(cparams.n_ubatch, cparams.n_batch),
+                            /* dev_override      */ params.dev_override);
 
                         if (draft_window) {
                             mem->set_swa_sink(cparams.draft_attn_sink);
@@ -5268,7 +5965,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* kv stream stage   */ params.kv_stream_stage_bytes,
                             /* kv stream arena   */ params.kv_stream_phase_arena,
                             /* kv stream maximum */ params.kv_stream_maximum_pool_bytes,
-                            /* sj_kvarn             */ params.sj_kvarn);
+                            /* sj_kvarn          */ params.sj_kvarn,
+                            /* dev_override      */ params.dev_override);
                     }
                 } else {
                     llama_kv_cache::layer_filter_cb filter = nullptr;
@@ -5504,6 +6202,7 @@ llama_model_params llama_model_default_params() {
         /*.fit_ram                     =*/ false,
         /*.fit_ram_full_arena          =*/ false,
         /*.sj_kvarn                    =*/ false,
+        /*.sjkv_heads_veto             =*/ false,
     };
 
     return result;
@@ -5546,6 +6245,14 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
 }
 
 // [UPSYNC] upstream API; this fork's DFlash drafter reads the head from the file (selector top-k, DSpark markov rank)
+int32_t llama_model_n_layer_swa(const llama_model * model) {
+    int32_t n_layer_swa = 0;
+    for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+        n_layer_swa += model->hparams.is_swa(il);
+    }
+    return n_layer_swa;
+}
+
 llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
     if (dynamic_cast<const llama_model_dflash *>(model) == nullptr) {
         return LLAMA_DFLASH_VARIANT_NONE;
@@ -5594,7 +6301,6 @@ int32_t llama_model_n_swa(const llama_model * model) {
     }
     return model->hparams.n_swa;
 }
-
 
 uint32_t llama_model_n_cls_out(const struct llama_model * model) {
     return model->hparams.n_cls_out;
@@ -5702,6 +6408,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_ZONOS3:
         case LLM_ARCH_LIMITE:
         case LLM_ARCH_TINY_VOCA:
+        case LLM_ARCH_ERGO:
             return LLAMA_ROPE_TYPE_NORM;
         case LLM_ARCH_BAILINGMOE3:
             // VL files carry mrope sections; text-only files keep NORM rope
@@ -5798,8 +6505,10 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_MAPLE:
         case LLM_ARCH_HRM_TEXT:
         case LLM_ARCH_BEAM:
+        case LLM_ARCH_BIENENELFE1:
         case LLM_ARCH_KOLIBRI1:
         case LLM_ARCH_DOMYN_EDGE:
+        case LLM_ARCH_COHERE_ASR_V2:
             return LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_DFLASH:
@@ -6038,6 +6747,7 @@ bool llama_model_has_encoder(const llama_model * model) {
     switch (model->arch) {
         case LLM_ARCH_T5:
         case LLM_ARCH_T5ENCODER:
+        case LLM_ARCH_COHERE_ASR_V2:
         case LLM_ARCH_EAGLE3:
         case LLM_ARCH_DFLASH:    return true;
         default:                 return false;

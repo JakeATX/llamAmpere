@@ -8,7 +8,7 @@ extern "C" {
 
 #define RPC_PROTO_MAJOR_VERSION    11
 #define RPC_PROTO_MINOR_VERSION    0
-#define RPC_PROTO_PATCH_VERSION    4
+#define RPC_PROTO_PATCH_VERSION    5
 
 #ifdef  __cplusplus
 // 111: + LSA_R2_MASS (inserted after LSA_PREFETCH; shifts DEPTH_MIX..MOE_OG_SLOTS).
@@ -17,6 +17,7 @@ extern "C" {
 // 115: + GGML_OP_TOP_K_ROWS_PACKED.
 // 116-117: + GGML_OP_QWEN4_ATTN_GATE_MUL, GGML_OP_QWEN4_MTP_COMB.
 // 118: + GGML_OP_DFLASH2_CONV.
+// 119 (UPSYNC09): upstream catch-up to a48159cd9: RPC supports_op cache (protocol-visible op layout unchanged).
 static_assert(GGML_OP_COUNT == 118, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
 #endif
 

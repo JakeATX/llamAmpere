@@ -128,6 +128,8 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 {"GGML_ALLOC_GROW_PCT", "1"},
                 {"LLAMA_LSA_FUSED_SEL", "1"}, {"LLAMA_LSA_COMP", "2"},
                 {"LLAMA_LSA_COMP_LB", "1"}, {"LLAMA_LSA_GRAPH_REUSE", "0"},
+                // 8dense uses a calibrated 16,384-cell keep budget for 8 GB VRAM; keep flat-keep mode unless overridden.
+                {"LLAMA_LSA_ADAPT", "0"},
                 {"LLAMA_LSA_RESIDENT_MIB", "65.7"}, {"GGML_CUDA_LSA_RESIDENT_STAGE", "128"},
                 {"LLAMA_KQ_MASK_PACKED", "1"}, {"GGML_SJKVARN_TILE_SKIP", "1"},
                 {"GGML_SJKVARN_TRELLIS_PREFILL_MIB", "16"}, {"GGML_SJKVARN_TRELLIS_WIDTH", "1"},
@@ -141,7 +143,19 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 // Same tokens (LG-T8-LSAAHEAD-IDENT-8dense IDENTICAL). 8dense, q88 docs ~100K, chat, temp 1, 5,120 tok,
                 // ABBA 6 seeds/arm: Taichi RTX 3090 300 W decode 47.46 -> 52.50 tok/s (+10.62%, 6/6), prefill -0.10%;
                 // HOME 3090 Ti 350 W +7.2% (4/4); Vast 3090 +13.88%. Kill switch: GGML_CUDA_LSA_AHEAD_GRAPHS=0.
-                {"GGML_CUDA_LSA_AHEAD_GRAPHS", "2"}
+                // AIF staged prompt GEMM (K126-ITEM4): each fractional AI+ weight block is decoded once per thread block
+                // through a cp.async ring. Same tokens (MERGEAUDIT-AIFIDENT HOME 3090 Ti 350 W, 8dense ~9.8K + ~100K,
+                // greedy 256 tok, A1 B A2 IDENTICAL, engaged on B only). TQF9-K126STAGED-8dense-F 6 seeds ABBA ~100K:
+                // cold prefill 446.7 -> 565.7 tok/s (+26.65%, 6/6), decode +0.10%. Kill switch: GGML_CUDA_AIF_STAGED_GEMM=0.
+                {"GGML_CUDA_LSA_AHEAD_GRAPHS", "2"}, {"GGML_CUDA_AIF_STAGED_GEMM", "1"},
+                // 8D-NGRAM15: cap the hybrid 4-gram relay span at 15 tokens (default 31). On 8dense the 24/32-wide rounds
+                // measured ~1.0 / ~1.9 s each (verify + "other" time; width-3 rounds ~48 ms); cause not isolated. Spec decode,
+                // same output distribution. Gate G8c (LMX8G, cap alone vs 7b3bd8776, ABBA 2 visits per arm, 6 q88v2 seeds ~100K,
+                // 5,120-token replies, HOME 3090 Ti 350 W held to a hard 8,192 MiB card): seeds valid in both arms rag 2 / rag 5 /
+                // agentic 3 / agentic 6 = +5.2 / +0.2 / +10.9 / +9.8% (mean 60.94 -> 64.93 tok/s; replies differ at temp 1, agentic
+                // acceptance +0.03, so treat the size as rough: not slower on any seed). Peak 7,665 -> 7,663 MiB, ctx 204,800.
+                // Kill switch: LLAMA_SPEC_HYBRID_NGRAM_MAX=31.
+                {"LLAMA_SPEC_HYBRID_NGRAM_MAX", "15"}
             }
         };
         tiny.fit_margin_mib = 500;
@@ -373,7 +387,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 continue; // fork (INKSMALL2): Inkling profiles keep their own version and the model's sampling defaults
             }
             // 8dense and 12dense: CUDA graphs back on (HOSTGAP08 gates, V07/HOSTGAP08/RESULT.md)
-            card.version = card.name == "16dense" ? "2026-11-28.1" : card.name == "8dense" ? "2026-12-07.1" : // FIT8D-LSAMEAN
+            card.version = card.name == "16dense" ? "2026-11-28.1" : card.name == "8dense" ? "2026-12-11.2" : // FIT8D-LSAMEAN
                 card.name == "12dense" ? "2026-12-07.1" : "2026-11-17.6"; // FIT12D-250K
             card.options.insert(card.options.end(), {
                 {"--temp", "1.0"}, {"--top-k", "20"}, {"--top-p", "0.95"}, {"--min-p", "0"}

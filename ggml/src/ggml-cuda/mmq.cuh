@@ -40,7 +40,8 @@ struct block_q8_1_mmq {
     // To avoid shared memory bank conflicts each block is padded with 16 bytes.
     // This padding is also used to store block scales/partial sums.
     // The scales multiplied with the quantized data are equal to the unquantized values.
-    // The partial sums are obtained by summing up a subgroup of the contained values (prior to quantization)
+    // The partial sums are obtained by summing up a subgroup of the contained values: the quantized values times d by default
+    // (GGML_CUDA_MMQ_QSUM, upstream #31247), the values prior to quantization with GGML_CUDA_MMQ_QSUM=0
     //     and are only needed for performance reasons.
     //
     // The exact data stored depends on the x data type.

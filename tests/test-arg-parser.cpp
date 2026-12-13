@@ -848,6 +848,28 @@ static void test(void) {
                 unsetenv(key.c_str());
             }
         }
+        { // 8D-NGRAM15 (12-11): 8dense caps the n-gram relay span at 15; a shell value (kill switch 31) wins
+            common_params ngram;
+            assert(parse_card({"--preset", "8dense", "-m", tiny_model}, ngram));
+            common_card_preset_apply_env(ngram);
+            assert(std::string(std::getenv("LLAMA_SPEC_HYBRID_NGRAM_MAX")) == "15");
+            for (const auto & key : env_keys) {
+                unsetenv(key.c_str());
+            }
+            setenv("LLAMA_SPEC_HYBRID_NGRAM_MAX", "31", 1);
+            common_card_preset_apply_env(ngram);
+            assert(std::string(std::getenv("LLAMA_SPEC_HYBRID_NGRAM_MAX")) == "31");
+            for (const auto & key : env_keys) {
+                unsetenv(key.c_str());
+            }
+            common_params ngram12;
+            assert(parse_card({"--preset", "12dense", "-m", tiny_model}, ngram12));
+            common_card_preset_apply_env(ngram12);
+            assert(std::getenv("LLAMA_SPEC_HYBRID_NGRAM_MAX") == nullptr);
+            for (const auto & key : env_keys) {
+                unsetenv(key.c_str());
+            }
+        }
         common_params small_env;
         assert(parse_card({"--preset", "10dense", "-m", "/models/public-AI2.gguf"}, small_env));
         setenv("LLAMA_LSA_RESIDENT_MIB", "123", 1);
@@ -906,6 +928,7 @@ static void test(void) {
         assert(common_card_preset_lsa_map_missing().empty());
         std::filesystem::remove(tiny_dir / "lsa-qwen38-27b-d2048.gguf");
         assert(std::string(std::getenv("LLAMA_LSA_MEAN_CHUNKS")) == "1");
+        assert(std::string(std::getenv("LLAMA_LSA_ADAPT")) == "0");
         assert(std::string(std::getenv("LLAMA_LSA_MEAN_Q8")) == "1");
         assert(std::string(std::getenv("LLAMA_LSA_FUSED_COMP")) == "1");
         assert(std::string(std::getenv("LLAMA_LSA_RING_ROWS")) == "256");
@@ -918,12 +941,14 @@ static void test(void) {
         // shell values win; an empty overlay value selects the file's own MTP layer and skips the file check
         setenv("LLAMA_MODEL_OVERLAY_PATCH", "", 1);
         setenv("LLAMA_LSA_MEAN_CHUNKS", "0", 1);
+        setenv("LLAMA_LSA_ADAPT", "1", 1);
         setenv("LLAMA_RESERVE_VERIFY_ROWS", "9", 1);
         setenv("GGML_CUDA_DISABLE_GRAPHS", "0", 1);
         setenv("GGML_ALLOC_GROW_PCT", "5", 1);
         common_card_preset_apply_env(tiny_missing);
         assert(std::string(std::getenv("LLAMA_MODEL_OVERLAY_PATCH")).empty() && !std::getenv("LLAMA_D1_HEAD"));
         assert(std::string(std::getenv("LLAMA_LSA_MEAN_CHUNKS")) == "0");
+        assert(std::string(std::getenv("LLAMA_LSA_ADAPT")) == "1");
         assert(std::string(std::getenv("LLAMA_RESERVE_VERIFY_ROWS")) == "9");
         assert(std::string(std::getenv("GGML_CUDA_DISABLE_GRAPHS")) == "0");
         assert(std::string(std::getenv("GGML_ALLOC_GROW_PCT")) == "5");

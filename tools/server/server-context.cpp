@@ -879,41 +879,63 @@ static server_shared_draft_device_config server_prepare_shared_draft_devices(con
             return result;
         }
 
-        ggml_backend_dev_t target_primary = nullptr;
-        if (params.main_gpu >= 0) {
-            if (!params.devices.empty() && (size_t) params.main_gpu < params.devices.size()) {
-                target_primary = params.devices[params.main_gpu];
-            } else if (params.devices.empty() && (size_t) params.main_gpu < target_devices.size()) {
-                target_primary = target_devices[params.main_gpu];
+        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+            const char * env_dev = std::getenv("GGML_TS_DRAFT_ONE_CARD");
+            if (env_dev != nullptr && env_dev[0] != '\0') {
+                if (std::strcmp(env_dev, "off") == 0 || std::strcmp(env_dev, "-1") == 0) {
+                    return result;
+                }
+                char * end = nullptr;
+                const long idx = std::strtol(env_dev, &end, 10);
+                if (end == env_dev || *end != '\0' || idx < 0 || (size_t) idx >= target_devices.size()) {
+                    return result;
+                }
+                weight_devices.push_back(target_devices[(size_t) idx]);
             }
         }
 
-        ggml_backend_dev_t draft_primary = nullptr;
-        size_t draft_free = 0;
-        for (ggml_backend_dev_t device : target_devices) {
-            if (target_devices.size() > 1 && device == target_primary) {
-                continue;
+        if (weight_devices.empty()) {
+            ggml_backend_dev_t target_primary = nullptr;
+            if (params.main_gpu >= 0) {
+                if (!params.devices.empty() && (size_t) params.main_gpu < params.devices.size()) {
+                    target_primary = params.devices[params.main_gpu];
+                } else if (params.devices.empty() && (size_t) params.main_gpu < target_devices.size()) {
+                    target_primary = target_devices[params.main_gpu];
+                }
             }
-            size_t free = 0;
-            size_t total = 0;
-            ggml_backend_dev_memory(device, &free, &total);
-            if (draft_primary == nullptr || free > draft_free) {
-                draft_primary = device;
-                draft_free = free;
-            }
-        }
 
-        GGML_ASSERT(draft_primary != nullptr);
-        weight_devices.push_back(draft_primary);
-        SRV_INF("[spec] auto-selected %s as the primary draft device\n", ggml_backend_dev_name(draft_primary));
+            ggml_backend_dev_t draft_primary = nullptr;
+            size_t draft_free = 0;
+            for (ggml_backend_dev_t device : target_devices) {
+                if (target_devices.size() > 1 && device == target_primary) {
+                    continue;
+                }
+                size_t free = 0;
+                size_t total = 0;
+                ggml_backend_dev_memory(device, &free, &total);
+                if (draft_primary == nullptr || free > draft_free) {
+                    draft_primary = device;
+                    draft_free = free;
+                }
+            }
+
+            GGML_ASSERT(draft_primary != nullptr);
+            weight_devices.push_back(draft_primary);
+            SRV_INF("[spec] auto-selected %s as the primary draft device\n", ggml_backend_dev_name(draft_primary));
+        }
     }
 
     result.devices = weight_devices;
     size_t n_added = 0;
-    for (ggml_backend_dev_t device : target_devices) {
-        if (std::find(result.devices.begin(), result.devices.end(), device) == result.devices.end()) {
-            result.devices.push_back(device);
-            n_added++;
+    const bool skip_extra_target_devs = params.split_mode == LLAMA_SPLIT_MODE_TENSOR &&
+            weight_devices.size() == 1 &&
+            std::find(target_devices.begin(), target_devices.end(), weight_devices[0]) != target_devices.end();
+    if (!skip_extra_target_devs) {
+        for (ggml_backend_dev_t device : target_devices) {
+            if (std::find(result.devices.begin(), result.devices.end(), device) == result.devices.end()) {
+                result.devices.push_back(device);
+                n_added++;
+            }
         }
     }
     result.devices.push_back(nullptr);
@@ -1653,6 +1675,12 @@ struct server_slot {
     // suffix out of mixed decode batches; the CUDA path is not stable when it is
     // evaluated concurrently with other active slots.
     bool prompt_checkpoint_restored = false;
+    // [CKPLAN] id of the task whose checkpoint plan was logged
+    int ckpt_plan_logged_task = -1;
+    // [CKREPLY] n_tokens of the prompt-end / reply-end checkpoints the last task left (-1 = none); the next task's
+    // common prefix is compared against them (hit / miss log). Kept across tasks, not cleared by reset().
+    int64_t ckreply_pend_n = -1;
+    int64_t ckreply_end_n  = -1;
     // [EVALFLAG] the slot holds an eval-cache entry restored for the current task: its full state is exactly the
     // state a cold prefill has at that token, so it continues from there without a context checkpoint
     bool eval_cache_restored = false;
@@ -2444,6 +2472,7 @@ struct server_slot {
             GGML_ASSERT(task);
 
             draft_vocab_observe_generated();
+            common_speculative_dgate_flush(spec, id);
 
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
 
@@ -2814,13 +2843,12 @@ struct server_slot {
     }
 };
 
-// encode the mtmd chunk at idx, batched with as many of the next chunks as possible
-// returns 0 on success
-static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, mtmd_context * enc_ctx) {
+// Build the mtmd batch starting at idx, batching as many consecutive compatible media chunks as possible.
+static void build_mtmd_batch(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, mtmd_context * batch_ctx) {
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
 
-    mbatch.reset(mtmd_batch_init(enc_ctx));
+    mbatch.reset(mtmd_batch_init(batch_ctx));
     int32_t res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
     GGML_ASSERT(res == 0); // we should never have an empty batch
 
@@ -2841,31 +2869,23 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
 
     // TODO @ngxson : move this log line to debug when it become more stable
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
-
-    res = mtmd_batch_encode(mbatch.get());
-    if (res != 0) {
-        SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
-        return -1;
-    }
-
-    return 0;
 }
 
-// Lets the caller lend the LLM's compute buffers to the vision encoder for the
-// duration of one encode. acquire() releases those buffers and returns a
-// GPU-resident mmproj context, or nullptr to encode on the host as before;
+// Lets the caller lend the LLM's VRAM to the vision encoder for the duration of
+// one encode. acquire(batch) receives the exact batch to be encoded and returns
+// a GPU-resident mmproj context, or nullptr to encode on the host as before;
 // release() gives the context - and with it the VRAM - straight back.
-// See llama_sched_release() and mtmd_batch_set_ctx().
+// See llama_sched_release(), llama_vram_borrow_begin(), and mtmd_batch_set_ctx().
 struct mtmd_vram_swap {
-    std::function<mtmd_context *()>     acquire;
-    std::function<void(mtmd_context *)> release;
+    std::function<mtmd_context *(const mtmd_batch *)> acquire;
+    std::function<void(mtmd_context *)>               release;
 };
 
-// Encode one media chunk, borrowing the LLM's idle compute buffers for the
-// encode when the caller offered a swap. The batch is re-pointed at the
-// persistent projector before the borrowed context - and with it the VRAM -
-// is given back, so the decode that follows and the batch's host result never
-// depend on the borrowed context.
+// Encode one media chunk, borrowing the LLM's idle/loanable VRAM for the
+// encode when the caller offered a swap. The batch is built first on the
+// persistent context so acquire() knows the exact image resolution and count,
+// and re-pointed back at the persistent projector before the borrowed context
+// - and with it the VRAM - is given back.
 static int encode_mtmd_chunk_swapped(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx,
         const mtmd_vram_swap * swap) {
     struct borrowed_ctx {
@@ -2874,34 +2894,51 @@ static int encode_mtmd_chunk_swapped(const server_slot & slot, mtmd::batch_ptr &
         mtmd::batch_ptr *      mbatch = nullptr;
         mtmd_context *         host   = nullptr;
 
-        void give_back() {
+        void give_back() noexcept {
             if (ctx != nullptr) {
-                if (mbatch != nullptr && *mbatch != nullptr && host != nullptr) {
-                    mtmd_batch_set_ctx(mbatch->get(), host);
+                try {
+                    if (mbatch != nullptr && *mbatch != nullptr && host != nullptr) {
+                        mtmd_batch_set_ctx(mbatch->get(), host);
+                    }
+                    swap->release(ctx);
+                } catch (...) {
                 }
-                swap->release(ctx);
                 ctx = nullptr;
             }
         }
 
-        ~borrowed_ctx() { give_back(); }
+        ~borrowed_ctx() noexcept { give_back(); }
     } gpu;
 
-    mtmd_context * enc_ctx = slot.mctx;
+    build_mtmd_batch(slot, mbatch, idx, slot.mctx);
+
     if (swap != nullptr && swap->acquire && swap->release) {
         gpu.swap   = swap;
         gpu.mbatch = &mbatch;
         gpu.host   = slot.mctx;
-        gpu.ctx    = swap->acquire();
+        gpu.ctx    = swap->acquire(mbatch.get());
         if (gpu.ctx != nullptr) {
-            enc_ctx = gpu.ctx;
+            mtmd_batch_set_ctx(mbatch.get(), gpu.ctx);
         }
     }
 
-    const int res = encode_mtmd_chunk(slot, mbatch, idx, enc_ctx);
+    int32_t res = mtmd_batch_encode(mbatch.get());
+    const bool was_swapped = gpu.ctx != nullptr;
     gpu.give_back();
 
-    return res;
+    if (res != 0 && was_swapped) {
+        SLT_WRN(slot, "swapped/dynamic GPU mtmd encode failed for chunk idx = %zu (res = %d), falling back to host\n",
+                idx, res);
+        mtmd_batch_set_ctx(mbatch.get(), slot.mctx);
+        res = mtmd_batch_encode(mbatch.get());
+    }
+
+    if (res != 0) {
+        SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
+        return -1;
+    }
+
+    return 0;
 }
 
 // returns 0 on success
@@ -3055,7 +3092,7 @@ public:
     mtmd_vram_swap mmproj_vram_swap_hooks() {
         mtmd_vram_swap swap;
 
-        swap.acquire = [this]() -> mtmd_context * {
+        swap.acquire = [this](const mtmd_batch *) -> mtmd_context * {
             if (params_base.mmproj.path.empty() || params_base.mmproj_use_gpu) {
                 return nullptr; // nothing to swap, or already resident
             }
@@ -3116,6 +3153,10 @@ public:
     size_t              mmproj_rotate_bytes   = 0; // device bytes of the GPU copy (estimate from the fit probe)
     int                 mmproj_rotate_reloads = 0;
     int                 mmproj_rotate_evicts  = 0;
+    int                 mmproj_rotate_skips   = 0;  // [GH172] prompts too short to evict for
+    int64_t             mmproj_rotate_prompt_left = -1; // prompt tokens left incl. the decode in flight (-1 = unknown)
+    int64_t             mmproj_rotate_prompt_seq  = 0;  // counts prompts: one skip log line per prompt
+    int64_t             mmproj_rotate_skip_seq    = -1;
 
     static size_t mmproj_gpu_free_mib() {
         size_t sum = 0;
@@ -3139,6 +3180,21 @@ public:
         if (!evict) {
             return std::max<size_t>(self->mmproj_rotate_bytes, 1);
         }
+        // [GH172] a short prompt does not gain enough from 2048-row chunks to pay the next image's reload: keep it.
+        // mmproj_rotate_prompt_left is set by update_slots() just before each prompt decode (this call's rows plus every
+        // slot's unread prompt); -1 = not a prompt decode, evict as before.
+        const int64_t min_tokens = self->params_base.mmproj_rotate_min_tokens;
+        const int64_t left       = self->mmproj_rotate_prompt_left;
+        if (min_tokens > 0 && left >= 0 && left < min_tokens) {
+            if (self->mmproj_rotate_skip_seq != self->mmproj_rotate_prompt_seq) {
+                self->mmproj_rotate_skip_seq = self->mmproj_rotate_prompt_seq;
+                self->mmproj_rotate_skips++;
+                SRV_INF("[VISROT] image projector kept on the card: %lld prompt tokens still to read < %lld "
+                        "(--mmproj-rotate-min-tokens; skips %d)\n", (long long) left, (long long) min_tokens,
+                        self->mmproj_rotate_skips);
+            }
+            return 0;
+        }
         const int64_t t_start  = ggml_time_us();
         const size_t  free_pre = mmproj_gpu_free_mib();
         mtmd_free(self->mctx_gpu);
@@ -3154,7 +3210,7 @@ public:
     mtmd_vram_swap mmproj_rotate_hooks() {
         mtmd_vram_swap swap;
 
-        swap.acquire = [this]() -> mtmd_context * {
+        swap.acquire = [this](const mtmd_batch *) -> mtmd_context * {
             if (mctx_gpu != nullptr) {
                 SRV_DBG("%s", "[VISROT] image projector resident, encoding on the GPU\n");
                 return mctx_gpu;
@@ -3185,8 +3241,242 @@ public:
         return swap;
     }
 
+    // fork (VISDYN, --mmproj-dynamic / LLAMA_VISION_DYNAMIC, default on; --no-mmproj-dynamic / =0 forces off):
+    // 0 MiB idle GPU vision VRAM on text turns (weights off-GPU, 0 MiB vision workspace).
+    // On image arrival: measure target-device weights + batch compute workspace (0 GPU alloc),
+    // cooperatively borrow strictly reversible VRAM from the LLM without dropping active prompt KV,
+    // encode on GPU, immediately free GPU vision workspace/weights and return borrowed VRAM (or fall back to CPU).
+    bool                       mmproj_dynamic_on            = false;
+    mtmd_context_params        mmproj_dynamic_params        = mtmd_context_params_default();
+    ggml_backend_dev_t         mmproj_dynamic_dev           = nullptr;
+    size_t                     mmproj_dynamic_weights_bytes    = 0;
+    size_t                     mmproj_dynamic_compute_bytes    = 0;
+    size_t                     mmproj_dynamic_max_tensor_bytes = 0;
+    size_t                     mmproj_dynamic_saved_bytes      = 0;
+    enum llama_flash_attn_type mmproj_dynamic_flash_attn    = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    int                        mmproj_dynamic_attempts      = 0;
+    int                        mmproj_dynamic_fallbacks     = 0;
+
+    static std::string mmproj_physical_device_key(ggml_backend_dev_t dev) {
+        if (dev == nullptr) {
+            return "default";
+        }
+        ggml_backend_dev_props props = {};
+        ggml_backend_dev_get_props(dev, &props);
+        if (props.device_id != nullptr && props.device_id[0] != '\0') {
+            std::string key(props.device_id);
+            // Strip virtual CUDA suffix "-v<digits>" (ggml-cuda virtual devices sharing one physical GPU)
+            const size_t pos = key.rfind("-v");
+            if (pos != std::string::npos && pos + 2 < key.size()) {
+                bool all_digits = true;
+                for (size_t i = pos + 2; i < key.size(); ++i) {
+                    if (key[i] < '0' || key[i] > '9') {
+                        all_digits = false;
+                        break;
+                    }
+                }
+                if (all_digits) {
+                    key.resize(pos);
+                }
+            }
+            return key;
+        }
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "dev-%p", (const void *) dev);
+        return std::string(buf);
+    }
+
+    static std::mutex & mmproj_dynamic_device_mutex(ggml_backend_dev_t dev) {
+        static std::mutex map_mtx;
+        static std::map<std::string, std::unique_ptr<std::mutex>> dev_mtxs;
+        const std::string key = mmproj_physical_device_key(dev);
+        std::lock_guard<std::mutex> g(map_mtx);
+        auto & ptr = dev_mtxs[key];
+        if (!ptr) {
+            ptr = std::make_unique<std::mutex>();
+        }
+        return *ptr;
+    }
+
+    static size_t mmproj_dev_free_bytes(ggml_backend_dev_t dev) {
+        if (dev != nullptr) {
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(dev, &free, &total);
+            return free;
+        }
+        return mmproj_gpu_free_mib() << 20;
+    }
+
+    static size_t mmproj_dynamic_margin_bytes() {
+        constexpr unsigned long long k_default_mib = 128ull;
+        constexpr unsigned long long k_min_mib     = 32ull;
+        const unsigned long long k_max_mib         = (SIZE_MAX >> 20) / 2;
+        const char * e = getenv("LLAMA_VISION_DYNAMIC_MARGIN_MIB");
+        if (!e || !e[0]) {
+            return (size_t) k_default_mib << 20;
+        }
+        errno = 0;
+        char * end = nullptr;
+        const unsigned long long parsed = std::strtoull(e, &end, 10);
+        if (errno != 0 || end == e || *end != '\0' || e[0] == '-') {
+            return (size_t) k_default_mib << 20;
+        }
+        const unsigned long long clamped = std::min(k_max_mib, std::max(k_min_mib, parsed));
+        return (size_t) clamped << 20;
+    }
+
+    mtmd_vram_swap mmproj_dynamic_hooks() {
+        struct visdyn_tx {
+            std::unique_lock<std::mutex> dev_lock;
+            uint64_t                     tok_dft = 0;
+            uint64_t                     tok_tgt = 0;
+        };
+        auto tx = std::make_shared<visdyn_tx>();
+
+        mtmd_vram_swap swap;
+
+        swap.acquire = [this, tx](const mtmd_batch * batch) -> mtmd_context * {
+            if (!mmproj_dynamic_on || params_base.mmproj.path.empty()) {
+                return nullptr;
+            }
+            const int64_t t_start = ggml_time_us();
+
+            size_t est_weights = 0;
+            size_t est_compute = 0;
+            const int32_t est_rc = batch != nullptr
+                ? mtmd_batch_estimate_vram(batch, mmproj_dynamic_dev, mmproj_dynamic_flash_attn, &est_weights, &est_compute)
+                : 1;
+            if (est_rc != 0 || est_compute == 0) {
+                mmproj_dynamic_fallbacks++;
+                SRV_WRN("[VISDYN] batch VRAM estimate failed (rc=%d, workspace=%zu); falling back to CPU (fallbacks %d)\n",
+                        est_rc, est_compute, mmproj_dynamic_fallbacks);
+                return nullptr;
+            }
+
+            const size_t weights_need = est_weights > 0 ? est_weights : mmproj_dynamic_weights_bytes;
+            const size_t compute_need = est_compute;
+            const size_t conv_pad     = mmproj_dynamic_max_tensor_bytes;
+            const size_t scratch_pad  = std::max(compute_need / 4, size_t(128) << 20);
+            const size_t margin_bytes = mmproj_dynamic_margin_bytes();
+
+            const size_t need_bytes  = mtmd_vision_dynamic_need_bytes(weights_need, compute_need, conv_pad);
+            const size_t target_free = (need_bytes > SIZE_MAX - margin_bytes) ? SIZE_MAX : (need_bytes + margin_bytes);
+
+            // Serialize dynamic vision borrow/load/encode/return per GPU device across replicas/threads
+            tx->dev_lock = std::unique_lock<std::mutex>(mmproj_dynamic_device_mutex(mmproj_dynamic_dev));
+            tx->tok_dft  = 0;
+            tx->tok_tgt  = 0;
+
+            struct acquire_rollback_guard {
+                llama_context *          tgt;
+                llama_context *          dft;
+                std::shared_ptr<visdyn_tx> tx_ptr;
+                bool                     committed = false;
+                ~acquire_rollback_guard() noexcept {
+                    if (!committed && tx_ptr) {
+                        if (tx_ptr->tok_tgt != 0 && tgt != nullptr) {
+                            (void) llama_vram_borrow_end(tgt, tx_ptr->tok_tgt);
+                            tx_ptr->tok_tgt = 0;
+                        }
+                        if (tx_ptr->tok_dft != 0 && dft != nullptr) {
+                            (void) llama_vram_borrow_end(dft, tx_ptr->tok_dft);
+                            tx_ptr->tok_dft = 0;
+                        }
+                        if (tx_ptr->dev_lock.owns_lock()) {
+                            tx_ptr->dev_lock.unlock();
+                        }
+                    }
+                }
+            } rb_guard { ctx_tgt, ctx_dft, tx, false };
+
+            selfcommit_sync_release();
+
+            const size_t free_before = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+            size_t free_after_borrow = free_before;
+
+            if (free_after_borrow < target_free) {
+                if (ctx_dft != nullptr) {
+                    const auto br_dft = llama_vram_borrow_begin(ctx_dft, mmproj_dynamic_dev, need_bytes, margin_bytes);
+                    tx->tok_dft = br_dft.token;
+                    free_after_borrow = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+                }
+                if (free_after_borrow < target_free && ctx_tgt != nullptr) {
+                    const auto br_tgt = llama_vram_borrow_begin(ctx_tgt, mmproj_dynamic_dev, need_bytes, margin_bytes);
+                    tx->tok_tgt = br_tgt.token;
+                    free_after_borrow = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+                }
+            }
+
+            const size_t borrowed_bytes = free_after_borrow > free_before ? free_after_borrow - free_before : 0;
+            if (free_after_borrow < target_free) {
+                mmproj_dynamic_fallbacks++;
+                SRV_WRN("[VISDYN] insufficient GPU VRAM for vision encode (need %.1f MiB: weights %.1f + batch workspace %.1f "
+                        "+ conv %.1f + scratch %.1f + margin %.1f; GPU free %.1f -> %.1f MiB, borrowed %.1f MiB); returning borrowed VRAM, "
+                        "falling back to CPU (fallbacks %d)\n",
+                        need_bytes / 1048576.0, weights_need / 1048576.0, compute_need / 1048576.0,
+                        conv_pad / 1048576.0, scratch_pad / 1048576.0, margin_bytes / 1048576.0,
+                        free_before / 1048576.0, free_after_borrow / 1048576.0, borrowed_bytes / 1048576.0,
+                        mmproj_dynamic_fallbacks);
+                return nullptr; // rb_guard rolls back owned tokens and unlocks dev_lock
+            }
+
+            mtmd_context * gpu = mtmd_init_from_file(params_base.mmproj.path.c_str(), model_tgt, mmproj_dynamic_params);
+            if (gpu == nullptr) {
+                mmproj_dynamic_fallbacks++;
+                SRV_WRN("[VISDYN] could not load GPU vision projector (need %.1f MiB, free %.1f MiB); returning borrowed VRAM, "
+                        "falling back to CPU (fallbacks %d)\n",
+                        need_bytes / 1048576.0, free_after_borrow / 1048576.0, mmproj_dynamic_fallbacks);
+                return nullptr; // rb_guard rolls back owned tokens and unlocks dev_lock
+            }
+
+            rb_guard.committed = true;
+            mmproj_dynamic_attempts++;
+            const size_t free_post_load = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+            SRV_INF("[VISDYN] acquired GPU vision in %.0f ms: est need %.1f MiB (weights %.1f + batch workspace %.1f), "
+                    "borrowed %.1f MiB, GPU free %.1f -> %.1f -> %.1f MiB (acquires %d)\n",
+                    (ggml_time_us() - t_start) / 1000.0,
+                    need_bytes / 1048576.0, weights_need / 1048576.0, compute_need / 1048576.0,
+                    borrowed_bytes / 1048576.0,
+                    free_before / 1048576.0, free_after_borrow / 1048576.0, free_post_load / 1048576.0,
+                    mmproj_dynamic_attempts);
+            return gpu;
+        };
+
+        swap.release = [this, tx](mtmd_context * gpu) {
+            const int64_t t_start = ggml_time_us();
+            const size_t free_pre = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+            mtmd_free(gpu);
+            const size_t free_after_free = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+            size_t restored = 0;
+            if (tx->tok_tgt != 0 && ctx_tgt != nullptr) {
+                restored += llama_vram_borrow_end(ctx_tgt, tx->tok_tgt);
+                tx->tok_tgt = 0;
+            }
+            if (tx->tok_dft != 0 && ctx_dft != nullptr) {
+                restored += llama_vram_borrow_end(ctx_dft, tx->tok_dft);
+                tx->tok_dft = 0;
+            }
+            const size_t free_post = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+            if (tx->dev_lock.owns_lock()) {
+                tx->dev_lock.unlock();
+            }
+            const size_t freed_vision = free_after_free > free_pre ? free_after_free - free_pre : 0;
+            SRV_INF("[VISDYN] returned GPU vision in %.0f ms: freed %.1f MiB vision VRAM (0 MiB idle), "
+                    "restored %.1f MiB LLM caches (GPU free %.1f -> %.1f -> %.1f MiB)\n",
+                    (ggml_time_us() - t_start) / 1000.0,
+                    freed_vision / 1048576.0, restored / 1048576.0,
+                    free_pre / 1048576.0, free_after_free / 1048576.0, free_post / 1048576.0);
+        };
+
+        return swap;
+    }
+
     // the swap hooks the encode borrows through, or nullptr for the plain path
     bool mmproj_swap_hooks(mtmd_vram_swap & swap) {
+        if (mmproj_dynamic_on) {
+            swap = mmproj_dynamic_hooks();
+            return true;
+        }
         if (mmproj_rotate_on) {
             swap = mmproj_rotate_hooks();
             return true;
@@ -3398,6 +3688,106 @@ private:
     };
     server_warm_stagger           warm_stagger = server_warm_stagger::from_env();
     std::vector<warm_parked_task> warm_parked; // warm tasks waiting for their turn, at most one per slot
+
+    // --keep-warm N (opt-in, default 0 = off): keep GPU clocks boosted between requests via optional CUDA hooks
+    using keep_warm_start_fn = bool (*)(int, double);
+    using keep_warm_stop_fn  = void (*)(void);
+    keep_warm_start_fn keep_warm_start_proc = nullptr;
+    keep_warm_stop_fn  keep_warm_stop_proc  = nullptr;
+    int                keep_warm_device     = -1;
+    bool               keep_warm_pending    = false;
+    bool               keep_warm_logged     = false;
+    bool               keep_warm_engaged    = false; // [KEEPWARM] ENGAGED line printed once
+
+    void keep_warm_init() {
+        keep_warm_start_proc = nullptr;
+        keep_warm_stop_proc  = nullptr;
+        keep_warm_device     = -1;
+        keep_warm_pending    = false;
+
+        if (!(params_base.keep_warm_seconds > 0.0)) {
+            return;
+        }
+
+        if (!keep_warm_logged) {
+            keep_warm_logged = true;
+            // WARN, not INF: ggml/server INFO maps to trace in common/log.cpp
+            SRV_WRN("[KEEPWARM] requested: %g s after each request\n", params_base.keep_warm_seconds);
+        }
+
+        if (replica_id >= 0) {
+            // one process-wide warm state: replicas would stop each other's warming
+            SRV_WRN("%s", "[KEEPWARM] not supported in multi-replica mode (one shared warm state); keep-warm disabled\n");
+            return;
+        }
+
+        ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA");
+        if (cuda_reg == nullptr) {
+            SRV_WRN("%s", "[KEEPWARM] CUDA backend not available; keep-warm disabled\n");
+            return;
+        }
+
+        auto start_fn = reinterpret_cast<keep_warm_start_fn>(
+            ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_keep_warm_start"));
+        auto stop_fn = reinterpret_cast<keep_warm_stop_fn>(
+            ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_keep_warm_stop"));
+        if (start_fn == nullptr || stop_fn == nullptr) {
+            SRV_WRN("%s", "[KEEPWARM] CUDA backend does not export keep-warm hooks; keep-warm disabled\n");
+            return;
+        }
+
+        const size_t n_cuda = ggml_backend_reg_dev_count(cuda_reg);
+        const std::vector<ggml_backend_dev_t> target_devs = server_target_fit_devices(params_base);
+        auto find_cuda_idx = [&](ggml_backend_dev_t dev) -> int {
+            if (dev == nullptr || ggml_backend_dev_backend_reg(dev) != cuda_reg) {
+                return -1;
+            }
+            for (size_t i = 0; i < n_cuda; ++i) {
+                if (ggml_backend_reg_dev_get(cuda_reg, i) == dev) {
+                    return (int) i;
+                }
+            }
+            return -1;
+        };
+
+        int target_dev = -1;
+        if (params_base.main_gpu >= 0 && (size_t) params_base.main_gpu < target_devs.size()) {
+            target_dev = find_cuda_idx(target_devs[params_base.main_gpu]);
+        }
+        if (target_dev < 0) {
+            for (ggml_backend_dev_t dev : target_devs) {
+                target_dev = find_cuda_idx(dev);
+                if (target_dev >= 0) {
+                    break;
+                }
+            }
+        }
+        if (target_dev < 0) {
+            SRV_WRN("%s", "[KEEPWARM] no target CUDA device selected; keep-warm disabled\n");
+            return;
+        }
+
+        keep_warm_start_proc = start_fn;
+        keep_warm_stop_proc  = stop_fn;
+        keep_warm_device     = target_dev;
+    }
+
+    void keep_warm_stop() {
+        if (keep_warm_stop_proc != nullptr) {
+            keep_warm_stop_proc();
+        }
+    }
+
+    void keep_warm_start() {
+        if (keep_warm_start_proc != nullptr && keep_warm_device >= 0 && params_base.keep_warm_seconds > 0.0) {
+            const bool started = keep_warm_start_proc(keep_warm_device, params_base.keep_warm_seconds);
+            if (started && !keep_warm_engaged) {
+                keep_warm_engaged = true;
+                SRV_WRN("[KEEPWARM] ENGAGED: device %d warm for %g s after each request (stops on the next request)\n",
+                        keep_warm_device, params_base.keep_warm_seconds);
+            }
+        }
+    }
 
     // --eval-cache [EVALFLAG]
     std::unique_ptr<server_eval_cache> eval_cache;
@@ -3654,7 +4044,7 @@ private:
         // environment knobs that change the stored values or their layout
         static const char * env_names[] = {
             "TURBO_INNERQ", "TURBO_INNERQ_STRENGTH", "TURBO_LAYER_ADAPTIVE", "TURBO_AUTO_ASYMMETRIC",
-            "LLAMA_ATTN_ROT_K_OVERRIDE", "LLAMA_ATTN_ROT_V_OVERRIDE", "LLAMA_ATTN_ROT_K_NROT", "LLAMA_ATTN_ROT_DISABLE",
+            "LLAMA_ATTN_ROT_K_OVERRIDE", "LLAMA_ATTN_ROT_V_OVERRIDE", "LLAMA_ATTN_ROT_K_NROT", "LLAMA_ATTN_ROT_DISABLE", "LLAMA_ATTN_ROT_DEFAULT",
             "GGML_TQ_NATIVE", "GGML_TQ_ROTCACHE", "LLAMA_GDN_REPLAY", "LLAMA_RS_RING", "LLAMA_RS_RING_ROWS",
             "LLAMA_MTP_UPDATE_KV_ONLY", "LLAMA_DRAFT_VOCAB_COMPACT", "LLAMA_DRAFT_VOCAB_COMPACT_TYPE",
             "LLAMA_SPEC_CHAIN", "LLAMA_SPEC_CHAIN_SUB", "LLAMA_SPEC_ADAPTIVE_CARRY", "LLAMA_SPEC_PQ", "LLAMA_SPEC_CHAIN_SAMPLED",
@@ -3694,6 +4084,9 @@ private:
     }
 
     void destroy() {
+        keep_warm_stop();
+        keep_warm_pending = false;
+
         warm_parked.clear();
         spec.reset();
         spec_init.reset();
@@ -3710,6 +4103,13 @@ private:
             mctx_gpu = nullptr;
         }
         mmproj_rotate_on = false;
+        mmproj_dynamic_on               = false;
+        mmproj_dynamic_dev              = nullptr;
+        mmproj_dynamic_weights_bytes    = 0;
+        mmproj_dynamic_compute_bytes    = 0;
+        mmproj_dynamic_max_tensor_bytes = 0;
+        mmproj_dynamic_saved_bytes      = 0;
+        mmproj_dynamic_flash_attn       = LLAMA_FLASH_ATTN_TYPE_AUTO;
 
         llama_init.reset();
 
@@ -3728,6 +4128,8 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
+            keep_warm_stop();
+            keep_warm_pending = false;
             prompt_cache_flush();
             destroy();
         } else {
@@ -4066,18 +4468,99 @@ private:
             mparams.progress_callback_user_data = &load_progress_mmproj;
         }
 
+        // fork (VISDYN): decide --mmproj-dynamic before fit/auto-cache accounting so idle vision holds 0 MiB VRAM
+        mmproj_dynamic_on               = false;
+        mmproj_dynamic_dev              = nullptr;
+        mmproj_dynamic_weights_bytes    = 0;
+        mmproj_dynamic_compute_bytes    = 0;
+        mmproj_dynamic_max_tensor_bytes = 0;
+        mmproj_dynamic_saved_bytes      = 0;
+        mmproj_dynamic_flash_attn       = params_base.flash_attn_type;
+        if (has_mmproj) {
+            bool want = params_base.mmproj_dynamic;
+            // common/arg.cpp binds LLAMA_VISION_DYNAMIC for normal enablement (preserving --no-mmproj-dynamic precedence);
+            // LLAMA_VISION_DYNAMIC=0 additionally acts as an unconditional kill switch.
+            const char * dyn_env = getenv("LLAMA_VISION_DYNAMIC");
+            if (dyn_env && dyn_env[0] == '0') {
+                if (want) {
+                    SRV_INF("%s", "[VISDYN] LLAMA_VISION_DYNAMIC=0: --mmproj-dynamic is off\n");
+                }
+                want = false;
+            }
+            if (want && (!params_base.mmproj_use_gpu || params_base.mmproj_host_weights || params_base.n_gpu_layers == 0)) {
+                SRV_INF("%s", "[VISDYN] --mmproj-dynamic needs the projector and model on the GPU "
+                        "(not with --no-mmproj-offload / --mmproj-host-weights / -ngl 0), disabled\n");
+                want = false;
+            }
+            if (want) {
+                const mtmd_caps caps = mtmd_get_cap_from_file(mmproj_path.c_str());
+                if (!caps.inp_vision || caps.inp_audio || caps.gen_audio) {
+                    SRV_INF("%s", "[VISDYN] --mmproj-dynamic is for vision-only projectors (this projector has audio "
+                            "input/output or no vision), disabled\n");
+                    want = false;
+                }
+            }
+            mmproj_dynamic_on = want;
+        }
+
         // get the memory usage of mmproj, also used to check image_max_tokens against n_ubatch
-        mtmd_memory_usage mmproj_usage = {{}, -1, false};
+        mtmd_memory_usage mmproj_usage = {};
         int64_t mmproj_usage_t_us = 0;
         if (has_mmproj) {
             int64_t t_start = ggml_time_us();
-            mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams);
+            mtmd_context_params mparams_probe = mparams;
+            if (mmproj_dynamic_on) {
+                mparams_probe.warmup = true; // resolve GPU flash-attn + estimate aligned weights and workspace
+            }
+            mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams_probe, /* allocation_free */ mmproj_dynamic_on);
             mmproj_usage_t_us = ggml_time_us() - t_start;
+            if (mmproj_dynamic_on) {
+                mmproj_dynamic_max_tensor_bytes = mmproj_usage.max_weight_tensor_bytes;
+                for (const auto & [dev, size] : mmproj_usage.backend_mem_usage) {
+                    if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        if (mmproj_dynamic_dev == nullptr) {
+                            mmproj_dynamic_dev = dev;
+                        }
+                        mmproj_dynamic_saved_bytes += size;
+                    }
+                }
+                for (const auto & [dev, size] : mmproj_usage.backend_mem_weights) {
+                    if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        mmproj_dynamic_weights_bytes += size;
+                    }
+                }
+                for (const auto & [dev, size] : mmproj_usage.backend_mem_compute) {
+                    if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        mmproj_dynamic_compute_bytes += size;
+                    }
+                }
+                mmproj_dynamic_flash_attn = mmproj_usage.flash_attn_enabled
+                    ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+                    : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+                if (mmproj_dynamic_dev == nullptr || mmproj_dynamic_saved_bytes == 0) {
+                    SRV_WRN("%s", "[VISDYN] --mmproj-dynamic found no GPU device memory usage for projector, disabling\n");
+                    mmproj_dynamic_on = false;
+                    mmproj_dynamic_dev = nullptr;
+                    mmproj_dynamic_saved_bytes = 0;
+                    mmproj_dynamic_weights_bytes = 0;
+                    mmproj_dynamic_compute_bytes = 0;
+                    mmproj_dynamic_max_tensor_bytes = 0;
+                    // Repeat resident memory accounting against the original mparams.
+                    t_start = ggml_time_us();
+                    mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams, /* allocation_free */ false);
+                    mmproj_usage_t_us = ggml_time_us() - t_start;
+                }
+            }
         }
 
         // fork (INKVIS): an auto-sized MoE expert cache (small-card presets) takes the free VRAM left after the target
         // context, and the mmproj loads after it: keep the mmproj's device memory (weights + warmup compute) out of it
-        if (has_mmproj && mparams.use_gpu && params_base.moe_cache_size == 0) {
+        // (skipped under --mmproj-dynamic, where idle vision holds 0 MiB VRAM)
+        if (has_mmproj && mmproj_dynamic_on) {
+            common_set_env("LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB", "0");
+            SRV_INF("[VISDYN] fit accounting: 0 MiB reserved for idle vision projector (saving %.1f MiB VRAM for context/KV/experts)\n",
+                    mmproj_dynamic_saved_bytes / 1048576.0);
+        } else if (has_mmproj && mparams.use_gpu && params_base.moe_cache_size == 0) {
             size_t mm_dev = 0;
             for (const auto & [dev, size] : mmproj_usage.backend_mem_usage) {
                 if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
@@ -4089,9 +4572,10 @@ private:
             }
         }
 
-        // optionally fit mmproj memory usage
-        // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        // optionally fit mmproj memory usage (skipped under --mmproj-dynamic: 0 MiB idle vision VRAM;
+        // params_base is always copied fresh from pristine params_load on both initial load and every resume,
+        // so resident mmproj accounting applies consistently on every resident load/resume)
+        if (has_mmproj && params_base.fit_params && !mmproj_dynamic_on) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
@@ -4332,7 +4816,16 @@ private:
 
             // fork (VISROT): --mmproj-rotate; LLAMA_MMPROJ_ROTATE=0 forces it off (kill switch), =1 forces it on
             mmproj_rotate_on = false;
-            {
+            if (mmproj_dynamic_on) {
+                const char * rot_env = getenv("LLAMA_MMPROJ_ROTATE");
+                if (params_base.mmproj_rotate || (rot_env && rot_env[0] == '1')) {
+                    SRV_WRN("%s", "[VISDYN] --mmproj-dynamic supersedes --mmproj-rotate / LLAMA_MMPROJ_ROTATE=1 (pass --no-mmproj-dynamic or LLAMA_VISION_DYNAMIC=0 to use --mmproj-rotate)\n");
+                }
+                if (params_base.mmproj_vram_swap) {
+                    SRV_WRN("%s", "[VISDYN] --mmproj-dynamic supersedes --mmproj-vram-swap (pass --no-mmproj-dynamic or LLAMA_VISION_DYNAMIC=0 to use --mmproj-vram-swap)\n");
+                    params_base.mmproj_vram_swap = false;
+                }
+            } else {
                 bool want = params_base.mmproj_rotate;
                 const char * rot_env = getenv("LLAMA_MMPROJ_ROTATE");
                 if (rot_env && rot_env[0] == '0') {
@@ -4351,7 +4844,35 @@ private:
                 mmproj_rotate_on = want;
             }
 
-            if (mmproj_rotate_on) {
+            if (mmproj_dynamic_on) {
+                mmproj_dynamic_params = mparams;
+                mmproj_dynamic_params.device                      = mmproj_dynamic_dev;
+                mmproj_dynamic_params.warmup                      = false; // exact batch-sized workspace allocated on image arrival
+                mmproj_dynamic_params.flash_attn_type             = mmproj_dynamic_flash_attn;
+                mmproj_dynamic_params.progress_callback           = nullptr;
+                mmproj_dynamic_params.progress_callback_user_data = nullptr;
+
+                // Persistent context stays strictly off-GPU (0 MiB idle vision VRAM; used for tokenizing and safe CPU fallback)
+                mtmd_context_params mp_host = mparams;
+                mp_host.use_gpu = false;
+                mp_host.warmup  = false;
+                const size_t free_pre = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+                mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mp_host);
+                if (mctx == nullptr) {
+                    SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
+                    return false;
+                }
+                const size_t free_post = mmproj_dev_free_bytes(mmproj_dynamic_dev);
+                SRV_INF("[VISDYN] --mmproj-dynamic on: 0 MiB idle vision VRAM on text turns "
+                        "(saved %.1f MiB vs always-resident GPU projector: weights %.1f MiB + worst-case workspace %.1f MiB; "
+                        "device %s, GPU free %.1f -> %.1f MiB, margin %.0f MiB; LLAMA_VISION_DYNAMIC=0 turns it off)\n",
+                        mmproj_dynamic_saved_bytes / 1048576.0,
+                        mmproj_dynamic_weights_bytes / 1048576.0,
+                        mmproj_dynamic_compute_bytes / 1048576.0,
+                        mmproj_dynamic_dev ? ggml_backend_dev_name(mmproj_dynamic_dev) : "GPU",
+                        free_pre / 1048576.0, free_post / 1048576.0,
+                        mmproj_dynamic_margin_bytes() / 1048576.0);
+            } else if (mmproj_rotate_on) {
                 // the GPU copy: same parameters as a plain offloaded projector (warmup resolves flash attention the
                 // same way), without the load progress callback; reloads reuse them
                 mmproj_rotate_params = mparams;
@@ -4383,7 +4904,9 @@ private:
                     mmproj_rotate_on = false;
                 }
             }
-            if (mmproj_rotate_on) {
+            if (mmproj_dynamic_on) {
+                // already loaded host-only persistent context above
+            } else if (mmproj_rotate_on) {
                 const size_t free_pre = mmproj_gpu_free_mib();
                 mctx_gpu = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mmproj_rotate_params);
                 if (mctx_gpu == nullptr) {
@@ -4391,9 +4914,10 @@ private:
                 }
                 llama_set_vram_reclaim(ctx_tgt, &server_context_impl::mmproj_rotate_reclaim, this);
                 SRV_INF("[VISROT] --mmproj-rotate on: image projector %s (estimate %zu MiB, GPU free %zu -> %zu MiB), host copy kept; "
-                        "the prompt ubatch ladder evicts it when a larger prompt chunk needs the memory, the next image reloads it "
+                        "the prompt ubatch ladder evicts it when a larger prompt chunk needs the memory and at least %d prompt tokens "
+                        "are still to be read (--mmproj-rotate-min-tokens), the next image reloads it "
                         "(LLAMA_MMPROJ_ROTATE=0 turns it off)\n", mctx_gpu ? "resident" : "evicted", mmproj_rotate_bytes >> 20,
-                        free_pre, mmproj_gpu_free_mib());
+                        free_pre, mmproj_gpu_free_mib(), (int) params_base.mmproj_rotate_min_tokens);
             } else {
                 // the fit counted pinned weights as host memory: a pin failure now must not fall back to device memory
                 mctx = mtmd_init_from_file_impl(mmproj_path.c_str(), model_tgt, mparams, params_base.fit_params);
@@ -4405,7 +4929,7 @@ private:
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
             // [GH172] the projector's weights on the card come out of the free memory the dynamic ub ladder grows the
             // prompt chunk into; name the switches that give it back (log only, no behaviour change)
-            if (params_base.mmproj_use_gpu && !params_base.mmproj_host_weights && !mmproj_rotate_on && !params_base.mmproj_rotate) {
+            if (params_base.mmproj_use_gpu && !params_base.mmproj_host_weights && !mmproj_rotate_on && !params_base.mmproj_rotate && !mmproj_dynamic_on) {
                 // same rule as llama_context (UBDEFAULT): ladder on unless LLAMA_DEEPCTX_LADDER=0; LLAMA_UBDEFAULT=0 makes it opt-in
                 const char * ladder = getenv("LLAMA_DEEPCTX_LADDER");
                 const char * ubdef  = getenv("LLAMA_UBDEFAULT");
@@ -5046,6 +5570,8 @@ private:
         }
         server_setup_report(params_base, ctx_tgt, ctx_dft);
 
+        keep_warm_init();
+
         // propagate new defaults back to the initial caller
         if (!is_resume) {
             params = params_base;
@@ -5646,6 +6172,11 @@ private:
                     !are_lora_equal(other.lora, requested_lora)) {
                 continue;
             }
+            // [HYDRA] skip cross-card donors: DP-layer mirrored caches are owned by card (seq_id & 1)
+            if (const char * hy = getenv("LLAMA_TSPLIT_HYDRA"); hy != nullptr && *hy && strcmp(hy, "0") != 0 && strcmp(hy, "off") != 0 &&
+                    (other.id & 1) != (receiver.id & 1)) {
+                continue;
+            }
             const size_t lcp = other.prompt.tokens.get_common_prefix(task.tokens);
             if (lcp <= best) {
                 continue;
@@ -5763,6 +6294,11 @@ private:
                      other.state != SLOT_STATE_PROCESSING_PROMPT && !started_ok) ||
                     (other.state != SLOT_STATE_IDLE && !server_prefix_borrow_busy_donor()) ||
                     !are_lora_equal(other.lora, requested_lora)) {
+                continue;
+            }
+            // [HYDRA] skip cross-card donors: DP-layer mirrored caches are owned by card (seq_id & 1)
+            if (const char * hy = getenv("LLAMA_TSPLIT_HYDRA"); hy != nullptr && *hy && strcmp(hy, "0") != 0 && strcmp(hy, "off") != 0 &&
+                    (other.id & 1) != (receiver.id & 1)) {
                 continue;
             }
             const size_t lcp = other.prompt.tokens.get_common_prefix(task.tokens);
@@ -6308,6 +6844,8 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        keep_warm_stop();
+
         // fork (ELASTICMEM): N7 admission plugs in here (LLAMA_ADMIT_WAIT_MS -> 503); N7's /slots capacity hint
         // (SERVER_TASK_TYPE_SLOT_GET) must report guar_i - held_i per slot so a retrying client knows what fits (B3).
         // process per-request lora adapters
@@ -6568,6 +7106,7 @@ private:
                 ? SLOT_STATE_WAIT_OTHER // wait for the parent to process prompt
                 : SLOT_STATE_STARTED;
         }
+        mmproj_rotate_prompt_seq++; // [GH172] one skip log line per launched task
 
         // no prompt, the rows come from the audio stream, which audio controls reach from now on
         if (slot.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
@@ -6593,6 +7132,7 @@ private:
 
         // reset server kill-switch counter
         n_empty_consecutive = 0;
+        keep_warm_pending = true;
 
         if (callback_slot_state && !slot.task->is_child() && !slot.task->is_stateless()) {
             const llama_tokens prompt_toks = slot.task->tokens.get_text_tokens();
@@ -7925,6 +8465,173 @@ private:
         return v;
     }
 
+    // [CKREPLY] LLAMA_CKPT_REPLY=1 (default off; needs LLAMA_CKPT_MSG, the default): a checkpoint at the prompt end
+    // (taken once the last prompt batch has run, before the first reply token is decoded: the next agent turn
+    // resumes there when its template re-renders the reply), one at the reply end (taken after the final response
+    // when the memory ends exactly at the slot's tokens), and a logits-tail rung 4 tokens before the prompt end
+    // (an exact resend resumes there). LLAMA_CKPT_TAIL=1 (default off): rungs LLAMA_CKPT_TAIL_TOKENS (default 64;
+    // at most two, comma separated) tokens before the prompt end. Under SJ-KVaRN all of them are exact checkpoints
+    // (open rows in the checkpoint), as the message-start ones, so no grid snap is needed. Neither kind is pinned or
+    // a message boundary: the existing count / byte eviction drops them first.
+    static bool ckpt_reply_on() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_CKPT_REPLY");
+            return e != nullptr && *e != '\0' && atoi(e) != 0;
+        }();
+        return on;
+    }
+
+    static const std::vector<int64_t> & ckpt_tail_offsets() {
+        static const std::vector<int64_t> v = [] {
+            std::vector<int64_t> r;
+            const char * t = getenv("LLAMA_CKPT_TAIL");
+            if (t != nullptr && *t != '\0' && atoi(t) != 0) {
+                const char * e = getenv("LLAMA_CKPT_TAIL_TOKENS");
+                std::string list = e && *e ? e : "64";
+                size_t start = 0;
+                while (start <= list.size() && r.size() < 2) {
+                    const size_t comma = list.find(',', start);
+                    const long long n = atoll(list.substr(start, comma == std::string::npos ? std::string::npos : comma - start).c_str());
+                    if (n > 0) {
+                        r.push_back((int64_t) std::min<long long>(n, 1LL << 24));
+                    }
+                    if (comma == std::string::npos) {
+                        break;
+                    }
+                    start = comma + 1;
+                }
+            }
+            if (ckpt_reply_on()) {
+                r.push_back(4); // logits tail of the prompt-end checkpoint
+            }
+            std::sort(r.begin(), r.end());
+            r.erase(std::unique(r.begin(), r.end()), r.end());
+            if (!r.empty()) {
+                std::string txt;
+                for (int64_t q : r) {
+                    txt += (txt.empty() ? "" : ",") + std::to_string(q);
+                }
+                LOG_INF("[CKREPLY] tail checkpoint rungs configured at prompt end minus %s tokens (LLAMA_CKPT_TAIL / LLAMA_CKPT_REPLY)\n", txt.c_str());
+            }
+            return r;
+        }();
+        return v;
+    }
+
+    // [CKREPLY] a checkpoint of the slot's whole token list (prompt end or reply end), when the memory ends exactly there
+    bool ckreply_take(server_slot & slot, const char * kind) {
+        const char * why = nullptr;
+        const int64_t n = slot.prompt.n_tokens();
+        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+        const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+        if (params_base.n_ctx_checkpoints <= 0 || !ckpt_msg_on()) {
+            why = "checkpoints or LLAMA_CKPT_MSG off";
+        } else if (!slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->is_child() ||
+                slot.task->is_stateless() || slot.task->params.warm) {
+            why = "task kind";
+        } else if (!(ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0)) {
+            why = "memory can be cut anywhere";
+        } else if (slot.prompt.tokens.has_media()) {
+            why = "media prompt";
+        } else if (!slot.spec_replay_prefix.empty()) {
+            why = "drafter ahead of the target (replay pending)";
+        } else if (n < ckpt_msg_min()) {
+            why = "shorter than LLAMA_CKPT_MSG_MIN";
+        } else if (n <= 0 || pos_min < 0 || pos_max + 1 != slot.prompt.tokens.pos_next()) {
+            why = "memory does not end at the slot's tokens";
+        } else {
+            for (const auto & cp : slot.prompt.checkpoints) {
+                if (cp.n_tokens == n && !cp.empty()) {
+                    why = "already checkpointed";
+                    break;
+                }
+            }
+        }
+        if (why != nullptr) {
+            SLT_INF(slot, "[CKREPLY] no %s checkpoint at n_tokens = %" PRId64 ": %s\n", kind, n, why);
+            return false;
+        }
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            SRV_WRN("[CKREPLY] reply checkpoints ENGAGED: first %s checkpoint at n_tokens = %" PRId64 " (LLAMA_CKPT_REPLY)\n", kind, n);
+        }
+        const bool sj_active = params_base.sj_kvarn_bits_k > 0 || params_base.speculative.draft.sj_kvarn;
+        create_checkpoint_at(slot, n, pos_min, pos_max, /*exact=*/ true, /*force_sj_exact=*/ sj_active);
+        const bool ok = !slot.prompt.checkpoints.empty() && slot.prompt.checkpoints.back().n_tokens == n;
+        SLT_INF(slot, "[CKREPLY] %s checkpoint at n_tokens = %" PRId64 " %s (total = %zu/%d)\n", kind, n,
+                ok ? "created" : "dropped (empty state)", slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints);
+        return ok;
+    }
+
+    // [CKREPLY] outcome of the prompt-end and reply-end checkpoints for the next prompt of the same slot: HIT = the
+    // resume restored that checkpoint; LIVE = the live state was reused (no checkpoint needed); UNUSABLE = the common
+    // prefix covers it but another checkpoint (or none) was used (e.g. an exact resend: one token must be evaluated);
+    // MISS = the common prefix ends before it (the template re-rendered the reply / prompt end)
+    size_t ckreply_n_hit[2]      = {0, 0};
+    size_t ckreply_n_live[2]     = {0, 0};
+    size_t ckreply_n_unusable[2] = {0, 0};
+    size_t ckreply_n_miss[2]     = {0, 0};
+
+    void ckreply_note_prefix(server_slot & slot, int64_t n_prefix, bool searched, int64_t used) {
+        const int64_t ns[2] = {slot.ckreply_pend_n, slot.ckreply_end_n};
+        static const char * const names[2] = {"prompt-end", "reply-end"};
+        for (int k = 0; k < 2; ++k) {
+            if (ns[k] <= 0) {
+                continue;
+            }
+            bool present = false;
+            for (const auto & cp : slot.prompt.checkpoints) {
+                present = present || (cp.n_tokens == ns[k] && !cp.empty());
+            }
+            if (!present && used != ns[k]) {
+                SLT_INF(slot, "[CKREPLY] %s checkpoint at %" PRId64 " no longer in the slot (evicted or slot reloaded), not counted\n",
+                        names[k], ns[k]);
+                continue;
+            }
+            const char * res;
+            if (used == ns[k]) {
+                res = "HIT";
+                ckreply_n_hit[k]++;
+            } else if (n_prefix < ns[k]) {
+                res = "MISS";
+                ckreply_n_miss[k]++;
+            } else if (!searched && n_prefix > 0) {
+                res = "LIVE";
+                ckreply_n_live[k]++;
+            } else {
+                res = "UNUSABLE";
+                ckreply_n_unusable[k]++;
+            }
+            SLT_INF(slot, "[CKREPLY] %s checkpoint at %" PRId64 " %s: common prefix %" PRId64 " of %d prompt tokens, resumed from %" PRId64 " "
+                    "(%s so far: %zu hit, %zu live, %zu unusable, %zu miss)\n", names[k], ns[k], res, n_prefix,
+                    slot.task ? slot.task->n_tokens() : -1, used, names[k],
+                    ckreply_n_hit[k], ckreply_n_live[k], ckreply_n_unusable[k], ckreply_n_miss[k]);
+        }
+        slot.ckreply_pend_n = -1;
+        slot.ckreply_end_n  = -1;
+    }
+
+    // [CKPLAN] LLAMA_CKPT_PLAN (default ON; =0 restores the per-position rules): with message-start checkpoints on and a
+    // plain KV cache (not SJ-KVaRN), the checkpoints of one prompt read are planned before the read: the system-end pin,
+    // the last user and last assistant starts, the last LLAMA_CKPT_MSG_TAIL other message starts, and one per step
+    // (16K) in longer gaps. Each one is taken at the ubatch boundary at or before its target, so no ubatch is cut
+    // short; a resume from it re-reads less than one ubatch more than a checkpoint at the exact message start (GH #143).
+    static bool ckpt_sys_first_on() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_CKPT_SYS_FIRST");
+            return e == nullptr || *e == '\0' || atoi(e) != 0;
+        }();
+        return on;
+    }
+
+    static bool ckpt_plan_on() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_CKPT_PLAN");
+            return e == nullptr || *e == '\0' || atoi(e) != 0;
+        }();
+        return on;
+    }
+
     // [#240] exact = false: a plain grid checkpoint even when LLAMA_SJKVARN_EXACT_CKPT=1 (the long-prompt grid that keeps
     // rollbacks into the middle of a prompt reachable). force_sj_exact = true: always include LLAMA_STATE_SEQ_FLAGS_SJ_EXACT
     // when SJ-KVaRN is active (used for exact chat message-start checkpoints under LLAMA_CKPT_MSG).
@@ -8433,6 +9140,9 @@ private:
                     // for more than the ubatch that is already in flight
                     stop_warm_slots("new request", server_warm_stagger::STOP_NEW_REQUEST);
 
+                    // stop any idle GPU keep-warm kernel before slot selection / cache loads touch the GPU
+                    keep_warm_stop();
+
                     server_slot * slot = get_available_slot(task);
 
                     //
@@ -8700,6 +9410,7 @@ private:
                         break;
                     }
                     slot->bump_prompt_state();
+                    keep_warm_stop();
 
                     const int64_t t_start = ggml_time_us();
 
@@ -8769,6 +9480,8 @@ private:
                         queue_tasks.defer(std::move(task));
                         break;
                     }
+
+                    keep_warm_stop();
 
                     const int64_t t_start = ggml_time_us();
 
@@ -8903,6 +9616,7 @@ private:
                     }
 
                     // Erase token cache
+                    keep_warm_stop();
                     const size_t n_erased = slot->prompt.tokens.size();
 
                     slot->prompt_clear();
@@ -9113,6 +9827,7 @@ private:
     int64_t n_post_decode = 0;
     int64_t n_sampl       = 0;
     bool selfcommit_sync_held = false;
+    bool spec_ovl_win_active  = false;
     void selfcommit_sync_release() {
         if (selfcommit_sync_held) {
             llama_synchronize_hold(ctx_tgt, false);
@@ -9362,6 +10077,7 @@ private:
                     // when they sit at or above the new sealed end or on a group boundary (whole sealed
                     // groups can be dropped by seq_rm); the server creates them on boundaries.
                     const int64_t start = ggml_time_us();
+                    keep_warm_stop();
                     const int32_t result = llama_sj_kvarn_compress_idle_keep(ctx_tgt, slot.id, end, slot.sj_kvarn_keep_from);
                     if (result < 0) {
                         SLT_WRN(slot, "%s", "SJ-KVaRN idle compression failed\n");
@@ -9390,12 +10106,16 @@ private:
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
         {
-            bool all_idle = true;
+            bool all_idle       = true;
+            bool any_processing = false;
 
             for (auto & slot : slots) {
-                if (slot.is_processing() && !slot.audio_wait) {
-                    all_idle = false;
-                    break;
+                if (slot.is_processing()) {
+                    any_processing = true;
+                    if (!slot.audio_wait) {
+                        all_idle = false;
+                        break;
+                    }
                 }
             }
 
@@ -9404,9 +10124,17 @@ private:
 
                 metrics_flush_idle();
 
+                if (!any_processing && keep_warm_pending) {
+                    keep_warm_pending = false;
+                    keep_warm_start();
+                }
+
                 return; // skip further processing
 
             } else {
+                keep_warm_stop();
+                keep_warm_pending = true;
+
                 SRV_DBG("%s", "posting NEXT_RESPONSE\n");
 
                 server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
@@ -10473,6 +11201,9 @@ private:
 
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
                             const int n_prefix = n_past;
+                            // [CKREPLY] what the resume below used: a checkpoint search ran / the n_tokens restored
+                            bool    ckreply_searched = false;
+                            int64_t ckreply_used     = -1;
 
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
@@ -10569,6 +11300,7 @@ private:
                                 } else if (pos_min >= pos_min_thold || !live_ok) {
                                     // --cache-admission (default off): count the position-eligible checkpoints refused
                                     size_t n_ckpt_refused = 0;
+                                    ckreply_searched = true;
                                     // search for a context checkpoint
                                     const auto it = std::find_if(
                                         slot.prompt.checkpoints.rbegin(),
@@ -10648,7 +11380,12 @@ private:
                                             n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
                                             slot.prompt_checkpoint_restored = true;
                                             slot.loop_guard = {};
+                                            ckreply_used = it->n_tokens;
                                             SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024);
+                                            if (ckpt_msg_on()) {
+                                                SLT_INF(slot, "[CKMSG] resume from checkpoint at n_tokens = %" PRId64 " (common prefix %d, n_past = %d, %d prompt tokens)\n",
+                                                        it->n_tokens, n_prefix, n_past, slot.task->n_tokens());
+                                            }
                                             if (getenv("LLAMA_GH171_DIAG")) {
                                                 SLT_WRN(slot, "[GH171DIAG] restored checkpoint pos %d..%d n_tokens %" PRId64 " (n_prefix %d, n_past %d, pos_next %d, sj_end tgt %d dft %d, %zu ckpts) tgt mem %d..%d\n",
                                                         it->pos_min, it->pos_max, it->n_tokens, n_prefix, n_past, pos_next,
@@ -10672,6 +11409,10 @@ private:
                                         n_past = 0;
                                     }
                                 }
+                            }
+
+                            if (slot.ckreply_pend_n > 0 || slot.ckreply_end_n > 0) {
+                                ckreply_note_prefix(slot, n_prefix, ckreply_searched, ckreply_used); // [CKREPLY]
                             }
 
                             {
@@ -10963,8 +11704,11 @@ private:
                         queue_tasks.yield_to_queue([&]() {
                             mtmd_vram_swap swap;
                             const bool use_swap = mmproj_swap_hooks(swap);
+                            // [GH172] the image's own decode: this chunk plus everything after it in the prompt
+                            mmproj_rotate_prompt_left = (int64_t) slot.task->n_tokens() - (int64_t) cur_token_idx;
                             res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out,
                                     use_swap ? &swap : nullptr);
+                            mmproj_rotate_prompt_left = -1;
                         });
 
                         if (res != 0) {
@@ -11130,7 +11874,13 @@ private:
                         auto map_pos = [&](int64_t q) -> int64_t {
                             return (sj_align && !ckpt_msg_sj_exact) ? (int64_t) ckpt_target_floor(q) : q;
                         };
-                        const int32_t sys_end_raw = spans.first_system_end_pos();
+                        int32_t sys_end_raw = spans.first_system_end_pos();
+                        // [CKSYS] LLAMA_CKPT_SYS_FIRST (default ON; =0 disables): templates whose message markers cover only user and
+                        // assistant turns (e.g. Gemma 4) never report a system span, so the pin goes at the first marked message
+                        // start: what comes before it (system prompt, tools) is the part other chats share (GH #143, many tabs)
+                        if (sys_end_raw < 0 && ckpt_sys_first_on() && !spans.spans.empty() && spans.spans.front().valid()) {
+                            sys_end_raw = (int32_t) spans.spans.front().pos;
+                        }
                         if (sys_end_raw >= ckpt_msg_min_gap && sys_end_raw < n_task) {
                             const int64_t p = map_pos(sys_end_raw);
                             if (p >= ckpt_msg_min_gap && p < n_task) {
@@ -11169,9 +11919,90 @@ private:
                         }
                     }
 
+                    // [CKPLAN] the targets of this prompt read (position, kind), sorted, one per position; kind 0 sys-pin,
+                    // 1 last-user, 2 last-asst, 3 msg, 4 step. A target T is taken at the batch start S when S <= T < the
+                    // batch end, and the batch is ended at a ubatch boundary b when b <= T < b + n_ubatch, so the
+                    // checkpoint lands on the ubatch boundary at or before T. SJ-KVaRN keeps the per-position rules.
+                    const bool ckpt_plan = ckpt_msg && !sj_align && ckpt_plan_on() && eval_cache_end == 0; // eval-cache builder: old rules
+                    std::vector<std::pair<int64_t, int>> ckpt_plan_targets;
+                    if (do_checkpoint && ckpt_plan) {
+                        auto add_target = [&](int64_t p, int kind) {
+                            if (p > 0 && p < n_task) {
+                                ckpt_plan_targets.emplace_back(p, kind);
+                            }
+                        };
+                        add_target(ckpt_msg_sys_pin, 0);
+                        add_target(ckpt_msg_last_user, 1);
+                        add_target(ckpt_msg_last_asst, 2);
+                        for (int64_t p : ckpt_msg_starts) {
+                            add_target(p, 3);
+                        }
+                        // one step target per step tokens in a gap between the read start, the message targets and the end
+                        const int64_t plan_base = std::clamp<int64_t>((int64_t) slot.stats.n_prompt_cached, 0, ckpt_call0);
+                        std::vector<int64_t> anchors = { plan_base, n_task };
+                        for (const auto & t : ckpt_plan_targets) {
+                            if (t.first > plan_base) {
+                                anchors.push_back(t.first);
+                            }
+                        }
+                        std::sort(anchors.begin(), anchors.end());
+                        anchors.erase(std::unique(anchors.begin(), anchors.end()), anchors.end());
+                        if (ckpt_msg_step_gap > 0) {
+                            for (size_t i = 0; i + 1 < anchors.size(); ++i) {
+                                for (int64_t q = anchors[i] + ckpt_msg_step_gap; q + ckpt_msg_min_gap < anchors[i + 1]; q += ckpt_msg_step_gap) {
+                                    add_target(q, 4);
+                                }
+                            }
+                        }
+                        // a cold read cannot take a target inside its first ubatch (that checkpoint would be at 0)
+                        if (plan_base == 0) {
+                            ckpt_plan_targets.erase(std::remove_if(ckpt_plan_targets.begin(), ckpt_plan_targets.end(),
+                                    [&](const auto & t) { return t.first < n_ubatch; }), ckpt_plan_targets.end());
+                        }
+                        // one target per position, the lowest kind wins
+                        std::sort(ckpt_plan_targets.begin(), ckpt_plan_targets.end());
+                        ckpt_plan_targets.erase(std::unique(ckpt_plan_targets.begin(), ckpt_plan_targets.end(),
+                                [](const auto & a, const auto & b) { return a.first == b.first; }), ckpt_plan_targets.end());
+                        if (slot.ckpt_plan_logged_task != slot.task->id) {
+                            slot.ckpt_plan_logged_task = slot.task->id;
+                            int n_kind[5] = {0, 0, 0, 0, 0};
+                            for (const auto & t : ckpt_plan_targets) {
+                                n_kind[t.second]++;
+                            }
+                            SLT_INF(slot, "[CKPLAN] prompt %" PRId64 " tokens read from %" PRId64 ": %zu planned checkpoints "
+                                    "(sys-pin %d, last-user %d, last-asst %d, msg %d, step %d) at ubatch %d boundaries (LLAMA_CKPT_PLAN=0 disables)\n",
+                                    n_task, plan_base, ckpt_plan_targets.size(), n_kind[0], n_kind[1], n_kind[2], n_kind[3], n_kind[4], n_ubatch);
+                        }
+                    }
+                    static const char * const ckpt_plan_names[5] = { "sys-pin", "last-user", "last-asst", "msg", "step" };
+                    // the first target in [lo, hi) with the lowest kind, or -1
+                    auto ckpt_plan_hit = [&](int64_t lo, int64_t hi) -> int {
+                        int kind = -1;
+                        for (auto it = std::lower_bound(ckpt_plan_targets.begin(), ckpt_plan_targets.end(), std::make_pair(lo, -1));
+                                it != ckpt_plan_targets.end() && it->first < hi; ++it) {
+                            if (kind < 0 || it->second < kind) {
+                                kind = it->second;
+                            }
+                        }
+                        return kind;
+                    };
+
                     auto ckpt_msg_has_existing = [&](int64_t pos) -> bool {
                         for (const auto & cp : slot.prompt.checkpoints) {
                             if (cp.n_tokens == pos && !cp.empty()) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+
+                    // [CKREPLY] a tail rung: prompt end minus one of ckpt_tail_offsets() (LLAMA_CKPT_TAIL / LLAMA_CKPT_REPLY)
+                    auto ckpt_tail_spot = [&](int64_t pos) -> bool {
+                        if (pos <= 0 || pos >= n_task || pos < ckpt_msg_min_gap) {
+                            return false;
+                        }
+                        for (int64_t off : ckpt_tail_offsets()) {
+                            if (pos + off == n_task) {
                                 return true;
                             }
                         }
@@ -11234,6 +12065,10 @@ private:
                             out_branch      = true;
                             out_force_exact = ckpt_msg_sj_exact;
                             return "msg";
+                        }
+                        if (ckpt_tail_spot(pos)) {
+                            out_force_exact = ckpt_msg_sj_exact; // [CKREPLY] exact under SJ-KVaRN: no grid snap
+                            return "tail";
                         }
                         const bool exact_spot = sj_align && sj_exact_spot(pos);
                         if (sj_align && !exact_spot && sj_kvarn_ckpt_floor((llama_pos) pos) != pos) {
@@ -11333,7 +12168,16 @@ private:
                             break;
                         }
 
-                        if (do_checkpoint && ckpt_msg) {
+                        if (do_checkpoint && ckpt_plan) {
+                            // [CKPLAN] end the batch only at a ubatch boundary with a target in the ubatch that starts
+                            // there, or at the near-end spots (4 + n_ubatch and 4 tokens before the end)
+                            const int64_t pos = slot.prompt.n_tokens();
+                            if (pos > 0 && pos < n_task &&
+                                    ((batch.size() % n_ubatch == 0 && ckpt_plan_hit(pos, pos + n_ubatch) >= 0) ||
+                                     ckpt_msg_is_end_spot(pos) || ckpt_tail_spot(pos)) && !ckpt_msg_has_existing(pos)) {
+                                break;
+                            }
+                        } else if (do_checkpoint && ckpt_msg) {
                             const int64_t pos = slot.prompt.n_tokens();
                             bool spot_pinned = false, spot_branch = false, spot_force_exact = false;
                             const char * spot_reason = ckpt_msg_classify(pos, ckpt_msg_last_loop, ckpt_msg_last_msg_loop,
@@ -11495,7 +12339,25 @@ private:
                     bool ckpt_msg_pinned = false;
                     bool ckpt_msg_branch = false;
                     if (ckpt_msg) {
-                        if (do_checkpoint) {
+                        if (do_checkpoint && ckpt_plan) {
+                            // [CKPLAN] a target inside this batch is taken at its start (the batch was ended at the
+                            // ubatch boundary before any later target)
+                            const int kind = n_tokens_start > 0 ? ckpt_plan_hit(n_tokens_start, slot.prompt.n_tokens()) : -1;
+                            if (kind >= 0) {
+                                ckpt_msg_reason = ckpt_plan_names[kind];
+                                ckpt_msg_pinned = kind == 0;
+                                ckpt_msg_branch = kind <= 3;
+                            } else if (ckpt_msg_is_end_spot(n_tokens_start)) {
+                                ckpt_msg_reason = "end";
+                            } else if (ckpt_tail_spot(n_tokens_start)) {
+                                ckpt_msg_reason = "tail"; // [CKREPLY]
+                            }
+                            if (ckpt_msg_reason == nullptr && near_prompt_end && n_tokens_start > 0 &&
+                                    (ckpt_msg_last_existing < 0 || n_tokens_start > ckpt_msg_last_existing)) {
+                                ckpt_msg_reason = "end";
+                            }
+                            do_checkpoint = ckpt_msg_reason != nullptr;
+                        } else if (do_checkpoint) {
                             ckpt_msg_reason = ckpt_msg_classify(n_tokens_start, ckpt_msg_last_existing, ckpt_msg_last_msg_existing,
                                     /*include_near_end=*/ true, ckpt_msg_pinned, ckpt_msg_branch, ckpt_force_sj_exact);
                             if (ckpt_msg_reason == nullptr && !sj_align && near_prompt_end && n_tokens_start > 0 &&
@@ -11506,6 +12368,8 @@ private:
                             if (sj_align && !ckpt_force_sj_exact && !sj_exact_spot(n_tokens_start)) {
                                 ckpt_exact = false;
                             }
+                        }
+                        {
                             if (do_checkpoint) {
                                 for (auto & cp : slot.prompt.checkpoints) {
                                     if (cp.n_tokens == n_tokens_start && !cp.empty()) {
@@ -11570,6 +12434,13 @@ private:
                             }
                             if (ckpt_msg_branch) {
                                 slot.prompt.checkpoints.back().branch = true;
+                            }
+                            if (ckpt_msg_reason != nullptr && strcmp(ckpt_msg_reason, "tail") == 0) {
+                                static std::atomic<bool> tail_logged{false};
+                                if (!tail_logged.exchange(true)) {
+                                    SLT_WRN(slot, "[CKREPLY] tail checkpoint ENGAGED: first rung at n_tokens = %" PRId64 " of %" PRId64 "\n",
+                                            slot.prompt.checkpoints.back().n_tokens, n_task);
+                                }
                             }
                             SLT_INF(slot, "[CKMSG] created checkpoint at n_tokens = %" PRId64 " (reason = %s, exact = %d, pinned = %d, total = %zu/%d)\n",
                                     slot.prompt.checkpoints.back().n_tokens,
@@ -11954,11 +12825,13 @@ private:
                     }
                 }
                 llama_set_next_decode_phase(ctx_tgt, batch_phase);
+                mmproj_rotate_prompt_left = -1; // [GH172]
                 // [SPLITOVL] a single-slot verify longer than the first window runs as pipelined windows
                 // (verify rows only: a prompt chunk keeps its ubatch size)
                 const bool ovl_win = split_ovl_window > 0 && batch_phase == LLAMA_DECODE_PHASE_GENERATION &&
                     n_view > split_ovl_window && server_view_one_seq(batch.view) &&
                     llama_split_overlap_set_window(ctx_tgt, split_ovl_window);
+                spec_ovl_win_active = ovl_win;
                 if (batch_phase == LLAMA_DECODE_PHASE_PROMPT) {
                     // fork PPLAN: the prompt rows later calls add (the rest of this batch + each slot's unread prompt),
                     // so the context sizes its compute buffers once for the depth the prompt reaches
@@ -11971,6 +12844,8 @@ private:
                         }
                     }
                     llama_set_next_prompt_rows(ctx_tgt, (int32_t) std::min<int64_t>(INT32_MAX, rows_after + unread));
+                    // [GH172] --mmproj-rotate-min-tokens: what this decode and the later ones still have to read
+                    mmproj_rotate_prompt_left = (int64_t) n_view + rows_after + unread;
                 }
                 // [V082-TOOLSAMP] Sync upcoming speculative linear verify drafts to multi-row GPU penalties samplers
                 for (auto & slot : slots) {
@@ -11985,6 +12860,7 @@ private:
                     }
                 }
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                mmproj_rotate_prompt_left = -1; // [GH172] only valid inside the decode above
                 if (ret == 0 && (spec_tree1seq || spec_q4s_tree)) {
                     batch.tree1seq_hide(off, (llama_seq_id) params_base.n_parallel);
                 }
@@ -12912,6 +13788,11 @@ private:
 
                 GGML_ASSERT(slot.task->need_sampling());
 
+                // [CKREPLY] prompt-end checkpoint: the memory holds exactly the prompt here
+                if (ckpt_reply_on() && ckreply_take(slot, "prompt-end")) {
+                    slot.ckreply_pend_n = slot.prompt.n_tokens();
+                }
+
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
 
@@ -12998,6 +13879,9 @@ private:
                 selfcommit_sync_release();
                 slot.print_timings();
                 send_final_response(slot);
+                if (ckpt_reply_on() && ckreply_take(slot, "reply-end")) { // [CKREPLY] after the response is out
+                    slot.ckreply_end_n = slot.prompt.n_tokens();
+                }
                 slot.release();
 
                 return;
@@ -13108,14 +13992,27 @@ private:
                                     }
                                 }
                             }
+                            const bool use_dev_accept = llama_spec_dev_accept_is_enabled() && !spec_ovl_win_active;
+                            if (use_dev_accept && synth_probs.empty()) {
+                                static bool logged_dev_accept = false;
+                                if (!logged_dev_accept) {
+                                    logged_dev_accept = true;
+                                    SRV_INF("%s", "[DEVACCEPT] coalesced speculative verify accept ENGAGED (LLAMA_SPEC_DEV_ACCEPT=1)\n");
+                                }
+                            }
                             accepted = !synth_probs.empty()
                                 ? server_sample_and_accept_synth(
                                         slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                                         synth_probs, slot.spec_synth_rng, slot.spec_is_replay)
                                 : ((slot.spec_draft_q.empty() || common_sampler_rtb_hash_enabled())
-                                    ? common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop)
-                                    : common_sampler_sample_and_accept_n_pq(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
-                                            slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, is_stop));
+                                    ? (use_dev_accept
+                                        ? common_sampler_sample_and_accept_dev(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop)
+                                        : common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop))
+                                    : (use_dev_accept
+                                        ? common_sampler_sample_and_accept_dev_pq(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
+                                                slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, is_stop)
+                                        : common_sampler_sample_and_accept_n_pq(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
+                                                slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, is_stop)));
                             slot.spec_n_nat = accepted.size();
                             slot.spec_forced = server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, slot.spec_draft, accepted);
                         }
@@ -13337,6 +14234,7 @@ private:
 
                         const int64_t t_restore0 = ggml_time_us();
 
+                        selfcommit_sync_release();
                         GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
                         if (slot.ctx_dft) {
@@ -13634,6 +14532,9 @@ private:
                 if (!process_token(result, slot, i + 1 == ids.size())) {
                     slot.print_timings();
                     send_final_response(slot);
+                    if (ckpt_reply_on() && ckreply_take(slot, "reply-end")) { // [CKREPLY] after the response is out
+                        slot.ckreply_end_n = slot.prompt.n_tokens();
+                    }
                     slot.release();
 
                     return;
@@ -14062,6 +14963,7 @@ void server_context::start_loop() {
 
     // the loop returns on shutdown: keep the cached conversations for the next run
     if (!impl->sleeping) {
+        impl->keep_warm_stop(); // no warm kernel beside the prompt-cache copies
         impl->prompt_cache_flush();
     }
 }

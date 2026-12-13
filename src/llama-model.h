@@ -8,6 +8,7 @@
 #include "llama-vocab.h"
 #include "llama-d1.h"
 
+#include "ggml-cpp.h"
 #include <map>
 #include <atomic>
 #include <memory>
@@ -123,7 +124,7 @@ enum llm_type {
     LLM_TYPE_10B_128x3_66B,
     LLM_TYPE_57B_A14B,
     LLM_TYPE_816B_A42B,
-    LLM_TYPE_78B_A3_5B,  // Kolibri1
+    LLM_TYPE_78B_A3_5B,  // Bienenelfe1
     LLM_TYPE_17B_16E, // llama4 Scout
     LLM_TYPE_17B_128E, // llama4 Maverick
     LLM_TYPE_A13B,
@@ -306,6 +307,8 @@ struct llama_layer {
     struct ggml_tensor * attn_post_norm  = nullptr;
     struct ggml_tensor * ffn_sub_norm    = nullptr;
     struct ggml_tensor * attn_norm_cross = nullptr;
+    struct ggml_tensor * attn_q_norm_cross = nullptr;
+    struct ggml_tensor * attn_k_norm_cross = nullptr;
     struct ggml_tensor * attn_norm_enc   = nullptr;
     struct ggml_tensor * ssm_norm        = nullptr;
     struct ggml_tensor * ssm_dt_norm     = nullptr;
@@ -413,6 +416,9 @@ struct llama_layer {
     // ff MoE norms around the experts, in latent space
     struct ggml_tensor * ffn_pre_exp_norm  = nullptr;
     struct ggml_tensor * ffn_post_exp_norm = nullptr;
+
+    // ff shared expert output norm
+    struct ggml_tensor * ffn_post_shexp_norm = nullptr;
 
     // norm preserving residual coefficients
     struct ggml_tensor * attn_resid_alpha = nullptr;
@@ -785,6 +791,16 @@ struct llama_layer {
     struct llama_layer_switch_lora switch_lora;
 };
 
+// HYDRA (llama-hydra.h): the data-parallel layers of the policy and the second weight copy their rows run with
+struct llama_hydra_cfg {
+    bool on = false;
+    std::vector<uint8_t> dp;                              // per layer: 1 = data-parallel
+    std::unordered_set<const struct ggml_tensor *> twins; // the copy of every DP-layer weight that lives on card 1 (the originals sit on card 0)
+    std::vector<llama_layer> twin_layers;                 // per layer (DP layers only): layers[il] with every weight swapped for its twin
+    ggml_context_ptr         twin_ctx;
+    ggml_backend_buffer_ptr  twin_buf;
+};
+
 struct llama_device {
     bool is_meta;
 
@@ -795,13 +811,50 @@ struct llama_meta_device_get_split_state_userdata {
     size_t                     n_devices;
     const struct llama_model * model;
     bool                       sj_kvarn = false;
+    bool                       sjkv_heads_veto = false; // the default head split is off for this load (see llama_tsplit_sjkv_heads_enabled)
+    bool                       mtp_sjkv_heads_veto = false; // built-in MTP nextn head split is off for this load without vetoing the trunk
+    // Latched LLAMA_TSPLIT_HALF_SYNC decision for this model instance:
+    // -1 = unchecked, 0 = off/ineligible, 1 = active (immutable across weights and caches).
+    mutable int                half_sync_state = -1;
 };
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
 
-// LLAMA_TSPLIT_SJKV_HEADS=1 (opt-in, -sm tensor + SJ-KVaRN): split the full-attention layers and their SJ-KVaRN cache
-// (ring K/V and the sealed body) by whole KV heads instead of running that attention replicated on every device
-bool llama_tsplit_sjkv_heads_enabled();
+// LLAMA_TSPLIT_SJKV_HEADS (-sm tensor + SJ-KVaRN): split the attention layers and their SJ-KVaRN cache (ring K/V and the
+// sealed body) by whole KV heads instead of running that attention replicated on every device. Default: on for Qwen 3.5
+// and Gemma 4 (and its assistant drafter), opt-in (=1) for other supported arches; =0 is the kill switch.
+int  llama_tsplit_sjkv_heads_env(); // -1 = unset (arch default), 0 = explicit off, 1 = explicit on
+bool llama_tsplit_sjkv_heads_enabled(const llama_model & model);
+bool llama_tsplit_sjkv_heads_explicit(); // LLAMA_TSPLIT_SJKV_HEADS=1 set by the user
+bool llama_tsplit_sjkv_heads_arch_supported(llm_arch arch);
+
+// LLAMA_TSPLIT_MTP_SJKV_HEADS (-sm tensor + SJ-KVaRN built-in MTP nextn layers): split the built-in MTP drafter's
+// attention and SJ-KVaRN cache by whole KV heads alongside the trunk. Default: on for Qwen 3.5 when trunk head-split
+// is active; =0 is the kill switch (MTP stays replicated while trunk stays split); =1 opts in for other supported
+// arches with built-in nextn layers. External -md drafters and Gemma 4 assistant are never affected.
+int  llama_tsplit_mtp_sjkv_heads_env(); // -1 = unset (arch default), 0 = explicit off, 1 = explicit on
+bool llama_tsplit_mtp_sjkv_heads_enabled(const llama_model & model);
+bool llama_tsplit_mtp_sjkv_heads_explicit(); // LLAMA_TSPLIT_MTP_SJKV_HEADS=1 set by the user
+
+// LLAMA_TSPLIT_HALF_SYNC=1 (opt-in, default off): on Qwen3.5 Dense (-sm tensor), replicate
+// Attention + GDN weights and KV/GDN caches identically on every GPU (0 AllReduce after
+// Attention/GDN) while keeping dense FFN split (1 AllReduce/layer after ffn_down -> 128 -> 64 syncs).
+// LLAMA_TSPLIT_HALF_SYNC=1 takes precedence over the default SJ-KVaRN head split (load_tensors turns the head split off
+// for that load); sjkv_heads_on is the effective head-split decision, true only when LLAMA_TSPLIT_SJKV_HEADS=1 forces it.
+// Returns nullptr when eligible, else a static human-readable reason string.
+const char * llama_tsplit_half_sync_check(
+    llm_arch arch,
+    size_t   n_devices,
+    bool     mix_enabled,
+    int64_t  n_ff_par,
+    uint32_t n_layer_loop_slots,
+    bool     sjkv_heads_on,
+    bool     exact_on,
+    size_t   est_per_card_weight_bytes,
+    size_t   min_dev_total_bytes);
+
+// Returns true iff `tensor_name` stays tensor-split (FFN / output head) under LLAMA_TSPLIT_HALF_SYNC=1.
+bool llama_tsplit_half_sync_keep_split(const std::string & tensor_name);
 
 struct llama_prec_policy {
     // the key is the weight tensor `res->src[0]`, stores the recommended accumulation type of the op
@@ -1047,6 +1100,7 @@ struct llama_model {
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
 
     // dspark
+    struct ggml_tensor * fc_norm = nullptr;
     struct ggml_tensor * dspark_markov_w1   = nullptr;
     struct ggml_tensor * dspark_markov_w2   = nullptr;
     struct ggml_tensor * dspark_markov_w2_s = nullptr;
@@ -1148,6 +1202,14 @@ struct llama_model {
     // list of devices used in this model
     std::vector<llama_device> devices;
 
+    // the model files memory mapped in host memory
+    struct mapping {
+        std::string  path;
+        const void * addr;
+        size_t       size;
+    };
+    std::vector<mapping> get_mappings() const;
+
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
 
@@ -1171,6 +1233,9 @@ struct llama_model {
 
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
+
+    // HYDRA (LLAMA_TSPLIT_HYDRA), see llama-hydra.h
+    llama_hydra_cfg hydra;
 
     int64_t t_load_us  = 0;
     int64_t t_start_us = 0;
@@ -1202,7 +1267,9 @@ struct llama_model {
     // fork (LOOPQ): cache slots that repeat physical layers (looped core); -ngl counts physical layers, see n_gpu_layers()
     uint32_t n_layer_loop_slots = 0;
     llama_split_mode split_mode() const;
+    llama_load_mode  load_mode()  const;
     bool no_alloc() const;
+    bool no_host()  const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
@@ -1278,6 +1345,10 @@ struct llama_model {
     // core layer). -sm layer splits the devices over the physical layers and puts each repeat slot (KV, graph) on the
     // device of the layer it repeats; read in load_tensors, after load_arch_hparams.
     virtual int32_t layer_weight_slot(int32_t il) const { return il; }
+    // fork (LOOPSPLIT): while >= 0, create_tensor places block create_bid_from's weights on block create_bid_to's device
+    // (a looped file's MTP block loads under its file index, which is also the first pass slot, but runs at slot n_layer)
+    int32_t create_bid_from = -1;
+    int32_t create_bid_to   = -1;
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
 
     // optional, runs after the scale pass
@@ -1351,6 +1422,11 @@ struct llama_model_base : public llama_model {
     void load_vocab  (llama_model_loader & ml) override;
     bool load_tensors(llama_model_loader & ml) override;
     void load_prec_policy(llama_model_loader & ml);
+
+    // HYDRA (llama-hydra.cpp): read the policy before the buffers are allocated; make the card-1 weight copies after the load
+    void hydra_setup();
+    void hydra_make_twins();
+    void hydra_pick_auto(const std::string & spec, std::vector<uint8_t> & dp);
 
     // model must define these
     void load_arch_hparams(llama_model_loader & ml) override = 0;

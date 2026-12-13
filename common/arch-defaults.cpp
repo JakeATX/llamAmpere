@@ -188,6 +188,7 @@ R"ARCHJSON(
       "env_on": [
         {"env": "GGML_CUDA_Q4P_GDNG",                 "off": "0",    "why": "fused GDN gate projection (default ON in code)"},
         {"env": "GGML_CUDA_Q4P_QKNR",                 "off": "0",    "why": "fused QK norm + RoPE (default ON in code)"},
+        {"env": "GGML_CUDA_AI65NL_SK_MAX",            "off": "4",    "why": "AI65NL bm64 split-K capped at 2 = deterministic atomic sum, same-seed runs repeat (default in code)"},
         {"env": "LLAMA_SPEC_COPY_FIRST_INDEX",        "off": "0",    "why": "flat 2-token bigram index for copy-first src=all (default ON in code)"},
         {"env": "LLAMA_Q4S_WIN_TOPK_REARM",           "off": "0",    "why": "re-arm GPU top-K after think-block close under LLAMA_Q4S_WIN=1 (default ON in code)"},
         {"env": "LLAMA_PLE_HINT",                     "off": "0",    "why": "early async PLE page prefetch when falling back to on-demand disk reads (no-op when RAM-resident)"},
@@ -201,9 +202,28 @@ R"ARCHJSON(
         {"env": "LLAMA_INK_STREAM_DIRECT",            "off": "0",    "why": "direct H2D streamed expert copies from page-locked host memory on small cards (default ON for qwen4exp)"},
         {"env": "LLAMA_MTP_KEEP_GPU",                 "off": "0",    "why": "keep MTP nextn layer on GPU under --cpu-moe / small-card fit (default ON)"}
       ],
+      "env_exceptions": [
+        {"env": "LLAMA_UB_SMALL_CARD_CAP", "value": "0", "setter": "spec-defaults.cpp", "by": "MTPSHORT",
+         "when": "1 slot, slot context <= LLAMA_QWEN4_MTP_CTX_MAX (163840), 24 GB class, DFlash 2 companion beside the model, variable unset",
+         "why": "the gated MTPSHORT config is built-in MTP + ub 4096 (G15a/G17/G19/G21 vs v0.8.2.2/v0.8.2.3, strict mb confirmed by G23d-f); with ~5 GB free after weights the free-MiB cap cuts the ub ladder ceiling to 2048; logged at boot; LLAMA_QWEN4_MTP_CTX_MAX=0 turns MTPSHORT off"},
+        {"env": "LLAMA_UB_SMALL_CARD_CAP", "value": "0", "setter": "spec-defaults.cpp", "by": "MTPUB",
+         "when": "auto-picked 1-slot built-in MTP (any qwen4exp file with an MTP head, gated on Qwen4-35B-A3B 24gb_hq only), no DFlash 2 companion beside the model, -c given and <= LLAMA_QWEN4_MTP_CTX_MAX (163840), one 24 GB-class GPU, variable unset",
+         "why": "same ub 4096 ceiling as MTPSHORT so prompt speed does not depend on the companion file (G23 model_only dir ub 2048 vs MTPSHORT 4096: prefill ~+9%); gate G23d/G23f/G23e; logged at boot; LLAMA_QWEN4_MTP_CTX_MAX=0 turns it off"},
+        {"env": "LLAMA_UB_SMALL_CARD_CAP", "value": "0", "setter": "spec-defaults.cpp", "by": "DF2UBCTX",
+         "when": "opt-in only: LLAMA_QWEN4_DF2_UB_CTX_MAX set and slot context <= it, variable unset",
+         "why": "flag-off DF2UBCTX keeps ub 4096 with DFlash 2 at short slot contexts; logged at boot"}
+      ],
+)ARCHJSON",
+R"ARCHJSON(
       "apply_env": [
+        {"env": "GGML_CUDA_Q4P_MU_LID_FAST", "value": "1", "why": "MTPLIM L1 multi-user lightning indexer, rounding-level differences only (mode=2 check 0 mismatches at 1e-4 rel); flag-only gate Taichi 3090 300 W: 4u100K +14.35%, 4u32K +9.24%, 1u +0.32%; L12 (with HC_PREFILL_MIN_T=128) 2u..8u +3.5..+13.0% (=0 kill switch)"},
         {"env": "GGML_CUDA_Q4P_HC",                   "value": "1",    "why": "fused HC projection kernels (exact with HC_EXACT=1)"},
         {"env": "GGML_CUDA_Q4P_HC_EXACT",             "value": "1",    "why": "bit-exact HC accumulation"},
+        {"env": "GGML_CUDA_P35_HC_DOWN",              "value": "3",    "why": "decode hc down: 4-warp staging + 128-thread finish, 2 rows per warp, bit-identical (=0 kill switch, =1 4 rows per warp; PROF35 G01 +3.2% with AI65PF+RBAN, G02 mode 3 +1.0% more, drafter-on flat)"},
+        {"env": "GGML_CUDA_P35_AI65PF",               "value": "1",    "why": "T=1 dense dp4a matvec weight prefetch before LUT/WHT, bit-identical (=0 kill switch)"},
+        {"env": "LLAMA_P35_RBAN",                     "value": "1",    "why": "direct-index think-start ban after the answer reserve, same tokens banned (=0 kill switch)"},
+        {"env": "LLAMA_SAMPLER_RESERVE_KEEP",         "value": "1",    "why": "skip the scheduler reserve when a new sampler chain has the reserved composition, same output (=0 kill switch; PROF35 G05 3090 Ti 350 W 6-seed paired 100K +0.14% / 32K +0.26%, text identical)"},
+        {"env": "LLAMA_P35_SAMPSIG",                  "value": "1",    "why": "no reserve when the server drops the GPU top-K sampler at the think close, same output (=0 kill switch; needs RESERVE_KEEP)"},
         {"env": "GGML_CUDA_Q4P_EW",                   "value": "1",    "why": "fused elementwise decode ops"},
         {"env": "GGML_CUDA_Q4F_GDN_NORM",             "value": "1",    "why": "fused NC=4 GDN gated-RMSNorm epilogue + streaming state I/O"},
         {"env": "GGML_CUDA_Q4F_MTP_HC",               "value": "1",    "why": "fused Q5_K MTP draft HC projection"},
@@ -238,6 +258,7 @@ R"ARCHJSON(
         {"env": "LLAMA_Q4S_WIN",                      "value": "1",    "single_slot": true, "why": "single-split MTP draft/verify window + SELFCOMMIT (-np 1 only)"},
         {"env": "LLAMA_TOPK_PLAIN",                   "value": "0",    "why": "keep plain no-draft decode fast under LLAMA_Q4S_WIN=1"},
         {"env": "LLAMA_NK_KV_PAD",                    "value": "4096", "single_slot": true, "why": "coarser deep-context n_kv padding step (-np 1 only; preserves Q4P_MU guard on multi-slot)"},
+        {"env": "LLAMA_NK_KV_PAD_MIN",                "value": "0",    "single_slot": true, "why": "SHORTCTX35: use the coarse n_kv pad from the first decode step, not only above 4,096 cells, so short chats do not rebuild every per-width graph at each 256-cell crossing (=4096 restores the old floor)"},
         {"env": "GGML_CUDA_MTP_DRAFT_FAST",           "value": "1",    "why": "fused MTP draft head + sampling kernel"},
         {"env": "LLAMA_MTP_DEVICE_FEEDBACK",          "value": "1",    "single_slot": true, "why": "device-side MTP hidden state feedback (-np 1 only)"},
         {"env": "LLAMA_MTP_PIPELINE",                 "value": "0",    "single_slot": true, "why": "keep sequential device feedback under PIPESTOP; LLAMA_MTP_PIPELINE=1 opt-in"},
@@ -265,6 +286,54 @@ R"ARCHJSON(
                   "evidence": "v0.8.2 small-card Qwen4 presets (8/10/12qwen4 by card)"}
       },
       "best_note": "qwen4exp Super-Stack Wave 7.0 defaults wired (Wave 4 3090 Ti 350 W 6-seed ABBA 100K: 242.97 vs 148.05 tok/s, +64.1%; Wave 6 adds native AmpInt+ Q4_AI4_FAST/HC_AIPREP/MOE_GLU + 0-ULP Q4_AI65_GLU + live LLAMA_DRAFT_HOT_AI + auto LLAMA_PLE_HINT + PLERAM hugepage guard; Wave 7.0 adds 0-ULP GGML_CUDA_Q4_GDNG_BF16 + >24,576 pools / >196K auto deep-ctx QSA/LID threshold)"
+    },
+)ARCHJSON",
+R"ARCHJSON(
+    {
+      "name": "Nanbeige4.3-3B (looped dense)",
+      "arch": ["nanbeige"],
+      "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
+             "why": "generic 24 GB ceiling (same as with no row; no Nanbeige ub sweep yet)"},
+      "lean_prompt": {"24g": "auto", "small": "auto", "why": "dense: the MoE-only rule never fires (same as with no row)"},
+      "kv": {"type_k": "f16", "type_v": "f16", "why": "engine default (no Nanbeige KV pick yet; SJ-KVaRN 4/4 needs D128 support, row SJKV-D128)"},
+      "spec": {"type": "draft-dflash", "model": "Nanbeige4.3-3B-DFlash2-BF16.gguf",
+               "model_alt": ["Nanbeige4.3-3B-Dflash2-BF16.gguf", "Nanbeige4.3-3B-DFlash2-Q8_0.gguf", "Nanbeige4.3-3B-Dflash2-Q8_0.gguf"],
+               "ngl": 99, "min_gpu_mib": 23552, "single_slot": true, "kill_env": "LLAMA_NANBEIGE_DFLASH2",
+               "why": "Jake 12-10 'make nanbiege draft on by default': DFlash 2 drafter beside the model at one slot (the hybrid 4-gram relay rides on it); same as -md <file> --spec-type draft-dflash -ngld 99 (NANBEIGE SPEED3 rental, q8_0 KV + Q8_TC, 100K, 2 seeds: tok/round 3.40 / 2.82, accept 0.651 / 0.592; f16-KV default config gated by ADGATE); 24 GB class only, like the qwen4exp companion (small cards not measured); LLAMA_NANBEIGE_DFLASH2=0 turns it off"},
+      "parallel": 1,
+      "env_on": [],
+      "apply_env": [],
+      "watch": [
+        {"env": "GGML_CUDA_FATTN_Q8_TC", "why": "head-128 q8_0/q4_0 KV decode tensor-core kernel: default-on decision with Jake (Q8TC_DEFAULT_DECISION)"},
+        {"env": "LLAMA_ATTN_ROT_DEFAULT", "why": "upstream-style KV rotation for plain quantized KV: default decision with Jake (KV_ROTATION_DEFAULT_DECISION)"}
+      ],
+      "best": {"24g": null, "small": null},
+      "best_note": "not frozen yet: take the NANBEIGE auto-drafter speed gate config"
+    },
+)ARCHJSON",
+R"ARCHJSON(
+    {
+      "name": "Gemma 4 31B",
+      "arch": ["gemma4"],
+      "shape": {"n_layer": 60, "n_embd": 5376},
+      "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
+             "why": "generic 24 GB ceiling (same as with no row; no Gemma ub sweep yet); REL083 105.4 tok/s screen ran it"},
+      "lean_prompt": {"24g": "auto", "small": "auto", "why": "dense: the MoE-only rule never fires (same as with no row)"},
+      "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4",
+             "why": "GEMDEF engine default at one slot, 31B file (arg.cpp common_ink_kv44_default, LLAMA_INK_KV44=0 = F16; q8_0 SJ tail = LLAMA_SJKVARN_GEMMA_Q8TAIL): plain run F16 x 4 slots spilled 19/61 layers, 14.1 tok/s; -np 1 SJ 4/4 105.4 tok/s, accept 0.74 (REL083 screen, HOME 3090 Ti 350 W, IQ4_XS, 32K, chat temp 1, 1 run, 512 tok)"},
+      "spec": {"type": "draft-mtp", "model": "mtp-gemma-4-31B-it.gguf",
+               "model_alt": ["mtp-gemma-4-31B-it-Q8_0.gguf", "mtp-gemma-4-31B-it-BF16.gguf", "mtp-gemma-4-31B-it-Q4_0.gguf"],
+               "min_gpu_mib": 23552, "single_slot": true, "same_shape": true, "kill_env": "LLAMA_GEMMA4_MTP",
+               "why": "GEMDEF: the gemma4-assistant MTP drafter beside the model at one slot, same as -md <file> (type auto-detected from its metadata); 31B file only (shape), 24 GB class; LLAMA_GEMMA4_MTP=0 or --spec-type none turns it off"},
+      "spec_note": "gemma4-assistant drafter shares the trunk KV (no draft window); under -sm tensor it must be fully offloaded for the SJ-KVaRN head split (common.cpp common_sjkv_heads_veto)",
+      "parallel": 1,
+      "fit_target_mib": 1024,
+      "fit_why": "COORD 12-11 headed line (total - 1,024 MiB): with the 300 MiB headless floor the one-slot default fit 213,248 ctx and peaked at 23,946 MiB (HOME 3090 Ti); --fit-target or -c overrides",
+      "env_on": [],
+      "apply_env": [],
+      "watch": [],
+      "best": {"24g": null, "small": null},
+      "best_note": "one slot (server.cpp, LLAMA_GEMMA4_ONE_SLOT=0 keeps 4 auto slots) + SJ-KVaRN 4/4 + MTP drafter; not frozen until a Gemma speed gate"
     }
   ]
 }
@@ -384,6 +453,43 @@ bool common_arch_shape(const std::string & arch, int32_t & n_layer, int32_t & n_
     n_embd  = (*row)["shape"].value("n_embd", 0);
     name    = row->value("name", arch);
     return n_layer > 0 && n_embd > 0;
+}
+
+bool common_arch_model_matches_shape(const std::string & arch, const std::string & model_path) {
+    int32_t n_layer = 0, n_embd = 0;
+    std::string name;
+    if (arch.empty() || !common_arch_shape(arch, n_layer, n_embd, name)) {
+        return false;
+    }
+    const common_gguf_info info = common_get_gguf_info(model_path);
+    return info.arch == arch && (int32_t) info.n_layer == n_layer;
+}
+
+bool common_gemma4_one_slot_default(const common_params & params) {
+    if (params.model.path.empty() || params.embedding || params.kv_stream_arena_mib != 0 ||
+            !common_arch_model_matches_shape("gemma4", params.model.path)) {
+        return false;
+    }
+    // server auto slots: -1 before tools/server/server.cpp resolves them, or the 4 it picked before the model path was
+    // known (-hf download); a 4 from -np or LLAMA_ARG_N_PARALLEL is the user's
+    const bool auto_slots = params.n_parallel < 0 ||
+            (params.n_parallel == common_params::n_parallel_auto_slots && !params.n_parallel_explicit &&
+             common_get_env("LLAMA_ARG_N_PARALLEL").empty());
+    if (!auto_slots) {
+        return params.n_parallel <= 1; // -np 1 or a one-sequence tool
+    }
+    // the same conditions as the one-slot arch default in tools/server/server.cpp
+    if (params.n_parallel_explicit || params.kv_unified_set || !params.slot_ctx.empty() || params.kv_unified_per_slot > 0) {
+        return false;
+    }
+    std::string v = common_get_env("LLAMA_GEMMA4_ONE_SLOT");
+    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    return !(v == "0" || v == "off" || v == "false" || v == "no");
+}
+
+int32_t common_arch_fit_target_mib(const std::string & arch) {
+    const json * row = arch_row(arch);
+    return row && common_arch_defaults_enabled() ? row->value("fit_target_mib", 0) : 0;
 }
 
 std::string common_arch_best_preset(const std::string & arch, bool card_24g) {
@@ -524,8 +630,20 @@ static std::string apply_env_value(const json & e, const common_params & params)
     return e["value"].get<std::string>();
 }
 
-void common_arch_defaults_apply(const common_params & params) {
+static bool & arch_defaults_done() {
     static bool done = false;
+    return done;
+}
+
+void common_arch_defaults_rearm() {
+    arch_defaults_done() = false;
+    env_preset().clear();
+    env_by_table().clear();
+    common_q4s_pipestop::refresh(); // the early apply refreshed it from the table env; read the restored env again
+}
+
+void common_arch_defaults_apply(const common_params & params) {
+    bool & done = arch_defaults_done();
     if (done) {
         return; // the first init is the main model (a draft init must not re-decide)
     }
@@ -627,6 +745,8 @@ bool common_arch_spec_default_get(const std::string & arch, common_arch_spec_def
     out.p_min       = s.value("p_min", -1.0f);
     out.mb_mtp      = s.contains("mb_mtp") ? (s["mb_mtp"].get<bool>() ? 1 : 0) : -1;
     out.fit         = s.value("fit", "");
+    out.single_slot = s.value("single_slot", false);
+    out.same_shape  = s.value("same_shape", false);
     return !out.type.empty() && !out.model.empty();
 }
 
@@ -654,6 +774,14 @@ static const json * spec_row_for_run(const json * row, const common_params & par
         d.opt_in    = s.value("opt_in", false);
         if (!common_arch_defaults_enabled() || preset != params.card_preset || params.n_parallel != 1 || common_arch_spec_default_killed(d) ||
                 common_arch_spec_default_file(d, params.model.path).empty()) {
+            return nullptr;
+        }
+    } else {
+        // arch row: its kill switch and single-slot rule decide whether its drafter runs (NANBEIGE AUTODRAFT review)
+        common_arch_spec_default d;
+        d.kill_env = s.value("kill_env", "");
+        d.opt_in   = s.value("opt_in", false);
+        if (common_arch_spec_default_killed(d) || (s.value("single_slot", false) && params.n_parallel > 1)) {
             return nullptr;
         }
     }

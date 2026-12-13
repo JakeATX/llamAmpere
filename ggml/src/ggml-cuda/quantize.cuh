@@ -45,6 +45,15 @@ static __device__ __forceinline__ void quantize_q8_1_elem(
     y[ib].ds = make_half2(d, d * sum);
 }
 
+// [MMQ_QSUM] MMQ q8_1 activation blocks (DS4 / D2S6 layouts: Q4_0, Q4_1, Q5_1, Q4_K, Q5_K, Q2_K, IQ1_S) carry the sum of the
+// QUANTIZED values, as upstream #31247 does, so the min/offset term matches the quantized activations the dot product uses
+// (Qwen2.5-7B Q4_K_M at -ub 512: KLD vs the F16-weight model 0.020755 -> 0.019780, = upstream). Default on;
+// GGML_CUDA_MMQ_QSUM=0 restores the old unquantized sum (bit-identical to v0.8.2.3 on those formats).
+static inline bool ggml_cuda_mmq_qsum() {
+    static const bool v = [] { const char * e = getenv("GGML_CUDA_MMQ_QSUM"); return e == nullptr || *e == '\0' || atoi(e) != 0; }();
+    return v;
+}
+
 void quantize_row_q8_1_cuda(
         const float * x, const int32_t * ids, void * vy,
         ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,

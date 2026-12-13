@@ -392,6 +392,8 @@ extern "C" {
         bool fit_ram;         // cap optional model read-ahead using available host RAM
         bool fit_ram_full_arena; // fork: launcher RAM-only fit may keep the full expert arena when RAM has headroom
         bool sj_kvarn;        // an SJ-KVaRN KV cache is planned: mirror the attention subgraph under SPLIT_MODE_TENSOR
+        bool sjkv_heads_veto; // fork (SJKVG4): the caller found a setting the default head-split SJ-KVaRN attention cannot
+                              // serve (-nkvo, SJ edge layers, WUSH, a drafter off the -sm tensor cards): keep it replicated
     };
 
     struct llama_sampler_seq_config {
@@ -538,6 +540,10 @@ extern "C" {
 
         // Per-context LLAMA_DSPINE_PIPE override (-1 = read LLAMA_DSPINE_PIPE env, 0..2 = explicit mode).
         int32_t dspine_pipe_mode;
+
+        // True when --kv-gpu-tokens / LLAMA_ARG_KV_GPU_TOKENS was explicitly set by the caller
+        // (distinguishes explicit GPU-only --kv-gpu-tokens 0 from implicit default clearing).
+        bool kv_gpu_tokens_explicit;
     };
 
     struct llama_model_tensor_override {
@@ -761,8 +767,13 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd_nextn (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+    // fork (SJKVG4): the model was loaded for an SJ-KVaRN cache (sj_kvarn), and whether its -sm tensor attention is
+    // head-split (false = replicated or not tensor-split); a drafter that reads its cache in place must match the layout
+    LLAMA_API bool    llama_model_sj_kvarn_planned(const struct llama_model * model);
+    LLAMA_API bool    llama_model_sjkv_heads_split(const struct llama_model * model);
     // device that holds the weights of layer il (nullptr if il is out of range)
     LLAMA_API ggml_backend_dev_t llama_model_dev_layer(const struct llama_model * model, int32_t il);
+    LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
@@ -1518,6 +1529,35 @@ extern "C" {
     typedef size_t (*llama_vram_reclaim_cb)(void * user_data, bool evict);
     LLAMA_API void llama_set_vram_reclaim(struct llama_context * ctx, llama_vram_reclaim_cb cb, void * user_data);
 
+    // Cooperative temporary GPU VRAM borrow for transient external GPU work (e.g. dynamic vision encoding).
+    // Only borrows strictly reversible memory (idle compute, temp pools, evictable expert caches);
+    // never drops active prompt KV cache or draft KV history.
+    struct llama_vram_borrow_result {
+        uint64_t token;           // ownership token (>0 iff this call owns an active borrow; 0 = no borrow owned)
+        size_t   free_before;     // device free bytes before borrowing
+        size_t   free_after;      // device free bytes after borrowing
+        size_t   borrowed_bytes;  // net device bytes freed / lent for this borrow
+        size_t   margin_bytes;    // safety margin enforced
+        bool     sufficient;      // true iff free_after >= need_bytes + margin_bytes
+        bool     sched_released;  // true if idle compute scheduler buffers were actually released
+        bool     pool_trimmed;    // true if GPU backend temporary pool was trimmed
+        bool     moe_suspended;   // true if MoE expert cache banks were suspended
+    };
+
+    // Borrow temporary GPU VRAM from `ctx` for `need_bytes` (+ `margin_bytes` safety cushion) on `dev`
+    // (NULL = primary GPU device of `ctx`). Never drops active prompt KV. Pair with
+    // llama_vram_borrow_end(ctx, result.token) (a safe no-op when token == 0 or mismatched).
+    LLAMA_API struct llama_vram_borrow_result llama_vram_borrow_begin(
+            struct llama_context * ctx,
+            ggml_backend_dev_t     dev,
+            size_t                 need_bytes,
+            size_t                 margin_bytes);
+
+    // Return VRAM borrowed by llama_vram_borrow_begin() matching `token` back to `ctx`
+    // (restores any trimmed/suspended expert caches or retired kvtail slots; compute buffers
+    // re-reserve lazily on next decode). Returns bytes restored to caches (0 if token == 0 or mismatch).
+    LLAMA_API size_t llama_vram_borrow_end(struct llama_context * ctx, uint64_t token);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.
@@ -1742,6 +1782,7 @@ extern "C" {
     /// @param text The char pointer must be large enough to hold the resulting text.
     /// @return Returns the number of chars/bytes on success, no more than text_len_max.
     /// @return Returns a negative number on failure - the number of chars/bytes that would have been returned.
+    /// @return Returns INT32_MIN on overflow (e.g., detokenization result size exceeds int32_t limit)
     /// @param remove_special Allow to remove BOS and EOS tokens if model is configured to do so.
     /// @param unparse_special If true, special tokens are rendered in the output.
     LLAMA_API int32_t llama_detokenize(

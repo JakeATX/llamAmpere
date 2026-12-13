@@ -24,6 +24,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
+
+#if defined(__APPLE__)
+#include <sys/mman.h>
+#endif
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -930,8 +935,8 @@ struct common_params {
     bool     kv_gpu_tokens_explicit = false; // --kv-gpu-tokens / LLAMA_ARG_KV_GPU_TOKENS given explicitly
     ggml_type cache_type_s = GGML_TYPE_F32; // recurrent (gated delta-net) state cache data type
 
-    size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
-    float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+    size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 
     int32_t     moe_draft_keep = -1; // --spec-moe-keep: MTP draft leaves out non-resident experts at route rank >= N (lossless)
     std::string moe_keep_map;        // --moe-keep-map: LOSSY per-layer expert keep map for the main model (empty = off)
@@ -943,6 +948,7 @@ struct common_params {
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
     bool mmproj_host_weights = false;           // keep projector weights in pinned host memory, compute on GPU
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
+    bool mmproj_device_explicit = false;        // true when -mmdev / --mmproj-device / MTMD_BACKEND_DEVICE was explicitly set
     // Encode images on the GPU even when the projector does not fit alongside
     // the model: hand the LLM's idle compute buffers back for the duration of
     // the encode (llama_sched_release()), run the projector there, then give
@@ -952,6 +958,19 @@ struct common_params {
     // evicts it when a larger prompt chunk needs the space, and the next image puts it back (one reload). Needs
     // mmproj_use_gpu; counted in the memory fit like an offloaded projector. LLAMA_MMPROJ_ROTATE=0 is the kill switch.
     bool mmproj_rotate = false;
+    // [GH172] with mmproj_rotate: evict the projector only when the prompt still to be read is at least this many
+    // tokens (0 = always evict, the v0.8.2.3 behaviour). Break-even from the numbers in issue #172 (reporter's RTX 3090 Ti,
+    // 27B 24dense): reload 0.6 s, prompt reading 1,585 tok/s at 512 rows vs 1,815 tok/s at 2048 rows, so 2048-row chunks
+    // save 1/1585 - 1/1815 = 0.0000799 s per token and pay for the reload at 0.6 / 0.0000799 = ~7,500 tokens, rounded
+    // up to 8192. Worst case: it assumes another image follows.
+    int32_t mmproj_rotate_min_tokens = 8192;
+    // fork (VISDYN): keep the vision projector at 0 MiB GPU VRAM on text turns (weights off-GPU,
+    // 0 MiB compute workspace). On image arrival, query exact needed VRAM (weights + exact token-sized
+    // workspace), cooperatively borrow temporary VRAM from the LLM if needed without dropping active
+    // prompt KV, encode on GPU, and immediately free/return VRAM back to the LLM (or fall back safely
+    // to CPU with zero OOM). Default ON for vision-only GPU projectors; --no-mmproj-dynamic or
+    // LLAMA_VISION_DYNAMIC=0 forces it off (pins vision in VRAM).
+    bool mmproj_dynamic = true;
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
@@ -1036,6 +1055,7 @@ struct common_params {
     bool anthropic_think_on_request = true; // /v1/messages: think only when the request has "thinking" (Anthropic semantics)
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
+    double keep_warm_seconds = 0.0; // if >0, keep GPU clocks warm for this many seconds after each request (0 = off)
 
     std::vector<std::string> api_keys;
 
@@ -1075,6 +1095,7 @@ struct common_params {
     int models_memory_margin = 0;       // MiB of device memory to keep free when loading models (0 = no memory accounting)
     bool models_autoload = true;        // automatically load models when requested via the router server
     std::string models_preset_hf = "";  // show a warning about remote presets on router loaded (if not empty)
+    std::string service_sock     = "";  // router: UNIX socket of the service API, empty = disabled
 
     bool log_json = false;
 
@@ -1317,6 +1338,7 @@ struct common_fit_env_snapshot {
 // probe whether params_in (typically pinned to one GPU with LLAMA_SPLIT_MODE_NONE) fits wholly in VRAM
 // without evicting layers/experts to host memory or shrinking context below minimum
 bool common_fit_probe_single_gpu_replica(const common_params & params_in);
+bool common_mmproj_dynamic_effective(const common_params & params);
 
 //
 // Filesystem utils
@@ -1394,6 +1416,8 @@ enum common_decision_type {
     COMMON_DECISION_TYPE_MINICPM_OCR_JEV, // one score per class, the pooled embeddings output of the last token
     COMMON_DECISION_TYPE_LFM3_D1,       // same as lfm2-d1, non-causal, label codes A..Z then AA, AB..
     COMMON_DECISION_TYPE_LFM3_D1_OMNI,  // same as lfm3-d1
+    COMMON_DECISION_TYPE_CLEF_OMNI,     // same as clef, with audio input and no video input
+    COMMON_DECISION_TYPE_NEMOTRON_DECISION, // option logits at the final mask of a bidirectional read
     COMMON_DECISION_TYPE_UNKNOWN, // a decision model of a type that is not supported
 };
 
@@ -1404,11 +1428,13 @@ struct common_gguf_info {
     common_decision_type decision_type       = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
     uint32_t             n_ctx_train         = 0;                            // 0 if unknown
     uint32_t             head_k              = 0;                            // <arch>.attention.key_length, 0 if unknown
+    uint32_t             n_layer             = 0;                            // <arch>.block_count, 0 if unknown
     uint32_t             head_v              = 0;                            // <arch>.attention.value_length (defaults to head_k)
     uint32_t             indexer_top_k       = 0;                            // <arch>.attention.indexer_top_k, 0 if unknown/absent
     bool                 has_compress_ratios = false;                        // GGUF declares <arch>.attention.compress_ratios
     bool                 has_qsa_clock_pool  = false;                        // any layer uses a 4-cell QSA CLOCK pool (compress_ratio == 4)
     bool                 has_chat_tmpl       = false;                        // has the default tokenizer.chat_template
+    bool                 is_enc_dec          = false;                        // encoder-decoder model, it has a decoder start token
     std::string          arch;                                               // general.architecture, empty if unknown
 };
 
@@ -1442,6 +1468,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 
 // SJTAIL: Gemma 4 SJ-KVaRN tail default (q8_0, sink inherits); every path that turns common_params into a context calls it
 bool common_sjkvarn_gemma_q8tail(const std::string & model_path); // arch gemma4 and LLAMA_SJKVARN_GEMMA_Q8TAIL not 0/false/off
+bool common_sjkvarn_nanbeige_q8ring(const std::string & model_path); // arch nanbeige and LLAMA_SJKVARN_NANBEIGE_Q8RING not 0/false/off
 void common_sjkvarn_tail_default_apply(common_params & params);
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
@@ -1804,6 +1831,21 @@ struct common_no_init_allocator : std::allocator<T> {
     template <typename U> common_no_init_allocator(const common_no_init_allocator<U> &) {}
 
     template <typename U> void construct(U * p) { ::new ((void *) p) U; }
+
+#if defined(__APPLE__)
+    // libmalloc can keep freed pages in the process footprint, munmap returns them at once
+    T * allocate(size_t n) {
+        void * p = mmap(nullptr, n * sizeof(T), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) {
+            throw std::bad_alloc();
+        }
+        return (T *) p;
+    }
+
+    void deallocate(T * p, size_t n) {
+        munmap(p, n * sizeof(T));
+    }
+#endif
 };
 
 // sequence state data, filled by llama_state_seq_get_data_ext()

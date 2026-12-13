@@ -3742,6 +3742,18 @@ bool llama_moe_cache::suspended() const {
     return pimpl->is_suspended;
 }
 
+bool llama_moe_cache::elastic_capable() const {
+    if (pimpl->buft_elastic != nullptr) {
+        return true;
+    }
+    for (const auto & d : pimpl->devices) {
+        if (d.elastic) {
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t llama_moe_cache::suspend_keep(size_t keep_bytes) {
     return pimpl->suspend_keep(keep_bytes);
 }

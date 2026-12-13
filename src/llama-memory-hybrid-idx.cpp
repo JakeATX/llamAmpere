@@ -1,4 +1,5 @@
 #include "llama-memory-hybrid-idx.h"
+#include "llama-hydra.h"
 
 #include "ggml-tree1seq.h"
 #include "llama-impl.h"
@@ -196,7 +197,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     const layer_filter_cb & filter_recr,
     const layer_filter_cb & filter_idx,
       llama_sj_kvarn_config   sj_kvarn,
-                   uint32_t   idx_ring_win) :
+                   uint32_t   idx_ring_win,
+         ggml_backend_dev_t   dev_override) :
     llama_memory_hybrid(
         model,
         no_alloc,
@@ -204,7 +206,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, gdn_replay_req, offload, unified,
         filter_attn, filter_recr,
-        0, nullptr, 0, sj_kvarn),
+        0, nullptr, 0, sj_kvarn, dev_override),
     compact_pool([&] {
         const char * value = std::getenv("LLAMA_QSA_POOL_COMPACT");
         const char * inc   = std::getenv("LLAMA_MTP_POOL_INCREMENTAL");
@@ -323,7 +325,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             model, no_alloc, hparams_idx, type_k_idx, type_v_idx, /* v_trans = */ false, offload, unified_idx,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_", 0, nullptr, 0, llama_sj_kvarn_config(), host_raw,
-            /* is_indexer = */ false, /* dev_override = */ nullptr, idx_ring_rows);
+            /* is_indexer = */ false, /* dev_override = */ dev_override, idx_ring_rows);
     }()) {
     if (mem_idx) {
         mem_idx->set_pad_peer(get_mem_attn()); // cell j is the same token in both caches, so n_kv must match
@@ -358,7 +360,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             auto * pooled = ggml_new_tensor_2d(ctx.get(), pooled_type, raw->ne[0], (int64_t) cap);
             ggml_format_name(pooled, "idx_pool_compact_%u", il);
             // Raw F16 history may live on the host, but scored pools retain their original device.
-            const auto buft = host_raw && offload ? ggml_backend_dev_buffer_type(model.dev_layer(il)) :
+            ggml_backend_dev_t pool_dev = dev_override ? dev_override : model.dev_layer(il);
+            const auto buft = host_raw && offload ? ggml_backend_dev_buffer_type(pool_dev) :
                     ggml_backend_buffer_get_type(raw->buffer);
             // no_alloc: a zero-size dummy buffer is attached to the tensor (throws on failure)
             ggml_backend_buffer_ptr buffer = llama_memory_bufs::alloc_buf(ctx.get(), buft, no_alloc, "compact indexer pool");
@@ -385,7 +388,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             } else if (raw && raw->buffer) {
                 ldev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(raw->buffer));
             } else if (offload) {
-                ldev = model.dev_layer(il);
+                ldev = dev_override ? dev_override : model.dev_layer(il);
             }
             const char * reg = ldev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(ldev)) : "";
             if (!ldev || std::strcmp(reg, "CUDA") != 0) {
@@ -458,8 +461,9 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 const uint32_t n_rs_seq    = get_mem_recr()->n_rs_seq;
                 const uint32_t n_keep_tail = std::max<uint32_t>(n_rs_seq > 0 ? n_rs_seq + 1 : 0, get_mem_recr()->tree1seq_armed_cols());
 
+                const bool allow_seq_gap = get_mem_attn()->is_hydra_active() && !unified && get_mem_attn()->is_sj_kvarn_nonseq_ok();
                 ubatch = balloc.split_equal(n_ubatch, !unified, n_keep_tail, rsplit.fn(),
-                        rsplit.strict_fn(), rsplit.n_mixed_min(), rsplit.set_fn());
+                        rsplit.strict_fn(), rsplit.n_mixed_min(), rsplit.set_fn(), allow_seq_gap);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -846,6 +850,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
 }
 
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    if (get_mem_attn()->is_hydra_active() && seq_id < 0) {
+        throw std::runtime_error("LLAMA_TSPLIT_HYDRA: whole-context hybrid_idx state_write (seq_id == -1) is not supported; save per sequence");
+    }
+    llama_hydra_read_dev_guard hydra_read_guard(get_mem_attn()->is_hydra_active() ? seq_id : -1);
     // Mirror llama_memory_hybrid_idx::state_read 1-to-1: when PARTIAL_ONLY is set on a windowed (SWA)
     // non-SJ-KVaRN attention cache (e.g. MTP draft window), mem_attn MUST be serialized too (llama_kv_cache
     // itself skips PARTIAL_ONLY when swa_type == NONE), otherwise state_read reads mem_recr bytes as mem_attn.
