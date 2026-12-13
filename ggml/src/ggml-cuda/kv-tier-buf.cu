@@ -5341,7 +5341,19 @@ bool ggml_backend_cuda_kv_tier_test_graph_handshake(
 
     const int32_t mask_n = int32_t(e1->records * e1->map.base.group);
     std::vector<uint16_t> hm(size_t(mask_n), 0xFC00u);
+    // Enable more units than e1->map.base.slots (slots + 2, including unit_a) so at least 2 cold
+    // units remain staged in ahead_mirror_host across Phase 1+2+3 replays, ensuring Phase 3->4
+    // genuinely exercises ggml_cuda_kv_tier_page_ahead() arming and chunk-1 capture consumption.
+    const uint32_t need_active = std::min<uint32_t>(e1->records, e1->map.base.slots + 2u);
     hm[size_t(unit_a) * e1->map.base.group] = 0x0000u;
+    uint32_t enabled = 1u;
+    for (uint32_t r = 0; r < e1->records && enabled < need_active; ++r) {
+        if (r == unit_a) {
+            continue;
+        }
+        hm[size_t(r) * e1->map.base.group] = 0x0000u;
+        ++enabled;
+    }
     void * d_mask = nullptr;
     CUDA_CHECK(cudaMalloc(&d_mask, hm.size() * sizeof(uint16_t)));
     CUDA_CHECK(cudaMemcpyAsync(d_mask, hm.data(), hm.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, ctx.stream()));
@@ -5416,6 +5428,7 @@ bool ggml_backend_cuda_kv_tier_test_graph_handshake(
     CUDA_CHECK(cudaStreamEndCapture(ctx.stream(), &g_c1));
     ggml_cuda_kv_tier_capture_commit(ctx, &fake_graph_token, 1);
     CUDA_CHECK(cudaGraphInstantiate(&exec_c1, g_c1, nullptr, nullptr, 0));
+    ggml_cuda_kv_tier_join(ctx, tensor_l1);
     ggml_cuda_kv_tier_on_graph_launch(ctx, &fake_graph_token, 1);
     CUDA_CHECK(cudaGraphLaunch(exec_c1, ctx.stream()));
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
