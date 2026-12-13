@@ -1789,6 +1789,53 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
     }
 
+    // AI+ recurrent/GDN weights whose constraints leave fewer split units than devices (e.g. AI8H ssm_beta_alpha
+    // with 16 KV-head segments) mirror the layer's recurrent subgraph rather than aborting tensor-split load.
+    const bool is_recr_tensor = hparams.is_recr(tc.il) && (
+            is_attention_tensor ||
+            std::regex_match(tensor_name, pattern_qkv_gate_weight) ||
+            std::regex_match(tensor_name, pattern_kda_conv1d) ||
+            std::regex_match(tensor_name, pattern_kda_gate_b) ||
+            std::regex_match(tensor_name, pattern_ssm_conv1d) ||
+            std::regex_match(tensor_name, pattern_ssm_out_weight) ||
+            std::regex_match(tensor_name, pattern_ssm_dt) ||
+            std::regex_match(tensor_name, pattern_ssm_a) ||
+            std::regex_match(tensor_name, pattern_ssm_alpha) ||
+            std::regex_match(tensor_name, pattern_ssm_beta) ||
+            std::regex_match(tensor_name, pattern_ssm_beta_alpha) ||
+            std::regex_match(tensor_name, pattern_ssm_beta_alpha_cat) ||
+            std::regex_match(tensor_name, pattern_r_cache) ||
+            std::regex_match(tensor_name, pattern_s_cache) ||
+            std::regex_match(tensor_name, pattern_spk_cache) ||
+            std::regex_match(tensor_name, pattern_spv_cache) ||
+            std::regex_match(tensor_name, pattern_spgb_cache));
+    if (is_recr_tensor && ai_gran_on && tc.axis >= 0 && tc.axis < GGML_MAX_DIMS) {
+        const int64_t n_k_heads = is_glm5_next ? (int64_t) hparams.n_head(tc.il) : (int64_t) hparams.ssm_n_group;
+        const int64_t head_dim  = is_glm5_next ? (int64_t) hparams.n_embd_head_kda : (int64_t) hparams.ssm_d_state;
+        const int64_t key_dim   = n_k_heads * head_dim;
+        const std::pair<const char *, std::pair<int, int64_t>> recr_checks[] = {
+            {"ssm_beta_alpha.weight", {1, n_k_heads}},
+            {"ssm_ba.weight",         {1, 2 * n_k_heads}},
+            {"ssm_beta.weight",       {1, n_k_heads}},
+            {"ssm_alpha.weight",      {1, n_k_heads}},
+            {"attn_qkv.weight",       {1, key_dim}},
+            {"attn_gate.weight",      {1, key_dim}},
+            {"attn_qkv_gate.weight",  {1, key_dim}},
+            {"ssm_out.weight",        {0, key_dim}},
+        };
+        for (const auto & rc : recr_checks) {
+            if (rc.second.second <= 0) {
+                continue;
+            }
+            const ggml_tensor * rt = ud->model->get_tensor(("blk." + std::to_string(tc.il) + "." + rc.first).c_str());
+            const int64_t g_ai = ai_split_req(rt, rc.second.first);
+            if (g_ai > 1 && (rc.second.second % g_ai != 0 || rc.second.second / g_ai < (int64_t) ud->n_devices)) {
+                tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+                break;
+            }
+        }
+    }
+
     // SJ-KVaRN seals whole KV heads into a mirrored body and its attention kernels index records from head 0,
     // so the attention subgraph runs replicated on every device; the FFN stays tensor-split
     // LLAMA_TSPLIT_SJKV_HEADS=1: head-split layers keep the split (the KV cache sizes the body per device and gives the

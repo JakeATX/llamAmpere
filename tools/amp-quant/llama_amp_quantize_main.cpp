@@ -1385,6 +1385,9 @@ int main(int argc, char ** argv) {
         }
     }
 
+    std::signal(SIGINT, SIG_DFL);
+    std::signal(SIGTERM, SIG_DFL);
+
     if (g_stop_requested) {
         fout.close();
         std::error_code ec;
@@ -1395,9 +1398,6 @@ int main(int argc, char ** argv) {
                last_encoded.empty() ? "-" : last_encoded.c_str(), n_shards_saved);
         return 128 + (int) g_stop_requested;
     }
-
-    std::signal(SIGINT, SIG_DFL);
-    std::signal(SIGTERM, SIG_DFL);
 
     if (worker_n > 0) {
         gguf_free(gf_out);
