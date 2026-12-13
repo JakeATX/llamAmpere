@@ -3004,6 +3004,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
             hydra_n0 = is_reserve ? (int32_t) ubatch.n_tokens : llama_hydra_dev0_rows(ubatch);
             GGML_ASSERT(hydra_n0 >= 0 && "HYDRA: the ubatch rows are not grouped by card (card-0 sequences first); run with -kvu or SJ-KVaRN");
         }
+        llama_lsa_adapt_begin_graph(is_reserve);
     }
 
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
@@ -6882,26 +6883,11 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
         }
     }
 
-    // LLAMA_LSA_KEEP_SCHED (opt-in): the fraction follows the context length; below the first point the layer stays dense
-    const double  sched   = cfg.keep_frac_sched(n_kv);
-    if (sched == 0.0) {
+    int64_t keep_lr = 0;
+    if (!llama_lsa_resolve_keep_lr(cfg, il, n_kv, is_reserve, &keep_lr)) {
         return nullptr;
-    }
-    const double  frac    = sched > 0.0 ? cfg.keep_frac_for(il, sched) : cfg.keep_frac_for(il);
-    if (frac >= 1.0) {
-        return nullptr; // per-layer override: this layer stays dense
-    }
-    int64_t keep_lr = frac > 0.0 ? (int64_t) (frac * (double) n_kv) : cfg.keep;
-    // LLAMA_LSA_RESIDENT_LOWER_KEEP (opt-in): the resident sizing capped keep so one row's reads fit the card slots
-    if (const double cf = llama_lsa_keep_cap_frac(); cf > 0.0 && frac > 0.0 && frac > cf) {
-        keep_lr = (int64_t) (cf * (double) n_kv);
-    } else if (const int64_t cc = llama_lsa_keep_cap_cells(); cc > 0 && frac <= 0.0) {
-        keep_lr = std::min(keep_lr, cc);
     }
     const int64_t k_total = cfg.sinks + cfg.window + std::max<int64_t>(keep_lr, 0);
-    if (n_kv <= k_total) {
-        return nullptr;
-    }
 
     // K must be a plain cache view: heads of one cell packed back to back
     const int64_t n_head    = q->ne[1];
@@ -8295,7 +8281,8 @@ ggml_tensor * llm_graph_context::build_attn_lsa_idx(
     }
     // LLAMA_LSA_IDX_SKIP_DENSE: a KEEP_FRAC_LAYERS L:1 layer never picks (build_attn_lsa_mask returns before scoring),
     // so its index is not allocated or written. Only without a keep schedule, which can change the fraction per context.
-    if (cfg.idx_skip_dense && cfg.keep_sched.empty() && cfg.keep_frac_for(il) >= 1.0) {
+    if (cfg.idx_skip_dense && (cfg.adapt || cfg.keep_sched.empty()) &&
+            (cfg.adapt ? cfg.keep_frac_for(il, -1.0) : cfg.keep_frac_for(il)) >= 1.0) {
         return nullptr;
     }
     if (inp->lsa_q_cell) {
@@ -8488,21 +8475,8 @@ ggml_tensor * llm_graph_context::build_attn_lsa_j3_units(
             return nullptr;
         }
     }
-    const double sched = cfg.keep_frac_sched(n_kv);
-    if (sched == 0.0) {
-        return nullptr;
-    }
-    const double frac = sched > 0.0 ? cfg.keep_frac_for(il, sched) : cfg.keep_frac_for(il);
-    if (frac >= 1.0) {
-        return nullptr;
-    }
-    int64_t keep_lr = frac > 0.0 ? (int64_t) (frac * (double) n_kv) : cfg.keep;
-    if (const double cf = llama_lsa_keep_cap_frac(); cf > 0.0 && frac > 0.0 && frac > cf) {
-        keep_lr = (int64_t) (cf * (double) n_kv);
-    } else if (const int64_t cc = llama_lsa_keep_cap_cells(); cc > 0 && frac <= 0.0) {
-        keep_lr = std::min(keep_lr, cc);
-    }
-    if (n_kv <= cfg.sinks + cfg.window + std::max<int64_t>(keep_lr, 0)) {
+    int64_t keep_lr = 0;
+    if (!llama_lsa_resolve_keep_lr(cfg, il, n_kv, is_reserve, &keep_lr)) {
         return nullptr;
     }
     const int64_t B = cfg.block;
