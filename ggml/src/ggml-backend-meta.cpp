@@ -32,6 +32,19 @@ struct ggml_backend_meta_buffer_type;
 struct ggml_backend_meta_buffer;
 struct ggml_backend_meta;
 
+// [HYDRA] helper declared in ggml-backend.h
+bool ggml_backend_meta_split_state_is_dp(const struct ggml_backend_meta_split_state * ss) {
+    if (ss->axis != GGML_BACKEND_SPLIT_AXIS_NONE) {
+        return false;
+    }
+    for (size_t j = 0; j < GGML_BACKEND_META_MAX_DEVICES; j++) {
+        if (ss->ne[j] == 2) {
+            return true;
+        }
+    }
+    return false;
+}
+
 const char * ggml_backend_meta_split_axis_name(enum ggml_backend_meta_split_axis split_axis) {
     switch (split_axis) {
         case GGML_BACKEND_SPLIT_AXIS_0:
@@ -1223,22 +1236,53 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (has_none_axis) {
             // if at least one NONE, then all other sources must be NONE with same dev or MIRRORED:
             GGML_ASSERT(all_axes_none_or_mirrored);
+            // [HYDRA] a "DP" NONE state (ne[j] == 2 on the holding device) is a hydra data-parallel pass: the whole chain
+            // of the pass runs on one card with no synchronization (matmuls stay NONE) and writes its rows into mirrored caches
+            const bool hydra_dp = ggml_backend_meta_split_state_is_dp(&single_dev_ss);
+            if (hydra_dp && tensor->op == GGML_OP_SCALE && strncmp(tensor->name, GGML_BACKEND_META_DP_MERGE, strlen(GGML_BACKEND_META_DP_MERGE)) == 0) {
+                // the hydra merge: the holding card's rows become a partial sum (the other card adds zeros) and the
+                // all-reduce that follows leaves the rows mirrored on both cards
+                return {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
+            }
             if (tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID) {
                 // the synchronization pattern is to sync and restore MIRRORED after 2 matrix multiplications,
                 //   therefore if src1 is already NONE, then we should transition back to PARTIAL/MIRRORED
-                if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
+                if (!hydra_dp && src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
                     return {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
                 }
+            } else if (tensor->op == GGML_OP_CPY && tensor->src[1] == tensor) {
+                // [HYDRA] ggml_cast: the result is its own destination (src[1] == tensor), there is no cache to check; it follows its
+                // source (e.g. the F32 cast of a data-parallel layer's small weight, qwen4exp ple_conv1d)
             } else if (tensor->op == GGML_OP_CPY) {
-                GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
+                if (!(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (hydra_dp && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED))) {
+                    // [HYDRA] name the offending copy (its destination is not NONE / mirrored) before the assert aborts
+                    const ggml_tensor * d = tensor->src[1];
+                    const ggml_tensor * dv = d != nullptr && d->view_src != nullptr ? d->view_src : d;
+                    GGML_LOG_ERROR("%s: [HYDRA] CPY '%s' dst '%s' (view of '%s') axis %d, src '%s' axis %d, hydra_dp %d\n", __func__, tensor->name,
+                            d ? d->name : "?", dv ? dv->name : "?", (int) src_ss[1].axis, tensor->src[0] ? tensor->src[0]->name : "?", (int) src_ss[0].axis, (int) hydra_dp);
+                }
+                GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (hydra_dp && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED));
             } else if (tensor->op == GGML_OP_SET_ROWS) {
-                GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
+                // [HYDRA] a DP pass writes its own rows into a mirrored cache (each card keeps the rows of its own users)
+                GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (hydra_dp && src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED));
             } else if (tensor->op == GGML_OP_QSA_POOL_UPDATE) {
-                GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
+                // [HYDRA] a DP pass re-pools into its card's copy of the mirrored indexer cache (input 5 = the pooled half)
+                GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_NONE || (hydra_dp && src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED));
             } else if (tensor->op == GGML_OP_SET || tensor->op == GGML_OP_ACC) {
                 GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
             }
             return single_dev_ss;
+        }
+
+        // [HYDRA] pass-local QSA pooled-key gather: pin to its owning card so the other card skips it and
+        // the owning card's GGML_CUDA_LID_GATHER fusion can fold it into the lightning indexer
+        if (tensor->op == GGML_OP_GET_ROWS && strncmp(tensor->name, "hydra_dp", 8) == 0 &&
+                (tensor->name[8] == '0' || tensor->name[8] == '1') && tensor->name[9] == '_') {
+            const size_t dp_dev = (size_t) (tensor->name[8] - '0');
+            GGML_ASSERT(dp_dev < GGML_BACKEND_META_MAX_DEVICES);
+            ggml_backend_meta_split_state dp_ss = {GGML_BACKEND_SPLIT_AXIS_NONE, {0}, {1}, 1};
+            dp_ss.ne[dp_dev] = 2;
+            return dp_ss;
         }
 
         ggml_backend_meta_split_state split_state;
@@ -2408,6 +2452,15 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     }
 }
 
+static thread_local int g_meta_mirrored_read_dev = 0;
+
+int ggml_backend_meta_set_mirrored_read_dev(int dev) {
+    GGML_ASSERT(dev >= 0 && (size_t) dev < GGML_BACKEND_META_MAX_DEVICES);
+    const int prev = g_meta_mirrored_read_dev;
+    g_meta_mirrored_read_dev = dev;
+    return prev;
+}
+
 static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
@@ -2531,8 +2584,8 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
             GGML_ASSERT(offset_j == chunk_size_full);
         } break;
         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
-            // TODO other simple backend may be better
-            const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
+            const size_t dev = (size_t) g_meta_mirrored_read_dev < n_bufs ? (size_t) g_meta_mirrored_read_dev : 0;
+            const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, dev);
             ggml_backend_tensor_get(simple_tensor, data, offset, size);
         } break;
         case GGML_BACKEND_SPLIT_AXIS_NONE: {
@@ -2648,7 +2701,13 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
     bufs.reserve(n_simple_bufts);
     for (size_t i = 0; i < n_simple_bufts; i++) {
         bufs.push_back(ggml_backend_buft_alloc_buffer(ggml_backend_meta_buft_simple_buft(buft, i), size));
-        GGML_ASSERT(bufs.back() != nullptr);
+        if (bufs.back() == nullptr) {
+            // [HYDRA] an out-of-memory card is an allocation failure the caller reports (e.g. "failed to allocate compute buffer"), not an abort
+            GGML_LOG_ERROR("%s: allocating %.2f MiB on device %zu of the meta device failed\n", __func__, size / 1048576.0, i);
+            bufs.pop_back();
+            for (ggml_backend_buffer_t b : bufs) { ggml_backend_buffer_free(b); }
+            return nullptr;
+        }
         max_size = std::max(max_size, ggml_backend_buffer_get_size(bufs.back()));
     }
     ggml_backend_meta_buffer_context * buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, bufs);
@@ -3167,9 +3226,9 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
             GGML_ASSERT(offset_j == chunk_size_full);
         } break;
         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
-            // TODO other simple backend may be better
-            ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, 0);
-            const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
+            const size_t dev = (size_t) g_meta_mirrored_read_dev < n_backends ? (size_t) g_meta_mirrored_read_dev : 0;
+            ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, dev);
+            const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, dev);
             ggml_backend_tensor_get_async(simple_backend, simple_tensor, data, offset, size);
         } break;
         case GGML_BACKEND_SPLIT_AXIS_NONE: {
@@ -3717,7 +3776,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
                     max_tmp_size = std::max(max_tmp_size, ggml_nbytes(node));
                 }
-                const bool new_subgraph = i + 1 == cgraph->n_nodes || split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL;
+                // [HYDRA] a chunk break of the data-parallel block: a SCALE(x, 1.0) node named hydra_brk-* is a subgraph boundary without an all-reduce
+                // (llama-hydra.cpp build_hydra_block cuts the block into chunks so the cards' CUDA graphs launch in turn)
+                const bool hydra_brk = node->op == GGML_OP_SCALE && strncmp(node->name, "hydra_brk", 9) == 0;
+                const bool new_subgraph = i + 1 == cgraph->n_nodes || split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL || hydra_brk;
                 if (!new_subgraph) {
                     continue;
                 }

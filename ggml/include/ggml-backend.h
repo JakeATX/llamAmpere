@@ -496,6 +496,12 @@ extern "C" {
         uint32_t n_segments;
     };
 
+    // [HYDRA] a NONE state with ne[j] == 2 on the holding device marks a hydra data-parallel pass: the pass runs on that
+    // device only, its matmuls stay NONE (no all-reduce), it writes into mirrored caches, and a SCALE node whose name starts
+    // with GGML_BACKEND_META_DP_MERGE turns its rows into a partial sum so that the next all-reduce mirrors them
+#define GGML_BACKEND_META_DP_MERGE "hydra_merge"
+    GGML_API bool ggml_backend_meta_split_state_is_dp(const struct ggml_backend_meta_split_state * ss);
+
     // function to assign split states for statically allocated tensors, compute tensor split states will be assigned to be compatible:
     typedef struct ggml_backend_meta_split_state(*ggml_backend_meta_get_split_state_t)(const struct ggml_tensor * tensor, void * userdata);
 
@@ -511,6 +517,8 @@ extern "C" {
     GGML_API ggml_backend_dev_t ggml_backend_meta_device_simple_dev(ggml_backend_dev_t dev, size_t index);
     // static sub-device tensor of a meta-buffered tensor (if mirrored_only, requires GGML_BACKEND_SPLIT_AXIS_MIRRORED)
     GGML_API struct ggml_tensor * ggml_backend_meta_buffer_get_simple_tensor(const struct ggml_tensor * tensor, size_t index, bool mirrored_only);
+    // [HYDRA] thread-local device index for reading MIRRORED meta tensors (returns previous value; default 0)
+    GGML_API int ggml_backend_meta_set_mirrored_read_dev(int dev);
 
     //
     // Utils

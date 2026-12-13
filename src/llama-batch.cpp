@@ -1,4 +1,5 @@
 #include "llama-batch.h"
+#include "llama-hydra.h"
 #include "llama-verify-ragged.h"
 
 #include "llama-impl.h"
@@ -666,6 +667,13 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
         }
     }
 
+    // [HYDRA] rows of the sequences of card 0 first (stable: the order inside a sequence is kept)
+    if (llama_hydra_process_active()) {
+        std::stable_partition(idxs.begin(), idxs.end(), [&](int32_t i) {
+            return batch.n_seq_id[i] == 1 && llama_hydra_seq_dev(batch.seq_id[i][0]) == 0;
+        });
+    }
+
     return ubatch_add(idxs, idxs.size(), false);
 }
 
@@ -740,6 +748,14 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     // we are done
     if (n_seqs == 0) {
         return {};
+    }
+
+    // [HYDRA] the sequences of card 0 first (stable), so the ubatch rows of each card are one run; a hybrid model's
+    // data-parallel layers split the ubatch by sequence. Allowed for unified KV (!sequential) and multi-stream SJ-KVaRN (allow_seq_gap)
+    if (llama_hydra_process_active() && (!sequential || allow_seq_gap)) {
+        auto dev_of = [](const seq_set_t & set) { return set.count() == 1 ? llama_hydra_seq_dev((llama_seq_id) set._Find_first()) : 0; };
+        std::stable_partition(cur_seq_set.begin(), cur_seq_set.end(), [&](const seq_set_t & set) { return dev_of(set) == 0; });
+        first_seq_id = (llama_seq_id) cur_seq_set[0]._Find_first();
     }
 
     // the current batch index of each sequence set

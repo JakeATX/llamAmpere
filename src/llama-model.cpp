@@ -642,6 +642,35 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
     }
 
+    // [HYDRA] weights of a data-parallel layer live whole on one card (originals on card 0, the copy on card 1; NONE with
+    // ne[dev] == 2 marks the data-parallel flavor, see ggml_backend_meta_split_state_is_dp); its K/V cache is mirrored so each
+    // card keeps the rows of its own users
+    if (ud->model->hydra.on) {
+        int il_dp = -1;
+        bool is_cache = false;
+        if (tensor_name.compare(0, 4, "blk.") == 0) {
+            if (sscanf(tensor_name.c_str() + 4, "%d.", &il_dp) != 1) { il_dp = -1; }
+        } else if (tensor_name.compare(0, 6, "cache_") == 0) {
+            // matches cache_k_l%d, cache_v_l%d, cache_r_l%d, cache_s_l%d, cache_s2_l%d, cache_ingr_l%d,
+            // cache_s_ckpt_l%d, cache_ple_r_l%d, cache_idx_k_l%d, cache_idx_v_l%d, cache_sj_kvarn_l%d,
+            // cache_sj_wush_*_l%d, cache_k_rot_l%d, cache_v_rot_l%d, cache_k_l%d_mirror, etc.
+            const size_t pos = tensor_name.rfind("_l");
+            if (pos != std::string::npos && pos + 2 < tensor_name.size() &&
+                    std::isdigit((unsigned char) tensor_name[pos + 2])) {
+                il_dp = atoi(tensor_name.c_str() + pos + 2);
+                is_cache = true;
+            }
+        }
+        if (il_dp >= 0 && (size_t) il_dp < ud->model->hydra.dp.size() && ud->model->hydra.dp[il_dp]) {
+            if (is_cache) {
+                return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+            }
+            ggml_backend_meta_split_state ss = {GGML_BACKEND_SPLIT_AXIS_NONE, {0}, {1}, 1};
+            ss.ne[ud->model->hydra.twins.count(tensor) ? 1 : 0] = 2;
+            return ss;
+        }
+    }
+
     // EXL3 side vectors: .suh [K] scales the input of the weight W[K, N], .svh [N] its output (see build_lora_mm).
     // Every rule below is written for the weight, so a side vector takes its weight's name and reference tensor
     // and its axis is mapped afterwards: split on its only axis where it follows the weight's split axis, mirrored
@@ -3503,6 +3532,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    hydra_setup(); // HYDRA: after the tensor list exists (the auto picker sizes layers), before any buffer is allocated (the split-state callback reads the policy)
+
     load_prec_policy(ml);
 
     const char * pin_borrowed = std::getenv("LLAMA_MTP_PIN_BORROWED_HOST");
@@ -3680,6 +3711,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (ml.no_alloc) {
         load_head_hotword(-1); // HOTWORD-ROWS: placeholder tensors so the fit counts them (no-op when unset)
+        hydra_make_twins(); // HYDRA: placeholder card-1 copies, so the reserve graph of the fit run has them (no-op without the policy)
         return true;
     }
 
@@ -3698,6 +3730,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
     load_arch_data_post();
+    hydra_make_twins(); // HYDRA: the card-1 copies of the data-parallel layers' weights (no-op without the policy)
     if (llama_moe_nvme_enabled()) {
         llama_moe_nvme_setup(*this, ml); // fork (NVMETIER)
     }

@@ -3,6 +3,7 @@
 #include "llama-expmix.h"
 #include "llama-arch.h"
 #include "llama-batch.h"
+#include "llama-hydra.h"
 #include "llama-inklsa.h"
 #include "llama-lsa.h"
 #include "llama-hparams.h"
@@ -388,6 +389,24 @@ public:
 
     ggml_tensor * s_copy;  // I32 [n_rs]
 
+    // [HYDRA] a data-parallel pass of the hybrid block works on seqs [s0, s0 + hydra_ns) of a ubatch whose cells are
+    // contiguous (n_rs == n_seqs): a copy of this input with s_copy / s_copy_main as views of those seqs and the cell head moved
+    // by s0 (llm_graph_context::build_hydra_block). -1 = the whole ubatch
+    int32_t  hydra_ns   = -1;
+    uint32_t hydra_head = 0;
+    int64_t  hydra_s0   = 0; // first sequence of the pass in the ubatch
+    // set when the cells of the ubatch are not contiguous / at graph reserve: the whole-ubatch gather is shared between the passes
+    struct hydra_full_gather {
+        int64_t n_seqs = 0;
+        // keyed by (base tensor, view_offs) so distinct slices of cache_s2_l (s vs s_ckpt) never collide,
+        // while identical per-pass views (e.g. conv_rollback view of cache_r_l) share one gather
+        std::map<std::pair<const ggml_tensor *, size_t>, ggml_tensor *> gathered;
+        std::map<std::pair<const ggml_tensor *, size_t>, ggml_tensor *> gathered_conv;
+    };
+    std::shared_ptr<hydra_full_gather> hydra_full;
+    uint32_t head_eff() const;
+    uint32_t n_rs_eff() const;
+
     // views of s_copy, computed once per graph
     // and shared across layers which use build_rs
     ggml_tensor * s_copy_main; // I32 [n_seqs]
@@ -571,6 +590,9 @@ public:
     std::vector<uint32_t> sj_kvarn_n_kv_streams;
     // [MU24D-NONSEQ] physical stream IDs for the active ubatch (allows non-contiguous multi-slot SJ-KVaRN batches)
     std::vector<uint32_t> sj_kvarn_streams;
+    // [HYDRA] minimum stream id across the full ubatch (UINT32_MAX = derive from sj_kvarn_streams) and first stream offset
+    uint32_t sj_kvarn_strm_min = UINT32_MAX;
+    int64_t  sj_kvarn_s0_strm  = 0;
     bool skip_unused = false; // fork: KV-only device-input graphs do not consume attention geometry
     bool tree1seq_live = false; // TREE1SEQ (N5): live tree ubatch (keeps chain and tree graphs distinct)
 
@@ -1518,6 +1540,11 @@ struct llm_graph_params {
             can_reuse_ubatch = ubatch.data && llm_graph_ubatch_row_groups(ubatch) == llm_graph_ubatch_row_groups(other.ubatch);
         }
 
+        // [HYDRA] the rows of each card are baked into the graph
+        if (can_reuse_ubatch && model && llama_hydra_active(*model)) {
+            can_reuse_ubatch = llama_hydra_dev0_rows(ubatch) == llama_hydra_dev0_rows(other.ubatch);
+        }
+
         if (!can_reuse_ubatch) {
             return false;
         }
@@ -1808,7 +1835,7 @@ struct llm_graph_context {
     const float norm_eps;
     const float norm_rms_eps;
 
-    const int64_t n_tokens;
+    mutable int64_t n_tokens; // mutable: a HYDRA data-parallel pass builds its layers over its own rows
     const int64_t n_outputs;
     const int32_t n_ctx_orig; // yarn
 
@@ -1898,6 +1925,8 @@ struct llm_graph_context {
         bool fused_rot = false; // Q/output rotation inside the FA node (ggml_sj_kvarn_fused_rot_enabled)
         const std::vector<uint32_t> * n_kv_streams = nullptr; // multi-stream: per-stream n_kv (see llm_graph_input_attn_kv)
         const std::vector<uint32_t> * stream_ids   = nullptr; // [MU24D-NONSEQ] physical stream IDs for non-contiguous ubatches
+        uint32_t strm_min = UINT32_MAX;                       // [HYDRA] min stream id across full ubatch (UINT32_MAX = derive from stream_ids)
+        int64_t  s0_strm  = 0;                                // [HYDRA] first stream index of this pass in the full ubatch (for ragged)
         ggml_tensor * wush_ao = nullptr; // EXPERIMENTAL WUSH-KV: output transform replacing the inverse Hadamard
         bool inksj = false; // INKKV: Inkling pair-packed heads (ggml-inksj.h marker on the node)
         int half_side = -1; // SJKV128-HALF: decode-split half node, real q values in lanes [128*side, +128) (ggml-inksj.h)
@@ -2398,6 +2427,23 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
+
+    // HYDRA (llama-hydra.cpp): rows of the ubatch owned by card 0 (-1 = hydra off), and the data-parallel block builder:
+    // x [n_embd, n_tokens] mirrored in, layers [il0, il1) run once per card over that card's rows (layer_fn builds one layer
+    // from the weights and attention inputs it is handed), mirrored rows out
+    int32_t hydra_n0 = -1;
+    // sequences of the pass being built (-1 = the whole ubatch) and whether it runs on card 1's weight copies
+    mutable int64_t hydra_n_seqs = -1;
+    mutable int64_t hydra_off    = 0;  // first ubatch row of the pass being built (row-indexed inputs the layer needs, e.g. the PLE rows)
+    mutable bool    hydra_twin   = false;
+    int64_t n_seqs_eff() const { return hydra_n_seqs >= 0 ? hydra_n_seqs : (int64_t) ubatch.n_seqs; }
+    int64_t n_seqs_unq_eff() const { return hydra_n_seqs >= 0 ? hydra_n_seqs : (int64_t) ubatch.n_seqs_unq; } // a pass holds whole, un-coupled sequences
+    const llama_layer & layer_of(int il) const; // llama-hydra.cpp: layers[il], or card 1's copy while a data-parallel pass 1 is built
+    // inp_rs: the recurrent input of a hybrid model (nullptr for attention-only models); the layer function gets the pass's
+    // views of both inputs
+    typedef std::function<ggml_tensor *(ggml_tensor *, int, llm_graph_input_attn_kv *, llm_graph_input_rs *, ggml_tensor *)> hydra_layer_fn;
+    ggml_tensor * build_hydra_block(ggml_tensor * x, int il0, int il1, llm_graph_input_attn_kv * inp, llm_graph_input_rs * inp_rs,
+            ggml_tensor * inp_pos, const hydra_layer_fn & layer_fn, int row_dim = 1) const; // row_dim: the axis of x that holds the rows (1 = [d, n], 2 = [d, hc, n])
     // fork (Q4ARCH-G4): store-only KV inputs targeting a draft KV cache context
     llm_graph_input_attn_kv * build_attn_inp_kv_store(const llama_kv_cache_context * mctx_dft) const;
 

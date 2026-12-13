@@ -1,4 +1,6 @@
 #include "llama-kv-cache.h"
+#include "llama-hydra.h"
+#include "../ggml/src/ggml-backend-impl.h" // ggml_backend_buft_is_meta (as llama-context.cpp)
 #include "llama-memory-hybrid.h"
 #include "llama-split-buft.h"
 #include "llama-inklsa.h"
@@ -17,6 +19,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cinttypes>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1988,6 +1991,43 @@ llama_kv_cache::llama_kv_cache(
     lsa_res_auto_off = !lsa_auto_ctx.empty() && !lsa_auto_any_res;
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
+    // [HYDRA] the caches of the data-parallel layers are mirrored: every card holds all of their cells. Refuse cleanly (a load error naming the
+    // range) when that plus the split share of the other caches cannot fit in the free memory of the card with the least, instead of the
+    // allocation aborting inside the meta backend. The compute buffers come later, so the margin is only a floor.
+    if (llama_hydra_active(model) && !model.no_alloc() && !model.devices.empty() && model.devices[0].is_meta) {
+        size_t mirrored = 0, split = 0;
+        int n_mirrored_layers = 0, n_cache_tensors = 0;
+        std::vector<char> seen_layer(model.hydra.dp.size(), 0);
+        for (auto & [buft, ctx] : alloc_list) {
+            if (!ggml_backend_buft_is_meta(buft)) { continue; }
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                if (t->view_src != nullptr) { continue; } // stream views of a cache tensor share its memory
+                int il = -1;
+                const std::string tname(t->name);
+                const size_t pos_l = tname.rfind("_l");
+                if (tname.compare(0, 6, "cache_") != 0 || pos_l == std::string::npos || pos_l + 2 >= tname.size() || !isdigit((unsigned char) tname[pos_l + 2])) { continue; }
+                il = atoi(tname.c_str() + pos_l + 2);
+                n_cache_tensors++;
+                if ((size_t) il < model.hydra.dp.size() && model.hydra.dp[il]) {
+                    mirrored += ggml_nbytes(t);
+                    if (!seen_layer[il]) { seen_layer[il] = 1; n_mirrored_layers++; }
+                } else {
+                    split += ggml_nbytes(t) / 2;
+                }
+            }
+        }
+        size_t dfree = 0, dtotal = 0;
+        ggml_backend_meta_device_get_memory_min(model.devices[0].dev, &dfree, &dtotal);
+        const size_t need = mirrored + split, floor_bytes = (size_t) 1024 << 20; // floor only: the compute buffers and the recurrent states come later
+        if (need + floor_bytes > dfree) {
+            throw std::runtime_error(format("LLAMA_TSPLIT_HYDRA=%s: the mirrored KV of the %d data-parallel layers needs %.0f MiB per card (+ %.0f MiB for the split caches), only %.0f MiB are free (%d cache tensors counted) "
+                    "after the weights: use a shorter range (e.g. first:K), a smaller context / fewer users, or a smaller KV type",
+                    llama_hydra_env() ? llama_hydra_env() : "?", n_mirrored_layers, mirrored / 1048576.0, split / 1048576.0, dfree / 1048576.0, n_cache_tensors));
+        }
+        LLAMA_LOG_INFO("%s: [HYDRA] mirrored KV of %d data-parallel layers: %.0f MiB per card (+ %.0f MiB split share), %.0f MiB free per card: fits\n",
+                __func__, n_mirrored_layers, mirrored / 1048576.0, split / 1048576.0, dfree / 1048576.0);
+    }
+
     for (auto & [buft, ctx] : alloc_list) {
         // fork (ELASTICMEM): map only the boot share of a paged shared elastic record pool at boot (first_ranges)
         struct elastic_first_guard {
@@ -2618,6 +2658,10 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 }
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    // [HYDRA] the two cards hold different cells of a data-parallel layer's cache: a copy across cards would miss its rows
+    if (llama_hydra_active(model) && llama_hydra_seq_dev(seq_id_src) != llama_hydra_seq_dev(seq_id_dst)) {
+        GGML_ABORT("LLAMA_TSPLIT_HYDRA: seq_cp between sequences of different cards is not supported (shared prefixes, parallel completions)");
+    }
     scratch_cancel();
     if (kv_stream_runtime.runtime != nullptr) {
         throw std::runtime_error("seq_cp is not supported while block KV streaming is active");
@@ -2975,9 +3019,11 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
         balloc.split_reset();
         balloc.set_split_pos_grid(sj_kvarn_split_grid); // [#197] full grid mode only
 
+        const bool allow_seq_gap = llama_hydra_active(model) && n_stream > 1 && is_sj_kvarn_nonseq_ok();
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
+            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch)
+                    : balloc.split_equal(n_ubatch, true, 0, nullptr, nullptr, 0, nullptr, allow_seq_gap);
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -3428,17 +3474,16 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
     uint32_t i_next = 0; // ragged: first ubatch row of stream s
     for (uint32_t s = 0; s < n_seqs; ++s) {
-        const auto seq_id = ubatch.seq_id_unq[s];
-
         // rows of this stream and its first row in the ubatch (equal: n_tps rows at s*n_tps)
         const uint32_t n_tokens = ragged ? ubatch.data->seq_rows[s] : n_tps;
         const uint32_t i0       = ragged ? i_next : s*n_tps;
         i_next += n_tokens;
 
         if (n_stream > 1) {
-            GGML_ASSERT(ubatch.n_seq_id[i0]    == 1);
-            GGML_ASSERT(ubatch.seq_id  [i0][0] == seq_id);
+            GGML_ASSERT(ubatch.n_seq_id[i0] == 1);
         }
+        // [HYDRA] with n_stream > 1 and card-0-first partitioning, row stream order may differ from ascending seq_id_unq
+        const auto seq_id = n_stream > 1 ? ubatch.seq_id[i0][0] : ubatch.seq_id_unq[s];
 
         res.s0 = std::min<uint32_t>(res.s0, seq_to_stream[seq_id]);
         res.s1 = std::max<uint32_t>(res.s1, seq_to_stream[seq_id]);
@@ -6431,6 +6476,10 @@ bool llama_kv_cache::is_sj_kvarn_nonseq_ok() const {
            llama_lsa_cfg().mode == llama_lsa_config::OFF && sj_nonseq_enabled();
 }
 
+bool llama_kv_cache::is_hydra_active() const {
+    return llama_hydra_active(model);
+}
+
 // the visible-cell count of each row, if the used cells are contiguous from 0 and ascending in position.
 // For M-RoPE (is_pos_2d), a row is still an exact prefix iff no used cell at the same 1D position has a greater 2D (y, x).
 static bool kq_mask_seq_prefix_counts(const llama_kv_cells & cells, const llama_ubatch * ubatch, int64_t n_kv,
@@ -7952,6 +8001,10 @@ void llama_kv_cache::state_write_idx_ring_meta(llama_io_write_i & io, llama_seq_
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    if (llama_hydra_active(model) && seq_id < 0) {
+        throw std::runtime_error("LLAMA_TSPLIT_HYDRA: whole-context state_write (seq_id == -1) is not supported; save per sequence");
+    }
+    llama_hydra_read_dev_guard hydra_read_guard(llama_hydra_active(model) ? seq_id : -1);
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -8786,6 +8839,7 @@ void llama_kv_cache::state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
         throw std::runtime_error("SJ-KVaRN exact checkpoint: needs one sequence");
     }
+    llama_hydra_read_dev_guard hydra_read_guard(llama_hydra_active(model) ? seq_id : -1);
     const uint32_t strm = seq_to_stream[seq_id];
     const auto & st = sj_kvarn_st[strm];
     const auto & cells = v_cells[strm];
@@ -10837,6 +10891,7 @@ void llama_kv_cache::tree1seq_compact_rows(
 }
 
 bool llama_kv_cache::tree1seq_commit(llama_seq_id seq, const int32_t * path_cols, int32_t n, llama_context * lctx) {
+    llama_hydra_read_dev_guard hydra_read_guard(llama_hydra_active(model) ? seq : -1);
     auto it = tree1.find(seq);
     if (it == tree1.end() || !it->second.recorded || n < 1 || path_cols == nullptr || path_cols[0] != 0) {
         return false;

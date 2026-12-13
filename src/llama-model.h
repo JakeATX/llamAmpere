@@ -8,6 +8,7 @@
 #include "llama-vocab.h"
 #include "llama-d1.h"
 
+#include "ggml-cpp.h"
 #include <map>
 #include <atomic>
 #include <memory>
@@ -790,6 +791,16 @@ struct llama_layer {
     struct llama_layer_switch_lora switch_lora;
 };
 
+// HYDRA (llama-hydra.h): the data-parallel layers of the policy and the second weight copy their rows run with
+struct llama_hydra_cfg {
+    bool on = false;
+    std::vector<uint8_t> dp;                              // per layer: 1 = data-parallel
+    std::unordered_set<const struct ggml_tensor *> twins; // the copy of every DP-layer weight that lives on card 1 (the originals sit on card 0)
+    std::vector<llama_layer> twin_layers;                 // per layer (DP layers only): layers[il] with every weight swapped for its twin
+    ggml_context_ptr         twin_ctx;
+    ggml_backend_buffer_ptr  twin_buf;
+};
+
 struct llama_device {
     bool is_meta;
 
@@ -1223,6 +1234,9 @@ struct llama_model {
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
 
+    // HYDRA (LLAMA_TSPLIT_HYDRA), see llama-hydra.h
+    llama_hydra_cfg hydra;
+
     int64_t t_load_us  = 0;
     int64_t t_start_us = 0;
 
@@ -1408,6 +1422,11 @@ struct llama_model_base : public llama_model {
     void load_vocab  (llama_model_loader & ml) override;
     bool load_tensors(llama_model_loader & ml) override;
     void load_prec_policy(llama_model_loader & ml);
+
+    // HYDRA (llama-hydra.cpp): read the policy before the buffers are allocated; make the card-1 weight copies after the load
+    void hydra_setup();
+    void hydra_make_twins();
+    void hydra_pick_auto(const std::string & spec, std::vector<uint8_t> & dp);
 
     // model must define these
     void load_arch_hparams(llama_model_loader & ml) override = 0;

@@ -1,4 +1,5 @@
 #include "llama-memory-recurrent.h"
+#include "llama-hydra.h"
 
 #include "ggml-backend.h"
 #include "ggml-tree1seq.h"
@@ -40,7 +41,7 @@ llama_memory_recurrent::llama_memory_recurrent(
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
                      bool   gdn_replay_req,
-    const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
+    const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max), hydra_active(llama_hydra_active(model)), ctxs_bufs(no_alloc) {
     const int32_t n_layer = hparams.n_layer();
 
     head = 0;
@@ -647,6 +648,9 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
 void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     if (seq_id_src == seq_id_dst) {
         return;
+    }
+    if (hydra_active && llama_hydra_seq_dev(seq_id_src) != llama_hydra_seq_dev(seq_id_dst)) {
+        GGML_ABORT("LLAMA_TSPLIT_HYDRA: recurrent seq_cp between sequences of different cards is not supported");
     }
     if (fast_ssm_verify && seq_id_src >= 0 && (size_t) seq_id_src < fast_verify.size()) {
         flush_fast_verify(/*commit_conv=*/true, /*sync=*/true, seq_id_src, /*normalize_plane0=*/true);
@@ -1842,6 +1846,10 @@ size_t llama_memory_recurrent::size_p_bytes() const {
 
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     GGML_UNUSED(flags);
+    if (hydra_active && seq_id < 0) {
+        throw std::runtime_error("LLAMA_TSPLIT_HYDRA: whole-context recurrent state_write (seq_id == -1) is not supported; save per sequence");
+    }
+    llama_hydra_read_dev_guard hydra_read_guard(hydra_active ? seq_id : -1);
 
     if (fast_ssm_verify) {
         if (!const_cast<llama_memory_recurrent *>(this)->flush_fast_verify(/*commit_conv=*/false, /*sync=*/true, seq_id)) {

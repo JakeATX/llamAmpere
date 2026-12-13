@@ -386,6 +386,7 @@ private:
     const llama_hparams & hparams;
 
     const uint32_t n_seq_max = 1;
+    const bool hydra_active  = false;
 
     // ggml contexts for the RS cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
