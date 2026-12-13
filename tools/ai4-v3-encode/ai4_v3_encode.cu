@@ -1258,8 +1258,12 @@ static __global__ void __launch_bounds__(128, 4) k_v3_ai65nl_encode_chunk_ldlq(
 // =================================================================================================
 static __device__ __forceinline__ int dev_aik_level_u8(uint32_t state, uint32_t C_mul) {
     const uint32_t x = state * C_mul;
-    // Sum of the four unsigned bytes of x plus the rounding bias 2, in one unsigned dp4a (max 4*255+2 = 1022, no overflow).
+    // Sum of the four unsigned bytes of x plus the rounding bias 2 (max 4*255+2 = 1022, no overflow).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     return (int) (__dp4a(x, 0x01010101u, 2u) >> 2); // in [0..255], value = lv - 128
+#else
+    return (int) (((x & 0xffu) + ((x >> 8) & 0xffu) + ((x >> 16) & 0xffu) + ((x >> 24) & 0xffu) + 2u) >> 2);
+#endif
 }
 
 template <int KBITS, uint32_t CMUL>
