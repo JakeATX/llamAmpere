@@ -321,10 +321,35 @@ static void test(void) {
         assert(common_card_preset_auto_pick("dense", 10240) == "10dense");
         assert(common_card_preset_auto_pick("dense", 8192) == "8dense");
         assert(common_card_preset_auto_pick("dense", 6144).empty());
+        assert(common_card_preset_auto_pick("qwen4", 16384) == "16qwen4");
         assert(common_card_preset_auto_pick("qwen4", 12288) == "12qwen4");
         assert(common_card_preset_auto_pick("qwen4", 10240) == "10qwen4");
         assert(common_card_preset_auto_pick("qwen4", 8192) == "8qwen4");
         assert(common_card_preset_auto_pick("qwen4", 6144).empty());
+        {
+            // Regression: 16qwen4 preset + small-card classifier + dense preset env defaults
+            const auto & p16q = common_card_preset_get("16qwen4");
+            assert(p16q.name == "16qwen4" && p16q.ub_cap == 4096);
+            const auto & p16qh = common_card_preset_get("16qwen4-headless");
+            assert(p16qh.name == "16qwen4");
+            common_params cp16;
+            cp16.card_preset = "16qwen4";
+            assert(common_is_small_card_preset_or_gpu(cp16));
+            auto has_env = [](const common_card_preset & p, const char * k, const char * v) {
+                for (const auto & kv : p.env) {
+                    if (kv.first == k && (v == nullptr || kv.second == v)) { return true; }
+                }
+                return false;
+            };
+            for (const char * dn : { "8dense", "10dense", "12dense", "16dense" }) {
+                const auto & dp = common_card_preset_get(dn);
+                assert(!has_env(dp, "LLAMA_LSA_GRAPH_REUSE", "0"));
+                assert(has_env(dp, "GGML_CUDA_AIF_STAGED_GEMM", "1"));
+            }
+            const auto & p8d = common_card_preset_get("8dense");
+            assert(has_env(p8d, "LLAMA_LSA_ADAPT", "0"));
+            assert(has_env(p8d, "LLAMA_LSA_KEEP", "16384"));
+        }
         assert(common_card_preset_auto_pick("", 24576).empty());
         assert(common_card_preset_auto_pick("nosuch", 24576).empty());
         {
@@ -404,6 +429,17 @@ static void test(void) {
             assert(!parse_card({"--preset", "auto"}, none));
             assert(!parse_card({"--preset", "auto-headless", "-m", "/nonexistent/x.gguf"}, none));
             assert(!parse_card({"--preset", "auto", "headless", "-m", "/nonexistent/x.gguf"}, none));
+        }
+        for (const auto & args : std::vector<std::vector<std::string>>{
+                {"--preset", "16qwen4"}, {"16qwen4"}, {"--preset", "16qwen4", "headless"},
+                {"16qwen4", "headless"}, {"16qwen4-headless"}, {"--preset", "16qwen4-headless"}}) {
+            common_params selected;
+            assert(parse_card(args, selected));
+            const bool headless = args.back() == "headless" || string_ends_with(args.back(), "-headless");
+            assert(selected.card_preset == "16qwen4" && selected.card_preset_ctx_default && selected.fit_params);
+            assert(selected.card_preset_headless == headless && selected.n_ctx == 262144);
+            assert(common_is_small_card_preset_or_gpu(selected));
+            assert(common_default_draft_window_cap(1, common_is_small_card_preset_or_gpu(selected)) == 65536);
         }
         for (const std::string name : {"24dense", "16dense", "12dense", "10dense", "8dense"}) {
             for (const auto & args : std::vector<std::vector<std::string>>{

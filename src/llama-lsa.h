@@ -122,7 +122,7 @@ struct llama_lsa_config {
     bool        blk_lse   = false;  // LLAMA_LSA_BLK_LSE=1: per-cell block pick ranks blocks by the floor-free block logsumexp (REC_BLK always does)
     bool        fused_sel = false;  // LLAMA_LSA_FUSED_SEL=1: block pick (eligibility + top-k + select) as one op (GGML_OP_LSA_BLOCK_SELECT)
     bool        headsplit = true;   // LLAMA_LSA_HEADSPLIT=0 (default on; kill switch): allow SJ-KVaRN head split under -sm tensor when LSA is on
-    bool        graph_reuse = true; // LLAMA_LSA_GRAPH_REUSE=1 (default on for manual LSA; presets set 0; kill switch =0): an LSA graph may be reused
+    bool        graph_reuse = true; // LLAMA_LSA_GRAPH_REUSE=1 (default on for eligible LSA runs, including adaptive keep and dense presets; kill switch =0): an LSA graph may be reused
                                     // like a dense one once its index and mean caches are settled (including when
                                     // LLAMA_LSA_RESIDENT=auto keeps bodies on-card or with fixed-buffer resident slots;
                                     // see llama_lsa_graph_reuse_eligible and llm_graph_input_attn_kv)
