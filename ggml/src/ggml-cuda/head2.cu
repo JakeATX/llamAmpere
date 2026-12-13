@@ -55,6 +55,7 @@ struct h2_entry {
     float    softcap;
     float    cslack;   // float error coefficient (x D~)
     float    cl1;      // L1 low-bit coefficient (x D~)
+    float    cl2;      // L2 Cauchy-Schwarz multiplier: 1.0 = deterministic worst-case; sigma/sqrt(K) = RMS screen
     float  * rn;       // [nrows] device: || d (l - 1.5) ||_2 per row, rounded up
     ggml_backend_buffer_t own_buf;
     void   * lo_host;
@@ -313,7 +314,7 @@ template <int T, int RW, int NW>
 __launch_bounds__(32*NW)
 static __global__ void k_h2_q6k_screen(const uint8_t * __restrict__ hi, const int64_t hs, const int nb, const int nr,
         const float * __restrict__ x, const int64_t sx, const float * __restrict__ s8, const float * __restrict__ a8,
-        const int g8, const float cslack, const float cl1, const float * __restrict__ rn, const float * __restrict__ xn,
+        const int g8, const float cslack, const float cl1, const float cl2, const float * __restrict__ rn, const float * __restrict__ xn,
         float * __restrict__ lo_o, float * __restrict__ hi_o, float * __restrict__ bmax) {
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
@@ -397,7 +398,7 @@ static __global__ void k_h2_q6k_screen(const uint8_t * __restrict__ hi, const in
             const float cs   = warp_reduce_sum<32>(c[r][t]);
             const float as   = warp_reduce_sum<32>(a[r][t]);
             const float xnt  = xn[t];
-            const float lowb = fminf(__fmul_ru(as, cl1), __fmul_ru(rnr, xnt));
+            const float lowb = fminf(__fmul_ru(as, cl1), __fmul_ru(__fmul_ru(rnr, cl2), xnt));
             const float rho  = __fadd_ru(__fadd_ru(__fmul_ru(as, cslack), lowb), 1e-30f);
             float l = __fsub_rd(cs, rho);
             float h = __fadd_ru(cs, rho);
@@ -916,7 +917,7 @@ static void h2_run(ggml_backend_cuda_context & ctx, const h2_entry & e, const gg
 
     k_h2_prep<<<T, 256, 0, stream>>>(x, sx, g8, s8.get(), a8.get(), xn.get(), hist.get(), cnt.get());
     if (is_q6k) {
-        k_h2_q6k_screen<T, RW, NW><<<nblk, 32*NW, 0, stream>>>(hi, hs, nb, nr, x, sx, s8.get(), a8.get(), g8, e.cslack, e.cl1, e.rn + r0, xn.get(),
+        k_h2_q6k_screen<T, RW, NW><<<nblk, 32*NW, 0, stream>>>(hi, hs, nb, nr, x, sx, s8.get(), a8.get(), g8, e.cslack, e.cl1, e.cl2, e.rn + r0, xn.get(),
                 lob.get(), hib.get(), bmax.get());
     } else {
         k_h2_screen<T, RW, NW><<<nblk, 32*NW, 0, stream>>>(hi, hs, nb, nr, x, sx, s8.get(), a8.get(), g8, e.cslack, e.cl1, e.rn + r0, xn.get(),
@@ -1164,6 +1165,8 @@ bool ggml_cuda_head2_prepare(ggml_tensor * t, int mode, int device, int top_k, f
     e->softcap = softcap;
     e->cslack  = is_q6k ? head2::coef_slack_q6_k(nb) : head2::coef_slack(nb);
     e->cl1     = is_q6k ? head2::coef_l1_q6_k(nb)    : head2::coef_l1(nb);
+    const float sigma = h2_env_f("GGML_CUDA_HEAD2_SIGMA", 0.0f);
+    e->cl2     = (is_q6k && sigma > 0.0f) ? std::min(1.0f, sigma / std::sqrt((float) ne0)) : 1.0f;
 
     const bool shadow_on = getenv("GGML_CUDA_HEAD2_SHADOW") && atoi(getenv("GGML_CUDA_HEAD2_SHADOW")) != 0;
     const bool stats_on  = shadow_on || (getenv("GGML_CUDA_HEAD2_STATS") && atoi(getenv("GGML_CUDA_HEAD2_STATS")) != 0);
