@@ -1,4 +1,5 @@
 #include "qsa-resident.cuh"
+#include "kv-tier-buf.cuh"
 #include "ggml-backend-impl.h"
 
 #include <algorithm>
@@ -33,7 +34,8 @@ static const char * qsa_resident_name(ggml_backend_buffer_type_t buft) {
 }
 
 bool ggml_cuda_qsa_resident_is_buft(ggml_backend_buffer_type_t buft) {
-    return buft && (buft->iface.get_name == qsa_resident_name || ggml_cuda_qsa_clock_is_buft(buft));
+    return buft && (buft->iface.get_name == qsa_resident_name || ggml_cuda_qsa_clock_is_buft(buft) ||
+            ggml_cuda_kv_tier_buft_is_tiered(buft));
 }
 
 static qsa_resident_tensor * qsa_resident_entry(const ggml_tensor * tensor) {
@@ -198,6 +200,7 @@ size_t ggml_backend_cuda_qsa_resident_shared_bytes(ggml_backend_buffer_type_t bu
 const char * ggml_cuda_qsa_resident_body(const ggml_tensor * body) {
     const ggml_tensor * root = body;
     while (root->view_src) root = root->view_src;
+    if (root->buffer && ggml_cuda_kv_tier_is_buft(root->buffer->buft)) return ggml_cuda_kv_tier_body(body);
     if (root->buffer && ggml_cuda_qsa_clock_is_buft(root->buffer->buft)) return ggml_cuda_qsa_clock_body(body);
     auto * entry = qsa_resident_entry(body);
     // Body records are aligned; the low bit identifies a device-side split map.

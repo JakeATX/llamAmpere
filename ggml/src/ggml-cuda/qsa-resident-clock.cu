@@ -1,4 +1,5 @@
 #include "qsa-resident-clock.cuh"
+#include "kv-tier-buf.cuh"
 #include "qsa-clock-fast.cuh"
 #include "ggml-backend-impl.h"
 #include "../ggml-sjkvarn.h"
@@ -1005,6 +1006,7 @@ bool ggml_cuda_lsa_page_full_stage(const ggml_tensor * body) {
 }
 
 const char * ggml_cuda_qsa_clock_body(const ggml_tensor * body) {
+    if (ggml_cuda_kv_tier_is_tensor(body)) return ggml_cuda_kv_tier_body(body);
     auto * entry = qsa_clock_entry(body);
     // Body records are aligned; the low bit identifies a device-side split map.
     // tag 3: QSA four-cell pages; tag 2: LSA strip slots (read only by the SJ-KVaRN stream kernel, others read host) or
@@ -1399,6 +1401,7 @@ static void qsa_clock_written(ggml_backend_buffer_t buffer, const ggml_tensor * 
 }
 
 void ggml_cuda_qsa_clock_refresh(ggml_backend_cuda_context & ctx, const ggml_tensor * body) {
+    if (ggml_cuda_kv_tier_is_tensor(body)) { ggml_cuda_kv_tier_refresh(ctx, body); return; }
     auto * e = qsa_clock_entry(body);
     if (!e) return;
     lsa_pf_join(ctx.stream(), e); // the seal refresh reads this layer's table: an in-flight prefetch must land first
@@ -1521,6 +1524,7 @@ static __global__ void qsa_clock_copy_misses(ggml_cuda_qsa_clock_map m) {
 
 void ggml_cuda_qsa_clock_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
     if (!dst->src[5] || !dst->src[6]) return;
+    if (ggml_cuda_kv_tier_is_tensor(dst->src[5])) { ggml_cuda_kv_tier_prepare_qsa(ctx, dst); return; }
     auto * e = qsa_clock_entry(dst->src[5]);
     if (!e || e->map.cells != GGML_QSA_PAGE_CELLS) return; // LSA strips/records resolve elsewhere (ggml_cuda_qsa_strip_prepare, ggml_cuda_lsa_page_prepare)
     const auto * mask = dst->src[3];
@@ -1707,18 +1711,21 @@ static __global__ void qsa_strip_copy_misses(ggml_cuda_qsa_clock_map m, int coun
 }
 
 void ggml_cuda_qsa_strip_join(ggml_backend_cuda_context & ctx, const ggml_tensor * body) {
+    if (ggml_cuda_kv_tier_is_tensor(body)) { ggml_cuda_kv_tier_join(ctx, body); return; }
     auto * e = body ? qsa_clock_entry(body) : nullptr;
     if (e && e->map.cells == GGML_LSA_STRIP_CELLS) lsa_pf_join(ctx.stream(), e);
 }
 
 bool ggml_cuda_qsa_strip_body(const ggml_tensor * body) {
     if (!body) return false;
+    if (ggml_cuda_kv_tier_is_tensor(body)) return ggml_cuda_kv_tier_is_active_strip(body);
     const auto * e = qsa_clock_entry(body);
     return e && e->map.cells == GGML_LSA_STRIP_CELLS;
 }
 
 void ggml_cuda_qsa_strip_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * body, const int32_t * desc,
         const int32_t * list) {
+    if (ggml_cuda_kv_tier_is_tensor(body)) { ggml_cuda_kv_tier_prepare_strip(ctx, body, desc, list); return; }
     auto * e = body ? qsa_clock_entry(body) : nullptr;
     if (!e || e->map.cells != GGML_LSA_STRIP_CELLS || !desc || !list) return;
     lsa_pf_join(ctx.stream(), e); // LLAMA_LSA_J3_LEAD: the strip prefetch for this layer lands before its resolve
@@ -1912,6 +1919,7 @@ static __global__ void lsa_page_copy_misses(ggml_cuda_qsa_clock_map m) {
 }
 
 const char * ggml_cuda_lsa_page_body(const ggml_tensor * body) {
+    if (ggml_cuda_kv_tier_is_tensor(body)) return ggml_cuda_kv_tier_body(body);
     const auto * e = body ? qsa_clock_entry(body) : nullptr;
     if (!e || e->map.cells != GGML_LSA_PAGE_CELLS) {
         return body ? static_cast<const char *>(body->data) : nullptr;
@@ -1920,6 +1928,7 @@ const char * ggml_cuda_lsa_page_body(const ggml_tensor * body) {
 }
 
 const int32_t * ggml_cuda_lsa_page_table(const ggml_tensor * body, uint32_t * records) {
+    if (ggml_cuda_kv_tier_is_tensor(body)) return ggml_cuda_kv_tier_table(body, records);
     const auto * e = body ? qsa_clock_entry(body) : nullptr;
     if (!e || e->map.cells != GGML_LSA_PAGE_CELLS) {
         return nullptr;
@@ -2339,6 +2348,7 @@ static __global__ void lsa_page_spec_recall(ggml_cuda_qsa_clock_map m, const int
 
 void ggml_cuda_lsa_page_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
     if (!dst->src[5] || !dst->src[6]) return;
+    if (ggml_cuda_kv_tier_is_tensor(dst->src[5])) { ggml_cuda_kv_tier_prepare_page(ctx, dst); return; }
     auto * e = qsa_clock_entry(dst->src[5]);
     if (!e || e->map.cells != GGML_LSA_PAGE_CELLS) return;
     const int bits = ggml_get_op_params_i32(dst, 5);

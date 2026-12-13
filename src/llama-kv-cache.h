@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-kv-tier.h"
 #include "llama-memory.h"
 
 #include <algorithm>
@@ -680,6 +681,9 @@ public:
     std::function<bool(ggml_backend_dev_t, size_t)> elastic_make_room_prepare;
     std::function<size_t(ggml_backend_dev_t)>       elastic_transient_growth;
     ggml_backend_t                                  elastic_be = nullptr; // fork (ELASTICMEM): owning CUDA backend for stream-scoped map/unmap
+    bool               kv_tier_on() const     { return kv_tier.active(); }
+    ggml_backend_dev_t kv_tier_device() const { return kv_tier.active() ? kv_tier.get_entries()[0].dev : nullptr; }
+    ggml_backend_t     kv_tier_be = nullptr;  // owning CUDA backend for stream-scoped KV-tier VMM sync/unmap
     // fork (WIN0LOAN, LLAMA_ELASTIC_KV_MU=1): the shared record pool of several slots in the VMM buffer. Records go out
     // lowest id first, so the ones in use sit below elastic_records_hw(); the context keeps the pages of the records
     // below the high-water mark plus one call's worth mapped, never fewer than LLAMA_ELASTIC_KV_MU_PCT % (default 80)
@@ -782,6 +786,15 @@ private:
     bool swa_plan(uint32_t n_new, std::vector<uint32_t> & keep, std::vector<uint32_t> & dst, bool & same) const;
 
     void elastic_init(); // after the buffers are allocated
+    void kv_tier_init(); // Dynamic Tiered KV Cache (LLAMA_KV_TIER=auto, opt-in)
+    void kv_tier_evaluate_live();
+    llama_kv_tier_runtime kv_tier;
+    struct kv_tier_pending_info {
+        ggml_backend_dev_t dev = nullptr;
+        llama_kv_tier_spec spec{};
+        int64_t            hot_ceiling_cells = 0;
+    };
+    std::map<ggml_backend_buffer_type_t, kv_tier_pending_info> kv_tier_pending;
     // fork (ELASTICMEM): boot-share mapping and no_alloc breakdown estimate for the paged shared record pool
     using elastic_first_fn = void (*)(const size_t *, const size_t *, int);
     uint32_t         elastic_mu_boot_groups() const;

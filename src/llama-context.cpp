@@ -3044,6 +3044,16 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     return peak > cur ? peak - cur : 0;
                 };
             }
+            if (kv && kv->kv_tier_on()) {
+                if (ggml_backend_dev_t tdev = kv->kv_tier_device()) {
+                    for (ggml_backend_t be : backend_ptrs) {
+                        if (be != backend_tsplit_sampler && ggml_backend_get_device(be) == tdev) {
+                            kv->kv_tier_be = be;
+                            break;
+                        }
+                    }
+                }
+            }
         }
         // fork (WIN0LOAN): an MTP draft window cache with a movable window gets the loan
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.draft_attn_window_max > cparams.draft_attn_window) {

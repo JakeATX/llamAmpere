@@ -26,6 +26,7 @@
 #include "llama-sampler.h"
 
 #include "llama-kv-cache.h"
+#include "llama-kv-tier.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
@@ -7323,6 +7324,11 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
                     if (!selu && uop) {
                         ggml_tensor * Ul = ggml_lsa_unit_lse(ctx0, PT, qi, mk2, (int) F, (float) cfg.block_tau);
                         cb(Ul, "lsa_unit_lse", il);
+                        if (llama_kv_tier_cfg().enabled && inp->mctx != nullptr && inp->mctx->get_sj_kvarn_body(il) != nullptr) {
+                            const auto & sj = inp->mctx->get_sj_kvarn();
+                            const bool is_paged = inp->mctx->get_n_stream_cache() > 1;
+                            llama_kv_tier_bind_scores(Ul, inp->mctx->get_sj_kvarn_body(il), (uint32_t) F, sj.sink, is_paged);
+                        }
                         if (!cfg.score_log.empty() && n_kv >= cfg.score_log_min_kv && Ul->type == GGML_TYPE_F32) {
                             // LLAMA_LSA_SCORE_LOG: row 0 position, T, then the row max of each unit score, to the host log
                             ggml_tensor * um = Ul;

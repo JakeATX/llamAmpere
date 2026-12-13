@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
+#include "kv-tier-buf.cuh"
 #include "fattn-sjkvarn-wide.cuh"
 #include "../ggml-sjkvarn.h"
 
@@ -613,7 +614,17 @@ static __device__ __forceinline__ void fattn_sj_compact_clock_row(
     }
     const int page = record * 32 + (token >> 2);
     const int slot = __ldg(m.table + page);
-    if (slot < 0) {
+    const char * row = (slot >= 0)
+            ? m.card + (size_t(slot) * m.heads + kv.resident_head) * GGML_QSA_PAGE_HEAD_BYTES
+            : (slot <= -3 && m.stage != nullptr)
+                ? m.stage + (size_t(-3 - slot) * m.heads + kv.resident_head) * GGML_QSA_PAGE_HEAD_BYTES
+                : nullptr;
+    const char * meta = m.meta + (size_t(record) * m.heads + kv.resident_head) * GGML_QSA_META_HEAD_BYTES;
+    const int t = token & 3;
+    const char * hsrc = (!row && m.host != nullptr && token >= 0 && token < 128)
+            ? (m.host + size_t(record) * m.stride + size_t(kv.resident_head) * (m.stride / m.heads))
+            : nullptr;
+    if (!row && !hsrc) {
         if constexpr (COALESCED_STORE) {
             reinterpret_cast<uint4 *>(k_out + out)[lane] = make_uint4(0u, 0u, 0u, 0u);
             reinterpret_cast<uint4 *>(v_out + out)[lane] = make_uint4(0u, 0u, 0u, 0u);
@@ -626,13 +637,26 @@ static __device__ __forceinline__ void fattn_sj_compact_clock_row(
         }
         return;
     }
-    const char * row  = m.card + (size_t(slot) * m.heads + kv.resident_head) * GGML_QSA_PAGE_HEAD_BYTES;
-    const char * meta = m.meta + (size_t(record) * m.heads + kv.resident_head) * GGML_QSA_META_HEAD_BYTES;
-    const int t = token & 3;
     half2 vals[4];
     {
-        const half2 ktok   = __half2half2(__ldg(reinterpret_cast<const half *>(row + 1024) + t));
-        const uint32_t kw  = __ldg(reinterpret_cast<const uint32_t *>(row + t * 128) + lane);
+        half2 ktok;
+        uint32_t kw = 0u;
+        if (row) {
+            ktok = __half2half2(__ldg(reinterpret_cast<const half *>(row + 1024) + t));
+            kw   = __ldg(reinterpret_cast<const uint32_t *>(row + t * 128) + lane);
+        } else {
+            ktok = __half2half2(__ldg(reinterpret_cast<const half *>(hsrc + 33792) + token));
+            const uint32_t * kpay = reinterpret_cast<const uint32_t *>(hsrc);
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int d = 2 * (4 * lane + it);
+                const uint32_t b0 = ggml_sj_kvarn::code_bit(token, d,     false, 256, 128, 4);
+                const uint32_t b1 = ggml_sj_kvarn::code_bit(token, d + 1, false, 256, 128, 4);
+                const uint32_t bv = ((kpay[b0 / 32] >> (b0 % 32)) & 15u) |
+                                   (((kpay[b1 / 32] >> (b1 % 32)) & 15u) << 4);
+                kw |= bv << (8u * it);
+            }
+        }
         const half2 * ks_h2 = reinterpret_cast<const half2 *>(meta);
         const half2 * kz_h2 = reinterpret_cast<const half2 *>(meta + 512);
 #pragma unroll
@@ -655,9 +679,26 @@ static __device__ __forceinline__ void fattn_sj_compact_clock_row(
         }
     }
     {
-        const half2 vs    = __half2half2(__ldg(reinterpret_cast<const half *>(row + 1032) + t));
-        const half2 vz    = __half2half2(__ldg(reinterpret_cast<const half *>(row + 1040) + t));
-        const uint32_t vw = __ldg(reinterpret_cast<const uint32_t *>(row + 512 + t * 128) + lane);
+        half2 vs, vz;
+        uint32_t vw = 0u;
+        if (row) {
+            vs = __half2half2(__ldg(reinterpret_cast<const half *>(row + 1032) + t));
+            vz = __half2half2(__ldg(reinterpret_cast<const half *>(row + 1040) + t));
+            vw = __ldg(reinterpret_cast<const uint32_t *>(row + 512 + t * 128) + lane);
+        } else {
+            vs = __half2half2(__ldg(reinterpret_cast<const half *>(hsrc + 34560) + token));
+            vz = __half2half2(__ldg(reinterpret_cast<const half *>(hsrc + 34816) + token));
+            const uint32_t * vpay = reinterpret_cast<const uint32_t *>(hsrc + 16384);
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int d = 2 * (4 * lane + it);
+                const uint32_t b0 = ggml_sj_kvarn::code_bit(token, d,     true, 256, 128, 4);
+                const uint32_t b1 = ggml_sj_kvarn::code_bit(token, d + 1, true, 256, 128, 4);
+                const uint32_t bv = ((vpay[b0 / 32] >> (b0 % 32)) & 15u) |
+                                   (((vpay[b1 / 32] >> (b1 % 32)) & 15u) << 4);
+                vw |= bv << (8u * it);
+            }
+        }
         const half * vch_h = reinterpret_cast<const half *>(meta + 1024);
 #pragma unroll
         for (int it = 0; it < 4; ++it) {
@@ -1244,7 +1285,8 @@ static bool sj_kvarn_compact_eligible(
     }
     const ggml_backend_buffer_type_t body_buft = (body_root && body_root->buffer) ?
             ggml_backend_buffer_get_type(body_root->buffer) : nullptr;
-    const bool is_clock_pages = dst->src[5] != nullptr && ggml_cuda_qsa_clock_is_buft(body_buft) &&
+    const bool is_clock_pages = dst->src[5] != nullptr &&
+            (ggml_cuda_qsa_clock_is_buft(body_buft) || ggml_cuda_kv_tier_buft_is_tiered(body_buft)) &&
             ((reinterpret_cast<uintptr_t>(ggml_cuda_qsa_clock_body(dst->src[5])) & 3u) == 3u);
     const int64_t bound = ggml_get_op_params_i32(dst, 4);
     const int64_t positions = ggml_get_op_params_i32(dst, 6);
@@ -1299,6 +1341,20 @@ static bool sj_kvarn_compact_eligible(
             return false;
         }
     } else {
+        // Mirror resident/CLOCK guards on the F16-mask branch as well.
+        if (is_clock_pages) {
+            const ggml_tensor * ids = dst->src[7];
+            const bool ids_ok = ids != nullptr &&
+                    ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
+                    ids->ne[0] > 0 && ids->ne[1] >= Q->ne[1] && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+                    (ids->nb[1] % sizeof(int32_t)) == 0 &&
+                    ((uintptr_t) ids->data % sizeof(int32_t)) == 0;
+            if (!sj_kvarn_compact_clock_enabled() || !ids_ok) {
+                return false;
+            }
+        } else if (body_buft && (ggml_cuda_qsa_resident_is_buft(body_buft) || ggml_cuda_qsa_clock_is_buft(body_buft))) {
+            return false;
+        }
         if (mask->type != GGML_TYPE_F16 || mask->nb[0] != sizeof(half) ||
                 mask->ne[0] < positions || mask->nb[1]%16 != 0 || mask->nb[1]/sizeof(half) > INT32_MAX) {
             return false;
