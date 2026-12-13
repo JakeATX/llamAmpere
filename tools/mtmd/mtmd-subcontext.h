@@ -176,8 +176,8 @@ struct mtmd_subcontext {
     // reserve the compute buffers for the given batch
     void warmup(const mtmd_image_f32_batch & batch);
 
-    // measure exact compute workspace bytes for `batch` on `target_dev` (NULL = this subcontext's primary device)
-    // without allocating any backend buffers
+    // estimate single-buffer compute workspace bytes for `batch` on `target_dev` (NULL = this subcontext's primary device)
+    // without allocating any backend buffers (single-device gallocr estimate; excludes scheduler split copies)
     size_t estimate_compute_bytes(const mtmd_image_f32_batch & batch, ggml_backend_dev_t target_dev, mtmd_flash_attn_type fa_override);
 
     // TODO: remove encode_image() and always use batched version

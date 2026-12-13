@@ -1536,9 +1536,7 @@ extern "C" {
         bool     sufficient;      // true iff free_after >= need_bytes + margin_bytes
         bool     sched_released;  // true if idle compute scheduler buffers were actually released
         bool     pool_trimmed;    // true if GPU backend temporary pool was trimmed
-        bool     moe_trimmed;     // true if runtime scheduler MoE cache was trimmed
-        bool     moe_suspended;   // true if MoE expert cache banks were suspended/shrunk
-        bool     kvtail_dropped;  // true if VMM kvtail expert slots were retired
+        bool     moe_suspended;   // true if MoE expert cache banks were suspended
     };
 
     // Borrow temporary GPU VRAM from `ctx` for `need_bytes` (+ `margin_bytes` safety cushion) on `dev`

@@ -370,13 +370,24 @@ static int run_gpu_smoke(const char * model_path, const char * mmproj_path, cons
         float ref_logit = 0.0f;
         const llama_token ref_top = greedy_top_token(ctx, vocab, &ref_logit);
         const float * ref_logits_ptr = llama_get_logits_ith(ctx, -1);
+        CHECK(post_logits_ptr != nullptr && n_vocab > 0, "post-borrow logits pointer must be valid");
+        CHECK(ref_logits_ptr != nullptr && (int32_t) post_logits_borrowed.size() == n_vocab,
+              "reference logits pointer and vocab length must match");
         float max_logit_diff = 0.0f;
+        size_t n_nonfinite_logits = 0;
         if (ref_logits_ptr && (int32_t) post_logits_borrowed.size() == n_vocab) {
             for (int32_t vi = 0; vi < n_vocab; ++vi) {
-                const float d = std::fabs(post_logits_borrowed[vi] - ref_logits_ptr[vi]);
+                const float a = post_logits_borrowed[vi];
+                const float b = ref_logits_ptr[vi];
+                if (!std::isfinite(a) || !std::isfinite(b)) {
+                    n_nonfinite_logits++;
+                    continue;
+                }
+                const float d = std::fabs(a - b);
                 if (d > max_logit_diff) { max_logit_diff = d; }
             }
         }
+        CHECK(n_nonfinite_logits == 0, "live KV parity comparison must have zero NaN/Inf logits");
         CHECK(post_top == ref_top, "post-borrow live KV continuation top token must match unborrowed reference");
         CHECK(max_logit_diff <= 1e-2f, "post-borrow live KV continuation logits must match unborrowed reference");
         std::printf("[VISDYN-TEST] live KV continuity parity OK: top=%d vs ref=%d, max_logit_diff=%.6g\n",

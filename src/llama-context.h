@@ -996,21 +996,18 @@ private:
         bool               active               = false;
         uint64_t           token                = 0;
         ggml_backend_dev_t dev                  = nullptr;
-        bool               moe_sched_trimmed    = false;
         bool               moe_cache_suspended  = false;
         size_t             moe_orig_size        = 0;
         size_t             moe_suspended_bytes  = 0;
-        size_t             kvtail_dropped_bytes = 0;
     } vram_borrow_state;
     uint64_t vram_borrow_next_token = 1;
     // Retained recovery state if cache restoration failed or had to step down on vram_borrow_end()
     struct vram_borrow_pending_t {
         bool               moe_cache_pending    = false;
         size_t             moe_orig_size        = 0;
-        size_t             kvtail_pending_bytes = 0;
         ggml_backend_dev_t dev                  = nullptr;
         int64_t            last_retry_us        = 0;
-        bool any() const { return moe_cache_pending || kvtail_pending_bytes > 0; }
+        bool any() const { return moe_cache_pending; }
     } vram_borrow_pending;
 
     // fork (ELASTICMEM): per-device VRAM ledger and unified give-back chain (llama-vram-ledger.{h,cpp})

@@ -246,7 +246,7 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
 
 mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const mtmd_image_f32_batch & batch) {
     if (no_alloc) {
-        // Allocation-free startup probe: measure exact compute workspace for backends.backend without allocating GPU buffers
+        // Allocation-free startup probe: estimate single-device compute workspace on backends.backend without allocating GPU buffers
         ggml_backend_dev_t dev = ggml_backend_get_device(backends.backend);
         const size_t sz = estimate_compute_bytes(batch, dev, flash_attn_type);
         size_t & cur = backends.no_alloc_compute_mem[dev];
