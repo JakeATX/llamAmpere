@@ -9447,6 +9447,7 @@ private:
     int64_t n_post_decode = 0;
     int64_t n_sampl       = 0;
     bool selfcommit_sync_held = false;
+    bool spec_ovl_win_active  = false;
     void selfcommit_sync_release() {
         if (selfcommit_sync_held) {
             llama_synchronize_hold(ctx_tgt, false);
@@ -12450,6 +12451,7 @@ private:
                 const bool ovl_win = split_ovl_window > 0 && batch_phase == LLAMA_DECODE_PHASE_GENERATION &&
                     n_view > split_ovl_window && server_view_one_seq(batch.view) &&
                     llama_split_overlap_set_window(ctx_tgt, split_ovl_window);
+                spec_ovl_win_active = ovl_win;
                 if (batch_phase == LLAMA_DECODE_PHASE_PROMPT) {
                     // fork PPLAN: the prompt rows later calls add (the rest of this batch + each slot's unread prompt),
                     // so the context sizes its compute buffers once for the depth the prompt reaches
@@ -12514,16 +12516,14 @@ private:
                         }
                         llama_synchronize_hold(ctx_tgt, true);
                         selfcommit_sync_held = true;
-                    } else if (llama_spec_dev_accept_is_enabled() && spec && !ckpt_armed && !handoff_on &&
-                            batch_phase == LLAMA_DECODE_PHASE_GENERATION) {
-                        static bool logged_dev_accept = false;
-                        if (!logged_dev_accept) {
-                            logged_dev_accept = true;
-                            SRV_INF("%s", "[DEVACCEPT] device-side accept & async next-round upload ENGAGED (LLAMA_SPEC_DEV_ACCEPT=1)\n");
-                        }
-                        llama_synchronize_hold(ctx_tgt, true);
-                        selfcommit_sync_held = true;
                     } else {
+                        if (llama_spec_dev_accept_is_enabled() && spec && batch_phase == LLAMA_DECODE_PHASE_GENERATION) {
+                            static bool logged_dev_accept = false;
+                            if (!logged_dev_accept) {
+                                logged_dev_accept = true;
+                                SRV_INF("%s", "[DEVACCEPT] device-side accept & async next-round upload ENGAGED (LLAMA_SPEC_DEV_ACCEPT=1)\n");
+                            }
+                        }
                         llama_synchronize(ctx_tgt);
                     }
                 }
@@ -13619,7 +13619,7 @@ private:
                                     }
                                 }
                             }
-                            const bool use_dev_accept = llama_spec_dev_accept_is_enabled();
+                            const bool use_dev_accept = llama_spec_dev_accept_is_enabled() && !spec_ovl_win_active;
                             accepted = !synth_probs.empty()
                                 ? server_sample_and_accept_synth(
                                         slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,

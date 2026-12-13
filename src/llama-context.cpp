@@ -5051,7 +5051,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     sync_moe_keep();
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this); // upstream: counts/traces graph reallocations
-    if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled()) {
+    if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled()) {
         ggml_backend_sched_set_input_copy_callback(sched.get(), sched_copy_mtp_inputs, this);
     }
 
@@ -9598,19 +9598,6 @@ build_graph:
         compute_peer_synced = true;
     }
     // set the input data for the input tensors
-    const bool use_dev_async_upload = llama_spec_dev_accept_enabled() && !b1_cur.active && sched != nullptr;
-    struct spec_async_upload_guard {
-        llama_spec_async_upload_ring * ring     = nullptr;
-        const std::vector<ggml_backend_t> * bes = nullptr;
-        bool armed = false;
-        void finish() {
-            if (armed) {
-                ring->record_step(*bes);
-                armed = false;
-            }
-        }
-        ~spec_async_upload_guard() { finish(); }
-    } dev_upload_guard;
     {
         //const auto t_start_us = ggml_time_us();
 
@@ -9625,23 +9612,7 @@ build_graph:
             LLAMA_LOG_INFO("INKPF3 pre-inputs (build/alloc incl.): %.1f ms (n_tokens %u)\n", (ggml_time_us() - ipt0)/1000.0, ubatch.n_tokens);
         }
         LLAMA_HOSTPROF_SCOPE("ctx.set_inputs");
-        if (use_dev_async_upload) {
-            if (spec_upload_backends.size() != backends.size()) {
-                spec_upload_backends.clear();
-                spec_upload_backends.reserve(backends.size());
-                for (const auto & b : backends) {
-                    spec_upload_backends.push_back(b.get());
-                }
-            }
-            spec_async_upload.begin_step(spec_upload_backends);
-            dev_upload_guard.ring  = &spec_async_upload;
-            dev_upload_guard.bes   = &spec_upload_backends;
-            dev_upload_guard.armed = true;
-            llama_spec_async_upload_scope upload_scope(&spec_async_upload, sched.get());
-            res->set_inputs(&ubatch);
-        } else {
-            res->set_inputs(&ubatch);
-        }
+        res->set_inputs(&ubatch);
         if (b1_cur.active && ink_b1.active) {
             ink_b1_capture(res); // [INKB1] keep the inputs this graph made for the ubatch's later graphs
         }
@@ -9741,7 +9712,6 @@ build_graph:
         }
     }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, cpu_lite);
-    dev_upload_guard.finish();
     bookkeep_stage.next(nullptr);
     if (b1_cur.active) {
         b1_pp_submit_us += ggml_time_us() - pp_submit_t0;
@@ -16393,7 +16363,34 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, bool cp
     sched_sync_pending = true;
     ev_peer_compute_recorded = false;
     ev_peer_h_nextn_only = false;
+    const bool use_dev_async_upload = llama_spec_dev_accept_enabled() && !b1_cur.active;
+    struct spec_async_upload_guard {
+        llama_spec_async_upload_ring * ring     = nullptr;
+        const std::vector<ggml_backend_t> * bes = nullptr;
+        bool armed = false;
+        void finish() {
+            if (armed) {
+                ring->record_step(*bes);
+                armed = false;
+            }
+        }
+        ~spec_async_upload_guard() { finish(); }
+    } dev_upload_guard;
+    if (use_dev_async_upload) {
+        if (spec_upload_backends.size() != backends.size()) {
+            spec_upload_backends.clear();
+            spec_upload_backends.reserve(backends.size());
+            for (const auto & b : backends) {
+                spec_upload_backends.push_back(b.get());
+            }
+        }
+        spec_async_upload.begin_step(spec_upload_backends);
+        dev_upload_guard.ring  = &spec_async_upload;
+        dev_upload_guard.bes   = &spec_upload_backends;
+        dev_upload_guard.armed = true;
+    }
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    dev_upload_guard.finish();
     if (bookkeep_perf) {
         const auto after = bookkeep_snapshot();
         for (size_t i = 0; i < after.size(); ++i) {
@@ -16561,6 +16558,12 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
         void * data = ggml_backend_buffer_get_base(uploads[index].get());
         std::memcpy(data, src->data, size);
         ggml_backend_tensor_set_async(backend, dst, data, 0, size);
+        return true;
+    }
+    // [DEVACCEPT] LLAMA_SPEC_DEV_ACCEPT=1: stage host->GPU/Meta graph metadata inputs into pinned ring
+    // and dispatch true async DMA copies instead of synchronous unpinned driver staging.
+    if (llama_spec_dev_accept_enabled() && !lctx->b1_cur.active &&
+            lctx->spec_async_upload.stage_and_upload_copy(backend, src, dst)) {
         return true;
     }
     return false;

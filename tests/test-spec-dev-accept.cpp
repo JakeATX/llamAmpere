@@ -1,5 +1,5 @@
 #include "sampling.h"
-#include "llama-ext.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-spec-dev-accept.h"
 
 #include "ggml.h"
@@ -237,24 +237,34 @@ static int test_async_upload_ring() {
         return 1;
     }
 
-    // Build a tiny 2-tensor graph to allocate tokens + pos on the primary backend.
+    // Allocate host source tensors + device destination tensors (mirrors sched_copy_mtp_inputs)
     struct ggml_init_params gparams = { 4 * 1024 * 1024, nullptr, true };
     ggml_context * ctx = ggml_init(gparams);
-    ggml_tensor * t_tok = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
-    ggml_tensor * t_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
-    ggml_tensor * t_out = ggml_add(ctx, t_tok, t_pos);
-    ggml_cgraph * gf    = ggml_new_graph(ctx);
-    ggml_build_forward_expand(gf, t_out);
+    ggml_tensor * t_tok_src = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
+    ggml_tensor * t_pos_src = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
+    ggml_tensor * t_tok_dst = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
+    ggml_tensor * t_pos_dst = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
 
-    ggml_backend_sched_reset(sched);
-    if (!ggml_backend_sched_alloc_graph(sched, gf)) {
-        std::fprintf(stderr, "FAIL: alloc_graph failed\n");
+    ggml_backend_buffer_t host_buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
+    ggml_backend_buffer_t dst_buf  = nullptr;
+    ggml_context * dst_ctx = ggml_init(gparams);
+    ggml_tensor * d_tok = ggml_new_tensor_1d(dst_ctx, GGML_TYPE_I32, 8);
+    ggml_tensor * d_pos = ggml_new_tensor_1d(dst_ctx, GGML_TYPE_I32, 8);
+    ggml_backend_t target_be = gpu_be ? gpu_be : cpu_be;
+    dst_buf = ggml_backend_alloc_ctx_tensors(dst_ctx, target_be);
+    if (!host_buf || !dst_buf) {
+        std::fprintf(stderr, "FAIL: buffer alloc failed\n");
+        if (dst_buf)  { ggml_backend_buffer_free(dst_buf); }
+        if (host_buf) { ggml_backend_buffer_free(host_buf); }
+        ggml_free(dst_ctx);
         ggml_free(ctx);
         ggml_backend_sched_free(sched);
         if (gpu_be) { ggml_backend_free(gpu_be); }
         ggml_backend_free(cpu_be);
         return 1;
     }
+    (void) t_tok_dst;
+    (void) t_pos_dst;
 
     {
         llama_spec_async_upload_ring ring;
@@ -265,24 +275,28 @@ static int test_async_upload_ring() {
                 tok_in[k] = step * 100 + k;
                 pos_in[k] = step * 1000 + k * 3;
             }
+            std::memcpy(t_tok_src->data, tok_in, sizeof(tok_in));
+            std::memcpy(t_pos_src->data, pos_in, sizeof(pos_in));
 
             ring.begin_step(bes);
-            {
-                llama_spec_async_upload_scope scope(&ring, sched);
-                llama_spec_tensor_set(t_tok, tok_in, sizeof(tok_in));
-                llama_spec_tensor_set(t_pos, pos_in, sizeof(pos_in));
-            }
+            const bool ok1 = ring.stage_and_upload_copy(target_be, t_tok_src, d_tok);
+            const bool ok2 = ring.stage_and_upload_copy(target_be, t_pos_src, d_pos);
+            if (!ok1) { ggml_backend_tensor_set(d_tok, tok_in, 0, sizeof(tok_in)); }
+            if (!ok2) { ggml_backend_tensor_set(d_pos, pos_in, 0, sizeof(pos_in)); }
             ring.record_step(bes);
-            ggml_backend_sched_synchronize(sched);
+            ggml_backend_synchronize(target_be);
 
             int32_t tok_out[8] = {};
             int32_t pos_out[8] = {};
-            ggml_backend_tensor_get(t_tok, tok_out, 0, sizeof(tok_out));
-            ggml_backend_tensor_get(t_pos, pos_out, 0, sizeof(pos_out));
+            ggml_backend_tensor_get(d_tok, tok_out, 0, sizeof(tok_out));
+            ggml_backend_tensor_get(d_pos, pos_out, 0, sizeof(pos_out));
             if (std::memcmp(tok_in, tok_out, sizeof(tok_in)) != 0 ||
                     std::memcmp(pos_in, pos_out, sizeof(pos_in)) != 0) {
                 std::fprintf(stderr, "FAIL: async upload ring data mismatch at step %d\n", step);
                 ring.flush_all();
+                ggml_backend_buffer_free(dst_buf);
+                ggml_backend_buffer_free(host_buf);
+                ggml_free(dst_ctx);
                 ggml_free(ctx);
                 ggml_backend_sched_free(sched);
                 if (gpu_be) { ggml_backend_free(gpu_be); }
@@ -291,12 +305,26 @@ static int test_async_upload_ring() {
             }
         }
         ring.flush_all();
+        if (gpu_be != nullptr && ring.n_async_copies != 64) {
+            std::fprintf(stderr, "FAIL: expected 64 async GPU copies, got %llu\n", (unsigned long long) ring.n_async_copies);
+            ggml_backend_buffer_free(dst_buf);
+            ggml_backend_buffer_free(host_buf);
+            ggml_free(dst_ctx);
+            ggml_free(ctx);
+            ggml_backend_sched_free(sched);
+            ggml_backend_free(gpu_be);
+            ggml_backend_free(cpu_be);
+            return 1;
+        }
         std::printf("PASS: test_async_upload_ring (32 steps, gpu=%d, async_copies=%llu, sync_fallbacks=%llu)\n",
                 gpu_be != nullptr ? 1 : 0,
                 (unsigned long long) ring.n_async_copies,
                 (unsigned long long) ring.n_sync_fallbacks);
     }
 
+    ggml_backend_buffer_free(dst_buf);
+    ggml_backend_buffer_free(host_buf);
+    ggml_free(dst_ctx);
     ggml_free(ctx);
     ggml_backend_sched_free(sched);
     if (gpu_be) { ggml_backend_free(gpu_be); }

@@ -1,6 +1,5 @@
 #include "../ggml/src/ggml-backend-meta-shard.h" // [TSPVOCAB]
 #include "llama-graph.h"
-#include "llama-spec-dev-accept.h"
 #include "../common/host-prof.h"
 #include "ggml-fa-mask.h"
 #include "ggml-inkrel.h"
@@ -373,13 +372,13 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
     if (ubatch->token) {
         const int64_t n_tokens = ubatch->n_tokens;
 
-        llama_spec_tensor_set(tokens, ubatch->token, n_tokens*ggml_element_size(tokens));
+        ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
     }
 
     if (ubatch->embd_row && embd_rows) {
         const int64_t n_tokens = ubatch->n_tokens;
 
-        llama_spec_tensor_set(embd_rows, ubatch->embd_row, n_tokens*ggml_element_size(embd_rows));
+        ggml_backend_tensor_set(embd_rows, ubatch->embd_row, 0, n_tokens*ggml_element_size(embd_rows));
     }
 
     if (ubatch->embd && embd && !ubatch->is_mixed()) {
@@ -387,7 +386,7 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
 
         const int64_t n_tokens = ubatch->n_tokens;
 
-        llama_spec_tensor_set(embd, ubatch->embd, n_tokens*n_embd*ggml_element_size(embd));
+        ggml_backend_tensor_set(embd, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(embd));
     }
 
     if (ubatch->is_mixed() && embd) {
@@ -454,14 +453,14 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
     if (ubatch->token) {
         // [RTPORT] a pipelined MTP step reads its token row from tok_row; its token ids are not a graph input
         if (!tok_row) {
-            llama_spec_tensor_set(tokens, ubatch->token, n_tokens*ggml_element_size(tokens));
+            ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
         }
     } else {
         // note: mtmd embedding input goes through here
         GGML_ASSERT(ubatch->embd);
         GGML_ASSERT(n_embd == embd->ne[0]);
 
-        llama_spec_tensor_set(embd, ubatch->embd, n_tokens*n_embd*ggml_element_size(embd));
+        ggml_backend_tensor_set(embd, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(embd));
     }
 
     if (h_device) {
@@ -471,7 +470,7 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
 
     if (h_rows) {
         GGML_ASSERT(ubatch->data && ubatch->data->embd_state_row.size() == (size_t) n_tokens);
-        llama_spec_tensor_set(h_rows, ubatch->data->embd_state_row.data(), n_tokens*ggml_element_size(h_rows));
+        ggml_backend_tensor_set(h_rows, ubatch->data->embd_state_row.data(), 0, n_tokens*ggml_element_size(h_rows));
         return;
     }
 
@@ -479,14 +478,14 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
     if (!ubatch->embd_state && ubatch->embd) {
         GGML_ASSERT(n_embd == h->ne[0]);
 
-        llama_spec_tensor_set(h, ubatch->embd, n_tokens*n_embd*ggml_element_size(h));
+        ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(h));
         return;
     }
 
     GGML_ASSERT(ubatch->embd_state && "this graph requires a state embedding, see llama_batch_ext_set_embd_state()");
     GGML_ASSERT(n_embd_state == h->ne[0]);
 
-    llama_spec_tensor_set(h, ubatch->embd_state, n_tokens*n_embd_state*ggml_element_size(h));
+    ggml_backend_tensor_set(h, ubatch->embd_state, 0, n_tokens*n_embd_state*ggml_element_size(h));
 }
 
 bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
@@ -529,7 +528,7 @@ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
 
         const bool has_embd = ubatch->is_mixed() || ubatch->token == nullptr;
         if (rope_section_order == LLAMA_ROPE_SECTION_ORDER_TYXZ || !has_embd) {
-            llama_spec_tensor_set(pos, ubatch->pos, n_tokens*n_pos_per_embd*ggml_element_size(pos));
+            ggml_backend_tensor_set(pos, ubatch->pos, 0, n_tokens*n_pos_per_embd*ggml_element_size(pos));
             return;
         }
 
@@ -553,7 +552,7 @@ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
                 pos_data[s*n_tokens + i] = ubatch->pos[slot*n_tokens + i];
             }
         }
-        llama_spec_tensor_set(pos, pos_data.data(), pos_data.size()*ggml_element_size(pos));
+        ggml_backend_tensor_set(pos, pos_data.data(), 0, pos_data.size()*ggml_element_size(pos));
     }
 }
 
@@ -589,7 +588,7 @@ void llm_graph_input_attn_temp::set_input(const llama_ubatch * ubatch) {
             }
         }
 
-        llama_spec_tensor_set(attn_scale, attn_scale_data.data(), n_tokens*ggml_element_size(attn_scale));
+        ggml_backend_tensor_set(attn_scale, attn_scale_data.data(), 0, n_tokens*ggml_element_size(attn_scale));
     }
 }
 
@@ -662,8 +661,8 @@ void llm_graph_input_ragged::set_input(const llama_ubatch * ubatch) {
     std::vector<int32_t> o;
     llama_verify_ragged_conv_maps(rows, n_past, p, o);
     GGML_ASSERT((int64_t) p.size() == ggml_nelements(pad) && (int64_t) o.size() == ggml_nelements(out));
-    llama_spec_tensor_set(pad, p.data(), ggml_nbytes(pad));
-    llama_spec_tensor_set(out, o.data(), ggml_nbytes(out));
+    ggml_backend_tensor_set(pad, p.data(), 0, ggml_nbytes(pad));
+    ggml_backend_tensor_set(out, o.data(), 0, ggml_nbytes(out));
 }
 
 bool llm_graph_input_ragged::can_reuse(const llm_graph_params & params) {
