@@ -4,7 +4,9 @@
 //   2. Whole-graph capture & replay across alternating widths (T=3, T=5) with changing inputs (0-ULP bit-exact).
 //   3. Back-to-back async graph-to-graph replays (no intervening host sync) under a 10s AR timeout watchdog.
 //   4. 1-fused-norm-AR boundary graph (ring3==1 -> mapped AR fallback) warmup, capture, and bit-exact replay.
-//   5. Device graph-reset recovery (ggml_backend_cuda_graph_reset invalidates live whole graphs and re-captures cleanly).
+//   5. Alternating widths + dynamic new-width builds (stc_compute reset / plan_cache flush) reuse cached graphs with 0 spurious wipes.
+//   6. Meta-buffer free invalidation (ggml_backend_buffer_free invalidates cached whole graphs safely).
+//   7. Device graph-reset recovery (ggml_backend_cuda_graph_reset invalidates live whole graphs and re-captures cleanly).
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -366,7 +368,88 @@ int main() {
         return 1;
     }
 
-    // 6. Device graph-reset recovery: reset CUDA0 graphs and verify g3 cleanly re-warms & re-captures.
+    // 6. Regression test: building & allocating new widths AFTER g3/g5 are captured triggers
+    //    stc_compute resets + plan_cache flushes + host plan rebuilds; cached g3/g5 graphs
+    //    must revalidate and replay with 0 spurious re-captures and 0-ULP bit-exact outputs.
+    {
+        GraphInstance g4 = build_mlp_graph(mbe, H, 4, N_LAYERS, w_up, w_dn, gamma);
+        std::vector<float> x4_a((size_t) H * 4);
+        for (auto & v : x4_a) { v = dx(rng); }
+        const auto y4_a_ref = run_eager_ref(g4, x4_a);
+
+        // Warmup + capture + replay g4 (+1 capture).
+        check_exact("T=4 warm vs eager", y4_a_ref, run_and_read(g4, x4_a));
+        check_exact("T=4 cap  vs eager", y4_a_ref, run_and_read(g4, x4_a));
+        check_exact("T=4 rep  vs eager", y4_a_ref, run_and_read(g4, x4_a));
+
+        const uint64_t cap_after_g4 = get_captures();
+        const uint64_t rep_after_g4 = get_replays();
+        if (cap_after_g4 != cap_before_reset + 1) {
+            std::fprintf(stderr, "FAIL: expected exactly +1 capture for g4 (%llu -> %llu)\n",
+                         (unsigned long long) cap_before_reset, (unsigned long long) cap_after_g4);
+            return 1;
+        }
+
+        // Now build a second new width g6 (another stc_compute reset) and interleave g3/g5/g4/g6.
+        GraphInstance g6 = build_mlp_graph(mbe, H, 6, N_LAYERS, w_up, w_dn, gamma);
+        std::vector<float> x6_a((size_t) H * 6);
+        for (auto & v : x6_a) { v = dx(rng); }
+        const auto y6_a_ref = run_eager_ref(g6, x6_a);
+
+        // g3 and g5 must revalidate and replay immediately with 0 new captures!
+        check_exact("T=3 post-stc-reset alt-a", y3_a_ref, run_and_read(g3, x3_a));
+        check_exact("T=5 post-stc-reset alt-a", y5_a_ref, run_and_read(g5, x5_a));
+        check_exact("T=3 post-stc-reset alt-b", y3_b_ref, run_and_read(g3, x3_b));
+        check_exact("T=5 post-stc-reset alt-b", y5_b_ref, run_and_read(g5, x5_b));
+        if (get_captures() != cap_after_g4) {
+            std::fprintf(stderr, "FAIL: spurious re-capture of g3/g5 after stc_compute reset (%llu -> %llu)\n",
+                         (unsigned long long) cap_after_g4, (unsigned long long) get_captures());
+            return 1;
+        }
+        if (get_replays() != rep_after_g4 + 4) {
+            std::fprintf(stderr, "FAIL: expected 4 immediate replays of g3/g5 after stc_compute reset (got +%llu)\n",
+                         (unsigned long long) (get_replays() - rep_after_g4));
+            return 1;
+        }
+
+        // Warmup + capture + replay g6 (+1 capture), then verify g3/g4/g5 still replay with 0 wipes.
+        check_exact("T=6 warm vs eager", y6_a_ref, run_and_read(g6, x6_a));
+        check_exact("T=6 cap  vs eager", y6_a_ref, run_and_read(g6, x6_a));
+        check_exact("T=6 rep  vs eager", y6_a_ref, run_and_read(g6, x6_a));
+        const uint64_t cap_after_g6 = get_captures();
+        const uint64_t rep_after_g6 = get_replays();
+        if (cap_after_g6 != cap_after_g4 + 1) {
+            std::fprintf(stderr, "FAIL: expected exactly +1 capture for g6 (%llu -> %llu)\n",
+                         (unsigned long long) cap_after_g4, (unsigned long long) cap_after_g6);
+            return 1;
+        }
+
+        check_exact("T=3 post-g6", y3_a_ref, run_and_read(g3, x3_a));
+        check_exact("T=4 post-g6", y4_a_ref, run_and_read(g4, x4_a));
+        check_exact("T=5 post-g6", y5_b_ref, run_and_read(g5, x5_b));
+        check_exact("T=6 post-g6", y6_a_ref, run_and_read(g6, x6_a));
+        if (get_captures() != cap_after_g6 || get_replays() != rep_after_g6 + 4) {
+            std::fprintf(stderr, "FAIL: expected 0 wipes and +4 replays across T=3/4/5/6 (cap %llu->%llu, rep +%llu)\n",
+                         (unsigned long long) cap_after_g6, (unsigned long long) get_captures(),
+                         (unsigned long long) (get_replays() - rep_after_g6));
+            return 1;
+        }
+
+        // 7. Meta-buffer free invalidation safety: freeing g4/g6 meta buffers must invalidate cached whole graphs.
+        g6.free_all();
+        g4.free_all();
+        check_exact("T=3 post-buf-free warm", y3_a_ref, run_and_read(g3, x3_a));
+        check_exact("T=3 post-buf-free cap",  y3_a_ref, run_and_read(g3, x3_a));
+        check_exact("T=3 post-buf-free rep",  y3_a_ref, run_and_read(g3, x3_a));
+        if (get_captures() != cap_after_g6 + 1) {
+            std::fprintf(stderr, "FAIL: expected re-capture after meta buffer free (%llu -> %llu)\n",
+                         (unsigned long long) cap_after_g6, (unsigned long long) get_captures());
+            return 1;
+        }
+    }
+
+    // 8. Device graph-reset recovery: reset CUDA0 graphs and verify g3 cleanly re-warms & re-captures.
+    const uint64_t cap_before_dev_reset = get_captures();
     if (graph_reset != nullptr) {
         ggml_backend_t be0 = ggml_backend_dev_init(gpus[0], nullptr);
         if (be0 != nullptr) {
@@ -375,9 +458,9 @@ int main() {
             check_exact("T=3 post-reset warm", y3_a_ref, run_and_read(g3, x3_a));
             check_exact("T=3 post-reset cap",  y3_a_ref, run_and_read(g3, x3_a));
             check_exact("T=3 post-reset rep",  y3_a_ref, run_and_read(g3, x3_a));
-            if (get_captures() != cap_before_reset + 1) {
+            if (get_captures() != cap_before_dev_reset + 1) {
                 std::fprintf(stderr, "FAIL: expected re-capture after graph_reset (%llu -> %llu)\n",
-                             (unsigned long long) cap_before_reset, (unsigned long long) get_captures());
+                             (unsigned long long) cap_before_dev_reset, (unsigned long long) get_captures());
                 return 1;
             }
         }

@@ -700,6 +700,10 @@ struct ggml_backend_meta_simple_tensor_container {
 // points at may then be gone, so the plan cache (GGML_META_PLAN_CACHE) drops every cached plan when it sees a new value
 static std::atomic<uint64_t> g_ggml_meta_stc_reset_gen{0};
 
+// Bumped whenever a meta buffer is freed so cached whole-window CUDA graphs cannot retain
+// stale device pointers into freed sub-buffers (benign stc_compute rotations do not free device memory).
+static std::atomic<uint64_t> g_ggml_meta_buf_free_gen{0};
+
 struct ggml_backend_meta_buffer_context {
     // FIXME
     // Most tensors can simply be stored statically in their own buffer.
@@ -756,6 +760,7 @@ struct ggml_backend_meta_buffer_context {
 
 static void ggml_backend_meta_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
+    g_ggml_meta_buf_free_gen.fetch_add(1, std::memory_order_acq_rel);
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
     delete buf_ctx;
 }
@@ -4864,7 +4869,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             backend_ctx->wg_pre_gather.data(),
             backend_ctx->wg_fuse_skip.data(),
             n_sg,
-            g_ggml_meta_stc_reset_gen.load(std::memory_order_relaxed),
+            g_ggml_meta_buf_free_gen.load(std::memory_order_acquire),
             backend_ctx->plan_epoch,
             backend_ctx->plan_build_gen,
             thunk,

@@ -71,8 +71,20 @@ struct wg_node_snapshot {
     size_t       nb[GGML_MAX_DIMS] = {};
     int32_t      op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)] = {};
     void       * src_data[GGML_MAX_SRC] = {};
+    ggml_type    src_type[GGML_MAX_SRC] = {};
     int64_t      src_ne[GGML_MAX_SRC][GGML_MAX_DIMS] = {};
     size_t       src_nb[GGML_MAX_SRC][GGML_MAX_DIMS] = {};
+};
+
+struct wg_sg_node_snapshot {
+    ggml_op      op     = GGML_OP_NONE;
+    ggml_type    type   = GGML_TYPE_F32;
+    int32_t      flags  = 0;
+    void       * data   = nullptr;
+    int64_t      ne[GGML_MAX_DIMS] = {};
+    size_t       nb[GGML_MAX_DIMS] = {};
+    int32_t      op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)] = {};
+    void       * src_data[GGML_MAX_SRC] = {};
 };
 
 static wg_node_snapshot wg_snapshot_node(const ggml_tensor * t) {
@@ -88,6 +100,7 @@ static wg_node_snapshot wg_snapshot_node(const ggml_tensor * t) {
         const ggml_tensor * src = t->src[k];
         if (src != nullptr) {
             s.src_data[k] = src->data;
+            s.src_type[k] = src->type;
             std::memcpy(s.src_ne[k], src->ne, sizeof(s.src_ne[k]));
             std::memcpy(s.src_nb[k], src->nb, sizeof(s.src_nb[k]));
         }
@@ -108,11 +121,49 @@ static bool wg_node_matches(const wg_node_snapshot & s, const ggml_tensor * t) {
         const ggml_tensor * src = t->src[k];
         if (src != nullptr) {
             if (s.src_data[k] != src->data ||
+                s.src_type[k] != src->type ||
                 std::memcmp(s.src_ne[k], src->ne, sizeof(s.src_ne[k])) != 0 ||
                 std::memcmp(s.src_nb[k], src->nb, sizeof(s.src_nb[k])) != 0) {
                 return false;
             }
         } else if (s.src_data[k] != nullptr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static wg_sg_node_snapshot wg_snapshot_sg_node(const ggml_tensor * t) {
+    wg_sg_node_snapshot s{};
+    s.op    = t->op;
+    s.type  = t->type;
+    s.flags = t->flags;
+    s.data  = t->data;
+    std::memcpy(s.ne, t->ne, sizeof(s.ne));
+    std::memcpy(s.nb, t->nb, sizeof(s.nb));
+    std::memcpy(s.op_params, t->op_params, sizeof(s.op_params));
+    for (int k = 0; k < GGML_MAX_SRC; ++k) {
+        const ggml_tensor * src = t->src[k];
+        if (src != nullptr) {
+            s.src_data[k] = src->data;
+        }
+    }
+    return s;
+}
+
+static bool wg_sg_node_matches(const wg_sg_node_snapshot & s, const ggml_tensor * t) {
+    if (s.op != t->op || s.type != t->type || s.flags != t->flags || s.data != t->data) {
+        return false;
+    }
+    if (std::memcmp(s.ne, t->ne, sizeof(s.ne)) != 0 ||
+        std::memcmp(s.nb, t->nb, sizeof(s.nb)) != 0 ||
+        std::memcmp(s.op_params, t->op_params, sizeof(s.op_params)) != 0) {
+        return false;
+    }
+    for (int k = 0; k < GGML_MAX_SRC; ++k) {
+        const ggml_tensor * src = t->src[k];
+        const void * ptr = src != nullptr ? src->data : nullptr;
+        if (s.src_data[k] != ptr) {
             return false;
         }
     }
@@ -135,9 +186,12 @@ struct ggml_cuda_whole_graph_entry {
     uint64_t q8p_gen          = 0;
     uint64_t last_use         = 0;
 
-    std::vector<wg_node_snapshot> logical_nodes;
-    std::vector<void *>           subgraph_first_data; // [n_backends * n_subgraphs]
-    std::vector<void *>           subgraph_last_data;  // [n_backends * n_subgraphs]
+    std::vector<wg_node_snapshot>    logical_nodes;
+    std::vector<int>                 subgraph_n_nodes; // [n_backends * n_subgraphs]
+    std::vector<wg_sg_node_snapshot> subgraph_nodes;   // concatenated per-device subgraph nodes
+    std::vector<uint8_t>             post_allreduce;   // [n_subgraphs]
+    std::vector<uint8_t>             pre_gather;       // [n_subgraphs]
+    std::vector<int>                 fuse_skip;        // [n_subgraphs]
 
     cudaGraph_t     graphs[GGML_CUDA_MAX_DEVICES] = {};
     cudaGraphExec_t execs[GGML_CUDA_MAX_DEVICES]  = {};
@@ -158,6 +212,7 @@ struct ggml_cuda_whole_graph_ctx {
     uint64_t                                 stat_replays    = 0;
     uint64_t                                 stat_captures   = 0;
     uint64_t                                 stat_fallbacks  = 0;
+    uint64_t                                 stat_revalidated = 0;
     bool                                     engaged_logged  = false;
     std::mutex                               mtx;
 };
@@ -205,8 +260,11 @@ static void wg_destroy_entry_graphs(ggml_cuda_whole_graph_ctx * wg, ggml_cuda_wh
     e.n_ring3_ar      = 0;
     e.q8p_gen         = 0;
     e.logical_nodes.clear();
-    e.subgraph_first_data.clear();
-    e.subgraph_last_data.clear();
+    e.subgraph_n_nodes.clear();
+    e.subgraph_nodes.clear();
+    e.post_allreduce.clear();
+    e.pre_gather.clear();
+    e.fuse_skip.clear();
 }
 
 static void wg_invalidate_locked(ggml_cuda_whole_graph_ctx * wg) {
@@ -220,61 +278,121 @@ static void wg_invalidate_locked(ggml_cuda_whole_graph_ctx * wg) {
     wg->cache.clear();
 }
 
-static bool wg_snapshot_matches_and_update(
-        ggml_cuda_whole_graph_entry        & e,
+static bool wg_snapshot_matches(
+        const ggml_cuda_whole_graph_entry  & e,
         const ggml_cgraph                  * logical_cgraph,
         ggml_cgraph * const * const        * subgraphs_per_dev,
+        const uint8_t                      * post_allreduce,
+        const uint8_t                      * pre_gather,
+        const int                          * fuse_skip,
         size_t                               n_backends,
         size_t                               n_subgraphs) {
-    bool same = (e.n_nodes == logical_cgraph->n_nodes) &&
-                (e.n_subgraphs == n_subgraphs) &&
-                ((int) e.logical_nodes.size() == logical_cgraph->n_nodes) &&
-                (e.subgraph_first_data.size() == n_backends * n_subgraphs) &&
-                (e.subgraph_last_data.size() == n_backends * n_subgraphs);
+    if (e.n_nodes != logical_cgraph->n_nodes ||
+        e.n_subgraphs != n_subgraphs ||
+        (int) e.logical_nodes.size() != logical_cgraph->n_nodes ||
+        e.subgraph_n_nodes.size() != n_backends * n_subgraphs ||
+        e.post_allreduce.size() != n_subgraphs ||
+        e.pre_gather.size() != n_subgraphs ||
+        e.fuse_skip.size() != n_subgraphs) {
+        return false;
+    }
 
-    if (same) {
-        for (int i = 0; i < logical_cgraph->n_nodes; ++i) {
-            if (!wg_node_matches(e.logical_nodes[i], logical_cgraph->nodes[i])) {
-                same = false;
-                break;
-            }
+    for (size_t i = 0; i < n_subgraphs; ++i) {
+        const int fs = fuse_skip != nullptr ? fuse_skip[i] : 0;
+        if (e.post_allreduce[i] != post_allreduce[i] ||
+            e.pre_gather[i] != pre_gather[i] ||
+            e.fuse_skip[i] != fs) {
+            return false;
         }
     }
-    if (same) {
-        for (size_t j = 0; j < n_backends && same; ++j) {
-            for (size_t i = 0; i < n_subgraphs; ++i) {
-                const ggml_cgraph * sg = subgraphs_per_dev[j][i];
-                void * first_ptr = (sg != nullptr && sg->n_nodes > 0) ? sg->nodes[0]->data : nullptr;
-                void * last_ptr  = (sg != nullptr && sg->n_nodes > 0) ? sg->nodes[sg->n_nodes - 1]->data : nullptr;
-                if (e.subgraph_first_data[j * n_subgraphs + i] != first_ptr ||
-                    e.subgraph_last_data[j * n_subgraphs + i] != last_ptr) {
-                    same = false;
-                    break;
+
+    for (int i = 0; i < logical_cgraph->n_nodes; ++i) {
+        if (!wg_node_matches(e.logical_nodes[i], logical_cgraph->nodes[i])) {
+            return false;
+        }
+    }
+
+    size_t sg_node_idx = 0;
+    for (size_t j = 0; j < n_backends; ++j) {
+        for (size_t i = 0; i < n_subgraphs; ++i) {
+            const ggml_cgraph * sg = subgraphs_per_dev[j][i];
+            const int nn = sg != nullptr ? sg->n_nodes : 0;
+            if (e.subgraph_n_nodes[j * n_subgraphs + i] != nn ||
+                sg_node_idx + (size_t) nn > e.subgraph_nodes.size()) {
+                return false;
+            }
+            for (int k = 0; k < nn; ++k) {
+                if (!wg_sg_node_matches(e.subgraph_nodes[sg_node_idx++], sg->nodes[k])) {
+                    return false;
                 }
             }
         }
     }
-    if (same) {
-        return true;
-    }
+    return sg_node_idx == e.subgraph_nodes.size();
+}
 
+static void wg_snapshot_update(
+        ggml_cuda_whole_graph_entry        & e,
+        const ggml_cgraph                  * logical_cgraph,
+        ggml_cgraph * const * const        * subgraphs_per_dev,
+        const uint8_t                      * post_allreduce,
+        const uint8_t                      * pre_gather,
+        const int                          * fuse_skip,
+        size_t                               n_backends,
+        size_t                               n_subgraphs) {
     e.n_nodes     = logical_cgraph->n_nodes;
     e.n_subgraphs = n_subgraphs;
     e.logical_nodes.resize((size_t) logical_cgraph->n_nodes);
     for (int i = 0; i < logical_cgraph->n_nodes; ++i) {
         e.logical_nodes[i] = wg_snapshot_node(logical_cgraph->nodes[i]);
     }
-    e.subgraph_first_data.resize(n_backends * n_subgraphs);
-    e.subgraph_last_data.resize(n_backends * n_subgraphs);
+    e.post_allreduce.assign(post_allreduce, post_allreduce + n_subgraphs);
+    e.pre_gather.assign(pre_gather, pre_gather + n_subgraphs);
+    e.fuse_skip.resize(n_subgraphs);
+    for (size_t i = 0; i < n_subgraphs; ++i) {
+        e.fuse_skip[i] = fuse_skip != nullptr ? fuse_skip[i] : 0;
+    }
+
+    size_t total_sg_nodes = 0;
+    e.subgraph_n_nodes.resize(n_backends * n_subgraphs);
     for (size_t j = 0; j < n_backends; ++j) {
         for (size_t i = 0; i < n_subgraphs; ++i) {
             const ggml_cgraph * sg = subgraphs_per_dev[j][i];
-            e.subgraph_first_data[j * n_subgraphs + i] =
-                (sg != nullptr && sg->n_nodes > 0) ? sg->nodes[0]->data : nullptr;
-            e.subgraph_last_data[j * n_subgraphs + i] =
-                (sg != nullptr && sg->n_nodes > 0) ? sg->nodes[sg->n_nodes - 1]->data : nullptr;
+            const int nn = sg != nullptr ? sg->n_nodes : 0;
+            e.subgraph_n_nodes[j * n_subgraphs + i] = nn;
+            total_sg_nodes += (size_t) nn;
         }
     }
+    e.subgraph_nodes.clear();
+    e.subgraph_nodes.reserve(total_sg_nodes);
+    for (size_t j = 0; j < n_backends; ++j) {
+        for (size_t i = 0; i < n_subgraphs; ++i) {
+            const ggml_cgraph * sg = subgraphs_per_dev[j][i];
+            const int nn = sg != nullptr ? sg->n_nodes : 0;
+            for (int k = 0; k < nn; ++k) {
+                e.subgraph_nodes.push_back(wg_snapshot_sg_node(sg->nodes[k]));
+            }
+        }
+    }
+}
+
+static bool wg_snapshot_matches_and_update(
+        ggml_cuda_whole_graph_entry        & e,
+        const ggml_cgraph                  * logical_cgraph,
+        ggml_cgraph * const * const        * subgraphs_per_dev,
+        const uint8_t                      * post_allreduce,
+        const uint8_t                      * pre_gather,
+        const int                          * fuse_skip,
+        size_t                               n_backends,
+        size_t                               n_subgraphs) {
+    if (wg_snapshot_matches(e, logical_cgraph, subgraphs_per_dev,
+                            post_allreduce, pre_gather, fuse_skip,
+                            n_backends, n_subgraphs)) {
+        return true;
+    }
+    wg_snapshot_update(e, logical_cgraph, subgraphs_per_dev,
+                       post_allreduce, pre_gather, fuse_skip,
+                       n_backends, n_subgraphs);
     return false;
 }
 
@@ -650,11 +768,12 @@ void ggml_backend_cuda_whole_graph_free(void * wg_ctx_v) {
         }
     }
     if (ggml_cuda_whole_graph_log_enabled() || wg->stat_captures > 0) {
-        GGML_LOG_INFO("%s: [WHOLEGRAPH] summary: captures=%llu replays=%llu fallbacks=%llu\n",
+        GGML_LOG_INFO("%s: [WHOLEGRAPH] summary: captures=%llu replays=%llu fallbacks=%llu revalidated=%llu\n",
                       __func__,
                       (unsigned long long) wg->stat_captures,
                       (unsigned long long) wg->stat_replays,
-                      (unsigned long long) wg->stat_fallbacks);
+                      (unsigned long long) wg->stat_fallbacks,
+                      (unsigned long long) wg->stat_revalidated);
     }
     {
         std::lock_guard<std::mutex> lock(wg->mtx);
@@ -695,8 +814,10 @@ int ggml_backend_cuda_whole_graph_try_compute(
         return 0;
     }
 
-    // Invalidate all cached graphs if the meta backend's tensor containers reset, buffers moved,
-    // or any device underwent ggml_backend_cuda_graph_reset(_stream).
+    // Invalidate all cached graphs if a meta buffer was freed (plan_reset_gen), gather buffers
+    // moved (plan_epoch), or any device underwent ggml_backend_cuda_graph_reset(_stream)/reset_scratch.
+    // Benign stc_compute host-container rotations do NOT free device memory and are handled per-entry
+    // via full snapshot revalidation when plan_build_gen changes.
     bool dev_reset = false;
     for (int d : wg->devices) {
         if (d >= 0 && d < GGML_CUDA_MAX_DEVICES) {
@@ -751,11 +872,27 @@ int ggml_backend_cuda_whole_graph_try_compute(
     // Fast path: already captured and still valid -> 1 cudaGraphLaunch per card!
     if (entry != nullptr && entry->captured) {
         const bool p2p_still_ok = !entry->captured_p2p || ggml_cuda_ar_pipeline_is_p2p(ar_p);
-        if (p2p_still_ok &&
-            entry->plan_build_gen == plan_build_gen &&
-            entry->q8p_gen == q8p_gen &&
-            entry->n_nodes == logical_cgraph->n_nodes &&
-            entry->n_subgraphs == n_subgraphs) {
+        bool valid = p2p_still_ok &&
+                     entry->q8p_gen == q8p_gen &&
+                     entry->n_nodes == logical_cgraph->n_nodes &&
+                     entry->n_subgraphs == n_subgraphs;
+        if (valid && entry->plan_build_gen != plan_build_gen) {
+            // Host plan was rebuilt (e.g. after a benign stc_compute rotation); verify logical graph,
+            // per-device subgraph tensors, and AR plan are unchanged before reusing the captured graph.
+            const wg_ar_plan ar_plan = wg_plan_allreduces(
+                ar_p, subgraphs_per_dev, post_allreduce, pre_gather, fuse_skip, n_subgraphs);
+            valid = ar_plan.ok &&
+                    ar_plan.allow_fuse_norm == entry->allow_fuse_norm &&
+                    ar_plan.n_ring3_ar == entry->n_ring3_ar &&
+                    wg_snapshot_matches(*entry, logical_cgraph, subgraphs_per_dev,
+                                        post_allreduce, pre_gather, fuse_skip,
+                                        n_backends, n_subgraphs);
+            if (valid) {
+                entry->plan_build_gen = plan_build_gen;
+                wg->stat_revalidated++;
+            }
+        }
+        if (valid) {
             // Flush staged host-to-device uploads on all cards BEFORE launching graphs.
             for (size_t j = 0; j < n_backends; ++j) {
                 ggml_cuda_set_device(wg->devices[j]);
@@ -801,8 +938,8 @@ int ggml_backend_cuda_whole_graph_try_compute(
             entry = lru;
         }
         entry->uid = uid;
-    } else if (entry->plan_build_gen != plan_build_gen) {
-        // Plan was rebuilt: clear disabled flag and re-verify compatibility & properties.
+    } else if (entry->disabled && entry->plan_build_gen != plan_build_gen) {
+        // Previously disabled plan was rebuilt: clear disabled flag and re-verify compatibility & properties.
         entry->disabled        = false;
         entry->warmup_complete = false;
         entry->unfused_warmed  = false;
@@ -811,20 +948,6 @@ int ggml_backend_cuda_whole_graph_try_compute(
     }
     entry->plan_build_gen = plan_build_gen;
     entry->last_use       = wg->tick;
-
-    // First time seeing this UID (or after rebuild): verify every subgraph is CUDA-graph compatible on its own device.
-    if (entry->logical_nodes.empty()) {
-        for (size_t j = 0; j < n_backends; ++j) {
-            ggml_cuda_set_device(wg->devices[j]);
-            for (size_t i = 0; i < n_subgraphs; ++i) {
-                if (!ggml_cuda_whole_graph_check_compat(subgraphs_per_dev[j][i])) {
-                    entry->disabled = true;
-                    wg->stat_fallbacks++;
-                    return 0;
-                }
-            }
-        }
-    }
 
     // Plan AllReduce boundaries (checks pre_gather, alignment, copy_threshold, chunk sizes, fuse_norm/sandwich eligibility).
     const wg_ar_plan ar_plan = wg_plan_allreduces(
@@ -835,9 +958,31 @@ int ggml_backend_cuda_whole_graph_try_compute(
         return 0;
     }
 
-    // Warmup stability check: require identical node properties across warmup_calls before capturing.
+    // Warmup stability check: require identical node properties & AR plan across warmup_calls before capturing.
+    const bool had_snapshot = !entry->logical_nodes.empty();
     const bool props_same = wg_snapshot_matches_and_update(
-        *entry, logical_cgraph, subgraphs_per_dev, n_backends, n_subgraphs);
+        *entry, logical_cgraph, subgraphs_per_dev,
+        post_allreduce, pre_gather, fuse_skip, n_backends, n_subgraphs) &&
+        (entry->allow_fuse_norm == ar_plan.allow_fuse_norm) &&
+        (entry->n_ring3_ar == ar_plan.n_ring3_ar);
+    entry->allow_fuse_norm = ar_plan.allow_fuse_norm;
+    entry->n_ring3_ar      = ar_plan.n_ring3_ar;
+
+    // First time seeing this UID, after disabled rebuild, or whenever properties changed:
+    // verify every subgraph is CUDA-graph compatible on its own device.
+    if (!had_snapshot || !props_same) {
+        for (size_t j = 0; j < n_backends; ++j) {
+            ggml_cuda_set_device(wg->devices[j]);
+            for (size_t i = 0; i < n_subgraphs; ++i) {
+                if (!ggml_cuda_whole_graph_check_compat(subgraphs_per_dev[j][i])) {
+                    entry->disabled = true;
+                    entry->logical_nodes.clear();
+                    wg->stat_fallbacks++;
+                    return 0;
+                }
+            }
+        }
+    }
 
     if (!entry->warmup_complete) {
         entry->stable_calls = props_same ? (entry->stable_calls + 1) : 0;
