@@ -30278,7 +30278,8 @@ struct test_q4p_qsatopk_vocab : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         const int rep = replay_idx++;
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->op != GGML_OP_NONE) {
+            // the context also holds the harness's sentinel tensors, which are smaller than the logits
+            if (t != t_src) {
                 continue;
             }
             std::vector<float> data((size_t) (ncols * nrows));
