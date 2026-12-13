@@ -25,6 +25,7 @@
 #include <map>
 #include <string>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <memory>
 #include <chrono>
@@ -573,7 +574,8 @@ llama_kv_cache::llama_kv_cache(
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
-            return strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs)) < 0;
+            const int cmp = strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs));
+            return cmp != 0 ? cmp < 0 : lhs < rhs;
         }
     };
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
@@ -605,26 +607,57 @@ llama_kv_cache::llama_kv_cache(
         return it->second.get();
     };
 
-    // LLAMA_LSA_RESIDENT=auto: eligible bodies wait in one context per device until the layer loop has sized the rest of
-    // the cache; then llama_lsa_resident_fit picks the slot count (or keeps them on the card) and fixes their buffer type
+    // Shared 5 GiB host RAM floor across ALL resident KV paths (explicit QSA, explicit LSA, and LSA auto)
+    constexpr int64_t resident_host_floor = 5ll << 30;
+    int64_t resident_host_planned = 0;
+    auto read_host_mem_avail = []() -> int64_t {
+        int64_t avail = -1;
+        if (FILE * f = fopen("/proc/meminfo", "r")) {
+            char line[256];
+            long long kb = 0;
+            while (fgets(line, sizeof(line), f)) {
+                if (sscanf(line, "MemAvailable: %lld kB", &kb) == 1) {
+                    avail = (int64_t) kb << 10;
+                    break;
+                }
+            }
+            fclose(f);
+        }
+        return avail;
+    };
+
+    // LLAMA_LSA_RESIDENT=auto: eligible bodies wait in one context per (device, layout) until the layer loop has sized the rest of
+    // the cache; then llama_lsa_resident_fit picks the slot count per physical card (or keeps them on the card) and fixes their buffer type
+    struct lsa_auto_key {
+        ggml_backend_dev_t dev;
+        bool page;
+        size_t rb;
+        std::vector<uint32_t> card_heads;
+        bool operator<(const lsa_auto_key & o) const {
+            return std::tie(dev, page, rb, card_heads) < std::tie(o.dev, o.page, o.rb, o.card_heads);
+        }
+    };
     struct lsa_auto_layer {
-        uint32_t il; ggml_backend_dev_t dev; ggml_backend_buffer_type_t card_buft; void * get_type; bool page;
-        size_t stride; uint32_t heads; ggml_tensor * body;
+        uint32_t il;
+        lsa_auto_key key;
+        ggml_backend_buffer_type_t card_buft;
+        ggml_tensor * body;
     };
     std::vector<lsa_auto_layer> lsa_auto;
-    std::map<ggml_backend_dev_t, ggml_context_ptr> lsa_auto_ctx;
-    auto lsa_auto_defer = [&](uint32_t il, ggml_backend_dev_t dev, ggml_backend_buffer_type_t card_buft, void * get_type, bool page,
-            size_t stride, uint32_t heads) -> ggml_context * {
-        auto it = lsa_auto_ctx.find(dev);
+    std::map<lsa_auto_key, ggml_context_ptr> lsa_auto_ctx;
+    auto lsa_auto_defer = [&](uint32_t il, ggml_backend_dev_t dev, ggml_backend_buffer_type_t card_buft, bool page,
+            size_t rb, std::vector<uint32_t> card_heads) -> ggml_context * {
+        lsa_auto_key key{ dev, page, rb, std::move(card_heads) };
+        auto it = lsa_auto_ctx.find(key);
         if (it == lsa_auto_ctx.end()) {
             ggml_init_params params = { size_t((n_layer + 1)*ggml_tensor_overhead()), NULL, true };
             ggml_context * c = ggml_init(params);
             if (!c) {
                 return nullptr;
             }
-            it = lsa_auto_ctx.emplace(dev, ggml_context_ptr(c)).first;
+            it = lsa_auto_ctx.emplace(key, ggml_context_ptr(c)).first;
         }
-        lsa_auto.push_back({ il, dev, card_buft, get_type, page, stride, heads, nullptr });
+        lsa_auto.push_back({ il, std::move(key), card_buft, nullptr });
         return it->second.get();
     };
 
@@ -1369,10 +1402,56 @@ llama_kv_cache::llama_kv_cache(
                         "kernels serve 5 to 8, so this attention runs on the CPU (it works, but much slower). Use -ctk sjkvarn4 "
                         "-ctv sjkvarn4 on this model.\n", __func__, layer_new.sj_kvarn_bits_k, layer_new.sj_kvarn_bits_v, gqa);
             }
+            // Per-card local KV head counts for a sealed SJ-KVaRN body on `dev` (1 entry for a simple device,
+            // n_devs entries for a -sm tensor Meta device: full H_kv when replicated, per-card split H_kv_local when head-split).
+            auto get_body_card_heads = [&](ggml_backend_dev_t dev) -> std::vector<uint32_t> {
+                const uint32_t full_hkv = hparams.n_head_kv(il);
+                const size_t n_devs = ggml_backend_meta_dev_n_devs(dev);
+                if (n_devs == 0) {
+                    return { full_hkv };
+                }
+                if (sjkv_hkv_local == 0) {
+                    return std::vector<uint32_t>(n_devs, full_hkv);
+                }
+                ggml_init_params pp = { ggml_tensor_overhead(), nullptr, true };
+                ggml_context_ptr pctx { ggml_init(pp) };
+                ggml_tensor * probe = ggml_new_tensor_2d(pctx.get(), GGML_TYPE_I8, (int64_t) rb * full_hkv, sj_kvarn_n_groups);
+                ggml_format_name(probe, "cache_%ssj_kvarn_l%d", name_tag, il);
+                const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(probe,
+                        const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud));
+                if (ss.axis == GGML_BACKEND_SPLIT_AXIS_0) {
+                    std::vector<uint32_t> h(n_devs, 0);
+                    for (size_t d = 0; d < n_devs; ++d) {
+                        int64_t bytes_d = 0;
+                        for (size_t s = 0; s < ss.n_segments; ++s) {
+                            bytes_d += ss.ne[s * n_devs + d] * ss.nr[s];
+                        }
+                        GGML_ASSERT(bytes_d > 0 && (size_t) bytes_d % rb == 0);
+                        h[d] = (uint32_t) ((size_t) bytes_d / rb);
+                    }
+                    return h;
+                }
+                return std::vector<uint32_t>(n_devs, full_hkv);
+            };
+            auto dev_has_proc = [](ggml_backend_dev_t dev, const char * proc_name) -> bool {
+                const size_t n_devs = ggml_backend_meta_dev_n_devs(dev);
+                if (n_devs > 0) {
+                    for (size_t d = 0; d < n_devs; ++d) {
+                        ggml_backend_dev_t sdev = ggml_backend_meta_dev_simple_dev(dev, d);
+                        if (!sdev || !ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(sdev), proc_name)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                return dev != nullptr && ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), proc_name) != nullptr;
+            };
+            ggml_backend_dev_t body_dev = dev_override ? dev_override : model.dev_layer(il);
+            bool body_is_meta_tiered = false;
             // fork: split only CUDA QSA sealed bodies; exact ring storage remains on its layer backend.
             ggml_context * body_ctx = ctx;
             if (sj_kvarn.resident_cells && hparams.dsv4_compress_ratios[il] > 0 && offload &&
-                ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                ggml_backend_dev_type(body_dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                 const char * clock_env = getenv("GGML_CUDA_QSA_RESIDENT_CLOCK");
                 const bool clock = !clock_env || atoi(clock_env) != 0;
                 if ((n_stream != 1 && !clock) || D != 256 || layer_new.sj_kvarn_bits_k != 4 || layer_new.sj_kvarn_bits_v != 4 ||
@@ -1385,10 +1464,8 @@ llama_kv_cache::llama_kv_cache(
                     throw std::runtime_error(format("--kv-gpu-tokens must be at least %" PRIu64 " cells for this sink and tail", exact_cells64 + sj_kvarn.group));
                 }
                 const uint32_t exact_cells = (uint32_t) exact_cells64;
-                auto * dev = model.dev_layer(il);
+                auto * dev = body_dev;
                 using resident_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, size_t, uint32_t);
-                auto * get_type = reinterpret_cast<resident_type_fn>(ggml_backend_reg_get_proc_address(
-                    ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_qsa_resident_buffer_type"));
                 const uint32_t resident_groups = (sj_kvarn.resident_cells - exact_cells)/sj_kvarn.group;
                 if (clock) {
                     const uint64_t group_pages = sj_kvarn.group / 4;
@@ -1410,21 +1487,65 @@ llama_kv_cache::llama_kv_cache(
                         throw std::runtime_error("CLOCK resident KV requires G128, four-cell QSA pools, and enough pages for eight selections");
                     }
                 }
-                auto * resident_buft = get_type ? get_type(dev, rb*hparams.n_head_kv(il), resident_groups) : nullptr;
-                if (!resident_buft) {
-                    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META) {
-                        throw std::runtime_error("--kv-gpu-tokens > 0 is incompatible with -sm tensor; use --kv-gpu-tokens 0");
+                const auto card_heads = get_body_card_heads(dev);
+                ggml_backend_buffer_type_t resident_buft = nullptr;
+                const size_t n_meta_devs = ggml_backend_meta_dev_n_devs(dev);
+                if (n_meta_devs > 0) {
+                    std::vector<ggml_backend_buffer_type_t> simple_bufts;
+                    simple_bufts.reserve(n_meta_devs);
+                    bool ok = true;
+                    for (size_t d = 0; d < n_meta_devs; ++d) {
+                        ggml_backend_dev_t sdev = ggml_backend_meta_dev_simple_dev(dev, d);
+                        auto * s_get = reinterpret_cast<resident_type_fn>(ggml_backend_reg_get_proc_address(
+                            ggml_backend_dev_backend_reg(sdev), "ggml_backend_cuda_qsa_resident_buffer_type"));
+                        ggml_backend_buffer_type_t sbuft = s_get ? s_get(sdev, rb * card_heads[d], resident_groups) : nullptr;
+                        if (!sbuft) {
+                            ok = false;
+                            break;
+                        }
+                        simple_bufts.push_back(sbuft);
                     }
+                    if (ok) {
+                        resident_buft = ggml_backend_meta_buffer_type_from_simple(dev, simple_bufts.data(), n_meta_devs);
+                    }
+                } else {
+                    auto * get_type = reinterpret_cast<resident_type_fn>(ggml_backend_reg_get_proc_address(
+                        ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_qsa_resident_buffer_type"));
+                    resident_buft = get_type ? get_type(dev, rb * card_heads[0], resident_groups) : nullptr;
+                }
+                if (!resident_buft) {
                     throw std::runtime_error("--kv-gpu-tokens requires the CUDA QSA resident backend");
                 }
+                uint32_t max_card_hkv = 0;
+                uint64_t sum_card_hkv = 0;
+                for (uint32_t h : card_heads) {
+                    max_card_hkv = std::max(max_card_hkv, h);
+                    sum_card_hkv += h;
+                }
+                const int64_t qsa_pinned_bytes = (int64_t) sj_kvarn_n_groups * (int64_t) rb * (int64_t) sum_card_hkv;
+                if (!no_alloc) {
+                    const int64_t host_avail = read_host_mem_avail();
+                    if (host_avail >= 0 && host_avail - resident_host_planned - qsa_pinned_bytes < resident_host_floor) {
+                        throw std::runtime_error(format(
+                            "--kv-gpu-tokens pinned host master needs %.0f MiB (%.0f MiB already planned) with %.0f MiB host RAM available "
+                            "(must keep %.0f MiB free); lower context or use --kv-gpu-tokens 0",
+                            qsa_pinned_bytes / (1024.0 * 1024.0), resident_host_planned / (1024.0 * 1024.0),
+                            host_avail / (1024.0 * 1024.0), resident_host_floor / (1024.0 * 1024.0)));
+                    }
+                    resident_host_planned += qsa_pinned_bytes;
+                }
                 body_ctx = ctx_for_buft(resident_buft);
+                if (n_meta_devs > 0) {
+                    body_is_meta_tiered = true;
+                }
                 const size_t groups_card = std::min(resident_groups, sj_kvarn_n_groups);
                 if (clock) {
                     const size_t pages_card = groups_card*(sj_kvarn.group/4);
-                    const size_t resident_bytes = pages_card*(hparams.n_head_kv(il)*1048 + 5*sizeof(int32_t)) +
-                        sj_kvarn_n_groups*(hparams.n_head_kv(il)*1536 + (sj_kvarn.group/4)*sizeof(int32_t)) + 256;
-                    const double pinned_bytes = double(sj_kvarn_n_groups*rb*hparams.n_head_kv(il));
-                    const double bytes_freed  = pinned_bytes - resident_bytes;
+                    const size_t resident_bytes = pages_card*(max_card_hkv*1048 + 5*sizeof(int32_t)) +
+                        sj_kvarn_n_groups*(max_card_hkv*1536 + (sj_kvarn.group/4)*sizeof(int32_t)) + 256;
+                    const double pinned_bytes   = double(sj_kvarn_n_groups) * double(rb) * double(sum_card_hkv);
+                    const double card_full_b    = double(sj_kvarn_n_groups) * double(rb) * double(max_card_hkv);
+                    const double bytes_freed    = card_full_b - double(resident_bytes);
                     clock_summary_layers++;
                     clock_summary_pages     = pages_card;
                     clock_summary_kv_rows   = kv_rows;
@@ -1432,12 +1553,13 @@ llama_kv_cache::llama_kv_cache(
                     clock_summary_res_b    += double(resident_bytes);
                     clock_summary_pinned_b += pinned_bytes;
                     clock_summary_freed_b  += bytes_freed;
-                    LLAMA_LOG_INFO("%s: QSA layer %u: %zu four-cell CLOCK pages across %u stream(s) plus %u staging rows/stream, %.2f MiB pinned body, %.2f MiB VRAM freed for expert cache\n",
+                    LLAMA_LOG_INFO("%s: QSA layer %u: %zu four-cell CLOCK pages across %u stream(s) plus %u staging rows/stream, %.2f MiB pinned body, %.2f MiB VRAM freed per card for expert cache\n",
                         __func__, il, pages_card, n_stream, kv_rows, pinned_bytes/(1024*1024), bytes_freed/(1024*1024));
                 } else {
-                    const size_t bytes_freed = (sj_kvarn_n_groups - groups_card)*rb*hparams.n_head_kv(il);
-                    LLAMA_LOG_INFO("%s: QSA layer %u: %zu resident body groups plus %u staging rows, %.2f MiB pinned body, %.2f MiB VRAM freed for expert cache\n",
-                        __func__, il, groups_card, kv_rows, (double) sj_kvarn_n_groups*rb*hparams.n_head_kv(il)/(1024*1024), (double) bytes_freed/(1024*1024));
+                    const double pinned_bytes = double(sj_kvarn_n_groups) * double(rb) * double(sum_card_hkv);
+                    const double bytes_freed  = double(sj_kvarn_n_groups - groups_card) * double(rb) * double(max_card_hkv);
+                    LLAMA_LOG_INFO("%s: QSA layer %u: %zu resident body groups plus %u staging rows, %.2f MiB pinned body, %.2f MiB VRAM freed per card for expert cache\n",
+                        __func__, il, groups_card, kv_rows, pinned_bytes/(1024*1024), bytes_freed/(1024*1024));
                 }
             }
             // LLAMA_LSA_RESIDENT=<pct> (opt-in, LSA layers with a map): body master in pinned host RAM, <pct>% of its
@@ -1457,8 +1579,13 @@ llama_kv_cache::llama_kv_cache(
                 }
                 lsa_first_whole = !hparams.is_recr(il) && lc.layer_enabled((int) il) && before < lc.resident_first;
                 if (lsa_first_whole) {
-                    LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT_FIRST: layer %u is mapped LSA layer %d of the first %d: whole body on the card (%.1f MiB)\n",
-                        __func__, il, before, lc.resident_first, (double) sj_kvarn_n_groups*rb*hparams.n_head_kv(il)/(1024.0*1024.0));
+                    const auto card_heads = get_body_card_heads(body_dev);
+                    uint32_t max_hkv = 0;
+                    for (uint32_t h : card_heads) {
+                        max_hkv = std::max(max_hkv, h);
+                    }
+                    LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT_FIRST: layer %u is mapped LSA layer %d of the first %d: whole body on the card (%.1f MiB/card)\n",
+                        __func__, il, before, lc.resident_first, (double) sj_kvarn_n_groups*rb*max_hkv/(1024.0*1024.0));
                 }
                 static std::atomic<int> said_all{-1};
                 int n_mapped = 0;
@@ -1484,8 +1611,14 @@ llama_kv_cache::llama_kv_cache(
                 }
             }
             if (body_ctx == ctx && llama_lsa_cfg().resident > 0.0 && offload && llama_lsa_map_has_layer((int32_t) il) &&
-                    !lsa_j3_whole && !lsa_first_whole && ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    !lsa_j3_whole && !lsa_first_whole && ggml_backend_dev_type(body_dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                 static std::atomic<int> warned{-1};
+                if (llama_lsa_cfg().resident_sticky != 0.0 && ggml_backend_meta_dev_n_devs(body_dev) > 0) {
+                    static std::atomic<int> sticky_warned{-1};
+                    if (llama_log_once(sticky_warned)) {
+                        LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT_STICKY is disabled under -sm tensor to keep per-card block picks identical\n", __func__);
+                    }
+                }
                 // slots per layer: <pct> of the records, or LLAMA_LSA_RESIDENT_MIB split evenly over the layers that can
                 // be resident (mapped, offloaded, interior tier), capped at the whole body
                 auto lsa_res_groups = [&](double slot_bytes) -> uint32_t {
@@ -1538,49 +1671,163 @@ llama_kv_cache::llama_kv_cache(
                     if (llama_log_once(warned)) {
                         LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT needs one stream (or LLAMA_LSA_MULTI=1), SJ-KVaRN scalar 4/4 or a low-bit (3/3t, 3/2t) body, D 256, G 128; the body stays on the card\n", __func__);
                     }
-                } else if (lowbit) {
-                    auto * dev = model.dev_layer(il);
-                    using page_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, size_t, uint32_t, uint32_t);
-                    auto * get_type = reinterpret_cast<page_type_fn>(ggml_backend_reg_get_proc_address(
-                        ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_qsa_page_buffer_type"));
-                    ggml_context * defer_ctx = llama_lsa_cfg().resident_auto && get_type ?
-                        lsa_auto_defer(il, dev, buft, (void *) get_type, true, rb*hparams.n_head_kv(il), hparams.n_head_kv(il)) : nullptr;
-                    const uint32_t groups = defer_ctx ? 0 : lsa_res_groups((double) rb*hparams.n_head_kv(il));
-                    auto * page_buft = get_type && !defer_ctx ? get_type(dev, rb*hparams.n_head_kv(il), groups, hparams.n_head_kv(il)) : nullptr;
-                    if (defer_ctx) {
-                        body_ctx = defer_ctx;
-                    } else if (page_buft) {
-                        lsa_res_check(groups, 128);
-                        body_ctx = ctx_for_buft(page_buft);
-                        const double slot_mib = (double) std::min(groups, sj_kvarn_n_groups)*rb*hparams.n_head_kv(il)/(1024.0*1024.0);
-                        const double body_mib = (double) sj_kvarn_n_groups*rb*hparams.n_head_kv(il)/(1024.0*1024.0);
-                        LLAMA_LOG_WARN("%s: LSA resident layer %u (K%u/V%u record pages): %u of %u records on the card (%.1f%%), %.1f MiB slots vs %.1f MiB body, %.1f MiB pinned\n",
-                            __func__, il, layer_new.sj_kvarn_bits_k, layer_new.sj_kvarn_bits_v, std::min(groups, sj_kvarn_n_groups), sj_kvarn_n_groups,
-                            llama_lsa_cfg().resident, slot_mib, body_mib, body_mib);
-                    } else if (llama_log_once(warned)) {
-                        LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT: this backend has no record-page buffer type; the body stays on the card\n", __func__);
-                    }
                 } else {
-                    auto * dev = model.dev_layer(il);
-                    using strip_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, size_t, uint32_t);
-                    auto * get_type = reinterpret_cast<strip_type_fn>(ggml_backend_reg_get_proc_address(
-                        ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_qsa_strip_buffer_type"));
-                    ggml_context * defer_ctx = llama_lsa_cfg().resident_auto && get_type ?
-                        lsa_auto_defer(il, dev, buft, (void *) get_type, false, rb*hparams.n_head_kv(il), hparams.n_head_kv(il)) : nullptr;
-                    const uint32_t groups = defer_ctx ? 0 : lsa_res_groups((double) (sj_kvarn.group/16)*hparams.n_head_kv(il)*4192);
-                    auto * strip_buft = get_type && !defer_ctx ? get_type(dev, rb*hparams.n_head_kv(il), groups) : nullptr;
+                    auto * dev = body_dev;
+                    const char * proc_name = lowbit ? "ggml_backend_cuda_qsa_page_buffer_type" : "ggml_backend_cuda_qsa_strip_buffer_type";
+                    const bool has_proc = dev_has_proc(dev, proc_name);
+                    const auto card_heads = get_body_card_heads(dev);
+                    const size_t n_meta_devs = ggml_backend_meta_dev_n_devs(dev);
+                    ggml_context * defer_ctx = llama_lsa_cfg().resident_auto && has_proc ?
+                        lsa_auto_defer(il, dev, buft, lowbit, rb, card_heads) : nullptr;
                     if (defer_ctx) {
                         body_ctx = defer_ctx;
-                    } else if (strip_buft) {
-                        lsa_res_check(groups, 16);
-                        body_ctx = ctx_for_buft(strip_buft);
-                        const double strip_mib = (double) groups*(sj_kvarn.group/16)*hparams.n_head_kv(il)*4192/(1024.0*1024.0);
-                        const double body_mib  = (double) sj_kvarn_n_groups*rb*hparams.n_head_kv(il)/(1024.0*1024.0);
-                        const double meta_mib  = (double) sj_kvarn_n_groups*(hparams.n_head_kv(il)*1536 + (sj_kvarn.group/16)*4)/(1024.0*1024.0);
-                        LLAMA_LOG_WARN("%s: LSA resident layer %u: %u of %u records' strips on the card (%.1f%%), %.1f MiB slots + %.1f MiB meta vs %.1f MiB body, %.1f MiB pinned\n",
-                            __func__, il, std::min(groups, sj_kvarn_n_groups), sj_kvarn_n_groups, llama_lsa_cfg().resident, strip_mib, meta_mib, body_mib, body_mib);
+                        if (n_meta_devs > 0) {
+                            body_is_meta_tiered = true;
+                        }
+                    } else if (has_proc) {
+                        using page_type_fn  = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, size_t, uint32_t, uint32_t);
+                        using strip_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, size_t, uint32_t);
+                        auto make_simple_buft = [&](ggml_backend_dev_t sdev, uint32_t h_d, uint32_t groups_d) -> ggml_backend_buffer_type_t {
+                            void * fn = ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(sdev), proc_name);
+                            if (!fn) {
+                                return nullptr;
+                            }
+                            return lowbit ? reinterpret_cast<page_type_fn>(fn)(sdev, rb * h_d, groups_d, h_d)
+                                          : reinterpret_cast<strip_type_fn>(fn)(sdev, rb * h_d, groups_d);
+                        };
+                        ggml_backend_buffer_type_t res_buft = nullptr;
+                        uint32_t min_groups = UINT32_MAX;
+                        double max_slot_mib = 0.0, max_meta_mib = 0.0, max_body_mib = 0.0, total_pinned_mib = 0.0;
+                        if (n_meta_devs > 0) {
+                            std::vector<ggml_backend_buffer_type_t> simple_bufts;
+                            simple_bufts.reserve(n_meta_devs);
+                            bool ok = true;
+                            for (size_t d = 0; d < n_meta_devs; ++d) {
+                                ggml_backend_dev_t sdev = ggml_backend_meta_dev_simple_dev(dev, d);
+                                const uint32_t h_d = card_heads[d];
+                                const double slot_bytes_d = lowbit ? (double) rb * h_d : (double) (sj_kvarn.group / 16) * h_d * 4192;
+                                const uint32_t groups_d = lsa_res_groups(slot_bytes_d);
+                                ggml_backend_buffer_type_t sbuft = make_simple_buft(sdev, h_d, groups_d);
+                                if (!sbuft) {
+                                    ok = false;
+                                    break;
+                                }
+                                simple_bufts.push_back(sbuft);
+                                min_groups = std::min(min_groups, groups_d);
+                                const double body_mib_d = (double) sj_kvarn_n_groups * rb * h_d / (1024.0 * 1024.0);
+                                const double slot_mib_d = lowbit
+                                    ? (double) std::min(groups_d, sj_kvarn_n_groups) * rb * h_d / (1024.0 * 1024.0)
+                                    : (double) std::min(groups_d, sj_kvarn_n_groups) * (sj_kvarn.group / 16) * h_d * 4192 / (1024.0 * 1024.0);
+                                const double meta_mib_d = lowbit ? 0.0
+                                    : (double) sj_kvarn_n_groups * (h_d * 1536 + (sj_kvarn.group / 16) * 4) / (1024.0 * 1024.0);
+                                max_slot_mib = std::max(max_slot_mib, slot_mib_d);
+                                max_meta_mib = std::max(max_meta_mib, meta_mib_d);
+                                max_body_mib = std::max(max_body_mib, body_mib_d);
+                                total_pinned_mib += body_mib_d;
+                            }
+                            if (ok) {
+                                res_buft = ggml_backend_meta_buffer_type_from_simple(dev, simple_bufts.data(), n_meta_devs);
+                            }
+                        } else {
+                            const uint32_t h0 = card_heads[0];
+                            const double slot_bytes = lowbit ? (double) rb * h0 : (double) (sj_kvarn.group / 16) * h0 * 4192;
+                            const uint32_t groups = lsa_res_groups(slot_bytes);
+                            res_buft = make_simple_buft(dev, h0, groups);
+                            min_groups = groups;
+                            max_body_mib = (double) sj_kvarn_n_groups * rb * h0 / (1024.0 * 1024.0);
+                            total_pinned_mib = max_body_mib;
+                            max_slot_mib = lowbit
+                                ? (double) std::min(groups, sj_kvarn_n_groups) * rb * h0 / (1024.0 * 1024.0)
+                                : (double) std::min(groups, sj_kvarn_n_groups) * (sj_kvarn.group / 16) * h0 * 4192 / (1024.0 * 1024.0);
+                            max_meta_mib = lowbit ? 0.0
+                                : (double) sj_kvarn_n_groups * (h0 * 1536 + (sj_kvarn.group / 16) * 4) / (1024.0 * 1024.0);
+                        }
+                        if (res_buft) {
+                            int64_t layer_pinned_bytes = 0;
+                            for (uint32_t h : card_heads) {
+                                layer_pinned_bytes += (int64_t) sj_kvarn_n_groups * (int64_t) rb * (int64_t) h;
+                            }
+                            bool host_floor_ok = true;
+                            if (!no_alloc) {
+                                const int64_t host_avail = read_host_mem_avail();
+                                if (host_avail >= 0 && host_avail - resident_host_planned - layer_pinned_bytes < resident_host_floor) {
+                                    host_floor_ok = false;
+                                    static std::atomic<int> host_floor_warned{-1};
+                                    if (llama_log_once(host_floor_warned)) {
+                                        LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT: pinned host master needs %.0f MiB (%.0f MiB already planned) "
+                                            "with %.0f MiB host RAM available (keeps %.0f MiB free); remaining bodies stay on the card\n",
+                                            __func__, layer_pinned_bytes / (1024.0 * 1024.0), resident_host_planned / (1024.0 * 1024.0),
+                                            host_avail / (1024.0 * 1024.0), resident_host_floor / (1024.0 * 1024.0));
+                                    }
+                                }
+                            }
+                            if (host_floor_ok) {
+                                if (!no_alloc) {
+                                    resident_host_planned += layer_pinned_bytes;
+                                }
+                                lsa_res_check(min_groups, lowbit ? 128 : 16);
+                                body_ctx = ctx_for_buft(res_buft);
+                                if (no_alloc && lowbit) {
+                                    using shared_bytes_fn = size_t (*)(ggml_backend_buffer_type_t, const ggml_context *);
+                                    const char * sa_env = getenv("GGML_CUDA_LSA_RESIDENT_STAGE_ALL");
+                                    const bool sa_on = sa_env && atoi(sa_env) > 0;
+                                    const char * st_env = getenv("GGML_CUDA_LSA_RESIDENT_STAGE");
+                                    const uint32_t env_st = st_env ? (uint32_t) std::max(0, atoi(st_env)) : 0u;
+                                    const char * ah_env = getenv("GGML_CUDA_LSA_STAGE_AHEAD");
+                                    const bool ah_on = ah_env == nullptr || atoi(ah_env) > 0;
+                                    const char * pf_env = getenv("GGML_CUDA_LSA_PREFETCH");
+                                    const bool pf_on = pf_env != nullptr && atoi(pf_env) > 0;
+                                    const size_t n_sub_exp = ggml_backend_meta_buft_n_bufts(res_buft);
+                                    const size_t n_cards_exp = n_sub_exp > 0 ? n_sub_exp : 1;
+                                    for (size_t d = 0; d < n_cards_exp; ++d) {
+                                        ggml_backend_buffer_type_t sbuft = n_sub_exp > 0
+                                            ? ggml_backend_meta_buft_simple_buft(res_buft, d) : res_buft;
+                                        const uint32_t h_d = card_heads[d];
+                                        size_t sb = 0;
+                                        if (sa_on) {
+                                            // Query the CUDA backend for the compiled full-stage stride (ignores global auto-stage when STAGE_ALL is set).
+                                            ggml_backend_dev_t sdev_exp = ggml_backend_buft_get_device(sbuft);
+                                            auto * shared_b = sdev_exp ? reinterpret_cast<shared_bytes_fn>(ggml_backend_reg_get_proc_address(
+                                                ggml_backend_dev_backend_reg(sdev_exp), "ggml_backend_cuda_qsa_resident_shared_bytes")) : nullptr;
+                                            if (shared_b) {
+                                                ggml_init_params pp = { ggml_tensor_overhead(), nullptr, true };
+                                                ggml_context_ptr pctx { ggml_init(pp) };
+                                                ggml_new_tensor_1d(pctx.get(), GGML_TYPE_I8, (int64_t) rb * h_d * sj_kvarn_n_groups);
+                                                sb = shared_b(sbuft, pctx.get());
+                                            } else {
+                                                sb = (size_t) sj_kvarn_n_groups * (size_t) rb * h_d;
+                                            }
+                                        } else if (env_st > 0) {
+                                            const size_t copies = (ah_on && !pf_on) ? 2u : 1u;
+                                            sb = (size_t) env_st * (size_t) rb * h_d * copies;
+                                        }
+                                        auto & slot = dryrun_stage_bytes[{ body_ctx, sbuft }];
+                                        slot = std::max(slot, sb);
+                                    }
+                                }
+                                if (n_meta_devs > 0) {
+                                    body_is_meta_tiered = true;
+                                }
+                                if (lowbit) {
+                                    LLAMA_LOG_WARN("%s: LSA resident layer %u (K%u/V%u record pages%s): %u of %u records on card (%.1f%%), %.1f MiB slots vs %.1f MiB body/card, %.1f MiB pinned\n",
+                                        __func__, il, layer_new.sj_kvarn_bits_k, layer_new.sj_kvarn_bits_v,
+                                        n_meta_devs > 0 ? ", Meta" : "",
+                                        std::min(min_groups, sj_kvarn_n_groups), sj_kvarn_n_groups,
+                                        llama_lsa_cfg().resident, max_slot_mib, max_body_mib, total_pinned_mib);
+                                } else {
+                                    LLAMA_LOG_WARN("%s: LSA resident layer %u%s: %u of %u records' strips on card (%.1f%%), %.1f MiB slots + %.1f MiB meta vs %.1f MiB body/card, %.1f MiB pinned\n",
+                                        __func__, il, n_meta_devs > 0 ? " (Meta)" : "",
+                                        std::min(min_groups, sj_kvarn_n_groups), sj_kvarn_n_groups,
+                                        llama_lsa_cfg().resident, max_slot_mib, max_meta_mib, max_body_mib, total_pinned_mib);
+                                }
+                            }
+                        } else if (llama_log_once(warned)) {
+                            LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT: this backend has no %s buffer type; the body stays on the card\n",
+                                __func__, lowbit ? "record-page" : "strip");
+                        }
                     } else if (llama_log_once(warned)) {
-                        LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT: this backend has no strip buffer type; the body stays on the card\n", __func__);
+                        LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT: this backend has no %s buffer type; the body stays on the card\n",
+                            __func__, lowbit ? "record-page" : "strip");
                     }
                 }
             }
@@ -1643,8 +1890,8 @@ llama_kv_cache::llama_kv_cache(
                 }
             }
 #endif
-            if (sj_kvarn_hkv_local && body_ctx != ctx) {
-                throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS does not support a resident, paged or elastic SJ-KVaRN body yet; set LLAMA_TSPLIT_SJKV_HEADS=0");
+            if (sj_kvarn_hkv_local && body_ctx != ctx && !body_is_meta_tiered) {
+                throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS does not support this SJ-KVaRN body buffer type yet; set LLAMA_TSPLIT_SJKV_HEADS=0");
             }
             if (sjkv_hkv_local) {
                 // one row per group, (group, head) records along it: an axis-0 head split leaves every device a
@@ -1837,164 +2084,392 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    std::vector<std::pair<ggml_backend_buffer_type_t, ggml_context_ptr>> alloc_list;
+    struct alloc_item {
+        ggml_backend_buffer_type_t buft;
+        ggml_context_ptr ctx;
+        std::vector<std::pair<ggml_backend_dev_t, uint32_t>> stage_devs; // per-layout exact auto-stage budgets
+    };
+    std::vector<alloc_item> alloc_list;
     for (auto & [b, c] : ctx_map) {
-        alloc_list.emplace_back(b, std::move(c));
+        std::vector<std::pair<ggml_backend_dev_t, uint32_t>> item_stages;
+        if (!ctxs_bufs.no_alloc && llama_buft_is_lsa_page(b)) {
+            const size_t n_sub = ggml_backend_meta_buft_n_bufts(b);
+            if (n_sub > 0) {
+                for (size_t d = 0; d < n_sub; ++d) {
+                    ggml_backend_buffer_type_t sb = ggml_backend_meta_buft_simple_buft(b, d);
+                    if (llama_buft_is_lsa_page(sb)) {
+                        item_stages.emplace_back(ggml_backend_buft_get_device(sb), 0u);
+                    }
+                }
+            } else {
+                item_stages.emplace_back(ggml_backend_buft_get_device(b), 0u);
+            }
+        }
+        alloc_list.push_back({ b, std::move(c), std::move(item_stages) });
     }
-    // LLAMA_LSA_RESIDENT=auto: size the slots per device now that the rest of the cache is known
-    int64_t lsa_auto_host_used = 0;
-    bool    lsa_auto_any_res   = false;
-    for (auto & [dev, dctx] : lsa_auto_ctx) {
+    // LLAMA_LSA_RESIDENT=auto: size the slots per physical card now that the rest of the cache is known
+    const size_t base_alloc_count = alloc_list.size();
+    int64_t lsa_auto_host_used  = resident_host_planned;
+    bool    lsa_auto_any_res    = false;
+    double  lsa_auto_keep_cap   = 0.0;
+    std::map<ggml_backend_dev_t, int64_t> lsa_auto_vram_used;
+    auto parse_free_mib_override = [](size_t card_idx) -> double {
+        const char * fm = getenv("LLAMA_LSA_RESIDENT_FREE_MIB");
+        if (!fm || !*fm) {
+            return -1.0;
+        }
+        // Single value applies to every card; comma-separated values apply per card index (last repeats if shorter).
+        const char * p = fm;
+        double val = -1.0;
+        for (size_t i = 0; ; ++i) {
+            char * end = nullptr;
+            const double v = strtod(p, &end);
+            if (end == p) {
+                break;
+            }
+            val = v;
+            if (i == card_idx || *end != ',') {
+                break;
+            }
+            p = end + 1;
+        }
+        return val;
+    };
+    for (auto & [key, dctx] : lsa_auto_ctx) {
         constexpr double MiB = 1024.0*1024.0;
         const auto & lc = llama_lsa_cfg();
+        ggml_backend_dev_t dev = key.dev;
         std::vector<const lsa_auto_layer *> L;
         for (const auto & e : lsa_auto) {
-            if (e.dev == dev) {
-                GGML_ASSERT(e.body && e.page == lsa_auto[0].page && e.stride == lsa_auto[0].stride && e.heads == lsa_auto[0].heads);
+            if (e.key.dev == key.dev && e.key.page == key.page && e.key.rb == key.rb && e.key.card_heads == key.card_heads) {
+                GGML_ASSERT(e.body != nullptr);
                 L.push_back(&e);
             }
         }
+        GGML_ASSERT(!L.empty());
         const auto & e0 = *L[0];
         const char * stage_all_env = getenv("GGML_CUDA_LSA_RESIDENT_STAGE_ALL");
         const bool stage_all = stage_all_env && atoi(stage_all_env) > 0;
-        using page_type_fn  = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, size_t, uint32_t, uint32_t);
-        using strip_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, size_t, uint32_t);
-        using dev_bytes_fn  = size_t (*)(ggml_backend_buffer_type_t, const ggml_tensor *);
-        auto make_buft = [&](uint32_t g) -> ggml_backend_buffer_type_t {
-            return e0.page ? reinterpret_cast<page_type_fn>(e0.get_type)(dev, e0.stride, g, e0.heads) :
-                             reinterpret_cast<strip_type_fn>(e0.get_type)(dev, e0.stride, g);
-        };
-        auto * dev_bytes = reinterpret_cast<dev_bytes_fn>(ggml_backend_reg_get_proc_address(
-            ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_qsa_resident_device_bytes"));
-        llama_lsa_resident_fit_in in;
-        int64_t per_rec = 0, fixed_layer = 0;
-        if (dev_bytes) {
-            // card cost is linear in the slot count: probe 1 and 2 slots
-            auto * b1 = make_buft(1);
-            auto * b2 = make_buft(2);
-            if (b1 && b2) {
-                const int64_t d1 = (int64_t) dev_bytes(b1, e0.body), d2 = (int64_t) dev_bytes(b2, e0.body);
-                per_rec = d2 - d1;
-                fixed_layer = d1 - per_rec;
-                // Full-stage reports use the aligned layout; its five slot maps also grow past 64 records.
-                if (e0.page && stage_all) per_rec += 5*sizeof(int32_t);
-            }
-        }
-        for (const auto * e : L) {
-            in.body_bytes += (int64_t) ggml_nbytes(e->body);
-        }
-        in.slots_full  = per_rec*(int64_t) sj_kvarn_n_groups*(int64_t) L.size();
-        in.fixed_bytes = fixed_layer*(int64_t) L.size();
-        for (auto & [b, c] : alloc_list) {
-            const char * bn = ggml_backend_buft_name(b);
-            if (ggml_backend_buft_get_device(b) == dev && !ggml_backend_buft_is_host(b) &&
-                    strncmp(bn, "CUDA_QSA", 8) != 0 && strncmp(bn, "CUDA_LSA", 8) != 0) {
-                in.other_bytes += (int64_t) ggml_backend_alloc_ctx_tensors_from_buft_size(c.get(), b);
-            }
-        }
-        size_t dfree = 0, dtotal = 0;
-        ggml_backend_dev_memory(dev, &dfree, &dtotal);
-        in.free_bytes    = (int64_t) dfree;
-        if (const char * fm = getenv("LLAMA_LSA_RESIDENT_FREE_MIB")) { // test hook: emulate a smaller card's free VRAM
-            in.free_bytes = (int64_t) (strtod(fm, nullptr)*MiB);
-        }
-        const int64_t measured = in.dry_run ? 0 : llama_lsa_measured_compute(dev);
-        const auto rv = llama_lsa_resident_reserve((int64_t) (lc.resident_reserve_mib*MiB), (int64_t) (lc.resident_compute_mib*MiB),
-            lc.resident_reserve_set, lc.resident_compute_set, measured,
-            lc.resident_margin_mib >= 0.0 ? (int64_t) (lc.resident_margin_mib*MiB) : -1);
-        in.reserve_bytes = rv.reserve_bytes;
-        in.compute_bytes = rv.compute_bytes;
-        in.target_share  = lc.resident_target/100.0;
-        in.dry_run       = ctxs_bufs.no_alloc;
-        {
-            const int64_t kv = (int64_t) sj_kvarn_n_groups*sj_kvarn.group;
-            const double fs = lc.keep_frac_sched(kv);
-            const double f  = fs >= 0.0 ? fs : lc.keep_frac_for((int) e0.il);
-            const int64_t need = std::min<int64_t>(kv, (f > 0.0 ? (int64_t) (f*kv) : lc.keep) + lc.window + lc.sinks);
-            in.need_share = std::min(1.0, 1.25*(double) need/(double) std::max<int64_t>(1, kv));
-            in.keep_fit    = lc.resident_keep_fit;
-            in.keep_min    = lc.resident_keep_min;
-            in.keep_now    = std::min(1.0, (f > 0.0 ? f*kv : (double) lc.keep)/(double) std::max<int64_t>(1, kv));
-            in.fixed_share = (double) (lc.window + lc.sinks)/(double) std::max<int64_t>(1, kv);
-        }
-        using set_stage_fn = void (*)(uint32_t);
-        auto * set_stage = reinterpret_cast<set_stage_fn>(ggml_backend_reg_get_proc_address(
-            ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_lsa_resident_set_stage"));
-        if (e0.page && set_stage && (lc.resident_stage_auto || stage_all)) {
-            in.stage_auto      = true;
-            in.stage_all       = stage_all;
-            in.records         = (int64_t) sj_kvarn_n_groups;
-            in.stage_rec_bytes = (int64_t) e0.stride;
-            // GGML_CUDA_LSA_STAGE_AHEAD (ggml-cuda, default on, =0 off): a second stage of the same size
-            const char * ahead = getenv("GGML_CUDA_LSA_STAGE_AHEAD");
-            in.stage_copies = !stage_all && (ahead == nullptr || atoi(ahead) > 0) ? 2 : 1;
-            const char * strips = getenv("GGML_CUDA_LSA_RESIDENT_STAGE_STRIPS");
-            if (stage_all && strips && atoi(strips) > 0) {
-                in.stage_rec_bytes += int64_t(e0.heads)*4096;
-            }
-        }
-        if (FILE * f = fopen("/proc/meminfo", "r")) {
-            char line[256];
-            long long kb = 0;
-            while (fgets(line, sizeof(line), f)) {
-                if (sscanf(line, "MemAvailable: %lld kB", &kb) == 1) {
-                    in.host_avail = std::max<int64_t>(0, ((int64_t) kb << 10) - lsa_auto_host_used);
-                    break;
+        using page_type_fn      = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, size_t, uint32_t, uint32_t);
+        using strip_type_fn     = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, size_t, uint32_t);
+        using dev_bytes_fn      = size_t (*)(ggml_backend_buffer_type_t, const ggml_tensor *);
+        using set_stage_fn      = void (*)(uint32_t);
+        using set_stage_dev_fn  = void (*)(ggml_backend_dev_t, uint32_t);
+        const char * proc_name = key.page ? "ggml_backend_cuda_qsa_page_buffer_type" : "ggml_backend_cuda_qsa_strip_buffer_type";
+
+        auto fit_one_card = [&](ggml_backend_dev_t sdev, size_t card_idx, bool is_meta, uint32_t h_d,
+                double & out_keep_cap, int64_t & out_vram_bytes, int64_t & out_body_bytes,
+                int64_t & out_host_bytes, uint32_t & out_stage_records, size_t & out_dryrun_stage_bytes) -> ggml_backend_buffer_type_t {
+            out_keep_cap           = 0.0;
+            out_vram_bytes         = 0;
+            out_body_bytes         = 0;
+            out_host_bytes         = 0;
+            out_stage_records      = 0;
+            out_dryrun_stage_bytes = 0;
+            const size_t stride_d = key.rb * h_d;
+            void * fn = ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(sdev), proc_name);
+            auto make_buft = [&](uint32_t g) -> ggml_backend_buffer_type_t {
+                if (!fn) {
+                    return nullptr;
+                }
+                return key.page ? reinterpret_cast<page_type_fn>(fn)(sdev, stride_d, g, h_d)
+                                : reinterpret_cast<strip_type_fn>(fn)(sdev, stride_d, g);
+            };
+            auto * dev_bytes = reinterpret_cast<dev_bytes_fn>(ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(sdev), "ggml_backend_cuda_qsa_resident_device_bytes"));
+            llama_lsa_resident_fit_in in;
+            int64_t per_rec = 0, fixed_layer = 0;
+            if (dev_bytes) {
+                // Probe 1 and 2 slots using a slice-sized tensor matching card d's local stride * n_groups
+                ggml_init_params pp = { ggml_tensor_overhead(), nullptr, true };
+                ggml_context_ptr pctx { ggml_init(pp) };
+                ggml_tensor * probe_d = ggml_new_tensor_1d(pctx.get(), GGML_TYPE_I8, (int64_t) stride_d * sj_kvarn_n_groups);
+                auto * b1 = make_buft(1);
+                auto * b2 = make_buft(2);
+                if (b1 && b2) {
+                    const int64_t d1 = (int64_t) dev_bytes(b1, probe_d), d2 = (int64_t) dev_bytes(b2, probe_d);
+                    per_rec = d2 - d1;
+                    fixed_layer = d1 - per_rec;
+                    // Full-stage reports use the aligned layout; its five slot maps also grow past 64 records.
+                    if (key.page && stage_all) per_rec += 5*sizeof(int32_t);
                 }
             }
-            fclose(f);
-        }
-        const auto r = llama_lsa_resident_fit(in);
-        if (r.keep_cap > 0.0 && !in.dry_run) {
-            const int64_t kv = (int64_t) sj_kvarn_n_groups*sj_kvarn.group;
-            llama_lsa_set_keep_cap(r.keep_cap, (int64_t) (r.keep_cap*(double) kv));
-        }
-        uint32_t groups = r.on ? (uint32_t) std::min<double>(sj_kvarn_n_groups, std::max(1.0, std::floor(r.share*sj_kvarn_n_groups))) : 0;
-        ggml_backend_buffer_type_t res_buft = r.on && groups < sj_kvarn_n_groups ? make_buft(groups) : nullptr;
-        if (r.on && groups >= sj_kvarn_n_groups) {
-            res_buft = nullptr; // every record would have a slot: plain card body is the same bytes, no host master
-        }
-        if (res_buft && in.stage_all) {
-            LLAMA_LOG_WARN("%s: LSA full stage: %lld records, %.1f MiB shared on the card; decode never reads host KV\n",
-                __func__, (long long) r.stage_records, r.stage_records*in.stage_rec_bytes/MiB);
-        }
-        if (res_buft && r.stage_records > 0 && set_stage && !in.dry_run && !in.stage_all) {
-            set_stage((uint32_t) r.stage_records); // read when the buffer's first record-page layer is made, below
-        }
-        char rvbuf[256];
-        char mgbuf[96] = "";
-        if (rv.margin_set) {
-            snprintf(mgbuf, sizeof(mgbuf), ", margin %.0f MiB from %s", rv.margin_bytes/MiB,
-                lc.resident_margin_from.empty() ? "LLAMA_LSA_RESIDENT_MARGIN_MIB" : lc.resident_margin_from.c_str());
-        }
-        if (rv.measured) {
-            snprintf(rvbuf, sizeof(rvbuf), "reserve %.0f / compute %.0f MiB from the memory-check pass's %.0f MiB compute buffer%s; ",
-                rv.reserve_bytes/MiB, rv.compute_bytes/MiB, measured/MiB, mgbuf);
+            in.body_bytes  = (int64_t) stride_d * (int64_t) sj_kvarn_n_groups * (int64_t) L.size();
+            in.slots_full  = per_rec*(int64_t) sj_kvarn_n_groups*(int64_t) L.size();
+            in.fixed_bytes = fixed_layer*(int64_t) L.size();
+            for (size_t ai = 0; ai < base_alloc_count; ++ai) {
+                auto & item = alloc_list[ai];
+                auto * b = item.buft;
+                auto & c = item.ctx;
+                ggml_backend_dev_t bdev = ggml_backend_buft_get_device(b);
+                if ((bdev == sdev || (is_meta && bdev == dev)) && !ggml_backend_buft_is_host(b) &&
+                        !llama_buft_is_split_body(b)) {
+                    in.other_bytes += (int64_t) ggml_backend_alloc_ctx_tensors_from_buft_size(c.get(), b);
+                }
+            }
+            in.other_bytes += lsa_auto_vram_used[sdev];
+            size_t dfree = 0, dtotal = 0;
+            ggml_backend_dev_memory(sdev, &dfree, &dtotal);
+            in.free_bytes = (int64_t) dfree;
+            const double fm_override = parse_free_mib_override(card_idx);
+            if (fm_override >= 0.0) { // test hook: emulate a smaller card's free VRAM
+                in.free_bytes = (int64_t) (fm_override * MiB);
+            }
+            in.dry_run = ctxs_bufs.no_alloc;
+            int64_t measured = 0;
+            if (!in.dry_run) {
+                measured = llama_lsa_measured_compute(sdev);
+                if (measured == 0 && is_meta) {
+                    measured = llama_lsa_measured_compute(dev);
+                }
+            }
+            const auto rv = llama_lsa_resident_reserve((int64_t) (lc.resident_reserve_mib*MiB), (int64_t) (lc.resident_compute_mib*MiB),
+                lc.resident_reserve_set, lc.resident_compute_set, measured,
+                lc.resident_margin_mib >= 0.0 ? (int64_t) (lc.resident_margin_mib*MiB) : -1);
+            in.reserve_bytes = rv.reserve_bytes;
+            in.compute_bytes = rv.compute_bytes;
+            in.target_share  = lc.resident_target/100.0;
+            {
+                const int64_t kv = (int64_t) sj_kvarn_n_groups*sj_kvarn.group;
+                const double fs = lc.keep_frac_sched(kv);
+                const double f  = fs >= 0.0 ? fs : lc.keep_frac_for((int) e0.il);
+                const int64_t need = std::min<int64_t>(kv, (f > 0.0 ? (int64_t) (f*kv) : lc.keep) + lc.window + lc.sinks);
+                in.need_share = std::min(1.0, 1.25*(double) need/(double) std::max<int64_t>(1, kv));
+                in.keep_fit    = lc.resident_keep_fit;
+                in.keep_min    = lc.resident_keep_min;
+                in.keep_now    = std::min(1.0, (f > 0.0 ? f*kv : (double) lc.keep)/(double) std::max<int64_t>(1, kv));
+                in.fixed_share = (double) (lc.window + lc.sinks)/(double) std::max<int64_t>(1, kv);
+            }
+            auto * set_stage_dev = reinterpret_cast<set_stage_dev_fn>(ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(sdev), "ggml_backend_cuda_lsa_resident_set_stage_dev"));
+            auto * set_stage = reinterpret_cast<set_stage_fn>(ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(sdev), "ggml_backend_cuda_lsa_resident_set_stage"));
+            const char * stage_env = getenv("GGML_CUDA_LSA_RESIDENT_STAGE");
+            const int64_t env_stage_n = stage_env ? (int64_t) std::max(0, atoi(stage_env)) : -1;
+            const char * ahead_env = getenv("GGML_CUDA_LSA_STAGE_AHEAD");
+            const bool ahead_on = ahead_env == nullptr || atoi(ahead_env) > 0;
+            const char * pf_env = getenv("GGML_CUDA_LSA_PREFETCH");
+            const bool prefetch_on = pf_env != nullptr && atoi(pf_env) > 0;
+            int64_t explicit_stage_bytes = 0;
+            if (key.page && (set_stage_dev || set_stage) && (lc.resident_stage_auto || stage_all)) {
+                in.stage_auto      = true;
+                in.stage_all       = stage_all;
+                in.records         = (int64_t) sj_kvarn_n_groups;
+                in.stage_rec_bytes = (int64_t) stride_d;
+                // GGML_CUDA_LSA_STAGE_AHEAD (ggml-cuda, default on, =0 off): a second stage of the same size (off under STAGE_ALL or PREFETCH)
+                in.stage_copies = (!stage_all && ahead_on && !prefetch_on) ? 2 : 1;
+                if (stage_all) {
+                    // Query the CUDA backend's compiled full-stage record stride (honors GGML_CUDA_LSA_STAGE_STRIPS_KERNEL).
+                    using shared_bytes_fn = size_t (*)(ggml_backend_buffer_type_t, const ggml_context *);
+                    auto * shared_b = reinterpret_cast<shared_bytes_fn>(ggml_backend_reg_get_proc_address(
+                        ggml_backend_dev_backend_reg(sdev), "ggml_backend_cuda_qsa_resident_shared_bytes"));
+                    auto * b1_stage = make_buft(1);
+                    if (shared_b && b1_stage) {
+                        ggml_init_params pp = { ggml_tensor_overhead(), nullptr, true };
+                        ggml_context_ptr p1ctx { ggml_init(pp) };
+                        ggml_new_tensor_1d(p1ctx.get(), GGML_TYPE_I8, (int64_t) stride_d);
+                        const size_t sb1 = shared_b(b1_stage, p1ctx.get());
+                        if (sb1 > 0) {
+                            in.stage_rec_bytes = (int64_t) sb1;
+                        }
+                    }
+                }
+            } else if (key.page && !stage_all && env_stage_n > 0) {
+                // Explicit GGML_CUDA_LSA_RESIDENT_STAGE disables resident_stage_auto; charge it as a resident-only fixed
+                // cost so it is subtracted from the slot budget when residency turns on without blocking non-resident fit.
+                const int64_t copies = (ahead_on && !prefetch_on) ? 2 : 1;
+                const int64_t unit = (int64_t) stride_d * copies;
+                if (unit > 0 && env_stage_n <= std::numeric_limits<int64_t>::max() / unit) {
+                    explicit_stage_bytes = env_stage_n * unit;
+                    in.fixed_bytes += explicit_stage_bytes;
+                }
+            }
+            const int64_t host_avail_now = read_host_mem_avail();
+            if (host_avail_now >= 0) {
+                in.host_avail = std::max<int64_t>(0, host_avail_now - lsa_auto_host_used);
+            }
+            const auto r = llama_lsa_resident_fit(in);
+            out_keep_cap   = r.keep_cap;
+            out_body_bytes = in.body_bytes;
+            uint32_t groups = r.on ? (uint32_t) std::min<double>(sj_kvarn_n_groups, std::max(1.0, std::floor(r.share*sj_kvarn_n_groups))) : 0;
+            ggml_backend_buffer_type_t res_buft = r.on && groups < sj_kvarn_n_groups ? make_buft(groups) : nullptr;
+            if (r.on && groups >= sj_kvarn_n_groups) {
+                res_buft = nullptr; // every record would have a slot: plain card body is the same bytes, no host master
+            }
+            if (res_buft && in.dry_run && key.page) {
+                if (in.stage_all && r.stage_records > 0) {
+                    out_dryrun_stage_bytes = (size_t) r.stage_records * (size_t) in.stage_rec_bytes;
+                } else if (explicit_stage_bytes > 0) {
+                    out_dryrun_stage_bytes = (size_t) explicit_stage_bytes;
+                } else if (r.stage_records > 0) {
+                    out_dryrun_stage_bytes = (size_t) r.stage_records * (size_t) in.stage_rec_bytes * (size_t) in.stage_copies;
+                }
+            }
+            if (res_buft && in.stage_all) {
+                LLAMA_LOG_WARN("%s: LSA full stage (%s): %lld records, %.1f MiB shared on the card; decode never reads host KV\n",
+                    __func__, ggml_backend_dev_name(sdev), (long long) r.stage_records, r.stage_records*in.stage_rec_bytes/MiB);
+            }
+            if (res_buft && r.stage_records > 0 && (set_stage_dev || set_stage) && !in.dry_run && !in.stage_all) {
+                out_stage_records = (uint32_t) r.stage_records;
+            }
+            char rvbuf[256];
+            char mgbuf[96] = "";
+            if (rv.margin_set) {
+                snprintf(mgbuf, sizeof(mgbuf), ", margin %.0f MiB from %s", rv.margin_bytes/MiB,
+                    lc.resident_margin_from.empty() ? "LLAMA_LSA_RESIDENT_MARGIN_MIB" : lc.resident_margin_from.c_str());
+            }
+            if (rv.measured) {
+                snprintf(rvbuf, sizeof(rvbuf), "reserve %.0f / compute %.0f MiB from the memory-check pass's %.0f MiB compute buffer%s; ",
+                    rv.reserve_bytes/MiB, rv.compute_bytes/MiB, measured/MiB, mgbuf);
+            } else {
+                snprintf(rvbuf, sizeof(rvbuf), "reserve %.0f / compute %.0f MiB (%s%s); ", rv.reserve_bytes/MiB, rv.compute_bytes/MiB,
+                    measured > 0 ? "set by env" : "defaults, no memory-check measurement", mgbuf);
+            }
+            LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT=auto %s%s: %s%s -> %s (%zu layers, %u heads, %u of %u %s per layer, %.0f MiB card, %.0f MiB pinned)\n",
+                __func__, ggml_backend_dev_name(sdev), is_meta ? " (Meta)" : "", rvbuf, r.why.c_str(),
+                res_buft ? "resident" : "bodies on the card", L.size(), h_d,
+                res_buft ? groups : sj_kvarn_n_groups, sj_kvarn_n_groups, key.page ? "records" : "record strip groups",
+                (res_buft ? (double) r.card_bytes : (double) in.body_bytes)/MiB, res_buft ? in.body_bytes/MiB : 0.0);
+            if (res_buft) {
+                out_host_bytes = in.body_bytes;
+                out_vram_bytes = r.card_bytes;
+                lsa_auto_host_used += in.body_bytes;
+            } else {
+                out_vram_bytes = in.body_bytes;
+            }
+            return res_buft;
+        };
+
+        const size_t n_meta_devs = ggml_backend_meta_dev_n_devs(dev);
+        if (n_meta_devs > 0) {
+            std::vector<ggml_backend_buffer_type_t> card_bufts;
+            std::vector<ggml_backend_dev_t> card_sdevs;
+            std::vector<int64_t> card_vram;
+            std::vector<int64_t> card_body;
+            std::vector<uint32_t> card_stage;
+            std::vector<size_t> card_dryrun_stage;
+            card_bufts.reserve(n_meta_devs);
+            card_sdevs.reserve(n_meta_devs);
+            card_vram.reserve(n_meta_devs);
+            card_body.reserve(n_meta_devs);
+            card_stage.reserve(n_meta_devs);
+            card_dryrun_stage.reserve(n_meta_devs);
+            bool any_card_res = false;
+            double min_keep_cap = 0.0;
+            int64_t group_host_added = 0;
+            for (size_t d = 0; d < n_meta_devs; ++d) {
+                ggml_backend_dev_t sdev = ggml_backend_meta_dev_simple_dev(dev, d);
+                double kc = 0.0;
+                int64_t vram_d = 0, body_d = 0, host_d = 0;
+                uint32_t stage_d = 0;
+                size_t dryrun_stage_d = 0;
+                ggml_backend_buffer_type_t rbuft = fit_one_card(sdev, d, true, key.card_heads[d], kc, vram_d, body_d, host_d, stage_d, dryrun_stage_d);
+                if (kc > 0.0 && (min_keep_cap == 0.0 || kc < min_keep_cap)) {
+                    min_keep_cap = kc;
+                }
+                card_sdevs.push_back(sdev);
+                card_vram.push_back(vram_d);
+                card_body.push_back(body_d);
+                card_stage.push_back(stage_d);
+                card_dryrun_stage.push_back(dryrun_stage_d);
+                group_host_added += host_d;
+                if (rbuft) {
+                    any_card_res = true;
+                    card_bufts.push_back(rbuft);
+                } else {
+                    card_bufts.push_back(ggml_backend_dev_buffer_type(sdev));
+                }
+            }
+            ggml_backend_buffer_type_t chosen_buft = e0.card_buft;
+            bool meta_ok = true;
+            if (any_card_res) {
+                ggml_backend_buffer_type_t meta_res_buft = ggml_backend_meta_buffer_type_from_simple(dev, card_bufts.data(), n_meta_devs);
+                if (meta_res_buft) {
+                    chosen_buft = meta_res_buft;
+                    lsa_auto_any_res = true;
+                } else {
+                    LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT=auto %s: failed to wrap per-card resident buffer types; bodies stay on the card\n",
+                        __func__, ggml_backend_dev_name(dev));
+                    lsa_auto_host_used -= group_host_added;
+                    meta_ok = false;
+                }
+            }
+            std::vector<std::pair<ggml_backend_dev_t, uint32_t>> item_stages;
+            for (size_t d = 0; d < n_meta_devs; ++d) {
+                ggml_backend_dev_t sdev = card_sdevs[d];
+                lsa_auto_vram_used[sdev] += meta_ok ? card_vram[d] : card_body[d];
+                if (key.page && !ctxs_bufs.no_alloc && !stage_all) {
+                    item_stages.emplace_back(sdev, meta_ok ? card_stage[d] : 0u);
+                }
+                if (meta_ok && ctxs_bufs.no_alloc && llama_buft_is_split_body(card_bufts[d])) {
+                    dryrun_stage_bytes[{ dctx.get(), card_bufts[d] }] = card_dryrun_stage[d];
+                }
+            }
+            if (meta_ok && min_keep_cap > 0.0 && (lsa_auto_keep_cap == 0.0 || min_keep_cap < lsa_auto_keep_cap)) {
+                lsa_auto_keep_cap = min_keep_cap;
+            }
+            alloc_list.push_back({ chosen_buft, std::move(dctx), std::move(item_stages) });
         } else {
-            snprintf(rvbuf, sizeof(rvbuf), "reserve %.0f / compute %.0f MiB (%s%s); ", rv.reserve_bytes/MiB, rv.compute_bytes/MiB,
-                measured > 0 ? "set by env" : "defaults, no memory-check measurement", mgbuf);
+            double kc = 0.0;
+            int64_t vram_0 = 0, body_0 = 0, host_0 = 0;
+            uint32_t stage_0 = 0;
+            size_t dryrun_stage_0 = 0;
+            ggml_backend_buffer_type_t res_buft = fit_one_card(dev, 0, false, key.card_heads[0], kc, vram_0, body_0, host_0, stage_0, dryrun_stage_0);
+            lsa_auto_vram_used[dev] += vram_0;
+            std::vector<std::pair<ggml_backend_dev_t, uint32_t>> item_stages;
+            if (key.page && !ctxs_bufs.no_alloc && !stage_all) {
+                item_stages.emplace_back(dev, stage_0);
+            }
+            if (res_buft && ctxs_bufs.no_alloc) {
+                dryrun_stage_bytes[{ dctx.get(), res_buft }] = dryrun_stage_0;
+            }
+            if (kc > 0.0 && (lsa_auto_keep_cap == 0.0 || kc < lsa_auto_keep_cap)) {
+                lsa_auto_keep_cap = kc;
+            }
+            lsa_auto_any_res = lsa_auto_any_res || res_buft != nullptr;
+            alloc_list.push_back({ res_buft ? res_buft : e0.card_buft, std::move(dctx), std::move(item_stages) });
         }
-        LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT=auto %s: %s%s -> %s (%zu layers, %u of %u %s per layer, %.0f MiB card, %.0f MiB pinned)\n",
-            __func__, ggml_backend_dev_name(dev), rvbuf, r.why.c_str(), res_buft ? "resident" : "bodies on the card", L.size(),
-            res_buft ? groups : sj_kvarn_n_groups, sj_kvarn_n_groups, e0.page ? "records" : "record strip groups",
-            (res_buft ? (double) r.card_bytes : (double) in.body_bytes)/MiB, res_buft ? in.body_bytes/MiB : 0.0);
-        if (res_buft) {
-            lsa_auto_host_used += in.body_bytes;
-        }
-        lsa_auto_any_res = lsa_auto_any_res || res_buft != nullptr;
-        alloc_list.emplace_back(res_buft ? res_buft : e0.card_buft, std::move(dctx));
     }
 
     lsa_res_auto_off = !lsa_auto_ctx.empty() && !lsa_auto_any_res;
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
-    for (auto & [buft, ctx] : alloc_list) {
+    // Serialize per-device stage budget publication with live LSA page buffer allocation so concurrent
+    // llama_kv_cache constructors cannot overwrite each other's stage budget before qsa_clock_init snapshots it.
+    static std::mutex lsa_stage_alloc_mutex;
+    for (auto & item : alloc_list) {
+        auto * buft = item.buft;
+        auto & ctx  = item.ctx;
+        std::unique_lock<std::mutex> stage_lock(lsa_stage_alloc_mutex, std::defer_lock);
+        if (!ctxs_bufs.no_alloc && (!item.stage_devs.empty() || llama_buft_is_lsa_page(buft))) {
+            stage_lock.lock();
+        }
+        if (!ctxs_bufs.no_alloc && !item.stage_devs.empty()) {
+            using set_stage_dev_fn = void (*)(ggml_backend_dev_t, uint32_t);
+            using set_stage_fn     = void (*)(uint32_t);
+            for (const auto & [sdev, st_records] : item.stage_devs) {
+                auto * set_stage_dev = reinterpret_cast<set_stage_dev_fn>(ggml_backend_reg_get_proc_address(
+                    ggml_backend_dev_backend_reg(sdev), "ggml_backend_cuda_lsa_resident_set_stage_dev"));
+                if (set_stage_dev) {
+                    set_stage_dev(sdev, st_records);
+                } else if (st_records > 0) {
+                    auto * set_stage = reinterpret_cast<set_stage_fn>(ggml_backend_reg_get_proc_address(
+                        ggml_backend_dev_backend_reg(sdev), "ggml_backend_cuda_lsa_resident_set_stage"));
+                    if (set_stage) {
+                        set_stage(st_records);
+                    }
+                }
+            }
+        }
         // fork (ELASTICMEM): map only the boot share of a paged shared elastic record pool at boot (first_ranges)
         struct elastic_first_guard {
             elastic_first_fn fn;
             ~elastic_first_guard() { if (fn) { fn(nullptr, nullptr, -1); } }
         } first_guard { elastic_arm_boot_ranges(ctx.get(), buft) };
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+        if (stage_lock.owns_lock()) {
+            stage_lock.unlock();
+        }
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
 
@@ -2020,6 +2495,15 @@ llama_kv_cache::llama_kv_cache(
 
             LLAMA_LOG_INFO("%s: TurboQuant rotation matrices initialized (128x128)\n", __func__);
         }
+    }
+
+    // Publish (or explicitly reset to 0) the lossy auto-fit keep cap only after all KV allocations succeed,
+    // and only for caches that actually ran LSA auto-sizing (so sibling non-LSA caches like ISWA SWA do not
+    // erase the main cache's cap).
+    if (!ctxs_bufs.no_alloc && !sj_kvarn.draft && !lsa_auto_ctx.empty()) {
+        const int64_t kv = (int64_t) sj_kvarn_n_groups * sj_kvarn.group;
+        llama_lsa_set_keep_cap(lsa_auto_keep_cap,
+            lsa_auto_keep_cap > 0.0 ? (int64_t) (lsa_auto_keep_cap * (double) kv) : 0);
     }
 
     // EXPERIMENTAL WUSH-KV: the transforms share the cache buffers, so they are uploaded here and again after every
@@ -2915,22 +3399,113 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
     for (const auto & [ctx, buf] : ctxs_bufs) {
         ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf.get());
 
-        // LLAMA_LSA_RESIDENT strip buffers split the same way (pinned master on the host, slots + meta on the card)
+        // LLAMA_LSA_RESIDENT strip/page and QSA CLOCK buffers split the same way (pinned master on the host, slots + meta on the card)
         if (llama_buft_is_split_body(buft)) {
             auto * dev = ggml_backend_buft_get_device(buft);
             using bytes_fn = size_t (*)(ggml_backend_buffer_type_t, const ggml_tensor *);
-            auto * device_bytes = reinterpret_cast<bytes_fn>(ggml_backend_reg_get_proc_address(
-                ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_qsa_resident_device_bytes"));
-            GGML_ASSERT(device_bytes);
             using shared_bytes_fn = size_t (*)(ggml_backend_buffer_type_t, const ggml_context *);
-            auto * shared_bytes = reinterpret_cast<shared_bytes_fn>(ggml_backend_reg_get_proc_address(
-                ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_qsa_resident_shared_bytes"));
-            GGML_ASSERT(shared_bytes);
-            ret[ggml_backend_dev_buffer_type(dev)] += shared_bytes(buft, ctx.get());
-            ret[ggml_backend_cpu_buffer_type()] += ctxs_bufs.no_alloc ?
-                ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft) : ggml_backend_buffer_get_size(buf.get());
-            for (auto * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
-                if (!t->view_src) ret[ggml_backend_dev_buffer_type(dev)] += device_bytes(buft, t);
+            const size_t n_sub = ggml_backend_meta_buft_n_bufts(buft);
+            if (n_sub > 0) {
+                size_t n_nonview = 0;
+                for (auto * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
+                    if (!t->view_src) {
+                        ++n_nonview;
+                    }
+                }
+                size_t max_card_bytes = 0;
+                size_t total_host_bytes = 0;
+                for (size_t j = 0; j < n_sub; ++j) {
+                    ggml_backend_buffer_type_t sbuft = ggml_backend_meta_buft_simple_buft(buft, j);
+                    ggml_backend_dev_t sdev = ggml_backend_buft_get_device(sbuft);
+                    ggml_init_params pp = { std::max<size_t>(1, n_nonview) * ggml_tensor_overhead(), nullptr, true };
+                    ggml_context_ptr sctx { ggml_init(pp) };
+                    for (auto * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
+                        if (t->view_src) {
+                            continue;
+                        }
+                        int64_t ne[GGML_MAX_DIMS];
+                        for (int k = 0; k < GGML_MAX_DIMS; ++k) {
+                            ne[k] = t->ne[k];
+                        }
+                        ggml_backend_buffer_t st_buf = nullptr;
+                        if (!ctxs_bufs.no_alloc) {
+                            if (const ggml_tensor * st = ggml_backend_meta_buffer_get_simple_tensor(t, j, /*mirrored_only =*/ false)) {
+                                for (int k = 0; k < GGML_MAX_DIMS; ++k) {
+                                    ne[k] = st->ne[k];
+                                }
+                                st_buf = st->buffer;
+                            }
+                        } else if (ggml_nelements(t) != 0) {
+                            const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(t,
+                                    const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud));
+                            if (ss.axis >= 0 && ss.axis < GGML_MAX_DIMS) {
+                                int64_t n = 0;
+                                for (size_t s = 0; s < ss.n_segments; ++s) {
+                                    n += ss.ne[s * n_sub + j] * ss.nr[s];
+                                }
+                                ne[ss.axis] = n;
+                            } else if (ss.axis == GGML_BACKEND_SPLIT_AXIS_NONE && ss.ne[j] == 0) {
+                                for (int k = 0; k < GGML_MAX_DIMS; ++k) {
+                                    ne[k] = 0;
+                                }
+                            }
+                        }
+                        ggml_tensor * tj = ggml_new_tensor(sctx.get(), t->type, GGML_MAX_DIMS, ne);
+                        tj->op = t->op;
+                        tj->buffer = st_buf; // live buffer handle lets shared_bytes read actual allocated stage/stage2 bytes
+                        memcpy(tj->op_params, t->op_params, sizeof(t->op_params));
+                        ggml_set_name(tj, t->name);
+                    }
+                    const size_t slice_bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(sctx.get(), sbuft);
+                    if (llama_buft_is_split_body(sbuft)) {
+                        auto * device_bytes = reinterpret_cast<bytes_fn>(ggml_backend_reg_get_proc_address(
+                            ggml_backend_dev_backend_reg(sdev), "ggml_backend_cuda_qsa_resident_device_bytes"));
+                        GGML_ASSERT(device_bytes);
+                        size_t card_j = 0;
+                        if (ctxs_bufs.no_alloc) {
+                            auto it = dryrun_stage_bytes.find({ ctx.get(), sbuft });
+                            if (it != dryrun_stage_bytes.end()) {
+                                card_j = it->second;
+                            }
+                        } else {
+                            auto * shared_bytes = reinterpret_cast<shared_bytes_fn>(ggml_backend_reg_get_proc_address(
+                                ggml_backend_dev_backend_reg(sdev), "ggml_backend_cuda_qsa_resident_shared_bytes"));
+                            GGML_ASSERT(shared_bytes);
+                            card_j = shared_bytes(sbuft, sctx.get());
+                        }
+                        for (auto * tj = ggml_get_first_tensor(sctx.get()); tj; tj = ggml_get_next_tensor(sctx.get(), tj)) {
+                            if (ggml_nelements(tj) != 0) {
+                                card_j += device_bytes(sbuft, tj);
+                            }
+                        }
+                        max_card_bytes = std::max(max_card_bytes, card_j);
+                        total_host_bytes += slice_bytes;
+                    } else {
+                        max_card_bytes = std::max(max_card_bytes, slice_bytes);
+                    }
+                }
+                ret[ggml_backend_dev_buffer_type(dev)] += max_card_bytes;
+                ret[ggml_backend_cpu_buffer_type()]    += total_host_bytes;
+            } else {
+                auto * device_bytes = reinterpret_cast<bytes_fn>(ggml_backend_reg_get_proc_address(
+                    ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_qsa_resident_device_bytes"));
+                GGML_ASSERT(device_bytes);
+                if (ctxs_bufs.no_alloc) {
+                    auto it = dryrun_stage_bytes.find({ ctx.get(), buft });
+                    if (it != dryrun_stage_bytes.end()) {
+                        ret[ggml_backend_dev_buffer_type(dev)] += it->second;
+                    }
+                } else {
+                    auto * shared_bytes = reinterpret_cast<shared_bytes_fn>(ggml_backend_reg_get_proc_address(
+                        ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_qsa_resident_shared_bytes"));
+                    GGML_ASSERT(shared_bytes);
+                    ret[ggml_backend_dev_buffer_type(dev)] += shared_bytes(buft, ctx.get());
+                }
+                ret[ggml_backend_cpu_buffer_type()] += ctxs_bufs.no_alloc ?
+                    ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft) : ggml_backend_buffer_get_size(buf.get());
+                for (auto * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
+                    if (!t->view_src) ret[ggml_backend_dev_buffer_type(dev)] += device_bytes(buft, t);
+                }
             }
         } else if (ctxs_bufs.no_alloc) {
             GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) == nullptr);

@@ -506,6 +506,15 @@ extern "C" {
     // query constituent simple devices of a meta device (returns 0 / NULL for non-meta devices)
     GGML_API size_t             ggml_backend_meta_device_n_devs(ggml_backend_dev_t dev);
     GGML_API ggml_backend_dev_t ggml_backend_meta_device_simple_dev(ggml_backend_dev_t dev, size_t index);
+    GGML_API size_t             ggml_backend_meta_dev_n_devs(ggml_backend_dev_t meta_dev);
+    GGML_API ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index);
+    // construct (or return interned) meta buffer type wrapping custom per-device simple buffer types.
+    // All simple_bufts must have process-lifetime stability (do not pass ephemeral runtime-owned buffer types).
+    GGML_API ggml_backend_buffer_type_t ggml_backend_meta_buffer_type_from_simple(
+        ggml_backend_dev_t meta_dev, const ggml_backend_buffer_type_t * simple_bufts, size_t n_bufts);
+    // query constituent simple buffer types of a meta buffer type (returns 0 / NULL for non-meta buffer types)
+    GGML_API size_t                     ggml_backend_meta_buft_n_bufts(ggml_backend_buffer_type_t meta_buft);
+    GGML_API ggml_backend_buffer_type_t ggml_backend_meta_buft_simple_buft(ggml_backend_buffer_type_t meta_buft, size_t index);
     // static sub-device tensor of a meta-buffered tensor (if mirrored_only, requires GGML_BACKEND_SPLIT_AXIS_MIRRORED)
     GGML_API struct ggml_tensor * ggml_backend_meta_buffer_get_simple_tensor(const struct ggml_tensor * tensor, size_t index, bool mirrored_only);
 

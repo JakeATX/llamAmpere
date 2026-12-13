@@ -68,17 +68,17 @@ struct ggml_backend_meta_device_context {
     std::string description;
 
     ggml_backend_meta_device_context(
-            std::vector<ggml_backend_dev_t> simple_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud) :
-            simple_devs(std::move(simple_devs)), get_split_state(get_split_state), get_split_state_ud(get_split_state_ud) {
+            std::vector<ggml_backend_dev_t> simple_devs_in, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud) :
+            simple_devs(std::move(simple_devs_in)), get_split_state(get_split_state), get_split_state_ud(get_split_state_ud) {
         name        = std::string("Meta(");
         description = std::string("Meta(");
-        for (size_t i = 0; i < simple_devs.size(); i++) {
+        for (size_t i = 0; i < this->simple_devs.size(); i++) {
             if (i > 0) {
                 name        += ",";
                 description += ",";
             }
-            name        += ggml_backend_dev_name       (simple_devs[i]);
-            description += ggml_backend_dev_description(simple_devs[i]);
+            name        += ggml_backend_dev_name       (this->simple_devs[i]);
+            description += ggml_backend_dev_description(this->simple_devs[i]);
         }
         name        += ")";
         description += ")";
@@ -195,30 +195,139 @@ static ggml_backend_buffer_type_t ggml_backend_meta_device_get_buffer_type(ggml_
 
 static ggml_backend_buffer_type_t ggml_backend_meta_device_get_host_buffer_type(ggml_backend_dev_t dev);
 
+static bool ggml_backend_meta_dev_same_simple_devs(ggml_backend_dev_t a, ggml_backend_dev_t b) {
+    if (!ggml_backend_dev_is_meta(a) || !ggml_backend_dev_is_meta(b)) {
+        return false;
+    }
+    if (a == b) {
+        return true;
+    }
+    const ggml_backend_meta_device_context * ctx_a = (const ggml_backend_meta_device_context *) a->context;
+    const ggml_backend_meta_device_context * ctx_b = (const ggml_backend_meta_device_context *) b->context;
+    return ctx_a->simple_devs == ctx_b->simple_devs;
+}
+
 static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
-    if (ggml_flash_attn_ext_has_bias(op)) {
+    if (ggml_flash_attn_ext_has_bias(op) || op->op == GGML_OP_LSA_PREFETCH) {
         return false;
     }
 
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
-    return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),
-        [op](ggml_backend_dev_t simple_dev) { return ggml_backend_dev_supports_op(simple_dev, op); });
+    const size_t n_devs = meta_dev_ctx->simple_devs.size();
+
+    // Check if any op source resides in a custom (non-default) Meta buffer compatible with this device (e.g. per-card
+    // strip/page/CLOCK resident KV buffers). If so, unwrap that source to its per-device simple tensor so
+    // simple backends' supports_op predicates see the real simple buffer type and tensor extra.
+    bool has_custom_meta_src = false;
+    for (int k = 0; k < GGML_MAX_SRC; k++) {
+        const ggml_tensor * s = op->src[k];
+        if (!s) {
+            continue;
+        }
+        const ggml_tensor * root = s;
+        while (root->view_src) {
+            root = root->view_src;
+        }
+        if (root->buffer && root->buffer->buft && ggml_backend_buft_is_meta(root->buffer->buft) &&
+                ggml_backend_meta_dev_same_simple_devs(ggml_backend_buft_get_device(root->buffer->buft), dev) &&
+                ggml_backend_meta_buft_n_bufts(root->buffer->buft) == n_devs) {
+            for (size_t i = 0; i < n_devs; i++) {
+                if (ggml_backend_meta_buft_simple_buft(root->buffer->buft, i) !=
+                        ggml_backend_dev_buffer_type(meta_dev_ctx->simple_devs[i])) {
+                    has_custom_meta_src = true;
+                    break;
+                }
+            }
+            if (has_custom_meta_src) {
+                break;
+            }
+        }
+    }
+
+    if (!has_custom_meta_src) {
+        return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),
+            [op](ggml_backend_dev_t simple_dev) { return ggml_backend_dev_supports_op(simple_dev, op); });
+    }
+
+    for (size_t i = 0; i < n_devs; i++) {
+        ggml_backend_dev_t simple_dev = meta_dev_ctx->simple_devs[i];
+        ggml_tensor op_i = *op;
+        ggml_tensor src_tmp[GGML_MAX_SRC];
+        ggml_tensor root_tmp[GGML_MAX_SRC];
+        ggml_backend_buffer buf_tmp[GGML_MAX_SRC];
+        for (int k = 0; k < GGML_MAX_SRC; k++) {
+            const ggml_tensor * s = op->src[k];
+            if (!s) {
+                continue;
+            }
+            const ggml_tensor * root = s;
+            while (root->view_src) {
+                root = root->view_src;
+            }
+            if (!root->buffer || !root->buffer->buft || !ggml_backend_buft_is_meta(root->buffer->buft) ||
+                    !ggml_backend_meta_dev_same_simple_devs(ggml_backend_buft_get_device(root->buffer->buft), dev) ||
+                    ggml_backend_meta_buft_n_bufts(root->buffer->buft) != n_devs) {
+                continue;
+            }
+            ggml_backend_buffer_type_t sbuft = ggml_backend_meta_buft_simple_buft(root->buffer->buft, i);
+            if (sbuft == ggml_backend_dev_buffer_type(simple_dev)) {
+                continue;
+            }
+            ggml_tensor * st = ggml_backend_buffer_is_meta(root->buffer)
+                ? ggml_backend_meta_buffer_get_simple_tensor(s, i, /*mirrored_only =*/ false)
+                : nullptr;
+            ggml_tensor * st_root = (!st && ggml_backend_buffer_is_meta(root->buffer))
+                ? ggml_backend_meta_buffer_get_simple_tensor(root, i, /*mirrored_only =*/ false)
+                : nullptr;
+            if (st) {
+                op_i.src[k] = st;
+            } else if (st_root) {
+                src_tmp[k]          = *s;
+                src_tmp[k].view_src = st_root;
+                src_tmp[k].buffer   = st_root->buffer;
+                op_i.src[k]         = &src_tmp[k];
+            } else {
+                // no_alloc placeholder or uninitialized Meta buffer: synthesize a simple-buft wrapper so supports_op sees sbuft
+                buf_tmp[k]      = *root->buffer;
+                buf_tmp[k].buft = sbuft;
+                if (s == root) {
+                    src_tmp[k]        = *s;
+                    src_tmp[k].buffer = &buf_tmp[k];
+                    op_i.src[k]       = &src_tmp[k];
+                } else {
+                    root_tmp[k]         = *root;
+                    root_tmp[k].buffer  = &buf_tmp[k];
+                    src_tmp[k]          = *s;
+                    src_tmp[k].view_src = &root_tmp[k];
+                    src_tmp[k].buffer   = &buf_tmp[k];
+                    op_i.src[k]         = &src_tmp[k];
+                }
+            }
+        }
+        if (!ggml_backend_dev_supports_op(simple_dev, &op_i)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
+    if (!ggml_backend_buft_is_meta(buft)) {
+        return false;
+    }
     ggml_backend_dev_t dev_buft = ggml_backend_buft_get_device(buft);
-    if (!ggml_backend_dev_is_meta(dev_buft)) {
+    if (!ggml_backend_meta_dev_same_simple_devs(dev, dev_buft)) {
         return false;
     }
-    const ggml_backend_meta_device_context * meta_dev_ctx      = (const ggml_backend_meta_device_context *) dev->context;
-    const ggml_backend_meta_device_context * meta_buft_dev_ctx = (const ggml_backend_meta_device_context *) dev_buft->context;
-    if (meta_dev_ctx->simple_devs.size() != meta_buft_dev_ctx->simple_devs.size()) {
+    const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+    const size_t n_devs = meta_dev_ctx->simple_devs.size();
+    if (ggml_backend_meta_buft_n_bufts(buft) != n_devs) {
         return false;
     }
-    for (size_t i = 0; i < meta_dev_ctx->simple_devs.size(); i++) {
-        if (meta_dev_ctx->simple_devs[i] != meta_buft_dev_ctx->simple_devs[i]) {
+    for (size_t i = 0; i < n_devs; i++) {
+        if (!ggml_backend_dev_supports_buft(meta_dev_ctx->simple_devs[i], ggml_backend_meta_buft_simple_buft(buft, i))) {
             return false;
         }
     }
@@ -247,17 +356,12 @@ static bool ggml_backend_dev_is_meta(ggml_backend_dev_t dev) {
     return dev != nullptr && dev->iface.get_name == ggml_backend_meta_device_iface.get_name;
 }
 
-static size_t ggml_backend_meta_dev_n_devs(ggml_backend_dev_t meta_dev) {
-    GGML_ASSERT(ggml_backend_dev_is_meta(meta_dev));
-    const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) meta_dev->context;
-    return meta_dev_ctx->simple_devs.size();
+size_t ggml_backend_meta_dev_n_devs(ggml_backend_dev_t meta_dev) {
+    return ggml_backend_meta_device_n_devs(meta_dev);
 }
 
-static ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index) {
-    GGML_ASSERT(ggml_backend_dev_is_meta(meta_dev));
-    const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) meta_dev->context;
-    GGML_ASSERT(index < meta_dev_ctx->simple_devs.size());
-    return meta_dev_ctx->simple_devs[index];
+ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index) {
+    return ggml_backend_meta_device_simple_dev(meta_dev, index);
 }
 
 ggml_backend_dev_t ggml_backend_meta_device(
@@ -301,13 +405,13 @@ struct ggml_backend_meta_buffer_type_context {
 
     std::string name;
 
-    ggml_backend_meta_buffer_type_context(std::vector<ggml_backend_buffer_type_t> simple_bufts) : simple_bufts(std::move(simple_bufts)) {
+    ggml_backend_meta_buffer_type_context(std::vector<ggml_backend_buffer_type_t> simple_bufts_in) : simple_bufts(std::move(simple_bufts_in)) {
         name = "Meta(";
-        for (size_t i = 0; i < simple_bufts.size(); i++) {
+        for (size_t i = 0; i < this->simple_bufts.size(); i++) {
             if (i > 0) {
                 name += ",";
             }
-            name += ggml_backend_buft_name(simple_bufts[i]);
+            name += ggml_backend_buft_name(this->simple_bufts[i]);
         }
         name += ")";
     }
@@ -317,8 +421,10 @@ struct ggml_backend_meta_buffer_type_context {
     }
 };
 
-static size_t ggml_backend_meta_buft_n_bufts(ggml_backend_buffer_type_t meta_buft) {
-    GGML_ASSERT(ggml_backend_buft_is_meta(meta_buft));
+size_t ggml_backend_meta_buft_n_bufts(ggml_backend_buffer_type_t meta_buft) {
+    if (meta_buft == nullptr || !ggml_backend_buft_is_meta(meta_buft)) {
+        return 0;
+    }
     const ggml_backend_meta_buffer_type_context * meta_buft_ctx = (const ggml_backend_meta_buffer_type_context *) meta_buft->context;
     return meta_buft_ctx->simple_bufts.size();
 }
@@ -329,11 +435,12 @@ static const char * ggml_backend_meta_buffer_type_get_name(ggml_backend_buffer_t
     return meta_buft_ctx->name.c_str();
 }
 
-static ggml_backend_buffer_type_t ggml_backend_meta_buft_simple_buft(ggml_backend_buffer_type_t meta_buft, size_t index) {
-    GGML_ASSERT(ggml_backend_buft_is_meta(meta_buft));
+ggml_backend_buffer_type_t ggml_backend_meta_buft_simple_buft(ggml_backend_buffer_type_t meta_buft, size_t index) {
+    if (meta_buft == nullptr || !ggml_backend_buft_is_meta(meta_buft)) {
+        return nullptr;
+    }
     const ggml_backend_meta_buffer_type_context * meta_buft_ctx = (const ggml_backend_meta_buffer_type_context *) meta_buft->context;
-    GGML_ASSERT(index < meta_buft_ctx->simple_bufts.size());
-    return meta_buft_ctx->simple_bufts[index];
+    return index < meta_buft_ctx->simple_bufts.size() ? meta_buft_ctx->simple_bufts[index] : nullptr;
 }
 
 static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size);
@@ -411,10 +518,15 @@ static size_t ggml_backend_meta_buffer_type_get_alloc_size_n(ggml_backend_buffer
                         n += ss.ne[s*n_bufs + j] * ss.nr[s];
                     }
                     ne[ss.axis] = n;
+                } else if (ss.axis == GGML_BACKEND_SPLIT_AXIS_NONE && ss.ne[j] == 0) {
+                    for (int k = 0; k < GGML_MAX_DIMS; k++) {
+                        ne[k] = 0;
+                    }
                 }
             }
             ggml_tensor * tj = ggml_new_tensor(ctx, t->type, GGML_MAX_DIMS, ne);
             tj->op = t->op;
+            memcpy(tj->op_params, t->op_params, sizeof(t->op_params));
             ggml_set_name(tj, t->name);
             if (t->view_src == nullptr && ggml_nelements(tj) != 0) {
                 slices.push_back(tj);
@@ -453,31 +565,77 @@ bool ggml_backend_buft_is_meta(ggml_backend_buffer_type_t buft) {
     return buft != nullptr && buft->iface.get_name == ggml_backend_meta_buffer_type_iface.get_name;
 }
 
-static ggml_backend_buffer_type_t ggml_backend_meta_device_get_buffer_type(ggml_backend_dev_t dev) {
-    static std::map<ggml_backend_dev_t, struct ggml_backend_buffer_type> meta_bufts;
-    GGML_ASSERT(ggml_backend_dev_is_meta(dev));
-    {
-        auto it = meta_bufts.find(dev);
-        if (it != meta_bufts.end()) {
-            return &it->second;
+ggml_backend_buffer_type_t ggml_backend_meta_buffer_type_from_simple(
+        ggml_backend_dev_t meta_dev, const ggml_backend_buffer_type_t * simple_bufts, size_t n_bufts) {
+    if (!ggml_backend_dev_is_meta(meta_dev) || simple_bufts == nullptr) {
+        return nullptr;
+    }
+    const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
+    if (n_devs == 0 || n_bufts != n_devs) {
+        return nullptr;
+    }
+    std::vector<ggml_backend_buffer_type_t> bufts_vec;
+    bufts_vec.reserve(n_bufts);
+    for (size_t i = 0; i < n_bufts; i++) {
+        ggml_backend_buffer_type_t sbuft = simple_bufts[i];
+        ggml_backend_dev_t         sdev  = ggml_backend_meta_dev_simple_dev(meta_dev, i);
+        if (sbuft == nullptr) {
+            return nullptr;
         }
+        const char * sname = ggml_backend_buft_name(sbuft);
+        if (sname != nullptr && (strncmp(sname, "CUDA_KV_Stream", 14) == 0 || strstr(sname, "_Phase_Arena") != nullptr)) {
+            // Runtime-owned ephemeral buffer types cannot be safely interned with process lifetime.
+            return nullptr;
+        }
+        ggml_backend_dev_t buft_dev = ggml_backend_buft_get_device(sbuft);
+        const bool dev_ok = (buft_dev == sdev) || (buft_dev == nullptr && sbuft == ggml_backend_dev_buffer_type(sdev));
+        if (!dev_ok || !ggml_backend_dev_supports_buft(sdev, sbuft)) {
+            return nullptr;
+        }
+        bufts_vec.push_back(sbuft);
     }
 
+    struct meta_buft_entry {
+        ggml_backend_meta_buffer_type_context ctx;
+        struct ggml_backend_buffer_type       buft;
+
+        meta_buft_entry(ggml_backend_dev_t dev, std::vector<ggml_backend_buffer_type_t> sb) :
+            ctx(std::move(sb)),
+            buft{
+                /*iface  =*/ ggml_backend_meta_buffer_type_iface,
+                /*device =*/ dev,
+                /*ctx    =*/ &ctx,
+            } {}
+    };
+
+    using key_t = std::pair<ggml_backend_dev_t, std::vector<ggml_backend_buffer_type_t>>;
+    static std::mutex mutex;
+    static std::map<key_t, std::unique_ptr<meta_buft_entry>> meta_bufts;
+
+    std::lock_guard<std::mutex> lock(mutex);
+    key_t key(meta_dev, bufts_vec);
+    auto it = meta_bufts.find(key);
+    if (it != meta_bufts.end()) {
+        return &it->second->buft;
+    }
+
+    auto entry = std::make_unique<meta_buft_entry>(meta_dev, std::move(bufts_vec));
+    ggml_backend_buffer_type_t ret = &entry->buft;
+    meta_bufts.emplace(std::move(key), std::move(entry));
+    return ret;
+}
+
+static ggml_backend_buffer_type_t ggml_backend_meta_device_get_buffer_type(ggml_backend_dev_t dev) {
+    GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const size_t n_devs = ggml_backend_meta_dev_n_devs(dev);
     std::vector<ggml_backend_buffer_type_t> simple_bufts;
     simple_bufts.reserve(n_devs);
     for (size_t i = 0; i < n_devs; i++) {
         simple_bufts.push_back(ggml_backend_dev_buffer_type(ggml_backend_meta_dev_simple_dev(dev, i)));
     }
-    ggml_backend_meta_buffer_type_context * buft_ctx = new ggml_backend_meta_buffer_type_context(simple_bufts);
-
-    struct ggml_backend_buffer_type meta_buft = {
-        /*iface  =*/ ggml_backend_meta_buffer_type_iface,
-        /*device =*/ dev,
-        /*ctx    =*/ buft_ctx,
-    };
-    auto result = meta_bufts.emplace(dev, meta_buft);
-    return &result.first->second;
+    ggml_backend_buffer_type_t meta_buft = ggml_backend_meta_buffer_type_from_simple(dev, simple_bufts.data(), n_devs);
+    GGML_ASSERT(meta_buft != nullptr);
+    return meta_buft;
 }
 
 static ggml_backend_buffer_type_t ggml_backend_meta_device_get_host_buffer_type(ggml_backend_dev_t dev) {
@@ -2647,9 +2805,15 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
     std::vector<ggml_backend_buffer_t> bufs;
     bufs.reserve(n_simple_bufts);
     for (size_t i = 0; i < n_simple_bufts; i++) {
-        bufs.push_back(ggml_backend_buft_alloc_buffer(ggml_backend_meta_buft_simple_buft(buft, i), size));
-        GGML_ASSERT(bufs.back() != nullptr);
-        max_size = std::max(max_size, ggml_backend_buffer_get_size(bufs.back()));
+        ggml_backend_buffer_t sbuf = ggml_backend_buft_alloc_buffer(ggml_backend_meta_buft_simple_buft(buft, i), size);
+        if (sbuf == nullptr) {
+            for (ggml_backend_buffer_t b : bufs) {
+                ggml_backend_buffer_free(b);
+            }
+            return nullptr;
+        }
+        bufs.push_back(sbuf);
+        max_size = std::max(max_size, ggml_backend_buffer_get_size(sbuf));
     }
     ggml_backend_meta_buffer_context * buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, bufs);
 
@@ -2707,7 +2871,14 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
                 t->buffer = meta_buf_ctx->bufs[i].get();
             }
         }
-        GGML_ASSERT(meta_buf_ctx->bufs[i]);
+        if (meta_buf_ctx->bufs[i] == nullptr) {
+            for (int k = 0; k < n_tensors; k++) {
+                tensors[k]->buffer = nullptr;
+                tensors[k]->data   = nullptr;
+            }
+            ggml_backend_buffer_free(meta_buf);
+            return nullptr;
+        }
         meta_buf->size = std::max(meta_buf->size, ggml_backend_buffer_get_size(meta_buf_ctx->bufs[i].get()));
     }
     return meta_buf;
@@ -3078,8 +3249,23 @@ static void ggml_backend_meta_free(ggml_backend_t backend) {
     delete backend;
 }
 
+static bool ggml_backend_meta_buffer_has_custom_buft(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr || !ggml_backend_buffer_is_meta(buffer) || buffer->buft == nullptr) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buffer->buft);
+    return dev != nullptr && buffer->buft != ggml_backend_dev_buffer_type(dev);
+}
+
 static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    if (ggml_backend_meta_buffer_has_custom_buft(tensor->buffer)) {
+        for (size_t j = 0; j < n_backends; j++) {
+            ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, j));
+        }
+        ggml_backend_meta_buffer_set_tensor(tensor->buffer, tensor, data, offset, size);
+        return;
+    }
     GGML_ASSERT(offset == 0);
     GGML_ASSERT(ggml_is_contiguous(tensor));
 
@@ -3134,6 +3320,13 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
 
 static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    if (ggml_backend_meta_buffer_has_custom_buft(tensor->buffer)) {
+        for (size_t j = 0; j < n_backends; j++) {
+            ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, j));
+        }
+        ggml_backend_meta_buffer_get_tensor(tensor->buffer, tensor, data, offset, size);
+        return;
+    }
     GGML_ASSERT(offset == 0);
     GGML_ASSERT(ggml_is_contiguous(tensor));
 

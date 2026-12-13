@@ -6,6 +6,7 @@
 #include "ggml-inksjd128.h"
 #include "ggml-inksj.h"
 #include "llama-lsa.h"
+#include "llama-split-buft.h"
 #include "../ggml/src/ggml-lsa-recall.h"
 #include "llama-lsa-gather.h"
 #include "llama-sampler.h"
@@ -6527,6 +6528,14 @@ static ggml_tensor * lsa_sticky(ggml_tensor * sel, ggml_tensor * body, ggml_tens
     if (sel == nullptr || cfg.resident_sticky == 0.0 || cfg.resident <= 0.0 || body == nullptr || desc == nullptr) {
         return sel;
     }
+    if (body->buffer != nullptr && ggml_backend_meta_buft_n_bufts(ggml_backend_buffer_get_type(body->buffer)) > 0) {
+        // Under -sm tensor, cards can have asymmetric slot residency; sticky bias could cause divergent picks across cards.
+        static std::atomic<int> sticky_meta_warned{-1};
+        if (llama_log_once(sticky_meta_warned)) {
+            LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT_STICKY is disabled under -sm tensor to keep per-card block picks identical\n", __func__);
+        }
+        return sel;
+    }
     const float b = (float) cfg.resident_sticky;
     const int32_t c = cells_per_elem;
     memcpy((char *) sel->op_params + 10*sizeof(int32_t), &b, sizeof(b));
@@ -8831,8 +8840,10 @@ bool llm_graph_context::lsa_blist_ok(int64_t T, int64_t B, const ggml_tensor * k
     // Strip slots (CUDA_LSA_Strip_) keep the block list: the stream kernel reads them (GGML_CUDA_LSA_STRIP_STREAM=0 = old route).
     static const bool strip_stream = !(getenv("GGML_CUDA_LSA_STRIP_STREAM") && atoi(getenv("GGML_CUDA_LSA_STRIP_STREAM")) == 0);
     const ggml_backend_buffer_t body_buf = sj_kvarn_pending.body ? sj_kvarn_pending.body->buffer : nullptr;
-    const char * body_bn = body_buf ? ggml_backend_buft_name(ggml_backend_buffer_get_type(body_buf)) : "";
-    if (strncmp(body_bn, "CUDA_LSA_", 9) == 0 && !(strip_stream && strncmp(body_bn, "CUDA_LSA_Strip_", 15) == 0)) {
+    const ggml_backend_buffer_type_t body_buft = body_buf ? ggml_backend_buffer_get_type(body_buf) : nullptr;
+    const bool is_lsa_page  = llama_buft_is_lsa_page(body_buft);
+    const bool is_lsa_strip = llama_buft_is_lsa_strip(body_buft);
+    if (is_lsa_page || (is_lsa_strip && !strip_stream)) {
         static std::atomic<int> warned{-1};
         if (cfg.blk_list && llama_log_once(warned)) {
             LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT layers use the F16 selection mask, not LLAMA_LSA_BLKLIST\n", __func__);
