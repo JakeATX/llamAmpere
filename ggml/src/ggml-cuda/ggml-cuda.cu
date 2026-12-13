@@ -27654,6 +27654,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_kv_tier_map_groups") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_map_groups;
     }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_extend_stage2_vmm") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_extend_stage2_vmm;
+    }
     if (strcmp(name, "ggml_backend_cuda_kv_tier_begin_cutover") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_begin_cutover;
     }
@@ -27672,6 +27675,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_kv_tier_bind_scores") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_bind_scores;
     }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_unbind_scores") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_unbind_scores;
+    }
     if (strcmp(name, "ggml_backend_cuda_kv_tier_test_resolve") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_test_resolve;
     }
@@ -27680,6 +27686,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_kv_tier_test_seal_refresh") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_test_seal_refresh;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_test_async_stage") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_test_async_stage;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_test_paged_scores") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_test_paged_scores;
     }
     if (strcmp(name, "ggml_cuda_kv_tier_body") == 0) {
         return (void *) ggml_cuda_kv_tier_body;

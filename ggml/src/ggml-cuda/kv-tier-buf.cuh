@@ -129,10 +129,11 @@ void ggml_cuda_kv_tier_prepare_strip_multi(ggml_backend_cuda_context & ctx, cons
 void ggml_cuda_kv_tier_join(ggml_backend_cuda_context & ctx, const ggml_tensor * body);
 void ggml_cuda_kv_tier_refresh(ggml_backend_cuda_context & ctx, const ggml_tensor * body);
 
-// Importance score plug-in: bind LSA unit-LSE or QSA indexer_score tensor to a tiered body.
-// `desc` (optional) provides the SJ-KVaRN descriptor tensor for paged multi-user physical record translation.
+// Importance score plug-in: bind/unbind LSA unit-LSE or QSA indexer_score tensor to a tiered body.
+// Paged caches ingest scores inside prepare_* using the scheduler-managed device-local descriptor.
 void ggml_backend_cuda_kv_tier_bind_scores(const ggml_tensor * scores, const ggml_tensor * body,
-        uint32_t score_unit_cells, uint32_t sink_cells, bool paged, const ggml_tensor * desc = nullptr);
+        uint32_t score_unit_cells, uint32_t sink_cells, bool paged);
+void ggml_backend_cuda_kv_tier_unbind_scores(const ggml_tensor * scores);
 void ggml_cuda_kv_tier_ingest_scores(ggml_backend_cuda_context & ctx, const ggml_tensor * scores);
 
 // Host-side 3-stage lifecycle control (called from llama_kv_tier_runtime / unit tests).
@@ -141,6 +142,8 @@ bool ggml_backend_cuda_kv_tier_estimate_bytes(ggml_backend_buffer_t buf,
         uint32_t target_hot_units, uint32_t stage_units, uint32_t grow_to_groups,
         ggml_kv_tier_budget_est * out);
 bool ggml_backend_cuda_kv_tier_map_groups(ggml_backend_buffer_t buf, uint32_t n_groups,
+        ggml_backend_t owning_be = nullptr);
+bool ggml_backend_cuda_kv_tier_extend_stage2_vmm(ggml_backend_buffer_t buf, uint32_t n_groups,
         ggml_backend_t owning_be = nullptr);
 bool ggml_backend_cuda_kv_tier_begin_cutover(ggml_backend_buffer_t buf, const ggml_kv_tier_cutover_params * params);
 bool ggml_backend_cuda_kv_tier_step_cutover(ggml_backend_buffer_t buf, size_t quantum_bytes,
@@ -165,3 +168,12 @@ bool ggml_backend_cuda_kv_tier_test_capture_replay(ggml_backend_buffer_t buf, co
 // 3. Simulate a real seal write + ggml_cuda_kv_tier_refresh on a specific record (tests Stage 2 reseal & Stage 3 refresh).
 bool ggml_backend_cuda_kv_tier_test_seal_refresh(ggml_backend_buffer_t buf, const ggml_tensor * tensor,
         uint32_t record_id, const void * record_bytes);
+// 4. Exercise real async stage_stream copy + event join + immediate compute-stream consumer verification (R2-B1).
+bool ggml_backend_cuda_kv_tier_test_async_stage(ggml_backend_buffer_t buf, const ggml_tensor * tensor,
+        const int32_t * unit_ids_host, uint32_t n_units,
+        int32_t * out_table_entries, void * out_unit_bytes, size_t out_unit_stride);
+// 5. Exercise real paged score ingestion using a device-allocated descriptor table (R2-B4).
+bool ggml_backend_cuda_kv_tier_test_paged_scores(ggml_backend_buffer_t buf, const ggml_tensor * tensor,
+        const int32_t * logical_to_phys, uint32_t n_groups, const float * scores_host,
+        uint32_t n_score_units, uint32_t score_unit_cells, uint32_t sink_cells,
+        uint16_t * out_unit_imp, uint32_t n_out_units);

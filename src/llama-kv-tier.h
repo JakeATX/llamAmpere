@@ -212,7 +212,8 @@ struct llama_kv_tier_step_in {
     int64_t  per_slot_meta_bytes_total   = 0; // per-slot GPU metadata across all tiered layers (tags/stamp/ref/imp16/miss)
     int64_t  fixed_meta_bytes_total      = 0; // fixed per-record metadata + tables across all tiered layers on this card
     int64_t  vmm_page_rounding_bytes     = 0; // per-layer 2 MiB VMM rounding overhead for hot slot pool
-    int64_t  cutover_peak_extra_bytes    = 0; // meta_pool + stage_buf temporarily coexisting with mapped VMM during cutover
+    int64_t  cutover_peak_extra_bytes    = 0; // meta_pool + stage_buf + head VMM growth coexisting during cutover
+    int64_t  exact_pinned_host_bytes     = 0; // exact packed pinned host bytes (0 = derive from total_records * record_bytes_total)
     int64_t  stage_unit_bytes            = 0; // bytes of 1 unit in shared stage (1 layer)
     int64_t  stage_copies                = 1; // 1 or 2 (double-buffered shared stage)
     int64_t  stage_max_units             = 4096;
@@ -286,11 +287,15 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
     const uint32_t u_per_rec    = std::max<uint32_t>(1u, record_cells / unit_cells);
     const int64_t  total_units  = std::max<int64_t>(0, in.total_records) * int64_t(u_per_rec);
     const int64_t  kv_cells     = in.kv_size_cells > 0 ? in.kv_size_cells : (total_units * int64_t(unit_cells));
-    const int64_t  planned_pin  = std::max<int64_t>(0, in.total_records) * std::max<int64_t>(0, in.record_bytes_total);
+    const int64_t  planned_pin  = in.exact_pinned_host_bytes > 0
+            ? in.exact_pinned_host_bytes
+            : (std::max<int64_t>(0, in.total_records) * std::max<int64_t>(0, in.record_bytes_total));
     out.planned_pinned_bytes    = planned_pin;
 
     // Helper: compute target hot-pool slots (S_target) and generalized shared staging buffer size.
-    auto compute_target_pool = [&]() {
+    // R2-H5: Separate initial Stage 1->2 budgeting (which must pay for new meta_pool + stage_buf) from
+    // Stage 3 live resizing (where meta_pool and stage_buf are ALREADY deducted from free_vram_bytes!).
+    auto compute_target_pool = [&](bool stage3_live_resize) {
         if (total_units <= 0 || in.unit_slot_bytes_total <= 0) {
             out.target_hot_units = 0;
             out.target_hot_cells = 0;
@@ -306,29 +311,64 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         const int64_t one_step_units  = std::min(total_units, (one_step_cells + unit_cells - 1) / unit_cells);
         const int64_t safe_read_units = std::min(total_units, (int64_t) std::ceil(1.25 * double(one_step_units)));
 
-        // Hard cell floor: max(keep_floor + sinks + window) clamped to kv_cells (H6).
+        // Hard cell floor: max(keep_floor + sinks + window) clamped to kv_cells (R2-H3).
         const int64_t min_cells   = std::min(kv_cells, keep_floor + sinks + window);
         const int64_t s_min_units = std::max<int64_t>(1, std::min(total_units, (min_cells + unit_cells - 1) / unit_cells));
-
-        // H5: Account for fixed metadata, per-layer VMM 2 MiB rounding, AND per-slot metadata!
-        const int64_t eff_slot_bytes = in.unit_slot_bytes_total + std::max<int64_t>(0, in.per_slot_meta_bytes_total);
-        const int64_t headroom = in.free_vram_bytes >= 0
-                ? (in.free_vram_bytes - eff_reserve)
-                : 0;
-        const int64_t vram_budget_kv = std::max<int64_t>(0, in.vmm_mapped_bytes + headroom);
-        const int64_t fixed_overhead = std::max<int64_t>(0, in.fixed_meta_bytes_total) +
-                                       std::max<int64_t>(0, in.vmm_page_rounding_bytes);
-        const int64_t vram_for_slots = std::max<int64_t>(0, vram_budget_kv - fixed_overhead);
-        const int64_t budget_units   = vram_for_slots / eff_slot_bytes;
 
         // Apply optional explicit hot-cell ceiling (e.g., QSA --kv-gpu-tokens)
         int64_t max_allowed_units = total_units;
         if (in.hot_ceiling_cells > 0) {
             max_allowed_units = std::min(max_allowed_units, std::max<int64_t>(1, (in.hot_ceiling_cells + unit_cells - 1) / unit_cells));
         }
-
         const int64_t effective_min = std::min(max_allowed_units, s_min_units);
-        if (budget_units < 1) {
+
+        const int64_t headroom = in.free_vram_bytes >= 0
+                ? (in.free_vram_bytes - eff_reserve)
+                : 0;
+
+        if (stage3_live_resize) {
+            // R2-H5: In Stage 3, metadata & staging are ALREADY allocated (already absent from free_vram_bytes).
+            // Never double-count them, and never shrink when headroom >= 0 (no external VRAM pressure)!
+            if (headroom >= 0) {
+                out.target_hot_units  = 0; // 0 = keep current active slots unchanged
+                out.target_hot_cells  = 0;
+                out.stage_units       = 0;
+                out.budget_infeasible = false;
+                return;
+            }
+            const int64_t vram_for_slots = std::max<int64_t>(0,
+                    in.vmm_mapped_bytes + headroom - std::max<int64_t>(0, in.vmm_page_rounding_bytes));
+            const int64_t budget_units   = vram_for_slots / in.unit_slot_bytes_total;
+            if (budget_units < effective_min) {
+                // R2-H3: Never shrink below the 51,072-cell hard floor!
+                out.budget_infeasible = true;
+                out.floor_clamped     = true;
+                out.target_hot_units  = 0;
+                out.target_hot_cells  = 0;
+                return;
+            }
+            int64_t s_target = std::min(max_allowed_units, budget_units);
+            if (s_target <= effective_min) {
+                s_target          = effective_min;
+                out.floor_clamped = true;
+            }
+            out.target_hot_units  = uint32_t(std::min<int64_t>(INT32_MAX, s_target));
+            out.target_hot_cells  = int64_t(out.target_hot_units) * int64_t(unit_cells);
+            out.enable_admit_2hit = (s_target < safe_read_units);
+            return;
+        }
+
+        // Initial Stage 1->2 cutover budgeting (H5): account for fixed metadata, per-layer VMM rounding, and per-slot metadata!
+        const int64_t eff_slot_bytes = in.unit_slot_bytes_total + std::max<int64_t>(0, in.per_slot_meta_bytes_total);
+        const int64_t vram_budget_kv = std::max<int64_t>(0, in.vmm_mapped_bytes + headroom);
+        const int64_t fixed_overhead = std::max<int64_t>(0, in.fixed_meta_bytes_total) +
+                                       std::max<int64_t>(0, in.vmm_page_rounding_bytes);
+        const int64_t vram_for_slots = std::max<int64_t>(0, vram_budget_kv - fixed_overhead);
+        const int64_t budget_units   = vram_for_slots / eff_slot_bytes;
+
+        // R2-H3: Enforce effective_min (51,072-cell hard floor + sinks + window) as a HARD admission constraint!
+        // If physical VRAM cannot fit even the hard floor, reject cutover explicitly (target_hot_units = 0)!
+        if (budget_units < effective_min) {
             out.budget_infeasible = true;
             out.floor_clamped     = true;
             out.target_hot_units  = 0;
@@ -338,27 +378,17 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         }
 
         int64_t s_target = std::min(max_allowed_units, budget_units);
-        if (budget_units < effective_min) {
-            // Physical VRAM cannot fit even the hard cell floor; flag infeasible clearly (H6).
-            out.budget_infeasible = true;
-            out.floor_clamped     = true;
-        } else {
-            // H6: Enforce s_target >= effective_min strictly whenever feasible!
-            if (s_target <= effective_min) {
-                s_target          = effective_min;
-                out.floor_clamped = true;
-            }
+        if (s_target <= effective_min) {
+            s_target          = effective_min;
+            out.floor_clamped = true;
         }
 
         // If S_target < 1.25 * one_step_read_set, auto-size shared on-card staging buffer + enable 2-hit filter!
-        // H6: When the floor is feasible (budget_units >= effective_min), NEVER let staging push s_target
-        // below effective_min!
+        // Strictly preserve s_target >= effective_min: staging ONLY uses VRAM above effective_min!
         int64_t stage_u = 0;
         if (s_target < safe_read_units && in.stage_unit_bytes > 0) {
             const int64_t sc = std::max<int64_t>(1, in.stage_copies);
-            const int64_t min_hot = (budget_units >= effective_min)
-                    ? effective_min
-                    : std::max<int64_t>(1, std::min(s_target, std::max<int64_t>(1, budget_units / 2)));
+            const int64_t min_hot = effective_min;
             const int64_t max_stage_budget = std::max<int64_t>(0, vram_for_slots - min_hot * eff_slot_bytes);
             const int64_t max_stage_fit = std::min(in.stage_max_units, max_stage_budget / (sc * in.stage_unit_bytes));
             int64_t ss = s_target;
@@ -371,14 +401,14 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
             }
             if (stage_u > 0) {
                 s_target = ss;
-                if (budget_units >= effective_min && s_target == effective_min) {
+                if (s_target == effective_min) {
                     out.floor_clamped = true;
                 }
                 out.enable_admit_2hit = true;
             }
         }
 
-        out.target_hot_units = uint32_t(std::min<int64_t>(INT32_MAX, std::max<int64_t>(1, s_target)));
+        out.target_hot_units = uint32_t(std::min<int64_t>(INT32_MAX, std::max<int64_t>(effective_min, s_target)));
         out.target_hot_cells = int64_t(out.target_hot_units) * int64_t(unit_cells);
         out.stage_units      = uint32_t(std::min<int64_t>(INT32_MAX, std::max<int64_t>(0, stage_u)));
     };
@@ -391,7 +421,7 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         const int64_t trigger_line = eff_reserve <= INT64_MAX - hyst ? eff_reserve + hyst : INT64_MAX;
         const bool reactive = (in.free_vram_bytes >= 0) && (in.free_vram_bytes < trigger_line);
         const int64_t headroom = (in.free_vram_bytes >= 0) ? std::max<int64_t>(0, in.free_vram_bytes - eff_reserve) : INT64_MAX;
-        // H5: Account for cutover peak (meta_pool + stage_buf allocated before tail VMM unmapping)
+        // H5: Account for cutover peak (meta_pool + stage_buf + head VMM growth allocated before tail VMM unmapping)
         const int64_t peak_extra = std::max<int64_t>(0, in.cutover_peak_extra_bytes);
         const bool proactive_growth = (in.free_vram_bytes >= 0) && (in.next_vmm_growth_bytes > 0) &&
                                       (in.next_vmm_growth_bytes + peak_extra > headroom);
@@ -427,12 +457,12 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
             return out;
         }
 
-        compute_target_pool();
-        if (out.target_hot_units == 0) {
-            // H6: Explicitly reject completely infeasible VRAM budget (< 1 hot unit fits).
+        compute_target_pool(/*stage3_live_resize=*/false);
+        if (out.budget_infeasible || out.target_hot_units == 0) {
+            // R2-H3: Explicitly reject infeasible VRAM budget that cannot hold the hard cell floor!
             out.next_stage = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
             out.action     = LLAMA_KV_TIER_ACT_NONE;
-            out.why        = "Stage 2 cutover rejected: VRAM budget infeasible (cannot fit even 1 hot unit + metadata)";
+            out.why        = "Stage 2 cutover rejected: VRAM budget infeasible (cannot hold hard cell floor + metadata)";
             return out;
         }
         out.next_stage         = LLAMA_KV_TIER_STAGE2_CUTOVER;
@@ -443,19 +473,18 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
                                  (!in.in_place_codec && in.next_vmm_growth_bytes > headroom);
         out.evac_quantum_bytes = std::max<int64_t>(1ll << 20, in.quantum_bytes);
         snprintf(buf, sizeof(buf),
-                "Stage 1 -> Stage 2 cutover (%s): free %.0f MiB vs trigger %.0f MiB; target %u hot units (%lld cells), stage %u units%s%s",
+                "Stage 1 -> Stage 2 cutover (%s): free %.0f MiB vs trigger %.0f MiB; target %u hot units (%lld cells), stage %u units%s",
                 proactive ? "proactive growth" : "reactive VRAM",
                 in.free_vram_bytes / MiB, trigger_line / MiB,
                 out.target_hot_units, (long long) out.target_hot_cells, out.stage_units,
-                out.enable_admit_2hit ? ", 2-hit admit ON" : "",
-                out.budget_infeasible ? ", below hard floor" : "");
+                out.enable_admit_2hit ? ", 2-hit admit ON" : "");
         out.why = buf;
         return out;
     }
 
     // 4. Stage 2 (Graceful Cutover): step incremental D2H evacuation quanta until complete
     if (in.stage == LLAMA_KV_TIER_STAGE2_CUTOVER) {
-        compute_target_pool();
+        compute_target_pool(/*stage3_live_resize=*/false);
         if (in.evac_remaining_bytes <= 0) {
             out.next_stage = LLAMA_KV_TIER_STAGE3_HYBRID;
             out.action     = LLAMA_KV_TIER_ACT_FINISH_CUTOVER;
@@ -479,8 +508,8 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         return out;
     }
 
-    // 5. Stage 3 (Steady-State Hybrid): hold hot pool + shared stage; auto-reset when completely empty
-    compute_target_pool();
+    // 5. Stage 3 (Steady-State Hybrid): live resize only under external pressure, never double-counting meta/stage (R2-H5)
+    compute_target_pool(/*stage3_live_resize=*/true);
     out.next_stage = LLAMA_KV_TIER_STAGE3_HYBRID;
     out.action     = LLAMA_KV_TIER_ACT_NONE;
     out.why        = "Stage 3 steady-state hybrid: hot VRAM pool + shared staging active";
@@ -517,11 +546,10 @@ bool llama_kv_tier_dev_vmm_available(ggml_backend_device * dev);
 ggml_backend_buffer_type * llama_kv_tier_get_buffer_type(
         ggml_backend_device * dev, const llama_kv_tier_spec & spec);
 
-// Unified LSA/QSA importance-score plug-in: bind LSA unit-LSE or QSA indexer_score tensor to a tiered body.
-// `desc` (optional) supplies the SJ-KVaRN descriptor tensor for paged multi-user physical record translation.
+// Unified LSA/QSA importance-score plug-in: bind/unbind LSA unit-LSE or QSA indexer_score tensor.
 void llama_kv_tier_bind_scores(const ggml_tensor * scores, const ggml_tensor * body,
-        uint32_t score_unit_cells, uint32_t sink_cells = 0, bool paged = false,
-        const ggml_tensor * desc = nullptr);
+        uint32_t score_unit_cells, uint32_t sink_cells = 0, bool paged = false);
+void llama_kv_tier_unbind_scores(ggml_backend_device * dev, const ggml_tensor * scores);
 
 // Per-KV-cache runtime manager driving Stage 1 -> Stage 2 -> Stage 3 and Stage 3 -> Stage 1 reset.
 class llama_kv_tier_runtime {
@@ -566,7 +594,8 @@ public:
     bool ensure_groups(uint32_t groups_needed, ggml_backend * fallback_be = nullptr);
 
     // Called on llama_kv_cache::clear() to cleanly reset Stage 3/2 -> Stage 1 and free pinned RAM.
-    void reset(uint32_t initial_groups = 0, ggml_backend * fallback_be = nullptr);
+    // Returns false if restoring Stage 1 boot mapping failed (surviving mapped prefix is still accurately tracked).
+    bool reset(uint32_t initial_groups = 0, ggml_backend * fallback_be = nullptr);
 
 private:
     std::vector<entry> entries;

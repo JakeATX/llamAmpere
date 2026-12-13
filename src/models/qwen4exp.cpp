@@ -3371,8 +3371,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_tensor **                          rows_packed,
         int32_t                                 sel_group,
         int                                     il,
-        bool                                    skip_store,
-        const ggml_tensor *                     sj_desc) {
+        bool                                    skip_store) {
     const int64_t n_tokens = cur->ne[1];
     if (!skip_store) {
         build_qsa_store(mctx_hyb, inp_kpool, cur, il);
@@ -3456,7 +3455,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         if (const ggml_tensor * body_il = mctx_hyb->get_attn()->get_sj_kvarn_body(il)) {
             const auto & sj = mctx_hyb->get_attn()->get_sj_kvarn();
             const bool is_paged = mctx_hyb->get_attn()->get_n_stream_cache() > 1;
-            llama_kv_tier_bind_scores(score, body_il, (uint32_t) kpool, sj.sink, is_paged, sj_desc);
+            llama_kv_tier_bind_scores(score, body_il, (uint32_t) kpool, sj.sink, is_paged);
+            if (res && body_il->buffer) {
+                res->add_kv_tier_score(
+                        ggml_backend_buft_get_device(ggml_backend_buffer_get_type(body_il->buffer)), score);
+            }
         }
     }
 
@@ -4054,7 +4057,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
             (single_seq_union || multi_seq_clock_union);
     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, inp->self_attn_mask.raw,
             use_compact ? &sel_ids : nullptr, use_union ? &union_ids : nullptr,
-            use_rows_packed ? &rows_packed : nullptr, sel_group, il, skip_store, inp->self_sj_kvarn_desc) : nullptr;
+            use_rows_packed ? &rows_packed : nullptr, sel_group, il, skip_store) : nullptr;
 
     // Qwen3Next uses a single Q projection that outputs query + gate
     // fork (LOOPQFN): q, k and v read cur: one stacked LoRA A (all null when no loop LoRA runs here)

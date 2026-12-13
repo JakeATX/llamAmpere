@@ -21,12 +21,14 @@ using kv_tier_buft_fn           = ggml_backend_buffer_type_t (*)(ggml_backend_de
 using kv_tier_get_stats_fn      = bool (*)(ggml_backend_buffer_t, llama_kv_tier_stats *);
 using kv_tier_estimate_bytes_fn = bool (*)(ggml_backend_buffer_t, uint32_t, uint32_t, uint32_t, llama_kv_tier_budget_est *);
 using kv_tier_map_groups_fn     = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
+using kv_tier_extend_s2_vmm_fn  = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
 using kv_tier_begin_cutover_fn  = bool (*)(ggml_backend_buffer_t, const llama_kv_tier_cutover_params *);
 using kv_tier_step_cutover_fn   = bool (*)(ggml_backend_buffer_t, size_t, uint32_t, bool, ggml_backend_t);
 using kv_tier_update_policy_fn  = bool (*)(ggml_backend_buffer_t, uint32_t, bool, uint32_t);
 using kv_tier_shrink_slots_fn   = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
 using kv_tier_reset_fn          = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
-using kv_tier_bind_scores_fn    = void (*)(const ggml_tensor *, const ggml_tensor *, uint32_t, uint32_t, bool, const ggml_tensor *);
+using kv_tier_bind_scores_fn    = void (*)(const ggml_tensor *, const ggml_tensor *, uint32_t, uint32_t, bool);
+using kv_tier_unbind_scores_fn  = void (*)(const ggml_tensor *);
 
 // H4: Process-wide serialized host RAM admission & in-flight reservation state.
 static std::mutex           g_host_admit_mutex;
@@ -164,14 +166,24 @@ ggml_backend_buffer_type * llama_kv_tier_get_buffer_type(
 }
 
 void llama_kv_tier_bind_scores(const ggml_tensor * scores, const ggml_tensor * body,
-        uint32_t score_unit_cells, uint32_t sink_cells, bool paged, const ggml_tensor * desc) {
+        uint32_t score_unit_cells, uint32_t sink_cells, bool paged) {
     if (!scores || !body || !body->buffer || score_unit_cells == 0) {
         return;
     }
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(body->buffer));
     auto fn = reinterpret_cast<kv_tier_bind_scores_fn>(kv_tier_proc(dev, "ggml_backend_cuda_kv_tier_bind_scores"));
     if (fn) {
-        fn(scores, body, score_unit_cells, sink_cells, paged, desc);
+        fn(scores, body, score_unit_cells, sink_cells, paged);
+    }
+}
+
+void llama_kv_tier_unbind_scores(ggml_backend_device * dev, const ggml_tensor * scores) {
+    if (!dev || !scores) {
+        return;
+    }
+    auto fn = reinterpret_cast<kv_tier_unbind_scores_fn>(kv_tier_proc(dev, "ggml_backend_cuda_kv_tier_unbind_scores"));
+    if (fn) {
+        fn(scores);
     }
 }
 
@@ -243,6 +255,7 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
     if (entries.empty()) {
         return true;
     }
+    const auto & cfg = llama_kv_tier_cfg();
     for (auto & e : entries) {
         ggml_backend * be = e.owning_be ? e.owning_be : fallback_be;
         auto stats_fn = reinterpret_cast<kv_tier_get_stats_fn>(kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_get_stats"));
@@ -256,16 +269,43 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
             // Stage 3: host_dev backs all total_records; always writable!
             continue;
         }
+
+        size_t dfree = 0, dtotal = 0;
+        ggml_backend_dev_memory(e.dev, &dfree, &dtotal);
+        int64_t eff_reserve = 0, eff_span = 0;
+        llama_kv_tier_vram_band(cfg.reserve_mib << 20, 1024ll << 20, e.baseline_free,
+                dtotal > 0 ? int64_t(dtotal) : e.total_vram, cfg.headless, &eff_reserve, &eff_span);
+        const int64_t headroom = std::max<int64_t>(0, int64_t(dfree) - eff_reserve);
+
+        auto est_fn = reinterpret_cast<kv_tier_estimate_bytes_fn>(
+                kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_estimate_bytes"));
+        llama_kv_tier_budget_est est{};
+        int64_t growth_bytes = 0;
+        if (clamped > e.mapped_groups) {
+            if (est_fn && est_fn(e.buf, 1u, 0u, clamped, &est)) {
+                growth_bytes = int64_t(est.vmm_growth_delta_bytes);
+            } else {
+                growth_bytes = int64_t(clamped - e.mapped_groups) * int64_t(e.spec.record_stride) * int64_t(e.n_layers);
+            }
+        }
+
         if (e.stage == LLAMA_KV_TIER_STAGE2_CUTOVER) {
             if (is_inplace_tier_spec(e.spec)) {
                 // In-place Stage 2: seals already write directly to host_dev (all total_records backed)!
                 continue;
             }
-            // Repacked Stage 2: seals still write to VMM until Stage 3 commits.
             if (clamped <= e.mapped_groups) {
                 continue;
             }
-            // Finish evacuating into Stage 3 so seals immediately redirect to host_dev (zero extra VRAM!).
+            // R2-H4: Prefer extending Stage 2 VMM within headroom before resorting to urgent drain!
+            if (growth_bytes <= headroom) {
+                auto ext_fn = reinterpret_cast<kv_tier_extend_s2_vmm_fn>(
+                        kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_extend_stage2_vmm"));
+                if (ext_fn && ext_fn(e.buf, clamped, be)) {
+                    e.mapped_groups = clamped;
+                    continue;
+                }
+            }
             auto step_fn = reinterpret_cast<kv_tier_step_cutover_fn>(
                     kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_step_cutover"));
             if (step_fn && step_fn(e.buf, SIZE_MAX, e.mapped_groups, /*urgent=*/true, be)) {
@@ -274,8 +314,13 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
             }
             return false;
         }
-        // Stage 1: ensure VMM pages are physically mapped up to clamped!
+        // R2-H1: Stage 1 growth MUST respect hard VRAM cap headroom!
         if (clamped > e.mapped_groups) {
+            if (growth_bytes > headroom) {
+                LLAMA_LOG_ERROR("%s: [KV-TIER] Stage 1 VMM growth to %u groups (+%.1f MiB) would breach VRAM cap (headroom %.1f MiB)\n",
+                        __func__, clamped, double(growth_bytes) / (1024.0 * 1024.0), double(headroom) / (1024.0 * 1024.0));
+                return false;
+            }
             auto map_fn = reinterpret_cast<kv_tier_map_groups_fn>(
                     kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_map_groups"));
             if (!map_fn || !map_fn(e.buf, clamped, be)) {
@@ -334,26 +379,31 @@ bool llama_kv_tier_runtime::evaluate(
         const int64_t stage_unit_bytes = int64_t(e.spec.heads_local) * int64_t(e.spec.unit_head_bytes);
         const bool    inplace          = is_inplace_tier_spec(e.spec);
 
-        // H5: Query exact per-layer VMM growth delta, metadata layout, per-slot metadata, and cutover peak!
-        int64_t next_growth_bytes       = 0;
-        int64_t fixed_meta_total        = 0;
-        int64_t per_slot_meta_total     = int64_t(e.n_layers) * 24ll;
-        int64_t vmm_rounding_bytes      = int64_t(e.n_layers) * (2ll << 20);
-        int64_t cutover_peak_extra      = 0;
+        // Pass 1: Query exact fixed metadata, per-slot metadata, Stage 1/2 VMM growth delta, and exact host bytes!
+        int64_t next_growth_bytes   = 0;
+        int64_t fixed_meta_total    = 0;
+        int64_t per_slot_meta_total = int64_t(e.n_layers) * 24ll;
+        int64_t vmm_rounding_bytes  = 0;
+        int64_t cutover_peak_extra  = 0;
+        int64_t exact_pinned_bytes  = 0;
 
         auto est_fn = reinterpret_cast<kv_tier_estimate_bytes_fn>(
                 kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_estimate_bytes"));
         llama_kv_tier_budget_est est{};
-        const uint32_t est_slots = st.active_slots > 0 ? st.active_slots : (e.total_records * u_per_rec);
-        const uint32_t est_stage = st.stage_units > 0 ? st.stage_units : 256u;
-        if (est_fn && est_fn(e.buf, est_slots, est_stage, clamped_need, &est)) {
+        // Initial probe using minimum floor slots so we don't overstate cutover peak before Pass 2 refines the exact plan.
+        const uint32_t floor_u = std::max<uint32_t>(1u, uint32_t(
+                (std::max<int64_t>(0, cfg.floor_cells + sinks_cells + window_cells) + e.spec.unit_cells - 1) /
+                std::max<uint32_t>(1u, e.spec.unit_cells)));
+        const uint32_t init_est_slots = st.active_slots > 0 ? st.active_slots : std::min(floor_u, e.total_records * u_per_rec);
+        if (est_fn && est_fn(e.buf, init_est_slots, st.stage_units, clamped_need, &est)) {
             next_growth_bytes   = int64_t(est.vmm_growth_delta_bytes);
             fixed_meta_total    = int64_t(est.fixed_meta_bytes);
             per_slot_meta_total = int64_t(est.per_slot_meta_bytes);
             vmm_rounding_bytes  = int64_t(est.vmm_hot_rounding_bytes);
             cutover_peak_extra  = int64_t(est.cutover_peak_extra_bytes);
+            exact_pinned_bytes  = int64_t(est.pinned_host_total_bytes);
         } else {
-            next_growth_bytes = (e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM && clamped_need > e.mapped_groups)
+            next_growth_bytes = (clamped_need > e.mapped_groups)
                     ? int64_t(clamped_need - e.mapped_groups) * rec_bytes_total
                     : 0;
             fixed_meta_total = int64_t(e.n_layers) * (
@@ -361,7 +411,6 @@ bool llama_kv_tier_runtime::evaluate(
                     int64_t(e.total_records) * int64_t(u_per_rec) * 16ll);
         }
 
-        // H4: Serialize host RAM availability check + reservation across concurrent contexts!
         llama_kv_tier_step_in in;
         in.stage                     = e.stage;
         in.vmm_available             = llama_kv_tier_dev_vmm_available(e.dev);
@@ -387,6 +436,7 @@ bool llama_kv_tier_runtime::evaluate(
         in.fixed_meta_bytes_total    = fixed_meta_total;
         in.vmm_page_rounding_bytes   = vmm_rounding_bytes;
         in.cutover_peak_extra_bytes  = cutover_peak_extra;
+        in.exact_pinned_host_bytes   = exact_pinned_bytes;
         in.stage_unit_bytes          = stage_unit_bytes;
         in.stage_copies              = e.n_layers > 1 ? 2 : 1;
         in.vmm_mapped_bytes          = int64_t(st.vmm_mapped);
@@ -402,6 +452,7 @@ bool llama_kv_tier_runtime::evaluate(
                                                ? int64_t(st.evac_total_bytes - st.evac_done_bytes)
                                                : 0;
 
+        // R2-H2: 2-pass exact plan validation & serialized host RAM reservation (H4)!
         llama_kv_tier_step_out dec;
         int64_t reserved_host_bytes = 0;
         {
@@ -409,20 +460,64 @@ bool llama_kv_tier_runtime::evaluate(
             in.host_avail_bytes            = llama_kv_tier_host_mem_available();
             in.host_pinned_committed_bytes = g_host_pinned_inflight;
             dec = llama_kv_tier_step(in);
+
+            if (dec.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER && est_fn) {
+                // Pass 2: Estimate the EXACT candidate (target_hot_units, stage_units) plan!
+                llama_kv_tier_budget_est plan_est{};
+                if (est_fn(e.buf, dec.target_hot_units, dec.stage_units, clamped_need, &plan_est)) {
+                    in.vmm_page_rounding_bytes  = int64_t(plan_est.vmm_hot_rounding_bytes);
+                    in.cutover_peak_extra_bytes = int64_t(plan_est.cutover_peak_extra_bytes);
+                    in.exact_pinned_host_bytes  = int64_t(plan_est.pinned_host_total_bytes);
+                    dec = llama_kv_tier_step(in);
+                    // Validate transient cutover peak fits inside available headroom above hard reserve!
+                    if (dec.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER &&
+                        est_fn(e.buf, dec.target_hot_units, dec.stage_units, clamped_need, &plan_est)) {
+                        const int64_t raw_free_headroom = std::max<int64_t>(0, int64_t(dfree) - dec.eff_reserve_bytes);
+                        if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom && dec.stage_units > 0) {
+                            // Trim staging buffer so transient cutover peak fits cleanly within headroom!
+                            dec.stage_units = 0;
+                            est_fn(e.buf, dec.target_hot_units, 0u, clamped_need, &plan_est);
+                        }
+                        if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom) {
+                            dec.action            = LLAMA_KV_TIER_ACT_NONE;
+                            dec.next_stage        = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+                            dec.budget_infeasible = true;
+                            dec.why               = "Stage 2 cutover rejected: transient cutover peak exceeds VRAM cap headroom";
+                        }
+                    }
+                }
+            }
             if (dec.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER && dec.planned_pinned_bytes > 0) {
                 g_host_pinned_inflight += dec.planned_pinned_bytes;
                 reserved_host_bytes = dec.planned_pinned_bytes;
             }
         }
 
+        // R2-H1: Strict hard-cap headroom helper gating EVERY Stage 1 physical growth fallback!
+        const int64_t headroom = std::max<int64_t>(0, int64_t(dfree) - dec.eff_reserve_bytes);
+        auto try_stage1_grow_capped = [&](const char * reason) -> bool {
+            if (clamped_need <= e.mapped_groups) {
+                return true;
+            }
+            if (next_growth_bytes > headroom) {
+                LLAMA_LOG_ERROR("%s: [KV-TIER] %s: Stage 1 growth to %u groups (+%.1f MiB) would breach VRAM cap (headroom %.1f MiB); rejecting\n",
+                        __func__, reason, clamped_need,
+                        double(next_growth_bytes) / (1024.0 * 1024.0), double(headroom) / (1024.0 * 1024.0));
+                return false;
+            }
+            auto map_fn = reinterpret_cast<kv_tier_map_groups_fn>(
+                    kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_map_groups"));
+            if (map_fn && map_fn(e.buf, clamped_need, be)) {
+                e.mapped_groups = clamped_need;
+                return true;
+            }
+            LLAMA_LOG_ERROR("%s: [KV-TIER] %s: Stage 1 VMM map to %u groups failed (OOM)\n", __func__, reason, clamped_need);
+            return false;
+        };
+
         if (dec.action == LLAMA_KV_TIER_ACT_NONE) {
             if (e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM && clamped_need > e.mapped_groups) {
-                auto map_fn = reinterpret_cast<kv_tier_map_groups_fn>(
-                        kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_map_groups"));
-                if (map_fn && map_fn(e.buf, clamped_need, be)) {
-                    e.mapped_groups = clamped_need;
-                } else {
-                    LLAMA_LOG_ERROR("%s: [KV-TIER] Stage 1 VMM map to %u groups failed (OOM)\n", __func__, clamped_need);
+                if (!try_stage1_grow_capped(dec.budget_infeasible ? "infeasible cutover" : "Stage 1 grow")) {
                     all_ok = false;
                 }
             } else if (e.stage == LLAMA_KV_TIER_STAGE3_HYBRID) {
@@ -432,8 +527,9 @@ bool llama_kv_tier_runtime::evaluate(
                     // SJ-KVaRN sink rows already live permanently on-card in dedicated sink rows (not in body records).
                     pol_fn(e.buf, dec.protect, dec.enable_admit_2hit, 0u);
                 }
-                // H6: Live adaptive downward shrink in Stage 3 if external VRAM pressure forces fewer hot slots!
-                if (dec.target_hot_units > 0 && st.active_slots > 0 &&
+                // R2-H3 + R2-H5: Only shrink in Stage 3 under genuine external pressure (target_hot_units > 0)
+                // AND NEVER shrink when budget_infeasible (preserves 51,072-cell hard floor)!
+                if (!dec.budget_infeasible && dec.target_hot_units > 0 && st.active_slots > 0 &&
                     dec.target_hot_units + 64u < st.active_slots) {
                     auto shrink_fn = reinterpret_cast<kv_tier_shrink_slots_fn>(
                             kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_shrink_slots"));
@@ -451,17 +547,9 @@ bool llama_kv_tier_runtime::evaluate(
                 e.host_veto_warned = true;
                 LLAMA_LOG_WARN("%s: [KV-TIER] %s\n", __func__, dec.why.c_str());
             }
-            // Still try mapping requested VMM groups if raw VRAM allows; propagate failure if OOM (B2)!
-            if (clamped_need > e.mapped_groups) {
-                auto map_fn = reinterpret_cast<kv_tier_map_groups_fn>(
-                        kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_map_groups"));
-                if (map_fn && map_fn(e.buf, clamped_need, be)) {
-                    e.mapped_groups = clamped_need;
-                } else {
-                    LLAMA_LOG_ERROR("%s: [KV-TIER] Host RAM floor vetoed cutover AND Stage 1 VMM map to %u groups failed\n",
-                            __func__, clamped_need);
-                    all_ok = false;
-                }
+            // R2-H1: Allow Stage 1 growth ONLY if it stays within the hard VRAM cap headroom!
+            if (!try_stage1_grow_capped("host RAM floor veto")) {
+                all_ok = false;
             }
             continue;
         }
@@ -497,10 +585,19 @@ bool llama_kv_tier_runtime::evaluate(
                         __func__, dec.why.c_str(),
                         double(e.pinned_committed) / (1024.0 * 1024.0), st2.chunked_pin ? 1 : 0);
                 if (step_fn) {
-                    // H7: For in-place codecs, seals already write host_dev so ordinary growth NEVER forces urgent!
-                    // Only force urgent for repacked codecs if incoming growth exceeds mapped Stage 1 VMM.
-                    const bool force_urgent = dec.urgent_evac || (!inplace && clamped_need > e.mapped_groups);
-                    const bool done = step_fn(e.buf, size_t(dec.evac_quantum_bytes), n_sealed_records, force_urgent, be);
+                    // R2-H4: For repacked Stage 2 growth within headroom, extend Stage 2 VMM pages so
+                    // evacuation stays bounded (32 MiB quanta) instead of stalling synchronously!
+                    bool need_urgent = dec.urgent_evac;
+                    if (!inplace && clamped_need > e.mapped_groups) {
+                        auto ext_fn = reinterpret_cast<kv_tier_extend_s2_vmm_fn>(
+                                kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_extend_stage2_vmm"));
+                        if (next_growth_bytes <= headroom && ext_fn && ext_fn(e.buf, clamped_need, be)) {
+                            e.mapped_groups = clamped_need;
+                        } else {
+                            need_urgent = true;
+                        }
+                    }
+                    const bool done = step_fn(e.buf, size_t(dec.evac_quantum_bytes), n_sealed_records, need_urgent, be);
                     if (done) {
                         e.stage = LLAMA_KV_TIER_STAGE3_HYBRID;
                         LLAMA_LOG_WARN("%s: [KV-TIER] Stage 2 -> Stage 3 hybrid cutover complete\n", __func__);
@@ -509,19 +606,10 @@ bool llama_kv_tier_runtime::evaluate(
                     }
                 }
             } else {
-                // Cutover failed (e.g. pinned host alloc failed): try Stage 1 VMM growth so live groups stay mapped
-                LLAMA_LOG_WARN("%s: [KV-TIER] Stage 2 cutover begin failed; attempting Stage 1 VMM growth to %u groups\n",
-                        __func__, clamped_need);
-                if (clamped_need > e.mapped_groups) {
-                    auto map_fn = reinterpret_cast<kv_tier_map_groups_fn>(
-                            kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_map_groups"));
-                    if (map_fn && map_fn(e.buf, clamped_need, be)) {
-                        e.mapped_groups = clamped_need;
-                    } else {
-                        LLAMA_LOG_ERROR("%s: [KV-TIER] Stage 1 fallback VMM map to %u groups also failed\n",
-                                __func__, clamped_need);
-                        all_ok = false;
-                    }
+                // R2-H1: Cutover failed — allow Stage 1 fallback growth ONLY within hard VRAM cap headroom!
+                LLAMA_LOG_WARN("%s: [KV-TIER] Stage 2 cutover begin failed; checking capped Stage 1 fallback\n", __func__);
+                if (!try_stage1_grow_capped("cutover begin failed")) {
+                    all_ok = false;
                 }
             }
             continue;
@@ -531,8 +619,17 @@ bool llama_kv_tier_runtime::evaluate(
             auto step_fn = reinterpret_cast<kv_tier_step_cutover_fn>(
                     kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_step_cutover"));
             if (step_fn) {
-                const bool force_urgent = dec.urgent_evac || (!inplace && clamped_need > e.mapped_groups);
-                const bool done = step_fn(e.buf, size_t(dec.evac_quantum_bytes), n_sealed_records, force_urgent, be);
+                bool need_urgent = dec.urgent_evac;
+                if (!inplace && clamped_need > e.mapped_groups) {
+                    auto ext_fn = reinterpret_cast<kv_tier_extend_s2_vmm_fn>(
+                            kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_extend_stage2_vmm"));
+                    if (next_growth_bytes <= headroom && ext_fn && ext_fn(e.buf, clamped_need, be)) {
+                        e.mapped_groups = clamped_need;
+                    } else {
+                        need_urgent = true;
+                    }
+                }
+                const bool done = step_fn(e.buf, size_t(dec.evac_quantum_bytes), n_sealed_records, need_urgent, be);
                 if (done) {
                     e.stage = LLAMA_KV_TIER_STAGE3_HYBRID;
                     LLAMA_LOG_WARN("%s: [KV-TIER] Stage 2 -> Stage 3 hybrid cutover complete\n", __func__);
@@ -546,20 +643,37 @@ bool llama_kv_tier_runtime::evaluate(
     return all_ok;
 }
 
-void llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallback_be) {
+bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallback_be) {
+    bool all_ok = true;
     for (auto & e : entries) {
         ggml_backend * be = e.owning_be ? e.owning_be : fallback_be;
         auto reset_fn = reinterpret_cast<kv_tier_reset_fn>(
                 kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_reset_to_stage1"));
+        auto stats_fn = reinterpret_cast<kv_tier_get_stats_fn>(
+                kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_get_stats"));
+        bool ok = true;
         if (reset_fn) {
-            reset_fn(e.buf, initial_groups, be);
+            ok = reset_fn(e.buf, initial_groups, be);
         }
         if (e.pinned_committed > 0) {
             g_host_pinned_committed.fetch_sub(e.pinned_committed, std::memory_order_acq_rel);
             e.pinned_committed = 0;
         }
         e.stage            = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
-        e.mapped_groups    = initial_groups > 0 ? std::min(initial_groups, e.total_records) : e.total_records;
         e.host_veto_warned = false;
+        // R2-H6: Always query live surviving mapped_groups from backend stats (never fabricate initial_groups on failure!).
+        llama_kv_tier_stats st{};
+        if (stats_fn && stats_fn(e.buf, &st)) {
+            e.mapped_groups = st.mapped_groups;
+            e.stage         = st.stage;
+        } else {
+            e.mapped_groups = ok ? (initial_groups > 0 ? std::min(initial_groups, e.total_records) : e.total_records) : 0u;
+        }
+        if (!ok) {
+            LLAMA_LOG_ERROR("%s: [KV-TIER] reset to Stage 1 (%u initial groups) failed; surviving mapped_groups=%u\n",
+                    __func__, initial_groups, e.mapped_groups);
+            all_ok = false;
+        }
     }
+    return all_ok;
 }

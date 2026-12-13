@@ -2397,7 +2397,10 @@ void llama_kv_cache::clear(bool data) {
             std::sort(sj_kvarn_free.begin(), sj_kvarn_free.end(), std::greater<int32_t>());
         }
         const uint32_t init_g = kv_tier_boot_groups();
-        kv_tier.reset(init_g, kv_tier_be);
+        if (!kv_tier.reset(init_g, kv_tier_be)) {
+            LLAMA_LOG_WARN("%s: [KV-TIER] clear() reset could not remap full boot share (%u groups); using surviving mapped prefix\n",
+                    __func__, init_g);
+        }
     }
 
     if (data) {

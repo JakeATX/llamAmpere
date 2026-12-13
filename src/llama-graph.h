@@ -1623,7 +1623,7 @@ class llm_graph_result {
 public:
     llm_graph_result(int64_t max_nodes);
 
-    virtual ~llm_graph_result() = default;
+    virtual ~llm_graph_result();
 
     ggml_tensor * get_inp_tokens()  const { return t_inp_tokens; }
     ggml_tensor * get_logits()      const { return t_logits; }
@@ -1659,6 +1659,13 @@ public:
     llm_graph_input_i * add_input(llm_graph_input_ptr input);
 
     void add_fused_node(llm_graph_fused_node result);
+
+    // R2-M2: Graph-owned KV-tier score bindings (unbound automatically on reset() and destruction).
+    void add_kv_tier_score(ggml_backend_dev_t dev, const ggml_tensor * scores) {
+        if (dev && scores) {
+            kv_tier_score_bindings.emplace_back(dev, scores);
+        }
+    }
 
     // Hadamard-transformed activations, keyed by (input, rotation): folded weights that read the same activation share one transform
     ggml_tensor * get_hdmd_input(const ggml_tensor * cur, const ggml_tensor * rot) const;
@@ -1700,6 +1707,7 @@ public:
     // marked as a graph output and a backend may fuse the LM head with the top-k (ggml-cuda HEADTOPK matcher)
     bool logits_internal = false;
     std::vector<llm_graph_fused_node> fused_nodes;
+    std::vector<std::pair<ggml_backend_dev_t, const ggml_tensor *>> kv_tier_score_bindings;
     std::map<llama_seq_id, ggml_tensor *> t_sampled_probs;
 
     std::vector<ggml_tensor *> t_sampling_all;
