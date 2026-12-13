@@ -227,10 +227,12 @@ std::vector<std::string> common_arg::get_env() const {
         result.push_back(std::string(env));
     }
     if (!args_neg.empty() && env) {
-        // for compatibility, we need to add LLAMA_ARG_NO_ variant
+        // for compatibility, we need to add LLAMA_ARG_NO_ variant (only when the derived name differs)
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        result.push_back(neg_env);
+        if (neg_env != env) {
+            result.push_back(neg_env);
+        }
     }
     return result;
 }

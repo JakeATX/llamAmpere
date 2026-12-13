@@ -4501,15 +4501,6 @@ private:
                 }
             }
             mmproj_dynamic_on = want;
-            // Apply local GPU placement only after effective dynamic eligibility is confirmed,
-            // so disabled dynamic mode (e.g. LLAMA_VISION_DYNAMIC=0 or audio projector) preserves explicit --mmproj-device.
-            if (mmproj_dynamic_on && params_base.devices.size() == 2 &&
-                    params_base.devices[0] != nullptr && params_base.devices[1] == nullptr &&
-                    mparams.device != nullptr && mparams.device != params_base.devices[0]) {
-                SRV_INF("[VISDYN] rebinding dynamic vision projector device from %s to local model GPU %s\n",
-                        ggml_backend_dev_name(mparams.device), ggml_backend_dev_name(params_base.devices[0]));
-                mparams.device = params_base.devices[0];
-            }
         }
 
         // get the memory usage of mmproj, also used to check image_max_tokens against n_ubatch
@@ -4518,8 +4509,16 @@ private:
         if (has_mmproj) {
             int64_t t_start = ggml_time_us();
             mtmd_context_params mparams_probe = mparams;
+            bool rebind_dynamic_dev = false;
             if (mmproj_dynamic_on) {
                 mparams_probe.warmup = true; // resolve GPU flash-attn + estimate aligned weights and workspace
+                // Probe on the local model GPU without mutating mparams.device, so a failed probe preserves explicit --mmproj-device.
+                if (params_base.devices.size() == 2 &&
+                        params_base.devices[0] != nullptr && params_base.devices[1] == nullptr &&
+                        mparams_probe.device != nullptr && mparams_probe.device != params_base.devices[0]) {
+                    mparams_probe.device = params_base.devices[0];
+                    rebind_dynamic_dev = true;
+                }
             }
             mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams_probe, /* allocation_free */ mmproj_dynamic_on);
             mmproj_usage_t_us = ggml_time_us() - t_start;
@@ -4549,6 +4548,18 @@ private:
                 if (mmproj_dynamic_dev == nullptr || mmproj_dynamic_saved_bytes == 0) {
                     SRV_WRN("%s", "[VISDYN] --mmproj-dynamic found no GPU device memory usage for projector, disabling\n");
                     mmproj_dynamic_on = false;
+                    mmproj_dynamic_dev = nullptr;
+                    mmproj_dynamic_saved_bytes = 0;
+                    mmproj_dynamic_weights_bytes = 0;
+                    mmproj_dynamic_compute_bytes = 0;
+                    mmproj_dynamic_max_tensor_bytes = 0;
+                    // Repeat resident memory accounting against the original untouched mparams.
+                    t_start = ggml_time_us();
+                    mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams, /* allocation_free */ false);
+                    mmproj_usage_t_us = ggml_time_us() - t_start;
+                } else if (rebind_dynamic_dev) {
+                    SRV_INF("[VISDYN] rebinding dynamic vision projector device from %s to local model GPU %s\n",
+                            ggml_backend_dev_name(mparams.device), ggml_backend_dev_name(mparams_probe.device));
                 }
             }
         }
