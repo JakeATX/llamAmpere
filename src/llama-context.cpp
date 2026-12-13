@@ -30,6 +30,7 @@ struct llama_context::b1_warm_job {
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-kv-cache-dsa.h"
+#include "llama-kv-cache-dsa-iswa.h"
 #include "llama-kv-cache-dsv4.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache-msa.h"
@@ -2543,11 +2544,72 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         memory.reset(model.create_memory(params_mem, cparams));
         if (!model.no_alloc()) {
             if (auto * mem_recr = llama_fold_mem_recr(memory.get())) {
+                ggml_backend_t recr_be = nullptr;
                 for (ggml_tensor * s : mem_recr->s_l) {
-                    if (s != nullptr && s->buffer != nullptr) {
-                        mem_recr->set_cuda_backend(sj_kvarn_backend(s->buffer));
+                    if (s != nullptr && s->buffer != nullptr && ggml_nbytes(s) > 0) {
+                        recr_be = sj_kvarn_backend(s->buffer);
                         break;
                     }
+                }
+                if (recr_be == nullptr) {
+                    for (ggml_tensor * r : mem_recr->r_l) {
+                        if (r != nullptr && r->buffer != nullptr && ggml_nbytes(r) > 0) {
+                            recr_be = sj_kvarn_backend(r->buffer);
+                            break;
+                        }
+                    }
+                }
+                if (recr_be != nullptr) {
+                    mem_recr->set_cuda_backend(recr_be);
+                }
+            }
+            auto bind_kv_vmm = [&](llama_kv_cache * kv) {
+                if (kv == nullptr || (!kv->vmm_pool_on() && !kv->sj_lazy_on())) {
+                    return;
+                }
+                for (const auto & be : backends) {
+                    if (be.get() != backend_tsplit_sampler) {
+                        kv->vmm_pool_bind_backend(be.get());
+                    }
+                }
+            };
+            if (auto * kv = dynamic_cast<llama_kv_cache *>(memory.get())) {
+                bind_kv_vmm(kv);
+            } else if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get())) {
+                bind_kv_vmm(iswa->get_base());
+                bind_kv_vmm(iswa->get_swa());
+                bind_kv_vmm(iswa->get_swa_mid());
+            } else if (auto * dsa = dynamic_cast<llama_kv_cache_dsa *>(memory.get())) {
+                bind_kv_vmm(dsa->get_mla());
+                bind_kv_vmm(dsa->get_lid());
+            } else if (auto * dsa_iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(memory.get())) {
+                if (auto * dsa = dsa_iswa->get_dsa()) {
+                    bind_kv_vmm(dsa->get_mla());
+                    bind_kv_vmm(dsa->get_lid());
+                }
+                bind_kv_vmm(dsa_iswa->get_swa());
+            } else if (auto * msa = dynamic_cast<llama_kv_cache_msa *>(memory.get())) {
+                bind_kv_vmm(msa->get_base());
+                bind_kv_vmm(msa->get_idx());
+            } else if (auto * dsv4 = dynamic_cast<llama_kv_cache_dsv4 *>(memory.get())) {
+                if (auto * raw = dsv4->get_raw()) {
+                    bind_kv_vmm(raw->get_base());
+                    bind_kv_vmm(raw->get_swa());
+                    bind_kv_vmm(raw->get_swa_mid());
+                }
+                bind_kv_vmm(dsv4->get_csa());
+                bind_kv_vmm(dsv4->get_hca());
+                bind_kv_vmm(dsv4->get_lid());
+            } else if (auto * hy = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+                bind_kv_vmm(hy->get_mem_attn());
+                if (auto * hy_idx = dynamic_cast<llama_memory_hybrid_idx *>(hy)) {
+                    bind_kv_vmm(hy_idx->get_mem_idx());
+                }
+            } else if (auto * hy = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get())) {
+                if (auto * iswa = hy->get_mem_attn()) {
+                    bind_kv_vmm(iswa->get_base());
+                    bind_kv_vmm(iswa->get_swa());
+                    bind_kv_vmm(iswa->get_swa_mid());
                 }
             }
         }
@@ -5936,7 +5998,7 @@ enum ggml_type llama_context::get_kv_type_v() const {
     return llama_memory_get_kv_type(memory.get(), /* want_k */ false);
 }
 
-bool llama_context::memory_update(bool optimize, bool * success) {
+bool llama_context::memory_update(bool optimize, bool * success, bool allow_noreserve) {
     if (success) { *success = false; }
     if (!memory) {
         if (success) { *success = true; }
@@ -5986,7 +6048,7 @@ bool llama_context::memory_update(bool optimize, bool * success) {
     // fork: LLAMA_MEMCP_NORESERVE=1 (default off): an explicit llama_memory_update() that only copied KV streams keeps
     // the scheduler's graph reserve (the copy runs outside the graph and does not reset the scheduler). Decode callers
     // (success == nullptr) always take the reserve below, as before.
-    if (success && update_ok && !reserve_needed && llama_memcp_noreserve_enabled()) {
+    if (success && allow_noreserve && update_ok && !reserve_needed && llama_memcp_noreserve_enabled()) {
         *success = true;
         return true;
     }
@@ -13010,7 +13072,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     bool did_optimize = false;
 
     // handle any pending shifts/copies
-    memory_update(false);
+    {
+        bool mem_upd_ok = true;
+        memory_update(false, &mem_upd_ok, /*allow_noreserve=*/false);
+        if (!mem_upd_ok) {
+            return -2;
+        }
+    }
 
     llama_memory_context_ptr mctx;
 

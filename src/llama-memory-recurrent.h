@@ -26,7 +26,8 @@ public:
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
                          bool   gdn_replay_req,
-        const layer_filter_cb & filter);
+        const layer_filter_cb & filter,
+           ggml_backend_dev_t   dev_override = nullptr);
 
     ~llama_memory_recurrent();
 
@@ -381,6 +382,12 @@ public:
     bool is_fast_verify_ubatch(const llama_ubatch & ubatch) const;
     bool flush_fast_verify(bool commit_conv, bool sync = false, llama_seq_id seq_only = -1, bool normalize_plane0 = false);
 
+    // Opt-in lazy per-slot VMM state (LLAMA_SLOT_STATE_LAZY=1): maps 2 MiB VMM pages only for active cells (0 MiB idle).
+    bool   lazy_slot_state_on()  const { return !lazy_bufs.empty(); }
+    size_t lazy_mapped_bytes()   const;
+    size_t lazy_reserved_bytes() const;
+    bool   lazy_sync_cells(bool include_ubatch, bool allow_unmap, uint32_t force_upto = 0);
+
 private:
     //const llama_model & model;
     const llama_hparams & hparams;
@@ -390,6 +397,19 @@ private:
 
     // ggml contexts for the RS cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
+
+    // LLAMA_SLOT_STATE_LAZY=1: per-device elastic VMM buffers and their owned non-view tensors
+    struct lazy_vmm_tensor {
+        ggml_tensor * t        = nullptr;
+        uint32_t      n_planes = 1; // rows / size
+        uint32_t      n_slices = 1; // ne[2] (for 3D r_all)
+    };
+    struct lazy_vmm_buf {
+        ggml_backend_buffer_t        buf = nullptr;
+        std::vector<lazy_vmm_tensor> tensors;
+    };
+    std::vector<lazy_vmm_buf> lazy_bufs;
+    std::vector<uint8_t>      lazy_mapped; // per cell: 1 if currently mapped in VMM
 
     bool q4s_tree_on      = false;
     bool tree1seq_arch_ok = false;
