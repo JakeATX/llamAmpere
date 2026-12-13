@@ -450,8 +450,8 @@ static void q4p_gdn_gates_launch_q8a16(
         int                nrows) {
     static const int nw_cfg = [] {
         const char * e = getenv("GGML_CUDA_Q4P_GDNG_A16_NW");
-        if (!e || !*e) return 4;
-        return atoi(e) == 1 ? 1 : 4;
+        if (!e || !*e) return 1;
+        return atoi(e) == 4 ? 4 : 1;
     }();
     const dim3 grid((unsigned) (2 * nrows), 1, 1);
     if (nw_cfg == 4 && nb >= 64) {
