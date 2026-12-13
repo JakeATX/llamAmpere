@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -31,14 +32,18 @@ struct token_matcher {
     static common_trie build_trie(const std::vector<llama_tokens> & seqs) {
         common_trie t;
         for (const auto & seq : seqs) {
-            t.insert(std::vector<uint32_t>(seq.begin(), seq.end()));
+            std::vector<common_trie::symbol> symbols;
+            for (llama_token token : seq) {
+                symbols.push_back(common_trie::symbol::token(token));
+            }
+            t.insert(symbols);
         }
         return t;
     }
 
     // returns the index into seqs of the longest sequence ending at this token, or -1
     int32_t advance(llama_token token) {
-        state = ac.next(state, (uint32_t) token);
+        state = ac.next(state, common_trie::symbol::token(token));
         const int32_t p = ac.match_pattern(state);
         if (p >= 0) {
             state = 0;
@@ -166,13 +171,34 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
     }
 }
 
+static bool p35_rban_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_P35_RBAN");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
 
     if (ctx->state == REASONING_BUDGET_DONE && ctx->no_reopen) {
-        for (size_t i = 0; i < cur_p->size; i++) {
-            for (const auto & seq : ctx->start_matcher.seqs) {
-                if (seq.size() == 1 && cur_p->data[i].id == seq[0]) {
+        // [P35-RBAN] the candidate array is usually the full vocab in id order (data[id].id == id): ban each
+        // one-token start sequence by direct index instead of a per-candidate x per-sequence scan of the 248K vocab
+        // (host gap between decode graphs went 195 -> 573 us/token once the answer reserve had closed the think
+        // block, Qwen4-35B-A3B, Taichi). Any other layout falls back to the scan. Same tokens end up at -INFINITY.
+        // LLAMA_P35_RBAN=1 turns it on (default off until gated).
+        for (const auto & seq : ctx->start_matcher.seqs) {
+            if (seq.size() != 1) {
+                continue;
+            }
+            const llama_token id = seq[0];
+            if (p35_rban_enabled() && id >= 0 && (size_t) id < cur_p->size && cur_p->data[id].id == id) {
+                cur_p->data[id].logit = -INFINITY;   // candidate ids are unique, so this is the only match
+                continue;
+            }
+            for (size_t i = 0; i < cur_p->size; i++) {
+                if (cur_p->data[i].id == id) {
                     cur_p->data[i].logit = -INFINITY;
                 }
             }

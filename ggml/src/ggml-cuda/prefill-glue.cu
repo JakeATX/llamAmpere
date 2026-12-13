@@ -212,7 +212,7 @@ static __global__ void __launch_bounds__(128) k_prefill_glu_nvfp4pf(
 // =================================================================================================
 template <mmq_q8_1_ds_layout DS_LAYOUT, bool SWIZZLE_IQ4>
 static __device__ __forceinline__ void pf_emit_mmq_q8_1(
-        const float (&xf)[4], block_q8_1_mmq * y, int64_t ib, int iqs) {
+        const float (&xf)[4], block_q8_1_mmq * y, int64_t ib, int iqs, const bool qsum) {
     constexpr int vals_per_scale = DS_LAYOUT == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int vals_per_sum   = DS_LAYOUT == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
 
@@ -236,6 +236,18 @@ static __device__ __forceinline__ void pf_emit_mmq_q8_1(
     q.z = roundf(xf[2] * d_inv);
     q.w = roundf(xf[3] * d_inv);
     const float d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+
+    // [MMQ_QSUM] same rule as quantize_mmq_q8_1: sum of the quantized values unless GGML_CUDA_MMQ_QSUM=0 (qsum is warp-uniform)
+    if constexpr (DS_LAYOUT != MMQ_Q8_1_DS_LAYOUT_D4) {
+        if (qsum) {
+            int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+#pragma unroll
+            for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1) {
+                sum_q += __shfl_xor_sync(0xffffffff, sum_q, offset, WARP_SIZE);
+            }
+            sum = d * float(sum_q);
+        }
+    }
 
     if constexpr (SWIZZLE_IQ4) {
         int packed;
@@ -272,7 +284,7 @@ static __global__ void __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE_MMQ) k_prefill
         void * __restrict__ vy,
         int K, int K_padded, int64_t rows_dst, int64_t ne1,
         int64_t g_nb1, int64_t g_nb2, int64_t u_nb1, int64_t u_nb2,
-        ink_situ_params situ, float glu_limit, float oai_alpha, float oai_limit) {
+        ink_situ_params situ, float glu_limit, float oai_alpha, float oai_limit, const bool qsum) {
     const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
     if (i0 >= K_padded) {
         return;
@@ -299,7 +311,7 @@ static __global__ void __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE_MMQ) k_prefill
             *(float4 *) (out + tok * K + i0) = make_float4(xf[0], xf[1], xf[2], xf[3]);
         }
         const int64_t ib = k_block * rows_dst + col;
-        pf_emit_mmq_q8_1<DS_LAYOUT, SWIZZLE_IQ4>(xf, y, ib, iqs);
+        pf_emit_mmq_q8_1<DS_LAYOUT, SWIZZLE_IQ4>(xf, y, ib, iqs, qsum);
     }
 }
 
@@ -376,7 +388,7 @@ static __global__ void __launch_bounds__(BS) k_prefill_norm_mmq(
         const float * __restrict__ x, const float * __restrict__ r, float * __restrict__ add_dst,
         const float * __restrict__ w, float * __restrict__ mul_dst,
         void * __restrict__ vy,
-        int64_t n_rows, int K, int K_padded, int64_t x_s1, int64_t r_s1, float eps) {
+        int64_t n_rows, int K, int K_padded, int64_t x_s1, int64_t r_s1, float eps, const bool qsum) {
     extern __shared__ __align__(16) float s_norm[];
     block_q8_1_mmq * y = (block_q8_1_mmq *) vy;
     for (int64_t row = blockIdx.x; row < n_rows; row += gridDim.x) {
@@ -394,7 +406,7 @@ static __global__ void __launch_bounds__(BS) k_prefill_norm_mmq(
             const int k_block = i0 / QK8_1_MMQ;
             const int iqs     = i0 % QK8_1_MMQ;
             const int64_t ib  = (int64_t) k_block * n_rows + row;
-            pf_emit_mmq_q8_1<DS_LAYOUT, SWIZZLE_IQ4>(xf, y, ib, iqs);
+            pf_emit_mmq_q8_1<DS_LAYOUT, SWIZZLE_IQ4>(xf, y, ib, iqs, qsum);
         }
         __syncthreads();
     }
@@ -1047,7 +1059,7 @@ void ggml_cuda_prefill_launch_glu_mmq(
     auto go = [&](auto ds_tag, auto sw_tag) {
         k_prefill_glu_mmq<decltype(ds_tag)::value, decltype(sw_tag)::value><<<grid, CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 0, stream>>>(
             glu_kind, (const char *) g, (const char *) u, out, vy,
-            K, K_padded, rows, ne1, g_nb1, g_nb2, u_nb1, u_nb2, situ, glu_limit, oai_alpha, oai_limit);
+            K, K_padded, rows, ne1, g_nb1, g_nb2, u_nb1, u_nb2, situ, glu_limit, oai_alpha, oai_limit, ggml_cuda_mmq_qsum());
     };
     if (swizzle_iq4) {
         go(std::integral_constant<mmq_q8_1_ds_layout, MMQ_Q8_1_DS_LAYOUT_D4>{}, std::true_type{});
@@ -1068,7 +1080,7 @@ typedef void (*pf_norm_q_fn)(
 typedef void (*pf_norm_mmq_fn)(
         const float * __restrict__, const float * __restrict__, float * __restrict__,
         const float * __restrict__, float * __restrict__, void * __restrict__,
-        int64_t, int, int, int64_t, int64_t, float);
+        int64_t, int, int, int64_t, int64_t, float, bool);
 
 // BS / HAS_ADD are template parameters of plain functions rather than constexpr locals of
 // an enclosing generic lambda: MSVC cannot resolve the kernel template-id in the nested-lambda form.
@@ -1161,7 +1173,7 @@ static void pf_launch_norm_mmq_one(
     if (smem > 48u * 1024u) {
         CUDA_CHECK(cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
     }
-    kfn<<<grid, BS, smem, stream>>>(x, r, add_dst, w, mul_dst, vy, n_rows, K, K_padded, K, K, eps);
+    kfn<<<grid, BS, smem, stream>>>(x, r, add_dst, w, mul_dst, vy, n_rows, K, K_padded, K, K, eps, ggml_cuda_mmq_qsum());
 }
 
 template <int BS>

@@ -24,6 +24,7 @@
 #include "hc-q8-exact.cuh"
 #include "hc-q8-dp4a.cuh"
 #include "hc-mega-q4f.cuh"
+#include "hc-p35.cuh"
 #include "rq4.cuh"
 #include "q8p.cuh"
 
@@ -1792,7 +1793,11 @@ static void hcf_up_launch_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     hcf_log_q8_up_once(T, n_embd, R, q8 != nullptr);
     const dim3 grid((n_embd + HCF_UP_WARPS - 1)/HCF_UP_WARPS);
     const dim3 block(HCF_UP_WARPS*WARP_SIZE);
-    if (q8 == nullptr) {
+    if (q8 == nullptr && T == 1 && ggml_cuda_p35_hc_up_enabled() &&
+            ggml_cuda_p35_hc_up_q8(ctx.stream(), T, (const float *) x->data, (const float *) wn->data, act, r,
+                (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data)) {
+        // [P35-HCUP] decode up mix with preloaded weights (bit-identical)
+    } else if (q8 == nullptr) {
         hcf_up_gate_q8<T, 0><<<grid, block, smem, ctx.stream()>>>(
             (const float *) x->data, (const float *) wn->data, act, r,
             (const char *) wu->data, wu->nb[1], n_embd, R, out_scale, (float *) dst->data, nullptr, nullptr, 0);

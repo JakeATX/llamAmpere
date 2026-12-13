@@ -108,6 +108,8 @@ An entry is about the size of the prompt's KV cache (plus the recurrent state on
 types give smaller files. `llama-eval-cache.py ls` prints the size of every entry. The builder writes each entry once; the eval only reads, so a folder
 costs no SSD wear after it is built.
 
+Set `LLAMA_EVAL_CACHE_LEAN=1` when running `llama-eval-cache.py build` (or `llama-server --eval-cache-build` directly) to omit rollback checkpoints. The target state and any drafter and speculative state needed to resume an exact prefix are still saved, in the same file format. An edit inside the restored prefix may require more prefill if no later checkpoint can cover it. Build into a separate directory to compare full and lean snapshots without reusing existing entries.
+
 ## Folder layout
 
 ```

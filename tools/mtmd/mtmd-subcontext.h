@@ -27,6 +27,7 @@ enum mtmd_flash_attn_type {
 struct mtmd_subctx_params {
     enum mtmd_flash_attn_type flash_attn_type;
     bool warmup;
+    bool no_alloc = false;
 };
 
 // the device the weights and the graphs are placed on, nullptr means CPU
@@ -45,6 +46,9 @@ struct mtmd_backends {
 
     // its buffers fit the largest graph reserved by the subcontexts
     ggml_backend_sched_ptr sched;
+
+    // allocation-free probe sizes recorded when subcontexts run with no_alloc = true
+    std::map<ggml_backend_dev_t, size_t> no_alloc_compute_mem;
 
     // device nullptr means CPU
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
@@ -158,6 +162,7 @@ struct mtmd_subcontext {
     int max_nodes = 8192;
     mtmd_flash_attn_type flash_attn_type = MTMD_FLASH_ATTN_TYPE_AUTO;
     bool is_allocated = false;
+    bool no_alloc     = false;
 
     bool debug_output_embeddings = false;
 
@@ -170,6 +175,10 @@ struct mtmd_subcontext {
 
     // reserve the compute buffers for the given batch
     void warmup(const mtmd_image_f32_batch & batch);
+
+    // estimate single-buffer compute workspace bytes for `batch` on `target_dev` (NULL = this subcontext's primary device)
+    // without allocating any backend buffers (single-device gallocr estimate; excludes scheduler split copies)
+    size_t estimate_compute_bytes(const mtmd_image_f32_batch & batch, ggml_backend_dev_t target_dev, mtmd_flash_attn_type fa_override);
 
     // TODO: remove encode_image() and always use batched version
     bool encode_image(int n_threads, const mtmd_image_f32 * img, std::vector<float> & out_vec);

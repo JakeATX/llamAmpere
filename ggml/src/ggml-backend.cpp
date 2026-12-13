@@ -267,7 +267,7 @@ static ggml_backend_buft_alloc_buffer_n_plan_t ggml_backend_buft_alloc_buffer_n_
         }
 
         // flush the current buffer if adding this tensor would exceed max_size
-        if (cur_buf_size > 0 && (cur_buf_size + this_size) > max_size) {
+        if (this_size > 0 && cur_buf_size > 0 && (cur_buf_size + this_size) > max_size) {
             plan.push_back({ cur_buf_size, first, i });
             cur_buf_size = this_size;
             first        = i;
@@ -781,6 +781,11 @@ void ggml_backend_tensor_get_async(ggml_backend_t backend, const struct ggml_ten
     ggml_moe_cache_host_restore((const char *) tensor->data + offset, size);
     GGML_ASSERT(backend);
     GGML_ASSERT(tensor);
+
+    if (size == 0) {
+        return;
+    }
+
     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
     GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor read out of bounds");
 
@@ -2773,7 +2778,10 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
                 if (src == NULL) {
                     continue;
                 }
-                ggml_backend_t src_backend = ggml_backend_sched_get_tensor_backend(sched, src);
+                size_t src_id = ggml_hash_find(&sched->hash_set, src);
+                int src_backend_id = (src_id != GGML_HASHSET_FULL && ggml_bitset_get(sched->hash_set.used, src_id))
+                    ? sched->hv_tensor_backend_ids[src_id] : -1;
+                ggml_backend_t src_backend = src_backend_id != -1 ? sched->backends[src_backend_id] : NULL;
                 GGML_LOG_DEBUG(" %20.20s (%5.5s) [%5.5s %8.8s]", src->name,
                     fmt_size(ggml_nbytes(src)), src_backend ? ggml_backend_name(src_backend) : "NULL", GET_CAUSE(src));
             }
@@ -3744,7 +3752,37 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
-    if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
+    bool copied_async = false;
+    if (split_backend->iface.cpy_tensor_async != NULL) {
+        static const bool meta_d2d_on = [] {
+            const char * e = getenv("GGML_META_D2D_COPY");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (meta_d2d_on && sched->events[split_backend_id][sched->cur_copy] == NULL &&
+                input_backend != NULL &&
+                ggml_backend_is_meta(input_backend) && !ggml_backend_is_meta(split_backend)) {
+            // Unwrap ONLY j=0 so bytes stay bit-identical with Meta's get_tensor (which reads sub-backend 0).
+            struct ggml_tensor * s0 = ggml_backend_meta_mirrored_simple_tensor(input_backend, input, 0);
+            if (s0 != NULL && input_cpy != NULL && input_cpy->data != NULL && input_cpy->view_src == NULL &&
+                    ggml_is_contiguous(input_cpy) && ggml_are_same_layout(s0, input_cpy) &&
+                    ggml_nbytes(s0) == ggml_nbytes(input_cpy)) {
+                ggml_backend_t sbe0 = ggml_backend_meta_simple_backend(input_backend, 0);
+                copied_async = split_backend->iface.cpy_tensor_async(sbe0, split_backend, s0, input_cpy);
+                if (copied_async) {
+                    static std::atomic<bool> logged{false};
+                    if (!logged.exchange(true, std::memory_order_relaxed)) {
+                        GGML_LOG_WARN("%s: META_D2D_COPY engaged (default on; GGML_META_D2D_COPY=0 disables): %s[0] (%s) -> %s (first=%s %zu B)\n",
+                                      __func__, ggml_backend_name(input_backend), ggml_backend_name(sbe0),
+                                      ggml_backend_name(split_backend), input->name, ggml_nbytes(input_cpy));
+                    }
+                }
+            }
+        }
+        if (!copied_async) {
+            copied_async = split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy);
+        }
+    }
+    if (!copied_async) {
         ggml_backend_synchronize(input_backend);
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);

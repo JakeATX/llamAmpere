@@ -5,6 +5,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "arch-defaults.h"
+#include "feature-status.h"
 
 #include "../src/llama-ext.h"
 
@@ -1300,6 +1301,7 @@ static const std::map<common_decision_type, std::string> COMMON_DECISION_TYPE_NA
     { COMMON_DECISION_TYPE_LFM2_D1_OMNI,   "lfm2-d1-omni"  },
     { COMMON_DECISION_TYPE_GRANITE_SWITCH, "granite-switch"},
     { COMMON_DECISION_TYPE_H2O_LIGHTNING,  "h2o-lightning" },
+    { COMMON_DECISION_TYPE_NEMOTRON_DECISION, "nvidia-nemotron-decision" },
     { COMMON_DECISION_TYPE_MINICPM_OCR_JEV, "openbmb-minicpm-ocr-jev" },
     { COMMON_DECISION_TYPE_LFM3_D1,        "lfm3-d1"       },
     { COMMON_DECISION_TYPE_LFM3_D1_OMNI,   "lfm3-d1-omni"  },
@@ -1371,6 +1373,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     };
     info.n_ctx_train   = get_u32("context_length", 0);
     info.head_k        = get_u32("attention.key_length", 0);
+    info.n_layer       = get_u32("block_count", 0);
     info.head_v        = get_u32("attention.value_length", info.head_k);
     info.indexer_top_k = get_u32("attention.indexer_top_k", 0);
 
@@ -1415,6 +1418,8 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 
     // same key as llama_model_chat_template(model, nullptr)
     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
+
+    info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
 
     return info;
 }
@@ -1697,12 +1702,45 @@ uint32_t common_kvgpu_auto_size_search(
     return (best_k - 1) * k_step;
 }
 
+static bool common_mmproj_is_vision_only(const std::string & path) {
+    if (path.empty()) {
+        return false;
+    }
+    struct gguf_init_params gp = { /* no_alloc = */ true, /* ctx = */ nullptr };
+    struct gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    if (!g) {
+        return false;
+    }
+    auto get_bool_key = [&](const char * key) -> bool {
+        const int64_t idx = gguf_find_key(g, key);
+        return idx >= 0 && gguf_get_kv_type(g, idx) == GGUF_TYPE_BOOL && gguf_get_val_bool(g, idx);
+    };
+    const bool has_vision    = get_bool_key("clip.has_vision_encoder");
+    const bool has_audio     = get_bool_key("clip.has_audio_encoder");
+    const bool has_gen_audio = get_bool_key("clip.has_gen_audio_encoder");
+    gguf_free(g);
+    return has_vision && !has_audio && !has_gen_audio;
+}
+
+bool common_mmproj_dynamic_effective(const common_params & params) {
+    if (params.mmproj.path.empty() || !params.mmproj_dynamic || !params.mmproj_use_gpu ||
+            params.mmproj_host_weights || params.n_gpu_layers == 0) {
+        return false;
+    }
+    const char * dyn_env = std::getenv("LLAMA_VISION_DYNAMIC");
+    if (dyn_env && std::strcmp(dyn_env, "0") == 0) {
+        return false;
+    }
+    return common_mmproj_is_vision_only(params.mmproj.path);
+}
+
 static bool common_fit_apply_mmproj_reserve(
         const common_params & params,
         std::vector<size_t> & fit_targets,
         size_t min_floor) {
+    const bool mmproj_dynamic_eff = common_mmproj_dynamic_effective(params);
     size_t mmproj_reserve = 0;
-    if (!params.mmproj.path.empty() && params.mmproj_use_gpu) {
+    if (!params.mmproj.path.empty() && params.mmproj_use_gpu && !mmproj_dynamic_eff) {
         std::error_code ec;
         const auto mm_sz = std::filesystem::file_size(params.mmproj.path, ec);
         if (ec || mm_sz == 0) {
@@ -1748,6 +1786,8 @@ static void common_fit_rethrow_if_missing_ple(common_params_fit_status status, c
         }
     }
 }
+
+static std::string common_sjkv_heads_veto(const common_params & params); // fork (SJKVG4), below
 
 struct common_fit_draft_extra_state {
     bool                            active = false;
@@ -1797,6 +1837,18 @@ static const common_fit_extra_model * common_fit_build_draft_extra(
         s.params_dft.tensor_buft_overrides.push_back({nullptr, nullptr});
     }
     s.mparams_dft = common_model_params_to_llama(s.params_dft);
+    // fork (SJKVG4): the Gemma 4 assistant reads the main model's SJ-KVaRN cache in place (SJMTP), so under -sm tensor its
+    // attention must be laid out like the main model's: replicated when the main attention is replicated, split by the
+    // same KV heads when it is head-split. Before this its Q was split by heads over a replicated cache, so each card
+    // paired its Q heads with the wrong KV heads (draft acceptance 0.000 on 2x RTX 3090, Gemma 4 31B, 12-10).
+    if ((params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0) && has_draft &&
+            common_arch_of_model(s.params_dft.model.path) == "gemma4-assistant") {
+        s.mparams_dft.sj_kvarn        = true;
+        s.mparams_dft.sjkv_heads_veto = !common_sjkv_heads_veto(params).empty();
+    } else if (has_draft) {
+        // Match common_speculative_init: external -md drafters (non-Gemma4-assistant) keep attention replicated.
+        s.mparams_dft.sjkv_heads_veto = true;
+    }
     common_speculative_mtp_pin_fit(s.params_dft, s.mparams_dft, s.pin_devs_dft, s.pin_split_dft);
     s.cparams_dft = common_context_params_to_llama(s.params_dft);
     if (spec_mtp) {
@@ -2861,16 +2913,31 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
 // SJTAIL (Jake 11-28): Gemma 4 keeps its 50 SWA layers wholly in the SJ-KVaRN tail, so it defaults to a q8_0 tail
 // (sink inherits) instead of tq6_0. LLAMA_SJKVARN_GEMMA_Q8TAIL=0/false/off is the kill switch.
+static bool common_sjkvarn_env_off(const char * name) {
+    const char * v = getenv(name);
+    if (!v) {
+        return false;
+    }
+    std::string s(v);
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    return s == "0" || s == "false" || s == "off" || s == "no";
+}
+
 bool common_sjkvarn_gemma_q8tail(const std::string & model_path) {
-    const char * v = getenv("LLAMA_SJKVARN_GEMMA_Q8TAIL");
-    if (v) {
-        std::string s(v);
-        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
-        if (s == "0" || s == "false" || s == "off" || s == "no") {
-            return false;
-        }
+    if (common_sjkvarn_env_off("LLAMA_SJKVARN_GEMMA_Q8TAIL")) {
+        return false;
     }
     return common_arch_of_model(model_path) == "gemma4";
+}
+
+// SJKV128 (Jake 12-12): Nanbeige (all layers full attention, 128-wide heads) defaults to a q8_0 ring with the sink
+// following it (q8_0) instead of the TQ6 ring + f16 sink. Kill switches: an explicit --sjkvarn-staging-type tq6_0 (or any
+// explicit staging/sink type), or LLAMA_SJKVARN_NANBEIGE_Q8RING=0/false/off.
+bool common_sjkvarn_nanbeige_q8ring(const std::string & model_path) {
+    if (common_sjkvarn_env_off("LLAMA_SJKVARN_NANBEIGE_Q8RING")) {
+        return false;
+    }
+    return common_arch_of_model(model_path) == "nanbeige";
 }
 
 // One place for every common_params path (common_init_result, common_measure_memory, batched-bench, fit-params):
@@ -2884,12 +2951,23 @@ void common_sjkvarn_tail_default_apply(common_params & params) {
     }
     const bool user_set = !params.sj_kvarn_tail_from_preset &&
             (params.sj_kvarn_staging_type_set || params.sj_kvarn_sink_type_set);
-    if (user_set || !common_sjkvarn_gemma_q8tail(params.model.path)) {
+    if (user_set) {
+        return;
+    }
+    const bool gemma    = common_sjkvarn_gemma_q8tail(params.model.path);
+    const bool nanbeige = !gemma && common_sjkvarn_nanbeige_q8ring(params.model.path);
+    if (!gemma && !nanbeige) {
         return;
     }
     params.sj_kvarn_staging_type = GGML_TYPE_Q8_0;
     params.sj_kvarn_sink_type    = GGML_TYPE_COUNT;
-    LOG_INF("SJ-KVaRN tail q8_0 (Gemma default%s)\n", params.sj_kvarn_tail_from_preset ? ", over the card preset's tq6_0" : "");
+    if (gemma) {
+        LOG_INF("SJ-KVaRN tail q8_0 (Gemma default%s)\n", params.sj_kvarn_tail_from_preset ? ", over the card preset's tq6_0" : "");
+    } else {
+        LOG_INF("SJ-KVaRN ring q8_0, sink follows (Nanbeige default%s; --sjkvarn-staging-type tq6_0 or "
+                "LLAMA_SJKVARN_NANBEIGE_Q8RING=0 = TQ6 ring + f16 sink)\n",
+                params.sj_kvarn_tail_from_preset ? ", over the card preset's tq6_0" : "");
+    }
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
@@ -3459,6 +3537,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     // fork DEFPATH: one WARN block, every speed lever on/off/overridden and why (LLAMA_ENGAGED_REPORT=0 hides it)
     common_arch_defaults_report(params, model, lctx);
+    // fork (FEATLOG): LLAMA_LOG_FEATURES=1 adds the feature status block + FEATURE-WHY-NOT lines (log only)
+    common_feature_status_report(params, model, lctx);
 
     set_process_priority(params.cpuparams.priority);
 
@@ -3824,6 +3904,74 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
+// fork (SJKV-HEADS): Qwen 3.5 and Gemma 4 run SJ-KVaRN attention head-split under -sm tensor by default
+// (LLAMA_TSPLIT_SJKV_HEADS unset). Settings the split cannot serve and that only the caller knows are checked here,
+// before the load: any of them keeps the attention replicated with one log line (load_tensors checks -ngl, -ot, LSA,
+// and elastic KV itself). LLAMA_TSPLIT_SJKV_HEADS=1 skips this and keeps named errors; =0 turns the split off.
+static std::string common_sjkv_heads_veto(const common_params & params) {
+    const char * env = getenv("LLAMA_TSPLIT_SJKV_HEADS");
+    const std::string arch = common_arch_of_model(params.model.path);
+    if ((env != nullptr && env[0] != '\0') || params.split_mode != LLAMA_SPLIT_MODE_TENSOR ||
+            (params.sj_kvarn_bits_k == 0 && params.sj_kvarn_bits_v == 0) ||
+            (arch != "gemma4" && arch != "qwen35")) {
+        return {};
+    }
+    if (params.no_kv_offload) {
+        return "--no-kv-offload";
+    }
+    if (params.sj_kvarn_edge_layers > 0) {
+        return "--sjkvarn-edge-layers";
+    }
+    if (!params.sj_kvarn_transform.empty()) {
+        return "--sjkvarn-transform (WUSH)";
+    }
+    if (params.kv_stream_arena_mib != 0) {
+        return "the KV stream arena";
+    }
+    if (const char * ee = getenv("LLAMA_ELASTIC_KV"); ee && atoi(ee) != 0) {
+        return "LLAMA_ELASTIC_KV";
+    }
+    const auto & d = params.speculative.draft;
+    if (!params.speculative.has_dft() || common_arch_of_model(d.mparams.path) != "gemma4-assistant") {
+        return {};
+    }
+    // the drafter reads the main cache in place: it must be fully offloaded on the same devices in the same order
+    if (const char * one = getenv("GGML_TS_DRAFT_ONE_CARD"); one != nullptr && one[0] != '\0' &&
+            strcmp(one, "off") != 0 && strcmp(one, "-1") != 0) {
+        return "GGML_TS_DRAFT_ONE_CARD pins the drafter to one card";
+    }
+    const common_gguf_info di = common_get_gguf_info(d.mparams.path);
+    if (d.n_gpu_layers >= 0 && (di.n_layer == 0 || d.n_gpu_layers < (int32_t) di.n_layer + 1)) {
+        return "-ngld below all drafter layers";
+    }
+    auto strip = [](const std::vector<ggml_backend_dev_t> & v) {
+        std::vector<ggml_backend_dev_t> r;
+        for (auto * x : v) { if (x != nullptr) { r.push_back(x); } }
+        return r;
+    };
+    if (!d.devices.empty() && strip(d.devices).empty()) {
+        return "-devd none (drafter on the CPU)";
+    }
+    if (!d.devices.empty() && strip(d.devices) != strip(params.devices)) {
+        return "-devd differs from -dev";
+    }
+    static const char * names[] = { "attn_q.weight", "attn_output.weight", "attn_q_norm.weight", "rope_freqs.weight" };
+    for (const auto & o : d.tensor_buft_overrides) {
+        if (o.pattern == nullptr) {
+            continue;
+        }
+        const std::regex re(o.pattern);
+        for (uint32_t il = 0; il < std::max<uint32_t>(di.n_layer, 8); ++il) {
+            for (const char * n : names) {
+                if (std::regex_search("blk." + std::to_string(il) + "." + n, re)) {
+                    return std::string("-otd '") + o.pattern + "' moves drafter attention weights";
+                }
+            }
+        }
+    }
+    return {};
+}
+
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
 
@@ -3844,6 +3992,15 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.fit_ram         = params.fit_params || params.fit_ram_only;
     mparams.fit_ram_full_arena = params.fit_ram_only;
     mparams.sj_kvarn        = params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0;
+    if (const std::string why = common_sjkv_heads_veto(params); !why.empty()) {
+        mparams.sjkv_heads_veto = true;
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LOG_INF("%s: SJ-KVaRN attention runs replicated on every device (the default head split is off: %s; "
+                    "LLAMA_TSPLIT_SJKV_HEADS=1 forces it)\n", __func__, why.c_str());
+        }
+    }
 
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
@@ -3966,6 +4123,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.sj_kvarn_edge_bits_v = params.sj_kvarn_edge_bits_v;
     cparams.sj_kvarn_flush_chunk = params.sj_kvarn_flush_chunk;
     cparams.kv_gpu_tokens = params.kv_gpu_tokens;
+    cparams.kv_gpu_tokens_explicit = params.kv_gpu_tokens_explicit;
     // QSA CLOCK resident KV requires CUDA QSA resident buffer support and D=256 QSA heads.
     const common_gguf_info kv_model_info = params.model.path.empty() ? common_gguf_info{} : common_get_gguf_info(params.model.path);
     const bool sj_enabled = params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0;
@@ -4309,6 +4467,9 @@ std::string common_detokenize(const struct llama_vocab * vocab, const std::vecto
     std::string text;
     text.resize(std::max(text.capacity(), tokens.size()));
     int32_t n_chars = llama_detokenize(vocab, tokens.data(), (int32_t)tokens.size(), &text[0], (int32_t)text.size(), false, special);
+    if (n_chars == std::numeric_limits<int32_t>::min()) {
+        throw std::runtime_error("Detokenization failed: output text too large, detokenization result exceeds int32_t limit");
+    }
     if (n_chars < 0) {
         text.resize(-n_chars);
         n_chars = llama_detokenize(vocab, tokens.data(), (int32_t)tokens.size(), &text[0], (int32_t)text.size(), false, special);
@@ -4877,16 +5038,17 @@ void common_prompt_checkpoint::update_tgt(
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
     // reuse the spare only when it fits without growing and without wasting more than 1/8 of it
-    if (spare != nullptr && data_tgt.capacity() < ckpt_size &&
+    auto & bytes = data_tgt.overwrite();
+    if (spare != nullptr && bytes.capacity() < ckpt_size &&
             spare->size() >= ckpt_size && spare->size() - ckpt_size <= ckpt_size / 8) {
-        data_tgt.swap(*spare);
+        bytes.swap(*spare);
         spare->clear();
         spare->shrink_to_fit();
     }
 
-    common_buf_resize(data_tgt, ckpt_size);
+    common_buf_resize(bytes, ckpt_size);
 
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
+    const size_t n = llama_state_seq_get_data_ext(ctx, bytes.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
@@ -4902,9 +5064,10 @@ void common_prompt_checkpoint::update_dft(
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
-    common_buf_resize(data_dft, ckpt_size);
+    auto & bytes = data_dft.overwrite();
+    common_buf_resize(bytes, ckpt_size);
 
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, flags);
+    const size_t n = llama_state_seq_get_data_ext(ctx, bytes.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }

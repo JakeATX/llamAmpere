@@ -146,6 +146,7 @@ static int exercise(const std::string & dir, const std::string & mode) {
         // LLAMA_LSA_MULTI_REUSE: off without MULTI; level 1 refuses resident slots, level 2 takes them; never with J3
         unsetenv("LLAMA_LSA_RESIDENT");
         unsetenv("LLAMA_LSA_J3");
+        setenv("LLAMA_LSA_ADAPT", "0", 1);
         setenv("LLAMA_LSA_MULTI_REUSE", mode == "reuse2_res" ? "2" : "1", 1);
         if (mode == "reuse_alone") { setenv("LLAMA_LSA_MULTI", "0", 1); }
         if (mode == "reuse1_res" || mode == "reuse2_res") { setenv("LLAMA_LSA_RESIDENT_MIB", "64", 1); }

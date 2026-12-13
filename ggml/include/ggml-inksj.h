@@ -62,3 +62,25 @@ static inline void ggml_flash_attn_ext_set_sj_kunrot(struct ggml_tensor * a) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[6] != NULL && (a->op_params[GGML_INKSJ_KUNROT_PARAM] & ~GGML_FA_MASK_ARBITRARY_BIT) == 0);
     a->op_params[GGML_INKSJ_KUNROT_PARAM] |= GGML_INKSJ_KUNROT_BIT;
 }
+
+// SJKV128-HALF: one half of a decode-split head-pair node (llama-graph build_attn, SJKV128 decode split). An SJ-KVaRN FA
+// node (src[6] set, D 256) whose q heads all hold their real values in lanes [128*side, 128*side + 128) and zero in the
+// other half. Contract: only that half of each output row is defined (a backend may write zeros in the other half), so
+// a backend may read and multiply only the half's 128 channels of K and V. The LSE (src[9]), mask and sinks are unchanged.
+// Slot: op_params[15] = GGML_INKSJ_HALF_MAGIC + side (free on these nodes: they never carry the pair-packed INKSJ marker
+// nor INKREL). Backends that do not read the marker compute the full 256-wide attention, which agrees on the real half.
+#define GGML_INKSJ_HALF_MAGIC 0x494b30 // + side (0 or 1)
+
+static inline int ggml_flash_attn_ext_sj_half(const struct ggml_tensor * a) {
+    if (a->op != GGML_OP_FLASH_ATTN_EXT || a->src[6] == NULL) {
+        return -1;
+    }
+    const int32_t v = a->op_params[GGML_INKSJ_PARAM];
+    return v == GGML_INKSJ_HALF_MAGIC ? 0 : v == GGML_INKSJ_HALF_MAGIC + 1 ? 1 : -1;
+}
+
+static inline void ggml_flash_attn_ext_set_sj_half(struct ggml_tensor * a, int side) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[6] != NULL && a->op_params[GGML_INKSJ_PARAM] == 0);
+    GGML_ASSERT((side == 0 || side == 1) && a->src[0]->ne[0] == 256 && a->src[1]->ne[0] == 256 && a->src[2]->ne[0] == 256);
+    a->op_params[GGML_INKSJ_PARAM] = GGML_INKSJ_HALF_MAGIC + side;
+}

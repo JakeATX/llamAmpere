@@ -1472,6 +1472,9 @@ struct cmd_params_instance {
         mparams.use_extra_bufts = repack;
         mparams.no_host       = no_host;
         mparams.sj_kvarn      = !sj_kvarn.empty(); // mirror the attention subgraph under -sm tensor, as the server does
+        // fork (SJKVG4): the Gemma 4 default head split cannot serve a KV cache off the cards: keep it replicated
+        const char * sjkv_env = getenv("LLAMA_TSPLIT_SJKV_HEADS");
+        mparams.sjkv_heads_veto = no_kv_offload && (sjkv_env == nullptr || sjkv_env[0] == '\0');
 
         if (n_cpu_moe <= 0) {
             if (tensor_buft_overrides.empty()) {
@@ -1520,6 +1523,7 @@ struct cmd_params_instance {
                load_mode == other.load_mode && lazy_mode == other.lazy_mode &&
                devices == other.devices && no_host == other.no_host &&
                sj_kvarn.empty() == other.sj_kvarn.empty() && // the model is loaded with or without the SJ-KVaRN mirror
+               (sj_kvarn.empty() || no_kv_offload == other.no_kv_offload) && // -nkvo sets sjkv_heads_veto (Gemma 4 head split)
                vec_tensor_buft_override_equal(tensor_buft_overrides, other.tensor_buft_overrides);
     }
 
@@ -1544,8 +1548,9 @@ struct cmd_params_instance {
                 cparams.sj_kvarn_tail = tail;
             }
             cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-            // SJTAIL: Gemma 4 tail q8_0 (sink inherits), as common_init_result; LLAMA_SJKVARN_GEMMA_Q8TAIL=0 = tq6_0
-            if (common_sjkvarn_gemma_q8tail(model)) {
+            // SJTAIL: Gemma 4 tail q8_0 (sink inherits), as common_init_result; LLAMA_SJKVARN_GEMMA_Q8TAIL=0 = tq6_0.
+            // SJKV128: Nanbeige ring q8_0 (sink follows); LLAMA_SJKVARN_NANBEIGE_Q8RING=0 = tq6_0
+            if (common_sjkvarn_gemma_q8tail(model) || common_sjkvarn_nanbeige_q8ring(model)) {
                 cparams.sj_kvarn_staging_type = GGML_TYPE_Q8_0;
                 cparams.sj_kvarn_sink_type    = GGML_TYPE_COUNT;
             }

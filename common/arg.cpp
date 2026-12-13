@@ -16,6 +16,7 @@
 #include "spec-defaults.h"
 #include "preset.h"
 #include "preset-auto.h"
+#include "arch-defaults.h"
 #include "../src/llama-ext.h" // llama_parse_moe_keep_map
 
 #include <algorithm>
@@ -113,13 +114,15 @@ bool common_arg::is_exclude(enum llama_example ex) {
 bool common_arg::get_value_from_env(std::string & output) const {
     if (env == nullptr) return false;
     if (!args_neg.empty()) {
-        // for compatibility, we need to check LLAMA_ARG_NO_ env as well
+        // for compatibility, we need to check LLAMA_ARG_NO_ env as well (only when the derived name differs)
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        char * neg_value = std::getenv(neg_env.c_str());
-        if (neg_value) {
-            output = "0"; // falsey
-            return true;
+        if (neg_env != env) {
+            char * neg_value = std::getenv(neg_env.c_str());
+            if (neg_value) {
+                output = "0"; // falsey
+                return true;
+            }
         }
     }
     char * value = std::getenv(env);
@@ -132,10 +135,10 @@ bool common_arg::get_value_from_env(std::string & output) const {
 
 bool common_arg::has_value_from_env() const {
     if (env != nullptr && !args_neg.empty()) {
-        // for compatibility, we need to check LLAMA_ARG_NO_ env as well
+        // for compatibility, we need to check LLAMA_ARG_NO_ env as well (only when the derived name differs)
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        if (std::getenv(neg_env.c_str())) {
+        if (neg_env != env && std::getenv(neg_env.c_str())) {
             return true;
         }
     }
@@ -224,10 +227,12 @@ std::vector<std::string> common_arg::get_env() const {
         result.push_back(std::string(env));
     }
     if (!args_neg.empty() && env) {
-        // for compatibility, we need to add LLAMA_ARG_NO_ variant
+        // for compatibility, we need to add LLAMA_ARG_NO_ variant (only when the derived name differs)
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        result.push_back(neg_env);
+        if (neg_env != env) {
+            result.push_back(neg_env);
+        }
     }
     return result;
 }
@@ -559,7 +564,7 @@ static std::vector<common_download_task> build_url_tasks(const common_params_mod
     return tasks;
 }
 
-// INKKV: Inkling 2 ships the SJ-KVaRN 4/4 KV cache (Jake 11-22). Applied here, once the model path is final and before
+// INKKV: Inkling 2 ships the SJ-KVaRN 4/4 KV cache (Jake 11-22); Qwen4 and Gemma 4 take the same default. Applied here, once the model path is final and before
 // anything reads the KV settings, so the default run is the same as -ctk sjkvarn4 -ctv sjkvarn4. Only when K/V are left at
 // the default F16, no SJ-KVaRN bits are set and flash attention is not off. LLAMA_INK_KV44=0 = the plain F16 cache.
 static void common_ink_kv44_default(common_params & params) {
@@ -582,10 +587,19 @@ static void common_ink_kv44_default(common_params & params) {
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         }
-        if (!common_gguf_qsa_clock_capable(info) && !params.kv_gpu_tokens_set) {
+        if ((!common_gguf_qsa_clock_capable(info) || params.split_mode == LLAMA_SPLIT_MODE_TENSOR) && !params.kv_gpu_tokens_set) {
             params.kv_gpu_tokens = 0;
         }
         LOG_INF("%s: Qwen4: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 = F16)\n", __func__);
+    } else if (info.arch == "gemma4" && info.head_k == 512 && info.head_k == info.head_v && common_gemma4_one_slot_default(params)) {
+        // GEMDEF (REL083 row 6): plain Gemma 4 31B ran F16 KV x 4 slots, spilled 19 of 61 layers to the CPU and decoded
+        // 14.1 tok/s; -np 1 -ctk/-ctv sjkvarn4 = 105.4 tok/s (HOME 3090 Ti 350 W, 32K, 1-run screen). Only at one slot
+        // and on the 31B file (common_gemma4_one_slot_default); the one-slot default itself: tools/server/server.cpp.
+        params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
+        if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
+            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        }
+        LOG_INF("%s: Gemma 4: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 = F16)\n", __func__);
     }
 }
 
@@ -1453,6 +1467,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 kv_explicit("--sjkvarn-bits-k") || kv_explicit("--sjkvarn-bits-v");
         if (!params.model.path.empty() && !params.kv_cache_type_explicit) {
             common_ink_kv44_default(params);
+        }
+        // Under -sm tensor, QSA layers sit on a Meta device and do not use single-card resident KV;
+        // clear the implicit --kv-gpu-tokens default so -sm tensor runs cleanly out of the box.
+        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && !params.kv_gpu_tokens_set) {
+            params.kv_gpu_tokens = 0;
         }
     }
 
@@ -3563,12 +3582,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CACHE_TYPE_S"));
     add_opt(common_arg(
         {"--sjkvarn-staging-type"}, "TYPE",
-        "SJ-KVaRN tail (and sink) storage: tq6_0, q8_0 or f16 (default: tq6_0 with a separate f16 sink, q8_0 on Gemma 4 (LLAMA_SJKVARN_GEMMA_Q8TAIL=0 = tq6_0); q8_0 stores the sink in q8_0 too)",
+        "SJ-KVaRN tail (and sink) storage: tq6_0, q8_0 or f16 (default: tq6_0 with a separate f16 sink, q8_0 on Gemma 4 (LLAMA_SJKVARN_GEMMA_Q8TAIL=0 = tq6_0) and Nanbeige (LLAMA_SJKVARN_NANBEIGE_Q8RING=0 = tq6_0); tq6 = tq6_0; q8_0 stores the sink in q8_0 too)",
         [](common_params & params, const std::string & value) {
-            if (value != "f16" && value != "q8_0" && value != "tq6_0") {
+            if (value != "f16" && value != "q8_0" && value != "tq6_0" && value != "tq6") {
                 throw std::invalid_argument("SJ-KVaRN staging type must be f16, q8_0 or tq6_0");
             }
-            params.sj_kvarn_staging_type = kv_cache_type_from_str(value);
+            params.sj_kvarn_staging_type = kv_cache_type_from_str(value == "tq6" ? std::string("tq6_0") : value);
             params.sj_kvarn_staging_type_set = true;
             // a card preset's f16 sink is not the user's choice either: re-derive it, so 10dense + q8_0 staging is not
             // rejected as q8_0 staging + f16 sink (llama-context.cpp)
@@ -3866,6 +3885,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_ROTATE"));
     add_opt(common_arg(
+        {"--mmproj-rotate-min-tokens"}, "N",
+        string_format("with --mmproj-rotate: move the projector off the card only when the prompt still to be read has at "
+                "least N tokens; a shorter prompt keeps it on the card (smaller prompt chunks, no reload for the next image). "
+                "0 = always move it off (default: %d)", params.mmproj_rotate_min_tokens),
+        [](common_params & params, int value) {
+            params.mmproj_rotate_min_tokens = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_ROTATE_MIN_TOKENS"));
+    add_opt(common_arg(
+        {"--mmproj-dynamic"},
+        {"--no-mmproj-dynamic"},
+        string_format("keep the vision projector at 0 MiB GPU VRAM on text turns; on image arrival, query exact "
+                "needed VRAM for the image batch, cooperatively borrow temporary VRAM from the LLM if needed "
+                "without dropping active prompt KV, encode on GPU, and immediately return the VRAM (safe CPU "
+                "fallback if VRAM cannot be borrowed; default: %s; --no-mmproj-dynamic or env LLAMA_VISION_DYNAMIC=0 "
+                "forces it off to pin vision in VRAM)", params.mmproj_dynamic ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.mmproj_dynamic = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_VISION_DYNAMIC"));
+    add_opt(common_arg(
         {"--mmproj-host-weights"},
         {"--no-mmproj-host-weights"},
         string_format("keep multimodal projector weights in pinned host RAM, run the projector on the GPU anyway\n"
@@ -3881,6 +3921,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "device to use for multimodal projector (none = don't offload, default: follows --device)\n"
         "use --list-devices to see a list of available devices",
         [](common_params & params, const std::string & value) {
+            params.mmproj_device_explicit = true;
             if (value == "none") {
                 params.mmproj_use_gpu = false;
                 params.mmproj_device  = nullptr;
@@ -5071,6 +5112,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_AGENT"));
     add_opt(common_arg(
+        {"--ui-agent"},
+        "deprecated and ignored: Llama Chat offers the browser's tools and MCP servers on any llama-server",
+        [](common_params &) {
+            LOG_WRN("DEPRECATED: --ui-agent is ignored, Llama Chat no longer needs it\n");
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_UI_AGENT"));
+    add_opt(common_arg(
         {"--ui", "--webui"},
         {"--no-ui", "--no-webui"},
         string_format("whether to enable the Web UI (default: %s)", params.ui ? "enabled" : "disabled"),
@@ -5372,6 +5420,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_MEMORY_MARGIN"));
     add_opt(common_arg(
+        {"--service-sock"}, "PATH",
+        "for router server, UNIX socket (ending in .sock) of the service API used by 'llama service' (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            if (!string_ends_with(value, ".sock")) {
+                throw std::invalid_argument("--service-sock path must end with .sock");
+            }
+            // service.json keeps the path for clients started from any directory
+            params.service_sock = std::filesystem::absolute(value).string();
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SERVICE_SOCK"));
+    add_opt(common_arg(
         {"--models-autoload"},
         {"--no-models-autoload"},
         string_format("for router server, whether to automatically load models (default: %s)", params.models_autoload ? "enabled" : "disabled"),
@@ -5566,6 +5625,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.sleep_idle_seconds = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--keep-warm"}, "SECONDS",
+        string_format("keep GPU clocks warm for SECONDS once every slot is idle after a request (main GPU only, not in multi-replica mode; default: %g; 0 = off)", params.keep_warm_seconds),
+        [](common_params & params, const std::string & value) {
+            size_t pos = 0;
+            const double v = std::stod(value, &pos);
+            while (pos < value.size() && std::isspace(static_cast<unsigned char>(value[pos]))) {
+                ++pos;
+            }
+            if (pos != value.size() || !std::isfinite(v) || v < 0.0) {
+                throw std::invalid_argument("invalid value: expected a non-negative number of seconds");
+            }
+            params.keep_warm_seconds = v;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KEEP_WARM"));
     add_opt(common_arg(
         {"--simple-io"},
         "use basic IO for better compatibility in subprocesses and limited consoles",

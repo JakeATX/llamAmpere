@@ -573,11 +573,38 @@ static __device__ __forceinline__ half2 fattn_sj_resident_pair(
     const auto & m = *kv.resident_map;
     const int page = record*(m.group/4) + token/4;
     const int slot = m.table[page];
-    // Unselected rows in an MMA tile are masked. They must still produce finite values.
-    if (slot < 0) return make_half2(0.0f, 0.0f);
-    const char * row = m.card + (size_t(slot)*m.heads + kv.resident_head)*GGML_QSA_PAGE_HEAD_BYTES;
+    const char * row = (slot >= 0)
+            ? m.card + (size_t(slot)*m.heads + kv.resident_head)*GGML_QSA_PAGE_HEAD_BYTES
+            : (slot <= -3 && m.stage != nullptr)
+                ? m.stage + (size_t(-3 - slot)*m.heads + kv.resident_head)*GGML_QSA_PAGE_HEAD_BYTES
+                : nullptr;
     const char * meta = m.meta + (size_t(record)*m.heads + kv.resident_head)*GGML_QSA_META_HEAD_BYTES;
     const int t = token%4, d = 2*pair;
+    if (!row) {
+        // Host-master fallback (slot == -1): decode exact nibbles + token scales from pinned master (never silent zeros)
+        if (!m.host || record < 0 || uint32_t(record) >= m.records || token < 0 || token >= 128) {
+            return make_half2(0.0f, 0.0f);
+        }
+        const char * hsrc = m.host + size_t(record)*m.stride + size_t(kv.resident_head)*(m.stride/m.heads);
+        const uint32_t * payload = reinterpret_cast<const uint32_t *>(hsrc + (is_v ? 16384 : 0));
+        const uint32_t b0 = ggml_sj_kvarn::code_bit(token, d,     is_v, 256, 128, 4);
+        const uint32_t b1 = ggml_sj_kvarn::code_bit(token, d + 1, is_v, 256, 128, 4);
+        const half2 code = __floats2half2_rn((payload[b0/32] >> (b0%32)) & 15, (payload[b1/32] >> (b1%32)) & 15);
+        if constexpr (is_v) {
+            const half2 scale = __half2half2(reinterpret_cast<const half *>(hsrc + 34560)[token]);
+            const half2 zero  = __half2half2(reinterpret_cast<const half *>(hsrc + 34816)[token]);
+            const half2 ch = __halves2half2(
+                reinterpret_cast<const half *>(meta + 1024)[ggml_sj_kvarn::v_ch_idx(d,     256, 128, 4)],
+                reinterpret_cast<const half *>(meta + 1024)[ggml_sj_kvarn::v_ch_idx(d + 1, 256, 128, 4)]);
+            return __hmul2(__hfma2(code, scale, zero), ch);
+        } else {
+            const int kd = ggml_sj_kvarn::k_ch_idx(d, 256, 128, 4);
+            const half2 scale = reinterpret_cast<const half2 *>(meta)[kd/2];
+            const half2 zero  = reinterpret_cast<const half2 *>(meta + 512)[kd/2];
+            const half2 tok   = __half2half2(reinterpret_cast<const half *>(hsrc + 33792)[token]);
+            return __hmul2(__hfma2(code, scale, zero), tok);
+        }
+    }
     const uint8_t packed = reinterpret_cast<const uint8_t *>(row)[(is_v ? 512 : 0) + t*128 + pair];
     const half2 code = __floats2half2_rn(packed & 15, packed >> 4);
     if constexpr (is_v) {
@@ -2091,8 +2118,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr int  cols_per_thread = get_cols_per_thread();
     constexpr int  np              = cols_per_warp > ncols ? nwarps : nwarps * cols_per_warp/ncols; // Number of parallel CUDA warps per Q column.
     constexpr int  nbatch_fa       = ggml_cuda_fattn_mma_get_nbatch_fa_t<type_K, preserve_cand>(DKQ, DV, ncols);
-    constexpr int  nbatch_K2       = type_K == GGML_TYPE_I8 && DKQ == 512 ? DKQ/2 : ggml_cuda_fattn_mma_get_nbatch_K2<preserve_cand>(DKQ, DV, ncols);
-    constexpr int  nbatch_V2       = type_K == GGML_TYPE_I8 && DV == 512 ? DV/2 : ggml_cuda_fattn_mma_get_nbatch_V2<preserve_cand>(DKQ, DV, ncols);
+    // [GEMKV2] D=512 q8_0/q8_0 (fused loader, full rows): REQUIRED on Ampere for the (4,8) tile (its preserve_cand entry is
+    // 128) and keeps the Turing/Volta compile passes from tripping the full-row asserts. The host launcher
+    // (fattn-mma-turbo.cuh) applies the same override; keep both in step. Only Ampere launches these instances.
+    constexpr int  nbatch_K2       = (type_K == GGML_TYPE_I8 || (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0)) && DKQ == 512 ? DKQ/2 : ggml_cuda_fattn_mma_get_nbatch_K2<preserve_cand>(DKQ, DV, ncols);
+    constexpr int  nbatch_V2       = (type_K == GGML_TYPE_I8 || (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0)) && DV == 512 ? DV/2 : ggml_cuda_fattn_mma_get_nbatch_V2<preserve_cand>(DKQ, DV, ncols);
     constexpr bool Q_in_reg        = ggml_cuda_fattn_mma_get_Q_in_reg<preserve_cand> (DKQ, DV, ncols);
     // turbo4 KV is dequantized synchronously into SRAM in the load tile; the cp.async
     // multi-stage pipeline (nstages>1) would copy raw turbo bytes as half2 => garbage.
@@ -3084,8 +3114,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     constexpr int  cols_per_thread = get_cols_per_thread();
     constexpr int  np              = cols_per_warp > ncols ? nwarps : nwarps * cols_per_warp/ncols; // Number of parallel CUDA warps per Q column.
     constexpr int  nbatch_fa       = ggml_cuda_fattn_mma_get_nbatch_fa_t<type_K, preserve_cand>(DKQ, DV, ncols);
-    constexpr int  nbatch_K2       = type_K == GGML_TYPE_I8 && DKQ == 512 ? DKQ/2 : ggml_cuda_fattn_mma_get_nbatch_K2<preserve_cand>     (DKQ, DV, ncols);
-    constexpr int  nbatch_V2       = type_K == GGML_TYPE_I8 && DV == 512 ? DV/2 : ggml_cuda_fattn_mma_get_nbatch_V2<preserve_cand>     (DKQ, DV, ncols);
+    constexpr int  nbatch_K2       = (type_K == GGML_TYPE_I8 || (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0)) && DKQ == 512 ? DKQ/2 : ggml_cuda_fattn_mma_get_nbatch_K2<preserve_cand>     (DKQ, DV, ncols);
+    constexpr int  nbatch_V2       = (type_K == GGML_TYPE_I8 || (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0)) && DV == 512 ? DV/2 : ggml_cuda_fattn_mma_get_nbatch_V2<preserve_cand>     (DKQ, DV, ncols);
     constexpr int  nbatch_combine  = ggml_cuda_fattn_mma_get_nbatch_combine<preserve_cand>(DKQ, DV, ncols);
     constexpr bool Q_in_reg        = ggml_cuda_fattn_mma_get_Q_in_reg<preserve_cand>      (DKQ, DV, ncols);
     // Force single-stage synchronous loading for the turbo path (see iter for rationale).
