@@ -73,12 +73,19 @@ struct llama_context {
     //   - changing attention type
     //   - etc.
     void sched_reserve(bool suspend_prompt_cache = false);
-    void detach_compute_borrower();
+    void detach_compute_borrower(bool stream_only = false);
 
     // release the backend scheduler and hand its compute buffers back to the
     // backend allocator; the next encode()/decode() re-reserves them
     void sched_release();
+    bool sched_release_stream(ggml_backend_dev_t dev);
+    bool sched_mark_stream_reserve();
+    bool cuda_graph_reset_scoped(ggml_backend_t backend, bool stream_only);
+    size_t cuda_pool_trim_scoped(ggml_backend_t backend, bool stream_only);
     void set_vram_reclaim(llama_vram_reclaim_cb cb, void * user_data); // fork (VISROT)
+    llama_vram_borrow_result vram_borrow_begin(ggml_backend_dev_t dev, size_t need_bytes, size_t margin_bytes);
+    size_t vram_borrow_end(uint64_t token);
+    void vram_borrow_try_restore();
 
     void synchronize();
     // [EXACTHEAD] reader sync (llama_get_logits_ith, llama_get_sampler_output_ith, llama_get_sampled_*_ith): the GPU
@@ -895,6 +902,10 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    // true when sched_release_stream() released compute buffers and stream-reset CUDA graphs (keeps subsequent sched_reserve stream-scoped)
+    bool sched_stream_released = false;
+    // scoped flag active throughout post-borrow prompt_buffers_resize() so nested helpers stay stream-scoped even after sched_reserve()
+    bool sched_stream_restore_scope = false;
     // fork: limit only the reserved graph, not the caller's physical batch size.
     uint32_t sched_reserve_tokens = 0;
     // true only when the default context entered the dynamic-ub dense boot-reserve ladder (!rotate).
@@ -992,6 +1003,25 @@ private:
     // pages it may reach (shrinking the grown MoE cache if VRAM is short) and unmap the pages past it (lent to the cache
     // at its next refill). make_room frees `bytes` of VRAM by shrinking the cache, never below its boot size.
     llama_kv_cache * elastic_kv = nullptr;
+    // fork (VISDYN): active temporary VRAM borrow state (token-owned, stream-scoped, strictly reversible)
+    struct vram_borrow_state_t {
+        bool               active               = false;
+        uint64_t           token                = 0;
+        ggml_backend_dev_t dev                  = nullptr;
+        bool               moe_cache_suspended  = false;
+        size_t             moe_orig_size        = 0;
+        size_t             moe_suspended_bytes  = 0;
+    } vram_borrow_state;
+    uint64_t vram_borrow_next_token = 1;
+    // Retained recovery state if cache restoration failed or had to step down on vram_borrow_end()
+    struct vram_borrow_pending_t {
+        bool               moe_cache_pending    = false;
+        size_t             moe_orig_size        = 0;
+        ggml_backend_dev_t dev                  = nullptr;
+        int64_t            last_retry_us        = 0;
+        bool any() const { return moe_cache_pending; }
+    } vram_borrow_pending;
+
     // fork (ELASTICMEM): per-device VRAM ledger and unified give-back chain (llama-vram-ledger.{h,cpp})
     std::unique_ptr<llama_vram_ledger> vram_ledger;
     std::vector<uint64_t>              vram_peer_entries; // entries this peer registered on compute_peer->vram_ledger

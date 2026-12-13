@@ -948,6 +948,7 @@ struct common_params {
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
     bool mmproj_host_weights = false;           // keep projector weights in pinned host memory, compute on GPU
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
+    bool mmproj_device_explicit = false;        // true when -mmdev / --mmproj-device / MTMD_BACKEND_DEVICE was explicitly set
     // Encode images on the GPU even when the projector does not fit alongside
     // the model: hand the LLM's idle compute buffers back for the duration of
     // the encode (llama_sched_release()), run the projector there, then give
@@ -963,6 +964,12 @@ struct common_params {
     // save 1/1585 - 1/1815 = 0.0000799 s per token and pay for the reload at 0.6 / 0.0000799 = ~7,500 tokens, rounded
     // up to 8192. Worst case: it assumes another image follows.
     int32_t mmproj_rotate_min_tokens = 8192;
+    // fork (VISDYN): keep the vision projector at 0 MiB GPU VRAM on text turns (weights off-GPU,
+    // 0 MiB compute workspace). On image arrival, query exact needed VRAM (weights + exact token-sized
+    // workspace), cooperatively borrow temporary VRAM from the LLM if needed without dropping active
+    // prompt KV, encode on GPU, and immediately free/return VRAM back to the LLM (or fall back safely
+    // to CPU with zero OOM). LLAMA_VISION_DYNAMIC=1 turns it on, =0 forces it off.
+    bool mmproj_dynamic = false;
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
@@ -1330,6 +1337,7 @@ struct common_fit_env_snapshot {
 // probe whether params_in (typically pinned to one GPU with LLAMA_SPLIT_MODE_NONE) fits wholly in VRAM
 // without evicting layers/experts to host memory or shrinking context below minimum
 bool common_fit_probe_single_gpu_replica(const common_params & params_in);
+bool common_mmproj_dynamic_effective(const common_params & params);
 
 //
 // Filesystem utils

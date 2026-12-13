@@ -384,8 +384,9 @@ common_params make_replica_params(
         rp.fit_params_mmproj[0] = base.fit_params_mmproj[replica_idx];
     }
 
+    const bool mmproj_dynamic_eff = common_mmproj_dynamic_effective(rp);
     if (!rp.mmproj.path.empty() && (rp.mmproj_use_gpu || rp.mmproj_vram_swap) &&
-            (rp.mmproj_device == nullptr || (!base.devices.empty() && rp.mmproj_device == base.devices.front()))) {
+            (mmproj_dynamic_eff || !base.mmproj_device_explicit || rp.mmproj_device == nullptr)) {
         rp.mmproj_device = dev;
     }
 
@@ -506,6 +507,27 @@ std::vector<ggml_backend_dev_t> server_replica_detect_gpu_devices(const common_p
     }
 
     return !gpu_devs.empty() ? gpu_devs : rpc_devs;
+}
+
+bool server_replica_auto_mmproj_allowed(const common_params & base_params, ggml_backend_dev_t first_gpu) {
+    if (base_params.mmproj.path.empty() || base_params.mmproj_device == nullptr) {
+        return true;
+    }
+    if (base_params.mmproj_device_explicit && !common_mmproj_dynamic_effective(base_params)) {
+        return false;
+    }
+    return base_params.mmproj_device == first_gpu;
+}
+
+common_params server_replica_make_params_for_test(
+        const common_params & base,
+        ggml_backend_dev_t dev,
+        int replica_idx,
+        int slot_offset,
+        int n_replicas,
+        int replica_slots,
+        int total_slots) {
+    return make_replica_params(base, dev, replica_idx, slot_offset, n_replicas, replica_slots, total_slots);
 }
 
 server_replica_plan server_replica_plan::build(const common_params & base_params) {
@@ -712,8 +734,7 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
             plan.reason = "custom device/offload/slot-ctx flags explicitly set";
             return plan;
         }
-        if (!base_params.mmproj.path.empty() && base_params.mmproj_device != nullptr &&
-                base_params.mmproj_device != gpus.front()) {
+        if (!server_replica_auto_mmproj_allowed(base_params, gpus.front())) {
             plan.reason = "explicit -mmdev pins projector to a single device";
             return plan;
         }

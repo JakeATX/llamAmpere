@@ -114,13 +114,15 @@ bool common_arg::is_exclude(enum llama_example ex) {
 bool common_arg::get_value_from_env(std::string & output) const {
     if (env == nullptr) return false;
     if (!args_neg.empty()) {
-        // for compatibility, we need to check LLAMA_ARG_NO_ env as well
+        // for compatibility, we need to check LLAMA_ARG_NO_ env as well (only when the derived name differs)
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        char * neg_value = std::getenv(neg_env.c_str());
-        if (neg_value) {
-            output = "0"; // falsey
-            return true;
+        if (neg_env != env) {
+            char * neg_value = std::getenv(neg_env.c_str());
+            if (neg_value) {
+                output = "0"; // falsey
+                return true;
+            }
         }
     }
     char * value = std::getenv(env);
@@ -133,10 +135,10 @@ bool common_arg::get_value_from_env(std::string & output) const {
 
 bool common_arg::has_value_from_env() const {
     if (env != nullptr && !args_neg.empty()) {
-        // for compatibility, we need to check LLAMA_ARG_NO_ env as well
+        // for compatibility, we need to check LLAMA_ARG_NO_ env as well (only when the derived name differs)
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        if (std::getenv(neg_env.c_str())) {
+        if (neg_env != env && std::getenv(neg_env.c_str())) {
             return true;
         }
     }
@@ -225,10 +227,12 @@ std::vector<std::string> common_arg::get_env() const {
         result.push_back(std::string(env));
     }
     if (!args_neg.empty() && env) {
-        // for compatibility, we need to add LLAMA_ARG_NO_ variant
+        // for compatibility, we need to add LLAMA_ARG_NO_ variant (only when the derived name differs)
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        result.push_back(neg_env);
+        if (neg_env != env) {
+            result.push_back(neg_env);
+        }
     }
     return result;
 }
@@ -3890,6 +3894,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_ROTATE_MIN_TOKENS"));
     add_opt(common_arg(
+        {"--mmproj-dynamic"},
+        {"--no-mmproj-dynamic"},
+        string_format("keep the vision projector at 0 MiB GPU VRAM on text turns; on image arrival, query exact "
+                "needed VRAM for the image batch, cooperatively borrow temporary VRAM from the LLM if needed "
+                "without dropping active prompt KV, encode on GPU, and immediately return the VRAM (safe CPU "
+                "fallback if VRAM cannot be borrowed; default: %s; env LLAMA_VISION_DYNAMIC=1 turns it on, "
+                "=0 forces it off)", params.mmproj_dynamic ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.mmproj_dynamic = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_VISION_DYNAMIC"));
+    add_opt(common_arg(
         {"--mmproj-host-weights"},
         {"--no-mmproj-host-weights"},
         string_format("keep multimodal projector weights in pinned host RAM, run the projector on the GPU anyway\n"
@@ -3905,6 +3921,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "device to use for multimodal projector (none = don't offload, default: follows --device)\n"
         "use --list-devices to see a list of available devices",
         [](common_params & params, const std::string & value) {
+            params.mmproj_device_explicit = true;
             if (value == "none") {
                 params.mmproj_use_gpu = false;
                 params.mmproj_device  = nullptr;
