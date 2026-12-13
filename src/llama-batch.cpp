@@ -753,9 +753,17 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     // [HYDRA] the sequences of card 0 first (stable), so the ubatch rows of each card are one run; a hybrid model's
     // data-parallel layers split the ubatch by sequence. Allowed for unified KV (!sequential) and multi-stream SJ-KVaRN (allow_seq_gap)
     if (llama_hydra_process_active() && (!sequential || allow_seq_gap)) {
-        auto dev_of = [](const seq_set_t & set) { return set.count() == 1 ? llama_hydra_seq_dev((llama_seq_id) set._Find_first()) : 0; };
+        auto first_bit = [](const seq_set_t & set) -> llama_seq_id {
+            for (size_t i = 0; i < set.size(); ++i) {
+                if (set.test(i)) {
+                    return (llama_seq_id) i;
+                }
+            }
+            return (llama_seq_id) set.size();
+        };
+        auto dev_of = [&](const seq_set_t & set) { return set.count() == 1 ? llama_hydra_seq_dev(first_bit(set)) : 0; };
         std::stable_partition(cur_seq_set.begin(), cur_seq_set.end(), [&](const seq_set_t & set) { return dev_of(set) == 0; });
-        first_seq_id = (llama_seq_id) cur_seq_set[0]._Find_first();
+        first_seq_id = first_bit(cur_seq_set[0]);
     }
 
     // the current batch index of each sequence set
