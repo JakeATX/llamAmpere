@@ -176,7 +176,7 @@ const llama_lsa_config & llama_lsa_cfg() {
         c.blk_lse         = lsa_env_i64("LLAMA_LSA_BLK_LSE", 0) != 0;
         c.fused_sel       = lsa_env_i64("LLAMA_LSA_FUSED_SEL", 0) != 0;
         c.headsplit       = lsa_env_i64("LLAMA_LSA_HEADSPLIT", 0) != 0;
-        c.graph_reuse     = lsa_env_i64("LLAMA_LSA_GRAPH_REUSE", 0) != 0;
+        c.graph_reuse     = lsa_env_i64("LLAMA_LSA_GRAPH_REUSE", 1) != 0;
         c.unit_op         = lsa_env_i64("LLAMA_LSA_UNIT_OP", 0) != 0;
         c.slice           = std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_SLICE", 0));
         c.fused_comp      = lsa_env_i64("LLAMA_LSA_FUSED_COMP", 0) != 0;
@@ -338,8 +338,11 @@ static std::atomic<double>  g_lsa_keep_cap_frac{0.0};
 static std::atomic<int64_t> g_lsa_keep_cap_cells{0};
 
 void llama_lsa_set_keep_cap(double frac, int64_t cells) {
-    g_lsa_keep_cap_frac.store(frac);
-    g_lsa_keep_cap_cells.store(cells);
+    const double  prev_frac  = g_lsa_keep_cap_frac.exchange(frac, std::memory_order_relaxed);
+    const int64_t prev_cells = g_lsa_keep_cap_cells.exchange(cells, std::memory_order_relaxed);
+    if (prev_frac != frac || prev_cells != cells) {
+        g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 double llama_lsa_keep_cap_frac() {
@@ -729,23 +732,49 @@ uint64_t llama_lsa_graph_gen() {
     return g_lsa_graph_gen.load(std::memory_order_relaxed);
 }
 
-bool llama_lsa_graph_reuse_on() {
-    static const bool on = [] {
-        const auto & c = llama_lsa_cfg();
-        return c.graph_reuse && c.idx_cache && c.pick_every <= 1 && !c.pick_check && c.min_pos <= 0 && c.dump.empty() &&
-                c.score_log.empty() && c.resident <= 0.0 && !c.resident_auto && !c.adapt;
-    }();
-    return on;
+bool llama_lsa_graph_reuse_eligible(const llama_lsa_config & c, bool has_resident) {
+    (void) has_resident;
+    return c.graph_reuse && c.idx_cache && c.pick_every <= 1 && !c.pick_check && c.min_pos <= 0 &&
+            c.dump.empty() && c.score_log.empty() && !c.spec_recall && !c.j3 && !c.adapt;
+}
+
+bool llama_lsa_graph_reuse_on(bool has_resident) {
+    return llama_lsa_graph_reuse_eligible(llama_lsa_cfg(), has_resident);
+}
+
+bool llama_lsa_reuse_step_ok(const llama_lsa_config & c, const llama_lsa_reuse_state & s) {
+    if (!s.has_cell_pos) {
+        const bool lsa_sj_ok = c.idx_cache && !c.fast &&
+                (c.mode == llama_lsa_config::KEY || c.mode == llama_lsa_config::POS);
+        if (c.mode != llama_lsa_config::OFF && !s.training && !s.tree1seq_live &&
+                s.is_sj_kvarn && lsa_sj_ok) {
+            return false;
+        }
+        return true;
+    }
+    return llama_lsa_graph_reuse_eligible(c, s.cur_resident) &&
+            s.built_resident == s.cur_resident &&
+            s.built_seq >= 0 && s.cur_seq == s.built_seq &&
+            s.cur_pos0_nz && s.built_pos0 != 0 &&
+            s.built_n_kv == s.cur_n_kv &&
+            s.built_graph_gen == s.cur_graph_gen &&
+            s.commits_empty;
+}
+
+bool llama_lsa_multi_reuse_eligible(const llama_lsa_config & c, bool has_resident) {
+    return c.multi && c.multi_reuse > 0 && c.idx_cache && c.pick_every <= 1 && !c.pick_check && c.min_pos <= 0 &&
+            c.dump.empty() && c.score_log.empty() && !c.spec_recall && !c.j3 && !c.adapt &&
+            (c.multi_reuse >= 2 || !has_resident);
+}
+
+bool llama_lsa_multi_reuse_on(bool has_resident) {
+    return llama_lsa_multi_reuse_eligible(llama_lsa_cfg(), has_resident);
 }
 
 bool llama_lsa_multi_reuse_on() {
-    static const bool on = [] {
-        const auto & c = llama_lsa_cfg();
-        return c.multi && c.multi_reuse > 0 && c.idx_cache && c.pick_every <= 1 && !c.pick_check && c.min_pos <= 0 &&
-                c.dump.empty() && c.score_log.empty() && !c.j3 && !c.adapt &&
-                (c.multi_reuse >= 2 || (c.resident <= 0.0 && !c.resident_auto));
-    }();
-    return on;
+    const auto & c = llama_lsa_cfg();
+    const bool cfg_resident = c.resident > 0.0 || c.resident_auto || c.resident_mib > 0.0;
+    return llama_lsa_multi_reuse_eligible(c, cfg_resident);
 }
 
 void llama_lsa_multi_reuse_note(int what) {
@@ -1340,8 +1369,9 @@ void llama_lsa_idx_commit(const ggml_tensor * kcache, uint64_t epoch) {
     auto & s = lsa_idx();
     std::lock_guard<std::mutex> lock(s.mtx);
     auto it = s.e.find(kcache);
-    if (it != s.e.end() && epoch == it->second.gen) {
+    if (it != s.e.end() && epoch == it->second.gen && it->second.built != epoch) {
         it->second.built = epoch;
+        g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -1411,8 +1441,9 @@ void llama_lsa_mean_commit(const ggml_tensor * kcache, uint64_t epoch) {
     auto & s = lsa_idx();
     std::lock_guard<std::mutex> lock(s.mtx);
     auto it = lsa_means().find(kcache);
-    if (it != lsa_means().end() && epoch == it->second.gen) {
+    if (it != lsa_means().end() && epoch == it->second.gen && it->second.built != epoch) {
         it->second.built = epoch;
+        g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -1496,7 +1527,10 @@ void llama_lsa_seq_guard(int32_t seq, bool fresh, bool mixed, bool is_reserve) {
     std::lock_guard<std::mutex> lock(s.mtx);
     int32_t & own = s.owner;
     if (!mixed && (fresh || own < 0 || seq == own)) {
-        own = seq;
+        if (own != seq) {
+            own = seq;
+            g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
+        }
         return;
     }
     bool was_on = false;

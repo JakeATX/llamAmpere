@@ -635,8 +635,10 @@ public:
     ggml_tensor * lsa_u_rblk   = nullptr;
     ggml_tensor * lsa_q_ring   = nullptr;
     int64_t       lsa_ring_n   = 0;
-    uint64_t      lsa_graph_gen = 0;  // llama_lsa_graph_gen() and first position at graph build (LLAMA_LSA_GRAPH_REUSE)
-    int64_t       lsa_pos0      = 0;
+    uint64_t      lsa_graph_gen    = 0;     // llama_lsa_graph_gen() and first position at graph build (LLAMA_LSA_GRAPH_REUSE)
+    int64_t       lsa_pos0         = 0;
+    int32_t       lsa_ubatch_seq   = -1;    // single-stream sequence id at graph build (LLAMA_LSA_GRAPH_REUSE)
+    bool          lsa_has_resident = false; // whether the KV cache had active resident buffers at graph build
     bool          lsa_ring_rows = false; // carry ring (not LLAMA_LSA_RING_LEGACY): u_rblk/q_ring as in llama_lsa_set_mean_inputs
     ggml_tensor * lsa_smax_cur = nullptr;
     ggml_tensor * lsa_smin_cur = nullptr;

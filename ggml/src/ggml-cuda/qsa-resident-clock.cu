@@ -1933,6 +1933,9 @@ const int32_t * ggml_cuda_lsa_page_table(const ggml_tensor * body, uint32_t * re
 // layers in between; the next layer joins it (lsa_pf_join) before its seal refresh or its own resolve.
 static void lsa_page_prefetch(ggml_backend_cuda_context & ctx, qsa_clock_tensor * e, const int32_t * desc,
         const half * m16, int64_t pitch, int nrows) {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
+    if (cap_st != cudaStreamCaptureStatusNone) return; // avoid unjoined side-stream fork during CUDA graph capture
     qsa_clock_tensor * next = nullptr;
     {
         std::lock_guard<std::mutex> lock(lsa_pf_mutex);
@@ -2369,26 +2372,30 @@ void ggml_cuda_lsa_page_prepare(ggml_backend_cuda_context & ctx, const ggml_tens
     // ggml_cuda_lsa_ahead_replay_cut); apply is false here (nothing is queued while capturing)
     bool armed = false;
     bool g_eager_reset = false;
-    if (ggml_cuda_lsa_ahead_graphs() && e->map.stage_n && e->map.ahead_list && e->ahead_host && e->device >= 0) {
+    bool capturing = false;
+    if (e->map.stage_n && e->map.ahead_list && e->ahead_host && e->device >= 0) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
-        const bool capturing = cap != cudaStreamCaptureStatusNone;
-        armed = capturing && !lsa_ahead_blocked && dst->src[0]->ne[1] <= 8 && !apply;
-        e->g_launched += armed ? 1 : 0; // every capture is launched once as it is made
-        // an eager reset may read this layer's applied list (apply) and must finish before a replay's host step
-        // rewrites the list; a captured reset queued after it covers it (the launch count), an eager one is tracked
-        g_eager_reset = !capturing;
-        if (capturing) {
-            e->g_replayed = false; // host code ran: mirror_valid is set below as before
+        capturing = cap != cudaStreamCaptureStatusNone;
+        if (ggml_cuda_lsa_ahead_graphs()) {
+            armed = capturing && !lsa_ahead_blocked && dst->src[0]->ne[1] <= 8 && !apply;
+            e->g_launched += armed ? 1 : 0; // every capture is launched once as it is made
+            // an eager reset may read this layer's applied list (apply) and must finish before a replay's host step
+            // rewrites the list; a captured reset queued after it covers it (the launch count), an eager one is tracked
+            g_eager_reset = !capturing;
+            if (capturing) {
+                e->g_replayed = false; // host code ran: mirror_valid is set below as before
+            }
         }
     }
+    const bool skip_capture_ahead_ev = capturing && !ggml_cuda_lsa_ahead_graphs();
     if (e->map.stage_n) {
         // before anything reads this layer's table again
         lsa_stage_reset<<<1, 256, 0, ctx.stream()>>>(e->map, apply ? 1 : 0,
             (apply || armed) && e->ahead_host ? e->ahead_host_dev + (e->map.stage_n + 1) : nullptr,
             armed ? e->ahead_host_dev + 2*(size_t(e->map.stage_n) + 1) : nullptr);
         CUDA_CHECK(cudaGetLastError());
-        if (e->applied_used) {
+        if (e->applied_used && !skip_capture_ahead_ev) {
             CUDA_CHECK(cudaEventRecord(e->applied_used, ctx.stream())); // the host may rewrite the applied list after this
         }
         if (g_eager_reset) {
@@ -2456,10 +2463,14 @@ void ggml_cuda_lsa_page_prepare(ggml_backend_cuda_context & ctx, const ggml_tens
         CUDA_CHECK(cudaGetLastError());
     }
     if (e->ahead_host && e->map.ahead_list && !lsa_ahead_blocked) {
-        lsa_ahead_mirror<<<1, 256, 0, ctx.stream()>>>(e->map, e->ahead_host_dev);
-        CUDA_CHECK(cudaGetLastError());
-        CUDA_CHECK(cudaEventRecord(e->mirror_done, ctx.stream()));
-        e->mirror_valid = true;
+        if (skip_capture_ahead_ev) {
+            e->mirror_valid = false; // avoid querying a capture-time event on a later eager step
+        } else {
+            lsa_ahead_mirror<<<1, 256, 0, ctx.stream()>>>(e->map, e->ahead_host_dev);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventRecord(e->mirror_done, ctx.stream()));
+            e->mirror_valid = true;
+        }
     }
     // More record copies in flight can hide mapped-host load latency.
     const uint32_t copy_blocks = e->map.stage_all && lsa_copy_wide() ? 256 : 64;
