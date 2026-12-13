@@ -3578,12 +3578,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CACHE_TYPE_S"));
     add_opt(common_arg(
         {"--sjkvarn-staging-type"}, "TYPE",
-        "SJ-KVaRN tail (and sink) storage: tq6_0, q8_0 or f16 (default: tq6_0 with a separate f16 sink, q8_0 on Gemma 4 (LLAMA_SJKVARN_GEMMA_Q8TAIL=0 = tq6_0); q8_0 stores the sink in q8_0 too)",
+        "SJ-KVaRN tail (and sink) storage: tq6_0, q8_0 or f16 (default: tq6_0 with a separate f16 sink, q8_0 on Gemma 4 (LLAMA_SJKVARN_GEMMA_Q8TAIL=0 = tq6_0) and Nanbeige (LLAMA_SJKVARN_NANBEIGE_Q8RING=0 = tq6_0); tq6 = tq6_0; q8_0 stores the sink in q8_0 too)",
         [](common_params & params, const std::string & value) {
-            if (value != "f16" && value != "q8_0" && value != "tq6_0") {
+            if (value != "f16" && value != "q8_0" && value != "tq6_0" && value != "tq6") {
                 throw std::invalid_argument("SJ-KVaRN staging type must be f16, q8_0 or tq6_0");
             }
-            params.sj_kvarn_staging_type = kv_cache_type_from_str(value);
+            params.sj_kvarn_staging_type = kv_cache_type_from_str(value == "tq6" ? std::string("tq6_0") : value);
             params.sj_kvarn_staging_type_set = true;
             // a card preset's f16 sink is not the user's choice either: re-derive it, so 10dense + q8_0 staging is not
             // rejected as q8_0 staging + f16 sink (llama-context.cpp)
