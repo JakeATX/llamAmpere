@@ -943,6 +943,7 @@ struct common_params {
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
     bool mmproj_host_weights = false;           // keep projector weights in pinned host memory, compute on GPU
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
+    bool mmproj_device_explicit = false;        // true when -mmdev / --mmproj-device / MTMD_BACKEND_DEVICE was explicitly set
     // Encode images on the GPU even when the projector does not fit alongside
     // the model: hand the LLM's idle compute buffers back for the duration of
     // the encode (llama_sched_release()), run the projector there, then give

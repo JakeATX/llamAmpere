@@ -3921,6 +3921,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "device to use for multimodal projector (none = don't offload, default: follows --device)\n"
         "use --list-devices to see a list of available devices",
         [](common_params & params, const std::string & value) {
+            params.mmproj_device_explicit = true;
             if (value == "none") {
                 params.mmproj_use_gpu = false;
                 params.mmproj_device  = nullptr;

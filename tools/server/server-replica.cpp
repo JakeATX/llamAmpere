@@ -386,7 +386,7 @@ common_params make_replica_params(
 
     const bool mmproj_dynamic_eff = common_mmproj_dynamic_effective(rp);
     if (!rp.mmproj.path.empty() && (rp.mmproj_use_gpu || rp.mmproj_vram_swap) &&
-            (mmproj_dynamic_eff || rp.mmproj_device == nullptr || (!base.devices.empty() && rp.mmproj_device == base.devices.front()))) {
+            (mmproj_dynamic_eff || !base.mmproj_device_explicit)) {
         rp.mmproj_device = dev;
     }
 

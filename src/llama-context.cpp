@@ -4788,6 +4788,30 @@ void llama_context::detach_compute_borrower(bool stream_only) {
             // Skip device-wide ggml_backend_cuda_reset_scratch() so restoration stays stream-scoped.
             return;
         }
+        if (stream_only && !compute_peer->mtp_scratch_active) {
+            // Peer re-reserved before target restoration: detach donor and invalidate its graphs strictly stream-scoped
+            // so target restoration never escalates to device-wide cudaDeviceSynchronize().
+            compute_peer->synchronize();
+            ggml_backend_sched_set_donor(compute_peer->sched.get(), nullptr);
+            bool stream_ok = true;
+            for (ggml_backend_t pb : compute_peer->backend_ptrs) {
+                if (pb != compute_peer->backend_tsplit_sampler &&
+                        !compute_peer->cuda_graph_reset_scoped(pb, /* stream_only */ true)) {
+                    stream_ok = false;
+                    break;
+                }
+            }
+            if (stream_ok) {
+                for (auto & res : compute_peer->gf_res_prev) { res.reset(); }
+                compute_peer->gf_res_prev_active = nullptr;
+                if (!ggml_backend_sched_reset_compute(compute_peer->sched.get())) {
+                    throw std::runtime_error("failed to release helper compute before target reserve");
+                }
+                compute_peer->sched_need_reserve = true;
+                compute_peer->sched_stream_released = true;
+                return;
+            }
+        }
         compute_peer->sched_stream_released = false;
         compute_peer->synchronize();
         ggml_backend_sched_set_donor(compute_peer->sched.get(), nullptr);
