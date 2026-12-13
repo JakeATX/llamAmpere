@@ -1757,14 +1757,16 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
     // chained drafting: rows 1..n-1 take their inputs from the previous row's
-    // in-graph argmax and hidden state, so one decode drafts n_tokens tokens
-    if (params.cparams.mtp_chain && ubatch.n_seqs_unq == 1 && ubatch.token) {
+    // in-graph argmax/sampled token and hidden state, so one decode drafts all steps.
+    // With LLAMA_MTP_BATCH_DRAFT=1, S >= 2 active slots are batched step-major in one graph.
+    if (params.cparams.mtp_chain && ubatch.token && (ubatch.n_seqs_unq == 1 || !is_reserve)) {
         const auto * mctx_kv = static_cast<const llama_kv_cache_context *>(mctx);
 
         // per-step causal masks: row j of the stock kq mask (the mask builder pads
         // masks to exactly n_tokens rows, so plain row views work)
         GGML_ASSERT(inp_attn->self_attn_mask.rows == nullptr && "the MTP chain needs the plain [n_kv, n_tokens] mask");
         ggml_tensor * kq_mask = inp_attn->self_attn_mask.raw;
+        GGML_ASSERT(kq_mask != nullptr && kq_mask->ne[3] == 1 && "the MTP chain needs a unified [n_kv, n_tokens] mask");
         const int64_t n_kv = kq_mask->ne[0];
 
         ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
@@ -1893,8 +1895,30 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         while (n_catchup < n_tokens && ubatch.output && ubatch.output[n_catchup] == 0) {
             n_catchup++;
         }
-        const int64_t n_chain = n_tokens - n_catchup;
+        const int64_t n_chain_rows = n_tokens - n_catchup;
+        GGML_ASSERT(n_chain_rows >= 1);
+
+        int64_t n_chain_seqs = 1;
+        if (ubatch.n_seqs_unq > 1) {
+            GGML_ASSERT(ubatch.seq_id && ubatch.n_seq_id && ubatch.output);
+            const llama_seq_id first_seq = ubatch.seq_id[n_catchup][0];
+            while (n_catchup + n_chain_seqs < n_tokens &&
+                    ubatch.seq_id[n_catchup + n_chain_seqs][0] != first_seq) {
+                ++n_chain_seqs;
+            }
+            GGML_ASSERT(n_chain_seqs >= 1 && n_chain_rows % n_chain_seqs == 0);
+        }
+        const int64_t n_chain = n_chain_rows / n_chain_seqs;
         GGML_ASSERT(n_chain >= 1);
+        if (n_chain_seqs > 1) {
+            for (int64_t j = 0; j < n_chain; ++j) {
+                for (int64_t s = 0; s < n_chain_seqs; ++s) {
+                    const int64_t row = n_catchup + j * n_chain_seqs + s;
+                    GGML_ASSERT(ubatch.output[row] != 0 && ubatch.n_seq_id[row] == 1 &&
+                            ubatch.seq_id[row][0] == ubatch.seq_id[n_catchup + s][0]);
+                }
+            }
+        }
 
         // project the whole ubatch in one pass, exactly like the stock path: the
         // host-buffer inputs must reach split ops as full leaf tensors, not views.
@@ -1904,7 +1928,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         // [V08-M] LLAMA_MTP_CHAIN_MERGE=1: the catch-up rows and the first chain row run as one causal block (one
         // Q/K/V + store pass instead of two). The block's width changes, so the draft head's numbers can move by
         // rounding; the target still verifies every draft token.
-        const bool merge_first = params.cparams.mtp_chain_merge && n_catchup > 0;
+        const bool merge_first = params.cparams.mtp_chain_merge && n_catchup > 0 && n_chain_seqs == 1;
         ggml_tensor * merged_first = nullptr;
         if (merge_first) {
             ggml_tensor * proj_c = ggml_view_2d(ctx0, proj_all, proj_all->ne[0], n_catchup + 1, proj_all->nb[1], 0);
@@ -1926,7 +1950,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             build_block(proj_c, 0, n_catchup);
         }
 
-        ggml_tensor * proj_cur = ggml_view_2d(ctx0, proj_all, proj_all->ne[0], 1, proj_all->nb[1], (size_t) n_catchup*proj_all->nb[1]);
+        ggml_tensor * proj_cur = ggml_view_2d(ctx0, proj_all, proj_all->ne[0], n_chain_seqs, proj_all->nb[1], (size_t) n_catchup*proj_all->nb[1]);
 
         ggml_tensor * logits_all = nullptr;
         ggml_tensor * h_all      = nullptr;
@@ -1941,7 +1965,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             inp_s->samp = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, LLAMA_MTP_CHAIN_SAMP_N);
             ggml_set_input(inp_s->samp);
             ggml_set_name(inp_s->samp, "mtp_chain_samp");
-            inp_s->u = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_chain);
+            inp_s->u = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_chain_rows);
             ggml_set_input(inp_s->u);
             ggml_set_name(inp_s->u, "mtp_chain_u");
             chain_samp = inp_s->samp;
@@ -1950,7 +1974,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         }
 
         for (int64_t j = 0; j < n_chain; ++j) {
-            ggml_tensor * cur_j = j == 0 && merge_first ? merged_first : build_block(proj_cur, n_catchup + j, 1);
+            ggml_tensor * cur_j = j == 0 && merge_first ? merged_first : build_block(proj_cur, n_catchup + j * n_chain_seqs, n_chain_seqs);
 
             ggml_tensor * head_norm_w2 = layer.nextn.shared_head_norm
                     ? layer.nextn.shared_head_norm
@@ -1991,21 +2015,45 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
                 logits_j = build_lora_mm(head_w2, h_next_j, head_s2);
             }
 
-            ggml_tensor * id_j;
-            ggml_tensor * out_j;
-            if (chain_k > 0) {
-                ggml_tensor * u_j = ggml_view_1d(ctx0, chain_u, 1, (size_t) j*chain_u->nb[0]);
-                out_j = llama_mtp_chain_sample_graph(ctx0, logits_j, chain_k, chain_samp, u_j, id_map, &id_j);
+            ggml_tensor * id_j  = nullptr;
+            ggml_tensor * out_j = nullptr;
+            if (n_chain_seqs == 1) {
+                if (chain_k > 0) {
+                    ggml_tensor * u_j = ggml_view_1d(ctx0, chain_u, 1, (size_t) j*chain_u->nb[0]);
+                    out_j = llama_mtp_chain_sample_graph(ctx0, logits_j, chain_k, chain_samp, u_j, id_map, &id_j);
+                } else {
+                    ggml_tensor * pos_j = ggml_argmax(ctx0, logits_j);
+                    ggml_tensor * probs_j = ggml_soft_max(ctx0, logits_j);
+                    ggml_tensor * p_j = ggml_get_rows(ctx0,
+                            ggml_reshape_2d(ctx0, probs_j, 1, probs_j->ne[0]), pos_j);
+                    p_j = ggml_reshape_2d(ctx0, p_j, 1, 1);
+                    id_j = id_map == nullptr ? pos_j
+                        : ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, id_map, 1, id_map->ne[0]), pos_j), 1);
+                    ggml_tensor * id_f = ggml_cast(ctx0, ggml_reshape_2d(ctx0, id_j, 1, 1), GGML_TYPE_F32);
+                    out_j = ggml_concat(ctx0, id_f, p_j, 0);
+                }
             } else {
-                ggml_tensor * pos_j = ggml_argmax(ctx0, logits_j);
-                ggml_tensor * probs_j = ggml_soft_max(ctx0, logits_j);
-                ggml_tensor * p_j = ggml_get_rows(ctx0,
-                        ggml_reshape_2d(ctx0, probs_j, 1, probs_j->ne[0]), pos_j);
-                p_j = ggml_reshape_2d(ctx0, p_j, 1, 1);
-                id_j = id_map == nullptr ? pos_j
-                    : ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, id_map, 1, id_map->ne[0]), pos_j), 1);
-                ggml_tensor * id_f = ggml_cast(ctx0, ggml_reshape_2d(ctx0, id_j, 1, 1), GGML_TYPE_F32);
-                out_j = ggml_concat(ctx0, id_f, p_j, 0);
+                for (int64_t s = 0; s < n_chain_seqs; ++s) {
+                    ggml_tensor * logits_js = ggml_view_2d(ctx0, logits_j, logits_j->ne[0], 1, logits_j->nb[1], (size_t) s * logits_j->nb[1]);
+                    ggml_tensor * id_js;
+                    ggml_tensor * out_js;
+                    if (chain_k > 0) {
+                        ggml_tensor * u_js = ggml_view_1d(ctx0, chain_u, 1, (size_t) (j * n_chain_seqs + s) * chain_u->nb[0]);
+                        out_js = llama_mtp_chain_sample_graph(ctx0, logits_js, chain_k, chain_samp, u_js, id_map, &id_js);
+                    } else {
+                        ggml_tensor * pos_js = ggml_argmax(ctx0, logits_js);
+                        ggml_tensor * probs_js = ggml_soft_max(ctx0, logits_js);
+                        ggml_tensor * p_js = ggml_get_rows(ctx0,
+                                ggml_reshape_2d(ctx0, probs_js, 1, probs_js->ne[0]), pos_js);
+                        p_js = ggml_reshape_2d(ctx0, p_js, 1, 1);
+                        id_js = id_map == nullptr ? pos_js
+                            : ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, id_map, 1, id_map->ne[0]), pos_js), 1);
+                        ggml_tensor * id_f = ggml_cast(ctx0, ggml_reshape_2d(ctx0, id_js, 1, 1), GGML_TYPE_F32);
+                        out_js = ggml_concat(ctx0, id_f, p_js, 0);
+                    }
+                    id_j  = id_j  == nullptr ? id_js  : ggml_concat(ctx0, id_j,  id_js,  0);
+                    out_j = out_j == nullptr ? out_js : ggml_concat(ctx0, out_j, out_js, 1);
+                }
             }
 
             logits_all = logits_all == nullptr ? out_j : ggml_concat(ctx0, logits_all, out_j, 1);

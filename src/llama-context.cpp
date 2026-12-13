@@ -8903,6 +8903,42 @@ void llama_context::set_mtp_chain_sampling(int32_t top_k, float temp, float top_
     std::copy(u, u + n_u, mtp_chain_samp.begin() + LLAMA_MTP_CHAIN_SAMP_N);
 }
 
+bool llama_context::supports_mtp_batch_draft() const {
+    return model.arch == LLM_ARCH_QWEN35 &&
+           cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+           cparams.kv_unified &&
+           cparams.causal_attn &&
+           !cparams.fused_kv_rows &&
+           !cparams.embeddings &&
+           !cparams.training &&
+           !cparams.pipeline_parallel;
+}
+
+int32_t llama_context::mtp_chain_vocab_limit() const {
+    const int il = (int) model.hparams.n_layer();
+    ggml_tensor * head_w = (il < (int) model.layers.size() && model.layers[il].nextn.shared_head_head)
+            ? model.layers[il].nextn.shared_head_head
+            : model.output;
+    if (!head_w) {
+        return 0;
+    }
+    int64_t limit = head_w->ne[1];
+    if (!draft_vocab.bypass && draft_vocab.ids != nullptr && draft_vocab.ids->ne[0] < limit) {
+        limit = draft_vocab.ids->ne[0];
+    }
+    // Conservatively bound by LLAMA_SPEC_CHAIN_SUB as well in case shortlist falls back at graph-build time.
+    static const int64_t n_sub_env = [] {
+        const char * env = std::getenv("LLAMA_SPEC_CHAIN_SUB");
+        return env != nullptr ? std::atoll(env) : 32768;
+    }();
+    const bool sub_exl3 = ggml_exl3_bits(head_w->type) != 0;
+    if (n_sub_env > 0 && n_sub_env < limit &&
+            model.hadamard_rotations.count(head_w) == 0 && !sub_exl3) {
+        limit = n_sub_env;
+    }
+    return (int32_t) std::min<int64_t>(limit, INT32_MAX);
+}
+
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -9351,6 +9387,14 @@ build_graph:
                     want = slot;
                 }
             }
+        } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                model.arch == LLM_ARCH_QWEN35 && cparams.mtp_chain &&
+                ubatch.n_seqs_unq > 1 &&
+                n_outputs >= 2 && n_outputs <= 30 && ubatch.n_tokens == (uint32_t) n_outputs &&
+                33 + (int) n_outputs < LLAMA_PLAN_SLOTS_MAX) {
+            // [MTP-BATCH] dedicated CUDA graph plan slots (35..63) per batched multi-slot chain total rows (n_chain * S),
+            // strictly opt-in for ubatch.n_seqs_unq > 1 and disjoint from catch-up slots (2..32) and slot 1.
+            want = 33 + (int) n_outputs;
         } else if (llama_q4s_win_enabled() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                 !cparams.mtp_chain && model.arch == LLM_ARCH_QWEN4EXP &&
                 ubatch.n_tokens >= 1 && ubatch.n_tokens <= 16 &&
@@ -12884,7 +12928,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const bool output_all   = cparams.embeddings;
     // non-causal attention needs the whole sequence in one ubatch
     const bool embd_all     = output_all || !cparams.causal_attn;
-    const bool has_samplers = !sampling.samplers.empty();
+    const bool has_samplers = !cparams.mtp_chain && !sampling.samplers.empty();
 
     const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
 
@@ -13053,6 +13097,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
         LLAMA_LOG_WARN("%s: [UBLOAN] ubatch %u -> %u rows (the KV did not grow)\n", __func__, turn_ubatch, ubloan_cur);
         turn_ubatch = ubloan_cur;
+    }
+
+    // [MTP-BATCH] multi-slot chained MTP decode is indivisible: splitting across microbatches or exceeding n_outputs_max
+    // would break in-graph feedback and packed output extraction. Scoped strictly to multi-sequence batches so
+    // single-slot chains keep their exact existing behavior.
+    bool mtp_multi_seq_chain = false;
+    if (cparams.mtp_chain && cparams.n_seq_max > 1 && !batch_inp.tokens.empty() && !batch_inp.tokens[0].seq_ids.empty()) {
+        const llama_seq_id first_s = *batch_inp.tokens[0].seq_ids.begin();
+        for (const auto & tok : batch_inp.tokens) {
+            if (tok.seq_ids.size() != 1 || *tok.seq_ids.begin() != first_s) {
+                mtp_multi_seq_chain = true;
+                break;
+            }
+        }
+    }
+    if (mtp_multi_seq_chain && (n_tokens_all > turn_ubatch || n_outputs_all > cparams.n_outputs_max)) {
+        return -4;
     }
 
     if (t_compute_start_us == 0) {
@@ -13349,8 +13410,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     };
 
     // start a new sampling transaction for this logical batch
-    for (const auto & entry : sampling.samplers) {
-        llama_sampler_backend_begin(entry.second);
+    if (!cparams.mtp_chain) {
+        for (const auto & entry : sampling.samplers) {
+            llama_sampler_backend_begin(entry.second);
+        }
     }
 
     // [V082-TOOLSAMP] Reset per-batch last GPU logits row map (snap_buf stays allocated across steps)
@@ -13513,6 +13576,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // count the outputs in this ubatch
+        if (mtp_multi_seq_chain && ubatch.n_tokens != n_tokens_all) {
+            return -4;
+        }
         {
             int32_t n_outputs_new = 0;
 
@@ -13687,7 +13753,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // extract logits
-        const bool raw_logits_copied = logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers);
+        if (cparams.mtp_chain && t_logits && n_outputs > 0) {
+            const int64_t expected_w = cparams.mtp_chain_top_k > 0 ? LLAMA_MTP_CHAIN_ROW(cparams.mtp_chain_top_k) : 2;
+            GGML_ASSERT(t_logits->ne[0] == expected_w && t_logits->ne[1] == n_outputs &&
+                    "MTP chain graph output shape mismatch");
+        }
+        const bool raw_logits_copied = logits.data && t_logits && n_outputs > 0 &&
+                (cparams.mtp_chain || needs_raw_logits(ubatch, sampling.samplers));
         // [HEADTOPK] a graph whose logit rows stay on the card is only built when every output row has a top-k chain
         GGML_ASSERT(!(raw_logits_copied && res->logits_internal) && "HEADTOPK: raw logits requested from a graph that keeps them internal");
         if (raw_logits_copied) {
@@ -14629,6 +14701,17 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     if (mtp_chain_qwen4exp_reserve) {
         // fork: Each unrolled step builds one helper body; catch-up builds one additional front.
         res *= LLAMA_MTP_QWEN4EXP_CHAIN_MAX + 1;
+    }
+
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_QWEN35 && cparams.n_seq_max > 1) {
+        static const bool batch_draft_env = [] {
+            const char * e = std::getenv("LLAMA_MTP_BATCH_DRAFT");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        if (batch_draft_env) {
+            // Conservative metadata budget for up to 30 batched chain rows (~100 nodes/row + block overhead).
+            res = std::max<uint32_t>(res, 4096u);
+        }
     }
 
     // fork: build_sampling keeps our row-block chains (one chain per sampler, plus one per extra output row)
@@ -16255,6 +16338,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
                                              const llama_ubatch &           ubatch,
                                              const llama_memory_context_i * mctx,
                                              llm_graph_type                 gtype) const {
+    static const std::map<llama_seq_id, llama_sampler *> empty_samplers;
     llm_graph_params p = {
         /*.model       =*/ &model,
         /*.hparams     =*/ model.hparams,
@@ -16276,7 +16360,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
         /*.layer_inp_src =*/ supports_embd_row() ? resolve_layer_inp_src() : nullptr,
         /*.h_nextn_dev   =*/ (cparams.embeddings_nextn_dev && h_nextn_dev != nullptr && !mtp_ingraph.active && (!h_nextn_dev_in_decode || h_nextn_dev_write_cur) && !(model.arch == LLM_ARCH_DFLASH && model.hparams.dspark_markov_rank > 0 && ubatch.token != nullptr)) ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
-        /*.samplers    =*/ sampling.samplers,
+        /*.samplers    =*/ cparams.mtp_chain ? empty_samplers : sampling.samplers,
         /*.draft_vocab =*/ draft_vocab.bypass ? nullptr : draft_vocab.ids,
         /*.draft_vocab_compact =*/ draft_vocab.bypass ? nullptr : draft_vocab.compact,
         /*.draft_vocab_compact_src =*/ draft_vocab.compact_src,
@@ -19971,6 +20055,14 @@ bool llama_model_supports_mtp_chain(const llama_model * model) {
         (llama_q4p_round_enabled() && !(enabled && std::strcmp(enabled, "0") == 0));
     return model != nullptr && (model->arch == LLM_ARCH_QWEN35 ||
             (model->arch == LLM_ARCH_QWEN4EXP && qwen_on));
+}
+
+bool llama_supports_mtp_batch_draft(const llama_context * ctx) {
+    return ctx != nullptr && ctx->supports_mtp_batch_draft();
+}
+
+int32_t llama_mtp_chain_vocab_limit(const llama_context * ctx) {
+    return ctx != nullptr ? ctx->mtp_chain_vocab_limit() : 0;
 }
 
 bool llama_model_uses_shared_position_draft(const llama_model * model) {
