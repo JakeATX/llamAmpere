@@ -85,6 +85,7 @@ static ggml_status qsa_resident_init(ggml_backend_buffer_t buffer, ggml_tensor *
     auto & m = entry->map;
     void * mapped = nullptr;
     const auto * b = static_cast<qsa_resident_buffer *>(buffer->context);
+    ggml_cuda_set_device(t->device);
     CUDA_CHECK(cudaHostGetDevicePointer(&mapped, b->host, 0));
     m.host = static_cast<const char *>(mapped) + (static_cast<const char *>(tensor->data) - static_cast<const char *>(b->host));
     m.stride = t->stride;
@@ -92,7 +93,6 @@ static ggml_status qsa_resident_init(ggml_backend_buffer_t buffer, ggml_tensor *
     if (!m.slots) {
         return GGML_STATUS_FAILED;
     }
-    ggml_cuda_set_device(t->device);
     cudaError_t error = cudaMalloc(&m.card, m.stride*m.slots);
     if (error == cudaSuccess) error = cudaMalloc(&m.tags, m.slots*sizeof(int32_t));
     if (error == cudaSuccess) error = cudaMalloc(&entry->device_map, sizeof(m));
@@ -142,7 +142,7 @@ static ggml_backend_buffer_t qsa_resident_alloc(ggml_backend_buffer_type_t buft,
     b->device = t->device;
     ggml_cuda_set_device(t->device);
     if (size == 0) return ggml_backend_buffer_init(buft, qsa_resident_buffer_i, b.release(), size);
-    const cudaError_t error = cudaHostAlloc(&b->host, std::max<size_t>(size, 1), cudaHostAllocMapped);
+    const cudaError_t error = cudaHostAlloc(&b->host, std::max<size_t>(size, 1), cudaHostAllocMapped | cudaHostAllocPortable);
     if (error != cudaSuccess) {
         (void) cudaGetLastError();
         GGML_LOG_ERROR("%s: pinned allocation failed: %s\n", __func__, cudaGetErrorString(error));

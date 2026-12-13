@@ -3,6 +3,7 @@
 #include "ggml-tree1seq.h"
 #include "llama-impl.h"
 #include "llama-lsa.h"
+#include "llama-split-buft.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-moe-cache.h"
@@ -4023,8 +4024,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
                 if (!r || !r->buffer) {
                     return false;
                 }
-                const char * nm = ggml_backend_buft_name(ggml_backend_buffer_get_type(r->buffer));
-                return nm && (std::strncmp(nm, "CUDA_QSA_", 9) == 0 || std::strncmp(nm, "CUDA_LSA_", 9) == 0);
+                return llama_buft_is_split_body(ggml_backend_buffer_get_type(r->buffer));
             }();
             const bool q4_sjqsa_fused_ok = q4_sjqsa_fused_wants && !body_is_resident;
             if (!rows_packed_sj && !q4p_qsatopk_wants && !q4_sjqsa_fused_ok) {

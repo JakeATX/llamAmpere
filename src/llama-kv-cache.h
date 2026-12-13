@@ -1039,6 +1039,9 @@ private:
     kv_stream_runtime_owner kv_stream_runtime;
     llama_memory_bufs ctxs_bufs;
 
+    // Planned per-card shared stage bytes for no_alloc dry-run memory_breakdown() (avoids reading process-global stage state).
+    std::map<std::pair<const ggml_context *, ggml_backend_buffer_type_t>, size_t> dryrun_stage_bytes;
+
     // LLAMA_LSA_RESIDENT=auto kept every body on the card: no resident-only behavior (tile skip flag stays as with residency off)
     bool lsa_res_auto_off = false;
     // true iff at least one KV layer actually allocated an LSA resident strip/page buffer (false when RESIDENT is off,
