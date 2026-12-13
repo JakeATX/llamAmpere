@@ -179,7 +179,7 @@ const llama_lsa_config & llama_lsa_cfg() {
         c.rec_blk         = lsa_env_i64("LLAMA_LSA_REC_BLK", 0) != 0;
         c.blk_lse         = lsa_env_i64("LLAMA_LSA_BLK_LSE", 0) != 0;
         c.fused_sel       = lsa_env_i64("LLAMA_LSA_FUSED_SEL", 0) != 0;
-        c.headsplit       = lsa_env_i64("LLAMA_LSA_HEADSPLIT", 0) != 0;
+        c.headsplit       = lsa_env_i64("LLAMA_LSA_HEADSPLIT", 1) != 0;
         c.graph_reuse     = lsa_env_i64("LLAMA_LSA_GRAPH_REUSE", 1) != 0;
         c.unit_op         = lsa_env_i64("LLAMA_LSA_UNIT_OP", 0) != 0;
         c.slice           = std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_SLICE", 0));
