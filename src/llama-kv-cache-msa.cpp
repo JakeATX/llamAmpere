@@ -99,6 +99,24 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_msa::memory_breakdow
     return mb;
 }
 
+std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_msa::kv_tier_unmapped_growth() const {
+    return kv_base ? kv_base->kv_tier_unmapped_growth() : std::map<ggml_backend_buffer_type_t, size_t>{};
+}
+
+bool llama_kv_cache_msa::kv_tier_ub_headroom(
+        ggml_backend_dev_t dev,
+        uint32_t pending_tokens,
+        const uint32_t * seq_pending,
+        size_t n_seq_pending,
+        size_t * full_stage1_out,
+        size_t * min_headroom_out,
+        bool   * stage1_active_out) const {
+    if (kv_base) {
+        return kv_base->kv_tier_ub_headroom(dev, pending_tokens, seq_pending, n_seq_pending, full_stage1_out, min_headroom_out, stage1_active_out);
+    }
+    return llama_memory_i::kv_tier_ub_headroom(dev, pending_tokens, seq_pending, n_seq_pending, full_stage1_out, min_headroom_out, stage1_active_out);
+}
+
 llama_memory_context_ptr llama_kv_cache_msa::init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,

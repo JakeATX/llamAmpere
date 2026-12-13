@@ -270,6 +270,24 @@ struct llama_memory_i {
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
+    // Unmapped Stage 1 Dynamic Tiered KV growth bytes per device buffer type (full Stage 1 KV minus boot-mapped pages).
+    virtual std::map<ggml_backend_buffer_type_t, size_t> kv_tier_unmapped_growth() const { return {}; }
+
+    // Dynamic Tiered KV headroom requirements on `dev` for dynamic prompt ubatch sizing (`ub_fit_rows`).
+    virtual bool kv_tier_ub_headroom(
+            ggml_backend_dev_t /*dev*/,
+            uint32_t /*pending_tokens*/,
+            const uint32_t * /*seq_pending*/,
+            size_t /*n_seq_pending*/,
+            size_t * full_stage1_out,
+            size_t * min_headroom_out,
+            bool   * stage1_active_out) const {
+        if (full_stage1_out)   { *full_stage1_out   = 0; }
+        if (min_headroom_out)  { *min_headroom_out  = 0; }
+        if (stage1_active_out) { *stage1_active_out = false; }
+        return false;
+    }
+
     //
     // state write/read
     //

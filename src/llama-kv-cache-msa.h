@@ -56,6 +56,15 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+    std::map<ggml_backend_buffer_type_t, size_t> kv_tier_unmapped_growth() const override;
+    bool kv_tier_ub_headroom(
+            ggml_backend_dev_t dev,
+            uint32_t pending_tokens,
+            const uint32_t * seq_pending,
+            size_t n_seq_pending,
+            size_t * full_stage1_out,
+            size_t * min_headroom_out,
+            bool   * stage1_active_out) const override;
 
     // state write/load
 

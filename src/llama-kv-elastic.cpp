@@ -107,12 +107,38 @@ uint32_t llama_kv_cache::kv_tier_boot_groups_for(ggml_backend_buffer_type_t buft
     return base;
 }
 
-size_t llama_kv_cache::kv_tier_boot_mapped_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const {
-    const uint32_t boot_groups = kv_tier_boot_groups_for(buft);
+uint32_t llama_kv_cache::kv_tier_full_groups_for(ggml_backend_buffer_type_t buft) const {
+    const uint32_t base = sj_kvarn_n_groups;
+    if (base == 0 || !buft) {
+        return base;
+    }
+    auto cap_for = [&](ggml_backend_buffer_type_t b) -> uint32_t {
+        auto it = kv_tier_pending.find(b);
+        if (it == kv_tier_pending.end()) {
+            return base;
+        }
+        const uint32_t rec_cells = it->second.spec.record_cells > 0 ? it->second.spec.record_cells : sj_kvarn.group;
+        return llama_kv_tier_boot_groups_capped(base, sj_kvarn_n_groups, rec_cells, it->second.hot_ceiling_cells);
+    };
+    if (llama_buft_is_kv_tier_simple(buft)) {
+        return cap_for(buft);
+    }
+    const size_t n_sub = ggml_backend_meta_buft_n_bufts(buft);
+    if (n_sub > 0) {
+        uint32_t g = base;
+        for (size_t j = 0; j < n_sub; ++j) {
+            g = std::min(g, cap_for(ggml_backend_meta_buft_simple_buft(buft, j)));
+        }
+        return g;
+    }
+    return base;
+}
+
+size_t llama_kv_cache::kv_tier_mapped_estimate_groups(const ggml_context * ctx, ggml_backend_buffer_type_t buft, uint32_t groups) const {
     std::vector<size_t> off, len;
-    const size_t total = elastic_plan_boot_ranges(ctx, buft, sj_kvarn_n_groups, boot_groups, off, len);
-    if (total == 0 || boot_groups == 0) { return 0; }
-    if (boot_groups >= sj_kvarn_n_groups) { return total; }
+    const size_t total = elastic_plan_boot_ranges(ctx, buft, sj_kvarn_n_groups, groups, off, len);
+    if (total == 0 || groups == 0) { return 0; }
+    if (groups >= sj_kvarn_n_groups) { return total; }
     constexpr size_t page = size_t(2) << 20;
     const size_t total_pages = std::max<size_t>(1, (total + page - 1) / page);
     size_t n_pages = 0, next_page = 0;
@@ -123,6 +149,16 @@ size_t llama_kv_cache::kv_tier_boot_mapped_estimate(const ggml_context * ctx, gg
         if (hi + 1 > lo) { n_pages += hi + 1 - lo; next_page = hi + 1; }
     }
     return n_pages * page;
+}
+
+size_t llama_kv_cache::kv_tier_boot_mapped_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const {
+    return kv_tier_mapped_estimate_groups(ctx, buft, kv_tier_boot_groups_for(buft));
+}
+
+size_t llama_kv_cache::kv_tier_unmapped_growth_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const {
+    const size_t boot_b = kv_tier_boot_mapped_estimate(ctx, buft);
+    const size_t full_b = kv_tier_mapped_estimate_groups(ctx, buft, kv_tier_full_groups_for(buft));
+    return full_b > boot_b ? (full_b - boot_b) : 0;
 }
 
 llama_kv_cache::elastic_first_fn llama_kv_cache::elastic_arm_boot_ranges(const ggml_context * ctx, ggml_backend_buffer_type_t buft) {

@@ -628,6 +628,24 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
     return mb;
 }
 
+std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::kv_tier_unmapped_growth() const {
+    return kv_base ? kv_base->kv_tier_unmapped_growth() : std::map<ggml_backend_buffer_type_t, size_t>{};
+}
+
+bool llama_kv_cache_iswa::kv_tier_ub_headroom(
+        ggml_backend_dev_t dev,
+        uint32_t pending_tokens,
+        const uint32_t * seq_pending,
+        size_t n_seq_pending,
+        size_t * full_stage1_out,
+        size_t * min_headroom_out,
+        bool   * stage1_active_out) const {
+    if (kv_base) {
+        return kv_base->kv_tier_ub_headroom(dev, pending_tokens, seq_pending, n_seq_pending, full_stage1_out, min_headroom_out, stage1_active_out);
+    }
+    return llama_memory_i::kv_tier_ub_headroom(dev, pending_tokens, seq_pending, n_seq_pending, full_stage1_out, min_headroom_out, stage1_active_out);
+}
+
 bool llama_kv_cache_iswa::has_kv_stream_targets() const {
     return kv_base->has_kv_stream_targets() || kv_swa->has_kv_stream_targets() ||
            (kv_swa_mid && kv_swa_mid->has_kv_stream_targets());

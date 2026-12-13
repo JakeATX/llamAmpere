@@ -434,6 +434,115 @@ size_t llama_kv_tier_runtime::floor_reserve_extra_bytes(
     return extra_total;
 }
 
+bool llama_kv_tier_runtime::ub_headroom_bytes(
+        ggml_backend_device * dev, int64_t sinks_cells, int64_t tail_window_cells,
+        int64_t lsa_window_cells, uint32_t n_sealed_records, uint32_t groups_needed,
+        size_t * full_stage1_out, size_t * min_headroom_out, bool * stage1_active_out) const {
+    if (full_stage1_out)   { *full_stage1_out   = 0; }
+    if (min_headroom_out)  { *min_headroom_out  = 0; }
+    if (stage1_active_out) { *stage1_active_out = false; }
+    if (!dev || entries.empty()) {
+        return false;
+    }
+    const auto & cfg = llama_kv_tier_cfg();
+
+    size_t dfree = 0, dtotal = 0;
+    ggml_backend_dev_memory(dev, &dfree, &dtotal);
+
+    std::vector<llama_kv_tier_ub_dev_entry> dev_entries;
+
+    for (const auto & e : entries) {
+        if (e.dev != dev) {
+            continue;
+        }
+
+        auto stats_fn = reinterpret_cast<kv_tier_get_stats_fn>(
+                kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_get_stats"));
+        llama_kv_tier_stats st{};
+        const bool have_st = stats_fn && stats_fn(e.buf, &st);
+        const uint32_t live_stage    = have_st ? st.stage : e.stage;
+        const uint32_t live_mapped_g = have_st ? st.mapped_groups : e.mapped_groups;
+        const int64_t  live_mapped_b = have_st
+                ? int64_t(st.vmm_mapped)
+                : int64_t(size_t(e.mapped_groups) * e.spec.record_stride * e.n_layers);
+
+        const uint32_t unit_cells   = std::max<uint32_t>(1u, e.spec.unit_cells);
+        const uint32_t record_cells = std::max<uint32_t>(unit_cells, e.spec.record_cells);
+        const uint32_t u_per_rec    = std::max<uint32_t>(1u, record_cells / unit_cells);
+        const int64_t  rec_bytes_total = int64_t(e.spec.record_stride) * int64_t(e.n_layers);
+        const uint32_t clamped_need = std::min(std::max(groups_needed, live_mapped_g), e.total_records);
+
+        int64_t next_growth_bytes  = 0;
+        int64_t vmm_rounding_bytes = 0;
+        int64_t cutover_peak_extra = 0;
+        const bool s2_repacked = (live_stage == LLAMA_KV_TIER_STAGE2_CUTOVER) && !is_inplace_tier_spec(e.spec);
+        if (live_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM || s2_repacked) {
+            const int64_t eff_floor = e.floor_cells > 0 ? e.floor_cells : cfg.floor_cells;
+            const int64_t entry_win = (e.window_cells >= 0)
+                    ? e.window_cells
+                    : llama_kv_tier_entry_window_cells(e.lsa_active, tail_window_cells, lsa_window_cells);
+            const int64_t cap_cells = int64_t(e.total_records) * int64_t(record_cells);
+            const int64_t min_cells = llama_kv_tier_sat_min_cells(eff_floor, sinks_cells, entry_win, cap_cells);
+            const uint32_t floor_u  = std::max<uint32_t>(1u, uint32_t(
+                    (min_cells + int64_t(unit_cells) - 1) / int64_t(unit_cells)));
+            const uint32_t init_est_slots = (have_st && st.active_slots > 0)
+                    ? st.active_slots
+                    : std::min(floor_u, e.total_records * u_per_rec);
+            auto est_fn = reinterpret_cast<kv_tier_estimate_bytes_fn>(
+                    kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_estimate_bytes"));
+            llama_kv_tier_budget_est est{};
+            if (est_fn && est_fn(e.buf, init_est_slots, have_st ? st.stage_units : 0u, clamped_need, &est)) {
+                next_growth_bytes  = int64_t(est.vmm_growth_delta_bytes);
+                vmm_rounding_bytes = int64_t(est.vmm_hot_rounding_bytes);
+                cutover_peak_extra = int64_t(est.cutover_peak_extra_bytes);
+            } else {
+                next_growth_bytes = (clamped_need > live_mapped_g)
+                        ? int64_t(clamped_need - live_mapped_g) * rec_bytes_total
+                        : 0;
+                vmm_rounding_bytes = int64_t(e.n_layers) * (2ll << 20);
+            }
+        }
+        const uint32_t cur_sealed  = std::min(n_sealed_records, e.total_records);
+        const uint32_t proj_sealed = std::min(std::max(cur_sealed, groups_needed), e.total_records);
+
+        llama_kv_tier_ub_headroom_in in;
+        in.stage                    = live_stage;
+        in.headless                 = cfg.headless;
+        in.in_place_codec           = is_inplace_tier_spec(e.spec);
+        in.total_vram_bytes         = dtotal > 0 ? int64_t(dtotal) : e.total_vram;
+        in.baseline_free_bytes      = e.baseline_free >= 0 ? e.baseline_free : int64_t(dfree);
+        in.reserve_bytes            = cfg.reserve_mib << 20;
+        in.pressure_span_bytes      = 1024ll << 20;
+        in.hysteresis_bytes         = cfg.hysteresis_mib << 20;
+        in.total_records            = int64_t(e.total_records);
+        in.record_cells             = record_cells;
+        in.record_bytes_total       = rec_bytes_total;
+        in.n_layers                 = e.n_layers;
+        in.vmm_page_bytes           = 2ll << 20;
+        in.vmm_mapped_bytes         = live_mapped_b;
+        in.vmm_page_rounding_bytes  = vmm_rounding_bytes;
+        in.cutover_peak_extra_bytes = cutover_peak_extra;
+        in.next_vmm_growth_bytes    = next_growth_bytes;
+        in.quantum_bytes            = cfg.quantum_mib << 20;
+        in.hot_ceiling_cells        = e.hot_ceiling_cells;
+        in.has_hot_ceiling          = e.has_hot_ceiling;
+
+        const llama_kv_tier_ub_headroom_out out = llama_kv_tier_ub_headroom_batch(
+                in, cur_sealed, proj_sealed, e.last_sealed_recs, clamped_need, e.s2_growth_rate);
+        dev_entries.push_back({ live_stage, in.in_place_codec, next_growth_bytes, out });
+    }
+
+    if (dev_entries.empty()) {
+        return false;
+    }
+
+    llama_kv_tier_ub_headroom_aggregate(
+            dev_entries.data(), dev_entries.size(),
+            std::max<int64_t>(0, cfg.hysteresis_mib) << 20,
+            full_stage1_out, min_headroom_out, stage1_active_out);
+    return true;
+}
+
 void llama_kv_tier_runtime::bind_backend(ggml_backend_device * dev, ggml_backend * be) {
     if (!dev || !be) {
         return;
@@ -642,10 +751,8 @@ bool llama_kv_tier_runtime::evaluate(
         // R7-H1: Track logical seal consumption rate & total Stage 2 runway (headroom + preallocated unconsumed VMM slack)
         // so repacked Stage 2 pacing remains active even while new seals consume a preallocated hot arena (vmm_delta == 0)!
         const uint32_t delta_sealed = (n_sealed_records > e.last_sealed_recs) ? (n_sealed_records - e.last_sealed_recs) : 0u;
-        const uint32_t pending_recs = (clamped_need > n_sealed_records) ? (clamped_need - n_sealed_records) : 0u;
-        const int64_t  cur_logical  = std::max<int64_t>(
-                int64_t(std::max(delta_sealed, pending_recs)) * rec_bytes_total,
-                next_growth_bytes);
+        const int64_t  cur_logical  = llama_kv_tier_stage1_logical_growth(
+                n_sealed_records, e.last_sealed_recs, clamped_need, rec_bytes_total, next_growth_bytes);
         if (e.stage == LLAMA_KV_TIER_STAGE2_CUTOVER) {
             e.s2_growth_rate = std::max<int64_t>(cur_logical, (e.s2_growth_rate * 7) / 8);
         } else {

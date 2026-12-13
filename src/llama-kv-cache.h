@@ -281,6 +281,15 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+    std::map<ggml_backend_buffer_type_t, size_t> kv_tier_unmapped_growth() const override;
+    bool kv_tier_ub_headroom(
+            ggml_backend_dev_t dev,
+            uint32_t pending_tokens,
+            const uint32_t * seq_pending,
+            size_t n_seq_pending,
+            size_t * full_stage1_out,
+            size_t * min_headroom_out,
+            bool   * stage1_active_out) const override;
 
     bool has_kv_stream_targets() const override;
     std::vector<llama_kv_stream_target> get_kv_stream_targets() const override;
@@ -826,7 +835,10 @@ private:
     bool     kv_tier_prepare_restore(uint32_t n_rec);
     uint32_t kv_tier_boot_groups() const;
     uint32_t kv_tier_boot_groups_for(ggml_backend_buffer_type_t buft) const;
+    uint32_t kv_tier_full_groups_for(ggml_backend_buffer_type_t buft) const;
+    size_t   kv_tier_mapped_estimate_groups(const ggml_context * ctx, ggml_backend_buffer_type_t buft, uint32_t groups) const;
     size_t   kv_tier_boot_mapped_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const;
+    size_t   kv_tier_unmapped_growth_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const;
     llama_kv_tier_runtime kv_tier;
     struct kv_tier_pending_info {
         ggml_backend_dev_t dev = nullptr;

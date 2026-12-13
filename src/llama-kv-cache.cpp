@@ -4901,6 +4901,203 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
     return ret;
 }
 
+std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::kv_tier_unmapped_growth() const {
+    auto live_unmapped_for = [&](ggml_backend_dev_t sdev, ggml_backend_buffer_type_t sbuft, ggml_backend_buffer_t target_buf) -> size_t {
+        if (!sdev || !sbuft || !target_buf) {
+            return 0;
+        }
+        using stats_fn_t = bool (*)(ggml_backend_buffer_t, llama_kv_tier_stats *);
+        using est_fn_t   = bool (*)(ggml_backend_buffer_t, uint32_t, uint32_t, uint32_t, llama_kv_tier_budget_est *);
+        auto * reg = ggml_backend_dev_backend_reg(sdev);
+        auto * stats_fn = reinterpret_cast<stats_fn_t>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_get_stats"));
+        llama_kv_tier_stats ks{};
+        if (!stats_fn || !stats_fn(target_buf, &ks) || ks.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM) {
+            return 0;
+        }
+        const uint32_t full_g = kv_tier_full_groups_for(sbuft);
+        auto * est_fn = reinterpret_cast<est_fn_t>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_estimate_bytes"));
+        llama_kv_tier_budget_est est{};
+        if (est_fn && est_fn(target_buf, 1u, 0u, full_g, &est)) {
+            return est.vmm_growth_delta_bytes;
+        }
+        const size_t full_b = ks.vmm_reserved > 0 ? ks.vmm_reserved : ggml_backend_buffer_get_size(target_buf);
+        return full_b > ks.vmm_mapped ? (full_b - ks.vmm_mapped) : 0;
+    };
+    std::map<ggml_backend_buffer_type_t, size_t> ret;
+    for (const auto & [ctx, buf] : ctxs_bufs) {
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf.get());
+        if (!llama_buft_is_kv_tier(buft)) {
+            continue;
+        }
+        auto * dev = ggml_backend_buft_get_device(buft);
+        auto * dev_buft = dev ? ggml_backend_dev_buffer_type(dev) : buft;
+        const size_t n_sub = ggml_backend_meta_buft_n_bufts(buft);
+        if (n_sub > 0) {
+            size_t max_card_unmapped = 0;
+            if (ctxs_bufs.no_alloc) {
+                size_t n_nonview = 0;
+                for (auto * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
+                    if (!t->view_src) { ++n_nonview; }
+                }
+                for (size_t j = 0; j < n_sub; ++j) {
+                    ggml_backend_buffer_type_t sbuft = ggml_backend_meta_buft_simple_buft(buft, j);
+                    if (!llama_buft_is_kv_tier_simple(sbuft)) {
+                        continue;
+                    }
+                    ggml_init_params pp = { std::max<size_t>(1, n_nonview) * ggml_tensor_overhead(), nullptr, true };
+                    ggml_context_ptr sctx { ggml_init(pp) };
+                    for (auto * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
+                        if (t->view_src) { continue; }
+                        int64_t ne[GGML_MAX_DIMS] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
+                        if (ggml_nelements(t) != 0) {
+                            const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(t,
+                                    const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud));
+                            if (ss.axis >= 0 && ss.axis < GGML_MAX_DIMS) {
+                                int64_t n = 0;
+                                for (size_t s = 0; s < ss.n_segments; ++s) { n += ss.ne[s * n_sub + j] * ss.nr[s]; }
+                                ne[ss.axis] = n;
+                            } else if (ss.axis == GGML_BACKEND_SPLIT_AXIS_NONE && ss.ne[j] == 0) {
+                                for (int k = 0; k < GGML_MAX_DIMS; ++k) { ne[k] = 0; }
+                            }
+                        }
+                        ggml_tensor * tj = ggml_new_tensor(sctx.get(), t->type, GGML_MAX_DIMS, ne);
+                        tj->op = t->op;
+                        memcpy(tj->op_params, t->op_params, sizeof(t->op_params));
+                        ggml_set_name(tj, t->name);
+                    }
+                    max_card_unmapped = std::max(max_card_unmapped, kv_tier_unmapped_growth_estimate(sctx.get(), sbuft));
+                }
+            } else {
+                const ggml_tensor * first_t = nullptr;
+                for (auto * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
+                    if (!t->view_src) { first_t = t; break; }
+                }
+                for (size_t j = 0; j < n_sub; ++j) {
+                    ggml_backend_buffer_type_t sbuft = ggml_backend_meta_buft_simple_buft(buft, j);
+                    ggml_backend_dev_t sdev = sbuft ? ggml_backend_buft_get_device(sbuft) : nullptr;
+                    const ggml_tensor * st = first_t ? ggml_backend_meta_buffer_get_simple_tensor(first_t, j, /*mirrored_only =*/ false) : nullptr;
+                    if (st && st->buffer && sdev && llama_buft_is_kv_tier_simple(sbuft)) {
+                        max_card_unmapped = std::max(max_card_unmapped, live_unmapped_for(sdev, sbuft, st->buffer));
+                    }
+                }
+            }
+            if (max_card_unmapped > 0) {
+                ret[dev_buft] += max_card_unmapped;
+            }
+        } else if (ctxs_bufs.no_alloc) {
+            const size_t unmapped = kv_tier_unmapped_growth_estimate(ctx.get(), buft);
+            if (unmapped > 0) {
+                ret[dev_buft] += unmapped;
+            }
+        } else {
+            const size_t unmapped = live_unmapped_for(dev, buft, buf.get());
+            if (unmapped > 0) {
+                ret[dev_buft] += unmapped;
+            }
+        }
+    }
+    return ret;
+}
+
+bool llama_kv_cache::kv_tier_ub_headroom(
+        ggml_backend_dev_t dev,
+        uint32_t pending_tokens,
+        const uint32_t * seq_pending,
+        size_t n_seq_pending,
+        size_t * full_stage1_out,
+        size_t * min_headroom_out,
+        bool   * stage1_active_out) const {
+    if (full_stage1_out)   { *full_stage1_out   = 0; }
+    if (min_headroom_out)  { *min_headroom_out  = 0; }
+    if (stage1_active_out) { *stage1_active_out = false; }
+    if (!kv_tier.active() || !dev) {
+        return false;
+    }
+    // Split-independent upper bound on sealed groups across this batch (valid for every ubatch partition:
+    // split_simple, split_equal, allow_seq_gap, n_keep_tail, rsplit, ragged verify, and split_pos_grid).
+    uint32_t sealed_g = 0;
+    uint32_t need_g   = 0;
+    uint32_t delta_g  = 0;
+    if (sj_kvarn.enabled() && sj_kvarn.group > 0) {
+        const uint32_t n_strm = uint32_t(sj_kvarn_st.size());
+        std::vector<uint32_t> stream_n(n_strm, 0u);
+        for (uint32_t s = 0; s < n_strm; ++s) {
+            stream_n[s] = sj_kvarn_st[s].N;
+        }
+        const std::vector<uint32_t> stream_pend = llama_kv_tier_stream_pending_tokens(
+                n_strm, seq_to_stream, stream_n, pending_tokens, seq_pending, n_seq_pending);
+        for (uint32_t s = 0; s < n_strm; ++s) {
+            const auto & st = sj_kvarn_st[s];
+            const uint32_t cur_g = st.B > sj_kvarn.sink ? (st.B - sj_kvarn.sink) / sj_kvarn.group : 0u;
+            const uint32_t max_B = llama_kv_tier_max_seal_B(
+                    st.B, st.draining, st.N, stream_pend[s],
+                    sj_kvarn.sink, sj_kvarn.tail, sj_kvarn.tail_max,
+                    sj_kvarn.group, sj_kvarn_split_grid);
+            const uint32_t proj_B = std::max(st.B_pending, max_B);
+            const uint32_t proj_g = proj_B > sj_kvarn.sink ? (proj_B - sj_kvarn.sink) / sj_kvarn.group : cur_g;
+            if (sj_kvarn_paged) {
+                if (proj_g > cur_g) {
+                    delta_g += (proj_g - cur_g);
+                }
+            } else {
+                sealed_g = std::max(sealed_g, cur_g);
+                need_g   = std::max(need_g, proj_g);
+            }
+        }
+        if (sj_kvarn_paged) {
+            uint32_t hw = 0;
+            for (const auto & st : sj_kvarn_st) {
+                for (int32_t r : st.table) {
+                    if (r >= 0) {
+                        hw = std::max(hw, uint32_t(r) + 1u);
+                    }
+                }
+            }
+            uint32_t ceil_groups = 0;
+            for (const auto & ent : kv_tier.get_entries()) {
+                if (ent.hot_ceiling_cells > 0 && ent.spec.record_cells > 0) {
+                    const uint32_t cg = uint32_t(std::min<int64_t>(
+                            sj_kvarn_n_groups, ent.hot_ceiling_cells / int64_t(ent.spec.record_cells)));
+                    ceil_groups = (ceil_groups == 0) ? cg : std::min(ceil_groups, cg);
+                }
+            }
+            llama_kv_tier_project_paged_groups_batch(
+                    hw, sj_kvarn_free, delta_g, ceil_groups, sealed_g, need_g);
+        }
+    }
+    need_g = std::min(need_g, sj_kvarn_n_groups);
+
+    const auto & lc = llama_lsa_cfg();
+    const int64_t sinks    = int64_t(sj_kvarn.sink);
+    const int64_t tail_win = int64_t(std::max(sj_kvarn.tail, sj_kvarn.tail_max));
+    const int64_t lsa_win  = (lc.mode != llama_lsa_config::OFF) ? lc.window : 0;
+    const size_t n_meta = ggml_backend_meta_dev_n_devs(dev);
+    if (n_meta > 0) {
+        bool any = false;
+        bool any_s1 = false;
+        size_t max_full = 0;
+        size_t max_min  = 0;
+        for (size_t j = 0; j < n_meta; ++j) {
+            ggml_backend_dev_t sdev = ggml_backend_meta_dev_simple_dev(dev, j);
+            size_t f = 0, m = 0;
+            bool s1 = false;
+            if (kv_tier.ub_headroom_bytes(sdev, sinks, tail_win, lsa_win, sealed_g, need_g, &f, &m, &s1)) {
+                any      = true;
+                any_s1   = any_s1 || s1;
+                max_full = std::max(max_full, f);
+                max_min  = std::max(max_min, m);
+            }
+        }
+        if (full_stage1_out)   { *full_stage1_out   = max_full; }
+        if (min_headroom_out)  { *min_headroom_out  = max_min; }
+        if (stage1_active_out) { *stage1_active_out = any_s1; }
+        return any;
+    }
+    return kv_tier.ub_headroom_bytes(dev, sinks, tail_win, lsa_win, sealed_g, need_g, full_stage1_out, min_headroom_out, stage1_active_out);
+}
+
 bool llama_kv_cache::has_kv_stream_targets() const {
     return kv_stream_runtime.runtime != nullptr;
 }
