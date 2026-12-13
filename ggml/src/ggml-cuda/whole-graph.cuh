@@ -26,10 +26,12 @@ bool ggml_cuda_whole_graph_log_enabled();
 // directly into the capturing stream without nested capture or child graphs.
 bool ggml_cuda_whole_graph_is_capturing(int device);
 
-// Device-level lifetime hooks called by ggml_backend_cuda_graph_reset(_stream)
-// and ggml_backend_cuda_pool_trim(_stream) so whole-graph executables never
-// survive a scratch/pool reset and pool trim never unmaps live captured memory.
+// Device-level lifetime hooks called by ggml_backend_cuda_graph_reset(_stream),
+// ggml_backend_cuda_reset_scratch, pool_trim(_stream), and legacy pool eviction so
+// whole-graph executables never survive a scratch/pool reset or eviction and pool trim
+// never unmaps live captured memory.
 void ggml_cuda_whole_graph_reset_device(int device);
+void ggml_cuda_whole_graph_note_device_pool_evict(int device);
 bool ggml_cuda_whole_graph_has_active_graphs(int device);
 
 // Evaluation callback invoked by ggml_backend_cuda_whole_graph_try_compute

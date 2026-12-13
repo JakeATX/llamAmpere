@@ -1119,6 +1119,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 
     void clear_pool() {
         ggml_cuda_set_device(device);
+        bool freed_any = false;
         for (int i = 0; i < MAX_BUFFERS; ++i) {
             ggml_cuda_buffer & b = buffer_pool[i];
             if (b.ptr != nullptr) {
@@ -1126,7 +1127,11 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
                 pool_size -= b.size;
                 b.ptr  = nullptr;
                 b.size = 0;
+                freed_any = true;
             }
+        }
+        if (freed_any) {
+            ggml_cuda_whole_graph_note_device_pool_evict(device);
         }
     }
 
@@ -1219,6 +1224,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(ptr));
         pool_size -= size;
+        ggml_cuda_whole_graph_note_device_pool_evict(device);
     }
 };
 

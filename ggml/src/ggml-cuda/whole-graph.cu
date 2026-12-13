@@ -76,17 +76,6 @@ struct wg_node_snapshot {
     size_t       src_nb[GGML_MAX_SRC][GGML_MAX_DIMS] = {};
 };
 
-struct wg_sg_node_snapshot {
-    ggml_op      op     = GGML_OP_NONE;
-    ggml_type    type   = GGML_TYPE_F32;
-    int32_t      flags  = 0;
-    void       * data   = nullptr;
-    int64_t      ne[GGML_MAX_DIMS] = {};
-    size_t       nb[GGML_MAX_DIMS] = {};
-    int32_t      op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)] = {};
-    void       * src_data[GGML_MAX_SRC] = {};
-};
-
 static wg_node_snapshot wg_snapshot_node(const ggml_tensor * t) {
     wg_node_snapshot s{};
     s.op    = t->op;
@@ -133,43 +122,6 @@ static bool wg_node_matches(const wg_node_snapshot & s, const ggml_tensor * t) {
     return true;
 }
 
-static wg_sg_node_snapshot wg_snapshot_sg_node(const ggml_tensor * t) {
-    wg_sg_node_snapshot s{};
-    s.op    = t->op;
-    s.type  = t->type;
-    s.flags = t->flags;
-    s.data  = t->data;
-    std::memcpy(s.ne, t->ne, sizeof(s.ne));
-    std::memcpy(s.nb, t->nb, sizeof(s.nb));
-    std::memcpy(s.op_params, t->op_params, sizeof(s.op_params));
-    for (int k = 0; k < GGML_MAX_SRC; ++k) {
-        const ggml_tensor * src = t->src[k];
-        if (src != nullptr) {
-            s.src_data[k] = src->data;
-        }
-    }
-    return s;
-}
-
-static bool wg_sg_node_matches(const wg_sg_node_snapshot & s, const ggml_tensor * t) {
-    if (s.op != t->op || s.type != t->type || s.flags != t->flags || s.data != t->data) {
-        return false;
-    }
-    if (std::memcmp(s.ne, t->ne, sizeof(s.ne)) != 0 ||
-        std::memcmp(s.nb, t->nb, sizeof(s.nb)) != 0 ||
-        std::memcmp(s.op_params, t->op_params, sizeof(s.op_params)) != 0) {
-        return false;
-    }
-    for (int k = 0; k < GGML_MAX_SRC; ++k) {
-        const ggml_tensor * src = t->src[k];
-        const void * ptr = src != nullptr ? src->data : nullptr;
-        if (s.src_data[k] != ptr) {
-            return false;
-        }
-    }
-    return true;
-}
-
 struct ggml_cuda_whole_graph_entry {
     uint64_t uid              = 0;
     uint64_t plan_build_gen   = 0;
@@ -186,12 +138,12 @@ struct ggml_cuda_whole_graph_entry {
     uint64_t q8p_gen          = 0;
     uint64_t last_use         = 0;
 
-    std::vector<wg_node_snapshot>    logical_nodes;
-    std::vector<int>                 subgraph_n_nodes; // [n_backends * n_subgraphs]
-    std::vector<wg_sg_node_snapshot> subgraph_nodes;   // concatenated per-device subgraph nodes
-    std::vector<uint8_t>             post_allreduce;   // [n_subgraphs]
-    std::vector<uint8_t>             pre_gather;       // [n_subgraphs]
-    std::vector<int>                 fuse_skip;        // [n_subgraphs]
+    std::vector<wg_node_snapshot> logical_nodes;
+    std::vector<int>              subgraph_n_nodes; // [n_backends * n_subgraphs]
+    std::vector<wg_node_snapshot> subgraph_nodes;   // concatenated per-device subgraph nodes (including full src metadata)
+    std::vector<uint8_t>          post_allreduce;   // [n_subgraphs]
+    std::vector<uint8_t>          pre_gather;       // [n_subgraphs]
+    std::vector<int>              fuse_skip;        // [n_subgraphs]
 
     cudaGraph_t     graphs[GGML_CUDA_MAX_DEVICES] = {};
     cudaGraphExec_t execs[GGML_CUDA_MAX_DEVICES]  = {};
@@ -322,7 +274,7 @@ static bool wg_snapshot_matches(
                 return false;
             }
             for (int k = 0; k < nn; ++k) {
-                if (!wg_sg_node_matches(e.subgraph_nodes[sg_node_idx++], sg->nodes[k])) {
+                if (!wg_node_matches(e.subgraph_nodes[sg_node_idx++], sg->nodes[k])) {
                     return false;
                 }
             }
@@ -370,7 +322,7 @@ static void wg_snapshot_update(
             const ggml_cgraph * sg = subgraphs_per_dev[j][i];
             const int nn = sg != nullptr ? sg->n_nodes : 0;
             for (int k = 0; k < nn; ++k) {
-                e.subgraph_nodes.push_back(wg_snapshot_sg_node(sg->nodes[k]));
+                e.subgraph_nodes.push_back(wg_snapshot_node(sg->nodes[k]));
             }
         }
     }
@@ -670,6 +622,12 @@ void ggml_cuda_whole_graph_reset_device(int device) {
 #endif
 }
 
+void ggml_cuda_whole_graph_note_device_pool_evict(int device) {
+    if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+        g_wg_device_reset_gen[device].fetch_add(1, std::memory_order_acq_rel);
+    }
+}
+
 bool ggml_cuda_whole_graph_has_active_graphs(int device) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return false;
@@ -878,7 +836,8 @@ int ggml_backend_cuda_whole_graph_try_compute(
                      entry->n_subgraphs == n_subgraphs;
         if (valid && entry->plan_build_gen != plan_build_gen) {
             // Host plan was rebuilt (e.g. after a benign stc_compute rotation); verify logical graph,
-            // per-device subgraph tensors, and AR plan are unchanged before reusing the captured graph.
+            // per-device subgraph tensors (including leaf/source layouts), compat, and AR plan are
+            // unchanged before reusing the captured graph.
             const wg_ar_plan ar_plan = wg_plan_allreduces(
                 ar_p, subgraphs_per_dev, post_allreduce, pre_gather, fuse_skip, n_subgraphs);
             valid = ar_plan.ok &&
@@ -887,6 +846,17 @@ int ggml_backend_cuda_whole_graph_try_compute(
                     wg_snapshot_matches(*entry, logical_cgraph, subgraphs_per_dev,
                                         post_allreduce, pre_gather, fuse_skip,
                                         n_backends, n_subgraphs);
+            if (valid) {
+                for (size_t j = 0; j < n_backends && valid; ++j) {
+                    ggml_cuda_set_device(wg->devices[j]);
+                    for (size_t i = 0; i < n_subgraphs; ++i) {
+                        if (!ggml_cuda_whole_graph_check_compat(subgraphs_per_dev[j][i])) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
             if (valid) {
                 entry->plan_build_gen = plan_build_gen;
                 wg->stat_revalidated++;
