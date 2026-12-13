@@ -531,6 +531,19 @@ static void test_stage2_quanta_stage3_protect_and_reset() {
         auto r_fin = llama_kv_tier_step(pre);
         CHECK(r_fin.action == LLAMA_KV_TIER_ACT_FINISH_CUTOVER);
 
+        // R9-M1: Explicit future_steps == 0 regression (runway < eff_rate) must NOT signed-overflow!
+        {
+            auto zf = pre;
+            zf.evac_remaining_bytes     = 118 * MiB;
+            zf.next_vmm_growth_bytes    = 0;
+            zf.logical_growth_bytes     = 16 * MiB;
+            zf.stage2_free_runway_bytes = 4 * MiB; // 4 / 16 == 0 future steps!
+            auto r_zf = llama_kv_tier_step(zf);
+            CHECK(r_zf.action == LLAMA_KV_TIER_ACT_STEP_CUTOVER);
+            CHECK(!r_zf.urgent_evac);
+            CHECK(r_zf.evac_quantum_bytes == 118 * MiB);
+        }
+
         // R8-M2: Oversized LLAMA_KV_TIER_QUANTUM_MIB (e.g., 512 MiB) MUST still clamp non-urgent quanta to <= 256 MiB,
         // while true emergency urgent_evac still drains full backlog!
         {
@@ -1682,13 +1695,26 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
                     std::vector<uint8_t> rec40(spec.record_stride);
                     fill_deterministic(rec40, 40404u);
                     ggml_backend_tensor_set(t, rec40.data(), 40 * spec.record_stride, spec.record_stride);
+                    // (0) R9-M3: Negative check BEFORE extend_stage2_vmm(41): unmapped record 40 MUST return false safely!
+                    std::vector<uint8_t> vmm40(spec.record_stride, 0);
+                    CHECK(!p.test_read_vmm(buf, t, 40u, vmm40.data(), spec.record_stride));
                     // Extend Stage 2 VMM to 41 records -> MUST mirror host_valid[40] H2D into device VMM!
                     CHECK(p.extend_s2_vmm(buf, 41, nullptr));
                     // (1) R8-M3: Direct device-VMM read BEFORE step_cutover / Stage 3!
-                    std::vector<uint8_t> vmm40(spec.record_stride, 0);
                     CHECK(p.test_read_vmm(buf, t, 40u, vmm40.data(), spec.record_stride));
                     CHECK(std::memcmp(vmm40.data(), rec40.data(), spec.record_stride) == 0);
-                    // (2) Complete Stage 2 -> Stage 3 without GPU rewrite: record 40 stays bit-exact nonzero!
+                    // (2) R9-M2: Verify non-divisible budget (10 * 70,144 + 5,632 bytes) NEVER overruns budget!
+                    {
+                        llama_kv_tier_stats st_pre{}, st_post{};
+                        CHECK(p.get_stats(buf, &st_pre));
+                        const size_t non_div_q = 10u * spec.record_stride + 5632u;
+                        CHECK(!p.step(buf, non_div_q, 41, false, nullptr));
+                        CHECK(p.get_stats(buf, &st_post));
+                        const size_t delta_evac = st_post.evac_done_bytes - st_pre.evac_done_bytes;
+                        CHECK(delta_evac <= non_div_q);
+                        CHECK(delta_evac == 10u * spec.record_stride);
+                    }
+                    // (3) Complete Stage 2 -> Stage 3 without GPU rewrite: record 40 stays bit-exact nonzero!
                     bool h2_done = false;
                     for (int s = 0; s < 64 && !h2_done; ++s) {
                         h2_done = p.step(buf, 2 * size_t(MiB), 41, false, nullptr);

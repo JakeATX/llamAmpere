@@ -4071,8 +4071,11 @@ bool ggml_backend_cuda_kv_tier_step_cutover(
 
     const auto & spec   = b->type->spec;
     const size_t stride = spec.record_stride;
-    const size_t budget = urgent ? std::numeric_limits<size_t>::max()
-                                 : std::max(stride, quantum_bytes);
+    // R9-M2: Hard unconditional 256 MiB non-urgent backend budget ceiling (emergency urgent drain remains unbounded).
+    constexpr size_t k_max_nonurgent_budget = size_t(256) << 20;
+    const size_t budget = urgent
+            ? std::numeric_limits<size_t>::max()
+            : std::max(stride, std::min<size_t>(k_max_nonurgent_budget, quantum_bytes));
     ggml_cuda_set_device(b->device);
 
     // Always order D2H evacuation after any in-flight compute-stream seal/attention work!
@@ -4133,19 +4136,28 @@ bool ggml_backend_cuda_kv_tier_step_cutover(
             }
         }
 
-        // H7: Collect records to D2H up to bounded quantum, then coalesce contiguous runs into batched DMA!
+        // H7 + R9-M2: Collect records to D2H strictly within `budget` (no straddling record overruns budget once
+        // copied_this_step > 0), then coalesce contiguous runs into batched DMA!
         std::vector<uint32_t> to_copy;
-        while (e->evac_cursor < e->evac_order.size() && copied_this_step < budget) {
-            const uint32_t r = e->evac_order[e->evac_cursor++];
-            if (r < e->in_evac_queue.size()) {
-                e->in_evac_queue[r] = 0;
-            }
+        while (e->evac_cursor < e->evac_order.size()) {
+            const uint32_t r = e->evac_order[e->evac_cursor];
             if (e->host_valid[r] != 0) {
+                ++e->evac_cursor;
+                if (r < e->in_evac_queue.size()) {
+                    e->in_evac_queue[r] = 0;
+                }
                 if (b->in_place_codec && r >= e->map.base.slots &&
                     r < e->vmm_table_live.size() && e->vmm_table_live[r] != 0) {
                     batch_recs.push_back(r);
                 }
                 continue;
+            }
+            if (!urgent && copied_this_step > 0 && copied_this_step + stride > budget) {
+                break;
+            }
+            ++e->evac_cursor;
+            if (r < e->in_evac_queue.size()) {
+                e->in_evac_queue[r] = 0;
             }
             to_copy.push_back(r);
             batch_recs.push_back(r);
@@ -4208,23 +4220,43 @@ bool ggml_backend_cuda_kv_tier_step_cutover(
     // All sealed records are now safely mirrored in pinned host RAM -> commit Stage 3!
     if (!b->in_place_codec) {
         kv_tier_sync_owner(b, owning_be);
-        // B4 final check: copy any record dirtied between the last step and Stage 3 commit!
+        // B4 + R9-M2 final check: copy any record dirtied between the last step and Stage 3 commit,
+        // enforcing the same non-urgent budget ceiling (deferring commit to next step if budget is reached)!
+        bool final_all_done = true;
+        std::vector<std::pair<kv_tier_tensor *, uint32_t>> final_copied;
         for (auto & e : b->tensors) {
             kv_tier_drain_dirty_vmm(b, e.get());
             while (e->evac_cursor < e->evac_order.size()) {
-                const uint32_t r = e->evac_order[e->evac_cursor++];
-                e->in_evac_queue[r] = 0;
-                if (e->host_valid[r] == 0) {
-                    CUDA_CHECK(cudaMemcpyAsync(
-                            e->host_cpu + size_t(r) * stride,
-                            e->vmm_ptr  + size_t(r) * stride,
-                            stride, cudaMemcpyDeviceToHost, b->copy_stream));
-                    e->host_valid[r] = 1;
-                    b->evac_done_bytes += stride;
+                const uint32_t r = e->evac_order[e->evac_cursor];
+                if (e->host_valid[r] != 0) {
+                    ++e->evac_cursor;
+                    e->in_evac_queue[r] = 0;
+                    continue;
                 }
+                if (!urgent && copied_this_step > 0 && copied_this_step + stride > budget) {
+                    final_all_done = false;
+                    break;
+                }
+                ++e->evac_cursor;
+                e->in_evac_queue[r] = 0;
+                CUDA_CHECK(cudaMemcpyAsync(
+                        e->host_cpu + size_t(r) * stride,
+                        e->vmm_ptr  + size_t(r) * stride,
+                        stride, cudaMemcpyDeviceToHost, b->copy_stream));
+                final_copied.push_back({ e.get(), r });
+                copied_this_step   += stride;
+                b->evac_done_bytes += stride;
             }
         }
-        CUDA_CHECK(cudaStreamSynchronize(b->copy_stream));
+        if (!final_copied.empty()) {
+            CUDA_CHECK(cudaStreamSynchronize(b->copy_stream));
+            for (const auto & pr : final_copied) {
+                pr.first->host_valid[pr.second] = 1;
+            }
+        }
+        if (!final_all_done) {
+            return false;
+        }
 
         for (auto & e : b->tensors) {
             uint32_t meta_end = e->evac_target;
@@ -5696,7 +5728,8 @@ bool ggml_backend_cuda_kv_tier_test_qsa_multi_stream_scores(
     return true;
 }
 
-// R8-M3: Direct device-VMM record read helper (bypasses host_cpu!) to independently prove Stage 2 H2D mirroring.
+// R8-M3 + R9-M3: Direct device-VMM record read helper (bypasses host_cpu!) to independently prove Stage 2 H2D mirroring.
+// Validates exact buffer ownership, repacked Stage 2 state, and physical VMM page coverage before reading device memory!
 bool ggml_backend_cuda_kv_tier_test_read_vmm_record(
         ggml_backend_buffer_t buf, const ggml_tensor * tensor,
         uint32_t record_id, void * out_bytes, size_t size) {
@@ -5704,6 +5737,10 @@ bool ggml_backend_cuda_kv_tier_test_read_vmm_record(
         return false;
     }
     auto * b = static_cast<kv_tier_buffer *>(buf->context);
+    if (kv_tier_buf_from_tensor(tensor) != b ||
+        b->stage != GGML_KV_TIER_STAGE2_CUTOVER || b->in_place_codec || !b->vmm) {
+        return false;
+    }
     auto * e = kv_tier_entry(tensor);
     if (!e || !e->vmm_ptr || record_id >= e->records) {
         return false;
@@ -5712,11 +5749,17 @@ bool ggml_backend_cuda_kv_tier_test_read_vmm_record(
     if (size > stride) {
         return false;
     }
+    const size_t mapped_pages = ggml_cuda_elastic_mapped_prefix(b->vmm, e->vmm_off, e->nbytes);
+    const size_t mapped_bytes = mapped_pages * b->vmm_page;
+    const size_t rec_off      = size_t(record_id) * stride;
+    if (rec_off > mapped_bytes || size > mapped_bytes - rec_off) {
+        return false;
+    }
     ggml_cuda_set_device(b->device);
     if (b->copy_stream != nullptr) {
         CUDA_CHECK(cudaStreamSynchronize(b->copy_stream));
     }
-    CUDA_CHECK(cudaMemcpy(out_bytes, e->vmm_ptr + size_t(record_id) * stride, size, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(out_bytes, e->vmm_ptr + rec_off, size, cudaMemcpyDeviceToHost));
     return true;
 }
 

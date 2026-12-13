@@ -573,15 +573,18 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         const int64_t eff_runway = (in.stage2_free_runway_bytes > 0) ? in.stage2_free_runway_bytes : headroom;
         int64_t step_quantum = base_quantum;
         if (!urgent && !in.in_place_codec && eff_rate > 0 && eff_runway < INT64_MAX) {
-            // Exact CUDA queue-insertion pacing: in.evac_remaining_bytes already includes this step's newly sealed bytes,
-            // and eff_runway covers `steps_avail` future growth steps -> total remaining work over `steps_avail + 1`
-            // (including this step) is evac_remaining + steps_avail * eff_rate!
+            // Exact CUDA queue-insertion pacing (R8-M1 + R9-M1 overflow-free): in.evac_remaining_bytes already
+            // includes this step's newly sealed bytes, and eff_runway covers `future_steps` future growth steps ->
+            // total remaining work over `future_steps + 1` steps (including this step) is evac_remaining + future_work.
             const int64_t future_steps = eff_runway / eff_rate;
             const int64_t total_steps  = future_steps + 1;
-            const int64_t future_work  = (future_steps > 0 && eff_rate <= (INT64_MAX - in.evac_remaining_bytes) / future_steps)
-                    ? (future_steps * eff_rate) : (INT64_MAX - in.evac_remaining_bytes);
-            const int64_t total_work   = in.evac_remaining_bytes + future_work;
-            const int64_t paced        = (total_work + total_steps - 1) / total_steps;
+            int64_t future_work = 0;
+            if (future_steps > 0) {
+                const int64_t room = INT64_MAX - in.evac_remaining_bytes;
+                future_work = (eff_rate <= room / future_steps) ? (future_steps * eff_rate) : room;
+            }
+            const int64_t total_work = in.evac_remaining_bytes + future_work;
+            const int64_t paced      = (total_work / total_steps) + ((total_work % total_steps) != 0 ? 1 : 0);
             step_quantum = std::max(base_quantum, std::min(max_bounded_quantum, paced));
         }
         out.next_stage         = LLAMA_KV_TIER_STAGE2_CUTOVER;
