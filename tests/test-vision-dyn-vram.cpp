@@ -245,7 +245,8 @@ static int run_gpu_smoke(const char * model_path, const char * mmproj_path, cons
             probe_total / 1048576.0, probe_weights / 1048576.0, probe_compute / 1048576.0, (int) resolved_fa,
             free_before_probe / 1048576.0, free_after_probe / 1048576.0, probe_delta_mib);
     CHECK(probe_weights > 0 && probe_total > 0, "boot probe must report non-zero GPU mmproj usage");
-    CHECK(std::fabs(probe_delta_mib) <= 2.0, "allocation-free boot probe must leave GPU free VRAM unchanged");
+    // Note: first CUDA context init may increase free VRAM (negative delta) via per-thread stack limit adjustment.
+    CHECK(probe_delta_mib <= 2.0, "allocation-free boot probe must not consume GPU VRAM");
 
     // Load LLM on GPU
     llama_model_params mp = llama_model_default_params();
