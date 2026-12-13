@@ -62,6 +62,21 @@ static bool is_float_source_type(ggml_type tt) {
     return tt == GGML_TYPE_F32 || tt == GGML_TYPE_F16 || tt == GGML_TYPE_BF16;
 }
 
+// Single-entry cache of the most recently loaded Hessian group. The MoE SwiGLU fold asks for the
+// same ffn_down group once per expert (256x per layer); without the cache every call re-reads and
+// re-verifies the whole group from the .ampcal. Reset at the start of every fold plan.
+static struct {
+    const AmpCalReader * reader = nullptr;
+    uint32_t             gid    = UINT32_MAX;
+    AmpHessGroupData     data;
+} s_fold_hess_cache;
+
+static void fold_hess_cache_reset() {
+    s_fold_hess_cache.reader = nullptr;
+    s_fold_hess_cache.gid    = UINT32_MAX;
+    s_fold_hess_cache.data   = AmpHessGroupData{};
+}
+
 static bool load_cal_diag_for_tensor(
         const AmpCalReader * cal_reader,
         const std::string & tensor_name,
@@ -73,8 +88,17 @@ static bool load_cal_diag_for_tensor(
     const uint32_t gid = cal_reader->find_group_for_tensor(tensor_name);
     if (gid == UINT32_MAX) return false;
 
-    AmpHessGroupData g;
-    if (!cal_reader->load_hess_group(gid, g)) return false;
+    if (s_fold_hess_cache.reader != cal_reader || s_fold_hess_cache.gid != gid) {
+        AmpHessGroupData loaded;
+        if (!cal_reader->load_hess_group(gid, loaded)) {
+            fold_hess_cache_reset();
+            return false;
+        }
+        s_fold_hess_cache.data   = std::move(loaded);
+        s_fold_hess_cache.reader = cal_reader;
+        s_fold_hess_cache.gid    = gid;
+    }
+    const AmpHessGroupData & g = s_fold_hess_cache.data;
     if (g.K != K) return false;
 
     if (g.kind == AMP_HESS_FULL_TRIU && (int64_t) g.diag_f64.size() == K) {
@@ -200,6 +224,7 @@ bool amp_compute_fold_plan(
         AmpFoldPlan & out,
         std::string * err) {
     out = AmpFoldPlan{};
+    fold_hess_cache_reset();
     if (!gf_in || !ggml_in) {
         if (err) *err = "null gguf/ggml context in amp_compute_fold_plan";
         return false;
