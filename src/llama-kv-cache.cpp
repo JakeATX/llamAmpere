@@ -1552,6 +1552,9 @@ llama_kv_cache::llama_kv_cache(
                     } else if (page_buft) {
                         lsa_res_check(groups, 128);
                         body_ctx = ctx_for_buft(page_buft);
+                        if (!ctxs_bufs.no_alloc) {
+                            lsa_has_resident = true;
+                        }
                         const double slot_mib = (double) std::min(groups, sj_kvarn_n_groups)*rb*hparams.n_head_kv(il)/(1024.0*1024.0);
                         const double body_mib = (double) sj_kvarn_n_groups*rb*hparams.n_head_kv(il)/(1024.0*1024.0);
                         LLAMA_LOG_WARN("%s: LSA resident layer %u (K%u/V%u record pages): %u of %u records on the card (%.1f%%), %.1f MiB slots vs %.1f MiB body, %.1f MiB pinned\n",
@@ -1574,6 +1577,9 @@ llama_kv_cache::llama_kv_cache(
                     } else if (strip_buft) {
                         lsa_res_check(groups, 16);
                         body_ctx = ctx_for_buft(strip_buft);
+                        if (!ctxs_bufs.no_alloc) {
+                            lsa_has_resident = true;
+                        }
                         const double strip_mib = (double) groups*(sj_kvarn.group/16)*hparams.n_head_kv(il)*4192/(1024.0*1024.0);
                         const double body_mib  = (double) sj_kvarn_n_groups*rb*hparams.n_head_kv(il)/(1024.0*1024.0);
                         const double meta_mib  = (double) sj_kvarn_n_groups*(hparams.n_head_kv(il)*1536 + (sj_kvarn.group/16)*4)/(1024.0*1024.0);
@@ -1986,6 +1992,9 @@ llama_kv_cache::llama_kv_cache(
     }
 
     lsa_res_auto_off = !lsa_auto_ctx.empty() && !lsa_auto_any_res;
+    if (lsa_auto_any_res && !ctxs_bufs.no_alloc) {
+        lsa_has_resident = true;
+    }
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : alloc_list) {
@@ -10227,6 +10236,10 @@ bool llama_kv_cache_context::has_sj_kvarn_mixed_split() const {
 
 bool llama_kv_cache_context::is_sj_kvarn_layer_split(int32_t il) const {
     return kv->is_sj_kvarn_layer_split(il);
+}
+
+bool llama_kv_cache_context::has_lsa_resident() const {
+    return kv->has_lsa_resident();
 }
 
 ggml_tensor * llama_kv_cache_context::build_sj_kvarn_seal(ggml_context * ctx, ggml_tensor * k_store, ggml_tensor * v_store, ggml_tensor * desc, int32_t il) const {

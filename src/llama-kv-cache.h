@@ -543,6 +543,7 @@ public:
     bool has_sj_kvarn_edge_tier() const { return sj_kvarn_n_layers_edge > 0; }
     bool has_sj_kvarn_mixed_split() const { return sj_kvarn_mixed_split; }
     bool is_sj_kvarn_layer_split(int32_t il) const;
+    bool has_lsa_resident() const { return lsa_has_resident; }
 
     // seal the groups that this ubatch pushed out of the tail: k_store/v_store are the set_rows outputs of cpy_k/cpy_v
     ggml_tensor * build_sj_kvarn_seal(ggml_context * ctx, ggml_tensor * k_store, ggml_tensor * v_store, ggml_tensor * desc, int32_t il) const;
@@ -1037,6 +1038,9 @@ private:
 
     // LLAMA_LSA_RESIDENT=auto kept every body on the card: no resident-only behavior (tile skip flag stays as with residency off)
     bool lsa_res_auto_off = false;
+    // true iff at least one KV layer actually allocated an LSA resident strip/page buffer (false when RESIDENT is off,
+    // RESIDENT=auto kept bodies on card, or the backend has no strip/page buffer type such as -sm tensor meta backend)
+    bool lsa_has_resident = false;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
@@ -1339,6 +1343,7 @@ public:
     bool has_sj_kvarn_edge_tier() const;
     bool has_sj_kvarn_mixed_split() const;
     bool is_sj_kvarn_layer_split(int32_t il) const;
+    bool has_lsa_resident() const;
     ggml_tensor * build_sj_kvarn_seal(ggml_context * ctx, ggml_tensor * k_store, ggml_tensor * v_store, ggml_tensor * desc, int32_t il) const;
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;

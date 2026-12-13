@@ -1368,13 +1368,15 @@ static bool lsa_graph_reusable_set(const llm_graph_input_attn_kv & x, const llam
 
 static bool lsa_graph_reusable_multi(const llm_graph_input_attn_kv & inp, const llama_ubatch & ubatch,
         const llama_kv_cache_context * mctx) {
-    if (!llama_lsa_multi_reuse_on() || ubatch.n_tokens == 0) {
+    const bool has_res = mctx->has_lsa_resident();
+    if (!llama_lsa_multi_reuse_on(has_res) || ubatch.n_tokens == 0) {
         return false;
     }
     const size_t ns = inp.lsa_streams.size();
     bool ok = true;
     if (ns == 0) {
-        ok = lsa_graph_reusable_set(inp, ubatch, 0, ubatch.n_tokens, (int64_t) mctx->get_n_kv()); // one stream in the ubatch
+        ok = inp.lsa_has_resident == has_res &&
+                lsa_graph_reusable_set(inp, ubatch, 0, ubatch.n_tokens, (int64_t) mctx->get_n_kv()); // one stream in the ubatch
     } else {
         // each stream's attended length now, against the length its input set was built for (checked here as well:
         // can_reuse's own comparison is skipped when the descriptor input is unallocated)
@@ -1383,7 +1385,7 @@ static bool lsa_graph_reusable_multi(const llm_graph_input_attn_kv & inp, const 
         const uint32_t T = ubatch.n_tokens/(uint32_t) ns;
         for (size_t s = 0; ok && s < ns; ++s) {
             const auto & x = *inp.lsa_streams[s];
-            ok = x.lsa_sub_s == (int64_t) s && x.lsa_n_kv_s == (int64_t) cur[s] &&
+            ok = x.lsa_has_resident == has_res && x.lsa_sub_s == (int64_t) s && x.lsa_n_kv_s == (int64_t) cur[s] &&
                     lsa_graph_reusable_set(x, ubatch, (uint32_t) s*T, T, x.lsa_n_kv_s);
         }
     }
@@ -1401,12 +1403,25 @@ static bool lsa_graph_reusable(const llm_graph_input_attn_kv & inp, const llama_
         // keep the graph while they are the same sequences with settled caches)
         return lsa_graph_reusable_multi(inp, ubatch, mctx);
     }
-    if (inp.lsa_cell_pos == nullptr) {
-        return true;
+    llama_lsa_reuse_state st;
+    st.has_cell_pos  = inp.lsa_cell_pos != nullptr;
+    st.training      = inp.cparams.training;
+    st.tree1seq_live = inp.tree1seq_live;
+    st.is_sj_kvarn   = mctx->is_sj_kvarn();
+    if (st.has_cell_pos) {
+        st.built_resident  = inp.lsa_has_resident;
+        st.cur_resident    = mctx->has_lsa_resident();
+        st.built_seq       = inp.lsa_ubatch_seq;
+        st.cur_seq         = llama_lsa_ubatch_seq(&ubatch);
+        st.built_pos0      = inp.lsa_pos0;
+        st.cur_pos0_nz     = ubatch.pos != nullptr && ubatch.pos[0] != 0;
+        st.built_n_kv      = inp.lsa_cell_pos->ne[0];
+        st.cur_n_kv        = (int64_t) n_kv;
+        st.built_graph_gen = inp.lsa_graph_gen;
+        st.cur_graph_gen   = llama_lsa_graph_gen();
+        st.commits_empty   = inp.lsa_idx_commit.empty() && inp.lsa_mean_commit.empty() && inp.lsa_pick_commit.empty();
     }
-    return llama_lsa_graph_reuse_on() && ubatch.pos != nullptr && ubatch.pos[0] != 0 && inp.lsa_pos0 != 0 &&
-            inp.lsa_cell_pos->ne[0] == (int64_t) n_kv && inp.lsa_graph_gen == llama_lsa_graph_gen() &&
-            inp.lsa_idx_commit.empty() && inp.lsa_mean_commit.empty() && inp.lsa_pick_commit.empty();
+    return llama_lsa_reuse_step_ok(llama_lsa_cfg(), st);
 }
 
 bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
@@ -6111,8 +6126,10 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     }
     // the LSA inputs of one input set: n_kv attended cells, n_tok query rows of ub
     auto lsa_make_inputs = [&](llm_graph_input_attn_kv * x, int64_t n_kv, uint32_t n_tok, const llama_ubatch & ub) {
-    x->lsa_graph_gen = llama_lsa_graph_gen();
-    x->lsa_pos0      = ub.pos ? ub.pos[0] : 0;
+    x->lsa_graph_gen    = llama_lsa_graph_gen();
+    x->lsa_pos0         = ub.pos ? ub.pos[0] : 0;
+    x->lsa_ubatch_seq   = llama_lsa_ubatch_seq(&ub);
+    x->lsa_has_resident = mctx_cur->has_lsa_resident();
     x->lsa_cell_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_kv, 1);
     ggml_set_input(x->lsa_cell_pos);
     ggml_set_name(x->lsa_cell_pos, "attn_inp_lsa_cell_pos");
