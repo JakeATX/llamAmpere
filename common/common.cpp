@@ -2480,6 +2480,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
         bool fit_margins_verified = false;
         size_t verified_free_min = 0;
+        size_t verified_full_kv_past_margin = 0;
         size_t extra_device_bytes = 0;
         common_fit_moe_placement moe_placement;
         const auto moe_mode = ncmoe_auto ? COMMON_FIT_MOE_AUTO :
@@ -2489,6 +2490,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         auto run_fit = [&](bool allow_kv_share_stepdown, bool skip_partial_moe = false) -> common_params_fit_status {
             fit_margins_verified = false;
             verified_free_min = 0;
+            verified_full_kv_past_margin = 0;
             extra_device_bytes = 0;
             common_fit_draft_extra_state draft_state;
             const auto * draft_extra = common_fit_build_draft_extra(params, /*force_single_parallel_dft=*/false, draft_state);
@@ -2507,7 +2509,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
                 &fit_margins_verified, params.card_preset_ctx_default ? cparams.n_ctx : 0, params.card_preset_fit_target,
                 &verified_free_min, draft_state.active ? &extra_device_bytes : nullptr,
-                allow_kv_share_stepdown, skip_partial_moe ? COMMON_FIT_MOE_EXPLICIT : moe_mode, &moe_placement, params.kv_gpu_tokens_explicit, params.op_offload_explicit);
+                allow_kv_share_stepdown, skip_partial_moe ? COMMON_FIT_MOE_EXPLICIT : moe_mode, &moe_placement, params.kv_gpu_tokens_explicit, params.op_offload_explicit,
+                &verified_full_kv_past_margin);
         };
         // fork (KVGPU, COORD 12-04): Qwen4 with SJ-KVaRN 4/4 QSA KV. The default --kv-gpu-tokens 32768 seals older QSA cells
         // into pinned host RAM even when the whole body fits on the card; decode attention then reads host pages in the
@@ -2797,10 +2800,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         *verify_compact_fit_safe = common_fit_verify_compact_margins(fit_margins_verified, fit_targets,
             vram_floor, params.card_preset_fit_target, verified_free_min);
         if (verified_free_min_out != nullptr && fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified) {
-            // headroom left beyond the margin: the smallest (free - projected use) minus that device's margin
-            const size_t margin = fit_targets.empty() ? 0 : *std::max_element(fit_targets.begin(), fit_targets.end());
-            *verified_free_min_out = verified_free_min > margin ? verified_free_min - margin : 0;
-            *verified_free_min_out = std::max<size_t>(*verified_free_min_out, 1); // 1 = verified, no headroom
+            // headroom left beyond each device's margin after reserving unmapped Stage 1 Dynamic Tiered KV growth
+            // (or Stage 2 floor reserve when the configured context genuinely exceeds VRAM): never promote optional
+            // boot consumers (e.g. 24ink ub 2048 or extra GDN snapshots) into unmapped Stage 1 KV VRAM.
+            *verified_free_min_out = std::max<size_t>(verified_full_kv_past_margin, 1); // 1 = verified, no headroom
         }
         if (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
             restore_prefit();

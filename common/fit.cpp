@@ -8,6 +8,7 @@
 
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-kv-tier.h"
 
 #include <algorithm>
 #include <array>
@@ -685,7 +686,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         std::vector<llama_moe_tensor_info> * moe_tensors = nullptr,
         llama_context * ctx_parent = nullptr,
         bool count_scratch = true,
-        size_t * host_expert_bytes = nullptr) {
+        size_t * host_expert_bytes = nullptr,
+        std::vector<size_t> * kv_tier_unmapped_out = nullptr) {
     common_fit_logger_guard logger_guard(log_level);
 
     llama_model_params mparams_copy = *mparams;
@@ -710,8 +712,50 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     const size_t nd = llama_model_n_devices(model.get());
     std::vector<llama_device_memory_data> ret(nd + 1);
+    if (kv_tier_unmapped_out) {
+        kv_tier_unmapped_out->assign(nd + 1, 0);
+    }
 
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx.get());
+    if (kv_tier_unmapped_out) {
+        const auto unmapped = llama_get_kv_tier_unmapped_growth(ctx.get());
+        for (const auto & [buft, bytes] : unmapped) {
+            if (bytes == 0 || ggml_backend_buft_is_host(buft)) {
+                continue;
+            }
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+            if (!dev) {
+                continue;
+            }
+            bool matched = false;
+            for (size_t i = 0; i < nd; i++) {
+                if (dev == llama_model_get_device(model.get(), i)) {
+                    (*kv_tier_unmapped_out)[i] += bytes;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                for (size_t i = 0; i < nd; i++) {
+                    ggml_backend_dev_t mdev = llama_model_get_device(model.get(), i);
+                    if (ggml_backend_dev_type(mdev) != GGML_BACKEND_DEVICE_TYPE_META) {
+                        continue;
+                    }
+                    const size_t n_sub = ggml_backend_meta_device_n_devs(mdev);
+                    for (size_t j = 0; j < n_sub; ++j) {
+                        if (ggml_backend_meta_device_simple_dev(mdev, j) == dev) {
+                            (*kv_tier_unmapped_out)[i] += bytes;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (matched) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     for (const auto & [buft, mb] : memory_breakdown) {
         if (ggml_backend_buft_is_host(buft)) {
@@ -1007,7 +1051,8 @@ common_device_memory_data_vec common_get_device_memory_data_with_parent(
         uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        std::vector<size_t> * kv_tier_unmapped_out) {
     common_fit_logger_guard logger_guard(log_level);
 
     llama_model_params mparams_parent_copy = *mparams_parent;
@@ -1036,7 +1081,7 @@ common_device_memory_data_vec common_get_device_memory_data_with_parent(
 
     std::vector<llama_device_memory_data> impl = common_get_device_memory_data_impl(
             paths_model, mparams, &cparams_draft, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert,
-            log_level, nullptr, ctx_parent.get());
+            log_level, nullptr, ctx_parent.get(), false, nullptr, kv_tier_unmapped_out);
 
     common_device_memory_data_vec ret(impl.size());
     for (size_t i = 0; i < impl.size(); i++) {
@@ -1103,7 +1148,7 @@ static void common_params_fit_impl(
         const common_fit_extra_model * extra, enum ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max,
         bool preset_total_margin, size_t * verified_free_min, size_t * extra_device_bytes, bool allow_kv_share_stepdown,
         size_t * elastic_keep_bytes, common_fit_moe_mode moe_mode, common_fit_moe_placement & moe_placement,
-        bool kv_gpu_tokens_explicit, bool op_offload_explicit) {
+        bool kv_gpu_tokens_explicit, bool op_offload_explicit, size_t * verified_full_kv_past_margin) {
     // tensor split: every device holds a slice of every layer, so the only free variable is the context. The model is one
     // meta device whose buffers report their largest per-device slice and whose memory is that of the smallest card
     // (common_get_device_memory_data_impl), so the single-device context fit applies. LLAMA_FIT_SM_TENSOR=0: old refusal.
@@ -1161,6 +1206,7 @@ static void common_params_fit_impl(
     const bool     n_ctx_auto = cparams->n_ctx == 0 || n_ctx_preset_max != 0;
 
     dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
+    std::vector<size_t> dmds_extra_unmapped; // unmapped Stage 1 KV-tier growth of the extra model per device
     uint32_t n_ctx_extra = 0;  // context that memory was measured at
     bool extra_complete = true;
     size_t   extra_added_bytes = 0;
@@ -1200,7 +1246,8 @@ static void common_params_fit_impl(
     // depend on the context (flash-attention workspace grows with n_kv), so it is measured at the probed context itself
     // a context that shares the compute buffers of the main context (MTP, single device) adds its KV cache and only the
     // growth of the shared compute buffer beyond the main context's own need (common_fit_extra_memory_at)
-    auto add_extra_memory = [&](dmds_t & dmds, const llama_model_params * placement = nullptr) {
+    auto add_extra_memory = [&](dmds_t & dmds, const llama_model_params * placement = nullptr,
+            std::vector<size_t> * kv_tier_unmapped_out = nullptr) {
         // fork: a dry-run probe must not raise the preset's initial memory budget.
         for (size_t id = 0; id < preset_free.size(); ++id) {
             dmds[id].free = std::min(dmds[id].free, preset_free[id]);
@@ -1236,13 +1283,14 @@ static void common_params_fit_impl(
                 __func__, n_ctx_measure);
 
             dmds_t measured;
+            std::vector<size_t> measured_unmapped;
             try {
                 if (shares_compute || (placement && cparams_extra->ctx_type == LLAMA_CONTEXT_TYPE_MTP)) {
                     // Use the same serialized target/drafter relationship as real startup. An
                     // isolated MTP probe cannot attach the shared expert cache or compute donor.
                     const auto data = common_get_device_memory_data_with_parent(
                         extra->paths_model, mparams_extra, cparams_extra, paths_model, mparams_main, cparams,
-                        devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+                        devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level, &measured_unmapped);
                     measured.resize(data.size());
                     for (size_t i = 0; i < data.size(); ++i) {
                         measured[i].mb.model   = data[i].model;
@@ -1254,14 +1302,15 @@ static void common_params_fit_impl(
                     try {
                         measured = common_get_device_memory_data_impl(
                             extra->paths_model, mparams_extra, cparams_extra, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level,
-                            nullptr, nullptr, false);
+                            nullptr, nullptr, false, nullptr, &measured_unmapped);
                     } catch (const std::runtime_error &) {
                         // fork: a drafter that borrows the target's embedding/head (DFlash/DSpark without tok_embd)
                         // needs a parent context to be created; measure it next to a no_alloc parent instead
                         devs_extra.clear();
+                        measured_unmapped.clear();
                         const auto data = common_get_device_memory_data_with_parent(
                             extra->paths_model, mparams_extra, cparams_extra, paths_model, mparams_main, cparams,
-                            devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+                            devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level, &measured_unmapped);
                         measured.resize(data.size());
                         for (size_t i = 0; i < data.size(); ++i) {
                             measured[i].mb.model   = data[i].model;
@@ -1275,11 +1324,13 @@ static void common_params_fit_impl(
                 LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
                 extra_complete = false;
                 dmds_extra = dmds_t(devs.size() + 1);
+                dmds_extra_unmapped.assign(devs.size(), 0);
                 n_ctx_extra = n_ctx_measure;
                 return;
             }
 
             dmds_extra = dmds_t(devs.size() + 1);
+            dmds_extra_unmapped.assign(devs.size(), 0);
             dmds_extra.back().mb = measured.back().mb;
             for (size_t je = 0; je < devs_extra.size(); je++) {
                 bool found = false;
@@ -1289,6 +1340,9 @@ static void common_params_fit_impl(
                         dmds_extra[id].mb.model   += measured[je].mb.model;
                         dmds_extra[id].mb.context += measured[je].mb.context;
                         dmds_extra[id].mb.compute += measured[je].mb.compute;
+                        if (je < measured_unmapped.size()) {
+                            dmds_extra_unmapped[id] += measured_unmapped[je];
+                        }
                         break;
                     }
                 }
@@ -1323,6 +1377,17 @@ static void common_params_fit_impl(
             dmds[id].mb.context += mem.context;
             dmds[id].mb.compute += mem.compute;
         }
+        if (kv_tier_unmapped_out != nullptr && !dmds_extra_unmapped.empty()) {
+            if (kv_tier_unmapped_out->size() < devs.size()) {
+                kv_tier_unmapped_out->resize(devs.size(), 0);
+            }
+            for (size_t id = 0; id < devs.size() && id < dmds_extra_unmapped.size(); id++) {
+                const size_t u = dmds_extra_unmapped[id];
+                (*kv_tier_unmapped_out)[id] = (u > SIZE_MAX - (*kv_tier_unmapped_out)[id])
+                        ? SIZE_MAX
+                        : ((*kv_tier_unmapped_out)[id] + u);
+            }
+        }
         if (extra_complete) {
             extra_added_bytes = added_sum;
             extra_added_ctx   = cparams->n_ctx;
@@ -1339,10 +1404,11 @@ static void common_params_fit_impl(
         try {
             std::vector<llama_moe_tensor_info> final_tensors;
             size_t final_host_expert_bytes = 0;
+            std::vector<size_t> final_kv_tier_unmapped;
             const auto expected_devs = devs;
             dmds_t final_memory = common_get_device_memory_data_impl(
                 paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level,
-                &final_tensors, nullptr, true, &final_host_expert_bytes);
+                &final_tensors, nullptr, true, &final_host_expert_bytes, &final_kv_tier_unmapped);
             bool devs_same = devs.size() == expected_devs.size();
             for (size_t id = 0; devs_same && id < devs.size(); id++) {
                 devs_same = same_dev(devs[id], expected_devs[id]);
@@ -1352,12 +1418,18 @@ static void common_params_fit_impl(
             }
             // Probe the drafter again against the final target placement, even at the same context size.
             dmds_extra.clear();
-            add_extra_memory(final_memory);
+            dmds_extra_unmapped.clear();
+            add_extra_memory(final_memory, nullptr, &final_kv_tier_unmapped);
             std::vector<int64_t> headroom;
+            std::vector<size_t>  full_kv_past_margin;
             std::vector<int64_t> targets;
             for (size_t id = 0; id < devs.size(); id++) {
-                headroom.push_back(final_memory[id].free - int64_t(final_memory[id].mb.total()));
+                const int64_t h = final_memory[id].free - int64_t(final_memory[id].mb.total());
+                headroom.push_back(h);
                 targets.push_back(margins_s[id]);
+                const size_t unmapped = id < final_kv_tier_unmapped.size() ? final_kv_tier_unmapped[id] : 0;
+                const size_t h_pos = h > 0 ? size_t(h) : 0;
+                full_kv_past_margin.push_back(llama_kv_tier_fit_headroom(h_pos, margins_s[id], unmapped));
             }
             if (!extra_complete) {
                 return;
@@ -1373,6 +1445,10 @@ static void common_params_fit_impl(
             }
             if (verified_free_min) {
                 *verified_free_min = size_t(std::max(int64_t(0), *std::min_element(headroom.begin(), headroom.end())));
+            }
+            if (verified_full_kv_past_margin) {
+                *verified_full_kv_past_margin = full_kv_past_margin.empty()
+                        ? 0 : *std::min_element(full_kv_past_margin.begin(), full_kv_past_margin.end());
             }
             moe_placement.host_expert_bytes = final_host_expert_bytes;
             moe_placement.has_moe_experts   = hp_nex > 0;
@@ -1699,6 +1775,7 @@ static void common_params_fit_impl(
         } else if (try_partial && (explicit_auto || !slow_cpu_experts || !moe_cache || moe_cache->mode == COMMON_MOE_CACHE_MODE_OFF)) {
             const auto cparams_stock = *cparams;
             const auto dmds_extra_stock = dmds_extra;
+            const auto dmds_extra_unmapped_stock = dmds_extra_unmapped;
             const bool extra_complete_stock = extra_complete;
             cparams->moe_cache_mode = LLAMA_MOE_CACHE_MODE_OFF;
             cparams->moe_cache_size = SIZE_MAX;
@@ -1722,7 +1799,9 @@ static void common_params_fit_impl(
             candidate.tensor_buft_overrides = overrides.data();
             const auto cpu_buft = ggml_backend_cpu_buffer_type();
             common_fit_moe_placement best;
+            size_t best_kv_tier_unmapped = 0;
             dmds_t dmds_extra_best;
+            std::vector<size_t> dmds_extra_unmapped_best;
             size_t lo = 1;
             size_t hi = std::lower_bound(expert_layers.begin(), expert_layers.end(), max_prefix) - expert_layers.begin();
 
@@ -1749,10 +1828,11 @@ static void common_params_fit_impl(
                 apply_inkling_op_offload(candidate, cparams_cand);
                 std::vector<ggml_backend_dev_t> candidate_devs;
                 size_t cand_host_expert_bytes = 0;
+                std::vector<size_t> cand_kv_tier_unmapped;
                 dmds_t memory;
                 try {
                     memory = common_get_device_memory_data_impl(paths_model, &candidate, &cparams_cand, candidate_devs,
-                            hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, nullptr, true, &cand_host_expert_bytes);
+                            hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, nullptr, true, &cand_host_expert_bytes, &cand_kv_tier_unmapped);
                 } catch (const std::runtime_error & e) {
                     LOG_TRC("%s: cannot measure CPU expert prefix %" PRIu32 ": %s\n", __func__, n, e.what());
                     break;
@@ -1761,8 +1841,9 @@ static void common_params_fit_impl(
                     break;
                 }
                 dmds_extra.clear();
+                dmds_extra_unmapped.clear();
                 extra_complete = true;
-                add_extra_memory(memory, &candidate);
+                add_extra_memory(memory, &candidate, &cand_kv_tier_unmapped);
                 if (!extra_complete) {
                     break;
                 }
@@ -1774,7 +1855,9 @@ static void common_params_fit_impl(
 
                 const size_t free_bytes = device.free - device.mb.total();
                 best = {n, uint32_t(mid), uint32_t(expert_layers.size()), free_bytes, n_ctx_auto, cand_host_expert_bytes, hp_nex > 0};
+                best_kv_tier_unmapped = !cand_kv_tier_unmapped.empty() ? cand_kv_tier_unmapped[0] : 0;
                 dmds_extra_best = std::move(dmds_extra);
+                dmds_extra_unmapped_best = std::move(dmds_extra_unmapped);
                 hi = mid - 1;
             }
 
@@ -1789,16 +1872,21 @@ static void common_params_fit_impl(
                 disable_moe_cache();
                 moe_placement = best;
                 dmds_extra = std::move(dmds_extra_best);
+                dmds_extra_unmapped = std::move(dmds_extra_unmapped_best);
                 if (margins_verified) {
                     *margins_verified = true;
                 }
                 if (verified_free_min) {
                     *verified_free_min = best.free_bytes;
                 }
+                if (verified_full_kv_past_margin) {
+                    *verified_full_kv_past_margin = llama_kv_tier_fit_headroom(best.free_bytes, margins_s[0], best_kv_tier_unmapped);
+                }
                 return;
             }
             *cparams = cparams_stock;
             dmds_extra = dmds_extra_stock;
+            dmds_extra_unmapped = dmds_extra_unmapped_stock;
             extra_complete = extra_complete_stock;
         }
         if (fits || explicit_auto) {
@@ -3019,7 +3107,8 @@ enum common_params_fit_status common_fit_params(
         const common_fit_extra_model * extra,
         ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max, bool preset_total_margin,
         size_t * verified_free_min, size_t * extra_device_bytes, bool allow_kv_share_stepdown, common_fit_moe_mode moe_mode,
-        common_fit_moe_placement * moe_placement, bool kv_gpu_tokens_explicit, bool op_offload_explicit) {
+        common_fit_moe_placement * moe_placement, bool kv_gpu_tokens_explicit, bool op_offload_explicit,
+        size_t * verified_full_kv_past_margin) {
     const int64_t t0_us = llama_time_us();
     if (margins_verified) {
         *margins_verified = false;
@@ -3029,6 +3118,9 @@ enum common_params_fit_status common_fit_params(
     }
     if (verified_free_min) {
         *verified_free_min = 0;
+    }
+    if (verified_full_kv_past_margin) {
+        *verified_full_kv_past_margin = 0;
     }
     const std::string cur_pct_env  = common_get_env("LLAMA_ELASTIC_KV_MU_PCT");
     const std::string cur_keep_env = common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB");
@@ -3054,7 +3146,7 @@ enum common_params_fit_status common_fit_params(
     common_fit_moe_placement placement;
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit, op_offload_explicit);
+        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit, op_offload_explicit, verified_full_kv_past_margin);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_no_room & e) {
         LOG_ERR("%s: no placement fits in device memory: %s\n", __func__, e.what());

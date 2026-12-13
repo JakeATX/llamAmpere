@@ -11509,7 +11509,29 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 (b1 && (int64_t) n_tokens >= llama_b1_min_tokens()))) {
         ub_loan_end();
     }
-    if (rows == sched_reserve_tokens && !trim_packed && !sched_need_reserve) {
+    const uint32_t fit_floor = std::min(cparams.n_ubatch, std::max(llama_ub_fit_rows_cfg(), cparams.n_seq_max));
+    const bool exact_fit = ubdefault && dynamic_ubatch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && sched_cache_mode == 0 &&
+            !b1_ffn_scratch_active && !b1_layer_scratch_active && n_tokens > 0;
+    std::vector<uint32_t> pending_seq_tokens;
+    if (exact_fit && batch != nullptr && !batch->tokens.empty() && kv_tier_has_active()) {
+        pending_seq_tokens.assign(std::max<uint32_t>(1u, cparams.n_seq_max), 0u);
+        for (const auto & tok : batch->tokens) {
+            for (llama_seq_id sid : tok.seq_ids) {
+                if (sid >= 0 && (size_t) sid < pending_seq_tokens.size()) {
+                    pending_seq_tokens[(size_t) sid]++;
+                }
+            }
+        }
+    }
+    const uint32_t * seq_pend_ptr = pending_seq_tokens.empty() ? nullptr : pending_seq_tokens.data();
+    const size_t     seq_pend_n   = pending_seq_tokens.size();
+    // Dynamic Tiered KV: revalidate an existing promoted reserve (rows > fit_floor) if live free VRAM
+    // dropped below KV-tier's required headroom, so we step ub down before KV-TIER spills or shrinks Stage 3.
+    const bool kv_tier_reval = exact_fit && rows > fit_floor && kv_tier_ub_pressure(n_tokens, seq_pend_ptr, seq_pend_n);
+    if (kv_tier_reval && ub_loan_active) {
+        ub_loan_end();
+    }
+    if (rows == sched_reserve_tokens && !trim_packed && !sched_need_reserve && !kv_tier_reval) {
         if (ink_armed) {
             ink_stream_tokens += n_tokens;
         }
@@ -11550,9 +11572,6 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     // fork UBDEFAULT: size prompt rows above the boot/fit reserve exactly before allocating (free memory under the
     // 23,552 MiB card line, else the unused KV tail, else the next rung down) instead of letting the allocator
     // run into the margin or fail. Only without an expert cache (that path keeps its cache-trim borrow).
-    const uint32_t fit_floor = std::min(cparams.n_ubatch, std::max(llama_ub_fit_rows_cfg(), cparams.n_seq_max));
-    const bool exact_fit = ubdefault && dynamic_ubatch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && sched_cache_mode == 0 &&
-            !b1_ffn_scratch_active && !b1_layer_scratch_active && n_tokens > 0;
     if (ubdefault && dynamic_ubatch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && n_tokens > 512 && !ub_path_logged) {
         ub_path_logged = true;
         LLAMA_LOG_INFO("%s: dynamic ub ceiling %u: %s (expert cache mode %d)\n", __func__, cparams.n_ubatch,
@@ -11581,12 +11600,18 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     // A memo taken over a smaller used-cells bound does not cover a larger one (the masks grow with it).
     // fork (VISROT): not while a reclaimable projector is resident: the memo was measured without it (or before an
     // eviction could help), so this rung is measured again and ub_fit_rows may evict it.
-    const bool memo_hit = exact_fit && want == ub_memo_want && ggml_time_us() - ub_memo_us < 60ll * 1000 * 1000 &&
-            (ub_memo_bound == 0 || (ub_bound_next != 0 && ub_bound_next <= ub_memo_bound)) && !vram_reclaim_held();
+    // Dynamic Tiered KV: whenever a promoted memo (ub_memo_rows > fit_floor) would change the current reserve
+    // (e.g. stepping back up from floor) or live free VRAM is under KV-tier pressure, remeasure in ub_fit_rows().
+    bool memo_hit = exact_fit && want == ub_memo_want && ggml_time_us() - ub_memo_us < 60ll * 1000 * 1000 &&
+            (ub_memo_bound == 0 || (ub_bound_next != 0 && ub_bound_next <= ub_memo_bound)) && !vram_reclaim_held() && !kv_tier_reval;
+    if (memo_hit && !llama_kv_tier_ub_memo_reuse_ok(
+                ub_memo_rows, fit_floor, sched_reserve_tokens, kv_tier_has_active(), kv_tier_ub_pressure(n_tokens, seq_pend_ptr, seq_pend_n))) {
+        memo_hit = false;
+    }
     if (memo_hit) {
         rows = ub_memo_rows;
     } else if (exact_fit && rows > fit_floor) {
-        rows = ub_fit_rows(rows, fit_floor, n_tokens, alone);
+        rows = ub_fit_rows(rows, fit_floor, n_tokens, alone, seq_pend_ptr, seq_pend_n);
     }
     // fork (VISROT, log only): the prompt ubatch chosen and whether the projector is on the card (one line per change)
     if (vram_reclaim_cb != nullptr && exact_fit && n_tokens > 512) {
@@ -11601,8 +11626,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     if (rows <= fit_floor) {
         ub_bound_next_cache = nullptr; // the fit rows keep the whole-cache reserve, as at boot
         ub_bound_next = 0;
+        ub_kv_tier_protect_full_devs.clear();
     }
-    if (ubdefault && rows == sched_reserve_tokens && !trim_packed && !sched_need_reserve) {
+    if (ubdefault && rows == sched_reserve_tokens && !trim_packed && !sched_need_reserve && !kv_tier_reval) {
         // the current reserve stays: keep its bound
         ub_bound_next_cache = ub_bound_cache;
         ub_bound_next = ub_bound_cells;
@@ -11676,7 +11702,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             rows = llama_ub_step_next(rows, floor, fine);
             if (!ubdefault || sched_cache_mode != 0) { dynamic_ubatch_rows = rows; }
             if (exact_fit && rows > fit_floor) {
-                rows = ub_fit_rows(rows, fit_floor, n_tokens, alone);
+                rows = ub_fit_rows(rows, fit_floor, n_tokens, alone, seq_pend_ptr, seq_pend_n);
             }
             if (rows <= fit_floor) {
                 ub_bound_next_cache = nullptr;
@@ -12437,13 +12463,98 @@ void llama_context::ink_loan_shrink(const char * why) {
             moe_cache->size()/1048576.0, why, (ggml_time_us() - t0)/1000.0, ok ? "" : ", refill failed (retried)");
 }
 
+bool llama_context::kv_tier_has_active() const {
+    if (!memory) {
+        return false;
+    }
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        if (backend_ptrs[i] == backend_tsplit_sampler) { continue; }
+        auto dev = ggml_backend_get_device(backend_ptrs[i]);
+        if (!dev) { continue; }
+        const auto dtype = ggml_backend_dev_type(dev);
+        if (dtype != GGML_BACKEND_DEVICE_TYPE_GPU && dtype != GGML_BACKEND_DEVICE_TYPE_META) { continue; }
+        size_t full_req = 0, min_req = 0;
+        bool s1 = false;
+        if (memory->kv_tier_ub_headroom(dev, 0u, nullptr, 0, &full_req, &min_req, &s1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool llama_context::kv_tier_ub_pressure(uint32_t pending_tokens, const uint32_t * seq_pending, size_t n_seq_pending) const {
+    if (!memory) {
+        return false;
+    }
+    constexpr size_t k_kv_tier_pool_cushion = size_t(192) << 20;
+    std::vector<llama_kv_tier_ub_card_state> cards;
+    auto push_phys = [&](ggml_backend_dev_t pdev) {
+        if (!pdev || ggml_backend_dev_type(pdev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return;
+        }
+        size_t full_req = 0, min_req = 0;
+        bool s1 = false;
+        if (!memory->kv_tier_ub_headroom(pdev, pending_tokens, seq_pending, n_seq_pending, &full_req, &min_req, &s1)) {
+            return;
+        }
+        size_t free_now = 0, total_now = 0;
+        ggml_backend_dev_memory(pdev, &free_now, &total_now);
+        cards.push_back({ static_cast<const void *>(pdev), free_now, full_req, min_req, s1 });
+    };
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        if (backend_ptrs[i] == backend_tsplit_sampler) { continue; }
+        auto dev = ggml_backend_get_device(backend_ptrs[i]);
+        if (!dev) { continue; }
+        const auto dtype = ggml_backend_dev_type(dev);
+        if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            push_phys(dev);
+        } else if (dtype == GGML_BACKEND_DEVICE_TYPE_META) {
+            const size_t n_sub = ggml_backend_meta_dev_n_devs(dev);
+            for (size_t j = 0; j < n_sub; ++j) {
+                push_phys(ggml_backend_meta_dev_simple_dev(dev, j));
+            }
+        }
+    }
+    return llama_kv_tier_ub_any_card_pressure(cards, ub_kv_tier_protect_full_devs, k_kv_tier_pool_cushion);
+}
+
 // fork UBDEFAULT: pick the prompt rows for this reserve. Each rung from `rows` down to `floor` is sized with the
 // real graph (no allocation). It is taken when the compute fits in free memory under the 23,552 MiB card line
 // (plus 128 MiB for kernel temporaries, the same headroom the turn-scratch borrow uses), or when the whole GPU
 // compute buffer fits in the unused tail of the KV cache (ub_loan_begin). Otherwise the next rung down is tried.
-uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens, bool allow_loan) {
+uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens, bool allow_loan,
+        const uint32_t * seq_pending, size_t n_seq_pending) {
     if (!memory || model.no_alloc()) {
         return rows;
+    }
+    // Check for active Stage 1 Dynamic Tiered KV and measure the floor with the whole-cache bound
+    // (matching actual floor allocation when rows <= fit_floor) BEFORE activating llama_kv_reserve_bound!
+    bool kv_tier_any_stage1 = false;
+    std::vector<size_t> kv_tier_floor_sizes;
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        if (backend_ptrs[i] == backend_tsplit_sampler) { continue; }
+        auto dev = ggml_backend_get_device(backend_ptrs[i]);
+        if (!dev) { continue; }
+        const auto dtype = ggml_backend_dev_type(dev);
+        if (dtype != GGML_BACKEND_DEVICE_TYPE_GPU && dtype != GGML_BACKEND_DEVICE_TYPE_META) { continue; }
+        size_t full_req = 0, min_req = 0;
+        bool s1 = false;
+        if (memory->kv_tier_ub_headroom(dev, n_tokens, seq_pending, n_seq_pending, &full_req, &min_req, &s1)) {
+            kv_tier_any_stage1 = kv_tier_any_stage1 || s1;
+        }
+    }
+    const bool tight = (mtp_prefill_async || mtp_reserve_tight) && !cparams.embeddings &&
+            (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
+    if (kv_tier_any_stage1 && rows > floor) {
+        auto mctx_floor = memory->init_full();
+        if (mctx_floor) {
+            gf_res_reserve.reset(new llm_graph_result(graph_max_nodes(rows)));
+            kv_tier_floor_sizes.assign(backend_ptrs.size(), 0);
+            const uint32_t floor_outputs = tight ? 0 : std::min(floor, ubloan_outputs_max());
+            if (!graph_reserve(floor, cparams.n_seq_max, floor_outputs, mctx_floor.get(), true, kv_tier_floor_sizes.data())) {
+                kv_tier_floor_sizes.clear();
+            }
+        }
     }
     llama_kv_reserve_bound bound(ub_bound_next ? ub_bound_next_cache : nullptr, ub_bound_next);
     auto mctx = memory->init_full();
@@ -12480,8 +12591,6 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     }
     // a helper whose reserve could not be measured keeps the plain path
     const bool peer_known = !peer_loan || ub_peer_need.size() == backend_ptrs.size();
-    const bool tight = (mtp_prefill_async || mtp_reserve_tight) && !cparams.embeddings &&
-            (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
     const uint32_t first = rows;
     // fork (UBSTEP): LLAMA_UB_STEP_FINE=1 tops a short KV loan up with owned chunks and tries 3072/1536/768 rungs
     const bool step_fine = llama_ub_step_fine_on();
@@ -12496,8 +12605,13 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     const uint32_t ub_shown = step_fine && cparams.n_ubatch > first ? cparams.n_ubatch : first;
     const char * last_why = nullptr;    // last loan decline (log only)
     // gf_res_reserve was sized for the last reserve (512 rows at boot); several arches budget nodes per row.
-    gf_res_reserve.reset(new llm_graph_result(graph_max_nodes(rows)));
+    if (kv_tier_floor_sizes.empty()) {
+        gf_res_reserve.reset(new llm_graph_result(graph_max_nodes(rows)));
+    }
     std::vector<size_t> sizes(backend_ptrs.size());
+    auto sat_add_sz = [](size_t a, size_t b) -> size_t {
+        return a > SIZE_MAX - b ? SIZE_MAX : (a + b);
+    };
     // fork (PLOAN): the kept bank pages count as free; a rung that fits only with them gets them lent too
     size_t ploan_kept = llama_ink_ploan_on() && moe_cache && moe_cache->partial() ? moe_cache->kept_bytes() : 0;
     bool trimmed_peer = false;
@@ -12508,6 +12622,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
         auto * gf = graph_reserve(rows, cparams.n_seq_max, outputs, mctx.get(), true, sizes.data());
         bool fits = gf != nullptr;
         bool fits_owned = fits;
+        std::vector<ggml_backend_dev_t> rung_protect_full_devs;
         size_t gpu = SIZE_MAX;
         int n_gpu = 0;
         size_t need_mib = 0, free_mib = 0;
@@ -12516,13 +12631,16 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
         for (size_t i = 0; gf && i < backend_ptrs.size(); ++i) {
             if (backend_ptrs[i] == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
             auto dev = ggml_backend_get_device(backend_ptrs[i]);
-            if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            if (!dev) { continue; }
+            const auto dtype = ggml_backend_dev_type(dev);
+            if (dtype != GGML_BACKEND_DEVICE_TYPE_GPU && dtype != GGML_BACKEND_DEVICE_TYPE_META) {
                 continue;
             }
-            ++n_gpu;
-            gpu = i;
-            size_t free = 0, total = 0;
-            ggml_backend_dev_memory(dev, &free, &total);
+            const bool is_meta = (dtype == GGML_BACKEND_DEVICE_TYPE_META);
+            const size_t n_phys = is_meta ? ggml_backend_meta_dev_n_devs(dev) : 1u;
+            if (n_phys == 0) {
+                continue;
+            }
             const size_t card_limit = (size_t) 23552 << 20;
             size_t ink_pool_extra = 0;
             if (ink_stream && ink_stream->armed()) {
@@ -12532,39 +12650,77 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                 const double per_row = 1.25 * 4.0 * hp.n_expert_used_max() * (hp.n_embd + 3.0 * ff_max);
                 ink_pool_extra = (size_t) (per_row * rows);
             }
-            size_t headroom = std::max<size_t>(256u << 20, total > card_limit ? total - card_limit + (192u << 20) : 0);
-            if (total > 0 && total < ((size_t) 20u << 30)) {
-                // On small cards (<20 GB), preserve the fit's verified free margin plus pool/graph cushion
-                // so higher dynamic ub rungs stay within headed/headless card caps.
-                // When INKSTREAM is armed, ink_pool_extra already accounts for routed activation scratch.
-                const uint32_t slack_mib = (ink_stream && ink_stream->armed()) ? 192u : 320u;
-                const size_t fit_guard = ((size_t) cparams.fit_margin_free_mib + slack_mib) << 20;
-                headroom = std::max<size_t>(headroom, std::max<size_t>((size_t) 384u << 20, fit_guard));
+            size_t floor_ink_extra = 0;
+            if (ink_stream && ink_stream->armed() && rows > 0) {
+                floor_ink_extra = (size_t) ((double) ink_pool_extra * ((double) floor / (double) rows));
             }
-            headroom += ink_pool_extra;
             // Account for mtp_hidden handoff staging growth outside the compute graph so dynamic ub rungs
             // stay strictly <= GPU total - 1,024 MiB (eliminating +9/+15 MiB overshoots at cliff edges).
             size_t handoff_growth = 0;
+            size_t floor_handoff  = 0;
             if (mtp_hidden.ring && ubatch_rows_cb && !mtp_ingraph.active && dev == model.dev_output()) {
-                const size_t hb = GGML_PAD(((size_t) rows + 1) * model.hparams.n_embd_nextn() * sizeof(float), 2u << 20);
                 const size_t cur_hb = mtp_hidden.buf ? ggml_backend_buffer_get_size(mtp_hidden.buf.get()) : 0;
+                const size_t hb = GGML_PAD(((size_t) rows + 1) * model.hparams.n_embd_nextn() * sizeof(float), 2u << 20);
                 handoff_growth = hb > cur_hb ? hb - cur_hb : 0;
+                const size_t fhb = GGML_PAD(((size_t) floor + 1) * model.hparams.n_embd_nextn() * sizeof(float), 2u << 20);
+                floor_handoff = fhb > cur_hb ? fhb - cur_hb : 0;
             }
-            // The current compute buffer is released before the new one is allocated.
-            const size_t held = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
-            const size_t avail = free + held + ploan_kept;
-            need_mib = std::max(need_mib, (sizes[i] + handoff_growth + headroom) >> 20);
-            free_mib = avail >> 20;
-            fits = fits && sizes[i] + handoff_growth + headroom <= avail;
-            fits_owned = fits_owned && sizes[i] + handoff_growth + headroom <= avail - ploan_kept;
-            // A loan moves only the graph buffer; pool temporaries still need the headroom in free memory.
-            // UBPEER: so does the MTP helper's own compute buffer (it cannot share the lent one).
-            // fork (Q4ARCH-G4): also account for mtp_hidden handoff staging above ub_peer_need's 64 MiB pad so peak stays <= 23,552 MiB.
-            const size_t handoff_extra = (q4_mtp_ub && handoff_growth > (64u << 20)) ? handoff_growth - (64u << 20) : 0;
-            const size_t peer_need = (peer_loan && peer_known ? ub_peer_need[i] : 0) + handoff_extra;
-            head_ok = head_ok && headroom + peer_need <= avail;
-            loan_avail = avail > peer_need ? avail - peer_need : 0;
-            loan_headroom = headroom;
+            // The current compute buffer is released before the new one is allocated (borrowed KV-tail views
+            // belong to the KV cache, not reclaimable free VRAM).
+            // For Meta devices, ggml_backend_sched_get_buffer_size and sizes[i] are per-card max slice sizes.
+            const size_t held = ub_loan_active ? 0 : ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+            for (size_t p = 0; p < n_phys; ++p) {
+                ggml_backend_dev_t pdev = is_meta ? ggml_backend_meta_dev_simple_dev(dev, p) : dev;
+                if (!pdev || ggml_backend_dev_type(pdev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    continue;
+                }
+                ++n_gpu;
+                if (!is_meta) {
+                    gpu = i;
+                }
+                size_t free = 0, total = 0;
+                ggml_backend_dev_memory(pdev, &free, &total);
+                size_t headroom = std::max<size_t>(256u << 20, total > card_limit ? total - card_limit + (192u << 20) : 0);
+                if (total > 0 && total < ((size_t) 20u << 30)) {
+                    // On small cards (<20 GB), preserve the fit's verified free margin plus pool/graph cushion
+                    // so higher dynamic ub rungs stay within headed/headless card caps.
+                    // When INKSTREAM is armed, ink_pool_extra already accounts for routed activation scratch.
+                    const uint32_t slack_mib = (ink_stream && ink_stream->armed()) ? 192u : 320u;
+                    const size_t fit_guard = ((size_t) cparams.fit_margin_free_mib + slack_mib) << 20;
+                    headroom = std::max<size_t>(headroom, std::max<size_t>((size_t) 384u << 20, fit_guard));
+                }
+                const size_t avail = sat_add_sz(sat_add_sz(free, held), ploan_kept);
+                if (rows > floor) {
+                    size_t full_req = 0, min_req = 0;
+                    bool s1 = false;
+                    if (memory->kv_tier_ub_headroom(pdev, n_tokens, seq_pending, n_seq_pending, &full_req, &min_req, &s1)) {
+                        constexpr size_t k_kv_tier_pool_cushion = size_t(192) << 20;
+                        const auto sel = llama_kv_tier_ub_select_headroom(
+                                full_req, min_req, k_kv_tier_pool_cushion, headroom,
+                                kv_tier_floor_sizes.empty() ? 0 : kv_tier_floor_sizes[i],
+                                sat_add_sz(floor_handoff, floor_ink_extra),
+                                avail, !kv_tier_floor_sizes.empty());
+                        headroom = std::max(headroom, sel.tier_headroom_bytes);
+                        if (sel.protect_full_stage1) {
+                            rung_protect_full_devs.push_back(pdev);
+                        }
+                    }
+                }
+                headroom = sat_add_sz(headroom, ink_pool_extra);
+                const size_t total_need = sat_add_sz(sat_add_sz(sizes[i], handoff_growth), headroom);
+                need_mib = std::max(need_mib, total_need >> 20);
+                free_mib = (n_gpu == 1) ? (avail >> 20) : std::min(free_mib, avail >> 20);
+                fits = fits && total_need <= avail;
+                fits_owned = fits_owned && total_need <= avail - ploan_kept;
+                // A loan moves only the graph buffer; pool temporaries still need the headroom in free memory.
+                // UBPEER: so does the MTP helper's own compute buffer (it cannot share the lent one).
+                // fork (Q4ARCH-G4): also account for mtp_hidden handoff staging above ub_peer_need's 64 MiB pad so peak stays <= 23,552 MiB.
+                const size_t handoff_extra = (q4_mtp_ub && handoff_growth > (64u << 20)) ? handoff_growth - (64u << 20) : 0;
+                const size_t peer_need = (peer_loan && peer_known ? ub_peer_need[i] : 0) + handoff_extra;
+                head_ok = head_ok && headroom + peer_need <= avail;
+                loan_avail = avail > peer_need ? avail - peer_need : 0;
+                loan_headroom = headroom;
+            }
         }
         if (rows == first) {
             first_need_mib = need_mib;
@@ -12586,6 +12742,11 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             if (ploan_kept > 0 && !fits_owned) {
                 ink_ploan_give_back("the exact-fit rung needs them");
             }
+            if (rows > floor) {
+                ub_kv_tier_protect_full_devs = std::move(rung_protect_full_devs);
+            } else {
+                ub_kv_tier_protect_full_devs.clear();
+            }
             return rows;
         }
         // The floor is the boot reserve size: it always fits in owned memory, never lend for it.
@@ -12597,6 +12758,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                         "free %zu MiB; last KV loan decline: %s)\n", __func__, ub_shown, floor, first, first_need_mib, free_mib,
                         last_why ? last_why : "none");
             }
+            ub_kv_tier_protect_full_devs.clear();
             return floor;
         }
         // Once per fit on a single GPU, detach peer caches and trim unused CUDA pool before stepping down ub
@@ -12632,20 +12794,25 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                 continue;
             }
         }
-        if (gf && loan_ok && peer_known && head_ok && n_gpu == 1 && ploan_kept > 0) {
+        if (gf && loan_ok && peer_known && head_ok && llama_kv_tier_ub_can_loan_gpu(n_gpu, gpu) && ploan_kept > 0) {
             // fork (PLOAN): the KV-tail loan's pool temporaries need the kept pages free, as with the whole cache lent
             ink_ploan_give_back("the KV-tail loan needs them");
             ploan_kept = 0;
         }
         const char * why = loan_off_why ? loan_off_why : !gf ? "graph reserve failed" : !head_ok ? "headroom above free memory" :
-                n_gpu != 1 ? "not exactly one GPU" : nullptr;
+                !llama_kv_tier_ub_can_loan_gpu(n_gpu, gpu) ? "not a single non-Meta GPU" : nullptr;
         // fork (UBSTEP): owned chunks may top the loan up to free memory minus the headroom
         const size_t owned_budget = (step_fine || q4_mtp_ub) && loan_avail > loan_headroom ? loan_avail - loan_headroom : 0;
-        if (gf && loan_ok && peer_known && head_ok && n_gpu == 1 && ub_loan_begin(rows, n_tokens, gpu, sizes[gpu], gf, owned_budget, &why)) {
+        if (gf && loan_ok && peer_known && head_ok && llama_kv_tier_ub_can_loan_gpu(n_gpu, gpu) && ub_loan_begin(rows, n_tokens, gpu, sizes[gpu], gf, owned_budget, &why)) {
             if (rows != first && (ub_warn_first != first || ub_warn_rows != rows)) { // log only
                 ub_warn_first = first; ub_warn_rows = rows;
                 LLAMA_LOG_WARN("%s: -ub %u not honored: prompt ubatch %u rows in the KV loan (%u rows need %zu MiB incl. headroom, free %zu MiB; last decline: %s)\n",
                         __func__, ub_shown, rows, first, first_need_mib, free_mib, last_why ? last_why : "none");
+            }
+            if (rows > floor) {
+                ub_kv_tier_protect_full_devs = std::move(rung_protect_full_devs);
+            } else {
+                ub_kv_tier_protect_full_devs.clear();
             }
             return rows;
         }
@@ -21938,6 +22105,14 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
 
 llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
     return ctx->memory_breakdown();
+}
+
+std::map<ggml_backend_buffer_type_t, size_t> llama_context::kv_tier_unmapped_growth() const {
+    return memory ? memory->kv_tier_unmapped_growth() : std::map<ggml_backend_buffer_type_t, size_t>{};
+}
+
+std::map<ggml_backend_buffer_type_t, size_t> llama_get_kv_tier_unmapped_growth(const struct llama_context * ctx) {
+    return ctx ? ctx->kv_tier_unmapped_growth() : std::map<ggml_backend_buffer_type_t, size_t>{};
 }
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {

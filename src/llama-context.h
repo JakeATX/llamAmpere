@@ -405,6 +405,7 @@ struct llama_context {
     void perf_print_gdn_state_dst(const char * fn) const;
 
     llama_memory_breakdown memory_breakdown() const;
+    std::map<ggml_backend_buffer_type_t, size_t> kv_tier_unmapped_growth() const;
 
     //
     // training
@@ -1076,6 +1077,9 @@ private:
     uint32_t ub_bound_cells = 0, ub_bound_next = 0;
     uint32_t ub_memo_want = 0, ub_memo_rows = 0, ub_memo_bound = 0; // last exact fit that stepped down (want -> rows)
     int64_t ub_memo_us = 0;
+    std::vector<ggml_backend_dev_t> ub_kv_tier_protect_full_devs; // physical GPUs where current promoted ub protects full Stage 1 KV
+    bool kv_tier_has_active() const;
+    bool kv_tier_ub_pressure(uint32_t pending_tokens, const uint32_t * seq_pending = nullptr, size_t n_seq_pending = 0) const;
     // fork (VISROT): caller GPU memory (a resident vision projector) ub_fit_rows may evict before stepping down
     llama_vram_reclaim_cb vram_reclaim_cb = nullptr;
     void * vram_reclaim_ud = nullptr;
@@ -1094,7 +1098,8 @@ private:
             size_t bytes, size_t largest, uint32_t guard, size_t owned_budget, const char ** why,
             size_t max_chunks = 16, size_t slack = 0, llama_kv_cache * peer_cache = nullptr, bool q4_mix_fill = false);
     void ub_loan_end();
-    uint32_t ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens, bool allow_loan = true);
+    uint32_t ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens, bool allow_loan = true,
+            const uint32_t * seq_pending = nullptr, size_t n_seq_pending = 0);
     // fork (UBPEER): an MTP helper that shares this context's compute cannot use a lent (KV-tail) buffer, so during the
     // loan it allocates its own compute buffer; its reserve size per backend, measured once (0 = not measured yet)
     std::vector<size_t> ub_peer_need;

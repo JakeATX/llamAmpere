@@ -1678,6 +1678,17 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
                 CHECK(p.extend_s2_vmm(buf, 40, nullptr));
                 CHECK(p.get_stats(buf, &st));
                 CHECK(st.mapped_groups == 40);
+                // Live runtime repacked Stage 2 ub_headroom_bytes() check: growing 40 -> n_records MUST add >0 VMM growth delta!
+                {
+                    llama_kv_tier_runtime rt_s2;
+                    CHECK(rt_s2.attach(p.dev, buf, spec, 1, n_records, 40));
+                    size_t s2_full_0 = 0, s2_min_0 = 0, s2_full_1 = 0, s2_min_1 = 0;
+                    bool s2_s1_0 = true, s2_s1_1 = true;
+                    CHECK(rt_s2.ub_headroom_bytes(p.dev, 128, 4096, 0, 40, 40, &s2_full_0, &s2_min_0, &s2_s1_0));
+                    CHECK(rt_s2.ub_headroom_bytes(p.dev, 128, 4096, 0, 40, n_records, &s2_full_1, &s2_min_1, &s2_s1_1));
+                    CHECK(!s2_s1_0 && !s2_s1_1 && s2_full_0 == 0 && s2_full_1 == 0);
+                    CHECK(s2_min_1 > s2_min_0);
+                }
                 // Re-test B4 dirty reseal on record 0 in this fresh Stage 2!
                 CHECK(!p.step(buf, 16 * spec.record_stride, 32, false, nullptr));
                 CHECK(p.test_seal(buf, t, 0, resealed_rec0.data()));
@@ -2857,6 +2868,451 @@ static void test_cuda_chunked_64m_boundary(const cuda_tier_procs & p) {
             double(st.pinned_host_bytes) / double(MiB), st.chunked_pin ? 1 : 0, boundary_rec, steps);
 }
 
+static void test_ub_headroom_and_stage1_priority() {
+    printf("[A7] Dynamic ub headroom protection, fit headroom, revalidation, Meta 2-card, and 8/10/12/16/24 GB caps\n");
+    constexpr int64_t total_24g  = 24111ll * MiB;
+    constexpr int64_t rec_bytes  = 8ll * 140288ll; // 8 full-attn layers * 4 KV heads * 128-cell SJ-KVaRN 4/4 record
+    constexpr int64_t n_recs_262 = 1980;           // ~262K ctx (~2,157 MiB body)
+    constexpr int64_t mapped_16k = 144ll * MiB;    // 128 boot groups
+    constexpr int64_t peak_extra = 540ll * MiB;
+    constexpr size_t  cushion    = size_t(192) << 20;
+    constexpr size_t  base_24g   = size_t(751) << 20; // 24111 - 23552 + 192 MiB
+    constexpr size_t  comp_512   = size_t(700) << 20;
+    constexpr size_t  comp_1024  = size_t(1300) << 20;
+    constexpr size_t  comp_2048  = size_t(2650) << 20;
+
+    // 1. Boot-time fit_headroom (llama_kv_tier_fit_headroom):
+    //    - 5.4 bpw @ 262K: 4,646 boot free, 1,024 margin, 2,016 unmapped -> 1,606 MiB (< 3,072 => ub 1024)
+    //    - 4.4 bpw @ 262K: 7,684 boot free, 1,024 margin, 2,016 unmapped -> 4,644 MiB (>= 3,072 => ub 2048 kept!)
+    //    - 4.4 bpw @ 1M (genuinely tiered: unmapped 8,500 > raw 6,660): deducts 1,024 floor reserve -> 5,636 MiB (>= 3,072 => ub 2048 ceiling kept!)
+    //    - 5.4 bpw @ 1M (genuinely tiered: unmapped 8,500 > raw 3,622): deducts 1,024 floor reserve -> 2,598 MiB (< 3,072 => ub 1024)
+    {
+        const size_t margin = size_t(1024) << 20;
+        const size_t unmap_262 = size_t(2016) << 20;
+        const size_t unmap_1m  = size_t(8500) << 20;
+        CHECK(llama_kv_tier_fit_headroom(size_t(4646) << 20, margin, unmap_262) == (size_t(1606) << 20));
+        CHECK(llama_kv_tier_fit_headroom(size_t(7684) << 20, margin, unmap_262) == (size_t(4644) << 20));
+        CHECK(llama_kv_tier_fit_headroom(size_t(7684) << 20, margin, unmap_1m)  == (size_t(5636) << 20));
+        CHECK(llama_kv_tier_fit_headroom(size_t(4646) << 20, margin, unmap_1m)  == (size_t(2598) << 20));
+        CHECK(llama_kv_tier_fit_headroom(size_t(4646) << 20, margin, 0)         == (size_t(3622) << 20));
+        CHECK(llama_kv_tier_fit_headroom(size_t(1024) << 20, margin, unmap_262) == 0);
+    }
+
+    // 2. 24 GB Stage 1 @ 262K: decision-level ub_select_headroom + llama_kv_tier_step consistency
+    {
+        llama_kv_tier_ub_headroom_in in;
+        in.stage                    = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+        in.total_vram_bytes         = total_24g;
+        in.baseline_free_bytes      = 4600ll * MiB;
+        in.reserve_bytes            = 1024ll * MiB;
+        in.hysteresis_bytes         = 256ll * MiB;
+        in.total_records            = n_recs_262;
+        in.record_cells             = 128;
+        in.record_bytes_total       = rec_bytes;
+        in.n_layers                 = 8;
+        in.vmm_page_bytes           = 2ll * MiB;
+        in.vmm_mapped_bytes         = mapped_16k;
+        in.vmm_page_rounding_bytes  = 8ll * MiB;
+        in.cutover_peak_extra_bytes = peak_extra;
+        in.next_vmm_growth_bytes    = 16ll * MiB;
+        in.projected_growth_bytes   = 16ll * MiB;
+        in.n_sealed_records         = 128;
+        in.in_place_codec           = false;
+
+        const auto out = llama_kv_tier_ub_headroom(in);
+        CHECK(out.eff_reserve_bytes == 1024ll * MiB);
+        CHECK(out.max_remaining_vmm_bytes > 1950ll * MiB && out.max_remaining_vmm_bytes < 2100ll * MiB);
+        // R2-H2: min_headroom MUST include next_vmm_growth (16 MiB) + peak_extra (540 MiB) + repacked_runway (>= 256 MiB)
+        // matching llama_kv_tier_step() proactive_growth exact trigger (>= 1,836 MiB)!
+        CHECK(out.min_headroom_bytes >= 1024ll * MiB + peak_extra + 16ll * MiB + 256ll * MiB);
+        CHECK(out.full_stage1_headroom_bytes == 1024ll * MiB + out.max_remaining_vmm_bytes);
+
+        // R5-H2 regression check: shared Stage 1 logical growth helper parity with evaluate()!
+        // With 100 sealed, 100 last_sealed, 128 mapped (clamped_need=128), 0 VMM growth:
+        // logical growth MUST equal (128 - 100) * rec_bytes = 28 * rec_bytes (matching evaluate()), NOT 0!
+        CHECK(llama_kv_tier_stage1_logical_growth(100u, 100u, 128u, rec_bytes, 0) == 28ll * rec_bytes);
+        // With delta_sealed = 32 > pending_recs = 0: logical growth MUST equal 32 * rec_bytes!
+        CHECK(llama_kv_tier_stage1_logical_growth(132u, 100u, 132u, rec_bytes, 0) == 32ll * rec_bytes);
+        // With 0 sealed, 0 last_sealed, 0 clamped_need, 0 VMM growth: logical growth == 0!
+        CHECK(llama_kv_tier_stage1_logical_growth(0u, 0u, 0u, rec_bytes, 0) == 0);
+
+        // R5-H1 regression check: per-stream batch pending token allocator skips inactive streams!
+        {
+            const std::vector<uint32_t> s2s = { 0u, 1u, 2u, 3u };
+            const std::vector<uint32_t> sn  = { 10000u, 50000u, 0u, 0u };
+            // Batch targeting ONLY seq 0 (2048 tokens): streams 1..3 MUST receive 0 tokens!
+            const uint32_t seq_p[4] = { 2048u, 0u, 0u, 0u };
+            const auto sp = llama_kv_tier_stream_pending_tokens(4u, s2s, sn, 2048u, seq_p, 4);
+            CHECK(sp.size() == 4 && sp[0] == 2048u && sp[1] == 0u && sp[2] == 0u && sp[3] == 0u);
+            // Fallback (seq_pending == nullptr): assigns pending_tokens ONLY to single stream with max N (stream 1), NOT all 4!
+            const auto fb = llama_kv_tier_stream_pending_tokens(4u, s2s, sn, 2048u, nullptr, 0);
+            CHECK(fb.size() == 4 && fb[0] == 0u && fb[1] == 2048u && fb[2] == 0u && fb[3] == 0u);
+        }
+
+        // R3-M1: With 0 sealed records, llama_kv_tier_step() does NOT charge repacked_runway -> neither may ub_headroom!
+        auto in_zero_sealed = in;
+        in_zero_sealed.n_sealed_records = 0;
+        const auto out_z = llama_kv_tier_ub_headroom(in_zero_sealed);
+        CHECK(out_z.min_headroom_bytes == 1024ll * MiB + peak_extra + 16ll * MiB);
+
+        // R3-M1: Near-full Stage 1 (max_remaining_vmm = 100 MiB < proactive_slack 812 MiB):
+        // when full_stage1 fits at floor, select_headroom & should_revalidate MUST use full_stage1 (~1,280 MiB),
+        // NOT min_headroom (~1,836 MiB), matching llama_kv_tier_step() suppressing proactive charges!
+        auto in_near_full = in;
+        in_near_full.vmm_mapped_bytes = in.total_records * in.record_bytes_total - 80ll * MiB;
+        const auto out_nf = llama_kv_tier_ub_headroom(in_near_full);
+        CHECK(out_nf.full_stage1_headroom_bytes < out_nf.min_headroom_bytes);
+        const auto sel_nf = llama_kv_tier_ub_select_headroom(
+                size_t(out_nf.full_stage1_headroom_bytes), size_t(out_nf.min_headroom_bytes), cushion,
+                base_24g, comp_512, 0, size_t(2800) << 20, true);
+        CHECK(sel_nf.protect_full_stage1);
+        CHECK(sel_nf.tier_headroom_bytes == size_t(out_nf.full_stage1_headroom_bytes) + cushion);
+        CHECK(!llama_kv_tier_ub_should_revalidate(
+                size_t(1600) << 20, size_t(out_nf.full_stage1_headroom_bytes), size_t(out_nf.min_headroom_bytes), true, true, cushion));
+
+        // 5.4 bpw (~5,300 MiB avail): select_headroom protects full Stage 1 -> ub 2048 rejected, ub 1024 accepted!
+        constexpr size_t avail_54 = size_t(5300) << 20;
+        const auto sel_54 = llama_kv_tier_ub_select_headroom(
+                size_t(out.full_stage1_headroom_bytes), size_t(out.min_headroom_bytes), cushion,
+                base_24g, comp_512, 0, avail_54, true);
+        CHECK(sel_54.protect_full_stage1);
+        CHECK(comp_2048 + std::max(base_24g, sel_54.tier_headroom_bytes) >  avail_54);
+        CHECK(comp_1024 + std::max(base_24g, sel_54.tier_headroom_bytes) <= avail_54);
+
+        // H3 regression check (floor stays Stage 1 even when avail < comp_512 + full + cushion!):
+        // avail = 3,800 MiB, floor = 700 MiB, promoted = 2,000 MiB:
+        // floor leaves 3,100 MiB >= full_stage1 (~3,061 MiB) -> protect_full_stage1 MUST be true so promoted 2,000 MiB is REJECTED!
+        constexpr size_t avail_tight = size_t(3800) << 20;
+        constexpr size_t comp_prom   = size_t(2000) << 20;
+        const auto sel_tight = llama_kv_tier_ub_select_headroom(
+                size_t(out.full_stage1_headroom_bytes), size_t(out.min_headroom_bytes), cushion,
+                base_24g, comp_512, 0, avail_tight, true);
+        CHECK(sel_tight.protect_full_stage1);
+        CHECK(comp_prom + std::max(base_24g, sel_tight.tier_headroom_bytes) > avail_tight);
+
+        // Confirm llama_kv_tier_step stays in Stage 1 (ACT_NONE) at floor (3,100 MiB free),
+        // whereas letting comp_prom through (1,800 MiB free) WOULD have spilled (ACT_BEGIN_CUTOVER)!
+        llama_kv_tier_step_in sin;
+        sin.stage                    = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+        sin.total_vram_bytes         = total_24g;
+        sin.baseline_free_bytes      = in.baseline_free_bytes;
+        sin.reserve_bytes            = in.reserve_bytes;
+        sin.hysteresis_bytes         = in.hysteresis_bytes;
+        sin.host_avail_bytes         = 32ll * GiB;
+        sin.total_records            = n_recs_262;
+        sin.n_sealed_records         = 128;
+        sin.next_needed_records      = 144;
+        sin.record_bytes_total       = rec_bytes;
+        sin.unit_cells               = 16;
+        sin.unit_slot_bytes_total    = 8ll * 4ll * 4192ll;
+        sin.n_layers                 = 8;
+        sin.vmm_mapped_bytes         = mapped_16k;
+        sin.vmm_page_rounding_bytes  = 8ll * MiB;
+        sin.cutover_peak_extra_bytes = peak_extra;
+        sin.next_vmm_growth_bytes    = 16ll * MiB;
+
+        sin.free_vram_bytes = int64_t(avail_54 - comp_1024);
+        CHECK(llama_kv_tier_step(sin).action == LLAMA_KV_TIER_ACT_NONE);
+        sin.free_vram_bytes = int64_t(avail_tight - comp_512);
+        CHECK(llama_kv_tier_step(sin).action == LLAMA_KV_TIER_ACT_NONE);
+        sin.free_vram_bytes = int64_t(avail_tight - comp_prom);
+        CHECK(llama_kv_tier_step(sin).action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+
+        // 4.4 bpw (~8,100 MiB avail): ub 2048 STILL fits full Stage 1 -> zero regression!
+        constexpr size_t avail_44 = size_t(8100) << 20;
+        const auto sel_44 = llama_kv_tier_ub_select_headroom(
+                size_t(out.full_stage1_headroom_bytes), size_t(out.min_headroom_bytes), cushion,
+                base_24g, comp_512, 0, avail_44, true);
+        CHECK(sel_44.protect_full_stage1);
+        CHECK(comp_2048 + std::max(base_24g, sel_44.tier_headroom_bytes) <= avail_44);
+
+        // R2-H1 + R1-H2 regression check: memo reuse + revalidation across floor transitions & external VRAM pressure
+        CHECK(!llama_kv_tier_ub_should_revalidate(
+                size_t(3600) << 20, size_t(out.full_stage1_headroom_bytes), size_t(out.min_headroom_bytes), true, true, cushion));
+        CHECK(llama_kv_tier_ub_should_revalidate(
+                size_t(2900) << 20, size_t(out.full_stage1_headroom_bytes), size_t(out.min_headroom_bytes), true, true, cushion));
+        // Under protect_full=false (1M ctx), 2,900 MiB > min+cushion (~2,028 MiB) does NOT spuriously revalidate,
+        // while dipping to 1,800 MiB < min+cushion (~2,028 MiB) DOES trigger revalidation before Stage 2 cutover!
+        CHECK(!llama_kv_tier_ub_should_revalidate(
+                size_t(2900) << 20, size_t(9500) << 20, size_t(out.min_headroom_bytes), true, false, cushion));
+        CHECK(llama_kv_tier_ub_should_revalidate(
+                size_t(1800) << 20, size_t(9500) << 20, size_t(out.min_headroom_bytes), true, false, cushion));
+        // Memo transition gate: after returning to floor (sched_reserve_tokens=512), restoring a cached
+        // promoted memo (memo_rows=1024) MUST be refused so ub_fit_rows() remeasures against live headroom!
+        CHECK(!llama_kv_tier_ub_memo_reuse_ok(/*memo=*/1024, /*floor=*/512, /*sched=*/512,  /*active=*/true, /*pressure=*/false));
+        CHECK( llama_kv_tier_ub_memo_reuse_ok(/*memo=*/1024, /*floor=*/512, /*sched=*/1024, /*active=*/true, /*pressure=*/false));
+        CHECK(!llama_kv_tier_ub_memo_reuse_ok(/*memo=*/1024, /*floor=*/512, /*sched=*/1024, /*active=*/true, /*pressure=*/true));
+        CHECK( llama_kv_tier_ub_memo_reuse_ok(/*memo=*/512,  /*floor=*/512, /*sched=*/1024, /*active=*/true, /*pressure=*/true));
+        CHECK( llama_kv_tier_ub_memo_reuse_ok(/*memo=*/1024, /*floor=*/512, /*sched=*/512,  /*active=*/false, /*pressure=*/false));
+
+        // R2-B1 regression check: production KV-tail loan guard MUST reject single-GPU Meta (n_gpu==1, gpu==SIZE_MAX)!
+        CHECK(!llama_kv_tier_ub_can_loan_gpu(1, SIZE_MAX));
+        CHECK( llama_kv_tier_ub_can_loan_gpu(1, 0));
+        CHECK(!llama_kv_tier_ub_can_loan_gpu(2, 0));
+        CHECK(!llama_kv_tier_ub_can_loan_gpu(0, 0));
+
+        // R2-M1 + R3-M2 regression check: production per-device pressure evaluator with mixed Meta 2-card list!
+        // Card 0 (dev_a) is full-feasible (in protect_full_devs), card 1 (dev_b) is genuinely tiered (NOT in list):
+        // card 1 at 3,200 MiB free (> min+cushion ~2,028 MiB, < full 9,500 MiB) MUST NOT trigger pressure!
+        int dev_a_tag = 0, dev_b_tag = 1;
+        const void * dev_a = &dev_a_tag;
+        const void * dev_b = &dev_b_tag;
+        const auto sel_card0 = llama_kv_tier_ub_select_headroom(
+                size_t(out.full_stage1_headroom_bytes), size_t(out.min_headroom_bytes), cushion,
+                base_24g, comp_512, 0, avail_44, true);
+        const auto sel_card1 = llama_kv_tier_ub_select_headroom(
+                size_t(9500) << 20, size_t(out.min_headroom_bytes), cushion,
+                base_24g, comp_512, 0, size_t(5300) << 20, true);
+        CHECK(sel_card0.protect_full_stage1 && !sel_card1.protect_full_stage1);
+        std::vector<const void *> protect_devs;
+        if (sel_card0.protect_full_stage1) { protect_devs.push_back(dev_a); }
+        if (sel_card1.protect_full_stage1) { protect_devs.push_back(dev_b); }
+        const std::vector<llama_kv_tier_ub_card_state> cards_ok = {
+            { dev_a, size_t(5400) << 20, size_t(out.full_stage1_headroom_bytes), size_t(out.min_headroom_bytes), true },
+            { dev_b, size_t(3200) << 20, size_t(9500) << 20,                     size_t(out.min_headroom_bytes), true },
+        };
+        CHECK(!llama_kv_tier_ub_any_card_pressure(cards_ok, protect_devs, cushion));
+        // If dev_b were erroneously included in protect_devs (global OR bug), pressure WOULD spuriously fire!
+        std::vector<const void *> both_devs = { dev_a, dev_b };
+        CHECK(llama_kv_tier_ub_any_card_pressure(cards_ok, both_devs, cushion));
+        // If dev_b drops below min_headroom + cushion (~2,028 MiB), pressure MUST fire!
+        auto cards_low_b = cards_ok;
+        cards_low_b[1].free_vram_bytes = size_t(1800) << 20;
+        CHECK(llama_kv_tier_ub_any_card_pressure(cards_low_b, protect_devs, cushion));
+    }
+
+    // 3. Huge 1M context on 24 GB: floor cannot hold full Stage 1 -> drops cleanly to min_headroom (with repacked runway!)
+    {
+        llama_kv_tier_ub_headroom_in in;
+        in.stage                    = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+        in.total_vram_bytes         = total_24g;
+        in.baseline_free_bytes      = 7600ll * MiB;
+        in.total_records            = 8192;
+        in.n_sealed_records         = 128;
+        in.record_bytes_total       = rec_bytes;
+        in.n_layers                 = 8;
+        in.vmm_mapped_bytes         = mapped_16k;
+        in.cutover_peak_extra_bytes = peak_extra;
+        in.next_vmm_growth_bytes    = 16ll * MiB;
+        in.projected_growth_bytes   = 16ll * MiB;
+        in.in_place_codec           = false;
+        const auto out = llama_kv_tier_ub_headroom(in);
+        CHECK(out.full_stage1_headroom_bytes > 8000ll * MiB);
+        // R2-H2 + R3-H exact verification: 1,024 + 540 + 16 + 256 = 1,836 MiB minimum -> 1,800 MiB free MUST be rejected!
+        CHECK(out.min_headroom_bytes >= 1836ll * MiB);
+        // Larger incoming batch (128 MiB VMM growth): min_headroom MUST grow accordingly!
+        auto in_big = in;
+        in_big.next_vmm_growth_bytes  = 128ll * MiB;
+        in_big.projected_growth_bytes = 128ll * MiB;
+        const auto out_big = llama_kv_tier_ub_headroom(in_big);
+        CHECK(out_big.min_headroom_bytes > out.min_headroom_bytes + 256ll * MiB);
+        const auto sel_1m = llama_kv_tier_ub_select_headroom(
+                size_t(out.full_stage1_headroom_bytes), size_t(out.min_headroom_bytes), cushion,
+                base_24g, comp_512, 0, size_t(8100) << 20, true);
+        CHECK(!sel_1m.protect_full_stage1);
+        CHECK(sel_1m.tier_headroom_bytes == size_t(out.min_headroom_bytes) + cushion);
+        CHECK(comp_2048 + std::max(base_24g, sel_1m.tier_headroom_bytes) <= (size_t(8100) << 20));
+        // At avail = 3,800 MiB and promoted compute = 2,000 MiB (leaving 1,800 MiB free < 1,836 MiB), promotion MUST be rejected!
+        CHECK((size_t(2000) << 20) + std::max(base_24g, sel_1m.tier_headroom_bytes) > (size_t(3800) << 20));
+    }
+
+    // 4. Explicit hot_ceiling_cells + Stage 2 & Stage 3 steady-state hybrid protection
+    {
+        llama_kv_tier_ub_headroom_in in;
+        in.stage                    = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+        in.total_vram_bytes         = total_24g;
+        in.baseline_free_bytes      = 6000ll * MiB;
+        in.total_records            = n_recs_262;
+        in.record_cells             = 128;
+        in.record_bytes_total       = rec_bytes;
+        in.has_hot_ceiling          = true;
+        in.hot_ceiling_cells        = 32768;
+        in.cutover_peak_extra_bytes = 300ll * MiB;
+        const auto out_c = llama_kv_tier_ub_headroom(in);
+        CHECK(out_c.full_stage1_headroom_bytes == 0);
+        CHECK(out_c.min_headroom_bytes == 1024ll * MiB + 300ll * MiB);
+
+        in.has_hot_ceiling   = false;
+        in.hot_ceiling_cells = 0;
+        in.stage = LLAMA_KV_TIER_STAGE2_CUTOVER;
+        in.in_place_codec = true;
+        in.next_vmm_growth_bytes = 64ll * MiB;
+        const auto out_s2_ip = llama_kv_tier_ub_headroom(in);
+        CHECK(out_s2_ip.full_stage1_headroom_bytes == 0);
+        CHECK(out_s2_ip.min_headroom_bytes == 1024ll * MiB);
+
+        // Repacked Stage 2 MUST include next_vmm_growth_bytes so promoted ub does not force urgent evacuation!
+        in.in_place_codec = false;
+        const auto out_s2 = llama_kv_tier_ub_headroom_batch(in, 500u, 564u, 500u, 564u, 0);
+        CHECK(out_s2.full_stage1_headroom_bytes == 0);
+        CHECK(out_s2.min_headroom_bytes == 1024ll * MiB + 64ll * MiB);
+
+        // Mixed-stage production aggregation (simultaneous Stage 1 + repacked Stage 2 on the same card):
+        // Stage 1 entry (in-place, rem_vmm=500 MiB, next_g=100 MiB, peak=0) + repacked Stage 2 entry (64 MiB growth):
+        // - post_growth_hyst = 100 + 64 + 256 = 420 MiB -> min_h = 1,024 + 420 = 1,444 MiB (vs 1,380 without s2_growth!)
+        // - full_h = 1,024 + max(420, 500 + 64) = 1,588 MiB (vs 1,524 without s2_growth!)
+        llama_kv_tier_ub_headroom_in in_m1;
+        in_m1.stage                 = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+        in_m1.in_place_codec        = true;
+        in_m1.total_vram_bytes      = total_24g;
+        in_m1.baseline_free_bytes   = 6000ll * MiB;
+        in_m1.hysteresis_bytes      = 256ll * MiB;
+        in_m1.total_records         = 1000;
+        in_m1.record_cells          = 128;
+        in_m1.record_bytes_total    = 1ll * MiB;
+        in_m1.n_layers              = 1;
+        in_m1.vmm_page_bytes        = 2ll * MiB;
+        in_m1.vmm_mapped_bytes      = 502ll * MiB; // total_upper = 1,002 -> rem_vmm = 500 MiB
+        in_m1.next_vmm_growth_bytes = 100ll * MiB;
+        const auto out_m1 = llama_kv_tier_ub_headroom_batch(in_m1, 500u, 600u, 500u, 600u, 0);
+        const llama_kv_tier_ub_dev_entry mix[2] = {
+            { LLAMA_KV_TIER_STAGE1_FULL_VRAM, true,  100ll * MiB, out_m1 },
+            { LLAMA_KV_TIER_STAGE2_CUTOVER,   false,  64ll * MiB, out_s2 },
+        };
+        size_t mix_full = 0, mix_min = 0;
+        bool   mix_s1   = false;
+        llama_kv_tier_ub_headroom_aggregate(mix, 2, 256ll * MiB, &mix_full, &mix_min, &mix_s1);
+        CHECK(mix_s1);
+        CHECK(mix_min  == size_t(1024ll * MiB + 100ll * MiB + 64ll * MiB + 256ll * MiB));
+        CHECK(mix_full == size_t(1024ll * MiB + 500ll * MiB + 64ll * MiB));
+
+        in.stage = LLAMA_KV_TIER_STAGE3_HYBRID;
+        const auto out_s3 = llama_kv_tier_ub_headroom(in);
+        CHECK(out_s3.full_stage1_headroom_bytes == 0);
+        CHECK(out_s3.min_headroom_bytes == 1024ll * MiB);
+        CHECK(llama_kv_tier_ub_should_revalidate(size_t(1100) << 20, 0, size_t(out_s3.min_headroom_bytes), false, false, cushion));
+        CHECK(!llama_kv_tier_ub_should_revalidate(size_t(1400) << 20, 0, size_t(out_s3.min_headroom_bytes), false, false, cushion));
+    }
+
+    // 5. Full card-class matrix (8 / 10 / 12 / 16 / 24 GB, headed & headless) with actual rung selection + overflow safety
+    {
+        const int64_t small_totals[4] = { 8192ll * MiB, 10240ll * MiB, 12288ll * MiB, 16384ll * MiB };
+        for (int64_t tot : small_totals) {
+            llama_kv_tier_ub_headroom_in in;
+            in.stage               = LLAMA_KV_TIER_STAGE3_HYBRID;
+            in.total_vram_bytes    = tot;
+            in.baseline_free_bytes = 3000ll * MiB;
+            in.reserve_bytes       = 500ll * MiB;
+            in.headless            = false;
+            const auto oh = llama_kv_tier_ub_headroom(in);
+            CHECK(oh.min_headroom_bytes == 1024ll * MiB);
+            // Headed rung selection: 2,000 MiB avail, 1,000 MiB promoted compute -> 1,000 + 1,024 + 192 > 2,000 (rejected!)
+            const auto sh = llama_kv_tier_ub_select_headroom(0, size_t(oh.min_headroom_bytes), cushion, size_t(1024) << 20, comp_512, 0, size_t(2000) << 20, true);
+            CHECK((size_t(1000) << 20) + sh.tier_headroom_bytes > (size_t(2000) << 20));
+            in.headless            = true;
+            const auto ohl = llama_kv_tier_ub_headroom(in);
+            CHECK(ohl.min_headroom_bytes == 500ll * MiB);
+            // Headless rung selection: 2,000 MiB avail, 1,000 MiB promoted compute -> 1,000 + 500 + 192 <= 2,000 (accepted!)
+            const auto shl = llama_kv_tier_ub_select_headroom(0, size_t(ohl.min_headroom_bytes), cushion, size_t(500) << 20, comp_512, 0, size_t(2000) << 20, true);
+            CHECK((size_t(1000) << 20) + shl.tier_headroom_bytes <= (size_t(2000) << 20));
+        }
+        // 24 GB hard cap reserve floor (>= max(512, total - 23552))
+        llama_kv_tier_ub_headroom_in in24;
+        in24.stage               = LLAMA_KV_TIER_STAGE3_HYBRID;
+        in24.total_vram_bytes    = 24576ll * MiB;
+        in24.baseline_free_bytes = 3000ll * MiB;
+        in24.reserve_bytes       = 500ll * MiB;
+        CHECK(llama_kv_tier_ub_headroom(in24).min_headroom_bytes == 1024ll * MiB);
+
+        // Overflow safety on huge synthetic total_records
+        in24.stage              = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+        in24.total_records      = INT64_MAX / 2;
+        in24.record_bytes_total = 4096;
+        const auto ov = llama_kv_tier_ub_headroom(in24);
+        CHECK(ov.full_stage1_headroom_bytes == 0);
+        CHECK(ov.min_headroom_bytes >= 1024ll * MiB);
+
+        // Production llama_kv_tier_max_seal_B() (split-independent upper bound) + paged lookahead!
+        {
+            const uint32_t sink = 128u, tail = 4096u, tail_max = 6144u, group = 128u;
+            // rem == 0 never seals:
+            CHECK(llama_kv_tier_max_seal_B(128u, false, 8000u, 0u, sink, tail, tail_max, group, 0u) == 128u);
+            // 1-token decode is exact to the cell (last_pos == pos_start):
+            // at pos_start=6272 (G - B = 6144 >= tail_max): target = 128 + 128*((6272 - 4224)/128) = 2176!
+            CHECK(llama_kv_tier_max_seal_B(128u, false, 6272u, 1u, sink, tail, tail_max, group, 0u) == 2176u);
+            CHECK(llama_kv_tier_max_seal_B(128u, false, 6271u, 1u, sink, tail, tail_max, group, 0u) == 128u);
+            // draining_in forces flush even when G - B < tail_max:
+            CHECK(llama_kv_tier_max_seal_B(128u, true, 5000u, 1u, sink, tail, tail_max, group, 0u) == 896u);
+            // Hybrid rollback / keep-tail / interleaved / gap-split domination check:
+            // Stream starts at pos_start=5800 with rem=767 (last_pos=6566):
+            // Any split (e.g. [256, 256, 255] with final pos0=6311 or [256, 1, 510] with final pos0=6057)
+            // satisfies pos0 <= 6566, so llama_kv_tier_max_seal_B(5800, 767) >= target(6311) = 2176!
+            const uint32_t b_bound = llama_kv_tier_max_seal_B(128u, false, 5800u, 767u, sink, tail, tail_max, group, 0u);
+            const uint32_t b_split_kt = sink + group * ((6311u - (sink + tail)) / group);
+            CHECK(b_bound >= b_split_kt);
+            // split_grid=1024 caps G_max to grid cell start of last_pos (6566 -> 6144):
+            const uint32_t b_grid = llama_kv_tier_max_seal_B(128u, false, 5800u, 767u, sink, tail, tail_max, group, 1024u);
+            CHECK(b_grid == 128u); // G_max=6144, 6144 - 128 = 6016 < 6144 -> not due!
+
+            // Production llama_kv_tier_project_paged_groups_batch(): 4 mandatory pops + 4 post-seal lookahead -> 8 records!
+            const std::vector<int32_t> free_st = { 7, 6, 5, 4, 3, 2, 1, 0 };
+            uint32_t p_sealed = 0, p_need = 0;
+            llama_kv_tier_project_paged_groups_batch(0u, free_st, 4u, 0u, p_sealed, p_need);
+            CHECK(p_sealed == 0u && p_need == 8u);
+            // With explicit ceil_groups = 6: mandatory=4 <= 6, lookahead caps at 6!
+            llama_kv_tier_project_paged_groups_batch(0u, free_st, 4u, 6u, p_sealed, p_need);
+            CHECK(p_sealed == 0u && p_need == 6u);
+        }
+
+        // Production llama_kv_tier_ub_headroom_batch():
+        // (a) Intermediate-ubatch non-monotonic 64 MiB knee (endpoints see 80 MiB, intermediate sees 64 MiB -> >= 2,048 MiB runway!)
+        // (b) 256 MiB pacing knee (max_g=300 MiB -> endpoint alone yields 3,000 MiB, knee yields remaining-VMM-capped >= 6,500 MiB!)
+        // (c) Stale last_sealed_recs > cur_sealed after Stage 1 suffix truncation
+        // (d) Post-growth reactive hysteresis (next_vmm_growth + hyst) in BOTH min_headroom and full_stage1_headroom!
+        {
+            llama_kv_tier_ub_headroom_in in_b;
+            in_b.stage                    = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+            in_b.in_place_codec           = false;
+            in_b.total_vram_bytes         = total_24g;
+            in_b.baseline_free_bytes      = 6000ll * MiB;
+            in_b.hysteresis_bytes         = 256ll * MiB;
+            in_b.total_records            = 8192;
+            in_b.record_cells             = 128;
+            in_b.record_bytes_total       = 1ll * MiB;
+            in_b.vmm_mapped_bytes         = 1984ll * MiB;
+            in_b.next_vmm_growth_bytes    = 80ll * MiB;
+            in_b.quantum_bytes            = 64ll * MiB;
+            // (a) cur_sealed=1984, proj_sealed=2064, last_sealed=1984, clamped_need=2064:
+            // Both endpoints see 80 MiB growth (960 MiB runway), but intermediate 64 MiB knee requires >= 2,048 MiB!
+            const auto b_knee1 = llama_kv_tier_ub_headroom_batch(in_b, 1984u, 2064u, 1984u, 2064u, 0);
+            CHECK(b_knee1.proactive_slack_bytes >= 80ll * MiB + 2048ll * MiB);
+
+            // (b) max_g = 300 MiB crosses 256 MiB knee: endpoint alone yields 300 + 2,700 = 3,000 MiB,
+            // while the 256 MiB - 1 knee saturates to full remaining VMM (8,192 + 2 - 1,984 = 6,210 MiB) -> 6,510 MiB!
+            in_b.next_vmm_growth_bytes = 300ll * MiB;
+            const auto b_knee2 = llama_kv_tier_ub_headroom_batch(in_b, 1984u, 2284u, 1984u, 2284u, 0);
+            CHECK(b_knee2.proactive_slack_bytes >= 300ll * MiB + 6210ll * MiB);
+
+            // (c) Suffix truncation: cur_sealed=100 < stale last_sealed=500, clamped_need=164, next_g=0:
+            // Must NOT clamp cur_sealed up to 500 -> sees 64 MiB pending logical growth and >= 256 MiB runway!
+            in_b.vmm_mapped_bytes      = 200ll * MiB;
+            in_b.next_vmm_growth_bytes = 0;
+            const auto b_trunc = llama_kv_tier_ub_headroom_batch(in_b, 100u, 164u, 500u, 164u, 0);
+            CHECK(b_trunc.proactive_slack_bytes >= 256ll * MiB);
+
+            // (d) Post-growth reactive hysteresis: in_place_codec=true, next_g=200 MiB, hyst=256 MiB, rem_vmm=210 MiB:
+            // Both min_headroom_bytes and full_stage1_headroom_bytes MUST include eff_reserve + 200 + 256 = 1,480 MiB!
+            llama_kv_tier_ub_headroom_in in_h;
+            in_h.stage                    = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+            in_h.in_place_codec           = true;
+            in_h.total_vram_bytes         = total_24g;
+            in_h.baseline_free_bytes      = 6000ll * MiB;
+            in_h.hysteresis_bytes         = 256ll * MiB;
+            in_h.total_records            = 1000;
+            in_h.record_cells             = 128;
+            in_h.record_bytes_total       = 1ll * MiB;
+            in_h.n_layers                 = 1;
+            in_h.vmm_page_bytes           = 2ll * MiB;
+            in_h.vmm_mapped_bytes         = 800ll * MiB; // total_upper = 1002 MiB -> rem_vmm = 202 MiB < 200 + 256!
+            in_h.next_vmm_growth_bytes    = 200ll * MiB;
+            const auto b_hyst = llama_kv_tier_ub_headroom_batch(in_h, 800u, 1000u, 800u, 1000u, 0);
+            CHECK(b_hyst.min_headroom_bytes         >= 1024ll * MiB + 200ll * MiB + 256ll * MiB);
+            CHECK(b_hyst.full_stage1_headroom_bytes >= 1024ll * MiB + 200ll * MiB + 256ll * MiB);
+        }
+    }
+    printf("    PASS: test_ub_headroom_and_stage1_priority\n");
+}
+
 int main() {
     test_vram_band_and_hard_caps();
     test_stage1_triggers_and_hysteresis();
@@ -2864,6 +3320,7 @@ int main() {
     test_51072_floor_and_small_card_stage();
     test_stage2_quanta_stage3_protect_and_reset();
     test_default_on_and_qsa_floor();
+    test_ub_headroom_and_stage1_priority();
 
     cuda_tier_procs procs{};
     const proc_load_status lstat = load_cuda_tier_procs(procs);
