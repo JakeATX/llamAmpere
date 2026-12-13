@@ -209,8 +209,12 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
 
     const int nsplit  = gridDim.y * KW;
     const int split   = blockIdx.y * KW + kw;
-    const int sb0     = kv.S/16;
-    const int sb1     = kv.B/16;
+    // Live-record walk (GGML_SJKVARN_MU_SPLIT / GGML_SJKVARN_LIVE_RECORDS, non-LSA):
+    // KV_max holds [count, rec_id_0, rec_id_1, ...] with KV_max[-1] = head stride (0 if shared).
+    const int * live  = KV_max ? KV_max + z_KV*KV_max[-1] : nullptr;
+    const int n_live  = live ? live[0] : 0;
+    const int sb0     = live ? 0 : kv.S/16;
+    const int sb1     = live ? n_live*G16 : kv.B/16;
     const int nbody   = sb1 - sb0;
     const int s_lo    = sb0 + (int) (((int64_t) nbody *  split     ) / nsplit);
     const int s_hi    = sb0 + (int) (((int64_t) nbody * (split + 1)) / nsplit);
@@ -482,7 +486,8 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
     GGML_UNUSED(evict_pol);
 
     auto issue_fast = [&](const int g, const int sl, const int stage, const bool with_meta) {
-        const char * rec = fattn_sj_kvarn_rec(kv, g);
+        const int g_phys = live ? (int) ((uint32_t) live[1 + g] & 0xFFFFFFu) : g;
+        const char * rec = fattn_sj_kvarn_rec(kv, g_phys);
         const char * ks  = rec + sl*STRIP_BYTES;
         const char * vs  = ks + kv.v_payload;
         const uint32_t dst_s = ring_s + stage*STAGE_BYTES;
@@ -637,14 +642,19 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
         return *(const uint32_t *) (ring + (size_t) buf*EXACT_BYTES + r*EXACT_ROW_BYTES + 16*((cp >> 2) ^ (r & 7)) + 4*(cp & 3));
     };
 
-    // Initialize dense body cursors (p0 = 16*s_lo, strictly inside [kv.S, kv.B) when s_lo < s_hi).
+    // Initialize body cursors (dense [kv.S, kv.B) or live-record list [0, n_live*G16)).
     int gi = 0, sli = 0;
     if (s_lo < s_hi) {
-        const int off0 = 16*s_lo - kv.S;
-        gi  = off0 / kv.G;
-        sli = (off0 - gi*kv.G) / 16;
+        if (live) {
+            gi  = s_lo / G16;
+            sli = s_lo - gi*G16;
+        } else {
+            const int off0 = 16*s_lo - kv.S;
+            gi  = off0 / kv.G;
+            sli = (off0 - gi*kv.G) / 16;
+        }
     }
-    int gc = gi, slc = sli, p0c = 16*s_lo;
+    int gc = gi, slc = sli;
     int stage_i = 0, stage_c = 0;
 
     if constexpr (ci_opt) {
@@ -707,6 +717,8 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
         const char * st = ring + stage_c*STAGE_BYTES;
         const uint32_t * kwp = (const uint32_t *) st + lane;
         const uint32_t * vwp = (const uint32_t *) (st + STRIP_BYTES) + lane;
+        const int g_phys_c = live ? (int) ((uint32_t) live[1 + gc] & 0xFFFFFFu) : gc;
+        const int p0c = kv.S + g_phys_c*kv.G + slc*16;
 
         // Prefetch mask before K MMA in ci_opt so global mask latency hides behind 16 K HMMAs.
         float mk0_pre = 0.0f, mk1_pre = 0.0f;
@@ -803,7 +815,6 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
             // Double-buffered rmeta is race-free with 1 barrier/strip for G >= 48 (G16 >= 3); sync on tiny synthetic G.
             sync_split();
         }
-        p0c += 16;
         if (++slc == G16) { slc = 0; ++gc; }
         stage_c = stage_c + 1 == NSTAGE ? 0 : stage_c + 1;
     }
@@ -1146,7 +1157,8 @@ bool ggml_cuda_fattn_sj_kvarn_fast_try(ggml_backend_cuda_context & ctx, ggml_ten
     if (!mask || mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1 || dst->src[0]->ne[3] != 1) {
         return false;
     }
-    if (ggml_cuda_fattn_sj_live_records != nullptr || ggml_cuda_qsa_strip_body(dst->src[5])) {
+    if ((ggml_cuda_fattn_sj_live_records != nullptr && ggml_flash_attn_ext_get_lsa_block(dst) != 0) ||
+            ggml_cuda_qsa_strip_body(dst->src[5])) {
         return false;
     }
     const int n_q = (int) dst->src[0]->ne[1];
