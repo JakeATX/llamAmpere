@@ -9457,6 +9457,7 @@ private:
     int64_t n_post_decode = 0;
     int64_t n_sampl       = 0;
     bool selfcommit_sync_held = false;
+    bool spec_ovl_win_active  = false;
     void selfcommit_sync_release() {
         if (selfcommit_sync_held) {
             llama_synchronize_hold(ctx_tgt, false);
@@ -12460,6 +12461,7 @@ private:
                 const bool ovl_win = split_ovl_window > 0 && batch_phase == LLAMA_DECODE_PHASE_GENERATION &&
                     n_view > split_ovl_window && server_view_one_seq(batch.view) &&
                     llama_split_overlap_set_window(ctx_tgt, split_ovl_window);
+                spec_ovl_win_active = ovl_win;
                 if (batch_phase == LLAMA_DECODE_PHASE_PROMPT) {
                     // fork PPLAN: the prompt rows later calls add (the rest of this batch + each slot's unread prompt),
                     // so the context sizes its compute buffers once for the depth the prompt reaches
@@ -13620,14 +13622,27 @@ private:
                                     }
                                 }
                             }
+                            const bool use_dev_accept = llama_spec_dev_accept_is_enabled() && !spec_ovl_win_active;
+                            if (use_dev_accept && synth_probs.empty()) {
+                                static bool logged_dev_accept = false;
+                                if (!logged_dev_accept) {
+                                    logged_dev_accept = true;
+                                    SRV_INF("%s", "[DEVACCEPT] coalesced speculative verify accept ENGAGED (LLAMA_SPEC_DEV_ACCEPT=1)\n");
+                                }
+                            }
                             accepted = !synth_probs.empty()
                                 ? server_sample_and_accept_synth(
                                         slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                                         synth_probs, slot.spec_synth_rng, slot.spec_is_replay)
                                 : ((slot.spec_draft_q.empty() || common_sampler_rtb_hash_enabled())
-                                    ? common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop)
-                                    : common_sampler_sample_and_accept_n_pq(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
-                                            slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, is_stop));
+                                    ? (use_dev_accept
+                                        ? common_sampler_sample_and_accept_dev(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop)
+                                        : common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop))
+                                    : (use_dev_accept
+                                        ? common_sampler_sample_and_accept_dev_pq(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
+                                                slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, is_stop)
+                                        : common_sampler_sample_and_accept_n_pq(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
+                                                slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, is_stop)));
                             slot.spec_n_nat = accepted.size();
                             slot.spec_forced = server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, slot.spec_draft, accepted);
                         }
@@ -13849,6 +13864,7 @@ private:
 
                         const int64_t t_restore0 = ggml_time_us();
 
+                        selfcommit_sync_release();
                         GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
                         if (slot.ctx_dft) {

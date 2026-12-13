@@ -3388,6 +3388,7 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     sched_sync_pending = true;
     synchronize();
+    spec_async_upload.flush_all(); // [DEVACCEPT] drain pinned-host upload events before backends tear down
     // [V082-TOOLSAMP] Release GPU snapshot and fallback allocator after synchronize() and before backends tear down
     {
         std::lock_guard<std::mutex> lk(last_logits.fb_mtx);
@@ -4819,6 +4820,9 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
         LLAMA_LOG_ERROR("%s: failed to recreate scheduler\n", __func__);
         return false;
     }
+    if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled()) {
+        ggml_backend_sched_set_input_copy_callback(sched.get(), sched_copy_mtp_inputs, this);
+    }
     sync_moe_keep();
 
     auto reserve_mctx = memory->init_full();
@@ -5126,7 +5130,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     sync_moe_keep();
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this); // upstream: counts/traces graph reallocations
-    if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled()) {
+    if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled()) {
         ggml_backend_sched_set_input_copy_callback(sched.get(), sched_copy_mtp_inputs, this);
     }
 
@@ -5401,7 +5405,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
                 sched_pipeline_parallel = false;
                 ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
                 ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
-                if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled()) {
+                if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled()) {
                     ggml_backend_sched_set_input_copy_callback(sched.get(), sched_copy_mtp_inputs, this);
                 }
                 llama_sched_set_moe_layer_backends(sched.get(), model, backends);
@@ -5599,7 +5603,7 @@ void llama_context::synchronize_impl(bool drain_d1) {
         if (mtp_pipe.seq > 1) {
             ggml_backend_event_synchronize(mtp_pipe.ev[(mtp_pipe.seq - 1) & 1].get());
         }
-    } else if (!((llama_q4p_round_enabled() || llama_q4p_mu_enabled() || llama_q4s_win_enabled()) && !pipe_inject_pending &&
+    } else if (!((llama_q4p_round_enabled() || llama_q4p_mu_enabled() || llama_q4s_win_enabled() || llama_spec_dev_accept_enabled()) && !pipe_inject_pending &&
             !split_ovl.win_pending && n_queued_tokens == 0 &&
             (!sched_sync_pending || (!drain_d1 && (llama_q4p_round_enabled() || llama_q4s_win_enabled()) && ev_peer_h_nextn_only)))) {
         ggml_backend_sched_synchronize(sched.get());
@@ -9611,6 +9615,9 @@ build_graph:
                     peer_ordered = true;
                 }
             }
+        } else if (llama_spec_dev_accept_enabled() && !compute_peer->sched_sync_pending && !compute_peer->ev_peer_compute_recorded) {
+            // [DEVACCEPT] peer is already synchronized; skip redundant cross-device sched sync
+            peer_ordered = true;
         }
         if (!peer_ordered) {
             // the peer's last graph may still be running on its own stream over the shared buffers
@@ -16455,7 +16462,34 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, bool cp
     sched_sync_pending = true;
     ev_peer_compute_recorded = false;
     ev_peer_h_nextn_only = false;
+    const bool use_dev_async_upload = llama_spec_dev_accept_enabled() && !b1_cur.active && !mtp_pipe.active && !mtp_pipe.pending;
+    struct spec_async_upload_guard {
+        llama_spec_async_upload_ring * ring     = nullptr;
+        const std::vector<ggml_backend_t> * bes = nullptr;
+        bool armed = false;
+        void finish() {
+            if (armed) {
+                ring->record_step(*bes);
+                armed = false;
+            }
+        }
+        ~spec_async_upload_guard() { finish(); }
+    } dev_upload_guard;
+    if (use_dev_async_upload) {
+        if (spec_upload_backends.size() != backends.size()) {
+            spec_upload_backends.clear();
+            spec_upload_backends.reserve(backends.size());
+            for (const auto & b : backends) {
+                spec_upload_backends.push_back(b.get());
+            }
+        }
+        spec_async_upload.begin_step(spec_upload_backends);
+        dev_upload_guard.ring  = &spec_async_upload;
+        dev_upload_guard.bes   = &spec_upload_backends;
+        dev_upload_guard.armed = true;
+    }
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    dev_upload_guard.finish();
     if (bookkeep_perf) {
         const auto after = bookkeep_snapshot();
         for (size_t i = 0; i < after.size(); ++i) {
@@ -16623,6 +16657,12 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
         void * data = ggml_backend_buffer_get_base(uploads[index].get());
         std::memcpy(data, src->data, size);
         ggml_backend_tensor_set_async(backend, dst, data, 0, size);
+        return true;
+    }
+    // [DEVACCEPT] LLAMA_SPEC_DEV_ACCEPT=1: stage host->GPU/Meta graph metadata inputs into pinned ring
+    // and dispatch true async DMA copies instead of synchronous unpinned driver staging.
+    if (llama_spec_dev_accept_enabled() && !lctx->b1_cur.active && !lctx->mtp_pipe.active && !lctx->mtp_pipe.pending &&
+            lctx->spec_async_upload.stage_and_upload_copy(backend, src, dst)) {
         return true;
     }
     return false;
@@ -19699,6 +19739,10 @@ void llama_synchronize_hold(llama_context * ctx, bool hold) {
         ctx->synchronize();
     }
     ctx->sync_held.store(hold, std::memory_order_release);
+}
+
+bool llama_synchronize_is_held(const llama_context * ctx) {
+    return ctx != nullptr && ctx->sync_held.load(std::memory_order_acquire);
 }
 
 void llama_context::sched_release() {

@@ -507,3 +507,8 @@ static inline bool llama_elastic_kv_mu_enabled(bool * explicit_out = nullptr) {
 
 // total bytes of host-resident routed MoE experts (used by common auto-ub sizing for Qwen4 streaming)
 LLAMA_API size_t llama_model_host_expert_bytes(const struct llama_model * model);
+
+// [DEVACCEPT] true when LLAMA_SPEC_DEV_ACCEPT=1 is set (opt-in device-side accept & async next-round upload)
+LLAMA_API bool llama_spec_dev_accept_is_enabled();
+// true when llama_synchronize_hold(ctx, true) is currently active on ctx
+LLAMA_API bool llama_synchronize_is_held(const struct llama_context * ctx);

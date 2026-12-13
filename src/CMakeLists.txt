@@ -19,6 +19,7 @@ set(LLAMA_CORE_SOURCES
     llama-context.cpp
     llama-host-pipe.cpp
     llama-verify-prestage.cpp
+    llama-spec-dev-accept.cpp
     llama-split-overlap.cpp
     llama-peer-experts.cpp
     llama-d1.cpp
