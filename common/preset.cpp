@@ -145,7 +145,15 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 // through a cp.async ring. Same tokens (MERGEAUDIT-AIFIDENT HOME 3090 Ti 350 W, 8dense ~9.8K + ~100K,
                 // greedy 256 tok, A1 B A2 IDENTICAL, engaged on B only). TQF9-K126STAGED-8dense-F 6 seeds ABBA ~100K:
                 // cold prefill 446.7 -> 565.7 tok/s (+26.65%, 6/6), decode +0.10%. Kill switch: GGML_CUDA_AIF_STAGED_GEMM=0.
-                {"GGML_CUDA_LSA_AHEAD_GRAPHS", "2"}, {"GGML_CUDA_AIF_STAGED_GEMM", "1"}
+                {"GGML_CUDA_LSA_AHEAD_GRAPHS", "2"}, {"GGML_CUDA_AIF_STAGED_GEMM", "1"},
+                // 8D-NGRAM15: cap the hybrid 4-gram relay span at 15 tokens (default 31). On 8dense the 24/32-wide rounds
+                // measured ~1.0 / ~1.9 s each (verify + "other" time; width-3 rounds ~48 ms); cause not isolated. Spec decode,
+                // same output distribution. Gate G8c (LMX8G, cap alone vs 7b3bd8776, ABBA 2 visits per arm, 6 q88v2 seeds ~100K,
+                // 5,120-token replies, HOME 3090 Ti 350 W held to a hard 8,192 MiB card): seeds valid in both arms rag 2 / rag 5 /
+                // agentic 3 / agentic 6 = +5.2 / +0.2 / +10.9 / +9.8% (mean 60.94 -> 64.93 tok/s; replies differ at temp 1, agentic
+                // acceptance +0.03, so treat the size as rough: not slower on any seed). Peak 7,665 -> 7,663 MiB, ctx 204,800.
+                // Kill switch: LLAMA_SPEC_HYBRID_NGRAM_MAX=31.
+                {"LLAMA_SPEC_HYBRID_NGRAM_MAX", "15"}
             }
         };
         tiny.fit_margin_mib = 500;
@@ -377,7 +385,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 continue; // fork (INKSMALL2): Inkling profiles keep their own version and the model's sampling defaults
             }
             // 8dense and 12dense: CUDA graphs back on (HOSTGAP08 gates, V07/HOSTGAP08/RESULT.md)
-            card.version = card.name == "16dense" ? "2026-11-28.1" : card.name == "8dense" ? "2026-12-07.1" : // FIT8D-LSAMEAN
+            card.version = card.name == "16dense" ? "2026-11-28.1" : card.name == "8dense" ? "2026-12-11.2" : // FIT8D-LSAMEAN
                 card.name == "12dense" ? "2026-12-07.1" : "2026-11-17.6"; // FIT12D-250K
             card.options.insert(card.options.end(), {
                 {"--temp", "1.0"}, {"--top-k", "20"}, {"--top-p", "0.95"}, {"--min-p", "0"}
