@@ -2518,9 +2518,11 @@ ggml_backend_buffer_type_t ggml_backend_cuda_kv_tier_buffer_type(
     if (!dev || !spec) {
         return nullptr;
     }
+    constexpr size_t k_max_record_stride = size_t(256) << 20; // R10-M1: keeps every single record <= 256 MiB non-urgent budget cap
     if (spec->unit_cells == 0 || spec->record_cells == 0 ||
         (spec->record_cells % spec->unit_cells) != 0 ||
         spec->heads_local == 0 || spec->record_stride == 0 ||
+        spec->record_stride > k_max_record_stride ||
         (spec->record_stride % spec->heads_local) != 0 ||
         (spec->record_stride % 16) != 0 ||
         spec->unit_head_bytes == 0 ||
@@ -4071,11 +4073,12 @@ bool ggml_backend_cuda_kv_tier_step_cutover(
 
     const auto & spec   = b->type->spec;
     const size_t stride = spec.record_stride;
-    // R9-M2: Hard unconditional 256 MiB non-urgent backend budget ceiling (emergency urgent drain remains unbounded).
+    // R9-M2 + R10-M1: Hard unconditional 256 MiB non-urgent backend budget ceiling (stride <= 256 MiB enforced at buft creation).
     constexpr size_t k_max_nonurgent_budget = size_t(256) << 20;
+    GGML_ASSERT(stride <= k_max_nonurgent_budget);
     const size_t budget = urgent
             ? std::numeric_limits<size_t>::max()
-            : std::max(stride, std::min<size_t>(k_max_nonurgent_budget, quantum_bytes));
+            : std::min<size_t>(k_max_nonurgent_budget, std::max(stride, quantum_bytes));
     ggml_cuda_set_device(b->device);
 
     // Always order D2H evacuation after any in-flight compute-stream seal/attention work!

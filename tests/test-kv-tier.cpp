@@ -1703,8 +1703,14 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
                     // (1) R8-M3: Direct device-VMM read BEFORE step_cutover / Stage 3!
                     CHECK(p.test_read_vmm(buf, t, 40u, vmm40.data(), spec.record_stride));
                     CHECK(std::memcmp(vmm40.data(), rec40.data(), spec.record_stride) == 0);
-                    // (2) R9-M2: Verify non-divisible budget (10 * 70,144 + 5,632 bytes) NEVER overruns budget!
+                    // (2) R9-M2 + R10-M1: Verify non-divisible budget (10 * 70,144 + 5,632 bytes) NEVER overruns budget,
+                    // and oversized record_stride (> 256 MiB) is rejected at buffer-type validation!
                     {
+                        const llama_kv_tier_spec bad_stride_spec = llama_kv_tier_spec_lsa_page(4, (size_t(256) << 20) + 16u);
+                        CHECK(p.get_buft(p.dev, &bad_stride_spec) == nullptr);
+                        const llama_kv_tier_spec max_stride_spec = llama_kv_tier_spec_lsa_page(4, size_t(256) << 20);
+                        CHECK(p.get_buft(p.dev, &max_stride_spec) != nullptr);
+
                         llama_kv_tier_stats st_pre{}, st_post{};
                         CHECK(p.get_stats(buf, &st_pre));
                         const size_t non_div_q = 10u * spec.record_stride + 5632u;
