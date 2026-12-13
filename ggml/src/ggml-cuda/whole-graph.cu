@@ -371,7 +371,16 @@ static size_t wg_donor_growth_scratch_bytes(
                 }
             }
         }
+        // Under VMM, sequential nodes reuse the stack pool (max across nodes); under the legacy pool,
+        // undersized cached buffers can accumulate across sequential nodes, so sum across all nodes.
+#if defined(GGML_USE_VMM)
         max_node_src_conv = std::max(max_node_src_conv, node_src_bytes);
+#else
+        max_node_src_conv = add_sat(max_node_src_conv, node_src_bytes, overflow);
+        if (overflow) {
+            return SIZE_MAX;
+        }
+#endif
     }
 
     const size_t total = add_sat(sum_out_growth, max_node_src_conv, overflow);
