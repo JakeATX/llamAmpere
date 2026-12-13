@@ -461,13 +461,25 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         const int64_t trigger_line = eff_reserve <= INT64_MAX - hyst ? eff_reserve + hyst : INT64_MAX;
         const bool reactive = (in.free_vram_bytes >= 0) && (in.free_vram_bytes < trigger_line);
         const int64_t headroom = (in.free_vram_bytes >= 0) ? std::max<int64_t>(0, in.free_vram_bytes - eff_reserve) : INT64_MAX;
-        // H5 + R5-H5: Account for cutover peak (meta_pool + stage_buf + head VMM growth allocated before tail VMM unmapping).
-        // For repacked codecs (!in_place_codec), start cutover early enough to retain a Stage 2 growth runway so
-        // ordinary context growth extends VMM smoothly inside bounded 32 MiB/step quanta without urgent stalls!
-        const int64_t peak_extra = std::max<int64_t>(0, in.cutover_peak_extra_bytes);
-        const int64_t repacked_runway = (!in.in_place_codec && in.n_sealed_records > 0 && in.next_vmm_growth_bytes > 0)
-                ? std::max<int64_t>(in.next_vmm_growth_bytes * 4, 256ll << 20)
-                : 0;
+        // H5 + R5-H5 + R6-H2: Account for cutover peak (meta_pool + stage_buf + head VMM growth allocated before tail VMM unmapping).
+        // For repacked codecs (!in_place_codec), couple Stage 1 runway to total sealed bytes and bounded drain rate
+        // so sustained context growth finishes Stage 2 within bounded quanta (<= max_bounded_quantum) without urgent stalls!
+        const int64_t base_quantum        = std::max<int64_t>(1ll << 20, in.quantum_bytes);
+        const int64_t max_bounded_quantum = std::max<int64_t>(base_quantum, 128ll << 20);
+        const int64_t peak_extra          = std::max<int64_t>(0, in.cutover_peak_extra_bytes);
+        int64_t repacked_runway = 0;
+        if (!in.in_place_codec && in.n_sealed_records > 0 && in.next_vmm_growth_bytes > 0) {
+            const int64_t sealed_bytes = in.n_sealed_records * std::max<int64_t>(1, in.record_bytes_total);
+            const int64_t eff_drain    = (in.next_vmm_growth_bytes < max_bounded_quantum)
+                    ? (max_bounded_quantum - in.next_vmm_growth_bytes)
+                    : max_bounded_quantum;
+            const int64_t steps_to_drain = (sealed_bytes + eff_drain - 1) / eff_drain;
+            const int64_t growth_during_drain = (steps_to_drain > 0 && in.next_vmm_growth_bytes <= INT64_MAX / steps_to_drain)
+                    ? (steps_to_drain * in.next_vmm_growth_bytes)
+                    : (INT64_MAX / 4);
+            repacked_runway = std::max<int64_t>(in.next_vmm_growth_bytes * 4,
+                                                std::max<int64_t>(256ll << 20, growth_during_drain));
+        }
         const bool proactive_growth = (in.free_vram_bytes >= 0) && (in.next_vmm_growth_bytes > 0) &&
                                       (in.next_vmm_growth_bytes + peak_extra + repacked_runway > headroom);
         const bool proactive_peak   = (in.free_vram_bytes >= 0) && (peak_extra > 0) &&
@@ -543,14 +555,26 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
             return out;
         }
         const int64_t headroom = (in.free_vram_bytes >= 0) ? std::max<int64_t>(0, in.free_vram_bytes - eff_reserve) : INT64_MAX;
-        // H7: Only urgent-drain if VRAM is critically below eff_reserve/2 or repacked growth cannot fit in VMM.
+        const int64_t base_quantum        = std::max<int64_t>(1ll << 20, in.quantum_bytes);
+        const int64_t max_bounded_quantum = std::max<int64_t>(base_quantum, 128ll << 20);
+        // H7 + R6-H2: Only urgent-drain if VRAM is critically below eff_reserve/2 or repacked growth cannot fit in VMM.
+        // During sustained repacked growth, dynamically pace the bounded quantum inside [base_quantum, max_bounded_quantum]
+        // so Stage 2 finishes before headroom runs out without ever hitting an urgent multi-GiB stall!
         const bool urgent = (in.free_vram_bytes >= 0 && in.free_vram_bytes < eff_reserve / 2) ||
                             (!in.in_place_codec && in.next_vmm_growth_bytes > 0 && in.next_vmm_growth_bytes > headroom);
+        int64_t step_quantum = base_quantum;
+        if (!urgent && !in.in_place_codec && in.next_vmm_growth_bytes > 0 && headroom < INT64_MAX) {
+            const int64_t steps_avail = std::max<int64_t>(1, headroom / in.next_vmm_growth_bytes);
+            const int64_t net_needed  = (in.evac_remaining_bytes + steps_avail - 1) / steps_avail;
+            const int64_t paced       = (net_needed <= INT64_MAX - in.next_vmm_growth_bytes)
+                    ? (net_needed + in.next_vmm_growth_bytes) : max_bounded_quantum;
+            step_quantum = std::max(base_quantum, std::min(max_bounded_quantum, paced));
+        }
         out.next_stage         = LLAMA_KV_TIER_STAGE2_CUTOVER;
         out.action             = LLAMA_KV_TIER_ACT_STEP_CUTOVER;
         out.urgent_evac        = urgent;
         out.evac_quantum_bytes = urgent ? in.evac_remaining_bytes
-                                        : std::min(in.evac_remaining_bytes, std::max<int64_t>(1ll << 20, in.quantum_bytes));
+                                        : std::min(in.evac_remaining_bytes, step_quantum);
         snprintf(buf, sizeof(buf),
                 "Stage 2 step (%s): evacuating %.1f / %.1f MiB remaining",
                 urgent ? "urgent drain" : "bounded quantum",
@@ -599,9 +623,57 @@ bool llama_kv_tier_dev_vmm_available(ggml_backend_device * dev);
 ggml_backend_buffer_type * llama_kv_tier_get_buffer_type(
         ggml_backend_device * dev, const llama_kv_tier_spec & spec);
 
+// R6-M2: Pure restore-planning helper shared by llama_kv_cache::kv_tier_prepare_restore() and unit tests.
+// Computes the exact physical sealed high-water mark across ALL live peer streams and the minimum
+// physical group prefix needed to pop n_rec free records (descending-sorted free_list_desc) without
+// discarding any peer stream's fragmented physical records!
+template <typename RefT = uint16_t>
+static inline bool llama_kv_tier_plan_restore_groups(
+        bool                          paged,
+        const std::vector<RefT>     & ref_counts,
+        const std::vector<int32_t>  & free_list_desc,
+        const std::vector<uint32_t> & stream_sealed_recs,
+        uint32_t                      n_rec,
+        uint32_t                    * out_groups_needed,
+        uint32_t                    * out_live_sealed_recs) {
+    uint32_t live_sealed_recs = 0;
+    if (paged) {
+        for (uint32_t r = 0; r < (uint32_t) ref_counts.size(); ++r) {
+            if (ref_counts[r] > 0) {
+                live_sealed_recs = r + 1u;
+            }
+        }
+    } else {
+        for (uint32_t sr : stream_sealed_recs) {
+            live_sealed_recs = std::max(live_sealed_recs, sr);
+        }
+    }
+    uint32_t groups_needed = std::max(live_sealed_recs, n_rec);
+    if (paged) {
+        if (n_rec > free_list_desc.size()) {
+            return false;
+        }
+        uint32_t max_alloc_id = 0;
+        for (size_t i = 0; i < n_rec; ++i) {
+            const int32_t r = free_list_desc[free_list_desc.size() - 1u - i];
+            if (r >= 0) {
+                max_alloc_id = std::max(max_alloc_id, uint32_t(r) + 1u);
+            }
+        }
+        groups_needed = std::max(live_sealed_recs, max_alloc_id);
+    }
+    if (out_groups_needed)    { *out_groups_needed    = groups_needed; }
+    if (out_live_sealed_recs) { *out_live_sealed_recs = live_sealed_recs; }
+    return true;
+}
+
 // Unified LSA/QSA importance-score plug-in: bind/unbind LSA unit-LSE or QSA indexer_score tensor.
 void llama_kv_tier_bind_scores(const ggml_tensor * scores, const ggml_tensor * body,
         uint32_t score_unit_cells, uint32_t sink_cells = 0, bool paged = false);
+void llama_kv_tier_bind_qsa_scores(const ggml_tensor * scores, const ggml_tensor * body,
+        uint32_t score_unit_cells, uint32_t sink_cells, bool paged,
+        const ggml_tensor * pool_idxs, const ggml_tensor * pool_idxs_node, int pool_idxs_src,
+        uint32_t n_kv_sentinel);
 void llama_kv_tier_unbind_scores(ggml_backend_device * dev, const ggml_tensor * scores);
 
 // Per-KV-cache runtime manager driving Stage 1 -> Stage 2 -> Stage 3 and Stage 3 -> Stage 1 reset.

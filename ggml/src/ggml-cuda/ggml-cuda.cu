@@ -6735,6 +6735,7 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
 
     ggml_cuda_keep_warm_on_backend_free(cuda_ctx->device);
     ggml_cuda_nvfp4_planar_on_ctx_free(cuda_ctx);
+    ggml_cuda_kv_tier_on_ctx_destroy(cuda_ctx);
     delete cuda_ctx;
     delete backend;
 }
@@ -8958,6 +8959,8 @@ static void ggml_cuda_graph_chunk_launch(ggml_backend_cuda_context * cuda_ctx, g
         } else {
             ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
         }
+        ggml_cuda_kv_tier_capture_commit(*cuda_ctx, graph, 0);
+        ggml_cuda_kv_tier_on_graph_launch(*cuda_ctx, graph, 0);
         CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
         return;
     }
@@ -8985,6 +8988,8 @@ static void ggml_cuda_graph_chunk_launch(ggml_backend_cuda_context * cuda_ctx, g
         }
     }
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
+    ggml_cuda_kv_tier_capture_commit(*cuda_ctx, graph, idx);
+    ggml_cuda_kv_tier_on_graph_launch(*cuda_ctx, graph, idx);
     CUDA_CHECK(cudaGraphLaunch(graph->chunk_tail[k], cuda_ctx->stream()));
 }
 
@@ -8996,6 +9001,7 @@ static void ggml_cuda_graph_chunk_trim(ggml_cuda_graph * graph, size_t n) {
     if (graph->chunk_tail.size() > n) {
         graph->chunk_tail.resize(n);
     }
+    ggml_cuda_kv_tier_on_graph_trim(graph, n);
 }
 #endif // USE_CUDA_GRAPH
 
@@ -24223,6 +24229,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             if (graph_failed) {
                 cudaGraph_t tmp_graph = nullptr;
                 (void) cudaStreamEndCapture(cuda_ctx->stream(), &tmp_graph);
+                ggml_cuda_kv_tier_capture_commit(*cuda_ctx, nullptr, 0);
                 if (tmp_graph != nullptr) {
                     (void) cudaGraphDestroy(tmp_graph);
                 }
@@ -24268,6 +24275,8 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 }
 
                 CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &graph->graph));
+                ggml_cuda_kv_tier_capture_commit(*cuda_ctx, graph, 0);
+                ggml_cuda_kv_tier_on_graph_trim(graph, 0);
                 if (chunk_graph != nullptr) {
                     ggml_cuda_graph_chunk_trim(graph, 0);  // captured whole: no tail chunks
                     if (fchunk_on) {
@@ -24335,11 +24344,13 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             if (lsa_replay) {
                 ggml_cuda_lsa_ahead_replay_cut(*cuda_ctx, cgraph, lsa_cuts, n_lsa_cuts, -1);
             }
+            ggml_cuda_kv_tier_on_graph_launch(*cuda_ctx, graph, 0);
             CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
             for (size_t k = 0; k < graph->chunk_tail.size(); ++k) {
                 if (n_lsa_cuts > 0) {
                     ggml_cuda_lsa_ahead_replay_cut(*cuda_ctx, cgraph, lsa_cuts, n_lsa_cuts, (int) k);
                 }
+                ggml_cuda_kv_tier_on_graph_launch(*cuda_ctx, graph, k + 1);
                 CUDA_CHECK(cudaGraphLaunch(graph->chunk_tail[k], cuda_ctx->stream()));
             }
             if (ggml_cuda_launch_stats_enabled()) {
@@ -27705,6 +27716,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_kv_tier_test_async_ahead_order") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_test_async_ahead_order;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_bind_qsa_scores") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_bind_qsa_scores;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_test_graph_handshake") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_test_graph_handshake;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_test_qsa_prepare") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_test_qsa_prepare;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_test_qsa_multi_stream_scores") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_test_qsa_multi_stream_scores;
     }
     if (strcmp(name, "ggml_cuda_kv_tier_body") == 0) {
         return (void *) ggml_cuda_kv_tier_body;

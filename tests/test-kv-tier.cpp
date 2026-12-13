@@ -431,15 +431,100 @@ static void test_stage2_quanta_stage3_protect_and_reset() {
         CHECK(out.stage_units == 0u);
         CHECK(out.enable_admit_2hit);
     }
-    // R5-H5: Repacked codec proactive runway triggers cutover early with headroom remaining (urgent_evac == false!)
+    // R5-H5 + R6-H2: Repacked codec rate-coupled proactive runway + dynamic bounded pacing over sustained prefill ramp!
+    // Simulates Astra's exact scenario: 6 GiB sealed, 16 MiB/step sustained growth, 32 MiB base quantum (<= 128 MiB cap).
+    // Verifies Stage 1 triggers early enough and EVERY SINGLE Stage 2 step stays non-urgent (<= 128 MiB) until Stage 3!
     {
-        auto in = make_base_in(24576, 1344, 131072); // headroom = 320 MiB > next_growth (64 MiB), < next_growth + runway (256 MiB)
+        auto in = make_base_in(24576, 1344, 131072);
         in.in_place_codec           = false;
         in.next_vmm_growth_bytes    = 64 * MiB;
         in.cutover_peak_extra_bytes = 32 * MiB;
         auto out = llama_kv_tier_step(in);
         CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
-        CHECK(!out.urgent_evac); // Smooth bounded 32 MiB/step quanta instead of unbounded synchronous stall!
+        CHECK(!out.urgent_evac);
+
+        // Sustained 6 GiB sealed + 16 MiB/step growth ramp simulation!
+        auto ramp = make_base_in(24576, 3072, 131072);
+        ramp.in_place_codec           = false;
+        ramp.record_bytes_total       = 4 * MiB;
+        ramp.n_sealed_records         = 1536; // 6 GiB sealed!
+        ramp.total_records            = 2048;
+        ramp.next_vmm_growth_bytes    = 16 * MiB; // 16 MiB/step sustained growth!
+        ramp.cutover_peak_extra_bytes = 64 * MiB;
+        ramp.quantum_bytes            = 32 * MiB;
+        ramp.baseline_free_bytes      = 12288 * MiB;
+        // Start with 2 GiB headroom (3 GiB free vs 1 GiB reserve) and step growth down 16 MiB/step until cutover triggers!
+        bool entered_s2 = false;
+        bool reached_s3 = false;
+        int64_t evac_rem = 0;
+        for (int step = 0; step < 256; ++step) {
+            auto r = llama_kv_tier_step(ramp);
+            if (!entered_s2) {
+                if (r.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER) {
+                    CHECK(!r.urgent_evac);
+                    entered_s2 = true;
+                    ramp.stage = LLAMA_KV_TIER_STAGE2_CUTOVER;
+                    evac_rem   = ramp.n_sealed_records * ramp.record_bytes_total;
+                    ramp.free_vram_bytes -= ramp.cutover_peak_extra_bytes;
+                    ramp.evac_remaining_bytes = evac_rem;
+                } else {
+                    ramp.free_vram_bytes -= ramp.next_vmm_growth_bytes;
+                    ramp.n_sealed_records += 4;
+                }
+            } else {
+                if (r.action == LLAMA_KV_TIER_ACT_FINISH_CUTOVER) {
+                    reached_s3 = true;
+                    break;
+                }
+                CHECK(r.action == LLAMA_KV_TIER_ACT_STEP_CUTOVER);
+                CHECK(!r.urgent_evac); // ZERO urgent multi-GiB stalls across the entire 6 GiB ramp!
+                CHECK(r.evac_quantum_bytes <= 128 * MiB); // Strictly bounded <= 128 MiB/step!
+                CHECK(r.evac_quantum_bytes >= 32 * MiB || r.evac_quantum_bytes == evac_rem);
+                // Advance sustained growth (new sealed records + VMM growth) minus evacuated quantum!
+                evac_rem = std::max<int64_t>(0, evac_rem - r.evac_quantum_bytes);
+                if (evac_rem > 0) {
+                    evac_rem += ramp.next_vmm_growth_bytes;
+                    ramp.free_vram_bytes -= ramp.next_vmm_growth_bytes;
+                }
+                ramp.evac_remaining_bytes = evac_rem;
+            }
+        }
+        CHECK(entered_s2);
+        CHECK(reached_s3);
+    }
+
+    // R6-M2: Unit test production llama_kv_tier_plan_restore_groups() with fragmented peer physical IDs!
+    {
+        // Paged pool of 32 records: Peer Stream A holds fragmented physical IDs {2, 17, 29};
+        // free list is descending {31, 30, 28, ..., 18, 16, ..., 3, 1, 0}; Stream B restores 10 records!
+        std::vector<uint32_t> refs(32, 0u);
+        refs[2] = 1u; refs[17] = 1u; refs[29] = 1u;
+        std::vector<int32_t> free_desc;
+        for (int32_t r = 31; r >= 0; --r) {
+            if (refs[size_t(r)] == 0u) {
+                free_desc.push_back(r);
+            }
+        }
+        uint32_t groups_needed = 0, live_sealed = 0;
+        CHECK(llama_kv_tier_plan_restore_groups(/*paged=*/true, refs, free_desc, {}, 10u, &groups_needed, &live_sealed));
+        CHECK(live_sealed   == 30u); // High-water physical ID = 29 + 1 = 30!
+        CHECK(groups_needed == 30u); // Preserves ALL peer records up to ID 29 (popped 10 lowest IDs are 0,1,3..10)!
+
+        // Empty pool (no peers) restoring 10 records: live_sealed MUST be 0 (eligible for direct zero-evac restore)!
+        std::vector<uint32_t> refs_empty(32, 0u);
+        std::vector<int32_t> free_empty;
+        for (int32_t r = 31; r >= 0; --r) { free_empty.push_back(r); }
+        CHECK(llama_kv_tier_plan_restore_groups(/*paged=*/true, refs_empty, free_empty, {}, 10u, &groups_needed, &live_sealed));
+        CHECK(live_sealed   == 0u);
+        CHECK(groups_needed == 10u);
+
+        // Insufficient free records MUST fail cleanly!
+        CHECK(!llama_kv_tier_plan_restore_groups(/*paged=*/true, refs, free_desc, {}, 30u, &groups_needed, &live_sealed));
+
+        // Non-paged multi-stream: takes max across streams!
+        CHECK(llama_kv_tier_plan_restore_groups(/*paged=*/false, {}, {}, { 4u, 22u, 9u }, 12u, &groups_needed, &live_sealed));
+        CHECK(live_sealed   == 22u);
+        CHECK(groups_needed == 22u);
     }
 }
 
@@ -468,7 +553,10 @@ using fn_test_async     = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, c
 using fn_test_paged_sc  = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, uint32_t, const float *, uint32_t, uint32_t, uint32_t, uint16_t *, uint32_t);
 using fn_test_two_ctx   = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, uint32_t, int32_t *, void *, size_t);
 using fn_test_ahead_rs  = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const ggml_tensor *, uint32_t, const void *, const void *, int32_t *, void *, size_t);
-using fn_test_async_ord = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const ggml_tensor *, uint32_t, uint32_t);
+using fn_test_async_ord = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const ggml_tensor *, uint32_t, uint32_t, uint32_t);
+using fn_test_graph_hs  = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const ggml_tensor *, uint32_t);
+using fn_test_qsa_prep  = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, bool, const int32_t *, uint32_t, uint32_t *, int32_t *, void *, size_t);
+using fn_test_qsa_ms    = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, const int32_t *, uint32_t, uint32_t, uint16_t *, uint16_t *, uint32_t);
 using fn_body_ptr       = const char * (*)(const ggml_tensor *);
 using fn_generation     = uint64_t (*)();
 using fn_graph_matches  = bool (*)(const void *, const void *, bool);
@@ -497,6 +585,9 @@ struct cuda_tier_procs {
     fn_test_two_ctx   test_two_ctx   = nullptr;
     fn_test_ahead_rs  test_ahead_rs  = nullptr;
     fn_test_async_ord test_async_ord = nullptr;
+    fn_test_graph_hs  test_graph_hs  = nullptr;
+    fn_test_qsa_prep  test_qsa_prep  = nullptr;
+    fn_test_qsa_ms    test_qsa_ms    = nullptr;
     fn_body_ptr       body_ptr       = nullptr;
     fn_generation     generation     = nullptr;
     fn_graph_matches  graph_matches  = nullptr;
@@ -556,6 +647,9 @@ static proc_load_status load_cuda_tier_procs(cuda_tier_procs & p) {
         p.test_two_ctx   = reinterpret_cast<fn_test_two_ctx>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_two_ctx_join"));
         p.test_ahead_rs  = reinterpret_cast<fn_test_ahead_rs>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_ahead_reseal"));
         p.test_async_ord = reinterpret_cast<fn_test_async_ord>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_async_ahead_order"));
+        p.test_graph_hs  = reinterpret_cast<fn_test_graph_hs>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_graph_handshake"));
+        p.test_qsa_prep  = reinterpret_cast<fn_test_qsa_prep>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_qsa_prepare"));
+        p.test_qsa_ms    = reinterpret_cast<fn_test_qsa_ms>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_qsa_multi_stream_scores"));
         p.body_ptr       = reinterpret_cast<fn_body_ptr>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_body"));
         p.generation     = reinterpret_cast<fn_generation>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_generation"));
         p.graph_matches  = reinterpret_cast<fn_graph_matches>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_graph_matches"));
@@ -563,7 +657,8 @@ static proc_load_status load_cuda_tier_procs(cuda_tier_procs & p) {
                                  p.map_groups && p.extend_s2_vmm && p.begin && p.step && p.update_pol &&
                                  p.shrink_slots && p.reset && p.unbind_scores && p.test_resolve && p.test_capture &&
                                  p.test_seal && p.test_async && p.test_paged_sc && p.test_two_ctx && p.test_ahead_rs &&
-                                 p.test_async_ord && p.body_ptr && p.generation && p.graph_matches;
+                                 p.test_async_ord && p.test_graph_hs && p.test_qsa_prep && p.test_qsa_ms &&
+                                 p.body_ptr && p.generation && p.graph_matches;
         return all_present ? proc_load_status::OK : proc_load_status::MISSING_PROCS;
     }
     return proc_load_status::NO_CUDA_VMM;
@@ -1229,9 +1324,13 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
             CHECK(ahead_tbl <= -4);
             CHECK(std::memcmp(ahead_out.data(), fresh_rec19.data(), stride) == 0);
 
-            // R5-B2 + R5-H4: Back-to-back async submissions without host sync + working-set shift drops obsolete
-            // ahead unit from mirror + 2-hit admission promotes prefetched ahead unit to a hot VRAM slot!
-            CHECK(p.test_async_ord(buf, t0, t1, 19u, 22u));
+            // R5-B2 + R5-H4 + R6-M3: Deterministic execution-time busy-skip vs idle-arm + working-set shift drops
+            // obsolete ahead unit + brand-new untouched cold unit 26 promotes strictly from ahead slot <= -3 -> >= 0!
+            CHECK(p.test_async_ord(buf, t0, t1, 19u, 22u, 26u));
+
+            // R6-B1: Exact CUDA-graph capture, unchunked replay (lsa_ahead_graphs()==false), and chunked replay
+            // handshake accounting test (reset_done == reset_launched && assign_done == assign_launched at every phase)!
+            CHECK(p.test_graph_hs(buf, t0, t1, 19u));
         }
 
         // R2-B4 + R4-M2: Exercise REAL paged score ingestion AND verify stale logical scores are cleared across resolves!
@@ -1293,39 +1392,87 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
             CHECK(tbl2[0] >= 0);  // 2nd hit admitted to hot slot!
         }
 
-        // R5-B1: Two-stream shared-pool restore preservation test!
-        // Stream A holds live sealed records [0..15] in Stage 1; Stream B restores [16..31] triggering Stage 1->2->3
-        // cutover with live_sealed_recs = 16 -> BOTH Stream A's [0..15] AND Stream B's [16..31] MUST survive bit-exact!
+        // R5-B1 + R6-M2: Production-path peer-preservation restore regression!
+        // Uses llama_kv_tier_plan_restore_groups() + real llama_kv_tier_runtime::prepare_restore()
+        // from BOTH Stage 1 AND partially evacuated Stage 2 with fragmented peer Stream A physical IDs!
         {
             CHECK(p.reset(buf, 16, nullptr));
-            std::vector<uint8_t> stream_a(16 * stride);
-            std::vector<uint8_t> stream_b(16 * stride);
-            fill_deterministic(stream_a, 31415u);
-            fill_deterministic(stream_b, 27182u);
-            // Stream A populates records [0..15] in Stage 1
-            ggml_backend_tensor_set(t0, stream_a.data(), 0, stream_a.size());
-            // Stream B restore triggers Stage 1->2->3 cutover passing live_sealed_recs = 16 (NOT 0!)
-            llama_kv_tier_cutover_params cp_peer{};
-            cp_peer.target_hot_units = 8; // smaller than 16 so Stream A's tail VMM pages [8..15] get unmapped!
-            cp_peer.stage_units      = 4;
-            cp_peer.sink_units       = 1;
-            cp_peer.protect          = 1;
-            cp_peer.n_sealed_records = 16; // Stream A's live sealed records preserved!
-            CHECK(p.begin(buf, &cp_peer));
-            CHECK(p.step(buf, SIZE_MAX, 16, /*urgent=*/true, nullptr));
-            // Stream B now writes its restored records into [16..31]
+            // Fragmented peer Stream A holds physical IDs {2, 13, 15}; Stream B restores 10 records!
+            std::vector<uint32_t> refs(n_records, 0u);
+            refs[2] = 1u; refs[13] = 1u; refs[15] = 1u;
+            std::vector<int32_t> free_desc;
+            for (int32_t r = int32_t(n_records) - 1; r >= 0; --r) {
+                if (refs[size_t(r)] == 0u) { free_desc.push_back(r); }
+            }
+            uint32_t groups_needed = 0, live_sealed = 0;
+            CHECK(llama_kv_tier_plan_restore_groups(/*paged=*/true, refs, free_desc, {}, 10u, &groups_needed, &live_sealed));
+            CHECK(live_sealed == 16u && groups_needed == 16u);
+
+            std::vector<uint8_t> rec2(stride), rec13(stride), rec15(stride), stream_b(10 * stride);
+            fill_deterministic(rec2, 31415u);
+            fill_deterministic(rec13, 27182u);
+            fill_deterministic(rec15, 16180u);
+            fill_deterministic(stream_b, 99991u);
+            ggml_backend_tensor_set(t0, rec2.data(),  2 * stride,  stride);
+            ggml_backend_tensor_set(t0, rec13.data(), 13 * stride, stride);
+            ggml_backend_tensor_set(t0, rec15.data(), 15 * stride, stride);
+
+            // Part 1: Production llama_kv_tier_runtime::prepare_restore() starting from Stage 1 (fits in Stage 1 ->
+            // maps 16 -> 32 groups while preserving fragmented peer Stream A {2, 13, 15} AND accepting Stream B [16..25])!
+            llama_kv_tier_runtime rt;
+            rt.attach(p.dev, buf, spec, /*n_layers=*/2u, n_records, /*initial_groups=*/16u);
+            CHECK(rt.prepare_restore(/*groups_needed=*/n_records, live_sealed,
+                    /*kv_size_cells=*/int64_t(n_records * spec.record_cells),
+                    /*n_kv_cells=*/int64_t(n_records * spec.record_cells),
+                    /*sinks_cells=*/0, /*window_cells=*/0, nullptr));
+            CHECK(p.get_stats(buf, &st));
+            CHECK(st.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM && st.mapped_groups == n_records);
+            // Write Stream B into records [16..25], then verify fragmented Stream A {2, 13, 15} AND Stream B survive!
             ggml_backend_tensor_set(t0, stream_b.data(), 16 * stride, stream_b.size());
-            // Verify BOTH Stream A [0..15] (including unmapped tail [8..15]!) AND Stream B [16..31] are bit-exact!
-            std::vector<uint8_t> got_a(16 * stride, 0), got_b(16 * stride, 0);
-            ggml_backend_tensor_get(t0, got_a.data(), 0, got_a.size());
+            std::vector<uint8_t> got(stride, 0), got_b(stream_b.size(), 0);
+            ggml_backend_tensor_get(t0, got.data(), 2 * stride, stride);
+            CHECK(std::memcmp(got.data(), rec2.data(), stride) == 0);
+            ggml_backend_tensor_get(t0, got.data(), 13 * stride, stride);
+            CHECK(std::memcmp(got.data(), rec13.data(), stride) == 0);
+            ggml_backend_tensor_get(t0, got.data(), 15 * stride, stride);
+            CHECK(std::memcmp(got.data(), rec15.data(), stride) == 0);
             ggml_backend_tensor_get(t0, got_b.data(), 16 * stride, got_b.size());
-            CHECK(std::memcmp(got_a.data(), stream_a.data(), stream_a.size()) == 0);
             CHECK(std::memcmp(got_b.data(), stream_b.data(), stream_b.size()) == 0);
-            // Also resolve Stream A's tail record 14 via GPU kernel to verify Stage 3 serves exact Stream A KV!
-            const int32_t a_tail[1] = { 14 };
-            std::vector<uint8_t> resolved14(stride, 0);
-            CHECK(p.test_resolve(buf, t0, a_tail, nullptr, 1, nullptr, resolved14.data(), stride));
-            CHECK(std::memcmp(resolved14.data(), stream_a.data() + 14 * stride, stride) == 0);
+
+            // Part 2: Production llama_kv_tier_runtime::prepare_restore() starting from PARTIALLY EVACUATED Stage 2!
+            // Unmaps tail VMM pages [8..15] while preserving Stream A {2, 13, 15} AND accepting Stream B [16..25]!
+            CHECK(rt.reset(16u, nullptr));
+            ggml_backend_tensor_set(t0, rec2.data(),  2 * stride,  stride);
+            ggml_backend_tensor_set(t0, rec13.data(), 13 * stride, stride);
+            ggml_backend_tensor_set(t0, rec15.data(), 15 * stride, stride);
+            llama_kv_tier_cutover_params cp_partial{};
+            cp_partial.target_hot_units = 8;
+            cp_partial.stage_units      = 4;
+            cp_partial.sink_units       = 1;
+            cp_partial.protect          = 1;
+            cp_partial.n_sealed_records = live_sealed;
+            CHECK(p.begin(buf, &cp_partial));
+            CHECK(!p.step(buf, 2 * size_t(MiB), live_sealed, false, nullptr)); // Partially evacuated Stage 2!
+            CHECK(rt.prepare_restore(/*groups_needed=*/n_records, live_sealed,
+                    /*kv_size_cells=*/int64_t(n_records * spec.record_cells),
+                    /*n_kv_cells=*/int64_t(n_records * spec.record_cells),
+                    /*sinks_cells=*/0, /*window_cells=*/0, nullptr));
+            CHECK(p.get_stats(buf, &st));
+            CHECK(st.stage == LLAMA_KV_TIER_STAGE3_HYBRID);
+            ggml_backend_tensor_set(t0, stream_b.data(), 16 * stride, stream_b.size());
+            ggml_backend_tensor_get(t0, got.data(), 2 * stride, stride);
+            CHECK(std::memcmp(got.data(), rec2.data(), stride) == 0);
+            ggml_backend_tensor_get(t0, got.data(), 13 * stride, stride);
+            CHECK(std::memcmp(got.data(), rec13.data(), stride) == 0);
+            ggml_backend_tensor_get(t0, got.data(), 15 * stride, stride);
+            CHECK(std::memcmp(got.data(), rec15.data(), stride) == 0);
+            ggml_backend_tensor_get(t0, got_b.data(), 16 * stride, got_b.size());
+            CHECK(std::memcmp(got_b.data(), stream_b.data(), stream_b.size()) == 0);
+            // Also resolve Stream A's unmapped tail record 15 via GPU kernel in Stage 3!
+            const int32_t a_tail[1] = { 15 };
+            std::vector<uint8_t> resolved15(stride, 0);
+            CHECK(p.test_resolve(buf, t0, a_tail, nullptr, 1, nullptr, resolved15.data(), stride));
+            CHECK(std::memcmp(resolved15.data(), rec15.data(), stride) == 0);
         }
 
         // R2-M2: Verify graph-lifetime unbind_scores proc works cleanly
@@ -1421,6 +1568,37 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
             std::vector<uint8_t> s3_r0(spec.record_stride);
             ggml_backend_tensor_get(t, s3_r0.data(), 0, spec.record_stride);
             CHECK(std::memcmp(s3_r0.data(), resealed_rec0.data(), spec.record_stride) == 0);
+
+            // R6-H1 + R6-M1: On QSA fixture (ci == 0), test BOTH production prepare_qsa routes
+            // (src[7] union_ids AND Split-K kv_rows + counts + packed I32 mask) AND 2-sequence opposing-importance scores!
+            if (ci == 0) {
+                const size_t qsa_unit_bytes = size_t(spec.heads_local) * spec.unit_head_bytes;
+                const int32_t qsa_pos[4] = { 0, 128 * 4 + 4, 128 * 10 + 12, 128 * 25 + 20 };
+                uint32_t ctl3_ids = 0, ctl3_kvr = 0;
+                int32_t tbl_ids[4] = {}, tbl_kvr[4] = {};
+                std::vector<uint8_t> out_ids(4 * qsa_unit_bytes, 0), out_kvr(4 * qsa_unit_bytes, 0);
+                // Route 1: src[7] union_ids
+                CHECK(p.test_qsa_prep(buf, t, /*use_kv_rows=*/false, qsa_pos, 4, &ctl3_ids, tbl_ids, out_ids.data(), qsa_unit_bytes));
+                CHECK(ctl3_ids == 1u);
+                for (int i = 0; i < 4; ++i) { CHECK(tbl_ids[i] >= 0 || tbl_ids[i] <= -3); }
+                // Route 2: Split-K kv_rows + counts + packed I32 mask (src[7] == nullptr!)
+                CHECK(p.test_qsa_prep(buf, t, /*use_kv_rows=*/true, qsa_pos, 4, &ctl3_kvr, tbl_kvr, out_kvr.data(), qsa_unit_bytes));
+                CHECK(ctl3_kvr == 1u);
+                for (int i = 0; i < 4; ++i) { CHECK(tbl_kvr[i] >= 0 || tbl_kvr[i] <= -3); }
+                CHECK(std::memcmp(out_ids.data(), out_kvr.data(), out_ids.size()) == 0);
+
+                // R6-M1: 2-sequence opposing-importance concatenated QSA score tensor + pool_idxs!
+                // Seq 0 owns physical records {5, 19} (+12.0 high), Seq 1 owns physical records {8, 41} (-12.0 low)!
+                const int32_t s0_recs[2] = { 5, 19 };
+                const int32_t s1_recs[2] = { 8, 41 };
+                const uint32_t units_each = 2u * (spec.record_cells / spec.unit_cells);
+                std::vector<uint16_t> imp_s0(units_each, 0u), imp_s1(units_each, 0u);
+                CHECK(p.test_qsa_ms(buf, t, s0_recs, s1_recs, 2u, /*sink_cells=*/128u, imp_s0.data(), imp_s1.data(), units_each));
+                for (uint32_t i = 0; i < units_each; ++i) {
+                    CHECK(imp_s0[i] > 60000u);                     // Seq 0 got its high (+12.0) score!
+                    CHECK(imp_s1[i] > 0u && imp_s1[i] < 4000u);    // Seq 1 got its low (-12.0) score (NOT cleared or clobbered!)
+                }
+            }
 
             // R4-M4: Exercise production ggml_cuda_kv_tier_prepare_strip() + ggml_cuda_kv_tier_join() on strip fixture!
             if (ci == 1) {

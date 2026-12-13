@@ -28,8 +28,10 @@ using kv_tier_step_cutover_fn   = bool (*)(ggml_backend_buffer_t, size_t, uint32
 using kv_tier_update_policy_fn  = bool (*)(ggml_backend_buffer_t, uint32_t, bool, uint32_t);
 using kv_tier_shrink_slots_fn   = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
 using kv_tier_reset_fn          = bool (*)(ggml_backend_buffer_t, uint32_t, ggml_backend_t);
-using kv_tier_bind_scores_fn    = void (*)(const ggml_tensor *, const ggml_tensor *, uint32_t, uint32_t, bool);
-using kv_tier_unbind_scores_fn  = void (*)(const ggml_tensor *);
+using kv_tier_bind_scores_fn     = void (*)(const ggml_tensor *, const ggml_tensor *, uint32_t, uint32_t, bool);
+using kv_tier_bind_qsa_scores_fn = void (*)(const ggml_tensor *, const ggml_tensor *, uint32_t, uint32_t, bool,
+        const ggml_tensor *, const ggml_tensor *, int, uint32_t);
+using kv_tier_unbind_scores_fn   = void (*)(const ggml_tensor *);
 
 // H4: Process-wide serialized host RAM admission & in-flight reservation state.
 static std::mutex           g_host_admit_mutex;
@@ -178,6 +180,23 @@ void llama_kv_tier_bind_scores(const ggml_tensor * scores, const ggml_tensor * b
     auto fn = reinterpret_cast<kv_tier_bind_scores_fn>(kv_tier_proc(dev, "ggml_backend_cuda_kv_tier_bind_scores"));
     if (fn) {
         fn(scores, body, score_unit_cells, sink_cells, paged);
+    }
+}
+
+void llama_kv_tier_bind_qsa_scores(const ggml_tensor * scores, const ggml_tensor * body,
+        uint32_t score_unit_cells, uint32_t sink_cells, bool paged,
+        const ggml_tensor * pool_idxs, const ggml_tensor * pool_idxs_node, int pool_idxs_src,
+        uint32_t n_kv_sentinel) {
+    if (!scores || !body || !body->buffer || score_unit_cells == 0) {
+        return;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(body->buffer));
+    auto fn = reinterpret_cast<kv_tier_bind_qsa_scores_fn>(kv_tier_proc(dev, "ggml_backend_cuda_kv_tier_bind_qsa_scores"));
+    if (fn) {
+        fn(scores, body, score_unit_cells, sink_cells, paged,
+           pool_idxs, pool_idxs_node, pool_idxs_src, n_kv_sentinel);
+    } else {
+        llama_kv_tier_bind_scores(scores, body, score_unit_cells, sink_cells, paged);
     }
 }
 

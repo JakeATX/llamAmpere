@@ -138,6 +138,10 @@ void ggml_cuda_kv_tier_join(ggml_backend_cuda_context & ctx, const ggml_tensor *
 void ggml_cuda_kv_tier_refresh(ggml_backend_cuda_context & ctx, const ggml_tensor * body);
 void ggml_cuda_kv_tier_page_ahead(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 void ggml_cuda_kv_tier_graph_begin(ggml_backend_cuda_context & ctx);
+void ggml_cuda_kv_tier_capture_commit(ggml_backend_cuda_context & ctx, const void * graph_ptr, size_t chunk_idx);
+void ggml_cuda_kv_tier_on_graph_launch(ggml_backend_cuda_context & ctx, const void * graph_ptr, size_t chunk_idx);
+void ggml_cuda_kv_tier_on_graph_trim(const void * graph_ptr, size_t n_tail);
+void ggml_cuda_kv_tier_on_ctx_destroy(const ggml_backend_cuda_context * ctx);
 bool ggml_cuda_kv_tier_ahead_cut_at(const ggml_cgraph * cgraph, int i);
 void ggml_cuda_kv_tier_ahead_replay_cut(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph,
         const int * cuts, int n_cuts, int c);
@@ -146,6 +150,11 @@ void ggml_cuda_kv_tier_ahead_replay_cut(ggml_backend_cuda_context & ctx, const g
 // Paged caches ingest scores inside prepare_* using the scheduler-managed device-local descriptor.
 void ggml_backend_cuda_kv_tier_bind_scores(const ggml_tensor * scores, const ggml_tensor * body,
         uint32_t score_unit_cells, uint32_t sink_cells, bool paged);
+// R6-M1: Multi-user QSA score binding with pool_idxs coordinate mapping (pool_idxs_node->src[pool_idxs_src] resolves GPU copy).
+void ggml_backend_cuda_kv_tier_bind_qsa_scores(const ggml_tensor * scores, const ggml_tensor * body,
+        uint32_t score_unit_cells, uint32_t sink_cells, bool paged,
+        const ggml_tensor * pool_idxs, const ggml_tensor * pool_idxs_node, int pool_idxs_src,
+        uint32_t n_kv_sentinel);
 void ggml_backend_cuda_kv_tier_unbind_scores(const ggml_tensor * scores);
 void ggml_cuda_kv_tier_ingest_scores(ggml_backend_cuda_context & ctx, const ggml_tensor * scores);
 
@@ -200,7 +209,22 @@ bool ggml_backend_cuda_kv_tier_test_ahead_reseal(ggml_backend_buffer_t buf,
         const ggml_tensor * tensor_l0, const ggml_tensor * tensor_l1,
         uint32_t target_unit, const void * expected_old_record_bytes, const void * new_record_bytes,
         int32_t * out_table_entry, void * out_unit_bytes, size_t out_unit_stride);
-// 8. Back-to-back async submission ahead-handshake ordering & non-monopolizing staging test (R5-B2 + R5-H4).
+// 8. Back-to-back async submission ahead-handshake ordering & non-monopolizing staging test (R5-B2 + R5-H4 + R6-M3).
 bool ggml_backend_cuda_kv_tier_test_async_ahead_order(ggml_backend_buffer_t buf,
         const ggml_tensor * tensor_l0, const ggml_tensor * tensor_l1,
-        uint32_t unit_a, uint32_t unit_b);
+        uint32_t unit_a, uint32_t unit_b, uint32_t unit_c);
+// 9. Exact graph capture + chunked/unchunked replay launch accounting handshake regression test (R6-B1).
+bool ggml_backend_cuda_kv_tier_test_graph_handshake(ggml_backend_buffer_t buf,
+        const ggml_tensor * tensor_l0, const ggml_tensor * tensor_l1,
+        uint32_t unit_a);
+// 10. Production QSA prepare_qsa regression test for BOTH src[7] union_ids AND Split-K kv_rows + counts + mask (R6-H1).
+bool ggml_backend_cuda_kv_tier_test_qsa_prepare(ggml_backend_buffer_t buf,
+        const ggml_tensor * tensor, bool use_kv_rows,
+        const int32_t * cell_positions_host, uint32_t n_positions,
+        uint32_t * out_ctl3, int32_t * out_table_entries,
+        void * out_unit_bytes, size_t out_unit_stride);
+// 11. Multi-user QSA concatenated pool-score ingestion & per-stream physical scatter regression test (R6-M1).
+bool ggml_backend_cuda_kv_tier_test_qsa_multi_stream_scores(ggml_backend_buffer_t buf,
+        const ggml_tensor * tensor,
+        const int32_t * seq0_rec_table, const int32_t * seq1_rec_table, uint32_t n_groups_each,
+        uint32_t sink_cells, uint16_t * out_seq0_imp, uint16_t * out_seq1_imp, uint32_t n_units_each);
