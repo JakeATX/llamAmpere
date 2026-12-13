@@ -21,6 +21,8 @@ if (GGML_CUDA AND NOT GGML_BACKEND_DL)
         bench_aif25v3.cpp
         bwref_flush.cu
     )
+    # ggml-cuda/aif25v3.cuh includes common.cuh, which needs the CUDA compiler
+    set_source_files_properties(bench_aif25v3.cpp PROPERTIES LANGUAGE CUDA)
     target_link_libraries(${TARGET} PRIVATE ggml ggml-cuda ggml-cpu CUDA::cudart Threads::Threads)
     target_include_directories(${TARGET} PRIVATE
         ${CMAKE_SOURCE_DIR}/ggml/include
