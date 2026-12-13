@@ -19815,8 +19815,8 @@ llama_vram_borrow_result llama_context::vram_borrow_begin(ggml_backend_dev_t dev
     //    skip _Elastic VMM banks and scheduler MoE trim whose teardown uses device-wide cudaDeviceSynchronize(),
     //    never drops active prompt KV or draft KV history)
     auto moe_stream_safe_on_dev = [&]() -> bool {
-        if (!moe_cache) {
-            return false;
+        if (!moe_cache || moe_cache->elastic_capable()) {
+            return false; // elastic-capable caches can invoke device-wide cudaDeviceSynchronize() on teardown/resume
         }
         bool on_dev = false;
         for (const auto & [buft, sz] : moe_cache->memory_breakdown()) {
@@ -19825,7 +19825,7 @@ llama_vram_borrow_result llama_context::vram_borrow_begin(ggml_backend_dev_t dev
             }
             const char * bname = ggml_backend_buft_name(buft);
             if (bname != nullptr && std::strstr(bname, "_Elastic") != nullptr) {
-                return false; // elastic VMM teardown uses device-wide cudaDeviceSynchronize()
+                return false;
             }
             if (ggml_backend_buft_get_device(buft) == dev) {
                 on_dev = true;
@@ -20005,14 +20005,17 @@ void llama_context::vram_borrow_try_restore() {
                         gf_res_prev_active = nullptr;
                         moe_cache->suspend();
                         if (moe_cache->resize(vram_borrow_pending.moe_orig_size) && moe_cache->resume()) {
-                            if (moe_cache->size() >= vram_borrow_pending.moe_orig_size) {
+                            const size_t new_sz = moe_cache->size();
+                            if (new_sz >= vram_borrow_pending.moe_orig_size || new_sz <= prev_working_sz) {
+                                // Cleared when target is reached, OR when whole-slot rounding produced no growth
+                                // (prevents destructive no-progress suspend/reload loops).
                                 vram_borrow_pending.moe_cache_pending = false;
                                 vram_borrow_pending.moe_orig_size     = 0;
                             }
-                            ink_loan_grown = moe_cache->size() > ink_loan_boot;
+                            ink_loan_grown = new_sz > ink_loan_boot;
                             sched_need_reserve = true;
-                            LLAMA_LOG_INFO("%s: [VISDYN] pending MoE expert cache restored to original budget (%.1f MiB)\n",
-                                    __func__, moe_cache->size() / 1048576.0);
+                            LLAMA_LOG_INFO("%s: [VISDYN] pending MoE expert cache restored to %.1f MiB (prev %.1f MiB)\n",
+                                    __func__, new_sz / 1048576.0, prev_working_sz / 1048576.0);
                         } else {
                             // Restore the previous working smaller budget rather than retrying at the failed larger size
                             if (!moe_cache->suspended()) {

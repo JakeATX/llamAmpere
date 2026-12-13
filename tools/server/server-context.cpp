@@ -3249,9 +3249,10 @@ public:
     bool                       mmproj_dynamic_on            = false;
     mtmd_context_params        mmproj_dynamic_params        = mtmd_context_params_default();
     ggml_backend_dev_t         mmproj_dynamic_dev           = nullptr;
-    size_t                     mmproj_dynamic_weights_bytes = 0;
-    size_t                     mmproj_dynamic_compute_bytes = 0;
-    size_t                     mmproj_dynamic_saved_bytes   = 0;
+    size_t                     mmproj_dynamic_weights_bytes    = 0;
+    size_t                     mmproj_dynamic_compute_bytes    = 0;
+    size_t                     mmproj_dynamic_max_tensor_bytes = 0;
+    size_t                     mmproj_dynamic_saved_bytes      = 0;
     enum llama_flash_attn_type mmproj_dynamic_flash_attn    = LLAMA_FLASH_ATTN_TYPE_AUTO;
     int                        mmproj_dynamic_attempts      = 0;
     int                        mmproj_dynamic_fallbacks     = 0;
@@ -3354,14 +3355,15 @@ public:
 
             const size_t weights_need = est_weights > 0 ? est_weights : mmproj_dynamic_weights_bytes;
             const size_t compute_need = est_compute;
-            // Runtime scratch cushion for backend context/cuBLAS workspace beyond target-buft graph estimate
-            const size_t scratch_pad  = size_t(64) << 20;
+            // Conservative cushion: largest weight tensor (bounds load-time conversion buffers) + backend scratch/pool pad
+            const size_t conv_pad     = mmproj_dynamic_max_tensor_bytes;
+            const size_t scratch_pad  = std::max(compute_need / 4, size_t(128) << 20);
             const size_t margin_bytes = mmproj_dynamic_margin_bytes();
 
             auto sat_add = [](size_t a, size_t b) -> size_t {
                 return a > SIZE_MAX - b ? SIZE_MAX : a + b;
             };
-            const size_t need_bytes  = sat_add(sat_add(weights_need, compute_need), scratch_pad);
+            const size_t need_bytes  = sat_add(sat_add(sat_add(weights_need, compute_need), conv_pad), scratch_pad);
             const size_t target_free = sat_add(need_bytes, margin_bytes);
 
             // Serialize dynamic vision borrow/load/encode/return per GPU device across replicas/threads
@@ -4105,12 +4107,13 @@ private:
             mctx_gpu = nullptr;
         }
         mmproj_rotate_on = false;
-        mmproj_dynamic_on            = false;
-        mmproj_dynamic_dev           = nullptr;
-        mmproj_dynamic_weights_bytes = 0;
-        mmproj_dynamic_compute_bytes = 0;
-        mmproj_dynamic_saved_bytes   = 0;
-        mmproj_dynamic_flash_attn    = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        mmproj_dynamic_on               = false;
+        mmproj_dynamic_dev              = nullptr;
+        mmproj_dynamic_weights_bytes    = 0;
+        mmproj_dynamic_compute_bytes    = 0;
+        mmproj_dynamic_max_tensor_bytes = 0;
+        mmproj_dynamic_saved_bytes      = 0;
+        mmproj_dynamic_flash_attn       = LLAMA_FLASH_ATTN_TYPE_AUTO;
 
         llama_init.reset();
 
@@ -4470,12 +4473,13 @@ private:
         }
 
         // fork (VISDYN): decide --mmproj-dynamic before fit/auto-cache accounting so idle vision holds 0 MiB VRAM
-        mmproj_dynamic_on            = false;
-        mmproj_dynamic_dev           = nullptr;
-        mmproj_dynamic_weights_bytes = 0;
-        mmproj_dynamic_compute_bytes = 0;
-        mmproj_dynamic_saved_bytes   = 0;
-        mmproj_dynamic_flash_attn    = params_base.flash_attn_type;
+        mmproj_dynamic_on               = false;
+        mmproj_dynamic_dev              = nullptr;
+        mmproj_dynamic_weights_bytes    = 0;
+        mmproj_dynamic_compute_bytes    = 0;
+        mmproj_dynamic_max_tensor_bytes = 0;
+        mmproj_dynamic_saved_bytes      = 0;
+        mmproj_dynamic_flash_attn       = params_base.flash_attn_type;
         if (has_mmproj) {
             bool want = params_base.mmproj_dynamic;
             // common/arg.cpp binds LLAMA_VISION_DYNAMIC for normal enablement (preserving --no-mmproj-dynamic precedence);
@@ -4510,11 +4514,12 @@ private:
             int64_t t_start = ggml_time_us();
             mtmd_context_params mparams_probe = mparams;
             if (mmproj_dynamic_on) {
-                mparams_probe.warmup = true; // resolve GPU flash-attn + measure exact weights and worst-case workspace
+                mparams_probe.warmup = true; // resolve GPU flash-attn + estimate aligned weights and workspace
             }
-            mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams_probe);
+            mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams_probe, /* allocation_free */ mmproj_dynamic_on);
             mmproj_usage_t_us = ggml_time_us() - t_start;
             if (mmproj_dynamic_on) {
+                mmproj_dynamic_max_tensor_bytes = mmproj_usage.max_weight_tensor_bytes;
                 for (const auto & [dev, size] : mmproj_usage.backend_mem_usage) {
                     if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                         if (mmproj_dynamic_dev == nullptr) {

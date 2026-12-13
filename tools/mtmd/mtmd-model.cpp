@@ -3558,9 +3558,10 @@ struct mtmd_model_loader {
             }
 
             // alloc memory and offload data
-            if (no_alloc) {
-                // Allocation-free startup probe: compute exact aligned backend weight buffer bytes
-                // without allocating GPU/host buffers (zero OOM / zero GGML_ASSERT risk during probe).
+            if (no_alloc && model_params.no_alloc_bufs) {
+                // Allocation-free dynamic vision probe: compute aligned backend weight buffer bytes
+                // without allocating GPU/host buffers. Resident probes keep no_alloc_bufs=false so
+                // scheduler-aware copy sizing (e.g. --mmproj-host-weights) is preserved unchanged.
                 ggml_backend_buffer_type_t size_buft = host_weights_buft ? host_weights_buft : buft;
                 const size_t align = std::max<size_t>(1, ggml_backend_buft_get_alignment(size_buft));
                 size_t aligned_total = 0;
@@ -3611,7 +3612,7 @@ struct mtmd_model_loader {
             }
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
-            {
+            if (!no_alloc) {
                 size_t data_loaded = 0;
                 for (auto & t : tensors_to_load) {
                     ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);

@@ -135,7 +135,7 @@ static int run_gpu_smoke(const char * model_path, const char * mmproj_path, cons
     probe_p.use_gpu = true;
     probe_p.warmup  = true;
     probe_p.device  = gpu_dev;
-    const mtmd_memory_usage probe = mtmd_get_memory_usage(mmproj_path, probe_p);
+    const mtmd_memory_usage probe = mtmd_get_memory_usage(mmproj_path, probe_p, /* allocation_free */ true);
     const size_t free_after_probe = query_dev_free(gpu_dev);
     size_t probe_weights = 0, probe_compute = 0, probe_total = 0;
     for (const auto & [d, sz] : probe.backend_mem_weights) {

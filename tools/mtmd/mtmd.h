@@ -614,11 +614,13 @@ struct mtmd_memory_usage {
     bool use_non_causal = false;
     std::map<ggml_backend_dev_t, size_t> backend_mem_weights;
     std::map<ggml_backend_dev_t, size_t> backend_mem_compute;
+    size_t max_weight_tensor_bytes = 0; // largest single weight tensor (bounds load-time tensor conversion peak)
     bool flash_attn_enabled = false;
 };
 MTMD_API struct mtmd_memory_usage mtmd_get_memory_usage(
     const char * mmproj_fname,
-    struct mtmd_context_params ctx_params);
+    struct mtmd_context_params ctx_params,
+    bool allocation_free = false);
 #endif
 
 //
