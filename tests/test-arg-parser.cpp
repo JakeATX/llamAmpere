@@ -334,7 +334,7 @@ static void test(void) {
             assert(p16qh.name == "16qwen4");
             common_params cp16;
             cp16.card_preset = "16qwen4";
-            assert(common_is_small_card_preset_or_gpu(cp16));
+            assert(!common_is_small_card_preset_or_gpu(cp16));
             common_params cp16d;
             cp16d.card_preset = "16dense";
             assert(!common_is_small_card_preset_or_gpu(cp16d));
@@ -441,8 +441,8 @@ static void test(void) {
             const bool headless = args.back() == "headless" || string_ends_with(args.back(), "-headless");
             assert(selected.card_preset == "16qwen4" && selected.card_preset_ctx_default && selected.fit_params);
             assert(selected.card_preset_headless == headless && selected.n_ctx == 262144);
-            assert(common_is_small_card_preset_or_gpu(selected));
-            assert(common_default_draft_window_cap(1, common_is_small_card_preset_or_gpu(selected)) == 65536);
+            assert(!common_is_small_card_preset_or_gpu(selected));
+            assert(common_default_draft_window_cap(1, common_is_small_card_preset_or_gpu(selected)) == 249856);
         }
         for (const std::string name : {"24dense", "16dense", "12dense", "10dense", "8dense"}) {
             for (const auto & args : std::vector<std::vector<std::string>>{

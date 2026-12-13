@@ -1584,8 +1584,7 @@ bool common_is_small_card_preset_or_gpu(const common_params & params) {
     if (!params.card_preset.empty()) {
         return string_starts_with(params.card_preset, "8") ||
                string_starts_with(params.card_preset, "10") ||
-               string_starts_with(params.card_preset, "12") ||
-               string_starts_with(params.card_preset, "16qwen4");
+               string_starts_with(params.card_preset, "12");
     }
     if (params.no_kv_offload || params.n_gpu_layers == 0) {
         return false;
@@ -2531,6 +2530,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         // the pre-fit value is restored with the rest of the pre-fit state and the share is part of the KVGPU outcome compare
         const bool small_card_budget = common_is_small_card_preset_or_gpu(params);
         const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24") ||
+                string_starts_with(params.card_preset, "16qwen4") ||
                 (small_card_budget && params.speculative.draft.attn_window == 0);
         if (card_ok && spec_mtp && !has_draft && !params.speculative.draft.attn_window_set &&
                 params.speculative.draft.attn_window_max == 0) {
