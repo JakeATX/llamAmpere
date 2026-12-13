@@ -12517,13 +12517,6 @@ private:
                         llama_synchronize_hold(ctx_tgt, true);
                         selfcommit_sync_held = true;
                     } else {
-                        if (llama_spec_dev_accept_is_enabled() && spec && batch_phase == LLAMA_DECODE_PHASE_GENERATION) {
-                            static bool logged_dev_accept = false;
-                            if (!logged_dev_accept) {
-                                logged_dev_accept = true;
-                                SRV_INF("%s", "[DEVACCEPT] device-side accept & async next-round upload ENGAGED (LLAMA_SPEC_DEV_ACCEPT=1)\n");
-                            }
-                        }
                         llama_synchronize(ctx_tgt);
                     }
                 }
@@ -13620,6 +13613,13 @@ private:
                                 }
                             }
                             const bool use_dev_accept = llama_spec_dev_accept_is_enabled() && !spec_ovl_win_active;
+                            if (use_dev_accept && synth_probs.empty()) {
+                                static bool logged_dev_accept = false;
+                                if (!logged_dev_accept) {
+                                    logged_dev_accept = true;
+                                    SRV_INF("%s", "[DEVACCEPT] coalesced speculative verify accept & async pinned-host input upload ENGAGED (LLAMA_SPEC_DEV_ACCEPT=1)\n");
+                                }
+                            }
                             accepted = !synth_probs.empty()
                                 ? server_sample_and_accept_synth(
                                         slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,

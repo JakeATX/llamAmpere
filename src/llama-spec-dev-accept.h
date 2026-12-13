@@ -39,6 +39,8 @@ struct llama_spec_async_upload_ring {
         bool                               pending     = false;
         std::vector<ggml_backend_t>        ev_backends;
         std::vector<ggml_backend_event_t>  events;
+        std::vector<ggml_backend_t>        sync_backends;
+        std::vector<ggml_backend_t>        tracked_gpus;
     };
 
     slot     slots[N_SLOTS];

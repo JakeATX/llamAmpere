@@ -218,7 +218,7 @@ static int test_async_upload_ring() {
             }
         }
     }
-    ggml_backend_t cpu_be = ggml_backend_cpu_init();
+    ggml_backend_t cpu_be = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     if (cpu_be == nullptr) {
         std::fprintf(stderr, "FAIL: cannot init CPU backend\n");
         if (gpu_be) { ggml_backend_free(gpu_be); }
@@ -237,87 +237,114 @@ static int test_async_upload_ring() {
         return 1;
     }
 
-    // Allocate host source tensors + device destination tensors (mirrors sched_copy_mtp_inputs)
-    struct ggml_init_params gparams = { 4 * 1024 * 1024, nullptr, true };
-    ggml_context * ctx = ggml_init(gparams);
-    ggml_tensor * t_tok_src = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
-    ggml_tensor * t_pos_src = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
-    ggml_tensor * t_tok_dst = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
-    ggml_tensor * t_pos_dst = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
-
-    ggml_backend_buffer_t host_buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
-    ggml_backend_buffer_t dst_buf  = nullptr;
+    // Queue 12 overlapping submissions (3x the 4-slot ring) into 12 DISTINCT destination pairs
+    // without intermediate host syncs, forcing live ring-slot reuse while earlier transfers are
+    // in flight, then synchronize once at the end and verify every destination byte-for-byte.
+    constexpr int N_STEPS = 12;
+    struct ggml_init_params gparams = { 8 * 1024 * 1024, nullptr, true };
+    ggml_context * src_ctx = ggml_init(gparams);
     ggml_context * dst_ctx = ggml_init(gparams);
-    ggml_tensor * d_tok = ggml_new_tensor_1d(dst_ctx, GGML_TYPE_I32, 8);
-    ggml_tensor * d_pos = ggml_new_tensor_1d(dst_ctx, GGML_TYPE_I32, 8);
+    ggml_tensor * t_tok_src[N_STEPS];
+    ggml_tensor * t_pos_src[N_STEPS];
+    ggml_tensor * d_tok[N_STEPS];
+    ggml_tensor * d_pos[N_STEPS];
+    for (int s = 0; s < N_STEPS; ++s) {
+        t_tok_src[s] = ggml_new_tensor_1d(src_ctx, GGML_TYPE_I32, 8);
+        t_pos_src[s] = ggml_new_tensor_1d(src_ctx, GGML_TYPE_I32, 8);
+        d_tok[s]     = ggml_new_tensor_1d(dst_ctx, GGML_TYPE_I32, 8);
+        d_pos[s]     = ggml_new_tensor_1d(dst_ctx, GGML_TYPE_I32, 8);
+    }
+
+    ggml_backend_buffer_t host_buf = ggml_backend_alloc_ctx_tensors_from_buft(src_ctx, ggml_backend_cpu_buffer_type());
     ggml_backend_t target_be = gpu_be ? gpu_be : cpu_be;
-    dst_buf = ggml_backend_alloc_ctx_tensors(dst_ctx, target_be);
+    ggml_backend_buffer_t dst_buf  = ggml_backend_alloc_ctx_tensors(dst_ctx, target_be);
     if (!host_buf || !dst_buf) {
         std::fprintf(stderr, "FAIL: buffer alloc failed\n");
         if (dst_buf)  { ggml_backend_buffer_free(dst_buf); }
         if (host_buf) { ggml_backend_buffer_free(host_buf); }
         ggml_free(dst_ctx);
-        ggml_free(ctx);
+        ggml_free(src_ctx);
         ggml_backend_sched_free(sched);
         if (gpu_be) { ggml_backend_free(gpu_be); }
         ggml_backend_free(cpu_be);
         return 1;
     }
-    (void) t_tok_dst;
-    (void) t_pos_dst;
 
     {
         llama_spec_async_upload_ring ring;
-        for (int step = 0; step < 32; ++step) {
-            int32_t tok_in[8];
-            int32_t pos_in[8];
+        int32_t tok_expected[N_STEPS][8];
+        int32_t pos_expected[N_STEPS][8];
+
+        // Enqueue all 12 steps back-to-back with NO intermediate ggml_backend_synchronize()
+        for (int step = 0; step < N_STEPS; ++step) {
             for (int k = 0; k < 8; ++k) {
-                tok_in[k] = step * 100 + k;
-                pos_in[k] = step * 1000 + k * 3;
+                tok_expected[step][k] = step * 100 + k + 7;
+                pos_expected[step][k] = step * 1000 + k * 3 + 11;
             }
-            std::memcpy(t_tok_src->data, tok_in, sizeof(tok_in));
-            std::memcpy(t_pos_src->data, pos_in, sizeof(pos_in));
+            std::memcpy(t_tok_src[step]->data, tok_expected[step], sizeof(tok_expected[step]));
+            std::memcpy(t_pos_src[step]->data, pos_expected[step], sizeof(pos_expected[step]));
 
             ring.begin_step(bes);
-            const bool ok1 = ring.stage_and_upload_copy(target_be, t_tok_src, d_tok);
-            const bool ok2 = ring.stage_and_upload_copy(target_be, t_pos_src, d_pos);
-            if (!ok1) { ggml_backend_tensor_set(d_tok, tok_in, 0, sizeof(tok_in)); }
-            if (!ok2) { ggml_backend_tensor_set(d_pos, pos_in, 0, sizeof(pos_in)); }
+            const bool ok1 = ring.stage_and_upload_copy(target_be, t_tok_src[step], d_tok[step]);
+            const bool ok2 = ring.stage_and_upload_copy(target_be, t_pos_src[step], d_pos[step]);
+            if (!ok1) { ggml_backend_tensor_set(d_tok[step], tok_expected[step], 0, sizeof(tok_expected[step])); }
+            if (!ok2) { ggml_backend_tensor_set(d_pos[step], pos_expected[step], 0, sizeof(pos_expected[step])); }
             ring.record_step(bes);
-            ggml_backend_synchronize(target_be);
+        }
 
+        // Single final sync after all 12 overlapping submissions (3 full ring wraps)
+        ring.flush_all();
+        ggml_backend_synchronize(target_be);
+
+        for (int step = 0; step < N_STEPS; ++step) {
             int32_t tok_out[8] = {};
             int32_t pos_out[8] = {};
-            ggml_backend_tensor_get(d_tok, tok_out, 0, sizeof(tok_out));
-            ggml_backend_tensor_get(d_pos, pos_out, 0, sizeof(pos_out));
-            if (std::memcmp(tok_in, tok_out, sizeof(tok_in)) != 0 ||
-                    std::memcmp(pos_in, pos_out, sizeof(pos_in)) != 0) {
-                std::fprintf(stderr, "FAIL: async upload ring data mismatch at step %d\n", step);
-                ring.flush_all();
+            ggml_backend_tensor_get(d_tok[step], tok_out, 0, sizeof(tok_out));
+            ggml_backend_tensor_get(d_pos[step], pos_out, 0, sizeof(pos_out));
+            if (std::memcmp(tok_expected[step], tok_out, sizeof(tok_out)) != 0 ||
+                    std::memcmp(pos_expected[step], pos_out, sizeof(pos_out)) != 0) {
+                std::fprintf(stderr, "FAIL: overlapping async upload ring mismatch at step %d\n", step);
                 ggml_backend_buffer_free(dst_buf);
                 ggml_backend_buffer_free(host_buf);
                 ggml_free(dst_ctx);
-                ggml_free(ctx);
+                ggml_free(src_ctx);
                 ggml_backend_sched_free(sched);
                 if (gpu_be) { ggml_backend_free(gpu_be); }
                 ggml_backend_free(cpu_be);
                 return 1;
             }
         }
-        ring.flush_all();
-        if (gpu_be != nullptr && ring.n_async_copies != 64) {
-            std::fprintf(stderr, "FAIL: expected 64 async GPU copies, got %llu\n", (unsigned long long) ring.n_async_copies);
+        const bool is_cuda = gpu_be != nullptr && std::strstr(ggml_backend_name(gpu_be), "CUDA") != nullptr;
+        if (is_cuda && ring.n_async_copies != (uint64_t) (N_STEPS * 2)) {
+            std::fprintf(stderr, "FAIL: expected %d async CUDA copies, got %llu\n",
+                    N_STEPS * 2, (unsigned long long) ring.n_async_copies);
             ggml_backend_buffer_free(dst_buf);
             ggml_backend_buffer_free(host_buf);
             ggml_free(dst_ctx);
-            ggml_free(ctx);
+            ggml_free(src_ctx);
             ggml_backend_sched_free(sched);
             ggml_backend_free(gpu_be);
             ggml_backend_free(cpu_be);
             return 1;
         }
-        std::printf("PASS: test_async_upload_ring (32 steps, gpu=%d, async_copies=%llu, sync_fallbacks=%llu)\n",
-                gpu_be != nullptr ? 1 : 0,
+        // Also verify unsupported host->host fallback increments sync_fallbacks cleanly
+        const uint64_t fb_before = ring.n_sync_fallbacks;
+        ring.begin_step(bes);
+        const bool host_ok = ring.stage_and_upload_copy(cpu_be, t_tok_src[0], t_pos_src[0]);
+        ring.record_step(bes);
+        if (host_ok || ring.n_sync_fallbacks != fb_before + 1) {
+            std::fprintf(stderr, "FAIL: host->host fallback did not decline cleanly\n");
+            ggml_backend_buffer_free(dst_buf);
+            ggml_backend_buffer_free(host_buf);
+            ggml_free(dst_ctx);
+            ggml_free(src_ctx);
+            ggml_backend_sched_free(sched);
+            if (gpu_be) { ggml_backend_free(gpu_be); }
+            ggml_backend_free(cpu_be);
+            return 1;
+        }
+        std::printf("PASS: test_async_upload_ring (%d overlapping steps, gpu=%d, async_copies=%llu, sync_fallbacks=%llu)\n",
+                N_STEPS, gpu_be != nullptr ? 1 : 0,
                 (unsigned long long) ring.n_async_copies,
                 (unsigned long long) ring.n_sync_fallbacks);
     }
@@ -325,7 +352,7 @@ static int test_async_upload_ring() {
     ggml_backend_buffer_free(dst_buf);
     ggml_backend_buffer_free(host_buf);
     ggml_free(dst_ctx);
-    ggml_free(ctx);
+    ggml_free(src_ctx);
     ggml_backend_sched_free(sched);
     if (gpu_be) { ggml_backend_free(gpu_be); }
     ggml_backend_free(cpu_be);

@@ -4744,6 +4744,9 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
         LLAMA_LOG_ERROR("%s: failed to recreate scheduler\n", __func__);
         return false;
     }
+    if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled()) {
+        ggml_backend_sched_set_input_copy_callback(sched.get(), sched_copy_mtp_inputs, this);
+    }
     sync_moe_keep();
 
     auto reserve_mctx = memory->init_full();
@@ -5326,7 +5329,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
                 sched_pipeline_parallel = false;
                 ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
                 ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
-                if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled()) {
+                if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled()) {
                     ggml_backend_sched_set_input_copy_callback(sched.get(), sched_copy_mtp_inputs, this);
                 }
                 llama_sched_set_moe_layer_backends(sched.get(), model, backends);
@@ -16363,7 +16366,7 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, bool cp
     sched_sync_pending = true;
     ev_peer_compute_recorded = false;
     ev_peer_h_nextn_only = false;
-    const bool use_dev_async_upload = llama_spec_dev_accept_enabled() && !b1_cur.active;
+    const bool use_dev_async_upload = llama_spec_dev_accept_enabled() && !b1_cur.active && !mtp_pipe.active && !mtp_pipe.pending;
     struct spec_async_upload_guard {
         llama_spec_async_upload_ring * ring     = nullptr;
         const std::vector<ggml_backend_t> * bes = nullptr;
@@ -16562,7 +16565,7 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
     }
     // [DEVACCEPT] LLAMA_SPEC_DEV_ACCEPT=1: stage host->GPU/Meta graph metadata inputs into pinned ring
     // and dispatch true async DMA copies instead of synchronous unpinned driver staging.
-    if (llama_spec_dev_accept_enabled() && !lctx->b1_cur.active &&
+    if (llama_spec_dev_accept_enabled() && !lctx->b1_cur.active && !lctx->mtp_pipe.active && !lctx->mtp_pipe.pending &&
             lctx->spec_async_upload.stage_and_upload_copy(backend, src, dst)) {
         return true;
     }

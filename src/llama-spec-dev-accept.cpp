@@ -106,7 +106,8 @@ static bool can_async_upload_dst(ggml_backend_t be, const ggml_tensor * dst, siz
     if (ggml_backend_is_meta(be)) {
         ggml_backend_meta_split_state ss{};
         size_t n_devs = 0;
-        if (!ggml_backend_meta_get_tensor_split_state(dst, &ss, &n_devs)) {
+        const size_t n_be = ggml_backend_meta_n_backends(be);
+        if (n_be == 0 || !ggml_backend_meta_get_tensor_split_state(dst, &ss, &n_devs) || n_devs != n_be) {
             return false;
         }
         if (ss.n_segments != 1 || ss.nr[0] != 1) {
@@ -150,6 +151,8 @@ void llama_spec_async_upload_ring::free_slot(slot & s) {
     }
     s.events.clear();
     s.ev_backends.clear();
+    s.sync_backends.clear();
+    s.tracked_gpus.clear();
     if (s.buf != nullptr) {
         ggml_backend_buffer_free(s.buf);
         s.buf = nullptr;
@@ -266,10 +269,10 @@ void llama_spec_async_upload_ring::record_step(const std::vector<ggml_backend_t>
     std::vector<ggml_backend_t> simple_gpus;
     collect_simple_gpu_backends(gpu_backends, simple_gpus);
 
-    bool rebuild_events = s.ev_backends.size() != simple_gpus.size();
+    bool rebuild_events = s.tracked_gpus.size() != simple_gpus.size();
     if (!rebuild_events) {
         for (size_t i = 0; i < simple_gpus.size(); ++i) {
-            if (s.ev_backends[i] != simple_gpus[i]) {
+            if (s.tracked_gpus[i] != simple_gpus[i]) {
                 rebuild_events = true;
                 break;
             }
@@ -284,28 +287,32 @@ void llama_spec_async_upload_ring::record_step(const std::vector<ggml_backend_t>
         }
         s.events.clear();
         s.ev_backends.clear();
+        s.sync_backends.clear();
+        s.tracked_gpus = simple_gpus;
         for (ggml_backend_t be : simple_gpus) {
             ggml_backend_event_t ev = ggml_backend_event_new(ggml_backend_get_device(be));
             if (ev != nullptr) {
                 s.ev_backends.push_back(be);
                 s.events.push_back(ev);
+            } else {
+                // Backend does not provide events: track for immediate synchronous drain below.
+                s.sync_backends.push_back(be);
             }
         }
-    }
-
-    if (s.events.empty()) {
-        for (ggml_backend_t be : simple_gpus) {
-            ggml_backend_synchronize(be);
-        }
-        s.used_async = false;
-        s.pending    = false;
-        return;
     }
 
     for (size_t i = 0; i < s.events.size(); ++i) {
         ggml_backend_event_record(s.events[i], s.ev_backends[i]);
     }
-    s.pending = true;
+    for (ggml_backend_t be : s.sync_backends) {
+        ggml_backend_synchronize(be);
+    }
+    if (s.events.empty()) {
+        s.used_async = false;
+        s.pending    = false;
+    } else {
+        s.pending = true;
+    }
 }
 
 void llama_spec_async_upload_ring::flush_all() {
