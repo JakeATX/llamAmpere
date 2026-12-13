@@ -2297,7 +2297,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             const char * value = getenv("GGML_CUDA_LID_WMMA");
             return value != nullptr && value[0] == '1';
         }();
-        if (use_prefill && n_embd == 128 && n_head == 4 && n_batch >= 8 && k->type == GGML_TYPE_F32 && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) {
+        if (use_prefill && !q_rot_req && n_embd == 128 && n_head == 4 && n_batch >= 8 && k->type == GGML_TYPE_F32 && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) {
             const dim3 block(WARP_SIZE, 8);
             const dim3 grid(n_kv / 64 + (n_kv % 64 != 0), n_batch / 8 + (n_batch % 8 != 0), n_stream);
             lightning_indexer_kernel_prefill<<<grid, block, 0, ctx.stream()>>>(
@@ -2497,6 +2497,11 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
              eff_k_type == GGML_TYPE_BF16 || eff_k_type == GGML_TYPE_Q8_0);
         ggml_cuda_pool_alloc<char> lid_ref(ctx.pool());
         if ((multi && lid_multi == 2) || (use_rows && lid_rows == 2)) {
+            if (q_rot_req && !q_rot) {
+                // Allocate outer-scope q_rot_buf before inner-scope lid_ref so VMM pool LIFO order holds.
+                q_d = lightning_indexer_rot_q(ctx, q, q_rot_buf);
+                q_rot = true;
+            }
             lid_ref.alloc(ggml_nbytes(dst));
         }
         float * const dst_out = dst_d;

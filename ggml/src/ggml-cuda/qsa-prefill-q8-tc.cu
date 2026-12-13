@@ -1287,7 +1287,9 @@ bool ggml_cuda_qsa_wht128_rotate_supported(const int device, const ggml_tensor *
         return false;
     }
     const int cc = ggml_cuda_info().devices[device].cc;
-    return GGML_CUDA_CC_IS_NVIDIA(cc) && dst->src[0]->type == GGML_TYPE_F32 && dst->src[0]->ne[0] == 128;
+    const int64_t n_head = dst->src[0]->ne[1];
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && dst->src[0]->type == GGML_TYPE_F32 && dst->src[0]->ne[0] == 128 &&
+           (n_head == 4 || n_head == 16);
 }
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

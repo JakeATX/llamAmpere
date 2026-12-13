@@ -4189,16 +4189,6 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
-    if (p0 == 0 && p1 == std::numeric_limits<llama_pos>::max() && !sc_info.empty() && cow_alias) {
-        // An abandoned child must not receive a queued copy when its slot is reused.
-        for (size_t i = sc_info.sdst.size(); i > 0; --i) {
-            if (seq_id < 0 || sc_info.sdst[i - 1] == seq_to_stream[seq_id]) {
-                sc_info.ssrc.erase(sc_info.ssrc.begin() + i - 1);
-                sc_info.sdst.erase(sc_info.sdst.begin() + i - 1);
-            }
-        }
-    }
-
     if (seq_id >= 0) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
         auto & head  = v_heads[seq_to_stream[seq_id]];
@@ -5338,7 +5328,12 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                             continue;
                         }
                         if (!cow_detach(buf, dst_offset, size)) {
-                            throw std::runtime_error("unable to detach CUDA KV stream for copy");
+                            LLAMA_LOG_ERROR("%s: unable to detach CUDA KV stream %u for copy\n", __func__, sdst);
+                            restore_remaining_copies(i);
+                            if (ok_out != nullptr) {
+                                *ok_out = false;
+                            }
+                            return updated;
                         }
                     }
                     ggml_backend_tensor_copy(src, dst);

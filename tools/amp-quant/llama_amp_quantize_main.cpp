@@ -1385,6 +1385,17 @@ int main(int argc, char ** argv) {
         }
     }
 
+    if (g_stop_requested) {
+        fout.close();
+        std::error_code ec;
+        fs::remove(tmp_out_path, ec);
+        gguf_free(gf_out);
+        cleanup_in();
+        printf("[llama-amp-quantize] stop requested: finished '%s', %u shards saved, resume with the same command\n",
+               last_encoded.empty() ? "-" : last_encoded.c_str(), n_shards_saved);
+        return 128 + (int) g_stop_requested;
+    }
+
     std::signal(SIGINT, SIG_DFL);
     std::signal(SIGTERM, SIG_DFL);
 
