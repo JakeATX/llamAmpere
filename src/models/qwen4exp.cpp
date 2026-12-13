@@ -4,6 +4,7 @@
 #include "llama-impl.h"
 #include "llama-lsa.h"
 #include "llama-split-buft.h"
+#include "llama-kv-tier.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-moe-cache.h"
@@ -3519,6 +3520,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     }
     res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
     cb(score, "indexer_score", il);
+    if (llama_kv_tier_cfg().enabled && mctx_hyb != nullptr && mctx_hyb->get_attn() != nullptr) {
+        if (const ggml_tensor * body_il = mctx_hyb->get_attn()->get_sj_kvarn_body(il)) {
+            const auto & sj = mctx_hyb->get_attn()->get_sj_kvarn();
+            const bool is_paged = mctx_hyb->get_attn()->get_n_stream_cache() > 1;
+            llama_kv_tier_bind_scores(score, body_il, (uint32_t) kpool, sj.sink, is_paged);
+            if (res && body_il->buffer) {
+                res->add_kv_tier_score(
+                        ggml_backend_buft_get_device(ggml_backend_buffer_get_type(body_il->buffer)), score);
+            }
+        }
+    }
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
@@ -4024,7 +4036,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
                 if (!r || !r->buffer) {
                     return false;
                 }
-                return llama_buft_is_split_body(ggml_backend_buffer_get_type(r->buffer));
+                auto * btype = ggml_backend_buffer_get_type(r->buffer);
+                return llama_buft_is_split_body(btype) || llama_buft_is_kv_tier(btype);
             }();
             const bool q4_sjqsa_fused_ok = q4_sjqsa_fused_wants && !body_is_resident;
             if (!rows_packed_sj && !q4p_qsatopk_wants && !q4_sjqsa_fused_ok) {

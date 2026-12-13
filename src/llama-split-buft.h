@@ -85,3 +85,10 @@ static inline bool llama_buft_is_lsa_page(ggml_backend_buffer_type_t buft) {
 static inline bool llama_buft_is_split_body(ggml_backend_buffer_type_t buft) {
     return llama_buft_is_qsa_split(buft) || llama_buft_is_lsa_strip(buft) || llama_buft_is_lsa_page(buft);
 }
+
+// Dynamic Tiered KV Cache (v0.9): unified 3-stage VMM buffer ("CUDA_KV_Tier_*").
+// Starts in Stage 1 full-VRAM (0 host RAM) and cuts over dynamically to Stage 2/3 (hot VRAM slots + pinned host).
+static inline bool llama_buft_is_kv_tier(ggml_backend_buffer_type_t buft) {
+    const char * name = buft ? ggml_backend_buft_name(buft) : nullptr;
+    return name && strncmp(name, "CUDA_KV_Tier_", 13) == 0;
+}

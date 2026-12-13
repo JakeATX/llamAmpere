@@ -27,6 +27,7 @@
 #include "llama-sampler.h"
 
 #include "llama-kv-cache.h"
+#include "llama-kv-tier.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
@@ -2677,11 +2678,23 @@ llm_graph_result::llm_graph_result(int64_t max_nodes) : max_nodes(max_nodes) {
     debug = LLAMA_GRAPH_RESULT_DEBUG ? atoi(LLAMA_GRAPH_RESULT_DEBUG) : 0;
 }
 
+llm_graph_result::~llm_graph_result() {
+    for (const auto & [dev, scores] : kv_tier_score_bindings) {
+        llama_kv_tier_unbind_scores(dev, scores);
+    }
+    kv_tier_score_bindings.clear();
+}
+
 int64_t llm_graph_result::get_max_nodes() const {
     return max_nodes;
 }
 
 void llm_graph_result::reset() {
+    for (const auto & [dev, scores] : kv_tier_score_bindings) {
+        llama_kv_tier_unbind_scores(dev, scores);
+    }
+    kv_tier_score_bindings.clear();
+
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
@@ -7360,6 +7373,16 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
                     if (!selu && uop) {
                         ggml_tensor * Ul = ggml_lsa_unit_lse(ctx0, PT, qi, mk2, (int) F, (float) cfg.block_tau);
                         cb(Ul, "lsa_unit_lse", il);
+                        if (llama_kv_tier_cfg().enabled && inp->mctx != nullptr && inp->mctx->get_sj_kvarn_body(il) != nullptr) {
+                            const ggml_tensor * body_il = inp->mctx->get_sj_kvarn_body(il);
+                            const auto & sj = inp->mctx->get_sj_kvarn();
+                            const bool is_paged = inp->mctx->get_n_stream_cache() > 1;
+                            llama_kv_tier_bind_scores(Ul, body_il, (uint32_t) F, sj.sink, is_paged);
+                            if (res && body_il->buffer) {
+                                res->add_kv_tier_score(
+                                        ggml_backend_buft_get_device(ggml_backend_buffer_get_type(body_il->buffer)), Ul);
+                            }
+                        }
                         if (!cfg.score_log.empty() && n_kv >= cfg.score_log_min_kv && Ul->type == GGML_TYPE_F32) {
                             // LLAMA_LSA_SCORE_LOG: row 0 position, T, then the row max of each unit score, to the host log
                             ggml_tensor * um = Ul;

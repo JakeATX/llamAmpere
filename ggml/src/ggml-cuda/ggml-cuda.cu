@@ -114,6 +114,7 @@
 #include "ggml-cuda/nk-dspark-head.cuh"
 #include "ggml-cuda/nk-dense-tc.cuh"
 #include "ggml-cuda/nk-q6k-head.cuh"
+#include "ggml-cuda/kv-tier-buf.cuh"
 #include "ggml-cuda/nvfp4pf.cuh"
 #include "ggml-cuda/nvfp4-pf-fast.cuh"
 #include "ggml-cuda/nvfp4-dense-hmma.cuh"
@@ -6310,6 +6311,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_LSA_UNIT_LSE:
             ggml_cuda_lsa_unit_lse(ctx, dst);
+            ggml_cuda_kv_tier_ingest_scores(ctx, dst);
             break;
         case GGML_OP_LSA_R2_MASS:
             ggml_cuda_lsa_r2_mass(ctx, dst);
@@ -6701,6 +6703,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_LIGHTNING_INDEXER:
             ggml_cuda_lightning_indexer(ctx, dst);
+            ggml_cuda_kv_tier_ingest_scores(ctx, dst);
             break;
         case GGML_OP_TOP_K_MASK:
             ggml_cuda_op_top_k_mask(ctx, dst);
@@ -8153,6 +8156,10 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
             res = true;
         }
     }
+    const bool kv_tier_changed = !ggml_cuda_kv_tier_graph_matches(graph, graph->instance, true);
+    if (kv_tier_changed) {
+        res = true;
+    }
 
     // A live tensor can only reference a KV streaming runtime by holding a
     // reference to its buffer, which in turn holds a reference to the
@@ -8181,7 +8188,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         }
     }
 
-    if (!moe_cache_changed && !lsa_j3_changed && !q8p_changed && !nvfp4p_changed && cgraph->uid != 0 &&
+    if (!moe_cache_changed && !lsa_j3_changed && !q8p_changed && !nvfp4p_changed && !kv_tier_changed && cgraph->uid != 0 &&
         cgraph->uid == graph->uid &&
         kv_stream_generation == previous_kv_stream_generation) {
         GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
@@ -24065,7 +24072,8 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                          ggml_backend_buft_is_cuda_kv_stream(node->buffer->buft) ||
                          ggml_backend_buft_is_cuda_qsa_raw_host(node->buffer->buft) ||
                          ggml_backend_buft_is_cuda_inklsa_host(node->buffer->buft) ||
-                         ggml_cuda_qsa_resident_is_buft(node->buffer->buft)) &&
+                         ggml_cuda_qsa_resident_is_buft(node->buffer->buft) ||
+                         ggml_cuda_kv_tier_is_buft(node->buffer->buft)) &&
                         node->buffer->buft->device == expected_dev) ||
                        ((integrated || ggml_cuda_host_weights_enabled()) &&
                         ggml_backend_buft_is_cuda_host(node->buffer->buft)));
@@ -24076,7 +24084,8 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                                  ggml_backend_buft_is_cuda_kv_stream(node->src[j]->buffer->buft) ||
                                  ggml_backend_buft_is_cuda_qsa_raw_host(node->src[j]->buffer->buft) ||
                                  ggml_backend_buft_is_cuda_inklsa_host(node->src[j]->buffer->buft) ||
-                                 ggml_cuda_qsa_resident_is_buft(node->src[j]->buffer->buft)) &&
+                                 ggml_cuda_qsa_resident_is_buft(node->src[j]->buffer->buft) ||
+                                 ggml_cuda_kv_tier_is_buft(node->src[j]->buffer->buft)) &&
                                 node->src[j]->buffer->buft->device == expected_dev) ||
                                ((integrated || ggml_cuda_host_weights_enabled()) &&
                                 ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)) ||
@@ -24655,6 +24664,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     graph->moe_cache_generation == ggml_cuda_moe_cache_device_capture_generation(cuda_ctx->device) &&
                     (!(ggml_cuda_q8p_enabled() || ggml_cuda_q8p_active()) || ggml_cuda_q8p_graph_matches(graph, false)) &&
                     (!ggml_cuda_lsa_j3_graphs() || graph->lsa_j3_generation == ggml_cuda_lsa_j3_generation()) &&
+                    ggml_cuda_kv_tier_graph_matches(graph, graph->instance, false) &&
                     (!ggml_cuda_nvfp4_planar_enabled() || graph->nvfp4p_generation == ggml_cuda_nvfp4_planar_generation())) {
                 graph->recaptured_last = false;
                 use_cuda_graph = true;
@@ -26143,7 +26153,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              (i == 0 && (op->op == GGML_OP_GET_ROWS || op->op == GGML_OP_SET_ROWS || op->op == GGML_OP_QSA_POOL_UPDATE))))) {
             return false; // never stream the mapped history: only named rows cross the bus
         }
-        if (src && src->buffer && ggml_cuda_qsa_resident_is_buft(src->buffer->buft)) {
+        if (src && src->buffer && (ggml_cuda_qsa_resident_is_buft(src->buffer->buft) || ggml_cuda_kv_tier_is_buft(src->buffer->buft))) {
             if (src->buffer->buft->device != dev ||
                 !((op->op == GGML_OP_FLASH_ATTN_EXT && i == 5) || op->op == GGML_OP_SJKVARN_SEAL ||
                   (op->op == GGML_OP_LSA_PREFETCH && i == 1))) { // LLAMA_LSA_J3: the slot map of the target body
@@ -26835,6 +26845,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
     return (ggml_backend_buft_is_cuda(buft) && buft->device == dev)
         || (ggml_backend_buft_is_cuda_kv_stream(buft) && buft->device == dev)
         || (ggml_cuda_qsa_resident_is_buft(buft) && buft->device == dev)
+        || (ggml_cuda_kv_tier_is_buft(buft) && buft->device == dev)
         || (ggml_backend_buft_is_cuda_qsa_raw_host(buft) && buft->device == dev)
         || (ggml_backend_buft_is_cuda_inklsa_host(buft) && buft->device == dev)
         || ((integrated || ggml_cuda_host_weights_enabled()) && ggml_backend_buft_is_cuda_host(buft));
@@ -27727,6 +27738,75 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_qsa_page_buffer_type") == 0) { // LLAMA_LSA_RESIDENT on low-bit bodies (opt-in)
         return (void *) ggml_backend_cuda_qsa_page_buffer_type;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_vmm_available") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_vmm_available;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_first_ranges") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_first_ranges;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_buffer_type") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_buffer_type;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_get_stats") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_get_stats;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_set_hard_reserve") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_set_hard_reserve;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_estimate_bytes") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_estimate_bytes;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_map_groups") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_map_groups;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_extend_stage2_vmm") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_extend_stage2_vmm;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_begin_cutover") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_begin_cutover;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_step_cutover") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_step_cutover;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_update_policy") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_update_policy;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_shrink_slots") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_shrink_slots;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_reset_to_stage1") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_reset_to_stage1;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_bind_scores") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_bind_scores;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_unbind_scores") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_unbind_scores;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_test_resolve") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_test_resolve;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_test_capture_replay") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_test_capture_replay;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_test_seal_refresh") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_test_seal_refresh;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_test_async_stage") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_test_async_stage;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_test_paged_scores") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_test_paged_scores;
+    }
+    if (strcmp(name, "ggml_cuda_kv_tier_body") == 0) {
+        return (void *) ggml_cuda_kv_tier_body;
+    }
+    if (strcmp(name, "ggml_cuda_kv_tier_generation") == 0) {
+        return (void *) ggml_cuda_kv_tier_generation;
+    }
+    if (strcmp(name, "ggml_cuda_kv_tier_graph_matches") == 0) {
+        return (void *) ggml_cuda_kv_tier_graph_matches;
     }
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_register_host_buffer;

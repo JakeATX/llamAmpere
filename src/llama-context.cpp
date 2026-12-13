@@ -3111,6 +3111,18 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     return peak > cur ? peak - cur : 0;
                 };
             }
+            if (kv && kv->kv_tier_on()) {
+                // M1: Bind every CUDA backend to its matching physical device entry (supports multi-GPU layer-split).
+                for (ggml_backend_t be : backend_ptrs) {
+                    if (be != backend_tsplit_sampler) {
+                        ggml_backend_dev_t bdev = ggml_backend_get_device(be);
+                        kv->kv_tier_bind_backend(bdev, be);
+                        if (kv->kv_tier_be == nullptr && bdev == kv->kv_tier_device()) {
+                            kv->kv_tier_be = be;
+                        }
+                    }
+                }
+            }
         }
         // fork (WIN0LOAN): an MTP draft window cache with a movable window gets the loan
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.draft_attn_window_max > cparams.draft_attn_window) {
@@ -17388,9 +17400,9 @@ class llama_io_write_device : public llama_io_write_i {
             const bool meta_range_io = ggml_backend_meta_buft_n_bufts(buft) > 0;
 
             if (need_alloc) {
-                // fork: split QSA/LSA resident checkpoints and Meta axis-split checkpoints store canonical host bytes
-                // in CPU RAM without creating 1D byte views over axis-split Meta tensors.
-                auto * copy_buft = (llama_buft_is_split_body(buft) || meta_range_io) ? ggml_backend_cpu_buffer_type() : buft;
+                // fork: split QSA/LSA resident checkpoints, dynamic tiered KV checkpoints, and Meta axis-split checkpoints
+                // store canonical host bytes in CPU RAM without creating 1D byte views over axis-split Meta tensors or a second card VMM window.
+                auto * copy_buft = (llama_buft_is_split_body(buft) || llama_buft_is_kv_tier(buft) || meta_range_io) ? ggml_backend_cpu_buffer_type() : buft;
                 const size_t align = ggml_backend_buft_get_alignment(copy_buft);
                 size_t required_alloc_size = 0;
                 for (auto * cpy_t : mbuf.cpy) {

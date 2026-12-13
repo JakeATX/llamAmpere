@@ -6,6 +6,7 @@
 // [g*H*rec_bytes, (g+1)*H*rec_bytes) (group-major, see the seal kernel), so the groups below a position are a prefix.
 
 #include "llama-kv-cache.h"
+#include "llama-split-buft.h"
 
 #include "llama-impl.h"
 #include "llama-smallfit.h"
@@ -75,10 +76,53 @@ size_t llama_kv_cache::elastic_boot_mapped_estimate(const ggml_context * ctx, gg
     return n_pages * page;
 }
 
+uint32_t llama_kv_cache::kv_tier_boot_groups() const {
+    return sj_kvarn_n_groups > 0 ? std::min<uint32_t>(sj_kvarn_n_groups, 128u) : 0u;
+}
+
+size_t llama_kv_cache::kv_tier_boot_mapped_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const {
+    const uint32_t boot_groups = kv_tier_boot_groups();
+    std::vector<size_t> off, len;
+    const size_t total = elastic_plan_boot_ranges(ctx, buft, sj_kvarn_n_groups, boot_groups, off, len);
+    if (total == 0 || boot_groups == 0) { return 0; }
+    if (boot_groups >= sj_kvarn_n_groups) { return total; }
+    constexpr size_t page = size_t(2) << 20;
+    const size_t total_pages = std::max<size_t>(1, (total + page - 1) / page);
+    size_t n_pages = 0, next_page = 0;
+    for (size_t i = 0; i < off.size(); ++i) {
+        if (len[i] == 0) { continue; }
+        const size_t lo = std::max(off[i] / page, next_page);
+        const size_t hi = std::min(total_pages - 1, (off[i] + len[i] - 1) / page);
+        if (hi + 1 > lo) { n_pages += hi + 1 - lo; next_page = hi + 1; }
+    }
+    return n_pages * page;
+}
+
 llama_kv_cache::elastic_first_fn llama_kv_cache::elastic_arm_boot_ranges(const ggml_context * ctx, ggml_backend_buffer_type_t buft) {
     const char * bname = buft ? ggml_backend_buft_name(buft) : nullptr;
-    if (ctxs_bufs.no_alloc || !sj_kvarn.elastic_mu_owner || !sj_kvarn_paged || !sj_kvarn_shared_pool || sj_kvarn_n_groups == 0 ||
-            bname == nullptr || strstr(bname, "_Elastic") == nullptr) { return nullptr; }
+    if (ctxs_bufs.no_alloc || sj_kvarn_n_groups == 0 || bname == nullptr) {
+        return nullptr;
+    }
+    // B1: Dynamic Tiered KV Cache (CUDA_KV_Tier_*) arms only initial Stage 1 boot pages at allocation time
+    // so startup NEVER physically allocates the full virtual KV cache before shrinking it!
+    if (llama_buft_is_kv_tier(buft)) {
+        const uint32_t boot_groups = kv_tier_boot_groups();
+        if (boot_groups == 0 || boot_groups >= sj_kvarn_n_groups) {
+            return nullptr;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        auto first_fn = dev ? (elastic_first_fn) ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_kv_tier_first_ranges") : nullptr;
+        if (first_fn == nullptr) {
+            return nullptr;
+        }
+        std::vector<size_t> off, len;
+        elastic_plan_boot_ranges(ctx, buft, sj_kvarn_n_groups, boot_groups, off, len);
+        first_fn(off.data(), len.data(), (int) off.size());
+        return first_fn;
+    }
+    if (!sj_kvarn.elastic_mu_owner || !sj_kvarn_paged || !sj_kvarn_shared_pool ||
+            strstr(bname, "_Elastic") == nullptr) { return nullptr; }
     const uint32_t boot_groups = elastic_mu_boot_groups();
     if (boot_groups >= sj_kvarn_n_groups) { return nullptr; }
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
@@ -394,7 +438,8 @@ bool llama_kv_cache::elastic_fit(uint32_t n_pos, bool shrink) {
 }
 
 void llama_kv_cache::sj_kvarn_free_put(int32_t r) {
-    if (elastic_buf == nullptr || !sj_kvarn_paged) {
+    // B3: Keep sj_kvarn_free sorted descending (lowest ID on top for pop_back()) for BOTH elastic_buf AND kv_tier!
+    if ((elastic_buf == nullptr && !kv_tier.active()) || !sj_kvarn_paged) {
         sj_kvarn_free.push_back(r);
         return;
     }
