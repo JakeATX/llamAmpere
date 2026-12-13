@@ -13617,7 +13617,7 @@ private:
                                 static bool logged_dev_accept = false;
                                 if (!logged_dev_accept) {
                                     logged_dev_accept = true;
-                                    SRV_INF("%s", "[DEVACCEPT] coalesced speculative verify accept & async pinned-host input upload ENGAGED (LLAMA_SPEC_DEV_ACCEPT=1)\n");
+                                    SRV_INF("%s", "[DEVACCEPT] coalesced speculative verify accept ENGAGED (LLAMA_SPEC_DEV_ACCEPT=1)\n");
                                 }
                             }
                             accepted = !synth_probs.empty()

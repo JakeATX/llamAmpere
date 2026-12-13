@@ -1,10 +1,12 @@
 #include "llama-spec-dev-accept.h"
 #include "llama-ext.h"
+#include "llama-impl.h"
 
 #include "ggml.h"
 #include "../ggml/src/ggml-backend-impl.h" // ggml_backend_is_meta, ggml_backend_meta_n_backends, ggml_backend_meta_simple_backend, ggml_backend_meta_get_tensor_split_state
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -33,7 +35,7 @@ static size_t align_up(size_t v, size_t align) {
     return (v + align - 1) & ~(align - 1);
 }
 
-static bool is_gpu_backend(ggml_backend_t be) {
+static bool is_cuda_gpu_backend(ggml_backend_t be) {
     if (be == nullptr) {
         return false;
     }
@@ -42,13 +44,17 @@ static bool is_gpu_backend(ggml_backend_t be) {
         return false;
     }
     const auto type = ggml_backend_dev_type(dev);
-    return type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        return false;
+    }
+    const char * name = ggml_backend_name(be);
+    return name != nullptr && std::strncmp(name, "CUDA", 4) == 0;
 }
 
 static void collect_simple_gpu_backends(const std::vector<ggml_backend_t> & in_backends, std::vector<ggml_backend_t> & out) {
     out.clear();
     auto push_unique = [&](ggml_backend_t sb) {
-        if (!is_gpu_backend(sb)) {
+        if (!is_cuda_gpu_backend(sb)) {
             return;
         }
         if (std::find(out.begin(), out.end(), sb) == out.end()) {
@@ -79,11 +85,11 @@ static ggml_backend_dev_t first_gpu_device(const std::vector<ggml_backend_t> & g
             const size_t n = ggml_backend_meta_n_backends(be);
             for (size_t j = 0; j < n; ++j) {
                 ggml_backend_t sb = ggml_backend_meta_simple_backend(be, j);
-                if (is_gpu_backend(sb)) {
+                if (is_cuda_gpu_backend(sb)) {
                     return ggml_backend_get_device(sb);
                 }
             }
-        } else if (is_gpu_backend(be)) {
+        } else if (is_cuda_gpu_backend(be)) {
             return ggml_backend_get_device(be);
         }
     }
@@ -110,6 +116,13 @@ static bool can_async_upload_dst(ggml_backend_t be, const ggml_tensor * dst, siz
         if (n_be == 0 || !ggml_backend_meta_get_tensor_split_state(dst, &ss, &n_devs) || n_devs != n_be) {
             return false;
         }
+        // Restrict Meta async upload to all-CUDA sub-backends (single FIFO stream per device;
+        // avoids bypassing separate transfer-queue dependencies on non-CUDA backends such as Vulkan).
+        for (size_t j = 0; j < n_be; ++j) {
+            if (!is_cuda_gpu_backend(ggml_backend_meta_simple_backend(be, j))) {
+                return false;
+            }
+        }
         if (ss.n_segments != 1 || ss.nr[0] != 1) {
             return false;
         }
@@ -120,7 +133,7 @@ static bool can_async_upload_dst(ggml_backend_t be, const ggml_tensor * dst, siz
         }
         return true;
     }
-    return is_gpu_backend(be);
+    return is_cuda_gpu_backend(be);
 }
 
 llama_spec_async_upload_ring::~llama_spec_async_upload_ring() {
@@ -254,6 +267,12 @@ bool llama_spec_async_upload_ring::stage_and_upload_copy(ggml_backend_t backend,
     s.used       = end;
     s.used_async = true;
     n_async_copies++;
+    if (n_async_copies == 1) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            LLAMA_LOG_INFO("%s: [DEVACCEPT] async pinned-host input upload ENGAGED (LLAMA_SPEC_DEV_ACCEPT=1)\n", __func__);
+        }
+    }
     return true;
 }
 
