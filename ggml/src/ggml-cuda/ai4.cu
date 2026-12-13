@@ -1088,9 +1088,12 @@ static void ai5_midt_width(const uint8_t * W, const int8_t * q, const float * s,
 }
 
 // FEWPORT switches: exactly 0 or 1 (unset = 0); anything else aborts so a typo cannot pass as a measured arm
-static bool ai4_fewport_flag(const char * name) {
+static bool ai4_fewport_flag(const char * name, bool def_on = false) {
     const char * e = getenv(name);
-    if (e == nullptr || *e == '\0' || strcmp(e, "0") == 0) {
+    if (e == nullptr || *e == '\0') {
+        return def_on;
+    }
+    if (strcmp(e, "0") == 0) {
         return false;
     }
     if (strcmp(e, "1") != 0) {
@@ -1099,7 +1102,7 @@ static bool ai4_fewport_flag(const char * name) {
     return true;
 }
 static bool ai4_mmv_cg_on() {
-    static const bool v = ai4_fewport_flag("GGML_CUDA_AI4_MMV_CG");
+    static const bool v = ai4_fewport_flag("GGML_CUDA_AI4_MMV_CG", true);
     return v;
 }
 static bool ai4_midt_u_on() {

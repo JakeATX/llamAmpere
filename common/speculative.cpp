@@ -8517,7 +8517,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
                 !(params.speculative.user_set & (COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP | COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_HOT)) &&
                 params_spec.vocab_map == "auto" && params_spec.vocab_hot == 0) {
             const char * multi_rm24h = std::getenv("LLAMA_MTP_MULTI_RM24H");
-            if (multi_rm24h != nullptr && std::atoi(multi_rm24h) != 0) {
+            if (multi_rm24h == nullptr || multi_rm24h[0] == '\0' || std::atoi(multi_rm24h) != 0) {
                 result.speculative.draft.vocab_map = "auto:rm24h";
             }
         }
