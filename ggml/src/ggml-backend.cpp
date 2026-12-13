@@ -267,7 +267,7 @@ static ggml_backend_buft_alloc_buffer_n_plan_t ggml_backend_buft_alloc_buffer_n_
         }
 
         // flush the current buffer if adding this tensor would exceed max_size
-        if (cur_buf_size > 0 && (cur_buf_size + this_size) > max_size) {
+        if (this_size > 0 && cur_buf_size > 0 && (cur_buf_size + this_size) > max_size) {
             plan.push_back({ cur_buf_size, first, i });
             cur_buf_size = this_size;
             first        = i;
@@ -781,6 +781,11 @@ void ggml_backend_tensor_get_async(ggml_backend_t backend, const struct ggml_ten
     ggml_moe_cache_host_restore((const char *) tensor->data + offset, size);
     GGML_ASSERT(backend);
     GGML_ASSERT(tensor);
+
+    if (size == 0) {
+        return;
+    }
+
     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
     GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor read out of bounds");
 
@@ -2773,7 +2778,10 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
                 if (src == NULL) {
                     continue;
                 }
-                ggml_backend_t src_backend = ggml_backend_sched_get_tensor_backend(sched, src);
+                size_t src_id = ggml_hash_find(&sched->hash_set, src);
+                int src_backend_id = (src_id != GGML_HASHSET_FULL && ggml_bitset_get(sched->hash_set.used, src_id))
+                    ? sched->hv_tensor_backend_ids[src_id] : -1;
+                ggml_backend_t src_backend = src_backend_id != -1 ? sched->backends[src_backend_id] : NULL;
                 GGML_LOG_DEBUG(" %20.20s (%5.5s) [%5.5s %8.8s]", src->name,
                     fmt_size(ggml_nbytes(src)), src_backend ? ggml_backend_name(src_backend) : "NULL", GET_CAUSE(src));
             }

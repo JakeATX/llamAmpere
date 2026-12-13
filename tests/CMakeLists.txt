@@ -277,6 +277,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
+    llama_build_and_test(test-grammar-opaque.cpp NAME test-grammar-opaque-llama-bpe LABEL behavior ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
     llama_build_and_test(test-llama-grammar.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-grammar-clone.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
@@ -888,6 +889,9 @@ llama_build_and_test(test-moe-swap-async-gate.cpp)   # GGML_MOE_SWAP_ASYNC_AUTO:
 llama_build_and_test(test-moe-swap-residency.cpp)    # GGML_MOE_SWAP_RESIDENCY_SCAN: scan == per-candidate lookup
 llama_build_and_test(test-moe-cs-wait.cpp)   # fork CPUSPLIT88: CPU-split join wait rule + GGML_MOE_CPU_SPLIT_TIMEOUT_ABORT
 
+# the internal ops of the MoE expert cache, on the devices that have them
+llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
+
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-model-mmap.cpp)
@@ -955,6 +959,8 @@ endif()
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd)
+
+llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)

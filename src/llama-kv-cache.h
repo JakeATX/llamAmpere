@@ -758,6 +758,8 @@ public:
     size_t   ubloan_bytes(uint32_t rows) const; // K + V bytes of all layers at that size
     bool     ubloan_can_resize(uint32_t rows) const; // false when the resize would refuse (no graph reset needed)
     bool     ubloan_resize(uint32_t rows);
+    // collect cell indices in [0, n_kv) for seq_id with position in [p0, p1)
+    void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
 private:
     // fork (WIN0LOAN): dynamic draft window bounds (dwin_max > dwin_floor = on)
