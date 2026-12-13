@@ -11275,7 +11275,15 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             continue;
         }
         using reset_fn = bool (*)(ggml_backend_t);
-        auto reset = (reset_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
+        reset_fn reset = nullptr;
+        if (sched_stream_released) {
+            reset = (reset_fn) ggml_backend_reg_get_proc_address(
+                    ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset_stream");
+        }
+        if (!reset) {
+            reset = (reset_fn) ggml_backend_reg_get_proc_address(
+                    ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
+        }
         // fork: a non-CUDA GPU backend has no CUDA graphs holding scratch addresses; resize it like the CPU backends.
         if (reset && !reset(backend)) {
             LLAMA_LOG_ERROR("%s: cannot reset graphs on %s before scratch resize\n", __func__, ggml_backend_name(backend));
@@ -11374,9 +11382,13 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             compute_peer->ink_loan_shrink("MTP scratch growth");
         }
     }
+    const bool keep_stream_scoped = sched_stream_released;
     for (;;) {
         sched_reserve_tokens = rows;
         sched_need_reserve = true;
+        if (keep_stream_scoped) {
+            sched_stream_released = true;
+        }
         try {
             sched_reserve(suspend_prompt_cache);
             break;
@@ -19692,6 +19704,73 @@ bool llama_context::sched_release_stream(ggml_backend_dev_t dev) {
     return true;
 }
 
+bool llama_context::sched_mark_stream_reserve() {
+    if (!sched || kv_stream_phase_arena.configured) {
+        return false;
+    }
+    if (mtp_scratch_active) {
+        return false;
+    }
+    for (auto * client : mtp_scratch_clients) {
+        if (client->mtp_scratch_active) {
+            return false;
+        }
+    }
+    auto stream_reset_backend = [](ggml_backend_t backend) -> bool {
+        if (!backend) {
+            return true;
+        }
+        ggml_backend_dev_t bdev = ggml_backend_get_device(backend);
+        if (!bdev || (ggml_backend_dev_type(bdev) != GGML_BACKEND_DEVICE_TYPE_GPU &&
+                      ggml_backend_dev_type(bdev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+            return true;
+        }
+        ggml_backend_synchronize(backend);
+        using reset_fn = bool (*)(ggml_backend_t);
+        auto reset_s = (reset_fn) ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(bdev), "ggml_backend_cuda_graph_reset_stream");
+        if (reset_s != nullptr) {
+            return reset_s(backend);
+        }
+        auto reset_legacy = (reset_fn) ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(bdev), "ggml_backend_cuda_graph_reset");
+        if (reset_legacy != nullptr) {
+            return false;
+        }
+        return true;
+    };
+    if (compute_peer && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && compute_peer->sched &&
+            !(compute_peer->sched_stream_released && compute_peer->sched_need_reserve)) {
+        for (ggml_backend_t pb : compute_peer->backend_ptrs) {
+            if (pb != compute_peer->backend_tsplit_sampler && !stream_reset_backend(pb)) {
+                return false;
+            }
+        }
+        ggml_backend_sched_set_donor(compute_peer->sched.get(), nullptr);
+        for (auto & r : compute_peer->gf_res_prev) {
+            r.reset();
+        }
+        compute_peer->gf_res_prev_active = nullptr;
+        if (!ggml_backend_sched_reset_compute(compute_peer->sched.get())) {
+            return false;
+        }
+        compute_peer->sched_need_reserve = true;
+        compute_peer->sched_stream_released = true;
+    }
+    for (ggml_backend_t backend : backend_ptrs) {
+        if (backend != backend_tsplit_sampler && !stream_reset_backend(backend)) {
+            return false;
+        }
+    }
+    for (auto & r : gf_res_prev) {
+        r.reset();
+    }
+    gf_res_prev_active = nullptr;
+    sched_need_reserve = true;
+    sched_stream_released = true;
+    return true;
+}
+
 llama_vram_borrow_result llama_context::vram_borrow_begin(ggml_backend_dev_t dev, size_t need_bytes, size_t margin_bytes) {
     llama_vram_borrow_result res = {};
     res.margin_bytes = margin_bytes;
@@ -19854,7 +19933,8 @@ llama_vram_borrow_result llama_context::vram_borrow_begin(ggml_backend_dev_t dev
     };
 
     if (free_now < target_free && moe_cache && !moe_cache->suspended() && !(ink_stream && ink_stream->armed()) &&
-            !kv_stream_phase_arena.configured && moe_stream_safe_on_dev() && reset_graphs_and_trim(/* do_trim */ true)) {
+            !kv_stream_phase_arena.configured && moe_stream_safe_on_dev() &&
+            (sched_stream_released || sched_mark_stream_reserve()) && reset_graphs_and_trim(/* do_trim */ true)) {
         for (auto & r : gf_res_prev) {
             r.reset();
         }
@@ -19964,7 +20044,9 @@ size_t llama_context::vram_borrow_end(uint64_t token) {
                         __func__, vram_borrow_pending.moe_orig_size / 1048576.0);
             }
             if (!kv_stream_phase_arena.configured) {
-                sched_need_reserve = true;
+                if ((!sched_stream_released || !sched_need_reserve) && !sched_mark_stream_reserve()) {
+                    sched_need_reserve = true;
+                }
             }
         } else if (moe_cache->size() >= vram_borrow_pending.moe_orig_size) {
             vram_borrow_pending.moe_cache_pending = false;
@@ -19984,6 +20066,14 @@ void llama_context::vram_borrow_try_restore() {
     }
     if (mtp_pipe.pending || (compute_peer != nullptr && compute_peer->mtp_pipe.pending)) {
         return;
+    }
+    if (mtp_scratch_active || ub_loan_active) {
+        return;
+    }
+    for (auto * client : mtp_scratch_clients) {
+        if (client->mtp_scratch_active) {
+            return;
+        }
     }
     const int64_t now = ggml_time_us();
     if (now - vram_borrow_pending.last_retry_us < 1000000) {
@@ -20009,7 +20099,7 @@ void llama_context::vram_borrow_try_restore() {
                             ink_loan_regrown = false;
                         }
                     }
-                    if (!kv_stream_phase_arena.configured) {
+                    if (!kv_stream_phase_arena.configured && !sched_mark_stream_reserve()) {
                         sched_need_reserve = true;
                     }
                     LLAMA_LOG_INFO("%s: [VISDYN] pending MoE expert cache restored (%.1f MiB)\n",
@@ -20021,25 +20111,7 @@ void llama_context::vram_borrow_try_restore() {
                 const size_t prev_working_sz = moe_cache->size();
                 const size_t need_extra = vram_borrow_pending.moe_orig_size - prev_working_sz;
                 if (free_b > need_extra + (size_t(192) << 20)) {
-                    bool graphs_ok = true;
-                    for (ggml_backend_t be : backend_ptrs) {
-                        if (be == backend_tsplit_sampler) { continue; }
-                        ggml_backend_dev_t bdev = ggml_backend_get_device(be);
-                        if (!bdev || (vram_borrow_pending.dev != nullptr && bdev != vram_borrow_pending.dev)) { continue; }
-                        ggml_backend_synchronize(be);
-                        auto reg = ggml_backend_dev_backend_reg(bdev);
-                        using reset_fn = bool (*)(ggml_backend_t);
-                        auto reset_s = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset_stream");
-                        auto reset_l = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
-                        if (reset_s) {
-                            if (!reset_s(be)) { graphs_ok = false; break; }
-                        } else if (reset_l) {
-                            graphs_ok = false; break;
-                        }
-                    }
-                    if (graphs_ok) {
-                        for (auto & r : gf_res_prev) { r.reset(); }
-                        gf_res_prev_active = nullptr;
+                    if (sched_mark_stream_reserve()) {
                         moe_cache->suspend();
                         if (moe_cache->resize(vram_borrow_pending.moe_orig_size) && moe_cache->resume()) {
                             const size_t new_sz = moe_cache->size();
@@ -20055,7 +20127,6 @@ void llama_context::vram_borrow_try_restore() {
                                     ink_loan_regrown = false;
                                 }
                             }
-                            sched_need_reserve = true;
                             LLAMA_LOG_INFO("%s: [VISDYN] pending MoE expert cache restored to %.1f MiB (prev %.1f MiB)\n",
                                     __func__, new_sz / 1048576.0, prev_working_sz / 1048576.0);
                         } else {
@@ -20071,7 +20142,6 @@ void llama_context::vram_borrow_try_restore() {
                                     ink_loan_regrown = false;
                                 }
                             }
-                            sched_need_reserve = true;
                         }
                     }
                 }

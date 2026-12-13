@@ -78,6 +78,7 @@ struct llama_context {
     // backend allocator; the next encode()/decode() re-reserves them
     void sched_release();
     bool sched_release_stream(ggml_backend_dev_t dev);
+    bool sched_mark_stream_reserve();
     void set_vram_reclaim(llama_vram_reclaim_cb cb, void * user_data); // fork (VISROT)
     llama_vram_borrow_result vram_borrow_begin(ggml_backend_dev_t dev, size_t need_bytes, size_t margin_bytes);
     size_t vram_borrow_end(uint64_t token);
