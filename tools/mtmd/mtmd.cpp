@@ -3400,10 +3400,15 @@ int32_t mtmd_batch_estimate_vram(
             return 1;
         }
 
-        size_t weights = 0;
-        ggml_backend_buffer_type_t w_buft = target_dev != nullptr
-            ? ggml_backend_dev_buffer_type(target_dev)
+        ggml_backend_dev_t eff_dev = target_dev != nullptr
+            ? target_dev
+            : (batch->ctx->backends && batch->ctx->backends->backend
+                ? ggml_backend_get_device(batch->ctx->backends->backend)
+                : nullptr);
+        ggml_backend_buffer_type_t w_buft = eff_dev != nullptr
+            ? ggml_backend_dev_buffer_type(eff_dev)
             : nullptr;
+        size_t weights = 0;
         if (w_buft != nullptr && batch->ctx->models.v->ctx_data) {
             const size_t align = std::max<size_t>(1, ggml_backend_buft_get_alignment(w_buft));
             for (ggml_tensor * t = ggml_get_first_tensor(batch->ctx->models.v->ctx_data.get());
@@ -3413,10 +3418,7 @@ int32_t mtmd_batch_estimate_vram(
                 weights += ((alloc_sz + align - 1) / align) * align;
             }
         } else {
-            for (const auto & [dev, sz] : batch->ctx->models.v->mem_weights) {
-                (void) dev;
-                weights += sz;
-            }
+            return 1;
         }
 
         mtmd_image_f32_batch combined = first->tokens_image->batch_f32.clone();
@@ -3438,10 +3440,10 @@ int32_t mtmd_batch_estimate_vram(
             for (const auto & entry : combined.entries) {
                 mtmd_image_f32_batch one;
                 one.entries.push_back(entry);
-                compute = std::max(compute, batch->ctx->ctx_v->estimate_compute_bytes(one, target_dev, fa_type));
+                compute = std::max(compute, batch->ctx->ctx_v->estimate_compute_bytes(one, eff_dev, fa_type));
             }
         } else {
-            compute = batch->ctx->ctx_v->estimate_compute_bytes(combined, target_dev, fa_type);
+            compute = batch->ctx->ctx_v->estimate_compute_bytes(combined, eff_dev, fa_type);
         }
         if (out_weights_bytes) {
             *out_weights_bytes = weights;

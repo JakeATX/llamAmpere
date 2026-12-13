@@ -19827,9 +19827,10 @@ llama_vram_borrow_result llama_context::vram_borrow_begin(ggml_backend_dev_t dev
             if (bname != nullptr && std::strstr(bname, "_Elastic") != nullptr) {
                 return false;
             }
-            if (ggml_backend_buft_get_device(buft) == dev) {
-                on_dev = true;
+            if (ggml_backend_buft_get_device(buft) != dev) {
+                return false; // suspend() releases banks across all devices; only suspend single-device caches on `dev`
             }
+            on_dev = true;
         }
         return on_dev;
     };

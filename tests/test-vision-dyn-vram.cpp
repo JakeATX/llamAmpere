@@ -437,6 +437,15 @@ static int run_gpu_smoke(const char * model_path, const char * mmproj_path, cons
                 if (mtmd_input_chunk_get_type(chunks[c]) != MTMD_INPUT_CHUNK_TYPE_IMAGE) { continue; }
                 mtmd::batch_ptr batch(mtmd_batch_init(mctx_resident));
                 CHECK(mtmd_batch_add_chunk(batch.get(), chunks[c]) == 0, "resident batch_add_chunk failed");
+                if (i == 0 && ref_embd.empty()) {
+                    size_t w_null = 0, c_null = 0, w_expl = 0, c_expl = 0;
+                    CHECK(mtmd_batch_estimate_vram(batch.get(), nullptr, resolved_fa, &w_null, &c_null) == 0,
+                          "NULL-device estimate on resident GPU ctx failed");
+                    CHECK(mtmd_batch_estimate_vram(batch.get(), gpu_dev, resolved_fa, &w_expl, &c_expl) == 0,
+                          "explicit-device estimate on resident GPU ctx failed");
+                    CHECK(w_null == w_expl && c_null == c_expl && w_null > 0 && c_null > 0,
+                          "NULL-device and explicit-device estimates must match on same GPU ctx");
+                }
                 CHECK(mtmd_batch_encode(batch.get()) == 0, "resident batch_encode failed");
                 const float * ref = mtmd_batch_get_output_embd(batch.get(), chunks[c]);
                 const size_t n_vals = mtmd_input_chunk_get_n_tokens(chunks[c]) * (size_t) llama_model_n_embd_inp(model);
