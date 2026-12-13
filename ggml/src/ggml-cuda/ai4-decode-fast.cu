@@ -17,6 +17,18 @@ bool ggml_cuda_ai4_decode_fast_enabled() {
     return on;
 }
 
+static int ai4_decode_fast_balanced_mode() {
+    static const int mode = [] {
+        const char * e = getenv("GGML_CUDA_AI4_FAST_BALANCED");
+        if (e == nullptr || e[0] == '\0') {
+            return 0;
+        }
+        const int v = atoi(e);
+        return (v == 1 || v == 2) ? v : 0;
+    }();
+    return mode;
+}
+
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 
 bool ggml_cuda_ai4_decode_fast_unit_try(
@@ -128,13 +140,16 @@ constexpr __host__ __device__ int unit_smem_bytes() {
     return ring_b > red_b ? ring_b : red_b;
 }
 
-template <int LAY, int XSH, bool ID, int KT, int WARPS, int MINB>
+template <int LAY, int XSH, bool ID, int KT, int WARPS, int MINB, int LOOP = 0>
 static __global__ void __launch_bounds__(WARPS * 32, MINB) k_ai4_decode_fast_unit(
         const uint8_t * __restrict__ W,
         const int8_t  * __restrict__ Xq,
         const float   * __restrict__ Xs,
         float         * __restrict__ Y,
         int64_t ldy, int M, int N_in, int Kr, const ai4k::idmap idm) {
+    static_assert(LOOP == 0 || LOOP == 1 || LOOP == 2, "invalid LOOP mode");
+    static_assert(KT == 0 || LOOP != 1 || (KT % (128 * WARPS) == 0 && (KT / (128 * WARPS)) >= 1), "invalid KT for LOOP==1");
+    static_assert(KT == 0 || LOOP != 2 || (KT % (256 * WARPS) == 0 && (KT / (128 * WARPS)) >= 2), "invalid KT for LOOP==2");
     static_assert(LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT5_U || LAY == ai4k::LAY_AIT3_U ||
                   LAY == ai4k::LAY_AIT2_U || LAY == ai4k::LAY_AIT2P_U, "unit layout");
     static_assert(WARPS == 3 || WARPS == 4, "warps");
@@ -256,8 +271,8 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) k_ai4_decode_fast_uni
     const int K   = KT > 0 ? KT : Kr;
     const int nk  = K / 128;
     const int xsn = K >> (7 + XSH);
-    constexpr bool EXACT_NMY = (KT > 0) && ((KT / 128) % WARPS == 0);
-    const int nmy = EXACT_NMY ? (KT / (128 * WARPS)) : ((nk - warp + WARPS - 1) / WARPS);
+    constexpr bool EXACT_NMY = (LOOP != 0) || ((KT > 0) && ((KT / 128) % WARPS == 0));
+    const int nmy = EXACT_NMY ? (K / (128 * WARPS)) : ((nk - warp + WARPS - 1) / WARPS);
 
     const uint8_t * ws = W + (ID ? (int64_t) e * idm.nb02 : 0) + (int64_t) slab * ai4k::slab_bytes_l<LAY>(K);
     const uint8_t * wp_cur = ws + (int64_t) warp * UB;
@@ -405,8 +420,13 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) k_ai4_decode_fast_uni
 
 #pragma unroll 1
     for (int i0 = 0; i0 < nmy; i0 += 2) {
-        if (i0 < nmy)     body(i0,     0, xa, xb);
-        if (i0 + 1 < nmy) body(i0 + 1, 1, xb, xa);
+        if constexpr (LOOP == 2) {
+            body(i0,     0, xa, xb);
+            body(i0 + 1, 1, xb, xa);
+        } else {
+            if (i0 < nmy)     body(i0,     0, xa, xb);
+            if (i0 + 1 < nmy) body(i0 + 1, 1, xb, xa);
+        }
     }
     cp_async_wait<0>();
 
@@ -621,13 +641,13 @@ static __global__ void __launch_bounds__(128, 6) k_aif_decode_fast(
 // 4. Dispatch Helpers (ONLY reachable templates instantiated; MINB tuned for ZERO spills!)
 // =================================================================================================
 
-template <int LAY, int XSH, bool ID, int KT, int WARPS, int MINB>
+template <int LAY, int XSH, bool ID, int KT, int WARPS, int MINB, int LOOP = 0>
 static void launch_unit(
         const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y,
         int M, int N, int K, int n_used, const ai4k::idmap & idm, cudaStream_t stream) {
     constexpr int smem = unit_smem_bytes<LAY, WARPS>();
     const dim3 grid = ID ? dim3(M / 16, n_used, N) : dim3(M / 16, 1, 1);
-    k_ai4_decode_fast_unit<LAY, XSH, ID, KT, WARPS, MINB><<<grid, WARPS * 32, smem, stream>>>(
+    k_ai4_decode_fast_unit<LAY, XSH, ID, KT, WARPS, MINB, LOOP><<<grid, WARPS * 32, smem, stream>>>(
             W, Xq, Xs, Y, M, M, N, K, idm);
 }
 
@@ -636,6 +656,43 @@ static void dispatch_unit_kt(
         const uint8_t * W, const int8_t * Xq, const float * Xs, float * Y,
         int M, int N, int K, int n_used, const ai4k::idmap & idm, cudaStream_t stream) {
     const bool div3 = ((K / 128) % 3) == 0;
+    // Opt-in balanced-trip / width-specialized dense decode dispatch (GGML_CUDA_AI4_FAST_BALANCED=1|2, default 0).
+    // 0-ULP bit-exact to the generic fallback: identical reduction order, operands, and scales.
+    if constexpr (!ID && XSH == 1 && (LAY == ai4k::LAY_AIT2_U ||
+            LAY == ai4k::LAY_AIT3_U || LAY == ai4k::LAY_AIT4_U)) {
+        const int bmode = ai4_decode_fast_balanced_mode();
+        if (bmode != 0 && K >= 2560 && K % 256 == 0) {
+            if (bmode == 1) {
+                switch (K) {
+                    case  2560: launch_unit<LAY, 1, false,  2560, 4, 6, 1>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return;
+                    case  3072: launch_unit<LAY, 1, false,  3072, 3, 8, 2>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return;
+                    case  3584: launch_unit<LAY, 1, false,  3584, 4, 6, 1>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return;
+                    case  4096: launch_unit<LAY, 1, false,  4096, 4, 6, 2>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return;
+                    case  5120: launch_unit<LAY, 1, false,  5120, 4, 6, 2>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return;
+                    case  5376: launch_unit<LAY, 1, false,  5376, 3, 8, 2>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return;
+                    case  6144: launch_unit<LAY, 1, false,  6144, 3, 8, 2>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return;
+                    case  7680: launch_unit<LAY, 1, false,  7680, 3, 8, 2>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return;
+                    case  8192: launch_unit<LAY, 1, false,  8192, 4, 6, 2>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return;
+                    case 17408: launch_unit<LAY, 1, false, 17408, 4, 6, 2>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return;
+                    default: break;
+                }
+            }
+            // General balanced-trip dispatch (also covers unseen widths for bmode == 1 and all balanced widths for bmode == 2).
+            // XSH == 1 guarantees K % 256 == 0 (even chunk count), so div3 implies (K / 128) % 6 == 0 (even trips per warp).
+            if (div3) {
+                launch_unit<LAY, 1, false, 0, 3, 8, 2>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream);
+                return;
+            }
+            if (K % 512 == 0) {
+                if (K % 1024 == 0) {
+                    launch_unit<LAY, 1, false, 0, 4, 6, 2>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream);
+                } else {
+                    launch_unit<LAY, 1, false, 0, 4, 6, 1>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream);
+                }
+                return;
+            }
+        }
+    }
     if constexpr (LAY == ai4k::LAY_AIT4_U && XSH == 1) {
         if (K == 2304) { launch_unit<LAY, 1, ID, 2304, 3, 8>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }
         if (K == 2048) { launch_unit<LAY, 1, ID, 2048, 4, 6>(W, Xq, Xs, Y, M, N, K, n_used, idm, stream); return; }

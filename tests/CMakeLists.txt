@@ -1146,6 +1146,13 @@ if (GGML_CUDA AND NOT GGML_BACKEND_DL) # test-magic2-v2 links ggml-cuda directly
         llama_test(test-whole-graph LABEL "cuda")
         set_tests_properties(test-whole-graph PROPERTIES SKIP_RETURN_CODE 77)
     endif()
+
+    add_executable(test-ai4-decode-fast-balanced test-ai4-decode-fast-balanced.cpp)
+    target_link_libraries(test-ai4-decode-fast-balanced PRIVATE ggml ggml-base ggml-cuda CUDA::cudart)
+    target_include_directories(test-ai4-decode-fast-balanced PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_features(test-ai4-decode-fast-balanced PRIVATE cxx_std_17)
+    llama_test(test-ai4-decode-fast-balanced LABEL "cuda")
+    set_tests_properties(test-ai4-decode-fast-balanced PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # Pure-CPU verification harness for prefill-glue numerics (zero CUDA runtime / GPU device usage)
