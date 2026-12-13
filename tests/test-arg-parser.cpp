@@ -928,6 +928,7 @@ static void test(void) {
         assert(common_card_preset_lsa_map_missing().empty());
         std::filesystem::remove(tiny_dir / "lsa-qwen38-27b-d2048.gguf");
         assert(std::string(std::getenv("LLAMA_LSA_MEAN_CHUNKS")) == "1");
+        assert(std::string(std::getenv("LLAMA_LSA_ADAPT")) == "0");
         assert(std::string(std::getenv("LLAMA_LSA_MEAN_Q8")) == "1");
         assert(std::string(std::getenv("LLAMA_LSA_FUSED_COMP")) == "1");
         assert(std::string(std::getenv("LLAMA_LSA_RING_ROWS")) == "256");
@@ -940,12 +941,14 @@ static void test(void) {
         // shell values win; an empty overlay value selects the file's own MTP layer and skips the file check
         setenv("LLAMA_MODEL_OVERLAY_PATCH", "", 1);
         setenv("LLAMA_LSA_MEAN_CHUNKS", "0", 1);
+        setenv("LLAMA_LSA_ADAPT", "1", 1);
         setenv("LLAMA_RESERVE_VERIFY_ROWS", "9", 1);
         setenv("GGML_CUDA_DISABLE_GRAPHS", "0", 1);
         setenv("GGML_ALLOC_GROW_PCT", "5", 1);
         common_card_preset_apply_env(tiny_missing);
         assert(std::string(std::getenv("LLAMA_MODEL_OVERLAY_PATCH")).empty() && !std::getenv("LLAMA_D1_HEAD"));
         assert(std::string(std::getenv("LLAMA_LSA_MEAN_CHUNKS")) == "0");
+        assert(std::string(std::getenv("LLAMA_LSA_ADAPT")) == "1");
         assert(std::string(std::getenv("LLAMA_RESERVE_VERIFY_ROWS")) == "9");
         assert(std::string(std::getenv("GGML_CUDA_DISABLE_GRAPHS")) == "0");
         assert(std::string(std::getenv("GGML_ALLOC_GROW_PCT")) == "5");

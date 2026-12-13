@@ -228,7 +228,7 @@ inline llama_lsa_resident_reserve_out llama_lsa_resident_reserve(int64_t def_res
     return out;
 }
 
-// Runtime start-max / shrink-to-floor LSA keep controller (LLAMA_LSA_ADAPT=1, opt-in).
+// Runtime start-max / shrink-to-floor LSA keep controller (LLAMA_LSA_ADAPT, default on when LSA is enabled; =0 off).
 // Pure function (no ggml, no I/O) so tests/test-lsa-resident-fit.cpp can verify every regime directly.
 //
 // Design:

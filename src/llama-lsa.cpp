@@ -74,8 +74,7 @@ static std::string lsa_env_str(const char * name) {
     return v ? std::string(v) : std::string();
 }
 
-const llama_lsa_config & llama_lsa_cfg() {
-    static const llama_lsa_config cfg = [] {
+llama_lsa_config llama_lsa_cfg_from_env() {
         llama_lsa_config c;
         const std::string mode = lsa_env_str("LLAMA_LSA_MODE");
         if (mode == "key" || mode == "lsa" || mode == "1") {
@@ -230,9 +229,6 @@ const llama_lsa_config & llama_lsa_cfg() {
         c.resident_target      = std::min(100.0, std::max(1.0, lsa_env_f64("LLAMA_LSA_RESIDENT_TARGET", c.resident_target)));
         c.resident_keep_fit    = lsa_env_i64("LLAMA_LSA_RESIDENT_LOWER_KEEP", lsa_env_i64("LLAMA_LSA_RESIDENT_KEEP_FIT", 0)) != 0;
         c.resident_keep_min    = std::min(1.0, std::max(0.0, lsa_env_f64("LLAMA_LSA_RESIDENT_KEEP_MIN", c.resident_keep_min)));
-        c.adapt                = lsa_env_i64("LLAMA_LSA_ADAPT", 0) != 0;
-        c.keep_min_cells       = std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_KEEP_MIN_CELLS", c.adapt ? 51072 : 0));
-        c.keep_max_cells       = std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_KEEP_MAX_CELLS", 0));
         c.resident_stage_auto  = lsa_env_i64("LLAMA_LSA_RESIDENT_AUTO_STAGE", 1) != 0 && getenv("GGML_CUDA_LSA_RESIDENT_STAGE") == nullptr;
         if (c.resident_auto) {
             c.resident = 100.0; // marks residency on; the slot count comes from llama_lsa_resident_fit at cache build
@@ -283,7 +279,12 @@ const llama_lsa_config & llama_lsa_cfg() {
             LLAMA_LOG_WARN("%s: LLAMA_LSA_MODE set but LLAMA_LSA_MAP is empty, LSA stays off\n", __func__);
             c.mode = llama_lsa_config::OFF;
         }
-        if (c.mode != llama_lsa_config::OFF) {
+        // Adaptive 51K-floor controller: default ON whenever LSA is enabled (LLAMA_LSA_ADAPT=0 restores flat-keep mode).
+        const bool lsa_on = c.mode != llama_lsa_config::OFF;
+        c.adapt           = lsa_on && lsa_env_i64("LLAMA_LSA_ADAPT", 1) != 0;
+        c.keep_min_cells  = std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_KEEP_MIN_CELLS", c.adapt ? 51072 : 0));
+        c.keep_max_cells  = std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_KEEP_MAX_CELLS", 0));
+        if (lsa_on) {
             // exact radix select for the wide index-score rows (k = thousands of cells); without it ggml-cuda sorts
             // whole 100K-200K rows. Same kept set as the sort (ggml-cuda top-k.cu), rows it does not take are unchanged.
             // An explicit GGML_CUDA_TOPK_SELECT (0 = off) wins.
@@ -292,7 +293,10 @@ const llama_lsa_config & llama_lsa_cfg() {
             // built inside the server's memory-fit dry run, whose logger drops WARN
         }
         return c;
-    }();
+}
+
+const llama_lsa_config & llama_lsa_cfg() {
+    static const llama_lsa_config cfg = llama_lsa_cfg_from_env();
     return cfg;
 }
 
@@ -461,7 +465,7 @@ void llama_lsa_adapt_init(const void * ctx_key, int64_t kv_size, int64_t residen
             free_bytes >= 0 ? free_bytes / MiB : -1.0, st.reserve_bytes / MiB, st.span_bytes / MiB);
     if (!cfg.keep_sched.empty() || cfg.keep_frac > 0.0 || getenv("LLAMA_LSA_KEEP") != nullptr) {
         LLAMA_LOG_WARN("%s: LLAMA_LSA_ADAPT=1 overrides LLAMA_LSA_KEEP_SCHED / LLAMA_LSA_KEEP_FRAC / LLAMA_LSA_KEEP "
-                "(per-layer dense overrides in LLAMA_LSA_KEEP_FRAC_LAYERS still apply)\n", __func__);
+                "(per-layer dense overrides in LLAMA_LSA_KEEP_FRAC_LAYERS still apply; set LLAMA_LSA_ADAPT=0 for flat-keep mode)\n", __func__);
     }
 }
 

@@ -220,7 +220,8 @@ static void test_pure_eligibility_and_step_state() {
 }
 
 static int exercise_env(const std::string & dir, const std::string & mode) {
-    for (const char * name : { "LLAMA_LSA_GRAPH_REUSE", "LLAMA_LSA_RESIDENT", "LLAMA_LSA_RESIDENT_MIB",
+    for (const char * name : { "LLAMA_LSA_GRAPH_REUSE", "LLAMA_LSA_ADAPT", "LLAMA_LSA_KEEP_MIN_CELLS",
+                               "LLAMA_LSA_KEEP_MAX_CELLS", "LLAMA_LSA_RESIDENT", "LLAMA_LSA_RESIDENT_MIB",
                                "LLAMA_LSA_J3", "LLAMA_LSA_J3_A1", "LLAMA_LSA_J3_A3", "GGML_CUDA_LSA_PREFETCH",
                                "LLAMA_LSA_SPEC_RECALL", "LLAMA_LSA_PICK_EVERY", "LLAMA_LSA_PICK_CHECK",
                                "LLAMA_LSA_MIN_POS", "LLAMA_LSA_DUMP", "LLAMA_LSA_SCORE_LOG", "LLAMA_LSA_FAST",
@@ -231,6 +232,15 @@ static int exercise_env(const std::string & dir, const std::string & mode) {
     setenv("LLAMA_LSA_MODE", "key", 1);
     setenv("LLAMA_LSA_MAP", (dir + "/a.gguf").c_str(), 1);
     setenv("LLAMA_LSA_IDX_CACHE", "1", 1);
+    if (mode == "adapt_default") {
+        // LLAMA_LSA_ADAPT defaults ON when LSA is enabled (51K floor), which disables static graph reuse
+        assert(llama_lsa_cfg().adapt);
+        assert(llama_lsa_cfg().keep_min_cells == 51072);
+        assert(!llama_lsa_graph_reuse_on(false));
+        assert(!llama_lsa_graph_reuse_on(true));
+        return 0;
+    }
+    setenv("LLAMA_LSA_ADAPT", "0", 1);
 
     if (mode == "invalidation") {
         setenv("LLAMA_LSA_COMP", "2", 1);
@@ -384,7 +394,7 @@ int main(int argc, char ** argv) {
     assert(dir);
     make_map(std::string(dir) + "/a.gguf");
 
-    for (const char * mode : { "invalidation", "default_on", "kill_switch", "res_auto",
+    for (const char * mode : { "adapt_default", "invalidation", "default_on", "kill_switch", "res_auto",
                                "res_mib_j3", "res_mib_spec_recall", "multi_res_auto" }) {
         const pid_t pid = fork();
         assert(pid >= 0);

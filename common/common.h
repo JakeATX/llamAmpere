@@ -968,8 +968,9 @@ struct common_params {
     // 0 MiB compute workspace). On image arrival, query exact needed VRAM (weights + exact token-sized
     // workspace), cooperatively borrow temporary VRAM from the LLM if needed without dropping active
     // prompt KV, encode on GPU, and immediately free/return VRAM back to the LLM (or fall back safely
-    // to CPU with zero OOM). LLAMA_VISION_DYNAMIC=1 turns it on, =0 forces it off.
-    bool mmproj_dynamic = false;
+    // to CPU with zero OOM). Default ON for vision-only GPU projectors; --no-mmproj-dynamic or
+    // LLAMA_VISION_DYNAMIC=0 forces it off (pins vision in VRAM).
+    bool mmproj_dynamic = true;
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;

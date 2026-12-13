@@ -3899,12 +3899,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("keep the vision projector at 0 MiB GPU VRAM on text turns; on image arrival, query exact "
                 "needed VRAM for the image batch, cooperatively borrow temporary VRAM from the LLM if needed "
                 "without dropping active prompt KV, encode on GPU, and immediately return the VRAM (safe CPU "
-                "fallback if VRAM cannot be borrowed; default: %s; env LLAMA_VISION_DYNAMIC=1 turns it on, "
-                "=0 forces it off)", params.mmproj_dynamic ? "enabled" : "disabled"),
+                "fallback if VRAM cannot be borrowed; default: %s; --no-mmproj-dynamic or env LLAMA_VISION_DYNAMIC=0 "
+                "forces it off to pin vision in VRAM)", params.mmproj_dynamic ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.mmproj_dynamic = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_VISION_DYNAMIC"));
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_VISION_DYNAMIC"));
     add_opt(common_arg(
         {"--mmproj-host-weights"},
         {"--no-mmproj-host-weights"},

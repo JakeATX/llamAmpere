@@ -129,13 +129,36 @@ static void run_unit_tests() {
             return p;
         };
 
-        // Unset env + no flag -> default off
+        // Unset env + no flag -> default on
         unset_env_var("LLAMA_VISION_DYNAMIC");
-        CHECK(!parse_server({ "llama-server" }).mmproj_dynamic, "default mmproj_dynamic must be false");
+        CHECK(parse_server({ "llama-server" }).mmproj_dynamic, "default mmproj_dynamic must be true");
+
+        // Unset env + --no-mmproj-dynamic -> off (CLI opt-out / kill switch)
+        CHECK(!parse_server({ "llama-server", "--no-mmproj-dynamic" }).mmproj_dynamic,
+              "--no-mmproj-dynamic CLI flag must disable mmproj_dynamic");
 
         // Unset env + --mmproj-dynamic -> on
         CHECK(parse_server({ "llama-server", "--mmproj-dynamic" }).mmproj_dynamic,
               "--mmproj-dynamic CLI flag must enable mmproj_dynamic");
+
+        // llama-cli inherits dynamic vision and must accept both --mmproj-dynamic and --no-mmproj-dynamic
+        auto parse_cli = [](std::vector<const char *> args) -> common_params {
+            common_params p;
+            std::vector<char *> argv;
+            argv.reserve(args.size());
+            for (const char * s : args) {
+                argv.push_back(const_cast<char *>(s));
+            }
+            const bool ok = common_params_parse((int) argv.size(), argv.data(), p, LLAMA_EXAMPLE_CLI);
+            CHECK(ok, "common_params_parse(LLAMA_EXAMPLE_CLI) must succeed for test args");
+            return p;
+        };
+        CHECK(parse_cli({ "llama-cli", "-m", "model_file.gguf" }).mmproj_dynamic,
+              "default llama-cli mmproj_dynamic must be true");
+        CHECK(!parse_cli({ "llama-cli", "-m", "model_file.gguf", "--no-mmproj-dynamic" }).mmproj_dynamic,
+              "llama-cli --no-mmproj-dynamic must disable mmproj_dynamic");
+        CHECK(parse_cli({ "llama-cli", "-m", "model_file.gguf", "--mmproj-dynamic" }).mmproj_dynamic,
+              "llama-cli --mmproj-dynamic must enable mmproj_dynamic");
 
         // Env-only LLAMA_VISION_DYNAMIC=1 -> on
         common_set_env("LLAMA_VISION_DYNAMIC", "1");
@@ -146,7 +169,7 @@ static void run_unit_tests() {
         CHECK(!parse_server({ "llama-server", "--no-mmproj-dynamic" }).mmproj_dynamic,
               "--no-mmproj-dynamic must override LLAMA_VISION_DYNAMIC=1");
 
-        // Env LLAMA_VISION_DYNAMIC=0 alone -> off
+        // Env LLAMA_VISION_DYNAMIC=0 alone -> off (env kill switch)
         common_set_env("LLAMA_VISION_DYNAMIC", "0");
         CHECK(!parse_server({ "llama-server" }).mmproj_dynamic,
               "LLAMA_VISION_DYNAMIC=0 alone must disable mmproj_dynamic");

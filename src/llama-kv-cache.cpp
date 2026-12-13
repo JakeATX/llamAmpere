@@ -3151,7 +3151,7 @@ llama_kv_cache::llama_kv_cache(
             lsa_auto_keep_cap > 0.0 ? (int64_t) (lsa_auto_keep_cap * (double) kv) : 0);
     }
 
-    // LLAMA_LSA_ADAPT=1 (opt-in): initialize the per-KV-cache runtime start-max / shrink-to-floor keep controller
+    // LLAMA_LSA_ADAPT (default on when LSA is enabled; =0 off): initialize the per-KV-cache runtime start-max / shrink-to-floor keep controller
     if (!ctxs_bufs.no_alloc && !sj_kvarn_swa && llama_lsa_cfg().mode != llama_lsa_config::OFF && llama_lsa_cfg().adapt) {
         const auto & lc = llama_lsa_cfg();
         bool has_lsa_layer = false;

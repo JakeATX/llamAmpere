@@ -8,6 +8,10 @@
 #include "ggml-cpu.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <utility>
+#include <vector>
 
 static int n_fail = 0;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); n_fail++; } } while (0)
@@ -703,6 +707,84 @@ int main() {
             CHECK(llama_lsa_resolve_keep_lr(c, 0, 262144, true, &k) && k > 100000);
         }
         llama_lsa_ctx_forget(&dummy_ctx);
+    }
+    // 5. Environment defaults for LLAMA_LSA_ADAPT (default ON when LSA is enabled; =0 kill switch for flat-keep):
+    {
+        auto set_env_var = [](const char * name, const char * val) {
+#if defined(_WIN32)
+            _putenv_s(name, val ? val : "");
+#else
+            if (val) { setenv(name, val, 1); } else { unsetenv(name); }
+#endif
+        };
+        const char * watched[] = {
+            "LLAMA_LSA_MODE", "LLAMA_LSA_MAP", "LLAMA_LSA_ADAPT",
+            "LLAMA_LSA_KEEP_MIN_CELLS", "LLAMA_LSA_KEEP_MAX_CELLS",
+            "GGML_CUDA_TOPK_SELECT"
+        };
+        struct env_guard_t {
+            std::vector<std::pair<std::string, std::pair<bool, std::string>>> saved;
+            decltype(set_env_var) fn;
+            ~env_guard_t() noexcept {
+                for (const auto & item : saved) {
+                    fn(item.first.c_str(), item.second.first ? item.second.second.c_str() : nullptr);
+                }
+            }
+        } guard { {}, set_env_var };
+        for (const char * k : watched) {
+            const char * cur = std::getenv(k);
+            guard.saved.push_back({ k, { cur != nullptr, cur ? std::string(cur) : std::string() } });
+            set_env_var(k, nullptr);
+        }
+
+        // (a) LSA off -> adapt stays off, floor is 0
+        {
+            const llama_lsa_config cfg = llama_lsa_cfg_from_env();
+            CHECK(cfg.mode == llama_lsa_config::OFF);
+            CHECK(!cfg.adapt);
+            CHECK(cfg.keep_min_cells == 0);
+        }
+
+        // (b) LSA enabled (MODE=key + MAP set) with LLAMA_LSA_ADAPT unset -> default ON with 51,072 cell floor
+        {
+            set_env_var("LLAMA_LSA_MODE", "key");
+            set_env_var("LLAMA_LSA_MAP", "/tmp/lsa-adapt-default-test.gguf");
+            set_env_var("LLAMA_LSA_ADAPT", nullptr);
+            const llama_lsa_config cfg = llama_lsa_cfg_from_env();
+            CHECK(cfg.mode == llama_lsa_config::KEY);
+            CHECK(cfg.adapt);
+            CHECK(cfg.keep_min_cells == 51072);
+        }
+
+        // (c) Explicit kill switch LLAMA_LSA_ADAPT=0 -> flat-keep mode (adapt off, default floor 0)
+        {
+            set_env_var("LLAMA_LSA_ADAPT", "0");
+            const llama_lsa_config cfg = llama_lsa_cfg_from_env();
+            CHECK(cfg.mode == llama_lsa_config::KEY);
+            CHECK(!cfg.adapt);
+            CHECK(cfg.keep_min_cells == 0);
+        }
+
+        // (d) Explicit LLAMA_LSA_ADAPT=1 + custom LLAMA_LSA_KEEP_MIN_CELLS -> honored
+        {
+            set_env_var("LLAMA_LSA_ADAPT", "1");
+            set_env_var("LLAMA_LSA_KEEP_MIN_CELLS", "65536");
+            const llama_lsa_config cfg = llama_lsa_cfg_from_env();
+            CHECK(cfg.mode == llama_lsa_config::KEY);
+            CHECK(cfg.adapt);
+            CHECK(cfg.keep_min_cells == 65536);
+        }
+
+        // (e) LLAMA_LSA_MODE set without LLAMA_LSA_MAP -> LSA falls back to OFF, adapt stays off
+        {
+            set_env_var("LLAMA_LSA_MAP", nullptr);
+            set_env_var("LLAMA_LSA_ADAPT", nullptr);
+            set_env_var("LLAMA_LSA_KEEP_MIN_CELLS", nullptr);
+            const llama_lsa_config cfg = llama_lsa_cfg_from_env();
+            CHECK(cfg.mode == llama_lsa_config::OFF);
+            CHECK(!cfg.adapt);
+            CHECK(cfg.keep_min_cells == 0);
+        }
     }
     printf("%s (%d failures)\n", n_fail ? "FAIL" : "OK", n_fail);
     return n_fail ? 1 : 0;

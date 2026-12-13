@@ -3241,7 +3241,7 @@ public:
         return swap;
     }
 
-    // fork (VISDYN, --mmproj-dynamic / LLAMA_VISION_DYNAMIC=1, default off):
+    // fork (VISDYN, --mmproj-dynamic / LLAMA_VISION_DYNAMIC, default on; --no-mmproj-dynamic / =0 forces off):
     // 0 MiB idle GPU vision VRAM on text turns (weights off-GPU, 0 MiB vision workspace).
     // On image arrival: measure target-device weights + batch compute workspace (0 GPU alloc),
     // cooperatively borrow strictly reversible VRAM from the LLM without dropping active prompt KV,
@@ -4488,15 +4488,15 @@ private:
                 want = false;
             }
             if (want && (!params_base.mmproj_use_gpu || params_base.mmproj_host_weights || params_base.n_gpu_layers == 0)) {
-                SRV_WRN("%s", "[VISDYN] --mmproj-dynamic needs the projector and model on the GPU "
-                        "(not with --no-mmproj-offload / --mmproj-host-weights / -ngl 0), it will be disabled\n");
+                SRV_INF("%s", "[VISDYN] --mmproj-dynamic needs the projector and model on the GPU "
+                        "(not with --no-mmproj-offload / --mmproj-host-weights / -ngl 0), disabled\n");
                 want = false;
             }
             if (want) {
                 const mtmd_caps caps = mtmd_get_cap_from_file(mmproj_path.c_str());
                 if (!caps.inp_vision || caps.inp_audio || caps.gen_audio) {
-                    SRV_WRN("%s", "[VISDYN] --mmproj-dynamic is for vision-only projectors (this projector has audio "
-                            "input/output or no vision), it will be disabled\n");
+                    SRV_INF("%s", "[VISDYN] --mmproj-dynamic is for vision-only projectors (this projector has audio "
+                            "input/output or no vision), disabled\n");
                     want = false;
                 }
             }
@@ -4817,11 +4817,12 @@ private:
             // fork (VISROT): --mmproj-rotate; LLAMA_MMPROJ_ROTATE=0 forces it off (kill switch), =1 forces it on
             mmproj_rotate_on = false;
             if (mmproj_dynamic_on) {
-                if (params_base.mmproj_rotate) {
-                    SRV_WRN("%s", "[VISDYN] --mmproj-dynamic supersedes --mmproj-rotate\n");
+                const char * rot_env = getenv("LLAMA_MMPROJ_ROTATE");
+                if (params_base.mmproj_rotate || (rot_env && rot_env[0] == '1')) {
+                    SRV_WRN("%s", "[VISDYN] --mmproj-dynamic supersedes --mmproj-rotate / LLAMA_MMPROJ_ROTATE=1 (pass --no-mmproj-dynamic or LLAMA_VISION_DYNAMIC=0 to use --mmproj-rotate)\n");
                 }
                 if (params_base.mmproj_vram_swap) {
-                    SRV_WRN("%s", "[VISDYN] --mmproj-dynamic supersedes --mmproj-vram-swap\n");
+                    SRV_WRN("%s", "[VISDYN] --mmproj-dynamic supersedes --mmproj-vram-swap (pass --no-mmproj-dynamic or LLAMA_VISION_DYNAMIC=0 to use --mmproj-vram-swap)\n");
                     params_base.mmproj_vram_swap = false;
                 }
             } else {

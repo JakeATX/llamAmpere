@@ -642,6 +642,28 @@ static void test_replica_mmproj_placement() {
         CHECK(rp1.mmproj_device == dev1);
     }
 
+    // 6. Default-ON mmproj_dynamic on vision-only projector rebinds each replica; LLAMA_VISION_DYNAMIC=0 opts out
+    {
+        common_params base;
+        CHECK(base.mmproj_dynamic);
+        base.mmproj.path            = vis_path;
+        base.mmproj_use_gpu         = true;
+        base.mmproj_device          = dev0;
+        base.mmproj_device_explicit = true;
+        CHECK(common_mmproj_dynamic_effective(base));
+        CHECK(server_replica_auto_mmproj_allowed(base, dev0));
+        common_params rp1 = server_replica_make_params_for_test(base, dev1, 1, 1, 2, 1, 2);
+        CHECK(rp1.mmproj_device == dev1);
+
+        // Env kill switch LLAMA_VISION_DYNAMIC=0 pins explicit dev0 and blocks auto-replica rebind
+        set_dyn("0");
+        CHECK(!common_mmproj_dynamic_effective(base));
+        CHECK(!server_replica_auto_mmproj_allowed(base, dev0));
+        common_params rp1_off = server_replica_make_params_for_test(base, dev1, 1, 1, 2, 1, 2);
+        CHECK(rp1_off.mmproj_device == dev0);
+        set_dyn(nullptr);
+    }
+
     std::filesystem::remove(vis_path);
     std::filesystem::remove(aud_path);
 }

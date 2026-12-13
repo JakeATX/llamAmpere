@@ -237,9 +237,10 @@ struct llama_lsa_config {
     bool        resident_keep_fit = false; // LLAMA_LSA_RESIDENT_LOWER_KEEP=1 (old name _KEEP_FIT; auto, opt-in, lossy): if the auto share is
                                     // below one row's read set, cap the keep fraction so the read set fits the slots
     double      resident_keep_min = 0.25; // LLAMA_LSA_RESIDENT_KEEP_MIN: the cap never goes under this fraction
-    bool        adapt             = false; // LLAMA_LSA_ADAPT=1 (opt-in, default off): start-max / shrink-to-floor runtime keep controller;
-                                    // starts at max on-card keep, smoothly gives back under depth or VRAM pressure, never below keep_min_cells
-    int64_t     keep_min_cells    = 0;     // LLAMA_LSA_KEEP_MIN_CELLS: hard floor in cells (default 51072 when LLAMA_LSA_ADAPT=1, 0 otherwise;
+    bool        adapt             = false; // LLAMA_LSA_ADAPT (default on when LSA is enabled; =0 kill switch for flat-keep):
+                                    // start-max / shrink-to-floor runtime keep controller; starts at max on-card keep,
+                                    // smoothly gives back under depth or VRAM pressure, never below keep_min_cells
+    int64_t     keep_min_cells    = 0;     // LLAMA_LSA_KEEP_MIN_CELLS: hard floor in cells (default 51072 when adapt is on, 0 otherwise;
                                     // also enforces a cell floor on LLAMA_LSA_RESIDENT_LOWER_KEEP when > 0)
     int64_t     keep_max_cells    = 0;     // LLAMA_LSA_KEEP_MAX_CELLS: optional ceiling on start-max long-range keep cells (0 = auto from VRAM/residency)
     bool        resident_stage_auto = true; // LLAMA_LSA_RESIDENT_AUTO_STAGE (auto, default 1): when auto keeps a slot pool
@@ -264,6 +265,9 @@ struct llama_lsa_config {
     // LLAMA_LSA_KEEP_SCHED: fraction at this n_kv; 0 = below the first point (dense), < 0 = no schedule
     double keep_frac_sched(int64_t n_kv) const;
 };
+
+// parse freshly from the current environment (used by llama_lsa_cfg() and unit tests)
+llama_lsa_config llama_lsa_cfg_from_env();
 
 // parsed once from the environment
 const llama_lsa_config & llama_lsa_cfg();
