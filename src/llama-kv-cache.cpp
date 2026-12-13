@@ -2898,7 +2898,7 @@ llama_kv_cache::llama_kv_cache(
     // allocation aborting inside the meta backend. The compute buffers come later, so the margin is only a floor.
     if (llama_hydra_active(model) && !model.no_alloc() && !model.devices.empty() && model.devices[0].is_meta) {
         size_t mirrored = 0, split = 0;
-        int n_mirrored_layers = 0, n_cache_tensors = 0;
+        int n_mirrored_layers = 0, n_cache_tensors = 0, n_trunk_tensors = 0;
         std::vector<char> seen_layer(model.hydra.dp.size(), 0);
         for (auto & item : alloc_list) {
             auto * buft = item.buft;
@@ -2981,6 +2981,7 @@ llama_kv_cache::llama_kv_cache(
                 if (tname.compare(0, 6, "cache_") != 0 || pos_l == std::string::npos || pos_l + 2 >= tname.size() || !isdigit((unsigned char) tname[pos_l + 2])) { continue; }
                 il = atoi(tname.c_str() + pos_l + 2);
                 n_cache_tensors++;
+                if ((size_t) il < model.hydra.dp.size()) { n_trunk_tensors++; }
                 if ((size_t) il < model.hydra.dp.size() && model.hydra.dp[il]) {
                     mirrored += ggml_nbytes(t);
                     if (!seen_layer[il]) { seen_layer[il] = 1; n_mirrored_layers++; }
@@ -2991,7 +2992,10 @@ llama_kv_cache::llama_kv_cache(
         }
         size_t dfree = 0, dtotal = 0;
         ggml_backend_meta_device_get_memory_min(model.devices[0].dev, &dfree, &dtotal);
-        const size_t need = mirrored + split, floor_bytes = (size_t) 1024 << 20; // floor only: the compute buffers and the recurrent states come later
+        // an MTP draft cache holds only layers il >= n_layer (n_trunk_tensors == 0) and allocates after the target context's
+        // compute buffers, so it must not require the 1 GiB target-context floor; target sub-caches keep the 1 GiB floor
+        const bool is_mtp_draft_cache = n_cache_tensors > 0 && n_trunk_tensors == 0;
+        const size_t need = mirrored + split, floor_bytes = is_mtp_draft_cache ? 0 : ((size_t) 1024 << 20);
         if (need + floor_bytes > dfree) {
             throw std::runtime_error(format("LLAMA_TSPLIT_HYDRA=%s: the mirrored KV of the %d data-parallel layers needs %.0f MiB per card (+ %.0f MiB for the split caches), only %.0f MiB are free (%d cache tensors counted) "
                     "after the weights: use a shorter range (e.g. first:K), a smaller context / fewer users, or a smaller KV type",
