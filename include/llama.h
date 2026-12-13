@@ -540,6 +540,10 @@ extern "C" {
 
         // Per-context LLAMA_DSPINE_PIPE override (-1 = read LLAMA_DSPINE_PIPE env, 0..2 = explicit mode).
         int32_t dspine_pipe_mode;
+
+        // True when --kv-gpu-tokens / LLAMA_ARG_KV_GPU_TOKENS was explicitly set by the caller
+        // (distinguishes explicit GPU-only --kv-gpu-tokens 0 from implicit default clearing).
+        bool kv_gpu_tokens_explicit;
     };
 
     struct llama_model_tensor_override {

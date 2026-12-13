@@ -80,8 +80,35 @@ uint32_t llama_kv_cache::kv_tier_boot_groups() const {
     return sj_kvarn_n_groups > 0 ? std::min<uint32_t>(sj_kvarn_n_groups, 128u) : 0u;
 }
 
+uint32_t llama_kv_cache::kv_tier_boot_groups_for(ggml_backend_buffer_type_t buft) const {
+    const uint32_t base = kv_tier_boot_groups();
+    if (base == 0 || !buft) {
+        return base;
+    }
+    auto cap_for = [&](ggml_backend_buffer_type_t b) -> uint32_t {
+        auto it = kv_tier_pending.find(b);
+        if (it == kv_tier_pending.end()) {
+            return base;
+        }
+        const uint32_t rec_cells = it->second.spec.record_cells > 0 ? it->second.spec.record_cells : sj_kvarn.group;
+        return llama_kv_tier_boot_groups_capped(base, sj_kvarn_n_groups, rec_cells, it->second.hot_ceiling_cells);
+    };
+    if (llama_buft_is_kv_tier_simple(buft)) {
+        return cap_for(buft);
+    }
+    const size_t n_sub = ggml_backend_meta_buft_n_bufts(buft);
+    if (n_sub > 0) {
+        uint32_t g = base;
+        for (size_t j = 0; j < n_sub; ++j) {
+            g = std::min(g, cap_for(ggml_backend_meta_buft_simple_buft(buft, j)));
+        }
+        return g;
+    }
+    return base;
+}
+
 size_t llama_kv_cache::kv_tier_boot_mapped_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const {
-    const uint32_t boot_groups = kv_tier_boot_groups();
+    const uint32_t boot_groups = kv_tier_boot_groups_for(buft);
     std::vector<size_t> off, len;
     const size_t total = elastic_plan_boot_ranges(ctx, buft, sj_kvarn_n_groups, boot_groups, off, len);
     if (total == 0 || boot_groups == 0) { return 0; }
@@ -103,10 +130,13 @@ llama_kv_cache::elastic_first_fn llama_kv_cache::elastic_arm_boot_ranges(const g
     if (ctxs_bufs.no_alloc || sj_kvarn_n_groups == 0 || bname == nullptr) {
         return nullptr;
     }
-    // B1: Dynamic Tiered KV Cache (CUDA_KV_Tier_*) arms only initial Stage 1 boot pages at allocation time
-    // so startup NEVER physically allocates the full virtual KV cache before shrinking it!
-    if (llama_buft_is_kv_tier(buft)) {
-        const uint32_t boot_groups = kv_tier_boot_groups();
+    // B1 + H1: Dynamic Tiered KV Cache (CUDA_KV_Tier_* or Meta-wrapped CUDA_KV_Tier_*):
+    // - Single-device: arm exact initial Stage 1 boot ranges at allocation time so startup never allocates full VMM.
+    // - Meta 2-card: arm deferred 0-page boot (n == -2) so EVERY physical card reserves virtual address space with
+    //   0 MiB physical VRAM during ggml_backend_meta_buffer_type_alloc_buffer_n, then attach() maps exact local
+    //   init_groups per card (zero peak VRAM spike even at 1M ctx or asymmetric head splits!).
+    if (llama_buft_is_kv_tier_simple(buft)) {
+        const uint32_t boot_groups = kv_tier_boot_groups_for(buft);
         if (boot_groups == 0 || boot_groups >= sj_kvarn_n_groups) {
             return nullptr;
         }
@@ -120,6 +150,23 @@ llama_kv_cache::elastic_first_fn llama_kv_cache::elastic_arm_boot_ranges(const g
         elastic_plan_boot_ranges(ctx, buft, sj_kvarn_n_groups, boot_groups, off, len);
         first_fn(off.data(), len.data(), (int) off.size());
         return first_fn;
+    }
+    if (llama_buft_is_kv_tier(buft)) {
+        const size_t n_sub = ggml_backend_meta_buft_n_bufts(buft);
+        for (size_t j = 0; j < n_sub; ++j) {
+            ggml_backend_buffer_type_t sbuft = ggml_backend_meta_buft_simple_buft(buft, j);
+            if (!llama_buft_is_kv_tier_simple(sbuft)) {
+                continue;
+            }
+            ggml_backend_dev_t sdev = ggml_backend_buft_get_device(sbuft);
+            auto first_fn = sdev ? (elastic_first_fn) ggml_backend_reg_get_proc_address(
+                    ggml_backend_dev_backend_reg(sdev), "ggml_backend_cuda_kv_tier_first_ranges") : nullptr;
+            if (first_fn != nullptr) {
+                first_fn(nullptr, nullptr, -2); // defer physical mapping to per-card attach()
+                return first_fn;
+            }
+        }
+        return nullptr;
     }
     if (!sj_kvarn.elastic_mu_owner || !sj_kvarn_paged || !sj_kvarn_shared_pool ||
             strstr(bname, "_Elastic") == nullptr) { return nullptr; }

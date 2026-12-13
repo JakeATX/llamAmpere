@@ -34,6 +34,7 @@ struct llama_lsa_config {
     mode_t      mode      = OFF;
     std::string map_path;           // LLAMA_LSA_MAP
     int64_t     keep      = 4096;   // LLAMA_LSA_KEEP: long-range cells kept per query row
+    bool        keep_set  = false;  // true when LLAMA_LSA_KEEP was explicitly provided in env
     double      keep_frac = 0.0;    // LLAMA_LSA_KEEP_FRAC: if > 0, keep = frac * n_kv instead
     int64_t     sinks     = 128;    // LLAMA_LSA_SINKS: first positions always kept
     int64_t     window    = 8192;   // LLAMA_LSA_WINDOW: last positions always kept (query position included)

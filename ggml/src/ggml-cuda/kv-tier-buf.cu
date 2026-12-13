@@ -161,7 +161,10 @@ static std::vector<kv_tier_buffer *> g_kv_tier_buffers;
 
 // R4-H3: Thread-local snapshot of armed first_ranges so kv_tier_buft_alloc validates initial boot VMM pages
 // against hard_reserve_bytes BEFORE calling ggml_cuda_elastic_create()!
-static thread_local bool                t_kv_tier_first_set = false;
+// H1: t_kv_tier_defer_boot_map (armed by n == -2, cleared by n == -1) persists across every simple buffer
+// inside a Meta multi-card allocation so each card reserves virtual space with 0 physical boot pages.
+static thread_local bool                t_kv_tier_first_set      = false;
+static thread_local bool                t_kv_tier_defer_boot_map = false;
 static thread_local std::vector<size_t> t_kv_tier_first_off;
 static thread_local std::vector<size_t> t_kv_tier_first_len;
 
@@ -2375,9 +2378,11 @@ static ggml_backend_buffer_t kv_tier_buft_alloc(ggml_backend_buffer_type_t buft,
     b->in_place_codec = is_inplace_spec(t->spec);
 
     // Always consume any thread-local first_ranges armed for this allocation.
-    const bool has_first = t_kv_tier_first_set;
-    std::vector<size_t> first_off = std::move(t_kv_tier_first_off);
-    std::vector<size_t> first_len = std::move(t_kv_tier_first_len);
+    // When t_kv_tier_defer_boot_map is armed (Meta multi-card n == -2), force 0-page initial boot for THIS
+    // card's simple buffer while keeping the deferred flag armed for remaining cards in the Meta allocation.
+    const bool has_first = t_kv_tier_defer_boot_map ? true : t_kv_tier_first_set;
+    std::vector<size_t> first_off = t_kv_tier_defer_boot_map ? std::vector<size_t>{} : std::move(t_kv_tier_first_off);
+    std::vector<size_t> first_len = t_kv_tier_defer_boot_map ? std::vector<size_t>{} : std::move(t_kv_tier_first_len);
     t_kv_tier_first_set = false;
     t_kv_tier_first_off.clear();
     t_kv_tier_first_len.clear();
@@ -2503,6 +2508,19 @@ bool ggml_backend_cuda_kv_tier_vmm_available(ggml_backend_dev_t dev) {
 }
 
 void ggml_backend_cuda_kv_tier_first_ranges(const size_t * off, const size_t * len, int n) {
+    // H1: n == -2 arms persistent 0-page deferred boot across every simple buffer of a Meta allocation;
+    // n == -1 disarms both deferred boot and one-shot first_ranges.
+    if (n == -2) {
+        t_kv_tier_defer_boot_map = true;
+        t_kv_tier_first_set      = false;
+        t_kv_tier_first_off.clear();
+        t_kv_tier_first_len.clear();
+        ggml_cuda_elastic_first_ranges(nullptr, nullptr, -1);
+        return;
+    }
+    if (n < 0) {
+        t_kv_tier_defer_boot_map = false;
+    }
     // R4-H3: Snapshot on calling thread so kv_tier_buft_alloc enforces hard_reserve_bytes BEFORE
     // forwarding to ggml_cuda_elastic_first_ranges() and mapping physical VMM pages!
     t_kv_tier_first_set = (n >= 0);

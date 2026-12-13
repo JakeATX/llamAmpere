@@ -2541,6 +2541,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         // elastic_kv_prepare) with n_parallel > 1 (not -np 1 with SPEC_TREE or CFG) gets the paged MU elastic pool.
         params_mem.sj_kvarn.elastic_mu_owner =
                 cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr && cparams.n_parallel > 1;
+        params_mem.sj_kvarn.resident_cells_explicit = params.kv_gpu_tokens_explicit;
         memory.reset(model.create_memory(params_mem, cparams));
         if (!model.no_alloc()) {
             if (auto * mem_recr = llama_fold_mem_recr(memory.get())) {
@@ -2764,6 +2765,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 const double fit_keep_mib = cparams.fit_margin_free_mib > 0 ? (double) cparams.fit_margin_free_mib + 128.0 : 0.0;
                 const double fit_extra = fit_keep_mib > 0.0 ? std::max(0.0, fit_keep_mib - 256.0 - 384.0) : 0.0;
                 const double reserve = reserve0 + std::max(sf_extra, fit_extra);
+                const double moe_margin_mib = 256.0 + std::max(sf_extra, fit_extra);
+                llama_kv_cache * kv_for_moe = llama_sj_kvarn_cache(memory.get());
 
                 if (n_gpu == 1) {
                     size_t free = 0, total = 0;
@@ -2772,8 +2775,10 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     } else {
                         ggml_backend_dev_memory(gpu, &free, &total);
                     }
+                    const double kv_tier_extra = (kv_for_moe && kv_for_moe->kv_tier_on())
+                            ? kv_for_moe->kv_tier_moe_reserve_mib(gpu, moe_margin_mib) : 0.0;
                     const double free_mib = (double) free / (1024.0 * 1024.0);
-                    const double want_mib = std::min(free_mib - reserve, (double) host_bytes / (1024.0 * 1024.0) + 64.0);
+                    const double want_mib = std::min(free_mib - (reserve + kv_tier_extra), (double) host_bytes / (1024.0 * 1024.0) + 64.0);
                     if (sf.on) {
                         const double total_mib = (double) total / (1024.0 * 1024.0);
                         LLAMA_LOG_WARN("%s: [SMALLFIT] FIT boot: line %.0f MiB = total %.0f - margin %.0f; keep free %.0f (margin + guard %.0f); "
@@ -2855,7 +2860,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         if (dev_host_bytes[i] == 0 || dev_split[i] <= 0.0) { continue; }
                         active_gpus++;
                         min_free_mib = std::min(min_free_mib, dev_free_mib[i]);
-                        const double avail_i = std::min(dev_free_mib[i] - reserve, (double) dev_host_bytes[i] / (1024.0 * 1024.0) + 64.0);
+                        const double kv_tier_extra_i = (kv_for_moe && kv_for_moe->kv_tier_on())
+                                ? kv_for_moe->kv_tier_moe_reserve_mib(model.devices[i].dev, moe_margin_mib) : 0.0;
+                        const double avail_i = std::min(dev_free_mib[i] - (reserve + kv_tier_extra_i), (double) dev_host_bytes[i] / (1024.0 * 1024.0) + 64.0);
                         const double share_i = dev_split[i] / split_sum;
                         want_mib = std::min(want_mib, std::max(0.0, avail_i) / share_i);
                     }
@@ -3112,13 +3119,28 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 };
             }
             if (kv && kv->kv_tier_on()) {
-                // M1: Bind every CUDA backend to its matching physical device entry (supports multi-GPU layer-split).
+                // M1 + Meta: Bind every physical CUDA backend (including simple backends inside a -sm tensor Meta backend)
+                // to its matching physical device entry for stream-scoped VMM sync/unmap.
                 for (ggml_backend_t be : backend_ptrs) {
                     if (be != backend_tsplit_sampler) {
                         ggml_backend_dev_t bdev = ggml_backend_get_device(be);
-                        kv->kv_tier_bind_backend(bdev, be);
-                        if (kv->kv_tier_be == nullptr && bdev == kv->kv_tier_device()) {
-                            kv->kv_tier_be = be;
+                        const size_t n_meta = bdev ? ggml_backend_meta_dev_n_devs(bdev) : 0;
+                        if (n_meta > 0) {
+                            for (size_t j = 0; j < n_meta; ++j) {
+                                ggml_backend_t sbe = ggml_backend_meta_simple_backend(be, j);
+                                if (sbe) {
+                                    ggml_backend_dev_t sdev = ggml_backend_get_device(sbe);
+                                    kv->kv_tier_bind_backend(sdev, sbe);
+                                    if (kv->kv_tier_be == nullptr && sdev == kv->kv_tier_device()) {
+                                        kv->kv_tier_be = sbe;
+                                    }
+                                }
+                            }
+                        } else {
+                            kv->kv_tier_bind_backend(bdev, be);
+                            if (kv->kv_tier_be == nullptr && bdev == kv->kv_tier_device()) {
+                                kv->kv_tier_be = be;
+                            }
                         }
                     }
                 }
@@ -19245,6 +19267,7 @@ llama_context_params llama_context_default_params() {
         /*.n_parallel                  =*/ 0,
         /*.fit_margin_free_mib         =*/ 0,
         /*.dspine_pipe_mode            =*/ -1,
+        /*.kv_gpu_tokens_explicit      =*/ false,
     };
 
     return result;

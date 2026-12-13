@@ -3523,13 +3523,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     auto bind_qsa_tier_scores = [&](const ggml_tensor * pool_idxs_node, int pool_idxs_src) {
         if (llama_kv_tier_cfg().enabled && mctx_hyb != nullptr && mctx_hyb->get_attn() != nullptr) {
             if (const ggml_tensor * body_il = mctx_hyb->get_attn()->get_sj_kvarn_body(il)) {
-                const auto & sj = mctx_hyb->get_attn()->get_sj_kvarn();
-                const bool is_paged = mctx_hyb->get_attn()->get_n_stream_cache() > 1;
-                llama_kv_tier_bind_qsa_scores(score, body_il, (uint32_t) kpool, sj.sink, is_paged,
-                        inp_kpool->pool_idxs, pool_idxs_node, pool_idxs_src, (uint32_t) inp_kpool->n_kv);
-                if (res && body_il->buffer) {
-                    res->add_kv_tier_score(
-                            ggml_backend_buft_get_device(ggml_backend_buffer_get_type(body_il->buffer)), score);
+                if (body_il->buffer && ggml_backend_meta_buft_n_bufts(ggml_backend_buffer_get_type(body_il->buffer)) == 0) {
+                    const auto & sj = mctx_hyb->get_attn()->get_sj_kvarn();
+                    const bool is_paged = mctx_hyb->get_attn()->get_n_stream_cache() > 1;
+                    llama_kv_tier_bind_qsa_scores(score, body_il, (uint32_t) kpool, sj.sink, is_paged,
+                            inp_kpool->pool_idxs, pool_idxs_node, pool_idxs_src, (uint32_t) inp_kpool->n_kv);
+                    if (res) {
+                        res->add_kv_tier_score(
+                                ggml_backend_buft_get_device(ggml_backend_buffer_get_type(body_il->buffer)), score);
+                    }
                 }
             }
         }
