@@ -9,6 +9,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-impl.h"
 
 // Exported GGML_BACKEND_API counters from ggml-cuda/allreduce.cu (no CUDA headers needed).
 GGML_BACKEND_API uint64_t ggml_cuda_ar_fuse_norm_launch_count();
