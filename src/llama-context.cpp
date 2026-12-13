@@ -19834,8 +19834,8 @@ llama_vram_borrow_result llama_context::vram_borrow_begin(ggml_backend_dev_t dev
         return on_dev;
     };
 
-    if (free_now < target_free && moe_cache && !moe_cache->suspended() && !kv_stream_phase_arena.configured &&
-            moe_stream_safe_on_dev() && reset_graphs_and_trim(/* do_trim */ true)) {
+    if (free_now < target_free && moe_cache && !moe_cache->suspended() && !(ink_stream && ink_stream->armed()) &&
+            !kv_stream_phase_arena.configured && moe_stream_safe_on_dev() && reset_graphs_and_trim(/* do_trim */ true)) {
         for (auto & r : gf_res_prev) {
             r.reset();
         }
@@ -19930,10 +19930,17 @@ size_t llama_context::vram_borrow_end(uint64_t token) {
                     vram_borrow_pending.moe_cache_pending = false;
                     vram_borrow_pending.moe_orig_size     = 0;
                 }
-                ink_loan_grown = moe_cache->size() > ink_loan_boot;
+                if (ink_loan) {
+                    ink_loan_grown = now_sz > ink_loan_boot;
+                    if (!ink_loan_grown) {
+                        ink_loan_regrown = false;
+                    }
+                }
             } else {
-                ink_loan_grown   = false;
-                ink_loan_regrown = false;
+                if (ink_loan) {
+                    ink_loan_grown   = false;
+                    ink_loan_regrown = false;
+                }
                 LLAMA_LOG_WARN("%s: [VISDYN] could not restore MoE expert cache after vision encode (retained pending recovery for %.1f MiB)\n",
                         __func__, vram_borrow_pending.moe_orig_size / 1048576.0);
             }
@@ -19953,6 +19960,12 @@ void llama_context::vram_borrow_try_restore() {
     if (!vram_borrow_pending.any() || vram_borrow_state.active || !moe_cache) {
         return;
     }
+    if (ink_stream && ink_stream->armed()) {
+        return; // expert cache is lent to active prompt streaming; its own refill lifecycle owns resumption
+    }
+    if (mtp_pipe.pending || (compute_peer != nullptr && compute_peer->mtp_pipe.pending)) {
+        return;
+    }
     const int64_t now = ggml_time_us();
     if (now - vram_borrow_pending.last_retry_us < 1000000) {
         return; // bounded retry: at most once per second
@@ -19966,20 +19979,25 @@ void llama_context::vram_borrow_try_restore() {
                     (void) moe_cache->resize(vram_borrow_pending.moe_orig_size);
                 }
                 if (moe_cache->resume()) {
-                    if (moe_cache->size() >= vram_borrow_pending.moe_orig_size) {
+                    const size_t new_sz = moe_cache->size();
+                    if (new_sz >= vram_borrow_pending.moe_orig_size) {
                         vram_borrow_pending.moe_cache_pending = false;
                         vram_borrow_pending.moe_orig_size     = 0;
                     }
-                    ink_loan_grown = moe_cache->size() > ink_loan_boot;
+                    if (ink_loan) {
+                        ink_loan_grown = new_sz > ink_loan_boot;
+                        if (!ink_loan_grown) {
+                            ink_loan_regrown = false;
+                        }
+                    }
                     if (!kv_stream_phase_arena.configured) {
                         sched_need_reserve = true;
                     }
                     LLAMA_LOG_INFO("%s: [VISDYN] pending MoE expert cache restored (%.1f MiB)\n",
-                            __func__, moe_cache->size() / 1048576.0);
+                            __func__, new_sz / 1048576.0);
                 }
             } else if (vram_borrow_pending.moe_orig_size > moe_cache->size() &&
-                       !kv_stream_phase_arena.configured && !mtp_pipe.pending &&
-                       (compute_peer == nullptr || !compute_peer->mtp_pipe.pending)) {
+                       !kv_stream_phase_arena.configured) {
                 const size_t free_b = llama_vram_ledger::dev_free(vram_borrow_pending.dev);
                 const size_t prev_working_sz = moe_cache->size();
                 const size_t need_extra = vram_borrow_pending.moe_orig_size - prev_working_sz;
@@ -20012,7 +20030,12 @@ void llama_context::vram_borrow_try_restore() {
                                 vram_borrow_pending.moe_cache_pending = false;
                                 vram_borrow_pending.moe_orig_size     = 0;
                             }
-                            ink_loan_grown = new_sz > ink_loan_boot;
+                            if (ink_loan) {
+                                ink_loan_grown = new_sz > ink_loan_boot;
+                                if (!ink_loan_grown) {
+                                    ink_loan_regrown = false;
+                                }
+                            }
                             sched_need_reserve = true;
                             LLAMA_LOG_INFO("%s: [VISDYN] pending MoE expert cache restored to %.1f MiB (prev %.1f MiB)\n",
                                     __func__, new_sz / 1048576.0, prev_working_sz / 1048576.0);
@@ -20022,8 +20045,13 @@ void llama_context::vram_borrow_try_restore() {
                                 moe_cache->suspend();
                             }
                             (void) moe_cache->resize(prev_working_sz);
-                            (void) moe_cache->resume();
-                            ink_loan_grown = moe_cache->size() > ink_loan_boot;
+                            const bool restored_prev = moe_cache->resume();
+                            if (ink_loan) {
+                                ink_loan_grown = restored_prev && moe_cache->size() > ink_loan_boot;
+                                if (!ink_loan_grown) {
+                                    ink_loan_regrown = false;
+                                }
+                            }
                             sched_need_reserve = true;
                         }
                     }

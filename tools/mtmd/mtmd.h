@@ -412,6 +412,22 @@ MTMD_API int32_t mtmd_batch_estimate_vram(
         size_t * out_weights_bytes,
         size_t * out_compute_bytes);
 
+// Compute the dynamic vision GPU admission requirement (bytes, excluding caller safety margin):
+//   weights_bytes + compute_bytes + max_weight_tensor_bytes (load-time conversion peak)
+//   + max(compute_bytes / 4, 128 MiB) (backend/cuBLAS scratch cushion), saturating on overflow.
+static inline size_t mtmd_vision_dynamic_need_bytes(
+        size_t weights_bytes,
+        size_t compute_bytes,
+        size_t max_weight_tensor_bytes) {
+    const size_t min_scratch = (size_t) 128 << 20;
+    const size_t scratch_pad = (compute_bytes / 4) > min_scratch ? (compute_bytes / 4) : min_scratch;
+    size_t need = weights_bytes;
+    need = (need > SIZE_MAX - compute_bytes)           ? SIZE_MAX : (need + compute_bytes);
+    need = (need > SIZE_MAX - max_weight_tensor_bytes) ? SIZE_MAX : (need + max_weight_tensor_bytes);
+    need = (need > SIZE_MAX - scratch_pad)             ? SIZE_MAX : (need + scratch_pad);
+    return need;
+}
+
 
 // Set callback for all future logging events.
 // If this is not called, or NULL is supplied, everything is output on stderr.

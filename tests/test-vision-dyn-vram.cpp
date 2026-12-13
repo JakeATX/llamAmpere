@@ -64,11 +64,25 @@ static void run_unit_tests() {
     CHECK(sat_add(max_sz - 10, 100) == max_sz, "sat_add must saturate on overflow");
     CHECK(sat_add(size_t(1024) << 20, margin) == (size_t(1152) << 20), "sat_add normal sum mismatch");
 
-    // 4. Admission gate boundary logic
-    const size_t need = size_t(1400) << 20;
-    const size_t target = sat_add(need, margin);
+    // 4. Shared production admission budget calculation & boundary logic
+    const size_t w_small = size_t(1000) << 20;
+    const size_t c_small = size_t(200) << 20;  // c/4 = 50 MiB -> clamped to 128 MiB min scratch
+    const size_t conv    = size_t(64) << 20;
+    const size_t need_small = mtmd_vision_dynamic_need_bytes(w_small, c_small, conv);
+    CHECK(need_small == w_small + c_small + conv + (size_t(128) << 20),
+          "small compute must use 128 MiB min scratch floor plus conversion pad");
+
+    const size_t c_large = size_t(800) << 20;  // c/4 = 200 MiB > 128 MiB floor
+    const size_t need_large = mtmd_vision_dynamic_need_bytes(w_small, c_large, conv);
+    CHECK(need_large == w_small + c_large + conv + (size_t(200) << 20),
+          "large compute must scale scratch pad to compute/4 plus conversion pad");
+
+    CHECK(mtmd_vision_dynamic_need_bytes(max_sz - 10, c_small, conv) == max_sz,
+          "mtmd_vision_dynamic_need_bytes must saturate on overflow");
+
+    const size_t target = sat_add(need_small, margin);
     const size_t below_target = target - 1;
-    const size_t at_target = need + margin;
+    const size_t at_target = need_small + margin;
     CHECK(below_target < target, "strictly below target must fail gate");
     CHECK(at_target >= target, "at target must pass gate");
 }
@@ -281,8 +295,7 @@ static int run_gpu_smoke(const char * model_path, const char * mmproj_path, cons
                 CHECK(est_w > 0 && est_c > 0, "estimated weights and compute must be > 0");
                 CHECK(free_pre_est == free_post_est, "mtmd_batch_estimate_vram must allocate 0 GPU bytes");
 
-                const size_t scratch_pad = size_t(64) << 20;
-                const size_t need = sat_add(sat_add(est_w, est_c), scratch_pad);
+                const size_t need = mtmd_vision_dynamic_need_bytes(est_w, est_c, probe.max_weight_tensor_bytes);
 
                 const size_t free_pre_borrow = query_dev_free(gpu_dev);
                 const llama_vram_borrow_result br = llama_vram_borrow_begin(ctx, gpu_dev, need, margin);

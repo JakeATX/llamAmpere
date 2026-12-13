@@ -3355,16 +3355,12 @@ public:
 
             const size_t weights_need = est_weights > 0 ? est_weights : mmproj_dynamic_weights_bytes;
             const size_t compute_need = est_compute;
-            // Conservative cushion: largest weight tensor (bounds load-time conversion buffers) + backend scratch/pool pad
             const size_t conv_pad     = mmproj_dynamic_max_tensor_bytes;
             const size_t scratch_pad  = std::max(compute_need / 4, size_t(128) << 20);
             const size_t margin_bytes = mmproj_dynamic_margin_bytes();
 
-            auto sat_add = [](size_t a, size_t b) -> size_t {
-                return a > SIZE_MAX - b ? SIZE_MAX : a + b;
-            };
-            const size_t need_bytes  = sat_add(sat_add(sat_add(weights_need, compute_need), conv_pad), scratch_pad);
-            const size_t target_free = sat_add(need_bytes, margin_bytes);
+            const size_t need_bytes  = mtmd_vision_dynamic_need_bytes(weights_need, compute_need, conv_pad);
+            const size_t target_free = (need_bytes > SIZE_MAX - margin_bytes) ? SIZE_MAX : (need_bytes + margin_bytes);
 
             // Serialize dynamic vision borrow/load/encode/return per GPU device across replicas/threads
             tx->dev_lock = std::unique_lock<std::mutex>(mmproj_dynamic_device_mutex(mmproj_dynamic_dev));
@@ -3415,10 +3411,10 @@ public:
             if (free_after_borrow < target_free) {
                 mmproj_dynamic_fallbacks++;
                 SRV_WRN("[VISDYN] insufficient GPU VRAM for vision encode (need %.1f MiB: weights %.1f + batch workspace %.1f "
-                        "+ scratch %.1f + margin %.1f; GPU free %.1f -> %.1f MiB, borrowed %.1f MiB); returning borrowed VRAM, "
+                        "+ conv %.1f + scratch %.1f + margin %.1f; GPU free %.1f -> %.1f MiB, borrowed %.1f MiB); returning borrowed VRAM, "
                         "falling back to CPU (fallbacks %d)\n",
                         need_bytes / 1048576.0, weights_need / 1048576.0, compute_need / 1048576.0,
-                        scratch_pad / 1048576.0, margin_bytes / 1048576.0,
+                        conv_pad / 1048576.0, scratch_pad / 1048576.0, margin_bytes / 1048576.0,
                         free_before / 1048576.0, free_after_borrow / 1048576.0, borrowed_bytes / 1048576.0,
                         mmproj_dynamic_fallbacks);
                 return nullptr; // rb_guard rolls back owned tokens and unlocks dev_lock
