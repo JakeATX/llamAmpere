@@ -3644,6 +3644,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return on;
     }
 
+    int peer_equal_depth_target(const common_speculative_draft_params_vec & dparams, int base_max) const {
+        int target = base_max;
+        for (const auto & dp : dparams) {
+            if (!dp.drafting && dp.round_draft_len > 0) {
+                target = std::max(target, std::min(dp.round_draft_len, params.n_max));
+            }
+        }
+        return target;
+    }
+
     int32_t defer_capacity() const {
         const int32_t draft_rows = std::max(this->params.n_max, (int32_t) n_seq);
         const int32_t decode_capacity = std::min(batch_capacity, ubatch_capacity);
@@ -5387,6 +5397,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     n_cap[seq_one] = dp.n_max;
                 }
                 n_own[seq_one] = n_cap[seq_one];
+                if (equal_depth_enabled()) {
+                    const int c_target = peer_equal_depth_target(dparams, n_cap[seq_one]);
+                    int bound = dp.n_max > 0 ? dp.n_max : c_target;
+                    const int chain_cap = std::min(batch_capacity, ubatch_capacity);
+                    if (chain_cap > 0) {
+                        bound = std::min(bound, chain_cap);
+                    }
+                    n_cap[seq_one] = std::max(n_cap[seq_one], std::min(c_target, bound));
+                }
                 const int n_chain = n_cap[seq_one];
                 if (chain_qwen4exp && n_chain <= 0) {
                     dp.result->clear();
@@ -5804,6 +5823,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                     batch_caps_precomputed = true;
                     if (equal_depth_enabled()) {
+                        c_max = peer_equal_depth_target(dparams, c_max);
                         for (llama_seq_id seq_id : active_seqs) {
                             const int bound = dparams[seq_id].n_max > 0 ? dparams[seq_id].n_max : c_max;
                             n_cap[seq_id] = std::max(n_cap[seq_id], std::min(c_max, bound));
@@ -6201,13 +6221,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // per round. Draft every seq to the round's deepest cap (each still bounded by its own context limit dp.n_max);
         // the extra tokens are verified like any draft (lossless), and the adaptive controller still sees only the
         // seq's own depth (accept()). LLAMA_SPEC_EQUAL_DEPTH=0 turns it off.
-        if (n_drafting > 1 && equal_depth_enabled()) {
+        if (equal_depth_enabled()) {
             int c_max = 0;
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (drafting[seq_id]) {
                     c_max = std::max(c_max, n_cap[seq_id]);
                 }
             }
+            c_max = peer_equal_depth_target(dparams, c_max);
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (drafting[seq_id]) {
                     const int bound = dparams[seq_id].n_max > 0 ? dparams[seq_id].n_max : c_max;
@@ -9772,6 +9793,7 @@ void common_speculative_draft(common_speculative * spec) {
 
         for (size_t i = 0; i < dparams.size(); ++i) {
             auto & dp = dparams[i];
+            dp.round_draft_len = 0;
             GGML_ASSERT(!dp.drafting || dp.result->empty());
 
             if (dp.drafting) {
@@ -9832,6 +9854,7 @@ void common_speculative_draft(common_speculative * spec) {
                         dp.result_q->clear(); // point-mass verify: 100% exact target distribution at any temperature
                     }
                     dp.drafting = false;
+                    dp.round_draft_len = (int32_t) dp.result->size();
                     spec->impl_last[i] = spec->hybrid_ngram_impl;
                     hs.on_draft((int32_t) dp.result->size());
                     if (i < spec->copy_state.size()) {
@@ -9859,6 +9882,7 @@ void common_speculative_draft(common_speculative * spec) {
                     dp.result_q->clear();
                 }
                 dp.drafting = false;
+                dp.round_draft_len = (int32_t) dp.result->size();
                 spec->impl_last[i] = spec->hybrid_ngram_impl;
                 hs.on_draft((int32_t) dp.result->size());
                 if (i < spec->copy_state.size()) {
@@ -9900,6 +9924,7 @@ void common_speculative_draft(common_speculative * spec) {
                 dp.result_q->clear(); // id match (point mass) at every span position
             }
             dp.drafting = false;
+            dp.round_draft_len = (int32_t) dp.result->size();
             spec->impl_last[i] = spec->first_impl;
             cs.on_first_draft((int32_t) dp.result->size());
             cs.first_json = true;
@@ -9934,6 +9959,7 @@ void common_speculative_draft(common_speculative * spec) {
                         dp.result_q->clear(); // id match (point mass) at every span position
                     }
                     dp.drafting = false;
+                    dp.round_draft_len = (int32_t) dp.result->size();
                     spec->impl_last[i] = spec->first_impl;
                     cs.on_first_draft(W);
                     cs.on_draft(0, 0);
@@ -9974,6 +10000,7 @@ void common_speculative_draft(common_speculative * spec) {
                         dp.result_q->clear(); // id match (point mass) at every span position
                     }
                     dp.drafting = false;
+                    dp.round_draft_len = (int32_t) dp.result->size();
                     spec->impl_last[i] = spec->first_impl;
                     cs.on_first_draft((int32_t) dp.result->size());
                     continue;
@@ -10005,6 +10032,7 @@ void common_speculative_draft(common_speculative * spec) {
                         dp.result_q->clear(); // id match (point mass) at every span position
                     }
                     dp.drafting = false;
+                    dp.round_draft_len = (int32_t) dp.result->size();
                     spec->impl_last[i] = spec->first_impl;
                     cs.on_first_draft((int32_t) dp.result->size());
                     continue;
@@ -10085,6 +10113,7 @@ void common_speculative_draft(common_speculative * spec) {
                         }
                     }
                 }
+                dp.round_draft_len = (int32_t) result.size();
 
 
                 if (!result.empty()) {

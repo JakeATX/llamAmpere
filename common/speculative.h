@@ -143,6 +143,9 @@ struct common_speculative_draft_params {
     // common_speculative_prestage_patched() and take the tokens from *result again.
     bool prestage = false;
 
+    // draft length produced earlier in this round (e.g. hybrid n-gram / copy-first) before neural drafting
+    int32_t round_draft_len = 0;
+
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
