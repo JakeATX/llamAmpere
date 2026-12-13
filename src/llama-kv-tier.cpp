@@ -269,6 +269,21 @@ void llama_kv_tier_runtime::bind_backend(ggml_backend_device * dev, ggml_backend
     }
 }
 
+// R5-H1: Centralized explicit hot-ceiling enforcement for EVERY Stage 1 growth path (fallback + ensure_groups).
+static bool kv_tier_exceeds_explicit_ceiling(const llama_kv_tier_runtime::entry & e, uint32_t groups_needed) {
+    if (!e.has_hot_ceiling) {
+        return false;
+    }
+    if (e.hot_ceiling_cells <= 0) {
+        return true;
+    }
+    const uint64_t unit_c    = std::max<uint32_t>(1u, e.spec.unit_cells);
+    const uint64_t max_units = uint64_t(e.hot_ceiling_cells) / unit_c;
+    const uint64_t max_cells = max_units * unit_c;
+    const uint64_t req_cells = uint64_t(groups_needed) * uint64_t(e.spec.record_cells);
+    return req_cells > max_cells;
+}
+
 bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend * fallback_be) {
     if (entries.empty()) {
         return true;
@@ -332,8 +347,13 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
             }
             return false;
         }
-        // R2-H1: Stage 1 growth MUST respect hard VRAM cap headroom!
+        // R2-H1 + R5-H1: Stage 1 growth MUST respect BOTH hard VRAM cap headroom AND any explicit hot ceiling!
         if (clamped > e.mapped_groups) {
+            if (kv_tier_exceeds_explicit_ceiling(e, clamped)) {
+                LLAMA_LOG_ERROR("%s: [KV-TIER] Stage 1 VMM growth to %u groups would exceed explicit hot_ceiling_cells=%lld; rejecting\n",
+                        __func__, clamped, (long long) e.hot_ceiling_cells);
+                return false;
+            }
             if (growth_bytes > headroom) {
                 LLAMA_LOG_ERROR("%s: [KV-TIER] Stage 1 VMM growth to %u groups (+%.1f MiB) would breach VRAM cap (headroom %.1f MiB)\n",
                         __func__, clamped, double(growth_bytes) / (1024.0 * 1024.0), double(headroom) / (1024.0 * 1024.0));
@@ -491,20 +511,84 @@ bool llama_kv_tier_runtime::evaluate(
                     in.cutover_peak_extra_bytes = int64_t(plan_est.cutover_peak_extra_bytes);
                     in.exact_pinned_host_bytes  = int64_t(plan_est.pinned_host_total_bytes);
                     dec = llama_kv_tier_step(in);
-                    // Validate transient cutover peak fits inside available headroom above hard reserve!
+                    // R5-H2: Validate transient cutover peak fits inside available headroom above hard reserve;
+                    // if tight, trim staging first, then search page-aligned hot targets down to effective_min!
                     if (dec.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER &&
                         est_fn(e.buf, dec.target_hot_units, dec.stage_units, clamped_need, &plan_est)) {
                         const int64_t raw_free_headroom = std::max<int64_t>(0, int64_t(dfree) - dec.eff_reserve_bytes);
                         if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom && dec.stage_units > 0) {
-                            // Trim staging buffer so transient cutover peak fits cleanly within headroom!
                             dec.stage_units = 0;
                             est_fn(e.buf, dec.target_hot_units, 0u, clamped_need, &plan_est);
                         }
                         if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom) {
-                            dec.action            = LLAMA_KV_TIER_ACT_NONE;
-                            dec.next_stage        = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
-                            dec.budget_infeasible = true;
-                            dec.why               = "Stage 2 cutover rejected: transient cutover peak exceeds VRAM cap headroom";
+                            const uint32_t u_per_rec = std::max<uint32_t>(1u, e.spec.record_cells / std::max<uint32_t>(1u, e.spec.unit_cells));
+                            const int64_t total_u    = int64_t(e.total_records) * int64_t(u_per_rec);
+                            const int64_t kv_c       = kv_size_cells > 0 ? kv_size_cells : (total_u * int64_t(e.spec.unit_cells));
+                            const int64_t min_c      = std::min(kv_c, std::max<int64_t>(0, cfg.floor_cells) + std::max<int64_t>(0, sinks_cells) + std::max<int64_t>(0, window_cells));
+                            const uint32_t eff_min   = uint32_t(std::max<int64_t>(1, std::min(total_u, (min_c + int64_t(e.spec.unit_cells) - 1) / int64_t(e.spec.unit_cells))));
+                            const size_t one_layer_u = std::max<size_t>(1u, size_t(e.spec.heads_local) * size_t(e.spec.unit_head_bytes));
+                            constexpr size_t page    = size_t(2) << 20;
+                            const size_t min_pages   = (size_t(eff_min) * one_layer_u + page - 1) / page;
+                            const size_t cur_pages   = (size_t(dec.target_hot_units) * one_layer_u + page - 1) / page;
+
+                            uint32_t best_cand = 0;
+                            llama_kv_tier_budget_est best_est{};
+                            if (cur_pages > min_pages) {
+                                size_t lo = min_pages, hi = cur_pages - 1;
+                                while (lo <= hi) {
+                                    const size_t mid = lo + (hi - lo) / 2;
+                                    const uint32_t cand = std::max<uint32_t>(eff_min,
+                                            std::min<uint32_t>(dec.target_hot_units, uint32_t((mid * page) / one_layer_u)));
+                                    llama_kv_tier_budget_est cand_est{};
+                                    if (est_fn(e.buf, cand, 0u, clamped_need, &cand_est) &&
+                                        int64_t(cand_est.cutover_peak_extra_bytes) <= raw_free_headroom) {
+                                        best_cand = cand;
+                                        best_est  = cand_est;
+                                        lo        = mid + 1;
+                                    } else {
+                                        if (mid == 0) break;
+                                        hi = mid - 1;
+                                    }
+                                }
+                            }
+                            if (best_cand == 0) {
+                                llama_kv_tier_budget_est min_est{};
+                                if (est_fn(e.buf, eff_min, 0u, clamped_need, &min_est) &&
+                                    int64_t(min_est.cutover_peak_extra_bytes) <= raw_free_headroom) {
+                                    best_cand = eff_min;
+                                    best_est  = min_est;
+                                }
+                            }
+                            if (best_cand > 0) {
+                                const int64_t keep_c     = keep_cur_cells > 0 ? std::max<int64_t>(cfg.floor_cells, keep_cur_cells) : std::max<int64_t>(0, cfg.floor_cells);
+                                const int64_t one_step_c = std::min(kv_c, std::max<int64_t>(0, sinks_cells) + std::max<int64_t>(0, window_cells) + keep_c);
+                                const int64_t one_step_u = std::min(total_u, (one_step_c + int64_t(e.spec.unit_cells) - 1) / int64_t(e.spec.unit_cells));
+                                const int64_t safe_u     = std::min(total_u, (int64_t) std::ceil(1.25 * double(one_step_u)));
+                                dec.target_hot_units  = best_cand;
+                                dec.target_hot_cells  = int64_t(best_cand) * int64_t(e.spec.unit_cells);
+                                dec.stage_units       = 0;
+                                dec.floor_clamped     = (best_cand <= eff_min);
+                                dec.enable_admit_2hit = (int64_t(best_cand) < safe_u);
+                                plan_est              = best_est;
+                            } else {
+                                dec.action            = LLAMA_KV_TIER_ACT_NONE;
+                                dec.next_stage        = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+                                dec.budget_infeasible = true;
+                                dec.why               = "Stage 2 cutover rejected: transient cutover peak exceeds VRAM cap headroom even at floor";
+                            }
+                        }
+                        // R5-M4: Re-validate & reserve the FINAL exact pinned-host allocation (including aligned ahead_host_buf)!
+                        if (dec.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER) {
+                            const int64_t final_pinned = int64_t(plan_est.pinned_host_total_bytes);
+                            if (in.host_avail_bytes < 0 ||
+                                (in.host_avail_bytes - in.host_pinned_committed_bytes - final_pinned) < in.host_floor_bytes) {
+                                dec.action          = LLAMA_KV_TIER_ACT_HOST_RAM_VETO;
+                                dec.next_stage      = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+                                dec.host_ram_vetoed = true;
+                                dec.why             = "Stage 2 vetoed by host RAM floor on final exact pinned plan";
+                            } else {
+                                dec.planned_pinned_bytes = final_pinned;
+                            }
                         }
                     }
                 }
@@ -515,11 +599,16 @@ bool llama_kv_tier_runtime::evaluate(
             }
         }
 
-        // R2-H1: Strict hard-cap headroom helper gating EVERY Stage 1 physical growth fallback!
+        // R2-H1 + R5-H1: Strict hard-cap headroom + explicit ceiling helper gating EVERY Stage 1 growth fallback!
         const int64_t headroom = std::max<int64_t>(0, int64_t(dfree) - dec.eff_reserve_bytes);
         auto try_stage1_grow_capped = [&](const char * reason) -> bool {
             if (clamped_need <= e.mapped_groups) {
                 return true;
+            }
+            if (kv_tier_exceeds_explicit_ceiling(e, clamped_need)) {
+                LLAMA_LOG_ERROR("%s: [KV-TIER] %s: Stage 1 growth to %u groups would exceed explicit hot_ceiling_cells=%lld; rejecting\n",
+                        __func__, reason, clamped_need, (long long) e.hot_ceiling_cells);
+                return false;
             }
             if (next_growth_bytes > headroom) {
                 LLAMA_LOG_ERROR("%s: [KV-TIER] %s: Stage 1 growth to %u groups (+%.1f MiB) would breach VRAM cap (headroom %.1f MiB); rejecting\n",
@@ -608,6 +697,7 @@ bool llama_kv_tier_runtime::evaluate(
                 p.n_sealed_records = n_sealed_records;
                 p.admit_2hit       = dec.enable_admit_2hit;
                 p.imp_lookahead    = 4;
+                p.owning_be        = be; // R5-M6: stream-scoped sync owner (no cudaDeviceSynchronize!)
                 cutover_started = begin_fn(e.buf, &p);
             }
             if (reserved_host_bytes > 0) {
@@ -690,21 +780,52 @@ bool llama_kv_tier_runtime::evaluate(
     return all_ok;
 }
 
-// R4-H5: Plan restore residency BEFORE reading checkpoint body records!
-// If `n_rec` fits in Stage 1, stays in Stage 1 (0 pinned RAM); if `n_rec` exceeds Stage 1 capacity,
-// directly initializes Stage 3 host-backed storage (with 0 D2H evacuation since cache was just cleared)!
+// R4-H5 + R5-B1 + R5-H3: Plan restore residency BEFORE reading checkpoint body records!
+// Preserves ALL `live_sealed_recs` across peer streams (zero-evac direct cutover ONLY when pool is empty!),
+// finishes any pre-existing or newly entered Stage 2 evacuation cleanly to Stage 3, or stays in Stage 1 if it fits!
 bool llama_kv_tier_runtime::prepare_restore(
-        uint32_t n_rec, int64_t kv_size_cells, int64_t n_kv_cells,
+        uint32_t groups_needed, uint32_t live_sealed_recs,
+        int64_t kv_size_cells, int64_t n_kv_cells,
         int64_t sinks_cells, int64_t window_cells, ggml_backend * fallback_be) {
-    if (entries.empty() || n_rec == 0) {
+    if (entries.empty() || groups_needed == 0) {
         return true;
     }
-    if (!evaluate(kv_size_cells, n_kv_cells, /*n_sealed_records=*/0u, /*groups_needed=*/n_rec,
+    // R5-H3: First complete any pre-existing Stage 2 evacuation cleanly to Stage 3 (preserving all live peer records)!
+    for (auto & e : entries) {
+        ggml_backend * be = e.owning_be ? e.owning_be : fallback_be;
+        auto stats_fn = reinterpret_cast<kv_tier_get_stats_fn>(kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_get_stats"));
+        llama_kv_tier_stats st{};
+        if (stats_fn && stats_fn(e.buf, &st)) {
+            e.stage         = st.stage;
+            e.mapped_groups = st.mapped_groups;
+        }
+        if (e.stage == LLAMA_KV_TIER_STAGE2_CUTOVER) {
+            auto step_fn = reinterpret_cast<kv_tier_step_cutover_fn>(
+                    kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_step_cutover"));
+            if (!step_fn || !step_fn(e.buf, SIZE_MAX, live_sealed_recs, /*urgent=*/true, be)) {
+                return false;
+            }
+            e.stage = LLAMA_KV_TIER_STAGE3_HYBRID;
+        }
+    }
+    // Evaluate Stage 1 entries: maps in Stage 1 if it fits, or starts cutover preserving `live_sealed_recs`!
+    if (!evaluate(kv_size_cells, n_kv_cells, live_sealed_recs, groups_needed,
             /*n_active_streams=*/1u, /*keep_cur_cells=*/0, sinks_cells, window_cells, fallback_be)) {
         return false;
     }
-    for (const auto & e : entries) {
-        const uint32_t clamped = std::min(n_rec, e.total_records);
+    // If evaluate() entered Stage 2 with live_sealed_recs > 0, drain remaining D2H quanta to commit Stage 3
+    // before state_read_data() begins writing the restored checkpoint body!
+    for (auto & e : entries) {
+        ggml_backend * be = e.owning_be ? e.owning_be : fallback_be;
+        const uint32_t clamped = std::min(groups_needed, e.total_records);
+        if (e.stage == LLAMA_KV_TIER_STAGE2_CUTOVER) {
+            auto step_fn = reinterpret_cast<kv_tier_step_cutover_fn>(
+                    kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_step_cutover"));
+            if (!step_fn || !step_fn(e.buf, SIZE_MAX, live_sealed_recs, /*urgent=*/true, be)) {
+                return false;
+            }
+            e.stage = LLAMA_KV_TIER_STAGE3_HYBRID;
+        }
         if (e.stage == LLAMA_KV_TIER_STAGE3_HYBRID) {
             continue;
         }

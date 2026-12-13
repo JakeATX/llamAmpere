@@ -27703,6 +27703,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_kv_tier_test_ahead_reseal") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_test_ahead_reseal;
     }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_test_async_ahead_order") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_test_async_ahead_order;
+    }
     if (strcmp(name, "ggml_cuda_kv_tier_body") == 0) {
         return (void *) ggml_cuda_kv_tier_body;
     }

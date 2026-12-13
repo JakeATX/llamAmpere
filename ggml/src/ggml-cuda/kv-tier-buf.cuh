@@ -56,7 +56,8 @@ struct ggml_cuda_tiered_map {
     int32_t               * ahead_mirror_dev;  // [stage_n + 1] mapped pinned host mirror of staged units (written in assign_clock)
     int32_t               * ahead_applied_dev; // [stage_n + 1] mapped pinned host list of DMA-ahead units
     uint32_t              * ahead_snap_gen;    // [stage_n] device snapshot of rec_gen[] taken on ctx.stream() before ahead fork
-    int32_t               * ahead_ctl_dev;     // [2] mapped pinned host control: [0]=armed, [1]=done_seq
+    uint32_t              * stage_hit;         // [stage_n] R5-H4: 1 if ahead stage slot was selected and stayed in stage this resolve
+    int32_t               * ahead_ctl_dev;     // [4] mapped pinned host control: [0]=armed, [1]=reset_done, [2]=assign_done, [3]=pad
 };
 
 static_assert(offsetof(ggml_cuda_tiered_map, base) == 0,
@@ -68,8 +69,9 @@ struct ggml_kv_tier_cutover_params {
     uint32_t sink_units       = 0;     // sink units protected from eviction (clamped < target_hot_units)
     uint32_t protect          = 1;     // multi-user protect window (n_active_streams)
     uint32_t n_sealed_records = 0;     // currently sealed records per layer needing D2H evacuation
-    bool     admit_2hit       = false; // enable 2-hit admission filter
-    uint32_t imp_lookahead    = 4;     // K lookahead window for imp16 victim selection
+    bool           admit_2hit       = false; // enable 2-hit admission filter
+    uint32_t       imp_lookahead    = 4;     // K lookahead window for imp16 victim selection
+    ggml_backend_t owning_be        = nullptr; // R5-M6: stream-scoped sync owner for initial VMM range reconciliation
 };
 
 struct ggml_kv_tier_stats {
@@ -193,8 +195,12 @@ bool ggml_backend_cuda_kv_tier_test_paged_scores(ggml_backend_buffer_t buf, cons
 bool ggml_backend_cuda_kv_tier_test_two_ctx_join(ggml_backend_buffer_t buf, const ggml_tensor * tensor,
         const int32_t * unit_ids_host, uint32_t n_units,
         int32_t * out_table_entries, void * out_unit_bytes, size_t out_unit_stride);
-// 7. DMA stage-ahead reseal invalidation regression test (R4-H1).
+// 7. DMA stage-ahead reseal invalidation regression test (R4-H1 + R5-M2).
 bool ggml_backend_cuda_kv_tier_test_ahead_reseal(ggml_backend_buffer_t buf,
         const ggml_tensor * tensor_l0, const ggml_tensor * tensor_l1,
-        uint32_t target_unit, const void * new_record_bytes,
+        uint32_t target_unit, const void * expected_old_record_bytes, const void * new_record_bytes,
         int32_t * out_table_entry, void * out_unit_bytes, size_t out_unit_stride);
+// 8. Back-to-back async submission ahead-handshake ordering & non-monopolizing staging test (R5-B2 + R5-H4).
+bool ggml_backend_cuda_kv_tier_test_async_ahead_order(ggml_backend_buffer_t buf,
+        const ggml_tensor * tensor_l0, const ggml_tensor * tensor_l1,
+        uint32_t unit_a, uint32_t unit_b);

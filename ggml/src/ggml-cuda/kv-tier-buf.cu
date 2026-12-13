@@ -34,11 +34,11 @@ constexpr size_t KV_TIER_DEFAULT_PAGE    = size_t(2)  << 20; // 2 MiB VMM granul
 constexpr size_t KV_TIER_OS_PAGE         = 4096;
 
 static inline size_t kv_tier_ahead_layer_words(uint32_t stage_units) {
-    // [mirror: stage_units + 1] + [applied: stage_units + 1] + [ctl: 2] padded to 16-int32 (64B) alignment
+    // [mirror: stage_units + 1] + [applied: stage_units + 1] + [ctl: 4] padded to 16-int32 (64B) alignment
     if (stage_units == 0) {
         return 0;
     }
-    const size_t raw = 2u * (size_t(stage_units) + 1u) + 2u;
+    const size_t raw = 2u * (size_t(stage_units) + 1u) + 4u;
     return ((raw + 15u) / 16u) * 16u;
 }
 
@@ -86,11 +86,12 @@ struct kv_tier_tensor {
     // R3-H4: Persistent device-owned logical unit scores inside meta_pool (zero retained GGML score pointer!).
     uint16_t             * logical_unit_imp = nullptr; // [total_units] populated synchronously inside ingest_scores()
     bool                   has_logical_scores = false;
-    // R4-H1 + R4-M5 + R4-M6: Unified zero-copy mapped host ahead buffers (carved from buffer's single ahead_host_buf).
+    // R4-H1 + R4-M5 + R4-M6 + R5-B2: Unified zero-copy mapped host ahead buffers (carved from buffer's ahead_host_buf).
     int32_t              * ahead_mirror_host  = nullptr; // [stage_n + 1]
     int32_t              * ahead_applied_host = nullptr; // [stage_n + 1]
-    int32_t              * ahead_ctl_host     = nullptr; // [2] [0]=armed_seq, [1]=done_seq
-    uint32_t               ahead_arm_seq      = 0;
+    int32_t              * ahead_ctl_host     = nullptr; // [4] [0]=armed, [1]=reset_done, [2]=assign_done, [3]=pad
+    uint32_t               reset_launched     = 0;       // R5-B2: exact count of queued stage_reset kernels (armed OR unarmed!)
+    uint32_t               assign_launched    = 0;       // R5-B2: exact count of queued assign_clock kernels
     bool                   mirror_valid       = false;
 };
 
@@ -660,6 +661,18 @@ static __device__ __forceinline__ void kv_tier_route_to_stage(
         const ggml_cuda_tiered_map & tm, int unit) {
     const auto & m = tm.base;
     if (m.stage != nullptr && m.stage_n > 0 && m.stage_ctl != nullptr && m.stage_page != nullptr) {
+        // R5-H4: If `unit` is ALREADY validly preloaded in the ahead prefix [0..stage_ctl[1]),
+        // reuse its existing ahead slot without wasting a new stage slot or re-copying!
+        const uint32_t k_ahead = min(m.stage_ctl[1], m.stage_n);
+        for (uint32_t j = 0; j < k_ahead; ++j) {
+            if (m.stage_page[j] == unit) {
+                m.table[unit] = -3 - int(j);
+                if (tm.stage_hit != nullptr) {
+                    tm.stage_hit[j] = 1u;
+                }
+                return;
+            }
+        }
         const uint32_t k = atomicAdd(m.stage_ctl, 1u);
         if (k < m.stage_n) {
             m.stage_page[k] = unit;
@@ -728,16 +741,49 @@ static __device__ __forceinline__ void kv_tier_mark_one_unit(
                 kv_tier_route_to_stage(tm, u);
             }
         }
+    } else if (slot <= -3) {
+        // R5-H4: Unit was preloaded into ahead stage slot `st_idx = -3 - slot`.
+        // Apply normal 2-hit / hot-slot admission accounting AND track actual selection in stage_hit[]!
+        const uint32_t st_idx = uint32_t(-3 - slot);
+        bool admit = true;
+        if (use_admit && uint32_t(u) >= tm.sink_units) {
+            const uint32_t prev = atomicExch(tm.seen_unit + u, epoch);
+            if (prev == 0u || prev == epoch || prev > epoch || (epoch - prev) > admit_win) {
+                admit = false;
+            }
+        } else if (tm.seen_unit != nullptr) {
+            atomicExch(tm.seen_unit + u, epoch);
+        }
+        if (!admit) {
+            if (tm.stage_hit != nullptr && st_idx < m.stage_n) {
+                tm.stage_hit[st_idx] = 1u;
+            }
+        } else if (atomicCAS(m.table + u, slot, -2) == slot) {
+            const uint32_t miss = atomicAdd(m.ctl + 2, 1u);
+            if (miss < m.slots) {
+                m.miss_page[miss] = u;
+            } else {
+                // Overflowed miss queue: restore ahead stage mapping cleanly with zero copy!
+                m.table[u] = slot;
+                if (tm.stage_hit != nullptr && st_idx < m.stage_n) {
+                    tm.stage_hit[st_idx] = 1u;
+                }
+            }
+        }
     }
 }
 
-// Reset stage entries from the previous resolve of this layer back to -1, and atomically apply
-// any armed DMA/async-ahead prefix after verifying per-record generation parity (R4-H1 + R4-M5).
-// Runs identically in eager mode AND inside captured CUDA graphs!
+// Reset stage entries from the previous resolve of this layer back to -1, clear stage_hit[],
+// atomically apply any armed DMA/async-ahead prefix after verifying per-record generation parity,
+// and ALWAYS bump ahead_ctl_dev[1] (reset_done) for BOTH armed and unarmed resets (R5-B2 + R5-H4)!
 static __global__ void kv_tier_stage_reset_kernel(const ggml_cuda_tiered_map * d_tm) {
     const ggml_cuda_tiered_map tm = *d_tm;
     const auto & m = tm.base;
     if (!m.stage_ctl || !m.stage_page || m.stage_n == 0) {
+        if (blockIdx.x == 0 && threadIdx.x == 0 && tm.ahead_ctl_dev != nullptr) {
+            __threadfence_system();
+            atomicAdd(tm.ahead_ctl_dev + 1, 1);
+        }
         return;
     }
     const uint32_t units_per_rec = max(1u, m.group / m.cells);
@@ -747,6 +793,11 @@ static __global__ void kv_tier_stage_reset_kernel(const ggml_cuda_tiered_map * d
         const int u = m.stage_page[i];
         if (u >= 0 && uint32_t(u) < total_units && m.table[u] == -3 - int(i)) {
             m.table[u] = -1;
+        }
+    }
+    if (tm.stage_hit != nullptr) {
+        for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < m.stage_n; i += gridDim.x * blockDim.x) {
+            tm.stage_hit[i] = 0u;
         }
     }
     __syncthreads();
@@ -785,9 +836,14 @@ static __global__ void kv_tier_stage_reset_kernel(const ggml_cuda_tiered_map * d
             m.stage_ctl[0] = k;
             m.stage_ctl[1] = k; // skip [0..k) in kv_tier_copy_staged_kernel
             tm.ahead_ctl_dev[0] = 0;
-            __threadfence_system();
-            tm.ahead_ctl_dev[1] = s_armed;
         }
+    }
+    // R5-B2: ALWAYS publish reset completion (armed AND unarmed!) so host NEVER arms a new ahead
+    // request while ANY earlier reset kernel is still pending on GPU!
+    __syncthreads();
+    if (blockIdx.x == 0 && threadIdx.x == 0 && tm.ahead_ctl_dev != nullptr) {
+        __threadfence_system();
+        atomicAdd(tm.ahead_ctl_dev + 1, 1);
     }
 }
 
@@ -982,6 +1038,39 @@ static __global__ void kv_tier_mark_qsa_kernel(
     }
 }
 
+// R5-H4 + R5-B2: Compact & publish ONLY actually-used staged units (dropping unselected ahead entries!)
+// into zero-copy mapped ahead_mirror_dev, then fence and increment ahead_ctl_dev[2] (assign_done)!
+static __device__ void kv_tier_publish_ahead_mirror_impl(const ggml_cuda_tiered_map & tm) {
+    const auto & m = tm.base;
+    if (tm.ahead_mirror_dev != nullptr && m.stage_ctl != nullptr && m.stage_page != nullptr && m.stage_n > 0) {
+        if (threadIdx.x == 0) {
+            const uint32_t n_st    = min(m.stage_ctl[0], m.stage_n);
+            const uint32_t k_ahead = min(m.stage_ctl[1], n_st);
+            uint32_t out_n = 0u;
+            // Prefix [0..k_ahead): include ONLY units that were actually selected and stayed in stage!
+            for (uint32_t i = 0; i < k_ahead; ++i) {
+                const int u = m.stage_page[i];
+                if (u >= 0 && (tm.stage_hit == nullptr || tm.stage_hit[i] != 0u)) {
+                    tm.ahead_mirror_dev[1 + out_n++] = u;
+                }
+            }
+            // Newly staged misses [k_ahead..n_st): always include!
+            for (uint32_t i = k_ahead; i < n_st; ++i) {
+                const int u = m.stage_page[i];
+                if (u >= 0) {
+                    tm.ahead_mirror_dev[1 + out_n++] = u;
+                }
+            }
+            tm.ahead_mirror_dev[0] = int32_t(out_n);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0 && tm.ahead_ctl_dev != nullptr) {
+        __threadfence_system();
+        atomicAdd(tm.ahead_ctl_dev + 2, 1);
+    }
+}
+
 // Enhanced CLOCK eviction with K=4 lookahead lowest-imp16 victim selection.
 // Block-uniform shared `keep_going` eliminates all divergent-barrier hazards (B6).
 static __global__ void kv_tier_assign_clock_kernel(const ggml_cuda_tiered_map * d_tm) {
@@ -1002,18 +1091,7 @@ static __global__ void kv_tier_assign_clock_kernel(const ggml_cuda_tiered_map * 
             m.ctl[4] = 0u;
             m.ctl[2] = 0u;
         }
-        // R4-M5: Publish staged list to zero-copy mapped host mirror (even when nmiss == 0, e.g., 2-hit stage hits!).
-        if (tm.ahead_mirror_dev != nullptr && m.stage_ctl != nullptr && m.stage_page != nullptr && m.stage_n > 0) {
-            const uint32_t n_st = min(m.stage_ctl[0], m.stage_n);
-            for (uint32_t i = threadIdx.x; i < n_st; i += blockDim.x) {
-                tm.ahead_mirror_dev[1 + i] = m.stage_page[i];
-            }
-            __syncthreads();
-            if (threadIdx.x == 0) {
-                tm.ahead_mirror_dev[0] = int32_t(n_st);
-                __threadfence_system();
-            }
-        }
+        kv_tier_publish_ahead_mirror_impl(tm);
         return;
     }
 
@@ -1109,18 +1187,8 @@ static __global__ void kv_tier_assign_clock_kernel(const ggml_cuda_tiered_map * 
         c[0] += got;
         c[2] += 1ULL;
     }
-    // R4-M5: Publish staged unit list to zero-copy mapped host mirror (works in eager AND CUDA graph replay!).
-    if (tm.ahead_mirror_dev != nullptr && m.stage_ctl != nullptr && m.stage_page != nullptr && m.stage_n > 0) {
-        const uint32_t n_st = min(m.stage_ctl[0], m.stage_n);
-        for (uint32_t i = threadIdx.x; i < n_st; i += blockDim.x) {
-            tm.ahead_mirror_dev[1 + i] = m.stage_page[i];
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            tm.ahead_mirror_dev[0] = int32_t(n_st);
-            __threadfence_system();
-        }
-    }
+    // R5-H4 + R5-B2: Publish filtered staged list to zero-copy mapped host mirror & bump assign_done!
+    kv_tier_publish_ahead_mirror_impl(tm);
 }
 
 static __global__ void kv_tier_copy_assigned_kernel(const ggml_cuda_tiered_map * d_tm) {
@@ -1273,6 +1341,7 @@ static size_t kv_tier_meta_layout(kv_tier_tensor * e, uint32_t slots, uint32_t s
     char * stage_page = take(size_t(stage_units) * sizeof(int32_t));
     char * stage_ctl  = take(stage_units > 0 ? KV_TIER_STAGE_CTL_WORDS * sizeof(uint32_t) : 0);
     char * snap_gen   = take(stage_units > 0 ? size_t(stage_units) * sizeof(uint32_t) : 0);
+    char * stage_hit  = take(stage_units > 0 ? size_t(stage_units) * sizeof(uint32_t) : 0);
     char * dmap       = take(sizeof(ggml_cuda_tiered_map));
 
     if (base) {
@@ -1308,6 +1377,7 @@ static size_t kv_tier_meta_layout(kv_tier_tensor * e, uint32_t slots, uint32_t s
         tm.evac_dirty       = reinterpret_cast<uint32_t *>(evac_dirty);
         tm.rec_gen          = reinterpret_cast<uint32_t *>(rec_gen);
         tm.ahead_snap_gen   = stage_units > 0 ? reinterpret_cast<uint32_t *>(snap_gen) : nullptr;
+        tm.stage_hit        = stage_units > 0 ? reinterpret_cast<uint32_t *>(stage_hit) : nullptr;
         tm.ahead_mirror_dev  = nullptr;
         tm.ahead_applied_dev = nullptr;
         tm.ahead_ctl_dev     = nullptr;
@@ -1384,7 +1454,8 @@ static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_hea
         e->ahead_mirror_host  = nullptr;
         e->ahead_applied_host = nullptr;
         e->ahead_ctl_host     = nullptr;
-        e->ahead_arm_seq      = 0;
+        e->reset_launched     = 0;
+        e->assign_launched    = 0;
         e->mirror_valid       = false;
         if (!preserve_head_pages) {
             e->head_pages = 0;
@@ -1639,7 +1710,8 @@ static void kv_tier_sync_and_disarm_all(kv_tier_buffer * b, kv_tier_tensor * e) 
     for (auto & t : b->tensors) {
         if (t->ahead_ctl_host != nullptr) {
             t->ahead_ctl_host[0] = 0;
-            t->ahead_ctl_host[1] = int32_t(t->ahead_arm_seq);
+            t->ahead_ctl_host[1] = int32_t(t->reset_launched);
+            t->ahead_ctl_host[2] = int32_t(t->assign_launched);
         }
     }
     if (e) {
@@ -1910,12 +1982,15 @@ static const ggml_backend_buffer_i kv_tier_buffer_i = {
     /* .reset           = */ nullptr,
 };
 
-static size_t kv_tier_compute_default_hard_reserve(int device) {
+// R5-M5: Return bool so an unavailable cudaMemGetInfo probe FAILS CLOSED instead of silently bypassing boot cap!
+static bool kv_tier_compute_default_hard_reserve(int device, size_t & reserve_out, size_t & free_out) {
     ggml_cuda_set_device(device);
     size_t dfree = 0, dtotal = 0;
     if (cudaMemGetInfo(&dfree, &dtotal) != cudaSuccess || dtotal == 0) {
         (void) cudaGetLastError();
-        return 0;
+        reserve_out = 0;
+        free_out    = 0;
+        return false;
     }
     constexpr size_t MiB = size_t(1) << 20;
     const char * hl = std::getenv("LLAMA_KV_TIER_HEADLESS");
@@ -1931,7 +2006,9 @@ static size_t kv_tier_compute_default_hard_reserve(int device) {
         const size_t small_floor = headless ? (500u * MiB) : (1024u * MiB);
         hard = std::max(hard, small_floor);
     }
-    return hard;
+    reserve_out = hard;
+    free_out    = dfree;
+    return true;
 }
 
 static size_t kv_tier_calc_boot_map_bytes(
@@ -1983,22 +2060,23 @@ static ggml_backend_buffer_t kv_tier_buft_alloc(ggml_backend_buffer_type_t buft,
         return ggml_backend_buffer_init(buft, kv_tier_buffer_i, b.release(), size);
     }
 
-    // R4-H3: Compute hard VRAM reserve AND exact initial physical boot-page requirement BEFORE
-    // calling ggml_cuda_elastic_create() so initial allocation can NEVER breach the hard VRAM cap!
-    b->hard_reserve_bytes = kv_tier_compute_default_hard_reserve(t->device);
+    // R4-H3 + R5-M5: Compute hard VRAM reserve AND exact initial physical boot-page requirement BEFORE
+    // calling ggml_cuda_elastic_create()! Fail CLOSED if cudaMemGetInfo fails!
+    size_t dfree = 0;
     const size_t boot_map_bytes = kv_tier_calc_boot_map_bytes(size, t->vmm_page, has_first, first_off, first_len);
-    if (boot_map_bytes > 0 && b->hard_reserve_bytes > 0) {
-        ggml_cuda_set_device(t->device);
-        size_t dfree = 0, dtotal = 0;
-        if (cudaMemGetInfo(&dfree, &dtotal) != cudaSuccess ||
-            dfree < b->hard_reserve_bytes || (dfree - b->hard_reserve_bytes) < boot_map_bytes) {
-            (void) cudaGetLastError();
-            ggml_cuda_elastic_first_ranges(nullptr, nullptr, -1);
-            GGML_LOG_ERROR("%s: [KV-TIER] boot VMM allocation (+%.1f MiB) rejected by hard VRAM reserve (free=%.1f MiB, reserve=%.1f MiB)\n",
-                    __func__, double(boot_map_bytes) / (1024.0 * 1024.0),
-                    double(dfree) / (1024.0 * 1024.0), double(b->hard_reserve_bytes) / (1024.0 * 1024.0));
-            return nullptr;
-        }
+    if (!kv_tier_compute_default_hard_reserve(t->device, b->hard_reserve_bytes, dfree)) {
+        ggml_cuda_elastic_first_ranges(nullptr, nullptr, -1);
+        GGML_LOG_ERROR("%s: [KV-TIER] boot VMM allocation rejected (fail-closed: cudaMemGetInfo failed on device %d)\n",
+                __func__, t->device);
+        return nullptr;
+    }
+    if (boot_map_bytes > 0 &&
+        (dfree < b->hard_reserve_bytes || (dfree - b->hard_reserve_bytes) < boot_map_bytes)) {
+        ggml_cuda_elastic_first_ranges(nullptr, nullptr, -1);
+        GGML_LOG_ERROR("%s: [KV-TIER] boot VMM allocation (+%.1f MiB) rejected by hard VRAM reserve (free=%.1f MiB, reserve=%.1f MiB)\n",
+                __func__, double(boot_map_bytes) / (1024.0 * 1024.0),
+                double(dfree) / (1024.0 * 1024.0), double(b->hard_reserve_bytes) / (1024.0 * 1024.0));
+        return nullptr;
     }
     if (has_first) {
         ggml_cuda_elastic_first_ranges(first_off.data(), first_len.data(), int(first_off.size()));
@@ -2346,15 +2424,13 @@ void ggml_cuda_kv_tier_join(ggml_backend_cuda_context & ctx, const ggml_tensor *
         return;
     }
     std::lock_guard<std::mutex> slock(b->stage_mtx);
-    if (!b->stage_pending) {
+    // R5-M1: Check context ownership BEFORE cudaStreamWaitEvent so a foreign context NEVER waits on another context's event!
+    if (!b->stage_pending || (b->stage_owner_ctx != nullptr && b->stage_owner_ctx != &ctx)) {
         return;
     }
     CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), b->stage_done_ev, 0));
-    // R4-B1: Only the owning context may clear stage_pending; another context waiting never steals the join!
-    if (b->stage_owner_ctx == &ctx || b->stage_owner_ctx == nullptr) {
-        b->stage_pending   = false;
-        b->stage_owner_ctx = nullptr;
-    }
+    b->stage_pending   = false;
+    b->stage_owner_ctx = nullptr;
 }
 
 void ggml_cuda_kv_tier_refresh(ggml_backend_cuda_context & ctx, const ggml_tensor * body) {
@@ -2439,8 +2515,13 @@ void ggml_cuda_kv_tier_prepare_qsa(ggml_backend_cuda_context & ctx, const ggml_t
             b->ahead_owner_ctx = nullptr;
         }
     }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
     if (e->map.base.stage_n > 0) {
         kv_tier_stage_reset_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
+        if (cap == cudaStreamCaptureStatusNone) {
+            ++e->reset_launched;
+        }
     }
     kv_tier_begin_epoch_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
     kv_tier_mark_qsa_kernel<<<1, 1024, 0, ctx.stream()>>>(
@@ -2449,6 +2530,9 @@ void ggml_cuda_kv_tier_prepare_qsa(ggml_backend_cuda_context & ctx, const ggml_t
             int(resolve_ids->ne[0]), queries,
             static_cast<const char *>(mask->data), mask->nb[1], mask_n, mask_kind);
     kv_tier_assign_clock_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
+    if (cap == cudaStreamCaptureStatusNone) {
+        ++e->assign_launched;
+    }
     // Overlap staging copy on stage_stream with hot-slot copy on ctx.stream(), then JOIN before attention! (R2-B1)
     kv_tier_launch_staged_copy(ctx, b, e);
     kv_tier_copy_assigned_kernel<<<dim3(128, e->map.base.heads), 128, 0, ctx.stream()>>>(e->device_map);
@@ -2476,12 +2560,20 @@ void ggml_cuda_kv_tier_prepare_strip_multi(
             b->ahead_owner_ctx = nullptr;
         }
     }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
     if (e->map.base.stage_n > 0) {
         kv_tier_stage_reset_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
+        if (cap == cudaStreamCaptureStatusNone) {
+            ++e->reset_launched;
+        }
     }
     kv_tier_begin_epoch_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
     kv_tier_mark_strip_lists_kernel<<<1, 1024, 0, ctx.stream()>>>(e->device_map, desc, lists, n_lists, list_stride);
     kv_tier_assign_clock_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
+    if (cap == cudaStreamCaptureStatusNone) {
+        ++e->assign_launched;
+    }
     // Overlap staging copy on stage_stream with hot-slot copy on ctx.stream(), then JOIN before attention! (R2-B1)
     kv_tier_launch_staged_copy(ctx, b, e);
     kv_tier_copy_assigned_kernel<<<dim3(128, e->map.base.heads), 128, 0, ctx.stream()>>>(e->device_map);
@@ -2507,6 +2599,8 @@ void ggml_cuda_kv_tier_prepare_page(ggml_backend_cuda_context & ctx, const ggml_
     if (!e || !e->use_device_map || !e->device_map || e->map.base.cells != GGML_LSA_PAGE_CELLS) {
         return; // Stage 1: immediate host no-op
     }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
     const auto * mask = dst->src[3];
     const int queries = int(dst->src[0]->ne[1]);
     // Prefill (> 8 rows) or missing/unsupported mask: skip CLOCK/stage thrash (kernel reads master directly)
@@ -2521,6 +2615,9 @@ void ggml_cuda_kv_tier_prepare_page(ggml_backend_cuda_context & ctx, const ggml_
         }
         if (e->map.base.stage_n > 0) {
             kv_tier_stage_reset_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
+            if (cap == cudaStreamCaptureStatusNone) {
+                ++e->reset_launched;
+            }
         }
         return;
     }
@@ -2541,6 +2638,9 @@ void ggml_cuda_kv_tier_prepare_page(ggml_backend_cuda_context & ctx, const ggml_
     }
     if (e->map.base.stage_n > 0) {
         kv_tier_stage_reset_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
+        if (cap == cudaStreamCaptureStatusNone) {
+            ++e->reset_launched;
+        }
     }
     kv_tier_begin_epoch_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
     const uint32_t warps_per_blk = 4;
@@ -2550,6 +2650,9 @@ void ggml_cuda_kv_tier_prepare_page(ggml_backend_cuda_context & ctx, const ggml_
             static_cast<const char *>(mask->data), mask->nb[1], mask->nb[2],
             nrows, nheads_mask, mask_n, mask_kind);
     kv_tier_assign_clock_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
+    if (cap == cudaStreamCaptureStatusNone) {
+        ++e->assign_launched;
+    }
     // Overlap staging copy on stage_stream with hot-slot copy on ctx.stream(), then JOIN before attention! (R2-B1)
     kv_tier_launch_staged_copy(ctx, b, e);
     kv_tier_copy_assigned_kernel<<<dim3(128, e->map.base.heads), 128, 0, ctx.stream()>>>(e->device_map);
@@ -2560,9 +2663,9 @@ void ggml_cuda_kv_tier_prepare_page(ggml_backend_cuda_context & ctx, const ggml_
     CUDA_CHECK(cudaGetLastError());
 }
 
-// R4-H1 + R4-M5 + R4-B1: Generalized DMA / async-stream stage-ahead across ALL 3 codecs
-// (128-cell low-bit coalesced copy-engine DMA + 16-cell strip & 4-cell QSA async unpack on stage_stream),
-// protected by per-record rec_gen snapshot on ctx.stream() and scoped strictly to owning context!
+// R4-H1 + R4-M5 + R4-B1 + R5-B2 + R5-H4: Generalized DMA / async-stream stage-ahead across ALL 3 codecs,
+// requiring EVERY previously queued reset (armed OR unarmed) and assign_clock to have completed on GPU
+// before touching ahead_applied_host or arming ahead_ctl_host[0]!
 static void kv_tier_issue_ahead(ggml_backend_cuda_context & ctx, kv_tier_buffer * b, kv_tier_tensor * next) {
     if (!b || !next || !next->use_device_map || !next->mirror_valid ||
         b->stage != GGML_KV_TIER_STAGE3_HYBRID || !b->stage_buf2 ||
@@ -2575,16 +2678,23 @@ static void kv_tier_issue_ahead(ggml_backend_cuda_context & ctx, kv_tier_buffer 
     if (b->stage_pending) {
         return;
     }
-    // Never overwrite ahead_applied_host until GPU has completed any previous armed reset for `next`!
-    const int32_t armed_now = reinterpret_cast<const volatile int32_t *>(next->ahead_ctl_host)[0];
-    const uint32_t done_now = uint32_t(reinterpret_cast<const volatile int32_t *>(next->ahead_ctl_host)[1]);
-    if (armed_now != 0 || done_now != next->ahead_arm_seq) {
+    // R5-B2: Wait until EVERY previously queued reset (armed OR unarmed!) AND assign_clock for `next`
+    // has completed on GPU before reading ahead_mirror_host, writing ahead_applied_host, or arming!
+    const int32_t  armed_now   = reinterpret_cast<const volatile int32_t *>(next->ahead_ctl_host)[0];
+    const uint32_t reset_done  = uint32_t(reinterpret_cast<const volatile int32_t *>(next->ahead_ctl_host)[1]);
+    const uint32_t assign_done = uint32_t(reinterpret_cast<const volatile int32_t *>(next->ahead_ctl_host)[2]);
+    if (armed_now != 0 ||
+        reset_done != next->reset_launched ||
+        assign_done != next->assign_launched ||
+        next->assign_launched == 0u) {
         return;
     }
 
     const uint32_t sn = next->map.base.stage_n;
+    // R5-H4: Reserve staging headroom for emerging misses on working-set shifts (never monopolize 100% of stage_n)!
+    const uint32_t max_ahead = (sn > 1u) ? std::max<uint32_t>(1u, (sn * 3u) / 4u) : sn;
     const int32_t mirror_n = reinterpret_cast<const volatile int32_t *>(next->ahead_mirror_host)[0];
-    const uint32_t raw_n = std::min<uint32_t>(uint32_t(std::max<int32_t>(0, mirror_n)), sn);
+    const uint32_t raw_n = std::min<uint32_t>(uint32_t(std::max<int32_t>(0, mirror_n)), max_ahead);
     if (raw_n == 0) {
         return;
     }
@@ -2631,8 +2741,7 @@ static void kv_tier_issue_ahead(ggml_backend_cuda_context & ctx, kv_tier_buffer 
     b->stage_owner_ctx = &ctx;
     b->ahead_layer     = next->map.base.layer;
     b->ahead_owner_ctx = &ctx;
-    const uint32_t seq = ++next->ahead_arm_seq;
-    reinterpret_cast<volatile int32_t *>(next->ahead_ctl_host)[0] = int32_t(seq);
+    reinterpret_cast<volatile int32_t *>(next->ahead_ctl_host)[0] = 1;
 }
 
 // Generalized stage-ahead called after EVERY SJ-KVaRN decode attention (128-cell pages, 16-cell strips, 4-cell QSA).
@@ -2685,7 +2794,8 @@ void ggml_cuda_kv_tier_graph_begin(ggml_backend_cuda_context & ctx) {
                 auto * t = b->tensors[size_t(b->ahead_layer)].get();
                 if (t && t->ahead_ctl_host) {
                     t->ahead_ctl_host[0] = 0;
-                    t->ahead_ctl_host[1] = int32_t(t->ahead_arm_seq);
+                    t->ahead_ctl_host[1] = int32_t(t->reset_launched);
+                    t->ahead_ctl_host[2] = int32_t(t->assign_launched);
                 }
             }
             b->ahead_layer     = -1;
@@ -2694,7 +2804,9 @@ void ggml_cuda_kv_tier_graph_begin(ggml_backend_cuda_context & ctx) {
     }
 }
 
-// R4-M5: Chunked CUDA graph replay support for ALL 3 Stage 3 tiered codecs (128-cell pages, 16-cell strips, 4-cell QSA)!
+// R4-M5 + R5-M3: Chunked CUDA graph replay support for ALL 3 tiered codecs (128-cell pages, 16-cell strips, 4-cell QSA)!
+// Allow cuts during Stage 2 capture too (ahead issuance itself defers until Stage 3 in kv_tier_issue_ahead) so
+// in-place Stage 2 graph capture immediately enables zero-recapture Stage 3 chunked ahead replay!
 static kv_tier_tensor * kv_tier_ahead_g_entry(const ggml_tensor * node, int dev, kv_tier_buffer ** out_buf) {
     if (!node || node->op != GGML_OP_FLASH_ATTN_EXT || !node->src[0] || !node->src[5] || !node->src[6] ||
         node->src[0]->ne[1] > 8) {
@@ -2702,7 +2814,8 @@ static kv_tier_tensor * kv_tier_ahead_g_entry(const ggml_tensor * node, int dev,
     }
     auto * e = kv_tier_entry(node->src[5]);
     auto * b = kv_tier_buf_from_tensor(node->src[5]);
-    if (!e || !b || !e->use_device_map || b->stage != GGML_KV_TIER_STAGE3_HYBRID ||
+    if (!e || !b || !e->use_device_map ||
+        (b->stage != GGML_KV_TIER_STAGE2_CUTOVER && b->stage != GGML_KV_TIER_STAGE3_HYBRID) ||
         !b->stage_buf2 || e->map.base.stage_n == 0 || !e->ahead_mirror_host ||
         !e->ahead_applied_host || !e->ahead_ctl_host || (dev >= 0 && b->device != dev)) {
         return nullptr;
@@ -2730,6 +2843,7 @@ void ggml_cuda_kv_tier_ahead_replay_cut(
     kv_tier_replay_node next{};
     bool have_cur  = false;
     bool have_next = false;
+    std::vector<kv_tier_tensor *> chunk_nodes_launching;
     {
         std::lock_guard<std::mutex> rlock(g_kv_tier_replay_mutex);
         auto & st = g_kv_tier_replay_map[&ctx];
@@ -2737,7 +2851,7 @@ void ggml_cuda_kv_tier_ahead_replay_cut(
         if (c < 0) {
             st.nodes.clear();
             st.ok = false;
-            if (!cgraph || !cuts || n_cuts <= 0) {
+            if (!cgraph) {
                 return;
             }
             bool twice = false;
@@ -2755,8 +2869,23 @@ void ggml_cuda_kv_tier_ahead_replay_cut(
                 }
                 st.nodes.push_back({ i, b, e });
             }
-            if (st.nodes.empty() || twice) {
+            if (st.nodes.empty()) {
                 return;
+            }
+            if (!cuts || n_cuts <= 0 || twice) {
+                // Unchunked / ineligible replay: whole graph launches immediately -> count all resets/assigns!
+                for (const auto & n : st.nodes) {
+                    ++n.e->reset_launched;
+                    ++n.e->assign_launched;
+                    n.e->mirror_valid = true;
+                }
+                return;
+            }
+            // Chunk 0 ([0, cuts[0])) launches right after c < 0: count only nodes inside chunk 0 now!
+            for (const auto & n : st.nodes) {
+                if (n.index < cuts[0]) {
+                    chunk_nodes_launching.push_back(n.e);
+                }
             }
             st.ok = true;
             t = 0;
@@ -2764,11 +2893,24 @@ void ggml_cuda_kv_tier_ahead_replay_cut(
             if (!st.ok || !cuts || c >= n_cuts) {
                 return;
             }
+            // Chunk c+1 ([cuts[c], next_cut)) launches right after this callback: count nodes inside this chunk!
+            const int lo = cuts[c];
+            const int hi = (c + 1 < n_cuts) ? cuts[c + 1] : INT32_MAX;
+            for (const auto & n : st.nodes) {
+                if (n.index >= lo && n.index < hi) {
+                    chunk_nodes_launching.push_back(n.e);
+                }
+            }
             size_t j = 0;
             while (j < st.nodes.size() && st.nodes[j].index != cuts[c]) {
                 ++j;
             }
             if (j == st.nodes.size()) {
+                for (auto * e : chunk_nodes_launching) {
+                    ++e->reset_launched;
+                    ++e->assign_launched;
+                    e->mirror_valid = true;
+                }
                 return;
             }
             cur      = st.nodes[j];
@@ -2802,8 +2944,12 @@ void ggml_cuda_kv_tier_ahead_replay_cut(
             cur.buf->ahead_layer     = -1;
             cur.buf->ahead_owner_ctx = nullptr;
         }
-        // Captured chunk executes assign_clock which writes cur's ahead_mirror_host -> mark valid for next replay!
-        cur.e->mirror_valid = true;
+    }
+    // Count resets/assigns for the chunk about to launch (NOT `next`, whose chunk is a later cut!).
+    for (auto * e : chunk_nodes_launching) {
+        ++e->reset_launched;
+        ++e->assign_launched;
+        e->mirror_valid = true;
     }
     if (have_next && next.buf && next.e) {
         kv_tier_issue_ahead(ctx, next.buf, next.e);
@@ -3248,7 +3394,8 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
             e->ahead_mirror_host  = b->ahead_host_buf + woff;
             e->ahead_applied_host = b->ahead_host_buf + woff + span;
             e->ahead_ctl_host     = b->ahead_host_buf + woff + 2u * span;
-            e->ahead_arm_seq      = 0u;
+            e->reset_launched     = 0u;
+            e->assign_launched    = 0u;
             tm.ahead_mirror_dev   = b->ahead_host_dev + woff;
             tm.ahead_applied_dev  = b->ahead_host_dev + woff + span;
             tm.ahead_ctl_dev      = b->ahead_host_dev + woff + 2u * span;
@@ -3331,7 +3478,8 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
     }
 
     b->stage = GGML_KV_TIER_STAGE2_CUTOVER;
-    if (!kv_tier_update_vmm_ranges(b, nullptr)) {
+    // R5-M6: Use stream-scoped owning_be sync instead of nullptr (avoids cudaDeviceSynchronize() on cutover!).
+    if (!kv_tier_update_vmm_ranges(b, params->owning_be)) {
         return rollback();
     }
     if (inplace) {
@@ -3677,7 +3825,8 @@ bool ggml_backend_cuda_kv_tier_shrink_slots(
         e->mirror_valid = false;
         if (e->ahead_ctl_host != nullptr) {
             e->ahead_ctl_host[0] = 0;
-            e->ahead_ctl_host[1] = int32_t(e->ahead_arm_seq);
+            e->ahead_ctl_host[1] = int32_t(e->reset_launched);
+            e->ahead_ctl_host[2] = int32_t(e->assign_launched);
         }
         const uint32_t old_slots = e->map.base.slots;
         const uint32_t new_slots = std::max<uint32_t>(1u, std::min(new_hot_units, old_slots));
@@ -4260,10 +4409,11 @@ bool ggml_backend_cuda_kv_tier_test_two_ctx_join(
     kv_tier_launch_staged_copy(ctxA, b, e);
     kv_tier_copy_assigned_kernel<<<dim3(128, e->map.base.heads), 128, 0, ctxA.stream()>>>(e->device_map);
 
-    // 2. Unrelated Context B enters graph_begin on its OWN stream while Context A's staging is pending!
+    // 2. Unrelated Context B enters BOTH graph_begin AND join on its OWN stream while Context A's staging is pending! (R5-M1)
     ggml_cuda_kv_tier_graph_begin(ctxB);
+    ggml_cuda_kv_tier_join(ctxB, tensor);
 
-    // Verify Context B did NOT steal Context A's stage_pending flag!
+    // Verify Context B did NOT steal Context A's stage_pending flag or owner!
     bool still_pending_for_A = false;
     {
         std::lock_guard<std::mutex> slock(b->stage_mtx);
@@ -4302,24 +4452,24 @@ bool ggml_backend_cuda_kv_tier_test_two_ctx_join(
     return still_pending_for_A && cleared_after_A_join;
 }
 
-// R4-H1: DMA stage-ahead reseal invalidation regression test!
-// 1. Layer 1 stages `target_unit` to populate its zero-copy mirror.
-// 2. Layer 0 issues ggml_cuda_kv_tier_page_ahead() preloading `target_unit` (OLD bytes) into Layer 1's stage.
-// 3. Layer 1's backing record for `target_unit` is resealed with `new_record_bytes` + ggml_cuda_kv_tier_refresh().
-// 4. Layer 1 runs production prepare_page() + consumer kernel: MUST read 100% NEW bytes (never stale DMA bytes)!
+// R4-H1 + R5-M2: Strict DMA stage-ahead reseal invalidation regression test!
+// Proves: (1) target_unit is staged & mirrored, (2) ahead DMA actually armed AND copied OLD bytes into e1->map.base.stage,
+// (3) reseal+refresh bumps rec_gen, (4) prepare_page rejects stale slot 0 so re-stage lands in slot >= 1 (entry <= -4)
+// and GPU consumer kernel directly reads 100% NEW bytes (never host fallback)!
 bool ggml_backend_cuda_kv_tier_test_ahead_reseal(
         ggml_backend_buffer_t buf,
         const ggml_tensor * tensor_l0, const ggml_tensor * tensor_l1,
-        uint32_t target_unit, const void * new_record_bytes,
+        uint32_t target_unit, const void * expected_old_record_bytes, const void * new_record_bytes,
         int32_t * out_table_entry, void * out_unit_bytes, size_t out_unit_stride) {
-    if (!buf || !tensor_l0 || !tensor_l1 || !new_record_bytes || !ggml_cuda_kv_tier_is_buft(buf->buft)) {
+    if (!buf || !tensor_l0 || !tensor_l1 || !expected_old_record_bytes || !new_record_bytes ||
+        !ggml_cuda_kv_tier_is_buft(buf->buft)) {
         return false;
     }
     auto * b  = static_cast<kv_tier_buffer *>(buf->context);
     auto * e0 = kv_tier_entry(tensor_l0);
     auto * e1 = kv_tier_entry(tensor_l1);
     if (!e0 || !e1 || !e1->use_device_map || !e1->device_map || !b->stage_buf2 ||
-        e1->map.base.cells != GGML_LSA_PAGE_CELLS || target_unit >= e1->records) {
+        e1->map.base.cells != GGML_LSA_PAGE_CELLS || target_unit >= e1->records || e1->map.base.stage_n < 2) {
         return false;
     }
     ggml_cuda_set_device(b->device);
@@ -4358,12 +4508,30 @@ bool ggml_backend_cuda_kv_tier_test_ahead_reseal(
     ggml_tensor dst1{};
     dst1.src[0] = &fake_q; dst1.src[3] = &fake_mask; dst1.src[5] = const_cast<ggml_tensor *>(tensor_l1); dst1.src[6] = &fake_desc;
 
-    // Step 1: Run Layer 1 prepare_page once so target_unit is staged and recorded in Layer 1's ahead_mirror_host!
+    // Step 1: Run Layer 1 prepare_page once and PROVE target_unit was staged & mirrored!
     ggml_cuda_kv_tier_prepare_page(ctx, &dst1);
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    int32_t entry_step1 = 0;
+    CUDA_CHECK(cudaMemcpy(&entry_step1, e1->map.base.table + target_unit, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    const bool step1_staged = (entry_step1 <= -3) && (e1->ahead_mirror_host != nullptr && e1->ahead_mirror_host[0] >= 1);
 
-    // Step 2: Layer 0 calls page_ahead -> snapshots rec_gen on ctx.stream() and DMA-prefetches OLD bytes of target_unit!
+    // Poison stage slot 0 before Step 2 so Step 2 proves ahead DMA actually copied OLD bytes into stage[0]!
+    CUDA_CHECK(cudaMemsetAsync(e1->map.base.stage, 0x5A, stride, ctx.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+
+    // Step 2: Layer 0 calls page_ahead -> MUST arm ahead AND DMA-copy OLD bytes into e1->map.base.stage[0]!
     ggml_cuda_kv_tier_page_ahead(ctx, &dst0);
+    bool step2_armed = false;
+    {
+        std::lock_guard<std::mutex> slock(b->stage_mtx);
+        step2_armed = (b->stage_pending && b->ahead_layer == e1->map.base.layer &&
+                       e1->ahead_ctl_host != nullptr && e1->ahead_ctl_host[0] != 0);
+    }
+    // Wait on stage_stream ONLY to verify OLD bytes physically arrived in e1->map.base.stage[0] BEFORE reseal!
+    CUDA_CHECK(cudaStreamSynchronize(b->stage_stream));
+    std::vector<uint8_t> stage0_old(stride, 0);
+    CUDA_CHECK(cudaMemcpy(stage0_old.data(), e1->map.base.stage, stride, cudaMemcpyDeviceToHost));
+    const bool step2_old_dma_present = (std::memcmp(stage0_old.data(), expected_old_record_bytes, stride) == 0);
 
     // Step 3: BEFORE Layer 1 prepare runs, reseal target_unit on ctx.stream() with NEW bytes + refresh (bumps rec_gen)!
     uint8_t * seal_dst = ggml_cuda_kv_tier_seal_output(tensor_l1);
@@ -4385,7 +4553,8 @@ bool ggml_backend_cuda_kv_tier_test_ahead_reseal(
     ggml_set_op_params_i32(&fake_seal_body, 5, 1);
     ggml_cuda_kv_tier_refresh(ctx, &fake_seal_body);
 
-    // Step 4: Layer 1 runs production prepare_page() + immediate consumer kernel -> MUST reject stale ahead and serve NEW bytes!
+    // Step 4: Layer 1 runs production prepare_page() + immediate consumer kernel -> MUST reject stale slot 0
+    // (re-staging into slot >= 1, entry <= -4) and serve 100% NEW bytes directly from GPU stage!
     ggml_cuda_kv_tier_prepare_page(ctx, &dst1);
 
     int32_t * d_uid = nullptr;
@@ -4405,19 +4574,116 @@ bool ggml_backend_cuda_kv_tier_test_ahead_reseal(
     if (out_table_entry) {
         *out_table_entry = entry;
     }
-    if (out_unit_bytes) {
-        if (entry >= 0 || entry <= -3) {
-            CUDA_CHECK(cudaMemcpy(out_unit_bytes, d_out, stride, cudaMemcpyDeviceToHost));
-        } else {
-            kv_tier_extract_unit_host(b, e1, int(target_unit), static_cast<char *>(out_unit_bytes));
-        }
+    // R5-M2: Require GPU-staged re-copy (NEVER fall back to host extract!) and prove stale slot 0 (-3) was NOT used!
+    const bool step4_restaged_fresh = (entry <= -4);
+    if (out_unit_bytes && d_out) {
+        CUDA_CHECK(cudaMemcpy(out_unit_bytes, d_out, stride, cudaMemcpyDeviceToHost));
     }
     if (d_out) CUDA_CHECK(cudaFree(d_out));
     CUDA_CHECK(cudaFree(d_uid));
     CUDA_CHECK(cudaFree(d_seal_desc));
     CUDA_CHECK(cudaFree(d_desc));
     CUDA_CHECK(cudaFree(d_mask));
-    return true;
+    return step1_staged && step2_armed && step2_old_dma_present && step4_restaged_fresh;
+}
+
+// R5-B2 + R5-H4: Back-to-back async submission ahead-ordering & non-monopolizing staging regression test!
+// 1. Submits back-to-back async resolves on ctx.stream() WITHOUT intermediate host sync, verifying
+//    reset_done / assign_done handshake never arms over an outstanding unarmed reset.
+// 2. Shifts working set from unit_a -> unit_b and verifies obsolete unit_a is dropped from ahead_mirror_host!
+// 3. Re-enables 2-hit admission and verifies a prefetched unit_b promotes to a hot VRAM slot (>= 0) on 2nd hit!
+bool ggml_backend_cuda_kv_tier_test_async_ahead_order(
+        ggml_backend_buffer_t buf,
+        const ggml_tensor * tensor_l0, const ggml_tensor * tensor_l1,
+        uint32_t unit_a, uint32_t unit_b) {
+    if (!buf || !tensor_l0 || !tensor_l1 || !ggml_cuda_kv_tier_is_buft(buf->buft)) {
+        return false;
+    }
+    auto * b  = static_cast<kv_tier_buffer *>(buf->context);
+    auto * e0 = kv_tier_entry(tensor_l0);
+    auto * e1 = kv_tier_entry(tensor_l1);
+    if (!e0 || !e1 || !e1->use_device_map || !e1->device_map || !b->stage_buf2 ||
+        e1->map.base.cells != GGML_LSA_PAGE_CELLS || unit_a >= e1->records || unit_b >= e1->records ||
+        unit_a == unit_b) {
+        return false;
+    }
+    ggml_cuda_set_device(b->device);
+    ggml_backend_cuda_context ctx(b->device);
+
+    const int32_t mask_n = int32_t(e1->records * e1->map.base.group);
+    auto make_mask = [&](uint32_t u) -> void * {
+        std::vector<uint16_t> hm(size_t(mask_n), 0xFC00u);
+        hm[size_t(u) * e1->map.base.group] = 0x0000u;
+        void * dm = nullptr;
+        CUDA_CHECK(cudaMalloc(&dm, hm.size() * sizeof(uint16_t)));
+        CUDA_CHECK(cudaMemcpyAsync(dm, hm.data(), hm.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, ctx.stream()));
+        return dm;
+    };
+    void * d_mask_a = make_mask(unit_a);
+    void * d_mask_b = make_mask(unit_b);
+
+    std::vector<int32_t> h_desc(GGML_SJKVARN_DESC_N_ENTRIES, 0);
+    h_desc[GGML_SJKVARN_DESC_B] = mask_n;
+    h_desc[GGML_SJKVARN_DESC_G] = int32_t(e1->map.base.group);
+    int32_t * d_desc = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_desc, h_desc.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemcpyAsync(d_desc, h_desc.data(), h_desc.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ctx.stream()));
+
+    ggml_tensor fake_q{}; fake_q.ne[1] = 1;
+    ggml_tensor fake_desc{}; fake_desc.type = GGML_TYPE_I32; fake_desc.data = d_desc;
+    auto make_mask_t = [&](void * dm) {
+        ggml_tensor mt{};
+        mt.type = GGML_TYPE_F16; mt.ne[0] = mask_n; mt.ne[1] = 1; mt.ne[2] = 1; mt.ne[3] = 1;
+        mt.nb[1] = size_t(mask_n) * sizeof(uint16_t); mt.nb[2] = mt.nb[1]; mt.data = dm;
+        return mt;
+    };
+    ggml_tensor mask_ta = make_mask_t(d_mask_a);
+    ggml_tensor mask_tb = make_mask_t(d_mask_b);
+
+    ggml_tensor dst0_a{}; dst0_a.src[0] = &fake_q; dst0_a.src[3] = &mask_ta; dst0_a.src[5] = const_cast<ggml_tensor *>(tensor_l0); dst0_a.src[6] = &fake_desc;
+    ggml_tensor dst1_a{}; dst1_a.src[0] = &fake_q; dst1_a.src[3] = &mask_ta; dst1_a.src[5] = const_cast<ggml_tensor *>(tensor_l1); dst1_a.src[6] = &fake_desc;
+    ggml_tensor dst1_b{}; dst1_b.src[0] = &fake_q; dst1_b.src[3] = &mask_tb; dst1_b.src[5] = const_cast<ggml_tensor *>(tensor_l1); dst1_b.src[6] = &fake_desc;
+
+    // 1. Back-to-back async submissions WITHOUT intermediate host sync!
+    for (int iter = 0; iter < 4; ++iter) {
+        ggml_cuda_kv_tier_prepare_page(ctx, &dst1_a);
+        ggml_cuda_kv_tier_page_ahead(ctx, &dst0_a);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(b->stage_stream));
+    // Verify reset_done & assign_done match exact launched counts!
+    const bool counts_match = (uint32_t(e1->ahead_ctl_host[1]) == e1->reset_launched &&
+                               uint32_t(e1->ahead_ctl_host[2]) == e1->assign_launched);
+
+    // 2. Working-set shift: arm unit_a ahead, then resolve ONLY unit_b -> obsolete unit_a MUST be dropped from mirror!
+    ggml_cuda_kv_tier_page_ahead(ctx, &dst0_a);
+    ggml_cuda_kv_tier_prepare_page(ctx, &dst1_b);
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    bool unit_a_dropped = true;
+    bool unit_b_present = false;
+    const int32_t mn = e1->ahead_mirror_host[0];
+    for (int32_t i = 0; i < mn; ++i) {
+        if (e1->ahead_mirror_host[1 + i] == int32_t(unit_a)) unit_a_dropped = false;
+        if (e1->ahead_mirror_host[1 + i] == int32_t(unit_b)) unit_b_present = true;
+    }
+
+    // 3. R5-H4: With 2-hit admission enabled and protect=1 (evictable hot slots), prefetch unit_b ahead,
+    // then select unit_b again -> 2nd hit MUST promote unit_b out of ahead stage into a hot VRAM slot (>= 0)!
+    ggml_backend_cuda_kv_tier_update_policy(buf, /*protect=*/1u, /*admit_2hit=*/true, /*sink_units=*/1u);
+    // Advance once so unit_b is recorded in seen_unit on 1st hit in stage, then arm ahead, then 2nd hit!
+    ggml_cuda_kv_tier_prepare_page(ctx, &dst1_b); // 1st hit -> staged & seen_unit updated
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    ggml_cuda_kv_tier_page_ahead(ctx, &dst0_a);   // arms unit_b ahead!
+    ggml_cuda_kv_tier_prepare_page(ctx, &dst1_b); // 2nd hit on ahead-staged unit_b -> MUST promote to hot slot >= 0!
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    int32_t tbl_b = -1;
+    CUDA_CHECK(cudaMemcpy(&tbl_b, e1->map.base.table + unit_b, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    const bool promoted_2hit = (tbl_b >= 0);
+
+    CUDA_CHECK(cudaFree(d_desc));
+    CUDA_CHECK(cudaFree(d_mask_b));
+    CUDA_CHECK(cudaFree(d_mask_a));
+    return counts_match && unit_a_dropped && unit_b_present && promoted_2hit;
 }
 
 #else // !GGML_USE_VMM || GGML_USE_HIP || GGML_USE_MUSA (R3-B1: clean HIP/MUSA/no-VMM compilation stubs)
@@ -4464,6 +4730,7 @@ bool ggml_backend_cuda_kv_tier_test_seal_refresh(ggml_backend_buffer_t, const gg
 bool ggml_backend_cuda_kv_tier_test_async_stage(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, uint32_t, int32_t *, void *, size_t) { return false; }
 bool ggml_backend_cuda_kv_tier_test_paged_scores(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, uint32_t, const float *, uint32_t, uint32_t, uint32_t, uint16_t *, uint32_t) { return false; }
 bool ggml_backend_cuda_kv_tier_test_two_ctx_join(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, uint32_t, int32_t *, void *, size_t) { return false; }
-bool ggml_backend_cuda_kv_tier_test_ahead_reseal(ggml_backend_buffer_t, const ggml_tensor *, const ggml_tensor *, uint32_t, const void *, int32_t *, void *, size_t) { return false; }
+bool ggml_backend_cuda_kv_tier_test_ahead_reseal(ggml_backend_buffer_t, const ggml_tensor *, const ggml_tensor *, uint32_t, const void *, const void *, int32_t *, void *, size_t) { return false; }
+bool ggml_backend_cuda_kv_tier_test_async_ahead_order(ggml_backend_buffer_t, const ggml_tensor *, const ggml_tensor *, uint32_t, uint32_t) { return false; }
 
 #endif

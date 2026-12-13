@@ -431,6 +431,16 @@ static void test_stage2_quanta_stage3_protect_and_reset() {
         CHECK(out.stage_units == 0u);
         CHECK(out.enable_admit_2hit);
     }
+    // R5-H5: Repacked codec proactive runway triggers cutover early with headroom remaining (urgent_evac == false!)
+    {
+        auto in = make_base_in(24576, 1344, 131072); // headroom = 320 MiB > next_growth (64 MiB), < next_growth + runway (256 MiB)
+        in.in_place_codec           = false;
+        in.next_vmm_growth_bytes    = 64 * MiB;
+        in.cutover_peak_extra_bytes = 32 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!out.urgent_evac); // Smooth bounded 32 MiB/step quanta instead of unbounded synchronous stall!
+    }
 }
 
 // ============================================================================
@@ -457,7 +467,8 @@ using fn_test_seal      = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, u
 using fn_test_async     = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, uint32_t, int32_t *, void *, size_t);
 using fn_test_paged_sc  = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, uint32_t, const float *, uint32_t, uint32_t, uint32_t, uint16_t *, uint32_t);
 using fn_test_two_ctx   = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, uint32_t, int32_t *, void *, size_t);
-using fn_test_ahead_rs  = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const ggml_tensor *, uint32_t, const void *, int32_t *, void *, size_t);
+using fn_test_ahead_rs  = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const ggml_tensor *, uint32_t, const void *, const void *, int32_t *, void *, size_t);
+using fn_test_async_ord = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const ggml_tensor *, uint32_t, uint32_t);
 using fn_body_ptr       = const char * (*)(const ggml_tensor *);
 using fn_generation     = uint64_t (*)();
 using fn_graph_matches  = bool (*)(const void *, const void *, bool);
@@ -485,6 +496,7 @@ struct cuda_tier_procs {
     fn_test_paged_sc  test_paged_sc  = nullptr;
     fn_test_two_ctx   test_two_ctx   = nullptr;
     fn_test_ahead_rs  test_ahead_rs  = nullptr;
+    fn_test_async_ord test_async_ord = nullptr;
     fn_body_ptr       body_ptr       = nullptr;
     fn_generation     generation     = nullptr;
     fn_graph_matches  graph_matches  = nullptr;
@@ -543,6 +555,7 @@ static proc_load_status load_cuda_tier_procs(cuda_tier_procs & p) {
         p.test_paged_sc  = reinterpret_cast<fn_test_paged_sc>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_paged_scores"));
         p.test_two_ctx   = reinterpret_cast<fn_test_two_ctx>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_two_ctx_join"));
         p.test_ahead_rs  = reinterpret_cast<fn_test_ahead_rs>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_ahead_reseal"));
+        p.test_async_ord = reinterpret_cast<fn_test_async_ord>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_async_ahead_order"));
         p.body_ptr       = reinterpret_cast<fn_body_ptr>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_body"));
         p.generation     = reinterpret_cast<fn_generation>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_generation"));
         p.graph_matches  = reinterpret_cast<fn_graph_matches>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_graph_matches"));
@@ -550,7 +563,7 @@ static proc_load_status load_cuda_tier_procs(cuda_tier_procs & p) {
                                  p.map_groups && p.extend_s2_vmm && p.begin && p.step && p.update_pol &&
                                  p.shrink_slots && p.reset && p.unbind_scores && p.test_resolve && p.test_capture &&
                                  p.test_seal && p.test_async && p.test_paged_sc && p.test_two_ctx && p.test_ahead_rs &&
-                                 p.body_ptr && p.generation && p.graph_matches;
+                                 p.test_async_ord && p.body_ptr && p.generation && p.graph_matches;
         return all_present ? proc_load_status::OK : proc_load_status::MISSING_PROCS;
     }
     return proc_load_status::NO_CUDA_VMM;
@@ -1035,11 +1048,14 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
         CHECK(est.fixed_meta_bytes > 0);
         CHECK(est.per_slot_meta_bytes > 0);
 
-        // Grow to all 32 groups and fill deterministic data
+        // Grow to all 32 groups and fill deterministic data on BOTH layers
         CHECK(p.map_groups(buf, n_records, nullptr));
         std::vector<uint8_t> ref0(n_records * stride);
+        std::vector<uint8_t> ref1(n_records * stride);
         fill_deterministic(ref0, 777);
+        fill_deterministic(ref1, 888);
         ggml_backend_tensor_set(t0, ref0.data(), 0, ref0.size());
+        ggml_backend_tensor_set(t1, ref1.data(), 0, ref1.size());
 
         // H1: Force begin_cutover failure (impossible huge stage_units -> cudaMalloc fails) and verify
         // transactional rollback preserves Stage 1 head_pages and exact Stage 1 data!
@@ -1201,13 +1217,21 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
                 CHECK(std::memcmp(t2_out.data() + size_t(i) * stride, ref0.data() + size_t(async_ids[i]) * stride, stride) == 0);
             }
 
-            // R4-H1: DMA stage-ahead followed by reseal+refresh MUST invalidate stale ahead bytes and serve NEW bytes!
+            // R4-H1 + R5-M2: Strict DMA stage-ahead reseal invalidation proof!
+            // Proves old bytes physically entered stage[0], reseal bumped rec_gen, stale slot 0 was rejected (entry <= -4),
+            // and GPU consumer kernel directly served 100% NEW bytes (never host fallback)!
             std::vector<uint8_t> fresh_rec19(stride);
             fill_deterministic(fresh_rec19, 77777u);
             int32_t ahead_tbl = 0;
             std::vector<uint8_t> ahead_out(stride, 0);
-            CHECK(p.test_ahead_rs(buf, t0, t1, 19u, fresh_rec19.data(), &ahead_tbl, ahead_out.data(), stride));
+            CHECK(p.test_ahead_rs(buf, t0, t1, 19u, ref1.data() + size_t(19) * stride, fresh_rec19.data(),
+                    &ahead_tbl, ahead_out.data(), stride));
+            CHECK(ahead_tbl <= -4);
             CHECK(std::memcmp(ahead_out.data(), fresh_rec19.data(), stride) == 0);
+
+            // R5-B2 + R5-H4: Back-to-back async submissions without host sync + working-set shift drops obsolete
+            // ahead unit from mirror + 2-hit admission promotes prefetched ahead unit to a hot VRAM slot!
+            CHECK(p.test_async_ord(buf, t0, t1, 19u, 22u));
         }
 
         // R2-B4 + R4-M2: Exercise REAL paged score ingestion AND verify stale logical scores are cleared across resolves!
@@ -1267,6 +1291,41 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
             CHECK(tbl1[0] == -1); // 1st hit rejected by 2-hit filter -> host fallback (-1) with stage_units == 0!
             CHECK(p.test_resolve(buf, t0, cold21, nullptr, 1, tbl2, nullptr, 0));
             CHECK(tbl2[0] >= 0);  // 2nd hit admitted to hot slot!
+        }
+
+        // R5-B1: Two-stream shared-pool restore preservation test!
+        // Stream A holds live sealed records [0..15] in Stage 1; Stream B restores [16..31] triggering Stage 1->2->3
+        // cutover with live_sealed_recs = 16 -> BOTH Stream A's [0..15] AND Stream B's [16..31] MUST survive bit-exact!
+        {
+            CHECK(p.reset(buf, 16, nullptr));
+            std::vector<uint8_t> stream_a(16 * stride);
+            std::vector<uint8_t> stream_b(16 * stride);
+            fill_deterministic(stream_a, 31415u);
+            fill_deterministic(stream_b, 27182u);
+            // Stream A populates records [0..15] in Stage 1
+            ggml_backend_tensor_set(t0, stream_a.data(), 0, stream_a.size());
+            // Stream B restore triggers Stage 1->2->3 cutover passing live_sealed_recs = 16 (NOT 0!)
+            llama_kv_tier_cutover_params cp_peer{};
+            cp_peer.target_hot_units = 8; // smaller than 16 so Stream A's tail VMM pages [8..15] get unmapped!
+            cp_peer.stage_units      = 4;
+            cp_peer.sink_units       = 1;
+            cp_peer.protect          = 1;
+            cp_peer.n_sealed_records = 16; // Stream A's live sealed records preserved!
+            CHECK(p.begin(buf, &cp_peer));
+            CHECK(p.step(buf, SIZE_MAX, 16, /*urgent=*/true, nullptr));
+            // Stream B now writes its restored records into [16..31]
+            ggml_backend_tensor_set(t0, stream_b.data(), 16 * stride, stream_b.size());
+            // Verify BOTH Stream A [0..15] (including unmapped tail [8..15]!) AND Stream B [16..31] are bit-exact!
+            std::vector<uint8_t> got_a(16 * stride, 0), got_b(16 * stride, 0);
+            ggml_backend_tensor_get(t0, got_a.data(), 0, got_a.size());
+            ggml_backend_tensor_get(t0, got_b.data(), 16 * stride, got_b.size());
+            CHECK(std::memcmp(got_a.data(), stream_a.data(), stream_a.size()) == 0);
+            CHECK(std::memcmp(got_b.data(), stream_b.data(), stream_b.size()) == 0);
+            // Also resolve Stream A's tail record 14 via GPU kernel to verify Stage 3 serves exact Stream A KV!
+            const int32_t a_tail[1] = { 14 };
+            std::vector<uint8_t> resolved14(stride, 0);
+            CHECK(p.test_resolve(buf, t0, a_tail, nullptr, 1, nullptr, resolved14.data(), stride));
+            CHECK(std::memcmp(resolved14.data(), stream_a.data() + 14 * stride, stride) == 0);
         }
 
         // R2-M2: Verify graph-lifetime unbind_scores proc works cleanly

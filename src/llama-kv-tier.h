@@ -53,13 +53,14 @@ struct llama_kv_tier_spec {
 
 // ABI-compatible with ggml_kv_tier_cutover_params in ggml/src/ggml-cuda/kv-tier-buf.cuh.
 struct llama_kv_tier_cutover_params {
-    uint32_t target_hot_units = 0;
-    uint32_t stage_units      = 0;
-    uint32_t sink_units       = 0;
-    uint32_t protect          = 1;
-    uint32_t n_sealed_records = 0;
-    bool     admit_2hit       = false;
-    uint32_t imp_lookahead    = 4;
+    uint32_t       target_hot_units = 0;
+    uint32_t       stage_units      = 0;
+    uint32_t       sink_units       = 0;
+    uint32_t       protect          = 1;
+    uint32_t       n_sealed_records = 0;
+    bool           admit_2hit       = false;
+    uint32_t       imp_lookahead    = 4;
+    ggml_backend * owning_be        = nullptr; // R5-M6: stream-scoped sync owner for initial VMM range reconciliation
 };
 
 // ABI-compatible with ggml_kv_tier_stats in ggml/src/ggml-cuda/kv-tier-buf.cuh.
@@ -460,10 +461,15 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         const int64_t trigger_line = eff_reserve <= INT64_MAX - hyst ? eff_reserve + hyst : INT64_MAX;
         const bool reactive = (in.free_vram_bytes >= 0) && (in.free_vram_bytes < trigger_line);
         const int64_t headroom = (in.free_vram_bytes >= 0) ? std::max<int64_t>(0, in.free_vram_bytes - eff_reserve) : INT64_MAX;
-        // H5: Account for cutover peak (meta_pool + stage_buf + head VMM growth allocated before tail VMM unmapping)
+        // H5 + R5-H5: Account for cutover peak (meta_pool + stage_buf + head VMM growth allocated before tail VMM unmapping).
+        // For repacked codecs (!in_place_codec), start cutover early enough to retain a Stage 2 growth runway so
+        // ordinary context growth extends VMM smoothly inside bounded 32 MiB/step quanta without urgent stalls!
         const int64_t peak_extra = std::max<int64_t>(0, in.cutover_peak_extra_bytes);
+        const int64_t repacked_runway = (!in.in_place_codec && in.n_sealed_records > 0 && in.next_vmm_growth_bytes > 0)
+                ? std::max<int64_t>(in.next_vmm_growth_bytes * 4, 256ll << 20)
+                : 0;
         const bool proactive_growth = (in.free_vram_bytes >= 0) && (in.next_vmm_growth_bytes > 0) &&
-                                      (in.next_vmm_growth_bytes + peak_extra > headroom);
+                                      (in.next_vmm_growth_bytes + peak_extra + repacked_runway > headroom);
         const bool proactive_peak   = (in.free_vram_bytes >= 0) && (peak_extra > 0) &&
                                       (peak_extra > headroom);
         // R4-H2: Explicit hot ceiling (e.g. QSA --kv-gpu-tokens) also triggers Stage 1 -> Stage 2 cutover
@@ -649,9 +655,11 @@ public:
     // (or is in Stage 2/3 with host_dev backing). Returns false if mapping fails!
     bool ensure_groups(uint32_t groups_needed, ggml_backend * fallback_be = nullptr);
 
-    // R4-H5: Plan restore residency BEFORE reading checkpoint body records: if `n_rec` fits in Stage 1,
-    // stays in Stage 1; if `n_rec` exceeds Stage 1 capacity, directly initializes Stage 3 host-backed storage!
-    bool prepare_restore(uint32_t n_rec, int64_t kv_size_cells, int64_t n_kv_cells,
+    // R4-H5 + R5-B1 + R5-H3: Plan restore residency BEFORE reading checkpoint body records:
+    // preserves all `live_sealed_recs` across peer streams (zero-evac direct cutover ONLY when pool is empty!),
+    // completes any pre-existing or newly entered Stage 2 evacuation to Stage 3, or stays in Stage 1 if it fits!
+    bool prepare_restore(uint32_t groups_needed, uint32_t live_sealed_recs,
+            int64_t kv_size_cells, int64_t n_kv_cells,
             int64_t sinks_cells, int64_t window_cells, ggml_backend * fallback_be = nullptr);
 
     // Called on llama_kv_cache::clear() to cleanly reset Stage 3/2 -> Stage 1 and free pinned RAM.

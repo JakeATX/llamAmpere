@@ -2709,6 +2709,41 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
+    // R5-M7: Empty-cache reclamation after final sequence termination via seq_rm() (releases pinned host RAM!).
+    if (kv_tier.active() && kv_tier.any_hybrid()) {
+        bool all_empty = true;
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            if (v_cells[s].get_used() > 0) {
+                all_empty = false;
+                break;
+            }
+            if (sj_kvarn.enabled() && s < sj_kvarn_st.size() &&
+                (sj_kvarn_st[s].N > 0 || sj_kvarn_st[s].B > sj_kvarn.sink)) {
+                all_empty = false;
+                break;
+            }
+        }
+        if (all_empty && sj_kvarn_paged) {
+            for (uint32_t r = 0; r < sj_kvarn_ref.size(); ++r) {
+                if (sj_kvarn_ref[r] > 0) {
+                    all_empty = false;
+                    break;
+                }
+            }
+        }
+        if (all_empty) {
+            tree1seq_async_sync();
+            if (sj_kvarn_paged && !sj_kvarn_free.empty()) {
+                std::sort(sj_kvarn_free.begin(), sj_kvarn_free.end(), std::greater<int32_t>());
+            }
+            const uint32_t init_g = kv_tier_boot_groups();
+            if (!kv_tier.reset(init_g, kv_tier_be)) {
+                LLAMA_LOG_WARN("%s: [KV-TIER] empty-cache seq_rm() reset could not remap full boot share (%u groups)\n",
+                        __func__, init_g);
+            }
+        }
+    }
+
     return true;
 }
 
@@ -3952,11 +3987,43 @@ bool llama_kv_cache::kv_tier_prepare_restore(uint32_t n_rec) {
     if (!kv_tier.active() || n_rec == 0) {
         return true;
     }
+    // R5-B1: Compute exact live physical sealed high-water mark across ALL peer streams!
+    // Zero-evac direct cutover is ONLY permitted when live_sealed_recs == 0 (entire pool empty)!
+    uint32_t live_sealed_recs = 0;
+    if (sj_kvarn_paged) {
+        for (uint32_t r = 0; r < (uint32_t) sj_kvarn_ref.size(); ++r) {
+            if (sj_kvarn_ref[r] > 0) {
+                live_sealed_recs = r + 1u;
+            }
+        }
+    } else {
+        for (const auto & sst : sj_kvarn_st) {
+            if (sst.B > sj_kvarn.sink) {
+                live_sealed_recs = std::max(live_sealed_recs, (sst.B - sj_kvarn.sink) / sj_kvarn.group);
+            }
+        }
+    }
+    uint32_t groups_needed = std::max(live_sealed_recs, n_rec);
+    if (sj_kvarn_paged) {
+        if (n_rec > sj_kvarn_free.size()) {
+            return false;
+        }
+        // sj_kvarn_free is kept sorted descending (lowest IDs at back()): find max physical ID to be popped!
+        uint32_t max_alloc_id = 0;
+        for (size_t i = 0; i < n_rec; ++i) {
+            const int32_t r = sj_kvarn_free[sj_kvarn_free.size() - 1u - i];
+            if (r >= 0) {
+                max_alloc_id = std::max(max_alloc_id, uint32_t(r) + 1u);
+            }
+        }
+        groups_needed = std::max(live_sealed_recs, max_alloc_id);
+    }
     const int64_t kv_size_cells = int64_t(sj_kvarn.sink) + int64_t(sj_kvarn_n_groups) * int64_t(sj_kvarn.group);
-    const int64_t n_kv_cells    = int64_t(sj_kvarn.sink) + int64_t(n_rec) * int64_t(sj_kvarn.group);
+    const int64_t n_kv_cells    = int64_t(sj_kvarn.sink) + int64_t(groups_needed) * int64_t(sj_kvarn.group);
     const int64_t sinks_cells   = int64_t(sj_kvarn.sink);
     const int64_t window_cells  = int64_t(std::max(sj_kvarn.tail, sj_kvarn.tail_max));
-    return kv_tier.prepare_restore(n_rec, kv_size_cells, n_kv_cells, sinks_cells, window_cells, kv_tier_be);
+    return kv_tier.prepare_restore(groups_needed, live_sealed_recs,
+            kv_size_cells, n_kv_cells, sinks_cells, window_cells, kv_tier_be);
 }
 
 bool llama_kv_cache::kv_tier_evaluate_live(uint32_t min_groups_needed) {
