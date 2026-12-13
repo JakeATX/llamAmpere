@@ -19588,15 +19588,21 @@ bool llama_context::sched_release_stream(ggml_backend_dev_t dev) {
         return true;
     };
 
+    // Never invoke device-wide ggml_backend_cuda_reset_scratch() via mtp_scratch_end() on the stream-scoped path.
+    if (mtp_scratch_active) {
+        return false;
+    }
+    for (auto * client : mtp_scratch_clients) {
+        if (client->mtp_scratch_active) {
+            return false;
+        }
+    }
+
     // Synchronize and detach any helper/peer compute borrower using stream-scoped resets only
     for (ggml_backend_t backend : backend_ptrs) {
         if (backend != backend_tsplit_sampler) {
             ggml_backend_synchronize(backend);
         }
-    }
-    mtp_scratch_end();
-    for (auto * client : mtp_scratch_clients) {
-        client->mtp_scratch_end();
     }
     if (compute_peer && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && compute_peer->sched) {
         for (ggml_backend_t pb : compute_peer->backend_ptrs) {
@@ -19822,66 +19828,45 @@ llama_vram_borrow_result llama_context::vram_borrow_begin(ggml_backend_dev_t dev
         free_now = llama_vram_ledger::dev_free(dev);
     }
 
-    // 3. Cooperatively borrow from C++ MoE expert cache on this device (VMM kvtail unmap first, then suspend;
-    //    strictly reversible on end; never drops active prompt KV or draft KV history)
-    auto moe_on_dev = [&]() -> bool {
+    // 3. Cooperatively borrow from C++ MoE expert cache on this device (strictly reversible;
+    //    skip _Elastic VMM banks whose unmap/destroy uses device-wide cudaDeviceSynchronize(),
+    //    never drops active prompt KV or draft KV history)
+    auto moe_stream_safe_on_dev = [&]() -> bool {
         if (!moe_cache) {
             return false;
         }
+        bool on_dev = false;
         for (const auto & [buft, sz] : moe_cache->memory_breakdown()) {
-            if (sz > 0 && !ggml_backend_buft_is_host(buft) && ggml_backend_buft_get_device(buft) == dev) {
-                return true;
+            if (sz == 0 || ggml_backend_buft_is_host(buft)) {
+                continue;
+            }
+            const char * bname = ggml_backend_buft_name(buft);
+            if (bname != nullptr && std::strstr(bname, "_Elastic") != nullptr) {
+                return false; // elastic VMM teardown uses device-wide cudaDeviceSynchronize()
+            }
+            if (ggml_backend_buft_get_device(buft) == dev) {
+                on_dev = true;
             }
         }
-        return false;
+        return on_dev;
     };
 
-    if (free_now < target_free && moe_cache && !moe_cache->suspended() && moe_on_dev()) {
-        const size_t orig_sz = moe_cache->size();
-        if (moe_cache->kvtail_droppable() > 0) {
-            for (ggml_backend_t be : backend_ptrs) {
-                if (be != backend_tsplit_sampler && ggml_backend_get_device(be) == dev) {
-                    ggml_backend_synchronize(be);
-                }
-            }
-            const size_t ask = target_free - free_now;
-            const size_t drop_ask = ask > SIZE_MAX - (size_t(8) << 20) ? SIZE_MAX : ask + (size_t(8) << 20);
-            const size_t dropped = moe_cache->kvtail_drop(drop_ask);
-            if (dropped > 0) {
-                vram_borrow_state.kvtail_dropped_bytes += dropped;
-                res.kvtail_dropped = true;
-                ink_loan_grown = moe_cache->size() > ink_loan_boot;
-                if (!ink_loan_grown) {
-                    ink_loan_regrown = false;
-                }
-            }
-            free_now = llama_vram_ledger::dev_free(dev);
+    if (free_now < target_free && moe_cache && !moe_cache->suspended() && !kv_stream_phase_arena.configured &&
+            moe_stream_safe_on_dev() && reset_graphs_and_trim(/* do_trim */ true)) {
+        for (auto & r : gf_res_prev) {
+            r.reset();
         }
-        if (free_now < target_free && !kv_stream_phase_arena.configured && reset_graphs_and_trim(/* do_trim */ true)) {
-            for (auto & r : gf_res_prev) {
-                r.reset();
-            }
-            gf_res_prev_active = nullptr;
+        gf_res_prev_active = nullptr;
+        free_now = llama_vram_ledger::dev_free(dev);
+        if (free_now < target_free) {
+            const size_t orig_sz   = moe_cache->size();
+            const size_t freed_moe = moe_cache->suspend();
+            vram_borrow_state.moe_cache_suspended = true;
+            vram_borrow_state.moe_orig_size       = orig_sz;
+            vram_borrow_state.moe_suspended_bytes = freed_moe;
+            res.moe_suspended = true;
+            sched_need_reserve = true;
             free_now = llama_vram_ledger::dev_free(dev);
-            if (free_now < target_free) {
-                const size_t sz = moe_cache->size();
-                const size_t slack = size_t(32) << 20;
-                const size_t short_b = target_free - free_now;
-                size_t freed_moe = 0;
-                if (sz > slack && sz - slack > short_b) {
-                    freed_moe += moe_cache->suspend_keep(sz - slack - short_b);
-                    free_now = llama_vram_ledger::dev_free(dev);
-                }
-                if (free_now < target_free && (!moe_cache->suspended() || moe_cache->partial())) {
-                    freed_moe += moe_cache->suspend();
-                }
-                vram_borrow_state.moe_cache_suspended = true;
-                vram_borrow_state.moe_orig_size       = orig_sz;
-                vram_borrow_state.moe_suspended_bytes = freed_moe;
-                res.moe_suspended = true;
-                sched_need_reserve = true;
-                free_now = llama_vram_ledger::dev_free(dev);
-            }
         }
     }
 
@@ -19925,11 +19910,27 @@ size_t llama_context::vram_borrow_end(uint64_t token) {
         }
     };
 
+    // Record cumulative recovery obligations BEFORE any potentially throwing restoration call,
+    // and clear each obligation only once the cumulative target is actually satisfied.
+    if (st.moe_cache_suspended && moe_cache) {
+        vram_borrow_pending.moe_cache_pending = true;
+        vram_borrow_pending.moe_orig_size     = std::max(vram_borrow_pending.moe_orig_size, st.moe_orig_size);
+        vram_borrow_pending.dev               = st.dev;
+        vram_borrow_pending.last_retry_us     = ggml_time_us();
+    }
+    if (st.kvtail_dropped_bytes > 0 && moe_cache) {
+        vram_borrow_pending.kvtail_pending_bytes =
+            (vram_borrow_pending.kvtail_pending_bytes > SIZE_MAX - st.kvtail_dropped_bytes)
+                ? SIZE_MAX
+                : (vram_borrow_pending.kvtail_pending_bytes + st.kvtail_dropped_bytes);
+        vram_borrow_pending.dev           = st.dev;
+        vram_borrow_pending.last_retry_us = ggml_time_us();
+    }
+
     if (st.moe_cache_suspended && moe_cache) {
         if (moe_cache->suspended() || moe_cache->partial()) {
             const size_t kept_before = moe_cache->partial() ? moe_cache->kept_bytes() : 0;
             bool resumed = moe_cache->resume();
-            bool stepped_down = false;
             if (!resumed) {
                 trim_stream_on_dev(st.dev);
                 resumed = moe_cache->resume();
@@ -19938,7 +19939,6 @@ size_t llama_context::vram_borrow_end(uint64_t token) {
                     for (int tries = 0; tries < 2 && !resumed && target >= (size_t(128) << 20); ++tries) {
                         if (moe_cache->resize(target) && moe_cache->resume()) {
                             resumed = true;
-                            stepped_down = true;
                             break;
                         }
                         if (!moe_cache->suspended()) {
@@ -19951,51 +19951,44 @@ size_t llama_context::vram_borrow_end(uint64_t token) {
             if (resumed) {
                 const size_t now_sz = moe_cache->size();
                 restored += now_sz > kept_before ? (now_sz - kept_before) : 0;
-                size_t kv_left = st.kvtail_dropped_bytes;
-                if (kv_left > 0 && moe_cache->kvtail_retired() > 0) {
-                    const size_t grown = moe_cache->kvtail_grow(kv_left);
-                    restored += grown;
-                    kv_left = kv_left > grown ? kv_left - grown : 0;
-                }
-                if (stepped_down) {
-                    // Retain original budget so vram_borrow_try_restore() can grow back once VRAM frees
-                    vram_borrow_pending.moe_cache_pending = true;
-                    vram_borrow_pending.moe_orig_size     = std::max(vram_borrow_pending.moe_orig_size, st.moe_orig_size);
-                    vram_borrow_pending.dev               = st.dev;
-                    vram_borrow_pending.last_retry_us     = ggml_time_us();
-                } else {
+                if (now_sz >= vram_borrow_pending.moe_orig_size) {
                     vram_borrow_pending.moe_cache_pending = false;
                 }
-                if (kv_left > 0 && moe_cache->kvtail_retired() > 0) {
-                    vram_borrow_pending.kvtail_pending_bytes = std::max(vram_borrow_pending.kvtail_pending_bytes, kv_left);
-                    vram_borrow_pending.dev                  = st.dev;
-                    vram_borrow_pending.last_retry_us        = ggml_time_us();
-                } else {
+                if (vram_borrow_pending.kvtail_pending_bytes > 0 && moe_cache->kvtail_retired() > 0) {
+                    const size_t grown = moe_cache->kvtail_grow(vram_borrow_pending.kvtail_pending_bytes);
+                    restored += grown;
+                    if (grown >= vram_borrow_pending.kvtail_pending_bytes || moe_cache->kvtail_retired() == 0) {
+                        vram_borrow_pending.kvtail_pending_bytes = 0;
+                    } else {
+                        vram_borrow_pending.kvtail_pending_bytes -= grown;
+                    }
+                } else if (moe_cache->kvtail_retired() == 0) {
                     vram_borrow_pending.kvtail_pending_bytes = 0;
                 }
                 ink_loan_grown = moe_cache->size() > ink_loan_boot;
             } else {
-                vram_borrow_pending.moe_cache_pending    = true;
-                vram_borrow_pending.moe_orig_size        = std::max(vram_borrow_pending.moe_orig_size, st.moe_orig_size);
-                vram_borrow_pending.kvtail_pending_bytes = std::max(vram_borrow_pending.kvtail_pending_bytes, st.kvtail_dropped_bytes);
-                vram_borrow_pending.dev                  = st.dev;
-                vram_borrow_pending.last_retry_us        = ggml_time_us();
                 ink_loan_grown   = false;
                 ink_loan_regrown = false;
                 LLAMA_LOG_WARN("%s: [VISDYN] could not restore MoE expert cache after vision encode (retained pending recovery for %.1f MiB)\n",
-                        __func__, st.moe_orig_size / 1048576.0);
+                        __func__, vram_borrow_pending.moe_orig_size / 1048576.0);
             }
             if (!kv_stream_phase_arena.configured) {
                 sched_need_reserve = true;
             }
+        } else if (moe_cache->size() >= vram_borrow_pending.moe_orig_size) {
+            vram_borrow_pending.moe_cache_pending = false;
         }
-    } else if (st.kvtail_dropped_bytes > 0 && moe_cache && !moe_cache->suspended()) {
-        const size_t grown = moe_cache->kvtail_grow(st.kvtail_dropped_bytes);
-        restored += grown;
-        if (grown < st.kvtail_dropped_bytes && moe_cache->kvtail_retired() > 0) {
-            vram_borrow_pending.kvtail_pending_bytes = std::max(vram_borrow_pending.kvtail_pending_bytes, st.kvtail_dropped_bytes - grown);
-            vram_borrow_pending.dev                  = st.dev;
-            vram_borrow_pending.last_retry_us        = ggml_time_us();
+    } else if (vram_borrow_pending.kvtail_pending_bytes > 0 && moe_cache && !moe_cache->suspended()) {
+        if (moe_cache->kvtail_retired() == 0) {
+            vram_borrow_pending.kvtail_pending_bytes = 0;
+        } else {
+            const size_t grown = moe_cache->kvtail_grow(vram_borrow_pending.kvtail_pending_bytes);
+            restored += grown;
+            if (grown >= vram_borrow_pending.kvtail_pending_bytes || moe_cache->kvtail_retired() == 0) {
+                vram_borrow_pending.kvtail_pending_bytes = 0;
+            } else {
+                vram_borrow_pending.kvtail_pending_bytes -= grown;
+            }
         }
         ink_loan_grown = moe_cache->size() > ink_loan_boot;
     }
@@ -20029,75 +20022,85 @@ void llama_context::vram_borrow_try_restore() {
     }
     vram_borrow_pending.last_retry_us = now;
 
-    if (vram_borrow_pending.moe_cache_pending) {
-        if (moe_cache->suspended() || moe_cache->partial()) {
-            if (vram_borrow_pending.moe_orig_size > 0 && moe_cache->size() < vram_borrow_pending.moe_orig_size) {
-                (void) moe_cache->resize(vram_borrow_pending.moe_orig_size);
-            }
-            if (moe_cache->resume()) {
-                vram_borrow_pending.moe_cache_pending = false;
-                ink_loan_grown = moe_cache->size() > ink_loan_boot;
-                if (!kv_stream_phase_arena.configured) {
-                    sched_need_reserve = true;
+    try {
+        if (vram_borrow_pending.moe_cache_pending) {
+            if (moe_cache->suspended() || moe_cache->partial()) {
+                if (vram_borrow_pending.moe_orig_size > 0 && moe_cache->size() < vram_borrow_pending.moe_orig_size) {
+                    (void) moe_cache->resize(vram_borrow_pending.moe_orig_size);
                 }
-                LLAMA_LOG_INFO("%s: [VISDYN] pending MoE expert cache restored (%.1f MiB)\n",
-                        __func__, moe_cache->size() / 1048576.0);
-            }
-        } else if (vram_borrow_pending.moe_orig_size > moe_cache->size() &&
-                   !kv_stream_phase_arena.configured && !mtp_pipe.pending &&
-                   (compute_peer == nullptr || !compute_peer->mtp_pipe.pending)) {
-            const size_t free_b = llama_vram_ledger::dev_free(vram_borrow_pending.dev);
-            const size_t need_extra = vram_borrow_pending.moe_orig_size - moe_cache->size();
-            if (free_b > need_extra + (size_t(192) << 20)) {
-                bool graphs_ok = true;
-                for (ggml_backend_t be : backend_ptrs) {
-                    if (be == backend_tsplit_sampler) { continue; }
-                    ggml_backend_dev_t bdev = ggml_backend_get_device(be);
-                    if (!bdev || (vram_borrow_pending.dev != nullptr && bdev != vram_borrow_pending.dev)) { continue; }
-                    ggml_backend_synchronize(be);
-                    auto reg = ggml_backend_dev_backend_reg(bdev);
-                    using reset_fn = bool (*)(ggml_backend_t);
-                    auto reset_s = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset_stream");
-                    auto reset_l = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
-                    if (reset_s) {
-                        if (!reset_s(be)) { graphs_ok = false; break; }
-                    } else if (reset_l) {
-                        graphs_ok = false; break;
-                    }
-                }
-                if (graphs_ok) {
-                    for (auto & r : gf_res_prev) { r.reset(); }
-                    gf_res_prev_active = nullptr;
-                    moe_cache->suspend();
-                    if (moe_cache->resize(vram_borrow_pending.moe_orig_size) && moe_cache->resume()) {
+                if (moe_cache->resume()) {
+                    if (moe_cache->size() >= vram_borrow_pending.moe_orig_size) {
                         vram_borrow_pending.moe_cache_pending = false;
-                        ink_loan_grown = moe_cache->size() > ink_loan_boot;
-                        sched_need_reserve = true;
-                        LLAMA_LOG_INFO("%s: [VISDYN] pending MoE expert cache restored to original budget (%.1f MiB)\n",
-                                __func__, moe_cache->size() / 1048576.0);
-                    } else if (moe_cache->suspended()) {
-                        (void) moe_cache->resume();
+                    }
+                    ink_loan_grown = moe_cache->size() > ink_loan_boot;
+                    if (!kv_stream_phase_arena.configured) {
                         sched_need_reserve = true;
                     }
+                    LLAMA_LOG_INFO("%s: [VISDYN] pending MoE expert cache restored (%.1f MiB)\n",
+                            __func__, moe_cache->size() / 1048576.0);
                 }
+            } else if (vram_borrow_pending.moe_orig_size > moe_cache->size() &&
+                       !kv_stream_phase_arena.configured && !mtp_pipe.pending &&
+                       (compute_peer == nullptr || !compute_peer->mtp_pipe.pending)) {
+                const size_t free_b = llama_vram_ledger::dev_free(vram_borrow_pending.dev);
+                const size_t need_extra = vram_borrow_pending.moe_orig_size - moe_cache->size();
+                if (free_b > need_extra + (size_t(192) << 20)) {
+                    bool graphs_ok = true;
+                    for (ggml_backend_t be : backend_ptrs) {
+                        if (be == backend_tsplit_sampler) { continue; }
+                        ggml_backend_dev_t bdev = ggml_backend_get_device(be);
+                        if (!bdev || (vram_borrow_pending.dev != nullptr && bdev != vram_borrow_pending.dev)) { continue; }
+                        ggml_backend_synchronize(be);
+                        auto reg = ggml_backend_dev_backend_reg(bdev);
+                        using reset_fn = bool (*)(ggml_backend_t);
+                        auto reset_s = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset_stream");
+                        auto reset_l = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
+                        if (reset_s) {
+                            if (!reset_s(be)) { graphs_ok = false; break; }
+                        } else if (reset_l) {
+                            graphs_ok = false; break;
+                        }
+                    }
+                    if (graphs_ok) {
+                        for (auto & r : gf_res_prev) { r.reset(); }
+                        gf_res_prev_active = nullptr;
+                        moe_cache->suspend();
+                        if (moe_cache->resize(vram_borrow_pending.moe_orig_size) && moe_cache->resume()) {
+                            if (moe_cache->size() >= vram_borrow_pending.moe_orig_size) {
+                                vram_borrow_pending.moe_cache_pending = false;
+                            }
+                            ink_loan_grown = moe_cache->size() > ink_loan_boot;
+                            sched_need_reserve = true;
+                            LLAMA_LOG_INFO("%s: [VISDYN] pending MoE expert cache restored to original budget (%.1f MiB)\n",
+                                    __func__, moe_cache->size() / 1048576.0);
+                        } else if (moe_cache->suspended()) {
+                            (void) moe_cache->resume();
+                            sched_need_reserve = true;
+                        }
+                    }
+                }
+            } else if (vram_borrow_pending.moe_orig_size <= moe_cache->size()) {
+                vram_borrow_pending.moe_cache_pending = false;
             }
-        } else if (vram_borrow_pending.moe_orig_size <= moe_cache->size()) {
-            vram_borrow_pending.moe_cache_pending = false;
         }
-    }
 
-    if (vram_borrow_pending.kvtail_pending_bytes > 0 && !moe_cache->suspended()) {
-        if (moe_cache->kvtail_retired() == 0) {
-            vram_borrow_pending.kvtail_pending_bytes = 0;
-        } else {
-            const size_t grown = moe_cache->kvtail_grow(vram_borrow_pending.kvtail_pending_bytes);
-            if (grown >= vram_borrow_pending.kvtail_pending_bytes || moe_cache->kvtail_retired() == 0) {
+        if (vram_borrow_pending.kvtail_pending_bytes > 0 && !moe_cache->suspended()) {
+            if (moe_cache->kvtail_retired() == 0) {
                 vram_borrow_pending.kvtail_pending_bytes = 0;
             } else {
-                vram_borrow_pending.kvtail_pending_bytes -= grown;
+                const size_t grown = moe_cache->kvtail_grow(vram_borrow_pending.kvtail_pending_bytes);
+                if (grown >= vram_borrow_pending.kvtail_pending_bytes || moe_cache->kvtail_retired() == 0) {
+                    vram_borrow_pending.kvtail_pending_bytes = 0;
+                } else {
+                    vram_borrow_pending.kvtail_pending_bytes -= grown;
+                }
+                ink_loan_grown = moe_cache->size() > ink_loan_boot;
             }
-            ink_loan_grown = moe_cache->size() > ink_loan_boot;
         }
+    } catch (const std::exception & e) {
+        LLAMA_LOG_WARN("%s: [VISDYN] deferred cache restore caught exception: %s\n", __func__, e.what());
+    } catch (...) {
+        LLAMA_LOG_WARN("%s: [VISDYN] deferred cache restore caught unknown exception\n", __func__);
     }
 }
 

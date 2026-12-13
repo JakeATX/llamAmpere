@@ -3247,7 +3247,6 @@ public:
     // cooperatively borrow strictly reversible VRAM from the LLM without dropping active prompt KV,
     // encode on GPU, immediately free GPU vision workspace/weights and return borrowed VRAM (or fall back to CPU).
     bool                       mmproj_dynamic_on            = false;
-    bool                       mmproj_dynamic_fit_excluded  = false; // persists across sleep/resume for fit consistency
     mtmd_context_params        mmproj_dynamic_params        = mtmd_context_params_default();
     ggml_backend_dev_t         mmproj_dynamic_dev           = nullptr;
     size_t                     mmproj_dynamic_weights_bytes = 0;
@@ -3257,11 +3256,41 @@ public:
     int                        mmproj_dynamic_attempts      = 0;
     int                        mmproj_dynamic_fallbacks     = 0;
 
+    static std::string mmproj_physical_device_key(ggml_backend_dev_t dev) {
+        if (dev == nullptr) {
+            return "default";
+        }
+        ggml_backend_dev_props props = {};
+        ggml_backend_dev_get_props(dev, &props);
+        if (props.device_id != nullptr && props.device_id[0] != '\0') {
+            std::string key(props.device_id);
+            // Strip virtual CUDA suffix "-v<digits>" (ggml-cuda virtual devices sharing one physical GPU)
+            const size_t pos = key.rfind("-v");
+            if (pos != std::string::npos && pos + 2 < key.size()) {
+                bool all_digits = true;
+                for (size_t i = pos + 2; i < key.size(); ++i) {
+                    if (key[i] < '0' || key[i] > '9') {
+                        all_digits = false;
+                        break;
+                    }
+                }
+                if (all_digits) {
+                    key.resize(pos);
+                }
+            }
+            return key;
+        }
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "dev-%p", (const void *) dev);
+        return std::string(buf);
+    }
+
     static std::mutex & mmproj_dynamic_device_mutex(ggml_backend_dev_t dev) {
         static std::mutex map_mtx;
-        static std::map<ggml_backend_dev_t, std::unique_ptr<std::mutex>> dev_mtxs;
+        static std::map<std::string, std::unique_ptr<std::mutex>> dev_mtxs;
+        const std::string key = mmproj_physical_device_key(dev);
         std::lock_guard<std::mutex> g(map_mtx);
-        auto & ptr = dev_mtxs[dev];
+        auto & ptr = dev_mtxs[key];
         if (!ptr) {
             ptr = std::make_unique<std::mutex>();
         }
@@ -4534,10 +4563,9 @@ private:
         }
 
         // optionally fit mmproj memory usage (skipped under --mmproj-dynamic: 0 MiB idle vision VRAM;
-        // on resume, re-apply if dynamic mode was active previously and is now disabled since params_load is pristine)
-        const bool need_mmproj_fit = !mmproj_dynamic_on && (!is_resume || mmproj_dynamic_fit_excluded);
-        mmproj_dynamic_fit_excluded = mmproj_dynamic_on;
-        if (has_mmproj && params_base.fit_params && need_mmproj_fit) {
+        // params_base is always copied fresh from pristine params_load on both initial load and every resume,
+        // so resident mmproj accounting applies consistently on every resident load/resume)
+        if (has_mmproj && params_base.fit_params && !mmproj_dynamic_on) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {

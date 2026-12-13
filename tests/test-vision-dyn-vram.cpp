@@ -150,10 +150,12 @@ static int run_gpu_smoke(const char * model_path, const char * mmproj_path, cons
     const enum llama_flash_attn_type resolved_fa = probe.flash_attn_enabled
         ? LLAMA_FLASH_ATTN_TYPE_ENABLED
         : LLAMA_FLASH_ATTN_TYPE_DISABLED;
-    std::printf("[VISDYN-TEST] boot probe: total=%.1f MiB (weights=%.1f, worst_workspace=%.1f, fa=%d, free %.1f -> %.1f MiB)\n",
+    const double probe_delta_mib = ((double) free_before_probe - (double) free_after_probe) / 1048576.0;
+    std::printf("[VISDYN-TEST] boot probe: total=%.1f MiB (weights=%.1f, worst_workspace=%.1f, fa=%d, free %.1f -> %.1f MiB, delta=%.2f MiB)\n",
             probe_total / 1048576.0, probe_weights / 1048576.0, probe_compute / 1048576.0, (int) resolved_fa,
-            free_before_probe / 1048576.0, free_after_probe / 1048576.0);
+            free_before_probe / 1048576.0, free_after_probe / 1048576.0, probe_delta_mib);
     CHECK(probe_weights > 0 && probe_total > 0, "boot probe must report non-zero GPU mmproj usage");
+    CHECK(std::fabs(probe_delta_mib) <= 2.0, "allocation-free boot probe must leave GPU free VRAM unchanged");
 
     // Load LLM on GPU
     llama_model_params mp = llama_model_default_params();
@@ -230,8 +232,10 @@ static int run_gpu_smoke(const char * model_path, const char * mmproj_path, cons
         // Verify outer borrow is still active (a second nested borrow must still be rejected!)
         const llama_vram_borrow_result inner2 = llama_vram_borrow_begin(ctx, gpu_dev, size_t(64) << 20, margin);
         CHECK(inner2.token == 0 && !inner2.sufficient, "outer borrow must remain active after inner end(0)");
-        // Mismatched token must also be a no-op
+        // Mismatched token must also be a no-op and leave outer borrow active
         CHECK(llama_vram_borrow_end(ctx, outer.token + 999) == 0, "mismatched token end must be a no-op");
+        const llama_vram_borrow_result inner3 = llama_vram_borrow_begin(ctx, gpu_dev, size_t(64) << 20, margin);
+        CHECK(inner3.token == 0 && !inner3.sufficient, "outer borrow must remain active after mismatched-token end");
 
         (void) llama_vram_borrow_end(ctx, outer.token);
         std::printf("[VISDYN-TEST] forced borrow check: token=%llu sched_rel=%d pool_trim=%d borrowed=%.1f MiB\n",
@@ -348,10 +352,35 @@ static int run_gpu_smoke(const char * model_path, const char * mmproj_path, cons
         CHECK(llama_decode(ctx, b_cont) == 0, "post-borrow continuation decode on live KV failed");
         float post_logit = 0.0f;
         const llama_token post_top = greedy_top_token(ctx, vocab, &post_logit);
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        const float * post_logits_ptr = llama_get_logits_ith(ctx, -1);
+        std::vector<float> post_logits_borrowed;
+        if (post_logits_ptr && n_vocab > 0) {
+            post_logits_borrowed.assign(post_logits_ptr, post_logits_ptr + n_vocab);
+        }
         CHECK(post_top != LLAMA_TOKEN_NULL && std::isfinite(post_logit),
               "post-borrow continuation decode must produce finite valid logits");
-        std::printf("[VISDYN-TEST] live KV continuity OK: pre_top=%d (%.3f) -> post_top=%d (%.3f)\n",
-                (int) pre_top, pre_logit, (int) post_top, post_logit);
+
+        // Compare against a clean unborrowed reference decode of the exact same prompt + continuation token
+        llama_memory_clear(llama_get_memory(ctx), true);
+        llama_batch b_ref_prompt = llama_batch_get_one(prompt_toks.data(), (int32_t) prompt_toks.size());
+        CHECK(llama_decode(ctx, b_ref_prompt) == 0, "reference unborrowed prompt decode failed");
+        llama_batch b_ref_cont = llama_batch_get_one(&next_tok, 1);
+        CHECK(llama_decode(ctx, b_ref_cont) == 0, "reference unborrowed continuation decode failed");
+        float ref_logit = 0.0f;
+        const llama_token ref_top = greedy_top_token(ctx, vocab, &ref_logit);
+        const float * ref_logits_ptr = llama_get_logits_ith(ctx, -1);
+        float max_logit_diff = 0.0f;
+        if (ref_logits_ptr && (int32_t) post_logits_borrowed.size() == n_vocab) {
+            for (int32_t vi = 0; vi < n_vocab; ++vi) {
+                const float d = std::fabs(post_logits_borrowed[vi] - ref_logits_ptr[vi]);
+                if (d > max_logit_diff) { max_logit_diff = d; }
+            }
+        }
+        CHECK(post_top == ref_top, "post-borrow live KV continuation top token must match unborrowed reference");
+        CHECK(max_logit_diff <= 1e-2f, "post-borrow live KV continuation logits must match unborrowed reference");
+        std::printf("[VISDYN-TEST] live KV continuity parity OK: top=%d vs ref=%d, max_logit_diff=%.6g\n",
+                (int) post_top, (int) ref_top, max_logit_diff);
     }
 
     // (e) Compare against always-resident GPU mmproj (warmup=true) for embedding parity & idle VRAM delta
