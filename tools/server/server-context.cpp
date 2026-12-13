@@ -5449,6 +5449,10 @@ private:
         if (prompt_cache && disk_cache_enabled) {
             try {
                 disk_cache_key = prompt_cache_key();
+                if (!params_base.mmproj.path.empty()) {
+                    // the KV of media chunks depends on the projector; the eval cache stores no media and leaves it out
+                    disk_cache_key += "mmproj=" + server_prompt_cache_file_identity(params_base.mmproj.path) + ";";
+                }
                 if (server_numerics_probe_enabled()) {
                     // [TF233] LLAMA_PROMPT_CACHE_NUMERICS_PROBE=1: key the disk tier on the numbers this build makes
                     std::string part, perr;
