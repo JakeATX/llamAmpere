@@ -195,14 +195,6 @@ static __global__ void flash_attn_ext_vec(
     __shared__ float tq56_V_tab[n_tq56_V];
 #endif // V_DOT2_F32_F16_AVAILABLE
 
-    // Sparse V: skip V dequant for positions with negligible attention weights.
-    // At long context, most V positions contribute < 1e-6 to the output — skipping
-    // their dequant saves significant compute (especially for quantized V types).
-    constexpr float sparse_v_threshold_f = 1e-6f;
-#ifdef V_DOT2_F32_F16_AVAILABLE
-    const     half  sparse_v_threshold_h = __float2half(sparse_v_threshold_f);
-#endif
-
     float KQ_max[ncols];
     float KQ_sum[ncols];
 #pragma unroll
@@ -530,19 +522,6 @@ static __global__ void flash_attn_ext_vec(
                 }
             }
 
-            // Sparse V: skip V dequant if all attention weights for this position are negligible.
-            // Compiled out for unquantized V (f16/bf16/turbo): at short decode depth the
-            // threshold almost never fires, so the branch is pure overhead and regresses
-            // plain f16/f16 TG vs upstream. Keep for quantized V only.
-            if constexpr (!V_is_unquantized) {
-                bool dominated = true;
-#pragma unroll
-                for (int j = 0; j < ncols; ++j) {
-                    if (__hgt(__low2half(KQ_k[j]), sparse_v_threshold_h)) { dominated = false; break; }
-                }
-                if (dominated) { continue; }
-            }
-
 #pragma unroll
             for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
                 half2 tmp[V_rows_per_thread/2];
@@ -580,16 +559,6 @@ static __global__ void flash_attn_ext_vec(
                 if (kv_rows_seq && v_row < 0) {
                     continue;
                 }
-            }
-
-            // Sparse V: quantized V only — see half2 path comment above.
-            if constexpr (!V_is_unquantized) {
-                bool dominated = true;
-#pragma unroll
-                for (int j = 0; j < ncols; ++j) {
-                    if (KQ_k[j] >= sparse_v_threshold_f) { dominated = false; break; }
-                }
-                if (dominated) { continue; }
             }
 
             // Turbo V path: precompute scaled centroids once per block to eliminate

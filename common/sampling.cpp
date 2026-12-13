@@ -2890,6 +2890,132 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sam
     return result;
 }
 
+common_sampler_dev_accept_result common_sampler_dev_accept_batch_pq(
+        const std::vector<common_sampler_dev_accept_row> & rows,
+        const llama_tokens & draft,
+        const std::vector<std::vector<llama_token_data>> & draft_q,
+        std::mt19937 & rng,
+        bool spec_lossy,
+        const common_sampler_mb_params & mb_base,
+        common_sampler_pq_stats & stats,
+        const llama_vocab * vocab,
+        bool replay,
+        bool record_pq_trace,
+        const std::function<bool(llama_token, const llama_tokens &)> & is_stop) {
+    GGML_ASSERT(rows.size() == draft.size() + 1 && "rows.size() must be draft.size() + 1");
+    common_sampler_dev_accept_result out;
+    out.tokens.reserve(rows.size());
+    out.top1_trace.reserve(rows.size());
+    if (record_pq_trace) {
+        out.pq_trace.reserve(draft.size() * 2);
+    }
+
+    size_t i = 0;
+    bool prev_rescued = false;
+    for (; i < draft.size(); ++i) {
+        const auto & row = rows[i];
+        out.top1_trace.push_back(row.top1);
+        if (replay && i + 1 == draft.size()) {
+            out.tokens.push_back(draft[i]);
+            continue;
+        }
+        const bool have_q = i < draft_q.size() && !draft_q[i].empty();
+        const bool cpu_p  = row.cpu_p && row.p.size > 0 && row.p.selected >= 0;
+        const auto ends = [&](llama_token id) { return is_stop && is_stop(id, out.tokens); };
+        common_sampler_pq_result res{row.x};
+        if (have_q && cpu_p) {
+            const bool no_consec_skip = spec_lossy && mb_base.no_consec && prev_rescued;
+            const bool beat_i = spec_lossy && !no_consec_skip;
+            if (no_consec_skip) {
+                stats.n_mb_no_consec++;
+            }
+            common_sampler_mb_params mb_i = mb_base;
+            if (beat_i && mb_i.kappa > 1.0 && mb_i.pos_weight) {
+                mb_i.kappa = common_sampler_mb_effective_kappa(mb_base, i, draft.size());
+            }
+            const double pd0 = stats.sum_p_d, sm0 = stats.sum_min;
+            res = common_sampler_verify_pq(row.p, draft_q[i], draft[i], row.x, rng, beat_i, stats, vocab, ends, mb_i);
+            prev_rescued = res.rescued;
+            if (record_pq_trace) {
+                out.pq_trace.push_back((float) (stats.sum_p_d - pd0));
+                out.pq_trace.push_back((float) (stats.sum_min - sm0));
+            }
+            if (res.rescued && out.first_rescue < 0) {
+                out.first_rescue = (int32_t) i;
+            }
+        } else {
+            res.accepted = row.x == draft[i];
+            prev_rescued = false;
+            if (record_pq_trace) {
+                out.pq_trace.push_back(-1.0f);
+                out.pq_trace.push_back(-1.0f);
+            }
+        }
+        const bool stopped = (vocab && llama_vocab_is_eog(vocab, res.id)) || ends(res.id);
+        out.tokens.push_back(res.id);
+        if (!res.accepted || stopped) {
+            break;
+        }
+    }
+    if (i == draft.size()) {
+        out.top1_trace.push_back(rows[i].top1);
+        out.tokens.push_back(rows[i].x);
+    }
+    return out;
+}
+
+std::vector<llama_token> common_sampler_sample_and_accept_dev_pq(struct common_sampler * gsmpl, struct llama_context * ctx,
+        const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q,
+        bool grammar_first, bool replay, int32_t seq, int64_t generated,
+        const std::function<bool(llama_token, const llama_tokens &)> & is_stop) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+    // Coalesce synchronization to a single fence before the row loop so per-row backend reads
+    // (llama_get_sampled_*_ith / llama_get_logits_ith) never issue redundant sched syncs.
+    struct sync_hold_guard {
+        llama_context * ctx;
+        bool            owns_hold;
+        explicit sync_hold_guard(llama_context * c)
+            : ctx(c), owns_hold(c != nullptr && !llama_synchronize_is_held(c)) {
+            if (owns_hold) {
+                llama_synchronize_hold(ctx, true);
+            }
+        }
+        ~sync_hold_guard() {
+            if (owns_hold) {
+                llama_synchronize_hold(ctx, false);
+            }
+        }
+    } hold(ctx);
+
+    if (!common_sampler_pq_supported(gsmpl)) {
+        return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first, is_stop);
+    }
+    return common_sampler_sample_and_accept_n_pq(gsmpl, ctx, idxs, draft, draft_q, grammar_first, replay, seq, generated, is_stop);
+}
+
+std::vector<llama_token> common_sampler_sample_and_accept_dev(struct common_sampler * gsmpl, struct llama_context * ctx,
+        const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first,
+        const std::function<bool(llama_token, const llama_tokens &)> & is_stop) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+    struct sync_hold_guard {
+        llama_context * ctx;
+        bool            owns_hold;
+        explicit sync_hold_guard(llama_context * c)
+            : ctx(c), owns_hold(c != nullptr && !llama_synchronize_is_held(c)) {
+            if (owns_hold) {
+                llama_synchronize_hold(ctx, true);
+            }
+        }
+        ~sync_hold_guard() {
+            if (owns_hold) {
+                llama_synchronize_hold(ctx, false);
+            }
+        }
+    } hold(ctx);
+
+    return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first, is_stop);
+}
+
 common_sampler_pq_multi_result common_sampler_verify_pq_multi(
         const llama_token_data_array & p,
         const std::vector<llama_token_data> & q_base,

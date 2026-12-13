@@ -10,6 +10,7 @@
 // Sub-knobs:   GGML_CUDA_MOE_PREFILL_VAR_AI4=0, GGML_CUDA_MOE_PREFILL_VAR_MMQ=0.
 
 #include "moe-prefill-var.cuh"
+#include "quantize.cuh"
 #include "ai4-kern.cuh"
 #include "ai4-mm.cuh"
 #include "prefill-glue.cuh"
@@ -1130,7 +1131,8 @@ static __global__ void __launch_bounds__(256) k_moe_var_quant_q8_1(
         int8_t      * __restrict__ xq,
         float2      * __restrict__ xds,
         const int                  K,
-        const int                  n_rows) {
+        const int                  n_rows,
+        const bool                 qsum) {
     const int n_sb = K >> 5;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -1147,7 +1149,7 @@ static __global__ void __launch_bounds__(256) k_moe_var_quant_q8_1(
         }
         float sum = 0.0f;
         if constexpr (ROUND_HALF2) {
-            // Exact float4 reduction tree matching quantize_mmq_q8_1: ((x0+x1)+x2)+x3, then xor 4,2,1 (lanes 16,8,4)
+            // Exact float4 reduction tree matching quantize_mmq_q8_1 with GGML_CUDA_MMQ_QSUM=0: ((x0+x1)+x2)+x3, then xor 4,2,1 (lanes 16,8,4)
             const float v1 = __shfl_down_sync(0xffffffffu, v, 1);
             const float v2 = __shfl_down_sync(0xffffffffu, v, 2);
             const float v3 = __shfl_down_sync(0xffffffffu, v, 3);
@@ -1158,7 +1160,19 @@ static __global__ void __launch_bounds__(256) k_moe_var_quant_q8_1(
         }
         const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
         const float d  = amax > 0.0f ? (1.0f / id) : 0.0f;
-        xq[(int64_t) row * K + sb * 32 + lane] = (int8_t) roundf(v * id);
+        const int8_t qv = (int8_t) roundf(v * id);
+        xq[(int64_t) row * K + sb * 32 + lane] = qv;
+        if constexpr (ROUND_HALF2) {
+            // [MMQ_QSUM] sum of the quantized values (upstream #31247), as quantize_mmq_q8_1 unless GGML_CUDA_MMQ_QSUM=0
+            if (qsum) {
+                int sum_q = qv;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    sum_q += __shfl_xor_sync(0xffffffffu, sum_q, o);
+                }
+                sum = d * float(sum_q);
+            }
+        }
         if (lane == 0) {
             if constexpr (ROUND_HALF2) {
                 xds[(int64_t) row * n_sb + sb] = __half22float2(__floats2half2_rn(d, sum));
@@ -1183,7 +1197,8 @@ static __global__ void __launch_bounds__(256, BN == 128 ? 1 : 2) k_iq4xs_var_gat
         float2       * __restrict__ xds_out,
         const int                   F,
         const int                   K,
-        const var_idmap             idm) {
+        const var_idmap             idm,
+        const bool                  qsum) {
     static_assert(BN == 128 || BN == 64 || BN == 32, "BN in {128, 64, 32}");
     static_assert(BUCKET >= 1 && BUCKET <= 3, "BUCKET");
 
@@ -1397,7 +1412,17 @@ static __global__ void __launch_bounds__(256, BN == 128 ? 1 : 2) k_iq4xs_var_gat
                 sum += __shfl_xor_sync(0xffffffffu, sum, 4);
                 const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
                 const float d  = amax > 0.0f ? (1.0f / id) : 0.0f;
-                xq_out[(int64_t) tok * F + blk * 128 + sb_loc * 32 + lane] = (int8_t) roundf(v * id);
+                const int8_t qv = (int8_t) roundf(v * id);
+                xq_out[(int64_t) tok * F + blk * 128 + sb_loc * 32 + lane] = qv;
+                // [MMQ_QSUM] sum of the quantized values unless GGML_CUDA_MMQ_QSUM=0 (qsum is uniform per launch)
+                if (qsum) {
+                    int sum_q = qv;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        sum_q += __shfl_xor_sync(0xffffffffu, sum_q, o);
+                    }
+                    sum = d * float(sum_q);
+                }
                 if (lane == 0) {
                     xds_out[(int64_t) tok * n_sb_f + blk * 4 + sb_loc] = __half22float2(__floats2half2_rn(d, sum));
                 }
@@ -1675,7 +1700,7 @@ static void launch_iq4xs_gu_bucket(
     }
     const dim3 grid((unsigned) (F / 128), (unsigned) max_tiles, 1);
     k_iq4xs_var_gate_up_swiglu<BN, BUCKET, FUSE_Q8_OUT><<<grid, 256, smem, stream>>>(
-        wg, wu, xq, xds, y_glu, xq_out, xds_out, F, K, idm);
+        wg, wu, xq, xds, y_glu, xq_out, xds_out, F, K, idm, ggml_cuda_mmq_qsum());
 }
 
 template <int BN, int BUCKET>
@@ -1966,7 +1991,7 @@ int ggml_cuda_try_fuse_moe_prefill_var_gu(
     }
 
     const dim3 qg((unsigned) (((K >> 5) + 7) / 8), (unsigned) std::min<int64_t>(n_tok, 65535));
-    moe_pf_var::k_moe_var_quant_q8_1<false><<<qg, 256, 0, stream>>>((const float *) x->data, in_xq, in_xds, (int) K, (int) n_tok);
+    moe_pf_var::k_moe_var_quant_q8_1<false><<<qg, 256, 0, stream>>>((const float *) x->data, in_xq, in_xds, (int) K, (int) n_tok, false);
 
     const int z_blocks = (int) std::min<int64_t>(n_tok, 65535);
     moe_pf_var::k_moe_var_zero_skipped_f32<<<z_blocks, 256, 0, stream>>>(
@@ -2163,7 +2188,7 @@ bool ggml_cuda_try_moe_prefill_var_id(
         tmp_xq.alloc((size_t) n_rows * K);
         tmp_xds.alloc((size_t) n_rows * (K >> 5));
         const dim3 qg((unsigned) (((K >> 5) + 7) / 8), (unsigned) std::min<int64_t>(n_rows, 65535));
-        moe_pf_var::k_moe_var_quant_q8_1<true><<<qg, 256, 0, stream>>>((const float *) x->data, tmp_xq.get(), tmp_xds.get(), (int) K, (int) n_rows);
+        moe_pf_var::k_moe_var_quant_q8_1<true><<<qg, 256, 0, stream>>>((const float *) x->data, tmp_xq.get(), tmp_xds.get(), (int) K, (int) n_rows, ggml_cuda_mmq_qsum());
         xq  = tmp_xq.get();
         xds = tmp_xds.get();
     }

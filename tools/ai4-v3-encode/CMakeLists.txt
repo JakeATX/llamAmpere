@@ -50,3 +50,21 @@ target_include_directories(ai4-v3-encode PRIVATE
     ${PROJECT_SOURCE_DIR}/ggml/src
 )
 target_compile_features(ai4-v3-encode PRIVATE cxx_std_17)
+
+# Stage-timing + byte-compare harness for the GPU encoder (reads slices out of a GGUF, synthetic seeded Hessian)
+if (GGML_CUDA)
+    add_executable(ai4-v3-slice-bench ai4_v3_slice_bench.cpp ai4_v3_encode_cpu.cpp ai4_v3_encode.cu)
+    target_link_libraries(ai4-v3-slice-bench PRIVATE ggml-base CUDA::cudart CUDA::cublas)
+    target_compile_definitions(ai4-v3-slice-bench PRIVATE GGML_USE_CUDA)
+    if (AI4_V3_ENC_ARCHS)
+        set_target_properties(ai4-v3-slice-bench PROPERTIES CUDA_ARCHITECTURES "${AI4_V3_ENC_ARCHS}")
+    endif()
+    set_target_properties(ai4-v3-slice-bench PROPERTIES CUDA_SEPARABLE_COMPILATION OFF CUDA_STANDARD 17)
+    target_compile_options(ai4-v3-slice-bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+    target_include_directories(ai4-v3-slice-bench PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${PROJECT_SOURCE_DIR}/ggml/include
+        ${PROJECT_SOURCE_DIR}/ggml/src
+    )
+    target_compile_features(ai4-v3-slice-bench PRIVATE cxx_std_17)
+endif()

@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-kv-tier.h"
 #include "llama-memory.h"
 
 #include <algorithm>
@@ -78,6 +79,20 @@ struct llama_kv_state_read_pos_end_scope {
     llama_pos prev;
 };
 
+// SJKV128: head-pair storage of 128-wide K/V heads in SJ-KVaRN caches (LLAMA_SJKV_PAIR128=0 = off)
+bool llama_sj_kvarn_pair128_enabled();
+
+// KVROT: set (RAII) while llama_model::create_memory builds the caches of a drafter context (MTP / DFlash / EAGLE3).
+// The KV rotation default skips those caches: a drafter cache cannot change the verified output, so rotating it
+// only costs a Hadamard per draft step (8dense gate: no acceptance gain). Per-side overrides still apply.
+struct llama_kv_rot_drafter_scope {
+    explicit llama_kv_rot_drafter_scope(bool on);
+    ~llama_kv_rot_drafter_scope();
+    llama_kv_rot_drafter_scope(const llama_kv_rot_drafter_scope &) = delete;
+    llama_kv_rot_drafter_scope & operator=(const llama_kv_rot_drafter_scope &) = delete;
+    bool prev;
+};
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {
@@ -86,8 +101,15 @@ public:
             return ssrc.empty();
         }
 
+        void clear() {
+            ssrc.clear();
+            sdst.clear();
+            n_cells.clear();
+        }
+
         std::vector<uint32_t> ssrc;
         std::vector<uint32_t> sdst;
+        std::vector<uint32_t> n_cells;
     };
 
     // for each ubatch, create a slot_info that contains information about where the ubatch should be inserted in the
@@ -417,8 +439,12 @@ public:
     // SJ-KVaRN region-aware cache (sink + ring rows exact fp16, body sealed into low-bit records)
     //
     bool is_sj_kvarn() const { return sj_kvarn.enabled(); }
+    uint32_t sj_kvarn_heads_local() const { return sj_kvarn_hkv_local; } // LLAMA_TSPLIT_SJKV_HEADS: 0 = not head-split
+    const llama_hparams & get_hparams() const { return hparams; } // the cache owner's hparams (drafter cross-checks)
+    ggml_backend_dev_t layer_k_dev(int32_t il) const; // device of layer il's K (its buffer's once allocated, else the layer's)
     // [MU24D-NONSEQ] allow non-contiguous multi-slot batches over SJ-KVaRN per-sequence streams (LLAMA_SJ_NONSEQ=0 disables)
     bool is_sj_kvarn_nonseq_ok() const;
+    bool is_hydra_active() const;
     // SJMTP: a shared-cell cache (Gemma 4 assistant drafter) over an SJ-KVaRN cache: the source cache, else null
     const llama_kv_cache * get_sj_src() const { return other && other->is_sj_kvarn() ? other : nullptr; }
     const llama_sj_kvarn_config & get_sj_kvarn() const { return sj_kvarn; }
@@ -432,6 +458,8 @@ public:
     }
     // SJ-KVaRN fused write rotation (#139): cpy_k/cpy_v rotate K/V inside the TQ6_0 cache write
     bool sj_kvarn_fused_rot() const { return sj_kvarn_fused_rot_on; }
+    // SJKV128: 128-wide K/V heads stored as 256-wide head pairs (the graph pads Q to the pair; see llama_kv_cache)
+    bool sj_kvarn_pair128() const { return hparams_pair128 != nullptr; }
     // INKKV candidate A (LLAMA_INKKV_KUNROT): K stored un-rotated, V rotated; the FA node keeps Q un-rotated
     bool sj_kvarn_kunrot() const { return sj_kvarn_kunrot_on; }
     // EXPERIMENTAL WUSH-KV (arXiv 2609.38121): per-layer transforms replacing the Hadamard; nullptr = Hadamard layer
@@ -446,7 +474,8 @@ public:
         return it == sj_wush.end() ? nullptr : &it->second;
     }
     bool has_sj_wush() const { return !sj_wush.empty(); }
-    int  sj_kvarn_rot_group() const { return sj_kvarn.body_type == GGML_TYPE_TURBO4_0 ? 128 : 256; }
+    // SJKV128 head pairs: 128-point block rotation (each 128-wide head on its own, see build_attn)
+    int  sj_kvarn_rot_group() const { return hparams_pair128 || sj_kvarn.body_type == GGML_TYPE_TURBO4_0 ? 128 : 256; }
     ggml_tensor * get_sj_kvarn_body(int32_t il) const;
     bool maintain_sj_kvarn(llama_context * lctx);
     // [B1] layer-major prefill: every ubatch of the call is applied up front, so the seal bookkeeping of each one is
@@ -517,10 +546,15 @@ public:
     // I32[GGML_SJKVARN_DESC_N_ENTRIES] graph input consumed by the seal op and the attention op
     // multi-stream (paged) caches: I32[GGML_SJKVARN_DESC_N_ENTRIES + n_groups_seq, n_stream of the ubatch], one row per stream
     ggml_tensor * build_input_sj_kvarn_desc(ggml_context * ctx, const llama_ubatch & ubatch) const;
-    void set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo, int tier = 0) const;
+    void set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo, int tier = 0, bool force_full_hkv = false) const;
     // tier (0 interior, 1 edge) and body bits of a model layer
     int get_sj_kvarn_layer_tier(int32_t il, uint32_t & bits_k, uint32_t & bits_v) const;
     bool has_sj_kvarn_edge_tier() const { return sj_kvarn_n_layers_edge > 0; }
+    bool has_sj_kvarn_mixed_split() const { return sj_kvarn_mixed_split; }
+    bool is_sj_kvarn_layer_split(int32_t il) const;
+    bool has_lsa_resident() const { return lsa_has_resident; }
+    llama_kv_tier_runtime & get_kv_tier() { return kv_tier; }
+    bool kv_tier_evaluate_live(uint32_t min_groups_needed = 0, bool exact_demand = false, uint32_t extra_alloc_count = 0);
 
     // seal the groups that this ubatch pushed out of the tail: k_store/v_store are the set_rows outputs of cpy_k/cpy_v
     ggml_tensor * build_sj_kvarn_seal(ggml_context * ctx, ggml_tensor * k_store, ggml_tensor * v_store, ggml_tensor * desc, int32_t il) const;
@@ -538,8 +572,14 @@ public:
     // find places for the provided ubatches in the cache, returns the slot infos
     // return empty vector on failure
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
+    llama_seq_id prepare_cow_writes(const slot_info_vec_t & slots);
+    bool has_cow_pages() const { return cow_alias != nullptr; }
 
-    bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
+    // update the KV cache (stream copies and K-shift). Returns true if a compute graph ran;
+    // when ok_out is non-null, sets *ok_out = false if VMM mapping failed (remaining copies stay queued).
+    bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info, bool * ok_out = nullptr);
+
+    void restore_sc_info(const stream_copy_info & pending);
 
     // find a slot of kv cells that can hold the ubatch
     // if cont == true, then the slot must be continuous
@@ -658,6 +698,11 @@ public:
     std::function<bool(ggml_backend_dev_t, size_t)> elastic_make_room_prepare;
     std::function<size_t(ggml_backend_dev_t)>       elastic_transient_growth;
     ggml_backend_t                                  elastic_be = nullptr; // fork (ELASTICMEM): owning CUDA backend for stream-scoped map/unmap
+    bool               kv_tier_on() const     { return kv_tier.active(); }
+    ggml_backend_dev_t kv_tier_device() const { return kv_tier.active() ? kv_tier.get_entries()[0].dev : nullptr; }
+    void               kv_tier_bind_backend(ggml_backend_dev_t dev, ggml_backend_t be) { kv_tier.bind_backend(dev, be); }
+    double             kv_tier_moe_reserve_mib(ggml_backend_dev_t dev, double moe_margin_mib = 0.0) const;
+    ggml_backend_t     kv_tier_be = nullptr;  // fallback owning CUDA backend for stream-scoped KV-tier VMM sync/unmap
     // fork (WIN0LOAN, LLAMA_ELASTIC_KV_MU=1): the shared record pool of several slots in the VMM buffer. Records go out
     // lowest id first, so the ones in use sit below elastic_records_hw(); the context keeps the pages of the records
     // below the high-water mark plus one call's worth mapped, never fewer than LLAMA_ELASTIC_KV_MU_PCT % (default 80)
@@ -684,6 +729,20 @@ public:
     uint32_t     elastic_unowned_pos(uint32_t capacity_pos, const llama_seq_id * active_seqs, int32_t n_active,
                                      uint32_t * active_shared_pos = nullptr, uint32_t * fixed_slot_pos = nullptr) const;
     void         elastic_clear_oom()     { elastic_oom_seq_id = -1; elastic_oom_seq_deltas.clear(); }
+
+    // Opt-in single-range interleaved VMM KV pool (LLAMA_KV_VMM_POOL=1) and
+    // lazy per-slot SJ-KVaRN staging VMM (LLAMA_SLOT_STATE_LAZY=1).
+    bool   vmm_pool_on()             const { return !vmm_slabs.empty(); }
+    size_t vmm_pool_mapped_bytes()   const;
+    size_t vmm_pool_reserved_bytes() const;
+    size_t vmm_pool_n_slabs()        const { return vmm_slabs.size(); }
+    size_t vmm_pool_cell_stride(size_t slab_idx) const {
+        return slab_idx < vmm_slabs.size() ? vmm_slabs[slab_idx].cell_stride : 0;
+    }
+    bool   sj_lazy_on()             const { return !sj_lazy_bufs.empty(); }
+    size_t sj_lazy_mapped_bytes()   const;
+    size_t sj_lazy_reserved_bytes() const;
+    void   vmm_pool_bind_backend(ggml_backend_t be);
 
     // fork (SWA-GROW, LLAMA_INK_SWA_GROW=1, off by default; llama-kv-swa-grow.cpp): a single-stream window cache
     // re-allocates its K/V tensors with n cells and keeps its live cells (indices kept when they fit, else packed in
@@ -736,6 +795,8 @@ public:
     size_t   ubloan_bytes(uint32_t rows) const; // K + V bytes of all layers at that size
     bool     ubloan_can_resize(uint32_t rows) const; // false when the resize would refuse (no graph reset needed)
     bool     ubloan_resize(uint32_t rows);
+    // collect cell indices in [0, n_kv) for seq_id with position in [p0, p1)
+    void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
 private:
     // fork (WIN0LOAN): dynamic draft window bounds (dwin_max > dwin_floor = on)
@@ -759,7 +820,24 @@ private:
     // fork (SWA-GROW): the cells kept at n_new and where they go; false if they do not fit (or a K shift is pending)
     bool swa_plan(uint32_t n_new, std::vector<uint32_t> & keep, std::vector<uint32_t> & dst, bool & same) const;
 
-    void elastic_init(); // after the buffers are allocated
+    void     elastic_init(); // after the buffers are allocated
+    void     kv_tier_init(); // Dynamic Tiered KV Cache (LLAMA_KV_TIER=auto, opt-in)
+    bool     kv_tier_require_groups(uint32_t g);
+    bool     kv_tier_prepare_restore(uint32_t n_rec);
+    uint32_t kv_tier_boot_groups() const;
+    uint32_t kv_tier_boot_groups_for(ggml_backend_buffer_type_t buft) const;
+    size_t   kv_tier_boot_mapped_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const;
+    llama_kv_tier_runtime kv_tier;
+    struct kv_tier_pending_info {
+        ggml_backend_dev_t dev = nullptr;
+        llama_kv_tier_spec spec{};
+        int64_t            hot_ceiling_cells = 0;
+        bool               has_hot_ceiling   = false;
+        int64_t            floor_cells       = 0;
+        int64_t            window_cells      = -1;
+        bool               lsa_active        = false;
+    };
+    std::map<ggml_backend_buffer_type_t, kv_tier_pending_info> kv_tier_pending;
     // fork (ELASTICMEM): boot-share mapping and no_alloc breakdown estimate for the paged shared record pool
     using elastic_first_fn = void (*)(const size_t *, const size_t *, int);
     uint32_t         elastic_mu_boot_groups() const;
@@ -773,6 +851,46 @@ private:
     bool     elastic_boot_partial = false, elastic_map_capped = false;
     llama_seq_id elastic_oom_seq_id = -1; // seq whose growth could not be mapped in prepare()
     std::vector<int32_t> elastic_oom_seq_deltas; // indexed by seq_id: new record groups needed in failed prepare()
+
+    // Single-range interleaved VMM KV pool (LLAMA_KV_VMM_POOL=1)
+    struct vmm_kv_slab {
+        ggml_backend_dev_t    dev           = nullptr;
+        ggml_backend_buffer_t buf           = nullptr;
+        ggml_backend_t        be            = nullptr;
+        ggml_tensor         * slab_tensor   = nullptr;
+        size_t                cell_stride   = 0;
+        size_t                stream_stride = 0;
+        uint32_t              kv_rows       = 0;
+        std::vector<uint32_t> mapped_cells; // per stream: currently mapped cells [0, mapped_cells[s])
+    };
+    std::vector<vmm_kv_slab> vmm_slabs;
+    std::map<ggml_backend_buffer_type_t, size_t> vmm_pool_no_alloc_pad;
+
+    const vmm_kv_slab * vmm_pool_find_slab(const ggml_tensor * t) const;
+    uint32_t resolve_pending_copy_src(uint32_t strm) const;
+    void prune_dead_sc_info();
+
+    // Lazy per-stream SJ-KVaRN staging VMM buffers (LLAMA_SLOT_STATE_LAZY=1)
+    struct sj_lazy_vmm_buf {
+        ggml_backend_dev_t         dev = nullptr;
+        ggml_backend_buffer_t      buf = nullptr;
+        ggml_backend_t             be  = nullptr;
+        std::vector<ggml_tensor *> tensors; // non-view K/V staging tensors [ne0, kv_rows, n_stream]
+        std::vector<uint8_t>       mapped_streams;
+    };
+    std::vector<sj_lazy_vmm_buf> sj_lazy_bufs;
+
+    bool vmm_pool_sync(const slot_info * active_sinfo, bool allow_unmap);
+    bool vmm_pool_ensure_stream_cells(uint32_t strm, uint32_t n_cells);
+    bool sj_lazy_sync(const slot_info * active_sinfo, bool allow_unmap);
+    bool sj_lazy_ensure_stream(uint32_t strm);
+public:
+    bool vmm_preflight_sinfo(const slot_info & sinfo);
+private:
+
+    // SJKV128: this cache's own hparams when it stores 128-wide K/V heads as 256-wide head pairs (null otherwise);
+    // declared before hparams, which refers to it
+    std::unique_ptr<llama_hparams> hparams_pair128;
 
     const llama_model & model;
     const llama_hparams & hparams;
@@ -799,12 +917,22 @@ private:
         uint32_t  sj_kvarn_bits_v    = 0;
         ggml_type sj_kvarn_body_type = GGML_TYPE_F32;
         size_t    sj_kvarn_rec_bytes = 0;
+        uint32_t  sj_kvarn_hkv_local = 0; // LLAMA_TSPLIT_SJKV_HEADS: per-layer local KV heads (0 = replicated)
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
         bool      shared             = false; // tensors belong to the source cache (shared-cell draft cache): never forget them
     };
 
     bool v_trans = true;  // the value tensor is transposed
+
+    using cow_alias_fn = bool (*)(ggml_backend_buffer_t, size_t, size_t, size_t);
+    using cow_detach_fn = bool (*)(ggml_backend_buffer_t, size_t, size_t);
+    using cow_page_fn = size_t (*)(ggml_backend_buffer_t);
+    cow_alias_fn cow_alias = nullptr;
+    cow_detach_fn cow_detach = nullptr;
+    cow_page_fn cow_page = nullptr;
+    bool cow_forked = false;
+    void cow_detach_rows(const int64_t * rows, uint32_t count, uint32_t rows_per_stream) const;
 
     // LLAMA_KQ_MASK_DEVICE defers the f16 mask fill to the scheduler's input copy. With any KV layer in a host buffer the
     // attention can read the host mask with no copy, so the fill would never run (stale mask, NaN on CPU / -ngl 0).
@@ -831,10 +959,13 @@ private:
     bool     sj_kvarn_fused_rot_on  = false; // #139, see sj_kvarn_fused_rot()
     bool     sj_kvarn_kunrot_on     = false; // INKKV candidate A, see sj_kvarn_kunrot()
     // LLAMA_TSPLIT_SJKV_HEADS (-sm tensor): KV heads per device when the attention layers and their ring/body are split by
-    // heads (0 = not split); the descriptor then carries this count, records are (group, local head) on each device
+    // heads (0 = not split); the descriptor then carries this count, records are (group, local head) on each device.
+    // sj_kvarn_mixed_split is true when some layers are head-split and others stay replicated (e.g. an unsplittable tile
+    // weight on one layer), so replicated layers use a full-hkv descriptor.
     uint32_t sj_kvarn_hkv_local     = 0;
+    bool     sj_kvarn_mixed_split   = false;
     uint32_t sj_kvarn_desc_hkv() const;
-    size_t   sj_kvarn_sink_io_bytes(uint32_t n_sink, const ggml_tensor * t) const; // F16 sink state bytes (whole rows when head-split)
+    size_t   sj_kvarn_sink_io_bytes(uint32_t n_sink, const ggml_tensor * t, uint32_t hkv_local) const; // F16 sink state bytes (whole rows when head-split)
     void sj_wush_upload(); // (re)upload sj_wush_host into the transform tensors
     std::map<int32_t, sj_wush_layer> sj_wush;  // EXPERIMENTAL WUSH-KV, see get_sj_wush()
     std::map<int32_t, std::vector<float>> sj_wush_host; // file contents per layer (AQ|AK|AV|AO), uploaded after the buffer clear
@@ -931,7 +1062,8 @@ private:
         ggml_backend_buffer_ptr buffer;
         ggml_backend_t backend = nullptr;
         ggml_cgraph * graph = nullptr;
-        ggml_tensor * desc[2] = {nullptr, nullptr}; // per tier
+        ggml_tensor * desc[2] = {nullptr, nullptr};      // per tier (head-split hkv when split, else full hkv)
+        ggml_tensor * desc_full[2] = {nullptr, nullptr}; // per tier, full hkv for replicated layers in a mixed-split cache
     };
     std::vector<std::vector<sj_kvarn_maintenance_graph>> sj_kvarn_maintenance_graphs; // [stream][backend]
     // [B1] per ubatch of the current layer-major call: the stream bookkeeping its graph sees (B_old = sealed end
@@ -1004,8 +1136,14 @@ private:
     kv_stream_runtime_owner kv_stream_runtime;
     llama_memory_bufs ctxs_bufs;
 
+    // Planned per-card shared stage bytes for no_alloc dry-run memory_breakdown() (avoids reading process-global stage state).
+    std::map<std::pair<const ggml_context *, ggml_backend_buffer_type_t>, size_t> dryrun_stage_bytes;
+
     // LLAMA_LSA_RESIDENT=auto kept every body on the card: no resident-only behavior (tile skip flag stays as with residency off)
     bool lsa_res_auto_off = false;
+    // true iff at least one KV layer actually allocated an LSA resident strip/page buffer (false when RESIDENT is off,
+    // RESIDENT=auto kept bodies on card, or the backend has no strip/page buffer type such as -sm tensor meta backend)
+    bool lsa_has_resident = false;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
@@ -1272,6 +1410,7 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_k_storage(int32_t il) const { return kv->get_k_storage(il); }
 
     // TurboQuant rotation accessors
     ggml_tensor * get_turbo_rotation() const;
@@ -1292,9 +1431,11 @@ public:
     bool is_sj_kvarn_swa() const;    // SJSWAPLAIN (see llama_kv_cache)
     bool sj_swa_plain_first_use(int which) const;
     bool sj_kvarn_kunrot() const;    // INKKV candidate A: K un-rotated in the cache
+    bool sj_kvarn_pair128() const;   // SJKV128: 128-wide heads stored as 256-wide head pairs
+    int  sj_kvarn_rot_group() const; // ggml_turbo_wht group of the cache basis (256; 128 for pairs and turbo4 bodies)
     const llama_kv_cache::sj_wush_layer * get_sj_wush(int32_t il) const; // EXPERIMENTAL WUSH-KV
     ggml_tensor * build_input_sj_kvarn_desc(ggml_context * ctx, const llama_ubatch & ubatch) const;
-    void set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier = 0) const;
+    void set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier = 0, bool force_full_hkv = false) const;
     // SJMTP: the source SJ-KVaRN cache of a shared-cell drafter cache (null otherwise), and its descriptor for this ubatch
     const llama_kv_cache * get_sj_src() const;
     void set_input_sj_src_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier) const;
@@ -1304,6 +1445,9 @@ public:
     std::vector<uint32_t> get_active_streams() const;
     int get_sj_kvarn_layer_tier(int32_t il, uint32_t & bits_k, uint32_t & bits_v) const;
     bool has_sj_kvarn_edge_tier() const;
+    bool has_sj_kvarn_mixed_split() const;
+    bool is_sj_kvarn_layer_split(int32_t il) const;
+    bool has_lsa_resident() const;
     ggml_tensor * build_sj_kvarn_seal(ggml_context * ctx, ggml_tensor * k_store, ggml_tensor * v_store, ggml_tensor * desc, int32_t il) const;
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;

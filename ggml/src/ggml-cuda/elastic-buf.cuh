@@ -8,6 +8,7 @@
 #include "common.cuh"
 
 struct ggml_cuda_elastic;
+size_t ggml_cuda_elastic_granularity(int physical_device);
 
 // reserve `size` bytes of virtual memory on `device` and map all of it; nullptr if VMM is not available or out of memory
 ggml_cuda_elastic * ggml_cuda_elastic_create(int device, int physical_device, size_t size, void ** base);
@@ -25,3 +26,8 @@ bool   ggml_cuda_elastic_set_ranges(ggml_cuda_elastic * e, const size_t * off, c
         void (*sync_fn)(void *) = nullptr, void * sync_user = nullptr);
 size_t ggml_cuda_elastic_mapped(const ggml_cuda_elastic * e);
 size_t ggml_cuda_elastic_page(const ggml_cuda_elastic * e);
+// Number of contiguous mapped pages starting at `byte_off` within `[byte_off, byte_off + nbytes)`.
+size_t ggml_cuda_elastic_mapped_prefix(const ggml_cuda_elastic * e, size_t byte_off, size_t nbytes);
+bool ggml_cuda_elastic_alias(ggml_cuda_elastic * e, size_t src, size_t dst, size_t size);
+bool ggml_cuda_elastic_detach(ggml_cuda_elastic * e, size_t offset, size_t size);
+void ggml_cuda_elastic_fail_next(ggml_cuda_elastic * e, int alias_pages, bool detach);

@@ -61,6 +61,7 @@ public:
     using uploader = std::function<bool(const std::vector<copy_op> &)>;
     bool   resume(const uploader & up = nullptr);
     bool   suspended() const;
+    bool   elastic_capable() const; // true if elastic VMM banks are active or configured for resume()
     // fork (PLOAN, LLAMA_INK_PLOAN=1): like suspend(), but the first slots of each bank (about keep_bytes in all) stay
     // mapped with their experts (VMM banks, one device; else a full suspend). Returns the bytes freed. resume() then
     // maps the rest again and uploads only the slots that were dropped; suspend() frees the kept slots too.

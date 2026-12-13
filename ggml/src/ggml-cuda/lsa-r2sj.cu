@@ -642,7 +642,8 @@ void ggml_cuda_lsa_r2_sj(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         n_kv, n_ch, H, H_kv, g, T, scale);
     CUDA_CHECK(cudaGetLastError());
 
-    ggml_cuda_lsa_r2m_finish(ctx, part.get(), p_ch.get(), mp, (float *) dst->data, n_kv, n_ch, LSA_R2SJ_G, H, T);
+    const float masked_val = ggml_get_op_params_i32(dst, 5) != 0 ? 0.0f : -1e30f;
+    ggml_cuda_lsa_r2m_finish(ctx, part.get(), p_ch.get(), mp, (float *) dst->data, n_kv, n_ch, LSA_R2SJ_G, H, T, masked_val);
 }
 
 #else

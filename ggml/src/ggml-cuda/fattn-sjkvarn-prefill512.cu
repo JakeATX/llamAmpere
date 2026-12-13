@@ -8,6 +8,7 @@
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn.cuh"
+#include "qsa-resident.cuh"
 #include "fattn-sjkvarn-prefill512.cuh"
 
 #include <algorithm>
@@ -48,6 +49,7 @@ static sj_pf512_plan sj_pf512_make_plan(const int cc, const ggml_tensor * dst) {
     const ggml_tensor * V = dst->src[2];
     const int n_kv = ggml_get_op_params_i32(dst, 6);
     if (!ggml_cuda_sj_pf512_enabled() || !ampere_mma_available(cc) || dst->src[5] == nullptr || dst->src[6] == nullptr ||
+            (dst->src[5]->buffer != nullptr && ggml_cuda_qsa_resident_is_buft(ggml_backend_buffer_get_type(dst->src[5]->buffer))) ||
             ggml_flash_attn_ext_get_lse(dst) != nullptr ||
             ggml_get_op_params_i32(dst, 5) != ((4 << 8) | 4) ||
             ggml_get_op_params_i32(dst, 7) == GGML_TYPE_I16 || ggml_get_op_params_i32(dst, 7) == GGML_TYPE_TURBO4_0 ||

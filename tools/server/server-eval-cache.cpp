@@ -215,7 +215,7 @@ static bool evc_parse(const std::string & file, uint64_t key_hash, const std::st
         int64_t n = 0;
         int32_t pmin = 0;
         int32_t pmax = 0;
-        if (!r.val(n) || !r.val(pmin) || !r.val(pmax) || !r.blob(c.data_tgt) || !r.blob(c.data_dft) || !r.blob(c.data_spec)) {
+        if (!r.val(n) || !r.val(pmin) || !r.val(pmax) || !r.blob(c.data_tgt.overwrite()) || !r.blob(c.data_dft.overwrite()) || !r.blob(c.data_spec)) {
             err = file + " has a truncated checkpoint";
             return false;
         }
@@ -620,8 +620,8 @@ bool server_eval_cache::add(const llama_tokens & tokens, const std::list<common_
         put(&n, sizeof(n));
         put(&pmin, sizeof(pmin));
         put(&pmax, sizeof(pmax));
-        put_blob(c.data_tgt);
-        put_blob(c.data_dft);
+        put_blob(c.data_tgt.read());
+        put_blob(c.data_dft.read());
         put_blob(c.data_spec);
     }
     put_blob(spec);

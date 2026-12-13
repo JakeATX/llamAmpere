@@ -24,7 +24,22 @@
 #include "qsa-resident.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
+
+// SJKV128-PF GGML_CUDA_INK_SJ_D128_GQA=1 (opt-in, default off): the D = 128 MMA attention of each head group runs the GQA
+// variants of the same kernel (ncols2 = 8, 4 or 2, the largest that divides g; 64 columns per tile either way) instead of
+// ncols2 = 1. Total K/V reads per plane do not change (same tile count); what changes is the loader: ncols2 >= 2 takes the
+// two-stage cp.async K/V preload (fattn-mma-f16.cuh), ncols2 = 1 loads synchronously, and the mask tiles get smaller. Same
+// math; the expected gain is a pipelining one, to be measured. The stock selector's guards apply: broadcast mask (ne[2] == 1),
+// 16-byte strides on Q/K/V/mask, n_kv a multiple of FATTN_KQ_STRIDE; otherwise ncols2 = 1.
+static bool ink_sj_d128_gqa_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_CUDA_INK_SJ_D128_GQA");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
 
 static bool ink_sj_d128_enabled() {
     static const bool on = [] {
@@ -38,7 +53,8 @@ static bool ink_sj_d128_enabled() {
 // (4/4 body records, sink / ring rows), then each row is rotated back in shared memory and written as f16.
 // kunrot (LLAMA_INKKV_KUNROT, ggml-inksj.h): the cache holds K in the head basis already, so K rows are stored as read
 // (no K un-rotate pass); V rows are rotated back as always.
-template <bool kunrot>
+// vunrot = false (SJKV128 basis128, ggml-inksjd128.h): V rows are stored as read too (the cache basis is per half)
+template <bool kunrot, bool vunrot>
 static __global__ void k_ink_sj_d128_expand(
         const char * K, const char * V, const char * body, const int32_t * desc,
         const size_t k_row_stride, const size_t k_head_stride,
@@ -110,7 +126,7 @@ static __global__ void k_ink_sj_d128_expand(
         __syncthreads();
         flash_attn_ext_sj_kvarn_load_tile<D2, false, rows, 256, D2, false, true>(rec, token, kv, tile, rows);
         __syncthreads();
-        unrotate_store(V_out, true);
+        unrotate_store(V_out, vunrot);
     } else {
         const int visible_end = desc[GGML_SJKVARN_DESC_N];
         static_assert(D2 % 32 == 0, "fattn_sj_kvarn_ring_pair_warp: warp-uniform rows");
@@ -145,7 +161,9 @@ static __global__ void k_ink_sj_d128_expand(
                 const float2 f = __half22float2(tile_v[r*D2 + 4*lane + j]);
                 x[2*j] = f.x; x[2*j + 1] = f.y;
             }
-            sj_kvarn_rot256_row8(x, lane);
+            if (vunrot) {
+                sj_kvarn_rot256_row8(x, lane);
+            }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 V_out[lane_offset + (size_t) r*64 + j] = __floats2half2_rn(x[2*j], x[2*j + 1]);
@@ -286,8 +304,13 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     // expand; the output rotation follows rot as before. The direct route decodes K itself (rotated basis): not used.
     // Unfused KUNROT nodes (GGML_SJKVARN_FUSED_ROT off) carry the D128 K-plain bit instead (ggml-inksjd128.h): same
     // handling, the graph un-rotates the output (rot).
-    const bool kunrot = ggml_flash_attn_ext_is_sj_kunrot(dst) || ggml_flash_attn_ext_is_ink_sj_d128_kplain(dst);
+    // SJKV128 basis128 (unfused nodes only): Q, K and V share the cache basis per 128-wide half, nothing is rotated here
+    // and the graph un-rotates the output with its 128-point transform
+    const bool basis128 = ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst);
+    GGML_ASSERT(!basis128 || rot);
+    const bool kunrot = ggml_flash_attn_ext_is_sj_kunrot(dst) || ggml_flash_attn_ext_is_ink_sj_d128_kplain(dst) || basis128;
     const bool qrot   = rot && !kunrot;
+    const bool orot   = rot && !basis128;
     cudaStream_t stream = ctx.stream();
 
     // K/V of G packed heads at a time (2G 128-wide planes, n_kv KiB per packed head for K + V): the generic route's
@@ -330,6 +353,14 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         --G;
     }
     if (G < 1) {
+        // SJKV128-PF diagnostic: the long-context cliff (one packed head's full-length f16 K/V does not fit the reserve or
+        // the pool cap, so the node leaves this route); once per log epoch
+        static std::atomic<int> told{-1};
+        if (ggml_log_once(told)) {
+            GGML_LOG_WARN("[INKSJD128] declined at n_kv %d, T %d: one packed head's K/V %.1f MiB, reserve %.1f MiB, pool cap %.0f MiB "
+                "(Q/O %.1f MiB) -> generic D 256 route\n", n_kv, T, kv_head_bytes/1048576.0, avail_r/1048576.0,
+                pool_cap/1048576.0, pool_bytes_for(1, true, false)/1048576.0);
+        }
         return false; // keep the VMM pool bounded: the generic route
     }
     const bool reserved = !direct && reserved_ref;
@@ -359,13 +390,21 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         CUDA_CHECK(cudaGetLastError());
     }
 
+    // the stock ncols2 selector's guards (fattn.cu ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2): broadcast mask, 16-byte
+    // strides on Q (Qu: 512-byte rows), the expanded K/V (256-byte rows) and the mask, n_kv a multiple of FATTN_KQ_STRIDE
+    bool gqa_ok = ink_sj_d128_gqa_enabled() && !mpk && mask->ne[2] == 1 && n_kv % FATTN_KQ_STRIDE == 0;
+    for (int i = 1; gqa_ok && i < GGML_MAX_DIMS; ++i) {
+        gqa_ok = mask->nb[i] % 16 == 0;
+    }
+    int tile_share = 1; // what the last group ran: 1/2/4/8 = MMA ncols2, 0 = int8 Q.K, -1 = INKGQA, -2 = direct
     for (int hp0 = 0; hp0 < P; hp0 += G) {
         const int Gc = std::min(G, P - hp0);
         const int h0 = 2*g*hp0;
         const int Hg = 2*g*Gc;
         if (!direct) {
             const ggml_cuda_kernel_launch_params lp(dim3(n_kv/16, Gc, 1), dim3(32, 8, 1), 2*16*128*sizeof(half2), stream);
-            ggml_cuda_kernel_launch(kunrot ? k_ink_sj_d128_expand<true> : k_ink_sj_d128_expand<false>, lp,
+            ggml_cuda_kernel_launch(basis128 ? k_ink_sj_d128_expand<true, false> :
+                kunrot ? k_ink_sj_d128_expand<true, true> : k_ink_sj_d128_expand<false, true>, lp,
                 (const char *) K->data, (const char *) V->data, body, (const int32_t *) dst->src[6]->data,
                 K->nb[1], K->nb[2], V->nb[1], V->nb[2], (half2 *) Ks, (half2 *) Vs, n_kv, hp0,
                 (const char *) mask->data, mask->nb[1], T);
@@ -436,20 +475,34 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             job.sinks = snk ? (const float *) ((const char *) snk->data + (size_t) h0*snk->nb[0]) : nullptr;
             job.O = Ou; job.lse = Lg;
             ggml_cuda_inkgqa_direct_run(ctx, job);
+            tile_share = -2;
         } else if (!ggml_cuda_inkgqa_fa_try(ctx, &out)) { // [INKGQA] GGML_CUDA_INKGQA_FAR=1: one K/V tile per 3 q heads
             GGML_ASSERT(!mpk && "INKGQA declined a packed-mask D128 group");
             // [I8X] opt-in (GGML_CUDA_FA_I8QK_F16=1): int8 Q.K on the group's expanded f16 K/V; INKGQA keeps priority
             if (try_i8qk && ggml_cuda_fattn_i8qk_applies_f16kv(cc, &out)) {
                 ggml_cuda_flash_attn_ext_i8qk(ctx, &out, 0, 2*Gc, kq_ws, nullptr);
+                tile_share = 0; // int8 Q.K branch
+            } else if (gqa_ok && g % 8 == 0) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 8>(ctx, &out);
+                tile_share = 8;
+            } else if (gqa_ok && g % 4 == 0) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 16, 4>(ctx, &out);
+                tile_share = 4;
+            } else if (gqa_ok && g % 2 == 0) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 32, 2>(ctx, &out);
+                tile_share = 2;
             } else {
                 ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 64, 1>(ctx, &out);
+                tile_share = 1;
             }
+        } else {
+            tile_share = -1; // INKGQA
         }
 
         const int64_t rows_o = (int64_t) T*Hg;
         const dim3 grid((unsigned) ((rows_o + 7)/8));
         float * lse_dst = lse ? (float *) lse->data : nullptr;
-        if (rot) {
+        if (orot) {
             k_ink_sj_d128_out<true><<<grid, dim3(32, 8, 1), 0, stream>>>(Ou, (char *) dst->data, T, n_head, g, dst->nb[1], dst->nb[2],
                 h0, Hg, Lg, lse_dst);
         } else {
@@ -458,10 +511,13 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         }
         CUDA_CHECK(cudaGetLastError());
     }
-    static bool noted = false;
-    if (!noted) {
-        noted = true;
-        GGML_LOG_WARN("[INKSJD128] packed D128 SJ-KVaRN prefill: %d packed heads x 2 at D 128 (GQA %d), T %d, n_kv %d, %s rotation, KV %s, %d heads per group%s\n", P, g, T, n_kv, rot ? "graph" : "fused", direct ? "direct" : reserved ? "reserved" : "pool", G, kunrot ? ", K un-rotated (KUNROT)" : "");
+    // once per log epoch (a muted fit probe no longer uses the line up), and again whenever the attention branch changes
+    static std::atomic<int> noted{-1};
+    static std::atomic<int> noted_share{-100};
+    const bool new_epoch = ggml_log_once(noted);
+    if (noted_share.exchange(tile_share) != tile_share || new_epoch) {
+        GGML_LOG_WARN("[INKSJD128] packed D128 SJ-KVaRN prefill: %d packed heads x 2 at D 128 (GQA %d), T %d, n_kv %d, %s rotation, KV %s, %d heads per group%s, attention branch %d (1/2/4/8 = MMA ncols2, 0 = int8 Q.K, -1 = INKGQA, -2 = direct)\n", P, g, T, n_kv, basis128 ? "graph 128-point" : rot ? "graph" : "fused", direct ? "direct" : reserved ? "reserved" : "pool", G, basis128 ? "" : kunrot ? ", K un-rotated (KUNROT)" : "",
+            tile_share);
     }
     return true;
 }

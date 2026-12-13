@@ -128,7 +128,18 @@ static uint32_t spec_gguf_get_uint(const gguf_context * ctx, const std::string &
 // general.architecture and the number of MTP (nextn) layers of a GGUF model, header only (no tensor data)
 // n_nextn is 0 when the MTP block is declared but its tensors are not in the model files (e.g. a head shipped as a
 // separate sidecar), so that the family default never asks the loader for tensors that are not there
-static bool common_speculative_read_arch_nextn(const std::string & path, std::string & arch, uint32_t & n_nextn) {
+struct spec_target_meta_info {
+    uint32_t n_embd         = 0;
+    uint32_t n_block        = 0;
+    bool     has_expert_key = false;
+    uint32_t n_expert       = 0;
+};
+
+static bool common_speculative_read_arch_nextn(
+        const std::string & path,
+        std::string & arch,
+        uint32_t & n_nextn,
+        spec_target_meta_info * out_info = nullptr) {
     const struct gguf_init_params gguf_params = {
         /* .no_alloc = */ true,
         /* .ctx      = */ nullptr,
@@ -146,6 +157,16 @@ static bool common_speculative_read_arch_nextn(const std::string & path, std::st
 
     arch    = gguf_get_val_str(ctx.get(), arch_id);
     n_nextn = spec_gguf_get_uint(ctx.get(), arch + ".nextn_predict_layers");
+    if (out_info != nullptr) {
+        *out_info = {};
+        out_info->n_embd  = spec_gguf_get_uint(ctx.get(), arch + ".embedding_length");
+        out_info->n_block = spec_gguf_get_uint(ctx.get(), arch + ".block_count");
+        const int64_t exp_id = gguf_find_key(ctx.get(), (arch + ".expert_count").c_str());
+        if (exp_id >= 0) {
+            out_info->has_expert_key = true;
+            out_info->n_expert       = spec_gguf_get_uint(ctx.get(), arch + ".expert_count");
+        }
+    }
     if (n_nextn == 0) {
         return true;
     }
@@ -273,11 +294,33 @@ static void common_speculative_apply_file_default(common_params & params, const 
         LOG_WRN("speculative: arch table drafter type '%s' for %s is unknown, no drafter\n", row.type.c_str(), arch.c_str());
         return;
     }
+    // NANBEIGE auto drafter (Jake 12-10): a row with a kill switch is off with <kill_env>=0; a single-slot row only at -np 1
+    if (common_arch_spec_default_killed(row)) {
+        LOG_INF("speculative: %s drafter %s not applied: %s=0 (drafting off)\n", arch.c_str(), row.model.c_str(), row.kill_env.c_str());
+        return;
+    }
+    if (row.same_shape && !common_arch_model_matches_shape(arch, params.model.path)) {
+        LOG_INF("speculative: %s drafter %s not applied: the model is not the size the table row was measured on "
+                "(pass -md <file> for its own drafter)\n", arch.c_str(), row.model.c_str());
+        return;
+    }
     const std::string file = common_arch_spec_default_file(row, params.model.path);
     const size_t min_mib = common_arch_min_gpu_total_mib(params);
     const char * why_not = nullptr;
+    if (!file.empty() && row.single_slot && params.n_parallel > 1) {
+        LOG_INF("speculative: %s drafter %s not applied: -np %d > 1 (one-slot default; drafting off)\n", arch.c_str(),
+                row.model.c_str(), params.n_parallel);
+        return;
+    }
     if (file.empty()) {
-        why_not = "the drafter file is not beside the model";
+        std::string names = row.model;
+        for (const auto & alt : row.model_alt) {
+            names += ", " + alt;
+        }
+        const std::string dir = std::filesystem::path(params.model.path).parent_path().string();
+        LOG_INF("speculative: no %s drafter file found next to the model (looked in %s for %s): drafting is off; put the "
+                "drafter file there or pass -md <file>\n", arch.c_str(), dir.empty() ? "." : dir.c_str(), names.c_str());
+        return;
     } else if (params.n_gpu_layers == 0 || params.n_cpu_moe_auto ||
             (!params.tensor_buft_overrides.empty() && params.tensor_buft_overrides[0].pattern != nullptr)) {
         // (arg.cpp pads tensor_buft_overrides with null entries for the fit: only a real pattern counts)
@@ -315,6 +358,26 @@ static void common_speculative_apply_file_default(common_params & params, const 
             spec.draft.n_gpu_layers, spec.draft.n_ubatch,
             spec.draft.cache_type_k == GGML_TYPE_COUNT ? "trunk" : ggml_type_name(spec.draft.cache_type_k),
             spec.draft.cache_type_v == GGML_TYPE_COUNT ? "trunk" : ggml_type_name(spec.draft.cache_type_v), spec.draft.n_max);
+}
+
+static bool spec_is_embedding_mode(const common_params & params);
+
+// NANBEIGE AUTODRAFT: true when the arch table's single-slot file drafter (non-preset row) would load for this run at one
+// slot: no drafting chosen, arch defaults on, kill switch not 0, file beside the model, whole model on the GPU, card line
+// met. llama-server uses it so the one-slot default comes only with the drafter (else the auto slot count stays).
+bool common_speculative_file_default_will_load(const common_params & params, const std::string & arch) {
+    const auto & spec = params.speculative;
+    common_arch_spec_default row;
+    if (params.model.path.empty() || spec_is_embedding_mode(params) || !common_speculative_family_default_allowed(spec) ||
+            !common_arch_spec_default_get(arch, row) || !row.preset.empty() || !row.single_slot ||
+            common_arch_spec_default_killed(row) || common_arch_spec_default_file(row, params.model.path).empty()) {
+        return false;
+    }
+    if (params.n_gpu_layers == 0 || params.n_cpu_moe_auto ||
+            (!params.tensor_buft_overrides.empty() && params.tensor_buft_overrides[0].pattern != nullptr)) {
+        return false;
+    }
+    return common_arch_min_gpu_total_mib(params) >= row.min_gpu_mib;
 }
 
 // A card preset whose arch row names a file drafter (24dense: DSpine b16 beside the model, opt-in with
@@ -414,6 +477,11 @@ static bool spec_env_is_off(const char * name) {
     return v == "0" || v == "off" || v == "false" || v == "no";
 }
 
+static bool spec_env_is_on(const char * name) {
+    const char * e = std::getenv(name);
+    return e != nullptr && e[0] != '\0' && !spec_env_is_off(name);
+}
+
 static bool spec_is_embedding_mode(const common_params & params) {
     return params.embedding ||
            (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE);
@@ -461,7 +529,10 @@ bool common_speculative_qwen4_dflash2_killed() {
     return spec_env_is_off("LLAMA_QWEN4_DFLASH2");
 }
 
-static bool spec_is_valid_dflash2_gguf(const std::string & path, int32_t * out_block_size) {
+static bool spec_is_valid_dflash2_gguf(
+        const std::string & path,
+        int32_t * out_block_size,
+        const spec_target_meta_info * target_info = nullptr) {
     const struct gguf_init_params gp = {
         /* .no_alloc = */ true,
         /* .ctx      = */ nullptr,
@@ -483,6 +554,39 @@ static bool spec_is_valid_dflash2_gguf(const std::string & path, int32_t * out_b
     if (gguf_find_tensor(ctx.get(), "markov_w1.weight") >= 0) {
         return false;
     }
+    const int64_t tl_id = gguf_find_key(ctx.get(), "dflash.target_layers");
+    if (tl_id < 0 || gguf_get_kv_type(ctx.get(), tl_id) != GGUF_TYPE_ARRAY) {
+        return false;
+    }
+    const size_t n_tl = gguf_get_arr_n(ctx.get(), tl_id);
+    const gguf_type et = gguf_get_arr_type(ctx.get(), tl_id);
+    if (n_tl == 0 || (et != GGUF_TYPE_UINT32 && et != GGUF_TYPE_INT32)) {
+        return false;
+    }
+    const uint32_t df_trunk_layers = target_info != nullptr ? target_info->n_block : 0;
+    for (size_t k = 0; k < n_tl; ++k) {
+        const int64_t lid = (et == GGUF_TYPE_UINT32)
+            ? (int64_t) static_cast<const uint32_t *>(gguf_get_arr_data(ctx.get(), tl_id))[k]
+            : (int64_t) static_cast<const int32_t *>(gguf_get_arr_data(ctx.get(), tl_id))[k];
+        if (lid < 0 || (df_trunk_layers > 0 && (uint64_t) lid > df_trunk_layers)) {
+            return false;
+        }
+    }
+    if (target_info != nullptr) {
+        const uint32_t df_embd = spec_gguf_get_uint(ctx.get(), "dflash.embedding_length");
+        if (target_info->n_embd > 0 && (df_embd == 0 || df_embd != target_info->n_embd)) {
+            return false;
+        }
+        if (target_info->n_expert == 0) {
+            const std::string fname = std::filesystem::path(path).filename().string();
+            const int64_t bm_id = gguf_find_key(ctx.get(), "general.base_model.0.name");
+            const std::string bm = (bm_id >= 0 && gguf_get_kv_type(ctx.get(), bm_id) == GGUF_TYPE_STRING)
+                ? gguf_get_val_str(ctx.get(), bm_id) : "";
+            if (fname.find("35B-A3B") != std::string::npos || bm.find("A3B") != std::string::npos) {
+                return false;
+            }
+        }
+    }
     if (out_block_size != nullptr) {
         const uint32_t bs = spec_gguf_get_uint(ctx.get(), "dflash.block_size");
         *out_block_size = bs >= 2 ? (int32_t) bs : 8;
@@ -490,7 +594,10 @@ static bool spec_is_valid_dflash2_gguf(const std::string & path, int32_t * out_b
     return true;
 }
 
-std::string common_speculative_find_qwen4_dflash2_companion(const std::string & model_path, int32_t * out_block_size) {
+static std::string common_speculative_find_qwen4_dflash2_companion_impl(
+        const std::string & model_path,
+        int32_t * out_block_size,
+        const spec_target_meta_info * target_info) {
     if (model_path.empty()) {
         return {};
     }
@@ -507,7 +614,7 @@ std::string common_speculative_find_qwen4_dflash2_companion(const std::string & 
     };
     for (const char * name : k_preferred) {
         const std::string cand = (dir / name).string();
-        if (std::filesystem::is_regular_file(cand, ec) && spec_is_valid_dflash2_gguf(cand, out_block_size)) {
+        if (std::filesystem::is_regular_file(cand, ec) && spec_is_valid_dflash2_gguf(cand, out_block_size, target_info)) {
             return cand;
         }
     }
@@ -528,11 +635,35 @@ std::string common_speculative_find_qwen4_dflash2_companion(const std::string & 
     }
     std::sort(matches.begin(), matches.end());
     for (const std::string & cand : matches) {
-        if (spec_is_valid_dflash2_gguf(cand, out_block_size)) {
+        if (spec_is_valid_dflash2_gguf(cand, out_block_size, target_info)) {
             return cand;
         }
     }
     return {};
+}
+
+std::string common_speculative_find_qwen4_dflash2_companion(const std::string & model_path, int32_t * out_block_size) {
+    spec_target_meta_info target_info;
+    std::string arch;
+    uint32_t n_nextn = 0;
+    const spec_target_meta_info * info_ptr = common_speculative_read_arch_nextn(model_path, arch, n_nextn, &target_info)
+        ? &target_info : nullptr;
+    return common_speculative_find_qwen4_dflash2_companion_impl(model_path, out_block_size, info_ptr);
+}
+
+// LLAMA_QWEN4_MTP_CTX_MAX: unset = 163840, 0 = off, invalid = off with a warning (MTPSHORT and MTPUB share it)
+static long long qwen4_mtp_ctx_max() {
+    const char * e = std::getenv("LLAMA_QWEN4_MTP_CTX_MAX");
+    long long lim = 163840;
+    if (e && *e) {
+        char * end = nullptr;
+        lim = std::strtoll(e, &end, 10);
+        if (!end || *end != '\0' || lim < 0) {
+            LOG_WRN("speculative: invalid LLAMA_QWEN4_MTP_CTX_MAX='%s' (expected an integer >= 0); MTPSHORT and MTPUB off\n", e);
+            lim = 0;
+        }
+    }
+    return lim;
 }
 
 bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint32_t n_nextn, size_t min_gpu_mib, size_t n_target_gpus) {
@@ -563,21 +694,113 @@ bool common_speculative_apply_qwen4_dflash2_default(common_params & params, uint
         return false;
     }
     const size_t gpu_count = n_target_gpus > 0 ? n_target_gpus : common_arch_target_gpu_count(params);
-    if (gpu_count > 1) {
-        LOG_INF("speculative: Qwen4 DFlash 2 auto-default skipped (multi-GPU split across %zu devices); using built-in MTP\n",
-                gpu_count);
+    // MCARD083 flag-off: a target split over >1 GPU keeps built-in MTP unless LLAMA_QWEN4_DFLASH2_MULTIGPU=1
+    // (DFlash 2 on a secondary card under -sm tensor/layer is not gated yet)
+    if (gpu_count > 1 && !spec_env_is_on("LLAMA_QWEN4_DFLASH2_MULTIGPU")) {
+        LOG_INF("speculative: Qwen4 DFlash 2 auto-default skipped (multi-GPU split across %zu devices; "
+                "LLAMA_QWEN4_DFLASH2_MULTIGPU=1 opts in); using built-in MTP\n", gpu_count);
         return false;
     }
     if (min_gpu_mib < 23552) {
-        LOG_INF("speculative: Qwen4 DFlash 2 auto-default skipped (smallest GPU %zu MiB < 23552 MiB); using built-in MTP\n",
-                min_gpu_mib);
+        LOG_INF("speculative: Qwen4 DFlash 2 auto-default skipped (smallest GPU %zu MiB < 23552 MiB across %zu GPU(s)); using built-in MTP\n",
+                min_gpu_mib, gpu_count);
         return false;
     }
     int32_t block_size = 8;
     const std::string companion = common_speculative_find_qwen4_dflash2_companion(params.model.path, &block_size);
     if (companion.empty()) {
         LOG_INF("speculative: no Qwen4 DFlash 2 companion beside model; using built-in MTP\n");
+        // fork A3B083 MTPUB (default ON, COORD GO 12-11): the same ub 4096 ceiling as MTPSHORT for an auto-picked 1-slot
+        // built-in MTP run (any qwen4exp file with an MTP head; runs that return earlier, e.g. LLAMA_QWEN4_DFLASH2=0, an
+        // explicit --spec-type, no -c or a multi-GPU split, keep the small-card cap)
+        // whose slot context is <= LLAMA_QWEN4_MTP_CTX_MAX on a 24 GB-class card, so prompt speed no longer depends on
+        // whether the DFlash 2 file sits beside the model (G23, HOME 3090 Ti 350 W, MIX/q88 100K: model-only dir ub 2048
+        // vs MTPSHORT ub 4096, prefill ~+9%). LLAMA_QWEN4_MTP_CTX_MAX=0 turns it off with MTPSHORT.
+        const long long lim = qwen4_mtp_ctx_max();
+        if (n_nextn > 0 && lim > 0 && params.n_ctx > 0 && (long long) params.n_ctx <= lim && min_gpu_mib < 30720 &&
+                params.replicas != 1) {
+            if (std::getenv("LLAMA_UB_SMALL_CARD_CAP") == nullptr) {
+#ifdef _WIN32
+                _putenv_s("LLAMA_UB_SMALL_CARD_CAP", "0");
+#else
+                setenv("LLAMA_UB_SMALL_CARD_CAP", "0", 0);
+#endif
+            }
+            LOG_INF("speculative: MTPUB sets LLAMA_UB_SMALL_CARD_CAP=0 unless set (named table exception, qwen4exp row "
+                    "env_exceptions): built-in MTP, slot context %d <= LLAMA_QWEN4_MTP_CTX_MAX %lld -> ub 4096 ceiling\n",
+                    params.n_ctx, lim);
+        }
         return false;
+    }
+    // fork A3B083 MTPSHORT (default ON, 24 GB class, limit 163,840): one slot whose slot context (-c) is <= the limit keeps the
+    // built-in MTP head + ub 4096 instead of loading the DFlash 2 companion. Sampling follows the MTP family default (strict
+    // mode-biased, Jake 12-10: the standard; --no-spec-mb-mtp = exact), the same as when no companion is present, so the mode
+    // no longer depends on whether the DFlash 2 file sits beside the model. Gates (exact MTP) vs v0.8.2.2, Qwen4-35B-A3B 24gb_hq, HOME 3090 Ti 350 W, 24 paths/arm, judged on
+    // arm means (type-stratified bootstrap 95% CI): q88 32K decode +6.24% [+1.4, +11.6] / prefill +5.91%; MIX 64K decode
+    // +1.88% (not significant) / prefill +5.74%; q88 100K at -c 131072 decode not slower (+5.07% [-0.3, +10.5]) / prefill
+    // +7.94% [+7.4, +8.4]; MIX 150K at -c 163840 (two runs, G15d / G15h) decode +3.36% [-1.2, +8.1] / +4.46% [+1.5, +7.7],
+    // prefill +5.74% [+4.6, +7.1] / +4.29% [+3.7, +4.9]. Above the limit DFlash 2 stays (MIX 200K at -c 212992: decode +7.59%
+    // [+4.2, +11.1] but prefill -4.58% [-5.1, -4.0], a trade, not gated). The drafter is picked at
+    // load, so the limit is on the slot context, not on each prompt; it also lifts the small-card ub 4096 -> 2048 cut
+    // (LLAMA_UB_SMALL_CARD_CAP=0 unless set). LLAMA_QWEN4_MTP_CTX_MAX: unset = 163840, 0 = off (kill switch, DFlash 2 as
+    // in v0.8.2.2), invalid = off with a warning; n_ctx 0 (model maximum) keeps DFlash 2. Scope: smallest GPU 23,552..30,719
+    // MiB (24 GB class, the only one gated); not in llama-server replica mode (each replica has replicas == 1 and its own
+    // share of -c and ub, never gated), nor with an explicit --replicas 1.
+    {
+        const long long lim = qwen4_mtp_ctx_max();
+        // gated on a 24 GB card only: larger cards keep DFlash 2 until they are measured
+        if (lim > 0 && params.n_ctx > 0 && (long long) params.n_ctx <= lim && min_gpu_mib < 30720 &&
+                params.replicas != 1) {
+            // sampling mode is left to the MTP family default (strict mode-biased unless --no-spec-mb-mtp), as in the
+            // no-companion path above
+            if (std::getenv("LLAMA_UB_SMALL_CARD_CAP") == nullptr) {
+#ifdef _WIN32
+                _putenv_s("LLAMA_UB_SMALL_CARD_CAP", "0");
+#else
+                setenv("LLAMA_UB_SMALL_CARD_CAP", "0", 0);
+#endif
+            }
+            LOG_INF("speculative: MTPSHORT sets LLAMA_UB_SMALL_CARD_CAP=0 unless set (named table exception, qwen4exp row "
+                    "env_exceptions): keeps the gated ub 4096 ceiling\n");
+            LOG_INF("speculative: MTPSHORT: slot context %d <= LLAMA_QWEN4_MTP_CTX_MAX %lld -> built-in MTP + ub 4096, %s sampling "
+                    "(DFlash 2 companion not loaded; LLAMA_QWEN4_MTP_CTX_MAX=0 keeps DFlash 2)\n", params.n_ctx, lim,
+                    !params.sampling.spec_lossy_explicit ? "MTP family default (mode-biased unless --no-spec-mb-mtp)" :
+                    params.sampling.spec_lossy ? "mode-biased (user)" : "exact (user)");
+            return false;
+        }
+    }
+    // fork A3B083 DF2UBCTX (flag-off): where DFlash 2 loads and the slot context is <= LLAMA_QWEN4_DF2_UB_CTX_MAX tokens, lift
+    // the small-card ub 4096 -> 2048 cut (LLAMA_UB_SMALL_CARD_CAP=0 unless set) and keep the drafter ubatch at 2048 (-ubd, unless
+    // given). 24 paths/arm vs v0.8.2.2 on a 3090 Ti, 24gb_hq: q88 100K decode +3.07% / prefill +3.18%; MIX 150K -1.20% / -1.15%,
+    // MIX 200K prefill -3.22%. With MTPSHORT on by default (MTP up to 163,840) this band is covered by MTP; DF2UBCTX only
+    // matters with LLAMA_QWEN4_MTP_CTX_MAX=0 or above the MTPSHORT limit, where its own data loses. Unset/0/invalid = off.
+    {
+        const char * e = std::getenv("LLAMA_QWEN4_DF2_UB_CTX_MAX");
+        long long lim = 0;
+        if (e && *e) {
+            char * end = nullptr;
+            lim = std::strtoll(e, &end, 10);
+            if (!end || *end != '\0' || lim < 0) {
+                LOG_WRN("speculative: invalid LLAMA_QWEN4_DF2_UB_CTX_MAX='%s' (expected an integer >= 0); DF2UBCTX off\n", e);
+                lim = 0;
+            }
+        }
+        if (lim > 0 && params.n_ctx > 0 && (long long) params.n_ctx <= lim) {
+            if (std::getenv("LLAMA_UB_SMALL_CARD_CAP") == nullptr) {
+#ifdef _WIN32
+                _putenv_s("LLAMA_UB_SMALL_CARD_CAP", "0");
+#else
+                setenv("LLAMA_UB_SMALL_CARD_CAP", "0", 0);
+#endif
+            }
+            if (spec.draft.n_ubatch == -1) {
+                spec.draft.n_ubatch = 2048;
+            }
+            LOG_INF("speculative: DF2UBCTX sets LLAMA_UB_SMALL_CARD_CAP=0 unless set (named table exception, qwen4exp row "
+                    "env_exceptions)\n");
+            LOG_INF("speculative: DF2UBCTX: slot context %d <= LLAMA_QWEN4_DF2_UB_CTX_MAX %lld -> ub 4096 kept, drafter ubatch %d\n",
+                    params.n_ctx, lim, spec.draft.n_ubatch);
+        }
     }
 
     spec.auto_qwen4_dflash2          = true;

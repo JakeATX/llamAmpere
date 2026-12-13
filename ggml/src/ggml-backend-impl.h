@@ -123,6 +123,17 @@ extern "C" {
             struct ggml_tensor * dst,
             size_t size);
     GGML_API void           ggml_backend_meta_upload_flush(ggml_backend_t meta_backend);
+    GGML_API bool           ggml_backend_meta_fill_prefix_mask(
+            ggml_backend_t meta_backend,
+            struct ggml_tensor * dst,
+            const int32_t * n_visible,
+            int64_t n_rows,
+            int64_t n_kv,
+            bool nk);
+    GGML_API struct ggml_tensor * ggml_backend_meta_mirrored_simple_tensor(
+            ggml_backend_t meta_backend,
+            struct ggml_tensor * tensor,
+            size_t index);
 
     //
     // Backend (stream)

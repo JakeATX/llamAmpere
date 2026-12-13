@@ -1,6 +1,7 @@
 #include "models.h"
 #include "ggml-tree1seq.h"
 #include "llama-impl.h"
+#include "llama-hydra.h"
 #include "llama-lsa.h"
 #include "llama-kv-cache.h"
 #include "llama-memory-recurrent.h"
@@ -490,7 +491,11 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
             if (!ml.get_tensor_meta(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", loop_n_phys).str().c_str())) {
                 throw std::runtime_error("qwen35 loop: nextn_predict_layers = 1 but the MTP block is missing");
             }
+            // weights on the MTP slot's device (slot n_phys is a pass slot placed with its core layer under -sm layer)
+            create_bid_from = loop_n_phys;
+            create_bid_to   = n_layer;
             load_block_mtp(loop_n_phys);
+            create_bid_from = create_bid_to = -1;
             layers[n_layer] = layers[loop_n_phys];
         }
     }
@@ -768,7 +773,45 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     };
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
+    int hydra_until = -1; // [HYDRA] layers below this were built by a data-parallel block
     for (int il : order) {
+        if (il < hydra_until) {
+            continue;
+        }
+        if (llama_hydra_dp_layer(model, il)) {
+            // a block of data-parallel layers: each card runs whole layers over the rows of its own sequences (llama-hydra.h).
+            // The side hooks of the layer loop (looped core, mixed-shape, LSA probes / J3) stay out of v1: refuse them
+            GGML_ASSERT(!loop && !hparams.mix_enabled && !j3_inp && !spec_probe && "HYDRA: looped / mixed-shape / LSA side hooks are not supported in a data-parallel block");
+            int il_end = il;
+            while (il_end < n_layer && llama_hydra_dp_layer(model, il_end)) {
+                il_end++;
+            }
+            res->t_layer_inp[il] = inpL; // the block's input; intermediate layers inside a DP block do not record t_layer_inp
+            for (int jl = il + 1; jl < il_end; ++jl) {
+                GGML_ASSERT(!cparams.embeddings_layer_inp[jl] && "HYDRA: layer input extraction inside a DP block is not supported");
+            }
+            inpL = build_hydra_block(inpL, il, il_end, inp->get_attn(), inp->get_recr(), inp_pos,
+                [&](ggml_tensor * x, int jl, llm_graph_input_attn_kv * sub_attn, llm_graph_input_rs * sub_rs, ggml_tensor * pos) -> ggml_tensor * {
+                    ggml_tensor * res_in = x;
+                    ggml_tensor * c = build_norm(x, layer_of(jl).attn_norm, nullptr, LLM_NORM_RMS, jl);
+                    cb(c, "attn_norm", jl);
+                    c = hparams.is_recr(jl) ? build_layer_attn_linear(sub_rs, c, jl) : build_layer_attn(sub_attn, c, pos, jl);
+                    c = ggml_add(ctx0, c, res_in);
+                    cb(c, "attn_residual", jl);
+                    ggml_tensor * ffn_res = c;
+                    ggml_tensor * pn = build_norm(c, layer_of(jl).attn_post_norm, nullptr, LLM_NORM_RMS, jl);
+                    cb(pn, "attn_post_norm", jl);
+                    c = build_layer_ffn(pn, jl);
+                    cb(c, "ffn_out", jl);
+                    c = ggml_add(ctx0, c, ffn_res);
+                    cb(c, "post_ffn", jl);
+                    c = build_cvec(c, jl);
+                    cb(c, "l_out", jl);
+                    return c;
+                });
+            hydra_until = il_end;
+            continue;
+        }
         if (loop) {
             const int cs = (int) qm.loop_start, ce = (int) qm.loop_end, nc = ce - cs, np = qm.loop_n_phys;
             const int T = (int) qm.loop_T;
@@ -821,7 +864,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         ggml_tensor * inpSA = inpL;
 
         if (!hparams.mix_enabled) {
-            cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
+            cur = build_norm(inpL, layer_of(il).attn_norm, nullptr, LLM_NORM_RMS, il);
             cb(cur, "attn_norm", il);
 
             ggml_build_forward_expand(gf, cur);
@@ -895,7 +938,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         ggml_tensor * ffn_residual = cur;
 
         // Post-attention norm
-        ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
+        ggml_tensor * attn_post_norm = build_norm(cur, layer_of(il).attn_post_norm, nullptr, LLM_NORM_RMS, il);
         cb(attn_post_norm, "attn_post_norm", il);
 
         // Dense FFN layer - without residual connection
@@ -1019,7 +1062,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_mix(
                       ggml_tensor * inp_pos,
                       ggml_tensor * inp_out_ids,
                               int   il) {
-    const auto & layer = model.layers[il];
+    const auto & layer = layer_of(il);
 
     const uint32_t mixer_kind = hparams.mixer_kind(il);
     const uint32_t mlp_kind   = hparams.mlp_kind(il);
@@ -1095,11 +1138,11 @@ ggml_tensor * llama_model_qwen35::graph::loop_lora_add(ggml_tensor * y, ggml_ten
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
                 ggml_tensor * input,
                         int   il) {
-    const int64_t n_seqs       = ubatch.n_seqs;
+    const int64_t n_seqs       = n_seqs_eff(); // [HYDRA] the sequences of the data-parallel pass
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
-    if (model.layers[il].wqkv_z) {
-        ggml_tensor * qkvz = build_lora_mm(model.layers[il].wqkv_z, input);
+    if (layer_of(il).wqkv_z) {
+        ggml_tensor * qkvz = build_lora_mm(layer_of(il).wqkv_z, input);
         cb(qkvz, "linear_attn_qkvz", il);
 
         const int64_t n_z   = hparams.ssm_d_state * hparams.ssm_dt_rank;
@@ -1114,14 +1157,14 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
         return { qkv_mixed, z };
     }
 
-    if (model.layers[il].wqkv_gate == nullptr) {
+    if (layer_of(il).wqkv_gate == nullptr) {
         // EXL3 fused [in_proj_qkv | in_proj_z]: one matmul, split by views
         const int64_t n_tok     = n_seq_tokens * n_seqs;
         const int64_t value_dim = hparams.ssm_d_state * hparams.ssm_dt_rank;
-        const int64_t conv_dim  = model.layers[il].wqkv->ne[1] - value_dim;
-        GGML_ASSERT(model.layers[il].wqkv_s == nullptr && model.layers[il].wqkv_gate_s == nullptr);
+        const int64_t conv_dim  = layer_of(il).wqkv->ne[1] - value_dim;
+        GGML_ASSERT(layer_of(il).wqkv_s == nullptr && layer_of(il).wqkv_gate_s == nullptr);
 
-        ggml_tensor * qkvz = build_lora_mm(model.layers[il].wqkv, input, nullptr);
+        ggml_tensor * qkvz = build_lora_mm(layer_of(il).wqkv, input, nullptr);
         cb(qkvz, "linear_attn_qkvz", il);
         const size_t es = ggml_element_size(qkvz);
 
@@ -1136,11 +1179,11 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
         return { qkv_mixed, z };
     }
 
-    ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
+    ggml_tensor * qkv_mixed = build_lora_mm(layer_of(il).wqkv, input, layer_of(il).wqkv_s);
     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
-    ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input, model.layers[il].wqkv_gate_s);
+    ggml_tensor * z = build_lora_mm(layer_of(il).wqkv_gate, input, layer_of(il).wqkv_gate_s);
     cb(z, "z", il);
 
     return { qkv_mixed, z };
@@ -1235,7 +1278,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     const int64_t n_head_l    = hparams.mix_enabled ? hparams.n_head(il)    : n_head;
     const int64_t n_head_kv_l = hparams.mix_enabled ? hparams.n_head_kv(il) : n_head_kv;
 
-    auto [Qcur_full0, Kcur0, Vcur0] = build_qkv(model.layers[il], cur,
+    auto [Qcur_full0, Kcur0, Vcur0] = build_qkv(layer_of(il), cur,
             dk + dv, n_head_l,
             dk,             n_head_kv_l,
             dv,             n_head_kv_l,
@@ -1254,12 +1297,12 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     cb(Qcur, "Qcur_reshaped", il);
 
     // Apply Q normalization
-    Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
+    Qcur = build_norm(Qcur, layer_of(il).attn_q_norm, nullptr, LLM_NORM_RMS, il);
     cb(Qcur, "Qcur_normed", il);
 
     // Apply K normalization
     Kcur = ggml_reshape_3d(ctx0, Kcur, dk, n_head_kv_l, n_tokens);
-    Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+    Kcur = build_norm(Kcur, layer_of(il).attn_k_norm, nullptr, LLM_NORM_RMS, il);
     cb(Kcur, "Kcur_normed", il);
 
     ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, dv, n_head_l, n_tokens,
@@ -1282,11 +1325,11 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     // Uneven GQA groups (a mixed-shape model whose kept query heads are not the same count for every KV group): attention
     // broadcasts KV head g over query heads [g*m, (g+1)*m), so every group is padded to the largest group size m. The
     // padded slots repeat a real head of their group and their outputs are dropped again after attention.
-    const bool padded_q = model.layers[il].attn_q_pad_idx != nullptr;
+    const bool padded_q = layer_of(il).attn_q_pad_idx != nullptr;
     GGML_ASSERT(padded_q || n_head_l % n_head_kv_l == 0);
     if (padded_q) {
-        GGML_ASSERT(model.layers[il].attn_q_inv_idx != nullptr);
-        Qcur = qwen35_mix_gather_heads(ctx0, ggml_reshape_4d(ctx0, Qcur, dk, n_head_l, n_tokens, 1), model.layers[il].attn_q_pad_idx);
+        GGML_ASSERT(layer_of(il).attn_q_inv_idx != nullptr);
+        Qcur = qwen35_mix_gather_heads(ctx0, ggml_reshape_4d(ctx0, Qcur, dk, n_head_l, n_tokens, 1), layer_of(il).attn_q_pad_idx);
         Qcur = ggml_reshape_3d(ctx0, Qcur, dk, Qcur->ne[1], n_tokens);
         cb(Qcur, "Qcur_padded", il);
     }
@@ -1315,7 +1358,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
 
     if (padded_q) {
         cur = ggml_reshape_4d(ctx0, cur, dv, cur->ne[0] / dv, n_tokens, 1);
-        cur = qwen35_mix_gather_heads(ctx0, cur, model.layers[il].attn_q_inv_idx);
+        cur = qwen35_mix_gather_heads(ctx0, cur, layer_of(il).attn_q_inv_idx);
         cur = ggml_reshape_2d(ctx0, cur, dv * n_head_l, n_tokens);
         cb(cur, "attn_unpadded", il);
     }
@@ -1327,7 +1370,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     cb(cur, "attn_gated", il);
 
     ggml_tensor * o_in = cur;
-    cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+    cur = build_lora_mm(layer_of(il).wo, cur, layer_of(il).wo_s);
     cur = loop_lora_add(cur, o_in, LOOPQ_O, il);
     cb(cur, "attn_output", il);
 
@@ -1342,7 +1385,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
     // a mixed-shape pruned model cuts value heads per layer (the key heads are never cut)
     const int64_t d_inner      = hparams.ssm_d_inner_l(il);
-    const int64_t n_seqs       = ubatch.n_seqs;
+    const int64_t n_seqs       = n_seqs_eff(); // [HYDRA] the sequences of the data-parallel pass
     const int64_t head_k_dim   = hparams.ssm_k_dim_l(il);
     const int64_t num_k_heads  = hparams.ssm_k_heads_l(il);
     const int64_t num_v_heads  = hparams.mix_enabled ? hparams.mix_ssm_v_heads[il] : hparams.ssm_dt_rank;
@@ -1352,7 +1395,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
     GGML_ASSERT(n_seqs != 0);
     GGML_ASSERT(ubatch.equal_seqs());
-    GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
+    GGML_ASSERT(n_tokens == n_seq_tokens * n_seqs);
 
     // Input projections
     auto qkvz = build_qkvz(cur, il);
@@ -1361,8 +1404,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
     ggml_tensor * beta  = nullptr;
     ggml_tensor * alpha = nullptr;
-    if (model.layers[il].ssm_beta_alpha_cat) {
-        ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
+    if (layer_of(il).ssm_beta_alpha_cat) {
+        ggml_tensor * ba = build_lora_mm(layer_of(il).ssm_beta_alpha_cat, cur);
         cb(ba, "beta_alpha", il);
 
         beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
@@ -1370,7 +1413,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
         alpha = ggml_view_3d(ctx0, ba, num_v_heads, n_seq_tokens, n_seqs,
                 ba->nb[1], ba->nb[1] * n_seq_tokens, ggml_row_size(ba->type, num_v_heads));
     } else {
-        beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
+        beta = build_lora_mm(layer_of(il).ssm_beta, cur, layer_of(il).ssm_beta_s);
         beta = loop_lora_add(beta, cur, LOOPQ_BETA, il);
         beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
     }
@@ -1379,18 +1422,18 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
 
-    if (!model.layers[il].ssm_beta_alpha_cat) {   // separate tensors: same node order as before the v1.0 merge
-        alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+    if (!layer_of(il).ssm_beta_alpha_cat) {   // separate tensors: same node order as before the v1.0 merge
+        alpha = build_lora_mm(layer_of(il).ssm_alpha, cur, layer_of(il).ssm_alpha_s);
         alpha = loop_lora_add(alpha, cur, LOOPQ_ALPHA, il);
         alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
     }
     cb(alpha, "alpha", il);
 
-    ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, model.layers[il].ssm_dt);
+    ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, layer_of(il).ssm_dt);
     ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
     cb(alpha_softplus, "a_softplus", il);
 
-    ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, model.layers[il].ssm_a);  // -A_log.exp() * softplus
+    ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, layer_of(il).ssm_a);  // -A_log.exp() * softplus
     cb(gate, "gate", il);
 
     gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
@@ -1398,7 +1441,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
 
-    ggml_tensor * conv_kernel      = model.layers[il].ssm_conv1d;
+    ggml_tensor * conv_kernel      = layer_of(il).ssm_conv1d;
     const int64_t conv_kernel_size = conv_kernel->ne[0];
     const int64_t conv_channels    = d_inner + 2 * num_k_heads * head_k_dim;
 
@@ -1407,6 +1450,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     // [GDNGETTER] LLAMA_GDN_STATE_GETTER=1: own GET_ROWS(cache, s_copy_main) for the ubatch states, so the CUDA #87
     // plan can let the gdn read the cache rows in place (see qwen4exp.cpp). Same rows, same bytes; default off.
     static const bool gdn_getter = [] { const char * e = getenv("LLAMA_GDN_STATE_GETTER"); return e != nullptr && atoi(e) != 0; }();
+    GGML_ASSERT(!(gdn_getter && hydra_n_seqs >= 0) && "HYDRA: LLAMA_GDN_STATE_GETTER is not supported");
     ggml_tensor * state = gdn_getter ?
         build_rs(inp, ssm_states_all, hparams.n_embd_s(il), n_seqs,
                  [](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) { return ggml_get_rows(ctx, states, ids); }) :
@@ -1466,9 +1510,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     // tiled pattern): pick each kept head's key head here, after the per-key-head L2 norm, so the delta rule sees one
     // key head per value head
     bool keys_per_value = false;
-    if (model.layers[il].ssm_key_idx != nullptr) {
-        q_conv = qwen35_mix_gather_heads(ctx0, q_conv, model.layers[il].ssm_key_idx);
-        k_conv = qwen35_mix_gather_heads(ctx0, k_conv, model.layers[il].ssm_key_idx);
+    if (layer_of(il).ssm_key_idx != nullptr) {
+        q_conv = qwen35_mix_gather_heads(ctx0, q_conv, layer_of(il).ssm_key_idx);
+        k_conv = qwen35_mix_gather_heads(ctx0, k_conv, layer_of(il).ssm_key_idx);
         keys_per_value = true;
     }
 
@@ -1502,20 +1546,20 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
     // z: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * n_tokens * n_seqs, head_dim]
     // z is a strided view of the merged qkv_gate output with wqkv_z (upstream layout), contiguous otherwise (graph as before)
-    ggml_tensor * z_2d = model.layers[il].wqkv_z
+    ggml_tensor * z_2d = layer_of(il).wqkv_z
         ? ggml_view_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
             ggml_row_size(z->type, head_v_dim), z->nb[1], z->nb[1] * n_seq_tokens, 0)
         : ggml_reshape_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
 
     // Apply gated normalization: self.norm(core_attn_out, z)
-    ggml_tensor * attn_out_norm = build_norm_gated(output, model.layers[il].ssm_norm, z_2d, il);
+    ggml_tensor * attn_out_norm = build_norm_gated(output, layer_of(il).ssm_norm, z_2d, il);
 
     // Final reshape: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * head_dim , n_tokens * n_seqs ]
     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
     cb(final_output, "final_output", il);
 
     // Output projection
-    cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s);
+    cur = build_lora_mm(layer_of(il).ssm_out, final_output, layer_of(il).ssm_out_s);
     cur = loop_lora_add(cur, final_output, LOOPQ_SSM_OUT, il);
     cb(cur, "linear_attn_out", il);
 
@@ -1524,13 +1568,13 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
 ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     // Qwen3.5 does not use MoE FFN
-    GGML_ASSERT(model.layers[il].ffn_gate_inp == nullptr);
+    GGML_ASSERT(layer_of(il).ffn_gate_inp == nullptr);
 
     ggml_tensor * inp = cur;
 
     if (loop_cur && loop_cur[LOOPQ_UP].a) {
         // fork (LOOPQ): gate, up + LoRA, SwiGLU, down + LoRA (the stock path keeps build_ffn)
-        const auto & l = model.layers[il];
+        const auto & l = layer_of(il);
         ggml_tensor * g = build_lora_mm(l.ffn_gate, inp, l.ffn_gate_s);
         ggml_tensor * u = build_lora_mm(l.ffn_up,   inp, l.ffn_up_s);
         u = loop_lora_add(u, inp, LOOPQ_UP, il);
@@ -1542,14 +1586,14 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, cons
         return cur;
     }
 
-    cur = qwen35_build_dense_ffn(*this, model.layers[il], inp, il);
+    cur = qwen35_build_dense_ffn(*this, layer_of(il), inp, il);
 
     // Run the parallel FFN on the same input as the main FFN.
-    if (model.layers[il].ffn_up_par != nullptr) {
+    if (layer_of(il).ffn_up_par != nullptr) {
         ggml_tensor * par = build_ffn(inp,
-            model.layers[il].ffn_up_par, NULL, NULL,
-            model.layers[il].ffn_gate_par, NULL, NULL,
-            model.layers[il].ffn_down_par, NULL, NULL,
+            layer_of(il).ffn_up_par, NULL, NULL,
+            layer_of(il).ffn_gate_par, NULL, NULL,
+            layer_of(il).ffn_down_par, NULL, NULL,
             NULL,
             LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(par, "ffn_par_out", il);
@@ -1570,7 +1614,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     // hparams.n_layer includes both main model layers and MTP layers. The MTP
     // layer is stored immediately after the main layers in model.layers[].
     const int il = hparams.n_layer();
-    llama_layer layer = model.layers[il];
+    llama_layer layer = layer_of(il);
     if (weight_remap != nullptr && !weight_remap->empty()) {
         auto rm = [&](ggml_tensor *& t) { t = remap_weight(t); };
         rm(layer.attn_norm);
@@ -1649,23 +1693,80 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         }
     }
 
-    ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = kv_only ? nullptr : qwen35_build_inp_out_ids(*this);
+    ggml_tensor * inp_pos = build_inp_pos();
+    // flag off: out ids built in the base order (before the attention inputs), so res->inputs is unchanged
+    const bool mixed_flag = llama_mtp_mixed_kvonly_enabled();
+    ggml_tensor * inp_out_ids = (kv_only || mixed_flag) ? nullptr : qwen35_build_inp_out_ids(*this);
 
     auto * inp_attn = build_attn_inp_kv();
+
+    // [MTPKVC] LLAMA_MTP_MIXED_KVONLY=1 (opt-in): when deferred catch-up rows lead the output rows in a
+    // sequential single-stream MTP batch, compute only K/V + cache store for the catch-up rows and run Q,
+    // attention, output projection, FFN and head on the trailing output rows only.
+    bool outputs_trailing = false;
+    if (n_outputs > 0 && n_outputs < n_tokens && ubatch.output != nullptr) {
+        const int64_t n_catchup_chk = n_tokens - n_outputs;
+        outputs_trailing = true;
+        for (int64_t i = 0; i < n_catchup_chk; ++i) {
+            if (ubatch.output[i] != 0) {
+                outputs_trailing = false;
+                break;
+            }
+        }
+        for (int64_t i = n_catchup_chk; outputs_trailing && i < n_tokens; ++i) {
+            if (ubatch.output[i] == 0) {
+                outputs_trailing = false;
+                break;
+            }
+        }
+    }
+    const bool mixed_kvonly = mixed_flag &&
+            !kv_only && !cparams.mtp_chain &&
+            outputs_trailing &&
+            !cparams.embeddings &&
+            (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) &&
+            !cparams.training &&
+            !cparams.pipeline_parallel &&
+            !ubatch.is_ragged() &&
+            inp_attn->mctx != nullptr &&
+            inp_attn->mctx->get_n_stream_cache() == 1 &&
+            inp_attn->self_attn_mask.rows == nullptr &&
+            inp_attn->self_attn_mask.raw != nullptr &&
+            inp_attn->self_attn_mask.raw->ne[2] == 1 &&
+            inp_attn->self_attn_mask.raw->ne[3] == 1 &&
+            inp_attn->self_attn_mask.raw->ne[1] == n_tokens &&
+            inp_attn->lsa_cell_pos == nullptr &&
+            inp_attn->lsa_streams.empty();
+
+    auto note_mixed = [&](int64_t n_catchup_m, int64_t n_out_m) {
+        res->mtp_mixed_kvonly  = true;
+        res->mtp_mixed_catchup = n_catchup_m;
+        res->mtp_mixed_outputs = n_out_m;
+        static std::atomic<int> logged_mixed{-1};
+        if (!is_reserve && llama_log_once(logged_mixed)) {
+            LLAMA_LOG_WARN("[MTPKVC] mixed MTP graph: K/V only for %d catch-up rows, full for %d output rows\n",
+                    (int) n_catchup_m, (int) n_out_m);
+        }
+    };
+
+    if (mixed_flag && !kv_only && !mixed_kvonly) {
+        inp_out_ids = qwen35_build_inp_out_ids(*this);
+    }
 
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
     // chained drafting: rows 1..n-1 take their inputs from the previous row's
-    // in-graph argmax and hidden state, so one decode drafts n_tokens tokens
-    if (params.cparams.mtp_chain && ubatch.n_seqs_unq == 1 && ubatch.token) {
+    // in-graph argmax/sampled token and hidden state, so one decode drafts all steps.
+    // With LLAMA_MTP_BATCH_DRAFT=1, S >= 2 active slots are batched step-major in one graph.
+    if (params.cparams.mtp_chain && ubatch.token && (ubatch.n_seqs_unq == 1 || !is_reserve)) {
         const auto * mctx_kv = static_cast<const llama_kv_cache_context *>(mctx);
 
         // per-step causal masks: row j of the stock kq mask (the mask builder pads
         // masks to exactly n_tokens rows, so plain row views work)
         GGML_ASSERT(inp_attn->self_attn_mask.rows == nullptr && "the MTP chain needs the plain [n_kv, n_tokens] mask");
         ggml_tensor * kq_mask = inp_attn->self_attn_mask.raw;
+        GGML_ASSERT(kq_mask != nullptr && kq_mask->ne[3] == 1 && "the MTP chain needs a unified [n_kv, n_tokens] mask");
         const int64_t n_kv = kq_mask->ne[0];
 
         ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
@@ -1794,8 +1895,30 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         while (n_catchup < n_tokens && ubatch.output && ubatch.output[n_catchup] == 0) {
             n_catchup++;
         }
-        const int64_t n_chain = n_tokens - n_catchup;
+        const int64_t n_chain_rows = n_tokens - n_catchup;
+        GGML_ASSERT(n_chain_rows >= 1);
+
+        int64_t n_chain_seqs = 1;
+        if (ubatch.n_seqs_unq > 1) {
+            GGML_ASSERT(ubatch.seq_id && ubatch.n_seq_id && ubatch.output);
+            const llama_seq_id first_seq = ubatch.seq_id[n_catchup][0];
+            while (n_catchup + n_chain_seqs < n_tokens &&
+                    ubatch.seq_id[n_catchup + n_chain_seqs][0] != first_seq) {
+                ++n_chain_seqs;
+            }
+            GGML_ASSERT(n_chain_seqs >= 1 && n_chain_rows % n_chain_seqs == 0);
+        }
+        const int64_t n_chain = n_chain_rows / n_chain_seqs;
         GGML_ASSERT(n_chain >= 1);
+        if (n_chain_seqs > 1) {
+            for (int64_t j = 0; j < n_chain; ++j) {
+                for (int64_t s = 0; s < n_chain_seqs; ++s) {
+                    const int64_t row = n_catchup + j * n_chain_seqs + s;
+                    GGML_ASSERT(ubatch.output[row] != 0 && ubatch.n_seq_id[row] == 1 &&
+                            ubatch.seq_id[row][0] == ubatch.seq_id[n_catchup + s][0]);
+                }
+            }
+        }
 
         // project the whole ubatch in one pass, exactly like the stock path: the
         // host-buffer inputs must reach split ops as full leaf tensors, not views.
@@ -1805,7 +1928,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         // [V08-M] LLAMA_MTP_CHAIN_MERGE=1: the catch-up rows and the first chain row run as one causal block (one
         // Q/K/V + store pass instead of two). The block's width changes, so the draft head's numbers can move by
         // rounding; the target still verifies every draft token.
-        const bool merge_first = params.cparams.mtp_chain_merge && n_catchup > 0;
+        const bool merge_first = params.cparams.mtp_chain_merge && n_catchup > 0 && n_chain_seqs == 1;
         ggml_tensor * merged_first = nullptr;
         if (merge_first) {
             ggml_tensor * proj_c = ggml_view_2d(ctx0, proj_all, proj_all->ne[0], n_catchup + 1, proj_all->nb[1], 0);
@@ -1822,10 +1945,12 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             }
         } else if (n_catchup > 0) {
             ggml_tensor * proj_c = ggml_view_2d(ctx0, proj_all, proj_all->ne[0], n_catchup, proj_all->nb[1], 0);
+            // [MTPKVC] the chained catch-up block already drops attention/wo/FFN (never added to the graph); only the
+            // query side would be saved and its K/V store path differs (FP8 scales), so it stays on build_block.
             build_block(proj_c, 0, n_catchup);
         }
 
-        ggml_tensor * proj_cur = ggml_view_2d(ctx0, proj_all, proj_all->ne[0], 1, proj_all->nb[1], (size_t) n_catchup*proj_all->nb[1]);
+        ggml_tensor * proj_cur = ggml_view_2d(ctx0, proj_all, proj_all->ne[0], n_chain_seqs, proj_all->nb[1], (size_t) n_catchup*proj_all->nb[1]);
 
         ggml_tensor * logits_all = nullptr;
         ggml_tensor * h_all      = nullptr;
@@ -1840,7 +1965,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             inp_s->samp = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, LLAMA_MTP_CHAIN_SAMP_N);
             ggml_set_input(inp_s->samp);
             ggml_set_name(inp_s->samp, "mtp_chain_samp");
-            inp_s->u = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_chain);
+            inp_s->u = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_chain_rows);
             ggml_set_input(inp_s->u);
             ggml_set_name(inp_s->u, "mtp_chain_u");
             chain_samp = inp_s->samp;
@@ -1849,7 +1974,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         }
 
         for (int64_t j = 0; j < n_chain; ++j) {
-            ggml_tensor * cur_j = j == 0 && merge_first ? merged_first : build_block(proj_cur, n_catchup + j, 1);
+            ggml_tensor * cur_j = j == 0 && merge_first ? merged_first : build_block(proj_cur, n_catchup + j * n_chain_seqs, n_chain_seqs);
 
             ggml_tensor * head_norm_w2 = layer.nextn.shared_head_norm
                     ? layer.nextn.shared_head_norm
@@ -1890,21 +2015,45 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
                 logits_j = build_lora_mm(head_w2, h_next_j, head_s2);
             }
 
-            ggml_tensor * id_j;
-            ggml_tensor * out_j;
-            if (chain_k > 0) {
-                ggml_tensor * u_j = ggml_view_1d(ctx0, chain_u, 1, (size_t) j*chain_u->nb[0]);
-                out_j = llama_mtp_chain_sample_graph(ctx0, logits_j, chain_k, chain_samp, u_j, id_map, &id_j);
+            ggml_tensor * id_j  = nullptr;
+            ggml_tensor * out_j = nullptr;
+            if (n_chain_seqs == 1) {
+                if (chain_k > 0) {
+                    ggml_tensor * u_j = ggml_view_1d(ctx0, chain_u, 1, (size_t) j*chain_u->nb[0]);
+                    out_j = llama_mtp_chain_sample_graph(ctx0, logits_j, chain_k, chain_samp, u_j, id_map, &id_j);
+                } else {
+                    ggml_tensor * pos_j = ggml_argmax(ctx0, logits_j);
+                    ggml_tensor * probs_j = ggml_soft_max(ctx0, logits_j);
+                    ggml_tensor * p_j = ggml_get_rows(ctx0,
+                            ggml_reshape_2d(ctx0, probs_j, 1, probs_j->ne[0]), pos_j);
+                    p_j = ggml_reshape_2d(ctx0, p_j, 1, 1);
+                    id_j = id_map == nullptr ? pos_j
+                        : ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, id_map, 1, id_map->ne[0]), pos_j), 1);
+                    ggml_tensor * id_f = ggml_cast(ctx0, ggml_reshape_2d(ctx0, id_j, 1, 1), GGML_TYPE_F32);
+                    out_j = ggml_concat(ctx0, id_f, p_j, 0);
+                }
             } else {
-                ggml_tensor * pos_j = ggml_argmax(ctx0, logits_j);
-                ggml_tensor * probs_j = ggml_soft_max(ctx0, logits_j);
-                ggml_tensor * p_j = ggml_get_rows(ctx0,
-                        ggml_reshape_2d(ctx0, probs_j, 1, probs_j->ne[0]), pos_j);
-                p_j = ggml_reshape_2d(ctx0, p_j, 1, 1);
-                id_j = id_map == nullptr ? pos_j
-                    : ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, id_map, 1, id_map->ne[0]), pos_j), 1);
-                ggml_tensor * id_f = ggml_cast(ctx0, ggml_reshape_2d(ctx0, id_j, 1, 1), GGML_TYPE_F32);
-                out_j = ggml_concat(ctx0, id_f, p_j, 0);
+                for (int64_t s = 0; s < n_chain_seqs; ++s) {
+                    ggml_tensor * logits_js = ggml_view_2d(ctx0, logits_j, logits_j->ne[0], 1, logits_j->nb[1], (size_t) s * logits_j->nb[1]);
+                    ggml_tensor * id_js;
+                    ggml_tensor * out_js;
+                    if (chain_k > 0) {
+                        ggml_tensor * u_js = ggml_view_1d(ctx0, chain_u, 1, (size_t) (j * n_chain_seqs + s) * chain_u->nb[0]);
+                        out_js = llama_mtp_chain_sample_graph(ctx0, logits_js, chain_k, chain_samp, u_js, id_map, &id_js);
+                    } else {
+                        ggml_tensor * pos_js = ggml_argmax(ctx0, logits_js);
+                        ggml_tensor * probs_js = ggml_soft_max(ctx0, logits_js);
+                        ggml_tensor * p_js = ggml_get_rows(ctx0,
+                                ggml_reshape_2d(ctx0, probs_js, 1, probs_js->ne[0]), pos_js);
+                        p_js = ggml_reshape_2d(ctx0, p_js, 1, 1);
+                        id_js = id_map == nullptr ? pos_js
+                            : ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, id_map, 1, id_map->ne[0]), pos_js), 1);
+                        ggml_tensor * id_f = ggml_cast(ctx0, ggml_reshape_2d(ctx0, id_js, 1, 1), GGML_TYPE_F32);
+                        out_js = ggml_concat(ctx0, id_f, p_js, 0);
+                    }
+                    id_j  = id_j  == nullptr ? id_js  : ggml_concat(ctx0, id_j,  id_js,  0);
+                    out_j = out_j == nullptr ? out_js : ggml_concat(ctx0, out_j, out_js, 1);
+                }
             }
 
             logits_all = logits_all == nullptr ? out_j : ggml_concat(ctx0, logits_all, out_j, 1);
@@ -1949,49 +2098,133 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_attn_norm", il);
 
-    auto [Qcur_full, Kcur, Vcur] = build_qkv(layer, cur,
-            n_embd_head * 2, n_head,
-            n_embd_head,     n_head_kv,
-            n_embd_head,     n_head_kv,
-            il, false);
-    cb(Qcur_full, "mtp_Qcur_full", il);
+    ggml_tensor * gate = nullptr;
+    if (mixed_kvonly) {
+        const int64_t n_catchup = n_tokens - n_outputs;
+        ggml_tensor * cur_out = ggml_view_2d(ctx0, cur, cur->ne[0], n_outputs,
+                cur->nb[1], (size_t) n_catchup * cur->nb[1]);
+        inpSA = ggml_view_2d(ctx0, inpSA, inpSA->ne[0], n_outputs,
+                inpSA->nb[1], (size_t) n_catchup * inpSA->nb[1]);
 
-    ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full,
-            n_embd_head, n_head, n_tokens,
-            ggml_element_size(Qcur_full) * n_embd_head * 2,
-            ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
-            0);
-    Qcur = build_norm(Qcur, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il);
-    cb(Qcur, "mtp_Qcur_normed", il);
+        ggml_tensor * Qcur_full = nullptr;
+        ggml_tensor * Kcur      = nullptr;
+        ggml_tensor * Vcur      = nullptr;
+        if (layer.wqkv != nullptr) {
+            auto [Qall, Kall, Vall] = build_qkv(layer, cur,
+                    n_embd_head * 2, n_head,
+                    n_embd_head,     n_head_kv,
+                    n_embd_head,     n_head_kv,
+                    il, false);
+            Qcur_full = ggml_view_2d(ctx0, Qall, Qall->ne[0], n_outputs,
+                    Qall->nb[1], (size_t) n_catchup * Qall->nb[1]);
+            Kcur = Kall;
+            Vcur = Vall;
+        } else {
+            Kcur = build_lora_mm(layer.wk, cur, layer.wk_s);
+            if (layer.wk_b) {
+                Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
+            }
+            Vcur = build_lora_mm(layer.wv, cur, layer.wv_s);
+            if (layer.wv_b) {
+                Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
+            }
+        }
 
-    ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full,
-            n_embd_head, n_head, n_tokens,
-            ggml_element_size(Qcur_full) * n_embd_head * 2,
-            ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
-            ggml_element_size(Qcur_full) * n_embd_head);
-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
-    cb(gate, "mtp_gate", il);
+        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+        Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+        cb(Kcur, "mtp_Kcur_normed", il);
 
-    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
-    Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
-    cb(Kcur, "mtp_Kcur_normed", il);
+        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+        cb(Vcur, "mtp_Vcur", il);
 
-    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
-    cb(Vcur, "mtp_Vcur", il);
+        Kcur = build_rope(Kcur, inp_pos, il);
 
-    Qcur = build_rope(Qcur, inp_pos, il);
-    Kcur = build_rope(Kcur, inp_pos, il);
-
-    if (kv_only) {
-        // the Q/gate nodes built above are not expanded, so they drop out of the graph
+        // store K/V for all n_tokens rows (catch-up + output) before output rows attend
         build_attn_store(inp_attn, Kcur, Vcur, il);
-        return;
-    }
 
-    cur = build_attn(inp_attn,
-            nullptr, nullptr, nullptr,
-            Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
-    cb(cur, "mtp_attn_pregate", il);
+        if (Qcur_full == nullptr) {
+            Qcur_full = build_lora_mm(layer.wq, cur_out, layer.wq_s);
+            if (layer.wq_b) {
+                Qcur_full = ggml_add(ctx0, Qcur_full, layer.wq_b);
+            }
+        }
+        cb(Qcur_full, "mtp_Qcur_full", il);
+
+        ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full,
+                n_embd_head, n_head, n_outputs,
+                ggml_element_size(Qcur_full) * n_embd_head * 2,
+                Qcur_full->nb[1],
+                0);
+        Qcur = build_norm(Qcur, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il);
+        cb(Qcur, "mtp_Qcur_normed", il);
+
+        gate = ggml_view_3d(ctx0, Qcur_full,
+                n_embd_head, n_head, n_outputs,
+                ggml_element_size(Qcur_full) * n_embd_head * 2,
+                Qcur_full->nb[1],
+                ggml_element_size(Qcur_full) * n_embd_head);
+        gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_outputs);
+        cb(gate, "mtp_gate", il);
+
+        const int64_t n_pos = hparams.n_pos_per_embd();
+        ggml_tensor * pos_out = n_pos == 1
+                ? ggml_view_1d(ctx0, inp_pos, n_outputs, (size_t) n_catchup * inp_pos->nb[0])
+                : ggml_reshape_1d(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, inp_pos, n_outputs, n_pos,
+                        (size_t) n_tokens * inp_pos->nb[0], (size_t) n_catchup * inp_pos->nb[0])), n_pos * n_outputs);
+        Qcur = build_rope(Qcur, pos_out, il);
+
+        ggml_tensor * kq_mask = inp_attn->self_attn_mask.raw;
+        ggml_tensor * mask_out = ggml_view_2d(ctx0, kq_mask, kq_mask->ne[0], n_outputs,
+                kq_mask->nb[1], (size_t) n_catchup * kq_mask->nb[1]);
+
+        cur = build_attn_read(inp_attn, Qcur, mask_out, kq_scale, il);
+        cb(cur, "mtp_attn_pregate", il);
+        note_mixed(n_catchup, n_outputs);
+    } else {
+        auto [Qcur_full, Kcur, Vcur] = build_qkv(layer, cur,
+                n_embd_head * 2, n_head,
+                n_embd_head,     n_head_kv,
+                n_embd_head,     n_head_kv,
+                il, false);
+        cb(Qcur_full, "mtp_Qcur_full", il);
+
+        ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full,
+                n_embd_head, n_head, n_tokens,
+                ggml_element_size(Qcur_full) * n_embd_head * 2,
+                ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+                0);
+        Qcur = build_norm(Qcur, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il);
+        cb(Qcur, "mtp_Qcur_normed", il);
+
+        gate = ggml_view_3d(ctx0, Qcur_full,
+                n_embd_head, n_head, n_tokens,
+                ggml_element_size(Qcur_full) * n_embd_head * 2,
+                ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+                ggml_element_size(Qcur_full) * n_embd_head);
+        gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+        cb(gate, "mtp_gate", il);
+
+        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+        Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+        cb(Kcur, "mtp_Kcur_normed", il);
+
+        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+        cb(Vcur, "mtp_Vcur", il);
+
+        Qcur = build_rope(Qcur, inp_pos, il);
+        Kcur = build_rope(Kcur, inp_pos, il);
+
+        if (kv_only) {
+            // the Q/gate nodes built above are not expanded, so they drop out of the graph
+            build_attn_store(inp_attn, Kcur, Vcur, il);
+            return;
+        }
+
+        cur = build_attn(inp_attn,
+                nullptr, nullptr, nullptr,
+                Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+        cb(cur, "mtp_attn_pregate", il);
+    }
 
     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
     cur = build_lora_mm(layer.wo, cur, layer.wo_s);

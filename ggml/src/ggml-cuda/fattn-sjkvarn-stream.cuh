@@ -44,6 +44,7 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh" // fattn_sj_kvarn_u32_as_half2
+#include "kv-tier-buf.cuh"
 #include "mma.cuh"
 #include "fattn-sjkvarn-rot.cuh"
 #include "sjkvarn-compact-imma.cuh"
@@ -866,6 +867,8 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
             const int slot = smap.table[record*(128/GGML_LSA_STRIP_CELLS) + cu.sl];
             if (slot >= 0) {
                 slot_card = smap.card + ((size_t) slot*smap.heads + kv.resident_head)*GGML_LSA_STRIP_HEAD_BYTES;
+            } else if (slot <= -3 && smap.stage != nullptr) {
+                slot_card = smap.stage + ((size_t) (-3 - slot)*smap.heads + kv.resident_head)*GGML_LSA_STRIP_HEAD_BYTES;
             }
         }
         constexpr int cp_prefetch = qp_smem ? 128 : 0;
@@ -2285,8 +2288,12 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
             sj_live_record_list<<<n_lists, 1024, 0, ctx.stream()>>>(desc, flags.ptr, list.ptr + hdr, nrec_max,
                 head_mask ? nrec_max + 1 : 0, lsa_blk > 0 ? int(lists) : 0, sel_sh, sel_nbs, vka);
             CUDA_CHECK(cudaGetLastError());
-            if (strip_res && n_lists == 1) {
-                ggml_cuda_qsa_strip_prepare(ctx, dst->src[5], desc, list.ptr + hdr);
+            if (strip_res) {
+                if (n_lists == 1) {
+                    ggml_cuda_qsa_strip_prepare(ctx, dst->src[5], desc, list.ptr + hdr);
+                } else if (ggml_cuda_kv_tier_is_tensor(dst->src[5])) {
+                    ggml_cuda_kv_tier_prepare_strip_multi(ctx, dst->src[5], desc, list.ptr + hdr, n_lists, nrec_max + 1);
+                }
             }
             ggml_cuda_fattn_sj_live_records = list.ptr + hdr;
             ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl<turbo4_body, rot>(ctx, dst);

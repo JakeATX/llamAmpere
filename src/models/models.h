@@ -1703,6 +1703,19 @@ struct llama_model_t5encoder : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct llama_model_cohere_asr_v2 : public llama_model_base {
+    llama_model_cohere_asr_v2(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    template <bool is_enc>
+    struct graph : public llm_graph_context {
+        graph(const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 struct llama_model_jais : public llama_model_base {
     llama_model_jais(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -2169,6 +2182,30 @@ struct llama_model_arcee : public llama_model_base {
 
 struct llama_model_afmoe : public llama_model_base {
     llama_model_afmoe(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_graph_context {
+        graph(const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+struct llama_model_minicpm5_moe : public llama_model_base {
+    llama_model_minicpm5_moe(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_graph_context {
+        graph(const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+struct llama_model_ergo : public llama_model_base {
+    llama_model_ergo(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
@@ -2785,6 +2822,16 @@ struct llama_model_qwen35 : public llama_model_base {
     int  loop_phys(int il) const {
         return il < loop_n_phys ? il : (int) loop_start + (il - loop_n_phys) % (int) (loop_end - loop_start);
     }
+    // fork (LOOPSPLIT): -sm layer places each pass slot with the core layer whose weights it shares (llama-model.cpp);
+    // trunk, MTP and loop-off slots map to themselves (the MTP weights, loaded under file index n_phys, are created on
+    // slot n_layer's device: create_bid_from/to in load_arch_tensors)
+    int32_t layer_weight_slot(int32_t il) const override {
+        const int nc = (int) (loop_end - loop_start);
+        if (!loop_on() || il < loop_n_phys || il >= loop_n_phys + ((int) loop_T - 1)*nc) {
+            return il;
+        }
+        return loop_phys(il);
+    }
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
@@ -2988,6 +3035,8 @@ struct llama_model_qwen4exp : public llama_model_base {
         }
         return (int) loop_start + (il - loop_n_phys) % nc;
     }
+    // fork (LOOPSPLIT): -sm layer places each pass slot with the core layer whose weights it shares (llama-model.cpp)
+    int32_t layer_weight_slot(int32_t il) const override { return loop_phys(il); }
     void loop_copy_slot(int dst, int src);
 
     struct graph : public llm_build_delta_net_base {
@@ -3000,6 +3049,13 @@ struct llama_model_qwen4exp : public llama_model_base {
         struct no_build {};
         graph(const llm_graph_params & params, no_build) :
             llm_build_delta_net_base(params) {}
+
+        // [GRAPH] host_layer -> lw(il) helper lets graph_mtp alias remapped single-card weights cleanly
+        int mtp_layer_il = -1;
+        llama_layer mtp_layer_remapped {};
+        const llama_layer & lw(int il) const {
+            return il == mtp_layer_il ? mtp_layer_remapped : layer_of(il); // [HYDRA] layer_of: card 1's weight copy inside a data-parallel pass
+        }
 
         // [HCFUSED] keep the unfused mix (B1 FFN phases hand the raw injection product to another graph)
         bool hc_fused_blocked = false;
@@ -3034,7 +3090,17 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il,
                            bool   skip_store = false);
 
-        // dense self-attention over the cells the QSA mask keeps
+        // [HYDRA] build_layer_attn for a data-parallel pass: the k-pool inputs of the ubatch are cut to the pass's rows
+        // (the pooled-key update lists stay whole: each card re-pools every new block, only its own sequences' blocks are valid there)
+        ggml_tensor * build_layer_attn_dp(
+              llm_graph_input_attn_kv * inp_attn,
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int   il);
+
+        // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * q_cur,
@@ -3495,8 +3561,8 @@ struct llama_model_k2_horizon : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
-struct llama_model_kolibri1 : public llama_model_base {
-    llama_model_kolibri1(const struct llama_model_params & params) : llama_model_base(params) {}
+struct llama_model_bienenelfe1 : public llama_model_base {
+    llama_model_bienenelfe1(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
@@ -3506,3 +3572,6 @@ struct llama_model_kolibri1 : public llama_model_base {
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
+
+// old arch name of bienenelfe1 (kept to load old GGUFs, see LLM_ARCH_KOLIBRI1)
+using llama_model_kolibri1 = llama_model_bienenelfe1;
