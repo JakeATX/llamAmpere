@@ -1156,7 +1156,9 @@ enum ggml_status ggml_backend_graph_plan_compute(ggml_backend_t backend, ggml_ba
 
 enum ggml_status ggml_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     enum ggml_status err = ggml_backend_graph_compute_async(backend, cgraph);
-    ggml_backend_synchronize(backend);
+    if (err == GGML_STATUS_SUCCESS) {
+        ggml_backend_synchronize(backend);
+    }
     return err;
 }
 

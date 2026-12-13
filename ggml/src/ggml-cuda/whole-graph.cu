@@ -311,22 +311,48 @@ static bool wg_donor_structure_matches(
 }
 
 // Conservative upper bound on additional temporary scratch bytes that could be needed when
-// a donor-matched graph grows tensor dimensions (e.g. KV-pad growth or FP16 conversion buffers
-// proportional to src tensor elements). Accounts for both element growth and output byte growth.
+// a donor-matched graph grows tensor dimensions (e.g. KV-pad growth or simultaneous K/V FP16
+// conversion buffers proportional to src tensor elements, plus >= 12.5% allocator look-ahead
+// overhead). Returns SIZE_MAX on overflow/saturation so the caller rejects donor skip-warmup.
 static size_t wg_donor_growth_scratch_bytes(
         const ggml_cuda_whole_graph_entry & e,
         const ggml_cgraph                 * logical_cgraph) {
-    size_t max_growth = 0;
-    const size_t cap  = (size_t) 1 << 34; // 16 GiB saturation cap (prevents overflow)
+    constexpr size_t cap = (size_t) 1 << 34; // 16 GiB saturation cap -> reject donor capture
+    auto add_sat = [&](size_t a, size_t b, bool & overflow) -> size_t {
+        if (overflow || a > cap || b > cap || a > cap - b) {
+            overflow = true;
+            return SIZE_MAX;
+        }
+        return a + b;
+    };
+    auto mul_with_overhead = [&](size_t bytes, bool & overflow) -> size_t {
+        // Legacy pool allocates 1.05x rounded up to 256 B; add 12.5% (+ 4 KiB) to strictly bound it.
+        return add_sat(add_sat(bytes, bytes >> 3, overflow), 4096u, overflow);
+    };
+
+    bool overflow            = false;
+    size_t sum_out_growth    = 0;
+    size_t max_node_src_conv = 0;
+
     for (int i = 0; i < logical_cgraph->n_nodes && i < (int) e.logical_nodes.size(); ++i) {
         const ggml_tensor * t = logical_cgraph->nodes[i];
         const wg_node_snapshot & s = e.logical_nodes[i];
         const int64_t new_ne = ggml_nelements(t);
         const int64_t old_ne = s.ne[0] * s.ne[1] * s.ne[2] * s.ne[3];
         if (new_ne > old_ne) {
-            const size_t diff_bytes = (size_t) (new_ne - old_ne) * sizeof(float);
-            max_growth = std::min(cap, max_growth + diff_bytes);
+            const uint64_t diff_ne = (uint64_t) (new_ne - old_ne);
+            if (diff_ne > cap / sizeof(float)) {
+                return SIZE_MAX;
+            }
+            const size_t diff_bytes = mul_with_overhead((size_t) diff_ne * sizeof(float), overflow);
+            sum_out_growth = add_sat(sum_out_growth, diff_bytes, overflow);
+            if (overflow) {
+                return SIZE_MAX;
+            }
         }
+        // Within a single node (e.g. FLASH_ATTN_EXT), all growing sources (K and V) can require
+        // concurrent conversion buffers; sum them for the node and take max across sequential nodes.
+        size_t node_src_bytes = 0;
         for (int k = 0; k < GGML_MAX_SRC; ++k) {
             const ggml_tensor * src = t->src[k];
             if (src == nullptr) {
@@ -335,13 +361,21 @@ static size_t wg_donor_growth_scratch_bytes(
             const int64_t new_sne = ggml_nelements(src);
             const int64_t old_sne = s.src_ne[k][0] * s.src_ne[k][1] * s.src_ne[k][2] * s.src_ne[k][3];
             if (new_sne > old_sne) {
-                // Account for full-tensor FP16/F32 scratch conversion buffers (e.g. fattn K/V conversion).
-                const size_t full_bytes = (size_t) new_sne * sizeof(float);
-                max_growth = std::min(cap, std::max(max_growth, full_bytes));
+                if ((uint64_t) new_sne > cap / sizeof(float)) {
+                    return SIZE_MAX;
+                }
+                const size_t full_bytes = mul_with_overhead((size_t) new_sne * sizeof(float), overflow);
+                node_src_bytes = add_sat(node_src_bytes, full_bytes, overflow);
+                if (overflow) {
+                    return SIZE_MAX;
+                }
             }
         }
+        max_node_src_conv = std::max(max_node_src_conv, node_src_bytes);
     }
-    return max_growth;
+
+    const size_t total = add_sat(sum_out_growth, max_node_src_conv, overflow);
+    return overflow ? SIZE_MAX : total;
 }
 
 static bool wg_devices_have_capture_headroom(
@@ -350,7 +384,10 @@ static bool wg_devices_have_capture_headroom(
         const ggml_cgraph                 * logical_cgraph) {
     static const size_t min_free_bytes = (size_t) std::max(0, wg_env_int("GGML_CUDA_GRAPH_FAST_RECAPTURE_MIN_FREE_MIB", 256)) << 20;
     const size_t growth_bytes = wg_donor_growth_scratch_bytes(donor, logical_cgraph);
-    const size_t req_free     = min_free_bytes + growth_bytes;
+    if (growth_bytes == SIZE_MAX || growth_bytes > SIZE_MAX - min_free_bytes) {
+        return false;
+    }
+    const size_t req_free = min_free_bytes + growth_bytes;
     if (req_free == 0) {
         return true;
     }
