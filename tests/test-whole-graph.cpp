@@ -154,10 +154,24 @@ int main() {
     typedef uint64_t (*u64_fn_t)();
     typedef void (*void_fn_t)();
     typedef bool (*graph_reset_fn_t)(ggml_backend_t);
-    auto get_replays  = (u64_fn_t)         ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_replay_count");
-    auto get_captures = (u64_fn_t)         ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_capture_count");
-    auto reset_counts = (void_fn_t)        ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_reset_counts");
-    auto graph_reset  = (graph_reset_fn_t) ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_graph_reset");
+    typedef void * (*comm_init_fn_t)(ggml_backend_t *, size_t);
+    typedef void (*comm_free_fn_t)(void *);
+    typedef void * (*wg_init_fn_t)(ggml_backend_t *, size_t, void *);
+    typedef void (*wg_free_fn_t)(void *);
+    typedef enum ggml_status (*wg_eval_fn_t)(void *, bool, bool);
+    typedef int (*wg_try_compute_fn_t)(
+        void *, const struct ggml_cgraph *, struct ggml_cgraph * const * const *,
+        const uint8_t *, const uint8_t *, const int *, size_t,
+        uint64_t, uint64_t, uint64_t, wg_eval_fn_t, void *);
+    auto get_replays    = (u64_fn_t)            ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_replay_count");
+    auto get_captures   = (u64_fn_t)            ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_capture_count");
+    auto reset_counts   = (void_fn_t)           ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_reset_counts");
+    auto graph_reset    = (graph_reset_fn_t)    ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_graph_reset");
+    auto comm_init      = (comm_init_fn_t)      ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_comm_init");
+    auto comm_free      = (comm_free_fn_t)      ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_comm_free");
+    auto wg_init        = (wg_init_fn_t)        ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_init");
+    auto wg_free        = (wg_free_fn_t)        ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_free");
+    auto wg_try_compute = (wg_try_compute_fn_t) ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_try_compute");
     if (!get_replays || !get_captures || !reset_counts) {
         std::fprintf(stderr, "FAIL: whole-graph proc addresses not found in CUDA backend\n");
         return 1;
@@ -474,7 +488,7 @@ int main() {
     //    op_params, device addresses, or AR fusion eligibility (with identical node/subgraph counts)
     //    must reject replay and cleanly recapture; mutations during incomplete warmup must restart warmup.
     {
-        auto set_first_rms_eps_and_realloc = [](GraphInstance & gi, float eps) -> bool {
+        auto set_first_rms_eps_and_reinit = [](GraphInstance & gi, float eps) -> bool {
             bool found = false;
             for (int i = 0; i < gi.gf->n_nodes; ++i) {
                 if (gi.gf->nodes[i]->op == GGML_OP_RMS_NORM) {
@@ -486,15 +500,28 @@ int main() {
             if (!found) {
                 return false;
             }
-            // Re-run gallocr_alloc_graph so ggml_backend_meta_buffer_init_tensor refreshes
-            // the per-device simple tensor copies with the updated op_params at the same addresses.
-            return ggml_gallocr_alloc_graph(gi.allocr, gi.gf);
+            // Re-initialize every graph-owned meta tensor in place so ggml_backend_meta_buffer_init_tensor
+            // copies the updated op_params into the per-device simple tensors while preserving
+            // the exact same device addresses.
+            for (int i = 0; i < gi.gf->n_nodes; ++i) {
+                ggml_tensor * t = gi.gf->nodes[i];
+                if (t->buffer != nullptr) {
+                    void * saved_data = t->data;
+                    if (ggml_backend_buffer_init_tensor(t->buffer, t) != GGML_STATUS_SUCCESS) {
+                        return false;
+                    }
+                    if (t->data != saved_data) {
+                        return false;
+                    }
+                }
+            }
+            return true;
         };
 
         // 8a. Isolated logical+device op_params mutation (RMSNorm eps 1e-6 -> 1.0) on captured g3.
         // Same UID, same n_nodes/n_subgraphs, same buffers/addresses; only op_params changes.
-        if (!set_first_rms_eps_and_realloc(g3, 1.0f)) {
-            std::fprintf(stderr, "FAIL: set_first_rms_eps_and_realloc(1.0f) failed for g3\n");
+        if (!set_first_rms_eps_and_reinit(g3, 1.0f)) {
+            std::fprintf(stderr, "FAIL: set_first_rms_eps_and_reinit(1.0f) failed for g3\n");
             return 1;
         }
         const auto y3_eps_a_ref = run_eager_ref(g3, x3_a);
@@ -525,14 +552,20 @@ int main() {
 
         // Restore original eps=1e-6f on g3 and re-establish a live captured g3 before Test 8b
         // so Test 8b isolates device-address changes with identical eps=1e-6f and topology.
-        if (!set_first_rms_eps_and_realloc(g3, 1e-6f)) {
-            std::fprintf(stderr, "FAIL: set_first_rms_eps_and_realloc(1e-6f) failed for g3\n");
+        if (!set_first_rms_eps_and_reinit(g3, 1e-6f)) {
+            std::fprintf(stderr, "FAIL: set_first_rms_eps_and_reinit(1e-6f) failed for g3\n");
             return 1;
         }
         (void) run_eager_ref(g3, x3_a);
+        const uint64_t cap_restore = get_captures();
+        const uint64_t rep_restore = get_replays();
         check_exact("T=3 restore warm", y3_a_ref, run_and_read(g3, x3_a));
         check_exact("T=3 restore cap",  y3_a_ref, run_and_read(g3, x3_a));
         check_exact("T=3 restore rep",  y3_b_ref, run_and_read(g3, x3_b));
+        if (get_captures() != cap_restore + 1 || get_replays() != rep_restore + 1) {
+            std::fprintf(stderr, "FAIL: expected restored g3 to capture (+1) and replay (+1) before Test 8b\n");
+            return 1;
+        }
 
         // 8b. Isolated device-address mismatch: same UID, same eps=1e-6f, same n_nodes/n_subgraphs/AR plan,
         //     only new buffers/device addresses.
@@ -585,6 +618,97 @@ int main() {
             return 1;
         }
 
+        // 8c-isolated. Direct AR-metadata revalidation test with 100% identical logical & per-device
+        //              tensor snapshots: only post_allreduce / fuse_skip metadata changes on plan_build_gen bump.
+        if (comm_init && comm_free && wg_init && wg_free && wg_try_compute) {
+            ggml_backend_t bes[2] = {
+                ggml_backend_dev_init(gpus[0], nullptr),
+                ggml_backend_dev_init(gpus[1], nullptr),
+            };
+            void * cctx = (bes[0] && bes[1]) ? comm_init(bes, 2) : nullptr;
+            void * wctx_iso = cctx ? wg_init(bes, 2, cctx) : nullptr;
+            if (wctx_iso) {
+                ggml_init_params dip = { 16 * ggml_tensor_overhead() + 4 * ggml_graph_overhead(), nullptr, true };
+                ggml_context * dctx0 = ggml_init(dip);
+                ggml_context * dctx1 = ggml_init(dip);
+                ggml_tensor * a0 = ggml_new_tensor_1d(dctx0, GGML_TYPE_F32, 64);
+                ggml_tensor * b0 = ggml_new_tensor_1d(dctx0, GGML_TYPE_F32, 64);
+                ggml_tensor * c0 = ggml_add(dctx0, a0, b0);
+                ggml_tensor * d0 = ggml_add(dctx0, c0, b0);
+                ggml_backend_buffer_t dbuf0 = ggml_backend_alloc_ctx_tensors(dctx0, bes[0]);
+
+                ggml_tensor * a1 = ggml_new_tensor_1d(dctx1, GGML_TYPE_F32, 64);
+                ggml_tensor * b1 = ggml_new_tensor_1d(dctx1, GGML_TYPE_F32, 64);
+                ggml_tensor * c1 = ggml_add(dctx1, a1, b1);
+                ggml_tensor * d1 = ggml_add(dctx1, c1, b1);
+                ggml_backend_buffer_t dbuf1 = ggml_backend_alloc_ctx_tensors(dctx1, bes[1]);
+
+                ggml_cgraph * lg  = ggml_new_graph(dctx0);
+                ggml_build_forward_expand(lg, d0);
+                lg->uid = 0x990001u;
+
+                ggml_cgraph * sg0a = ggml_new_graph(dctx0);
+                ggml_build_forward_expand(sg0a, c0);
+                ggml_cgraph * sg0b = ggml_new_graph(dctx0);
+                ggml_build_forward_expand(sg0b, d0);
+
+                ggml_cgraph * sg1a = ggml_new_graph(dctx1);
+                ggml_build_forward_expand(sg1a, c1);
+                ggml_cgraph * sg1b = ggml_new_graph(dctx1);
+                ggml_build_forward_expand(sg1b, d1);
+
+                ggml_cgraph * sg_dev0[2] = { sg0a, sg0b };
+                ggml_cgraph * sg_dev1[2] = { sg1a, sg1b };
+                ggml_cgraph * const * sg_ptrs[2] = { sg_dev0, sg_dev1 };
+
+                uint8_t post_ar_a[2] = { 1, 1 };
+                uint8_t post_ar_b[2] = { 1, 0 };
+                uint8_t pre_g[2]     = { 0, 0 };
+                int     fskip_a[2]   = { 0, 0 };
+                int     fskip_b[2]   = { 3, 0 };
+                auto noop_eval = [](void *, bool, bool) -> enum ggml_status { return GGML_STATUS_SUCCESS; };
+
+                const uint64_t cap_iso0 = get_captures();
+                const uint64_t rep_iso0 = get_replays();
+                // Warmup + capture + replay with post_ar_a, fskip_a, plan_build_gen=1.
+                if (wg_try_compute(wctx_iso, lg, sg_ptrs, post_ar_a, pre_g, fskip_a, 2, 0, 0, 1, noop_eval, nullptr) != 0 ||
+                    wg_try_compute(wctx_iso, lg, sg_ptrs, post_ar_a, pre_g, fskip_a, 2, 0, 0, 1, noop_eval, nullptr) != 1 ||
+                    wg_try_compute(wctx_iso, lg, sg_ptrs, post_ar_a, pre_g, fskip_a, 2, 0, 0, 1, noop_eval, nullptr) != 1 ||
+                    get_captures() != cap_iso0 + 1 || get_replays() != rep_iso0 + 1) {
+                    std::fprintf(stderr, "FAIL: 8c-isolated initial capture/replay failed\n");
+                    return 1;
+                }
+                // Identical tensors & subgraphs, plan_build_gen=2, ONLY post_allreduce changed -> must reject replay!
+                const int rc_ar_chg = wg_try_compute(wctx_iso, lg, sg_ptrs, post_ar_b, pre_g, fskip_a, 2, 0, 0, 2, noop_eval, nullptr);
+                if (rc_ar_chg != 0 || get_captures() != cap_iso0 + 1 || get_replays() != rep_iso0 + 1) {
+                    std::fprintf(stderr, "FAIL: 8c-isolated post_allreduce change was not rejected (rc=%d)\n", rc_ar_chg);
+                    return 1;
+                }
+                // Complete recapture + replay with post_ar_b.
+                if (wg_try_compute(wctx_iso, lg, sg_ptrs, post_ar_b, pre_g, fskip_a, 2, 0, 0, 2, noop_eval, nullptr) != 1 ||
+                    wg_try_compute(wctx_iso, lg, sg_ptrs, post_ar_b, pre_g, fskip_a, 2, 0, 0, 2, noop_eval, nullptr) != 1 ||
+                    get_captures() != cap_iso0 + 2 || get_replays() != rep_iso0 + 2) {
+                    std::fprintf(stderr, "FAIL: 8c-isolated post_allreduce recapture failed\n");
+                    return 1;
+                }
+                // Identical tensors & subgraphs, plan_build_gen=3, ONLY fuse_skip changed -> must reject replay!
+                const int rc_fs_chg = wg_try_compute(wctx_iso, lg, sg_ptrs, post_ar_b, pre_g, fskip_b, 2, 0, 0, 3, noop_eval, nullptr);
+                if (rc_fs_chg != 0 || get_captures() != cap_iso0 + 2 || get_replays() != rep_iso0 + 2) {
+                    std::fprintf(stderr, "FAIL: 8c-isolated fuse_skip change was not rejected (rc=%d)\n", rc_fs_chg);
+                    return 1;
+                }
+
+                wg_free(wctx_iso);
+                ggml_backend_buffer_free(dbuf1);
+                ggml_backend_buffer_free(dbuf0);
+                ggml_free(dctx1);
+                ggml_free(dctx0);
+            }
+            if (cctx)   { comm_free(cctx); }
+            if (bes[1]) { ggml_backend_free(bes[1]); }
+            if (bes[0]) { ggml_backend_free(bes[0]); }
+        }
+
         // 8d. Property change during incomplete warmup must restart warmup (no premature capture on call #2).
         GraphInstance g_mut = build_mlp_graph(mbe, H, 3, N_LAYERS, w_up, w_dn, gamma);
         const uint64_t cap3 = get_captures();
@@ -594,8 +718,8 @@ int main() {
             std::fprintf(stderr, "FAIL: mid-warmup call #1 should not capture/replay\n");
             return 1;
         }
-        if (!set_first_rms_eps_and_realloc(g_mut, 1.0f)) {
-            std::fprintf(stderr, "FAIL: set_first_rms_eps_and_realloc(1.0f) failed for g_mut\n");
+        if (!set_first_rms_eps_and_reinit(g_mut, 1.0f)) {
+            std::fprintf(stderr, "FAIL: set_first_rms_eps_and_reinit(1.0f) failed for g_mut\n");
             return 1;
         }
         check_exact("T=3 mid-warmup mut call #2", y3_eps_a_ref, run_and_read(g_mut, x3_a));
