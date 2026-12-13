@@ -553,6 +553,24 @@ static std::string write_mmproj_meta_gguf(const std::string & name, bool has_vis
 }
 
 static void test_replica_mmproj_placement() {
+    const char * prev_dyn = std::getenv("LLAMA_VISION_DYNAMIC");
+    const bool had_dyn = prev_dyn != nullptr;
+    const std::string saved_dyn = had_dyn ? std::string(prev_dyn) : std::string();
+    auto set_dyn = [](const char * v) {
+#if defined(_WIN32)
+        _putenv_s("LLAMA_VISION_DYNAMIC", v ? v : "");
+#else
+        if (v) { setenv("LLAMA_VISION_DYNAMIC", v, 1); } else { unsetenv("LLAMA_VISION_DYNAMIC"); }
+#endif
+    };
+    struct dyn_env_guard {
+        bool had;
+        std::string saved;
+        decltype(set_dyn) fn;
+        ~dyn_env_guard() { fn(had ? saved.c_str() : nullptr); }
+    } env_guard { had_dyn, saved_dyn, set_dyn };
+    set_dyn(nullptr);
+
     const std::string vis_path = write_mmproj_meta_gguf("visonly", true, false);
     const std::string aud_path = write_mmproj_meta_gguf("visaud",  true, true);
     int dummy0 = 0, dummy1 = 1;
