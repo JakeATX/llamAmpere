@@ -1240,7 +1240,12 @@ static void ai2p_mm_kernels(const uint8_t * W, const int8_t * q, const float * s
 // in a persistent buffer (ai_prep_cache in common.cuh, the q8_cache discipline), so the group runs one prep. A hit
 // returns the bytes the skipped launch would have written: the weight kernels see identical inputs, so the output is
 // bit-identical. LLAMA_KAIFUSE=0 (or GGML_CUDA_AI_PREP_CACHE=0) is the kill switch.
-enum ai4_prep_variant { AI4_PREP_PLAIN = 0, AI4_PREP_SWAP8 = 1, AI4_PREP_XPERM = 2, AI4_PREP_LINEAR = 3 };
+enum ai4_prep_variant { AI4_PREP_PLAIN = 0, AI4_PREP_SWAP8 = 1, AI4_PREP_XPERM = 2, AI4_PREP_LINEAR = 3, AI4_PREP_M30 = 5 };
+
+static bool ai4_fast_m30_enabled() {
+    static const bool v = ai4_env_int("GGML_CUDA_AI4_FAST_M30", nullptr, 0) != 0;
+    return v;
+}
 
 static bool ai4_prep_cache_on() {
     static const bool v = ai4_env_int("LLAMA_KAIFUSE", nullptr, 1) != 0 && ai4_env_int("GGML_CUDA_AI_PREP_CACHE", nullptr, 1) != 0;
@@ -1252,6 +1257,7 @@ static void ai4_quantize_variant(int variant, const float * X, int64_t N, int K,
         case AI4_PREP_SWAP8:  ai4_quantize_x<true>(X, N, K, xsh, q, s, stream); break;
         case AI4_PREP_XPERM:  ai4_quantize_x<false, true>(X, N, K, xsh, q, s, stream); break;
         case AI4_PREP_LINEAR: ai4_quantize_x<false, false, true>(X, N, K, xsh, q, s, stream); break;
+        case AI4_PREP_M30:    ggml_cuda_ai4_quantize_m30(X, N, K, q, s, stream); break;
         default:              ai4_quantize_x(X, N, K, xsh, q, s, stream); break;
     }
 }
@@ -1336,7 +1342,7 @@ static bool ai4_prep_lookup_fused(ggml_backend_cuda_context & ctx, const ggml_te
             ctx.curr_stream_no != 0 || key->data != X || N <= 0 || N > AI4_PREP_FUSED_MAX_ROWS) {
         return false;
     }
-    const size_t ns     = (size_t) N*(K >> (7 + xsh));
+    const size_t ns     = (variant == AI4_PREP_M30 ? (size_t) 8 : (size_t) N)*(K >> (7 + xsh));
     const size_t q_off  = GGML_PAD(ns*sizeof(float), 256);
     const size_t bytes  = q_off + (size_t) N*K;
     const int    layout = xsh | variant << 1;
@@ -1371,7 +1377,7 @@ static void ai4_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * key, c
         ctx.fusion_stats.ai_prep_hits++;
         return;
     }
-    const size_t ns     = (size_t) N*(K >> (7 + xsh));
+    const size_t ns     = (variant == AI4_PREP_M30 ? (size_t) 8 : (size_t) N)*(K >> (7 + xsh));
     const size_t q_off  = GGML_PAD(ns*sizeof(float), 256);
     const size_t bytes  = q_off + (size_t) N*K;
     const int    layout = xsh | variant << 1;
@@ -1659,12 +1665,27 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
     const ai4_dense_prep_sel sel = ai4_dense_prep_select(t, M, N, K, ai4_ampere_sms(ctx));
     const bool swap8 = sel.swap8;
     const bool xperm = sel.xperm;
-    ai4_prep(ctx, key, X, N, K, xsh, swap8 ? AI4_PREP_SWAP8 : xperm ? AI4_PREP_XPERM : AI4_PREP_PLAIN, qa, sa, xq_p, xs_p);
     const int rate = ggml_ai4_rate(t);
     static const int small_splits = ai4_env_int("GGML_CUDA_AI23_SMALL_SPLIT", nullptr, 0);
+    const bool small_split_active = (rate == 2 || rate == 3) && !ggml_ai4v2_rate(t) && N <= 8 &&
+            (K == 5120 || K == 17408) && (small_splits == 2 || small_splits == 4);
+    const auto & dev = ggml_cuda_info().devices[ctx.device];
+    const bool m30_arch_ok = GGML_CUDA_CC_IS_NVIDIA(dev.cc) && dev.cc >= GGML_CUDA_CC_AMPERE;
+    const bool use_m30 = ai4_fast_m30_enabled() && ggml_cuda_ai4_decode_fast_enabled() &&
+            m30_arch_ok && xsh == 1 && N >= 1 && N <= 8 && M > 0 && M % 16 == 0 &&
+            K >= 2560 && K % 256 == 0 && !swap8 && !xperm && !small_split_active &&
+            (t == GGML_TYPE_AIT4_U || t == GGML_TYPE_AIT2_U);
+    ai4_prep(ctx, key, X, N, K, xsh,
+             use_m30 ? AI4_PREP_M30 : swap8 ? AI4_PREP_SWAP8 : xperm ? AI4_PREP_XPERM : AI4_PREP_PLAIN,
+             qa, sa, xq_p, xs_p);
+    if (use_m30) {
+        const bool ok = ggml_cuda_ai4_decode_fast_unit_try(
+                ctx, t, W, 0, nullptr, xq_p, xs_p, Y, M, N, K, 1, 1, 1, xsh, false, true);
+        GGML_ASSERT(ok && "ai4_fast_m30 precondition mismatch");
+        return;
+    }
     // This optional launch expects a scale header for every 128-column chunk.
-    if ((rate == 2 || rate == 3) && !ggml_ai4v2_rate(t) && N <= 8 && (K == 5120 || K == 17408) &&
-            (small_splits == 2 || small_splits == 4)) {
+    if (small_split_active) {
         ggml_cuda_pool_alloc<float> partial(ctx.pool(), (size_t) M*N*small_splits);
         // All valid two/three-bit layouts use H256 at these fixed K values.
         switch (ai4_lay_of(t)) {
