@@ -167,13 +167,14 @@ int main() {
     auto get_captures   = (u64_fn_t)            ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_capture_count");
     auto reset_counts   = (void_fn_t)           ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_reset_counts");
     auto graph_reset    = (graph_reset_fn_t)    ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_graph_reset");
-    auto comm_init      = (comm_init_fn_t)      ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_comm_init");
-    auto comm_free      = (comm_free_fn_t)      ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_comm_free");
+    auto comm_init      = (comm_init_fn_t)      ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_init");
+    auto comm_free      = (comm_free_fn_t)      ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_free");
     auto wg_init        = (wg_init_fn_t)        ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_init");
     auto wg_free        = (wg_free_fn_t)        ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_free");
     auto wg_try_compute = (wg_try_compute_fn_t) ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_try_compute");
-    if (!get_replays || !get_captures || !reset_counts) {
-        std::fprintf(stderr, "FAIL: whole-graph proc addresses not found in CUDA backend\n");
+    if (!get_replays || !get_captures || !reset_counts ||
+        !comm_init || !comm_free || !wg_init || !wg_free || !wg_try_compute) {
+        std::fprintf(stderr, "FAIL: whole-graph/comm proc addresses not found in CUDA backend\n");
         return 1;
     }
 
@@ -620,14 +621,18 @@ int main() {
 
         // 8c-isolated. Direct AR-metadata revalidation test with 100% identical logical & per-device
         //              tensor snapshots: only post_allreduce / fuse_skip metadata changes on plan_build_gen bump.
-        if (comm_init && comm_free && wg_init && wg_free && wg_try_compute) {
+        {
             ggml_backend_t bes[2] = {
                 ggml_backend_dev_init(gpus[0], nullptr),
                 ggml_backend_dev_init(gpus[1], nullptr),
             };
             void * cctx = (bes[0] && bes[1]) ? comm_init(bes, 2) : nullptr;
             void * wctx_iso = cctx ? wg_init(bes, 2, cctx) : nullptr;
-            if (wctx_iso) {
+            if (!bes[0] || !bes[1] || !cctx || !wctx_iso) {
+                std::fprintf(stderr, "FAIL: 8c-isolated backend/comm/whole-graph init failed\n");
+                return 1;
+            }
+            {
                 ggml_init_params dip = { 16 * ggml_tensor_overhead() + 4 * ggml_graph_overhead(), nullptr, true };
                 ggml_context * dctx0 = ggml_init(dip);
                 ggml_context * dctx1 = ggml_init(dip);
