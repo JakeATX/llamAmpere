@@ -53,6 +53,7 @@ GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_fuse_add(const ggml_cuda_ar_pipel
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_p2p_sized(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_tag3(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API size_t ggml_cuda_ar_pipeline_buf_bytes(const ggml_cuda_ar_pipeline * pipeline);
+GGML_BACKEND_API size_t ggml_cuda_ar_pipeline_copy_threshold(const ggml_cuda_ar_pipeline * pipeline);
 // [TSP35-POOL8] slot ring size: > 0 = event-wait pool (cudaStreamWaitEvent), < 0 = host-sync ring of -n slots, 0 = no pipeline
 GGML_BACKEND_API int  ggml_cuda_ar_pipeline_pool_size(const ggml_cuda_ar_pipeline * pipeline);
 
@@ -138,6 +139,18 @@ GGML_BACKEND_API bool ggml_cuda_ar_allreduce_add_rms_norm(
 //   R = (rms_norm(P0 + P1) * gamma_post + X) [* out_scale],  M = rms_norm(R) * gamma_pre
 // Writes R (res_dsts) and M (norm_dsts) only; out_scales entries may be nullptr (no multiplier).
 // Returns false to decline so the caller runs the unfused allreduce and graph nodes.
+GGML_BACKEND_API bool ggml_cuda_ar_sandwich_norm_fits(
+    const ggml_cuda_ar_pipeline * pipeline,
+    ggml_tensor * const         * partials,
+    ggml_tensor * const         * gammas_post,
+    ggml_tensor * const         * residuals,
+    ggml_tensor * const         * out_scales,
+    ggml_tensor * const         * res_dsts,
+    ggml_tensor * const         * rms_posts,
+    ggml_tensor * const         * rms_pres,
+    ggml_tensor * const         * gammas_pre,
+    ggml_tensor * const         * norm_dsts);
+
 GGML_BACKEND_API bool ggml_cuda_ar_allreduce_sandwich_norm(
     ggml_cuda_ar_pipeline * pipeline,
     ggml_backend_t        * backends,

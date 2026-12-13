@@ -1,12 +1,15 @@
 // Unit & bit-identity test for whole-window per-card CUDA graph capture (GGML_CUDA_WHOLE_GRAPH=1).
-// Builds 2-GPU -sm tensor multi-layer graphs (MUL_MAT -> AllReduce -> ADD -> RMS_NORM -> MUL),
-// warms up eagerly, captures whole-step per-card CUDA graphs across alternating verify widths
-// (T=3 and T=5) and a 1-AR boundary graph (ring3=1 fallback to mapped AR), replays them with
-// changing input activations, and checks bit-exactness against eager warmup + replay counters.
+// Tests:
+//   1. Independent eager references for two distinct inputs per width (T=3 and T=5), verifying outputs differ.
+//   2. Whole-graph capture & replay across alternating widths (T=3, T=5) with changing inputs (0-ULP bit-exact).
+//   3. Back-to-back async graph-to-graph replays (no intervening host sync) under a 10s AR timeout watchdog.
+//   4. 1-fused-norm-AR boundary graph (ring3==1 -> mapped AR fallback) warmup, capture, and bit-exact replay.
+//   5. Device graph-reset recovery (ggml_backend_cuda_graph_reset invalidates live whole graphs and re-captures cleanly).
 
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-impl.h"
 
 #include <cmath>
 #include <cstdio>
@@ -24,18 +27,32 @@ static void set_env_var(const char * name, const char * val) {
 #endif
 }
 
+static constexpr int TEST_H = 512;
+static constexpr int TEST_F = 1024;
+
 static ggml_backend_meta_split_state test_split_cb(const ggml_tensor * t, void *) {
+    ggml_backend_meta_split_state ss = {};
+    ss.n_segments = 1;
+    ss.nr[0]      = 1;
     if (std::strncmp(t->name, "w_up_", 5) == 0) {
-        return { GGML_BACKEND_SPLIT_AXIS_1, { 0 }, { 1 }, 1 };
+        ss.axis  = GGML_BACKEND_SPLIT_AXIS_1;
+        ss.ne[0] = TEST_F / 2;
+        ss.ne[1] = TEST_F / 2;
+        return ss;
     }
     if (std::strncmp(t->name, "w_dn_", 5) == 0) {
-        return { GGML_BACKEND_SPLIT_AXIS_0, { 0 }, { 1 }, 1 };
+        ss.axis  = GGML_BACKEND_SPLIT_AXIS_0;
+        ss.ne[0] = TEST_F / 2;
+        ss.ne[1] = TEST_F / 2;
+        return ss;
     }
-    return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, { 0 }, { 1 }, 1 };
+    ss.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    return ss;
 }
 
 struct GraphInstance {
     int                   T        = 0;
+    uint64_t              uid      = 0;
     ggml_context        * xctx     = nullptr;
     ggml_backend_buffer_t xbuf     = nullptr;
     ggml_tensor         * x_in     = nullptr;
@@ -96,7 +113,21 @@ static GraphInstance build_mlp_graph(
         std::fprintf(stderr, "FAIL: ggml_gallocr_alloc_graph failed (T=%d, layers=%d)\n", T, n_layers);
         std::exit(1);
     }
+    gi.uid     = ggml_graph_next_uid();
+    gi.gf->uid = gi.uid;
     return gi;
+}
+
+static bool vectors_differ(const std::vector<float> & a, const std::vector<float> & b) {
+    if (a.size() != b.size()) {
+        return true;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::fabs(a[i] - b[i]) > 1e-3f) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int main() {
@@ -114,20 +145,23 @@ int main() {
     ggml_backend_reg_t reg0 = ggml_backend_dev_backend_reg(gpus[0]);
     typedef uint64_t (*u64_fn_t)();
     typedef void (*void_fn_t)();
-    auto get_replays  = (u64_fn_t)  ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_replay_count");
-    auto get_captures = (u64_fn_t)  ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_capture_count");
-    auto reset_counts = (void_fn_t) ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_reset_counts");
+    typedef bool (*graph_reset_fn_t)(ggml_backend_t);
+    auto get_replays  = (u64_fn_t)         ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_replay_count");
+    auto get_captures = (u64_fn_t)         ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_capture_count");
+    auto reset_counts = (void_fn_t)        ggml_backend_reg_get_proc_address(reg0, "ggml_cuda_whole_graph_reset_counts");
+    auto graph_reset  = (graph_reset_fn_t) ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_graph_reset");
     if (!get_replays || !get_captures || !reset_counts) {
         std::fprintf(stderr, "FAIL: whole-graph proc addresses not found in CUDA backend\n");
         return 1;
     }
 
-    // Enable whole-window per-card graph capture + fused AR+ADD+RMSNorm.
+    // Enable whole-window per-card graph capture + fused AR+ADD+RMSNorm + 10s hang watchdog.
     set_env_var("GGML_CUDA_WHOLE_GRAPH", "1");
     set_env_var("GGML_CUDA_AR_FUSE_NORM", "1");
     set_env_var("GGML_CUDA_AR_BF16_THRESHOLD", "1");
     set_env_var("GGML_CUDA_AR_TAG3", "0");
     set_env_var("GGML_CUDA_AR_P2P", "0");
+    set_env_var("GGML_CUDA_AR_TIMEOUT_MS", "10000");
     reset_counts();
 
     ggml_backend_dev_t mdev = ggml_backend_meta_device(gpus, 2, test_split_cb, nullptr);
@@ -137,8 +171,8 @@ int main() {
         return 1;
     }
 
-    const int H = 512;
-    const int F = 1024;
+    const int H = TEST_H;
+    const int F = TEST_F;
     const int N_LAYERS = 4;
 
     ggml_init_params wip = { 64 * ggml_tensor_overhead(), nullptr, true };
@@ -174,11 +208,9 @@ int main() {
         }
     }
 
-    // Build two 4-layer graphs (simulating adaptive verify widths T=3 and T=5)
-    // plus one 2-layer graph (1 fused-norm boundary -> tests ring3==1 mapped fallback).
-    GraphInstance g3 = build_mlp_graph(mbe, H, 3, N_LAYERS, w_up, w_dn, gamma);
-    GraphInstance g5 = build_mlp_graph(mbe, H, 5, N_LAYERS, w_up, w_dn, gamma);
-    GraphInstance g1ar = build_mlp_graph(mbe, H, 2, 2, w_up, w_dn, gamma);
+    GraphInstance g3   = build_mlp_graph(mbe, H, 3, N_LAYERS, w_up, w_dn, gamma);
+    GraphInstance g5   = build_mlp_graph(mbe, H, 5, N_LAYERS, w_up, w_dn, gamma);
+    GraphInstance g1ar = build_mlp_graph(mbe, H, 2, 2,        w_up, w_dn, gamma);
 
     auto run_and_read = [&](GraphInstance & gi, const std::vector<float> & x) -> std::vector<float> {
         ggml_backend_tensor_set(gi.x_in, x.data(), 0, x.size() * sizeof(float));
@@ -188,6 +220,15 @@ int main() {
         }
         std::vector<float> y((size_t) H * gi.T);
         ggml_backend_tensor_get(gi.out, y.data(), 0, y.size() * sizeof(float));
+        return y;
+    };
+
+    // Independent eager reference using uid == 0 (never enters whole-graph capture).
+    auto run_eager_ref = [&](GraphInstance & gi, const std::vector<float> & x) -> std::vector<float> {
+        const uint64_t saved_uid = gi.gf->uid;
+        gi.gf->uid = 0;
+        std::vector<float> y = run_and_read(gi, x);
+        gi.gf->uid = saved_uid;
         return y;
     };
 
@@ -219,63 +260,107 @@ int main() {
     for (auto & v : x5_b) { v = dx(rng); }
     for (auto & v : x2_a) { v = dx(rng); }
 
-    // 1. Warmup call #1 (eager per-subgraph) -> capture call #2 (whole-graph) -> replay call #3
-    const auto y3_eager   = run_and_read(g3, x3_a);
-    const auto y3_capture = run_and_read(g3, x3_a);
-    const auto y3_replay1 = run_and_read(g3, x3_a);
-    check_exact("T=3 capture vs eager", y3_eager, y3_capture);
-    check_exact("T=3 replay1 vs eager", y3_eager, y3_replay1);
-
-    const auto y5_eager   = run_and_read(g5, x5_a);
-    const auto y5_capture = run_and_read(g5, x5_a);
-    const auto y5_replay1 = run_and_read(g5, x5_a);
-    check_exact("T=5 capture vs eager", y5_eager, y5_capture);
-    check_exact("T=5 replay1 vs eager", y5_eager, y5_replay1);
-
-    // 2. Alternate T=3 and T=5 with changing inputs (exercises LRU hit + ring3 slot wraparound)
-    const auto y3_b_ref = run_and_read(g3, x3_b);
-    const auto y5_b_ref = run_and_read(g5, x5_b);
-    for (int iter = 0; iter < 6; ++iter) {
-        const auto y3_a_got = run_and_read(g3, x3_a);
-        const auto y5_a_got = run_and_read(g5, x5_a);
-        const auto y3_b_got = run_and_read(g3, x3_b);
-        const auto y5_b_got = run_and_read(g5, x5_b);
-        check_exact("T=3 alt-a", y3_eager, y3_a_got);
-        check_exact("T=5 alt-a", y5_eager, y5_a_got);
-        check_exact("T=3 alt-b", y3_b_ref, y3_b_got);
-        check_exact("T=5 alt-b", y5_b_ref, y5_b_got);
+    // 1. Compute independent eager references for BOTH input sets BEFORE any capture.
+    const auto y3_a_ref = run_eager_ref(g3, x3_a);
+    const auto y3_b_ref = run_eager_ref(g3, x3_b);
+    const auto y5_a_ref = run_eager_ref(g5, x5_a);
+    const auto y5_b_ref = run_eager_ref(g5, x5_b);
+    const auto y2_a_ref = run_eager_ref(g1ar, x2_a);
+    if (!vectors_differ(y3_a_ref, y3_b_ref) || !vectors_differ(y5_a_ref, y5_b_ref)) {
+        std::fprintf(stderr, "FAIL: distinct inputs produced identical eager outputs\n");
+        return 1;
+    }
+    if (get_captures() != 0 || get_replays() != 0) {
+        std::fprintf(stderr, "FAIL: uid==0 eager ref unexpectedly triggered capture/replay\n");
+        return 1;
     }
 
-    // 3. Test 1-fused-norm-AR graph (ring3==1 -> mapped fallback, should still capture & replay cleanly!)
-    const auto y2_eager   = run_and_read(g1ar, x2_a);
-    const auto y2_capture = run_and_read(g1ar, x2_a);
-    const auto y2_replay  = run_and_read(g1ar, x2_a);
-    // Note: eager warmup ran fused AR+ADD+RMSNorm while 1-AR capture fell back to mapped AR + separate ADD/RMSNorm,
-    // so check max_abs_diff <= 1e-4 for the 1-AR graph and bit-exact between capture and replay.
-    check_exact("1-AR replay vs capture", y2_capture, y2_replay);
-    for (size_t i = 0; i < y2_eager.size(); ++i) {
-        if (std::fabs(y2_eager[i] - y2_capture[i]) > 1e-4f) {
-            std::fprintf(stderr, "FAIL [1-AR vs eager]: diff=%.8g at %zu\n",
-                         std::fabs(y2_eager[i] - y2_capture[i]), i);
+    // 2. Warmup (#1) -> Capture (#2) -> Replay (#3) for both T=3 and T=5.
+    const auto y3_warm = run_and_read(g3, x3_a);
+    const auto y3_cap  = run_and_read(g3, x3_a);
+    const auto y3_rep1 = run_and_read(g3, x3_a);
+    check_exact("T=3 warm vs eager", y3_a_ref, y3_warm);
+    check_exact("T=3 cap  vs eager", y3_a_ref, y3_cap);
+    check_exact("T=3 rep1 vs eager", y3_a_ref, y3_rep1);
+
+    const auto y5_warm = run_and_read(g5, x5_a);
+    const auto y5_cap  = run_and_read(g5, x5_a);
+    const auto y5_rep1 = run_and_read(g5, x5_a);
+    check_exact("T=5 warm vs eager", y5_a_ref, y5_warm);
+    check_exact("T=5 cap  vs eager", y5_a_ref, y5_cap);
+    check_exact("T=5 rep1 vs eager", y5_a_ref, y5_rep1);
+
+    // 3. Alternate T=3 and T=5 with changing inputs against independent eager references.
+    for (int iter = 0; iter < 4; ++iter) {
+        check_exact("T=3 alt-a", y3_a_ref, run_and_read(g3, x3_a));
+        check_exact("T=5 alt-a", y5_a_ref, run_and_read(g5, x5_a));
+        check_exact("T=3 alt-b", y3_b_ref, run_and_read(g3, x3_b));
+        check_exact("T=5 alt-b", y5_b_ref, run_and_read(g5, x5_b));
+    }
+
+    // 4. Async back-to-back graph-to-graph replays without intervening host synchronization.
+    ggml_backend_tensor_set(g3.x_in, x3_b.data(), 0, x3_b.size() * sizeof(float));
+    ggml_backend_tensor_set(g5.x_in, x5_b.data(), 0, x5_b.size() * sizeof(float));
+    for (int iter = 0; iter < 4; ++iter) {
+        if (ggml_backend_graph_compute_async(mbe, g3.gf) != GGML_STATUS_SUCCESS ||
+            ggml_backend_graph_compute_async(mbe, g5.gf) != GGML_STATUS_SUCCESS) {
+            std::fprintf(stderr, "FAIL: async back-to-back replay failed at iter %d\n", iter);
+            return 1;
+        }
+    }
+    ggml_backend_synchronize(mbe);
+    std::vector<float> y3_async((size_t) H * 3), y5_async((size_t) H * 5);
+    ggml_backend_tensor_get(g3.out, y3_async.data(), 0, y3_async.size() * sizeof(float));
+    ggml_backend_tensor_get(g5.out, y5_async.data(), 0, y5_async.size() * sizeof(float));
+    check_exact("T=3 async back-to-back", y3_b_ref, y3_async);
+    check_exact("T=5 async back-to-back", y5_b_ref, y5_async);
+
+    // 5. 1-fused-norm-AR graph (ring3==1 -> mapped fallback, warms unfused, captures & replays).
+    const auto y2_warm = run_and_read(g1ar, x2_a);
+    const auto y2_cap  = run_and_read(g1ar, x2_a);
+    const auto y2_rep  = run_and_read(g1ar, x2_a);
+    check_exact("1-AR cap vs warm", y2_warm, y2_cap);
+    check_exact("1-AR rep vs cap",  y2_cap,  y2_rep);
+    for (size_t i = 0; i < y2_a_ref.size(); ++i) {
+        if (std::fabs(y2_a_ref[i] - y2_cap[i]) > 1e-4f) {
+            std::fprintf(stderr, "FAIL [1-AR vs fused eager]: diff=%.8g at %zu\n",
+                         std::fabs(y2_a_ref[i] - y2_cap[i]), i);
             return 1;
         }
     }
 
-    const uint64_t n_cap = get_captures();
-    const uint64_t n_rep = get_replays();
-    std::printf("test-whole-graph: captures=%llu replays=%llu\n",
-                (unsigned long long) n_cap, (unsigned long long) n_rep);
-
-    if (n_cap != 3) {
+    const uint64_t cap_before_reset = get_captures();
+    const uint64_t rep_before_reset = get_replays();
+    if (cap_before_reset != 3) {
         std::fprintf(stderr, "FAIL: expected 3 captures (T=3, T=5, 1-AR), got %llu\n",
-                     (unsigned long long) n_cap);
+                     (unsigned long long) cap_before_reset);
         return 1;
     }
-    if (n_rep < 28) {
-        std::fprintf(stderr, "FAIL: expected >= 28 replays, got %llu\n",
-                     (unsigned long long) n_rep);
+    if (rep_before_reset < 27) {
+        std::fprintf(stderr, "FAIL: expected >= 27 replays, got %llu\n",
+                     (unsigned long long) rep_before_reset);
         return 1;
     }
+
+    // 6. Device graph-reset recovery: reset CUDA0 graphs and verify g3 cleanly re-warms & re-captures.
+    if (graph_reset != nullptr) {
+        ggml_backend_t be0 = ggml_backend_dev_init(gpus[0], nullptr);
+        if (be0 != nullptr) {
+            graph_reset(be0);
+            ggml_backend_free(be0);
+            check_exact("T=3 post-reset warm", y3_a_ref, run_and_read(g3, x3_a));
+            check_exact("T=3 post-reset cap",  y3_a_ref, run_and_read(g3, x3_a));
+            check_exact("T=3 post-reset rep",  y3_a_ref, run_and_read(g3, x3_a));
+            if (get_captures() != cap_before_reset + 1) {
+                std::fprintf(stderr, "FAIL: expected re-capture after graph_reset (%llu -> %llu)\n",
+                             (unsigned long long) cap_before_reset, (unsigned long long) get_captures());
+                return 1;
+            }
+        }
+    }
+
+    std::printf("test-whole-graph: PASS (captures=%llu replays=%llu)\n",
+                (unsigned long long) get_captures(), (unsigned long long) get_replays());
 
     g1ar.free_all();
     g5.free_all();
@@ -283,7 +368,5 @@ int main() {
     ggml_backend_buffer_free(wbuf);
     ggml_free(wctx);
     ggml_backend_free(mbe);
-
-    std::printf("test-whole-graph: PASS\n");
     return 0;
 }

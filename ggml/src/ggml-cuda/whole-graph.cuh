@@ -26,11 +26,18 @@ bool ggml_cuda_whole_graph_log_enabled();
 // directly into the capturing stream without nested capture or child graphs.
 bool ggml_cuda_whole_graph_is_capturing(int device);
 
+// Device-level lifetime hooks called by ggml_backend_cuda_graph_reset(_stream)
+// and ggml_backend_cuda_pool_trim(_stream) so whole-graph executables never
+// survive a scratch/pool reset and pool trim never unmaps live captured memory.
+void ggml_cuda_whole_graph_reset_device(int device);
+bool ggml_cuda_whole_graph_has_active_graphs(int device);
+
 // Evaluation callback invoked by ggml_backend_cuda_whole_graph_try_compute
-// during capture to run the meta backend's subgraph + AllReduce dispatch loop.
+// during capture (in_capture=true) or fallback warmup (in_capture=false).
 typedef enum ggml_status (*ggml_cuda_whole_graph_eval_fn_t)(
     void * user_data,
-    bool   allow_fuse_norm);
+    bool   allow_fuse_norm,
+    bool   in_capture);
 
 // Proc-address entry points registered by ggml-cuda for ggml-backend-meta.
 void * ggml_backend_cuda_whole_graph_init(
@@ -43,7 +50,7 @@ void ggml_backend_cuda_whole_graph_free(void * wg_ctx);
 void ggml_backend_cuda_whole_graph_invalidate(void * wg_ctx);
 
 // Returns:
-//   1  -> whole-graph handled this call (replayed or captured + launched)
+//   1  -> whole-graph handled this call (replayed, captured + launched, or ran fallback warmup)
 //   0  -> declined or warming up (caller should run normal subgraph dispatch)
 //  -1  -> evaluation error (caller should return GGML_STATUS_FAILED)
 int ggml_backend_cuda_whole_graph_try_compute(
@@ -56,6 +63,7 @@ int ggml_backend_cuda_whole_graph_try_compute(
     size_t                             n_subgraphs,
     uint64_t                           plan_reset_gen,
     uint64_t                           plan_epoch,
+    uint64_t                           plan_build_gen,
     ggml_cuda_whole_graph_eval_fn_t    eval_fn,
     void                             * eval_user_data);
 

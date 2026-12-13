@@ -3015,8 +3015,8 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
         GGML_ABORT("Conflicting GGML_CUDA_AR_P2P=2 and GGML_CUDA_AR_MAPPED=2");
     }
     if (!env) {
-        if (req_p2p_strict || req_p2p_sized || req_mapped || ggml_cuda_whole_graph_enabled()) {
-            // Explicit GGML_CUDA_AR_P2P=2/3, GGML_CUDA_AR_MAPPED=1/2, or GGML_CUDA_WHOLE_GRAPH=1 selects the internal pipeline.
+        if (req_p2p_strict || req_p2p_sized || req_mapped || (n_backends == 2 && ggml_cuda_whole_graph_enabled())) {
+            // Explicit GGML_CUDA_AR_P2P=2/3, GGML_CUDA_AR_MAPPED=1/2, or 2-GPU GGML_CUDA_WHOLE_GRAPH=1 selects the internal pipeline.
             ggml_backend_cuda_comm_init_internal(ret);
         } else {
             // Platform default: Linux uses NCCL, otherwise (generally Windows) internal
@@ -6900,6 +6900,7 @@ bool ggml_backend_cuda_graph_reset(ggml_backend_t backend) {
     }
 
     auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_whole_graph_reset_device(cuda_ctx->device);
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, [] {
         return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0;
@@ -6955,7 +6956,7 @@ size_t ggml_backend_cuda_pool_trim(ggml_backend_t backend) {
         return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0;
     });
 #ifdef USE_CUDA_GRAPH
-    if (!cuda_ctx->cuda_graphs.empty()) {
+    if (!cuda_ctx->cuda_graphs.empty() || ggml_cuda_whole_graph_has_active_graphs(cuda_ctx->device)) {
         GGML_LOG_WARN("%s: retained CUDA graphs; trim skipped\n", __func__);
         return 0;
     }
@@ -7024,6 +7025,7 @@ static bool ggml_backend_cuda_graph_reset_stream(ggml_backend_t backend) {
     }
 
     auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_whole_graph_reset_device(cuda_ctx->device);
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, [] {
         return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0;
@@ -7059,7 +7061,9 @@ static size_t ggml_backend_cuda_pool_trim_stream(ggml_backend_t backend, ggml_ba
         return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0;
     });
 #ifdef USE_CUDA_GRAPH
-    if (!cuda_ctx->cuda_graphs.empty() || (peer_ctx != nullptr && !peer_ctx->cuda_graphs.empty())) {
+    if (!cuda_ctx->cuda_graphs.empty() ||
+            ggml_cuda_whole_graph_has_active_graphs(cuda_ctx->device) ||
+            (peer_ctx != nullptr && (!peer_ctx->cuda_graphs.empty() || ggml_cuda_whole_graph_has_active_graphs(peer_ctx->device)))) {
         GGML_LOG_WARN("%s: retained CUDA graphs; trim skipped\n", __func__);
         return 0;
     }
@@ -23659,7 +23663,9 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             }
 
             static thread_local ggml_cuda_op_times op_times_state;
-            ggml_cuda_op_times * op_times = !use_cuda_graph && ggml_cuda_op_times::min_ms() > 0.0f ? &op_times_state : nullptr;
+            ggml_cuda_op_times * op_times =
+                !use_cuda_graph && !ggml_cuda_whole_graph_is_capturing(cuda_ctx->device) && ggml_cuda_op_times::min_ms() > 0.0f
+                ? &op_times_state : nullptr;
             cudaStream_t op_times_stream = cuda_ctx->stream(cuda_ctx->device, 0);
             ggml_cuda_host_block_timer host_block;
 
@@ -27594,7 +27600,9 @@ bool ggml_cuda_whole_graph_aux_disallowed() {
     return ggml_cuda_lsa_ahead_graphs() ||
            ggml_cuda_lsa_j3_graphs() ||
            ggml_cuda_nvfp4_planar_enabled() ||
-           ggml_cuda_moe_distinct_stats_on();
+           ggml_cuda_moe_distinct_stats_on() ||
+           ggml_cuda_moe_table_prefetch_enabled() ||
+           ggml_cuda_op_times::min_ms() > 0.0f;
 }
 
 int64_t ggml_cuda_whole_graph_batch_rows(const struct ggml_cgraph * cgraph) {

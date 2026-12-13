@@ -2808,10 +2808,9 @@ struct ggml_backend_meta_context {
     ggml_backend_meta_conv_ring_deps_fn_t conv_ring_deps = nullptr;
 
     // Whole-window per-card CUDA graph capture (GGML_CUDA_WHOLE_GRAPH=1, default off).
-    typedef enum ggml_status (*ggml_backend_meta_wg_eval_fn_t)(void * user_data, bool allow_fuse_norm);
+    typedef enum ggml_status (*ggml_backend_meta_wg_eval_fn_t)(void * user_data, bool allow_fuse_norm, bool in_capture);
     typedef void * (*ggml_backend_meta_wg_init_fn_t)(ggml_backend_t * backends, size_t n_backends, void * comm_ctx);
     typedef void   (*ggml_backend_meta_wg_free_fn_t)(void * wg_ctx);
-    typedef void   (*ggml_backend_meta_wg_invalidate_fn_t)(void * wg_ctx);
     typedef int    (*ggml_backend_meta_wg_try_compute_fn_t)(
         void * wg_ctx,
         const struct ggml_cgraph * logical_cgraph,
@@ -2822,12 +2821,14 @@ struct ggml_backend_meta_context {
         size_t n_subgraphs,
         uint64_t plan_reset_gen,
         uint64_t plan_epoch,
+        uint64_t plan_build_gen,
         ggml_backend_meta_wg_eval_fn_t eval_fn,
         void * eval_user_data);
     void *                                 wg_ctx         = nullptr;
     ggml_backend_meta_wg_free_fn_t         wg_free        = nullptr;
-    ggml_backend_meta_wg_invalidate_fn_t   wg_invalidate  = nullptr;
     ggml_backend_meta_wg_try_compute_fn_t  wg_try_compute = nullptr;
+    uint64_t                               plan_build_gen = 0;
+    uint64_t                               plan_build_seq = 0;
     std::vector<std::vector<ggml_cgraph *>> wg_sg_ptrs;
     std::vector<ggml_cgraph * const *>     wg_sg_dev_ptrs;
     std::vector<uint8_t>                   wg_post_ar;
@@ -2848,7 +2849,8 @@ struct ggml_backend_meta_context {
             std::vector<ggml_tensor *> gather_tensors;
             std::vector<ggml_tensor *> gather_srcs;
         };
-        uint64_t                     uid           = 0;
+        uint64_t                     uid            = 0;
+        uint64_t                     plan_build_gen = 0;
         ggml_context_ptr             ctx;
         std::vector<ggml_cgraph *>   cgraphs_aux;
         std::vector<ggml_tensor *>   nodes_aux;
@@ -2870,6 +2872,7 @@ struct ggml_backend_meta_context {
 
     void plan_swap(plan_state & p) {
         std::swap(p.uid, uid);
+        std::swap(p.plan_build_gen, plan_build_gen);
         std::swap(p.ctx, ctx);
         std::swap(p.cgraphs_aux, cgraphs_aux);
         std::swap(p.nodes_aux, nodes_aux);
@@ -2894,8 +2897,7 @@ struct ggml_backend_meta_context {
             if (v != nullptr && v[0] != '\0') {
                 plan_cache_n = std::max(0, std::min(256, atoi(v)));
             } else {
-                const char * wg = getenv("GGML_CUDA_WHOLE_GRAPH");
-                plan_cache_n = (wg != nullptr && atoi(wg) != 0) ? 32 : 0;
+                plan_cache_n = (wg_ctx != nullptr) ? 32 : 0;
             }
             if (plan_cache_n > 0) {
                 GGML_LOG_INFO("%s: [TSP35-PLANCACHE] subgraph plan cache on, %d entries\n", __func__, plan_cache_n);
@@ -3085,8 +3087,6 @@ struct ggml_backend_meta_context {
                         ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_init");
                     wg_free = (ggml_backend_meta_wg_free_fn_t)
                         ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_free");
-                    wg_invalidate = (ggml_backend_meta_wg_invalidate_fn_t)
-                        ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_invalidate");
                     wg_try_compute = (ggml_backend_meta_wg_try_compute_fn_t)
                         ggml_backend_reg_get_proc_address(reg0, "ggml_backend_cuda_whole_graph_try_compute");
                     if (wg_init != nullptr && wg_free != nullptr && wg_try_compute != nullptr) {
@@ -3808,8 +3808,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             GGML_ASSERT(i_start == cgraph->n_nodes);
         }
 
-        backend_ctx->uid         = cgraph->uid;
-        backend_ctx->n_subgraphs = n_subgraphs;
+        backend_ctx->uid            = cgraph->uid;
+        backend_ctx->n_subgraphs    = n_subgraphs;
+        backend_ctx->plan_build_gen = ++backend_ctx->plan_build_seq;
 
         if (n_subgraphs > 1) {
             // Under -sm tensor each token executes ~n_subgraphs subgraphs per GPU across decode/verify
@@ -4309,7 +4310,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         return GGML_STATUS_SUCCESS;
     };
 
-    auto run_subgraphs = [&](bool allow_fuse_norm) -> ggml_status {
+    auto run_subgraphs = [&](bool allow_fuse_norm, bool in_capture) -> ggml_status {
         bool skip_first = false; // INKTSPLIT R10: the first node of subgraph i was computed by the fused reduce
         for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
             const bool pre_gather = n_backends > 1 && backend_ctx->subgraphs[i].pre_gather.active;
@@ -4463,6 +4464,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 }
 
                 if (!backend_allreduce_success) {
+                    if (in_capture) {
+                        // Never enter generic butterfly fallback (cross-device copies/events) during active stream capture.
+                        return GGML_STATUS_FAILED;
+                    }
                     const ggml_status status = allreduce_fallback(i);
                     if (status != GGML_STATUS_SUCCESS) {
                         return status;
@@ -4494,8 +4499,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             backend_ctx->wg_pre_gather[i] = backend_ctx->subgraphs[i].pre_gather.active ? 1 : 0;
             backend_ctx->wg_fuse_skip[i]  = backend_ctx->backend_configs[0].cgraphs[i].fuse_skip;
         }
-        auto thunk = [](void * ud, bool allow_fn) -> enum ggml_status {
-            return (*static_cast<decltype(&run_subgraphs)>(ud))(allow_fn);
+        auto thunk = [](void * ud, bool allow_fn, bool in_cap) -> enum ggml_status {
+            return (*static_cast<decltype(&run_subgraphs)>(ud))(allow_fn, in_cap);
         };
         const int wg_rc = backend_ctx->wg_try_compute(
             backend_ctx->wg_ctx,
@@ -4507,6 +4512,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             n_sg,
             g_ggml_meta_stc_reset_gen.load(std::memory_order_relaxed),
             backend_ctx->plan_epoch,
+            backend_ctx->plan_build_gen,
             thunk,
             &run_subgraphs);
         if (wg_rc > 0) {
@@ -4517,7 +4523,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
     }
 
-    return run_subgraphs(true);
+    return run_subgraphs(true, false);
 }
 
 // [CONVRING2C] GGML_META_CONV_RING_DEPS (default on, =0 kill switch): the meta backend allocates the logical graph and every
