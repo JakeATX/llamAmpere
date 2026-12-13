@@ -13,11 +13,13 @@ set(LLAMA_CORE_SOURCES
     llama-adapter.cpp
     llama-arch.cpp
     llama-batch.cpp
+    llama-hydra.cpp
     llama-verify-ragged.cpp
     llama-chat.cpp
     llama-context.cpp
     llama-host-pipe.cpp
     llama-verify-prestage.cpp
+    llama-spec-dev-accept.cpp
     llama-split-overlap.cpp
     llama-peer-experts.cpp
     llama-d1.cpp
@@ -32,6 +34,7 @@ set(LLAMA_CORE_SOURCES
     llama-io.cpp
     llama-kv-cache.cpp
     llama-kv-elastic.cpp
+    llama-kv-tier.cpp
     llama-vram-ledger.cpp
     llama-kv-swa-grow.cpp
     llama-kv-dwin.cpp

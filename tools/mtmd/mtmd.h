@@ -396,6 +396,38 @@ MTMD_API float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input
 // Both contexts must come from the same mmproj file.
 MTMD_API void mtmd_batch_set_ctx(mtmd_batch * batch, mtmd_context * ctx);
 
+// Estimate target-device weight and single-device compute workspace bytes for a vision `batch`
+// (actual image resolution and count) without allocating any GPU/device buffers.
+// - target_dev: target backend device whose buffer type & alignment are measured (NULL = batch ctx's device).
+// - flash_attn_type: resolved GPU flash-attention setting (AUTO / ENABLED / DISABLED).
+// - out_weights_bytes: optional; receives aligned projector weight buffer bytes on `target_dev`.
+// - out_compute_bytes: optional; receives single-buffer graph workspace estimate on `target_dev`'s buffer type
+//   (excludes multi-backend scheduler split/copy buffers and runtime CUDA/cuBLAS scratch pools; callers
+//   should retain a runtime scratch cushion and safety margin).
+// Supported for vision batches only; returns 0 on success, non-zero on error/unsupported modality.
+MTMD_API int32_t mtmd_batch_estimate_vram(
+        const mtmd_batch * batch,
+        ggml_backend_dev_t target_dev,
+        enum llama_flash_attn_type flash_attn_type,
+        size_t * out_weights_bytes,
+        size_t * out_compute_bytes);
+
+// Compute the dynamic vision GPU admission requirement (bytes, excluding caller safety margin):
+//   weights_bytes + compute_bytes + max_weight_tensor_bytes (load-time conversion peak)
+//   + max(compute_bytes / 4, 128 MiB) (backend/cuBLAS scratch cushion), saturating on overflow.
+static inline size_t mtmd_vision_dynamic_need_bytes(
+        size_t weights_bytes,
+        size_t compute_bytes,
+        size_t max_weight_tensor_bytes) {
+    const size_t min_scratch = (size_t) 128 << 20;
+    const size_t scratch_pad = (compute_bytes / 4) > min_scratch ? (compute_bytes / 4) : min_scratch;
+    size_t need = weights_bytes;
+    need = (need > SIZE_MAX - compute_bytes)           ? SIZE_MAX : (need + compute_bytes);
+    need = (need > SIZE_MAX - max_weight_tensor_bytes) ? SIZE_MAX : (need + max_weight_tensor_bytes);
+    need = (need > SIZE_MAX - scratch_pad)             ? SIZE_MAX : (need + scratch_pad);
+    return need;
+}
+
 
 // Set callback for all future logging events.
 // If this is not called, or NULL is supplied, everything is output on stderr.
@@ -594,12 +626,17 @@ MTMD_API mtmd_input_chunks * mtmd_test_create_input_chunks(void);
 struct mtmd_memory_usage {
     std::map<ggml_backend_dev_t, size_t> backend_mem_usage;
     // for models that use non-causal attention, max_tokens must not exceed n_ubatch of llama_context
-    int image_max_tokens;
-    bool use_non_causal;
+    int image_max_tokens = -1;
+    bool use_non_causal = false;
+    std::map<ggml_backend_dev_t, size_t> backend_mem_weights;
+    std::map<ggml_backend_dev_t, size_t> backend_mem_compute;
+    size_t max_weight_tensor_bytes = 0; // largest single weight tensor (bounds load-time tensor conversion peak)
+    bool flash_attn_enabled = false;
 };
 MTMD_API struct mtmd_memory_usage mtmd_get_memory_usage(
     const char * mmproj_fname,
-    struct mtmd_context_params ctx_params);
+    struct mtmd_context_params ctx_params,
+    bool allocation_free = false);
 #endif
 
 //

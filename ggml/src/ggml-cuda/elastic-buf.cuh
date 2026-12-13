@@ -25,3 +25,5 @@ bool   ggml_cuda_elastic_set_ranges(ggml_cuda_elastic * e, const size_t * off, c
         void (*sync_fn)(void *) = nullptr, void * sync_user = nullptr);
 size_t ggml_cuda_elastic_mapped(const ggml_cuda_elastic * e);
 size_t ggml_cuda_elastic_page(const ggml_cuda_elastic * e);
+// Number of contiguous mapped pages starting at `byte_off` within `[byte_off, byte_off + nbytes)`.
+size_t ggml_cuda_elastic_mapped_prefix(const ggml_cuda_elastic * e, size_t byte_off, size_t nbytes);

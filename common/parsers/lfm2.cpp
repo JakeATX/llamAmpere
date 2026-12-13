@@ -70,9 +70,7 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &    
 
         auto reasoning = p.eps();
         if (extract_reasoning) {
-            // Allow optional whitespace before <think> — some models emit a
-            // newline between the generation prompt and the thinking tag.
-            reasoning = p.optional(p.space() + THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END);
+            reasoning = p.optional(THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END);
         }
 
         if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
@@ -85,7 +83,8 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &    
         auto tool_calls = p.rule("tool-calls",
             p.trigger_rule("tool-call",
                 p.literal(TOOL_CALL_START) +
-                p.python_style_tool_calls(inputs.tools, inputs.parallel_tool_calls, /* allow_json_literals = */ true) +
+                p.python_style_tool_calls(inputs.tools, inputs.parallel_tool_calls, /* allow_json_literals = */ true,
+                                          /* allow_undeclared = */ true) +
                 p.literal(TOOL_CALL_END)
             )
         );

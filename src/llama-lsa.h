@@ -34,6 +34,7 @@ struct llama_lsa_config {
     mode_t      mode      = OFF;
     std::string map_path;           // LLAMA_LSA_MAP
     int64_t     keep      = 4096;   // LLAMA_LSA_KEEP: long-range cells kept per query row
+    bool        keep_set  = false;  // true when LLAMA_LSA_KEEP was explicitly provided in env
     double      keep_frac = 0.0;    // LLAMA_LSA_KEEP_FRAC: if > 0, keep = frac * n_kv instead
     int64_t     sinks     = 128;    // LLAMA_LSA_SINKS: first positions always kept
     int64_t     window    = 8192;   // LLAMA_LSA_WINDOW: last positions always kept (query position included)
@@ -120,9 +121,11 @@ struct llama_lsa_config {
                                          // pick hands them over (control for the block-count shortcut; same integers)
     bool        blk_lse   = false;  // LLAMA_LSA_BLK_LSE=1: per-cell block pick ranks blocks by the floor-free block logsumexp (REC_BLK always does)
     bool        fused_sel = false;  // LLAMA_LSA_FUSED_SEL=1: block pick (eligibility + top-k + select) as one op (GGML_OP_LSA_BLOCK_SELECT)
-    bool        graph_reuse = false; // LLAMA_LSA_GRAPH_REUSE=1 (opt-in): an LSA graph may be reused like a dense one once
-                                    // its index and mean caches are settled (llama_lsa_graph_reuse_on + the checks in
-                                    // llm_graph_input_attn_kv); default: every LSA ubatch rebuilds its graph
+    bool        headsplit = true;   // LLAMA_LSA_HEADSPLIT=0 (default on; kill switch): allow SJ-KVaRN head split under -sm tensor when LSA is on
+    bool        graph_reuse = true; // LLAMA_LSA_GRAPH_REUSE=1 (default on for manual LSA; presets set 0; kill switch =0): an LSA graph may be reused
+                                    // like a dense one once its index and mean caches are settled (including when
+                                    // LLAMA_LSA_RESIDENT=auto keeps bodies on-card or with fixed-buffer resident slots;
+                                    // see llama_lsa_graph_reuse_eligible and llm_graph_input_attn_kv)
     bool        unit_op   = false;  // LLAMA_LSA_UNIT_OP=1 (with FUSED_SEL + REFINE): index scoring + unit logsumexp in one op (GGML_OP_LSA_UNIT_LSE), both selects read its [n_kv/F, T] output; no score tensor
     bool        fused_comp = false; // LLAMA_LSA_FUSED_COMP=1: COMP=2 stand-in scores + softmax + merge as one op (GGML_OP_LSA_COMP_MERGE)
     bool        ring_legacy = false; // LLAMA_LSA_RING_LEGACY=1: SJ-KVaRN COMP=2 staging ring of n_ubatch + 2 blocks per layer (old)
@@ -234,6 +237,11 @@ struct llama_lsa_config {
     bool        resident_keep_fit = false; // LLAMA_LSA_RESIDENT_LOWER_KEEP=1 (old name _KEEP_FIT; auto, opt-in, lossy): if the auto share is
                                     // below one row's read set, cap the keep fraction so the read set fits the slots
     double      resident_keep_min = 0.25; // LLAMA_LSA_RESIDENT_KEEP_MIN: the cap never goes under this fraction
+    bool        adapt             = false; // LLAMA_LSA_ADAPT=1 (opt-in, default off): start-max / shrink-to-floor runtime keep controller;
+                                    // starts at max on-card keep, smoothly gives back under depth or VRAM pressure, never below keep_min_cells
+    int64_t     keep_min_cells    = 0;     // LLAMA_LSA_KEEP_MIN_CELLS: hard floor in cells (default 51072 when LLAMA_LSA_ADAPT=1, 0 otherwise;
+                                    // also enforces a cell floor on LLAMA_LSA_RESIDENT_LOWER_KEEP when > 0)
+    int64_t     keep_max_cells    = 0;     // LLAMA_LSA_KEEP_MAX_CELLS: optional ceiling on start-max long-range keep cells (0 = auto from VRAM/residency)
     bool        resident_stage_auto = true; // LLAMA_LSA_RESIDENT_AUTO_STAGE (auto, default 1): when auto keeps a slot pool
                                     // below one step's read set, size the record-page stage for the excess; an explicit
                                     // GGML_CUDA_LSA_RESIDENT_STAGE wins (auto stage then off)
@@ -268,12 +276,36 @@ ggml_tensor * llama_lsa_build_recall_pick(ggml_context * ctx, ggml_tensor * scor
         ggml_tensor * cell_pos, ggml_tensor * q_pos, int block, int refine, float tau,
         int window, int sinks, int coarse_keep, int fine_keep, int budget_pct = 100);
 
-// LLAMA_LSA_GRAPH_REUSE=1 and no setting whose graph depends on more than (n_tokens, n_kv, settled caches): pick reuse,
-// min_pos, dumps/score logs and the resident paths keep rebuilding per ubatch
-bool llama_lsa_graph_reuse_on();
-// LLAMA_LSA_MULTI_REUSE and a configuration it serves (the rules of llama_lsa_graph_reuse_on; level 2 lifts the
-// resident-slot rule); LLAMA_LSA_GRAPH_REUSE itself is not needed
+// LLAMA_LSA_GRAPH_REUSE (default on, =0 kill switch) and no setting whose graph depends on more than
+// (n_tokens, n_kv, settled caches, fixed resident buffers): pick reuse, min_pos, dumps/score logs, spec_recall
+// and J3 keep rebuilding per ubatch. Both on-card bodies (has_resident = false, e.g. RESIDENT=auto on-card or
+// -sm tensor meta backend) and fixed-buffer resident slots (has_resident = true) are eligible.
+bool llama_lsa_graph_reuse_eligible(const llama_lsa_config & c, bool has_resident);
+bool llama_lsa_graph_reuse_on(bool has_resident = false);
+struct llama_lsa_reuse_state {
+    bool     has_cell_pos    = false;
+    bool     training        = false;
+    bool     tree1seq_live   = false;
+    bool     is_sj_kvarn     = false;
+    bool     built_resident  = false;
+    bool     cur_resident    = false;
+    int32_t  built_seq       = -1;
+    int32_t  cur_seq         = -1;
+    int64_t  built_pos0      = 0;
+    bool     cur_pos0_nz     = false;
+    int64_t  built_n_kv      = 0;
+    int64_t  cur_n_kv        = 0;
+    uint64_t built_graph_gen = 0;
+    uint64_t cur_graph_gen   = 0;
+    bool     commits_empty   = true;
+};
+// Full single-stream LSA reuse check used by lsa_graph_reusable() in llama-graph.cpp
+bool llama_lsa_reuse_step_ok(const llama_lsa_config & c, const llama_lsa_reuse_state & s);
+// LLAMA_LSA_MULTI_REUSE and a configuration it serves (the rules of llama_lsa_graph_reuse_eligible; level 1 requires
+// !has_resident, level 2 also serves active resident slots; never J3 or spec_recall); LLAMA_LSA_GRAPH_REUSE is not needed
+bool llama_lsa_multi_reuse_eligible(const llama_lsa_config & c, bool has_resident);
 bool llama_lsa_multi_reuse_on();
+bool llama_lsa_multi_reuse_on(bool has_resident);
 // gate count of LLAMA_LSA_MULTI_REUSE (this thread). 1: an attention input of the graph being checked accepts the kept
 // graph. 2 / 0: llama_context kept / rebuilt that graph; a kept graph with an accepting input is counted and logged at
 // powers of two ("LSA multi-stream graph reuse: N graphs reused"). No-op unless llama_lsa_multi_reuse_on().
@@ -289,6 +321,18 @@ uint64_t llama_lsa_graph_gen();
 void   llama_lsa_set_keep_cap(double frac, int64_t cells);
 double llama_lsa_keep_cap_frac();
 int64_t llama_lsa_keep_cap_cells();
+
+// LLAMA_LSA_ADAPT=1: per-KV-cache runtime start-max / shrink-to-floor controller.
+// init() registers the cache's context capacity, on-card resident tokens, VRAM reserve/span, and KV devices,
+// and logs both on-card resident tokens and initial attended keep cells.
+// eval() resolves keep_lr for the current n_kv and live VRAM pressure (logging on shrink/change when !is_reserve).
+// resolve_keep_lr() is the single keep resolver for graph builds (adaptive when cfg.adapt, legacy otherwise);
+// returns false if the layer should stay dense, true with *keep_lr_out set if sparse.
+void    llama_lsa_adapt_init(const void * ctx_key, int64_t kv_size, int64_t resident_tokens,
+        int64_t reserve_bytes, int64_t span_bytes, const ggml_backend_dev_t * devs, size_t n_devs);
+void    llama_lsa_adapt_begin_graph(bool is_reserve);
+int64_t llama_lsa_adapt_eval(const llama_lsa_config & cfg, int64_t n_kv, bool is_reserve);
+bool    llama_lsa_resolve_keep_lr(const llama_lsa_config & cfg, int il, int64_t n_kv, bool is_reserve, int64_t * keep_lr_out);
 
 // LLAMA_LSA_RESIDENT=auto: compute buffer bytes a memory-check pass (no_alloc context) measured for a device (largest
 // seen per device); the real context's resident sizing uses it instead of the default reserve (llama_lsa_resident_reserve).

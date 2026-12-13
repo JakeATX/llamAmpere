@@ -70,3 +70,6 @@ bool common_speculative_fallback_qwen4_mtp(common_params & params);
 
 // Shared copy-tail / copy-first / copy-snap resolution used at load time and on DFlash 2 -> MTP fallback.
 void common_speculative_resolve_copy(common_params & params, bool log = true);
+
+// true when the arch table single-slot file drafter (e.g. nanbeige DFlash 2) would load at one slot for this run
+bool common_speculative_file_default_will_load(const common_params & params, const std::string & arch);

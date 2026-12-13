@@ -4,6 +4,7 @@
 #include "llama-ext.h"
 #include "llama-cparams.h"
 #include "llama-graph.h"
+#include "llama-spec-dev-accept.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
@@ -72,12 +73,19 @@ struct llama_context {
     //   - changing attention type
     //   - etc.
     void sched_reserve(bool suspend_prompt_cache = false);
-    void detach_compute_borrower();
+    void detach_compute_borrower(bool stream_only = false);
 
     // release the backend scheduler and hand its compute buffers back to the
     // backend allocator; the next encode()/decode() re-reserves them
     void sched_release();
+    bool sched_release_stream(ggml_backend_dev_t dev);
+    bool sched_mark_stream_reserve();
+    bool cuda_graph_reset_scoped(ggml_backend_t backend, bool stream_only);
+    size_t cuda_pool_trim_scoped(ggml_backend_t backend, bool stream_only);
     void set_vram_reclaim(llama_vram_reclaim_cb cb, void * user_data); // fork (VISROT)
+    llama_vram_borrow_result vram_borrow_begin(ggml_backend_dev_t dev, size_t need_bytes, size_t margin_bytes);
+    size_t vram_borrow_end(uint64_t token);
+    void vram_borrow_try_restore();
 
     void synchronize();
     // [EXACTHEAD] reader sync (llama_get_logits_ith, llama_get_sampler_output_ith, llama_get_sampled_*_ith): the GPU
@@ -138,7 +146,7 @@ struct llama_context {
     enum ggml_type get_kv_type_v() const;
 
     // return true if the memory was updated
-    bool memory_update(bool optimize, bool * success = nullptr);
+    bool memory_update(bool optimize, bool * success = nullptr, bool allow_noreserve = true);
 
     enum llama_pooling_type pooling_type() const;
 
@@ -158,6 +166,7 @@ struct llama_context {
     float * get_embeddings_layer_inp(uint32_t lid);
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
+    ggml_tensor * get_layer_inp_dev_for_dev(ggml_backend_dev_t dev) const;
     int32_t       get_layer_inp_dev_rows() const { return layer_inp_dev ? (int32_t) layer_inp_dev->ne[1] : 0; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
     ggml_backend_dev_t get_h_nextn_dev_dev() const { return h_nextn_dev_dev; }
@@ -247,6 +256,8 @@ struct llama_context {
     void set_dspark_sample(int32_t k, float temp, const float * noise, size_t n);
     void set_mtp_chain(bool value);
     void set_mtp_chain_sampling(int32_t top_k, float temp, float top_p, float min_p, const float * u, int32_t n_u); // [#69]
+    bool supports_mtp_batch_draft() const;
+    int32_t mtp_chain_vocab_limit() const;
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -451,6 +462,8 @@ private:
     bool h_nextn_dev_alloc();
 
     ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
+    ggml_backend_dev_t layer_inp_reader_dev() const;
+    ggml_tensor * resolve_layer_inp_src() const;
 
     //
     // graph
@@ -523,11 +536,10 @@ private:
         bool   parallel   = false;
         bool   op_offload = false;
 
-        // a scheduler can serve any graph of up to max_nodes nodes
+        // a scheduler grows to fit larger graphs, max_nodes only sizes a new one
         bool can_reuse(const sched_params & other) const {
             return parallel   == other.parallel
-                && op_offload == other.op_offload
-                && max_nodes  <= other.max_nodes;
+                && op_offload == other.op_offload;
         }
     };
 
@@ -784,6 +796,9 @@ private:
     bool                   ev_peer_compute_recorded = false;
     bool                   ev_peer_h_nextn_only = false;
     bool                   sched_sync_pending = true;
+    // [DEVACCEPT] LLAMA_SPEC_DEV_ACCEPT=1: pinned-host async upload ring for next-round metadata
+    llama_spec_async_upload_ring spec_async_upload;
+    std::vector<ggml_backend_t>  spec_upload_backends;
     struct {
         ggml_context_ptr        ctx;
         ggml_backend_buffer_ptr buf;
@@ -887,6 +902,10 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    // true when sched_release_stream() released compute buffers and stream-reset CUDA graphs (keeps subsequent sched_reserve stream-scoped)
+    bool sched_stream_released = false;
+    // scoped flag active throughout post-borrow prompt_buffers_resize() so nested helpers stay stream-scoped even after sched_reserve()
+    bool sched_stream_restore_scope = false;
     // fork: limit only the reserved graph, not the caller's physical batch size.
     uint32_t sched_reserve_tokens = 0;
     // true only when the default context entered the dynamic-ub dense boot-reserve ladder (!rotate).
@@ -984,6 +1003,25 @@ private:
     // pages it may reach (shrinking the grown MoE cache if VRAM is short) and unmap the pages past it (lent to the cache
     // at its next refill). make_room frees `bytes` of VRAM by shrinking the cache, never below its boot size.
     llama_kv_cache * elastic_kv = nullptr;
+    // fork (VISDYN): active temporary VRAM borrow state (token-owned, stream-scoped, strictly reversible)
+    struct vram_borrow_state_t {
+        bool               active               = false;
+        uint64_t           token                = 0;
+        ggml_backend_dev_t dev                  = nullptr;
+        bool               moe_cache_suspended  = false;
+        size_t             moe_orig_size        = 0;
+        size_t             moe_suspended_bytes  = 0;
+    } vram_borrow_state;
+    uint64_t vram_borrow_next_token = 1;
+    // Retained recovery state if cache restoration failed or had to step down on vram_borrow_end()
+    struct vram_borrow_pending_t {
+        bool               moe_cache_pending    = false;
+        size_t             moe_orig_size        = 0;
+        ggml_backend_dev_t dev                  = nullptr;
+        int64_t            last_retry_us        = 0;
+        bool any() const { return moe_cache_pending; }
+    } vram_borrow_pending;
+
     // fork (ELASTICMEM): per-device VRAM ledger and unified give-back chain (llama-vram-ledger.{h,cpp})
     std::unique_ptr<llama_vram_ledger> vram_ledger;
     std::vector<uint64_t>              vram_peer_entries; // entries this peer registered on compute_peer->vram_ledger
@@ -1112,6 +1150,8 @@ private:
     // [TSPLITBS] tensor split: a single-card backend (the meta device's first card) for the backend sampler chains,
     // owned by backends; nullptr unless LLAMA_TSPLIT_BACKEND_SAMPLER=1
     ggml_backend_t backend_tsplit_sampler = nullptr;
+    // [TSPVOCAB] LLAMA_TSPLIT_TOPK_SHARD=1: first vocab id of each card's head slice (empty = off)
+    std::vector<float> tsplit_shard_offs;
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;
@@ -1137,7 +1177,7 @@ private:
     uint64_t           gf_res_prev_epoch  = 0; // ggml_backend_sched_get_alloc_epoch when gf_res_prev_active was allocated
     // fork ROUNDPREP (LLAMA_MTP_PLAN_SLOTS=1): the helper keeps its catch-up graph (slot 0) and its guess-step graph
     // (slot 1) allocated in two scheduler plans, so the first guess step of a round reuses last round's graph
-    // VGRAPH (LLAMA_SPEC_VGRAPH=1) widens this to one slot per speculative verify width (slot = n_tokens - 1)
+    // VGRAPH (LLAMA_SPEC_VGRAPH=1 or the one-slot qwen35 -sm tensor default) widens this to one slot per speculative verify width (slot = n_tokens - 1)
     static constexpr int LLAMA_PLAN_SLOTS_MAX = 64; // matches GGML_SCHED_MAX_PLANS
     std::array<llm_graph_result *, LLAMA_PLAN_SLOTS_MAX> plan_res    = {};
     std::array<uint64_t, LLAMA_PLAN_SLOTS_MAX>           plan_epoch  = {};
@@ -1148,6 +1188,12 @@ private:
     uint64_t vg_logged_reuse = 0;
     size_t   vg_free0        = 0;
     uint64_t           backend_buf_exp_epoch = 0; // ggml_backend_sched_get_alloc_epoch when backend_buf_exp_size was taken
+
+    // [MTPKVC] mixed MTP graph counters (printed at context destruction when nonzero)
+    uint64_t n_mtp_mixed_builds       = 0;
+    uint64_t n_mtp_mixed_evals        = 0;
+    uint64_t n_mtp_mixed_catchup_rows = 0;
+    uint64_t n_mtp_mixed_output_rows  = 0;
 
     // [B1] layer-major prefill (LLAMA_B1=1, opt-in; see llama-b1.h). Declared after the backends so it is
     // destroyed first; the destructor also resets it explicitly.

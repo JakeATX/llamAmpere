@@ -1,4 +1,5 @@
 #include "llama-lsa.h"
+#include "llama-lsa-fit.h"
 #include "llama-inklsa.h"
 
 #include "llama-impl.h"
@@ -14,6 +15,7 @@ extern "C" {
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -91,6 +93,10 @@ const llama_lsa_config & llama_lsa_cfg() {
         }
         c.map_path  = lsa_env_str("LLAMA_LSA_MAP");
         c.keep      = lsa_env_i64("LLAMA_LSA_KEEP",      c.keep);
+        {
+            const char * ks = getenv("LLAMA_LSA_KEEP");
+            c.keep_set = ks != nullptr && ks[0] != '\0';
+        }
         c.keep_frac = lsa_env_f64("LLAMA_LSA_KEEP_FRAC", c.keep_frac);
         c.sinks     = lsa_env_i64("LLAMA_LSA_SINKS",     c.sinks);
         c.window    = lsa_env_i64("LLAMA_LSA_WINDOW",    c.window);
@@ -173,7 +179,8 @@ const llama_lsa_config & llama_lsa_cfg() {
         c.rec_blk         = lsa_env_i64("LLAMA_LSA_REC_BLK", 0) != 0;
         c.blk_lse         = lsa_env_i64("LLAMA_LSA_BLK_LSE", 0) != 0;
         c.fused_sel       = lsa_env_i64("LLAMA_LSA_FUSED_SEL", 0) != 0;
-        c.graph_reuse     = lsa_env_i64("LLAMA_LSA_GRAPH_REUSE", 0) != 0;
+        c.headsplit       = lsa_env_i64("LLAMA_LSA_HEADSPLIT", 1) != 0;
+        c.graph_reuse     = lsa_env_i64("LLAMA_LSA_GRAPH_REUSE", 1) != 0;
         c.unit_op         = lsa_env_i64("LLAMA_LSA_UNIT_OP", 0) != 0;
         c.slice           = std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_SLICE", 0));
         c.fused_comp      = lsa_env_i64("LLAMA_LSA_FUSED_COMP", 0) != 0;
@@ -223,6 +230,9 @@ const llama_lsa_config & llama_lsa_cfg() {
         c.resident_target      = std::min(100.0, std::max(1.0, lsa_env_f64("LLAMA_LSA_RESIDENT_TARGET", c.resident_target)));
         c.resident_keep_fit    = lsa_env_i64("LLAMA_LSA_RESIDENT_LOWER_KEEP", lsa_env_i64("LLAMA_LSA_RESIDENT_KEEP_FIT", 0)) != 0;
         c.resident_keep_min    = std::min(1.0, std::max(0.0, lsa_env_f64("LLAMA_LSA_RESIDENT_KEEP_MIN", c.resident_keep_min)));
+        c.adapt                = lsa_env_i64("LLAMA_LSA_ADAPT", 0) != 0;
+        c.keep_min_cells       = std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_KEEP_MIN_CELLS", c.adapt ? 51072 : 0));
+        c.keep_max_cells       = std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_KEEP_MAX_CELLS", 0));
         c.resident_stage_auto  = lsa_env_i64("LLAMA_LSA_RESIDENT_AUTO_STAGE", 1) != 0 && getenv("GGML_CUDA_LSA_RESIDENT_STAGE") == nullptr;
         if (c.resident_auto) {
             c.resident = 100.0; // marks residency on; the slot count comes from llama_lsa_resident_fit at cache build
@@ -291,9 +301,12 @@ static std::string llama_lsa_describe_cfg(const llama_lsa_config & c) {
     std::ostringstream os;
     os << "mode=" << names[c.mode] << " keep=" << c.keep << " keep_frac=" << c.keep_frac << " sinks=" << c.sinks
        << " window=" << c.window << " bucket=" << c.bucket << " max_rows=" << c.max_rows << " min_pos=" << c.min_pos
-       << " graph_reuse=" << (c.graph_reuse ? 1 : 0) << " fa_sparse=" << (c.fa_sparse ? 1 : 0) << " shared=" << (c.shared_union ? 3 : c.shared ? (c.shared_max ? 2 : 1) : 0) << " smax_chain=" << (c.smax_chain ? 1 : 0) << " elig=" << (c.elig_drop ? 1 : 0) << " pick_every=" << c.pick_every << " pick_check=" << (c.pick_check ? 1 : 0) << " blist_lean=" << (c.blist_lean ? 1 : 0) << " packed=" << (c.packed ? 1 : 0) << " blk_list=" << (c.blk_list ? 1 : 0) << " vk=" << (c.vk ? 1 : 0) << " fast=" << (c.fast ? 1 : 0) << " idx_cache=" << (c.idx_cache ? 1 : 0) << " idx_q8=" << (c.idx_q8 ? 1 : 0) << " idx_q4=" << (c.idx_q4 ? 1 : 0) << " idx_skip_dense=" << (c.idx_skip_dense ? 1 : 0) << " mean_chunks=" << (c.mean_chunks ? 1 : 0) << " mean_q8=" << (c.mean_q8 ? 1 : 0) << " sj_compact=" << (c.sj_compact ? 1 : 0) << " block=" << c.block << " block_tau=" << c.block_tau << " block_sum=" << (c.block_sum ? c.block_sum_mode : 0) << " comp=" << (c.comp ? (c.comp_fast ? 2 : 1) : 0) << " comp_bias=" << c.comp_bias << (c.comp_drop ? " comp_drop=1" : "") << (c.comp_var ? " comp_var=1" : "") << " comp_max_t=" << c.comp_max_t << " comp_lb=" << (c.comp_lb ? 1 : 0) << " blk_mask_legacy=" << (c.blk_mask_legacy ? 1 : 0) << " comp_cnt_legacy=" << (c.comp_cnt_legacy ? 1 : 0) << " comp_cnt_exp=" << (c.comp_cnt_exp ? 1 : 0) << " rec_blk=" << (c.rec_blk ? 1 : 0) << " fused_sel=" << (c.fused_sel ? 1 : 0) << " unit_op=" << (c.unit_op ? 1 : 0) << " fused_comp=" << (c.fused_comp ? 1 : 0) << " ring=" << (c.ring_legacy ? std::string("legacy") : std::to_string(c.ring_rows)) << " blk_lse=" << (c.blk_lse ? 1 : 0) << " refine=" << c.refine << " refine_mult=" << c.refine_mult << " refine_sh=" << (c.refine_sh ? 1 : 0) << " blist_fine=" << (c.blist_min_unit < 16 ? 1 : 0) << " dump=" << (c.dump.empty() ? 0 : 1) << " sj_skip=" << (c.sj_skip ? 1 : 0) << " per_head=" << (c.per_head ? 1 : 0) << " resident=" << c.resident << " res_auto=" << (c.resident_auto ? 1 : 0) << " layers=" << (c.layers.empty() ? "all" : c.layers)
+       << " graph_reuse=" << (c.graph_reuse ? 1 : 0) << " fa_sparse=" << (c.fa_sparse ? 1 : 0) << " shared=" << (c.shared_union ? 3 : c.shared ? (c.shared_max ? 2 : 1) : 0) << " smax_chain=" << (c.smax_chain ? 1 : 0) << " elig=" << (c.elig_drop ? 1 : 0) << " pick_every=" << c.pick_every << " pick_check=" << (c.pick_check ? 1 : 0) << " blist_lean=" << (c.blist_lean ? 1 : 0) << " packed=" << (c.packed ? 1 : 0) << " blk_list=" << (c.blk_list ? 1 : 0) << " vk=" << (c.vk ? 1 : 0) << " fast=" << (c.fast ? 1 : 0) << " idx_cache=" << (c.idx_cache ? 1 : 0) << " idx_q8=" << (c.idx_q8 ? 1 : 0) << " idx_q4=" << (c.idx_q4 ? 1 : 0) << " idx_skip_dense=" << (c.idx_skip_dense ? 1 : 0) << " mean_chunks=" << (c.mean_chunks ? 1 : 0) << " mean_q8=" << (c.mean_q8 ? 1 : 0) << " sj_compact=" << (c.sj_compact ? 1 : 0) << " block=" << c.block << " block_tau=" << c.block_tau << " block_sum=" << (c.block_sum ? c.block_sum_mode : 0) << " comp=" << (c.comp ? (c.comp_fast ? 2 : 1) : 0) << " comp_bias=" << c.comp_bias << (c.comp_drop ? " comp_drop=1" : "") << (c.comp_var ? " comp_var=1" : "") << " comp_max_t=" << c.comp_max_t << " comp_lb=" << (c.comp_lb ? 1 : 0) << " blk_mask_legacy=" << (c.blk_mask_legacy ? 1 : 0) << " comp_cnt_legacy=" << (c.comp_cnt_legacy ? 1 : 0) << " comp_cnt_exp=" << (c.comp_cnt_exp ? 1 : 0) << " rec_blk=" << (c.rec_blk ? 1 : 0) << " fused_sel=" << (c.fused_sel ? 1 : 0) << " unit_op=" << (c.unit_op ? 1 : 0) << " fused_comp=" << (c.fused_comp ? 1 : 0) << " ring=" << (c.ring_legacy ? std::string("legacy") : std::to_string(c.ring_rows)) << " blk_lse=" << (c.blk_lse ? 1 : 0) << " refine=" << c.refine << " refine_mult=" << c.refine_mult << " refine_sh=" << (c.refine_sh ? 1 : 0) << " blist_fine=" << (c.blist_min_unit < 16 ? 1 : 0) << " dump=" << (c.dump.empty() ? 0 : 1) << " sj_skip=" << (c.sj_skip ? 1 : 0) << " per_head=" << (c.per_head ? 1 : 0) << " headsplit=" << (c.headsplit ? 1 : 0) << " resident=" << c.resident << " res_auto=" << (c.resident_auto ? 1 : 0) << " layers=" << (c.layers.empty() ? "all" : c.layers)
        << " keep_frac_layers=" << (c.keep_frac_layers.empty() ? "none" : c.keep_frac_layers)
-       << " keep_sched=" << (c.keep_sched.empty() ? "none" : c.keep_sched) << " resident_mib=" << c.resident_mib << " sticky=" << c.resident_sticky
+       << " keep_sched=" << (c.keep_sched.empty() ? "none" : c.keep_sched)
+       << " adapt=" << (c.adapt ? 1 : 0) << " keep_min_cells=" << c.keep_min_cells
+       << (c.keep_max_cells > 0 ? " keep_max_cells=" + std::to_string(c.keep_max_cells) : std::string())
+       << " resident_mib=" << c.resident_mib << " sticky=" << c.resident_sticky
        << " topp=" << c.topp << " topp_tau=" << c.topp_tau << " topp_min=" << c.topp_min << " stats=" << (c.stats ? 1 : 0) << " recall=" << (c.recall ? 1 : 0)
        << " spec_recall=" << (c.spec_recall ? 1 : 0)
        << " j3=" << (c.j3 ? 1 : 0) << " j3_a3=" << c.j3_a3 << " j3_a1=" << c.j3_a1 << " j3_prev=" << (c.j3_prev ? 1 : 0)
@@ -329,8 +342,11 @@ static std::atomic<double>  g_lsa_keep_cap_frac{0.0};
 static std::atomic<int64_t> g_lsa_keep_cap_cells{0};
 
 void llama_lsa_set_keep_cap(double frac, int64_t cells) {
-    g_lsa_keep_cap_frac.store(frac);
-    g_lsa_keep_cap_cells.store(cells);
+    const double  prev_frac  = g_lsa_keep_cap_frac.exchange(frac, std::memory_order_relaxed);
+    const int64_t prev_cells = g_lsa_keep_cap_cells.exchange(cells, std::memory_order_relaxed);
+    if (prev_frac != frac || prev_cells != cells) {
+        g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 double llama_lsa_keep_cap_frac() {
@@ -339,6 +355,289 @@ double llama_lsa_keep_cap_frac() {
 
 int64_t llama_lsa_keep_cap_cells() {
     return g_lsa_keep_cap_cells.load(std::memory_order_relaxed);
+}
+
+struct lsa_adapt_stream_state {
+    bool    has_eval   = false;
+    bool    last_dense = true;
+    int64_t last_keep  = 0;
+};
+
+struct lsa_adapt_state {
+    int64_t kv_size         = 0;
+    int64_t resident_tokens = 0;
+    int64_t reserve_bytes   = 0;
+    int64_t span_bytes      = 0;
+    std::vector<ggml_backend_dev_t> devs;
+
+    // Runtime tracking (updated only when !is_reserve)
+    std::array<lsa_adapt_stream_state, LLAMA_LSA_MAX_STREAMS> streams = {};
+    int64_t cached_free      = -1;
+    int64_t baseline_free    = -1; // free VRAM sampled on first non-reserve graph (before first-prefill pool growth)
+    std::chrono::steady_clock::time_point last_vram_poll = {};
+    bool    has_vram_poll    = false;
+    bool    has_baseline     = false;
+};
+
+static std::mutex g_lsa_adapt_mtx;
+static std::unordered_map<const void *, lsa_adapt_state> g_lsa_adapt_st;
+
+static int64_t lsa_adapt_query_free_bytes(const std::vector<ggml_backend_dev_t> & devs) {
+    if (const char * fm = getenv("LLAMA_LSA_ADAPT_FREE_MIB")) {
+        if (*fm) {
+            return std::max<int64_t>(0, (int64_t) (strtod(fm, nullptr) * 1024.0 * 1024.0));
+        }
+    }
+    if (devs.empty()) {
+        return -1;
+    }
+    int64_t min_free = -1;
+    for (ggml_backend_dev_t dev : devs) {
+        if (!dev) {
+            continue;
+        }
+        size_t dfree = 0, dtotal = 0;
+        ggml_backend_dev_memory(dev, &dfree, &dtotal);
+        if (dtotal > 0) {
+            const int64_t f = (int64_t) dfree;
+            min_free = (min_free < 0) ? f : std::min(min_free, f);
+        }
+    }
+    return min_free;
+}
+
+static int64_t lsa_adapt_step_cells(const llama_lsa_config & cfg) {
+    const int64_t block = cfg.block > 1 ? cfg.block : 128;
+    return ((4096 + block - 1) / block) * block;
+}
+
+void llama_lsa_adapt_init(const void * ctx_key, int64_t kv_size, int64_t resident_tokens,
+        int64_t reserve_bytes, int64_t span_bytes, const ggml_backend_dev_t * devs, size_t n_devs) {
+    const auto & cfg = llama_lsa_cfg();
+    lsa_adapt_state st;
+    st.kv_size         = std::max<int64_t>(0, kv_size);
+    st.resident_tokens = (resident_tokens > 0 && st.kv_size > 0)
+                             ? std::min(resident_tokens, st.kv_size)
+                             : st.kv_size;
+    st.reserve_bytes   = std::max<int64_t>(0, reserve_bytes);
+    st.span_bytes      = std::max<int64_t>(0, span_bytes);
+    if (devs && n_devs > 0) {
+        st.devs.assign(devs, devs + n_devs);
+    }
+
+    const int64_t free_bytes = lsa_adapt_query_free_bytes(st.devs);
+    st.cached_free    = free_bytes;
+    st.last_vram_poll = std::chrono::steady_clock::now();
+    st.has_vram_poll  = true;
+
+    llama_lsa_adapt_in in;
+    in.kv_size             = st.kv_size;
+    in.n_kv                = 0;
+    in.resident_tokens     = st.resident_tokens;
+    in.sinks               = cfg.sinks;
+    in.window              = cfg.window;
+    in.keep_floor          = cfg.keep_min_cells;
+    in.keep_ceil           = cfg.keep_max_cells;
+    in.step_cells          = lsa_adapt_step_cells(cfg);
+    in.free_bytes          = free_bytes;
+    in.reserve_bytes       = st.reserve_bytes;
+    in.pressure_span_bytes = st.span_bytes;
+    const auto out = llama_lsa_adapt_keep(in);
+    for (auto & s : st.streams) {
+        s.last_keep  = out.keep_lr;
+        s.last_dense = true;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_lsa_adapt_mtx);
+        g_lsa_adapt_st[ctx_key] = st;
+    }
+
+    constexpr double MiB = 1024.0 * 1024.0;
+    LLAMA_LOG_WARN("%s: LSA adaptive keep ON: on-card resident tokens=%lld/%lld, initial attended keep=%lld cells "
+            "(floor=%lld, start_max=%lld, sinks+window=%lld, free=%.0f MiB, reserve=%.0f MiB, span=%.0f MiB)\n",
+            __func__, (long long) st.resident_tokens, (long long) st.kv_size, (long long) out.keep_lr,
+            (long long) cfg.keep_min_cells, (long long) out.keep_start, (long long) (cfg.sinks + cfg.window),
+            free_bytes >= 0 ? free_bytes / MiB : -1.0, st.reserve_bytes / MiB, st.span_bytes / MiB);
+    if (!cfg.keep_sched.empty() || cfg.keep_frac > 0.0 || getenv("LLAMA_LSA_KEEP") != nullptr) {
+        LLAMA_LOG_WARN("%s: LLAMA_LSA_ADAPT=1 overrides LLAMA_LSA_KEEP_SCHED / LLAMA_LSA_KEEP_FRAC / LLAMA_LSA_KEEP "
+                "(per-layer dense overrides in LLAMA_LSA_KEEP_FRAC_LAYERS still apply)\n", __func__);
+    }
+}
+
+void llama_lsa_adapt_begin_graph(bool is_reserve) {
+    if (is_reserve || !llama_lsa_cfg().adapt) {
+        return;
+    }
+    const void * ctx_key = llama_lsa_ctx();
+    std::vector<ggml_backend_dev_t> devs;
+    const auto now = std::chrono::steady_clock::now();
+    bool need_poll = false;
+    const bool env_override = getenv("LLAMA_LSA_ADAPT_FREE_MIB") != nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_lsa_adapt_mtx);
+        auto it = g_lsa_adapt_st.find(ctx_key);
+        if (it == g_lsa_adapt_st.end()) {
+            return;
+        }
+        if (!it->second.has_baseline || env_override || !it->second.has_vram_poll ||
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second.last_vram_poll).count() >= 250) {
+            need_poll = true;
+            devs = it->second.devs;
+        }
+    }
+    if (!need_poll) {
+        return;
+    }
+    const int64_t free_bytes = lsa_adapt_query_free_bytes(devs);
+    std::lock_guard<std::mutex> lk(g_lsa_adapt_mtx);
+    auto it = g_lsa_adapt_st.find(ctx_key);
+    if (it != g_lsa_adapt_st.end()) {
+        it->second.cached_free    = free_bytes;
+        it->second.last_vram_poll = now;
+        it->second.has_vram_poll  = true;
+        if (!it->second.has_baseline && !env_override) {
+            if (free_bytes > 0) {
+                it->second.baseline_free = free_bytes;
+            }
+            it->second.has_baseline = true;
+        }
+    }
+}
+
+int64_t llama_lsa_adapt_eval(const llama_lsa_config & cfg, int64_t n_kv, bool is_reserve) {
+    const void * ctx_key = llama_lsa_ctx();
+    const int32_t strm = std::max<int32_t>(0, std::min<int32_t>(LLAMA_LSA_MAX_STREAMS - 1, llama_lsa_stream()));
+
+    int64_t kv_size         = std::max<int64_t>(0, n_kv);
+    int64_t resident_tokens = kv_size;
+    int64_t reserve_bytes   = 0;
+    int64_t span_bytes      = 0;
+    int64_t free_bytes      = -1;
+    int64_t baseline_free   = -1;
+    bool    found           = false;
+    {
+        std::lock_guard<std::mutex> lk(g_lsa_adapt_mtx);
+        auto it = g_lsa_adapt_st.find(ctx_key);
+        if (it != g_lsa_adapt_st.end()) {
+            found           = true;
+            kv_size         = it->second.kv_size;
+            resident_tokens = it->second.resident_tokens;
+            reserve_bytes   = it->second.reserve_bytes;
+            span_bytes      = it->second.span_bytes;
+            free_bytes      = is_reserve ? -1 : it->second.cached_free;
+            baseline_free   = it->second.baseline_free;
+        }
+    }
+
+    if (!found && !is_reserve) {
+        static uint32_t warned_uninit_ep = 0;
+        if (llama_lsa_log_once(warned_uninit_ep)) {
+            LLAMA_LOG_WARN("%s: LSA adaptive keep running on an uninitialized cache (using floor=%lld)\n",
+                    __func__, (long long) cfg.keep_min_cells);
+        }
+    }
+
+    // Calibrate the live VRAM pressure band against the initial non-reserve baseline minus expected CUDA
+    // temp-pool / workspace growth so normal prefill pool growth stays at p_vram == 0.0.
+    int64_t eff_reserve = reserve_bytes;
+    int64_t eff_span    = span_bytes;
+    llama_lsa_adapt_vram_band(reserve_bytes, span_bytes, baseline_free, &eff_reserve, &eff_span);
+
+    llama_lsa_adapt_in in;
+    in.kv_size             = kv_size;
+    in.n_kv                = std::max<int64_t>(0, n_kv);
+    in.resident_tokens     = resident_tokens;
+    in.sinks               = cfg.sinks;
+    in.window              = cfg.window;
+    in.keep_floor          = cfg.keep_min_cells;
+    in.keep_ceil           = cfg.keep_max_cells;
+    in.step_cells          = lsa_adapt_step_cells(cfg);
+    in.free_bytes          = free_bytes;
+    in.reserve_bytes       = eff_reserve;
+    in.pressure_span_bytes = eff_span;
+    in.is_reserve          = is_reserve;
+    const auto out = llama_lsa_adapt_keep(in);
+
+    if (found && !is_reserve) {
+        bool    do_log    = false;
+        bool    is_shrink = false;
+        int64_t prev_keep = 0;
+        bool    had_eval  = false;
+        {
+            std::lock_guard<std::mutex> lk(g_lsa_adapt_mtx);
+            auto it = g_lsa_adapt_st.find(ctx_key);
+            if (it != g_lsa_adapt_st.end()) {
+                auto & ss = it->second.streams[(size_t) strm];
+                const bool changed = !ss.has_eval ||
+                                     out.keep_lr != ss.last_keep ||
+                                     out.dense != ss.last_dense;
+                if (changed) {
+                    had_eval  = ss.has_eval;
+                    prev_keep = ss.last_keep;
+                    is_shrink = had_eval && !out.dense && (ss.last_dense || out.keep_lr < ss.last_keep);
+                    ss.has_eval   = true;
+                    ss.last_keep  = out.keep_lr;
+                    ss.last_dense = out.dense;
+                    do_log = true;
+                }
+            }
+        }
+        if (do_log) {
+            constexpr double MiB = 1024.0 * 1024.0;
+            const char * kind = is_shrink ? "shrink" : (had_eval ? "update" : "state");
+            LLAMA_LOG_WARN("%s: LSA adaptive keep %s (stream=%d): n_kv=%lld, on-card resident tokens=%lld/%lld, "
+                    "attended keep=%lld -> %lld cells (total attended=%lld, mode=%s, floor=%lld, reason=%s, free=%.0f MiB)\n",
+                    __func__, kind, (int) strm, (long long) n_kv, (long long) resident_tokens, (long long) kv_size,
+                    (long long) prev_keep, (long long) out.keep_lr, (long long) out.attended_cells,
+                    out.dense ? "dense" : "sparse", (long long) cfg.keep_min_cells, out.reason,
+                    free_bytes >= 0 ? free_bytes / MiB : -1.0);
+        }
+    }
+
+    return out.keep_lr;
+}
+
+bool llama_lsa_resolve_keep_lr(const llama_lsa_config & cfg, int il, int64_t n_kv, bool is_reserve, int64_t * keep_lr_out) {
+    int64_t keep_lr = 0;
+    if (cfg.adapt) {
+        if (cfg.keep_frac_for(il, -1.0) >= 1.0) {
+            return false; // per-layer dense override still wins
+        }
+        keep_lr = llama_lsa_adapt_eval(cfg, n_kv, is_reserve);
+    } else {
+        // LLAMA_LSA_KEEP_SCHED (opt-in): the fraction follows the context length; below the first point the layer stays dense
+        const double sched = cfg.keep_frac_sched(n_kv);
+        if (sched == 0.0) {
+            return false;
+        }
+        const double frac = sched > 0.0 ? cfg.keep_frac_for(il, sched) : cfg.keep_frac_for(il);
+        if (frac >= 1.0) {
+            return false; // per-layer override: this layer stays dense
+        }
+        keep_lr = frac > 0.0 ? (int64_t) (frac * (double) n_kv) : cfg.keep;
+        // LLAMA_LSA_RESIDENT_LOWER_KEEP (opt-in): the resident sizing capped keep so one row's reads fit the card slots
+        if (const double cf = llama_lsa_keep_cap_frac(); cf > 0.0 && frac > 0.0 && frac > cf) {
+            const int64_t orig   = keep_lr;
+            const int64_t capped = (int64_t) (cf * (double) n_kv);
+            keep_lr = cfg.keep_min_cells > 0 ? std::min(orig, std::max(capped, cfg.keep_min_cells)) : capped;
+        } else if (const int64_t cc = llama_lsa_keep_cap_cells(); cc > 0 && frac <= 0.0) {
+            const int64_t orig   = keep_lr;
+            const int64_t capped = std::min(orig, cc);
+            keep_lr = cfg.keep_min_cells > 0 ? std::min(orig, std::max(capped, cfg.keep_min_cells)) : capped;
+        }
+    }
+    const int64_t sinks  = std::max<int64_t>(0, cfg.sinks);
+    const int64_t window = std::max<int64_t>(0, cfg.window);
+    const int64_t klr    = std::max<int64_t>(0, keep_lr);
+    const int64_t fixed  = sinks <= INT64_MAX - window ? sinks + window : INT64_MAX;
+    if (klr >= n_kv || fixed >= n_kv - klr) {
+        return false;
+    }
+    if (keep_lr_out) {
+        *keep_lr_out = keep_lr;
+    }
+    return true;
 }
 
 static std::mutex g_lsa_compute_mtx;
@@ -437,23 +736,49 @@ uint64_t llama_lsa_graph_gen() {
     return g_lsa_graph_gen.load(std::memory_order_relaxed);
 }
 
-bool llama_lsa_graph_reuse_on() {
-    static const bool on = [] {
-        const auto & c = llama_lsa_cfg();
-        return c.graph_reuse && c.idx_cache && c.pick_every <= 1 && !c.pick_check && c.min_pos <= 0 && c.dump.empty() &&
-                c.score_log.empty() && c.resident <= 0.0 && !c.resident_auto;
-    }();
-    return on;
+bool llama_lsa_graph_reuse_eligible(const llama_lsa_config & c, bool has_resident) {
+    (void) has_resident;
+    return c.graph_reuse && c.idx_cache && c.pick_every <= 1 && !c.pick_check && c.min_pos <= 0 &&
+            c.dump.empty() && c.score_log.empty() && !c.spec_recall && !c.j3 && !c.adapt && !c.mapless_probe();
+}
+
+bool llama_lsa_graph_reuse_on(bool has_resident) {
+    return llama_lsa_graph_reuse_eligible(llama_lsa_cfg(), has_resident);
+}
+
+bool llama_lsa_reuse_step_ok(const llama_lsa_config & c, const llama_lsa_reuse_state & s) {
+    if (!s.has_cell_pos) {
+        const bool lsa_sj_ok = c.idx_cache && !c.fast &&
+                (c.mode == llama_lsa_config::KEY || c.mode == llama_lsa_config::POS);
+        if (c.mode != llama_lsa_config::OFF && !s.training && !s.tree1seq_live &&
+                s.is_sj_kvarn && lsa_sj_ok) {
+            return false;
+        }
+        return true;
+    }
+    return llama_lsa_graph_reuse_eligible(c, s.cur_resident) &&
+            s.built_resident == s.cur_resident &&
+            s.built_seq >= 0 && s.cur_seq == s.built_seq &&
+            s.cur_pos0_nz && s.built_pos0 != 0 &&
+            s.built_n_kv == s.cur_n_kv &&
+            s.built_graph_gen == s.cur_graph_gen &&
+            s.commits_empty;
+}
+
+bool llama_lsa_multi_reuse_eligible(const llama_lsa_config & c, bool has_resident) {
+    return c.multi && c.multi_reuse > 0 && c.idx_cache && c.pick_every <= 1 && !c.pick_check && c.min_pos <= 0 &&
+            c.dump.empty() && c.score_log.empty() && !c.spec_recall && !c.j3 && !c.adapt && !c.mapless_probe() &&
+            (c.multi_reuse >= 2 || !has_resident);
+}
+
+bool llama_lsa_multi_reuse_on(bool has_resident) {
+    return llama_lsa_multi_reuse_eligible(llama_lsa_cfg(), has_resident);
 }
 
 bool llama_lsa_multi_reuse_on() {
-    static const bool on = [] {
-        const auto & c = llama_lsa_cfg();
-        return c.multi && c.multi_reuse > 0 && c.idx_cache && c.pick_every <= 1 && !c.pick_check && c.min_pos <= 0 &&
-                c.dump.empty() && c.score_log.empty() && !c.j3 &&
-                (c.multi_reuse >= 2 || (c.resident <= 0.0 && !c.resident_auto));
-    }();
-    return on;
+    const auto & c = llama_lsa_cfg();
+    const bool cfg_resident = c.resident > 0.0 || c.resident_auto || c.resident_mib > 0.0;
+    return llama_lsa_multi_reuse_eligible(c, cfg_resident);
 }
 
 void llama_lsa_multi_reuse_note(int what) {
@@ -942,6 +1267,10 @@ void llama_lsa_ctx_forget(const void * ctx_key) {
         return;
     }
     {
+        std::lock_guard<std::mutex> lock(g_lsa_adapt_mtx);
+        g_lsa_adapt_st.erase(ctx_key);
+    }
+    {
         std::lock_guard<std::mutex> lock(g_lsa_comp_mtx);
         for (auto it = g_lsa_comp_st.begin(); it != g_lsa_comp_st.end(); ) {
             if (it->first.first == ctx_key) {
@@ -1044,8 +1373,9 @@ void llama_lsa_idx_commit(const ggml_tensor * kcache, uint64_t epoch) {
     auto & s = lsa_idx();
     std::lock_guard<std::mutex> lock(s.mtx);
     auto it = s.e.find(kcache);
-    if (it != s.e.end() && epoch == it->second.gen) {
+    if (it != s.e.end() && epoch == it->second.gen && it->second.built != epoch) {
         it->second.built = epoch;
+        g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -1115,8 +1445,9 @@ void llama_lsa_mean_commit(const ggml_tensor * kcache, uint64_t epoch) {
     auto & s = lsa_idx();
     std::lock_guard<std::mutex> lock(s.mtx);
     auto it = lsa_means().find(kcache);
-    if (it != lsa_means().end() && epoch == it->second.gen) {
+    if (it != lsa_means().end() && epoch == it->second.gen && it->second.built != epoch) {
         it->second.built = epoch;
+        g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -1200,7 +1531,10 @@ void llama_lsa_seq_guard(int32_t seq, bool fresh, bool mixed, bool is_reserve) {
     std::lock_guard<std::mutex> lock(s.mtx);
     int32_t & own = s.owner;
     if (!mixed && (fresh || own < 0 || seq == own)) {
-        own = seq;
+        if (own != seq) {
+            own = seq;
+            g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
+        }
         return;
     }
     bool was_on = false;

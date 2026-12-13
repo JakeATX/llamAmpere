@@ -183,14 +183,21 @@ static void quantize_mmq_ds4_row(const float * x, int K, int K_pad, std::vector<
             }
             const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
             const float d     = amax == 0.0f ? 0.0f : 1.0f / d_inv;
-            blks[kb].d4[sb] = d;
-            blks[kb].d[sb]  = f32_to_f16_bits(d);
-            blks[kb].s[sb]  = f32_to_f16_bits(sum);
+            int sum_q = 0;
             for (int j = 0; j < 32; ++j) {
                 const int idx = kb * 128 + sb * 32 + j;
                 const float v = (idx < K) ? x[idx] : 0.0f;
                 blks[kb].qs[sb * 32 + j] = (int8_t) std::round(v * d_inv);
+                sum_q += blks[kb].qs[sb * 32 + j];
             }
+            // [MMQ_QSUM] default: sum of the quantized values (upstream #31247); GGML_CUDA_MMQ_QSUM=0: unquantized sum
+            static const bool qsum = [] { const char * e = std::getenv("GGML_CUDA_MMQ_QSUM"); return e == nullptr || *e == '\0' || std::atoi(e) != 0; }();
+            if (qsum) {
+                sum = d * (float) sum_q;
+            }
+            blks[kb].d4[sb] = d;
+            blks[kb].d[sb]  = f32_to_f16_bits(d);
+            blks[kb].s[sb]  = f32_to_f16_bits(sum);
         }
     }
 }

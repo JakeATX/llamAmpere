@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "ai65a16.cuh"
 #include "ai65-verify-fast.cuh"
+#include "p35-ai65.cuh"
 #include "ai4.cuh"
 #include "unary.cuh"
 #include "../ggml-ai65nl.h"
@@ -2337,6 +2338,10 @@ static void launch_ai65nl_t1_dp4a_dense_dispatch(
     }
     const bool high_kw = (nslabs < 256);
     const int kw = ai65nl_t1_dp4a_pick_kw(n_rot, high_kw, true);
+    // [P35-AI65PF] same math, first-rotation weight prefetch (GGML_CUDA_P35_AI65PF=1|2, default off)
+    if (RB == 256 && ggml_cuda_p35_ai65pf_enabled() && ggml_cuda_p35_ai65pf_full(W, X, Y, nslabs, K, kw, stream)) {
+        return;
+    }
     switch (kw) {
         case 3:  launch_ai65nl_t1_dp4a_full_impl<3,  RB, 1>(W, X, Y, nslabs, K, device, stream); break;
         case 5:  launch_ai65nl_t1_dp4a_full_impl<5,  RB, 1>(W, X, Y, nslabs, K, device, stream); break;

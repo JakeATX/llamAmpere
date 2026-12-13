@@ -1,4 +1,5 @@
 #include "sjkvarn-seal.cuh"
+#include "kv-tier-buf.cuh"
 #include "qsa-resident.cuh"
 #include "turbo-quant.cuh"
 #include "sjkvarn-lowbits.cuh"
@@ -946,9 +947,10 @@ static void sj_kvarn_seal_impl(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     if (turbo4_body) {
         GGML_ASSERT(p.D % QK_TURBO4 == 0);
         k_tiered_tq_seal<<<dim3(p.hkv*n_groups, 2), 128, 0, ctx.stream()>>>(
-            (const char *) k->data, (const char *) v->data, (char *) dst->data,
+            (const char *) k->data, (const char *) v->data, (char *) ggml_cuda_kv_tier_seal_output(dst),
             desc ? (const int32_t *) desc->data : nullptr, p);
         CUDA_CHECK(cudaGetLastError());
+        ggml_cuda_qsa_clock_refresh(ctx, dst);
         return;
     }
 
@@ -983,7 +985,7 @@ static void sj_kvarn_seal_impl(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         p.tr3_arg = tr3_arg_alloc.alloc((size_t) 2*n_rec*(SJKVARN_SEAL_THREADS/32)*SJKVARN_TR3_ARGW);
     }
     ggml_cuda_pool_alloc<uint8_t> scratch(ctx.pool());
-    uint8_t * output = static_cast<uint8_t *>(dst->data);
+    uint8_t * output = ggml_cuda_kv_tier_seal_output(dst);
     if (master) {
         p.compact_output = true;
         p.master_records = master_records;

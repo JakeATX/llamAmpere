@@ -1,4 +1,6 @@
 #include "qsa-resident-clock.cuh"
+#include "kv-tier-buf.cuh"
+#include "qsa-clock-fast.cuh"
 #include "ggml-backend-impl.h"
 #include "../ggml-sjkvarn.h"
 #include "../ggml-lsa-recall.h"
@@ -115,16 +117,33 @@ static bool lsa_admit_filter() {
 // either way, so output never depends on it. 0 or unset = no stage, unless STAGE_ALL is on.
 // RESIDENT=auto may size it instead (ggml_backend_cuda_lsa_resident_set_stage, called before the KV buffers are made);
 // the env value wins, except STAGE_ALL=1 forces room for every record in one layer.
-static uint32_t lsa_stage_auto_n = 0;
+static std::atomic<uint32_t> lsa_stage_auto_n[GGML_CUDA_MAX_DEVICES]{};
 void ggml_backend_cuda_lsa_resident_set_stage(uint32_t records) {
-    lsa_stage_auto_n = std::max(lsa_stage_auto_n, records);
+    for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+        uint32_t cur = lsa_stage_auto_n[i].load(std::memory_order_relaxed);
+        while (records > cur && !lsa_stage_auto_n[i].compare_exchange_weak(cur, records, std::memory_order_relaxed)) {}
+    }
 }
-static uint32_t lsa_stage_cap() {
+void ggml_backend_cuda_lsa_resident_set_stage_dev(ggml_backend_dev_t dev, uint32_t records) {
+    if (!dev) {
+        return;
+    }
+    for (int i = 0; i < ggml_backend_cuda_get_device_count() && i < GGML_CUDA_MAX_DEVICES; ++i) {
+        if (ggml_backend_buft_get_device(ggml_backend_cuda_buffer_type(i)) == dev) {
+            lsa_stage_auto_n[i].store(records, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+static uint32_t lsa_stage_cap(int device) {
     static const int64_t env = [] {
         const char * v = getenv("GGML_CUDA_LSA_RESIDENT_STAGE");
         return v ? int64_t(std::max(0, atoi(v))) : int64_t(-1);
     }();
-    return env >= 0 ? uint32_t(env) : lsa_stage_auto_n;
+    if (env >= 0) {
+        return uint32_t(env);
+    }
+    return (device >= 0 && device < GGML_CUDA_MAX_DEVICES) ? lsa_stage_auto_n[device].load(std::memory_order_relaxed) : 0u;
 }
 static bool lsa_stage_all() {
     static const bool on = [] {
@@ -324,18 +343,22 @@ struct qsa_clock_buffer {
     std::vector<void *> blocks;
     char * stage = nullptr; // GGML_CUDA_LSA_RESIDENT_STAGE: shared by this buffer's record-page layers
     char * stage2 = nullptr; // GGML_CUDA_LSA_STAGE_AHEAD: the second stage (odd record-page layers of the buffer)
+    bool stage2_failed = false; // per-buffer stage2 OOM guard (never poisons other devices)
+    bool stage_n_snapped = false;
+    uint32_t stage_n_snap = 0; // immutable stage capacity snapshot for this buffer
     uint32_t page_layers = 0; // record-page layers given a stage so far (parity)
     size_t stage_bytes = 0;
 };
 
 // Carve one layer's device maps from base (nullptr: size only). Every piece is 256-byte aligned.
-static size_t qsa_clock_layout(ggml_cuda_qsa_clock_map & m, ggml_cuda_qsa_clock_map ** device_map, char * base) {
+static size_t qsa_clock_layout(ggml_cuda_qsa_clock_map & m, ggml_cuda_qsa_clock_map ** device_map, char * base, bool allow_ahead = true) {
     size_t off = 0;
     auto take = [&](size_t bytes) -> char * {
         char * p = base ? base + off : nullptr;
         off += (bytes + 255) & ~size_t(255);
         return p;
     };
+    const bool use_ahead = allow_ahead && lsa_stage_ahead_on(m);
     char * card = take(size_t(m.slots)*m.heads*qsa_page_head_bytes(m));
     char * meta = take(size_t(m.records)*m.heads*qsa_meta_head_bytes(m));
     char * table = take(size_t(m.records)*(m.group/m.cells)*sizeof(int32_t));
@@ -348,7 +371,7 @@ static size_t qsa_clock_layout(ggml_cuda_qsa_clock_map & m, ggml_cuda_qsa_clock_
     char * seen = take(m.cells == GGML_LSA_PAGE_CELLS && lsa_admit_filter() ? size_t(m.records)*sizeof(uint32_t) : 0);
     char * stage_page = take(size_t(m.stage_n)*sizeof(int32_t));
     char * stage_ctl = take(lsa_stage_ctl_bytes(m));
-    char * ahead_list = take(lsa_stage_ahead_on(m) ? size_t(m.stage_n)*sizeof(int32_t) : 0);
+    char * ahead_list = take(use_ahead ? size_t(m.stage_n)*sizeof(int32_t) : 0);
     const bool overflow_log = m.cells == GGML_LSA_PAGE_CELLS && m.stage_n && lsa_overflow_log();
     const bool strip_mask = m.stage_stride || overflow_log;
     char * stage_mask = take(strip_mask ? size_t(m.records)*sizeof(uint32_t) : 0);
@@ -363,7 +386,7 @@ static size_t qsa_clock_layout(ggml_cuda_qsa_clock_map & m, ggml_cuda_qsa_clock_
         m.seen = m.cells == GGML_LSA_PAGE_CELLS && lsa_admit_filter() ? (uint32_t *) seen : nullptr;
         m.stage_page = m.stage_n ? (int32_t *) stage_page : nullptr;
         m.stage_ctl = m.stage_n ? (uint32_t *) stage_ctl : nullptr;
-        m.ahead_list = lsa_stage_ahead_on(m) ? (int32_t *) ahead_list : nullptr;
+        m.ahead_list = use_ahead ? (int32_t *) ahead_list : nullptr;
         m.stage_mask = strip_mask ? (uint32_t *) stage_mask : nullptr;
         m.stage_valid = m.stage_stride ? (uint32_t *) stage_valid : nullptr;
         m.stage_stats = m.stage_stride ? (unsigned long long *) stage_stats : nullptr;
@@ -580,6 +603,7 @@ static ggml_status qsa_clock_init(ggml_backend_buffer_t buffer, ggml_tensor * te
     auto & m = entry->map;
     void * mapped = nullptr;
     auto * b = static_cast<qsa_clock_buffer *>(buffer->context);
+    ggml_cuda_set_device(t->device);
     CUDA_CHECK(cudaHostGetDevicePointer(&mapped, b->host, 0));
     entry->host = static_cast<char *>(tensor->data);
     m.host = static_cast<const char *>(mapped) + (static_cast<const char *>(tensor->data) - static_cast<const char *>(b->host));
@@ -602,8 +626,11 @@ static ggml_status qsa_clock_init(ggml_backend_buffer_t buffer, ggml_tensor * te
     if (!m.slots) {
         return GGML_STATUS_FAILED;
     }
-    ggml_cuda_set_device(t->device);
-    const uint32_t stage_n = lsa_stage_all() ? m.records : lsa_stage_cap();
+    if (!b->stage_n_snapped) {
+        b->stage_n_snap    = lsa_stage_cap(t->device);
+        b->stage_n_snapped = true;
+    }
+    const uint32_t stage_n = lsa_stage_all() ? m.records : b->stage_n_snap;
     if (m.cells == GGML_LSA_PAGE_CELLS && stage_n > 0) {
         // one stage per buffer (made here, never during CUDA graph capture); layers in a buffer share the record size
         const size_t stride = lsa_stage_stride(m.stride, m.heads);
@@ -630,16 +657,16 @@ static ggml_status qsa_clock_init(ggml_backend_buffer_t buffer, ggml_tensor * te
             m.stage_n = stage_n;
             m.stage_all = lsa_stage_all();
             m.stage_stride = lsa_stage_strips() ? stride : 0;
-            if (lsa_stage_ahead_on(m) && !lsa_ahead_blocked) {
+            if (lsa_stage_ahead_on(m) && !lsa_ahead_blocked && !b->stage2_failed) {
                 // GGML_CUDA_LSA_STAGE_AHEAD: odd record-page layers of the buffer take the second stage, so a layer's
                 // ahead copy never writes the stage the layer before it is reading
                 if (!b->stage2) {
                     if (cudaMalloc((void **) &b->stage2, b->stage_bytes) != cudaSuccess) {
                         (void) cudaGetLastError();
                         b->stage2 = nullptr;
-                        lsa_ahead_blocked = true;
-                        GGML_LOG_WARN("LSA STAGE AHEAD: could not allocate the second stage (%.1f MiB); off\n",
-                            b->stage_bytes/1048576.0);
+                        b->stage2_failed = true;
+                        GGML_LOG_WARN("LSA STAGE AHEAD: could not allocate the second stage (%.1f MiB) on device %d; off for this buffer\n",
+                            b->stage_bytes/1048576.0, t->device);
                     } else {
                         GGML_LOG_WARN("LSA STAGE AHEAD: on, second stage of %u records (%.1f MiB); "
                             "GGML_CUDA_LSA_STAGE_AHEAD=0 turns it off\n", stage_n, b->stage_bytes/1048576.0);
@@ -658,7 +685,8 @@ static ggml_status qsa_clock_init(ggml_backend_buffer_t buffer, ggml_tensor * te
             return GGML_STATUS_ALLOC_FAILED;
         }
     }
-    const size_t need = qsa_clock_layout(m, nullptr, nullptr);
+    const bool allow_ahead = !b->stage2_failed && !lsa_ahead_blocked;
+    const size_t need = qsa_clock_layout(m, nullptr, nullptr, allow_ahead);
     if (!b->pool_tried) {
         // Layers in one buffer share a shape, so size the pool for all of them up front.
         b->pool_tried = true;
@@ -681,7 +709,7 @@ static ggml_status qsa_clock_init(ggml_backend_buffer_t buffer, ggml_tensor * te
         }
         b->blocks.push_back(base);
     }
-    qsa_clock_layout(m, &entry->device_map, base);
+    qsa_clock_layout(m, &entry->device_map, base, allow_ahead);
     CUDA_CHECK(cudaMemset(m.tags, 0xff, m.slots*sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(m.table, 0xff, size_t(m.records)*(m.group/m.cells)*sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(m.stamp, 0, m.slots*sizeof(uint32_t)));
@@ -706,6 +734,7 @@ static ggml_status qsa_clock_init(ggml_backend_buffer_t buffer, ggml_tensor * te
     CUDA_CHECK(cudaMemset(m.meta, 0, size_t(m.records)*m.heads*qsa_meta_head_bytes(m)));
     CUDA_CHECK(cudaMemcpy(entry->device_map, &m, sizeof(m), cudaMemcpyHostToDevice));
     entry->device = t->device;
+    entry->owner = buffer->context;
     if (m.cells == GGML_LSA_PAGE_CELLS && lsa_prefetch_cap() > 0) {
         // events and the side stream are made here, never while a CUDA graph is being captured
         std::lock_guard<std::mutex> lock(lsa_pf_mutex);
@@ -728,17 +757,42 @@ static ggml_status qsa_clock_init(ggml_backend_buffer_t buffer, ggml_tensor * te
             CUDA_CHECK(cudaEventCreateWithFlags(&lsa_ahead_fork[t->device], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&lsa_ahead_done[t->device], cudaEventDisableTiming));
         }
-        entry->owner = buffer->context;
+        bool ahead_ready = true;
         if (lsa_stage_ahead_dma()) {
             // + 2 ints after the two lists (GGML_CUDA_LSA_AHEAD_GRAPHS): the armed word and the count of finished captured resets
             const size_t bytes = (2*(size_t(m.stage_n) + 1) + 2)*sizeof(int32_t);
-            CUDA_CHECK(cudaHostAlloc((void **) &entry->ahead_host, bytes, cudaHostAllocMapped));
-            memset(entry->ahead_host, 0, bytes);
-            CUDA_CHECK(cudaHostGetDevicePointer((void **) &entry->ahead_host_dev, entry->ahead_host, 0));
-            CUDA_CHECK(cudaEventCreateWithFlags(&entry->mirror_done, cudaEventDisableTiming));
-            CUDA_CHECK(cudaEventCreateWithFlags(&entry->applied_used, cudaEventDisableTiming));
+            const cudaError_t err = cudaHostAlloc((void **) &entry->ahead_host, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+            if (err != cudaSuccess) {
+                (void) cudaGetLastError();
+                entry->ahead_host = nullptr;
+                b->stage2_failed = true;
+                ahead_ready = false;
+                GGML_LOG_WARN("LSA STAGE AHEAD: could not allocate auxiliary pinned list (%zu B) on device %d: %s; ahead off for layer %d\n",
+                    bytes, t->device, cudaGetErrorString(err), m.layer);
+            } else {
+                memset(entry->ahead_host, 0, bytes);
+                CUDA_CHECK(cudaHostGetDevicePointer((void **) &entry->ahead_host_dev, entry->ahead_host, 0));
+                CUDA_CHECK(cudaEventCreateWithFlags(&entry->mirror_done, cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventCreateWithFlags(&entry->applied_used, cudaEventDisableTiming));
+            }
         }
-        lsa_ahead_entries.push_back(entry.get());
+        if (ahead_ready) {
+            lsa_ahead_entries.push_back(entry.get());
+        } else {
+            // Disable ahead participation consistently for every layer of this buffer so graph replay
+            // never mixes ahead and non-ahead users of the shared stage.
+            m.ahead_list = nullptr;
+            CUDA_CHECK(cudaMemcpy(entry->device_map, &m, sizeof(m), cudaMemcpyHostToDevice));
+            for (const auto & prev : b->tensors) {
+                if (prev->map.ahead_list != nullptr) {
+                    lsa_ahead_entries.erase(
+                        std::remove(lsa_ahead_entries.begin(), lsa_ahead_entries.end(), prev.get()),
+                        lsa_ahead_entries.end());
+                    prev->map.ahead_list = nullptr;
+                    CUDA_CHECK(cudaMemcpy(prev->device_map, &prev->map, sizeof(prev->map), cudaMemcpyHostToDevice));
+                }
+            }
+        }
     }
     tensor->extra = entry.get();
     static_cast<qsa_clock_buffer *>(buffer->context)->tensors.push_back(std::move(entry));
@@ -894,7 +948,7 @@ static ggml_backend_buffer_t qsa_clock_alloc(ggml_backend_buffer_type_t buft, si
     b->device = t->device;
     ggml_cuda_set_device(t->device);
     if (size == 0) return ggml_backend_buffer_init(buft, qsa_clock_buffer_i, b.release(), size);
-    const cudaError_t error = cudaHostAlloc(&b->host, std::max<size_t>(size, 1), cudaHostAllocMapped);
+    const cudaError_t error = cudaHostAlloc(&b->host, std::max<size_t>(size, 1), cudaHostAllocMapped | cudaHostAllocPortable);
     if (error != cudaSuccess) {
         (void) cudaGetLastError();
         GGML_LOG_ERROR("%s: pinned allocation failed: %s\n", __func__, cudaGetErrorString(error));
@@ -909,12 +963,17 @@ static size_t qsa_clock_alignment(ggml_backend_buffer_type_t) { return 256; }
 static bool qsa_clock_host(ggml_backend_buffer_type_t) { return false; }
 
 static ggml_backend_buffer_type_t qsa_clock_buffer_type(ggml_backend_dev_t dev, size_t stride, uint32_t slots, uint32_t cells,
-        uint32_t page_heads = 0) {
+        uint32_t heads_local = 0) {
     const uint32_t group = 128;
-    // 4/4 scalar record (QSA pages, LSA strips); LSA record pages take any record size with 16-byte head slices
-    const uint32_t heads = cells == GGML_LSA_PAGE_CELLS ? page_heads : stride/(128*256 + 2*(3*256 + 3*128));
-    const bool shape_ok = cells == GGML_LSA_PAGE_CELLS ? heads && stride % heads == 0 && (stride/heads) % 16 == 0 :
-        heads && stride == size_t(heads)*(128*256 + 2*(3*256 + 3*128));
+    constexpr size_t scalar44_head_bytes = 128*256 + 2*(3*256 + 3*128);
+    // 4/4 scalar record (QSA pages, LSA strips) uses fixed per-head byte width (supports per-card local heads via stride = rb * H_kv_local);
+    // LSA record pages take any record size with 16-byte head slices and explicit local head count.
+    const uint32_t heads = cells == GGML_LSA_PAGE_CELLS
+        ? heads_local
+        : (heads_local ? heads_local : uint32_t(stride / scalar44_head_bytes));
+    const bool shape_ok = cells == GGML_LSA_PAGE_CELLS
+        ? (heads > 0 && stride % heads == 0 && (stride / heads) % 16 == 0)
+        : (heads > 0 && stride == size_t(heads) * scalar44_head_bytes);
     if (!dev || !stride || stride % 4 || !slots || group != 128 || !shape_ok || stride > std::numeric_limits<size_t>::max()/slots) {
         return nullptr;
     }
@@ -927,7 +986,9 @@ static ggml_backend_buffer_type_t qsa_clock_buffer_type(ggml_backend_dev_t dev, 
     static std::vector<std::unique_ptr<qsa_clock_type>> types;
     std::lock_guard<std::mutex> lock(mutex);
     for (const auto & t : types) {
-        if (t->device == device && t->stride == stride && t->slots == slots && t->cells == cells) return &t->buft;
+        if (t->device == device && t->stride == stride && t->slots == slots && t->cells == cells && t->heads == heads) {
+            return &t->buft;
+        }
     }
     auto t = std::make_unique<qsa_clock_type>();
     t->stride = stride;
@@ -937,7 +998,8 @@ static ggml_backend_buffer_type_t qsa_clock_buffer_type(ggml_backend_dev_t dev, 
     t->cells = cells;
     t->device = device;
     t->name = std::string(cells == GGML_LSA_STRIP_CELLS ? "CUDA_LSA_Strip_" : cells == GGML_LSA_PAGE_CELLS ? "CUDA_LSA_Page_" : "CUDA_QSA_Clock_") + std::to_string(device) +
-        "_" + std::to_string(stride) + "_" + std::to_string(slots);
+        "_" + std::to_string(stride) + "_" + std::to_string(slots) +
+        (cells == GGML_LSA_PAGE_CELLS ? ("_h" + std::to_string(heads)) : "");
     if (cells == GGML_LSA_PAGE_CELLS) {
         GGML_LOG_WARN("LSA RESIDENT: 128-cell record slots, records=%u heads=%u (%.1f MiB per layer)\n", slots, heads,
             double(slots)*stride/(1024.0*1024.0));
@@ -985,15 +1047,31 @@ size_t ggml_backend_cuda_qsa_clock_device_bytes(ggml_backend_buffer_type_t buft,
 
 size_t ggml_backend_cuda_qsa_clock_shared_bytes(ggml_backend_buffer_type_t buft, const ggml_context * ctx) {
     const auto * t = static_cast<const qsa_clock_type *>(buft->context);
-    if (t->cells != GGML_LSA_PAGE_CELLS || !lsa_stage_all()) return 0;
+    if (t->cells != GGML_LSA_PAGE_CELLS) return 0;
+    // Live allocated buffer: report the exact physical stage + stage2 bytes owned by the buffer.
+    for (auto * body = ggml_get_first_tensor(ctx); body; body = ggml_get_next_tensor(ctx, body)) {
+        if (!body->view_src && body->buffer && body->buffer->buft == buft && body->buffer->context) {
+            const auto * b = static_cast<const qsa_clock_buffer *>(body->buffer->context);
+            return (b->stage ? b->stage_bytes : 0) + (b->stage2 ? b->stage_bytes : 0);
+        }
+    }
+    const bool all = lsa_stage_all();
+    const uint32_t cap = all ? 0u : lsa_stage_cap(t->device);
+    if (!all && cap == 0) return 0;
     size_t bytes = 0;
+    const size_t stride = lsa_stage_stride(t->stride, t->heads);
     for (auto * body = ggml_get_first_tensor(ctx); body; body = ggml_get_next_tensor(ctx, body)) {
         if (!body->view_src) {
             const size_t records = ggml_nbytes(body)/t->stride;
-            const size_t stride = lsa_stage_stride(t->stride, t->heads);
-            GGML_ASSERT(records <= SIZE_MAX/stride);
-            bytes = std::max(bytes, records*stride);
+            const size_t stage_n = all ? records : size_t(cap);
+            GGML_ASSERT(stage_n <= SIZE_MAX/stride);
+            bytes = std::max(bytes, stage_n*stride);
         }
+    }
+    // qsa_clock_init allocates b->stage2 on the first eligible layer when stage-ahead is enabled.
+    if (!all && bytes > 0 && lsa_stage_ahead_env() && !lsa_stage_strips() &&
+            lsa_prefetch_cap() == 0 && !lsa_ahead_blocked) {
+        bytes *= 2;
     }
     return bytes;
 }
@@ -1004,6 +1082,7 @@ bool ggml_cuda_lsa_page_full_stage(const ggml_tensor * body) {
 }
 
 const char * ggml_cuda_qsa_clock_body(const ggml_tensor * body) {
+    if (ggml_cuda_kv_tier_is_tensor(body)) return ggml_cuda_kv_tier_body(body);
     auto * entry = qsa_clock_entry(body);
     // Body records are aligned; the low bit identifies a device-side split map.
     // tag 3: QSA four-cell pages; tag 2: LSA strip slots (read only by the SJ-KVaRN stream kernel, others read host) or
@@ -1398,6 +1477,7 @@ static void qsa_clock_written(ggml_backend_buffer_t buffer, const ggml_tensor * 
 }
 
 void ggml_cuda_qsa_clock_refresh(ggml_backend_cuda_context & ctx, const ggml_tensor * body) {
+    if (ggml_cuda_kv_tier_is_tensor(body)) { ggml_cuda_kv_tier_refresh(ctx, body); return; }
     auto * e = qsa_clock_entry(body);
     if (!e) return;
     lsa_pf_join(ctx.stream(), e); // the seal refresh reads this layer's table: an in-flight prefetch must land first
@@ -1520,6 +1600,7 @@ static __global__ void qsa_clock_copy_misses(ggml_cuda_qsa_clock_map m) {
 
 void ggml_cuda_qsa_clock_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
     if (!dst->src[5] || !dst->src[6]) return;
+    if (ggml_cuda_kv_tier_is_tensor(dst->src[5])) { ggml_cuda_kv_tier_prepare_qsa(ctx, dst); return; }
     auto * e = qsa_clock_entry(dst->src[5]);
     if (!e || e->map.cells != GGML_QSA_PAGE_CELLS) return; // LSA strips/records resolve elsewhere (ggml_cuda_qsa_strip_prepare, ggml_cuda_lsa_page_prepare)
     const auto * mask = dst->src[3];
@@ -1556,6 +1637,14 @@ void ggml_cuda_qsa_clock_prepare(ggml_backend_cuda_context & ctx, const ggml_ten
         } else {
             mask_kind = 1;
         }
+    }
+    if (ggml_cuda_qsa_clock_fast_prepare(e->map,
+            static_cast<const int32_t *>(dst->src[6]->data),
+            static_cast<const int32_t *>(resolve_ids->data), resolve_ids->nb[1],
+            int(resolve_ids->ne[0]), queries,
+            static_cast<const char *>(mask->data), mask->nb[1], mask_n, mask_kind,
+            ctx.stream())) {
+        return;
     }
     qsa_clock_resolve<<<1, 1024, 0, ctx.stream()>>>(e->map,
         static_cast<const int32_t *>(dst->src[6]->data),
@@ -1698,18 +1787,21 @@ static __global__ void qsa_strip_copy_misses(ggml_cuda_qsa_clock_map m, int coun
 }
 
 void ggml_cuda_qsa_strip_join(ggml_backend_cuda_context & ctx, const ggml_tensor * body) {
+    if (ggml_cuda_kv_tier_is_tensor(body)) { ggml_cuda_kv_tier_join(ctx, body); return; }
     auto * e = body ? qsa_clock_entry(body) : nullptr;
     if (e && e->map.cells == GGML_LSA_STRIP_CELLS) lsa_pf_join(ctx.stream(), e);
 }
 
 bool ggml_cuda_qsa_strip_body(const ggml_tensor * body) {
     if (!body) return false;
+    if (ggml_cuda_kv_tier_is_tensor(body)) return ggml_cuda_kv_tier_is_active_strip(body);
     const auto * e = qsa_clock_entry(body);
     return e && e->map.cells == GGML_LSA_STRIP_CELLS;
 }
 
 void ggml_cuda_qsa_strip_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * body, const int32_t * desc,
         const int32_t * list) {
+    if (ggml_cuda_kv_tier_is_tensor(body)) { ggml_cuda_kv_tier_prepare_strip(ctx, body, desc, list); return; }
     auto * e = body ? qsa_clock_entry(body) : nullptr;
     if (!e || e->map.cells != GGML_LSA_STRIP_CELLS || !desc || !list) return;
     lsa_pf_join(ctx.stream(), e); // LLAMA_LSA_J3_LEAD: the strip prefetch for this layer lands before its resolve
@@ -1903,6 +1995,7 @@ static __global__ void lsa_page_copy_misses(ggml_cuda_qsa_clock_map m) {
 }
 
 const char * ggml_cuda_lsa_page_body(const ggml_tensor * body) {
+    if (ggml_cuda_kv_tier_is_tensor(body)) return ggml_cuda_kv_tier_body(body);
     const auto * e = body ? qsa_clock_entry(body) : nullptr;
     if (!e || e->map.cells != GGML_LSA_PAGE_CELLS) {
         return body ? static_cast<const char *>(body->data) : nullptr;
@@ -1911,6 +2004,7 @@ const char * ggml_cuda_lsa_page_body(const ggml_tensor * body) {
 }
 
 const int32_t * ggml_cuda_lsa_page_table(const ggml_tensor * body, uint32_t * records) {
+    if (ggml_cuda_kv_tier_is_tensor(body)) return ggml_cuda_kv_tier_table(body, records);
     const auto * e = body ? qsa_clock_entry(body) : nullptr;
     if (!e || e->map.cells != GGML_LSA_PAGE_CELLS) {
         return nullptr;
@@ -1924,18 +2018,20 @@ const int32_t * ggml_cuda_lsa_page_table(const ggml_tensor * body, uint32_t * re
 // layers in between; the next layer joins it (lsa_pf_join) before its seal refresh or its own resolve.
 static void lsa_page_prefetch(ggml_backend_cuda_context & ctx, qsa_clock_tensor * e, const int32_t * desc,
         const half * m16, int64_t pitch, int nrows) {
+    if (!m16) return;
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
+    if (cap_st != cudaStreamCaptureStatusNone) return; // avoid unjoined side-stream fork during CUDA graph capture
+    std::lock_guard<std::mutex> lock(lsa_pf_mutex);
     qsa_clock_tensor * next = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(lsa_pf_mutex);
-        for (auto * c : lsa_pf_entries) {
-            if (c != e && c->device == e->device && c->map.cells == GGML_LSA_PAGE_CELLS && c->map.layer > e->map.layer &&
-                    c->map.records == e->map.records &&
-                    (!next || c->map.layer < next->map.layer)) {
-                next = c;
-            }
+    for (auto * c : lsa_pf_entries) {
+        if (c != e && c->owner == e->owner && c->device == e->device && c->map.cells == GGML_LSA_PAGE_CELLS &&
+                c->map.layer > e->map.layer && c->map.records == e->map.records &&
+                (!next || c->map.layer < next->map.layer)) {
+            next = c;
         }
     }
-    if (!next || next->pf_pending || !m16) return;
+    if (!next || next->pf_pending) return;
     const uint32_t cap = std::min<uint32_t>(next->map.slots, uint32_t(lsa_prefetch_cap()));
     const int per_block = 8;
     lsa_page_mark<<<(next->map.records + per_block - 1)/per_block, per_block*WARP_SIZE, 0, ctx.stream()>>>(
@@ -2330,6 +2426,7 @@ static __global__ void lsa_page_spec_recall(ggml_cuda_qsa_clock_map m, const int
 
 void ggml_cuda_lsa_page_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
     if (!dst->src[5] || !dst->src[6]) return;
+    if (ggml_cuda_kv_tier_is_tensor(dst->src[5])) { ggml_cuda_kv_tier_prepare_page(ctx, dst); return; }
     auto * e = qsa_clock_entry(dst->src[5]);
     if (!e || e->map.cells != GGML_LSA_PAGE_CELLS) return;
     const int bits = ggml_get_op_params_i32(dst, 5);
@@ -2360,26 +2457,30 @@ void ggml_cuda_lsa_page_prepare(ggml_backend_cuda_context & ctx, const ggml_tens
     // ggml_cuda_lsa_ahead_replay_cut); apply is false here (nothing is queued while capturing)
     bool armed = false;
     bool g_eager_reset = false;
-    if (ggml_cuda_lsa_ahead_graphs() && e->map.stage_n && e->map.ahead_list && e->ahead_host && e->device >= 0) {
+    bool capturing = false;
+    if (e->map.stage_n && e->map.ahead_list && e->ahead_host && e->device >= 0) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
-        const bool capturing = cap != cudaStreamCaptureStatusNone;
-        armed = capturing && !lsa_ahead_blocked && dst->src[0]->ne[1] <= 8 && !apply;
-        e->g_launched += armed ? 1 : 0; // every capture is launched once as it is made
-        // an eager reset may read this layer's applied list (apply) and must finish before a replay's host step
-        // rewrites the list; a captured reset queued after it covers it (the launch count), an eager one is tracked
-        g_eager_reset = !capturing;
-        if (capturing) {
-            e->g_replayed = false; // host code ran: mirror_valid is set below as before
+        capturing = cap != cudaStreamCaptureStatusNone;
+        if (ggml_cuda_lsa_ahead_graphs()) {
+            armed = capturing && !lsa_ahead_blocked && dst->src[0]->ne[1] <= 8 && !apply;
+            e->g_launched += armed ? 1 : 0; // every capture is launched once as it is made
+            // an eager reset may read this layer's applied list (apply) and must finish before a replay's host step
+            // rewrites the list; a captured reset queued after it covers it (the launch count), an eager one is tracked
+            g_eager_reset = !capturing;
+            if (capturing) {
+                e->g_replayed = false; // host code ran: mirror_valid is set below as before
+            }
         }
     }
+    const bool skip_capture_ahead_ev = capturing && !ggml_cuda_lsa_ahead_graphs();
     if (e->map.stage_n) {
         // before anything reads this layer's table again
         lsa_stage_reset<<<1, 256, 0, ctx.stream()>>>(e->map, apply ? 1 : 0,
             (apply || armed) && e->ahead_host ? e->ahead_host_dev + (e->map.stage_n + 1) : nullptr,
             armed ? e->ahead_host_dev + 2*(size_t(e->map.stage_n) + 1) : nullptr);
         CUDA_CHECK(cudaGetLastError());
-        if (e->applied_used) {
+        if (e->applied_used && !skip_capture_ahead_ev) {
             CUDA_CHECK(cudaEventRecord(e->applied_used, ctx.stream())); // the host may rewrite the applied list after this
         }
         if (g_eager_reset) {
@@ -2447,10 +2548,14 @@ void ggml_cuda_lsa_page_prepare(ggml_backend_cuda_context & ctx, const ggml_tens
         CUDA_CHECK(cudaGetLastError());
     }
     if (e->ahead_host && e->map.ahead_list && !lsa_ahead_blocked) {
-        lsa_ahead_mirror<<<1, 256, 0, ctx.stream()>>>(e->map, e->ahead_host_dev);
-        CUDA_CHECK(cudaGetLastError());
-        CUDA_CHECK(cudaEventRecord(e->mirror_done, ctx.stream()));
-        e->mirror_valid = true;
+        if (skip_capture_ahead_ev) {
+            e->mirror_valid = false; // avoid querying a capture-time event on a later eager step
+        } else {
+            lsa_ahead_mirror<<<1, 256, 0, ctx.stream()>>>(e->map, e->ahead_host_dev);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventRecord(e->mirror_done, ctx.stream()));
+            e->mirror_valid = true;
+        }
     }
     // More record copies in flight can hide mapped-host load latency.
     const uint32_t copy_blocks = e->map.stage_all && lsa_copy_wide() ? 256 : 64;
@@ -2548,6 +2653,9 @@ static void lsa_ahead_issue(ggml_backend_cuda_context & ctx, qsa_clock_tensor * 
 // attention kernel, which fills every SM). Its prepare joins the copy before the stage reset applies it.
 void ggml_cuda_lsa_page_ahead(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
     if (!dst->src[5] || !dst->src[6] || dst->src[0]->ne[1] > 8 || lsa_ahead_blocked) return;
+    if (ggml_cuda_kv_tier_is_tensor(dst->src[5])) {
+        return; // Tiered KV bodies invoke ggml_cuda_kv_tier_page_ahead() uniformly across all 3 codecs in fattn.cu
+    }
     auto * e = qsa_clock_entry(dst->src[5]);
     if (!e || e->map.cells != GGML_LSA_PAGE_CELLS || !e->map.ahead_list || e->device < 0) return;
     const int dev = e->device;
@@ -2555,15 +2663,13 @@ void ggml_cuda_lsa_page_ahead(ggml_backend_cuda_context & ctx, const ggml_tensor
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
     if (cap != cudaStreamCaptureStatusNone) return; // CUDA graphs: the resolve copies as before
+    std::lock_guard<std::mutex> lock(lsa_pf_mutex);
     qsa_clock_tensor * next = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(lsa_pf_mutex);
-        for (auto * c : lsa_ahead_entries) {
-            if (c != e && c->owner == e->owner && c->device == dev && c->map.layer > e->map.layer &&
-                    c->map.records == e->map.records &&
-                    c->map.stage != e->map.stage && (!next || c->map.layer < next->map.layer)) {
-                next = c;
-            }
+    for (auto * c : lsa_ahead_entries) {
+        if (c != e && c->owner == e->owner && c->device == dev && c->map.layer > e->map.layer &&
+                c->map.records == e->map.records &&
+                c->map.stage != e->map.stage && (!next || c->map.layer < next->map.layer)) {
+            next = c;
         }
     }
     if (!next) return;
@@ -2587,6 +2693,7 @@ static bool lsa_stage_ahead_first() {
 }
 
 void ggml_cuda_lsa_ahead_graph_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    ggml_cuda_kv_tier_graph_begin(ctx);
     const int dev = ctx.device;
     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || !lsa_ahead_stream[dev]) return;
     lsa_ahead_join(ctx.stream(), dev);
@@ -2627,6 +2734,9 @@ static qsa_clock_tensor * lsa_ahead_g_entry(const ggml_tensor * node, int dev) {
 bool ggml_cuda_lsa_ahead_cut_at(const ggml_cgraph * cgraph, int i) {
     if (lsa_ahead_blocked || !cgraph || i <= 0 || i >= cgraph->n_nodes) {
         return false;
+    }
+    if (ggml_cuda_kv_tier_ahead_cut_at(cgraph, i)) {
+        return true;
     }
     return lsa_ahead_g_entry(cgraph->nodes[i], -1) != nullptr ||
         (lsa_ahead_graphs_env() == 2 && lsa_ahead_g_entry(cgraph->nodes[i - 1], -1) != nullptr);
@@ -2723,6 +2833,9 @@ static void lsa_ahead_g_issue(ggml_backend_cuda_context & ctx, qsa_clock_tensor 
 // chunk launched next. With =2 the queueing moves to the cut right after the attention (see lsa_ahead_graphs_env).
 void ggml_cuda_lsa_ahead_replay_cut(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int * cuts,
         int n_cuts, int c) {
+    if (!lsa_ahead_blocked) {
+        ggml_cuda_kv_tier_ahead_replay_cut(ctx, cgraph, cuts, n_cuts, c);
+    }
     const int dev = ctx.device;
     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || !lsa_ahead_stream[dev] || lsa_ahead_blocked) {
         return;
