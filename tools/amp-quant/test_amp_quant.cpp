@@ -1046,6 +1046,39 @@ static void test_quantize_e2e_cli(const std::string & self_exe, bool cpu_only) {
               "Blocker #2: changed-config Run 3 rejects stale shards and re-encodes");
     AMP_CHECK(fs::exists(sentinel_file), "Blocker #5: user-supplied --work-dir sentinel file preserved after cleanup");
 
+    // AMP_WORKER: two workers split the encoding into the shards, then a normal run assembles them; the output must be
+    // byte-identical to Run 3 (same options, one process)
+    {
+        const fs::path out_w  = tmp_dir / "tiny_out_workers.gguf";
+        const fs::path work_w = tmp_dir / "workers_work";
+        const std::string w_cmd = "\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\" -o \"" + out_w.string() +
+                                  "\" --work-dir \"" + work_w.string() +
+                                  "\" --bpw 4.0 --no-cal --allow-unweighted --quality fast --smoke-tokens 0 --no-fold" +
+                                  (cpu_only ? " --cpu-only -t 16" : "");
+        const fs::path logw = tmp_dir / "run_worker.log";
+        bool workers_ok = true;
+        for (const char * w : { "0/2", "1/2" }) {
+#if defined(_WIN32)
+            _putenv_s("AMP_WORKER", w);
+#else
+            setenv("AMP_WORKER", w, 1);
+#endif
+            workers_ok = run_shell(w_cmd + " > \"" + logw.string() + "\" 2>&1") == 0 && workers_ok;
+            workers_ok = read_all(logw).find("DONE") != std::string::npos && workers_ok;
+        }
+#if defined(_WIN32)
+        _putenv_s("AMP_WORKER", "");
+#else
+        unsetenv("AMP_WORKER");
+#endif
+        AMP_CHECK(workers_ok && !fs::exists(out_w), "AMP_WORKER runs exit 0 and write no output GGUF");
+        const int rcw = run_shell(w_cmd + " > \"" + logw.string() + "\" 2>&1");
+        const std::string outw = read_all(logw);
+        AMP_CHECK(rcw == 0 && outw.find("encoded=0 resumed=10") != std::string::npos,
+                  "AMP_WORKER: the assembling run resumes every worker shard");
+        AMP_CHECK(read_all(out_w) == read_all(out_gguf), "AMP_WORKER: output byte-identical to a single-process run");
+    }
+
     // Inspect output GGUF metadata & tensor types!
     struct ggml_context * ggml_out = nullptr;
     struct gguf_init_params gp = { true, &ggml_out };
@@ -1073,7 +1106,7 @@ static void test_quantize_e2e_cli(const std::string & self_exe, bool cpu_only) {
     }
 
     fs::remove_all(tmp_dir, ec);
-    printf("  [PASS] test_quantize_e2e_cli (encode + resume + AIT format-2 metadata verified)\n");
+    printf("  [PASS] test_quantize_e2e_cli (encode + resume + AMP_WORKER split + AIT format-2 metadata verified)\n");
 }
 
 int main(int argc, char ** argv) {
