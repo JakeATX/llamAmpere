@@ -10999,19 +10999,33 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                     if (backend == backend_tsplit_sampler) { continue; }
                     auto dev = ggml_backend_get_device(backend);
                     if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
-                    auto reg   = ggml_backend_dev_backend_reg(dev);
-                    auto reset = (bool (*)(ggml_backend_t))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
-                    auto trim  = (size_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
-                    if (reset && trim) {
+                    if (sched_stream_released) {
                         if (!synced) {
                             synced = true;
                             synchronize();
-                            detach_compute_borrower();
+                            detach_compute_borrower(/* stream_only */ true);
                             for (auto & res : gf_res_prev) { if (res) { res->reset(); } }
                             gf_res_prev_active = nullptr;
                         }
-                        if (reset(backend) && trim(backend) > 0) {
+                        if (cuda_graph_reset_scoped(backend, /* stream_only */ true) &&
+                                cuda_pool_trim_scoped(backend, /* stream_only */ true) > 0) {
                             trimmed_any = true;
+                        }
+                    } else {
+                        auto reg   = ggml_backend_dev_backend_reg(dev);
+                        auto reset = (bool (*)(ggml_backend_t))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
+                        auto trim  = (size_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
+                        if (reset && trim) {
+                            if (!synced) {
+                                synced = true;
+                                synchronize();
+                                detach_compute_borrower();
+                                for (auto & res : gf_res_prev) { if (res) { res->reset(); } }
+                                gf_res_prev_active = nullptr;
+                            }
+                            if (reset(backend) && trim(backend) > 0) {
+                                trimmed_any = true;
+                            }
                         }
                     }
                 }
@@ -12162,7 +12176,13 @@ void llama_context::ink_loan_shrink(const char * why) {
             continue;
         }
         using reset_fn = bool (*)(ggml_backend_t);
-        auto reset = (reset_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
+        auto reset = (reset_fn) ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(dev),
+                sched_stream_released ? "ggml_backend_cuda_graph_reset_stream" : "ggml_backend_cuda_graph_reset");
+        if (!reset && sched_stream_released) {
+            reset = (reset_fn) ggml_backend_reg_get_proc_address(
+                    ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
+        }
         if (reset) {
             reset(backend);
         }
@@ -12350,17 +12370,27 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
         if (!trimmed_peer && n_gpu == 1 && gpu != SIZE_MAX) {
             trimmed_peer = true;
             synchronize();
-            detach_compute_borrower();
+            detach_compute_borrower(sched_stream_released);
             for (auto & res : gf_res_prev) { if (res) { res->reset(); } }
             gf_res_prev_active = nullptr;
-            auto * dev = ggml_backend_get_device(backend_ptrs[gpu]);
-            auto reset = (bool (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
-            auto trim  = (size_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_pool_trim");
-            if (reset && trim && reset(backend_ptrs[gpu])) {
-                const size_t released = trim(backend_ptrs[gpu]);
-                if (released > 0) {
-                    LLAMA_LOG_INFO("%s: [UB-TRIM] trimmed %.2f MiB unused CUDA pool before ub step-down\n", __func__, released / 1048576.0);
-                    continue;
+            if (sched_stream_released) {
+                if (cuda_graph_reset_scoped(backend_ptrs[gpu], /* stream_only */ true)) {
+                    const size_t released = cuda_pool_trim_scoped(backend_ptrs[gpu], /* stream_only */ true);
+                    if (released > 0) {
+                        LLAMA_LOG_INFO("%s: [UB-TRIM] trimmed %.2f MiB unused CUDA pool before ub step-down\n", __func__, released / 1048576.0);
+                        continue;
+                    }
+                }
+            } else {
+                auto * dev = ggml_backend_get_device(backend_ptrs[gpu]);
+                auto reset = (bool (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
+                auto trim  = (size_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_pool_trim");
+                if (reset && trim && reset(backend_ptrs[gpu])) {
+                    const size_t released = trim(backend_ptrs[gpu]);
+                    if (released > 0) {
+                        LLAMA_LOG_INFO("%s: [UB-TRIM] trimmed %.2f MiB unused CUDA pool before ub step-down\n", __func__, released / 1048576.0);
+                        continue;
+                    }
                 }
             }
             if (q4_mtp_ub) {
@@ -12645,7 +12675,7 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
     std::vector<ggml_backend_buffer_ptr> owned;
     if (n_owned > 0) {
         // fork (Q4ARCH-G4): detach any helper referencing donor_arena first so releasing target compute actually frees it
-        detach_compute_borrower();
+        detach_compute_borrower(sched_stream_released);
         // release the current compute buffer before the owned chunks are allocated (as ub_loan_end does)
         if (sched) {
             ggml_backend_sched_synchronize(sched.get());
@@ -12658,10 +12688,14 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
             if (gf_res_reserve) {
                 gf_res_reserve->reset();
             }
-            auto * dev = ggml_backend_get_device(backend);
-            using reset_fn = bool (*)(ggml_backend_t);
-            auto reset = (reset_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
-            GGML_ASSERT(!reset || reset(backend));
+            if (sched_stream_released) {
+                GGML_ASSERT(cuda_graph_reset_scoped(backend, /* stream_only */ true));
+            } else {
+                auto * dev = ggml_backend_get_device(backend);
+                using reset_fn = bool (*)(ggml_backend_t);
+                auto reset = (reset_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
+                GGML_ASSERT(!reset || reset(backend));
+            }
             ggml_backend_sched_reset(sched.get());
             GGML_ASSERT(ggml_backend_sched_set_buffer(sched.get(), backend, nullptr));
         }
@@ -12713,10 +12747,14 @@ void llama_context::ub_loan_end() {
         if (gf_res_reserve) {
             gf_res_reserve->reset();
         }
-        auto * dev = ggml_backend_get_device(ub_loan_backend);
-        using reset_fn = bool (*)(ggml_backend_t);
-        auto reset = (reset_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
-        GGML_ASSERT(!reset || reset(ub_loan_backend));
+        if (sched_stream_released) {
+            GGML_ASSERT(cuda_graph_reset_scoped(ub_loan_backend, /* stream_only */ true));
+        } else {
+            auto * dev = ggml_backend_get_device(ub_loan_backend);
+            using reset_fn = bool (*)(ggml_backend_t);
+            auto reset = (reset_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
+            GGML_ASSERT(!reset || reset(ub_loan_backend));
+        }
         ggml_backend_sched_reset(sched.get());
         GGML_ASSERT(ggml_backend_sched_set_buffer(sched.get(), ub_loan_backend, nullptr));
     }
@@ -19769,6 +19807,66 @@ bool llama_context::sched_mark_stream_reserve() {
     sched_need_reserve = true;
     sched_stream_released = true;
     return true;
+}
+
+bool llama_context::cuda_graph_reset_scoped(ggml_backend_t backend, bool stream_only) {
+    if (!backend) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    if (!dev || (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU &&
+                 ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+        return true;
+    }
+    ggml_backend_synchronize(backend);
+    auto reg = ggml_backend_dev_backend_reg(dev);
+    using reset_fn = bool (*)(ggml_backend_t);
+    if (stream_only) {
+        auto reset_s = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset_stream");
+        if (reset_s != nullptr) {
+            return reset_s(backend);
+        }
+        auto reset_legacy = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
+        return reset_legacy == nullptr;
+    }
+    auto reset = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
+    return !reset || reset(backend);
+}
+
+size_t llama_context::cuda_pool_trim_scoped(ggml_backend_t backend, bool stream_only) {
+    if (!backend) {
+        return 0;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    if (!dev || (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU &&
+                 ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+        return 0;
+    }
+    auto reg = ggml_backend_dev_backend_reg(dev);
+    if (stream_only) {
+        using trim_stream_fn = size_t (*)(ggml_backend_t, ggml_backend_t);
+        auto trim_s = (trim_stream_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim_stream");
+        if (!trim_s) {
+            return 0;
+        }
+        ggml_backend_t peer_be = nullptr;
+        if (compute_peer != nullptr) {
+            for (ggml_backend_t pb : compute_peer->backend_ptrs) {
+                if (pb != compute_peer->backend_tsplit_sampler && ggml_backend_get_device(pb) == dev) {
+                    peer_be = pb;
+                    break;
+                }
+            }
+        }
+        ggml_backend_synchronize(backend);
+        if (peer_be != nullptr) {
+            ggml_backend_synchronize(peer_be);
+        }
+        return trim_s(backend, peer_be);
+    }
+    using trim_fn = size_t (*)(ggml_backend_t);
+    auto trim = (trim_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
+    return trim ? trim(backend) : 0;
 }
 
 llama_vram_borrow_result llama_context::vram_borrow_begin(ggml_backend_dev_t dev, size_t need_bytes, size_t margin_bytes) {
