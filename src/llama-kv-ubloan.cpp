@@ -483,17 +483,14 @@ uint32_t llama_context::ubloan_outputs_max() const {
 
 void llama_context::ubloan_graphs_reset() {
     synchronize();
+    const bool stream_scope = sched_stream_released || sched_stream_restore_scope;
     // the CUDA graphs and the reused graphs hold the old K/V tensors
     for (ggml_backend_t backend : backend_ptrs) {
         auto dev = ggml_backend_get_device(backend);
         if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
             continue;
         }
-        using reset_fn = bool (*)(ggml_backend_t);
-        auto reset = (reset_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
-        if (reset) {
-            reset(backend);
-        }
+        (void) cuda_graph_reset_scoped(backend, stream_scope);
     }
     for (auto & res : gf_res_prev) {
         res.reset();
@@ -503,4 +500,7 @@ void llama_context::ubloan_graphs_reset() {
     }
     gf_res_prev_active = nullptr;
     sched_need_reserve = true;
+    if (stream_scope) {
+        sched_stream_released = true;
+    }
 }

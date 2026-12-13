@@ -384,9 +384,7 @@ common_params make_replica_params(
         rp.fit_params_mmproj[0] = base.fit_params_mmproj[replica_idx];
     }
 
-    const char * dyn_env = std::getenv("LLAMA_VISION_DYNAMIC");
-    const bool mmproj_dynamic_eff = rp.mmproj_dynamic && rp.mmproj_use_gpu && !rp.mmproj_host_weights &&
-            rp.n_gpu_layers != 0 && !(dyn_env && std::strcmp(dyn_env, "0") == 0);
+    const bool mmproj_dynamic_eff = common_mmproj_dynamic_effective(rp);
     if (!rp.mmproj.path.empty() && (rp.mmproj_use_gpu || rp.mmproj_vram_swap) &&
             (mmproj_dynamic_eff || rp.mmproj_device == nullptr || (!base.devices.empty() && rp.mmproj_device == base.devices.front()))) {
         rp.mmproj_device = dev;

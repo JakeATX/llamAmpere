@@ -1719,15 +1719,23 @@ static bool common_mmproj_is_vision_only(const std::string & path) {
     return has_vision && !has_audio && !has_gen_audio;
 }
 
+bool common_mmproj_dynamic_effective(const common_params & params) {
+    if (params.mmproj.path.empty() || !params.mmproj_dynamic || !params.mmproj_use_gpu ||
+            params.mmproj_host_weights || params.n_gpu_layers == 0) {
+        return false;
+    }
+    const char * dyn_env = std::getenv("LLAMA_VISION_DYNAMIC");
+    if (dyn_env && std::strcmp(dyn_env, "0") == 0) {
+        return false;
+    }
+    return common_mmproj_is_vision_only(params.mmproj.path);
+}
+
 static bool common_fit_apply_mmproj_reserve(
         const common_params & params,
         std::vector<size_t> & fit_targets,
         size_t min_floor) {
-    const char * dyn_env = std::getenv("LLAMA_VISION_DYNAMIC");
-    const bool mmproj_dynamic_eff = params.mmproj_dynamic && params.mmproj_use_gpu &&
-            !params.mmproj_host_weights && params.n_gpu_layers != 0 &&
-            !(dyn_env && std::strcmp(dyn_env, "0") == 0) &&
-            common_mmproj_is_vision_only(params.mmproj.path);
+    const bool mmproj_dynamic_eff = common_mmproj_dynamic_effective(params);
     size_t mmproj_reserve = 0;
     if (!params.mmproj.path.empty() && params.mmproj_use_gpu && !mmproj_dynamic_eff) {
         std::error_code ec;

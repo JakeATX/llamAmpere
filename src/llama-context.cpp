@@ -4851,7 +4851,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     }
     sampler_sig_reserved = sampler_signature(); // fork SAMPKEEP: the sampler set this reserve measures
 
-    const bool was_stream_released = sched_stream_released;
+    const bool was_stream_released = sched_stream_released || sched_stream_restore_scope;
     sched_stream_released = false;
 
     mtp_scratch_end();
@@ -10126,12 +10126,13 @@ bool llama_context::prompt_oom_cut(const char * where, uint32_t rows, int try_n,
     }
     const size_t size0 = moe_cache->size();
     synchronize(); // no graph in flight reads a bank that goes
+    const bool stream_scope = sched_stream_released || sched_stream_restore_scope;
     for (ggml_backend_t backend : backend_ptrs) {
         auto dev = ggml_backend_get_device(backend);
         if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
             continue;
         }
-        if (sched_stream_released) {
+        if (stream_scope) {
             if (!cuda_graph_reset_scoped(backend, /* stream_only */ true)) {
                 return false;
             }
@@ -10174,6 +10175,14 @@ bool llama_context::prompt_oom_cut(const char * where, uint32_t rows, int try_n,
 
 bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_ext * batch,
         enum llama_decode_phase phase) {
+    struct stream_restore_scope_guard {
+        bool & flag;
+        bool   prev;
+        ~stream_restore_scope_guard() noexcept { flag = prev; }
+    } stream_scope_guard { sched_stream_restore_scope, sched_stream_restore_scope };
+    if (sched_stream_released) {
+        sched_stream_restore_scope = true;
+    }
     const char * rotate = getenv("LLAMA_MOE_CACHE_RELEASE_PROMPT");
     if ((!dynamic_ubatch && (!rotate || rotate[0] != '1' || cparams.n_ubatch <= 512)) ||
             !cparams.causal_attn || cparams.training || cparams.embeddings ||
@@ -10301,7 +10310,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         if (!want_head && !want_cache) {
             return true;
         }
-        const bool use_stream = stream_only || sched_stream_released;
+        const bool use_stream = stream_only || sched_stream_released || sched_stream_restore_scope;
         if (want_head) {
             synchronize();
         }
@@ -11021,7 +11030,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                     if (backend == backend_tsplit_sampler) { continue; }
                     auto dev = ggml_backend_get_device(backend);
                     if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
-                    if (sched_stream_released) {
+                    if (sched_stream_released || sched_stream_restore_scope) {
                         if (!synced) {
                             synced = true;
                             synchronize();
@@ -11312,7 +11321,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         }
         using reset_fn = bool (*)(ggml_backend_t);
         reset_fn reset = nullptr;
-        if (sched_stream_released) {
+        if (sched_stream_released || sched_stream_restore_scope) {
             reset = (reset_fn) ggml_backend_reg_get_proc_address(
                     ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset_stream");
         }
@@ -11415,10 +11424,14 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             throw std::runtime_error("expert cache refill failed");
         }
         if (compute_peer->ink_loan_grown) {
+            stream_restore_scope_guard peer_scope_guard { compute_peer->sched_stream_restore_scope, compute_peer->sched_stream_restore_scope };
+            if (sched_stream_restore_scope || sched_stream_released) {
+                compute_peer->sched_stream_restore_scope = true;
+            }
             compute_peer->ink_loan_shrink("MTP scratch growth");
         }
     }
-    const bool keep_stream_scoped = sched_stream_released;
+    const bool keep_stream_scoped = sched_stream_released || sched_stream_restore_scope;
     for (;;) {
         sched_reserve_tokens = rows;
         sched_need_reserve = true;
@@ -12195,22 +12208,13 @@ void llama_context::ink_loan_shrink(const char * why) {
     synchronize();
     pp_overlap_pending_loan = false;
     const int64_t t0 = ggml_time_us();
+    const bool stream_scope = sched_stream_released || sched_stream_restore_scope;
     for (ggml_backend_t backend : backend_ptrs) {
         auto dev = ggml_backend_get_device(backend);
         if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
             continue;
         }
-        using reset_fn = bool (*)(ggml_backend_t);
-        auto reset = (reset_fn) ggml_backend_reg_get_proc_address(
-                ggml_backend_dev_backend_reg(dev),
-                sched_stream_released ? "ggml_backend_cuda_graph_reset_stream" : "ggml_backend_cuda_graph_reset");
-        if (!reset && sched_stream_released) {
-            reset = (reset_fn) ggml_backend_reg_get_proc_address(
-                    ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
-        }
-        if (reset) {
-            reset(backend);
-        }
+        (void) cuda_graph_reset_scoped(backend, stream_scope);
     }
     for (auto & res : gf_res_prev) {
         res.reset();
@@ -12224,6 +12228,9 @@ void llama_context::ink_loan_shrink(const char * why) {
     ink_loan_grown   = false;
     ink_loan_regrown = false;
     sched_need_reserve = true;
+    if (stream_scope) {
+        sched_stream_released = true;
+    }
     LLAMA_LOG_WARN("%s: [CACHELOAN] resize %.0f -> %.0f MiB (%s) in %.1f ms%s\n", __func__, size0/1048576.0,
             moe_cache->size()/1048576.0, why, (ggml_time_us() - t0)/1000.0, ok ? "" : ", refill failed (retried)");
 }
@@ -12395,10 +12402,11 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
         if (!trimmed_peer && n_gpu == 1 && gpu != SIZE_MAX) {
             trimmed_peer = true;
             synchronize();
-            detach_compute_borrower(sched_stream_released);
+            const bool stream_scope = sched_stream_released || sched_stream_restore_scope;
+            detach_compute_borrower(stream_scope);
             for (auto & res : gf_res_prev) { if (res) { res->reset(); } }
             gf_res_prev_active = nullptr;
-            if (sched_stream_released) {
+            if (stream_scope) {
                 if (cuda_graph_reset_scoped(backend_ptrs[gpu], /* stream_only */ true)) {
                     const size_t released = cuda_pool_trim_scoped(backend_ptrs[gpu], /* stream_only */ true);
                     if (released > 0) {
@@ -12699,8 +12707,9 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
     const size_t n_owned = plan.n_owned;
     std::vector<ggml_backend_buffer_ptr> owned;
     if (n_owned > 0) {
+        const bool stream_scope = sched_stream_released || sched_stream_restore_scope;
         // fork (Q4ARCH-G4): detach any helper referencing donor_arena first so releasing target compute actually frees it
-        detach_compute_borrower(sched_stream_released);
+        detach_compute_borrower(stream_scope);
         // release the current compute buffer before the owned chunks are allocated (as ub_loan_end does)
         if (sched) {
             ggml_backend_sched_synchronize(sched.get());
@@ -12713,7 +12722,7 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
             if (gf_res_reserve) {
                 gf_res_reserve->reset();
             }
-            if (sched_stream_released) {
+            if (stream_scope) {
                 GGML_ASSERT(cuda_graph_reset_scoped(backend, /* stream_only */ true));
             } else {
                 auto * dev = ggml_backend_get_device(backend);
@@ -12772,7 +12781,7 @@ void llama_context::ub_loan_end() {
         if (gf_res_reserve) {
             gf_res_reserve->reset();
         }
-        if (sched_stream_released) {
+        if (sched_stream_released || sched_stream_restore_scope) {
             GGML_ASSERT(cuda_graph_reset_scoped(ub_loan_backend, /* stream_only */ true));
         } else {
             auto * dev = ggml_backend_get_device(ub_loan_backend);

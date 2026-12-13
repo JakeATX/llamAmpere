@@ -1330,6 +1330,7 @@ struct common_fit_env_snapshot {
 // probe whether params_in (typically pinned to one GPU with LLAMA_SPLIT_MODE_NONE) fits wholly in VRAM
 // without evicting layers/experts to host memory or shrinking context below minimum
 bool common_fit_probe_single_gpu_replica(const common_params & params_in);
+bool common_mmproj_dynamic_effective(const common_params & params);
 
 //
 // Filesystem utils

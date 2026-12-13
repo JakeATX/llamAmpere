@@ -899,6 +899,8 @@ private:
     bool sched_need_reserve = true;
     // true when sched_release_stream() released compute buffers and stream-reset CUDA graphs (keeps subsequent sched_reserve stream-scoped)
     bool sched_stream_released = false;
+    // scoped flag active throughout post-borrow prompt_buffers_resize() so nested helpers stay stream-scoped even after sched_reserve()
+    bool sched_stream_restore_scope = false;
     // fork: limit only the reserved graph, not the caller's physical batch size.
     uint32_t sched_reserve_tokens = 0;
     // true only when the default context entered the dynamic-ub dense boot-reserve ladder (!rotate).
