@@ -2904,6 +2904,73 @@ llama_kv_cache::llama_kv_cache(
             auto * buft = item.buft;
             auto & ctx  = item.ctx;
             if (!ggml_backend_buft_is_meta(buft)) { continue; }
+            if (llama_buft_is_kv_tier(buft)) {
+                // Dynamic Tiered KV (Meta-wrapped CUDA_KV_Tier_*): charge actual per-card Stage 1 boot-mapped VMM bytes,
+                // not the full logical virtual reservation (mirrors memory_breakdown() no_alloc accounting).
+                const size_t n_sub = ggml_backend_meta_buft_n_bufts(buft);
+                size_t n_nonview = 0;
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                    if (t->view_src == nullptr) { n_nonview++; }
+                }
+                size_t max_card_mirrored = 0, max_card_split = 0;
+                for (size_t j = 0; j < n_sub; ++j) {
+                    ggml_backend_buffer_type_t sbuft = ggml_backend_meta_buft_simple_buft(buft, j);
+                    ggml_init_params sp = { std::max<size_t>(1, n_nonview) * ggml_tensor_overhead(), nullptr, true };
+                    ggml_context_ptr sctx { ggml_init(sp) };
+                    size_t log_mir = 0, log_spl = 0;
+                    for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                        if (t->view_src != nullptr) { continue; }
+                        int64_t ne[GGML_MAX_DIMS] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
+                        if (ggml_nelements(t) != 0) {
+                            const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(t,
+                                    const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud));
+                            if (ss.axis >= 0 && ss.axis < GGML_MAX_DIMS) {
+                                int64_t n = 0;
+                                for (size_t s = 0; s < ss.n_segments; ++s) { n += ss.ne[s * n_sub + j] * ss.nr[s]; }
+                                ne[ss.axis] = n;
+                            } else if (ss.axis == GGML_BACKEND_SPLIT_AXIS_NONE && ss.ne[j] == 0) {
+                                for (int k = 0; k < GGML_MAX_DIMS; ++k) { ne[k] = 0; }
+                            }
+                        }
+                        ggml_tensor * tj = ggml_new_tensor(sctx.get(), t->type, GGML_MAX_DIMS, ne);
+                        tj->op = t->op;
+                        memcpy(tj->op_params, t->op_params, sizeof(t->op_params));
+                        ggml_set_name(tj, t->name);
+                        int il = -1;
+                        const std::string tname(t->name);
+                        const size_t pos_l = tname.rfind("_l");
+                        if (tname.compare(0, 6, "cache_") == 0 && pos_l != std::string::npos && pos_l + 2 < tname.size() && isdigit((unsigned char) tname[pos_l + 2])) {
+                            il = atoi(tname.c_str() + pos_l + 2);
+                        }
+                        if (il >= 0) {
+                            if (j == 0) {
+                                n_cache_tensors++;
+                                if ((size_t) il < model.hydra.dp.size()) { n_trunk_tensors++; }
+                            }
+                            const size_t tb = ggml_nelements(tj) == 0 ? 0 : ggml_nbytes(tj);
+                            if ((size_t) il < model.hydra.dp.size() && model.hydra.dp[il]) {
+                                log_mir += tb;
+                                if (!seen_layer[il]) { seen_layer[il] = 1; n_mirrored_layers++; }
+                            } else {
+                                log_spl += tb;
+                            }
+                        }
+                    }
+                    const size_t card_j = llama_buft_is_kv_tier_simple(sbuft)
+                            ? kv_tier_boot_mapped_estimate(sctx.get(), sbuft)
+                            : ggml_backend_alloc_ctx_tensors_from_buft_size(sctx.get(), sbuft);
+                    const size_t log_tot = log_mir + log_spl;
+                    const size_t card_mir = (log_tot > 0 && log_mir > 0)
+                            ? (log_spl == 0 ? card_j : (size_t) ((double) card_j * ((double) log_mir / (double) log_tot)))
+                            : 0;
+                    const size_t card_spl = card_j - card_mir;
+                    max_card_mirrored = std::max(max_card_mirrored, card_mir);
+                    max_card_split    = std::max(max_card_split, card_spl);
+                }
+                mirrored += max_card_mirrored;
+                split    += max_card_split;
+                continue;
+            }
             if (llama_buft_is_split_body(buft)) {
                 // Resident Meta KV (pinned host master + per-card VRAM slots/meta/stage): charge actual per-card VRAM, not logical host bytes.
                 const size_t n_sub = ggml_backend_meta_buft_n_bufts(buft);
@@ -2957,7 +3024,10 @@ llama_kv_cache::llama_kv_cache(
                     for (ggml_tensor * tj = ggml_get_first_tensor(sctx.get()); tj != nullptr; tj = ggml_get_next_tensor(sctx.get(), tj), ++idx) {
                         const int il = idx < layer_ids.size() ? layer_ids[idx] : -1;
                         if (il < 0) { continue; }
-                        if (j == 0) { n_cache_tensors++; }
+                        if (j == 0) {
+                            n_cache_tensors++;
+                            if ((size_t) il < model.hydra.dp.size()) { n_trunk_tensors++; }
+                        }
                         const size_t tb = ggml_nelements(tj) == 0 ? 0 : (device_bytes ? device_bytes(sbuft, tj) : ggml_nbytes(tj));
                         if ((size_t) il < model.hydra.dp.size() && model.hydra.dp[il]) {
                             card_mir += tb;
