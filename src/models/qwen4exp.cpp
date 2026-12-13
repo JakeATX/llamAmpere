@@ -3520,17 +3520,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     }
     res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
     cb(score, "indexer_score", il);
-    if (llama_kv_tier_cfg().enabled && mctx_hyb != nullptr && mctx_hyb->get_attn() != nullptr) {
-        if (const ggml_tensor * body_il = mctx_hyb->get_attn()->get_sj_kvarn_body(il)) {
-            const auto & sj = mctx_hyb->get_attn()->get_sj_kvarn();
-            const bool is_paged = mctx_hyb->get_attn()->get_n_stream_cache() > 1;
-            llama_kv_tier_bind_scores(score, body_il, (uint32_t) kpool, sj.sink, is_paged);
-            if (res && body_il->buffer) {
-                res->add_kv_tier_score(
-                        ggml_backend_buft_get_device(ggml_backend_buffer_get_type(body_il->buffer)), score);
+    auto bind_qsa_tier_scores = [&](const ggml_tensor * pool_idxs_node, int pool_idxs_src) {
+        if (llama_kv_tier_cfg().enabled && mctx_hyb != nullptr && mctx_hyb->get_attn() != nullptr) {
+            if (const ggml_tensor * body_il = mctx_hyb->get_attn()->get_sj_kvarn_body(il)) {
+                const auto & sj = mctx_hyb->get_attn()->get_sj_kvarn();
+                const bool is_paged = mctx_hyb->get_attn()->get_n_stream_cache() > 1;
+                llama_kv_tier_bind_qsa_scores(score, body_il, (uint32_t) kpool, sj.sink, is_paged,
+                        inp_kpool->pool_idxs, pool_idxs_node, pool_idxs_src, (uint32_t) inp_kpool->n_kv);
+                if (res && body_il->buffer) {
+                    res->add_kv_tier_score(
+                            ggml_backend_buft_get_device(ggml_backend_buffer_get_type(body_il->buffer)), score);
+                }
             }
         }
-    }
+    };
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
@@ -3567,6 +3570,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         *rows_packed = ggml_top_k_rows_packed(
                 ctx0, tk_in, sc_in, inp_kpool->pool_idxs, extra_in,
                 n_kv, n_res, sel_group, sel_group > 1);
+        bind_qsa_tier_scores(*rows_packed, 2);
         cb(*rows_packed, "indexer_rows_packed", il);
         ggml_build_forward_expand(gf, *rows_packed);
         return *rows_packed;
@@ -3576,9 +3580,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // selection keeps the kq_mask folded in, which the compact / in-place / SJ-KVaRN consumers below rely on
 
     // the top blocks, then the incomplete tail with n_kv for missing cells
-    ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
+    ggml_tensor * sel_idx_gather = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
             ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens)); // [kpool, n_top_pool*n_tokens]
-    sel_idx = ggml_reshape_2d(ctx0, sel_idx, kpool*n_top_pool, n_tokens);
+    bind_qsa_tier_scores(sel_idx_gather, 0);
+    ggml_tensor * sel_idx = ggml_reshape_2d(ctx0, sel_idx_gather, kpool*n_top_pool, n_tokens);
     sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->tail_idxs, 0);
     const int64_t n_sel = sel_idx->ne[0];
     GGML_ASSERT(n_sel == inp_kpool->n_sel);
@@ -4107,7 +4112,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const char * clock = getenv("GGML_CUDA_QSA_RESIDENT_CLOCK");
     const bool clock_ok = !clock || atoi(clock) != 0;
     const bool sj_clock_active = mctx_hyb != nullptr && mctx_hyb->get_attn() != nullptr &&
-            mctx_hyb->get_attn()->get_sj_kvarn().resident_cells > 0;
+            (mctx_hyb->get_attn()->get_sj_kvarn().resident_cells > 0 || llama_kv_tier_cfg().enabled);
     const bool single_seq_union = (cparams.n_seq_max == 1 || sj_clock_active) && n_tokens <= 8 && n_seqs_eff() == 1;
     int64_t max_seq_rows = n_tokens;
     const bool multi_seq_split_ok = hydra_n_seqs < 0 && ubatch.n_seqs_unq > 1 && ubatch.n_seqs == ubatch.n_seqs_unq && // [HYDRA] not inside a pass (SJ-KVaRN clock union only)
