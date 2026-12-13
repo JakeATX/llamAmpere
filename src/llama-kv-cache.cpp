@@ -2769,6 +2769,75 @@ llama_kv_cache::llama_kv_cache(
             auto * buft = item.buft;
             auto & ctx  = item.ctx;
             if (!ggml_backend_buft_is_meta(buft)) { continue; }
+            if (llama_buft_is_split_body(buft)) {
+                // Resident Meta KV (pinned host master + per-card VRAM slots/meta/stage): charge actual per-card VRAM, not logical host bytes.
+                const size_t n_sub = ggml_backend_meta_buft_n_bufts(buft);
+                using bytes_fn = size_t (*)(ggml_backend_buffer_type_t, const ggml_tensor *);
+                using shared_bytes_fn = size_t (*)(ggml_backend_buffer_type_t, const ggml_context *);
+                size_t n_nonview = 0;
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                    if (t->view_src == nullptr) { n_nonview++; }
+                }
+                size_t max_card_mirrored = 0, max_card_split = 0;
+                for (size_t j = 0; j < n_sub; ++j) {
+                    ggml_backend_buffer_type_t sbuft = ggml_backend_meta_buft_simple_buft(buft, j);
+                    ggml_backend_dev_t sdev = sbuft ? ggml_backend_buft_get_device(sbuft) : nullptr;
+                    ggml_init_params sp = { (n_nonview + 1) * ggml_tensor_overhead(), nullptr, true };
+                    ggml_context_ptr sctx { ggml_init(sp) };
+                    std::vector<int> layer_ids;
+                    for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                        if (t->view_src != nullptr) { continue; }
+                        int64_t ne[GGML_MAX_DIMS] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
+                        if (ggml_nelements(t) != 0) {
+                            const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(t,
+                                    const_cast<llama_meta_device_get_split_state_userdata *>(&model.get_split_state_ud));
+                            if (ss.axis >= 0 && ss.axis < GGML_MAX_DIMS) {
+                                int64_t n = 0;
+                                for (size_t s = 0; s < ss.n_segments; ++s) { n += ss.ne[s * n_sub + j] * ss.nr[s]; }
+                                ne[ss.axis] = n;
+                            } else if (ss.axis == GGML_BACKEND_SPLIT_AXIS_NONE && ss.ne[j] == 0) {
+                                for (int k = 0; k < GGML_MAX_DIMS; ++k) { ne[k] = 0; }
+                            }
+                        }
+                        ggml_tensor * tj = ggml_new_tensor(sctx.get(), t->type, GGML_MAX_DIMS, ne);
+                        tj->op = t->op;
+                        memcpy(tj->op_params, t->op_params, sizeof(t->op_params));
+                        ggml_set_name(tj, t->name);
+                        int il = -1;
+                        const std::string tname(t->name);
+                        const size_t pos_l = tname.rfind("_l");
+                        if (tname.compare(0, 6, "cache_") == 0 && pos_l != std::string::npos && pos_l + 2 < tname.size() && isdigit((unsigned char) tname[pos_l + 2])) {
+                            il = atoi(tname.c_str() + pos_l + 2);
+                        }
+                        layer_ids.push_back(il);
+                    }
+                    auto * device_bytes = (sdev && llama_buft_is_split_body(sbuft))
+                        ? reinterpret_cast<bytes_fn>(ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(sdev), "ggml_backend_cuda_qsa_resident_device_bytes"))
+                        : nullptr;
+                    auto * shared_bytes = (sdev && llama_buft_is_split_body(sbuft))
+                        ? reinterpret_cast<shared_bytes_fn>(ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(sdev), "ggml_backend_cuda_qsa_resident_shared_bytes"))
+                        : nullptr;
+                    size_t card_mir = 0, card_spl = shared_bytes ? shared_bytes(sbuft, sctx.get()) : 0;
+                    size_t idx = 0;
+                    for (ggml_tensor * tj = ggml_get_first_tensor(sctx.get()); tj != nullptr; tj = ggml_get_next_tensor(sctx.get(), tj), ++idx) {
+                        const int il = idx < layer_ids.size() ? layer_ids[idx] : -1;
+                        if (il < 0) { continue; }
+                        if (j == 0) { n_cache_tensors++; }
+                        const size_t tb = ggml_nelements(tj) == 0 ? 0 : (device_bytes ? device_bytes(sbuft, tj) : ggml_nbytes(tj));
+                        if ((size_t) il < model.hydra.dp.size() && model.hydra.dp[il]) {
+                            card_mir += tb;
+                            if (!seen_layer[il]) { seen_layer[il] = 1; n_mirrored_layers++; }
+                        } else {
+                            card_spl += tb;
+                        }
+                    }
+                    max_card_mirrored = std::max(max_card_mirrored, card_mir);
+                    max_card_split    = std::max(max_card_split, card_spl);
+                }
+                mirrored += max_card_mirrored;
+                split    += max_card_split;
+                continue;
+            }
             for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
                 if (t->view_src != nullptr) { continue; } // stream views of a cache tensor share its memory
                 int il = -1;
@@ -2885,13 +2954,28 @@ llama_kv_cache::llama_kv_cache(
         }
         if (has_lsa_layer) {
             std::vector<ggml_backend_dev_t> gpu_devs;
-            for (const auto & item : alloc_list) {
-                auto * buft = item.buft;
-                ggml_backend_dev_t d = buft ? ggml_backend_buft_get_device(buft) : nullptr;
-                if (d && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU &&
-                        std::find(gpu_devs.begin(), gpu_devs.end(), d) == gpu_devs.end()) {
+            auto push_phys_dev = [&](ggml_backend_dev_t d) {
+                if (!d || ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    return;
+                }
+                const size_t n_meta = ggml_backend_meta_dev_n_devs(d);
+                if (n_meta > 0) {
+                    for (size_t j = 0; j < n_meta; ++j) {
+                        ggml_backend_dev_t sd = ggml_backend_meta_dev_simple_dev(d, j);
+                        if (sd && ggml_backend_dev_type(sd) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+                                std::find(gpu_devs.begin(), gpu_devs.end(), sd) == gpu_devs.end()) {
+                            gpu_devs.push_back(sd);
+                        }
+                    }
+                    return;
+                }
+                if (std::find(gpu_devs.begin(), gpu_devs.end(), d) == gpu_devs.end()) {
                     gpu_devs.push_back(d);
                 }
+            };
+            for (const auto & item : alloc_list) {
+                auto * buft = item.buft;
+                push_phys_dev(buft ? ggml_backend_buft_get_device(buft) : nullptr);
             }
             const int64_t adapt_kv = (int64_t) kv_size;
             int64_t res_per_stream = lsa_res_tokens_min;

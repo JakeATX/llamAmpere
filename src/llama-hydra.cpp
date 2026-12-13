@@ -1,6 +1,7 @@
 #include "llama-hydra.h"
 
 #include "llama-batch.h"
+#include "llama-lsa.h"
 #include "llama-model.h"
 #include "llama-impl.h"
 #include "../ggml/src/ggml-backend-impl.h" // as llama-context.cpp includes it
@@ -220,6 +221,9 @@ void llama_model_base::hydra_setup() {
     }
     if (n_dp == 0) {
         return;
+    }
+    if (llama_lsa_cfg().mode != llama_lsa_config::OFF) {
+        throw std::runtime_error("LLAMA_TSPLIT_HYDRA is not supported when LSA is active (unset LLAMA_LSA_MAP / LLAMA_LSA_MODE or LLAMA_TSPLIT_HYDRA)");
     }
     hydra.dp = std::move(dp);
     hydra.on = true;

@@ -735,7 +735,7 @@ uint64_t llama_lsa_graph_gen() {
 bool llama_lsa_graph_reuse_eligible(const llama_lsa_config & c, bool has_resident) {
     (void) has_resident;
     return c.graph_reuse && c.idx_cache && c.pick_every <= 1 && !c.pick_check && c.min_pos <= 0 &&
-            c.dump.empty() && c.score_log.empty() && !c.spec_recall && !c.j3 && !c.adapt;
+            c.dump.empty() && c.score_log.empty() && !c.spec_recall && !c.j3 && !c.adapt && !c.mapless_probe();
 }
 
 bool llama_lsa_graph_reuse_on(bool has_resident) {
@@ -763,7 +763,7 @@ bool llama_lsa_reuse_step_ok(const llama_lsa_config & c, const llama_lsa_reuse_s
 
 bool llama_lsa_multi_reuse_eligible(const llama_lsa_config & c, bool has_resident) {
     return c.multi && c.multi_reuse > 0 && c.idx_cache && c.pick_every <= 1 && !c.pick_check && c.min_pos <= 0 &&
-            c.dump.empty() && c.score_log.empty() && !c.spec_recall && !c.j3 && !c.adapt &&
+            c.dump.empty() && c.score_log.empty() && !c.spec_recall && !c.j3 && !c.adapt && !c.mapless_probe() &&
             (c.multi_reuse >= 2 || !has_resident);
 }
 
