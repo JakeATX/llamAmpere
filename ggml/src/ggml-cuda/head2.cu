@@ -432,6 +432,201 @@ static __global__ void k_h2_q6k_screen(const uint8_t * __restrict__ hi, const in
     }
 }
 
+// Q6_K fast DP4A screen activation packet: one 16-element sub-block (matches Q6_K sc granularity).
+// qe0/qo0 hold quantized x[0,2,4,6] / x[1,3,5,7] matching nw0 & 0x0f0f0f0f / (nw0 >> 4) & 0x0f0f0f0f;
+// qe1/qo1 hold x[8,10,12,14] / x[9,11,13,15] matching nw1.
+struct __align__(8) h2_q8_sb16 {
+    int32_t qe0;
+    int32_t qo0;
+    int32_t qe1;
+    int32_t qo1;
+    float   dx;
+    float   s16;
+};
+
+static __device__ __forceinline__ int32_t h2_pack4_i8(int a0, int a1, int a2, int a3) {
+    return (int32_t) (((uint32_t) (uint8_t) (int8_t) a0)
+                    | ((uint32_t) (uint8_t) (int8_t) a1 << 8)
+                    | ((uint32_t) (uint8_t) (int8_t) a2 << 16)
+                    | ((uint32_t) (uint8_t) (int8_t) a3 << 24));
+}
+
+static __global__ void k_h2_q6k_prep_q8(const float * __restrict__ x, const int64_t sx, const int nsb,
+        h2_q8_sb16 * __restrict__ xq, float * __restrict__ xn, int * __restrict__ hist, unsigned * __restrict__ cnt) {
+    const int t = blockIdx.x;
+    const float * xt = x + t*sx;
+    double q = 0.0;
+    double qe = 0.0;
+    for (int sb = threadIdx.x; sb < nsb; sb += blockDim.x) {
+        const float * p = xt + (int64_t) sb*16;
+        float v[16];
+        float amax = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const float f = p[k];
+            v[k] = f;
+            amax = fmaxf(amax, fabsf(f));
+            q   += (double) f * (double) f;
+        }
+        const float dx = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+        const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+        int qi[16];
+        int qsum = 0;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const float sc = fminf(fmaxf(v[k]*id, -127.0f), 127.0f);
+            const int   qv = __float2int_rn(sc);
+            qi[k] = qv;
+            qsum += qv;
+            const double err = (double) v[k] - (double) qv * (double) dx;
+            qe += err * err;
+        }
+        h2_q8_sb16 out;
+        out.qe0 = h2_pack4_i8(qi[0],  qi[2],  qi[4],  qi[6]);
+        out.qo0 = h2_pack4_i8(qi[1],  qi[3],  qi[5],  qi[7]);
+        out.qe1 = h2_pack4_i8(qi[8],  qi[10], qi[12], qi[14]);
+        out.qo1 = h2_pack4_i8(qi[9],  qi[11], qi[13], qi[15]);
+        out.dx  = dx;
+        // Match the quantized sum to qi[] so the -30.5 center offset never amplifies x - x_q mismatch.
+        out.s16 = (float) qsum * dx;
+        xq[(int64_t) t*nsb + sb] = out;
+    }
+    __shared__ double sq[256];
+    __shared__ double sqe[256];
+    sq[threadIdx.x]  = q;
+    sqe[threadIdx.x] = qe;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if ((int) threadIdx.x < o) {
+            sq[threadIdx.x]  += sq[threadIdx.x + o];
+            sqe[threadIdx.x] += sqe[threadIdx.x + o];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        // Fold activation quantization L2 error (scaled by max |w|/|w_lo| <= 22) + FP slack into effective xn[t].
+        const double n = sqrt(sq[0])*(1.0 + 1e-6) + 22.0*sqrt(sqe[0]);
+        xn[t] = isfinite(n) ? __double2float_ru(n) : INFINITY;
+    }
+    for (int b = threadIdx.x; b < H2_NBIN; b += blockDim.x) {
+        hist[t*H2_NBIN + b] = 0;
+    }
+    if (t == 0 && threadIdx.x == 0) {
+        *cnt = 0;
+    }
+}
+
+// Fast Q6_K Stage 1 screen (DP4A, 16-element sub-block Q8 activations) used when GGML_CUDA_HEAD2_SIGMA > 0 (cl2 < 1).
+// All 32 lanes collaborate on 2 super-blocks (512 weights) per iteration with coalesced 256-byte nibble reads.
+template <int T, int RW, int NW>
+__launch_bounds__(32*NW)
+static __global__ void k_h2_q6k_screen_dp4a(const uint8_t * __restrict__ hi, const int64_t hs, const int nb, const int nr,
+        const h2_q8_sb16 * __restrict__ xq, const float cl2, const float * __restrict__ rn, const float * __restrict__ xn,
+        float * __restrict__ lo_o, float * __restrict__ hi_o, float * __restrict__ bmax) {
+    const int warp    = threadIdx.x / 32;
+    const int lane    = threadIdx.x % 32;
+    const int row0    = ((int) blockIdx.x*NW + warp)*RW;
+    const int lane_ib = lane >> 4;
+    const int sb      = lane & 15;
+    const int half_nb = nb >> 1;
+    const int nsb     = nb * 16;
+
+    float c[RW][T];
+    bool  ovf[RW];
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        ovf[r] = false;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            c[r][t] = 0.0f;
+        }
+    }
+
+    if (row0 < nr) {
+        const uint8_t * w[RW];
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            const int row = row0 + r < nr ? row0 + r : nr - 1;
+            w[r] = hi + (int64_t) row*hs;
+        }
+        const int64_t off_sc = 128*(int64_t) nb;
+        const int64_t off_d  = 144*(int64_t) nb;
+        for (int it = 0; it < half_nb; ++it) {
+            const int ib   = 2*it + lane_ib;
+            const int g_sb = 16*ib + sb;
+#pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                const uint32_t nw0 = *(const uint32_t *) (w[r] + 128*(int64_t) ib + 8*sb);
+                const uint32_t nw1 = *(const uint32_t *) (w[r] + 128*(int64_t) ib + 8*sb + 4);
+                const int      sc  = (int) (int8_t) w[r][off_sc + 16*(int64_t) ib + sb];
+                const float    ds  = __half2float(*(const half *) (w[r] + off_d + 2*(int64_t) ib)) * (float) sc;
+                if (!isfinite(ds) || fabsf(ds) > 1e30f) {
+                    ovf[r] = true;
+                }
+                const int32_t we0 = (int32_t) (nw0 & 0x0f0f0f0fu);
+                const int32_t wo0 = (int32_t) ((nw0 >> 4) & 0x0f0f0f0fu);
+                const int32_t we1 = (int32_t) (nw1 & 0x0f0f0f0fu);
+                const int32_t wo1 = (int32_t) ((nw1 >> 4) & 0x0f0f0f0fu);
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    const h2_q8_sb16 qx = xq[(int64_t) t*nsb + g_sb];
+                    int32_t dot = ggml_cuda_dp4a(we0, qx.qe0, 0);
+                    dot = ggml_cuda_dp4a(wo0, qx.qo0, dot);
+                    dot = ggml_cuda_dp4a(we1, qx.qe1, dot);
+                    dot = ggml_cuda_dp4a(wo1, qx.qo1, dot);
+                    c[r][t] = fmaf(ds, fmaf(4.0f*qx.dx, (float) dot, -30.5f*qx.s16), c[r][t]);
+                }
+            }
+        }
+    }
+
+    __shared__ float smax[NW][T];
+    float mymax[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        mymax[t] = -INFINITY;
+    }
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        const float rnr = rn[row0 + r < nr ? row0 + r : nr - 1];
+        const bool any_ovf = __any_sync(0xffffffff, ovf[r]);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float cs  = warp_reduce_sum<32>(c[r][t]);
+            const float xnt = xn[t];
+            const float rho = __fadd_ru(__fmul_ru(__fmul_ru(rnr, cl2), xnt), 1e-30f);
+            float l = __fsub_rd(cs, rho);
+            float h = __fadd_ru(cs, rho);
+            if (any_ovf || !isfinite(xnt) || xnt > 1e30f || !(isfinite(l) && isfinite(h))) {
+                l = -INFINITY;
+                h =  INFINITY;
+            }
+            if (row0 + r < nr) {
+                if (lane == 0) {
+                    lo_o[(int64_t) t*nr + row0 + r] = l;
+                    hi_o[(int64_t) t*nr + row0 + r] = h;
+                }
+                mymax[t] = fmaxf(mymax[t], l);
+            }
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            smax[warp][t] = mymax[t];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < T) {
+        float m = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < NW; ++i) {
+            m = fmaxf(m, smax[i][threadIdx.x]);
+        }
+        bmax[(int64_t) threadIdx.x*gridDim.x + blockIdx.x] = m;
+    }
+}
+
 // per column: max lower bound over the screen blocks
 static __global__ void k_h2_max(const float * __restrict__ bmax, const int nblk, float * __restrict__ M) {
     const int t = blockIdx.x;
@@ -899,8 +1094,16 @@ static void h2_run(ggml_backend_cuda_context & ctx, const h2_entry & e, const gg
     const int     nblk = (nr + RW*NW - 1) / (RW*NW);
     static const float W = h2_env_f("GGML_CUDA_HEAD2_WINDOW", 32.0f);
 
-    ggml_cuda_pool_alloc<float>    s8  (ctx.pool(), (size_t) T*g8);
-    ggml_cuda_pool_alloc<float>    a8  (ctx.pool(), (size_t) T*g8);
+    const bool use_q6k_dp4a = is_q6k && e.cl2 < 1.0f;
+    ggml_cuda_pool_alloc<float>      s8;
+    ggml_cuda_pool_alloc<float>      a8;
+    ggml_cuda_pool_alloc<h2_q8_sb16> xq;
+    if (use_q6k_dp4a) {
+        xq.alloc(ctx.pool(), (size_t) T * (size_t) (nb * 16));
+    } else {
+        s8.alloc(ctx.pool(), (size_t) T*g8);
+        a8.alloc(ctx.pool(), (size_t) T*g8);
+    }
     ggml_cuda_pool_alloc<float>    lob (ctx.pool(), (size_t) T*nr);
     ggml_cuda_pool_alloc<float>    hib (ctx.pool(), (size_t) T*nr);
     ggml_cuda_pool_alloc<float>    bmax(ctx.pool(), (size_t) T*nblk);
@@ -915,13 +1118,19 @@ static void h2_run(ggml_backend_cuda_context & ctx, const h2_entry & e, const gg
         flag.alloc(ctx.pool(), (size_t) nr);
     }
 
-    k_h2_prep<<<T, 256, 0, stream>>>(x, sx, g8, s8.get(), a8.get(), xn.get(), hist.get(), cnt.get());
-    if (is_q6k) {
-        k_h2_q6k_screen<T, RW, NW><<<nblk, 32*NW, 0, stream>>>(hi, hs, nb, nr, x, sx, s8.get(), a8.get(), g8, e.cslack, e.cl1, e.cl2, e.rn + r0, xn.get(),
+    if (use_q6k_dp4a) {
+        k_h2_q6k_prep_q8<<<T, 256, 0, stream>>>(x, sx, nb * 16, xq.get(), xn.get(), hist.get(), cnt.get());
+        k_h2_q6k_screen_dp4a<T, RW, NW><<<nblk, 32*NW, 0, stream>>>(hi, hs, nb, nr, xq.get(), e.cl2, e.rn + r0, xn.get(),
                 lob.get(), hib.get(), bmax.get());
     } else {
-        k_h2_screen<T, RW, NW><<<nblk, 32*NW, 0, stream>>>(hi, hs, nb, nr, x, sx, s8.get(), a8.get(), g8, e.cslack, e.cl1, e.rn + r0, xn.get(),
-                lob.get(), hib.get(), bmax.get());
+        k_h2_prep<<<T, 256, 0, stream>>>(x, sx, g8, s8.get(), a8.get(), xn.get(), hist.get(), cnt.get());
+        if (is_q6k) {
+            k_h2_q6k_screen<T, RW, NW><<<nblk, 32*NW, 0, stream>>>(hi, hs, nb, nr, x, sx, s8.get(), a8.get(), g8, e.cslack, e.cl1, e.cl2, e.rn + r0, xn.get(),
+                    lob.get(), hib.get(), bmax.get());
+        } else {
+            k_h2_screen<T, RW, NW><<<nblk, 32*NW, 0, stream>>>(hi, hs, nb, nr, x, sx, s8.get(), a8.get(), g8, e.cslack, e.cl1, e.rn + r0, xn.get(),
+                    lob.get(), hib.get(), bmax.get());
+        }
     }
     k_h2_max<<<T, 1024, 0, stream>>>(bmax.get(), nblk, Mv.get());
     if (e.top_k > 0) {
