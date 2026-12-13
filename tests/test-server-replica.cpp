@@ -541,6 +541,93 @@ static void test_onegpu_eligibility() {
     }
 }
 
+static std::string write_mmproj_meta_gguf(const std::string & name, bool has_vision, bool has_audio) {
+    const std::string path = (std::filesystem::temp_directory_path() / ("test-replica-mmproj-" + name + ".gguf")).string();
+    gguf_context * g = gguf_init_empty();
+    gguf_set_val_bool(g, "clip.has_vision_encoder", has_vision);
+    gguf_set_val_bool(g, "clip.has_audio_encoder", has_audio);
+    gguf_set_val_bool(g, "clip.has_gen_audio_encoder", false);
+    CHECK(gguf_write_to_file(g, path.c_str(), /*only_meta =*/ true));
+    gguf_free(g);
+    return path;
+}
+
+static void test_replica_mmproj_placement() {
+    const std::string vis_path = write_mmproj_meta_gguf("visonly", true, false);
+    const std::string aud_path = write_mmproj_meta_gguf("visaud",  true, true);
+    int dummy0 = 0, dummy1 = 1;
+    ggml_backend_dev_t dev0 = reinterpret_cast<ggml_backend_dev_t>(&dummy0);
+    ggml_backend_dev_t dev1 = reinterpret_cast<ggml_backend_dev_t>(&dummy1);
+
+    // 1. Explicit -mmdev none + --mmproj-vram-swap must rebind each replica to its own local GPU
+    {
+        common_params base;
+        base.mmproj.path            = vis_path;
+        base.mmproj_use_gpu         = false;
+        base.mmproj_vram_swap       = true;
+        base.mmproj_device          = nullptr;
+        base.mmproj_device_explicit = true;
+        CHECK(server_replica_auto_mmproj_allowed(base, dev0));
+        common_params rp1 = server_replica_make_params_for_test(base, dev1, 1, 1, 2, 1, 2);
+        CHECK(rp1.mmproj_device == dev1);
+    }
+
+    // 2. Explicit non-dynamic -mmdev dev0 must block auto-replica and keep dev0 in explicit replica params
+    {
+        common_params base;
+        base.mmproj.path            = vis_path;
+        base.mmproj_use_gpu         = true;
+        base.mmproj_dynamic         = false;
+        base.mmproj_device          = dev0;
+        base.mmproj_device_explicit = true;
+        CHECK(!server_replica_auto_mmproj_allowed(base, dev0));
+        common_params rp1 = server_replica_make_params_for_test(base, dev1, 1, 1, 2, 1, 2);
+        CHECK(rp1.mmproj_device == dev0);
+    }
+
+    // 3. Explicit -mmdev dev0 + --mmproj-dynamic on an audio-capable projector must stay non-dynamic and preserve dev0
+    {
+        common_params base;
+        base.mmproj.path            = aud_path;
+        base.mmproj_use_gpu         = true;
+        base.mmproj_dynamic         = true;
+        base.mmproj_device          = dev0;
+        base.mmproj_device_explicit = true;
+        CHECK(!server_replica_auto_mmproj_allowed(base, dev0));
+        common_params rp1 = server_replica_make_params_for_test(base, dev1, 1, 1, 2, 1, 2);
+        CHECK(rp1.mmproj_device == dev0);
+    }
+
+    // 4. Explicit -mmdev dev0 + --mmproj-dynamic on a vision-only projector rebinds each replica to its own GPU
+    {
+        common_params base;
+        base.mmproj.path            = vis_path;
+        base.mmproj_use_gpu         = true;
+        base.mmproj_dynamic         = true;
+        base.mmproj_device          = dev0;
+        base.mmproj_device_explicit = true;
+        CHECK(server_replica_auto_mmproj_allowed(base, dev0));
+        common_params rp1 = server_replica_make_params_for_test(base, dev1, 1, 1, 2, 1, 2);
+        CHECK(rp1.mmproj_device == dev1);
+    }
+
+    // 5. Inherited (non-explicit) dev0 rebinds each replica to its own GPU
+    {
+        common_params base;
+        base.mmproj.path            = vis_path;
+        base.mmproj_use_gpu         = true;
+        base.mmproj_dynamic         = false;
+        base.mmproj_device          = dev0;
+        base.mmproj_device_explicit = false;
+        CHECK(server_replica_auto_mmproj_allowed(base, dev0));
+        common_params rp1 = server_replica_make_params_for_test(base, dev1, 1, 1, 2, 1, 2);
+        CHECK(rp1.mmproj_device == dev1);
+    }
+
+    std::filesystem::remove(vis_path);
+    std::filesystem::remove(aud_path);
+}
+
 int main() {
     test_cold_spread_with_shared_prompt();
     test_multi_turn_prefix_affinity();
@@ -553,6 +640,7 @@ int main() {
     test_tsplit_auto1_eligibility();
     test_tsplit_auto1_env();
     test_onegpu_eligibility();
+    test_replica_mmproj_placement();
 
     std::printf("test-server-replica: ALL TESTS PASSED\n");
     return 0;
