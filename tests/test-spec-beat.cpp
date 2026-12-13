@@ -17,9 +17,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -937,11 +939,15 @@ static void test_qwen4_dflash2_default() {
     const std::string df2_q5 = dir + "/Qwen4-35B-A3B-Dflash2-Q5_K_M.gguf";
     const std::string df2_glob = dir + "/Qwen4-35B-A3B-Dflash2-IQ4_XS.gguf";
 
-    auto write_qwen4 = [&](const std::string & path) {
+    auto write_qwen4 = [&](const std::string & path, uint32_t n_expert = 256) {
         auto * metadata = gguf_init_empty();
         gguf_set_val_str(metadata, "general.architecture", "qwen4exp");
+        gguf_set_val_u32(metadata, "qwen4exp.embedding_length", 2048);
         gguf_set_val_u32(metadata, "qwen4exp.block_count", 41);
         gguf_set_val_u32(metadata, "qwen4exp.nextn_predict_layers", 1);
+        if (n_expert > 0) {
+            gguf_set_val_u32(metadata, "qwen4exp.expert_count", n_expert);
+        }
         ggml_init_params gp = {ggml_tensor_overhead(), nullptr, true};
         auto * ctx = ggml_init(gp);
         assert(ctx);
@@ -952,10 +958,15 @@ static void test_qwen4_dflash2_default() {
         gguf_free(metadata);
         ggml_free(ctx);
     };
-    auto write_df2 = [&](const std::string & path, uint32_t topk) {
+    auto write_df2 = [&](const std::string & path, uint32_t topk, bool with_layers = true, uint32_t last_layer = 36) {
         auto * metadata = gguf_init_empty();
         gguf_set_val_str(metadata, "general.architecture", "dflash");
         gguf_set_val_u32(metadata, "dflash.block_size", 8);
+        gguf_set_val_u32(metadata, "dflash.embedding_length", 2048);
+        if (with_layers) {
+            const uint32_t layers[] = {20, 24, 28, 32, last_layer};
+            gguf_set_arr_data(metadata, "dflash.target_layers", GGUF_TYPE_UINT32, layers, 5);
+        }
         if (topk > 0) {
             gguf_set_val_u32(metadata, "dflash.selector_top_k", topk);
         }
@@ -983,10 +994,41 @@ static void test_qwen4_dflash2_default() {
         assert(p.speculative.types.back() == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE);
         assert(!p.speculative.has_dft());
     }
+    {   // 1b. MTPUB: no companion, 1 slot, slot context <= LLAMA_QWEN4_MTP_CTX_MAX, 24 GB class -> ub cap off (ub 4096)
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP"); unsetenv("LLAMA_QWEN4_MTP_CTX_MAX");
+        common_params a; parse({"-c", "65536"}, a);
+        assert(!common_speculative_apply_qwen4_dflash2_default(a, 1, 24576, 1));
+        assert(getenv("LLAMA_UB_SMALL_CARD_CAP") && strcmp(getenv("LLAMA_UB_SMALL_CARD_CAP"), "0") == 0);
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+        common_params b; parse({"-c", "200000"}, b);                       // above the limit
+        assert(!common_speculative_apply_qwen4_dflash2_default(b, 1, 24576, 1) && !getenv("LLAMA_UB_SMALL_CARD_CAP"));
+        common_params c; parse({"-c", "65536"}, c);                        // no MTP head
+        assert(!common_speculative_apply_qwen4_dflash2_default(c, 0, 24576, 1) && !getenv("LLAMA_UB_SMALL_CARD_CAP"));
+        common_params d; parse({"-c", "65536"}, d);                        // 48 GB card: not gated
+        assert(!common_speculative_apply_qwen4_dflash2_default(d, 1, 49152, 1) && !getenv("LLAMA_UB_SMALL_CARD_CAP"));
+        setenv("LLAMA_QWEN4_MTP_CTX_MAX", "0", 1);                       // kill switch
+        common_params k; parse({"-c", "65536"}, k);
+        assert(!common_speculative_apply_qwen4_dflash2_default(k, 1, 24576, 1) && !getenv("LLAMA_UB_SMALL_CARD_CAP"));
+        unsetenv("LLAMA_QWEN4_MTP_CTX_MAX");
+        setenv("LLAMA_UB_SMALL_CARD_CAP", "1", 1);                       // a user value wins
+        common_params u; parse({"-c", "65536"}, u);
+        assert(!common_speculative_apply_qwen4_dflash2_default(u, 1, 24576, 1));
+        assert(strcmp(getenv("LLAMA_UB_SMALL_CARD_CAP"), "1") == 0);
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+    }
 
-    // 2. Invalid companion (selector_top_k == 0) rejected -> fallback to MTP
+    // 2. Invalid companion (selector_top_k == 0 or missing/out-of-range target_layers) rejected; final-state (block_count) allowed
     write_df2(df2_q5, 0);
     assert(common_speculative_find_qwen4_dflash2_companion(model).empty());
+    assert(unlink(df2_q5.c_str()) == 0);
+    write_df2(df2_q5, 16, false);
+    assert(common_speculative_find_qwen4_dflash2_companion(model).empty());
+    assert(unlink(df2_q5.c_str()) == 0);
+    write_df2(df2_q5, 16, true, 42);
+    assert(common_speculative_find_qwen4_dflash2_companion(model).empty());
+    assert(unlink(df2_q5.c_str()) == 0);
+    write_df2(df2_q5, 16, true, 41);
+    assert(common_speculative_find_qwen4_dflash2_companion(model) == df2_q5);
     assert(unlink(df2_q5.c_str()) == 0);
 
     // 3. Glob companion discovery (Dflash2-IQ4_XS.gguf when Q5_K_M absent), then Q5_K_M takes priority
@@ -994,6 +1036,20 @@ static void test_qwen4_dflash2_default() {
     assert(common_speculative_find_qwen4_dflash2_companion(model) == df2_glob);
     write_df2(df2_q5, 16);
     assert(common_speculative_find_qwen4_dflash2_companion(model) == df2_q5);
+
+    // 3b. Future dense Qwen4 target (no expert_count) rejects Qwen4-35B-A3B DFlash2 companion
+    {
+        const std::string dense_dir = dir + "/dense";
+        assert(mkdir(dense_dir.c_str(), 0755) == 0);
+        const std::string dense_m = dense_dir + "/Qwen4-Dense.gguf";
+        const std::string dense_df = dense_dir + "/Qwen4-35B-A3B-Dflash2-Q5_K_M.gguf";
+        write_qwen4(dense_m, 0);
+        write_df2(dense_df, 16, true);
+        assert(common_speculative_find_qwen4_dflash2_companion(dense_m).empty());
+        assert(unlink(dense_df.c_str()) == 0);
+        assert(unlink(dense_m.c_str()) == 0);
+        assert(rmdir(dense_dir.c_str()) == 0);
+    }
 
     // 4. 24 GB card (-np 1): auto-enables DFlash2 + q4df49k + copy-json + copy-first 7 + probabilistic
     {
@@ -1025,13 +1081,28 @@ static void test_qwen4_dflash2_default() {
         assert(p.speculative.copy_first == 0);
     }
 
-    // 4b. Multi-GPU split (>1 GPU) skips auto-DFlash 2 cleanly to avoid device placement mismatch
+    // 4b. Multi-GPU split keeps built-in MTP by default (MCARD083 flag-off); LLAMA_QWEN4_DFLASH2_MULTIGPU=1 auto-enables
+    //     DFlash 2 onto a secondary card; smaller GPUs or -np > 1 skip cleanly either way
     {
         common_params p;
         parse({}, p);
         assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 2));
         assert(!p.speculative.auto_qwen4_dflash2);
     }
+    setenv("LLAMA_QWEN4_DFLASH2_MULTIGPU", "1", 1);
+    {
+        common_params p;
+        parse({}, p);
+        assert(common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 2));
+        assert(p.speculative.auto_qwen4_dflash2);
+    }
+    {
+        common_params p;
+        parse({"-np", "2"}, p);
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 2));
+        assert(!p.speculative.auto_qwen4_dflash2);
+    }
+    unsetenv("LLAMA_QWEN4_DFLASH2_MULTIGPU");
 
     // 5. Small cards (8/10/12 GB) + CPU-only (0 MiB) + CPU offload (-ngl 0 / --cpu-moe) -> skip DFlash2
     for (size_t mib : {size_t(0), size_t(8192), size_t(10240), size_t(12288)}) {
@@ -1045,6 +1116,91 @@ static void test_qwen4_dflash2_default() {
         parse(opts, p);
         assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
         assert(!p.speculative.auto_qwen4_dflash2);
+    }
+
+    // 5b. MTPSHORT (LLAMA_QWEN4_MTP_CTX_MAX): short slot context keeps built-in MTP; default 163840, 0 = off; n_ctx 0 keeps DFlash 2
+    {
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+        common_params p;
+        parse({"-c", "65536"}, p);
+        assert(!common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1)); // unset = default 163840 -> MTP
+        assert(!p.speculative.auto_qwen4_dflash2);
+        assert(!p.sampling.spec_lossy_explicit);                         // sampling mode not pinned (Jake 12-10)
+        p.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE }; // the server's built-in MTP pick
+        common_speculative_apply_mtp_sampling_default(p);
+        assert(p.sampling.spec_lossy);                                   // MTP family default: strict mode-biased
+        assert(getenv("LLAMA_UB_SMALL_CARD_CAP") && strcmp(getenv("LLAMA_UB_SMALL_CARD_CAP"), "0") == 0);
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+        {   // boundary of the default and the 24 GB-class scope
+            common_params b1; parse({"-c", "163840"}, b1);
+            assert(!common_speculative_apply_qwen4_dflash2_default(b1, 1, 24576, 1));
+            unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+            common_params b2; parse({"-c", "163841"}, b2);
+            assert(common_speculative_apply_qwen4_dflash2_default(b2, 1, 24576, 1));
+            common_params b3; parse({"-c", "65536"}, b3);
+            assert(common_speculative_apply_qwen4_dflash2_default(b3, 1, 49152, 1)); // 48 GB card: not gated, DFlash 2
+            common_params b5; parse({"-c", "65536"}, b5); b5.replicas = 1;
+            assert(common_speculative_apply_qwen4_dflash2_default(b5, 1, 24576, 1)); // replica (replicas == 1): DFlash 2
+            common_params b4; parse({"-c", "65536", "--spec-mb-mtp"}, b4);
+            assert(!common_speculative_apply_qwen4_dflash2_default(b4, 1, 24576, 1) && b4.sampling.spec_lossy); // user mb kept
+            common_params b6; parse({"-c", "65536", "--no-spec-mb-mtp"}, b6);
+            assert(!common_speculative_apply_qwen4_dflash2_default(b6, 1, 24576, 1));
+            b6.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE };
+            common_speculative_apply_mtp_sampling_default(b6);
+            assert(!b6.sampling.spec_lossy && b6.sampling.spec_lossy_explicit); // user exact kept
+            unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+        }
+        setenv("LLAMA_QWEN4_MTP_CTX_MAX", "98304", 1);
+        common_params q;
+        parse({"-c", "65536"}, q);
+        assert(!common_speculative_apply_qwen4_dflash2_default(q, 1, 24576, 1));
+        assert(!q.speculative.auto_qwen4_dflash2);
+        assert(getenv("LLAMA_UB_SMALL_CARD_CAP") && strcmp(getenv("LLAMA_UB_SMALL_CARD_CAP"), "0") == 0);
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+        common_params r;
+        parse({"-c", "131072"}, r);
+        assert(common_speculative_apply_qwen4_dflash2_default(r, 1, 24576, 1)); // above the limit
+        common_params z;
+        parse({}, z);
+        assert(common_speculative_apply_qwen4_dflash2_default(z, 1, 24576, 1)); // n_ctx 0 = model max
+        setenv("LLAMA_QWEN4_MTP_CTX_MAX", "64k", 1);
+        common_params v;
+        parse({"-c", "65536"}, v);
+        assert(common_speculative_apply_qwen4_dflash2_default(v, 1, 24576, 1)); // invalid = off
+        setenv("LLAMA_QWEN4_MTP_CTX_MAX", "0", 1);
+        common_params k;
+        parse({"-c", "65536"}, k);
+        assert(common_speculative_apply_qwen4_dflash2_default(k, 1, 24576, 1)); // 0 = off
+        unsetenv("LLAMA_QWEN4_MTP_CTX_MAX");
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+    }
+
+    // 5c. DF2UBCTX (LLAMA_QWEN4_DF2_UB_CTX_MAX): DFlash 2 stays, ub cap lifted, drafter ubatch 2048 unless given; off by default
+    // (MTPSHORT off here: by default it keeps MTP at -c 131072 (limit 163840), so DFlash 2 would not load)
+    {
+        setenv("LLAMA_QWEN4_MTP_CTX_MAX", "0", 1);
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+        common_params p;
+        parse({"-c", "131072"}, p);
+        assert(common_speculative_apply_qwen4_dflash2_default(p, 1, 24576, 1));
+        assert(p.speculative.draft.n_ubatch == -1 && getenv("LLAMA_UB_SMALL_CARD_CAP") == nullptr); // unset = off
+        setenv("LLAMA_QWEN4_DF2_UB_CTX_MAX", "131072", 1);
+        common_params q;
+        parse({"-c", "131072"}, q);
+        assert(common_speculative_apply_qwen4_dflash2_default(q, 1, 24576, 1));
+        assert(q.speculative.auto_qwen4_dflash2 && q.speculative.draft.n_ubatch == 2048);
+        assert(getenv("LLAMA_UB_SMALL_CARD_CAP") && strcmp(getenv("LLAMA_UB_SMALL_CARD_CAP"), "0") == 0);
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+        common_params u;
+        parse({"-c", "131072", "-ubd", "1024"}, u);
+        assert(common_speculative_apply_qwen4_dflash2_default(u, 1, 24576, 1) && u.speculative.draft.n_ubatch == 1024);
+        unsetenv("LLAMA_UB_SMALL_CARD_CAP");
+        common_params r;
+        parse({"-c", "212992"}, r);
+        assert(common_speculative_apply_qwen4_dflash2_default(r, 1, 24576, 1) && r.speculative.draft.n_ubatch == -1);
+        assert(getenv("LLAMA_UB_SMALL_CARD_CAP") == nullptr);
+        unsetenv("LLAMA_QWEN4_DF2_UB_CTX_MAX");
+        unsetenv("LLAMA_QWEN4_MTP_CTX_MAX");
     }
 
     // 6. Kill switches & explicit overrides preserved

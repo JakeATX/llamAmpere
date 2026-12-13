@@ -1,5 +1,10 @@
 #include "server-replica.h"
 
+#include "gguf.h"
+
+#include <filesystem>
+#include <string>
+
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -271,6 +276,376 @@ static void test_plan_flags() {
     }
 }
 
+// MCARD083 TSPAUTO1: every negative case keeps the current behaviour (no auto -sm tensor)
+static std::string write_meta_gguf(const std::string & name, const char * arch, int expert_count, bool hadamard, uint32_t n_embd = 5120) {
+    const std::string path = (std::filesystem::temp_directory_path() / ("test-tsplit-auto1-" + name + ".gguf")).string();
+    gguf_context * g = gguf_init_empty();
+    gguf_set_val_str(g, "general.architecture", arch);
+    if (expert_count >= 0) {
+        gguf_set_val_u32(g, (std::string(arch) + ".expert_count").c_str(), (uint32_t) expert_count);
+    }
+    if (n_embd > 0) {
+        gguf_set_val_u32(g, (std::string(arch) + ".embedding_length").c_str(), n_embd);
+    }
+    if (hadamard) {
+        gguf_set_val_u32(g, "prism.hadamard.version", 1);
+    }
+    CHECK(gguf_write_to_file(g, path.c_str(), /*only_meta =*/ true));
+    gguf_free(g);
+    return path;
+}
+
+static void test_tsplit_auto1_eligibility() {
+    // params: the base case is eligible, every pinned flag or tensor-incompatible setting is not
+    common_params base;
+    base.n_parallel = 1;
+    CHECK(server_tsplit_auto1_params_ok(base));
+    { common_params p = base; p.devices = { nullptr };                               CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.n_parallel = 2;                                       CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.n_parallel = 4;                                       CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;     CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;      CHECK( server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.split_mode_explicit = true;                           CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.tensor_split[1] = 1.0f;                               CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.main_gpu = 1;                                         CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.no_kv_offload = true;                                 CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.n_gpu_layers = 0;                                     CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.n_cpu_moe_set = true;                                 CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.mmproj.path = "mmproj.gguf";                          CHECK(!server_tsplit_auto1_params_ok(p)); }
+    { common_params p = base; p.speculative.draft.mparams.path = "draft.gguf";        CHECK(!server_tsplit_auto1_params_ok(p)); }
+
+    // GPUs: two identical cards only
+    const server_tsplit_auto1_gpu g24 = { "NVIDIA GeForce RTX 3090", 24ull << 30 };
+    CHECK( server_tsplit_auto1_gpus_matched({ g24, g24 }));
+
+    CHECK(!server_tsplit_auto1_gpus_matched({ g24 }));
+    CHECK(!server_tsplit_auto1_gpus_matched({ g24, g24, g24 }));   // only 2 cards were measured
+    { server_tsplit_auto1_gpu r = g24; r.local = false;              // RPC devices: never split over the network
+      CHECK(!server_tsplit_auto1_gpus_matched({ r, r }));
+      CHECK(!server_tsplit_auto1_gpus_matched({ g24, r })); }
+    CHECK(!server_tsplit_auto1_gpus_matched({ g24, { "NVIDIA GeForce RTX 3090 Ti", 24ull << 30 } }));
+    CHECK(!server_tsplit_auto1_gpus_matched({ g24, { "NVIDIA GeForce RTX 3090", 12ull << 30 } }));
+
+    // model file: dense + supported arch only
+    std::string arch;
+    const std::string dense    = write_meta_gguf("dense",    "qwen35",     -1, false);
+    const std::string dense0   = write_meta_gguf("dense0",   "qwen35",      0, false);
+    const std::string moe      = write_meta_gguf("moe",      "qwen35",      8, false);
+    const std::string moe4     = write_meta_gguf("moe4",     "qwen4exp",  256, false);
+    const std::string q4dense  = write_meta_gguf("q4dense",  "qwen4exp",   -1, false); // coming Qwen4 27B dense: same arch, no experts
+    const std::string q4dense0 = write_meta_gguf("q4dense0", "qwen4exp",    0, false);
+    const std::string hadamard = write_meta_gguf("hadamard", "qwen35",     -1, true);
+    const std::string unsup    = write_meta_gguf("unsup",    "mpt",        -1, false);
+    const std::string llama    = write_meta_gguf("llama",    "llama",      -1, false);   // supports -sm tensor, not measured
+    const std::string small    = write_meta_gguf("small",    "qwen35",     -1, false, 4096); // 9B class: AllReduce share too high
+    const std::string noembd   = write_meta_gguf("noembd",   "qwen35",     -1, false, 0);
+    const std::string unknown  = write_meta_gguf("unknown",  "nosucharch", -1, false);
+    CHECK( server_tsplit_auto1_model_ok(dense,  arch) && arch == "qwen35");
+    CHECK( server_tsplit_auto1_model_ok(dense0, arch));
+    CHECK(!server_tsplit_auto1_model_ok(moe,      arch));
+    CHECK(!server_tsplit_auto1_model_ok(moe4,     arch));
+    CHECK( server_tsplit_auto1_model_ok(q4dense,  arch) && arch == "qwen4exp");
+    CHECK( server_tsplit_auto1_model_ok(q4dense0, arch));
+    CHECK(!server_tsplit_auto1_model_ok(hadamard, arch));
+    CHECK(!server_tsplit_auto1_model_ok(unsup,    arch));
+    CHECK(!server_tsplit_auto1_model_ok(llama,    arch));
+    CHECK(!server_tsplit_auto1_model_ok(small,    arch));
+    CHECK(!server_tsplit_auto1_model_ok(noembd,   arch));
+    CHECK(!server_tsplit_auto1_model_ok(unknown,  arch));
+    CHECK(!server_tsplit_auto1_model_ok((std::filesystem::temp_directory_path() / "test-tsplit-auto1-missing.gguf").string(), arch));
+    // looped-core files: more than one pass is not tensor-split (looped flag set so the server runs them on one GPU)
+    auto write_loop = [](const std::string & name, const char * a, int count) {
+        const std::string path = (std::filesystem::temp_directory_path() / ("test-tsplit-auto1-" + name + ".gguf")).string();
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", a);
+        gguf_set_val_u32(g, (std::string(a) + ".embedding_length").c_str(), 5120);
+        gguf_set_val_u32(g, (std::string(a) + ".loop.start").c_str(), 16);
+        if (count >= 0) {
+            gguf_set_val_u32(g, (std::string(a) + ".loop.count").c_str(), (uint32_t) count);
+        }
+        CHECK(gguf_write_to_file(g, path.c_str(), /*only_meta =*/ true));
+        gguf_free(g);
+        return path;
+    };
+    const std::string loop3   = write_loop("loop3",   "qwen35",   3);
+    const std::string loop1   = write_loop("loop1",   "qwen35",   1);
+    const std::string loopdef = write_loop("loopdef", "qwen35",  -1); // no count key: treated as > 1 pass
+    const std::string loop4x  = write_loop("loop4x",  "qwen4exp", 3);
+    bool looped = false;
+    CHECK(!server_tsplit_auto1_model_ok(loop3,   arch, &looped) && looped);
+    CHECK( server_tsplit_auto1_model_ok(loop1,   arch, &looped) && !looped);
+    CHECK(!server_tsplit_auto1_model_ok(loopdef, arch, &looped) && looped);
+    CHECK(!server_tsplit_auto1_model_ok(loop4x,  arch, &looped) && looped);
+    CHECK( server_tsplit_auto1_model_ok(dense,   arch, &looped) && !looped);
+    CHECK(!server_tsplit_auto1_model_ok(moe,     arch, &looped) && !looped);
+#ifdef _WIN32
+    _putenv_s("LLAMA_LOOP_PASSES", "1");
+#else
+    setenv("LLAMA_LOOP_PASSES", "1", 1);
+#endif
+    CHECK( server_tsplit_auto1_model_ok(loop3,   arch, &looped) && !looped);
+#ifdef _WIN32
+    _putenv_s("LLAMA_LOOP_PASSES", "");
+#else
+    unsetenv("LLAMA_LOOP_PASSES");
+#endif
+    for (const auto & f : { loop3, loop1, loopdef, loop4x }) {
+        std::filesystem::remove(f);
+    }
+    for (const auto & f : { dense, dense0, moe, moe4, q4dense, q4dense0, hadamard, unsup, llama, small, noembd, unknown }) {
+        std::filesystem::remove(f);
+    }
+}
+
+// LLAMA_TSPLIT_AUTO1: default ON (Jake 12-09); 0 / off / false / no in any case is the kill switch
+static void auto1_setenv(const char * v) {
+#ifdef _WIN32
+    _putenv_s("LLAMA_TSPLIT_AUTO1", v ? v : "");
+#else
+    if (v) { setenv("LLAMA_TSPLIT_AUTO1", v, 1); } else { unsetenv("LLAMA_TSPLIT_AUTO1"); }
+#endif
+}
+
+static void test_tsplit_auto1_env() {
+    auto1_setenv(nullptr); CHECK( server_tsplit_auto1_env_enabled());
+    auto1_setenv("1");     CHECK( server_tsplit_auto1_env_enabled());
+    auto1_setenv("on");    CHECK( server_tsplit_auto1_env_enabled());
+    for (const char * off : { "0", "off", "OFF", "false", "False", "no", "NO" }) {
+        auto1_setenv(off); CHECK(!server_tsplit_auto1_env_enabled());
+    }
+    auto1_setenv(nullptr);
+}
+
+// TSP35 ONEGPU: only 1-slot qwen4exp MoE files with nothing pinned move to one GPU
+static void test_onegpu_eligibility() {
+    common_params base;
+    base.n_parallel = 1;
+    CHECK(server_onegpu_params_ok(base));
+    { common_params p = base; p.n_parallel = 2;                CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.split_mode_explicit = true;    CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.tensor_split[1] = 1.0f;        CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.main_gpu = 1;                  CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.no_kv_offload = true;          CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.n_gpu_layers = 0;              CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.n_cpu_moe_set = true;          CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.devices = { nullptr };         CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED; CHECK(server_onegpu_params_ok(p)); }
+    { common_params p = base; p.mmproj.path = "x.gguf";        CHECK(server_onegpu_params_ok(p)); }
+    { common_params p = base; p.n_cpu_moe_auto = true;         CHECK(!server_onegpu_params_ok(p)); }
+    { common_params p = base; p.mmproj_device = (ggml_backend_dev_t) &p; CHECK(!server_onegpu_params_ok(p)); } // -mmdev (any non-null)
+    { common_params p = base; p.speculative.draft.devices = { nullptr }; CHECK(!server_onegpu_params_ok(p)); } // -devd
+    { common_params p = base; p.speculative.draft.n_gpu_layers = 10;      CHECK(!server_onegpu_params_ok(p)); } // -ngld
+    {   // -ot: any tensor buffer override pins placement
+        static ggml_backend_buffer_type_t dummy = nullptr;
+        common_params p = base;
+        p.tensor_buft_overrides.push_back({ "exps", dummy });
+        p.tensor_buft_overrides.push_back({ nullptr, nullptr });
+        CHECK(!server_onegpu_params_ok(p));
+    }
+    CHECK( server_onegpu_ngl_ok(-1, 40));
+    CHECK( server_onegpu_ngl_ok(-2, 40));
+    CHECK( server_onegpu_ngl_ok(99, 40));
+    CHECK( server_onegpu_ngl_ok(41, 40));
+    CHECK(!server_onegpu_ngl_ok(40, 40));   // block count only: output layer stays off the GPU
+    CHECK(!server_onegpu_ngl_ok(20, 40));   // partial offload
+    CHECK(!server_onegpu_ngl_ok(99, 0));    // unknown block count: only auto passes
+    CHECK( server_onegpu_ngl_ok(-1, 0));
+    std::string arch;
+    const std::string moe4    = write_meta_gguf("og-moe4",    "qwen4exp", 256, false);
+    const std::string q4dense = write_meta_gguf("og-q4dense", "qwen4exp",  -1, false);
+    const std::string q4zero  = write_meta_gguf("og-q4zero",  "qwen4exp",   0, false);
+    const std::string moe35   = write_meta_gguf("og-moe35",   "qwen35",     8, false);
+    CHECK( server_onegpu_moe_model_ok(moe4,    arch) && arch == "qwen4exp");
+    CHECK(!server_onegpu_moe_model_ok(q4dense, arch));
+    CHECK(!server_onegpu_moe_model_ok(q4zero,  arch));
+    CHECK(!server_onegpu_moe_model_ok(moe35,   arch));
+    CHECK(!server_onegpu_moe_model_ok((std::filesystem::temp_directory_path() / "test-onegpu-missing.gguf").string(), arch));
+    {   // INT32 expert_count and the block count used to tell a partial -ngl N from all layers
+        const std::string path = (std::filesystem::temp_directory_path() / "test-onegpu-i32.gguf").string();
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "qwen4exp");
+        gguf_set_val_i32(g, "qwen4exp.expert_count", 256);
+        gguf_set_val_u32(g, "qwen4exp.block_count", 40);
+        CHECK(gguf_write_to_file(g, path.c_str(), /*only_meta =*/ true));
+        gguf_free(g);
+        uint32_t n_layer = 0;
+        CHECK(server_onegpu_moe_model_ok(path, arch, &n_layer) && n_layer == 40);
+        std::filesystem::remove(path);
+    }
+    for (const auto & f : { moe4, q4dense, q4zero, moe35 }) {
+        std::filesystem::remove(f);
+    }
+    auto og_setenv = [](const char * v) {
+#ifdef _WIN32
+        _putenv_s("LLAMA_ONEGPU_AUTO", v ? v : "");
+#else
+        if (v) { setenv("LLAMA_ONEGPU_AUTO", v, 1); } else { unsetenv("LLAMA_ONEGPU_AUTO"); }
+#endif
+    };
+    og_setenv(nullptr); CHECK( server_onegpu_auto_env_enabled());
+    og_setenv("1");     CHECK( server_onegpu_auto_env_enabled());
+    for (const char * off : { "0", "off", "OFF", "false", "No" }) {
+        og_setenv(off); CHECK(!server_onegpu_auto_env_enabled());
+    }
+    og_setenv(nullptr);
+    {   // env snapshot/restore: a variable the probe added is removed, a changed one comes back (empty value kept on POSIX)
+        auto put = [](const char * k, const char * v) {
+#ifdef _WIN32
+            _putenv_s(k, v ? v : "");
+#else
+            if (v) { setenv(k, v, 1); } else { unsetenv(k); }
+#endif
+        };
+        put("TSP35_OG_KEEP", "a"); put("TSP35_OG_NEW", nullptr);
+#ifndef _WIN32
+        put("TSP35_OG_EMPTY", "");
+#endif
+        const auto snap = server_onegpu_env_snapshot();
+        put("TSP35_OG_KEEP", "b"); put("TSP35_OG_NEW", "x");
+#ifndef _WIN32
+        put("TSP35_OG_EMPTY", "y");
+#endif
+        server_onegpu_env_restore(snap);
+        CHECK(getenv("TSP35_OG_KEEP") && std::string(getenv("TSP35_OG_KEEP")) == "a");
+        CHECK(getenv("TSP35_OG_NEW") == nullptr);
+#ifndef _WIN32
+        CHECK(getenv("TSP35_OG_EMPTY") && std::string(getenv("TSP35_OG_EMPTY")).empty());
+        put("TSP35_OG_EMPTY", nullptr);
+#endif
+        put("TSP35_OG_KEEP", nullptr);
+    }
+    {   // probe sequence: pre -> table var (dropped) -> spec snapshot -> load sets/clears vars (kept) -> restore + delta
+        auto put = [](const char * k, const char * v) {
+#if defined(_WIN32)
+            _putenv_s(k, v ? v : "");
+#else
+            if (v) { setenv(k, v, 1); } else { unsetenv(k); }
+#endif
+        };
+        put("TSP35_OG_TABLE", nullptr); put("TSP35_OG_LOAD", nullptr); put("TSP35_OG_GONE", "g");
+        const auto pre = server_onegpu_env_snapshot();
+        put("TSP35_OG_TABLE", "4");
+        const auto spec = server_onegpu_env_snapshot();
+        put("TSP35_OG_LOAD", "1"); put("TSP35_OG_GONE", nullptr);
+        const auto probe = server_onegpu_env_snapshot();
+        server_onegpu_env_restore(pre);
+        server_onegpu_env_reapply_delta(spec, probe);
+        CHECK(getenv("TSP35_OG_TABLE") == nullptr);
+        CHECK(getenv("TSP35_OG_LOAD") && std::string(getenv("TSP35_OG_LOAD")) == "1");
+        CHECK(getenv("TSP35_OG_GONE") == nullptr);
+        put("TSP35_OG_LOAD", nullptr);
+    }
+    {   // an explicit -md drafter keeps the old path
+        common_params p; p.n_parallel = 1; p.speculative.draft.mparams.path = "draft.gguf";
+        CHECK(!server_onegpu_params_ok(p));
+    }
+}
+
+static std::string write_mmproj_meta_gguf(const std::string & name, bool has_vision, bool has_audio) {
+    const std::string path = (std::filesystem::temp_directory_path() / ("test-replica-mmproj-" + name + ".gguf")).string();
+    gguf_context * g = gguf_init_empty();
+    gguf_set_val_bool(g, "clip.has_vision_encoder", has_vision);
+    gguf_set_val_bool(g, "clip.has_audio_encoder", has_audio);
+    gguf_set_val_bool(g, "clip.has_gen_audio_encoder", false);
+    CHECK(gguf_write_to_file(g, path.c_str(), /*only_meta =*/ true));
+    gguf_free(g);
+    return path;
+}
+
+static void test_replica_mmproj_placement() {
+    const char * prev_dyn = std::getenv("LLAMA_VISION_DYNAMIC");
+    const bool had_dyn = prev_dyn != nullptr;
+    const std::string saved_dyn = had_dyn ? std::string(prev_dyn) : std::string();
+    auto set_dyn = [](const char * v) {
+#if defined(_WIN32)
+        _putenv_s("LLAMA_VISION_DYNAMIC", v ? v : "");
+#else
+        if (v) { setenv("LLAMA_VISION_DYNAMIC", v, 1); } else { unsetenv("LLAMA_VISION_DYNAMIC"); }
+#endif
+    };
+    struct dyn_env_guard {
+        bool had;
+        std::string saved;
+        decltype(set_dyn) fn;
+        ~dyn_env_guard() { fn(had ? saved.c_str() : nullptr); }
+    } env_guard { had_dyn, saved_dyn, set_dyn };
+    set_dyn(nullptr);
+
+    const std::string vis_path = write_mmproj_meta_gguf("visonly", true, false);
+    const std::string aud_path = write_mmproj_meta_gguf("visaud",  true, true);
+    int dummy0 = 0, dummy1 = 1;
+    ggml_backend_dev_t dev0 = reinterpret_cast<ggml_backend_dev_t>(&dummy0);
+    ggml_backend_dev_t dev1 = reinterpret_cast<ggml_backend_dev_t>(&dummy1);
+
+    // 1. Explicit -mmdev none + --mmproj-vram-swap must rebind each replica to its own local GPU
+    {
+        common_params base;
+        base.mmproj.path            = vis_path;
+        base.mmproj_use_gpu         = false;
+        base.mmproj_vram_swap       = true;
+        base.mmproj_device          = nullptr;
+        base.mmproj_device_explicit = true;
+        CHECK(server_replica_auto_mmproj_allowed(base, dev0));
+        common_params rp1 = server_replica_make_params_for_test(base, dev1, 1, 1, 2, 1, 2);
+        CHECK(rp1.mmproj_device == dev1);
+    }
+
+    // 2. Explicit non-dynamic -mmdev dev0 must block auto-replica and keep dev0 in explicit replica params
+    {
+        common_params base;
+        base.mmproj.path            = vis_path;
+        base.mmproj_use_gpu         = true;
+        base.mmproj_dynamic         = false;
+        base.mmproj_device          = dev0;
+        base.mmproj_device_explicit = true;
+        CHECK(!server_replica_auto_mmproj_allowed(base, dev0));
+        common_params rp1 = server_replica_make_params_for_test(base, dev1, 1, 1, 2, 1, 2);
+        CHECK(rp1.mmproj_device == dev0);
+    }
+
+    // 3. Explicit -mmdev dev0 + --mmproj-dynamic on an audio-capable projector must stay non-dynamic and preserve dev0
+    {
+        common_params base;
+        base.mmproj.path            = aud_path;
+        base.mmproj_use_gpu         = true;
+        base.mmproj_dynamic         = true;
+        base.mmproj_device          = dev0;
+        base.mmproj_device_explicit = true;
+        CHECK(!server_replica_auto_mmproj_allowed(base, dev0));
+        common_params rp1 = server_replica_make_params_for_test(base, dev1, 1, 1, 2, 1, 2);
+        CHECK(rp1.mmproj_device == dev0);
+    }
+
+    // 4. Explicit -mmdev dev0 + --mmproj-dynamic on a vision-only projector rebinds each replica to its own GPU
+    {
+        common_params base;
+        base.mmproj.path            = vis_path;
+        base.mmproj_use_gpu         = true;
+        base.mmproj_dynamic         = true;
+        base.mmproj_device          = dev0;
+        base.mmproj_device_explicit = true;
+        CHECK(server_replica_auto_mmproj_allowed(base, dev0));
+        common_params rp1 = server_replica_make_params_for_test(base, dev1, 1, 1, 2, 1, 2);
+        CHECK(rp1.mmproj_device == dev1);
+    }
+
+    // 5. Inherited (non-explicit) dev0 rebinds each replica to its own GPU
+    {
+        common_params base;
+        base.mmproj.path            = vis_path;
+        base.mmproj_use_gpu         = true;
+        base.mmproj_dynamic         = false;
+        base.mmproj_device          = dev0;
+        base.mmproj_device_explicit = false;
+        CHECK(server_replica_auto_mmproj_allowed(base, dev0));
+        common_params rp1 = server_replica_make_params_for_test(base, dev1, 1, 1, 2, 1, 2);
+        CHECK(rp1.mmproj_device == dev1);
+    }
+
+    std::filesystem::remove(vis_path);
+    std::filesystem::remove(aud_path);
+}
+
 int main() {
     test_cold_spread_with_shared_prompt();
     test_multi_turn_prefix_affinity();
@@ -280,6 +655,10 @@ int main() {
     test_shared_header_does_not_evict_empty_replica();
     test_capacity_and_slot_ctx_routing();
     test_plan_flags();
+    test_tsplit_auto1_eligibility();
+    test_tsplit_auto1_env();
+    test_onegpu_eligibility();
+    test_replica_mmproj_placement();
 
     std::printf("test-server-replica: ALL TESTS PASSED\n");
     return 0;

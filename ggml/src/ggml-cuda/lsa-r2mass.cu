@@ -368,7 +368,8 @@ static __global__ void __launch_bounds__(256) k_lsa_r2m_combine(
         const int n_kv,
         const int n_chunk,
         const int chunk_sz,
-        const int H) {
+        const int H,
+        const float masked_val) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     const int t = blockIdx.y;
     if (c >= n_kv) {
@@ -376,7 +377,7 @@ static __global__ void __launch_bounds__(256) k_lsa_r2m_combine(
     }
     const int64_t idx = (int64_t) t * n_kv + c;
     if (msk[idx] <= -1e29f) {
-        out[idx] = -1e30f;
+        out[idx] = masked_val;
         return;
     }
     const int ch = c / chunk_sz;
@@ -401,13 +402,14 @@ void ggml_cuda_lsa_r2m_finish(
         const int      n_chunk,
         const int      chunk_sz,
         const int      H,
-        const int      T) {
+        const int      T,
+        const float    masked_val) {
     cudaStream_t stream = ctx.stream();
     const int HT = H * T;
     ggml_cuda_pool_alloc<float> ch_scale(ctx.pool(), (size_t) HT * n_chunk);
     k_lsa_r2m_lse<<<(HT + 3) / 4, dim3(WARP_SIZE, 4), 0, stream>>>(part, ch_scale.get(), n_chunk, HT);
     k_lsa_r2m_combine<<<dim3((n_kv + 255) / 256, T), 256, 0, stream>>>(
-        p_ch, ch_scale.get(), msk, out, n_kv, n_chunk, chunk_sz, H);
+        p_ch, ch_scale.get(), msk, out, n_kv, n_chunk, chunk_sz, H, masked_val);
 }
 
 template <ggml_type KTYPE>
@@ -510,7 +512,8 @@ void ggml_cuda_lsa_r2_mass(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     } else {
         lsa_r2m_dispatch_nt<GGML_TYPE_Q8_0>(kp, qp, mp, part.get(), p_ch.get(), k->nb[1], hb, n_kv, n_ch, D, H, H_kv, g, T, scale, smem, stream);
     }
-    ggml_cuda_lsa_r2m_finish(ctx, part.get(), p_ch.get(), mp, (float *) dst->data, n_kv, n_ch, LSA_R2M_CHUNK, H, T);
+    const float masked_val = ggml_get_op_params_i32(dst, 5) != 0 ? 0.0f : -1e30f;
+    ggml_cuda_lsa_r2m_finish(ctx, part.get(), p_ch.get(), mp, (float *) dst->data, n_kv, n_ch, LSA_R2M_CHUNK, H, T, masked_val);
 }
 
 #else
@@ -524,7 +527,7 @@ void ggml_cuda_lsa_r2_mass(ggml_backend_cuda_context &, ggml_tensor *) {
 }
 
 void ggml_cuda_lsa_r2m_finish(
-        ggml_backend_cuda_context &, const float2 *, const half *, const float *, float *, int, int, int, int, int) {
+        ggml_backend_cuda_context &, const float2 *, const half *, const float *, float *, int, int, int, int, int, float) {
 }
 
 #endif

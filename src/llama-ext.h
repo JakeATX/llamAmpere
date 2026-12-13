@@ -309,6 +309,14 @@ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 
 LLAMA_API bool llama_model_supports_mtp_chain(const struct llama_model * model);
 
+// True when this context can run batched multi-slot chained MTP drafting (LLAMA_MTP_BATCH_DRAFT=1):
+// Qwen3.5 MTP context with unified KV cache, plain mask (no fused_kv_rows), causal attention,
+// and no embeddings/training/pipeline-parallel.
+LLAMA_API bool llama_supports_mtp_batch_draft(const struct llama_context * ctx);
+
+// Effective logit row width seen by in-graph MTP chain sampling (min of shortlist/sub-head/full head).
+LLAMA_API int32_t llama_mtp_chain_vocab_limit(const struct llama_context * ctx);
+
 // True only for architectures whose "draft" is a same-position early-exit of the
 // target's own trunk (gemma4-assistant), where every drafted token in a round shares
 // llama_pos n_past. A dedicated trained NextN/MTP head (qwen35, qwen4exp, deepseek, ...)
@@ -507,3 +515,8 @@ static inline bool llama_elastic_kv_mu_enabled(bool * explicit_out = nullptr) {
 
 // total bytes of host-resident routed MoE experts (used by common auto-ub sizing for Qwen4 streaming)
 LLAMA_API size_t llama_model_host_expert_bytes(const struct llama_model * model);
+
+// [DEVACCEPT] true when LLAMA_SPEC_DEV_ACCEPT=1 is set (opt-in device-side accept & async next-round upload)
+LLAMA_API bool llama_spec_dev_accept_is_enabled();
+// true when llama_synchronize_hold(ctx, true) is currently active on ctx
+LLAMA_API bool llama_synchronize_is_held(const struct llama_context * ctx);

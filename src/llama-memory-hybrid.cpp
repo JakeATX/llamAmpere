@@ -1,4 +1,5 @@
 #include "llama-memory-hybrid.h"
+#include "llama-hydra.h"
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -36,7 +37,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                      size_t kv_stream_stage_bytes,
                      void * kv_stream_phase_arena,
                      size_t kv_stream_maximum_pool_bytes,
-      llama_sj_kvarn_config    sj_kvarn) :
+      llama_sj_kvarn_config    sj_kvarn,
+         ggml_backend_dev_t   dev_override) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -61,7 +63,10 @@ llama_memory_hybrid::llama_memory_hybrid(
         kv_stream_stage_bytes,
         kv_stream_phase_arena,
         kv_stream_maximum_pool_bytes,
-        sj_kvarn
+        sj_kvarn,
+        /*k_host_mapped=*/ false,
+        /*is_indexer=*/ false,
+        dev_override
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -237,6 +242,7 @@ std::vector<llama_kv_stream_target> llama_memory_hybrid::get_kv_stream_targets()
 }
 
 void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    llama_hydra_read_dev_guard hydra_read_guard(mem_attn->is_hydra_active() ? seq_id : -1);
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
         mem_attn->state_write(io, seq_id, flags);
     }

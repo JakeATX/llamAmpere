@@ -4243,6 +4243,7 @@ struct test_rms_norm_mul_rope : public test_case {
     int mode;
     const bool yarn;
     const bool truncate;
+    const int n_rot; // [NORM-MROPE] rotated dims (0 = all), e.g. Qwen 27B rotates 64 of 256
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -4252,15 +4253,19 @@ struct test_rms_norm_mul_rope : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR11(ne, eps, multi_add, mul, rope, set_rows, broadcast, mode, set_rows_type, yarn, truncate);
+        std::string s = VARS_TO_STR11(ne, eps, multi_add, mul, rope, set_rows, broadcast, mode, set_rows_type, yarn, truncate);
+        if (n_rot > 0) {
+            s += "," + VAR_TO_STR(n_rot);
+        }
+        return s;
     }
 
     test_rms_norm_mul_rope(std::array<int64_t, 4> ne, float eps = 1e-6f, bool multi_add = false,
                            bool set_rows = false, bool broadcast = false, int mode = GGML_ROPE_TYPE_NORMAL,
                            bool mul = true, bool rope = true, ggml_type set_rows_type = GGML_TYPE_F16,
-                           bool yarn = false, bool truncate = true)
+                           bool yarn = false, bool truncate = true, int n_rot = 0)
         : ne(ne), eps(eps), multi_add(multi_add), mul(mul), rope(rope), set_rows(set_rows), broadcast(broadcast),
-          set_rows_type(set_rows_type), mode(mode), yarn(yarn), truncate(truncate) {}
+          set_rows_type(set_rows_type), mode(mode), yarn(yarn), truncate(truncate), n_rot(n_rot) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3]);
@@ -4297,14 +4302,20 @@ struct test_rms_norm_mul_rope : public test_case {
             const float freq_scale = yarn ? 1.0f/256 : 1.0f;
             const float ext_factor = yarn ? 1.0f : 0.0f;
 
+            const int n_dims = n_rot > 0 ? n_rot : (int) ne[0];
             if (is_mrope) {
-                const int n_dims = ne[0];
-                int sections[4] = { n_dims/3, n_dims/3, n_dims/3, 0 };
+                const int npairs = n_dims/2;
+                int sections[4] = {
+                    n_rot > 0 ? npairs - 2*(npairs/3) : n_dims/3,
+                    n_rot > 0 ? npairs/3              : n_dims/3,
+                    n_rot > 0 ? npairs/3              : n_dims/3,
+                    0
+                };
                 a = ggml_rope_multi(ctx, a, pos, nullptr, n_dims, sections, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
             } else if (yarn) {
-                a = ggml_rope_ext(ctx, a, pos, nullptr, ne[0], mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
+                a = ggml_rope_ext(ctx, a, pos, nullptr, n_dims, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
             } else {
-                a = ggml_rope(ctx, a, pos, ne[0], mode);
+                a = ggml_rope(ctx, a, pos, n_dims, mode);
             }
             ggml_rope_set_truncate(a, truncate);
         }
@@ -4364,7 +4375,7 @@ struct test_norm_mrope_fuse : public test_case {
     const bool freq_factors;
     const bool strided;
     const int n_offs;
-    const bool set_rows;             // K-cache style VIEW + SET_ROWS tail: the five-node multi-axis fusion must decline it
+    const bool set_rows;             // K-cache style VIEW + SET_ROWS tail: fused as the five-node fusion since [NORM-MROPE] decode
     const std::array<int, 4> secs;   // explicit rope sections; all 0 = derived from n_rot (n/8, n/16, n/32, rest)
     ggml_tensor * result = nullptr;
     int64_t last_count = -1;
@@ -4390,10 +4401,17 @@ struct test_norm_mrope_fuse : public test_case {
         const char * e = getenv("GGML_CUDA_FUSE_NORM_MROPE");
         return e != nullptr && atoi(e) == 1;
     }
-    // a VIEW + SET_ROWS tail declines the five-node fusion, but the three-node norm + mul + rope fusion still runs
-    bool fused_expected() const { return flag_on() && ne[2] > 8 && n_offs == 0; }
+    // the default-on Q4P-QKNR fusion is tried first and claims rows of <= 256 columns, so the fusion is required only with
+    // GGML_CUDA_Q4P_QKNR=0; with QKNR on it may or may not fire. Without the flag (or with a rope offset) it must not fire.
+    static bool qknr_off() {
+        const char * e = getenv("GGML_CUDA_Q4P_QKNR");
+        return e != nullptr && strcmp(e, "0") == 0;
+    }
+    // the gate also refuses ne[2] or ne[3] > 65535 (grid limits), so those shapes must not fuse either
+    bool gate_refuses() const { return !flag_on() || n_offs != 0 || ne[2] > 65535 || ne[3] > 65535; }
+    bool fused_expected() const { return qknr_off() && !gate_refuses(); }
     const char * required_fusion() override { return fused_expected() ? "norm_mrope" : nullptr; }
-    const char * forbidden_fusion() override { return fused_expected() ? nullptr : "norm_mrope"; }
+    const char * forbidden_fusion() override { return gate_refuses() ? "norm_mrope" : nullptr; }
     int graph_replays() override { return 2; }
 
     double max_nmse_err() override {
@@ -23202,6 +23220,12 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     bool sinks_only = false; // INKKV: attention sinks without the logit softcap attn_options adds
     bool mask_bits = false;  // mask "m" as the one-bit packed I32 mask (mask_mode 0, no row_mask / streams / packed_pair)
     bool d128 = false;       // INKPREFILL (ggml-inksjd128.h): also mark the node as packed D 128 pairs (same Q layout as inksj)
+    bool basis128 = false;   // SJKV128 (ggml-inksjd128.h bit 27): with d128 on an unfused node, Q/K/V share the cache basis per half
+    bool sj_half = false;    // SJKV128-HALF: split_side >= 0 node carries the half marker (ggml-inksj.h)
+    int split_side = -1;     // SJKV128 decode split: >= 0 = one half of a split pair node (plain node, no markers); every q
+                             // head holds real values in half split_side only and only that output half is compared
+    float q_mult = 1.0f;     // SJKV128 route cases: scale of the real q values (larger = peakier softmax)
+    const char * route_tag = nullptr; // SJKV128 route cases: print "SJROUTE <tag> <vars> nmse=" for every comparison
     bool inksj = false;      // INKKV (ggml-inksj.h): pair-packed Q (zero half per head), only the real output halves compared
     bool tree1seq = false;   // [TREE1SEQ N5] arbitrary DFS tree ancestor mask on the in-ubatch ring tail + arbitrary-mask flag
     int64_t far_gap = 0;     // INKKV far node: query at pos sees positions <= pos - far_gap, desc carries the far visible end
@@ -23321,7 +23345,12 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         if (lse_out) { result += ",lse=1"; }
         if (sinks_only) { result += ",sinks=1"; }
         if (inksj) { result += ",inksj=1"; }
+        if (split_side >= 0) { result += ",split_side=" + std::to_string(split_side); }
+        if (sj_half) { result += ",half=1"; }
+        if (q_mult != 1.0f) { result += ",q_mult=" + std::to_string((int) q_mult); }
+        if (route_tag) { result += std::string(",route=") + route_tag; }
         if (d128) { result += ",d128=1"; }
+        if (basis128) { result += ",b128=1"; }
         if (tree1seq) { result += ",tree1seq=1"; }
         if (mask_bits) { result += ",mbits=1"; }
         if (far_gap) { result += ",far_gap=" + std::to_string(far_gap); }
@@ -23354,7 +23383,7 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         return result;
     }
 
-    bool run_whole_graph() override { return rot == 2 || data_case != 0 || (ns > 1 && !ms_single) || packed_pair || lse_out || inksj; } // lse: output is CONCAT(out, lse), time the FA too
+    bool run_whole_graph() override { return rot == 2 || data_case != 0 || (ns > 1 && !ms_single) || packed_pair || lse_out || inksj || split_side >= 0; } // lse: output is CONCAT(out, lse), time the FA too
     // Repeat the producer attention nodes each time, as well as the final CONCAT.
     bool perf_whole_graph() override { return (ns > 1 && !ms_single) || (ms_single && lse_out); }
     const char * required_fusion() override {
@@ -23370,6 +23399,27 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
     }
 
     double err(const float * a, const float * b, size_t n) override {
+        const double e = err_sj(a, b, n);
+        if (route_tag) {
+            printf("SJROUTE %s %s nmse=%.9f nmse_e=%.9e\n", route_tag, vars().c_str(), e, e);
+        }
+        return e;
+    }
+
+    double err_sj(const float * a, const float * b, size_t n) {
+        if (split_side >= 0) {
+            // output rows [D] per (q head, query): keep half split_side of every row
+            GGML_ASSERT(ns == 0 && rot == 0 && data_case == 0 && !packed_pair && !lse_out && !inksj);
+            const size_t rows = (size_t) nh*n_q;
+            GGML_ASSERT(n == rows*D);
+            std::vector<float> fa, fb;
+            for (size_t rr = 0; rr < rows; ++rr) {
+                const size_t off = rr*D + 128*(size_t) split_side;
+                fa.insert(fa.end(), a + off, a + off + 128);
+                fb.insert(fb.end(), b + off, b + off + 128);
+            }
+            return nmse(fa.data(), fb.data(), fa.size());
+        }
         if (inksj) {
             // output rows [D] per (q head, query), then the LSE (lse_out); keep the real half of each row
             GGML_ASSERT((ns == 0 || ms_single) && rot != 2 && data_case == 0 && !packed_pair);
@@ -23523,6 +23573,10 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                 if (inksj) {
                     ggml_flash_attn_ext_set_inksj(o);
                 }
+                if (sj_half) {
+                    GGML_ASSERT(split_side >= 0);
+                    ggml_flash_attn_ext_set_sj_half(o, split_side);
+                }
                 if (fused_rot) {
                     ggml_flash_attn_ext_set_sj_kvarn_rot(o, 256);
                 }
@@ -23603,8 +23657,16 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                 if (inksj) {
                     ggml_flash_attn_ext_set_inksj(o);
                 }
+                if (sj_half) {
+                    GGML_ASSERT(split_side >= 0);
+                    ggml_flash_attn_ext_set_sj_half(o, split_side);
+                }
                 if (d128) {
                     ggml_flash_attn_ext_set_ink_sj_d128(o);
+                    if (basis128) {
+                        GGML_ASSERT(rot == 0);
+                        ggml_flash_attn_ext_set_ink_sj_d128_basis128(o);
+                    }
                 }
                 if (tree1seq) {
                     ggml_flash_attn_ext_set_mask_arbitrary(o);
@@ -23706,7 +23768,14 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
                 for (size_t i = 0; i < values.size(); ++i) {
                     const size_t row = i/D;
                     const int h = (int) (rot != 0 ? row % nh : row / n_q % nh);
-                    values[i] = (int) ((i % D)/128) == ggml_inksj_half(h, r) ? uni(-1.0f, 1.0f) : 0.0f;
+                    values[i] = (int) ((i % D)/128) == ggml_inksj_half(h, r) ? q_mult*uni(-1.0f, 1.0f) : 0.0f;
+                }
+                ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(float));
+            } else if (strcmp(t->name, "q") == 0 && split_side >= 0) {
+                // one half of a split pair node: every q head real in half split_side, zero in the other
+                std::vector<float> values(ggml_nelements(t));
+                for (size_t i = 0; i < values.size(); ++i) {
+                    values[i] = (int) ((i % D)/128) == split_side ? q_mult*uni(-1.0f, 1.0f) : 0.0f;
                 }
                 ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(float));
             } else if (strcmp(t->name, "q") == 0 && (data_case == 1 || data_case == 2)) {
@@ -40310,7 +40379,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (auto multi_add : {false, true}) {
         for (auto set_rows : {false, true}) {
             for (auto broadcast : {false, true}) {
-                for (auto rope : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_IMROPE}) {
+                for (auto rope : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE}) {
                     test_cases.emplace_back(new test_rms_norm_mul_rope({768, 1, 1, 1}, 1e-6f, multi_add, set_rows, broadcast, rope));
                     test_cases.emplace_back(new test_rms_norm_mul_rope({768, 3, 1, 1}, 1e-6f, multi_add, set_rows, broadcast, rope));
                     test_cases.emplace_back(new test_rms_norm_mul_rope({768, 3, 5, 1}, 1e-6f, multi_add, set_rows, broadcast, rope));
@@ -40337,6 +40406,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
+    }
+    // [NORM-MROPE] multi-axis rope at the widths of every block size of the fused launch (32/64/256/1024 threads), with
+    // and without the cache store, plus partial rotation and the Qwen 27B Q/K shapes (head 256, 64 rotated dims, IMROPE):
+    // one token, a 5-token verify step and a prompt. They reach the new kernel only with GGML_CUDA_FUSE_NORM_MROPE=1 and
+    // GGML_CUDA_Q4P_QKNR=0 (QKNR, default on, claims rows of <= 256 columns first); NORM_MROPE checks the fusion fired.
+    for (int mode : {GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE}) {
+        for (int64_t n : {64, 128, 256, 1024}) {
+            for (bool truncate : {false, true}) {
+                test_cases.emplace_back(new test_rms_norm_mul_rope({n, 2, 3, 1}, 1e-6f, false, false, true, mode, true, true, GGML_TYPE_F16, true, truncate));
+                for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+                    test_cases.emplace_back(new test_rms_norm_mul_rope({n, 2, 3, 1}, 1e-6f, false, true, true, mode, true, true, type, true, truncate));
+                }
+            }
+        }
+        for (int64_t n : {128, 256}) {
+            test_cases.emplace_back(new test_rms_norm_mul_rope({n, 8, 5, 1}, 1e-6f, false, false, true, mode, true, true, GGML_TYPE_F16, false, true, 64));
+            test_cases.emplace_back(new test_rms_norm_mul_rope({n, 8, 5, 1}, 1e-6f, false, true,  true, mode, true, true, GGML_TYPE_F16, false, true, 64));
+        }
+    }
+    for (int64_t n_tok : {1, 5, 512}) {
+        test_cases.emplace_back(new test_rms_norm_mul_rope({256, 24, n_tok, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_IMROPE, true, true, GGML_TYPE_F16, false, true, 64));
+        test_cases.emplace_back(new test_rms_norm_mul_rope({256,  4, n_tok, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_IMROPE, true, true, GGML_TYPE_F16, false, true, 64));
+        test_cases.emplace_back(new test_rms_norm_mul_rope({256,  4, n_tok, 1}, 1e-6f, false, true,  true, GGML_ROPE_TYPE_IMROPE, true, true, GGML_TYPE_F16, false, true, 64));
     }
 
     for (int64_t d_conv : {3, 4, 7, 9}) {
@@ -43037,6 +43129,116 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // SJKV128: head pairs on any GQA model (llm_graph_context::build_attn): no sinks / LSE, broadcast mask, unfused
+    // rotation (the graph's 128-point per-half transform), the D128 marker with the basis128 bit on every node; packed
+    // GQA 12 (Nanbeige 48 q / 8 KV) and 16 (Mellum 32 q / 4 KV), TQ6_0 and Q8_0 staging, decode, verify and prefill
+    // widths
+    for (const auto & sh : std::vector<std::pair<int64_t, int64_t>>{ { 48, 4 }, { 32, 2 } }) {
+        for (int64_t n_q : {1, 4, 8, 9, 128, 512}) {
+            for (ggml_type st : {GGML_TYPE_TQ6_0, GGML_TYPE_Q8_0}) {
+                if (st == GGML_TYPE_Q8_0 && n_q != 4 && n_q != 512) {
+                    continue;
+                }
+                auto * t = new test_flash_attn_ext_sj_kvarn(n_q, sh.first, sh.second, 7, 1100, false, false, st, 128,
+                        st == GGML_TYPE_TQ6_0, GGML_TYPE_F32, 4, 4, 0, 0, 0);
+                t->inksj    = true;
+                t->d128     = true;
+                t->basis128 = true;
+                test_cases.emplace_back(t);
+            }
+        }
+    }
+    // SJKV128 per-route accuracy (only with SJKV128_ROUTE_CASES=1; filter with -p route=): the unsplit pair node (packed
+    // GQA 2g, inksj + D128 + basis128 markers) and both halves of the decode split (plain GQA-g nodes, zero q half) at
+    // the decode widths, model head shapes (Nanbeige 48/8, Mellum 32/4, Qwen2.5-7B 28/4 as pairs), sealed-body and
+    // ring depths like a forced-sealing run (tail 512), flat and peaky softmax. Each comparison prints its NMSE.
+    if (getenv("SJKV128_ROUTE_CASES") && atoi(getenv("SJKV128_ROUTE_CASES")) != 0) {
+        struct shp { const char * name; int64_t g, P; };
+        for (const shp & m : std::vector<shp>{ { "nb", 6, 4 }, { "ml", 8, 2 }, { "qw", 7, 2 } }) {
+            for (int64_t n_q : {1, 2, 3, 4, 8}) { // 2, 3: the rows path with 2 and 3 query warps (SJKV128-HALF review)
+                for (int64_t ng : {2, 6, 12}) {
+                    for (int64_t ring : {130, 517}) {
+                        for (float qm : {1.0f, 8.0f}) {
+                            for (int side = -1; side <= 1; ++side) {
+                              for (int hm = 0; hm <= (side < 0 ? 0 : 1); ++hm) { // SJKV128-HALF: split halves with and without the marker
+                                const int64_t nh = side < 0 ? 2*m.g*m.P : m.g*m.P;
+                                auto * t = new test_flash_attn_ext_sj_kvarn(n_q, nh, m.P, ng, ring, false, false,
+                                        GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0, 0, 0);
+                                if (side < 0) {
+                                    t->inksj = t->d128 = t->basis128 = true;
+                                } else {
+                                    t->split_side = side;
+                                    t->sj_half = hm != 0;
+                                }
+                                t->q_mult = qm;
+                                t->route_tag = m.name;
+                                test_cases.emplace_back(t);
+                              }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // SJKV128 deep split-half accuracy (only with SJKV128_DEEP_CASES=1; filter -p route=deep): Nanbeige shape at 16K and 100K
+    // depth (128 / 780 record groups), both decode-split sides with and without the half marker, the decode widths. Added
+    // after the model KLD (half marker on vs off) was bit-identical at 2K depth but 0.0081 at 16K: each case prints its NMSE.
+    if (getenv("SJKV128_DEEP_CASES") && atoi(getenv("SJKV128_DEEP_CASES")) != 0) {
+        for (int64_t n_q : {1, 4, 8}) {
+            for (int64_t ng : {128, 780}) {
+                for (float qm : {1.0f, 8.0f}) {
+                    for (int side = 0; side <= 1; ++side) {
+                        for (int hm = 0; hm <= 1; ++hm) {
+                            auto * t = new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, ng, 517, false, false,
+                                    GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0, 0, 0);
+                            t->split_side = side;
+                            t->sj_half = hm != 0;
+                            t->q_mult = qm;
+                            t->route_tag = "deep";
+                            test_cases.emplace_back(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // SJKV-FILL accuracy (only with SJKVFILL_CASES=1; route=fill): native 256-wide SJ-KVaRN 4/4 nodes at the 27B shapes (GQA 6:
+    // 12/2 per card under a 2-card tensor split, 24/4 on one card), verify widths, short sealed bodies where
+    // GGML_SJKVARN_FAST_FILL raises the split count, flat and peaky softmax. Run with the flag off and on; each prints its NMSE.
+    if (getenv("SJKVFILL_CASES") && atoi(getenv("SJKVFILL_CASES")) != 0) {
+        for (const auto & sh : std::vector<std::pair<int64_t, int64_t>>{ { 12, 2 }, { 24, 4 } }) {
+            for (int64_t n_q : {1, 2, 4, 5, 6, 7, 8}) {
+                for (int64_t ng : {2, 24, 40, 128}) {
+                    for (int64_t ring : {130, 517}) {
+                        for (float qm : {1.0f, 8.0f}) {
+                            auto * t = new test_flash_attn_ext_sj_kvarn(n_q, sh.first, sh.second, ng, ring, false, false,
+                                    GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0, 0, 0);
+                            t->q_mult = qm;
+                            t->route_tag = "fill";
+                            test_cases.emplace_back(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // SJKV128-PF prefill cases (only with SJKV128_PF_CASES=1; filter -p route=pf): the packed D128 prefill route at the
+    // production widths (T 512 and 1024, where the mask scan meets the two-stage loader) on GQA 6 / 8 / 4 pairs (ncols2 2 / 8 / 4
+    // under GGML_CUDA_INK_SJ_D128_GQA=1), two depths. Run once with the flag off and once on; each comparison prints its NMSE.
+    if (getenv("SJKV128_PF_CASES") && atoi(getenv("SJKV128_PF_CASES")) != 0) {
+        for (const auto & sh : std::vector<std::pair<int64_t, int64_t>>{ { 48, 4 }, { 32, 2 }, { 16, 2 } }) {
+            for (int64_t n_q : {512, 1024}) {
+                for (const auto & dr : std::vector<std::pair<int64_t, int64_t>>{ { 7, 1100 }, { 30, 1100 } }) { // ring >= n_q
+                    auto * t = new test_flash_attn_ext_sj_kvarn(n_q, sh.first, sh.second, dr.first, dr.second, false, false,
+                            GGML_TYPE_TQ6_0, 128, true, GGML_TYPE_F32, 4, 4, 0, 0, 0);
+                    t->inksj = t->d128 = t->basis128 = true;
+                    t->route_tag = "pf";
+                    test_cases.emplace_back(t);
+                }
+            }
+        }
+    }
     // INKPREFILL packed D128 route (inksjd128.cu; with GGML_CUDA_INKGQA_FAR=1 its FA runs in inkgqa.cu): prefill widths
     for (int64_t n_q : {128, 257, 1024}) {
         for (int mode : {0, 10}) {
@@ -45111,14 +45313,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
-        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 7, 1}, mode));            // decode-sized: declined
-        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 8, 1}, mode));            // ne2 == 8: declined
-        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 9, 1}, mode));            // smallest prompt fused
+        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 7, 1}, mode));            // decode/verify width: fused since [NORM-MROPE]
+        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 8, 1}, mode));
+        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 9, 1}, mode));
         test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 37, 1}, mode, 32, false, false, 16)); // offset: declined
-        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 37, 1}, mode, 0, false, false, 0, true)); // set_rows tail: 3-node fusion only
+        test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 37, 1}, mode, 0, false, false, 0, true)); // set_rows tail: five-node fusion
+        // [NORM-MROPE] decode path: Qwen 27B Q / K heads (256 columns, 64 rotated, sections {11, 11, 10, 0}) at 1 and 5
+        // tokens, K with the cache store, and 64-column rows (32-thread block). Needs GGML_CUDA_Q4P_QKNR=0 to reach the kernel.
+        for (int64_t nt : {1, 5}) {
+            test_cases.emplace_back(new test_norm_mrope_fuse({256, 24, nt, 1}, mode, 64, false, false, 0, false, {11, 11, 10, 0}));
+            test_cases.emplace_back(new test_norm_mrope_fuse({256,  4, nt, 1}, mode, 64, false, false, 0, true,  {11, 11, 10, 0}));
+            test_cases.emplace_back(new test_norm_mrope_fuse({ 64,  4, nt, 1}, mode));
+        }
         test_cases.emplace_back(new test_norm_mrope_fuse({128, 4, 8192, 1}, mode));
-        test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 65536, 1}, mode));          // grid.y clamp loop
-        test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 9, 65536}, mode));          // grid.z clamp loop
+        test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 65536, 1}, mode));          // ne2 > 65535: gate declines
+        test_cases.emplace_back(new test_norm_mrope_fuse({8, 1, 9, 65536}, mode));          // ne3 > 65535: gate declines
         // product shape (Flash-Next attention): head dim 256, 64 dims rotated, sections {11, 11, 10, 0}; q-like and k-like
         // head counts, plus a prompt-sized ubatch
         for (int64_t heads : {16, 2}) {
@@ -46371,6 +46580,52 @@ static void add_inkdense_cases(std::vector<std::unique_ptr<test_case>> & tc) {
 
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // SJKV-FILL profile cases (SJKVFILL_PROF27=1; perf mode): the 27B 2-card verify attention per card (native 256-wide, 12 q
+    // heads, 2 KV heads, GQA 6), widths 4 and 8, sealed body 24 / 40 / 128 / 780 records (3.7K / 5.8K / 17K / 100K positions with
+    // ring 512 and 128 sinks). Run with GGML_SJKVARN_FAST_FILL unset and =1 (and other split knobs) to compare.
+    if (getenv("SJKVFILL_PROF27") && atoi(getenv("SJKVFILL_PROF27")) != 0) {
+        // SJKVFILL_PROF27=2: every compact width (n_q 4..8 = 3..6 warps), for the GGML_SJKVARN_FAST_CI=auto cut
+        const bool all_nq = atoi(getenv("SJKVFILL_PROF27")) == 2;
+        for (int64_t ng : {24, 40, 128, 780}) {
+            for (int64_t n_q : {4, 5, 6, 7, 8}) {
+                if (!all_nq && n_q != 4 && n_q != 8) {
+                    continue;
+                }
+                auto * t = new test_flash_attn_ext_sj_kvarn(n_q, 12, 2, ng, 512, false, false, GGML_TYPE_TQ6_0, 128, true,
+                        GGML_TYPE_F32, 4, 4, 0, 0, 0);
+                t->route_tag = "prof27";
+                test_cases.emplace_back(t);
+            }
+        }
+    }
+    // SJKV128 profile cases (SJKV128_PROF_CASES=1; perf mode, for nsys/ncu): Nanbeige4.3-3B attention at ~100K depth (48 q heads,
+    // 8 KV heads of 128 = 4 SJ head pairs). Verify width 4 and prefill ubatch 1024: q8_0 K/V (filter kv=100352), the SJ split half
+    // (plain GQA-6 node, zero q half; route=prof_split), the unsplit pair node (route=prof_pair) and the pair prefill (D128 route).
+    if (getenv("SJKV128_PROF_CASES") && atoi(getenv("SJKV128_PROF_CASES")) != 0) {
+        // depth: 24 groups = 3.6K, 128 = 16.9K, 780 = 100.4K KV positions (128 per group + ring 512); q8_0 control at each
+        for (int64_t ng : {24, 128, 780}) {
+            for (int64_t nb : {4, 1024}) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, ng * 128 + 512, nb, true, false, 0.0f, 0.0f,
+                        GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            }
+            for (int64_t n_q : {1, 4}) {
+                for (int side = 0; side <= 1; ++side) {
+                    for (bool hm : {false, true}) { // SJKV128-HALF: the split half without and with the half marker
+                        auto * ts = new test_flash_attn_ext_sj_kvarn(n_q, 24, 4, ng, 512, false, false, GGML_TYPE_TQ6_0, 128, true,
+                                GGML_TYPE_F32, 4, 4, 0, 0, 0);
+                        ts->split_side = side; ts->sj_half = hm; ts->route_tag = "prof_split";
+                        test_cases.emplace_back(ts);
+                    }
+                }
+            }
+        }
+        for (int64_t n_q : {4, 1024}) {
+            auto * tp = new test_flash_attn_ext_sj_kvarn(n_q, 48, 4, 780, n_q == 4 ? 512 : 1100, false, false, GGML_TYPE_TQ6_0, 128, true,
+                    GGML_TYPE_F32, 4, 4, 0, 0, 0);
+            tp->inksj = tp->d128 = tp->basis128 = true; tp->route_tag = "prof_pair";
+            test_cases.emplace_back(tp);
+        }
+    }
     // [SJPF512] GGML_TEST_SJPF512_PERF=1: Gemma 4 31B global-layer prefill attention (32 q heads, 4 KV heads, ub 4096, ~32K KV)
     // at D 512 and D 256 (control: the expand-once route), SJ-KVaRN 4/4 (q8_0 staging) vs plain q8_0 and f16 KV.
     if (getenv("GGML_TEST_SJPF512_PERF") != nullptr) {

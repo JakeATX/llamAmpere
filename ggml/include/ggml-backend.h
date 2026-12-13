@@ -235,6 +235,26 @@ extern "C" {
         struct ggml_tensor ** partials,
         struct ggml_tensor ** residuals,
         struct ggml_tensor ** dsts);
+    typedef bool   (*ggml_backend_comm_allreduce_add_rms_norm_tensor_t)(
+        void * comm_ctx,
+        struct ggml_tensor ** partials,
+        struct ggml_tensor ** residuals,
+        struct ggml_tensor ** res_dsts,
+        struct ggml_tensor ** rms_norms,
+        struct ggml_tensor ** gammas,
+        struct ggml_tensor ** norm_dsts);
+    // sandwich norms (Gemma): R = (rms_norm(AR(P)) * gamma_post + X) [* out_scale], M = rms_norm(R) * gamma_pre
+    typedef bool   (*ggml_backend_comm_allreduce_sandwich_norm_tensor_t)(
+        void * comm_ctx,
+        struct ggml_tensor ** partials,
+        struct ggml_tensor ** gammas_post,
+        struct ggml_tensor ** residuals,
+        struct ggml_tensor ** out_scales,
+        struct ggml_tensor ** res_dsts,
+        struct ggml_tensor ** rms_posts,
+        struct ggml_tensor ** rms_pres,
+        struct ggml_tensor ** gammas_pre,
+        struct ggml_tensor ** norm_dsts);
 
     // Split buffer type for tensor parallelism (old)
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);
@@ -242,6 +262,8 @@ extern "C" {
     typedef void                         (*ggml_backend_set_n_threads_t)(ggml_backend_t backend, int n_threads);
     // Get additional buffer types provided by the device (returns a NULL-terminated array)
     typedef ggml_backend_buffer_type_t * (*ggml_backend_dev_get_extra_bufts_t)(ggml_backend_dev_t device);
+    // Preprocess a graph before scheduling, e.g. to prefetch supports_op results for all nodes so that later calls are cheap
+    typedef void                         (*ggml_backend_dev_graph_preprocess_t)(ggml_backend_dev_t device, const struct ggml_cgraph * graph);
     // Set the abort callback for the backend
     typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data);
     // Get a list of feature flags supported by the backend (returns a NULL-terminated array)
@@ -363,6 +385,7 @@ extern "C" {
     typedef void (*ggml_backend_sched_realloc_callback)(ggml_backend_sched_t sched, struct ggml_cgraph * graph, bool backend_ids_changed, bool graph_size_changed, void * user_data);
 
     // Initialize a backend scheduler, backends with low index are given priority over backends with high index
+    // graph_size is the initial number of graph nodes, the scheduler grows to fit larger graphs
     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
     GGML_API void                 ggml_backend_sched_free(ggml_backend_sched_t sched);
 
@@ -473,6 +496,12 @@ extern "C" {
         uint32_t n_segments;
     };
 
+    // [HYDRA] a NONE state with ne[j] == 2 on the holding device marks a hydra data-parallel pass: the pass runs on that
+    // device only, its matmuls stay NONE (no all-reduce), it writes into mirrored caches, and a SCALE node whose name starts
+    // with GGML_BACKEND_META_DP_MERGE turns its rows into a partial sum so that the next all-reduce mirrors them
+#define GGML_BACKEND_META_DP_MERGE "hydra_merge"
+    GGML_API bool ggml_backend_meta_split_state_is_dp(const struct ggml_backend_meta_split_state * ss);
+
     // function to assign split states for statically allocated tensors, compute tensor split states will be assigned to be compatible:
     typedef struct ggml_backend_meta_split_state(*ggml_backend_meta_get_split_state_t)(const struct ggml_tensor * tensor, void * userdata);
 
@@ -486,8 +515,19 @@ extern "C" {
     // query constituent simple devices of a meta device (returns 0 / NULL for non-meta devices)
     GGML_API size_t             ggml_backend_meta_device_n_devs(ggml_backend_dev_t dev);
     GGML_API ggml_backend_dev_t ggml_backend_meta_device_simple_dev(ggml_backend_dev_t dev, size_t index);
+    GGML_API size_t             ggml_backend_meta_dev_n_devs(ggml_backend_dev_t meta_dev);
+    GGML_API ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index);
+    // construct (or return interned) meta buffer type wrapping custom per-device simple buffer types.
+    // All simple_bufts must have process-lifetime stability (do not pass ephemeral runtime-owned buffer types).
+    GGML_API ggml_backend_buffer_type_t ggml_backend_meta_buffer_type_from_simple(
+        ggml_backend_dev_t meta_dev, const ggml_backend_buffer_type_t * simple_bufts, size_t n_bufts);
+    // query constituent simple buffer types of a meta buffer type (returns 0 / NULL for non-meta buffer types)
+    GGML_API size_t                     ggml_backend_meta_buft_n_bufts(ggml_backend_buffer_type_t meta_buft);
+    GGML_API ggml_backend_buffer_type_t ggml_backend_meta_buft_simple_buft(ggml_backend_buffer_type_t meta_buft, size_t index);
     // static sub-device tensor of a meta-buffered tensor (if mirrored_only, requires GGML_BACKEND_SPLIT_AXIS_MIRRORED)
     GGML_API struct ggml_tensor * ggml_backend_meta_buffer_get_simple_tensor(const struct ggml_tensor * tensor, size_t index, bool mirrored_only);
+    // [HYDRA] thread-local device index for reading MIRRORED meta tensors (returns previous value; default 0)
+    GGML_API int ggml_backend_meta_set_mirrored_read_dev(int dev);
 
     //
     // Utils

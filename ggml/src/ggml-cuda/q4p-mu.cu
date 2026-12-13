@@ -1,4 +1,5 @@
 #include "q4p-mu.cuh"
+#include "q4p-mu-lid.cuh"
 #include "qsa-topk-fattn.cuh"
 #include "top-k-ampere.cuh"
 
@@ -331,6 +332,27 @@ bool ggml_cuda_q4p_mu_lightning_indexer_try(
     const dim3 block(256, 1, 1);
 
     if (eff_k_type == GGML_TYPE_F16) {
+        const int fast_mode = ggml_cuda_q4p_mu_lid_fast_mode();
+        if (fast_mode > 0 && ggml_cuda_q4p_mu_lid_fast_f16_launch(
+                (const float *) q->data, k_ptr, k_rows, (const float *) w->data, (const int32_t *) m->data,
+                (float *) dst->data, n_batch, n_kv, dst->nb[1], q->nb[1], q->nb[2], nbk2, w->nb[1], m->nb[1], ctx.stream())) {
+            static std::atomic<bool> logged_fast{false};
+            if (!logged_fast.exchange(true, std::memory_order_relaxed)) {
+                GGML_LOG_INFO("[Q4P_MU_LID_FAST] engaged (mode=%d, n_batch=%lld, n_kv=%lld, direct_gather=%d)\n",
+                    fast_mode, (long long) n_batch, (long long) n_kv, gather_e != nullptr ? 1 : 0);
+            }
+            if (fast_mode == 2) {
+                const size_t ref_elems = (size_t) n_batch * (size_t) n_kv;
+                ggml_cuda_pool_alloc<float> ref_buf(ctx.pool(), ref_elems);
+                const size_t ref_nb1 = (size_t) n_kv * sizeof(float);
+                q4p_mu_lightning_indexer_exact_kernel<GGML_TYPE_F16><<<grid, block, 0, ctx.stream()>>>(
+                    (const float *) q->data, k_ptr, k_rows, (const float *) w->data, (const int32_t *) m->data,
+                    ref_buf.get(), n_batch, n_kv, ref_nb1, q->nb[1], q->nb[2], nbk2, w->nb[1], m->nb[1]);
+                CUDA_CHECK(cudaGetLastError());
+                ggml_cuda_q4p_mu_lid_fast_check(ref_buf.get(), (const char *) dst->data, n_batch, n_kv, dst->nb[1], ctx.stream());
+            }
+            return true;
+        }
         q4p_mu_lightning_indexer_exact_kernel<GGML_TYPE_F16><<<grid, block, 0, ctx.stream()>>>(
             (const float *) q->data, k_ptr, k_rows, (const float *) w->data, (const int32_t *) m->data,
             (float *) dst->data, n_batch, n_kv, dst->nb[1], q->nb[1], q->nb[2], nbk2, w->nb[1], m->nb[1]);

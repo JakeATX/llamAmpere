@@ -226,6 +226,19 @@ size_t ggml_cuda_elastic_page(const ggml_cuda_elastic * e) {
     return e->page;
 }
 
+size_t ggml_cuda_elastic_mapped_prefix(const ggml_cuda_elastic * e, size_t byte_off, size_t nbytes) {
+    if (!e || e->page == 0 || nbytes == 0) {
+        return 0;
+    }
+    const size_t p0 = byte_off / e->page;
+    const size_t p_end = std::min(e->mapped.size(), (byte_off + nbytes + e->page - 1) / e->page);
+    size_t count = 0;
+    for (size_t p = p0; p < p_end && e->mapped[p]; ++p) {
+        ++count;
+    }
+    return count;
+}
+
 #else // no VMM: the elastic buffer type is not offered
 
 struct ggml_cuda_elastic {};
@@ -237,5 +250,6 @@ void   ggml_cuda_elastic_clear(ggml_cuda_elastic *, uint8_t) {}
 bool   ggml_cuda_elastic_set_ranges(ggml_cuda_elastic *, const size_t *, const size_t *, int, void (*)(void *), void *) { return false; }
 size_t ggml_cuda_elastic_mapped(const ggml_cuda_elastic *) { return 0; }
 size_t ggml_cuda_elastic_page(const ggml_cuda_elastic *) { return 0; }
+size_t ggml_cuda_elastic_mapped_prefix(const ggml_cuda_elastic *, size_t, size_t) { return 0; }
 
 #endif

@@ -34,8 +34,10 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_case_impl(ggml_backend_cuda_conte
 
     const int  nthreads       = ggml_cuda_fattn_mma_get_nthreads<preserve_cand>      (DKQ, DV, ncols, cc);
     const int  nbatch_fa      = ggml_cuda_fattn_mma_get_nbatch_fa<preserve_cand>     (DKQ, DV, ncols, type_K, cc); // [#39] per K type
-    const int  nbatch_K2      = ggml_cuda_fattn_mma_get_nbatch_K2<preserve_cand>     (DKQ, DV, ncols, cc);
-    const int  nbatch_V2      = ggml_cuda_fattn_mma_get_nbatch_V2<preserve_cand>     (DKQ, DV, ncols, cc);
+    // [GEMKV2] D=512 q8_0/q8_0: full-row K/V tiles, matching the device-side override in flash_attn_ext_f16_iter/_process_tile
+    constexpr bool q8_d512    = type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0 && DKQ == 512 && DV == 512;
+    const int  nbatch_K2      = q8_d512 ? DKQ/2 : ggml_cuda_fattn_mma_get_nbatch_K2<preserve_cand>     (DKQ, DV, ncols, cc);
+    const int  nbatch_V2      = q8_d512 ? DV/2  : ggml_cuda_fattn_mma_get_nbatch_V2<preserve_cand>     (DKQ, DV, ncols, cc);
     const int  nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine<preserve_cand>(DKQ, DV, ncols, cc);
     const bool Q_in_reg       = ggml_cuda_fattn_mma_get_Q_in_reg<preserve_cand>      (DKQ, DV, ncols, cc);
 
@@ -200,6 +202,10 @@ DECL_FATTN_MMA_TURBO_ALL(256, 256, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0);
 DECL_FATTN_MMA_TURBO_ALL(256, 256, GGML_TYPE_Q8_0, GGML_TYPE_TURBO3_0);
 extern DECL_FATTN_MMA_TURBO_CASE(256, 256, 8, 8, GGML_TYPE_Q8_0, GGML_TYPE_TURBO3_0);
 DECL_FATTN_MMA_TURBO_ALL(256, 256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+// [GEMKV2] D=512 q8_0/q8_0 (GGML_CUDA_FA_Q8_D512): (1,8), (2,8), (4,8)
+extern DECL_FATTN_MMA_TURBO_CASE(512, 512, 1, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+extern DECL_FATTN_MMA_TURBO_CASE(512, 512, 2, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+extern DECL_FATTN_MMA_TURBO_CASE(512, 512, 4, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 extern DECL_FATTN_MMA_TURBO_CASE(256, 256, 8, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 DECL_FATTN_MMA_TURBO_ALL(128, 128, GGML_TYPE_TQ6_0, GGML_TYPE_TQ6_0);
 DECL_FATTN_MMA_TURBO_ALL(256, 256, GGML_TYPE_TQ6_0, GGML_TYPE_TQ6_0);

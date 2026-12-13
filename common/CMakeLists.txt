@@ -61,6 +61,8 @@ add_library(${TARGET}
     arg.h
     arch-defaults.cpp
     arch-defaults.h
+    feature-status.cpp
+    feature-status.h
     base64.hpp
     chat-auto-parser-generator.cpp
     chat-auto-parser-helpers.cpp

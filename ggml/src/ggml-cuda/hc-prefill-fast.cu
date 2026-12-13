@@ -56,6 +56,23 @@ static bool enabled() {
     return on;
 }
 
+static int min_tokens() {
+    static const int v = []() -> int {
+        const char * e = std::getenv("GGML_CUDA_HC_PREFILL_MIN_T");
+        if (e == nullptr || e[0] == '\0') {
+            return 16;
+        }
+        char * end = nullptr;
+        const long val = std::strtol(e, &end, 10);
+        if (end == e || *end != '\0' || val < 16 || val > 65535) {
+            GGML_LOG_WARN("[HC-PF-MINT] ignoring invalid GGML_CUDA_HC_PREFILL_MIN_T='%s' (expected 16..65535); keeping 16\n", e);
+            return 16;
+        }
+        return (int) val;
+    }();
+    return v;
+}
+
 static int32_t graph_use_count(const ggml_cgraph * cgraph, const ggml_tensor * t) {
     const size_t pos = ggml_hash_find(&cgraph->visited_hash_set, t);
     if (pos == GGML_HASHSET_FULL || !ggml_bitset_get(cgraph->visited_hash_set.used, pos)) {
@@ -1078,8 +1095,17 @@ int ggml_cuda_try_fuse_hc_prefill(ggml_backend_cuda_context & ctx, const ggml_cg
     const int64_t n_embd = x_in->ne[0];
     const int64_t hc     = x_in->ne[1];
     const int64_t T      = x_in->ne[2];
+    const int     min_t  = hcpf::min_tokens();
     if (hc != hcpf::HC || x_in->ne[3] != 1 || n_embd < 256 || n_embd > 4096 || (n_embd % 128) != 0 ||
             T < 16 || T > 65535) {
+        return -1;
+    }
+    if (T < min_t) {
+        static std::atomic<bool> logged_skip{false};
+        if (!logged_skip.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_INFO("[HC-PF-MINT] skipping hc_prefill_fast for small T=%lld < min_T=%d\n",
+                (long long) T, min_t);
+        }
         return -1;
     }
     if (!ggml_is_contiguous(mul) || x_in->nb[0] != sizeof(float) ||

@@ -848,6 +848,28 @@ static void test(void) {
                 unsetenv(key.c_str());
             }
         }
+        { // 8D-NGRAM15 (12-11): 8dense caps the n-gram relay span at 15; a shell value (kill switch 31) wins
+            common_params ngram;
+            assert(parse_card({"--preset", "8dense", "-m", tiny_model}, ngram));
+            common_card_preset_apply_env(ngram);
+            assert(std::string(std::getenv("LLAMA_SPEC_HYBRID_NGRAM_MAX")) == "15");
+            for (const auto & key : env_keys) {
+                unsetenv(key.c_str());
+            }
+            setenv("LLAMA_SPEC_HYBRID_NGRAM_MAX", "31", 1);
+            common_card_preset_apply_env(ngram);
+            assert(std::string(std::getenv("LLAMA_SPEC_HYBRID_NGRAM_MAX")) == "31");
+            for (const auto & key : env_keys) {
+                unsetenv(key.c_str());
+            }
+            common_params ngram12;
+            assert(parse_card({"--preset", "12dense", "-m", tiny_model}, ngram12));
+            common_card_preset_apply_env(ngram12);
+            assert(std::getenv("LLAMA_SPEC_HYBRID_NGRAM_MAX") == nullptr);
+            for (const auto & key : env_keys) {
+                unsetenv(key.c_str());
+            }
+        }
         common_params small_env;
         assert(parse_card({"--preset", "10dense", "-m", "/models/public-AI2.gguf"}, small_env));
         setenv("LLAMA_LSA_RESIDENT_MIB", "123", 1);

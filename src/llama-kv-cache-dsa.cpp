@@ -190,6 +190,11 @@ void llama_kv_cache_dsa::state_read(llama_io_read_i & io, llama_seq_id seq_id, l
     }
 }
 
+void llama_kv_cache_dsa::state_clear(llama_seq_id seq_id) {
+    kv_mla->state_clear(seq_id);
+    kv_lid->state_clear(seq_id);
+}
+
 llama_kv_cache * llama_kv_cache_dsa::get_mla() const {
     return kv_mla.get();
 }
