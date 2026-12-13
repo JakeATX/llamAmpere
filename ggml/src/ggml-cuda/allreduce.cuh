@@ -49,7 +49,10 @@ GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_mapped(const ggml_cuda_ar_pipelin
 GGML_BACKEND_API size_t ggml_cuda_ar_pipeline_p2p_vram_bytes(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_l2pf(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_fuse_norm(const ggml_cuda_ar_pipeline * pipeline);
+GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_fuse_add(const ggml_cuda_ar_pipeline * pipeline);
+GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_p2p_sized(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_tag3(const ggml_cuda_ar_pipeline * pipeline);
+GGML_BACKEND_API size_t ggml_cuda_ar_pipeline_buf_bytes(const ggml_cuda_ar_pipeline * pipeline);
 // [TSP35-POOL8] slot ring size: > 0 = event-wait pool (cudaStreamWaitEvent), < 0 = host-sync ring of -n slots, 0 = no pipeline
 GGML_BACKEND_API int  ggml_cuda_ar_pipeline_pool_size(const ggml_cuda_ar_pipeline * pipeline);
 
@@ -81,6 +84,8 @@ GGML_BACKEND_API void ggml_cuda_ar_pipeline_path_counts(const ggml_cuda_ar_pipel
 GGML_BACKEND_API uint32_t ggml_cuda_ar_pipeline_error(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API void ggml_cuda_ar_lockstep_capture_begin(ggml_cuda_ar_pipeline * pipeline, int n_ar);
 GGML_BACKEND_API void ggml_cuda_ar_lockstep_capture_end(ggml_cuda_ar_pipeline * pipeline);
+GGML_BACKEND_API void ggml_cuda_ar_lockstep_capture_abort(ggml_cuda_ar_pipeline * pipeline);
+GGML_BACKEND_API int  ggml_cuda_ar_lockstep_capture_idx(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API void ggml_cuda_ar_lockstep_note_graph_replay(ggml_cuda_ar_pipeline * pipeline, int n_ar);
 
 // Return the compute stream owned by a CUDA/HIP backend without accessing internal

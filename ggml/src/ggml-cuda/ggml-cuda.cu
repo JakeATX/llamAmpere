@@ -10,6 +10,7 @@
 
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/allreduce-p2p.cuh"
+#include "ggml-cuda/whole-graph.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/q4p-mu.cuh"
 #include "ggml-cuda/q4p-round.cuh"
@@ -3014,8 +3015,8 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
         GGML_ABORT("Conflicting GGML_CUDA_AR_P2P=2 and GGML_CUDA_AR_MAPPED=2");
     }
     if (!env) {
-        if (req_p2p_strict || req_p2p_sized || req_mapped) {
-            // Explicit GGML_CUDA_AR_P2P=2 (require) / 3 (sized) or GGML_CUDA_AR_MAPPED=1/2 selects the internal pipeline.
+        if (req_p2p_strict || req_p2p_sized || req_mapped || ggml_cuda_whole_graph_enabled()) {
+            // Explicit GGML_CUDA_AR_P2P=2/3, GGML_CUDA_AR_MAPPED=1/2, or GGML_CUDA_WHOLE_GRAPH=1 selects the internal pipeline.
             ggml_backend_cuda_comm_init_internal(ret);
         } else {
             // Platform default: Linux uses NCCL, otherwise (generally Windows) internal
@@ -24585,6 +24586,7 @@ static void ggml_cuda_nvfp4p_prepare(ggml_backend_cuda_context & ctx, ggml_cgrap
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    const bool outer_wg_capture = ggml_cuda_whole_graph_is_capturing(cuda_ctx->device);
     // reports the latched aux-stream plan once per log epoch even when every aux-stream caller is itself latched off
     (void) ggml_cuda_q4_aux_stream_enabled();
     if (ggml_cuda_head_topk_on()) {
@@ -24597,10 +24599,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     ggml_cuda_set_device(cuda_ctx->device);
-    ggml_backend_cuda_upload_flush(backend);  // no-op unless GGML_SCHED_UPLOAD_BATCH=1 staged copies are waiting
-    ggml_cuda_lsa_ahead_graph_begin(*cuda_ctx, cgraph); // GGML_CUDA_LSA_STAGE_AHEAD: none applied across graphs; first layer queued here
-    if (ggml_cuda_nvfp4_planar_enabled()) {
-        ggml_cuda_nvfp4p_prepare(*cuda_ctx, cgraph);
+    if (!outer_wg_capture) {
+        ggml_backend_cuda_upload_flush(backend);  // no-op unless GGML_SCHED_UPLOAD_BATCH=1 staged copies are waiting
+        ggml_cuda_lsa_ahead_graph_begin(*cuda_ctx, cgraph); // GGML_CUDA_LSA_STAGE_AHEAD: none applied across graphs; first layer queued here
+        if (ggml_cuda_nvfp4_planar_enabled()) {
+            ggml_cuda_nvfp4p_prepare(*cuda_ctx, cgraph);
+        }
     }
     if (cuda_ctx->scratch_borrowed && !ggml_cuda_borrowed_plan_fits(*cuda_ctx, cgraph)) {
         GGML_LOG_ERROR("%s: graph does not fit borrowed CUDA scratch\n", __func__);
@@ -24617,7 +24621,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     uint64_t graph_key = 0;
 
 #ifdef USE_CUDA_GRAPH
-    if (!cuda_ctx->scratch_borrowed && !ggml_cuda_graph_rows_reject(cgraph)) {   // a rejected batch runs eagerly, as when borrowed
+    if (!outer_wg_capture && !cuda_ctx->scratch_borrowed && !ggml_cuda_graph_rows_reject(cgraph)) {   // a rejected batch runs eagerly, as when borrowed
         graph_key = ggml_cuda_graph_get_key(cgraph);
 
         ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
@@ -24757,7 +24761,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
     }
     // [GLCHUNK] / [Q4S-FCHUNK] a replayed graph that passed the eligibility check is captured once more, in chunks
-    if (use_cuda_graph && !cuda_graph_update_required &&
+    if (use_cuda_graph && !cuda_graph_update_required && !ggml_cuda_whole_graph_enabled() &&
             (ggml_cuda_q4s_fchunk_enabled() || ggml_cuda_graph_chunk_nodes() > 0 || ggml_cuda_lsa_ahead_graphs())) {
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
         if (ggml_cuda_q4s_fchunk_enabled()) {
@@ -24785,14 +24789,16 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             }
         }
     } sb_guard;
-    if (auto sb = cuda_ctx->shared_blas[cuda_ctx->device][0]) {
-        sb_guard.sb = std::move(sb);
-        sb_guard.lock = std::unique_lock<std::mutex>(sb_guard.sb->mtx);
-        sb_guard.stream = cuda_ctx->stream(cuda_ctx->device, 0);
-        sb_guard.ctx_id = cuda_ctx->ctx_id;
-        if (sb_guard.sb->last_done != nullptr && sb_guard.sb->last_ctx_id != 0 &&
-                sb_guard.sb->last_ctx_id != sb_guard.ctx_id) {
-            CUDA_CHECK(cudaStreamWaitEvent(sb_guard.stream, sb_guard.sb->last_done, 0));
+    if (!outer_wg_capture) {
+        if (auto sb = cuda_ctx->shared_blas[cuda_ctx->device][0]) {
+            sb_guard.sb = std::move(sb);
+            sb_guard.lock = std::unique_lock<std::mutex>(sb_guard.sb->mtx);
+            sb_guard.stream = cuda_ctx->stream(cuda_ctx->device, 0);
+            sb_guard.ctx_id = cuda_ctx->ctx_id;
+            if (sb_guard.sb->last_done != nullptr && sb_guard.sb->last_ctx_id != 0 &&
+                    sb_guard.sb->last_ctx_id != sb_guard.ctx_id) {
+                CUDA_CHECK(cudaStreamWaitEvent(sb_guard.stream, sb_guard.sb->last_done, 0));
+            }
         }
     }
 
@@ -27544,8 +27550,93 @@ static bool ggml_backend_cuda_nk_q6k_head_run(
     return true;
 }
 
+void ggml_cuda_whole_graph_capture_lock_begin() {
+    std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+    ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ggml_cuda_whole_graph_capture_lock_end() {
+    std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+    if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
+        ggml_cuda_lock_cv.notify_all();
+    }
+}
+
+bool ggml_cuda_whole_graph_check_compat(struct ggml_cgraph * cgraph) {
+#ifdef USE_CUDA_GRAPH
+    return cgraph != nullptr && ggml_cuda_graph_check_compability(cgraph);
+#else
+    GGML_UNUSED(cgraph);
+    return false;
+#endif
+}
+
+void ggml_cuda_whole_graph_upload_flush(ggml_backend_t backend) {
+    ggml_backend_cuda_upload_flush(backend);
+}
+
+ggml_cuda_ar_pipeline * ggml_cuda_whole_graph_get_ar_pipeline(void * comm_ctx_v) {
+    if (comm_ctx_v == nullptr) {
+        return nullptr;
+    }
+    return static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v)->ar_pipeline;
+}
+
+uint64_t ggml_cuda_whole_graph_q8p_gen() {
+    return (ggml_cuda_q8p_enabled() || ggml_cuda_q8p_active()) ? ggml_cuda_q8p_generation() : 0;
+}
+
+bool ggml_cuda_whole_graph_kv_stream_active() {
+    return g_kv_stream_runtime_count.load(std::memory_order_acquire) != 0;
+}
+
+bool ggml_cuda_whole_graph_aux_disallowed() {
+    return ggml_cuda_lsa_ahead_graphs() ||
+           ggml_cuda_lsa_j3_graphs() ||
+           ggml_cuda_nvfp4_planar_enabled() ||
+           ggml_cuda_moe_distinct_stats_on();
+}
+
+int64_t ggml_cuda_whole_graph_batch_rows(const struct ggml_cgraph * cgraph) {
+#ifdef USE_CUDA_GRAPH
+    return cgraph != nullptr ? ggml_cuda_graph_batch_rows(cgraph) : -1;
+#else
+    GGML_UNUSED(cgraph);
+    return -1;
+#endif
+}
+
+bool ggml_cuda_whole_graph_has_shared_blas(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    return ctx != nullptr && ctx->shared_blas[ctx->device][0] != nullptr;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_whole_graph_init") == 0) {
+        return (void *) ggml_backend_cuda_whole_graph_init;
+    }
+    if (strcmp(name, "ggml_backend_cuda_whole_graph_free") == 0) {
+        return (void *) ggml_backend_cuda_whole_graph_free;
+    }
+    if (strcmp(name, "ggml_backend_cuda_whole_graph_invalidate") == 0) {
+        return (void *) ggml_backend_cuda_whole_graph_invalidate;
+    }
+    if (strcmp(name, "ggml_backend_cuda_whole_graph_try_compute") == 0) {
+        return (void *) ggml_backend_cuda_whole_graph_try_compute;
+    }
+    if (strcmp(name, "ggml_cuda_whole_graph_replay_count") == 0) {
+        return (void *) ggml_cuda_whole_graph_replay_count;
+    }
+    if (strcmp(name, "ggml_cuda_whole_graph_capture_count") == 0) {
+        return (void *) ggml_cuda_whole_graph_capture_count;
+    }
+    if (strcmp(name, "ggml_cuda_whole_graph_reset_counts") == 0) {
+        return (void *) ggml_cuda_whole_graph_reset_counts;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

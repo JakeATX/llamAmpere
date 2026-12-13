@@ -963,9 +963,17 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     }
     {
         const char * ar_mapped = getenv("GGML_CUDA_AR_MAPPED");
-        p->mapped_mode = (ar_mapped && ar_mapped[0] != '\0')
-            ? static_cast<int>(ggml_cuda_ar_env_i64("GGML_CUDA_AR_MAPPED", 0))
-            : 0;
+        if (ar_mapped && ar_mapped[0] != '\0') {
+            p->mapped_mode = static_cast<int>(ggml_cuda_ar_env_i64("GGML_CUDA_AR_MAPPED", 0));
+        } else {
+            // When GGML_CUDA_WHOLE_GRAPH=1 is active and neither P2P nor lockstep nor tag3 was
+            // explicitly requested, auto-enable zero-copy mapped-host AllReduce so whole-step
+            // graph capture works out of the box without extra env vars.
+            const char * wg = getenv("GGML_CUDA_WHOLE_GRAPH");
+            const bool wg_on = wg != nullptr && atoi(wg) != 0;
+            const bool tag3_req = ggml_cuda_ar_env_u64("GGML_CUDA_AR_TAG3", 0) != 0;
+            p->mapped_mode = (wg_on && p->p2p_mode == 0 && !p->lockstep && !tag3_req) ? 1 : 0;
+        }
         if (p->mapped_mode < 0 || p->mapped_mode > 2) {
             GGML_LOG_WARN("%s: invalid GGML_CUDA_AR_MAPPED=%d (expected 0, 1, or 2); treating as 0 (off)\n",
                           __func__, p->mapped_mode);
@@ -2570,12 +2578,24 @@ bool ggml_cuda_ar_pipeline_is_fuse_norm(const ggml_cuda_ar_pipeline * p) {
     return p != nullptr && p->fuse_norm && (p->tag3_fn_ready || p->fn_ring_ready || p->lockstep || p->p2p.enabled);
 }
 
+bool ggml_cuda_ar_pipeline_is_fuse_add(const ggml_cuda_ar_pipeline * p) {
+    return p != nullptr && p->fuse_add;
+}
+
+bool ggml_cuda_ar_pipeline_is_p2p_sized(const ggml_cuda_ar_pipeline * p) {
+    return p != nullptr && p->p2p.enabled && p->p2p_mode == 3;
+}
+
 int ggml_cuda_ar_pipeline_pool_size(const ggml_cuda_ar_pipeline * p) {
     return p ? (p->async_slot_wait ? p->pool_size : -p->pool_size) : 0;
 }
 
 bool ggml_cuda_ar_pipeline_is_tag3(const ggml_cuda_ar_pipeline * p) {
     return p != nullptr && p->tag3 && p->tag3_ar_ready;
+}
+
+size_t ggml_cuda_ar_pipeline_buf_bytes(const ggml_cuda_ar_pipeline * p) {
+    return p != nullptr ? p->buf_bytes : 0;
 }
 
 uint64_t ggml_cuda_ar_fuse_norm_launch_count() {
@@ -2721,6 +2741,23 @@ void ggml_cuda_ar_lockstep_capture_end(ggml_cuda_ar_pipeline * p) {
     p->fn_last_slot         = p->fn_saved_last_slot;
     p->tag3_ar_last_slot    = p->tag3_ar_saved_last_slot;
     p->tag3_fn_last_slot    = p->tag3_fn_saved_last_slot;
+}
+
+void ggml_cuda_ar_lockstep_capture_abort(ggml_cuda_ar_pipeline * p) {
+    if (!p || p->lockstep_capture_n == 0) {
+        return;
+    }
+    p->lockstep_capture_n   = 0;
+    p->lockstep_capture_idx = 0;
+    p->lockstep_last_slot   = p->lockstep_saved_last_slot;
+    p->p2p.last_slot        = p->p2p.saved_last_slot;
+    p->fn_last_slot         = p->fn_saved_last_slot;
+    p->tag3_ar_last_slot    = p->tag3_ar_saved_last_slot;
+    p->tag3_fn_last_slot    = p->tag3_fn_saved_last_slot;
+}
+
+int ggml_cuda_ar_lockstep_capture_idx(const ggml_cuda_ar_pipeline * p) {
+    return p != nullptr ? p->lockstep_capture_idx : 0;
 }
 
 void ggml_cuda_ar_lockstep_note_graph_replay(ggml_cuda_ar_pipeline * p, int n_ar) {
@@ -3313,12 +3350,21 @@ bool ggml_cuda_ar_pipeline_is_l2pf(const ggml_cuda_ar_pipeline *) {
 bool ggml_cuda_ar_pipeline_is_fuse_norm(const ggml_cuda_ar_pipeline *) {
     return false;
 }
+bool ggml_cuda_ar_pipeline_is_fuse_add(const ggml_cuda_ar_pipeline *) {
+    return false;
+}
+bool ggml_cuda_ar_pipeline_is_p2p_sized(const ggml_cuda_ar_pipeline *) {
+    return false;
+}
 int ggml_cuda_ar_pipeline_pool_size(const ggml_cuda_ar_pipeline *) {
     return 0;
 }
 
 bool ggml_cuda_ar_pipeline_is_tag3(const ggml_cuda_ar_pipeline *) {
     return false;
+}
+size_t ggml_cuda_ar_pipeline_buf_bytes(const ggml_cuda_ar_pipeline *) {
+    return 0;
 }
 uint64_t ggml_cuda_ar_fuse_norm_launch_count() {
     return 0;
@@ -3348,6 +3394,11 @@ uint32_t ggml_cuda_ar_pipeline_error(const ggml_cuda_ar_pipeline *) {
 void ggml_cuda_ar_lockstep_capture_begin(ggml_cuda_ar_pipeline *, int) {
 }
 void ggml_cuda_ar_lockstep_capture_end(ggml_cuda_ar_pipeline *) {
+}
+void ggml_cuda_ar_lockstep_capture_abort(ggml_cuda_ar_pipeline *) {
+}
+int ggml_cuda_ar_lockstep_capture_idx(const ggml_cuda_ar_pipeline *) {
+    return 0;
 }
 void ggml_cuda_ar_lockstep_note_graph_replay(ggml_cuda_ar_pipeline *, int) {
 }
