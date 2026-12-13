@@ -738,10 +738,12 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         int64_t step_quantum = base_quantum;
         if (!urgent && !in.in_place_codec && eff_rate > 0 && eff_runway < INT64_MAX) {
             // Exact CUDA queue-insertion pacing (R8-M1 + R9-M1 overflow-free): in.evac_remaining_bytes already
-            // includes this step's newly sealed bytes, and eff_runway covers `future_steps` future growth steps ->
-            // total remaining work over `future_steps + 1` steps (including this step) is evac_remaining + future_work.
-            const int64_t future_steps = eff_runway / eff_rate;
-            const int64_t total_steps  = future_steps + 1;
+            // includes this step's newly sealed bytes, and the final non-urgent step still requires
+            // headroom >= next_vmm_growth_bytes (otherwise `urgent` triggers on the last step!), so reserve
+            // next_vmm_growth_bytes before dividing eff_runway into `future_steps` future growth steps.
+            const int64_t avail_for_future = std::max<int64_t>(0, eff_runway - std::max<int64_t>(0, in.next_vmm_growth_bytes));
+            const int64_t future_steps     = avail_for_future / eff_rate;
+            const int64_t total_steps      = future_steps + 1;
             int64_t future_work = 0;
             if (future_steps > 0) {
                 const int64_t room = INT64_MAX - in.evac_remaining_bytes;

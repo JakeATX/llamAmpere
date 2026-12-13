@@ -255,18 +255,22 @@ static void test_51072_floor_and_small_card_stage() {
         CHECK(out_ok.enable_admit_2hit);     // R3-M1: 2-hit admission preserved!
 
         // External VRAM pressure: free drops 200 MiB below eff_reserve (824 < 1024) -> budget = 1400 - 200 = 1200 MiB
-        // (4,800 strips = 76,800 cells, NOT 1200 - 400 = 800 MiB!).
+        // (4,800 strips = 76,800 cells, NOT 1200 - 400 = 800 MiB!). Match live slots to 1400 MiB (5600 * 256 KiB).
+        in.current_active_slots = 5600;
         in.free_vram_bytes = 824 * MiB;
         auto out_press = llama_kv_tier_step(in);
         CHECK(!out_press.budget_infeasible);
         CHECK(out_press.target_hot_units == 4800);
         CHECK(out_press.target_hot_cells == 76800);
 
-        // Severe external pressure pushing below 59,392-cell hard floor -> reject shrink (budget_infeasible=true)!
+        // Severe external pressure pushing below 59,392-cell hard floor (3,712 strips = 928 MiB):
+        // R4-H4 partial shrink clamps at the 59,392-cell hard floor AND reports budget_infeasible=true!
         in.free_vram_bytes = 400 * MiB; // headroom = -624 -> 1400 - 624 = 776 MiB < 928 MiB floor
         auto out_floor = llama_kv_tier_step(in);
         CHECK(out_floor.budget_infeasible);
-        CHECK(out_floor.target_hot_units == 0);
+        CHECK(out_floor.floor_clamped);
+        CHECK(out_floor.target_hot_units == 3712);
+        CHECK(out_floor.target_hot_cells == 59392);
     }
     // Completely infeasible budget (< 1 hot unit fits): cutover MUST be rejected cleanly!
     {
@@ -291,9 +295,10 @@ static void test_51072_floor_and_small_card_stage() {
     // QSA --kv-gpu-tokens ceiling override (R3-H6: valid ceiling >= floor succeeds; incompatible ceiling < floor is REJECTED!)
     {
         auto in = make_base_in(24576, 1100, 262144);
-        in.unit_cells        = 4;
-        in.vmm_mapped_bytes  = 2400 * MiB;
-        in.hot_ceiling_cells = 65536; // >= 51072 + 128 + 8192 = 59392 -> valid!
+        in.unit_cells            = 4;
+        in.unit_slot_bytes_total = 64 * 1024; // 4 cells * 16 KiB/cell (scaled from 16-cell 256 KiB strips)
+        in.vmm_mapped_bytes      = 2400 * MiB;
+        in.hot_ceiling_cells     = 65536; // >= 51072 + 128 + 8192 = 59392 -> valid!
         auto out = llama_kv_tier_step(in);
         CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
         CHECK(!out.budget_infeasible);
