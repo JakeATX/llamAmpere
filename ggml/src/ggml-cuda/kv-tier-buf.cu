@@ -1589,6 +1589,73 @@ static bool kv_tier_alloc_host_master(kv_tier_buffer * b, size_t total_bytes) {
     return true;
 }
 
+// Split any host<->device DMA copy touching `b->host_cpu` at KV_TIER_HOST_CHUNK (64 MiB)
+// boundaries when `b->chunked_pin` is active: CUDA's cudaMemcpy/cudaMemcpyAsync rejects
+// transfers that span across distinct cudaHostRegister() regions with cudaErrorInvalidValue.
+static void kv_tier_memcpy_host_chunked_async(
+        const kv_tier_buffer * b, void * dst, const void * src, size_t bytes,
+        cudaMemcpyKind kind, cudaStream_t stream) {
+    if (bytes == 0) {
+        return;
+    }
+    if (!b || !b->chunked_pin || !b->host_cpu || b->host_bytes == 0 ||
+            (kind != cudaMemcpyDeviceToHost && kind != cudaMemcpyHostToDevice)) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, kind, stream));
+        return;
+    }
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(b->host_cpu);
+    const uintptr_t host_addr = reinterpret_cast<uintptr_t>(kind == cudaMemcpyDeviceToHost ? dst : src);
+    if (host_addr < base_addr || host_addr - base_addr >= b->host_bytes) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, kind, stream));
+        return;
+    }
+    size_t host_off = size_t(host_addr - base_addr);
+    char       * cur_dst = static_cast<char *>(dst);
+    const char * cur_src = static_cast<const char *>(src);
+    size_t rem = bytes;
+    while (rem > 0) {
+        const size_t chunk_rem = KV_TIER_HOST_CHUNK - (host_off % KV_TIER_HOST_CHUNK);
+        const size_t step = std::min(rem, chunk_rem);
+        CUDA_CHECK(cudaMemcpyAsync(cur_dst, cur_src, step, kind, stream));
+        cur_dst  += step;
+        cur_src  += step;
+        host_off += step;
+        rem      -= step;
+    }
+}
+
+static void kv_tier_memcpy_host_chunked_sync(
+        const kv_tier_buffer * b, void * dst, const void * src, size_t bytes,
+        cudaMemcpyKind kind) {
+    if (bytes == 0) {
+        return;
+    }
+    if (!b || !b->chunked_pin || !b->host_cpu || b->host_bytes == 0 ||
+            (kind != cudaMemcpyDeviceToHost && kind != cudaMemcpyHostToDevice)) {
+        CUDA_CHECK(cudaMemcpy(dst, src, bytes, kind));
+        return;
+    }
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(b->host_cpu);
+    const uintptr_t host_addr = reinterpret_cast<uintptr_t>(kind == cudaMemcpyDeviceToHost ? dst : src);
+    if (host_addr < base_addr || host_addr - base_addr >= b->host_bytes) {
+        CUDA_CHECK(cudaMemcpy(dst, src, bytes, kind));
+        return;
+    }
+    size_t host_off = size_t(host_addr - base_addr);
+    char       * cur_dst = static_cast<char *>(dst);
+    const char * cur_src = static_cast<const char *>(src);
+    size_t rem = bytes;
+    while (rem > 0) {
+        const size_t chunk_rem = KV_TIER_HOST_CHUNK - (host_off % KV_TIER_HOST_CHUNK);
+        const size_t step = std::min(rem, chunk_rem);
+        CUDA_CHECK(cudaMemcpy(cur_dst, cur_src, step, kind));
+        cur_dst  += step;
+        cur_src  += step;
+        host_off += step;
+        rem      -= step;
+    }
+}
+
 // Carve one layer's GPU residency metadata from `base` (nullptr = compute size only). 256-byte aligned.
 static size_t kv_tier_meta_layout(kv_tier_tensor * e, uint32_t slots, uint32_t stage_units,
         const ggml_kv_tier_spec & spec, char * base) {
@@ -2014,7 +2081,7 @@ static void kv_tier_materialize_partial_records(
         const bool need_pull = !full_overwrite && ((r < e->host_valid.size() && e->host_valid[r] == 0) || dirty_vmm);
         if (need_pull) {
             if (r < vmm_mapped_rec_cap) {
-                CUDA_CHECK(cudaMemcpy(e->host_cpu + rec_lo, e->vmm_ptr + rec_lo, stride, cudaMemcpyDeviceToHost));
+                kv_tier_memcpy_host_chunked_sync(b, e->host_cpu + rec_lo, e->vmm_ptr + rec_lo, stride, cudaMemcpyDeviceToHost);
             } else {
                 std::memset(e->host_cpu + rec_lo, b->clear_val, stride);
             }
@@ -3118,10 +3185,11 @@ static void kv_tier_issue_ahead(ggml_backend_cuda_context & ctx, kv_tier_buffer 
             while (j + run < k && applied[1 + j + run] == applied[1 + j] + int32_t(run)) {
                 ++run;
             }
-            CUDA_CHECK(cudaMemcpyAsync(
+            kv_tier_memcpy_host_chunked_async(
+                    b,
                     next->map.base.stage + size_t(j) * stride,
                     next->host_cpu + size_t(applied[1 + j]) * stride,
-                    size_t(run) * stride, cudaMemcpyHostToDevice, b->stage_stream));
+                    size_t(run) * stride, cudaMemcpyHostToDevice, b->stage_stream);
             j += run;
         }
     } else {
@@ -3726,11 +3794,12 @@ bool ggml_backend_cuda_kv_tier_extend_stage2_vmm(
             while (run_end < g && e->host_valid[run_end] != 0) {
                 ++run_end;
             }
-            CUDA_CHECK(cudaMemcpyAsync(
+            kv_tier_memcpy_host_chunked_async(
+                    b,
                     e->vmm_ptr  + size_t(r) * stride,
                     e->host_cpu + size_t(r) * stride,
                     size_t(run_end - r) * stride,
-                    cudaMemcpyHostToDevice, b->copy_stream));
+                    cudaMemcpyHostToDevice, b->copy_stream);
             mirrored_any = true;
             r = run_end;
         }
@@ -4194,10 +4263,11 @@ bool ggml_backend_cuda_kv_tier_step_cutover(
                 while (idx + run_len < to_copy.size() && to_copy[idx + run_len] == run_start + run_len) {
                     ++run_len;
                 }
-                CUDA_CHECK(cudaMemcpyAsync(
+                kv_tier_memcpy_host_chunked_async(
+                        b,
                         e->host_cpu + size_t(run_start) * stride,
                         e->vmm_ptr  + size_t(run_start) * stride,
-                        size_t(run_len) * stride, cudaMemcpyDeviceToHost, b->copy_stream));
+                        size_t(run_len) * stride, cudaMemcpyDeviceToHost, b->copy_stream);
                 idx += run_len;
             }
         }
@@ -4260,10 +4330,11 @@ bool ggml_backend_cuda_kv_tier_step_cutover(
                 }
                 ++e->evac_cursor;
                 e->in_evac_queue[r] = 0;
-                CUDA_CHECK(cudaMemcpyAsync(
+                kv_tier_memcpy_host_chunked_async(
+                        b,
                         e->host_cpu + size_t(r) * stride,
                         e->vmm_ptr  + size_t(r) * stride,
-                        stride, cudaMemcpyDeviceToHost, b->copy_stream));
+                        stride, cudaMemcpyDeviceToHost, b->copy_stream);
                 final_copied.push_back({ e.get(), r });
                 copied_this_step   += stride;
                 b->evac_done_bytes += stride;

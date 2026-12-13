@@ -631,11 +631,34 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         // so sustained context growth finishes Stage 2 within bounded non-urgent quanta (hard 256 MiB/step ceiling).
         constexpr int64_t k_max_nonurgent_quantum = 256ll << 20;
         const int64_t base_quantum        = std::min<int64_t>(k_max_nonurgent_quantum, std::max<int64_t>(1ll << 20, in.quantum_bytes));
-        const int64_t s1_pace_target      = std::min<int64_t>(k_max_nonurgent_quantum, std::max<int64_t>(base_quantum, 128ll << 20));
         const int64_t peak_extra          = std::max<int64_t>(0, in.cutover_peak_extra_bytes);
         const int64_t eff_s1_growth       = std::max<int64_t>(in.next_vmm_growth_bytes, in.logical_growth_bytes);
+        // Upper bound on all remaining Stage 1 VMM growth to fill 100% of total_records (including per-layer
+        // 2 MiB VMM rounding). When the entire remaining KV cache fits inside `headroom` above `eff_reserve`,
+        // Stage 1 will never breach the reserve, so proactive growth/peak cutover must NOT trigger!
+        const int64_t n_l_s1  = std::max<int64_t>(1, int64_t(in.n_layers));
+        const int64_t page_s1 = std::max<int64_t>(1, in.vmm_page_bytes);
+        int64_t max_remaining_vmm = INT64_MAX;
+        if (in.total_records > 0 && in.record_bytes_total > 0 &&
+                in.total_records <= INT64_MAX / in.record_bytes_total &&
+                n_l_s1 <= INT64_MAX / page_s1) {
+            const int64_t raw_total   = in.total_records * in.record_bytes_total;
+            const int64_t vmm_round_0 = std::max<int64_t>(0, in.vmm_page_rounding_bytes);
+            const int64_t page_pad    = n_l_s1 * page_s1;
+            if (vmm_round_0 <= INT64_MAX - raw_total &&
+                    page_pad <= INT64_MAX - (raw_total + vmm_round_0)) {
+                const int64_t total_upper = raw_total + vmm_round_0 + page_pad;
+                const int64_t rem = std::max<int64_t>(0, total_upper - std::max<int64_t>(0, in.vmm_mapped_bytes));
+                max_remaining_vmm = std::max<int64_t>(std::max<int64_t>(0, in.next_vmm_growth_bytes), rem);
+            }
+        }
+        const bool full_cache_fits_stage1 = (in.free_vram_bytes >= 0) &&
+                (max_remaining_vmm < INT64_MAX) && (max_remaining_vmm <= headroom);
+        const int64_t s1_pace_target = (eff_s1_growth > (64ll << 20))
+                ? k_max_nonurgent_quantum
+                : std::min<int64_t>(k_max_nonurgent_quantum, std::max<int64_t>(base_quantum, 128ll << 20));
         int64_t repacked_runway = 0;
-        if (!in.in_place_codec && in.n_sealed_records > 0 && eff_s1_growth > 0) {
+        if (!full_cache_fits_stage1 && !in.in_place_codec && in.n_sealed_records > 0 && eff_s1_growth > 0) {
             const int64_t sealed_bytes = in.n_sealed_records * std::max<int64_t>(1, in.record_bytes_total);
             const int64_t eff_drain    = (eff_s1_growth < s1_pace_target)
                     ? (s1_pace_target - eff_s1_growth)
@@ -644,12 +667,13 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
             const int64_t growth_during_drain = (steps_to_drain > 0 && eff_s1_growth <= INT64_MAX / steps_to_drain)
                     ? (steps_to_drain * eff_s1_growth)
                     : (INT64_MAX / 4);
-            repacked_runway = std::max<int64_t>(eff_s1_growth * 4,
-                                                std::max<int64_t>(256ll << 20, growth_during_drain));
+            const int64_t raw_runway = std::max<int64_t>(eff_s1_growth * 4,
+                                                         std::max<int64_t>(256ll << 20, growth_during_drain));
+            repacked_runway = std::min<int64_t>(raw_runway, max_remaining_vmm);
         }
-        const bool proactive_growth = (in.free_vram_bytes >= 0) && (eff_s1_growth > 0) &&
+        const bool proactive_growth = !full_cache_fits_stage1 && (in.free_vram_bytes >= 0) && (eff_s1_growth > 0) &&
                                       (in.next_vmm_growth_bytes + peak_extra + repacked_runway > headroom);
-        const bool proactive_peak   = (in.free_vram_bytes >= 0) && (peak_extra > 0) &&
+        const bool proactive_peak   = !full_cache_fits_stage1 && (in.free_vram_bytes >= 0) && (peak_extra > 0) &&
                                       (peak_extra > headroom);
         // R4-H2 + M1-R3 + B1-R11: Explicit hot ceiling (e.g. QSA --kv-gpu-tokens) triggers Stage 1 -> Stage 2 cutover
         // strictly from projected logical records vs hot_ceiling_cells (never raw page-rounded physical VMM bytes,

@@ -2103,6 +2103,24 @@ static void test_default_on_and_qsa_floor() {
             CHECK(sb_out.target_hot_cells >= 20608);
             CHECK(sb_out.target_hot_cells <= 24448);
         }
+        // 6. Full-cache Stage 1 fit regression (live 200K Qwen 27B on 24 GB):
+        //    When 100% of remaining unmapped KV cache (~2.7 GiB) fits strictly inside headroom (5.3 GiB),
+        //    even with large repacked prefill growth (120 MiB/step), Stage 1 MUST stay full-VRAM (0 MiB pinned)!
+        {
+            auto fit = make_base_in(24576, 6348, 262144);
+            fit.in_place_codec           = false;
+            fit.n_layers                 = 16;
+            fit.total_records            = 2048;
+            fit.n_sealed_records         = 781;
+            fit.record_bytes_total       = 2208563; // ~2.106 MiB/record -> 4,313 MiB total
+            fit.vmm_mapped_bytes         = 1645 * MiB;
+            fit.next_vmm_growth_bytes    = 120 * MiB;
+            fit.logical_growth_bytes     = 120 * MiB;
+            fit.cutover_peak_extra_bytes = 256 * MiB;
+            auto fit_out = llama_kv_tier_step(fit);
+            CHECK(fit_out.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+            CHECK(fit_out.action == LLAMA_KV_TIER_ACT_NONE);
+        }
     }
 
     // M4-R2 + M4-R3 overflow regression: INT64_MAX keep/window MUST saturate cleanly in both sat_min_cells
@@ -2703,6 +2721,142 @@ static void test_cuda_kv_cache_state_restore(const cuda_tier_procs &) {
     printf("    PASS: test_cuda_kv_cache_state_restore\n");
 }
 
+// [B8] >64 MiB multi-chunk cudaHostRegister boundary regression (live 200K Qwen 27B cutover crash):
+// Exercises a >70 MiB kv_tier buffer (2x 64 MiB cudaHostRegister chunks when chunked_pin is active)
+// with records physically straddling the 64 MiB boundary:
+//   Phase 1: Stage 1 -> Stage 2 D2H evacuation across the 64 MiB boundary + Stage 3 readback +
+//            real production LSA-strip GPU UVA kernel resolve verifying every head's repacked bytes!
+//   Phase 2: Reset -> partial Stage 1 map (< boundary_rec) -> Stage 2 host writes across boundary ->
+//            extend_s2_vmm() H2D mirror across the exact 64 MiB boundary + direct device VMM readback!
+static void test_cuda_chunked_64m_boundary(const cuda_tier_procs & p) {
+    printf("[B8] >64 MiB chunked_pin (2x 64 MiB cudaHostRegister chunks) D2H/H2D/UVA boundary regression\n");
+    constexpr uint32_t n_records = 280; // 280 * 140,288 B = 39.28 MiB/layer -> 78.56 MiB total (> 64 MiB chunk!)
+    const uint32_t heads = 4;
+    const size_t stride = ggml_sj_kvarn_rec_bytes(256, 128, 4, 4) * heads; // 140,288 B production LSA 4/4 stride
+    const size_t head_rec = stride / heads;
+    const llama_kv_tier_spec spec = llama_kv_tier_spec_lsa_strip(heads, stride);
+
+    ggml_backend_buffer_type_t buft = p.get_buft(p.dev, &spec);
+    CHECK(buft != nullptr);
+    ggml_init_params gip = { ggml_tensor_overhead() * 8, nullptr, true };
+    ggml_context * ctx = ggml_init(gip);
+    ggml_tensor * t0 = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(n_records) * int64_t(stride));
+    ggml_tensor * t1 = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(n_records) * int64_t(stride));
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    CHECK(buf != nullptr);
+
+    // Layer 1 starts at align_up(n_records * stride, 256) (~39.28 MiB); byte 64 MiB falls inside Layer 1 at boundary_rec!
+    const size_t l1_off = (size_t(n_records) * stride + 255u) & ~size_t(255u);
+    const uint32_t boundary_rec = uint32_t(((size_t(64) << 20) - l1_off) / stride);
+    CHECK(boundary_rec > 2u && boundary_rec + 4u < n_records);
+
+    std::vector<uint8_t> rec_a(stride), rec_b(stride), rec_c(stride);
+    fill_deterministic(rec_a, 0x6401u);
+    fill_deterministic(rec_b, 0x6402u);
+    fill_deterministic(rec_c, 0x6403u);
+
+    // --- Phase 1: Full Stage 1 -> Stage 2 D2H evacuation + Stage 3 LSA-strip GPU UVA resolve ---
+    CHECK(p.map_groups(buf, n_records, nullptr));
+    ggml_backend_tensor_set(t1, rec_a.data(), size_t(boundary_rec - 1) * stride, stride);
+    ggml_backend_tensor_set(t1, rec_b.data(), size_t(boundary_rec)     * stride, stride);
+    ggml_backend_tensor_set(t1, rec_a.data(), size_t(boundary_rec + 1) * stride, stride);
+    ggml_backend_tensor_set(t0, rec_b.data(), size_t(10)               * stride, stride);
+
+    llama_kv_tier_cutover_params cp{};
+    cp.target_hot_units = 64;
+    cp.stage_units      = 16;
+    cp.sink_units       = 8;
+    cp.protect          = 1;
+    cp.admit_2hit       = false;
+    cp.n_sealed_records = n_records;
+    CHECK(p.begin(buf, &cp));
+
+    llama_kv_tier_stats st{};
+    CHECK(p.get_stats(buf, &st));
+    CHECK(st.stage == LLAMA_KV_TIER_STAGE2_CUTOVER);
+    CHECK(st.pinned_host_bytes > (size_t(64) << 20));
+    if (!st.chunked_pin) {
+        printf("    NOTE: chunked_pin unavailable on this platform/runtime (fell back to cudaHostAlloc); running boundary checks anyway\n");
+    }
+
+    // Drain ALL 78.6 MiB in 32 MiB quanta across the exact 64 MiB cudaHostRegister chunk boundary!
+    bool done = false;
+    int steps = 0;
+    while (!done && steps < 32) {
+        done = p.step(buf, size_t(32) << 20, n_records, false, nullptr);
+        ++steps;
+    }
+    CHECK(done);
+    CHECK(p.get_stats(buf, &st));
+    CHECK(st.stage == LLAMA_KV_TIER_STAGE3_HYBRID);
+
+    // Verify byte-exact host readback on BOTH sides of AND straddling the exact 64 MiB boundary!
+    std::vector<uint8_t> got(stride, 0);
+    ggml_backend_tensor_get(t1, got.data(), size_t(boundary_rec - 1) * stride, stride);
+    CHECK(std::memcmp(got.data(), rec_a.data(), stride) == 0);
+    ggml_backend_tensor_get(t1, got.data(), size_t(boundary_rec) * stride, stride);
+    CHECK(std::memcmp(got.data(), rec_b.data(), stride) == 0);
+    ggml_backend_tensor_get(t1, got.data(), size_t(boundary_rec + 1) * stride, stride);
+    CHECK(std::memcmp(got.data(), rec_a.data(), stride) == 0);
+
+    // Verify REAL production LSA-strip GPU UVA kernel resolve across the 64 MiB boundary for EVERY head!
+    const int32_t pick_units[3] = {
+        int32_t((boundary_rec - 1) * 8u + 1u),
+        int32_t(boundary_rec * 8u + 4u),
+        int32_t((boundary_rec + 1) * 8u + 7u),
+    };
+    int32_t tbl[3] = { -1, -1, -1 };
+    const size_t unit_bytes = size_t(spec.heads_local) * spec.unit_head_bytes;
+    std::vector<uint8_t> uout(3 * unit_bytes, 0);
+    CHECK(p.test_resolve(buf, t1, pick_units, nullptr, 3, tbl, uout.data(), unit_bytes));
+    const uint8_t * exp_recs[3] = { rec_a.data(), rec_b.data(), rec_a.data() };
+    for (int k = 0; k < 3; ++k) {
+        CHECK(tbl[k] >= 0); // Must resolve into device hot slot (never CPU fallback)!
+        const uint32_t sub = uint32_t(pick_units[k]) % 8u;
+        for (uint32_t h = 0; h < heads; ++h) {
+            const uint8_t * hsrc = exp_recs[k] + h * head_rec;
+            const uint8_t * ugot = uout.data() + size_t(k) * unit_bytes + size_t(h) * spec.unit_head_bytes;
+            constexpr size_t STRIP     = 2048;
+            constexpr size_t v_payload = 128 * 128; // 16384
+            constexpr size_t k_tok     = v_payload + 16384 + 4 * 256;
+            constexpr size_t v_scale   = k_tok + 2 * 128 + 2 * 256;
+            constexpr size_t v_zero    = v_scale + 2 * 128;
+            CHECK(std::memcmp(ugot,              hsrc + sub * STRIP,             STRIP) == 0);
+            CHECK(std::memcmp(ugot + STRIP,      hsrc + v_payload + sub * STRIP, STRIP) == 0);
+            CHECK(std::memcmp(ugot + 2 * STRIP,  hsrc + k_tok + sub * 32,        32)    == 0);
+            CHECK(std::memcmp(ugot + 2*STRIP+32, hsrc + v_scale + sub * 32,      32)    == 0);
+            CHECK(std::memcmp(ugot + 2*STRIP+64, hsrc + v_zero + sub * 32,       32)    == 0);
+        }
+    }
+
+    // --- Phase 2: Stage 2 H2D extend_s2_vmm() boundary splitting + direct device VMM verification ---
+    const uint32_t init_g = boundary_rec - 2u;
+    CHECK(p.reset(buf, init_g, nullptr));
+    llama_kv_tier_cutover_params cp2 = cp;
+    cp2.n_sealed_records = init_g;
+    CHECK(p.begin(buf, &cp2));
+    // Write authoritative host records spanning [boundary_rec - 1 .. boundary_rec + 1] while unmapped in VMM!
+    ggml_backend_tensor_set(t1, rec_c.data(), size_t(boundary_rec - 1) * stride, stride);
+    ggml_backend_tensor_set(t1, rec_b.data(), size_t(boundary_rec)     * stride, stride);
+    ggml_backend_tensor_set(t1, rec_c.data(), size_t(boundary_rec + 1) * stride, stride);
+    // Extend Stage 2 VMM across the exact 64 MiB host chunk boundary -> H2D mirror MUST split cleanly!
+    CHECK(p.extend_s2_vmm(buf, boundary_rec + 2u, nullptr));
+    // Independently read device-VMM directly (bypassing host_cpu!) to prove H2D bytes arrived bit-exact!
+    std::vector<uint8_t> vmm_got(stride, 0);
+    CHECK(p.test_read_vmm(buf, t1, boundary_rec - 1u, vmm_got.data(), stride));
+    CHECK(std::memcmp(vmm_got.data(), rec_c.data(), stride) == 0);
+    CHECK(p.test_read_vmm(buf, t1, boundary_rec,      vmm_got.data(), stride));
+    CHECK(std::memcmp(vmm_got.data(), rec_b.data(), stride) == 0);
+    CHECK(p.test_read_vmm(buf, t1, boundary_rec + 1u, vmm_got.data(), stride));
+    CHECK(std::memcmp(vmm_got.data(), rec_c.data(), stride) == 0);
+
+    CHECK(p.reset(buf, 8u, nullptr));
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    printf("    PASS: test_cuda_chunked_64m_boundary (host=%.1f MiB, chunked_pin=%d, boundary_rec=%u, steps=%d)\n",
+            double(st.pinned_host_bytes) / double(MiB), st.chunked_pin ? 1 : 0, boundary_rec, steps);
+}
+
 int main() {
     test_vram_band_and_hard_caps();
     test_stage1_triggers_and_hysteresis();
@@ -2722,6 +2876,7 @@ int main() {
         test_cuda_2card_meta_kv_tier(procs);
         test_cuda_ceiling_lifecycle(procs);
         test_cuda_kv_cache_state_restore(procs);
+        test_cuda_chunked_64m_boundary(procs);
     } else if (lstat == proc_load_status::MISSING_PROCS) {
         fprintf(stderr, "FAIL: CUDA VMM device present (%s) but required kv-tier proc registrations are missing!\n",
                 procs.dev ? ggml_backend_dev_name(procs.dev) : "unknown");
