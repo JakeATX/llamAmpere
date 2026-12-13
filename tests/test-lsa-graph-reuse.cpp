@@ -284,6 +284,7 @@ static int exercise_env(const std::string & dir, const std::string & mode) {
         setenv("LLAMA_LSA_ADAPT_FREE_MIB", "6000", 1);
         llama_lsa_adapt_init(&ctx_a, 262144, 131072, 1024 * MiB, 2048 * MiB, nullptr, 0);
         llama_lsa_adapt_init(&ctx_b, 262144, 65536,  1024 * MiB, 2048 * MiB, nullptr, 0);
+        int64_t pk_hi = -1;
         {
             llama_lsa_ctx_scope sc(&ctx_a);
             llama_lsa_adapt_begin_graph(false);
@@ -292,9 +293,10 @@ static int exercise_env(const std::string & dir, const std::string & mode) {
             assert(is_dense);
             assert(pk_dense == llama_lsa_adapt_eval(cfg, 32768, false));
 
-            int64_t pk_hi = -1; bool is_dense_hi = true;
+            bool is_dense_hi = true;
             assert(llama_lsa_adapt_peek(cfg, 160000, &pk_hi, &is_dense_hi));
             assert(!is_dense_hi);
+            assert(pk_hi > 51072);
             assert(pk_hi == llama_lsa_adapt_eval(cfg, 160000, false));
 
             // Simulate VRAM pressure drop -> begin_graph refreshes cached_free and peek sees smaller keep_lr
@@ -320,14 +322,27 @@ static int exercise_env(const std::string & dir, const std::string & mode) {
             assert(!llama_lsa_reuse_step_ok(cfg, st));
         }
         {
-            // Independent ctx_b must keep its own resident_tokens (65536) and not collide with ctx_a
+            // Independent ctx_b must keep its own resident_tokens (65536 -> 51072 floor) and not collide with ctx_a
             setenv("LLAMA_LSA_ADAPT_FREE_MIB", "6000", 1);
             llama_lsa_ctx_scope sc(&ctx_b);
             llama_lsa_adapt_begin_graph(false);
             int64_t pk_b = -1; bool is_dense_b = true;
             assert(llama_lsa_adapt_peek(cfg, 160000, &pk_b, &is_dense_b));
             assert(!is_dense_b);
+            assert(pk_b == 51072);
+            assert(pk_b < pk_hi);
             assert(pk_b == llama_lsa_adapt_eval(cfg, 160000, false));
+        }
+        {
+            // Switch back to ctx_a at high VRAM and verify it restores its distinct high-VRAM keep
+            setenv("LLAMA_LSA_ADAPT_FREE_MIB", "6000", 1);
+            llama_lsa_ctx_scope sc(&ctx_a);
+            llama_lsa_adapt_begin_graph(false);
+            int64_t pk_a2 = -1; bool is_dense_a2 = true;
+            assert(llama_lsa_adapt_peek(cfg, 160000, &pk_a2, &is_dense_a2));
+            assert(!is_dense_a2);
+            assert(pk_a2 == pk_hi);
+            assert(pk_a2 == llama_lsa_adapt_eval(cfg, 160000, false));
         }
         llama_lsa_ctx_forget(&ctx_a);
         llama_lsa_ctx_forget(&ctx_b);

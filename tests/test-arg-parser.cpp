@@ -335,6 +335,9 @@ static void test(void) {
             common_params cp16;
             cp16.card_preset = "16qwen4";
             assert(common_is_small_card_preset_or_gpu(cp16));
+            common_params cp16d;
+            cp16d.card_preset = "16dense";
+            assert(!common_is_small_card_preset_or_gpu(cp16d));
             auto has_env = [](const common_card_preset & p, const char * k, const char * v) {
                 for (const auto & kv : p.env) {
                     if (kv.first == k && (v == nullptr || kv.second == v)) { return true; }

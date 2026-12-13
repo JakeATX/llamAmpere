@@ -1585,7 +1585,7 @@ bool common_is_small_card_preset_or_gpu(const common_params & params) {
         return string_starts_with(params.card_preset, "8") ||
                string_starts_with(params.card_preset, "10") ||
                string_starts_with(params.card_preset, "12") ||
-               string_starts_with(params.card_preset, "16");
+               string_starts_with(params.card_preset, "16qwen4");
     }
     if (params.no_kv_offload || params.n_gpu_layers == 0) {
         return false;
