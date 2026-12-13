@@ -1409,13 +1409,45 @@ llama_kv_cache::llama_kv_cache(
                     }
                     if (eligible) {
                         if (auto * tbuft = llama_kv_tier_get_buffer_type(dev_tier, spec)) {
+                            // R4-H2: Validate nonzero QSA --kv-gpu-tokens ceiling against sink+tail, indexer_top_k,
+                            // AND LLAMA_KV_TIER_FLOOR_CELLS BEFORE changing body_ctx (never silently collapse to 0 = unlimited!).
+                            bool    has_ceil   = false;
+                            int64_t ceil_cells = 0;
+                            if (is_qsa && sj_kvarn.resident_cells > 0) {
+                                const uint64_t exact_cells64 = uint64_t(sj_kvarn.sink) + std::max(sj_kvarn.tail, sj_kvarn.tail_max);
+                                if (sj_kvarn.resident_cells < exact_cells64 + sj_kvarn.group) {
+                                    throw std::runtime_error(format("--kv-gpu-tokens must be at least %" PRIu64 " cells for this sink and tail",
+                                            exact_cells64 + sj_kvarn.group));
+                                }
+                                const uint64_t avail_body_cells = uint64_t(sj_kvarn.resident_cells) - exact_cells64;
+                                const uint64_t avail_pages      = avail_body_cells / 4; // floor division!
+                                const uint64_t min_pages        = hparams.indexer_top_k > 0
+                                        ? 8 * ((uint64_t(hparams.indexer_top_k) + 3) / 4 + 1) : 0;
+                                if (sj_kvarn.sink % 4 != 0 || avail_pages < min_pages) {
+                                    throw std::runtime_error(format(
+                                            "LLAMA_KV_TIER QSA: --kv-gpu-tokens=%u leaves %" PRIu64 " body pages (sink+tail=%" PRIu64 "), "
+                                            "below minimum %" PRIu64 " pages for top_k=%u",
+                                            sj_kvarn.resident_cells, avail_pages, exact_cells64, min_pages, hparams.indexer_top_k));
+                                }
+                                const uint64_t total_body_cells = uint64_t(sj_kvarn_n_groups) * uint64_t(sj_kvarn.group);
+                                const uint64_t total_body_pages = total_body_cells / 4;
+                                const uint64_t kv_tot_cells     = uint64_t(sj_kvarn.sink) + total_body_cells;
+                                const uint64_t floor_cells_cfg  = uint64_t(std::max<int64_t>(0, llama_kv_tier_cfg().floor_cells));
+                                const uint64_t min_cells        = std::min<uint64_t>(kv_tot_cells, floor_cells_cfg + exact_cells64);
+                                const uint64_t tier_min_pages   = total_body_pages > 0
+                                        ? std::max<uint64_t>(1, std::min<uint64_t>(total_body_pages, (min_cells + 3) / 4)) : 0;
+                                if (tier_min_pages > 0 && avail_pages < tier_min_pages) {
+                                    throw std::runtime_error(format(
+                                            "LLAMA_KV_TIER QSA: --kv-gpu-tokens=%u leaves %" PRIu64 " body pages (after sink+tail=%" PRIu64 "), "
+                                            "below LLAMA_KV_TIER_FLOOR_CELLS minimum (%" PRIu64 " pages); raise --kv-gpu-tokens, "
+                                            "set --kv-gpu-tokens 0 for dynamic auto-cutover, or lower LLAMA_KV_TIER_FLOOR_CELLS",
+                                            sj_kvarn.resident_cells, avail_pages, exact_cells64, tier_min_pages));
+                                }
+                                has_ceil   = true;
+                                ceil_cells = int64_t(avail_body_cells);
+                            }
                             body_ctx = ctx_for_buft(tbuft);
-                            // R3-H6: Deduct permanent on-card sink + tail cells from --kv-gpu-tokens ceiling,
-                            // matching legacy QSA accounting!
-                            const uint64_t exact_cells64 = uint64_t(sj_kvarn.sink) + std::max(sj_kvarn.tail, sj_kvarn.tail_max);
-                            const int64_t ceil_cells = (is_qsa && sj_kvarn.resident_cells > exact_cells64)
-                                    ? int64_t(sj_kvarn.resident_cells - exact_cells64) : 0;
-                            kv_tier_pending[tbuft] = { dev_tier, spec, ceil_cells };
+                            kv_tier_pending[tbuft] = { dev_tier, spec, ceil_cells, has_ceil };
                         }
                     }
                 }
@@ -3905,7 +3937,7 @@ void llama_kv_cache::kv_tier_init() {
     const uint32_t init_groups = kv_tier_boot_groups();
     for (const auto & [buf, info] : by_buf) {
         kv_tier.attach(info.first.dev, buf, info.first.spec, info.second, sj_kvarn_n_groups,
-                init_groups, info.first.hot_ceiling_cells);
+                init_groups, info.first.hot_ceiling_cells, info.first.has_hot_ceiling);
     }
 }
 
@@ -3914,6 +3946,17 @@ bool llama_kv_cache::kv_tier_require_groups(uint32_t g) {
         return true;
     }
     return kv_tier.ensure_groups(std::min(g, sj_kvarn_n_groups), kv_tier_be);
+}
+
+bool llama_kv_cache::kv_tier_prepare_restore(uint32_t n_rec) {
+    if (!kv_tier.active() || n_rec == 0) {
+        return true;
+    }
+    const int64_t kv_size_cells = int64_t(sj_kvarn.sink) + int64_t(sj_kvarn_n_groups) * int64_t(sj_kvarn.group);
+    const int64_t n_kv_cells    = int64_t(sj_kvarn.sink) + int64_t(n_rec) * int64_t(sj_kvarn.group);
+    const int64_t sinks_cells   = int64_t(sj_kvarn.sink);
+    const int64_t window_cells  = int64_t(std::max(sj_kvarn.tail, sj_kvarn.tail_max));
+    return kv_tier.prepare_restore(n_rec, kv_size_cells, n_kv_cells, sinks_cells, window_cells, kv_tier_be);
 }
 
 bool llama_kv_cache::kv_tier_evaluate_live(uint32_t min_groups_needed) {
@@ -8962,6 +9005,11 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
             }
         }
         v_heads[strm] = n;
+        // R4-H5: Plan restore residency BEFORE allocating paged records or reading checkpoint body so a
+        // full hybrid checkpoint larger than Stage 1 capacity directly initializes Stage 3 host-backed storage!
+        if (n_rec > 0 && kv_tier.active() && !kv_tier_prepare_restore(n_rec)) {
+            throw std::runtime_error("KV-tier: cannot prepare Stage 1/3 backing for " + std::to_string(n_rec) + " restored records");
+        }
         if (sj_kvarn_paged && !sj_kvarn_alloc_groups(strm, 0, n_rec)) {
             throw std::runtime_error("SJ-KVaRN cache: the shared record pool has no room for " + std::to_string(n_rec) + " sealed groups");
         }

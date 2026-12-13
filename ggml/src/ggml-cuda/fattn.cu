@@ -23,6 +23,7 @@
 #include "fattn-i8qk.cuh"
 #include "convert.cuh"
 #include "kv-stream-span-tuner.h"
+#include "kv-tier-buf.cuh"
 #include "inkattn.cuh"
 #include "fattn-q8-tc.cuh"
 #include "inkattn-rag.cuh"
@@ -5521,6 +5522,13 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_sj_kvarn_rot_unfused(ctx, dst, ggml_cuda_flash_attn_ext);
             return;
         }
+        // R4-M5: Trigger generalized Stage 3 ahead-staging after EVERY SJ-KVaRN decode attention
+        // (128-cell low-bit pages, 16-cell scalar strips, and 4-cell QSA pages)!
+        struct kv_tier_ahead_scope {
+            ggml_backend_cuda_context & ctx;
+            const ggml_tensor * dst;
+            ~kv_tier_ahead_scope() { ggml_cuda_kv_tier_page_ahead(ctx, dst); }
+        } kv_tier_ahead_guard{ctx, dst};
         ggml_cuda_qsa_clock_prepare(ctx, dst);
         // 4/4 token-axis trellis4 body (I16 under an explicit nonzero GGML_SJKVARN_TRELLIS_TOKENS; the low-bit token-axis default does not apply to 4/4): the low-bit tile loader
         if (ggml_get_op_params_i32(dst,5) != ((4 << 8) | 4) || (ggml_get_op_params_i32(dst,7) == GGML_TYPE_I16 && ggml_sj_kvarn::trellis3::tokens4())) {

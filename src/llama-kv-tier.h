@@ -219,6 +219,8 @@ struct llama_kv_tier_step_in {
     int64_t  stage_max_units             = 4096;
     int64_t  vmm_mapped_bytes            = 0; // currently mapped VMM bytes on this card
     uint32_t current_active_slots        = 0; // live Stage 3 active hot slots per layer (for M1 policy preservation)
+    uint32_t n_layers                    = 1; // tiered layers on this physical card (for R4-H4 page-aligned shrink)
+    int64_t  vmm_page_bytes              = 2ll << 20; // physical VMM page granularity (2 MiB)
     bool     in_place_codec              = false; // true for 128-cell low-bit (seals go directly to host_dev in Stage 2)
 
     // Sparsity / floor / multi-user policy
@@ -226,7 +228,8 @@ struct llama_kv_tier_step_in {
     int64_t  window_cells                = 8192;
     int64_t  keep_floor_cells            = 51072; // hard 51,072-cell floor (LLAMA_KV_TIER_FLOOR_CELLS)
     int64_t  keep_cur_cells              = 0;     // current LSA/QSA sparse keep cells (0 = keep_floor_cells)
-    int64_t  hot_ceiling_cells           = 0;     // optional ceiling override (e.g., QSA --kv-gpu-tokens)
+    int64_t  hot_ceiling_cells           = 0;     // optional ceiling override (e.g., QSA --kv-gpu-tokens minus sink+tail)
+    bool     has_hot_ceiling             = false; // R4-H2: true when an explicit ceiling was requested (distinguishes <=0 exhausted from unlimited)
     uint32_t n_active_streams            = 1;     // drives protect = max(1, n_active_streams)
 
     // Stage 2 evacuation progress
@@ -293,6 +296,30 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
             : (std::max<int64_t>(0, in.total_records) * std::max<int64_t>(0, in.record_bytes_total));
     out.planned_pinned_bytes    = planned_pin;
 
+    const int64_t  sinks      = std::max<int64_t>(0, in.sinks_cells);
+    const int64_t  window     = std::max<int64_t>(0, in.window_cells);
+    const int64_t  keep_floor = std::max<int64_t>(0, in.keep_floor_cells);
+    const int64_t  min_cells  = std::min(kv_cells, keep_floor + sinks + window);
+    const int64_t  effective_min_global = total_units > 0
+            ? std::max<int64_t>(1, std::min(total_units, (min_cells + int64_t(unit_cells) - 1) / int64_t(unit_cells)))
+            : 0;
+    // R4-H2: Preserve distinction between unspecified (0, !has_hot_ceiling) and exhausted (<= 0 with has_hot_ceiling or < 0),
+    // and round available ceiling pages DOWN (floor division) so ceilings never exceed requested budget!
+    const bool    ceiling_active = in.has_hot_ceiling || (in.hot_ceiling_cells != 0);
+    const int64_t max_ceil_units = (ceiling_active && in.hot_ceiling_cells > 0)
+            ? (in.hot_ceiling_cells / int64_t(unit_cells))
+            : 0;
+    if (ceiling_active && total_units > 0 && (max_ceil_units < 1 || max_ceil_units < effective_min_global)) {
+        out.budget_infeasible = true;
+        out.floor_clamped     = true;
+        out.target_hot_units  = 0;
+        out.target_hot_cells  = 0;
+        out.stage_units       = 0;
+        out.action            = LLAMA_KV_TIER_ACT_NONE;
+        out.why               = "explicit hot_ceiling_cells is incompatible with hard cell floor";
+        return out;
+    }
+
     // Helper: compute target hot-pool slots (S_target) and generalized shared staging buffer size.
     // R2-H5: Separate initial Stage 1->2 budgeting (which must pay for new meta_pool + stage_buf) from
     // Stage 3 live resizing (where meta_pool and stage_buf are ALREADY deducted from free_vram_bytes!).
@@ -302,34 +329,20 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
             out.target_hot_cells = 0;
             return;
         }
-        const int64_t sinks      = std::max<int64_t>(0, in.sinks_cells);
-        const int64_t window     = std::max<int64_t>(0, in.window_cells);
-        const int64_t keep_floor = std::max<int64_t>(0, in.keep_floor_cells);
-        const int64_t keep_cur   = in.keep_cur_cells > 0 ? std::max(keep_floor, in.keep_cur_cells) : keep_floor;
+        const int64_t keep_cur = in.keep_cur_cells > 0 ? std::max(keep_floor, in.keep_cur_cells) : keep_floor;
 
         // One-step read set (cells): sinks + window + current sparse keep (capped to kv_cells)
         const int64_t one_step_cells  = std::min(kv_cells, sinks + window + keep_cur);
-        const int64_t one_step_units  = std::min(total_units, (one_step_cells + unit_cells - 1) / unit_cells);
+        const int64_t one_step_units  = std::min(total_units, (one_step_cells + int64_t(unit_cells) - 1) / int64_t(unit_cells));
         const int64_t safe_read_units = std::min(total_units, (int64_t) std::ceil(1.25 * double(one_step_units)));
 
-        // Hard cell floor: max(keep_floor + sinks + window) clamped only to total_units (R3-H6: NEVER lowered by ceiling!).
-        const int64_t min_cells     = std::min(kv_cells, keep_floor + sinks + window);
-        const int64_t s_min_units   = std::max<int64_t>(1, std::min(total_units, (min_cells + unit_cells - 1) / unit_cells));
-        const int64_t effective_min = s_min_units;
+        // Hard cell floor: max(keep_floor + sinks + window) clamped only to total_units (NEVER lowered by ceiling!).
+        const int64_t effective_min = effective_min_global;
 
-        // Apply optional explicit hot-cell ceiling (e.g., QSA --kv-gpu-tokens minus permanent sink/tail residency).
-        // R3-H6: Reject incompatible floor/ceiling configurations explicitly instead of silently lowering the floor!
+        // Apply optional explicit hot-cell ceiling (floor-rounded pages, already validated >= effective_min above).
         int64_t max_allowed_units = total_units;
-        if (in.hot_ceiling_cells > 0) {
-            max_allowed_units = std::min(max_allowed_units, std::max<int64_t>(1, (in.hot_ceiling_cells + unit_cells - 1) / unit_cells));
-            if (max_allowed_units < effective_min) {
-                out.budget_infeasible = true;
-                out.floor_clamped     = true;
-                out.target_hot_units  = 0;
-                out.target_hot_cells  = 0;
-                out.stage_units       = 0;
-                return;
-            }
+        if (ceiling_active) {
+            max_allowed_units = std::min(max_allowed_units, max_ceil_units);
         }
 
         const int64_t headroom = in.free_vram_bytes >= 0
@@ -350,25 +363,36 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
                 out.budget_infeasible = false;
                 return;
             }
-            const int64_t vram_for_slots = std::max<int64_t>(0,
-                    in.vmm_mapped_bytes + headroom - std::max<int64_t>(0, in.vmm_page_rounding_bytes));
-            const int64_t budget_units   = vram_for_slots / in.unit_slot_bytes_total;
-            if (budget_units < effective_min) {
-                // R2-H3: Never shrink below the 51,072-cell hard floor!
+            // R4-H4: Derive page-aligned target directly from required physical reclamation!
+            // If full deficit cannot be satisfied, still shrink as far as effective_min permits AND report remaining deficit!
+            const int64_t deficit_bytes = -headroom;
+            const int64_t n_l           = std::max<int64_t>(1, int64_t(in.n_layers));
+            const int64_t page          = std::max<int64_t>(1, in.vmm_page_bytes);
+            const int64_t layer_u_bytes = std::max<int64_t>(1, in.unit_slot_bytes_total / n_l);
+            const int64_t cur_pages     = (live_slots * layer_u_bytes + page - 1) / page;
+            const int64_t min_pages     = (effective_min * layer_u_bytes + page - 1) / page;
+            const int64_t need_reclaim  = (deficit_bytes + page * n_l - 1) / (page * n_l);
+            const int64_t target_pages  = std::max(min_pages, cur_pages - need_reclaim);
+            const int64_t slots_in_tgt  = (target_pages * page) / layer_u_bytes;
+            int64_t s_target            = std::max(effective_min, std::min(max_allowed_units, std::min(live_slots, slots_in_tgt)));
+            const int64_t new_pages     = (s_target * layer_u_bytes + page - 1) / page;
+            const int64_t reclaimed     = std::max<int64_t>(0, cur_pages - new_pages) * page * n_l;
+
+            if (reclaimed < deficit_bytes) {
                 out.budget_infeasible = true;
                 out.floor_clamped     = true;
-                out.target_hot_units  = 0;
-                out.target_hot_cells  = 0;
-                return;
             }
-            int64_t s_target = std::min(max_allowed_units, budget_units);
             if (s_target <= effective_min) {
-                s_target          = effective_min;
                 out.floor_clamped = true;
             }
-            out.target_hot_units  = uint32_t(std::min<int64_t>(INT32_MAX, s_target));
-            out.target_hot_cells  = int64_t(out.target_hot_units) * int64_t(unit_cells);
-            out.enable_admit_2hit = (s_target < safe_read_units);
+            if (s_target < live_slots && new_pages < cur_pages) {
+                out.target_hot_units  = uint32_t(std::min<int64_t>(INT32_MAX, s_target));
+                out.target_hot_cells  = int64_t(out.target_hot_units) * int64_t(unit_cells);
+                out.enable_admit_2hit = (s_target < safe_read_units);
+            } else {
+                out.target_hot_units  = 0;
+                out.target_hot_cells  = 0;
+            }
             return;
         }
 
@@ -418,9 +442,10 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
                 if (s_target == effective_min) {
                     out.floor_clamped = true;
                 }
-                out.enable_admit_2hit = true;
             }
         }
+        // R4-M3: Enable 2-hit admission whenever s_target < safe_read_units even if stage_u == 0!
+        out.enable_admit_2hit = (s_target < safe_read_units);
 
         out.target_hot_units = uint32_t(std::min<int64_t>(INT32_MAX, std::max<int64_t>(effective_min, s_target)));
         out.target_hot_cells = int64_t(out.target_hot_units) * int64_t(unit_cells);
@@ -429,7 +454,7 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
 
     char buf[512];
 
-    // 3. Stage 1 (Full-VRAM): monitor reactive VRAM pressure + proactive growth & cutover-peak projection
+    // 3. Stage 1 (Full-VRAM): monitor reactive VRAM pressure, proactive growth, cutover peak, and explicit ceiling
     if (in.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM) {
         const int64_t hyst = std::max<int64_t>(0, in.hysteresis_bytes);
         const int64_t trigger_line = eff_reserve <= INT64_MAX - hyst ? eff_reserve + hyst : INT64_MAX;
@@ -441,7 +466,13 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
                                       (in.next_vmm_growth_bytes + peak_extra > headroom);
         const bool proactive_peak   = (in.free_vram_bytes >= 0) && (peak_extra > 0) &&
                                       (peak_extra > headroom);
-        const bool proactive = proactive_growth || proactive_peak;
+        // R4-H2: Explicit hot ceiling (e.g. QSA --kv-gpu-tokens) also triggers Stage 1 -> Stage 2 cutover
+        // when Stage 1 VMM residency + requested growth would exceed the ceiling!
+        const int64_t ceiling_vmm_bytes = (ceiling_active && in.unit_slot_bytes_total > 0)
+                ? (max_ceil_units * in.unit_slot_bytes_total) : 0;
+        const bool ceiling_exceeded = ceiling_active && ceiling_vmm_bytes > 0 &&
+                                      ((in.vmm_mapped_bytes + std::max<int64_t>(0, in.next_vmm_growth_bytes)) > ceiling_vmm_bytes);
+        const bool proactive = proactive_growth || proactive_peak || ceiling_exceeded;
 
         if (!reactive && !proactive) {
             out.next_stage = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
@@ -582,6 +613,7 @@ public:
         int64_t               baseline_free     = -1;
         int64_t               total_vram        = 0;
         int64_t               hot_ceiling_cells = 0;
+        bool                  has_hot_ceiling   = false;
         int64_t               pinned_committed  = 0;
         bool                  host_veto_warned  = false;
     };
@@ -601,7 +633,7 @@ public:
 
     void attach(ggml_backend_device * dev, ggml_backend_buffer * buf,
             const llama_kv_tier_spec & spec, uint32_t n_layers, uint32_t total_records,
-            uint32_t initial_groups, int64_t hot_ceiling_cells = 0);
+            uint32_t initial_groups, int64_t hot_ceiling_cells = 0, bool has_hot_ceiling = false);
 
     // M1: Associate each physical CUDA device with its owning ggml_backend for stream-scoped sync.
     void bind_backend(ggml_backend_device * dev, ggml_backend * be);
@@ -616,6 +648,11 @@ public:
     // B2: Allocation-time / seal-time backstop: verifies every Stage 1 buffer has at least `groups_needed` mapped
     // (or is in Stage 2/3 with host_dev backing). Returns false if mapping fails!
     bool ensure_groups(uint32_t groups_needed, ggml_backend * fallback_be = nullptr);
+
+    // R4-H5: Plan restore residency BEFORE reading checkpoint body records: if `n_rec` fits in Stage 1,
+    // stays in Stage 1; if `n_rec` exceeds Stage 1 capacity, directly initializes Stage 3 host-backed storage!
+    bool prepare_restore(uint32_t n_rec, int64_t kv_size_cells, int64_t n_kv_cells,
+            int64_t sinks_cells, int64_t window_cells, ggml_backend * fallback_be = nullptr);
 
     // Called on llama_kv_cache::clear() to cleanly reset Stage 3/2 -> Stage 1 and free pinned RAM.
     // Returns false if restoring Stage 1 boot mapping failed (surviving mapped prefix is still accurately tracked).

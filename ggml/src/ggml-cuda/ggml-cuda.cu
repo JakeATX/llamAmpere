@@ -24626,7 +24626,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     uint64_t graph_key = 0;
 
 #ifdef USE_CUDA_GRAPH
-    if (!cuda_ctx->scratch_borrowed && !ggml_cuda_graph_rows_reject(cgraph)) {   // a rejected batch runs eagerly, as when borrowed
+    if (!cuda_ctx->scratch_borrowed && !ggml_cuda_graph_rows_reject(cgraph) &&
+        !ggml_cuda_kv_tier_bypass_graph(cuda_ctx->device, cgraph)) {   // a rejected batch or repacked Stage 2 runs eagerly
         graph_key = ggml_cuda_graph_get_key(cgraph);
 
         ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
@@ -27695,6 +27696,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_kv_tier_test_paged_scores") == 0) {
         return (void *) ggml_backend_cuda_kv_tier_test_paged_scores;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_test_two_ctx_join") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_test_two_ctx_join;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_tier_test_ahead_reseal") == 0) {
+        return (void *) ggml_backend_cuda_kv_tier_test_ahead_reseal;
     }
     if (strcmp(name, "ggml_cuda_kv_tier_body") == 0) {
         return (void *) ggml_cuda_kv_tier_body;

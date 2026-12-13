@@ -52,6 +52,11 @@ struct ggml_cuda_tiered_map {
     uint32_t              * seen_unit;       // [total_units] 2-hit admission filter last-seen epoch
     uint32_t              * evac_valid;      // [records] 1 once record has valid pinned-host backing
     uint32_t              * evac_dirty;      // [records] 1 if Stage 2 repacked VMM record was resealed after D2H
+    uint32_t              * rec_gen;         // [records] R4-H1: incremented on every seal/write to invalidate stale DMA ahead
+    int32_t               * ahead_mirror_dev;  // [stage_n + 1] mapped pinned host mirror of staged units (written in assign_clock)
+    int32_t               * ahead_applied_dev; // [stage_n + 1] mapped pinned host list of DMA-ahead units
+    uint32_t              * ahead_snap_gen;    // [stage_n] device snapshot of rec_gen[] taken on ctx.stream() before ahead fork
+    int32_t               * ahead_ctl_dev;     // [2] mapped pinned host control: [0]=armed, [1]=done_seq
 };
 
 static_assert(offsetof(ggml_cuda_tiered_map, base) == 0,
@@ -115,9 +120,10 @@ const char *    ggml_cuda_kv_tier_body(const ggml_tensor * body);
 uint8_t *       ggml_cuda_kv_tier_seal_output(const ggml_tensor * dst);
 const int32_t * ggml_cuda_kv_tier_table(const ggml_tensor * body, uint32_t * records);
 
-// Graph-capture generation tracking (single bump at Stage 1 -> Stage 2/3 transition).
+// Graph-capture generation tracking (single bump at Stage 1 -> Stage 2/3 transition for all codecs).
 uint64_t ggml_cuda_kv_tier_generation();
 bool     ggml_cuda_kv_tier_graph_matches(const void * graph_ptr, const void * instance_ptr, bool update);
+bool     ggml_cuda_kv_tier_bypass_graph(int device, const ggml_cgraph * cgraph);
 
 // Kernel hooks called from attention / seal / selector paths (immediate host no-ops in Stage 1).
 void ggml_cuda_kv_tier_prepare_qsa(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
@@ -130,6 +136,9 @@ void ggml_cuda_kv_tier_join(ggml_backend_cuda_context & ctx, const ggml_tensor *
 void ggml_cuda_kv_tier_refresh(ggml_backend_cuda_context & ctx, const ggml_tensor * body);
 void ggml_cuda_kv_tier_page_ahead(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 void ggml_cuda_kv_tier_graph_begin(ggml_backend_cuda_context & ctx);
+bool ggml_cuda_kv_tier_ahead_cut_at(const ggml_cgraph * cgraph, int i);
+void ggml_cuda_kv_tier_ahead_replay_cut(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph,
+        const int * cuts, int n_cuts, int c);
 
 // Importance score plug-in: bind/unbind LSA unit-LSE or QSA indexer_score tensor to a tiered body.
 // Paged caches ingest scores inside prepare_* using the scheduler-managed device-local descriptor.
@@ -180,3 +189,12 @@ bool ggml_backend_cuda_kv_tier_test_paged_scores(ggml_backend_buffer_t buf, cons
         const int32_t * logical_to_phys, uint32_t n_groups, const float * scores_host,
         uint32_t n_score_units, uint32_t score_unit_cells, uint32_t sink_cells,
         uint16_t * out_unit_imp, uint32_t n_out_units);
+// 6. Two-context concurrent join isolation regression test (R4-B1).
+bool ggml_backend_cuda_kv_tier_test_two_ctx_join(ggml_backend_buffer_t buf, const ggml_tensor * tensor,
+        const int32_t * unit_ids_host, uint32_t n_units,
+        int32_t * out_table_entries, void * out_unit_bytes, size_t out_unit_stride);
+// 7. DMA stage-ahead reseal invalidation regression test (R4-H1).
+bool ggml_backend_cuda_kv_tier_test_ahead_reseal(ggml_backend_buffer_t buf,
+        const ggml_tensor * tensor_l0, const ggml_tensor * tensor_l1,
+        uint32_t target_unit, const void * new_record_bytes,
+        int32_t * out_table_entry, void * out_unit_bytes, size_t out_unit_stride);

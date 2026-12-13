@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -358,6 +359,78 @@ static void test_stage2_quanta_stage3_protect_and_reset() {
         auto out = llama_kv_tier_step(in);
         CHECK(out.action == LLAMA_KV_TIER_ACT_FALLBACK_STATIC);
     }
+    // R4-H2: Exhausted QSA ceiling (has_hot_ceiling=true, hot_ceiling_cells=0) MUST be rejected, never unlimited!
+    {
+        auto in = make_base_in(24576, 8000, 131072);
+        in.unit_cells        = 4;
+        in.has_hot_ceiling   = true;
+        in.hot_ceiling_cells = 0;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.budget_infeasible);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_NONE);
+    }
+    // R4-H2: Floor division on ceiling (51071 cells / 4 = 12767 pages < 12768 min pages -> rejected!)
+    {
+        auto in = make_base_in(24576, 8000, 131072);
+        in.unit_cells        = 4;
+        in.sinks_cells       = 0;
+        in.window_cells      = 0;
+        in.keep_floor_cells  = 51072; // 12768 pages
+        in.has_hot_ceiling   = true;
+        in.hot_ceiling_cells = 51071; // floor(51071/4) = 12767 < 12768!
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.budget_infeasible);
+        CHECK(out.floor_clamped);
+    }
+    // R4-H2: Explicit valid ceiling triggers Stage 1 -> Stage 2 cutover even when free VRAM is plentiful!
+    {
+        auto in = make_base_in(24576, 12000, 131072); // plenty of free VRAM (12 GiB >> 1.25 GiB trigger)
+        in.sinks_cells           = 0;
+        in.window_cells          = 0;
+        in.keep_floor_cells      = 51072;
+        in.has_hot_ceiling       = true;
+        in.hot_ceiling_cells     = 65536; // 512 units of 128 cells
+        in.vmm_mapped_bytes      = 512 * in.unit_slot_bytes_total;
+        in.next_vmm_growth_bytes = 128 * in.unit_slot_bytes_total; // exceeds 65536-cell ceiling!
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(out.target_hot_cells <= 65536);
+    }
+    // R4-H4: Stage 3 small-deficit page-boundary shrink AND large-deficit partial shrink down to floor!
+    {
+        auto in = make_base_in(24576, 1024, 131072);
+        in.stage                 = LLAMA_KV_TIER_STAGE3_HYBRID;
+        in.n_layers              = 1;
+        in.vmm_page_bytes        = 2ll << 20;
+        in.unit_cells            = 128;
+        in.unit_slot_bytes_total = 128ll << 10; // 128 KiB/unit -> 16 units per 2 MiB page
+        in.sinks_cells           = 0;
+        in.window_cells          = 0;
+        in.keep_floor_cells      = 32 * 128; // 2 pages (32 units = 4 MiB)
+        in.current_active_slots  = 36;       // 4.5 MiB logical -> 3 physical pages (6 MiB)
+        in.vmm_mapped_bytes      = 6ll << 20;
+        // Case A: 0.1 MiB deficit -> shrinks 36 -> 32 units (3 pages -> 2 pages, reclaiming 2 MiB!)
+        in.free_vram_bytes       = (1024ll << 20) - (100ll << 10);
+        auto out_small = llama_kv_tier_step(in);
+        CHECK(out_small.target_hot_units == 32u);
+        CHECK(!out_small.budget_infeasible);
+        // Case B: 10 MiB deficit (> 2 MiB reclaimable above floor) -> STILL shrinks 36 -> 32 AND reports budget_infeasible!
+        in.free_vram_bytes       = (1024ll << 20) - (10ll << 20);
+        auto out_large = llama_kv_tier_step(in);
+        CHECK(out_large.target_hot_units == 32u);
+        CHECK(out_large.budget_infeasible);
+        CHECK(out_large.floor_clamped);
+    }
+    // R4-M3: 2-hit admission enabled when S_target < safe_read_units even with stage_unit_bytes == 0!
+    {
+        auto in = make_base_in(8192, 900, 262144);
+        in.keep_cur_cells   = 98304;
+        in.stage_unit_bytes = 0; // no staging
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(out.stage_units == 0u);
+        CHECK(out.enable_admit_2hit);
+    }
 }
 
 // ============================================================================
@@ -383,6 +456,8 @@ using fn_test_capture   = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, c
 using fn_test_seal      = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, uint32_t, const void *);
 using fn_test_async     = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, uint32_t, int32_t *, void *, size_t);
 using fn_test_paged_sc  = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, uint32_t, const float *, uint32_t, uint32_t, uint32_t, uint16_t *, uint32_t);
+using fn_test_two_ctx   = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const int32_t *, uint32_t, int32_t *, void *, size_t);
+using fn_test_ahead_rs  = bool (*)(ggml_backend_buffer_t, const ggml_tensor *, const ggml_tensor *, uint32_t, const void *, int32_t *, void *, size_t);
 using fn_body_ptr       = const char * (*)(const ggml_tensor *);
 using fn_generation     = uint64_t (*)();
 using fn_graph_matches  = bool (*)(const void *, const void *, bool);
@@ -408,6 +483,8 @@ struct cuda_tier_procs {
     fn_test_seal      test_seal      = nullptr;
     fn_test_async     test_async     = nullptr;
     fn_test_paged_sc  test_paged_sc  = nullptr;
+    fn_test_two_ctx   test_two_ctx   = nullptr;
+    fn_test_ahead_rs  test_ahead_rs  = nullptr;
     fn_body_ptr       body_ptr       = nullptr;
     fn_generation     generation     = nullptr;
     fn_graph_matches  graph_matches  = nullptr;
@@ -419,7 +496,7 @@ enum class proc_load_status {
     OK = 2,
 };
 
-// R3-M3: Distinguish unavailable CUDA VMM hardware from missing proc registration (never false-skip!).
+// R3-M3 + R4-M4: Distinguish unavailable CUDA VMM hardware from missing proc registration (never false-skip!).
 static proc_load_status load_cuda_tier_procs(cuda_tier_procs & p) {
     ggml_backend_load_all();
     const size_t n_dev = ggml_backend_dev_count();
@@ -430,8 +507,19 @@ static proc_load_status load_cuda_tier_procs(cuda_tier_procs & p) {
         }
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
         if (!reg) continue;
+        const char * reg_name = ggml_backend_reg_name(reg);
+        const bool is_cuda_reg = reg_name && std::strstr(reg_name, "CUDA") != nullptr;
         auto vmm_fn = reinterpret_cast<fn_vmm_avail>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_vmm_available"));
-        if (!vmm_fn || !vmm_fn(dev)) continue;
+        if (!vmm_fn) {
+            if (is_cuda_reg) {
+                p.dev = dev;
+                return proc_load_status::MISSING_PROCS;
+            }
+            continue;
+        }
+        if (!vmm_fn(dev)) {
+            continue; // Genuine lack of CUDA VMM support on this GPU/driver
+        }
 
         p.dev            = dev;
         p.vmm_avail      = vmm_fn;
@@ -453,13 +541,15 @@ static proc_load_status load_cuda_tier_procs(cuda_tier_procs & p) {
         p.test_seal      = reinterpret_cast<fn_test_seal>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_seal_refresh"));
         p.test_async     = reinterpret_cast<fn_test_async>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_async_stage"));
         p.test_paged_sc  = reinterpret_cast<fn_test_paged_sc>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_paged_scores"));
+        p.test_two_ctx   = reinterpret_cast<fn_test_two_ctx>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_two_ctx_join"));
+        p.test_ahead_rs  = reinterpret_cast<fn_test_ahead_rs>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_tier_test_ahead_reseal"));
         p.body_ptr       = reinterpret_cast<fn_body_ptr>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_body"));
         p.generation     = reinterpret_cast<fn_generation>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_generation"));
         p.graph_matches  = reinterpret_cast<fn_graph_matches>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_tier_graph_matches"));
         const bool all_present = p.first_ranges && p.get_buft && p.get_stats && p.set_reserve && p.estimate_bytes &&
                                  p.map_groups && p.extend_s2_vmm && p.begin && p.step && p.update_pol &&
                                  p.shrink_slots && p.reset && p.unbind_scores && p.test_resolve && p.test_capture &&
-                                 p.test_seal && p.test_async && p.test_paged_sc &&
+                                 p.test_seal && p.test_async && p.test_paged_sc && p.test_two_ctx && p.test_ahead_rs &&
                                  p.body_ptr && p.generation && p.graph_matches;
         return all_present ? proc_load_status::OK : proc_load_status::MISSING_PROCS;
     }
@@ -664,7 +754,7 @@ static void test_cuda_repacked_codecs_and_stage(const cuda_tier_procs & p) {
         cp.imp_lookahead    = 4;
 
         CHECK(p.begin(buf, &cp));
-        CHECK(p.generation() == gen0 + 1); // R2-B2: Stage 1->2 bumps generation so seal graphs capture dirty tracking!
+        CHECK(p.generation() == gen0); // R4-M7: Repacked Stage 2 bypasses CUDA graphs (0 gen bump until Stage 3)!
         int steps = 0;
         bool done = false;
         while (!done && steps < 128) {
@@ -674,7 +764,7 @@ static void test_cuda_repacked_codecs_and_stage(const cuda_tier_procs & p) {
         CHECK(done);
         CHECK(p.get_stats(buf, &st));
         CHECK(st.stage == LLAMA_KV_TIER_STAGE3_HYBRID);
-        CHECK(p.generation() == gen0 + 2); // R2-B2: +1 at Stage 2->3 when body switches from raw VMM to tagged device_map!
+        CHECK(p.generation() == gen0 + 1); // R4-M7: Single graph-generation bump across repacked Stage 1 -> 2 -> 3!
         CHECK(st.vmm_mapped < mapped_s1);
         CHECK((reinterpret_cast<uintptr_t>(p.body_ptr(t)) & 3u) == spec.ptr_tag);
 
@@ -1100,9 +1190,27 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
             for (int i = 0; i < 4; ++i) {
                 CHECK(std::memcmp(aout.data() + size_t(i) * stride, ref0.data() + size_t(async_ids[i]) * stride, stride) == 0);
             }
+
+            // R4-B1: Two-context concurrent join isolation regression test!
+            // Context B calling graph_begin MUST NOT clear Context A's stage_pending!
+            int32_t t2_tbl[4] = {};
+            std::vector<uint8_t> t2_out(4 * stride, 0);
+            CHECK(p.test_two_ctx(buf, t0, async_ids, 4, t2_tbl, t2_out.data(), stride));
+            CHECK(t2_tbl[0] >= 0 && t2_tbl[1] <= -3 && t2_tbl[2] <= -3 && t2_tbl[3] <= -3);
+            for (int i = 0; i < 4; ++i) {
+                CHECK(std::memcmp(t2_out.data() + size_t(i) * stride, ref0.data() + size_t(async_ids[i]) * stride, stride) == 0);
+            }
+
+            // R4-H1: DMA stage-ahead followed by reseal+refresh MUST invalidate stale ahead bytes and serve NEW bytes!
+            std::vector<uint8_t> fresh_rec19(stride);
+            fill_deterministic(fresh_rec19, 77777u);
+            int32_t ahead_tbl = 0;
+            std::vector<uint8_t> ahead_out(stride, 0);
+            CHECK(p.test_ahead_rs(buf, t0, t1, 19u, fresh_rec19.data(), &ahead_tbl, ahead_out.data(), stride));
+            CHECK(std::memcmp(ahead_out.data(), fresh_rec19.data(), stride) == 0);
         }
 
-        // R2-B4: Exercise REAL paged importance score ingestion via a device-allocated descriptor table!
+        // R2-B4 + R4-M2: Exercise REAL paged score ingestion AND verify stale logical scores are cleared across resolves!
         {
             const int32_t l2p[2] = { 11, 3 }; // logical group 0 -> phys 11, logical group 1 -> phys 3
             const float sc[3] = { 0.0f, 20.0f, -20.0f }; // sink=128 (su 0), group 0 -> su 1 (+20), group 1 -> su 2 (-20)
@@ -1111,6 +1219,54 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
             CHECK(imp[11] > 60000u); // High score routed to physical record 11!
             CHECK(imp[3]  > 0u && imp[3] < 2000u); // Low score routed to physical record 3!
             CHECK(imp[0]  == 0u); // Untouched physical record stays 0!
+
+            // Resolve 2: logical group 0 gets NaN (nonfinite) -> MUST clear imp[11] back to 0 (no stale carryover)!
+            const float sc2[3] = { 0.0f, std::numeric_limits<float>::quiet_NaN(), 20.0f };
+            std::vector<uint16_t> imp2(n_records, 0);
+            CHECK(p.test_paged_sc(buf, t0, l2p, 2, sc2, 3, 128, 128, imp2.data(), n_records));
+            CHECK(imp2[11] == 0u);    // Stale high score cleared!
+            CHECK(imp2[3]  > 60000u); // Updated high score applied!
+        }
+
+        // R4-M6: Verify pinned_host_bytes includes the OS-page-aligned ahead mirror buffer and matches estimate_bytes!
+        {
+            llama_kv_tier_budget_est est{};
+            CHECK(p.get_stats(buf, &st));
+            CHECK(p.estimate_bytes(buf, st.active_slots, st.stage_units, 0, &est));
+            CHECK(st.pinned_host_bytes == est.pinned_host_total_bytes);
+            CHECK(st.pinned_host_bytes > 2 * n_records * stride); // strictly includes ahead mirror bytes!
+        }
+
+        // R4-H5 + R4-M3: Reset to Stage 1, then test direct Stage 3 restore (n_sealed_records = 0, stage_units = 0)
+        // AND 2-hit admission working with stage_units == 0!
+        {
+            CHECK(p.reset(buf, 8, nullptr));
+            llama_kv_tier_cutover_params cp_restore{};
+            cp_restore.target_hot_units = 8;
+            cp_restore.stage_units      = 0; // No staging buffer!
+            cp_restore.sink_units       = 1;
+            cp_restore.protect          = 1;
+            cp_restore.n_sealed_records = 0; // Direct restore into Stage 3 (0 D2H traffic!)
+            cp_restore.admit_2hit       = true;
+            CHECK(p.begin(buf, &cp_restore));
+            CHECK(p.step(buf, SIZE_MAX, 0, /*urgent=*/true, nullptr)); // Immediately commits Stage 3!
+            CHECK(p.get_stats(buf, &st));
+            CHECK(st.stage == LLAMA_KV_TIER_STAGE3_HYBRID);
+            CHECK(st.evac_done_bytes == 0);
+            // Restore full body larger than Stage 1 boot map into Stage 3 host backing + verify bit-exact get!
+            ggml_backend_tensor_set(t0, ref0.data(), 0, ref0.size());
+            std::vector<uint8_t> restored(ref0.size(), 0);
+            ggml_backend_tensor_get(t0, restored.data(), 0, restored.size());
+            CHECK(std::memcmp(restored.data(), ref0.data(), ref0.size()) == 0);
+            // R4-M3: Fill all 8 hot slots, then verify 2-hit admission works with stage_units == 0!
+            const int32_t fill8[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+            CHECK(p.test_resolve(buf, t0, fill8, nullptr, 8, nullptr, nullptr, 0));
+            const int32_t cold21[1] = { 21 };
+            int32_t tbl1[1] = { 99 }, tbl2[1] = { 99 };
+            CHECK(p.test_resolve(buf, t0, cold21, nullptr, 1, tbl1, nullptr, 0));
+            CHECK(tbl1[0] == -1); // 1st hit rejected by 2-hit filter -> host fallback (-1) with stage_units == 0!
+            CHECK(p.test_resolve(buf, t0, cold21, nullptr, 1, tbl2, nullptr, 0));
+            CHECK(tbl2[0] >= 0);  // 2nd hit admitted to hot slot!
         }
 
         // R2-M2: Verify graph-lifetime unbind_scores proc works cleanly
@@ -1151,7 +1307,10 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
             cp.sink_units       = 1;
             cp.protect          = 1;
             cp.n_sealed_records = n_records;
+            const uint64_t gen_before_repacked = p.generation();
             CHECK(p.begin(buf, &cp));
+            // R4-M7: Repacked Stage 1 -> Stage 2 bypasses CUDA graphs (0 gen bumps until Stage 3 commit)!
+            CHECK(p.generation() == gen_before_repacked);
 
             // Step 1: evacuate first ~16 records (including record 0!)
             CHECK(!p.step(buf, 16 * spec.record_stride, n_records, false, nullptr));
@@ -1168,12 +1327,12 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
             CHECK(std::memcmp(mid_r0.data(), resealed_rec0.data(), spec.record_stride) == 0);
 
             // Complete Stage 2 -> Stage 3 cutover
-            // R2-H4: Also test bounded Stage 2 VMM extension + R2-B2 repacked Stage 2 -> Stage 1 reset invalidation!
+            // R2-H4 + R4-M7: Aborting repacked Stage 2 -> Stage 1 needs 0 gen bumps (Stage 2 bypassed graphs)!
             if (ci == 0) {
                 llama_kv_tier_stats st{};
                 const uint64_t gen_s2 = p.generation();
                 CHECK(p.reset(buf, 32, nullptr));
-                CHECK(p.generation() == gen_s2 + 1); // R2-B2: Leaving repacked Stage 2 invalidates dirty-mark graphs!
+                CHECK(p.generation() == gen_s2);
                 CHECK(p.get_stats(buf, &st));
                 CHECK(st.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM && st.pinned_host_bytes == 0);
                 // Re-populate & re-enter Stage 2 cleanly, extend VMM 32->40 via extend_s2_vmm!
@@ -1183,6 +1342,7 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
                 llama_kv_tier_cutover_params cp2 = cp;
                 cp2.n_sealed_records = 32;
                 CHECK(p.begin(buf, &cp2));
+                CHECK(p.generation() == gen_s2);
                 CHECK(p.extend_s2_vmm(buf, 40, nullptr));
                 CHECK(p.get_stats(buf, &st));
                 CHECK(st.mapped_groups == 40);
@@ -1195,11 +1355,32 @@ static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
                 done = p.step(buf, 2 * size_t(MiB), n_records, false, nullptr);
             }
             CHECK(done);
+            // R4-M7: EXACTLY ONE graph-generation bump across the entire repacked Stage 1 -> 2 -> 3 cutover!
+            CHECK(p.generation() == gen_before_repacked + 1);
 
             // Stage 3 MUST serve the NEW resealed record 0 (proving B4 dirty re-evacuation worked!)
             std::vector<uint8_t> s3_r0(spec.record_stride);
             ggml_backend_tensor_get(t, s3_r0.data(), 0, spec.record_stride);
             CHECK(std::memcmp(s3_r0.data(), resealed_rec0.data(), spec.record_stride) == 0);
+
+            // R4-M4: Exercise production ggml_cuda_kv_tier_prepare_strip() + ggml_cuda_kv_tier_join() on strip fixture!
+            if (ci == 1) {
+                CHECK(p.update_pol(buf, 10, false, 1));
+                std::vector<int32_t> fill32(32);
+                for (int i = 0; i < 32; ++i) fill32[i] = i;
+                CHECK(p.test_resolve(buf, t, fill32.data(), nullptr, 32, nullptr, nullptr, 0));
+                const int32_t strip_ids[4] = { 0, 40, 48, 56 }; // 0=hot, 40/48/56=staged via prepare_strip!
+                int32_t stbl[4] = {};
+                const size_t strip_unit_bytes = size_t(spec.heads_local) * spec.unit_head_bytes;
+                std::vector<uint8_t> sout(4 * strip_unit_bytes, 0);
+                CHECK(p.test_async(buf, t, strip_ids, 4, stbl, sout.data(), strip_unit_bytes));
+                CHECK(stbl[0] >= 0);
+                CHECK(stbl[1] <= -3 && stbl[2] <= -3 && stbl[3] <= -3);
+                // Verify exact unpacked strip bytes against canonical test_resolve host/device output!
+                std::vector<uint8_t> sref(4 * strip_unit_bytes, 0);
+                CHECK(p.test_resolve(buf, t, strip_ids, nullptr, 4, nullptr, sref.data(), strip_unit_bytes));
+                CHECK(std::memcmp(sout.data(), sref.data(), sout.size()) == 0);
+            }
 
             ggml_backend_buffer_free(buf);
             ggml_free(ctx);

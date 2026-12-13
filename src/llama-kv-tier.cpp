@@ -203,7 +203,7 @@ llama_kv_tier_runtime::~llama_kv_tier_runtime() {
 void llama_kv_tier_runtime::attach(
         ggml_backend_device * dev, ggml_backend_buffer * buf,
         const llama_kv_tier_spec & spec, uint32_t n_layers, uint32_t total_records,
-        uint32_t initial_groups, int64_t hot_ceiling_cells) {
+        uint32_t initial_groups, int64_t hot_ceiling_cells, bool has_hot_ceiling) {
     if (!dev || !buf || n_layers == 0 || total_records == 0) {
         return;
     }
@@ -217,6 +217,7 @@ void llama_kv_tier_runtime::attach(
     e.mapped_groups     = total_records;
     e.stage             = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
     e.hot_ceiling_cells = hot_ceiling_cells;
+    e.has_hot_ceiling   = has_hot_ceiling || (hot_ceiling_cells != 0);
 
     // B1: Read actual boot-mapped groups from VMM first (when armed via first_ranges, only initial_groups
     // were ever physically allocated!). Only shrink if caller didn't arm first_ranges.
@@ -458,12 +459,15 @@ bool llama_kv_tier_runtime::evaluate(
         in.stage_copies              = e.n_layers > 1 ? 2 : 1;
         in.vmm_mapped_bytes          = int64_t(st.vmm_mapped);
         in.current_active_slots      = st.active_slots;
+        in.n_layers                  = e.n_layers;
+        in.vmm_page_bytes            = 2ll << 20;
         in.in_place_codec            = inplace;
         in.sinks_cells               = sinks_cells;
         in.window_cells              = window_cells;
         in.keep_floor_cells          = cfg.floor_cells;
         in.keep_cur_cells            = keep_cur_cells;
         in.hot_ceiling_cells         = e.hot_ceiling_cells;
+        in.has_hot_ceiling           = e.has_hot_ceiling;
         in.n_active_streams          = std::max<uint32_t>(1u, n_active_streams);
         in.quantum_bytes             = cfg.quantum_mib << 20;
         in.evac_remaining_bytes      = (st.evac_total_bytes > st.evac_done_bytes)
@@ -534,9 +538,16 @@ bool llama_kv_tier_runtime::evaluate(
         };
 
         if (dec.action == LLAMA_KV_TIER_ACT_NONE) {
-            if (e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM && clamped_need > e.mapped_groups) {
-                if (!try_stage1_grow_capped(dec.budget_infeasible ? "infeasible cutover" : "Stage 1 grow")) {
+            if (e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM) {
+                // R4-H2: Reject incompatible explicit ceiling configurations BEFORE allowing any Stage 1 growth!
+                if (dec.budget_infeasible && e.has_hot_ceiling) {
+                    LLAMA_LOG_ERROR("%s: [KV-TIER] %s (hot_ceiling_cells=%lld)\n",
+                            __func__, dec.why.c_str(), (long long) e.hot_ceiling_cells);
                     all_ok = false;
+                } else if (clamped_need > e.mapped_groups) {
+                    if (!try_stage1_grow_capped(dec.budget_infeasible ? "infeasible cutover" : "Stage 1 grow")) {
+                        all_ok = false;
+                    }
                 }
             } else if (e.stage == LLAMA_KV_TIER_STAGE3_HYBRID) {
                 auto pol_fn = reinterpret_cast<kv_tier_update_policy_fn>(
@@ -545,10 +556,9 @@ bool llama_kv_tier_runtime::evaluate(
                     // SJ-KVaRN sink rows already live permanently on-card in dedicated sink rows (not in body records).
                     pol_fn(e.buf, dec.protect, dec.enable_admit_2hit, 0u);
                 }
-                // R3-H5: Shrink whenever Stage 3 has a deficit (target_hot_units > 0 && target < active_slots)
-                // and shrinking actually reclaims at least 1 physical 2 MiB VMM page — NO arbitrary 64-unit suppression!
-                if (!dec.budget_infeasible && dec.target_hot_units > 0 && st.active_slots > 0 &&
-                    dec.target_hot_units < st.active_slots) {
+                // R4-H4: Shrink as far as the hard cell floor permits whenever target_hot_units reclaims >= 1 physical
+                // 2 MiB VMM page — EVEN if dec.budget_infeasible indicates an unrecoverable residual deficit below the floor!
+                if (dec.target_hot_units > 0 && st.active_slots > 0 && dec.target_hot_units < st.active_slots) {
                     const size_t one_layer_slot = size_t(e.spec.heads_local) * size_t(e.spec.unit_head_bytes);
                     constexpr size_t page = size_t(2) << 20;
                     const size_t cur_pages = (size_t(st.active_slots) * one_layer_slot + page - 1) / page;
@@ -557,11 +567,15 @@ bool llama_kv_tier_runtime::evaluate(
                         auto shrink_fn = reinterpret_cast<kv_tier_shrink_slots_fn>(
                                 kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_shrink_slots"));
                         if (shrink_fn && shrink_fn(e.buf, dec.target_hot_units, be)) {
-                            LLAMA_LOG_WARN("%s: [KV-TIER] Stage 3 adaptive shrink %u -> %u hot units (%lld cells, -%zu pages/layer)\n",
+                            LLAMA_LOG_WARN("%s: [KV-TIER] Stage 3 adaptive shrink %u -> %u hot units (%lld cells, -%zu pages/layer%s)\n",
                                     __func__, st.active_slots, dec.target_hot_units, (long long) dec.target_hot_cells,
-                                    cur_pages - new_pages);
+                                    cur_pages - new_pages,
+                                    dec.budget_infeasible ? ", clamped at floor with residual VRAM deficit" : "");
                         }
                     }
+                } else if (dec.budget_infeasible) {
+                    LLAMA_LOG_WARN("%s: [KV-TIER] Stage 3 VRAM pressure below reserve at hard floor (%u active slots)\n",
+                            __func__, st.active_slots);
                 }
             }
             continue;
@@ -610,10 +624,10 @@ bool llama_kv_tier_runtime::evaluate(
                         __func__, dec.why.c_str(),
                         double(e.pinned_committed) / (1024.0 * 1024.0), st2.chunked_pin ? 1 : 0);
                 if (step_fn) {
-                    // R3-H1: Re-query LIVE post-cutover VRAM headroom and incremental VMM delta AFTER begin_cutover()
-                    // so cutover allocations and repacked VMM extension NEVER spend the same headroom twice!
-                    bool need_urgent = dec.urgent_evac;
-                    if (!inplace && clamped_need > e.mapped_groups) {
+                    // R3-H1 + R4-H5: If n_sealed_records == 0 (e.g. fresh restore cutover), commit directly to Stage 3
+                    // with 0 D2H traffic instead of extending Stage 2 VMM!
+                    bool need_urgent = dec.urgent_evac || (n_sealed_records == 0);
+                    if (!inplace && n_sealed_records > 0 && clamped_need > e.mapped_groups) {
                         size_t dfree2 = 0, dtotal2 = 0;
                         ggml_backend_dev_memory(e.dev, &dfree2, &dtotal2);
                         const int64_t post_headroom = std::max<int64_t>(0, int64_t(dfree2) - dec.eff_reserve_bytes);
@@ -674,6 +688,32 @@ bool llama_kv_tier_runtime::evaluate(
         }
     }
     return all_ok;
+}
+
+// R4-H5: Plan restore residency BEFORE reading checkpoint body records!
+// If `n_rec` fits in Stage 1, stays in Stage 1 (0 pinned RAM); if `n_rec` exceeds Stage 1 capacity,
+// directly initializes Stage 3 host-backed storage (with 0 D2H evacuation since cache was just cleared)!
+bool llama_kv_tier_runtime::prepare_restore(
+        uint32_t n_rec, int64_t kv_size_cells, int64_t n_kv_cells,
+        int64_t sinks_cells, int64_t window_cells, ggml_backend * fallback_be) {
+    if (entries.empty() || n_rec == 0) {
+        return true;
+    }
+    if (!evaluate(kv_size_cells, n_kv_cells, /*n_sealed_records=*/0u, /*groups_needed=*/n_rec,
+            /*n_active_streams=*/1u, /*keep_cur_cells=*/0, sinks_cells, window_cells, fallback_be)) {
+        return false;
+    }
+    for (const auto & e : entries) {
+        const uint32_t clamped = std::min(n_rec, e.total_records);
+        if (e.stage == LLAMA_KV_TIER_STAGE3_HYBRID) {
+            continue;
+        }
+        if (e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM && e.mapped_groups >= clamped) {
+            continue;
+        }
+        return false;
+    }
+    return true;
 }
 
 bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallback_be) {
