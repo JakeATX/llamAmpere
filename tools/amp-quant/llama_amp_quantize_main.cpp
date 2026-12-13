@@ -15,6 +15,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +31,18 @@
 namespace fs = std::filesystem;
 
 namespace {
+
+// the first SIGINT/SIGTERM stops after the tensor being encoded (its shard is saved), a second one ends the process
+static volatile sig_atomic_t g_stop_requested = 0;
+
+static void on_stop_signal(int sig) {
+    if (g_stop_requested) {
+        std::signal(sig, SIG_DFL);
+        std::raise(sig);
+        return;
+    }
+    g_stop_requested = sig;
+}
 
 static void print_usage(const char * prog) {
     printf("Usage:\n"
@@ -70,7 +83,9 @@ static void print_usage(const char * prog) {
            "  -h, --help                 Show this help\n"
            "\nEnvironment:\n"
            "  AMP_WORKER=i/N             Encode only every N-th tensor (worker i) into the work-dir shards and exit;\n"
-           "                             run N workers in parallel, then once without AMP_WORKER to assemble the output\n",
+           "                             run N workers in parallel, then once without AMP_WORKER to assemble the output\n"
+           "\nSIGINT/SIGTERM stop after the tensor being encoded (its shard is saved, no GGUF is written, exit code 128+signal);\n"
+           "a second one exits at once\n",
            prog);
 }
 
@@ -1039,6 +1054,8 @@ int main(int argc, char ** argv) {
     size_t out_cursor = 0;
     uint32_t n_encoded = 0, n_resumed = 0, n_copied = 0;
     int64_t  n_worker_seen = 0;
+    uint32_t n_shards_saved = 0;
+    std::string last_encoded;
     std::vector<uint8_t> raw_in, encoded_all;
     std::vector<float>   W_slice;
 
@@ -1046,7 +1063,20 @@ int main(int argc, char ** argv) {
     uint32_t cached_gid = UINT32_MAX;
     amp::AmpHessGroupData cached_hess;
 
+    std::signal(SIGINT, on_stop_signal);
+    std::signal(SIGTERM, on_stop_signal);
     for (int64_t tid = 0; tid < n_in; ++tid) {
+        if (g_stop_requested) {
+            fout.close();
+            std::error_code ec;
+            fs::remove(tmp_out_path, ec);
+            gguf_free(gf_out);
+            cleanup_in();
+            printf("[llama-amp-quantize] stop requested: finished '%s', %u shards saved, resume with the same command\n",
+                   last_encoded.empty() ? "-" : last_encoded.c_str(), n_shards_saved);
+            // not 0: the run is incomplete, so a script waiting on it must not treat it as finished
+            return 128 + (int) g_stop_requested;
+        }
         const auto & info = alloc_inputs[(size_t) tid];
         const ggml_tensor * t = ggml_get_tensor(ggml_in, info.name.c_str());
         const ggml_type dst_type = alloc.target_types.at(info.name);
@@ -1326,7 +1356,10 @@ int main(int argc, char ** argv) {
                 return fail_write("failed saving shard for '" + info.name + "'");
             }
             fprintf(stderr, "WARNING: failed saving resume shard for '%s'\n", info.name.c_str());
+        } else {
+            ++n_shards_saved;
         }
+        last_encoded = info.name;
 
         if (worker_n == 0) {
             const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
@@ -1351,6 +1384,9 @@ int main(int argc, char ** argv) {
             fflush(stdout);
         }
     }
+
+    std::signal(SIGINT, SIG_DFL);
+    std::signal(SIGTERM, SIG_DFL);
 
     if (worker_n > 0) {
         gguf_free(gf_out);
