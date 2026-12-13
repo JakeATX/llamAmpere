@@ -316,7 +316,8 @@ static bool wg_donor_structure_matches(
 // overhead). Returns SIZE_MAX on overflow/saturation so the caller rejects donor skip-warmup.
 static size_t wg_donor_growth_scratch_bytes(
         const ggml_cuda_whole_graph_entry & e,
-        const ggml_cgraph                 * logical_cgraph) {
+        const ggml_cgraph                 * logical_cgraph,
+        bool                                sum_across_nodes) {
     constexpr size_t cap = (size_t) 1 << 34; // 16 GiB saturation cap -> reject donor capture
     auto add_sat = [&](size_t a, size_t b, bool & overflow) -> size_t {
         if (overflow || a > cap || b > cap || a > cap - b) {
@@ -351,7 +352,7 @@ static size_t wg_donor_growth_scratch_bytes(
             }
         }
         // Within a single node (e.g. FLASH_ATTN_EXT), all growing sources (K and V) can require
-        // concurrent conversion buffers; sum them for the node and take max across sequential nodes.
+        // concurrent conversion buffers; sum them for the node.
         size_t node_src_bytes = 0;
         for (int k = 0; k < GGML_MAX_SRC; ++k) {
             const ggml_tensor * src = t->src[k];
@@ -371,16 +372,16 @@ static size_t wg_donor_growth_scratch_bytes(
                 }
             }
         }
-        // Under VMM, sequential nodes reuse the stack pool (max across nodes); under the legacy pool,
-        // undersized cached buffers can accumulate across sequential nodes, so sum across all nodes.
-#if defined(GGML_USE_VMM)
-        max_node_src_conv = std::max(max_node_src_conv, node_src_bytes);
-#else
-        max_node_src_conv = add_sat(max_node_src_conv, node_src_bytes, overflow);
-        if (overflow) {
-            return SIZE_MAX;
+        // Under runtime VMM, sequential nodes reuse the stack pool (max across nodes); under the
+        // legacy pool, undersized cached buffers can accumulate across sequential nodes, so sum.
+        if (sum_across_nodes) {
+            max_node_src_conv = add_sat(max_node_src_conv, node_src_bytes, overflow);
+            if (overflow) {
+                return SIZE_MAX;
+            }
+        } else {
+            max_node_src_conv = std::max(max_node_src_conv, node_src_bytes);
         }
-#endif
     }
 
     const size_t total = add_sat(sum_out_growth, max_node_src_conv, overflow);
@@ -392,7 +393,18 @@ static bool wg_devices_have_capture_headroom(
         const ggml_cuda_whole_graph_entry & donor,
         const ggml_cgraph                 * logical_cgraph) {
     static const size_t min_free_bytes = (size_t) std::max(0, wg_env_int("GGML_CUDA_GRAPH_FAST_RECAPTURE_MIN_FREE_MIB", 256)) << 20;
-    const size_t growth_bytes = wg_donor_growth_scratch_bytes(donor, logical_cgraph);
+    bool all_vmm = true;
+#if defined(GGML_USE_VMM)
+    for (int dev : wg->devices) {
+        if (!ggml_cuda_info().devices[dev].vmm) {
+            all_vmm = false;
+            break;
+        }
+    }
+#else
+    all_vmm = false;
+#endif
+    const size_t growth_bytes = wg_donor_growth_scratch_bytes(donor, logical_cgraph, /*sum_across_nodes=*/ !all_vmm);
     if (growth_bytes == SIZE_MAX || growth_bytes > SIZE_MAX - min_free_bytes) {
         return false;
     }
