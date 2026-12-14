@@ -14,10 +14,10 @@
 #include <stdexcept>
 
 std::string common_card_preset_auto_pick(const std::string & family, size_t gpu_total_mib) {
-    // class floors in MiB: 24 GB as the arch table's 24 GB class (23,552); the others 256 MiB under the nominal size,
-    // which covers the totals drivers report for 16, 12, 10 and 8 GB cards
+    // class floors in MiB: 24 GB as the arch table's 24 GB class (23,552); the others 768 MiB under the nominal size,
+    // covering CUDA driver/context reserves (325-379+ MiB observed on real 8/10/12 GB cards) with zero class overlap
     static const struct { int gb; size_t floor_mib; } classes[] = {
-        {24, 23552}, {16, 16128}, {12, 12032}, {10, 9984}, {8, 7936},
+        {24, 23552}, {16, 15616}, {12, 11520}, {10, 9472}, {8, 7424},
     };
     if (family.empty()) {
         return {};

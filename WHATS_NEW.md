@@ -1,3 +1,21 @@
+# llamAmpere v0.9.0.3
+
+Hotfix on top of **v0.9.0.2** fixing `--preset auto` GPU memory class detection on real 8 GB, 10 GB, 12 GB, and 16 GB NVIDIA GPUs.
+
+### What's New in v0.9.0.3
+
+- **Fixed `--preset auto` on Real 8 / 10 / 12 / 16 GB NVIDIA GPUs:**
+  - NVIDIA's CUDA driver and context reserve typically trims `325–379 MiB` off the total VRAM reported by `cudaMemGetInfo()` (for example, `7,859 MiB` on an 8 GB RTX 3070, `9,877 MiB` on a 10 GB RTX 3080, and `11,909–11,963 MiB` on 12 GB RTX 3060 / 3080 Ti cards). Previously, `--preset auto` used a tight `256 MiB` floor margin, which rejected 8 GB cards as "below the 8 GB class" and downgraded 10 GB and 12 GB cards one tier lower.
+  - Widened the `--preset auto` VRAM class floors to `768 MiB` below nominal capacity (`7,424 / 9,472 / 11,520 / 15,616 MiB` for 8 / 10 / 12 / 16 GB, keeping `23,552 MiB` for 24 GB) with zero overlap between adjacent classes, and added unit test coverage for real-card VRAM readings and class boundaries.
+
+### Downloads
+
+- **Linux (x86_64, CUDA 12.4, sm_86):** `llamampere-v0.9.0.3-linux-x86_64-cuda12-server.tar` (+ `.sha256`). Ubuntu 22.04+ (glibc 2.35+), NVIDIA driver R550+.
+- **Windows (x86_64, CUDA 12.4, sm_86):** `llamampere-v0.9.0.3-windows-x86_64-cuda12-server.zip` (+ `.sha256`). NVIDIA driver R550+.
+- **Docker:** `ghcr.io/jakeatx/llamampere:server-cuda12-v0.9.0.3` (`avx2` default and `-ivybridge` variant).
+
+---
+
 # llamAmpere v0.9.0.2
 
 Performance, multi-user, and small-card upgrade on top of **v0.9.0.1**, closing the wide-verify throughput cliff on multi-user **Qwen4-35B-A3B**, sweeping dual-card throughput across **Qwen3.8 27B**, restoring **Inkling 2 Mini** 100K drafting speed, adding asymmetric `--slot-ctx` multi-card Replica support, and adding first-class **16 GB Qwen 4 (`--preset 16qwen4`)** and `--preset auto` support.
