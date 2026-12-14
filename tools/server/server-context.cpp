@@ -12782,6 +12782,7 @@ private:
                     return;
                 }
                 if (first != h->done) {
+                    SRV_ERR("ubatch handoff out-of-order (first = %d, count = %d, done = %d)\n", first, count, h->done);
                     h->failed = true;
                     return;
                 }
@@ -12796,6 +12797,7 @@ private:
                         h->phase_set = true;
                     }
                     if (!common_speculative_process_range(h->spec, *h->view, first, count)) {
+                        SRV_ERR("ubatch handoff process_range failed (first = %d, count = %d, done = %d)\n", first, count, h->done);
                         h->failed = true;
                         return;
                     }

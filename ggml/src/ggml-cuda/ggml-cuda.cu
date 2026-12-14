@@ -3310,6 +3310,11 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
 }
 
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    // cudaFreeHost cannot safely synchronize across devices while a sibling context is capturing a CUDA graph.
+    std::unique_lock<std::mutex> cuda_lock(ggml_cuda_lock);
+    ggml_cuda_lock_cv.wait(cuda_lock, [] {
+        return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0;
+    });
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
@@ -3345,6 +3350,11 @@ static void ggml_backend_cuda_host_reuse_free_buffer(ggml_backend_buffer_t buffe
     static const bool on = [] { std::string v = getenv("GGML_CUDA_HOST_REUSE") ? getenv("GGML_CUDA_HOST_REUSE") : "";
         for (char & c : v) { c = (char) tolower((unsigned char) c); }
         return v != "0" && v != "off" && v != "false"; }();
+    // Wait until no CUDA context on another thread is mid-graph-capture before cudaDeviceSynchronize()/cudaFreeHost().
+    std::unique_lock<std::mutex> cuda_lock(ggml_cuda_lock);
+    ggml_cuda_lock_cv.wait(cuda_lock, [] {
+        return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0;
+    });
     std::lock_guard<std::mutex> lock(g_host_reuse_mu);
     size_t size = buffer->size;
     if (buffer->context == g_host_lent_ptr) { size = g_host_lent_size; g_host_lent_ptr = nullptr; g_host_lent_size = 0; }
