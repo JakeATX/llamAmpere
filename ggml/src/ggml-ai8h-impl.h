@@ -177,6 +177,7 @@ static inline double ai8h_eval_dtop_s32i4(
         int best_m = m0;
         double best_sub_sse = 1e300;
         int8_t best_sub_q[AI8H_SUB_SPAN];
+        memset(best_sub_q, 0, sizeof(best_sub_q));
 
         for (int m = m_lo; m <= m_hi; ++m) {
             const float d_sub = df * ((float) m * 0.0625f);

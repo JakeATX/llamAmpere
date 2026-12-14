@@ -353,9 +353,9 @@ static void test(void) {
         assert(common_card_preset_auto_pick("dense", 23551) == "16dense");
         {
             // Regression: 16qwen4 preset + small-card classifier + dense preset env defaults
-            const auto & p16q = common_card_preset_get("16qwen4");
+            const auto p16q = common_card_preset_get("16qwen4");
             assert(p16q.name == "16qwen4" && p16q.ub_cap == 4096);
-            const auto & p16qh = common_card_preset_get("16qwen4-headless");
+            const auto p16qh = common_card_preset_get("16qwen4-headless");
             assert(p16qh.name == "16qwen4");
             common_params cp16;
             cp16.card_preset = "16qwen4";
@@ -370,11 +370,11 @@ static void test(void) {
                 return false;
             };
             for (const char * dn : { "8dense", "10dense", "12dense", "16dense" }) {
-                const auto & dp = common_card_preset_get(dn);
+                const auto dp = common_card_preset_get(dn);
                 assert(!has_env(dp, "LLAMA_LSA_GRAPH_REUSE", "0"));
                 assert(has_env(dp, "GGML_CUDA_AIF_STAGED_GEMM", "1"));
             }
-            const auto & p8d = common_card_preset_get("8dense");
+            const auto p8d = common_card_preset_get("8dense");
             assert(has_env(p8d, "LLAMA_LSA_ADAPT", "0"));
             assert(has_env(p8d, "LLAMA_LSA_KEEP", "16384"));
         }

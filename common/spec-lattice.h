@@ -273,6 +273,7 @@ static inline void common_lattice_walk(const float * lattice, size_t stride, int
             }
         }
         if (wp.sample) {
+            GGML_ASSERT(rng != nullptr);
             // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
             sorted_idx.resize(top_k);
             for (int32_t k = 0; k < top_k; ++k) {

@@ -51,7 +51,7 @@ static llama_model_ptr load_model() {
     model_params.progress_callback = silent_model_load_progress;
 
     gguf_context_ptr gguf = get_gguf_ctx(LLM_ARCH_QWEN35MOE, true);
-    tensor_data_params tensor_params = { /*seed*/ 1, /*stdev*/ 0.1f };
+    tensor_data_params tensor_params = { /*seed*/ 1, /*stdev*/ 0.1f, /*pos_invariant*/ false };
     // set_tensor_data copies slices of the shared normal pool (test-llama-archs.cpp); an empty pool divides by zero
     init_normal_pool(tensor_params.seed, tensor_params.stdev);
     llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data, &tensor_params, model_params));

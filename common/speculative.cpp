@@ -7742,8 +7742,8 @@ struct common_speculative {
 
     // copy-json (--spec-copy-json, LLAMA_SPEC_COPY_JSON=1): JSON-escape-aware 8-gram copy-first fallback
     const llama_vocab *                             copy_json_vocab = nullptr;
-    common_speculative_copy_json_params             copy_json;
-    std::vector<common_speculative_copy_json_state> copy_json_state;
+    common_speculative_copy_json_params             copy_json {};
+    std::vector<common_speculative_copy_json_state> copy_json_state {};
 
     // seqs whose target rows process() must not mirror into the draft (server: a prompt with media on a drafter
     // that cannot hold it); their rows stay in the batch, so row indices into the target outputs do not shift
@@ -7758,23 +7758,23 @@ struct common_speculative {
     std::vector<char> last_copy {};
 
     // occupancy-scaled draft counts (LLAMA_SPEC_OCCDRAFT, default off), see speculative-occdraft.h
-    common_spec_occdraft_params occ;
+    common_spec_occdraft_params occ {};
     bool     occ_logged  = false;
     uint64_t occ_rounds  = 0; // rounds the rule ran on (>= min_busy drafting sequences)
     uint64_t occ_drafted = 0; // tokens drafted in those rounds
     uint64_t occ_cut     = 0; // tokens the rule removed
 
     // lookup confidence (LLAMA_SPEC_LOOKCONF, default off; empty = off), see speculative-lookconf.h
-    common_spec_lookconf_params           lookconf;
-    std::vector<common_spec_lookconf_seq> lookconf_seq; // [n_seq]
+    common_spec_lookconf_params           lookconf {};
+    std::vector<common_spec_lookconf_seq> lookconf_seq {}; // [n_seq]
 
     // hybrid 4-gram prompt-lookup relay (--spec-hybrid-ngram, LLAMA_SPEC_HYBRID_NGRAM), see speculative-hybrid-ngram.h
-    common_spec_hybrid_ngram_params             hybrid_ngram;
-    std::vector<common_spec_hybrid_ngram_state> hybrid_ngram_state; // [n_seq]
+    common_spec_hybrid_ngram_params             hybrid_ngram {};
+    std::vector<common_spec_hybrid_ngram_state> hybrid_ngram_state {}; // [n_seq]
     common_speculative_impl *                   hybrid_ngram_impl = nullptr;
 
     // per-round tuning log (LLAMA_SPEC_DGATE_LOG=<path>, default off), see speculative-dgate.h
-    common_spec_dgate_logger dgate_log;
+    common_spec_dgate_logger dgate_log {};
 };
 
 void common_speculative_set_seq_muted(common_speculative * spec, llama_seq_id seq_id, bool muted) {

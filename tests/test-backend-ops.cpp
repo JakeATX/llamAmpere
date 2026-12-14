@@ -30021,7 +30021,8 @@ struct test_q4p_qsatopk_attn : public test_case {
             body = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, rec_b * nh * n_rec_pool);
             body->op_params[7] = GGML_TYPE_F32;
             ggml_set_name(body, "body");
-            const int64_t desc_len = paged_table ? (GGML_SJKVARN_DESC_N_ENTRIES + sj_ng()) : GGML_SJKVARN_DESC_N_ENTRIES;
+            const int64_t desc_len =
+                paged_table ? (GGML_SJKVARN_DESC_N_ENTRIES + sj_ng()) : (int64_t) GGML_SJKVARN_DESC_N_ENTRIES;
             desc = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, desc_len);
             ggml_set_name(desc, "desc");
         } else {
@@ -30117,7 +30118,8 @@ struct test_q4p_qsatopk_attn : public test_case {
                 if (rep > 0 && !paged_table) {
                     continue;
                 }
-                const int64_t desc_len = paged_table ? (GGML_SJKVARN_DESC_N_ENTRIES + sj_ng()) : GGML_SJKVARN_DESC_N_ENTRIES;
+                const int64_t desc_len =
+                    paged_table ? (GGML_SJKVARN_DESC_N_ENTRIES + sj_ng()) : (int64_t) GGML_SJKVARN_DESC_N_ENTRIES;
                 std::vector<int32_t> dd((size_t) desc_len, 0);
                 dd[GGML_SJKVARN_DESC_S]         = (int32_t) sj_S;
                 dd[GGML_SJKVARN_DESC_CAP]       = (int32_t) sj_cap;
