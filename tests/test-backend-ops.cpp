@@ -18374,6 +18374,13 @@ struct test_top_k : public test_case {
             int k = 4, bool ties = false)
         : type(type), ne(ne), k(k), ties(ties) {}
 
+    // CUDA picks the same tied set in each run, in ascending index order, only on the exact path; the default path
+    // uses cub::DeviceTopK per row when CCCL >= 3.4.3, which does not
+    static bool cuda_exact_top_k() {
+        const char * e = getenv("GGML_CUDA_TOPK_AMPERE");
+        return e != nullptr && atoi(e) != 0;
+    }
+
     double max_err() override {
         return 0.0;
     }
@@ -18393,7 +18400,9 @@ struct test_top_k : public test_case {
         if (strcmp(name, "CUDA") != 0 && strcmp(name, "MTL") != 0) {
             return false;
         }
-        // CUDA uses cub::DeviceTopK for 1 or 2 rows, which does not guarantee deterministic ties (CCCL <= 3.5)
+        if (strcmp(name, "CUDA") == 0) {
+            return ties && cuda_exact_top_k();
+        }
         return ties && ne[1]*ne[2]*ne[3] > 2;
     }
 
@@ -30747,9 +30756,20 @@ struct test_q4p_mu_range_topk : public test_case {
         return 0.0;
     }
 
+    // exact ordering (and the same tied set in each run) only with Q4P_MU or TOPK_AMPERE; the default path may differ
+    static bool strict_top_k() {
+        const char * e1 = std::getenv("GGML_CUDA_Q4P_MU");
+        const char * e2 = std::getenv("LLAMA_Q4P_MU");
+        const char * env = (e1 && e1[0]) ? e1 : e2;
+        const bool mu_on = env && env[0] != '\0' && std::strcmp(env, "0") != 0 && std::strcmp(env, "off") != 0 &&
+                           std::strcmp(env, "false") != 0 && std::strcmp(env, "no") != 0;
+        const char * env_amp = std::getenv("GGML_CUDA_TOPK_AMPERE");
+        return mu_on || (env_amp && std::atoi(env_amp) != 0);
+    }
+
     bool deterministic(ggml_backend_t backend) override {
         const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
-        return strcmp(name, "CUDA") == 0;
+        return strcmp(name, "CUDA") == 0 && strict_top_k();
     }
 
     test_q4p_mu_range_topk(int64_t n_kv, int64_t n_batch, int32_t k, int pattern)
@@ -31037,7 +31057,7 @@ struct test_q4p_mu_sj_np1 : public test_case {
 
     bool deterministic(ggml_backend_t backend) override {
         const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
-        return strcmp(name, "CUDA") == 0;
+        return strcmp(name, "CUDA") == 0 && test_q4p_mu_range_topk::strict_top_k();
     }
 
     explicit test_q4p_mu_sj_np1(int64_t n_q) : n_q(n_q) {}
@@ -32204,7 +32224,7 @@ struct test_top_k_negzero_ties : public test_top_k {
 
     bool deterministic(ggml_backend_t backend) override {
         const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
-        return strcmp(name, "CUDA") == 0 || strcmp(name, "CPU") == 0;
+        return (strcmp(name, "CUDA") == 0 && cuda_exact_top_k()) || strcmp(name, "CPU") == 0;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -32269,7 +32289,7 @@ struct test_top_k_negzero_ties : public test_top_k {
 
         const int64_t ncols = input->ne[0];
         const int64_t nrows = ggml_nrows(input);
-        const bool is_cuda = strcmp(reg_name, "CUDA") == 0;
+        const bool cuda_exact = strcmp(reg_name, "CUDA") == 0 && cuda_exact_top_k();
         for (int64_t r = 0; r < nrows; ++r) {
             const int32_t * rr = idxs.data() + r * k;
             const float   * vr = vals.data() + r * ncols;
@@ -32277,13 +32297,13 @@ struct test_top_k_negzero_ties : public test_top_k {
                 if (rr[c] < 0 || rr[c] >= ncols) {
                     return false;
                 }
-                if (c > 0 && is_cuda && !(rr[c - 1] < rr[c])) {
+                if (c > 0 && cuda_exact && !(rr[c - 1] < rr[c])) {
                     printf("[TOP_K] CUDA output not strictly ascending at row=%lld col=%lld (%d >= %d) ",
                            (long long) r, (long long) c, rr[c - 1], rr[c]);
                     return false;
                 }
             }
-            if (is_cuda && r % 3 == 1 && k <= ncols) {
+            if (cuda_exact && r % 3 == 1 && k <= ncols) {
                 // Pure +0.0f / -0.0f ties: CUDA must break strictly by lowest index 0..k-1
                 for (int64_t c = 0; c < k; ++c) {
                     if (rr[c] != c) {
