@@ -1509,6 +1509,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const int  cap = cap_auto
                          ? common_default_draft_window_cap(n_parallel, small_card_budget)
                          : std::max(0, std::atoi(cap_env.c_str()));
+        // Dense 24 GB multi-user (24dense, np >= 2): split a 64K nominal draft KV budget per slot
+        // (32768 / 21504 / 16384 / 8192, floor 4096) without affecting Qwen 4 (qwen4exp) or DSpark (24ink).
+        const int  dense_mu_cap = (cap_auto && n_parallel >= 2 && string_starts_with(params.card_preset, "24dense"))
+                         ? std::max(4096, ((65536 / n_parallel) / 1024) * 1024)
+                         : cap;
         const bool kv_unified = auto_slots ? params.kv_unified_for_auto_slots() : params.kv_unified;
         const int  n_slot = params.n_ctx <= 0 ? 0 : params.n_ctx / (kv_unified ? 1 : std::max(1, n_parallel));
         const int  prev = params.speculative.draft.attn_window;
@@ -1553,8 +1558,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             }
             return devs.size() == 1 && ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU;
         };
-        if (!win_given("--spec-draft-window") && !(win_given("--spec-draft-window-max") && mu_pool_on && is_single_gpu()) && !off && cap > 0 && n_slot > 0 && mtp_head && card_ok) {
-            const int target = n_slot <= cap || sj_draft_ok ? 0 : cap;   // 0 = full attention (= the slot ctx)
+        if (!win_given("--spec-draft-window") && !(win_given("--spec-draft-window-max") && mu_pool_on && is_single_gpu()) && !off && dense_mu_cap > 0 && n_slot > 0 && mtp_head && card_ok) {
+            const int target = n_slot <= dense_mu_cap || sj_draft_ok ? 0 : dense_mu_cap;   // 0 = full attention (= the slot ctx)
             const int eff    = target == 0 ? n_slot : target;     // positions the target window keeps
             const int eff_prev = prev == 0 ? n_slot : std::min(prev, n_slot);
             if (target != prev && eff != eff_prev) {
@@ -1576,7 +1581,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     params.card_preset_flags.replace(pos, old_flag.size(), " --spec-draft-window " + std::to_string(target));
                 }
                 LOG_INF("draft window %d -> %d (cap min(slot ctx %d, %d)%s; LLAMA_DRAFT_WINDOW_CAP=off keeps %d)\n",
-                        prev, target, n_slot, cap, target == 0 ? " = full attention" : "", prev);
+                        prev, target, n_slot, dense_mu_cap, target == 0 ? " = full attention" : "", prev);
                 params.speculative.draft.attn_window = target;
             }
         } else if ((off || !card_ok) && !win_given("--spec-draft-window") && mtp_head) {

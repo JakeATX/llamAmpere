@@ -1670,7 +1670,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
     const bool small_split_active = (rate == 2 || rate == 3) && !ggml_ai4v2_rate(t) && N <= 8 &&
             (K == 5120 || K == 17408) && (small_splits == 2 || small_splits == 4);
     const auto & dev = ggml_cuda_info().devices[ctx.device];
-    const bool m30_arch_ok = GGML_CUDA_CC_IS_NVIDIA(dev.cc) && dev.cc >= GGML_CUDA_CC_AMPERE;
+    const bool m30_arch_ok = GGML_CUDA_CC_IS_NVIDIA(dev.cc) && ampere_mma_available(dev.cc);
     const bool use_m30 = ai4_fast_m30_enabled() && ggml_cuda_ai4_decode_fast_enabled() &&
             m30_arch_ok && xsh == 1 && N >= 1 && N <= 8 && M > 0 && M % 16 == 0 &&
             K >= 2560 && K % 256 == 0 && !swap8 && !xperm && !small_split_active &&
