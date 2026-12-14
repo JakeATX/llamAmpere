@@ -33,8 +33,14 @@ void server_onegpu_env_reapply_delta(const std::map<std::string, std::string> & 
                                      const std::map<std::string, std::string> & to); // what changed from -> to, onto now
 bool server_onegpu_params_ok(const common_params & p);
 bool server_onegpu_moe_model_ok(const std::string & path, std::string & arch_out, uint32_t * n_layer_out = nullptr); // qwen4exp with expert_count > 0; n_layer_out = block_count
-// Exposed for unit testing of replica projector placement and auto-replica eligibility
+// Exposed for unit testing of replica projector placement, auto-replica eligibility, and slot partitioning
+bool server_replica_auto_params_ok(const common_params & base_params);
 bool server_replica_auto_mmproj_allowed(const common_params & base_params, ggml_backend_dev_t first_gpu);
+std::vector<int> server_replica_partition_slots(
+        const std::vector<int32_t> & slot_ctx,
+        int32_t total_n_ctx,
+        int total_slots,
+        int n_replicas);
 common_params server_replica_make_params_for_test(
         const common_params & base,
         ggml_backend_dev_t dev,

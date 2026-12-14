@@ -509,6 +509,16 @@ std::vector<ggml_backend_dev_t> server_replica_detect_gpu_devices(const common_p
     return !gpu_devs.empty() ? gpu_devs : rpc_devs;
 }
 
+bool server_replica_auto_params_ok(const common_params & base_params) {
+    return !has_explicit_tensor_split(base_params) &&
+           base_params.main_gpu == 0 &&
+           !base_params.n_cpu_moe_set &&
+           !base_params.n_cpu_moe_auto &&
+           !has_explicit_tbo(base_params) &&
+           !base_params.no_kv_offload &&
+           base_params.n_gpu_layers != 0;
+}
+
 bool server_replica_auto_mmproj_allowed(const common_params & base_params, ggml_backend_dev_t first_gpu) {
     if (base_params.mmproj.path.empty() || base_params.mmproj_device == nullptr) {
         return true;
@@ -517,6 +527,111 @@ bool server_replica_auto_mmproj_allowed(const common_params & base_params, ggml_
         return false;
     }
     return base_params.mmproj_device == first_gpu;
+}
+
+std::vector<int> server_replica_partition_slots(
+        const std::vector<int32_t> & slot_ctx,
+        int32_t total_n_ctx,
+        int total_slots,
+        int n_replicas) {
+    std::vector<int> counts;
+    if (n_replicas <= 0 || total_slots <= 0) {
+        return counts;
+    }
+    const int base_slots = total_slots / n_replicas;
+    const int rem_slots  = total_slots % n_replicas;
+    counts.resize((size_t) n_replicas);
+    for (int r = 0; r < n_replicas; ++r) {
+        counts[(size_t) r] = base_slots + (r < rem_slots ? 1 : 0);
+    }
+
+    if (n_replicas == 1 || total_slots <= n_replicas || (int) slot_ctx.size() != total_slots) {
+        return counts;
+    }
+
+    int64_t total_reserved = 0;
+    int32_t total_shared   = 0;
+    for (const int32_t c : slot_ctx) {
+        if (c > 0) {
+            total_reserved += c;
+        } else {
+            total_shared += 1;
+        }
+    }
+    int64_t shared_w = 1;
+    if (total_shared > 0) {
+        if (total_n_ctx > 0) {
+            const int64_t shared_pool = std::max<int64_t>(0, (int64_t) total_n_ctx - total_reserved);
+            shared_w = std::max<int64_t>(1, (shared_pool + total_shared - 1) / total_shared);
+        } else if (total_reserved > 0 && total_slots > total_shared) {
+            shared_w = std::max<int64_t>(1, total_reserved / (total_slots - total_shared));
+        }
+    }
+
+    const int N = total_slots;
+    const int R = n_replicas;
+    std::vector<int64_t> prefix((size_t) N + 1, 0);
+    for (int i = 0; i < N; ++i) {
+        const int64_t w = slot_ctx[(size_t) i] > 0 ? (int64_t) slot_ctx[(size_t) i] : shared_w;
+        prefix[(size_t) i + 1] = prefix[(size_t) i] + w;
+    }
+
+    // Pass 1: exact contiguous DP minimizing max_r(sum_ctx(replica_r)).
+    constexpr int64_t k_inf = std::numeric_limits<int64_t>::max() / 4;
+    std::vector<std::vector<int64_t>> dp_max((size_t) R + 1, std::vector<int64_t>((size_t) N + 1, k_inf));
+    dp_max[0][0] = 0;
+    for (int r = 1; r <= R; ++r) {
+        for (int j = r; j <= N - (R - r); ++j) {
+            int64_t best = k_inf;
+            for (int i = r - 1; i < j; ++i) {
+                const int64_t seg  = prefix[(size_t) j] - prefix[(size_t) i];
+                const int64_t cand = std::max(dp_max[(size_t) r - 1][(size_t) i], seg);
+                if (cand < best) {
+                    best = cand;
+                }
+            }
+            dp_max[(size_t) r][(size_t) j] = best;
+        }
+    }
+    const int64_t opt_max_ctx = dp_max[(size_t) R][(size_t) N];
+
+    // Pass 2: among all contiguous partitions with every replica's sum_ctx <= opt_max_ctx,
+    // minimize sum_r(cnt_r^2) to balance slot counts (front-loaded on exact ties).
+    std::vector<std::vector<int64_t>> dp_sq((size_t) R + 1, std::vector<int64_t>((size_t) N + 1, k_inf));
+    std::vector<std::vector<int>>     parent((size_t) R + 1, std::vector<int>((size_t) N + 1, -1));
+    dp_sq[0][0] = 0;
+    for (int r = 1; r <= R; ++r) {
+        for (int j = r; j <= N - (R - r); ++j) {
+            int64_t best_sq = k_inf;
+            int     best_i  = -1;
+            for (int i = j - 1; i >= r - 1; --i) {
+                const int64_t seg = prefix[(size_t) j] - prefix[(size_t) i];
+                if (seg > opt_max_ctx || dp_sq[(size_t) r - 1][(size_t) i] >= k_inf) {
+                    continue;
+                }
+                const int64_t cnt = (int64_t) (j - i);
+                const int64_t sq  = dp_sq[(size_t) r - 1][(size_t) i] + cnt * cnt;
+                if (sq < best_sq) {
+                    best_sq = sq;
+                    best_i  = i;
+                }
+            }
+            dp_sq[(size_t) r][(size_t) j]  = best_sq;
+            parent[(size_t) r][(size_t) j] = best_i;
+        }
+    }
+
+    if (parent[(size_t) R][(size_t) N] < 0) {
+        return counts;
+    }
+
+    int cur = N;
+    for (int r = R; r >= 1; --r) {
+        const int prev = parent[(size_t) r][(size_t) cur];
+        counts[(size_t) r - 1] = cur - prev;
+        cur = prev;
+    }
+    return counts;
 }
 
 common_params server_replica_make_params_for_test(
@@ -728,10 +843,8 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
             }
             return plan;
         }
-        if (has_explicit_tensor_split(base_params) || base_params.main_gpu != 0 ||
-                base_params.n_cpu_moe_set || base_params.n_cpu_moe_auto || has_explicit_tbo(base_params) ||
-                base_params.no_kv_offload || base_params.n_gpu_layers == 0 || !base_params.slot_ctx.empty()) {
-            plan.reason = "custom device/offload/slot-ctx flags explicitly set";
+        if (!server_replica_auto_params_ok(base_params)) {
+            plan.reason = "custom device/offload flags explicitly set";
             return plan;
         }
         if (!server_replica_auto_mmproj_allowed(base_params, gpus.front())) {
@@ -752,8 +865,8 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
                                        total_slots, plan.global_params.slot_ctx.size());
         return plan;
     }
-    const int base_slots  = total_slots / target_replicas;
-    const int rem_slots   = total_slots % target_replicas;
+    const std::vector<int> slot_counts = server_replica_partition_slots(
+            plan.global_params.slot_ctx, plan.global_params.n_ctx, total_slots, target_replicas);
 
     std::vector<ggml_backend_dev_t> chosen_devs(gpus.begin(), gpus.begin() + target_replicas);
     std::vector<common_params> rep_params;
@@ -763,7 +876,7 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
 
     int offset = 0;
     for (int r = 0; r < target_replicas; ++r) {
-        const int np_r = base_slots + (r < rem_slots ? 1 : 0);
+        const int np_r = slot_counts[(size_t) r];
         offsets.push_back(offset);
 
         common_params rp = make_replica_params(
@@ -819,17 +932,18 @@ int server_replica_select_best(
 
     const size_t n = views.size();
     struct rep_score {
-        size_t idx           = 0;
-        bool   fits_cap      = true;
-        bool   fits_ctx      = true;
-        bool   has_free      = false;
-        bool   is_idle_gpu   = false;
-        bool   live_idle     = false;
-        bool   has_empty     = false;
-        int64_t oldest_idle  = std::numeric_limits<int64_t>::max();
-        double load_ratio    = 0.0;
-        size_t best_warm_lcp = 0; // non-evicting continuation / RAM cache hit
-        size_t best_any_lcp  = 0; // fallback tie-breaker when no empty slots remain
+        size_t  idx              = 0;
+        bool    fits_cap         = true;
+        bool    fits_ctx         = true;
+        bool    has_free         = false;
+        bool    is_idle_gpu      = false;
+        bool    live_idle        = false;
+        bool    has_empty        = false;
+        int32_t min_free_fit_ctx = 0;
+        int64_t oldest_idle      = std::numeric_limits<int64_t>::max();
+        double  load_ratio       = 0.0;
+        size_t  best_warm_lcp    = 0; // non-evicting continuation / RAM cache hit
+        size_t  best_any_lcp     = 0; // fallback tie-breaker when no empty slots remain
     };
 
     std::vector<rep_score> scores(n);
@@ -856,9 +970,17 @@ int server_replica_select_best(
         any_fits_cap |= s.fits_cap;
         any_fits_ctx |= (s.fits_cap && s.fits_ctx);
 
+        int32_t min_idle_fit_ctx = std::numeric_limits<int32_t>::max();
+        int32_t min_any_fit_ctx  = std::numeric_limits<int32_t>::max();
         for (const auto & slot : v.slots) {
             const bool slot_fits = prompt_tokens.empty() || slot.n_ctx <= 0 || prompt_tokens.size() < (size_t) slot.n_ctx;
+            if (slot_fits && slot.n_ctx > 0) {
+                min_any_fit_ctx = std::min(min_any_fit_ctx, slot.n_ctx);
+            }
             if (!slot.busy && slot_fits) {
+                if (slot.n_ctx > 0) {
+                    min_idle_fit_ctx = std::min(min_idle_fit_ctx, slot.n_ctx);
+                }
                 if (slot.tokens.empty()) {
                     s.has_empty   = true;
                     s.oldest_idle = std::numeric_limits<int64_t>::min();
@@ -886,6 +1008,13 @@ int server_replica_select_best(
                     }
                 }
             }
+        }
+        if (min_idle_fit_ctx < std::numeric_limits<int32_t>::max()) {
+            s.min_free_fit_ctx = min_idle_fit_ctx;
+        } else if (min_any_fit_ctx < std::numeric_limits<int32_t>::max()) {
+            s.min_free_fit_ctx = min_any_fit_ctx;
+        } else if (v.max_slot_n_ctx > 0) {
+            s.min_free_fit_ctx = v.max_slot_n_ctx;
         }
         if (!prompt_tokens.empty() && s.fits_ctx) {
             for (const auto & ram_toks : v.ram_prompts) {
@@ -917,11 +1046,55 @@ int server_replica_select_best(
         capable.push_back(i);
     }
 
-    bool any_free     = false;
+    bool any_free = false;
+    for (size_t i : capable) {
+        any_free |= scores[i].has_free;
+    }
+
+    // Tightest-fit protection for asymmetric --slot-ctx replicas:
+    // When multiple free replicas can serve a prompt and their tightest fitting slot sizes differ,
+    // keep the tightest-fit replica(s) (and any oversized replica with a warm-prefix continuation hit)
+    // so short cold requests fill tighter slots first instead of stealing an idle oversized slot.
+    std::vector<size_t> candidates;
+    candidates.reserve(capable.size());
+    for (size_t i : capable) {
+        if (any_free && !scores[i].has_free) {
+            continue;
+        }
+        candidates.push_back(i);
+    }
+
+    if (any_free && !prompt_tokens.empty() && candidates.size() > 1) {
+        bool all_have_fit_ctx = true;
+        int32_t min_fit_ctx   = std::numeric_limits<int32_t>::max();
+        int32_t max_fit_ctx   = 0;
+        for (size_t i : candidates) {
+            const int32_t c = scores[i].min_free_fit_ctx;
+            if (c <= 0) {
+                all_have_fit_ctx = false;
+                break;
+            }
+            min_fit_ctx = std::min(min_fit_ctx, c);
+            max_fit_ctx = std::max(max_fit_ctx, c);
+        }
+        if (all_have_fit_ctx && min_fit_ctx < max_fit_ctx) {
+            std::vector<size_t> tight;
+            tight.reserve(candidates.size());
+            for (size_t i : candidates) {
+                if (scores[i].min_free_fit_ctx == min_fit_ctx ||
+                        scores[i].best_warm_lcp >= k_prefix_hit_min_tokens) {
+                    tight.push_back(i);
+                }
+            }
+            if (!tight.empty()) {
+                candidates = std::move(tight);
+            }
+        }
+    }
+
     bool any_idle_gpu = false;
     size_t best_idle_gpu_warm_lcp = 0;
-    for (size_t i : capable) {
-        any_free     |= scores[i].has_free;
+    for (size_t i : candidates) {
         any_idle_gpu |= scores[i].is_idle_gpu;
         if (scores[i].is_idle_gpu) {
             best_idle_gpu_warm_lcp = std::max(best_idle_gpu_warm_lcp, scores[i].best_warm_lcp);
@@ -929,16 +1102,12 @@ int server_replica_select_best(
     }
 
     // Filter eligible pool:
-    //  - If any capable replica has free slot capacity, exclude full replicas.
-    //  - If a capable GPU is completely idle, prefer idle GPUs unless a busy multi-slot GPU has a huge
+    //  - If a candidate GPU is completely idle, prefer idle GPUs unless a busy multi-slot GPU has a huge
     //    warm-slot cache hit (> 256 tokens better than every idle GPU) to preserve cold spread.
     std::vector<size_t> pool;
-    pool.reserve(capable.size());
-    for (size_t i : capable) {
+    pool.reserve(candidates.size());
+    for (size_t i : candidates) {
         const auto & s = scores[i];
-        if (any_free && !s.has_free) {
-            continue;
-        }
         if (any_free && any_idle_gpu && !s.is_idle_gpu) {
             const bool strong_hit = s.best_warm_lcp >= k_strong_hit_over_idle_tokens &&
                                     s.best_warm_lcp > best_idle_gpu_warm_lcp + k_strong_hit_over_idle_tokens;
@@ -956,7 +1125,7 @@ int server_replica_select_best(
 
     if (any_free && max_warm_lcp >= k_prefix_hit_min_tokens) {
         // Non-evicting warm KV prefix hit path among replicas with free slot capacity:
-        // pick highest warm hit (prefer live idle slot > RAM cache > lower load > LRU > RR).
+        // pick highest warm hit (prefer live idle slot > tightest fit > lower load > LRU > RR).
         return (int) *std::min_element(pool.begin(), pool.end(), [&](size_t a, size_t b) {
             const auto & sa = scores[a];
             const auto & sb = scores[b];
@@ -965,6 +1134,9 @@ int server_replica_select_best(
             }
             if (sa.live_idle != sb.live_idle) {
                 return sa.live_idle > sb.live_idle;
+            }
+            if (sa.min_free_fit_ctx > 0 && sb.min_free_fit_ctx > 0 && sa.min_free_fit_ctx != sb.min_free_fit_ctx) {
+                return sa.min_free_fit_ctx < sb.min_free_fit_ctx;
             }
             if (sa.load_ratio != sb.load_ratio) {
                 return sa.load_ratio < sb.load_ratio;
@@ -981,6 +1153,11 @@ int server_replica_select_best(
     return (int) *std::min_element(pool.begin(), pool.end(), [&](size_t a, size_t b) {
         const auto & sa = scores[a];
         const auto & sb = scores[b];
+        if (any_free && !prompt_tokens.empty() &&
+                sa.min_free_fit_ctx > 0 && sb.min_free_fit_ctx > 0 &&
+                sa.min_free_fit_ctx != sb.min_free_fit_ctx) {
+            return sa.min_free_fit_ctx < sb.min_free_fit_ctx;
+        }
         if (sa.load_ratio != sb.load_ratio) {
             return sa.load_ratio < sb.load_ratio;
         }
