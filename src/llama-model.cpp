@@ -1694,6 +1694,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
             return t->ne[0] % 256 != 0 ? t->ne[0] : 256;
         }
+        if (type == GGML_TYPE_S4G64) {
+            return axis == 1 ? 16 : (axis == 0 ? 64 : 1);
+        }
         if (type == GGML_TYPE_Q8_CR || type == GGML_TYPE_Q5_CR || type == GGML_TYPE_Q6_CR) {
             return axis == 0 ? 256 : 1;
         }

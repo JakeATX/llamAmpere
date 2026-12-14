@@ -27,6 +27,7 @@
 #include "ggml-inksjd128.h"
 #include "ggml-ai4-decode.h"
 #include "ggml-ai8h.h"
+#include "ggml-s4g64.h"
 #include "ggml-nano-q8mv.h"
 #include "nmse-masked-inf.h"
 #include "../ggml/src/ggml-impl.h"
@@ -19851,6 +19852,41 @@ static bool is_aif25_v3_family(ggml_type t) {
            t == GGML_TYPE_AIF35_V3 || t == GGML_TYPE_AIF35_V3_128;
 }
 
+static bool is_s4g64(ggml_type t) {
+    return t == GGML_TYPE_S4G64;
+}
+
+static void init_tensor_s4g64_random(ggml_tensor * t, const std::vector<bool> * used = nullptr) {
+    GGML_ASSERT(is_s4g64(t->type) && ggml_is_contiguous(t) && t->ne[0] % 64 == 0 && t->ne[1] % 16 == 0);
+    std::random_device rd;
+    const char * seed_env = getenv("GGML_TEST_SEED");
+    std::mt19937 rng(seed_env ? (unsigned) strtoul(seed_env, nullptr, 10) : rd());
+    const int64_t K = t->ne[0];
+    const int64_t M = t->ne[1];
+    const int64_t n_exp = t->ne[2] * t->ne[3];
+    const int64_t n_slabs = M / 16;
+    const size_t sb = ggml_s4g64_slab_nbytes(K);
+    GGML_ASSERT(sb > 0);
+    std::vector<uint8_t> buf(ggml_nbytes(t));
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<float> slab_f32((size_t) 16 * (size_t) K);
+    for (int64_t e = 0; e < n_exp; ++e) {
+        uint8_t * eptr = buf.data() + (size_t) e * (size_t) n_slabs * sb;
+        if (used && !(*used)[(size_t) e]) {
+            memset(eptr, 0xFF, (size_t) n_slabs * sb);
+            continue;
+        }
+        for (int64_t g = 0; g < n_slabs; ++g) {
+            for (float & v : slab_f32) {
+                v = nd(rng);
+            }
+            const bool ok = ggml_s4g64_quantize_slab(slab_f32.data(), K, eptr + (size_t) g * sb, sb);
+            GGML_ASSERT(ok);
+        }
+    }
+    ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+}
+
 static void init_tensor_aif25_v3_random(ggml_tensor * t, const std::vector<bool> * used = nullptr) {
     GGML_ASSERT(is_aif25_v3_family(t->type) && ggml_is_contiguous(t));
     const bool is35 = (t->type == GGML_TYPE_AIF35_V3 || t->type == GGML_TYPE_AIF35_V3_128);
@@ -19991,7 +20027,9 @@ struct test_mul_mat_ai4 : public test_mul_mat {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (is_aif25_v3_family(t->type)) {
+            if (is_s4g64(t->type)) {
+                init_tensor_s4g64_random(t);
+            } else if (is_aif25_v3_family(t->type)) {
                 init_tensor_aif25_v3_random(t);
             } else if (is_ai4_family(t->type)) {
                 init_tensor_ai4_random(t);
@@ -21858,7 +21896,9 @@ struct test_mul_mat_id_ai4 : public test_mul_mat_id {
         }
         if (initialize_all) { std::fill(used.begin(), used.end(), true); }
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (is_aif25_v3_family(t->type)) {
+            if (is_s4g64(t->type)) {
+                init_tensor_s4g64_random(t, &used);
+            } else if (is_aif25_v3_family(t->type)) {
                 init_tensor_aif25_v3_random(t, &used);
             } else if (is_ai4_family(t->type)) {
                 init_tensor_ai4_random(t, &used);
@@ -22734,7 +22774,9 @@ struct test_mul_mat_id_moegroup : public test_mul_mat_id_ai4 {
         std::vector<bool> used((size_t) n_mats, false);
         fill_moegroup_ids(ctx, &used);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (is_ai4_family(t->type)) {
+            if (is_s4g64(t->type)) {
+                init_tensor_s4g64_random(t, &used);
+            } else if (is_ai4_family(t->type)) {
                 init_tensor_ai4_random(t, &used);
             } else if (t->type != GGML_TYPE_I32) {
                 init_tensor_uniform(t);
@@ -45962,6 +46004,43 @@ static const ggml_type other_types[] = {
 #pragma optimize("", off)
 #endif
 
+static void add_s4g64_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    const ggml_type t = GGML_TYPE_S4G64;
+    // Dense decode, verify (1..64), and prefill (65..512), including odd K % 128 != 0 (64, 192, 320) and real 27B/35B-A3B/Inkling shapes.
+    for (int64_t n : {1, 2, 4, 5, 8, 9, 16, 17, 24, 32, 33, 64, 65, 129}) {
+        cases.emplace_back(new test_mul_mat_ai4(16,  n, 64,   t));
+        cases.emplace_back(new test_mul_mat_ai4(48,  n, 192,  t));
+        cases.emplace_back(new test_mul_mat_ai4(400, n, 320,  t));
+        cases.emplace_back(new test_mul_mat_ai4(640, n, 2048, t));
+    }
+    for (int64_t n : {1, 8, 24, 64, 128, 512}) {
+        cases.emplace_back(new test_mul_mat_ai4(144,  n, 1152, t));
+        cases.emplace_back(new test_mul_mat_ai4(2048, n, 5120, t));
+    }
+    cases.emplace_back(new test_mul_mat_ai4(128, 1, 5120, t));
+
+    // MoE routed experts (Inkling 128 top-8, 35B-A3B 256 top-8, small-expert dup/skip, and odd K/64).
+    for (int n : {1, 5, 8, 9, 16, 33, 65, 129}) {
+        for (bool dup : {false, true}) {
+            cases.emplace_back(new test_mul_mat_id_ai4(t, 128, 8, true,  256, n, 2304, dup));
+            cases.emplace_back(new test_mul_mat_id_ai4(t, 128, 8, false, 256, n, 1152, dup));
+        }
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 16, 4, false, 48, n, 192, true, true, 1));
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 16, 8, true,  64, n, 320, false, false, 1));
+    }
+    for (int n : {1, 8, 33, 129}) {
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 256, 8, true,  512,  n, 2048));
+        cases.emplace_back(new test_mul_mat_id_ai4(t, 256, 8, false, 2048, n, 512, false, false, 1));
+    }
+    for (int n : {1, 8, 64}) {
+        cases.emplace_back(new test_mul_mat_id_ai4_pair(t, 32, 8, 128, n, 192, 1));
+        cases.emplace_back(new test_mul_mat_id_ai4_pair(t, 64, 8, 256, n, 2048, 0));
+    }
+    // Intermediate ne11 and contig/strided ids coverage.
+    cases.emplace_back(new test_mul_mat_id_moegroup(t, 12, 6, false, 48, 6, 320, 2, true, 1, 1));
+    cases.emplace_back(new test_mul_mat_id_moegroup(t, 16, 8, false, 48, 5, 512, 4, false, 1, 1));
+}
+
 // AI+ rates 2 and 3 parity matrix (correctness cases only) on the unit types AIT2_U / AIT3_U; with
 // GGML_CUDA_AI23_FAST=1 these run the IMMA kernels, unset the rate-k reference path: mmv (n 1-8), GEMM BN64 / BN128,
 // H256 and H128 tails, partial 128-row CTAs, mmv-ID / GEMM-ID with 512 experts top 10, small expert counts, repeated ids.
@@ -49796,6 +49875,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     add_ai23_cases(test_cases);
+    add_s4g64_cases(test_cases);
     add_ink200_cases(test_cases);
     add_tokfirst_cases(test_cases);
     add_moegroup_cases(test_cases);

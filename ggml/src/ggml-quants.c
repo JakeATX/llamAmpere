@@ -12,6 +12,8 @@
 #include "ggml-ai4-decode.h"
 #include "ggml-ai8h.h"
 #include "ggml-ai8h-impl.h"
+#include "ggml-s4g64.h"
+#include "ggml-s4g64-impl.h"
 #include "ggml-ait.h"
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
@@ -2663,6 +2665,21 @@ size_t quantize_ai8h(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     char * qslab = (char *) dst;
     for (int64_t g = 0; g < ng; ++g) {
         const bool ok = ai8h_quantize_slab_f32(src + (size_t) g * AI8H_SLAB_ROWS * (size_t) n_per_row, n_per_row, qslab);
+        GGML_ASSERT(ok);
+        qslab += slab_bytes;
+    }
+    return (size_t) ng * slab_bytes;
+}
+
+size_t quantize_s4g64(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void) quant_weights;
+    GGML_ASSERT(nrow >= 0 && (nrow % S4G64_SLAB_ROWS) == 0);
+    GGML_ASSERT(n_per_row > 0 && (n_per_row % S4G64_SPAN) == 0);
+    const size_t slab_bytes = s4g64_slab_nbytes(n_per_row);
+    const int64_t ng = nrow / S4G64_SLAB_ROWS;
+    char * qslab = (char *) dst;
+    for (int64_t g = 0; g < ng; ++g) {
+        const bool ok = s4g64_quantize_slab_f32(src + (size_t) g * S4G64_SLAB_ROWS * (size_t) n_per_row, n_per_row, qslab);
         GGML_ASSERT(ok);
         qslab += slab_bytes;
     }
@@ -6386,6 +6403,13 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                     return false;
                 }
             } break;
+        case GGML_TYPE_S4G64:
+            {
+                if (!s4g64_validate_data(data, nbytes)) {
+                    fprintf(stderr, "%s: invalid S4G64 slab data (nbytes=%zu)\n", __func__, nbytes);
+                    return false;
+                }
+            } break;
         case GGML_TYPE_AIF25_V3:
         case GGML_TYPE_AIF25_V3_128:
             return ggml_aif25_v3_validate_data(type, data, nbytes);
@@ -6500,6 +6524,93 @@ bool ggml_ai8h_vec_dot_slab_f32(const void * data, int64_t K, int64_t g, const f
     }
     const uint8_t * slab = (const uint8_t *) data + (size_t) g * sb;
     return ai8h_vec_dot_slab_f32(K, slab, x, x_rot_scratch, y16);
+}
+
+size_t ggml_s4g64_slab_nbytes(int64_t K) {
+    return s4g64_slab_nbytes(K);
+}
+
+bool ggml_s4g64_quantize_slab(const float * x, int64_t K, void * dst_slab, size_t nbytes) {
+    const size_t sb = s4g64_slab_nbytes(K);
+    if (sb == 0 || nbytes != sb) {
+        return false;
+    }
+    return s4g64_quantize_slab_f32(x, K, dst_slab);
+}
+
+bool ggml_s4g64_quantize_slab_ex(
+        const float * x,
+        int64_t       K,
+        void *        dst_slab,
+        size_t        nbytes,
+        uint64_t      seed,
+        int64_t       g64_offset,
+        float         tensor_scale,
+        bool          allow_neg8) {
+    const size_t sb = s4g64_slab_nbytes(K);
+    if (sb == 0 || nbytes != sb) {
+        return false;
+    }
+    return s4g64_quantize_slab_ex(x, K, dst_slab, seed, g64_offset, tensor_scale, allow_neg8);
+}
+
+bool ggml_s4g64_dequantize_slab(const void * data, int64_t K, int64_t g, float * y) {
+    return ggml_s4g64_dequantize_slab_ex(data, K, g, y, 0u, 0, 1.0f);
+}
+
+bool ggml_s4g64_dequantize_slab_ex(
+        const void * data,
+        int64_t      K,
+        int64_t      g,
+        float *      y,
+        uint64_t     seed,
+        int64_t      g64_offset,
+        float        tensor_scale) {
+    const size_t sb = s4g64_slab_nbytes(K);
+    if (sb == 0 || data == NULL || y == NULL || g < 0) {
+        return false;
+    }
+    if ((uint64_t) g > (SIZE_MAX - sb) / sb || (uint64_t) K > SIZE_MAX / (S4G64_SLAB_ROWS * sizeof(float))) {
+        return false;
+    }
+    const uint8_t * slab = (const uint8_t *) data + (size_t) g * sb;
+    if (!s4g64_validate_data(slab, sb)) {
+        return false;
+    }
+    return s4g64_dequantize_slab_f32_ex(slab, K, y, seed, g64_offset, tensor_scale);
+}
+
+bool ggml_s4g64_dequantize_slab_rotated(const void * data, int64_t K, int64_t g, float * y_rot) {
+    const size_t sb = s4g64_slab_nbytes(K);
+    if (sb == 0 || data == NULL || y_rot == NULL || g < 0) {
+        return false;
+    }
+    if ((uint64_t) g > (SIZE_MAX - sb) / sb || (uint64_t) K > SIZE_MAX / (S4G64_SLAB_ROWS * sizeof(float))) {
+        return false;
+    }
+    const uint8_t * slab = (const uint8_t *) data + (size_t) g * sb;
+    if (!s4g64_validate_data(slab, sb)) {
+        return false;
+    }
+    return s4g64_dequantize_slab_rotated_ex(slab, K, y_rot, 1.0f);
+}
+
+bool ggml_s4g64_vec_dot_slab_rot(const void * data, int64_t K, int64_t g, const float * x_rot, float * y16) {
+    const size_t sb = s4g64_slab_nbytes(K);
+    if (sb == 0 || data == NULL || x_rot == NULL || y16 == NULL || g < 0) {
+        return false;
+    }
+    const uint8_t * slab = (const uint8_t *) data + (size_t) g * sb;
+    return s4g64_vec_dot_slab_rot_ex(K, slab, x_rot, y16, 1.0f);
+}
+
+bool ggml_s4g64_vec_dot_slab_f32(const void * data, int64_t K, int64_t g, const float * x, float * x_rot_scratch, float * y16) {
+    const size_t sb = s4g64_slab_nbytes(K);
+    if (sb == 0 || data == NULL || x == NULL || x_rot_scratch == NULL || y16 == NULL || g < 0) {
+        return false;
+    }
+    const uint8_t * slab = (const uint8_t *) data + (size_t) g * sb;
+    return s4g64_vec_dot_slab_f32_ex(K, slab, x, x_rot_scratch, y16, 0u, 0, 1.0f);
 }
 
 bool ggml_aif175_quantize_slab(const float * x, int64_t K, void * data, size_t nbytes) {

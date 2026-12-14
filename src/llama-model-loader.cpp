@@ -72,6 +72,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_EXL3:      name = LLAMA_FTYPE_PREFIX "EXL3 (exllamav3 trellis)"; break;
         case LLAMA_FTYPE_MOSTLY_AI4:       name = LLAMA_FTYPE_PREFIX "AI+ trellis"; break;
         case LLAMA_FTYPE_MOSTLY_AI8H:      name = LLAMA_FTYPE_PREFIX "AI8H (Hadamard 8-bit)"; break;
+        case LLAMA_FTYPE_MOSTLY_S4G64:     name = LLAMA_FTYPE_PREFIX "S4G64 (4.25 bpw INT4 TC)"; break;
         case LLAMA_FTYPE_MOSTLY_AI65NL:    name = LLAMA_FTYPE_PREFIX "AI6.5NL (6.625 bpw)"; break;
         case LLAMA_FTYPE_MOSTLY_AIF25_V3:  name = LLAMA_FTYPE_PREFIX "AIF25_V3 - 2.56 bpw zero-SMEM Irwin-Hall"; break;
         case LLAMA_FTYPE_MOSTLY_AIF35_V3:  name = LLAMA_FTYPE_PREFIX "AIF35_V3 - 3.56 bpw zero-SMEM Irwin-Hall"; break;
@@ -1695,6 +1696,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_PTQ1_0:  ftype = LLAMA_FTYPE_MOSTLY_PTQ1_0;  break;
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
             case GGML_TYPE_AI8H:    ftype = LLAMA_FTYPE_MOSTLY_AI8H;    break;
+            case GGML_TYPE_S4G64:   ftype = LLAMA_FTYPE_MOSTLY_S4G64;   break;
             case GGML_TYPE_AIF25_V3:
             case GGML_TYPE_AIF25_V3_128: ftype = LLAMA_FTYPE_MOSTLY_AIF25_V3; break;
             case GGML_TYPE_AIF35_V3:

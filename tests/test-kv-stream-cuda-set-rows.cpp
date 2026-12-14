@@ -108,6 +108,7 @@ int main() {
                 case GGML_TYPE_Q6_CR:
                 case GGML_TYPE_Q8_CR:
                 case GGML_TYPE_AI8H:
+                case GGML_TYPE_S4G64:
                 case GGML_TYPE_AI65NL:
                 case GGML_TYPE_AIF25_V3:
                 case GGML_TYPE_AIF25_V3_128:

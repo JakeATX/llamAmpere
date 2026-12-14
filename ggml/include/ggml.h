@@ -389,6 +389,8 @@ extern "C" {
         // 150 (AI6.5NL-s32i4 test layout) is retired: AI6.5NL is the approved v8 layout, type 131 above.
         GGML_TYPE_AI8H_TEST   = 151, // Hadamard-rotated 8-bit integer with 4-bit /32 sub-scales (SPAN=128, 16-row slabs, 8.250 bpw)
         GGML_TYPE_AI8H        = GGML_TYPE_AI8H_TEST,
+        GGML_TYPE_S4G64_TEST  = 152, // Native signed INT4 tensor-core format (SPAN=64, D*H64 rotation, 16-row slabs, 4.250 bpw)
+        GGML_TYPE_S4G64       = GGML_TYPE_S4G64_TEST,
         // AIF25_V3 (IH3-4b, zero-SMEM zero-table packed 4-way SIMD Irwin-Hall 2.5-bit):
         GGML_TYPE_AIF25_V3     = 155, // SPAN=256 (H256), 1,312 B per 16x256 slab (82 B/row, 2.5625 bpw), K % 256 == 0
         GGML_TYPE_AIF25_V3_128 = 156, // SPAN=128 (H128),   672 B per 16x128 slab (42 B/row, 2.6250 bpw), K % 128 == 0
@@ -458,6 +460,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q6_CR   = 31, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3  = 32, // except 1d tensors (upstream uses 29 = our Q8_CR)
         GGML_FTYPE_MOSTLY_AI8H     = 33, // except 1d tensors (Hadamard-rotated 8-bit slabs)
+        GGML_FTYPE_MOSTLY_S4G64    = 34, // except 1d tensors (Signed INT4 group-64 rotated slabs)
         GGML_FTYPE_MOSTLY_AIF25_V3 = 59, // 2.5-bit zero-SMEM Irwin-Hall slabs (SPAN=256/128), except 1d/embd tensors
         GGML_FTYPE_MOSTLY_AIF35_V3 = 60, // 3.5-bit zero-SMEM Irwin-Hall slabs (SPAN=256/128), except 1d/embd tensors
     };

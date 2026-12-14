@@ -1665,7 +1665,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         for (const auto & layer : model.layers) {
             for (const auto * weight : {layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps,
                                        layer.ffn_gate_up_exps}) {
-                if (weight && (ggml_ai4_rate(weight->type) != 0 || ggml_ait_rate(weight->type) != 0 || weight->type == GGML_TYPE_AI65NL)) {
+                if (weight && (ggml_ai4_rate(weight->type) != 0 || ggml_ait_rate(weight->type) != 0 || weight->type == GGML_TYPE_AI65NL || weight->type == GGML_TYPE_S4G64)) {
                     return true;
                 }
             }
@@ -4427,7 +4427,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         // AI65NL / AI8H heads have no plain rows (16-row slabs): the shortlist head is decoded from the slabs into Q6_K
         // rows (LLAMA_DRAFT_HEAD_Q4=1: Q4_0) with llama_draft_compact_build, the decoder of the one-card AI compact head
         // (same rows fnv64 as one card for an AI65NL head); static map (no hot slots, LLAMA_DRAFT_HOT_AI is not read here).
-        const bool ai_head = head->type == GGML_TYPE_AI65NL || head->type == GGML_TYPE_AI8H;
+        const bool ai_head = head->type == GGML_TYPE_AI65NL || head->type == GGML_TYPE_AI8H || head->type == GGML_TYPE_S4G64;
         const ggml_type ai_ct = llama_draft_head_q4_enabled() && llama_draft_head_q4_can_convert(GGML_TYPE_Q6_K, head->ne[0]) ?
                 GGML_TYPE_Q4_0 : GGML_TYPE_Q6_K;
         const char * why = nullptr;
@@ -4610,7 +4610,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         const int force = env != nullptr && env[0] != '\0' ? atoi(env) : -1;
         is_exl3 = ggml_exl3_bits(head->type) != 0;
         const bool is_exl3_nt = ggml_type_is_exl3_nt(head->type);
-        is_ai   = llama_draft_head_is_ai(head_model->arch == LLM_ARCH_QWEN4EXP, head->type); // [M5-RES] AI8H of other archs: opt-in
+        is_ai   = llama_draft_head_is_ai(head_model->arch == LLM_ARCH_QWEN4EXP || head->type == GGML_TYPE_S4G64, head->type); // [M5-RES] AI8H of other archs: opt-in; S4G64 slabs supported
         // Keep Inkling 2 Mini on v1 slab behavior; allow Qwen4 on v1/v2/AI8H slabs
         const bool full_head = llama_draft_vocab_full_head(head);
         // fork (Q4ARCH-G4): LLAMA_DRAFT_HEAD_Q4=1 builds a Q4_0 compact head when it shrinks plain or AI+ rows

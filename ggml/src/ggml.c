@@ -1021,6 +1021,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = NULL, // 16-row units, not row-addressable
         .from_float_ref           = NULL,
     },
+    [GGML_TYPE_S4G64] = {
+        .type_name                = "s4g64",
+        .blck_size                = 64,
+        .type_size                = 34,   // 544 B per 16x64 unit (32 B d[16] + 512 B int4 q) -> 34 B/row-block (4.250 bpw)
+        .is_quantized             = true,
+        .to_float                 = NULL, // 16-row units, not row-addressable
+        .from_float_ref           = NULL,
+    },
     [GGML_TYPE_AI65NL] = {
         .type_name                = "ai65nl",
         .blck_size                = 128,
@@ -2311,6 +2319,7 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_NVFP4:         wtype = GGML_TYPE_NVFP4; break;
         case GGML_FTYPE_MOSTLY_F8_E4M3:       wtype = GGML_TYPE_F8_E4M3; break;
         case GGML_FTYPE_MOSTLY_AI8H:          wtype = GGML_TYPE_AI8H;    break;
+        case GGML_FTYPE_MOSTLY_S4G64:         wtype = GGML_TYPE_S4G64;   break;
         case GGML_FTYPE_MOSTLY_AIF25_V3:      wtype = GGML_TYPE_AIF25_V3; break;
         case GGML_FTYPE_MOSTLY_AIF35_V3:      wtype = GGML_TYPE_AIF35_V3; break;
         case GGML_FTYPE_MOSTLY_Q2_K:          wtype = GGML_TYPE_Q2_K;  break;
@@ -11416,6 +11425,7 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_Q8_0:    result = quantize_q8_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q8_CR:   result = quantize_q8_cr  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AI8H:    result = quantize_ai8h   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_S4G64:   result = quantize_s4g64  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q5_CR:   result = quantize_q5_cr  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q6_CR:   result = quantize_q6_cr  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_MXFP4:   result = quantize_mxfp4  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;

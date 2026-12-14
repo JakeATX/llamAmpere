@@ -451,6 +451,8 @@ static void test_ai_local_slab_hot_refresh() {
     printf("=== [DRAFT-HOT-AI] local-slab hot refresh equivalence ===\n");
     check(llama_is_ai_local_slab_type(GGML_TYPE_AI65NL), "AI65NL is local-slab");
     check(llama_is_ai_local_slab_type(GGML_TYPE_AI8H),   "AI8H is local-slab");
+    check(llama_is_ai_local_slab_type(GGML_TYPE_S4G64),  "S4G64 is local-slab");
+    check(llama_ai_slab_nbytes(GGML_TYPE_S4G64, 192) == 3 * 544, "S4G64 slab bytes exact");
     check(llama_is_ai_local_slab_type(GGML_TYPE_AIT4_U), "AIT4_U is local-slab");
     check(!llama_is_ai_local_slab_type(GGML_TYPE_AIT4),  "AIT4 (non-local col scales) excluded");
 
