@@ -8,6 +8,7 @@
 // host RAM 5 GiB floor veto, hysteresis, 51,072-cell floor clamping, and Stage 3 -> Stage 1 reset.
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1379,7 +1380,7 @@ static inline void llama_kv_tier_finalize_peak_admission(
 // ============================================================================
 
 struct llama_kv_tier_config {
-    bool     enabled          = true;  // LLAMA_KV_TIER=auto (default ON; kill switch: LLAMA_KV_TIER=off|0)
+    bool     enabled          = true;  // LLAMA_KV_TIER=auto (default ON on Linux, OFF on Windows; kill switch: LLAMA_KV_TIER=off|0)
     bool     explicit_on      = false; // true when LLAMA_KV_TIER was explicitly set (auto|on|true|1|force)
     bool     force_on         = false; // true when LLAMA_KV_TIER=force|on|true|1 (overrides fixed static budgets)
     bool     floor_explicit   = false; // true when LLAMA_KV_TIER_FLOOR_CELLS or LLAMA_LSA_KEEP_MIN_CELLS was set
@@ -1390,6 +1391,53 @@ struct llama_kv_tier_config {
     int64_t  reserve_mib      = 1024;  // LLAMA_KV_TIER_RESERVE_MIB (default 1,024 MiB)
     bool     headless         = false; // LLAMA_KV_TIER_HEADLESS=1
 };
+
+// Dynamic Tiered KV defaults ON on Linux and OFF on Windows until Windows VMM/QSA verification completes.
+static inline bool llama_kv_tier_default_enabled() {
+#if defined(_WIN32)
+    return false;
+#else
+    return true;
+#endif
+}
+
+// Parse LLAMA_KV_TIER override against a caller-supplied platform default (pure helper for config + unit tests).
+static inline void llama_kv_tier_resolve_enabled(
+        const char * env_val,
+        bool         default_enabled,
+        bool       & enabled_out,
+        bool       & explicit_on_out,
+        bool       & force_on_out) {
+    enabled_out     = default_enabled;
+    explicit_on_out = false;
+    force_on_out    = false;
+    if (!env_val || !env_val[0]) {
+        return;
+    }
+    auto eq_ci = [](const char * s, const char * lit) {
+        while (*s && *lit) {
+            if (std::tolower(static_cast<unsigned char>(*s)) != std::tolower(static_cast<unsigned char>(*lit))) {
+                return false;
+            }
+            ++s;
+            ++lit;
+        }
+        return *s == '\0' && *lit == '\0';
+    };
+    if (eq_ci(env_val, "auto")) {
+        enabled_out     = true;
+        explicit_on_out = true;
+        force_on_out    = false;
+    } else if (eq_ci(env_val, "on") || eq_ci(env_val, "true") || eq_ci(env_val, "force") || std::strcmp(env_val, "1") == 0) {
+        enabled_out     = true;
+        explicit_on_out = true;
+        force_on_out    = true;
+    } else if (eq_ci(env_val, "off") || eq_ci(env_val, "false") || std::strcmp(env_val, "0") == 0) {
+        enabled_out     = false;
+        explicit_on_out = false;
+        force_on_out    = false;
+    }
+}
 
 const llama_kv_tier_config & llama_kv_tier_cfg();
 
