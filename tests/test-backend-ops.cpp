@@ -15943,6 +15943,14 @@ struct test_head_topk_fused : public test_case {
     int  graph_replays() override { return n_replays; }
     size_t max_tensors() override { return 256; }
     double max_nmse_err() override { return 5e-4; }
+    // the order of a top_k row is not specified (the CPU swaps its first two), so compare the sorted indices and values
+    double err(const float * a, const float * b, size_t n) override {
+        std::vector<float> a2(a, a + n);
+        std::vector<float> b2(b, b + n);
+        std::sort(a2.begin(), a2.end());
+        std::sort(b2.begin(), b2.end());
+        return nmse(a2.data(), b2.data(), n);
+    }
     bool deterministic(ggml_backend_t backend) override {
         GGML_UNUSED(backend);
         return true;
