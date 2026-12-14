@@ -1,67 +1,78 @@
-# llamAmpere v0.9.0.3
+# llamAmpere v0.9 (Current Release: v0.9.0.3)
 
-Hotfix on top of **v0.9.0.2** fixing `--preset auto` GPU memory class detection on real 8 GB, 10 GB, 12 GB, and 16 GB NVIDIA GPUs.
+Unified **RTX 30-series (Ampere, `sm_86`)** milestone rolling up every feature, kernel speedup, quantization upgrade, multi-card improvement, and small-card fix from `v0.9` through `v0.9.0.3` into one release. Ships for Linux, Windows, and Docker; vision (image input with `--mmproj`) works across Qwen4-35B-A3B, Inkling 2 Mini, Qwen3.8 27B, and Gemma 4 31B.
 
-### What's New in v0.9.0.3
+> **Plain-English Guide to Terms Used Below:**
+> - **Drafter / MTP (Multi-Token Prediction) / DSpark / DFlash 2:** A lightweight helper (either built into the model or loaded beside it) that guesses the next several tokens at once so the main model verifies them in one parallel pass.
+> - **SJ-KVaRN (4-bit KV cache):** Our 4-bit conversation-memory compression that cuts prompt memory roughly 4× so 100K–1M chats fit on consumer GPUs.
+> - **Dynamic Tiered KV Cache:** Automatically starts conversation memory in fast GPU VRAM and expands seamlessly into host-backed virtual memory as chats grow, preventing out-of-memory crashes.
+> - **Sliding-window drafter cap:** Limits how many past tokens the drafter attends to per user so draft memory does not crowd out the main conversation cache during multi-user serving.
+> - **Latent Sparse Attention (LSA):** Picks only the most relevant past conversation blocks at deep context so long chats stay fast on smaller cards.
+> - **CUDA graph:** Captures a repeating sequence of GPU operations once and replays it with minimal CPU overhead.
+> - **KLD / Top-1 / EAR:** Measures how closely a compressed model matches the full-precision model — lower KLD (KL divergence) is closer, Top-1 is how often the top predicted token matches, and EAR (Expected Agreement Rate) measures full-distribution probability overlap.
+> - **Replica vs. Tensor Split:** Replica mode runs one full copy of a model per GPU for peak multi-user throughput; tensor split divides each layer across both GPUs for faster single-user generation or larger models.
 
-- **Fixed `--preset auto` on Real 8 / 10 / 12 / 16 GB NVIDIA GPUs:**
-  - NVIDIA's CUDA driver and context reserve typically trims `325–379 MiB` off the total VRAM reported by `cudaMemGetInfo()` (for example, `7,859 MiB` on an 8 GB RTX 3070, `9,877 MiB` on a 10 GB RTX 3080, and `11,909–11,963 MiB` on 12 GB RTX 3060 / 3080 Ti cards). Previously, `--preset auto` used a tight `256 MiB` floor margin, which rejected 8 GB cards as "below the 8 GB class" and downgraded 10 GB and 12 GB cards one tier lower.
-  - Widened the `--preset auto` VRAM class floors to `768 MiB` below nominal capacity (`7,424 / 9,472 / 11,520 / 15,616 MiB` for 8 / 10 / 12 / 16 GB, keeping `23,552 MiB` for 24 GB) with zero overlap between adjacent classes, and added unit test coverage for real-card VRAM readings and class boundaries.
+---
+
+### Core Engine & Memory Architecture
+
+- **Dynamic Tiered KV Cache (default ON):** Automatically starts conversation memory in fast GPU VRAM and expands into host-backed virtual memory as context grows — verified across **all 5 RTX 30-series VRAM tiers (8 / 10 / 12 / 16 / 24 GB)** and **6 model families** (including 1-card and 2-card Flash-Next 125B MoE at `71.7 tok/s` at 100K) with **0 out-of-memory errors**, `<= 0.000001` KLD difference, and **100.0% Top-1 agreement**. Also includes headroom planning so optional prompt micro-batch promotion never forces unnecessary host-RAM KV spill on tight 24 GB models (recovering `+61.7%` decode speed and `-1,984 MiB` peak VRAM at 262K on Inkling 2 Mini).
+- **Dynamic Vision VRAM Borrowing (default ON):** Automatically releases **`1.27 GB`** of idle image-encoder workspace between vision turns across Qwen4-35B-A3B, Inkling 2 Mini, Qwen3.8 27B, and Gemma 4 31B, plus `--mmproj-rotate` so short follow-ups avoid reloading the projector.
+- **Adaptive Latent Sparse Attention (LSA) & CUDA Graph Reuse (default ON):** Reuses captured CUDA graphs across sparse-attention decode steps (**`+25.3%`** faster bit-identical decode), dynamically adapts deep-context selection budgets (**`50%–64%`** lower long-context KLD), splits LSA heads cleanly across two GPUs under tensor split, and enables LSA CUDA graph reuse across small-card `8dense`–`16dense` presets (`180K–262K` context fit, `256/256` exact greedy match, 100% GPU prefill).
+- **Whole-Window CUDA Graphs & Faster 4-Bit `SJ-KVaRN` Sealer:** Lossless whole-window CUDA graph execution updates, faster 4-pass 4-bit conversation-cache sealing/packing, vectorized exact-ring attention unpacking, and opt-in virtual-memory (VMM) zero-MiB idle multi-slot pools (saving up to `5.73 GB` VRAM when slots are idle).
+
+### Qwen4-35B-A3B Speed Breakthroughs (1-Card, 2-Card & 6-Bit XL)
+
+All headline speeds measured at ~100K prompt depth on RTX 3090 (chat template, temperature 1.0, 5,120-token natural replies, 4-bit `SJ-KVaRN` KV cache):
+
+- **1-Card 100K (`370.0 tok/s` 1-user · `413.6 tok/s` 4-user):** Closed the 9-to-32-token speculative verify slowdown cliff across residual mixing, 8-bit dense/shared-expert layers, and Mixture-of-Experts routed dispatch, and raised the 4+ user drafter sliding-window default to `192K` (`49,152` tokens/slot). Reaches **`370.0 tok/s`** single-user (`6,864 tok/s` prefill, up to `500,224` context — **`1.27×`** vs. HyperQwen `292.1` and **`4.06×`** vs. stock `llama.cpp` `91.2`) and **`413.6 tok/s`** across 4 concurrent 100K users (`428,672` context — **`2.09×`** vs. HyperQwen `197.9`, while stock `llama.cpp` runs out of memory).
+- **2-Card, 4-User Replica (`893.0 tok/s` headless · `728.5 tok/s` mixed desktop):** Serves 4 concurrent 100K users across `2× RTX 3090` at **`893.0 tok/s`** headless (`446.5 tok/s` per card; **`728.5 tok/s`** on mixed display + headless desktop) — beating HyperQwen TP2 (`774.5 tok/s`, **`1.15×`**) and stock 2-Replica (`275.5 tok/s`, **`3.24×`**). Single-user runs on 2-card machines automatically stay on one GPU (`370.0 tok/s` vs. `348.5` HyperQwen TP2 and `139.2` stock layer split), leaving the second card free.
+- **`+58.8%` Faster 2-Card Tensor Parallelism on 6-Bit XL:** Keeps sparse-indexer history device-mapped across both GPUs under `--split-mode tensor` and skips idle single-GPU data-parallel work, cutting cross-card graph splits from `22` down to `2`. Lifts 30.45 GB 6-bit XL Qwen4-35B-A3B serving 4 users at 100K depth to **`314.1 tok/s`** (**`+58.8%`** over the `197.8 tok/s` baseline at identical outputs).
+- **Swift v2 Compact 24 GB Quant Quality:** Our `20.44 GB` 4.6 bpw quant achieves **`0.017` KLD / `95.6%` Top-1** (**`-18.9%`** lower KLD than Unsloth `UD-IQ4_XS` `0.021 / 95.0%`, winning 9/9 coding, agentic, and RAG trajectories).
+
+### Qwen3.8 27B Dual-Card Sweep & New `19.99 GB` 5-Bit `v2` Quant
+
+- **4.2 bpw (14.4 GB) Single- & Dual-Card Speeds (`262,144` context):**
+  - **1-Card (`1× RTX 3090`, 100K):** **`135.3 tok/s`** (1 user) and **`187.2 tok/s`** (2 users, **`+13.4%`**) with a tuned `96K` 2-user drafter memory budget (`49,152` tokens/slot) and **`0.0078` KLD / `97.7%` Top-1** (`2.18×` lower KLD than QEngine INT4 in `5.0 GB` less space).
+  - **2-Card (`2× RTX 3090`, 100K):** Auto `--split-mode tensor` with head-split 4-bit KV, peer-aware equal-depth multi-user drafting, default-ON mid-batch verify kernels, and a tighter 24K multi-user candidate shortlist delivers **`193.8 tok/s`** (1 user — **`1.22×`** vs. QEngine 2.1.0 `158.8`, **`1.31×`** vs. HyperQwen `147.6`, **`1.77×`** vs. vLLM `109.6`, **`2.71×`** vs. stock `71.4`) and **`313.3 tok/s`** (4-user Replica — **`1.17×`** vs. QEngine 2.1.0 `267.4`, **`1.26×`** vs. HyperQwen `248.8`, **`1.47×`** vs. vLLM `212.8`, **`2.51×`** vs. stock `124.7`), plus an opt-in exact two-stage 6-bit output head trimming `318 MiB` VRAM.
+- **New `19.99 GB` 5-Bit `v2` (5.79 bpw) Near-Lossless Quant:** Strictly under `20.00 GB` (`~990 MB` smaller than Unsloth `UD-Q5_K_XL` at `20.98 GB`), scoring **`0.0015` KLD** (**`-17.0%`** lower KLD than `UD-Q5_K_XL` `0.0018` and **`-27.9%`** lower than our prior 20 GB quant), **`99.1%` Top-1**, and **`99.15%` EAR@100** (passing `>= 99.0%` across all three coding, agentic, and RAG domains). Serves 100K context on `2× RTX 3090` at **`142.8 tok/s`** (1 user — **`1.14×`** vs. stock `125.0`, **`1.59×`** vs. vLLM FP8 `89.6`) and **`246.3 tok/s`** (4 users — **`2.06×`** vs. stock `119.5`, **`6.32×`** vs. vLLM FP8 `39.0`), and holds up to `250K` context via Dynamic Tiered KV (`80.2 / 75.9 / 65.1 tok/s` at 100K / 200K / 250K, saving `5.89 GiB` combined VRAM at 100K).
+
+### Inkling 2 Mini, Nanbeige 4.3 3B & Gemma 4 31B
+
+- **Inkling 2 Mini (`--preset 24ink`, 5.4 bpw + DSpark):** Restored full 256K DSpark drafter context on single-user 24 GB runs and switched fallback hybrid 4-gram guessing to opt-in so multi-token verify stalls disappear — reaching **`178.6 tok/s`** decode and **`2,632 tok/s`** cold prefill at 100K depth up to **`385,024` context** (`0.0032` KLD / `98.0%` Top-1; **`5.36×`** faster decode and **`10.6×`** faster prefill than stock `llama.cpp` `33.3` / `249 tok/s`).
+- **Nanbeige 4.3 3B (`Q4_K_M`, 100K):** Combines automatic DFlash 2 drafting, 128-wide split-half `SJ-KVaRN` attention, and an 8-bit recent-window default (`0.0066` 32K KLD vs. 16-bit KV) to reach **`79.3 tok/s`** — **`5.31×`** faster than stock 8-bit KV (`15.0 tok/s`) at matched `13.8 GiB` VRAM, and **`2.35×`** faster while saving `8.8 GiB` VRAM vs. stock 16-bit KV (`33.7 tok/s`).
+- **Gemma 4 31B:** Faster 512-wide `q8_0` attention (`+16.4%` decode on 2 cards at 50K), automatic 4-bit `SJ-KVaRN` KV cache, and clean single-card startup (`8.6 → 100.9 tok/s` on short prompts).
+
+### Asymmetric Multi-Card Replica, `--preset 16qwen4` & Real-Card `--preset auto`
+
+- **Asymmetric Multi-Card Replica (`--slot-ctx`) & Tightest-Fit Routing:** Auto-replica mode now accepts uneven per-slot context budgets (e.g., `--slot-ctx 1048576,307200,307200,307200`), automatically partitions slots across GPUs by memory footprint (`1+3` balanced split instead of naive `2+2`), keeps slot metadata synced across cap growth, and routes incoming requests to the tightest-fitting idle slot so short requests never block a 1M-context slot.
+- **First-Class 16 GB Qwen 4 (`--preset 16qwen4` / `16qwen4-headless`):** Auto-selected by `--preset auto` on 16 GB GPUs with the full 250K built-in drafter context window across `262,144` context (`256/256` exact greedy match, 0 out-of-memory errors).
+- **Fixed `--preset auto` on Real 8 / 10 / 12 / 16 GB NVIDIA GPUs (`v0.9.0.3`):** NVIDIA's CUDA driver and context reserve trims `325–379 MiB` off reported VRAM (`7,859 MiB` on an 8 GB RTX 3070, `9,877 MiB` on a 10 GB RTX 3080, `11,909–11,963 MiB` on 12 GB RTX 3060 / 3080 Ti). Widened `--preset auto` class floors to **`768 MiB` below nominal board capacity** (`7,424 / 9,472 / 11,520 / 15,616 MiB` for 8 / 10 / 12 / 16 GB; `23,552 MiB` for 24 GB) with zero overlap between adjacent classes and full unit test coverage.
+
+### Real Physical RTX 30-Series Small-Card Speeds (~100K Context)
+
+Measured directly on physical consumer RTX 30-series GPUs across 3 unique seeds (coding, agentic, RAG; 5,120-token natural replies; 4-bit `SJ-KVaRN` KV; Dynamic Tiered KV ON; **0 out-of-memory errors** and **100% GPU prefill** on every run):
+
+| Real Physical GPU | Model & Preset | Configured Context | Decode 100K (tok/s) | Prefill 100K (tok/s) | Peak VRAM |
+|---|---|---:|---:|---:|---:|
+| **8 GB RTX 3070** | Qwen4-35B-A3B 2.9 bpw (`8qwen4`) | 212,992 | **106.7** | 2,528 | 6,803 MiB |
+| **10 GB RTX 3080** | Qwen4-35B-A3B 3.1 bpw (`10qwen4`) | 262,144 | **166.1** | 4,755 | 8,869 MiB |
+| **10 GB RTX 3080** | Inkling 2 Mini 3.7 bpw (`10ink`) | 262,144 | **66.9** | 1,070 | 8,873 MiB |
+| **10 GB RTX 3080** | Qwen3.8 27B (`10dense`) | 180,224 | **46.4** | 901 | 9,305 MiB |
+| **12 GB RTX 3060** | Qwen4-35B-A3B 3.5 bpw (`12qwen4`) | 262,144 | **101.0** | 2,262 | 10,851 MiB |
+| **12 GB RTX 3080 Ti** | Qwen4-35B-A3B 3.5 bpw (`12qwen4`) | 262,144 | **191.8** | 2,401 | 10,900 MiB |
+
+### Upstream Catch-Up, Hardening & Upgrade Notes
+
+- **Mainline `llama.cpp` Catch-Up & Community Fixes:** Synced cleanly with mainline `llama.cpp` architecture, chat-template, server, and tool improvements while preserving all Ampere kernels and presets. Includes long agent chat checkpointing (#143), `--mmproj-rotate` (#172), Docker `-ivybridge` image (#175), cross-slot live prefix reuse (#183), shared immutable host prompt checkpoints (#184), lean eval-cache snapshots (#186), 2-GPU `-sm layer` and `>=1M` multi-slot rotated-QSA fixes (#190, #191), parallel non-Linux prompt-lookup embedding (PLE) cold-gather (#193), and multi-process quantization workers (#195).
+- **Hardening & Test Coverage:** Hardened `9–32`-token wide-batch fallback guards, synchronized pinned host buffer frees against sibling-replica CUDA graph capture, auto-enabled unified KV for `--slot-ctx` / `--kv-unified-per-slot`, refreshed shared slot caps on release while excluding exhausted slots from tightest-fit stealing, preserved `--preset 16qwen4 --fit off` drafter caps, and verified CPU + CUDA test suites across replica routing, CLI/preset detection, small-card memory fit, LSA graph reuse, balanced 2/3/4-bit dense decode, whole-graph dual-GPU capture, and `SJ-KVaRN` kernels.
+- **Upgrade Notes:** Plain block-quantized KV caches (`q8_0`, `q4_0`, etc.) now rotate keys before storage to match upstream `llama.cpp` — saved slot files from `v0.8.2.3` or older on plain KV caches are cleanly refused and re-read while `f16` and `SJ-KVaRN` slot files restore normally; disk prompt cache entries may rebuild once. Looped models (`AI4-Looped`) are not yet supported under `--split-mode tensor` (use default single-GPU placement or `--split-mode layer`).
 
 ### Downloads
 
 - **Linux (x86_64, CUDA 12.4, sm_86):** `llamampere-v0.9.0.3-linux-x86_64-cuda12-server.tar` (+ `.sha256`). Ubuntu 22.04+ (glibc 2.35+), NVIDIA driver R550+.
 - **Windows (x86_64, CUDA 12.4, sm_86):** `llamampere-v0.9.0.3-windows-x86_64-cuda12-server.zip` (+ `.sha256`). NVIDIA driver R550+.
 - **Docker:** `ghcr.io/jakeatx/llamampere:server-cuda12-v0.9.0.3` (`avx2` default and `-ivybridge` variant).
-
----
-
-# llamAmpere v0.9.0.2
-
-Performance, multi-user, and small-card upgrade on top of **v0.9.0.1**, closing the wide-verify throughput cliff on multi-user **Qwen4-35B-A3B**, sweeping dual-card throughput across **Qwen3.8 27B**, restoring **Inkling 2 Mini** 100K drafting speed, adding asymmetric `--slot-ctx` multi-card Replica support, and adding first-class **16 GB Qwen 4 (`--preset 16qwen4`)** and `--preset auto` support.
-
-> **Plain-English Guide to Terms Used Below:**
-> - **Drafter / MTP (Multi-Token Prediction) / DSpark / DFlash 2:** A lightweight helper (either built into the model or loaded beside it) that guesses the next several words at once so the main model checks them in one batch instead of one word at a time.
-> - **Sliding-window drafter cap (`--spec-draft-window`):** Limits how many past tokens the drafter attends to per user so draft memory does not starve the main conversation cache (KV cache, which stores recent conversation math) when several users run together.
-> - **SJ-KVaRN:** Our 4-bit conversation-cache compression that cuts prompt memory roughly 4× so long 100K–1M chats fit on RTX 3090 cards.
-> - **CUDA graph reuse:** Captures a repeating sequence of GPU operations once and replays it without CPU launch pauses between steps.
-> - **KLD (KL divergence) / Top-1:** Measures how closely a compressed model's next-word choices match the full-precision model (lower KLD is closer; Top-1 is how often the top choice matches).
-> - **Greedy:** Deterministic decoding that always picks the single highest-scoring next token.
-> - **Replica mode (`--replicas` / `--slot-ctx`):** Runs one full copy of a model per 24 GB GPU on a 2-GPU PC and routes requests to the tightest-fitting slot.
-
-### What's New in v0.9.0.2
-
-- **Qwen4-35B-A3B 2-Card, 4-User & Multi-User Speed Breakthrough:**
-  - Closed the 9-to-32-token speculative verify slowdown cliff across layer residual mixing, 8-bit dense/shared-expert layers, MoE (Mixture-of-Experts, where each token routes to only a small slice of the model's sub-networks) routed dispatch, and 2-user speculative depth, alongside lossless whole-graph execution updates, faster 4-pass 4-bit `SJ-KVaRN` conversation-cache packing, vectorized ring unpacking, and tuned multi-user drafter sliding-window defaults (4+ concurrent users raised from `128K` to **`192K`** total budget = **`49,152`** tokens per slot for 4 users: **`401.2` vs `371.2 tok/s`**, **`+8.1%`** across 3/3 seeds at 100K depth with zero out-of-memory spills).
-  - **2-card, 4-user at 100K context (2× RTX 3090, 300 W, 5,120-token natural replies at temperature 1.0):** **`706.6 tok/s` mean (`707.4` median; 3 seeds: `712.0 / 700.5 / 707.4 tok/s`, `~728.5` normalized to 350 W)** across one display-attached GPU (`362.7 tok/s`) and one headless GPU (`432.9 tok/s` per card mean — equivalent to `~893 tok/s` across two headless 350 W cards).
-  - **1-card, 2-user at 100K context (RTX 3090, 300 W):** **`416.8 tok/s` clean default** (up to **`432.5 tok/s`, `+9.8%`** with opt-in FP16 wide-batch mode; 3-seed paired gate positive across 1-card, 2-user 100K), eliminating mid-width (`10–16` candidate token) verify stalls (`-6.3 to -12.1 ms/round`).
-  - **1-card, 1-user & 4-user at 100K context (RTX 3090, 300 W):** **`358.5 tok/s` 3-seed median** (1-card, 1-user, `+7.7%` vs v0.9) and **`401.2 tok/s` 3-seed mean** (1-card, 4-user, **`+23.8%`** vs v0.9 `324.0`).
-- **`+58.8%` Faster 2-Card Tensor-Split on Larger 6-Bit Qwen 4 Models:**
-  - Keeps sparse-indexer history device-mapped across both GPUs under `--split-mode tensor` and skips idle per-card data-parallel work when batches target a single GPU, cutting cross-card graph splits from `22` down to `2`.
-  - On 30.45 GB 6-bit XL Qwen4-35B-A3B serving 4 users at 100K depth (2× RTX 3090, 300 W, 3 seeds): **`304.7 tok/s` mean** (`299.8 / 302.4 / 312.0 tok/s`, **`+58.8%`** over the `191.9 tok/s` baseline at identical outputs).
-- **Qwen3.8 27B Multi-User & 2-Card Speedups (Zero Quality Loss):**
-  - Peer-aware equal-depth multi-user drafting eliminates split verification passes when one user triggers prompt copy-matching while peers use built-in MTP; paired with default-ON mid-batch kernels, a smaller 24K-token multi-user candidate vocabulary list, vectorized exact-ring attention unpacking, and a scoped `--preset 24dense` multi-user drafter memory budget (**`96K` = `49,152`/slot at 2 users**, **`+3.0%`** 3-seed mean at 100K depth `186.6 vs 181.2 tok/s` on 300 W RTX 3090, and **`64K/slots`** at 3–4 users).
-  - **Single-card multi-user (RTX 3090 Ti, 350 W, ~100K / 50K depth, 3 clean seeds):** **`191.0 tok/s`** at 2 users × 100K (**`+13.4%`** vs v0.9 `168.4`; `187.2` RTX 3090 equiv — plus `+3.0%` from the `96K` 2-user draft window default) and **`257.8 tok/s`** at 4 users × 50K (**`+9.7%`** vs v0.9 `235.0`; `252.6` RTX 3090 equiv).
-  - **2-card verified across all four combinations (2× RTX 3090, 300 W):** **`166.6 tok/s`** (1 user × 3,000-token tensor split, which divides each layer across both cards), **`188.0 tok/s`** (1 user × 100K tensor split), **`403.2 tok/s`** (4 users × 3,000-token Replica), and **`303.9 tok/s`** clean 3-seed mean (`313.3` all 4 seeds, 4 users × 100K Replica) — plus an opt-in exact two-stage 6-bit output head (output-layer filter trimming `318 MiB` of VRAM) and opt-in balanced dense and Gated DeltaNet (linear-attention state layer) kernels.
-- **Inkling 2 Mini `182+` 100K Fix (`--preset 24ink`):**
-  - Restored full 256K DSpark drafter context on single-user 24 GB runs (eliminating unnecessary 131K draft clipping) and switched fallback hybrid 4-gram guessing to opt-in for DSpark so multi-token verify stalls disappear (`185–198 ms` outlier rounds eliminated).
-  - Verified on RTX 3090 Ti at 350 W across 100K coding, RAG, and agentic chats (5,120-token natural replies, 4-bit `SJ-KVaRN` KV cache): **`184.78 / 186.91 / 175.19 tok/s` (`182.3 tok/s` mean as measured; shown 2% lower as `178.6 tok/s` on RTX 3090 at 350 W)**, with **`2,686 tok/s`** cold prompt reading (`prefill`, `2,632` RTX 3090 equiv).
-- **Asymmetric Multi-Card Replica (`--slot-ctx`) & Smart Routing:**
-  - Auto-replica mode now supports explicit asymmetric per-slot context sizes (`--slot-ctx 1000000,300000,300000,300000`), automatically partitions uneven slots across GPUs by memory footprint (`[1, 3]` split instead of naive `[2, 2]`), keeps slot metadata synced across cap growth, and routes incoming requests to the tightest-fitting idle slot (preventing short requests from blocking a 1M-context slot).
-- **16 GB Qwen 4 Preset (`--preset 16qwen4`), `--preset auto`, and Small-Card Updates:**
-  - Added `--preset 16qwen4` (and `16qwen4-headless`), automatically picked by `--preset auto` on 16 GB GPUs, granting the full 250K built-in drafter context window with automatic fit fallback across `262,144` context (`256/256` token-identical greedy output, zero out-of-memory errors across 1-user and 2-user × 100K fit verification).
-  - Enabled **Adaptive Latent Sparse Attention (LSA) CUDA graph reuse** and staged fractional prompt math across `--preset 8dense`, `10dense`, `12dense`, and `16dense` (`180K–262K` context fit, **256/256 token-identical greedy output**, **100% GPU prefill**, **zero out-of-memory errors**). *(Small-card speed gates on physical 8 / 10 / 12 / 16 GB cards remain separate from 24 GB fit checks.)*
-
-### Bug & Audit Hardening
-
-- Hardened wide batch guards (`9–32` tokens) across planar 8-bit gated linear and residual-mixing fallback paths, synchronized CUDA pinned host buffer frees against sibling-replica graph capture (preventing capture collisions), auto-enabled unified KV whenever `--slot-ctx` or `--kv-unified-per-slot` is set (and sized `-c 0` single-GPU pools cleanly), refreshed shared slot caps immediately upon slot release, excluded exhausted shared slots from tightest-fit stealing, preserved `--preset 16qwen4 --fit off` drafter caps, guarded opt-in pipelined attention when sparse live records are active, and preserved fit environment state across replica planning.
-- Verified passing CPU & CUDA validation suites: multi-card Replica slot partitioning & tightest-fit routing, CLI/preset parser & `--fit off` draft-cap checks, small-card memory fit tests, speculative n-gram copy matching, adaptive sparse-attention CUDA graph reuse, exact two-stage 6-bit output-head filtering, balanced 2/3/4-bit dense decode (`108` cases), whole-graph CUDA capture across dual GPUs, and backend kernel ops (`8-bit planar matrix-multiply` CUDA-graph & accuracy check, `342/342` residual-mixing and 4-bit `SJ-KVaRN` packing tests across `3/3` backends, `72/72` `SJ-KVaRN` log-sum-exp routes, and `26/26` vectorized exact-ring FlashAttention decode tests).
-
-### Downloads
-
-- **Linux (x86_64, CUDA 12.4, sm_86):** `llamampere-v0.9.0.2-linux-x86_64-cuda12-server.tar` (+ `.sha256`). Ubuntu 22.04+ (glibc 2.35+), NVIDIA driver R550+.
-- **Windows (x86_64, CUDA 12.4, sm_86):** `llamampere-v0.9.0.2-windows-x86_64-cuda12-server.zip` (+ `.sha256`). NVIDIA driver R550+.
-- **Docker:** `ghcr.io/jakeatx/llamampere:server-cuda12-v0.9.0.2` (`avx2` default and `-ivybridge` variant).
 
 ### Thanks
 
