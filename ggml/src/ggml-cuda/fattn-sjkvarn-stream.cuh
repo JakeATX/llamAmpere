@@ -487,10 +487,25 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
     // have the same query row n/6 (n + 1 is odd, never a multiple of 6; npair is even, so both pads read row 0): one row
     // per lane.
     static_assert(6 % 2 == 0, "compact column pairs must share a query row");
-    // per-head mask (ne32 == n_head, LSA build, rows tile only): the KV group's first q head (the graph gives a group's
-    // q heads one mask)
+    // per-head mask (ne32 == n_head, LSA build, rows tile only): the lane's two C columns 2(lane%4) and +1 are two
+    // q heads, and each reads its own head's row (Inkling's relative bias differs per q head); columns past the group
+    // read head0's
     static_assert(!lsa || tile == sj_kvarn_tile::rows, "the LSA build has no compact tile");
-    const char  * mrow = mask + (size_t) col_query(2*(lane & 3))*nb31 + (lsa && ne32 > 1 ? (size_t) head0*nb32 : 0);
+    const int    mcol  = 2*(lane & 3);
+    const bool   mhead = lsa && ne32 > 1;
+    const int    mh0   = col_valid(mcol)     ? col_head(mcol)     : 0;
+    const int    mh1   = col_valid(mcol + 1) ? col_head(mcol + 1) : 0;
+    const char * mrow  = mask + (size_t) col_query(mcol)*nb31 + (mhead ? (size_t) (head0 + mh0)*nb32 : 0);
+    const char * mrow1 = mhead ? mask + (size_t) col_query(mcol + 1)*nb31 + (size_t) (head0 + mh1)*nb32 : mrow;
+    // the mask value of column mcol + 1 at position p, given column mcol's value a
+    auto mask_b = [&](const float a, const int p) -> float {
+        if constexpr (lsa) {
+            return mhead ? sj_lsa_mask_value(((const half *) mrow1)[p], p, selb, sel_sh, sel_nbs) : a;
+        } else {
+            GGML_UNUSED(mrow1);
+            return a;
+        }
+    };
     const char  * Kh = K + (size_t) z_KV*nb12;
     const char  * Vh = V + (size_t) z_KV*nb22;
 
@@ -1000,8 +1015,8 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
             }
             const float mk0 = mask_at((const half *) mrow, cc.p0 + (lane >> 2));
             const float mk1 = mask_at((const half *) mrow, cc.p0 + (lane >> 2) + 8);
-            kq.x[0] += mk0; kq.x[1] += mk0;
-            kq.x[2] += mk1; kq.x[3] += mk1;
+            kq.x[0] += mk0; kq.x[1] += mask_b(mk0, cc.p0 + (lane >> 2));
+            kq.x[2] += mk1; kq.x[3] += mask_b(mk1, cc.p0 + (lane >> 2) + 8);
             const T_B P = softmax(kq);
 #pragma unroll
             for (int c = 0; c < NTC; ++c) {
@@ -1101,16 +1116,18 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
                 if constexpr (qp_smem) { return __half2float(mk1_h); }
                 else                   { return mask_at((const half *) mrow, cc.p0 + (lane >> 2) + 8); }
             }();
+            const float mk0b = mask_b(mk0, cc.p0 + (lane >> 2));
+            const float mk1b = mask_b(mk1, cc.p0 + (lane >> 2) + 8);
             if constexpr (raw_k) {
                 kq.x[0] = fmaf(tok0, kq.x[0] + c_r[0], mk0);
-                kq.x[1] = fmaf(tok0, kq.x[1] + c_r[1], mk0);
+                kq.x[1] = fmaf(tok0, kq.x[1] + c_r[1], mk0b);
                 kq.x[2] = fmaf(tok1, fmaf(0.0625f, kq.x[2], c_r1[0]), mk1);
-                kq.x[3] = fmaf(tok1, fmaf(0.0625f, kq.x[3], c_r1[1]), mk1);
+                kq.x[3] = fmaf(tok1, fmaf(0.0625f, kq.x[3], c_r1[1]), mk1b);
             } else {
                 kq.x[0] = tok0*(kq.x[0] + c_r[0]) + mk0;
-                kq.x[1] = tok0*(kq.x[1] + c_r[1]) + mk0;
+                kq.x[1] = tok0*(kq.x[1] + c_r[1]) + mk0b;
                 kq.x[2] = tok1*(kq.x[2] + c_r[0]) + mk1;
-                kq.x[3] = tok1*(kq.x[3] + c_r[1]) + mk1;
+                kq.x[3] = tok1*(kq.x[3] + c_r[1]) + mk1b;
             }
 
             T_B P = softmax(kq);
@@ -1172,8 +1189,8 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
     const half * mrow_h = (const half *) mrow;
 
     // KQ of the exact strip staged in the ring (fragment order, K straight) + mask, online softmax -> P
-    // mk0/mk1: additive term of token rows lane/4 and lane/4 + 8
-    auto kq_add = [&](const float mk0, const float mk1) -> T_B {
+    // mk0/mk1: additive term of token rows lane/4 and lane/4 + 8 (column 2(lane%4)), mk0b/mk1b: the same for column + 1
+    auto kq_add = [&](const float mk0, const float mk0b, const float mk1, const float mk1b) -> T_B {
         T_C kq;
 #pragma unroll
         for (int c = 0; c < NTC; ++c) {
@@ -1187,13 +1204,15 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
             mma(kq, a, load_qp(c));
         }
         kq.x[0] += mk0;
-        kq.x[1] += mk0;
+        kq.x[1] += mk0b;
         kq.x[2] += mk1;
-        kq.x[3] += mk1;
+        kq.x[3] += mk1b;
         return softmax(kq);
     };
     auto exact_kq = [&](const int p0) -> T_B {
-        return kq_add(mask_at(mrow_h, p0 + (lane >> 2)), mask_at(mrow_h, p0 + (lane >> 2) + 8));
+        const float mk0 = mask_at(mrow_h, p0 + (lane >> 2));
+        const float mk1 = mask_at(mrow_h, p0 + (lane >> 2) + 8);
+        return kq_add(mk0, mask_b(mk0, p0 + (lane >> 2)), mk1, mask_b(mk1, p0 + (lane >> 2) + 8));
     };
     // acc += V^T P from the V strip staged in the ring (8x8 transposes)
     auto exact_pv = [&](const T_B & P) {
@@ -1379,7 +1398,9 @@ static __global__ void flash_attn_ext_sj_kvarn_stream(
                     const float n = b >= 16*v && b < vk_n && nt < n_q ? ndr[b] - 1.0f : 0.0f; // dropped cells
                     return n >= 0.5f ? logf(n) + vkp->bias : -INFINITY;
                 };
-                const T_B P = kq_add(vk_term(b0 + (lane >> 2)), vk_term(b0 + (lane >> 2) + 8));
+                const float vk0 = vk_term(b0 + (lane >> 2));
+                const float vk1 = vk_term(b0 + (lane >> 2) + 8);
+                const T_B P = kq_add(vk0, vk0, vk1, vk1);
                 sync_split(); // everyone has read K
                 issue_exact((const char *) (vkp->v + (size_t) b0*vkp->v_pitch + (size_t) z_KV*D), 2*(size_t) vkp->v_pitch,
                             GGML_TYPE_F16);
