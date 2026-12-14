@@ -12,7 +12,7 @@ bool ggml_cuda_ai4_decode_fast_enabled();
 
 // Unit-layout AI+ decode fast path (AIT4_U, AIT5_U, AIT3_U, AIT2_U, AIT2P_U):
 //   - Dense (ids == nullptr): N = 1..8
-//   - MoE MUL_MAT_ID (ids != nullptr): N = n_tok = 1..8, n_used * N <= 64 (ZERO ids_helper launch!)
+//   - MoE MUL_MAT_ID (ids != nullptr): N = n_tok = 1..8, n_used * N <= 64 (plus 2-slice AIT5_U N = 9..16; ZERO ids_helper launch!)
 bool ggml_cuda_ai4_decode_fast_unit_try(
         ggml_backend_cuda_context & ctx,
         ggml_type type,

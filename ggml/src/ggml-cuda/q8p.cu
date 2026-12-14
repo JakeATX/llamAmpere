@@ -801,6 +801,10 @@ ggml_cuda_q8p_counters ggml_cuda_q8p_get_counters() {
     return c;
 }
 
+void ggml_cuda_q8p_note_decode_launch() {
+    g_q8p_decode_launches.fetch_add(1, std::memory_order_relaxed);
+}
+
 bool ggml_cuda_q4f_q8p_nospill_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_Q4F_Q8P_NOSPILL");
@@ -839,6 +843,7 @@ void ggml_cuda_q8p_dequantize(const ggml_tensor *, void *, ggml_type, cudaStream
     GGML_ABORT("q8p: unsupported on HIP/MUSA");
 }
 ggml_cuda_q8p_counters ggml_cuda_q8p_get_counters() { return {}; }
+void ggml_cuda_q8p_note_decode_launch() {}
 bool    ggml_cuda_q4f_q8p_nospill_enabled() { return false; }
 int64_t ggml_cuda_q4f_q8p_nospill_count() { return 0; }
 

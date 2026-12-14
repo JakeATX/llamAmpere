@@ -252,7 +252,7 @@ static bool ai4_prefill_v2(int64_t M, int64_t K) {
 }
 static int ai4_ampere_sms(const ggml_backend_cuda_context & ctx) {
     const auto & dev = ggml_cuda_info().devices[ctx.device];
-    return dev.cc == 800 || dev.cc == 860 ? dev.nsm : 0;
+    return (dev.cc == 800 || dev.cc == 860) && ampere_mma_available(dev.cc) ? dev.nsm : 0;
 }
 // Keep explicit development controls exact. Automatic choices share one resolver so the
 // activation scratch layout and its consumer always agree.
@@ -1899,7 +1899,7 @@ void ggml_cuda_moe_ai_reconstruct(const void * src, ggml_type type, float * W, i
 
 static bool ai4_fast_ok(const ggml_backend_cuda_context & ctx) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    return !ai4_ref() && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE;
+    return !ai4_ref() && GGML_CUDA_CC_IS_NVIDIA(cc) && ampere_mma_available(cc);
 }
 
 // Largest multiple of 16 rows whose f32 image fits in the cap, in [16, M]. SLAB_ROWS wins over the MiB cap.
@@ -1986,7 +1986,7 @@ static void ai4_ref_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
 }
 
 bool ggml_cuda_ai4_id_needs_sync(int cc, ggml_type t) {
-    return ai4_ref() || ai4_id_ref_only_type(t) || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE;
+    return ai4_ref() || ai4_id_ref_only_type(t) || !GGML_CUDA_CC_IS_NVIDIA(cc) || !ampere_mma_available(cc);
 }
 
 bool ggml_cuda_ai4_supported(const ggml_tensor * op) {
@@ -3084,9 +3084,10 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    // AI+ decode-fast (6-rate, N <= 8) for what T1 declines: N == 1, AIT5_U/AIT2P_U at N 2..8, everything when EXP_TURBO=0.
-    // It rejects n_pairs > 64 and non-Ampere itself. Kill switch GGML_CUDA_AI4_DECODE_FAST=0.
-    if (!fd_first && !fused && n_tok <= 8 && ggml_cuda_ai4_decode_fast_unit_try(
+    // AI+ decode-fast (6-rate, N <= 8, plus 2-slice AIT5_U MoE N = 9..16) for what T1 declines: N == 1, AIT5_U/AIT2P_U at N 2..8, everything when EXP_TURBO=0.
+    // Rejects unsupported shapes and non-Ampere itself. Kill switch GGML_CUDA_AI4_DECODE_FAST=0.
+    if (!fd_first && !fused && (n_tok <= 8 || (src0->type == GGML_TYPE_AIT5_U && n_tok <= 16)) &&
+            ggml_cuda_ai4_decode_fast_unit_try(
             ctx, src0->type, (const uint8_t *) src0->data, (int64_t) src0->nb[2], ids,
             xq, xs, y_out, M, n_tok, K, n_used, ne11, n_expert, xsh, y_into != nullptr)) {
         return;

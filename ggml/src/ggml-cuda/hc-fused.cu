@@ -1284,7 +1284,7 @@ static bool hcf_weight_q8_ok(const ggml_tensor * w) {
         ((uintptr_t) w->data) % 2 == 0;
 }
 
-bool ggml_cuda_dsv4_hc_down_supported(const ggml_tensor * op) {
+bool ggml_cuda_dsv4_hc_down_supported(const ggml_tensor * op, int device) {
     const ggml_tensor * x  = op->src[0];
     const ggml_tensor * wd = op->src[2];
     const ggml_tensor * wi = op->src[3];
@@ -1294,13 +1294,16 @@ bool ggml_cuda_dsv4_hc_down_supported(const ggml_tensor * op) {
     if (wd != nullptr && wd->type == GGML_TYPE_Q8_0 && ggml_cuda_q4_hc_q8_exact_enabled()) {
         return ggml_cuda_q8_exact_hc_down_supported(op);
     }
+    if (wd != nullptr && wd->type == GGML_TYPE_Q8_0 && x != nullptr && x->ne[2] > 8) {
+        return ggml_cuda_q4_hc_q8_wide_down_op_ok(op, device);
+    }
     // data pointers may still be null at the supports check; the alignment test then passes trivially
     const bool bf16_ok = hcf_weight_bf16_ok(wd) && (wi == nullptr || hcf_weight_bf16_ok(wi));
     const bool q8_ok   = hcf_weight_q8_ok(wd)   && (wi == nullptr || hcf_weight_q8_ok(wi));
     return hcf_common_supported(x, op->src[1]) && (bf16_ok || q8_ok);
 }
 
-bool ggml_cuda_dsv4_hc_up_supported(const ggml_tensor * op) {
+bool ggml_cuda_dsv4_hc_up_supported(const ggml_tensor * op, int device) {
     const ggml_tensor * x  = op->src[0];
     const ggml_tensor * wu = op->src[3];
     if (wu != nullptr && wu->type == GGML_TYPE_Q6_K) {
@@ -1311,6 +1314,9 @@ bool ggml_cuda_dsv4_hc_up_supported(const ggml_tensor * op) {
     }
     if (wu != nullptr && wu->type == GGML_TYPE_Q8_0 && ggml_cuda_q4_hc_q8_exact_enabled()) {
         return ggml_cuda_q8_exact_hc_up_supported(op);
+    }
+    if (wu != nullptr && wu->type == GGML_TYPE_Q8_0 && x != nullptr && x->ne[2] > 8) {
+        return ggml_cuda_q4_hc_q8_wide_up_op_ok(op, device);
     }
     return hcf_common_supported(x, op->src[1]) &&
         (hcf_weight_bf16_ok(wu) || hcf_weight_q8_ok(wu)) &&

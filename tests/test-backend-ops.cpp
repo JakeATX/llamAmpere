@@ -54395,10 +54395,10 @@ static int run_q8p_check() {
         { "hc_up_8192x2048",  8192, 2048 },
         { "gdn_64x2048",        64, 2048 },
     };
-    const int64_t widths[] = { 1, 2, 3, 4, 8, 16, 512 };
+    const int64_t widths[] = { 1, 2, 3, 4, 8, 9, 16, 17, 24, 25, 32, 512 };
 
     int fails = 0;
-    printf("\n--- Q8P planar Q8_0 CUDA-event graph ABBA microbench + 0-ULP check (base=k_q8a16/MMQ vs q8p, cold-L2 weight ring >= 18 MiB) ---\n");
+    printf("\n--- Q8P planar Q8_0 CUDA-event graph ABBA microbench + accuracy check (base=k_q8a16/MMQ vs q8p, cold-L2 weight ring >= 18 MiB) ---\n");
     for (const auto & sh : shapes) {
         const size_t row_bytes = ggml_row_size(GGML_TYPE_Q8_0, sh.K);
         const size_t w_bytes   = (size_t) sh.M * row_bytes;
@@ -54469,8 +54469,28 @@ static int run_q8p_check() {
             std::vector<float> ref(n_out), got(n_out);
             ggml_backend_tensor_get(d_base,   ref.data(), 0, n_out * sizeof(float));
             ggml_backend_tensor_get(d_planar, got.data(), 0, n_out * sizeof(float));
-            const bool exact = (memcmp(ref.data(), got.data(), n_out * sizeof(float)) == 0);
-            const uint64_t dc = (T <= 8) ? (c1[0] - c0[0]) : ((c1[2] - c0[2]) + (c1[3] - c0[3]));
+            const bool wide_taken = (T >= 9 && T <= 32 && c1[0] > c0[0]);
+            const char * w_env = getenv("GGML_CUDA_Q8P_WIDE");
+            const bool wide_scalar = (w_env && atoi(w_env) == 3);
+            bool all_finite = true;
+            double max_err = 0.0, max_ref = 0.0;
+            for (size_t idx = 0; idx < n_out; ++idx) {
+                if (!std::isfinite(ref[idx]) || !std::isfinite(got[idx])) {
+                    all_finite = false;
+                    break;
+                }
+                const double err = std::fabs((double) ref[idx] - (double) got[idx]);
+                const double mag = std::fabs((double) ref[idx]);
+                if (err > max_err) { max_err = err; }
+                if (mag > max_ref) { max_ref = mag; }
+            }
+            const bool bit_exact = all_finite && (memcmp(ref.data(), got.data(), n_out * sizeof(float)) == 0);
+            bool exact = bit_exact;
+            if (!exact && all_finite && wide_taken && !wide_scalar) {
+                // Q8P-WIDE TC modes (1=HILO, 2=FP16) use FP16-TC activations vs q8_1 MMQ in d_base: verify finite + tight relative agreement.
+                exact = (max_err <= 0.02 * std::max(1.0, max_ref));
+            }
+            const uint64_t dc = (T <= 8 || wide_taken) ? (c1[0] - c0[0]) : ((c1[2] - c0[2]) + (c1[3] - c0[3]));
 
             const int iters = (T >= 512) ? 200 : 256;
             double base_us = 0.0, q8p_us = 0.0;
@@ -54482,12 +54502,12 @@ static int run_q8p_check() {
             const double bytes = (double) w_bytes + (double) (sh.K * T + sh.M * T) * sizeof(float);
             const bool pass = exact && dc > 0 && timed && base_us > 0.0 && q8p_us > 0.0;
             if (!pass) { ++fails; }
-            printf("Q8P perf %-18s T=%3lld (%5.2f MB, slots=%3d, n=%d, g=%d): base=%7.2f us (%4.0f GB/s) -> q8p=%7.2f us (%4.0f GB/s) | delta=%+6.1f%% | 0ULP=%s | cnt=+%llu\n",
+            printf("Q8P perf %-18s T=%3lld (%5.2f MB, slots=%3d, n=%d, g=%d): base=%7.2f us (%4.0f GB/s) -> q8p=%7.2f us (%4.0f GB/s) | delta=%+6.1f%% | acc=%s | cnt=+%llu\n",
                    sh.name, (long long) T, (double) w_bytes / 1e6, n_slots, iters, used_graph,
                    base_us, base_us > 0.0 ? bytes / (base_us * 1e3) : 0.0,
                    q8p_us,  q8p_us  > 0.0 ? bytes / (q8p_us  * 1e3) : 0.0,
                    base_us > 0.0 ? (q8p_us / base_us - 1.0) * 100.0 : 0.0,
-                   exact ? "OK" : "FAIL",
+                   bit_exact ? "0ULP" : (exact ? "OK(TC)" : "FAIL"),
                    (unsigned long long) dc);
 
             ggml_backend_buffer_free(buf);

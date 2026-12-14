@@ -703,18 +703,56 @@ bool ggml_cuda_ai4_decode_fast_unit_try(
     if (!ggml_cuda_ai4_decode_fast_enabled()) {
         return false;
     }
-    if (N < 1 || N > 8 || M <= 0 || M % 16 != 0 || K <= 0 || K % 128 != 0) {
+    if (N < 1 || M <= 0 || M % 16 != 0 || K <= 0 || K % 128 != 0) {
+        return false;
+    }
+    const bool is_id = (ids != nullptr);
+    const bool wide_ait5_id = is_id && t == GGML_TYPE_AIT5_U && N > 8 && N <= 16 && n_used > 0 && n_used <= 8 &&
+        [] {
+            const char * e = std::getenv("GGML_CUDA_Q4_MU_WIDE");
+            return !e || !*e || std::atoi(e) != 0;
+        }();
+    if (N > 8 && !wide_ait5_id) {
         return false;
     }
     const auto & dev = ggml_cuda_info().devices[ctx.device];
-    if (!GGML_CUDA_CC_IS_NVIDIA(dev.cc) || dev.cc < GGML_CUDA_CC_AMPERE) {
+    if (!GGML_CUDA_CC_IS_NVIDIA(dev.cc) || !ampere_mma_available(dev.cc)) {
         return false;
     }
     if (t != GGML_TYPE_AIT4_U && t != GGML_TYPE_AIT5_U && t != GGML_TYPE_AIT3_U &&
         t != GGML_TYPE_AIT2_U && t != GGML_TYPE_AIT2P_U) {
         return false;
     }
-    const bool is_id = (ids != nullptr);
+    if (wide_ait5_id) {
+        if (n_expert <= 0) {
+            return false;
+        }
+        cudaStream_t stream = ctx.stream();
+        const int n0 = N / 2;
+        const int n1 = N - n0;
+        const int xs_stride = K >> (7 + xsh);
+        for (int pass = 0; pass < 2; ++pass) {
+            const int r0   = (pass == 0) ? 0 : n0;
+            const int rows = (pass == 0) ? n0 : n1;
+            ai4k::idmap idm{};
+            idm.nb02            = nb02;
+            idm.direct_ids      = (const char *) ids->data + (int64_t) r0 * ids->nb[1];
+            idm.direct_nb0      = (int64_t) ids->nb[0];
+            idm.direct_nb1      = (int64_t) ids->nb[1];
+            idm.direct_n_used   = n_used;
+            idm.direct_ne11     = ne11;
+            idm.direct_n_expert = n_expert;
+            idm.direct_zero     = !has_y_into;
+            const int8_t * xq_r = xq + (int64_t) r0 * ne11 * K;
+            const float  * xs_r = xs + (int64_t) r0 * ne11 * xs_stride;
+            float        * y_r  = y_out + (int64_t) r0 * n_used * M;
+            if (xsh) ai4_fast::dispatch_unit_kt<ai4k::LAY_AIT5_U, 1, true>(W, xq_r, xs_r, y_r, M, rows, K, n_used, idm, stream);
+            else     ai4_fast::dispatch_unit_kt<ai4k::LAY_AIT5_U, 0, true>(W, xq_r, xs_r, y_r, M, rows, K, n_used, idm, stream);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        ggml_cuda_l2_count(GGML_CUDA_L2S_DECODE_FAST, N);
+        return true;
+    }
     ai4k::idmap idm{};
     if (is_id) {
         if (n_used <= 0 || n_expert <= 0 || (int64_t) n_used * N > 64) {
@@ -774,7 +812,7 @@ bool ggml_cuda_ai4_decode_fast_frac_try(
         return false;
     }
     const auto & dev = ggml_cuda_info().devices[ctx.device];
-    if (!GGML_CUDA_CC_IS_NVIDIA(dev.cc) || dev.cc < GGML_CUDA_CC_AMPERE) {
+    if (!GGML_CUDA_CC_IS_NVIDIA(dev.cc) || !ampere_mma_available(dev.cc)) {
         return false;
     }
     cudaStream_t stream = ctx.stream();

@@ -795,10 +795,14 @@ bool ggml_cuda_ai4_exp_turbo_mu_groups(
         return false;
     }
     const auto & dev = ggml_cuda_info().devices[ctx.device];
-    if (!GGML_CUDA_CC_IS_NVIDIA(dev.cc) || dev.cc < GGML_CUDA_CC_AMPERE) {
+    if (!GGML_CUDA_CC_IS_NVIDIA(dev.cc) || !ampere_mma_available(dev.cc)) {
         return false;
     }
     const int n_groups = ggml_cuda_mu_group_count(n_tok);
+    if (n_groups == 0 && ai4_exp_turbo::turbo_group_small() == 2 && ai4_exp_turbo::q4_mu_wide_enabled() &&
+            (int64_t) n_used * n_tok <= 256) {
+        return true;
+    }
     if (n_groups != 0 && !ai4_exp_turbo::mu_groups_experts()) {
         ai4_exp_turbo::mu_groups_experts_note(1, n_tok, n_groups);
         return false;
@@ -837,7 +841,7 @@ bool ggml_cuda_ai4_exp_turbo_try(
         return false;
     }
     const auto & dev = ggml_cuda_info().devices[ctx.device];
-    if (!GGML_CUDA_CC_IS_NVIDIA(dev.cc) || dev.cc < GGML_CUDA_CC_AMPERE) {
+    if (!GGML_CUDA_CC_IS_NVIDIA(dev.cc) || !ampere_mma_available(dev.cc)) {
         return false;
     }
 

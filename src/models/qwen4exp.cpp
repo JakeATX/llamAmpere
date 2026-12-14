@@ -709,7 +709,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
     ggml_tensor * gate = build_lora_mm(w_up, lo);
     cb(gate, "hc_gate", il);
 
-    // [HCFUSED] LLAMA_HC_FUSED (default on 2026-10-22: verify -3.5..-5.4%/round on 3 trios, KLD inside ub4 noise; 0 = off): at 1..8 tokens run the whole mix as two ops, ggml_dsv4_hc_down (norm folded
+    // [HCFUSED] LLAMA_HC_FUSED (default on 2026-10-22: verify -3.5..-5.4%/round on 3 trios, KLD inside ub4 noise; 0 = off): at 1..8 tokens (1..32 for Q8_0 on Ampere via wide IMMA2) run the whole mix as two ops, ggml_dsv4_hc_down (norm folded
     // into one split-K pass over W_down and W_inject, then silu and the 2*sigmoid scatter weights) and ggml_dsv4_hc_up
     // (W_up, sigmoid gate and the mean over the streams). Only plain BF16 (or Q8_0 with LLAMA_HC_FUSED=1 set) matmuls on xn / lo qualify (no LoRA, Hadamard
     // fold, scale tensor or precision policy). The activations stay f32 throughout. The unfused nodes above are left unreferenced.
@@ -759,7 +759,8 @@ llama_model_qwen4exp::graph::build_hc_mix(
         const int64_t R = w_down_arg->ne[1];
         // [B1] the FFN phases copy the injection weights to b1_ffn->inject and combine them in another graph,
         // which expects the non-activated (pre-sigmoid) weights
-        bool ok = hc_fused && !hc_fused_blocked && nt >= 1 && nt <= 8 && hc == 4 && n_embd % 512 == 0 && R % 64 == 0 &&
+        const int64_t hc_fused_max_t = (w_down_arg->type == GGML_TYPE_Q8_0 && w_up->type == GGML_TYPE_Q8_0) ? 32 : 8;
+        bool ok = hc_fused && !hc_fused_blocked && nt >= 1 && nt <= hc_fused_max_t && hc == 4 && n_embd % 512 == 0 && R % 64 == 0 &&
             R % ggml_blck_size(w_up->type) == 0 &&
             x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0] == n_embd && x->ne[1] == hc &&
             w_norm->type == GGML_TYPE_F32 && ggml_is_contiguous(w_norm) && ggml_nelements(w_norm) == hc_dim &&
