@@ -261,10 +261,10 @@ k_s4g64_w4a8_decode(
                 int c[WT][4];
 #pragma unroll
                 for (int nt = 0; nt < WT; ++nt) {
-                    c[nt][0] = S4G64_I2F_BIAS_I;
-                    c[nt][1] = S4G64_I2F_BIAS_I;
-                    c[nt][2] = S4G64_I2F_BIAS_I;
-                    c[nt][3] = S4G64_I2F_BIAS_I;
+                    c[nt][0] = 0;
+                    c[nt][1] = 0;
+                    c[nt][2] = 0;
+                    c[nt][3] = 0;
                 }
 
                 // h = 0 (k = 0..31) and h = 1 (k = 32..63) chained cleanly in int32 registers
@@ -287,7 +287,7 @@ k_s4g64_w4a8_decode(
                 for (int nt = 0; nt < WT; ++nt) {
                     const float sx0 = sm.xs[cur][nt * 8 + 2 * t + 0];
                     const float sx1 = sm.xs[cur][nt * 8 + 2 * t + 1];
-                    s4g64_epilogue_magic_c_mma(c[nt], s0, s1, sx0, sx1, acc[nt]);
+                    s4g64_epilogue_i2fp_mma(c[nt], s0, s1, sx0, sx1, acc[nt]);
                 }
             }
 
@@ -467,10 +467,10 @@ k_s4g64_w4a8_decode_64x64(
                     int c[4][4];
 #pragma unroll
                     for (int nt = 0; nt < 4; ++nt) {
-                        c[nt][0] = S4G64_I2F_BIAS_I;
-                        c[nt][1] = S4G64_I2F_BIAS_I;
-                        c[nt][2] = S4G64_I2F_BIAS_I;
-                        c[nt][3] = S4G64_I2F_BIAS_I;
+                        c[nt][0] = 0;
+                        c[nt][1] = 0;
+                        c[nt][2] = 0;
+                        c[nt][3] = 0;
                     }
 
 #pragma unroll
@@ -493,7 +493,7 @@ k_s4g64_w4a8_decode_64x64(
                     for (int nt = 0; nt < 4; ++nt) {
                         const float sx0 = sm.xs[cur][wn * 32 + nt * 8 + 2 * t + 0];
                         const float sx1 = sm.xs[cur][wn * 32 + nt * 8 + 2 * t + 1];
-                        s4g64_epilogue_magic_c_mma(c[nt], s0, s1, sx0, sx1, acc[m][nt]);
+                        s4g64_epilogue_i2fp_mma(c[nt], s0, s1, sx0, sx1, acc[m][nt]);
                     }
                 }
             }
@@ -800,14 +800,14 @@ k_s4g64_w4a4_ref(
 
 #pragma unroll
             for (int nt = 0; nt < WT; ++nt) {
-                int c[4] = { S4G64_I2F_BIAS_I, S4G64_I2F_BIAS_I, S4G64_I2F_BIAS_I, S4G64_I2F_BIAS_I };
+                int c[4] = { 0, 0, 0, 0 };
                 uint32_t b[2];
                 b[0] = sm.x[cur][nt * 8 + g][t];
                 b[1] = sm.x[cur][nt * 8 + g][4 + t];
                 s4g64_mma_m16n8k64_s4(c, a, b, c);
                 const float sx0 = sm.xs[cur][nt * 8 + 2 * t + 0];
                 const float sx1 = sm.xs[cur][nt * 8 + 2 * t + 1];
-                s4g64_epilogue_magic_c_mma(c, s0, s1, sx0, sx1, acc[nt]);
+                s4g64_epilogue_i2fp_mma(c, s0, s1, sx0, sx1, acc[nt]);
             }
         }
 

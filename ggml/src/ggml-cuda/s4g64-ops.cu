@@ -187,10 +187,15 @@ void ggml_cuda_op_mul_mat_s4g64(
             k_s4g64_splitk_reduce<<<(unsigned) ((total_f4 + 255) / 256), 256, 0, stream>>>(
                 y_part.get(), (float *) dst->data, total_f4, split_k);
         }
-    } else {
+    } else if (N < 128) {
         const int grid_m = (n_slabs_m + 7) / 8;
         const int grid_n = (N + 63) / 64;
-        k_s4g64_w4a8_prefill_128x64<false><<<dim3(grid_m, grid_n), 256, 0, stream>>>(
+        k_s4g64_w4a8_prefill<64, 3, false><<<dim3(grid_m, grid_n), 256, 0, stream>>>(
+            src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data, M, K, N, xs_stride, 0, dummy_id, 1.0f);
+    } else {
+        const int grid_m = (n_slabs_m + 7) / 8;
+        const int grid_n = (N + 127) / 128;
+        k_s4g64_w4a8_prefill<128, 2, false><<<dim3(grid_m, grid_n), 256, 0, stream>>>(
             src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data, M, K, N, xs_stride, 0, dummy_id, 1.0f);
     }
 
@@ -221,7 +226,7 @@ void ggml_cuda_op_mul_mat_id_s4g64(
     const int xs_stride = (act_cols + 3) & ~3;
 
     const int avg_per_exp = std::max(1, n_routes / std::max(1, n_exp));
-    const int bn = (avg_per_exp <= 8) ? 8 : (avg_per_exp <= 16) ? 16 : (avg_per_exp <= 32) ? 32 : 64;
+    const int bn = (avg_per_exp <= 8) ? 8 : (avg_per_exp <= 16) ? 16 : (avg_per_exp <= 32) ? 32 : (avg_per_exp < 96) ? 64 : 128;
     const int max_tiles = std::min(n_routes, n_exp + 2 + n_routes / bn);
 
     ggml_cuda_pool_alloc<int8_t> xq_buf(ctx.pool(), (size_t) act_cols * K);
@@ -273,8 +278,12 @@ void ggml_cuda_op_mul_mat_id_s4g64(
         k_s4g64_w4a8_decode<32, 4, true><<<dim3((n_slabs_m + 1) / 2, max_tiles, 1), 64, 0, stream>>>(
             src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
             M, K, act_cols, xs_stride, 1, (int64_t) src0->nb[2], 0, idmap, 1.0f);
+    } else if (bn == 64) {
+        k_s4g64_w4a8_prefill<64, 3, true><<<dim3((n_slabs_m + 7) / 8, max_tiles), 256, 0, stream>>>(
+            src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
+            M, K, act_cols, xs_stride, (int64_t) src0->nb[2], idmap, 1.0f);
     } else {
-        k_s4g64_w4a8_prefill_128x64<true><<<dim3((n_slabs_m + 7) / 8, max_tiles), 256, 0, stream>>>(
+        k_s4g64_w4a8_prefill<128, 2, true><<<dim3((n_slabs_m + 7) / 8, max_tiles), 256, 0, stream>>>(
             src0->data, xq_buf.get(), xs_buf.get(), (float *) dst->data,
             M, K, act_cols, xs_stride, (int64_t) src0->nb[2], idmap, 1.0f);
     }

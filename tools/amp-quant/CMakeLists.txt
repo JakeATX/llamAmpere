@@ -28,8 +28,17 @@ if (GGML_CUDA)
     list(APPEND AMP_QUANT_CORE_SRCS
         amp_cal_cuda.cu
         amp_yaqa_cuda.cu
+        s4g64_gptq_cuda.cu
         ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode.cu
     )
+    if (GGML_OPENMP)
+        find_package(OpenMP)
+        if (OpenMP_CXX_FOUND)
+            set_source_files_properties(s4g64_gptq_cuda.cu PROPERTIES
+                COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${OpenMP_CXX_FLAGS}>"
+            )
+        endif()
+    endif()
 endif()
 
 add_library(amp-quant-core STATIC ${AMP_QUANT_CORE_SRCS})
@@ -51,6 +60,9 @@ endif()
 
 if (GGML_CUDA)
     target_link_libraries(amp-quant-core PUBLIC CUDA::cudart CUDA::cublas)
+    if (GGML_OPENMP AND OpenMP_CXX_FOUND)
+        target_link_libraries(amp-quant-core PUBLIC OpenMP::OpenMP_CXX)
+    endif()
     target_compile_definitions(amp-quant-core PUBLIC GGML_USE_CUDA)
     if (TARGET ggml-cuda)
         get_target_property(AMP_QUANT_CUDA_ARCHS ggml-cuda CUDA_ARCHITECTURES)
@@ -77,6 +89,15 @@ target_link_libraries(llama-amp-quantize PRIVATE amp-quant-core)
 target_compile_features(llama-amp-quantize PRIVATE cxx_std_17)
 if (LLAMA_TOOLS_INSTALL)
     install(TARGETS llama-amp-quantize RUNTIME)
+endif()
+
+if (GGML_CUDA)
+    add_executable(llama-s4g64-quantize llama_s4g64_quantize_main.cpp)
+    target_link_libraries(llama-s4g64-quantize PRIVATE amp-quant-core)
+    target_compile_features(llama-s4g64-quantize PRIVATE cxx_std_17)
+    if (LLAMA_TOOLS_INSTALL)
+        install(TARGETS llama-s4g64-quantize RUNTIME)
+    endif()
 endif()
 
 add_executable(test-amp-quant test_amp_quant.cpp)

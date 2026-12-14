@@ -534,10 +534,14 @@ static void launch_w4a8_dense_dispatch(
     } else if (N <= 64) {
         const int grid_m = (n_slabs_m + 3) / 4;
         k_s4g64_w4a8_decode_64x64<false><<<dim3(grid_m, 1), 128>>>(d_w, d_xq, d_xs, d_y, M, K, N, xs_stride, 1, 0, 0, dummy, tscale);
-    } else {
+    } else if (N < 128) {
         const int grid_m = (n_slabs_m + 7) / 8;
         const int grid_n = (N + 63) / 64;
-        k_s4g64_w4a8_prefill_128x64<false><<<dim3(grid_m, grid_n), 256>>>(d_w, d_xq, d_xs, d_y, M, K, N, xs_stride, 0, dummy, tscale);
+        k_s4g64_w4a8_prefill<64, 3, false><<<dim3(grid_m, grid_n), 256>>>(d_w, d_xq, d_xs, d_y, M, K, N, xs_stride, 0, dummy, tscale);
+    } else {
+        const int grid_m = (n_slabs_m + 7) / 8;
+        const int grid_n = (N + 127) / 128;
+        k_s4g64_w4a8_prefill<128, 2, false><<<dim3(grid_m, grid_n), 256>>>(d_w, d_xq, d_xs, d_y, M, K, N, xs_stride, 0, dummy, tscale);
     }
 }
 
@@ -903,7 +907,7 @@ static bool run_gpu_moe_mul_mat_id() {
     CUDA_CHECK(cudaMalloc(&d_w, h_w.size()));
     CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
 
-    for (int n_tok : { 1, 4, 8, 24, 64, 192 }) {
+    for (int n_tok : { 1, 4, 8, 24, 64, 192, 512 }) {
         const int ne11 = (n_tok <= 8) ? 1 : 2; // test both ne11=1 (x per tok) and ne11=2 (pair_act i11 indexing!)
         const int act_cols = ne11 * n_tok;
         const int xs_stride = (act_cols + 3) & ~3;
@@ -922,7 +926,7 @@ static bool run_gpu_moe_mul_mat_id() {
             }
         }
 
-        const int bn = (n_tok <= 16) ? 8 : (n_tok <= 64) ? 16 : 64;
+        const int bn = (n_tok <= 16) ? 8 : (n_tok <= 64) ? 16 : (n_tok <= 192) ? 64 : 128;
         const int n_routes = n_ids * n_tok;
         const int max_tiles = std::min(n_routes, n_exp + 2 + n_routes / bn);
 
@@ -962,9 +966,13 @@ static bool run_gpu_moe_mul_mat_id() {
             const int grid_m = (n_slabs + 1) / 2;
             k_s4g64_w4a8_decode<32, 2, true><<<dim3(grid_m, max_tiles, 1), 64>>>(
                 d_w, d_xq, d_xs, d_y, M, K, act_cols, xs_stride, 1, (int64_t) exp_b, 0, idmap, 1.0f);
+        } else if (bn == 64) {
+            const int grid_m = (n_slabs + 7) / 8;
+            k_s4g64_w4a8_prefill<64, 3, true><<<dim3(grid_m, max_tiles), 256>>>(
+                d_w, d_xq, d_xs, d_y, M, K, act_cols, xs_stride, (int64_t) exp_b, idmap, 1.0f);
         } else {
             const int grid_m = (n_slabs + 7) / 8;
-            k_s4g64_w4a8_prefill_128x64<true><<<dim3(grid_m, max_tiles), 256>>>(
+            k_s4g64_w4a8_prefill<128, 2, true><<<dim3(grid_m, max_tiles), 256>>>(
                 d_w, d_xq, d_xs, d_y, M, K, act_cols, xs_stride, (int64_t) exp_b, idmap, 1.0f);
         }
         CUDA_CHECK(cudaDeviceSynchronize());

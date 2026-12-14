@@ -14,6 +14,10 @@
 #include "amp_tui.h"
 #include "amp_yaqa.h"
 #include "kld-topk.h"
+#ifdef GGML_USE_CUDA
+#include "s4g64_gptq_cuda.h"
+#include "../ggml/src/ggml-s4g64-impl.h"
+#endif
 
 #include "common.h"
 #include "ggml-ai4-decode.h"
@@ -7881,6 +7885,253 @@ static void test_tmask_model_written_targets() {
     }
 }
 
+#ifdef GGML_USE_CUDA
+static double exact_quadratic_loss(
+        const float * W_ref,
+        const uint8_t * q_bytes,
+        int64_t M,
+        int64_t K,
+        bool is_nvfp4,
+        float tensor_scale,
+        const double * H) {
+    std::vector<float> W_rec((size_t) M * (size_t) K, 0.0f);
+    if (is_nvfp4) {
+        const auto * tr = ggml_get_type_traits(GGML_TYPE_NVFP4);
+        const size_t row_b = ggml_row_size(GGML_TYPE_NVFP4, K);
+        for (int64_t r = 0; r < M; ++r) {
+            tr->to_float(q_bytes + (size_t) r * row_b, W_rec.data() + (size_t) r * (size_t) K, K);
+            for (int64_t c = 0; c < K; ++c) W_rec[(size_t) r * (size_t) K + (size_t) c] *= tensor_scale;
+        }
+    } else {
+        const int64_t nu = K / 64;
+        for (int64_t slab = 0; slab < M / 16; ++slab) {
+            s4g64_dequantize_slab_f32_ex(
+                q_bytes + (size_t) slab * (size_t) nu * S4G64_UNIT_BYTES,
+                K,
+                W_rec.data() + (size_t) slab * 16u * (size_t) K,
+                0ULL, 0, tensor_scale);
+        }
+    }
+    double loss = 0.0;
+    for (int64_t r = 0; r < M; ++r) {
+        for (int64_t i = 0; i < K; ++i) {
+            const double di = (double) W_rec[(size_t) r * (size_t) K + (size_t) i] - (double) W_ref[(size_t) r * (size_t) K + (size_t) i];
+            double hdj = 0.0;
+            for (int64_t j = 0; j < K; ++j) {
+                const double dj = (double) W_rec[(size_t) r * (size_t) K + (size_t) j] - (double) W_ref[(size_t) r * (size_t) K + (size_t) j];
+                hdj += H[(size_t) i * (size_t) K + (size_t) j] * dj;
+            }
+            loss += di * hdj;
+        }
+    }
+    return loss;
+}
+
+static void test_s4g64_and_nvfp4_gptq(bool cpu_only) {
+    const int64_t M = 64;
+    const int64_t K = 256;
+    const int64_t N_ACT = 48; // low-rank correlated Hessian so GPTQ compensation shines strongly!
+    amp::PortableRng rng(20261214ULL);
+
+    std::vector<float> W((size_t) M * (size_t) K);
+    for (size_t i = 0; i < W.size(); ++i) W[i] = 0.08f * rng.next_normal_f32();
+    for (int64_t r = 0; r < M; ++r) {
+        W[(size_t) r * (size_t) K + 17] *= 5.0f;
+        W[(size_t) r * (size_t) K + 99] *= 4.0f;
+    }
+
+    std::vector<double> X((size_t) N_ACT * (size_t) K);
+    for (int64_t t = 0; t < N_ACT; ++t) {
+        double common = (double) rng.next_normal_f32();
+        for (int64_t c = 0; c < K; ++c) {
+            X[(size_t) t * (size_t) K + (size_t) c] = 0.7 * common + 0.3 * (double) rng.next_normal_f32();
+        }
+    }
+    std::vector<double> H((size_t) K * (size_t) K, 0.0);
+    for (int64_t t = 0; t < N_ACT; ++t) {
+        for (int64_t i = 0; i < K; ++i) {
+            for (int64_t j = 0; j < K; ++j) {
+                H[(size_t) i * (size_t) K + (size_t) j] += X[(size_t) t * (size_t) K + (size_t) i] * X[(size_t) t * (size_t) K + (size_t) j] / (double) N_ACT;
+            }
+        }
+    }
+
+    const size_t s4_bytes = (size_t) (M / 16) * (size_t) (K / 64) * S4G64_UNIT_BYTES;
+    const size_t nv_bytes = (size_t) M * ggml_row_size(GGML_TYPE_NVFP4, K);
+
+    s4g64_hess_plan plan_s4_cpu, plan_nv_cpu;
+    AMP_CHECK(s4g64_build_hess_plan(H.data(), K, false, 0.01, true, plan_s4_cpu), "s4g64 hess plan (cpu)");
+    AMP_CHECK(s4g64_build_hess_plan(H.data(), K, true,  0.01, true, plan_nv_cpu), "nvfp4 hess plan (cpu)");
+
+    std::vector<uint8_t> buf_s4_rtn(s4_bytes), buf_s4_gptq_cpu(s4_bytes), buf_nv_rtn(nv_bytes), buf_nv_gptq_cpu(nv_bytes);
+    s4g64_quant_stats st_s4_rtn, st_s4_gptq_cpu, st_nv_rtn, st_nv_gptq_cpu;
+
+    s4g64_quant_opts opts_s4_rtn{}; opts_s4_rtn.enable_gptq = false; opts_s4_rtn.cpu_only = true;
+    s4g64_quant_opts opts_s4_g{};   opts_s4_g.enable_gptq   = true;  opts_s4_g.cpu_only   = true;
+    s4g64_quant_opts opts_nv_rtn{}; opts_nv_rtn.use_nvfp4   = true;  opts_nv_rtn.enable_gptq = false; opts_nv_rtn.cpu_only = true;
+    s4g64_quant_opts opts_nv_g{};   opts_nv_g.use_nvfp4     = true;  opts_nv_g.enable_gptq   = true;  opts_nv_g.cpu_only   = true;
+
+    AMP_CHECK(s4g64_encode_matrix(W.data(), M, K, nullptr, H.data(), opts_s4_rtn, buf_s4_rtn.data(), s4_bytes, &st_s4_rtn) && st_s4_rtn.ok, "s4g64-rtn encode");
+    AMP_CHECK(s4g64_encode_matrix(W.data(), M, K, &plan_s4_cpu, H.data(), opts_s4_g, buf_s4_gptq_cpu.data(), s4_bytes, &st_s4_gptq_cpu) && st_s4_gptq_cpu.ok, "s4g64-gptq cpu encode");
+    AMP_CHECK(s4g64_encode_matrix(W.data(), M, K, nullptr, H.data(), opts_nv_rtn, buf_nv_rtn.data(), nv_bytes, &st_nv_rtn) && st_nv_rtn.ok, "nvfp4-rtn encode");
+    AMP_CHECK(s4g64_encode_matrix(W.data(), M, K, &plan_nv_cpu, H.data(), opts_nv_g, buf_nv_gptq_cpu.data(), nv_bytes, &st_nv_gptq_cpu) && st_nv_gptq_cpu.ok, "nvfp4-gptq cpu encode");
+
+    const double loss_s4_rtn  = exact_quadratic_loss(W.data(), buf_s4_rtn.data(), M, K, false, st_s4_rtn.tensor_scale, H.data());
+    const double loss_s4_gptq = exact_quadratic_loss(W.data(), buf_s4_gptq_cpu.data(), M, K, false, st_s4_gptq_cpu.tensor_scale, H.data());
+    const double loss_nv_rtn  = exact_quadratic_loss(W.data(), buf_nv_rtn.data(), M, K, true, st_nv_rtn.tensor_scale, H.data());
+    const double loss_nv_gptq = exact_quadratic_loss(W.data(), buf_nv_gptq_cpu.data(), M, K, true, st_nv_gptq_cpu.tensor_scale, H.data());
+
+    AMP_CHECK(loss_s4_gptq < 0.70 * loss_s4_rtn, "S4G64-GPTQ strictly lowers correlated tr(Delta^T Delta H) vs S4G64-RTN");
+    AMP_CHECK(loss_nv_gptq < 0.70 * loss_nv_rtn, "NVFP4-GPTQ strictly lowers correlated tr(Delta^T Delta H) vs NVFP4-RTN");
+    AMP_CHECK(st_nv_rtn.n_subnormals == 0 && st_nv_gptq_cpu.n_subnormals == 0, "NVFP4 scalar scale keeps 0 UE4M3 subnormals");
+
+    if (!cpu_only) {
+        std::vector<uint8_t> buf_s4_gpu(s4_bytes), buf_nv_gpu(nv_bytes);
+        s4g64_hess_plan plan_s4_gpu, plan_nv_gpu;
+        AMP_CHECK(s4g64_build_hess_plan(H.data(), K, false, 0.01, false, plan_s4_gpu), "s4g64 hess plan (gpu)");
+        AMP_CHECK(s4g64_build_hess_plan(H.data(), K, true,  0.01, false, plan_nv_gpu), "nvfp4 hess plan (gpu)");
+        s4g64_quant_stats st_s4_gpu, st_nv_gpu;
+        s4g64_quant_opts o_s4_gpu = opts_s4_g; o_s4_gpu.cpu_only = false;
+        s4g64_quant_opts o_nv_gpu = opts_nv_g; o_nv_gpu.cpu_only = false;
+        // Force GPU path via direct test at M=512 (M*K=131072 >= 65536) for full cublasSgemm + CUDA kernel parity
+        const int64_t M_big = 512;
+        std::vector<float> W_big((size_t) M_big * (size_t) K);
+        for (int64_t r = 0; r < M_big; ++r) {
+            std::memcpy(W_big.data() + (size_t) r * (size_t) K, W.data() + (size_t) (r % M) * (size_t) K, (size_t) K * sizeof(float));
+        }
+        const size_t s4_big = (size_t) (M_big / 16) * (size_t) (K / 64) * S4G64_UNIT_BYTES;
+        const size_t nv_big = (size_t) M_big * ggml_row_size(GGML_TYPE_NVFP4, K);
+        std::vector<uint8_t> s4_c(s4_big), s4_g(s4_big), nv_c(nv_big), nv_g(nv_big);
+        s4g64_quant_stats sc1, sg1, sc2, sg2;
+        AMP_CHECK(s4g64_encode_matrix(W_big.data(), M_big, K, &plan_s4_cpu, H.data(), opts_s4_g, s4_c.data(), s4_big, &sc1), "s4 big cpu");
+        AMP_CHECK(s4g64_encode_matrix(W_big.data(), M_big, K, &plan_s4_gpu, H.data(), o_s4_gpu,  s4_g.data(), s4_big, &sg1), "s4 big gpu");
+        AMP_CHECK(s4g64_encode_matrix(W_big.data(), M_big, K, &plan_nv_cpu, H.data(), opts_nv_g, nv_c.data(), nv_big, &sc2), "nv big cpu");
+        AMP_CHECK(s4g64_encode_matrix(W_big.data(), M_big, K, &plan_nv_gpu, H.data(), o_nv_gpu,  nv_g.data(), nv_big, &sg2), "nv big gpu");
+        const double lc1 = exact_quadratic_loss(W_big.data(), s4_c.data(), M_big, K, false, sc1.tensor_scale, H.data());
+        const double lg1 = exact_quadratic_loss(W_big.data(), s4_g.data(), M_big, K, false, sg1.tensor_scale, H.data());
+        const double lc2 = exact_quadratic_loss(W_big.data(), nv_c.data(), M_big, K, true,  sc2.tensor_scale, H.data());
+        const double lg2 = exact_quadratic_loss(W_big.data(), nv_g.data(), M_big, K, true,  sg2.tensor_scale, H.data());
+        AMP_CHECK(std::abs(lg1 - lc1) / std::max(lc1, 1e-12) < 1e-3, "S4G64-GPTQ CPU vs GPU quadratic loss parity (<0.1%)");
+        AMP_CHECK(std::abs(lg2 - lc2) / std::max(lc2, 1e-12) < 1e-3, "NVFP4-GPTQ CPU vs GPU quadratic loss parity (<0.1%)");
+
+        // Also test K=512, M=256 so GPU Hessian path (K >= 512: symm + rot64 rows/cols + cublasDgemm Schur)
+        // and GPU RTN path (k_s4g64_encode_rtn_all / k_nvfp4_encode_rtn_all) are directly verified against CPU!
+        {
+            const int64_t M5 = 256, K5 = 512, N5 = 64;
+            std::vector<float> W5((size_t) M5 * (size_t) K5);
+            for (size_t i = 0; i < W5.size(); ++i) W5[i] = 0.08f * rng.next_normal_f32();
+            for (int64_t r = 0; r < M5; ++r) {
+                W5[(size_t) r * (size_t) K5 + 31]  *= 5.0f;
+                W5[(size_t) r * (size_t) K5 + 333] *= 4.0f;
+            }
+            std::vector<double> X5((size_t) N5 * (size_t) K5);
+            for (int64_t t = 0; t < N5; ++t) {
+                const double common = (double) rng.next_normal_f32();
+                for (int64_t c = 0; c < K5; ++c) {
+                    X5[(size_t) t * (size_t) K5 + (size_t) c] = 0.65 * common + 0.35 * (double) rng.next_normal_f32();
+                }
+            }
+            std::vector<double> H5((size_t) K5 * (size_t) K5, 0.0);
+            for (int64_t t = 0; t < N5; ++t) {
+                for (int64_t i = 0; i < K5; ++i) {
+                    const double xi = X5[(size_t) t * (size_t) K5 + (size_t) i];
+                    for (int64_t j = 0; j < K5; ++j) {
+                        H5[(size_t) i * (size_t) K5 + (size_t) j] += (xi * X5[(size_t) t * (size_t) K5 + (size_t) j]) / (double) N5;
+                    }
+                }
+            }
+            s4g64_hess_plan p5_s4_c, p5_s4_g, p5_nv_c, p5_nv_g;
+            AMP_CHECK(s4g64_build_hess_plan(H5.data(), K5, false, 0.01, true,  p5_s4_c), "K=512 s4g64 hess plan (cpu)");
+            AMP_CHECK(s4g64_build_hess_plan(H5.data(), K5, false, 0.01, false, p5_s4_g), "K=512 s4g64 hess plan (gpu)");
+            AMP_CHECK(s4g64_build_hess_plan(H5.data(), K5, true,  0.01, true,  p5_nv_c), "K=512 nvfp4 hess plan (cpu)");
+            AMP_CHECK(s4g64_build_hess_plan(H5.data(), K5, true,  0.01, false, p5_nv_g), "K=512 nvfp4 hess plan (gpu)");
+
+            auto max_rel_vec = [](const std::vector<float> & a, const std::vector<float> & b) {
+                double num = 0.0, den = 0.0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    const double d = (double) a[i] - (double) b[i];
+                    num += d * d;
+                    den += (double) a[i] * (double) a[i];
+                }
+                return std::sqrt(num / std::max(den, 1e-30));
+            };
+            AMP_CHECK(max_rel_vec(p5_s4_c.U_rot, p5_s4_g.U_rot) < 1e-5, "K=512 GPU vs CPU S4G64 U_rot parity");
+            AMP_CHECK(max_rel_vec(p5_s4_c.D_sub64, p5_s4_g.D_sub64) < 1e-5, "K=512 GPU vs CPU S4G64 D_sub64 parity");
+            AMP_CHECK(max_rel_vec(p5_nv_c.U_rot, p5_nv_g.U_rot) < 1e-5, "K=512 GPU vs CPU NVFP4 U_rot parity");
+            AMP_CHECK(max_rel_vec(p5_nv_c.D_sub64, p5_nv_g.D_sub64) < 1e-5, "K=512 GPU vs CPU NVFP4 D_sub64 parity");
+
+            const size_t s4_5 = (size_t) (M5 / 16) * (size_t) (K5 / 64) * S4G64_UNIT_BYTES;
+            const size_t nv_5 = (size_t) M5 * ggml_row_size(GGML_TYPE_NVFP4, K5);
+            std::vector<uint8_t> b_s4_rc(s4_5), b_s4_rg(s4_5), b_s4_gc(s4_5), b_s4_gg(s4_5);
+            std::vector<uint8_t> b_nv_rc(nv_5), b_nv_rg(nv_5), b_nv_gc(nv_5), b_nv_gg(nv_5);
+            s4g64_quant_stats q_s4_rc, q_s4_rg, q_s4_gc, q_s4_gg;
+            s4g64_quant_stats q_nv_rc, q_nv_rg, q_nv_gc, q_nv_gg;
+
+            s4g64_quant_opts o_s4_rc{}; o_s4_rc.enable_gptq = false; o_s4_rc.cpu_only = true;
+            s4g64_quant_opts o_s4_rg{}; o_s4_rg.enable_gptq = false; o_s4_rg.cpu_only = false;
+            s4g64_quant_opts o_s4_gg{}; o_s4_gg.enable_gptq = true;  o_s4_gg.cpu_only = false;
+            s4g64_quant_opts o_nv_rc{}; o_nv_rc.use_nvfp4 = true; o_nv_rc.enable_gptq = false; o_nv_rc.cpu_only = true;
+            s4g64_quant_opts o_nv_rg{}; o_nv_rg.use_nvfp4 = true; o_nv_rg.enable_gptq = false; o_nv_rg.cpu_only = false;
+            s4g64_quant_opts o_nv_gg{}; o_nv_gg.use_nvfp4 = true; o_nv_gg.enable_gptq = true;  o_nv_gg.cpu_only = false;
+
+            AMP_CHECK(s4g64_encode_matrix(W5.data(), M5, K5, nullptr, H5.data(), o_s4_rc, b_s4_rc.data(), s4_5, &q_s4_rc) && q_s4_rc.ok, "K=512 s4 rtn cpu");
+            AMP_CHECK(s4g64_encode_matrix(W5.data(), M5, K5, nullptr, H5.data(), o_s4_rg, b_s4_rg.data(), s4_5, &q_s4_rg) && q_s4_rg.ok, "K=512 s4 rtn gpu");
+            AMP_CHECK(s4g64_encode_matrix(W5.data(), M5, K5, nullptr, H5.data(), o_nv_rc, b_nv_rc.data(), nv_5, &q_nv_rc) && q_nv_rc.ok, "K=512 nv rtn cpu");
+            AMP_CHECK(s4g64_encode_matrix(W5.data(), M5, K5, nullptr, H5.data(), o_nv_rg, b_nv_rg.data(), nv_5, &q_nv_rg) && q_nv_rg.ok, "K=512 nv rtn gpu");
+            AMP_CHECK(s4g64_encode_matrix(W5.data(), M5, K5, &p5_s4_c, H5.data(), opts_s4_g, b_s4_gc.data(), s4_5, &q_s4_gc) && q_s4_gc.ok, "K=512 s4 gptq cpu");
+            AMP_CHECK(s4g64_encode_matrix(W5.data(), M5, K5, &p5_s4_g, H5.data(), o_s4_gg,   b_s4_gg.data(), s4_5, &q_s4_gg) && q_s4_gg.ok, "K=512 s4 gptq gpu");
+            AMP_CHECK(s4g64_encode_matrix(W5.data(), M5, K5, &p5_nv_c, H5.data(), opts_nv_g, b_nv_gc.data(), nv_5, &q_nv_gc) && q_nv_gc.ok, "K=512 nv gptq cpu");
+            AMP_CHECK(s4g64_encode_matrix(W5.data(), M5, K5, &p5_nv_g, H5.data(), o_nv_gg,   b_nv_gg.data(), nv_5, &q_nv_gg) && q_nv_gg.ok, "K=512 nv gptq gpu");
+
+            const double l5_s4_rc = exact_quadratic_loss(W5.data(), b_s4_rc.data(), M5, K5, false, q_s4_rc.tensor_scale, H5.data());
+            const double l5_s4_rg = exact_quadratic_loss(W5.data(), b_s4_rg.data(), M5, K5, false, q_s4_rg.tensor_scale, H5.data());
+            const double l5_nv_rc = exact_quadratic_loss(W5.data(), b_nv_rc.data(), M5, K5, true,  q_nv_rc.tensor_scale, H5.data());
+            const double l5_nv_rg = exact_quadratic_loss(W5.data(), b_nv_rg.data(), M5, K5, true,  q_nv_rg.tensor_scale, H5.data());
+            const double l5_s4_gc = exact_quadratic_loss(W5.data(), b_s4_gc.data(), M5, K5, false, q_s4_gc.tensor_scale, H5.data());
+            const double l5_s4_gg = exact_quadratic_loss(W5.data(), b_s4_gg.data(), M5, K5, false, q_s4_gg.tensor_scale, H5.data());
+            const double l5_nv_gc = exact_quadratic_loss(W5.data(), b_nv_gc.data(), M5, K5, true,  q_nv_gc.tensor_scale, H5.data());
+            const double l5_nv_gg = exact_quadratic_loss(W5.data(), b_nv_gg.data(), M5, K5, true,  q_nv_gg.tensor_scale, H5.data());
+
+            AMP_CHECK(std::abs(l5_s4_rg - l5_s4_rc) / std::max(l5_s4_rc, 1e-12) < 1e-3, "K=512 S4G64-RTN CPU vs GPU parity (<0.1%)");
+            AMP_CHECK(std::abs(l5_nv_rg - l5_nv_rc) / std::max(l5_nv_rc, 1e-12) < 1e-3, "K=512 NVFP4-RTN CPU vs GPU parity (<0.1%)");
+            AMP_CHECK(std::abs(l5_s4_gg - l5_s4_gc) / std::max(l5_s4_gc, 1e-12) < 1e-3, "K=512 S4G64-GPTQ CPU vs GPU parity (<0.1%)");
+            AMP_CHECK(std::abs(l5_nv_gg - l5_nv_gc) / std::max(l5_nv_gc, 1e-12) < 1e-3, "K=512 NVFP4-GPTQ CPU vs GPU parity (<0.1%)");
+            AMP_CHECK(l5_s4_gg < 0.70 * l5_s4_rg, "K=512 GPU S4G64-GPTQ strictly improves over GPU S4G64-RTN");
+            AMP_CHECK(l5_nv_gg < 0.70 * l5_nv_rg, "K=512 GPU NVFP4-GPTQ strictly improves over GPU NVFP4-RTN");
+
+            // Verify GPU stats kernel matches CPU reference s4g64_verify_dequant_cpu identically
+            s4g64_quant_stats cpu_ref_s4, cpu_ref_nv;
+            AMP_CHECK(s4g64_verify_dequant_cpu(W5.data(), b_s4_gg.data(), M5, K5, false, q_s4_gg.tensor_scale, H5.data(), &cpu_ref_s4), "K=512 s4 verify cpu ref");
+            AMP_CHECK(s4g64_verify_dequant_cpu(W5.data(), b_nv_gg.data(), M5, K5, true,  q_nv_gg.tensor_scale, H5.data(), &cpu_ref_nv), "K=512 nv verify cpu ref");
+            AMP_CHECK(q_s4_gg.n_subnormals == cpu_ref_s4.n_subnormals &&
+                      q_s4_gg.nan_count == cpu_ref_s4.nan_count &&
+                      q_s4_gg.n_neg8_used == cpu_ref_s4.n_neg8_used &&
+                      std::abs(q_s4_gg.cos_sim - cpu_ref_s4.cos_sim) < 1e-5 &&
+                      std::abs(q_s4_gg.rel_w_rmse - cpu_ref_s4.rel_w_rmse) < 1e-5 &&
+                      std::abs(q_s4_gg.weighted_rel_err - cpu_ref_s4.weighted_rel_err) < 1e-5,
+                      "S4G64 GPU verify stats match CPU verify ref");
+            AMP_CHECK(q_nv_gg.n_subnormals == cpu_ref_nv.n_subnormals &&
+                      q_nv_gg.nan_count == cpu_ref_nv.nan_count &&
+                      std::abs(q_nv_gg.cos_sim - cpu_ref_nv.cos_sim) < 1e-5 &&
+                      std::abs(q_nv_gg.rel_w_rmse - cpu_ref_nv.rel_w_rmse) < 1e-5 &&
+                      std::abs(q_nv_gg.weighted_rel_err - cpu_ref_nv.weighted_rel_err) < 1e-5,
+                      "NVFP4 GPU verify stats match CPU verify ref");
+
+            // Also verify S4qArena GPU plan_id reuse (calling encode twice with same plan_id yields bitwise identical output)
+            std::vector<uint8_t> b_s4_gg2(s4_5);
+            s4g64_quant_stats q_s4_gg2;
+            AMP_CHECK(s4g64_encode_matrix(W5.data(), M5, K5, &p5_s4_g, H5.data(), o_s4_gg, b_s4_gg2.data(), s4_5, &q_s4_gg2) && q_s4_gg2.ok, "K=512 s4 gptq plan_id reuse");
+            AMP_CHECK(b_s4_gg2 == b_s4_gg, "S4qArena GPU plan_id reuse produces bitwise identical output");
+        }
+        s4g64_release_cuda_cache();
+        (void) st_s4_gpu; (void) st_nv_gpu;
+    }
+
+    printf("  [PASS] test_s4g64_and_nvfp4_gptq (S4G64 RTN=%.4f -> GPTQ=%.4f | NVFP4 RTN=%.4f -> GPTQ=%.4f)\n",
+           loss_s4_rtn, loss_s4_gptq, loss_nv_rtn, loss_nv_gptq);
+}
+#endif
+
 int main(int argc, char ** argv) {
     bool cpu_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -7928,6 +8179,9 @@ int main(int argc, char ** argv) {
     test_m5_alloc_switch_off_unchanged();
     test_m5_encode_cli(argv[0], cpu_only);
     test_extrev_longcal_depth(argv[0]);
+#ifdef GGML_USE_CUDA
+    test_s4g64_and_nvfp4_gptq(cpu_only);
+#endif
 
     if (g_failures == 0) {
         printf("=== ALL TESTS PASSED ===\n");

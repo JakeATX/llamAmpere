@@ -15,6 +15,39 @@ struct __align__(16) S4g64SmemUnit {
 };
 static_assert(sizeof(S4g64SmemUnit) == S4G64_UNIT_BYTES, "S4g64SmemUnit must be 544 bytes");
 
+static __device__ __forceinline__ uint64_t s4g64_l2_evict_first() {
+#if __CUDA_ARCH__ >= 800
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    return p;
+#else
+    return 0ull;
+#endif
+}
+
+static __device__ __forceinline__ void s4g64_cp_async16_l2(
+        void *       dst_smem,
+        const void * src_gmem,
+        uint64_t     policy,
+        bool         pred = true) {
+#if __CUDA_ARCH__ >= 800
+    const uint32_t dst_addr = (uint32_t) __cvta_generic_to_shared(dst_smem);
+    asm volatile(
+        "{\n"
+        "  .reg .pred p;\n"
+        "  setp.ne.u32 p, %3, 0;\n"
+        "  @p cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+        "}\n"
+        :
+        : "r"(dst_addr), "l"(src_gmem), "l"(policy), "r"((int) pred));
+#else
+    (void) policy;
+    if (pred) {
+        *(uint4 *) dst_smem = *(const uint4 *) src_gmem;
+    }
+#endif
+}
+
 static __device__ __forceinline__ void s4g64_cp_async16(void * dst_smem, const void * src_gmem, bool pred = true) {
 #if __CUDA_ARCH__ >= 800
     const uint32_t dst_addr = (uint32_t) __cvta_generic_to_shared(dst_smem);
@@ -46,8 +79,19 @@ static __device__ __forceinline__ void s4g64_cp_async_wait() {
 #endif
 }
 
-// Cooperative single-warp cp.async.cg.16 loader for one 544 B unit (34 x 16 B chunks).
+// Cooperative single-warp cp.async.cg.16 loader for one 544 B unit (34 x 16 B chunks) with L2::evict_first.
 // Both dst_smem and src_unit must be 16-byte aligned.
+static __device__ __forceinline__ void s4g64_warp_cp_async_unit_l2(
+        S4g64SmemUnit * dst_smem,
+        const void *    src_unit,
+        int             lane,
+        uint64_t        policy) {
+    const uint4 * src16 = (const uint4 *) src_unit;
+    uint4 *       dst16 = (uint4 *) dst_smem;
+    s4g64_cp_async16_l2(dst16 + lane, src16 + lane, policy, lane < 2);
+    s4g64_cp_async16_l2(dst16 + 2 + lane, src16 + 2 + lane, policy, true);
+}
+
 static __device__ __forceinline__ void s4g64_warp_cp_async_unit(
         S4g64SmemUnit * dst_smem,
         const void *    src_unit,
@@ -81,6 +125,37 @@ static __device__ __forceinline__ void s4g64_ldmatrix_x2(uint32_t (&r)[2], const
 #else
     (void) smem_ptr;
     r[0] = r[1] = 0;
+#endif
+}
+
+static __device__ __forceinline__ void s4g64_cp_async16_l2_addr(uint32_t dst_smem_addr, const void * src_gmem, uint64_t policy) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+                 :: "r"(dst_smem_addr), "l"(src_gmem), "l"(policy) : "memory");
+#else
+    (void) policy;
+    *(uint4 *) (uintptr_t) dst_smem_addr = *(const uint4 *) src_gmem;
+#endif
+}
+
+static __device__ __forceinline__ void s4g64_cp_async16_addr(uint32_t dst_smem_addr, const void * src_gmem) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :: "r"(dst_smem_addr), "l"(src_gmem) : "memory");
+#else
+    *(uint4 *) (uintptr_t) dst_smem_addr = *(const uint4 *) src_gmem;
+#endif
+}
+
+static __device__ __forceinline__ void s4g64_ldmatrix_x4_addr(uint32_t (&r)[4], uint32_t smem_addr) {
+#if __CUDA_ARCH__ >= 750
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+        : "r"(smem_addr));
+#else
+    (void) smem_addr;
+    r[0] = r[1] = r[2] = r[3] = 0;
 #endif
 }
 
@@ -242,17 +317,9 @@ static __device__ __forceinline__ void s4g64_mma_m16n8k16_f16(
 #endif
 }
 
-// Fast IMMA int32 -> float magic-bias conversion (bias seeded into MMA C operand).
-// Exact for |i| <= 2^22 (= 4,194,304; max possible group64 s8*s4 dot is 64*127*8 = 65,024).
-static constexpr int   S4G64_I2F_BIAS_I = 0x4B400000;
-static constexpr float S4G64_I2F_BIAS_F = 12582912.0f;
-
-static __device__ __forceinline__ float s4g64_fast_biased_i2f(int biased_c) {
-    return __fsub_rn(__int_as_float(biased_c), S4G64_I2F_BIAS_F);
-}
-
-static __device__ __forceinline__ void s4g64_epilogue_magic_c_mma(
-        const int   (&c_biased)[4],
+// Native int32 -> float epilogue (I2FP.F32.S32 on sm_86; G1 measured faster than magic-bias conversion).
+static __device__ __forceinline__ void s4g64_epilogue_i2fp_mma(
+        const int   (&c)[4],
         float       s0,
         float       s1,
         float       sx0,
@@ -262,10 +329,10 @@ static __device__ __forceinline__ void s4g64_epilogue_magic_c_mma(
     const float w1 = s0 * sx1;
     const float w2 = s1 * sx0;
     const float w3 = s1 * sx1;
-    acc[0] = fmaf(s4g64_fast_biased_i2f(c_biased[0]), w0, acc[0]);
-    acc[1] = fmaf(s4g64_fast_biased_i2f(c_biased[1]), w1, acc[1]);
-    acc[2] = fmaf(s4g64_fast_biased_i2f(c_biased[2]), w2, acc[2]);
-    acc[3] = fmaf(s4g64_fast_biased_i2f(c_biased[3]), w3, acc[3]);
+    acc[0] = fmaf((float) c[0], w0, acc[0]);
+    acc[1] = fmaf((float) c[1], w1, acc[1]);
+    acc[2] = fmaf((float) c[2], w2, acc[2]);
+    acc[3] = fmaf((float) c[3], w3, acc[3]);
 }
 
 // Device Rademacher D_64 sign mask matching s4g64_d64_bits() on host bit-for-bit.

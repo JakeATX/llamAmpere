@@ -1,0 +1,701 @@
+#include "amp_cal_format.h"
+#include "amp_fold.h"
+#include "amp_mckp_alloc.h"
+#include "amp_portability.h"
+#include "s4g64_gptq_cuda.h"
+
+#include "ggml.h"
+#include "gguf.h"
+#include "llama.h"
+
+#include <algorithm>
+#include <atomic>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+static void print_usage(const char * prog) {
+    printf("Usage: %s -m <model-bf16.gguf> -o <out.gguf> --mode <mode> [options]\n\n"
+           "Modes:\n"
+           "  s4g64-gptq   : Native S4G64 (4.25 bpw, D*H64) with full-Hessian 64-col block GPTQ/LDLQ\n"
+           "  s4g64-rtn    : Native S4G64 (4.25 bpw, D*H64) with MSE-optimal RTN (no Hessian required)\n"
+           "  nvfp4-gptq   : Fair NVFP4 (4.50 bpw + F32 scalar .scale) with identical full-Hessian GPTQ\n"
+           "  nvfp4-rtn    : Fair NVFP4 (4.50 bpw + F32 scalar .scale) RTN\n\n"
+           "Options:\n"
+           "  --cal <file.ampcal>      Precomputed .ampcal calibration file (full Hessian + topology)\n"
+           "  --sym7                   Use [-7, 7] instead of [-8, 7] for S4G64 (G4 A/B)\n"
+           "  --damp <float>           Relative trace damping (default: 0.01)\n"
+           "  --no-intra               Disable intra-64 column Cholesky error compensation\n"
+           "  --fold / --no-fold       Toggle on-the-fly PIS/SwiGLU/head-norm folding (default: ON for nvfp4 with --cal, OFF for s4g64)\n"
+           "  --embd-fmt <q8_0|q6_k|keep>   Token embedding format (default: q8_0)\n"
+           "  --output-fmt <q6_k|q8_0|keep> Output lm_head format (default: q6_k)\n"
+           "  --allow-unweighted       Allow *-gptq without --cal (falls back to RTN)\n"
+           "  --cpu-only               Run pure CPU path without CUDA\n"
+           "  -v, --verbose            Verbose per-tensor stats\n"
+           "  -h, --help               Show help\n",
+           prog);
+}
+
+static ggml_type parse_aux_fmt(const std::string & s, ggml_type src_type) {
+    if (s == "q8_0") return GGML_TYPE_Q8_0;
+    if (s == "q6_k") return GGML_TYPE_Q6_K;
+    if (s == "keep") return src_type;
+    return GGML_TYPE_COUNT;
+}
+
+static bool is_sensitive_excluded_name(const std::string & name) {
+    return name.find("ssm_conv1d") != std::string::npos ||
+           name.find("shortconv.conv.weight") != std::string::npos ||
+           name.find("ssm_alpha.weight") != std::string::npos ||
+           name.find("ssm_beta.weight") != std::string::npos ||
+           name.find("ssm_ba.weight") != std::string::npos ||
+           name.find("ssm_beta_alpha.weight") != std::string::npos ||
+           name.find("ple_conv1d.weight") != std::string::npos ||
+           name.find("ffn_gate_inp.weight") != std::string::npos ||
+           name.find("ffn_gate_inp_shexp.weight") != std::string::npos ||
+           name.find("attn_sinks.weight") != std::string::npos ||
+           name.find("attn_sink_proj.weight") != std::string::npos ||
+           name.find("indexer.") != std::string::npos ||
+           name.find("cls.") == 0 ||
+           name.find("a.") == 0 ||
+           name.find("mm.") == 0 ||
+           name.find(".patch_") != std::string::npos;
+}
+
+static bool convert_raw_slice_to_f32(ggml_type src_type, const uint8_t * src, int64_t M, int64_t K, std::vector<float> & out) {
+    out.resize((size_t) M * (size_t) K);
+    const size_t row_bytes = ggml_row_size(src_type, K);
+    if (src_type == GGML_TYPE_F32) {
+        std::memcpy(out.data(), src, (size_t) M * (size_t) K * sizeof(float));
+        return true;
+    }
+    if (src_type == GGML_TYPE_F16) {
+        #pragma omp parallel for schedule(static) if (M * K >= 262144)
+        for (int64_t r = 0; r < M; ++r) {
+            ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(src + (size_t) r * row_bytes),
+                                   out.data() + (size_t) r * (size_t) K, K);
+        }
+        return true;
+    }
+    if (src_type == GGML_TYPE_BF16) {
+        #pragma omp parallel for schedule(static) if (M * K >= 262144)
+        for (int64_t r = 0; r < M; ++r) {
+            ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(src + (size_t) r * row_bytes),
+                                   out.data() + (size_t) r * (size_t) K, K);
+        }
+        return true;
+    }
+    const auto * tr = ggml_get_type_traits(src_type);
+    if (!tr || !tr->to_float) return false;
+    for (int64_t r = 0; r < M; ++r) {
+        tr->to_float(src + (size_t) r * row_bytes, out.data() + (size_t) r * (size_t) K, K);
+    }
+    return true;
+}
+
+static bool encode_std_raw_type(const float * src, int64_t n_rows, int64_t K, ggml_type dst_type, const float * imat_w, std::vector<uint8_t> & out) {
+    if (dst_type == GGML_TYPE_F32) {
+        out.resize((size_t) n_rows * (size_t) K * sizeof(float));
+        std::memcpy(out.data(), src, out.size());
+        return true;
+    }
+    if (dst_type == GGML_TYPE_F16) {
+        out.resize((size_t) n_rows * (size_t) K * sizeof(ggml_fp16_t));
+        ggml_fp32_to_fp16_row(src, reinterpret_cast<ggml_fp16_t *>(out.data()), n_rows * K);
+        return true;
+    }
+    if (dst_type == GGML_TYPE_BF16) {
+        out.resize((size_t) n_rows * (size_t) K * sizeof(ggml_bf16_t));
+        ggml_fp32_to_bf16_row_ref(src, reinterpret_cast<ggml_bf16_t *>(out.data()), n_rows * K);
+        return true;
+    }
+    const int64_t blck = ggml_blck_size(dst_type);
+    if (blck <= 0 || (K % blck) != 0) return false;
+    const size_t row_sz = ggml_row_size(dst_type, K);
+    out.resize((size_t) n_rows * row_sz);
+    ggml_quantize_init(dst_type);
+    const float * eff_imat = (dst_type == GGML_TYPE_Q8_0) ? nullptr : imat_w;
+    if (n_rows >= 256) {
+        std::atomic<bool> ok{ true };
+        const int64_t chunk_rows = 256;
+        const int64_t n_chunks = (n_rows + chunk_rows - 1) / chunk_rows;
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int64_t ci = 0; ci < n_chunks; ++ci) {
+            const int64_t r0 = ci * chunk_rows;
+            const int64_t nr = std::min<int64_t>(chunk_rows, n_rows - r0);
+            const size_t got = ggml_quantize_chunk(
+                dst_type,
+                src + (size_t) r0 * (size_t) K,
+                out.data() + (size_t) r0 * row_sz,
+                0, nr, K, eff_imat);
+            if (got != (size_t) nr * row_sz) ok.store(false, std::memory_order_relaxed);
+        }
+        return ok.load(std::memory_order_relaxed);
+    }
+    const size_t got = ggml_quantize_chunk(dst_type, src, out.data(), 0, n_rows, K, eff_imat);
+    return got == out.size();
+}
+
+static bool write_padding_zeros(std::ofstream & fout, size_t nbytes) {
+    static const char zeros[4096] = {};
+    while (nbytes > 0) {
+        const size_t chunk = std::min(nbytes, sizeof(zeros));
+        fout.write(zeros, (std::streamsize) chunk);
+        if (!fout.good()) return false;
+        nbytes -= chunk;
+    }
+    return true;
+}
+
+static std::string make_scale_tensor_name(const std::string & wname) {
+    static constexpr const char * SUF = ".weight";
+    const size_t sl = std::strlen(SUF);
+    if (wname.size() > sl && wname.compare(wname.size() - sl, sl, SUF) == 0) {
+        return wname.substr(0, wname.size() - sl) + ".scale";
+    }
+    return wname + ".scale";
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    const auto t_start = std::chrono::steady_clock::now();
+
+    std::string model_path;
+    std::string out_path;
+    std::string cal_path;
+    std::string mode_str;
+    std::string embd_fmt = "q8_0";
+    std::string out_fmt  = "q6_k";
+    bool allow_neg8 = true;
+    bool intra_gptq = true;
+    bool fold_opt   = true;
+    bool fold_set   = false;
+    bool allow_unwt = false;
+    bool cpu_only   = false;
+    bool verbose    = false;
+    double damp     = 0.01;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "-h" || a == "--help") { print_usage(argv[0]); return 0; }
+        else if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
+        else if ((a == "-o" || a == "--out")   && i + 1 < argc) out_path   = argv[++i];
+        else if (a == "--cal"  && i + 1 < argc) cal_path = argv[++i];
+        else if (a == "--mode" && i + 1 < argc) mode_str = argv[++i];
+        else if (a == "--sym7")                 allow_neg8 = false;
+        else if (a == "--damp" && i + 1 < argc) damp = std::atof(argv[++i]);
+        else if (a == "--no-intra")             intra_gptq = false;
+        else if (a == "--fold")                 { fold_opt = true;  fold_set = true; }
+        else if (a == "--no-fold")              { fold_opt = false; fold_set = true; }
+        else if (a == "--embd-fmt" && i + 1 < argc)   embd_fmt = argv[++i];
+        else if (a == "--output-fmt" && i + 1 < argc) out_fmt  = argv[++i];
+        else if (a == "--allow-unweighted")     allow_unwt = true;
+        else if (a == "--cpu-only")             cpu_only = true;
+        else if (a == "-v" || a == "--verbose") verbose = true;
+        else {
+            fprintf(stderr, "ERROR: unknown argument '%s'\n", a.c_str());
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+
+    if (model_path.empty() || out_path.empty() || mode_str.empty()) {
+        fprintf(stderr, "ERROR: -m, -o, and --mode are required\n");
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    bool use_nvfp4 = false;
+    bool use_gptq  = false;
+    if (mode_str == "s4g64-gptq")      { use_nvfp4 = false; use_gptq = true; }
+    else if (mode_str == "s4g64-rtn")  { use_nvfp4 = false; use_gptq = false; }
+    else if (mode_str == "nvfp4-gptq") { use_nvfp4 = true;  use_gptq = true; }
+    else if (mode_str == "nvfp4-rtn")  { use_nvfp4 = true;  use_gptq = false; }
+    else {
+        fprintf(stderr, "ERROR: invalid --mode '%s'\n", mode_str.c_str());
+        return 2;
+    }
+
+    if (use_gptq && cal_path.empty() && !allow_unwt) {
+        fprintf(stderr, "ERROR: mode '%s' requires --cal <.ampcal> (or pass --allow-unweighted)\n", mode_str.c_str());
+        return 2;
+    }
+    if (!fold_set) fold_opt = (!cal_path.empty() && use_nvfp4);
+
+    std::array<uint8_t, 32> model_sha{};
+    uint64_t model_file_size = 0;
+    if (!amp::fingerprint_gguf_header(model_path, model_sha, model_file_size)) {
+        fprintf(stderr, "ERROR: cannot fingerprint '%s'\n", model_path.c_str());
+        return 2;
+    }
+
+    struct ggml_context * ggml_in = nullptr;
+    struct gguf_init_params gp = { /*no_alloc=*/true, /*ctx=*/&ggml_in };
+    struct gguf_context * gf_in = gguf_init_from_file(model_path.c_str(), gp);
+    if (!gf_in || !ggml_in) {
+        fprintf(stderr, "ERROR: failed opening GGUF '%s'\n", model_path.c_str());
+        if (gf_in) gguf_free(gf_in);
+        if (ggml_in) ggml_free(ggml_in);
+        return 2;
+    }
+
+    const int64_t n_in = gguf_get_n_tensors(gf_in);
+    std::string arch = "unknown";
+    if (const int64_t kid = gguf_find_key(gf_in, "general.architecture"); kid >= 0 && gguf_get_kv_type(gf_in, kid) == GGUF_TYPE_STRING) {
+        arch = gguf_get_val_str(gf_in, kid);
+    }
+    int64_t n_layers = -1;
+    int64_t n_nextn  = 0;
+    if (!arch.empty() && arch != "unknown") {
+        auto read_u32_or_i32 = [&](const std::string & key, int64_t & out_v) {
+            const int64_t kid = gguf_find_key(gf_in, key.c_str());
+            if (kid < 0) return;
+            if (gguf_get_kv_type(gf_in, kid) == GGUF_TYPE_UINT32) out_v = (int64_t) gguf_get_val_u32(gf_in, kid);
+            else if (gguf_get_kv_type(gf_in, kid) == GGUF_TYPE_INT32) out_v = (int64_t) gguf_get_val_i32(gf_in, kid);
+        };
+        read_u32_or_i32(arch + ".block_count", n_layers);
+        read_u32_or_i32(arch + ".nextn_predict_layers", n_nextn);
+    }
+    const int64_t n_main_layers = (n_layers > 0 && n_nextn > 0 && n_nextn < n_layers) ? (n_layers - n_nextn) : -1;
+
+    amp::AmpCalReader cal_reader;
+    bool have_cal = false;
+    if (!cal_path.empty()) {
+        std::string err;
+        if (!cal_reader.open(cal_path, &err)) {
+            fprintf(stderr, "ERROR: failed opening --cal '%s': %s\n", cal_path.c_str(), err.c_str());
+            gguf_free(gf_in); ggml_free(ggml_in);
+            return 2;
+        }
+        if (cal_reader.meta().model_sha256 != model_sha || cal_reader.meta().model_file_size != model_file_size) {
+            fprintf(stderr, "ERROR: calibration '%s' was created for a different GGUF\n", cal_path.c_str());
+            gguf_free(gf_in); ggml_free(ggml_in);
+            return 2;
+        }
+        have_cal = true;
+    }
+
+    std::unordered_map<std::string, amp::AmpTensorRecord> cal_topo;
+    if (have_cal) {
+        for (const auto & r : cal_reader.meta().topology.tensors) cal_topo[r.name] = r;
+    }
+
+    const ggml_type trunk_type = use_nvfp4 ? GGML_TYPE_NVFP4 : GGML_TYPE_S4G64;
+    std::unordered_map<std::string, ggml_type> target_types;
+    std::vector<std::string> in_names((size_t) n_in);
+    std::unordered_map<ggml_type, uint32_t> type_counts;
+
+    for (int64_t tid = 0; tid < n_in; ++tid) {
+        const char * cname = gguf_get_tensor_name(gf_in, tid);
+        const ggml_tensor * t = ggml_get_tensor(ggml_in, cname);
+        in_names[(size_t) tid] = cname;
+
+        const uint32_t role = cal_topo.count(cname)
+            ? cal_topo[cname].role_flags
+            : amp::amp_classify_tensor_role(cname, t->ne[0], t->ne[1], t->ne[2]);
+
+        const int32_t layer_idx = amp::amp_parse_layer_idx(cname);
+        const bool is_mtp_layer = (n_main_layers > 0 && layer_idx >= n_main_layers);
+
+        ggml_type dt = t->type;
+        if (t->ne[3] != 1 || t->ne[1] <= 1) {
+            dt = t->type;
+        } else if (role & amp::AMP_ROLE_EMBED) {
+            dt = parse_aux_fmt(embd_fmt, t->type);
+        } else if (role & amp::AMP_ROLE_OUTPUT) {
+            dt = parse_aux_fmt(out_fmt, t->type);
+        } else if (is_mtp_layer || is_sensitive_excluded_name(cname) ||
+                   (role & (amp::AMP_ROLE_STRUCTURAL | amp::AMP_ROLE_MOE_ROUTER | amp::AMP_ROLE_MTP))) {
+            dt = t->type;
+        } else if (have_cal && !cal_topo.count(cname)) {
+            // Unobserved MTP / unused weights stay untouched BF16
+            dt = t->type;
+        } else if (t->ne[0] > 0 && (t->ne[0] % 64) == 0 && t->ne[1] > 0 && (t->ne[1] % 16) == 0) {
+            dt = trunk_type;
+        } else {
+            dt = GGML_TYPE_Q8_0;
+        }
+        if (dt == GGML_TYPE_COUNT) {
+            fprintf(stderr, "ERROR: invalid aux format option\n");
+            gguf_free(gf_in); ggml_free(ggml_in);
+            return 2;
+        }
+        target_types[cname] = dt;
+        type_counts[dt]++;
+    }
+
+    printf("[llama-s4g64-quantize] mode=%s arch=%s tensors=%lld sym=%s gptq=%d intra=%d damp=%.4f fold=%d\n",
+           mode_str.c_str(), arch.c_str(), (long long) n_in,
+           allow_neg8 ? "[-8,7]" : "[-7,7]", use_gptq ? 1 : 0, intra_gptq ? 1 : 0, damp, (fold_opt && have_cal) ? 1 : 0);
+    printf("[llama-s4g64-quantize] Tensor type plan:");
+    for (const auto & kv : type_counts) {
+        printf(" %s=%u", ggml_type_name(kv.first), kv.second);
+    }
+    printf("\n");
+    fflush(stdout);
+
+    amp::AmpFoldPlan fold_plan;
+    if (fold_opt && have_cal) {
+        amp::AmpFoldOptions fopts;
+        std::string ferr;
+        if (!amp::amp_compute_fold_plan(model_path, gf_in, ggml_in, &cal_reader,
+                                        cal_reader.meta().topology, target_types, fopts, fold_plan, &ferr)) {
+            fprintf(stderr, "ERROR: folding failed: %s\n", ferr.c_str());
+            gguf_free(gf_in); ggml_free(ggml_in);
+            return 2;
+        }
+        printf("[llama-s4g64-quantize] Folded in-memory: %u PIS norms, %u SwiGLU pairs, %u head-norms (max inv err=%.2e)\n",
+               fold_plan.n_pis_folded, fold_plan.n_swiglu_folded, fold_plan.n_head_norm_folded, fold_plan.max_invariance_err);
+    }
+
+    // Prepare output GGUF metadata (plus F32 scalar .scale tensors when use_nvfp4)
+    struct gguf_context * gf_out = gguf_init_empty();
+    gguf_set_kv(gf_out, gf_in);
+    const size_t align_out = gguf_get_alignment(gf_out);
+    if (gguf_find_key(gf_out, "general.alignment") >= 0) {
+        gguf_set_val_u32(gf_out, "general.alignment", (uint32_t) align_out);
+    }
+    gguf_set_val_u32(gf_out, "general.quantization_version", GGML_QNT_VERSION);
+    gguf_remove_key(gf_out, "split.no");
+    gguf_remove_key(gf_out, "split.count");
+    gguf_remove_key(gf_out, "split.tensors.count");
+    gguf_set_val_u32(gf_out, "general.file_type",
+                     use_nvfp4 ? (uint32_t) LLAMA_FTYPE_MOSTLY_NVFP4 : (uint32_t) LLAMA_FTYPE_MOSTLY_S4G64);
+
+    // Scratch context to hold metadata descriptors for any added NVFP4 .scale tensors
+    struct ScaleEntry {
+        std::string weight_name;
+        std::string scale_name;
+        int64_t     E = 1;
+    };
+    std::vector<ScaleEntry> scale_entries;
+    struct ggml_init_params sp = { /*mem_size=*/1024u * 1024u, /*mem_buffer=*/nullptr, /*no_alloc=*/true };
+    struct ggml_context * ggml_scale_ctx = ggml_init(sp);
+
+    const int64_t out_base_scale = (int64_t) n_in;
+    // Pass 1: add all original/quantized tensors first so GGUF offsets match writing order!
+    for (int64_t tid = 0; tid < n_in; ++tid) {
+        const std::string & name = in_names[(size_t) tid];
+        const ggml_tensor * t = ggml_get_tensor(ggml_in, name.c_str());
+        const ggml_type dt = target_types.at(name);
+        gguf_add_tensor(gf_out, t);
+        if (dt != t->type) gguf_set_tensor_type(gf_out, name.c_str(), dt);
+    }
+    // Pass 2: append NVFP4 F32 scalar .scale tensors in exact declaration order
+    for (int64_t tid = 0; tid < n_in; ++tid) {
+        const std::string & name = in_names[(size_t) tid];
+        const ggml_tensor * t = ggml_get_tensor(ggml_in, name.c_str());
+        const ggml_type dt = target_types.at(name);
+        if (dt == GGML_TYPE_NVFP4) {
+            const std::string sname = make_scale_tensor_name(name);
+            const int64_t E = std::max<int64_t>(1, t->ne[2]);
+            struct ggml_tensor * st = ggml_new_tensor_1d(ggml_scale_ctx, GGML_TYPE_F32, E);
+            ggml_set_name(st, sname.c_str());
+            gguf_add_tensor(gf_out, st);
+            scale_entries.push_back({ name, sname, E });
+        }
+    }
+    (void) out_base_scale;
+
+    const size_t meta_size = gguf_get_meta_size(gf_out);
+    const fs::path tmp_out_p = amp::make_unique_tmp_path(fs::path(out_path));
+    const size_t data_off_in = gguf_get_data_offset(gf_in);
+
+    std::ifstream fin(fs::path(model_path), std::ios::binary);
+    std::ofstream fout(tmp_out_p, std::ios::binary | std::ios::trunc);
+    if (!fin || !fout || !write_padding_zeros(fout, meta_size)) {
+        fprintf(stderr, "ERROR: cannot write output '%s'\n", tmp_out_p.string().c_str());
+        gguf_free(gf_out); ggml_free(ggml_scale_ctx); gguf_free(gf_in); ggml_free(ggml_in);
+        return 3;
+    }
+
+    auto fail_write = [&](const std::string & msg) -> int {
+        fprintf(stderr, "ERROR: %s\n", msg.c_str());
+        fout.close();
+        std::error_code ec;
+        fs::remove(tmp_out_p, ec);
+        gguf_free(gf_out); ggml_free(ggml_scale_ctx); gguf_free(gf_in); ggml_free(ggml_in);
+        return 3;
+    };
+
+    size_t out_cursor = 0;
+    std::unordered_map<std::string, std::vector<float>> scale_payloads;
+    std::vector<uint8_t> raw_in, enc_all;
+    std::vector<float> W_slice;
+
+    uint32_t cached_gid = UINT32_MAX;
+    amp::AmpHessGroupData cached_hess;
+
+    // Cache up to 4 factored Hessian plans so interleaved siblings (e.g. q/k/v split by attn_output) reuse Cholesky!
+    struct PlanCacheEntry {
+        uint32_t gid = UINT32_MAX;
+        int64_t  exp = -1;
+        bool     is_nvfp4 = false;
+        int64_t  K = 0;
+        std::vector<float> pcol;
+        s4g64_hess_plan plan;
+    };
+    std::vector<PlanCacheEntry> plan_cache;
+
+    double min_cos_all = 1.0;
+    double sum_cos = 0.0;
+    int64_t n_trunk = 0;
+    int64_t tot_subnormals = 0;
+    int64_t tot_nans = 0;
+    int64_t tot_neg8 = 0;
+    std::vector<std::pair<double, std::string>> h_ratios;
+
+    for (int64_t tid = 0; tid < n_in; ++tid) {
+        const std::string & name = in_names[(size_t) tid];
+        const ggml_tensor * t = ggml_get_tensor(ggml_in, name.c_str());
+        const ggml_type dt = target_types.at(name);
+        const int64_t K = t->ne[0];
+        const int64_t M = std::max<int64_t>(1, t->ne[1]);
+        const int64_t E = std::max<int64_t>(1, t->ne[2]);
+        const size_t raw_bytes = ggml_nbytes(t);
+        const uint64_t in_off = (uint64_t) data_off_in + (uint64_t) gguf_get_tensor_offset(gf_in, tid);
+
+        const bool has_norm_ov = (fold_plan.norm_overrides_f32.count(name) > 0);
+        const bool has_col_div = (fold_plan.col_div_by_tensor.count(name) > 0);
+        const bool has_row_mul = (fold_plan.row_mul_by_tensor.count(name) > 0);
+
+        if (dt == t->type && !has_norm_ov && !has_col_div && !has_row_mul) {
+            raw_in.resize(raw_bytes);
+            fin.seekg((std::streamoff) in_off, std::ios::beg);
+            fin.read(reinterpret_cast<char *>(raw_in.data()), (std::streamsize) raw_bytes);
+            if (!fin || (size_t) fin.gcount() != raw_bytes) return fail_write("short read on " + name);
+            const int64_t out_tid = gguf_find_tensor(gf_out, name.c_str());
+            if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) return fail_write("offset mismatch on " + name);
+            const size_t pad = GGML_PAD(raw_bytes, align_out) - raw_bytes;
+            fout.write(reinterpret_cast<const char *>(raw_in.data()), (std::streamsize) raw_bytes);
+            if (!fout || !write_padding_zeros(fout, pad)) return fail_write("write failed on " + name);
+            out_cursor += raw_bytes + pad;
+            continue;
+        }
+
+        if (has_norm_ov) {
+            const auto & nf = fold_plan.norm_overrides_f32.at(name);
+            std::vector<uint8_t> nb;
+            if (!encode_std_raw_type(nf.data(), 1, K, dt, nullptr, nb)) return fail_write("norm encode failed on " + name);
+            const int64_t out_tid = gguf_find_tensor(gf_out, name.c_str());
+            if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) return fail_write("offset mismatch on norm " + name);
+            const size_t pad = GGML_PAD(nb.size(), align_out) - nb.size();
+            fout.write(reinterpret_cast<const char *>(nb.data()), (std::streamsize) nb.size());
+            if (!fout || !write_padding_zeros(fout, pad)) return fail_write("write failed on norm " + name);
+            out_cursor += nb.size() + pad;
+            continue;
+        }
+
+        raw_in.resize(raw_bytes);
+        fin.seekg((std::streamoff) in_off, std::ios::beg);
+        fin.read(reinterpret_cast<char *>(raw_in.data()), (std::streamsize) raw_bytes);
+        if (!fin || (size_t) fin.gcount() != raw_bytes) return fail_write("short read on " + name);
+
+        const uint32_t gid = have_cal ? cal_reader.find_group_for_tensor(name) : UINT32_MAX;
+        bool has_group_h = false;
+        if (gid != UINT32_MAX) {
+            if (gid != cached_gid) {
+                std::string herr;
+                if (!cal_reader.load_hess_group(gid, cached_hess, &herr)) {
+                    return fail_write("failed loading Hessian group for " + name + ": " + herr);
+                }
+                cached_gid = gid;
+            }
+            has_group_h = (cached_hess.K == K);
+        }
+
+        const bool is_trunk_target = (dt == GGML_TYPE_S4G64 || dt == GGML_TYPE_NVFP4);
+        if (use_gptq && is_trunk_target && have_cal && !has_group_h && !allow_unwt) {
+            return fail_write("missing Hessian in .ampcal for '" + name + "'");
+        }
+
+        const size_t slice_in_bytes  = (size_t) M * ggml_row_size(t->type, K);
+        const size_t out_total_bytes = amp::amp_exact_tensor_nbytes(dt, K, M, E);
+        const size_t slice_out_bytes = out_total_bytes / (size_t) E;
+        enc_all.resize(out_total_bytes);
+
+        if (dt == GGML_TYPE_NVFP4) scale_payloads[name].resize((size_t) E, 1.0f);
+
+        for (int64_t e = 0; e < E; ++e) {
+            if (!convert_raw_slice_to_f32(t->type, raw_in.data() + (size_t) e * slice_in_bytes, M, K, W_slice)) {
+                return fail_write("dequant failed on " + name);
+            }
+            std::vector<float> cur_pcol;
+            if (has_col_div) {
+                const auto & pv = fold_plan.col_div_by_tensor.at(name);
+                const size_t off = (E > 1 && e >= 0 && pv.size() >= (size_t) (e + 1) * (size_t) K) ? (size_t) e * (size_t) K : 0u;
+                if (off + (size_t) K <= pv.size()) cur_pcol.assign(pv.data() + off, pv.data() + off + K);
+            }
+            const s4g64_hess_plan * cached_plan_ptr = nullptr;
+            if (is_trunk_target && use_gptq && has_group_h) {
+                for (size_t ci = 0; ci < plan_cache.size(); ++ci) {
+                    const auto & ce = plan_cache[ci];
+                    if (ce.gid == gid && ce.exp == (E > 1 ? e : -1) &&
+                        ce.is_nvfp4 == use_nvfp4 && ce.K == K && ce.pcol == cur_pcol) {
+                        cached_plan_ptr = &ce.plan;
+                        break;
+                    }
+                }
+            }
+            const bool plan_cache_hit = (cached_plan_ptr != nullptr);
+
+            std::vector<double> H_full, h_diag;
+            if (has_group_h && (!plan_cache_hit && (use_gptq || has_col_div || dt == GGML_TYPE_Q6_K))) {
+                if (!amp::AmpCalReader::reconstruct_slice_hess(cached_hess, (E > 1 ? e : -1), H_full, h_diag)) {
+                    H_full.clear();
+                    h_diag.clear();
+                    if (use_gptq && is_trunk_target && !allow_unwt) {
+                        return fail_write("non-finite Hessian on '" + name + "' slice " + std::to_string(e));
+                    }
+                }
+            }
+
+            if (has_col_div || has_row_mul) {
+                amp::amp_apply_fold_to_slice(
+                    fold_plan, name, (E > 1 ? e : -1), M, K,
+                    W_slice.data(),
+                    H_full.empty() ? nullptr : H_full.data(),
+                    h_diag.empty() ? nullptr : h_diag.data());
+            }
+
+            uint8_t * dst_slice = enc_all.data() + (size_t) e * slice_out_bytes;
+
+            if (!is_trunk_target) {
+                std::vector<float> imat_f32;
+                if (!h_diag.empty() && dt == GGML_TYPE_Q6_K) {
+                    imat_f32.resize((size_t) K);
+                    for (int64_t c = 0; c < K; ++c) imat_f32[(size_t) c] = (float) std::max(0.0, h_diag[(size_t) c]);
+                }
+                std::vector<uint8_t> tmp_std;
+                if (!encode_std_raw_type(W_slice.data(), M, K, dt, imat_f32.empty() ? nullptr : imat_f32.data(), tmp_std) ||
+                    tmp_std.size() != slice_out_bytes) {
+                    return fail_write("aux encode failed on " + name);
+                }
+                std::memcpy(dst_slice, tmp_std.data(), slice_out_bytes);
+                continue;
+            }
+
+            const s4g64_hess_plan * plan_ptr = cached_plan_ptr;
+            if (use_gptq && !plan_cache_hit && !H_full.empty()) {
+                s4g64_hess_plan new_plan;
+                if (!s4g64_build_hess_plan(H_full.data(), K, use_nvfp4, damp, cpu_only, new_plan)) {
+                    return fail_write("Cholesky/Hessian factorization failed on '" + name + "'");
+                }
+                if (plan_cache.size() >= 4u) plan_cache.erase(plan_cache.begin());
+                plan_cache.push_back({ gid, (E > 1 ? e : -1), use_nvfp4, K, std::move(cur_pcol), std::move(new_plan) });
+                plan_ptr = &plan_cache.back().plan;
+            }
+
+            s4g64_quant_opts qopts;
+            qopts.allow_neg8  = allow_neg8;
+            qopts.enable_gptq = use_gptq && (plan_ptr != nullptr);
+            qopts.intra_gptq  = intra_gptq;
+            qopts.use_nvfp4   = use_nvfp4;
+            qopts.cpu_only    = cpu_only;
+            qopts.damp        = damp;
+
+            s4g64_quant_stats qst;
+            if (!s4g64_encode_matrix(W_slice.data(), M, K, plan_ptr, H_full.empty() ? nullptr : H_full.data(),
+                                     qopts, dst_slice, slice_out_bytes, &qst) || !qst.ok) {
+                return fail_write("quantize failed on '" + name + "' (cos=" + std::to_string(qst.cos_sim) +
+                                  ", nans=" + std::to_string(qst.nan_count) + ")");
+            }
+
+            if (dt == GGML_TYPE_NVFP4) {
+                scale_payloads[name][(size_t) e] = qst.tensor_scale;
+            }
+            min_cos_all = std::min(min_cos_all, qst.cos_sim);
+            sum_cos += qst.cos_sim;
+            ++n_trunk;
+            tot_subnormals += qst.n_subnormals;
+            tot_nans += qst.nan_count;
+            tot_neg8 += qst.n_neg8_used;
+            if (e == 0 && plan_ptr) {
+                h_ratios.push_back({ qst.h_diag_max_over_med, name });
+            }
+            if (verbose || (n_trunk <= 8 || (n_trunk % 64) == 0)) {
+                printf("  [%3lld/%3lld] %-36s [%5lld x %5lld] -> %-6s | cos=%.4f rmse=%.4f wr=%.4f ts=%.3e sub=%lld damp=%.3f\n",
+                       (long long) (tid + 1), (long long) n_in, name.c_str(), (long long) K, (long long) M,
+                       ggml_type_name(dt), qst.cos_sim, qst.rel_w_rmse, qst.weighted_rel_err,
+                       qst.tensor_scale, (long long) qst.n_subnormals, qst.damp_used);
+                fflush(stdout);
+            }
+        }
+
+        const int64_t out_tid = gguf_find_tensor(gf_out, name.c_str());
+        if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) return fail_write("offset mismatch on " + name);
+        const size_t pad = GGML_PAD(enc_all.size(), align_out) - enc_all.size();
+        fout.write(reinterpret_cast<const char *>(enc_all.data()), (std::streamsize) enc_all.size());
+        if (!fout || !write_padding_zeros(fout, pad)) return fail_write("write failed on " + name);
+        out_cursor += enc_all.size() + pad;
+    }
+
+    // Write appended NVFP4 .scale tensors in exact GGUF declaration order
+    for (const auto & se : scale_entries) {
+        const auto & spv = scale_payloads.at(se.weight_name);
+        const size_t sbytes = spv.size() * sizeof(float);
+        const int64_t out_tid = gguf_find_tensor(gf_out, se.scale_name.c_str());
+        if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) {
+            return fail_write("offset mismatch on scale tensor " + se.scale_name);
+        }
+        const size_t pad = GGML_PAD(sbytes, align_out) - sbytes;
+        fout.write(reinterpret_cast<const char *>(spv.data()), (std::streamsize) sbytes);
+        if (!fout || !write_padding_zeros(fout, pad)) return fail_write("write failed on scale " + se.scale_name);
+        out_cursor += sbytes + pad;
+    }
+
+    std::vector<uint8_t> meta_buf(meta_size);
+    gguf_get_meta_data(gf_out, meta_buf.data());
+    fout.seekp(0, std::ios::beg);
+    fout.write(reinterpret_cast<const char *>(meta_buf.data()), (std::streamsize) meta_size);
+    fout.flush();
+    const bool write_ok = fout.good();
+    fout.close();
+
+    gguf_free(gf_out);
+    ggml_free(ggml_scale_ctx);
+    gguf_free(gf_in);
+    ggml_free(ggml_in);
+
+    if (!write_ok) {
+        std::error_code ec;
+        fs::remove(tmp_out_p, ec);
+        fprintf(stderr, "ERROR: failed flushing output GGUF\n");
+        return 3;
+    }
+    std::string rerr;
+    if (!amp::atomic_replace_file(tmp_out_p, out_path, &rerr)) {
+        fprintf(stderr, "ERROR: failed renaming '%s' -> '%s': %s\n", tmp_out_p.string().c_str(), out_path.c_str(), rerr.c_str());
+        return 4;
+    }
+
+    std::sort(h_ratios.rbegin(), h_ratios.rend());
+    if (!h_ratios.empty()) {
+        printf("[llama-s4g64-quantize] Top pre-rotation Hessian max/median ratios (outlier monitor):\n");
+        for (size_t i = 0; i < std::min<size_t>(5, h_ratios.size()); ++i) {
+            printf("  %zu. %-38s max/med = %.1f\n", i + 1, h_ratios[i].second.c_str(), h_ratios[i].first);
+        }
+    }
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    s4g64_release_cuda_cache();
+    printf("[llama-s4g64-quantize] DONE in %.1f s | trunk=%lld min_cos=%.4f mean_cos=%.4f subnormals=%lld nans=%lld neg8=%lld -> %s (%.2f GiB)\n",
+           elapsed, (long long) n_trunk, min_cos_all, n_trunk > 0 ? sum_cos / (double) n_trunk : 1.0,
+           (long long) tot_subnormals, (long long) tot_nans, (long long) tot_neg8,
+           out_path.c_str(), (double) (meta_size + out_cursor) / (1024.0 * 1024.0 * 1024.0));
+    return 0;
+}
