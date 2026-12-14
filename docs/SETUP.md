@@ -54,6 +54,10 @@ llama-server --preset 12dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI
 llama-server --preset 12dense headless -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3.gguf   # no display on the card: full 262,144 context
 llama-server --preset 10dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2.gguf
 llama-server --preset 8dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI2-8GB.gguf   # mtp-dm.gguf + LSA map in the same folder
+
+# Qwen4-35B-A3B on 8 / 10 / 12 / 16 GB (--preset auto picks 8/10/12/16qwen4 from your free VRAM)
+llama-server --preset 16qwen4 -m /path/to/Qwen4-35B-A3B-ATX-12GB-3.5bpw.gguf --ple /path/to/qwen4_ple_q8_0.gguf
+llama-server --preset auto -m /path/to/Qwen4-35B-A3B-ATX-12GB-3.5bpw.gguf --ple /path/to/qwen4_ple_q8_0.gguf
 ```
 
 Bare names work too: `llama-server 24dense -m MODEL`. `llama-cli -p TEXT` still takes a prompt; the server does not accept `-p`. Explicit flags override profile values in either order. Card profiles override config.ini defaults; environment values and CLI flags override the card profile. For adaptive MTP, lowering the maximum draft depth also lowers the profile's minimum depth unless you set both. Raising the minimum also raises the profile's maximum unless you set both. Changing a K/V cache type or SJ body type drops the profile's related KV/LSA defaults; supply the full cache configuration you want. A smaller batch caps the default microbatch. Profiles do not download models. Place `lsa-qwen38-27b-d2048.gguf` beside the 8/10/12 GB model, or set `LLAMA_LSA_MAP` / `--attn-sparse-map` to its path. 8dense also needs `mtp-dm.gguf` (127 MB MTP drafter) beside the model; startup stops and names the path if it is missing. Set `LLAMA_MODEL_OVERLAY_PATCH=` (empty) with `-c 114688` to use the model file's own MTP layer instead. Shell environment values override profile environment defaults. Startup prints the profile version and expanded defaults; a different model family gets a warning.
@@ -72,14 +76,15 @@ requests at once need more slots:
 llama-server --preset 24dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf -np 4
 # one long-context user plus two others (a reserved 262,144 slot and two slots sharing the rest)
 llama-server --preset 24dense -m /path/to/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI4.gguf -np 3 -c 352256 --slot-ctx 262144,0,0
+# Qwen4-35B-A3B across 2x 24 GB GPUs: auto-replica mode partitions asymmetric --slot-ctx budgets by memory footprint ([1, 3] split)
+llama-server -m /path/to/Qwen4-35B-A3B-ATX-24GB-4.6bpw.gguf --ple /path/to/qwen4_ple_q8_0.gguf -c 0 -np 4 --slot-ctx 1000000,300000,300000,300000
 # Inkling 2 Mini, 24 GB card: up to 4 users, 106,496 tokens each, separate KV per user (drafter off at this size)
 llama-server --preset 24ink-mu4 -m /path/to/Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf
 # Inkling 2 Mini, 4 users with shorter context: the drafter fits and stays on (v0.8.0.5+)
 llama-server --preset 24ink -m /path/to/Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf -np 4 -c 98304
 ```
 
-- `-np N` on 24dense switches the drafter to its multi-user settings (window 4096, depth 4 to 5), so one user alone
-  runs a little slower than with the one-slot preset. Total output with several users at once is higher.
+- `-np N` on `24dense` switches the drafter to its multi-user settings (`96K` = `49,152`/slot at `-np 2` and `64K/np` at `-np 3..4` from v0.9.0.2; Qwen4 at `-np 4+` uses `192K` total draft window = `49,152`/slot at 4 users). One user alone runs faster than when splitting across multiple slots, while total throughput across concurrent users is higher.
 - From v0.8.0.4, `--preset 24ink -np 2` to `-np 4` uses the 24ink-mu4 settings; earlier releases refuse to start and
   name `--preset 24ink-mu4`.
 - From v0.8.0.5, `24ink-mu4` (and `--preset 24ink -np 2` to `4`) keeps the DSpark drafter whenever a memory estimate says it fits at your `-c` and slot

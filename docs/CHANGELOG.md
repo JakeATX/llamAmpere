@@ -1,6 +1,26 @@
 # llamAmpere changelog
 
-The "What's new" sections of earlier releases, moved here from the README as they were written. The newest release is in the [README](../README.md); full notes for each version are on the [releases page](https://github.com/JakeATX/llamAmpere/releases).
+The "What's new" sections of earlier releases, moved here from the README as they were written. The newest release is in the [README](../README.md) and [WHATS_NEW.md](../WHATS_NEW.md); full notes for each version are on the [releases page](https://github.com/JakeATX/llamAmpere/releases).
+
+## What's new in v0.9.0.1
+
+Focused hotfix on top of **v0.9** fixing a 24 GB long-context regression when Dynamic Tiered KV and optional prompt micro-batch promotion interacted on tight-VRAM models (`Inkling 2 Mini 5.4-bit` at 262K context: `95.55 → 154.54 tok/s`, `+61.7%`, 0 host-RAM KV spill, `-1,984 MiB` peak VRAM on RTX 3090 Ti 350 W, 3 seeds). Boot fit headroom now accounts for unmapped Stage 1 KV growth before promoting optional prompt micro-batch sizes. [Release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.9.0.1).
+
+## What's new in v0.9
+
+Major Ampere (`sm_86`) milestone across Linux, Windows, and Docker:
+- **Dynamic Tiered KV Cache (default ON):** Automatically starts KV in fast GPU VRAM and expands into host-backed virtual memory across 8 / 10 / 12 / 16 / 24 GB cards and 6 model families (`0 OOM`, `<= 0.000001` KLD difference, `100.0%` Top-1 agreement).
+- **LSA CUDA Graph Reuse, Adaptive 51K LSA Selection & 2-Card Split-Head LSA:** `+25.3%` bit-identical decode on sparse-attention graphs and `50–64%` lower long-context KLD.
+- **Dynamic Vision VRAM (default ON):** Releases `-1.27 GB` of idle vision workspace between image turns.
+- **Qwen4-35B-A3B & Nanbeige4.3-3B Speedups:** Qwen4 reaches `228.34 tok/s` live coding decode vs stock `llama.cpp` `108.19 tok/s` (`2.11×`, RTX 3090 300 W); Nanbeige4.3-3B reaches `78.32 tok/s` (`5.22×` vs stock `q8_0` at matching 13.8 GiB VRAM).
+- **2-Card Qwen3.8 27B & Gemma 4 31B:** Auto `-sm tensor` + head-split SJ-KVaRN (`+30.4%` decode, `+26.1%` prompt reading at 100K on 2× RTX 3090 300 W); Gemma 4 31B 512-wide `q8_0` fast attention (`+16.4%` decode on 2× RTX 3090 300 W).
+- **Community PRs:** `#175`, `#176`, `#177`, `#183`, `#184`, `#186`, `#190`, `#191`, `#193`, `#195`. [Release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.9).
+
+## What's new in v0.8.1 – v0.8.1.2
+
+- **Qwen4-35B-A3B acceleration & auto DFlash 2 (`v0.8.1`):** Faster `sm_86` kernels across MoE gating, grouped down-projections, attention output preparation, flash-attention fixup, and 4-bit SJ-KVaRN gather stores. When a `Qwen4-35B-A3B-Dflash2-*.gguf` companion is next to the model on a single 24 GB+ GPU (`-np 1`) and fits without spilling experts to system RAM, DFlash 2 (5-layer drafter + hot-head shortlisting + JSON-aware copy-speculation) auto-enables cleanly; falls back automatically to built-in MTP when tight.
+- **Zero-flag defaults & desktop VRAM protection (`v0.8.1.1` – `v0.8.1.2`):** Qwen4 auto-enables Flash Attention, SJ-KVaRN 4/4, and `-np 1`; automatic host-RAM paged-attention failover protects desktop VRAM caps across 256K–1M contexts and multi-user sessions.
+- **Community PRs:** Multi-GPU split expert device tables (`#150` by `@DesignsByRay`), image-prompt MTP option (`#157` by `@Hash512`), and Windows `test-mtp-state` build fix (`#158` by `@Hash512`). [v0.8.1 release notes](https://github.com/JakeATX/llamAmpere/releases/tag/v0.8.1).
 
 ## What's new in v0.8.0.6
 
