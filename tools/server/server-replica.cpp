@@ -345,36 +345,34 @@ common_params make_replica_params(
         rp.slot_ctx = slice_slot_ctx(base.slot_ctx, slot_offset, n_parallel_r);
     }
 
-    if (base.n_ctx > 0) {
-        if (!rp.slot_ctx.empty()) {
-            int64_t sum_r = 0;
-            int32_t n_shared_r = 0;
-            for (const int32_t c : rp.slot_ctx) {
-                sum_r += c;
-                n_shared_r += (c == 0);
-            }
-            if (n_shared_r == 0) {
-                rp.n_ctx = (int32_t) std::min<int64_t>(sum_r, std::numeric_limits<int32_t>::max());
-            } else {
-                int64_t total_reserved = 0;
-                int32_t total_shared   = 0;
-                for (const int32_t c : base.slot_ctx) {
-                    total_reserved += c;
-                    total_shared   += (c == 0);
-                }
-                const int64_t shared_pool = std::max<int64_t>(0, (int64_t) base.n_ctx - total_reserved);
-                const int64_t share_r = total_shared > 0
-                    ? (shared_pool * n_shared_r + total_shared - 1) / total_shared
-                    : 0;
-                rp.n_ctx = (int32_t) std::min<int64_t>(sum_r + share_r, std::numeric_limits<int32_t>::max());
-            }
-        } else {
-            const int64_t scaled = ((int64_t) base.n_ctx * n_parallel_r + total_parallel - 1) / total_parallel;
-            rp.n_ctx = (int32_t) std::min<int64_t>(scaled, std::numeric_limits<int32_t>::max());
+    if (!rp.slot_ctx.empty()) {
+        int64_t sum_r = 0;
+        int32_t n_shared_r = 0;
+        for (const int32_t c : rp.slot_ctx) {
+            sum_r += c;
+            n_shared_r += (c == 0);
         }
-        if ((uint32_t) rp.fit_params_min_ctx != UINT32_MAX && rp.fit_params_min_ctx > rp.n_ctx) {
-            rp.fit_params_min_ctx = rp.n_ctx;
+        if (n_shared_r == 0) {
+            rp.n_ctx = (int32_t) std::min<int64_t>(sum_r, std::numeric_limits<int32_t>::max());
+        } else if (base.n_ctx > 0) {
+            int64_t total_reserved = 0;
+            int32_t total_shared   = 0;
+            for (const int32_t c : base.slot_ctx) {
+                total_reserved += c;
+                total_shared   += (c == 0);
+            }
+            const int64_t shared_pool = std::max<int64_t>(0, (int64_t) base.n_ctx - total_reserved);
+            const int64_t share_r = total_shared > 0
+                ? (shared_pool * n_shared_r + total_shared - 1) / total_shared
+                : 0;
+            rp.n_ctx = (int32_t) std::min<int64_t>(sum_r + share_r, std::numeric_limits<int32_t>::max());
         }
+    } else if (base.n_ctx > 0) {
+        const int64_t scaled = ((int64_t) base.n_ctx * n_parallel_r + total_parallel - 1) / total_parallel;
+        rp.n_ctx = (int32_t) std::min<int64_t>(scaled, std::numeric_limits<int32_t>::max());
+    }
+    if (rp.n_ctx > 0 && (uint32_t) rp.fit_params_min_ctx != UINT32_MAX && rp.fit_params_min_ctx > rp.n_ctx) {
+        rp.fit_params_min_ctx = rp.n_ctx;
     }
 
     if (base.fit_params_target_explicit && (size_t) replica_idx < base.fit_params_target.size()) {
@@ -874,6 +872,13 @@ server_replica_plan server_replica_plan::build(const common_params & base_params
     rep_params.reserve((size_t) target_replicas);
     offsets.reserve((size_t) target_replicas);
 
+    common_fit_env_snapshot plan_env_snap;
+    plan_env_snap.save();
+    struct plan_env_restore_guard {
+        const common_fit_env_snapshot & snap;
+        ~plan_env_restore_guard() { snap.restore(); }
+    } plan_env_guard { plan_env_snap };
+
     int offset = 0;
     for (int r = 0; r < target_replicas; ++r) {
         const int np_r = slot_counts[(size_t) r];
@@ -936,6 +941,7 @@ int server_replica_select_best(
         bool    fits_cap         = true;
         bool    fits_ctx         = true;
         bool    has_free         = false;
+        bool    has_idle_fit     = true;
         bool    is_idle_gpu      = false;
         bool    live_idle        = false;
         bool    has_empty        = false;
@@ -970,6 +976,7 @@ int server_replica_select_best(
         any_fits_cap |= s.fits_cap;
         any_fits_ctx |= (s.fits_cap && s.fits_ctx);
 
+        bool has_idle_fit        = v.slots.empty();
         int32_t min_idle_fit_ctx = std::numeric_limits<int32_t>::max();
         int32_t min_any_fit_ctx  = std::numeric_limits<int32_t>::max();
         for (const auto & slot : v.slots) {
@@ -978,6 +985,7 @@ int server_replica_select_best(
                 min_any_fit_ctx = std::min(min_any_fit_ctx, slot.n_ctx);
             }
             if (!slot.busy && slot_fits) {
+                has_idle_fit = true;
                 if (slot.n_ctx > 0) {
                     min_idle_fit_ctx = std::min(min_idle_fit_ctx, slot.n_ctx);
                 }
@@ -1009,8 +1017,11 @@ int server_replica_select_best(
                 }
             }
         }
+        s.has_idle_fit = has_idle_fit;
         if (min_idle_fit_ctx < std::numeric_limits<int32_t>::max()) {
             s.min_free_fit_ctx = min_idle_fit_ctx;
+        } else if (!v.slots.empty() && s.has_free && !has_idle_fit) {
+            s.min_free_fit_ctx = 0;
         } else if (min_any_fit_ctx < std::numeric_limits<int32_t>::max()) {
             s.min_free_fit_ctx = min_any_fit_ctx;
         } else if (v.max_slot_n_ctx > 0) {
@@ -1062,6 +1073,23 @@ int server_replica_select_best(
             continue;
         }
         candidates.push_back(i);
+    }
+
+    if (any_free && !prompt_tokens.empty() && candidates.size() > 1) {
+        bool any_idle_fit = false;
+        for (size_t i : candidates) {
+            any_idle_fit |= scores[i].has_idle_fit;
+        }
+        if (any_idle_fit) {
+            std::vector<size_t> idle_fit;
+            idle_fit.reserve(candidates.size());
+            for (size_t i : candidates) {
+                if (scores[i].has_idle_fit) {
+                    idle_fit.push_back(i);
+                }
+            }
+            candidates = std::move(idle_fit);
+        }
     }
 
     if (any_free && !prompt_tokens.empty() && candidates.size() > 1) {
@@ -1210,6 +1238,9 @@ server_replica_pool::server_replica_pool(server_replica_plan plan)
         ctx->set_slot_state_callback([this](int rep_id, int local_slot, bool busy, const llama_tokens * toks, int64_t t_last) {
             on_slot_state(rep_id, local_slot, busy, toks, t_last);
         });
+        ctx->set_slot_contexts_callback([this](int rep_id, const std::vector<int32_t> & slot_ctxs) {
+            on_slot_contexts(rep_id, slot_ctxs);
+        });
         ctx->set_ram_cache_callback([this](int rep_id, const llama_tokens & toks) {
             on_ram_cache_saved(rep_id, toks);
         });
@@ -1354,6 +1385,19 @@ void server_replica_pool::on_slot_state(
         s.tokens = *prompt_tokens;
     } else if (!is_processing) {
         s.tokens.clear();
+    }
+}
+
+void server_replica_pool::on_slot_contexts(int replica_id, const std::vector<int32_t> & slot_ctxs) {
+    if (replica_id < 0 || (size_t) replica_id >= views_.size()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(router_mtx_);
+    auto & v = views_[(size_t) replica_id];
+    v.max_slot_n_ctx = 0;
+    for (size_t i = 0; i < std::min(slot_ctxs.size(), v.slots.size()); ++i) {
+        v.slots[i].n_ctx = slot_ctxs[i];
+        v.max_slot_n_ctx = std::max(v.max_slot_n_ctx, slot_ctxs[i]);
     }
 }
 

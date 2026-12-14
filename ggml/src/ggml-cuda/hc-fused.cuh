@@ -22,7 +22,8 @@ void ggml_cuda_op_dsv4_hc_up_aiprep(ggml_backend_cuda_context & ctx, ggml_tensor
 
 // [HCPD] the identity-comb DSV4_HC_POST that produces the HC_DOWN input, computed inside the down kernel (which also
 // writes the hc_post output); bit-identical to running the two ops.
-bool ggml_cuda_dsv4_hc_post_down_supported(const ggml_tensor * hpost, const ggml_tensor * down);
+bool ggml_cuda_dsv4_hc_post_down_supported(const ggml_tensor * hpost, const ggml_tensor * down,
+        const ggml_backend_cuda_context * ctx = nullptr);
 void ggml_cuda_op_dsv4_hc_post_down(ggml_backend_cuda_context & ctx, const ggml_tensor * hpost, ggml_tensor * down);
 
 // [GDNGATES] gate = softplus(W_alpha y + dt) * a and beta = sigmoid(W_beta y) in one kernel, bit-identical to the

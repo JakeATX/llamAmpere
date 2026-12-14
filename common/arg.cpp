@@ -1527,7 +1527,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // (64K/96K/128K/160K total) without ever raising tighter small-card preset windows (e.g. 8dense 20480, 10/12dense 2048).
         const bool small_preset_cap_down = small_card_budget && !params.card_preset.empty() &&
                 (prev == 0 || (cap > 0 && prev > cap));
-        const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24") || small_preset_cap_down;
+        const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24") ||
+                string_starts_with(params.card_preset, "16qwen4") || small_preset_cap_down;
         // fork (ELASTICMEM): keep the floor draft window for --spec-draft-window-max only when the paged MU elastic
         // pool is active on a single GPU. It needs a unified KV: auto -np is unified only with --kv-unified / --slot-ctx /
         // --kv-unified-per-slot (kv_unified_for_auto_slots), since auto slots split the context per slot by default.

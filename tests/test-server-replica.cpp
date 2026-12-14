@@ -817,6 +817,40 @@ static void test_asym_slot_ctx_partition_and_routing() {
         views[1].slots[1].busy  = true;
         views[1].slots[2].busy  = true;
         CHECK(server_replica_select_best(views, subagent_50k, 1) == 0);
+
+        // (g) Busy oversized slot on GPU 1 must NOT make GPU 1 win tightest-fit over idle GPU 0 when GPU 1's only idle slot is too small.
+        {
+            std::vector<server_replica_route_view> busy_views(2);
+            busy_views[0].cap            = 1;
+            busy_views[0].http_in_flight = 0;
+            busy_views[0].max_slot_n_ctx = k_1m;
+            busy_views[0].slots          = { { false, -1, {}, k_1m } };
+
+            busy_views[1].cap            = 2;
+            busy_views[1].http_in_flight = 1;
+            busy_views[1].max_slot_n_ctx = k_300k;
+            busy_views[1].slots          = {
+                { true,  100, subagent_50k, k_300k }, // busy fitting slot
+                { false, -1,  {},           65536  }, // idle slot too small for 150K
+            };
+            const llama_tokens mid_150k = make_seq(300000, 150000);
+            CHECK(server_replica_select_best(busy_views, mid_150k, 1) == 0);
+        }
+
+        // (h) Fixed --slot-ctx with base.n_ctx == 0 (-c 0) still computes rp.n_ctx = sum_r cleanly.
+        {
+            common_params base;
+            base.n_parallel = 4;
+            base.kv_unified = true;
+            base.slot_ctx   = { k_1m, k_300k, k_300k, k_300k };
+            base.n_ctx      = 0;
+            int d0 = 0, d1 = 1;
+            ggml_backend_dev_t dev0 = reinterpret_cast<ggml_backend_dev_t>(&d0);
+            ggml_backend_dev_t dev1 = reinterpret_cast<ggml_backend_dev_t>(&d1);
+            common_params rp0 = server_replica_make_params_for_test(base, dev0, 0, 0, 2, 1, 4);
+            common_params rp1 = server_replica_make_params_for_test(base, dev1, 1, 1, 2, 3, 4);
+            CHECK(rp0.n_ctx == k_1m && rp1.n_ctx == 3 * k_300k);
+        }
     }
 }
 

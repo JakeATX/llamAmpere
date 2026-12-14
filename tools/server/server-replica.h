@@ -138,6 +138,7 @@ private:
             bool is_processing,
             const llama_tokens * prompt_tokens,
             int64_t t_last_used);
+    void on_slot_contexts(int replica_id, const std::vector<int32_t> & slot_ctxs);
     void on_ram_cache_saved(int replica_id, const llama_tokens & tokens);
     void release_flight(int replica_id, int slots_held);
 

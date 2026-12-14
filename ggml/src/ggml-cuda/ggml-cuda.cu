@@ -13924,7 +13924,7 @@ static int ggml_cuda_try_fuse_hc_post_down(ggml_backend_cuda_context & ctx, ggml
     }
     ggml_tensor * hpost = cgraph->nodes[i];
     ggml_tensor * down  = cgraph->nodes[c];
-    if (!ggml_cuda_dsv4_hc_post_down_supported(hpost, down)) {
+    if (!ggml_cuda_dsv4_hc_post_down_supported(hpost, down, &ctx)) {
         return refuse("shapes, types or alignment");
     }
     const auto local = [&](const ggml_tensor * t) {
@@ -25362,13 +25362,18 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 if (ok &&
                         gate->op == GGML_OP_MUL_MAT && up->op == GGML_OP_MUL_MAT &&
                         gate->src[0] && up->src[0] &&
-                        ((ggml_cuda_q4f_q8p_glu_enabled() && gate->src[0]->type == GGML_TYPE_Q8_0 && up->src[0]->type == GGML_TYPE_Q8_0) ||
-                         (ggml_cuda_kqtc_q5k_fast_enabled() && gate->src[0]->type == GGML_TYPE_Q5_K && up->src[0]->type == GGML_TYPE_Q5_K)) &&
-                        gate->src[1] == up->src[1] && glu_n >= 2 && glu_n <= 8 &&
+                        gate->src[1] == up->src[1] &&
                         ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU) {
-                    add_alloc_deps(i, i + 2);
-                    i += 2;
-                    continue;
+                    const bool is_q8p_glu_dep = ggml_cuda_q4f_q8p_glu_enabled() && ggml_cuda_q8p_active() &&
+                            gate->src[0]->type == GGML_TYPE_Q8_0 && up->src[0]->type == GGML_TYPE_Q8_0;
+                    const bool is_q5k_glu_dep = ggml_cuda_kqtc_q5k_fast_enabled() &&
+                            gate->src[0]->type == GGML_TYPE_Q5_K && up->src[0]->type == GGML_TYPE_Q5_K;
+                    const int64_t glu_max_n = (is_q8p_glu_dep && ggml_cuda_q8p_wide_enabled()) ? 32 : 8;
+                    if ((is_q8p_glu_dep || is_q5k_glu_dep) && glu_n >= 2 && glu_n <= glu_max_n) {
+                        add_alloc_deps(i, i + 2);
+                        i += 2;
+                        continue;
+                    }
                 }
             }
             // Keep shared src1 and earlier outputs alive across grouped AI8H MUL_MAT launches so outputs never alias.

@@ -3520,9 +3520,22 @@ public:
     int replica_id     = -1; // >= 0 in multi-replica mode
     int slot_id_offset = 0;
 
-    server_state_callback_t      callback_state      = [](server_state, json) -> void {};
-    server_slot_state_callback_t callback_slot_state;
-    server_ram_cache_callback_t  callback_ram_cache;
+    server_state_callback_t         callback_state      = [](server_state, json) -> void {};
+    server_slot_state_callback_t    callback_slot_state;
+    server_slot_contexts_callback_t callback_slot_contexts;
+    server_ram_cache_callback_t     callback_ram_cache;
+
+    void emit_slot_contexts() const {
+        if (!callback_slot_contexts) {
+            return;
+        }
+        std::vector<int32_t> ctxs;
+        ctxs.reserve(slots.size());
+        for (const auto & s : slots) {
+            ctxs.push_back(s.n_ctx);
+        }
+        callback_slot_contexts(replica_id, ctxs);
+    }
 
     server_context_impl() {
         mtmd_helper_log_set(common_log_default_callback, nullptr);
@@ -5861,6 +5874,7 @@ private:
                 big->id, own.n_ctx, big->n_ctx, own.prompt.n_tokens(), big->prompt.n_tokens());
         std::swap(own.n_ctx, big->n_ctx);
         std::swap(own.n_ctx_cap, big->n_ctx_cap);
+        emit_slot_contexts();
         return true;
     }
 
@@ -10106,6 +10120,7 @@ private:
             }
             lru->prompt_clear();
         }
+        bool ctx_changed = false;
         for (auto & s : slots) {
             if (!s.ctx_shared) {
                 continue;
@@ -10120,8 +10135,14 @@ private:
                 others += std::max<int64_t>(idle, 0);
             }
             const int64_t cap = std::clamp<int64_t>(slot_ctx_share_budget - others, 0, n_ctx_slot());
+            if (s.n_ctx != (int32_t) cap) {
+                ctx_changed = true;
+            }
             s.n_ctx     = (int32_t) cap;
             s.n_ctx_cap = (int32_t) cap;
+        }
+        if (ctx_changed) {
+            emit_slot_contexts();
         }
     }
 
@@ -15206,6 +15227,10 @@ void server_context::set_replica_info(int replica_id, int slot_id_offset) {
 
 void server_context::set_slot_state_callback(server_slot_state_callback_t callback) {
     impl->callback_slot_state = std::move(callback);
+}
+
+void server_context::set_slot_contexts_callback(server_slot_contexts_callback_t callback) {
+    impl->callback_slot_contexts = std::move(callback);
 }
 
 void server_context::set_ram_cache_callback(server_ram_cache_callback_t callback) {

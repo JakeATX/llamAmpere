@@ -759,7 +759,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
         const int64_t R = w_down_arg->ne[1];
         // [B1] the FFN phases copy the injection weights to b1_ffn->inject and combine them in another graph,
         // which expects the non-activated (pre-sigmoid) weights
-        const int64_t hc_fused_max_t = (w_down_arg->type == GGML_TYPE_Q8_0 && w_up->type == GGML_TYPE_Q8_0) ? 32 : 8;
+        const int64_t hc_fused_max_t = (w_down_arg->type == GGML_TYPE_Q8_0 && w_up->type == GGML_TYPE_Q8_0 && R == 256) ? 32 : 8;
         bool ok = hc_fused && !hc_fused_blocked && nt >= 1 && nt <= hc_fused_max_t && hc == 4 && n_embd % 512 == 0 && R % 64 == 0 &&
             R % ggml_blck_size(w_up->type) == 0 &&
             x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0] == n_embd && x->ne[1] == hc &&
