@@ -21036,6 +21036,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
                 // [v1.0 FP8] upstream's MMVF epilogue fusion here, FP8 weights only (ours did not fuse other types at this site)
                 if (src0->type == GGML_TYPE_F8_E4M3 && ggml_cuda_should_fuse_mul_mat_vec_f(up_n, gate_n)) {
+                    cuda_ctx->fusion_stats.mul_mat_glu++;
                     ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, cgraph->nodes[glu_idx], &fusion_data);
                     fused_mul_mat_vec = true;
                     fused_node_count  = n_ops;
@@ -21158,6 +21159,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
                 // [v1.0 FP8] upstream's MMVF epilogue fusion here, FP8 weights only (ours did not fuse other types at this site)
                 if (src0->type == GGML_TYPE_F8_E4M3 && ggml_cuda_should_fuse_mul_mat_vec_f(up_n, gate_n)) {
+                    cuda_ctx->fusion_stats.mul_mat_glu++;
                     ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, cgraph->nodes[glu_idx], &fusion_data);
                     fused_mul_mat_vec = true;
                     fused_node_count  = n_ops;
@@ -21468,6 +21470,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
             // [v1.0 FP8] upstream's MMVF epilogue fusion here, FP8 weights only (ours did not fuse other types at this site)
             if (src0->type == GGML_TYPE_F8_E4M3 && ggml_cuda_should_fuse_mul_mat_vec_f(mm_node)) {
+                if (bias != nullptr) {
+                    cuda_ctx->fusion_stats.mul_mat_bias++;
+                }
                 ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, out_node, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = n_ops;
