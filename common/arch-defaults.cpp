@@ -621,11 +621,11 @@ static const json * spec_env_for_run(const json * row, const common_params & par
 }
 
 static std::string apply_env_value(const json & e, const common_params & params) {
-    if (params.n_parallel > 1 && e.contains("multi_slot_value")) {
-        return e["multi_slot_value"].get<std::string>();
-    }
     if (std::strcmp(card_class(params), "small") == 0 && e.contains("small_value")) {
         return e["small_value"].get<std::string>();
+    }
+    if (params.n_parallel > 1 && e.contains("multi_slot_value")) {
+        return e["multi_slot_value"].get<std::string>();
     }
     return e["value"].get<std::string>();
 }

@@ -1156,7 +1156,7 @@ enum ggml_status ggml_backend_graph_plan_compute(ggml_backend_t backend, ggml_ba
 
 enum ggml_status ggml_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     enum ggml_status err = ggml_backend_graph_compute_async(backend, cgraph);
-    if (err == GGML_STATUS_SUCCESS) {
+    if (err != GGML_STATUS_FAILED) {
         ggml_backend_synchronize(backend);
     }
     return err;
@@ -4582,7 +4582,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
 enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     enum ggml_status err = ggml_backend_sched_graph_compute_async(sched, graph);
-    if (err == GGML_STATUS_SUCCESS) {
+    if (err != GGML_STATUS_FAILED) {
         ggml_backend_sched_synchronize(sched);
     }
     return err;
