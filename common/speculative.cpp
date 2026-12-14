@@ -7849,6 +7849,14 @@ static bool common_speculative_hybrid_ngram_ok(common_speculative_type type) {
            type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
 }
 
+bool common_speculative_hybrid_ngram_default_on(common_speculative_type type) {
+    // DSpark verifies at fixed w4 on Ampere; wider 15..31-token hybrid spans trigger
+    // graph reallocs and verify stalls on Inkling 2 Mini, so keep DSpark opt-in.
+    return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+}
+
 bool common_speculative_hybrid_ngram_deep_cold_16(common_speculative_type type) {
     return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
            type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
@@ -7856,17 +7864,23 @@ bool common_speculative_hybrid_ngram_deep_cold_16(common_speculative_type type) 
 }
 
 int32_t common_speculative_hybrid_ngram_max(const common_params_speculative * spec) {
-    if (spec == nullptr || spec->has_synth() || !common_spec_hybrid_ngram_params::resolve_enabled(spec->hybrid_ngram)) {
+    if (spec == nullptr || spec->has_synth()) {
         return 0;
     }
-    bool ok = spec->draft.dflash;
+    bool ok         = spec->draft.dflash;
+    bool default_on = spec->draft.dflash;
     for (auto t : spec->types) {
         if (common_speculative_hybrid_ngram_ok(t)) {
             ok = true;
-            break;
+            if (common_speculative_hybrid_ngram_default_on(t)) {
+                default_on = true;
+            }
         }
     }
-    return ok ? common_spec_hybrid_ngram_params::resolve_k_max() : 0;
+    if (!ok || !common_spec_hybrid_ngram_params::resolve_enabled(spec->hybrid_ngram, default_on)) {
+        return 0;
+    }
+    return common_spec_hybrid_ngram_params::resolve_k_max();
 }
 
 int32_t common_speculative_copy_tail(const common_params_speculative * spec) {
@@ -9248,33 +9262,38 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
     }
 
-    if (!params.has_synth() && common_spec_hybrid_ngram_params::resolve_enabled(params.hybrid_ngram)) {
+    if (!params.has_synth()) {
+        common_speculative_impl * candidate = nullptr;
         for (auto & impl : result->impls) {
             if (common_speculative_hybrid_ngram_ok(impl->type)) {
-                result->hybrid_ngram_impl = impl.get();
+                candidate = impl.get();
                 break;
             }
         }
-        if (result->hybrid_ngram_impl != nullptr) {
-            const bool deep_cold_16 = common_speculative_hybrid_ngram_deep_cold_16(result->hybrid_ngram_impl->type);
-            const auto hcfg = common_spec_hybrid_ngram_params::from_env(params.hybrid_ngram, /*default_on=*/ true, deep_cold_16);
-            result->hybrid_ngram = hcfg;
-            result->hybrid_ngram_state.assign(n_seq, common_spec_hybrid_ngram_state());
-            for (auto & hs : result->hybrid_ngram_state) {
-                hs.reset();
+        const bool default_on = candidate != nullptr && common_speculative_hybrid_ngram_default_on(candidate->type);
+        if (common_spec_hybrid_ngram_params::resolve_enabled(params.hybrid_ngram, default_on)) {
+            result->hybrid_ngram_impl = candidate;
+            if (result->hybrid_ngram_impl != nullptr) {
+                const bool deep_cold_16 = common_speculative_hybrid_ngram_deep_cold_16(result->hybrid_ngram_impl->type);
+                const auto hcfg = common_spec_hybrid_ngram_params::from_env(params.hybrid_ngram, default_on, deep_cold_16);
+                result->hybrid_ngram = hcfg;
+                result->hybrid_ngram_state.assign(n_seq, common_spec_hybrid_ngram_state());
+                for (auto & hs : result->hybrid_ngram_state) {
+                    hs.reset();
+                }
+                if (result->last_copy.size() < n_seq) {
+                    result->last_copy.assign(n_seq, 0);
+                }
+                LOG_INF("%s: hybrid 4-gram relay (--spec-hybrid-ngram): ENGAGED (drafter %s, cold_min=%d, deep_cold_min=%d@>=%d, hot_min=%d, "
+                        "k_start=%d, k_step=%d, k_max=%d, rs_streak=%d, wide_min_toks=%d, wide_cool=%d, cool=%d, rs_wide=%s, slots=%u)\n",
+                        __func__, common_speculative_type_to_str(result->hybrid_ngram_impl->type).c_str(),
+                        hcfg.cold_min, hcfg.effective_cold_min(hcfg.deep_cold_ctx > 0 ? hcfg.deep_cold_ctx : 0), hcfg.deep_cold_ctx,
+                        hcfg.hot_min, hcfg.k_start, hcfg.k_step, hcfg.k_max,
+                        hcfg.rs_step_streak, hcfg.rs_wide_min_toks, hcfg.wide_cool_base, hcfg.cool_base,
+                        hcfg.rs_wide ? "on" : "off", n_seq);
+            } else {
+                LOG_INF("%s: hybrid 4-gram relay (--spec-hybrid-ngram): not engaged (no compatible neural drafter)\n", __func__);
             }
-            if (result->last_copy.size() < n_seq) {
-                result->last_copy.assign(n_seq, 0);
-            }
-            LOG_INF("%s: hybrid 4-gram relay (--spec-hybrid-ngram): ENGAGED (drafter %s, cold_min=%d, deep_cold_min=%d@>=%d, hot_min=%d, "
-                    "k_start=%d, k_step=%d, k_max=%d, rs_streak=%d, wide_min_toks=%d, wide_cool=%d, cool=%d, rs_wide=%s, slots=%u)\n",
-                    __func__, common_speculative_type_to_str(result->hybrid_ngram_impl->type).c_str(),
-                    hcfg.cold_min, hcfg.effective_cold_min(hcfg.deep_cold_ctx > 0 ? hcfg.deep_cold_ctx : 0), hcfg.deep_cold_ctx,
-                    hcfg.hot_min, hcfg.k_start, hcfg.k_step, hcfg.k_max,
-                    hcfg.rs_step_streak, hcfg.rs_wide_min_toks, hcfg.wide_cool_base, hcfg.cool_base,
-                    hcfg.rs_wide ? "on" : "off", n_seq);
-        } else {
-            LOG_INF("%s: hybrid 4-gram relay (--spec-hybrid-ngram): not engaged (no compatible neural drafter)\n", __func__);
         }
     }
 

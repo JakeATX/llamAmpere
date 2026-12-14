@@ -654,9 +654,16 @@ static void test(void) {
                 const common_params ds = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-dspark",
                                                  "-c", "400000", "-np", "1"});
                 assert(ds.speculative.draft.dspark_window == 249856 && ds.draft_window_ladder.empty());
+                const common_params ds_256k = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-dspark",
+                                                      "-c", "262144", "-np", "1"});
+                assert(ds_256k.speculative.draft.dspark_window == 0);
                 const common_params ds_small = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-dspark",
                                                        "-c", "200000", "-np", "1"});
                 assert(ds_small.speculative.draft.dspark_window == 0);
+                common_set_env("LLAMA_DRAFT_WINDOW_CAP", "131072");
+                assert(window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-dspark", "-c", "262144", "-np", "1"})
+                           .speculative.draft.dspark_window == 131072);
+                common_set_env("LLAMA_DRAFT_WINDOW_CAP", "");
                 const common_params ds_expl = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-dspark",
                                                       "-c", "400000", "-np", "1", "--spec-dspark-window", "8192"});
                 assert(ds_expl.speculative.draft.dspark_window == 8192);

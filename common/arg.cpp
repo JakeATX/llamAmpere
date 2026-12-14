@@ -1505,7 +1505,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const bool auto_slots = ctx_arg.ex == LLAMA_EXAMPLE_SERVER && params.n_parallel < 0;
         const int  n_parallel = auto_slots ? common_params::n_parallel_auto_slots : params.n_parallel;
         const bool small_card_budget = common_is_small_card_preset_or_gpu(params);
-        const int  cap = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes"
+        const bool cap_auto = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes";
+        const int  cap = cap_auto
                          ? common_default_draft_window_cap(n_parallel, small_card_budget)
                          : std::max(0, std::atoi(cap_env.c_str()));
         const bool kv_unified = auto_slots ? params.kv_unified_for_auto_slots() : params.kv_unified;
@@ -1591,7 +1592,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     [](common_speculative_type t) {
                         return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
                     });
-            if (dspark && !win_given("--spec-dspark-window") && params.speculative.draft.dspark_window == 0) {
+            // On 24 GB+ 1-user runs, keep full DSpark attention up through 262144 (e.g. 24ink -c 262144):
+            // capping 262144 -> 249856 saves only ~48 MiB while turning on a sliding-window base ring
+            // that disables device-side mask generation and doubles draft latency.
+            const int dspark_min_slot = (cap_auto && !small_card_budget && n_parallel <= 1) ? std::max(cap, 262144) : cap;
+            if (dspark && !win_given("--spec-dspark-window") && params.speculative.draft.dspark_window == 0 && n_slot > dspark_min_slot) {
                 params.speculative.draft.dspark_window = cap;
                 LOG_INF("DSpark draft window 0 -> %d (cap min(slot ctx %d, %d); LLAMA_DRAFT_WINDOW_CAP=off keeps full)\n", cap, n_slot, cap);
             }
@@ -6138,7 +6143,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-hybrid-ngram"},
         {"--no-spec-hybrid-ngram"},
         "hybrid 4-gram prompt-lookup relay ahead of DFlash2 / built-in MTP / DSpark drafters: per-slot isolated 4-gram "
-        "index with AIMD span sizing, cooldown protection, and exact target verification (LLAMA_SPEC_HYBRID_NGRAM=0/1; default: on)",
+        "index with AIMD span sizing, cooldown protection, and exact target verification "
+        "(LLAMA_SPEC_HYBRID_NGRAM=0/1; default: on for DFlash2 / built-in MTP, opt-in for DSpark)",
         [](common_params & params, bool value) {
             params.speculative.hybrid_ngram = value ? 1 : 0;
             params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_HYBRID_NGRAM;
