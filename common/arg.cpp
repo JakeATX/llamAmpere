@@ -1509,10 +1509,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const int  cap = cap_auto
                          ? common_default_draft_window_cap(n_parallel, small_card_budget)
                          : std::max(0, std::atoi(cap_env.c_str()));
-        // Dense 24 GB multi-user (24dense, np >= 2): split a 64K nominal draft KV budget per slot
-        // (32768 / 21504 / 16384 / 8192, floor 4096) without affecting Qwen 4 (qwen4exp) or DSpark (24ink).
+        // Dense 24 GB multi-user (24dense, np >= 2): 96K budget at 2u (49152/slot; +3.0% 3-seed win at 100K) and
+        // 64K nominal at 3+u (21504 / 16384 / 8192, floor 4096; peak at 4u 50K), without affecting Qwen 4 (qwen4exp) or DSpark (24ink).
+        const int  dense_budget = n_parallel == 2 ? 98304 : 65536;
         const int  dense_mu_cap = (cap_auto && n_parallel >= 2 && string_starts_with(params.card_preset, "24dense"))
-                         ? std::max(4096, ((65536 / n_parallel) / 1024) * 1024)
+                         ? std::max(4096, ((dense_budget / n_parallel) / 1024) * 1024)
                          : cap;
         const bool kv_unified = auto_slots ? params.kv_unified_for_auto_slots() : params.kv_unified;
         const int  n_slot = params.n_ctx <= 0 ? 0 : params.n_ctx / (kv_unified ? 1 : std::max(1, n_parallel));
@@ -6292,7 +6293,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-draft-window"}, "N",
         "[EXPERIMENTAL] MTP drafter attention window: the drafter attends only to its last N positions plus "
         "--spec-draft-window-sink sink positions; its KV cache becomes a ring of that size (default: min(slot ctx, 249856 / 149504 / 116736) "
-        "for 1..3 slots or min(slot ctx, 131072/np) for 4+ slots on 24 GB+ / no preset (small-card presets keep their window), 0 = full attention; "
+        "for 1..3 slots or min(slot ctx, 196608/np) for 4+ slots on 24 GB+ / no preset (small-card presets keep their window), 0 = full attention; "
         "one slot on a SJ-KVaRN trunk and -c 0 keep their window; the fit steps down when it does not fit; LLAMA_DRAFT_WINDOW_CAP=off keeps the old preset windows)",
         [](common_params & params, int value) {
             params.speculative.draft.attn_window = std::max(0, value);

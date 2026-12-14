@@ -1567,8 +1567,8 @@ int common_default_draft_window_cap(int n_parallel, bool small_card) {
         return std::max(4096, aligned);
     }
     // 24 GB+ cards: 1u..3u keep 250K / 300K / 350K total (249856 / 149504 / 116736 per user)
-    // so 100K prompts stay unclipped for MTP acceptance; 4+u cap at 128K/np (32768 at 4u, 16384 at 8u, floor 4096)
-    // to prevent draft KV from starving the main KV pool.
+    // so 100K prompts stay unclipped for MTP acceptance; 4+u cap at 192K/np (49152 at 4u, 24576 at 8u, floor 4096)
+    // based on 3-seed depth sweeps (401.2 vs 371.2 tok/s at 4u 100K without starvation).
     // Kill switch: LLAMA_DRAFT_WINDOW_CAP=off keeps full slot context (or =N sets an explicit cap).
     if (np <= 3) {
         const int total_budget = np == 1 ? 250000 : (np == 2 ? 300000 : 350000);
@@ -1576,7 +1576,7 @@ int common_default_draft_window_cap(int n_parallel, bool small_card) {
         const int capped  = np == 1 ? std::min(aligned, 256000) : aligned;
         return std::max(4096, capped);
     }
-    const int aligned = ((131072 / np) / 1024) * 1024;
+    const int aligned = ((196608 / np) / 1024) * 1024;
     return std::max(4096, aligned);
 }
 

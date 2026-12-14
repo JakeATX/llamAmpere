@@ -592,10 +592,10 @@ static void test(void) {
             common_params multi;
             assert(parse_card({"-np", std::to_string(slots), "--preset", "24dense"}, multi));
             assert(multi.n_parallel == slots && multi.kv_unified && multi.speculative.draft.n_min == 4);
-            // DRAFTCAP default budget on 24dense (unless a cap env is set): 2u=32768/slot, 3u=21504/slot, 4u=16384/slot (64K total);
+            // DRAFTCAP default budget on 24dense (unless a cap env is set): 2u=49152/slot (96K), 3u=21504/slot, 4u=16384/slot (64K);
             // the fit may step down to strictly smaller rungs: 16384 (for >16384), then the preset's 4096
             const bool cap_env = !common_get_env("LLAMA_DRAFT_WINDOW_CAP").empty() || !common_get_env("LLAMA_PRESET_MU_WIN0").empty();
-            const int want_w = slots == 2 ? 32768 : (slots == 3 ? 21504 : 16384);
+            const int want_w = slots == 2 ? 49152 : (slots == 3 ? 21504 : 16384);
             const std::vector<int32_t> want_l = slots <= 3 ? std::vector<int32_t>({16384, 4096}) : std::vector<int32_t>({4096});
             assert(cap_env || (multi.speculative.draft.attn_window == want_w &&
                                multi.draft_window_ladder == want_l));
@@ -606,7 +606,7 @@ static void test(void) {
         }
         {
             // DRAFTCAP default drafter KV budget across slots: 1u=250K (249856), 2u=300K (149504/u), 3u=350K (116736/u),
-            // 4+u=128K/np (32768/u at 4u, 16384/u at 8u, floor 4096). A window >= slot ctx is kept as 0 (full).
+            // 4+u=192K/np (49152/u at 4u, 24576/u at 8u, floor 4096). A window >= slot ctx is kept as 0 (full).
             // LLAMA_DRAFT_WINDOW_CAP=N sets the cap, =off/0/false/no (or LLAMA_PRESET_MU_WIN0=off) keeps pre-cap windows.
             const std::string cap_saved  = common_get_env("LLAMA_DRAFT_WINDOW_CAP");
             const std::string win0_saved = common_get_env("LLAMA_PRESET_MU_WIN0");
@@ -620,7 +620,7 @@ static void test(void) {
             common_set_env("LLAMA_PRESET_MU_WIN0", "");
             for (int slots : {2, 3, 4}) {
                 const common_params p = window({"-np", std::to_string(slots), "--preset", "24dense"});
-                const int want_w = slots == 2 ? 32768 : (slots == 3 ? 21504 : 16384);
+                const int want_w = slots == 2 ? 49152 : (slots == 3 ? 21504 : 16384);
                 const L want_l = slots <= 3 ? L({16384, 4096}) : L({4096});
                 assert(p.speculative.draft.attn_window == want_w && p.draft_window_ladder == want_l);
                 assert(p.gdn_replay && p.kv_unified && p.n_ubatch == 1024);
@@ -643,7 +643,7 @@ static void test(void) {
             // SJ-KVaRN trunk keeps full attention (the SJ-KVaRN draft cache takes no window)
             {
                 const common_params big = window({"-np", "2", "--preset", "24dense", "-c", "400000"});
-                assert(big.speculative.draft.attn_window == 32768 && big.draft_window_ladder == L({16384, 4096}));
+                assert(big.speculative.draft.attn_window == 49152 && big.draft_window_ladder == L({16384, 4096}));
                 const common_params big1 = window({"--preset", "24dense", "-c", "400000"});
                 assert(big1.speculative.draft.attn_window == 0 && big1.draft_window_ladder.empty());
                 common_set_env("LLAMA_DRAFT_WINDOW_CAP", "100000");
@@ -653,7 +653,7 @@ static void test(void) {
             }
             for (const char * on : {"on", "true", "yes", "ON"}) {
                 common_set_env("LLAMA_DRAFT_WINDOW_CAP", on);
-                assert(window({"-np", "2", "--preset", "24dense"}).speculative.draft.attn_window == 32768);
+                assert(window({"-np", "2", "--preset", "24dense"}).speculative.draft.attn_window == 49152);
             }
             for (const char * off : {"off", "0", "false", "no", "OFF"}) {
                 common_set_env("LLAMA_DRAFT_WINDOW_CAP", off);
@@ -677,10 +677,10 @@ static void test(void) {
                 assert(mtp2.speculative.draft.attn_window == 149504 && mtp2.draft_window_ladder.empty());
                 const common_params mtp4 = window({"-m", "model_file.gguf", "-c", "1228800", "-np", "4",
                                                    "--spec-type", "draft-mtp-adaptive"});
-                assert(mtp4.speculative.draft.attn_window == 32768 && mtp4.draft_window_ladder.empty());
+                assert(mtp4.speculative.draft.attn_window == 49152 && mtp4.draft_window_ladder.empty());
                 const common_params mtp8 = window({"-m", "model_file.gguf", "-c", "1048576", "-np", "8",
                                                    "--spec-type", "draft-mtp-adaptive"});
-                assert(mtp8.speculative.draft.attn_window == 16384 && mtp8.draft_window_ladder.empty());
+                assert(mtp8.speculative.draft.attn_window == 24576 && mtp8.draft_window_ladder.empty());
                 const common_params mtp4_small = window({"-m", "model_file.gguf", "-c", "131072", "-np", "4",
                                                          "--spec-type", "draft-mtp-adaptive"});
                 assert(mtp4_small.speculative.draft.attn_window == 0 && mtp4_small.draft_window_ladder.empty());
