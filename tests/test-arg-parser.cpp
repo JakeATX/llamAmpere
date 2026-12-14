@@ -326,6 +326,31 @@ static void test(void) {
         assert(common_card_preset_auto_pick("qwen4", 10240) == "10qwen4");
         assert(common_card_preset_auto_pick("qwen4", 8192) == "8qwen4");
         assert(common_card_preset_auto_pick("qwen4", 6144).empty());
+        // Real-world CUDA driver/context reserve readings from physical RTX 30xx GPUs (325-379 MiB below nominal)
+        assert(common_card_preset_auto_pick("qwen4", 7859) == "8qwen4");   // 8 GB RTX 3070
+        assert(common_card_preset_auto_pick("dense", 7859) == "8dense");
+        assert(common_card_preset_auto_pick("ink",   7859) == "8ink");
+        assert(common_card_preset_auto_pick("qwen4", 9877) == "10qwen4");  // 10 GB RTX 3080
+        assert(common_card_preset_auto_pick("dense", 9877) == "10dense");
+        assert(common_card_preset_auto_pick("ink",   9877) == "10ink");
+        assert(common_card_preset_auto_pick("qwen4", 11909) == "12qwen4"); // 12 GB RTX 3080 Ti (low)
+        assert(common_card_preset_auto_pick("qwen4", 11930) == "12qwen4"); // 12 GB RTX 3060
+        assert(common_card_preset_auto_pick("qwen4", 11963) == "12qwen4"); // 12 GB RTX 3080 Ti (high)
+        assert(common_card_preset_auto_pick("dense", 11909) == "12dense");
+        assert(common_card_preset_auto_pick("ink",   11909) == "12ink");
+        assert(common_card_preset_auto_pick("qwen4", 15950) == "16qwen4"); // 16 GB with CUDA reserve
+        assert(common_card_preset_auto_pick("dense", 15950) == "16dense");
+        // Exact class floor boundaries (768 MiB below nominal for 8/10/12/16 GB; 23552 for 24 GB)
+        assert(common_card_preset_auto_pick("qwen4", 7424) == "8qwen4");
+        assert(common_card_preset_auto_pick("qwen4", 7423).empty());
+        assert(common_card_preset_auto_pick("qwen4", 9472) == "10qwen4");
+        assert(common_card_preset_auto_pick("qwen4", 9471) == "8qwen4");
+        assert(common_card_preset_auto_pick("qwen4", 11520) == "12qwen4");
+        assert(common_card_preset_auto_pick("qwen4", 11519) == "10qwen4");
+        assert(common_card_preset_auto_pick("qwen4", 15616) == "16qwen4");
+        assert(common_card_preset_auto_pick("qwen4", 15615) == "12qwen4");
+        assert(common_card_preset_auto_pick("dense", 23552) == "24dense");
+        assert(common_card_preset_auto_pick("dense", 23551) == "16dense");
         {
             // Regression: 16qwen4 preset + small-card classifier + dense preset env defaults
             const auto & p16q = common_card_preset_get("16qwen4");
@@ -385,6 +410,15 @@ static void test(void) {
             assert(common_card_preset_auto_resolve(q4, why) == "10qwen4");
             q4.gpu_mib = {8192};
             assert(common_card_preset_auto_resolve(q4, why) == "8qwen4");
+            // Real-card CUDA reserve readings resolve to the true card class (no crash on 8 GB, no downgrade on 10/12 GB)
+            q4.gpu_mib = {7859};
+            assert(common_card_preset_auto_resolve(q4, why) == "8qwen4");
+            q4.gpu_mib = {9877};
+            assert(common_card_preset_auto_resolve(q4, why) == "10qwen4");
+            for (size_t mib : {size_t(11909), size_t(11930), size_t(11963)}) {
+                q4.gpu_mib = {mib};
+                assert(common_card_preset_auto_resolve(q4, why) == "12qwen4");
+            }
 
             // another model under the same architecture name (a small dense model loads as qwen35 too)
             auto other = dense; other.n_layer = 32; other.n_embd = 4096;
