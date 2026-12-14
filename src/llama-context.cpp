@@ -2767,6 +2767,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 const double reserve = reserve0 + std::max(sf_extra, fit_extra);
                 const double moe_margin_mib = 256.0 + std::max(sf_extra, fit_extra);
                 llama_kv_cache * kv_for_moe = llama_sj_kvarn_cache(memory.get());
+#if defined(_WIN32)
+                constexpr bool win_moe_fallback = true;
+#else
+                constexpr bool win_moe_fallback = false;
+#endif
 
                 if (n_gpu == 1) {
                     size_t free = 0, total = 0;
@@ -2777,8 +2782,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     }
                     const double kv_tier_extra = (kv_for_moe && kv_for_moe->kv_tier_on())
                             ? kv_for_moe->kv_tier_moe_reserve_mib(gpu, moe_margin_mib) : 0.0;
+                    const double win_moe_reserve = llama_kv_tier_win_moe_fallback_reserve_mib(
+                            win_moe_fallback, total, kv_tier_extra, moe_margin_mib);
+                    const double eff_reserve = reserve + kv_tier_extra + win_moe_reserve;
                     const double free_mib = (double) free / (1024.0 * 1024.0);
-                    const double want_mib = std::min(free_mib - (reserve + kv_tier_extra), (double) host_bytes / (1024.0 * 1024.0) + 64.0);
+                    const double want_mib = std::min(free_mib - eff_reserve, (double) host_bytes / (1024.0 * 1024.0) + 64.0);
                     if (sf.on) {
                         const double total_mib = (double) total / (1024.0 * 1024.0);
                         LLAMA_LOG_WARN("%s: [SMALLFIT] FIT boot: line %.0f MiB = total %.0f - margin %.0f; keep free %.0f (margin + guard %.0f); "
@@ -2794,11 +2802,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         cparams.moe_cache_size = (size_t) want_mib * 1024 * 1024;
                         LLAMA_LOG_WARN("%s: MoE cache auto-size %.0f MiB (free %.0f MiB - reserve %.0f MiB [ctx %u, ub %u, extra %.0f]; "
                                        "host experts %.0f MiB; --moe-cache-mib N sets it, LLAMA_MOE_CACHE_AUTO=0 turns it off)\n", __func__,
-                                       want_mib, free_mib, reserve, cparams.n_ctx, cparams.n_ubatch, extra,
+                                       want_mib, free_mib, eff_reserve, cparams.n_ctx, cparams.n_ubatch, extra,
                                        (double) host_bytes / (1024.0 * 1024.0));
                     } else {
                         LLAMA_LOG_WARN("%s: MoE cache auto-size: only %.0f MiB would be left (free %.0f - reserve %.0f), cache stays off\n",
-                                       __func__, want_mib, free_mib, reserve);
+                                       __func__, want_mib, free_mib, eff_reserve);
                     }
                 } else if (!(getenv("LLAMA_MOE_CACHE_AUTO_MULTI") && atoi(getenv("LLAMA_MOE_CACHE_AUTO_MULTI")) != 0)) {
                     // MCARD083 flag-off: the multi-GPU auto-size below is opt-in (LLAMA_MOE_CACHE_AUTO_MULTI=1) until gated
@@ -2838,12 +2846,14 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     const bool split_by_free = ts == nullptr || std::all_of(ts, ts + nd_m, [](float x) { return x <= 0.0f; });
                     std::vector<double> dev_split(nd_m, 0.0);
                     std::vector<double> dev_free_mib(nd_m, 0.0);
+                    std::vector<size_t> dev_total_bytes(nd_m, 0);
                     double split_sum = 0.0;
                     for (size_t i = 0; i < nd_m; ++i) {
                         if (dev_host_bytes[i] == 0) { continue; }
                         size_t f = 0, t = 0;
                         ggml_backend_dev_memory(model.devices[i].dev, &f, &t);
                         dev_free_mib[i] = (double) f / (1024.0 * 1024.0);
+                        dev_total_bytes[i] = t;
                         dev_split[i] = split_by_free ? (double) f : (double) ts[i];
                         split_sum += dev_split[i];
                     }
@@ -2862,7 +2872,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         min_free_mib = std::min(min_free_mib, dev_free_mib[i]);
                         const double kv_tier_extra_i = (kv_for_moe && kv_for_moe->kv_tier_on())
                                 ? kv_for_moe->kv_tier_moe_reserve_mib(model.devices[i].dev, moe_margin_mib) : 0.0;
-                        const double avail_i = std::min(dev_free_mib[i] - (reserve + kv_tier_extra_i), (double) dev_host_bytes[i] / (1024.0 * 1024.0) + 64.0);
+                        const double win_moe_reserve_i = llama_kv_tier_win_moe_fallback_reserve_mib(
+                                win_moe_fallback, dev_total_bytes[i], kv_tier_extra_i, moe_margin_mib);
+                        const double avail_i = std::min(dev_free_mib[i] - (reserve + kv_tier_extra_i + win_moe_reserve_i), (double) dev_host_bytes[i] / (1024.0 * 1024.0) + 64.0);
                         const double share_i = dev_split[i] / split_sum;
                         want_mib = std::min(want_mib, std::max(0.0, avail_i) / share_i);
                     }

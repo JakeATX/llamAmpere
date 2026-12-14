@@ -1,4 +1,4 @@
-# llamAmpere v0.9 (Current Release: v0.9.0.3)
+# llamAmpere v0.9 (Current Release: v0.9.0.4)
 
 Unified **RTX 30-series (Ampere, `sm_86`)** milestone rolling up every feature, kernel speedup, quantization upgrade, multi-card improvement, and small-card fix from `v0.9` through `v0.9.0.3` into one release. Ships for Linux, Windows, and Docker; vision (image input with `--mmproj`) works across Qwen4-35B-A3B, Inkling 2 Mini, Qwen3.8 27B, and Gemma 4 31B.
 
@@ -16,7 +16,7 @@ Unified **RTX 30-series (Ampere, `sm_86`)** milestone rolling up every feature, 
 
 ### Core Engine & Memory Architecture
 
-- **Dynamic Tiered KV Cache (default ON):** Automatically starts conversation memory in fast GPU VRAM and expands into host-backed virtual memory as context grows — verified across **all 5 RTX 30-series VRAM tiers (8 / 10 / 12 / 16 / 24 GB)** and **6 model families** (including 1-card and 2-card Flash-Next 125B MoE at `71.7 tok/s` at 100K) with **0 out-of-memory errors**, `<= 0.000001` KLD difference, and **100.0% Top-1 agreement**. Also includes headroom planning so optional prompt micro-batch promotion never forces unnecessary host-RAM KV spill on tight 24 GB models (recovering `+61.7%` decode speed and `-1,984 MiB` peak VRAM at 262K on Inkling 2 Mini).
+- **Dynamic Tiered KV Cache (default ON on Linux; off by default on Windows in `v0.9.0.4`):** Automatically starts conversation memory in fast GPU VRAM on Linux and expands into host-backed virtual memory as context grows — verified across **all 5 RTX 30-series VRAM tiers (8 / 10 / 12 / 16 / 24 GB)** and **6 model families** (including 1-card and 2-card Flash-Next 125B MoE at `71.7 tok/s` at 100K) with **0 out-of-memory errors**, `<= 0.000001` KLD difference, and **100.0% Top-1 agreement**. Also includes headroom planning so optional prompt micro-batch promotion never forces unnecessary host-RAM KV spill on tight 24 GB models (recovering `+61.7%` decode speed and `-1,984 MiB` peak VRAM at 262K on Inkling 2 Mini). In `v0.9.0.4`, Dynamic Tiered KV defaults OFF on Windows builds — alongside a fallback headroom reserve floor for automatic MoE expert-cache sizing on Windows GPUs below 24 GB — eliminating a Windows-only 4-bit `SJ-KVaRN` attention graph-split and accuracy regression affecting both `--cpu-moe` small-card setups (`8qwen4` / `10qwen4`) and full-VRAM multi-user runs (`-np 3 -kvu`), while preventing startup out-of-memory errors under desktop WDDM allocations.
 - **Dynamic Vision VRAM Borrowing (default ON):** Automatically releases **`1.27 GB`** of idle image-encoder workspace between vision turns across Qwen4-35B-A3B, Inkling 2 Mini, Qwen3.8 27B, and Gemma 4 31B, plus `--mmproj-rotate` so short follow-ups avoid reloading the projector.
 - **Adaptive Latent Sparse Attention (LSA) & CUDA Graph Reuse (default ON):** Reuses captured CUDA graphs across sparse-attention decode steps (**`+25.3%`** faster bit-identical decode), dynamically adapts deep-context selection budgets (**`50%–64%`** lower long-context KLD), splits LSA heads cleanly across two GPUs under tensor split, and enables LSA CUDA graph reuse across small-card `8dense`–`16dense` presets (`180K–262K` context fit, `256/256` exact greedy match, 100% GPU prefill).
 - **Whole-Window CUDA Graphs & Faster 4-Bit `SJ-KVaRN` Sealer:** Lossless whole-window CUDA graph execution updates, faster 4-pass 4-bit conversation-cache sealing/packing, vectorized exact-ring attention unpacking, and opt-in virtual-memory (VMM) zero-MiB idle multi-slot pools (saving up to `5.73 GB` VRAM when slots are idle).
@@ -70,10 +70,10 @@ Measured directly on physical consumer RTX 30-series GPUs across 3 unique seeds 
 
 ### Downloads
 
-- **Linux (x86_64, CUDA 12.4, sm_86):** `llamampere-v0.9.0.3-linux-x86_64-cuda12-server.tar` (+ `.sha256`). Ubuntu 22.04+ (glibc 2.35+), NVIDIA driver R550+.
-- **Windows (x86_64, CUDA 12.4, sm_86):** `llamampere-v0.9.0.3-windows-x86_64-cuda12-server.zip` (+ `.sha256`). NVIDIA driver R550+.
-- **Docker:** `ghcr.io/jakeatx/llamampere:server-cuda12-v0.9.0.3` (`avx2` default and `-ivybridge` variant).
+- **Linux (x86_64, CUDA 12.4, sm_86):** `llamampere-v0.9.0.4-linux-x86_64-cuda12-server.tar` (+ `.sha256`). Ubuntu 22.04+ (glibc 2.35+), NVIDIA driver R550+.
+- **Windows (x86_64, CUDA 12.4, sm_86):** `llamampere-v0.9.0.4-windows-x86_64-cuda12-server.zip` (+ `.sha256`). NVIDIA driver R550+.
+- **Docker:** `ghcr.io/jakeatx/llamampere:server-cuda12-v0.9.0.4` (`avx2` default and `-ivybridge` variant).
 
 ### Thanks
 
-Thank you to our community contributors whose PRs and bug reports keep improving llamAmpere (and whose `v0.9` authorship is carried in the repository merge commit): `@hardwarebob` (#183, #184, #186), `@voiceagentscc` (#190, #191), `@ApatheticMioz` (#193), `@nextime` (#195), `@slydetector` (#175), `@Hash512` (#176, #177, #51, #157, #158), `@michalwlasiuk-eng` (#125), `@lstolcman` (#127), `@DesignsByRay` (#150), and bug reporters `@LancelotChanrsw` (#143), `@Aqas` (#168), `@renan-auer` (#180), `@rosset` (#171), `@voiceagentscc` (#187, #188).
+Thank you to our community contributors whose PRs and bug reports keep improving llamAmpere (and whose `v0.9` authorship is carried in the repository merge commit): `@hardwarebob` (#183, #184, #186), `@voiceagentscc` (#190, #191), `@ApatheticMioz` (#193), `@nextime` (#195), `@slydetector` (#175), `@Hash512` (#176, #177, #51, #157, #158), `@michalwlasiuk-eng` (#125), `@lstolcman` (#127), `@DesignsByRay` (#150), and bug reporters `@thm-s` (#228), `@Krasen007` (#228), `u/Bitter_Juggernaut655`, `Chromix_`, `@LancelotChanrsw` (#143), `@Aqas` (#168), `@renan-auer` (#180), `@rosset` (#171), `@voiceagentscc` (#187, #188).

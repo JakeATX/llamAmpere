@@ -1885,12 +1885,54 @@ static ggml_backend_meta_split_state test_kv_tier_meta_split_state(const ggml_te
 
 static void test_default_on_and_qsa_floor() {
     printf("[A6] Default-ON config + B1/M1-R2/M5-R2 QSA floor/ceiling/peak + H3-R2 mixed layers + M4-R2 overflow\n");
-    // When LLAMA_KV_TIER is unset in the test environment, default MUST be enabled (auto, not force).
+    // When LLAMA_KV_TIER is unset in the test environment, default MUST match platform policy
+    // (auto ON on Linux, OFF on Windows; never force).
     const char * env_tier = std::getenv("LLAMA_KV_TIER");
     if (!env_tier || !env_tier[0]) {
+#if defined(_WIN32)
+        CHECK(llama_kv_tier_default_enabled() == false);
+        CHECK(llama_kv_tier_cfg().enabled == false);
+#else
+        CHECK(llama_kv_tier_default_enabled() == true);
         CHECK(llama_kv_tier_cfg().enabled == true);
+#endif
         CHECK(llama_kv_tier_cfg().explicit_on == false);
         CHECK(llama_kv_tier_cfg().force_on == false);
+    }
+
+    // Verify LLAMA_KV_TIER default + override resolution for both Linux (true) and Windows (false) defaults.
+    {
+        bool en = false, exp = true, frc = true;
+        llama_kv_tier_resolve_enabled(nullptr, false, en, exp, frc);
+        CHECK(!en && !exp && !frc);
+        llama_kv_tier_resolve_enabled("", false, en, exp, frc);
+        CHECK(!en && !exp && !frc);
+        llama_kv_tier_resolve_enabled("invalid", false, en, exp, frc);
+        CHECK(!en && !exp && !frc);
+        llama_kv_tier_resolve_enabled("auto", false, en, exp, frc);
+        CHECK(en && exp && !frc);
+        llama_kv_tier_resolve_enabled("1", false, en, exp, frc);
+        CHECK(en && exp && frc);
+        llama_kv_tier_resolve_enabled("on", false, en, exp, frc);
+        CHECK(en && exp && frc);
+        llama_kv_tier_resolve_enabled(nullptr, true, en, exp, frc);
+        CHECK(en && !exp && !frc);
+        llama_kv_tier_resolve_enabled("0", true, en, exp, frc);
+        CHECK(!en && !exp && !frc);
+        llama_kv_tier_resolve_enabled("off", true, en, exp, frc);
+        CHECK(!en && !exp && !frc);
+    }
+
+    // Verify Windows <24 GB MoE auto-cache fallback reserve when Dynamic Tiered KV is off.
+    {
+        CHECK(llama_kv_tier_win_moe_fallback_reserve_mib(false, size_t(12226) << 20, 0.0, 256.0) == 0.0);
+        CHECK(llama_kv_tier_win_moe_fallback_reserve_mib(true,  size_t(24576) << 20, 0.0, 256.0) == 0.0);
+        CHECK(llama_kv_tier_win_moe_fallback_reserve_mib(true,  size_t(23552) << 20, 0.0, 256.0) == 0.0);
+        CHECK(llama_kv_tier_win_moe_fallback_reserve_mib(true,  0,                   0.0, 256.0) == 0.0);
+        CHECK(llama_kv_tier_win_moe_fallback_reserve_mib(true,  size_t(12226) << 20, 64.0, 256.0) == 0.0);
+        CHECK(llama_kv_tier_win_moe_fallback_reserve_mib(true,  size_t(12226) << 20, 0.0, 256.0) == 1024.0);
+        CHECK(llama_kv_tier_win_moe_fallback_reserve_mib(true,  size_t(10240) << 20, 0.0, 544.0) == 736.0);
+        CHECK(llama_kv_tier_win_moe_fallback_reserve_mib(true,  size_t(8192)  << 20, 0.0, 1400.0) == 0.0);
     }
 
     // Exercise production floor resolver directly (M5-R2 & H3-R2):
