@@ -602,6 +602,61 @@ int64_t llama_lsa_adapt_eval(const llama_lsa_config & cfg, int64_t n_kv, bool is
     return out.keep_lr;
 }
 
+bool llama_lsa_adapt_peek(const llama_lsa_config & cfg, int64_t n_kv, int64_t * keep_lr_out, bool * dense_out) {
+    if (!cfg.adapt) {
+        return false;
+    }
+    const void * ctx_key = llama_lsa_ctx();
+    int64_t kv_size         = 0;
+    int64_t resident_tokens = 0;
+    int64_t reserve_bytes   = 0;
+    int64_t span_bytes      = 0;
+    int64_t free_bytes      = -1;
+    int64_t baseline_free   = -1;
+    bool    found           = false;
+    {
+        std::lock_guard<std::mutex> lk(g_lsa_adapt_mtx);
+        auto it = g_lsa_adapt_st.find(ctx_key);
+        if (it != g_lsa_adapt_st.end()) {
+            found           = true;
+            kv_size         = it->second.kv_size;
+            resident_tokens = it->second.resident_tokens;
+            reserve_bytes   = it->second.reserve_bytes;
+            span_bytes      = it->second.span_bytes;
+            free_bytes      = it->second.cached_free;
+            baseline_free   = it->second.baseline_free;
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    int64_t eff_reserve = reserve_bytes;
+    int64_t eff_span    = span_bytes;
+    llama_lsa_adapt_vram_band(reserve_bytes, span_bytes, baseline_free, &eff_reserve, &eff_span);
+
+    llama_lsa_adapt_in in;
+    in.kv_size             = kv_size;
+    in.n_kv                = std::max<int64_t>(0, n_kv);
+    in.resident_tokens     = resident_tokens;
+    in.sinks               = cfg.sinks;
+    in.window              = cfg.window;
+    in.keep_floor          = cfg.keep_min_cells;
+    in.keep_ceil           = cfg.keep_max_cells;
+    in.step_cells          = lsa_adapt_step_cells(cfg);
+    in.free_bytes          = free_bytes;
+    in.reserve_bytes       = eff_reserve;
+    in.pressure_span_bytes = eff_span;
+    in.is_reserve          = false;
+    const auto out = llama_lsa_adapt_keep(in);
+    if (keep_lr_out) {
+        *keep_lr_out = out.keep_lr;
+    }
+    if (dense_out) {
+        *dense_out = out.dense;
+    }
+    return true;
+}
+
 bool llama_lsa_resolve_keep_lr(const llama_lsa_config & cfg, int il, int64_t n_kv, bool is_reserve, int64_t * keep_lr_out) {
     int64_t keep_lr = 0;
     if (cfg.adapt) {
@@ -743,7 +798,7 @@ uint64_t llama_lsa_graph_gen() {
 bool llama_lsa_graph_reuse_eligible(const llama_lsa_config & c, bool has_resident) {
     (void) has_resident;
     return c.graph_reuse && c.idx_cache && c.pick_every <= 1 && !c.pick_check && c.min_pos <= 0 &&
-            c.dump.empty() && c.score_log.empty() && !c.spec_recall && !c.j3 && !c.adapt && !c.mapless_probe();
+            c.dump.empty() && c.score_log.empty() && !c.spec_recall && !c.j3 && !c.mapless_probe();
 }
 
 bool llama_lsa_graph_reuse_on(bool has_resident) {
@@ -766,7 +821,10 @@ bool llama_lsa_reuse_step_ok(const llama_lsa_config & c, const llama_lsa_reuse_s
             s.cur_pos0_nz && s.built_pos0 != 0 &&
             s.built_n_kv == s.cur_n_kv &&
             s.built_graph_gen == s.cur_graph_gen &&
-            s.commits_empty;
+            s.commits_empty &&
+            (!c.adapt || (s.built_adapt_valid && s.cur_adapt_valid &&
+                          s.built_adapt_keep_lr == s.cur_adapt_keep_lr &&
+                          s.built_adapt_dense == s.cur_adapt_dense));
 }
 
 bool llama_lsa_multi_reuse_eligible(const llama_lsa_config & c, bool has_resident) {

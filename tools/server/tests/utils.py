@@ -91,6 +91,7 @@ class ServerProcess:
     server_reranking: bool | None = False
     server_metrics: bool | None = False
     kv_unified: bool | None = False
+    no_kv_unified: bool = False
     slot_ctx: str | None = None  # --slot-ctx N0,N1,...
     swa_full: bool | None = False
     server_slots: bool | None = False
@@ -239,6 +240,8 @@ class ServerProcess:
             server_args.append("--metrics")
         if self.kv_unified:
             server_args.append("--kv-unified")
+        if self.no_kv_unified:
+            server_args.append("--no-kv-unified")
         if self.slot_ctx:
             server_args.extend(["--slot-ctx", self.slot_ctx])
         if self.swa_full:

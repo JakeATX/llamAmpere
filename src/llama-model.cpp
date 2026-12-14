@@ -2450,6 +2450,7 @@ void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model)
     }
 }
 
+static void llama_head2_release(const ggml_tensor * output);
 static void llama_hotcold_head_release(const ggml_tensor * output);
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_shared<impl>()) {
@@ -2468,6 +2469,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 llama_model::~llama_model() {
     // Join any background PLE warm-up threads while tensor buffers and mappings are still intact.
     ple_warm.reset();
+    llama_head2_release(output);        // release two-stage head CUDA/host state before tearing down model buffers
     llama_hotcold_head_release(output); // release split hot/cold CUDA state before tearing down model buffers
     // Unpin host experts before moe_bank unregister and before pimpl destroys backing buffers/mappings.
     // When a tensor borrower shares pimpl, ~impl() preserves the exact reverse teardown order.
@@ -2793,6 +2795,7 @@ ggml_tensor * llama_model::create_derived_tensor(ggml_backend_buffer_type_t buft
 
 static bool llama_head2_prepare(ggml_tensor * output, const ggml_tensor * tok_embd, float softcap, int64_t n_vocab);
 static bool llama_hotcold_head_prepare(const llama_model * model, ggml_tensor * output, const ggml_tensor * tok_embd);
+static void llama_head2_release(const ggml_tensor * output);
 static void llama_hotcold_head_release(const ggml_tensor * output);
 static void llama_q8p_prepare(const std::vector<ggml_context *> & ctxs);
 void llama_model_base::load_prec_policy(llama_model_loader & ml) {
@@ -3964,8 +3967,8 @@ static bool llama_head2_prepare(ggml_tensor * output, const ggml_tensor * tok_em
         why = "LLAMA_HEAD2 is not 0, 1 or 2";
     } else if (output == nullptr || output == tok_embd) {
         why = "no separate output head";
-    } else if (output->type != GGML_TYPE_Q8_0) {
-        why = "the head is not Q8_0 (the Q6_K variant is not built yet)";
+    } else if (output->type != GGML_TYPE_Q8_0 && output->type != GGML_TYPE_Q6_K) {
+        why = "the head is not Q8_0 or Q6_K";
     } else if (getenv("LLAMA_D1_HEAD") && *getenv("LLAMA_D1_HEAD")) {
         why = "LLAMA_D1_HEAD reads the head";
     }
@@ -4095,6 +4098,18 @@ static bool llama_hotcold_head_prepare(const llama_model * model, ggml_tensor * 
         return false;
     }
     return true;
+}
+
+static void llama_head2_release(const ggml_tensor * output) {
+    if (output == nullptr) {
+        return;
+    }
+    using release_fn = void (*)(const ggml_tensor *);
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    release_fn fn = reg ? (release_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_head2_release") : nullptr;
+    if (fn != nullptr) {
+        fn(output);
+    }
 }
 
 static void llama_hotcold_head_release(const ggml_tensor * output) {

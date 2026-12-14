@@ -1045,7 +1045,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         if (key == "--preset" || card_key == "24dense" || card_key == "16dense" || card_key == "12dense" ||
             card_key == "10dense" || card_key == "8dense" ||
             card_key == "24ink" || card_key == "24ink-mu4" || card_key == "12ink" || card_key == "10ink" || card_key == "8ink" ||
-            card_key == "12qwen4" || card_key == "10qwen4" || card_key == "8qwen4") {
+            card_key == "16qwen4" || card_key == "12qwen4" || card_key == "10qwen4" || card_key == "8qwen4") {
             if (++card_selectors > 1) {
                 throw std::invalid_argument("select only one card preset");
             }
@@ -1451,6 +1451,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                                             opt_given("--spec-chain");
         params.spec_draft_window_explicit = opt_given("--spec-draft-window");
         params.speculative.draft.attn_window_set = params.spec_draft_window_explicit;
+        if ((!params.slot_ctx.empty() || params.kv_unified_per_slot > 0) && !params.kv_unified_set) {
+            params.kv_unified = true;
+        }
         if (params.split_mode == LLAMA_SPLIT_MODE_REPLICA && params.replicas == 0) {
             throw std::invalid_argument("--split-mode replica cannot be combined with --replicas off");
         }
@@ -1477,11 +1480,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // fork (DRAFTCAP, Jake 12-04: "cap the drafter window at 256K ctx by default for all models, and iterate from there";
     // replaces MULTI08-WIN0): when the MTP head drafts (the only drafter --spec-draft-window acts on; a draft file or
-    // DSpark is not touched), the default --spec-draft-window = min(slot ctx, 262144), one slot or several, with
-    // no preset or a 24 GB preset (small-card presets: see the scope note below). A window equal to the slot ctx is full attention, kept as 0 (the full-attention draft paths, e.g. the
-    // SJ-KVaRN draft cache, need 0). A slot ctx above the cap gives a 262144 attention window (with several unified slots
+    // DSpark is not touched), the default --spec-draft-window = min(slot ctx, common_default_draft_window_cap(np, small_card)),
+    // with no preset or a 24 GB preset (small-card presets: see the scope note below). A window equal to the slot ctx is full attention, kept as 0 (the full-attention draft paths, e.g. the
+    // SJ-KVaRN draft cache, need 0). A slot ctx above the cap gives a capped attention window (with several unified slots
     // the ring is still sized to n_ctx, so it masks, it does not save memory); one slot on a SJ-KVaRN trunk keeps 0 there,
-    // since the 4-bit SJ-KVaRN draft cache is smaller than a plain 262144 ring and does not take a window. So 24dense with
+    // since the 4-bit SJ-KVaRN draft cache is smaller than a plain ring and does not take a window. So 24dense with
     // several slots no longer defaults to 4096; 4096 (Jake 12-04 floor) is the last step of the fit's step-down (65536,
     // 16384, 4096), taken when the larger draft KV cannot keep the context and margin (common_init logs each step); fit off
     // or skipped keeps the old window. The small-card presets keep 2048 / 20480 for now (scope note below). An explicit --spec-draft-window
@@ -1505,9 +1508,16 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const bool auto_slots = ctx_arg.ex == LLAMA_EXAMPLE_SERVER && params.n_parallel < 0;
         const int  n_parallel = auto_slots ? common_params::n_parallel_auto_slots : params.n_parallel;
         const bool small_card_budget = common_is_small_card_preset_or_gpu(params);
-        const int  cap = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes"
+        const bool cap_auto = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes";
+        const int  cap = cap_auto
                          ? common_default_draft_window_cap(n_parallel, small_card_budget)
                          : std::max(0, std::atoi(cap_env.c_str()));
+        // Dense 24 GB multi-user (24dense, np >= 2): 96K budget at 2u (49152/slot; +3.0% 3-seed win at 100K) and
+        // 64K nominal at 3+u (21504 / 16384 / 8192, floor 4096; peak at 4u 50K), without affecting Qwen 4 (qwen4exp) or DSpark (24ink).
+        const int  dense_budget = n_parallel == 2 ? 98304 : 65536;
+        const int  dense_mu_cap = (cap_auto && n_parallel >= 2 && string_starts_with(params.card_preset, "24dense"))
+                         ? std::max(4096, ((dense_budget / n_parallel) / 1024) * 1024)
+                         : cap;
         const bool kv_unified = auto_slots ? params.kv_unified_for_auto_slots() : params.kv_unified;
         const int  n_slot = params.n_ctx <= 0 ? 0 : params.n_ctx / (kv_unified ? 1 : std::max(1, n_parallel));
         const int  prev = params.speculative.draft.attn_window;
@@ -1521,7 +1531,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // (64K/96K/128K/160K total) without ever raising tighter small-card preset windows (e.g. 8dense 20480, 10/12dense 2048).
         const bool small_preset_cap_down = small_card_budget && !params.card_preset.empty() &&
                 (prev == 0 || (cap > 0 && prev > cap));
-        const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24") || small_preset_cap_down;
+        const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24") ||
+                string_starts_with(params.card_preset, "16qwen4") || small_preset_cap_down;
         // fork (ELASTICMEM): keep the floor draft window for --spec-draft-window-max only when the paged MU elastic
         // pool is active on a single GPU. It needs a unified KV: auto -np is unified only with --kv-unified / --slot-ctx /
         // --kv-unified-per-slot (kv_unified_for_auto_slots), since auto slots split the context per slot by default.
@@ -1552,8 +1563,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             }
             return devs.size() == 1 && ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU;
         };
-        if (!win_given("--spec-draft-window") && !(win_given("--spec-draft-window-max") && mu_pool_on && is_single_gpu()) && !off && cap > 0 && n_slot > 0 && mtp_head && card_ok) {
-            const int target = n_slot <= cap || sj_draft_ok ? 0 : cap;   // 0 = full attention (= the slot ctx)
+        if (!win_given("--spec-draft-window") && !(win_given("--spec-draft-window-max") && mu_pool_on && is_single_gpu()) && !off && dense_mu_cap > 0 && n_slot > 0 && mtp_head && card_ok) {
+            const int target = n_slot <= dense_mu_cap || sj_draft_ok ? 0 : dense_mu_cap;   // 0 = full attention (= the slot ctx)
             const int eff    = target == 0 ? n_slot : target;     // positions the target window keeps
             const int eff_prev = prev == 0 ? n_slot : std::min(prev, n_slot);
             if (target != prev && eff != eff_prev) {
@@ -1575,15 +1586,15 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     params.card_preset_flags.replace(pos, old_flag.size(), " --spec-draft-window " + std::to_string(target));
                 }
                 LOG_INF("draft window %d -> %d (cap min(slot ctx %d, %d)%s; LLAMA_DRAFT_WINDOW_CAP=off keeps %d)\n",
-                        prev, target, n_slot, cap, target == 0 ? " = full attention" : "", prev);
+                        prev, target, n_slot, dense_mu_cap, target == 0 ? " = full attention" : "", prev);
                 params.speculative.draft.attn_window = target;
             }
         } else if ((off || !card_ok) && !win_given("--spec-draft-window") && mtp_head) {
             LOG_INF("draft window %d kept (%s)\n", prev, off ? "draft window cap off" : "small-card preset: the cap waits for the fit to count the draft KV");
         }
         // DSpark (24ink etc.) and an MTP head shipped as a draft file: the same cap. Their default is full attention, so the cap
-        // only ever shrinks the draft KV (a 262144 window when the slot ctx is above it): no step-down needed. The presets'
-        // slot ctx is <= 262144 today, so nothing changes for them. An explicit --spec-dspark-window wins.
+        // only ever shrinks the draft KV when the slot ctx is above the per-slot budget cap: no step-down needed.
+        // An explicit --spec-dspark-window wins.
         if (!off && cap > 0 && n_slot > cap && params.speculative.has_dft()) {
             const bool dspark = std::find(params.speculative.types.begin(), params.speculative.types.end(),
                     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end();
@@ -1591,7 +1602,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     [](common_speculative_type t) {
                         return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
                     });
-            if (dspark && !win_given("--spec-dspark-window") && params.speculative.draft.dspark_window == 0) {
+            // On 24 GB+ 1-user runs, keep full DSpark attention up through 262144 (e.g. 24ink -c 262144):
+            // capping 262144 -> 249856 saves only ~48 MiB while turning on a sliding-window base ring
+            // that disables device-side mask generation and doubles draft latency.
+            const int dspark_min_slot = (cap_auto && !small_card_budget && n_parallel <= 1) ? std::max(cap, 262144) : cap;
+            if (dspark && !win_given("--spec-dspark-window") && params.speculative.draft.dspark_window == 0 && n_slot > dspark_min_slot) {
                 params.speculative.draft.dspark_window = cap;
                 LOG_INF("DSpark draft window 0 -> %d (cap min(slot ctx %d, %d); LLAMA_DRAFT_WINDOW_CAP=off keeps full)\n", cap, n_slot, cap);
             }
@@ -2789,7 +2804,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use a single KV buffer shared across all sequences (default: disabled).\n"
-        "with auto slots, --slot-ctx or --kv-unified-per-slot enables it unless explicitly disabled",
+        "enabled automatically with --slot-ctx, --kv-unified-per-slot, or auto slots using them unless explicitly disabled",
         [](common_params & params, bool value) {
             params.kv_unified = value;
             params.kv_unified_set = true;
@@ -3582,7 +3597,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CACHE_TYPE_S"));
     add_opt(common_arg(
         {"--sjkvarn-staging-type"}, "TYPE",
-        "SJ-KVaRN tail (and sink) storage: tq6_0, q8_0 or f16 (default: tq6_0 with a separate f16 sink, q8_0 on Gemma 4 (LLAMA_SJKVARN_GEMMA_Q8TAIL=0 = tq6_0) and Nanbeige (LLAMA_SJKVARN_NANBEIGE_Q8RING=0 = tq6_0); tq6 = tq6_0; q8_0 stores the sink in q8_0 too)",
+        "SJ-KVaRN tail (and sink) storage: q8_0, tq6_0 or f16 (default: q8_0 with sink inheriting q8_0 and tail-max 4864; LLAMA_SJKVARN_Q8_STAGING=0 restores legacy tq6_0 + f16 sink + tail-max 8192; tq6 = tq6_0)",
         [](common_params & params, const std::string & value) {
             if (value != "f16" && value != "q8_0" && value != "tq6_0" && value != "tq6") {
                 throw std::invalid_argument("SJ-KVaRN staging type must be f16, q8_0 or tq6_0");
@@ -3598,6 +3613,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.sj_kvarn_sink_type = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
                 params.sj_kvarn_sink_type_set = false;
             }
+            if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
+                const uint32_t target_max = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? 8192u : 4864u;
+                params.sj_kvarn_tail_max = std::max<uint32_t>(target_max, params.sj_kvarn_tail);
+            }
         }
     ).set_env("LLAMA_ARG_SJKVARN_STAGING_TYPE"));
     add_opt(common_arg(
@@ -3609,6 +3628,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.sj_kvarn_sink_type = value == "f16" ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
             params.sj_kvarn_sink_type_set = true;
+            // An independent F16 sink requires TQ6 staging: if staging was not explicitly chosen, select TQ6_0
+            // automatically so `--sjkvarn-sink-type f16` alone stays valid; explicit q8_0 + f16 is still rejected.
+            if (params.sj_kvarn_sink_type == GGML_TYPE_F16 &&
+                (!params.sj_kvarn_staging_type_set || params.sj_kvarn_tail_from_preset) &&
+                params.sj_kvarn_staging_type == GGML_TYPE_Q8_0) {
+                params.sj_kvarn_staging_type = GGML_TYPE_TQ6_0;
+                if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
+                    params.sj_kvarn_tail_max = std::max<uint32_t>(8192u, params.sj_kvarn_tail);
+                }
+            }
             params.sj_kvarn_tail_from_preset = false;
         }
     ).set_env("LLAMA_ARG_SJKVARN_SINK_TYPE"));
@@ -3643,9 +3672,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("SJ-KVaRN cache: number of most recent positions kept unsealed (multiple of 128, default: %u)", params.sj_kvarn_tail),
         [](common_params & params, int value) {
             params.sj_kvarn_tail = (uint32_t) value;
-            // the default adaptive ceiling follows a larger explicit tail; an explicit --sjkvarn-tail-max is kept as given
-            if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0 && params.sj_kvarn_tail_max < params.sj_kvarn_tail) {
-                params.sj_kvarn_tail_max = params.sj_kvarn_tail;
+            // recompute implicit adaptive ceiling from the current staging type and tail; explicit --sjkvarn-tail-max or fixed tail (0) is kept
+            if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
+                const uint32_t target_max = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? 8192u : 4864u;
+                params.sj_kvarn_tail_max = std::max<uint32_t>(target_max, params.sj_kvarn_tail);
             }
         }
     ).set_env("LLAMA_ARG_SJKVARN_TAIL"));
@@ -6123,7 +6153,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-hybrid-ngram"},
         {"--no-spec-hybrid-ngram"},
         "hybrid 4-gram prompt-lookup relay ahead of DFlash2 / built-in MTP / DSpark drafters: per-slot isolated 4-gram "
-        "index with AIMD span sizing, cooldown protection, and exact target verification (LLAMA_SPEC_HYBRID_NGRAM=0/1; default: on)",
+        "index with AIMD span sizing, cooldown protection, and exact target verification "
+        "(LLAMA_SPEC_HYBRID_NGRAM=0/1; default: on for DFlash2 / built-in MTP, opt-in for DSpark)",
         [](common_params & params, bool value) {
             params.speculative.hybrid_ngram = value ? 1 : 0;
             params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_HYBRID_NGRAM;
@@ -6264,9 +6295,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--spec-draft-window"}, "N",
         "[EXPERIMENTAL] MTP drafter attention window: the drafter attends only to its last N positions plus "
-        "--spec-draft-window-sink sink positions; its KV cache becomes a ring of that size (default: min(slot ctx, 262144) when "
-        "the MTP head drafts, with no preset or a 24 GB preset (small-card presets keep their window), 0 = full attention; one slot on a SJ-KVaRN trunk and -c 0 keep their window; the fit steps down "
-        "when it does not fit; LLAMA_DRAFT_WINDOW_CAP=off keeps the old preset windows)",
+        "--spec-draft-window-sink sink positions; its KV cache becomes a ring of that size (default: min(slot ctx, 249856 / 149504 / 116736) "
+        "for 1..3 slots or min(slot ctx, 196608/np) for 4+ slots on 24 GB+ / no preset (small-card presets keep their window), 0 = full attention; "
+        "one slot on a SJ-KVaRN trunk and -c 0 keep their window; the fit steps down when it does not fit; LLAMA_DRAFT_WINDOW_CAP=off keeps the old preset windows)",
         [](common_params & params, int value) {
             params.speculative.draft.attn_window = std::max(0, value);
             params.speculative.draft.attn_window_set = true;
@@ -6844,11 +6875,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
     add_opt(common_arg(
-        {"--preset"}, "auto|24dense|16dense|12dense|10dense|8dense|24ink|12ink|10ink|8ink|12qwen4|10qwen4|8qwen4",
+        {"--preset"}, "auto|24dense|16dense|12dense|10dense|8dense|24ink|12ink|10ink|8ink|16qwen4|12qwen4|10qwen4|8qwen4",
         "card profile: auto = picked from the -m file (it must be a model the presets were made for) and the memory of "
         "the smallest GPU in use (--device, else all; cards of different sizes need --device); *dense = 27B dense, *ink = Inkling 2 Mini (8/10/12ink: experts in RAM, auto-sized VRAM expert cache, "
         "4/4 KV, drafter off unless --card-drafter on; 24ink: whole model on the GPU, 262K, DSpark drafter "
-        "Inkling-2-Mini-ATX-Drafter-Q8_0.gguf from beside the model, or from the -hf repo), *qwen4 = Qwen4-35B-A3B small cards (8/10/12qwen4: auto-sized VRAM expert cache, 4/4 KV, built-in MTP on GPU); append headless or "
+        "Inkling-2-Mini-ATX-Drafter-Q8_0.gguf from beside the model, or from the -hf repo), *qwen4 = Qwen4-35B-A3B small cards (8/10/12/16qwen4: auto-sized VRAM expert cache, 4/4 KV, built-in MTP on GPU); append headless or "
         "-headless for a 500 MiB margin (default: 1024; 8dense: always 500); explicit flags override",
         [](common_params & params, const std::string & value) {
             if (value == "auto" || value == "auto-headless") {
@@ -6902,6 +6933,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg({"8ink", "8ink-headless"}, "alias for --preset 8ink (Inkling 2 Mini, 8 GB card, one slot)",
         [](common_params & params) { params.card_preset = "8ink"; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg({"16qwen4", "16qwen4-headless"}, "alias for --preset 16qwen4 (Qwen4-35B-A3B, 16 GB card, one slot, 256K ctx)",
+        [](common_params & params) { params.card_preset = "16qwen4"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg({"12qwen4", "12qwen4-headless"}, "alias for --preset 12qwen4 (Qwen4-35B-A3B, 12 GB card, one slot, 256K ctx)",
         [](common_params & params) { params.card_preset = "12qwen4"; }

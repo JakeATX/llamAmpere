@@ -122,7 +122,7 @@ struct llama_lsa_config {
     bool        blk_lse   = false;  // LLAMA_LSA_BLK_LSE=1: per-cell block pick ranks blocks by the floor-free block logsumexp (REC_BLK always does)
     bool        fused_sel = false;  // LLAMA_LSA_FUSED_SEL=1: block pick (eligibility + top-k + select) as one op (GGML_OP_LSA_BLOCK_SELECT)
     bool        headsplit = true;   // LLAMA_LSA_HEADSPLIT=0 (default on; kill switch): allow SJ-KVaRN head split under -sm tensor when LSA is on
-    bool        graph_reuse = true; // LLAMA_LSA_GRAPH_REUSE=1 (default on for manual LSA; presets set 0; kill switch =0): an LSA graph may be reused
+    bool        graph_reuse = true; // LLAMA_LSA_GRAPH_REUSE=1 (default on for eligible LSA runs, including adaptive keep and dense presets; kill switch =0): an LSA graph may be reused
                                     // like a dense one once its index and mean caches are settled (including when
                                     // LLAMA_LSA_RESIDENT=auto keeps bodies on-card or with fixed-buffer resident slots;
                                     // see llama_lsa_graph_reuse_eligible and llm_graph_input_attn_kv)
@@ -302,6 +302,12 @@ struct llama_lsa_reuse_state {
     uint64_t built_graph_gen = 0;
     uint64_t cur_graph_gen   = 0;
     bool     commits_empty   = true;
+    bool     built_adapt_valid   = false;
+    bool     cur_adapt_valid     = false;
+    int64_t  built_adapt_keep_lr = -1;
+    int64_t  cur_adapt_keep_lr   = -1;
+    bool     built_adapt_dense   = false;
+    bool     cur_adapt_dense     = false;
 };
 // Full single-stream LSA reuse check used by lsa_graph_reusable() in llama-graph.cpp
 bool llama_lsa_reuse_step_ok(const llama_lsa_config & c, const llama_lsa_reuse_state & s);
@@ -336,6 +342,7 @@ void    llama_lsa_adapt_init(const void * ctx_key, int64_t kv_size, int64_t resi
         int64_t reserve_bytes, int64_t span_bytes, const ggml_backend_dev_t * devs, size_t n_devs);
 void    llama_lsa_adapt_begin_graph(bool is_reserve);
 int64_t llama_lsa_adapt_eval(const llama_lsa_config & cfg, int64_t n_kv, bool is_reserve);
+bool    llama_lsa_adapt_peek(const llama_lsa_config & cfg, int64_t n_kv, int64_t * keep_lr_out, bool * dense_out);
 bool    llama_lsa_resolve_keep_lr(const llama_lsa_config & cfg, int il, int64_t n_kv, bool is_reserve, int64_t * keep_lr_out);
 
 // LLAMA_LSA_RESIDENT=auto: compute buffer bytes a memory-check pass (no_alloc context) measured for a device (largest

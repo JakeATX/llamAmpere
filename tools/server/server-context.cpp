@@ -3520,9 +3520,22 @@ public:
     int replica_id     = -1; // >= 0 in multi-replica mode
     int slot_id_offset = 0;
 
-    server_state_callback_t      callback_state      = [](server_state, json) -> void {};
-    server_slot_state_callback_t callback_slot_state;
-    server_ram_cache_callback_t  callback_ram_cache;
+    server_state_callback_t         callback_state      = [](server_state, json) -> void {};
+    server_slot_state_callback_t    callback_slot_state;
+    server_slot_contexts_callback_t callback_slot_contexts;
+    server_ram_cache_callback_t     callback_ram_cache;
+
+    void emit_slot_contexts() const {
+        if (!callback_slot_contexts) {
+            return;
+        }
+        std::vector<int32_t> ctxs;
+        ctxs.reserve(slots.size());
+        for (const auto & s : slots) {
+            ctxs.push_back(s.n_ctx);
+        }
+        callback_slot_contexts(replica_id, ctxs);
+    }
 
     server_context_impl() {
         mtmd_helper_log_set(common_log_default_callback, nullptr);
@@ -3951,16 +3964,23 @@ private:
         auto add_type = [&](const char * name, ggml_type t) {
             add(name, t == GGML_TYPE_COUNT ? std::string("unset") : std::string(ggml_type_name(t)));
         };
+        bool any_sj_active = false;
         auto add_kv = [&](const char * pfx, const common_params & p) {
             const std::string s(pfx);
+            const bool sj_on = p.sj_kvarn_bits_k > 0 || p.sj_kvarn_bits_v > 0;
+            any_sj_active = any_sj_active || sj_on;
             add_type((s + "ctk").c_str(), p.cache_type_k);
             add_type((s + "ctv").c_str(), p.cache_type_v);
             add_type((s + "cts").c_str(), p.cache_type_s);
+            // When SJ-KVaRN is disabled, emit the legacy inactive defaults (preserving 0 on inactive drafts) so ordinary non-SJ caches keep identical keys
+            const uint32_t  eff_tail_max = sj_on ? p.sj_kvarn_tail_max     : (p.sj_kvarn_tail_max == 0 ? 0u : 8192u);
+            const ggml_type eff_staging  = sj_on ? p.sj_kvarn_staging_type : GGML_TYPE_TQ6_0;
+            const ggml_type eff_sink     = sj_on ? p.sj_kvarn_sink_type    : GGML_TYPE_F16;
             add((s + "sjkvarn").c_str(), string_format("%u/%u,tail=%u,sink=%u,tailmax=%u,edge=%u:%u/%u,flush=%u",
-                    p.sj_kvarn_bits_k, p.sj_kvarn_bits_v, p.sj_kvarn_tail, p.sj_kvarn_sink, p.sj_kvarn_tail_max,
+                    p.sj_kvarn_bits_k, p.sj_kvarn_bits_v, p.sj_kvarn_tail, p.sj_kvarn_sink, eff_tail_max,
                     p.sj_kvarn_edge_layers, p.sj_kvarn_edge_bits_k, p.sj_kvarn_edge_bits_v, p.sj_kvarn_flush_chunk));
-            add_type((s + "sjstage").c_str(), p.sj_kvarn_staging_type);
-            add_type((s + "sjsink").c_str(),  p.sj_kvarn_sink_type);
+            add_type((s + "sjstage").c_str(), eff_staging);
+            add_type((s + "sjsink").c_str(),  eff_sink);
             add_type((s + "sjbody").c_str(),  p.sj_kvarn_body_type);
         };
 
@@ -4066,6 +4086,20 @@ private:
         for (const char * name : env_names) {
             if (const char * v = getenv(name)) {
                 add(name, v);
+            }
+        }
+        // Effective SJ-KVaRN sealer iterations: emit only when SJ-KVaRN is active and != legacy 16
+        if (any_sj_active) {
+            int seal_iters = 4;
+            if (const char * e = getenv("LLAMA_SJ_KVARN_SEAL_ITERS"); e && e[0] != '\0') {
+                char * end = nullptr;
+                const long v = strtol(e, &end, 10);
+                if (end != e && *end == '\0' && v >= 1 && v <= 64) {
+                    seal_iters = (int) v;
+                }
+            }
+            if (seal_iters != 16) {
+                add("sj_kvarn_seal_iters", std::to_string(seal_iters));
             }
         }
         if (getenv("TURBO_INNERQ")) {
@@ -5263,6 +5297,9 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                if (slot_ctx_share_budget > 0) {
+                    slot_ctx_share_update();
+                }
                 if (callback_slot_state) {
                     if (server_slot * s = get_slot_by_id(id_slot)) {
                         const llama_tokens toks = s->prompt.tokens.get_text_tokens();
@@ -5840,6 +5877,7 @@ private:
                 big->id, own.n_ctx, big->n_ctx, own.prompt.n_tokens(), big->prompt.n_tokens());
         std::swap(own.n_ctx, big->n_ctx);
         std::swap(own.n_ctx_cap, big->n_ctx_cap);
+        emit_slot_contexts();
         return true;
     }
 
@@ -10085,6 +10123,7 @@ private:
             }
             lru->prompt_clear();
         }
+        bool ctx_changed = false;
         for (auto & s : slots) {
             if (!s.ctx_shared) {
                 continue;
@@ -10099,8 +10138,14 @@ private:
                 others += std::max<int64_t>(idle, 0);
             }
             const int64_t cap = std::clamp<int64_t>(slot_ctx_share_budget - others, 0, n_ctx_slot());
+            if (s.n_ctx != (int32_t) cap) {
+                ctx_changed = true;
+            }
             s.n_ctx     = (int32_t) cap;
             s.n_ctx_cap = (int32_t) cap;
+        }
+        if (ctx_changed) {
+            emit_slot_contexts();
         }
     }
 
@@ -12740,6 +12785,7 @@ private:
                     return;
                 }
                 if (first != h->done) {
+                    SRV_ERR("ubatch handoff out-of-order (first = %d, count = %d, done = %d)\n", first, count, h->done);
                     h->failed = true;
                     return;
                 }
@@ -12754,6 +12800,7 @@ private:
                         h->phase_set = true;
                     }
                     if (!common_speculative_process_range(h->spec, *h->view, first, count)) {
+                        SRV_ERR("ubatch handoff process_range failed (first = %d, count = %d, done = %d)\n", first, count, h->done);
                         h->failed = true;
                         return;
                     }
@@ -15185,6 +15232,10 @@ void server_context::set_replica_info(int replica_id, int slot_id_offset) {
 
 void server_context::set_slot_state_callback(server_slot_state_callback_t callback) {
     impl->callback_slot_state = std::move(callback);
+}
+
+void server_context::set_slot_contexts_callback(server_slot_contexts_callback_t callback) {
+    impl->callback_slot_contexts = std::move(callback);
 }
 
 void server_context::set_ram_cache_callback(server_ram_cache_callback_t callback) {

@@ -1546,13 +1546,27 @@ struct cmd_params_instance {
             cparams.sj_kvarn_bits_v = bv;
             if (tail > 0) {
                 cparams.sj_kvarn_tail = tail;
+                if (cparams.sj_kvarn_tail_max != 0 && cparams.sj_kvarn_tail_max < tail) {
+                    cparams.sj_kvarn_tail_max = tail;
+                }
             }
             cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-            // SJTAIL: Gemma 4 tail q8_0 (sink inherits), as common_init_result; LLAMA_SJKVARN_GEMMA_Q8TAIL=0 = tq6_0.
-            // SJKV128: Nanbeige ring q8_0 (sink follows); LLAMA_SJKVARN_NANBEIGE_Q8RING=0 = tq6_0
-            if (common_sjkvarn_gemma_q8tail(model) || common_sjkvarn_nanbeige_q8ring(model)) {
-                cparams.sj_kvarn_staging_type = GGML_TYPE_Q8_0;
-                cparams.sj_kvarn_sink_type    = GGML_TYPE_COUNT;
+            // SJTAIL / SJKV128: Gemma 4 and Nanbeige arch-specific rollback switches still restore TQ6 + F16 sink
+            const std::string arch = common_arch_of_model(model);
+            const auto env_off = [](const char * name) {
+                const char * v = getenv(name);
+                if (!v || !*v) return false;
+                std::string s(v);
+                std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                return s == "0" || s == "false" || s == "off" || s == "no";
+            };
+            if ((arch == "gemma4" && env_off("LLAMA_SJKVARN_GEMMA_Q8TAIL")) ||
+                (arch == "nanbeige" && env_off("LLAMA_SJKVARN_NANBEIGE_Q8RING"))) {
+                cparams.sj_kvarn_staging_type = GGML_TYPE_TQ6_0;
+                cparams.sj_kvarn_sink_type    = GGML_TYPE_F16;
+                if (cparams.sj_kvarn_tail_max != 0) {
+                    cparams.sj_kvarn_tail_max = std::max<uint32_t>(8192, cparams.sj_kvarn_tail);
+                }
             }
         }
         cparams.embeddings      = embeddings;

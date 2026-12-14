@@ -1,5 +1,5 @@
 #pragma once
-// [SJPF512] D 512 SJ-KVaRN 4/4 prefill expand-once route (fattn-sjkvarn-prefill512.cu), opt-in LLAMA_SJ_PF512=1
+// [SJPF512] D 512 SJ-KVaRN 4/4 prefill expand-once route (fattn-sjkvarn-prefill512.cu), default ON (LLAMA_SJ_PF512=0 = off)
 #include "common.cuh"
 
 bool   ggml_cuda_sj_pf512_enabled();

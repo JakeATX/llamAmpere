@@ -25,6 +25,10 @@ using server_ram_cache_callback_t = std::function<void(
         int /* replica_id */,
         const llama_tokens & /* prompt_tokens */)>;
 
+using server_slot_contexts_callback_t = std::function<void(
+        int /* replica_id */,
+        const std::vector<int32_t> & /* slot_n_ctx */)>;
+
 struct server_replica_lease {
     int replica_id = -1;
     virtual ~server_replica_lease() = default;
@@ -143,6 +147,7 @@ struct server_context {
     // multi-replica hooks (replica_id = -1 disables offset/callbacks in single-instance mode)
     void set_replica_info(int replica_id, int slot_id_offset);
     void set_slot_state_callback(server_slot_state_callback_t callback);
+    void set_slot_contexts_callback(server_slot_contexts_callback_t callback);
     void set_ram_cache_callback(server_ram_cache_callback_t callback);
 
     int get_replica_id() const;

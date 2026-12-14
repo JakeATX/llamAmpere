@@ -554,13 +554,11 @@ static size_t ggml_backend_meta_buffer_type_get_alloc_size_n(ggml_backend_buffer
 }
 
 static bool ggml_backend_meta_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
-    const size_t n_simple_bufts = ggml_backend_meta_buft_n_bufts(buft);
-    for (size_t i = 0; i < n_simple_bufts; i++) {
-        if (!ggml_backend_buft_is_host(ggml_backend_meta_buft_simple_buft(buft, i))) {
-            return false;
-        }
-    }
-    return true;
+    // A meta buffer spans multiple simple buffers and never exposes a directly dereferenceable
+    // host tensor->data pointer (get_base returns a synthetic meta address). Returning true would
+    // cause ggml_backend_tensor_copy() and host-view checks to dereference or misclassify meta tensors.
+    GGML_UNUSED(buft);
+    return false;
 }
 
 static const struct ggml_backend_buffer_type_i ggml_backend_meta_buffer_type_iface = {
@@ -700,6 +698,10 @@ struct ggml_backend_meta_simple_tensor_container {
 // points at may then be gone, so the plan cache (GGML_META_PLAN_CACHE) drops every cached plan when it sees a new value
 static std::atomic<uint64_t> g_ggml_meta_stc_reset_gen{0};
 
+// Bumped whenever a meta buffer is freed so cached whole-window CUDA graphs cannot retain
+// stale device pointers into freed sub-buffers (benign stc_compute rotations do not free device memory).
+static std::atomic<uint64_t> g_ggml_meta_buf_free_gen{0};
+
 struct ggml_backend_meta_buffer_context {
     // FIXME
     // Most tensors can simply be stored statically in their own buffer.
@@ -756,6 +758,7 @@ struct ggml_backend_meta_buffer_context {
 
 static void ggml_backend_meta_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
+    g_ggml_meta_buf_free_gen.fetch_add(1, std::memory_order_acq_rel);
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
     delete buf_ctx;
 }
@@ -2055,7 +2058,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 }
 
 static bool ggml_backend_meta_is_host_view(const struct ggml_tensor * tensor) {
-    return ggml_is_view(tensor) && ggml_backend_buffer_is_host(tensor->view_src->buffer);
+    return ggml_is_view(tensor) && !ggml_backend_buffer_is_meta(tensor->view_src->buffer) &&
+           ggml_backend_buffer_is_host(tensor->view_src->buffer);
 }
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync) {
@@ -3074,6 +3078,7 @@ struct ggml_backend_meta_context {
         ggml_cgraph * cgraph_tail = nullptr;
         int           fuse_skip   = 0;
         ggml_tensor * ar_next_mm  = nullptr; // opt-in (GGML_CUDA_AR_L2PF=1): first dense MUL_MAT in next subgraph for L2 pre-warm
+        bool          has_compute = true;    // false when every node in cgraph_main is empty or has COMPUTE cleared (e.g. other card's DP chunk)
 
         std::vector<ggml_cgraph *> cgraphs_aux;
     };
@@ -4052,7 +4057,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                         }
                     }
 
-                    if (next->view_src != nullptr && next->view_src->op == GGML_OP_NONE && ggml_backend_buffer_is_host(next->view_src->buffer)) {
+                    if (next->view_src != nullptr && next->view_src->op == GGML_OP_NONE &&
+                            !ggml_backend_buffer_is_meta(next->view_src->buffer) &&
+                            ggml_backend_buffer_is_host(next->view_src->buffer)) {
                         continue;
                     }
                     if (n_backends > 1 && ggml_backend_meta_is_gather_mul_mat(next)) {
@@ -4098,7 +4105,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
-                const bool is_host_view = node->view_src != nullptr && node->view_src->op == GGML_OP_NONE && ggml_backend_buffer_is_host(node->view_src->buffer);
+                const bool is_host_view = node->view_src != nullptr && node->view_src->op == GGML_OP_NONE &&
+                        !ggml_backend_buffer_is_meta(node->view_src->buffer) &&
+                        ggml_backend_buffer_is_host(node->view_src->buffer);
                 if (!is_host_view && n_backends > 1 && ggml_backend_meta_is_gather_mul_mat(node)) {
                     GGML_ASSERT(ggml_is_contiguous(node->src[1]));
                     max_gather_size = std::max(max_gather_size, ggml_nbytes(node->src[1]));
@@ -4282,13 +4291,18 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 const size_t i_node_stop = i_graph + 1 < n_subgraphs ? bcj.cgraphs[i_graph + 1].offset : cgraph->n_nodes;
                 cgraph_ij->n_nodes = i_node_stop - i_node_start;
                 ggml_hash_set_reset(&cgraph_ij->visited_hash_set);
+                bool has_compute = false;
                 for (size_t i_node = i_node_start; i_node < i_node_stop; i_node++) {
                     ggml_tensor * node_ij = bcj.nodes[i_node];
+                    if ((node_ij->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && !ggml_op_is_empty(node_ij->op)) {
+                        has_compute = true;
+                    }
                     cgraph_ij->nodes[i_node - i_node_start] = node_ij;
                     const size_t hash_pos_orig = ggml_hash_find(&cgraph->visited_hash_set, cgraph->nodes[i_node]);
                     const size_t hash_pos_ij = ggml_hash_insert(&cgraph_ij->visited_hash_set, node_ij);
                     cgraph_ij->use_counts[hash_pos_ij] = cgraph->use_counts[hash_pos_orig];
                 }
+                bcj.cgraphs[i_graph].has_compute = has_compute;
                 cgraph_ij->uid = ggml_graph_next_uid();
             }
         }
@@ -4682,6 +4696,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 if (cgraph_ij->n_nodes == 0) {
                     continue;
                 }
+                if (!skip_first && !pre_gather && !backend_ctx->subgraphs[i].post_allreduce && !bcj.cgraphs[i].has_compute) {
+                    continue;
+                }
                 ggml_tensor * mm_node    = nullptr;
                 ggml_tensor * saved_src1 = nullptr;
                 if (pre_gather) {
@@ -4864,7 +4881,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             backend_ctx->wg_pre_gather.data(),
             backend_ctx->wg_fuse_skip.data(),
             n_sg,
-            g_ggml_meta_stc_reset_gen.load(std::memory_order_relaxed),
+            g_ggml_meta_buf_free_gen.load(std::memory_order_acquire),
             backend_ctx->plan_epoch,
             backend_ctx->plan_build_gen,
             thunk,

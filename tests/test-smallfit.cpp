@@ -98,12 +98,12 @@ int main() {
     CHECK(common_kvgpu_auto_size_margin_bytes(1024*MiB, 4, 2048000) == 1536*MiB);
     set_env("LLAMA_KVGPU_AUTO_MARGIN_MIB", nullptr);
 
-    // Default drafter KV budget ladders (24 GB+: 250K/300K/350K/400K; small cards <16 GB: 64K/96K/128K/160K)
+    // Default drafter KV budget ladders (24 GB+: 1..3u=250/300/350K/np, 4+u=192K/np; small cards <16 GB: 64K/96K/128K/160K)
     CHECK(common_default_draft_window_cap(1, false) == 249856);
     CHECK(common_default_draft_window_cap(2, false) == 149504);
     CHECK(common_default_draft_window_cap(3, false) == 116736);
-    CHECK(common_default_draft_window_cap(4, false) == 100352);
-    CHECK(common_default_draft_window_cap(8, false) == 50176);
+    CHECK(common_default_draft_window_cap(4, false) == 49152);
+    CHECK(common_default_draft_window_cap(8, false) == 24576);
     CHECK(common_default_draft_window_cap(1, true)  == 65536);
     CHECK(common_default_draft_window_cap(2, true)  == 49152);
     CHECK(common_default_draft_window_cap(3, true)  == 43008);

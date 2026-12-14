@@ -173,8 +173,16 @@ def test_symmetric_slot_ctx_matches_unset():
     assert outs[0] == outs[1]
 
 
+def test_slot_ctx_auto_enables_kv_unified():
+    server.kv_unified = False
+    server.start()
+    res = server.make_request("GET", "/props")
+    assert res.status_code == 200
+    assert res.body["slot_n_ctx"] == CAPS
+
+
 @pytest.mark.parametrize("bad", [
-    {"kv_unified": False},
+    {"kv_unified": False, "no_kv_unified": True},
     {"slot_ctx": "1024,512"},
     {"n_ctx": 1024},
 ])

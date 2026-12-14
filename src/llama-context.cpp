@@ -4085,6 +4085,15 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
     int64_t hc_n_hot = 0;
     int     hc_mode  = 0;
     const bool hc_active = use_compact && llama_hotcold_head_map_rows(head, nullptr, 0, nullptr, &hc_n_hot, &hc_mode);
+    if (use_compact) {
+        using head2_reg_fn = bool (*)(const ggml_tensor *);
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+        head2_reg_fn is_h2 = reg ? (head2_reg_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_head2_is_registered") : nullptr;
+        if (is_h2 != nullptr && is_h2(head)) {
+            LLAMA_LOG_WARN("%s: [HEAD2] output head is relaid out into bit planes; compact draft head disabled (using direct MUL_MAT_ID)\n", __func__);
+            use_compact = false;
+        }
+    }
     std::vector<int32_t> hc_phys_ids;
     if (hc_active) {
         hc_phys_ids.resize((size_t) n_sel);
@@ -18236,6 +18245,8 @@ size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * ds
     if (!slot->ev || !gpu_be) {
         return 0;
     }
+    // [HYDRA] keep mirrored-read routing to seq_id's owning card alive across writer lifetime / deferred copies
+    llama_hydra_read_dev_guard hydra_read_guard(llama_hydra_active(model) ? seq_id : -1);
     llama_io_write_async io((uint8_t *) ggml_backend_buffer_get_base(slot->buf), size, backend_of,
             [this]() { ggml_backend_sched_synchronize(sched.get()); });
     try {
@@ -18287,6 +18298,8 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
         return capture.blob_size();
     }
 
+    // [HYDRA] keep mirrored-read routing to seq_id's owning card alive across io_dev->finish() and ~llama_io_write_host()
+    llama_hydra_read_dev_guard hydra_read_guard(llama_hydra_active(model) ? seq_id : -1);
     llama_io_write_device * io_dev = nullptr;
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
@@ -18887,6 +18900,8 @@ size_t llama_context::state_seq_save_file(llama_seq_id        seq_id,
     file.write_raw(tokens, sizeof(llama_token) * n_token_count);
 
     // save the context state using stream saving
+    // [HYDRA] keep mirrored-read routing to seq_id's owning card alive across writer lifetime
+    llama_hydra_read_dev_guard hydra_read_guard(llama_hydra_active(model) ? seq_id : -1);
     llama_io_write_file io(&file);
     state_seq_write_data(io, seq_id, flags);
 
@@ -19384,7 +19399,20 @@ void llama_context::opt_epoch(ggml_opt_dataset_t      dataset,
 // interface implementation
 //
 
+static bool llama_sjkvarn_q8_staging_off() {
+    const char * v = getenv("LLAMA_SJKVARN_Q8_STAGING");
+    if (!v || v[0] == '\0') {
+        return false;
+    }
+    std::string s(v);
+    for (char & c : s) {
+        c = (char) std::tolower((unsigned char) c);
+    }
+    return s == "0" || s == "false" || s == "off" || s == "no";
+}
+
 llama_context_params llama_context_default_params() {
+    const bool q8_staging = !llama_sjkvarn_q8_staging_off();
     llama_context_params result = {
         /*.n_ctx                       =*/ 512,
         /*.n_batch                     =*/ 2048,
@@ -19429,9 +19457,9 @@ llama_context_params llama_context_default_params() {
         /*.sj_kvarn_tail                  =*/ 4096,
         /*.sj_kvarn_sink                  =*/ 128,
         /*.sj_kvarn_body_type             =*/ GGML_TYPE_F32,
-        /*.sj_kvarn_sink_type             =*/ GGML_TYPE_F16,
-        /*.sj_kvarn_staging_type          =*/ GGML_TYPE_TQ6_0,
-        /*.sj_kvarn_tail_max              =*/ 8192,
+        /*.sj_kvarn_sink_type             =*/ q8_staging ? GGML_TYPE_COUNT : GGML_TYPE_F16,
+        /*.sj_kvarn_staging_type          =*/ q8_staging ? GGML_TYPE_Q8_0  : GGML_TYPE_TQ6_0,
+        /*.sj_kvarn_tail_max              =*/ q8_staging ? 4864u           : 8192u,
         /*.sj_kvarn_edge_layers           =*/ 0,
         /*.sj_kvarn_edge_bits_k           =*/ 4,
         /*.sj_kvarn_edge_bits_v           =*/ 4,

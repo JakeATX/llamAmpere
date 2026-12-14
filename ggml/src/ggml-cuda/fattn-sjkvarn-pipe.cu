@@ -816,6 +816,9 @@ static int ggml_cuda_fattn_sj_kvarn_pipe_mask() {
 }
 
 bool ggml_cuda_fattn_sj_kvarn_pipe_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool rot) {
+    if (ggml_cuda_fattn_sj_live_records != nullptr) {
+        return false;
+    }
     const int lev = ggml_cuda_fattn_sj_kvarn_pipe_mask();
     if (lev < 0) {
         return false;

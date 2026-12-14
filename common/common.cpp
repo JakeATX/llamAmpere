@@ -1566,12 +1566,18 @@ int common_default_draft_window_cap(int n_parallel, bool small_card) {
         const int aligned = ((total_budget / np) / 1024) * 1024;
         return std::max(4096, aligned);
     }
-    // 24 GB+ cards: 250K / 300K / 350K / 400K total for 1 / 2 / 3 / 4+ users,
-    // split evenly per user (249856 / 149504 / 116736 / 100352 / 400K/np), 1u <= 256K, floor 4096.
-    const int total_budget = np == 1 ? 250000 : (np == 2 ? 300000 : (np == 3 ? 350000 : 400000));
-    const int aligned = ((total_budget / np + 512) / 1024) * 1024;
-    const int capped  = np == 1 ? std::min(aligned, 256000) : aligned;
-    return std::max(4096, capped);
+    // 24 GB+ cards: 1u..3u keep 250K / 300K / 350K total (249856 / 149504 / 116736 per user)
+    // so 100K prompts stay unclipped for MTP acceptance; 4+u cap at 192K/np (49152 at 4u, 24576 at 8u, floor 4096)
+    // based on 3-seed depth sweeps (401.2 vs 371.2 tok/s at 4u 100K without starvation).
+    // Kill switch: LLAMA_DRAFT_WINDOW_CAP=off keeps full slot context (or =N sets an explicit cap).
+    if (np <= 3) {
+        const int total_budget = np == 1 ? 250000 : (np == 2 ? 300000 : 350000);
+        const int aligned = ((total_budget / np + 512) / 1024) * 1024;
+        const int capped  = np == 1 ? std::min(aligned, 256000) : aligned;
+        return std::max(4096, capped);
+    }
+    const int aligned = ((196608 / np) / 1024) * 1024;
+    return std::max(4096, aligned);
 }
 
 bool common_is_small_card_preset_or_gpu(const common_params & params) {
@@ -2370,6 +2376,60 @@ bool common_fit_probe_single_gpu_replica(const common_params & params_in) {
     return false;
 }
 
+static void common_apply_qwen4_mtp_draft_cap(
+        common_params & params,
+        const llama_context_params & cparams,
+        const common_gguf_info & info,
+        bool allow_ladder) {
+    const bool has_draft = params.speculative.has_dft();
+    const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() ||
+                           std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params.speculative.types.end();
+    const bool small_card_budget = common_is_small_card_preset_or_gpu(params);
+    const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24") ||
+            string_starts_with(params.card_preset, "16qwen4") ||
+            (small_card_budget && params.speculative.draft.attn_window == 0);
+    if (!card_ok || !spec_mtp || has_draft || params.speculative.draft.attn_window_set ||
+            params.speculative.draft.attn_window_max != 0) {
+        return;
+    }
+    auto lower_env = [](const char * name) {
+        std::string v = common_get_env(name);
+        std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+        return v;
+    };
+    auto is_off = [](const std::string & v) { return v == "off" || v == "0" || v == "false" || v == "no"; };
+    const std::string cap_env = lower_env("LLAMA_DRAFT_WINDOW_CAP");
+    const bool cap_off = is_off(cap_env) || is_off(lower_env("LLAMA_PRESET_MU_WIN0"));
+    const int np = std::max(1, params.n_parallel);
+    const uint32_t eff_ctx = cparams.n_ctx > 0 ? cparams.n_ctx : info.n_ctx_train;
+    const int n_slot = eff_ctx > 0 ? (int) (eff_ctx / (params.kv_unified ? 1 : np)) : 0;
+    // Apply the default drafter KV budget cap on non-DSJ MTP heads (e.g. qwen4exp at -np 1 where arg.cpp
+    // left attn_window == 0 because the trunk uses SJ-KVaRN while the QSA MTP drafter uses tq5_0/turbo4).
+    // Never assign a window or step-down ladder when SJ-KVaRN drafting is explicitly requested (incompatible).
+    if (!cap_off && !params.speculative.draft.sj_kvarn && params.speculative.draft.attn_window == 0 &&
+            info.arch == "qwen4exp" && n_slot > 0) {
+        const bool cap_default = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes";
+        const int default_cap  = common_default_draft_window_cap(np, small_card_budget);
+        const int cap = cap_default ? default_cap : std::max(0, std::atoi(cap_env.c_str()));
+        if (cap > 0 && n_slot > cap) {
+            params.speculative.draft.attn_window = cap;
+            COM_INF("draft window 0 -> %d (qwen4exp MTP default %s budget cap for -np %d, slot ctx %d; LLAMA_DRAFT_WINDOW_CAP=off keeps 0)\n",
+                    cap, small_card_budget ? "small-card" : "24GB+", np, n_slot);
+        }
+    }
+    if (allow_ladder && !cap_off && !params.speculative.draft.sj_kvarn && params.draft_window_ladder.empty() && n_slot > 4096) {
+        const int eff_w = params.speculative.draft.attn_window > 0
+                ? std::min(params.speculative.draft.attn_window, n_slot) : n_slot;
+        for (int w : {65536, 16384, 4096}) {
+            if (w < eff_w) {
+                params.draft_window_ladder.push_back(w);
+            }
+        }
+    }
+}
+
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams, bool * verify_compact_fit_safe,
         size_t * verified_free_min_out, bool * auto_dflash2_fit_ok_out, bool * force_moe_arena_off_out) {
     std::lock_guard<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
@@ -2522,43 +2582,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         // The DRAFTCAP ladder below keeps the choice made here.
         // fork (ELASTICMEM): a fit may step the shared KV pool boot share down (LLAMA_ELASTIC_KV_MU_PCT) instead of the context;
         // the pre-fit value is restored with the rest of the pre-fit state and the share is part of the KVGPU outcome compare
-        const bool small_card_budget = common_is_small_card_preset_or_gpu(params);
-        const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24") ||
-                (small_card_budget && params.speculative.draft.attn_window == 0);
-        if (card_ok && spec_mtp && !has_draft && !params.speculative.draft.attn_window_set &&
-                params.speculative.draft.attn_window_max == 0) {
-            auto lower_env = [](const char * name) {
-                std::string v = common_get_env(name);
-                std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
-                return v;
-            };
-            auto is_off = [](const std::string & v) { return v == "off" || v == "0" || v == "false" || v == "no"; };
-            const std::string cap_env = lower_env("LLAMA_DRAFT_WINDOW_CAP");
-            const bool cap_off = is_off(cap_env) || is_off(lower_env("LLAMA_PRESET_MU_WIN0"));
-            const int np = std::max(1, params.n_parallel);
-            const int n_slot = cparams.n_ctx > 0 ? (int) (cparams.n_ctx / (params.kv_unified ? 1 : np)) : 0;
-            // Apply the default drafter KV budget cap on non-DSJ MTP heads (e.g. qwen4exp at -np 1 where arg.cpp
-            // left attn_window == 0 because the trunk uses SJ-KVaRN while the QSA MTP drafter uses tq5_0/turbo4).
-            if (!cap_off && params.speculative.draft.attn_window == 0 && kvgpu_info.arch == "qwen4exp" && n_slot > 0) {
-                const bool cap_default = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes";
-                const int default_cap  = common_default_draft_window_cap(np, small_card_budget);
-                const int cap = cap_default ? default_cap : std::max(0, std::atoi(cap_env.c_str()));
-                if (cap > 0 && n_slot > cap) {
-                    params.speculative.draft.attn_window = cap;
-                    COM_INF("draft window 0 -> %d (qwen4exp MTP default %s budget cap for -np %d, slot ctx %d; LLAMA_DRAFT_WINDOW_CAP=off keeps 0)\n",
-                            cap, small_card_budget ? "small-card" : "24GB+", np, n_slot);
-                }
-            }
-            if (!cap_off && params.draft_window_ladder.empty() && n_slot > 4096) {
-                const int eff_w = params.speculative.draft.attn_window > 0
-                        ? std::min(params.speculative.draft.attn_window, n_slot) : n_slot;
-                for (int w : {65536, 16384, 4096}) {
-                    if (w < eff_w) {
-                        params.draft_window_ladder.push_back(w);
-                    }
-                }
-            }
-        }
+        common_apply_qwen4_mtp_draft_cap(params, cparams, kvgpu_info, /*allow_ladder=*/true);
         const bool has_draft_ladder = !params.draft_window_ladder.empty() && (has_draft || spec_mtp);
         const char * kvgpu_env = std::getenv("LLAMA_KVGPU_AUTO");
         const bool kvgpu_clock_ok = cparams.n_seq_max <= 1 || common_qsa_clock_multi_stream_ok(cparams, kvgpu_info);
@@ -2882,9 +2906,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             }
         }
     } else {
+        const common_gguf_info info = params.model.path.empty() ? common_gguf_info{} : common_get_gguf_info(params.model.path);
+        common_apply_qwen4_mtp_draft_cap(params, cparams, info, /*allow_ladder=*/false);
         if (!params.kv_gpu_tokens_set && cparams.n_seq_max > 1 && cparams.kv_gpu_tokens == 0 && cparams.n_ctx == 0 &&
                 common_has_cuda_qsa_gpu(params)) {
-            const common_gguf_info info = params.model.path.empty() ? common_gguf_info{} : common_get_gguf_info(params.model.path);
             if (common_qsa_clock_multi_stream_ok(cparams, info)) {
                 const uint32_t def_tok = std::max<uint32_t>(32768u,
                         common_qsa_clock_min_cells(cparams.sj_kvarn_sink, cparams.sj_kvarn_tail, cparams.sj_kvarn_tail_max, info.indexer_top_k));
@@ -2949,12 +2974,49 @@ void common_sjkvarn_tail_default_apply(common_params & params) {
     if (params.sj_kvarn_bits_k == 0 && params.sj_kvarn_bits_v == 0) {
         return;
     }
+    const bool staging_set = !params.sj_kvarn_tail_from_preset && params.sj_kvarn_staging_type_set;
+    const bool sink_set    = !params.sj_kvarn_tail_from_preset && params.sj_kvarn_sink_type_set;
+    const std::string arch = common_arch_of_model(params.model.path);
+    const bool global_off  = common_sjkvarn_env_off("LLAMA_SJKVARN_Q8_STAGING");
+    const bool gemma_off   = arch == "gemma4" && common_sjkvarn_env_off("LLAMA_SJKVARN_GEMMA_Q8TAIL");
+    const bool nanb_off    = arch == "nanbeige" && common_sjkvarn_env_off("LLAMA_SJKVARN_NANBEIGE_Q8RING");
+    if (global_off || gemma_off || nanb_off) {
+        bool changed = false;
+        if (!staging_set) {
+            if (params.sj_kvarn_staging_type != GGML_TYPE_TQ6_0) {
+                params.sj_kvarn_staging_type = GGML_TYPE_TQ6_0;
+                changed = true;
+            }
+            if (!sink_set && params.sj_kvarn_sink_type != GGML_TYPE_F16) {
+                params.sj_kvarn_sink_type = GGML_TYPE_F16;
+                changed = true;
+            }
+        }
+        if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
+            const uint32_t target_max = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? 8192u : 4864u;
+            const uint32_t wanted = std::max<uint32_t>(target_max, params.sj_kvarn_tail);
+            if (params.sj_kvarn_tail_max != wanted) {
+                params.sj_kvarn_tail_max = wanted;
+                changed = true;
+            }
+        }
+        if (changed) {
+            LOG_INF("SJ-KVaRN staging=%s sink=%s tail_max=%u (%s=0)\n",
+                    ggml_type_name(params.sj_kvarn_staging_type),
+                    params.sj_kvarn_sink_type == GGML_TYPE_F16 ? "f16" : "staging",
+                    params.sj_kvarn_tail_max,
+                    global_off ? "LLAMA_SJKVARN_Q8_STAGING" : gemma_off ? "LLAMA_SJKVARN_GEMMA_Q8TAIL" : "LLAMA_SJKVARN_NANBEIGE_Q8RING");
+        }
+        return;
+    }
+    if (!params.sj_kvarn_tail_max_set && params.sj_kvarn_tail_max != 0) {
+        const uint32_t target_max = params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 ? 8192u : 4864u;
+        params.sj_kvarn_tail_max = std::max<uint32_t>(target_max, params.sj_kvarn_tail);
+    }
     if (params.sj_kvarn_staging_type != GGML_TYPE_TQ6_0) {
         return;
     }
-    const bool user_set = !params.sj_kvarn_tail_from_preset &&
-            (params.sj_kvarn_staging_type_set || params.sj_kvarn_sink_type_set);
-    if (user_set) {
+    if (staging_set || sink_set) {
         return;
     }
     const bool gemma    = common_sjkvarn_gemma_q8tail(params.model.path);

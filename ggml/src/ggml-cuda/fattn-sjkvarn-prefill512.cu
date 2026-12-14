@@ -1,4 +1,4 @@
-// [SJPF512] SJ-KVaRN 4/4 prefill at D 512 (Gemma 4 global layers), opt-in LLAMA_SJ_PF512=1 (default off).
+// [SJPF512] SJ-KVaRN 4/4 prefill at D 512 (Gemma 4 global layers), default ON (LLAMA_SJ_PF512=0 = off).
 // The D 256 expand-once route (fattn-sjkvarn-prefill.cu) does not take D 512, so those nodes ran mma_sj_kvarn<512, 512>,
 // which decodes the 4-bit records again for every query tile. Here each group of KV heads is expanded once per ubatch
 // into f16 K/V scratch (same decode: flash_attn_ext_sj_kvarn_load_tile / fattn_sj_kvarn_ring_pair_warp, so the f16 values
@@ -12,6 +12,7 @@
 #include "fattn-sjkvarn-prefill512.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -20,7 +21,10 @@ static constexpr int SJPF512_D = 512;
 bool ggml_cuda_sj_pf512_enabled() {
     static const bool on = [] {
         const char * v = getenv("LLAMA_SJ_PF512");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
+        if (!v || v[0] == '\0') {
+            return true;
+        }
+        return atoi(v) != 0;
     }();
     return on;
 }
@@ -193,9 +197,8 @@ bool ggml_cuda_flash_attn_ext_sj_pf512(ggml_backend_cuda_context & ctx, ggml_ten
         return false;
     }
     GGML_ASSERT(!ggml_cuda_fattn_sj_kvarn_rot(dst)); // fattn.cu runs a fused rotation in separate passes before this
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_INFO("SJPF512 engaged: D512 SJ-KVaRN prefill expand-once (%d KV heads per group)\n", plan.heads_per_group);
     }
     const ggml_tensor * Q = dst->src[0];

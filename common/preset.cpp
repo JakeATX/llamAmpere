@@ -47,9 +47,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 {"--spec-draft-n-max", "4"}, {"--spec-draft-p-min", "0"},
                 {"--spec-draft-vocab-map", "auto:65536"}, {"--spec-draft-window", "2048"},
                 {"--spec-draft-type-k", "q8_0"}, {"--spec-draft-type-v", "q8_0"},
-                {"--sjkvarn-sink", "128"}, {"--sjkvarn-sink-type", "f16"},
-                {"--sjkvarn-staging-type", "tq6_0"}, {"--sjkvarn-tail", "4096"},
-                {"--sjkvarn-tail-max", "8192"},
+                {"--sjkvarn-sink", "128"}, {"--sjkvarn-tail", "4096"},
                 // GHFIX-40: projector weights in pinned host RAM, projector still on the GPU (the F16 projector on
                 // the GPU fails the 12dense fit at 196,608; CPU loads but its image turns are 5.4x slower).
                 // Off: --no-mmproj-host-weights or LLAMA_ARG_MMPROJ_HOST_WEIGHTS=0; CPU: --no-mmproj-offload.
@@ -65,10 +63,11 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 {"LLAMA_LSA_BLOCK_TAU", "2"}, {"LLAMA_LSA_SJ_SKIP", "1"},
                 {"LLAMA_LSA_REFINE", "128"}, {"LLAMA_LSA_REFINE_MULT", "2"},
                 {"LLAMA_LSA_SHARED", "1"}, {"LLAMA_LSA_FUSED_SEL", "1"},
-                {"LLAMA_LSA_COMP", "0"}, {"LLAMA_LSA_GRAPH_REUSE", "0"},
+                {"LLAMA_LSA_COMP", "0"},
                 {"GGML_SJKVARN_TILE_SKIP", "1"},
                 {"GGML_CUDA_LSA_RESIDENT_STAGE", "0"}, {"LLAMA_LSA_KEEP_FRAC", "0.195"},
-                {"LLAMA_LSA_REFINE_SH", "1"}
+                {"LLAMA_LSA_REFINE_SH", "1"},
+                {"GGML_CUDA_AIF_STAGED_GEMM", "1"}
             }
         };
         auto medium = small;
@@ -127,7 +126,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 {"LLAMA_RESERVE_VERIFY_ROWS", "7"},
                 {"GGML_ALLOC_GROW_PCT", "1"},
                 {"LLAMA_LSA_FUSED_SEL", "1"}, {"LLAMA_LSA_COMP", "2"},
-                {"LLAMA_LSA_COMP_LB", "1"}, {"LLAMA_LSA_GRAPH_REUSE", "0"},
+                {"LLAMA_LSA_COMP_LB", "1"},
                 // 8dense uses a calibrated 16,384-cell keep budget for 8 GB VRAM; keep flat-keep mode unless overridden.
                 {"LLAMA_LSA_ADAPT", "0"},
                 {"LLAMA_LSA_RESIDENT_MIB", "65.7"}, {"GGML_CUDA_LSA_RESIDENT_STAGE", "128"},
@@ -309,7 +308,9 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         set_ctx(qwen4_10, "262144");
         auto qwen4_12 = qwen4_10;
         qwen4_12.name = "12qwen4";
-        std::vector<common_card_preset> cards {large, large16, medium, small, tiny, ink8, ink10, ink12, ink24, ink24mu4, qwen4_8, qwen4_10, qwen4_12};
+        auto qwen4_16 = qwen4_12;
+        qwen4_16.name = "16qwen4";
+        std::vector<common_card_preset> cards {large, large16, medium, small, tiny, ink8, ink10, ink12, ink24, ink24mu4, qwen4_8, qwen4_10, qwen4_12, qwen4_16};
         // fork (UBALL, Jake 12-03: "make dynamic ub the default path. turned off by flag. we can have model specific peak
         // caps"): every preset runs the dynamic ub ladder from a peak cap (common_init; the boot reserve and fit stay at
         // LLAMA_UB_FIT_ROWS rows, the ladder halves the rows when they do not fit). A row in the arch table
@@ -329,7 +330,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         for (auto & card : cards) {
             const std::string & n = card.name;
             card.ub_cap    = (n == "24dense" || n == "24ink") ? 0 :
-                             (n == "16dense" || n == "8qwen4" || n == "10qwen4" || n == "12qwen4") ? 4096 :
+                             (n == "16dense" || n == "8qwen4" || n == "10qwen4" || n == "12qwen4" || n == "16qwen4") ? 4096 :
                              (n == "10dense" || n == "12ink") ? 2048 :
                              (n == "8ink" || n == "10ink") ? 1024 :
                              (n == "8dense") ? 384 : 512;
@@ -427,7 +428,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
             return profile;
         }
     }
-    throw std::invalid_argument("unknown card preset: expected 24dense, 16dense, 12dense, 10dense, 8dense, 24ink, 24ink-mu4, 12ink, 10ink, 8ink, 12qwen4, 10qwen4, or 8qwen4");
+    throw std::invalid_argument("unknown card preset: expected 24dense, 16dense, 12dense, 10dense, 8dense, 24ink, 24ink-mu4, 12ink, 10ink, 8ink, 16qwen4, 12qwen4, 10qwen4, or 8qwen4");
 }
 
 std::string common_card_preset_multiuser_hint(const std::string & preset) {

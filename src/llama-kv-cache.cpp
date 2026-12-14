@@ -162,6 +162,19 @@ static bool llama_sj_kvarn_fused_rot_switch() {
     return e != nullptr ? atoi(e) != 0 : GGML_SJKVARN_FUSED_ROT != 0;
 }
 
+static int32_t llama_sj_kvarn_seal_iters() {
+    // 4 balancing iterations (LLAMA_SJ_KVARN_SEAL_ITERS=16 restores legacy 16-pass sealer)
+    const char * e = getenv("LLAMA_SJ_KVARN_SEAL_ITERS");
+    if (e && e[0] != '\0') {
+        char * end = nullptr;
+        const long v = strtol(e, &end, 10);
+        if (end != e && *end == '\0' && v >= 1 && v <= 64) {
+            return (int32_t) v;
+        }
+    }
+    return 4;
+}
+
 // INKKV candidate A (opt-in, LLAMA_INKKV_KUNROT=1): K is stored un-rotated (V stays rotated) on a q8_0/f16 staging ring.
 // The 4-bit body then quantizes K in its native per-channel basis (CPU attribution: body attention MSE -29%).
 bool llama_inkkv_kunrot_switch() {
@@ -262,6 +275,20 @@ ggml_type llama_kv_cache_turbo_layer_adaptive_type_v(
         return (il < 2 || il >= n_layer - 2) ? GGML_TYPE_Q8_0 : GGML_TYPE_TURBO2_0;
     }
     return type_v;
+}
+
+static bool llama_buft_is_meta_host(ggml_backend_buffer_type_t buft) {
+    const size_t n_sub = ggml_backend_meta_buft_n_bufts(buft);
+    if (n_sub == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < n_sub; ++i) {
+        ggml_backend_buffer_type_t sbuft = ggml_backend_meta_buft_simple_buft(buft, i);
+        if (sbuft == nullptr || !ggml_backend_buft_is_host(sbuft)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static thread_local bool g_kv_rot_drafter = false;
@@ -1236,11 +1263,38 @@ llama_kv_cache::llama_kv_cache(
             dev_name = ggml_backend_dev_name(dev);
 
             if (k_host_mapped) {
-                // the device reads and writes rows in place; a device without mapping keeps them in plain host memory
+                // the device reads and writes rows in place; a device without mapping keeps them in plain host memory.
+                // Under -sm tensor (meta device), wrap each simple device's mapped pinned host buffer type into a
+                // meta buffer type so raw writes and fused QSA pool updates stay on-device with zero CPU-GPU splits.
+                // Kill switch: LLAMA_QSA_RAW_META=0 restores plain host CPU fallback on meta devices.
                 using mapped_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
-                auto * get_type = reinterpret_cast<mapped_type_fn>(ggml_backend_reg_get_proc_address(
-                    ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_qsa_raw_host_buffer_type"));
-                auto * mapped = get_type ? get_type(dev) : nullptr;
+                ggml_backend_buffer_type_t mapped = nullptr;
+                const size_t n_meta_devs = ggml_backend_meta_dev_n_devs(dev);
+                const char * e_meta_raw  = std::getenv("LLAMA_QSA_RAW_META");
+                const bool allow_meta_raw = (e_meta_raw == nullptr || std::atoi(e_meta_raw) != 0);
+                if (n_meta_devs > 0 && allow_meta_raw) {
+                    std::vector<ggml_backend_buffer_type_t> simple_bufts;
+                    simple_bufts.reserve(n_meta_devs);
+                    bool ok = true;
+                    for (size_t d = 0; d < n_meta_devs; ++d) {
+                        ggml_backend_dev_t sdev = ggml_backend_meta_dev_simple_dev(dev, d);
+                        auto * s_get = sdev ? reinterpret_cast<mapped_type_fn>(ggml_backend_reg_get_proc_address(
+                            ggml_backend_dev_backend_reg(sdev), "ggml_backend_cuda_qsa_raw_host_buffer_type")) : nullptr;
+                        ggml_backend_buffer_type_t sbuft = s_get ? s_get(sdev) : nullptr;
+                        if (!sbuft) {
+                            ok = false;
+                            break;
+                        }
+                        simple_bufts.push_back(sbuft);
+                    }
+                    if (ok) {
+                        mapped = ggml_backend_meta_buffer_type_from_simple(dev, simple_bufts.data(), n_meta_devs);
+                    }
+                } else if (n_meta_devs == 0) {
+                    auto * get_type = reinterpret_cast<mapped_type_fn>(ggml_backend_reg_get_proc_address(
+                        ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_qsa_raw_host_buffer_type"));
+                    mapped = get_type ? get_type(dev) : nullptr;
+                }
                 buft = mapped ? mapped : ggml_backend_cpu_buffer_type();
                 dev_name = ggml_backend_buft_name(buft);
             }
@@ -2439,6 +2493,10 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    if (sj_kvarn.enabled()) {
+        sj_kvarn_seal_iters = llama_sj_kvarn_seal_iters();
+    }
+
     // SJ-KVaRN fused write rotation (#139, GGML_SJKVARN_FUSED_ROT): the TQ6_0 ring/sink write applies the SJ-KVaRN
     // Hadamard itself, so the graph drops its standalone K/V GGML_OP_TURBO_WHT nodes. Needs a backend kernel
     // for the fused SET_ROWS on every device that holds a layer; otherwise the unfused path stays.
@@ -2629,7 +2687,7 @@ llama_kv_cache::llama_kv_cache(
                 auto & c = item.ctx;
                 ggml_backend_dev_t bdev = ggml_backend_buft_get_device(b);
                 if ((bdev == sdev || (is_meta && bdev == dev)) && !ggml_backend_buft_is_host(b) &&
-                        !llama_buft_is_split_body(b)) {
+                        !llama_buft_is_meta_host(b) && !llama_buft_is_split_body(b)) {
                     in.other_bytes += (int64_t) ggml_backend_alloc_ctx_tensors_from_buft_size(c.get(), b);
                 }
             }
@@ -2941,7 +2999,7 @@ llama_kv_cache::llama_kv_cache(
         for (auto & item : alloc_list) {
             auto * buft = item.buft;
             auto & ctx  = item.ctx;
-            if (!ggml_backend_buft_is_meta(buft)) { continue; }
+            if (!ggml_backend_buft_is_meta(buft) || llama_buft_is_meta_host(buft)) { continue; }
             if (llama_buft_is_kv_tier(buft)) {
                 // Dynamic Tiered KV (Meta-wrapped CUDA_KV_Tier_*): charge actual per-card Stage 1 boot-mapped VMM bytes,
                 // not the full logical virtual reservation (mirrors memory_breakdown() no_alloc accounting).
@@ -4872,6 +4930,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
                     if (!t->view_src) ret[ggml_backend_dev_buffer_type(dev)] += device_bytes(buft, t);
                 }
             }
+        } else if (llama_buft_is_meta_host(buft)) {
+            // Host-backed Meta buffer (e.g. Meta(CUDA0_QSA_Raw_Host, CUDA1_QSA_Raw_Host)): consumes 0 VRAM,
+            // only pinned host RAM across its simple devices.
+            const size_t n_sub = ggml_backend_meta_buft_n_bufts(buft);
+            const size_t slice_bytes = ctxs_bufs.no_alloc
+                ? ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft)
+                : ggml_backend_buffer_get_size(buf.get());
+            ret[ggml_backend_cpu_buffer_type()] += n_sub * slice_bytes;
         } else if (ctxs_bufs.no_alloc) {
             GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) == nullptr);
             // fork (ELASTICMEM): in no_alloc mode (fit), count the paged shared elastic record pool at its boot share
@@ -7786,7 +7852,7 @@ ggml_tensor * llama_kv_cache::build_sj_kvarn_seal(ggml_context * ctx, ggml_tenso
     GGML_ASSERT(body != nullptr);
     const int32_t D = (int32_t) hparams.n_embd_head_k(il);
     return ggml_sj_kvarn_seal_dyn(ctx, body, k_store, v_store, desc, D, (int32_t) sj_kvarn.group,
-            (int32_t) layers[ikv].sj_kvarn_bits_k, (int32_t) layers[ikv].sj_kvarn_bits_v, 16, (int32_t) sj_kvarn_n_groups_seal);
+            (int32_t) layers[ikv].sj_kvarn_bits_k, (int32_t) layers[ikv].sj_kvarn_bits_v, sj_kvarn_seal_iters, (int32_t) sj_kvarn_n_groups_seal);
 }
 
 int llama_kv_cache::get_sj_kvarn_layer_tier(int32_t il, uint32_t & bits_k, uint32_t & bits_v) const {
@@ -7846,13 +7912,13 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
     }
     const int64_t started = ggml_time_us();
     const uint32_t original_B = st.B;
-    // fork SEALQ (see below). Opt-in (port, default off): LLAMA_SJ_KVARN_SEAL_QUEUE=1 (or LLAMA_SELFCOMMIT=1 / LLAMA_Q4S_WIN=1 when unset); 0 = base waits.
+    // fork SEALQ (see below). Default ON; LLAMA_SJ_KVARN_SEAL_QUEUE=0 restores synchronous waits.
     const bool seal_queue_env = []() -> bool {
         const char * e = getenv("LLAMA_SJ_KVARN_SEAL_QUEUE");
         if (e && e[0] != '\0') {
             return atoi(e) != 0;
         }
-        return llama_selfcommit_enabled() || llama_q4s_win_enabled();
+        return true;
     }();
     if (!seal_queue_env) {
         // The current batch is already queued for timing, but has not computed yet.
@@ -7902,7 +7968,7 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
                         ? job.desc_full[layer->sj_kvarn_tier]
                         : job.desc[layer->sj_kvarn_tier];
                 auto * seal = ggml_sj_kvarn_seal_dyn(job.ctx.get(), layer->body, layer->k_stream[strm], layer->v_stream[strm], ldesc,
-                    hparams.n_embd_head_k(layer->il), sj_kvarn.group, layer->sj_kvarn_bits_k, layer->sj_kvarn_bits_v, 16, sj_kvarn_n_groups_seal);
+                    hparams.n_embd_head_k(layer->il), sj_kvarn.group, layer->sj_kvarn_bits_k, layer->sj_kvarn_bits_v, sj_kvarn_seal_iters, sj_kvarn_n_groups_seal);
                 if (!ggml_backend_supports_op(job.backend, seal)) { LLAMA_LOG_ERROR("%s: backend %s does not support the seal op (layer %d)\n", __func__, ggml_backend_name(job.backend), layer->il); st.B_pending = st.B; return false; }
                 ggml_build_forward_expand(job.graph, seal);
             }
@@ -7916,7 +7982,7 @@ bool llama_kv_cache::maintain_sj_kvarn_stream(llama_context * lctx, uint32_t str
     // queued and before the next one, so they need no host wait: the descriptors go through the stream-ordered
     // upload ring and the graphs are only queued. The two waits per seal step (scheduler, then the blocking compute)
     // each let the GPU run dry while the host built the next ubatch. Otherwise (other devices, no ring) the batch is
-    // finished first, as before. Unset or LLAMA_SJ_KVARN_SEAL_QUEUE=0 always waits (above, as the base).
+    // finished first, as before. LLAMA_SJ_KVARN_SEAL_QUEUE=0 restores synchronous waits.
     using seal_upload_fn_t = bool (*)(ggml_backend_t, const void *, ggml_tensor *, size_t);
     seal_upload_fn_t seal_upload = nullptr;
     {
@@ -8214,7 +8280,7 @@ bool llama_kv_cache::b1_sj_seal(llama_context * lctx, int32_t il0, int32_t il1) 
             job.desc[0] = ggml_new_tensor_1d(job.ctx.get(), GGML_TYPE_I32, desc_n);
             ggml_set_input(job.desc[0]);
             ggml_tensor * graph_seal = ggml_sj_kvarn_seal_dyn(job.ctx.get(), layer.body, layer.k_stream[strm], layer.v_stream[strm], job.desc[0],
-                hparams.n_embd_head_k(layer.il), sj_kvarn.group, layer.sj_kvarn_bits_k, layer.sj_kvarn_bits_v, 16, sj_kvarn_n_groups_seal);
+                hparams.n_embd_head_k(layer.il), sj_kvarn.group, layer.sj_kvarn_bits_k, layer.sj_kvarn_bits_v, sj_kvarn_seal_iters, sj_kvarn_n_groups_seal);
             if (!ggml_backend_supports_op(job.backend, graph_seal)) {
                 LLAMA_LOG_ERROR("%s: backend %s does not support the seal op (layer %d)\n", __func__, ggml_backend_name(job.backend), layer.il);
                 return false;
@@ -10920,7 +10986,7 @@ struct sj_kvarn_state_field {
 }
 
 static std::vector<sj_kvarn_state_field> sj_kvarn_state_cfg(
-        const llama_sj_kvarn_config & c, ggml_type type_k, ggml_type type_v, bool fused_rot,
+        const llama_sj_kvarn_config & c, ggml_type type_k, ggml_type type_v, bool fused_rot, int32_t seal_iters,
         const size_t rec_bytes[2], uint32_t n_layers_edge, const std::vector<sj_kvarn_state_field> & layer_fields) {
     const bool edge = c.edge_layers > 0;
     std::vector<sj_kvarn_state_field> f = {
@@ -10945,6 +11011,12 @@ static std::vector<sj_kvarn_state_field> sj_kvarn_state_cfg(
         { "n_layers_edge",   n_layers_edge },
     };
     f.insert(f.end(), layer_fields.begin(), layer_fields.end());
+    if (seal_iters != 16) {
+        // omit for legacy 16-pass sealer so older 16-pass saved states restore cleanly under LLAMA_SJ_KVARN_SEAL_ITERS=16;
+        // tag with a reserved negative sentinel so it can never collide with positive trailing fields (e.g. k_domain_unrotated=1)
+        f.push_back({ "seal_iters_tag", -0x5345414cLL });
+        f.push_back({ "seal_iters",     seal_iters });
+    }
     return f;
 }
 
@@ -10958,7 +11030,7 @@ static const char * sj_kvarn_body_name(int64_t body_type) {
 }
 
 std::vector<int64_t> llama_kv_cache::sj_kvarn_swa_state_config() const {
-    const auto cfg = sj_kvarn_state_cfg(sj_kvarn, type_k(), type_v(), sj_kvarn_fused_rot_on,
+    const auto cfg = sj_kvarn_state_cfg(sj_kvarn, type_k(), type_v(), sj_kvarn_fused_rot_on, sj_kvarn_seal_iters,
             sj_kvarn_rec_bytes, sj_kvarn_n_layers_edge, {});
     std::vector<int64_t> values = { 1, n_swa, swa_type, get_size(), (int64_t) layers.size() };
     for (const auto & field : cfg) { values.push_back(field.value); }
@@ -11054,7 +11126,7 @@ void llama_kv_cache::state_write_sj_kvarn(llama_io_write_i & io, llama_seq_id se
             }
         }
     }
-    const auto cfg = sj_kvarn_state_cfg(sj_kvarn, layers[0].k->type, layers[0].v->type, sj_kvarn_fused_rot_on,
+    const auto cfg = sj_kvarn_state_cfg(sj_kvarn, layers[0].k->type, layers[0].v->type, sj_kvarn_fused_rot_on, sj_kvarn_seal_iters,
             sj_kvarn_rec_bytes, sj_kvarn_n_layers_edge, lf);
     const uint32_t n_cfg = cfg.size();
     io.write(&n_cfg, sizeof(n_cfg));
@@ -11234,7 +11306,7 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
             }
         }
     }
-    const auto cfg = sj_kvarn_state_cfg(sj_kvarn, layers[0].k->type, layers[0].v->type, sj_kvarn_fused_rot_on,
+    const auto cfg = sj_kvarn_state_cfg(sj_kvarn, layers[0].k->type, layers[0].v->type, sj_kvarn_fused_rot_on, sj_kvarn_seal_iters,
             sj_kvarn_rec_bytes, sj_kvarn_n_layers_edge, lf);
 
     uint32_t n_cfg = 0;
@@ -11246,13 +11318,14 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
     for (auto & v : saved) {
         io.read(&v, sizeof(v));
     }
-    if (n_cfg != cfg.size() && (n_cfg == cfg.size() + 1 || n_cfg + 1 == cfg.size())) {
-        // one field apart: either the K basis (LLAMA_INKKV_KUNROT adds k_domain_unrotated) or
-        // uniform KV head-split (LLAMA_TSPLIT_SJKV_HEADS / LLAMA_TSPLIT_MTP_SJKV_HEADS adds tsplit_sjkv_heads_local)
+    if (n_cfg != cfg.size() && (n_cfg == cfg.size() + 1 || n_cfg + 1 == cfg.size() || n_cfg == cfg.size() + 2 || n_cfg + 2 == cfg.size())) {
+        // 1-2 fields apart: K basis (LLAMA_INKKV_KUNROT), uniform KV head-split (LLAMA_TSPLIT_SJKV_HEADS),
+        // or sealer iteration count (LLAMA_SJ_KVARN_SEAL_ITERS; legacy 16-pass states omit seal_iters_tag + seal_iters)
         const char * split_flag = sj_kvarn.draft ? "LLAMA_TSPLIT_MTP_SJKV_HEADS" : "LLAMA_TSPLIT_SJKV_HEADS";
-        throw std::runtime_error(std::string("SJ-KVaRN cache: state was saved with a different K basis or head-split layout "
+        throw std::runtime_error(std::string("SJ-KVaRN cache: state was saved with a different K basis, head-split layout, or sealer iteration count "
                 "(LLAMA_INKKV_KUNROT ") + (sj_kvarn_kunrot_on ? "on" : "off") +
-                ", " + split_flag + " " + (sj_kvarn_hkv_local ? "on" : "off") + " here; " + std::to_string(n_cfg) +
+                ", " + split_flag + " " + (sj_kvarn_hkv_local ? "on" : "off") +
+                ", LLAMA_SJ_KVARN_SEAL_ITERS " + std::to_string(sj_kvarn_seal_iters) + " here; " + std::to_string(n_cfg) +
                 " config fields in the state, " + std::to_string(cfg.size()) + " in this cache)");
     }
     if (n_cfg != cfg.size()) {

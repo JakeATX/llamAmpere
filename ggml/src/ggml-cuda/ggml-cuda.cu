@@ -3,6 +3,7 @@
 #include "ggml-cuda-kv-stream-testing.h"
 #include "moe-devsort.cuh"
 #include "q8p.cuh"
+#include "q8p-wide.cuh"
 #include "ggml-impl.h"
 #include "ggml-tree1seq.h"
 #include "ggml-backend-impl.h"
@@ -1119,6 +1120,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 
     void clear_pool() {
         ggml_cuda_set_device(device);
+        bool freed_any = false;
         for (int i = 0; i < MAX_BUFFERS; ++i) {
             ggml_cuda_buffer & b = buffer_pool[i];
             if (b.ptr != nullptr) {
@@ -1126,7 +1128,11 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
                 pool_size -= b.size;
                 b.ptr  = nullptr;
                 b.size = 0;
+                freed_any = true;
             }
+        }
+        if (freed_any) {
+            ggml_cuda_whole_graph_note_device_pool_evict(device);
         }
     }
 
@@ -1219,6 +1225,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(ptr));
         pool_size -= size;
+        ggml_cuda_whole_graph_note_device_pool_evict(device);
     }
 };
 
@@ -3303,6 +3310,11 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
 }
 
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    // cudaFreeHost cannot safely synchronize across devices while a sibling context is capturing a CUDA graph.
+    std::unique_lock<std::mutex> cuda_lock(ggml_cuda_lock);
+    ggml_cuda_lock_cv.wait(cuda_lock, [] {
+        return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0;
+    });
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
@@ -3338,6 +3350,11 @@ static void ggml_backend_cuda_host_reuse_free_buffer(ggml_backend_buffer_t buffe
     static const bool on = [] { std::string v = getenv("GGML_CUDA_HOST_REUSE") ? getenv("GGML_CUDA_HOST_REUSE") : "";
         for (char & c : v) { c = (char) tolower((unsigned char) c); }
         return v != "0" && v != "off" && v != "false"; }();
+    // Wait until no CUDA context on another thread is mid-graph-capture before cudaDeviceSynchronize()/cudaFreeHost().
+    std::unique_lock<std::mutex> cuda_lock(ggml_cuda_lock);
+    ggml_cuda_lock_cv.wait(cuda_lock, [] {
+        return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0;
+    });
     std::lock_guard<std::mutex> lock(g_host_reuse_mu);
     size_t size = buffer->size;
     if (buffer->context == g_host_lent_ptr) { size = g_host_lent_size; g_host_lent_ptr = nullptr; g_host_lent_size = 0; }
@@ -5649,6 +5666,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             ggml_cuda_mul_mat_kq_tc_try(ctx, src0, src1, dst)) {
         return;
     }
+    // [Q8P-WIDE] planar Q8_0 verify widths (9..32): single-launch Ampere FP16 TC or balanced scalar slices (avoids mul_mat_q + stream_k_fixup)
+    if ((route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) && ggml_cuda_q8p_wide_mul_mat(ctx, src0, src1, dst)) {
+        return;
+    }
     // [MUSPEED Q8TC-W32] dense Q8_0 verify widths (9..32) in one launch (before MU-GROUPS so dense rows take one launch while MU-GROUPS handles the LM head)
     if ((route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) && ggml_cuda_q8tc_w32_mul_mat(ctx, src0, src1, dst)) {
         return;
@@ -7332,6 +7353,11 @@ static bool ggml_cuda_borrowed_plan(ggml_backend_cuda_context & ctx, const ggml_
                 if (ggml_cuda_q8_exact_hc_up_supported(node)) {
                     const int64_t n_cnt = std::max<int64_t>(1, node->src[0]->ne[0] / QK8_1);
                     allocs.push_back(size_t(n_cnt) * sizeof(unsigned int));
+                } else if (node->src[0]->ne[2] > 8 && node->src[3] != nullptr && node->src[3]->type == GGML_TYPE_Q8_0) {
+                    // hc-q8-dp4a.cu wide fallback activation quant buffers (worst-case when act_slot < 0).
+                    const int64_t t_stride = 8 * ((node->src[0]->ne[2] + 7) / 8);
+                    allocs.push_back(size_t(8 * t_stride * 8) * sizeof(uint2));
+                    allocs.push_back(size_t(8 * t_stride) * sizeof(float));
                 }
                 break;
             case GGML_OP_DSV4_HC_DOWN: {
@@ -7340,6 +7366,17 @@ static bool ggml_cuda_borrowed_plan(ggml_backend_cuda_context & ctx, const ggml_
                 const int64_t T = node->src[0]->ne[2];
                 if (ggml_cuda_q8_exact_hc_down_supported(node)) {
                     allocs.push_back(size_t(node->src[0]->ne[0] * node->src[0]->ne[1] * T) * sizeof(float));
+                } else if (T > 8 && node->src[2] != nullptr && node->src[2]->type == GGML_TYPE_Q8_0) {
+                    // hc-q8-dp4a.cu wide IMMA2: split-K partials + Xq + Xs (account for up to split_k=32 override).
+                    const int64_t hc_dim     = node->src[0]->ne[0] * node->src[0]->ne[1];
+                    const int64_t n_tiles    = hc_dim >> 8;
+                    const int64_t split_k    = std::min<int64_t>(n_tiles, 32);
+                    const int64_t n_rows     = node->src[2]->ne[1] + ggml_get_op_params_i32(node, 1);
+                    const int64_t n_blks_tot = hc_dim >> 5;
+                    const int64_t t_stride   = 8 * ((T + 7) / 8);
+                    allocs.push_back(size_t(split_k * n_rows * T) * sizeof(float));
+                    allocs.push_back(size_t(n_blks_tot * t_stride * 8) * sizeof(uint2));
+                    allocs.push_back(size_t(n_blks_tot * t_stride) * sizeof(float));
                 } else {
                     const int64_t n_chunks = node->src[0]->ne[0]*node->src[0]->ne[1]/512;
                     const int64_t n_rows   = node->src[2]->ne[1] + ggml_get_op_params_i32(node, 1);
@@ -13897,7 +13934,7 @@ static int ggml_cuda_try_fuse_hc_post_down(ggml_backend_cuda_context & ctx, ggml
     }
     ggml_tensor * hpost = cgraph->nodes[i];
     ggml_tensor * down  = cgraph->nodes[c];
-    if (!ggml_cuda_dsv4_hc_post_down_supported(hpost, down)) {
+    if (!ggml_cuda_dsv4_hc_post_down_supported(hpost, down, &ctx)) {
         return refuse("shapes, types or alignment");
     }
     const auto local = [&](const ggml_tensor * t) {
@@ -14807,10 +14844,14 @@ static int ggml_cuda_try_q4f_q8p_glu(ggml_backend_cuda_context & ctx, ggml_cgrap
     const ggml_tensor * gw   = gate->src[0];
     const ggml_tensor * uw   = up->src[0];
     const ggml_tensor * src1 = gate->src[1];
+    const bool is_q8p_glu = gw != nullptr && uw != nullptr && gw->type == GGML_TYPE_Q8_0 && uw->type == GGML_TYPE_Q8_0 &&
+            ggml_cuda_q4f_q8p_glu_enabled() && ggml_cuda_q8p_active();
+    const bool is_q5k_glu = gw != nullptr && uw != nullptr && gw->type == GGML_TYPE_Q5_K && uw->type == GGML_TYPE_Q5_K &&
+            ggml_cuda_kqtc_q5k_fast_enabled();
+    const int64_t glu_max_t = (is_q8p_glu && ggml_cuda_q8p_wide_enabled()) ? 32 : 8;
     if (gw == nullptr || uw == nullptr || src1 == nullptr ||
-            !((gw->type == GGML_TYPE_Q8_0 && uw->type == GGML_TYPE_Q8_0 && ggml_cuda_q4f_q8p_glu_enabled() && ggml_cuda_q8p_active()) ||
-              (gw->type == GGML_TYPE_Q5_K && uw->type == GGML_TYPE_Q5_K && ggml_cuda_kqtc_q5k_fast_enabled())) ||
-            src1->ne[1] < 2 || src1->ne[1] > 8 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+            !(is_q8p_glu || is_q5k_glu) ||
+            src1->ne[1] < 2 || src1->ne[1] > glu_max_t || src1->ne[2] != 1 || src1->ne[3] != 1) {
         return 0;
     }
     const auto buft = ggml_backend_cuda_buffer_type(ctx.device);
@@ -25331,13 +25372,18 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 if (ok &&
                         gate->op == GGML_OP_MUL_MAT && up->op == GGML_OP_MUL_MAT &&
                         gate->src[0] && up->src[0] &&
-                        ((ggml_cuda_q4f_q8p_glu_enabled() && gate->src[0]->type == GGML_TYPE_Q8_0 && up->src[0]->type == GGML_TYPE_Q8_0) ||
-                         (ggml_cuda_kqtc_q5k_fast_enabled() && gate->src[0]->type == GGML_TYPE_Q5_K && up->src[0]->type == GGML_TYPE_Q5_K)) &&
-                        gate->src[1] == up->src[1] && glu_n >= 2 && glu_n <= 8 &&
+                        gate->src[1] == up->src[1] &&
                         ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU) {
-                    add_alloc_deps(i, i + 2);
-                    i += 2;
-                    continue;
+                    const bool is_q8p_glu_dep = ggml_cuda_q4f_q8p_glu_enabled() && ggml_cuda_q8p_active() &&
+                            gate->src[0]->type == GGML_TYPE_Q8_0 && up->src[0]->type == GGML_TYPE_Q8_0;
+                    const bool is_q5k_glu_dep = ggml_cuda_kqtc_q5k_fast_enabled() &&
+                            gate->src[0]->type == GGML_TYPE_Q5_K && up->src[0]->type == GGML_TYPE_Q5_K;
+                    const int64_t glu_max_n = (is_q8p_glu_dep && ggml_cuda_q8p_wide_enabled()) ? 32 : 8;
+                    if ((is_q8p_glu_dep || is_q5k_glu_dep) && glu_n >= 2 && glu_n <= glu_max_n) {
+                        add_alloc_deps(i, i + 2);
+                        i += 2;
+                        continue;
+                    }
                 }
             }
             // Keep shared src1 and earlier outputs alive across grouped AI8H MUL_MAT launches so outputs never alias.
@@ -26225,7 +26271,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         const auto * src = op->src[i];
         if (src && src->buffer && ggml_backend_buft_is_cuda_qsa_raw_host(src->buffer->buft) &&
             (src->buffer->buft->device != dev || !(ggml_op_is_empty(op->op) ||
-             (i == 0 && (op->op == GGML_OP_GET_ROWS || op->op == GGML_OP_SET_ROWS || op->op == GGML_OP_QSA_POOL_UPDATE))))) {
+             (i == 0 && (op->op == GGML_OP_GET_ROWS || op->op == GGML_OP_QSA_POOL_UPDATE)) ||
+             (i == 2 && op->op == GGML_OP_SET_ROWS)))) {
             return false; // never stream the mapped history: only named rows cross the bus
         }
         if (src && src->buffer && (ggml_cuda_qsa_resident_is_buft(src->buffer->buft) || ggml_cuda_kv_tier_is_buft(src->buffer->buft))) {
@@ -26820,9 +26867,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->type == GGML_TYPE_F32;
         case GGML_OP_DSV4_HC_DOWN:
-            return ggml_cuda_dsv4_hc_down_supported(op);
+            return ggml_cuda_dsv4_hc_down_supported(op, dev_ctx->device);
         case GGML_OP_DSV4_HC_UP:
-            return ggml_cuda_dsv4_hc_up_supported(op);
+            return ggml_cuda_dsv4_hc_up_supported(op, dev_ctx->device);
         case GGML_OP_DSV4_HC_POST:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
@@ -27729,8 +27776,20 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_cuda_whole_graph_capture_count") == 0) {
         return (void *) ggml_cuda_whole_graph_capture_count;
     }
+    if (strcmp(name, "ggml_cuda_whole_graph_exec_update_count") == 0) {
+        return (void *) ggml_cuda_whole_graph_exec_update_count;
+    }
     if (strcmp(name, "ggml_cuda_whole_graph_reset_counts") == 0) {
         return (void *) ggml_cuda_whole_graph_reset_counts;
+    }
+    if (strcmp(name, "ggml_cuda_whole_graph_has_active_graphs") == 0) {
+        return (void *) ggml_cuda_whole_graph_has_active_graphs;
+    }
+    if (strcmp(name, "ggml_cuda_whole_graph_active_graph_count") == 0) {
+        return (void *) ggml_cuda_whole_graph_active_graph_count;
+    }
+    if (strcmp(name, "ggml_cuda_whole_graph_test_inject_fail") == 0) {
+        return (void *) ggml_cuda_whole_graph_test_inject_fail;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
@@ -27948,6 +28007,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             }
             return ggml_cuda_head2_prepare(t, mode, device, top_k, delta, softcap);
         };
+    }
+    if (strcmp(name, "ggml_backend_cuda_head2_release") == 0) {
+        return (void *) ggml_cuda_head2_release;
+    }
+    if (strcmp(name, "ggml_backend_cuda_head2_is_registered") == 0) {
+        return (void *) ggml_cuda_head2_is_registered;
     }
     if (strcmp(name, "ggml_backend_cuda_hotcold_head_prepare") == 0) {
         return (void *) +[](ggml_tensor * t, int mode, int host_device, const int32_t * hot_ids, int64_t n_hot_req,

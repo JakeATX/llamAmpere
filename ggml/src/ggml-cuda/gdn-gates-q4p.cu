@@ -98,10 +98,9 @@ static __device__ __forceinline__ void q4p_q8a16_cvt4(const int q, float * f) {
     f[3] = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7543)) - 8388736.0f;
 }
 
-// Bit-identical to k_q8a16 (q8a16-kern.cuh) + unfused ADD/SOFTPLUS/MUL/SIGMOID (binbcast/unary/chain).
-// One warp (32 lanes) per output row -> 2*nrows CTAs (64 CTAs on Qwen4 vs 22/32 in k_q8a16), 0 SMEM.
-template <int T>
-static __global__ void __launch_bounds__(WARP_SIZE, 2) q4p_gdn_gates_q8a16_kernel(
+// One warp (NWARPS=1, bit-identical to k_q8a16) or 4 warps (NWARPS=4, 4x HBM latency hiding) per output row.
+template <int T, int NWARPS = 1>
+static __global__ void __launch_bounds__(NWARPS * WARP_SIZE, 2) q4p_gdn_gates_q8a16_kernel(
         const block_q8_0 * __restrict__ w_alpha,
         const block_q8_0 * __restrict__ w_beta,
         const float      * __restrict__ y_f32,
@@ -116,10 +115,12 @@ static __global__ void __launch_bounds__(WARP_SIZE, 2) q4p_gdn_gates_q8a16_kerne
         const int                       nrows) {
     static_assert(WARP_SIZE == 32, "gdn-gates-q4p requires 32-lane warps");
     static_assert(T >= 1 && T <= Q4P_GDNG_MAX_T, "gdn-gates-q4p: unsupported T");
+    static_assert(NWARPS == 1 || NWARPS == 4, "gdn-gates-q4p: unsupported NWARPS");
 
     const bool is_beta = (int) blockIdx.x >= nrows;
     const int  row     = is_beta ? (int) blockIdx.x - nrows : (int) blockIdx.x;
     const int  lane    = threadIdx.x;
+    const int  warp    = NWARPS > 1 ? (int) threadIdx.y : 0;
     const int  iq      = lane & 3;
 
     const block_q8_0 * w_row = is_beta
@@ -133,7 +134,7 @@ static __global__ void __launch_bounds__(WARP_SIZE, 2) q4p_gdn_gates_q8a16_kerne
     }
 
 #pragma unroll 2
-    for (int ib = lane >> 2; ib < nb; ib += 8) {
+    for (int ib = warp * 8 + (lane >> 2); ib < nb; ib += 8 * NWARPS) {
         const block_q8_0 * bw = w_row + ib;
         const int   q0 = get_int_b2(bw->qs, 2 * iq + 0);
         const int   q1 = get_int_b2(bw->qs, 2 * iq + 1);
@@ -158,19 +159,39 @@ static __global__ void __launch_bounds__(WARP_SIZE, 2) q4p_gdn_gates_q8a16_kerne
         }
     }
 
-    float val = 0.0f;
+    if constexpr (NWARPS == 1) {
+        float val = 0.0f;
 #pragma unroll
-    for (int t = 0; t < T; ++t) {
-        const float s = warp_reduce_sum<WARP_SIZE>(acc[t]);
-        if (lane == t) {
-            val = s;
+        for (int t = 0; t < T; ++t) {
+            const float s = warp_reduce_sum<WARP_SIZE>(acc[t]);
+            if (lane == t) {
+                val = s;
+            }
         }
+        if (lane >= T) {
+            return;
+        }
+        q4p_gdng_write_epilogue(is_beta, row, lane, nrows, val, dt, a, gate, beta);
+    } else {
+        __shared__ float smem[NWARPS][T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float s = warp_reduce_sum<WARP_SIZE>(acc[t]);
+            if (lane == 0) {
+                smem[warp][t] = s;
+            }
+        }
+        __syncthreads();
+        if (warp != 0 || lane >= T) {
+            return;
+        }
+        float val = smem[0][lane];
+#pragma unroll
+        for (int w = 1; w < NWARPS; ++w) {
+            val += smem[w][lane];
+        }
+        q4p_gdng_write_epilogue(is_beta, row, lane, nrows, val, dt, a, gate, beta);
     }
-    if (lane >= T) {
-        return;
-    }
-
-    q4p_gdng_write_epilogue(is_beta, row, lane, nrows, val, dt, a, gate, beta);
 }
 
 template <int T, int NWARPS, bool USE_Q8_CACHE>
@@ -427,11 +448,23 @@ static void q4p_gdn_gates_launch_q8a16(
         int64_t            stride_row_beta,
         int64_t            stride_col_y_f32,
         int                nrows) {
+    static const int nw_cfg = [] {
+        const char * e = getenv("GGML_CUDA_Q4P_GDNG_A16_NW");
+        if (!e || !*e) return 1;
+        return atoi(e) == 4 ? 4 : 1;
+    }();
     const dim3 grid((unsigned) (2 * nrows), 1, 1);
-    const dim3 block(WARP_SIZE, 1, 1);
-    q4p_gdn_gates_q8a16_kernel<T><<<grid, block, 0, stream>>>(
-        w_alpha, w_beta, y_f32, dt, a, gate, beta,
-        nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, nrows);
+    if (nw_cfg == 4 && nb >= 64) {
+        const dim3 block(WARP_SIZE, 4, 1);
+        q4p_gdn_gates_q8a16_kernel<T, 4><<<grid, block, 0, stream>>>(
+            w_alpha, w_beta, y_f32, dt, a, gate, beta,
+            nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, nrows);
+    } else {
+        const dim3 block(WARP_SIZE, 1, 1);
+        q4p_gdn_gates_q8a16_kernel<T, 1><<<grid, block, 0, stream>>>(
+            w_alpha, w_beta, y_f32, dt, a, gate, beta,
+            nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, nrows);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

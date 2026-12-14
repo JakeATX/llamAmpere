@@ -1284,7 +1284,7 @@ static bool hcf_weight_q8_ok(const ggml_tensor * w) {
         ((uintptr_t) w->data) % 2 == 0;
 }
 
-bool ggml_cuda_dsv4_hc_down_supported(const ggml_tensor * op) {
+bool ggml_cuda_dsv4_hc_down_supported(const ggml_tensor * op, int device) {
     const ggml_tensor * x  = op->src[0];
     const ggml_tensor * wd = op->src[2];
     const ggml_tensor * wi = op->src[3];
@@ -1294,13 +1294,16 @@ bool ggml_cuda_dsv4_hc_down_supported(const ggml_tensor * op) {
     if (wd != nullptr && wd->type == GGML_TYPE_Q8_0 && ggml_cuda_q4_hc_q8_exact_enabled()) {
         return ggml_cuda_q8_exact_hc_down_supported(op);
     }
+    if (wd != nullptr && wd->type == GGML_TYPE_Q8_0 && x != nullptr && x->ne[2] > 8) {
+        return ggml_cuda_q4_hc_q8_wide_down_op_ok(op, device);
+    }
     // data pointers may still be null at the supports check; the alignment test then passes trivially
     const bool bf16_ok = hcf_weight_bf16_ok(wd) && (wi == nullptr || hcf_weight_bf16_ok(wi));
     const bool q8_ok   = hcf_weight_q8_ok(wd)   && (wi == nullptr || hcf_weight_q8_ok(wi));
     return hcf_common_supported(x, op->src[1]) && (bf16_ok || q8_ok);
 }
 
-bool ggml_cuda_dsv4_hc_up_supported(const ggml_tensor * op) {
+bool ggml_cuda_dsv4_hc_up_supported(const ggml_tensor * op, int device) {
     const ggml_tensor * x  = op->src[0];
     const ggml_tensor * wu = op->src[3];
     if (wu != nullptr && wu->type == GGML_TYPE_Q6_K) {
@@ -1311,6 +1314,9 @@ bool ggml_cuda_dsv4_hc_up_supported(const ggml_tensor * op) {
     }
     if (wu != nullptr && wu->type == GGML_TYPE_Q8_0 && ggml_cuda_q4_hc_q8_exact_enabled()) {
         return ggml_cuda_q8_exact_hc_up_supported(op);
+    }
+    if (wu != nullptr && wu->type == GGML_TYPE_Q8_0 && x != nullptr && x->ne[2] > 8) {
+        return ggml_cuda_q4_hc_q8_wide_up_op_ok(op, device);
     }
     return hcf_common_supported(x, op->src[1]) &&
         (hcf_weight_bf16_ok(wu) || hcf_weight_q8_ok(wu)) &&
@@ -1911,14 +1917,23 @@ void ggml_cuda_op_dsv4_hc_down(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     HCF_DISPATCH(hcf_down_launch, (int) dst->src[0]->ne[2], ctx, dst, nullptr);
 }
 
-bool ggml_cuda_dsv4_hc_post_down_supported(const ggml_tensor * hpost, const ggml_tensor * down) {
+bool ggml_cuda_dsv4_hc_post_down_supported(const ggml_tensor * hpost, const ggml_tensor * down,
+        const ggml_backend_cuda_context * ctx) {
     const ggml_tensor * x   = down->src[0];
     const ggml_tensor * blk = hpost->src[0];
     const ggml_tensor * res = hpost->src[1];
     const ggml_tensor * pw  = hpost->src[2];
     const int64_t E = x->ne[0], hc = x->ne[1], T = x->ne[2];
     const auto f32 = [](const ggml_tensor * t) { return t != nullptr && t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float); };
-    return ggml_cuda_dsv4_hc_down_supported(down) && hpost->src[3] == nullptr &&
+    if (!ggml_cuda_dsv4_hc_down_supported(down, ctx ? ctx->device : -1)) {
+        return false;
+    }
+    if (T > 8 && !(down->src[2]->type == GGML_TYPE_Q8_0 && ctx != nullptr &&
+            !ggml_cuda_q4_hc_q8_exact_enabled() &&
+            ggml_cuda_q4_hc_q8_dp4a_down_supported(*ctx, down))) {
+        return false;
+    }
+    return hpost->src[3] == nullptr &&
         f32(hpost) && f32(blk) && f32(res) && f32(pw) && x->data == hpost->data &&
         ggml_is_contiguous(hpost) && ggml_nelements(hpost) == ggml_nelements(x) &&
         hpost->ne[0] == E && hpost->ne[1] == hc && hpost->ne[2] == T && hpost->ne[3] == 1 &&
@@ -1972,6 +1987,9 @@ void ggml_cuda_op_dsv4_hc_up(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 }
 
 bool ggml_cuda_dsv4_hc_up_q8_supported(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    if (!ggml_cuda_dsv4_hc_up_supported(dst, ctx.device)) {
+        return false;
+    }
     if (dst->src[3]->type == GGML_TYPE_Q6_K) {
         return ggml_cuda_q4p_hc_up_q8_supported(ctx, dst);
     }
@@ -1980,6 +1998,9 @@ bool ggml_cuda_dsv4_hc_up_q8_supported(const ggml_backend_cuda_context & ctx, co
     }
     if (dst->src[3]->type == GGML_TYPE_Q8_0 && ggml_cuda_q4_hc_q8_exact_enabled()) {
         return ggml_cuda_q8_exact_hc_up_q8_supported(ctx, dst);
+    }
+    if (dst->src[0]->ne[2] > 8) {
+        return dst->src[3]->type == GGML_TYPE_Q8_0 && ggml_cuda_q4_hc_q8_dp4a_up_q8_supported(ctx, dst);
     }
     const int64_t n_embd = dst->src[0]->ne[0];
     return n_embd % QK8_1 == 0 && n_embd/QK8_1 <= HCF_UP_CNT && hcf_up_cnt_slot(ctx) >= 0 &&
@@ -2018,11 +2039,14 @@ bool ggml_cuda_dsv4_hc_up_aiprep_supported(const ggml_backend_cuda_context & ctx
     if (wu->type != GGML_TYPE_BF16 && wu->type != GGML_TYPE_Q8_0) {
         return false;
     }
-    if (!ggml_cuda_dsv4_hc_up_supported(dst)) {
+    if (!ggml_cuda_dsv4_hc_up_supported(dst, ctx.device)) {
         return false;
     }
-    const int64_t n_embd = dst->src[0]->ne[0];
     const int64_t T      = dst->src[0]->ne[2];
+    if (T > 8) {
+        return wu->type == GGML_TYPE_Q8_0 && ggml_cuda_q4_hc_q8_dp4a_up_aiprep_supported(ctx, dst);
+    }
+    const int64_t n_embd = dst->src[0]->ne[0];
     const int64_t R      = wu->ne[0];
     if (n_embd % RQ4_HB != 0 || n_embd / RQ4_HB > HCF_UP_CNT || hcf_up_cnt_slot(ctx) < 0) {
         return false;

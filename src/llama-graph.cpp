@@ -1422,6 +1422,16 @@ static bool lsa_graph_reusable(const llm_graph_input_attn_kv & inp, const llama_
         st.built_graph_gen = inp.lsa_graph_gen;
         st.cur_graph_gen   = llama_lsa_graph_gen();
         st.commits_empty   = inp.lsa_idx_commit.empty() && inp.lsa_mean_commit.empty() && inp.lsa_pick_commit.empty();
+        const auto & cfg = llama_lsa_cfg();
+        if (cfg.adapt) {
+            st.built_adapt_valid   = inp.lsa_adapt_valid;
+            st.built_adapt_keep_lr = inp.lsa_adapt_keep_lr;
+            st.built_adapt_dense   = inp.lsa_adapt_dense;
+            llama_lsa_ctx_scope lsa_ctx(mctx->get_kv());
+            llama_lsa_stream_scope lsa_scope(inp.lsa_stream);
+            llama_lsa_adapt_begin_graph(false);
+            st.cur_adapt_valid = llama_lsa_adapt_peek(cfg, (int64_t) n_kv, &st.cur_adapt_keep_lr, &st.cur_adapt_dense);
+        }
     }
     return llama_lsa_reuse_step_ok(llama_lsa_cfg(), st);
 }
@@ -6168,6 +6178,12 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     x->lsa_pos0         = ub.pos ? ub.pos[0] : 0;
     x->lsa_ubatch_seq   = llama_lsa_ubatch_seq(&ub);
     x->lsa_has_resident = mctx_cur->has_lsa_resident();
+    x->lsa_adapt_valid  = false;
+    x->lsa_adapt_keep_lr = -1;
+    x->lsa_adapt_dense  = false;
+    if (llama_lsa_cfg().adapt && !is_reserve) {
+        x->lsa_adapt_valid = llama_lsa_adapt_peek(llama_lsa_cfg(), n_kv, &x->lsa_adapt_keep_lr, &x->lsa_adapt_dense);
+    }
     x->lsa_cell_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_kv, 1);
     ggml_set_input(x->lsa_cell_pos);
     ggml_set_name(x->lsa_cell_pos, "attn_inp_lsa_cell_pos");
@@ -13988,7 +14004,14 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
     }
     // [#81] a compact head built from this head replaces the hadamard_head / head_layout outcomes
     const bool compact = draft_vocab_compact != nullptr && draft_vocab_compact_src == head_w;
-    const bool full_head = !compact && llama_draft_vocab_full_head(head_w);
+    bool head2_q8_full = false;
+    if (!compact && head_w->type == GGML_TYPE_Q8_0) {
+        using head2_reg_fn = bool (*)(const ggml_tensor *);
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+        head2_reg_fn is_h2 = reg ? (head2_reg_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_head2_is_registered") : nullptr;
+        head2_q8_full = is_h2 != nullptr && is_h2(head_w);
+    }
+    const bool full_head = !compact && (llama_draft_vocab_full_head(head_w) || head2_q8_full);
     if (!compact && hadamard_rotations && hadamard_rotations->count(head_w)) {
         return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HADAMARD, "the output head is Hadamard-rotated");
     }

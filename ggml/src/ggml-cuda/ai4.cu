@@ -252,7 +252,7 @@ static bool ai4_prefill_v2(int64_t M, int64_t K) {
 }
 static int ai4_ampere_sms(const ggml_backend_cuda_context & ctx) {
     const auto & dev = ggml_cuda_info().devices[ctx.device];
-    return dev.cc == 800 || dev.cc == 860 ? dev.nsm : 0;
+    return (dev.cc == 800 || dev.cc == 860) && ampere_mma_available(dev.cc) ? dev.nsm : 0;
 }
 // Keep explicit development controls exact. Automatic choices share one resolver so the
 // activation scratch layout and its consumer always agree.
@@ -1088,9 +1088,12 @@ static void ai5_midt_width(const uint8_t * W, const int8_t * q, const float * s,
 }
 
 // FEWPORT switches: exactly 0 or 1 (unset = 0); anything else aborts so a typo cannot pass as a measured arm
-static bool ai4_fewport_flag(const char * name) {
+static bool ai4_fewport_flag(const char * name, bool def_on = false) {
     const char * e = getenv(name);
-    if (e == nullptr || *e == '\0' || strcmp(e, "0") == 0) {
+    if (e == nullptr || *e == '\0') {
+        return def_on;
+    }
+    if (strcmp(e, "0") == 0) {
         return false;
     }
     if (strcmp(e, "1") != 0) {
@@ -1099,7 +1102,7 @@ static bool ai4_fewport_flag(const char * name) {
     return true;
 }
 static bool ai4_mmv_cg_on() {
-    static const bool v = ai4_fewport_flag("GGML_CUDA_AI4_MMV_CG");
+    static const bool v = ai4_fewport_flag("GGML_CUDA_AI4_MMV_CG", true);
     return v;
 }
 static bool ai4_midt_u_on() {
@@ -1237,7 +1240,12 @@ static void ai2p_mm_kernels(const uint8_t * W, const int8_t * q, const float * s
 // in a persistent buffer (ai_prep_cache in common.cuh, the q8_cache discipline), so the group runs one prep. A hit
 // returns the bytes the skipped launch would have written: the weight kernels see identical inputs, so the output is
 // bit-identical. LLAMA_KAIFUSE=0 (or GGML_CUDA_AI_PREP_CACHE=0) is the kill switch.
-enum ai4_prep_variant { AI4_PREP_PLAIN = 0, AI4_PREP_SWAP8 = 1, AI4_PREP_XPERM = 2, AI4_PREP_LINEAR = 3 };
+enum ai4_prep_variant { AI4_PREP_PLAIN = 0, AI4_PREP_SWAP8 = 1, AI4_PREP_XPERM = 2, AI4_PREP_LINEAR = 3, AI4_PREP_M30 = 5 };
+
+static bool ai4_fast_m30_enabled() {
+    static const bool v = ai4_env_int("GGML_CUDA_AI4_FAST_M30", nullptr, 0) != 0;
+    return v;
+}
 
 static bool ai4_prep_cache_on() {
     static const bool v = ai4_env_int("LLAMA_KAIFUSE", nullptr, 1) != 0 && ai4_env_int("GGML_CUDA_AI_PREP_CACHE", nullptr, 1) != 0;
@@ -1249,6 +1257,7 @@ static void ai4_quantize_variant(int variant, const float * X, int64_t N, int K,
         case AI4_PREP_SWAP8:  ai4_quantize_x<true>(X, N, K, xsh, q, s, stream); break;
         case AI4_PREP_XPERM:  ai4_quantize_x<false, true>(X, N, K, xsh, q, s, stream); break;
         case AI4_PREP_LINEAR: ai4_quantize_x<false, false, true>(X, N, K, xsh, q, s, stream); break;
+        case AI4_PREP_M30:    ggml_cuda_ai4_quantize_m30(X, N, K, q, s, stream); break;
         default:              ai4_quantize_x(X, N, K, xsh, q, s, stream); break;
     }
 }
@@ -1333,7 +1342,7 @@ static bool ai4_prep_lookup_fused(ggml_backend_cuda_context & ctx, const ggml_te
             ctx.curr_stream_no != 0 || key->data != X || N <= 0 || N > AI4_PREP_FUSED_MAX_ROWS) {
         return false;
     }
-    const size_t ns     = (size_t) N*(K >> (7 + xsh));
+    const size_t ns     = (variant == AI4_PREP_M30 ? (size_t) 8 : (size_t) N)*(K >> (7 + xsh));
     const size_t q_off  = GGML_PAD(ns*sizeof(float), 256);
     const size_t bytes  = q_off + (size_t) N*K;
     const int    layout = xsh | variant << 1;
@@ -1368,7 +1377,7 @@ static void ai4_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * key, c
         ctx.fusion_stats.ai_prep_hits++;
         return;
     }
-    const size_t ns     = (size_t) N*(K >> (7 + xsh));
+    const size_t ns     = (variant == AI4_PREP_M30 ? (size_t) 8 : (size_t) N)*(K >> (7 + xsh));
     const size_t q_off  = GGML_PAD(ns*sizeof(float), 256);
     const size_t bytes  = q_off + (size_t) N*K;
     const int    layout = xsh | variant << 1;
@@ -1656,12 +1665,27 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
     const ai4_dense_prep_sel sel = ai4_dense_prep_select(t, M, N, K, ai4_ampere_sms(ctx));
     const bool swap8 = sel.swap8;
     const bool xperm = sel.xperm;
-    ai4_prep(ctx, key, X, N, K, xsh, swap8 ? AI4_PREP_SWAP8 : xperm ? AI4_PREP_XPERM : AI4_PREP_PLAIN, qa, sa, xq_p, xs_p);
     const int rate = ggml_ai4_rate(t);
     static const int small_splits = ai4_env_int("GGML_CUDA_AI23_SMALL_SPLIT", nullptr, 0);
+    const bool small_split_active = (rate == 2 || rate == 3) && !ggml_ai4v2_rate(t) && N <= 8 &&
+            (K == 5120 || K == 17408) && (small_splits == 2 || small_splits == 4);
+    const auto & dev = ggml_cuda_info().devices[ctx.device];
+    const bool m30_arch_ok = GGML_CUDA_CC_IS_NVIDIA(dev.cc) && ampere_mma_available(dev.cc);
+    const bool use_m30 = ai4_fast_m30_enabled() && ggml_cuda_ai4_decode_fast_enabled() &&
+            m30_arch_ok && xsh == 1 && N >= 1 && N <= 8 && M > 0 && M % 16 == 0 &&
+            K >= 2560 && K % 256 == 0 && !swap8 && !xperm && !small_split_active &&
+            (t == GGML_TYPE_AIT4_U || t == GGML_TYPE_AIT2_U);
+    ai4_prep(ctx, key, X, N, K, xsh,
+             use_m30 ? AI4_PREP_M30 : swap8 ? AI4_PREP_SWAP8 : xperm ? AI4_PREP_XPERM : AI4_PREP_PLAIN,
+             qa, sa, xq_p, xs_p);
+    if (use_m30) {
+        const bool ok = ggml_cuda_ai4_decode_fast_unit_try(
+                ctx, t, W, 0, nullptr, xq_p, xs_p, Y, M, N, K, 1, 1, 1, xsh, false, true);
+        GGML_ASSERT(ok && "ai4_fast_m30 precondition mismatch");
+        return;
+    }
     // This optional launch expects a scale header for every 128-column chunk.
-    if ((rate == 2 || rate == 3) && !ggml_ai4v2_rate(t) && N <= 8 && (K == 5120 || K == 17408) &&
-            (small_splits == 2 || small_splits == 4)) {
+    if (small_split_active) {
         ggml_cuda_pool_alloc<float> partial(ctx.pool(), (size_t) M*N*small_splits);
         // All valid two/three-bit layouts use H256 at these fixed K values.
         switch (ai4_lay_of(t)) {
@@ -1896,7 +1920,7 @@ void ggml_cuda_moe_ai_reconstruct(const void * src, ggml_type type, float * W, i
 
 static bool ai4_fast_ok(const ggml_backend_cuda_context & ctx) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    return !ai4_ref() && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE;
+    return !ai4_ref() && GGML_CUDA_CC_IS_NVIDIA(cc) && ampere_mma_available(cc);
 }
 
 // Largest multiple of 16 rows whose f32 image fits in the cap, in [16, M]. SLAB_ROWS wins over the MiB cap.
@@ -1983,7 +2007,7 @@ static void ai4_ref_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
 }
 
 bool ggml_cuda_ai4_id_needs_sync(int cc, ggml_type t) {
-    return ai4_ref() || ai4_id_ref_only_type(t) || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE;
+    return ai4_ref() || ai4_id_ref_only_type(t) || !GGML_CUDA_CC_IS_NVIDIA(cc) || !ampere_mma_available(cc);
 }
 
 bool ggml_cuda_ai4_supported(const ggml_tensor * op) {
@@ -3081,9 +3105,10 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    // AI+ decode-fast (6-rate, N <= 8) for what T1 declines: N == 1, AIT5_U/AIT2P_U at N 2..8, everything when EXP_TURBO=0.
-    // It rejects n_pairs > 64 and non-Ampere itself. Kill switch GGML_CUDA_AI4_DECODE_FAST=0.
-    if (!fd_first && !fused && n_tok <= 8 && ggml_cuda_ai4_decode_fast_unit_try(
+    // AI+ decode-fast (6-rate, N <= 8, plus 2-slice AIT5_U MoE N = 9..16) for what T1 declines: N == 1, AIT5_U/AIT2P_U at N 2..8, everything when EXP_TURBO=0.
+    // Rejects unsupported shapes and non-Ampere itself. Kill switch GGML_CUDA_AI4_DECODE_FAST=0.
+    if (!fd_first && !fused && (n_tok <= 8 || (src0->type == GGML_TYPE_AIT5_U && n_tok <= 16)) &&
+            ggml_cuda_ai4_decode_fast_unit_try(
             ctx, src0->type, (const uint8_t *) src0->data, (int64_t) src0->nb[2], ids,
             xq, xs, y_out, M, n_tok, K, n_used, ne11, n_expert, xsh, y_into != nullptr)) {
         return;

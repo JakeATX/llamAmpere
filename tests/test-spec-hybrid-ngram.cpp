@@ -451,7 +451,27 @@ static void test_deep_context_dflash_cold_min(void) {
     test_set_env("LLAMA_SPEC_HYBRID_NGRAM_DEEP_CTX", nullptr);
     test_set_env("LLAMA_SPEC_HYBRID_NGRAM_HOT_MIN", nullptr);
 
-    // 1. Drafter-type policy: DFlash and built-in MTP tighten cold_min 8 -> 16 at >=32K; DSpark stays at 8
+    // 1. Drafter-type policy: DFlash and built-in MTP default-on and tighten cold_min 8 -> 16 at >=32K;
+    //    DSpark is opt-in (default-off) and stays at cold_min 8 when explicitly enabled.
+    assert(common_speculative_hybrid_ngram_default_on(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH));
+    assert(common_speculative_hybrid_ngram_default_on(COMMON_SPECULATIVE_TYPE_DRAFT_MTP));
+    assert(common_speculative_hybrid_ngram_default_on(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE));
+    assert(!common_speculative_hybrid_ngram_default_on(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK));
+    assert(!common_speculative_hybrid_ngram_default_on(COMMON_SPECULATIVE_TYPE_NONE));
+
+    {
+        common_params_speculative sp;
+        sp.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+        sp.hybrid_ngram = -1;
+        assert(common_speculative_hybrid_ngram_max(&sp) == 0);
+        sp.hybrid_ngram = 1;
+        assert(common_speculative_hybrid_ngram_max(&sp) == 31);
+        sp.hybrid_ngram = -1;
+        test_set_env("LLAMA_SPEC_HYBRID_NGRAM", "1");
+        assert(common_speculative_hybrid_ngram_max(&sp) == 31);
+        test_set_env("LLAMA_SPEC_HYBRID_NGRAM", nullptr);
+    }
+
     assert(common_speculative_hybrid_ngram_deep_cold_16(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH));
     assert(common_speculative_hybrid_ngram_deep_cold_16(COMMON_SPECULATIVE_TYPE_DRAFT_MTP));
     assert(common_speculative_hybrid_ngram_deep_cold_16(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE));

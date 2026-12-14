@@ -28,9 +28,17 @@
 namespace head2 {
 
 static constexpr int QK = 32; // Q8_0 block
+static constexpr int QK_Q6K = 256; // Q6_K super-block
+static constexpr int Q6K_BLOCK_BYTES = 210;
 
 inline int64_t hi_row_bytes(int nb) { return 26*(int64_t) nb; }
 inline int64_t lo_row_bytes(int nb) { return  8*(int64_t) nb; }
+
+// Q6_K plane layout (one row of nb super-blocks of 256 weights, 210*nb bytes in the file, 146*nb + 64*nb = 210*nb):
+//   hi part, 146*nb bytes: [nb x 128 B: top-4 bits (32 x uint32_t, 8 nibbles/lane)][nb x 16 B: int8 scales][nb x 2 B: fp16 d]
+//   lo part,  64*nb bytes: [nb x 64 B: low-2 bits (32 x uint16_t, 8 bit-pairs/lane)]
+inline int64_t hi_row_bytes_q6_k(int nb) { return 146*(int64_t) nb; }
+inline int64_t lo_row_bytes_q6_k(int nb) { return  64*(int64_t) nb; }
 
 inline float fp16_to_f32(uint16_t h) {
     const uint32_t sign = (uint32_t) (h >> 15) << 31;
@@ -124,6 +132,80 @@ inline float round_up_f(double c) {
 // The L2 side is ~sqrt(n) tighter for spread activations, the L1 side wins for a few huge channels.
 inline float coef_slack(int nb) { const double g = gamma_n(nb); return round_up_f(258.0*g/(1.0 - g)); }
 inline float coef_l1   (int nb) { const double g = gamma_n(nb); return round_up_f(1.5/(1.0 - g)); }
+
+inline float coef_slack_q6_k(int nb) { const double g = gamma_n(nb); return round_up_f(68.0*g/(1.0 - g)); }
+inline float coef_l1_q6_k   (int nb) { const double g = gamma_n(nb); return round_up_f(1.5/(1.0 - g)); }
+
+// unpack 256 unsigned 6-bit codes u6 (0..63) in linear order from one block_q6_K (210 bytes: ql[128], qh[64], scales[16], d[2])
+inline void unpack_q6_k_block(const uint8_t * blk, uint8_t u6[256]) {
+    const uint8_t * ql = blk;
+    const uint8_t * qh = blk + 128;
+    for (int half = 0; half < 2; ++half) {
+        const uint8_t * qlp = ql + half*64;
+        const uint8_t * qhp = qh + half*32;
+        const int base = half*128;
+        for (int l = 0; l < 32; ++l) {
+            u6[base + l +  0] = (uint8_t) ((qlp[l +  0] & 0xFu) | (((qhp[l] >> 0) & 3u) << 4));
+            u6[base + l + 32] = (uint8_t) ((qlp[l + 32] & 0xFu) | (((qhp[l] >> 2) & 3u) << 4));
+            u6[base + l + 64] = (uint8_t) ((qlp[l +  0]  >> 4)  | (((qhp[l] >> 4) & 3u) << 4));
+            u6[base + l + 96] = (uint8_t) ((qlp[l + 32]  >> 4)  | (((qhp[l] >> 6) & 3u) << 4));
+        }
+    }
+}
+
+// split one Q6_K row (src: nb blocks of 210 bytes) into hi (146*nb bytes) and lo (64*nb bytes)
+inline void split_row_q6_k(const uint8_t * src, int nb, uint8_t * hi, uint8_t * lo) {
+    uint8_t * nib = hi;
+    uint8_t * sc  = hi + 128*(int64_t) nb;
+    uint8_t * d_p = hi + 144*(int64_t) nb;
+    uint8_t u6[256];
+    for (int ib = 0; ib < nb; ++ib) {
+        const uint8_t * blk = src + (int64_t) ib*Q6K_BLOCK_BYTES;
+        unpack_q6_k_block(blk, u6);
+        memcpy(sc  + 16*(int64_t) ib, blk + 192, 16);
+        memcpy(d_p +  2*(int64_t) ib, blk + 208,  2);
+        for (int lane = 0; lane < 32; ++lane) {
+            uint32_t nw = 0;
+            uint16_t lw = 0;
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t u = u6[8*lane + k];
+                nw |= ((u >> 2) & 15u) << (4*k);
+                lw |= (uint16_t) ((u & 3u) << (2*k));
+            }
+            for (int i = 0; i < 4; ++i) {
+                nib[128*(int64_t) ib + 4*lane + i] = (uint8_t) (nw >> (8*i));
+            }
+            lo[64*(int64_t) ib + 2*lane + 0] = (uint8_t) lw;
+            lo[64*(int64_t) ib + 2*lane + 1] = (uint8_t) (lw >> 8);
+        }
+    }
+}
+
+// N_r of one Q6_K row in file layout (210 B blocks): || d_b * sc_{b,s} * (l_j - 1.5) ||_2 rounded up
+inline float row_lo_norm_q6_k(const uint8_t * src, int nb) {
+    double n2 = 0.0;
+    uint8_t u6[256];
+    for (int ib = 0; ib < nb; ++ib) {
+        const uint8_t * blk = src + (int64_t) ib*Q6K_BLOCK_BYTES;
+        uint16_t dh; memcpy(&dh, blk + 208, 2);
+        const double d = fp16_to_f32(dh);
+        const int8_t * sc = (const int8_t *) (blk + 192);
+        unpack_q6_k_block(blk, u6);
+        for (int s = 0; s < 16; ++s) {
+            const double ds = d * (double) sc[s];
+            double sq = 0.0;
+            for (int j = 0; j < 16; ++j) {
+                const double e = (double) (u6[16*s + j] & 3u) - 1.5;
+                sq += e*e;
+            }
+            n2 += ds*ds*sq;
+        }
+    }
+    if (!std::isfinite(n2)) {
+        return INFINITY;
+    }
+    return round_up_f(std::sqrt(n2)*(1.0 + 1e-12));
+}
 
 // N_r of one Q8_0 row in file layout (34 B blocks); inf for a non-finite scale (then only the L1 side applies)
 inline float row_lo_norm_q8_0(const uint8_t * src, int nb) {

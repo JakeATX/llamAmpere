@@ -61,6 +61,9 @@ int32_t common_speculative_copy_tail(const common_params_speculative * spec);
 // max span width when enabled with a compatible neural drafter (0 = off)
 int32_t common_speculative_hybrid_ngram_max(const common_params_speculative * spec);
 
+// true when the drafter type enables hybrid 4-gram by default (DFlash / built-in MTP; DSpark is opt-in)
+bool common_speculative_hybrid_ngram_default_on(common_speculative_type type);
+
 // true when the drafter type tightens cold_min from 8 to 16 at >= 32K context (DFlash / built-in MTP)
 bool common_speculative_hybrid_ngram_deep_cold_16(common_speculative_type type);
 
@@ -139,6 +142,9 @@ struct common_speculative_draft_params {
     // [id_last, draft...] of this sequence alone with every row an output, and after that decode ask
     // common_speculative_prestage_patched() and take the tokens from *result again.
     bool prestage = false;
+
+    // draft length produced earlier in this round (e.g. hybrid n-gram / copy-first) before neural drafting
+    int32_t round_draft_len = 0;
 
 };
 

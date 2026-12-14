@@ -50,7 +50,8 @@ typedef tile<16, 8, float> T_C;
 typedef tile<16, 4, half2> T_CH; // FP16-accum m16n8k16 C/D tile (142 TFLOPS on SM 8.6 GA102 = 2x FP32-accum!)
 
 static __host__ __device__ __forceinline__ size_t split_bytes(const int nstage) {
-    return (size_t) nstage*STAGE_BYTES + 2*RMETA_BYTES;
+    const size_t body = (size_t) nstage*STAGE_BYTES + 2*RMETA_BYTES;
+    return body > (size_t) (2*EXACT_BYTES) ? body : (size_t) (2*EXACT_BYTES);
 }
 static __host__ __device__ __forceinline__ size_t ring_bytes(const int nsplit, const int nstage) {
     return (size_t) nsplit * split_bytes(nstage);
@@ -208,8 +209,12 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
 
     const int nsplit  = gridDim.y * KW;
     const int split   = blockIdx.y * KW + kw;
-    const int sb0     = kv.S/16;
-    const int sb1     = kv.B/16;
+    // Live-record walk (GGML_SJKVARN_MU_SPLIT / GGML_SJKVARN_LIVE_RECORDS, non-LSA):
+    // KV_max holds [count, rec_id_0, rec_id_1, ...] with KV_max[-1] = head stride (0 if shared).
+    const int * live  = KV_max ? KV_max + z_KV*KV_max[-1] : nullptr;
+    const int n_live  = live ? live[0] : 0;
+    const int sb0     = live ? 0 : kv.S/16;
+    const int sb1     = live ? n_live*G16 : kv.B/16;
     const int nbody   = sb1 - sb0;
     const int s_lo    = sb0 + (int) (((int64_t) nbody *  split     ) / nsplit);
     const int s_hi    = sb0 + (int) (((int64_t) nbody * (split + 1)) / nsplit);
@@ -481,7 +486,8 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
     GGML_UNUSED(evict_pol);
 
     auto issue_fast = [&](const int g, const int sl, const int stage, const bool with_meta) {
-        const char * rec = fattn_sj_kvarn_rec(kv, g);
+        const int g_phys = live ? (int) ((uint32_t) live[1 + g] & 0xFFFFFFu) : g;
+        const char * rec = fattn_sj_kvarn_rec(kv, g_phys);
         const char * ks  = rec + sl*STRIP_BYTES;
         const char * vs  = ks + kv.v_payload;
         const uint32_t dst_s = ring_s + stage*STAGE_BYTES;
@@ -582,37 +588,73 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
 
     const int nthr_s = NT*WARP_SIZE;
 
-    auto issue_exact = [&](const char * rows, const size_t nb, const int type) {
-        const float tq6_mag = type == GGML_TYPE_TQ6_0 ? TQ6_CENTROIDS[32 + lane] : 0.0f;
+    auto issue_exact = [&](const char * rows, const size_t nb, const int type, const int buf) {
+        char *         dst_ring   = ring   + (size_t) buf*EXACT_BYTES;
+        const uint32_t dst_ring_s = ring_s + (uint32_t) (buf*EXACT_BYTES);
         // half node: the half's 16 of the 32 chunks per row (the swizzle j ^ (r & 7) keeps a chunk inside its half)
         constexpr int XCH = HALF < 0 ? EXACT_ROW_BYTES/16 : EXACT_ROW_BYTES/32;
-        for (int q = tid_s; q < 16*XCH; q += nthr_s) {
-            const int r = q / XCH;
-            const int j = (HALF < 0 ? 0 : HALF*XCH) + q % XCH;
-            if (type != GGML_TYPE_F16) {
-                half2 * out = (half2 *) (ring + r*EXACT_ROW_BYTES + 16*(j ^ (r & 7)));
+        if (type == GGML_TYPE_TQ6_0) {
+            const float tq6_mag = TQ6_CENTROIDS[32 + lane];
+            for (int q = tid_s; q < 16*XCH; q += nthr_s) {
+                const int r  = q / XCH;
+                const int j  = (HALF < 0 ? 0 : HALF*XCH) + q % XCH;
+                const int c8 = j & 15;
+                const block_tq6_0 * b = ((const block_tq6_0 *) (rows + (size_t) r*nb)) + (j >> 4);
+                const float    norm = __half2float(b->norm);
+                const uint32_t qs0  = (uint32_t) (*(const uint16_t *) (b->qs + 4*c8));
+                const uint32_t qs1  = (uint32_t) (*(const uint16_t *) (b->qs + 4*c8 + 2));
+                const uint32_t qh2  = (uint32_t) (*(const uint16_t *) (b->qh + 2*c8));
+                union { uint4 u4; half2 v[4]; } pkt;
+                auto dec2 = [&](const uint32_t qs_b, const uint32_t qh_4) -> half2 {
+                    const int q0 = (int) ((qs_b & 0xFu) | ((qh_4 & 3u) << 4));
+                    const int q1 = (int) (((qs_b >> 4) & 0xFu) | (((qh_4 >> 2) & 3u) << 4));
+                    return __floats2half2_rn(
+                        fattn_sj_kvarn_tq6_centroid_shfl(tq6_mag, q0) * norm,
+                        fattn_sj_kvarn_tq6_centroid_shfl(tq6_mag, q1) * norm);
+                };
+                pkt.v[0] = dec2(qs0,      qh2);
+                pkt.v[1] = dec2(qs0 >> 8, qh2 >> 4);
+                pkt.v[2] = dec2(qs1,      qh2 >> 8);
+                pkt.v[3] = dec2(qs1 >> 8, qh2 >> 12);
+                *(uint4 *) (dst_ring + r*EXACT_ROW_BYTES + 16*(j ^ (r & 7))) = pkt.u4;
+            }
+        } else if (type == GGML_TYPE_F16) {
+            for (int q = tid_s; q < 16*XCH; q += nthr_s) {
+                const int r = q / XCH;
+                const int j = (HALF < 0 ? 0 : HALF*XCH) + q % XCH;
+                cp_async_cg_16<0>(dst_ring_s + r*EXACT_ROW_BYTES + 16*(j ^ (r & 7)), rows + (size_t) r*nb + 16*j);
+            }
+            cp_async_commit();
+            cp_async_wait_all();
+        } else {
+            for (int q = tid_s; q < 16*XCH; q += nthr_s) {
+                const int r = q / XCH;
+                const int j = (HALF < 0 ? 0 : HALF*XCH) + q % XCH;
+                half2 * out = (half2 *) (dst_ring + r*EXACT_ROW_BYTES + 16*(j ^ (r & 7)));
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    out[i] = fattn_sj_kvarn_ring_pair_warp(rows + (size_t) r*nb, 4*j + i, type, tq6_mag);
+                    out[i] = fattn_sj_kvarn_ring_pair_warp(rows + (size_t) r*nb, 4*j + i, type, 0.0f);
                 }
-            } else {
-                cp_async_cg_16<0>(ring_s + r*EXACT_ROW_BYTES + 16*(j ^ (r & 7)), rows + (size_t) r*nb + 16*j);
             }
         }
-        cp_async_commit();
     };
-    auto exact_word = [&](const int r, const int cp) -> uint32_t {
-        return *(const uint32_t *) (ring + r*EXACT_ROW_BYTES + 16*((cp >> 2) ^ (r & 7)) + 4*(cp & 3));
+    auto exact_word = [&](const int r, const int cp, const int buf) -> uint32_t {
+        return *(const uint32_t *) (ring + (size_t) buf*EXACT_BYTES + r*EXACT_ROW_BYTES + 16*((cp >> 2) ^ (r & 7)) + 4*(cp & 3));
     };
 
-    // Initialize dense body cursors (p0 = 16*s_lo, strictly inside [kv.S, kv.B) when s_lo < s_hi).
+    // Initialize body cursors (dense [kv.S, kv.B) or live-record list [0, n_live*G16)).
     int gi = 0, sli = 0;
     if (s_lo < s_hi) {
-        const int off0 = 16*s_lo - kv.S;
-        gi  = off0 / kv.G;
-        sli = (off0 - gi*kv.G) / 16;
+        if (live) {
+            gi  = s_lo / G16;
+            sli = s_lo - gi*G16;
+        } else {
+            const int off0 = 16*s_lo - kv.S;
+            gi  = off0 / kv.G;
+            sli = (off0 - gi*kv.G) / 16;
+        }
     }
-    int gc = gi, slc = sli, p0c = 16*s_lo;
+    int gc = gi, slc = sli;
     int stage_i = 0, stage_c = 0;
 
     if constexpr (ci_opt) {
@@ -675,6 +717,8 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
         const char * st = ring + stage_c*STAGE_BYTES;
         const uint32_t * kwp = (const uint32_t *) st + lane;
         const uint32_t * vwp = (const uint32_t *) (st + STRIP_BYTES) + lane;
+        const int g_phys_c = live ? (int) ((uint32_t) live[1 + gc] & 0xFFFFFFu) : gc;
+        const int p0c = kv.S + g_phys_c*kv.G + slc*16;
 
         // Prefetch mask before K MMA in ci_opt so global mask latency hides behind 16 K HMMAs.
         float mk0_pre = 0.0f, mk1_pre = 0.0f;
@@ -771,7 +815,6 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
             // Double-buffered rmeta is race-free with 1 barrier/strip for G >= 48 (G16 >= 3); sync on tiny synthetic G.
             sync_split();
         }
-        p0c += 16;
         if (++slc == G16) { slc = 0; ++gc; }
         stage_c = stage_c + 1 == NSTAGE ? 0 : stage_c + 1;
     }
@@ -793,8 +836,7 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
         const char * Kr = f16_sink ? fattn_sj_kvarn_sink_row(Kh, kv, nb11, row0, false) : Kh + (size_t) row0*nb11;
         const char * Vr = f16_sink ? fattn_sj_kvarn_sink_row(Vh, kv, nb21, row0, true)  : Vh + (size_t) row0*nb21;
 
-        issue_exact(Kr, f16_sink ? kv.sink_stride : nb11, f16_sink ? GGML_TYPE_F16 : kv.type_k);
-        cp_async_wait_all();
+        issue_exact(Kr, f16_sink ? kv.sink_stride : nb11, f16_sink ? GGML_TYPE_F16 : kv.type_k, 0);
         sync_split();
 
         T_C kq;
@@ -805,7 +847,7 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
             for (int l = 0; l < 4; ++l) {
                 const int row = (lane >> 2) + 8*(l & 1);
                 const int cp  = 8*(CT0 + c) + 4*(l >> 1) + (lane & 3);
-                a.x[l] = fattn_sj_kvarn_u32_as_half2(exact_word(row, cp));
+                a.x[l] = fattn_sj_kvarn_u32_as_half2(exact_word(row, cp, 0));
             }
             mma(kq, a, qp[c]);
         }
@@ -814,9 +856,7 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
         kq.x[0] += mk0; kq.x[1] += mk0; kq.x[2] += mk1; kq.x[3] += mk1;
         const T_B P = softmax(kq);
 
-        sync_split();
-        issue_exact(Vr, f16_sink ? kv.sink_stride : nb21, f16_sink ? GGML_TYPE_F16 : kv.type_v);
-        cp_async_wait_all();
+        issue_exact(Vr, f16_sink ? kv.sink_stride : nb21, f16_sink ? GGML_TYPE_F16 : kv.type_v, 1);
         sync_split();
 #pragma unroll
         for (int c = 0; c < NTC_E; ++c) {
@@ -825,11 +865,10 @@ static __global__ void flash_attn_ext_sj_kvarn_fast(
             for (int l = 0; l < 4; ++l) {
                 const int row = 8*(l >> 1) + (lane >> 2);
                 const int cp  = 8*(CT0 + c) + 4*(l & 1) + (lane & 3);
-                a.x[l] = ggml_cuda_movmatrix(fattn_sj_kvarn_u32_as_half2(exact_word(row, cp)));
+                a.x[l] = ggml_cuda_movmatrix(fattn_sj_kvarn_u32_as_half2(exact_word(row, cp, 1)));
             }
             mma(acc[c], a, P);
         }
-        sync_split();
     }
 
     // Finish lane-partial sums.
@@ -1118,7 +1157,8 @@ bool ggml_cuda_fattn_sj_kvarn_fast_try(ggml_backend_cuda_context & ctx, ggml_ten
     if (!mask || mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1 || dst->src[0]->ne[3] != 1) {
         return false;
     }
-    if (ggml_cuda_fattn_sj_live_records != nullptr || ggml_cuda_qsa_strip_body(dst->src[5])) {
+    if ((ggml_cuda_fattn_sj_live_records != nullptr && ggml_flash_attn_ext_get_lsa_block(dst) != 0) ||
+            ggml_cuda_qsa_strip_body(dst->src[5])) {
         return false;
     }
     const int n_q = (int) dst->src[0]->ne[1];

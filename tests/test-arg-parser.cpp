@@ -321,10 +321,38 @@ static void test(void) {
         assert(common_card_preset_auto_pick("dense", 10240) == "10dense");
         assert(common_card_preset_auto_pick("dense", 8192) == "8dense");
         assert(common_card_preset_auto_pick("dense", 6144).empty());
+        assert(common_card_preset_auto_pick("qwen4", 16384) == "16qwen4");
         assert(common_card_preset_auto_pick("qwen4", 12288) == "12qwen4");
         assert(common_card_preset_auto_pick("qwen4", 10240) == "10qwen4");
         assert(common_card_preset_auto_pick("qwen4", 8192) == "8qwen4");
         assert(common_card_preset_auto_pick("qwen4", 6144).empty());
+        {
+            // Regression: 16qwen4 preset + small-card classifier + dense preset env defaults
+            const auto & p16q = common_card_preset_get("16qwen4");
+            assert(p16q.name == "16qwen4" && p16q.ub_cap == 4096);
+            const auto & p16qh = common_card_preset_get("16qwen4-headless");
+            assert(p16qh.name == "16qwen4");
+            common_params cp16;
+            cp16.card_preset = "16qwen4";
+            assert(!common_is_small_card_preset_or_gpu(cp16));
+            common_params cp16d;
+            cp16d.card_preset = "16dense";
+            assert(!common_is_small_card_preset_or_gpu(cp16d));
+            auto has_env = [](const common_card_preset & p, const char * k, const char * v) {
+                for (const auto & kv : p.env) {
+                    if (kv.first == k && (v == nullptr || kv.second == v)) { return true; }
+                }
+                return false;
+            };
+            for (const char * dn : { "8dense", "10dense", "12dense", "16dense" }) {
+                const auto & dp = common_card_preset_get(dn);
+                assert(!has_env(dp, "LLAMA_LSA_GRAPH_REUSE", "0"));
+                assert(has_env(dp, "GGML_CUDA_AIF_STAGED_GEMM", "1"));
+            }
+            const auto & p8d = common_card_preset_get("8dense");
+            assert(has_env(p8d, "LLAMA_LSA_ADAPT", "0"));
+            assert(has_env(p8d, "LLAMA_LSA_KEEP", "16384"));
+        }
         assert(common_card_preset_auto_pick("", 24576).empty());
         assert(common_card_preset_auto_pick("nosuch", 24576).empty());
         {
@@ -404,6 +432,17 @@ static void test(void) {
             assert(!parse_card({"--preset", "auto"}, none));
             assert(!parse_card({"--preset", "auto-headless", "-m", "/nonexistent/x.gguf"}, none));
             assert(!parse_card({"--preset", "auto", "headless", "-m", "/nonexistent/x.gguf"}, none));
+        }
+        for (const auto & args : std::vector<std::vector<std::string>>{
+                {"--preset", "16qwen4"}, {"16qwen4"}, {"--preset", "16qwen4", "headless"},
+                {"16qwen4", "headless"}, {"16qwen4-headless"}, {"--preset", "16qwen4-headless"}}) {
+            common_params selected;
+            assert(parse_card(args, selected));
+            const bool headless = args.back() == "headless" || string_ends_with(args.back(), "-headless");
+            assert(selected.card_preset == "16qwen4" && selected.card_preset_ctx_default && selected.fit_params);
+            assert(selected.card_preset_headless == headless && selected.n_ctx == 262144);
+            assert(!common_is_small_card_preset_or_gpu(selected));
+            assert(common_default_draft_window_cap(1, common_is_small_card_preset_or_gpu(selected)) == 249856);
         }
         for (const std::string name : {"24dense", "16dense", "12dense", "10dense", "8dense"}) {
             for (const auto & args : std::vector<std::vector<std::string>>{
@@ -553,12 +592,13 @@ static void test(void) {
             common_params multi;
             assert(parse_card({"-np", std::to_string(slots), "--preset", "24dense"}, multi));
             assert(multi.n_parallel == slots && multi.kv_unified && multi.speculative.draft.n_min == 4);
-            // DRAFTCAP default budget (unless a cap env is set): 2u=300K (149504/slot), 3u=350K (116736/slot), 4u=400K (100352/slot);
-            // the fit may step down to 65536, 16384, then the preset's 4096
+            // DRAFTCAP default budget on 24dense (unless a cap env is set): 2u=49152/slot (96K), 3u=21504/slot, 4u=16384/slot (64K);
+            // the fit may step down to strictly smaller rungs: 16384 (for >16384), then the preset's 4096
             const bool cap_env = !common_get_env("LLAMA_DRAFT_WINDOW_CAP").empty() || !common_get_env("LLAMA_PRESET_MU_WIN0").empty();
-            const int want_w = slots == 2 ? 149504 : (slots == 3 ? 116736 : 100352);
+            const int want_w = slots == 2 ? 49152 : (slots == 3 ? 21504 : 16384);
+            const std::vector<int32_t> want_l = slots <= 3 ? std::vector<int32_t>({16384, 4096}) : std::vector<int32_t>({4096});
             assert(cap_env || (multi.speculative.draft.attn_window == want_w &&
-                               multi.draft_window_ladder == std::vector<int32_t>({65536, 16384, 4096})));
+                               multi.draft_window_ladder == want_l));
             assert(multi.gdn_replay);
             assert(multi.speculative.draft.n_max == 5 && multi.speculative.draft.n_min_adaptive == 4);
             assert(multi.n_ubatch == 1024);
@@ -566,7 +606,7 @@ static void test(void) {
         }
         {
             // DRAFTCAP default drafter KV budget across slots: 1u=250K (249856), 2u=300K (149504/u), 3u=350K (116736/u),
-            // 4+u=400K/np (100352/u at 4u, 50176/u at 8u, floor 4096). A window >= slot ctx is kept as 0 (full).
+            // 4+u=192K/np (49152/u at 4u, 24576/u at 8u, floor 4096). A window >= slot ctx is kept as 0 (full).
             // LLAMA_DRAFT_WINDOW_CAP=N sets the cap, =off/0/false/no (or LLAMA_PRESET_MU_WIN0=off) keeps pre-cap windows.
             const std::string cap_saved  = common_get_env("LLAMA_DRAFT_WINDOW_CAP");
             const std::string win0_saved = common_get_env("LLAMA_PRESET_MU_WIN0");
@@ -580,8 +620,9 @@ static void test(void) {
             common_set_env("LLAMA_PRESET_MU_WIN0", "");
             for (int slots : {2, 3, 4}) {
                 const common_params p = window({"-np", std::to_string(slots), "--preset", "24dense"});
-                const int want_w = slots == 2 ? 149504 : (slots == 3 ? 116736 : 100352);
-                assert(p.speculative.draft.attn_window == want_w && p.draft_window_ladder == L({65536, 16384, 4096}));
+                const int want_w = slots == 2 ? 49152 : (slots == 3 ? 21504 : 16384);
+                const L want_l = slots <= 3 ? L({16384, 4096}) : L({4096});
+                assert(p.speculative.draft.attn_window == want_w && p.draft_window_ladder == want_l);
                 assert(p.gdn_replay && p.kv_unified && p.n_ubatch == 1024);
             }
             // one-slot 24dense already drafts with full attention: nothing changes, no ladder
@@ -602,7 +643,7 @@ static void test(void) {
             // SJ-KVaRN trunk keeps full attention (the SJ-KVaRN draft cache takes no window)
             {
                 const common_params big = window({"-np", "2", "--preset", "24dense", "-c", "400000"});
-                assert(big.speculative.draft.attn_window == 149504 && big.draft_window_ladder == L({65536, 16384, 4096}));
+                assert(big.speculative.draft.attn_window == 49152 && big.draft_window_ladder == L({16384, 4096}));
                 const common_params big1 = window({"--preset", "24dense", "-c", "400000"});
                 assert(big1.speculative.draft.attn_window == 0 && big1.draft_window_ladder.empty());
                 common_set_env("LLAMA_DRAFT_WINDOW_CAP", "100000");
@@ -612,7 +653,7 @@ static void test(void) {
             }
             for (const char * on : {"on", "true", "yes", "ON"}) {
                 common_set_env("LLAMA_DRAFT_WINDOW_CAP", on);
-                assert(window({"-np", "2", "--preset", "24dense"}).speculative.draft.attn_window == 149504);
+                assert(window({"-np", "2", "--preset", "24dense"}).speculative.draft.attn_window == 49152);
             }
             for (const char * off : {"off", "0", "false", "no", "OFF"}) {
                 common_set_env("LLAMA_DRAFT_WINDOW_CAP", off);
@@ -636,11 +677,11 @@ static void test(void) {
                 assert(mtp2.speculative.draft.attn_window == 149504 && mtp2.draft_window_ladder.empty());
                 const common_params mtp4 = window({"-m", "model_file.gguf", "-c", "1228800", "-np", "4",
                                                    "--spec-type", "draft-mtp-adaptive"});
-                assert(mtp4.speculative.draft.attn_window == 100352 && mtp4.draft_window_ladder.empty());
+                assert(mtp4.speculative.draft.attn_window == 49152 && mtp4.draft_window_ladder.empty());
                 const common_params mtp8 = window({"-m", "model_file.gguf", "-c", "1048576", "-np", "8",
                                                    "--spec-type", "draft-mtp-adaptive"});
-                assert(mtp8.speculative.draft.attn_window == 50176 && mtp8.draft_window_ladder.empty());
-                const common_params mtp4_small = window({"-m", "model_file.gguf", "-c", "212992", "-np", "4",
+                assert(mtp8.speculative.draft.attn_window == 24576 && mtp8.draft_window_ladder.empty());
+                const common_params mtp4_small = window({"-m", "model_file.gguf", "-c", "131072", "-np", "4",
                                                          "--spec-type", "draft-mtp-adaptive"});
                 assert(mtp4_small.speculative.draft.attn_window == 0 && mtp4_small.draft_window_ladder.empty());
                 const common_params mtp4_expl = window({"-m", "model_file.gguf", "-c", "1228800", "-np", "4",
@@ -652,9 +693,16 @@ static void test(void) {
                 const common_params ds = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-dspark",
                                                  "-c", "400000", "-np", "1"});
                 assert(ds.speculative.draft.dspark_window == 249856 && ds.draft_window_ladder.empty());
+                const common_params ds_256k = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-dspark",
+                                                      "-c", "262144", "-np", "1"});
+                assert(ds_256k.speculative.draft.dspark_window == 0);
                 const common_params ds_small = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-dspark",
                                                        "-c", "200000", "-np", "1"});
                 assert(ds_small.speculative.draft.dspark_window == 0);
+                common_set_env("LLAMA_DRAFT_WINDOW_CAP", "131072");
+                assert(window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-dspark", "-c", "262144", "-np", "1"})
+                           .speculative.draft.dspark_window == 131072);
+                common_set_env("LLAMA_DRAFT_WINDOW_CAP", "");
                 const common_params ds_expl = window({"-m", "model_file.gguf", "-md", "draft_file.gguf", "--spec-type", "draft-dspark",
                                                       "-c", "400000", "-np", "1", "--spec-dspark-window", "8192"});
                 assert(ds_expl.speculative.draft.dspark_window == 8192);
@@ -1569,6 +1617,126 @@ static void test(void) {
         assert(!draft.speculative.draft.cache_type_sj_kvarn_default);
     }
 
+    // SJ-KVaRN default Q8 staging + tail_max 4864, explicit opt-outs, sink-only compat, C API & kill switches
+    {
+        const char * prev_q8 = getenv("LLAMA_SJKVARN_Q8_STAGING");
+        const std::string saved_q8 = prev_q8 ? prev_q8 : "";
+        struct q8_env_guard {
+            std::string saved;
+            ~q8_env_guard() { common_set_env("LLAMA_SJKVARN_Q8_STAGING", saved); }
+        } guard{saved_q8};
+
+        common_set_env("LLAMA_SJKVARN_Q8_STAGING", "");
+        std::vector<std::string> sj_def_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4"};
+        common_params sj_def;
+        assert(common_params_parse(sj_def_argv.size(), list_str_to_char(sj_def_argv).data(), sj_def, LLAMA_EXAMPLE_SERVER));
+        common_sjkvarn_tail_default_apply(sj_def);
+        assert(sj_def.sj_kvarn_staging_type == GGML_TYPE_Q8_0);
+        assert(sj_def.sj_kvarn_sink_type == GGML_TYPE_COUNT);
+        assert(sj_def.sj_kvarn_tail == 4096 && sj_def.sj_kvarn_tail_max == 4864);
+
+        const llama_context_params capi_def = llama_context_default_params();
+        assert(capi_def.sj_kvarn_staging_type == GGML_TYPE_Q8_0);
+        assert(capi_def.sj_kvarn_sink_type == GGML_TYPE_COUNT);
+        assert(capi_def.sj_kvarn_tail_max == 4864);
+
+        // Explicit --sjkvarn-staging-type tq6_0 auto-selects f16 sink and restores 8192 adaptive ceiling
+        std::vector<std::string> sj_tq6_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                "--sjkvarn-staging-type", "tq6_0"};
+        common_params sj_tq6;
+        assert(common_params_parse(sj_tq6_argv.size(), list_str_to_char(sj_tq6_argv).data(), sj_tq6, LLAMA_EXAMPLE_SERVER));
+        common_sjkvarn_tail_default_apply(sj_tq6);
+        assert(sj_tq6.sj_kvarn_staging_type == GGML_TYPE_TQ6_0);
+        assert(sj_tq6.sj_kvarn_sink_type == GGML_TYPE_F16);
+        assert(sj_tq6.sj_kvarn_tail_max == 8192);
+
+        // Explicit --sjkvarn-sink-type f16 alone auto-selects compatible tq6_0 staging and 8192 adaptive ceiling
+        std::vector<std::string> sj_f16sink_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                "--sjkvarn-sink-type", "f16"};
+        common_params sj_f16sink;
+        assert(common_params_parse(sj_f16sink_argv.size(), list_str_to_char(sj_f16sink_argv).data(), sj_f16sink, LLAMA_EXAMPLE_SERVER));
+        common_sjkvarn_tail_default_apply(sj_f16sink);
+        assert(sj_f16sink.sj_kvarn_staging_type == GGML_TYPE_TQ6_0);
+        assert(sj_f16sink.sj_kvarn_sink_type == GGML_TYPE_F16);
+        assert(sj_f16sink.sj_kvarn_tail_max == 8192);
+
+        // Env LLAMA_ARG_SJKVARN_STAGING_TYPE=tq6_0 overridden by CLI --sjkvarn-staging-type q8_0 restores tail_max 4864
+        const char * prev_stg_env = getenv("LLAMA_ARG_SJKVARN_STAGING_TYPE");
+        const std::string saved_stg_env = prev_stg_env ? prev_stg_env : "";
+        common_set_env("LLAMA_ARG_SJKVARN_STAGING_TYPE", "tq6_0");
+        std::vector<std::string> sj_env_cli_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                "--sjkvarn-staging-type", "q8_0"};
+        common_params sj_env_cli;
+        assert(common_params_parse(sj_env_cli_argv.size(), list_str_to_char(sj_env_cli_argv).data(), sj_env_cli, LLAMA_EXAMPLE_SERVER));
+        common_set_env("LLAMA_ARG_SJKVARN_STAGING_TYPE", saved_stg_env);
+        common_sjkvarn_tail_default_apply(sj_env_cli);
+        assert(sj_env_cli.sj_kvarn_staging_type == GGML_TYPE_Q8_0);
+        assert(sj_env_cli.sj_kvarn_sink_type == GGML_TYPE_COUNT);
+        assert(sj_env_cli.sj_kvarn_tail_max == 4864);
+
+        // Argument-order invariance: LLAMA_ARG_SJKVARN_TAIL=6144 with CLI --sjkvarn-staging-type q8_0 --sjkvarn-tail 4096 (both orders) -> 4864
+        {
+            const char * prev_tail_env = getenv("LLAMA_ARG_SJKVARN_TAIL");
+            const std::string saved_tail_env = prev_tail_env ? prev_tail_env : "";
+            common_set_env("LLAMA_ARG_SJKVARN_TAIL", "6144");
+            std::vector<std::string> ord1 = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                    "--sjkvarn-staging-type", "q8_0", "--sjkvarn-tail", "4096"};
+            std::vector<std::string> ord2 = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                    "--sjkvarn-tail", "4096", "--sjkvarn-staging-type", "q8_0"};
+            common_params p_ord1, p_ord2;
+            assert(common_params_parse(ord1.size(), list_str_to_char(ord1).data(), p_ord1, LLAMA_EXAMPLE_SERVER));
+            assert(common_params_parse(ord2.size(), list_str_to_char(ord2).data(), p_ord2, LLAMA_EXAMPLE_SERVER));
+            common_set_env("LLAMA_ARG_SJKVARN_TAIL", saved_tail_env);
+            common_sjkvarn_tail_default_apply(p_ord1);
+            common_sjkvarn_tail_default_apply(p_ord2);
+            assert(p_ord1.sj_kvarn_tail == 4096 && p_ord1.sj_kvarn_tail_max == 4864);
+            assert(p_ord2.sj_kvarn_tail == 4096 && p_ord2.sj_kvarn_tail_max == 4864);
+        }
+
+        // LLAMA_SJKVARN_Q8_STAGING=0 restores legacy TQ6 + F16 sink + max(8192, tail) across common and C API
+        common_set_env("LLAMA_SJKVARN_Q8_STAGING", "0");
+        common_params sj_off;
+        assert(common_params_parse(sj_def_argv.size(), list_str_to_char(sj_def_argv).data(), sj_off, LLAMA_EXAMPLE_SERVER));
+        common_sjkvarn_tail_default_apply(sj_off);
+        assert(sj_off.sj_kvarn_staging_type == GGML_TYPE_TQ6_0);
+        assert(sj_off.sj_kvarn_sink_type == GGML_TYPE_F16);
+        assert(sj_off.sj_kvarn_tail_max == 8192);
+
+        // Explicit --sjkvarn-sink-type staging under rollback keeps inheriting sink while rolling staging back to tq6_0
+        std::vector<std::string> sj_inh_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                "--sjkvarn-sink-type", "staging"};
+        common_params sj_inh;
+        assert(common_params_parse(sj_inh_argv.size(), list_str_to_char(sj_inh_argv).data(), sj_inh, LLAMA_EXAMPLE_SERVER));
+        common_sjkvarn_tail_default_apply(sj_inh);
+        assert(sj_inh.sj_kvarn_staging_type == GGML_TYPE_TQ6_0);
+        assert(sj_inh.sj_kvarn_sink_type == GGML_TYPE_COUNT);
+        assert(sj_inh.sj_kvarn_tail_max == 8192);
+
+        // Intermediate explicit tail 6144 under rollback restores 8192 (not 6144)
+        std::vector<std::string> sj_tail6144_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                "--sjkvarn-tail", "6144"};
+        common_params sj_tail6144;
+        assert(common_params_parse(sj_tail6144_argv.size(), list_str_to_char(sj_tail6144_argv).data(), sj_tail6144, LLAMA_EXAMPLE_SERVER));
+        common_sjkvarn_tail_default_apply(sj_tail6144);
+        assert(sj_tail6144.sj_kvarn_staging_type == GGML_TYPE_TQ6_0);
+        assert(sj_tail6144.sj_kvarn_tail == 6144 && sj_tail6144.sj_kvarn_tail_max == 8192);
+
+        // Explicit --sjkvarn-staging-type q8_0 under LLAMA_SJKVARN_Q8_STAGING=0 keeps q8_0 and 4864 ceiling
+        std::vector<std::string> sj_expl_q8_argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                "--sjkvarn-staging-type", "q8_0"};
+        common_params sj_expl_q8;
+        assert(common_params_parse(sj_expl_q8_argv.size(), list_str_to_char(sj_expl_q8_argv).data(), sj_expl_q8, LLAMA_EXAMPLE_SERVER));
+        common_sjkvarn_tail_default_apply(sj_expl_q8);
+        assert(sj_expl_q8.sj_kvarn_staging_type == GGML_TYPE_Q8_0);
+        assert(sj_expl_q8.sj_kvarn_sink_type == GGML_TYPE_COUNT);
+        assert(sj_expl_q8.sj_kvarn_tail_max == 4864);
+
+        const llama_context_params capi_off = llama_context_default_params();
+        assert(capi_off.sj_kvarn_staging_type == GGML_TYPE_TQ6_0);
+        assert(capi_off.sj_kvarn_sink_type == GGML_TYPE_F16);
+        assert(capi_off.sj_kvarn_tail_max == 8192);
+    }
+
     argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "draft-mtp-adaptive",
             "--spec-draft-sjkvarn", "-ctk", "sjkvarn3", "-ctv", "sjkvarn2", "--sjkvarn-body-type", "sjkvarn4t",
             "--sjkvarn-staging-type", "tq6_0", "--sjkvarn-sink-type", "f16", "--sjkvarn-tail", "4096",
@@ -1688,8 +1856,19 @@ static void test(void) {
                 case 8: unsupported.speculative.draft.n_max = -1; break;
             }
             assert(common_speculative_draft_sj_kvarn_error(unsupported) != nullptr);
-            const auto fallback = common_base_params_to_speculative(unsupported);
-            assert(!fallback.speculative.draft.sj_kvarn && fallback.speculative.draft.vocab_map == "auto");
+            if (mode == 2) {
+                const std::string saved_rm24h = common_get_env("LLAMA_MTP_MULTI_RM24H");
+                common_set_env("LLAMA_MTP_MULTI_RM24H", "");
+                const auto fallback_def = common_base_params_to_speculative(unsupported);
+                assert(!fallback_def.speculative.draft.sj_kvarn && fallback_def.speculative.draft.vocab_map == "auto:rm24h");
+                common_set_env("LLAMA_MTP_MULTI_RM24H", "0");
+                const auto fallback_off = common_base_params_to_speculative(unsupported);
+                assert(!fallback_off.speculative.draft.sj_kvarn && fallback_off.speculative.draft.vocab_map == "auto");
+                common_set_env("LLAMA_MTP_MULTI_RM24H", saved_rm24h);
+            } else {
+                const auto fallback = common_base_params_to_speculative(unsupported);
+                assert(!fallback.speculative.draft.sj_kvarn && fallback.speculative.draft.vocab_map == "auto");
+            }
         }
         for (int mode = 0; mode < 4; ++mode) {
             auto overridden = automatic;
@@ -2197,6 +2376,27 @@ static void test(void) {
         argv.back() = "--no-kv-unified";
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), kv_unified_off, LLAMA_EXAMPLE_SERVER));
         assert(kv_unified_off.kv_unified_set && !kv_unified_off.kv_unified);
+
+        // --slot-ctx and --kv-unified-per-slot enable unified KV unless explicitly disabled with --no-kv-unified
+        common_params slot_ctx_auto_kvu;
+        std::vector<std::string> a_sctx = {"binary_name", "-m", "model.gguf", "-np", "4", "--slot-ctx", "524288,131072,131072,131072"};
+        assert(common_params_parse(a_sctx.size(), list_str_to_char(a_sctx).data(), slot_ctx_auto_kvu, LLAMA_EXAMPLE_SERVER));
+        assert(!slot_ctx_auto_kvu.kv_unified_set && slot_ctx_auto_kvu.kv_unified);
+
+        common_params slot_ctx_no_kvu;
+        a_sctx.push_back("--no-kv-unified");
+        assert(common_params_parse(a_sctx.size(), list_str_to_char(a_sctx).data(), slot_ctx_no_kvu, LLAMA_EXAMPLE_SERVER));
+        assert(slot_ctx_no_kvu.kv_unified_set && !slot_ctx_no_kvu.kv_unified);
+
+        common_params per_slot_auto_kvu;
+        std::vector<std::string> a_per = {"binary_name", "-m", "model.gguf", "-np", "4", "--kv-unified-per-slot", "32768"};
+        assert(common_params_parse(a_per.size(), list_str_to_char(a_per).data(), per_slot_auto_kvu, LLAMA_EXAMPLE_SERVER));
+        assert(!per_slot_auto_kvu.kv_unified_set && per_slot_auto_kvu.kv_unified);
+
+        common_params per_slot_no_kvu;
+        a_per.push_back("--no-kv-unified");
+        assert(common_params_parse(a_per.size(), list_str_to_char(a_per).data(), per_slot_no_kvu, LLAMA_EXAMPLE_SERVER));
+        assert(per_slot_no_kvu.kv_unified_set && !per_slot_no_kvu.kv_unified);
     }
 
     {
@@ -2284,6 +2484,37 @@ static void test(void) {
         common_params p_expl_np;
         std::vector<std::string> a256_np = {"binary_name", "-m", q4_256, "-np", "4"};
         assert(common_params_parse(a256_np.size(), list_str_to_char(a256_np).data(), p_expl_np, LLAMA_EXAMPLE_SERVER));
+
+        // --preset 16qwen4 --fit off must still apply the 249856 non-DSJ MTP draft window cap
+        {
+            const std::string q4_mtp = (tmp_dir / "q4_mtp.gguf").string();
+            struct ggml_context * gctx = ggml_init({ 2*ggml_tensor_overhead() + 512, nullptr, false });
+            assert(gctx);
+            struct gguf_context * gm = gguf_init_empty();
+            gguf_set_val_str(gm, "general.architecture", "qwen4exp");
+            gguf_set_val_u32(gm, "qwen4exp.block_count", 1);
+            gguf_set_val_u32(gm, "qwen4exp.attention.key_length", 256);
+            gguf_set_val_u32(gm, "qwen4exp.attention.value_length", 256);
+            gguf_set_val_u32(gm, "qwen4exp.nextn_predict_layers", 1);
+            gguf_set_val_u32(gm, "qwen4exp.context_length", 262144);
+            struct ggml_tensor * t = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, 2, 2);
+            ggml_set_name(t, "blk.0.nextn.eh_proj.weight");
+            for (int i = 0; i < 4; ++i) { ((float *) t->data)[i] = 1.0f; }
+            gguf_add_tensor(gm, t);
+            assert(gguf_write_to_file(gm, q4_mtp.c_str(), /*only_meta=*/false));
+            gguf_free(gm);
+            ggml_free(gctx);
+
+            common_params p_16fitoff;
+            std::vector<std::string> a_16 = {"binary_name", "--preset", "16qwen4", "--fit", "off", "-ngl", "0", "-m", q4_mtp};
+            assert(common_params_parse(a_16.size(), list_str_to_char(a_16).data(), p_16fitoff, LLAMA_EXAMPLE_SERVER));
+            assert(common_speculative_apply_model_default(p_16fitoff));
+            auto mp = common_model_params_to_llama(p_16fitoff);
+            auto cp = common_context_params_to_llama(p_16fitoff);
+            common_fit_apply(p_16fitoff, mp, cp);
+            assert(p_16fitoff.speculative.draft.attn_window == 249856);
+            assert(p_16fitoff.draft_window_ladder.empty());
+        }
         assert(p_expl_np.n_parallel_explicit && p_expl_np.n_parallel == 4);
 
         common_params p_dummy;
@@ -2432,14 +2663,25 @@ static void test(void) {
             assert(common_context_params_to_llama(p_ds4_mu).kv_gpu_tokens == expected_kv_gpu);
 
             // Custom QSA arch with indexer_top_k=4096 automatically raises minimum CLOCK cells above 32768
+            // (with default tail_max=4864: 128 + 4864 + 257*128 = 37888 -> padded 40960; legacy tail_max=8192 -> 45056)
             common_params p_custom_mu;
             std::vector<std::string> a_custom_mu = {"binary_name", "-m", custom_qsa, "-ctk", "sjkvarn4", "-ctv", "sjkvarn4", "-np", "2", "-c", "524288"};
             assert(common_params_parse(a_custom_mu.size(), list_str_to_char(a_custom_mu).data(), p_custom_mu, LLAMA_EXAMPLE_SERVER));
             const uint32_t expected_custom_tok = expected_kv_gpu > 0
                 ? common_qsa_clock_min_cells(p_custom_mu.sj_kvarn_sink, p_custom_mu.sj_kvarn_tail, p_custom_mu.sj_kvarn_tail_max, 4096)
                 : 0u;
-            assert(expected_custom_tok == (expected_kv_gpu > 0 ? 45056u : 0u));
+            assert(expected_custom_tok == (expected_kv_gpu > 0 ? 40960u : 0u));
             assert(common_context_params_to_llama(p_custom_mu).kv_gpu_tokens == expected_custom_tok);
+
+            common_params p_custom_mu_legacy;
+            std::vector<std::string> a_custom_mu_legacy = {"binary_name", "-m", custom_qsa, "-ctk", "sjkvarn4", "-ctv", "sjkvarn4",
+                "--sjkvarn-tail-max", "8192", "-np", "2", "-c", "524288"};
+            assert(common_params_parse(a_custom_mu_legacy.size(), list_str_to_char(a_custom_mu_legacy).data(), p_custom_mu_legacy, LLAMA_EXAMPLE_SERVER));
+            const uint32_t expected_custom_legacy = expected_kv_gpu > 0
+                ? common_qsa_clock_min_cells(p_custom_mu_legacy.sj_kvarn_sink, p_custom_mu_legacy.sj_kvarn_tail, p_custom_mu_legacy.sj_kvarn_tail_max, 4096)
+                : 0u;
+            assert(expected_custom_legacy == (expected_kv_gpu > 0 ? 45056u : 0u));
+            assert(common_context_params_to_llama(p_custom_mu_legacy).kv_gpu_tokens == expected_custom_legacy);
 
             // Non-QSA qwen4exp (compress_ratios all 0) disables CLOCK paging cleanly
             common_params p_no_qsa;

@@ -263,8 +263,27 @@ bool ggml_cuda_q4f_q8p_glu_launch(
     const int64_t K = w_gate->ne[0];
     const int64_t M = w_gate->ne[1];
     const int64_t T = src1->ne[1];
-    if (T < 2 || T > 8 || T > ggml_cuda_q8a16_max_t() ||
+    const int q8a16_max = ggml_cuda_q8a16_max_t();
+    if (q8a16_max <= 0) {
+        return false;
+    }
+    const bool allow_wide = [] {
+        if (const char * e = std::getenv("GGML_CUDA_Q8P_WIDE"); e && *e) {
+            return std::atoi(e) != 0;
+        }
+        if (const char * e = std::getenv("GGML_CUDA_Q4_MU_WIDE"); e && *e) {
+            return std::atoi(e) != 0;
+        }
+        return true;
+    }();
+    const int64_t slice_cap = std::min<int64_t>(8, q8a16_max);
+    const int64_t max_t = (allow_wide && slice_cap >= 2) ? 32 : slice_cap;
+    if (T < 2 || T > max_t ||
             K <= 0 || (K % (8 * QK8_0)) != 0 || M <= 0 || M > INT_MAX) {
+        return false;
+    }
+    // Reject partitions whose minimum slice width would drop below 2 (e.g. slice_cap == 2 with odd T) before launching any kernel.
+    if (T > slice_cap && (T / ((T + slice_cap - 1) / slice_cap)) < 2) {
         return false;
     }
     if (!ggml_cuda_q8p_is_planar(w_gate) || !ggml_cuda_q8p_is_planar(w_up) ||
@@ -301,15 +320,36 @@ bool ggml_cuda_q4f_q8p_glu_launch(
     const int64_t sx = (int64_t) (src1->nb[1] / sizeof(float));
     const int64_t sd = (int64_t) (dst->nb[1] / sizeof(float));
 
-    switch ((int) T) {
-        case 2: q4f_q8p_glu_dispatch_t<2>(vg, sg, vu, su, xp, sx, dp, sd, (int) M, nb, stream); break;
-        case 3: q4f_q8p_glu_dispatch_t<3>(vg, sg, vu, su, xp, sx, dp, sd, (int) M, nb, stream); break;
-        case 4: q4f_q8p_glu_dispatch_t<4>(vg, sg, vu, su, xp, sx, dp, sd, (int) M, nb, stream); break;
-        case 5: q4f_q8p_glu_dispatch_t<5>(vg, sg, vu, su, xp, sx, dp, sd, (int) M, nb, stream); break;
-        case 6: q4f_q8p_glu_dispatch_t<6>(vg, sg, vu, su, xp, sx, dp, sd, (int) M, nb, stream); break;
-        case 7: q4f_q8p_glu_dispatch_t<7>(vg, sg, vu, su, xp, sx, dp, sd, (int) M, nb, stream); break;
-        case 8: q4f_q8p_glu_dispatch_t<8>(vg, sg, vu, su, xp, sx, dp, sd, (int) M, nb, stream); break;
-        default: return false;
+    auto dispatch_slice = [&](const float * xs, float * ds, int tc) -> bool {
+        switch (tc) {
+            case 2: q4f_q8p_glu_dispatch_t<2>(vg, sg, vu, su, xs, sx, ds, sd, (int) M, nb, stream); return true;
+            case 3: q4f_q8p_glu_dispatch_t<3>(vg, sg, vu, su, xs, sx, ds, sd, (int) M, nb, stream); return true;
+            case 4: q4f_q8p_glu_dispatch_t<4>(vg, sg, vu, su, xs, sx, ds, sd, (int) M, nb, stream); return true;
+            case 5: q4f_q8p_glu_dispatch_t<5>(vg, sg, vu, su, xs, sx, ds, sd, (int) M, nb, stream); return true;
+            case 6: q4f_q8p_glu_dispatch_t<6>(vg, sg, vu, su, xs, sx, ds, sd, (int) M, nb, stream); return true;
+            case 7: q4f_q8p_glu_dispatch_t<7>(vg, sg, vu, su, xs, sx, ds, sd, (int) M, nb, stream); return true;
+            case 8: q4f_q8p_glu_dispatch_t<8>(vg, sg, vu, su, xs, sx, ds, sd, (int) M, nb, stream); return true;
+            default: return false;
+        }
+    };
+    if (T <= slice_cap) {
+        if (!dispatch_slice(xp, dp, (int) T)) {
+            return false;
+        }
+    } else {
+        // Balanced slices of <= slice_cap columns (e.g. T=10 -> 5+5, T=12 -> 6+6, T=16 -> 8+8); small shared-expert weights stay L2-resident.
+        const int cap = (int) slice_cap;
+        const int n_slices = ((int) T + cap - 1) / cap;
+        int t0 = 0;
+        for (int s = 0; s < n_slices; ++s) {
+            const int rem = (int) T - t0;
+            const int left = n_slices - s;
+            const int tc = (rem + left - 1) / left;
+            if (!dispatch_slice(xp + (int64_t) t0 * sx, dp + (int64_t) t0 * sd, tc)) {
+                return false;
+            }
+            t0 += tc;
+        }
     }
     CUDA_CHECK(cudaGetLastError());
     g_q4f_q8p_glu_count.fetch_add(1, std::memory_order_relaxed);

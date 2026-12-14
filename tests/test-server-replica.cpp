@@ -668,6 +668,211 @@ static void test_replica_mmproj_placement() {
     std::filesystem::remove(aud_path);
 }
 
+static void test_asym_slot_ctx_partition_and_routing() {
+    constexpr int32_t k_1m   = 1048576;
+    constexpr int32_t k_300k = 307200;
+
+    // 1. Auto-replica param eligibility allows --slot-ctx while still rejecting explicit device/offload pins.
+    {
+        common_params p;
+        p.n_parallel = 4;
+        p.kv_unified = true;
+        p.slot_ctx   = { k_1m, k_300k, k_300k, k_300k };
+        CHECK(server_replica_auto_params_ok(p));
+
+        { common_params q = p; q.tensor_split[0] = 1.0f; CHECK(!server_replica_auto_params_ok(q)); }
+        { common_params q = p; q.main_gpu = 1;           CHECK(!server_replica_auto_params_ok(q)); }
+        { common_params q = p; q.n_cpu_moe_set = true;   CHECK(!server_replica_auto_params_ok(q)); }
+        { common_params q = p; q.n_cpu_moe_auto = true;  CHECK(!server_replica_auto_params_ok(q)); }
+        { common_params q = p; q.no_kv_offload = true;   CHECK(!server_replica_auto_params_ok(q)); }
+        { common_params q = p; q.n_gpu_layers = 0;       CHECK(!server_replica_auto_params_ok(q)); }
+    }
+
+    // 2. Context-balanced contiguous slot partitioning.
+    {
+        const std::vector<int32_t> asym = { k_1m, k_300k, k_300k, k_300k };
+        const std::vector<int> counts = server_replica_partition_slots(asym, k_1m + 3 * k_300k, 4, 2);
+        CHECK(counts.size() == 2 && counts[0] == 1 && counts[1] == 3);
+
+        // Verify per-replica params for the [1, 3] split.
+        common_params base;
+        base.n_parallel = 4;
+        base.kv_unified = true;
+        base.slot_ctx   = asym;
+        base.n_ctx      = k_1m + 3 * k_300k;
+        int d0 = 0, d1 = 1;
+        ggml_backend_dev_t dev0 = reinterpret_cast<ggml_backend_dev_t>(&d0);
+        ggml_backend_dev_t dev1 = reinterpret_cast<ggml_backend_dev_t>(&d1);
+        common_params rp0 = server_replica_make_params_for_test(base, dev0, 0, 0, 2, counts[0], 4);
+        common_params rp1 = server_replica_make_params_for_test(base, dev1, 1, counts[0], 2, counts[1], 4);
+        CHECK(rp0.n_parallel == 1 && rp0.n_ctx == k_1m && rp0.slot_ctx.size() == 1 && rp0.slot_ctx[0] == k_1m);
+        CHECK(rp1.n_parallel == 3 && rp1.n_ctx == 3 * k_300k && rp1.slot_ctx.size() == 3 &&
+              rp1.slot_ctx[0] == k_300k && rp1.slot_ctx[1] == k_300k && rp1.slot_ctx[2] == k_300k);
+
+        // Verify resolve_global_slot maps 0,1,2,3 -> (0,0), (1,0), (1,1), (1,2).
+        server_replica_plan plan;
+        plan.use_replica    = true;
+        plan.total_slots    = 4;
+        plan.slot_offsets   = { 0, 1 };
+        plan.replica_params = { rp0, rp1 };
+        server_replica_pool pool(std::move(plan));
+        int rep = -1, loc = -1;
+        CHECK(pool.resolve_global_slot(0, rep, loc) && rep == 0 && loc == 0);
+        CHECK(pool.resolve_global_slot(1, rep, loc) && rep == 1 && loc == 0);
+        CHECK(pool.resolve_global_slot(2, rep, loc) && rep == 1 && loc == 1);
+        CHECK(pool.resolve_global_slot(3, rep, loc) && rep == 1 && loc == 2);
+    }
+    {
+        // Reversed asymmetric order: [300K, 300K, 300K, 1M] -> [3, 1].
+        const std::vector<int> counts = server_replica_partition_slots(
+                { k_300k, k_300k, k_300k, k_1m }, k_1m + 3 * k_300k, 4, 2);
+        CHECK(counts.size() == 2 && counts[0] == 3 && counts[1] == 1);
+    }
+    {
+        // Symmetric 300K x 4 on 2 replicas -> still [2, 2].
+        const std::vector<int> counts = server_replica_partition_slots(
+                { k_300k, k_300k, k_300k, k_300k }, 4 * k_300k, 4, 2);
+        CHECK(counts.size() == 2 && counts[0] == 2 && counts[1] == 2);
+    }
+    {
+        // Symmetric 5 slots on 2 replicas -> [3, 2] (front-loaded tie-break).
+        const std::vector<int> counts = server_replica_partition_slots(
+                { k_300k, k_300k, k_300k, k_300k, k_300k }, 5 * k_300k, 5, 2);
+        CHECK(counts.size() == 2 && counts[0] == 3 && counts[1] == 2);
+    }
+    {
+        // Mixed fixed + shared (0) slots: [1M, 0, 0, 0] with total_n_ctx = 1M + 900K -> [1, 3].
+        const std::vector<int> counts = server_replica_partition_slots(
+                { k_1m, 0, 0, 0 }, k_1m + 3 * k_300k, 4, 2);
+        CHECK(counts.size() == 2 && counts[0] == 1 && counts[1] == 3);
+    }
+    {
+        // 3 replicas with [1M, 300K, 300K, 300K, 300K] -> [1, 2, 2].
+        const std::vector<int> counts = server_replica_partition_slots(
+                { k_1m, k_300k, k_300k, k_300k, k_300k }, k_1m + 4 * k_300k, 5, 3);
+        CHECK(counts.size() == 3 && counts[0] == 1 && counts[1] == 2 && counts[2] == 2);
+    }
+
+    // 3. Tightest-fit routing protection for oversized slots.
+    {
+        std::vector<server_replica_route_view> views(2);
+        // GPU 0: dedicated 1M main-chat slot
+        views[0].cap            = 1;
+        views[0].http_in_flight = 0;
+        views[0].max_slot_n_ctx = k_1m;
+        views[0].slots          = { { false, -1, {}, k_1m } };
+
+        // GPU 1: 3 x 300K subagent slots
+        views[1].cap            = 3;
+        views[1].http_in_flight = 0;
+        views[1].max_slot_n_ctx = k_300k;
+        views[1].slots          = {
+            { false, -1, {}, k_300k },
+            { false, -1, {}, k_300k },
+            { false, -1, {}, k_300k },
+        };
+
+        const llama_tokens subagent_50k = make_seq(1000, 50000);
+        const llama_tokens main_600k    = make_seq(200000, 600000);
+        const llama_tokens main_100k    = make_seq(500000, 100000);
+
+        // (a) Cold 50K subagent routes to GPU 1 (300K replica) even with rr_cursor pointing at idle GPU 0.
+        CHECK(server_replica_select_best(views, subagent_50k, 0) == 1);
+
+        // (b) With 1 and 2 subagents already busy on GPU 1, next cold 50K subagent STILL goes to GPU 1
+        //     rather than stealing idle GPU 0's 1M slot.
+        views[1].http_in_flight = 1;
+        views[1].slots[0]       = { true, 100, subagent_50k, k_300k };
+        CHECK(server_replica_select_best(views, make_seq(70000, 50000), 0) == 1);
+
+        views[1].http_in_flight = 2;
+        views[1].slots[1]       = { true, 101, make_seq(70000, 50000), k_300k };
+        CHECK(server_replica_select_best(views, make_seq(130000, 50000), 0) == 1);
+
+        // (c) 600K main chat routes strictly to GPU 0 (only replica with >= 600K slot).
+        CHECK(server_replica_select_best(views, main_600k, 1) == 0);
+
+        // (d) Warm continuation of a 100K chat on GPU 0 returns straight to GPU 0 even when GPU 1 is idle.
+        views[0].http_in_flight = 0;
+        views[0].slots[0]       = { false, 200, main_100k, k_1m };
+        views[1].http_in_flight = 0;
+        views[1].slots          = {
+            { false, -1, {}, k_300k },
+            { false, -1, {}, k_300k },
+            { false, -1, {}, k_300k },
+        };
+        llama_tokens main_100k_t2 = main_100k;
+        main_100k_t2.push_back(999999);
+        CHECK(server_replica_select_best(views, main_100k_t2, 1) == 0);
+
+        // (e) Cold 50K subagent sharing a 54-token header with the 100K main chat on GPU 0 still goes to GPU 1.
+        llama_tokens subagent_shared_hdr(main_100k.begin(), main_100k.begin() + 54);
+        auto tail = make_seq(900000, 49946);
+        subagent_shared_hdr.insert(subagent_shared_hdr.end(), tail.begin(), tail.end());
+        CHECK(server_replica_select_best(views, subagent_shared_hdr, 0) == 1);
+
+        // (f) When all 3 slots on GPU 1 are busy, a 4th 50K request spills cleanly onto idle GPU 0.
+        views[1].http_in_flight = 3;
+        views[1].slots[0].busy  = true;
+        views[1].slots[1].busy  = true;
+        views[1].slots[2].busy  = true;
+        CHECK(server_replica_select_best(views, subagent_50k, 1) == 0);
+
+        // (g) Busy oversized slot on GPU 1 must NOT make GPU 1 win tightest-fit over idle GPU 0 when GPU 1's only idle slot is too small.
+        {
+            std::vector<server_replica_route_view> busy_views(2);
+            busy_views[0].cap            = 1;
+            busy_views[0].http_in_flight = 0;
+            busy_views[0].max_slot_n_ctx = k_1m;
+            busy_views[0].slots          = { { false, -1, {}, k_1m } };
+
+            busy_views[1].cap            = 2;
+            busy_views[1].http_in_flight = 1;
+            busy_views[1].max_slot_n_ctx = k_300k;
+            busy_views[1].slots          = {
+                { true,  100, subagent_50k, k_300k }, // busy fitting slot
+                { false, -1,  {},           65536  }, // idle slot too small for 150K
+            };
+            const llama_tokens mid_150k = make_seq(300000, 150000);
+            CHECK(server_replica_select_best(busy_views, mid_150k, 1) == 0);
+        }
+
+        // (h) Fixed --slot-ctx with base.n_ctx == 0 (-c 0) still computes rp.n_ctx = sum_r cleanly.
+        {
+            common_params base;
+            base.n_parallel = 4;
+            base.kv_unified = true;
+            base.slot_ctx   = { k_1m, k_300k, k_300k, k_300k };
+            base.n_ctx      = 0;
+            int d0 = 0, d1 = 1;
+            ggml_backend_dev_t dev0 = reinterpret_cast<ggml_backend_dev_t>(&d0);
+            ggml_backend_dev_t dev1 = reinterpret_cast<ggml_backend_dev_t>(&d1);
+            common_params rp0 = server_replica_make_params_for_test(base, dev0, 0, 0, 2, 1, 4);
+            common_params rp1 = server_replica_make_params_for_test(base, dev1, 1, 1, 2, 3, 4);
+            CHECK(rp0.n_ctx == k_1m && rp1.n_ctx == 3 * k_300k);
+        }
+
+        // (i) Exhausted D-share slot (slot.n_ctx == 0 while max_slot_n_ctx > 0) must NOT count as idle fit or steal from idle replica.
+        {
+            std::vector<server_replica_route_view> share_views(2);
+            share_views[0].cap            = 1;
+            share_views[0].http_in_flight = 0;
+            share_views[0].max_slot_n_ctx = k_1m;
+            share_views[0].slots          = { { false, -1, {}, k_1m } };
+
+            share_views[1].cap            = 2;
+            share_views[1].http_in_flight = 1;
+            share_views[1].max_slot_n_ctx = k_300k;
+            share_views[1].slots          = {
+                { true,  100, make_seq(1, 290000), k_300k }, // busy shared slot holding budget
+                { false, -1,  {},                  0      }, // exhausted idle shared slot (0 tokens free)
+            };
+            const llama_tokens req_50k = make_seq(500000, 50000);
+            CHECK(server_replica_select_best(share_views, req_50k, 1) == 0);
+        }
+    }
+}
+
 int main() {
     test_cold_spread_with_shared_prompt();
     test_multi_turn_prefix_affinity();
@@ -681,6 +886,7 @@ int main() {
     test_tsplit_auto1_env();
     test_onegpu_eligibility();
     test_replica_mmproj_placement();
+    test_asym_slot_ctx_partition_and_routing();
 
     std::printf("test-server-replica: ALL TESTS PASSED\n");
     return 0;

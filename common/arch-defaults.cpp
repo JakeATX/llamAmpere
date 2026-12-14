@@ -265,8 +265,8 @@ R"ARCHJSON(
         {"env": "LLAMA_Q4S_DQ",                       "value": "1",    "why": "device-side draft probability query"},
         {"env": "LLAMA_Q4S_PIPESTOP",                 "value": "0.88", "why": "exact keep-then-decide MTP confidence stop"},
         {"env": "LLAMA_Q4S_PIPESTOP_SURV",            "value": "0.70", "why": "cumulative survival floor for PIPESTOP"},
-        {"env": "LLAMA_Q4S_PIPESTOP_NMIN",            "value": "1",    "why": "minimum kept draft tokens before early stop"},
-        {"env": "LLAMA_Q4S_PIPESTOP_NMAX",            "value": "7",    "multi_slot_value": "3", "small_value": "3", "why": "allow PIPESTOP MTP draft depth up to 7 on 24 GB 1u (stays 3 on -np > 1 and <24 GB small cards; =3 kill switch)"},
+        {"env": "LLAMA_Q4S_PIPESTOP_NMIN",            "value": "1",    "two_slot_value": "2", "why": "minimum kept draft tokens before early stop (2 on 24 GB 2u to avoid w1 stalls now that N=9..16 verify cliff is closed; =1 kill switch)"},
+        {"env": "LLAMA_Q4S_PIPESTOP_NMAX",            "value": "7",    "two_slot_value": "6", "multi_slot_value": "3", "small_value": "3", "why": "allow PIPESTOP MTP draft depth up to 7 on 24 GB 1u and 6 on 24 GB 2u (stays 3 on -np > 2 and <24 GB small cards; =3 kill switch)"},
         {"env": "LLAMA_RTB_GDNSNAP",                  "value": "1",    "single_slot": true, "why": "single pre-span GDN snapshot for copy-first (-np 1 only)"},
         {"env": "LLAMA_SPEC_COPY_FIRST",              "value": "4",    "single_slot": true, "why": "exact copy-first lookup spans (max 4, -np 1 only)"},
         {"env": "LLAMA_SPEC_COPY_FIRST_MIN",          "value": "8",    "single_slot": true, "why": "copy-first trigger match length (-np 1 only)"},
@@ -621,11 +621,14 @@ static const json * spec_env_for_run(const json * row, const common_params & par
 }
 
 static std::string apply_env_value(const json & e, const common_params & params) {
-    if (params.n_parallel > 1 && e.contains("multi_slot_value")) {
-        return e["multi_slot_value"].get<std::string>();
-    }
     if (std::strcmp(card_class(params), "small") == 0 && e.contains("small_value")) {
         return e["small_value"].get<std::string>();
+    }
+    if (params.n_parallel == 2 && e.contains("two_slot_value")) {
+        return e["two_slot_value"].get<std::string>();
+    }
+    if (params.n_parallel > 1 && e.contains("multi_slot_value")) {
+        return e["multi_slot_value"].get<std::string>();
     }
     return e["value"].get<std::string>();
 }
