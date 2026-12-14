@@ -15764,7 +15764,14 @@ struct test_mul_mat_id_route_skip : public test_case {
     // the skipped rows differ before the mask; only the masked output is defined
     bool run_whole_graph() override { return true; }
 
-    const char * required_fusion() override { return "mmq_route_skip"; }
+    // Q4_K and IQ4_XS batches of 9..32 tokens (up to 256 routes) take the wide expert GEMV on NVIDIA Ampere and newer
+    // (GGML_CUDA_Q4_MU_WIDE, default on), which computes every route; those cases are numeric-only
+    const char * required_fusion() override {
+        const char * e = getenv("GGML_CUDA_Q4_MU_WIDE");
+        const bool wide = (type_a == GGML_TYPE_Q4_K || type_a == GGML_TYPE_IQ4_XS) && (!e || !*e || atoi(e) != 0) &&
+            n > 8 && n <= 32 && n_used * n <= 256;
+        return wide ? nullptr : "mmq_route_skip";
+    }
 
     std::string vars() override {
         return VARS_TO_STR7(type_a, n_mats, n_used, b, m, n, k);
@@ -19080,9 +19087,15 @@ struct test_mul_mat_shared_src1 : public test_case {
     // (Q8_0 on CDNA1), so only n <= 4 is guaranteed to route to mmvq everywhere. Larger n stays
     // numeric-only rather than reporting a missing fusion on a correct build. Native TQ weights
     // quantize their activation on their own path, so those cases are numeric-only too.
+    // Q8_0 weights take the Q8A16 matvec on NVIDIA (GGML_CUDA_Q8A16, default on, up to GGML_CUDA_Q8A16_MAXT = 8
+    // columns), which reads the f32 activation and quantizes nothing, so those cases are numeric-only as well.
     const char * required_fusion() override {
         const bool tq = type == GGML_TYPE_TQ4_1S || type == GGML_TYPE_TQ3_1S;
-        return n <= 4 && !tq ? "q8_cache_hits" : nullptr;
+        const char * e_q8a16 = getenv("GGML_CUDA_Q8A16");
+        const char * e_maxt  = getenv("GGML_CUDA_Q8A16_MAXT");
+        const bool q8a16 = type == GGML_TYPE_Q8_0 && (!e_q8a16 || atoi(e_q8a16) != 0) &&
+                           n <= (e_maxt ? atoi(e_maxt) : 8);
+        return n <= 4 && !tq && !q8a16 ? "q8_cache_hits" : nullptr;
     }
 
     std::string vars() override {
@@ -37166,15 +37179,15 @@ struct test_gffn_p9 : public test_ink_nvfp4_moe {
         return !e || !*e || strcmp(e, "k64") == 0 || strcmp(e, "1") == 0;
     }
     bool p9_expected() {
-        // main: GFFN_P9 default follows NVFP4_MOE_PF_FAST (+ _FUSE_SITU); token floor 64 FAST / 512 base, or GGML_CUDA_NVFP4PF_MIN_T
+        // GFFN_P9 is opt-in (GGML_CUDA_GFFN_P9=1, as ggml_cuda_gffn_p9_on); token floor in prefill_min_t()
         const char * p9 = getenv("GGML_CUDA_GFFN_P9");
-        const bool fast_on = not_off("GGML_CUDA_NVFP4_MOE_PF_FAST");
-        const bool p9_on = (p9 != nullptr && *p9) ? (atoi(p9) != 0)
-            : (fast_on && not_off("GGML_CUDA_NVFP4_MOE_PF_FAST_FUSE_SITU"));
-        const char * mt = getenv("GGML_CUDA_NVFP4PF_MIN_T");
-        const int64_t min_t = (mt && atoi(mt) > 0) ? (int64_t) atoi(mt) : (fast_on ? 64 : 512);
-        return scaled && p9_on && T >= min_t && nvfp4pf_on() &&
+        const bool p9_on = p9 != nullptr && *p9 && atoi(p9) != 0;
+        return scaled && p9_on && T >= prefill_min_t() && nvfp4pf_on() &&
             inkglue_on("GGML_CUDA_INKGLUE") && inkglue_on("GGML_CUDA_INKGLUE_SITU");
+    }
+    int64_t prefill_min_t() {
+        const char * mt = getenv("GGML_CUDA_NVFP4PF_MIN_T");
+        return (mt && atoi(mt) > 0) ? (int64_t) atoi(mt) : (not_off("GGML_CUDA_NVFP4_MOE_PF_FAST") ? 64 : 512);
     }
     bool xq_expected() {
         return p9_expected() && switch_on("GGML_CUDA_GFFN_P9_XQ") && not_off("GGML_CUDA_NK_PF_MM") &&
@@ -37273,7 +37286,10 @@ struct test_gffn_p9 : public test_ink_nvfp4_moe {
             dn = dn->src[0];
         }
         GGML_ASSERT(dn->op == GGML_OP_MUL_MAT_ID);
-        checked.push_back(dn->src[1]);
+        // below the prefill width the MoE kernels need not write it (the decode kernels fuse gate_up, SITU and down)
+        if (T >= prefill_min_t()) {
+            checked.push_back(dn->src[1]);
+        }
         checked.push_back(out);
         return out;
     }
