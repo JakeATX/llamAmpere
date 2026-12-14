@@ -2376,6 +2376,27 @@ static void test(void) {
         argv.back() = "--no-kv-unified";
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), kv_unified_off, LLAMA_EXAMPLE_SERVER));
         assert(kv_unified_off.kv_unified_set && !kv_unified_off.kv_unified);
+
+        // --slot-ctx and --kv-unified-per-slot enable unified KV unless explicitly disabled with --no-kv-unified
+        common_params slot_ctx_auto_kvu;
+        std::vector<std::string> a_sctx = {"binary_name", "-m", "model.gguf", "-np", "4", "--slot-ctx", "524288,131072,131072,131072"};
+        assert(common_params_parse(a_sctx.size(), list_str_to_char(a_sctx).data(), slot_ctx_auto_kvu, LLAMA_EXAMPLE_SERVER));
+        assert(!slot_ctx_auto_kvu.kv_unified_set && slot_ctx_auto_kvu.kv_unified);
+
+        common_params slot_ctx_no_kvu;
+        a_sctx.push_back("--no-kv-unified");
+        assert(common_params_parse(a_sctx.size(), list_str_to_char(a_sctx).data(), slot_ctx_no_kvu, LLAMA_EXAMPLE_SERVER));
+        assert(slot_ctx_no_kvu.kv_unified_set && !slot_ctx_no_kvu.kv_unified);
+
+        common_params per_slot_auto_kvu;
+        std::vector<std::string> a_per = {"binary_name", "-m", "model.gguf", "-np", "4", "--kv-unified-per-slot", "32768"};
+        assert(common_params_parse(a_per.size(), list_str_to_char(a_per).data(), per_slot_auto_kvu, LLAMA_EXAMPLE_SERVER));
+        assert(!per_slot_auto_kvu.kv_unified_set && per_slot_auto_kvu.kv_unified);
+
+        common_params per_slot_no_kvu;
+        a_per.push_back("--no-kv-unified");
+        assert(common_params_parse(a_per.size(), list_str_to_char(a_per).data(), per_slot_no_kvu, LLAMA_EXAMPLE_SERVER));
+        assert(per_slot_no_kvu.kv_unified_set && !per_slot_no_kvu.kv_unified);
     }
 
     {
@@ -2463,6 +2484,37 @@ static void test(void) {
         common_params p_expl_np;
         std::vector<std::string> a256_np = {"binary_name", "-m", q4_256, "-np", "4"};
         assert(common_params_parse(a256_np.size(), list_str_to_char(a256_np).data(), p_expl_np, LLAMA_EXAMPLE_SERVER));
+
+        // --preset 16qwen4 --fit off must still apply the 249856 non-DSJ MTP draft window cap
+        {
+            const std::string q4_mtp = (tmp_dir / "q4_mtp.gguf").string();
+            struct ggml_context * gctx = ggml_init({ 2*ggml_tensor_overhead() + 512, nullptr, false });
+            assert(gctx);
+            struct gguf_context * gm = gguf_init_empty();
+            gguf_set_val_str(gm, "general.architecture", "qwen4exp");
+            gguf_set_val_u32(gm, "qwen4exp.block_count", 1);
+            gguf_set_val_u32(gm, "qwen4exp.attention.key_length", 256);
+            gguf_set_val_u32(gm, "qwen4exp.attention.value_length", 256);
+            gguf_set_val_u32(gm, "qwen4exp.nextn_predict_layers", 1);
+            gguf_set_val_u32(gm, "qwen4exp.context_length", 262144);
+            struct ggml_tensor * t = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, 2, 2);
+            ggml_set_name(t, "blk.0.nextn.eh_proj.weight");
+            for (int i = 0; i < 4; ++i) { ((float *) t->data)[i] = 1.0f; }
+            gguf_add_tensor(gm, t);
+            assert(gguf_write_to_file(gm, q4_mtp.c_str(), /*only_meta=*/false));
+            gguf_free(gm);
+            ggml_free(gctx);
+
+            common_params p_16fitoff;
+            std::vector<std::string> a_16 = {"binary_name", "--preset", "16qwen4", "--fit", "off", "-ngl", "0", "-m", q4_mtp};
+            assert(common_params_parse(a_16.size(), list_str_to_char(a_16).data(), p_16fitoff, LLAMA_EXAMPLE_SERVER));
+            assert(common_speculative_apply_model_default(p_16fitoff));
+            auto mp = common_model_params_to_llama(p_16fitoff);
+            auto cp = common_context_params_to_llama(p_16fitoff);
+            common_fit_apply(p_16fitoff, mp, cp);
+            assert(p_16fitoff.speculative.draft.attn_window == 249856);
+            assert(p_16fitoff.draft_window_ladder.empty());
+        }
         assert(p_expl_np.n_parallel_explicit && p_expl_np.n_parallel == 4);
 
         common_params p_dummy;

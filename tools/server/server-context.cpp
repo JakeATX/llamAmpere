@@ -5297,6 +5297,9 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                if (slot_ctx_share_budget > 0) {
+                    slot_ctx_share_update();
+                }
                 if (callback_slot_state) {
                     if (server_slot * s = get_slot_by_id(id_slot)) {
                         const llama_tokens toks = s->prompt.tokens.get_text_tokens();

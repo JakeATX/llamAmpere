@@ -980,7 +980,8 @@ int server_replica_select_best(
         int32_t min_idle_fit_ctx = std::numeric_limits<int32_t>::max();
         int32_t min_any_fit_ctx  = std::numeric_limits<int32_t>::max();
         for (const auto & slot : v.slots) {
-            const bool slot_fits = prompt_tokens.empty() || slot.n_ctx <= 0 || prompt_tokens.size() < (size_t) slot.n_ctx;
+            const bool slot_fits = prompt_tokens.empty() ||
+                    (slot.n_ctx > 0 ? prompt_tokens.size() < (size_t) slot.n_ctx : max_slot_ctx <= 0);
             if (slot_fits && slot.n_ctx > 0) {
                 min_any_fit_ctx = std::min(min_any_fit_ctx, slot.n_ctx);
             }

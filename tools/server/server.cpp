@@ -196,7 +196,7 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             SRV_ERR("%s", "--slot-ctx: shared slots (0) have a room that shrinks while they run, so --context-shift is not supported with them\n");
             return false;
         }
-        if (params.n_ctx == 0 && (uint32_t) params.fit_params_min_ctx != UINT32_MAX) {
+        if (params.n_ctx == 0) {
             int64_t sum = 0;
             for (const int32_t n : params.slot_ctx) {
                 sum += n;

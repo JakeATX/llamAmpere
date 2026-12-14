@@ -1451,6 +1451,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                                             opt_given("--spec-chain");
         params.spec_draft_window_explicit = opt_given("--spec-draft-window");
         params.speculative.draft.attn_window_set = params.spec_draft_window_explicit;
+        if ((!params.slot_ctx.empty() || params.kv_unified_per_slot > 0) && !params.kv_unified_set) {
+            params.kv_unified = true;
+        }
         if (params.split_mode == LLAMA_SPLIT_MODE_REPLICA && params.replicas == 0) {
             throw std::invalid_argument("--split-mode replica cannot be combined with --replicas off");
         }
@@ -2801,7 +2804,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use a single KV buffer shared across all sequences (default: disabled).\n"
-        "with auto slots, --slot-ctx or --kv-unified-per-slot enables it unless explicitly disabled",
+        "enabled automatically with --slot-ctx, --kv-unified-per-slot, or auto slots using them unless explicitly disabled",
         [](common_params & params, bool value) {
             params.kv_unified = value;
             params.kv_unified_set = true;

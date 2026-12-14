@@ -851,6 +851,25 @@ static void test_asym_slot_ctx_partition_and_routing() {
             common_params rp1 = server_replica_make_params_for_test(base, dev1, 1, 1, 2, 3, 4);
             CHECK(rp0.n_ctx == k_1m && rp1.n_ctx == 3 * k_300k);
         }
+
+        // (i) Exhausted D-share slot (slot.n_ctx == 0 while max_slot_n_ctx > 0) must NOT count as idle fit or steal from idle replica.
+        {
+            std::vector<server_replica_route_view> share_views(2);
+            share_views[0].cap            = 1;
+            share_views[0].http_in_flight = 0;
+            share_views[0].max_slot_n_ctx = k_1m;
+            share_views[0].slots          = { { false, -1, {}, k_1m } };
+
+            share_views[1].cap            = 2;
+            share_views[1].http_in_flight = 1;
+            share_views[1].max_slot_n_ctx = k_300k;
+            share_views[1].slots          = {
+                { true,  100, make_seq(1, 290000), k_300k }, // busy shared slot holding budget
+                { false, -1,  {},                  0      }, // exhausted idle shared slot (0 tokens free)
+            };
+            const llama_tokens req_50k = make_seq(500000, 50000);
+            CHECK(server_replica_select_best(share_views, req_50k, 1) == 0);
+        }
     }
 }
 
