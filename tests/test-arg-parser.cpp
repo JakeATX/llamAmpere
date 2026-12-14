@@ -553,12 +553,13 @@ static void test(void) {
             common_params multi;
             assert(parse_card({"-np", std::to_string(slots), "--preset", "24dense"}, multi));
             assert(multi.n_parallel == slots && multi.kv_unified && multi.speculative.draft.n_min == 4);
-            // DRAFTCAP default budget (unless a cap env is set): 2u=300K (149504/slot), 3u=350K (116736/slot), 4u=400K (100352/slot);
-            // the fit may step down to 65536, 16384, then the preset's 4096
+            // DRAFTCAP default budget (unless a cap env is set): 2u=300K (149504/slot), 3u=350K (116736/slot), 4u=128K (32768/slot);
+            // the fit may step down to strictly smaller rungs: 65536 (for >65536), 16384, then the preset's 4096
             const bool cap_env = !common_get_env("LLAMA_DRAFT_WINDOW_CAP").empty() || !common_get_env("LLAMA_PRESET_MU_WIN0").empty();
-            const int want_w = slots == 2 ? 149504 : (slots == 3 ? 116736 : 100352);
+            const int want_w = slots == 2 ? 149504 : (slots == 3 ? 116736 : 32768);
+            const std::vector<int32_t> want_l = slots < 4 ? std::vector<int32_t>({65536, 16384, 4096}) : std::vector<int32_t>({16384, 4096});
             assert(cap_env || (multi.speculative.draft.attn_window == want_w &&
-                               multi.draft_window_ladder == std::vector<int32_t>({65536, 16384, 4096})));
+                               multi.draft_window_ladder == want_l));
             assert(multi.gdn_replay);
             assert(multi.speculative.draft.n_max == 5 && multi.speculative.draft.n_min_adaptive == 4);
             assert(multi.n_ubatch == 1024);
@@ -566,7 +567,7 @@ static void test(void) {
         }
         {
             // DRAFTCAP default drafter KV budget across slots: 1u=250K (249856), 2u=300K (149504/u), 3u=350K (116736/u),
-            // 4+u=400K/np (100352/u at 4u, 50176/u at 8u, floor 4096). A window >= slot ctx is kept as 0 (full).
+            // 4+u=128K/np (32768/u at 4u, 16384/u at 8u, floor 4096). A window >= slot ctx is kept as 0 (full).
             // LLAMA_DRAFT_WINDOW_CAP=N sets the cap, =off/0/false/no (or LLAMA_PRESET_MU_WIN0=off) keeps pre-cap windows.
             const std::string cap_saved  = common_get_env("LLAMA_DRAFT_WINDOW_CAP");
             const std::string win0_saved = common_get_env("LLAMA_PRESET_MU_WIN0");
@@ -580,8 +581,9 @@ static void test(void) {
             common_set_env("LLAMA_PRESET_MU_WIN0", "");
             for (int slots : {2, 3, 4}) {
                 const common_params p = window({"-np", std::to_string(slots), "--preset", "24dense"});
-                const int want_w = slots == 2 ? 149504 : (slots == 3 ? 116736 : 100352);
-                assert(p.speculative.draft.attn_window == want_w && p.draft_window_ladder == L({65536, 16384, 4096}));
+                const int want_w = slots == 2 ? 149504 : (slots == 3 ? 116736 : 32768);
+                const L want_l = slots < 4 ? L({65536, 16384, 4096}) : L({16384, 4096});
+                assert(p.speculative.draft.attn_window == want_w && p.draft_window_ladder == want_l);
                 assert(p.gdn_replay && p.kv_unified && p.n_ubatch == 1024);
             }
             // one-slot 24dense already drafts with full attention: nothing changes, no ladder
@@ -636,11 +638,11 @@ static void test(void) {
                 assert(mtp2.speculative.draft.attn_window == 149504 && mtp2.draft_window_ladder.empty());
                 const common_params mtp4 = window({"-m", "model_file.gguf", "-c", "1228800", "-np", "4",
                                                    "--spec-type", "draft-mtp-adaptive"});
-                assert(mtp4.speculative.draft.attn_window == 100352 && mtp4.draft_window_ladder.empty());
+                assert(mtp4.speculative.draft.attn_window == 32768 && mtp4.draft_window_ladder.empty());
                 const common_params mtp8 = window({"-m", "model_file.gguf", "-c", "1048576", "-np", "8",
                                                    "--spec-type", "draft-mtp-adaptive"});
-                assert(mtp8.speculative.draft.attn_window == 50176 && mtp8.draft_window_ladder.empty());
-                const common_params mtp4_small = window({"-m", "model_file.gguf", "-c", "212992", "-np", "4",
+                assert(mtp8.speculative.draft.attn_window == 16384 && mtp8.draft_window_ladder.empty());
+                const common_params mtp4_small = window({"-m", "model_file.gguf", "-c", "131072", "-np", "4",
                                                          "--spec-type", "draft-mtp-adaptive"});
                 assert(mtp4_small.speculative.draft.attn_window == 0 && mtp4_small.draft_window_ladder.empty());
                 const common_params mtp4_expl = window({"-m", "model_file.gguf", "-c", "1228800", "-np", "4",
@@ -1808,8 +1810,19 @@ static void test(void) {
                 case 8: unsupported.speculative.draft.n_max = -1; break;
             }
             assert(common_speculative_draft_sj_kvarn_error(unsupported) != nullptr);
-            const auto fallback = common_base_params_to_speculative(unsupported);
-            assert(!fallback.speculative.draft.sj_kvarn && fallback.speculative.draft.vocab_map == "auto");
+            if (mode == 2) {
+                const std::string saved_rm24h = common_get_env("LLAMA_MTP_MULTI_RM24H");
+                common_set_env("LLAMA_MTP_MULTI_RM24H", "");
+                const auto fallback_def = common_base_params_to_speculative(unsupported);
+                assert(!fallback_def.speculative.draft.sj_kvarn && fallback_def.speculative.draft.vocab_map == "auto:rm24h");
+                common_set_env("LLAMA_MTP_MULTI_RM24H", "0");
+                const auto fallback_off = common_base_params_to_speculative(unsupported);
+                assert(!fallback_off.speculative.draft.sj_kvarn && fallback_off.speculative.draft.vocab_map == "auto");
+                common_set_env("LLAMA_MTP_MULTI_RM24H", saved_rm24h);
+            } else {
+                const auto fallback = common_base_params_to_speculative(unsupported);
+                assert(!fallback.speculative.draft.sj_kvarn && fallback.speculative.draft.vocab_map == "auto");
+            }
         }
         for (int mode = 0; mode < 4; ++mode) {
             auto overridden = automatic;

@@ -1566,12 +1566,18 @@ int common_default_draft_window_cap(int n_parallel, bool small_card) {
         const int aligned = ((total_budget / np) / 1024) * 1024;
         return std::max(4096, aligned);
     }
-    // 24 GB+ cards: 250K / 300K / 350K / 400K total for 1 / 2 / 3 / 4+ users,
-    // split evenly per user (249856 / 149504 / 116736 / 100352 / 400K/np), 1u <= 256K, floor 4096.
-    const int total_budget = np == 1 ? 250000 : (np == 2 ? 300000 : (np == 3 ? 350000 : 400000));
-    const int aligned = ((total_budget / np + 512) / 1024) * 1024;
-    const int capped  = np == 1 ? std::min(aligned, 256000) : aligned;
-    return std::max(4096, capped);
+    // 24 GB+ cards: 1u..3u keep 250K / 300K / 350K total (249856 / 149504 / 116736 per user)
+    // so 100K prompts stay unclipped for MTP acceptance; 4+u cap at 128K/np (32768 at 4u, 16384 at 8u, floor 4096)
+    // to prevent draft KV from starving the main KV pool.
+    // Kill switch: LLAMA_DRAFT_WINDOW_CAP=off keeps full slot context (or =N sets an explicit cap).
+    if (np <= 3) {
+        const int total_budget = np == 1 ? 250000 : (np == 2 ? 300000 : 350000);
+        const int aligned = ((total_budget / np + 512) / 1024) * 1024;
+        const int capped  = np == 1 ? std::min(aligned, 256000) : aligned;
+        return std::max(4096, capped);
+    }
+    const int aligned = ((131072 / np) / 1024) * 1024;
+    return std::max(4096, aligned);
 }
 
 bool common_is_small_card_preset_or_gpu(const common_params & params) {
@@ -2539,7 +2545,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             const int n_slot = cparams.n_ctx > 0 ? (int) (cparams.n_ctx / (params.kv_unified ? 1 : np)) : 0;
             // Apply the default drafter KV budget cap on non-DSJ MTP heads (e.g. qwen4exp at -np 1 where arg.cpp
             // left attn_window == 0 because the trunk uses SJ-KVaRN while the QSA MTP drafter uses tq5_0/turbo4).
-            if (!cap_off && params.speculative.draft.attn_window == 0 && kvgpu_info.arch == "qwen4exp" && n_slot > 0) {
+            // Never assign a window or step-down ladder when SJ-KVaRN drafting is explicitly requested (incompatible).
+            if (!cap_off && !params.speculative.draft.sj_kvarn && params.speculative.draft.attn_window == 0 && kvgpu_info.arch == "qwen4exp" && n_slot > 0) {
                 const bool cap_default = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes";
                 const int default_cap  = common_default_draft_window_cap(np, small_card_budget);
                 const int cap = cap_default ? default_cap : std::max(0, std::atoi(cap_env.c_str()));
@@ -2549,7 +2556,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                             cap, small_card_budget ? "small-card" : "24GB+", np, n_slot);
                 }
             }
-            if (!cap_off && params.draft_window_ladder.empty() && n_slot > 4096) {
+            if (!cap_off && !params.speculative.draft.sj_kvarn && params.draft_window_ladder.empty() && n_slot > 4096) {
                 const int eff_w = params.speculative.draft.attn_window > 0
                         ? std::min(params.speculative.draft.attn_window, n_slot) : n_slot;
                 for (int w : {65536, 16384, 4096}) {

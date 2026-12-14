@@ -1477,11 +1477,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // fork (DRAFTCAP, Jake 12-04: "cap the drafter window at 256K ctx by default for all models, and iterate from there";
     // replaces MULTI08-WIN0): when the MTP head drafts (the only drafter --spec-draft-window acts on; a draft file or
-    // DSpark is not touched), the default --spec-draft-window = min(slot ctx, 262144), one slot or several, with
-    // no preset or a 24 GB preset (small-card presets: see the scope note below). A window equal to the slot ctx is full attention, kept as 0 (the full-attention draft paths, e.g. the
-    // SJ-KVaRN draft cache, need 0). A slot ctx above the cap gives a 262144 attention window (with several unified slots
+    // DSpark is not touched), the default --spec-draft-window = min(slot ctx, common_default_draft_window_cap(np, small_card)),
+    // with no preset or a 24 GB preset (small-card presets: see the scope note below). A window equal to the slot ctx is full attention, kept as 0 (the full-attention draft paths, e.g. the
+    // SJ-KVaRN draft cache, need 0). A slot ctx above the cap gives a capped attention window (with several unified slots
     // the ring is still sized to n_ctx, so it masks, it does not save memory); one slot on a SJ-KVaRN trunk keeps 0 there,
-    // since the 4-bit SJ-KVaRN draft cache is smaller than a plain 262144 ring and does not take a window. So 24dense with
+    // since the 4-bit SJ-KVaRN draft cache is smaller than a plain ring and does not take a window. So 24dense with
     // several slots no longer defaults to 4096; 4096 (Jake 12-04 floor) is the last step of the fit's step-down (65536,
     // 16384, 4096), taken when the larger draft KV cannot keep the context and margin (common_init logs each step); fit off
     // or skipped keeps the old window. The small-card presets keep 2048 / 20480 for now (scope note below). An explicit --spec-draft-window
@@ -1582,8 +1582,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             LOG_INF("draft window %d kept (%s)\n", prev, off ? "draft window cap off" : "small-card preset: the cap waits for the fit to count the draft KV");
         }
         // DSpark (24ink etc.) and an MTP head shipped as a draft file: the same cap. Their default is full attention, so the cap
-        // only ever shrinks the draft KV (a 262144 window when the slot ctx is above it): no step-down needed. The presets'
-        // slot ctx is <= 262144 today, so nothing changes for them. An explicit --spec-dspark-window wins.
+        // only ever shrinks the draft KV when the slot ctx is above the per-slot budget cap: no step-down needed.
+        // An explicit --spec-dspark-window wins.
         if (!off && cap > 0 && n_slot > cap && params.speculative.has_dft()) {
             const bool dspark = std::find(params.speculative.types.begin(), params.speculative.types.end(),
                     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end();
@@ -6279,9 +6279,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--spec-draft-window"}, "N",
         "[EXPERIMENTAL] MTP drafter attention window: the drafter attends only to its last N positions plus "
-        "--spec-draft-window-sink sink positions; its KV cache becomes a ring of that size (default: min(slot ctx, 262144) when "
-        "the MTP head drafts, with no preset or a 24 GB preset (small-card presets keep their window), 0 = full attention; one slot on a SJ-KVaRN trunk and -c 0 keep their window; the fit steps down "
-        "when it does not fit; LLAMA_DRAFT_WINDOW_CAP=off keeps the old preset windows)",
+        "--spec-draft-window-sink sink positions; its KV cache becomes a ring of that size (default: min(slot ctx, 249856 / 149504 / 116736) "
+        "for 1..3 slots or min(slot ctx, 131072/np) for 4+ slots on 24 GB+ / no preset (small-card presets keep their window), 0 = full attention; "
+        "one slot on a SJ-KVaRN trunk and -c 0 keep their window; the fit steps down when it does not fit; LLAMA_DRAFT_WINDOW_CAP=off keeps the old preset windows)",
         [](common_params & params, int value) {
             params.speculative.draft.attn_window = std::max(0, value);
             params.speculative.draft.attn_window_set = true;
