@@ -2393,15 +2393,17 @@ static bool kv_tier_compute_default_hard_reserve(int device, size_t & reserve_ou
     const char * hl = std::getenv("LLAMA_KV_TIER_HEADLESS");
     const bool headless = hl && hl[0] && std::atoi(hl) != 0;
     const char * res_env = std::getenv("LLAMA_KV_TIER_RESERVE_MIB");
-    const size_t env_res = (res_env && res_env[0] && std::atol(res_env) > 0)
-            ? (size_t(std::atol(res_env)) * MiB) : (512u * MiB);
+    const long long parsed_res = (res_env && res_env[0]) ? std::strtoll(res_env, nullptr, 10) : 0ll;
+    const size_t env_res = parsed_res > 0 ? (size_t(parsed_res) * MiB) : (512u * MiB);
     size_t hard = env_res;
-    if (dtotal >= 20480u * MiB) {
+    if (dtotal >= 20480u * MiB && dtotal <= 26624u * MiB) {
+        // 24 GB-class card (e.g. RTX 3090 / 3090 Ti / 4090): hard cap = 23,552 MiB
         const size_t cap_floor = dtotal > 23552u * MiB ? (dtotal - 23552u * MiB) : 0u;
         hard = std::max(hard, cap_floor);
     } else {
-        const size_t small_floor = headless ? (500u * MiB) : (1024u * MiB);
-        hard = std::max(hard, small_floor);
+        // Small cards (8/10/12/16 GB) and >24 GB cards (32/48/80 GB): headed 1,024 MiB, headless 500 MiB
+        const size_t std_floor = headless ? (500u * MiB) : (1024u * MiB);
+        hard = std::max(hard, std_floor);
     }
     reserve_out = hard;
     free_out    = dfree;
@@ -2669,8 +2671,10 @@ ggml_backend_buffer_type_t ggml_backend_cuda_kv_tier_buffer_type(
     return res;
 }
 
+// Compare alloc_buffer (unique per buffer type) rather than get_name so MSVC /OPT:ICF
+// cannot fold kv_tier_buft_name with another buffer type's identical c_str() getter.
 bool ggml_cuda_kv_tier_is_buft(ggml_backend_buffer_type_t buft) {
-    return buft != nullptr && buft->iface.get_name == kv_tier_buft_name;
+    return buft != nullptr && buft->iface.alloc_buffer == kv_tier_buft_alloc;
 }
 
 bool ggml_cuda_kv_tier_buft_is_tiered(ggml_backend_buffer_type_t buft) {

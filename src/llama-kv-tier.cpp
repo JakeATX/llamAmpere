@@ -929,10 +929,21 @@ bool llama_kv_tier_runtime::evaluate(
         if (dec.action == LLAMA_KV_TIER_ACT_NONE) {
             if (e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM) {
                 // R4-H2: Reject incompatible explicit ceiling configurations BEFORE allowing any Stage 1 growth!
+                // If the ceiling itself is valid and Stage 1 already holds every required group within the ceiling
+                // (zero new VMM pages needed), warn instead of failing the batch on transient external VRAM dips.
+                const int64_t total_u_e = int64_t(e.total_records) * int64_t(u_per_rec);
+                const bool ceiling_incompatible = e.has_hot_ceiling && (
+                        e.hot_ceiling_cells <= 0 ||
+                        !llama_kv_tier_ceiling_fits_floor(probe_min_cells, e.hot_ceiling_cells, e.spec.unit_cells, total_u_e));
                 if (dec.budget_infeasible && e.has_hot_ceiling) {
-                    LLAMA_LOG_ERROR("%s: [KV-TIER] %s (hot_ceiling_cells=%lld)\n",
-                            __func__, dec.why.c_str(), (long long) e.hot_ceiling_cells);
-                    all_ok = false;
+                    if (ceiling_incompatible || clamped_need > e.mapped_groups || kv_tier_exceeds_explicit_ceiling(e, clamped_need)) {
+                        LLAMA_LOG_ERROR("%s: [KV-TIER] %s (hot_ceiling_cells=%lld)\n",
+                                __func__, dec.why.c_str(), (long long) e.hot_ceiling_cells);
+                        all_ok = false;
+                    } else {
+                        LLAMA_LOG_WARN("%s: [KV-TIER] %s (hot_ceiling_cells=%lld); keeping existing Stage 1 mapping (%u groups)\n",
+                                __func__, dec.why.c_str(), (long long) e.hot_ceiling_cells, e.mapped_groups);
+                    }
                 } else if (clamped_need > e.mapped_groups) {
                     if (!try_stage1_grow_capped(dec.budget_infeasible ? "infeasible cutover" : "Stage 1 grow")) {
                         all_ok = false;

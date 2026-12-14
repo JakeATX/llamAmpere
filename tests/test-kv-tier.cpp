@@ -96,6 +96,11 @@ static void test_vram_band_and_hard_caps() {
     CHECK(llama_kv_tier_hard_reserve(8192 * MiB, true)  == 500 * MiB);
     CHECK(llama_kv_tier_hard_reserve(12288 * MiB, false) == 1024 * MiB);
     CHECK(llama_kv_tier_hard_reserve(12288 * MiB, true)  == 500 * MiB);
+    // >24 GB cards (e.g. 32 GB RTX 5090, 80 GB A100): must NOT apply 24 GB 23,552 MiB cap subtraction!
+    CHECK(llama_kv_tier_hard_reserve(32768 * MiB, false) == 1024 * MiB);
+    CHECK(llama_kv_tier_hard_reserve(32768 * MiB, true)  == 500 * MiB);
+    CHECK(llama_kv_tier_hard_reserve(81920 * MiB, false) == 1024 * MiB);
+    CHECK(llama_kv_tier_hard_reserve(81920 * MiB, true)  == 500 * MiB);
 
     // Pool slack calibration: baseline_free = 1,600 MiB -> slack = 256 MiB -> adj_base = 1,344 MiB;
     // eff_reserve must NEVER drop below hard_floor (1,024 MiB on 24 GB).
@@ -1885,17 +1890,11 @@ static ggml_backend_meta_split_state test_kv_tier_meta_split_state(const ggml_te
 
 static void test_default_on_and_qsa_floor() {
     printf("[A6] Default-ON config + B1/M1-R2/M5-R2 QSA floor/ceiling/peak + H3-R2 mixed layers + M4-R2 overflow\n");
-    // When LLAMA_KV_TIER is unset in the test environment, default MUST match platform policy
-    // (auto ON on Linux, OFF on Windows; never force).
+    // When LLAMA_KV_TIER is unset in the test environment, default MUST be auto ON on all platforms (never force).
     const char * env_tier = std::getenv("LLAMA_KV_TIER");
     if (!env_tier || !env_tier[0]) {
-#if defined(_WIN32)
-        CHECK(llama_kv_tier_default_enabled() == false);
-        CHECK(llama_kv_tier_cfg().enabled == false);
-#else
         CHECK(llama_kv_tier_default_enabled() == true);
         CHECK(llama_kv_tier_cfg().enabled == true);
-#endif
         CHECK(llama_kv_tier_cfg().explicit_on == false);
         CHECK(llama_kv_tier_cfg().force_on == false);
     }
