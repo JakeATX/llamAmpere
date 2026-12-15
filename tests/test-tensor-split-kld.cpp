@@ -395,8 +395,8 @@ static bool test_ffn_stack_64l(
         int64_t K, int64_t FF, int64_t FF0, int64_t FF1, int64_t V, int64_t T,
         ggml_backend_t be_1, ggml_backend_t be_2, ggml_backend_t be_cpu,
         SplitMap & sm, uint32_t seed) {
-    constexpr int N_UNIQ = 4;
-    constexpr int N_LAYERS = 64;
+    static constexpr int N_UNIQ = 4;
+    static constexpr int N_LAYERS = 64;
 
     std::vector<std::vector<uint8_t>> wg_b(N_UNIQ), wu_b(N_UNIQ), wd_b(N_UNIQ);
     std::vector<std::vector<float>>   nw_b(N_UNIQ);
