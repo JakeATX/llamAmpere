@@ -1333,6 +1333,46 @@ static void test_fit_ram(const std::string & root) {
         CHECK(restored.tokens == text.tokens.get_text_tokens() && restored.main.size() == MiB);
     }
 
+    // Automatic RAM accounting (fit_ram=true) must also cache prompts with media chunks as placeholders
+    // and spill/flush them to the disk tier while respecting the 5 GiB RAM floor.
+    {
+        server_prompt media_p;
+        media_p.tokens = make_media_prompt("image_3", 55, 120);
+        CHECK(media_p.tokens.has_media());
+        auto * media_entry = projector.alloc(media_p, MiB, 0);
+        CHECK(media_entry != nullptr);
+        if (media_entry) {
+            CHECK(media_entry->prompt.tokens.has_media());
+            CHECK(projector.size() >= 2 * MiB + media_entry->prompt.tokens.media_placeholder_ram_bytes());
+            projector.flush_to_disk();
+            bool saw_media = false;
+            for (auto it_m = projector.disk.entries.begin(); it_m != projector.disk.entries.end(); ++it_m) {
+                if (it_m->media != nullptr) {
+                    saw_media = true;
+                    server_prompt_disk_record restored;
+                    CHECK(projector.disk.read(it_m, restored, projector.disk_read_budget()));
+                    server_tokens back = server_tokens::deserialize(restored.tokens, true);
+                    CHECK(back.has_media() && back.size() == media_p.tokens.size());
+                }
+            }
+            CHECK(saw_media);
+        }
+
+        // Over-limit media prompt under explicit --cache-ram (fit_ram=false) stages directly to disk.
+        server_prompt_cache small_ram(1, 0);
+        small_ram.disk = make_tier(root + "/media-overlimit-stage", "k", 0);
+        server_prompt big_media;
+        big_media.tokens = make_media_prompt("image_4", 56, 120);
+        auto * staged = small_ram.alloc(big_media, 2 * MiB, 0);
+        CHECK(staged == &small_ram.staging && small_ram.staging_pending);
+        if (staged) {
+            std::fill(staged->data.main.begin(), staged->data.main.end(), uint8_t(7));
+            small_ram.flush_to_disk();
+            CHECK(!small_ram.staging_pending && small_ram.disk.n_match() == 1);
+            CHECK(small_ram.disk.entries.front().media != nullptr);
+        }
+    }
+
     // The live floor can stop a sub-limit save after RAM use grows.
     pc->available_ram = []() { return 5 * GiB + MiB; };
     server_prompt q;
