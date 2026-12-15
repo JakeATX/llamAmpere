@@ -3,7 +3,7 @@
 // ([hc * n_embd] per token, BF16), so the trainer's frozen prelude is exactly the shipped file's.
 // Looped-core trainer and loop design: Jason Titus (loopedqwen / loopedqwen-next, MIT).
 //
-// usage: llama-loop-anchors -m MODEL.gguf -ngl 99 -c 32768 -b 4096 -ub 1024 \
+// usage: llama-loop-anchors -m MODEL.gguf -ngl 99 -c 32768 -b 4096 -ub 1024
 //            --anchor-tokens docs.i32 --anchor-index docs.idx --anchor-layer 12 --anchor-out anchors.bf16
 //   docs.i32: all documents' token ids back to back (int32); docs.idx: int64 (offset, length) pairs, in tokens.
 //   anchors.bf16: rows in the same order as docs.i32, hc * n_embd BF16 values per token.
