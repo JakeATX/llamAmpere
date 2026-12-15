@@ -1,7 +1,7 @@
 // Unit tests of the server prompt-cache defaults and disk tier (no model needed):
-//   RAM tier selection from mocked host memory, FIFO eviction (including the order rebuilt from mtimes after a
-//   restart), the free-space guard, key mismatch, corrupt / partial / outdated entry cleanup, and the
-//   supersede / dedupe rules.
+//   RAM tier selection from mocked host memory, eviction (including the order rebuilt from mtimes after a
+//   restart), the free-space guard, key mismatch, corrupt / partial / outdated entry cleanup, the
+//   supersede / dedupe rules, and the least-recently-used order and age limit.
 
 #if defined(__GNUC__) && !defined(__clang__)
 // the replaced global operator new below returns malloc memory on purpose
@@ -277,8 +277,9 @@ static bool write_entry(server_prompt_disk_tier & t, const entry_data & e) {
     return t.write(e.tokens, e.main, e.drft, e.ckpts, e.spec);
 }
 
-static server_prompt_disk_tier make_tier(const std::string & dir, const std::string & key, size_t limit) {
+static server_prompt_disk_tier make_tier(const std::string & dir, const std::string & key, size_t limit, int64_t max_age_s = 0) {
     server_prompt_disk_tier t;
+    t.max_age_s = max_age_s;
     // plenty of room unless a test says otherwise
     t.space_fn = [](const std::string &, uint64_t & cap, uint64_t & avail) { cap = 1000*GiB; avail = 900*GiB; return true; };
     std::string err;
@@ -954,6 +955,41 @@ static void test_mtmd_text_only_spills(const std::string & root) {
     CHECK(record.spec == std::vector<uint8_t>(17, 7));
 }
 
+static void test_max_age_and_touch(const std::string & root) {
+    const std::string dir = root + "/age";
+    const int64_t week = 7 * 86400;
+    const entry_data e1 = make_entry(41, 100, 64*1024, 0);
+    const entry_data e2 = make_entry(42, 100, 64*1024, 0);
+    const entry_data e3 = make_entry(43, 100, 64*1024, 0);
+
+    {
+        server_prompt_disk_tier t = make_tier(dir, "k", 0);
+        CHECK(write_entry(t, e1));
+        CHECK(write_entry(t, e2));
+        set_mtime_offset(find_entry(t, e1.tokens)->file, -8 * 86400);
+        set_mtime_offset(find_entry(t, e2.tokens)->file, -8 * 86400);
+    }
+    {
+        // no age limit: both kept, oldest first; touching e1 (a restore) moves it to the end and restarts its age
+        server_prompt_disk_tier t = make_tier(dir, "k", 0);
+        CHECK(t.entries.size() == 2);
+        t.touch(find_entry(t, e1.tokens));
+        CHECK(t.entries.back().tokens == e1.tokens);
+    }
+    {
+        // a week: e2 (unused for 8 days) is deleted at startup, the touched e1 stays
+        server_prompt_disk_tier t = make_tier(dir, "k", 0, week);
+        CHECK(t.entries.size() == 1 && t.entries.front().tokens == e1.tokens);
+        CHECK(count_files(dir, ".bin") == 1);
+
+        // an entry that ages while the server runs is deleted on the next write
+        find_entry(t, e1.tokens)->mtime -= (int64_t) 8 * 86400 * 1000000000LL;
+        CHECK(write_entry(t, e3));
+        CHECK(t.entries.size() == 1 && t.entries.front().tokens == e3.tokens);
+        CHECK(count_files(dir, ".bin") == 1);
+    }
+}
+
 // a cache entry keeps the adapter scales its KV state was computed with: in RAM, through the staging area, and on disk
 static void test_lora_scales(const std::string & root) {
     const std::string dir = root + "/lora";
@@ -1266,6 +1302,7 @@ int main() {
     test_owned_spec_state(root);
     test_fit_ram(root);
     test_disk_lookup_ram(root);
+    test_max_age_and_touch(root);
 
     std::error_code ec;
     fs::remove_all(root, ec);

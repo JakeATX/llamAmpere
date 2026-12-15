@@ -2225,7 +2225,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     // the disk tier competes under the same rule; a RAM entry wins ties
     // disk entries are text-only, so with a projector loaded they can still be a prefix of a prompt with media
     if (disk_enabled() && !admit_refused_disk.empty()) {
-        // forget refused files the disk tier no longer holds (FIFO-evicted or superseded)
+        // forget refused files the disk tier no longer holds (evicted or superseded)
         std::unordered_set<std::string> live;
         for (const auto & e : disk.entries) {
             if (admit_refused_disk.count(e.file)) {
@@ -2270,8 +2270,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
     }
 
-    // read a disk entry into a cache state (the file stays on disk: it is FIFO-evicted, or superseded once a longer
-    // prompt with this prefix is written)
+    // read a disk entry into a cache state (the file stays on disk: it is evicted, or superseded once a longer prompt with this prefix is written)
     const auto read_disk = [&](std::list<server_prompt_disk_entry>::iterator it, server_prompt_cache_state & state) {
         server_prompt_disk_record rec;
         const size_t budget = disk_read_budget();
@@ -2360,6 +2359,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         SRV_INF(" - restored prompt from disk in %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+        disk.touch(it_best_disk);
 
         prompt = std::move(state.prompt);
         if (t_kv_nonempty_us) { *t_kv_nonempty_us = 0; }
