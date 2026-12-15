@@ -12750,6 +12750,13 @@ struct test_conv_ring : public test_case {
     // decode widths (n_t <= 8) fold under GGML_VL_SF_CONVRING (the CONT3 window form also needs [CRP]); prefill
     // widths fold under GGML_CUDA_CONV_RING_PREFILL alone
     bool fusion_on() const {
+        // a channel-padded input view folds only through the zero-copy strided read (GGML_CUDA_SSM_CONV_ZEROCOPY)
+        if (guard == GM_PADDED_INPUT) {
+            const char * e = getenv("GGML_CUDA_SSM_CONV_ZEROCOPY");
+            if (e != nullptr && atoi(e) == 0) {
+                return false;
+            }
+        }
         if (guard == GM_STRIDED_PAST && n_s > 1 && !env_on("GGML_CUDA_CONV_RING_MU")) {
             return false;
         }
@@ -45069,7 +45076,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // [#110 SF fold 2] Each scatter has unique rows, but successive windows swap sequence ownership.
         test_cases.emplace_back(new t(256, 2, 2, 5, t::WM_RING, 0, { 2, 1 }, { 5, 6, 6, 5 }, false, false));
         test_cases.emplace_back(new t(256, 1, 2, 5, t::WM_RING, 0, { 2, 1 }, { 5, 6 }));
-        test_cases.emplace_back(new t(256, 2, 1, 5, t::WM_RING, 0, { 1 }, { 5, 9 }, false, false, t::GM_PADDED_INPUT));
+        test_cases.emplace_back(new t(256, 2, 1, 5, t::WM_RING, 0, { 1 }, { 5, 9 }, false, true, t::GM_PADDED_INPUT));
         test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_RING, 0, { 1 }, { 5 }, false, false, t::GM_EXTRA_READER));
         test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_RING, 0, { 1 }, { 5 }, false, false, t::GM_CACHE_BIAS));
         test_cases.emplace_back(new t(256, 2, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, false, t::GM_SHIFTED_WINDOWS));
