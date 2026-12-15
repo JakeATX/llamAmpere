@@ -3850,7 +3850,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // waits on a disk read or loses the table to page-cache eviction. On by default when the table fits with the RAM
     // headroom left free; otherwise (or LLAMA_PLE_RESIDENT=0) the old on-demand reads stay. LLAMA_PLE_RESIDENT=1 skips
     // the RAM check. A LLAMA_PLE_PROFILE row cache takes precedence.
-    if (per_layer_tok_embd && arch == LLM_ARCH_QWEN4EXP && can_prefetch.count(per_layer_tok_embd) &&
+    if (per_layer_tok_embd && (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_DEEPSEEK41) &&
+            can_prefetch.count(per_layer_tok_embd) &&
             !(getenv("LLAMA_PLE_PROFILE") && *getenv("LLAMA_PLE_PROFILE"))) {
         const char * env = getenv("LLAMA_PLE_RESIDENT");
         const bool force = env && atoi(env) == 1;
@@ -3866,7 +3867,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         "LLAMA_PLE_RESIDENT=0 = non-blocking warm/on-demand reads)\n", __func__, per_layer_tok_embd->name, bytes >> 20);
             }
         } else {
-            ple_warm = llama_ple_warm::create(per_layer_tok_embd);
+            // When the bounded hot-expert RAM tier is active (or on DeepSeek-V4.1 with LLAMA_PLE_RESIDENT=0 or a
+            // large >32 GiB Engram file), never try to background-warm the whole table into OS page cache; cap
+            // [PLEWARM] to the bounded <=2 GiB 4-way hot-row RAM cache instead so it never starves host experts.
+            const bool ram_tier_on = llama_moe_ram_tier_global() != nullptr;
+            const bool hot_only = ram_tier_on || (arch == LLM_ARCH_DEEPSEEK41 && (off || bytes > (32ull << 30)));
+            ple_warm = llama_ple_warm::create(per_layer_tok_embd, hot_only, hot_only ? 2048 : 0);
             if (!ple_warm) {
                 if (off) {
                     LLAMA_LOG_INFO("%s: [PLERAM] n-gram table read on demand (LLAMA_PLE_RESIDENT=0)\n", __func__);

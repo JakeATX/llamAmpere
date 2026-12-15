@@ -1,6 +1,6 @@
 #pragma once
 
-// [PLEPF] PLE page prefetch (default 4 readers, LLAMA_PLE_PREFETCH=<threads>, 0 = off, qwen4exp only).
+// [PLEPF] PLE / Engram page prefetch (default 4 readers, LLAMA_PLE_PREFETCH=<threads>, 0 = off, qwen4exp & deepseek41).
 //
 // The per_layer_token_embd table (27 GiB on Flash-Next) stays memory-mapped and mostly out of the page cache, and every
 // prompt token gathers ple_n_heads rows of it at scattered places. The normal input step reads the rows of one ubatch at

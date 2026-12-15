@@ -631,7 +631,7 @@ bool llama_ple_make_resident(const ggml_tensor * tensor) {
 #endif
 }
 
-std::unique_ptr<llama_ple_warm> llama_ple_warm::create(const ggml_tensor * tensor) {
+std::unique_ptr<llama_ple_warm> llama_ple_warm::create(const ggml_tensor * tensor, bool hot_only, size_t default_hot_mib) {
     const char * env_warm = getenv("LLAMA_PLE_ASYNC_WARM");
     if (ple_warm_env_off(env_warm)) {
         return nullptr;
@@ -641,7 +641,7 @@ std::unique_ptr<llama_ple_warm> llama_ple_warm::create(const ggml_tensor * tenso
         return nullptr;
     }
     const size_t bytes = ggml_nbytes(tensor);
-    const bool force_hot = env_warm && std::strcmp(env_warm, "hot") == 0;
+    const bool force_hot = (env_warm && std::strcmp(env_warm, "hot") == 0) || (hot_only && !(env_warm && std::strcmp(env_warm, "full") == 0));
     const bool force_full = env_warm && std::strcmp(env_warm, "full") == 0;
     if (bytes < (16ull << 20) && !force_hot && !force_full) {
         return nullptr;
@@ -734,7 +734,7 @@ std::unique_ptr<llama_ple_warm> llama_ple_warm::create(const ggml_tensor * tenso
     }
 
     // Smaller-RAM host mode: bounded sharded 4-way set-associative hot-row RAM cache.
-    size_t hot_mib = 2048;
+    size_t hot_mib = default_hot_mib > 0 ? default_hot_mib : 2048;
     if (const char * hm = getenv("LLAMA_PLE_HOT_CACHE_MIB"); hm && *hm) {
         char * end = nullptr;
         const long long v = std::strtoll(hm, &end, 10);
@@ -747,7 +747,7 @@ std::unique_ptr<llama_ple_warm> llama_ple_warm::create(const ggml_tensor * tenso
     }
     const size_t budget_bytes = std::min<size_t>(hot_mib << 20, spare / 2);
     const size_t slot_cost = w->row_bytes + sizeof(uint64_t);
-    const size_t min_sets = force_hot ? 16 : 1024;
+    const size_t min_sets = (env_warm && std::strcmp(env_warm, "hot") == 0) ? 16 : 1024;
     const size_t table_sets = std::max<size_t>(min_sets, ((size_t) w->n_rows) / WAYS + (((size_t) w->n_rows) % WAYS != 0));
     const size_t max_sets = std::min<size_t>(budget_bytes / (WAYS * slot_cost), table_sets);
     if (max_sets < min_sets) {

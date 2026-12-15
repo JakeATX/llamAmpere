@@ -50,7 +50,7 @@ bool llama_ple_make_resident(const ggml_tensor * tensor);
 // sharded 4-way hot-row RAM cache (for smaller-RAM hosts). Lifetime must stay strictly nested inside the
 // owning llama_model so tensor->data remains valid until destructor joins worker threads.
 struct llama_ple_warm {
-    static std::unique_ptr<llama_ple_warm> create(const ggml_tensor * tensor);
+    static std::unique_ptr<llama_ple_warm> create(const ggml_tensor * tensor, bool hot_only = false, size_t default_hot_mib = 0);
     ~llama_ple_warm();
 
     llama_ple_warm(const llama_ple_warm &) = delete;

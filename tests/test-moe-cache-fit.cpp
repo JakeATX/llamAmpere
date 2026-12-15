@@ -242,6 +242,22 @@ int main() {
                 "all non-positive weights should return empty split");
         expect(common_moe_cache_plan_layer_split(0, { 8 * GiB, 8 * GiB }).empty(),
                 "zero total layers should return empty split");
+
+        // DeepSeek-V4.1 Layer-20 KV-source boundary snapping (L0..19 GPU0, L20..39 + output GPU1)
+        auto dsv41 = common_moe_cache_plan_layer_split(41, { 10 * GiB, 10 * GiB });
+        expect(common_moe_cache_snap_dsv41_layer_split(dsv41, 40) && dsv41[0] == 20 && dsv41[1] == 21,
+                "DeepSeek-V4.1 symmetric 2-GPU split [21, 20] should snap to [20, 21] (L0..19 / L20..39+out)");
+        expect(!common_moe_cache_snap_dsv41_layer_split(dsv41, 40),
+                "already-snapped [20, 21] split should report no change");
+
+        std::vector<uint32_t> dsv41_sparse = { 0, 21, 0, 20 };
+        expect(common_moe_cache_snap_dsv41_layer_split(dsv41_sparse, 40) &&
+                dsv41_sparse[0] == 0 && dsv41_sparse[1] == 20 && dsv41_sparse[2] == 0 && dsv41_sparse[3] == 21,
+                "DeepSeek-V4.1 snap should handle 2 active GPUs among 4 devices");
+
+        std::vector<uint32_t> other_layers = { 25, 24 };
+        expect(!common_moe_cache_snap_dsv41_layer_split(other_layers, 48) && other_layers[0] == 25,
+                "non-40-layer models should not be snapped by DeepSeek-V4.1 Layer-20 rule");
     }
 
     if (failures != 0) {

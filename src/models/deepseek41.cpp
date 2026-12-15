@@ -2,6 +2,8 @@
 #include "llama-impl.h"
 
 #include "llama-kv-cache-dsv4.h"
+#include "llama-ple-cache.h"
+#include "llama-ple-prefetch.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -278,6 +280,69 @@ void llama_model_deepseek41::engram_hash(int e, const llama_ubatch & ubatch, con
     }
 }
 
+// Check whether a host-resident 2D Engram table can be gathered through [PLEWARM] / llama_ple_copy_rows as compact
+// raw quantized rows and dequantized directly on the Engram layer's GPU via ggml_get_rows (LLAMA_DSV41_PLE_RAW=0 disables).
+static bool dsv41_ple_raw_ok(const ggml_tensor * table, int64_t packed_ne0) {
+    static const bool env_on = [] {
+        const char * e = getenv("LLAMA_DSV41_PLE_RAW");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!env_on || !table || !table->data || !table->buffer || !ggml_backend_buffer_is_host(table->buffer)) {
+        return false;
+    }
+    if (!ggml_is_contiguous(table) || table->ne[2] != 1 || table->ne[3] != 1 || packed_ne0 <= 0) {
+        return false;
+    }
+    const ggml_type tp = table->type;
+    const int64_t bs = ggml_blck_size(tp);
+    if (bs <= 0 || packed_ne0 % bs != 0) {
+        return false;
+    }
+    switch (tp) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+            return true;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+            return packed_ne0 % 2 == 0;
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_MXFP4:
+            return packed_ne0 % 256 == 0;
+        default:
+            return false;
+    }
+}
+
+static ggml_backend_t dsv41_find_backend_for_dev(ggml_backend_sched_t sched, ggml_backend_dev_t dev) {
+    if (!sched || !dev) {
+        return nullptr;
+    }
+    for (int b = 0; b < ggml_backend_sched_get_n_backends(sched); ++b) {
+        ggml_backend_t be = ggml_backend_sched_get_backend(sched, b);
+        if (ggml_backend_get_device(be) == dev) {
+            return be;
+        }
+    }
+    return nullptr;
+}
+
 // cand_pin: +1e30 on the block with the newest compressed row of each query, so a partly filled block is always kept; the reference uses +inf, but a finite pin keeps fully masked blocks at -inf instead of NaN
 class llm_graph_input_dsv41 : public llm_graph_input_i {
 public:
@@ -288,6 +353,11 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     std::vector<ggml_tensor *> engram_ids;
+    std::vector<ggml_tensor *> engram_raw;
+    std::vector<ggml_tensor *> engram_raw_ids;
+    std::vector<uint8_t> raw_buf;
+    std::vector<int32_t> raw_iota;
+    llama_ple_prefetch * pf = nullptr;
     ggml_tensor * engram_keep = nullptr;    // 0 for embedding (image) tokens; only in mixed ubatches
     ggml_tensor * cand_pin = nullptr;
     bool cand_csa = false;
@@ -302,23 +372,66 @@ private:
 };
 
 void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
-    if (!engram_ids.empty()) {
+    const size_t n_engram = !engram_raw.empty() ? engram_raw.size() : engram_ids.size();
+    if (n_engram > 0) {
         // a token shared by several sequences has the same history in each, so its first sequence resolves it
         std::vector<llama_token> prev;
         mctx->get_raw()->get_prev_tokens(*ubatch, model.hparams.ple_ngram_size - 1, prev);
         // hash all Engram layers first so a lazily read table gets one batched readahead before the first gather
-        std::vector<std::vector<int32_t>> ids(engram_ids.size());
+        std::vector<std::vector<int32_t>> ids(n_engram);
         std::vector<int32_t> all;
-        for (size_t e = 0; e < engram_ids.size(); ++e) {
+        all.reserve(n_engram * (size_t) ubatch->n_tokens * (size_t) model.hparams.ple_n_heads);
+        for (size_t e = 0; e < n_engram; ++e) {
             model.engram_hash((int) e, *ubatch, prev, ids[e]);
             all.insert(all.end(), ids[e].begin(), ids[e].end());
         }
-        if (model.can_prefetch.count(model.per_layer_tok_embd)) {
-            llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
+        const bool warm_complete = model.ple_warm && model.ple_warm->is_complete();
+        const bool covered = pf && pf->consume(ubatch->n_tokens, all.data(), all.size());
+        if (!warm_complete && !covered && model.can_prefetch.count(model.per_layer_tok_embd)) {
+            llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size(),
+                    model.ram_fit_enabled() ? &model.prefetch_remaining : nullptr);
         }
-        for (size_t e = 0; e < engram_ids.size(); ++e) {
-            if (engram_ids[e]->buffer) {
-                ggml_backend_tensor_set(engram_ids[e], ids[e].data(), 0, ids[e].size()*sizeof(int32_t));
+        if (!engram_raw.empty()) {
+            const ggml_tensor * table = model.per_layer_tok_embd;
+            const size_t rb = ggml_row_size(table->type, table->ne[0]);
+            const size_t n_tok = ubatch->n_tokens;
+            if (raw_iota.size() != n_tok) {
+                raw_iota.resize(n_tok);
+                for (size_t i = 0; i < n_tok; ++i) {
+                    raw_iota[i] = (int32_t) i;
+                }
+            }
+            for (size_t e = 0; e < n_engram; ++e) {
+                ggml_tensor * raw = engram_raw[e];
+                ggml_tensor * rids = engram_raw_ids[e];
+                if (!raw || !raw->buffer || !rids || !rids->buffer) {
+                    continue;
+                }
+                const size_t nr = ids[e].size();
+                const size_t raw_bytes = nr * rb;
+                const bool raw_on_gpu = !ggml_backend_buffer_is_host(raw->buffer);
+                uint8_t * dst = nullptr;
+                if (!raw_on_gpu) {
+                    dst = (uint8_t *) raw->data;
+                } else {
+                    raw_buf.resize(raw_bytes);
+                    dst = raw_buf.data();
+                }
+                llama_ple_copy_rows(model.ple_warm.get(), table, ids[e].data(), nr, dst);
+                if (raw_on_gpu) {
+                    ggml_backend_tensor_set(raw, raw_buf.data(), 0, raw_bytes);
+                }
+                if (!ggml_backend_buffer_is_host(rids->buffer)) {
+                    ggml_backend_tensor_set(rids, raw_iota.data(), 0, n_tok * sizeof(int32_t));
+                } else {
+                    std::memcpy(rids->data, raw_iota.data(), n_tok * sizeof(int32_t));
+                }
+            }
+        } else {
+            for (size_t e = 0; e < engram_ids.size(); ++e) {
+                if (engram_ids[e]->buffer) {
+                    ggml_backend_tensor_set(engram_ids[e], ids[e].data(), 0, ids[e].size()*sizeof(int32_t));
+                }
             }
         }
     }
@@ -352,12 +465,18 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
 
 bool llm_graph_input_dsv41::can_reuse(const llm_graph_params & params) {
     mctx = static_cast<const llama_kv_cache_dsv4_context *>(params.mctx);
+    pf = params.ple_pf;
 
     bool res = true;
     for (auto * t : engram_ids) {
         res &= t->ne[0] == (int64_t) model.hparams.ple_n_heads*params.ubatch.n_tokens;
     }
-    res &= (engram_keep != nullptr) == (!engram_ids.empty() && params.ubatch.embd != nullptr);
+    for (size_t e = 0; e < engram_raw.size(); ++e) {
+        res &= engram_raw[e]->ne[1] == (int64_t) params.ubatch.n_tokens;
+        res &= engram_raw_ids[e]->ne[0] == (int64_t) params.ubatch.n_tokens;
+    }
+    const bool has_engram = !engram_ids.empty() || !engram_raw.empty();
+    res &= (engram_keep != nullptr) == (has_engram && params.ubatch.embd != nullptr);
     if (engram_keep) {
         res &= engram_keep->ne[2] == (int64_t) params.ubatch.n_tokens;
     }
@@ -785,20 +904,64 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, inp_dsv4->get_raw()->self_attn_mask.raw);
 
     auto inp41 = std::make_unique<llm_graph_input_dsv41>(model, inp_dsv4->mctx);
+    inp41->pf = ple_pf;
     // embedding input has no token ids: it skips Engram, like the reference's masked (image) positions
-    // the gathers go right after the token embeddings, so they share the first graph split (the table stays on the host)
+    // when the Engram table is a contiguous host tensor and the Engram layers run on GPU(s), gather compact raw
+    // quantized rows through [PLEWARM] / llama_ple_copy_rows and dequantize directly on each Engram layer's GPU.
+    const ggml_tensor * ple_table = model.per_layer_tok_embd;
+    const int64_t packed_ne0 = (int64_t) hparams.ple_head_dim * (int64_t) hparams.ple_n_heads;
+    bool use_raw_engram = ubatch.token && hparams.ple_n_heads > 0 && n_tokens >= 1 &&
+            model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+            ple_table && ple_table->ne[0] == (int64_t) hparams.ple_head_dim &&
+            dsv41_ple_raw_ok(ple_table, packed_ne0) &&
+            ggml_row_size(ple_table->type, packed_ne0) == (size_t) hparams.ple_n_heads * ggml_row_size(ple_table->type, ple_table->ne[0]);
+    if (use_raw_engram) {
+        for (int il = 0; il < n_layer; ++il) {
+            if (!hparams.is_ple(il)) {
+                continue;
+            }
+            const ggml_backend_dev_t dev_il = llama_model_dev_layer(&model, il);
+            if (!dev_il || ggml_backend_dev_type(dev_il) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                use_raw_engram = false;
+                break;
+            }
+        }
+    }
     std::vector<ggml_tensor *> engram_rows;
     for (int il = 0; ubatch.token && hparams.ple_n_heads > 0 && il < n_layer; ++il) {
         if (!hparams.is_ple(il)) {
             continue;
         }
-        ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) hparams.ple_n_heads*n_tokens);
-        ggml_set_name(ids, ("engram_ids-" + std::to_string(il)).c_str());
-        ggml_set_input(ids);
-        inp41->engram_ids.push_back(ids);
+        ggml_tensor * rows = nullptr;
+        if (use_raw_engram) {
+            const ggml_backend_dev_t dev_il = llama_model_dev_layer(&model, il);
+            ggml_backend_t gpu_be = dsv41_find_backend_for_dev(sched, dev_il);
+            ggml_tensor * raw = ggml_new_tensor_2d(ctx0, ple_table->type, packed_ne0, n_tokens);
+            ggml_set_name(raw, ("engram_raw-" + std::to_string(il)).c_str());
+            ggml_set_input(raw);
+            ggml_tensor * rids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+            ggml_set_name(rids, ("engram_raw_ids-" + std::to_string(il)).c_str());
+            ggml_set_input(rids);
+            if (gpu_be != nullptr) {
+                ggml_backend_sched_set_tensor_backend(sched, raw, gpu_be);
+                ggml_backend_sched_set_tensor_backend(sched, rids, gpu_be);
+            }
+            inp41->engram_raw.push_back(raw);
+            inp41->engram_raw_ids.push_back(rids);
 
-        ggml_tensor * rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
-        rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
+            rows = ggml_get_rows(ctx0, raw, rids);
+            if (gpu_be != nullptr) {
+                ggml_backend_sched_set_tensor_backend(sched, rows, gpu_be);
+            }
+        } else {
+            ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) hparams.ple_n_heads*n_tokens);
+            ggml_set_name(ids, ("engram_ids-" + std::to_string(il)).c_str());
+            ggml_set_input(ids);
+            inp41->engram_ids.push_back(ids);
+
+            rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
+            rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
+        }
         cb(rows, "engram_rows", il);
         ggml_build_forward_expand(gf, rows);
         engram_rows.push_back(rows);

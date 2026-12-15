@@ -583,6 +583,36 @@ std::vector<uint32_t> common_moe_cache_plan_layer_split(
     return layers;
 }
 
+bool common_moe_cache_snap_dsv41_layer_split(
+        std::vector<uint32_t> & layers,
+        uint32_t n_model_layers) {
+    if (n_model_layers != 40 || layers.size() < 2) {
+        return false;
+    }
+    std::vector<size_t> active;
+    uint64_t sum = 0;
+    for (size_t id = 0; id < layers.size(); ++id) {
+        if (layers[id] > 0) {
+            active.push_back(id);
+            sum += layers[id];
+        }
+    }
+    // DeepSeek-V4.1 (40 layers + output = 41): L0..19 share KV group 0, L20..39 share KV group 1.
+    // Snapping the 2-GPU boundary to 20 (L0..19 on first active GPU, L20..39 + output on second)
+    // eliminates cross-GPU compressed KV mirrors without leaving either card unbalanced.
+    if (active.size() != 2 || sum != (uint64_t) n_model_layers + 1) {
+        return false;
+    }
+    const size_t g0 = active[0];
+    const size_t g1 = active[1];
+    if (layers[g0] == 20 && layers[g1] == 21) {
+        return false;
+    }
+    layers[g0] = 20;
+    layers[g1] = 21;
+    return true;
+}
+
 static common_moe_cache_fit_result common_moe_cache_evaluate_fit(
         const common_moe_cache_params * params,
         const std::vector<llama_moe_tensor_info> & tensors,
@@ -2764,7 +2794,18 @@ static void common_params_fit_impl(
                 for (uint32_t nl : balanced_layers) {
                     active_devs += nl > 0 ? 1 : 0;
                 }
-                if (active_devs > 1 && get_cache_candidate_memory(balanced_layers, cache_memory)) {
+                if (active_devs > 1 && kvfit_arch == "deepseek41" && common_get_env("LLAMA_DSV41_FIT_SNAP") != "0") {
+                    std::vector<uint32_t> snapped_layers = balanced_layers;
+                    if (common_moe_cache_snap_dsv41_layer_split(snapped_layers, hp_ngl) &&
+                            get_cache_candidate_memory(snapped_layers, cache_memory)) {
+                        LOG_INF("%s: DeepSeek-V4.1 multi-GPU fit: snapped layer split to L0..19 / L20..39+out (zero cross-GPU KV mirrors; LLAMA_DSV41_FIT_SNAP=0 disables)\n",
+                                __func__);
+                        cache_layers = std::move(snapped_layers);
+                        cache_candidate_valid = true;
+                        cache_candidate_balanced = true;
+                    }
+                }
+                if (!cache_candidate_valid && active_devs > 1 && get_cache_candidate_memory(balanced_layers, cache_memory)) {
                     cache_layers = std::move(balanced_layers);
                     cache_candidate_valid = true;
                     cache_candidate_balanced = true;

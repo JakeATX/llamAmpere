@@ -111,6 +111,14 @@ std::vector<uint32_t> common_moe_cache_plan_layer_split(
         uint32_t total_layers,
         const std::vector<int64_t> & spare_weights);
 
+// DeepSeek-V4.1 multi-GPU KV-source boundary snap: for 40-layer DeepSeek-V4.1 (L0..19 KV group 0,
+// L20..39 KV group 1 + output at slot 40 = 41 total), snap a 2-active-GPU split to [20, 21] so
+// GPU0 owns L0..19 and GPU1 owns L20..39 + output with zero cross-GPU compressed KV mirrors.
+// Returns true when `layers` was adjusted.
+bool common_moe_cache_snap_dsv41_layer_split(
+        std::vector<uint32_t> & layers,
+        uint32_t n_model_layers);
+
 enum common_params_fit_status {
     COMMON_PARAMS_FIT_STATUS_SUCCESS = 0, // found allocations that are projected to fit
     COMMON_PARAMS_FIT_STATUS_FAILURE = 1, // could not find allocations that are projected to fit

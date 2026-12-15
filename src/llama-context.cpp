@@ -3260,7 +3260,7 @@ struct llama_ple_hinter {
             rows.clear();
         }
     }
-    // the rows of window[n_window - 1] given its predecessors (newest last), as llm_graph_input_qwen4exp_ple does
+    // the rows of window[n_window - 1] given its predecessors (newest last), as the graph input computes them
     void hint(const llama_token * window, int32_t n_window) {
         if (model.ple_warm && model.ple_warm->is_complete()) {
             return;
@@ -3268,32 +3268,75 @@ struct llama_ple_hinter {
         const auto & hp = model.hparams;
         const int64_t n_gram   = hp.ple_ngram_size;
         const int64_t per_gram = hp.ple_heads_per_ngram;
-        const int64_t eos      = hp.ple_eos_token_id;
         if (n_window < 1 || n_gram < 2 || n_gram > LLAMA_MAX_PLE_NGRAM) {
             return;
         }
-        int64_t ctx[LLAMA_MAX_PLE_NGRAM];
-        ctx[0] = window[n_window - 1];
-        if (ctx[0] < 0) {
-            return; // an image position: set_input stands in another token, not worth guessing
-        }
-        bool cut = false;
-        for (int64_t s = 1; s < n_gram; ++s) {
-            const llama_token t = cut || s >= n_window ? LLAMA_TOKEN_NULL : window[n_window - 1 - s];
-            cut = cut || t < 0 || t == eos;
-            ctx[s] = cut ? eos : t;
-        }
         int32_t rows[LLAMA_MAX_PLE_HEADS];
         int32_t n_rows = 0;
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hp.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hp.ple_layer_multipliers[j];
+        if (model.arch == LLM_ARCH_DEEPSEEK41) {
+            const auto & tmap = model.engram_token_map;
+            const int64_t n_modules = std::max<int64_t>(1, hp.ple_n_modules);
+            const int64_t n_cols    = hp.ple_n_heads;
+            if (tmap.empty() || hp.engram_pad_id >= tmap.size() ||
+                    n_modules * n_gram > (int64_t) hp.ple_layer_multipliers.size() ||
+                    n_modules * n_cols > (int64_t) hp.ple_head_vocab_sizes.size() ||
+                    n_modules * n_cols > LLAMA_MAX_PLE_HEADS) {
+                return;
             }
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram && base + g < LLAMA_MAX_PLE_HEADS; ++g) {
-                const int64_t h_i = base + g;
-                rows[n_rows++] = (int32_t) (mixed % hp.ple_head_vocab_sizes[h_i] + hp.ple_head_offsets[h_i]);
+            const int64_t pad = tmap[hp.engram_pad_id];
+            auto cid = [&](llama_token t) -> int64_t {
+                return t < 0 || (size_t) t >= tmap.size() ? -1 : tmap[t];
+            };
+            uint64_t ctx[LLAMA_MAX_PLE_NGRAM];
+            const int64_t c0 = cid(window[n_window - 1]);
+            if (c0 < 0) {
+                return;
+            }
+            ctx[0] = (uint64_t) c0;
+            bool blocked = false;
+            for (int64_t s = 1; s < n_gram; ++s) {
+                const llama_token t = blocked || s >= n_window ? LLAMA_TOKEN_NULL : window[n_window - 1 - s];
+                const int64_t cs = blocked ? -1 : cid(t);
+                blocked = blocked || cs < 0;
+                ctx[s] = (uint64_t) (blocked ? pad : cs);
+            }
+            for (int64_t e = 0; e < n_modules; ++e) {
+                const uint64_t * mult   = hp.ple_layer_multipliers.data() + (size_t) e * (size_t) n_gram;
+                const uint32_t * primes = hp.ple_head_vocab_sizes.data()  + (size_t) e * (size_t) n_cols;
+                const uint32_t * offs   = hp.ple_head_offsets.data()      + (size_t) e * (size_t) n_cols;
+                uint64_t rolling = ctx[0] * mult[0];
+                for (int64_t o = 1; o < n_gram; ++o) {
+                    rolling ^= ctx[o] * mult[o];
+                    const int64_t base = (o - 1) * per_gram;
+                    for (int64_t g = 0; g < per_gram && n_rows < LLAMA_MAX_PLE_HEADS; ++g) {
+                        const int64_t col = base + g;
+                        rows[n_rows++] = (int32_t) (rolling % primes[col] + offs[col]);
+                    }
+                }
+            }
+        } else {
+            const int64_t eos = hp.ple_eos_token_id;
+            int64_t ctx[LLAMA_MAX_PLE_NGRAM];
+            ctx[0] = window[n_window - 1];
+            if (ctx[0] < 0) {
+                return; // an image position: set_input stands in another token, not worth guessing
+            }
+            bool cut = false;
+            for (int64_t s = 1; s < n_gram; ++s) {
+                const llama_token t = cut || s >= n_window ? LLAMA_TOKEN_NULL : window[n_window - 1 - s];
+                cut = cut || t < 0 || t == eos;
+                ctx[s] = cut ? eos : t;
+            }
+            for (int64_t n = 2; n <= n_gram; ++n) {
+                uint64_t mixed = (uint64_t) ctx[0] * hp.ple_layer_multipliers[0];
+                for (int64_t j = 1; j < n; ++j) {
+                    mixed ^= (uint64_t) ctx[j] * hp.ple_layer_multipliers[j];
+                }
+                const int64_t base = (n - 2) * per_gram;
+                for (int64_t g = 0; g < per_gram && base + g < LLAMA_MAX_PLE_HEADS; ++g) {
+                    const int64_t h_i = base + g;
+                    rows[n_rows++] = (int32_t) (mixed % hp.ple_head_vocab_sizes[h_i] + hp.ple_head_offsets[h_i]);
+                }
             }
         }
         {
@@ -3327,7 +3370,7 @@ static bool llama_ple_hint_env_enabled() {
 
 bool llama_context::ple_hint_needed() const {
     return llama_ple_hint_env_enabled() &&
-           model.arch == LLM_ARCH_QWEN4EXP &&
+           (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_DEEPSEEK41) &&
            model.per_layer_tok_embd && model.hparams.ple_n_heads > 0 &&
            !model.ple_cache &&
            !(model.ple_warm && model.ple_warm->is_complete()) &&
@@ -3347,7 +3390,7 @@ void llama_ple_hint(llama_context * ctx, const llama_token * window, int32_t n_w
 void llama_context::ple_hint_add(const llama_token * window, int32_t n_window) {
     if (!ple_hint_tried) {
         const bool static_ok = llama_ple_hint_env_enabled() &&
-                model.arch == LLM_ARCH_QWEN4EXP &&
+                (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_DEEPSEEK41) &&
                 model.per_layer_tok_embd && model.hparams.ple_n_heads > 0 &&
                 !model.ple_cache &&
                 model.can_prefetch.count(model.per_layer_tok_embd) != 0;

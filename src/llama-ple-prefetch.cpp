@@ -99,8 +99,10 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
         return nullptr;
     }
     const ggml_tensor * t = model.per_layer_tok_embd;
+    const bool is_dsv41 = model.arch == LLM_ARCH_DEEPSEEK41;
+    const bool arch_ok  = model.arch == LLM_ARCH_QWEN4EXP || is_dsv41;
     const bool explicit_thr = user || getenv("LLAMA_PLE_PF_THREADS") != nullptr;
-    if (!explicit_thr && model.arch == LLM_ARCH_QWEN4EXP && t) {
+    if (!explicit_thr && arch_ok && t) {
         const int64_t avail = ple_pf_mem_avail_mib();
 #if defined(_WIN32)
         // [PLEPF] on Windows the readers only queue reads over the file view (standby pages), which need no commit;
@@ -119,11 +121,11 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
             return nullptr;
         }
     }
-    if (model.arch != LLM_ARCH_QWEN4EXP || !t || !model.can_prefetch.count(t) || !t->data || !t->buffer ||
+    if (!arch_ok || !t || !model.can_prefetch.count(t) || !t->data || !t->buffer ||
             !ggml_backend_buffer_is_host(t->buffer) || t->nb[1] == 0 || t->ne[1] <= 0 ||
             model.hparams.ple_n_heads == 0 || model.hparams.ple_ngram_size < 2) {
         if (user) {
-            LLAMA_LOG_WARN("%s: [PLEPF] LLAMA_PLE_PREFETCH is set but this model has no lazily mapped qwen4exp PLE table, off\n", __func__);
+            LLAMA_LOG_WARN("%s: [PLEPF] LLAMA_PLE_PREFETCH is set but this model has no lazily mapped qwen4exp/deepseek41 PLE table, off\n", __func__);
         }
         return nullptr;
     }
@@ -138,11 +140,19 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
     }
 
     const auto & hp = model.hparams;
-    if (hp.ple_ngram_size > hp.ple_layer_multipliers.size() || hp.ple_n_heads > hp.ple_head_vocab_sizes.size() ||
+    const size_t n_modules = is_dsv41 ? (size_t) hp.ple_n_modules : 1u;
+    if (n_modules == 0 ||
+            n_modules * (size_t) hp.ple_ngram_size > hp.ple_layer_multipliers.size() ||
+            n_modules * (size_t) hp.ple_n_heads > hp.ple_head_vocab_sizes.size() ||
+            n_modules * (size_t) hp.ple_n_heads > hp.ple_head_offsets.size() ||
             hp.ple_heads_per_ngram == 0 || (uint64_t) (hp.ple_ngram_size - 1)*hp.ple_heads_per_ngram != hp.ple_n_heads) {
         return nullptr;
     }
-    for (uint32_t h = 0; h < hp.ple_n_heads; ++h) {
+    if (is_dsv41 && (model.engram_token_map.empty() || hp.engram_pad_id >= model.engram_token_map.size())) {
+        return nullptr;
+    }
+    const size_t total_heads = n_modules * (size_t) hp.ple_n_heads;
+    for (size_t h = 0; h < total_heads; ++h) {
         const uint64_t end = (uint64_t) hp.ple_head_offsets[h] + hp.ple_head_vocab_sizes[h];
         if (hp.ple_head_vocab_sizes[h] == 0 || end > (uint64_t) t->ne[1] || end > (uint64_t) INT32_MAX + 1) {
             return nullptr;
@@ -175,8 +185,9 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
     pf->verify    = ple_pf_env("LLAMA_PLE_PF_VERIFY", 0) > 0;
     pf->verify_sync = ple_pf_env("LLAMA_PLE_PF_VERIFY", 0) >= 2;
     pf->test_drop   = (int) std::min<int64_t>(ple_pf_env("LLAMA_PLE_PF_TEST_DROP", 0), 100);
-    // fork: the startup-profile cache remaps rows to its own table, which this decode does not read
-    pf->decode_on    = ple_pf_env("LLAMA_PLE_DECODE", 0) > 0 && !model.ple_cache;
+    // fork: the startup-profile cache remaps rows to its own table, which this decode does not read;
+    // deepseek41 gathers per-module raw quantized rows directly onto the GPU instead of single-module F32 decode.
+    pf->decode_on    = !is_dsv41 && ple_pf_env("LLAMA_PLE_DECODE", 0) > 0 && !model.ple_cache;
     pf->n_decode     = (int) std::min<int64_t>(std::max<int64_t>(1, ple_pf_env("LLAMA_PLE_DECODE_THREADS", 16)), 256);
     pf->dec_pinned   = ple_pf_env("LLAMA_PLE_DECODE_PINNED", 1) > 0;
     pf->n_decode_min = (uint32_t) std::min<int64_t>(std::max<int64_t>(1, ple_pf_env("LLAMA_PLE_DECODE_MIN", 1024)), UINT32_MAX);
@@ -302,7 +313,9 @@ bool llama_ple_prefetch::start(const llama_batch_ext & batch, llama_pos pos0) {
     }
 
     const auto & hp = model->hparams;
-    const llama_token img = hp.ple_image_token_id != 0 ? (llama_token) hp.ple_image_token_id : (llama_token) hp.ple_eos_token_id;
+    const llama_token img = model->arch == LLM_ARCH_DEEPSEEK41
+        ? LLAMA_TOKEN_NULL
+        : (hp.ple_image_token_id != 0 ? (llama_token) hp.ple_image_token_id : (llama_token) hp.ple_eos_token_id);
 
     // [PFGAP] the call the caller hinted: keep its reads (the batch may stop early, the reads past it are only spare)
     if (running && hinted && pos0 == pos0_call && n <= toks.size()) {
@@ -356,7 +369,8 @@ void llama_ple_prefetch::begin(llama_pos pos0) {
     // A row can start within a page and can span more than two pages.
     const uint64_t pages_per_row = 1 + (row_size - 1)/4096 + ((row_size - 1)%4096 != 0);
     const size_t max_runs = std::numeric_limits<size_t>::max()/sizeof(uint64_t) - 1;
-    const size_t n_heads = model->hparams.ple_n_heads;
+    const size_t n_modules = model->arch == LLM_ARCH_DEEPSEEK41 ? std::max<size_t>(1, model->hparams.ple_n_modules) : 1u;
+    const size_t n_heads = n_modules * (size_t) model->hparams.ple_n_heads;
     if (pages_per_row > max_runs || n > max_runs/n_heads || n*n_heads > max_runs/pages_per_row) {
         throw std::length_error("PLE prefetch page count exceeds array size");
     }
@@ -482,11 +496,14 @@ void llama_ple_prefetch::release_bucket(std::atomic<size_t> & bucket, size_t max
 void llama_ple_prefetch::build() {
     const auto & hp = model->hparams;
 
-    const int64_t n        = (int64_t) toks.size();
-    const int64_t n_gram   = hp.ple_ngram_size;
-    const int64_t n_heads  = hp.ple_n_heads;
-    const int64_t per_gram = hp.ple_heads_per_ngram;
-    const int64_t eos      = hp.ple_eos_token_id;
+    const bool    is_dsv41  = model->arch == LLM_ARCH_DEEPSEEK41;
+    const int64_t n         = (int64_t) toks.size();
+    const int64_t n_gram    = hp.ple_ngram_size;
+    const int64_t n_cols    = hp.ple_n_heads;
+    const int64_t n_modules = is_dsv41 ? std::max<int64_t>(1, hp.ple_n_modules) : 1;
+    const int64_t n_heads   = n_modules * n_cols;
+    const int64_t per_gram  = hp.ple_heads_per_ngram;
+    const int64_t eos       = hp.ple_eos_token_id;
 
     // [PFGAP] the readers start first and follow the chunks as they are published
     std::vector<int64_t> last(std::max(n_threads, n_cold), 0);
@@ -511,8 +528,45 @@ void llama_ple_prefetch::build() {
         cp.reserve((size_t) CHUNK*n_heads*2);
     }
 
-    // the rows, as llm_graph_input_qwen4exp_ple::set_input computes them; a predecessor before the call is unknown,
-    // unless the call starts the sequence (then it reads as EOS)
+    auto add_row_pages = [&](int32_t r) {
+        if (r < 0 || (uint64_t) r >= n_rows) {
+            return;
+        }
+        const uint64_t b = base + (uint64_t) r*row_size;
+        const uint64_t k0 = b/4096, k1 = (b + row_size - 1)/4096;
+        for (uint64_t page = k0; page <= k1;) {
+            const uint64_t index = page - key0;
+            const uint64_t end = std::min(k1 - key0, index | UINT64_C(63));
+            const uint64_t mask = (UINT64_MAX << (index % 64)) & (UINT64_MAX >> (63 - end % 64));
+            uint64_t & word = seen[index/64];
+            uint64_t fresh = mask & ~word;
+            word |= mask;
+            // fork: skip duplicate row spans before walking their individual pages.
+#if defined(__GNUC__) || defined(__clang__)
+            while (fresh) {
+                const uint64_t bit = (uint64_t) __builtin_ctzll(fresh);
+                cp.push_back(key0 + (index & ~UINT64_C(63)) + bit);
+                fresh &= fresh - 1;
+            }
+#else
+            if (fresh) {
+                for (uint64_t j = index; j <= end; ++j) {
+                    if (fresh & (UINT64_C(1) << (j % 64))) {
+                        cp.push_back(key0 + j);
+                    }
+                }
+            }
+#endif
+            page = key0 + end + 1;
+        }
+    };
+
+    const auto & tmap = model->engram_token_map;
+    const int64_t dsv41_pad = is_dsv41 ? tmap[hp.engram_pad_id] : 0;
+    std::vector<uint64_t> dsv41_toks(is_dsv41 ? (size_t) n_gram : 0);
+
+    // the rows, as the graph input computes them; a predecessor before the call is unknown,
+    // unless the call starts the sequence (then it reads as EOS / pad)
     size_t nr = 0;
     int64_t t_window_us = 0;
     for (size_t c = 0; c < n_chunks && !stopping.load(std::memory_order_relaxed); ++c) {
@@ -534,6 +588,50 @@ void llama_ple_prefetch::build() {
             if (bounded_window && (i - i0) % 64 == 0 && stopping.load(std::memory_order_relaxed)) {
                 break;
             }
+            if (is_dsv41) {
+                auto cid = [&](llama_token t) -> int64_t {
+                    return t < 0 || (size_t) t >= tmap.size() ? -1 : tmap[t];
+                };
+                int64_t c0 = cid(toks[i]);
+                bool blocked = c0 < 0;
+                dsv41_toks[0] = (uint64_t) (blocked ? dsv41_pad : c0);
+                int64_t max_o = 0;
+                for (int64_t s = 1; s < n_gram; ++s) {
+                    if (!blocked && i - s < 0) {
+                        if (!seq_start) {
+                            break;
+                        }
+                        blocked = true;
+                    } else if (!blocked) {
+                        const int64_t cs = cid(toks[i - s]);
+                        blocked = cs < 0;
+                        if (!blocked) {
+                            dsv41_toks[s] = (uint64_t) cs;
+                            max_o = s;
+                            continue;
+                        }
+                    }
+                    dsv41_toks[s] = (uint64_t) dsv41_pad;
+                    max_o = s;
+                }
+                if (max_o > 0) {
+                    for (int64_t e = 0; e < n_modules; ++e) {
+                        const uint64_t * mult   = hp.ple_layer_multipliers.data() + (size_t) e * (size_t) n_gram;
+                        const uint32_t * primes = hp.ple_head_vocab_sizes.data()  + (size_t) e * (size_t) n_cols;
+                        const uint32_t * offs   = hp.ple_head_offsets.data()      + (size_t) e * (size_t) n_cols;
+                        uint64_t rolling = dsv41_toks[0] * mult[0];
+                        for (int64_t o = 1; o <= max_o; ++o) {
+                            rolling ^= dsv41_toks[o] * mult[o];
+                            const int64_t col_base = (o - 1) * per_gram;
+                            for (int64_t k = 0; k < per_gram; ++k) {
+                                const int64_t col = col_base + k;
+                                add_row_pages((int32_t) (rolling % primes[col] + offs[col]));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             uint64_t mixed = (uint64_t) toks[i] * hp.ple_layer_multipliers[0];
             bool cut = false;
             for (int64_t s = 1; s < n_gram; ++s) {
@@ -549,37 +647,7 @@ void llama_ple_prefetch::build() {
                 const int64_t hb = (s - 1) * per_gram;
                 for (int64_t k = 0; k < per_gram; ++k) {
                     const int64_t h = hb + k;
-                    const int32_t r = (int32_t) (mixed % hp.ple_head_vocab_sizes[h] + hp.ple_head_offsets[h]);
-                    if (r < 0 || (uint64_t) r >= n_rows) {
-                        continue;
-                    }
-                    const uint64_t b = base + (uint64_t) r*row_size;
-                    const uint64_t k0 = b/4096, k1 = (b + row_size - 1)/4096;
-                    for (uint64_t page = k0; page <= k1;) {
-                        const uint64_t index = page - key0;
-                        const uint64_t end = std::min(k1 - key0, index | UINT64_C(63));
-                        const uint64_t mask = (UINT64_MAX << (index % 64)) & (UINT64_MAX >> (63 - end % 64));
-                        uint64_t & word = seen[index/64];
-                        uint64_t fresh = mask & ~word;
-                        word |= mask;
-                        // fork: skip duplicate row spans before walking their individual pages.
-#if defined(__GNUC__) || defined(__clang__)
-                        while (fresh) {
-                            const uint64_t bit = (uint64_t) __builtin_ctzll(fresh);
-                            cp.push_back(key0 + (index & ~UINT64_C(63)) + bit);
-                            fresh &= fresh - 1;
-                        }
-#else
-                        if (fresh) {
-                            for (uint64_t j = index; j <= end; ++j) {
-                                if (fresh & (UINT64_C(1) << (j % 64))) {
-                                    cp.push_back(key0 + j);
-                                }
-                            }
-                        }
-#endif
-                        page = key0 + end + 1;
-                    }
+                    add_row_pages((int32_t) (mixed % hp.ple_head_vocab_sizes[h] + hp.ple_head_offsets[h]));
                 }
             }
         }
