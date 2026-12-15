@@ -32839,7 +32839,8 @@ struct test_q4p_round_verify_splits : public test_case {
                 const float * g  = got.data()     + (size_t) i * (size_t) ne0;
                 for (int64_t c = 0; c < ne0; ++c) {
                     const float ref = rt[c] + rp[c];
-                    if (std::fabs(g[c] - ref) > 1e-4f) {
+                    // the F32 matmul may run on TF32 tensor cores (mul_mat_f): the activation keeps a 10-bit mantissa
+                    if (std::fabs(g[c] - ref) > std::max(1e-4f, std::fabs(ref) * 0x1p-10f)) {
                         printf("[Q4P_ROUND] verify_splits mismatch rep=%d row=%lld col=%lld got=%.6f ref=%.6f ",
                                rep, (long long) i, (long long) c, g[c], ref);
                         ok = false;
