@@ -1,0 +1,2 @@
+-r ./requirements-convert_loop_adapter.txt
+gguf>=0.1.0
