@@ -5606,7 +5606,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 
     if (src0->type == GGML_TYPE_AI8H) {
-        GGML_CUDA_PATH_FAM("ai8h", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
+        GGML_CUDA_PATH_FAM("ai8h:entry", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_op_mul_mat_ai8h(ctx, src0, src1, dst);
         return;
     }
@@ -6014,7 +6014,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const bool is_tq_weight_id = (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S);
     if (src0->type == GGML_TYPE_AI8H) {
         ggml_cuda_mmid_skip_guard(ctx, ids, "AI8H mul_mat_id");
-        GGML_CUDA_PATH_FAM("ai8h", "mul_mat_id", src0, ne2);
+        GGML_CUDA_PATH_FAM("ai8h:entry", "mul_mat_id", src0, ne2);
         ggml_cuda_op_mul_mat_id_ai8h(ctx, dst);
         return;
     }
@@ -6743,7 +6743,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_MUL_MAT_ID:
             if (ggml_cuda_moe_cache_device_compute(ctx, dst)) {
                 // KLM-TYPECOV: the small-card expert cache route (device-side hit/miss kernels; its inner routes are not itemised)
-                GGML_CUDA_PATH_FAM("moe-cache", "mul_mat_id", dst->src[0], dst->ne[2]);
+                GGML_CUDA_PATH_FAM("moe-cache:entry", "mul_mat_id", dst->src[0], dst->ne[2]);
             } else {
                 const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
                     if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_cuda(t->buffer)) {
@@ -20566,6 +20566,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     done = true;
                 }
                 if (done) {
+                    GGML_CUDA_PATH_FAM("moe-mixed-pair", "mul_mat_id", base->src[0], base->ne[2]);   // KLM-TYPECOV (fused bank pair: cache or direct)
                     cuda_ctx->fusion_stats.moe_bank_mixed += 2;
                     cuda_ctx->fusion_stats.moe_bank_routing++;
                     cuda_ctx->fusion_stats.moe_bank_pair++;
@@ -20582,6 +20583,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (ggml_backend_buffer_is_cuda(base->src[0]->buffer) &&
                     base->ne[2] <= get_mmvq_mmid_max_batch(base->src[0]->type, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
                 ggml_cuda_mul_mat_id_mixed(*cuda_ctx, bank, base, dst, nullptr, nullptr, nullptr, nullptr, map, mask);
+                GGML_CUDA_PATH_FAM("moe-bank-mixed", "mul_mat_id", base->src[0], base->ne[2]);   // KLM-TYPECOV
                 cuda_ctx->fusion_stats.moe_bank_mixed++;
                 cuda_ctx->fusion_stats.moe_bank_routing++;
                 return 13;
@@ -20618,6 +20620,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 return red ? 8 : 3;
             };
             if (ggml_cuda_moe_cache_mixed_compute(*cuda_ctx, node, base, dst, nullptr, nullptr, red)) {
+                GGML_CUDA_PATH_FAM("moe-cache-mixed", "mul_mat_id", base->src[0], base->ne[2]);   // KLM-TYPECOV
                 return fused();
             }
             // Direct weights must retain native MMQ arithmetic above the MMVQ batch limit.
@@ -20625,6 +20628,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     base->ne[2] <= get_mmvq_mmid_max_batch(base->src[0]->type, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
                 ggml_cuda_mul_mat_id_mixed(*cuda_ctx, node, base, dst, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                         nullptr, nullptr, 0, nullptr, red);
+                GGML_CUDA_PATH_FAM("moe-bank-mixed", "mul_mat_id", base->src[0], base->ne[2]);   // KLM-TYPECOV
                 return fused();
             }
         }

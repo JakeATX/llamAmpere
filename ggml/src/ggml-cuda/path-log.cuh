@@ -27,8 +27,14 @@ inline int ggml_cuda_path_log_level() {
     return level;
 }
 
-inline const char * ggml_cuda_path_log_bucket(int64_t n_tok) {
+inline const char * ggml_cuda_path_log_bucket(int64_t n_tok) {   // PATHLOG (level 1): unchanged
     return n_tok <= 1 ? "1" : n_tok <= 8 ? "2-8" : n_tok <= 32 ? "9-32" : n_tok < 512 ? "33-511" : "512+";
+}
+
+// PATHFAM buckets split 33-511 at 64 (the AIF mmq minimum), so a decode-mmv line at 33..63 (by design) and one at >= 64 (mmq declined)
+// never share a dedupe key at level 2
+inline const char * ggml_cuda_path_fam_bucket(int64_t n_tok) {
+    return n_tok <= 1 ? "1" : n_tok <= 8 ? "2-8" : n_tok <= 32 ? "9-32" : n_tok < 64 ? "33-63" : n_tok < 512 ? "64-511" : "512+";
 }
 
 static inline void ggml_cuda_path_log(const char * sink, const ggml_tensor * w, int64_t n_tok) {
@@ -64,7 +70,7 @@ inline void ggml_cuda_path_fam_raw(const char * fam, const char * op, ggml_type 
     if (n_seen.load(std::memory_order_relaxed) >= 4096) {
         return;   // the cap is reached: no string building, no lock
     }
-    const char * nb = ggml_cuda_path_log_bucket(n_tok);
+    const char * nb = ggml_cuda_path_fam_bucket(n_tok);
     static std::mutex mu;
     static std::set<std::string> seen;
     std::string key = std::string(fam) + '|' + op + '|' + ggml_type_name(type) + '|' + nb;

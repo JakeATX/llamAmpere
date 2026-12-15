@@ -246,6 +246,7 @@ struct tc_item {
     std::string name;           // family or sink
     std::string type;           // lowercase
     std::string op;             // MUL_MAT | MUL_MAT_ID | GET_ROWS
+    std::string tensor;
     int64_t     nlo = 0, nhi = INT64_MAX;
 };
 
@@ -254,11 +255,15 @@ static bool tc_parse_bucket(const std::string & b, int64_t & lo, int64_t & hi) {
     if (b == "2-8")    { lo = 2;   hi = 8; return true; }
     if (b == "9-32")   { lo = 9;   hi = 32; return true; }
     if (b == "33-511") { lo = 33;  hi = 511; return true; }
+    if (b == "33-63")  { lo = 33;  hi = 63; return true; }
+    if (b == "64-511") { lo = 64;  hi = 511; return true; }
     if (b == "512+")   { lo = 512; hi = INT64_MAX; return true; }
     return false;
 }
 
-static bool tc_parse_line(const std::string & line, tc_item & out) {
+// exact: take a PATHFAM line's nx as the width (run mode, level 3: one line per width). Otherwise the line stands for its whole bucket
+// (check mode on a level-2 server log, where nx is only the first width seen in the bucket).
+static bool tc_parse_line(const std::string & line, tc_item & out, bool exact = true) {
     size_t p = line.find("PATHFAM ");
     out.sink = false;
     if (p == std::string::npos) {
@@ -280,12 +285,13 @@ static bool tc_parse_line(const std::string & line, tc_item & out) {
         else if (k == "type") { out.type = tc_lower(v); have_type = !v.empty(); }
         else if (k == "op") { out.op = tc_upper(v); }
         else if (k == "n") { bucket = v; }
+        else if (k == "tensor") { out.tensor = v; }
         else if (k == "nx") { nx = atoll(v.c_str()); }
     }
     if (!have_name || !have_type) {
         return false;
     }
-    if (!out.sink && nx >= 0) {
+    if (!out.sink && nx >= 0 && exact) {
         out.nlo = out.nhi = nx;                        // exact width
     } else if (!tc_parse_bucket(bucket, out.nlo, out.nhi)) {
         return false;
@@ -307,10 +313,11 @@ static bool tc_is_slow_family(const std::string & f) {
 struct tc_allow {
     std::string type, fam, op;   // "*" = any (op stored upper case)
     int64_t nmin = 0, nmax = INT64_MAX;
+    std::string tensor;          // regex searched in the tensor name ("" = any)
     std::string why;
 };
 
-// type:family[:op[:Nmin-Nmax]]  # reason   (reason required; fam '*' only for a float type; 512- or 512+ = open end)
+// type:family[:op[:range[:tensor-regex]]]  # reason   (reason required; fam '*' only for a float type; 512- or 512+ = open end)
 static bool tc_load_allow(const std::string & path, std::vector<tc_allow> & out, std::string & err) {
     std::ifstream f(path);
     if (!f) {
@@ -332,6 +339,7 @@ static bool tc_load_allow(const std::string & path, std::vector<tc_allow> & out,
         std::stringstream ps(spec);
         std::string p;
         while (std::getline(ps, p, ':')) { parts.push_back(p); }
+        if (parts.size() > 5) { err = where + "too many ':' fields"; return false; }
         if (parts.size() < 2 || parts[0].empty() || parts[1].empty()) { err = where + "bad allow line (need type:family)"; return false; }
         tc_allow a;
         a.type = tc_lower(parts[0]);
@@ -350,6 +358,10 @@ static bool tc_load_allow(const std::string & path, std::vector<tc_allow> & out,
             }
             if (a.nmin > a.nmax) { err = where + "N range has min > max"; return false; }
         }
+        if (parts.size() > 4) {
+            a.tensor = parts[4];
+            try { std::regex test(a.tensor); } catch (const std::regex_error &) { err = where + "bad tensor regex"; return false; }
+        }
         size_t b = why.find_first_not_of(" \t");
         if (b == std::string::npos) { err = where + "an allow entry needs a reason after '#'"; return false; }
         a.why = why.substr(b);
@@ -363,10 +375,10 @@ static bool tc_load_allow(const std::string & path, std::vector<tc_allow> & out,
 }
 
 static bool tc_allowed(const std::vector<tc_allow> & al, const std::string & type, const std::string & fam, const std::string & op,
-                       int64_t nlo, int64_t nhi) {
+                       int64_t nlo, int64_t nhi, const std::string & tensor = std::string()) {
     for (const auto & a : al) {
         if ((a.type == "*" || a.type == type) && (a.fam == "*" || a.fam == fam) && (a.op == "*" || a.op == op) &&
-                nlo >= a.nmin && nhi <= a.nmax) {
+                nlo >= a.nmin && nhi <= a.nmax && (a.tensor.empty() || std::regex_search(tensor, std::regex(a.tensor)))) {
             return true;
         }
     }
@@ -395,7 +407,7 @@ struct tc_verdict {
 // the routing facts of ONE case (or of one weight type in check mode). cpu_fallback: the CUDA backend refused the op.
 // A raw line starting with "TYPECOV-ERROR" (the run itself failed) is a FAIL; an unparsable PATH line is a FAIL.
 static tc_verdict tc_classify(const std::string & type_in, const char * op, int64_t n, const std::vector<std::string> & lines, bool cpu_fallback,
-                              const std::vector<tc_allow> & allow) {
+                              const std::vector<tc_allow> & allow, bool exact_n = true) {
     tc_verdict v;
     const std::string type = tc_lower(type_in);
     auto raise = [&](tc_sev s, const std::string & why) {
@@ -407,7 +419,7 @@ static tc_verdict tc_classify(const std::string & type_in, const char * op, int6
         tc_item it;
         if (l.rfind("TYPECOV-ERROR", 0) == 0) {
             raise(tc_sev::FAIL, l);
-        } else if (tc_parse_line(l, it)) {
+        } else if (tc_parse_line(l, it, exact_n)) {
             if (it.type == type || type.empty() || type == "*") { items.push_back(it); }
         } else if (l.find("PATHFAM") != std::string::npos || l.find("PATHLOG") != std::string::npos) {
             raise(tc_sev::FAIL, "unparsable log line");   // a dropped / garbled line must never read as PASS
@@ -430,7 +442,7 @@ static tc_verdict tc_classify(const std::string & type_in, const char * op, int6
         const std::string key = it.name + "|" + it.op + "|" + std::to_string(it.nlo) + "|" + std::to_string(it.nhi);
         if (!done.insert(key).second) { continue; }
         const std::string & f = it.name;
-        auto allowed = [&]() { return tc_allowed(allow, it.type, f, it.op, it.nlo, it.nhi); };
+        auto allowed = [&]() { return tc_allowed(allow, it.type, f, it.op, it.nlo, it.nhi, it.tensor); };
         if (tc_is_slow_family(f)) {
             // f16 / bf16 weights on cuBLAS from 33 columns up ARE the dense tensor-core GEMM (no dequant): not a slow path
             if ((it.type == "f16" || it.type == "bf16") && f == "cublas" && it.nlo >= 33) { leaf = true; continue; }
@@ -444,7 +456,7 @@ static tc_verdict tc_classify(const std::string & type_in, const char * op, int6
             if (it.nlo >= 64)       { if (allowed()) { raise(tc_sev::ALLOWED, "prompt on decode mmv allow-listed"); } else { raise(tc_sev::FAIL, "prompt (n " + std::to_string(it.nlo) + ") on the AIF decode mmv: mmq declined"); } }
             else if (it.nlo >= 33)  { if (allowed()) { raise(tc_sev::ALLOWED, "33..63 on decode mmv allow-listed"); } else { raise(tc_sev::WARN, "n " + std::to_string(it.nlo) + " on the AIF decode mmv (below the mmq minimum of 64)"); } }
             else                    { leaf = true; }
-        } else if (ends_with(f, "-default")) {
+        } else if (ends_with(f, "-default") || ends_with(f, "-fallback")) {
             if (allowed()) { raise(tc_sev::ALLOWED, "generic family '" + f + "' allow-listed"); }
             else           { raise(tc_sev::WARN, "generic untuned family '" + f + "' (n " + std::to_string(it.nlo) + ")"); }
         } else {
@@ -462,17 +474,17 @@ static tc_verdict tc_classify(const std::string & type_in, const char * op, int6
 
 // whole-run verdict from the case counters (pure, selftested)
 struct tc_counts {
-    int pass = 0, allowed = 0, warn = 0, fail = 0, crash = 0, notrun = 0, skipped = 0, approx = 0;
+    int pass = 0, allowed = 0, warn = 0, fail = 0, crash = 0, hang = 0, notrun = 0, skipped = 0, approx = 0;
     int cases_run = 0;     // cases that actually executed (PASS/ALLOWED/WARN/FAIL)
     int noline = 0;        // executed cases with zero lines for their type
     long long lines = 0;   // captured PATHFAM/PATHLOG lines over the whole run
 };
 
 static std::string tc_overall(const tc_counts & c, int & rc) {
-    if (c.cases_run + c.fail + c.crash == 0) { rc = 2; return "INVALID (no case ran)"; }
-    if (c.lines == 0 && c.crash == 0)        { rc = 2; return "INVALID (zero PATHFAM/PATHLOG lines captured: the library has no path log, the env did not reach it, or the log callback was not wired)"; }
+    if (c.cases_run + c.fail + c.crash + c.hang == 0) { rc = 2; return "INVALID (no case ran)"; }
+    if (c.lines == 0 && c.crash + c.hang == 0) { rc = 2; return "INVALID (zero PATHFAM/PATHLOG lines captured: the library has no path log, the env did not reach it, or the log callback was not wired)"; }
     if (c.noline * 5 > c.cases_run)          { rc = 2; return "INVALID (" + std::to_string(c.noline) + " of " + std::to_string(c.cases_run) + " cases captured no line for their type)"; }
-    if (c.fail > 0 || c.crash > 0)           { rc = 1; return "FAIL"; }
+    if (c.fail > 0 || c.crash > 0 || c.hang > 0) { rc = 1; return "FAIL"; }
     rc = 0;
     std::string s = "PASS";
     if (c.warn > 0)   { s += "-WITH-WARN"; }
@@ -579,11 +591,12 @@ static std::vector<int64_t> tc_parse_ns(const std::string & s) {
 struct tc_run_opts {
     // the widths where routing changes: 1, 2..3 (mmq-few / kqrows), 4..8 (decode / verify), 9..32 (q8p-wide, q8tc, mu-groups, ai23 tiles, aif narrow),
     // 33..63 (aif mmv), 64+ (aif mmq minimum), 128, 512 (prompt), 4096 (dense tensor cores, the dynamic-ub ceiling)
-    std::vector<int64_t> ns = { 1, 2, 3, 4, 8, 9, 16, 24, 32, 48, 64, 128, 512, 4096 };
+    std::vector<int64_t> ns = { 1, 2, 3, 4, 8, 9, 16, 24, 32, 48, 64, 128, 512, 1024, 4096 };
     bool ns_given = false;
     int64_t max_weight_mb = 6144;       // GPU memory only (the host fill buffer is 8 MB); MoE experts are reduced above this (route-approx)
     int64_t max_act_mb = 2048;          // activations + dst; a wider-than-fits MUL_MAT is run on the first M' rows of the weight (m_cut)
     int device = 0;
+    int timeout_s = 120;                // per child (one weight type); 0 = none. POSIX only (the `timeout` tool)
     std::string allow_file;
     std::set<std::string> only_types;   // empty = all
     std::string preset;
@@ -853,6 +866,14 @@ static int tc_run_parent(const char * argv0, const char * model, const tc_run_op
         fprintf(stderr, "%s\n", err.c_str());
         return 2;
     }
+    if (!opt.allow_file.empty()) {   // a bad allow file is the user's error, not a missing GPU: say so before any child starts
+        std::vector<tc_allow> probe;
+        if (!tc_load_allow(opt.allow_file, probe, err)) {
+            fprintf(stderr, "TYPECOV: bad allow file: %s\n", err.c_str());
+            printf("VERDICT INVALID (bad allow file)\n");
+            return 2;
+        }
+    }
     tc_print_plan(plan);
     std::vector<std::pair<std::string, std::string>> applied;
     std::vector<std::regex> cpu_patterns;
@@ -900,6 +921,13 @@ static int tc_run_parent(const char * argv0, const char * model, const tc_run_op
     }
     const std::string exe = tc_self_exe(argv0);
     bool cannot_run = false;
+#ifndef _WIN32
+    const bool have_timeout = system("command -v timeout >/dev/null 2>&1") == 0;
+    if (!have_timeout && opt.timeout_s > 0) { printf("TYPECOV note: no `timeout` tool on PATH: a hung child cannot be stopped\n"); }
+#else
+    const bool have_timeout = false;
+    if (opt.timeout_s > 0) { printf("TYPECOV note: --timeout is not enforced on Windows (a hung child hangs the run)\n"); }
+#endif
     for (const std::string & tname : order) {
         std::vector<int> todo = groups[tname];
         while (!todo.empty() && !cannot_run) {
@@ -910,6 +938,11 @@ static int tc_run_parent(const char * argv0, const char * model, const tc_run_op
             cmd += " --device " + std::to_string(o.device) + " --max-weight-mb " + std::to_string(o.max_weight_mb) + " --max-act-mb " + std::to_string(o.max_act_mb);
             if (!o.allow_file.empty()) { cmd += " --allow " + tc_shell_quote(o.allow_file); }
             if (o.verbose) { cmd += " -v"; }
+#ifdef _WIN32
+            cmd = "\"" + cmd + "\"";      // cmd.exe /c strips the first and last quote of a line with more than two
+#else
+            if (have_timeout && o.timeout_s > 0) { cmd = "timeout -k 10 " + std::to_string(o.timeout_s) + " " + cmd; }
+#endif
             fflush(stdout);
             FILE * pipe =
 #ifdef _WIN32
@@ -950,22 +983,31 @@ static int tc_run_parent(const char * argv0, const char * model, const tc_run_op
             const int st = _pclose(pipe);
             const bool crashed = st != 0 && st != 1 && st != 2;
             const int code = st;
+            const bool hung = false;
 #else
             const int st = pclose(pipe);
             const bool signaled = st != -1 && WIFSIGNALED(st);
             const int code = st != -1 && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
             const bool crashed = signaled || code < 0 || code > 2;
+            // `timeout` exits 124 when it stopped the child (137 when the TERM was ignored and it had to KILL)
+            const bool hung = have_timeout && o.timeout_s > 0 && (code == 124 || code == 137);
 #endif
             if (code == 2 && cases_seen == 0 && !crashed) { cannot_run = true; break; }
             if (!crashed) { break; }
             // the entry that was running (the last BEGIN) died: report it, then restart the child on the entries after it
             (void) last_done;
             const int dead = last_begun;
-            if (dead < 0) { printf("TYPECOV case type=%s verdict=FAIL-CRASH reason=child died before its first entry (exit %d)\n", tname.c_str(), code); c.crash++; break; }
+            if (dead < 0) { printf("TYPECOV case type=%s verdict=%s reason=child died before its first entry (exit %d)\n", tname.c_str(), hung ? "FAIL-HANG" : "FAIL-CRASH", code); (hung ? c.hang : c.crash)++; break; }
             const tc_entry & e = plan.entries[dead];
-            printf("TYPECOV case op=%s type=%s ne=%lld,%lld,%lld n=* verdict=FAIL-CRASH reason=child process died (exit %d, e.g. a kernel assert / illegal address) while running this entry\n",
-                   tc_op_name(e.op), tname.c_str(), (long long) e.ne[0], (long long) e.ne[1], (long long) e.ne[2], code);
-            c.crash++;
+            if (hung) {
+                printf("TYPECOV case op=%s type=%s ne=%lld,%lld,%lld n=* verdict=FAIL-HANG reason=no result within --timeout %d s (killed; exit %d) while running this entry\n",
+                       tc_op_name(e.op), tname.c_str(), (long long) e.ne[0], (long long) e.ne[1], (long long) e.ne[2], o.timeout_s, code);
+                c.hang++;
+            } else {
+                printf("TYPECOV case op=%s type=%s ne=%lld,%lld,%lld n=* verdict=FAIL-CRASH reason=child process died (exit %d, e.g. a kernel assert / illegal address) while running this entry\n",
+                       tc_op_name(e.op), tname.c_str(), (long long) e.ne[0], (long long) e.ne[1], (long long) e.ne[2], code);
+                c.crash++;
+            }
             fail_types.insert(tname);
             std::vector<int> rest;
             bool after = false;
@@ -980,8 +1022,8 @@ static int tc_run_parent(const char * argv0, const char * model, const tc_run_op
         printf("VERDICT INVALID (no CUDA device / child could not start)\n");
         return 2;
     }
-    printf("TYPECOV summary: %d PASS, %d ALLOWED, %d WARN, %d FAIL, %d FAIL-CRASH, %d NOTRUN, %d SKIPPED(by preset design); %d cases without a line, %lld log lines, %d route-approx\n",
-           c.pass, c.allowed, c.warn, c.fail, c.crash, c.notrun, c.skipped, c.noline, c.lines, c.approx);
+    printf("TYPECOV summary: %d PASS, %d ALLOWED, %d WARN, %d FAIL, %d FAIL-CRASH, %d FAIL-HANG, %d NOTRUN, %d SKIPPED(by preset design); %d cases without a line, %lld log lines, %d route-approx\n",
+           c.pass, c.allowed, c.warn, c.fail, c.crash, c.hang, c.notrun, c.skipped, c.noline, c.lines, c.approx);
     for (const auto & t : fail_types) { printf("TYPECOV failing type %s\n", t.c_str()); }
     int rc = 0;
     const std::string v = tc_overall(c, rc);
@@ -1020,11 +1062,11 @@ static int tc_check_log(const char * path, const std::string & allow_file, bool 
             }
         }
         tc_item it;
-        if (tc_parse_line(line, it)) { by_type[it.type].push_back(line); n_path++; }
+        if (tc_parse_line(line, it, false)) { by_type[it.type].push_back(line); n_path++; }
         else if (line.find("PATHFAM") != std::string::npos || line.find("PATHLOG") != std::string::npos) { by_type["?"].push_back(line); n_path++; }
     }
     for (const auto & kv : by_type) {
-        const tc_verdict v = tc_classify(kv.first == "?" ? "*" : kv.first, "*", 0, kv.second, false, allow);
+        const tc_verdict v = tc_classify(kv.first == "?" ? "*" : kv.first, "*", 0, kv.second, false, allow, /*exact_n =*/ false);
         printf("TYPECOV type=%s verdict=%s fam=%s%s%s\n", kv.first.c_str(), tc_sev_name(v.sev), v.families.c_str(), v.reason.empty() ? "" : " reason=", v.reason.c_str());
         fails += v.sev == tc_sev::FAIL;
         warns += v.sev == tc_sev::WARN;
@@ -1160,9 +1202,11 @@ static int tc_selftest(const std::string & shipped_allow, const std::vector<std:
 
     // --- classifier with positive controls ---
     const std::vector<tc_allow> none;
-    auto fam = [](const char * f, const char * t, const char * op = "mul_mat", int n = 1) {
+    // the PATHFAM bucket as ggml_cuda_path_fam_bucket() prints it
+    auto bucket = [](int64_t n) { return n <= 1 ? "1" : n <= 8 ? "2-8" : n <= 32 ? "9-32" : n < 64 ? "33-63" : n < 512 ? "64-511" : "512+"; };
+    auto fam = [&](const char * f, const char * t, const char * op = "mul_mat", int n = 1, const char * tensor = "w") {
         char b[256];
-        snprintf(b, sizeof(b), GGML_CUDA_PATHFAM_FMT, f, op, t, "x", (long long) n, "w", 1LL, 2LL, 1LL);
+        snprintf(b, sizeof(b), GGML_CUDA_PATHFAM_FMT, f, op, t, bucket(n), (long long) n, tensor, 1LL, 2LL, 1LL);
         return std::string(b);
     };
     auto sink = [](const char * s, const char * t, const char * bucket = "1") {
@@ -1197,6 +1241,16 @@ static int tc_selftest(const std::string & shipped_allow, const std::vector<std:
     TC_CHECK(tc_classify("aif25_u2", "MUL_MAT", 512, { fam("aif25:entry", "aif25_u2", "mul_mat", 512), fam("aif-mmv", "aif25_u2", "mul_mat", 512) }, false, none).sev == tc_sev::FAIL);   // mmq declined: the prompt runs on mmv
     TC_CHECK(tc_classify("aif25_u2", "MUL_MAT", 512, { fam("aif25:entry", "aif25_u2", "mul_mat", 512), fam("aif-mmq", "aif25_u2", "mul_mat", 512) }, false, none).sev == tc_sev::PASS);
 
+    // moe-cache: an umbrella alone is a WARN, its leaf kernel family makes it a PASS
+    TC_CHECK(tc_classify("nvfp4", "MUL_MAT_ID", 8, { fam("moe-cache:entry", "nvfp4", "mul_mat_id", 8) }, false, none).sev == tc_sev::WARN);
+    TC_CHECK(tc_classify("nvfp4", "MUL_MAT_ID", 8, { fam("moe-cache:entry", "nvfp4", "mul_mat_id", 8), fam("moe-cache-hf-table-mmv", "nvfp4", "mul_mat_id", 8) }, false, none).sev == tc_sev::PASS);
+    // ai8h: the reference kernels fail, the entry alone warns
+    TC_CHECK(tc_classify("ai8h", "MUL_MAT", 4, { fam("ai8h:entry", "ai8h", "mul_mat", 4) }, false, none).sev == tc_sev::WARN);
+    TC_CHECK(tc_classify("ai8h", "MUL_MAT", 4, { fam("ai8h:entry", "ai8h", "mul_mat", 4), fam("ai8h-ref", "ai8h", "mul_mat", 4) }, false, none).sev == tc_sev::FAIL);
+    TC_CHECK(tc_classify("ai8h", "MUL_MAT_ID", 4, { fam("ai8h:entry", "ai8h", "mul_mat_id", 4), fam("ai8h-ref", "ai8h", "mul_mat_id", 4) }, false, none).sev == tc_sev::FAIL);
+    TC_CHECK(tc_classify("ai8h", "MUL_MAT", 4, { fam("ai8h:entry", "ai8h", "mul_mat", 4), fam("ai8h-a16", "ai8h", "mul_mat", 4) }, false, none).sev == tc_sev::PASS);
+    TC_CHECK(tc_classify("q8_0", "GET_ROWS", 8, { fam("get_rows-mapped-host-fallback", "q8_0", "get_rows", 8) }, false, none).sev == tc_sev::WARN);
+
     // --- allow-list: type:family[:op[:range]] # reason ---
     const std::string af = tc_tmp_path(".allow");
     tc_write_text(af, "# comment\nf32:cublas:mul_mat:2-511  # Inkling short prefill\nq4_0:cublas:MUL_MAT:512+  # test\nq4_0:ait-ref:*:33-  # open range\n");
@@ -1216,6 +1270,12 @@ static int tc_selftest(const std::string & shipped_allow, const std::vector<std:
         TC_CHECK(!tc_load_allow(af, x, err));                                                                                           // no reason / fam '*' / bad range
         remove(af.c_str());
     }
+    tc_write_text(af, "f32:cublas:MUL_MAT:2-511:rel_b|relb  # only the rel-bias products\n");
+    { std::vector<tc_allow> x; TC_CHECK(tc_load_allow(af, x, err) && x.size() == 1 && x[0].tensor == "rel_b|relb");
+      TC_CHECK(tc_classify("f32", "MUL_MAT", 8, { fam("cublas", "f32", "mul_mat", 8, "blk.0.attn_rel_b.weight") }, false, x).sev == tc_sev::ALLOWED);
+      TC_CHECK(tc_classify("f32", "MUL_MAT", 8, { fam("cublas", "f32", "mul_mat", 8, "blk.0.ffn_up.weight") }, false, x).sev == tc_sev::WARN); }
+    tc_write_text(af, "f32:cublas:MUL_MAT:2-511:(unclosed  # bad regex\n");
+    { std::vector<tc_allow> x; TC_CHECK(!tc_load_allow(af, x, err) && err.find("regex") != std::string::npos); }
     tc_write_text(af, "f16:*  # a float type may allow a whole family\n");
     { std::vector<tc_allow> x; TC_CHECK(tc_load_allow(af, x, err) && x.size() == 1); }
     remove(af.c_str());
@@ -1225,8 +1285,12 @@ static int tc_selftest(const std::string & shipped_allow, const std::vector<std:
         std::vector<tc_allow> sa;
         TC_CHECK(tc_load_allow(shipped_allow, sa, err));
         TC_CHECK(!sa.empty());
-        TC_CHECK(tc_classify("f32", "MUL_MAT", 8, { fam("cublas", "f32", "mul_mat", 8) }, false, sa).sev == tc_sev::ALLOWED);
+        // only the Inkling rel-bias product at short-prefill widths is excused; any other f32 cuBLAS product keeps warning
+        TC_CHECK(tc_classify("f32", "MUL_MAT", 8, { fam("cublas", "f32", "mul_mat", 8, "blk.3.attn_rel_b.weight") }, false, sa).sev == tc_sev::ALLOWED);
+        TC_CHECK(tc_classify("f32", "MUL_MAT", 8, { fam("cublas", "f32", "mul_mat", 8, "blk.3.ffn_gate_inp.weight") }, false, sa).sev == tc_sev::WARN);
+        TC_CHECK(tc_classify("f32", "MUL_MAT", 512, { fam("cublas", "f32", "mul_mat", 512, "blk.3.attn_rel_b.weight") }, false, sa).sev == tc_sev::WARN);
         TC_CHECK(tc_classify("ait2_u", "MUL_MAT", 1, { fam("ai4:entry", "ait2_u"), fam("ai4-smallm-ref", "ait2_u", "mul_mat", 1) }, false, sa).sev == tc_sev::ALLOWED);
+        TC_CHECK(tc_classify("ait2_u", "MUL_MAT", 16, { fam("ai4:entry", "ait2_u"), fam("ai4-smallm-ref", "ait2_u", "mul_mat", 16) }, false, sa).sev == tc_sev::FAIL);   // smallm-ref only at 1-8
         TC_CHECK(tc_classify("q4_0", "MUL_MAT", 512, { fam("cublas", "q4_0", "mul_mat", 512) }, false, sa).sev == tc_sev::FAIL);        // nothing silences a quantized cuBLAS fallback
     } else {
         printf("selftest: no --allow-file given, shipped allow file not checked\n");
@@ -1235,6 +1299,9 @@ static int tc_selftest(const std::string & shipped_allow, const std::vector<std:
     // --- whole-run verdict: zero lines and missing lines are INVALID, never PASS ---
     {
         int rc = -1;
+        tc_counts hang;
+        hang.pass = 5; hang.cases_run = 5; hang.lines = 5; hang.hang = 1;
+        TC_CHECK(tc_overall(hang, rc) == "FAIL" && rc == 1);                                              // a hung child is a FAIL, never a PASS
         tc_counts c;
         c.pass = 10; c.cases_run = 10; c.lines = 10;
         TC_CHECK(tc_overall(c, rc) == "PASS" && rc == 0);
@@ -1276,8 +1343,33 @@ static int tc_selftest(const std::string & shipped_allow, const std::vector<std:
         TC_CHECK(tc_check_log(lf.c_str(), alf, true) == 2);
         tc_write_text(lf, off_ok + "PATHFAM broken line\n");
         TC_CHECK(tc_check_log(lf.c_str(), alf, true) == 1);
+        // level-2 log: the bucket decides, not the first width seen. aif-mmv at 33-63 is a WARN by design, but a later 64-511 line is a FAIL
+        tc_write_text(lf, off_ok + fam("aif-mmv", "aif25_u2", "mul_mat", 40) + "\n" + fam("aif-mmv", "aif25_u2", "mul_mat", 300) + "\n");
+        TC_CHECK(tc_check_log(lf.c_str(), alf, true) == 1);
+        tc_write_text(lf, off_ok + fam("aif-mmv", "aif25_u2", "mul_mat", 40) + "\n");
+        TC_CHECK(tc_check_log(lf.c_str(), alf, true) == 0);
+        // a width-scoped allow entry must cover the whole bucket of a check-mode line (nx is only the first width seen): 2-8 inside 2-511, 33-63/64-511 too
+        tc_write_text(lf, off_ok + fam("cublas", "f32", "mul_mat", 100) + "\n");
+        TC_CHECK(tc_check_log(lf.c_str(), alf, true) == 0);                                   // 64-511 lies inside 2-511 (ALLOWED)
+        tc_write_text(lf, off_ok + fam("cublas", "q4_0", "mul_mat", 100) + "\n");
+        TC_CHECK(tc_check_log(lf.c_str(), alf, true) == 1);
+        // moe-cache umbrella alone in a log: a WARN (rc 0 but PASS-WITH-WARN), never a silent PASS
+        tc_write_text(lf, off_ok + fam("moe-cache:entry", "nvfp4", "mul_mat_id", 4) + "\n");
+        TC_CHECK(tc_check_log(lf.c_str(), alf, true) == 0);
         remove(lf.c_str());
         remove(alf.c_str());
+    }
+
+    // --- run mode with a bad allow file stops with that error before any child starts (rc 2, not "no CUDA device") ---
+    {
+        const std::string gg = tc_tmp_path(".run.gguf"), bad = tc_tmp_path(".bad");
+        tc_write_synth(gg, true);
+        tc_write_text(bad, "q4_0:cublas\n");                                                     // no reason
+        tc_run_opts ro;
+        ro.allow_file = bad;
+        TC_CHECK(tc_run_parent("test-typecov", gg.c_str(), ro) == 2);
+        remove(gg.c_str());
+        remove(bad.c_str());
     }
 
     // --- real headers (optional): the plan must be non-empty and cover most bytes, nothing is loaded ---
@@ -1303,7 +1395,7 @@ static void usage() {
         "usage: test-typecov selftest [--allow-file F] [MODEL.gguf ...]\n"
         "       test-typecov plan MODEL.gguf\n"
         "       test-typecov run MODEL.gguf [--n 1,4,...] [--allow FILE] [--device I] [--types q4_0,nvfp4] [--preset NAME [--headless]]\n"
-        "                                   [--max-weight-mb MB] [--max-act-mb MB] [-v]\n"
+        "                                   [--max-weight-mb MB] [--max-act-mb MB] [--timeout SEC (default 120 per weight type, 0 = none)] [-v]\n"
         "       test-typecov check LOGFILE [--allow FILE] [--no-offload-check]\n");
 }
 
@@ -1348,6 +1440,7 @@ int main(int argc, char ** argv) {
         else if (a == "--device") { opt.device = atoi(next().c_str()); }
         else if (a == "--max-weight-mb") { opt.max_weight_mb = atoll(next().c_str()); }
         else if (a == "--max-act-mb") { opt.max_act_mb = atoll(next().c_str()); }
+        else if (a == "--timeout") { opt.timeout_s = atoi(next().c_str()); }
         else if (a == "--preset") { opt.preset = next(); }
         else if (a == "--headless") { opt.headless = true; }
         else if (a == "--types") { std::stringstream ss(next()); std::string t; while (std::getline(ss, t, ',')) { opt.only_types.insert(tc_lower(t)); } }

@@ -34,6 +34,7 @@ static void moe_cache_register_stub(const void * owner) {
 #else
 
 #include "common.cuh"
+#include "path-log.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
 #include "moe-weighted-reduction.cuh"
@@ -14196,6 +14197,19 @@ static void moe_onepath_bank_pair(ggml_backend_cuda_context & ctx, const moe_cac
     moe_onepath_check(ctx, up_table, &gate_table, a, ids, (const float *) glu->data, M, "pair-pass");
 }
 
+// [KLM-TYPECOV] the leaf of the expert-cache route (GGML_CUDA_PATH_LOG=2): the table kernel family that ran, by weight type. hit_first = the
+// hit pass / miss pass form. The per-pass variants (d1 / grouped / filtered / list) are not itemised; they are all per-type table kernels.
+static void moe_pathlog_leaf(const ggml_tensor * op, ggml_type wt, bool hit_first, bool bank, int64_t n_tok) {
+    if (ggml_cuda_path_log_level() < 2) {
+        return;
+    }
+    const bool aif = ggml_is_aif25_v3(wt), ai = ggml_ai4_is_unit(wt);
+    const char * fam = bank ? "moe-cache-mixed" :
+        hit_first ? (aif ? "moe-cache-hf-aif25v3-table-mmv" : ai ? "moe-cache-hf-ai4-table-gemv" : "moe-cache-hf-table-mmv") :
+                    (aif ? "moe-cache-aif25v3-table-mmv" : ai ? "moe-cache-ai4-table-gemv" : "moe-cache-table-mmv");
+    GGML_CUDA_PATH_FAM(fam, "mul_mat_id", op->src[0], n_tok);
+}
+
 static bool moe_cache_device_compute(ggml_backend_cuda_context & ctx, ggml_tensor * op, const ggml_tensor * bank,
         const ggml_tensor * route_map = nullptr, ggml_tensor * route_mask = nullptr,
         const ggml_cuda_moe_mixed_reduce * red = nullptr) {
@@ -14431,6 +14445,7 @@ static bool moe_cache_device_compute(ggml_backend_cuda_context & ctx, ggml_tenso
         if (!bank) {
             moe_onepath_check(ctx, table, nullptr, a, ids, (const float *) op->data, op->ne[0], "final");
         }
+        moe_pathlog_leaf(op, (ggml_type) table.desc.type, true, bank != nullptr, ids->ne[1]);
         return true;
     }
     moe_cache_effective_table effective(ctx.pool());
@@ -14475,6 +14490,7 @@ static bool moe_cache_device_compute(ggml_backend_cuda_context & ctx, ggml_tenso
             }
         }
     }
+    moe_pathlog_leaf(op, (ggml_type) table.desc.type, false, bank != nullptr, ids->ne[1]);
     return true;
 }
 
