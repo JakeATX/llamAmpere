@@ -4356,7 +4356,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_SKIP_RANK_FLOOR"));
     add_opt(common_arg(
         {"--moe-cache-mib"}, "N",
-        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: auto-size from free VRAM on one GPU, LLAMA_MOE_CACHE_AUTO=0 = off; 0 = off)",
+        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them with surplus redistribution (default: auto-size per GPU from free VRAM, LLAMA_MOE_CACHE_AUTO=0 or LLAMA_MOE_CACHE_AUTO_MULTI=0 = off; 0 = off)",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");

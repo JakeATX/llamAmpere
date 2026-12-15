@@ -103,6 +103,14 @@ common_moe_cache_fit_result common_moe_cache_plan_fit(
         int min_devices,
         size_t minimum_slab_bytes = 0);
 
+// Multi-GPU MoE expert cache fit (issue #123): distribute `total_layers` (hp_ngl + 1) across devices
+// proportionally to their positive spare-VRAM weights so every GPU owns a contiguous slice of layers
+// and pools its free VRAM into its own per-layer MoE expert cache bank. Returns empty if no device has
+// a positive weight or `total_layers == 0`.
+std::vector<uint32_t> common_moe_cache_plan_layer_split(
+        uint32_t total_layers,
+        const std::vector<int64_t> & spare_weights);
+
 enum common_params_fit_status {
     COMMON_PARAMS_FIT_STATUS_SUCCESS = 0, // found allocations that are projected to fit
     COMMON_PARAMS_FIT_STATUS_FAILURE = 1, // could not find allocations that are projected to fit

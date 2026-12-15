@@ -2732,6 +2732,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         // per card: each card holds its slice of every cached expert, so the budget is the free memory of the smallest
         // card (the reserve below is the one-card calibration, not re-measured for two cards)
         const bool ink_tsplit = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llm_ink_tsplit_on();
+        std::vector<std::pair<ggml_backend_dev_t, size_t>> moe_cache_dev_budgets;
         if (cparams.moe_cache_auto && cparams.moe_cache_size == 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.no_alloc() &&
                 (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR || ink_tsplit)) {
             const char * auto_env = getenv("LLAMA_MOE_CACHE_AUTO");
@@ -2739,8 +2740,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             int n_gpu = 0;
             ggml_backend_dev_t gpu = nullptr;
             for (const auto & d : model.devices) {
-                if (ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_GPU ||
-                        (ink_tsplit && ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_META)) {
+                const auto dtype = ggml_backend_dev_type(d.dev);
+                if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU ||
+                        (ink_tsplit && dtype == GGML_BACKEND_DEVICE_TYPE_META)) {
                     n_gpu++;
                     gpu = d.dev;
                 }
@@ -2801,16 +2803,20 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         LLAMA_LOG_WARN("%s: MoE cache auto-size: only %.0f MiB would be left (free %.0f - reserve %.0f), cache stays off\n",
                                        __func__, want_mib, free_mib, reserve);
                     }
-                } else if (!(getenv("LLAMA_MOE_CACHE_AUTO_MULTI") && atoi(getenv("LLAMA_MOE_CACHE_AUTO_MULTI")) != 0)) {
-                    // MCARD083 flag-off: the multi-GPU auto-size below is opt-in (LLAMA_MOE_CACHE_AUTO_MULTI=1) until gated
-                    LLAMA_LOG_WARN("%s: MoE cache auto-size needs exactly one GPU (found %d); pass --moe-cache-mib N "
-                                   "(LLAMA_MOE_CACHE_AUTO_MULTI=1 sizes it across GPUs)\n", __func__, n_gpu);
+                } else if (getenv("LLAMA_MOE_CACHE_AUTO_MULTI") && strcmp(getenv("LLAMA_MOE_CACHE_AUTO_MULTI"), "0") == 0) {
+                    // Kill switch: LLAMA_MOE_CACHE_AUTO_MULTI=0 disables multi-GPU per-device auto-sizing
+                    LLAMA_LOG_WARN("%s: MoE cache multi-GPU auto-size disabled by LLAMA_MOE_CACHE_AUTO_MULTI=0 (found %d GPUs); "
+                                   "pass --moe-cache-mib N or unset LLAMA_MOE_CACHE_AUTO_MULTI\n", __func__, n_gpu);
                 } else {
-                    // Multi-GPU (-sm layer): match llama_moe_cache's per-device split ratio so no GPU exceeds free - reserve
+                    // Multi-GPU (-sm layer, issue #123): independently size each GPU's expert cache from its own
+                    // free VRAM minus reserve so asymmetric or VRAM-tight cards never throttle roomier GPUs.
                     const size_t nd_m = model.devices.size();
                     std::vector<size_t> dev_host_bytes(nd_m, 0);
                     std::set<const void *> seen_host_ptrs;
+                    llama_moe_cache_controls ux_layers;
+                    ux_layers.from_env((int32_t) model.layers.size());
                     for (size_t il = 0; il < model.layers.size(); ++il) {
+                        if (!ux_layers.layer_selected((int32_t) il)) { continue; }
                         const auto & ly = model.layers[il];
                         std::vector<const ggml_tensor *> exps;
                         for (const ggml_tensor * w : { ly.ffn_up_exps, ly.ffn_gate_exps, ly.ffn_down_exps, ly.ffn_gate_up_exps }) {
@@ -2818,7 +2824,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         }
                         if (exps.empty()) { continue; }
                         const bool all_host = std::all_of(exps.begin(), exps.end(), [](const ggml_tensor * t) {
-                            return t->data && t->buffer && ggml_backend_buffer_is_host(t->buffer);
+                            return t->data && t->buffer &&
+                                ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                                ggml_backend_buffer_is_host(t->buffer);
                         });
                         if (!all_host) { continue; }
                         ggml_backend_dev_t ldev = model.dev_layer(il);
@@ -2826,7 +2834,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         for (size_t i = 0; i < nd_m; ++i) {
                             if (model.devices[i].dev == ldev) { di = i; break; }
                         }
-                        if (di >= nd_m || ggml_backend_dev_type(model.devices[di].dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        if (di >= nd_m) { continue; }
+                        const auto dtype = ggml_backend_dev_type(model.devices[di].dev);
+                        if (dtype != GGML_BACKEND_DEVICE_TYPE_GPU && dtype != GGML_BACKEND_DEVICE_TYPE_IGPU) {
                             continue;
                         }
                         for (const ggml_tensor * w : exps) {
@@ -2835,51 +2845,51 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                             }
                         }
                     }
-                    const float * ts = model.tensor_split();
-                    const bool split_by_free = ts == nullptr || std::all_of(ts, ts + nd_m, [](float x) { return x <= 0.0f; });
-                    std::vector<double> dev_split(nd_m, 0.0);
+                    std::vector<llama_moe_cache_dev_auto_input> auto_in(nd_m);
                     std::vector<double> dev_free_mib(nd_m, 0.0);
-                    double split_sum = 0.0;
                     for (size_t i = 0; i < nd_m; ++i) {
                         if (dev_host_bytes[i] == 0) { continue; }
                         size_t f = 0, t = 0;
                         ggml_backend_dev_memory(model.devices[i].dev, &f, &t);
                         dev_free_mib[i] = (double) f / (1024.0 * 1024.0);
-                        dev_split[i] = split_by_free ? (double) f : (double) ts[i];
-                        split_sum += dev_split[i];
-                    }
-                    if (split_sum <= 0.0) {
-                        for (size_t i = 0; i < nd_m; ++i) {
-                            dev_split[i] = dev_host_bytes[i] > 0 ? 1.0 : 0.0;
-                            split_sum += dev_split[i];
-                        }
-                    }
-                    double want_mib = 1e18;
-                    int active_gpus = 0;
-                    double min_free_mib = 1e18;
-                    for (size_t i = 0; i < nd_m; ++i) {
-                        if (dev_host_bytes[i] == 0 || dev_split[i] <= 0.0) { continue; }
-                        active_gpus++;
-                        min_free_mib = std::min(min_free_mib, dev_free_mib[i]);
                         const double kv_tier_extra_i = (kv_for_moe && kv_for_moe->kv_tier_on())
                                 ? kv_for_moe->kv_tier_moe_reserve_mib(model.devices[i].dev, moe_margin_mib) : 0.0;
-                        const double avail_i = std::min(dev_free_mib[i] - (reserve + kv_tier_extra_i), (double) dev_host_bytes[i] / (1024.0 * 1024.0) + 64.0);
-                        const double share_i = dev_split[i] / split_sum;
-                        want_mib = std::min(want_mib, std::max(0.0, avail_i) / share_i);
+                        const double res_mib_i = std::max(0.0, reserve + kv_tier_extra_i);
+                        auto_in[i].free_bytes    = f;
+                        auto_in[i].reserve_bytes = (size_t) (res_mib_i * 1024.0 * 1024.0);
+                        auto_in[i].host_bytes    = dev_host_bytes[i];
                     }
-                    if (active_gpus == 0) {
-                        want_mib = 0.0;
-                        min_free_mib = 0.0;
+                    const std::vector<size_t> budgets = llama_moe_cache_plan_auto_budgets(
+                            auto_in, size_t(256) << 20, size_t(64) << 20);
+                    size_t total_bytes = 0;
+                    int cached_gpus = 0;
+                    std::string per_dev_summary;
+                    for (size_t i = 0; i < nd_m; ++i) {
+                        if (dev_host_bytes[i] == 0) { continue; }
+                        moe_cache_dev_budgets.emplace_back(model.devices[i].dev, budgets[i]);
+                        if (budgets[i] > 0) {
+                            cached_gpus++;
+                            total_bytes += budgets[i];
+                        }
+                        if (!per_dev_summary.empty()) { per_dev_summary += ", "; }
+                        per_dev_summary += format("%s=%.0f/%.0f MiB (free %.0f)",
+                                ggml_backend_dev_name(model.devices[i].dev),
+                                (double) budgets[i] / (1024.0 * 1024.0),
+                                (double) dev_host_bytes[i] / (1024.0 * 1024.0),
+                                dev_free_mib[i]);
                     }
-                    if (want_mib >= 256.0 * active_gpus) {
-                        cparams.moe_cache_size = (size_t) want_mib * 1024 * 1024;
-                        LLAMA_LOG_WARN("%s: MoE cache auto-size %.0f MiB across %d GPUs (min_free %.0f MiB - reserve %.0f MiB [ctx %u, ub %u, extra %.0f]; "
-                                       "host experts %.0f MiB; --moe-cache-mib N sets it, LLAMA_MOE_CACHE_AUTO=0 turns it off)\n", __func__,
-                                       want_mib, active_gpus, min_free_mib, reserve, cparams.n_ctx, cparams.n_ubatch, extra,
+                    if (total_bytes > 0) {
+                        cparams.moe_cache_size = total_bytes;
+                        LLAMA_LOG_WARN("%s: MoE cache multi-GPU auto-size %.0f MiB across %d/%d GPUs [%s] "
+                                       "(reserve %.0f MiB/GPU [ctx %u, ub %u, extra %.0f]; host experts %.0f MiB; "
+                                       "--moe-cache-mib / --moe-cache-dev-mib overrides, LLAMA_MOE_CACHE_AUTO_MULTI=0 disables)\n",
+                                       __func__, (double) total_bytes / (1024.0 * 1024.0), cached_gpus, n_gpu,
+                                       per_dev_summary.c_str(), reserve, cparams.n_ctx, cparams.n_ubatch, extra,
                                        (double) host_bytes / (1024.0 * 1024.0));
                     } else {
-                        LLAMA_LOG_WARN("%s: MoE cache auto-size (%d GPUs): only %.0f MiB total would be left (min_free %.0f - reserve %.0f), cache stays off\n",
-                                       __func__, active_gpus, want_mib, min_free_mib, reserve);
+                        moe_cache_dev_budgets.clear();
+                        LLAMA_LOG_WARN("%s: MoE cache multi-GPU auto-size (%d GPUs): no GPU has >= 256 MiB left after reserve %.0f MiB [%s], cache stays off\n",
+                                       __func__, n_gpu, reserve, per_dev_summary.c_str());
                     }
                 }
             }
@@ -3025,7 +3035,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             const bool ploan = ink_rows_cap && !kv_stream_phase_arena.configured &&
                     llama_ink_stream::wanted(model);
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size,
-                    cparams.moe_cache_cpu_share, ploan, cparams.moe_prefetch);
+                    cparams.moe_cache_cpu_share, ploan, cparams.moe_prefetch, moe_cache_dev_budgets);
             if (moe_cache->size() == 0) {
                 moe_cache.reset();
             } else {

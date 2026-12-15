@@ -153,3 +153,32 @@ struct llama_moe_split_policy {
     void window_end();
     void log_summary() const;
 };
+
+// Multi-GPU per-device MoE expert cache budget planning (issue #123).
+// Each GPU with host-resident MoE layers is sized independently from its own free VRAM minus reserve,
+// capped by its own host expert bytes plus alignment slack, so tight or asymmetric GPUs never throttle
+// or disable roomier GPUs.
+struct llama_moe_cache_dev_auto_input {
+    size_t free_bytes    = 0;
+    size_t reserve_bytes = 0;
+    size_t host_bytes    = 0;
+};
+
+std::vector<size_t> llama_moe_cache_plan_auto_budgets(
+        const std::vector<llama_moe_cache_dev_auto_input> & devs,
+        size_t min_device_bytes,
+        size_t slack_bytes);
+
+// Explicit total budget (--moe-cache-mib N) distribution across GPUs with water-filling surplus
+// redistribution: devices whose proportional share exceeds their host expert cap (or free VRAM cap
+// when known) pass their unused share to devices that still have uncached experts.
+struct llama_moe_cache_dev_explicit_input {
+    double split      = 0.0;
+    size_t host_bytes = 0;
+    size_t free_bytes = 0; // 0 = unknown / dry-run (do not cap by free VRAM)
+};
+
+std::vector<size_t> llama_moe_cache_plan_explicit_budgets(
+        const std::vector<llama_moe_cache_dev_explicit_input> & devs,
+        size_t total_budget,
+        size_t slack_bytes);

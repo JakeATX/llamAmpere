@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
 struct llama_model;
@@ -16,7 +17,9 @@ public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // ploan: a prompt streamer will lend this cache (fork PLOAN: with LLAMA_INK_PLOAN=1 the banks go in a VMM buffer)
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan = false, int32_t moe_prefetch = 0);
+    // dev_budgets: optional per-device byte budgets (overrides total `size` splitting when non-empty; LLAMA_MOE_CACHE_DEV_MIB / _SLOTS still win)
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan = false, int32_t moe_prefetch = 0,
+                    const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets = {});
     ~llama_moe_cache();
 
     // the device that caches layer il

@@ -35,7 +35,7 @@ bool llama_moe_og::is_explicit() {
 
 llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
                                     const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot,
-                                    int mode_val, int32_t pf_k, int32_t pf_budget) {
+                                    int mode_val, int32_t pf_k, int32_t pf_budget, bool pre_pinned) {
     if (!main || (mode_val != 1 && mode_val != 2)) {
         return nullptr;
     }
@@ -63,23 +63,34 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
             "ggml_backend_cuda_moe_og_host_alias");
     og->pf_bind = (void (*)(void *, void *)) ggml_backend_reg_get_proc_address(reg,
             "ggml_backend_cuda_moe_og_pf_bind");
-    if (!pin || !og->unpin || (mode_val == 1 && !host_alias)) {
+    if ((!pre_pinned && (!pin || !og->unpin)) || ((mode_val == 1 || pre_pinned) && !host_alias)) {
         LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the backend cannot register host memory\n", __func__);
         return nullptr;
     }
-    og->pinned.reserve(pins.size());
+    if (!pre_pinned) {
+        og->pinned.reserve(pins.size());
+    }
     og->aliases.reserve(pins.size());
     size_t pinned_bytes = 0;
     for (const auto & p : pins) {
         void * dev_ptr = nullptr;
-        void * token = pin(main, p.first, p.second, &dev_ptr);
-        if (!token || dev_ptr == nullptr) {
-            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: cannot page-lock the host experts (%.1f MiB at %p; a read-only file "
-                    "mapping needs a driver with read-only registration, else use --load-mode none)\n", __func__,
-                    p.second/1048576.0, p.first);
-            return nullptr; // the destructor unpins the ranges pinned so far
+        if (pre_pinned) {
+            dev_ptr = host_alias(main, p.first, p.second);
+            if (dev_ptr == nullptr) {
+                LLAMA_LOG_WARN("%s: [ONEGRAPH] off: pre-pinned host experts (%.1f MiB at %p) have no device alias on %s\n",
+                        __func__, p.second/1048576.0, p.first, ggml_backend_dev_name(dev));
+                return nullptr;
+            }
+        } else {
+            void * token = pin(main, p.first, p.second, &dev_ptr);
+            if (!token || dev_ptr == nullptr) {
+                LLAMA_LOG_WARN("%s: [ONEGRAPH] off: cannot page-lock the host experts (%.1f MiB at %p; a read-only file "
+                        "mapping needs a driver with read-only registration, else use --load-mode none)\n", __func__,
+                        p.second/1048576.0, p.first);
+                return nullptr; // the destructor unpins the ranges pinned so far
+            }
+            og->pinned.push_back(token);
         }
-        og->pinned.push_back(token);
         og->aliases.push_back({ (uintptr_t) p.first, (uintptr_t) p.first + p.second, (uintptr_t) dev_ptr });
         pinned_bytes += p.second;
     }

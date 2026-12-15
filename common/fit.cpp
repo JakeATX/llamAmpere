@@ -513,6 +513,76 @@ common_moe_cache_fit_result common_moe_cache_plan_fit(
     return result;
 }
 
+std::vector<uint32_t> common_moe_cache_plan_layer_split(
+        uint32_t total_layers,
+        const std::vector<int64_t> & spare_weights) {
+    const size_t nd = spare_weights.size();
+    if (nd == 0 || total_layers == 0) {
+        return {};
+    }
+    double wsum = 0.0;
+    std::vector<size_t> active;
+    active.reserve(nd);
+    for (size_t id = 0; id < nd; ++id) {
+        if (spare_weights[id] > 0) {
+            wsum += (double) spare_weights[id];
+            active.push_back(id);
+        }
+    }
+    if (active.empty() || wsum <= 0.0) {
+        return {};
+    }
+
+    std::vector<uint32_t> layers(nd, 0);
+    std::vector<double> frac(nd, 0.0);
+    uint64_t assigned = 0;
+    for (size_t id : active) {
+        const double exact = (double) total_layers * ((double) spare_weights[id] / wsum);
+        const uint32_t base = (uint32_t) std::floor(exact);
+        layers[id] = base;
+        frac[id]   = exact - (double) base;
+        assigned  += base;
+    }
+    // Ensure every active GPU gets at least 1 layer when total_layers >= active.size(), taking from the largest floors if needed.
+    if (total_layers >= active.size()) {
+        for (size_t id : active) {
+            if (layers[id] == 0) {
+                layers[id] = 1;
+                frac[id]   = -1.0;
+                assigned++;
+            }
+        }
+        while (assigned > total_layers) {
+            size_t donor = active[0];
+            for (size_t id : active) {
+                if (layers[id] > layers[donor] || (layers[id] == layers[donor] && frac[id] < frac[donor])) {
+                    donor = id;
+                }
+            }
+            if (layers[donor] <= 1) {
+                break;
+            }
+            layers[donor]--;
+            assigned--;
+        }
+    }
+    // Distribute remaining layers by largest fractional remainder (ties broken by larger spare weight, then lower index).
+    while (assigned < total_layers) {
+        size_t best = active[0];
+        for (size_t id : active) {
+            if (frac[id] > frac[best] ||
+                (frac[id] == frac[best] && (spare_weights[id] > spare_weights[best] ||
+                                            (spare_weights[id] == spare_weights[best] && id < best)))) {
+                best = id;
+            }
+        }
+        layers[best]++;
+        frac[best] = -2.0;
+        assigned++;
+    }
+    return layers;
+}
+
 static common_moe_cache_fit_result common_moe_cache_evaluate_fit(
         const common_moe_cache_params * params,
         const std::vector<llama_moe_tensor_info> & tensors,
@@ -2470,6 +2540,21 @@ static void common_params_fit_impl(
                 split[id] = layers[id];
             }
         }
+        // Match set_ngl_tensor_split_tbo(): skipped NextN layers sit right before the output layer
+        // and are counted by the model loader's n_gpu_layers; include hp_nsk so blk.0 is not left on CPU.
+        if (hp_nsk > 0 && candidate.n_gpu_layers > 0) {
+            if ((uint64_t)candidate.n_gpu_layers + hp_nsk > INT32_MAX) {
+                throw std::runtime_error("cache candidate layer count overflowed");
+            }
+            candidate.n_gpu_layers += hp_nsk;
+            if (nd > 1) {
+                size_t id_last = nd - 1;
+                while (id_last > 0 && layers[id_last] == 0) {
+                    id_last--;
+                }
+                split[id_last] += hp_nsk;
+            }
+        }
         candidate.tensor_split = split;
         overrides[0] = {common_moe_cache_tensor_override_pattern(), ggml_backend_cpu_buffer_type()};
         overrides[1] = {nullptr, nullptr};
@@ -2514,6 +2599,7 @@ static void common_params_fit_impl(
     dmds_t cache_memory;
     bool cache_candidate_valid = false;
     bool cache_candidate_main = false;
+    bool cache_candidate_balanced = false;
 
     int64_t global_surplus_cpu_moe = 0;
     if (hp_nex > 0) {
@@ -2662,8 +2748,30 @@ static void common_params_fit_impl(
 
         const uint64_t required_layers = (uint64_t)hp_ngl + 1;
         if (assigned_layers == required_layers) {
+            // Multi-GPU (issue #123): split dense layers across GPUs proportionally to their spare VRAM so each card
+            // owns a slice of layers and pools its free VRAM into its own per-layer MoE expert cache bank.
+            // Skip for looped-core architectures (crossing cards every loop pass without P2P is much slower) or when
+            // disabled via LLAMA_MOE_CACHE_FIT_SPLIT=0.
+            const bool allow_balanced_split = nd > 1 && kvfit_arch != "inkling2_loop" &&
+                common_get_env("LLAMA_MOE_CACHE_FIT_SPLIT") != "0" && required_layers <= UINT32_MAX;
+            if (allow_balanced_split) {
+                std::vector<int64_t> spare_weights(nd, 0);
+                for (size_t id = 0; id < nd; ++id) {
+                    spare_weights[id] = std::max<int64_t>(0, dmds_full[id].free - margins[id]);
+                }
+                std::vector<uint32_t> balanced_layers = common_moe_cache_plan_layer_split((uint32_t) required_layers, spare_weights);
+                size_t active_devs = 0;
+                for (uint32_t nl : balanced_layers) {
+                    active_devs += nl > 0 ? 1 : 0;
+                }
+                if (active_devs > 1 && get_cache_candidate_memory(balanced_layers, cache_memory)) {
+                    cache_layers = std::move(balanced_layers);
+                    cache_candidate_valid = true;
+                    cache_candidate_balanced = true;
+                }
+            }
             const int main_gpu = mparams->main_gpu;
-            if (main_gpu >= 0 && main_gpu < (int)nd && required_layers <= UINT32_MAX) {
+            if (!cache_candidate_valid && main_gpu >= 0 && main_gpu < (int)nd && required_layers <= UINT32_MAX) {
                 std::vector<uint32_t> main_layers(nd, 0);
                 main_layers[main_gpu] = (uint32_t)required_layers;
                 if (get_cache_candidate_memory(main_layers, cache_memory)) {
@@ -3052,7 +3160,7 @@ static void common_params_fit_impl(
                         (double)cache_fit.expert_bytes
                     : 0.0;
                 LOG_INF("%s: MoE cache fit selected %s dense placement with %" PRId64 " MiB projected cache capacity for %" PRId64 " MiB of routed expert weights (up to %.1f%% coverage)\n",
-                        __func__, cache_candidate_main ? "main-device" : "packed",
+                        __func__, cache_candidate_balanced ? "balanced multi-GPU" : (cache_candidate_main ? "main-device" : "packed"),
                         (int64_t)(cache_fit.cache_bytes / MiB), (int64_t)(cache_fit.expert_bytes / MiB), coverage);
                 for (const common_moe_cache_fit_device & device : cache_fit.devices) {
                     LOG_INF("%s: MoE cache fit CUDA%d leaves %" PRId64 " MiB after reserve; minimum complete pool set is %" PRId64 " MiB\n",

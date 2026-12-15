@@ -192,11 +192,88 @@ static void test_online_and_sched() {
     CHECK(!o.active());
 }
 
+static void test_multigpu_budgets() {
+    constexpr size_t MiB = 1024ull * 1024ull;
+    constexpr size_t GiB = 1024ull * MiB;
+    constexpr size_t MIN_DEV = 256 * MiB;
+    constexpr size_t SLACK   = 64 * MiB;
+
+    // 1. Single GPU exact parity
+    {
+        auto b = llama_moe_cache_plan_auto_budgets({ { 10 * GiB, 2 * GiB, 12 * GiB } }, MIN_DEV, SLACK);
+        CHECK(b.size() == 1 && b[0] == 8 * GiB);
+        auto capped = llama_moe_cache_plan_auto_budgets({ { 10 * GiB, 2 * GiB, 4 * GiB } }, MIN_DEV, SLACK);
+        CHECK(capped.size() == 1 && capped[0] == 4 * GiB + SLACK);
+        auto small = llama_moe_cache_plan_auto_budgets({ { 2 * GiB + 200 * MiB, 2 * GiB, 4 * GiB } }, MIN_DEV, SLACK);
+        CHECK(small.size() == 1 && small[0] == 0);
+    }
+
+    // 2. Asymmetric 2-GPU (8 GB + 12 GB): tight GPU0 must NOT throttle roomier GPU1
+    {
+        auto b = llama_moe_cache_plan_auto_budgets({
+            { 5 * GiB, 2 * GiB, 8 * GiB },
+            { 10 * GiB, 2 * GiB, 8 * GiB },
+        }, MIN_DEV, SLACK);
+        CHECK(b.size() == 2 && b[0] == 3 * GiB && b[1] == 8 * GiB);
+    }
+
+    // 3. One GPU VRAM-tight (< 256 MiB spare) must NOT disable the other GPU's cache
+    {
+        auto b = llama_moe_cache_plan_auto_budgets({
+            { 2 * GiB + 128 * MiB, 2 * GiB, 8 * GiB },
+            { 9 * GiB, 2 * GiB, 8 * GiB },
+        }, MIN_DEV, SLACK);
+        CHECK(b.size() == 2 && b[0] == 0 && b[1] == 7 * GiB);
+    }
+
+    // 4. GPU with 0 host experts gets 0; reserve >= free gets 0; overflow-safe slack
+    {
+        auto b = llama_moe_cache_plan_auto_budgets({
+            { 10 * GiB, 2 * GiB, 0 },
+            { 1 * GiB, 2 * GiB, 4 * GiB },
+            { 10 * GiB, 2 * GiB, SIZE_MAX - 16 },
+        }, MIN_DEV, SLACK);
+        CHECK(b.size() == 3 && b[0] == 0 && b[1] == 0 && b[2] == 8 * GiB);
+    }
+
+    // 5. Explicit --moe-cache-mib water-filling with surplus redistribution
+    {
+        // Symmetric uncapped: exact proportional split
+        auto sym = llama_moe_cache_plan_explicit_budgets({
+            { 1.0, 10 * GiB, 10 * GiB },
+            { 1.0, 10 * GiB, 10 * GiB },
+        }, 12 * GiB, SLACK);
+        CHECK(sym.size() == 2 && sym[0] == 6 * GiB && sym[1] == 6 * GiB);
+
+        // GPU0 only has 3 GiB host experts (+ 64 MiB slack); surplus flows to GPU1 (up to GPU1's free/host cap)
+        auto asym = llama_moe_cache_plan_explicit_budgets({
+            { 1.0, 3 * GiB, 12 * GiB },
+            { 1.0, 12 * GiB, 12 * GiB },
+        }, 12 * GiB, SLACK);
+        CHECK(asym.size() == 2 && asym[0] == 3 * GiB + SLACK && asym[1] == 9 * GiB - SLACK);
+
+        // Respects GPU1 free VRAM cap during redistribution
+        auto fcap = llama_moe_cache_plan_explicit_budgets({
+            { 1.0, 2 * GiB, 12 * GiB },
+            { 1.0, 12 * GiB, 6 * GiB },
+        }, 12 * GiB, SLACK);
+        CHECK(fcap.size() == 2 && fcap[0] == 2 * GiB + SLACK && fcap[1] == 6 * GiB);
+
+        // Zero split weights fall back to uniform across active GPUs
+        auto zero_w = llama_moe_cache_plan_explicit_budgets({
+            { 0.0, 8 * GiB, 0 },
+            { 0.0, 8 * GiB, 0 },
+        }, 10 * GiB, SLACK);
+        CHECK(zero_w.size() == 2 && zero_w[0] == 5 * GiB && zero_w[1] == 5 * GiB);
+    }
+}
+
 int main() {
     test_parse();
     test_heat();
     test_fit_minimax();
     test_online_and_sched();
+    test_multigpu_budgets();
     if (n_fail) {
         fprintf(stderr, "test-moe-cache-policy: %d FAILED\n", n_fail);
         return 1;
