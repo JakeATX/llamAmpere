@@ -145,20 +145,20 @@ static __global__ void ssm_conv_ring_leaf_f32(const ggml_cuda_conv_ring_args arg
         if (i == n_t - 1) {
 #pragma unroll
             for (int j = 0; j < n_keep; ++j) {
-                sumf += lx[j] * w[j];
+                sumf = __fmaf_rn(lx[j], w[j], sumf);
             }
-            sumf += x[n_keep + n_t - 1] * w[n_keep];
+            sumf = __fmaf_rn(x[n_keep + n_t - 1], w[n_keep], sumf);
         } else {
 #pragma unroll
             for (int j = 0; j < d_conv; j++) {
-                sumf += x[i + j] * w[j];
+                sumf = __fmaf_rn(x[i + j], w[j], sumf);
             }
         }
         sumf += b;
         float v = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
         if constexpr (epi) {
-            v = x[n_keep + i] + v;
-            v = epi_scale * v + epi_bias;
+            v = __fadd_rn(x[n_keep + i], v);
+            v = __fmaf_rn(epi_scale, v, epi_bias);
             if (epi_res != nullptr) {
                 v = epi_res[c + i * stride_y] + v; // the residual ADD(res, scaled) of the next graph node
             }

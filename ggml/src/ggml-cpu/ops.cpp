@@ -11476,9 +11476,9 @@ static void ggml_compute_forward_ssm_conv_f32(
                 for (int i1 = 0; i1 < ir; ++i1) {
                     float sumf = 0.0f;
                     for (int i0 = 0; i0 < nc - 1; ++i0) {
-                        sumf += s0[leaf_p1 + i0 + i1*ncs] * c[i0 + i1*nc];
+                        sumf = fmaf(s0[leaf_p1 + i0 + i1*ncs], c[i0 + i1*nc], sumf);
                     }
-                    sumf += s0[leaf_col + i1*ncs] * c[(nc - 1) + i1*nc];
+                    sumf = fmaf(s0[leaf_col + i1*ncs], c[(nc - 1) + i1*nc], sumf);
                     x[i1] = sumf;
                 }
                 continue;
@@ -11493,7 +11493,7 @@ static void ggml_compute_forward_ssm_conv_f32(
 
                 // d_conv
                 for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += s[i0 + i1*ncs] * c[i0 + i1*nc];
+                    sumf = fmaf(s[i0 + i1*ncs], c[i0 + i1*nc], sumf);
                 }
                 x[i1] = sumf;
             }
