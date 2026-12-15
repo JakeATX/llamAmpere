@@ -1739,7 +1739,7 @@ static bool test_live_kv_fork(llama_context * ctx, const llama_model * model, bo
 
     const auto trace_path = common_get_env("LLAMA_TEST_LIVE_KV_FORK_TRACE");
     // Copy mode records the same mixed batch that CoW mode must reproduce.
-    std::unique_ptr<FILE, decltype(&fclose)> trace(
+    std::unique_ptr<FILE, int (*)(FILE *)> trace(
             trace_path.empty() ? nullptr : fopen(trace_path.c_str(), expect_cow ? "rb" : "wb"), fclose);
     if (!trace_path.empty() && !trace) {
         return false;

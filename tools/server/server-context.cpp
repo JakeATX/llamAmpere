@@ -14292,8 +14292,8 @@ private:
                         slot.spec_leaf_batch_rows == (int32_t) (1 + n_draft) &&
                         ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
                         n_draft <= llama_n_rs_seq(ctx_tgt) &&
-                        (int32_t) (2 + n_draft) <= llama_n_ubatch(ctx_tgt) &&
-                        (int32_t) (2 + n_draft) <= llama_n_batch(ctx_tgt)) {
+                        2 + n_draft <= llama_n_ubatch(ctx_tgt) &&
+                        2 + n_draft <= llama_n_batch(ctx_tgt)) {
                     // TREELITE-b noise-floor arm: re-decode the last accepted chain token in next round's larger ubatch
                     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
                     const llama_tokens before(accepted.begin(), accepted.end() - 1);

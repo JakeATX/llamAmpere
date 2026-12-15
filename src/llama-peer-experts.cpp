@@ -298,7 +298,7 @@ static void peer_miss_ids_op(ggml_tensor * dst, const ggml_tensor * a, int ith, 
 ggml_tensor * llama_peer_experts::miss_ids(ggml_context * ctx, ggml_tensor * cpu_ids) const {
     GGML_ASSERT(cpu_ids->type == GGML_TYPE_I32 && zero_plane > 0 && cpu_ids->ne[0] <= n_zero);
     ggml_tensor * ids = ggml_is_contiguous(cpu_ids) ? cpu_ids : ggml_cont(ctx, cpu_ids);
-    return ggml_map_custom1(ctx, ids, peer_miss_ids_op, 1, (void *) this);
+    return ggml_map_custom1(ctx, ids, peer_miss_ids_op, 1, const_cast<void *>((const void *) this));
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_peer_experts::memory_breakdown() const {
