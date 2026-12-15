@@ -281,6 +281,8 @@ struct llama_context {
    enum llama_cvec_mode   mode,
                   float   scale);
 
+    void set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * user_data);
+
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation

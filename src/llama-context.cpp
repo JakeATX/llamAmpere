@@ -9274,6 +9274,12 @@ bool llama_context::set_adapter_cvec_ex(
     return res;
 }
 
+void llama_context::set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * user_data) {
+    cparams.cb_eval           = cb_eval;
+    cparams.cb_eval_user_data = user_data;
+    sched_need_reserve        = true;
+}
+
 // LLAMA_PP_LAYERS=3: host time of the process_ubatch phases outside set_inputs/graph_compute (memory seal, scheduler
 // reset, graph build, graph alloc; "pre" = KV stream adapt, MTP scratch and graph params in between), summed per B1
 // layer and printed after the layer's "[PP] ... end=" line
@@ -16780,6 +16786,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.gdn_state_dst = &gdn_state_dst_stats;
     p.weight_remap = draft_one_card_weights.empty() ? nullptr : &draft_one_card_weights;
     p.cvec_version = cvec ? cvec->get_version() : 0;
+    p.has_cb_eval  = cparams.cb_eval != nullptr;
     if (mtp_ingraph.active && mtp_ingraph.cur_mode != llm_mtp_ingraph_params::MODE_OFF) {
         // fork (Q4ARCH-G4): pass per-ubatch in-graph MTP mode to qwen4exp target graph
         p.mtp_ingraph.mode = mtp_ingraph.cur_mode;
@@ -21720,6 +21727,14 @@ int32_t llama_set_adapter_cvec_ex(llama_context * ctx,
     bool res = ctx->set_adapter_cvec_ex(data, len, n_embd, n_dir, il_start, il_end, mode, scale);
 
     return res ? 0 : -1;
+}
+
+void llama_set_eval_callback(llama_context * ctx,
+                             ggml_backend_sched_eval_callback cb_eval,
+                             void * user_data) {
+    if (ctx) {
+        ctx->set_eval_callback(cb_eval, user_data);
+    }
 }
 
 //

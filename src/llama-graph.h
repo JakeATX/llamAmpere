@@ -1500,6 +1500,7 @@ struct llm_graph_params {
     const std::unordered_map<const ggml_tensor *, ggml_tensor *> * weight_remap = nullptr;
     llm_mtp_ingraph_params mtp_ingraph {};
     uint64_t cvec_version = 0;
+    bool has_cb_eval = false;
 
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
@@ -1673,6 +1674,7 @@ struct llm_graph_params {
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             cvec_version == other.cvec_version &&
+            has_cb_eval  == other.has_cb_eval  &&
             loras == other.loras &&
             cross == other.cross;
     }

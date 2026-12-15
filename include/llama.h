@@ -980,6 +980,12 @@ extern "C" {
             enum llama_cvec_mode   mode,
                            float   scale);
 
+    // Dynamically set or clear the graph evaluation callback on an existing context.
+    LLAMA_API void llama_set_eval_callback(
+            struct llama_context * ctx,
+            ggml_backend_sched_eval_callback cb_eval,
+            void * user_data);
+
     //
     // Memory
     //

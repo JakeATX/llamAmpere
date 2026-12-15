@@ -4,6 +4,7 @@
 
 #include "build-info.h"
 #include "common.h"
+#include "decensor.h"
 #include "arch-defaults.h"
 #include "feature-status.h"
 
@@ -3697,6 +3698,24 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
                 cvec.scale);
         if (err) {
             return res;
+        }
+        if (!params.decensor_spec.empty()) {
+            COM_WRN("%s", "decensor: explicit --control-vector supplied; skipping --decensor\n");
+        }
+    } else if (!params.decensor_spec.empty()) {
+        common_decensor_params dp;
+        dp.spec          = params.decensor_spec;
+        dp.cache_dir     = params.decensor_dir;
+        dp.hf_repo       = params.decensor_repo;
+        dp.hf_token      = params.hf_token;
+        dp.chat_template = params.chat_template;
+        dp.strength      = params.decensor_strength;
+        dp.layer_start   = params.control_vector_layer_start;
+        dp.layer_end     = params.control_vector_layer_end;
+        dp.offline       = params.offline;
+        dp.is_embedding  = params.embedding;
+        if (!common_decensor_apply(model, lctx, params.model.path, dp)) {
+            COM_WRN("%s", "decensor: failed to apply runtime decensoring map; continuing without it\n");
         }
     }
 

@@ -1,5 +1,6 @@
 #include "llama.h"
 #include "llama-adapter.h"
+#include "decensor.h"
 #include "common.h"
 #include "arg.h"
 #include "ggml.h"
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <random>
 #include <string>
 #include <vector>
@@ -275,10 +277,103 @@ static void test_gguf_loader_and_cli() {
         const char * argv3[] = { "test", "-m", "dummy.gguf", "--cvec-mode", "add" };
         CHECK(common_params_parse(5, (char **) argv3, params, LLAMA_EXAMPLE_COMMON), "parse --cvec-mode add");
         CHECK(params.control_vector_mode == LLAMA_CVEC_MODE_ADD, "mode == ADD");
+
+        const char * argv4[] = { "test", "-m", "dummy.gguf", "--decensor", "--decensor-dir", "/tmp/dec_cache", "--decensor-strength", "0.85", "--decensor-repo", "owner/dec-maps" };
+        CHECK(common_params_parse(10, (char **) argv4, params, LLAMA_EXAMPLE_COMMON), "parse bare --decensor flags");
+        CHECK(params.decensor_spec == "auto", "bare --decensor defaults to auto");
+        CHECK(params.decensor_dir == "/tmp/dec_cache", "decensor_dir match");
+        CHECK(params.decensor_repo == "owner/dec-maps", "decensor_repo match");
+        CHECK(std::fabs(params.decensor_strength - 0.85f) < 1e-6f, "decensor_strength == 0.85");
+
+        const char * argv5[] = { "test", "-m", "dummy.gguf", "--decensor", "pull:qwen4-35b-a3b" };
+        CHECK(common_params_parse(5, (char **) argv5, params, LLAMA_EXAMPLE_COMMON), "parse --decensor pull:family");
+        CHECK(params.decensor_spec == "pull:qwen4-35b-a3b", "decensor_spec == pull:qwen4-35b-a3b");
+
+        const char * argv6[] = { "test", "-m", "dummy.gguf", "--decensor", "hf:owner/repo:swift.gguf" };
+        CHECK(common_params_parse(5, (char **) argv6, params, LLAMA_EXAMPLE_COMMON), "parse --decensor hf:repo:file");
+        CHECK(params.decensor_spec == "hf:owner/repo:swift.gguf", "decensor_spec == hf:owner/repo:swift.gguf");
+
+        const char * argv7[] = { "test", "-m", "dummy.gguf", "--decensor", "/tmp/local_map.gguf" };
+        CHECK(common_params_parse(5, (char **) argv7, params, LLAMA_EXAMPLE_COMMON), "parse --decensor local path");
+        CHECK(params.decensor_spec == "/tmp/local_map.gguf", "decensor_spec == local path");
+
+        const char * argv8[] = { "test", "-m", "dummy.gguf", "--decensor", "off" };
+        CHECK(common_params_parse(5, (char **) argv8, params, LLAMA_EXAMPLE_COMMON), "parse --decensor off");
+        CHECK(params.decensor_spec.empty(), "decensor off clears spec");
+
+        const char * argv9[] = { "test", "-m", "dummy.gguf", "--auto-decensor" };
+        CHECK(common_params_parse(4, (char **) argv9, params, LLAMA_EXAMPLE_COMMON), "parse --auto-decensor alias");
+        CHECK(params.decensor_spec == "auto", "--auto-decensor alias sets auto");
     }
 
     std::remove(p1.c_str());
     std::remove(p3.c_str());
+}
+
+static void test_decensor_math_and_cache() {
+    // 1. Construct exact 8D harmless subspace + 3 orthogonal refusal directions in R^64
+    const int32_t n_embd = 64;
+    const int32_t n_harmless = 48;
+    const int32_t n_pc = 8;
+    const int32_t n_modes = 3;
+
+    std::mt19937 rng(12345);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    std::vector<float> harmless((size_t) n_harmless * n_embd, 0.0f);
+    for (int32_t a = 0; a < n_harmless; ++a) {
+        for (int32_t k = 0; k < n_pc; ++k) {
+            float scale = (float) (20 - 2 * k);
+            harmless[(size_t) a * n_embd + k] = scale * (nd(rng) + (k == 0 ? 3.0f : 0.0f));
+        }
+    }
+
+    std::vector<float> diffs((size_t) n_modes * n_embd, 0.0f);
+    for (int32_t m = 0; m < n_modes; ++m) {
+        float * dm = diffs.data() + (size_t) m * n_embd;
+        for (int32_t k = 0; k < n_pc; ++k) {
+            dm[k] = 50.0f * (float) (m + 1) * (k % 2 == 0 ? 1.0f : -1.0f);
+        }
+        dm[10 + m] = 2.0f;
+        if (m > 0) dm[10] = 0.7f;
+    }
+
+    std::vector<float> basis((size_t) n_modes * n_embd, 0.0f);
+    int32_t nv = common_decensor_compute_layer_basis(
+            harmless.data(), n_harmless, diffs.data(), n_modes, n_embd, n_pc, basis.data());
+    CHECK(nv == n_modes, "common_decensor_compute_layer_basis valid count == 3");
+
+    for (int32_t m = 0; m < n_modes; ++m) {
+        const float * bm = basis.data() + (size_t) m * n_embd;
+        for (int32_t k = 0; k < n_pc; ++k) {
+            CHECK(std::fabs(bm[k]) < 1e-4f, "harmless PC component not stripped");
+        }
+        for (int32_t p = 0; p < n_modes; ++p) {
+            double dp = dot_f32(bm, basis.data() + (size_t) p * n_embd, n_embd);
+            double expected = (m == p) ? 1.0 : 0.0;
+            CHECK(std::fabs(dp - expected) < 1e-5, "decensor basis not orthonormal");
+        }
+        CHECK(bm[10 + m] > 0.999f, "orthogonal refusal direction not recovered cleanly");
+    }
+
+    // 2. Cache dir, family normalization & deterministic fingerprint check
+    CHECK(common_decensor_cache_dir("/tmp/custom_dec") == "/tmp/custom_dec", "cache dir override");
+    CHECK(!common_decensor_cache_dir("").empty(), "default cache dir non-empty");
+    CHECK(common_decensor_model_family(nullptr, "/models/Qwen4-35B-A3B-ATX-12GB-3.5bpw.gguf") == "qwen4-35b-a3b", "family slug Qwen4");
+    CHECK(common_decensor_model_family(nullptr, "/models/Inkling-2-Mini-v08-4.4bpw-fold.gguf") == "inkling-2-mini", "family slug Inkling");
+    CHECK(common_decensor_model_family(nullptr, "/models/Qwen3.8-27B-UD-Q5_K_XL.gguf") == "qwen3.8-27b", "family slug Qwen3.8");
+
+    const std::string fa = "/tmp/test_dec_fp_a.bin";
+    const std::string fb = "/tmp/test_dec_fp_b.bin";
+    { std::ofstream f(fa, std::ios::binary); f << "quant-A-header-bytes"; }
+    { std::ofstream f(fb, std::ios::binary); f << "quant-B-header-bytes"; }
+    const std::string fp_a1 = common_decensor_model_hash(nullptr, fa);
+    const std::string fp_a2 = common_decensor_model_hash(nullptr, fa);
+    const std::string fp_b  = common_decensor_model_hash(nullptr, fb);
+    CHECK(fp_a1.size() == 16 && fp_a1 == fp_a2, "fingerprint deterministic 16-hex");
+    CHECK(fp_a1 != fp_b, "fingerprint distinguishes different files");
+    std::remove(fa.c_str());
+    std::remove(fb.c_str());
 }
 
 int main() {
@@ -331,6 +426,9 @@ int main() {
 
     test_gguf_loader_and_cli();
     std::printf("[PASS] GGUF loader + CLI flag tests\n");
+
+    test_decensor_math_and_cache();
+    std::printf("[PASS] decensor PC8 orthogonalization + family/fingerprint/cache tests\n");
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d check(s)\n", g_failures);

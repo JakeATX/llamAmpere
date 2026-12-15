@@ -4705,6 +4705,42 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ));
+    {
+        common_arg decensor_opt(
+            {"--decensor", "--auto-decensor"}, "[auto|off|pull[:FAMILY]|hf:REPO:FILE|PATH.gguf]",
+            "runtime orthogonal-projection refusal removal (default: off; bare --decensor = auto, extracts once & caches to disk)",
+            [](common_params & params, const std::string & value) {
+                if (value == "off" || value == "none" || value == "0" || value == "false") {
+                    params.decensor_spec.clear();
+                } else {
+                    params.decensor_spec = value;
+                }
+            }
+        );
+        decensor_opt.value_optional_default = "auto";
+        add_opt(decensor_opt.set_env("LLAMA_ARG_DECENSOR"));
+    }
+    add_opt(common_arg(
+        {"--decensor-dir", "--auto-decensor-dir"}, "DIR",
+        "directory for cached --decensor maps (default: platform cache dir or LLAMA_DECENSOR_CACHE)",
+        [](common_params & params, const std::string & value) {
+            params.decensor_dir = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--decensor-repo"}, "REPO",
+        "Hugging Face repo (owner/repo) for --decensor pull (default: LLAMA_DECENSOR_REPO)",
+        [](common_params & params, const std::string & value) {
+            params.decensor_repo = value;
+        }
+    ).set_env("LLAMA_DECENSOR_REPO"));
+    add_opt(common_arg(
+        {"--decensor-strength", "--auto-decensor-strength"}, "SCALE",
+        "linear projection strength for --decensor (default: 1.0)",
+        [](common_params & params, const std::string & value) {
+            params.decensor_strength = std::stof(value);
+        }
+    ));
     add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",

@@ -4016,6 +4016,9 @@ private:
         if (!params_base.control_vectors.empty() && params_base.control_vector_mode != LLAMA_CVEC_MODE_ADD) {
             add("cvec_mode", std::to_string((int) params_base.control_vector_mode));
         }
+        if (!params_base.decensor_spec.empty() && params_base.control_vectors.empty()) {
+            add("decensor", params_base.decensor_spec + string_format("@%g", params_base.decensor_strength));
+        }
 
         add_kv("", params_base);
         add("kv_stream_arena", std::to_string(params_base.kv_stream_arena_mib));

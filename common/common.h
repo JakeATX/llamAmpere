@@ -854,6 +854,10 @@ struct common_params {
     int32_t control_vector_layer_start = -1; // layer range for control vector
     int32_t control_vector_layer_end   = -1; // layer range for control vector
     enum llama_cvec_mode control_vector_mode = LLAMA_CVEC_MODE_ADD;
+    std::string decensor_spec;                  // "", "auto", "pull[:family]", "hf:repo:file", or "<path.gguf>"
+    std::string decensor_dir;                   // optional cache directory override for --decensor
+    std::string decensor_repo;                  // optional HF repo (owner/repo) for --decensor pull
+    float       decensor_strength      = 1.0f;  // linear projection strength for --decensor
     bool    offline                    = false;
 
     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.
