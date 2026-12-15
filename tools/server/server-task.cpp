@@ -1837,7 +1837,8 @@ size_t server_prompt_cache::size() const {
             continue;
         }
         for (const size_t part : {state.data.main.capacity(), state.data.drft.capacity(), state.data.spec.capacity(),
-                state.prompt.tokens.capacity() * sizeof(llama_token), state.prompt.lora_scales.capacity() * sizeof(float),
+                state.prompt.tokens.capacity() * sizeof(llama_token), state.prompt.tokens.media_placeholder_ram_bytes(),
+                state.prompt.lora_scales.capacity() * sizeof(float),
                 sizeof(server_prompt_cache_state) + 2 * sizeof(void *)}) {
             res = server_prompt_ram_add(res, part);
         }
@@ -1915,11 +1916,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         state_size_new += part;
     }
     if (fit_ram) {
-        // Media chunk copies have no byte-size API; keep them in the live slot.
-        if (prompt.tokens.has_media()) {
-            return nullptr;
-        }
-        for (const size_t part : {prompt.tokens.size() * sizeof(llama_token), prompt.lora_scales.size() * sizeof(float),
+        // Cached media prompts store placeholder chunks only (id + size, no pixel/audio buffers).
+        for (const size_t part : {prompt.tokens.size() * sizeof(llama_token), prompt.tokens.media_placeholder_ram_bytes(),
+                prompt.lora_scales.size() * sizeof(float),
                 sizeof(server_prompt_cache_state) + 2 * sizeof(void *),
                 ckpt_kept.size() * (sizeof(common_prompt_checkpoint) + 2 * sizeof(void *))}) {
             if (part > SIZE_MAX - state_size_new) {
@@ -1935,12 +1934,12 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     // skip over-limit entries to avoid disturbing the cache; with a disk tier they go straight to disk instead
     if (limit_size > 0 && state_size_new > limit_size) {
-        if (disk_enabled() && !prompt.tokens.has_media()) {
+        if (disk_enabled()) {
             SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, staging for the disk tier\n",
                     state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
 
             try {
-                staging.prompt.tokens      = prompt.tokens.clone();
+                staging.prompt.tokens      = prompt.tokens.clone_placeholders();
                 staging.prompt.checkpoints = prompt.checkpoints;
                 staging.prompt.lora_scales = prompt.lora_scales;
                 staging.data.main.resize(state_size_tgt);
@@ -2030,7 +2029,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     states.push_back({
         /*.prompt =*/ {
-            /*.tokens      =*/ prompt.tokens.clone(),
+            /*.tokens      =*/ prompt.tokens.clone_placeholders(),
             /*.checkpoints =*/ ckpt_thin ? std::move(checkpoints_ram) : hand_over ? std::move(*hand_over) : prompt.checkpoints,
             /*.lora_scales =*/ prompt.lora_scales,
         },
@@ -2803,7 +2802,9 @@ bool server_prompt_cache::disk_spill(const server_prompt_cache_state & state) {
     }
 
     const size_t budget = live_ram_budget();
-    const size_t token_bytes = state.prompt.tokens.size() * sizeof(llama_token);
+    const size_t token_bytes = server_prompt_ram_add(
+            state.prompt.tokens.size() * sizeof(llama_token),
+            state.prompt.tokens.media_placeholder_ram_bytes());
     // Check before get_text_tokens() copies the slot tokens or the writer scans/allocates.
     if (fit_ram && (token_bytes > budget || budget - token_bytes < (4u << 20) + 8192)) {
         SRV_WRN("%s", "prompt cache disk spill skipped to leave 5 GiB free\n");
