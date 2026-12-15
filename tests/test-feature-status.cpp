@@ -227,7 +227,7 @@ int main(int argc, char ** argv) {
     // tq/h/tomeas*.sh, the ENGAGE_B / tw_engaged patterns of the other TW-* gates) that name features this block covers.
     {
         static const char * const k_markers[] = {
-            "AITF16SLAB", "ENGAGED", "[DENSE_TC]", "TC_RATE", "[moe-cache]", "engaged path", "lean prompt", "FYI: mode-biased",
+            "AITF16SLAB", "FP32-acc", "FP16-acc", "ENGAGED", "[DENSE_TC]", "TC_RATE", "[moe-cache]", "engaged path", "lean prompt", "FYI: mode-biased",
             "[KVTAIL]", "[RUNG]", "[UBLOAN]", "[PLOAN]", "[ELASTICKV]", "MTSPLIT", "LSA STAGE", "DSpark draft context", "CONF_STOP",
             "fit counts", "ceiling changes", "AUTOFUSE", "GRAPH_OPT", "VGRAPH", "[CKPTASYNC]", "[I8QK]", "[Q8TC",
         };

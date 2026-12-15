@@ -200,7 +200,7 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
                 no_op("AIT_F16SLAB", "GGML_CUDA_AIT_F16SLAB_MIN_N is set but GGML_CUDA_AIT_F16SLAB is unset/0: set it to 1 "
                       "(FP32 accumulate) or 2 (FP16 accumulate)");
             } else {
-                row("OFF", "AIT_F16SLAB", "opt-in (GGML_CUDA_AIT_F16SLAB=1 FP32-acc, 2 FP16-acc)");
+                row("OFF", "AIT_F16SLAB", "opt-in (GGML_CUDA_AIT_F16SLAB=1 = FP32 accumulate, 2 = FP16 accumulate)");
             }
         } else if (mode != 1 && mode != 2) {
             no_op("AIT_F16SLAB", string_format("GGML_CUDA_AIT_F16SLAB=%s is not 1 or 2: off", e));
@@ -373,7 +373,8 @@ void common_feature_status_report(const common_params & params, const llama_mode
         LOG_WRN("%s\n", w.c_str());
     }
     if (lift) {
-        common_log_flush(common_log_main()); // the log worker filters again when it prints: wait before lowering
+        // no flush: the threshold is read when a line is added (the worker only filters DEBUG), and a flush would
+        // resume a log that --log-disable paused
         common_log_set_verbosity_thold(saved);
     }
 }

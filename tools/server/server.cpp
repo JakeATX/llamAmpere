@@ -1100,6 +1100,7 @@ int llama_server(int argc, char ** argv) {
 
 int llama_server(common_params & params, int argc, char ** argv) {
     // embedded in llama-cli: it handles the signals, and the model is resolved already
+    params.feature_status_server = true; // FEATLOG: this runs the server, so the features block describes its prompt cache
     server_run_opts opts;
     opts.install_signal_handlers = false;
     opts.resolve_model           = false;
