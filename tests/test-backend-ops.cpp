@@ -29548,9 +29548,18 @@ struct test_q4p_qsatopk_select : public test_case {
     int  graph_replays() override { return n_pick > 16384 ? 2 : 3; }
     double max_err() override { return 0.0; }
 
+    // CUDA top_k breaks ties by the lowest index only on the Q4P_QSATOPK and TOPK_AMPERE paths; DeviceTopK (default) may pick another tied set on each run
+    static bool cuda_exact_ties() {
+        const char * env_q4p = std::getenv("GGML_CUDA_Q4P_QSATOPK");
+        const bool q4p_on = env_q4p && env_q4p[0] != '\0' && std::strcmp(env_q4p, "0") != 0 &&
+                            std::strcmp(env_q4p, "off") != 0 && std::strcmp(env_q4p, "false") != 0 && std::strcmp(env_q4p, "no") != 0;
+        const char * env_amp = std::getenv("GGML_CUDA_TOPK_AMPERE");
+        return q4p_on || (env_amp && std::atoi(env_amp) != 0);
+    }
+
     bool deterministic(ggml_backend_t backend) override {
         const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
-        return strcmp(name, "CUDA") == 0;
+        return strcmp(name, "CUDA") == 0 && (pattern == 0 || cuda_exact_ties());
     }
 
     double err(const float * a, const float * b, size_t n) override {
@@ -29773,13 +29782,8 @@ struct test_q4p_qsatopk_select : public test_case {
 
         // 1. On CUDA with Q4P_QSATOPK or TOPK_AMPERE, verify top_k is bit-for-bit identical to exact lowest-index
         //    tie-breaking reference (matching topk_ampere_reg_kernel semantics: -0.0f == +0.0f, NaN < -Inf, ascending).
-        const char * env_q4p = std::getenv("GGML_CUDA_Q4P_QSATOPK");
-        const bool q4p_on = is_cuda && env_q4p && env_q4p[0] != '\0' && std::strcmp(env_q4p, "0") != 0 &&
-                            std::strcmp(env_q4p, "off") != 0 && std::strcmp(env_q4p, "false") != 0 && std::strcmp(env_q4p, "no") != 0;
-        const char * env_amp = std::getenv("GGML_CUDA_TOPK_AMPERE");
-        const bool amp_on = is_cuda && env_amp && std::atoi(env_amp) != 0;
         std::vector<int32_t> ref_tk = tk;
-        if (q4p_on || amp_on) {
+        if (is_cuda && cuda_exact_ties()) {
             std::vector<int32_t> order((size_t) n_pick);
             for (int64_t r = 0; r < n_q; ++r) {
                 const float * srow = sc.data() + (size_t) r * (size_t) n_pick;
