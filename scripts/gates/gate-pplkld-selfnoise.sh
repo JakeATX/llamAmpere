@@ -13,7 +13,8 @@
 #   before the verdict, DEFAULT ON here, SELFNOISE=0 = exactly the old two-arm gate (no control cells). Same rule as T88-KLM, written before data:
 #   A2 = arm A again (same bin, same EVA, same KARGS) scored against A's logits -> self KLD + same-top-1 = the gate's own run-to-run noise.
 #   A3 = arm A at another ubatch (SNUB, default 256, or 512 when KARGS already uses 256) -> batch-width KLD + top-1 (printed as info).
-#   self KLD(A2||A) > 0.1 x SN_BAR (0.00001 for the 0.0001 bar) -> VERDICT INVALID-SELFNOISE. A3 above it -> WARN UBNOISE in the verdict line.
+#   self KLD(A2||A) > 0.1 x SN_BAR (0.00001 for the 0.0001 bar) -> VERDICT INVALID-SELFNOISE (numbers on the line), EXCEPT when mean KLD(B||A) is more than
+#   10 x self-noise above the bar: then FAIL-KLD stands with a self-noise note (COORD 12-15: a clear FAIL is never hidden). A3 above the limit -> WARN UBNOISE.
 set -u; [[ ${PARENT_HOLDS_GPU_LOCK:-0} = 1 ]] || { echo "cardq only"; echo 'VERDICT INVALID no GPU lock'; exit 9; }
 SNLIB=${SELFNOISE_LIB:-$(dirname "$(readlink -f "$0")")/selfnoise-lib.sh}; if [ "${SELFNOISE:-1}" != 0 ]; then [ -s "$SNLIB" ] || { echo "VERDICT INVALID selfnoise-lib.sh missing: $SNLIB (SELFNOISE=0 runs without control cells)"; exit 4; }; . "$SNLIB"; sn_check; fi
 EVA=${EVA:-}; EVB=${EVB:?EVB}; ENGRE=${ENGRE:?ENGRE}
@@ -53,8 +54,8 @@ rm -f $O/A.kld
 k=$(grep -aE 'Mean +KLD' $O/B.log | tail -1 | grep -oE '[0-9]+\.[0-9]+' | head -1)
 [ -n "$k" ] || { echo 'VERDICT INVALID no Mean KLD line'; exit 4; }
 if [ -n "$SN" ]; then   # KLM-SELFNOISE verdict via the shared helper
-  sn_judge ppl $SNUB "$SN"; snrc=$?
-  [ $snrc = 0 ] || { echo "VERDICT INVALID-SELFNOISE mean KLD(B||A) $k not judged; ${SN_OUT#INVALID-SELFNOISE }"; exit 4; }
+  sn_judge ppl $SNUB "$SN bvsa=$k"; snrc=$?
+  [ $snrc = 0 ] || { echo "VERDICT $SN_OUT"; exit 4; }   # INVALID-SELFNOISE carries self-noise, B-vs-A and bar; a FAIL more than 10 x self-noise over the bar is FAIL-STANDS (rc 0) and falls through to FAIL-KLD below
   python3 -I -c "import sys; k=float(sys.argv[1]); print('VERDICT', 'PASS' if k < 0.0001 else 'FAIL-KLD', f'mean KLD(B||A) {k:.6f}', '< 0.0001 lossless' if k < 0.0001 else '>= 0.0001: screen only, NOT a lossless verdict - decide with h/t88-teacher27-kld2.sh (delta vs BF16 teacher, error bar)', '(chunks $CHUNKS x ctx, wiki.test.raw);', sys.argv[2])" "$k" "$SN_TXT"; exit $?
 fi
 python3 -I -c "import sys; k=float(sys.argv[1]); print('VERDICT', 'PASS' if k < 0.0001 else 'FAIL-KLD', f'mean KLD(B||A) {k:.6f}', '< 0.0001 lossless' if k < 0.0001 else '>= 0.0001: screen only, NOT a lossless verdict - decide with h/t88-teacher27-kld2.sh (delta vs BF16 teacher, error bar)', '(chunks $CHUNKS x ctx, wiki.test.raw)')" "$k"

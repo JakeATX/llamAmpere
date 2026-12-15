@@ -15,7 +15,9 @@
 # KLM-SELFNOISE (B2 12-15, shared helper selfnoise-lib.sh + selfnoise.py): A-vs-A control cells, DEFAULT ON here, SELFNOISE=0 = exactly the old gate.
 #   A2 = arm A again (same bin, env, args, ub) per trajectory; A3 = arm A at ub SNUB (default = arm B's ub, so A3-A is the pure batch-width effect of the lever).
 #   Reported as the gate's own metric: |mean KLD(arm) - mean KLD(A)| vs the teacher, pooled over the trajectories (+ block SE, mean |row diff|, same_top flips).
-#   Rule (written before data): A2 self-noise > 0.1 x SN_BAR (0.00001 for the 0.0001 bar) -> VERDICT INVALID-SELFNOISE. A3 above it -> WARN-UBNOISE line (info).
+#   Rule (written before data): self-noise = max(|mean delta|, 2 x row SE, worst trajectory) > 0.1 x SN_BAR (0.00001 for the 0.0001 bar) -> VERDICT INVALID-SELFNOISE (numbers on the line),
+#   EXCEPT B-A more than 10 x self-noise above the bar: FAIL-KLD stands with a self-noise note (COORD 12-15). nan/empty/partial control output -> INVALID. A3 above the limit -> WARN (info).
+#   Control csvs go to $O/sn (kpanel never sees them).
 set -u; [[ ${PARENT_HOLDS_GPU_LOCK:-0} = 1 ]] || { echo "cardq only"; echo 'VERDICT INVALID no GPU lock'; exit 9; }
 for v in $(env | grep -oE '^(GGML|LLAMA|TURBO|IK2|KLD)_[A-Z0-9_]*' || true); do unset "$v"; done
 SNLIB=${SELFNOISE_LIB:-$(dirname "$(readlink -f "$0")")/selfnoise-lib.sh}; if [ "${SELFNOISE:-1}" != 0 ]; then [ -s "$SNLIB" ] || { echo "VERDICT INVALID selfnoise-lib.sh missing: $SNLIB (SELFNOISE=0 runs without control cells)"; exit 4; }; . "$SNLIB"; sn_check; fi
@@ -55,17 +57,18 @@ for t in $TRAJS; do for a in $ARMS; do
   [ "${SMOKE:-0}" = 1 ] && [ $a = B ] && { echo "SMOKE stop after the first A+B pair"; exit 0; }
 done; done
 [ "${NANTRI:-0}" = 1 ] && { echo "NANTRI all cells finite ($TRAJS x $ARMS)"; echo "VERDICT FINITE"; echo JOB_DONE; exit 0; }
-SNKV=""; SNUBV=""
-if [ "${SELFNOISE:-1}" != 0 ] && [[ " $ARMS " == *" A "* ]] && [ $nbad = 0 ] && [ $nub = 0 ] && [ $neB = 0 ] && [ $neA = 0 ]; then   # KLM-SELFNOISE control cells (only when every main cell ran and engaged right: no spend on an INVALID row): A2 (repeat of A) and A3 (A at another ub) per trajectory
-  sn_cost_begin; SNUBV=$(sn_pick_ub "${UB[A]}" "${UB[B]}" 512)
+SNKV=""; SNUBV=""; SNSUF=""
+if [ "${SELFNOISE:-1}" != 0 ] && [[ " $ARMS " == *" A "* ]] && [ $nbad = 0 ] && [ $nub = 0 ] && [ $neB = 0 ] && [ $neA = 0 ]; then   # KLM-SELFNOISE control cells (only when every main cell ran and engaged right: no spend on an INVALID row); files go to $O/sn so a malformed control csv can never reach kpanel
+  sn_cost_begin; SNUBV=$(sn_pick_ub "${UB[A]}" "${UB[B]}" 512); mkdir -p $O/sn   # NOTE: llama-kld-depth cannot engage UBLOAN, so A3 (arm A at B's ub) is numerically ~B: WARN-UBNOISE then mostly restates B-A
   for t in $TRAJS; do for c in A2 A3; do
-    ub=${UB[A]}; [ $c = A3 ] && ub=$SNUBV; f=$O/$c.ub$ub.$t; s=$(date +%s)
+    ub=${UB[A]}; [ $c = A3 ] && ub=$SNUBV; f=$O/sn/$c.ub$ub.$t; s=$(date +%s)
     kcell $f "${EV[A]}" $ub $t; rc=$?; [ $rc = 0 ] && mv $f.csv.tmp $f.csv || rm -f $f.csv.tmp; sn_cell_done
     u=$(grep -m1 -aoE 'n_ubatch += [0-9]+' $f.log | grep -oE '[0-9]+$')
     echo "SELFNOISE_CELL $c $t rc=$rc $(( $(date +%s)-s ))s rows=$( [ -s $f.csv ] && wc -l < $f.csv) n_ubatch=${u:-?} ubloan_on=$(grep -ac '\[UBLOAN\] on:' $f.log)"
-    [ $rc = 0 ] && [ "${u:-0}" = "$ub" ] || { echo "VERDICT INVALID selfnoise cell $c $t (rc $rc, n_ubatch ${u:-?}, want $ub)"; echo JOB_DONE; exit 4; }
+    [ $rc = 0 ] && [ "${u:-0}" = "$ub" ] || { echo "VERDICT INVALID-ENGAGE selfnoise cell $c $t (rc $rc, n_ubatch ${u:-?}, want $ub)"; echo JOB_DONE; exit 4; }
   done; done
-  SNKV=$(sn_py kld $O A A2 A3); echo "SELFNOISE $SNKV"; sn_cost_end
+  SNKV=$(sn_py kld $O A A2 A3 $(echo $TRAJS | wc -w)); echo "SELFNOISE $SNKV"; sn_cost_end
+  [ -n "$SNKV" ] || { echo "VERDICT INVALID selfnoise score parse failed (empty helper output)"; echo JOB_DONE; exit 4; }   # never fall back silently (review MAJOR 1)
 fi
 $PY -I $KPANEL $O A B | tee $O/kpanel.txt
 nmis=$(cat $O/*.log 2>/dev/null | grep -ac 'mismatch')
@@ -75,6 +78,6 @@ inv=""; [ $nbad = 0 ] || inv="$inv cells_rc!=0:$nbad"; [ "$nmis" = 0 ] || inv="$
 [ $neA = 0 ] || { echo "VERDICT NOT-ENGAGED (A arm engaged UBLOAN in $neA cells: no contrast)"; echo JOB_DONE; exit 4; }
 [ -n "$inv" ] && { echo "VERDICT INVALID$inv"; echo JOB_DONE; exit 4; }
 l=$(grep 'KPAIR B-A' $O/kpanel.txt); echo "PAIR B vs A: ${l:-no rows}"; nt=$(echo $TRAJS | wc -w)
-if [ -n "$SNKV" ]; then sn_judge kld $SNUBV "$SNKV"; [ $? = 0 ] || { echo "VERDICT INVALID-SELFNOISE the gate cannot resolve its bar; B-vs-A not judged"; echo JOB_DONE; exit 4; }; fi
-case "$l" in *traj=$nt*"UNDER 1e-4"*) echo "VERDICT PASS"; echo JOB_DONE; exit 0;; *traj=$nt*"OVER 1e-4"*) echo "VERDICT FAIL-KLD (trade for Jake with speed numbers, not a SKIP)"; echo JOB_DONE; exit 1;; esac
+if [ -n "$SNKV" ]; then sn_judge kld $SNUBV "$SNKV bvsa=$(sn_py kpair $O/kpanel.txt)"; [ $? = 0 ] || { echo "VERDICT $SN_OUT"; echo JOB_DONE; exit 4; }; SNSUF=" ; SELFNOISE $SN_TXT"; fi   # INVALID-SELFNOISE carries self-noise, B-vs-A and bar; FAIL-STANDS (B-A > bar + 10 x self-noise) falls through to FAIL-KLD with the note
+case "$l" in *traj=$nt*"UNDER 1e-4"*) echo "VERDICT PASS$SNSUF"; echo JOB_DONE; exit 0;; *traj=$nt*"OVER 1e-4"*) echo "VERDICT FAIL-KLD (trade for Jake with speed numbers, not a SKIP)$SNSUF"; echo JOB_DONE; exit 1;; esac
 echo "VERDICT INVALID no complete KPAIR"; echo JOB_DONE; exit 4
