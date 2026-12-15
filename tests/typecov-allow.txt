@@ -1,0 +1,7 @@
+# KLM-TYPECOV allow-list for `test-typecov run|check --allow tests/typecov-allow.txt`
+# format: type:family[:op[:Nmin-Nmax]]   ('*' = any; type is the ggml type name, lowercase; '#' starts the reason)
+# An entry turns a FAIL/WARN on that (type, slow family) into ALLOWED. Add an entry only with a written reason and an owner row.
+#
+# Float weights (f32/f16/bf16) on cuBLAS are never a FAIL (they are not dequantized); they print as WARN so a missed mmvf/mmf route is visible.
+# Known exceptions (documented, not hidden):
+f32:cublas:MUL_MAT:2-511     # Inkling short-prefill dense products (rel-bias / small f32 projections) take cuBLAS FP32 sgemm; tracked by KLM-RELBIAS (KAILLM B1 row 24ink)

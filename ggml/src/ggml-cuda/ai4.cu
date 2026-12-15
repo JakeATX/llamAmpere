@@ -1651,8 +1651,10 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
     if (t == GGML_TYPE_AIT2P_U) {
         ai4_prep(ctx, key, X, N, K, xsh, AI4_PREP_PLAIN, qa, sa, xq_p, xs_p);
         if (N <= 8 && ggml_cuda_ai4_decode_fast_unit_try(ctx, t, W, 0, nullptr, xq_p, xs_p, Y, M, N, K, 1, 1, 1, xsh, false)) {
+            GGML_CUDA_PATH_FAM_RAW("ai4-decode-fast", "mul_mat", t, N, K, M, 1, nullptr);
             return;
         }
+        GGML_CUDA_PATH_FAM_RAW("ai2p-mm", "mul_mat", t, N, K, M, 1, nullptr);
         if (xsh) { ai2p_mm_kernels<1>(W, xq_p, xs_p, Y, M, N, K, stream); }
         else     { ai2p_mm_kernels<0>(W, xq_p, xs_p, Y, M, N, K, stream); }
         return;
@@ -1682,6 +1684,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
         const bool ok = ggml_cuda_ai4_decode_fast_unit_try(
                 ctx, t, W, 0, nullptr, xq_p, xs_p, Y, M, N, K, 1, 1, 1, xsh, false, true);
         GGML_ASSERT(ok && "ai4_fast_m30 precondition mismatch");
+        GGML_CUDA_PATH_FAM_RAW("ai4-decode-fast-m30", "mul_mat", t, N, K, M, 1, nullptr);
         return;
     }
     // This optional launch expects a scale header for every 128-column chunk.
@@ -1732,10 +1735,12 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
         } else {
             ai4k::launch_prefill_v2<ai4k::LAY_AIT4_U, 0>(W, xq_p, xs_p, decoded.get(), Y, M, M, N, K, stream);
         }
+        GGML_CUDA_PATH_FAM_RAW("ai4-prefill-v2", "mul_mat", t, N, K, M, 1, nullptr);
         return;
     }
     if (N >= 512 && !swap8 && !xperm && ai4_ampere_sms(ctx) &&
             ggml_cuda_ai4_prefill_v2_ext_try(ctx, t, W, xq_p, xs_p, Y, M, N, K, xsh, stream)) {
+        GGML_CUDA_PATH_FAM_RAW("ai4-prefill-v2-ext", "mul_mat", t, N, K, M, 1, nullptr);
         return;
     }
     // FEWPORT ports 2 and 3 (both default off): dense 9..24 tokens, H256 activations, only where the default dense policy
@@ -1811,12 +1816,16 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
     }
     if (N <= 8 && !swap8 && !xperm &&
             ggml_cuda_ai4_qwen4_fast_try(ctx, t, W, xq_p, xs_p, Y, M, N, K, xsh)) {
+        GGML_CUDA_PATH_FAM_RAW("ai4-qwen4-fast", "mul_mat", t, N, K, M, 1, nullptr);
         return;
     }
     if (N <= 8 && !swap8 && !xperm &&
             ggml_cuda_ai4_decode_fast_unit_try(ctx, t, W, 0, nullptr, xq_p, xs_p, Y, M, N, K, 1, 1, 1, xsh, false)) {
+        GGML_CUDA_PATH_FAM_RAW("ai4-decode-fast", "mul_mat", t, N, K, M, 1, nullptr);
         return;
     }
+    // everything that reaches this switch is the generic layout mm/mmv kernels (ai4_mm_kernels; not decode-fast, not prefill-v2); earlier tuned paths returned above
+    GGML_CUDA_PATH_FAM_RAW("ai4-mm-default", "mul_mat", t, N, K, M, 1, nullptr);
     switch (ai4_lay_of(t)) {
 #define AI4_MM_U(L) \
         case L: \
@@ -3111,6 +3120,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
             ggml_cuda_ai4_decode_fast_unit_try(
             ctx, src0->type, (const uint8_t *) src0->data, (int64_t) src0->nb[2], ids,
             xq, xs, y_out, M, n_tok, K, n_used, ne11, n_expert, xsh, y_into != nullptr)) {
+        GGML_CUDA_PATH_FAM("ai4-decode-fast", "mul_mat_id", src0, n_tok);
         return;
     }
 

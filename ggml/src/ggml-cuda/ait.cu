@@ -2276,12 +2276,15 @@ void ggml_cuda_mul_mat_ait(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     static const bool ref   = ait_env_int("GGML_CUDA_AIT_REF", 0) != 0;
     if (const int f16 = ref ? 0 : ait_f16slab_mode(T)) {   // [U3-FP16] opt-in fp16 tensor-core slabs for prompt batches
         ait_f16slab(ctx, src0, (const float *) src1->data, (float *) dst->data, M, T, K, k, code, f16, !exact);
+        GGML_CUDA_PATH_FAM("ait-f16slab", "mul_mat", src0, T);
         return;
     }
     if (!exact && !ref && ait_fast(ctx, (const uint8_t *) src0->data, (const float *) src1->data, (float *) dst->data, T, (int) M, (int) K, k, code)) {
+        GGML_CUDA_PATH_FAM("ait-fast", "mul_mat", src0, T);
         return;
     }
     if (!exact && !ref && ait_mmq(ctx, (const uint8_t *) src0->data, (const float *) src1->data, (float *) dst->data, T, (int) M, (int) K, k, code)) {
+        GGML_CUDA_PATH_FAM("ait-mmq", "mul_mat", src0, T);
         return;
     }
     ggml_cuda_path_log(exact ? "ait-ref-exact" : "ait-ref", src0, T);   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=1): reconstruct + cuBLAS Sgemm

@@ -1,4 +1,5 @@
 #include "getrows.cuh"
+#include "path-log.cuh"
 #include "dequantize.cuh"
 #include "convert.cuh"
 
@@ -799,6 +800,7 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     GGML_ASSERT(src1->type == GGML_TYPE_I32);
     GGML_ASSERT(ne13 == 1);
+    GGML_CUDA_PATH_FAM("get_rows", "get_rows", src0, ggml_nelements(src1));   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=2)
 
     GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type));
     GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type));

@@ -4698,6 +4698,7 @@ static ggml_type ggml_cuda_mul_mat_cublas_compute_type(const ggml_backend_cuda_c
 
 static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     ggml_cuda_path_log("cublas", src0, src1->ne[1] * src1->ne[2] * src1->ne[3]);   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=1)
+    GGML_CUDA_PATH_FAM("cublas", "mul_mat", src0, src1->ne[1] * src1->ne[2] * src1->ne[3]);
     const ggml_type compute_type = ggml_cuda_mul_mat_cublas_compute_type(ctx, src0, src1, dst);
 
     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
@@ -5439,6 +5440,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_bf16_det_takes(src0_) && src0_->buffer != nullptr &&
             src0_->buffer->buft == ggml_backend_cuda_buffer_type(ctx.device) &&
             ggml_cuda_bf16_det_mul_mat(ctx, src0_, src1_, dst)) {
+        GGML_CUDA_PATH_FAM("bf16-det", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
     if (ggml_cuda_q8p_active()) {
@@ -5472,6 +5474,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
                 ggml_is_contiguously_allocated(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
             if (ggml_cuda_mul_mat_vec_cr(src0->type, src0->data, (const float *) src1->data,
                     (float *) dst->data, src0->ne[1], src1->ne[1], src0->ne[0], cc, ctx.stream())) {
+                GGML_CUDA_PATH_FAM("cr-gemv", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
                 return;
             }
         }
@@ -5502,10 +5505,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
             if (ggml_cuda_should_use_mmvq(src0_fast->type, cc, src1->ne[1])) {
                 ggml_cuda_mul_mat_vec_q(ctx, src0_fast, src1, nullptr, dst, nullptr, true);
+                GGML_CUDA_PATH_FAM("cr-mmvq", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
                 return;
             }
             if (ggml_cuda_should_use_mmq(src0_fast->type, cc, src1->ne[1], /*n_experts =*/ 0)) {
                 ggml_cuda_mul_mat_q(ctx, src0_fast, src1, nullptr, dst, true);
+                GGML_CUDA_PATH_FAM("cr-mmq", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
                 return;
             }
         }
@@ -5571,51 +5576,62 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && ggml_cuda_op_fwht(ctx, src1, dst)) {
+        GGML_CUDA_PATH_FAM("fwht", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
 
     // EXL3 trellis weights: whole-tensor reconstruct + cuBLAS (M1 reference path); never mmvq/mmq/mmf
     if (ggml_exl3_bits(src0->type) != 0) {
+        GGML_CUDA_PATH_FAM("exl3", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_exl3(ctx, src0, src1, dst);
         return;
     }
 
     if (ggml_is_aif25_v3(src0->type)) {
+        GGML_CUDA_PATH_FAM("aif25-v3", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_op_mul_mat_aif25_v3(ctx, src0, src1, dst);
         return;
     }
 
     if (src0->type == GGML_TYPE_AIF25_U || src0->type == GGML_TYPE_AIF25_U2 || src0->type == GGML_TYPE_AIF175_U2 || src0->type == GGML_TYPE_AIF25_U2_512) {
+        GGML_CUDA_PATH_FAM("aif25", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_aif25(ctx, src0, src1, dst);
         return;
     }
 
     if (src0->type == GGML_TYPE_AI8H) {
+        GGML_CUDA_PATH_FAM("ai8h", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_op_mul_mat_ai8h(ctx, src0, src1, dst);
         return;
     }
     if (src0->type == GGML_TYPE_AI65NL) {
+        GGML_CUDA_PATH_FAM("ai65nl", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_ai65nl(ctx, src0, src1, dst);
         return;
     }
 
     if (ggml_ai4_rate(src0->type) != 0) {
         if (ggml_cuda_wstable_ai_mul_mat(ctx, src0, src1, dst)) {   // GGML_CUDA_WSTABLE bit 64 (off): 9..64 tokens in <= 8-col slices
+            GGML_CUDA_PATH_FAM("ai4-wstable", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
             return;
         }
+        GGML_CUDA_PATH_FAM("ai4", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_ai4(ctx, src0, src1, dst);
         return;
     }
 
     if (ggml_ait_rate(src0->type) != 0) {
         if (ggml_cuda_wstable_ai_mul_mat(ctx, src0, src1, dst)) {   // GGML_CUDA_WSTABLE bit 64 (off), as for the unit types above
+            GGML_CUDA_PATH_FAM("ait-wstable", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
             return;
         }
+        GGML_CUDA_PATH_FAM("ait", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_ait(ctx, src0, src1, dst);
         return;
     }
 
     if (src0->type == GGML_TYPE_NVFP4 && ggml_cuda_nvfp4_dense_hmma_try(ctx, src0, src1, dst, nullptr)) {
+        GGML_CUDA_PATH_FAM("nvfp4-dense-hmma", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
 
@@ -5625,21 +5641,25 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // [#46] routing decision shared with the ADD + RMS_NORM + MUL q8_1 prefill (ggml_cuda_add_rms_q8_consumer_type)
     const ggml_cuda_mm_route route = ggml_cuda_mul_mat_route(src0, src1, dst, cc, warp_size);
 
-    if (route == GGML_CUDA_MM_ROUTE_CUBLAS_FORCED) {
+    if (route == GGML_CUDA_MM_ROUTE_CUBLAS_FORCED) {   // the cublas helper logs fam=cublas itself
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
         return;
     }
     if (route == GGML_CUDA_MM_ROUTE_FROWS) {
         if (ggml_cuda_small_gemv_try_frows(ctx, src0, src1, dst)) {
+            GGML_CUDA_PATH_FAM("small-gemv-frows", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
             return;
         }
+        GGML_CUDA_PATH_FAM("frows", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_frows_mul_mat(ctx, src0, src1, dst);
         return;
     }
     if (route == GGML_CUDA_MM_ROUTE_MMVF) {
         if (ggml_cuda_small_gemv_try_mmvf(ctx, src0, src1, dst)) {
+            GGML_CUDA_PATH_FAM("small-gemv-mmvf", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
             return;
         }
+        GGML_CUDA_PATH_FAM("mmvf", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
         return;
     }
@@ -5650,13 +5670,16 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         dst_vec.nb[1] = dst_vec.nb[0]*ne11;
         dst_vec.nb[2] = dst_vec.nb[1];
         dst_vec.nb[3] = dst_vec.nb[1];
+        GGML_CUDA_PATH_FAM("mmvf-transposed", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
         return;
     }
     if (route == GGML_CUDA_MM_ROUTE_MMF) {
         if (ggml_cuda_wstable_bf16_mm_try(ctx, src0, src1, dst)) {
+            GGML_CUDA_PATH_FAM("wstable-bf16", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
             return;
         }
+        GGML_CUDA_PATH_FAM("mmf", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return;
     }
@@ -5665,6 +5688,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (src0->type == GGML_TYPE_Q6_K &&
             (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ || route == GGML_CUDA_MM_ROUTE_MMQ_FEW) &&
             ggml_cuda_nk_q6k_head_mul_mat(ctx, src0, src1, dst)) {
+        GGML_CUDA_PATH_FAM("nk-q6k-head", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
 
@@ -5679,28 +5703,35 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_kqrows_wants(src0->type, cc, src0->ne[0], src0->ne[1], src1->ne[1]);
     if (!kqrows_claims && (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ) &&
             ggml_cuda_mul_mat_kq_tc_try(ctx, src0, src1, dst)) {
+        GGML_CUDA_PATH_FAM("kq-tc", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
     // [Q8P-WIDE] planar Q8_0 verify widths (9..32): single-launch Ampere FP16 TC or balanced scalar slices (avoids mul_mat_q + stream_k_fixup)
     if ((route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) && ggml_cuda_q8p_wide_mul_mat(ctx, src0, src1, dst)) {
+        GGML_CUDA_PATH_FAM("q8p-wide", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
     // [MUSPEED Q8TC-W32] dense Q8_0 verify widths (9..32) in one launch (before MU-GROUPS so dense rows take one launch while MU-GROUPS handles the LM head)
     if ((route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) && ggml_cuda_q8tc_w32_mul_mat(ctx, src0, src1, dst)) {
+        GGML_CUDA_PATH_FAM("q8tc-w32", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
     // [MU-GROUPS] Q8_0 several-slot verify widths (9..32) as 2..8-column groups on the decode kernels (GGML_CUDA_MU_GROUPS, default off)
     if ((route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) && ggml_cuda_mu_groups_mul_mat(ctx, src0, src1, dst)) {
+        GGML_CUDA_PATH_FAM("mu-groups", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
     // [Q8TC-MU] Q8_0 multi-slot verify widths (9..32) as <= 8-column f16 tensor-core launches (GGML_CUDA_Q8TC_MU, default off)
     if ((route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) && ggml_cuda_q8tc_wide(ctx, src0, src1, dst)) {
+        GGML_CUDA_PATH_FAM("q8tc-wide", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
     if ((route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) && ggml_cuda_wstable_q8_try(ctx, src0, src1, dst)) {
+        GGML_CUDA_PATH_FAM("wstable-q8", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
     if ((route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) && ggml_cuda_wstable_head_try(ctx, src0, src1, dst)) {
+        GGML_CUDA_PATH_FAM("wstable-head", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
     if (route == GGML_CUDA_MM_ROUTE_MMQ_FEW) {
@@ -5732,15 +5763,18 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         } else {
             ggml_cuda_mul_mat_q_few(ctx, src0, src1, dst);
         }
+        GGML_CUDA_PATH_FAM("mmq-few", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
     if (route == GGML_CUDA_MM_ROUTE_MMVQ) {
+        GGML_CUDA_PATH_FAM("mmvq", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
         return;
     }
     if (route == GGML_CUDA_MM_ROUTE_MMQ) {
         // [PARW] multi-slot verify widths (9..32) of IQ4_XS: int8 tensor-core matvec instead of an MMQ tile
         if (ggml_cuda_mul_mat_iq4xs_wide_try(ctx, src0, src1, dst)) {
+            GGML_CUDA_PATH_FAM("iq4xs-wide", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
             return;
         }
         const int exact_mode = ggml_cuda_mmq_exact_mode();
@@ -5753,8 +5787,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
                         (long long) src0->ne[1], (long long) src1->ne[1], (long long) src0->ne[0]);
             }
             ggml_cuda_mul_mat_q_few_exact(ctx, src0, src1, dst, /*self_check =*/ exact_mode == 2);
+            GGML_CUDA_PATH_FAM("mmq-few-exact", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
             return;
         }
+        GGML_CUDA_PATH_FAM("mmq", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
         return;
     }
@@ -5812,6 +5848,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (is_tq_weight && tq_fast_path_ok && !tq3_1s_fused_disabled && tq_ncols <= MMVQ_MAX_BATCH_SIZE) {
         // Fused TQ weight mul_mat with pre-rotated activations via warp shuffle WHT
         // Handles ne[1]=1 (decode) and ne[1]≤8 (multi-token / speculative decoding)
+        GGML_CUDA_PATH_FAM("tq-fused", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_tq(ctx, src0, src1, dst);
         return;
     }
@@ -5820,6 +5857,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             && ggml_cuda_tq_mmq_supported(src0, cc)) {
         // Phase 2 (gfx90a): native MFMA-i8 MMQ prefill via activation pre-rotation.
         // A/B against the cuBLAS path below (unset GGML_TQ_MMQ to fall back).
+        GGML_CUDA_PATH_FAM("tq4_1s-mmq", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_tq4_1s_mmq(ctx, src0, src1, dst);
         return;
     }
@@ -5830,6 +5868,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     // [v1.0 FP8] native FP8 (E4M3) GEMM through cuBLASLt where the hardware has it; otherwise the cuBLAS path below
     if (src0->type == GGML_TYPE_F8_E4M3 && ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst)) {
+        GGML_CUDA_PATH_FAM("fp8", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
 
@@ -5969,31 +6008,37 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const bool is_tq_weight_id = (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S);
     if (src0->type == GGML_TYPE_AI8H) {
         ggml_cuda_mmid_skip_guard(ctx, ids, "AI8H mul_mat_id");
+        GGML_CUDA_PATH_FAM("ai8h", "mul_mat_id", src0, ne2);
         ggml_cuda_op_mul_mat_id_ai8h(ctx, dst);
         return;
     }
     if (ggml_is_aif25_v3(src0->type)) {
         ggml_cuda_mmid_skip_guard(ctx, ids, "AIF25 v3 mul_mat_id");
+        GGML_CUDA_PATH_FAM("aif25-v3", "mul_mat_id", src0, ne2);
         ggml_cuda_op_mul_mat_id_aif25_v3(ctx, dst);
         return;
     }
     if (src0->type == GGML_TYPE_AI65NL) {
         ggml_cuda_mmid_skip_guard(ctx, ids, "AI65NL mul_mat_id");
+        GGML_CUDA_PATH_FAM("ai65nl", "mul_mat_id", src0, ne2);
         ggml_cuda_mul_mat_id_ai65nl(ctx, dst);
         return;
     }
 
     if (ggml_ai4_rate(src0->type) != 0) {
+        GGML_CUDA_PATH_FAM("ai4", "mul_mat_id", src0, ne2);
         ggml_cuda_mul_mat_id_ai4(ctx, dst);
         return;
     }
     if (ggml_cuda_aif_rows_supported(dst)) {
         ggml_cuda_mmid_skip_guard(ctx, ids, "AIF rows mul_mat_id");
+        GGML_CUDA_PATH_FAM("aif-rows", "mul_mat_id", src0, ne2);
         ggml_cuda_mul_mat_id_aif_rows(ctx, dst);
         return;
     }
     if (ggml_cuda_dspark_f16_rows_supported(dst)) {
         ggml_cuda_mmid_skip_guard(ctx, ids, "DSPARK F16 rows mul_mat_id");
+        GGML_CUDA_PATH_FAM("dspark-f16-rows", "mul_mat_id", src0, ne2);
         ggml_cuda_dspark_mul_mat_id_f16_rows(ctx, dst);
         return;
     }
@@ -6003,18 +6048,21 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             if (is_tq_weight_id && ggml_is_contiguous(src1)) {
                 // Device-side expert routing: no host sync, so the whole decode step is graph-capturable.
                 ggml_cuda_mmid_skip_guard(ctx, ids, "TQ routed matvec");
+                GGML_CUDA_PATH_FAM("tq-id", "mul_mat_id", src0, ne2);
                 ggml_cuda_mul_mat_id_tq(ctx, src0, src1, ids, dst);
                 return;
             }
             if (ggml_is_quantized(src0->type) && !is_tq_weight_id) {
                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
+                    GGML_CUDA_PATH_FAM("mmvq-id", "mul_mat_id", src0, ne2);
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
                     return;
                 }
             } else if (src0->type == GGML_TYPE_F8_E4M3 &&
                     ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne2)) {
                 // [v1.0 FP8] FP8 experts take MMVF at small batch on every vendor (matches mul_mat_id_needs_sync)
+                GGML_CUDA_PATH_FAM("mmvf-id", "mul_mat_id", src0, ne2);
                 ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                 return;
             } else if (!ggml_is_quantized(src0->type)) {
@@ -6025,6 +6073,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 // Declining here falls through to the sorted-routing path below.
                 if (GGML_CUDA_CC_IS_AMD(cc) &&
                     ggml_cuda_should_use_mmvf(src0->type, cc, ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size, src0->ne, src0->nb, src1->ne[2])) {
+                    GGML_CUDA_PATH_FAM("mmvf-id", "mul_mat_id", src0, ne2);
                     ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                     return;
                 }
@@ -6032,6 +6081,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
 
         if (ggml_cuda_vgemv_exp_wide_try(ctx, src0, src1, ids, dst, nullptr)) {
+            GGML_CUDA_PATH_FAM("vgemv-exp-wide", "mul_mat_id", src0, ne2);
             return;
         }
 
@@ -6039,9 +6089,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             ggml_cuda_mmid_skip_guard(ctx, ids, "wstable NVFP4/Q8_0 MoE");
         }
         if (ggml_cuda_wstable_nvfp4_mmid_try(ctx, dst)) {
+            GGML_CUDA_PATH_FAM("wstable-nvfp4-id", "mul_mat_id", src0, ne2);
             return;
         }
         if (ggml_cuda_wstable_q8moe_mmid_try(ctx, dst)) {
+            GGML_CUDA_PATH_FAM("wstable-q8moe-id", "mul_mat_id", src0, ne2);
             return;
         }
 
@@ -6053,16 +6105,19 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         if (is_tq_weight_id && src0->type == GGML_TYPE_TQ4_1S && (amd_mfma_available(cc) || amd_wmma_available(cc) || GGML_CUDA_CC_IS_RDNA2(cc))
                 && ggml_is_contiguous(src1) && ggml_cuda_tq_mmq_supported(src0, cc)) {
             ggml_cuda_mmid_skip_guard(ctx, ids, "TQ4_1S MMQ");
+            GGML_CUDA_PATH_FAM("tq4_1s-mmq-id", "mul_mat_id", src0, ne2);
             ggml_cuda_mul_mat_id_tq4_1s_mmq(ctx, src0, src1, ids, dst);
             return;
         }
 
         if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+            GGML_CUDA_PATH_FAM("mmq-id", "mul_mat_id", src0, ne2);
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
             return;
         }
 
         if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+            GGML_CUDA_PATH_FAM("mmf-id", "mul_mat_id", src0, ne2);
             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
             return;
         }
@@ -6070,6 +6125,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
     GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
+    GGML_CUDA_PATH_FAM("sorted-per-expert-loop", "mul_mat_id", src0, ne2);
     cudaStream_t stream = ctx.stream();
 
     GGML_ASSERT(nb12 % nb11 == 0);
