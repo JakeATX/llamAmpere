@@ -14,13 +14,15 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
-#include "ggml-quants.h"
-#include "ggml-sjkvarn.h"
 
+// before ggml-quants.h: ggml-common.h is included once, and common.cuh needs its CUDA declarations, not the C ones
 #include "../ggml/src/ggml-cuda/common.cuh"
 #include "../ggml/src/ggml-cuda/fattn.cuh"
 #include "../ggml/src/ggml-cuda/fattn-sjkvarn-rot.cuh"
 #include "../ggml/src/ggml-cuda/fattn-sjkvarn-verify.cuh"
+
+#include "ggml-quants.h"
+#include "ggml-sjkvarn.h"
 
 #include <cuda_runtime.h>
 
