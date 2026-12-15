@@ -4691,6 +4691,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--cvec-mode", "--control-vector-mode"}, "{add,project,project-pos}",
+        "control vector application mode: add (default, x <- x + v), project (orthogonal projection, x <- x - s * sum_j (x.d_j) d_j), or project-pos (positive half-space projection, x <- x - s * sum_j max(0, x.d_j) d_j)",
+        [](common_params & params, const std::string & value) {
+            if (value == "add") {
+                params.control_vector_mode = LLAMA_CVEC_MODE_ADD;
+            } else if (value == "project") {
+                params.control_vector_mode = LLAMA_CVEC_MODE_PROJECT;
+            } else if (value == "project-pos") {
+                params.control_vector_mode = LLAMA_CVEC_MODE_PROJECT_POS;
+            } else {
+                throw std::invalid_argument("control-vector-mode must be one of: add, project, project-pos");
+            }
+        }
+    ));
+    add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",
         [](common_params & params, const std::string & value) {

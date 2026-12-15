@@ -1018,6 +1018,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     cb(cur, "ffn_out", il);
 
     cur = ggml_add(ctx0, ffn_inp, cur);
+    cur = build_cvec(cur, il);
     cb(cur, "l_out", il);
 
     // fork (INKGLUE): at decode the FFN tail (weighted sum, conv, residual) is made before the next layer's state reads,
@@ -1154,6 +1155,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer_readonly(int il, int ip, 
 
     cur = convolve_readonly(cur, layer.ffn_post_conv, nullptr, history, 2*n_embd_k_gqa + n_embd);
     cur = ggml_add(ctx0, ffn_inp, cur);
+    cur = build_cvec(cur, il);
 
     return cur;
 }

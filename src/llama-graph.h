@@ -1499,6 +1499,7 @@ struct llm_graph_params {
     // single-card MTP drafter under -sm tensor (GGML_TS_DRAFT_ONE_CARD): model weight -> single-GPU tensor
     const std::unordered_map<const ggml_tensor *, ggml_tensor *> * weight_remap = nullptr;
     llm_mtp_ingraph_params mtp_ingraph {};
+    uint64_t cvec_version = 0;
 
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
@@ -1671,6 +1672,7 @@ struct llm_graph_params {
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
+            cvec_version == other.cvec_version &&
             loras == other.loras &&
             cross == other.cross;
     }

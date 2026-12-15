@@ -4013,6 +4013,9 @@ private:
         for (const auto & cv : params_base.control_vectors) {
             add("cvec", server_prompt_cache_file_identity(cv.fname) + string_format("@%g", cv.strength));
         }
+        if (!params_base.control_vectors.empty() && params_base.control_vector_mode != LLAMA_CVEC_MODE_ADD) {
+            add("cvec_mode", std::to_string((int) params_base.control_vector_mode));
+        }
 
         add_kv("", params_base);
         add("kv_stream_arena", std::to_string(params_base.kv_stream_arena_mib));

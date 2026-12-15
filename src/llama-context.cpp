@@ -9252,9 +9252,22 @@ bool llama_context::adapters_lora_are_same(llama_adapter_lora ** adapters, size_
 }
 
 bool llama_context::set_adapter_cvec(const float * data, size_t len, int32_t n_embd, int32_t il_start, int32_t il_end) {
-    LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d\n", __func__, il_start, il_end);
+    return set_adapter_cvec_ex(data, len, n_embd, 1, il_start, il_end, LLAMA_CVEC_MODE_ADD, 1.0f);
+}
 
-    bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
+bool llama_context::set_adapter_cvec_ex(
+        const float * data,
+        size_t len,
+        int32_t n_embd,
+        int32_t n_dir,
+        int32_t il_start,
+        int32_t il_end,
+        enum llama_cvec_mode mode,
+        float scale) {
+    LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d, n_dir = %d, mode = %d, scale = %.3f\n",
+            __func__, il_start, il_end, n_dir, (int) mode, scale);
+
+    bool res = cvec->apply_ex(model, data, len, n_embd, n_dir, il_start, il_end, mode, scale);
 
     sched_need_reserve = true;
 
@@ -15079,6 +15092,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         res += model.hparams.n_layer() * (32u + 32u*n_streams);
     }
 
+    if (cvec) {
+        res += cvec->get_n_nodes();
+    }
+
     if (mtp_chain_qwen4exp_reserve) {
         // fork: Each unrolled step builds one helper body; catch-up builds one additional front.
         res *= LLAMA_MTP_QWEN4EXP_CHAIN_MAX + 1;
@@ -16762,6 +16779,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.moe_onepath_live = ggml_moe_bank_onepath_live();
     p.gdn_state_dst = &gdn_state_dst_stats;
     p.weight_remap = draft_one_card_weights.empty() ? nullptr : &draft_one_card_weights;
+    p.cvec_version = cvec ? cvec->get_version() : 0;
     if (mtp_ingraph.active && mtp_ingraph.cur_mode != llm_mtp_ingraph_params::MODE_OFF) {
         // fork (Q4ARCH-G4): pass per-ubatch in-graph MTP mode to qwen4exp target graph
         p.mtp_ingraph.mode = mtp_ingraph.cur_mode;
@@ -21686,6 +21704,20 @@ int32_t llama_set_adapter_cvec(llama_context * ctx,
                                int32_t         il_start,
                                int32_t         il_end) {
     bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end);
+
+    return res ? 0 : -1;
+}
+
+int32_t llama_set_adapter_cvec_ex(llama_context * ctx,
+                                  const float *   data,
+                                  size_t          len,
+                                  int32_t         n_embd,
+                                  int32_t         n_dir,
+                                  int32_t         il_start,
+                                  int32_t         il_end,
+                                  enum llama_cvec_mode mode,
+                                  float           scale) {
+    bool res = ctx->set_adapter_cvec_ex(data, len, n_embd, n_dir, il_start, il_end, mode, scale);
 
     return res ? 0 : -1;
 }

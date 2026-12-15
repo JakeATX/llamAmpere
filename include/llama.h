@@ -942,6 +942,13 @@ extern "C" {
             size_t n_adapters,
             float * scales);
 
+    // Control vector application mode.
+    enum llama_cvec_mode {
+        LLAMA_CVEC_MODE_ADD         = 0, // additive: x <- x + v
+        LLAMA_CVEC_MODE_PROJECT     = 1, // orthogonal projection: x <- x - scale * sum_j (x . d_j) d_j
+        LLAMA_CVEC_MODE_PROJECT_POS = 2, // positive half-space projection: x <- x - scale * sum_j max(0, x . d_j) d_j
+    };
+
     // Apply a loaded control vector to a llama_context, or if data is NULL, clear
     // the currently loaded vector.
     // n_embd should be the size of a single layer's control, and data should point
@@ -955,6 +962,23 @@ extern "C" {
                          int32_t   n_embd,
                          int32_t   il_start,
                          int32_t   il_end);
+
+    // Extended control vector setter supporting orthogonal projection modes and
+    // multi-direction bases (n_dir >= 1).
+    // data stores per-layer blocks of (n_embd * n_dir) floats starting at layer 1,
+    // laid out as n_dir contiguous direction vectors of length n_embd per layer.
+    // In projection modes, non-zero directions per layer are Gram-Schmidt orthonormalized
+    // automatically and scaled linearly by scale.
+    LLAMA_API int32_t llama_set_adapter_cvec_ex(
+            struct llama_context * ctx,
+                     const float * data,
+                          size_t   len,
+                         int32_t   n_embd,
+                         int32_t   n_dir,
+                         int32_t   il_start,
+                         int32_t   il_end,
+            enum llama_cvec_mode   mode,
+                           float   scale);
 
     //
     // Memory

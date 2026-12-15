@@ -853,6 +853,7 @@ struct common_params {
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector
     int32_t control_vector_layer_end   = -1; // layer range for control vector
+    enum llama_cvec_mode control_vector_mode = LLAMA_CVEC_MODE_ADD;
     bool    offline                    = false;
 
     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.
@@ -1759,8 +1760,10 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
 
 struct common_control_vector_data {
     int n_embd;
+    int n_dir = 1;
+    float scale = 1.0f;
 
-    // stores data for layers [1, n_layer] where n_layer = data.size() / n_embd
+    // stores data for layers [1, n_layer] where n_layer = data.size() / (n_embd * n_dir)
     std::vector<float> data;
 };
 
@@ -1770,10 +1773,15 @@ struct common_control_vector_load_info {
     std::string fname;
 };
 
-// Load control vectors, scale each by strength, and add them together.
+// Load control vectors. In ADD mode, scales each by strength and adds them together.
+// In PROJECT / PROJECT_POS mode, accepts 1D [n_embd] or 2D [n_embd, k] direction bases
+// and concatenates multiple files as basis columns per layer (scaled linearly by scale).
 // Direction layer indices must be in [1, n_layer].
-// On error, returns {-1, empty}
-common_control_vector_data common_control_vector_load(const std::vector<common_control_vector_load_info> & load_infos, int32_t n_layer);
+// On error, returns {-1, ...}
+common_control_vector_data common_control_vector_load(
+        const std::vector<common_control_vector_load_info> & load_infos,
+        int32_t n_layer,
+        enum llama_cvec_mode mode = LLAMA_CVEC_MODE_ADD);
 
 //
 // Split utils

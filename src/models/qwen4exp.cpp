@@ -1267,6 +1267,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     if (b1_ffn_phase == 3 && b1_ffn) {
         GGML_ASSERT(b1_il1 == b1_il0 + 1);
         ggml_tensor * combined = build_hc_combine(b1_carry, b1_ffn->output, b1_ffn->inject, b1_il0);
+        combined = build_cvec(combined, b1_il0);
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, combined, b1_carry));
         return;
     }
@@ -1476,6 +1477,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                     c = build_layer_ffn(fmix.cur, jl);
                     cb(c, "ffn_out", jl);
                     r = build_hc_combine(r, c, fmix.inject, jl);
+                    r = build_cvec(r, jl);
                     cb(r, "l_last", jl);
                     return r;
                 }, 2);
@@ -1728,6 +1730,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
 
         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+        res_hc = build_cvec(res_hc, il);
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
