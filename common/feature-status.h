@@ -32,5 +32,10 @@ struct common_feature_eval {
     std::vector<std::string> rows;    // "  [STATE] name reason"; SET = switch on, weights not checked (census unreadable)
     std::vector<std::string> why_not; // "[FEATURE-WHY-NOT] name: reason and fix"
 };
+// facts the report knows but common_params does not hold
+struct common_feature_extra {
+    bool server         = false; // running inside llama-server (only it has a prompt cache)
+    bool decision_model = false; // typed decision model (the server leaves the prompt cache off for it)
+};
 common_feature_eval common_feature_status_eval(const common_params & params, uint32_t n_ubatch, bool moe,
-                                               const common_feature_census & census);
+                                               const common_feature_census & census, const common_feature_extra & ex = {});

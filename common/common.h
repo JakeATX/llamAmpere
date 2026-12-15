@@ -735,6 +735,8 @@ struct common_moe_cache_params {
 #define COMMON_CACHE_RAM_AUTO (-2)
 
 struct common_params {
+    bool feature_status_server        = false; // set by llama-server: the features block describes the prompt cache
+    bool feature_status_force_visible = false; // set by llama-cli (default log level): show the features block anyway
     std::string card_preset;
     std::string card_drafter = "auto"; // fork (INKSMALL2): *ink presets: auto (8/10/12ink off, 24ink on), on, off
     std::string card_preset_flags;
