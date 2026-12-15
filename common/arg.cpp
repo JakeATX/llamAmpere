@@ -974,7 +974,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // config file applies first, so env variables and CLI arguments override it
     common_sys_config_flags sys_flags;
+    // MOECACHE-OFF-IGNORED: start from clean layer state (a params object parsed twice must not keep the first parse's layers)
     params.moe_cache.parse_layer = 0;
+    params.moe_cache.off_layer = params.moe_cache.size_layer = params.moe_cache.draft_layer = -1;
+    params.moe_cache.user_off = params.moe_cache.user_off_draft = false;
     common_params_apply_system_config(params, ctx_arg.ex, &sys_flags);
 
     std::unordered_map<std::string, std::pair<common_arg *, bool>> arg_to_options;
@@ -1709,20 +1712,28 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // < command line, as for every other option, so a size on the command line beats an off from the environment or the
     // config file (then the pre-existing behaviour stays: mode off for the scheduler cache, the sized cache is built).
     // The drafter cache is skipped in common_moe_cache_effective_size (used by common_context_params_to_llama).
-    if (params.moe_cache.user_off) {
-        if (params.moe_cache.size_layer > params.moe_cache.off_layer) {
+    // main and draft sizes are judged apart: a lower-layer off still wins over a main size from the same or a lower layer
+    // even when a higher layer asks for a draft cache, and the other way round. Router mode: models.ini options and
+    // router command-line flags reach each child process as command-line flags (layer 2); the router's environment is inherited.
+    if (params.moe_cache.off_layer >= 0) {
+        params.moe_cache.user_off       = params.moe_cache.size_layer  <= params.moe_cache.off_layer;
+        params.moe_cache.user_off_draft = params.moe_cache.draft_layer <= params.moe_cache.off_layer;
+        if (!params.moe_cache.user_off && params.moe_cache.size_layer >= 0) {
             LOG_INF("%s: --moe-cache off came from a lower layer than an explicit MoE cache size: the size is kept\n", __func__);
-            params.moe_cache.user_off = false;
-        } else {
-            const char * draft = getenv("LLAMA_MOE_CACHE_DRAFT_MIB");
+        }
+        if (!params.moe_cache.user_off_draft) {
+            LOG_INF("%s: --moe-cache off came from a lower layer than --moe-cache-draft-mib: the draft cache is kept\n", __func__);
+        }
+        const char * draft = getenv("LLAMA_MOE_CACHE_DRAFT_MIB");
+        if (params.moe_cache.user_off) {
             if (params.moe_cache_size != 0 && params.moe_cache_size != SIZE_MAX) {
                 LOG_WRN("%s: --moe-cache off wins over the requested MoE cache size "
                         "(--moe-cache-mib / --moe-cache-dev-mib / --moe-cache-slots); the cache stays off\n", __func__);
             }
-            if (draft && atoll(draft) > 0) {
-                LOG_WRN("%s: --moe-cache off wins over --moe-cache-draft-mib %s; the draft model gets no MoE cache\n", __func__, draft);
-            }
             params.moe_cache_size = SIZE_MAX;
+        }
+        if (params.moe_cache.user_off_draft && draft && atoll(draft) > 0) {
+            LOG_WRN("%s: --moe-cache off wins over --moe-cache-draft-mib %s; the draft model gets no MoE cache\n", __func__, draft);
         }
     }
 
@@ -4319,7 +4330,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "off/0 = disabled; N = VRAM budget in MiB per device without weight repacking). "
         "off also disables the expert cache sizes (--moe-cache-mib, --moe-cache-dev-mib, --moe-cache-slots, --moe-cache-draft-mib) "
         "given at the same or a lower layer (config file < environment < command line): a command-line off beats everything, "
-        "a size given on the command line beats an off from the environment or config file",
+        "a size given on the command line beats an off from the environment or config file (main and draft sizes are judged apart). "
+        "Router mode: models.ini options and router command-line flags reach each model process as command-line flags",
         [](common_params & params, const std::string & value) {
             params.moe_cache.mode_explicit = true;
             params.moe_cache.fit_selected = false;
@@ -4509,7 +4521,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 if (value < 0) {
                     throw std::invalid_argument("invalid value");
                 }
-                params.moe_cache.size_layer = std::max(params.moe_cache.size_layer, params.moe_cache.parse_layer);
+                params.moe_cache.draft_layer = std::max(params.moe_cache.draft_layer, params.moe_cache.parse_layer);
                 common_set_env("LLAMA_MOE_CACHE_DRAFT_MIB", std::to_string(value));
             }
         ));

@@ -8578,6 +8578,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     // the MoE cache is only used by the target context (SIZE_MAX = off, no auto-size; fork INKSMALL2)
     result.moe_cache_size = SIZE_MAX;
+    result.moe_cache.user_off = params.moe_cache.user_off_draft; // the draft cache is judged on its own layers (--moe-cache-draft-mib)
     // fork (INKCACHEUX) GS1: LLAMA_MOE_CACHE_DRAFT_MIB=N (--moe-cache-draft-mib) gives a separate draft model its own N MiB
     // cache (off by default; an MTP head that shares the target's weights uses the target's cache and controls)
     if (const char * v = getenv("LLAMA_MOE_CACHE_DRAFT_MIB"); has_draft && v && atoll(v) > 0) {

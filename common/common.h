@@ -724,7 +724,9 @@ struct common_moe_cache_params {
     bool user_off              = false; // the user's own --moe-cache off / 0: wins over every cache size set at the same or a lower layer (config < env < CLI); the fit's internal "off" does not set it
     int  parse_layer           = 0;     // arg parser phase while handlers run: 0 config.ini, 1 environment, 2 command line
     int  off_layer             = -1;    // layer of the --moe-cache off that set user_off
-    int  size_layer            = -1;    // highest layer that gave a cache size (--moe-cache-mib / -dev-mib / -slots / -draft-mib)
+    int  size_layer            = -1;    // highest layer that gave the MAIN cache a size (--moe-cache-mib / -dev-mib / -slots)
+    int  draft_layer           = -1;    // highest layer that gave the DRAFT model's cache a size (--moe-cache-draft-mib); tracked apart from size_layer
+    bool user_off_draft        = false; // user_off as it applies to the draft model's cache (copied into the draft params by common_base_params_to_speculative)
     bool fit_selected          = false;
     uint32_t auto_reserve_mib  = 0;
     int32_t skip_tail          = 0; // --moe-skip-tail: 0 off, 1..9 lossy route-rank cutoff for missed experts

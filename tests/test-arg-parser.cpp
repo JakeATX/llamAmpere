@@ -1288,11 +1288,54 @@ static void test(void) {
             clear_env();
             common_set_env("LLAMA_ARG_MOE_CACHE", "off");
             common_params e; assert(parse_mc({"--moe-cache-draft-mib", "512"}, e));
-            assert(!e.moe_cache.user_off);
+            assert(e.moe_cache.user_off && !e.moe_cache.user_off_draft); // main: off still applies; draft: CLI size is higher
             e.speculative.draft.mparams.path = "draft.gguf";
             assert(common_context_params_to_llama(common_base_params_to_speculative(e)).moe_cache_size == 512ull << 20);
+            // MINOR-A: env off + env main size + CLI draft size: the CLI draft size must not cancel the off for the MAIN cache
+            common_set_env("LLAMA_ARG_MOE_CACHE_MIB", "4096");
+            common_params f; assert(parse_mc({"--moe-cache-draft-mib", "512"}, f));
+            assert(f.moe_cache.user_off && f.moe_cache_size == MAXS && !f.moe_cache.user_off_draft);
+            assert(common_context_params_to_llama(f).moe_cache_size == MAXS);
+            f.speculative.draft.mparams.path = "draft.gguf";
+            assert(common_context_params_to_llama(common_base_params_to_speculative(f)).moe_cache_size == 512ull << 20);
+            // and the other way: env off + CLI main size + env draft size: main kept, draft off
+            clear_env();
+            common_set_env("LLAMA_ARG_MOE_CACHE", "off");
+            common_set_env("LLAMA_MOE_CACHE_DRAFT_MIB", "512"); // not a flag: no layer, off applies
+            common_params g; assert(parse_mc({"--moe-cache-mib", "4096"}, g));
+            assert(!g.moe_cache.user_off && g.moe_cache.user_off_draft && g.moe_cache_size == MiB4096);
+            g.speculative.draft.mparams.path = "draft.gguf";
+            assert(common_context_params_to_llama(common_base_params_to_speculative(g)).moe_cache_size == MAXS);
         }
         clear_env();
+        {   // config.ini layer (layer 0): a config off loses to an env or CLI size; a config size loses to an env or CLI off
+            namespace fs = std::filesystem;
+            const fs::path root = fs::temp_directory_path() / ("moecache_cfg_" + std::to_string((unsigned long long) std::random_device{}()));
+            fs::create_directories(root / "llama.cpp");
+#ifdef _WIN32
+            const char * cfg_env = "APPDATA";
+#else
+            const char * cfg_env = "XDG_CONFIG_HOME";
+#endif
+            const char * old_cfg = getenv(cfg_env);
+            const std::string saved_cfg = old_cfg ? old_cfg : "";
+            auto write_ini = [&](const std::string & body) { std::ofstream(root / "llama.cpp" / "config.ini") << body; };
+            common_set_env(cfg_env, root.string());
+            write_ini("moe-cache = off\n");
+            { common_params p; assert(parse_mc({}, p)); assert(p.moe_cache.user_off && p.moe_cache_size == MAXS); }
+            { common_params p; assert(parse_mc({"--moe-cache-mib", "4096"}, p)); assert(!p.moe_cache.user_off && p.moe_cache_size == MiB4096); }
+            common_set_env("LLAMA_ARG_MOE_CACHE_MIB", "4096");
+            { common_params p; assert(parse_mc({}, p)); assert(!p.moe_cache.user_off && p.moe_cache_size == MiB4096); }
+            clear_env();
+            write_ini("moe-cache-mib = 4096\n");
+            { common_params p; assert(parse_mc({}, p)); assert(!p.moe_cache.user_off && p.moe_cache_size == MiB4096); }
+            { common_params p; assert(parse_mc({"--moe-cache", "off"}, p)); assert(p.moe_cache.user_off && p.moe_cache_size == MAXS); }
+            common_set_env("LLAMA_ARG_MOE_CACHE", "off");
+            { common_params p; assert(parse_mc({}, p)); assert(p.moe_cache.user_off && p.moe_cache_size == MAXS); }
+            clear_env();
+            common_set_env(cfg_env, saved_cfg);
+            std::error_code ec; fs::remove_all(root, ec);
+        }
     }
 
     {
