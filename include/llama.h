@@ -772,6 +772,11 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd_nextn (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+
+    // Dynamic loop-adapter pass count bounds for this model (1 when no scalable loop adapter is loaded)
+    LLAMA_API int32_t llama_model_loop_passes_min    (const struct llama_model * model);
+    LLAMA_API int32_t llama_model_loop_passes_default(const struct llama_model * model);
+    LLAMA_API int32_t llama_model_loop_passes_max    (const struct llama_model * model);
     // fork (SJKVG4): the model was loaded for an SJ-KVaRN cache (sj_kvarn), and whether its -sm tensor attention is
     // head-split (false = replicated or not tensor-split); a drafter that reads its cache in place must match the layout
     LLAMA_API bool    llama_model_sj_kvarn_planned(const struct llama_model * model);
@@ -1536,6 +1541,12 @@ extern "C" {
 
     // Returns whether the context is currently using causal attention
     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
+
+    // Override the active loop-adapter pass count for subsequent decodes on this context.
+    // Values <= 0 reset to the model default; values outside [min, max] are clamped.
+    // Returns the effective pass count now active on the context.
+    LLAMA_API int32_t llama_set_loop_passes(struct llama_context * ctx, int32_t n_passes);
+    LLAMA_API int32_t llama_get_loop_passes(const struct llama_context * ctx);
 
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);

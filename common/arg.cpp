@@ -11,6 +11,7 @@
 #include "llama.h"
 #include "gguf.h"
 #include "log.h"
+#include "loop-passes.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "spec-defaults.h"
@@ -5401,6 +5402,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.loop_guard_span = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--loop-effort-map"}, "SPEC",
+        "map OpenAI reasoning_effort levels to loop-adapter pass counts (comma-separated key=N, keys: default,none,off,minimal,low,medium,high,xhigh,max; e.g. default=1,low=1,medium=1,high=2,xhigh=3)",
+        [](common_params & params, const std::string & value) {
+            common_loop_effort_map::parse(value);
+            params.loop_effort_map = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_LOOP_EFFORT_MAP"));
     add_opt(common_arg(
         {"--sse-ping-interval"}, "N",
         string_format("server SSE ping interval in seconds (-1 = disabled, default: %d)", params.sse_ping_interval),

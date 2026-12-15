@@ -6310,6 +6310,18 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
 }
 
+int32_t llama_model_loop_passes_min(const llama_model * model) {
+    return model ? (int32_t) model->loop_passes_min() : 1;
+}
+
+int32_t llama_model_loop_passes_default(const llama_model * model) {
+    return model ? (int32_t) model->loop_passes_default() : 1;
+}
+
+int32_t llama_model_loop_passes_max(const llama_model * model) {
+    return model ? (int32_t) model->loop_passes_max() : 1;
+}
+
 // [UPSYNC] upstream API; this fork's DFlash drafter reads the head from the file (selector top-k, DSpark markov rank)
 int32_t llama_model_n_layer_swa(const llama_model * model) {
     int32_t n_layer_swa = 0;

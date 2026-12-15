@@ -2562,6 +2562,9 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     int layer_phys(int il) const;
     int32_t layer_weight_slot(int32_t il) const override { return layer_phys(il); }
     bool pass_scales(int il, int ip, ggml_tensor ** gate_up, ggml_tensor ** down, int * pass) const override;
+    uint32_t loop_passes_min() const override { return varying ? 1u : std::max<uint32_t>(1u, n_passes); }
+    uint32_t loop_passes_default() const override { return std::max<uint32_t>(1u, n_passes); }
+    uint32_t loop_passes_max() const override { return std::max<uint32_t>(1u, n_passes); }
 
     int      n_phys     = 0;
     uint32_t core_start = 0;
@@ -2813,12 +2816,16 @@ struct llama_model_qwen35 : public llama_model_base {
     uint32_t loop_start = 0, loop_end = 0, loop_T = 1, loop_max_passes = 0, loop_n_combo = 0, loop_coda_n = 0;
     int      loop_n_phys = 0;
     float    loop_cd_omega = 0.0f;
+    bool     loop_cd_omega_env = false;
     bool     loop_cd_ref_first = false, loop_cd_rms_match = true;
     ggml_tensor * loop_ws_norm_s = nullptr, * loop_ws_norm_a = nullptr, * loop_ws_entry_a = nullptr,
                 * loop_ws_entry_b = nullptr, * loop_ws_gs = nullptr, * loop_ws_gm = nullptr;
     std::vector<loop_core> loop_cores;
     std::vector<loop_coda> loop_codas;
     bool loop_on() const { return loop_T > 1; }
+    uint32_t loop_passes_min() const override { return 1; }
+    uint32_t loop_passes_default() const override { return std::max<uint32_t>(1u, loop_T); }
+    uint32_t loop_passes_max() const override { return loop_on() ? loop_T : 1u; }
     int  loop_phys(int il) const {
         return il < loop_n_phys ? il : (int) loop_start + (il - loop_n_phys) % (int) (loop_end - loop_start);
     }
@@ -3027,6 +3034,9 @@ struct llama_model_qwen4exp : public llama_model_base {
     std::vector<loop_core> loop_cores;
     std::vector<loop_coda> loop_codas;
     bool loop_on() const { return loop_T > 1; }
+    uint32_t loop_passes_min() const override { return 1; }
+    uint32_t loop_passes_default() const override { return std::max<uint32_t>(1u, loop_T); }
+    uint32_t loop_passes_max() const override { return loop_on() ? loop_T : 1u; }
     // the physical layer a pass slot runs; every other index (trunk, MTP, loop off) maps to itself
     int  loop_phys(int il) const {
         const int nc = (int) (loop_end - loop_start);

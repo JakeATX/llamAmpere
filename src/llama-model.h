@@ -1266,6 +1266,10 @@ struct llama_model {
     uint32_t n_gpu_layers() const;
     // fork (LOOPQ): cache slots that repeat physical layers (looped core); -ngl counts physical layers, see n_gpu_layers()
     uint32_t n_layer_loop_slots = 0;
+    // Dynamic loop-adapter pass bounds (1 when no scalable loop adapter is loaded)
+    virtual uint32_t loop_passes_min() const { return 1; }
+    virtual uint32_t loop_passes_default() const { return 1; }
+    virtual uint32_t loop_passes_max() const { return 1; }
     llama_split_mode split_mode() const;
     llama_load_mode  load_mode()  const;
     bool no_alloc() const;

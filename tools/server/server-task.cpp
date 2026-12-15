@@ -76,6 +76,7 @@ json task_params::to_json(bool only_metrics) const {
             {"n_predict",                 n_predict}, // TODO: deduplicate?
             {"loop_guard",                loop_guard},
             {"loop_guard_reps",           loop_guard_reps},
+            {"loop_passes",               loop_passes},
             {"n_keep",                    n_keep},
             {"n_discard",                 n_discard},
             {"ignore_eos",                sampling.ignore_eos},
@@ -132,6 +133,7 @@ json task_params::to_json(bool only_metrics) const {
         {"n_predict",                 n_predict}, // TODO: deduplicate?
         {"loop_guard",                loop_guard},
         {"loop_guard_reps",           loop_guard_reps},
+        {"loop_passes",               loop_passes},
         {"n_keep",                    n_keep},
         {"n_discard",                 n_discard},
         {"ignore_eos",                sampling.ignore_eos},
@@ -1942,6 +1944,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
                 staging.prompt.tokens      = prompt.tokens.clone_placeholders();
                 staging.prompt.checkpoints = prompt.checkpoints;
                 staging.prompt.lora_scales = prompt.lora_scales;
+                staging.prompt.loop_passes = prompt.loop_passes;
                 staging.data.main.resize(state_size_tgt);
                 staging.data.drft.resize(state_size_dft);
                 staging.data.spec = std::move(state_data_spec);
@@ -1967,7 +1970,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     for (auto it = states.begin(); it != states.end();) {
         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
-        if (len == (int) it->prompt.tokens.size()) {
+        if (it->prompt.loop_passes == prompt.loop_passes && len == (int) it->prompt.tokens.size()) {
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
             it = states.erase(it);
@@ -2032,6 +2035,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.tokens      =*/ prompt.tokens.clone_placeholders(),
             /*.checkpoints =*/ ckpt_thin ? std::move(checkpoints_ram) : hand_over ? std::move(*hand_over) : prompt.checkpoints,
             /*.lora_scales =*/ prompt.lora_scales,
+            /*.loop_passes =*/ prompt.loop_passes,
         },
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
@@ -2114,9 +2118,12 @@ static int64_t pin_hit_min() {
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec, int32_t n_ctx_max,
-        int64_t * t_kv_nonempty_us, int32_t * n_prompt_prev) {
+        int64_t * t_kv_nonempty_us, int32_t * n_prompt_prev, int32_t required_loop_passes) {
     // --slot-ctx: an entry larger than the slot's cap would hold cells the slot does not own
     const auto too_big = [n_ctx_max](size_t n_tokens) { return n_ctx_max > 0 && n_tokens > (size_t) n_ctx_max; };
+    const auto loop_mismatch = [required_loop_passes](int32_t entry_passes) {
+        return required_loop_passes > 0 && entry_passes > 0 && entry_passes != required_loop_passes;
+    };
 
     // 08:#9 entry admission (LLAMA_SERVER_ENTRY_ADMISSION=1): an entry whose state cannot all be restored is skipped
     // before any mutation
@@ -2157,6 +2164,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.begin(); it != states.end(); ++it) {
+        if (loop_mismatch(it->prompt.loop_passes)) {
+            continue;
+        }
         const auto radix_hit = radix_hits.find(it->uid);
         const int lcp_cur = radix_hit != radix_hits.end() ? (int) radix_hit->second : (int) it->prompt.tokens.get_common_prefix(tokens_new);
 
@@ -2400,6 +2410,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
         prompt.tokens = it_best->prompt.tokens.clone();
         prompt.lora_scales = it_best->prompt.lora_scales;
+        prompt.loop_passes = it_best->prompt.loop_passes;
         prompt.checkpoints.clear();
         for (const auto & cp : it_best->prompt.checkpoints) {
             if (cp.n_tokens <= lcp_best) {

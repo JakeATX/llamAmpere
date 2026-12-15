@@ -1398,10 +1398,14 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // prelude + core pass 0, the (T-1) pass slots, then the coda.
     // Looped Qwen3.8 Flash-Next loop support ported from alesha-pro's looped-qwen4exp work (MIT), adapter: https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next. Loop design: Jason Titus.
     const auto & qm = static_cast<const llama_model_qwen4exp &>(model);
-    const bool loop = qm.loop_on();
-    GGML_ASSERT(!loop || (b1_full && b1_ffn == nullptr));
+    const bool loop_loaded = qm.loop_on();
+    const int  loop_T_active = (loop_loaded && params.n_loop_passes > 0)
+        ? std::clamp<int>(params.n_loop_passes, 1, (int) qm.loop_T)
+        : (int) qm.loop_T;
+    const bool loop = loop_loaded && loop_T_active > 1;
+    GGML_ASSERT(!loop_loaded || (b1_full && b1_ffn == nullptr));
     std::vector<int> order;
-    if (!loop) {
+    if (!loop_loaded) {
         for (int il = b1_l0; il < b1_l1; ++il) {
             order.push_back(il);
         }
@@ -1410,7 +1414,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         for (int il = 0; il < ce; ++il) {
             order.push_back(il);
         }
-        for (int p = 1; p < (int) qm.loop_T; ++p) {
+        for (int p = 1; p < loop_T_active; ++p) {
             for (int j = 0; j < nc; ++j) {
                 order.push_back(np + (p - 1)*nc + j);
             }
@@ -1419,7 +1423,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             order.push_back(il);
         }
     }
-    const int il_last = loop ? order.back() : (int) n_layer - 1;
+    const int il_last = loop_loaded ? order.back() : (int) n_layer - 1;
     // loop state: anchor = prelude output, m_prev = the last pass output (with its per-stream norm)
     ggml_tensor * loop_anchor = nullptr, * loop_m_prev = nullptr, * loop_m_norm = nullptr;
     const float loop_eps = hparams.f_norm_rms_eps;
@@ -1450,7 +1454,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         if (llama_hydra_dp_layer(model, il)) {
             // a run of data-parallel layers (GDN / QSA attention, MoE, PLE; llama-hydra.h): each card runs whole layers over the rows of
             // its own sequences. Plain K/V only (no SJ-KVaRN), no MoE cache, no MTP
-            GGML_ASSERT(!loop && b1_full && b1_first && !mtp_ig_active && "HYDRA: looped / B1 / in-graph MTP graphs are not supported");
+            GGML_ASSERT(!loop_loaded && b1_full && b1_first && !mtp_ig_active && "HYDRA: looped / B1 / in-graph MTP graphs are not supported");
             GGML_ASSERT(moe_cache == nullptr && moe_stream == nullptr && moe_route_skip == nullptr && moe_onechain_bank == nullptr && "HYDRA: the MoE cache / streamer is off in a data-parallel block");
             GGML_ASSERT((!loras || loras->empty()) && "HYDRA: LoRA is not supported in a data-parallel block");
             GGML_ASSERT(cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && "HYDRA: target context only");
@@ -1486,7 +1490,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
         if (loop) {
             const int cs = (int) qm.loop_start, ce = (int) qm.loop_end, nc = ce - cs, np = qm.loop_n_phys;
-            const int T = (int) qm.loop_T;
+            const int T = loop_T_active;
             loop_cur = nullptr;
             loop_combo = -1;
             if (il == cs) {
@@ -1541,7 +1545,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             const char * v = getenv("LLAMA_LOOP_ANCHOR_LAYER");
             return v && *v ? atoi(v) : -1;
         }();
-        if (il == loop_anchor_layer && !loop) {
+        if (il == loop_anchor_layer && !loop_loaded) {
             cb(res_hc, "loop_anchor", il);
             ggml_set_output(res_hc);
             ggml_build_forward_expand(gf, res_hc);

@@ -103,6 +103,7 @@ add_library(${TARGET}
     llguidance.cpp
     log.cpp
     log.h
+    loop-passes.h
     ngram-cache.cpp
     ngram-cache.h
     ngram-map.cpp

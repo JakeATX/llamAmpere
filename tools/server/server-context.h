@@ -110,6 +110,11 @@ struct server_context_meta {
     uint64_t model_n_params;
     uint64_t model_size;
     std::string model_ftype;
+
+    // dynamic loop-adapter pass count bounds (1 when no scalable loop adapter is loaded)
+    int32_t loop_passes_min     = 1;
+    int32_t loop_passes_default = 1;
+    int32_t loop_passes_max     = 1;
 };
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;

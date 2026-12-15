@@ -59,6 +59,17 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_hard_limits(0, INT32_MAX)
         ->set_desc("Repeat count for loop stopping; 0 disables both repetition rules"));
 
+    add((new field_num("loop_passes", params.loop_passes))
+        ->set_hard_limits(0, INT32_MAX)
+        ->add_alias("n_loop_passes")
+        ->set_desc("Per-request loop-adapter pass count override (0 = model default or reasoning_effort mapping; clamped to the loaded adapter range)"));
+
+    add((new field_str("reasoning_effort"))
+        ->set_desc("Reasoning effort level (none, off, minimal, low, medium, high, xhigh, max); also scales loop-adapter passes when supported")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            ctx.params.reasoning_effort = data.at("reasoning_effort").get<std::string>();
+        }));
+
     add((new field_num("n_indent", params.n_indent))
         ->set_hard_limits(0, INT32_MAX)
         ->set_desc("Specify the minimum line indentation for the generated text in number of whitespace characters. Useful for code completion tasks"));

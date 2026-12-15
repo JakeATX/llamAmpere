@@ -143,6 +143,7 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
         // omega: env, else the file's value (the plugin's runtime default 0.15, applied from T = 3 on as the plugin does)
         if (const char * e = getenv("LLAMA_LOOP_CD_OMEGA"); e && *e) {
             loop_cd_omega = (float) atof(e);
+            loop_cd_omega_env = true;
         } else if (loop_T < 3) {
             loop_cd_omega = 0.0f;
         }
@@ -675,9 +676,13 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     }
     // fork (LOOPQ): the looped core runs (T-1) extra passes over the core slots; the LSA side hooks stay off there
     const auto & qm = static_cast<const llama_model_qwen35 &>(model);
-    const bool loop = qm.loop_on();
+    const bool loop_loaded = qm.loop_on();
+    const int  loop_T_active = (loop_loaded && params.n_loop_passes > 0)
+        ? std::clamp<int>(params.n_loop_passes, 1, (int) qm.loop_T)
+        : (int) qm.loop_T;
+    const bool loop = loop_loaded && loop_T_active > 1;
     std::vector<int> order;
-    if (!loop) {
+    if (!loop_loaded) {
         for (int il = 0; il < n_layer; ++il) {
             order.push_back(il);
         }
@@ -686,7 +691,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         for (int il = 0; il < ce; ++il) {
             order.push_back(il);
         }
-        for (int p = 1; p < (int) qm.loop_T; ++p) {
+        for (int p = 1; p < loop_T_active; ++p) {
             for (int j = 0; j < nc; ++j) {
                 order.push_back(np + (p - 1)*nc + j);
             }
@@ -702,7 +707,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         }
     }
     const int il_last = order.back();
-    const bool spec_probe = !loop && lsa.spec_recall && lsa.mode != llama_lsa_config::OFF && lsa_side_ok;
+    const bool spec_probe = !loop_loaded && lsa.spec_recall && lsa.mode != llama_lsa_config::OFF && lsa_side_ok;
     std::vector<ggml_tensor *> spec_q1(spec_probe ? n_layer : 0, nullptr), spec_q2(spec_probe ? n_layer : 0, nullptr);
     std::vector<ggml_tensor *> spec_q3(spec_probe ? n_layer : 0, nullptr);
     if (spec_probe) {
@@ -737,7 +742,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     // LLAMA_LSA_J3_LEAD: also several streams under LLAMA_LSA_MULTI (at most 8 rows each), built per stream
     const bool j3_rows = ubatch.n_seqs_unq == 1 ? n_tokens <= 8 : lsa.j3_lead && lsa.multi &&
             n_tokens % ubatch.n_seqs_unq == 0 && n_tokens/ubatch.n_seqs_unq <= 8;
-    if (!loop && lsa.j3 && lsa.mode != llama_lsa_config::OFF && lsa_side_ok && j3_rows) {
+    if (!loop_loaded && lsa.j3 && lsa.mode != llama_lsa_config::OFF && lsa_side_ok && j3_rows) {
         const bool j3_cfg = lsa.mode == llama_lsa_config::KEY && lsa.idx_cache && !lsa.per_head &&
                 lsa.block == 128 && (lsa.refine == 128 || lsa.refine == 16) && lsa.fused_sel && !lsa.unit_op && !lsa.rec_blk &&
                 !lsa.block_sum && !lsa.fast && lsa.topp <= 0.0 && lsa.pick_every == 1 && !lsa.pick_check &&
@@ -781,7 +786,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         if (llama_hydra_dp_layer(model, il)) {
             // a block of data-parallel layers: each card runs whole layers over the rows of its own sequences (llama-hydra.h).
             // The side hooks of the layer loop (looped core, mixed-shape, LSA probes / J3) stay out of v1: refuse them
-            GGML_ASSERT(!loop && !hparams.mix_enabled && !j3_inp && !spec_probe && "HYDRA: looped / mixed-shape / LSA side hooks are not supported in a data-parallel block");
+            GGML_ASSERT(!loop_loaded && !hparams.mix_enabled && !j3_inp && !spec_probe && "HYDRA: looped / mixed-shape / LSA side hooks are not supported in a data-parallel block");
             int il_end = il;
             while (il_end < n_layer && llama_hydra_dp_layer(model, il_end)) {
                 il_end++;
@@ -814,7 +819,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         }
         if (loop) {
             const int cs = (int) qm.loop_start, ce = (int) qm.loop_end, nc = ce - cs, np = qm.loop_n_phys;
-            const int T = (int) qm.loop_T;
+            const int T = loop_T_active;
             loop_cur = nullptr;
             loop_combo = -1;
             if (il == cs) {
@@ -845,11 +850,12 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
                 cb(inpL, "loop_mix_out", il);
                 loop_cur = c.lora;
             } else {
-                if (il == ce && qm.loop_cd_omega != 0.0f) {
+                const float eff_cd_omega = (T >= 3 || qm.loop_cd_omega_env) ? qm.loop_cd_omega : 0.0f;
+                if (il == ce && eff_cd_omega != 0.0f) {
                     // LoopCD-hidden before the coda: m + omega (m - ref), rms-matched to m
                     ggml_tensor * ref = qm.loop_cd_ref_first ? loop_m_first : loop_m_penult;
                     ggml_tensor * h = ggml_add(ctx0, loop_m_prev,
-                            ggml_scale(ctx0, ggml_sub(ctx0, loop_m_prev, ref), qm.loop_cd_omega));
+                            ggml_scale(ctx0, ggml_sub(ctx0, loop_m_prev, ref), eff_cd_omega));
                     inpL = qm.loop_cd_rms_match ? rms_match(h, loop_m_prev) : h;
                     cb(inpL, "loop_cd_out", il);
                 }

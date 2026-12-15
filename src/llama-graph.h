@@ -1502,6 +1502,9 @@ struct llm_graph_params {
     uint64_t cvec_version = 0;
     bool has_cb_eval = false;
 
+    // dynamic loop-adapter pass override (0 = model default, >= 1 = explicit pass count clamped to [min, max])
+    int32_t n_loop_passes = 0;
+
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -1557,6 +1560,10 @@ struct llm_graph_params {
         }
 
         if (n_outputs != other.n_outputs) {
+            return false;
+        }
+
+        if (n_loop_passes != other.n_loop_passes) {
             return false;
         }
 

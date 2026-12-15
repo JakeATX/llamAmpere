@@ -233,6 +233,8 @@ struct llama_context {
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
 
     void set_embeddings (bool value);
+    int32_t set_loop_passes(int32_t n_passes);
+    int32_t get_loop_passes() const;
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
@@ -768,6 +770,9 @@ private:
 
     // [CPYNODE] per-context engagement state and build counts for LLAMA_GDN_STATE_DST
     mutable llm_gdn_state_dst_stats gdn_state_dst_stats;
+
+    // dynamic loop-adapter pass count override (0 = model default)
+    int32_t n_loop_passes = 0;
 
     // [#69] sampled MTP chain inputs: the packed sampling params, then one uniform per chain step
     std::vector<float> dspark_noise; // INKSPEC: fixed capacity, so the graph input pointer stays valid

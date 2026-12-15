@@ -2044,6 +2044,12 @@ json oaicompat_chat_params_parse(
             llama_params[item.key()] = item.value();
         }
     }
+    // Forward Anthropic output_config.effort / chat_template_kwargs.reasoning_effort for loop-adapter scaling
+    // without changing template rendering or enable_thinking behavior.
+    if (!llama_params.contains("reasoning_effort") && chat_template_kwargs_object.contains("reasoning_effort") &&
+            chat_template_kwargs_object.at("reasoning_effort").is_string()) {
+        llama_params["reasoning_effort"] = chat_template_kwargs_object.at("reasoning_effort");
+    }
 
     // the session owns these, the server applies them with server_task::apply_chat_session()
     for (const char * key : { "grammar_lazy", "grammar_triggers", "preserved_tokens" }) {

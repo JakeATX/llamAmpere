@@ -1004,6 +1004,7 @@ struct common_params {
     // server params
     int32_t loop_guard_reps     = 100; // 0 disables repetition stopping
     int32_t loop_guard_span     = 400; // stop long stretches with at least four repeats
+    std::string loop_effort_map;       // --loop-effort-map: optional reasoning_effort -> loop pass count map (e.g. default=1,low=1,medium=2,high=3)
     int32_t port                = 8080;          // server listens on this network port
     bool    reuse_port          = false;         // allow multiple sockets to bind to the same port
     int32_t timeout_read        = 3600;          // http read timeout in seconds

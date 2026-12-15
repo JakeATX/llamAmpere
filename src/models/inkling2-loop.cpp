@@ -381,21 +381,24 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
         }
         return c;
     }();
-    const int eff_ref_pass = m.n_passes >= 2 ? std::clamp(loopcd.ref_pass, 0, (int) m.n_passes - 1) : 0;
-    if (loopcd.mode != 0 && m.n_passes >= 2 && ubatch.token != nullptr && n_outputs > 0 && n_tokens <= 8) {
+    const uint32_t eff_passes = (m.varying && params.n_loop_passes > 0)
+        ? std::clamp<uint32_t>((uint32_t) params.n_loop_passes, 1u, m.n_passes)
+        : m.n_passes;
+    const int eff_ref_pass = eff_passes >= 2 ? std::clamp(loopcd.ref_pass, 0, (int) eff_passes - 1) : 0;
+    if (loopcd.mode != 0 && eff_passes >= 2 && ubatch.token != nullptr && n_outputs > 0 && n_tokens <= 8) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
             const char * mname = loopcd.mode == 4 ? "coda"
                 : (loopcd.mode == 1 ? (loopcd.rms_match ? "hidden_rms" : "hidden:pre_coda")
                 : (loopcd.mode == 2 ? "hidden:pre_head" : "logits"));
             LLAMA_LOG_WARN("inkling2_loop: LoopCD active (mode=%s, w=%.3f, ref=pass%d (req=%d, n_passes=%u), rms_match=%d, force_compute=%d, head_raw=%d)\n",
-                    mname, loopcd.w, eff_ref_pass, loopcd.ref_pass, m.n_passes, (int) loopcd.rms_match, (int) loopcd.force_compute, (int) loopcd.head_raw);
+                    mname, loopcd.w, eff_ref_pass, loopcd.ref_pass, eff_passes, (int) loopcd.rms_match, (int) loopcd.force_compute, (int) loopcd.head_raw);
         }
     }
 
     // Read-only Coda pass runs for causal decode / speculative-verify ubatches (T <= 8, n_outputs > 0, FA on, non-training).
     // Prefill chunks (T > 8) skip the extra Coda pass so prefill compute/VRAM overhead stays 0.
-    const bool do_coda_ro = loopcd.mode == 4 && m.n_passes >= 2 && n_tokens <= 8 && n_outputs > 0 && cparams.flash_attn && cparams.causal_attn && !cparams.training;
+    const bool do_coda_ro = loopcd.mode == 4 && eff_passes >= 2 && n_tokens <= 8 && n_outputs > 0 && cparams.flash_attn && cparams.causal_attn && !cparams.training;
 
     auto * cur = build_inputs(true, true, do_coda_ro);
     std::vector<ggml_tensor *> blocks;
@@ -409,11 +412,11 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     // every pass starts from the prelude output
     auto * prelude = cur;
     const auto prelude_blocks = blocks;
-    if (loopcd.mode != 0 && m.n_passes >= 2 && eff_ref_pass == 0) {
+    if (loopcd.mode != 0 && eff_passes >= 2 && eff_ref_pass == 0) {
         h_ref_saved      = prelude;
         blocks_ref_saved = prelude_blocks;
     }
-    for (uint32_t pass = 0; pass < m.n_passes; ++pass) {
+    for (uint32_t pass = 0; pass < eff_passes; ++pass) {
         // the bank of the previous pass: its blocks after the first core block, and its output
         std::vector<ggml_tensor *> bank;
         ggml_tensor * bank_out = nullptr;
@@ -436,7 +439,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
                     (ip - start)*LOOP_CTRL_COUNT*msgs->nb[1]) : mix(bank, bank_out, loop.msg_query);
             cur = build_layer(il, ip, cur, blocks, messages, &loop);
         }
-        if (loopcd.mode != 0 && m.n_passes >= 2 && (int) (pass + 1) == eff_ref_pass) {
+        if (loopcd.mode != 0 && eff_passes >= 2 && (int) (pass + 1) == eff_ref_pass) {
             h_ref_saved      = cur;
             blocks_ref_saved = blocks;
         }
@@ -447,7 +450,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
 
     // Pre-Coda hidden extrapolation with per-token RMS norm matching runs only during decode/verify (T <= 8, n_outputs > 0).
     // Prefill (T > 8) and W == 0 stay strictly identity with zero extra graph nodes.
-    const bool do_hidden_rms = loopcd.mode == 1 && loopcd.rms_match && m.n_passes >= 2 && n_tokens <= 8 && n_outputs > 0 && !cparams.training;
+    const bool do_hidden_rms = loopcd.mode == 1 && loopcd.rms_match && eff_passes >= 2 && n_tokens <= 8 && n_outputs > 0 && !cparams.training;
     if (do_hidden_rms && h_ref != nullptr) {
         constexpr float rms_eps = 1e-6f;
         ggml_tensor * m_fin   = cur;

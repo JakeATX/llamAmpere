@@ -106,6 +106,10 @@ struct task_params {
     bool    loop_guard = true;
     int32_t loop_guard_reps = 100;
 
+    // dynamic loop-adapter pass scaling (Issue #182): 0 = model default or reasoning_effort map
+    int32_t     loop_passes = 0;
+    std::string reasoning_effort;
+
     int32_t n_cache_reuse = 0; // min chunk size to attempt reusing from the cache via KV shifting (0 = disabled)
 
     // eval-cache builder (--eval-cache-build): snapshot the prompt state at the start of the prompt batch that
@@ -723,10 +727,14 @@ struct server_prompt {
     // scale of each --lora adapter when this KV state was computed
     std::vector<float> lora_scales;
 
+    // loop pass count active when this KV state was computed (0 = default / unset)
+    int32_t loop_passes = 0;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
         lora_scales.clear();
+        loop_passes = 0;
     }
 
     int n_tokens() const {
@@ -738,6 +746,7 @@ struct server_prompt {
             tokens.clone(),
             checkpoints,
             lora_scales,
+            loop_passes,
         };
     }
 };
@@ -884,7 +893,7 @@ struct server_prompt_cache {
 
     // n_ctx_max > 0 (--slot-ctx): entries with more tokens than the slot's cap are never loaded
     bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr, int32_t n_ctx_max = 0,
-            int64_t * t_kv_nonempty_us = nullptr, int32_t * n_prompt_prev = nullptr);
+            int64_t * t_kv_nonempty_us = nullptr, int32_t * n_prompt_prev = nullptr, int32_t required_loop_passes = 0);
 
     void update();
 

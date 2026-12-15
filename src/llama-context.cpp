@@ -7144,6 +7144,30 @@ void llama_context::set_embeddings(bool value) {
     cparams.embeddings = value;
 }
 
+int32_t llama_context::set_loop_passes(int32_t n_passes) {
+    const int32_t lo  = std::max<int32_t>(1, (int32_t) model.loop_passes_min());
+    const int32_t hi  = std::max<int32_t>(lo, (int32_t) model.loop_passes_max());
+    const int32_t def = std::clamp<int32_t>((int32_t) model.loop_passes_default(), lo, hi);
+
+    const int32_t eff  = n_passes <= 0 ? def : std::clamp<int32_t>(n_passes, lo, hi);
+    const int32_t next = (eff == def) ? 0 : eff;
+    if (n_loop_passes != next) {
+        LLAMA_LOG_DEBUG("%s: loop_passes %d -> %d (range %d..%d, default %d)\n",
+                __func__, get_loop_passes(), eff, lo, hi, def);
+        n_loop_passes = next;
+    }
+    return eff;
+}
+
+int32_t llama_context::get_loop_passes() const {
+    if (n_loop_passes > 0) {
+        return n_loop_passes;
+    }
+    const int32_t lo = std::max<int32_t>(1, (int32_t) model.loop_passes_min());
+    const int32_t hi = std::max<int32_t>(lo, (int32_t) model.loop_passes_max());
+    return std::clamp<int32_t>((int32_t) model.loop_passes_default(), lo, hi);
+}
+
 void llama_context::set_embeddings_nextn(bool value, bool masked) {
     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
 
@@ -12053,7 +12077,8 @@ bool llama_context::ink_stream_release(const char * why) {
 // the carries and input copies.
 int llama_context::ink_b1_prepare(llama_memory_context_i * mctx, const llama_batch_ext & batch_inp) {
     static const bool on = [] { const char * e = getenv("LLAMA_INK_B1"); return e && atoi(e) != 0; }();
-    if (!on || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || !ink_stream || !ink_stream->armed()) {
+    if (!on || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || !ink_stream || !ink_stream->armed() ||
+            (n_loop_passes > 0 && n_loop_passes != (int32_t) model.loop_passes_default())) {
         return 0;
     }
     auto normal = [&](const char * why) {
@@ -16797,6 +16822,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.weight_remap = draft_one_card_weights.empty() ? nullptr : &draft_one_card_weights;
     p.cvec_version = cvec ? cvec->get_version() : 0;
     p.has_cb_eval  = cparams.cb_eval != nullptr;
+    p.n_loop_passes = n_loop_passes;
     if (mtp_ingraph.active && mtp_ingraph.cur_mode != llm_mtp_ingraph_params::MODE_OFF) {
         // fork (Q4ARCH-G4): pass per-ubatch in-graph MTP mode to qwen4exp target graph
         p.mtp_ingraph.mode = mtp_ingraph.cur_mode;
@@ -20223,6 +20249,14 @@ void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
 
 bool llama_get_causal_attn(const llama_context * ctx) {
     return ctx->get_causal_attn();
+}
+
+int32_t llama_set_loop_passes(llama_context * ctx, int32_t n_passes) {
+    return ctx ? ctx->set_loop_passes(n_passes) : 1;
+}
+
+int32_t llama_get_loop_passes(const llama_context * ctx) {
+    return ctx ? ctx->get_loop_passes() : 1;
 }
 
 // fork (INKCACHEUX): see llama-ext.h
