@@ -5,12 +5,15 @@
 #include <string>
 #include <vector>
 
-// fork (FEATLOG): LLAMA_LOG_FEATURES=1 (default off) prints, after the main context is created and after the DEFPATH
+// fork (FEATLOG): on by default (LLAMA_LOG_FEATURES=0|off|false|no silences it); prints, after the main context is created and after the DEFPATH
 // "engaged path" block, one WARN-level "features" block: the main auto / opt-in features ON / OFF / AUTO / NO-OP with a
 // short reason, and one WARN line per feature env var that is set but cannot fire in this config (FEATURE-WHY-NOT:
 // threshold above -ub, no eligible weight, MoE expert matmuls, a _MIN knob without its switch, LSA without a usable
 // map). Log only: it reads env vars, params, the context's -ub and the GGUF tensor tables; no compute path changes.
 void common_feature_status_report(const common_params & params, const llama_model * model, const llama_context * ctx);
+
+// false when LLAMA_LOG_FEATURES is 0 / off / false / no (block and WHY-NOT lines both hidden)
+bool common_feature_status_enabled();
 
 // pieces of the report, exposed for tests/test-feature-status.cpp
 struct common_feature_tensor {

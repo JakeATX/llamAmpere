@@ -37,7 +37,7 @@ static void check(bool ok, const char * what) {
 
 static void clear_env() {
     for (const char * k : { "GGML_CUDA_DENSE_TC", "GGML_CUDA_DENSE_TC_MIN", "GGML_CUDA_AIT_F16SLAB", "GGML_CUDA_AIT_F16SLAB_MIN_N",
-                            "GGML_CUDA_AIT_REF", "LLAMA_LSA_MODE", "LLAMA_LSA_MAP", "GGML_CUDA_TC_RATE_PROBE" }) {
+                            "GGML_CUDA_AIT_REF", "LLAMA_LOG_FEATURES", "LLAMA_LSA_MODE", "LLAMA_LSA_MAP", "GGML_CUDA_TC_RATE_PROBE" }) {
         set_env(k, nullptr);
     }
 }
@@ -156,6 +156,38 @@ int main(int argc, char ** argv) {
     clear_env();
     set_env("GGML_CUDA_TC_RATE_PROBE", "-1");
     check(has(common_feature_status_eval(params, 2048, false, kq).rows, "[OFF  ] TC unlock"), "TC probe <= 0: not run");
+
+    // preset / prompt cache / mode bias rows and the opt-out switch
+    clear_env();
+    {
+        common_params p;
+        auto e = common_feature_status_eval(p, 2048, false, kq);
+        check(has(e.rows, "[OFF  ] preset") && has(e.rows, "[ON   ] prompt cache") && has(e.rows, "RAM tier auto-sized"),
+              "no preset: OFF row; default prompt cache: auto RAM tier");
+        check(!has(e.rows, "mode bias"), "no drafter: no mode-bias row");
+        p.card_preset       = "24dense";
+        p.card_preset_flags = " --fit-target 1024 --cache-type-k q8_0";
+        p.cache_ram_mib     = 0;
+        p.cache_disk        = false;
+        e = common_feature_status_eval(p, 2048, false, kq);
+        check(has(e.rows, "[ON   ] preset      24dense") && has(e.rows, "defaults it set: --fit-target 1024 --cache-type-k q8_0"),
+              "preset row names the preset and the flags it set");
+        check(has(e.rows, "[OFF  ] prompt cache"), "RAM 0 + disk off: prompt cache OFF");
+        p.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        e = common_feature_status_eval(p, 2048, false, kq);
+        check(has(e.rows, "[OFF  ] mode bias") && has(e.rows, "exact accept"), "MTP, spec_lossy off: mode bias OFF");
+        p.sampling.spec_lossy = true;
+        e = common_feature_status_eval(p, 2048, false, kq);
+        check(has(e.rows, "[ON   ] mode bias") && has(e.rows, "kappa 3.00"), "MTP, spec_lossy on: mode bias ON with kappa");
+    }
+    check(common_feature_status_enabled(), "LLAMA_LOG_FEATURES unset: block on by default");
+    for (const char * off : { "0", "off", "false", "no" }) {
+        set_env("LLAMA_LOG_FEATURES", off);
+        check(!common_feature_status_enabled(), "LLAMA_LOG_FEATURES opt-out value silences the block");
+    }
+    set_env("LLAMA_LOG_FEATURES", "1");
+    check(common_feature_status_enabled(), "LLAMA_LOG_FEATURES=1 stays on");
+    clear_env();
 
     printf("%s (%d failed)\n", n_fail ? "FAIL" : "PASS", n_fail);
     return n_fail ? 1 : 0;

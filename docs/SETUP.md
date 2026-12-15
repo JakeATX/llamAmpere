@@ -232,8 +232,8 @@ in a different order, so outputs can differ at rounding level only; `=0` turns i
 `LLAMA_MTP_BATCH_DRAFT` (batch 2+ active slots into a single chained MTP draft decode on Qwen 3.5 / Qwen3.8 27B with unified KV; default off),
 `LLAMA_SERVER_TOOL_SORTKEYS` (sort the keys of each tool's parameter schema before the chat template; default off),
 `LLAMA_SPEC_DGATE` (per-depth confidence stop rules for drafting; default off) and `LLAMA_SPEC_DGATE_LOG=<path>`
-(per-round drafting log; default off), `LLAMA_LOG_FEATURES=1` (print which speed features are on and why others are
-off; log only, default off), and `--keep-warm SECONDS` (`LLAMA_ARG_KEEP_WARM`; keep the GPU clocks up for that long
+(per-round drafting log; default off), `LLAMA_LOG_FEATURES=0` (hide the startup "features" block that says which speed features are on and
+why others are off, plus the one-line warnings for feature env vars that cannot fire in this config; log only, default on), and `--keep-warm SECONDS` (`LLAMA_ARG_KEEP_WARM`; keep the GPU clocks up for that long
 after the last request; default 0 = off). Card-to-card P2P (`GGML_CUDA_AR_P2P`) stays opt-in; see [p2p-unlock.md](p2p-unlock.md).
 
 ## Docker (Linux)

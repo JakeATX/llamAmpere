@@ -1,4 +1,5 @@
-// fork (FEATLOG): startup feature status block + FEATURE-WHY-NOT lines (see feature-status.h)
+// fork (FEATLOG): startup feature status block + FEATURE-WHY-NOT lines (see feature-status.h); on by default,
+// LLAMA_LOG_FEATURES=0 silences it
 
 #include "feature-status.h"
 
@@ -103,6 +104,11 @@ long long env_ll(const char * name, long long def) {
 }
 
 } // namespace
+
+bool common_feature_status_enabled() {
+    const char * v = getenv("LLAMA_LOG_FEATURES");
+    return !(v && (strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "false") == 0 || strcmp(v, "no") == 0));
+}
 
 common_feature_census common_feature_read_census(const std::string & path) {
     common_feature_census c;
@@ -225,6 +231,36 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
         row(off ? "OFF" : "AUTO", "MoE cache", off ? "LLAMA_MOE_CACHE_AUTO=0" :
             "engages only when experts stay in host RAM; see the [moe-cache] lines");
     }
+    // card preset: which defaults it set (the --flag list the preset added; flags the user gave themselves are not in it)
+    {
+        if (params.card_preset.empty()) {
+            row("OFF", "preset", "no --preset: engine / arch-table defaults");
+        } else {
+            std::string f = params.card_preset_flags;
+            const size_t b = f.find_first_not_of(' ');
+            f = b == std::string::npos ? "" : f.substr(b);
+            row("ON", "preset", string_format("%s%s%s%s; defaults it set: %s", params.card_preset.c_str(),
+                params.card_preset_headless ? ", headless" : "", params.card_preset_kv_default ? "" : ", KV type from user",
+                params.card_preset_ctx_default ? ", ctx from preset" : ", ctx from user", f.empty() ? "none (all given explicitly)" : f.c_str()));
+        }
+    }
+    // prompt cache tiers: RAM (--cache-ram) and disk (--no-cache-disk / --cache-disk-mib)
+    {
+        std::string ram;
+        if (params.cache_ram_mib == 0) {
+            ram = "RAM tier off (--cache-ram 0)";
+        } else if (params.cache_ram_mib == COMMON_CACHE_RAM_AUTO) {
+            ram = "RAM tier auto-sized from host RAM at server start";
+        } else if (params.cache_ram_mib < 0) {
+            ram = "RAM tier half of the free host RAM";
+        } else {
+            ram = string_format("RAM tier %d MiB", params.cache_ram_mib);
+        }
+        const bool disk = params.cache_disk && params.cache_disk_mib != 0;
+        row(params.cache_ram_mib == 0 && !disk ? "OFF" : "ON", "prompt cache", ram + "; " +
+            (disk ? (params.cache_disk_mib < 0 ? std::string("disk tier unlimited") : string_format("disk tier %d MiB", params.cache_disk_mib)) :
+                    std::string("disk tier off")));
+    }
     // MTP / draft model
     {
         std::string types;
@@ -234,6 +270,12 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
             }
         }
         row(types.empty() ? "OFF" : "ON", "MTP/draft", types.empty() ? "no drafter (--spec-type)" : types);
+        if (!types.empty()) {
+            const auto & sp = params.sampling;
+            row(sp.spec_lossy ? "ON" : "OFF", "mode bias", sp.spec_lossy ?
+                string_format("mode-biased accept, kappa %.2f%s", sp.spec_mb_kappa, sp.spec_lossy_explicit ? " (--spec-mb-mtp)" : " (MTP/DSpark default; --no-spec-mb-mtp = exact)") :
+                std::string(sp.spec_lossy_explicit ? "exact accept (--no-spec-mb-mtp)" : "exact accept"));
+        }
     }
     // LSA (latent sparse attention): same mode parse as src/llama-lsa.cpp llama_lsa_cfg(); oracle/mass run mapless
     {
@@ -267,8 +309,7 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
 
 void common_feature_status_report(const common_params & params, const llama_model * model, const llama_context * ctx) {
     static bool done = false;
-    const char * flag = getenv("LLAMA_LOG_FEATURES");
-    if (done || !flag || strcmp(flag, "1") != 0 || !model || !ctx) {
+    if (done || !common_feature_status_enabled() || !model || !ctx) {
         return;
     }
     done = true;
@@ -287,7 +328,7 @@ void common_feature_status_report(const common_params & params, const llama_mode
             weights += ", experts " + top_types(wc, true);
         }
     }
-    LOG_WRN("features (LLAMA_LOG_FEATURES=1; per-arch switches: see the engaged path block; weights: %s):\n", weights.c_str());
+    LOG_WRN("features (LLAMA_LOG_FEATURES=0 hides this; per-arch switches: see the engaged path block; weights: %s):\n", weights.c_str());
     for (const auto & r : ev.rows) {
         LOG_WRN("%s\n", r.c_str());
     }
