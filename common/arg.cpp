@@ -3751,6 +3751,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_GPU_TOKENS"));
     add_opt(common_arg(
+        {"--kv-tier"}, "auto|on|off",
+        "Dynamic Tiered KV cache for SJ-KVaRN: 'auto' (default) keeps standard all-VRAM KV when the requested context "
+        "fits in GPU memory and automatically enables tiered VRAM+host-RAM spillover only when the requested context "
+        "exceeds available VRAM (or a sub-context GPU KV ceiling is active); 'on' forces tiered VMM KV even when context "
+        "fits; 'off' disables dynamic tiered KV",
+        [](common_params & params, const std::string & value) {
+            std::string v = value;
+            for (char & ch : v) {
+                ch = (char) std::tolower(static_cast<unsigned char>(ch));
+            }
+            if (v == "auto") {
+                params.kv_tier_mode = 0;
+            } else if (v == "on" || v == "1" || v == "true" || v == "force") {
+                params.kv_tier_mode = 1;
+            } else if (v == "off" || v == "0" || v == "false") {
+                params.kv_tier_mode = 2;
+            } else {
+                throw std::invalid_argument("invalid --kv-tier mode (expected auto, on, or off)");
+            }
+        }
+    ).set_env("LLAMA_ARG_KV_TIER"));
+    add_opt(common_arg(
         {"--sjkvarn-transform"}, "FILE|URL",
         "SJ-KVaRN cache: per-layer, per-KV-head K/V transform file (SJWU format, calibrated for one model) applied in place "
         "of the Hadamard on the layers it lists; an http(s) URL is downloaded to the cache; disables the fused write "

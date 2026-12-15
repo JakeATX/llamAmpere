@@ -2546,7 +2546,7 @@ static void test_cuda_kv_cache_state_restore(const cuda_tier_procs &) {
         return;
     }
 
-    auto make_ctx = [&](uint32_t n_ctx, uint32_t n_seq_max, bool unified, uint32_t tail_max = 0) -> llama_context * {
+    auto make_ctx = [&](uint32_t n_ctx, uint32_t n_seq_max, bool unified, uint32_t tail_max = 0, int32_t kv_tier_mode = 1) -> llama_context * {
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx                 = n_ctx;
         cp.n_batch               = 256;
@@ -2554,6 +2554,7 @@ static void test_cuda_kv_cache_state_restore(const cuda_tier_procs &) {
         cp.n_seq_max             = n_seq_max;
         cp.n_parallel            = n_seq_max;
         cp.kv_unified            = unified;
+        cp.kv_tier_mode          = kv_tier_mode;
         cp.flash_attn_type       = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         cp.sj_kvarn_bits_k       = 4;
         cp.sj_kvarn_bits_v       = 4;
@@ -2564,6 +2565,24 @@ static void test_cuda_kv_cache_state_restore(const cuda_tier_procs &) {
         cp.sj_kvarn_sink_type    = GGML_TYPE_F16;
         return llama_init_from_model(model, cp);
     };
+
+    // 0. Auto-only-when-needed GPU proof: tiny 4K KV cache fits cleanly in VRAM -> --kv-tier auto & off MUST stay inactive!
+    {
+        llama_context * auto_ctx = make_ctx(4096, 1, false, 0, /*kv_tier_mode=*/0);
+        CHECK(auto_ctx != nullptr);
+        if (auto_ctx) {
+            auto * kv_auto = dynamic_cast<llama_kv_cache *>(llama_get_memory(auto_ctx));
+            CHECK(kv_auto != nullptr && !kv_auto->get_kv_tier().active());
+            llama_free(auto_ctx);
+        }
+        llama_context * off_ctx = make_ctx(4096, 1, false, 0, /*kv_tier_mode=*/2);
+        CHECK(off_ctx != nullptr);
+        if (off_ctx) {
+            auto * kv_off = dynamic_cast<llama_kv_cache *>(llama_get_memory(off_ctx));
+            CHECK(kv_off != nullptr && !kv_off->get_kv_tier().active());
+            llama_free(off_ctx);
+        }
+    }
 
     // 1. Non-paged save/restore crossing explicit ceiling (6 sealed groups restored into 4-group ceiling cache;
     //    floor 128 + sink 128 + tail 256 = 512 == 4*128 ceiling -> feasible!)
@@ -3342,6 +3361,356 @@ static void test_ub_headroom_and_stage1_priority() {
     printf("    PASS: test_ub_headroom_and_stage1_priority\n");
 }
 
+static void test_issue230_headless_and_explicit_full_gpu_kv() {
+    printf("[A8] Issue #230: headless auto-detect, explicit --kv-gpu-tokens >= n_ctx, and tight-margin 12 GB calibration\n");
+
+    // 1. Headless env override vs auto-detection helper
+    CHECK(llama_kv_tier_resolve_headless(nullptr, true)  == true);
+    CHECK(llama_kv_tier_resolve_headless(nullptr, false) == false);
+    CHECK(llama_kv_tier_resolve_headless("",      true)  == true);
+    CHECK(llama_kv_tier_resolve_headless("0",     true)  == false);
+    CHECK(llama_kv_tier_resolve_headless("1",     false) == true);
+
+    // 2. Exact Issue #230 2x RTX 3060 12 GB headless scenario (11,960 MiB total, 1,202 MiB free/card, 674 MiB full 262K KV):
+    {
+        auto in = make_base_in(11960, 1202, 262144, /*headless=*/true);
+        in.baseline_free_bytes      = 1202 * MiB;
+        in.reserve_bytes            = 500 * MiB;
+        in.unit_cells               = 4;
+        in.record_cells             = 128;
+        in.total_records            = 2043;
+        in.n_sealed_records         = 0;
+        in.record_bytes_total       = 346112;
+        in.unit_slot_bytes_total    = 10816;
+        in.keep_floor_cells         = 8192;
+        in.keep_cur_cells           = 8192;
+        in.vmm_mapped_bytes         = 64 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_NONE);
+        CHECK(out.eff_reserve_bytes == 500 * MiB);
+
+        in.free_vram_bytes  = 950 * MiB;
+        in.n_sealed_records = 496;
+        in.vmm_mapped_bytes = 170 * MiB;
+        auto out_pf = llama_kv_tier_step(in);
+        CHECK(out_pf.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out_pf.action == LLAMA_KV_TIER_ACT_NONE);
+    }
+
+    // 3. Explicit --kv-gpu-tokens >= n_ctx (explicit_full_gpu_kv = true), even when headless=false:
+    {
+        auto in = make_base_in(11960, 1202, 262144, /*headless=*/false);
+        in.baseline_free_bytes      = 1202 * MiB;
+        in.reserve_bytes            = 1024 * MiB;
+        in.explicit_full_gpu_kv     = true;
+        in.unit_cells               = 4;
+        in.record_cells             = 128;
+        in.total_records            = 2043;
+        in.n_sealed_records         = 0;
+        in.record_bytes_total       = 346112;
+        in.unit_slot_bytes_total    = 10816;
+        in.keep_floor_cells         = 8192;
+        in.keep_cur_cells           = 8192;
+        in.vmm_mapped_bytes         = 64 * MiB;
+        auto out_boot = llama_kv_tier_step(in);
+        CHECK(out_boot.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out_boot.action == LLAMA_KV_TIER_ACT_NONE);
+        CHECK(out_boot.eff_reserve_bytes == 320 * MiB);
+
+        in.free_vram_bytes  = 500 * MiB;
+        in.n_sealed_records = 496;
+        in.vmm_mapped_bytes = 170 * MiB;
+        auto out_mid = llama_kv_tier_step(in);
+        CHECK(out_mid.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out_mid.action == LLAMA_KV_TIER_ACT_NONE);
+
+        in.free_vram_bytes  = 300 * MiB;
+        in.vmm_mapped_bytes = 512 * MiB;
+        auto out_oom = llama_kv_tier_step(in);
+        CHECK(out_oom.next_stage == LLAMA_KV_TIER_STAGE2_CUTOVER);
+        CHECK(out_oom.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+    }
+
+    // 4. Explicit hot_ceiling covering full context:
+    {
+        auto in = make_base_in(11960, 900, 262144, /*headless=*/false);
+        in.baseline_free_bytes      = 1202 * MiB;
+        in.reserve_bytes            = 1024 * MiB;
+        in.has_hot_ceiling          = true;
+        in.hot_ceiling_cells        = 262144;
+        in.unit_cells               = 4;
+        in.record_cells             = 128;
+        in.total_records            = 2043;
+        in.n_sealed_records         = 496;
+        in.record_bytes_total       = 346112;
+        in.unit_slot_bytes_total    = 10816;
+        in.keep_floor_cells         = 8192;
+        in.keep_cur_cells           = 8192;
+        in.vmm_mapped_bytes         = 170 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_NONE);
+        CHECK(out.eff_reserve_bytes == 320 * MiB);
+    }
+
+    // 5. Tight-margin boot without --kv-gpu-tokens and without headless=true:
+    {
+        auto in = make_base_in(11960, 1202, 262144, /*headless=*/false);
+        in.baseline_free_bytes      = 1202 * MiB;
+        in.reserve_bytes            = 1024 * MiB;
+        in.hysteresis_bytes         = 256 * MiB;
+        in.unit_cells               = 4;
+        in.record_cells             = 128;
+        in.total_records            = 2043;
+        in.n_sealed_records         = 0;
+        in.record_bytes_total       = 346112;
+        in.unit_slot_bytes_total    = 10816;
+        in.keep_floor_cells         = 8192;
+        in.keep_cur_cells           = 8192;
+        in.vmm_mapped_bytes         = 64 * MiB;
+        auto out_boot = llama_kv_tier_step(in);
+        CHECK(out_boot.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out_boot.action == LLAMA_KV_TIER_ACT_NONE);
+        CHECK(out_boot.eff_reserve_bytes == 690 * MiB);
+
+        in.stage                = LLAMA_KV_TIER_STAGE3_HYBRID;
+        in.free_vram_bytes      = 850 * MiB;
+        in.current_active_slots = 16438;
+        in.vmm_mapped_bytes     = 200 * MiB;
+        auto out_s3 = llama_kv_tier_step(in);
+        CHECK(out_s3.target_hot_units == 0);
+        CHECK(!out_s3.budget_infeasible);
+
+        llama_kv_tier_ub_headroom_in uin;
+        uin.stage               = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+        uin.headless            = false;
+        uin.total_vram_bytes    = 11960 * MiB;
+        uin.baseline_free_bytes = 1202 * MiB;
+        uin.reserve_bytes       = 1024 * MiB;
+        uin.hysteresis_bytes    = 256 * MiB;
+        uin.total_records       = 2043;
+        uin.record_cells        = 128;
+        uin.record_bytes_total  = 346112;
+        const auto uout = llama_kv_tier_ub_headroom(uin);
+        CHECK(uout.eff_reserve_bytes == out_boot.eff_reserve_bytes);
+    }
+
+    printf("    PASS: test_issue230_headless_and_explicit_full_gpu_kv\n");
+}
+
+static void test_gh233_win_ram_floor_and_soft_ceiling() {
+    printf("[A9] GH #233: Windows mmap WorkingSet RAM avail, 32 GB scaled floor, auto-needed gate, and soft vs explicit ceiling\n");
+
+    // 1. Windows host RAM availability helper (mirrors Linux MemAvailable semantics):
+    {
+        const int64_t a_win = llama_kv_tier_win_avail_bytes(
+                32ull * GiB, 3ull * GiB, 24ull * GiB, 19ull * GiB, 3ull * GiB, 0ull);
+        CHECK(a_win == 19 * GiB);
+        const int64_t a_nommap = llama_kv_tier_win_avail_bytes(
+                32ull * GiB, 3ull * GiB, 24ull * GiB, 18ull * GiB, 18ull * GiB, 0ull);
+        CHECK(a_nommap == 3 * GiB);
+        const int64_t a_mlock = llama_kv_tier_win_avail_bytes(
+                32ull * GiB, 3ull * GiB, 24ull * GiB, 19ull * GiB, 3ull * GiB, 14ull * GiB);
+        CHECK(a_mlock == 5 * GiB);
+        const int64_t a_pf = llama_kv_tier_win_avail_bytes(
+                32ull * GiB, 3ull * GiB, 4ull * GiB, 19ull * GiB, 3ull * GiB, 0ull);
+        CHECK(a_pf == 4 * GiB);
+        const int64_t a_pf0 = llama_kv_tier_win_avail_bytes(
+                32ull * GiB, 3ull * GiB, 0ull, 19ull * GiB, 3ull * GiB, 0ull);
+        CHECK(a_pf0 == 0);
+    }
+
+    // 2. Total-RAM-aware default host RAM floor:
+    {
+        CHECK(llama_kv_tier_default_host_floor_mib(-1)         == 5120);
+        CHECK(llama_kv_tier_default_host_floor_mib(89 * GiB)   == 5120);
+        CHECK(llama_kv_tier_default_host_floor_mib(64 * GiB)   == 5120);
+        CHECK(llama_kv_tier_default_host_floor_mib(47 * GiB)   == 5120);
+        CHECK(llama_kv_tier_default_host_floor_mib(32 * GiB)   == 2048);
+        CHECK(llama_kv_tier_default_host_floor_mib(24 * GiB)   == 1536);
+        CHECK(llama_kv_tier_default_host_floor_mib(16 * GiB)   == 1536);
+    }
+
+    // 3. LLAMA_KV_TIER=auto engagement gate:
+    {
+        CHECK(!llama_kv_tier_auto_needed(2200 * MiB, 9000 * MiB, 0, 24576 * MiB, 1024 * MiB, 256 * MiB, false, false));
+        CHECK( llama_kv_tier_auto_needed(16000 * MiB, 9000 * MiB, 0, 24576 * MiB, 1024 * MiB, 256 * MiB, false, false));
+        CHECK( llama_kv_tier_auto_needed(12000 * MiB, 23000 * MiB, 15000 * MiB, 24576 * MiB, 1024 * MiB, 256 * MiB, false, false));
+        CHECK( llama_kv_tier_auto_needed(1348 * MiB, 7000 * MiB, 0, 12288 * MiB, 1024 * MiB, 256 * MiB, false, true));
+        CHECK(!llama_kv_tier_auto_needed(160 * MiB, 6000 * MiB, 0, 12288 * MiB, 1024 * MiB, 256 * MiB, false, false));
+        CHECK(!llama_kv_tier_auto_needed(15 * MiB, 1350 * MiB, 0, 12288 * MiB, 1024 * MiB, 256 * MiB, false, false));
+    }
+
+    // 4. Exact GH #233 12 GB RTX 3080 + 32 GB DDR5 + Qwen4-35B-A3B -c 262144 scenario:
+    {
+        const int64_t floor_32g = llama_kv_tier_default_host_floor_mib(32 * GiB) * MiB;
+        llama_kv_tier_step_in in = make_base_in(12288, 1326, 262144, /*headless=*/false);
+        in.unit_cells                = 4;
+        in.record_cells              = 128;
+        in.total_records             = 2010;
+        in.n_sealed_records          = 217;
+        in.next_needed_records       = 219;
+        in.record_bytes_total        = 10 * 2 * int64_t(ggml_sj_kvarn_rec_bytes(256, 128, 4, 4));
+        in.unit_slot_bytes_total     = 10 * 2 * 1048;
+        in.fixed_meta_bytes_total    = 10 * in.total_records * (2 * 1536 + 32 * 16);
+        in.vmm_page_rounding_bytes   = 10 * 2 * MiB;
+        in.cutover_peak_extra_bytes  = in.fixed_meta_bytes_total;
+        in.vmm_mapped_bytes          = 160 * MiB;
+        in.sinks_cells               = 128;
+        in.window_cells              = 4864;
+        in.keep_floor_cells          = 8192;
+        in.keep_cur_cells            = 2048;
+        in.hot_ceiling_cells         = 27776;
+        in.has_hot_ceiling           = true;
+        in.hot_ceiling_explicit      = false;
+        in.host_floor_bytes          = floor_32g;
+        in.host_avail_bytes          = 4096 * MiB;
+        auto out_32k = llama_kv_tier_step(in);
+        CHECK(out_32k.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!out_32k.host_ram_vetoed);
+        CHECK(out_32k.target_hot_cells >= 13184 && out_32k.target_hot_cells <= 27776);
+        CHECK(out_32k.why.find("auto ceiling") != std::string::npos);
+
+        in.n_sealed_records    = 1024;
+        in.next_needed_records = 1028;
+        auto out_128k = llama_kv_tier_step(in);
+        CHECK(out_128k.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(!out_128k.host_ram_vetoed);
+
+        in.host_avail_bytes = 2560 * MiB;
+        auto out_veto = llama_kv_tier_step(in);
+        CHECK(out_veto.action == LLAMA_KV_TIER_ACT_HOST_RAM_VETO);
+        CHECK(out_veto.host_ram_vetoed);
+
+        CHECK( llama_kv_tier_stage1_growth_allowed(219, 128, 27776, 20 * MiB, 300 * MiB, /*enforce_ceiling=*/false));
+        CHECK(!llama_kv_tier_stage1_growth_allowed(219, 128, 27776, 20 * MiB, 300 * MiB, /*enforce_ceiling=*/true));
+        CHECK(!llama_kv_tier_stage1_growth_allowed(219, 128, 27776, 400 * MiB, 300 * MiB, /*enforce_ceiling=*/false));
+    }
+
+    printf("    PASS: test_gh233_win_ram_floor_and_soft_ceiling\n");
+}
+
+static void test_bugbash_auto_engage_windows_and_debounce() {
+    printf("[A10] Bug-bash: auto-engage VRAM rule, --kv-tier mode, WDDM shrink debounce, and overflow guard\n");
+
+    // 1. Per-context --kv-tier mode resolution overrides env cleanly:
+    {
+        bool en = false, exp_on = false, force = false;
+        llama_kv_tier_resolve_mode(/*ctx_mode=*/2, "on", true, en, exp_on, force);
+        CHECK(!en && !exp_on && !force);
+
+        llama_kv_tier_resolve_mode(/*ctx_mode=*/1, "off", false, en, exp_on, force);
+        CHECK(en && exp_on && force);
+
+        llama_kv_tier_resolve_mode(/*ctx_mode=*/0, "off", false, en, exp_on, force);
+        CHECK(en && exp_on && !force);
+
+        llama_kv_tier_resolve_mode(/*ctx_mode=*/-1, "off", true, en, exp_on, force);
+        CHECK(!en && !exp_on && !force);
+
+        llama_kv_tier_resolve_mode(/*ctx_mode=*/-1, nullptr, true, en, exp_on, force);
+        CHECK(en && !exp_on && !force);
+    }
+
+    // 2. Default auto-engage rule:
+    {
+        CHECK(!llama_kv_tier_auto_needs_tier(1100 * MiB, 7 * GiB, 1 * GiB, 1 * GiB, /*sub_ctx=*/false));
+        CHECK( llama_kv_tier_auto_needs_tier(5500 * MiB, 7 * GiB, 1 * GiB, 1 * GiB, /*sub_ctx=*/false));
+        CHECK(!llama_kv_tier_auto_needs_tier(1800 * MiB, 7800 * MiB, 1024 * MiB, 768 * MiB, /*sub_ctx=*/false));
+        CHECK( llama_kv_tier_auto_needs_tier(6800 * MiB, 7800 * MiB, 1024 * MiB, 768 * MiB, /*sub_ctx=*/false));
+        CHECK(!llama_kv_tier_auto_needs_tier(3500 * MiB, 5000 * MiB, 500 * MiB, 768 * MiB, /*sub_ctx=*/false));
+        CHECK( llama_kv_tier_auto_needs_tier(500 * MiB, 12 * GiB, 1024 * MiB, 768 * MiB, /*sub_ctx=*/true));
+    }
+
+    // 3. Stage 3 WDDM jitter debounce:
+    {
+        uint32_t streak = 0;
+        const int64_t res = 1024 * MiB;
+        CHECK(!llama_kv_tier_stage3_should_shrink(res - 64 * MiB, res, streak));
+        CHECK(streak == 1u);
+        CHECK(!llama_kv_tier_stage3_should_shrink(res + 32 * MiB, res, streak));
+        CHECK(streak == 0u);
+        CHECK(!llama_kv_tier_stage3_should_shrink(res - 80 * MiB, res, streak));
+        CHECK(streak == 1u);
+        CHECK(llama_kv_tier_stage3_should_shrink(res - 80 * MiB, res, streak));
+        CHECK(streak == 0u);
+        CHECK(llama_kv_tier_stage3_should_shrink(res - 300 * MiB, res, streak));
+        CHECK(streak == 0u);
+    }
+
+    // 4. Overflow guard on sealed_bytes inside llama_kv_tier_step():
+    {
+        llama_kv_tier_step_in in{};
+        in.stage               = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+        in.total_vram_bytes    = 24 * GiB;
+        in.free_vram_bytes     = 10 * GiB;
+        in.baseline_free_bytes = 10 * GiB;
+        in.host_avail_bytes    = 32 * GiB;
+        in.record_bytes_total  = INT64_MAX / 4;
+        in.n_sealed_records    = 100;
+        in.total_records       = 100;
+        in.n_layers            = 8;
+        const auto out = llama_kv_tier_step(in);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_NONE || out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER ||
+              out.action == LLAMA_KV_TIER_ACT_HOST_RAM_VETO);
+    }
+
+    printf("    PASS: test_bugbash_auto_engage_windows_and_debounce\n");
+}
+
+static void test_cuda_gh233_soft_vs_explicit_ceiling(const cuda_tier_procs & p) {
+    printf("[B9] GH #233 CUDA runtime: auto soft ceiling relaxes on host RAM veto, explicit ceiling stays hard\n");
+    constexpr uint32_t n_records = 320;
+    const uint32_t heads = 2;
+    const size_t stride = ggml_sj_kvarn_rec_bytes(256, 128, 4, 4) * heads;
+    const llama_kv_tier_spec spec = llama_kv_tier_spec_qsa(heads, stride);
+
+    ggml_backend_buffer_type_t buft = p.get_buft(p.dev, &spec);
+    CHECK(buft != nullptr);
+    ggml_init_params gip = { ggml_tensor_overhead() * 8, nullptr, true };
+    ggml_context * ctx = ggml_init(gip);
+    ggml_tensor * t0 = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(n_records) * int64_t(stride));
+    ggml_tensor * t1 = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(n_records) * int64_t(stride));
+    (void) t0; (void) t1;
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    CHECK(buf != nullptr);
+
+    // Case 1: Auto/soft ceiling = 217 groups (27,776 cells) + injected host RAM veto (1 GiB avail < floor):
+    {
+        llama_kv_tier_runtime rt;
+        CHECK(rt.attach(p.dev, buf, spec, /*n_layers=*/2, n_records, /*initial_groups=*/128,
+                /*hot_ceiling_cells=*/27776, /*has_hot_ceiling=*/true,
+                /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864,
+                llama_kv_tier_ceiling_kind::auto_soft));
+        CHECK(rt.planned_deferred_host_bytes() == size_t(n_records) * stride * 2u);
+        rt.set_test_overrides(27776, 8192, /*host_avail_override=*/1 * GiB, /*ceiling_explicit=*/false);
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 32322, 217, 219, 1, 2048, 128, 4864));
+        CHECK(!rt.any_hybrid());
+        CHECK(rt.get_entries()[0].mapped_groups == 219);
+        CHECK(rt.ensure_groups(256));
+        CHECK(rt.get_entries()[0].mapped_groups == 256);
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 36000, 256, 256, 1, 2048, 128, 4864));
+        CHECK(rt.reset(128));
+    }
+
+    // Case 2: Explicit --kv-gpu-tokens ceiling = 217 groups (27,776 cells) + injected host RAM veto:
+    {
+        llama_kv_tier_runtime rt;
+        CHECK(rt.attach(p.dev, buf, spec, /*n_layers=*/2, n_records, /*initial_groups=*/128,
+                /*hot_ceiling_cells=*/27776, /*has_hot_ceiling=*/true,
+                /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864,
+                llama_kv_tier_ceiling_kind::user_explicit));
+        rt.set_test_overrides(27776, 8192, /*host_avail_override=*/1 * GiB, /*ceiling_explicit=*/true);
+        CHECK(!rt.evaluate(int64_t(n_records) * 128, 32322, 217, 219, 1, 2048, 128, 4864));
+        CHECK(rt.reset(128));
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    printf("    PASS: test_cuda_gh233_soft_vs_explicit_ceiling\n");
+}
+
 int main() {
     test_vram_band_and_hard_caps();
     test_stage1_triggers_and_hysteresis();
@@ -3350,6 +3719,9 @@ int main() {
     test_stage2_quanta_stage3_protect_and_reset();
     test_default_on_and_qsa_floor();
     test_ub_headroom_and_stage1_priority();
+    test_issue230_headless_and_explicit_full_gpu_kv();
+    test_gh233_win_ram_floor_and_soft_ceiling();
+    test_bugbash_auto_engage_windows_and_debounce();
 
     cuda_tier_procs procs{};
     const proc_load_status lstat = load_cuda_tier_procs(procs);
@@ -3363,6 +3735,7 @@ int main() {
         test_cuda_ceiling_lifecycle(procs);
         test_cuda_kv_cache_state_restore(procs);
         test_cuda_chunked_64m_boundary(procs);
+        test_cuda_gh233_soft_vs_explicit_ceiling(procs);
     } else if (lstat == proc_load_status::MISSING_PROCS) {
         fprintf(stderr, "FAIL: CUDA VMM device present (%s) but required kv-tier proc registrations are missing!\n",
                 procs.dev ? ggml_backend_dev_name(procs.dev) : "unknown");

@@ -1070,6 +1070,8 @@ const bool llama_mmap::SUPPORTED  = false;
 
 // llama_mlock
 
+static std::atomic<size_t> g_llama_mlock_total_bytes{0};
+
 struct llama_mlock::impl {
 #ifdef _POSIX_MEMLOCK_RANGE
     static size_t lock_granularity() {
@@ -1172,6 +1174,12 @@ struct llama_mlock::impl {
 
     impl() : addr(NULL), size(0), failed_already(false) {}
 
+    ~impl() {
+        if (size > 0) {
+            g_llama_mlock_total_bytes.fetch_sub(size, std::memory_order_relaxed);
+        }
+    }
+
     void init(void * ptr) {
         GGML_ASSERT(addr == NULL && size == 0);
         addr = ptr;
@@ -1190,8 +1198,10 @@ struct llama_mlock::impl {
         }
         target_size = (target_size + granularity - 1) & ~(granularity - 1);
         if (target_size > size) {
-            if (raw_lock((uint8_t *) addr + size, target_size - size)) {
+            const size_t delta = target_size - size;
+            if (raw_lock((uint8_t *) addr + size, delta)) {
                 size = target_size;
+                g_llama_mlock_total_bytes.fetch_add(delta, std::memory_order_relaxed);
             } else {
                 failed_already = true;
             }
@@ -1210,6 +1220,7 @@ llama_mlock::~llama_mlock() = default;
 void llama_mlock::init(void * ptr) { pimpl->init(ptr); }
 void llama_mlock::grow_to(size_t target_size) { pimpl->grow_to(target_size); }
 size_t llama_mlock::locked_size() const { return pimpl->size; }
+size_t llama_mlock::total_locked_bytes() { return g_llama_mlock_total_bytes.load(std::memory_order_relaxed); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mlock::SUPPORTED = true;

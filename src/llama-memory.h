@@ -73,6 +73,7 @@ struct llama_sj_kvarn_config {
     uint32_t ring_ubatch = 0; // fork (UBLOAN): 0 = n_ubatch; else the ring/window rows at boot (llama-kv-ubloan.cpp)
     bool     elastic_mu_owner = false; // fork (ELASTICMEM): target LLAMA_CONTEXT_TYPE_DEFAULT with n_parallel > 1
     bool     resident_cells_explicit = false; // fork: --kv-gpu-tokens was set explicitly (0 = GPU-only contract)
+    int32_t  kv_tier_mode = -1; // fork: --kv-tier (-1 = read LLAMA_KV_TIER env, 0 = auto, 1 = on, 2 = off)
 
     bool enabled() const { return bits_k > 0 && bits_v > 0; }
 };

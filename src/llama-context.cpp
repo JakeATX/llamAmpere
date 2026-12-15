@@ -2542,6 +2542,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         params_mem.sj_kvarn.elastic_mu_owner =
                 cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr && cparams.n_parallel > 1;
         params_mem.sj_kvarn.resident_cells_explicit = params.kv_gpu_tokens_explicit;
+        params_mem.sj_kvarn.kv_tier_mode            = params.kv_tier_mode;
         memory.reset(model.create_memory(params_mem, cparams));
         if (!model.no_alloc()) {
             if (auto * mem_recr = llama_fold_mem_recr(memory.get())) {
@@ -19506,6 +19507,7 @@ llama_context_params llama_context_default_params() {
         /*.n_parallel                  =*/ 0,
         /*.fit_margin_free_mib         =*/ 0,
         /*.dspine_pipe_mode            =*/ -1,
+        /*.kv_tier_mode                =*/ -1,
         /*.kv_gpu_tokens_explicit      =*/ false,
     };
 
@@ -21167,6 +21169,14 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     }
 
     return ctx->get_memory();
+}
+
+uint64_t llama_kv_tier_planned_host_bytes(const struct llama_context * ctx) {
+    if (!ctx) {
+        return 0;
+    }
+    const auto * kv = llama_sj_kvarn_cache(ctx->get_memory());
+    return (kv && kv->kv_tier_on()) ? uint64_t(kv->kv_tier_planned_host_bytes()) : 0;
 }
 
 enum ggml_type llama_get_kv_cache_type_k(const struct llama_context * ctx) {

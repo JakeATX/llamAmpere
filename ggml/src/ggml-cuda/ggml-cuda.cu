@@ -27501,7 +27501,7 @@ static void * ggml_backend_cuda_kv_stream_runtime_new_for_device_impl(
         size_t page_bytes,
         size_t conversion_bytes,
         uint32_t resident_layer_count) {
-    if (dev == nullptr || dev->iface.get_name != ggml_backend_cuda_device_get_name) {
+    if (dev == nullptr || dev->iface.init_backend != ggml_backend_cuda_device_init_backend) {
         return nullptr;
     }
     auto * dev_ctx = static_cast<ggml_backend_cuda_device_context *>(dev->context);
@@ -28248,7 +28248,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     // fork (SURGE-cache, elastic KV): buffer type of a device, then map/unmap pages of one of its buffers
     if (strcmp(name, "ggml_backend_cuda_elastic_buffer_type") == 0) {
         return (void *) +[](ggml_backend_dev_t dev) -> ggml_backend_buffer_type_t {
-            if (dev == nullptr || dev->iface.get_name != ggml_backend_cuda_device_get_name) {
+            if (dev == nullptr || dev->iface.init_backend != ggml_backend_cuda_device_init_backend) {
                 return nullptr;
             }
             return ggml_backend_cuda_elastic_buffer_type(static_cast<ggml_backend_cuda_device_context *>(dev->context)->device);
@@ -28262,7 +28262,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_cow_buffer_type") == 0) {
         return (void *) +[](ggml_backend_dev_t dev) -> ggml_backend_buffer_type_t {
-            if (dev == nullptr || dev->iface.get_name != ggml_backend_cuda_device_get_name) {
+            if (dev == nullptr || dev->iface.init_backend != ggml_backend_cuda_device_init_backend) {
                 return nullptr;
             }
             return ggml_backend_cuda_elastic_buffer_type(static_cast<ggml_backend_cuda_device_context *>(dev->context)->device, true);
@@ -28310,7 +28310,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_phase_arena_new_for_device") == 0) {
         return (void *) +[](ggml_backend_dev_t dev, size_t size) -> void * {
-            if (dev == nullptr || dev->iface.get_name != ggml_backend_cuda_device_get_name) {
+            if (dev == nullptr || dev->iface.init_backend != ggml_backend_cuda_device_init_backend) {
                 return nullptr;
             }
             auto * dev_ctx = static_cast<ggml_backend_cuda_device_context *>(dev->context);

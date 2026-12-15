@@ -90,6 +90,8 @@ struct llama_mlock {
     void grow_to(size_t target_size);
     size_t locked_size() const;
 
+    static size_t total_locked_bytes();
+
     static const bool SUPPORTED;
 
 private:

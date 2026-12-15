@@ -2783,6 +2783,23 @@ static void test(void) {
             // Default ON when unset
             assert(common_speculative_hybrid_ngram_max(&p.speculative) > 0);
         }
+        {
+            common_params p_def, p_auto, p_on, p_off, p_bad;
+            std::vector<std::string> a_def  = {"binary_name"};
+            std::vector<std::string> a_auto = {"binary_name", "--kv-tier", "auto"};
+            std::vector<std::string> a_on   = {"binary_name", "--kv-tier", "on"};
+            std::vector<std::string> a_off  = {"binary_name", "--kv-tier", "off"};
+            std::vector<std::string> a_bad  = {"binary_name", "--kv-tier", "invalid"};
+            assert(common_params_parse(a_def.size(),  list_str_to_char(a_def).data(),  p_def,  LLAMA_EXAMPLE_SERVER));
+            assert(p_def.kv_tier_mode == -1);
+            assert(common_params_parse(a_auto.size(), list_str_to_char(a_auto).data(), p_auto, LLAMA_EXAMPLE_SERVER));
+            assert(p_auto.kv_tier_mode == 0);
+            assert(common_params_parse(a_on.size(),   list_str_to_char(a_on).data(),   p_on,   LLAMA_EXAMPLE_SERVER));
+            assert(p_on.kv_tier_mode == 1);
+            assert(common_params_parse(a_off.size(),  list_str_to_char(a_off).data(),  p_off,  LLAMA_EXAMPLE_SERVER));
+            assert(p_off.kv_tier_mode == 2);
+            assert(!common_params_parse(a_bad.size(), list_str_to_char(a_bad).data(),  p_bad,  LLAMA_EXAMPLE_SERVER));
+        }
     }
 
     printf("test-arg-parser: test download functions\n\n");

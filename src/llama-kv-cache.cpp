@@ -642,19 +642,7 @@ llama_kv_cache::llama_kv_cache(
     constexpr int64_t resident_host_floor = 5ll << 30;
     int64_t resident_host_planned = 0;
     auto read_host_mem_avail = []() -> int64_t {
-        int64_t avail = -1;
-        if (FILE * f = fopen("/proc/meminfo", "r")) {
-            char line[256];
-            long long kb = 0;
-            while (fgets(line, sizeof(line), f)) {
-                if (sscanf(line, "MemAvailable: %lld kB", &kb) == 1) {
-                    avail = (int64_t) kb << 10;
-                    break;
-                }
-            }
-            fclose(f);
-        }
-        return avail;
+        return llama_kv_tier_host_mem_available();
     };
 
     // LLAMA_LSA_RESIDENT=auto: eligible bodies wait in one context per (device, layout) until the layer loop has sized the rest of
@@ -1075,6 +1063,178 @@ llama_kv_cache::llama_kv_cache(
         auto [ins, _] = sj_lazy_ctx_map.emplace(dev, std::move(ent));
         return ins->second.ctx.get();
     };
+
+    // Dynamic Tiered KV Cache (--kv-tier auto|on|off / LLAMA_KV_TIER):
+    // Resolve per-context mode (avoids Windows DLL env-cache hazards) and, under `auto`,
+    // check whether the full requested KV cache already fits cleanly in post-weights VRAM.
+    // Stay on standard all-VRAM KV whenever the full requested context fits without needing
+    // host spillover or a sub-context GPU KV ceiling.
+    bool kv_tier_enabled     = false;
+    bool kv_tier_explicit_on = false;
+    bool kv_tier_force_on    = false;
+    llama_kv_tier_resolve_mode(
+            sj_kvarn.kv_tier_mode, std::getenv("LLAMA_KV_TIER"),
+            llama_kv_tier_default_enabled(),
+            kv_tier_enabled, kv_tier_explicit_on, kv_tier_force_on);
+    if (sj_kvarn.kv_tier_mode < 0 && llama_kv_tier_effective_force_on() && kv_tier_enabled) {
+        kv_tier_force_on = true;
+    }
+    bool kv_tier_auto_engage = kv_tier_force_on;
+    if (kv_tier_enabled && !kv_tier_force_on && sj_kvarn.enabled() && offload && !other && !sj_kvarn_swa &&
+            !sj_kvarn.draft && sj_kvarn.group == 128 && llama_kv_tier_host_mem_available() >= 0) {
+        const auto & tc = llama_kv_tier_cfg();
+        const uint64_t full_ctx_cells_pre = uint64_t(kv_size) * uint64_t(sj_kvarn_shared_pool ? 1u : n_stream);
+        std::map<ggml_backend_dev_t, int64_t> full_kv_per_dev;
+        bool has_sub_ctx_ceiling = false;
+        bool any_eligible_gpu    = false;
+
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if (!hparams.has_kv(il) || (filter && !filter(il)) || (share && other && share(il) >= 0)) {
+                continue;
+            }
+            ggml_backend_dev_t body_dev = dev_override ? dev_override : model.dev_layer(il);
+            if (!body_dev) {
+                continue;
+            }
+            const uint32_t D = hparams.n_embd_head_k(il);
+            const bool edge = sj_kvarn.edge_layers > 0 && (il < sj_kvarn.edge_layers || il + sj_kvarn.edge_layers >= sj_kvarn_n_layers_model);
+            const bool noseal = sj_kvarn_noseal &&
+                    std::find(sj_kvarn_noseal_il.begin(), sj_kvarn_noseal_il.end(), (int32_t) il) != sj_kvarn_noseal_il.end();
+            const uint32_t bits_k    = edge ? sj_kvarn.edge_bits_k : sj_kvarn.bits_k;
+            const uint32_t bits_v    = edge ? sj_kvarn.edge_bits_v : sj_kvarn.bits_v;
+            const ggml_type btype    = edge ? sj_kvarn.edge_body_type : sj_kvarn.body_type;
+            const size_t rb = btype == GGML_TYPE_TURBO4_0
+                    ? 2u * sj_kvarn.group * ggml_row_size(GGML_TYPE_TURBO4_0, D)
+                    : ggml_sj_kvarn_rec_bytes(D, sj_kvarn.group, bits_k, bits_v);
+            const uint32_t full_hkv = hparams.n_head_kv(il);
+            uint32_t hkv_local = full_hkv;
+            auto it_pre = sjkv_pre_hkv_local.find(il);
+            if (it_pre != sjkv_pre_hkv_local.end() && it_pre->second > 0) {
+                hkv_local = it_pre->second;
+            }
+            const size_t ring_rows = size_t(sj_kvarn.sink + sj_kvarn_cap) * size_t(n_stream);
+            const size_t ring_bytes_local = ring_rows * (
+                    ggml_row_size(type_k, int64_t(hkv_local) * int64_t(D)) +
+                    ggml_row_size(type_v, int64_t(hkv_local) * int64_t(D)));
+            const size_t body_raw_local = noseal ? 0 : (size_t(sj_kvarn_n_groups) * rb * size_t(hkv_local));
+            const size_t body_bytes_local = body_raw_local > 0
+                    ? (((body_raw_local + (size_t(2) << 20) - 1) / (size_t(2) << 20)) * (size_t(2) << 20))
+                    : 0;
+
+            const bool is_qsa_layer = hparams.dsv4_compress_ratios[il] > 0;
+            const bool scalar44 = (bits_k == 4 && bits_v == 4 && btype == GGML_TYPE_F32);
+            const bool is_qsa = scalar44 && hparams.indexer_top_k > 0 && hparams.dsv4_compress_ratios[il] == 4;
+            if (!edge && !noseal && D == 256) {
+                const bool lowbit = !scalar44 && btype != GGML_TYPE_TURBO4_0 && (bits_k < 4 || bits_v < 4) && (rb % 16 == 0);
+                if (is_qsa || (!is_qsa_layer && (scalar44 || lowbit))) {
+                    any_eligible_gpu = true;
+                }
+                if (is_qsa && sj_kvarn.resident_cells > 0 && uint64_t(sj_kvarn.resident_cells) < full_ctx_cells_pre) {
+                    has_sub_ctx_ceiling = true;
+                }
+            }
+
+            const size_t n_meta = ggml_backend_meta_dev_n_devs(body_dev);
+            if (n_meta > 0) {
+                for (size_t d = 0; d < n_meta; ++d) {
+                    ggml_backend_dev_t sdev = ggml_backend_meta_dev_simple_dev(body_dev, d);
+                    if (sdev && ggml_backend_dev_type(sdev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        full_kv_per_dev[sdev] += int64_t(body_bytes_local + ring_bytes_local);
+                    }
+                }
+            } else if (ggml_backend_dev_type(body_dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                full_kv_per_dev[body_dev] += int64_t(body_bytes_local + ring_bytes_local);
+            }
+        }
+
+        if (any_eligible_gpu && !full_kv_per_dev.empty()) {
+            // During no_alloc fit dry runs, model weights have not yet been allocated on GPUs;
+            // subtract planned GPU weights from live dfree so auto-engage matches real load!
+            std::map<ggml_backend_dev_t, int64_t> unalloc_weights_per_dev;
+            if (ctxs_bufs.no_alloc || model.no_alloc()) {
+                for (const auto & [wbuft, wbytes] : model.memory_breakdown()) {
+                    if (wbytes == 0 || !wbuft || ggml_backend_buft_is_host(wbuft) || llama_buft_is_meta_host(wbuft)) {
+                        continue;
+                    }
+                    ggml_backend_dev_t wdev = ggml_backend_buft_get_device(wbuft);
+                    if (!wdev) {
+                        continue;
+                    }
+                    const size_t n_meta = ggml_backend_meta_dev_n_devs(wdev);
+                    if (n_meta > 0) {
+                        // For Meta buffer types, model.memory_breakdown() already returns the single-card max alloc size!
+                        const int64_t card_b = int64_t(wbytes);
+                        for (size_t d = 0; d < n_meta; ++d) {
+                            ggml_backend_dev_t sdev = ggml_backend_meta_dev_simple_dev(wdev, d);
+                            if (sdev && ggml_backend_dev_type(sdev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                                unalloc_weights_per_dev[sdev] += card_b;
+                            }
+                        }
+                    } else if (ggml_backend_dev_type(wdev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        unalloc_weights_per_dev[wdev] += int64_t(wbytes);
+                    }
+                }
+            }
+
+            const char * mmproj_env = std::getenv("LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB");
+            const int64_t mmproj_bytes = (mmproj_env && mmproj_env[0])
+                    ? int64_t(std::max(0.0, std::atof(mmproj_env)) * 1024.0 * 1024.0) : 0;
+
+            constexpr int64_t MiB = 1ll << 20;
+            ggml_backend_dev_t tight_dev = nullptr;
+            int64_t tight_kv_bytes = 0, tight_free_bytes = 0, tight_guard_bytes = 0;
+            for (const auto & [pdev, kv_b] : full_kv_per_dev) {
+                size_t dfree = 0, dtotal = 0;
+                ggml_backend_dev_memory(pdev, &dfree, &dtotal);
+                if (dtotal == 0) {
+                    continue;
+                }
+                const int64_t w_sub = unalloc_weights_per_dev.count(pdev) ? unalloc_weights_per_dev[pdev] : 0;
+                const int64_t free_after_w = std::max<int64_t>(0, int64_t(dfree) - w_sub);
+                int64_t hard_res = tc.reserve_mib << 20;
+                if (int64_t(dtotal) >= 20480ll * MiB && int64_t(dtotal) <= 26624ll * MiB) {
+                    hard_res = std::max<int64_t>(hard_res, std::max<int64_t>(0, int64_t(dtotal) - 23552ll * MiB));
+                } else {
+                    hard_res = std::max<int64_t>(hard_res, tc.headless ? (500ll * MiB) : (1024ll * MiB));
+                }
+                const int64_t base_slack = sj_kvarn.draft
+                        ? (128ll * MiB)
+                        : ((int64_t(dtotal) >= 16384ll * MiB) ? (1024ll * MiB) : (768ll * MiB));
+                const int64_t compute_slack = base_slack + (sj_kvarn.draft ? 0ll : mmproj_bytes);
+                if (llama_kv_tier_auto_needs_tier(kv_b, free_after_w, hard_res, compute_slack, has_sub_ctx_ceiling)) {
+                    kv_tier_auto_engage = true;
+                    tight_dev = pdev;
+                    tight_kv_bytes = kv_b;
+                    tight_free_bytes = free_after_w;
+                    tight_guard_bytes = hard_res + compute_slack;
+                    break;
+                }
+                if (!tight_dev || (kv_b + hard_res + compute_slack - free_after_w) > (tight_kv_bytes + tight_guard_bytes - tight_free_bytes)) {
+                    tight_dev = pdev;
+                    tight_kv_bytes = kv_b;
+                    tight_free_bytes = free_after_w;
+                    tight_guard_bytes = hard_res + compute_slack;
+                }
+            }
+            if (!ctxs_bufs.no_alloc && tight_dev != nullptr) {
+                if (kv_tier_auto_engage) {
+                    LLAMA_LOG_INFO("%s: [KV-TIER] auto-engaged on %s (%s: full KV %.1f MiB + reserve/compute %.1f MiB vs %.1f MiB free)\n",
+                            __func__, ggml_backend_dev_name(tight_dev),
+                            has_sub_ctx_ceiling ? "sub-context GPU KV ceiling" : "requested context exceeds VRAM",
+                            double(tight_kv_bytes) / (1024.0 * 1024.0),
+                            double(tight_guard_bytes) / (1024.0 * 1024.0),
+                            double(tight_free_bytes) / (1024.0 * 1024.0));
+                } else {
+                    LLAMA_LOG_INFO("%s: [KV-TIER] inactive (--kv-tier auto): full requested KV (%.1f MiB + %.1f MiB reserve/compute) fits in %.1f MiB free on %s; using standard all-VRAM KV\n",
+                            __func__,
+                            double(tight_kv_bytes) / (1024.0 * 1024.0),
+                            double(tight_guard_bytes) / (1024.0 * 1024.0),
+                            double(tight_free_bytes) / (1024.0 * 1024.0),
+                            ggml_backend_dev_name(tight_dev));
+                }
+            }
+        }
+    }
 
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -1770,7 +1930,9 @@ llama_kv_cache::llama_kv_cache(
                         __func__, il, before, lc.j3_first);
                 }
             }
-            // Dynamic Tiered KV Cache (LLAMA_KV_TIER=auto, default ON; kill switch: LLAMA_KV_TIER=off):
+            // Dynamic Tiered KV Cache (--kv-tier auto|on|off / LLAMA_KV_TIER):
+            // Under `auto`, engages ONLY when requested KV exceeds available post-weights VRAM
+            // (or a sub-context GPU KV ceiling is active); `--kv-tier on` forces it on; `--kv-tier off` disables it.
             // Starts in Stage 1 (full CUDA VMM, 0 pinned RAM, 0 tracking overhead), cuts over gracefully to
             // Stage 2/3 under VRAM pressure. Unifies QSA 4-cell, LSA 16-cell 4/4 strips, and LSA 128-cell low-bit
             // across single-GPU, multi-GPU layer-split, and 2-card -sm tensor Meta devices.
@@ -1779,8 +1941,8 @@ llama_kv_cache::llama_kv_cache(
                 const auto & lc = llama_lsa_cfg();
                 // H4: On platforms without a supported host RAM probe, skip automatic default-ON tiering so
                 // previous placement is preserved (force_on still allows testing fail-closed veto).
-                const bool host_probe_ok = tc.force_on || llama_kv_tier_host_mem_available() >= 0;
-                if (tc.enabled && host_probe_ok && offload && !other && !sj_kvarn_swa &&
+                const bool host_probe_ok = kv_tier_force_on || llama_kv_tier_host_mem_available() >= 0;
+                if (kv_tier_enabled && kv_tier_auto_engage && host_probe_ok && offload && !other && !sj_kvarn_swa &&
                         D == 256 && sj_kvarn.group == 128 && layer_new.sj_kvarn_tier == 0 && body_dev != nullptr) {
                     const bool scalar44 = layer_new.sj_kvarn_bits_k == 4 && layer_new.sj_kvarn_bits_v == 4 &&
                             layer_new.sj_kvarn_body_type == GGML_TYPE_F32;
@@ -1794,7 +1956,7 @@ llama_kv_cache::llama_kv_cache(
                             lc.layer_enabled((int) il) && llama_lsa_map_has_layer((int32_t) il);
                     // M1: Per-layer static LSA residency precedence (auto/default respects fixed LSA budgets such as
                     // 8/10/12dense and whole-body leading layers; force_on overrides; QSA layers are unaffected).
-                    const bool defer_lsa_layer = is_lsa_layer && !tc.force_on &&
+                    const bool defer_lsa_layer = is_lsa_layer && !kv_tier_force_on &&
                             (lsa_first_whole || lsa_j3_whole || lc.resident_mib > 0.0 ||
                              (lc.resident > 0.0 && !lc.resident_auto));
                     // M2 + B1 + H1-R8 + H1-R11: Validate explicit --kv-gpu-tokens budgets BEFORE dynamic placement for ALL QSA layers!
@@ -1804,25 +1966,37 @@ llama_kv_cache::llama_kv_cache(
                     }
                     bool defer_qsa_small_budget = false;
                     bool has_ceil = false;
+                    bool ceil_explicit = false;
+                    bool explicit_full_gpu = false;
                     const uint64_t exact_cells64 = uint64_t(sj_kvarn.sink) + std::max(sj_kvarn.tail, sj_kvarn.tail_max);
+                    const uint64_t full_ctx_cells = uint64_t(kv_size) * uint64_t(sj_kvarn_shared_pool ? 1u : n_stream);
                     int64_t ceil_cells = 0;
                     if (is_qsa && sj_kvarn.resident_cells > 0) {
-                        if (sj_kvarn.resident_cells < exact_cells64 + sj_kvarn.group) {
-                            throw std::runtime_error(format("--kv-gpu-tokens must be at least %" PRIu64 " cells for this sink and tail",
-                                    exact_cells64 + sj_kvarn.group));
+                        if (uint64_t(sj_kvarn.resident_cells) >= full_ctx_cells) {
+                            if (sj_kvarn.resident_cells_explicit) {
+                                // GH #230: User explicitly requested --kv-gpu-tokens >= full context: keep full KV in GPU VRAM
+                                // (no artificial ceiling below full ctx; reactive cutover acts only as an OOM safety net).
+                                explicit_full_gpu = true;
+                            }
+                        } else {
+                            if (sj_kvarn.resident_cells < exact_cells64 + sj_kvarn.group) {
+                                throw std::runtime_error(format("--kv-gpu-tokens must be at least %" PRIu64 " cells for this sink and tail",
+                                        exact_cells64 + sj_kvarn.group));
+                            }
+                            const uint64_t avail_body_cells = uint64_t(sj_kvarn.resident_cells) - exact_cells64;
+                            const uint64_t avail_pages      = avail_body_cells / 4; // floor division!
+                            const uint64_t min_pages        = hparams.indexer_top_k > 0
+                                    ? 8 * ((uint64_t(hparams.indexer_top_k) + 3) / 4 + 1) : 0;
+                            if (sj_kvarn.sink % 4 != 0 || avail_pages < min_pages) {
+                                throw std::runtime_error(format(
+                                        "LLAMA_KV_TIER QSA: --kv-gpu-tokens=%u leaves %" PRIu64 " body pages (sink+tail=%" PRIu64 "), "
+                                        "below minimum %" PRIu64 " pages for top_k=%u",
+                                        sj_kvarn.resident_cells, avail_pages, exact_cells64, min_pages, hparams.indexer_top_k));
+                            }
+                            has_ceil      = true;
+                            ceil_explicit = sj_kvarn.resident_cells_explicit;
+                            ceil_cells    = int64_t(avail_body_cells);
                         }
-                        const uint64_t avail_body_cells = uint64_t(sj_kvarn.resident_cells) - exact_cells64;
-                        const uint64_t avail_pages      = avail_body_cells / 4; // floor division!
-                        const uint64_t min_pages        = hparams.indexer_top_k > 0
-                                ? 8 * ((uint64_t(hparams.indexer_top_k) + 3) / 4 + 1) : 0;
-                        if (sj_kvarn.sink % 4 != 0 || avail_pages < min_pages) {
-                            throw std::runtime_error(format(
-                                    "LLAMA_KV_TIER QSA: --kv-gpu-tokens=%u leaves %" PRIu64 " body pages (sink+tail=%" PRIu64 "), "
-                                    "below minimum %" PRIu64 " pages for top_k=%u",
-                                    sj_kvarn.resident_cells, avail_pages, exact_cells64, min_pages, hparams.indexer_top_k));
-                        }
-                        has_ceil   = true;
-                        ceil_cells = int64_t(avail_body_cells);
                     }
                     // Floor policy (B1 + H3-R2 + M1-R11): pass per-layer is_lsa_layer (never global lc.mode!)
                     // so a QSA layer excluded from LSA uses its 8,192-cell QSA floor instead of 51,072!
@@ -1841,7 +2015,7 @@ llama_kv_cache::llama_kv_cache(
                     const int64_t  tier_total_units = int64_t(sj_kvarn_n_groups) * int64_t(std::max<uint32_t>(1u, sj_kvarn.group / tier_unit_cells));
                     if (is_qsa && has_ceil &&
                             !llama_kv_tier_ceiling_fits_floor(min_body_cells, ceil_cells, tier_unit_cells, tier_total_units)) {
-                        if (tc.force_on) {
+                        if (kv_tier_force_on) {
                             const int64_t avail_pages = ceil_cells / 4;
                             const int64_t tier_min_pages = std::max<int64_t>(1, std::min<int64_t>(tier_total_units, (min_body_cells + 3) / 4));
                             throw std::runtime_error(format(
@@ -1856,10 +2030,10 @@ llama_kv_cache::llama_kv_cache(
                     }
                     // M1-R3 + M3-R4 + H1-R11: Preserve explicit --kv-gpu-tokens 0 GPU-only contract for ALL QSA layers
                     // under automatic tiering (force_on overrides).
-                    const bool defer_qsa_gpu_only = is_qsa_layer && !tc.force_on &&
+                    const bool defer_qsa_gpu_only = is_qsa_layer && !kv_tier_force_on &&
                             sj_kvarn.resident_cells_explicit && sj_kvarn.resident_cells == 0;
                     // M5-R3: Preserve explicit opt-in LLAMA_INKLSA_HOST=1 placement under automatic tiering (force_on overrides).
-                    const bool defer_inklsa_host = !tc.force_on && llama_inklsa_cfg().host &&
+                    const bool defer_inklsa_host = !kv_tier_force_on && llama_inklsa_cfg().host &&
                             n_stream == 1 && n_seq_max == 1 && !sj_kvarn_paged &&
                             layer_new.sj_kvarn_bits_k == 4 && layer_new.sj_kvarn_bits_v == 4 &&
                             (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) &&
@@ -1875,18 +2049,20 @@ llama_kv_cache::llama_kv_cache(
                             if (scalar44) { return llama_kv_tier_spec_lsa_strip(h_d, rec_stride_d); }
                             return llama_kv_tier_spec_lsa_page(h_d, rec_stride_d);
                         };
-                        // H3-R2 + M2-R3 + M1-R13: Aggregate winning complete (floor, window) pair & tightest ceiling!
+                        // H3-R2 + M2-R3 + M1-R13 + GH #230/#233: Aggregate winning complete (floor, window) pair & tightest ceiling!
                         auto register_pending = [&](ggml_backend_buffer_type_t bkey, ggml_backend_dev_t dkey,
                                 const llama_kv_tier_spec & sp) {
                             auto it = kv_tier_pending.find(bkey);
                             if (it == kv_tier_pending.end()) {
-                                kv_tier_pending[bkey] = { dkey, sp, ceil_cells, has_ceil, eff_floor, win_cells, is_lsa_layer };
+                                kv_tier_pending[bkey] = { dkey, sp, ceil_cells, has_ceil, ceil_explicit, eff_floor, win_cells, is_lsa_layer, explicit_full_gpu };
                             } else {
                                 llama_kv_tier_merge_budget(
                                         it->second.floor_cells, it->second.window_cells, it->second.hot_ceiling_cells,
                                         eff_floor, win_cells, ceil_cells, kv_cap_cells);
-                                it->second.has_hot_ceiling = it->second.has_hot_ceiling || has_ceil;
-                                it->second.lsa_active      = it->second.lsa_active || is_lsa_layer;
+                                it->second.has_hot_ceiling      = it->second.has_hot_ceiling || has_ceil;
+                                it->second.hot_ceiling_explicit = it->second.hot_ceiling_explicit || ceil_explicit;
+                                it->second.lsa_active           = it->second.lsa_active || is_lsa_layer;
+                                it->second.explicit_full_gpu_kv = it->second.explicit_full_gpu_kv || explicit_full_gpu;
                             }
                         };
 
@@ -1952,7 +2128,9 @@ llama_kv_cache::llama_kv_cache(
                     }
                 }
             }
-            if (body_ctx == ctx && sj_kvarn.resident_cells && hparams.dsv4_compress_ratios[il] > 0 && offload &&
+            if (body_ctx == ctx && sj_kvarn.resident_cells &&
+                uint64_t(sj_kvarn.resident_cells) < uint64_t(kv_size) * uint64_t(sj_kvarn_shared_pool ? 1u : n_stream) &&
+                hparams.dsv4_compress_ratios[il] > 0 && offload &&
                 ggml_backend_dev_type(body_dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                 const char * clock_env = getenv("GGML_CUDA_QSA_RESIDENT_CLOCK");
                 const bool clock = !clock_env || atoi(clock_env) != 0;
@@ -4357,43 +4535,54 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         prune_dead_sc_info();
         (void) vmm_pool_sync(nullptr, /*allow_unmap=*/true);
         (void) sj_lazy_sync(nullptr, /*allow_unmap=*/true);
-    }
-
-    // R5-M7: Empty-cache reclamation after final sequence termination via seq_rm() (releases pinned host RAM!).
-    if (kv_tier.active() && kv_tier.any_hybrid()) {
-        bool all_empty = true;
-        for (uint32_t s = 0; s < n_stream; ++s) {
-            if (v_cells[s].get_used() > 0) {
-                all_empty = false;
-                break;
-            }
-            if (sj_kvarn.enabled() && s < sj_kvarn_st.size() &&
-                (sj_kvarn_st[s].N > 0 || sj_kvarn_st[s].B > sj_kvarn.sink)) {
-                all_empty = false;
-                break;
-            }
-        }
-        if (all_empty && sj_kvarn_paged) {
-            for (uint32_t r = 0; r < sj_kvarn_ref.size(); ++r) {
-                if (sj_kvarn_ref[r] > 0) {
-                    all_empty = false;
-                    break;
-                }
-            }
-        }
-        if (all_empty) {
-            tree1seq_async_sync();
-            if (sj_kvarn_paged && !sj_kvarn_free.empty()) {
-                std::sort(sj_kvarn_free.begin(), sj_kvarn_free.end(), std::greater<int32_t>());
-            }
-            const uint32_t init_g = kv_tier_boot_groups();
-            if (!kv_tier.reset(init_g, kv_tier_be)) {
-                LLAMA_LOG_WARN("%s: [KV-TIER] empty-cache seq_rm() reset could not remap full boot share (%u groups)\n",
-                        __func__, init_g);
-            }
-        }
+        kv_tier_reclaim_if_empty();
     }
     return true;
+}
+
+void llama_kv_cache::kv_tier_reclaim_if_empty() {
+    if (!kv_tier.active()) {
+        return;
+    }
+    const uint32_t init_g = kv_tier_boot_groups();
+    bool need_reclaim = kv_tier.any_hybrid();
+    if (!need_reclaim) {
+        for (const auto & e : kv_tier.get_entries()) {
+            const uint32_t entry_init = llama_kv_tier_boot_groups_capped(
+                    init_g, e.total_records, e.spec.record_cells, e.hot_ceiling_cells);
+            if (e.mapped_groups > entry_init) {
+                need_reclaim = true;
+                break;
+            }
+        }
+    }
+    if (!need_reclaim) {
+        return;
+    }
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        if (v_cells[s].get_used() > 0) {
+            return;
+        }
+        if (sj_kvarn.enabled() && s < sj_kvarn_st.size() &&
+            (sj_kvarn_st[s].N > 0 || sj_kvarn_st[s].B > sj_kvarn.sink)) {
+            return;
+        }
+    }
+    if (sj_kvarn_paged) {
+        for (uint32_t r = 0; r < sj_kvarn_ref.size(); ++r) {
+            if (sj_kvarn_ref[r] > 0) {
+                return;
+            }
+        }
+    }
+    tree1seq_async_sync();
+    if (sj_kvarn_paged && !sj_kvarn_free.empty()) {
+        std::sort(sj_kvarn_free.begin(), sj_kvarn_free.end(), std::greater<int32_t>());
+    }
+    if (!kv_tier.reset(init_g, kv_tier_be)) {
+        LLAMA_LOG_WARN("%s: [KV-TIER] empty-cache reset could not remap full boot share (%u groups)\n",
+                __func__, init_g);
+    }
 }
 
 static bool kv_copy_trace_enabled() {
@@ -4609,6 +4798,7 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
         prune_dead_sc_info();
         (void) vmm_pool_sync(nullptr, /*allow_unmap=*/true);
         (void) sj_lazy_sync(nullptr, /*allow_unmap=*/true);
+        kv_tier_reclaim_if_empty();
     }
 }
 
@@ -5412,34 +5602,35 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         }
     }
 
-    // B2 + B3: Dynamic Tiered KV Cache admission gate at prepare() (outside graph capture).
-    // Projects the exact physical record IDs this batch will seal and rejects the batch cleanly if
-    // physical backing (VMM pages or Stage 2/3 host_dev) cannot be secured!
-    if (success && kv_tier.active() && sj_kvarn.enabled()) {
-        uint32_t target_g = 0;
+    // B2 + B3: Compute exact projected physical group demand from the dry-run BEFORE restoring state,
+    // then restore v_cells / v_heads / sj_kvarn_st FIRST so kv_tier_evaluate_live() sees the TRUE
+    // currently sealed record count (never fake post-dry-run sealed records that would trigger
+    // premature cutover or D2H-evacuate unsealed VMM garbage into host_cpu!).
+    uint32_t kv_tier_target_g  = 0;
+    uint32_t kv_tier_extra_pop = 0;
+    const bool kv_tier_check = success && kv_tier.active() && sj_kvarn.enabled();
+    if (kv_tier_check) {
         if (sj_kvarn_paged) {
             const int64_t total_pop = (int64_t) sj_kvarn_free.size() - sj_kvarn_free_left;
+            if (total_pop > 0) {
+                kv_tier_extra_pop = (uint32_t) total_pop;
+            }
             if (total_pop > 0 && (size_t) total_pop <= sj_kvarn_free.size()) {
-                target_g = (uint32_t) sj_kvarn_free[sj_kvarn_free.size() - (size_t) total_pop] + 1u;
+                kv_tier_target_g = (uint32_t) sj_kvarn_free[sj_kvarn_free.size() - (size_t) total_pop] + 1u;
             }
             for (const auto & st : sj_kvarn_st) {
                 for (int32_t r : st.table) {
                     if (r >= 0) {
-                        target_g = std::max(target_g, uint32_t(r) + 1u);
+                        kv_tier_target_g = std::max(kv_tier_target_g, uint32_t(r) + 1u);
                     }
                 }
             }
         } else {
             for (const auto & st : sj_kvarn_st) {
                 if (st.B_pending > sj_kvarn.sink) {
-                    target_g = std::max(target_g, (st.B_pending - sj_kvarn.sink) / sj_kvarn.group);
+                    kv_tier_target_g = std::max(kv_tier_target_g, (st.B_pending - sj_kvarn.sink) / sj_kvarn.group);
                 }
             }
-        }
-        if (!kv_tier_evaluate_live(target_g)) {
-            LLAMA_LOG_ERROR("%s: [KV-TIER] unable to secure physical backing for %u groups; rejecting batch\n",
-                    __func__, target_g);
-            success = false;
         }
     }
 
@@ -5464,6 +5655,17 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         auto & st = sj_kvarn_st[i];
         const auto & o = sj_kvarn_old[i];
         st.B = o.B; st.B_prev = o.B_prev; st.N = o.N; st.B_pending = o.B_pending; st.ring_lo = o.ring_lo; st.draining = o.draining;
+    }
+
+    if (kv_tier_check) {
+        const bool ok_tier = sj_kvarn_paged
+                ? kv_tier_evaluate_live(0u, /*exact_demand=*/true, kv_tier_extra_pop)
+                : kv_tier_evaluate_live(kv_tier_target_g);
+        if (!ok_tier) {
+            LLAMA_LOG_ERROR("%s: [KV-TIER] unable to secure physical backing for %u groups; rejecting batch\n",
+                    __func__, kv_tier_target_g);
+            success = false;
+        }
     }
 
     if (!success) {
@@ -6136,7 +6338,11 @@ void llama_kv_cache::kv_tier_init() {
                 init_groups, sj_kvarn_n_groups, info.first.spec.record_cells, info.first.hot_ceiling_cells);
         if (!kv_tier.attach(info.first.dev, buf, info.first.spec, info.second, sj_kvarn_n_groups,
                 entry_init_groups, info.first.hot_ceiling_cells, info.first.has_hot_ceiling,
-                info.first.floor_cells, info.first.lsa_active, info.first.window_cells)) {
+                info.first.floor_cells, info.first.lsa_active, info.first.window_cells,
+                info.first.hot_ceiling_explicit
+                        ? llama_kv_tier_ceiling_kind::user_explicit
+                        : llama_kv_tier_ceiling_kind::auto_soft,
+                info.first.explicit_full_gpu_kv)) {
             throw std::runtime_error(format(
                     "failed to map initial Dynamic Tiered KV boot pages (%u/%u groups) on %s",
                     entry_init_groups, sj_kvarn_n_groups,
@@ -6260,8 +6466,17 @@ bool llama_kv_cache::kv_tier_evaluate_live(uint32_t min_groups_needed, bool exac
     const auto & tc = llama_kv_tier_cfg();
     const int64_t kv_cells = int64_t(sj_kvarn_n_groups) * int64_t(sj_kvarn.group);
     // H6 + M4-R3: Connect live adaptive keep sizing via overflow-safe clamped production helper!
-    const int64_t eff_floor_raw = (!kv_tier.get_entries().empty() && kv_tier.get_entries()[0].floor_cells > 0)
-            ? kv_tier.get_entries()[0].floor_cells : tc.floor_cells;
+    // Pick the LSA-active entry's floor (not blindly entries[0], which may be a QSA entry in mixed caches).
+    int64_t eff_floor_raw = tc.floor_cells;
+    for (const auto & ent : kv_tier.get_entries()) {
+        if (ent.lsa_active && ent.floor_cells > 0) {
+            eff_floor_raw = ent.floor_cells;
+            break;
+        }
+    }
+    if (eff_floor_raw == tc.floor_cells && !kv_tier.get_entries().empty() && kv_tier.get_entries()[0].floor_cells > 0) {
+        eff_floor_raw = kv_tier.get_entries()[0].floor_cells;
+    }
     int64_t keep_cur = std::max<int64_t>(0, std::min<int64_t>(eff_floor_raw, kv_cells));
     if (kv_tier.any_lsa_active()) {
         double min_frac = 1.0;
@@ -11461,8 +11676,16 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
                     io.read_tensor(layer.body, 0, (size_t) n_rec*rec_stride);
                 }
             } else {
-                for (uint32_t g = 0; g < n_rec; ++g) {
-                    io.read_tensor(layer.body, (size_t) sj_kvarn_st[strm].table[g]*rec_stride, rec_stride);
+                // Coalesce contiguous physical record IDs into a single io.read_tensor() call so
+                // paged checkpoint restore does not issue tens of thousands of per-record CUDA syncs.
+                for (uint32_t g = 0; g < n_rec; ) {
+                    const int32_t base_r = sj_kvarn_st[strm].table[g];
+                    uint32_t run = 1;
+                    while (g + run < n_rec && sj_kvarn_st[strm].table[g + run] == base_r + (int32_t) run) {
+                        ++run;
+                    }
+                    io.read_tensor(layer.body, (size_t) base_r * rec_stride, (size_t) run * rec_stride);
+                    g += run;
                 }
             }
         }
@@ -12951,6 +13174,10 @@ bool llama_kv_cache_context::is_sj_kvarn() const {
 
 const llama_sj_kvarn_config & llama_kv_cache_context::get_sj_kvarn() const {
     return kv->get_sj_kvarn();
+}
+
+bool llama_kv_cache_context::kv_tier_on() const {
+    return kv->kv_tier_on();
 }
 
 bool llama_kv_cache_context::sj_kvarn_fused_rot() const {

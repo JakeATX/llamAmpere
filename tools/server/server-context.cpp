@@ -5407,21 +5407,26 @@ private:
         // Drop the old RAM tier before the wake-up snapshot and size it afresh.
         prompt_cache.reset();
         const uint64_t unpinned_host = llama_model_moe_unpinned_size(model_tgt);
+        const uint64_t kv_tier_deferred_init = llama_kv_tier_planned_host_bytes(ctx_tgt);
         int32_t cache_ram_mib = params_base.cache_ram_mib;
         if (cache_ram_mib != 0) {
             // Snapshot after the target/draft contexts, speculative state and batch
             // have loaded. Existing bank/staging RAM is already debited here.
             uint64_t total_host = 0, avail_host = 0;
             common_host_memory(total_host, avail_host);
+            const bool have_avail_host = avail_host > 0;
             // fork (GH-135): MemAvailable counts the page cache, including the expert file pages a model left
             // unpinned (experts=file-pages). An auto-sized tier must not take that RAM: filling it would evict
             // expert pages and send decode back to disk. Explicit --cache-ram N is left as asked.
-            // The 11 GiB headroom branch below must keep firing when unpinned_host > 0: with avail_host cut to 0 the
-            // non-fit auto tier skips its half-of-available clamp, and that branch is what brings it to 0.
+            // Also reserve deferred Stage 1 KV-TIER cold tier host bytes so checkpoints never starve Stage 2 cutover.
             std::string unpinned_why;
             if (unpinned_host > 0 && cache_ram_mib == COMMON_CACHE_RAM_AUTO) {
                 avail_host -= std::min(avail_host, unpinned_host);
                 unpinned_why = ", " + std::to_string(unpinned_host >> 20) + " MiB unpinned expert pages not counted as free";
+            }
+            if (kv_tier_deferred_init > 0 && cache_ram_mib == COMMON_CACHE_RAM_AUTO) {
+                avail_host -= std::min(avail_host, kv_tier_deferred_init);
+                unpinned_why += ", " + std::to_string(kv_tier_deferred_init >> 20) + " MiB deferred KV cold tier reserved";
             }
             size_t explicit_free = 0, explicit_total = 0;
             if (cache_ram_mib < 0 && cache_ram_mib != COMMON_CACHE_RAM_AUTO) {
@@ -5431,8 +5436,15 @@ private:
             }
             const bool fit_ram = params_base.fit_params || params_base.fit_ram_only;
             std::string why;
-            cache_ram_mib = common_fit_prompt_cache_ram_mib(total_host, avail_host,
-                    cache_ram_mib, fit_ram, why, explicit_free);
+            if (have_avail_host && avail_host == 0 && !fit_ram && cache_ram_mib == COMMON_CACHE_RAM_AUTO) {
+                // Never pass 0 as "unknown" to common_prompt_cache_ram_auto_mib() (which would skip the
+                // half-of-available clamp and jump to the full 8-12 GiB tier!).
+                cache_ram_mib = 0;
+                why = "no free host RAM left after reserving expert/KV budgets";
+            } else {
+                cache_ram_mib = common_fit_prompt_cache_ram_mib(total_host, avail_host,
+                        cache_ram_mib, fit_ram, why, explicit_free);
+            }
             if (!fit_ram && params_base.cache_ram_mib == COMMON_CACHE_RAM_AUTO &&
                     (llama_model_moe_arena_size(model_tgt) > 0 || llama_model_moe_unpinned_size(model_tgt) > 0)) {
                 const uint64_t reserve = 11ull << 30;
@@ -5471,14 +5483,17 @@ private:
             };
             SRV_INF("%s", "prompt cache: entry admission (LLAMA_SERVER_ENTRY_ADMISSION=1) checks RAM, staged and disk entries and saves\n");
         }
-        if (prompt_cache && prompt_cache->fit_ram && unpinned_host > 0) {
-            // Keep the runtime 5 GiB floor consistent with startup: do not count unpinned expert file pages as free.
-            prompt_cache->available_ram = [unpinned_host]() -> uint64_t {
+        if (prompt_cache && prompt_cache->fit_ram && (unpinned_host > 0 || kv_tier_deferred_init > 0)) {
+            // Keep the runtime host RAM floor consistent with startup: do not count unpinned expert file pages
+            // or deferred Stage 1 KV cold tier bytes (automatically 0 once Stage 2 pins them) as free.
+            prompt_cache->available_ram = [this, unpinned_host]() -> uint64_t {
                 uint64_t total = 0, available = 0;
                 if (!common_host_memory(total, available)) {
                     return 0;
                 }
-                return available > unpinned_host ? available - unpinned_host : 0;
+                const uint64_t kv_def = ctx_tgt ? llama_kv_tier_planned_host_bytes(ctx_tgt) : 0;
+                const uint64_t reserve = (kv_def > UINT64_MAX - unpinned_host) ? UINT64_MAX : (unpinned_host + kv_def);
+                return available > reserve ? available - reserve : 0;
             };
         }
         std::string disk_cache_key, eval_cache_key;

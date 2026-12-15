@@ -934,6 +934,7 @@ struct common_params {
     uint32_t kv_gpu_tokens = 32768; // fork: QSA layers keep this many KV cells on the GPU; 0 = keep all of them there
     bool     kv_gpu_tokens_set = false; // --kv-gpu-tokens given explicitly (KVGPU: else the fit keeps a Qwen4 body on the card when it fits)
     bool     kv_gpu_tokens_explicit = false; // --kv-gpu-tokens / LLAMA_ARG_KV_GPU_TOKENS given explicitly
+    int32_t  kv_tier_mode = -1; // --kv-tier auto|on|off (-1 = read LLAMA_KV_TIER env, 0 = auto, 1 = on, 2 = off)
     ggml_type cache_type_s = GGML_TYPE_F32; // recurrent (gated delta-net) state cache data type
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
