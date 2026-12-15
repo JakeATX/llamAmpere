@@ -132,8 +132,33 @@ R"ARCHJSON(
                "why": "DSpine b16 beside the model, one slot, OPT-IN (LLAMA_DSPINE_DEFAULT=1); the MTP head stays the default: on fresh private text at 100K DSpine is -2.3% vs MTP (95% CI -5.9% .. +1.2%, 0/6 seeds faster; 3090 Ti 350 W, P76, chat temp 1, 5,120 tok), short of the 'considerably faster' bar (DSPEVID 11-27)"},
       "spec_note": "built-in MTP head: spec-defaults.cpp row qwen35 (draft-mtp-adaptive); draft KV left to the resolver on purpose (DSJ + RM24H need unset -ctkd/-ctvd; 11-19 loss came from overriding them); a prompt with images runs that request without the drafter (M-RoPE gap, 0.7.5 server fix)",
       "parallel": 1,
-      "env_on": [],
-      "apply_env": [],
+      "env_on": [
+        {"env": "LLAMA_KV_TIER_FAST_PATH", "off": "0", "why": "cache VMM probe and throttle steady-state KV-tier check (default ON in code; =0 kill switch)"}
+      ],
+      "apply_env": [
+        {"env": "GGML_CUDA_AIT_FUSE_ACT",     "value": "1",    "why": "fused SwiGLU, Add+RMSNorm+Mul, and GDN gated-norm with AIT/AIT5 activation prep (=0 kill switch)"},
+        {"env": "GGML_CUDA_AIT_V8",           "value": "1",    "why": "warp-pair cp.async SMEM ring kernel for AIT3/AIT4 at NT=7..8, bit-exact (=0 kill switch)"},
+        {"env": "GGML_CUDA_Q4P_EW",           "value": "1",    "why": "fused elementwise decode ops (=0 kill switch)"},
+        {"env": "GGML_CUDA_Q8P",              "value": "1",    "why": "fast Q8_0 decode matvec (=0 kill switch)"},
+        {"env": "GGML_CUDA_SMALLGEMV",        "value": "1",    "why": "small-dimension decode GEMV (=0 kill switch)"},
+        {"env": "GGML_CUDA_VGEMV_EXP",        "value": "1",    "why": "expanded vector GEMV (=0 kill switch)"},
+        {"env": "LLAMA_SAMPLER_RESERVE_KEEP", "value": "1",    "why": "skip scheduler reserve when sampler chain composition is unchanged, bit-exact (=0 kill switch)"},
+        {"env": "LLAMA_P35_SAMPSIG",          "value": "1",    "why": "avoid reserve when server drops GPU top-K sampler at think close, bit-exact (=0 kill switch)"},
+        {"env": "LLAMA_DRAFT_HEAD_Q4",        "value": "1",    "why": "compact Q4_0 MTP draft LM head (=0 kill switch)"},
+        {"env": "LLAMA_DRAFT_HOT_AI",         "value": "1",    "why": "live 2K prompt-hot vocab refresh on compact Q4_0 draft head (=0 kill switch)"},
+        {"env": "GGML_CUDA_MTP_DRAFT_FAST",   "value": "1",    "why": "fused Q4_0 MTP draft head + Top-K + gather kernel (=0 kill switch)"},
+        {"env": "LLAMA_NK_KV_PAD",            "value": "4096", "multi_slot_value": "1024", "small_value": "256", "why": "coarser n_kv padding step to eliminate 256-cell CUDA graph recaptures (4096 on 24 GB 1u, 1024 on multi-slot, 256 on small cards; =0 kill switch)"},
+        {"env": "LLAMA_NK_KV_PAD_MIN",        "value": "0",    "small_value": "4096", "why": "apply n_kv pad from first decode step on 24 GB cards so short chats avoid repeated graph recaptures (=4096 kill switch)"},
+        {"env": "LLAMA_Q4S_WIN",              "value": "1",    "single_slot": true, "why": "zero-copy h_nextn_dev, per-width MTP CUDA graph plan slots, and skipped unused state snapshots (-np 1 only; =0 kill switch)"},
+        {"env": "LLAMA_TOPK_PLAIN",           "value": "0",    "single_slot": true, "why": "keep plain no-draft decode fast under LLAMA_Q4S_WIN=1 (-np 1 only)"},
+        {"env": "LLAMA_Q4S_DQ",               "value": "1",    "single_slot": true, "why": "device-side draft probability query under LLAMA_Q4S_WIN=1 (-np 1 only; =0 kill switch)"},
+        {"env": "LLAMA_MTP_DEVICE_FEEDBACK",  "value": "1",    "single_slot": true, "why": "device-side MTP hidden state feedback (-np 1 only; =0 kill switch)"},
+        {"env": "LLAMA_MTP_PIPELINE",         "value": "0",    "single_slot": true, "why": "keep sequential device feedback under PIPESTOP (-np 1 only)"},
+        {"env": "LLAMA_Q4S_PIPESTOP",         "value": "0.25", "single_slot": true, "small_value": "0", "why": "exact keep-then-decide MTP confidence stop tuned for dense verify/draft cost ratio (-np 1 24 GB only; =0 kill switch)"},
+        {"env": "LLAMA_Q4S_PIPESTOP_SURV",    "value": "0.15", "single_slot": true, "why": "cumulative survival floor for PIPESTOP (-np 1 only)"},
+        {"env": "LLAMA_Q4S_PIPESTOP_NMIN",    "value": "4",    "single_slot": true, "why": "minimum kept draft tokens before early stop (-np 1 only)"},
+        {"env": "LLAMA_Q4S_PIPESTOP_NMAX",    "value": "7",    "single_slot": true, "small_value": "4", "why": "allow PIPESTOP MTP draft depth up to 7 on 24 GB 1u (-np 1 only; =4 kill switch)"}
+      ],
       "watch": [
         {"env": "GGML_SJKVARN_TILE_SKIP", "why": "SJ-KVaRN tile skip: off in code; the small-card LSA presets set =1 (common/preset.cpp)"},
         {"env": "GGML_CUDA_GRAPH_SUPERSEDE", "why": "8GB-RESTORE: erase older same-row-shape CUDA graphs (1, 2 = per split), gate pending"},
@@ -697,7 +722,8 @@ void common_arch_defaults_apply(const common_params & params) {
 }
 
 void common_arch_defaults_sync_spec(common_params & params) {
-    if (!common_arch_defaults_enabled() || common_arch_of_model(params.model.path) != "qwen4exp") {
+    const std::string arch = common_arch_of_model(params.model.path);
+    if (!common_arch_defaults_enabled() || (arch != "qwen4exp" && arch != "qwen35")) {
         return;
     }
     const auto & pc = common_q4s_pipestop::cfg();
