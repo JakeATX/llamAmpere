@@ -2209,6 +2209,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 admitted(staging, "staged")) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
+            lcp_best    = lcp_cur;
 
             it_best     = states.end();
             use_staging = true;
@@ -2220,6 +2221,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     const bool  use_staging_pre = use_staging;
     const float f_keep_pre      = f_keep_best;
     const float f_sim_pre       = f_sim_best;
+    const int   lcp_best_pre    = lcp_best;
 
     // the disk tier competes under the same rule; a RAM entry wins ties
     if (disk_enabled() && !admit_refused_disk.empty()) {
@@ -2249,13 +2251,34 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
             SRV_TRC("   - disk prompt with length %7zu, lcp = %7zu, f_keep = %.3f, f_sim = %.3f\n", it->tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
-            if (f_keep_cur < 0.25f || too_big(it->tokens.size())) {
+            // [CKSYS] GH #143: allow disk prompt-cache hits below the 25% rule when the disk entry holds
+            // a non-empty saved checkpoint of at least pin_hit_min() tokens inside the common prefix
+            // (reading a disk entry never destroys the file on disk, so sibling tabs reuse shared prefixes).
+            bool disk_pin_hit = false;
+            if (f_keep_cur < 0.25f && pin_hit_min() > 0) {
+                for (const int64_t cp_n : it->checkpoint_n_tokens) {
+                    if (cp_n >= pin_hit_min() && (size_t) cp_n <= lcp_cur) {
+                        disk_pin_hit = true;
+                        break;
+                    }
+                }
+            }
+
+            if ((f_keep_cur < 0.25f && !disk_pin_hit) || too_big(it->tokens.size())) {
                 continue;
             }
 
-            if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+            const bool beats_best =
+                (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) ||
+                (disk_pin_hit && (int) lcp_cur > lcp_best && f_sim_best < f_sim_cur);
+            if (beats_best) {
+                if (disk_pin_hit) {
+                    SRV_INF(" - [CKSYS] disk prompt with %zu tokens shares %zu tokens up to a saved checkpoint (f_keep %.3f < 0.25)\n",
+                            it->tokens.size(), lcp_cur, f_keep_cur);
+                }
                 f_keep_best = f_keep_cur;
                 f_sim_best  = f_sim_cur;
+                lcp_best    = (int) lcp_cur;
 
                 it_best      = states.end();
                 it_best_disk = it;
@@ -2309,6 +2332,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             use_staging  = use_staging_pre;
             f_keep_best  = f_keep_pre;
             f_sim_best   = f_sim_pre;
+            lcp_best     = lcp_best_pre;
         }
     }
 

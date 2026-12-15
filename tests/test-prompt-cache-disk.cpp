@@ -1158,6 +1158,86 @@ static void test_disk_lookup_ram(const std::string & root) {
     CHECK(same(record, data));
 }
 
+static void test_disk_pin_hit_below_25pct(const std::string & root) {
+    // GH #143: A 51K conversation on disk with a 6K pinned system+lorebook checkpoint (~11.7% < 25%)
+    // must hit the disk tier for a new tab sharing that 6K prefix (both immediately and after restart!).
+    const std::string dir = root + "/disk-pin-hit";
+    entry_data big = make_entry(70, 51200, 128, 0);
+    {
+        common_prompt_checkpoint ck;
+        ck.n_tokens = 6000;
+        ck.id_task  = 1;
+        ck.pos_min  = 0;
+        ck.pos_max  = 5999;
+        ck.pinned   = true;
+        ck.data_tgt = std::vector<uint8_t>(256, 0x42);
+        big.ckpts.push_back(std::move(ck));
+    }
+
+    auto verify_hits = [&](server_prompt_cache & cache) {
+        int ram_reads = 0;
+        // Return 4 GiB (< 5 GiB floor) so disk_read_budget() == 0: load() hits the disk entry,
+        // invokes available_ram exactly once, and cleanly refuses the read without needing a llama_context!
+        cache.fit_ram = true;
+        cache.available_ram = [&]() { ++ram_reads; return 4 * GiB; };
+
+        // 1. New 8K tab sharing the 6K prefix (f_keep = 6000 / 51200 = 0.117 < 0.25) -> MUST hit disk!
+        llama_tokens tab_toks(big.tokens.begin(), big.tokens.begin() + 6000);
+        for (int i = 0; i < 2000; ++i) {
+            tab_toks.push_back(900000 + i);
+        }
+        server_tokens req_hit(tab_toks, true);
+        server_prompt prompt_empty;
+        ram_reads = 0;
+        CHECK(!cache.load(prompt_empty, req_hit, nullptr, nullptr, 0, nullptr));
+        CHECK(ram_reads == 1);
+
+        // 2. Even when the slot currently holds a shorter 3K prompt sharing 500 tokens (f_keep = 0.167 > 0.117),
+        //    the 6K disk checkpoint hit MUST still win over the 500-token slot prefix!
+        llama_tokens slot_toks(big.tokens.begin(), big.tokens.begin() + 500);
+        for (int i = 0; i < 2500; ++i) {
+            slot_toks.push_back(800000 + i);
+        }
+        server_prompt prompt_slot;
+        prompt_slot.tokens = server_tokens(slot_toks, true);
+        ram_reads = 0;
+        CHECK(!cache.load(prompt_slot, req_hit, nullptr, nullptr, 0, nullptr));
+        CHECK(ram_reads == 1);
+
+        // 3. New tab sharing only 1,500 tokens (< 2,048 pin_hit_min and < 6,000 checkpoint) -> MUST NOT hit disk!
+        llama_tokens short_toks(big.tokens.begin(), big.tokens.begin() + 1500);
+        for (int i = 0; i < 2500; ++i) {
+            short_toks.push_back(950000 + i);
+        }
+        server_tokens req_short(short_toks, true);
+        server_prompt prompt_short;
+        ram_reads = 0;
+        CHECK(cache.load(prompt_short, req_short, nullptr, nullptr, 0, nullptr));
+        CHECK(ram_reads == 0);
+    };
+
+    // Pass 1: In-session write()
+    {
+        server_prompt_cache cache(16, 0);
+        cache.disk = make_tier(dir, "k-pin", 0);
+        CHECK(write_entry(cache.disk, big));
+        CHECK(cache.disk.entries.size() == 1);
+        CHECK(cache.disk.entries.front().checkpoint_n_tokens.size() == 1);
+        CHECK(cache.disk.entries.front().checkpoint_n_tokens[0] == 6000);
+        verify_hits(cache);
+    }
+
+    // Pass 2: After restart (parse_header() recovers checkpoint_n_tokens from v5 file on disk!)
+    {
+        server_prompt_cache cache(16, 0);
+        cache.disk = make_tier(dir, "k-pin", 0);
+        CHECK(cache.disk.entries.size() == 1);
+        CHECK(cache.disk.entries.front().checkpoint_n_tokens.size() == 1);
+        CHECK(cache.disk.entries.front().checkpoint_n_tokens[0] == 6000);
+        verify_hits(cache);
+    }
+}
+
 static void test_owned_spec_state(const std::string & root) {
     const size_t payload = 8 * MiB;
     for (const bool fit : {false, true}) {
@@ -1418,6 +1498,7 @@ int main() {
     test_owned_spec_state(root);
     test_fit_ram(root);
     test_disk_lookup_ram(root);
+    test_disk_pin_hit_below_25pct(root);
     test_max_age_and_touch(root);
     test_media_entries(root);
 

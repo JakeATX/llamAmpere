@@ -5498,6 +5498,9 @@ private:
         }
         std::string disk_cache_key, eval_cache_key;
         bool disk_cache_enabled = params_base.cache_disk && params_base.cache_disk_mib != 0;
+        if (!prompt_cache && disk_cache_enabled) {
+            SRV_WRN("%s", "prompt cache disk tier disabled because RAM tier is 0 MiB (--cache-ram 0 or insufficient free RAM); set a positive --cache-ram N (e.g. --cache-ram 512) to enable disk prompt caching\n");
+        }
         if (prompt_cache && disk_cache_enabled) {
             try {
                 disk_cache_key = prompt_cache_key();

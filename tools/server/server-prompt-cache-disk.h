@@ -40,6 +40,7 @@ struct server_prompt_disk_entry {
     std::string  file;
     llama_tokens tokens;          // only loaded for entries whose key matches; LLAMA_TOKEN_NULL at media cells
     std::shared_ptr<const server_tokens> media; // the prompt with its placeholder chunks, when it holds media
+    std::vector<int64_t> checkpoint_n_tokens;   // n_tokens of non-empty saved checkpoints (for <25% prefix hits)
     size_t       size  = 0;       // bytes on disk
     int64_t      mtime = 0;       // last write or restore (ns since the epoch), defines the eviction order
     bool         match = false;   // key matches this server's model + KV configuration

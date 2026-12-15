@@ -484,6 +484,64 @@ bool server_prompt_disk_tier::parse_header(const std::string & file, server_prom
         return false;
     }
 
+    // Best-effort scan of saved checkpoint token positions inside the v5 payload (zero bulk reads;
+    // any payload corruption is still left to read()'s full FNV-1a checksum verification).
+    if (match) {
+        uint64_t rem = payload;
+        auto skip_blob = [&](uint64_t * len_out = nullptr) -> bool {
+            uint64_t len = 0;
+            if (rem < sizeof(len) || !f.read((char *) &len, sizeof(len))) {
+                return false;
+            }
+            rem -= sizeof(len);
+            if (len > rem) {
+                return false;
+            }
+            if (len > 0) {
+                f.seekg((std::streamoff) len, std::ios::cur);
+                if (!f) {
+                    return false;
+                }
+                rem -= len;
+            }
+            if (len_out) {
+                *len_out = len;
+            }
+            return true;
+        };
+        std::vector<int64_t> ckpts;
+        uint32_t n_ckpt = 0;
+        bool ok_scan = skip_blob() && skip_blob() && skip_blob() &&
+                       rem >= sizeof(n_ckpt) && bool(f.read((char *) &n_ckpt, sizeof(n_ckpt))) &&
+                       n_ckpt <= PC_MAX_N_CKPT;
+        if (ok_scan) {
+            rem -= sizeof(n_ckpt);
+            ckpts.reserve(n_ckpt);
+            for (uint32_t i = 0; i < n_ckpt; ++i) {
+                int64_t cp_n_tokens = 0;
+                int32_t cp_meta[3]  = {};
+                if (rem < sizeof(cp_n_tokens) + sizeof(cp_meta) ||
+                    !f.read((char *) &cp_n_tokens, sizeof(cp_n_tokens)) ||
+                    !f.read((char *) cp_meta, sizeof(cp_meta))) {
+                    ok_scan = false;
+                    break;
+                }
+                rem -= sizeof(cp_n_tokens) + sizeof(cp_meta);
+                uint64_t len_tgt = 0, len_dft = 0, len_spec = 0;
+                if (!skip_blob(&len_tgt) || !skip_blob(&len_dft) || !skip_blob(&len_spec)) {
+                    ok_scan = false;
+                    break;
+                }
+                if (cp_n_tokens > 0 && (len_tgt > 0 || len_dft > 0 || len_spec > 0)) {
+                    ckpts.push_back(cp_n_tokens);
+                }
+            }
+        }
+        if (ok_scan) {
+            e.checkpoint_n_tokens = std::move(ckpts);
+        }
+    }
+
     e.file   = file;
     e.size   = fsize;
     e.mtime  = pc_mtime_ns(file);
@@ -902,6 +960,11 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
     e.file   = file;
     e.tokens = idx;
     e.media  = media;
+    for (const auto & c : checkpoints) {
+        if (!c.empty() && c.n_tokens > 0) {
+            e.checkpoint_n_tokens.push_back(c.n_tokens);
+        }
+    }
     e.size   = total;
     e.mtime  = pc_mtime_ns(file);
     e.match  = true;
