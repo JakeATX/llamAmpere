@@ -18976,6 +18976,10 @@ struct test_inkrouter_mm : public test_case {
 // tie_mode=1: deliberate exact ties across lanes and expert slots (e, e+32, e+64, e+96) verifying lowest-ID tie rule.
 struct test_inkrouter_exact : public test_inkrouter_mm {
     const int tie_mode;
+    // tie_mode=1 logits: 4 on the hi experts, 2 on the mid ones, 0 elsewhere; exp_probs_b adds 0.5 on the biased ones
+    static constexpr int tie_hi[6]   = { 3, 35, 67, 99, 10, 42 };
+    static constexpr int tie_mid[6]  = { 5, 37, 69, 101, 12, 44 };
+    static constexpr int tie_bias[4] = { 12, 37, 69, 101 };
     test_inkrouter_exact(int64_t ncols, int64_t T, int n_used, bool with_norm, bool norm_bias, bool bias_probs,
             float scale_w, int tie_mode)
         : test_inkrouter_mm(128, ncols, T, n_used, with_norm, norm_bias, bias_probs, scale_w), tie_mode(tie_mode) {}
@@ -18992,14 +18996,12 @@ struct test_inkrouter_exact : public test_inkrouter_mm {
         std::vector<ggml_bf16_t> wd(ncols * n_expert, ggml_fp32_to_bf16(0.0f));
         std::vector<float> xd(ncols * T, 0.0f);
         if (tie_mode == 1) {
-            const int hi[]  = { 3, 35, 67, 99, 10, 42 };
-            const int mid[] = { 5, 37, 69, 101, 12, 44 };
-            for (int e : hi)  { wd[e * ncols + 0] = ggml_fp32_to_bf16(4.0f); }
-            for (int e : mid) { wd[e * ncols + 0] = ggml_fp32_to_bf16(2.0f); }
+            for (int e : tie_hi)  { wd[e * ncols + 0] = ggml_fp32_to_bf16(4.0f); }
+            for (int e : tie_mid) { wd[e * ncols + 0] = ggml_fp32_to_bf16(2.0f); }
             for (int64_t t = 0; t < T; ++t) { xd[t * ncols + 0] = 1.0f; }
             if (exp_probs_b) {
                 std::vector<float> b(n_expert, 0.0f);
-                for (int e : { 12, 37, 69, 101 }) { b[e] = 0.5f; }
+                for (int e : tie_bias) { b[e] = 0.5f; }
                 ggml_backend_tensor_set(exp_probs_b, b.data(), 0, ggml_nbytes(exp_probs_b));
             }
         } else {
@@ -19027,6 +19029,43 @@ struct test_inkrouter_exact : public test_inkrouter_mm {
         }
         ggml_backend_tensor_set(w, wd.data(), 0, ggml_nbytes(w));
         ggml_backend_tensor_set(x, xd.data(), 0, ggml_nbytes(x));
+    }
+    // the CPU top_k breaks exact ties in no particular order, so with tie_mode=1 only the weights are compared with the
+    // CPU, and the CUDA selection is checked here against the lowest-ID rule
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (tie_mode == 1) {
+            return { weights };
+        }
+        return test_inkrouter_mm::fusion_test_nodes();
+    }
+    bool verify_backend_result(ggml_backend_t backend) override {
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        if (tie_mode != 1 || strcmp(name, "CUDA") != 0) {
+            return true;
+        }
+        std::vector<float> score(n_expert, 0.0f);
+        for (int e : tie_hi)  { score[e] = 4.0f; }
+        for (int e : tie_mid) { score[e] = 2.0f; }
+        for (float & v : score) { v = 1.0f / (1.0f + expf(-v)); }
+        if (bias_probs) {
+            for (int e : tie_bias) { score[e] += 0.5f; }
+        }
+        std::vector<int32_t> want(n_expert);
+        std::iota(want.begin(), want.end(), 0);
+        std::stable_sort(want.begin(), want.end(), [&](int32_t a, int32_t b) { return score[a] > score[b]; });
+        want.resize(n_used);
+        std::sort(want.begin(), want.end());
+        std::vector<int32_t> row(n_used);
+        for (int64_t t = 0; t < T; ++t) {
+            const size_t off = (size_t) t * selected_experts->nb[1];
+            ggml_backend_tensor_get(selected_experts, row.data(), off, n_used * sizeof(int32_t));
+            std::sort(row.begin(), row.end());
+            if (row != want) {
+                printf("[INKROUTER_EXACT] token %lld: ties not broken by the lowest expert ID ", (long long) t);
+                return false;
+            }
+        }
+        return true;
     }
 };
 
