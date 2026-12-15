@@ -27,6 +27,7 @@ enum common_pit_status : int32_t {
     COMMON_PIT_UNSUPPORTED   = 3, // the request's sampler chain cannot be replayed statelessly (penalties, grammar, ...)
     COMMON_PIT_REPLACED      = 4, // the token was not drawn from p (server swapped it, e.g. forced think-block close)
     COMMON_PIT_NOT_CAPTURED  = 5, // the token came from a code path that has no verify row to read (not a failure of the sampler)
+    COMMON_PIT_FORCED        = 6, // the server forced this token or every token from here on (think-block close, test hook, synthetic acceptance)
 };
 
 struct common_pit_value {
@@ -34,30 +35,33 @@ struct common_pit_value {
     double  u = 0.0; // randomized PIT value in [0, 1)
     double  p = 0.0; // probability of the emitted token under the sampled distribution
     double  c = 0.0; // mass of all tokens ranked before it
+    int32_t path = 0; // row the distribution came from: 1 = full-vocabulary row, 2 = GPU top-K candidate row
 };
 
-// probs[0..n): non-negative weights of the sampled distribution (normalised here, so softmax numerators are fine);
-// k: index of the emitted token in probs; v: uniform(0,1) draw. O(n), no allocation.
-static inline common_pit_value common_pit_from_probs(const double * probs, size_t n, size_t k, double v) {
+// w[0..n): non-negative weights of the sampled distribution (normalised here, so softmax numerators are fine);
+// ids[0..n): the token id of each entry, used only to order ties (null: the index is the id);
+// k: index of the emitted token in w; v: uniform(0,1) draw. One pass, no allocation, no sort.
+static inline common_pit_value common_pit_from_cands(const double * w, const int32_t * ids, size_t n, size_t k, double v) {
     common_pit_value r;
-    if (probs == nullptr || k >= n) {
+    if (w == nullptr || k >= n) {
         r.status = COMMON_PIT_OUT_OF_SUPPORT;
         return r;
     }
-    const double pk = probs[k];
+    const double pk = w[k];
     if (!(pk > 0.0) || !std::isfinite(pk)) {
         r.status = COMMON_PIT_OUT_OF_SUPPORT;
         return r;
     }
+    const int64_t idk = ids ? (int64_t) ids[k] : (int64_t) k;
     double z  = 0.0;
     double cb = 0.0;
     for (size_t j = 0; j < n; ++j) {
-        const double pj = probs[j];
+        const double pj = w[j];
         if (!(pj > 0.0) || !std::isfinite(pj)) {
             continue;
         }
         z += pj;
-        if (pj > pk || (pj == pk && j < k)) {
+        if (pj > pk || (pj == pk && (ids ? (int64_t) ids[j] : (int64_t) j) < idk)) {
             cb += pj;
         }
     }
@@ -70,4 +74,9 @@ static inline common_pit_value common_pit_from_probs(const double * probs, size_
     }
     r.u = u < 0.0 ? 0.0 : u;
     return r;
+}
+
+// the same with the index as the token id
+static inline common_pit_value common_pit_from_probs(const double * probs, size_t n, size_t k, double v) {
+    return common_pit_from_cands(probs, nullptr, n, k, v);
 }

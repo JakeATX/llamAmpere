@@ -368,11 +368,11 @@ json server_task_result_cmpl_final::pit_to_json() const {
     json p = json::array();
     json st = json::array();
     json counts = {
-        {"ok", 0}, {"no_logits", 0}, {"out_of_support", 0}, {"unsupported", 0}, {"replaced", 0}, {"not_captured", 0},
+        {"ok", 0}, {"no_logits", 0}, {"out_of_support", 0}, {"unsupported", 0}, {"replaced", 0}, {"not_captured", 0}, {"forced", 0},
     };
-    static const char * names[] = { "ok", "no_logits", "out_of_support", "unsupported", "replaced", "not_captured" };
+    static const char * names[] = { "ok", "no_logits", "out_of_support", "unsupported", "replaced", "not_captured", "forced" };
     for (const auto & v : pit_log) {
-        const int32_t s = v.status >= 0 && v.status <= COMMON_PIT_NOT_CAPTURED ? v.status : COMMON_PIT_NOT_CAPTURED;
+        const int32_t s = v.status >= 0 && v.status <= COMMON_PIT_FORCED ? v.status : COMMON_PIT_NOT_CAPTURED;
         counts[names[s]] = counts[names[s]].get<int>() + 1;
         st.push_back(s);
         if (s == COMMON_PIT_OK) {
@@ -388,7 +388,13 @@ json server_task_result_cmpl_final::pit_to_json() const {
         {"note",    pit_note},
         {"n",       pit_log.size()},
         {"counts",  counts},
-        {"status",  st}, // 0 ok, 1 no_logits, 2 out_of_support, 3 unsupported, 4 replaced, 5 not_captured
+        // which verify rows were read ("cpu_full": full-vocabulary rows; "gpu_topk": GPU top-K candidate rows, the shipped q88 verify path)
+        {"rows",    json {{"cpu_full", pit_rows_full}, {"gpu_topk", pit_rows_topk}}},
+        // the sampler's direct counts, next to the PIT result: mb_kept = draft tokens kept although the exact acceptance test rejected them
+        {"verify",  json {{"mb_on", pit_mb_on}, {"pq_positions", pit_pq_pos}, {"mb_kept_tokens", pit_pq_mb_kept},
+                          {"extra_accepted", pit_pq_extra},
+                          {"mb_kept_share", n_decoded > 0 ? (double) pit_pq_mb_kept / (double) n_decoded : 0.0}}},
+        {"status",  st}, // 0 ok, 1 no_logits, 2 out_of_support, 3 unsupported, 4 replaced(unused), 5 not_captured, 6 forced
         {"u",       u},
         {"p",       p},
     };

@@ -459,6 +459,9 @@ struct server_task_result_cmpl_final : server_task_result {
     bool pit_active = false; // computed for this request (false: asked for, but not computed; see pit_note)
     std::string pit_note; // what distribution the values refer to, or why the request's sampler chain could not be replayed
     std::vector<common_pit_value> pit_log;
+    uint64_t pit_rows_full = 0, pit_rows_topk = 0; // which verify rows the values came from
+    bool     pit_mb_on = false;                    // mode-biased acceptance requested for this slot
+    uint64_t pit_pq_pos = 0, pit_pq_mb_kept = 0, pit_pq_extra = 0; // the sampler's direct p/q counters
     json pit_to_json() const;
     std::vector<std::string>  response_fields;
 

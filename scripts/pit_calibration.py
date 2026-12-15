@@ -24,6 +24,19 @@ Usage
   pit_calibration.py --analyze-only /path/to/dir/pit_spec-off.json ...                (re-analyse saved runs)
   pit_calibration.py --selftest                                                       (stats code check, no server)
 
+What a PASS does and does not prove
+  * PASS: at this number of values no bin moved by more than about the printed detectable drift, and the u values look flat.
+    At 40,000 values the gate sees a single bin moving by ~0.7 percentage points; a sampler that replaces ~1 % of tokens
+    with the likeliest token is caught at most about 1 time in 5 (often not at all), ~3 % almost always. So a PASS bounds the affected share of
+    tokens to roughly 1-2 %. It does NOT show the sampler is exact, and it says nothing about quality.
+  * The reference is the server's own verify row (the logits the sampler used). The gate therefore tests the sampling and
+    acceptance pipeline given the rows. It cannot see a wrong row (a kernel/numerics bug in the verify batch). Use
+    --rowcheck-ref (below) to compare the arm's per-token probabilities against a plain-decode (spec-off) server.
+  * Next to every result the server's own count of mode-biased kept tokens is printed (pit.verify.mb_kept_tokens), so a
+    PASS can be read against how many tokens mb actually touched.
+  * Tokens after a forced think-block close are excluded by the server, and this client sends reasoning_answer_reserve = 0
+    so no close is forced. An arm with more than --max-nonok (default 0.5 %) values that are not ok is INVALID (not a result).
+
 Notes
   * "mode-biased" (mb) is a different sampling rule, not an exact one. This gate measures how different. It is not a
     quality verdict: the numbers say how far the emitted tokens' distribution moves from the model's, nothing more.
@@ -74,6 +87,9 @@ NEUTRAL = {
     "repeat_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0,
     "dry_multiplier": 0.0, "xtc_probability": 0.0, "mirostat": 0,
 }
+
+# the server's answer reserve force-closes a think block after ~256 tokens; tokens after that are forced, not drawn
+NO_FORCED_CLOSE = {"reasoning_answer_reserve": 0}
 
 ARM_RECIPES = {
     "spec-off":   "LLAMA_SERVER_PIT=1 llama-server -m MODEL <your usual flags> --spec-type none",
@@ -193,12 +209,13 @@ def analyse(u, bins=10, alpha=0.001):
     out["mean_u_se"] = math.sqrt(1.0 / 12.0 / n)
 
     # smallest single-bin drift this n can see at 80 % power: (z_alpha + z_beta) * sd
-    out["detectable_bin_drift"] = (norm_isf(alpha / 2.0) + 0.8416) * math.sqrt(pb * (1 - pb) / n)
+    # (same Bonferroni z as the bin rule above, so this is the drift the bin rule can see)
+    out["detectable_bin_drift"] = (z + 0.8416) * math.sqrt(pb * (1 - pb) / n)
     out["verdict"] = "PASS" if (out["chi2_p"] >= alpha and out["ks_p"] >= alpha and not out["bins_outside"]) else "DIFFERS"
     return out
 
 
-def describe(name, res, counts=None):
+def describe(name, res, counts=None, extra=None):
     L = []
     if "error" in res:
         return ["%s: %s" % (name, res["error"])]
@@ -221,10 +238,14 @@ def describe(name, res, counts=None):
     else:
         L.append("   RESULT: DIFFERS. The emitted tokens are not distributed as the model's own distribution (a measured difference; "
                  "it says how large, not whether the output is worse).")
+    L.append("   power at this n: a sampler that swaps ~1 %% of tokens for the likeliest one is caught at most about 1 time in 5 (often not at all), ~3 %% almost always "
+             "(simulated). A PASS bounds the affected share to roughly 1-2 %%; it does not prove exactness.")
     if counts:
         bad = {k: v for k, v in counts.items() if k != "ok" and v}
         if bad:
             L.append("   values the server could not give (excluded): " + ", ".join("%s=%d" % kv for kv in sorted(bad.items())))
+    if extra:
+        L += extra
     return L
 
 # ------------------------------------------------------------------------------------------------ server I/O
@@ -246,14 +267,18 @@ def collect(arm, base, args):
         except Exception:
             prompts = [p for p in txt.split("\n\n") if p.strip()]
     kw = json.loads(args.chat_template_kwargs) if args.chat_template_kwargs else None
+    if args.no_think and kw is None:
+        kw = {"enable_thinking": False}
     u, counts, n_req, n_tok = [], {}, 0, 0
+    verify = {"mb_on": False, "pq_positions": 0, "mb_kept_tokens": 0, "extra_accepted": 0}
+    rows = {"cpu_full": 0, "gpu_topk": 0}
     t0 = time.time()
     note = None
     order = list(range(len(prompts)))
     while len(u) < args.n_tokens:
-        i = order[n_req % len(order)]
         if n_req % len(order) == 0:
             rng.shuffle(order)
+        i = order[n_req % len(order)]
         payload = {
             "messages": [{"role": "user", "content": prompts[i]}],
             "temperature": args.temperature,
@@ -265,6 +290,7 @@ def collect(arm, base, args):
         }
         if not args.server_sampling:
             payload.update(NEUTRAL)
+        payload.update(NO_FORCED_CLOSE)
         if kw:
             payload["chat_template_kwargs"] = kw
         try:
@@ -280,15 +306,97 @@ def collect(arm, base, args):
         for k, v in pit["counts"].items():
             counts[k] = counts.get(k, 0) + v
         u.extend(x for x in pit["u"] if x is not None)
+        vv = pit.get("verify", {})
+        verify["mb_on"] = verify["mb_on"] or bool(vv.get("mb_on"))
+        for k in ("pq_positions", "mb_kept_tokens", "extra_accepted"):
+            verify[k] += int(vv.get(k, 0))
+        for k in rows:
+            rows[k] += int(pit.get("rows", {}).get(k, 0))
         n_tok += pit["n"]
         n_req += 1
         if n_req % 10 == 0:
             print("  %s: %d requests, %d generated tokens, %d usable u values (%.0f s)" % (
                 arm, n_req, n_tok, len(u), time.time() - t0), file=sys.stderr)
     u = u[: args.n_tokens]
-    return {"arm": arm, "url": base, "n_requests": n_req, "n_tokens": n_tok, "counts": counts, "note": note,
+    run = {"arm": arm, "url": base, "n_requests": n_req, "n_tokens": n_tok, "counts": counts, "note": note,
+           "verify": verify, "rows": rows,
             "settings": {"temperature": args.temperature, "max_tokens": args.max_tokens,
                          "server_sampling": args.server_sampling, "seed": args.seed}, "u": u}
+    bad = n_tok - counts.get("ok", 0)
+    if n_tok and bad / n_tok > args.max_nonok:
+        run["invalid"] = ("%d of %d generated tokens (%.2f %%) have no usable value (%s); above --max-nonok %.2f %%, so this arm did not test the path"
+                          % (bad, n_tok, 100.0 * bad / n_tok, ", ".join("%s=%d" % kv for kv in sorted(counts.items()) if kv[0] != "ok" and kv[1]),
+                             100.0 * args.max_nonok))
+    if counts.get("out_of_support", 0):
+        run.setdefault("flags", []).append("out_of_support=%d: tokens the sampled distribution gives probability 0 (a finding by itself)" % counts["out_of_support"])
+    return run
+
+# ------------------------------------------------------------------------------------------------ row cross-check
+
+def rowcheck(arm, url, ref, args):
+    """Compare the arm's per-token probabilities with a plain-decode server's, for the same tokens at the same positions.
+
+    1. draw a few fresh requests from the arm (native /completion, prompt = token ids) and keep tokens + the arm's own p;
+    2. for a random sample of positions, ask the reference server for the next-token distribution after prompt + tokens[:j]
+       (n_predict 1, n_probs = 256, cache on, so each step is one token) and read p of the arm's token;
+    3. report |ln(p_arm / p_ref)| (a numerics gap between verify rows and plain rows) and the reference-row PIT of the same tokens.
+    Needs neutral sampling at temperature 1 (the reference probabilities are the raw softmax)."""
+    rng = random.Random(args.seed + 17)
+    out = ["   -- row cross-check against %s (%d positions)" % (ref, args.rowcheck_n)]
+    seqs = []
+    for r in range(args.rowcheck_requests):
+        pr = PROMPTS[(r * 7 + args.seed) % len(PROMPTS)]
+        tmpl = post(url.rstrip("/") + "/apply-template", {"messages": [{"role": "user", "content": pr}]}, args.timeout)["prompt"]
+        ptoks = post(url.rstrip("/") + "/tokenize", {"content": tmpl, "add_special": False, "parse_special": True}, args.timeout)["tokens"]
+        body = {"prompt": ptoks, "n_predict": 256, "temperature": args.temperature, "seed": args.seed * 7919 + r, "pit": True,
+                "return_tokens": True, "cache_prompt": False}
+        body.update(NEUTRAL)
+        body.update(NO_FORCED_CLOSE)
+        resp = post(url.rstrip("/") + "/completion", body, args.timeout)
+        pit = resp.get("pit") or {}
+        if not pit.get("enabled"):
+            return out + ["   cross-check skipped: the arm server did not compute PIT values (%s)" % pit.get("note")]
+        seqs.append((ptoks, resp["tokens"], pit["p"]))
+    positions = [(i, j) for i, (_, t, p) in enumerate(seqs) for j in range(min(len(t), len(p))) if p[j] is not None]
+    rng.shuffle(positions)
+    positions = sorted(positions[: args.rowcheck_n])
+    gaps, u_ref, skipped = [], [], 0
+    for (i, j) in positions:
+        ptoks, toks, ps = seqs[i]
+        body = {"prompt": ptoks + toks[:j], "n_predict": 1, "n_probs": 256, "temperature": 1.0, "cache_prompt": True,
+                "post_sampling_probs": False}
+        body.update(NEUTRAL)
+        body["top_k"] = 0
+        resp = post(ref.rstrip("/") + "/completion", body, args.timeout)
+        tops = resp["completion_probabilities"][0]["top_logprobs"]
+        t = toks[j]
+        probs = [(e["id"], math.exp(e["logprob"])) for e in tops]
+        hit = [pp for (tid, pp) in probs if tid == t]
+        if hit:
+            p_ref = hit[0]
+            c = sum(pp for (tid, pp) in probs if pp > p_ref or (pp == p_ref and tid < t))
+            u_ref.append(min(c + rng.random() * p_ref, 1.0 - 1e-12))
+            gaps.append(abs(math.log(ps[j] / p_ref)))
+        else:
+            s_top = sum(pp for _, pp in probs)
+            if s_top >= 0.9:
+                u_ref.append(s_top + rng.random() * (1.0 - s_top))  # below the listed tokens: lands in the top bin(s) either way
+            else:
+                skipped += 1
+    if not gaps:
+        return out + ["   cross-check produced no usable positions"]
+    gaps.sort()
+    q = lambda f: gaps[min(len(gaps) - 1, int(f * len(gaps)))]
+    ok = q(0.99) < args.rowcheck_tol
+    out.append("   |ln(p_arm / p_ref)| over %d tokens: median %.4f, 90th pct %.4f, 99th pct %.4f, max %.4f  (%s: tolerance %.3f on the 99th pct)" % (
+        len(gaps), q(0.5), q(0.9), q(0.99), gaps[-1], "ROWS AGREE" if ok else "ROWS DIFFER", args.rowcheck_tol))
+    if len(u_ref) >= 100:
+        a = analyse(u_ref, 10, args.alpha)
+        out.append("   PIT of the same tokens against the plain-decode rows: chi-square p = %.3g, KS p = %.3g, n = %d%s" % (
+            a["chi2_p"], a["ks_p"], a["n"], " (small n: only a gross difference shows)" if a["n"] < 5000 else ""))
+    if skipped:
+        out.append("   %d positions skipped (token outside the reference's top 256 and listed mass below 0.9)" % skipped)
+    return out
 
 # ------------------------------------------------------------------------------------------------ main
 
@@ -298,7 +406,26 @@ def report(runs, args):
     for r in runs:
         res = analyse(r["u"], args.bins, args.alpha)
         results[r["arm"]] = res
-        lines += describe(r["arm"], res, r.get("counts"))
+        extra = []
+        if r.get("rows"):
+            extra.append("   verify rows read: %d full-vocabulary (cpu_full), %d GPU top-K candidate rows (gpu_topk, the shipped top-k>0 verify path)" % (
+                r["rows"].get("cpu_full", 0), r["rows"].get("gpu_topk", 0)))
+        v = r.get("verify")
+        if v:
+            share = v["mb_kept_tokens"] / r["n_tokens"] if r.get("n_tokens") else 0.0
+            extra.append("   server's own count: mode-biased acceptance %s; draft tokens kept although the exact test rejected them: %d of %d generated "
+                         "(%.3f %%); positions verified with p/q: %d" % ("ON" if v["mb_on"] else "off", v["mb_kept_tokens"], r["n_tokens"], 100 * share, v["pq_positions"]))
+        for f in r.get("flags", []):
+            extra.append("   FLAG: " + f)
+        if r.get("rowcheck"):
+            extra += r["rowcheck"]
+        if r.get("invalid"):
+            lines.append("== %s: INVALID, no result. %s" % (r["arm"], r["invalid"]))
+            lines += extra
+            lines.append("")
+            results[r["arm"]]["verdict"] = "INVALID"
+            continue
+        lines += describe(r["arm"], res, r.get("counts"), extra)
         if r.get("note"):
             lines.append("   distribution tested against: " + r["note"])
         lines.append("")
@@ -311,6 +438,8 @@ def report(runs, args):
                 continue
             lines.append("   %-12s %8d %10.4g %10.4g %10.5f %9.3f%% %s" % (
                 r["arm"], x["n"], x["chi2_p"], x["ks_p"], x["tv"], 100 * x["max_bin_dev"], x["verdict"]))
+    lines.append("Limits: the gate's reference is the server's own verify row; it checks the sampling/acceptance pipeline given the rows, not the rows. "
+                 "Family-wise false-alarm chance per arm is at most about %.3f (chi-square, KS and the bin rule, each at alpha %g)." % (3 * args.alpha, args.alpha))
     print("\n".join(lines))
     return results
 
@@ -336,6 +465,40 @@ def selftest():
     # false-positive rate over 300 clean runs should be about alpha (0.001): allow up to 3
     fp = sum(analyse([rng.random() for _ in range(5000)])["verdict"] == "DIFFERS" for _ in range(300))
     assert fp <= 3, fp
+    # power at the real n: LM-like rows, a sampler that replaces a share of tokens with the likeliest one
+    def power(share, runs=10, n=40000):
+        det = 0
+        for _ in range(runs):
+            u = []
+            while len(u) < n:
+                lg = [rng.gauss(0, 2) for _ in range(200)]
+                for _ in range(6):
+                    lg[rng.randrange(200)] = rng.gauss(8, 1.5)
+                m = max(lg)
+                w = [math.exp(x - m) for x in lg]
+                z = sum(w)
+                order = sorted(range(200), key=lambda k: -w[k])
+                cum, c = 0.0, {}
+                for k in order:
+                    c[k] = cum
+                    cum += w[k] / z
+                for _ in range(400):
+                    r = rng.random() * z
+                    acc, tok = 0.0, order[-1]
+                    for k in order:
+                        acc += w[k]
+                        if acc >= r:
+                            tok = k
+                            break
+                    if rng.random() < share:
+                        tok = order[0]
+                    u.append(c[tok] + rng.random() * w[tok] / z)
+            det += analyse(u[:n])["verdict"] == "DIFFERS"
+        return det / runs
+    pw = {sh: power(sh) for sh in (0.0, 0.01, 0.03)}
+    assert pw[0.0] <= 0.1 and pw[0.03] >= 0.8, pw
+    print("selftest power at 40,000 values (10 runs each): 0%% swapped -> %.0f%% flagged, 1%% -> %.0f%%, 3%% -> %.0f%%" % (
+        100 * pw[0.0], 100 * pw[0.01], 100 * pw[0.03]))
     print("selftest OK: exact-like u passes (p=%.3f), 2.2%% bin shift is caught (max bin drift %.2f points, chi2 p=%.2g), "
           "false alarms %d/300" % (r["chi2_p"], 100 * rb["max_bin_dev"], rb["chi2_p"], fp))
 
@@ -348,10 +511,16 @@ def main():
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--server-sampling", action="store_true", help="do not send neutral sampling values; use the server's own sampler settings (only temperature is sent)")
     ap.add_argument("--chat-template-kwargs", default=None, help='JSON, e.g. \'{"enable_thinking": false}\'')
+    ap.add_argument("--no-think", action="store_true", help="send chat_template_kwargs {\"enable_thinking\": false} (also pass the same to every arm)")
     ap.add_argument("--prompts", default=None, help="file: one prompt per line, or blank-line separated, or JSONL with a 'prompt' field")
     ap.add_argument("--bins", type=int, default=10)
     ap.add_argument("--alpha", type=float, default=0.001)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--max-nonok", type=float, default=0.005, help="an arm with a larger share of tokens without a usable value is INVALID (default 0.005)")
+    ap.add_argument("--rowcheck-ref", default=None, metavar="URL", help="plain-decode (spec-off) server URL: after each arm, score a sample of the arm's own tokens on this server and compare per-token probabilities")
+    ap.add_argument("--rowcheck-n", type=int, default=1500, help="positions to cross-check per arm")
+    ap.add_argument("--rowcheck-requests", type=int, default=8, help="fresh requests of 256 tokens drawn from the arm for the cross-check")
+    ap.add_argument("--rowcheck-tol", type=float, default=0.05, help="rows count as agreeing if the 99th percentile of |ln(p_arm/p_ref)| is below this (informal default, not measured)")
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--out", default=None, help="directory for the raw u values (pit_<arm>.json)")
     ap.add_argument("--analyze-only", nargs="+", metavar="FILE", help="re-analyse saved pit_<arm>.json files")
@@ -379,6 +548,8 @@ def main():
             name, url = a.split("=", 1)
             print("arm %s: collecting %d values from %s" % (name, args.n_tokens, url), file=sys.stderr)
             run = collect(name, url, args)
+            if args.rowcheck_ref:
+                run["rowcheck"] = rowcheck(name, url, args.rowcheck_ref, args)
             runs.append(run)
             if args.out:
                 os.makedirs(args.out, exist_ok=True)

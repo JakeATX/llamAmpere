@@ -103,6 +103,18 @@ static void test_math() {
     CHECK(std::fabs(common_pit_from_probs(p.data(), n, 3, 0.0).c - 0.80) < 1e-15, "tie: higher id ranks after the lower id");
     CHECK(std::fabs(common_pit_from_probs(p.data(), n, 0, 0.0).c - 0.90) < 1e-15, "tie at the tail");
 
+    // the same distribution listed in another order with explicit ids gives the same value for every token
+    {
+        const std::vector<int32_t> perm = { 4, 0, 5, 2, 1, 3 };
+        std::vector<double> pw(n); std::vector<int32_t> pid(n);
+        for (size_t i = 0; i < n; ++i) { pw[i] = p[(size_t) perm[i]]; pid[i] = perm[i]; }
+        for (size_t i = 0; i < n; ++i) {
+            const auto a = common_pit_from_probs(p.data(), n, (size_t) perm[i], 0.37);
+            const auto b = common_pit_from_cands(pw.data(), pid.data(), n, i, 0.37);
+            CHECK(std::fabs(a.u - b.u) < 1e-15, "order independent (token %d)", perm[i]);
+        }
+    }
+
     // unnormalised weights give the same value
     std::vector<double> w(n);
     for (size_t k = 0; k < n; ++k) { w[k] = p[k] * 37.5; }
@@ -176,7 +188,6 @@ static void test_replay() {
         for (int i = 0; i < n; ++i) { order[(size_t) i] = i; }
         std::sort(order.begin(), order.end(), [&](int a, int b) { return row[(size_t) a] > row[(size_t) b]; });
         CHECK(ids.size() == 5, "5 candidates, got %zu", ids.size());
-        CHECK(std::is_sorted(ids.begin(), ids.end()), "ids ascending");
         double z = 0.0;
         for (int i = 0; i < 5; ++i) { z += std::exp((double) row[(size_t) order[(size_t) i]] / 0.7); }
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -204,6 +215,32 @@ static void test_replay() {
         CHECK(ia == ia2 && wa == wa2, "replay is deterministic and does not advance the chain");
         llama_sampler_free(a);
         llama_sampler_free(b);
+    }
+
+    // a GPU top-K candidate row (the 20 best logits, value desc) replayed from the top-k split point gives the same
+    // distribution as the full row through the whole chain (this is how the production tail sees the card's rows)
+    {
+        llama_sampler * c = make_chain(20, 0.95f, 0.0f, 0.9f, 1);
+        std::vector<llama_token> ids_f, ids_k; std::vector<double> w_f, w_k;
+        CHECK(common_sampler_pit_chain_dist(c, row.data(), n, ids_f, w_f), "full row replay");
+        std::vector<int> order((size_t) n);
+        for (int i = 0; i < n; ++i) { order[(size_t) i] = i; }
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return row[(size_t) a] > row[(size_t) b]; });
+        std::vector<llama_token> cid; std::vector<float> clg;
+        for (int i = 0; i < 20; ++i) { cid.push_back(order[(size_t) i]); clg.push_back(row[(size_t) order[(size_t) i]]); }
+        CHECK(common_sampler_pit_chain_dist_cands(c, 0, cid.data(), clg.data(), 20, ids_k, w_k), "candidate row replay");
+        double zf = 0.0, zk = 0.0;
+        for (double x : w_f) { zf += x; }
+        for (double x : w_k) { zk += x; }
+        CHECK(ids_f.size() == ids_k.size(), "same kept set: %zu vs %zu", ids_f.size(), ids_k.size());
+        for (size_t i = 0; i < ids_f.size(); ++i) {
+            const auto it = std::find(ids_k.begin(), ids_k.end(), ids_f[i]);
+            CHECK(it != ids_k.end(), "token %d kept on both rows", ids_f[i]);
+            if (it != ids_k.end()) {
+                CHECK(std::fabs(w_f[i] / zf - w_k[(size_t) (it - ids_k.begin())] / zk) < 1e-9, "same probability for token %d", ids_f[i]);
+            }
+        }
+        llama_sampler_free(c);
     }
 
     // stateful or random chains are refused with a reason
@@ -255,13 +292,13 @@ static law_result run_law(llama_sampler * gate_chain, int n_rows, int per_row, u
         assert(ok); (void) ok;
         for (int i = 0; i < per_row; ++i) {
             const llama_token t = sampler(row);
-            const auto it = std::lower_bound(ids.begin(), ids.end(), t);
-            if (it == ids.end() || *it != t) { // outside the gate's support: count as u = 0 (fails the law)
+            const auto it = std::find(ids.begin(), ids.end(), t);
+            if (it == ids.end()) { // outside the gate's support: count as u = 0 (fails the law)
                 u.push_back(0.0);
                 continue;
             }
             const double v = std::uniform_real_distribution<double>(0.0, 1.0)(vrng);
-            const auto r2 = common_pit_from_probs(w.data(), w.size(), (size_t) (it - ids.begin()), v);
+            const auto r2 = common_pit_from_cands(w.data(), ids.data(), w.size(), (size_t) (it - ids.begin()), v);
             assert(r2.status == COMMON_PIT_OK);
             u.push_back(r2.u);
         }

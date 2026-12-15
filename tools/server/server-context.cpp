@@ -1732,6 +1732,10 @@ struct server_slot {
     std::mt19937_64 pit_rng;          // the randomization v, independent of every sampler stream
     std::vector<llama_token> pit_ids; // scratch
     std::vector<double>      pit_w;   // scratch
+    std::vector<llama_token_data> pit_cur; // scratch
+    bool pit_forced = false;          // a forced think-block close happened: every later token is excluded (stopping time)
+    uint64_t pit_rows_full = 0;       // verify rows read as full-vocabulary rows
+    uint64_t pit_rows_topk = 0;       // verify rows read as GPU top-K candidate rows
     std::vector<common_pit_value> pit_log; // one entry per generated token, in order
 
     bool has_next_token = true;
@@ -2117,10 +2121,14 @@ struct server_slot {
         spec_tree_rounds = spec_tree_won = spec_tree_tokens = 0;
         generated_tokens.clear();
         generated_token_probs.clear();
-        pit_on = pit_active = false;
+        pit_on = pit_active = pit_forced = false;
+        pit_rows_full = pit_rows_topk = 0;
         pit_note.clear();
         pit_smpl.reset();
-        pit_log.clear();
+        std::vector<common_pit_value>().swap(pit_log);
+        std::vector<llama_token>().swap(pit_ids);
+        std::vector<double>().swap(pit_w);
+        std::vector<llama_token_data>().swap(pit_cur);
         draft_vocab_observed = false;
         draft_vocab_bypass = false;
         draft_vocab_recent.clear();
@@ -7290,13 +7298,15 @@ private:
                 return false;
             }
 
-            // served-distribution calibration gate: needs the full-vocabulary logits row of every emitted token, like
-            // pre-sampling probabilities do, so GPU top-K candidate / greedy verify and backend sampling are off for it
+            // served-distribution calibration gate: reads the verify row the sampler used, full or GPU top-K candidates, so it
+            // changes no verify path; a row the host never sees (backend-drawn token, GPU greedy verify) is counted as no_logits
             slot.pit_on = task.params.pit;
             slot.pit_active = false;
             slot.pit_note.clear();
             slot.pit_smpl.reset();
             slot.pit_log.clear();
+            slot.pit_forced = false;
+            slot.pit_rows_full = slot.pit_rows_topk = 0;
             if (slot.pit_on) {
                 if (!server_pit_enabled()) {
                     slot.pit_note = "not computed: the server was not started with LLAMA_SERVER_PIT=1";
@@ -7322,11 +7332,13 @@ private:
                         slot.pit_note = "distribution = softmax of the logits of the candidates that survive the request's sampler chain "
                             "(" + common_sampler_print(slot.pit_smpl.get()) + "), taken from the target model's own verify row at the "
                             "position the token was emitted from; token order = probability descending, ties by lower token id; "
-                            "u = C + v*p with v ~ U(0,1)";
+                            "u = C + v*p with v ~ U(0,1). LIMIT: the reference is the server's own verify row (same logits the sampler used), so "
+                            "this tests the sampling / acceptance pipeline given the rows; it cannot see a wrong row (a numerics or kernel bug in the "
+                            "verify batch). Tokens after a forced think-block close are excluded (status 6).";
                     }
                 }
             }
-            const bool need_pre_sample_logits = (task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs) || slot.pit_active;
+            const bool need_pre_sample_logits = (task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs);
 
             bool use_backend_sampling = true;
 
@@ -7546,8 +7558,7 @@ private:
                 const bool special = params_base.special || slot.task->params.sampling.preserved_tokens.count(tok) > 0;
                 result.text_to_send = common_token_to_piece(slot.ctx_tgt, tok, special);
                 result.probs.clear();
-                result.pit = common_pit_value();
-                result.pit.status = COMMON_PIT_REPLACED;
+                // result.pit stays: the end-of-generation token was drawn from the chain, this entry is its value
             }
         }
 
@@ -7870,26 +7881,54 @@ private:
         if (!slot.pit_active) {
             return;
         }
-        // a compact row (GPU top-K candidates) or a token the backend already drew has no full distribution on the host
-        if (llama_get_sampled_candidates_ith(slot.ctx_tgt, row) != nullptr ||
-                llama_get_sampled_token_ith(slot.ctx_tgt, row) != LLAMA_TOKEN_NULL) {
+        // after a forced think-block close the production sampler carries a reasoning budget: its law is "forced token", not the
+        // chain's. The close is decided from history only, so excluding every later token is a stopping time and keeps the rest uniform.
+        if (slot.pit_forced || common_sampler_has_rbudget(slot.smpl.get())) {
+            slot.pit_forced = true;
+            result.pit.status = COMMON_PIT_FORCED;
+            return;
+        }
+        // a token the backend already drew has no distribution on the host
+        if (llama_get_sampled_token_ith(slot.ctx_tgt, row) != LLAMA_TOKEN_NULL) {
             result.pit.status = COMMON_PIT_NO_LOGITS;
             return;
         }
-        const float * lg = llama_get_logits_ith(slot.ctx_tgt, row);
-        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
         std::string why;
-        if (lg == nullptr || !common_sampler_pit_dist(slot.pit_smpl.get(), lg, n_vocab, slot.pit_ids, slot.pit_w, &why)) {
-            result.pit.status = lg == nullptr ? COMMON_PIT_NO_LOGITS : COMMON_PIT_UNSUPPORTED;
+        bool ok;
+        int32_t path;
+        if (const llama_token * cand = llama_get_sampled_candidates_ith(slot.ctx_tgt, row)) {
+            // GPU top-K candidate row: ids + logits as the card returned them; the chain is replayed from the production split point
+            const float * sl = llama_get_sampled_logits_ith(slot.ctx_tgt, row);
+            const int32_t n = (int32_t) llama_get_sampled_logits_count_ith(slot.ctx_tgt, row);
+            if (sl == nullptr || llama_get_sampled_probs_ith(slot.ctx_tgt, row) != nullptr) {
+                result.pit.status = COMMON_PIT_NO_LOGITS;
+                return;
+            }
+            ok = common_sampler_pit_dist_topk(slot.pit_smpl.get(), cand, sl, n, slot.pit_ids, slot.pit_w, &why, &slot.pit_cur);
+            path = 2;
+        } else {
+            const float * lg = llama_get_logits_ith(slot.ctx_tgt, row);
+            if (lg == nullptr) {
+                result.pit.status = COMMON_PIT_NO_LOGITS;
+                return;
+            }
+            ok = common_sampler_pit_dist(slot.pit_smpl.get(), lg, llama_vocab_n_tokens(vocab), slot.pit_ids, slot.pit_w, &why, &slot.pit_cur);
+            path = 1;
+        }
+        if (!ok) {
+            result.pit.status = COMMON_PIT_UNSUPPORTED;
             return;
         }
-        const auto it = std::lower_bound(slot.pit_ids.begin(), slot.pit_ids.end(), result.tok);
-        if (it == slot.pit_ids.end() || *it != result.tok) {
+        (path == 1 ? slot.pit_rows_full : slot.pit_rows_topk) += 1;
+        const auto it = std::find(slot.pit_ids.begin(), slot.pit_ids.end(), result.tok);
+        if (it == slot.pit_ids.end()) {
             result.pit.status = COMMON_PIT_OUT_OF_SUPPORT;
+            result.pit.path = path;
             return;
         }
         const double v = std::uniform_real_distribution<double>(0.0, 1.0)(slot.pit_rng);
-        result.pit = common_pit_from_probs(slot.pit_w.data(), slot.pit_w.size(), (size_t) (it - slot.pit_ids.begin()), v);
+        result.pit = common_pit_from_cands(slot.pit_w.data(), slot.pit_ids.data(), slot.pit_w.size(), (size_t) (it - slot.pit_ids.begin()), v);
+        result.pit.path = path;
     }
 
     void populate_token_probs(const server_slot & slot, completion_token_output & result, bool post_sampling, bool special, int idx) const {
@@ -8083,6 +8122,16 @@ private:
             res->pit_note = slot.pit_note;
             res->pit_log  = std::move(slot.pit_log);
             slot.pit_log.clear();
+            res->pit_rows_full = slot.pit_rows_full;
+            res->pit_rows_topk = slot.pit_rows_topk;
+            res->pit_mb_on     = slot.task->params.sampling.spec_lossy;
+            if (slot.smpl) {
+                // the sampler's own direct counts of mode-biased acceptance (draft kept although the exact test rejected it)
+                const auto & pq = common_sampler_get_pq_stats(slot.smpl.get());
+                res->pit_pq_pos     = pq.n_pos;
+                res->pit_pq_mb_kept = pq.n_lossy;
+                res->pit_pq_extra   = pq.n_extra;
+            }
         }
 
         // populate res.probs_output
@@ -14465,8 +14514,10 @@ private:
                 llama_loopcd_apply_ith(slot.ctx_tgt, tok_idx, is_thinking);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
+            bool pit_test_forced = false;
             if (llama_tokens f; server_spec_force::get().apply(slot.task->id, slot.stats.n_gen, {}, f)) {
                 id = f[0];
+                pit_test_forced = true;
             }
 
             slot.i_batch = -1;
@@ -14518,6 +14569,9 @@ private:
             }
             if (slot.pit_active) {
                 populate_pit(slot, result, tok_idx);
+                if (pit_test_forced) {
+                    result.pit.status = COMMON_PIT_FORCED; // test hook: not drawn from the model
+                }
             }
 
             if (!process_token(result, slot)) {
@@ -14953,6 +15007,25 @@ private:
                         populate_pit(slot, tmp, row_i);
                         pit_res[i] = tmp.pit;
                     }
+                    // tokens an extra tree path commits after the chain's miss: read now, before the commits below touch the batch
+                    if (tree_k >= 0 && !tree_ext.empty()) {
+                        const common_spec_tree_path * tpath = (slot.spec_tree1_b0 >= 0 || q4s_tree_used) ? nullptr
+                            : &(leaf_won ? leaf_path : slot.spec_tree[tree_k]);
+                        for (size_t j = 0; j < tree_ext.size(); ++j) {
+                            completion_token_output r;
+                            r.tok = tree_ext[j];
+                            const int32_t row_j = tpath ? tpath->rows[accepted.size() + j]
+                                                        : slot.spec_tree1_b0 - off + slot.spec_tree1_cols[j];
+                            populate_pit(slot, r, row_j);
+                            pit_res.push_back(r.pit);
+                        }
+                    }
+                    // test hooks (forced tokens) and synthetic acceptance: tokens not drawn from the model
+                    if (slot.spec_forced || !synth_probs.empty()) {
+                        for (auto & r : pit_res) {
+                            r.status = COMMON_PIT_FORCED;
+                        }
+                    }
                 }
 
                 // [MBFIX] Under strict mode-biased (--spec-mb-kappa=3.0), default to feeding the kept count to the
@@ -15100,14 +15173,6 @@ private:
                             pre_sample_probs.push_back(std::move(r));
                         }
                     }
-                    if (slot.pit_active) {
-                        for (size_t j = 0; j < tree_ext.size(); ++j) {
-                            completion_token_output r;
-                            r.tok = tree_ext[j];
-                            populate_pit(slot, r, slot.spec_tree1_b0 - off + slot.spec_tree1_cols[j]);
-                            pit_res.push_back(r.pit);
-                        }
-                    }
                     ids.insert(ids.end(), tree_ext.begin(), tree_ext.end());
                     slot.stats.n_draft_accepted += (int32_t) tree_ext.size();
                     slot.spec_tree_won    += 1;
@@ -15173,14 +15238,6 @@ private:
                 slot.spec_replay_prefix.push_back(ids.back());
                 slot.spec_replay_prefix.insert(slot.spec_replay_prefix.end(), tree_ext.begin(), tree_ext.end() - 1);
                 slot.sampled = tree_ext.back();
-                if (slot.pit_active) {
-                    for (size_t j = 0; j < tree_ext.size(); ++j) {
-                        completion_token_output r;
-                        r.tok = tree_ext[j];
-                        populate_pit(slot, r, tp.rows[n_accepted + 1 + j]);
-                        pit_res.push_back(r.pit);
-                    }
-                }
                 ids.insert(ids.end(), tree_ext.begin(), tree_ext.end());
                 slot.stats.n_draft_accepted += (int32_t) tree_ext.size();
                 slot.spec_tree_won    += 1;
