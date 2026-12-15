@@ -3140,6 +3140,11 @@ struct ggml_backend_meta_context {
     // ggml_backend_meta_graph_optimize
     typedef int (*ggml_backend_meta_conv_ring_deps_fn_t)(struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
     ggml_backend_meta_conv_ring_deps_fn_t conv_ring_deps = nullptr;
+    // [AIGRP2C] the simple backend's AI+ MUL_MAT group reorder (CUDA: ggml_backend_cuda_ai_mmv_group_optimize)
+    typedef bool (*ggml_backend_meta_ai_mmv_barrier_fn_t)(const struct ggml_tensor * node, void * user_data);
+    typedef int (*ggml_backend_meta_ai_mmv_group_opt_fn_t)(
+        struct ggml_cgraph * cgraph, ggml_backend_meta_ai_mmv_barrier_fn_t is_barrier, void * barrier_ud);
+    ggml_backend_meta_ai_mmv_group_opt_fn_t ai_mmv_group_opt = nullptr;
 
     // Whole-window per-card CUDA graph capture (GGML_CUDA_WHOLE_GRAPH=1, default off).
     typedef enum ggml_status (*ggml_backend_meta_wg_eval_fn_t)(void * user_data, bool allow_fuse_norm, bool in_capture);
@@ -3348,15 +3353,23 @@ struct ggml_backend_meta_context {
         }
         name += ")";
 
-        // [CONVRING2C] only when every simple backend offers the same deps function (one backend type)
+        // [CONVRING2C / AIGRP2C] only when every simple backend offers the same graph_optimize helper (one backend type)
         for (size_t i = 0; i < n_devs; i++) {
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[i]));
             auto fn = reg != nullptr ? (ggml_backend_meta_conv_ring_deps_fn_t)
                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_conv_ring_alloc_deps") : nullptr;
+            auto grp_fn = reg != nullptr ? (ggml_backend_meta_ai_mmv_group_opt_fn_t)
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_ai_mmv_group_optimize") : nullptr;
             if (i == 0) {
-                conv_ring_deps = fn;
-            } else if (fn != conv_ring_deps) {
-                conv_ring_deps = nullptr;
+                conv_ring_deps   = fn;
+                ai_mmv_group_opt = grp_fn;
+            } else {
+                if (fn != conv_ring_deps) {
+                    conv_ring_deps = nullptr;
+                }
+                if (grp_fn != ai_mmv_group_opt) {
+                    ai_mmv_group_opt = nullptr;
+                }
             }
         }
 
@@ -4912,10 +4925,59 @@ static bool ggml_backend_meta_conv_ring_deps_enabled() {
     return on;
 }
 
+static bool ggml_backend_meta_ai_mmv_group_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_META_AI_MMV_GROUP");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// [AIGRP2C] Subgraph-boundary barrier for logical-graph AI+ MUL_MAT grouping under -sm tensor:
+// never start a group on or move any node across a row-split (PARTIAL -> AllReduce) MUL_MAT/MUL_MAT_ID,
+// a potential pre_gather mirrored-weight MUL_MAT, or a Hydra chunk break (hydra_brk*).
+static bool ggml_backend_meta_ai_mmv_group_barrier(const struct ggml_tensor * node, void * /*user_data*/) {
+    if (node == nullptr) {
+        return false;
+    }
+    if (node->op == GGML_OP_SCALE && strncmp(node->name, "hydra_brk", 9) == 0) {
+        return true;
+    }
+    if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
+            node->src[0] != nullptr && node->src[0]->buffer != nullptr &&
+            ggml_backend_buffer_is_meta(node->src[0]->buffer)) {
+        const auto axis = ggml_backend_meta_get_split_state(node->src[0], /*assume_sync =*/ false).axis;
+        if (axis == GGML_BACKEND_SPLIT_AXIS_0) {
+            return true; // row-split weight -> SPLIT_AXIS_PARTIAL -> AllReduce boundary
+        }
+        if (axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && node->src[1] != nullptr &&
+                node->src[1]->op != GGML_OP_MUL && node->src[1]->op != GGML_OP_RMS_NORM &&
+                node->src[1]->op != GGML_OP_ADD) {
+            return true; // conservative pre_gather guard (mirrored weight reading non-norm activation)
+        }
+    }
+    return false;
+}
+
 static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * cgraph,
                                              struct ggml_backend_graph_optimize_params * params) {
     const ggml_backend_meta_context * backend_ctx = (const ggml_backend_meta_context *) backend->context;
-    if (backend_ctx->conv_ring_deps == nullptr || params == nullptr || cgraph == nullptr ||
+    if (cgraph == nullptr) {
+        return;
+    }
+    // [AIGRP2C] run before conv_ring_deps (same order as single-card CUDA graph_optimize) so sibling AI+/AI65NL/AI8H
+    // MUL_MATs sharing src[1] are adjacent inside every per-device subgraph under -sm tensor.
+    if (backend_ctx->ai_mmv_group_opt != nullptr && ggml_backend_meta_ai_mmv_group_enabled()) {
+        const int n_moved = backend_ctx->ai_mmv_group_opt(cgraph, ggml_backend_meta_ai_mmv_group_barrier, nullptr);
+        if (n_moved > 0) {
+            static std::atomic<int> logged_grp{-1};
+            if (ggml_log_once(logged_grp)) {
+                GGML_LOG_WARN("%s: [AIGRP2C] grouped %d AI+ MUL_MAT nodes under -sm tensor (GGML_META_AI_MMV_GROUP=0 turns it off)\n",
+                              __func__, n_moved);
+            }
+        }
+    }
+    if (backend_ctx->conv_ring_deps == nullptr || params == nullptr ||
             !ggml_backend_meta_conv_ring_deps_enabled()) {
         return;
     }

@@ -17,10 +17,11 @@
 // P2P only for reductions >= GGML_CUDA_AR_P2P_MIN_BYTES (default 1 MiB), host-staged below; any canary failure = host-staged run.
 
 static constexpr int    GGML_CUDA_AR_P2P_POOL_SIZE      = GGML_CUDA_AR_LOCKSTEP_POOL_SIZE; // 3 slots
-// Cap per-GPU P2P copy-engine send buffer to 1 MiB so total P2P BAR1 scratch
-// (3 MiB dev_stage + 1 MiB dev_send + metadata = ~4 MiB/GPU) fits trivially
-// inside 256 MiB non-ReBAR BAR1 apertures without risking BAR1 exhaustion.
-static constexpr size_t GGML_CUDA_AR_P2P_MAX_COPY_BYTES = 1024 * 1024; // 1 MiB
+// Default per-GPU P2P copy-engine send buffer cap (32 MiB, matching GGML_CUDA_AR_COPY_MAX_BYTES).
+// Platform gates (ggml_cuda_ar_p2p_platform_ok) enforce BAR1 >= VRAM (full ReBAR), so a 32 MiB
+// send buffer fits comfortably while eliminating 1 MiB outer slicing on large prefill AllReduces.
+// Override via GGML_CUDA_AR_P2P_COPY_MAX_BYTES if tighter VRAM budgeting is needed.
+static constexpr size_t GGML_CUDA_AR_P2P_MAX_COPY_BYTES = 32 * 1024 * 1024; // 32 MiB
 
 struct ggml_cuda_ar_p2p_state {
     bool       enabled          = false;

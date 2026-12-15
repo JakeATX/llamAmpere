@@ -1790,17 +1790,33 @@ static uint64_t test_p2p(
             std::fprintf(stderr, "FAIL: P2P init failed (use_q8=%d)\n", use_q8);
             return total_diffs + 1;
         }
-        // Audit P2P scratch budget: per-GPU P2P-owned VRAM (dev_stage + dev_send + peer-copy share of dev_tmp + metadata)
-        // must stay compact (<= 6 MiB/GPU). The host-staged fallback scratch is not counted.
+        // Audit P2P scratch budget: with full ReBAR (BAR1 >= VRAM enforced by platform gates),
+        // default P2P-owned scratch (3 MiB dev_stage + 32 MiB dev_send + 32 MiB peer-copy share of dev_tmp + metadata)
+        // must stay <= 68 MiB/GPU, and GGML_CUDA_AR_P2P_COPY_MAX_BYTES=1048576 must still clamp it <= 6 MiB/GPU.
         const size_t p2p_vram = ggml_cuda_ar_pipeline_p2p_vram_bytes(p_p2p);
-        if (p2p_vram == 0 || p2p_vram > (6u * 1024u * 1024u)) {
-            std::fprintf(stderr, "FAIL: P2P BAR1 scratch budget exceeded (%zu bytes > 6 MiB)\n", p2p_vram);
+        if (p2p_vram == 0 || p2p_vram > (68u * 1024u * 1024u)) {
+            std::fprintf(stderr, "FAIL: P2P BAR1 scratch budget exceeded (%zu bytes > 68 MiB)\n", p2p_vram);
             ggml_cuda_ar_pipeline_free(p_p2p);
             set_env_var("GGML_CUDA_AR_P2P", nullptr);
             set_env_var("GGML_CUDA_AR_Q8", nullptr);
             return total_diffs + 1;
         }
-        std::printf("UNIT p2p_bar1_budget_%s vram_bytes %zu (<=6MiB PASS)\n", use_q8 ? "q8" : "bf16", p2p_vram);
+        std::printf("UNIT p2p_bar1_budget_%s vram_bytes %zu (<=68MiB PASS)\n", use_q8 ? "q8" : "bf16", p2p_vram);
+        if (use_q8 == 0) {
+            set_env_var("GGML_CUDA_AR_P2P_COPY_MAX_BYTES", "1048576");
+            ggml_cuda_ar_pipeline * p_cap = ggml_cuda_ar_pipeline_init(devs, 2);
+            set_env_var("GGML_CUDA_AR_P2P_COPY_MAX_BYTES", nullptr);
+            const size_t cap_vram = p_cap ? ggml_cuda_ar_pipeline_p2p_vram_bytes(p_cap) : 0;
+            ggml_cuda_ar_pipeline_free(p_cap);
+            if (cap_vram == 0 || cap_vram > (6u * 1024u * 1024u)) {
+                std::fprintf(stderr, "FAIL: P2P capped scratch budget exceeded (%zu bytes > 6 MiB)\n", cap_vram);
+                ggml_cuda_ar_pipeline_free(p_p2p);
+                set_env_var("GGML_CUDA_AR_P2P", nullptr);
+                set_env_var("GGML_CUDA_AR_Q8", nullptr);
+                return total_diffs + 1;
+            }
+            std::printf("UNIT p2p_bar1_budget_cap1m vram_bytes %zu (<=6MiB PASS)\n", cap_vram);
+        }
 
         set_env_var("GGML_CUDA_AR_P2P", "0");
         set_env_var("GGML_CUDA_AR_Q8", use_q8 ? "1" : "0");
@@ -4490,7 +4506,7 @@ static int test_p2p_sized_mixed(ggml_backend_t be[2], cudaStream_t streams[2], H
 static int test_p2p_graph(ggml_backend_t be[2], cudaStream_t streams[2], HangWatchdog & watchdog, int dec_iters, int pf_iters) {
     const int devs[2] = { 0, 1 };
     const char * ar_vars[] = { "GGML_CUDA_AR_P2P", "GGML_CUDA_AR_Q8", "GGML_CUDA_AR_Q8_THRESHOLD", "GGML_CUDA_AR_LOCKSTEP",
-                               "GGML_CUDA_TS_AR_POOL", "GGML_CUDA_AR_BF16_THRESHOLD", "GGML_CUDA_AR_COPY_THRESHOLD" };
+                               "GGML_CUDA_TS_AR_POOL", "GGML_CUDA_AR_BF16_THRESHOLD", "GGML_CUDA_AR_COPY_THRESHOLD", "GGML_CUDA_AR_TAG3" };
     struct Shape { const char * name; int count; int n_ar; bool decode; };
     const Shape shapes[] = {
         { "dec1_20KiB",   5120,          128, true  },

@@ -575,13 +575,14 @@ static bool wg_ar_pipeline_capture_safe(const ggml_cuda_ar_pipeline * p) {
     if (ggml_cuda_ar_pipeline_error(p) != 0) {
         return false;
     }
+    const bool p2p_sized  = ggml_cuda_ar_pipeline_is_p2p_sized(p);
+    const bool has_mapped = ggml_cuda_ar_pipeline_is_mapped(p) && !ggml_cuda_ar_pipeline_is_q8(p);
     if (ggml_cuda_ar_pipeline_is_tag3(p) ||
         ggml_cuda_ar_pipeline_is_fuse_add(p) ||
-        ggml_cuda_ar_pipeline_is_p2p_sized(p)) {
+        (p2p_sized && !has_mapped)) {
         return false;
     }
-    const bool has_mapped   = ggml_cuda_ar_pipeline_is_mapped(p) && !ggml_cuda_ar_pipeline_is_q8(p);
-    const bool has_p2p      = ggml_cuda_ar_pipeline_is_p2p(p);
+    const bool has_p2p      = ggml_cuda_ar_pipeline_is_p2p(p) && !p2p_sized;
     const bool has_lockstep = ggml_cuda_ar_pipeline_is_lockstep(p);
     return has_mapped || has_p2p || has_lockstep;
 }
@@ -621,8 +622,10 @@ static wg_ar_plan wg_plan_allreduces(
         const int                          * fuse_skip,
         size_t                               n_subgraphs) {
     wg_ar_plan plan{};
+    const bool p2p_sized      = ggml_cuda_ar_pipeline_is_p2p_sized(p);
+    const size_t p2p_min_b    = p2p_sized ? ggml_cuda_ar_pipeline_p2p_min_bytes(p) : 0;
     const bool use_mapped_reg = ggml_cuda_ar_pipeline_is_mapped(p) &&
-                                !ggml_cuda_ar_pipeline_is_p2p(p) &&
+                                (!ggml_cuda_ar_pipeline_is_p2p(p) || p2p_sized) &&
                                 !ggml_cuda_ar_pipeline_is_lockstep(p);
     const size_t buf_bytes      = ggml_cuda_ar_pipeline_buf_bytes(p);
     const size_t copy_threshold = ggml_cuda_ar_pipeline_copy_threshold(p);
@@ -663,6 +666,10 @@ static wg_ar_plan wg_plan_allreduces(
         const size_t nbytes = ggml_nbytes(t0);
         // Require nbytes < copy_threshold so warmup (eager) and capture use the exact same chunked kernel path.
         if (copy_threshold > 0 && nbytes >= copy_threshold) {
+            return plan;
+        }
+        // In P2P=3 sized + mapped mode, every captured boundary must stay below p2p_min_bytes (mapped host path).
+        if (p2p_sized && p2p_min_b > 0 && nbytes >= p2p_min_b) {
             return plan;
         }
         // For 3-slot lockstep/P2P, require single-chunk AR so capture_idx matches 1:1 with boundaries.
@@ -1123,7 +1130,7 @@ int ggml_backend_cuda_whole_graph_try_compute(
     // alternating same-shape pair and gets its own dedicated slot instead of stealing a donor.
     ggml_cuda_whole_graph_entry * donor = nullptr;
     if (entry == nullptr && ar_plan.ok && !wg_was_rekeyed(wg, uid)) {
-        const bool cur_p2p = ggml_cuda_ar_pipeline_is_p2p(ar_p);
+        const bool cur_p2p = ggml_cuda_ar_pipeline_is_p2p(ar_p) && !ggml_cuda_ar_pipeline_is_p2p_sized(ar_p);
         for (auto & e : wg->cache) {
             if (e.captured &&
                 e.uid != uid &&
@@ -1546,7 +1553,7 @@ int ggml_backend_cuda_whole_graph_try_compute(
 
     entry->captured        = true;
     entry->batch_rows      = batch_rows;
-    entry->captured_p2p    = ggml_cuda_ar_pipeline_is_p2p(ar_p);
+    entry->captured_p2p    = ggml_cuda_ar_pipeline_is_p2p(ar_p) && !ggml_cuda_ar_pipeline_is_p2p_sized(ar_p);
     entry->allow_fuse_norm = ar_plan.allow_fuse_norm;
     entry->n_ring3_ar      = ar_plan.n_ring3_ar;
     entry->q8p_gen         = q8p_gen;

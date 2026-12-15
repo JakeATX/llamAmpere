@@ -68,7 +68,7 @@ static __device__ __forceinline__ void ggml_cuda_ar_fn_load_cv(void * __restrict
 // Because nrows <= GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS (8), each CTA uses its
 // own (slot, rank, row) arrival word and monotonic local VRAM counter with
 // zero cross-CTA synchronization.
-template <int block_size, bool sandwich>
+template <int block_size, bool sandwich, bool P2P_SPIN>
 static __global__ void __launch_bounds__(block_size) ggml_cuda_ar_fuse_norm_kernel(
         const float       *                p_own,
         const float       *                x_res,
@@ -161,8 +161,16 @@ static __global__ void __launch_bounds__(block_size) ggml_cuda_ar_fuse_norm_kern
             }
             ++spins;
 #elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-            __nanosleep(spins < 32 ? 100u : (spins < 128 ? 400u : 1000u));
-            ++spins;
+            if constexpr (P2P_SPIN) {
+                if (spins >= 128) {
+                    __nanosleep(spins < 256 ? 32u : (spins < 512 ? 256u : 1000u));
+                }
+            } else {
+                __nanosleep(spins < 32 ? 100u : (spins < 128 ? 400u : 1000u));
+            }
+            if (spins < 512) {
+                ++spins;
+            }
 #else
             GGML_UNUSED(spins);
             NO_DEVICE_CODE;
@@ -249,7 +257,8 @@ void ggml_cuda_ar_fuse_norm_launch(
         uint64_t         timeout_ns,
         uint32_t       * err_mine,
         cudaStream_t     stream,
-        const ggml_cuda_ar_sandwich_args * sw) {
+        const ggml_cuda_ar_sandwich_args * sw,
+        bool             is_p2p) {
     GGML_ASSERT(ncols > 0 && ncols <= GGML_CUDA_AR_FUSE_NORM_MAX_COLS);
     GGML_ASSERT(nrows > 0 && nrows <= GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS);
 
@@ -257,18 +266,26 @@ void ggml_cuda_ar_fuse_norm_launch(
     const size_t smem_bytes      = static_cast<size_t>(row_wire_stride) * sizeof(nv_bfloat16);
 
     const ggml_cuda_ar_sandwich_args sw_val = sw != nullptr ? *sw : ggml_cuda_ar_sandwich_args{};
-#define GGML_CUDA_AR_FN_LAUNCH(BS, SW)                                                     \
-    ggml_cuda_ar_fuse_norm_kernel<BS, SW><<<dim3(nrows), dim3(BS), smem_bytes, stream>>>( \
-        p_own, x_res, res_dst, gamma, norm_dst,                                           \
-        reinterpret_cast<nv_bfloat16 *>(host_mine),                                       \
-        reinterpret_cast<const nv_bfloat16 *>(host_other),                                \
-        ncols, row_wire_stride, eps,                                                      \
-        dev_counter_mine, arrival_mine, arrival_other,                                    \
+#define GGML_CUDA_AR_FN_LAUNCH(BS, SW, P2P)                                                     \
+    ggml_cuda_ar_fuse_norm_kernel<BS, SW, P2P><<<dim3(nrows), dim3(BS), smem_bytes, stream>>>( \
+        p_own, x_res, res_dst, gamma, norm_dst,                                                 \
+        reinterpret_cast<nv_bfloat16 *>(host_mine),                                             \
+        reinterpret_cast<const nv_bfloat16 *>(host_other),                                      \
+        ncols, row_wire_stride, eps,                                                            \
+        dev_counter_mine, arrival_mine, arrival_other,                                          \
         timeout_ns, err_mine, sw_val)
     if (ncols < 1024) {
-        if (sw != nullptr) { GGML_CUDA_AR_FN_LAUNCH(256, true); } else { GGML_CUDA_AR_FN_LAUNCH(256, false); }
+        if (sw != nullptr) {
+            if (is_p2p) { GGML_CUDA_AR_FN_LAUNCH(256, true, true); } else { GGML_CUDA_AR_FN_LAUNCH(256, true, false); }
+        } else {
+            if (is_p2p) { GGML_CUDA_AR_FN_LAUNCH(256, false, true); } else { GGML_CUDA_AR_FN_LAUNCH(256, false, false); }
+        }
     } else {
-        if (sw != nullptr) { GGML_CUDA_AR_FN_LAUNCH(1024, true); } else { GGML_CUDA_AR_FN_LAUNCH(1024, false); }
+        if (sw != nullptr) {
+            if (is_p2p) { GGML_CUDA_AR_FN_LAUNCH(1024, true, true); } else { GGML_CUDA_AR_FN_LAUNCH(1024, true, false); }
+        } else {
+            if (is_p2p) { GGML_CUDA_AR_FN_LAUNCH(1024, false, true); } else { GGML_CUDA_AR_FN_LAUNCH(1024, false, false); }
+        }
     }
 #undef GGML_CUDA_AR_FN_LAUNCH
     CUDA_CHECK(cudaGetLastError());
@@ -280,7 +297,7 @@ void ggml_cuda_ar_fuse_norm_launch(
         const float *, const float *, float *, const float *, float *,
         void *, const void *, int, int, float,
         uint32_t *, uint32_t *, const uint32_t *, uint64_t, uint32_t *, cudaStream_t,
-        const ggml_cuda_ar_sandwich_args *) {
+        const ggml_cuda_ar_sandwich_args *, bool) {
     GGML_ABORT("allreduce-fuse-norm: unsupported on MUSA");
 }
 

@@ -45,7 +45,8 @@ void ggml_cuda_ar_tag3_bf16_launch(
     uint32_t       * dev_counter_mine,
     uint64_t         timeout_ns,
     uint32_t       * err_mine,
-    cudaStream_t     stream);
+    cudaStream_t     stream,
+    bool             is_p2p = false);
 
 // Launch capture-safe 2-GPU 3xBF16+16b-tag one-way push Fused AllReduce + Residual ADD + RMSNorm * gamma.
 // Bit-identical to unfused BF16-wire AR -> ADD -> RMS_NORM -> MUL and ggml_cuda_ar_fuse_norm_launch.
@@ -65,4 +66,5 @@ void ggml_cuda_ar_fuse_norm_tag3_launch(
     uint64_t         timeout_ns,
     uint32_t       * err_mine,
     cudaStream_t     stream,
-    const ggml_cuda_ar_sandwich_args * sw = nullptr); // non-null: sandwich-norm epilogue (allreduce-fuse-sandwich.cuh)
+    const ggml_cuda_ar_sandwich_args * sw = nullptr, // non-null: sandwich-norm epilogue (allreduce-fuse-sandwich.cuh)
+    bool             is_p2p = false);

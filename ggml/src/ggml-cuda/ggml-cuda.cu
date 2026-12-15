@@ -14381,7 +14381,12 @@ static bool ggml_cuda_grp_pair(const ggml_tensor * a, const ggml_tensor * b) {
 // graph_optimize: move every later member that shares the first member's activations (and layout, K) up behind it. A member
 // reads only its weight (a leaf) and the shared activations, which are computed before the first member, so the order stays
 // valid.
-static void ggml_cuda_ai_mmv_group_optimize(ggml_cgraph * g) {
+typedef bool (*ggml_cuda_ai_mmv_group_barrier_fn_t)(const ggml_tensor * node, void * user_data);
+
+static int ggml_cuda_ai_mmv_group_optimize(
+        ggml_cgraph * g,
+        ggml_cuda_ai_mmv_group_barrier_fn_t is_barrier = nullptr,
+        void * barrier_ud = nullptr) {
     const int n = g->n_nodes;
     std::vector<char> taken(n, 0);
     std::vector<ggml_tensor *> order;
@@ -14393,7 +14398,7 @@ static void ggml_cuda_ai_mmv_group_optimize(ggml_cgraph * g) {
         }
         ggml_tensor * a = g->nodes[i];
         order.push_back(a);
-        if (!ggml_cuda_grp_member(a)) {
+        if (!ggml_cuda_grp_member(a) || (is_barrier != nullptr && is_barrier(a, barrier_ud))) {
             continue;
         }
         // Keep { MUL_MAT, MUL_MAT, GGML_OP_GLU } adjacent so fused AI8H SwiGLU is never split by a later MUL_MAT
@@ -14412,6 +14417,9 @@ static void ggml_cuda_ai_mmv_group_optimize(ggml_cgraph * g) {
                             (a->src[0]->type == GGML_TYPE_AI65NL) ? 6 : GGML_CUDA_AI4_GRP_MAX;
         for (int j = i + 1; j < n && cnt < max_grp; ++j) {
             const ggml_tensor * k = g->nodes[j];
+            if (!taken[j] && is_barrier != nullptr && is_barrier(k, barrier_ud)) {
+                break;   // never pull or cross a multi-GPU subgraph boundary (PARTIAL/pre_gather/hydra_brk)
+            }
             const bool pure_view = k->op == GGML_OP_VIEW || k->op == GGML_OP_RESHAPE || k->op == GGML_OP_PERMUTE ||
                                    k->op == GGML_OP_TRANSPOSE;
             const ggml_tensor * kb = k;
@@ -14441,6 +14449,7 @@ static void ggml_cuda_ai_mmv_group_optimize(ggml_cgraph * g) {
     if (moved) {
         std::copy(order.begin(), order.end(), g->nodes);
     }
+    return moved;
 }
 
 // launch: the run of consecutive members from node i (after graph_optimize); returns the nodes to skip
@@ -25075,6 +25084,19 @@ static int ggml_backend_cuda_conv_ring_alloc_deps(ggml_cgraph * cgraph, ggml_bac
     return ggml_cuda_conv_ring_add_alloc_deps(cgraph, params, nullptr, nullptr, /*skip_allocated =*/ true);
 }
 
+// [AIGRP2C] meta backend entry (proc address "ggml_backend_cuda_ai_mmv_group_optimize"): reorder sibling AI+/AI65NL/AI8H
+// MUL_MAT nodes sharing src[1] adjacent in the logical graph so per-device subgraphs under -sm tensor hit grouped dispatch
+// (including AIT5_U fast verify groups), without crossing caller-defined subgraph barriers.
+static int ggml_backend_cuda_ai_mmv_group_optimize(
+        ggml_cgraph * cgraph,
+        ggml_cuda_ai_mmv_group_barrier_fn_t is_barrier,
+        void * barrier_ud) {
+    if (ggml_cuda_fusion_disabled() || !(ggml_cuda_ai_mmv_group_on() || ggml_cuda_ai8h_group_enabled())) {
+        return 0;
+    }
+    return ggml_cuda_ai_mmv_group_optimize(cgraph, is_barrier, barrier_ud);
+}
+
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     const ggml_cuda_draft_graph_scope draft_scope(ggml_cuda_mmq_few_draft_scoped() && ggml_cuda_cgraph_is_draft(cgraph));
@@ -28403,6 +28425,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_conv_ring_alloc_deps") == 0) {
         return (void *) ggml_backend_cuda_conv_ring_alloc_deps;
+    }
+    if (strcmp(name, "ggml_backend_cuda_ai_mmv_group_optimize") == 0) {
+        return (void *) ggml_backend_cuda_ai_mmv_group_optimize;
     }
     if (strcmp(name, "ggml_backend_cuda_sj_kvarn_compact_rows") == 0) {
         return (void *) ggml_backend_cuda_sj_kvarn_compact_rows;
