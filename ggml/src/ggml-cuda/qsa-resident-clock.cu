@@ -400,8 +400,10 @@ static const char * qsa_clock_name(ggml_backend_buffer_type_t buft) {
     return static_cast<qsa_clock_type *>(buft->context)->name.c_str();
 }
 
+static ggml_backend_buffer_t qsa_clock_alloc(ggml_backend_buffer_type_t buft, size_t size);
+
 bool ggml_cuda_qsa_clock_is_buft(ggml_backend_buffer_type_t buft) {
-    return buft && buft->iface.get_name == qsa_clock_name;
+    return buft && buft->iface.alloc_buffer == qsa_clock_alloc;
 }
 
 static qsa_clock_tensor * qsa_clock_entry(const ggml_tensor * tensor) {

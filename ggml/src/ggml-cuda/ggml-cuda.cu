@@ -1930,8 +1930,20 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 struct ggml_backend_cuda_phase_arena;
 static void ggml_backend_cuda_phase_arena_release(ggml_backend_cuda_phase_arena_t arena);
-static const char * ggml_backend_cuda_phase_arena_buffer_type_get_name(
-    ggml_backend_buffer_type_t buft);
+static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(
+    ggml_backend_buffer_type_t buft, size_t size);
+static ggml_backend_buffer_t ggml_backend_cuda_phase_arena_buffer_type_alloc(
+    ggml_backend_buffer_type_t buft, size_t size);
+static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_type_alloc(
+    ggml_backend_buffer_type_t buft, size_t size);
+static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(
+    ggml_backend_buffer_type_t buft, size_t size);
+static ggml_backend_buffer_t ggml_backend_cuda_qsa_raw_host_buffer_alloc(
+    ggml_backend_buffer_type_t buft, size_t size);
+static ggml_backend_buffer_t ggml_backend_cuda_inklsa_host_buffer_alloc(
+    ggml_backend_buffer_type_t buft, size_t size);
+static ggml_backend_buffer_t ggml_backend_cuda_kv_stream_buffer_alloc(
+    ggml_backend_buffer_type_t buft, size_t size);
 
 struct ggml_backend_cuda_buffer_context {
     int device;
@@ -2375,12 +2387,14 @@ static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_t
     return ctx->name.c_str();
 }
 
-static const char * ggml_backend_cuda_elastic_buffer_type_get_name(ggml_backend_buffer_type_t buft);
-
+// Compare alloc_buffer (unique per buffer type) rather than get_name: MSVC /OPT:ICF folds tiny
+// get_name callbacks that read std::string::c_str() at identical struct offsets across buffer types
+// (e.g., ggml_backend_cuda_phase_arena::name and kv_tier_type::name both sit at +0x90 under MSVC STL).
 static bool ggml_backend_buft_is_cuda(ggml_backend_buffer_type_t buft) {
-    return buft->iface.get_name == ggml_backend_cuda_buffer_type_get_name ||
-        buft->iface.get_name == ggml_backend_cuda_phase_arena_buffer_type_get_name ||
-        buft->iface.get_name == ggml_backend_cuda_elastic_buffer_type_get_name;
+    return buft != nullptr && (
+        buft->iface.alloc_buffer == ggml_backend_cuda_buffer_type_alloc_buffer ||
+        buft->iface.alloc_buffer == ggml_backend_cuda_phase_arena_buffer_type_alloc ||
+        buft->iface.alloc_buffer == ggml_backend_cuda_elastic_buffer_type_alloc);
 }
 
 static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
@@ -3306,7 +3320,7 @@ static bool ggml_cuda_host_weights_enabled() {
 }
 
 static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
-    return buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
+    return buft != nullptr && buft->iface.alloc_buffer == ggml_backend_cuda_host_buffer_type_alloc_buffer;
 }
 
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
@@ -3442,7 +3456,7 @@ static const char * ggml_backend_cuda_qsa_raw_host_buffer_type_name(ggml_backend
 }
 
 static bool ggml_backend_buft_is_cuda_qsa_raw_host(ggml_backend_buffer_type_t buft) {
-    return buft != nullptr && buft->iface.get_name == ggml_backend_cuda_qsa_raw_host_buffer_type_name;
+    return buft != nullptr && buft->iface.alloc_buffer == ggml_backend_cuda_qsa_raw_host_buffer_alloc;
 }
 
 static ggml_backend_buffer_t ggml_backend_cuda_qsa_raw_host_buffer_alloc(ggml_backend_buffer_type_t buft, size_t size) {
@@ -3513,7 +3527,7 @@ static const char * ggml_backend_cuda_inklsa_host_buffer_type_name(ggml_backend_
 }
 
 static bool ggml_backend_buft_is_cuda_inklsa_host(ggml_backend_buffer_type_t buft) {
-    return buft != nullptr && buft->iface.get_name == ggml_backend_cuda_inklsa_host_buffer_type_name;
+    return buft != nullptr && buft->iface.alloc_buffer == ggml_backend_cuda_inklsa_host_buffer_alloc;
 }
 
 static ggml_backend_buffer_t ggml_backend_cuda_inklsa_host_buffer_alloc(ggml_backend_buffer_type_t buft, size_t size) {
@@ -3624,7 +3638,7 @@ static const char * ggml_backend_cuda_kv_stream_buffer_type_name(ggml_backend_bu
 }
 
 static bool ggml_backend_buft_is_cuda_kv_stream(ggml_backend_buffer_type_t buft) {
-    return buft != nullptr && buft->iface.get_name == ggml_backend_cuda_kv_stream_buffer_type_name;
+    return buft != nullptr && buft->iface.alloc_buffer == ggml_backend_cuda_kv_stream_buffer_alloc;
 }
 
 static void ggml_backend_cuda_kv_stream_buffer_free(ggml_backend_buffer_t buffer) {

@@ -10590,17 +10590,35 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 : 0;
         // fork (PROMPTOOM): + 512 MiB once a cut was needed (another process grabs VRAM: keep room for the prompt rows
         // and the CUDA pool beside the cache instead of cutting it again on every request)
-        const size_t loan_margin = std::max(llama_smallfit_loan_margin(sf, loan_margin_base), fit_keep_bytes) +
+        const size_t loan_margin_raw = std::max(llama_smallfit_loan_margin(sf, loan_margin_base), fit_keep_bytes) +
                 slot_loan_extra + prompt_oom_extra;
+        ggml_backend_dev_t loan_gpu = nullptr;
+        for (ggml_backend_t backend : backend_ptrs) {
+            if (backend == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
+            auto dev = ggml_backend_get_device(backend);
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                loan_gpu = dev;
+                break;
+            }
+        }
+        // Keep Dynamic Tiered KV's calibrated hard VRAM reserve + floor/cutover headroom out of the MoE cache loan
+        // (mirrors boot MoE cache auto-sizing so CACHELOAN never starves KV-TIER into an infeasible Stage 2 cutover).
+        size_t kv_tier_loan_extra = 0;
+        if (loan_gpu != nullptr) {
+            llama_kv_cache * kv_for_loan = llama_sj_kvarn_cache(memory.get());
+            if (kv_for_loan && kv_for_loan->kv_tier_on()) {
+                const double extra_mib = kv_for_loan->kv_tier_moe_reserve_mib(
+                        loan_gpu, (double) loan_margin_raw / (1024.0 * 1024.0));
+                if (extra_mib > 0.0) {
+                    kv_tier_loan_extra = (size_t) std::ceil(extra_mib * (1024.0 * 1024.0));
+                }
+            }
+        }
+        const size_t loan_margin = loan_margin_raw + kv_tier_loan_extra;
         auto gpu_free = [&]() {
             size_t free = 0, total = 0;
-            for (ggml_backend_t backend : backend_ptrs) {
-                if (backend == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
-                auto dev = ggml_backend_get_device(backend);
-                if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                    ggml_backend_dev_memory(dev, &free, &total);
-                    break;
-                }
+            if (loan_gpu != nullptr) {
+                ggml_backend_dev_memory(loan_gpu, &free, &total);
             }
             return free;
         };
