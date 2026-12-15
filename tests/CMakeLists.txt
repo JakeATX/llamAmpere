@@ -185,7 +185,8 @@ endif()
 llama_build_and_test(test-gdn-ingredient-replay.cpp LABEL "turbo")
 llama_build_and_test(test-feature-status.cpp) # [FEATLOG] LLAMA_LOG_FEATURES decision table, pure CPU
 # [KLM-TYPECOV] type x op x width coverage: "selftest" is pure CPU (GGUF header reader + plan + classifier); "run MODEL.gguf" needs a CUDA device
-llama_build_and_test(test-typecov.cpp LINK ggml ARGS selftest)
+llama_build_and_test(test-typecov.cpp ARGS selftest --allow-file ${CMAKE_CURRENT_SOURCE_DIR}/typecov-allow.txt)
+target_include_directories(test-typecov PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/common)
 llama_build_and_test(test-inkling2-conv-span.cpp LABEL "turbo")
 llama_build_and_test(test-kq-mask-pack.cpp)
 llama_build_and_test(test-kld-topk.cpp)

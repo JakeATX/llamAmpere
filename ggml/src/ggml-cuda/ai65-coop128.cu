@@ -382,6 +382,7 @@ static void ai65nl_ref_id(
     const int ne11     = static_cast<int>(src1->ne[1]);
     const int n_used   = static_cast<int>(ids->ne[0]);
     const int n_tok    = static_cast<int>(ids->ne[1]);
+    GGML_CUDA_PATH_FAM("ai65nl-id-ref", "mul_mat_id", src0, n_tok);   // KLM-TYPECOV: per-pair reference path (this one was never logged)
     const int64_t n_pairs = static_cast<int64_t>(n_used) * n_tok;
     cudaStream_t stream = ctx.stream();
     float * const y_out = y_into ? y_into : reinterpret_cast<float *>(dst->data);
@@ -2142,10 +2143,12 @@ void ggml_cuda_mul_mat_ai65nl(
     if (!outlier_split) {
         if (ggml_cuda_ai65nl_verify_fast_try(ctx, src0, src1, dst)) {
             g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
+            GGML_CUDA_PATH_FAM("ai65nl-verify-fast", "mul_mat", src0, T);
             return;
         }
 
         if (ggml_cuda_ai65nl_a16_try(ctx, src0, src1, dst)) {
+            GGML_CUDA_PATH_FAM("ai65nl-a16", "mul_mat", src0, T);
             return;
         }
     }
@@ -2225,6 +2228,7 @@ void ggml_cuda_mul_mat_ai65nl(
                 reinterpret_cast<const uint8_t *>(src0->data), q_buf.get(), s_buf.get(), Y_chunk,
                 M, nt, K, lut_mode, device, stream);
         }
+        GGML_CUDA_PATH_FAM("ai65nl-coop-prefill", "mul_mat", src0, T);
         return;
     }
 #endif
@@ -2395,15 +2399,18 @@ void ggml_cuda_mul_mat_id_ai65nl(
 
     if (ai65nl_moe_tc_t1_on() && ids->ne[1] == 1 && ggml_cuda_nk_ai65_id_tc_try(ctx, dst, y_into)) {
         g_ai65_coop_fires[4].fetch_add(1, std::memory_order_relaxed);
+        GGML_CUDA_PATH_FAM("ai65nl-id-tc", "mul_mat_id", src0, ids->ne[1]);
         return;
     }
 
     if (ggml_cuda_ai65nl_a16_id_try(ctx, dst, y_into)) {
+        GGML_CUDA_PATH_FAM("ai65nl-id-a16", "mul_mat_id", src0, ids->ne[1]);
         return;
     }
 
     if (ggml_cuda_nk_ai65_id_tc_try(ctx, dst, y_into)) {
         g_ai65_coop_fires[4].fetch_add(1, std::memory_order_relaxed);
+        GGML_CUDA_PATH_FAM("ai65nl-id-tc", "mul_mat_id", src0, ids->ne[1]);
         return;
     }
 
@@ -2452,6 +2459,7 @@ void ggml_cuda_mul_mat_id_ai65nl(
                 }
                 CUDA_CHECK(cudaGetLastError());
                 g_ai65_coop_fires[4].fetch_add(1, std::memory_order_relaxed);
+                GGML_CUDA_PATH_FAM("ai65nl-id-coop", "mul_mat_id", src0, ids->ne[1]);
                 return;
             }
         }
@@ -2500,6 +2508,7 @@ void ggml_cuda_mul_mat_id_ai65nl(
             }
             CUDA_CHECK(cudaGetLastError());
             g_ai65_coop_fires[1].fetch_add(1, std::memory_order_relaxed);
+            GGML_CUDA_PATH_FAM("ai65nl-id-prefill-gemm", "mul_mat_id", src0, ids->ne[1]);
             return;
         }
         static std::atomic<bool> logged_tile_fb{false};
