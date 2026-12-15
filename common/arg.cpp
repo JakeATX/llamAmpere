@@ -1127,6 +1127,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 (is_explicit("--slot-ctx") || is_explicit("--kv-unified-per-slot"))) {
                 continue;
             }
+            if (kv.first == "--parallel" && is_explicit("--slot-ctx")) {
+                continue;
+            }
             const auto & opt = *arg_to_options.at(kv.first).first;
             defaults.options[opt] = kv.second;
             params.card_preset_flags += " " + kv.first;
@@ -1455,6 +1458,30 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         if ((!params.slot_ctx.empty() || params.kv_unified_per_slot > 0) && !params.kv_unified_set) {
             params.kv_unified = true;
         }
+        // When a card preset is launched with --slot-ctx N0,N1,... and no explicit -np, infer slot count from --slot-ctx
+        if (!params.card_preset.empty() && !params.slot_ctx.empty() && !params.n_parallel_explicit && params.n_parallel <= 0) {
+            params.n_parallel = (int32_t) params.slot_ctx.size();
+            params.n_parallel_explicit = true;
+        }
+        // Multi-user on 12-16 GB dense/qwen4 presets: keep -np 1 default unchanged, and when explicit -np 2..4
+        // (or --slot-ctx with 2..4 slots) is requested, auto-enable unified KV pool and GDN replay unless overridden.
+        const bool sc_mu_preset = (params.card_preset == "12dense" || params.card_preset == "16dense" ||
+                params.card_preset == "12qwen4" || params.card_preset == "16qwen4") && params.n_parallel > 1;
+        if (sc_mu_preset) {
+            if (!params.kv_unified_set) {
+                params.kv_unified = true;
+                params.card_preset_flags += " --kv-unified";
+            }
+            if (!params.gdn_replay_explicit) {
+                params.gdn_replay = true;
+                params.card_preset_flags += " --gdn-replay 1";
+            }
+            LOG_INF("card preset %s, %d slots: kv-unified %s, gdn-replay %s, draft window %d (fit enforces %s VRAM margin)\n",
+                    params.card_preset.c_str(), params.n_parallel,
+                    params.kv_unified ? "on" : "off", params.gdn_replay ? "on" : "off",
+                    params.speculative.draft.attn_window,
+                    params.card_preset_headless ? "headless 500 MiB" : "headed 1024 MiB");
+        }
         if (params.split_mode == LLAMA_SPLIT_MODE_REPLICA && params.replicas == 0) {
             throw std::invalid_argument("--split-mode replica cannot be combined with --replicas off");
         }
@@ -1508,7 +1535,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const bool off = is_off(cap_env) || is_off(lower(std::getenv("LLAMA_PRESET_MU_WIN0")));
         const bool auto_slots = ctx_arg.ex == LLAMA_EXAMPLE_SERVER && params.n_parallel < 0;
         const int  n_parallel = auto_slots ? common_params::n_parallel_auto_slots : params.n_parallel;
-        const bool small_card_budget = common_is_small_card_preset_or_gpu(params);
+        const bool small_card_budget = common_is_small_card_preset_or_gpu(params) ||
+                (n_parallel > 1 && string_starts_with(params.card_preset, "16"));
         const bool cap_auto = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes";
         const int  cap = cap_auto
                          ? common_default_draft_window_cap(n_parallel, small_card_budget)
@@ -1645,13 +1673,22 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     common_dflash_w78_default(params);
 
-    // fork (INKMU2): 24ink-mu4 is the multi-user Inkling row (up to 4 slots, separate KV streams)
-    if (params.card_preset == "24ink-mu4" && (params.n_parallel < 1 || params.n_parallel > 4)) {
-        throw std::invalid_argument("24ink-mu4 sizes 4 slots (-np 1..4); for more users lower -c and drop the preset");
-    }
-    if (!params.card_preset.empty() && params.card_preset != "24dense" && params.card_preset != "24ink-mu4" && params.n_parallel != 1) {
-        throw std::invalid_argument(params.card_preset == "24ink" ? "24ink is one slot (--parallel 1); for 2 to 4 users use -np 2..4 (24ink-mu4 settings); for more, drop the preset and set -c"
-                                                                   : "small-card presets require --parallel 1 (one request at a time); multi-user support is planned");
+    // Validate per-preset multi-user bounds: 24dense (any >= 1), 24ink-mu4 and 12/16 GB dense/qwen4 (-np 1..4),
+    // smaller 8-10 GB / small ink presets (-np 1 only).
+    if (!params.card_preset.empty()) {
+        int32_t max_np = 1;
+        const bool supports_mu = common_card_preset_supports_multiuser(params.card_preset, &max_np);
+        if (!supports_mu && params.n_parallel != 1) {
+            throw std::invalid_argument(params.card_preset == "24ink"
+                    ? "24ink is one slot (--parallel 1); for 2 to 4 users use -np 2..4 (24ink-mu4 settings); for more, drop the preset and set -c"
+                    : "small-card presets require --parallel 1 (one request at a time); multi-user is supported on 12/16dense, 12/16qwen4, and 24 GB presets");
+        }
+        if (supports_mu && max_np > 0 && (params.n_parallel < 1 || params.n_parallel > max_np)) {
+            throw std::invalid_argument(params.card_preset == "24ink-mu4"
+                    ? "24ink-mu4 sizes 4 slots (-np 1..4); for more users lower -c and drop the preset"
+                    : string_format("%s supports -np 1..%d; for more users lower -c and drop the preset",
+                            params.card_preset.c_str(), max_np));
+        }
     }
     // fork (CONCFIX): a card preset runs one slot unless -np is given, so a second request waits for the first. Say so at
     // start, with the flag that gives several users, so "requests do not run at the same time" is not a silent default.
@@ -7030,10 +7067,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg({"24dense", "24dense-headless"}, "alias for --preset 24dense",
         [](common_params & params) { params.card_preset = "24dense"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
-    add_opt(common_arg({"16dense", "16dense-headless"}, "alias for --preset 16dense (one slot)",
+    add_opt(common_arg({"16dense", "16dense-headless"}, "alias for --preset 16dense (default 1 slot; supports -np 2..4)",
         [](common_params & params) { params.card_preset = "16dense"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
-    add_opt(common_arg({"12dense", "12dense-headless"}, "alias for --preset 12dense (best known/recheck before ship; one slot)",
+    add_opt(common_arg({"12dense", "12dense-headless"}, "alias for --preset 12dense (default 1 slot; supports -np 2..4)",
         [](common_params & params) { params.card_preset = "12dense"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg({"10dense", "10dense-headless"}, "alias for --preset 10dense (best known/recheck before ship; one slot)",
@@ -7069,10 +7106,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg({"8ink", "8ink-headless"}, "alias for --preset 8ink (Inkling 2 Mini, 8 GB card, one slot)",
         [](common_params & params) { params.card_preset = "8ink"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
-    add_opt(common_arg({"16qwen4", "16qwen4-headless"}, "alias for --preset 16qwen4 (Qwen4-35B-A3B, 16 GB card, one slot, 256K ctx)",
+    add_opt(common_arg({"16qwen4", "16qwen4-headless"}, "alias for --preset 16qwen4 (Qwen4-35B-A3B, 16 GB card, 256K ctx; default 1 slot, supports -np 2..4)",
         [](common_params & params) { params.card_preset = "16qwen4"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
-    add_opt(common_arg({"12qwen4", "12qwen4-headless"}, "alias for --preset 12qwen4 (Qwen4-35B-A3B, 12 GB card, one slot, 256K ctx)",
+    add_opt(common_arg({"12qwen4", "12qwen4-headless"}, "alias for --preset 12qwen4 (Qwen4-35B-A3B, 12 GB card, 256K ctx; default 1 slot, supports -np 2..4)",
         [](common_params & params) { params.card_preset = "12qwen4"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg({"10qwen4", "10qwen4-headless"}, "alias for --preset 10qwen4 (Qwen4-35B-A3B, 10 GB card, one slot, 256K ctx)",

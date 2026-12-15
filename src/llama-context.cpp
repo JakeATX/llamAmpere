@@ -4638,7 +4638,8 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 static bool llama_model_has_cacheable_moe_weights(const llama_model &                 model,
                                                   llama_moe_cache_mode                mode,
                                                   size_t                              budget_mib,
-                                                  const std::vector<ggml_backend_t> & backends) {
+                                                  const std::vector<ggml_backend_t> & backends,
+                                                  bool                                mtp_only = false) {
     // Probe the provider that owns the model's backends; fall back to the
     // thread's active provider (first registered).
     ggml_moe_cache_api api = ggml_moe_cache_active();
@@ -4705,6 +4706,16 @@ static bool llama_model_has_cacheable_moe_weights(const llama_model &           
             ggml_n_dims(tensor) != 3 || tensor->ne[0] <= 0 ||
             tensor->ne[1] <= 0 || tensor->ne[2] <= 0) {
             continue;
+        }
+        if (mtp_only && model.hparams.n_layer() > 0 && model.hparams.n_layer_nextn > 0) {
+            // An MTP draft context only executes nextn layers (il >= n_layer()); trunk host experts
+            // under --cpu-moe must not trigger a competing CUDA MoE cache session on ctx_dft.
+            int layer = -1;
+            int parsed = 0;
+            if (sscanf(name.c_str(), "blk.%d.%n", &layer, &parsed) == 1 && parsed > 0 &&
+                layer >= 0 && (uint32_t) layer < model.hparams.n_layer()) {
+                continue;
+            }
         }
         largest_expert_bytes = std::max(largest_expert_bytes, tensor->nb[2]);
         const bool min_ok = (!config.min_expert_explicit && all_cuda && ggml_moe_cache_wtype_waives_min_expert_bytes(tensor->type)) ||
@@ -5074,8 +5085,12 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     const char * shared_experts = getenv("GGML_MOE_CACHE_MTP_SHARED");
     const bool borrow_experts = shared_experts && strcmp(shared_experts, "1") == 0 &&
         cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer;
-    const bool moe_cache_eligible = !borrow_experts && !moe_cache && llama_model_has_cacheable_moe_weights(
-        model, (llama_moe_cache_mode) cparams.moe_cache_mode, cparams.moe_cache_budget_mib, backend_ptrs);
+    const bool peer_owns_moe_cache = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+        compute_peer != nullptr && compute_peer->moe_cache != nullptr;
+    const bool moe_cache_eligible = !borrow_experts && !moe_cache && !peer_owns_moe_cache &&
+        llama_model_has_cacheable_moe_weights(
+            model, (llama_moe_cache_mode) cparams.moe_cache_mode, cparams.moe_cache_budget_mib,
+            backend_ptrs, /*mtp_only=*/ cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP);
     const ggml_moe_cache_mode moe_cache_mode =
         moe_cache_eligible ? (ggml_moe_cache_mode) cparams.moe_cache_mode : GGML_MOE_CACHE_MODE_OFF;
     const char * moe_cache_requested = "provider";
@@ -15168,10 +15183,18 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
             std::min(n_tokens, cparams.n_outputs_max),
             (uint64_t) cparams.n_seq_max * cparams.n_outputs_max_per_seq);
 
-    res += n_sampling_nodes;
+    uint32_t n_sampling_total = n_sampling_nodes;
     if (n_sampling_outputs_max > 1) {
-        res += (n_sampling_outputs_max - 1) * n_sampling_nodes_max;
+        n_sampling_total += (n_sampling_outputs_max - 1) * n_sampling_nodes_max;
     }
+    // Reserve node-capacity headroom for per-slot backend top-k samplers attached by
+    // common_speculative_init() on multi-slot MTP contexts so sched_reserve() preserves the
+    // scheduler instead of tearing down and recreating it when samplers attach.
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.n_seq_max > 1) {
+        const uint32_t mtp_sampler_floor = 16u * (cparams.n_seq_max + n_sampling_outputs_max);
+        n_sampling_total = std::max(n_sampling_total, mtp_sampler_floor);
+    }
+    res += n_sampling_total;
 
     if (cparams.training) {
         res *= 4;

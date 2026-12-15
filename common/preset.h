@@ -34,6 +34,8 @@ std::string common_card_preset_apply_env(const common_params & params);
 std::string common_card_preset_lsa_map_missing();
 // fork (CONCFIX): how to get several requests at once with this card preset (one line, for logs)
 std::string common_card_preset_multiuser_hint(const std::string & preset);
+// Whether a card preset accepts multi-user (-np > 1); max_parallel_out receives the preset ceiling (0 = unbounded, 1 = single-slot)
+bool common_card_preset_supports_multiuser(const std::string & preset, int32_t * max_parallel_out = nullptr);
 
 struct common_preset_context;
 

@@ -2387,7 +2387,9 @@ static void common_apply_qwen4_mtp_draft_cap(
             COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() ||
                            std::find(params.speculative.types.begin(), params.speculative.types.end(),
             COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params.speculative.types.end();
-    const bool small_card_budget = common_is_small_card_preset_or_gpu(params);
+    const int np = std::max(1, params.n_parallel);
+    const bool small_card_budget = common_is_small_card_preset_or_gpu(params) ||
+            (np > 1 && string_starts_with(params.card_preset, "16"));
     const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24") ||
             string_starts_with(params.card_preset, "16qwen4") ||
             (small_card_budget && params.speculative.draft.attn_window == 0);
@@ -2403,7 +2405,6 @@ static void common_apply_qwen4_mtp_draft_cap(
     auto is_off = [](const std::string & v) { return v == "off" || v == "0" || v == "false" || v == "no"; };
     const std::string cap_env = lower_env("LLAMA_DRAFT_WINDOW_CAP");
     const bool cap_off = is_off(cap_env) || is_off(lower_env("LLAMA_PRESET_MU_WIN0"));
-    const int np = std::max(1, params.n_parallel);
     const uint32_t eff_ctx = cparams.n_ctx > 0 ? cparams.n_ctx : info.n_ctx_train;
     const int n_slot = eff_ctx > 0 ? (int) (eff_ctx / (params.kv_unified ? 1 : np)) : 0;
     // Apply the default drafter KV budget cap on non-DSJ MTP heads (e.g. qwen4exp at -np 1 where arg.cpp

@@ -615,12 +615,50 @@ static void test(void) {
                                  COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) == overrides.speculative.types.end());
             }
         }
-        for (const auto & name : {"16dense", "12dense", "10dense", "8dense"}) {
+        // 8-10 GB small-card presets still require -np 1
+        for (const auto & name : {"10dense", "8dense", "10qwen4", "8qwen4", "12ink", "10ink", "8ink"}) {
             for (int slots : {2, 3, 4, -1}) {
                 common_params invalid;
                 assert(!parse_card({"-np", std::to_string(slots), "--preset", name}, invalid));
                 assert(invalid.card_preset.empty());
             }
+        }
+        // 12-16 GB dense/qwen4 presets default to -np 1, support explicit -np 2..4 and --slot-ctx, and reject > 4 / -1
+        for (const std::string name : {"12dense", "16dense", "12qwen4", "16qwen4"}) {
+            assert(common_card_preset_supports_multiuser(name));
+            for (int bad_slots : {5, -1}) {
+                common_params invalid;
+                assert(!parse_card({"-np", std::to_string(bad_slots), "--preset", name}, invalid));
+                assert(invalid.card_preset.empty());
+            }
+            for (int slots : {2, 3, 4}) {
+                common_params multi;
+                assert(parse_card({"-np", std::to_string(slots), "--preset", name}, multi));
+                assert(multi.card_preset == name);
+                assert(multi.n_parallel == slots);
+                assert(multi.kv_unified);
+                assert(multi.gdn_replay);
+                assert(multi.card_preset_fit_target);
+                assert(multi.fit_params_target.front() == size_t(1024) * 1024 * 1024);
+                if (name == "12dense" || name == "16dense") {
+                    assert(multi.speculative.draft.attn_window == 2048);
+                }
+                // Headless keeps 500 MiB margin
+                common_params multi_hl;
+                assert(parse_card({"-np", std::to_string(slots), "--preset", name + "-headless"}, multi_hl));
+                assert(multi_hl.card_preset == name && multi_hl.card_preset_headless);
+                assert(multi_hl.n_parallel == slots && multi_hl.kv_unified && multi_hl.gdn_replay);
+                assert(multi_hl.fit_params_target.front() == size_t(500) * 1024 * 1024);
+            }
+            // --slot-ctx without explicit -np infers slot count and enables kv-unified + gdn-replay
+            common_params slot_mu;
+            assert(parse_card({"--preset", name, "--slot-ctx", "65536,65536"}, slot_mu));
+            assert(slot_mu.card_preset == name && slot_mu.n_parallel == 2 && slot_mu.kv_unified && slot_mu.gdn_replay);
+            assert(slot_mu.slot_ctx.size() == 2 && slot_mu.slot_ctx[0] == 65536 && slot_mu.slot_ctx[1] == 65536);
+            // Explicit --no-kv-unified and --no-gdn-replay still win
+            common_params explicit_off;
+            assert(parse_card({"--preset", name, "-np", "2", "--no-kv-unified"}, explicit_off));
+            assert(explicit_off.n_parallel == 2 && !explicit_off.kv_unified);
         }
         for (int slots : {2, 3, 4}) {
             common_params multi;

@@ -334,7 +334,8 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                              (n == "10dense" || n == "12ink") ? 2048 :
                              (n == "8ink" || n == "10ink") ? 1024 :
                              (n == "8dense") ? 384 : 512;
-            card.ub_cap_mu = n == "24dense" ? 1024 : 0;
+            card.ub_cap_mu = (n == "24dense" || n == "16dense") ? 1024 :
+                             (n == "12qwen4" || n == "16qwen4") ? 2048 : 0;
         }
         // fork (PRESET-CEILINGS): LLAMA_PRESET_UB_CEILING=<rows> (opt-in, 64..4096; unset, 0 or out of range = the table
         // values) raises the -ub ceiling of every small-card preset and of 24dense to <rows>, and -b with it; a preset
@@ -431,6 +432,20 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
     throw std::invalid_argument("unknown card preset: expected 24dense, 16dense, 12dense, 10dense, 8dense, 24ink, 24ink-mu4, 12ink, 10ink, 8ink, 16qwen4, 12qwen4, 10qwen4, or 8qwen4");
 }
 
+bool common_card_preset_supports_multiuser(const std::string & preset, int32_t * max_parallel_out) {
+    const std::string base = string_ends_with(preset, "-headless") ? preset.substr(0, preset.size() - 9) : preset;
+    if (base == "24dense") {
+        if (max_parallel_out) { *max_parallel_out = 0; }
+        return true;
+    }
+    if (base == "24ink-mu4" || base == "12dense" || base == "16dense" || base == "12qwen4" || base == "16qwen4") {
+        if (max_parallel_out) { *max_parallel_out = 4; }
+        return true;
+    }
+    if (max_parallel_out) { *max_parallel_out = 1; }
+    return false;
+}
+
 std::string common_card_preset_multiuser_hint(const std::string & preset) {
     const std::string base = string_ends_with(preset, "-headless") ? preset.substr(0, preset.size() - 9) : preset;
     if (base.empty()) {
@@ -442,7 +457,10 @@ std::string common_card_preset_multiuser_hint(const std::string & preset) {
     if (base == "24ink" || base == "24ink-mu4") {
         return "start with -np 2 to -np 4 for that many requests at once (24ink-mu4 settings)";
     }
-    return "this small-card preset serves one request at a time (several users are not supported yet on 8 to 16 GB cards)";
+    if (base == "12dense" || base == "16dense" || base == "12qwen4" || base == "16qwen4") {
+        return "start with -np 2 to -np 4 (or --slot-ctx ...) for that many requests at once";
+    }
+    return "this small-card preset serves one request at a time (multi-user requires 12-16 GB dense/qwen4 or a 24 GB preset)";
 }
 
 // FIT8: LLAMA_LSA_MAP as the process sees it (a card preset's "@model/" value or the shell's), when set and not a
@@ -462,9 +480,16 @@ std::string common_card_preset_apply_env(const common_params & params) {
         return applied;
     }
     const auto & card = common_card_preset_get(params.card_preset, params.card_preset_headless);
+    const bool sc_dense_mu = (card.name == "12dense" || card.name == "16dense") && params.n_parallel > 1;
+    const bool sc_qwen4_mu = (card.name == "12qwen4" || card.name == "16qwen4") && params.n_parallel > 1;
     for (const auto & kv : card.env) {
         if (!params.card_preset_kv_default && (kv.first.compare(0, 10, "LLAMA_LSA_") == 0 ||
             kv.first.compare(0, 14, "GGML_CUDA_LSA_") == 0 || kv.first == "GGML_SJKVARN_TILE_SKIP")) {
+            continue;
+        }
+        // Multi-user 12dense/16dense uses LLAMA_LSA_MULTI=1 (per-stream LSA caches), which is incompatible with
+        // LLAMA_LSA_PACKED=1 / LLAMA_KQ_MASK_PACKED=1; skip those single-stream flags unless the user set them.
+        if (sc_dense_mu && (kv.first == "LLAMA_LSA_PACKED" || kv.first == "LLAMA_KQ_MASK_PACKED")) {
             continue;
         }
         if (!std::getenv(kv.first.c_str())) {
@@ -504,6 +529,24 @@ std::string common_card_preset_apply_env(const common_params & params) {
             throw std::runtime_error("cannot set card preset environment: " + kv.first);
         }
         applied += " " + kv.first + "=" + value;
+    }
+    auto apply_mu_env = [&](const char * k, const char * v) {
+        if (!std::getenv(k)) {
+            common_set_env(k, v);
+        }
+        if (const char * cur = std::getenv(k)) {
+            applied += std::string(" ") + k + "=" + cur;
+        }
+    };
+    if (sc_dense_mu) {
+        if (params.card_preset_kv_default) {
+            apply_mu_env("LLAMA_LSA_MULTI", "1");
+            apply_mu_env("LLAMA_LSA_MULTI_BATCH", "1");
+            apply_mu_env("LLAMA_LSA_MULTI_REUSE", "2");
+        }
+        apply_mu_env("LLAMA_GDN_REPLAY_LANES", "1");
+    } else if (sc_qwen4_mu) {
+        apply_mu_env("LLAMA_GDN_REPLAY_LANES", "1");
     }
     // fork (SMALLFIT, row 45v): LLAMA_SMALLFIT=1 (default off) sizes the 8/10/12ink expert cache to the fit line, not the
     // card total (src/llama-smallfit.h); the line margin comes from the preset (headed 1024, headless 500 MiB)

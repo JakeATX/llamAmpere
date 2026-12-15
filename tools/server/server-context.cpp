@@ -5250,6 +5250,13 @@ private:
                     }
                 }
 
+                // Probe draft context seq_rm capability BEFORE common_speculative_init() mutates ctx_dft
+                // (attaching per-slot backend top-k samplers on -np >= 2, embeddings_nextn_masked, ctx_state_src),
+                // matching examples/speculative-simple/speculative-simple.cpp.
+                if (ctx_dft) {
+                    ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+                }
+
                 try {
                     spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
                 } catch (const std::exception & e) {
@@ -5261,16 +5268,13 @@ private:
             }
         }
 
-        if (ctx_dft) {
-            ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
-        }
-
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
         } else {
             spec_init.reset();
-            ctx_dft   = nullptr;
-            model_dft = nullptr;
+            ctx_dft             = nullptr;
+            model_dft           = nullptr;
+            ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
         }
 
         if (!spec && params_base.speculative.has_synth()) {
