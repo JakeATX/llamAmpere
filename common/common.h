@@ -721,7 +721,10 @@ struct common_moe_cache_params {
     common_moe_cache_mode mode = COMMON_MOE_CACHE_MODE_AUTO;
     size_t budget_mib          = 0;
     bool mode_explicit         = false;
-    bool user_off              = false; // the user's own --moe-cache off / 0 (flag or LLAMA_ARG_MOE_CACHE): wins over every size/auto-size/draft-cache setting; the fit's internal "off" does not set it
+    bool user_off              = false; // the user's own --moe-cache off / 0: wins over every cache size set at the same or a lower layer (config < env < CLI); the fit's internal "off" does not set it
+    int  parse_layer           = 0;     // arg parser phase while handlers run: 0 config.ini, 1 environment, 2 command line
+    int  off_layer             = -1;    // layer of the --moe-cache off that set user_off
+    int  size_layer            = -1;    // highest layer that gave a cache size (--moe-cache-mib / -dev-mib / -slots / -draft-mib)
     bool fit_selected          = false;
     uint32_t auto_reserve_mib  = 0;
     int32_t skip_tail          = 0; // --moe-skip-tail: 0 off, 1..9 lossy route-rank cutoff for missed experts
@@ -1486,7 +1489,7 @@ void common_sjkvarn_tail_default_apply(common_params & params);
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 
-// MoE cache size after the user's explicit "--moe-cache off" is applied: SIZE_MAX (= off, no auto-size) when
+// MoE cache size after the user's explicit "--moe-cache off" (that was not overridden by a higher-layer size) is applied: SIZE_MAX (= off, no auto-size) when
 // user_off is set, else params.moe_cache_size unchanged. Used by every entry that builds a context or a drafter context.
 size_t common_moe_cache_effective_size(const common_params & params);
 // n_batch the context will get: raised to n_rs_seq + 2 when a drafter keeps recurrent-state snapshots.

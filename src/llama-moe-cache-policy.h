@@ -35,6 +35,8 @@
 //                                     window close) runs when a decode step has been submitted, while the device still
 //                                     computes its tail, instead of at the first lookup of the next step
 
+#include "llama.h"
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -44,10 +46,10 @@
 struct ggml_tensor;
 
 // MoE cache mode resolution at the context (params.moe_cache_size 0 = unset/auto, SIZE_MAX = explicit off). The context may
-// size the cache only when no size was given and the mode is not an explicit OFF (llama_moe_cache_mode OFF = 0).
+// size the cache only when no size was given and the mode is not an explicit OFF.
 // common maps the user's --moe-cache off to OFF + SIZE_MAX, so an explicit off never reaches the auto-size.
-static inline bool llama_moe_cache_auto_allowed(size_t params_size, int mode) {
-    return params_size == 0 && mode != 0;
+static inline bool llama_moe_cache_auto_allowed(size_t params_size, llama_moe_cache_mode mode) {
+    return params_size == 0 && mode != LLAMA_MOE_CACHE_MODE_OFF;
 }
 
 // "0,4-20" -> mask[n_layer]; false and err on a bad list or a layer out of range

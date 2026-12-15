@@ -974,6 +974,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // config file applies first, so env variables and CLI arguments override it
     common_sys_config_flags sys_flags;
+    params.moe_cache.parse_layer = 0;
     common_params_apply_system_config(params, ctx_arg.ex, &sys_flags);
 
     std::unordered_map<std::string, std::pair<common_arg *, bool>> arg_to_options;
@@ -1145,6 +1146,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     }
 
     // handle environment variables
+    params.moe_cache.parse_layer = 1;
     for (auto & opt : ctx_arg.options) {
         std::string value;
         if (opt.get_value_from_env(value)) {
@@ -1246,6 +1248,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     };
 
     // parse all CLI args now, so that -hf is available below for remote preset resolution
+    params.moe_cache.parse_layer = 2;
     parse_cli_args();
 
     if (!card_remap.empty()) {
@@ -1701,15 +1704,26 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 params.card_preset.c_str(), common_card_preset_multiuser_hint(params.card_preset).c_str());
     }
 
-    // an explicit --moe-cache off wins over any MoE cache size given in the same command line (--moe-cache-mib N,
-    // --moe-cache-dev-mib, --moe-cache-slots, their LLAMA_ARG_ env vars), whatever the order; the drafter cache
-    // (--moe-cache-draft-mib) is skipped in common_speculative_context_params
+    // an explicit --moe-cache off wins over every MoE cache size given at the same or a lower layer (--moe-cache-mib N,
+    // --moe-cache-dev-mib, --moe-cache-slots, --moe-cache-draft-mib / their LLAMA_ARG_ env vars): config.ini < environment
+    // < command line, as for every other option, so a size on the command line beats an off from the environment or the
+    // config file (then the pre-existing behaviour stays: mode off for the scheduler cache, the sized cache is built).
+    // The drafter cache is skipped in common_moe_cache_effective_size (used by common_context_params_to_llama).
     if (params.moe_cache.user_off) {
-        if (params.moe_cache_size != 0 && params.moe_cache_size != SIZE_MAX) {
-            LOG_WRN("%s: --moe-cache off wins over the requested MoE cache size (%zu MiB); the cache stays off\n",
-                    __func__, params.moe_cache_size >> 20);
+        if (params.moe_cache.size_layer > params.moe_cache.off_layer) {
+            LOG_INF("%s: --moe-cache off came from a lower layer than an explicit MoE cache size: the size is kept\n", __func__);
+            params.moe_cache.user_off = false;
+        } else {
+            const char * draft = getenv("LLAMA_MOE_CACHE_DRAFT_MIB");
+            if (params.moe_cache_size != 0 && params.moe_cache_size != SIZE_MAX) {
+                LOG_WRN("%s: --moe-cache off wins over the requested MoE cache size "
+                        "(--moe-cache-mib / --moe-cache-dev-mib / --moe-cache-slots); the cache stays off\n", __func__);
+            }
+            if (draft && atoll(draft) > 0) {
+                LOG_WRN("%s: --moe-cache off wins over --moe-cache-draft-mib %s; the draft model gets no MoE cache\n", __func__, draft);
+            }
+            params.moe_cache_size = SIZE_MAX;
         }
-        params.moe_cache_size = SIZE_MAX;
     }
 
     if (params.moe_cache.mode == COMMON_MOE_CACHE_MODE_ON && !params.no_extra_bufts) {
@@ -4302,11 +4316,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "adaptively cache the hottest CPU-resident MoE experts in spare VRAM "
         "(default: auto; auto = preserve weight repacking; on = automatic budget without weight repacking; "
         "soft = try spare VRAM first, evict experts only as needed; "
-        "off/0 = disabled; N = VRAM budget in MiB per device without weight repacking)",
+        "off/0 = disabled; N = VRAM budget in MiB per device without weight repacking). "
+        "off also disables the expert cache sizes (--moe-cache-mib, --moe-cache-dev-mib, --moe-cache-slots, --moe-cache-draft-mib) "
+        "given at the same or a lower layer (config file < environment < command line): a command-line off beats everything, "
+        "a size given on the command line beats an off from the environment or config file",
         [](common_params & params, const std::string & value) {
             params.moe_cache.mode_explicit = true;
             params.moe_cache.fit_selected = false;
-            params.moe_cache.user_off = value == "off" || value == "0"; // last one wins; applied after parsing (see below)
+            params.moe_cache.user_off = value == "off" || value == "0"; // last one wins; resolved after parsing (see below)
+            params.moe_cache.off_layer = params.moe_cache.user_off ? params.moe_cache.parse_layer : -1;
 
             if (value == "off" || value == "0") {
                 params.moe_cache.mode       = COMMON_MOE_CACHE_MODE_OFF;
@@ -4410,12 +4428,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_SKIP_RANK_FLOOR"));
     add_opt(common_arg(
         {"--moe-cache-mib"}, "N",
-        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them with surplus redistribution (default: auto-size per GPU from free VRAM, LLAMA_MOE_CACHE_AUTO=0 or LLAMA_MOE_CACHE_AUTO_MULTI=0 = off; 0 = off)",
+        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them with surplus redistribution (default: auto-size per GPU from free VRAM, LLAMA_MOE_CACHE_AUTO=0 or LLAMA_MOE_CACHE_AUTO_MULTI=0 = off; 0 = off; ignored under --moe-cache off from the same or a lower layer)",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
             params.moe_cache_size = value == 0 ? SIZE_MAX : (size_t) value*1024*1024; // fork (INKSMALL2): explicit 0 = off, not auto
+            params.moe_cache.size_layer = std::max(params.moe_cache.size_layer, params.moe_cache.parse_layer);
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
@@ -4451,6 +4470,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 if (params.moe_cache_size == 0 || params.moe_cache_size == SIZE_MAX) {
                     params.moe_cache_size = (size_t) std::max(1.0, total)*1024*1024; // build the cache; the list sets the sizes
                 }
+                params.moe_cache.size_layer = std::max(params.moe_cache.size_layer, params.moe_cache.parse_layer);
                 common_set_env("LLAMA_MOE_CACHE_DEV_MIB", value);
             }
         ));
@@ -4464,6 +4484,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 if (params.moe_cache_size == 0 || params.moe_cache_size == SIZE_MAX) {
                     params.moe_cache_size = 1024*1024; // build the cache; LLAMA_MOE_CACHE_SLOTS sets the slot count
                 }
+                params.moe_cache.size_layer = std::max(params.moe_cache.size_layer, params.moe_cache.parse_layer);
                 common_set_env("LLAMA_MOE_CACHE_SLOTS", std::to_string(value));
             }
         ));
@@ -4483,11 +4504,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ));
         add_opt(common_arg(
             {"--moe-cache-draft-mib"}, "N",
-            "MoE cache for a separate draft model, in MiB (default: off)",
-            [](common_params &, int value) {
+            "MoE cache for a separate draft model, in MiB (default: off; --moe-cache off disables it too, see --moe-cache)",
+            [](common_params & params, int value) {
                 if (value < 0) {
                     throw std::invalid_argument("invalid value");
                 }
+                params.moe_cache.size_layer = std::max(params.moe_cache.size_layer, params.moe_cache.parse_layer);
                 common_set_env("LLAMA_MOE_CACHE_DRAFT_MIB", std::to_string(value));
             }
         ));
