@@ -123,6 +123,12 @@ public:
     bool   ssd_skip_enabled() const;
     void   set_decode_weights(int32_t il, ggml_tensor * weights) const;
 
+    // [EP2] DeepSeek-V4.1 expert-parallel MoE over P2P (LLAMA_DSV41_EP2=1, 2-card -sm tensor):
+    // disjoint even/odd expert ownership across GPU 0 & GPU 1 with concurrent dual-GPU H2D uploads.
+    bool          is_ep2() const;
+    ggml_tensor * get_ep2_pass_map(int32_t il) const;
+    bool          ep2_copy_expert(int dev_idx, ggml_backend_t simple_be, const ggml_tensor * w, ggml_tensor * simple_dst, int64_t e);
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

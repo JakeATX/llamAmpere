@@ -1822,6 +1822,12 @@ bool llm_ink_tsplit_on() {
     return on;
 }
 
+// [EP2] LLAMA_DSV41_EP2=1 (default off): DeepSeek-V4.1 expert-parallel MoE over P2P under -sm tensor.
+bool llm_dsv41_ep2_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_DSV41_EP2"); return e && atoi(e) != 0; }();
+    return on;
+}
+
 bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
     if ((arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) && llm_ink_tsplit_on()) {
         // the split rules are in llama_meta_device_get_split_state: attention replicated, routed experts split on the hidden axis

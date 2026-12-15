@@ -446,6 +446,17 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
             setenv("GGML_CUDA_AR_FUSE_SANDWICH", "1", 0);
 #endif
         }
+        // [EP2] DeepSeek-V4.1's multi-stream mHC residual requires full FP32 precision across AllReduce
+        // (BF16 wire truncation diverges greedy output on mHC; FP32 P2P AllReduce adds ~0.4 ms/tok total
+        // and preserves 100% greedy parity with Layer-Split). User-set GGML_CUDA_AR_BF16_THRESHOLD still wins.
+        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && arch == LLM_ARCH_DEEPSEEK41 && llm_dsv41_ep2_on() &&
+                getenv("GGML_CUDA_AR_BF16_THRESHOLD") == nullptr) {
+#ifdef _WIN32
+            _putenv_s("GGML_CUDA_AR_BF16_THRESHOLD", "0");
+#else
+            setenv("GGML_CUDA_AR_BF16_THRESHOLD", "0", 0);
+#endif
+        }
     }
 
     return model.release();
@@ -1064,6 +1075,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_kv_cache) ||
                     std::regex_match(tensor_name, pattern_dsv4_state)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
+            if (ud->model->arch == LLM_ARCH_DEEPSEEK41 && llm_dsv41_ep2_on()) {
+                static const std::regex pattern_dsv41_exps_weight("blk\\.\\d*\\.ffn_(up|gate|gate_up|down)_exps\\.weight");
+                if (std::regex_match(tensor_name, pattern_dsv41_exps_weight)) {
+                    // [EP2] routed experts stay intact (un-sliced) on each GPU; even experts run on GPU 0 and
+                    // odd experts run on GPU 1 via MUL_MAT_ID id < 0 skip, with zero duplicate VRAM storage.
+                    return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                }
             }
             if (std::regex_match(tensor_name, pattern_attn_sinks)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output_a.weight");
@@ -1783,8 +1802,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     }
 
     // AI+ attention weights whose constraints leave fewer split units than devices (e.g. an AITk attn_k with 4 KV heads
-    // x 256 = 1024 rows: a slice needs 1024 rows, so 4 heads per unit) run the attention of that layer replicated
-    if (is_attention_tensor && !hparams.is_recr(tc.il) && hparams.n_head_kv(tc.il) > 0 &&
+    // x 256 = 1024 rows: a slice needs 1024 rows, so 4 heads per unit) run the attention of that layer replicated.
+    // Skip for is_dsv4 / is_glm5_next: those architectures intentionally mirror their 1-head compressed/latent KV
+    // while splitting Q heads and attn_sinks across devices.
+    if (!is_dsv4 && !is_glm5_next && is_attention_tensor && !hparams.is_recr(tc.il) && hparams.n_head_kv(tc.il) > 0 &&
             (int64_t(hparams.n_head_kv(tc.il)) < ai_attn_heads(tc.il) * int64_t(ud->n_devices) ||
              int64_t(hparams.n_head_kv(tc.il)) % ai_attn_heads(tc.il) != 0)) {
         tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;

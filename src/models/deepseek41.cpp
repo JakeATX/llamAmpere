@@ -911,7 +911,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     const ggml_tensor * ple_table = model.per_layer_tok_embd;
     const int64_t packed_ne0 = (int64_t) hparams.ple_head_dim * (int64_t) hparams.ple_n_heads;
     bool use_raw_engram = ubatch.token && hparams.ple_n_heads > 0 && n_tokens >= 1 &&
-            model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+            (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR || llm_dsv41_ep2_on()) &&
             ple_table && ple_table->ne[0] == (int64_t) hparams.ple_head_dim &&
             dsv41_ple_raw_ok(ple_table, packed_ne0) &&
             ggml_row_size(ple_table->type, packed_ne0) == (size_t) hparams.ple_n_heads * ggml_row_size(ple_table->type, ple_table->ne[0]);
@@ -1062,7 +1062,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                 hparams.expert_weights_scale,
                 (llama_expert_gating_func_type) hparams.expert_gating_func,
                 il, logits);
-        cb(moe_out, "ffn_moe_out", il);
+        if (strncmp(moe_out->name, "ep_partial", 10) != 0) {
+            cb(moe_out, "ffn_moe_out", il);
+        }
 
         ggml_tensor * ffn_shexp = build_ffn(cur,
                 layer.ffn_up_shexp, nullptr, nullptr,

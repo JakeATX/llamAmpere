@@ -1182,6 +1182,7 @@ bool llm_arch_is_hybrid         (const llm_arch & arch);
 bool llm_arch_is_diffusion      (const llm_arch & arch);
 bool llm_arch_supports_sm_tensor(const llm_arch & arch);
 bool llm_ink_tsplit_on(); // [INKTSPLIT] LLAMA_INK_TSPLIT=1
+bool llm_dsv41_ep2_on();  // [EP2] LLAMA_DSV41_EP2=1 (DeepSeek-V4.1 expert-parallel over P2P)
 bool llm_arch_supports_rs_rollback(const llm_arch & arch);
 bool llm_arch_supports_mixed_batch(const llm_arch & arch);
 bool llm_arch_mmid_down_bf16(const llm_arch & arch);

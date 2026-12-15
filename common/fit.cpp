@@ -2344,6 +2344,61 @@ static void common_params_fit_impl(
         throw common_params_fit_exception("was unable to fit model into system memory by reducing context, abort");
     }
     if (sm_tensor) {
+        const std::string ep2_env = common_get_env("LLAMA_DSV41_EP2");
+        const bool dsv41_ep2 = !ep2_env.empty() && std::atoi(ep2_env.c_str()) != 0 &&
+                kvfit_arch == "deepseek41" && nd == 1 && devs[0] != nullptr &&
+                ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_META &&
+                ggml_backend_meta_device_n_devs(devs[0]) == 2;
+        if (dsv41_ep2 && hp_nex > 0 && tensor_buft_overrides != nullptr &&
+                (!mparams->tensor_buft_overrides || !mparams->tensor_buft_overrides[0].pattern)) {
+            const uint32_t saved_ctx = cparams->n_ctx;
+            ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+            tensor_buft_overrides[0] = {common_moe_cache_tensor_override_pattern(), cpu_buft};
+            tensor_buft_overrides[1] = {nullptr, nullptr};
+            mparams->tensor_buft_overrides = tensor_buft_overrides;
+
+            auto probe_ep2_ctx = [&](uint32_t cand_ctx, int64_t & left_min_out) -> bool {
+                cparams->n_ctx = cand_ctx;
+                extra_complete = true;
+                dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
+                    paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                add_extra_memory(dmds_cpu_moe);
+                bool ok = (extra == nullptr) || extra_complete;
+                left_min_out = INT64_MAX;
+                for (size_t id = 0; id < nd; ++id) {
+                    const int64_t left = dmds_cpu_moe[id].free - int64_t(dmds_cpu_moe[id].mb.total());
+                    left_min_out = std::min(left_min_out, left);
+                    ok = ok && left >= margins[id];
+                }
+                return ok;
+            };
+
+            LOG_TRC("%s: [EP2] tensor split: testing fit with routed experts in system memory:\n", __func__);
+            int64_t left_min = 0;
+            const uint32_t want_ctx = n_ctx_auto ? n_ctx_max : saved_ctx;
+            bool fits_dense = probe_ep2_ctx(want_ctx, left_min);
+            if (!fits_dense && n_ctx_auto && n_ctx_min != UINT32_MAX && n_ctx_max > n_ctx_min_total) {
+                const uint32_t align = std::max<uint32_t>(1, 1024u * n_streams);
+                if (probe_ep2_ctx(n_ctx_min_total, left_min)) {
+                    const uint32_t best_ctx = common_fit_ctx_binary_search(
+                        n_ctx_min_total, n_ctx_max, align,
+                        [&](uint32_t cand) { int64_t lm = 0; return probe_ep2_ctx(cand, lm); },
+                        /*hi_known_fail=*/true);
+                    fits_dense = probe_ep2_ctx(best_ctx, left_min);
+                }
+            }
+            if (fits_dense) {
+                LOG_INF("%s: [EP2] tensor split fit: dense backbone + KV fit at ctx %" PRIu32 " on both cards (%" PRId64
+                    " MiB free >= %" PRId64 " MiB margin); routed experts stay in host memory for EP2 MoE cache\n",
+                    __func__, cparams->n_ctx, left_min / MiB, margins[0] / MiB);
+                if (margins_verified) { *margins_verified = true; }
+                if (verified_free_min && left_min >= 0) { *verified_free_min = (size_t) left_min; }
+                return;
+            }
+            cparams->n_ctx = saved_ctx;
+            tensor_buft_overrides[0] = {nullptr, nullptr};
+            mparams->tensor_buft_overrides = nullptr;
+        }
         throw common_params_fit_exception("tensor split: the model does not fit on every device at the minimum context; "
             "layer placement is not changed with SPLIT_MODE_TENSOR, abort");
     }

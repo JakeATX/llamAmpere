@@ -347,6 +347,19 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
     return true;
 }
 
+static bool ggml_backend_meta_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    // [EP2] Offload host-weight MUL_MAT_ID to the meta backend when LLAMA_DSV41_EP2=1 so uncached large-batch
+    // prefill runs expert-parallel on both GPUs via sched_copy_experts instead of falling back to CPU.
+    // All other -sm tensor workloads keep the exact prior scheduling behavior.
+    static const bool ep2_on = [] { const char * e = getenv("LLAMA_DSV41_EP2"); return e && atoi(e) != 0; }();
+    if (!ep2_on || op == nullptr || op->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+    return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),
+            [op](ggml_backend_dev_t simple_dev) { return ggml_backend_dev_offload_op(simple_dev, op); });
+}
+
 static const ggml_backend_device_i ggml_backend_meta_device_iface = {
     /* .get_name             = */ ggml_backend_meta_device_get_name,
     /* .get_description      = */ ggml_backend_meta_device_get_description,
@@ -359,7 +372,7 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
     /* .buffer_from_host_ptr = */ nullptr,
     /* .supports_op          = */ ggml_backend_meta_device_supports_op,
     /* .supports_buft        = */ ggml_backend_meta_device_supports_buft,
-    /* .offload_op           = */ nullptr,
+    /* .offload_op           = */ ggml_backend_meta_device_offload_op,
     /* .event_new            = */ nullptr,
     /* .event_free           = */ nullptr,
     /* .event_synchronize    = */ nullptr,
@@ -1470,6 +1483,13 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             ggml_backend_meta_split_state dp_ss = {GGML_BACKEND_SPLIT_AXIS_NONE, {0}, {1}, 1};
             dp_ss.ne[dp_dev] = 2;
             return dp_ss;
+        }
+
+        // [EP2] Expert-parallel routed MoE output: each GPU computed a disjoint subset of experts
+        // (skipping peer experts via MUL_MAT_ID id < 0), so summing across GPUs via AllReduce restores
+        // the full mirrored output (and get_i_delayed combines it with ffn_shexp into 1 AllReduce).
+        if (strncmp(tensor->name, "ep_partial", 10) == 0) {
+            return {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
         }
 
         ggml_backend_meta_split_state split_state;
@@ -4941,6 +4961,9 @@ static bool ggml_backend_meta_ai_mmv_group_barrier(const struct ggml_tensor * no
         return false;
     }
     if (node->op == GGML_OP_SCALE && strncmp(node->name, "hydra_brk", 9) == 0) {
+        return true;
+    }
+    if (strncmp(node->name, "ep_partial", 10) == 0) {
         return true;
     }
     if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&

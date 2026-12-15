@@ -4492,6 +4492,51 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, can_cpu_share, il,
                 weights, allow_ssd_skip);
 
+    // [EP2] Uncached large-batch expert-parallel path (e.g. prompt chunks where cache.slots == nullptr):
+    // mask selected_experts on GPU via the static per-card pass map (GPU 0: even, GPU 1: odd, peer = -1)
+    // whenever the scheduler will offload host-weight MUL_MAT_ID to the meta backend.
+    ggml_tensor * ep2_pass_ids = nullptr;
+    if (cache.slots == nullptr && stream_slots == nullptr && moe_cache != nullptr && moe_cache->is_ep2() &&
+            cparams.op_offload && !has_exp_lora && moe_onechain_bank == nullptr && moe_route_skip == nullptr) {
+        ggml_tensor * pass_map = moe_cache->get_ep2_pass_map(il);
+        ggml_backend_t meta_be = moe_cache->backend(il);
+        if (pass_map != nullptr && meta_be != nullptr) {
+            ggml_tensor probe = {};
+            probe.op    = GGML_OP_MUL_MAT_ID;
+            probe.type  = GGML_TYPE_F32;
+            probe.ne[0] = 1;
+            probe.ne[1] = selected_experts->ne[0];
+            probe.ne[2] = selected_experts->ne[1];
+            probe.ne[3] = 1;
+            if (ggml_backend_offload_op(meta_be, &probe)) {
+                bool all_supported = true;
+                for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
+                    if (w == nullptr) {
+                        continue;
+                    }
+                    ggml_tensor * b = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, w->ne[0],
+                            w == down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
+                    if (!ggml_backend_supports_op(meta_be, ggml_mul_mat_id(ctx0, w, b, selected_experts))) {
+                        all_supported = false;
+                        break;
+                    }
+                }
+                if (all_supported) {
+                    ggml_tensor * flat_ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+                    flat_ids = ggml_reshape_1d(ctx0, flat_ids, ggml_nelements(flat_ids));
+                    ggml_tensor * mapped = ggml_get_rows(ctx0, pass_map, flat_ids);
+                    if (ggml_backend_supports_op(meta_be, mapped)) {
+                        ggml_backend_sched_set_tensor_backend(sched, mapped, meta_be);
+                        cb(mapped, "ffn_moe_ep2_ids_flat", il);
+                        ggml_build_forward_expand(gf, mapped);
+                        ep2_pass_ids = ggml_reshape_2d(ctx0, mapped, selected_experts->ne[0], selected_experts->ne[1]);
+                        cb(ep2_pass_ids, "ffn_moe_ep2_ids", il);
+                    }
+                }
+            }
+        }
+    }
+
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
     ggml_tensor * const moe_in = cur;
 
@@ -4732,6 +4777,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // the whole routed part ran on the peer: the rows come back next to the rest of the layer
         experts = ggml_cont(ctx0, peer_rows);
         ggml_backend_sched_set_tensor_backend(sched, experts, moe_peer->main_backend(il));
+    } else if (ep2_pass_ids != nullptr) {
+        experts = build_experts(cur, selected_experts, ep2_pass_ids, false);
     } else {
         experts = build_experts(cur, selected_experts, cache.slots, true);
     }
@@ -4784,7 +4831,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     }
 
-    return build_moe_reduce(experts, weight_before_ffn ? nullptr : weights, n_expert_used, il);
+    ggml_tensor * moe_out = build_moe_reduce(experts, weight_before_ffn ? nullptr : weights, n_expert_used, il);
+    if (moe_cache != nullptr && moe_cache->is_ep2() && (cache.slots != nullptr || ep2_pass_ids != nullptr)) {
+        cb(moe_out, "ep_partial", il);
+        if (strncmp(moe_out->name, "ep_partial", 10) != 0) {
+            if (il >= 0) {
+                ggml_format_name(moe_out, "ep_partial-%d", il);
+            } else {
+                ggml_set_name(moe_out, "ep_partial");
+            }
+        }
+    }
+    return moe_out;
 }
 
 // the router weighting (weights null: applied before the FFN) and the sum over the routes of the expert outputs

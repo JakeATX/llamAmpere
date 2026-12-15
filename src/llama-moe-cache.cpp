@@ -13,6 +13,7 @@
 #include "llama-moe-ram-tier.h"
 #include "llama-moe-onegraph.h"
 #include "ggml-h2d-budget.h"
+#include "../ggml/src/ggml-backend-impl.h" // [EP2] ggml_backend_is_meta, ggml_backend_meta_simple_backend, ggml_backend_meta_mirrored_simple_tensor
 
 #include "ggml-cpp.h"
 
@@ -524,6 +525,10 @@ struct llama_moe_cache::impl {
         int32_t n_slots = 0;
         int32_t nw_busy = 0;
         moe_cache_lru lru;
+        // [EP2] per-card disjoint LRUs (GPU 0: even experts, GPU 1: odd experts) & static uncached pass map
+        moe_cache_lru ep2_lru[2];
+        std::vector<std::vector<int32_t>> ep2_slot_maps[2];
+        ggml_tensor * ep2_pass_map = nullptr;
     };
 
     struct layer {
@@ -832,6 +837,41 @@ struct llama_moe_cache::impl {
             ggml_backend_tensor_set(bank, host_p, (size_t) s * expert_size, expert_size);
         }
     }
+    // [EP2] Upload a single expert [e] of `w` into native CUDA `simple_bank` slot [s] on `simple_be` (async DMA from pinned RAM tier).
+    void ram_tier_upload_expert_simple(ggml_backend_t simple_be, ggml_tensor * simple_bank, const ggml_tensor * w,
+                                       int32_t e, int32_t s, bool allow_async) {
+        const size_t expert_size = simple_bank->nb[2];
+        const uint8_t * host_p = (const uint8_t *) w->data + (size_t) e * w->nb[2];
+        const void * src = ram_tier->lookup_resident(host_p, expert_size);
+        if (src == nullptr) {
+            src = ram_tier->ensure(host_p, expert_size);
+        }
+        if (src != nullptr) {
+            if (allow_async && simple_be != nullptr) {
+                ggml_backend_tensor_set_async(simple_be, simple_bank, src, (size_t) s * expert_size, expert_size);
+            } else {
+                ggml_backend_tensor_set(simple_bank, src, (size_t) s * expert_size, expert_size);
+            }
+            return;
+        }
+        if (ram_tier->contains(host_p, expert_size)) {
+            if (ram_stage_buf.size() < expert_size) {
+                ram_stage_buf.resize(expert_size);
+            }
+            if (ram_tier->read(host_p, expert_size, ram_stage_buf.data())) {
+                if (simple_be != nullptr) {
+                    ggml_backend_synchronize(simple_be);
+                }
+                ggml_backend_tensor_set(simple_bank, ram_stage_buf.data(), (size_t) s * expert_size, expert_size);
+                return;
+            }
+        }
+        if (allow_async && simple_be != nullptr) {
+            ggml_backend_tensor_set_async(simple_be, simple_bank, host_p, (size_t) s * expert_size, expert_size);
+        } else {
+            ggml_backend_tensor_set(simple_bank, host_p, (size_t) s * expert_size, expert_size);
+        }
+    }
     // fork (ONEGRAPH, LLAMA_MOE_ONEGRAPH=1, off by default): decode lookups on the GPU, misses served by a host worker
     // (llama-moe-onegraph.h). Declared last: it stops its worker before the rest of the cache goes away.
     // [INKTSPLIT] -sm tensor with LLAMA_INK_TSPLIT=1: the one device is the meta device and the banks are allocated in
@@ -848,6 +888,15 @@ struct llama_moe_cache::impl {
     //   - REFILLPIPE uploader on resume (async); peer experts and the prompt streamer are refused by their owners
     bool tsplit = false;
     bool tsplit_resize_logged = false;
+    // [EP2] DeepSeek-V4.1 expert-parallel MoE over P2P (LLAMA_DSV41_EP2=1, 2-card -sm tensor):
+    // intact un-sliced banks on both cards with disjoint even (GPU 0) / odd (GPU 1) LRUs and concurrent dual-GPU H2D.
+    bool ep2 = false;
+    bool ep2_logged = false;
+    ggml_backend_t ep2_backends[2] = { nullptr, nullptr };
+    std::vector<int32_t> ep2_ids[2];
+    std::vector<moe_cache_lru::fill> ep2_fills[2];
+    std::vector<moe_cache_lru::fill> ep2_cpu[2];
+    std::vector<int32_t> ep2_upload_map[2];
     // bytes one cached expert of the host tensor t takes on a device: the whole expert, or under the split the
     // largest per-card slice of it
     size_t dev_expert_bytes(const llama_model & model, const ggml_tensor * t) const {
@@ -918,7 +967,9 @@ struct llama_moe_cache::impl {
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan, int32_t moe_prefetch,
          const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
-        tsplit = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llm_ink_tsplit_on(); // [INKTSPLIT]
+        const bool ink_tsplit = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llm_ink_tsplit_on(); // [INKTSPLIT]
+        ep2 = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.arch == LLM_ARCH_DEEPSEEK41 && llm_dsv41_ep2_on(); // [EP2]
+        tsplit = ink_tsplit || ep2;
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU ||
@@ -933,6 +984,14 @@ struct llama_moe_cache::impl {
         }
         if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && !tsplit) {
             throw std::runtime_error("MoE cache does not support tensor parallelism");
+        }
+        if (ep2) {
+            if (devices.size() != 1 || !ggml_backend_is_meta(devices[0].backend) ||
+                    ggml_backend_meta_n_backends(devices[0].backend) != 2) {
+                throw std::runtime_error("LLAMA_DSV41_EP2=1 requires exactly 2 tensor-split GPU devices");
+            }
+            ep2_backends[0] = ggml_backend_meta_simple_backend(devices[0].backend, 0);
+            ep2_backends[1] = ggml_backend_meta_simple_backend(devices[0].backend, 1);
         }
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
@@ -1109,6 +1168,9 @@ struct llama_moe_cache::impl {
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                 res += GGML_PAD(g.slot_bytes[ip]*(n_slots + n_zero + n_stage + n_pf + 1), alignment); // [INKTSPLIT] per card under the split
             }
+            if (ep2 && !g.ref.empty()) {
+                res += GGML_PAD((size_t) g.ref[0]->ne[2] * sizeof(int32_t), alignment);
+            }
             return res;
         };
 
@@ -1197,7 +1259,7 @@ struct llama_moe_cache::impl {
             const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
             const size_t  budget    = d.host_bytes > 0 ? (size_t) ((double) d.budget * g.host_bytes / d.host_bytes) : 0;
-            const int32_t max_slots = g.n_canon*n_expert;
+            const int32_t max_slots = ep2 ? g.n_canon * ((n_expert + 1) / 2) : g.n_canon * n_expert;
             if (ux.slots > 0) {
                 g.n_slots = std::min(ux.slots, max_slots); // fork (INKCACHEUX) GS1: slot-count form
                 if (alloc_size(g, g.n_slots) > budget) {
@@ -1221,8 +1283,13 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+            if (ep2) {
+                for (int d = 0; d < 2; ++d) {
+                    g.ep2_lru[d].init(model.layers.size(), n_expert, g.n_slots);
+                }
+            }
             init_stage(g);
-            n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());
+            n_tensors[g.id] += g.ref.size()*(1 + g.layers.size()) + (ep2 ? 1 : 0);
             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
         }
         if (n_tensors_host == 0) {
@@ -1289,6 +1356,10 @@ struct llama_moe_cache::impl {
                 GGML_ASSERT(bank->nb[2] == t->nb[1] * t->ne[1]);
                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                 g.banks.push_back(bank);
+            }
+            if (ep2) {
+                g.ep2_pass_map = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                ggml_format_name(g.ep2_pass_map, "moe_cache.ep2_pass_map.%zu", ig);
             }
             for (int32_t il : g.layers) {
                 layer & l = layers[il];
@@ -1359,15 +1430,30 @@ struct llama_moe_cache::impl {
             buf_host_size = ggml_backend_buffer_get_size(buf_host.get());
 
             for (group & g : groups) {
+                if (ep2) {
+                    for (int d = 0; d < 2; ++d) {
+                        g.ep2_slot_maps[d].assign(layers.size(), {});
+                    }
+                }
                 for (int32_t il : g.layers) {
                     if (layers[il].slot_map != nullptr) {
                         int32_t * slots = (int32_t *) layers[il].slot_map->data;
                         std::fill(slots, slots + layers[il].slot_map->ne[1], g.lru.empty);
                         if (canon[il] == il) {
                             g.lru.slot_map[il] = slots; // visits of a looped layer plan and upload this one
+                            if (ep2) {
+                                const int32_t ne = (int32_t) layers[il].slot_map->ne[1];
+                                for (int d = 0; d < 2; ++d) {
+                                    g.ep2_slot_maps[d][il].assign(ne, g.ep2_lru[d].empty);
+                                    g.ep2_lru[d].slot_map[il] = g.ep2_slot_maps[d][il].data();
+                                }
+                            }
                         }
                     }
                 }
+            }
+            if (ep2) {
+                init_ep2_pass_maps();
             }
             if (const char * sp = getenv("LLAMA_MOE_CACHE_SEED"); sp && sp[0]) {
                 seed_load(sp);
@@ -1425,7 +1511,10 @@ struct llama_moe_cache::impl {
             }
             LLAMA_LOG_INFO("%s: %10s MoE cache size = %8.2f MiB for %.2f MiB of host experts, %.0f%% of the misses on the CPU\n", __func__,
                 ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0, 100.0*cpu_share);
-            if (tsplit) {
+            if (ep2) {
+                LLAMA_LOG_WARN("%s: [EP2] DeepSeek-V4.1 expert-parallel over P2P ON (LLAMA_DSV41_EP2=1): %.2f MiB/card (%.2f MiB combined unique experts across 2 GPUs; GPU 0 = even, GPU 1 = odd, concurrent dual-GPU async H2D)\n",
+                        __func__, d.buf_size / 1048576.0, 2.0 * d.buf_size / 1048576.0);
+            } else if (tsplit) {
                 LLAMA_LOG_INFO("%s: [INKTSPLIT] tensor split: the banks are cut like the experts they cache (the size above is per card), "
                         "one host slot table for all cards, synchronous uploads\n", __func__);
             }
@@ -2074,6 +2163,10 @@ struct llama_moe_cache::impl {
     // fork (INKMISS, S2-SWAP-POLICY seeding): profile = "MCS1", u32 n_layer, u32 n_records, then (i32 layer, i32 expert,
     // f32 decayed use count) per record
     void seed_write(const std::string & path) const {
+        if (ep2) {
+            LLAMA_LOG_WARN("%s: [EP2] LLAMA_MOE_CACHE_SEED_SAVE skipped under EP2\n", __func__);
+            return;
+        }
         FILE * f = fopen(path.c_str(), "wb");
         if (!f) {
             LLAMA_LOG_WARN("%s: [MCSEED] cannot write %s\n", __func__, path.c_str());
@@ -2113,6 +2206,10 @@ struct llama_moe_cache::impl {
     }
 
     void seed_load(const char * path) {
+        if (ep2) {
+            LLAMA_LOG_WARN("%s: [EP2] LLAMA_MOE_CACHE_SEED skipped under EP2\n", __func__);
+            return;
+        }
         FILE * f = fopen(path, "rb");
         if (!f) {
             LLAMA_LOG_WARN("%s: [MCSEED] no profile at %s, the cache starts empty\n", __func__, path);
@@ -2270,7 +2367,8 @@ struct llama_moe_cache::impl {
         // fork (ING-S1): with tail slots armed the limit is the floor, the count that survives every give-back (a graph
         // built now must still find its experts' slots after one)
         const int32_t n_cap = kvtail.armed() ? kvtail.groups[l.ig].n_floor : groups[l.ig].n_slots;
-        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > n_cap) {
+        const int64_t ep_lim = ep2 ? (l.slot_map->ne[1] + 1) / 2 : l.slot_map->ne[1];
+        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, ep_lim) > n_cap) {
             return nullptr;
         }
         GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
@@ -2445,6 +2543,10 @@ struct llama_moe_cache::impl {
 
         const size_t sel_ne    = ggml_nelements(sel);
         const size_t sel_bytes = ggml_nbytes(sel);
+
+        if (ep2) {
+            return copy_ep2(backend, dst, graph, il, ci, l, g, sel, n_tok, n_used, sel_ne, sel_bytes);
+        }
 
         // Cold-SSD low-weight skipping (decode only): verify decode_weights was computed in an earlier split.
         bool try_ssd_skip = ssd_skip_budget > 0.0f && !has_cpu && n_zero > 0 &&
@@ -2786,6 +2888,290 @@ struct llama_moe_cache::impl {
             prefetch_next(il, ci, g);
         }
 
+        return true;
+    }
+
+    // [EP2] Expert-parallel copy callback: disjoint even (GPU 0) / odd (GPU 1) LRUs, concurrent dual-GPU async H2D,
+    // and per-card slot maps with -1 for peer-owned and SSD-dropped experts (0 extra VRAM, 0 peer weight reads).
+    bool copy_ep2(ggml_backend_t backend, ggml_tensor * dst, ggml_cgraph * graph,
+                  int32_t il, int32_t ci, layer & l, group & g,
+                  const ggml_tensor * sel, int64_t n_tok, int32_t n_used,
+                  size_t sel_ne, size_t sel_bytes) {
+        const int n_nodes = ggml_graph_n_nodes(graph);
+        bool try_ssd_skip = ssd_skip_budget > 0.0f &&
+                n_tok >= 1 && n_tok <= 8 && n_used > ssd_skip_rank_floor &&
+                l.decode_weights != nullptr && l.decode_weights->data != nullptr && l.decode_weights->buffer != nullptr &&
+                ggml_backend_buffer_is_meta(l.decode_weights->buffer) &&
+                l.decode_weights->type == GGML_TYPE_F32 && ggml_is_contiguous(l.decode_weights) &&
+                (size_t) ggml_nelements(l.decode_weights) == sel_ne;
+        if (try_ssd_skip) {
+            for (int i = 0; i < n_nodes; ++i) {
+                const ggml_tensor * node = ggml_graph_node(graph, i);
+                if (node == l.decode_weights || (l.decode_weights->view_src != nullptr && node == l.decode_weights->view_src)) {
+                    try_ssd_skip = false;
+                    break;
+                }
+            }
+        }
+
+        ids.resize(sel_ne);
+        if (try_ssd_skip) {
+            ssd_w_in.resize(sel_ne);
+            ggml_backend_tensor_get_async(backend, l.decode_weights, ssd_w_in.data(), 0, sel_ne * sizeof(float));
+        }
+        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, sel_bytes);
+        ggml_backend_synchronize(backend); // synchronizes BOTH GPU 0 & GPU 1 before reusing RAM-tier / bank slots
+        if (ram_tier != nullptr) {
+            ram_tier->epoch();
+        }
+        if (trace != nullptr) {
+            write_trace(il, n_used);
+        }
+        if (ramlock) {
+            ramlock->observe(ci, ids.data(), ids.size());
+        }
+
+        const int32_t n_expert = (int32_t) l.slot_map->ne[1];
+        bool did_ssd_skip = false;
+        if (try_ssd_skip) {
+            ssd_fast.resize(sel_ne);
+            ssd_drop.resize(sel_ne);
+            ssd_w_out.resize(sel_ne);
+            uint64_t cold_routes = 0;
+            for (size_t i = 0; i < sel_ne; ++i) {
+                const int32_t e = ids[i];
+                bool is_fast = true;
+                if (e >= 0 && e < n_expert) {
+                    const int d = e & 1;
+                    if (g.ep2_lru[d].slot_map[ci][e] < g.n_slots) {
+                        is_fast = true; // VRAM hit on owning card d
+                    } else if (ram_tier != nullptr) {
+                        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                            const ggml_tensor * w = l.experts[ip];
+                            const size_t expert_size = g.banks[ip]->nb[2];
+                            const uint8_t * host_p = (const uint8_t *) w->data + (size_t) e * w->nb[2];
+                            if (ram_tier->contains(host_p, expert_size) &&
+                                    ram_tier->lookup_resident(host_p, expert_size) == nullptr) {
+                                is_fast = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        is_fast = false;
+                    }
+                }
+                ssd_fast[i] = is_fast ? 1 : 0;
+                cold_routes += is_fast ? 0 : 1;
+            }
+            ssd_skip_routes      += sel_ne;
+            ssd_skip_cold_routes += cold_routes;
+            const int n_dropped = llama_moe_ssd_skip_reconcile_and_weights(
+                    ids.data(), ssd_w_in.data(), ssd_fast.data(),
+                    (int) n_tok, n_used, ssd_skip_budget, ssd_skip_rank_floor, ssd_skip_renorm,
+                    ssd_drop.data(), ssd_w_out.data());
+            if (n_dropped > 0) {
+                did_ssd_skip = true;
+                std::vector<int32_t> dropped_uniq;
+                for (size_t i = 0; i < sel_ne; ++i) {
+                    if (ssd_drop[i] && std::find(dropped_uniq.begin(), dropped_uniq.end(), ids[i]) == dropped_uniq.end()) {
+                        dropped_uniq.push_back(ids[i]);
+                    }
+                }
+                size_t tuple_bytes = 0;
+                for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                    tuple_bytes += g.banks[ip]->nb[2];
+                }
+                ssd_skip_dropped_r   += (uint64_t) n_dropped;
+                ssd_skip_dropped_e   += (uint64_t) dropped_uniq.size();
+                ssd_skip_saved_bytes += (uint64_t) dropped_uniq.size() * (uint64_t) tuple_bytes;
+                ggml_backend_tensor_set_async(backend, l.decode_weights, ssd_w_out.data(), 0, sel_ne * sizeof(float));
+            }
+        }
+
+        ep2_ids[0].clear();
+        ep2_ids[1].clear();
+        for (size_t i = 0; i < sel_ne; ++i) {
+            if (did_ssd_skip && ssd_drop[i]) {
+                continue;
+            }
+            const int32_t e = ids[i];
+            if (e >= 0 && e < n_expert) {
+                ep2_ids[e & 1].push_back(e);
+            }
+        }
+
+        auto no_cpu = [](size_t) { return (size_t) 0; };
+        size_t n_hit_tot = 0;
+        size_t n_miss_tot = 0;
+        for (int d = 0; d < 2; ++d) {
+            ep2_fills[d].clear();
+            ep2_cpu[d].clear();
+            if (ep2_ids[d].empty()) {
+                continue;
+            }
+            size_t n_hit_d = 0;
+            if (!g.ep2_lru[d].plan(ci, ep2_ids[d].data(), ep2_ids[d].size(), n_tok,
+                    (int32_t) ep2_ids[d].size(), 0, no_cpu, ep2_fills[d], ep2_cpu[d], n_hit_d, ci == il, 0)) {
+                GGML_ABORT("[EP2] MoE cache on card %d is too small for the experts selected in layer %d", d, il);
+            }
+            n_hit_tot  += n_hit_d;
+            n_miss_tot += ep2_fills[d].size();
+        }
+
+        size_t bytes = 0;
+        const bool any_fills = !ep2_fills[0].empty() || !ep2_fills[1].empty();
+        if (ram_tier != nullptr && any_fills) {
+            std::vector<std::pair<const void *, size_t>> want;
+            want.reserve(l.experts.size() * (ep2_fills[0].size() + ep2_fills[1].size()));
+            for (int d = 0; d < 2; ++d) {
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w = l.experts[ip];
+                    const size_t expert_size = g.banks[ip]->nb[2];
+                    for (const auto & f : ep2_fills[d]) {
+                        want.emplace_back((const uint8_t *) w->data + (size_t) f.expert * w->nb[2], expert_size);
+                    }
+                }
+            }
+            ram_tier->ensure_many(want);
+            // Enqueue async H2D uploads concurrently on GPU 0 and GPU 1 (independent PCIe Gen4 x8 links).
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                const size_t expert_size = g.banks[ip]->nb[2];
+                for (int d = 0; d < 2; ++d) {
+                    if (ep2_fills[d].empty()) {
+                        continue;
+                    }
+                    ggml_tensor * simple_bank = ggml_backend_meta_mirrored_simple_tensor(backend, g.banks[ip], (size_t) d);
+                    GGML_ASSERT(simple_bank != nullptr);
+                    for (const auto & f : ep2_fills[d]) {
+                        ram_tier_upload_expert_simple(ep2_backends[d], simple_bank, w, f.expert, f.slot, true);
+                        bytes += expert_size;
+                    }
+                }
+            }
+        } else if (any_fills) {
+            if (nvme != nullptr) {
+                std::vector<std::pair<const void *, size_t>> want;
+                for (int d = 0; d < 2; ++d) {
+                    for (const ggml_tensor * w : l.experts) {
+                        for (const auto & f : ep2_fills[d]) {
+                            want.emplace_back((const uint8_t *) w->data + (size_t) f.expert * w->nb[2], (size_t) w->nb[2]);
+                        }
+                    }
+                }
+                nvme->ensure_many(want);
+            }
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                const size_t expert_size = g.banks[ip]->nb[2];
+                for (int d = 0; d < 2; ++d) {
+                    if (ep2_fills[d].empty()) {
+                        continue;
+                    }
+                    ggml_tensor * simple_bank = ggml_backend_meta_mirrored_simple_tensor(backend, g.banks[ip], (size_t) d);
+                    GGML_ASSERT(simple_bank != nullptr);
+                    for (size_t i = 0; i < ep2_fills[d].size(); ) {
+                        size_t n = 1;
+                        while (w->nb[2] == expert_size && i + n < ep2_fills[d].size() &&
+                                ep2_fills[d][i + n].expert == ep2_fills[d][i].expert + (int32_t) n &&
+                                ep2_fills[d][i + n].slot   == ep2_fills[d][i].slot   + (int32_t) n) {
+                            n++;
+                        }
+                        const uint8_t * src = nvme
+                            ? host_src(w, (size_t) ep2_fills[d][i].expert * w->nb[2], n * expert_size)
+                            : (const uint8_t *) w->data + (size_t) ep2_fills[d][i].expert * w->nb[2];
+                        ggml_backend_tensor_set_async(ep2_backends[d], simple_bank, src, (size_t) ep2_fills[d][i].slot * expert_size, n * expert_size);
+                        bytes += n * expert_size;
+                        i += n;
+                    }
+                }
+            }
+        }
+
+        // Build per-card slot maps: owning card gets valid bank slot for kept experts, -1 for peer & SSD-dropped experts.
+        for (int d = 0; d < 2; ++d) {
+            ep2_upload_map[d].assign((size_t) n_expert, -1);
+            const int32_t * slots = g.ep2_lru[d].slot_map[ci];
+            for (int32_t e : ep2_ids[d]) {
+                const int32_t sl = slots[e];
+                GGML_ASSERT(sl >= 0 && sl < g.n_slots);
+                ep2_upload_map[d][e] = sl;
+            }
+            ggml_tensor * simple_dst = ggml_backend_meta_mirrored_simple_tensor(backend, dst, (size_t) d);
+            GGML_ASSERT(simple_dst != nullptr);
+            ggml_backend_tensor_set_async(ep2_backends[d], simple_dst, ep2_upload_map[d].data(), 0, (size_t) n_expert * sizeof(int32_t));
+        }
+
+        stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+        st.hits   += n_hit_tot;
+        st.misses += n_miss_tot;
+        st.bytes  += bytes;
+        ggml_h2d_budget_demand(bytes);
+
+        if (!ep2_logged) {
+            ep2_logged = true;
+            LLAMA_LOG_WARN("%s: [EP2] ENGAGED at layer %d (n_tok=%lld, card0_routes=%zu, card1_routes=%zu, misses=%zu/%zu)\n",
+                    __func__, il, (long long) n_tok, ep2_ids[0].size(), ep2_ids[1].size(), ep2_fills[0].size(), ep2_fills[1].size());
+        }
+        return true;
+    }
+
+    void init_ep2_pass_maps() {
+        if (!ep2) {
+            return;
+        }
+        for (group & g : groups) {
+            if (g.ep2_pass_map == nullptr || g.n_slots == 0) {
+                continue;
+            }
+            const int32_t ne = (int32_t) g.ref[0]->ne[2];
+            std::vector<int32_t> pmap(ne);
+            for (int d = 0; d < 2; ++d) {
+                for (int32_t e = 0; e < ne; ++e) {
+                    pmap[e] = ((e & 1) == d) ? e : -1;
+                }
+                ggml_tensor * st = ggml_backend_meta_mirrored_simple_tensor(devices[g.id].backend, g.ep2_pass_map, (size_t) d);
+                GGML_ASSERT(st != nullptr);
+                ggml_backend_tensor_set(st, pmap.data(), 0, pmap.size() * sizeof(int32_t));
+            }
+        }
+    }
+
+    ggml_tensor * get_ep2_pass_map(int32_t il) const {
+        if (!ep2 || is_suspended || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+            return nullptr;
+        }
+        return groups[layers[il].ig].ep2_pass_map;
+    }
+
+    bool ep2_copy_expert(int dev_idx, ggml_backend_t simple_be, const ggml_tensor * w, ggml_tensor * simple_dst, int64_t e) {
+        if (!ep2 || is_suspended || dev_idx < 0 || dev_idx > 1 || simple_be == nullptr || simple_dst == nullptr) {
+            return false;
+        }
+        const auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            return false;
+        }
+        const binding & b = it->second;
+        const group & g = groups[layers[b.il].ig];
+        const int32_t * slots = g.ep2_lru[dev_idx].slot_map[b.il];
+        if (slots == nullptr || e < 0 || e >= g.ep2_lru[dev_idx].n_expert || slots[e] < 0 || slots[e] >= g.n_slots) {
+            return false;
+        }
+        ggml_tensor * simple_bank = ggml_backend_meta_mirrored_simple_tensor(devices[g.id].backend, g.banks[b.ip], (size_t) dev_idx);
+        if (simple_bank == nullptr) {
+            return false;
+        }
+        ggml_reset(ctx_views.get());
+        ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), simple_bank, simple_bank->ne[0], simple_bank->ne[1], 1,
+                simple_bank->nb[1], simple_bank->nb[2], (size_t) slots[e] * simple_bank->nb[2]);
+        ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), simple_dst, simple_dst->ne[0], simple_dst->ne[1], 1,
+                simple_dst->nb[1], simple_dst->nb[2], (size_t) e * simple_dst->nb[2]);
+        ggml_backend_view_init(src_view);
+        ggml_backend_view_init(dst_view);
+        ggml_backend_tensor_copy_async(simple_be, simple_be, src_view, dst_view);
+        stats_copy.hits  += 1;
+        stats_copy.bytes += ggml_nbytes(src_view);
         return true;
     }
 
@@ -3501,6 +3887,9 @@ struct llama_moe_cache::impl {
         for (size_t ip = 0; ip < g.ref.size(); ++ip) {
             res += GGML_PAD(g.slot_bytes[ip]*(n + n_zero + n_stage + n_pf + 1), alignment); // [INKTSPLIT] per card under the split
         }
+        if (ep2 && !g.ref.empty()) {
+            res += GGML_PAD((size_t) g.ref[0]->ne[2] * sizeof(int32_t), alignment);
+        }
         return res;
     }
 
@@ -3812,6 +4201,46 @@ struct llama_moe_cache::impl {
             res_bytes  = 0;
             res_map_us = ggml_time_us() - t_map;
         }
+        if (ep2) {
+            init_ep2_pass_maps();
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                group & g = groups[ig];
+                for (int d = 0; d < 2; ++d) {
+                    const moe_cache_lru & lru = g.ep2_lru[d];
+                    for (int32_t s = first[ig]; s < g.n_slots; ++s) {
+                        const int32_t key = lru.key_of[s];
+                        if (key < 0) {
+                            continue;
+                        }
+                        const int32_t il = lru.key_layer(key);
+                        const int32_t e  = lru.key_expert(key);
+                        const layer & l = layers[il];
+                        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                            ggml_tensor * simple_bank = ggml_backend_meta_mirrored_simple_tensor(devices[g.id].backend, g.banks[ip], (size_t) d);
+                            GGML_ASSERT(simple_bank != nullptr);
+                            if (nvme != nullptr || ram_tier != nullptr) {
+                                nvme_refill.push_back({ l.experts[ip], simple_bank, e, s });
+                                nvme_refill_bytes += simple_bank->nb[2];
+                            } else {
+                                const ggml_tensor * w = l.experts[ip];
+                                const size_t expert_size = simple_bank->nb[2];
+                                ggml_backend_tensor_set(simple_bank, (const uint8_t *) w->data + (size_t) e * w->nb[2], (size_t) s * expert_size, expert_size);
+                            }
+                        }
+                        if ((nvme != nullptr || ram_tier != nullptr) && nvme_refill_bytes >= nvme_refill_batch) {
+                            nvme_refill_flush();
+                        }
+                    }
+                }
+            }
+            if (nvme != nullptr || ram_tier != nullptr) {
+                nvme_refill_flush();
+            }
+            is_suspended = false;
+            is_partial   = false;
+            og_pf_refresh(true);
+            return true;
+        }
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
             const moe_cache_lru & lru = g.lru;
@@ -3985,6 +4414,10 @@ struct llama_moe_cache::impl {
             fewrow_use = fewrow_r; // dry run (fit): reserve the graph with the CPU part, calibrate() runs on the real load
         }
         if (const char * h = getenv("LLAMA_MOE_CACHE_HEAT"); !h || !h[0] || groups.empty()) {
+            return;
+        }
+        if (ep2) {
+            LLAMA_LOG_WARN("%s: [EP2] LLAMA_MOE_CACHE_HEAT skipped under EP2\n", __func__);
             return;
         }
         llama_moe_cache_fp fp;
@@ -4471,6 +4904,18 @@ void llama_moe_cache::set_decode_weights(int32_t il, ggml_tensor * weights) cons
     if (il >= 0 && (size_t) il < pimpl->layers.size()) {
         pimpl->layers[il].decode_weights = weights;
     }
+}
+
+bool llama_moe_cache::is_ep2() const {
+    return pimpl->ep2;
+}
+
+ggml_tensor * llama_moe_cache::get_ep2_pass_map(int32_t il) const {
+    return pimpl->get_ep2_pass_map(il);
+}
+
+bool llama_moe_cache::ep2_copy_expert(int dev_idx, ggml_backend_t simple_be, const ggml_tensor * w, ggml_tensor * simple_dst, int64_t e) {
+    return pimpl->ep2_copy_expert(dev_idx, simple_be, w, simple_dst, e);
 }
 
 size_t llama_moe_cache::allocated_bytes() const {
