@@ -175,9 +175,9 @@ void ggml_cuda_flash_attn_ext_sj_kvarn_direct(ggml_backend_cuda_context & ctx, g
 bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 #include "fattn-sjkvarn-verify.cuh"
 
-// Per-query-head mask (mask ne[2] == n_head; LSA per-KV-head pick, the q heads of a KV group share one mask): only the
-// 4/4 stream decode kernel (fattn-sjkvarn-stream.cuh) reads the head slice, so it is served at decode / verify widths
-// that kernel takes and refused everywhere else (the graph splits per KV group there).
+// Per-query-head mask (mask ne[2] == n_head; an LSA per-KV-head pick, or Inkling's relative bias, which differs per
+// q head): the 4/4 stream decode kernel (fattn-sjkvarn-stream.cuh) reads each q head's row, so it is served at decode /
+// verify widths that kernel takes; wider ones go to the tile kernel below.
 static inline bool ggml_cuda_flash_attn_ext_sj_kvarn_head_mask_ok(const ggml_tensor * dst) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * mask = dst->src[3];

@@ -19,7 +19,7 @@
 
 ## Verified Speeds & Quality
 
-Benchmarked at ~100K-token prompts (chat template, temperature 1.0, 5,120-token natural replies, never greedy) with 4-bit **SJ-KVaRN** KV cache on **llamAmpere v0.9 (`v0.9.0.4`)**. Full methodology and historical rows: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Benchmarked at ~100K-token prompts (chat template, temperature 1.0, 5,120-token natural replies, never greedy) with 4-bit **SJ-KVaRN** KV cache on **llamAmpere v0.9 (`v0.9.0.5`)**. Full methodology and historical rows: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### 24 GB & Dual-24 GB RTX 3090 Headlines
 
@@ -57,7 +57,7 @@ Measured directly on physical consumer RTX 30-series cards at ~100K prompt depth
 
 ## Quick Start
 
-1. Download the **Linux tar** (Ubuntu 22.04+), **Windows zip** (`llama-server.exe`, bundled CUDA 12.4 runtime), or **Docker image** (`ghcr.io/jakeatx/llamampere:server-cuda12-v0.9.0.4`) from [Releases](https://github.com/JakeATX/llamAmpere/releases). Needs an RTX 30-series GPU and NVIDIA driver R550+ (no separate CUDA toolkit needed).
+1. Download the **Linux tar** (Ubuntu 22.04+), **Windows zip** (`llama-server.exe`, bundled CUDA 12.4 runtime), or **Docker image** (`ghcr.io/jakeatx/llamampere:server-cuda12-v0.9.0.5`) from [Releases](https://github.com/JakeATX/llamAmpere/releases). Needs an RTX 30-series GPU and NVIDIA driver R550+ (no separate CUDA toolkit needed).
 2. Download a model from the lineup above (`hf download <repo> --local-dir models`).
 3. Start `llama-server` (or `llama-server.exe` on Windows — identical flags). Listens at `http://127.0.0.1:8080` with an OpenAI-compatible API and web UI. Explicit flags override presets; do not pass `-b` or `-ub`.
 
@@ -86,9 +86,10 @@ scripts/flash-next-server.sh -m models/flash-next/qwen3.8-flash-next-Swift1.5-AT
 - **Multi-user (`-np`):** Presets default to `-np 1` for peak single-user speed. Add `-np 2..4` on 24 GB (`--preset 24dense -np 4`, `--preset 24ink -np 4`, or Qwen4 `-np 2..4`); on 2× 24 GB GPUs, Qwen 4 automatically spawns per-GPU replicas (`--slot-ctx` supports asymmetric slot sizes with tightest-fit routing).
 - **Full guide:** [WHATS_NEW.md](WHATS_NEW.md) · [docs/CHANGELOG.md](docs/CHANGELOG.md) · [docs/SETUP.md](docs/SETUP.md) · [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/AI_SETUP.md](docs/AI_SETUP.md)
 
-## What's New in v0.9 (Current Release: v0.9.0.4)
+## What's New in v0.9 (Current Release: v0.9.0.5)
 
-- **Windows Dynamic Tiered KV & 4-Bit `SJ-KVaRN` Native Fix:** Eliminates an MSVC release linker COMDAT-folding collision between CUDA buffer-type name getters that caused `Qwen4-35B-A3B` 4-bit `SJ-KVaRN` attention to fall back to CPU on Windows, restoring full GPU execution (`1` graph split instead of `21`), exact outputs, healthy drafter acceptance, and native default-ON Dynamic Tiered KV on Windows alongside Linux — plus fixes small-card MoE cache-loan VRAM accounting and >24 GB GPU reserve scaling.
+- **Reliability & Stability Rollup (`v0.9.0.5`):** Adds `--kv-tier auto|on|off` (default `auto` stays on standard all-VRAM KV whenever the requested context fits and only engages tiered host-RAM spillover when needed), fixes Windows 11 12 GB + 32 GB RAM >32K / >128K context spillover (#233), auto-detects headless Linux GPUs and honors explicit full-context `--kv-gpu-tokens` (#230), fixes remaining MSVC COMDAT-folding guards and KV-tier state-machine edge cases, enables disk prompt-cache `< 25%` shared-prefix hits via saved checkpoints (#143), adds media disk prompt caching under auto `--cache-ram` (#209) and LRU eviction with `--cache-disk-max-age` (#210), and lands 17 community CUDA kernel, test-suite, and CI fixes (#200–#202, #204–#205, #211, #216–#224, #226, #229).
+- **Windows Dynamic Tiered KV & 4-Bit `SJ-KVaRN` Native Fix:** Eliminates MSVC release-linker COMDAT-folding collisions inside `ggml-cuda.dll` so `Qwen4-35B-A3B` 4-bit `SJ-KVaRN` attention and Dynamic Tiered KV run natively on GPU on Windows alongside Linux (verified live on Windows 11 RTX 5070 12 GB + 32 GB RAM past 137K context with 0 out-of-memory errors).
 - **Core Engine & Memory Architecture:** Ships **Dynamic Tiered KV Cache** (default ON across Linux and Windows, 8–24+ GB, zero out-of-memory errors, `100.0%` Top-1 match), **Dynamic Vision VRAM Borrowing** (`-1.27 GB` idle), **Adaptive LSA + CUDA Graph Reuse** (`+25.3%` bit-identical sparse decode, `50–64%` lower deep-context KLD), **Whole-Window CUDA Graphs**, and a faster 4-pass 4-bit `SJ-KVaRN` sealer.
 - **Qwen4-35B-A3B & 6-Bit XL Speedups:** Hits **`370.0 tok/s`** 1-user and **`413.6 tok/s`** 4-user on `1× RTX 3090`, **`893.0 tok/s`** headless (`728.5` mixed desktop) on `2× RTX 3090` 4-user Replica, and **`+58.8%`** (`314.1 tok/s` 4-user) on 2-card 6-bit XL tensor split, plus asymmetric `--slot-ctx` auto-replica `1+3` balancing and tightest-fit routing.
 - **Qwen3.8 27B, Inkling 2 Mini & Nanbeige 4.3 3B:** Dual-card 27B reaches **`193.8`** (1-user) / **`313.3 tok/s`** (4-user) on 14.4 GB and **`142.8`** / **`246.3 tok/s`** on our new **`19.99 GB` 5-bit v2** quant (`0.0015` KLD / `99.1%` Top-1 / `99.15%` EAR@100); **Inkling 2 Mini** restores full 256K DSpark drafting at **`178.6 tok/s`** (`2,632` prefill, `385K` ctx); **Nanbeige 4.3 3B** reaches **`79.3 tok/s`** (`5.31×` vs. stock 8-bit KV).

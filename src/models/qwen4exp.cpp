@@ -4115,7 +4115,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const char * clock = getenv("GGML_CUDA_QSA_RESIDENT_CLOCK");
     const bool clock_ok = !clock || atoi(clock) != 0;
     const bool sj_clock_active = mctx_hyb != nullptr && mctx_hyb->get_attn() != nullptr &&
-            (mctx_hyb->get_attn()->get_sj_kvarn().resident_cells > 0 || llama_kv_tier_cfg().enabled);
+            (mctx_hyb->get_attn()->get_sj_kvarn().resident_cells > 0 || mctx_hyb->get_attn()->kv_tier_on());
     const bool single_seq_union = (cparams.n_seq_max == 1 || sj_clock_active) && n_tokens <= 8 && n_seqs_eff() == 1;
     int64_t max_seq_rows = n_tokens;
     const bool multi_seq_split_ok = hydra_n_seqs < 0 && ubatch.n_seqs_unq > 1 && ubatch.n_seqs == ubatch.n_seqs_unq && // [HYDRA] not inside a pass (SJ-KVaRN clock union only)

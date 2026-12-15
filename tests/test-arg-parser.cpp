@@ -353,9 +353,9 @@ static void test(void) {
         assert(common_card_preset_auto_pick("dense", 23551) == "16dense");
         {
             // Regression: 16qwen4 preset + small-card classifier + dense preset env defaults
-            const auto & p16q = common_card_preset_get("16qwen4");
+            const auto p16q = common_card_preset_get("16qwen4");
             assert(p16q.name == "16qwen4" && p16q.ub_cap == 4096);
-            const auto & p16qh = common_card_preset_get("16qwen4-headless");
+            const auto p16qh = common_card_preset_get("16qwen4-headless");
             assert(p16qh.name == "16qwen4");
             common_params cp16;
             cp16.card_preset = "16qwen4";
@@ -370,11 +370,11 @@ static void test(void) {
                 return false;
             };
             for (const char * dn : { "8dense", "10dense", "12dense", "16dense" }) {
-                const auto & dp = common_card_preset_get(dn);
+                const auto dp = common_card_preset_get(dn);
                 assert(!has_env(dp, "LLAMA_LSA_GRAPH_REUSE", "0"));
                 assert(has_env(dp, "GGML_CUDA_AIF_STAGED_GEMM", "1"));
             }
-            const auto & p8d = common_card_preset_get("8dense");
+            const auto p8d = common_card_preset_get("8dense");
             assert(has_env(p8d, "LLAMA_LSA_ADAPT", "0"));
             assert(has_env(p8d, "LLAMA_LSA_KEEP", "16384"));
         }
@@ -2782,6 +2782,23 @@ static void test(void) {
             unsetenv("LLAMA_SPEC_HYBRID_NGRAM");
             // Default ON when unset
             assert(common_speculative_hybrid_ngram_max(&p.speculative) > 0);
+        }
+        {
+            common_params p_def, p_auto, p_on, p_off, p_bad;
+            std::vector<std::string> a_def  = {"binary_name"};
+            std::vector<std::string> a_auto = {"binary_name", "--kv-tier", "auto"};
+            std::vector<std::string> a_on   = {"binary_name", "--kv-tier", "on"};
+            std::vector<std::string> a_off  = {"binary_name", "--kv-tier", "off"};
+            std::vector<std::string> a_bad  = {"binary_name", "--kv-tier", "invalid"};
+            assert(common_params_parse(a_def.size(),  list_str_to_char(a_def).data(),  p_def,  LLAMA_EXAMPLE_SERVER));
+            assert(p_def.kv_tier_mode == -1);
+            assert(common_params_parse(a_auto.size(), list_str_to_char(a_auto).data(), p_auto, LLAMA_EXAMPLE_SERVER));
+            assert(p_auto.kv_tier_mode == 0);
+            assert(common_params_parse(a_on.size(),   list_str_to_char(a_on).data(),   p_on,   LLAMA_EXAMPLE_SERVER));
+            assert(p_on.kv_tier_mode == 1);
+            assert(common_params_parse(a_off.size(),  list_str_to_char(a_off).data(),  p_off,  LLAMA_EXAMPLE_SERVER));
+            assert(p_off.kv_tier_mode == 2);
+            assert(!common_params_parse(a_bad.size(), list_str_to_char(a_bad).data(),  p_bad,  LLAMA_EXAMPLE_SERVER));
         }
     }
 

@@ -12750,6 +12750,13 @@ struct test_conv_ring : public test_case {
     // decode widths (n_t <= 8) fold under GGML_VL_SF_CONVRING (the CONT3 window form also needs [CRP]); prefill
     // widths fold under GGML_CUDA_CONV_RING_PREFILL alone
     bool fusion_on() const {
+        // a channel-padded input view folds only through the zero-copy strided read (GGML_CUDA_SSM_CONV_ZEROCOPY)
+        if (guard == GM_PADDED_INPUT) {
+            const char * e = getenv("GGML_CUDA_SSM_CONV_ZEROCOPY");
+            if (e != nullptr && atoi(e) == 0) {
+                return false;
+            }
+        }
         if (guard == GM_STRIDED_PAST && n_s > 1 && !env_on("GGML_CUDA_CONV_RING_MU")) {
             return false;
         }
@@ -15764,7 +15771,14 @@ struct test_mul_mat_id_route_skip : public test_case {
     // the skipped rows differ before the mask; only the masked output is defined
     bool run_whole_graph() override { return true; }
 
-    const char * required_fusion() override { return "mmq_route_skip"; }
+    // Q4_K and IQ4_XS batches of 9..32 tokens (up to 256 routes) take the wide expert GEMV on NVIDIA Ampere and newer
+    // (GGML_CUDA_Q4_MU_WIDE, default on), which computes every route; those cases are numeric-only
+    const char * required_fusion() override {
+        const char * e = getenv("GGML_CUDA_Q4_MU_WIDE");
+        const bool wide = (type_a == GGML_TYPE_Q4_K || type_a == GGML_TYPE_IQ4_XS) && (!e || !*e || atoi(e) != 0) &&
+            n > 8 && n <= 32 && n_used * n <= 256;
+        return wide ? nullptr : "mmq_route_skip";
+    }
 
     std::string vars() override {
         return VARS_TO_STR7(type_a, n_mats, n_used, b, m, n, k);
@@ -15943,6 +15957,14 @@ struct test_head_topk_fused : public test_case {
     int  graph_replays() override { return n_replays; }
     size_t max_tensors() override { return 256; }
     double max_nmse_err() override { return 5e-4; }
+    // the order of a top_k row is not specified (the CPU swaps its first two), so compare the sorted indices and values
+    double err(const float * a, const float * b, size_t n) override {
+        std::vector<float> a2(a, a + n);
+        std::vector<float> b2(b, b + n);
+        std::sort(a2.begin(), a2.end());
+        std::sort(b2.begin(), b2.end());
+        return nmse(a2.data(), b2.data(), n);
+    }
     bool deterministic(ggml_backend_t backend) override {
         GGML_UNUSED(backend);
         return true;
@@ -18374,6 +18396,13 @@ struct test_top_k : public test_case {
             int k = 4, bool ties = false)
         : type(type), ne(ne), k(k), ties(ties) {}
 
+    // CUDA picks the same tied set in each run, in ascending index order, only on the exact path; the default path
+    // uses cub::DeviceTopK per row when CCCL >= 3.4.3, which does not
+    static bool cuda_exact_top_k() {
+        const char * e = getenv("GGML_CUDA_TOPK_AMPERE");
+        return e != nullptr && atoi(e) != 0;
+    }
+
     double max_err() override {
         return 0.0;
     }
@@ -18393,7 +18422,9 @@ struct test_top_k : public test_case {
         if (strcmp(name, "CUDA") != 0 && strcmp(name, "MTL") != 0) {
             return false;
         }
-        // CUDA uses cub::DeviceTopK for 1 or 2 rows, which does not guarantee deterministic ties (CCCL <= 3.5)
+        if (strcmp(name, "CUDA") == 0) {
+            return ties && cuda_exact_top_k();
+        }
         return ties && ne[1]*ne[2]*ne[3] > 2;
     }
 
@@ -18953,6 +18984,10 @@ struct test_inkrouter_mm : public test_case {
 // tie_mode=1: deliberate exact ties across lanes and expert slots (e, e+32, e+64, e+96) verifying lowest-ID tie rule.
 struct test_inkrouter_exact : public test_inkrouter_mm {
     const int tie_mode;
+    // tie_mode=1 logits: 4 on the hi experts, 2 on the mid ones, 0 elsewhere; exp_probs_b adds 0.5 on the biased ones
+    static constexpr int tie_hi[6]   = { 3, 35, 67, 99, 10, 42 };
+    static constexpr int tie_mid[6]  = { 5, 37, 69, 101, 12, 44 };
+    static constexpr int tie_bias[4] = { 12, 37, 69, 101 };
     test_inkrouter_exact(int64_t ncols, int64_t T, int n_used, bool with_norm, bool norm_bias, bool bias_probs,
             float scale_w, int tie_mode)
         : test_inkrouter_mm(128, ncols, T, n_used, with_norm, norm_bias, bias_probs, scale_w), tie_mode(tie_mode) {}
@@ -18969,14 +19004,12 @@ struct test_inkrouter_exact : public test_inkrouter_mm {
         std::vector<ggml_bf16_t> wd(ncols * n_expert, ggml_fp32_to_bf16(0.0f));
         std::vector<float> xd(ncols * T, 0.0f);
         if (tie_mode == 1) {
-            const int hi[]  = { 3, 35, 67, 99, 10, 42 };
-            const int mid[] = { 5, 37, 69, 101, 12, 44 };
-            for (int e : hi)  { wd[e * ncols + 0] = ggml_fp32_to_bf16(4.0f); }
-            for (int e : mid) { wd[e * ncols + 0] = ggml_fp32_to_bf16(2.0f); }
+            for (int e : tie_hi)  { wd[e * ncols + 0] = ggml_fp32_to_bf16(4.0f); }
+            for (int e : tie_mid) { wd[e * ncols + 0] = ggml_fp32_to_bf16(2.0f); }
             for (int64_t t = 0; t < T; ++t) { xd[t * ncols + 0] = 1.0f; }
             if (exp_probs_b) {
                 std::vector<float> b(n_expert, 0.0f);
-                for (int e : { 12, 37, 69, 101 }) { b[e] = 0.5f; }
+                for (int e : tie_bias) { b[e] = 0.5f; }
                 ggml_backend_tensor_set(exp_probs_b, b.data(), 0, ggml_nbytes(exp_probs_b));
             }
         } else {
@@ -19004,6 +19037,43 @@ struct test_inkrouter_exact : public test_inkrouter_mm {
         }
         ggml_backend_tensor_set(w, wd.data(), 0, ggml_nbytes(w));
         ggml_backend_tensor_set(x, xd.data(), 0, ggml_nbytes(x));
+    }
+    // the CPU top_k breaks exact ties in no particular order, so with tie_mode=1 only the weights are compared with the
+    // CPU, and the CUDA selection is checked here against the lowest-ID rule
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (tie_mode == 1) {
+            return { weights };
+        }
+        return test_inkrouter_mm::fusion_test_nodes();
+    }
+    bool verify_backend_result(ggml_backend_t backend) override {
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        if (tie_mode != 1 || strcmp(name, "CUDA") != 0) {
+            return true;
+        }
+        std::vector<float> score(n_expert, 0.0f);
+        for (int e : tie_hi)  { score[e] = 4.0f; }
+        for (int e : tie_mid) { score[e] = 2.0f; }
+        for (float & v : score) { v = 1.0f / (1.0f + expf(-v)); }
+        if (bias_probs) {
+            for (int e : tie_bias) { score[e] += 0.5f; }
+        }
+        std::vector<int32_t> want(n_expert);
+        std::iota(want.begin(), want.end(), 0);
+        std::stable_sort(want.begin(), want.end(), [&](int32_t a, int32_t b) { return score[a] > score[b]; });
+        want.resize(n_used);
+        std::sort(want.begin(), want.end());
+        std::vector<int32_t> row(n_used);
+        for (int64_t t = 0; t < T; ++t) {
+            const size_t off = (size_t) t * selected_experts->nb[1];
+            ggml_backend_tensor_get(selected_experts, row.data(), off, n_used * sizeof(int32_t));
+            std::sort(row.begin(), row.end());
+            if (row != want) {
+                printf("[INKROUTER_EXACT] token %lld: ties not broken by the lowest expert ID ", (long long) t);
+                return false;
+            }
+        }
+        return true;
     }
 };
 
@@ -19080,9 +19150,15 @@ struct test_mul_mat_shared_src1 : public test_case {
     // (Q8_0 on CDNA1), so only n <= 4 is guaranteed to route to mmvq everywhere. Larger n stays
     // numeric-only rather than reporting a missing fusion on a correct build. Native TQ weights
     // quantize their activation on their own path, so those cases are numeric-only too.
+    // Q8_0 weights take the Q8A16 matvec on NVIDIA (GGML_CUDA_Q8A16, default on, up to GGML_CUDA_Q8A16_MAXT = 8
+    // columns), which reads the f32 activation and quantizes nothing, so those cases are numeric-only as well.
     const char * required_fusion() override {
         const bool tq = type == GGML_TYPE_TQ4_1S || type == GGML_TYPE_TQ3_1S;
-        return n <= 4 && !tq ? "q8_cache_hits" : nullptr;
+        const char * e_q8a16 = getenv("GGML_CUDA_Q8A16");
+        const char * e_maxt  = getenv("GGML_CUDA_Q8A16_MAXT");
+        const bool q8a16 = type == GGML_TYPE_Q8_0 && (!e_q8a16 || atoi(e_q8a16) != 0) &&
+                           n <= (e_maxt ? atoi(e_maxt) : 8);
+        return n <= 4 && !tq && !q8a16 ? "q8_cache_hits" : nullptr;
     }
 
     std::string vars() override {
@@ -29541,9 +29617,18 @@ struct test_q4p_qsatopk_select : public test_case {
     int  graph_replays() override { return n_pick > 16384 ? 2 : 3; }
     double max_err() override { return 0.0; }
 
+    // CUDA top_k breaks ties by the lowest index only on the Q4P_QSATOPK and TOPK_AMPERE paths; DeviceTopK (default) may pick another tied set on each run
+    static bool cuda_exact_ties() {
+        const char * env_q4p = std::getenv("GGML_CUDA_Q4P_QSATOPK");
+        const bool q4p_on = env_q4p && env_q4p[0] != '\0' && std::strcmp(env_q4p, "0") != 0 &&
+                            std::strcmp(env_q4p, "off") != 0 && std::strcmp(env_q4p, "false") != 0 && std::strcmp(env_q4p, "no") != 0;
+        const char * env_amp = std::getenv("GGML_CUDA_TOPK_AMPERE");
+        return q4p_on || (env_amp && std::atoi(env_amp) != 0);
+    }
+
     bool deterministic(ggml_backend_t backend) override {
         const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
-        return strcmp(name, "CUDA") == 0;
+        return strcmp(name, "CUDA") == 0 && (pattern == 0 || cuda_exact_ties());
     }
 
     double err(const float * a, const float * b, size_t n) override {
@@ -29766,13 +29851,8 @@ struct test_q4p_qsatopk_select : public test_case {
 
         // 1. On CUDA with Q4P_QSATOPK or TOPK_AMPERE, verify top_k is bit-for-bit identical to exact lowest-index
         //    tie-breaking reference (matching topk_ampere_reg_kernel semantics: -0.0f == +0.0f, NaN < -Inf, ascending).
-        const char * env_q4p = std::getenv("GGML_CUDA_Q4P_QSATOPK");
-        const bool q4p_on = is_cuda && env_q4p && env_q4p[0] != '\0' && std::strcmp(env_q4p, "0") != 0 &&
-                            std::strcmp(env_q4p, "off") != 0 && std::strcmp(env_q4p, "false") != 0 && std::strcmp(env_q4p, "no") != 0;
-        const char * env_amp = std::getenv("GGML_CUDA_TOPK_AMPERE");
-        const bool amp_on = is_cuda && env_amp && std::atoi(env_amp) != 0;
         std::vector<int32_t> ref_tk = tk;
-        if (q4p_on || amp_on) {
+        if (is_cuda && cuda_exact_ties()) {
             std::vector<int32_t> order((size_t) n_pick);
             for (int64_t r = 0; r < n_q; ++r) {
                 const float * srow = sc.data() + (size_t) r * (size_t) n_pick;
@@ -30021,7 +30101,8 @@ struct test_q4p_qsatopk_attn : public test_case {
             body = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, rec_b * nh * n_rec_pool);
             body->op_params[7] = GGML_TYPE_F32;
             ggml_set_name(body, "body");
-            const int64_t desc_len = paged_table ? (GGML_SJKVARN_DESC_N_ENTRIES + sj_ng()) : GGML_SJKVARN_DESC_N_ENTRIES;
+            const int64_t desc_len =
+                paged_table ? (GGML_SJKVARN_DESC_N_ENTRIES + sj_ng()) : (int64_t) GGML_SJKVARN_DESC_N_ENTRIES;
             desc = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, desc_len);
             ggml_set_name(desc, "desc");
         } else {
@@ -30117,7 +30198,8 @@ struct test_q4p_qsatopk_attn : public test_case {
                 if (rep > 0 && !paged_table) {
                     continue;
                 }
-                const int64_t desc_len = paged_table ? (GGML_SJKVARN_DESC_N_ENTRIES + sj_ng()) : GGML_SJKVARN_DESC_N_ENTRIES;
+                const int64_t desc_len =
+                    paged_table ? (GGML_SJKVARN_DESC_N_ENTRIES + sj_ng()) : (int64_t) GGML_SJKVARN_DESC_N_ENTRIES;
                 std::vector<int32_t> dd((size_t) desc_len, 0);
                 dd[GGML_SJKVARN_DESC_S]         = (int32_t) sj_S;
                 dd[GGML_SJKVARN_DESC_CAP]       = (int32_t) sj_cap;
@@ -30278,7 +30360,8 @@ struct test_q4p_qsatopk_vocab : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         const int rep = replay_idx++;
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->op != GGML_OP_NONE) {
+            // the context also holds the harness's sentinel tensors, which are smaller than the logits
+            if (t != t_src) {
                 continue;
             }
             std::vector<float> data((size_t) (ncols * nrows));
@@ -30747,9 +30830,20 @@ struct test_q4p_mu_range_topk : public test_case {
         return 0.0;
     }
 
+    // exact ordering (and the same tied set in each run) only with Q4P_MU or TOPK_AMPERE; the default path may differ
+    static bool strict_top_k() {
+        const char * e1 = std::getenv("GGML_CUDA_Q4P_MU");
+        const char * e2 = std::getenv("LLAMA_Q4P_MU");
+        const char * env = (e1 && e1[0]) ? e1 : e2;
+        const bool mu_on = env && env[0] != '\0' && std::strcmp(env, "0") != 0 && std::strcmp(env, "off") != 0 &&
+                           std::strcmp(env, "false") != 0 && std::strcmp(env, "no") != 0;
+        const char * env_amp = std::getenv("GGML_CUDA_TOPK_AMPERE");
+        return mu_on || (env_amp && std::atoi(env_amp) != 0);
+    }
+
     bool deterministic(ggml_backend_t backend) override {
         const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
-        return strcmp(name, "CUDA") == 0;
+        return strcmp(name, "CUDA") == 0 && strict_top_k();
     }
 
     test_q4p_mu_range_topk(int64_t n_kv, int64_t n_batch, int32_t k, int pattern)
@@ -31037,7 +31131,7 @@ struct test_q4p_mu_sj_np1 : public test_case {
 
     bool deterministic(ggml_backend_t backend) override {
         const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
-        return strcmp(name, "CUDA") == 0;
+        return strcmp(name, "CUDA") == 0 && test_q4p_mu_range_topk::strict_top_k();
     }
 
     explicit test_q4p_mu_sj_np1(int64_t n_q) : n_q(n_q) {}
@@ -32204,7 +32298,7 @@ struct test_top_k_negzero_ties : public test_top_k {
 
     bool deterministic(ggml_backend_t backend) override {
         const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
-        return strcmp(name, "CUDA") == 0 || strcmp(name, "CPU") == 0;
+        return (strcmp(name, "CUDA") == 0 && cuda_exact_top_k()) || strcmp(name, "CPU") == 0;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -32269,7 +32363,7 @@ struct test_top_k_negzero_ties : public test_top_k {
 
         const int64_t ncols = input->ne[0];
         const int64_t nrows = ggml_nrows(input);
-        const bool is_cuda = strcmp(reg_name, "CUDA") == 0;
+        const bool cuda_exact = strcmp(reg_name, "CUDA") == 0 && cuda_exact_top_k();
         for (int64_t r = 0; r < nrows; ++r) {
             const int32_t * rr = idxs.data() + r * k;
             const float   * vr = vals.data() + r * ncols;
@@ -32277,13 +32371,13 @@ struct test_top_k_negzero_ties : public test_top_k {
                 if (rr[c] < 0 || rr[c] >= ncols) {
                     return false;
                 }
-                if (c > 0 && is_cuda && !(rr[c - 1] < rr[c])) {
+                if (c > 0 && cuda_exact && !(rr[c - 1] < rr[c])) {
                     printf("[TOP_K] CUDA output not strictly ascending at row=%lld col=%lld (%d >= %d) ",
                            (long long) r, (long long) c, rr[c - 1], rr[c]);
                     return false;
                 }
             }
-            if (is_cuda && r % 3 == 1 && k <= ncols) {
+            if (cuda_exact && r % 3 == 1 && k <= ncols) {
                 // Pure +0.0f / -0.0f ties: CUDA must break strictly by lowest index 0..k-1
                 for (int64_t c = 0; c < k; ++c) {
                     if (rr[c] != c) {
@@ -32753,7 +32847,8 @@ struct test_q4p_round_verify_splits : public test_case {
                 const float * g  = got.data()     + (size_t) i * (size_t) ne0;
                 for (int64_t c = 0; c < ne0; ++c) {
                     const float ref = rt[c] + rp[c];
-                    if (std::fabs(g[c] - ref) > 1e-4f) {
+                    // the F32 matmul may run on TF32 tensor cores (mul_mat_f): the activation keeps a 10-bit mantissa
+                    if (std::fabs(g[c] - ref) > std::max(1e-4f, std::fabs(ref) * 0x1p-10f)) {
                         printf("[Q4P_ROUND] verify_splits mismatch rep=%d row=%lld col=%lld got=%.6f ref=%.6f ",
                                rep, (long long) i, (long long) c, g[c], ref);
                         ok = false;
@@ -37166,15 +37261,15 @@ struct test_gffn_p9 : public test_ink_nvfp4_moe {
         return !e || !*e || strcmp(e, "k64") == 0 || strcmp(e, "1") == 0;
     }
     bool p9_expected() {
-        // main: GFFN_P9 default follows NVFP4_MOE_PF_FAST (+ _FUSE_SITU); token floor 64 FAST / 512 base, or GGML_CUDA_NVFP4PF_MIN_T
+        // GFFN_P9 is opt-in (GGML_CUDA_GFFN_P9=1, as ggml_cuda_gffn_p9_on); token floor in prefill_min_t()
         const char * p9 = getenv("GGML_CUDA_GFFN_P9");
-        const bool fast_on = not_off("GGML_CUDA_NVFP4_MOE_PF_FAST");
-        const bool p9_on = (p9 != nullptr && *p9) ? (atoi(p9) != 0)
-            : (fast_on && not_off("GGML_CUDA_NVFP4_MOE_PF_FAST_FUSE_SITU"));
-        const char * mt = getenv("GGML_CUDA_NVFP4PF_MIN_T");
-        const int64_t min_t = (mt && atoi(mt) > 0) ? (int64_t) atoi(mt) : (fast_on ? 64 : 512);
-        return scaled && p9_on && T >= min_t && nvfp4pf_on() &&
+        const bool p9_on = p9 != nullptr && *p9 && atoi(p9) != 0;
+        return scaled && p9_on && T >= prefill_min_t() && nvfp4pf_on() &&
             inkglue_on("GGML_CUDA_INKGLUE") && inkglue_on("GGML_CUDA_INKGLUE_SITU");
+    }
+    int64_t prefill_min_t() {
+        const char * mt = getenv("GGML_CUDA_NVFP4PF_MIN_T");
+        return (mt && atoi(mt) > 0) ? (int64_t) atoi(mt) : (not_off("GGML_CUDA_NVFP4_MOE_PF_FAST") ? 64 : 512);
     }
     bool xq_expected() {
         return p9_expected() && switch_on("GGML_CUDA_GFFN_P9_XQ") && not_off("GGML_CUDA_NK_PF_MM") &&
@@ -37273,7 +37368,10 @@ struct test_gffn_p9 : public test_ink_nvfp4_moe {
             dn = dn->src[0];
         }
         GGML_ASSERT(dn->op == GGML_OP_MUL_MAT_ID);
-        checked.push_back(dn->src[1]);
+        // below the prefill width the MoE kernels need not write it (the decode kernels fuse gate_up, SITU and down)
+        if (T >= prefill_min_t()) {
+            checked.push_back(dn->src[1]);
+        }
         checked.push_back(out);
         return out;
     }
@@ -45069,7 +45167,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // [#110 SF fold 2] Each scatter has unique rows, but successive windows swap sequence ownership.
         test_cases.emplace_back(new t(256, 2, 2, 5, t::WM_RING, 0, { 2, 1 }, { 5, 6, 6, 5 }, false, false));
         test_cases.emplace_back(new t(256, 1, 2, 5, t::WM_RING, 0, { 2, 1 }, { 5, 6 }));
-        test_cases.emplace_back(new t(256, 2, 1, 5, t::WM_RING, 0, { 1 }, { 5, 9 }, false, false, t::GM_PADDED_INPUT));
+        test_cases.emplace_back(new t(256, 2, 1, 5, t::WM_RING, 0, { 1 }, { 5, 9 }, false, true, t::GM_PADDED_INPUT));
         test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_RING, 0, { 1 }, { 5 }, false, false, t::GM_EXTRA_READER));
         test_cases.emplace_back(new t(256, 1, 1, 5, t::WM_RING, 0, { 1 }, { 5 }, false, false, t::GM_CACHE_BIAS));
         test_cases.emplace_back(new t(256, 2, 1, 5, t::WM_STATIC, 0, { 1 }, { 1 }, false, false, t::GM_SHIFTED_WINDOWS));

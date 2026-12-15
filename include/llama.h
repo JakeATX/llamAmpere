@@ -541,6 +541,11 @@ extern "C" {
         // Per-context LLAMA_DSPINE_PIPE override (-1 = read LLAMA_DSPINE_PIPE env, 0..2 = explicit mode).
         int32_t dspine_pipe_mode;
 
+        // Per-context Dynamic Tiered KV mode (-1 = read LLAMA_KV_TIER env, 0 = auto, 1 = on, 2 = off).
+        // Under auto (default), Dynamic Tiered KV engages ONLY when the requested context exceeds available
+        // GPU VRAM (or when a sub-context --kv-gpu-tokens ceiling is active), staying on standard all-VRAM KV otherwise.
+        int32_t kv_tier_mode;
+
         // True when --kv-gpu-tokens / LLAMA_ARG_KV_GPU_TOKENS was explicitly set by the caller
         // (distinguishes explicit GPU-only --kv-gpu-tokens 0 from implicit default clearing).
         bool kv_gpu_tokens_explicit;
@@ -836,6 +841,8 @@ extern "C" {
     LLAMA_API uint64_t llama_model_moe_arena_size(const struct llama_model * model);
     // Expert bytes an expert-arena model left unpinned in file pages because RAM was short at load (0 when pinned).
     LLAMA_API uint64_t llama_model_moe_unpinned_size(const struct llama_model * model);
+    // Deferred host RAM bytes that an active Stage 1 Dynamic Tiered KV cache will pin upon Stage 2 cutover.
+    LLAMA_API uint64_t llama_kv_tier_planned_host_bytes(const struct llama_context * ctx);
 
     // Get the default chat template. Returns nullptr if not available
     // If name is NULL, returns the default chat template

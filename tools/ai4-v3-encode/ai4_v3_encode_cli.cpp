@@ -146,6 +146,10 @@ int main(int argc, char ** argv) {
                 mode_str.c_str());
         return 1;
     }
+#ifndef GGML_USE_CUDA
+    GGML_UNUSED(iters);
+    GGML_UNUSED(cpu_only);
+#endif
 
     if (bench_mode) {
 #ifdef GGML_USE_CUDA

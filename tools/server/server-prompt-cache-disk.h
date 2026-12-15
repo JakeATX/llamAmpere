@@ -6,11 +6,12 @@
 // consulted on a RAM miss. Entries are keyed: the key string describes the model and every setting that
 // changes the layout or the meaning of the serialized KV / recurrent state, and an entry whose key does not
 // match is never restored. Several servers (different models, different KV settings) can share a directory:
-// foreign entries count toward the size limit and the FIFO order, but are never read.
+// foreign entries count toward the size limit and the eviction order, but are never read.
 //
-// file layout (little-endian), version 4:
+// file layout (little-endian), version 5:
 //   magic "LCPC", u32 version, u64 key_hash, u32 key_len, char key[key_len],
 //   u64 n_tokens, i32 tokens[n_tokens], u64 payload_len, payload[payload_len], u64 checksum
+// tokens: the text tokens, or for a prompt with image/audio chunks server_tokens::serialize(), which starts with LLAMA_TOKEN_NULL and holds the chunks as placeholders (no pixel or audio data)
 // payload:
 //   u64 main_len, bytes, u64 drft_len, bytes, u64 spec_len, bytes, u32 n_checkpoints, then per checkpoint:
 //   i64 n_tokens, i32 id_task, i32 pos_min, i32 pos_max, u64 len_tgt, bytes, u64 len_dft, bytes, u64 len_spec, bytes
@@ -20,6 +21,8 @@
 // Writes go to a ".pc-*.tmp" file that is renamed into place, so a crash never leaves a readable partial
 // entry. At startup, stale temp files, files of another format version, truncated files and files whose
 // header does not parse are deleted; a checksum mismatch found at read time deletes the file too.
+// The eviction order is least recently used: a restore updates the file's modification time like a write does.
+// Entries not written or restored for max_age_s seconds are deleted (0 = no age limit).
 
 #include "common.h"
 #include "llama.h"
@@ -27,14 +30,19 @@
 #include <cstdint>
 #include <functional>
 #include <list>
+#include <memory>
 #include <string>
 #include <vector>
 
+struct server_tokens;
+
 struct server_prompt_disk_entry {
     std::string  file;
-    llama_tokens tokens;          // only loaded for entries whose key matches
+    llama_tokens tokens;          // only loaded for entries whose key matches; LLAMA_TOKEN_NULL at media cells
+    std::shared_ptr<const server_tokens> media; // the prompt with its placeholder chunks, when it holds media
+    std::vector<int64_t> checkpoint_n_tokens;   // n_tokens of non-empty saved checkpoints (for <25% prefix hits)
     size_t       size  = 0;       // bytes on disk
-    int64_t      mtime = 0;       // write time (ns since the epoch), defines the FIFO order
+    int64_t      mtime = 0;       // last write or restore (ns since the epoch), defines the eviction order
     bool         match = false;   // key matches this server's model + KV configuration
 };
 
@@ -53,6 +61,9 @@ std::string server_prompt_cache_routing_key(
         const common_moe_cache_params & params);
 
 uint64_t server_prompt_disk_hash(const void * data, size_t n, uint64_t seed = 0xcbf29ce484222325ull);
+
+// common prefix of a stored entry and a prompt; media chunks match by id and size
+size_t server_prompt_disk_lcp(const server_prompt_disk_entry & e, const server_tokens & tokens);
 
 // the checkpoints of an entry with n_tokens tokens that a keep-newest-plus-doubling-distance policy keeps: the
 // ckpt_keep newest, then one each time the distance from the end has doubled; in list order. 0 = all. Used by
@@ -85,7 +96,10 @@ struct server_prompt_disk_tier {
     // temp files older than this are leftovers of a crashed writer
     int64_t     tmp_stale_s = 120;
 
-    // all entries in the directory, oldest first
+    // entries not written or restored for this many seconds are deleted (0 = no age limit)
+    int64_t     max_age_s = 0;
+
+    // all entries in the directory, least recently used first
     std::list<server_prompt_disk_entry> entries;
 
     // counters (for logs and tests)
@@ -122,21 +136,25 @@ struct server_prompt_disk_tier {
     // write one prompt atomically; skipped (returns false) under the free-space guard, when the entry alone
     // exceeds the limit, or when a matching entry already contains this prompt (returns true, nothing written).
     // matching entries that are a prefix of the new prompt are superseded and removed once it is on disk.
+    // a prompt with media chunks is passed as `prompt` (its text tokens in `tokens` are then not used)
     bool write(const llama_tokens & tokens,
                const std::vector<uint8_t> & main,
                const std::vector<uint8_t> & drft,
                const std::list<common_prompt_checkpoint> & checkpoints,
                const std::vector<uint8_t> & spec = {},
                const std::vector<float> & lora_scales = {},
-               size_t ram_budget = SIZE_MAX);
+               size_t ram_budget = SIZE_MAX,
+               const server_tokens * prompt = nullptr);
 
     // read a matching entry; a file that fails to parse or to verify is deleted
     bool read(std::list<server_prompt_disk_entry>::iterator it, server_prompt_disk_record & out, size_t ram_budget = SIZE_MAX);
 
     void remove(std::list<server_prompt_disk_entry>::iterator it);
 
-    // drop index entries whose file is gone, pick up files written by other processes, then evict the
-    // oldest entries (by write time) until the directory fits the limit
+    // mark an entry as just used: it moves to the end of the eviction order and its age restarts
+    void touch(std::list<server_prompt_disk_entry>::iterator it);
+
+    // drop index entries whose file is gone, pick up files written by other processes, then evict the least recently used entries until the directory fits the limit
     void enforce_limit();
 
 private:
@@ -149,5 +167,6 @@ private:
 
     bool parse_header(const std::string & file, server_prompt_disk_entry & e, bool & bad) const;
     void scan(bool initial);
+    void expire();
     bool guard_allows(uint64_t need);
 };

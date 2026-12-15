@@ -2542,6 +2542,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         params_mem.sj_kvarn.elastic_mu_owner =
                 cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr && cparams.n_parallel > 1;
         params_mem.sj_kvarn.resident_cells_explicit = params.kv_gpu_tokens_explicit;
+        params_mem.sj_kvarn.kv_tier_mode            = params.kv_tier_mode;
         memory.reset(model.create_memory(params_mem, cparams));
         if (!model.no_alloc()) {
             if (auto * mem_recr = llama_fold_mem_recr(memory.get())) {
@@ -9887,7 +9888,7 @@ build_graph:
     // at most 8 tokens per sequence, and not tagged as a prompt batch (a 1-token prompt tail is still a prompt).
     ggml_backend_sched_moe_cache_set_decode_window(sched.get(),
             decode_phase != LLAMA_DECODE_PHASE_PROMPT && !cparams.embeddings &&
-            n_outputs == (int32_t) ubatch.n_tokens &&
+            n_outputs == ubatch.n_tokens &&
             ubatch.n_tokens <= 8 * std::max<uint32_t>(1, cparams.n_seq_max));
     bookkeep_stage.next(bookkeep_perf ? &bookkeep_perf->graph_submit_host_us : nullptr);
     // fork HOSTCPU-2: LLAMA_BOOKKEEP_SPLIT_DUMP=1 prints the backend of every node of the first small MTP no-output
@@ -14153,7 +14154,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     cparams.mtp_chain ? ggml_nbytes(t_logits) : (size_t) n_outputs * n_vocab * sizeof(float);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, extract_bytes);
                 if (!cparams.mtp_chain && (size_t) (n_outputs_prev + n_outputs) <= last_logits.host_copied.size()) {
-                    for (int32_t k = 0; k < n_outputs; ++k) {
+                    for (uint32_t k = 0; k < n_outputs; ++k) {
                         last_logits.host_copied[(size_t) (n_outputs_prev + k)] = 1u;
                     }
                 }
@@ -14229,7 +14230,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     dst_v.nb[3]    = dst_v.nb[2];
 
                     ggml_backend_tensor_copy_async(backend_res, backend_res, &src_v, &dst_v);
-                    for (int32_t k = 0; k < n_outputs && (size_t) (n_outputs_prev + k) < last_logits.gpu_row.size(); ++k) {
+                    for (uint32_t k = 0; k < n_outputs && (size_t) (n_outputs_prev + k) < last_logits.gpu_row.size();
+                         ++k) {
                         last_logits.gpu_row[(size_t) (n_outputs_prev + k)] = (int32_t) (n_outputs_prev + k);
                     }
                     snap_copied = true;
@@ -14239,7 +14241,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 float * logits_out = logits.data + n_outputs_prev * n_vocab;
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0,
                         (size_t) n_outputs * n_vocab * sizeof(float));
-                for (int32_t k = 0; k < n_outputs && (size_t) (n_outputs_prev + k) < last_logits.host_copied.size(); ++k) {
+                for (uint32_t k = 0; k < n_outputs && (size_t) (n_outputs_prev + k) < last_logits.host_copied.size();
+                     ++k) {
                     last_logits.host_copied[(size_t) (n_outputs_prev + k)] = 1u;
                 }
             }
@@ -14255,11 +14258,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             GGML_ASSERT(backend_ref != nullptr);
             ggml_backend_tensor_get_async(backend_ref, t_logits_ref, logits_ref.data() + (size_t) n_outputs_prev * n_vocab, 0,
                     (size_t) n_outputs * n_vocab * sizeof(float));
-            for (int32_t k = 0; k < n_outputs; ++k) {
+            for (uint32_t k = 0; k < n_outputs; ++k) {
                 logits_ref_applied[(size_t) (n_outputs_prev + k)] = 0;
             }
         } else if (raw_logits_copied && !logits_ref_applied.empty()) {
-            for (int32_t k = 0; k < n_outputs && (size_t) (n_outputs_prev + k) < logits_ref_applied.size(); ++k) {
+            for (uint32_t k = 0; k < n_outputs && (size_t) (n_outputs_prev + k) < logits_ref_applied.size(); ++k) {
                 logits_ref_applied[(size_t) (n_outputs_prev + k)] = 1;
             }
         }
@@ -19504,6 +19507,7 @@ llama_context_params llama_context_default_params() {
         /*.n_parallel                  =*/ 0,
         /*.fit_margin_free_mib         =*/ 0,
         /*.dspine_pipe_mode            =*/ -1,
+        /*.kv_tier_mode                =*/ -1,
         /*.kv_gpu_tokens_explicit      =*/ false,
     };
 
@@ -21165,6 +21169,14 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     }
 
     return ctx->get_memory();
+}
+
+uint64_t llama_kv_tier_planned_host_bytes(const struct llama_context * ctx) {
+    if (!ctx) {
+        return 0;
+    }
+    const auto * kv = llama_sj_kvarn_cache(ctx->get_memory());
+    return (kv && kv->kv_tier_on()) ? uint64_t(kv->kv_tier_planned_host_bytes()) : 0;
 }
 
 enum ggml_type llama_get_kv_cache_type_k(const struct llama_context * ctx) {

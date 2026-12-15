@@ -1666,8 +1666,8 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
         lse[row] = rowsum > 0.0f ? max_val + logf(rowsum) : -INFINITY;
     }
 
-    // Write back final result:
-    *dst = dst_val / rowsum;
+    // Write back final result (a row with no visible key is 0, as in the single-block path):
+    *dst = rowsum == 0.0f ? 0.0f : dst_val / rowsum;
 }
 
 // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
@@ -1777,8 +1777,8 @@ static __global__ void flash_attn_stream_k_fixup_general(
         kbc_stop = kbc;
     }
 
-    // Write back final result:
-    *dst = dst_val / rowsum;
+    // Write back final result (a row with no visible key is 0, as in the single-block path):
+    *dst = rowsum == 0.0f ? 0.0f : dst_val / rowsum;
 }
 
 // bounded: [FA-BMERGE] GGML_CUDA_FA_BOUNDED_MERGE=1 (default off): skip parallel blocks with no visible key (l == 0, their

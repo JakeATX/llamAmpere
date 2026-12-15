@@ -2733,7 +2733,9 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 const bool whole_ok = whole_fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && whole_margins_verified &&
                         whole == spill &&
                         moe_placement.host_expert_bytes <= spill_host_expert_bytes &&
-                        (joint_policy.expert_cache_reserve_bytes == 0 || verified_free_min >= joint_policy.total_min_free_bytes);
+                        (joint_policy.expert_cache_reserve_bytes == 0 ||
+                         (verified_free_min >= joint_policy.total_min_free_bytes &&
+                          verified_full_kv_past_margin >= joint_policy.expert_cache_reserve_bytes));
                 if (whole_ok) {
                     kvgpu_keep = 0;
                     COM_INF("KV on the card: %s QSA KV keeps every cell on the GPU at ctx %u (-np %u, same placement as host spill; "
@@ -4189,6 +4191,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.sj_kvarn_flush_chunk = params.sj_kvarn_flush_chunk;
     cparams.kv_gpu_tokens = params.kv_gpu_tokens;
     cparams.kv_gpu_tokens_explicit = params.kv_gpu_tokens_explicit;
+    cparams.kv_tier_mode = params.kv_tier_mode;
     // QSA CLOCK resident KV requires CUDA QSA resident buffer support and D=256 QSA heads.
     const common_gguf_info kv_model_info = params.model.path.empty() ? common_gguf_info{} : common_get_gguf_info(params.model.path);
     const bool sj_enabled = params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0;

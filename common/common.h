@@ -934,6 +934,7 @@ struct common_params {
     uint32_t kv_gpu_tokens = 32768; // fork: QSA layers keep this many KV cells on the GPU; 0 = keep all of them there
     bool     kv_gpu_tokens_set = false; // --kv-gpu-tokens given explicitly (KVGPU: else the fit keeps a Qwen4 body on the card when it fits)
     bool     kv_gpu_tokens_explicit = false; // --kv-gpu-tokens / LLAMA_ARG_KV_GPU_TOKENS given explicitly
+    int32_t  kv_tier_mode = -1; // --kv-tier auto|on|off (-1 = read LLAMA_KV_TIER env, 0 = auto, 1 = on, 2 = off)
     ggml_type cache_type_s = GGML_TYPE_F32; // recurrent (gated delta-net) state cache data type
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
@@ -1020,6 +1021,7 @@ struct common_params {
     bool        cache_disk      = true;  // prompt-cache disk tier (--no-cache-disk turns it off)
     std::string cache_disk_path;         // disk tier directory (empty = common_prompt_cache_default_dir())
     int32_t cache_disk_mib      = 16384; // disk tier size limit in MiB, -1 = no limit (free-space guard only), 0 = disable
+    int32_t cache_disk_max_age_days = 0; // disk tier entries not written or restored for this many days are deleted, 0 = keep
     int32_t cache_disk_min_free_mib = -1; // [#187] free space the disk tier leaves on its filesystem in MiB (-1 = 5% of the filesystem in [8 GiB, 32 GiB])
     float   cache_disk_min_free_pct = -1.0f; // ... or as a percentage of the filesystem (-1 = unset; set by --cache-disk-min-free N%)
     int32_t heat_gate_high   = 0; // [#236] --heat-gate: pause between prompt chunks while the GPU is at or above this temperature (C), 0 = off

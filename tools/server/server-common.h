@@ -257,6 +257,9 @@ public:
     // true when this prompt actually holds image/audio chunks; has_mtmd only says the server has a projector
     bool has_media() const { return !map_idx_to_media.empty(); }
 
+    // upper-bound RAM footprint of stored media chunks when cloned as placeholders (no pixel/audio payload)
+    size_t media_placeholder_ram_bytes() const;
+
     void clear() {
         map_idx_to_media.clear();
         tokens.clear();
@@ -275,6 +278,7 @@ public:
     bool validate(const struct llama_context * ctx) const;
 
     server_tokens clone() const;
+    server_tokens clone_placeholders() const;
 };
 
 

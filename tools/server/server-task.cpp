@@ -1837,7 +1837,8 @@ size_t server_prompt_cache::size() const {
             continue;
         }
         for (const size_t part : {state.data.main.capacity(), state.data.drft.capacity(), state.data.spec.capacity(),
-                state.prompt.tokens.capacity() * sizeof(llama_token), state.prompt.lora_scales.capacity() * sizeof(float),
+                state.prompt.tokens.capacity() * sizeof(llama_token), state.prompt.tokens.media_placeholder_ram_bytes(),
+                state.prompt.lora_scales.capacity() * sizeof(float),
                 sizeof(server_prompt_cache_state) + 2 * sizeof(void *)}) {
             res = server_prompt_ram_add(res, part);
         }
@@ -1915,11 +1916,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         state_size_new += part;
     }
     if (fit_ram) {
-        // Media chunk copies have no byte-size API; keep them in the live slot.
-        if (prompt.tokens.has_media()) {
-            return nullptr;
-        }
-        for (const size_t part : {prompt.tokens.size() * sizeof(llama_token), prompt.lora_scales.size() * sizeof(float),
+        // Cached media prompts store placeholder chunks only (id + size, no pixel/audio buffers).
+        for (const size_t part : {prompt.tokens.size() * sizeof(llama_token), prompt.tokens.media_placeholder_ram_bytes(),
+                prompt.lora_scales.size() * sizeof(float),
                 sizeof(server_prompt_cache_state) + 2 * sizeof(void *),
                 ckpt_kept.size() * (sizeof(common_prompt_checkpoint) + 2 * sizeof(void *))}) {
             if (part > SIZE_MAX - state_size_new) {
@@ -1935,12 +1934,12 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     // skip over-limit entries to avoid disturbing the cache; with a disk tier they go straight to disk instead
     if (limit_size > 0 && state_size_new > limit_size) {
-        if (disk_enabled() && !prompt.tokens.has_media()) {
+        if (disk_enabled()) {
             SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, staging for the disk tier\n",
                     state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
 
             try {
-                staging.prompt.tokens      = prompt.tokens.clone();
+                staging.prompt.tokens      = prompt.tokens.clone_placeholders();
                 staging.prompt.checkpoints = prompt.checkpoints;
                 staging.prompt.lora_scales = prompt.lora_scales;
                 staging.data.main.resize(state_size_tgt);
@@ -2030,7 +2029,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     states.push_back({
         /*.prompt =*/ {
-            /*.tokens      =*/ prompt.tokens.clone(),
+            /*.tokens      =*/ prompt.tokens.clone_placeholders(),
             /*.checkpoints =*/ ckpt_thin ? std::move(checkpoints_ram) : hand_over ? std::move(*hand_over) : prompt.checkpoints,
             /*.lora_scales =*/ prompt.lora_scales,
         },
@@ -2210,6 +2209,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 admitted(staging, "staged")) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
+            lcp_best    = lcp_cur;
 
             it_best     = states.end();
             use_staging = true;
@@ -2221,11 +2221,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     const bool  use_staging_pre = use_staging;
     const float f_keep_pre      = f_keep_best;
     const float f_sim_pre       = f_sim_best;
+    const int   lcp_best_pre    = lcp_best;
 
     // the disk tier competes under the same rule; a RAM entry wins ties
-    // disk entries are text-only, so with a projector loaded they can still be a prefix of a prompt with media
     if (disk_enabled() && !admit_refused_disk.empty()) {
-        // forget refused files the disk tier no longer holds (FIFO-evicted or superseded)
+        // forget refused files the disk tier no longer holds (evicted or superseded)
         std::unordered_set<std::string> live;
         for (const auto & e : disk.entries) {
             if (admit_refused_disk.count(e.file)) {
@@ -2243,25 +2243,42 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 continue; // another model or KV configuration
             }
 
-            // fork: scan the text index without a full token copy before RAM admission.
-            size_t lcp_cur = 0;
-            const size_t n = std::min(it->tokens.size(), tokens_new.size());
-            while (lcp_cur < n && it->tokens[lcp_cur] == tokens_new[lcp_cur]) {
-                ++lcp_cur;
-            }
+            // fork: scan the index without a full token copy before RAM admission.
+            const size_t lcp_cur = server_prompt_disk_lcp(*it, tokens_new);
 
             const float f_keep_cur = float(lcp_cur) / it->tokens.size();
             const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
 
             SRV_TRC("   - disk prompt with length %7zu, lcp = %7zu, f_keep = %.3f, f_sim = %.3f\n", it->tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
-            if (f_keep_cur < 0.25f || too_big(it->tokens.size())) {
+            // [CKSYS] GH #143: allow disk prompt-cache hits below the 25% rule when the disk entry holds
+            // a non-empty saved checkpoint of at least pin_hit_min() tokens inside the common prefix
+            // (reading a disk entry never destroys the file on disk, so sibling tabs reuse shared prefixes).
+            bool disk_pin_hit = false;
+            if (f_keep_cur < 0.25f && pin_hit_min() > 0) {
+                for (const int64_t cp_n : it->checkpoint_n_tokens) {
+                    if (cp_n >= pin_hit_min() && (size_t) cp_n <= lcp_cur) {
+                        disk_pin_hit = true;
+                        break;
+                    }
+                }
+            }
+
+            if ((f_keep_cur < 0.25f && !disk_pin_hit) || too_big(it->tokens.size())) {
                 continue;
             }
 
-            if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+            const bool beats_best =
+                (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) ||
+                (disk_pin_hit && (int) lcp_cur > lcp_best && f_sim_best < f_sim_cur);
+            if (beats_best) {
+                if (disk_pin_hit) {
+                    SRV_INF(" - [CKSYS] disk prompt with %zu tokens shares %zu tokens up to a saved checkpoint (f_keep %.3f < 0.25)\n",
+                            it->tokens.size(), lcp_cur, f_keep_cur);
+                }
                 f_keep_best = f_keep_cur;
                 f_sim_best  = f_sim_cur;
+                lcp_best    = (int) lcp_cur;
 
                 it_best      = states.end();
                 it_best_disk = it;
@@ -2270,8 +2287,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
     }
 
-    // read a disk entry into a cache state (the file stays on disk: it is FIFO-evicted, or superseded once a longer
-    // prompt with this prefix is written)
+    // read a disk entry into a cache state (the file stays on disk: it is evicted, or superseded once a longer prompt with this prefix is written)
     const auto read_disk = [&](std::list<server_prompt_disk_entry>::iterator it, server_prompt_cache_state & state) {
         server_prompt_disk_record rec;
         const size_t budget = disk_read_budget();
@@ -2284,7 +2300,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         // keep the slot's projector flag (set at slot init when an mmproj is loaded), so media chunks can still follow
         // the restored text prefix. The request's flag is false for a raw-string /completion or token-array prompt (chat
         // requests carry true), and an image request after such a restore aborted in push_back_placeholder.
-        state.prompt.tokens      = server_tokens(rec.tokens, prompt.tokens.has_mtmd);
+        try {
+            state.prompt.tokens = server_tokens::deserialize(rec.tokens, prompt.tokens.has_mtmd);
+        } catch (const std::exception & e) {
+            SRV_WRN(" - failed to restore prompt tokens from the disk tier: %s\n", e.what());
+            return false;
+        }
         state.prompt.checkpoints = std::move(rec.checkpoints);
         state.prompt.lora_scales = std::move(rec.lora_scales);
         state.data.main          = std::move(rec.main);
@@ -2311,6 +2332,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             use_staging  = use_staging_pre;
             f_keep_best  = f_keep_pre;
             f_sim_best   = f_sim_pre;
+            lcp_best     = lcp_best_pre;
         }
     }
 
@@ -2360,6 +2382,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         SRV_INF(" - restored prompt from disk in %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+        disk.touch(it_best_disk);
 
         prompt = std::move(state.prompt);
         if (t_kv_nonempty_us) { *t_kv_nonempty_us = 0; }
@@ -2798,33 +2821,23 @@ void server_prompt_cache::evict_front() {
 }
 
 bool server_prompt_cache::disk_spill(const server_prompt_cache_state & state) {
-    // with --mmproj every prompt has has_mtmd set; only prompts that really hold media chunks skip the disk tier
-    if (state.prompt.tokens.has_media()) {
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
-            SRV_WRN("%s", " - prompts with image/audio chunks are not spilled to the disk tier (text-only prompts are); "
-                    "further skips are logged at debug level\n");
-        } else {
-            SRV_DBG("%s", " - not spilling prompt with media chunks to disk\n");
-        }
-
-        return false;
-    }
-
     if (state.data.main.empty()) {
         return false;
     }
 
     const size_t budget = live_ram_budget();
-    const size_t token_bytes = state.prompt.tokens.size() * sizeof(llama_token);
+    const size_t token_bytes = server_prompt_ram_add(
+            state.prompt.tokens.size() * sizeof(llama_token),
+            state.prompt.tokens.media_placeholder_ram_bytes());
     // Check before get_text_tokens() copies the slot tokens or the writer scans/allocates.
     if (fit_ram && (token_bytes > budget || budget - token_bytes < (4u << 20) + 8192)) {
         SRV_WRN("%s", "prompt cache disk spill skipped to leave 5 GiB free\n");
         return false;
     }
-    return disk.write(state.prompt.tokens.get_text_tokens(), state.data.main, state.data.drft, state.prompt.checkpoints,
-            state.data.spec, state.prompt.lora_scales, fit_ram ? budget - token_bytes : SIZE_MAX);
+    const bool media = state.prompt.tokens.has_media();
+    return disk.write(media ? llama_tokens() : state.prompt.tokens.get_text_tokens(), state.data.main, state.data.drft,
+            state.prompt.checkpoints, state.data.spec, state.prompt.lora_scales, fit_ram ? budget - token_bytes : SIZE_MAX,
+            media ? &state.prompt.tokens : nullptr);
 }
 
 void server_prompt_cache::flush_to_disk() {

@@ -139,8 +139,8 @@ static void diag(const char * tag, const int8_t * q0, const int8_t * q1, size_t 
     for (size_t i = 0; i < nq; ++i) if (q0[i] != q1[i]) { ++dq; if (fq == SIZE_MAX) fq = i; mq = std::max(mq, std::abs(int(q0[i]) - int(q1[i]))); }
     for (size_t i = 0; i < ns; ++i) if (std::memcmp(&s0[i], &s1[i], 4)) { ++ds; ms = std::max(ms, (double) std::fabs(s0[i] - s1[i]) / (std::fabs(s0[i]) + 1e-30)); }
     for (size_t i = 0; i < n; ++i) if (std::memcmp(&a[i], &b[i], 4)) { ++df; if (ff == SIZE_MAX) ff = i; mf = std::max(mf, (double) std::fabs(a[i] - b[i]) / (std::fabs(a[i]) + 1e-30)); }
-    std::printf("  DIAG %-22s q diff %zu/%zu (first %zd, max |dq| %d)  s diff %zu/%zu (max rel %.3g)  f32 diff %zu/%zu (first %zd, max rel %.3g)\n",
-                tag, dq, nq, (ssize_t) (fq == SIZE_MAX ? -1 : fq), mq, ds, ns, ms, df, n, (ssize_t) (ff == SIZE_MAX ? -1 : ff), mf);
+    std::printf("  DIAG %-22s q diff %zu/%zu (first %lld, max |dq| %d)  s diff %zu/%zu (max rel %.3g)  f32 diff %zu/%zu (first %lld, max rel %.3g)\n",
+                tag, dq, nq, fq == SIZE_MAX ? -1LL : (long long) fq, mq, ds, ns, ms, df, n, ff == SIZE_MAX ? -1LL : (long long) ff, mf);
 }
 
 static bool same_f32(const float * d_a, const float * d_b, size_t n) {

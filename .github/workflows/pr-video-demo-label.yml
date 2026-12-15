@@ -1,7 +1,7 @@
 name: "PR video demo label"
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, synchronize]
 
 cache-mode: none
@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   video-demo-label:
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-slim
     steps:
       - name: Add or remove the video demo label

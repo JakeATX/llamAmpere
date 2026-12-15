@@ -965,6 +965,20 @@ bool server_tokens::validate(const struct llama_context * ctx) const {
     return n_media == map_idx_to_media.size();
 }
 
+size_t server_tokens::media_placeholder_ram_bytes() const {
+    size_t total = 0;
+    for (const auto & item : map_idx_to_media) {
+        const char * id = item.second ? mtmd_input_chunk_get_id(item.second.get()) : nullptr;
+        const size_t id_len = id ? std::strlen(id) : 0;
+        const size_t node_est = sizeof(std::pair<const size_t, mtmd::input_chunk_ptr>) + 4 * sizeof(void *) + 256 + id_len;
+        if (node_est > SIZE_MAX - total) {
+            return SIZE_MAX;
+        }
+        total += node_est;
+    }
+    return total;
+}
+
 server_tokens server_tokens::clone() const {
     server_tokens res;
     res.has_mtmd = has_mtmd;
@@ -973,6 +987,19 @@ server_tokens server_tokens::clone() const {
         size_t idx = it->first;
         const mtmd::input_chunk_ptr & chunk = it->second;
         res.map_idx_to_media[idx] = mtmd::input_chunk_ptr(mtmd_input_chunk_copy(chunk.get()));
+    }
+    return res;
+}
+
+server_tokens server_tokens::clone_placeholders() const {
+    server_tokens res;
+    res.has_mtmd = has_mtmd;
+    res.tokens   = tokens;
+    for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
+        size_t idx = it->first;
+        const mtmd::input_chunk_ptr & chunk = it->second;
+        mtmd::input_chunk_ptr ph(mtmd_input_chunk_get_placeholder(chunk.get()));
+        res.map_idx_to_media[idx] = ph ? std::move(ph) : mtmd::input_chunk_ptr(mtmd_input_chunk_copy(chunk.get()));
     }
     return res;
 }

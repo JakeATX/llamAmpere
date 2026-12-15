@@ -1650,7 +1650,16 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.kv_overrides                =*/ nullptr,
         /*.tensor_type                 =*/ nullptr,
         /*.prune_layers                =*/ nullptr,
-        /*.max_buf_size                =*/ LLAMA_QUANT_MAX_BUF_SIZE
+        /*.max_buf_size                =*/ LLAMA_QUANT_MAX_BUF_SIZE,
+        /*.activations                 =*/ nullptr,
+        /*.statistics                  =*/ nullptr,
+        /*.stats_schema                =*/ nullptr,
+        /*.target_bpw                  =*/ 0.0f,
+        /*.target_size                 =*/ 0,
+        /*.state_file                  =*/ nullptr,
+        /*.target_exclude              =*/ nullptr,
+        /*.abort_callback              =*/ nullptr,
+        /*.abort_callback_data         =*/ nullptr,
     };
 
     return result;

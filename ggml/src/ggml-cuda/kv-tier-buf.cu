@@ -18,12 +18,24 @@
 #include <vector>
 
 #if defined(__linux__)
+#    include <dirent.h>
 #    include <sys/mman.h>
+#elif defined(_WIN32)
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
 #endif
 
 // Implemented in fattn-sjkvarn-compact.cu (same check as qsa-resident-clock.cu:1549).
 bool ggml_cuda_flash_attn_ext_sj_kvarn_compact_direct_sel_skip_rows_mask(
         ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
+
+static bool kv_tier_map_groups_impl(
+        ggml_backend_buffer_t buf, uint32_t n_groups, ggml_backend_t owning_be, bool enforce_reserve);
 
 namespace {
 
@@ -1505,6 +1517,8 @@ static void kv_tier_free_host_master(kv_tier_buffer * b) {
         b->host_chunks.clear();
 #if defined(__linux__)
         munmap(b->host_cpu, b->host_bytes);
+#elif defined(_WIN32)
+        VirtualFree(b->host_cpu, 0, MEM_RELEASE);
 #endif
     } else {
         CUDA_CHECK(cudaFreeHost(b->host_cpu));
@@ -1524,9 +1538,15 @@ static bool kv_tier_alloc_host_master(kv_tier_buffer * b, size_t total_bytes) {
     b->chunked_pin = false;
     b->host_chunks.clear();
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
+#    if defined(__linux__)
     void * raw = mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw != MAP_FAILED) {
+    const bool alloc_ok = (raw != MAP_FAILED);
+#    else
+    void * raw = VirtualAlloc(nullptr, total_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    const bool alloc_ok = (raw != nullptr);
+#    endif
+    if (alloc_ok) {
         char * base = static_cast<char *>(raw);
         char * dev_base = nullptr;
         bool ok = true;
@@ -1563,7 +1583,11 @@ static bool kv_tier_alloc_host_master(kv_tier_buffer * b, size_t total_bytes) {
             (void) cudaHostUnregister(ch.first);
         }
         b->host_chunks.clear();
+#    if defined(__linux__)
         munmap(raw, total_bytes);
+#    else
+        VirtualFree(raw, 0, MEM_RELEASE);
+#    endif
     }
 #endif
 
@@ -2135,8 +2159,12 @@ static void kv_tier_buf_set_tensor(
                     uint32_t((abs_off + size + b->type->spec.record_stride - 1) / b->type->spec.record_stride));
             const uint32_t grow_g = std::max(b->stage1_mapped_groups, need_g);
             if (grow_g > b->stage1_mapped_groups) {
-                if (!ggml_backend_cuda_kv_tier_map_groups(buffer, grow_g, nullptr)) {
-                    GGML_ABORT("%s: failed to map Stage 1 VMM pages up to %u groups (OOM)", __func__, grow_g);
+                if (!kv_tier_map_groups_impl(buffer, grow_g, nullptr, /*enforce_reserve=*/true)) {
+                    GGML_LOG_WARN("%s: Stage 1 VMM growth to %u groups hit soft reserve guard; retrying without soft reserve\n",
+                            __func__, grow_g);
+                    if (!kv_tier_map_groups_impl(buffer, grow_g, nullptr, /*enforce_reserve=*/false)) {
+                        GGML_ABORT("%s: failed to map Stage 1 VMM pages up to %u groups (OOM)", __func__, grow_g);
+                    }
                 }
             }
         }
@@ -2291,8 +2319,12 @@ static void kv_tier_buf_memset_tensor(
                     uint32_t((abs_off + size + b->type->spec.record_stride - 1) / b->type->spec.record_stride));
             const uint32_t grow_g = std::max(b->stage1_mapped_groups, need_g);
             if (grow_g > b->stage1_mapped_groups) {
-                if (!ggml_backend_cuda_kv_tier_map_groups(buffer, grow_g, nullptr)) {
-                    GGML_ABORT("%s: failed to map Stage 1 VMM pages up to %u groups (OOM)", __func__, grow_g);
+                if (!kv_tier_map_groups_impl(buffer, grow_g, nullptr, /*enforce_reserve=*/true)) {
+                    GGML_LOG_WARN("%s: Stage 1 VMM growth to %u groups hit soft reserve guard; retrying without soft reserve\n",
+                            __func__, grow_g);
+                    if (!kv_tier_map_groups_impl(buffer, grow_g, nullptr, /*enforce_reserve=*/false)) {
+                        GGML_ABORT("%s: failed to map Stage 1 VMM pages up to %u groups (OOM)", __func__, grow_g);
+                    }
                 }
             }
         }
@@ -2379,6 +2411,44 @@ static const ggml_backend_buffer_i kv_tier_buffer_i = {
     /* .reset           = */ nullptr,
 };
 
+static bool kv_tier_detect_linux_headless() {
+#if defined(__linux__)
+    const char * disp = std::getenv("DISPLAY");
+    const char * way  = std::getenv("WAYLAND_DISPLAY");
+    if ((disp && disp[0]) || (way && way[0])) {
+        return false;
+    }
+    DIR * dir = opendir("/sys/class/drm");
+    if (!dir) {
+        return false;
+    }
+    bool saw_connector    = false;
+    bool all_disconnected = true;
+    while (struct dirent * ent = readdir(dir)) {
+        if (std::strncmp(ent->d_name, "card", 4) != 0 || std::strchr(ent->d_name, '-') == nullptr) {
+            continue;
+        }
+        char path[320];
+        std::snprintf(path, sizeof(path), "/sys/class/drm/%s/status", ent->d_name);
+        FILE * f = std::fopen(path, "r");
+        char buf[32] = {};
+        const bool ok_read = f && std::fgets(buf, sizeof(buf), f) != nullptr;
+        if (f) {
+            std::fclose(f);
+        }
+        if (!ok_read || std::strncmp(buf, "disconnected", 12) != 0) {
+            all_disconnected = false;
+            break;
+        }
+        saw_connector = true;
+    }
+    closedir(dir);
+    return saw_connector && all_disconnected;
+#else
+    return false;
+#endif
+}
+
 // R5-M5: Return bool so an unavailable cudaMemGetInfo probe FAILS CLOSED instead of silently bypassing boot cap!
 static bool kv_tier_compute_default_hard_reserve(int device, size_t & reserve_out, size_t & free_out) {
     ggml_cuda_set_device(device);
@@ -2391,10 +2461,10 @@ static bool kv_tier_compute_default_hard_reserve(int device, size_t & reserve_ou
     }
     constexpr size_t MiB = size_t(1) << 20;
     const char * hl = std::getenv("LLAMA_KV_TIER_HEADLESS");
-    const bool headless = hl && hl[0] && std::atoi(hl) != 0;
+    const bool headless = (hl && hl[0]) ? (std::atoi(hl) != 0) : kv_tier_detect_linux_headless();
     const char * res_env = std::getenv("LLAMA_KV_TIER_RESERVE_MIB");
     const long long parsed_res = (res_env && res_env[0]) ? std::strtoll(res_env, nullptr, 10) : 0ll;
-    const size_t env_res = parsed_res > 0 ? (size_t(parsed_res) * MiB) : (512u * MiB);
+    const size_t env_res = parsed_res > 0 ? (size_t(parsed_res) * MiB) : (headless ? (500u * MiB) : (512u * MiB));
     size_t hard = env_res;
     if (dtotal >= 20480u * MiB && dtotal <= 26624u * MiB) {
         // 24 GB-class card (e.g. RTX 3090 / 3090 Ti / 4090): hard cap = 23,552 MiB
@@ -3718,7 +3788,9 @@ bool ggml_backend_cuda_kv_tier_set_hard_reserve(ggml_backend_buffer_t buf, size_
         return false;
     }
     auto * b = static_cast<kv_tier_buffer *>(buf->context);
-    b->hard_reserve_bytes = std::max(b->hard_reserve_bytes, reserve_bytes);
+    if (reserve_bytes > 0) {
+        b->hard_reserve_bytes = reserve_bytes;
+    }
     return true;
 }
 
@@ -3814,8 +3886,8 @@ bool ggml_backend_cuda_kv_tier_extend_stage2_vmm(
     return true;
 }
 
-bool ggml_backend_cuda_kv_tier_map_groups(
-        ggml_backend_buffer_t buf, uint32_t n_groups, ggml_backend_t owning_be) {
+static bool kv_tier_map_groups_impl(
+        ggml_backend_buffer_t buf, uint32_t n_groups, ggml_backend_t owning_be, bool enforce_reserve) {
     if (!buf || !ggml_cuda_kv_tier_is_buft(buf->buft)) {
         return false;
     }
@@ -3842,8 +3914,9 @@ bool ggml_backend_cuda_kv_tier_map_groups(
             len.push_back(req_bytes);
         }
     }
-    // R3-H2: Enforce backend hard VRAM reserve on EVERY Stage 1 growth (including set_tensor / memset_tensor)!
-    if (!kv_tier_check_hard_reserve_for_growth(b, delta_bytes)) {
+    // R3-H2: Enforce backend hard VRAM reserve on EVERY Stage 1 growth (set_tensor/memset_tensor
+    // retries with enforce_reserve=false only on soft reserve dips before aborting on real OOM).
+    if (enforce_reserve && !kv_tier_check_hard_reserve_for_growth(b, delta_bytes)) {
         return false;
     }
     const bool ok = (owning_be != nullptr)
@@ -3858,6 +3931,11 @@ bool ggml_backend_cuda_kv_tier_map_groups(
         }
     }
     return ok;
+}
+
+bool ggml_backend_cuda_kv_tier_map_groups(
+        ggml_backend_buffer_t buf, uint32_t n_groups, ggml_backend_t owning_be) {
+    return kv_tier_map_groups_impl(buf, n_groups, owning_be, /*enforce_reserve=*/true);
 }
 
 bool ggml_backend_cuda_kv_tier_begin_cutover(
@@ -3930,7 +4008,7 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
             return rollback();
         }
         b->stage_buf_bytes = one_stage;
-        if (b->tensors.size() > 1) {
+        if (b->tensors.size() > 1 && kv_tier_check_hard_reserve_for_growth(b, one_stage)) {
             if (cudaMalloc(&b->stage_buf2, one_stage) == cudaSuccess) {
                 b->stage_buf_bytes += one_stage;
             } else {

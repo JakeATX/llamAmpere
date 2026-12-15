@@ -182,6 +182,52 @@ static inline void llama_kv_tier_vram_band(
     if (eff_span_out)    { *eff_span_out    = eff_span; }
 }
 
+// Resolve headless override against platform auto-detection (pure helper for config + unit tests).
+static inline bool llama_kv_tier_resolve_headless(const char * env_val, bool auto_headless) {
+    if (env_val && env_val[0]) {
+        return std::atoi(env_val) != 0;
+    }
+    return auto_headless;
+}
+
+// Calibrate effective VRAM reserve and Stage 1 reactive hysteresis for:
+//   1. Explicit full-context GPU KV requests (--kv-gpu-tokens >= n_ctx): keep full KV on GPU and only
+//      intervene as an OOM-danger safety valve (320 MiB reserve, 64 MiB hysteresis -> 384 MiB trigger).
+//   2. Tight-margin / headless post-load boots where initial `baseline_free` is already below the
+//      nominal reactive trigger (`eff_reserve + hyst`, e.g. 800-1,200 MiB free on headless/multi-GPU
+//      12 GB cards): calibrate reserve and trigger relative to `baseline_free` (floor 320 MiB,
+//      leaving >= min(256 MiB, baseline_free/4) workspace slack below `baseline_free`) so tight-margin
+//      fits stay in Stage 1 and never panic-shrink hot KV down to floor on normal prefill/decode dips.
+static inline void llama_kv_tier_calibrate_triggers(
+        int64_t   eff_reserve_in,
+        int64_t   hyst_in,
+        int64_t   baseline_free,
+        bool      explicit_full_gpu_kv,
+        int64_t * eff_reserve_out,
+        int64_t * eff_hyst_out) {
+    constexpr int64_t MiB           = 1ll << 20;
+    constexpr int64_t k_oom_reserve = 320ll * MiB;
+    constexpr int64_t k_oom_hyst    =  64ll * MiB;
+    int64_t eff_res  = std::max<int64_t>(0, eff_reserve_in);
+    int64_t eff_hyst = std::max<int64_t>(0, hyst_in);
+    if (explicit_full_gpu_kv) {
+        eff_res  = std::min(eff_res, k_oom_reserve);
+        eff_hyst = std::min(eff_hyst, k_oom_hyst);
+    } else if (baseline_free > 0) {
+        const int64_t nom_trigger = eff_res <= INT64_MAX - eff_hyst ? (eff_res + eff_hyst) : INT64_MAX;
+        if (baseline_free < nom_trigger) {
+            const int64_t floor_res  = std::min(eff_res, k_oom_reserve);
+            const int64_t work_slack = std::min<int64_t>(256ll * MiB, baseline_free / 4);
+            const int64_t tight_trig = std::max(floor_res, baseline_free - work_slack);
+            const int64_t tight_hyst = std::min<int64_t>(eff_hyst, std::max<int64_t>(0, (tight_trig - floor_res) / 2));
+            eff_res  = std::max(floor_res, tight_trig - tight_hyst);
+            eff_hyst = tight_hyst;
+        }
+    }
+    if (eff_reserve_out) { *eff_reserve_out = eff_res; }
+    if (eff_hyst_out)    { *eff_hyst_out    = eff_hyst; }
+}
+
 // Overflow-safe saturating cell sum clamped to [0, cap_cells] (shared by placement, reservation, and evaluation).
 static inline int64_t llama_kv_tier_sat_add_cells(int64_t a, int64_t b, int64_t cap_cells) {
     const int64_t cap = std::max<int64_t>(0, cap_cells);
@@ -265,16 +311,101 @@ static inline int64_t llama_kv_tier_entry_window_cells(
     return entry_lsa_active ? std::max<int64_t>(tw, std::max<int64_t>(0, lsa_window_cells)) : tw;
 }
 
-// Stage 1 physical growth admission guard (M1-R3): enforces BOTH explicit hot_ceiling_cells and hard VRAM headroom.
+// Stage 1 physical growth admission guard (M1-R3 + GH #233): enforces hard VRAM headroom always, and
+// enforces hot_ceiling_cells when the ceiling is explicit (or enforce_ceiling is true). When Stage 2
+// host-RAM spill is vetoed/unavailable and hot_ceiling_cells came only from an auto/default soft cap
+// (e.g. QSA default 32K page cache), Stage 1 may grow past the soft ceiling within hard VRAM headroom.
 static inline bool llama_kv_tier_stage1_growth_allowed(
         int64_t target_records, uint32_t record_cells, int64_t hot_ceiling_cells,
-        int64_t next_growth_bytes, int64_t headroom_bytes) {
-    if (hot_ceiling_cells > 0 && record_cells > 0 &&
+        int64_t next_growth_bytes, int64_t headroom_bytes,
+        bool enforce_ceiling = true) {
+    if (enforce_ceiling && hot_ceiling_cells > 0 && record_cells > 0 &&
         target_records > hot_ceiling_cells / int64_t(record_cells)) {
         return false;
     }
     return next_growth_bytes <= headroom_bytes;
 }
+
+// Pure helper for Windows host RAM availability (mirrors Linux /proc/meminfo MemAvailable semantics):
+// GlobalMemoryStatusEx().ullAvailPhys counts Free + Zero + Standby but excludes clean, read-only,
+// file-backed MapViewOfFile pages (e.g. GGUF weights and --ple shards) residing in our own process
+// Working Set. Because WorkingSetSize = PrivateWS + ShareableWS and PrivateUsage >= PrivateWS,
+// (WorkingSetSize - PrivateUsage) minus any VirtualLock'd (--mlock) bytes is a conservative lower
+// bound on clean reclaimable file-backed pages in our Working Set. Bounded by total_phys and
+// avail_pagefile (commit headroom required by cudaHostAlloc).
+static inline int64_t llama_kv_tier_win_avail_bytes(
+        uint64_t total_phys,
+        uint64_t avail_phys,
+        uint64_t avail_pagefile,
+        uint64_t proc_working_set,
+        uint64_t proc_private_usage,
+        uint64_t proc_mlock_bytes = 0) {
+    uint64_t reclaimable_ws = 0;
+    if (proc_working_set > proc_private_usage) {
+        const uint64_t shareable_lb = proc_working_set - proc_private_usage;
+        reclaimable_ws = (shareable_lb > proc_mlock_bytes) ? (shareable_lb - proc_mlock_bytes) : 0;
+    }
+    uint64_t est = (reclaimable_ws <= UINT64_MAX - avail_phys) ? (avail_phys + reclaimable_ws) : UINT64_MAX;
+    if (total_phys > 0 && est > total_phys) {
+        est = total_phys;
+    }
+    if (est > avail_pagefile) {
+        est = avail_pagefile;
+    }
+    return est > uint64_t(INT64_MAX) ? INT64_MAX : int64_t(est);
+}
+
+// Total-RAM-aware default host RAM floor (in MiB) for Dynamic Tiered KV pinned host master:
+// - >= 44 GiB (~48 GB physical RAM) hosts: keep the full 5,120 MiB (5 GiB) floor unchanged.
+// - 16-32 GiB consumer hosts: scale to total_ram / 16 clamped to [1,536, 5,120] MiB
+//   (32 GiB -> 2,048 MiB, 16-24 GiB -> 1,536 MiB) so a ~1.35 GiB Qwen4 cold tier composes cleanly
+//   with PINHOST's 4 GiB headroom while still preventing host OOM.
+// - Unknown total RAM (<= 0): fail conservative at 5,120 MiB.
+static inline int64_t llama_kv_tier_default_host_floor_mib(int64_t total_ram_bytes) {
+    constexpr int64_t kFloorHighMib = 5120;
+    constexpr int64_t kFloorMinMib  = 1536;
+    constexpr int64_t kLargeHost    = 44ll << 30;
+    if (total_ram_bytes <= 0 || total_ram_bytes >= kLargeHost) {
+        return kFloorHighMib;
+    }
+    const int64_t total_mib = total_ram_bytes >> 20;
+    return std::max<int64_t>(kFloorMinMib, std::min<int64_t>(kFloorHighMib, total_mib / 16));
+}
+
+// Decide whether LLAMA_KV_TIER=auto should engage on a physical GPU device:
+// - Engage when a sub-context GPU KV cap is active (e.g. QSA 32K GPU page cache at 262K ctx).
+// - Otherwise engage ONLY when full requested KV bytes (body + exact rings) exceed available VRAM
+//   headroom above the card's calibrated hard reserve + hysteresis (accounting for pending GPU model
+//   weights during no_alloc fit). Stay off/inert when full KV already fits comfortably in VRAM.
+static inline bool llama_kv_tier_auto_needed(
+        int64_t full_kv_bytes,
+        int64_t free_vram_bytes,
+        int64_t pending_model_vram_bytes,
+        int64_t total_vram_bytes,
+        int64_t reserve_bytes,
+        int64_t hysteresis_bytes,
+        bool    headless,
+        bool    has_sub_ctx_cap) {
+    if (has_sub_ctx_cap) {
+        return true;
+    }
+    if (full_kv_bytes <= 0 || free_vram_bytes < 0) {
+        return false;
+    }
+    const int64_t eff_free = std::max<int64_t>(0, free_vram_bytes - std::max<int64_t>(0, pending_model_vram_bytes));
+    const int64_t hard_res = std::max<int64_t>(llama_kv_tier_hard_reserve(total_vram_bytes, headless),
+                                               std::max<int64_t>(0, reserve_bytes));
+    const int64_t hyst     = std::max<int64_t>(0, hysteresis_bytes);
+    const int64_t guard    = (hard_res <= INT64_MAX - hyst) ? (hard_res + hyst) : INT64_MAX;
+    const int64_t avail_for_kv = std::max<int64_t>(0, eff_free - guard);
+    return full_kv_bytes > avail_for_kv;
+}
+
+// Strongly-typed ceiling policy for llama_kv_tier_runtime::attach() (prevents trailing-bool ambiguity across merges).
+enum class llama_kv_tier_ceiling_kind : uint8_t {
+    auto_soft     = 0, // auto/default soft ceiling (e.g. QSA 32K default; relaxes on Stage 2 veto/failure)
+    user_explicit = 1, // user-explicit --kv-gpu-tokens cap (hard ceiling even on Stage 2 veto/failure)
+};
 
 // Shared unit-aligned floor-vs-ceiling feasibility check (M1-R5):
 // Returns true iff ceil(min_cells / unit_cells) <= floor(hot_ceiling_cells / unit_cells) (or ceiling <= 0).
@@ -427,7 +558,9 @@ struct llama_kv_tier_step_in {
     int64_t  keep_floor_cells            = 51072; // hard 51,072-cell floor (LLAMA_KV_TIER_FLOOR_CELLS)
     int64_t  keep_cur_cells              = 0;     // current LSA/QSA sparse keep cells (0 = keep_floor_cells)
     int64_t  hot_ceiling_cells           = 0;     // optional ceiling override (e.g., QSA --kv-gpu-tokens minus sink+tail)
-    bool     has_hot_ceiling             = false; // R4-H2: true when an explicit ceiling was requested (distinguishes <=0 exhausted from unlimited)
+    bool     has_hot_ceiling             = false; // R4-H2: true when a hot ceiling was configured (distinguishes <=0 exhausted from unlimited)
+    bool     hot_ceiling_explicit        = true;  // GH #233: true iff user explicitly set --kv-gpu-tokens (false = auto/default soft ceiling)
+    bool     explicit_full_gpu_kv        = false; // GH #230: true when --kv-gpu-tokens >= n_ctx explicitly requests full-VRAM KV residency
     uint32_t n_active_streams            = 1;     // drives protect = max(1, n_active_streams)
 
     // Stage 2 evacuation progress
@@ -567,6 +700,7 @@ struct llama_kv_tier_ub_headroom_in {
     int64_t  quantum_bytes            = 32ll << 20;
     int64_t  hot_ceiling_cells        = 0;
     bool     has_hot_ceiling          = false;
+    bool     explicit_full_gpu_kv     = false;
 };
 
 struct llama_kv_tier_ub_headroom_out {
@@ -587,6 +721,13 @@ static inline llama_kv_tier_ub_headroom_out llama_kv_tier_ub_headroom(const llam
     int64_t eff_reserve = 0, eff_span = 0;
     llama_kv_tier_vram_band(in.reserve_bytes, in.pressure_span_bytes, in.baseline_free_bytes,
             in.total_vram_bytes, in.headless, &eff_reserve, &eff_span);
+    const int64_t rec_c_pre  = std::max<int64_t>(1, int64_t(in.record_cells));
+    const int64_t kv_cap_pre = std::max<int64_t>(0, in.total_records) * rec_c_pre;
+    const bool    full_gpu_req = in.explicit_full_gpu_kv ||
+            (in.has_hot_ceiling && kv_cap_pre > 0 && in.hot_ceiling_cells >= kv_cap_pre);
+    int64_t eff_hyst = std::max<int64_t>(0, in.hysteresis_bytes);
+    llama_kv_tier_calibrate_triggers(eff_reserve, eff_hyst, in.baseline_free_bytes, full_gpu_req,
+            &eff_reserve, &eff_hyst);
     out.eff_reserve_bytes = eff_reserve;
 
     if (in.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM) {
@@ -599,7 +740,7 @@ static inline llama_kv_tier_ub_headroom_out llama_kv_tier_ub_headroom(const llam
         return out;
     }
 
-    const int64_t hyst    = std::max<int64_t>(0, in.hysteresis_bytes);
+    const int64_t hyst    = eff_hyst;
     const int64_t peak    = std::max<int64_t>(0, in.cutover_peak_extra_bytes);
     const int64_t n_l_s1  = std::max<int64_t>(1, int64_t(in.n_layers));
     const int64_t page_s1 = std::max<int64_t>(1, in.vmm_page_bytes);
@@ -685,7 +826,16 @@ static inline llama_kv_tier_ub_headroom_out llama_kv_tier_ub_headroom_batch(
         int64_t  s2_growth_rate) {
     const int64_t next_g = std::max<int64_t>(0, base_in.next_vmm_growth_bytes);
     const int64_t rec_b  = std::max<int64_t>(0, base_in.record_bytes_total);
-    const int64_t hyst   = std::max<int64_t>(0, base_in.hysteresis_bytes);
+    int64_t base_res = 0, base_span = 0;
+    llama_kv_tier_vram_band(base_in.reserve_bytes, base_in.pressure_span_bytes, base_in.baseline_free_bytes,
+            base_in.total_vram_bytes, base_in.headless, &base_res, &base_span);
+    const int64_t rec_c_b  = std::max<int64_t>(1, int64_t(base_in.record_cells));
+    const int64_t kv_cap_b = std::max<int64_t>(0, base_in.total_records) * rec_c_b;
+    const bool    full_gpu_b = base_in.explicit_full_gpu_kv ||
+            (base_in.has_hot_ceiling && kv_cap_b > 0 && base_in.hot_ceiling_cells >= kv_cap_b);
+    int64_t hyst = std::max<int64_t>(0, base_in.hysteresis_bytes);
+    llama_kv_tier_calibrate_triggers(base_res, hyst, base_in.baseline_free_bytes, full_gpu_b,
+            &base_res, &hyst);
     auto sat_add = [](int64_t a, int64_t b) -> int64_t {
         if (a <= 0) { return std::max<int64_t>(0, b); }
         if (b <= 0) { return a; }
@@ -966,6 +1116,14 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
     int64_t eff_reserve = 0, eff_span = 0;
     llama_kv_tier_vram_band(in.reserve_bytes, in.pressure_span_bytes, in.baseline_free_bytes,
             in.total_vram_bytes, in.headless, &eff_reserve, &eff_span);
+    const int64_t kv_cells_pre = in.kv_size_cells > 0
+            ? in.kv_size_cells
+            : (std::max<int64_t>(0, in.total_records) * int64_t(std::max<uint32_t>(1u, in.record_cells)));
+    const bool full_gpu_req = in.explicit_full_gpu_kv ||
+            (in.has_hot_ceiling && in.hot_ceiling_explicit && kv_cells_pre > 0 && in.hot_ceiling_cells >= kv_cells_pre);
+    int64_t eff_hyst = std::max<int64_t>(0, in.hysteresis_bytes);
+    llama_kv_tier_calibrate_triggers(eff_reserve, eff_hyst, in.baseline_free_bytes, full_gpu_req,
+            &eff_reserve, &eff_hyst);
     out.eff_reserve_bytes = eff_reserve;
 
     // 1. VMM availability guard (Windows / non-VMM fallback)
@@ -1159,7 +1317,7 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
 
     // 3. Stage 1 (Full-VRAM): monitor reactive VRAM pressure, proactive growth, cutover peak, and explicit ceiling
     if (in.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM) {
-        const int64_t hyst = std::max<int64_t>(0, in.hysteresis_bytes);
+        const int64_t hyst = eff_hyst;
         const int64_t trigger_line = eff_reserve <= INT64_MAX - hyst ? eff_reserve + hyst : INT64_MAX;
         const bool reactive = (in.free_vram_bytes >= 0) && (in.free_vram_bytes < trigger_line);
         const int64_t headroom = (in.free_vram_bytes >= 0) ? std::max<int64_t>(0, in.free_vram_bytes - eff_reserve) : INT64_MAX;
@@ -1196,16 +1354,20 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
                 : std::min<int64_t>(k_max_nonurgent_quantum, std::max<int64_t>(base_quantum, 128ll << 20));
         int64_t repacked_runway = 0;
         if (!full_cache_fits_stage1 && !in.in_place_codec && in.n_sealed_records > 0 && eff_s1_growth > 0) {
-            const int64_t sealed_bytes = in.n_sealed_records * std::max<int64_t>(1, in.record_bytes_total);
-            const int64_t eff_drain    = (eff_s1_growth < s1_pace_target)
+            const int64_t rec_b = std::max<int64_t>(1, in.record_bytes_total);
+            const int64_t eff_drain = (eff_s1_growth < s1_pace_target)
                     ? (s1_pace_target - eff_s1_growth)
                     : s1_pace_target;
-            const int64_t steps_to_drain = (sealed_bytes + eff_drain - 1) / eff_drain;
-            const int64_t growth_during_drain = (steps_to_drain > 0 && eff_s1_growth <= INT64_MAX / steps_to_drain)
-                    ? (steps_to_drain * eff_s1_growth)
-                    : (INT64_MAX / 4);
-            const int64_t raw_runway = std::max<int64_t>(eff_s1_growth * 4,
-                                                         std::max<int64_t>(256ll << 20, growth_during_drain));
+            int64_t growth_during_drain = INT64_MAX / 4;
+            if (in.n_sealed_records <= INT64_MAX / rec_b) {
+                const int64_t sealed_bytes   = in.n_sealed_records * rec_b;
+                const int64_t steps_to_drain = (sealed_bytes + eff_drain - 1) / eff_drain;
+                growth_during_drain = (steps_to_drain > 0 && eff_s1_growth <= INT64_MAX / steps_to_drain)
+                        ? (steps_to_drain * eff_s1_growth)
+                        : (INT64_MAX / 4);
+            }
+            const int64_t g4 = eff_s1_growth <= INT64_MAX / 4 ? (eff_s1_growth * 4) : (INT64_MAX / 4);
+            const int64_t raw_runway = std::max<int64_t>(g4, std::max<int64_t>(256ll << 20, growth_during_drain));
             repacked_runway = std::min<int64_t>(raw_runway, max_remaining_vmm);
         }
         const bool proactive_growth = !full_cache_fits_stage1 && (in.free_vram_bytes >= 0) && (eff_s1_growth > 0) &&
@@ -1239,11 +1401,12 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
                         "Stage 2 vetoed (fail-closed): host MemAvailable unknown/unreadable; need %.0f MiB pinned; staying in Stage 1",
                         planned_pin / MiB);
             } else {
+                const int64_t post_pin = in.host_avail_bytes - in.host_pinned_committed_bytes - planned_pin;
                 snprintf(buf, sizeof(buf),
                         "Stage 2 vetoed by host RAM floor: need %.0f MiB pinned (committed %.0f MiB), "
-                        "host avail %.0f MiB < %.0f MiB floor; staying in Stage 1",
+                        "post-pin avail %.0f MiB (host avail %.0f MiB) < %.0f MiB floor; staying in Stage 1",
                         planned_pin / MiB, in.host_pinned_committed_bytes / MiB,
-                        in.host_avail_bytes / MiB, in.host_floor_bytes / MiB);
+                        post_pin / MiB, in.host_avail_bytes / MiB, in.host_floor_bytes / MiB);
             }
             out.why = buf;
             return out;
@@ -1266,7 +1429,8 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         out.evac_quantum_bytes = base_quantum;
         snprintf(buf, sizeof(buf),
                 "Stage 1 -> Stage 2 cutover (%s): free %.0f MiB vs trigger %.0f MiB; target %u hot units (%lld cells), stage %u units%s",
-                ceiling_exceeded ? "explicit ceiling" : (proactive ? "proactive growth" : "reactive VRAM"),
+                ceiling_exceeded ? (in.hot_ceiling_explicit ? "explicit ceiling" : "auto ceiling")
+                                 : (proactive ? "proactive growth" : "reactive VRAM"),
                 in.free_vram_bytes / MiB, trigger_line / MiB,
                 out.target_hot_units, (long long) out.target_hot_cells, out.stage_units,
                 out.enable_admit_2hit ? ", 2-hit admit ON" : "");
@@ -1436,13 +1600,93 @@ static inline void llama_kv_tier_resolve_enabled(
     }
 }
 
+// Resolve per-context --kv-tier mode (-1 = inherit LLAMA_KV_TIER env, 0 = auto, 1 = on, 2 = off).
+// Avoids Windows DLL env-cache hazards by prioritizing explicit context params over process env!
+static inline void llama_kv_tier_resolve_mode(
+        int32_t      ctx_mode,
+        const char * env_val,
+        bool         default_enabled,
+        bool       & enabled_out,
+        bool       & explicit_on_out,
+        bool       & force_on_out) {
+    if (ctx_mode == 0) {
+        enabled_out     = true;
+        explicit_on_out = true;
+        force_on_out    = false;
+        return;
+    }
+    if (ctx_mode == 1) {
+        enabled_out     = true;
+        explicit_on_out = true;
+        force_on_out    = true;
+        return;
+    }
+    if (ctx_mode == 2) {
+        enabled_out     = false;
+        explicit_on_out = false;
+        force_on_out    = false;
+        return;
+    }
+    llama_kv_tier_resolve_enabled(env_val, default_enabled, enabled_out, explicit_on_out, force_on_out);
+}
+
+// Default auto-engage rule (Jake 2026-12-15): under --kv-tier auto, stay on standard all-VRAM KV
+// whenever the full requested context fits cleanly in available VRAM alongside weights + compute +
+// hard VRAM reserve. Engage Dynamic Tiered KV ONLY when:
+//   (1) full requested KV exceeds available post-weights VRAM minus reserve and compute slack, OR
+//   (2) a sub-context GPU KV ceiling (--kv-gpu-tokens < n_ctx) was selected to preserve MoE expert cache.
+static inline bool llama_kv_tier_auto_needs_tier(
+        int64_t full_kv_bytes,
+        int64_t free_after_weights_bytes,
+        int64_t hard_reserve_bytes,
+        int64_t compute_slack_bytes,
+        bool    has_sub_ctx_ceiling) {
+    if (has_sub_ctx_ceiling) {
+        return true;
+    }
+    if (full_kv_bytes <= 0 || free_after_weights_bytes < 0) {
+        return false;
+    }
+    const int64_t res   = std::max<int64_t>(0, hard_reserve_bytes);
+    const int64_t slack = std::max<int64_t>(0, compute_slack_bytes);
+    const int64_t guard = (res > INT64_MAX - slack) ? INT64_MAX : (res + slack);
+    const int64_t need  = (full_kv_bytes > INT64_MAX - guard) ? INT64_MAX : (full_kv_bytes + guard);
+    return need > free_after_weights_bytes;
+}
+
+// Stage 3 WDDM jitter debounce helper (pure helper for unit tests + llama_kv_tier_runtime::evaluate):
+// Returns true iff Stage 3 should proceed with permanent hot-slot shrinking on this evaluation.
+// Severe deficits (>= 256 MiB or free < eff_reserve/2) shrink immediately; small transient dips
+// require `streak >= 2` consecutive evaluations so 1-step desktop/WDDM jitter never shrinks permanently.
+static inline bool llama_kv_tier_stage3_should_shrink(
+        int64_t  free_vram_bytes,
+        int64_t  eff_reserve_bytes,
+        uint32_t & pressure_streak) {
+    if (free_vram_bytes < 0 || eff_reserve_bytes <= 0 || free_vram_bytes >= eff_reserve_bytes) {
+        pressure_streak = 0;
+        return false;
+    }
+    const int64_t deficit = eff_reserve_bytes - free_vram_bytes;
+    ++pressure_streak;
+    if (free_vram_bytes < eff_reserve_bytes / 2 || deficit >= (256ll << 20) || pressure_streak >= 2u) {
+        pressure_streak = 0;
+        return true;
+    }
+    return false;
+}
+
 const llama_kv_tier_config & llama_kv_tier_cfg();
+// Test hook: override force_on without mutating env (-1 = use cfg, 0 = auto, 1 = force).
+void llama_kv_tier_set_test_force_override(int mode);
+bool llama_kv_tier_effective_force_on();
 
-// Query live Linux /proc/meminfo MemAvailable in bytes (-1 if unavailable).
+// Query live host RAM availability (/proc/meminfo MemAvailable on Linux; reclaimable-aware on Windows; -1 if unavailable).
 int64_t llama_kv_tier_host_mem_available();
+// Query total physical host RAM in bytes (-1 if unavailable).
+int64_t llama_kv_tier_host_mem_total();
 
-// Process-wide serialized host RAM reservation gate (H4): prevents concurrent contexts from
-// double-spending the 5 GiB host RAM floor.
+    // Process-wide serialized host RAM reservation gate (H4): prevents concurrent contexts from
+    // double-spending the configured host RAM floor (clamped to >= 1 GiB hard minimum).
 // R3-M2: host_avail_override == INT64_MIN selects live /proc/meminfo probing; any negative value
 // other than INT64_MIN (e.g., -1) injects an unreadable/unknown host RAM result (fails closed!).
 bool llama_kv_tier_try_reserve_host_ram(int64_t bytes, int64_t floor_bytes, int64_t host_avail_override = INT64_MIN);
@@ -1521,15 +1765,19 @@ public:
         uint32_t              stage             = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
         int64_t               baseline_free     = -1;
         int64_t               total_vram        = 0;
-        int64_t               hot_ceiling_cells = 0;
-        bool                  has_hot_ceiling   = false;
-        int64_t               floor_cells       = 0;     // per-entry floor override (0 = use cfg.floor_cells)
+        int64_t               hot_ceiling_cells    = 0;
+        bool                  has_hot_ceiling      = false;
+        bool                  hot_ceiling_explicit = true;  // GH #233: false for auto/default soft ceiling (relaxes on host veto)
+        bool                  soft_ceiling_relaxed = false; // GH #233: true once soft ceiling relaxed on Stage 2 veto/failure
+        bool                  explicit_full_gpu_kv = false; // GH #230: true when --kv-gpu-tokens >= n_ctx explicitly requests full GPU KV
+        int64_t               floor_cells          = 0;     // per-entry floor override (0 = use cfg.floor_cells)
         int64_t               window_cells      = -1;    // M1-R13: winning per-entry window paired with floor_cells (-1 = use caller window)
         bool                  lsa_active        = false; // M1-R11: true iff at least one layer on this buffer uses LSA
         int64_t               pinned_committed  = 0;
-        uint32_t              last_sealed_recs  = 0;  // R7-H1: tracks logical seal consumption rate across preallocated VMM intervals
-        int64_t               s2_growth_rate    = 0;  // R7-H1: smoothed logical growth rate (bytes/step) in Stage 2
-        bool                  host_veto_warned  = false;
+        uint32_t              last_sealed_recs       = 0;  // R7-H1: tracks logical seal consumption rate across preallocated VMM intervals
+        int64_t               s2_growth_rate         = 0;  // R7-H1: smoothed logical growth rate (bytes/step) in Stage 2
+        uint32_t              stage3_pressure_streak = 0;  // WDDM jitter debounce counter for Stage 3 adaptive shrink
+        bool                  host_veto_warned       = false;
     };
 
     ~llama_kv_tier_runtime();
@@ -1557,7 +1805,12 @@ public:
     bool attach(ggml_backend_device * dev, ggml_backend_buffer * buf,
             const llama_kv_tier_spec & spec, uint32_t n_layers, uint32_t total_records,
             uint32_t initial_groups, int64_t hot_ceiling_cells = 0, bool has_hot_ceiling = false,
-            int64_t floor_cells = 0, bool lsa_active = false, int64_t window_cells = -1);
+            int64_t floor_cells = 0, bool lsa_active = false, int64_t window_cells = -1,
+            llama_kv_tier_ceiling_kind ceiling_kind = llama_kv_tier_ceiling_kind::user_explicit,
+            bool explicit_full_gpu_kv = false);
+
+    // Total host RAM bytes that Stage 1 entries will later pin upon Stage 2 cutover (0 once already pinned).
+    size_t planned_deferred_host_bytes() const;
 
     // Extra VRAM headroom above currently boot-mapped VMM needed on `dev` so MoE expert cache
     // auto-sizing never starves Stage 2 cutover (controller hard VRAM margin gap + floor hot slots +
@@ -1600,7 +1853,8 @@ public:
     bool reset(uint32_t initial_groups = 0, ggml_backend * fallback_be = nullptr);
 
     // Test hook: configure per-entry ceiling/floor and optional host RAM override (INT64_MIN = live probe).
-    void set_test_overrides(int64_t ceiling_cells, int64_t floor_cells, int64_t host_avail_override = INT64_MIN);
+    void set_test_overrides(int64_t ceiling_cells, int64_t floor_cells, int64_t host_avail_override = INT64_MIN,
+            bool ceiling_explicit = true);
 
 private:
     std::vector<entry> entries;

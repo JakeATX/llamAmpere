@@ -530,7 +530,7 @@ struct common_sampler {
 
     // Status of the most recent sample, refreshed before the p/q acceptance check.
     bool sampled_backend = false;
-    common_sampler_prep_perf prep_perf;
+    common_sampler_prep_perf prep_perf {};
 
 
     common_time_meas tm() {

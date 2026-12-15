@@ -1498,7 +1498,7 @@ struct llm_graph_params {
     llm_gdn_state_dst_stats * gdn_state_dst = nullptr;
     // single-card MTP drafter under -sm tensor (GGML_TS_DRAFT_ONE_CARD): model weight -> single-GPU tensor
     const std::unordered_map<const ggml_tensor *, ggml_tensor *> * weight_remap = nullptr;
-    llm_mtp_ingraph_params mtp_ingraph;
+    llm_mtp_ingraph_params mtp_ingraph {};
 
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
