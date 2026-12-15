@@ -238,8 +238,8 @@ def describe(name, res, counts=None, extra=None):
     else:
         L.append("   RESULT: DIFFERS. The emitted tokens are not distributed as the model's own distribution (a measured difference; "
                  "it says how large, not whether the output is worse).")
-    L.append("   power at this n: a sampler that swaps ~1 %% of tokens for the likeliest one is caught at most about 1 time in 5 (often not at all), ~3 %% almost always "
-             "(simulated). A PASS bounds the affected share to roughly 1-2 %%; it does not prove exactness.")
+    L.append("   power at this n: a sampler that swaps ~1 % of tokens for the likeliest one is caught at most about 1 time in 5 (often not at all), ~3 % almost always "
+             "(simulated). A PASS bounds the affected share to roughly 1-2 %; it does not prove exactness.")
     if counts:
         bad = {k: v for k, v in counts.items() if k != "ok" and v}
         if bad:
@@ -334,16 +334,23 @@ def collect(arm, base, args):
 # ------------------------------------------------------------------------------------------------ row cross-check
 
 def rowcheck(arm, url, ref, args):
-    """Compare the arm's per-token probabilities with a plain-decode server's, for the same tokens at the same positions.
+    """Compare the arm's per-token probabilities with a reference server's, for the same tokens at the same positions.
 
     1. draw a few fresh requests from the arm (native /completion, prompt = token ids) and keep tokens + the arm's own p;
     2. for a random sample of positions, ask the reference server for the next-token distribution after prompt + tokens[:j]
        (n_predict 1, n_probs = 256, cache on, so each step is one token) and read p of the arm's token;
-    3. report |ln(p_arm / p_ref)| (a numerics gap between verify rows and plain rows) and the reference-row PIT of the same tokens.
-    Needs neutral sampling at temperature 1 (the reference probabilities are the raw softmax)."""
+    3. return |ln(p_arm / p_ref)| statistics and the reference-row PIT of the same tokens.
+    The reference row is a PROMPT-PROCESSING row (a 1-token suffix after the cached prefix), not a decode row and not a verify
+    row, so a gap has a noise floor of its own: run this on the spec-off arm first and judge the spec arms against that floor.
+    Needs temperature 1. With --rowcheck-top-k K the arm samples with top-k K (so a spec arm takes the GPU top-K candidate rows that are
+    gated) and the reference probabilities are renormalised over their top K (K <= 256); with K = 0 the sampling is neutral (full rows)."""
+    if abs(args.temperature - 1.0) > 1e-9:
+        sys.exit("--rowcheck-ref needs --temperature 1 (the reference probabilities are the raw softmax)")
+    K = args.rowcheck_top_k
+    if K < 0 or K > 256:
+        sys.exit("--rowcheck-top-k must be 0 (neutral) or 1..256")
     rng = random.Random(args.seed + 17)
-    out = ["   -- row cross-check against %s (%d positions)" % (ref, args.rowcheck_n)]
-    seqs = []
+    seqs, rows = [], {"cpu_full": 0, "gpu_topk": 0}
     for r in range(args.rowcheck_requests):
         pr = PROMPTS[(r * 7 + args.seed) % len(PROMPTS)]
         tmpl = post(url.rstrip("/") + "/apply-template", {"messages": [{"role": "user", "content": pr}]}, args.timeout)["prompt"]
@@ -351,16 +358,26 @@ def rowcheck(arm, url, ref, args):
         body = {"prompt": ptoks, "n_predict": 256, "temperature": args.temperature, "seed": args.seed * 7919 + r, "pit": True,
                 "return_tokens": True, "cache_prompt": False}
         body.update(NEUTRAL)
+        if K:
+            body["top_k"] = K
         body.update(NO_FORCED_CLOSE)
         resp = post(url.rstrip("/") + "/completion", body, args.timeout)
         pit = resp.get("pit") or {}
         if not pit.get("enabled"):
-            return out + ["   cross-check skipped: the arm server did not compute PIT values (%s)" % pit.get("note")]
+            return {"arm": arm, "error": "the arm server did not compute PIT values (%s)" % pit.get("note")}
+        for k in rows:
+            rows[k] += int(pit.get("rows", {}).get(k, 0))
         seqs.append((ptoks, resp["tokens"], pit["p"]))
-    positions = [(i, j) for i, (_, t, p) in enumerate(seqs) for j in range(min(len(t), len(p))) if p[j] is not None]
+    positions, n_missing = [], 0
+    for i, (_, t, p) in enumerate(seqs):
+        for j in range(min(len(t), len(p))):
+            if p[j] is None:
+                n_missing += 1  # no usable arm value (forced / no_logits / out_of_support): counted and reported, never silently dropped
+            else:
+                positions.append((i, j))
     rng.shuffle(positions)
     positions = sorted(positions[: args.rowcheck_n])
-    gaps, u_ref, skipped = [], [], 0
+    gaps, u_ref, n_unlisted, n_notin_topk = [], [], 0, 0
     for (i, j) in positions:
         ptoks, toks, ps = seqs[i]
         body = {"prompt": ptoks + toks[:j], "n_predict": 1, "n_probs": 256, "temperature": 1.0, "cache_prompt": True,
@@ -371,38 +388,84 @@ def rowcheck(arm, url, ref, args):
         tops = resp["completion_probabilities"][0]["top_logprobs"]
         t = toks[j]
         probs = [(e["id"], math.exp(e["logprob"])) for e in tops]
+        if K:  # the arm's chain is top-k K at temperature 1: its p is the reference softmax renormalised over the top K
+            probs = probs[:K]
+            z = sum(pp for _, pp in probs)
+            probs = [(tid, pp / z) for tid, pp in probs]
         hit = [pp for (tid, pp) in probs if tid == t]
         if hit:
             p_ref = hit[0]
             c = sum(pp for (tid, pp) in probs if pp > p_ref or (pp == p_ref and tid < t))
             u_ref.append(min(c + rng.random() * p_ref, 1.0 - 1e-12))
             gaps.append(abs(math.log(ps[j] / p_ref)))
+        elif K:
+            n_notin_topk += 1  # the arm emitted a token outside its own top-K: not skipped silently, reported
         else:
+            # below the listed tokens (outside the reference's top 256): u is uniform on [listed mass, 1) given that event, exactly,
+            # whatever the listed mass is, so this is substituted for every such token and none is dropped
             s_top = sum(pp for _, pp in probs)
-            if s_top >= 0.9:
-                u_ref.append(s_top + rng.random() * (1.0 - s_top))  # below the listed tokens: lands in the top bin(s) either way
-            else:
-                skipped += 1
+            u_ref.append(s_top + rng.random() * (1.0 - s_top))
+            n_unlisted += 1
     if not gaps:
-        return out + ["   cross-check produced no usable positions"]
+        return {"arm": arm, "error": "no usable positions"}
     gaps.sort()
     q = lambda f: gaps[min(len(gaps) - 1, int(f * len(gaps)))]
-    ok = q(0.99) < args.rowcheck_tol
-    out.append("   |ln(p_arm / p_ref)| over %d tokens: median %.4f, 90th pct %.4f, 99th pct %.4f, max %.4f  (%s: tolerance %.3f on the 99th pct)" % (
-        len(gaps), q(0.5), q(0.9), q(0.99), gaps[-1], "ROWS AGREE" if ok else "ROWS DIFFER", args.rowcheck_tol))
+    out = {"arm": arm, "n": len(gaps), "median": q(0.5), "p90": q(0.9), "p99": q(0.99), "max": gaps[-1], "top_k": K,
+           "rows": rows, "n_missing": n_missing, "n_unlisted": n_unlisted, "n_notin_topk": n_notin_topk, "ref": ref}
     if len(u_ref) >= 100:
         a = analyse(u_ref, 10, args.alpha)
-        out.append("   PIT of the same tokens against the plain-decode rows: chi-square p = %.3g, KS p = %.3g, n = %d%s" % (
-            a["chi2_p"], a["ks_p"], a["n"], " (small n: only a gross difference shows)" if a["n"] < 5000 else ""))
-    if skipped:
-        out.append("   %d positions skipped (token outside the reference's top 256 and listed mass below 0.9)" % skipped)
+        out["ref_pit"] = {"n": a["n"], "chi2_p": a["chi2_p"], "ks_p": a["ks_p"]}
     return out
+
+
+def rowcheck_lines(rc, floor, args):
+    if rc is None:
+        return []
+    if rc.get("error"):
+        return ["   -- row cross-check: skipped: %s" % rc["error"]]
+    L = ["   -- row cross-check vs %s: %d positions; reference = PROMPT-PROCESSING rows (prompt+prefix, 1-token suffix), not decode or verify rows, "
+         "so it has a noise floor of its own" % (rc["ref"], rc["n"])]
+    L.append("      arm rows used: %d full-vocabulary, %d GPU top-K candidate (--rowcheck-top-k %d: %s)" % (
+        rc["rows"]["cpu_full"], rc["rows"]["gpu_topk"], rc["top_k"],
+        "neutral sampling, so full rows; the gated GPU top-K rows are NOT what this checked" if not rc["top_k"] else
+        ("top-k sampling, GPU top-K candidate rows checked" if rc["rows"]["gpu_topk"] else
+         "top-k sampling, but this arm read no GPU top-K rows (it did not take that path): the gated rows were NOT checked")))
+    line = "      |ln(p_arm / p_ref)|: median %.4f, 90th pct %.4f, 99th pct %.4f, max %.4f" % (rc["median"], rc["p90"], rc["p99"], rc["max"])
+    tol, how = None, ""
+    if args.rowcheck_tol is not None:
+        tol, how = args.rowcheck_tol, "explicit --rowcheck-tol"
+    elif floor is not None and rc["arm"] != floor["arm"]:
+        tol, how = args.rowcheck_floor_factor * floor["p99"] + 0.001, "%.2f x the %s floor 99th pct %.4f, plus 0.001 absolute (factor and slack are informal choices, not measured)" % (
+            args.rowcheck_floor_factor, floor["arm"], floor["p99"])
+    if rc["arm"] == (floor or {}).get("arm") and args.rowcheck_tol is None:
+        line += "   <- this is the NOISE FLOOR (plain decode vs prompt-processing rows)"
+    elif tol is not None:
+        line += "   %s (tolerance %.4f on the 99th pct = %s)" % (
+            "MATCHES the spec-off floor" if rc["p99"] <= tol else "DIFFERS from the spec-off floor", tol, how)
+    else:
+        line += "   (no verdict: run the spec-off arm with --rowcheck-ref first to get the noise floor, or pass --rowcheck-tol)"
+    L.append(line)
+    if rc.get("ref_pit"):
+        r = rc["ref_pit"]
+        L.append("      PIT of the same tokens against the reference rows: chi-square p = %.3g, KS p = %.3g, n = %d%s" % (
+            r["chi2_p"], r["ks_p"], r["n"], " (small n: only a gross difference shows)" if r["n"] < 5000 else ""))
+    notes = []
+    if rc["n_unlisted"]:
+        notes.append("%d tokens outside the reference's top 256 scored with u uniform on [listed mass, 1) (exact, none dropped)" % rc["n_unlisted"])
+    if rc["n_notin_topk"]:
+        notes.append("%d tokens outside the arm's own top-K (anomaly)" % rc["n_notin_topk"])
+    if rc["n_missing"]:
+        notes.append("%d arm tokens had no usable value (counted, not scored)" % rc["n_missing"])
+    if notes:
+        L.append("      " + "; ".join(notes))
+    return L
 
 # ------------------------------------------------------------------------------------------------ main
 
 def report(runs, args):
     lines = []
     results = {}
+    floor = next((r["rowcheck"] for r in runs if r["arm"] == args.rowcheck_floor_arm and r.get("rowcheck") and not r["rowcheck"].get("error")), None)
     for r in runs:
         res = analyse(r["u"], args.bins, args.alpha)
         results[r["arm"]] = res
@@ -417,8 +480,7 @@ def report(runs, args):
                          "(%.3f %%); positions verified with p/q: %d" % ("ON" if v["mb_on"] else "off", v["mb_kept_tokens"], r["n_tokens"], 100 * share, v["pq_positions"]))
         for f in r.get("flags", []):
             extra.append("   FLAG: " + f)
-        if r.get("rowcheck"):
-            extra += r["rowcheck"]
+        extra += rowcheck_lines(r.get("rowcheck"), floor, args)
         if r.get("invalid"):
             lines.append("== %s: INVALID, no result. %s" % (r["arm"], r["invalid"]))
             lines += extra
@@ -520,7 +582,10 @@ def main():
     ap.add_argument("--rowcheck-ref", default=None, metavar="URL", help="plain-decode (spec-off) server URL: after each arm, score a sample of the arm's own tokens on this server and compare per-token probabilities")
     ap.add_argument("--rowcheck-n", type=int, default=1500, help="positions to cross-check per arm")
     ap.add_argument("--rowcheck-requests", type=int, default=8, help="fresh requests of 256 tokens drawn from the arm for the cross-check")
-    ap.add_argument("--rowcheck-tol", type=float, default=0.05, help="rows count as agreeing if the 99th percentile of |ln(p_arm/p_ref)| is below this (informal default, not measured)")
+    ap.add_argument("--rowcheck-tol", type=float, default=None, help="explicit tolerance on the 99th percentile of |ln(p_arm/p_ref)|; default: derived from the --rowcheck-floor-arm run")
+    ap.add_argument("--rowcheck-floor-arm", default="spec-off", help="arm whose rowcheck is the noise floor (run it first, default spec-off)")
+    ap.add_argument("--rowcheck-floor-factor", type=float, default=1.5, help="tolerance = factor x the floor arm's 99th percentile (informal, not measured)")
+    ap.add_argument("--rowcheck-top-k", type=int, default=0, help="0: neutral sampling (full rows). K: arm samples with top-k K so a spec arm uses the GPU top-K rows; reference renormalised over its top K")
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--out", default=None, help="directory for the raw u values (pit_<arm>.json)")
     ap.add_argument("--analyze-only", nargs="+", metavar="FILE", help="re-analyse saved pit_<arm>.json files")
