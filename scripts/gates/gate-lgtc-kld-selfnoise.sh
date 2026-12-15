@@ -8,13 +8,14 @@
 # INVALID (exit 4): a cell rc != 0, harness mismatch, 'ENGAGED GGML_CUDA_INK_LG_TC:' (inklg-tc.cu:335 INFO, --verbosity 4) missing from a B log or in an A log, Xid.
 # KLM-SELFNOISE (B2 12-15, shared helper selfnoise-lib.sh + selfnoise.py): A-vs-A control cells, DEFAULT ON here, SELFNOISE=0 = exactly the old gate.
 #   A2 = arm A again (same bin, env, args) per trajectory; A3 = arm A at ub SNUB (default 32, or 64 when KARGS already uses 32) = batch-width noise (info).
-#   Reported as the gate's own metric: |mean KLD(arm) - mean KLD(A)| vs the teacher, pooled over the trajectories (+ block SE, mean |row diff|, same_top flips).
+#   Reported as the gate's own metric: |mean KLD(arm) - mean KLD(A)| vs the teacher, pooled over the trajectories (+ row-level SE, mean |row diff|, same_top flips).
 #   Rule (written before data): self-noise = max(|mean delta|, 2 x row SE, worst trajectory) > 0.1 x SN_BAR (0.00001 for the 0.0001 bar) -> VERDICT INVALID-SELFNOISE (numbers on the line),
 #   EXCEPT B-A more than 10 x self-noise above the bar: FAIL-KLD stands with a self-noise note (COORD 12-15). nan/empty/partial control output -> INVALID. A3 above the limit -> WARN (info).
 #   Control csvs go to $O/sn (kpanel never sees them).
 set -u; [[ ${PARENT_HOLDS_GPU_LOCK:-0} = 1 ]] || { echo "cardq only"; echo 'VERDICT INVALID no GPU lock'; exit 9; }
 for v in $(env | grep -oE '^(GGML|LLAMA|TURBO|IK2|KLD)_[A-Z0-9_]*' || true); do unset "$v"; done
-SNLIB=${SELFNOISE_LIB:-$(dirname "$(readlink -f "$0")")/selfnoise-lib.sh}; if [ "${SELFNOISE:-1}" != 0 ]; then [ -s "$SNLIB" ] || { echo "VERDICT INVALID selfnoise-lib.sh missing: $SNLIB (SELFNOISE=0 runs without control cells)"; exit 4; }; . "$SNLIB"; sn_check; fi
+GATEBAR=0.0001   # = the 1e-4 that kpanel.py judges UNDER/OVER with (hard-coded there); SN_BAR is tied to it
+SNLIB=${SELFNOISE_LIB:-$(dirname "$(readlink -f "$0")")/selfnoise-lib.sh}; if [ "${SELFNOISE:-1}" != 0 ]; then [ -s "$SNLIB" ] || { echo "VERDICT INVALID selfnoise-lib.sh missing: $SNLIB (SELFNOISE=0 runs without control cells)"; exit 4; }; . "$SNLIB"; sn_check; SN_BAR=$GATEBAR; fi
 WANT_SHA=${WANT_SHA:-68cfdaa03}; BIN=${BIN:-/mnt/data/surge/wq/bins/GATEPPFLIP-68cfdaa03}; K=$BIN/llama-kld-depth; TRAJS=${TRAJS:-coding agentic rag}
 [ -x $K ] || { echo "FAIL MISSING $K"; echo 'VERDICT INVALID'; exit 4; }
 grep -aqs "commit=$WANT_SHA" $BIN/.rbuild2 || { echo "FAIL WRONGBIN $(head -1 $BIN/.rbuild2 2>/dev/null)"; echo 'VERDICT INVALID wrong binary'; exit 4; }
@@ -56,7 +57,7 @@ if [ "${SELFNOISE:-1}" != 0 ] && [ $nbad = 0 ] && [ $neng = 0 ]; then   # KLM-SE
   [ -n "$SNKV" ] || { echo "VERDICT INVALID selfnoise score parse failed (empty helper output)"; echo JOB_DONE; exit 4; }   # never fall back silently (review MAJOR 1)
 fi
 $PY -I $KPANEL $O A B | tee $O/kpanel.txt
-nmis=$(cat $O/*.log 2>/dev/null | grep -ac 'mismatch')
+nmis=$(cat $O/*.log $O/sn/*.log 2>/dev/null | grep -ac 'mismatch')   # control-cell logs ($O/sn) included
 BUS=$(nvidia-smi --id=$GPU --query-gpu=pci.bus_id --format=csv,noheader | tr 'A-F' 'a-f' | sed 's/^0000//; s/\.0$//'); nx=$(journalctl -k --since "$XT0" --no-pager 2>/dev/null | grep -i xid | grep -ci -- "$BUS"); echo "XIDCHECK: $nx"
 inv=""; [ $nbad = 0 ] || inv="$inv cells_rc!=0:$nbad"; [ "$nmis" = 0 ] || inv="$inv harness_mismatch:$nmis"; [ $neng = 0 ] || inv="$inv engagement:$neng"; [ "$nx" = 0 ] || inv="$inv xid:$nx"
 [ -n "$inv" ] && { echo "VERDICT INVALID$inv"; echo JOB_DONE; exit 4; }

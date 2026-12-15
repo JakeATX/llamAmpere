@@ -83,6 +83,17 @@ python3 -I $PY verdict --mode kld --bar 0.0001 $(sed -E 's/ n=[^ ]*//; s/([a-z_0
 case_dir; for t in coding agentic rag; do mkcsv $T/cd/sn/A2.ub1024.$t.csv nostop; done; python3 -I $PY kld $T/cd A A2 A3 3 > $T/k7; expect "kld: csv without same_top -> top1 NA (not a silent 100%)" $T/k7 '^self_kld=0.000000000 self_top1=NA '
 python3 -I $PY kpair /nonexistent > $T/kp0; expect "kpair: missing file -> NA" $T/kp0 '^NA$'
 printf 'KPAIR B-A: traj=3 n=16200 ref=0.010911 arm=0.010843 delta=-6.824e-05 block_mean=-9.0e-05 +/- 1.2e-04 -> UNDER 1e-4\n' > $T/kp.txt; python3 -I $PY kpair $T/kp.txt > $T/kp1; expect "kpair: reads |delta| as a decimal" $T/kp1 '^0.000068240$'
+echo "== 2b. selfnoise-lib.sh ub helpers"
+ubt() { bash -c '. "$1"; shift; sn_args_with_ub "$@"' _ $HERE/selfnoise-lib.sh "$@"; }
+ubo() { bash -c '. "$1"; shift; sn_ub_of "$@"' _ $HERE/selfnoise-lib.sh "$@"; }
+[ "$(ubt "-c 1 -ub 512 -ub 256 -t 8" 1024)" = "-c 1 -t 8 -ub 1024" ] && ok "adjacent duplicate -ub flags are all replaced (review new item 1)" || bad "adjacent -ub: $(ubt "-c 1 -ub 512 -ub 256 -t 8" 1024)"
+[ "$(ubt "-c 1 --ubatch-size 64 -ub=8 -fa on" 32)" = "-c 1 -fa on -ub 32" ] && ok "--ubatch-size N and -ub=N forms replaced" || bad "forms: $(ubt "-c 1 --ubatch-size 64 -ub=8 -fa on" 32)"
+[ "$(ubt "-c 1 -fa on" 32)" = "-c 1 -fa on -ub 32" ] && ok "no -ub: appended" || bad "append: $(ubt "-c 1 -fa on" 32)"
+[ "$(ubt "-ub 512" 256)" = "-ub 256" ] && ok "only flag replaced" || bad "only: $(ubt "-ub 512" 256)"
+[ "$(ubo "-c 1 -ub 512 -ub 256")" = 256 ] && ok "sn_ub_of takes the last ub" || bad "ub_of: $(ubo "-c 1 -ub 512 -ub 256")"
+[ "$(ubo "-c 1 -ub 512 --ubatch-size=64")" = 64 ] && ok "sn_ub_of reads --ubatch-size=N" || bad "ub_of =: $(ubo "-c 1 -ub 512 --ubatch-size=64")"
+[ -z "$(ubo "-c 1")" ] && ok "sn_ub_of empty without -ub" || bad "ub_of none"
+bash -c '. "$1"; sn_judge ppl 256 "self_kld=0.000000000 self_top1=99.9 ub_kld=0.0 ub_top1=99.9 err=*" ' _ $HERE/selfnoise-lib.sh > $T/glob.out 2>&1; expect "sn_judge: a * in a value is not glob-expanded (no crash, INVALID with the reason)" $T/glob.out 'SELFNOISE_VERDICT INVALID-SELFNOISE .*unusable \(\*\)'
 echo "== 3. real logs"
 RL=${REAL_LOG:-/mnt/data/surge/wq/tq/out/KLM-SELFNOISE-SMOKE-ppl.d}
 if [ -d "$RL" ] && [ -s $RL/A2.log ] && [ -s $RL/A3.log ]; then
@@ -105,9 +116,10 @@ printf '#!/bin/bash\nexit 0\n' > $S/bin/journalctl; chmod +x $S/bin/*
 cat > $S/binroot/llama-perplexity <<'EOF'
 #!/bin/bash
 # stub: KLD = B lever + other-ub shift + noise on the second same-signature call (A2). STUB_* come from the test.
-args="$*"; ub=512; base=""; score=0
-while [ $# -gt 0 ]; do case "$1" in -ub) ub=$2; shift;; --kl-divergence-base) base=$2; shift;; --kl-divergence) score=1;; esac; shift; done
+args="$*"; ub=512; base=""; score=0; realub=512
+while [ $# -gt 0 ]; do case "$1" in -ub) ub=$2; realub=$2; shift;; --kl-divergence-base) base=$2; shift;; --kl-divergence) score=1;; esac; shift; done
 sig=$( { echo "$args" | sed 's/--kl-divergence-base [^ ]*//; s/--kl-divergence//; s/-f [^ ]*//' | tr -s ' ' | sed 's/ *$//'; echo "|${STUB_B:-0}"; } | md5sum | cut -c1-12); n=$(cat $STUB_STATE/$sig 2>/dev/null || echo 0); echo $((n+1)) > $STUB_STATE/$sig
+echo "llama_context: n_ubatch              = $([ -n "${STUB_CLAMP:-}" ] && echo 512 || echo $ub)"
 if [ $score = 0 ]; then echo "x" > "$base"; echo "I Final estimate: PPL = 6.3932 +/- 0.08955"; exit 0; fi
 k=0; [ "${STUB_B:-0}" = 1 ] && { k=${STUB_BKLD:-0.000020}; echo "AI+ fuse: device 0: norm_q 5"; }
 [ "$ub" != 512 ] && k=$(python3 -c "print($k+${STUB_UBKLD:-0})")
@@ -137,7 +149,7 @@ with open(f, 'w') as o:
         if noisy and os.environ.get('STUB_NAN') == '1' and i == 9: ks = 'nan'
         o.write('%d,1,%s,0,0,0,%d,0,0,0\n' % (i, ks, 0 if (noisy and float(sys.argv[2]) > 0 and i % 128 == 0) else 1))
 PY
-[ -n "${STUB_CLAMP:-}" ] && [ "$ub" != "${STUB_BASEUB}" ] && ub=${STUB_BASEUB}; echo "n_ubatch     = $ub"
+[ -n "${STUB_CLAMP:-}" ] && [ "$ub" != "${STUB_BASEUB}" ] && ub=${STUB_BASEUB}; [ -n "${STUB_MISMATCH:-}" ] && [ $noisy = 1 -o "$ub" != "${STUB_BASEUB}" ] && echo "W: contract mismatch (stub)"; echo "n_ubatch     = $ub"
 [ $b = 1 ] && [ -n "${LLAMA_UBLOAN:-}" ] && echo "[UBLOAN] on: stub"
 [ $b = 1 ] && [ -n "${GGML_CUDA_INK_LG_TC:-}" ] && echo "ENGAGED GGML_CUDA_INK_LG_TC: stub"
 exit 0
@@ -167,7 +179,9 @@ run p4 $P $PE STUB_BKLD=0.000300; expect "ppl B over the bar: FAIL-KLD (self noi
 run p7 $P $PE STUB_SELFKLD=0.00002 STUB_BKLD=0.000500; expect "ppl clear FAIL (B 0.0005 >> bar + 10 x noise) is NOT hidden: FAIL-KLD + self-noise note" $T/p7.out '^VERDICT FAIL-KLD mean KLD\(B\|\|A\) 0.000500.*FAIL-STANDS self-noise 0.0000200, B-vs-A 0.0005000, bar 0.0001000'; [ "$(rc p7)" = 0 ] && ok "ppl FAIL-KLD rc 0 (the live gate's own exit code for FAIL-KLD)" || bad "ppl clear FAIL rc $(rc p7)"
 run p8 $P $PE STUB_SELFKLD=0.00002 STUB_BKLD=0.000130; expect "ppl marginal FAIL under noise -> INVALID-SELFNOISE with numbers" $T/p8.out '^VERDICT INVALID-SELFNOISE self-noise 0.0000200, B-vs-A 0.0001300, bar 0.0001000'
 run p5 $P $PE SELFNOISE_LIB=/nonexistent/lib.sh; expect "ppl missing helper: INVALID, never silent" $T/p5.out '^VERDICT INVALID selfnoise-lib.sh missing'
-run p6 $P $PE SN_BAR=0.001 STUB_SELFKLD=0.00005; expect "ppl SN_BAR=0.001 widens the limit: PASS" $T/p6.out '^VERDICT PASS'
+run p6 $P $PE SN_BAR=0.001 STUB_SELFKLD=0.00005; expect "ppl: env SN_BAR is ignored (tied to the gate's own bar 0.0001): still INVALID" $T/p6.out '^VERDICT INVALID-SELFNOISE'
+run p9 $P $PE STUB_CLAMP=1; expect "ppl: A3 not at the intended ub -> INVALID-ENGAGE" $T/p9.out '^VERDICT INVALID-ENGAGE selfnoise cell A3'
+run p10 $P $PE STUB_BASEUB=512; expect "ppl: A2/A3 cell lines show n_ubatch" $T/p10.out '^SELFNOISE_CELL A3 n_ubatch=256 want=256'
 cat $T/p1.out $T/p2.out $T/p3.out > $T/pall; [ -z "$(sci $T/pall)" ] && ok "ppl: no scientific notation in printed numbers" || bad "ppl sci notation" "$(sci $T/pall)"
 # 4b. kld-depth gates
 if [ -s "$KPANEL" ]; then
@@ -192,6 +206,7 @@ if [ -s "$KPANEL" ]; then
     run ${g}7 $sc $GE STUB_NAN=1; expect "$g nan row in the A2 cell -> INVALID, never PASS" $T/${g}7.out '^VERDICT INVALID'; expect "$g nan: not a PASS line" $T/${g}7.out '^VERDICT PASS' absent; [ "$(rc ${g}7)" = 4 ] && ok "$g nan rc 4" || bad "$g nan rc $(rc ${g}7)"
     run ${g}8 $sc $GE STUB_SHORT=1; expect "$g partial A2 csv (300 of 512 rows) -> INVALID" $T/${g}8.out '^VERDICT INVALID'; expect "$g partial: not a PASS line" $T/${g}8.out '^VERDICT PASS' absent
     run ${g}9 $sc $GE STUB_ALT=0.001; expect "$g cancelling +-0.001 noise in A2 -> INVALID-SELFNOISE (single mean would say 0)" $T/${g}9.out '^VERDICT INVALID-SELFNOISE'
+    run ${g}10 $sc $GE STUB_MISMATCH=1; expect "$g: 'mismatch' in a control-cell log (rc 0) is counted -> INVALID harness_mismatch" $T/${g}10.out '^VERDICT INVALID.*harness_mismatch'
     ls $T/o-${g}1/sn/A2.* > /dev/null 2>&1 && ok "$g control csvs live in \$O/sn (kpanel never reads them)" || bad "$g no \$O/sn/A2 files"
     cat $T/${g}1.out $T/${g}2.out $T/${g}3.out > $T/gall; [ -z "$(sci $T/gall)" ] && ok "$g: no scientific notation in printed SELFNOISE numbers" || bad "$g sci notation" "$(sci $T/gall)"
   done

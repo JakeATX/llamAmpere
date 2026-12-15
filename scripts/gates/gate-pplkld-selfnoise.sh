@@ -16,7 +16,8 @@
 #   self KLD(A2||A) > 0.1 x SN_BAR (0.00001 for the 0.0001 bar) -> VERDICT INVALID-SELFNOISE (numbers on the line), EXCEPT when mean KLD(B||A) is more than
 #   10 x self-noise above the bar: then FAIL-KLD stands with a self-noise note (COORD 12-15: a clear FAIL is never hidden). A3 above the limit -> WARN UBNOISE.
 set -u; [[ ${PARENT_HOLDS_GPU_LOCK:-0} = 1 ]] || { echo "cardq only"; echo 'VERDICT INVALID no GPU lock'; exit 9; }
-SNLIB=${SELFNOISE_LIB:-$(dirname "$(readlink -f "$0")")/selfnoise-lib.sh}; if [ "${SELFNOISE:-1}" != 0 ]; then [ -s "$SNLIB" ] || { echo "VERDICT INVALID selfnoise-lib.sh missing: $SNLIB (SELFNOISE=0 runs without control cells)"; exit 4; }; . "$SNLIB"; sn_check; fi
+GATEBAR=0.0001   # the bar this gate judges with (PASS = mean KLD < GATEBAR); SN_BAR is tied to it
+SNLIB=${SELFNOISE_LIB:-$(dirname "$(readlink -f "$0")")/selfnoise-lib.sh}; if [ "${SELFNOISE:-1}" != 0 ]; then [ -s "$SNLIB" ] || { echo "VERDICT INVALID selfnoise-lib.sh missing: $SNLIB (SELFNOISE=0 runs without control cells)"; exit 4; }; . "$SNLIB"; sn_check; SN_BAR=$GATEBAR; fi
 EVA=${EVA:-}; EVB=${EVB:?EVB}; ENGRE=${ENGRE:?ENGRE}
 for v in $(env | grep -oE '^(GGML|LLAMA|TURBO|IK2|KLD)_[A-Z0-9_]*' || true); do unset "$v"; done
 BIN=${BIN:?BIN}; WANT_SHA=${WANT_SHA:?WANT_SHA}; M=${KMODEL:?KMODEL}; P=$BIN/llama-perplexity
@@ -41,6 +42,8 @@ if [ "${SELFNOISE:-1}" != 0 ] && [ $rb = 0 ] && [ "$(grep -acE "$ENGRE" $O/A.log
     s=$(date +%s); env $EVA LD_LIBRARY_PATH=$BIN timeout -k 10 ${CELL_TMO:-1200} $P -m $M $a --chunks $CHUNKS -lv 4 --kl-divergence-base $O/A.kld --kl-divergence > $O/$c.log 2>&1; rc=$?
     echo "ARM $c rc=$rc $(( $(date +%s) - s ))s args='$a'"; sn_cell_done
     [ $rc = 0 ] || { tail -5 $O/$c.log; rm -f $O/A.kld; echo "VERDICT INVALID selfnoise arm $c failed"; exit 4; }
+    u=$(grep -m1 -aoE 'n_ubatch += [0-9]+' $O/$c.log | grep -oE '[0-9]+$'); want=$(sn_ub_of "$a"); echo "SELFNOISE_CELL $c n_ubatch=${u:-?} want=${want:-?}"
+    [ -z "$want" ] || [ "${u:-0}" = "$want" ] || { rm -f $O/A.kld; echo "VERDICT INVALID-ENGAGE selfnoise cell $c (n_ubatch ${u:-?}, want $want: the ub ladder or a clamp changed it)"; exit 4; }
     grep -aE 'Mean +KLD|Same top p' $O/$c.log | sed "s/^/SELFNOISE $c /"
   done
   SN=$(sn_py ppl $O/A2.log $O/A3.log)
@@ -56,6 +59,6 @@ k=$(grep -aE 'Mean +KLD' $O/B.log | tail -1 | grep -oE '[0-9]+\.[0-9]+' | head -
 if [ -n "$SN" ]; then   # KLM-SELFNOISE verdict via the shared helper
   sn_judge ppl $SNUB "$SN bvsa=$k"; snrc=$?
   [ $snrc = 0 ] || { echo "VERDICT $SN_OUT"; exit 4; }   # INVALID-SELFNOISE carries self-noise, B-vs-A and bar; a FAIL more than 10 x self-noise over the bar is FAIL-STANDS (rc 0) and falls through to FAIL-KLD below
-  python3 -I -c "import sys; k=float(sys.argv[1]); print('VERDICT', 'PASS' if k < 0.0001 else 'FAIL-KLD', f'mean KLD(B||A) {k:.6f}', '< 0.0001 lossless' if k < 0.0001 else '>= 0.0001: screen only, NOT a lossless verdict - decide with h/t88-teacher27-kld2.sh (delta vs BF16 teacher, error bar)', '(chunks $CHUNKS x ctx, wiki.test.raw);', sys.argv[2])" "$k" "$SN_TXT"; exit $?
+  python3 -I -c "import sys; k=float(sys.argv[1]); print('VERDICT', 'PASS' if k < $GATEBAR else 'FAIL-KLD', f'mean KLD(B||A) {k:.6f}', '< $GATEBAR lossless' if k < $GATEBAR else '>= $GATEBAR: screen only, NOT a lossless verdict - decide with h/t88-teacher27-kld2.sh (delta vs BF16 teacher, error bar)', '(chunks $CHUNKS x ctx, wiki.test.raw);', sys.argv[2])" "$k" "$SN_TXT"; exit $?
 fi
-python3 -I -c "import sys; k=float(sys.argv[1]); print('VERDICT', 'PASS' if k < 0.0001 else 'FAIL-KLD', f'mean KLD(B||A) {k:.6f}', '< 0.0001 lossless' if k < 0.0001 else '>= 0.0001: screen only, NOT a lossless verdict - decide with h/t88-teacher27-kld2.sh (delta vs BF16 teacher, error bar)', '(chunks $CHUNKS x ctx, wiki.test.raw)')" "$k"
+python3 -I -c "import sys; k=float(sys.argv[1]); print('VERDICT', 'PASS' if k < $GATEBAR else 'FAIL-KLD', f'mean KLD(B||A) {k:.6f}', '< $GATEBAR lossless' if k < $GATEBAR else '>= $GATEBAR: screen only, NOT a lossless verdict - decide with h/t88-teacher27-kld2.sh (delta vs BF16 teacher, error bar)', '(chunks $CHUNKS x ctx, wiki.test.raw)')" "$k"
