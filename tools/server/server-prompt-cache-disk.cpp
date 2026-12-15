@@ -503,16 +503,46 @@ void server_prompt_disk_tier::scan(bool initial) {
         }
     }
 
-    // FIFO order = write order, rebuilt from the file modification times
+    // eviction order = last write or restore, rebuilt from the file modification times
     entries.sort([](const server_prompt_disk_entry & a, const server_prompt_disk_entry & b) {
         return a.mtime != b.mtime ? a.mtime < b.mtime : a.file < b.file;
     });
+
+    expire();
+}
+
+void server_prompt_disk_tier::expire() {
+    if (max_age_s <= 0) {
+        return;
+    }
+    const int64_t now = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(fs::file_time_type::clock::now().time_since_epoch()).count();
+    const int64_t max_age_ns = max_age_s * 1000000000LL;
+    for (auto it = entries.begin(); it != entries.end();) {
+        // mtime 0 = unknown; times since the file clock's epoch can be negative
+        if (it->mtime != 0 && now - it->mtime > max_age_ns) {
+            SRV_INF("prompt cache disk tier: removing entry unused for %.1f days (%.1f MiB%s)\n", (now - it->mtime) / 86400e9,
+                    it->size / (1024.0 * 1024.0), it->match ? "" : ", other model/config");
+            auto cur = it++;
+            remove(cur);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void server_prompt_disk_tier::remove(std::list<server_prompt_disk_entry>::iterator it) {
     std::error_code ec;
     fs::remove(it->file, ec);
     entries.erase(it);
+}
+
+void server_prompt_disk_tier::touch(std::list<server_prompt_disk_entry>::iterator it) {
+    std::error_code ec;
+    fs::last_write_time(it->file, fs::file_time_type::clock::now(), ec);
+    if (!ec) {
+        it->mtime = pc_mtime_ns(it->file);
+    }
+    entries.splice(entries.end(), entries, it);
 }
 
 void server_prompt_disk_tier::enforce_limit() {
@@ -523,7 +553,7 @@ void server_prompt_disk_tier::enforce_limit() {
     }
 
     while (!entries.empty() && size() > limit) {
-        SRV_INF("prompt cache disk tier: limit %.1f MiB reached, removing oldest entry (%.1f MiB%s)\n",
+        SRV_INF("prompt cache disk tier: limit %.1f MiB reached, removing least recently used entry (%.1f MiB%s)\n",
                 limit / (1024.0 * 1024.0), entries.front().size / (1024.0 * 1024.0), entries.front().match ? "" : ", other model/config");
         remove(entries.begin());
     }
@@ -719,7 +749,7 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
     scan(false);
     if (limit > 0) {
         while (!entries.empty() && size() + total > limit) {
-            SRV_INF("prompt cache disk tier: making room, removing oldest entry (%.1f MiB%s)\n",
+            SRV_INF("prompt cache disk tier: making room, removing least recently used entry (%.1f MiB%s)\n",
                     entries.front().size / (1024.0 * 1024.0), entries.front().match ? "" : ", other model/config");
             remove(entries.begin());
         }

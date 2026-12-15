@@ -2655,7 +2655,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_EVAL_CACHE_BUILD").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--cache-disk-limit"}, "N",
-        string_format("size limit of the prompt-cache disk tier in MiB; the oldest-written entries are deleted first, "
+        string_format("size limit of the prompt-cache disk tier in MiB; the least recently written or restored entries are deleted first, "
             "and writes are skipped while the filesystem has less than 5%% of it (8-32 GiB) free "
             "(default: %d, -1 = no limit, the free-space guard still applies, 0 = disable the disk tier)", params.cache_disk_mib),
         [](common_params & params, int value) {
@@ -2665,6 +2665,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_disk_mib = value;
         }
     ).set_env("LLAMA_ARG_CACHE_DISK_LIMIT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-max-age"}, "N",
+        string_format("delete prompt-cache disk tier entries that were not written or restored for N days, at startup and before each write (default: %d = no age limit)", params.cache_disk_max_age_days),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 3650) {
+                throw std::invalid_argument("cache-disk-max-age must be 0 (no limit) or a number of days up to 3650");
+            }
+            params.cache_disk_max_age_days = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MAX_AGE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--cache-disk-min-free"}, "N",
         "free space the prompt-cache disk tier leaves on its filesystem; writes are skipped (with a warning, and "
