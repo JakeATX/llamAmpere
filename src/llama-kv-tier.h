@@ -1778,6 +1778,10 @@ public:
         int64_t               s2_growth_rate         = 0;  // R7-H1: smoothed logical growth rate (bytes/step) in Stage 2
         uint32_t              stage3_pressure_streak = 0;  // WDDM jitter debounce counter for Stage 3 adaptive shrink
         bool                  host_veto_warned       = false;
+        bool                  vmm_available          = false; // cached once in attach() to avoid per-step CUDA driver queries
+        int64_t               last_probe_us          = 0;     // steady-state Stage 1 VRAM/host probe throttle timestamp
+        bool                  last_headroom_ok       = false; // true when last Stage 1 probe had headroom > reserve + pressure span
+        void                * stats_fn_cached        = nullptr; // cached ggml_backend_cuda_kv_tier_get_stats proc
     };
 
     ~llama_kv_tier_runtime();
