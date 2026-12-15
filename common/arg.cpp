@@ -1701,6 +1701,17 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 params.card_preset.c_str(), common_card_preset_multiuser_hint(params.card_preset).c_str());
     }
 
+    // an explicit --moe-cache off wins over any MoE cache size given in the same command line (--moe-cache-mib N,
+    // --moe-cache-dev-mib, --moe-cache-slots, their LLAMA_ARG_ env vars), whatever the order; the drafter cache
+    // (--moe-cache-draft-mib) is skipped in common_speculative_context_params
+    if (params.moe_cache.user_off) {
+        if (params.moe_cache_size != 0 && params.moe_cache_size != SIZE_MAX) {
+            LOG_WRN("%s: --moe-cache off wins over the requested MoE cache size (%zu MiB); the cache stays off\n",
+                    __func__, params.moe_cache_size >> 20);
+        }
+        params.moe_cache_size = SIZE_MAX;
+    }
+
     if (params.moe_cache.mode == COMMON_MOE_CACHE_MODE_ON && !params.no_extra_bufts) {
         LOG_INF("explicit MoE cache mode disables weight repacking\n");
         params.no_extra_bufts = true;
@@ -4295,6 +4306,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             params.moe_cache.mode_explicit = true;
             params.moe_cache.fit_selected = false;
+            params.moe_cache.user_off = value == "off" || value == "0"; // last one wins; applied after parsing (see below)
 
             if (value == "off" || value == "0") {
                 params.moe_cache.mode       = COMMON_MOE_CACHE_MODE_OFF;

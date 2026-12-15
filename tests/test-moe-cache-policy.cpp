@@ -330,7 +330,19 @@ static void test_ssd_skip() {
     }
 }
 
+// MOECACHE-OFF-IGNORED: the context auto-sizes only when no size was given and the mode is not an explicit OFF
+static void test_auto_allowed() {
+    const size_t MAXS = (size_t) -1;
+    CHECK( llama_moe_cache_auto_allowed(0, -1));      // unset size, unspecified mode: auto-size (default, unchanged)
+    CHECK( llama_moe_cache_auto_allowed(0, 1));       // auto
+    CHECK( llama_moe_cache_auto_allowed(0, 2));       // on
+    CHECK(!llama_moe_cache_auto_allowed(0, 0));       // explicit off: never
+    CHECK(!llama_moe_cache_auto_allowed(MAXS, -1));   // --moe-cache-mib 0 (SIZE_MAX): off
+    CHECK(!llama_moe_cache_auto_allowed(MAXS, 0));
+    CHECK(!llama_moe_cache_auto_allowed(4096ull << 20, 1)); // explicit size: no auto-size
+}
 int main() {
+    test_auto_allowed();
     test_parse();
     test_heat();
     test_fit_minimax();

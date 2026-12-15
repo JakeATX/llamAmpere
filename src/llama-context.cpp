@@ -1782,7 +1782,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
-    cparams.moe_cache_auto      = params.moe_cache_size == 0 && cparams.moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF;
+    cparams.moe_cache_auto      = llama_moe_cache_auto_allowed(params.moe_cache_size, (int) cparams.moe_cache_mode);
     cparams.moe_cache_size      = params.moe_cache_size == SIZE_MAX ? 0 : params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 

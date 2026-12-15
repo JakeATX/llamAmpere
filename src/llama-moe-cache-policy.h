@@ -36,11 +36,19 @@
 //                                     computes its tail, instead of at the first lookup of the next step
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 struct ggml_tensor;
+
+// MoE cache mode resolution at the context (params.moe_cache_size 0 = unset/auto, SIZE_MAX = explicit off). The context may
+// size the cache only when no size was given and the mode is not an explicit OFF (llama_moe_cache_mode OFF = 0).
+// common maps the user's --moe-cache off to OFF + SIZE_MAX, so an explicit off never reaches the auto-size.
+static inline bool llama_moe_cache_auto_allowed(size_t params_size, int mode) {
+    return params_size == 0 && mode != 0;
+}
 
 // "0,4-20" -> mask[n_layer]; false and err on a bad list or a layer out of range
 bool llama_moe_cache_parse_layers(const char * text, int32_t n_layer, std::vector<uint8_t> & mask, std::string & err);
