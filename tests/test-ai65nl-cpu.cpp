@@ -521,7 +521,12 @@ static bool test_real_gguf_tensor(const char * path, const char * label, bool wa
     const size_t src_row_bytes = ggml_row_size(chosen_t->type, K);
     std::vector<uint8_t> raw((size_t) M * src_row_bytes);
 
-    if (fseeko(f, (off_t) data_off, SEEK_SET) != 0 ||
+#ifdef _WIN32
+    const bool seek_ok = _fseeki64(f, (long long) data_off, SEEK_SET) == 0;
+#else
+    const bool seek_ok = fseeko(f, (off_t) data_off, SEEK_SET) == 0;
+#endif
+    if (!seek_ok ||
             std::fread(raw.data(), 1, raw.size(), f) != raw.size()) {
         std::fclose(f);
         gguf_free(gctx);
