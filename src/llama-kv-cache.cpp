@@ -1804,7 +1804,9 @@ llama_kv_cache::llama_kv_cache(
                     }
                     bool defer_qsa_small_budget = false;
                     bool has_ceil = false;
+                    bool explicit_full_gpu = false;
                     const uint64_t exact_cells64 = uint64_t(sj_kvarn.sink) + std::max(sj_kvarn.tail, sj_kvarn.tail_max);
+                    const uint64_t full_ctx_cells = uint64_t(kv_size) * uint64_t(sj_kvarn_shared_pool ? 1u : n_stream);
                     int64_t ceil_cells = 0;
                     if (is_qsa && sj_kvarn.resident_cells > 0) {
                         if (sj_kvarn.resident_cells < exact_cells64 + sj_kvarn.group) {
@@ -1821,8 +1823,14 @@ llama_kv_cache::llama_kv_cache(
                                     "below minimum %" PRIu64 " pages for top_k=%u",
                                     sj_kvarn.resident_cells, avail_pages, exact_cells64, min_pages, hparams.indexer_top_k));
                         }
-                        has_ceil   = true;
-                        ceil_cells = int64_t(avail_body_cells);
+                        if (sj_kvarn.resident_cells_explicit && uint64_t(sj_kvarn.resident_cells) >= full_ctx_cells) {
+                            // User explicitly requested --kv-gpu-tokens >= full context: keep full KV in GPU VRAM
+                            // (no artificial ceiling below full ctx; reactive cutover acts only as an OOM safety net).
+                            explicit_full_gpu = true;
+                        } else {
+                            has_ceil   = true;
+                            ceil_cells = int64_t(avail_body_cells);
+                        }
                     }
                     // Floor policy (B1 + H3-R2 + M1-R11): pass per-layer is_lsa_layer (never global lc.mode!)
                     // so a QSA layer excluded from LSA uses its 8,192-cell QSA floor instead of 51,072!
@@ -1880,13 +1888,14 @@ llama_kv_cache::llama_kv_cache(
                                 const llama_kv_tier_spec & sp) {
                             auto it = kv_tier_pending.find(bkey);
                             if (it == kv_tier_pending.end()) {
-                                kv_tier_pending[bkey] = { dkey, sp, ceil_cells, has_ceil, eff_floor, win_cells, is_lsa_layer };
+                                kv_tier_pending[bkey] = { dkey, sp, ceil_cells, has_ceil, eff_floor, win_cells, is_lsa_layer, explicit_full_gpu };
                             } else {
                                 llama_kv_tier_merge_budget(
                                         it->second.floor_cells, it->second.window_cells, it->second.hot_ceiling_cells,
                                         eff_floor, win_cells, ceil_cells, kv_cap_cells);
-                                it->second.has_hot_ceiling = it->second.has_hot_ceiling || has_ceil;
-                                it->second.lsa_active      = it->second.lsa_active || is_lsa_layer;
+                                it->second.has_hot_ceiling      = it->second.has_hot_ceiling || has_ceil;
+                                it->second.lsa_active           = it->second.lsa_active || is_lsa_layer;
+                                it->second.explicit_full_gpu_kv = it->second.explicit_full_gpu_kv || explicit_full_gpu;
                             }
                         };
 
@@ -6136,7 +6145,8 @@ void llama_kv_cache::kv_tier_init() {
                 init_groups, sj_kvarn_n_groups, info.first.spec.record_cells, info.first.hot_ceiling_cells);
         if (!kv_tier.attach(info.first.dev, buf, info.first.spec, info.second, sj_kvarn_n_groups,
                 entry_init_groups, info.first.hot_ceiling_cells, info.first.has_hot_ceiling,
-                info.first.floor_cells, info.first.lsa_active, info.first.window_cells)) {
+                info.first.floor_cells, info.first.lsa_active, info.first.window_cells,
+                info.first.explicit_full_gpu_kv)) {
             throw std::runtime_error(format(
                     "failed to map initial Dynamic Tiered KV boot pages (%u/%u groups) on %s",
                     entry_init_groups, sj_kvarn_n_groups,

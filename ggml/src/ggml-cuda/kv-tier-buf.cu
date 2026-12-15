@@ -18,6 +18,8 @@
 #include <vector>
 
 #if defined(__linux__)
+#    include <dirent.h>
+#    include <fstream>
 #    include <sys/mman.h>
 #endif
 
@@ -2379,6 +2381,40 @@ static const ggml_backend_buffer_i kv_tier_buffer_i = {
     /* .reset           = */ nullptr,
 };
 
+static bool kv_tier_detect_linux_headless() {
+#if defined(__linux__)
+    const char * disp = std::getenv("DISPLAY");
+    const char * way  = std::getenv("WAYLAND_DISPLAY");
+    if ((disp && disp[0]) || (way && way[0])) {
+        return false;
+    }
+    DIR * dir = opendir("/sys/class/drm");
+    if (!dir) {
+        return false;
+    }
+    bool connector_seen = false;
+    bool all_disconnected = true;
+    while (struct dirent * ent = readdir(dir)) {
+        const char * name = ent->d_name;
+        if (!name || std::strncmp(name, "card", 4) != 0 || std::strchr(name, '-') == nullptr) {
+            continue;
+        }
+        std::string status_path = std::string("/sys/class/drm/") + name + "/status";
+        std::ifstream f(status_path);
+        std::string status;
+        if (!f.is_open() || !(f >> status) || status != "disconnected") {
+            all_disconnected = false;
+            break;
+        }
+        connector_seen = true;
+    }
+    closedir(dir);
+    return connector_seen && all_disconnected;
+#else
+    return false;
+#endif
+}
+
 // R5-M5: Return bool so an unavailable cudaMemGetInfo probe FAILS CLOSED instead of silently bypassing boot cap!
 static bool kv_tier_compute_default_hard_reserve(int device, size_t & reserve_out, size_t & free_out) {
     ggml_cuda_set_device(device);
@@ -2391,10 +2427,10 @@ static bool kv_tier_compute_default_hard_reserve(int device, size_t & reserve_ou
     }
     constexpr size_t MiB = size_t(1) << 20;
     const char * hl = std::getenv("LLAMA_KV_TIER_HEADLESS");
-    const bool headless = hl && hl[0] && std::atoi(hl) != 0;
+    const bool headless = (hl && hl[0]) ? (std::atoi(hl) != 0) : kv_tier_detect_linux_headless();
     const char * res_env = std::getenv("LLAMA_KV_TIER_RESERVE_MIB");
     const long long parsed_res = (res_env && res_env[0]) ? std::strtoll(res_env, nullptr, 10) : 0ll;
-    const size_t env_res = parsed_res > 0 ? (size_t(parsed_res) * MiB) : (512u * MiB);
+    const size_t env_res = parsed_res > 0 ? (size_t(parsed_res) * MiB) : (headless ? (500u * MiB) : (512u * MiB));
     size_t hard = env_res;
     if (dtotal >= 20480u * MiB && dtotal <= 26624u * MiB) {
         // 24 GB-class card (e.g. RTX 3090 / 3090 Ti / 4090): hard cap = 23,552 MiB
@@ -3718,7 +3754,9 @@ bool ggml_backend_cuda_kv_tier_set_hard_reserve(ggml_backend_buffer_t buf, size_
         return false;
     }
     auto * b = static_cast<kv_tier_buffer *>(buf->context);
-    b->hard_reserve_bytes = std::max(b->hard_reserve_bytes, reserve_bytes);
+    if (reserve_bytes > 0) {
+        b->hard_reserve_bytes = reserve_bytes;
+    }
     return true;
 }
 

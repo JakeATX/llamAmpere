@@ -843,11 +843,12 @@ private:
     struct kv_tier_pending_info {
         ggml_backend_dev_t dev = nullptr;
         llama_kv_tier_spec spec{};
-        int64_t            hot_ceiling_cells = 0;
-        bool               has_hot_ceiling   = false;
-        int64_t            floor_cells       = 0;
-        int64_t            window_cells      = -1;
-        bool               lsa_active        = false;
+        int64_t            hot_ceiling_cells    = 0;
+        bool               has_hot_ceiling      = false;
+        int64_t            floor_cells          = 0;
+        int64_t            window_cells         = -1;
+        bool               lsa_active           = false;
+        bool               explicit_full_gpu_kv = false;
     };
     std::map<ggml_backend_buffer_type_t, kv_tier_pending_info> kv_tier_pending;
     // fork (ELASTICMEM): boot-share mapping and no_alloc breakdown estimate for the paged shared record pool

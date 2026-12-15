@@ -3342,6 +3342,155 @@ static void test_ub_headroom_and_stage1_priority() {
     printf("    PASS: test_ub_headroom_and_stage1_priority\n");
 }
 
+static void test_issue230_headless_and_explicit_full_gpu_kv() {
+    printf("[A8] Issue #230: headless auto-detect, explicit --kv-gpu-tokens >= n_ctx, and tight-margin 12 GB calibration\n");
+
+    // 1. Headless env override vs auto-detection helper
+    CHECK(llama_kv_tier_resolve_headless(nullptr, true)  == true);
+    CHECK(llama_kv_tier_resolve_headless(nullptr, false) == false);
+    CHECK(llama_kv_tier_resolve_headless("",      true)  == true);
+    CHECK(llama_kv_tier_resolve_headless("0",     true)  == false);
+    CHECK(llama_kv_tier_resolve_headless("1",     false) == true);
+
+    // 2. Exact Issue #230 2x RTX 3060 12 GB headless scenario (11,960 MiB total, 1,202 MiB free/card, 674 MiB full 262K KV):
+    //    With headless=true and 500 MiB default reserve, free 1,202 MiB >> 756 MiB trigger -> stays Stage 1 full VRAM!
+    {
+        auto in = make_base_in(11960, 1202, 262144, /*headless=*/true);
+        in.baseline_free_bytes      = 1202 * MiB;
+        in.reserve_bytes            = 500 * MiB;
+        in.unit_cells               = 4;
+        in.record_cells             = 128;
+        in.total_records            = 2043;
+        in.n_sealed_records         = 0;
+        in.record_bytes_total       = 346112; // ~674 MiB across 2043 records
+        in.unit_slot_bytes_total    = 10816;
+        in.keep_floor_cells         = 8192;
+        in.keep_cur_cells           = 8192;
+        in.vmm_mapped_bytes         = 64 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_NONE);
+        CHECK(out.eff_reserve_bytes == 500 * MiB);
+
+        // During 63K prefill with ~950 MiB free -> still Stage 1 full VRAM!
+        in.free_vram_bytes  = 950 * MiB;
+        in.n_sealed_records = 496;
+        in.vmm_mapped_bytes = 170 * MiB;
+        auto out_pf = llama_kv_tier_step(in);
+        CHECK(out_pf.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out_pf.action == LLAMA_KV_TIER_ACT_NONE);
+    }
+
+    // 3. Explicit --kv-gpu-tokens >= n_ctx (explicit_full_gpu_kv = true), even when headless=false:
+    //    Reactive trigger drops to 384 MiB (320 MiB OOM reserve + 64 MiB hyst) so 1,202 / 900 / 500 MiB stay Stage 1,
+    //    while true OOM danger (300 MiB < 384 MiB) still engages the Stage 2 safety valve!
+    {
+        auto in = make_base_in(11960, 1202, 262144, /*headless=*/false);
+        in.baseline_free_bytes      = 1202 * MiB;
+        in.reserve_bytes            = 1024 * MiB;
+        in.explicit_full_gpu_kv     = true;
+        in.unit_cells               = 4;
+        in.record_cells             = 128;
+        in.total_records            = 2043;
+        in.n_sealed_records         = 0;
+        in.record_bytes_total       = 346112;
+        in.unit_slot_bytes_total    = 10816;
+        in.keep_floor_cells         = 8192;
+        in.keep_cur_cells           = 8192;
+        in.vmm_mapped_bytes         = 64 * MiB;
+        auto out_boot = llama_kv_tier_step(in);
+        CHECK(out_boot.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out_boot.action == LLAMA_KV_TIER_ACT_NONE);
+        CHECK(out_boot.eff_reserve_bytes == 320 * MiB);
+
+        in.free_vram_bytes  = 500 * MiB;
+        in.n_sealed_records = 496;
+        in.vmm_mapped_bytes = 170 * MiB;
+        auto out_mid = llama_kv_tier_step(in);
+        CHECK(out_mid.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out_mid.action == LLAMA_KV_TIER_ACT_NONE);
+
+        // True OOM danger (< 384 MiB trigger) still cuts over cleanly!
+        in.free_vram_bytes  = 300 * MiB;
+        in.vmm_mapped_bytes = 512 * MiB;
+        auto out_oom = llama_kv_tier_step(in);
+        CHECK(out_oom.next_stage == LLAMA_KV_TIER_STAGE2_CUTOVER);
+        CHECK(out_oom.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+    }
+
+    // 4. Explicit hot_ceiling covering full context (has_hot_ceiling=true, hot_ceiling_cells >= kv_cells):
+    //    Also calibrates reactive trigger to the 320/384 MiB OOM safety floor!
+    {
+        auto in = make_base_in(11960, 900, 262144, /*headless=*/false);
+        in.baseline_free_bytes      = 1202 * MiB;
+        in.reserve_bytes            = 1024 * MiB;
+        in.has_hot_ceiling          = true;
+        in.hot_ceiling_cells        = 262144;
+        in.unit_cells               = 4;
+        in.record_cells             = 128;
+        in.total_records            = 2043;
+        in.n_sealed_records         = 496;
+        in.record_bytes_total       = 346112;
+        in.unit_slot_bytes_total    = 10816;
+        in.keep_floor_cells         = 8192;
+        in.keep_cur_cells           = 8192;
+        in.vmm_mapped_bytes         = 170 * MiB;
+        auto out = llama_kv_tier_step(in);
+        CHECK(out.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out.action == LLAMA_KV_TIER_ACT_NONE);
+        CHECK(out.eff_reserve_bytes == 320 * MiB);
+    }
+
+    // 5. Tight-margin boot WITHOUT --kv-gpu-tokens AND WITHOUT headless=true (e.g., iGPU display on 2x RTX 3060,
+    //    baseline_free = 1,202 MiB < nominal 1,280 MiB trigger):
+    //    Must NOT immediately false-trigger at boot or panic-shrink Stage 3 down to 16K tokens at 850-1,100 MiB free!
+    {
+        auto in = make_base_in(11960, 1202, 262144, /*headless=*/false);
+        in.baseline_free_bytes      = 1202 * MiB;
+        in.reserve_bytes            = 1024 * MiB;
+        in.hysteresis_bytes         = 256 * MiB;
+        in.unit_cells               = 4;
+        in.record_cells             = 128;
+        in.total_records            = 2043;
+        in.n_sealed_records         = 0;
+        in.record_bytes_total       = 346112;
+        in.unit_slot_bytes_total    = 10816;
+        in.keep_floor_cells         = 8192;
+        in.keep_cur_cells           = 8192;
+        in.vmm_mapped_bytes         = 64 * MiB;
+        auto out_boot = llama_kv_tier_step(in);
+        CHECK(out_boot.next_stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+        CHECK(out_boot.action == LLAMA_KV_TIER_ACT_NONE);
+        // Tight-margin trigger = 1202 - 256 = 946 MiB; eff_reserve = 946 - 256 = 690 MiB
+        CHECK(out_boot.eff_reserve_bytes == 690 * MiB);
+
+        // Even if Stage 3 was entered (e.g. external pressure), free VRAM = 850 MiB > 690 MiB -> ZERO panic shrink!
+        in.stage                = LLAMA_KV_TIER_STAGE3_HYBRID;
+        in.free_vram_bytes      = 850 * MiB;
+        in.current_active_slots = 16438;
+        in.vmm_mapped_bytes     = 200 * MiB;
+        auto out_s3 = llama_kv_tier_step(in);
+        CHECK(out_s3.target_hot_units == 0); // keep current hot slots unchanged!
+        CHECK(!out_s3.budget_infeasible);
+
+        // Verify llama_kv_tier_ub_headroom() agrees on calibrated eff_reserve_bytes!
+        llama_kv_tier_ub_headroom_in uin;
+        uin.stage               = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+        uin.headless            = false;
+        uin.total_vram_bytes    = 11960 * MiB;
+        uin.baseline_free_bytes = 1202 * MiB;
+        uin.reserve_bytes       = 1024 * MiB;
+        uin.hysteresis_bytes    = 256 * MiB;
+        uin.total_records       = 2043;
+        uin.record_cells        = 128;
+        uin.record_bytes_total  = 346112;
+        const auto uout = llama_kv_tier_ub_headroom(uin);
+        CHECK(uout.eff_reserve_bytes == out_boot.eff_reserve_bytes);
+    }
+
+    printf("    PASS: test_issue230_headless_and_explicit_full_gpu_kv\n");
+}
+
 int main() {
     test_vram_band_and_hard_caps();
     test_stage1_triggers_and_hysteresis();
@@ -3350,6 +3499,7 @@ int main() {
     test_stage2_quanta_stage3_protect_and_reset();
     test_default_on_and_qsa_floor();
     test_ub_headroom_and_stage1_priority();
+    test_issue230_headless_and_explicit_full_gpu_kv();
 
     cuda_tier_procs procs{};
     const proc_load_status lstat = load_cuda_tier_procs(procs);
